@@ -202,17 +202,42 @@ export async function discoverLocalOpenAiRuntimes(options: {
   const env = options.env ?? process.env;
   const targets: Array<{
     readonly id: string;
+    displayName: string;
+    readonly baseUrl: string;
+    apiKey?: string | undefined;
+    readonly custom: boolean;
+  }> = [];
+  const seenUrlIndex = new Map<string, number>();
+  const addTarget = (t: {
+    readonly id: string;
     readonly displayName: string;
+    readonly explicitDisplayName?: string | undefined;
     readonly baseUrl: string;
     readonly apiKey?: string | undefined;
     readonly custom: boolean;
-  }> = [];
-  const seenUrls = new Set<string>();
-  const addTarget = (t: { id: string; displayName: string; baseUrl: string; apiKey?: string | undefined; custom: boolean }): void => {
+  }): void => {
     const norm = t.baseUrl.trim().replace(/\/+$/, '').toLowerCase();
-    if (!norm || seenUrls.has(norm)) return;
-    seenUrls.add(norm);
-    targets.push({ ...t, baseUrl: t.baseUrl.trim() });
+    if (!norm) return;
+    const normalizedKey = t.apiKey?.trim() || undefined;
+    const existingIdx = seenUrlIndex.get(norm);
+    if (existingIdx !== undefined) {
+      const existing = targets[existingIdx]!;
+      if (!existing.apiKey && normalizedKey) {
+        existing.apiKey = normalizedKey;
+        if (t.explicitDisplayName) {
+          existing.displayName = t.explicitDisplayName;
+        }
+      }
+      return;
+    }
+    seenUrlIndex.set(norm, targets.length);
+    targets.push({
+      id: t.id,
+      displayName: t.displayName,
+      baseUrl: t.baseUrl.trim(),
+      ...(normalizedKey ? { apiKey: normalizedKey } : {}),
+      custom: t.custom,
+    });
   };
 
   if (options.includeDefaults !== false) {
@@ -237,9 +262,11 @@ export async function discoverLocalOpenAiRuntimes(options: {
     if (!extra.baseUrl.trim()) continue;
     let fallbackHost = extra.baseUrl.trim();
     try { fallbackHost = new URL(extra.baseUrl.trim()).host; } catch { /* keep raw */ }
+    const explicitDisplayName = extra.displayName?.trim() || undefined;
     addTarget({
       id: extra.id?.trim() || `custom:${fallbackHost}`,
-      displayName: extra.displayName?.trim() || `Custom (${fallbackHost})`,
+      displayName: explicitDisplayName || `Custom (${fallbackHost})`,
+      explicitDisplayName,
       baseUrl: extra.baseUrl.trim(),
       apiKey: extra.apiKey,
       custom: true,

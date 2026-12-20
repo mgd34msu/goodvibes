@@ -280,6 +280,38 @@ export function AutomationView(props: {
     }
   };
 
+  const loadLinearIssues = async (reqClientArg?: GoodVibesClient | null): Promise<void> => {
+    const reqClient = reqClientArg ?? client;
+    if (!reqClient || activeTabRef.current !== 'linear') return;
+    const reqHostGen = hostGenRef.current;
+    const reqGen = ++loadGenRef.current;
+    try {
+      const res = await reqClient.call<{ issues?: typeof linIssues }>('linear.issues.list', linTeamKey.trim() ? { teamKey: linTeamKey.trim() } : {});
+      if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'linear') return;
+      setLinIssues(Array.isArray(res?.issues) ? res.issues : []);
+    } catch (err) {
+      if (reqGen === loadGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === 'linear') {
+        notifyRpcErr(err);
+      }
+    }
+  };
+
+  const loadJiraIssues = async (reqClientArg?: GoodVibesClient | null): Promise<void> => {
+    const reqClient = reqClientArg ?? client;
+    if (!reqClient || activeTabRef.current !== 'jira') return;
+    const reqHostGen = hostGenRef.current;
+    const reqGen = ++loadGenRef.current;
+    try {
+      const res = await reqClient.call<{ issues?: typeof jiraIssues }>('jira.issues.search', { jql: jiraJql.trim() });
+      if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'jira') return;
+      setJiraIssues(Array.isArray(res?.issues) ? res.issues : []);
+    } catch (err) {
+      if (reqGen === loadGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === 'jira') {
+        notifyRpcErr(err);
+      }
+    }
+  };
+
   return (
     <div className="gv-dest-stack">
       <div className="gv-row-wrap">
@@ -722,21 +754,7 @@ export function AutomationView(props: {
                   <button
                     type="button"
                     className="gv-btn"
-                    onClick={async () => {
-                      const reqClient = client;
-                      if (!reqClient || activeTabRef.current !== 'linear') return;
-                      const reqHostGen = hostGenRef.current;
-                      const reqGen = ++loadGenRef.current;
-                      try {
-                        const res = await reqClient.call<{ issues?: typeof linIssues }>('linear.issues.list', linTeamKey.trim() ? { teamKey: linTeamKey.trim() } : {});
-                        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'linear') return;
-                        setLinIssues(Array.isArray(res?.issues) ? res.issues : []);
-                      } catch (err) {
-                        if (reqGen === loadGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === 'linear') {
-                          notifyRpcErr(err);
-                        }
-                      }
-                    }}
+                    onClick={() => void loadLinearIssues()}
                   >
                     Load Issues
                   </button>
@@ -749,8 +767,9 @@ export function AutomationView(props: {
                   disabled={busyAction !== null || !linTeamId.trim() || !linTitle.trim()}
                   onClick={() => void runGuardedMutation(
                     (c) => c.call('linear.issues.create', { teamId: linTeamId.trim(), title: linTitle.trim() }),
-                    () => {
+                    async () => {
                       setLinTitle('');
+                      await loadLinearIssues();
                       onNotify('Created Linear issue', 'success');
                     },
                     'linear.issues.create',
@@ -780,21 +799,7 @@ export function AutomationView(props: {
                   <button
                     type="button"
                     className="gv-btn"
-                    onClick={async () => {
-                      const reqClient = client;
-                      if (!reqClient || activeTabRef.current !== 'jira') return;
-                      const reqHostGen = hostGenRef.current;
-                      const reqGen = ++loadGenRef.current;
-                      try {
-                        const res = await reqClient.call<{ issues?: typeof jiraIssues }>('jira.issues.search', { jql: jiraJql.trim() });
-                        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'jira') return;
-                        setJiraIssues(Array.isArray(res?.issues) ? res.issues : []);
-                      } catch (err) {
-                        if (reqGen === loadGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === 'jira') {
-                          notifyRpcErr(err);
-                        }
-                      }
-                    }}
+                    onClick={() => void loadJiraIssues()}
                   >
                     Search
                   </button>
@@ -807,8 +812,9 @@ export function AutomationView(props: {
                   disabled={busyAction !== null || !jiraProj.trim() || !jiraSummary.trim()}
                   onClick={() => void runGuardedMutation(
                     (c) => c.call('jira.issues.create', { projectKey: jiraProj.trim(), summary: jiraSummary.trim() }),
-                    () => {
+                    async () => {
                       setJiraSummary('');
+                      await loadJiraIssues();
                       onNotify('Created Jira issue', 'success');
                     },
                     'jira.issues.create',

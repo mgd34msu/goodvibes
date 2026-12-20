@@ -613,7 +613,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
       }),
     });
     expect(capturedProbeInitParams).toEqual({
-      clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: '4.0.0-alpha.1' },
+      clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: '4.0.0' },
       capabilities: { requestedCapabilities: [] },
     });
     expect(probed).toEqual([{ id: 'meta/llama-4-maverick', displayName: 'Llama 4 Maverick', providerId: 'meta' }]);

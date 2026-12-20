@@ -94,26 +94,44 @@ async function resolveSafeSshTarget(
   host: string,
   port: number,
   dnsLookupFn?: DnsLookupFn,
-): Promise<{ readonly connectHost: string; readonly hostKeyAlias?: string | undefined }> {
+): Promise<{ readonly connectHosts: readonly string[]; readonly hostKeyAlias?: string | undefined }> {
   const urlHostInput = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
   const dest = await resolveSafeServiceDestination(`http://${urlHostInput}:${port}/`, 'SSH host', {
     ...(dnsLookupFn ? { dnsLookupFn } : {}),
   });
   // Defense in depth: verify every resolved IP against cloud metadata blocks.
+  const uniqueAddrs: string[] = [];
+  const seen = new Set<string>();
   for (const addr of dest.addresses) {
     if (isCloudMetadataHost(addr)) {
       throw new Error(`Blocked SSH host "${host}" resolving to cloud metadata IP ${addr}`);
     }
+    const key = addr.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      uniqueAddrs.push(addr);
+    }
   }
-  const pinnedAddr = dest.addresses[0];
-  if (!pinnedAddr) {
+  if (uniqueAddrs.length === 0) {
     throw new Error(`Blocked SSH host "${host}": DNS resolution returned no addresses`);
   }
   const normalizedHost = host.replace(/^\[|\]$/g, '');
-  if (pinnedAddr.toLowerCase() === normalizedHost.toLowerCase()) {
-    return { connectHost: pinnedAddr };
+  if (uniqueAddrs.length === 1 && uniqueAddrs[0]!.toLowerCase() === normalizedHost.toLowerCase()) {
+    return { connectHosts: uniqueAddrs };
   }
-  return { connectHost: pinnedAddr, hostKeyAlias: normalizedHost };
+  return { connectHosts: uniqueAddrs, hostKeyAlias: normalizedHost };
+}
+
+const SSH_CONNECT_FALLBACK_ERR_RE = /(?:Connection refused|Network is unreachable|No route to host|Connection timed out|Operation timed out|Address family not supported|Can(?:not|'t) assign requested address)/i;
+
+function isRetryableSshConnectFailure(res: {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}): boolean {
+  return res.exitCode === 255
+    && res.stdout.length === 0
+    && SSH_CONNECT_FALLBACK_ERR_RE.test(res.stderr);
 }
 
 function validateSshUser(raw: string): string {
@@ -331,6 +349,11 @@ export class SshService {
       }
       return effectiveSessionId;
     }
+    if (this.options?.isNonOwnerSession?.('')) {
+      throw new Error(
+        `Refused ${method}: non-owner / peer-exposed session "(unattributed)" cannot perform SSH operation.`,
+      );
+    }
     if (checkSessionExposed?.('')) {
       throw new Error(
         `Refused ${method}: unattributed call refused by exposed-session policy; supply a clean sessionId.`,
@@ -447,18 +470,18 @@ export class SshService {
     const hostKeyChecking = input.acceptNewHostKey === true ? 'accept-new' : 'yes';
 
     // Fail-closed DNS resolution & IP pinning whenever executing real `ssh` or when a custom dnsLookupFn is provided.
-    let targetHost = host;
+    let targetHosts: readonly string[] = [host];
     let hostKeyAlias: string | undefined;
     if (this.isDefaultRunner || this.options?.dnsLookupFn) {
       const resolved = await resolveSafeSshTarget(host, r.port, this.options?.dnsLookupFn);
       if (this.disposed) {
         throw new Error('SSH service disposed');
       }
-      targetHost = resolved.connectHost;
+      targetHosts = resolved.connectHosts;
       hostKeyAlias = resolved.hostKeyAlias;
     }
 
-    const args: string[] = [
+    const baseArgs: string[] = [
       '-F', '/dev/null',
       '-T',
       '-n',
@@ -477,28 +500,42 @@ export class SshService {
       '-p', String(r.port),
     ];
     if (hostKeyAlias !== undefined) {
-      args.push('-o', `HostKeyAlias=${hostKeyAlias}`);
+      baseArgs.push('-o', `HostKeyAlias=${hostKeyAlias}`);
     }
     if (identityFile) {
-      args.push('-i', identityFile);
+      baseArgs.push('-i', identityFile);
     }
-    // `--` stops OpenSSH option parsing before target and remote command
-    args.push('--', `${username}@${targetHost}`, input.command);
     const controller = new AbortController();
     this.activeControllers.add(controller);
+    const deadlineMs = Date.now() + timeoutMs;
     let res: {
       readonly exitCode: number;
       readonly stdout: string;
       readonly stderr: string;
       readonly timedOut?: boolean | undefined;
       readonly truncated?: boolean | undefined;
-    };
+    } | undefined;
     try {
-      res = await this.runner(args, timeoutMs, controller.signal);
+      for (let i = 0; i < targetHosts.length; i += 1) {
+        if (this.disposed || controller.signal.aborted) {
+          throw new Error('SSH service disposed');
+        }
+        const remainingMs = Math.max(1_000, deadlineMs - Date.now());
+        // `--` stops OpenSSH option parsing before target and remote command
+        const attemptArgs = [...baseArgs, '--', `${username}@${targetHosts[i]!}`, input.command];
+        res = await this.runner(attemptArgs, remainingMs, controller.signal);
+        if (this.disposed || controller.signal.aborted) {
+          throw new Error('SSH service disposed');
+        }
+        const hasMore = i + 1 < targetHosts.length;
+        if (!hasMore || !isRetryableSshConnectFailure(res) || Date.now() >= deadlineMs) {
+          break;
+        }
+      }
     } finally {
       this.activeControllers.delete(controller);
     }
-    if (this.disposed || controller.signal.aborted) {
+    if (this.disposed || controller.signal.aborted || !res) {
       throw new Error('SSH service disposed');
     }
     const extra = this.extraSecrets();
@@ -533,7 +570,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
     manifest: {
       id: 'mod-ssh',
       name: 'SSH Remote Hosts',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Registry and contained command runner for remote SSH hosts with strict option-injection protection',
       capabilities: ['ssh.hosts.upsert', 'ssh.hosts.list', 'ssh.hosts.delete', 'ssh.exec'],
@@ -635,9 +672,23 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         execute: async (_input, toolCtx) => {
           const active = assertActive();
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-          if (options?.isNonOwnerSession?.(toolSessionId)) {
+          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
+          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused ssh_hosts: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId || callerSessionId;
+          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
             return {
               output: 'Refused ssh_hosts: non-owner / peer-exposed session cannot inspect owner SSH hosts.',
+              isError: true,
+            };
+          }
+          if (effectiveSessionId && active.hasSessionVerifier() && !active.isVerifiedSession(effectiveSessionId)) {
+            return {
+              output: `Refused ssh_hosts: unknown or closed sessionId "${effectiveSessionId}".`,
               isError: true,
             };
           }

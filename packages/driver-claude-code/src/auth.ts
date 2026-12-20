@@ -251,6 +251,7 @@ interface ActiveAuthFlow {
 export class ClaudeAuthFlowManager {
   private readonly flows = new Map<string, ActiveAuthFlow>();
   private readonly profileLocks = new Map<string, Promise<void>>();
+  private disposed = false;
 
   constructor(private readonly options?: {
     readonly binaryPath?: string | undefined;
@@ -312,8 +313,14 @@ export class ClaudeAuthFlowManager {
     readonly remote?: boolean | undefined;
     readonly cwd?: string | undefined;
   }): Promise<DriverAuthFlowSnapshot> {
+    if (this.disposed) {
+      throw new Error('Claude auth flow manager is disposed');
+    }
     const profileKey = input?.profileId?.trim() || 'default';
     return this.withProfileLock(profileKey, async () => {
+      if (this.disposed) {
+        throw new Error('Claude auth flow manager is disposed');
+      }
       this.pruneFinishedFlows();
       // Cancel any existing active login flow for the same profile and wait for any in-flight
       // teardown to complete BEFORE spawning a new `claude auth login` against the same config dir.
@@ -328,6 +335,9 @@ export class ClaudeAuthFlowManager {
         } else if (existingFlow.teardownPromise) {
           await existingFlow.teardownPromise;
         }
+      }
+      if (this.disposed) {
+        throw new Error('Claude auth flow manager is disposed');
       }
       return this.spawnLoginFlow(profileKey, input);
     });
@@ -566,6 +576,9 @@ export class ClaudeAuthFlowManager {
   }
 
   async submitCode(flowId: string, code: string): Promise<DriverAuthFlowSnapshot> {
+    if (this.disposed) {
+      throw new Error('Claude auth flow manager is disposed');
+    }
     const flow = this.flows.get(flowId);
     if (!flow) throw new Error(`Unknown Claude auth flow: ${flowId}`);
     if (
@@ -625,6 +638,16 @@ export class ClaudeAuthFlowManager {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
+    while (true) {
+      const ids = [...this.flows.keys()];
+      if (ids.length > 0) {
+        await Promise.all(ids.map((id) => this.cancel(id)));
+      }
+      const pendingLocks = [...this.profileLocks.values()];
+      if (pendingLocks.length === 0) break;
+      await Promise.allSettled(pendingLocks);
+    }
     await Promise.all([...this.flows.keys()].map((id) => this.cancel(id)));
     this.flows.clear();
   }

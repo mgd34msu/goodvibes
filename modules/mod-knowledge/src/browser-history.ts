@@ -49,7 +49,10 @@ export interface BrowserHistoryEntry {
 const SENSITIVE_QUERY_KEYS = /token|key|secret|auth|session|jsessionid|sid|password|passwd|pwd|passphrase|pass|credential|creds?|ticket|cookie|code|state|jwt|bearer|sig|signature|otp|pin|hmac|nonce/i;
 const MAX_URL_DECODE_PASSES = 4;
 const MAX_NESTED_URL_DEPTH = 4;
-const ANY_SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+const HTTP_SCHEME_PREFIX_RE = /^https?:(?:[/\\]+[^\s"'<>\\/]|[^\s"'<>]*[@?#;])/i;
+const ANY_SCHEME_PREFIX_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:https?|ftp|wss?):(?:[/\\]+[^\s"'<>\\/]|[^\s"'<>]*[@?#;]))/i;
+const EMBEDDED_SCHEME_URL_HINT_RE = /(?::\/\/|(?<![a-zA-Z0-9+.-])(?:https?|ftp|wss?):(?:[/\\]+[^\s"'<>\\/]|[^\s"'<>]*[@?#;]))/i;
+const SPECIAL_SCHEME_SCAN_RE = /(?<![a-zA-Z0-9+.-])(?:https?|ftp|wss?):(?:[/\\]+(?=[^\s"'<>\\/])|(?=[^\s"'<>]*[@?#;]))/gi;
 const ENCODED_HASH_RE = /%(?:25)*23/i;
 const ENCODED_QUERY_RE = /%(?:25)*3f/i;
 const ENCODED_SEMICOLON_RE = /%(?:25)*3b/gi;
@@ -99,7 +102,7 @@ function decodePercentIteratively(value: string, maxPasses = MAX_URL_DECODE_PASS
   return current;
 }
 
-const SCHEME_OR_ROOT_URL_RE = /^(?:https?:\/\/|\/\/[^/\s]|\/[^\r\n"'<>]*(?:[?#]|;[a-zA-Z0-9_.%-]+=)|[a-z][a-z0-9+.-]*:\/\/)/i;
+const SCHEME_OR_ROOT_URL_RE = /^(?:(?:https?|ftp|wss?):(?:[/\\]+[^\s"'<>\\/]|[^\s"'<>]*[@?#;])|\/\/[^/\s]|\/[^\r\n"'<>]*(?:[?#]|;[a-zA-Z0-9_.%-]+=)|[a-z][a-z0-9+.-]*:\/\/)/i;
 const BARE_RELATIVE_NO_SPACE_RE = /^[a-zA-Z0-9._~:/@!$'()*+,;%-]+(?:[?#][^\r\n"'<>]*|;[a-zA-Z0-9_.%-]+=[^\r\n"'<>]*)$/;
 const BARE_RELATIVE_WITH_SLASH_RE = /^[a-zA-Z0-9._~:@!$'()*+,;% -]+\/[a-zA-Z0-9._~:/@!$'()*+,;% -]*(?:\?[^\r\n"'<>]*=|#[^\r\n"'<>]*|;[a-zA-Z0-9_.%-]+=[^\r\n"'<>]*)$/;
 
@@ -132,11 +135,16 @@ function isValidHostname(host: string, allowSingleLabel: boolean): boolean {
   return true;
 }
 
-function findNextSchemeUrlStart(text: string, fromIndex: number): { readonly start: number; readonly sepIdx: number } | null {
+function hasEmbeddedSchemeUrl(text: string): boolean {
+  return text.includes('://') || EMBEDDED_SCHEME_URL_HINT_RE.test(text);
+}
+
+function findNextSchemeUrlStart(text: string, fromIndex: number): { readonly start: number; readonly afterSep: number } | null {
+  let best: { readonly start: number; readonly afterSep: number } | null = null;
   let searchFrom = fromIndex;
   while (searchFrom < text.length) {
     const sepIdx = text.indexOf('://', searchFrom);
-    if (sepIdx === -1) return null;
+    if (sepIdx === -1) break;
     let start = sepIdx;
     const minStart = Math.max(fromIndex, sepIdx - 32);
     while (start > minStart) {
@@ -155,24 +163,33 @@ function findNextSchemeUrlStart(text: string, fromIndex: number): { readonly sta
       start += 1;
     }
     if (start < sepIdx) {
-      return { start, sepIdx };
+      best = { start, afterSep: sepIdx + 3 };
+      break;
     }
     searchFrom = sepIdx + 3;
   }
-  return null;
+  SPECIAL_SCHEME_SCAN_RE.lastIndex = fromIndex;
+  const specialMatch = SPECIAL_SCHEME_SCAN_RE.exec(text);
+  if (specialMatch && specialMatch.index !== undefined) {
+    const cand = { start: specialMatch.index, afterSep: specialMatch.index + specialMatch[0].length };
+    if (!best || cand.start < best.start || (cand.start === best.start && cand.afterSep > best.afterSep)) {
+      best = cand;
+    }
+  }
+  return best;
 }
 
 function replaceEmbeddedSchemeUrls(
   text: string,
   replacer: (rawUrl: string) => string,
 ): string {
-  if (!text.includes('://')) return text;
+  if (!hasEmbeddedSchemeUrl(text)) return text;
   let out = '';
   let lastIndex = 0;
-  let found: { readonly start: number; readonly sepIdx: number } | null;
+  let found: { readonly start: number; readonly afterSep: number } | null;
   while ((found = findNextSchemeUrlStart(text, lastIndex)) !== null) {
     const start = found.start;
-    let end = found.sepIdx + 3;
+    let end = found.afterSep;
     while (end < text.length && !/[\s"'<>]/.test(text.charAt(end))) {
       end += 1;
     }
@@ -312,7 +329,7 @@ function scrubEncodedQueryInSegment(rawSegment: string, depth: number, extraSecr
 
 function scrubUrlPath(pathname: string, depth: number, extraSecrets?: readonly string[]): string {
   let workingPathname = pathname;
-  if (workingPathname.includes('://')) {
+  if (hasEmbeddedSchemeUrl(workingPathname)) {
     workingPathname = replaceEmbeddedSchemeUrls(workingPathname, (match) => {
       if (depth >= MAX_NESTED_URL_DEPTH) return '[REDACTED_NESTED_URL]';
       const clean = sanitizeAnySchemeUrlInternal(match, depth + 1, extraSecrets)
@@ -332,7 +349,7 @@ function scrubUrlPath(pathname: string, depth: number, extraSecrets?: readonly s
     const decodedRaw = decodePercentIteratively(segment);
     const decodedTrimmed = decodedRaw.trim();
     const isFullNestedPathUrl =
-      /^https?:\/\//i.test(decodedTrimmed)
+      HTTP_SCHEME_PREFIX_RE.test(decodedTrimmed)
       || /^\/\/[^/\s]/.test(decodedTrimmed)
       || ANY_SCHEME_PREFIX_RE.test(decodedTrimmed);
     if (isFullNestedPathUrl) {
@@ -649,7 +666,7 @@ function sanitizeQueryParamValue(rawValue: string, depth: number, extraSecrets?:
     if (depth >= MAX_NESTED_URL_DEPTH) {
       return '[REDACTED_NESTED_URL]';
     }
-    if (/^https?:\/\//i.test(stepTrimmed)) {
+    if (HTTP_SCHEME_PREFIX_RE.test(stepTrimmed)) {
       const nested = sanitizeHistoryUrlInternal(stepTrimmed, depth + 1, extraSecrets);
       if (nested) return nested.url;
       return '[REDACTED_NESTED_URL]';
@@ -737,7 +754,7 @@ function sanitizeQueryParamValue(rawValue: string, depth: number, extraSecrets?:
   }
 
   let sanitized = fullyDecoded;
-  if (sanitized.includes('://')) {
+  if (hasEmbeddedSchemeUrl(sanitized)) {
     if (depth >= MAX_NESTED_URL_DEPTH) {
       return '[REDACTED_NESTED_URL]';
     }
@@ -801,7 +818,7 @@ function sanitizeAnySchemeUrlInternal(
 ): string | null {
   if (depth >= MAX_NESTED_URL_DEPTH) return '[REDACTED_NESTED_URL]';
   const trimmed = rawUrl.trim();
-  if (/^https?:\/\//i.test(trimmed)) {
+  if (HTTP_SCHEME_PREFIX_RE.test(trimmed)) {
     const clean = sanitizeHistoryUrlInternal(trimmed, depth, extraSecrets);
     return clean ? clean.url : null;
   }
@@ -878,7 +895,8 @@ function tryScrubSingleUrlToken(
   const atIdx = authority.lastIndexOf('@');
   if (atIdx === 0) return null;
   const userinfo = atIdx > 0 ? authority.slice(0, atIdx) : '';
-  const hasBasicAuthPassword = atIdx > 0 && userinfo.indexOf(':') > 0;
+  const colonInUserinfo = userinfo.indexOf(':');
+  const hasBasicAuthPassword = atIdx > 0 && colonInUserinfo >= 0 && (colonInUserinfo > 0 || userinfo.length > 1);
   const hostPort = atIdx > 0 ? authority.slice(atIdx + 1) : authority;
   let host = hostPort;
   let hasPort = false;
@@ -1009,7 +1027,7 @@ export function sanitizeHistoryTitle(
       return redactedSingle || redactLocalText(fallbackDomain, extraSecrets);
     }
   }
-  if (out.includes('://')) {
+  if (hasEmbeddedSchemeUrl(out)) {
     out = replaceEmbeddedSchemeUrls(out, (match) => {
       const nested = sanitizeAnySchemeUrlInternal(match, 0, extraSecrets)
         ?? (() => {

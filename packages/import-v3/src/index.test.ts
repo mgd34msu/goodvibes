@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { EventSink } from '@goodvibes/kernel';
@@ -1056,6 +1056,89 @@ describe('import-v3', () => {
       expect(report.warnings.some((w) => /memory\.sqlite/i.test(w))).toBe(true);
       expect(report.warnings.some((w) => /calendar/i.test(w))).toBe(true);
       expect(report.warnings.some((w) => /shared[\\/]permission-rules\.json/i.test(w))).toBe(true);
+    } finally {
+      sink.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('archiveLegacyV3ToSubdir never splits a SQLite DB from symlinked sidecars or vice versa', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-archive-sidecar-split-'));
+    const outside = mkdtempSync(join(tmpdir(), 'gv-archive-outside-'));
+    try {
+      // Case 1: regular base DB + symlinked -wal sidecar -> neither may be moved
+      writeFileSync(join(root, 'alpha.sqlite'), 'db-bytes', 'utf8');
+      writeFileSync(join(outside, 'alpha-wal'), 'wal-bytes', 'utf8');
+      symlinkSync(join(outside, 'alpha-wal'), join(root, 'alpha.sqlite-wal'));
+
+      // Case 2: symlinked base DB + regular -wal & -shm sidecars -> none may be moved
+      writeFileSync(join(outside, 'beta-db'), 'db-bytes', 'utf8');
+      symlinkSync(join(outside, 'beta-db'), join(root, 'beta.sqlite'));
+      writeFileSync(join(root, 'beta.sqlite-wal'), 'wal-bytes', 'utf8');
+      writeFileSync(join(root, 'beta.sqlite-shm'), 'shm-bytes', 'utf8');
+
+      // Case 3: regular -wal + symlinked -shm (no base DB) -> neither may be moved
+      writeFileSync(join(root, 'gamma.sqlite-wal'), 'wal-bytes', 'utf8');
+      writeFileSync(join(outside, 'gamma-shm'), 'shm-bytes', 'utf8');
+      symlinkSync(join(outside, 'gamma-shm'), join(root, 'gamma.sqlite-shm'));
+
+      // Case 4: healthy regular DB + regular -wal -> moved together atomically
+      writeFileSync(join(root, 'healthy.sqlite'), 'ok-db', 'utf8');
+      writeFileSync(join(root, 'healthy.sqlite-wal'), 'ok-wal', 'utf8');
+
+      const res = archiveLegacyV3ToSubdir(root);
+      expect([...res.archivedEntries].sort()).toEqual(['healthy.sqlite', 'healthy.sqlite-wal']);
+      expect(existsSync(join(root, 'v3', 'healthy.sqlite'))).toBe(true);
+      expect(existsSync(join(root, 'v3', 'healthy.sqlite-wal'))).toBe(true);
+
+      // Split-risk DBs and sidecars must all remain untouched in root
+      expect(existsSync(join(root, 'alpha.sqlite'))).toBe(true);
+      expect(existsSync(join(root, 'v3', 'alpha.sqlite'))).toBe(false);
+      expect(existsSync(join(root, 'beta.sqlite-wal'))).toBe(true);
+      expect(existsSync(join(root, 'beta.sqlite-shm'))).toBe(true);
+      expect(existsSync(join(root, 'v3', 'beta.sqlite-wal'))).toBe(false);
+      expect(existsSync(join(root, 'gamma.sqlite-wal'))).toBe(true);
+      expect(existsSync(join(root, 'v3', 'gamma.sqlite-wal'))).toBe(false);
+      expect(res.skippedEntries).toContain('alpha.sqlite');
+      expect(res.skippedEntries).toContain('beta.sqlite-wal');
+      expect(res.skippedEntries).toContain('gamma.sqlite-wal');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test('importFromV3 validates 5-field POSIX cron syntax, calendar reachability, and redacts invalid cron warnings', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-import-cron-val-'));
+    const v3Dir = join(root, 'v3');
+    mkdirSync(join(v3Dir, 'daemon'), { recursive: true });
+    const sink = new EventSink(':memory:');
+    try {
+      const secretTok = ['ghp', '_1234567890abcdef1234567890abcdef1234'].join('');
+      writeFileSync(
+        join(v3Dir, 'daemon', 'automation-jobs.json'),
+        JSON.stringify([
+          { id: 'ok_numeric', name: 'Numeric Cron', cron: '*/15 9-17 * * 1-5', prompt: 'Check status' },
+          { id: 'ok_named', name: 'Named Cron', cron: '30   9 1 JAN,DEC FRI-SUN', prompt: 'Monthly check' },
+          { id: 'bad_tokens', name: 'Garbage Cron', cron: 'foo bar baz qux quux', prompt: 'Should skip' },
+          { id: 'bad_range', name: 'Out of Range', cron: '99 25 * * *', prompt: 'Should skip' },
+          { id: 'bad_date', name: 'Feb 31', cron: '0 0 31 2 *', prompt: 'Never fires' },
+          { id: 'bad_secret', name: 'Secret Cron', cron: `0 9 ${secretTok} * *`, prompt: 'Should redact warning' },
+        ]),
+        'utf8',
+      );
+
+      const report = importFromV3({ sourceDir: v3Dir, sink });
+      expect(report.schedulesImported).toBe(2);
+      const rows = sink.db
+        .query<{ id: string; cron: string }, []>('SELECT id, cron FROM mod_schedules ORDER BY id')
+        .all();
+      expect(rows).toEqual([
+        { id: 'v3_ok_named', cron: '30 9 1 JAN,DEC FRI-SUN' },
+        { id: 'v3_ok_numeric', cron: '*/15 9-17 * * 1-5' },
+      ]);
+      expect(report.warnings.length).toBeGreaterThanOrEqual(4);
+      expect(report.warnings.join('\n')).not.toContain(secretTok);
     } finally {
       sink.close();
       rmSync(root, { recursive: true, force: true });

@@ -506,8 +506,8 @@ export function stringToLine(
         continue;
       }
 
-      const w = graphemeDisplayWidth(cluster);
-      if (w === 0) {
+      const rawW = graphemeDisplayWidth(cluster);
+      if (rawW === 0) {
         // Drop C0/C1 control chars and Unicode bidi overrides so they never leak into cells/clipboard
         if (
           cp < 0x20
@@ -544,12 +544,13 @@ export function stringToLine(
         continue;
       }
 
+      const safeCh = sanitizeCellChar(cluster);
+      const w = Math.max(1, graphemeDisplayWidth(safeCh));
       if (opts?.width !== undefined && cells.length + w > opts.width) {
         widthOverflow = true;
         break;
       }
 
-      const safeCh = sanitizeCellChar(cluster);
       const effectiveFg = reverse ? (bg || '#111111') : fg;
       const effectiveBg = reverse ? (fg || '#e5e7eb') : bg;
       const cell: Cell = {
@@ -730,11 +731,13 @@ export class TerminalBuffer {
   setCell(x: number, y: number, next: Cell): void {
     if (y < 0 || y >= this.height || x < 0 || x >= this.width) return;
     const current = this.cells[y]![x]!;
-    const nextIsWide = next.char !== '' && getDisplayWidth(next.char) > 1;
+    const safeNextChar = next.char === '' ? '' : sanitizeCellChar(next.char);
+    const sanitizedNext: Cell = safeNextChar === next.char ? next : { ...next, char: safeNextChar };
+    const nextIsWide = sanitizedNext.char !== '' && getDisplayWidth(sanitizedNext.char) > 1;
     const adjusted: Cell =
       nextIsWide && x === this.width - 1
-        ? { ...next, char: ' ' }
-        : next;
+        ? { ...sanitizedNext, char: ' ' }
+        : sanitizedNext;
     const adjustedIsWide = adjusted.char !== '' && getDisplayWidth(adjusted.char) > 1;
     if (
       cellsVisuallyEqual(current, adjusted)
@@ -1006,16 +1009,20 @@ export class DiffEngine {
       for (let x = 0; x < newBuf.width; x += 1) {
         const nc = newRow[x]!;
         if (nc.char === '') {
-          // Wide-glyph continuation cell: terminal cursor already advanced 2 cols on lead cell
-          continue;
+          const prevCell = x > 0 ? newRow[x - 1] : undefined;
+          if (prevCell && prevCell.char !== '' && getDisplayWidth(sanitizeCellChar(prevCell.char)) > 1) {
+            // Wide-glyph continuation cell: terminal cursor already advanced 2 cols on lead cell
+            continue;
+          }
         }
-        const isWideLead = getDisplayWidth(nc.char) > 1;
+        const safeChar = nc.char === '' ? ' ' : sanitizeCellChar(nc.char);
+        const isWideLead = getDisplayWidth(safeChar) > 1;
         const contChanged =
           isWideLead
           && oldRow !== null
           && x + 1 < newBuf.width
           && !cellsVisuallyEqual(oldRow[x + 1]!, newRow[x + 1]!);
-        if (oldRow && cellsVisuallyEqual(oldRow[x]!, nc) && !contChanged) {
+        if (oldRow && cellsVisuallyEqual(oldRow[x]!, nc) && nc.char !== '' && !contChanged) {
           continue;
         }
 
@@ -1063,7 +1070,6 @@ export class DiffEngine {
           this.lastLink = safeLink;
         }
 
-        const safeChar = sanitizeCellChar(nc.char);
         const charWidth = Math.max(1, getDisplayWidth(safeChar));
         if (lastEmitY === y && lastEmitX === x) {
           parts.push(`${linkOut}${sgrOut}${safeChar}`);

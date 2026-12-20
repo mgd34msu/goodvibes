@@ -447,8 +447,8 @@ function renderFlowchart(
 export function placeDisplayText(base: string[], startCol: number, text: string): void {
   let col = startCol;
   for (const cluster of segmentGraphemes(text)) {
-    const w = graphemeDisplayWidth(cluster);
-    if (w === 0) {
+    const rawW = graphemeDisplayWidth(cluster);
+    if (rawW === 0) {
       if (/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(cluster)) {
         continue;
       }
@@ -476,6 +476,8 @@ export function placeDisplayText(base: string[], startCol: number, text: string)
       }
       continue;
     }
+    const safeCh = sanitizeCellChar(cluster);
+    const w = Math.max(1, graphemeDisplayWidth(safeCh));
     if (col + w > base.length) break;
     if (col >= 0) {
       // Repair any pre-existing wide glyph overwritten at col (either its continuation cell or its lead cell)
@@ -486,7 +488,7 @@ export function placeDisplayText(base: string[], startCol: number, text: string)
       if (w === 2 && col + 1 < base.length && base[col + 1] !== undefined && getDisplayWidth(base[col + 1]!) > 1 && col + 2 < base.length && base[col + 2] === '') {
         base[col + 2] = ' ';
       }
-      base[col] = sanitizeCellChar(cluster);
+      base[col] = safeCh;
       if (w === 2 && col + 1 < base.length) {
         base[col + 1] = '';
       }

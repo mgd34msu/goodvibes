@@ -91,7 +91,7 @@ export interface TriggerOriginSessionRecord {
 
 export interface TriggerEngineOptions {
   readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
-  readonly defaultCwd?: string | undefined;
+  readonly defaultCwd?: string | (() => string | undefined) | undefined;
   readonly maxConcurrentTriggerRuns?: number | undefined;
   readonly originSessionTtlMs?: number | undefined;
   readonly useBubblewrap?: boolean | undefined;
@@ -250,7 +250,7 @@ export class TriggerEngine {
   private readonly streamWatchers = new Map<string, StreamLineProcessor>();
   private readonly activeGrantControllers = new Set<AbortController>();
   private readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
-  private readonly defaultCwd?: string | undefined;
+  private readonly defaultCwd?: string | (() => string | undefined) | undefined;
   private readonly useBubblewrap?: boolean | undefined;
   private readonly boundary?: 'required' | 'host-allowed' | undefined;
   private readonly isolateNetwork?: boolean | undefined;
@@ -1405,7 +1405,7 @@ export function createTriggersModule(
     manifest: {
       id: 'mod-triggers',
       name: 'Event Triggers',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Event-driven trigger rules with jsonpath/regex/jq extractors, stream watchers, and owner-confirmed action grants',
       capabilities: [

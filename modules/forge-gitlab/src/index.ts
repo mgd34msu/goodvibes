@@ -90,6 +90,7 @@ function validateGitLabBaseUrl(raw: string): string {
 export interface GitLabForgeServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
+  readonly hasVaultKey?: ((key: string) => boolean) | undefined;
 }
 
 export class GitLabForgeService {
@@ -110,20 +111,30 @@ export class GitLabForgeService {
   }
 
   private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
+    const vaultHasToken = Boolean(this.options?.hasVaultKey?.('GITLAB_TOKEN'));
     const rawVaultToken = this.options?.vaultSecretResolver?.('GITLAB_TOKEN');
     const rawEnvToken = this.env['GITLAB_TOKEN'];
     if (rawVaultToken !== undefined && /[\r\n\0]/.test(rawVaultToken)) {
       throw new Error('GITLAB_TOKEN contains invalid control characters');
     }
     const vaultToken = rawVaultToken?.trim();
+    if (vaultHasToken && !vaultToken) {
+      throw new Error('GITLAB_TOKEN is configured in the vault but could not be resolved (check external secret provider)');
+    }
     const tokenFromVault = Boolean(vaultToken);
     const token = assertResolvedToken(tokenFromVault ? rawVaultToken : rawEnvToken, 'GITLAB_TOKEN');
+    const vaultHasBase = Boolean(this.options?.hasVaultKey?.('GITLAB_API_BASE'));
     const rawVaultBase = this.options?.vaultSecretResolver?.('GITLAB_API_BASE');
     const rawEnvBase = this.env['GITLAB_API_BASE'];
     if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
       throw new Error('GITLAB_API_BASE contains invalid control characters');
     }
     const vaultBase = rawVaultBase?.trim();
+    if (vaultHasBase && !vaultBase) {
+      throw new Error(
+        'GITLAB_API_BASE is configured in the vault but could not be resolved (check external secret provider); refusing to fall back to https://gitlab.com/api/v4',
+      );
+    }
     const envBase = rawEnvBase?.trim();
     if (tokenFromVault && !vaultBase && envBase) {
       throw new Error(
@@ -228,16 +239,37 @@ export class GitLabForgeService {
     };
   }
 
-  async listPipelineChecks(projectPath: string, ref?: string): Promise<GitLabPipelineCheck[]> {
+  async listPipelineChecks(
+    projectPath: string,
+    ref?: string,
+    options?: { readonly perPage?: number | undefined; readonly latestOnly?: boolean | undefined },
+  ): Promise<GitLabPipelineCheck[]> {
     const encoded = validateProjectPath(projectPath);
-    const qs = ref ? `?ref=${encodeURIComponent(ref)}` : '';
+    const params = new URLSearchParams();
+    if (ref) params.set('ref', ref);
+    if (options?.latestOnly) {
+      params.set('per_page', '1');
+      params.set('order_by', 'id');
+      params.set('sort', 'desc');
+    } else if (options?.perPage !== undefined && Number.isFinite(options.perPage)) {
+      params.set('per_page', String(Math.max(1, Math.min(100, Math.floor(options.perPage)))));
+    }
+    const qs = params.toString() ? `?${params.toString()}` : '';
     const rows = await this.request<unknown>(`/projects/${encoded}/pipelines${qs}`);
-    return (Array.isArray(rows) ? rows.filter(isRecord) : []).map((r) => ({
+    const mapped = (Array.isArray(rows) ? rows.filter(isRecord) : []).map((r) => ({
       id: Number(r['id'] ?? 0),
       status: String(r['status'] ?? ''),
       ref: String(r['ref'] ?? ''),
       webUrl: String(r['web_url'] ?? ''),
     }));
+    if (options?.latestOnly && mapped.length > 1) {
+      let latest = mapped[0]!;
+      for (let i = 1; i < mapped.length; i += 1) {
+        if (mapped[i]!.id > latest.id) latest = mapped[i]!;
+      }
+      return [latest];
+    }
+    return mapped;
   }
 
   async listIssues(projectPath: string, state: 'opened' | 'closed' | 'all' = 'opened'): Promise<GitLabIssue[]> {
@@ -277,7 +309,7 @@ export function createGitLabForgeModule(
     manifest: {
       id: 'forge-gitlab',
       name: 'GitLab Forge',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'forge',
       description: 'GitLab merge requests, pipeline status checks, and issues via GitLab REST API v4',
       capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list'],
@@ -435,19 +467,31 @@ export function createGitLabForgeModule(
           redactLocalText(`Listing GitLab MRs (${(i as { projectPath?: string }).projectPath ?? ''})`).slice(0, 120),
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-          if (options?.isNonOwnerSession?.(toolSessionId)) {
+          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
+          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused gitlab_mrs: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId || callerSessionId;
+          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
             return {
               output: 'Refused gitlab_mrs: non-owner / peer-exposed session cannot access owner GitLab credentials.',
+              isError: true,
+            };
+          }
+          if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
+            return {
+              output: `Refused gitlab_mrs: unknown or closed sessionId "${effectiveSessionId}".`,
               isError: true,
             };
           }
           const p = i as { projectPath: string; state?: 'opened' | 'closed' | 'merged' | 'all' };
           const mrs = await service.listMergeRequests(p.projectPath, p.state ?? 'opened');
           const output = mrs.map((m) => `- !${m.iid} [${m.state}] ${m.title}`).join('\n') || '(no MRs)';
-          if (toolSessionId) {
-            const origin = `gitlab:${p.projectPath.trim()}`;
-            options?.exposure?.record(toolSessionId, 'gitlab', origin);
-            options?.taintLedger?.recordRead(toolSessionId, 'gitlab', origin, output);
+          if (effectiveSessionId) {
+            recordRead(effectiveSessionId, `gitlab:${p.projectPath.trim()}`, output);
           }
           return { output, detail: `${mrs.length} MRs` };
         },

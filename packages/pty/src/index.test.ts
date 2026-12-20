@@ -881,4 +881,77 @@ describe('pty', () => {
     const unisolated = selectBsdSessionOrphansFromRows(unisolatedRows, 200, 100, 'S_OWN').map((p) => p.pid);
     expect(unisolated).toEqual([]);
   });
+
+  test('buffers split 7-bit CSI and charset sequences across chunks so vtScreen redacts cross-row secrets and EOF drops truncated tails', () => {
+    const tokenHead = ['ghp', '_1234567890abcdef'].join('');
+    const tokenTail = '1234567890abcdef1234';
+    const state = { buffer: '', rawTail: '', totalChars: 0 };
+
+    // Split `\x1b[1A` right after `\x1b[1` across chunk 1 -> chunk 2, and split `\x1b[21G` across chunk 2 -> chunk 3
+    const out1 = applyStreamingChunkRedaction(state, `${tokenHead}\n\x1b[1`, 64 * 1024);
+    const out2 = applyStreamingChunkRedaction(state, `A\x1b[21`, 64 * 1024);
+    const out3 = applyStreamingChunkRedaction(state, `G${tokenTail}\n`, 64 * 1024);
+    const outFlush = flushStreamingChunkRedaction(state, 64 * 1024);
+    const combined = `${out1}${out2}${out3}${outFlush}`;
+
+    expect(combined).not.toContain(tokenTail);
+    expect(state.buffer).not.toContain(tokenTail);
+    expect(state.buffer).not.toContain(`${tokenHead}${tokenTail}`);
+
+    // Split 3-byte charset escape (`\x1b(` + `B`) and truncated CSI at EOF (`\x1b[38;5`)
+    const charsetState = { buffer: '', rawTail: '', totalChars: 0 };
+    const c1 = applyStreamingChunkRedaction(charsetState, 'hello\x1b(', 64 * 1024);
+    const c2 = applyStreamingChunkRedaction(charsetState, 'B world\x1b[38;5', 64 * 1024);
+    const cFlush = flushStreamingChunkRedaction(charsetState, 64 * 1024);
+    const cleanText = sanitizeTerminalOutput(`${c1}${c2}${cFlush}`);
+    expect(cleanText).toBe('hello world');
+    expect(charsetState.buffer).not.toContain('38;5');
+  });
+
+  test('sanitizeTerminalOutput handles 8-bit C1 CSI sequences without leaking parameter/final bytes', () => {
+    expect(sanitizeTerminalOutput('\x9b31mhello\x9b0m')).toBe('hello');
+    expect(sanitizeTerminalOutput('abc\x9b1DX')).toBe('abX');
+    expect(sanitizeTerminalOutput('row0\nrow1\x9b1A\x9b1GTOP!')).toBe('TOP!\nrow1');
+    expect(sanitizeTerminalOutput('abc\x9b1')).toBe('abc');
+  });
+
+  test('preserves UTF-16 surrogate pairs across ring-buffer truncation and 16 KiB emitted chunk boundaries', async () => {
+    // 1. Ring-buffer tail slicing never leaves an orphaned low surrogate at index 0
+    const state = { buffer: '', rawTail: '', totalChars: 0 };
+    // 9 ASCII chars + '😀' (2 UTF-16 units) + 8 ASCII chars = 19 chars; truncating to 9 chars would land on the low surrogate
+    applyStreamingChunkRedaction(state, 'aaaaaaaaa😀bbbbbbbb', 9);
+    flushStreamingChunkRedaction(state, 9);
+    const firstCode = state.buffer.charCodeAt(0);
+    expect(firstCode < 0xdc00 || firstCode > 0xdfff).toBe(true);
+    expect(state.buffer).toBe('bbbbbbbb');
+
+    // 2. emitBoundedChunks across 16 KiB boundary never splits a surrogate pair across two pty.output events
+    const emittedChunks: string[] = [];
+    let resolveExited!: () => void;
+    const exited = new Promise<void>((r) => { resolveExited = r; });
+    const mgr = new PtyManager((ev) => {
+      if (ev.type === 'pty.output') emittedChunks.push(ev.chunk);
+      if (ev.type === 'pty.exited') resolveExited();
+    });
+    const cwd = mkdtempSync(join(tmpdir(), 'gv-pty-utf16-'));
+    try {
+      const info = mgr.create({ cwd, shell: '/bin/sh', forcePipe: true });
+      // Place a 4-byte UTF-8 emoji (2 UTF-16 units) right across the 16384 code-unit boundary (16383 'a's + emoji + 'z')
+      const scriptPath = join(cwd, 'emit.js');
+      writeFileSync(scriptPath, `process.stdout.write('a'.repeat(16383) + '😀' + 'z'.repeat(100) + '\\n');\n`, 'utf8');
+      mgr.write(info.ptyId, `${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)}\nexit 0\n`);
+      await exited;
+      expect(emittedChunks.length).toBeGreaterThanOrEqual(2);
+      for (const chunk of emittedChunks) {
+        if (chunk.length === 0) continue;
+        const head = chunk.charCodeAt(0);
+        const tail = chunk.charCodeAt(chunk.length - 1);
+        expect(head < 0xdc00 || head > 0xdfff).toBe(true);
+        expect(tail < 0xd800 || tail > 0xdbff).toBe(true);
+      }
+      expect(emittedChunks.join('')).toContain('😀');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 });

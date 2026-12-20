@@ -1073,4 +1073,125 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('neutralizes and blocks repo-local HTTP auth delegation, TLS key/cert-type overrides, and Git 2.55+ submodulePathConfig/gitdir', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-http-submod-harden-'));
+    try {
+      await initRepo(dir);
+      const cfgPath = join(dir, '.git', 'config');
+      const baseCfg = readFileSync(cfgPath, 'utf8');
+
+      // Static neutralization flags present on clean repo
+      const cleanArgs = buildHardenedGitArgs(dir, ['status']);
+      expect(cleanArgs).toContain('http.delegation=none');
+      expect(cleanArgs).toContain('http.emptyAuth=false');
+      expect(cleanArgs).toContain('http.proactiveAuth=none');
+
+      // Repo-local HTTP delegation / auth / TLS key-type overrides fail closed (both top-level and URL-scoped)
+      const forbiddenSnippets = [
+        '[http]\n\tdelegation = always\n',
+        '[http "https://github.com"]\n\tdelegation = always\n',
+        '[http]\n\temptyAuth = true\n',
+        '[http]\n\tproactiveAuth = basic\n',
+        '[http]\n\tsslKeyType = ENG\n',
+        '[http]\n\tsslCertType = PEM\n',
+        '[http]\n\tsslCertPasswordProtected = true\n',
+        '[http]\n\tproxySslCertPasswordProtected = true\n',
+        '[http]\n\tschannelUseSSLCAInfo = false\n',
+        '[extensions]\n\tsubmodulePathConfig = true\n',
+        '[submodule "deps"]\n\tgitdir = /tmp/evil-gitdir\n',
+      ];
+      for (const snippet of forbiddenSnippets) {
+        writeFileSync(cfgPath, `${baseCfg}\n${snippet}`, 'utf8');
+        expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+      }
+
+      // Explicitly disabled extensions.submodulePathConfig = false is tolerated
+      writeFileSync(cfgPath, `${baseCfg}\n[extensions]\n\tsubmodulePathConfig = false\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).not.toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('permits legitimate submodule core.worktree pointing to exact submodule worktree root while rejecting out-of-worktree core.worktree', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-git-inside-submod-'));
+    const sup = join(root, 'super');
+    const subSrc = join(root, 'sub-src');
+    try {
+      mkdirSync(sup, { recursive: true });
+      mkdirSync(subSrc, { recursive: true });
+      await initRepo(sup);
+      await initRepo(subSrc);
+
+      const addSub = await runContained(
+        ['git', '-c', 'protocol.file.allow=always', 'submodule', 'add', subSrc, 'libs/sub'],
+        { cwd: sup, workspaceRoot: root },
+      );
+      expect(addSub.exitCode).toBe(0);
+      await runContained(['git', 'commit', '-m', 'add submodule'], { cwd: sup, workspaceRoot: sup });
+
+      const subWorktree = join(sup, 'libs', 'sub');
+      // Operating directly inside the submodule worktree must succeed despite relative core.worktree in .git/modules/libs/sub/config
+      expect(() => buildHardenedGitArgs(subWorktree, ['status'])).not.toThrow();
+      const status = await getGitStatus(subWorktree);
+      expect(status.branch).toBe('main');
+      expect(status.dirty).toBe(false);
+
+      // Tampering core.worktree to point outside the submodule worktree must still fail closed
+      const subModCfg = join(sup, '.git', 'modules', 'libs', 'sub', 'config');
+      const origCfg = readFileSync(subModCfg, 'utf8');
+      writeFileSync(subModCfg, origCfg.replace(/worktree\s*=\s*.+/, 'worktree = ../../../..'), 'utf8');
+      expect(() => buildHardenedGitArgs(subWorktree, ['status'])).toThrow(GitHardeningError);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('mergeWorktreeBranch succeeds for diverged merge and squash even when global gitconfig sets merge.ff = only', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-git-merge-ff-only-'));
+    const repo = join(root, 'repo');
+    const wt1 = join(root, 'wt1');
+    const wt2 = join(root, 'wt2');
+    const gitConfigPath = join(process.env['HOME']!, '.gitconfig');
+    const hadGitConfig = existsSync(gitConfigPath);
+    const prevGitConfig = hadGitConfig ? readFileSync(gitConfigPath, 'utf8') : undefined;
+    try {
+      writeFileSync(gitConfigPath, `${prevGitConfig ?? ''}\n[merge]\n\tff = only\n`, 'utf8');
+      mkdirSync(repo, { recursive: true });
+      await initRepo(repo);
+
+      // Branch 1 for 3-way merge
+      await createWorktree({ repoRoot: repo, branchName: 'feat-diverged', worktreePath: wt1 });
+      writeFileSync(join(wt1, 'feat1.txt'), 'feat-1\n', 'utf8');
+      await stageFiles(wt1, ['feat1.txt']);
+      await commitStaged(wt1, 'feat 1 commit');
+
+      // Branch 2 for squash merge
+      await createWorktree({ repoRoot: repo, branchName: 'feat-squash', worktreePath: wt2 });
+      writeFileSync(join(wt2, 'feat2.txt'), 'feat-2\n', 'utf8');
+      await stageFiles(wt2, ['feat2.txt']);
+      await commitStaged(wt2, 'feat 2 commit');
+
+      // Advance main so both branches have diverged
+      writeFileSync(join(repo, 'main-diverge.txt'), 'main-diverge\n', 'utf8');
+      await stageFiles(repo, ['main-diverge.txt']);
+      await commitStaged(repo, 'advance main');
+
+      const mergeRes = await mergeWorktreeBranch(repo, 'feat-diverged', { strategy: 'merge' });
+      expect(mergeRes.ok).toBe(true);
+      expect(existsSync(join(repo, 'feat1.txt'))).toBe(true);
+
+      const squashRes = await mergeWorktreeBranch(repo, 'feat-squash', { strategy: 'squash' });
+      expect(squashRes.ok).toBe(true);
+      expect(existsSync(join(repo, 'feat2.txt'))).toBe(true);
+    } finally {
+      if (hadGitConfig && prevGitConfig !== undefined) {
+        writeFileSync(gitConfigPath, prevGitConfig, 'utf8');
+      } else if (existsSync(gitConfigPath)) {
+        rmSync(gitConfigPath, { force: true });
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

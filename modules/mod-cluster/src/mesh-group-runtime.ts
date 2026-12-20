@@ -1058,10 +1058,6 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
         };
       }
     }
-    const rotated = this.rotateSymmetricKeyInternal({
-      revokePrevious: true,
-      baseAuthority: stagedAuthority,
-    });
     const peerIdsToRevoke = new Set<string>([trimmedTarget, logical]);
     for (const id of revokedSlotIds) {
       peerIdsToRevoke.add(id);
@@ -1070,13 +1066,24 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
         peerIdsToRevoke.add(logicalMemberNodeId(entry));
       }
     }
-    for (const id of peerIdsToRevoke) {
-      this.pendingPeerChallenges.delete(id);
-      this.pendingOutboundClientChallenges.delete(id);
-      this.pendingConfigSnapshotPeers.delete(id);
-      this.fencingSyncEligiblePeers.delete(id);
-      this.transport?.revokePeerAuth?.(id);
-    }
+    const revokeCommittedPeers = (): void => {
+      for (const id of peerIdsToRevoke) {
+        this.pendingPeerChallenges.delete(id);
+        this.pendingOutboundClientChallenges.delete(id);
+        this.pendingConfigSnapshotPeers.delete(id);
+        this.fencingSyncEligiblePeers.delete(id);
+        try {
+          this.transport?.revokePeerAuth?.(id);
+        } catch {
+          // isolate transport revoke errors so remaining peers and election refresh still run
+        }
+      }
+    };
+    const rotated = this.rotateSymmetricKeyInternal({
+      revokePrevious: true,
+      baseAuthority: stagedAuthority,
+      onCommittedAfterBroadcast: revokeCommittedPeers,
+    });
     return { ok: true, keyGeneration: rotated.gen, authorityDelta: rotated.delta };
   }
 
@@ -1154,6 +1161,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     readonly revokePrevious?: boolean | undefined;
     readonly baseMaterial?: PersistedGroupMaterial | undefined;
     readonly baseAuthority?: AuthorityDocument | undefined;
+    readonly onCommittedAfterBroadcast?: (() => void) | undefined;
   }): {
     readonly gen: number;
     readonly delta: SignedAuthorityDelta;
@@ -1185,16 +1193,28 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     this.authority = staged.nextAuthority;
     this.authorityCompactionHorizonMs = staged.nextCompactionHorizonMs;
     this.revokedObservedAtMs = staged.nextRevokedObservedAtMs;
-    this.broadcastSignedAuthorityDelta(staged.delta);
-    if (
-      !this.disposed &&
-      !this.isGroupTransitionInFlight() &&
-      !this.election &&
-      !this.isMemberRevoked(this.nodeId)
-    ) {
-      this.initElection();
-    } else if (!this.disposed && !this.isGroupTransitionInFlight() && this.election) {
-      this.election.refreshPeerVersions();
+    try {
+      this.broadcastSignedAuthorityDelta(staged.delta);
+    } finally {
+      try {
+        options?.onCommittedAfterBroadcast?.();
+      } finally {
+        if (
+          !this.disposed &&
+          !this.isGroupTransitionInFlight() &&
+          !this.election &&
+          !this.isMemberRevoked(this.nodeId)
+        ) {
+          try {
+            this.syncLocalMemberVersionIfNeeded();
+          } catch {
+            // isolate version broadcast failure so election recovery still starts
+          }
+          this.initElection();
+        } else if (!this.disposed && !this.isGroupTransitionInFlight() && this.election) {
+          this.election.refreshPeerVersions();
+        }
+      }
     }
     return { gen: staged.nextGen, delta: staged.delta };
   }

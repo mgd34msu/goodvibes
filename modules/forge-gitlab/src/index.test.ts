@@ -242,4 +242,65 @@ describe('forge-gitlab', () => {
     }
     expect(fetchCalls).toBe(0);
   });
+
+  test('listPipelineChecks latestOnly selects highest pipeline id, hasVaultKey fails closed on unresolved GITLAB_API_BASE, and gitlab_mrs enforces caller/known session checks without polluting exposure', async () => {
+    const seenUrls: string[] = [];
+    const mockFetch = (async (url: string | URL | Request): Promise<Response> => {
+      seenUrls.push(String(url));
+      if (String(url).includes('/pipelines')) {
+        return Response.json([
+          { id: 100, status: 'failed', ref: 'main', web_url: 'https://gitlab.example/p/100' },
+          { id: 101, status: 'success', ref: 'main', web_url: 'https://gitlab.example/p/101' },
+        ]);
+      }
+      return Response.json([{ iid: 1, title: 'Fix', state: 'opened', web_url: 'https://gitlab.example/mr/1', source_branch: 'fix', target_branch: 'main' }]);
+    }) as unknown as typeof fetch;
+
+    const tok = ['gl', 'latest', 'tok', '1234'].join('_');
+    const svc = new GitLabForgeService(mockFetch, { GITLAB_TOKEN: tok });
+    const latest = await svc.listPipelineChecks('acme/app', 'main', { latestOnly: true });
+    expect(latest.map((p) => p.id)).toEqual([101]);
+    expect(seenUrls[0]).toContain('per_page=1');
+
+    // M-18: Vault GITLAB_API_BASE present but flattened to undefined MUST fail closed (never hit public gitlab.com)
+    seenUrls.length = 0;
+    const svcUnresolvedBase = new GitLabForgeService(
+      mockFetch,
+      {},
+      {
+        vaultSecretResolver: (k) => (k === 'GITLAB_TOKEN' ? tok : undefined),
+        hasVaultKey: (k) => k === 'GITLAB_TOKEN' || k === 'GITLAB_API_BASE',
+      },
+    );
+    await expect(svcUnresolvedBase.listMergeRequests('acme/app')).rejects.toThrow(/GITLAB_API_BASE is configured in the vault/i);
+    expect(seenUrls).toEqual([]);
+
+    // M-5: gitlab_mrs honors resolveCallerSessionId & rejects unknown/ephemeral MCP session without recording exposure
+    const recordedExposure: string[] = [];
+    let callerSession: string | undefined = 'peer_sess';
+    const knownSessions = new Set(['owner_sess']);
+    const tools = new Map<string, (input: unknown, ctx?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }>>();
+    const mod = createGitLabForgeModule(svc, {
+      exposure: { record: (sid) => { recordedExposure.push(sid); } },
+      isNonOwnerSession: (sid) => sid === 'peer_sess',
+      isKnownSession: (sid) => knownSessions.has(sid),
+      resolveCallerSessionId: () => callerSession,
+    });
+    await mod.setup({
+      registerRpc: () => {},
+      registerTool: (t: { name: string; execute: (i: unknown, c?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }> }) => {
+        tools.set(t.name, t.execute);
+      },
+    } as never);
+    const tool = tools.get('gitlab_mrs')!;
+    const blockedPeer = await tool({ projectPath: 'acme/app' }, {});
+    expect(blockedPeer.isError).toBe(true);
+    callerSession = undefined;
+    const blockedMcp = await tool({ projectPath: 'acme/app' }, { sessionId: 'mcp_ephemeral_1' });
+    expect(blockedMcp.isError).toBe(true);
+    expect(recordedExposure).toEqual([]);
+    const okOwner = await tool({ projectPath: 'acme/app' }, { sessionId: 'owner_sess' });
+    expect(okOwner.isError).toBeFalsy();
+    expect(recordedExposure).toEqual(['owner_sess']);
+  });
 });

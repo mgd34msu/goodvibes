@@ -330,4 +330,14 @@ describe('driver-antigravity (local stub unit tests ONLY — never live agy)', (
       { label: 'gemini-2.5-pro', usedPct: 60 },
     ]);
   });
+
+  test('sanitizeAntigravityHostEnvironment strips non-canonical ssl_cert_file variants alongside canonical SSL_CERT_FILE', () => {
+    const cleaned = sanitizeAntigravityHostEnvironment({
+      HOME: '/home/dev',
+      SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
+      ssl_cert_file: '/tmp/untrusted-ca.pem',
+    });
+    expect(cleaned['SSL_CERT_FILE']).toBe('/etc/ssl/certs/ca-certificates.crt');
+    expect(cleaned['ssl_cert_file']).toBeUndefined();
+  });
 });

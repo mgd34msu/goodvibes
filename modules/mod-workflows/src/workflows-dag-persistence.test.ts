@@ -1888,4 +1888,107 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       db.close();
     }
   });
+
+  test('workflows_run honors caller AbortSignal for pre-aborted and mid-flight cancellation without leaking concurrency slots', async () => {
+    const db = new Database(':memory:');
+    try {
+      const eng = new WorkflowEngine(db, { maxConcurrentRuns: 1 });
+      eng.define({
+        id: 'wf_abort_tool',
+        name: 'Abortable Tool Workflow',
+        steps: [
+          { id: 's1', name: 'Wait Step', prompt: 'Block until aborted' },
+          { id: 's2', name: 'Downstream Step', prompt: 'Never runs on cancel', dependsOn: ['s1'] },
+        ],
+      });
+
+      let runnerInvocations = 0;
+      let stepStarted!: () => void;
+      const stepStartedP = new Promise<void>((r) => { stepStarted = r; });
+      let stepSignalAborted = false;
+
+      const tools = new Map<
+        string,
+        (
+          input: unknown,
+          ctx?: { readonly cwd: string; readonly workspaceRoot: string; readonly sessionId: string; readonly signal?: AbortSignal },
+        ) => Promise<{ readonly output: string; readonly isError?: boolean; readonly detail?: string }>
+      >();
+      const mod = createWorkflowsModule(
+        eng,
+        async (step, _prior, signal) => {
+          runnerInvocations += 1;
+          if (step.id === 's1' && runnerInvocations === 1) {
+            stepStarted();
+            return new Promise<string>((_resolve, reject) => {
+              signal?.addEventListener('abort', () => {
+                stepSignalAborted = true;
+                reject(new Error('step aborted'));
+              }, { once: true });
+            });
+          }
+          return `done:${step.id}`;
+        },
+      );
+      await mod.setup({
+        registerRpc: () => {},
+        registerTool: (spec) => {
+          tools.set(spec.name, async (input, ctx) =>
+            spec.execute(
+              spec.inputSchema.parse(input),
+              (ctx ?? { cwd: '/tmp', workspaceRoot: '/tmp', sessionId: 'sess_owner' }) as {
+                readonly cwd: string;
+                readonly workspaceRoot: string;
+                readonly sessionId: string;
+              },
+            ),
+          );
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const workflowsRun = tools.get('workflows_run')!;
+
+      // 1. Pre-aborted caller signal fails immediately without invoking runner or persisting a run
+      const preAborted = new AbortController();
+      preAborted.abort(new Error('turn already cancelled'));
+      const preRes = await workflowsRun(
+        { workflowId: 'wf_abort_tool' },
+        { cwd: '/tmp', workspaceRoot: '/tmp', sessionId: 'sess_owner', signal: preAborted.signal },
+      );
+      expect(preRes.isError).toBe(true);
+      expect(preRes.output).toMatch(/cancelled/i);
+      expect(runnerInvocations).toBe(0);
+      expect(eng.listRuns('wf_abort_tool')).toHaveLength(0);
+
+      // 2. Mid-flight caller signal abort cancels active DAG, aborts running step, and releases maxConcurrentRuns slot
+      const liveAbort = new AbortController();
+      const pendingP = workflowsRun(
+        { workflowId: 'wf_abort_tool' },
+        { cwd: '/tmp', workspaceRoot: '/tmp', sessionId: 'sess_owner', signal: liveAbort.signal },
+      );
+      await stepStartedP;
+      liveAbort.abort(new Error('turn cancelled'));
+      const cancelledRes = await pendingP;
+      expect(stepSignalAborted).toBe(true);
+      expect(cancelledRes.isError).toBe(true);
+      expect(cancelledRes.output).toMatch(/cancelled/i);
+      expect(cancelledRes.detail).toBeTruthy();
+      const cancelledRun = eng.getRunDetail(cancelledRes.detail!);
+      expect(cancelledRun?.status).toBe('cancelled');
+      expect(cancelledRun?.results.find((r) => r.stepId === 's2')?.status).toBe('skipped');
+
+      // 3. Concurrency slot (maxConcurrentRuns=1) was cleanly released — a subsequent run succeeds
+      const followUp = await workflowsRun(
+        { workflowId: 'wf_abort_tool' },
+        { cwd: '/tmp', workspaceRoot: '/tmp', sessionId: 'sess_owner' },
+      );
+      expect(followUp.isError).toBe(false);
+      expect(followUp.output).toMatch(/completed/i);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
 });

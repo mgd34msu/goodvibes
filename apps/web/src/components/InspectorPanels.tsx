@@ -317,6 +317,7 @@ export function InspectorPanels(props: {
   activeClientRef.current = client;
   const panelHostGenRef = useRef(0);
   const ghPrReqGenRef = useRef(0);
+  const createPrGenRef = useRef(0);
   const ghChecksReqGenRef = useRef(0);
   const clientHostKeyRef = useRef<{ client: GoodVibesClient; key: number }>({ client, key: 0 });
   if (clientHostKeyRef.current.client !== client) {
@@ -334,6 +335,7 @@ export function InspectorPanels(props: {
       panelHostGenRef.current += 1;
       gitReqGenRef.current += 1;
       ghPrReqGenRef.current += 1;
+      createPrGenRef.current += 1;
       ghChecksReqGenRef.current += 1;
       pluginPanelGenRef.current += 1;
     };
@@ -376,6 +378,7 @@ export function InspectorPanels(props: {
       setCreatingPr(false);
       gitReqGenRef.current += 1;
       ghPrReqGenRef.current += 1;
+      createPrGenRef.current += 1;
       ghChecksReqGenRef.current += 1;
       setGitStatus(null);
       setGitDiff('');
@@ -400,6 +403,7 @@ export function InspectorPanels(props: {
       prevCwdRef.current = activeCwd;
       gitReqGenRef.current += 1;
       ghPrReqGenRef.current += 1;
+      createPrGenRef.current += 1;
       ghChecksReqGenRef.current += 1;
       creatingPrRef.current = false;
       setCreatingPr(false);
@@ -788,7 +792,7 @@ export function InspectorPanels(props: {
             </button>
           ))}
         </div>
-        <button type="button" className="gv-icon-btn" title="Close inspector" onClick={onClose}>
+        <button type="button" className="gv-icon-btn" title="Close inspector" aria-label="Close inspector" onClick={onClose}>
           <X size={15} />
         </button>
       </div>
@@ -1424,10 +1428,10 @@ export function InspectorPanels(props: {
                       const reqPrGen = ++ghPrReqGenRef.current;
                       try {
                         const res = await reqClient.call<{ pullRequests: PullRequestView[] }>('github.pr.list', { owner, repo });
-                        if (!isCurrentHost(reqClient, reqHostGen) || prevCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
+                        if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
                         setPullRequests(res.pullRequests ?? []);
                       } catch (err) {
-                        if (!isCurrentHost(reqClient, reqHostGen) || prevCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
+                        if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
                         notifyRpcErr(err);
                       }
                     }}
@@ -1450,11 +1454,11 @@ export function InspectorPanels(props: {
                           repo,
                           ref: gitStatus?.branch || 'HEAD',
                         });
-                        if (!isCurrentHost(reqClient, reqHostGen) || prevCwdRef.current !== reqCwd || ghChecksReqGenRef.current !== reqChecksGen) return;
+                        if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || ghChecksReqGenRef.current !== reqChecksGen) return;
                         setGhChecks(res.checks ?? []);
                         onNotify(`Loaded ${(res.checks ?? []).length} CI check(s)`, 'info');
                       } catch (err) {
-                        if (!isCurrentHost(reqClient, reqHostGen) || prevCwdRef.current !== reqCwd || ghChecksReqGenRef.current !== reqChecksGen) return;
+                        if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || ghChecksReqGenRef.current !== reqChecksGen) return;
                         notifyRpcErr(err);
                       }
                     }}
@@ -1478,7 +1482,7 @@ export function InspectorPanels(props: {
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
                     const reqCwd = activeCwd;
-                    const reqPrGen = ++ghPrReqGenRef.current;
+                    const reqCreateGen = ++createPrGenRef.current;
                     creatingPrRef.current = true;
                     setCreatingPr(true);
                     try {
@@ -1489,17 +1493,23 @@ export function InspectorPanels(props: {
                         head: prHead.trim() || gitStatus?.branch || 'HEAD',
                         base: prBase.trim() || 'main',
                       });
-                      if (!isCurrentHost(reqClient, reqHostGen) || prevCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
+                      if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || createPrGenRef.current !== reqCreateGen) return;
                       setPrTitle('');
-                      const res = await reqClient.call<{ pullRequests: PullRequestView[] }>('github.pr.list', { owner, repo });
-                      if (!isCurrentHost(reqClient, reqHostGen) || prevCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
-                      setPullRequests(res.pullRequests ?? []);
                       onNotify('Created GitHub pull request', 'success');
+                      const reqListGen = ++ghPrReqGenRef.current;
+                      try {
+                        const res = await reqClient.call<{ pullRequests: PullRequestView[] }>('github.pr.list', { owner, repo });
+                        if (isCurrentHost(reqClient, reqHostGen) && activeCwdRef.current === reqCwd && ghPrReqGenRef.current === reqListGen) {
+                          setPullRequests(res.pullRequests ?? []);
+                        }
+                      } catch {
+                        // PR was already created; preserve success toast even if refresh fails
+                      }
                     } catch (err) {
-                      if (!isCurrentHost(reqClient, reqHostGen) || prevCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
+                      if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || createPrGenRef.current !== reqCreateGen) return;
                       notifyRpcErr(err);
                     } finally {
-                      if (isCurrentHost(reqClient, reqHostGen) && prevCwdRef.current === reqCwd && ghPrReqGenRef.current === reqPrGen) {
+                      if (isCurrentHost(reqClient, reqHostGen) && activeCwdRef.current === reqCwd && createPrGenRef.current === reqCreateGen) {
                         creatingPrRef.current = false;
                         setCreatingPr(false);
                       }
@@ -1521,7 +1531,13 @@ export function InspectorPanels(props: {
               {pullRequests.map((pr) => (
                 <div key={pr.number} className="gv-row-between" style={{ fontSize: 12 }}>
                   <span>#{pr.number} {pr.title}</span>
-                  <button type="button" className="gv-icon-btn" onClick={() => void openExternalUrl(pr.url)}>
+                  <button
+                    type="button"
+                    className="gv-icon-btn"
+                    aria-label={`Open pull request #${pr.number}`}
+                    title={`Open pull request #${pr.number}`}
+                    onClick={() => void openExternalUrl(pr.url)}
+                  >
                     <ExternalLink size={12} />
                   </button>
                 </div>
@@ -1576,13 +1592,13 @@ export function InspectorPanels(props: {
             <div className="gv-row-between">
               <strong>Live Preview</strong>
               <div className="gv-row">
-                <button type="button" className={`gv-icon-btn ${viewportMode === 'desktop' ? 'active' : ''}`} title="Desktop viewport" onClick={() => setViewportMode('desktop')}>
+                <button type="button" className={`gv-icon-btn ${viewportMode === 'desktop' ? 'active' : ''}`} title="Desktop viewport" aria-label="Desktop viewport" onClick={() => setViewportMode('desktop')}>
                   <Monitor size={14} />
                 </button>
-                <button type="button" className={`gv-icon-btn ${viewportMode === 'tablet' ? 'active' : ''}`} title="Tablet viewport" onClick={() => setViewportMode('tablet')}>
+                <button type="button" className={`gv-icon-btn ${viewportMode === 'tablet' ? 'active' : ''}`} title="Tablet viewport" aria-label="Tablet viewport" onClick={() => setViewportMode('tablet')}>
                   <Tablet size={14} />
                 </button>
-                <button type="button" className={`gv-icon-btn ${viewportMode === 'mobile' ? 'active' : ''}`} title="Mobile viewport" onClick={() => setViewportMode('mobile')}>
+                <button type="button" className={`gv-icon-btn ${viewportMode === 'mobile' ? 'active' : ''}`} title="Mobile viewport" aria-label="Mobile viewport" onClick={() => setViewportMode('mobile')}>
                   <Smartphone size={14} />
                 </button>
                 <button

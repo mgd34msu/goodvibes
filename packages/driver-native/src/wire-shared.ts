@@ -8,6 +8,7 @@ import {
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
+  readBoundedTextStrict,
   readBoundedTextStream,
   resolveSafeServiceDestination,
   type DnsLookupFn,
@@ -951,12 +952,34 @@ export async function classifyResponseStream(resp: Response): Promise<{
     },
   });
   const trimmed = prefixText.replace(/^\uFEFF/, '').trimStart();
-  const looksLikeSse = /^(?:event|data|id|retry)\s*:|^:[^\r\n]*\r?\n/i.test(trimmed);
+  const looksLikeSse = /^(?:event|data|id|retry)\s*:|^:[^\r\n]*(?:\r\n|\r|\n)/i.test(trimmed);
   return {
     kind: looksLikeSse ? 'sse' : 'json',
     stream: reconstructed,
     jsonResponse: new Response(reconstructed, { status: resp.status, statusText: resp.statusText, headers: resp.headers }),
   };
+}
+
+/**
+ * Parse a non-SSE HTTP 200 provider JSON response body.
+ * Rejects empty bodies, truncated JSON, and HTML gateway error pages with a retryable
+ * `ProviderHttpError` (HTTP 502) instead of silently succeeding with `{}` or throwing a
+ * non-retryable `SyntaxError`.
+ */
+export async function readWireJsonResponse(
+  resp: Response,
+  maxBytes: number,
+  label: string,
+): Promise<unknown> {
+  const text = await readBoundedTextStrict(resp, maxBytes, label);
+  if (!text.trim()) {
+    throw new ProviderHttpError(`${label} returned an empty response body`, { statusCode: 502 });
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new ProviderHttpError(`${label} returned invalid JSON`, { statusCode: 502 });
+  }
 }
 
 export function isAbortLikeError(err: unknown, signal?: AbortSignal): boolean {

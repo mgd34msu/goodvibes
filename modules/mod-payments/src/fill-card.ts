@@ -220,6 +220,13 @@ function stripAncestorBodyTag(selector: string): string {
   return selector.replace(/(^|>>>|[>+~\s])body(?=\s*(?:[>+~]|\s)(?!\s*$))/gi, '$1');
 }
 
+function splitCamelTokens(value: string): string {
+  return value
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase();
+}
+
 export interface CardTargetControlInfo {
   readonly tag: string;
   readonly name: string;
@@ -250,7 +257,7 @@ export function cardMaterialMayGoInto(fieldName: string, control: CardTargetCont
       return false;
     }
   }
-  const combined = `${control.name} ${stripAncestorBodyTag(control.selector)}`.toLowerCase();
+  const combined = splitCamelTokens(`${control.name} ${stripAncestorBodyTag(control.selector)}`);
   if (UNSAFE_PAYMENT_SELECTOR_RE.test(combined)) return false;
   if (control.cardField === false) return false;
   if (control.cardField === true) return true;

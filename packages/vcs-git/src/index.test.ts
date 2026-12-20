@@ -12,6 +12,7 @@ import {
   isMarkedProductWorktree,
   listGitBranches,
   listWorktrees,
+  pruneOrphanManagedWorktrees,
   removeManagedWorktree,
   removeWorktree,
   restoreHiddenCheckpoint,
@@ -635,6 +636,78 @@ describe('vcs-git', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
       rmSync(v4Wt, { recursive: true, force: true });
+    }
+  });
+
+  test('rejects forged in-worktree product markers, throws on failed git status, rejects orphan targetRef, and honors locked worktrees with damaged .git files', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-git-forge-marker-'));
+    const repo = join(root, 'repo');
+    const otherRepo = join(root, 'other-repo');
+    const userWt = join(root, 'user-wt');
+    const v4WorktreesRoot = join(homedir(), '.goodvibes', 'v4', 'worktrees');
+    const lockedV4Wt = join(v4WorktreesRoot, `gv-test-locked-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    try {
+      mkdirSync(repo, { recursive: true });
+      mkdirSync(otherRepo, { recursive: true });
+      for (const r of [repo, otherRepo]) {
+        await runContained(['git', 'init', '-b', 'main'], { cwd: r, workspaceRoot: r });
+        await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: r, workspaceRoot: r });
+        await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: r, workspaceRoot: r });
+        writeFileSync(join(r, 'README.md'), 'hello\n', 'utf8');
+        await runContained(['git', 'add', '-A'], { cwd: r, workspaceRoot: r });
+        await runContained(['git', 'commit', '-m', 'init'], { cwd: r, workspaceRoot: r });
+      }
+
+      // 1. M-20: Unmarked user worktree attempts to forge an in-worktree `.fake/worktrees/x/goodvibes-created` marker
+      const addUserWt = await runContained(['git', 'worktree', 'add', '-b', 'user-branch', userWt], { cwd: repo, workspaceRoot: root });
+      expect(addUserWt.exitCode).toBe(0);
+      const fakeAdmin = join(userWt, '.fake', 'worktrees', 'x');
+      mkdirSync(fakeAdmin, { recursive: true });
+      writeFileSync(join(fakeAdmin, 'commondir'), '../..\n', 'utf8');
+      writeFileSync(join(fakeAdmin, 'gitdir'), `${join(userWt, '.git')}\n`, 'utf8');
+      writeFileSync(join(fakeAdmin, 'goodvibes-created'), '1\n', 'utf8');
+      writeFileSync(join(userWt, '.git'), `gitdir: ${fakeAdmin}\n`, 'utf8');
+
+      // Rejected both directly (1-arg in-worktree check) and repo-scoped (listWorktrees, removeManagedWorktree, pruneOrphanManagedWorktrees)
+      expect(isMarkedProductWorktree(userWt)).toBe(false);
+      expect(isMarkedProductWorktree(userWt, join(repo, '.git'))).toBe(false);
+      const listed = await listWorktrees(repo);
+      const userEntry = listed.find((w) => !w.isMain);
+      expect(userEntry?.markedByProduct).toBe(false);
+      await expect(removeManagedWorktree(repo, userWt, { force: true })).rejects.toThrow(/missing goodvibes-created/i);
+      const pruned = await pruneOrphanManagedWorktrees(repo, new Set<string>(), { minAgeMs: 0 });
+      expect(pruned.removedWorktreePaths).toEqual([]);
+      expect(existsSync(userWt)).toBe(true);
+
+      // Even a marker forged under a DIFFERENT repo's `.git/worktrees/y` is rejected for `repo`
+      const foreignWt = join(root, 'foreign-wt');
+      await createWorktree({ repoRoot: otherRepo, branchName: 'other-b', worktreePath: foreignWt });
+      expect(isMarkedProductWorktree(foreignWt, join(otherRepo, '.git'))).toBe(true);
+      expect(isMarkedProductWorktree(foreignWt, join(repo, '.git'))).toBe(false);
+
+      // 2. M-21: getGitStatus throws when `git status` fails instead of silently reporting dirty: false
+      const nonGitDir = join(root, 'not-a-repo');
+      mkdirSync(nonGitDir, { recursive: true });
+      await expect(getGitStatus(nonGitDir)).rejects.toThrow(/git status failed/i);
+
+      // 3. L-20: getGitDiff rejects orphan targetRef without baseRef
+      await expect(getGitDiff(repo, undefined, 'head', { targetRef: 'main' })).rejects.toThrow(/requires baseRef/i);
+
+      // 4. L-20: OS-contained removeWorktree fallback refuses locked worktree even when its `.git` file is damaged
+      await createWorktree({ repoRoot: repo, branchName: 'gv/locked-wt', worktreePath: lockedV4Wt });
+      const lockRes = await runContained(['git', 'worktree', 'lock', lockedV4Wt], { cwd: repo, workspaceRoot: repo });
+      expect(lockRes.exitCode).toBe(0);
+      // Corrupt `.git` inside the locked worktree so worktreeAdminDir() returns null
+      writeFileSync(join(lockedV4Wt, '.git'), 'corrupted-gitfile\n', 'utf8');
+      await expect(
+        removeWorktree(repo, lockedV4Wt, true, { useBubblewrap: true, requireOsContainment: false }),
+      ).rejects.toThrow(/locked/i);
+      expect(existsSync(lockedV4Wt)).toBe(true);
+      // Unlock and clean up
+      await runContained(['git', 'worktree', 'unlock', lockedV4Wt], { cwd: repo, workspaceRoot: repo });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(lockedV4Wt, { recursive: true, force: true });
     }
   });
 });

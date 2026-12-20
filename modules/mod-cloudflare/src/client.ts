@@ -975,39 +975,73 @@ export class CloudflareApiClient {
   // Zero Trust Access (Applications, Policies, Service Tokens)
   // -------------------------------------------------------------------------
 
+  private parseAccessAppRecord(
+    app: {
+      id?: string;
+      name?: string;
+      domain?: string;
+      aud?: string;
+      type?: string;
+      session_duration?: string;
+      allowed_idps?: unknown;
+      auto_redirect_to_identity?: unknown;
+    },
+    fallback?: { readonly id?: string; readonly name?: string; readonly domain?: string },
+  ): CloudflareAccessAppRecord {
+    const allowedIdps = Array.isArray(app.allowed_idps)
+      ? app.allowed_idps.filter((idp): idp is string => typeof idp === 'string')
+      : undefined;
+    return {
+      id: String(app.id ?? fallback?.id ?? ''),
+      name: String(app.name ?? fallback?.name ?? ''),
+      domain: String(app.domain ?? fallback?.domain ?? ''),
+      ...(typeof app.aud === 'string' ? { aud: app.aud } : {}),
+      ...(typeof app.type === 'string' ? { type: app.type } : {}),
+      ...(typeof app.session_duration === 'string' ? { sessionDuration: app.session_duration } : {}),
+      ...(allowedIdps !== undefined ? { allowedIdps } : {}),
+      ...(typeof app.auto_redirect_to_identity === 'boolean'
+        ? { autoRedirectToIdentity: app.auto_redirect_to_identity }
+        : {}),
+    };
+  }
+
   async listAccessApplications(accountId: string, filter?: { readonly domain?: string | undefined }): Promise<CloudflareAccessAppRecord[]> {
     const id = assertCloudflareSlug(accountId, 'accountId');
     const query: Record<string, string> = {};
     if (filter?.domain) query['domain'] = assertValidHostname(filter.domain, 'Access application domain');
-    const rows = await this.requestPaginated<{ id?: string; name?: string; domain?: string; aud?: string; type?: string; session_duration?: string }>(
+    const rows = await this.requestPaginated<{
+      id?: string;
+      name?: string;
+      domain?: string;
+      aud?: string;
+      type?: string;
+      session_duration?: string;
+      allowed_idps?: unknown;
+      auto_redirect_to_identity?: unknown;
+    }>(
       `/accounts/${id}/access/apps`,
       { query },
       { maxItems: DEFAULT_PAGINATED_MAX_ITEMS, perPage: 100 },
     );
-    return rows.map((app) => ({
-      id: String(app.id ?? ''),
-      name: String(app.name ?? ''),
-      domain: String(app.domain ?? ''),
-      ...(typeof app.aud === 'string' ? { aud: app.aud } : {}),
-      ...(typeof app.type === 'string' ? { type: app.type } : {}),
-      ...(typeof app.session_duration === 'string' ? { sessionDuration: app.session_duration } : {}),
-    }));
+    return rows.map((app) => this.parseAccessAppRecord(app));
   }
 
   async getAccessApplication(accountId: string, appId: string): Promise<CloudflareAccessAppRecord> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const aId = assertCloudflareSlug(appId, 'appId');
-    const app = await this.request<{ id?: string; name?: string; domain?: string; aud?: string; type?: string; session_duration?: string }>(
+    const app = await this.request<{
+      id?: string;
+      name?: string;
+      domain?: string;
+      aud?: string;
+      type?: string;
+      session_duration?: string;
+      allowed_idps?: unknown;
+      auto_redirect_to_identity?: unknown;
+    }>(
       `/accounts/${accId}/access/apps/${aId}`,
     );
-    return {
-      id: String(app.id ?? aId),
-      name: String(app.name ?? ''),
-      domain: String(app.domain ?? ''),
-      ...(typeof app.aud === 'string' ? { aud: app.aud } : {}),
-      ...(typeof app.type === 'string' ? { type: app.type } : {}),
-      ...(typeof app.session_duration === 'string' ? { sessionDuration: app.session_duration } : {}),
-    };
+    return this.parseAccessAppRecord(app, { id: aId });
   }
 
   async createAccessApplication(accountId: string, input: CloudflareAccessAppInput): Promise<CloudflareAccessAppRecord> {
@@ -1017,7 +1051,16 @@ export class CloudflareApiClient {
     if (!name || name.length > 128) {
       throw new CloudflareControlPlaneError('Invalid Access application name', 'CLOUDFLARE_ACCESS_APP_INVALID', 400);
     }
-    const app = await this.request<{ id?: string; name?: string; domain?: string; aud?: string; type?: string; session_duration?: string }>(
+    const app = await this.request<{
+      id?: string;
+      name?: string;
+      domain?: string;
+      aud?: string;
+      type?: string;
+      session_duration?: string;
+      allowed_idps?: unknown;
+      auto_redirect_to_identity?: unknown;
+    }>(
       `/accounts/${accId}/access/apps`,
       {
         method: 'POST',
@@ -1031,14 +1074,7 @@ export class CloudflareApiClient {
         },
       },
     );
-    return {
-      id: String(app.id ?? ''),
-      name: String(app.name ?? name),
-      domain: String(app.domain ?? domain),
-      ...(typeof app.aud === 'string' ? { aud: app.aud } : {}),
-      ...(typeof app.type === 'string' ? { type: app.type } : {}),
-      ...(typeof app.session_duration === 'string' ? { sessionDuration: app.session_duration } : {}),
-    };
+    return this.parseAccessAppRecord(app, { name, domain });
   }
 
   async updateAccessApplication(
@@ -1053,7 +1089,16 @@ export class CloudflareApiClient {
     if (!name || name.length > 128) {
       throw new CloudflareControlPlaneError('Invalid Access application name', 'CLOUDFLARE_ACCESS_APP_INVALID', 400);
     }
-    const app = await this.request<{ id?: string; name?: string; domain?: string; aud?: string; type?: string; session_duration?: string }>(
+    const app = await this.request<{
+      id?: string;
+      name?: string;
+      domain?: string;
+      aud?: string;
+      type?: string;
+      session_duration?: string;
+      allowed_idps?: unknown;
+      auto_redirect_to_identity?: unknown;
+    }>(
       `/accounts/${accId}/access/apps/${aId}`,
       {
         method: 'PUT',
@@ -1067,14 +1112,7 @@ export class CloudflareApiClient {
         },
       },
     );
-    return {
-      id: String(app.id ?? aId),
-      name: String(app.name ?? name),
-      domain: String(app.domain ?? domain),
-      ...(typeof app.aud === 'string' ? { aud: app.aud } : {}),
-      ...(typeof app.type === 'string' ? { type: app.type } : {}),
-      ...(typeof app.session_duration === 'string' ? { sessionDuration: app.session_duration } : {}),
-    };
+    return this.parseAccessAppRecord(app, { id: aId, name, domain });
   }
 
   async deleteAccessApplication(accountId: string, appId: string): Promise<void> {

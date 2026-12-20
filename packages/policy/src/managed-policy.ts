@@ -622,28 +622,35 @@ function maxAutonomyLevelForPermissionMode(mode: PermissionMode): AutonomyLevel 
       return 'max';
     case 'yolo':
       return 'yolo';
+    default:
+      return 'off';
   }
 }
 
 /**
  * Clamp a requested `PermissionMode` to the strictest ceiling imposed by `policy.limits`
  * (honoring BOTH `maxPermissionMode` and `maxAutonomyLevel`).
+ * Fails closed to `'plan'` on any unrecognized runtime mode or limit string.
  */
 export function applyManagedPolicyToPermissionMode(
   mode: PermissionMode,
   policy: ManagedPolicy | null | undefined,
 ): PermissionMode {
+  if (!Object.hasOwn(PERMISSION_MODE_RANK, mode)) return 'plan';
   const limits = policy?.limits;
   if (!limits) return mode;
 
   let ceiling: PermissionMode = mode;
   if (limits.maxPermissionMode !== undefined) {
+    if (!Object.hasOwn(PERMISSION_MODE_RANK, limits.maxPermissionMode)) return 'plan';
     if (PERMISSION_MODE_RANK[limits.maxPermissionMode] < PERMISSION_MODE_RANK[ceiling]) {
       ceiling = limits.maxPermissionMode;
     }
   }
   if (limits.maxAutonomyLevel !== undefined) {
+    if (!Object.hasOwn(AUTONOMY_LEVEL_RANK, limits.maxAutonomyLevel)) return 'plan';
     const fromAutonomy = autonomyLevelToPermissionMode(limits.maxAutonomyLevel);
+    if (!Object.hasOwn(PERMISSION_MODE_RANK, fromAutonomy)) return 'plan';
     if (PERMISSION_MODE_RANK[fromAutonomy] < PERMISSION_MODE_RANK[ceiling]) {
       ceiling = fromAutonomy;
     }
@@ -654,22 +661,27 @@ export function applyManagedPolicyToPermissionMode(
 /**
  * Clamp a requested `AutonomyLevel` to the strictest ceiling imposed by `policy.limits`
  * (honoring BOTH `maxAutonomyLevel` and `maxPermissionMode`).
+ * Fails closed to `'off'` on any unrecognized runtime level or limit string.
  */
 export function applyManagedPolicyToAutonomyLevel(
   level: AutonomyLevel,
   policy: ManagedPolicy | null | undefined,
 ): AutonomyLevel {
+  if (!Object.hasOwn(AUTONOMY_LEVEL_RANK, level)) return 'off';
   const limits = policy?.limits;
   if (!limits) return level;
 
   let ceiling: AutonomyLevel = level;
   if (limits.maxAutonomyLevel !== undefined) {
+    if (!Object.hasOwn(AUTONOMY_LEVEL_RANK, limits.maxAutonomyLevel)) return 'off';
     if (AUTONOMY_LEVEL_RANK[limits.maxAutonomyLevel] < AUTONOMY_LEVEL_RANK[ceiling]) {
       ceiling = limits.maxAutonomyLevel;
     }
   }
   if (limits.maxPermissionMode !== undefined) {
+    if (!Object.hasOwn(PERMISSION_MODE_RANK, limits.maxPermissionMode)) return 'off';
     const fromMode = maxAutonomyLevelForPermissionMode(limits.maxPermissionMode);
+    if (!Object.hasOwn(AUTONOMY_LEVEL_RANK, fromMode)) return 'off';
     if (AUTONOMY_LEVEL_RANK[fromMode] < AUTONOMY_LEVEL_RANK[ceiling]) {
       ceiling = fromMode;
     }

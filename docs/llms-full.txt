@@ -3,24 +3,34 @@
 Generated from repository docs and live registries (`bun run llms:generate`).
 
 <!-- source: README.md -->
-# GoodVibes
+# GoodVibes v4
 
 [![CI](https://github.com/mgd34msu/goodvibes/actions/workflows/ci.yml/badge.svg)](https://github.com/mgd34msu/goodvibes/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/mgd34msu/goodvibes)](https://github.com/mgd34msu/goodvibes/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Website](https://img.shields.io/badge/goodvibes.sh-website-0a7ea4)](https://goodvibes.sh)
 
-GoodVibes is an autonomous coding agent and personal assistant that runs on your own machine.
+GoodVibes v4.0.0 is an autonomous coding agent and personal assistant that runs on your own machine.
 
-Most AI coding tools live inside a single terminal tab: close the tab and work stops; try to let them run and you either drown in `Allow? [y/N]` prompts or turn safety off completely. GoodVibes is built around a persistent local daemon (`127.0.0.1:4878`), a single event-sourced SQLite log, and a two-model architecture — your frontier model does the real work, while an optional fast decision model (**Jev** / System One) handles routine approvals and guardrails inside real OS sandboxing (`bubblewrap` on Linux, Seatbelt on macOS).
+Most AI coding tools live inside a single terminal tab: close the tab and work stops; try to let them run and you either drown in `Allow? [y/N]` prompts or turn safety off completely. GoodVibes is built around a persistent local daemon (`127.0.0.1:4878`), a single event-sourced WAL SQLite log, and a two-model architecture — your frontier model does the real work, while an optional fast decision model (**Jev** / System One) handles routine approvals and guardrails inside real OS sandboxing (`bubblewrap` / Landlock on Linux, Seatbelt on macOS).
 
-Start a task in the terminal, spin up parallel agents in isolated git worktrees, and keep moving. Steer running sessions from the Web UI or native Tauri Desktop app, approve high-stakes calls from your phone, or check in from Telegram, Slack, Discord, Signal, WhatsApp, or Matrix. Bring your own models — 53 built-in providers (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), automatic same-tier multi-provider failover (`multi/<slug>`), or external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`).
+Start a task in the terminal, spin up parallel agents in isolated git worktrees, and keep moving. Open `http://127.0.0.1:4878/` in your local browser (with seamless loopback auto-connect) or launch the native Tauri v2 Desktop app to steer running sessions, inspect diffs, or use xterm terminals. Approve high-stakes calls from your phone with WebAuthn passkey step-up, connect across machines via E2EE Noise-NK relay, Tailscale, Cloudflare Zero Trust, Peer Links, or Cluster Mesh, or check in from Telegram, Slack, Discord, Signal, WhatsApp, or Matrix.
+
+Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), custom `~/.goodvibes/v4/providers.json` endpoints, automatic same-tier multi-provider failover (`multi/<slug>`), or sandboxed external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`).
+
+See [CHANGELOG.md](CHANGELOG.md) for the complete v4.0.0 release notes.
 
 ---
 
 ## Install
 
-Requires [Bun](https://bun.sh) `>= 1.3.14` (and Rust/Cargo only if building the Tauri desktop shell). Linux and macOS (`x64` / `arm64`).
+Requires [Bun](https://bun.sh) `>= 1.3.14` (and Rust/Cargo only if building the Tauri desktop shell). Supports Linux and macOS (`x64` / `arm64`).
+
+### From a Release (SHA-256 Verified)
+
+```sh
+sh scripts/install.sh [--version <tag|latest>] [--bin-dir <path>]
+```
 
 ### From a Git Checkout
 
@@ -31,7 +41,7 @@ bun install
 ./scripts/install-from-checkout.sh
 ```
 
-This installs `goodvibes` and `goodvibes-daemon` into `~/.local/bin` and stores all v4 state in `~/.goodvibes/v4/`.
+This installs `goodvibes`, `goodvibes-daemon`, and the `goodvibes-agent` compatibility shim into `~/.local/bin` and stores all v4 runtime state in `~/.goodvibes/v4/`.
 
 ```sh
 cd ~/code/my-project
@@ -39,10 +49,10 @@ goodvibes              # unified terminal app (coding, personal assistant, auton
 ```
 
 <details>
-<summary>More install options (release installer, background service, local dev, uninstall)</summary>
+<summary>More install options (background service, Web UI, local dev, uninstall)</summary>
 
-- **Release installer (SHA-256 verified):** `sh scripts/install.sh [--version <tag|latest>] [--bin-dir <path>]`
 - **Background daemon service (`systemd --user` / `launchd`):** `goodvibes service install && goodvibes service start`
+- **Local Web UI:** `goodvibes web --port 4878` and open `http://127.0.0.1:4878/`
 - **Local development:** `bun run validate` (12 CI gates), `bun run dev:daemon`, `bun run dev:cli`, `bun run dev:web`
 - **Uninstall binaries/shims (keeps `~/.goodvibes/`):** `./scripts/uninstall.sh`
 
@@ -58,30 +68,30 @@ One install ships four surfaces backed by the same local daemon, settings, memor
 
 | Surface | Role |
 | --- | --- |
-| **`goodvibes`** | Unified borderless terminal app for coding, personal assistant workflows (mail, calendar, notes, memory, knowledge), parallel worktree agents, checkpoints/rewind, MCP/ACP, and headless `goodvibes run`. ([guide](docs/terminal-app.md)) |
-| **`goodvibes-daemon`** | Always-on local control plane (`127.0.0.1:4878`) holding sessions, schedules, watchers, workflows, chat channels, QR remote pairing, E2EE relay, and multi-machine Cluster Mesh. ([guide](docs/architecture.md)) |
-| **Web UI** | Shared React browser app served by `goodvibes web` and installable on your phone (`goodvibes pair`) for live chat, approvals, fleet steering, xterm PTY, mail, and knowledge. ([guide](docs/web-desktop-and-remote.md)) |
-| **Desktop App** | Native Tauri v2 desktop shell (`apps/desktop`) wrapping the shared Web UI with OS tray, deep links, and daemon lifecycle integration. ([guide](docs/web-desktop-and-remote.md)) |
+| **`goodvibes`** | Unified borderless 2D cell-grid terminal app with 70 declarative slash commands, workspace modals, parallel worktree agents, checkpoints/rewind, MCP/ACP, `--ssh` remote mode, `/hosts` switching, and headless `goodvibes run`. ([guide](docs/terminal-app.md)) |
+| **`goodvibes-daemon`** | Always-on local control plane (`127.0.0.1:4878`) holding WAL SQLite sessions, OS-keychain-backed encrypted secrets, schedules, watchers, workflows, chat channels, QR remote pairing, E2EE Noise-NK relay, Cloudflare Zero Trust, and Cluster Mesh. ([guide](docs/architecture.md)) |
+| **Web UI** | Shared React browser app served at `http://127.0.0.1:4878/` (`goodvibes web`) with local loopback auto-connect and installable as a mobile PWA (`goodvibes pair`) for live chat, approvals, Fleet DAG, Diff Multibuffer, xterm PTY, Phone Node, and multi-host switching. ([guide](docs/web-desktop-and-remote.md)) |
+| **Desktop App** | Native Tauri v2 desktop shell (`apps/desktop`) wrapping the shared Web UI with hardened CSP, deep-link validation, and daemon lifecycle integration. ([guide](docs/web-desktop-and-remote.md)) |
 
 Inside the TUI:
-- `/login` or `/providers` — sign in to OpenAI ChatGPT/Codex (PKCE OAuth), GitHub Copilot (Device Flow), Claude Code, or configure any of the 53 built-in providers
+- `/login` or `/providers` — sign in to OpenAI ChatGPT/Codex (PKCE OAuth), GitHub Copilot (Device Flow), Claude Code, or configure any of the 54 built-in providers
 - `/model` — provider-first picker with live `models.dev` refresh, separated search (`providers`, `multi-provider synthetic`, `models`), and persisted default selection
 - `/settings` — configure Autonomy, Models, Appearance, Context, Workspace, Extensions, Automation, and System
-- `Ctrl+K` — Command Palette · `Shift+Tab` — cycle Autonomy · `Ctrl+O` — Fleet & Agents pane
+- `Ctrl+K` — Command Palette · `Shift+Tab` — cycle Autonomy · `Ctrl+O` — Fleet & Agents pane · `/hosts` — switch daemon hosts
 
 ---
 
 ## Upgrading & Migrating from GoodVibes v3
 
-GoodVibes v4 stores all runtime state under **`~/.goodvibes/v4/`** so major releases stay cleanly separated from v3 (and ready for future major releases):
+GoodVibes v4 stores all runtime state under **`~/.goodvibes/v4/`** so major releases stay cleanly separated from v3 (and `~/.goodvibes/next/` stays reserved strictly for unreleased development branches):
 
 ```text
 ~/.goodvibes/
-  v3/       Archived GoodVibes v3 configuration (moved via --archive-v3)
-  v4/       GoodVibes v4 runtime state (goodvibes.db, secrets.enc, cache/, worktrees/)
+  v3/       Archived GoodVibes v3 configuration (created via --archive-v3)
+  v4/       GoodVibes v4 runtime state (goodvibes.db, secrets.enc, daemon.json, cache/, worktrees/)
 ```
 
-The final v3 codebase is preserved on the [`v3-archive`](https://github.com/mgd34msu/goodvibes/tree/v3-archive) branch.
+The final v3 codebase (`v3.11.1`) is preserved on the [`v3-archive`](https://github.com/mgd34msu/goodvibes/tree/v3-archive) branch.
 
 ### Import Your v3 Data into v4
 
@@ -96,8 +106,8 @@ goodvibes import-v3 --archive-v3
 You can also run the import (with the optional v3 archive toggle) under **Settings → Migration** in the Web UI or Desktop app.
 
 - **Read-only by default & idempotent:** `goodvibes import-v3` never modifies v3 files and uses `INSERT OR IGNORE`, so it is safe to re-run. Passing `--archive-v3` moves loose legacy v3 files into `~/.goodvibes/v3/` while leaving `v4/` and all other versioned directories untouched.
-- **What transfers:** Settings, registered workspaces, companion chat & CLI sessions, memories & knowledge graphs, calendar events, permission rules, owner profile, skills, templates, bookmarks, schedules, workflows, occasions, watchers, notes, and channel profiles.
-- **Re-authenticate secrets:** Encrypted v3 `secrets.enc` files are intentionally not auto-decrypted — sign back in with `/login` or `/providers` after importing.
+- **What transfers:** Settings, registered workspaces, companion chat & CLI sessions, memories & knowledge graphs, calendar events, permission rules, owner profile, skills, templates, bookmarks, schedules, workflows, occasions, watchers, notes, and channel profiles (16 store categories).
+- **Re-authenticate secrets:** Encrypted v3 `secrets.enc` files are intentionally not auto-decrypted — sign back in with `/login` or `/providers` after importing to populate v4's OS-keychain-backed vault.
 
 Full migration details: [docs/migration-v3.md](docs/migration-v3.md).
 
@@ -107,7 +117,7 @@ Full migration details: [docs/migration-v3.md](docs/migration-v3.md).
 
 ### Observable Autonomy & Process Control
 
-Agents run in parallel — in isolated git worktrees when needed — with real hidden-ref checkpoints, rewind, and review loops before code lands. Every agent, hosted harness, contract, watcher, and schedule is tracked by the daemon and controllable with `goodvibes ps`:
+Agents run in parallel — in isolated git worktrees when needed — with hidden-ref checkpoints, rewind, and review loops before code lands. Every agent, hosted harness, contract, watcher, and schedule is tracked by the daemon and controllable with `goodvibes ps`:
 
 ```sh
 goodvibes ps                    # live tree of running agents, schedules, watchers & hosts
@@ -124,17 +134,20 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 | --- | --- | --- |
 | `off` | `plan` | Read-only planning & exploration; writes and mutating commands are refused. |
 | `low` | `ask` | Prompts before writes, shell execution, network egress, and admin actions. |
-| `medium` | `jev-decides` | Optional System One / Jev decision model settles routine calls; uncertain or high-stakes calls ask you. Falls back safely to `ask` when no decision model is configured. |
+| `medium` | `jev-decides` | Optional System One / Jev decision model settles routine calls across 22 security gate / 90 total batteries; uncertain or high-stakes calls ask you. Falls back safely to `ask` when no decision model is configured. |
 | `high` | `jev-decides` | Broader System One / Jev autonomy with elevated thresholds; high-risk and uncertain actions still ask. |
 | `max` | `just-vibes` | High-autonomy execution; keeps OS sandboxing, SSRF guards, and `never-run` hard-deny rails active. |
 | `yolo` | `yolo` | Skips interactive confirmations while keeping built-in and owner `never-run` hard-deny rails, OS sandboxing, and payment-card containment strictly enforced. |
 
 ### Runs Everywhere You Work
 
-- **35 opt-in modules & MCP:** Lazily loaded extensions with live enable/disable toggles (`/modules`), plus out-of-process MCP servers over stdio/HTTP/SSE with OAuth and SHA-256 tool digest pinning.
-- **Chat & mobile:** Pair your phone via QR over LAN, SSH, Tailscale, Cloudflare Tunnel, or E2EE relay (`goodvibes pair`), or connect Telegram, Slack, Discord, Signal, WhatsApp, and Matrix.
-- **Editors & scripts:** Run as an ACP agent in editors (`goodvibes acp`), or script headless runs with `goodvibes run "..." --output json` and deterministic [exit codes](docs/exit-codes.md).
-- **Multi-machine:** Attach over SSH (`goodvibes --ssh <target>`) or link daemons into a multi-machine Cluster Mesh.
+- **35 opt-in modules, MCP & QuickJS plugins:** Lazily loaded extensions with live enable/disable toggles (`/modules`), out-of-process MCP servers over stdio/HTTP/SSE with OAuth 2.1, SHA-256 tool schema pinning, and elicitation, plus Ed25519-signed capability bundles running inside QuickJS-WASM (`goodvibes plugin`).
+- **Chat, mobile & remote access:** Pair your phone via QR (`goodvibes pair`) with WebAuthn passkey step-up and durable Phone Node commands, connect over LAN, Tailscale, Cloudflare Zero Trust, or zero-knowledge E2EE Noise-NK relay (`goodvibes relay serve`), or chat via Telegram, Slack, Discord, Signal, WhatsApp, and Matrix.
+- **Editors & scripts:** Run as an ACP agent in editors (`goodvibes acp`) or an MCP server (`goodvibes mcp serve`), or script headless runs with `goodvibes run "..." --output json` and deterministic [exit codes](docs/exit-codes.md).
+- **Multi-machine:** Attach over SSH (`goodvibes --ssh <target>`), manage multiple hosts concurrently (`MultiEnvironmentConnectionPool` / `/hosts`), or link daemons into a cryptographically authenticated Cluster Mesh.
+
+> [!NOTE]
+> **Antigravity (`agy`) driver status:** `packages/driver-antigravity` is built behind `AgentDriver` and unit-tested strictly against local stubs. Live and E2E execution against Antigravity remains paused pending clarification of Google's Terms of Service and Acceptable Use Policy.
 
 ---
 
@@ -142,18 +155,20 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 
 | Guide | What It Covers |
 | --- | --- |
+| [CHANGELOG.md](CHANGELOG.md) | GoodVibes v4.0.0 release notes and highlights |
+| [SECURITY.md](SECURITY.md) | Supported versions, vulnerability reporting SLA, and v4 security summary |
 | [docs/README.md](docs/README.md) | Complete documentation index |
 | [docs/installation.md](docs/installation.md) | Installing, upgrading, background service setup, Desktop builds, and uninstalling |
 | [docs/migration-v3.md](docs/migration-v3.md) | One-way read-only migration from v3 (`~/.goodvibes/v3/` or `~/.goodvibes/`) to v4 (`~/.goodvibes/v4/`) and `--archive-v3` |
 | [docs/terminal-app.md](docs/terminal-app.md) | Interactive TUI guide, workspace modals, keyboard shortcuts, Work Tree, and themes |
-| [docs/providers-and-models.md](docs/providers-and-models.md) | 53 built-in providers, live `models.dev` refresh, subscription OAuth, synthetic `multi/` pools, and CLI harnesses |
-| [docs/autonomy-and-permissions.md](docs/autonomy-and-permissions.md) | 6-stop Autonomy Slider, System One / Jev decision batteries, `never-run` rails, and exposure taint |
-| [docs/web-desktop-and-remote.md](docs/web-desktop-and-remote.md) | WebUI, Tauri Desktop app, QR pairing, E2EE remote relay, Cloudflare Tunnel, and Cluster Mesh |
-| [docs/modules-and-mcp.md](docs/modules-and-mcp.md) | All 35 opt-in modules, MCP servers/clients, skills, hooks, and plugins |
+| [docs/providers-and-models.md](docs/providers-and-models.md) | 54 built-in providers, custom `providers.json`, live `models.dev` refresh, subscription OAuth, synthetic `multi/` pools, and CLI harnesses |
+| [docs/autonomy-and-permissions.md](docs/autonomy-and-permissions.md) | 6-stop Autonomy Slider, System One / Jev decision batteries, bounded shell AST walker, `never-run` rails, and exposure taint |
+| [docs/web-desktop-and-remote.md](docs/web-desktop-and-remote.md) | Web UI loopback auto-connect, Tauri Desktop app, Multi-Host Pool, QR pairing, Noise-NK E2EE relay, WebAuthn step-up, Cloudflare Zero Trust, Tailscale, Peer Links, Cluster Mesh, and Phone Node |
+| [docs/modules-and-mcp.md](docs/modules-and-mcp.md) | All 35 opt-in modules, MCP pinning/OAuth 2.1/elicitation, skills, hooks, and QuickJS-isolated signed plugins |
 | [docs/cli-flags.md](docs/cli-flags.md) | Complete CLI subcommands, headless `goodvibes run`, and flag reference |
 | [docs/exit-codes.md](docs/exit-codes.md) | Standard process exit codes across all binaries |
-| [docs/architecture.md](docs/architecture.md) | Monorepo layout, spine layering, event sourcing, wire protocol, and 12 CI validation gates |
-| [docs/security.md](docs/security.md) | Threat model, OS sandboxing, SSRF containment, encrypted secrets, 3-tier redaction, and Antigravity (`agy`) driver safety policy |
+| [docs/architecture.md](docs/architecture.md) | Monorepo layout (25 packages, 35 modules, 4 apps), spine layering, event sourcing, wire protocol, and 12 CI validation gates |
+| [docs/security.md](docs/security.md) | Threat model, shell AST walker, OS sandboxing, SSRF containment, OS-keychain vault, streaming secret scrubbing, Git hardening, per-principal isolation, and Antigravity safety policy |
 | [docs/llms-full.txt](docs/llms-full.txt) | Generated single-file reference index for LLMs (`bun run llms:generate`) |
 
 ---
@@ -165,50 +180,60 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 <!-- source: docs/README.md -->
 # GoodVibes v4 Documentation
 
-Welcome to the GoodVibes v4 documentation. Every guide below reflects the live v4 architecture on `main`.
+Welcome to the GoodVibes v4.0.0 documentation. Every guide below reflects the live v4 architecture on `main`. See [CHANGELOG.md](../CHANGELOG.md) for the v4.0.0 release summary and [SECURITY.md](../SECURITY.md) for vulnerability reporting and supported versions.
 
 ## Getting Started
 
-- [Installation & Setup](installation.md) — Installing from release or checkout, managing the background daemon service, Desktop app prerequisites, and uninstalling.
-- [Migrating from GoodVibes v3](migration-v3.md) — One-way, read-only import from v3 (`~/.goodvibes/v3/` or `~/.goodvibes/`) into isolated `~/.goodvibes/v4/` (with optional `--archive-v3`).
+- [Installation & Setup](installation.md) — Installing from release or checkout, managing the background daemon service, local Web UI auto-connect, Desktop app prerequisites, and uninstalling.
+- [Migrating from GoodVibes v3](migration-v3.md) — One-way, read-only import from v3 (`~/.goodvibes/v3/` or `~/.goodvibes/`) into isolated `~/.goodvibes/v4/` (with explicit `--archive-v3` opt-in).
 
 ## Using GoodVibes
 
-- [Terminal App (TUI) Guide](terminal-app.md) — Borderless 2D cell-grid TUI, workspace modals, collision-free keyboard shortcuts, Work Tree inspection, inline shell (`!` / `!!`), and themes.
-- [Providers, Models & Subscriptions](providers-and-models.md) — 53 built-in providers, live `models.dev` catalog refresh, OpenAI ChatGPT/Codex & GitHub Copilot OAuth sign-in, same-tier `multi/<slug>` synthetic failover pools, persisted defaults, and external CLI harnesses.
-- [Autonomy Slider & Permissions](autonomy-and-permissions.md) — 6-stop Autonomy Slider (`off`–`yolo`), 5 permission modes, System One / Jev decision batteries, `never-run` hard safety rails, and exposure taint boundaries.
-- [WebUI, Desktop App, Remote Access & Cluster](web-desktop-and-remote.md) — Shared React WebUI, Tauri v2 Desktop shell, QR device pairing, E2EE remote relay, Cloudflare Tunnel, Tailscale, Peer Links, and Cluster Mesh.
-- [Opt-In Modules, MCP & Extensibility](modules-and-mcp.md) — Directory of all 35 opt-in `defineModule(...)` modules, MCP servers/clients with SHA-256 tool pinning, skills, hooks, and plugins.
+- [Terminal App (TUI) Guide](terminal-app.md) — Borderless 2D cell-grid TUI, workspace modals, 70 declarative slash commands, collision-free keyboard shortcuts, Work Tree inspection, `--ssh` remote workspaces, inline shell (`!` / `!!`), and 14 bundled themes.
+- [Providers, Models & Subscriptions](providers-and-models.md) — 54 built-in providers, custom `~/.goodvibes/v4/providers.json`, live `models.dev` catalog refresh, local runtime discovery, OpenAI ChatGPT/Codex & GitHub Copilot OAuth sign-in, same-tier `multi/<slug>` failover pools, persisted defaults, and all 7 `AgentDriver` harnesses (including the Antigravity pause note).
+- [Autonomy Slider & Permissions](autonomy-and-permissions.md) — 6-stop Autonomy Slider (`off`–`yolo`), 5 permission modes, 22 security gate / 90 total System One / Jev decision batteries, bounded shell AST walker & `ProductReachProbe`, `never-run` hard safety rails, managed policy, and persistent exposure taint boundaries.
+- [WebUI, Desktop App, Remote Access & Cluster](web-desktop-and-remote.md) — Shared React WebUI with local loopback browser auto-connect, Tauri v2 Desktop shell, Multi-Host Connection Pool, QR device pairing, zero-knowledge Noise-NK E2EE relay, WebAuthn passkey step-up, Cloudflare Zero Trust, Tailscale, Peer Links, Cluster Mesh, and Phone Node.
+- [Opt-In Modules, MCP & Extensibility](modules-and-mcp.md) — Directory of all 35 opt-in `defineModule(...)` modules, MCP pinning / OAuth 2.1 / elicitation, skills, hooks, and Ed25519-signed QuickJS-isolated plugin bundles.
 
 ## Reference & Operations
 
-- [CLI Subcommands & Flags](cli-flags.md) — Authoritative reference for `goodvibes`, headless `goodvibes run`, and all flags.
+- [CLI Subcommands & Flags](cli-flags.md) — Authoritative reference for `goodvibes`, headless `goodvibes run`, and all subcommands and flags.
 - [Exit Codes](exit-codes.md) — Standard exit codes across every GoodVibes binary.
-- [Architecture](architecture.md) — Monorepo layout, spine layering, event-sourced WAL SQLite kernel, wire protocol, and all 12 CI validation gates.
-- [Security Model](security.md) — Sandboxing, SSRF/DNS-rebinding containment, 3-tier redaction, encrypted secrets, and Antigravity safety rules.
+- [Architecture](architecture.md) — Monorepo layout (25 packages, 35 modules, 4 apps), spine layering, event-sourced WAL SQLite kernel, wire protocol, and all 12 CI validation gates.
+- [Security Model](security.md) — Bounded shell AST walker, OS sandboxing (`bwrap`/Landlock/Seatbelt), `PolicyGate` + `ProductReachProbe`, `StreamingSecretScrubber`, write-only OS-keychain-backed vault, Git hardening, per-principal WS/SSE/RPC isolation, SSRF containment, and Antigravity safety rules.
 - [Complete LLM Reference (`llms-full.txt`)](llms-full.txt) — Single-file machine-readable documentation index generated by `bun run llms:generate`.
 
 <!-- source: docs/installation.md -->
 # Installation & Setup
 
-GoodVibes v4 runs on **Linux** and **macOS** (`x64` and `arm64`) and stores all runtime state under `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`).
+GoodVibes v4.0.0 runs on **Linux** and **macOS** (`x64` and `arm64`) and stores all runtime state under `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`).
 
 ```text
 ~/.goodvibes/
-  v3/       Archived v3 configuration (or legacy loose files before --archive-v3)
+  v3/       Archived v3 configuration (created via --archive-v3)
   v4/       GoodVibes v4 runtime state (goodvibes.db, secrets.enc, daemon.json, cache/, worktrees/)
   next/     Reserved exclusively for unreleased goodvibes-next development branches
 ```
 
 ---
 
-## Option 1: Install from a Git Checkout (Recommended for Developers)
+## Option 1: Install from a Release (Recommended)
+
+`scripts/install.sh` is POSIX `sh`-compatible with mandatory SHA-256 checksum verification and atomic binary swaps:
+
+```sh
+sh scripts/install.sh [--version <tag|latest>] [--bin-dir <path>] [--from-dir <local-release-dir>] [--yes]
+```
+
+---
+
+## Option 2: Install from a Git Checkout
 
 ### Prerequisites
 
 - [Bun](https://bun.sh) `>= 1.3.14`
 - Git
-- **Linux OS sandbox (recommended):** `bubblewrap` (`bwrap`)
+- **Linux OS sandbox (recommended):** `bubblewrap` (`bwrap`), with automatic Linux Landlock fallback on Landlock-enabled kernels
 - **Desktop shell only (optional):** Rust toolchain (`stable` + `clippy`), plus on Linux: `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `pkg-config`
 
 ### Install Shims
@@ -222,26 +247,17 @@ bun install
 
 This creates executable shims in `~/.local/bin` (override with `GOODVIBES_BIN_DIR`):
 
-- `goodvibes` — Unified interactive TUI & CLI (`apps/cli/src/index.ts`, with `goodvibes-agent` kept as a compatibility alias for `goodvibes --agent`)
+- `goodvibes` — Unified interactive TUI & CLI (`apps/cli/src/index.ts`)
+- `goodvibes-agent` — Compatibility alias for `goodvibes --agent` (`apps/cli/src/agent-alias.ts`)
 - `goodvibes-daemon` — Local background daemon server (`apps/daemon/src/index.ts`)
 
 Ensure `~/.local/bin` is on your `PATH`.
 
 ---
 
-## Option 2: Remote Release Installer
-
-For published releases, `scripts/install.sh` is POSIX `sh`-compatible with mandatory SHA-256 checksum verification and atomic binary swaps:
-
-```sh
-sh scripts/install.sh [--version <tag|latest>] [--bin-dir <path>] [--from-dir <local-release-dir>] [--yes]
-```
-
----
-
 ## First-Time Launch & Onboarding
 
-1. **Start the daemon** (or let `goodvibes` auto-start an embedded/local daemon):
+1. **Start the daemon** (or let `goodvibes` auto-start a local daemon):
    ```sh
    goodvibes daemon
    ```
@@ -253,10 +269,15 @@ sh scripts/install.sh [--version <tag|latest>] [--bin-dir <path>] [--from-dir <l
    ```sh
    goodvibes
    ```
-3. **Authenticate a provider or subscription:**
-   - Run `/login` (or `/providers`) inside the TUI to sign in via **OpenAI ChatGPT / Codex OAuth**, **GitHub Copilot Device Flow**, **Claude Code**, or to store an encrypted API key for any of the 53 built-in providers.
+3. **Or open the Local Web UI:**
+   ```sh
+   goodvibes web --port 4878 --open
+   ```
+   Opening `http://127.0.0.1:4878/` from a local browser connects automatically via loopback same-origin bootstrap without manually copying bearer tokens.
+4. **Authenticate a provider or subscription:**
+   - Run `/login` (or `/providers`) inside the TUI to sign in via **OpenAI ChatGPT / Codex OAuth**, **GitHub Copilot Device Flow**, **Claude Code**, or to store an encrypted API key for any of the **54 built-in providers** (or custom providers in `~/.goodvibes/v4/providers.json`).
    - Run `/model` to pick your default model (automatically persisted in `model.default` across restarts).
-   - Run `/setup` for the guided multi-topic Onboarding Wizard.
+   - Run `/setup` (or `goodvibes setup`) for the guided multi-topic Onboarding Wizard.
 
 ---
 
@@ -269,6 +290,7 @@ goodvibes service print      # Inspect the generated service unit/plist
 goodvibes service install    # Install the user service
 goodvibes service start      # Start the background daemon
 goodvibes service status     # Check daemon reachability and service status
+goodvibes service check      # Verify installed unit/plist health
 goodvibes service restart    # Restart after an upgrade
 goodvibes service stop       # Stop the service
 goodvibes service uninstall  # Remove the user service
@@ -292,6 +314,18 @@ bun run dev:web
 
 ---
 
+## Shell Completions
+
+Generate completions for Bash, Zsh, or Fish:
+
+```sh
+goodvibes completion bash
+goodvibes completion zsh
+goodvibes completion fish
+```
+
+---
+
 ## Environment Variables
 
 | Variable | Purpose |
@@ -310,7 +344,8 @@ bun run dev:web
 goodvibes status
 goodvibes doctor
 goodvibes doctor routing
-goodvibes doctor explain
+goodvibes doctor hooks
+goodvibes doctor explain "rm -rf build"
 goodvibes doctor --strict
 ```
 
@@ -329,7 +364,7 @@ To also remove v4 state, delete `~/.goodvibes/v4/` (or your custom `$GOODVIBES_H
 <!-- source: docs/terminal-app.md -->
 # Terminal App (TUI) Guide
 
-GoodVibes v4 ships a single unified terminal application (`goodvibes`) backed by a 2D cell-grid ANSI compositor, borderless workspace modals, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
+GoodVibes v4.0.0 ships a single unified terminal application (`goodvibes`) backed by a 2D cell-grid ANSI compositor, borderless workspace modals, **70 declarative slash commands**, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
 
 ---
 
@@ -338,9 +373,9 @@ GoodVibes v4 ships a single unified terminal application (`goodvibes`) backed by
 ```sh
 goodvibes                    # Full-screen interactive TUI
 goodvibes --agent            # Launch directly with the Agent/Autonomy & Fleet cockpit pane open
-goodvibes --inline           # Inline scrolling REPL mode (no alternate screen)
-goodvibes --accessible       # Screen-reader / accessible TTY mode
-goodvibes --ssh user@host    # Remote SSH workspace session
+goodvibes --inline           # Inline scrolling REPL mode (no alternate screen; alias: --no-alt-screen)
+goodvibes --accessible       # Screen-reader / accessible TTY mode (implies --inline and --no-color)
+goodvibes --ssh user@host    # Remote SSH workspace session (native driver, remote-only isolation)
 goodvibes --standalone       # Isolated ephemeral in-process daemon (no shared state)
 ```
 
@@ -348,22 +383,24 @@ goodvibes --standalone       # Isolated ephemeral in-process daemon (no shared s
 
 ## Screen Layout & Chat Ergonomics
 
-- **Header**: Single gradient status row showing version, session title, and live daemon connection state.
-- **Bottom-aligned Transcript**: User prompts render in a tinted accent card; assistant replies stream live with syntax-highlighted code blocks and optional token usage (`display.showUsage`).
+- **Header**: Single gradient status row showing version, session title, active host, and live daemon connection state.
+- **Bottom-Aligned Transcript**: User prompts render in a tinted accent card; assistant replies stream live with syntax-highlighted code blocks, Mermaid diagrams, inline images, and optional token usage (`display.showUsage`).
 - **On-Demand Work Tree**: Plain chat turns keep the transcript clean with zero duplicate summary boxes. When tools execute or child subagents spawn, a multi-lane git-graph Work Tree renders foldable beads that can be focused with `Alt+Up`.
 - **Borderless Composer & Status Footer**: Multi-line input box with `@file` completion, bracketed paste folding, Autonomy Slider pill (`Shift+Tab`), context usage indicator, active model, and Command Palette hint (`Ctrl+K`).
 
 ---
 
-## Interactive Workspace Modals
+## Interactive Workspace Modals & Slash Commands
 
-Every management slash command opens a live, borderless two-column modal instead of dumping raw text walls:
+Every management slash command opens a live, borderless two-column modal instead of dumping raw text walls. Press `Ctrl+K` (or `/menu`) to fuzzy-search all **70 declarative slash commands** or run `/help all` to list them.
+
+### Workspace Modals
 
 | Command | Modal | What You Can Do |
 | --- | --- | --- |
-| `/settings` | **Settings** | Fixed-height two-pane settings across Autonomy, Models, Appearance, Context, Workspace, Extensions, Automation, and System with inline sliders & toggles |
-| `/model`, `/models` | **Model Workspace** | Provider-first browser (`Multi-Provider Synthetic`, configured, and catalog providers), strict separated search, live `Ctrl+R` refresh, and automatic `model.default` persistence |
-| `/providers`, `/login` | **Providers & Auth** | Subscription OAuth sign-in (`openai-codex`, `github-copilot`, `claude-code`), encrypted API key entry, local runtime probes, and live refresh |
+| `/settings` (`/config`) | **Settings** | Fixed-height two-pane settings across Autonomy, Models, Appearance, Context, Workspace, Extensions, Automation, and System with inline sliders & toggles |
+| `/model` (`/models`) | **Model Workspace** | Provider-first browser (`Multi-Provider Synthetic`, configured, and catalog providers), strict separated search, live `Ctrl+R` refresh, and automatic `model.default` persistence |
+| `/providers`, `/login` | **Providers & Auth** | Subscription OAuth sign-in (`openai-codex`, `github-copilot`, `claude-code`), encrypted API key entry across all 54 built-in + custom providers, local runtime probes, and live refresh |
 | `/drivers`, `/driver` | **Agent Drivers & Harnesses** | Switch between GoodVibes Native and external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`) with automatic `drivers.default` persistence |
 | `/autonomy`, `/mode` | **Autonomy Slider** | 6-stop Autonomy Slider (`off`, `low`, `medium`, `high`, `max`, `yolo`) with explicit YOLO confirmation |
 | `/permissions`, `/rules`, `/exposure` | **Permissions & Safety** | Inspect/revoke durable allow/deny rules, add/remove `never-run` hard-deny patterns, and clear session taint exposure |
@@ -371,17 +408,27 @@ Every management slash command opens a live, borderless two-column modal instead
 | `/context`, `/compact` | **Context & Compaction** | Inspect token usage breakdown, trigger compaction, or restore a saved compaction snapshot |
 | `/mcp` | **MCP Workspace** | Browse, add (`Ctrl+N`), edit (`Ctrl+E`), remove (`Ctrl+D`), import `.mcp.json` (`Ctrl+O`), and reload (`Ctrl+R`) MCP servers |
 | `/modules` | **Opt-In Modules** | Search and live-toggle all 35 opt-in modules |
-| `/sessions` | **Sessions** | Search, inspect branch/message metadata, switch sessions, or create a new session (`Ctrl+N`) |
-| `/theme` | **Theme Picker** | Live-preview 12+ bundled themes plus `auto` / `system` terminal palette probing |
+| `/sessions` (`/ls`) | **Sessions** | Search, inspect branch/message metadata, switch sessions, or create a new session (`Ctrl+N`) |
+| `/theme` (`/themes`) | **Theme Picker** | Live-preview 14 bundled themes (`goodvibes-dark`, `goodvibes-neon`, `dracula`, `nord`, `catppuccin`, `tokyo-night`, `gruvbox`, `solarized-dark`, `solarized-light`, `one-dark`, `monokai`, `rosepine`, `github-dark`, `github-light`) plus `auto` / `system` terminal palette probing |
 | `/effort` | **Reasoning Effort** | Set persisted `model.reasoningEffort` (`none`, `low`, `medium`, `high`, `max`) |
-| `/help` or `?` | **Keyboard Shortcuts** | Two-column reference of all navigation, Work Tree, and slash shortcuts |
+| `/setup` (`/onboarding`) | **Onboarding & Setup Wizard** | Guided first-run provider, model, and workspace setup |
+| `/bookmarks` | **Bookmarks & Saved Blocks** | Browse, copy, and manage saved transcript snippets |
+| `/help` (`/?`) | **Keyboard Shortcuts** | Two-column reference of all navigation, Work Tree, and slash shortcuts |
 | `/memory`, `/knowledge`, `/skills`, `/hooks`, `/workflows`, `/schedules`, `/channels`, `/templates`, `/browser`, `/ssh`, `/cluster`, `/worktrees`, `/work`, `/checkpoint list` | **Resource Inspectors** | Searchable two-column live inspectors with per-item detail panes and in-place actions (`Enter`, `Ctrl+D`, `Ctrl+R`) |
+
+### Additional Daily-Driver & Power Slash Commands
+
+- **Session & Turn Control**: `/new`, `/clear`, `/switch` (`/resume`), `/rename`, `/delete`, `/fork`, `/tree`, `/undo`, `/redo`, `/retry`, `/rewind`, `/steer`, `/queue`, `/copy`, `/cost` (`/usage`), `/export`, `/search`
+- **Fleet & Multi-Host**: `/fleet`, `/agent`, `/delegate`, `/hosts` (`/host` — list discovered cluster hosts or switch the active daemon host)
+- **Workspace & Checkpoints**: `/checkpoint [create|list|restore <id>]`, `/rollback <checkpointId>`, `/worktrees`
+- **Permissions & Secrets**: `/approve <id>`, `/deny <id>`, `/secret` (sensitive arguments are automatically redacted from command history)
+- **Plugins & System**: `/panels` (`/panel` — list, render, or invoke actions on plugin UI panels), `/reload` (hot-reload plugins and refresh daemon state), `/tailscale`, `/bug`, `/status`, `/update`, `/quit` (`/exit`)
 
 ---
 
 ## Keyboard Shortcuts
 
-Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json`.
+Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json` with conflict detection and leader-chord support.
 
 ### Global & Composer
 
@@ -425,16 +472,17 @@ Every modal with a live search box routes **all printable characters directly in
 
 ---
 
-## Inline Shell Commands & `@file` Mentions
+## Inline Shell Commands, `@file` Mentions & `--ssh` Isolation
 
-- **`!<command>`** — Runs `<command>` through the OS sandbox (`runContained`), displays redacted output, and attaches a bounded `<shell_context>` block to your next prompt.
+- **`!<command>`** — Runs `<command>` through the OS sandbox (`runContained`), displays redacted output, and attaches a bounded `<shell_context>` block to your next prompt (when `--ssh` is active, executes on the remote SSH host).
 - **`!!<command>`** — Runs `<command>` locally without attaching its output to the next prompt.
 - **`@path/to/file`** — Autocompletes workspace paths on `Tab` and expands safe in-workspace file contents into the turn.
+- **`--ssh <destination>` Remote-Only Isolation** — Restricts sessions to the `native` driver so all tools run remotely over SSH and disables local-only actions (`/diff`, `/checkpoint`, `/worktrees`, `/delegate`, `/mcp`, `/modules`, `/hosts`, `/reload`) that would otherwise touch the local machine.
 
 <!-- source: docs/providers-and-models.md -->
 # Providers, Models & Subscriptions
 
-GoodVibes v4 supports **53 built-in native providers**, live model catalog discovery, **same-tier multi-provider synthetic failover pools**, native subscription OAuth, and **6 external CLI harnesses** behind one unified `AgentDriver` interface.
+GoodVibes v4.0.0 supports **54 built-in native providers**, custom user-defined providers (`~/.goodvibes/v4/providers.json`), live model catalog discovery, local loopback runtimes, **same-tier multi-provider synthetic failover pools**, native subscription OAuth, and **6 additional drivers** behind one unified `AgentDriver` interface (7 drivers total).
 
 ---
 
@@ -443,9 +491,32 @@ GoodVibes v4 supports **53 built-in native providers**, live model catalog disco
 `ModelCatalogService` (`packages/driver-native/src/model-catalog-service.ts`) keeps the catalog current automatically:
 
 1. **`models.dev` live sync**: Fetches `https://models.dev/api.json` with a 24-hour TTL, `ETag` / `304 Not Modified` revalidation, and an atomic disk cache at `~/.goodvibes/v4/cache/model-catalog.json`.
-2. **Parallel live `/models` discovery**: Queries configured providers (OpenAI-compatible `/models`, Anthropic `/v1/models`, Gemini `/v1beta/models`, OpenAI Codex `/codex/models?client_version=4.0.0`, AWS Bedrock, Google Vertex AI) and caches per-provider results under `~/.goodvibes/v4/cache/provider-models/`.
-3. **Local loopback runtime probing**: Discovers running local models on **Ollama**, **LM Studio**, **llama.cpp**, **vLLM**, and **SGLang** (`free` / local tier — never misclassified as paid subscriptions).
+2. **Parallel live `/models` discovery**: Queries configured providers (OpenAI-compatible `/models`, Anthropic `/v1/models`, Gemini `/v1beta/models`, OpenAI Codex `/codex/models`, AWS Bedrock, Google Vertex AI) and caches per-provider results under `~/.goodvibes/v4/cache/provider-models/`.
+3. **Local loopback runtime probing**: Discovers running local models on **Ollama** (`127.0.0.1:11434`), **LM Studio** (`127.0.0.1:1234`), **llama.cpp** (`127.0.0.1:8080`), **vLLM** (`127.0.0.1:8000`), and **SGLang** (`127.0.0.1:30000`) (`free` / local tier — never misclassified as paid subscriptions).
 4. **On-demand refresh**: Press `Ctrl+R` inside `/model` or `/providers`, or click **Refresh** in WebUI / Desktop.
+
+### Custom Providers (`~/.goodvibes/v4/providers.json`)
+
+Add private gateways, self-hosted inference servers, or OpenAI/Anthropic/Gemini-compatible endpoints in `~/.goodvibes/v4/providers.json` (JSON array or `{ "providers": [...] }`):
+
+```json
+{
+  "providers": [
+    {
+      "id": "my-gateway",
+      "displayName": "Internal Model Gateway",
+      "protocol": "openai",
+      "baseUrl": "https://models.example.internal/v1",
+      "apiKeyEnv": "MY_GATEWAY_API_KEY",
+      "defaultModels": ["my-gateway/coder-large"]
+    }
+  ]
+}
+```
+
+- Supported `protocol` values: `"openai"` (default), `"anthropic"`, or `"gemini"`.
+- Set `"localOnly": true` for loopback-only servers.
+- Custom provider IDs must not collide with built-in provider IDs, the reserved `multi` prefix, or contain `/`, `:`, or whitespace. All base URLs pass canonical service-URL SSRF validation.
 
 ### Provider-First Navigation & Separated Search
 
@@ -501,24 +572,24 @@ All four native streaming adapters (`openai`, `openai-responses`, `anthropic`, `
 
 ## Unified `AgentDriver` Harnesses & Concurrent Routing
 
-GoodVibes supports 7 drivers behind one `AgentDriver` contract:
+GoodVibes supports **7 drivers** behind one `AgentDriver` contract:
 
 | Driver ID | Role |
 | --- | --- |
-| `native` | GoodVibes Native engine (default for all unmapped providers) |
+| `native` | GoodVibes Native engine (default for all unmapped providers; supports all 54 built-in + custom providers) |
 | `claude-code` | Sandboxed Claude Code CLI harness |
 | `codex` | Sandboxed OpenAI Codex CLI harness |
 | `opencode` | Sandboxed OpenCode CLI harness |
 | `muse` | Sandboxed Muse CLI harness |
-| `acp` | Bidirectional ACP (Agent Client Protocol) driver |
-| `antigravity` | Built behind `AgentDriver`, unit-tested against local stubs only; **live/E2E disabled** pending Google ToS/AUP clarification |
+| `acp` | Bidirectional ACP (Agent Client Protocol) JSON-RPC 2.0 driver |
+| `antigravity` | Built behind `AgentDriver` and unit-tested against local stubs only; **live and E2E execution paused** pending Google Terms of Service and Acceptable Use Policy clarification |
 
 Per-provider routing (`drivers.providers` / `drivers.setProvider`) lets you route e.g. `anthropic` to `claude-code` and `openai` to `codex` concurrently while strictly blocking cross-vendor account-ban routing (such as sending Anthropic models through a Codex harness).
 
 <!-- source: docs/autonomy-and-permissions.md -->
 # Autonomy Slider, Permissions & System One / Jev
 
-GoodVibes v4 governs every tool call, shell command, file edit, network request, browser action, payment action, and memory promotion through a unified **PolicyGate** backed by a 6-stop **Autonomy Slider** and a model-agnostic **System One / Jev** decision engine.
+GoodVibes v4.0.0 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion through a unified **PolicyGate** backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine.
 
 ---
 
@@ -532,103 +603,146 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 | `low` | `ask` | Prompts the owner before writes, shell execution, network egress, and admin actions |
 | `medium` | `jev-decides` | System One / Jev evaluates routine decisions; unsure or high-stakes actions ask the owner |
 | `high` | `jev-decides` | Broader System One / Jev autonomy with elevated thresholds; high-risk and uncertain actions still ask |
-| `max` | `just-vibes` | High-autonomy execution; still enforces OS sandbox, SSRF guards, and `never-run` hard-deny rails |
-| `yolo` | `yolo` | Skips interactive confirmations (requires explicit opt-in confirmation in UI); **built-in and owner `never-run` hard-deny rails remain strictly enforced** |
+| `max` | `just-vibes` | High-autonomy execution; still enforces OS sandbox, SSRF guards, `ProductReachProbe`, and `never-run` hard-deny rails |
+| `yolo` | `yolo` | Skips interactive confirmations (requires explicit opt-in confirmation in UI); **built-in and owner `never-run` hard-deny rails, OS sandboxing, and payment-card containment remain strictly enforced** |
 
 ---
 
-## System One / Jev Decision Engine (`packages/judgment`)
+## System One / Jev Decision Engine (`@goodvibes/judgment` & `@goodvibes/policy`)
 
-GoodVibes does not lock governance to a single vendor. You can point System One at hosted Jev or any self-hosted OpenAI-compatible decision model (`decision.baseUrl`, `decision.model`, `decision.lowStakesBaseUrl`, `decision.fallbacks`):
+GoodVibes does not lock governance to a single vendor. You can point System One at hosted Jev or any self-hosted OpenAI-compatible decision model (`decision.baseUrl`, `decision.model`, `decision.lowStakesBaseUrl`, `decision.fallbacks`).
 
-### Decision Batteries (22 Security Gate / 89 Platform Batteries)
+### Decision Batteries (22 Security Gate / 90 Platform Batteries)
 
-GoodVibes ships **22 security gate batteries** (`gateRegistry`) and **89 total System One decision batteries** (`platformDecisionRegistry`) across 19 domains, including:
+GoodVibes ships **22 core security gate batteries** (`gateRegistry`) and **90 total registered System One decision batteries** (`platformDecisionRegistry`) across platform and module domains:
 
 - **Core security gates (`engine.gate.*`, `engine.security.*`, `engine.redaction.*`, `config.credential-key`)**: Execution purpose, risk family, side effects, policy breadth, sandbox needs/advisories, autonomous disposition, read scope, ledger arguments, link hosts, content derivation, payment-card fields/talk, credential headers, and export privacy.
 - **Daemon & runtime (`engine.daemon.*`, `engine.core.*`, `engine.compaction.*`, `engine.llm.*`, `engine.state.*`, `engine.tools.*`)**: Inbound message & approval-reply triage, surface control, response completion, context compaction fidelity/retention, routing, and tool safety.
-- **Module domains (`engine.browser.*`, `engine.payments.*`, `engine.contracts.*`, `engine.knowledge.*`, `engine.memory.*`, `engine.email.*`, `engine.hooks.*`, `engine.occasions.*`, `engine.owner-profile.*`)**: Browser action safety & credential-page detection, guarded payment checks, deliverable judging, memory/knowledge promotion, and personal-ops guardrails.
+- **Module domains (`engine.browser.*`, `engine.payments.*`, `engine.contracts.*`, `engine.knowledge.*`, `engine.memory.*`, `engine.email.*`, `engine.hooks.*`, `engine.occasions.*`, `engine.owner-profile.*`)**: Browser action safety & credential-page detection, guarded payment checks (`engine.payments.fused-checkout`), deliverable judging (`engine.contracts.fused-deliverable-review`), memory/knowledge promotion, and personal-ops guardrails.
 
 ### Fail-Safe & Model-Free Fallback
 
 - Confident negative readings **deny**.
 - Unsure, timed-out, or unavailable readings **fail safe to `ask`**.
-- When no System One / Jev model is configured in `medium` / `high` (`jev-decides`), GoodVibes automatically falls back to safe mode: read-only operations proceed, while writes, shell exec, network egress, and admin actions fail safe to `ask`.
+- When no System One / Jev model is configured in `medium` / `high` (`jev-decides`), GoodVibes automatically falls back to safe mode: read-only operations proceed, while writes, shell execution, network egress, and admin actions fail safe to `ask`.
 - Calibrate local decision models with `bun scripts/calibrate.ts`.
 
 ---
 
-## Hard Safety Rails & Durable Rules
+## Bounded Shell AST Walker, `ProductReachProbe` & Hard Safety Rails
+
+### Bounded Shell AST Walker (`packages/policy/src/shell-ast/`)
+
+Before any shell command is evaluated or executed, `walkShellCommand` parses it with a bounded AST tokenizer and walker:
+
+- Unwraps nested wrappers and inline execution chains (`sudo`, `env`, `sh -c`, `bash -c`, `zsh -c`, `eval`, `xargs`, `find -exec`, `parallel`, `nohup`, `nice`, `time`, `command`, `exec`, `systemd-run`, `strace`).
+- Tracks shell variable assignments, arithmetic/parameter expansions, `$(...)` / backtick substitutions, unquoted heredocs, redirections, `cd`/`pushd` working directory transitions, and bounded local shell script reads.
+- Marks opaque control flow or unreadable scripts conservatively so policy evaluation fails safe rather than bypassing checks.
+
+### `ProductReachProbe` (`packages/policy/src/product-reach.ts`)
+
+`ProductReachProbe` inspects parsed commands, file paths, container bind mounts, `tar`/`rsync`/`socat`/remote-shell arguments, inline interpreters (`python`, `node`, `bun`, `perl`, `ruby`, `awk`, `sed`), and environment mutations to detect attempts to reach or tamper with GoodVibes state directories (`~/.goodvibes/`), vault files, daemon credentials, or policy configuration.
 
 ### Owner & Built-In `never-run` Rail
 
 Catastrophic command patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw block-device `dd`/redirection, `chmod -R 777 /`) and custom owner patterns registered via `/permissions` (`permissions.neverRun.add`) are **unconditionally denied across every autonomy level — including `yolo`**.
 
-Commands are parsed and unwrapped through nested wrappers (`sudo`, `env`, `sh -c`, `bash -c`, `zsh -c`, `eval`, `xargs`, `nohup`, `nice`, `time`, `command`, `exec`) before evaluation.
+### Managed Policy & Remembered Permission Rules
 
-### Remembered Permission Rules
+- **Managed Policy (`packages/policy/src/managed-policy.ts`)**: Operators can layer immutable allow/deny ceilings and tool restrictions that sessions cannot weaken.
+- **Remembered Rules**: Approving a prompt (`y` once, `a` session, `w` workspace) stores durable rules in SQLite (`permission_rules`) scoped by `toolName`, `commandPrefix`, and `pathPrefix`. Inspect or revoke rules anytime in `/permissions` or `/rules`.
+- **Policy Diagnostics**: Run `goodvibes doctor explain "<tool or command>"` to inspect how `PolicyGate` classifies a specific call.
 
-When approving a prompt (`y` once, `a` session, `w` workspace), durable rules are stored in SQLite (`permission_rules`) scoped by `toolName`, `commandPrefix`, and `pathPrefix`. Inspect or revoke them anytime in `/permissions`.
+---
 
-### Persistent Exposure & Taint Boundaries
+## Persistent Exposure & Taint Boundaries
 
-Ingesting untrusted external content (web fetch, browser pages, email, external chat channels, MCP tool outputs) records a durable `session_exposure` entry in SQLite that:
+Ingesting untrusted external content (web fetch, browser pages, email, external chat channels, MCP tool outputs) records a durable `session_exposure` entry in SQLite (`ExposureTracker` and `UntrustedContentLedger`) that:
 
 - Survives daemon restarts.
 - Automatically propagates (`exposure.inherit`) to forked sessions and spawned child subagents.
-- Tightens policy gates on sensitive actions (such as egress or memory promotion) until explicitly cleared by the owner via `/permissions` → **Exposure** (`exposure.clear`) or a fresh session.
+- Tightens policy gates on sensitive actions (such as network egress, credential-adjacent actions, or memory promotion) until explicitly cleared by the owner via `/exposure clear`, `/permissions` → **Exposure** (`exposure.clear`), or a fresh session.
 
 <!-- source: docs/web-desktop-and-remote.md -->
 # WebUI, Desktop App, Remote Access & Cluster Mesh
 
-GoodVibes v4 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`packages/client-runtime`) across the browser, mobile PWA, and the thin Tauri v2 Desktop shell (`apps/desktop`).
+GoodVibes v4.0.0 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, mobile PWA, and the thin Tauri v2 Desktop shell (`apps/desktop`).
 
 ---
 
-## React WebUI & Tauri Desktop Shell
+## React WebUI, Seamless Local Auto-Connect & Tauri Desktop Shell
 
 Launch the built-in web server directly from the daemon:
 
 ```sh
 bun run build:web
-goodvibes web --port 4878
+goodvibes web --port 4878 --open
 ```
 
-Or run the live Vite dev server alongside the daemon:
+Or run the live Vite dev server alongside the daemon during development:
 
 ```sh
 bun run dev:daemon
 bun run dev:web
 ```
 
+### Seamless Local Loopback Browser Auto-Connect
+
+Opening **`http://127.0.0.1:4878/`** from a browser on the same machine connects automatically without manually copying bearer tokens:
+
+- The daemon injects a per-process bootstrap token into the served local HTML (`<meta name="gv-local-bootstrap">`).
+- The WebUI exchanges it via same-origin `POST /api/local-session` with the `x-goodvibes-local-bootstrap` header, `Sec-Fetch-Site: same-origin`, and strict loopback `Host` / `Origin` matching.
+- On Linux, the daemon verifies via `/proc/net/tcp*` that the incoming loopback TCP socket belongs to the same OS UID as the daemon before minting an `HttpOnly; SameSite=Strict` session cookie (failing closed to explicit bearer-token sign-in whenever peer-UID verification is unavailable or relayed).
+
 ### Workspaces & 100% Web/Desktop Parity
 
-- **Chat**: Streaming markdown, syntax highlighting, attachments, queued follow-ups, mid-turn steering (`Ctrl+Enter`), approval cards, Provider-first `ModelPicker` (with persisted defaults & reasoning effort), and branch compare drawer.
-- **Developer Cockpit**: Active-only **Fleet** orchestration DAG, multi-file **Diff Multibuffer** with hunk staging/reversion, **Multi-tab xterm VT100 PTY**, and **Embedded Live Preview** with dev-server port scanning.
-- **Work**: Projects, Git worktrees, tasks, CI Watch, and GitHub/GitLab/Forgejo/Linear/Jira integrations.
-- **Library**: Persistent Memory, Knowledge Wiki/Graphs, Skills, Hooks, Prompt Templates, and Bookmarks.
+- **Chat**: Streaming markdown, syntax highlighting, attachments, queued follow-ups, mid-turn steering (`Ctrl+Enter`), approval cards, Provider-first `ModelPicker` (with persisted defaults & reasoning effort), `CompactionRestoreCard`, `AttemptComparison`, `ArtifactsPanel`, and `BranchCompareDrawer`.
+- **Developer Cockpit**: Active-only **Fleet** orchestration DAG, multi-file **Diff Multibuffer** with hunk staging/reversion, **Multi-tab xterm VT100 PTY**, and **Embedded Live Preview** with dev-server port scanning and scoped preview tunnels.
+- **Work & Automation**: Projects, Git worktrees, tasks, CI Watch, GitHub/GitLab/Forgejo/Linear/Jira integrations, plus **Automation** (schedules, workflows, watchers, triggers).
+- **Library**: Persistent Memory (with provenance chips & consolidation receipts), Knowledge Wiki/Map/Packet panels, Skills, Hooks, Prompt Templates, and Bookmarks.
 - **Personal**: Calendar, Email, Occasions, Check-ins, Voice, Home Assistant, and tokenized Payments.
-- **Places**: Remote Access, Paired Devices, Peer Links, Cloudflare Tunnel, Tailscale, SSH Hosts, and Cluster Mesh nodes.
-- **Settings & `Ctrl+K` Command Palette**: Providers & OAuth subscriptions, Autonomy Slider, Modules, Permissions, Migration, and Support Bundle export.
+- **Places & Infra**: Remote Access, Paired Devices, Peer Links, Cloudflare Zero Trust, Tailscale, SSH Hosts, Cluster Mesh nodes, and Multi-Host status.
+- **Phone Node**: Durable remote phone command dispatch (`PhoneNodeView` backed by SQLite `PhoneCommandStore`).
+- **Settings & `Ctrl+K` Command Palette**: Providers & OAuth subscriptions, 6-stop Autonomy Slider, Modules, Permissions, Migration, and Support Bundle export.
 
 The Tauri v2 Desktop shell (`apps/desktop/src-tauri`) wraps `apps/web` with strict loopback discovery, hardened CSP (`tauri.conf.json`), validated `goodvibes://` deep links, and zero duplicated UI logic.
 
 ---
 
-## Device Pairing & Authentication
+## Multi-Host Connection Pool (`@goodvibes/client-runtime`)
 
-- **Local Owner Auth**: Daemon writes a `0600` bearer token to `~/.goodvibes/v4/daemon.json` and verifies tokens in constant time.
-- **Scoped QR Device Pairing**: Generate short-lived, single-use, rate-limited pairing codes (`goodvibes pair` or WebUI **Settings → Remote / Devices**) and scan with the built-in mobile QR scanner (`PairingQrScanner`).
-- **Step-Up Authentication & Origin Validation**: Sensitive admin RPCs enforce step-up verification, and WebSocket upgrades / cookie logouts validate `Origin` strictly against allowed loopback and configured remote origins.
+`MultiEnvironmentConnectionPool` (`packages/client-runtime/src/pool.ts`) lets the WebUI, Desktop app, and CLI (`/hosts`) stay connected to multiple named GoodVibes daemons simultaneously:
+
+- Maintains a **6-tier route selector** per host (`MultiRouteSelector`) dynamically updated from cluster membership and reachability probes across direct loopback, LAN, Tailscale, Cloudflare Zero Trust, SSH, and E2EE relay endpoints.
+- Tracks host power states (`online`, `sleeping`, `offline`, `unknown`) and automatically skips sleeping or offline machines during connect and wake/resume cycles.
+- Binds credentials strictly to each host's canonical endpoint identities so tokens and relay keys are never leaked across environments.
 
 ---
 
-## Remote Access & Tunnels
+## Device Pairing, Phone Node & WebAuthn Passkey Step-Up
+
+- **Local Owner Auth**: Daemon writes a `0600` bearer token to `~/.goodvibes/v4/daemon.json` and verifies tokens in constant time.
+- **Scoped QR Device Pairing**: Generate short-lived, single-use, rate-limited pairing codes (`goodvibes pair` or WebUI **Settings → Remote / Devices**) and scan with the built-in mobile QR scanner (`PairingQrScanner`).
+- **Phone Node (`PhoneNodeView` + `PhoneCommandStore`)**: Dispatches typed commands to paired mobile devices and persists pending commands, expirations, and execution results in SQLite (`daemon_phone_commands`) across daemon restarts.
+- **WebAuthn Passkey Step-Up (`modules/mod-remote-access/src/step-up-webauthn.ts`)**: High-privilege remote RPCs require hardware/platform passkey step-up verification supporting **EC2 `ES256` (P-256)**, **OKP `EdDSA` (Ed25519)**, and **RSA `RS256`**, backed by bounded CBOR decoding, `rpIdHash` / `UP` / `UV` flag checks, and monotonic `signCount` clone detection.
+- **Per-Principal Isolation & Origin Validation**: Owner, paired device, restricted device, peer-link, and session-scoped principals are strictly isolated across HTTP, WebSocket, SSE, and RPC streams, with strict `Origin` checks on WebSocket upgrades and cookie logouts.
+
+---
+
+## Remote Access, E2EE Noise-NK Relay & Tunnels
 
 Enable only the remote transport modules you need via `/modules` or **Settings → Modules**:
 
-- **E2EE Remote Relay (`mod-remote-access`)**: End-to-end encrypted relay channel for reaching your local daemon from phones or laptops without exposing plaintext traffic to relay infrastructure.
-- **Cloudflare Tunnel Control Plane (`mod-cloudflare`)**: Manage `cloudflared` named/quick tunnels, custom hostnames, and reachability health directly from GoodVibes.
+- **Zero-Knowledge E2EE Noise-NK Relay (`@goodvibes/relay-protocol`, `mod-remote-access`)**:
+  - Connects remote browsers, phones, and laptops to a local daemon through an untrusted relay without exposing plaintext traffic.
+  - Uses a Noise-NK-shaped handshake supporting both **P-256** and **X25519** key agreements, **`aes-256-gcm`** and **`chacha20-poly1305`** AEAD cipher suites, transcript- and counter-bound AAD on every frame for replay protection, and a deterministic **SAS verification code** (`channel.verificationCode`) to verify peer identity out of band.
+  - Self-host your own relay anywhere with:
+    ```sh
+    goodvibes relay serve --hostname 0.0.0.0 --port 4880
+    ```
+- **Cloudflare Zero Trust (`mod-cloudflare`)**:
+  - Manages `cloudflared` named and quick tunnels, custom hostnames, and reachability health directly from GoodVibes.
+  - Supports **Cloudflare Access** Zero Trust policies with `RS256`/`ES256` Access JWT verification, coalesced JWKS caching, and redirect-safe `CF-Access-Client-Id` / `CF-Access-Client-Secret` service-token forwarding (preventing credential leaks across cross-origin or HTTP-downgrade redirects).
 - **Tailscale (`mod-tailscale`)**: Tailnet status, peer discovery, and Tailscale Serve/Funnel integration.
 - **Peer Links (`mod-peer-links`)**: Scoped cross-owner/peer daemon links with monotonic permission ceilings (`session.tightenCeiling`) and restricted worktree controls.
 
@@ -636,19 +750,22 @@ Enable only the remote transport modules you need via `/modules` or **Settings �
 
 ## Multi-Machine Cluster Mesh & Power Management
 
-- **Cluster Mesh (`mod-cluster`)**: Discover, authenticate, and coordinate tasks across multiple GoodVibes daemons over an authenticated mesh transport with heartbeat health, capability routing, and remote job dispatch.
-- **Power Management (`mod-power`)**: Prevent sleep during long-running autonomous turns/fleet runs (`systemd-inhibit` / `caffeinate`) and monitor battery/AC status.
+- **Cluster Mesh (`mod-cluster`)**: Connects multiple GoodVibes daemons into an authenticated multi-machine mesh featuring:
+  - Cryptographic group membership, sealed envelopes, key-epoch rotation, and revocation handling.
+  - Leader election with fencing monotonicity and CRDT-based authority and configuration replication.
+  - Live heartbeat health, capability-based job routing (`/cluster route <capability...>`), and remote dispatch.
+- **Power Management (`mod-power`)**: Prevents OS sleep during long-running autonomous turns and fleet runs (`systemd-inhibit` / `caffeinate`) and reports battery/AC power state to the cluster and connection pool.
 
 <!-- source: docs/modules-and-mcp.md -->
-# Opt-In Modules, MCP & Extensibility
+# Opt-In Modules, MCP & Sandboxed Plugins
 
-GoodVibes v4 keeps its core spine small and fast by packaging **35 opt-in modules** under `modules/`, registered lazily via `defineModule(...)` and toggleable live (`modules.setEnabled` / `/modules`).
+GoodVibes v4.0.0 keeps its core spine small and fast by packaging **35 opt-in modules** under `modules/`, registered lazily via `defineModule(...)` and toggleable live (`modules.setEnabled`, `/modules`, or `goodvibes modules`), alongside full MCP client/server support and a capability-gated plugin system.
 
 ---
 
 ## All 35 Opt-In Modules
 
-### Coding, Forges, Trackers & Operations
+### Coding, Forges, Trackers & Operations (9)
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
@@ -662,51 +779,51 @@ GoodVibes v4 keeps its core spine small and fast by packaging **35 opt-in module
 | `mod-observe` | `@goodvibes/mod-observe` | Telemetry, spans, metrics, and cost observability (tier-3 redacted) |
 | `mod-ssh` | `@goodvibes/mod-ssh` | Remote SSH hosts, remote tool execution, and `--ssh` workspaces |
 
-### Memory, Knowledge & Reuse
+### Memory, Knowledge & Reuse (6)
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
 | `mod-memory` | `@goodvibes/mod-memory` | Persistent cross-session memories with provenance & taint gating |
 | `mod-knowledge` | `@goodvibes/mod-knowledge` | Structured knowledge graphs, wiki notes, and semantic retrieval |
 | `mod-skills` | `@goodvibes/mod-skills` | Workspace & user `SKILL.md` discovery and invocation |
-| `mod-templates` | `@goodvibes/mod-templates` | Reusable parameterized prompt templates |
+| `mod-templates` | `@goodvibes/mod-templates` | Reusable parameterized prompt templates (global and per-project) |
 | `mod-bookmarks` | `@goodvibes/mod-bookmarks` | Saved transcript blocks and redacted snippet bookmarks |
 | `mod-owner-profile` | `@goodvibes/mod-owner-profile` | Owner preferences & profile context (stripped on `export` redaction) |
 
-### Automation, Browser & Scheduling
+### Automation, Browser & Scheduling (5)
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
 | `mod-schedules` | `@goodvibes/mod-schedules` | Cron & one-shot scheduled autonomous jobs |
-| `mod-workflows` | `@goodvibes/mod-workflows` | Multi-step repeatable workflows and routines |
+| `mod-workflows` | `@goodvibes/mod-workflows` | Multi-step DAG workflows and repeatable routines |
 | `mod-watchers` | `@goodvibes/mod-watchers` | Filesystem and state watchers |
 | `mod-triggers` | `@goodvibes/mod-triggers` | Event-driven automation triggers |
 | `mod-browser` | `@goodvibes/mod-browser` | Sandboxed headless/CDP browser automation with SSRF & exposure guards |
 
-### Personal Operations, Channels & Smart Home
+### Personal Operations, Channels & Smart Home (8)
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
 | `mod-calendar` | `@goodvibes/mod-calendar` | CalDAV / local calendar events and scheduling |
 | `mod-email` | `@goodvibes/mod-email` | IMAP/SMTP email reading & drafting (marks sessions externally exposed) |
-| `mod-channels` | `@goodvibes/mod-channels` | External messaging channel connectors & routing profiles |
+| `mod-channels` | `@goodvibes/mod-channels` | External messaging channel connectors & routing profiles (Telegram, Slack, Discord, Signal, WhatsApp, Matrix) |
 | `mod-checkins` | `@goodvibes/mod-checkins` | Scheduled proactive check-ins governed by PolicyGate |
 | `mod-occasions` | `@goodvibes/mod-occasions` | Important dates, reminders, and recurring occasions |
 | `mod-voice` | `@goodvibes/mod-voice` | Speech-to-text / text-to-speech voice pipelines |
 | `mod-homeassistant` | `@goodvibes/mod-homeassistant` | Home Assistant entity inspection and service calls |
 | `mod-payments` | `@goodvibes/mod-payments` | Tokenized-only payment workflows (never stores raw PAN/CVV) |
 
-### Networking, Remote, Cluster, Power & Secrets
+### Networking, Remote, Cluster, Power & Secrets (7)
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
-| `mod-remote-access` | `@goodvibes/mod-remote-access` | E2EE remote relay client/server and device handoff |
-| `mod-cloudflare` | `@goodvibes/mod-cloudflare` | Cloudflare Tunnel management and hostname binding |
+| `mod-remote-access` | `@goodvibes/mod-remote-access` | Zero-knowledge E2EE Noise-NK remote relay, QR pairing, and WebAuthn step-up |
+| `mod-cloudflare` | `@goodvibes/mod-cloudflare` | Cloudflare Zero Trust Access & `cloudflared` tunnel control plane |
 | `mod-tailscale` | `@goodvibes/mod-tailscale` | Tailscale status, peer discovery, and Serve integration |
-| `mod-peer-links` | `@goodvibes/mod-peer-links` | Scoped peer-to-peer daemon links with permission ceilings |
-| `mod-cluster` | `@goodvibes/mod-cluster` | Multi-machine daemon mesh and distributed job dispatch |
+| `mod-peer-links` | `@goodvibes/mod-peer-links` | Scoped peer-to-peer daemon links with monotonic permission ceilings |
+| `mod-cluster` | `@goodvibes/mod-cluster` | Multi-machine daemon mesh, group crypto, leader election, CRDT authority replication, and capability job dispatch |
 | `mod-power` | `@goodvibes/mod-power` | OS sleep inhibition and battery/AC awareness |
-| `secrets-1password` | `@goodvibes/secrets-1password` | 1Password CLI (`op`) secret provider integration |
+| `secrets-1password` | `@goodvibes/secrets-1password` | 1Password CLI (`op`) external secret reference resolver (`op://`) |
 
 ---
 
@@ -716,41 +833,55 @@ GoodVibes acts as both an **MCP client** (consuming external tool servers) and a
 
 ### Consuming External MCP Servers
 
-Manage servers interactively in `/mcp` or via the CLI (`goodvibes mcp list|import|remove`):
+Manage servers interactively in `/mcp` or via the CLI (`goodvibes mcp list|import|remove|repin|oauth`):
 
 - **Transports**: Out-of-process `stdio` (wrapped through `wrapContainedCommand` OS sandboxing), `http` (Streamable HTTP), and `sse`.
-- **OAuth 2.0**: Automatic OAuth metadata discovery and Dynamic Client Registration (DCR) for remote HTTP/SSE MCP servers.
+- **OAuth 2.1**: Full RFC 9728 Protected Resource Metadata (PRM) discovery, RFC 8414 / OIDC Authorization Server discovery, CIMD validation, PKCE S256, RFC 7591 Dynamic Client Registration (DCR), RFC 8707/9207 token exchange, and single-flight file-locked rotating refresh-token renewal (`goodvibes mcp oauth <server>`). All OAuth endpoints enforce canonical SSRF checks and store tokens under scoped daemon vault keys (`GOODVIBES_MCP_OAUTH_<NAME>`).
 - **`.mcp.json` Import**: Press `Ctrl+O` in `/mcp` or run `goodvibes mcp import` to load project `.mcp.json` definitions.
-- **SHA-256 Tool Digest Pinning (`McpToolPinStore`)**: Pins discovered tool schemas by SHA-256 hash to detect silent rug-pull schema mutations on reconnect.
+- **SHA-256 Tool Schema Digest Pinning (`McpToolPinStore`)**: Pins discovered tool definitions by SHA-256 digest to detect silent rug-pull schema mutations on reconnect. Explicitly review and re-approve changed schemas with `goodvibes mcp repin <server>`.
+- **MCP Elicitation (`elicitation/create`)**: Enforces strict JSON-Schema validation over requested fields (`string`, `number`, `integer`, `boolean`, `array` with bounded formats) and resolves prompts through a 3-tier autonomous/owner/decline policy gate (`mcp-elicitation:<server>`), isolated from remote `mcp:<server>:<tool>` rules.
 - **PolicyGate Enforcement**: Every MCP tool call passes through the same Autonomy Slider, System One / Jev decision gate, and exposure taint tracking as built-in tools.
 
 ### Running GoodVibes as an MCP Server
 
 ```sh
-goodvibes mcp serve [--autonomy <level>] [--cwd <dir>]
+goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
 ```
 
 ---
 
-## Skills, Hooks & Plugins
+## Skills, Hooks & Sandboxed Plugins
 
-- **Skills (`SKILL.md`)**: Place reusable instructions in workspace or user skill directories and inspect/read them via `/skills` or `goodvibes skills`.
+- **Skills (`SKILL.md`)**: Place reusable instructions in workspace or user skill directories and discover/read them via `/skills` or `goodvibes skills`.
 - **Hooks**: Configure lifecycle hooks (`pre-session`, pre/post tool execution) via `/hooks` or `goodvibes hooks`.
-- **Plugins & Bundles**: Scaffold, install, inspect, and trust-gate local plugins with `goodvibes plugin`, `goodvibes bundles`, and `goodvibes trust`.
+- **Plugins & Capability Bundles (`@goodvibes/plugin-sdk`, `packages/tools-core/src/plugins/`)**:
+  - **Deny-by-Default Capabilities & Content-Bound Trust Tiers**: Plugins declare capabilities across safe (`register.panel`, `filesystem.read`), limited (`register.command`, `register.tool`, `register.provider`, `register.hook`, `register.gateway`, `register.channel`), and high-risk (`filesystem.write`, `network.outbound`, `shell.exec`, `events:read`) sets. Trust grants (`untrusted`, `limited`, `trusted`) are bound to plugin content digests in `plugin-trust.json` so modifying code invalidates prior elevation.
+  - **QuickJS-WASM Isolation**: `untrusted` and `limited` plugins execute inside a QuickJS-WASM sandbox (`sandbox-worker.ts`) with **zero host `process`, `Bun`, `fs`, `child_process`, `fetch`, or `require` globals**, transitive relative-only import validation confined strictly inside the plugin directory, a **64 MiB** heap cap, **256 KiB** stack cap, **10 s** per-invocation interrupt deadline, and rate-limited host bridges.
+  - **Signed & SHA-256 Pinned Bundles**: Package plugins, skills, hook packs, or policy packs as USTAR bundles with mandatory `--sha256` pinning (`MAX_BUNDLE_BYTES = 64 MiB`, symlink/path-traversal refusal) and Ed25519 manifest + code-digest signing and verification:
+    ```sh
+    goodvibes plugin init --id my-plugin --kind plugin
+    goodvibes plugin validate --manifest ./my-plugin/manifest.json
+    goodvibes plugin sign --dir ./my-plugin --key ./ed25519.pem
+    goodvibes plugin verify --dir ./my-plugin --pubkey ./ed25519.pub.pem --require-code-digests
+    goodvibes plugin bundles install <ref> --sha256 <sha256-hex> [--yes]
+    goodvibes plugin trust my-plugin limited --dir ./my-plugin
+    goodvibes plugin reload
+    ```
+  - **Live Reload & Panels**: Reload plugins on the fly with `goodvibes plugin reload` or `/reload`, and inspect or trigger plugin UI panels with `goodvibes plugin panel [<panelId> [actionId]]` or `/panels`.
 
 <!-- source: docs/architecture.md -->
 # GoodVibes v4 Architecture
 
-GoodVibes v4 replaces the legacy v3 monolith with a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` enforced via AST), **React**, and **Tauri v2 (Rust)**.
+GoodVibes v4.0.0 replaces the legacy v3 monolith with a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` enforced via AST), **React**, and **Tauri v2 (Rust)**.
 
 ---
 
 ## Monorepo Layout
 
 ```text
-packages/     Core platform spine, unified drivers, and shared libraries
+packages/     25 core platform spine, unified driver, protocol, and shared service packages
 modules/      35 opt-in defineModule(...) extensions (lazily loaded, live-toggleable)
-apps/         Unified surfaces sharing one daemon & wire protocol
+apps/         4 unified surfaces (cli, daemon, web, desktop) sharing one daemon & wire protocol
 scripts/      12 CI validation gates, isolated test runner, docs generator, installers
 docs/         User, operator, security, and generated LLM reference docs
 ```
@@ -762,18 +893,18 @@ Spine packages form the foundational core and **must never import upward** from 
 | Package | Responsibility |
 | --- | --- |
 | `@goodvibes/contracts` | Canonical Zod schemas, RPC envelopes, 7 `DriverId`s, 5 `PermissionMode`s, 6 `AutonomyLevel`s, and event types |
-| `@goodvibes/redaction` | Deterministic 3-tier redactor (`local`, `export`, `telemetry`), credential detectors, and Luhn+IIN payment card masking |
-| `@goodvibes/judgment` | Model-agnostic System One / Jev decision client, 22 security gate / 89 total decision batteries, ordered fallbacks, and calibration support |
-| `@goodvibes/policy` | `PolicyGate`, autonomy-to-mode resolution, `never-run` hard-deny rail with wrapper unwrapping, `ExposureTracker`, `UntrustedContentLedger`, and `CredentialScopeRegistry` |
-| `@goodvibes/sandbox` | Canonical process containment (`runContained`, `wrapContainedCommand` for Linux `bwrap` & macOS Seatbelt), symlink/workspace boundary validation, local runtime discovery, and canonical SSRF / DNS-rebinding guards |
-| `@goodvibes/secrets` | Encrypted AES-256-GCM at-rest secret store (`~/.goodvibes/v4/secrets.enc`) with atomic writes and scope enforcement |
-| `@goodvibes/kernel` | Atomic WAL `bun:sqlite` `EventSink`, `SessionEngine`, `EffectWorker`, command receipts, and durable turn/session projections |
+| `@goodvibes/redaction` | Deterministic 3-tier redactor (`local`, `export`, `telemetry`), `StreamingSecretScrubber` (Aho-Corasick exact match + bounded holdback + ANSI escape awareness), credential detectors, and Luhn+IIN payment card masking |
+| `@goodvibes/judgment` | Model-agnostic System One / Jev decision client, ordered fallbacks, confidence calibration, and decision battery framework |
+| `@goodvibes/policy` | `PolicyGate`, autonomy-to-mode resolution, bounded shell AST walker (`walkShellCommand`), `ProductReachProbe`, `never-run` hard-deny rail, 22 core security gate batteries (`gateRegistry`), managed policy overlays, `ExposureTracker`, `UntrustedContentLedger`, and 127-key `CredentialScopeRegistry` |
+| `@goodvibes/sandbox` | Canonical OS process containment (`runContained`, `wrapContainedCommand` for Linux `bwrap` + Landlock fallback and macOS Seatbelt), symlink/workspace boundary validation, local runtime discovery, safe regex compilation, and canonical SSRF / DNS-rebinding guards (`ssrf.ts`) |
+| `@goodvibes/secrets` | Write-only AES-256-GCM v2 AAD-bound encrypted secret store (`~/.goodvibes/v4/secrets.enc`), OS keychain master-key custody (macOS Keychain, Linux Secret Service, Windows DPAPI), cross-process SQLite locking, atomic writes, external ref resolvers, and scope enforcement |
+| `@goodvibes/kernel` | Atomic WAL `bun:sqlite` `EventSink`, `SessionEngine`, `EffectWorker`, command receipts, WebSocket outbox, and durable turn/session projections |
 
 ### 2. Unified `AgentDriver` Layer (`packages/driver-*`)
 
 All engines implement the single `AgentDriver` contract in `@goodvibes/driver-core`:
 
-- `@goodvibes/driver-native` — GoodVibes Native engine (default for unmapped providers), 53 built-in providers, `ModelCatalogService` (`models.dev` + live `/models` + local runtimes + same-tier `multi/<slug>` failover pools), resilient SSE stream sniffing across all 4 wire protocols (`openai`, `openai-responses`, `anthropic`, `google`), prompt caching, multi-strategy compaction, cloud/subscription OAuth, and parallel tool execution.
+- `@goodvibes/driver-native` — GoodVibes Native engine (default for unmapped providers), 54 built-in providers plus custom `~/.goodvibes/v4/providers.json`, `ModelCatalogService` (`models.dev` + live `/models` + local runtimes + same-tier `multi/<slug>` failover pools), resilient SSE stream sniffing across all 4 wire protocols (`openai`, `openai-responses`, `anthropic`, `google`), prompt caching, multi-strategy compaction, cloud/subscription OAuth, and parallel tool execution.
 - `@goodvibes/driver-claude-code` — Sandboxed Claude Code CLI harness.
 - `@goodvibes/driver-codex` — Sandboxed OpenAI Codex CLI harness.
 - `@goodvibes/driver-opencode` — Sandboxed OpenCode CLI harness.
@@ -781,23 +912,25 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 - `@goodvibes/driver-acp` — Bidirectional ACP (Agent Client Protocol) JSON-RPC 2.0 driver and stdio host.
 - `@goodvibes/driver-antigravity` — Antigravity (`agy`) driver built behind `AgentDriver`, unit-tested strictly against local stubs (live/E2E execution paused pending Google ToS/AUP clarification).
 
-### 3. Shared Services (`packages/`)
+### 3. Shared Services, Protocols & SDK (`packages/`)
 
-- `@goodvibes/tools-core` — Built-in core tools (`read`, `write`, `edit`, `multi_edit`, `bash`, `glob`, `grep`, `web_fetch`), semantic code index, `@file` expansion, and out-of-process MCP client/server (stdio, HTTP, SSE, OAuth discovery/DCR, SHA-256 tool digest pinning).
-- `@goodvibes/vcs-git` — Git status/diff/stage/unstage/commit, hunk staging/reversion, per-thread worktrees, and hidden-ref turn checkpoints synchronized with conversation rollback.
-- `@goodvibes/forge-github` — GitHub issues, pull requests, checks, and reviews.
-- `@goodvibes/pty` — Managed VT100 PTY terminal sessions with output redaction.
-- `@goodvibes/preview` — Dev-server port scanning and embedded live preview.
-- `@goodvibes/fleet` — Active-only Fleet & subagent orchestration graph.
-- `@goodvibes/import-v3` — Strictly read-only, idempotent one-way v3 migrator.
-- `@goodvibes/client-runtime` — Shared WebSocket RPC + cursor-resumable delta state store used by WebUI, Desktop, and CLI/TUI.
+- `@goodvibes/tools-core` — Built-in core tools (`read`, `write`, `edit`, `multi_edit`, `bash`, `glob`, `grep`, `web_fetch`), semantic code index, `@file` expansion, QuickJS-WASM sandboxed plugin host, Ed25519-signed SHA-256 pinned capability bundles, and out-of-process MCP client/server (stdio, HTTP, SSE, OAuth 2.1 discovery/DCR/PKCE, SHA-256 tool digest pinning, `elicitation/create`).
+- `@goodvibes/plugin-sdk` — Typed public SDK and contracts for authoring capability-gated GoodVibes plugins, panels, tools, hooks, and channels.
+- `@goodvibes/relay-protocol` — Shared zero-knowledge E2EE Noise-NK handshake (`P-256` and `X25519`), `aes-256-gcm` / `chacha20-poly1305` framed tunnel, SAS verification codes, and bounded wire protocol shared by daemon and clients.
+- `@goodvibes/vcs-git` — Hardened Git execution (`GitHardeningError`), status/diff/stage/unstage/commit, hunk staging/reversion, per-thread worktrees, and hidden-ref turn checkpoints synchronized with conversation rollback.
+- `@goodvibes/forge-github` — GitHub issues, pull requests, checks, webhooks, and reviews.
+- `@goodvibes/pty` — Managed VT100 PTY terminal sessions with streaming output redaction.
+- `@goodvibes/preview` — Dev-server port scanning and embedded live preview tunneling.
+- `@goodvibes/fleet` — Active-only Fleet & subagent orchestration graph with aggregate usage tracking.
+- `@goodvibes/import-v3` — Strictly read-only, idempotent one-way v3 migrator across 16 store categories (with explicit `--archive-v3` opt-in).
+- `@goodvibes/client-runtime` — Shared WebSocket RPC + cursor-resumable delta state store, `MultiEnvironmentConnectionPool` (6-tier route selection with power-state awareness), E2EE relay client, and wire compaction used by WebUI, Desktop, and CLI/TUI.
 
 ### 4. Unified Applications (`apps/`)
 
-- `apps/daemon` — Single-process WAL SQLite daemon serving HTTP/WS RPCs, cursor-resumable delta streams, bearer + cookie/pairing auth, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, and live module lifecycles.
-- `apps/web` — Code-split React WebUI (Chat, Work, Library, Personal, Places, Fleet, Diff Multibuffer, Multi-tab xterm PTY, Live Preview, Mobile PWA).
+- `apps/daemon` — Single-process WAL SQLite daemon serving HTTP/WS RPCs, cursor-resumable delta streams, SSE fallback, per-principal auth isolation, seamless loopback same-origin browser bootstrap, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, durable `PhoneCommandStore`, auto-updater with boot rollback, and live module/plugin lifecycles.
+- `apps/web` — Code-split React WebUI (Chat, Work, Library, Personal, Automation, Places, Infra, Phone Node, Fleet DAG, Diff Multibuffer, Multi-tab xterm PTY, Live Preview, Mobile PWA).
 - `apps/desktop` — Thin Tauri v2 (Rust) desktop shell wrapping `apps/web` with hardened CSP and deep-link validation.
-- `apps/cli` — Unified `goodvibes` CLI/TUI (including `--agent` and legacy `goodvibes-agent` alias), 2D cell-grid ANSI TUI compositor, borderless modal kit, 68 declarative slash commands, `--inline`/`--accessible`/`--ssh` modes, and headless `goodvibes run`.
+- `apps/cli` — Unified `goodvibes` CLI/TUI (with `--agent` and legacy `goodvibes-agent` alias), 2D cell-grid ANSI TUI compositor, borderless modal kit, 70 declarative slash commands, `--inline`/`--accessible`/`--ssh`/`--standalone` modes, `/hosts` multi-host switching, and headless `goodvibes run`.
 
 ---
 
@@ -807,10 +940,11 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 flowchart LR
   TUI["CLI / TUI (apps/cli)"] -->|WS RPC + Cursor Stream| Daemon["Daemon (apps/daemon)"]
   Web["WebUI / Desktop (apps/web + apps/desktop)"] -->|WS RPC + Cursor Stream| Daemon
+  Remote["Mobile / Remote Client"] -->|E2EE Noise-NK Relay / Tailscale / CF Zero Trust| Daemon
   Daemon --> Engine["SessionEngine + EventSink (WAL SQLite)"]
   Engine --> Drivers["AgentDriver (Native + CLI Harnesses)"]
   Engine --> Policy["PolicyGate + System One / Jev + Sandbox"]
-  Engine --> Modules["35 Opt-In Modules + MCP"]
+  Engine --> Modules["35 Opt-In Modules + MCP + QuickJS Plugins"]
 ```
 
 - Every state mutation commits atomically in SQLite (`events`, materialized projections, idempotency receipts, outbox effects).
@@ -829,13 +963,13 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 | --- | --- | --- |
 | `any:check` | `bun run any:check` | Zero `any` annotations or casts via TypeScript AST |
 | `architecture:check` | `bun run architecture:check` | Spine layering, contained-spawn allowlist, canonical SSRF boundary, zero live Antigravity spawns in tests |
-| `commands:check` | `bun run commands:check` | All 68 slash commands declarative via `defineCommand` with valid metadata |
+| `commands:check` | `bun run commands:check` | All 70 slash commands declarative via `defineCommand` with valid metadata |
 | `credential-literals:check` | `bun run credential-literals:check` | 16 secret/token/PEM/JWT/URL-password/Luhn-card detectors |
-| `credential-scope:check` | `bun run credential-scope:check` | Every `secrets.set(...)` key classified in `packages/policy/src/credential-scope.ts` |
+| `credential-scope:check` | `bun run credential-scope:check` | All 127 declared `secrets.set(...)` keys classified in `packages/policy/src/credential-scope.ts` |
 | `contracts:check` | `bun run contracts:check` | Core Zod schemas, 7 driver IDs, 5 permission modes |
 | `llms:check` | `bun run llms:check` | `docs/llms-full.txt` matches `bun run llms:generate` |
 | `typecheck` | `bun run typecheck` | Full `tsc -b` strict composite build |
-| `test` | `bun run test` | Full isolated, network-blocked test suite (`211` files, `1,615+` tests) |
+| `test` | `bun run test` | Full isolated, network-blocked test suite (`334` test files across `packages/`, `modules/`, and `apps/`) |
 | `build:web` | `bun run build:web` | Production Vite build of `apps/web` |
 | `desktop:cargo-test` | `cargo test` in `apps/desktop/src-tauri` | Rust desktop unit tests |
 | `desktop:cargo-clippy` | `cargo clippy --all-targets -- -D warnings` | Zero Rust warnings |
@@ -843,53 +977,56 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 <!-- source: docs/cli-flags.md -->
 # GoodVibes v4 CLI Subcommands & Flags
 
-GoodVibes v4 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daemon` and the legacy `goodvibes-agent` alias). Unknown flags or invalid arguments fail immediately with exit code `2`.
+GoodVibes v4.0.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daemon` and the `goodvibes-agent` compatibility shim for `goodvibes --agent`). Unknown flags, conflicting flags, or invalid arguments fail immediately with exit code `2` (and emit structured JSON errors when `--json` / `--output json|stream-json` is set).
 
 ---
 
 ## Subcommands
 
-### Interactive & Headless Execution
+### Interactive, Headless & Host Modes
 
 | Command | Description |
 | --- | --- |
 | `goodvibes [tui] ["<prompt>"]` | Launch the unified interactive 2D cell-grid TUI (connects to local daemon over WebSocket, or starts an embedded daemon if none is running) |
 | `goodvibes --agent` | Opens the integrated Agent/Autonomy & Fleet cockpit pane on startup (legacy `goodvibes-agent` shim aliases to this) |
 | `goodvibes run\|exec "<prompt>"` | Scriptable headless turn runner (also triggered by `-p` / `--prompt` / `--print`) |
-| `goodvibes daemon\|serve [--port 4878]` | Start the standalone local GoodVibes v4 daemon |
-| `goodvibes web [--port 4878]` | Start the daemon serving the built React WebUI |
+| `goodvibes daemon\|serve [--hostname <host>] [--port 4878]` | Start the local GoodVibes v4 daemon |
+| `goodvibes web [--hostname <host>] [--port 4878] [--open]` | Start the daemon serving the built React WebUI (optionally open browser) |
 | `goodvibes acp` | Run GoodVibes as an ACP JSON-RPC 2.0 stdio host for Zed and compatible IDEs |
+| `goodvibes relay serve [--hostname 127.0.0.1] [--port 4880]` | Run a standalone zero-knowledge E2EE Noise-NK WebSocket relay server |
 
-### Setup, Diagnostics & Daemon Service
+### Setup, Auth, Diagnostics & Daemon Service
 
 | Command | Description |
 | --- | --- |
 | `goodvibes setup` | Launch the guided multi-topic Onboarding & Setup Wizard |
-| `goodvibes auth` | Manage provider authentication and OAuth subscriptions |
+| `goodvibes auth [status\|set <KEY> [--stdin]\|delete <KEY> [--yes]\|login github-copilot\|poll github-copilot <codeId>]` | Manage encrypted credentials and OAuth device-code sign-in (reads secrets via `--stdin` or hidden TTY prompt rather than argv) |
 | `goodvibes status` | Show live daemon connectivity, cursor, mode, default driver, sessions, and active Fleet count |
-| `goodvibes doctor [explain\|routing\|hooks] [--strict]` | Run workspace, daemon, routing, and security diagnostics |
-| `goodvibes service <print\|status\|check\|install\|start\|stop\|restart\|uninstall>` | Manage the OS user background daemon service (`systemd --user` / `launchd`) |
-| `goodvibes support-bundle <export [path]\|inspect <path>>` | Create or inspect a tier-2 (`export`) redacted diagnostic support bundle |
+| `goodvibes doctor [explain <tool\|cmd>\|routing\|hooks] [--strict] [--json]` | Run workspace, daemon, routing, hook, and live policy diagnostics |
+| `goodvibes service <print\|status\|check\|install\|start\|stop\|restart\|uninstall> [systemd\|launchd]` | Manage the OS user background daemon service (`systemd --user` / `launchd`) |
+| `goodvibes support-bundle [export [path]\|inspect <path>\|import <path>]` | Create, inspect, or import a tier-2 (`export`) redacted diagnostic support bundle |
 
-### Providers, Sessions, Fleet, MCP & Resources
+### Providers, Sessions, Fleet, MCP, Plugins & Resources
 
 | Command | Description |
 | --- | --- |
-| `goodvibes providers\|models [list\|current\|use <model>\|discover <provider>]` | List providers, show/set `model.default`, or run live `/models` discovery |
+| `goodvibes providers\|models [list\|current\|use <model>\|discover <provider>]` | List built-in & custom providers, show/set `model.default`, or run live `/models` discovery |
 | `goodvibes drivers` | Probe status of all 7 unified `AgentDriver` harnesses |
-| `goodvibes sessions [list\|show\|export\|resume]` | Inspect, export, or resume daemon sessions |
-| `goodvibes ps\|fleet [list\|inspect\|stop\|clean\|wait]` | Inspect and control active Fleet / subagent nodes (`-w`/`--wide`, `--flat`, `--sort <k>`, `-q`, `--all`) |
-| `goodvibes mcp [list\|serve\|import\|remove]` | Manage external MCP servers or run GoodVibes as an MCP stdio server |
+| `goodvibes sessions [list\|show <id>\|export <id> [markdown\|json]\|resume <id>] [--json]` | Inspect, export (redacted), or resume persisted WAL SQLite sessions |
+| `goodvibes ps\|fleet [list\|inspect <id>\|stop <id>\|clean\|wait <id>]` | Inspect and control active Fleet / subagent nodes (`-w`/`--wide`, `--flat`, `--sort status\|label\|kind`, `-q`, `--all`, `--timeout`) |
+| `goodvibes mcp [list\|serve\|import\|remove <id>\|repin <server>\|oauth <server>]` | Manage external MCP servers, SHA-256 tool schema pins, OAuth 2.1 login, or run GoodVibes as an MCP stdio server |
+| `goodvibes plugin\|plugins <status\|reload\|panel\|run\|unload\|bundles\|init\|validate\|sign\|verify\|trust>` | Manage live plugins, panels, SHA-256 pinned capability bundles, Ed25519 signing/verification, and trust tiers (`untrusted\|limited\|trusted`) |
 | `goodvibes modules` | List or toggle the 35 opt-in modules |
-| `goodvibes secrets [list\|set [--stdin]\|delete]` | Manage encrypted AES-256-GCM secrets in `~/.goodvibes/v4/secrets.enc` |
+| `goodvibes secrets [list\|set <KEY> [--stdin]\|delete <KEY> [--yes]]` | Manage AES-256-GCM encrypted secrets in `~/.goodvibes/v4/secrets.enc` |
 | `goodvibes config` | Read or update daemon settings |
-| `goodvibes work [list\|show\|create]` | Manage workspaces and tasks |
-| `goodvibes plugin` / `goodvibes bundles` / `goodvibes trust` | Scaffold, install, inspect, and trust-gate local plugins and bundles |
-| `goodvibes remote [discover\|pair]` / `goodvibes pair` | Discover remote daemons and generate scoped pairing codes |
+| `goodvibes work\|tasks [list\|show\|create]` | Manage workspaces and autonomous work contracts |
+| `goodvibes remote [discover\|pair]` / `goodvibes pair` | Discover remote daemons and generate single-use QR pairing codes |
 | `goodvibes open goodvibes://...` | Handle validated `goodvibes://` deep links |
 | `goodvibes memory\|knowledge\|skills\|hooks\|schedules\|workflows\|channels\|tailscale\|ssh\|cluster\|browser\|ci` | Inspect and manage opt-in module resources from the CLI |
-| `goodvibes import-v3 [--source <dir>] [--archive-v3]` | One-way read-only migration from GoodVibes v3 (pass `--archive-v3` to tidy loose legacy files into `~/.goodvibes/v3/`) |
+| `goodvibes import-v3 [--source <dir>] [--archive-v3]` | One-way read-only migration from GoodVibes v3 (pass `--archive-v3` to tidy loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/`) |
 | `goodvibes completion <bash\|zsh\|fish>` | Print shell completion scripts |
+| `goodvibes version` / `--version` / `-V` / `-v` | Print CLI version |
+| `goodvibes help [subcommand]` / `--help` / `-h` | Print general or subcommand-specific help |
 
 ---
 
@@ -901,14 +1038,15 @@ GoodVibes v4 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daem
 | --- | --- |
 | `--output`, `-o <text\|json\|stream-json>` | Output format (`json` and `stream-json` include `schemaVersion: 1` and `stopReason`) |
 | `--json` | Shorthand for `--output json` |
-| `-p`, `--prompt`, `--print <text>` | Run headless with the given prompt |
-| `--prompt-file <path\|->` | Read prompt text from a file or `-` (stdin) |
-| `--schema <json\|file>` | Enforce structured JSON output schema in headless mode |
-| `--timeout <duration>` | Turn deadline (`500ms`, `30s`, `2m`, `1h`; bare number = seconds; exit `124` on expiry) |
-| `--max-turns <1..500>` | Maximum turns per headless invocation |
-| `--max-budget-usd <num>` | Maximum spend budget for headless run (exit `3` if exceeded) |
+| `--omit-accumulated` | Omit accumulated text field from `stream-json` delta frames (`goodvibes run` only) |
+| `-p`, `--prompt <text>` / `--print` | Run headless with the given prompt (cannot be combined with a positional prompt or `--prompt-file`) |
+| `--prompt-file <path\|->` | Read prompt text from a file or `-` (stdin) (`goodvibes run` only) |
+| `--schema <json\|file>` | Enforce structured JSON output schema in headless mode (`goodvibes run` only) |
+| `--timeout <duration>` | Turn or wait deadline (`500ms`, `30s`, `2m`, `1h`; bare number = seconds; exit `124` on expiry) |
+| `--max-turns <1..500>` | Maximum turns per headless invocation (`goodvibes run` only) |
+| `--max-budget-usd <num>` | Maximum spend budget for headless run (exit `3` if exceeded; `goodvibes run` only) |
 | `--system-prompt <text>` | Transient per-session system prompt override (never mutates global daemon settings) |
-| `-c`, `--config <key=value>` | Apply transient configuration override for the invocation |
+| `-c`, `--config <key=value>` | Apply transient configuration override for the invocation (JSON-parsed when valid) |
 
 ### Model, Driver & Autonomy
 
@@ -917,78 +1055,146 @@ GoodVibes v4 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daem
 | `--driver <id>` | Driver override (`native`, `claude-code`, `codex`, `opencode`, `muse`, `acp`, `antigravity`) |
 | `--model`, `-m <provider/model>` | Per-invocation model override (does not overwrite persisted `model.default`) |
 | `--effort <none\|low\|medium\|high\|max>` | Per-session reasoning effort override |
-| `--autonomy <off\|low\|medium\|high\|max\|yolo>` | Per-session Autonomy Slider stop (cannot be combined with `--mode`/`--just-vibes`/`--yolo`) |
+| `--autonomy <off\|low\|medium\|high\|max\|yolo>` | Per-session Autonomy Slider stop (cannot be combined with `--mode`, `--just-vibes`, or `--yolo`) |
 | `--mode <ask\|jev-decides\|plan\|just-vibes\|yolo>` | Per-session permission mode override |
 | `--just-vibes` / `--yolo` | Shorthand permission mode flags |
-| `--answer-permissions[=allow\|deny\|stdin]` | Headless policy approval behavior (default: `deny`) |
-| `--allowed-tools <csv>` / `--disallowed-tools <csv>` | Transient session-scoped tool allow/deny rules |
+| `--answer-permissions[=allow\|deny\|stdin]` | Headless policy approval behavior (`goodvibes run` only; bare `--answer-permissions` selects `stdin` NDJSON approval protocol and requires `--output stream-json`) |
+| `--allowed-tools <csv>` / `--disallowed-tools <csv>` | Transient session-scoped tool allow/deny lists (`goodvibes run` only; repeatable) |
 
-### Sessions, Workspace, Intake & TUI
+### Sessions, Workspace, Intake, Daemon & TUI
 
 | Flag | Description |
 | --- | --- |
-| `--cwd`, `-C <dir>` | Target workspace directory |
-| `--continue` | Continue the most recent daemon session (fails with exit `2` if none exists) |
-| `-r`, `--resume <id>`, `--session <id>` | Resume a specific daemon session |
+| `--cwd`, `--working-dir`, `--cd`, `-C <dir>` | Target workspace directory |
+| `--continue` | Continue the most recent daemon session (cannot be combined with `--resume`/`--session`) |
+| `-r`, `--resume <id>`, `-s`, `--session <id>` | Resume a specific daemon session |
 | `--fork` | Fork the target session when combined with `--continue` or `--resume` |
 | `--standalone` | Run against an isolated ephemeral in-process daemon (ideal for CI and scripts) |
 | `--agent` | Open the integrated Agent/Autonomy & Fleet cockpit pane on startup |
-| `--inline` | Run interactive mode in inline scrolling REPL instead of alternate-screen TUI |
-| `--accessible` | Run interactive mode in screen-reader / accessible TTY mode |
-| `--ssh <destination>` | Attach session tools to a remote SSH host |
-| `--theme <id>` | Terminal ANSI theme (12+ bundled themes, `auto`, or `system`) |
+| `--no-alt-screen`, `--inline` | Run interactive mode in an inline scrolling REPL instead of alternate-screen TUI |
+| `--accessible` | Run interactive mode in screen-reader / accessible TTY mode (implies `--inline` and `--no-color`) |
+| `--ssh <destination>` | Attach interactive TUI session tools to a remote SSH host (`native` driver only; remote-only isolation enforced) |
+| `--theme <id>` | Terminal ANSI theme (14 bundled themes, `auto`, or `system`) |
 | `--no-color` | Disable ANSI colors |
-| `--quiet` / `--verbose` | Reduce or increase diagnostic output |
-| `--port`, `-p <0..65535>` | Port for `goodvibes daemon` or `goodvibes web` |
-| `--intake-status` / `--intake-retry` / `--intake-resume` / `--intake-cancel` | Inspect or recover durable headless intake journal runs |
+| `--hostname`, `--host <host>` | Bind host for `goodvibes daemon`, `goodvibes web`, or `goodvibes relay serve` |
+| `--port <0..65535>` | Bind port for `goodvibes daemon`, `goodvibes web`, or `goodvibes relay serve` |
+| `--open` | Automatically open the browser URL (e.g. `goodvibes web --open`) |
+| `--watch` | Enable continuous watch mode where supported |
+| `--source <dir>` / `--archive-v3` | Specify custom v3 source directory or archive loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/` (`goodvibes import-v3`) |
+| `--all`, `-a` / `--wide`, `-w` / `--flat` / `--sort <status\|label\|kind>` | Output layout and sorting flags for `goodvibes ps` / `fleet` |
+| `--strict` | Fail with non-zero exit on warnings (`goodvibes doctor --strict`) |
+| `--stdin` | Read secret value from stdin (`goodvibes auth set` / `goodvibes secrets set`) |
+| `--yes`, `-y` | Confirm non-interactive destructive or install operations (`secrets delete`, `auth delete`, `plugin bundles install`) |
+| `--quiet`, `-q` / `--verbose` | Reduce or increase diagnostic output |
+| `--intake-status` / `--intake-retry` / `--intake-resume` / `--intake-cancel` | Inspect or recover durable headless intake journal runs (mutually exclusive; cannot be combined with a replacement prompt) |
+
+---
+
+## Plugin CLI Reference (`goodvibes plugin`)
+
+```sh
+goodvibes plugin status [--json]
+goodvibes plugin reload [--json]
+goodvibes plugin panel [<panelId> [actionId]] [--json]
+goodvibes plugin bundles browse <index-url-or-file>
+goodvibes plugin bundles install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]
+goodvibes plugin bundles list | uninstall <id>
+goodvibes plugin init --id <id> [--kind plugin|skill|hook-pack|policy-pack] [--out <dir>]
+goodvibes plugin validate --manifest <path> | --index <path>
+goodvibes plugin sign --dir <dir> --key <ed25519.pem>
+goodvibes plugin verify --dir <dir> --pubkey <ed25519.pub.pem> [--require-code-digests]
+goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>]
+```
 
 <!-- source: docs/exit-codes.md -->
 # GoodVibes v4 Exit Codes
 
-Every GoodVibes binary (`goodvibes`, `goodvibes-daemon`) uses one consistent exit code contract:
+Every GoodVibes binary (`goodvibes`, `goodvibes-daemon`) uses one consistent exit code contract for scripts, CI pipelines, and automation:
 
 | Exit Code | Meaning |
 | --- | --- |
 | `0` | Success (command or turn completed cleanly) |
-| `1` | Runtime, daemon, provider, or turn failure |
+| `1` | Runtime, daemon, provider, policy denial, or turn failure |
 | `2` | Invalid CLI usage, unknown flag, conflicting flags, bad duration/number, missing prompt, or unknown session |
-| `3` | Unsettled turn (daemon disconnected before final settlement) or `--max-budget-usd` budget exceeded |
-| `124` | Turn exceeded `--timeout <duration>` deadline |
+| `3` | Unsettled turn (daemon disconnected before final settlement) or `--max-budget-usd` spend budget exceeded |
+| `124` | Turn or wait operation exceeded `--timeout <duration>` deadline |
 | `130` | Turn or process cancelled by `SIGINT` / `SIGTERM` or explicit cancellation |
+
+When `--json` or `--output json` / `--output stream-json` is passed, usage and runtime failures emit a structured JSON object (`{ "schemaVersion": 1, "ok": false, "stopReason": "...", "error": "..." }`) alongside the corresponding exit code.
 
 <!-- source: docs/security.md -->
 # GoodVibes v4 Security Model
 
-GoodVibes v4 enforces defense in depth across its spine, drivers, tools, daemon, and all 35 opt-in modules, backed by **12 automated CI validation gates** (`bun run validate`).
+GoodVibes v4.0.0 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 35 opt-in modules, continuously verified by **12 automated CI validation gates** (`bun run validate`).
 
 ---
 
 ## Core Security Controls
 
-- **Model-Agnostic Decisions System (`packages/judgment` + `packages/policy`)**: Supports hosted Jev or any self-hosted System One-compatible decision model with ordered failover across **22 security gate batteries** (`gateRegistry`, part of **89** registered System One batteries across the platform). Confident negative readings deny; unsure or unavailable readings fail safe to `ask`. Without a configured decision model in `medium` / `high` (`jev-decides`), writes, shell exec, network, and admin actions fail safe to `ask`.
-- **Owner & Built-In `never-run` Hard Safety Rail**: Built-in catastrophic patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw block-device `dd` / redirection, `chmod -R 777 /`) and owner-registered `permissions.neverRun` patterns are enforced **even in `yolo` mode**, with wrapper unwrapping across `sudo`, `env`, `sh -c`, `bash -c`, `zsh -c`, `eval`, `xargs`, `nohup`, `nice`, `time`, `command`, and `exec`.
-- **Persistent Taint & Exposure Boundaries**: Reading untrusted external content (web fetch, browser, email, external channels, MCP tool outputs) records a durable SQLite `session_exposure` entry that survives daemon restarts and propagates via `exposure.inherit` to spawned child subagents and forks. Exposure stays sticky until explicitly cleared by the owner (`exposure.clear`) or a fresh session is started.
-- **Tiered Durable Permission Rules**: Remembered `workspace` and `always` rules support `toolName`, `commandPrefix`, and `pathPrefix` scoping, stored in SQLite (`permission_rules`).
-- **3-Tier Redaction (`packages/redaction`)**:
-  - `local`: masks verified credentials, inline secrets, and Luhn+IIN payment cards ONLY — strictly idempotent and never hiding `/home/<user>` or collapsing normal terminal/tool output to `[REDACTED]`.
+### Bounded Shell AST Walker, `PolicyGate` & `ProductReachProbe` (`@goodvibes/policy`, `@goodvibes/judgment`)
+
+- **Bounded Shell AST Walker (`packages/policy/src/shell-ast/`)**: Every shell command is parsed through a bounded AST tokenizer and walker (`walkShellCommand`) before evaluation. It unwraps nested wrappers and execution chains (`sudo`, `env`, `sh -c`, `bash -c`, `zsh -c`, `eval`, `xargs`, `find -exec`, `parallel`, `nohup`, `nice`, `time`, `command`, `exec`, `systemd-run`, `strace`), tracks variable assignments, `$(...)` / backtick substitutions, unquoted heredocs, redirections, `cd`/`pushd` transitions, and bounded local script reads, failing conservatively on opaque control flow.
+- **`ProductReachProbe` (`packages/policy/src/product-reach.ts`)**: Inspects parsed programs, path candidates, container bind mounts, `tar`/`rsync`/`socat`/remote-shell arguments, inline interpreters, and environment mutations to prevent untrusted commands from reaching or modifying GoodVibes state directories (`~/.goodvibes/`), vault files, daemon credentials, or policy configuration.
+- **Owner & Built-In `never-run` Hard Safety Rail**: Built-in catastrophic patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw block-device `dd` / redirection, `chmod -R 777 /`) and owner-registered `permissions.neverRun` patterns are unconditionally denied **across every autonomy level — including `yolo`**.
+- **Model-Agnostic Decisions System**: Supports hosted Jev or any self-hosted System One-compatible decision model with ordered failover across **22 security gate batteries** (`gateRegistry`, part of **90** registered System One batteries across the platform). Confident negative readings deny; unsure or unavailable readings fail safe to `ask`. Without a configured decision model in `medium` / `high` (`jev-decides`), writes, shell execution, network egress, and admin actions fail safe to `ask`.
+- **Managed Policy & Tiered Durable Permission Rules**: Immutable operator/enterprise policy ceilings (`managed-policy.ts`) layer above session settings; remembered `workspace` and `always` rules support `toolName`, `commandPrefix`, and `pathPrefix` scoping in SQLite (`permission_rules`).
+- **Persistent Taint & Exposure Boundaries**: Reading untrusted external content (web fetch, browser pages, email, external channels, MCP tool outputs) records a durable SQLite `session_exposure` entry (`ExposureTracker` and `UntrustedContentLedger`) that survives daemon restarts and propagates via `exposure.inherit` to forked sessions and spawned child subagents until explicitly cleared by the owner (`exposure.clear`) or a fresh session is started.
+
+### OS Process Containment (`@goodvibes/sandbox`)
+
+- **Linux `bubblewrap` (`bwrap`) & Landlock Fallback**:
+  - Primary Linux isolation runs under `bwrap` with isolated mount/PID/IPC/UTS namespaces, `--new-session` (TIOCSTI defense), `--die-with-parent`, read-only system trees (`/usr`, `/bin`, `/lib`, `/opt`, `/nix/store`, `/etc`), tmpfs overlays hiding `~/.goodvibes` and sensitive `$HOME` paths, private per-command temp directories, and optional `--unshare-net`.
+  - On Linux kernels with Landlock LSM enabled where `bwrap` is unavailable, `@goodvibes/sandbox` detects and falls back to kernel **Landlock** (`landlock_create_ruleset`, `landlock_add_rule`, `PR_SET_NO_NEW_PRIVS`, `landlock_restrict_self`).
+- **macOS Seatbelt (`sandbox-exec`)**: `(deny default)` allowlist profiles restricting writes to the workspace `cwd` + private temp directory + `/dev/null`, with explicit `file-read*` denials over sensitive `$HOME` credential/keychain/browser/`.goodvibes` paths plus `/etc/shadow` and `/etc/master.passwd`, and optional `(deny network*)`.
+- **Sanitized Child Environments**: Strips ambient secret environment variables and dynamic-linker / runtime injection variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV`, `NODE_OPTIONS`).
+- **Canonical Containment Enforcement**: Core shell tools, external CLI harnesses, and out-of-process stdio MCP servers route through `wrapContainedCommand` / `runContained`, enforced via AST checks in `scripts/architecture-check.ts`.
+
+### `StreamingSecretScrubber` & 3-Tier Redaction (`@goodvibes/redaction`)
+
+- **`StreamingSecretScrubber`**: Uses an O(|text|) Aho-Corasick automaton over registered exact secrets with bounded lookahead holdback (`4096` chars) and ANSI escape awareness so secrets split across chunk boundaries or interleaved with terminal escape codes are scrubbed cleanly across tool outputs, SSE/WebSocket streams, and PTY sessions.
+- **3-Tier Deterministic Redaction**:
+  - `local`: Masks verified credentials, inline secrets, and Luhn+IIN payment cards ONLY — strictly idempotent and never hiding `/home/<user>` or collapsing normal terminal/tool output to `[REDACTED]`.
   - `export`: `local` + owner-profile and home-path/username anonymization (used for session export and `support-bundle`).
-  - `telemetry`: metadata and counters only (withholds free-text content).
-- **OS Sandboxing (`packages/sandbox`)**:
-  - Linux `bwrap`: isolated mount/PID/IPC/UTS namespaces, `--new-session` (TIOCSTI defense), `--die-with-parent`, read-only `/usr`, `/bin`, `/lib`, `/opt`, `/nix/store`, `/etc`, tmpfs state cover over `~/.goodvibes`, optional `--unshare-net`.
-  - macOS Seatbelt (`sandbox-exec`): write allowlist restricted to `cwd` + `/tmp` + `/dev/null`, explicit `file-read*` denials over sensitive `$HOME` credential/keychain/browser/`.goodvibes` paths plus `/etc/shadow` & `/etc/master.passwd`, optional `(deny network*)`.
-  - Sanitized child environments strip ambient secret keys and dynamic-linker injection variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV`, `NODE_OPTIONS`).
-  - Core shell tools, external CLI harnesses, and out-of-process stdio MCP plugins route through `wrapContainedCommand` / `runContained`, enforced by `scripts/architecture-check.ts`.
-- **Encrypted Secrets & Scope Registry (`packages/secrets`)**: AES-256-GCM at-rest secret storage (`0600` keyfile, atomic temp-file + rename persistence at `~/.goodvibes/v4/secrets.enc`) enforcing `CredentialScopeRegistry` (116 declared keys across `daemon-needed` vs `surface-local`, verified by `scripts/credential-scope-check.ts`).
-- **SSRF & DNS Rebinding Protection (`packages/sandbox/src/ssrf.ts`)**: Single canonical containment module across all packages and opt-in modules (enforced by `scripts/architecture-check.ts`) — blocks loopback, RFC1918, CGNAT, multicast, Teredo/ISATAP/ULA/link-local IPv6, and cloud metadata IPs (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`) across literal hosts, DNS resolution, and every redirect hop, plus strictly bounded response stream readers.
-- **MCP Tool Pinning & OAuth Safety (`packages/tools-core`)**: Pins discovered MCP tool schemas by SHA-256 digest (`McpToolPinStore`) to detect silent schema tampering, enforces SSRF checks on HTTP/SSE MCP transports and OAuth discovery/DCR endpoints, and validates redirect URIs strictly.
-- **Daemon Auth, Pairing & E2EE Remote Relay (`apps/daemon`, `modules/mod-remote-access`)**: Constant-time bearer verification, `0600` `daemon.json`, scoped single-use rate-limited pairing codes, strict `Origin` checks on WS upgrades and cookie logouts, step-up authentication on admin RPCs, monotonic permission ceilings for peer links, and end-to-end encrypted relay frames.
-- **Read-Only One-Way v3 Migration (`packages/import-v3`)**: Never mutates v3 files by default; imports into isolated `~/.goodvibes/v4/goodvibes.db` and never auto-decrypts v3 encrypted secrets. Organizing loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/` happens only when explicitly requested via `--archive-v3`.
+  - `telemetry`: Metadata and counters only (withholds free-text content).
+- **Tokenized Payments (`mod-payments`)**: Stores tokenized payment references only — never raw PAN or CVV values.
+
+### Write-Only Encrypted Vault & OS Keychain Custody (`@goodvibes/secrets`)
+
+- **AAD-Bound AES-256-GCM v2 Vault (`~/.goodvibes/v4/secrets.enc`)**: Every stored entry is encrypted with per-entry AAD (`['goodvibes.secrets.v1', secretKey]`) inside an outer AAD-bound envelope (`goodvibes.secrets.v2`) to prevent cross-key ciphertext substitution, persisted with atomic temp-file + rename writes and cross-process SQLite write locking (`secrets.lock.sqlite`).
+- **OS Keychain Master-Key Custody**: Automatically stores the 32-byte master key in the platform OS keychain — **macOS Keychain**, **Linux Secret Service**, or **Windows DPAPI** — writing only a non-secret SHA-256 fingerprint (`secrets.key.meta`) on disk and securely wiping and unlinking plaintext `secrets.key` on migration (with `0600` file fallback on headless/isolated hosts).
+- **Write-Only RPC Surface & Scope Registry**: Daemon RPC exposes `secrets.set`, `secrets.list` (metadata only), and `secrets.delete` — secret values are never returned in plaintext over RPC. Every key is classified in `CredentialScopeRegistry` (**127** declared keys across `daemon-needed` vs `surface-local`, enforced by `scripts/credential-scope-check.ts`). External secret references (such as `op://` via `secrets-1password`) resolve lazily without copying plaintext into disk config.
+
+### Git Execution Hardening (`@goodvibes/vcs-git`)
+
+- Invokes Git through a strict hardened flag profile disabling hooks (`core.hooksPath=/dev/null`), `core.fsmonitor`, `core.sshCommand`, remote/external protocols (`protocol.*.allow=never`), submodule recursion, external diff/merge/editor/gpg/credential helpers, and automatic GC.
+- Validates repository layouts, gitfiles, symlinks (bounded hop cap), config includes (bounded depth and file count), and index size limits before executing workspace Git operations (`GitHardeningError`).
+
+### Per-Principal Daemon Isolation & Remote Access (`apps/daemon`, `@goodvibes/relay-protocol`, `mod-remote-access`, `mod-cloudflare`)
+
+- **Per-Principal WS/SSE/RPC Isolation (`apps/daemon/src/auth-principals.ts`)**: Enforces strict separation across `owner`, paired device, restricted device, peer-link, and session-scoped principals across HTTP endpoints, WebSocket subscriptions, SSE streams, and RPC dispatch. Snapshots and event envelopes are sanitized per principal so restricted or session-scoped clients cannot observe unrelated domains or sessions.
+- **Local Loopback Auth & Auto-Connect**: Daemon stores a `0600` bearer token in `~/.goodvibes/v4/daemon.json` and verifies tokens in constant time. Local browser auto-connect at `http://127.0.0.1:4878/` requires a same-origin `POST /api/local-session` presenting a daemon-minted bootstrap header (`x-goodvibes-local-bootstrap`), verified `Sec-Fetch-Site: same-origin` / `Host` / `Origin` match, and Linux `/proc/net/tcp*` peer-UID verification (failing closed to explicit bearer sign-in when peer-UID verification is unavailable).
+- **Noise-NK E2EE Relay & WebAuthn Passkey Step-Up**: Remote relay traffic uses a Noise-NK-shaped handshake (`P-256` and `X25519`) with `aes-256-gcm` / `chacha20-poly1305` AEAD, transcript- and counter-bound AAD, and deterministic SAS verification codes. Privileged remote RPCs enforce WebAuthn passkey step-up (`ES256`, `EdDSA`, `RS256`) with bounded CBOR parsing and monotonic `signCount` clone detection.
+- **Cloudflare Zero Trust & Peer Links**: Verifies Cloudflare Access JWTs (`RS256`/`ES256`) against cached JWKS endpoints, blocks cross-origin/HTTP-downgrade redirects when forwarding Access service-token headers, and enforces monotonic permission ceilings (`session.tightenCeiling`) on peer links.
+
+### SSRF & DNS Rebinding Protection (`packages/sandbox/src/ssrf.ts`)
+
+- Single canonical containment module across all packages and opt-in modules (enforced by `scripts/architecture-check.ts`).
+- Blocks loopback, RFC1918, CGNAT, multicast, Teredo/ISATAP/ULA/link-local IPv6, and cloud metadata IPs (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`) across literal hosts, DNS resolution, and every redirect hop, using DNS-pinned HTTP requests and strictly bounded response readers.
+
+### Sandboxed Plugins & Hardened MCP (`packages/tools-core`)
+
+- **QuickJS-WASM Plugin Sandbox**: Runs `untrusted` and `limited` plugins with zero host globals, transitive relative-only import validation confined to the plugin directory, 64 MiB heap / 256 KiB stack / 10 s timeout caps, Ed25519 manifest + code-digest signature verification, SHA-256 pinned USTAR bundle unpacking, and content-bound trust tiers (`plugin-trust.json`).
+- **MCP Pinning, OAuth 2.1 & Elicitation**: Pins discovered MCP tool schemas by SHA-256 digest (`McpToolPinStore`) to block rug-pull schema tampering, enforces SSRF checks across HTTP/SSE MCP transports and OAuth 2.1 discovery/DCR endpoints, and validates `elicitation/create` payloads against strict schema and policy rules.
+
+### Read-Only v3 Migration & Antigravity Safety Policy
+
+- **Read-Only One-Way v3 Migration (`packages/import-v3`)**: Never mutates v3 files by default; imports into isolated `~/.goodvibes/v4/goodvibes.db` and never auto-decrypts v3 encrypted secrets. Organizing loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/` happens only on explicit `--archive-v3` opt-in.
 - **Antigravity (`agy`) Safety Rule**: `packages/driver-antigravity` is built behind `AgentDriver` and unit-tested strictly against local stubs (`spawnImpl`). No live or E2E testing is performed against Antigravity until Google clarifies its Terms of Service and Acceptable Use Policy — enforced by AST check in `scripts/architecture-check.ts`.
 
 <!-- source: docs/migration-v3.md -->
 # Migrating from GoodVibes v3 to v4
 
-GoodVibes v4 stores all runtime state in a versioned directory (`~/.goodvibes/v4` or `$GOODVIBES_HOME`), keeping major releases cleanly separated and reserving `~/.goodvibes/next/` exclusively for unreleased development branches (such as a future v5 `goodvibes-next` branch):
+GoodVibes v4.0.0 stores all runtime state in a versioned directory (`~/.goodvibes/v4/` or `$GOODVIBES_HOME`), keeping major releases cleanly separated from v3 and reserving `~/.goodvibes/next/` exclusively for unreleased development branches:
 
 ```text
 ~/.goodvibes/
@@ -997,11 +1203,11 @@ GoodVibes v4 stores all runtime state in a versioned directory (`~/.goodvibes/v4
   next/     Reserved exclusively for unreleased goodvibes-next branches
 ```
 
-The final v3 codebase remains accessible on the [`v3-archive`](https://github.com/mgd34msu/goodvibes/tree/v3-archive) branch.
+The final v3 codebase (`v3.11.1`) remains accessible on the [`v3-archive`](https://github.com/mgd34msu/goodvibes/tree/v3-archive) branch.
 
 ---
 
-## One-Way Read-Only Import & Optional v3 Archiving
+## One-Way Read-Only Import & Explicit `--archive-v3` Opt-In
 
 Run from the CLI:
 
@@ -1017,9 +1223,9 @@ goodvibes import-v3 --archive-v3
 goodvibes import-v3 --source /path/to/old-goodvibes
 ```
 
-Or open **Settings → Migration** in the WebUI / Desktop app, optionally check **Also organize loose legacy `~/.goodvibes/*` v3 files into `~/.goodvibes/v3/` after import**, and click **Run v3 Import**.
+Or open **Settings → Migration** in the WebUI / Desktop app, optionally enable **Also organize loose legacy `~/.goodvibes/*` v3 files into `~/.goodvibes/v3/` after import**, and click **Run v3 Import**.
 
-By default, `importFromV3` (`packages/import-v3`) is **strictly read-only** (`{ readonly: true }` for SQLite; zero writes or deletes on v3 data) and **idempotent** (`INSERT OR IGNORE`), so you can safely re-run it at any time. Passing `--archive-v3` (or `archiveV3: true` over RPC) tidies loose legacy v3 files at the root of `~/.goodvibes/` into `~/.goodvibes/v3/` so `~/.goodvibes/` contains only clean versioned folders (`v3/`, `v4/`, future `v5/`). Running `--archive-v3` when v3 files are already inside `~/.goodvibes/v3/` is a safe no-op.
+By default, `importFromV3` (`packages/import-v3`) is **strictly read-only** (`{ readonly: true }` for SQLite; zero writes or deletes on v3 data) and **idempotent** (`INSERT OR IGNORE`), so it is safe to re-run at any time. Passing `--archive-v3` (or `archiveV3: true` over RPC) moves loose legacy v3 files at the root of `~/.goodvibes/` into `~/.goodvibes/v3/` while leaving `v4/`, `next/`, and all other versioned directories untouched. Running `--archive-v3` when v3 files are already inside `~/.goodvibes/v3/` is a safe no-op.
 
 ### What Gets Migrated (16 Store Categories)
 
@@ -1048,9 +1254,9 @@ By default, `importFromV3` (`packages/import-v3`) is **strictly read-only** (`{ 
 > Encrypted v3 `secrets.enc` files are intentionally **not** auto-decrypted during import.
 
 After importing:
-1. Run `/login` (or `/providers`) in the TUI — or open **Settings → Providers** in WebUI/Desktop — to sign in to subscriptions (OpenAI ChatGPT/Codex OAuth, GitHub Copilot, Claude Code) or store API keys in v4's isolated AES-256-GCM secrets store (`~/.goodvibes/v4/secrets.enc`).
+1. Run `/login` (or `/providers`) in the TUI — or open **Settings → Providers** in WebUI/Desktop — to sign in to subscriptions (OpenAI ChatGPT/Codex OAuth, GitHub Copilot, Claude Code) or store API keys in v4's isolated, OS-keychain-backed AES-256-GCM vault (`~/.goodvibes/v4/secrets.enc`).
 2. Run `/model` to select your default model (persisted automatically in `model.default`).
-3. Verify your workspace and routing with `goodvibes doctor`.
+3. Verify your workspace, daemon health, and routing with `goodvibes doctor`.
 
 ## Built-In TUI Slash Commands
 

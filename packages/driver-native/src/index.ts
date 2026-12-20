@@ -643,11 +643,16 @@ export class NativeAgentDriver implements AgentDriver {
       readonly lastToolNames: readonly string[];
       readonly pinnedCount: number;
     }> = [];
+    const isSyntheticUserMessage = (m: ConversationMessage): boolean =>
+      m.content.startsWith('[Tool Loadout Update]')
+      || m.content.startsWith('[Steer]: ')
+      || m.content.startsWith('[Completion Repair]');
     const seedHydratedTurnBookmarks = (): void => {
       turnBookmarks.length = 0;
       turnToolSnapshots.length = 0;
       for (let i = 0; i < history.length; i += 1) {
-        if (history[i]!.role === 'user') {
+        const m = history[i]!;
+        if (m.role === 'user' && !isSyntheticUserMessage(m)) {
           turnBookmarks.push(i);
           turnToolSnapshots.push({
             turnOneCompleted: false,
@@ -686,6 +691,7 @@ export class NativeAgentDriver implements AgentDriver {
     const cacheWarmer = new PromptCacheWarmer({
       settings: this.getEffectivePromptCacheWarming(),
       shouldWarm: () => {
+        if (this.options.cacheConfig?.enabled === false) return 'skipped';
         if (closed || turnInFlight || currentAbort !== null) return 'in-flight';
         if (reasoningEffort && reasoningEffort !== 'none') return 'unreplayable-thinking';
         const projected = compactionManager.projectMessages(history);
@@ -715,15 +721,24 @@ export class NativeAgentDriver implements AgentDriver {
       getSessionSpendUsd: () => sessionSpendUsd,
       budgetAlertUsd: this.promptCacheWarmingBudgetAlertUsd,
       ping: async (warmSignal) => {
+        if (this.options.cacheConfig?.enabled === false) return { cacheHit: false };
         const initial = lastWarmEndpoint;
         if (!initial) return { cacheHit: false };
         const mdl = initial.model;
         // Re-resolve endpoint live so short-lived Vertex/Copilot tokens stay fresh during idle warming.
-        // Fail closed (never fall back to stale `initial.ep`) if live re-resolution or SSRF validation fails.
-        const freshEp = (await this.resolveLiveEndpoint(mdl, env, fetchImpl, warmSignal).catch(() => undefined))?.ep;
+        // Fail closed (never fall back to stale `initial.ep` or post to an unauthenticated endpoint
+        // after credentials are deleted/revoked).
+        const resolvedFresh = await this.resolveLiveEndpoint(mdl, env, fetchImpl, warmSignal).catch(() => undefined);
+        const freshEp = resolvedFresh?.ep;
         if (!freshEp || warmSignal.aborted || closed || turnInFlight || currentAbort !== null || lastWarmEndpoint !== initial) {
           return { cacheHit: false };
         }
+        const isWarmEndpointReady =
+          Boolean(freshEp.apiKey)
+          || Boolean(freshEp.awsSigV4)
+          || Boolean(freshEp.localOnly)
+          || Boolean(resolvedFresh?.fromCustomResolver);
+        if (!isWarmEndpointReady) return { cacheHit: false };
         const ep = freshEp;
         if (ep.kind !== 'anthropic') return { cacheHit: false };
         lastWarmEndpoint = { ep: freshEp, model: mdl };
@@ -828,13 +843,26 @@ export class NativeAgentDriver implements AgentDriver {
           // 2. Only fall back to exact content match for legacy id-less user messages (never match against a distinct m.id).
           for (let i = history.length - 1; i >= 0; i -= 1) {
             const m = history[i]!;
-            if (m.role !== 'user' || m.id !== undefined || isCompactionHandoff(m.content)) continue;
+            if (m.role !== 'user' || m.id !== undefined || isCompactionHandoff(m.content) || isSyntheticUserMessage(m)) continue;
             if (m.content === prompt || (prompt === '' && m.content === '[media omitted]')) {
               return { index: i, foldedIntoHandoff: false };
             }
           }
           // Oversized current prompt was folded into the compaction handoff summary message:
-          // anchor the pending turn bookmark on the handoff user message so rollback & failure recovery work.
+          // prefer the last compaction handoff user message so trailing synthetic messages
+          // (`[Tool Loadout Update]`, `[Steer]`, `[Completion Repair]`) never steal the anchor.
+          for (let i = history.length - 1; i >= 0; i -= 1) {
+            const m = history[i]!;
+            if (m.role === 'user' && isCompactionHandoff(m.content)) {
+              return { index: i, foldedIntoHandoff: true };
+            }
+          }
+          for (let i = history.length - 1; i >= 0; i -= 1) {
+            const m = history[i]!;
+            if (m.role === 'user' && !isSyntheticUserMessage(m)) {
+              return { index: i, foldedIntoHandoff: true };
+            }
+          }
           for (let i = history.length - 1; i >= 0; i -= 1) {
             if (history[i]!.role === 'user') {
               return { index: i, foldedIntoHandoff: true };
@@ -894,6 +922,17 @@ export class NativeAgentDriver implements AgentDriver {
             };
           }
           userTurnBookmark = resolved.index;
+          const priorScanEnd = userTurnBookmark >= 0 ? userTurnBookmark : history.length;
+          for (let i = 0; i < priorScanEnd; i += 1) {
+            const m = history[i]!;
+            if (m.role !== 'user' || isCompactionHandoff(m.content) || isSyntheticUserMessage(m)) continue;
+            turnBookmarks.push(i);
+            turnToolSnapshots.push({
+              turnOneCompleted,
+              lastToolNames: [...lastToolNames],
+              pinnedCount: pinnedWireTools?.length ?? 0,
+            });
+          }
           if (userTurnBookmark >= 0 && history[userTurnBookmark]?.role === 'user') {
             turnBookmarks.push(userTurnBookmark);
             turnToolSnapshots.push({
@@ -1060,7 +1099,7 @@ export class NativeAgentDriver implements AgentDriver {
               if (judgeReadiness) {
                 const readiness = await this.evaluateModelReadiness({
                   candidateModel: buildReadinessCandidate(cand),
-                  taskSummary: prompt.slice(0, 600),
+                  taskSummary: redactLocalText(prompt, this.options.secretValuesProvider?.()).slice(0, 600),
                   signal: localAbort.signal,
                 });
                 if (!readiness.capable) {
@@ -1143,18 +1182,23 @@ export class NativeAgentDriver implements AgentDriver {
           modelForCost: string,
           wireMsgCount: number,
           mutationSeq: number,
+          endpointForCost: NativeProviderEndpoint = endpoint!,
         ): void => {
           const roundCacheRead = usage.cacheReadTokens ?? 0;
           const roundCacheWrite = usage.cacheWriteTokens ?? 0;
           const roundCacheWriteLong = usage.cacheWriteLongTokens ?? 0;
           const roundFreshInput = Math.max(0, usage.inputTokens - roundCacheRead - roundCacheWrite);
-          const roundCost = usage.costUsd ?? providerCostOrFallback(modelForCost, {
-            inputTokens: roundFreshInput,
-            outputTokens: usage.outputTokens,
-            cacheReadTokens: roundCacheRead,
-            cacheWriteTokens: roundCacheWrite,
-            cacheWriteLongTokens: roundCacheWriteLong,
-          }, { localProviderIds: this.getLocalProviderIds() });
+          const roundCost = usage.costUsd ?? (
+            endpointForCost.localOnly
+              ? undefined
+              : providerCostOrFallback(modelForCost, {
+                  inputTokens: roundFreshInput,
+                  outputTokens: usage.outputTokens,
+                  cacheReadTokens: roundCacheRead,
+                  cacheWriteTokens: roundCacheWrite,
+                  cacheWriteLongTokens: roundCacheWriteLong,
+                }, { localProviderIds: this.getLocalProviderIds() })
+          );
           totalInput += usage.inputTokens;
           totalOutput += usage.outputTokens;
           totalCacheRead += roundCacheRead;
@@ -1173,12 +1217,16 @@ export class NativeAgentDriver implements AgentDriver {
           };
           sessionCacheHits.recordTurn(hitSample);
           this.cacheHits.recordTurn(hitSample);
-          callbacks.onUsage?.({
-            inputTokens: totalInput,
-            outputTokens: totalOutput,
-            cacheReadTokens: totalCacheRead,
-            ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
-          });
+          try {
+            callbacks.onUsage?.({
+              inputTokens: totalInput,
+              outputTokens: totalOutput,
+              cacheReadTokens: totalCacheRead,
+              ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
+            });
+          } catch {
+            /* isolate observer callback errors */
+          }
         };
 
         const providerIdFor = (mdl: string, ep: NativeProviderEndpoint): string =>
@@ -1423,13 +1471,17 @@ export class NativeAgentDriver implements AgentDriver {
                               const dCacheWrite = dRes.usage.cacheWriteTokens ?? 0;
                               const dCacheWriteLong = dRes.usage.cacheWriteLongTokens ?? 0;
                               const dFreshInput = Math.max(0, dRes.usage.inputTokens - dCacheRead - dCacheWrite);
-                              const dCost = dRes.usage.costUsd ?? providerCostOrFallback(resolvedModel, {
-                                inputTokens: dFreshInput,
-                                outputTokens: dRes.usage.outputTokens,
-                                cacheReadTokens: dCacheRead,
-                                cacheWriteTokens: dCacheWrite,
-                                cacheWriteLongTokens: dCacheWriteLong,
-                              }, { localProviderIds: this.getLocalProviderIds() });
+                              const dCost = dRes.usage.costUsd ?? (
+                                endpoint!.localOnly
+                                  ? undefined
+                                  : providerCostOrFallback(resolvedModel, {
+                                      inputTokens: dFreshInput,
+                                      outputTokens: dRes.usage.outputTokens,
+                                      cacheReadTokens: dCacheRead,
+                                      cacheWriteTokens: dCacheWrite,
+                                      cacheWriteLongTokens: dCacheWriteLong,
+                                    }, { localProviderIds: this.getLocalProviderIds() })
+                              );
                               totalInput += dRes.usage.inputTokens;
                               totalOutput += dRes.usage.outputTokens;
                               totalCacheRead += dCacheRead;
@@ -1438,12 +1490,16 @@ export class NativeAgentDriver implements AgentDriver {
                                 sessionSpendUsd += dCost;
                                 hasKnownCost = true;
                               }
-                              callbacks.onUsage?.({
-                                inputTokens: totalInput,
-                                outputTokens: totalOutput,
-                                cacheReadTokens: totalCacheRead,
-                                ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
-                              });
+                              try {
+                                callbacks.onUsage?.({
+                                  inputTokens: totalInput,
+                                  outputTokens: totalOutput,
+                                  cacheReadTokens: totalCacheRead,
+                                  ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
+                                });
+                              } catch {
+                                /* isolate observer callback errors */
+                              }
                             }
                             return dRes.text;
                           }

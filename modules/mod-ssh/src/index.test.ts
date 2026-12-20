@@ -220,4 +220,80 @@ describe('mod-ssh', () => {
       db.close();
     }
   });
+
+  test('standalone assertNotExposed blocks unattributed non-owner calls, exec falls back across validated dual-stack addresses on connect failure only, and ssh_hosts enforces caller/known session checks', async () => {
+    const db = new Database(':memory:');
+    try {
+      // L-20: Standalone SshService.assertNotExposed checks isNonOwnerSession('') on unattributed calls
+      const nonOwnerSvc = new SshService(db, undefined, {
+        isNonOwnerSession: (sid) => sid === '',
+      });
+      expect(() => nonOwnerSvc.upsertHost({ label: 'prod', host: '10.0.0.5', username: 'ops' })).toThrow(/non-owner/i);
+
+      // L-21: Dual-stack fallback across validated addresses on connection refused, but NOT on host-key failure
+      const attemptedTargets: string[] = [];
+      let failFirst = true;
+      const dualSvc = new SshService(
+        db,
+        async (args) => {
+          const targetArg = args[args.length - 2] ?? '';
+          attemptedTargets.push(targetArg);
+          if (failFirst && targetArg.includes('::1')) {
+            return { exitCode: 255, stdout: '', stderr: 'ssh: connect to host ::1 port 22: Connection refused' };
+          }
+          return { exitCode: 0, stdout: 'dual-stack-ok', stderr: '' };
+        },
+        {
+          dnsLookupFn: async () => [{ address: '::1' }, { address: '127.0.0.1' }],
+        },
+      );
+      const host = dualSvc.upsertHost({ label: 'dual', host: 'dual.internal', port: 22, username: 'ops' });
+      const okRes = await dualSvc.exec({ hostId: host.id, command: 'uname -a' });
+      expect(okRes.exitCode).toBe(0);
+      expect(okRes.stdout).toBe('dual-stack-ok');
+      expect(attemptedTargets).toEqual(['ops@::1', 'ops@127.0.0.1']);
+
+      // Host key verification failure must NOT retry the second address
+      const hostKeyAttempts: string[] = [];
+      const hostKeySvc = new SshService(
+        db,
+        async (args) => {
+          hostKeyAttempts.push(args[args.length - 2] ?? '');
+          return { exitCode: 255, stdout: '', stderr: 'Host key verification failed.' };
+        },
+        {
+          dnsLookupFn: async () => [{ address: '::1' }, { address: '127.0.0.1' }],
+        },
+      );
+      const hkRes = await hostKeySvc.exec({ hostId: host.id, command: 'uname -a' });
+      expect(hkRes.exitCode).toBe(255);
+      expect(hostKeyAttempts).toEqual(['ops@::1']);
+
+      // M-5: ssh_hosts enforces resolveCallerSessionId and isKnownSession
+      let callerSession: string | undefined = 'peer_sess';
+      const knownSessions = new Set(['owner_sess']);
+      const tools = new Map<string, (input: unknown, ctx?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }>>();
+      const mod = createSshModule(db, undefined, {
+        isNonOwnerSession: (sid) => sid === 'peer_sess',
+        isKnownSession: (sid) => knownSessions.has(sid),
+        resolveCallerSessionId: () => callerSession,
+      });
+      await mod.setup({
+        registerRpc: () => {},
+        registerTool: (t: { name: string; execute: (i: unknown, c?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }> }) => {
+          tools.set(t.name, t.execute);
+        },
+      } as never);
+      const sshHostsTool = tools.get('ssh_hosts')!;
+      expect((await sshHostsTool({}, {})).isError).toBe(true);
+      callerSession = undefined;
+      expect((await sshHostsTool({}, { sessionId: 'mcp_ephemeral' })).isError).toBe(true);
+      const okHosts = await sshHostsTool({}, { sessionId: 'owner_sess' });
+      expect(okHosts.isError).toBeFalsy();
+      expect(okHosts.output).toContain('dual.internal');
+      await mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
 });

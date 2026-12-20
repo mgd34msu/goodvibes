@@ -3564,11 +3564,56 @@ function hasUnquotedBraceExpansionAt(
     if (ch === '"') {
       i += 1;
       while (i < raw.length && raw[i] !== '"') {
-        if (raw[i] === '\\' && i + 1 < raw.length) i += 2;
-        else i += 1;
+        if (raw[i] === '\\' && i + 1 < raw.length) { i += 2; continue; }
+        if (raw[i] === '$' && raw[i + 1] === '(') {
+          const c = findDollarParenClose(raw, i + 1);
+          if (c < 0) return false;
+          i = c + 1;
+          continue;
+        }
+        if (raw[i] === '$' && raw[i + 1] === '{') {
+          const c = findParamExpansionClose(raw, i + 1, true);
+          if (c < 0) return false;
+          i = c + 1;
+          continue;
+        }
+        if (raw[i] === '`') {
+          const c = findBacktickClose(raw, i + 1);
+          if (c < 0) return false;
+          i = c + 1;
+          continue;
+        }
+        i += 1;
       }
       if (i >= raw.length) return false;
       i += 1;
+      continue;
+    }
+    if (ch === '$') {
+      const next = raw[i + 1];
+      if (next === "'") {
+        const c = findAnsiCQuoteClose(raw, i + 2);
+        if (c < 0) return false;
+        i = c + 1;
+        continue;
+      }
+      if (next === '(') {
+        const c = findDollarParenClose(raw, i + 1);
+        if (c < 0) return false;
+        i = c + 1;
+        continue;
+      }
+      if (next === '{') {
+        const c = findParamExpansionClose(raw, i + 1, false);
+        if (c < 0) return false;
+        i = c + 1;
+        continue;
+      }
+    }
+    if (ch === '`') {
+      const c = findBacktickClose(raw, i + 1);
+      if (c < 0) return false;
+      i = c + 1;
       continue;
     }
     if (ch === '{') {

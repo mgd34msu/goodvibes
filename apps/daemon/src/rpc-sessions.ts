@@ -9,6 +9,7 @@ import {
   AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
   DriverIdSchema,
+  getAutonomyLevelSpec,
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
@@ -45,13 +46,17 @@ import { expandWorkspaceAtFileMentions } from '@goodvibes/tools-core';
 import { diffWorktree, removeManagedWorktree, restoreHiddenCheckpoint } from '@goodvibes/vcs-git';
 import {
   deleteSessionCeiling,
+  intersectAutonomyLevels,
+  intersectPermissionModes,
   isPeerPrincipal,
+  readSessionCeiling,
   reclampSessionCeilingForLiveGlobal,
   requestPrincipalStorage,
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
   validateWorkspacePath,
   withKeyedLock,
+  writeSessionCeiling,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
@@ -382,13 +387,42 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
           };
           engine.setSessionOverrides(p.sessionId, Object.keys(next).length > 0 ? next : undefined);
-          // Admin explicit permissionMode/autonomyLevel overrides replace non-peer ceilings
+          // Admin explicit permissionMode/autonomyLevel overrides replace non-peer ceilings,
+          // and intersect preserved peer-exposed ceilings strictly downward (never widening above peer ceiling).
           if (
             (effectiveMode !== undefined || effectiveAutonomy !== undefined)
             && !daemon.isPeerExposed(p.sessionId)
           ) {
             deleteSessionCeiling(sink, p.sessionId);
             deletedCeiling = true;
+          } else if (effectiveMode !== undefined || effectiveAutonomy !== undefined) {
+            const existingCeiling = readSessionCeiling(sink, p.sessionId);
+            const nextPermCeiling =
+              effectiveMode !== undefined
+                ? (existingCeiling?.permissionCeiling !== undefined
+                    ? intersectPermissionModes(existingCeiling.permissionCeiling, effectiveMode)
+                    : effectiveMode)
+                : existingCeiling?.permissionCeiling;
+            let nextAutonomyCeiling =
+              effectiveAutonomy !== undefined
+                ? (existingCeiling?.autonomyCeiling !== undefined
+                    ? intersectAutonomyLevels(existingCeiling.autonomyCeiling, effectiveAutonomy)
+                    : effectiveAutonomy)
+                : existingCeiling?.autonomyCeiling;
+            if (
+              nextPermCeiling !== undefined
+              && nextAutonomyCeiling !== undefined
+              && autonomyLevelToPermissionMode(nextAutonomyCeiling) !== nextPermCeiling
+            ) {
+              const modeAutonomy = permissionModeToAutonomyLevel(nextPermCeiling);
+              if (getAutonomyLevelSpec(modeAutonomy).index < getAutonomyLevelSpec(nextAutonomyCeiling).index) {
+                nextAutonomyCeiling = modeAutonomy;
+              }
+            }
+            writeSessionCeiling(sink, p.sessionId, {
+              ...(nextPermCeiling !== undefined ? { permissionCeiling: nextPermCeiling } : {}),
+              ...(nextAutonomyCeiling !== undefined ? { autonomyCeiling: nextAutonomyCeiling } : {}),
+            });
           }
         }
         if (!deletedCeiling) {

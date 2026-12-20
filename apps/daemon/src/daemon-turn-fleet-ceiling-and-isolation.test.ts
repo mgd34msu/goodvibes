@@ -1374,4 +1374,267 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       rmSync(dir, { recursive: true, force: true });
     }
   }, 5000);
+
+  test('D4 H-01/H-02: non-admin paired devices cannot observe or control host processes/services via fleet RPCs', async () => {
+    const dir = makeTempDir('gv-c12-d4h01-');
+    const ws = join(dir, 'ws');
+    mkdirSync(ws, { recursive: true });
+    const daemon = await startDaemon({ port: 0, dataDir: dir, writeDiscoveryFile: false, managedPolicy: null });
+    try {
+      const proj = daemon.engine.upsertProject({ name: 'ws', path: ws });
+      const ownerSess = daemon.engine.createSession({ projectId: proj.id, title: 'Owner Session' });
+      expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
+
+      // Seed host-global observed process and background service nodes
+      daemon.fleet.syncObservedExternalProcesses([
+        {
+          pid: 42424,
+          driverId: 'claude-code',
+          command: 'claude --version',
+          label: 'Claude Code (pid 42424)',
+        },
+      ]);
+      daemon.fleet.upsertNode({
+        id: 'svc_host_heartbeat',
+        kind: 'background-service',
+        driverId: 'native',
+        label: 'Host Heartbeat Service',
+        status: 'running',
+        isBackgroundService: true,
+      });
+      daemon.fleet.upsertNode({
+        id: `session:${ownerSess.id}`,
+        sessionId: ownerSess.id,
+        kind: 'session',
+        driverId: 'native',
+        label: 'Owner Session',
+        status: 'done',
+        isBackgroundService: false,
+      });
+
+      // Pair a non-admin device with session:read, session:write, and exec scopes (no admin)
+      const offer = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {
+        scopes: ['session:read', 'session:write', 'exec'],
+      });
+      expect(offer.ok).toBe(true);
+      const paired = await callRpc<{ bearerToken: string }>(daemon.url, daemon.token, 'remote.redeemPairingCode', {
+        code: offer.result!.code,
+        deviceName: 'Non-Admin Exec Device',
+        principalId: 'owner',
+      });
+      expect(paired.ok).toBe(true);
+      const devToken = paired.result!.bearerToken;
+
+      const listRes = await callRpc<{ nodes: Array<{ id: string; observedPid?: number }> }>(
+        daemon.url,
+        devToken,
+        'fleet.list',
+        { includeBackground: true },
+      );
+      expect(listRes.ok).toBe(true);
+      expect(listRes.result!.nodes.some((n) => n.id === 'obs_claude-code_42424' || n.id === 'svc_host_heartbeat')).toBe(false);
+      expect(listRes.result!.nodes.every((n) => n.observedPid === undefined)).toBe(true);
+
+      const inspectRes = await callRpc<{ nodes: Array<{ id: string; observedPid?: number }> }>(
+        daemon.url,
+        devToken,
+        'fleet.inspect',
+        { includeBackground: true },
+      );
+      expect(inspectRes.ok).toBe(true);
+      expect(inspectRes.result!.nodes.some((n) => n.id === 'obs_claude-code_42424' || n.id === 'svc_host_heartbeat')).toBe(false);
+      expect(inspectRes.result!.nodes.every((n) => n.observedPid === undefined)).toBe(true);
+
+      const statusRes = await callRpc<{ nodes: Array<{ id: string; observedPid?: number }> }>(
+        daemon.url,
+        devToken,
+        'fleet.status',
+        { includeBackground: true },
+      );
+      expect(statusRes.ok).toBe(true);
+      expect(statusRes.result!.nodes.some((n) => n.id === 'obs_claude-code_42424' || n.id === 'svc_host_heartbeat')).toBe(false);
+      expect(statusRes.result!.nodes.every((n) => n.observedPid === undefined)).toBe(true);
+
+      // Non-admin paired device MUST NOT kill host-observed or background-service nodes or run daemon-wide fleet.clean
+      const killObs = await callRpc(daemon.url, devToken, 'fleet.kill', { nodeId: 'obs_claude-code_42424' });
+      expect(killObs.ok).toBe(false);
+      const killSvc = await callRpc(daemon.url, devToken, 'fleet.kill', { nodeId: 'svc_host_heartbeat' });
+      expect(killSvc.ok).toBe(false);
+      const cleanRes = await callRpc(daemon.url, devToken, 'fleet.clean', {});
+      expect(cleanRes.ok).toBe(false);
+
+      // Admin owner still sees both host nodes intact
+      const ownerList = await callRpc<{ nodes: Array<{ id: string }> }>(
+        daemon.url,
+        daemon.token,
+        'fleet.list',
+        { includeBackground: true },
+      );
+      expect(ownerList.ok).toBe(true);
+      expect(ownerList.result!.nodes.some((n) => n.id === 'obs_claude-code_42424')).toBe(true);
+      expect(ownerList.result!.nodes.some((n) => n.id === 'svc_host_heartbeat')).toBe(true);
+    } finally {
+      await daemon.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('D5 H-4 & M-15: handleCiFailure enforces expectedPolicyRevision on policy change and redacts dynamic vault secrets in check summaries', async () => {
+    const isolatedEnvKeys = ['TYPESAFE_API_KEY', 'GOODVIBES_DECISION_API_KEY', 'TYPESAFE_BASE_URL'] as const;
+    const savedEnv: Partial<Record<(typeof isolatedEnvKeys)[number], string | undefined>> = {};
+    for (const k of isolatedEnvKeys) {
+      savedEnv[k] = process.env[k];
+      delete process.env[k];
+    }
+    const dir = makeTempDir('gv-c12-d5h4-');
+    const ws = join(dir, 'ws');
+    mkdirSync(ws, { recursive: true });
+    const receivedPrompts: string[] = [];
+    const stubDriver: AgentDriver = {
+      id: 'native',
+      displayName: 'CI H4 Stub',
+      capabilities: { streaming: true, tools: false, steer: false, rollback: false, usageProbe: false },
+      async probeStatus() {
+        return { id: 'native', displayName: 'CI H4 Stub', installed: true, authenticated: true, models: ['m1'], capabilities: this.capabilities };
+      },
+      async startSession(opts) {
+        return {
+          driverId: 'native',
+          sessionId: opts.sessionId,
+          async sendTurn(prompt, callbacks) {
+            receivedPrompts.push(prompt);
+            callbacks.onDelta('ok');
+            return { content: 'ok', cancelled: false };
+          },
+          async interrupt() {},
+          async stop() {},
+        };
+      },
+    };
+    const daemon = await startDaemon({
+      port: 0,
+      dataDir: dir,
+      writeDiscoveryFile: false,
+      managedPolicy: null,
+      customDrivers: [stubDriver],
+    });
+    try {
+      const proj = daemon.engine.upsertProject({ name: 'ws', path: ws });
+      expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-ci-watch', enabled: true })).ok).toBe(true);
+      const vaultSentinel = 'ci-dynamic-vault-secret-99887766';
+      daemon.secrets.set('CUSTOM_CI_SECRET', vaultSentinel, 'daemon-needed');
+      daemon.secrets.set('GITHUB_WEBHOOK_SECRET', 'ci-h4-webhook-secret', 'daemon-needed');
+
+      // Watch 1: verify dynamic vault secret redaction in check summary (M-15)
+      const w1 = await callRpc<{ id: string }>(daemon.url, daemon.token, 'ci.watch.add', {
+        owner: 'acme',
+        repo: 'redact-repo',
+        ref: 'main',
+        projectId: proj.id,
+        policyRevision: 'v1',
+        maxRepairs: 2,
+      });
+      expect(w1.ok).toBe(true);
+
+      const payload1 = JSON.stringify({
+        action: 'completed',
+        repository: { full_name: 'acme/redact-repo', name: 'redact-repo', owner: { login: 'acme' } },
+        check_run: {
+          id: 9101,
+          name: `unit-tests-${vaultSentinel}`,
+          status: 'completed',
+          conclusion: 'failure',
+          head_sha: 'main',
+          output: { title: 'Failed', summary: `Leaked ${vaultSentinel}` },
+        },
+      });
+      const sig1 = `sha256=${createHmac('sha256', 'ci-h4-webhook-secret').update(payload1).digest('hex')}`;
+      const wh1 = await fetch(`${daemon.url}/api/webhooks/github`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-github-event': 'check_run',
+          'x-github-delivery': 'deliv-d5-m15-1',
+          'x-hub-signature-256': sig1,
+        },
+        body: payload1,
+      });
+      expect(wh1.status).toBe(200);
+      await waitForCondition(() => receivedPrompts.length >= 1, 1000);
+      expect(receivedPrompts.length).toBe(1);
+      expect(receivedPrompts[0]).not.toContain(vaultSentinel);
+
+      // Watch 2: revoke continuation policyRevision (v1 -> v2) while a v1 failure is queued in `ci_watch.notify` outbox (H-4)
+      const w2 = await callRpc<{ id: string }>(daemon.url, daemon.token, 'ci.watch.add', {
+        owner: 'acme',
+        repo: 'revoked-repo',
+        ref: 'main',
+        projectId: proj.id,
+        policyRevision: 'v1',
+        maxRepairs: 2,
+      });
+      expect(w2.ok).toBe(true);
+      const watchId2 = w2.result!.id;
+
+      // Capture the v1 target snapshot before revoking policy to v2
+      const listBefore = await callRpc<{ targets: Array<Record<string, unknown>> }>(
+        daemon.url,
+        daemon.token,
+        'ci.watch.list',
+        {},
+      );
+      const v1Target = listBefore.result!.targets.find((t) => t['id'] === watchId2);
+      expect(v1Target).toBeDefined();
+      expect(v1Target!['policyRevision']).toBe('v1');
+
+      // Revoke continuations and advance policyRevision from v1 -> v2
+      const revokeRes = await callRpc(daemon.url, daemon.token, 'ci.watch.revokeContinuation', {
+        watchId: watchId2,
+        newPolicyRevision: 'v2',
+      });
+      expect(revokeRes.ok).toBe(true);
+
+      // Enqueue a stale v1 failure into the durable `ci_watch.notify` outbox and drain it
+      const promptsBeforeStale = receivedPrompts.length;
+      daemon.engine.enqueueOutboxEffect(
+        'ci_watch.notify',
+        {
+          target: {
+            ...v1Target,
+            lastStatus: 'failing',
+            failingChecks: ['stale-check'],
+            policyRevision: 'v1',
+          },
+          checks: [
+            {
+              name: 'stale-check',
+              status: 'completed',
+              conclusion: 'failure',
+            },
+          ],
+        },
+        { replayClass: 'replay_safe' },
+      );
+      await daemon.engine.drainOutbox();
+      await waitForCondition(() => false, 40);
+
+      // Stale v1 failure MUST be rejected by `expectedPolicyRevision: 'v1'` !== `'v2'` and launch ZERO repair turns
+      expect(receivedPrompts.length).toBe(promptsBeforeStale);
+      const conts2 = await callRpc<{ continuations: Array<{ status: string }> }>(
+        daemon.url,
+        daemon.token,
+        'ci.watch.continuations',
+        { watchId: watchId2 },
+      );
+      expect(conts2.ok).toBe(true);
+      expect(conts2.result!.continuations.length).toBe(0);
+    } finally {
+      await daemon.stop();
+      rmSync(dir, { recursive: true, force: true });
+      for (const k of isolatedEnvKeys) {
+        if (savedEnv[k] !== undefined) process.env[k] = savedEnv[k];
+        else delete process.env[k];
+      }
+    }
+  });
 });

@@ -707,9 +707,20 @@ export async function serveOperatorMcp(
   let buf = '';
   let discardUntilNewline = false;
   const pending = new Set<Promise<void>>();
+  let dispatchError: unknown;
+  let hasDispatchError = false;
 
   const dispatch = (line: string): void => {
-    const p = server.handleLine(line).finally(() => pending.delete(p));
+    const p = server
+      .handleLine(line)
+      .catch((err: unknown) => {
+        if (!hasDispatchError) {
+          hasDispatchError = true;
+          dispatchError = err;
+        }
+        server.core.abortAll();
+      })
+      .finally(() => pending.delete(p));
     pending.add(p);
   };
 
@@ -749,8 +760,12 @@ export async function serveOperatorMcp(
         dispatch(line);
       }
     }
+    buf += decoder.decode();
     if (!discardUntilNewline && buf.trim()) dispatch(buf);
     await Promise.allSettled([...pending]);
+    if (hasDispatchError) {
+      throw dispatchError;
+    }
   } catch (err) {
     server.core.abortAll();
     await Promise.allSettled([...pending]);

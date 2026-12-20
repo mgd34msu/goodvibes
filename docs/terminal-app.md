@@ -1,6 +1,6 @@
 # Terminal App (TUI) Guide
 
-GoodVibes v4 ships a single unified terminal application (`goodvibes`) backed by a 2D cell-grid ANSI compositor, borderless workspace modals, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
+GoodVibes v4.0.0 ships a single unified terminal application (`goodvibes`) backed by a 2D cell-grid ANSI compositor, borderless workspace modals, **70 declarative slash commands**, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
 
 ---
 
@@ -9,9 +9,9 @@ GoodVibes v4 ships a single unified terminal application (`goodvibes`) backed by
 ```sh
 goodvibes                    # Full-screen interactive TUI
 goodvibes --agent            # Launch directly with the Agent/Autonomy & Fleet cockpit pane open
-goodvibes --inline           # Inline scrolling REPL mode (no alternate screen)
-goodvibes --accessible       # Screen-reader / accessible TTY mode
-goodvibes --ssh user@host    # Remote SSH workspace session
+goodvibes --inline           # Inline scrolling REPL mode (no alternate screen; alias: --no-alt-screen)
+goodvibes --accessible       # Screen-reader / accessible TTY mode (implies --inline and --no-color)
+goodvibes --ssh user@host    # Remote SSH workspace session (native driver, remote-only isolation)
 goodvibes --standalone       # Isolated ephemeral in-process daemon (no shared state)
 ```
 
@@ -19,22 +19,24 @@ goodvibes --standalone       # Isolated ephemeral in-process daemon (no shared s
 
 ## Screen Layout & Chat Ergonomics
 
-- **Header**: Single gradient status row showing version, session title, and live daemon connection state.
-- **Bottom-aligned Transcript**: User prompts render in a tinted accent card; assistant replies stream live with syntax-highlighted code blocks and optional token usage (`display.showUsage`).
+- **Header**: Single gradient status row showing version, session title, active host, and live daemon connection state.
+- **Bottom-Aligned Transcript**: User prompts render in a tinted accent card; assistant replies stream live with syntax-highlighted code blocks, Mermaid diagrams, inline images, and optional token usage (`display.showUsage`).
 - **On-Demand Work Tree**: Plain chat turns keep the transcript clean with zero duplicate summary boxes. When tools execute or child subagents spawn, a multi-lane git-graph Work Tree renders foldable beads that can be focused with `Alt+Up`.
 - **Borderless Composer & Status Footer**: Multi-line input box with `@file` completion, bracketed paste folding, Autonomy Slider pill (`Shift+Tab`), context usage indicator, active model, and Command Palette hint (`Ctrl+K`).
 
 ---
 
-## Interactive Workspace Modals
+## Interactive Workspace Modals & Slash Commands
 
-Every management slash command opens a live, borderless two-column modal instead of dumping raw text walls:
+Every management slash command opens a live, borderless two-column modal instead of dumping raw text walls. Press `Ctrl+K` (or `/menu`) to fuzzy-search all **70 declarative slash commands** or run `/help all` to list them.
+
+### Workspace Modals
 
 | Command | Modal | What You Can Do |
 | --- | --- | --- |
-| `/settings` | **Settings** | Fixed-height two-pane settings across Autonomy, Models, Appearance, Context, Workspace, Extensions, Automation, and System with inline sliders & toggles |
-| `/model`, `/models` | **Model Workspace** | Provider-first browser (`Multi-Provider Synthetic`, configured, and catalog providers), strict separated search, live `Ctrl+R` refresh, and automatic `model.default` persistence |
-| `/providers`, `/login` | **Providers & Auth** | Subscription OAuth sign-in (`openai-codex`, `github-copilot`, `claude-code`), encrypted API key entry, local runtime probes, and live refresh |
+| `/settings` (`/config`) | **Settings** | Fixed-height two-pane settings across Autonomy, Models, Appearance, Context, Workspace, Extensions, Automation, and System with inline sliders & toggles |
+| `/model` (`/models`) | **Model Workspace** | Provider-first browser (`Multi-Provider Synthetic`, configured, and catalog providers), strict separated search, live `Ctrl+R` refresh, and automatic `model.default` persistence |
+| `/providers`, `/login` | **Providers & Auth** | Subscription OAuth sign-in (`openai-codex`, `github-copilot`, `claude-code`), encrypted API key entry across all 54 built-in + custom providers, local runtime probes, and live refresh |
 | `/drivers`, `/driver` | **Agent Drivers & Harnesses** | Switch between GoodVibes Native and external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`) with automatic `drivers.default` persistence |
 | `/autonomy`, `/mode` | **Autonomy Slider** | 6-stop Autonomy Slider (`off`, `low`, `medium`, `high`, `max`, `yolo`) with explicit YOLO confirmation |
 | `/permissions`, `/rules`, `/exposure` | **Permissions & Safety** | Inspect/revoke durable allow/deny rules, add/remove `never-run` hard-deny patterns, and clear session taint exposure |
@@ -42,17 +44,27 @@ Every management slash command opens a live, borderless two-column modal instead
 | `/context`, `/compact` | **Context & Compaction** | Inspect token usage breakdown, trigger compaction, or restore a saved compaction snapshot |
 | `/mcp` | **MCP Workspace** | Browse, add (`Ctrl+N`), edit (`Ctrl+E`), remove (`Ctrl+D`), import `.mcp.json` (`Ctrl+O`), and reload (`Ctrl+R`) MCP servers |
 | `/modules` | **Opt-In Modules** | Search and live-toggle all 35 opt-in modules |
-| `/sessions` | **Sessions** | Search, inspect branch/message metadata, switch sessions, or create a new session (`Ctrl+N`) |
-| `/theme` | **Theme Picker** | Live-preview 12+ bundled themes plus `auto` / `system` terminal palette probing |
+| `/sessions` (`/ls`) | **Sessions** | Search, inspect branch/message metadata, switch sessions, or create a new session (`Ctrl+N`) |
+| `/theme` (`/themes`) | **Theme Picker** | Live-preview 14 bundled themes (`goodvibes-dark`, `goodvibes-neon`, `dracula`, `nord`, `catppuccin`, `tokyo-night`, `gruvbox`, `solarized-dark`, `solarized-light`, `one-dark`, `monokai`, `rosepine`, `github-dark`, `github-light`) plus `auto` / `system` terminal palette probing |
 | `/effort` | **Reasoning Effort** | Set persisted `model.reasoningEffort` (`none`, `low`, `medium`, `high`, `max`) |
-| `/help` or `?` | **Keyboard Shortcuts** | Two-column reference of all navigation, Work Tree, and slash shortcuts |
+| `/setup` (`/onboarding`) | **Onboarding & Setup Wizard** | Guided first-run provider, model, and workspace setup |
+| `/bookmarks` | **Bookmarks & Saved Blocks** | Browse, copy, and manage saved transcript snippets |
+| `/help` (`/?`) | **Keyboard Shortcuts** | Two-column reference of all navigation, Work Tree, and slash shortcuts |
 | `/memory`, `/knowledge`, `/skills`, `/hooks`, `/workflows`, `/schedules`, `/channels`, `/templates`, `/browser`, `/ssh`, `/cluster`, `/worktrees`, `/work`, `/checkpoint list` | **Resource Inspectors** | Searchable two-column live inspectors with per-item detail panes and in-place actions (`Enter`, `Ctrl+D`, `Ctrl+R`) |
+
+### Additional Daily-Driver & Power Slash Commands
+
+- **Session & Turn Control**: `/new`, `/clear`, `/switch` (`/resume`), `/rename`, `/delete`, `/fork`, `/tree`, `/undo`, `/redo`, `/retry`, `/rewind`, `/steer`, `/queue`, `/copy`, `/cost` (`/usage`), `/export`, `/search`
+- **Fleet & Multi-Host**: `/fleet`, `/agent`, `/delegate`, `/hosts` (`/host` — list discovered cluster hosts or switch the active daemon host)
+- **Workspace & Checkpoints**: `/checkpoint [create|list|restore <id>]`, `/rollback <checkpointId>`, `/worktrees`
+- **Permissions & Secrets**: `/approve <id>`, `/deny <id>`, `/secret` (sensitive arguments are automatically redacted from command history)
+- **Plugins & System**: `/panels` (`/panel` — list, render, or invoke actions on plugin UI panels), `/reload` (hot-reload plugins and refresh daemon state), `/tailscale`, `/bug`, `/status`, `/update`, `/quit` (`/exit`)
 
 ---
 
 ## Keyboard Shortcuts
 
-Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json`.
+Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json` with conflict detection and leader-chord support.
 
 ### Global & Composer
 
@@ -96,8 +108,9 @@ Every modal with a live search box routes **all printable characters directly in
 
 ---
 
-## Inline Shell Commands & `@file` Mentions
+## Inline Shell Commands, `@file` Mentions & `--ssh` Isolation
 
-- **`!<command>`** — Runs `<command>` through the OS sandbox (`runContained`), displays redacted output, and attaches a bounded `<shell_context>` block to your next prompt.
+- **`!<command>`** — Runs `<command>` through the OS sandbox (`runContained`), displays redacted output, and attaches a bounded `<shell_context>` block to your next prompt (when `--ssh` is active, executes on the remote SSH host).
 - **`!!<command>`** — Runs `<command>` locally without attaching its output to the next prompt.
 - **`@path/to/file`** — Autocompletes workspace paths on `Tab` and expands safe in-workspace file contents into the turn.
+- **`--ssh <destination>` Remote-Only Isolation** — Restricts sessions to the `native` driver so all tools run remotely over SSH and disables local-only actions (`/diff`, `/checkpoint`, `/worktrees`, `/delegate`, `/mcp`, `/modules`, `/hosts`, `/reload`) that would otherwise touch the local machine.

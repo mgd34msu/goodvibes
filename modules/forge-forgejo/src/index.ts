@@ -104,6 +104,7 @@ function validateForgejoBaseUrl(raw: string): string {
 export interface ForgejoServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
+  readonly hasVaultKey?: ((key: string) => boolean) | undefined;
 }
 
 export class ForgejoService {
@@ -124,6 +125,8 @@ export class ForgejoService {
   }
 
   private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
+    const vaultHasBase = Boolean(this.options?.hasVaultKey?.('FORGEJO_API_BASE'));
+    const vaultHasToken = Boolean(this.options?.hasVaultKey?.('FORGEJO_TOKEN'));
     const rawVaultBase = this.options?.vaultSecretResolver?.('FORGEJO_API_BASE');
     const rawEnvBase = this.env['FORGEJO_API_BASE'];
     const rawVaultToken = this.options?.vaultSecretResolver?.('FORGEJO_TOKEN');
@@ -137,6 +140,12 @@ export class ForgejoService {
     const vaultBase = rawVaultBase?.trim();
     const envBase = rawEnvBase?.trim();
     const vaultToken = rawVaultToken?.trim();
+    if (vaultHasBase && !vaultBase) {
+      throw new Error('FORGEJO_API_BASE is configured in the vault but could not be resolved (check external secret provider)');
+    }
+    if (vaultHasToken && !vaultToken) {
+      throw new Error('FORGEJO_TOKEN is configured in the vault but could not be resolved (check external secret provider)');
+    }
     const tokenFromVault = Boolean(vaultToken);
     if (!tokenFromVault && !vaultBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
       throw new Error('FORGEJO_API_BASE contains invalid control characters');
@@ -299,7 +308,7 @@ export function createForgejoModule(
     manifest: {
       id: 'forge-forgejo',
       name: 'Forgejo / Gitea Forge',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'forge',
       description: 'Forgejo and Gitea pull requests, commit status checks, and issues via REST API v1',
       capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list'],
@@ -464,19 +473,31 @@ export function createForgejoModule(
           ).slice(0, 120),
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-          if (options?.isNonOwnerSession?.(toolSessionId)) {
+          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
+          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused forgejo_prs: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId || callerSessionId;
+          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
             return {
               output: 'Refused forgejo_prs: non-owner / peer-exposed session cannot access owner Forgejo credentials.',
+              isError: true,
+            };
+          }
+          if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
+            return {
+              output: `Refused forgejo_prs: unknown or closed sessionId "${effectiveSessionId}".`,
               isError: true,
             };
           }
           const p = i as { owner: string; repo: string; state?: 'open' | 'closed' | 'all' };
           const prs = await service.listPullRequests(p.owner, p.repo, p.state ?? 'open');
           const output = prs.map((x) => `- #${x.number} [${x.state}] ${x.title}`).join('\n') || '(no PRs)';
-          if (toolSessionId) {
-            const origin = `forgejo:${p.owner.trim()}/${p.repo.trim()}`;
-            options?.exposure?.record(toolSessionId, 'forgejo', origin);
-            options?.taintLedger?.recordRead(toolSessionId, 'forgejo', origin, output);
+          if (effectiveSessionId) {
+            recordRead(effectiveSessionId, `forgejo:${p.owner.trim()}/${p.repo.trim()}`, output);
           }
           return { output, detail: `${prs.length} PRs` };
         },

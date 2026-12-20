@@ -10,7 +10,7 @@ import {
   readSync,
   realpathSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { RISK_CLASSES, type RiskClass } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
@@ -50,6 +50,7 @@ import {
   type InstalledBundleReceipt,
 } from './bundles.ts';
 import {
+  ALLOWED_PLUGIN_EXTENSIONS,
   assertPluginAllowedDomain,
   assertPluginAllowedPath,
   DEFAULT_PLUGIN_HOST_EXEC_TIMEOUT_MS,
@@ -57,6 +58,7 @@ import {
   isPluginEventEmissionAllowed,
   isPluginEventSubscriptionAllowed,
   loadLimitedPluginInSandbox,
+  MAX_LIMITED_PLUGIN_FILE_BYTES,
   MAX_PLUGIN_HOST_EXEC_BYTES,
   MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS,
   MAX_PLUGIN_HOST_FETCH_BYTES,
@@ -87,12 +89,12 @@ import {
   type SandboxedPluginInstance,
 } from './sandbox-worker.ts';
 import {
-  computePluginDirectorySnapshot,
+  capturePluginDirectorySnapshot,
   MAX_MANIFEST_BYTES,
   PluginTierRefusalError,
   PluginTrustStore,
-  readRegularFileNoFollow,
   validatePluginManifest,
+  type CapturedPluginDirectorySnapshot,
   type PluginTrustTier,
 } from './trust.ts';
 
@@ -858,16 +860,31 @@ const MAX_PLUGIN_EVENT_NAME_CHARS = 128;
 const MAX_PLUGIN_DESCRIPTION_CHARS = 2_048;
 const MAX_PLUGIN_PANEL_ID_CHARS = 128;
 const MAX_PLUGIN_PANEL_TITLE_CHARS = 256;
+const MAX_PLUGIN_SELECTOR_ID_CHARS = 128;
 
-function readBundleManifestFromDir(
-  installDir: string,
+function isInvalidSelectorIdentifier(value: string): boolean {
+  return (
+    value.length === 0
+    || value.length > MAX_PLUGIN_SELECTOR_ID_CHARS
+    || /[\s:/\x00-\x1f\x7f]/.test(value)
+  );
+}
+
+function readBundleManifestFromSnapshot(
+  snapshot: CapturedPluginDirectorySnapshot,
 ): { readonly ok: true; readonly manifest: BundleManifestV1; readonly raw: Record<string, unknown> } | { readonly ok: false; readonly reason: string } {
-  const manifestPath = join(installDir, 'goodvibes-bundle.json');
-  if (!existsSync(manifestPath)) {
+  const bytes = snapshot.fileContents['goodvibes-bundle.json'];
+  if (!bytes) {
+    if (Object.hasOwn(snapshot.files, 'goodvibes-bundle.json')) {
+      return { ok: false, reason: `goodvibes-bundle.json exceeds ${MAX_MANIFEST_BYTES} byte limit.` };
+    }
     return { ok: false, reason: 'Missing goodvibes-bundle.json in installed bundle directory.' };
   }
+  if (bytes.byteLength > MAX_MANIFEST_BYTES) {
+    return { ok: false, reason: `goodvibes-bundle.json exceeds ${MAX_MANIFEST_BYTES} byte limit.` };
+  }
   try {
-    const parsed = JSON.parse(readRegularFileNoFollow(manifestPath, MAX_MANIFEST_BYTES).toString('utf8')) as unknown;
+    const parsed = JSON.parse(bytes.toString('utf8')) as unknown;
     const validated = validateBundleManifest(parsed);
     if (!validated.ok) {
       return { ok: false, reason: `Invalid bundle manifest: ${validated.errors.join('; ')}` };
@@ -878,15 +895,18 @@ function readBundleManifestFromDir(
   }
 }
 
-function resolvePluginEntryFile(
-  installDir: string,
+function resolvePluginEntryFileFromSnapshot(
+  snapshot: CapturedPluginDirectorySnapshot,
   rawBundleManifest: Readonly<Record<string, unknown>>,
 ): { readonly ok: true; readonly entry: string } | { readonly ok: false; readonly reason: string } {
   // 1. Optional manifest.json `main` takes precedence when valid
-  const pluginManifestPath = join(installDir, 'manifest.json');
-  if (existsSync(pluginManifestPath)) {
+  const manifestBytes = snapshot.fileContents['manifest.json'];
+  if (manifestBytes !== undefined || snapshot.manifestDigest !== undefined) {
+    if (!manifestBytes || manifestBytes.byteLength > MAX_MANIFEST_BYTES) {
+      return { ok: false, reason: `manifest.json exceeds ${MAX_MANIFEST_BYTES} byte limit.` };
+    }
     try {
-      const parsed = JSON.parse(readRegularFileNoFollow(pluginManifestPath, MAX_MANIFEST_BYTES).toString('utf8')) as unknown;
+      const parsed = JSON.parse(manifestBytes.toString('utf8')) as unknown;
       const validated = validatePluginManifest(parsed);
       if (!validated.ok) {
         return { ok: false, reason: `Invalid plugin manifest.json: ${validated.errors.join('; ')}` };
@@ -895,7 +915,7 @@ function resolvePluginEntryFile(
         if (!isSafeRelativeEntry(validated.manifest.main)) {
           return { ok: false, reason: `Unsafe plugin main path "${validated.manifest.main}".` };
         }
-        return { ok: true, entry: validated.manifest.main };
+        return { ok: true, entry: posix.normalize(validated.manifest.main.replaceAll('\\', '/')).replace(/^\.\//, '') };
       }
     } catch (err) {
       return { ok: false, reason: `Failed to parse manifest.json: ${err instanceof Error ? err.message : String(err)}` };
@@ -913,20 +933,13 @@ function resolvePluginEntryFile(
     if (!isSafeRelativeEntry(rawEntry)) {
       return { ok: false, reason: `Unsafe bundle entry path "${rawEntry}".` };
     }
-    return { ok: true, entry: rawEntry };
+    return { ok: true, entry: posix.normalize(rawEntry.replaceAll('\\', '/')).replace(/^\.\//, '') };
   }
 
-  // 3. Default entrypoint candidates
+  // 3. Default entrypoint candidates present in the verified snapshot
   for (const cand of DEFAULT_ENTRY_CANDIDATES) {
-    const full = join(installDir, cand);
-    if (!existsSync(full)) continue;
-    try {
-      const st = lstatSync(full);
-      if (!st.isSymbolicLink() && st.isFile()) {
-        return { ok: true, entry: cand };
-      }
-    } catch {
-      // fall through
+    if (Object.hasOwn(snapshot.files, cand)) {
+      return { ok: true, entry: cand };
     }
   }
   return { ok: true, entry: 'index.js' };
@@ -1469,6 +1482,41 @@ export class PluginRuntimeHost {
   }
 
   /**
+   * Atomically unload ALL active plugins and non-plugin bundles behind `pendingOp` so
+   * concurrent `reload()` / `loadAll()` calls complete before teardown and cannot race
+   * or leave newly activated bundles running.
+   */
+  async unloadAll(): Promise<readonly string[]> {
+    const run = this.pendingOp.then(async (): Promise<readonly string[]> => {
+      if (this.disposed) return [];
+      const unloaded: string[] = [];
+      for (const activeId of [...this.activePlugins.keys()]) {
+        if (this.disposed) break;
+        const ok = await this.performUnloadPlugin(`plugin:${activeId}`);
+        if (ok) unloaded.push(activeId);
+      }
+      if (!this.disposed) {
+        const bundleIds = [
+          ...this.bundleLoader.listSkillBundles().map((b) => `skill:${b.id}`),
+          ...this.bundleLoader.listHookPackBundles().map((b) => `hook-pack:${b.id}`),
+          ...this.bundleLoader.listPolicyPackBundles().map((b) => `policy-pack:${b.id}`),
+        ];
+        for (const qualified of bundleIds) {
+          if (this.disposed) break;
+          const ok = await this.bundleLoader.unloadBundle(qualified);
+          if (ok) unloaded.push(qualified);
+        }
+      }
+      return unloaded;
+    });
+    this.pendingOp = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /**
    * Structured per-bundle runtime status sorted deterministically by name.
    */
   getStatus(): readonly PluginRuntimeStatus[] {
@@ -1544,29 +1592,36 @@ export class PluginRuntimeHost {
   }
 
   /**
-   * Resolve a registered panel using strict 3-tier selector precedence:
-   * (1) exact qualified `pluginId:panelId`, (2) exact bare `panelId`,
-   * (3) case-insensitive match on `pluginId:panelId` or `panelId`.
+   * Resolve a registered panel using strict selector precedence:
+   * - Qualified selectors (`pluginId:panelId` containing `:`): match ONLY qualified `pluginId:panelId`
+   *   (exact, then case-insensitive) — NEVER fall back to bare `panelId`.
+   * - Bare selectors (no `:`): match bare `panelId` (exact, then case-insensitive).
    */
   private findRegisteredPanel(panelId: string): PluginRuntimePanelRegistration | undefined {
     const trimmed = panelId.trim();
     if (!trimmed) return undefined;
-    for (const active of this.activePlugins.values()) {
-      if (!this.isLiveActive(active)) continue;
-      const match = active.panels.find((p) => `${p.pluginId}:${p.id}` === trimmed);
-      if (match) return match;
+    const lower = trimmed.toLowerCase();
+    if (trimmed.includes(':')) {
+      for (const active of this.activePlugins.values()) {
+        if (!this.isLiveActive(active)) continue;
+        const match = active.panels.find((p) => `${p.pluginId}:${p.id}` === trimmed);
+        if (match) return match;
+      }
+      for (const active of this.activePlugins.values()) {
+        if (!this.isLiveActive(active)) continue;
+        const match = active.panels.find((p) => `${p.pluginId}:${p.id}`.toLowerCase() === lower);
+        if (match) return match;
+      }
+      return undefined;
     }
     for (const active of this.activePlugins.values()) {
       if (!this.isLiveActive(active)) continue;
       const match = active.panels.find((p) => p.id === trimmed);
       if (match) return match;
     }
-    const lower = trimmed.toLowerCase();
     for (const active of this.activePlugins.values()) {
       if (!this.isLiveActive(active)) continue;
-      const match = active.panels.find(
-        (p) => `${p.pluginId}:${p.id}`.toLowerCase() === lower || p.id.toLowerCase() === lower,
-      );
+      const match = active.panels.find((p) => p.id.toLowerCase() === lower);
       if (match) return match;
     }
     return undefined;
@@ -1669,7 +1724,7 @@ export class PluginRuntimeHost {
       throw new Error('PluginRuntimeHost has been disposed.');
     }
     const trimmed = name.trim();
-    const normalized = normalizePluginCommandName(trimmed);
+    const normalized = normalizePluginCommandName(trimmed)?.toLowerCase();
     if (!normalized) {
       throw new Error(`Unknown plugin command "${name}".`);
     }
@@ -1677,7 +1732,7 @@ export class PluginRuntimeHost {
     for (const active of this.activePlugins.values()) {
       if (!this.isLiveActive(active)) continue;
       const match = active.commands.find(
-        (c) => (normalizePluginCommandName(c.name) ?? c.name.trim().replace(/^\//, '')) === normalized,
+        (c) => (normalizePluginCommandName(c.name) ?? c.name.trim().replace(/^\//, '')).toLowerCase() === normalized,
       );
       if (match) {
         found = match;
@@ -1721,16 +1776,18 @@ export class PluginRuntimeHost {
     }
     const trimmed = channelId.trim();
     let found: PluginRuntimeChannelRegistration | undefined;
-    // Strict 3-tier precedence: (1) qualified `pluginId:channelId`, (2) exact unique `ch.id`, (3) `ch.surface`.
-    for (const active of this.activePlugins.values()) {
-      if (!this.isLiveActive(active)) continue;
-      const match = active.channels.find((ch) => `${ch.pluginId}:${ch.id}` === trimmed);
-      if (match) {
-        found = match;
-        break;
+    if (trimmed.includes(':')) {
+      // Qualified `pluginId:channelId` selector: NEVER fall back to bare id/surface tiers.
+      for (const active of this.activePlugins.values()) {
+        if (!this.isLiveActive(active)) continue;
+        const match = active.channels.find((ch) => `${ch.pluginId}:${ch.id}` === trimmed);
+        if (match) {
+          found = match;
+          break;
+        }
       }
-    }
-    if (!found) {
+    } else {
+      // Bare selector precedence: (1) exact unique `ch.id`, (2) unique `ch.surface` (fail closed on ambiguity).
       for (const active of this.activePlugins.values()) {
         if (!this.isLiveActive(active)) continue;
         const match = active.channels.find((ch) => ch.id === trimmed);
@@ -1739,15 +1796,21 @@ export class PluginRuntimeHost {
           break;
         }
       }
-    }
-    if (!found) {
-      for (const active of this.activePlugins.values()) {
-        if (!this.isLiveActive(active)) continue;
-        const match = active.channels.find((ch) => ch.surface === trimmed);
-        if (match) {
-          found = match;
-          break;
+      if (!found) {
+        const surfaceMatches: PluginRuntimeChannelRegistration[] = [];
+        for (const active of this.activePlugins.values()) {
+          if (!this.isLiveActive(active)) continue;
+          for (const ch of active.channels) {
+            if (ch.surface === trimmed) surfaceMatches.push(ch);
+          }
         }
+        if (surfaceMatches.length > 1) {
+          const owners = surfaceMatches.map((ch) => `${ch.pluginId}:${ch.id}`).join(', ');
+          throw new Error(
+            `Ambiguous plugin channel surface "${channelId}" matched multiple channels (${owners}); specify qualified "pluginId:channelId".`,
+          );
+        }
+        found = surfaceMatches[0];
       }
     }
     if (!found) {
@@ -2076,9 +2139,13 @@ export class PluginRuntimeHost {
     // 1. Evaluate active QuickJS plugin hooks (callback, plus trusted command & prompt hooks)
     const orderedPlugins = [...this.activePlugins.values()].sort((a, b) => a.id.localeCompare(b.id));
     for (const active of orderedPlugins) {
+      if (this.disposed) break;
       if (!this.isLiveActive(active)) continue;
       let hookIdx = 0;
       for (const hook of [...active.hooks]) {
+        if (this.disposed) break;
+        if (!this.isLiveActive(active)) break;
+        if (!active.hooks.includes(hook)) continue;
         hookIdx += 1;
         if (!matchesPluginHookPattern(hook.pattern, stage, target)) continue;
         const currentPayload = buildEffectivePayload();
@@ -2203,7 +2270,10 @@ export class PluginRuntimeHost {
     // 2. Evaluate active declarative `hook-pack` bundles
     const hookPacks = [...this.bundleLoader.listHookPackBundles()].sort((a, b) => a.id.localeCompare(b.id));
     for (const pack of hookPacks) {
+      if (this.disposed) break;
       for (const entry of pack.hooks) {
+        if (this.disposed) break;
+        if (!this.bundleLoader.listHookPackBundles().includes(pack)) break;
         if (entry.stage !== stage) continue;
         if (entry.pattern !== stage && !matchesPluginHookPattern(entry.pattern, stage, target)) {
           continue;
@@ -2663,12 +2733,12 @@ export class PluginRuntimeHost {
   }
 
   private findCommandOwner(commandName: string, excludePluginId: string): string | undefined {
-    const target = normalizePluginCommandName(commandName) ?? commandName.trim().replace(/^\//, '');
+    const target = (normalizePluginCommandName(commandName) ?? commandName.trim().replace(/^\//, '')).toLowerCase();
     for (const [id, active] of this.activePlugins.entries()) {
       if (id === excludePluginId || !this.isLiveActive(active)) continue;
       if (
         active.commands.some(
-          (c) => (normalizePluginCommandName(c.name) ?? c.name.trim().replace(/^\//, '')) === target,
+          (c) => (normalizePluginCommandName(c.name) ?? c.name.trim().replace(/^\//, '')).toLowerCase() === target,
         )
       ) {
         return id;
@@ -2687,16 +2757,18 @@ export class PluginRuntimeHost {
   }
 
   private findVirtualModelOwner(modelId: string, providerName: string | undefined, excludePluginId: string): string | undefined {
-    const qualified = providerName ? `${providerName}/${modelId}` : undefined;
+    const lowerModelId = modelId.toLowerCase();
+    const qualified = providerName ? `${providerName}/${modelId}`.toLowerCase() : undefined;
     for (const [id, active] of this.activePlugins.entries()) {
       if (id === excludePluginId || !this.isLiveActive(active)) continue;
       if (
         active.virtualModels.some((m) => {
-          const existingQualified = m.providerName ? `${m.providerName}/${m.id}` : undefined;
+          const existingId = m.id.toLowerCase();
+          const existingQualified = m.providerName ? `${m.providerName}/${m.id}`.toLowerCase() : undefined;
           return (
-            m.id === modelId
-            || (qualified !== undefined && (m.id === qualified || existingQualified === qualified))
-            || (existingQualified !== undefined && existingQualified === modelId)
+            existingId === lowerModelId
+            || (qualified !== undefined && (existingId === qualified || existingQualified === qualified))
+            || (existingQualified !== undefined && existingQualified === lowerModelId)
           );
         })
       ) {
@@ -2724,9 +2796,10 @@ export class PluginRuntimeHost {
   }
 
   private findPanelOwner(panelId: string, excludePluginId: string): string | undefined {
+    const lowerPanelId = panelId.toLowerCase();
     for (const [id, active] of this.activePlugins.entries()) {
       if (id === excludePluginId || !this.isLiveActive(active)) continue;
-      if (active.panels.some((p) => p.id === panelId)) return id;
+      if (active.panels.some((p) => p.id.toLowerCase() === lowerPanelId)) return id;
     }
     return undefined;
   }
@@ -2804,7 +2877,46 @@ export class PluginRuntimeHost {
         continue;
       }
 
-      const manifestRead = readBundleManifestFromDir(installDir);
+      // Single-pass O_NOFOLLOW directory snapshot (eliminates TOCTOU between manifest parsing,
+      // content-bound trust verification, and QuickJS plugin source bundling).
+      // Capture only plugin manifests and source/JSON files in memory while still streaming and
+      // hashing ALL files (including large binary assets) into `aggregateDigest`.
+      const shouldCapturePluginFile = (relPosix: string, size: number): boolean => {
+        if (relPosix === 'goodvibes-bundle.json' || relPosix === 'manifest.json') {
+          return size <= MAX_MANIFEST_BYTES;
+        }
+        const segs = relPosix.split('/');
+        if (segs.some((seg) => seg === 'node_modules' || seg.toLowerCase() === '.git')) {
+          return false;
+        }
+        const ext = posix.extname(relPosix).toLowerCase();
+        return ALLOWED_PLUGIN_EXTENSIONS.has(ext) && size <= MAX_LIMITED_PLUGIN_FILE_BYTES;
+      };
+      let snapshot: CapturedPluginDirectorySnapshot;
+      try {
+        snapshot = capturePluginDirectorySnapshot(installDir, 'index.js', {
+          maxFileBytes: MAX_LIMITED_PLUGIN_FILE_BYTES,
+          maxTotalBytes: 8 * 1024 * 1024,
+          shouldCapture: shouldCapturePluginFile,
+        });
+      } catch (err) {
+        await this.deactivateAndUnloadPlugin(receipt.id);
+        if (this.disposed) break;
+        this.statuses.set(
+          receipt.id,
+          buildInactivePluginStatus({
+            id: receipt.id,
+            displayName: receipt.name,
+            version: receipt.version,
+            trustTier: 'untrusted',
+            state: 'quarantined',
+            reason: `snapshot_failed: ${err instanceof Error ? err.message : String(err)}`,
+          }),
+        );
+        continue;
+      }
+
+      const manifestRead = readBundleManifestFromSnapshot(snapshot);
       if (!manifestRead.ok || manifestRead.manifest.id !== receipt.id) {
         await this.deactivateAndUnloadPlugin(receipt.id);
         if (this.disposed) break;
@@ -2825,7 +2937,7 @@ export class PluginRuntimeHost {
       }
       const manifest = manifestRead.manifest;
 
-      const entryRes = resolvePluginEntryFile(installDir, manifestRead.raw);
+      const entryRes = resolvePluginEntryFileFromSnapshot(snapshot, manifestRead.raw);
       if (!entryRes.ok) {
         await this.deactivateAndUnloadPlugin(receipt.id);
         if (this.disposed) break;
@@ -2844,29 +2956,9 @@ export class PluginRuntimeHost {
       }
       const entryFile = entryRes.entry;
 
-      // Recompute directory snapshot (fail-closed on symlinks / .git / non-regular files)
-      let snapshot;
-      try {
-        snapshot = computePluginDirectorySnapshot(installDir, entryFile);
-      } catch (err) {
-        await this.deactivateAndUnloadPlugin(manifest.id);
-        if (this.disposed) break;
-        this.statuses.set(
-          manifest.id,
-          buildInactivePluginStatus({
-            id: manifest.id,
-            displayName: manifest.name,
-            version: manifest.version,
-            trustTier: 'untrusted',
-            state: 'quarantined',
-            reason: `snapshot_failed: ${err instanceof Error ? err.message : String(err)}`,
-          }),
-        );
-        continue;
-      }
-
-      // Check content-bound effective trust tier (fails closed to 'untrusted' on any post-install tampering)
-      const resolvedTrust = trustStore.tierFor(manifest.id, installDir, entryFile, 'plugin');
+      // Check content-bound effective trust tier directly against the captured snapshot
+      // (fails closed to 'untrusted' on any post-install tampering without re-reading disk)
+      const resolvedTrust = trustStore.tierForSnapshot(manifest.id, snapshot, 'plugin');
       if (resolvedTrust.effectiveTier === 'untrusted') {
         await this.deactivateAndUnloadPlugin(manifest.id);
         if (this.disposed) break;
@@ -2999,6 +3091,7 @@ export class PluginRuntimeHost {
           pluginId: manifest.id,
           pluginDir: installDir,
           entry: entryFile,
+          snapshot,
           trustTier: effectiveTier,
           declaredCapabilities: plan.activeCapabilities.runtime,
           getWorkspaceRoot: () => this.resolveRawWorkspaceRoot(),
@@ -3209,14 +3302,15 @@ export class PluginRuntimeHost {
                   `Plugin "${manifest.id}" command name "${cmd.name}" is invalid: must match optional "/" followed by ${PLUGIN_COMMAND_NAME_RE.source}.`,
                 );
               }
-              if (seenCommandNames.has(normalizedCmdName)) {
+              const normalizedCmdKey = normalizedCmdName.toLowerCase();
+              if (seenCommandNames.has(normalizedCmdKey)) {
                 throw new Error(`Plugin "${manifest.id}" registered duplicate command "${normalizedCmdName}".`);
               }
               const cmdOwner = this.findCommandOwner(normalizedCmdName, manifest.id);
               if (cmdOwner) {
                 throw new Error(`Command "${normalizedCmdName}" is already registered by plugin "${cmdOwner}".`);
               }
-              seenCommandNames.add(normalizedCmdName);
+              seenCommandNames.add(normalizedCmdKey);
               const reg: PluginRuntimeCommandRegistration = {
                 pluginId: manifest.id,
                 name: normalizedCmdName,
@@ -3236,7 +3330,7 @@ export class PluginRuntimeHost {
                   this.callbacks.registerCommand?.(reg);
                 } catch (err) {
                   bridgedCommandMap.delete(cmd);
-                  seenCommandNames.delete(reg.name);
+                  seenCommandNames.delete(normalizedCmdKey);
                   const idx = stagedCommands.indexOf(reg);
                   if (idx >= 0) stagedCommands.splice(idx, 1);
                   throw err;
@@ -3248,7 +3342,7 @@ export class PluginRuntimeHost {
               const reg = bridgedCommandMap.get(cmd);
               if (!reg) return;
               bridgedCommandMap.delete(cmd);
-              seenCommandNames.delete(reg.name);
+              seenCommandNames.delete(reg.name.toLowerCase());
               const idx = stagedCommands.indexOf(reg);
               if (idx >= 0) {
                 stagedCommands.splice(idx, 1);
@@ -3259,6 +3353,9 @@ export class PluginRuntimeHost {
               }
             },
             onHookRegistered: (hook) => {
+              if (unloadState.unloaded) {
+                throw new Error(`Plugin "${manifest.id}" is unloaded.`);
+              }
               guard.enforce('runtime', 'register.hook');
               guard.enforce('hooks', hook.pattern);
               if (stagedHooks.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
@@ -3398,9 +3495,10 @@ export class PluginRuntimeHost {
               if (vmErr) {
                 throw new Error(vmErr);
               }
-              const qualifiedModelKey = model.providerName ? `${model.providerName}/${model.id}` : undefined;
+              const lowerModelKey = model.id.toLowerCase();
+              const qualifiedModelKey = model.providerName ? `${model.providerName}/${model.id}`.toLowerCase() : undefined;
               if (
-                seenVirtualModelIds.has(model.id)
+                seenVirtualModelIds.has(lowerModelKey)
                 || (qualifiedModelKey !== undefined && seenVirtualModelIds.has(qualifiedModelKey))
               ) {
                 throw new Error(`Plugin "${manifest.id}" registered duplicate virtual model "${model.id}".`);
@@ -3409,7 +3507,7 @@ export class PluginRuntimeHost {
               if (vmOwner) {
                 throw new Error(`Virtual model "${model.id}" is already registered by plugin "${vmOwner}".`);
               }
-              seenVirtualModelIds.add(model.id);
+              seenVirtualModelIds.add(lowerModelKey);
               if (qualifiedModelKey !== undefined) {
                 seenVirtualModelIds.add(qualifiedModelKey);
               }
@@ -3435,7 +3533,7 @@ export class PluginRuntimeHost {
                   this.callbacks.registerVirtualModel?.(reg);
                 } catch (err) {
                   bridgedVirtualModelMap.delete(model);
-                  seenVirtualModelIds.delete(reg.id);
+                  seenVirtualModelIds.delete(lowerModelKey);
                   if (qualifiedModelKey !== undefined) {
                     seenVirtualModelIds.delete(qualifiedModelKey);
                   }
@@ -3450,9 +3548,9 @@ export class PluginRuntimeHost {
               const reg = bridgedVirtualModelMap.get(model);
               if (!reg) return;
               bridgedVirtualModelMap.delete(model);
-              seenVirtualModelIds.delete(reg.id);
+              seenVirtualModelIds.delete(reg.id.toLowerCase());
               if (reg.providerName) {
-                seenVirtualModelIds.delete(`${reg.providerName}/${reg.id}`);
+                seenVirtualModelIds.delete(`${reg.providerName}/${reg.id}`.toLowerCase());
               }
               const idx = stagedVirtualModels.indexOf(reg);
               if (idx >= 0) {
@@ -3473,6 +3571,9 @@ export class PluginRuntimeHost {
               }
               const id = typeof descriptor['id'] === 'string' ? descriptor['id'] : String(descriptor['method'] ?? '');
               const method = typeof descriptor['method'] === 'string' ? descriptor['method'] : id;
+              if (isInvalidSelectorIdentifier(id) || isInvalidSelectorIdentifier(method)) {
+                throw new Error(`Plugin "${manifest.id}" gateway method "${id}" / "${method}" contains invalid selector characters.`);
+              }
               if (
                 seenGatewayIds.has(id)
                 || seenGatewayMethods.has(id)
@@ -3546,9 +3647,11 @@ export class PluginRuntimeHost {
               if (stagedChannels.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
                 throw new Error(`Plugin "${manifest.id}" exceeded maximum channel registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
               }
-              if (!guard.allows('channels', channel.id) && !guard.allows('channels', channel.surface)) {
-                guard.enforce('channels', channel.id);
+              if (isInvalidSelectorIdentifier(channel.id) || isInvalidSelectorIdentifier(channel.surface)) {
+                throw new Error(`Plugin "${manifest.id}" channel "${channel.id}" / surface "${channel.surface}" contains invalid selector characters.`);
               }
+              guard.enforce('channels', channel.id);
+              guard.enforce('channels', channel.surface);
               const pathErr = validatePluginChannelWebhookPath(channel.webhookPath);
               if (pathErr) {
                 throw new Error(pathErr);
@@ -3576,9 +3679,8 @@ export class PluginRuntimeHost {
                     throw new Error(`Plugin "${manifest.id}" is unloaded.`);
                   }
                   guard.enforce('runtime', 'register.channel');
-                  if (!guard.allows('channels', channel.id) && !guard.allows('channels', channel.surface)) {
-                    guard.enforce('channels', channel.id);
-                  }
+                  guard.enforce('channels', channel.id);
+                  guard.enforce('channels', channel.surface);
                   return channel.handleWebhook(body, headers);
                 },
                 ...(channel.send
@@ -3588,9 +3690,8 @@ export class PluginRuntimeHost {
                           throw new Error(`Plugin "${manifest.id}" is unloaded.`);
                         }
                         guard.enforce('runtime', 'register.channel');
-                        if (!guard.allows('channels', channel.id) && !guard.allows('channels', channel.surface)) {
-                          guard.enforce('channels', channel.id);
-                        }
+                        guard.enforce('channels', channel.id);
+                        guard.enforce('channels', channel.surface);
                         return channel.send!(message);
                       },
                     }
@@ -3636,17 +3737,18 @@ export class PluginRuntimeHost {
               if (stagedPanels.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
                 throw new Error(`Plugin "${manifest.id}" exceeded maximum panel registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
               }
-              if (panel.id.length > MAX_PLUGIN_PANEL_ID_CHARS) {
-                throw new Error(`Plugin "${manifest.id}" panel id exceeds maximum length (${MAX_PLUGIN_PANEL_ID_CHARS} chars).`);
+              if (panel.id.length > MAX_PLUGIN_PANEL_ID_CHARS || isInvalidSelectorIdentifier(panel.id)) {
+                throw new Error(`Plugin "${manifest.id}" panel id "${panel.id}" is invalid or exceeds maximum length (${MAX_PLUGIN_PANEL_ID_CHARS} chars).`);
               }
-              if (seenPanelIds.has(panel.id)) {
+              const lowerPanelKey = panel.id.toLowerCase();
+              if (seenPanelIds.has(lowerPanelKey)) {
                 throw new Error(`Plugin "${manifest.id}" registered duplicate panel "${panel.id}".`);
               }
               const panelOwner = this.findPanelOwner(panel.id, manifest.id);
               if (panelOwner) {
                 throw new Error(`Panel "${panel.id}" is already registered by plugin "${panelOwner}".`);
               }
-              seenPanelIds.add(panel.id);
+              seenPanelIds.add(lowerPanelKey);
               const reg: PluginRuntimePanelRegistration = {
                 pluginId: manifest.id,
                 id: panel.id,
@@ -3685,7 +3787,7 @@ export class PluginRuntimeHost {
                   this.callbacks.registerPanel?.(reg);
                 } catch (err) {
                   bridgedPanelMap.delete(panel);
-                  seenPanelIds.delete(reg.id);
+                  seenPanelIds.delete(lowerPanelKey);
                   const idx = stagedPanels.indexOf(reg);
                   if (idx >= 0) stagedPanels.splice(idx, 1);
                   throw err;
@@ -3697,7 +3799,7 @@ export class PluginRuntimeHost {
               const reg = bridgedPanelMap.get(panel);
               if (!reg) return;
               bridgedPanelMap.delete(panel);
-              seenPanelIds.delete(reg.id);
+              seenPanelIds.delete(reg.id.toLowerCase());
               const idx = stagedPanels.indexOf(reg);
               if (idx >= 0) {
                 stagedPanels.splice(idx, 1);
@@ -3708,6 +3810,9 @@ export class PluginRuntimeHost {
               }
             },
             onEventSubscribed: (eventName) => {
+              if (unloadState.unloaded) {
+                throw new Error(`Plugin "${manifest.id}" is unloaded.`);
+              }
               if (eventName.length > MAX_PLUGIN_EVENT_NAME_CHARS) {
                 throw new Error(`Event name exceeds maximum length (${MAX_PLUGIN_EVENT_NAME_CHARS} chars).`);
               }

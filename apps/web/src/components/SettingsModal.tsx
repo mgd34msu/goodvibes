@@ -28,6 +28,7 @@ import {
   setWakeSettingsInStorage,
 } from '../lib/voice/wake-runtime.ts';
 import { AutonomySlider } from './AutonomySlider.tsx';
+import { resolveProviderDisplayName } from './ModelPicker.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 
 export type UiTheme = 'dark' | 'light' | 'auto' | 'neon';
@@ -67,9 +68,10 @@ interface ModuleEntry {
 
 interface ProviderEntry {
   readonly id: string;
-  readonly displayName: string;
-  readonly defaultModels: readonly string[];
-  readonly apiKeyEnv?: string;
+  readonly displayName?: string | undefined;
+  readonly name?: string | undefined;
+  readonly defaultModels?: readonly string[] | undefined;
+  readonly apiKeyEnv?: string | undefined;
   readonly configured: boolean;
 }
 
@@ -492,7 +494,7 @@ export function SettingsModal(props: {
   const filteredModules = modules.filter((m) => !q || m.name.toLowerCase().includes(q) || m.description.toLowerCase().includes(q) || m.id.includes(q));
   const filteredProviders = providers.filter(
     (p) => !q
-      || (p.displayName ?? '').toLowerCase().includes(q)
+      || resolveProviderDisplayName(p).toLowerCase().includes(q)
       || p.id.toLowerCase().includes(q)
       || (p.defaultModels ?? []).some((m) => m.toLowerCase().includes(q)),
   );
@@ -500,7 +502,7 @@ export function SettingsModal(props: {
   const activeMeta = SETTINGS_SECTION_META[section];
 
   const settingsBackdrop = (
-    <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
+    <div ref={backdropRef} className="gv-modal-backdrop gv-settings-backdrop" onClick={onClose}>
       <div ref={dialogRef} tabIndex={-1} className="gv-modal gv-settings-modal" role="dialog" aria-modal="true" aria-label="Settings" onClick={(e) => e.stopPropagation()}>
         <div className="gv-settings-body">
           <nav className="gv-settings-nav" aria-label="Settings sections">
@@ -721,7 +723,7 @@ export function SettingsModal(props: {
                     return (
                       <div key={d.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                         <div className="gv-row-between" style={{ fontSize: 12 }}>
-                          <span><strong>{d.displayName}</strong> ({d.id})</span>
+                          <span><strong>{d.displayName || d.id}</strong> ({d.id})</span>
                           <div className="gv-row">
                             <span className={`gv-pill ${d.installed ? 'gv-pill-ok' : ''}`}>{d.installed ? 'installed' : 'not found'}</span>
                             <span className={`gv-pill ${d.authenticated ? 'gv-pill-ok' : ''}`}>{d.authenticated ? 'auth ok' : 'unauth'}</span>
@@ -954,7 +956,7 @@ export function SettingsModal(props: {
                     <div key={p.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                       <div className="gv-row-between" style={{ fontSize: 12 }}>
                         <div>
-                          <strong>{p.displayName}</strong>{p.defaultModels?.[0] ? <> · <code>{p.defaultModels[0]}</code></> : null}
+                          <strong>{resolveProviderDisplayName(p)}</strong>{p.defaultModels?.[0] ? <> · <code>{p.defaultModels[0]}</code></> : null}
                           {p.apiKeyEnv && <div className="gv-muted" style={{ fontSize: 11 }}>{p.apiKeyEnv}</div>}
                         </div>
                         <div className="gv-row">
@@ -1086,6 +1088,7 @@ export function SettingsModal(props: {
                         <button
                           type="button"
                           className="gv-icon-btn"
+                          aria-label={`Move fallback endpoint ${fb.baseUrl} up`}
                           disabled={idx === 0}
                           onClick={() => setJevFallbacks((prev) => {
                             const next = [...prev];
@@ -1100,6 +1103,7 @@ export function SettingsModal(props: {
                         <button
                           type="button"
                           className="gv-icon-btn"
+                          aria-label={`Move fallback endpoint ${fb.baseUrl} down`}
                           disabled={idx === jevFallbacks.length - 1}
                           onClick={() => setJevFallbacks((prev) => {
                             const next = [...prev];
@@ -1114,6 +1118,7 @@ export function SettingsModal(props: {
                         <button
                           type="button"
                           className="gv-icon-btn"
+                          aria-label={`Remove fallback endpoint ${fb.baseUrl}`}
                           onClick={() => setJevFallbacks((prev) => prev.filter((_, i) => i !== idx))}
                         >
                           <Trash2 size={12} />
@@ -1624,6 +1629,7 @@ export function SettingsModal(props: {
                       </div>
                       <input
                         type="checkbox"
+                        aria-label={`Toggle module ${m.name}`}
                         checked={m.enabled}
                         disabled={m.builtIn}
                         onChange={async (e) => {

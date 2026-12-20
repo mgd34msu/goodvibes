@@ -1195,6 +1195,7 @@ export interface GoodVibesClientOptions {
 
 export interface GoodVibesResumeOptions {
   readonly resumeReplacementAfterMs?: number | undefined;
+  readonly existingProbeTimeoutMs?: number | undefined;
   readonly timer?: ResumeRaceTimer | undefined;
   readonly signal?: AbortSignal | undefined;
 }
@@ -3609,18 +3610,23 @@ export class GoodVibesClient {
       if (this.activeTransport === 'relay' && this.relayTunnel?.isConnected && this.sseAbort !== null) {
         const tunnel = this.relayTunnel;
         return new Promise<ResumeProbeResult<LiveResumeHandle>>((resolve) => {
-          const onAbort = (): void => resolve({ ok: false });
+          let done = false;
+          const finish = (result: ResumeProbeResult<LiveResumeHandle>): void => {
+            if (done) return;
+            done = true;
+            signal.removeEventListener('abort', onAbort);
+            resolve(result);
+          };
+          const onAbort = (): void => finish({ ok: false });
           signal.addEventListener('abort', onAbort, { once: true });
           void tunnel.ping().then(
             () => {
-              signal.removeEventListener('abort', onAbort);
-              resolve(signal.aborted || this.closed || this.connectGen !== resumeGen
+              finish(signal.aborted || this.closed || this.disposed || this.connectGen !== resumeGen
                 ? { ok: false }
                 : { ok: true, connection: { kind: 'existing' } });
             },
             () => {
-              signal.removeEventListener('abort', onAbort);
-              resolve({ ok: false });
+              finish({ ok: false });
             },
           );
         });
@@ -3724,11 +3730,11 @@ export class GoodVibesClient {
     const resumeAbort = new AbortController();
     const externalSignal = opts?.signal;
     const onExternalAbort = (): void => {
-      resumeAbort.abort();
+      resumeAbort.abort(externalSignal?.reason);
     };
     if (externalSignal) {
       if (externalSignal.aborted) {
-        resumeAbort.abort();
+        resumeAbort.abort(externalSignal.reason);
       } else {
         externalSignal.addEventListener('abort', onExternalAbort, { once: true });
       }
@@ -3748,12 +3754,28 @@ export class GoodVibesClient {
       won = await this.routeSelector.raceResumeConnection(existingProbe, dialers, {
         environmentId: this.environmentId,
         resumeReplacementAfterMs: opts?.resumeReplacementAfterMs ?? this.options.resumeReplacementAfterMs ?? DEFAULT_RESUME_REPLACEMENT_AFTER_MS,
+        ...(opts?.existingProbeTimeoutMs !== undefined ? { existingProbeTimeoutMs: opts.existingProbeTimeoutMs } : {}),
         timer: opts?.timer,
         signal: resumeAbort.signal,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.scheduleReconnectAfterFailure(resumeGen, msg);
+      if (this.activeRaceAbort === abortThisResume) {
+        this.activeRaceAbort = null;
+      }
+      if (!resumeAbort.signal.aborted && !this.closed && !this.disposed && this.connectGen === resumeGen) {
+        let reconnectGen = resumeGen;
+        if (this.hasLiveTransportForReconnectGuard()) {
+          // Existing half-open transport failed its wake probe and all replacement routes failed:
+          // tear down the confirmed-dead transport so reconnect is not suppressed and state cannot stick in 'connected'.
+          this.cleanupActiveTransport(msg);
+          reconnectGen = this.connectGen;
+          this.setState({ ...this.state, connection: 'disconnected', lastError: msg });
+        }
+        this.scheduleReconnectAfterFailure(reconnectGen, msg);
+      } else {
+        this.scheduleReconnectAfterFailure(resumeGen, msg);
+      }
       throw err;
     } finally {
       externalSignal?.removeEventListener('abort', onExternalAbort);

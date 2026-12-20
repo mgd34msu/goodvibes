@@ -909,6 +909,7 @@ interface InFlightMcpRefreshWaiter {
 interface InFlightMcpRefreshState {
   readonly waiters: InFlightMcpRefreshWaiter[];
   sealed: boolean;
+  resolvedToken?: McpOAuthTokenRecord | undefined;
 }
 
 interface InFlightMcpRefreshEntry {
@@ -961,7 +962,16 @@ export async function refreshMcpOAuthTokens(
         reject: rejectWaiter,
       });
     }
-    const updated = await existing.promise;
+    let updated: McpOAuthTokenRecord;
+    try {
+      updated = await existing.promise;
+    } catch (err) {
+      if (existing.state.resolvedToken !== undefined) {
+        updated = existing.state.resolvedToken;
+      } else {
+        throw err;
+      }
+    }
     if (waiterPromise) {
       await waiterPromise;
     }
@@ -1030,8 +1040,20 @@ export async function refreshMcpOAuthTokens(
       };
       // Seal before running saveToken callbacks so every coalesced caller's saveToken
       // executes strictly inside the exclusive file lock and never replays after lock release.
+      // Always run coalesced waiters' saveToken callbacks even if the leader's saveToken throws
+      // so a rotated refresh token is not lost.
+      state.resolvedToken = updated;
       sealAndDetach();
-      await opts?.saveToken?.(updated);
+      let leaderSaveErr: unknown;
+      let hasLeaderSaveErr = false;
+      if (opts?.saveToken) {
+        try {
+          await opts.saveToken(updated);
+        } catch (err) {
+          hasLeaderSaveErr = true;
+          leaderSaveErr = err;
+        }
+      }
       for (const w of state.waiters) {
         try {
           await w.saveToken(updated);
@@ -1041,6 +1063,9 @@ export async function refreshMcpOAuthTokens(
         }
       }
       state.waiters.length = 0;
+      if (hasLeaderSaveErr) {
+        throw leaderSaveErr;
+      }
       return updated;
     };
     if (opts?.lockDir) {

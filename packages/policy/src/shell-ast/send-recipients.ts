@@ -940,7 +940,11 @@ function analyzeCurlTransfer(args: readonly string[], out: ShellSendRecipient[],
       continue;
     }
     if (word === '--no-head') { head = false; continue; }
-    if (word === '-g' || word === '--globoff') { globOff = true; continue; }
+    if (word === '-g' || word === '--globoff') {
+      if (!followedUnknownFlag) globOff = true;
+      continue;
+    }
+    if (word === '--no-globoff') { globOff = false; continue; }
     if (word.startsWith('--')) {
       const eq = word.indexOf('=');
       const flag = eq > 0 ? word.slice(0, eq) : word;
@@ -964,7 +968,7 @@ function analyzeCurlTransfer(args: readonly string[], out: ShellSendRecipient[],
           continue;
         }
         if (flag === '-g') {
-          globOff = true;
+          if (!clusterSawUnknown) globOff = true;
           continue;
         }
         if (CURL_VALUED.has(flag)) {
@@ -1807,21 +1811,59 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
   }
 
   if (p === 'socat') {
-    const SOCAT_NET_KEYWORD_RE = /^(?:TCP(?:4|6)?(?:-(?:CONNECT|LISTEN))?|UDP(?:4|6)?(?:-(?:CONNECT|SENDTO|DATAGRAM|LISTEN))?|SCTP(?:4|6)?(?:-(?:CONNECT|LISTEN))?|OPENSSL(?:-CONNECT)?|SSL(?:-CONNECT)?|PROXY|SOCKS4A?|SOCKS5|IP(?:4|6)?-(?:SENDTO|DATAGRAM))$/i;
+    const SOCAT_NET_KEYWORD_RE = /^(?:TCP(?:4|6)?(?:-(?:CONNECT|LISTEN|L))?|UDP(?:4|6)?(?:-(?:CONNECT|SENDTO|DATAGRAM|LISTEN|L|RECV|RECVFROM))?|SCTP(?:4|6)?(?:-(?:CONNECT|LISTEN|L))?|OPENSSL(?:-(?:CONNECT|LISTEN|L|DTLS-CLIENT|DTLS-SERVER))?|SSL(?:-(?:CONNECT|LISTEN|L))?|DTLS(?:-(?:CONNECT|CLIENT|SERVER|LISTEN|L))?|PROXY(?:-CONNECT)?|SOCKS(?:4A?|5)(?:-CONNECT)?|IP(?:4|6)?-(?:SENDTO|DATAGRAM|RECV|RECVFROM))$/i;
+    const SOCAT_PROXY_OR_SOCKS_RE = /^(?:PROXY(?:-CONNECT)?|SOCKS(?:4A?|5)(?:-CONNECT)?)$/i;
+    const splitColonBracketAware = (text: string): string[] => {
+      const parts: string[] = [];
+      let inBracket = false;
+      let start = 0;
+      for (let ci = 0; ci < text.length; ci += 1) {
+        const ch = text[ci]!;
+        if (ch === '[') inBracket = true;
+        else if (ch === ']') inBracket = false;
+        else if (ch === ':' && !inBracket) {
+          parts.push(text.slice(start, ci));
+          start = ci + 1;
+        }
+      }
+      parts.push(text.slice(start));
+      return parts;
+    };
+    const pushSocatHost = (rawHost: string, rawPort?: string): void => {
+      const host = unquoteSocatArg(rawHost.trim());
+      if (!host) return;
+      const port = rawPort ? unquoteSocatArg(rawPort.trim()) : undefined;
+      out.push({
+        program: p,
+        kind: 'host',
+        target: port && /^\d+$/.test(port) ? `${host}:${port}` : stripIpv6Brackets(host),
+      });
+    };
     const { addresses } = parseSocatCliArgs(prog.words.slice(1));
     for (const addrWord of addresses) {
       for (const seg of splitSocatDualAddresses(addrWord.value)) {
         const parsed = splitSocatAddressKeywordAndRest(seg);
         if (parsed && SOCAT_NET_KEYWORD_RE.test(parsed.keyword)) {
           const { param } = splitSocatAddressParamAndOptions(parsed.rest);
-          const hostMatch = /^(\[[^\]]+\]|[^:,]+)(?::(\d+))?/.exec(param.trim());
-          if (hostMatch?.[1]) {
-            const host = unquoteSocatArg(hostMatch[1]);
-            out.push({
-              program: p,
-              kind: 'host',
-              target: hostMatch[2] ? `${host}:${hostMatch[2]}` : stripIpv6Brackets(host),
-            });
+          const trimmedParam = param.trim();
+          if (SOCAT_PROXY_OR_SOCKS_RE.test(parsed.keyword)) {
+            const fields = splitColonBracketAware(trimmedParam).filter((f) => f.length > 0);
+            if (fields.length >= 4 && /^\d+$/.test(fields[1]!)) {
+              // e.g. SOCKS5-CONNECT:proxy.example:1080:evil.example:80
+              pushSocatHost(fields[0]!, fields[1]);
+              pushSocatHost(fields[2]!, fields[3]);
+            } else if (fields.length >= 3) {
+              // e.g. SOCKS4A:proxy.example:evil.example:80 or PROXY-CONNECT:proxy.example:evil.example:443
+              pushSocatHost(fields[0]!);
+              pushSocatHost(fields[1]!, fields[2]);
+            } else if (fields.length >= 1) {
+              pushSocatHost(fields[0]!, fields[1]);
+            }
+          } else {
+            const hostMatch = /^(\[[^\]]+\]|[^:,]+)(?::(\d+))?/.exec(trimmedParam);
+            if (hostMatch?.[1]) {
+              pushSocatHost(hostMatch[1], hostMatch[2]);
+            }
           }
         }
       }

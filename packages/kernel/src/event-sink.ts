@@ -102,6 +102,8 @@ export class EventSink {
   private runtimeEpoch = 0;
   private fts5Enabled = false;
   private readonly subscribers = new Set<EventSubscriber>();
+  private readonly fanoutQueue: EventEnvelope[] = [];
+  private fanningOut = false;
   private readonly liveDeltaSubscribers = new Set<EventSubscriber>();
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
@@ -1149,13 +1151,28 @@ export class EventSink {
     tx();
     onAfterTx?.();
 
-    for (const env of committed) {
-      for (const sub of this.subscribers) {
-        try {
-          sub(env);
-        } catch {
-          // isolate subscriber failure
+    // Deliver committed events in strict monotonic `seq` order even when a subscriber
+    // synchronously triggers a nested `commit()` (e.g. `approval.requested` -> `fleet.upserted`).
+    this.fanoutQueue.push(...committed);
+    if (!this.fanningOut) {
+      this.fanningOut = true;
+      try {
+        let head = 0;
+        while (head < this.fanoutQueue.length) {
+          const env = this.fanoutQueue[head]!;
+          head += 1;
+          for (const sub of [...this.subscribers]) {
+            if (!this.subscribers.has(sub)) continue;
+            try {
+              sub(env);
+            } catch {
+              // isolate subscriber failure
+            }
+          }
         }
+      } finally {
+        this.fanoutQueue.length = 0;
+        this.fanningOut = false;
       }
     }
 

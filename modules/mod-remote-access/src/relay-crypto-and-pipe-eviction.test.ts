@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { describe, expect, test } from 'bun:test';
+import { encodeDaemonPipeFrame } from './relay-protocol.ts';
 import {
   RelayDaemonRegistration,
   RelayIdentityStore,
@@ -1207,5 +1208,116 @@ describe('mod-remote-access', () => {
       primaryDb.close();
       replicaDb.close();
     }
+  });
+
+  test('RelayServer enforces minimum throughput charge and frame-count cap on empty/tiny c2d and d2c binary frames', async () => {
+    const now = 1_700_000_000_000;
+    const { identity } = await generateRelayIdentity();
+
+    const registerDaemonAndConnectClient = async (server: RelayServer) => {
+      const { left: daemonSock, right: serverDaemonSock } = createMemoryRelaySocketPair('10.0.0.1');
+      let registeredResolve!: () => void;
+      const registered = new Promise<void>((r) => { registeredResolve = r; });
+      let pipeOpenedResolve!: (pipeId: string) => void;
+      const pipeOpened = new Promise<string>((r) => { pipeOpenedResolve = r; });
+      daemonSock.onText(async (raw) => {
+        const f = JSON.parse(raw) as RelayControlFrame;
+        if (f.type === 'challenge') {
+          const sig = await signRelayRegisterProof(identity, f.nonce);
+          daemonSock.sendText(JSON.stringify({
+            type: 'prove',
+            rid: identity.rendezvousId,
+            nonce: f.nonce,
+            sig,
+          }));
+        } else if (f.type === 'registered') {
+          registeredResolve();
+        } else if (f.type === 'pipe-open') {
+          pipeOpenedResolve(f.pipeId);
+        }
+      });
+      server.attach(serverDaemonSock);
+      daemonSock.sendText(JSON.stringify({
+        type: 'register',
+        version: 1,
+        rid: identity.rendezvousId,
+        pub: identity.publicKeyBase64Url,
+      }));
+      await registered;
+
+      const { left: clientSock, right: serverClientSock } = createMemoryRelaySocketPair('10.0.0.2');
+      const clientErrors: RelayControlFrame[] = [];
+      let clientClosed: { code?: number; reason?: string } | null = null;
+      clientSock.onText((raw) => {
+        clientErrors.push(JSON.parse(raw) as RelayControlFrame);
+      });
+      clientSock.onClose((code, reason) => {
+        clientClosed = {
+          ...(code !== undefined ? { code } : {}),
+          ...(reason !== undefined ? { reason } : {}),
+        };
+      });
+      server.attach(serverClientSock);
+      clientSock.sendText(JSON.stringify({
+        type: 'connect',
+        version: 1,
+        rid: identity.rendezvousId,
+      }));
+      const pipeId = await pipeOpened;
+      // Establish daemon binary activity so pre-handshake cap is lifted
+      daemonSock.sendBinary(encodeDaemonPipeFrame(pipeId, new Uint8Array([1])));
+      return {
+        daemonSock,
+        clientSock,
+        pipeId,
+        clientErrors,
+        getClientClosed: () => clientClosed,
+      };
+    };
+
+    // 1. c2d empty-frame flood trips byte cap via MIN_PIPE_FORWARD_FRAME_CHARGE_BYTES (256B/frame)
+    const byteCappedServer = new RelayServer({
+      maxMessageBytes: 1024,
+      maxPipeForwardBytesPerSec: 1280,
+      maxPipeForwardFramesPerSec: 100,
+      nowFn: () => now,
+    });
+    const c2dByteCase = await registerDaemonAndConnectClient(byteCappedServer);
+    for (let i = 0; i < 6; i += 1) {
+      if (c2dByteCase.getClientClosed()) break;
+      c2dByteCase.clientSock.sendBinary(new Uint8Array(0));
+    }
+    expect(c2dByteCase.getClientClosed()).toEqual({ code: 1008, reason: 'pipe-rate-limited' });
+    expect(c2dByteCase.clientErrors.some((f) => f.type === 'error' && f.code === 'rate-limited')).toBe(true);
+
+    // 2. c2d empty-frame flood trips frame-count cap even with large byte cap
+    const frameCappedServer = new RelayServer({
+      maxPipeForwardBytesPerSec: 16 * 1024 * 1024,
+      maxPipeForwardFramesPerSec: 5,
+      nowFn: () => now,
+    });
+    const c2dFrameCase = await registerDaemonAndConnectClient(frameCappedServer);
+    for (let i = 0; i < 6; i += 1) {
+      if (c2dFrameCase.getClientClosed()) break;
+      c2dFrameCase.clientSock.sendBinary(new Uint8Array(0));
+    }
+    expect(c2dFrameCase.getClientClosed()).toEqual({ code: 1008, reason: 'pipe-rate-limited' });
+    expect(c2dFrameCase.clientErrors.some((f) => f.type === 'error' && f.code === 'rate-limited')).toBe(true);
+
+    // 3. d2c empty-frame flood symmetrically trips per-pipe throughput/frame cap without dropping daemon
+    const d2cServer = new RelayServer({
+      maxPipeForwardBytesPerSec: 16 * 1024 * 1024,
+      maxPipeForwardFramesPerSec: 4,
+      nowFn: () => now,
+    });
+    const d2cCase = await registerDaemonAndConnectClient(d2cServer);
+    // 1 frame already sent during setup; 3 more fit in cap=4, 5th triggers rate limit
+    for (let i = 0; i < 5; i += 1) {
+      if (d2cCase.getClientClosed()) break;
+      d2cCase.daemonSock.sendBinary(encodeDaemonPipeFrame(d2cCase.pipeId, new Uint8Array(0)));
+    }
+    expect(d2cCase.getClientClosed()).toEqual({ code: 1008, reason: 'pipe-rate-limited' });
+    expect(d2cCase.clientErrors.some((f) => f.type === 'error' && f.code === 'rate-limited')).toBe(true);
+    expect(d2cServer.stats().registeredDaemons).toBe(1);
   });
 });

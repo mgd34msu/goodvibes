@@ -1,52 +1,55 @@
 # GoodVibes v4 CLI Subcommands & Flags
 
-GoodVibes v4 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daemon` and the legacy `goodvibes-agent` alias). Unknown flags or invalid arguments fail immediately with exit code `2`.
+GoodVibes v4.0.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daemon` and the `goodvibes-agent` compatibility shim for `goodvibes --agent`). Unknown flags, conflicting flags, or invalid arguments fail immediately with exit code `2` (and emit structured JSON errors when `--json` / `--output json|stream-json` is set).
 
 ---
 
 ## Subcommands
 
-### Interactive & Headless Execution
+### Interactive, Headless & Host Modes
 
 | Command | Description |
 | --- | --- |
 | `goodvibes [tui] ["<prompt>"]` | Launch the unified interactive 2D cell-grid TUI (connects to local daemon over WebSocket, or starts an embedded daemon if none is running) |
 | `goodvibes --agent` | Opens the integrated Agent/Autonomy & Fleet cockpit pane on startup (legacy `goodvibes-agent` shim aliases to this) |
 | `goodvibes run\|exec "<prompt>"` | Scriptable headless turn runner (also triggered by `-p` / `--prompt` / `--print`) |
-| `goodvibes daemon\|serve [--port 4878]` | Start the standalone local GoodVibes v4 daemon |
-| `goodvibes web [--port 4878]` | Start the daemon serving the built React WebUI |
+| `goodvibes daemon\|serve [--hostname <host>] [--port 4878]` | Start the local GoodVibes v4 daemon |
+| `goodvibes web [--hostname <host>] [--port 4878] [--open]` | Start the daemon serving the built React WebUI (optionally open browser) |
 | `goodvibes acp` | Run GoodVibes as an ACP JSON-RPC 2.0 stdio host for Zed and compatible IDEs |
+| `goodvibes relay serve [--hostname 127.0.0.1] [--port 4880]` | Run a standalone zero-knowledge E2EE Noise-NK WebSocket relay server |
 
-### Setup, Diagnostics & Daemon Service
+### Setup, Auth, Diagnostics & Daemon Service
 
 | Command | Description |
 | --- | --- |
 | `goodvibes setup` | Launch the guided multi-topic Onboarding & Setup Wizard |
-| `goodvibes auth` | Manage provider authentication and OAuth subscriptions |
+| `goodvibes auth [status\|set <KEY> [--stdin]\|delete <KEY> [--yes]\|login github-copilot\|poll github-copilot <codeId>]` | Manage encrypted credentials and OAuth device-code sign-in (reads secrets via `--stdin` or hidden TTY prompt rather than argv) |
 | `goodvibes status` | Show live daemon connectivity, cursor, mode, default driver, sessions, and active Fleet count |
-| `goodvibes doctor [explain\|routing\|hooks] [--strict]` | Run workspace, daemon, routing, and security diagnostics |
-| `goodvibes service <print\|status\|check\|install\|start\|stop\|restart\|uninstall>` | Manage the OS user background daemon service (`systemd --user` / `launchd`) |
-| `goodvibes support-bundle <export [path]\|inspect <path>>` | Create or inspect a tier-2 (`export`) redacted diagnostic support bundle |
+| `goodvibes doctor [explain <tool\|cmd>\|routing\|hooks] [--strict] [--json]` | Run workspace, daemon, routing, hook, and live policy diagnostics |
+| `goodvibes service <print\|status\|check\|install\|start\|stop\|restart\|uninstall> [systemd\|launchd]` | Manage the OS user background daemon service (`systemd --user` / `launchd`) |
+| `goodvibes support-bundle [export [path]\|inspect <path>\|import <path>]` | Create, inspect, or import a tier-2 (`export`) redacted diagnostic support bundle |
 
-### Providers, Sessions, Fleet, MCP & Resources
+### Providers, Sessions, Fleet, MCP, Plugins & Resources
 
 | Command | Description |
 | --- | --- |
-| `goodvibes providers\|models [list\|current\|use <model>\|discover <provider>]` | List providers, show/set `model.default`, or run live `/models` discovery |
+| `goodvibes providers\|models [list\|current\|use <model>\|discover <provider>]` | List built-in & custom providers, show/set `model.default`, or run live `/models` discovery |
 | `goodvibes drivers` | Probe status of all 7 unified `AgentDriver` harnesses |
-| `goodvibes sessions [list\|show\|export\|resume]` | Inspect, export, or resume daemon sessions |
-| `goodvibes ps\|fleet [list\|inspect\|stop\|clean\|wait]` | Inspect and control active Fleet / subagent nodes (`-w`/`--wide`, `--flat`, `--sort <k>`, `-q`, `--all`) |
-| `goodvibes mcp [list\|serve\|import\|remove]` | Manage external MCP servers or run GoodVibes as an MCP stdio server |
+| `goodvibes sessions [list\|show <id>\|export <id> [markdown\|json]\|resume <id>] [--json]` | Inspect, export (redacted), or resume persisted WAL SQLite sessions |
+| `goodvibes ps\|fleet [list\|inspect <id>\|stop <id>\|clean\|wait <id>]` | Inspect and control active Fleet / subagent nodes (`-w`/`--wide`, `--flat`, `--sort status\|label\|kind`, `-q`, `--all`, `--timeout`) |
+| `goodvibes mcp [list\|serve\|import\|remove <id>\|repin <server>\|oauth <server>]` | Manage external MCP servers, SHA-256 tool schema pins, OAuth 2.1 login, or run GoodVibes as an MCP stdio server |
+| `goodvibes plugin\|plugins <status\|reload\|panel\|run\|unload\|bundles\|init\|validate\|sign\|verify\|trust>` | Manage live plugins, panels, SHA-256 pinned capability bundles, Ed25519 signing/verification, and trust tiers (`untrusted\|limited\|trusted`) |
 | `goodvibes modules` | List or toggle the 35 opt-in modules |
-| `goodvibes secrets [list\|set [--stdin]\|delete]` | Manage encrypted AES-256-GCM secrets in `~/.goodvibes/v4/secrets.enc` |
+| `goodvibes secrets [list\|set <KEY> [--stdin]\|delete <KEY> [--yes]]` | Manage AES-256-GCM encrypted secrets in `~/.goodvibes/v4/secrets.enc` |
 | `goodvibes config` | Read or update daemon settings |
-| `goodvibes work [list\|show\|create]` | Manage workspaces and tasks |
-| `goodvibes plugin` / `goodvibes bundles` / `goodvibes trust` | Scaffold, install, inspect, and trust-gate local plugins and bundles |
-| `goodvibes remote [discover\|pair]` / `goodvibes pair` | Discover remote daemons and generate scoped pairing codes |
+| `goodvibes work\|tasks [list\|show\|create]` | Manage workspaces and autonomous work contracts |
+| `goodvibes remote [discover\|pair]` / `goodvibes pair` | Discover remote daemons and generate single-use QR pairing codes |
 | `goodvibes open goodvibes://...` | Handle validated `goodvibes://` deep links |
 | `goodvibes memory\|knowledge\|skills\|hooks\|schedules\|workflows\|channels\|tailscale\|ssh\|cluster\|browser\|ci` | Inspect and manage opt-in module resources from the CLI |
-| `goodvibes import-v3 [--source <dir>] [--archive-v3]` | One-way read-only migration from GoodVibes v3 (pass `--archive-v3` to tidy loose legacy files into `~/.goodvibes/v3/`) |
+| `goodvibes import-v3 [--source <dir>] [--archive-v3]` | One-way read-only migration from GoodVibes v3 (pass `--archive-v3` to tidy loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/`) |
 | `goodvibes completion <bash\|zsh\|fish>` | Print shell completion scripts |
+| `goodvibes version` / `--version` / `-V` / `-v` | Print CLI version |
+| `goodvibes help [subcommand]` / `--help` / `-h` | Print general or subcommand-specific help |
 
 ---
 
@@ -58,14 +61,15 @@ GoodVibes v4 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daem
 | --- | --- |
 | `--output`, `-o <text\|json\|stream-json>` | Output format (`json` and `stream-json` include `schemaVersion: 1` and `stopReason`) |
 | `--json` | Shorthand for `--output json` |
-| `-p`, `--prompt`, `--print <text>` | Run headless with the given prompt |
-| `--prompt-file <path\|->` | Read prompt text from a file or `-` (stdin) |
-| `--schema <json\|file>` | Enforce structured JSON output schema in headless mode |
-| `--timeout <duration>` | Turn deadline (`500ms`, `30s`, `2m`, `1h`; bare number = seconds; exit `124` on expiry) |
-| `--max-turns <1..500>` | Maximum turns per headless invocation |
-| `--max-budget-usd <num>` | Maximum spend budget for headless run (exit `3` if exceeded) |
+| `--omit-accumulated` | Omit accumulated text field from `stream-json` delta frames (`goodvibes run` only) |
+| `-p`, `--prompt <text>` / `--print` | Run headless with the given prompt (cannot be combined with a positional prompt or `--prompt-file`) |
+| `--prompt-file <path\|->` | Read prompt text from a file or `-` (stdin) (`goodvibes run` only) |
+| `--schema <json\|file>` | Enforce structured JSON output schema in headless mode (`goodvibes run` only) |
+| `--timeout <duration>` | Turn or wait deadline (`500ms`, `30s`, `2m`, `1h`; bare number = seconds; exit `124` on expiry) |
+| `--max-turns <1..500>` | Maximum turns per headless invocation (`goodvibes run` only) |
+| `--max-budget-usd <num>` | Maximum spend budget for headless run (exit `3` if exceeded; `goodvibes run` only) |
 | `--system-prompt <text>` | Transient per-session system prompt override (never mutates global daemon settings) |
-| `-c`, `--config <key=value>` | Apply transient configuration override for the invocation |
+| `-c`, `--config <key=value>` | Apply transient configuration override for the invocation (JSON-parsed when valid) |
 
 ### Model, Driver & Autonomy
 
@@ -74,27 +78,53 @@ GoodVibes v4 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daem
 | `--driver <id>` | Driver override (`native`, `claude-code`, `codex`, `opencode`, `muse`, `acp`, `antigravity`) |
 | `--model`, `-m <provider/model>` | Per-invocation model override (does not overwrite persisted `model.default`) |
 | `--effort <none\|low\|medium\|high\|max>` | Per-session reasoning effort override |
-| `--autonomy <off\|low\|medium\|high\|max\|yolo>` | Per-session Autonomy Slider stop (cannot be combined with `--mode`/`--just-vibes`/`--yolo`) |
+| `--autonomy <off\|low\|medium\|high\|max\|yolo>` | Per-session Autonomy Slider stop (cannot be combined with `--mode`, `--just-vibes`, or `--yolo`) |
 | `--mode <ask\|jev-decides\|plan\|just-vibes\|yolo>` | Per-session permission mode override |
 | `--just-vibes` / `--yolo` | Shorthand permission mode flags |
-| `--answer-permissions[=allow\|deny\|stdin]` | Headless policy approval behavior (default: `deny`) |
-| `--allowed-tools <csv>` / `--disallowed-tools <csv>` | Transient session-scoped tool allow/deny rules |
+| `--answer-permissions[=allow\|deny\|stdin]` | Headless policy approval behavior (`goodvibes run` only; bare `--answer-permissions` selects `stdin` NDJSON approval protocol and requires `--output stream-json`) |
+| `--allowed-tools <csv>` / `--disallowed-tools <csv>` | Transient session-scoped tool allow/deny lists (`goodvibes run` only; repeatable) |
 
-### Sessions, Workspace, Intake & TUI
+### Sessions, Workspace, Intake, Daemon & TUI
 
 | Flag | Description |
 | --- | --- |
-| `--cwd`, `-C <dir>` | Target workspace directory |
-| `--continue` | Continue the most recent daemon session (fails with exit `2` if none exists) |
-| `-r`, `--resume <id>`, `--session <id>` | Resume a specific daemon session |
+| `--cwd`, `--working-dir`, `--cd`, `-C <dir>` | Target workspace directory |
+| `--continue` | Continue the most recent daemon session (cannot be combined with `--resume`/`--session`) |
+| `-r`, `--resume <id>`, `-s`, `--session <id>` | Resume a specific daemon session |
 | `--fork` | Fork the target session when combined with `--continue` or `--resume` |
 | `--standalone` | Run against an isolated ephemeral in-process daemon (ideal for CI and scripts) |
 | `--agent` | Open the integrated Agent/Autonomy & Fleet cockpit pane on startup |
-| `--inline` | Run interactive mode in inline scrolling REPL instead of alternate-screen TUI |
-| `--accessible` | Run interactive mode in screen-reader / accessible TTY mode |
-| `--ssh <destination>` | Attach session tools to a remote SSH host |
-| `--theme <id>` | Terminal ANSI theme (12+ bundled themes, `auto`, or `system`) |
+| `--no-alt-screen`, `--inline` | Run interactive mode in an inline scrolling REPL instead of alternate-screen TUI |
+| `--accessible` | Run interactive mode in screen-reader / accessible TTY mode (implies `--inline` and `--no-color`) |
+| `--ssh <destination>` | Attach interactive TUI session tools to a remote SSH host (`native` driver only; remote-only isolation enforced) |
+| `--theme <id>` | Terminal ANSI theme (14 bundled themes, `auto`, or `system`) |
 | `--no-color` | Disable ANSI colors |
-| `--quiet` / `--verbose` | Reduce or increase diagnostic output |
-| `--port`, `-p <0..65535>` | Port for `goodvibes daemon` or `goodvibes web` |
-| `--intake-status` / `--intake-retry` / `--intake-resume` / `--intake-cancel` | Inspect or recover durable headless intake journal runs |
+| `--hostname`, `--host <host>` | Bind host for `goodvibes daemon`, `goodvibes web`, or `goodvibes relay serve` |
+| `--port <0..65535>` | Bind port for `goodvibes daemon`, `goodvibes web`, or `goodvibes relay serve` |
+| `--open` | Automatically open the browser URL (e.g. `goodvibes web --open`) |
+| `--watch` | Enable continuous watch mode where supported |
+| `--source <dir>` / `--archive-v3` | Specify custom v3 source directory or archive loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/` (`goodvibes import-v3`) |
+| `--all`, `-a` / `--wide`, `-w` / `--flat` / `--sort <status\|label\|kind>` | Output layout and sorting flags for `goodvibes ps` / `fleet` |
+| `--strict` | Fail with non-zero exit on warnings (`goodvibes doctor --strict`) |
+| `--stdin` | Read secret value from stdin (`goodvibes auth set` / `goodvibes secrets set`) |
+| `--yes`, `-y` | Confirm non-interactive destructive or install operations (`secrets delete`, `auth delete`, `plugin bundles install`) |
+| `--quiet`, `-q` / `--verbose` | Reduce or increase diagnostic output |
+| `--intake-status` / `--intake-retry` / `--intake-resume` / `--intake-cancel` | Inspect or recover durable headless intake journal runs (mutually exclusive; cannot be combined with a replacement prompt) |
+
+---
+
+## Plugin CLI Reference (`goodvibes plugin`)
+
+```sh
+goodvibes plugin status [--json]
+goodvibes plugin reload [--json]
+goodvibes plugin panel [<panelId> [actionId]] [--json]
+goodvibes plugin bundles browse <index-url-or-file>
+goodvibes plugin bundles install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]
+goodvibes plugin bundles list | uninstall <id>
+goodvibes plugin init --id <id> [--kind plugin|skill|hook-pack|policy-pack] [--out <dir>]
+goodvibes plugin validate --manifest <path> | --index <path>
+goodvibes plugin sign --dir <dir> --key <ed25519.pem>
+goodvibes plugin verify --dir <dir> --pubkey <ed25519.pub.pem> [--require-code-digests]
+goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>]
+```

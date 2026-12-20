@@ -489,7 +489,21 @@ function isValidJsonRpcRequest(msg: JsonRpcMessage): boolean {
 }
 
 function isValidJsonRpcResponse(msg: JsonRpcMessage): boolean {
-  return msg.jsonrpc === '2.0' && (msg.error !== undefined || Object.hasOwn(msg, 'result'));
+  const hasError = msg.error !== undefined && msg.error !== null;
+  return msg.jsonrpc === '2.0' && (hasError || Object.hasOwn(msg, 'result'));
+}
+
+function extractJsonRpcError(error: unknown, fallback: string): Error & { code?: number } {
+  const errObj = typeof error === 'object' && error !== null ? (error as Record<string, unknown>) : undefined;
+  const rawMessage = typeof errObj?.['message'] === 'string' && errObj['message'].length > 0
+    ? errObj['message']
+    : fallback;
+  const err = new Error(redactLocalText(rawMessage)) as Error & { code?: number };
+  const rawCode = errObj?.['code'];
+  if (typeof rawCode === 'number' && Number.isFinite(rawCode)) {
+    err.code = rawCode;
+  }
+  return err;
 }
 
 function sanitizeLastEventIdHeader(raw: string | undefined): string | undefined {
@@ -1012,8 +1026,11 @@ export class McpStdioPluginClient {
             if (typeof msg.id === 'number' && isValidJsonRpcResponse(msg)) {
               const p = this.pending.get(msg.id);
               if (p) {
+                const rpcErr = msg.error !== undefined && msg.error !== null
+                  ? extractJsonRpcError(msg.error, 'MCP error')
+                  : undefined;
                 this.pending.delete(msg.id);
-                if (msg.error) p.reject(new Error(redactLocalText(msg.error.message ?? 'MCP error')));
+                if (rpcErr) p.reject(rpcErr);
                 else p.resolve(msg.result);
               }
             }
@@ -1174,9 +1191,15 @@ export class McpHttpSseClient {
     return mergeOAuthHeader(this.config.headers, this.oauthToken, serverUrl);
   }
 
-  private async tryRefreshOAuthOn401(url: string): Promise<boolean> {
-    if (!this.oauthToken?.refreshToken) return false;
+  private async tryRefreshOAuthOn401(url: string, accessTokenAtSend?: string): Promise<boolean> {
+    if (!this.oauthToken) return false;
     if (!oauthTokenMatchesServerUrl(this.oauthToken.resource, url)) return false;
+    // Another concurrent 401 handler already rotated the access token; retry with the fresh token
+    // without issuing a redundant refresh-token rotation that could revoke the fresh access token.
+    if (accessTokenAtSend !== undefined && this.oauthToken.accessToken !== accessTokenAtSend) {
+      return true;
+    }
+    if (!this.oauthToken.refreshToken) return false;
     const refreshed = await refreshMcpOAuthTokens(this.oauthToken, url, {
       ...this.config.oauthOptions,
       ...(this.config.dnsLookupFn && !this.config.oauthOptions?.dnsLookupFn ? { dnsLookupFn: this.config.dnsLookupFn } : {}),
@@ -1218,6 +1241,7 @@ export class McpHttpSseClient {
       if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
         throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`);
       }
+      const accessTokenAtSend = this.oauthToken?.accessToken;
       const r = await sendMcpHttpRequest(this.fetchImpl, sseDest, {
         method: 'GET',
         headers: mergeMcpProtocolHeaders(this.buildAuthHeaders(url), {
@@ -1233,7 +1257,7 @@ export class McpHttpSseClient {
       if (r.status === 401) {
         const challenge = parseWwwAuthenticateBearer(r.headers.get('www-authenticate') ?? '');
         await cancelResponseBody(r);
-        if (allowOAuthRetry && (await this.tryRefreshOAuthOn401(url))) {
+        if (allowOAuthRetry && (await this.tryRefreshOAuthOn401(url, accessTokenAtSend))) {
           return openSseStream(false);
         }
         throw new McpUnauthorizedError(this.config.id, challenge);
@@ -1411,8 +1435,11 @@ export class McpHttpSseClient {
     if (typeof msg.id === 'number' && isValidJsonRpcResponse(msg)) {
       const p = this.pending.get(msg.id);
       if (p) {
+        const rpcErr = msg.error !== undefined && msg.error !== null
+          ? extractJsonRpcError(msg.error, 'MCP HTTP+SSE error')
+          : undefined;
         this.pending.delete(msg.id);
-        if (msg.error) p.reject(new Error(redactLocalText(msg.error.message ?? 'MCP HTTP+SSE error')));
+        if (rpcErr) p.reject(rpcErr);
         else p.resolve(msg.result);
       }
     }
@@ -1465,6 +1492,7 @@ export class McpHttpSseClient {
       throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped`);
     }
     const authTargetUrl = this.resolvePostOAuthTargetUrl();
+    const accessTokenAtSend = this.oauthToken?.accessToken;
     const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(30_000)]);
     const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
       method: 'POST',
@@ -1483,7 +1511,7 @@ export class McpHttpSseClient {
     if (resp.status === 401) {
       const challenge = parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? '');
       await cancelResponseBody(resp);
-      if (allowOAuthRetry && !this.closed && this.sseAbort === abort && (await this.tryRefreshOAuthOn401(authTargetUrl))) {
+      if (allowOAuthRetry && !this.closed && this.sseAbort === abort && (await this.tryRefreshOAuthOn401(authTargetUrl, accessTokenAtSend))) {
         return this.postRaw(payload, false);
       }
       throw new McpUnauthorizedError(this.config.id, challenge);
@@ -1542,8 +1570,11 @@ export class McpHttpSseClient {
           if (parsed.id === id && isValidJsonRpcResponse(parsed)) {
             const p = this.pending.get(id);
             if (p) {
+              const rpcErr = parsed.error !== undefined && parsed.error !== null
+                ? extractJsonRpcError(parsed.error, 'MCP HTTP+SSE error')
+                : undefined;
               this.pending.delete(id);
-              if (parsed.error) p.reject(new Error(redactLocalText(parsed.error.message ?? 'MCP HTTP+SSE error')));
+              if (rpcErr) p.reject(rpcErr);
               else p.resolve(parsed.result);
             }
           }
@@ -1689,9 +1720,15 @@ export class McpHttpClient {
     this.mcpSessionId = valid;
   }
 
-  private async tryRefreshOAuthOn401(url: string): Promise<boolean> {
-    if (!this.oauthToken?.refreshToken) return false;
+  private async tryRefreshOAuthOn401(url: string, accessTokenAtSend?: string): Promise<boolean> {
+    if (!this.oauthToken) return false;
     if (!oauthTokenMatchesServerUrl(this.oauthToken.resource, url)) return false;
+    // Another concurrent 401 handler already rotated the access token; retry with the fresh token
+    // without issuing a redundant refresh-token rotation that could revoke the fresh access token.
+    if (accessTokenAtSend !== undefined && this.oauthToken.accessToken !== accessTokenAtSend) {
+      return true;
+    }
+    if (!this.oauthToken.refreshToken) return false;
     const refreshed = await refreshMcpOAuthTokens(this.oauthToken, url, {
       ...this.config.oauthOptions,
       ...(this.config.dnsLookupFn && !this.config.oauthOptions?.dnsLookupFn ? { dnsLookupFn: this.config.dnsLookupFn } : {}),
@@ -1870,6 +1907,7 @@ export class McpHttpClient {
         : params;
 
     const sessionAtSend = this.mcpSessionId;
+    const accessTokenAtSend = this.oauthToken?.accessToken;
     const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
       method: 'POST',
       headers: this.buildHeaders(url, method, { name: routingName }),
@@ -1886,7 +1924,7 @@ export class McpHttpClient {
     if (resp.status === 401) {
       const challenge = parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? '');
       await cancelResponseBody(resp);
-      if (internalOpts?.allowOAuthRetry !== false && (await this.tryRefreshOAuthOn401(url))) {
+      if (internalOpts?.allowOAuthRetry !== false && (await this.tryRefreshOAuthOn401(url, accessTokenAtSend))) {
         return this.request(method, params, { ...internalOpts, allowOAuthRetry: false });
       }
       throw new McpUnauthorizedError(this.config.id, challenge);
@@ -1927,10 +1965,8 @@ export class McpHttpClient {
       if (!matched) {
         throw new Error(`MCP HTTP "${this.config.id}" SSE stream for "${method}" ended without a matching JSON-RPC reply`);
       }
-      if (matched.error) {
-        const err = new Error(redactLocalText(matched.error.message ?? 'MCP HTTP SSE error')) as Error & { code?: number };
-        if (matched.error.code !== undefined) err.code = matched.error.code;
-        throw err;
+      if (matched.error !== undefined && matched.error !== null) {
+        throw extractJsonRpcError(matched.error, 'MCP HTTP SSE error');
       }
       return matched.result;
     }
@@ -1953,13 +1989,11 @@ export class McpHttpClient {
       throw new Error(`MCP HTTP "${this.config.id}" request "${method}" returned non-object JSON-RPC response`);
     }
     const parsed = parsedRaw as JsonRpcMessage;
-    if (parsed.jsonrpc !== '2.0' || (parsed.error === undefined && !Object.hasOwn(parsed, 'result'))) {
+    if (!isValidJsonRpcResponse(parsed)) {
       throw new Error(`MCP HTTP "${this.config.id}" request "${method}" returned invalid JSON-RPC response envelope`);
     }
-    if (parsed.error) {
-      const err = new Error(redactLocalText(parsed.error.message ?? 'MCP HTTP error')) as Error & { code?: number };
-      if (parsed.error.code !== undefined) err.code = parsed.error.code;
-      throw err;
+    if (parsed.error !== undefined && parsed.error !== null) {
+      throw extractJsonRpcError(parsed.error, 'MCP HTTP error');
     }
     return parsed.result;
   }

@@ -38,6 +38,7 @@ import {
 } from './modal-key-handlers.ts';
 import {
   filterProviderModalEntries,
+  resolveModelWorkspaceView,
   type CompactionHistoryEntry,
   type DriverModalEntry,
   type ExposureEntry,
@@ -78,6 +79,7 @@ import {
   getTuiTheme,
   hydrateSessionFolds,
   hydrateSessionTranscript,
+  isSessionScopedWorkspaceModal,
   isTurnRunning,
   mapRpcModelToEntry,
   PASTE_INACTIVITY_TIMEOUT_MS,
@@ -348,12 +350,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const buildFallbackModelsFromProviders = async (): Promise<ModelCatalogEntry[]> => {
     const cat = await tui.client.call<{
-      providers: Array<{ id: string; displayName?: string; configured: boolean; localOnly?: boolean; defaultModels: string[] }>;
+      providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; localOnly?: boolean; defaultModels?: string[] }>;
     }>('providers.list', {}).catch(() => ({ providers: [] }));
     const curModel = getActiveSession(tui).model;
     const models: ModelCatalogEntry[] = [];
     for (const p of cat.providers) {
-      for (const m of p.defaultModels) {
+      for (const m of p.defaultModels ?? []) {
         models.push({
           id: m,
           provider: p.id,
@@ -377,7 +379,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const discoverModelsViaLegacyRpcs = async (): Promise<{ models: ModelCatalogEntry[]; discoveredCount: number }> => {
     const provRes = await tui.client.call<{
-      providers: Array<{ id: string; displayName?: string; configured: boolean; localOnly?: boolean; defaultModels: string[] }>;
+      providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; localOnly?: boolean; defaultModels?: string[] }>;
     }>('providers.list', {}).catch(() => ({ providers: [] }));
     const curModel = getActiveSession(tui).model;
     const configuredProviders = provRes.providers.filter((p) => p.configured);
@@ -406,7 +408,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const seen = new Set<string>();
     for (const p of provRes.providers) {
       const liveIds = discoveredByProv.get(p.id) ?? [];
-      const combined = [...new Set([...liveIds, ...p.defaultModels])];
+      const combined = [...new Set([...liveIds, ...(p.defaultModels ?? [])])];
       for (const raw of combined) {
         const qualified = raw.toLowerCase().startsWith(`${p.id.toLowerCase()}/`) ? raw : `${p.id}/${raw}`;
         const key = qualified.toLowerCase();
@@ -434,6 +436,19 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     return { models, discoveredCount };
   };
 
+  const clampModelWorkspaceSelection = (wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>): void => {
+    const flatLen = resolveModelWorkspaceView({
+      models: wm.models,
+      providerNames: wm.providerNames,
+      selectedProvider: wm.selectedProvider,
+      query: wm.query,
+      categoryFilter: wm.categoryFilter,
+      availableOnly: wm.availableOnly,
+      groupBy: wm.groupBy,
+    }).flat.length;
+    wm.selectedIndex = flatLen > 0 ? Math.max(0, Math.min(wm.selectedIndex, flatLen - 1)) : 0;
+  };
+
   const triggerModelWorkspaceRefresh = (
     wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>,
     force: boolean,
@@ -451,7 +466,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         if (res && Array.isArray(res.models) && res.models.length > 0) {
           wm.models = res.models.map((m) => mapRpcModelToEntry(m, curModel));
           wm.fetchedAt = res.fetchedAt ?? Date.now();
-          wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, wm.models.length - 1));
+          clampModelWorkspaceSelection(wm);
           if (force) {
             const liveCount = res.refreshedProviders ?? 0;
             const mdTag = res.modelsDevStatus === 'fetched' || res.modelsDevStatus === 'not-modified' ? ' + models.dev' : '';
@@ -465,6 +480,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         if (fallback.models.length > 0) {
           wm.models = fallback.models;
           wm.fetchedAt = Date.now();
+          clampModelWorkspaceSelection(wm);
         }
         if (force) {
           wm.statusNotice = fallback.discoveredCount > 0
@@ -481,6 +497,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           if (fallback.models.length > 0) {
             wm.models = fallback.models;
             wm.fetchedAt = Date.now();
+            clampModelWorkspaceSelection(wm);
           }
           wm.statusNotice = fallback.discoveredCount > 0
             ? `✓ Discovered ${fallback.models.length} models (restart daemon for models.dev)`
@@ -501,18 +518,19 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.client.call<{
         providers: Array<{
           id: string;
-          displayName: string;
+          displayName?: string;
+          name?: string;
           protocol?: string;
           defaultBaseUrl?: string;
           apiKeyEnv?: string;
           altApiKeyEnv?: string;
           configured: boolean;
           localOnly?: boolean;
-          defaultModels: readonly string[];
+          defaultModels?: readonly string[];
         }>;
       }>('providers.list', {}).catch(() => ({ providers: [] })),
       tui.client.call<RpcModelCatalogResponse>('models.catalog', {}).catch(() => null),
-      tui.client.call<{ drivers?: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; models?: readonly string[] }> }>('drivers.status', {}).catch(() => null),
+      tui.client.call<{ drivers?: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean; models?: readonly string[] }> }>('drivers.status', {}).catch(() => null),
     ]);
     const counts = new Map<string, number>();
     for (const m of (Array.isArray(catRes?.models) ? catRes.models : [])) {
@@ -526,9 +544,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           : p.id === 'github-copilot'
             ? 'github-copilot'
             : undefined;
+      const defaultModels = p.defaultModels ?? [];
       return {
         id: p.id,
-        displayName: p.displayName,
+        displayName: p.displayName ?? p.name ?? p.id,
         ...(p.protocol ? { protocol: p.protocol } : {}),
         ...(p.defaultBaseUrl ? { defaultBaseUrl: p.defaultBaseUrl } : {}),
         ...(p.apiKeyEnv ? { apiKeyEnv: p.apiKeyEnv } : {}),
@@ -536,8 +555,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         configured: p.configured,
         ...(p.localOnly ? { localOnly: true } : {}),
         ...(subKind ? { subscriptionProvider: subKind } : {}),
-        defaultModels: p.defaultModels,
-        modelCount: counts.get(p.id.toLowerCase()) ?? p.defaultModels.length,
+        defaultModels,
+        modelCount: counts.get(p.id.toLowerCase()) ?? defaultModels.length,
       };
     });
     const claudeDrv = drvRes?.drivers?.find((d) => d.id === 'claude-code');
@@ -589,7 +608,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       intervalSec?: number;
       expiresInSec?: number;
       message?: string;
-    }>('auth.subscription.start', { provider: subProvider })
+    }>('auth.subscription.start', {
+      provider: subProvider,
+      ...(tui.deps.sshActive ? { remote: true } : {}),
+    })
       .then((started) => {
         if (tui.hostGen !== hostGen) return;
         if (
@@ -755,8 +777,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       return;
     }
     const hostGen = tui.hostGen;
+    const switchGen = tui.sessionSwitchGen;
+    const openSessionId = tui.activeSessionId;
     const modalGen = ++tui.modalGen;
-    const isStaleOpen = (): boolean => tui.closed || tui.hostGen !== hostGen || tui.modalGen !== modalGen;
+    const isStaleOpen = (): boolean =>
+      tui.closed
+      || tui.hostGen !== hostGen
+      || tui.modalGen !== modalGen
+      || tui.sessionSwitchGen !== switchGen
+      || tui.activeSessionId !== openSessionId;
     cancelActiveOAuthIfAny();
     if (tui.modalResolve) {
       const prev = tui.modalResolve;
@@ -1158,6 +1187,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       ];
       tui.activeWorkspaceModal = {
         kind: 'settings',
+        sessionId: openSessionId,
         entries,
         query: '',
         selectedIndex: 0,
@@ -1175,7 +1205,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'context') {
-      tui.activeWorkspaceModal = { kind: 'context', scrollBack: 0 };
+      tui.activeWorkspaceModal = { kind: 'context', sessionId: openSessionId, scrollBack: 0 };
       renderNow();
       return;
     }
@@ -1191,7 +1221,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           tokensBeforeEstimate: number;
           tokensAfterEstimate: number;
         }>;
-      }>('compaction.snapshots', { sessionId: tui.activeSessionId }).catch(() => ({ snapshots: [] }));
+      }>('compaction.snapshots', { sessionId: openSessionId }).catch(() => ({ snapshots: [] }));
       if (isStaleOpen()) return;
       const fetched: CompactionHistoryEntry[] = (snapRes.snapshots ?? []).map((s) => {
         const d = new Date(s.timestamp);
@@ -1206,7 +1236,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         };
       });
       const entries = fetched.length > 0 ? fetched : [...tui.compactionHistory];
-      tui.activeWorkspaceModal = { kind: 'compaction', entries, selectedIndex: 0 };
+      tui.activeWorkspaceModal = { kind: 'compaction', sessionId: openSessionId, entries, selectedIndex: 0 };
       renderNow();
       return;
     }
@@ -1272,12 +1302,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const curModel = getActiveSession(tui).model;
       const [catRes, provListRes] = await Promise.all([
         tui.client.call<RpcModelCatalogResponse>('models.catalog', {}).catch(() => null),
-        tui.client.call<{ providers?: Array<{ id: string; displayName?: string }> }>('providers.list', {}).catch(() => null),
+        tui.client.call<{ providers?: Array<{ id: string; displayName?: string; name?: string }> }>('providers.list', {}).catch(() => null),
       ]);
       if (isStaleOpen()) return;
       const providerNames: Record<string, string> = {};
       for (const p of provListRes?.providers ?? []) {
-        if (p.displayName) providerNames[p.id] = p.displayName;
+        const label = p.displayName ?? p.name;
+        if (label) providerNames[p.id] = label;
       }
       const models: ModelCatalogEntry[] = catRes && Array.isArray(catRes.models) && catRes.models.length > 0
         ? catRes.models.map((m) => mapRpcModelToEntry(m, curModel))
@@ -1290,6 +1321,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         : null;
       const nextModelModal: Extract<ActiveWorkspaceModal, { kind: 'model' }> = {
         kind: 'model',
+        sessionId: openSessionId,
         models,
         providerNames,
         selectedProvider: matchedExactProvider,
@@ -1367,11 +1399,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const curDriver = getActiveSession(tui).driverId;
       const entries: DriverModalEntry[] = res.drivers.map((d) => ({
         ...d,
+        displayName: d.displayName ?? d.id,
         active: d.id === curDriver,
       }));
       const activeIdx = Math.max(0, entries.findIndex((d) => d.active));
       tui.activeWorkspaceModal = {
         kind: 'drivers',
+        sessionId: openSessionId,
         drivers: entries,
         selectedIndex: activeIdx,
       };
@@ -1383,13 +1417,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const [rulesRes, nrRes, expRes] = await Promise.all([
         tui.client.call<{ rules: PermissionRuleEntry[] }>('permissions.rules.list', {}).catch(() => ({ rules: [] })),
         tui.client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.list', {}).catch(() => ({ patterns: [] })),
-        tui.client.call<{ exposures: ExposureEntry[] }>('exposure.list', { sessionId: tui.activeSessionId }).catch(() => ({ exposures: [] })),
+        tui.client.call<{ exposures: ExposureEntry[] }>('exposure.list', { sessionId: openSessionId }).catch(() => ({ exposures: [] })),
       ]);
       if (isStaleOpen()) return;
       const initTab: PermissionsTab =
         opts?.initialTab === 'never-run' || opts?.initialTab === 'exposure' ? opts.initialTab : 'rules';
       tui.activeWorkspaceModal = {
         kind: 'permissions',
+        sessionId: openSessionId,
         tab: initTab,
         rules: rulesRes.rules ?? [],
         neverRun: nrRes.patterns ?? [],
@@ -1429,6 +1464,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.activeWorkspaceModal = {
         kind: 'inspector',
         resourceKind: kind,
+        ...(kind === 'checkpoints' ? { sessionId: openSessionId } : {}),
         title: data.title,
         subtitle: data.subtitle,
         emptyMessage: data.emptyMessage,
@@ -1517,6 +1553,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     };
     tui.activeWorkspaceModal = {
       kind: 'setup',
+      sessionId: openSessionId,
       topicIndex: 0,
       selectedIndex: 0,
       fieldsByTopic,
@@ -1699,7 +1736,17 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     getSessionId: () => tui.activeSessionId,
     setSessionId: (id: string) => {
       tui.sessionSwitchGen += 1;
+      tui.modalGen += 1;
       tui.activeSessionId = id;
+      if (isSessionScopedWorkspaceModal(tui.activeWorkspaceModal)) {
+        tui.activeWorkspaceModal = null;
+        tui.modal = null;
+        if (tui.modalResolve) {
+          const prev = tui.modalResolve;
+          tui.modalResolve = null;
+          prev(null);
+        }
+      }
       tui.activeModeOverride = undefined;
       tui.explicitAutonomyOverride = undefined;
       tui.pendingYoloConfirmUntil = 0;

@@ -222,19 +222,24 @@ export function isPausedAntigravityArgv(
   if (!ANTIGRAVITY_HARNESS_PAUSED || argv.length === 0) return false;
   if (depth > 8) return true;
   let idx = 0;
+  let effectiveEnv: Readonly<Record<string, string | undefined>> = env;
   while (idx < argv.length && ENV_ASSIGNMENT_RE.test(argv[idx]!.trim())) {
+    const assignment = argv[idx]!.trim();
+    if (assignment.startsWith('PATH=')) {
+      effectiveEnv = { ...effectiveEnv, PATH: assignment.slice('PATH='.length) };
+    }
     idx += 1;
   }
   if (idx >= argv.length) return false;
   const head = argv[idx]!.trim();
   if (!head) return false;
-  if (isPausedAntigravityCommand(head, env, cwd)) return true;
+  if (isPausedAntigravityCommand(head, effectiveEnv, cwd)) return true;
 
   const base = basename(head).toLowerCase();
   if (base === 'env') {
     let i = idx + 1;
     let nextCwd = cwd;
-    let nextEnv: Readonly<Record<string, string | undefined>> = env;
+    let nextEnv: Readonly<Record<string, string | undefined>> = effectiveEnv;
     while (i < argv.length) {
       const tok = argv[i]!.trim();
       if (!tok) {
@@ -249,7 +254,7 @@ export function isPausedAntigravityArgv(
         const splitArg = argv[i + 1];
         if (typeof splitArg === 'string') {
           const splitTokens = splitSimpleShellWords(splitArg);
-          if (isPausedAntigravityArgv([...splitTokens, ...argv.slice(i + 2)], nextEnv, nextCwd, depth + 1)) {
+          if (isPausedAntigravityArgv(['env', ...splitTokens, ...argv.slice(i + 2)], nextEnv, nextCwd, depth + 1)) {
             return true;
           }
         }
@@ -258,7 +263,7 @@ export function isPausedAntigravityArgv(
       }
       if (tok.startsWith('--split-string=')) {
         const splitTokens = splitSimpleShellWords(tok.slice('--split-string='.length));
-        if (isPausedAntigravityArgv([...splitTokens, ...argv.slice(i + 1)], nextEnv, nextCwd, depth + 1)) {
+        if (isPausedAntigravityArgv(['env', ...splitTokens, ...argv.slice(i + 1)], nextEnv, nextCwd, depth + 1)) {
           return true;
         }
         i += 1;
@@ -318,7 +323,7 @@ export function isPausedAntigravityArgv(
             const restOffset = attached !== undefined ? i + 1 : i + 2;
             if (typeof splitArg === 'string') {
               const splitTokens = splitSimpleShellWords(splitArg);
-              if (isPausedAntigravityArgv([...splitTokens, ...argv.slice(restOffset)], nextEnv, nextCwd, depth + 1)) {
+              if (isPausedAntigravityArgv(['env', ...splitTokens, ...argv.slice(restOffset)], nextEnv, nextCwd, depth + 1)) {
                 return true;
               }
             }
@@ -387,7 +392,7 @@ export function isPausedAntigravityArgv(
       }
       break;
     }
-    return i < argv.length ? isPausedAntigravityArgv(argv.slice(i), env, cwd, depth + 1) : false;
+    return i < argv.length ? isPausedAntigravityArgv(argv.slice(i), effectiveEnv, cwd, depth + 1) : false;
   }
 
   if (
@@ -408,9 +413,16 @@ export function isPausedAntigravityArgv(
       }
       if (base === 'flock' && (tok === '-c' || tok === '--command')) {
         const script = argv[i + 1] ?? '';
+        let segEnv = effectiveEnv;
         for (const segment of script.split(/(?:\$\(|[;&|\n(){}`])+/)) {
           const words = splitSimpleShellWords(segment.trim());
-          if (words.length > 0 && isPausedAntigravityArgv(words, env, cwd, depth + 1)) {
+          if (words.length === 0) continue;
+          const assignWords = words[0] === 'export' ? words.slice(1) : words;
+          for (const w of assignWords) {
+            if (w.startsWith('PATH=')) segEnv = { ...segEnv, PATH: w.slice('PATH='.length) };
+            else if (!ENV_ASSIGNMENT_RE.test(w)) break;
+          }
+          if (isPausedAntigravityArgv(words, segEnv, cwd, depth + 1)) {
             return true;
           }
         }
@@ -418,9 +430,16 @@ export function isPausedAntigravityArgv(
       }
       if (base === 'flock' && tok.startsWith('--command=')) {
         const script = tok.slice('--command='.length);
+        let segEnv = effectiveEnv;
         for (const segment of script.split(/(?:\$\(|[;&|\n(){}`])+/)) {
           const words = splitSimpleShellWords(segment.trim());
-          if (words.length > 0 && isPausedAntigravityArgv(words, env, cwd, depth + 1)) {
+          if (words.length === 0) continue;
+          const assignWords = words[0] === 'export' ? words.slice(1) : words;
+          for (const w of assignWords) {
+            if (w.startsWith('PATH=')) segEnv = { ...segEnv, PATH: w.slice('PATH='.length) };
+            else if (!ENV_ASSIGNMENT_RE.test(w)) break;
+          }
+          if (isPausedAntigravityArgv(words, segEnv, cwd, depth + 1)) {
             return true;
           }
         }
@@ -459,9 +478,16 @@ export function isPausedAntigravityArgv(
       const maybeFlag = argv[i]!.trim();
       if (maybeFlag === '-c' || maybeFlag === '--command') {
         const script = argv[i + 1] ?? '';
+        let segEnv = effectiveEnv;
         for (const segment of script.split(/(?:\$\(|[;&|\n(){}`])+/)) {
           const words = splitSimpleShellWords(segment.trim());
-          if (words.length > 0 && isPausedAntigravityArgv(words, env, cwd, depth + 1)) {
+          if (words.length === 0) continue;
+          const assignWords = words[0] === 'export' ? words.slice(1) : words;
+          for (const w of assignWords) {
+            if (w.startsWith('PATH=')) segEnv = { ...segEnv, PATH: w.slice('PATH='.length) };
+            else if (!ENV_ASSIGNMENT_RE.test(w)) break;
+          }
+          if (isPausedAntigravityArgv(words, segEnv, cwd, depth + 1)) {
             return true;
           }
         }
@@ -469,16 +495,23 @@ export function isPausedAntigravityArgv(
       }
       if (maybeFlag.startsWith('--command=')) {
         const script = maybeFlag.slice('--command='.length);
+        let segEnv = effectiveEnv;
         for (const segment of script.split(/(?:\$\(|[;&|\n(){}`])+/)) {
           const words = splitSimpleShellWords(segment.trim());
-          if (words.length > 0 && isPausedAntigravityArgv(words, env, cwd, depth + 1)) {
+          if (words.length === 0) continue;
+          const assignWords = words[0] === 'export' ? words.slice(1) : words;
+          for (const w of assignWords) {
+            if (w.startsWith('PATH=')) segEnv = { ...segEnv, PATH: w.slice('PATH='.length) };
+            else if (!ENV_ASSIGNMENT_RE.test(w)) break;
+          }
+          if (isPausedAntigravityArgv(words, segEnv, cwd, depth + 1)) {
             return true;
           }
         }
         return false;
       }
     }
-    return i < argv.length ? isPausedAntigravityArgv(argv.slice(i), env, cwd, depth + 1) : false;
+    return i < argv.length ? isPausedAntigravityArgv(argv.slice(i), effectiveEnv, cwd, depth + 1) : false;
   }
 
   if (SHELL_WRAPPER_NAMES.has(base)) {
@@ -520,9 +553,16 @@ export function isPausedAntigravityArgv(
     }
     if (scriptIdx !== -1 && scriptIdx < argv.length) {
       const script = argv[scriptIdx] ?? '';
+      let segEnv = effectiveEnv;
       for (const segment of script.split(/(?:\$\(|[;&|\n(){}`])+/)) {
         const words = splitSimpleShellWords(segment.trim());
-        if (words.length > 0 && isPausedAntigravityArgv(words, env, cwd, depth + 1)) {
+        if (words.length === 0) continue;
+        const assignWords = words[0] === 'export' ? words.slice(1) : words;
+        for (const w of assignWords) {
+          if (w.startsWith('PATH=')) segEnv = { ...segEnv, PATH: w.slice('PATH='.length) };
+          else if (!ENV_ASSIGNMENT_RE.test(w)) break;
+        }
+        if (isPausedAntigravityArgv(words, segEnv, cwd, depth + 1)) {
           return true;
         }
       }

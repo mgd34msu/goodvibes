@@ -82,6 +82,7 @@ export interface UpdatedAccessAppRollbackEntry {
   readonly appId: string;
   readonly previousApp: CloudflareAccessAppRecord;
   readonly previousPolicies: readonly CloudflareAccessPolicyRecord[];
+  readonly appMutated?: boolean | undefined;
 }
 
 export interface ProvisionRollbackTracker {
@@ -277,6 +278,7 @@ export async function rollbackProvisionedResources(
         appEntry.accountId,
         appEntry.previousApp,
         appEntry.previousPolicies,
+        { restoreApp: appEntry.appMutated !== false },
       );
       steps.push({
         name: 'rollback-access-app-update',
@@ -534,6 +536,11 @@ export async function configureTunnelIngress(
   return { updated: true, retiredHostnameConfirmed };
 }
 
+export interface PersistVaultTokenResult {
+  readonly ref?: string | undefined;
+  readonly wroteToVault: boolean;
+}
+
 export async function persistTunnelTokenToVault(input: {
   readonly token: string;
   readonly created: boolean;
@@ -542,12 +549,13 @@ export async function persistTunnelTokenToVault(input: {
   readonly secretStore?: CloudflareSecretStorePort | undefined;
   readonly steps: CloudflareProvisionStep[];
   readonly rollback?: ProvisionRollbackTracker | undefined;
-}): Promise<string | undefined> {
+}): Promise<PersistVaultTokenResult> {
   const validatedTokenRef = cleanString(input.tokenRef);
   if (validatedTokenRef) {
     assertAllowedCloudflareSecretRef(validatedTokenRef, 'tunnelTokenRef');
   }
   let tokenRef: string | undefined = validatedTokenRef || undefined;
+  let wroteToVault = false;
 
   if (
     input.persist
@@ -561,6 +569,7 @@ export async function persistTunnelTokenToVault(input: {
       input.rollback.vaultSecretBackups.push({ key: CLOUDFLARE_TUNNEL_TOKEN_KEY, previousValue });
     }
     tokenRef = formatVaultSecretRef(CLOUDFLARE_TUNNEL_TOKEN_KEY);
+    wroteToVault = true;
     input.steps.push({
       name: 'zero-trust-tunnel-token',
       status: 'ok',
@@ -579,7 +588,7 @@ export async function persistTunnelTokenToVault(input: {
       message: 'Vault storage skipped (persistConfig is false or no secretStore provided).',
     });
   }
-  return tokenRef;
+  return { ref: tokenRef, wroteToVault };
 }
 
 export interface EnsureTunnelOutcome {
@@ -710,15 +719,17 @@ export async function ensureTunnel(
   }
   const tokenRef = input.skipVaultTokenWrite
     ? validatedTokenRef || undefined
-    : await persistTunnelTokenToVault({
-        token,
-        created,
-        tokenRef: validatedTokenRef || undefined,
-        persist: input.persist,
-        secretStore: input.secretStore,
-        steps: input.steps,
-        rollback: input.rollback,
-      });
+    : (
+        await persistTunnelTokenToVault({
+          token,
+          created,
+          tokenRef: validatedTokenRef || undefined,
+          persist: input.persist,
+          secretStore: input.secretStore,
+          steps: input.steps,
+          rollback: input.rollback,
+        })
+      ).ref;
 
   return {
     id: tunnel.id,
@@ -851,12 +862,13 @@ export async function persistAccessServiceTokenToVault(input: {
   readonly secretStore?: CloudflareSecretStorePort | undefined;
   readonly steps: CloudflareProvisionStep[];
   readonly rollback?: ProvisionRollbackTracker | undefined;
-}): Promise<string | undefined> {
+}): Promise<PersistVaultTokenResult> {
   const validatedRef = cleanString(input.serviceTokenRef);
   if (validatedRef) {
     assertAllowedCloudflareSecretRef(validatedRef, 'accessServiceTokenRef');
   }
   let serviceTokenRef: string | undefined = validatedRef || undefined;
+  let wroteToVault = false;
   if (input.persist && input.secretStore) {
     const prevRaw = await input.secretStore.get(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY);
     const previousValue = typeof prevRaw === 'string' ? prevRaw : undefined;
@@ -865,6 +877,7 @@ export async function persistAccessServiceTokenToVault(input: {
       input.rollback.vaultSecretBackups.push({ key: CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY, previousValue });
     }
     serviceTokenRef = formatVaultSecretRef(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY);
+    wroteToVault = true;
     input.steps.push({
       name: 'zero-trust-access-service-token-secret',
       status: 'ok',
@@ -877,7 +890,7 @@ export async function persistAccessServiceTokenToVault(input: {
       message: 'Access service token credentials were not persisted to vault.',
     });
   }
-  return serviceTokenRef;
+  return { ref: serviceTokenRef, wroteToVault };
 }
 
 export interface EnsureAccessOutcome {
@@ -1176,14 +1189,16 @@ export async function ensureAccess(
 
   let serviceTokenRef: string | undefined = validatedServiceTokenRef || undefined;
   if (credentials && !input.skipVaultTokenWrite) {
-    serviceTokenRef = await persistAccessServiceTokenToVault({
-      credentials,
-      serviceTokenRef,
-      persist: input.persist,
-      secretStore: input.secretStore,
-      steps: input.steps,
-      rollback: input.rollback,
-    });
+    serviceTokenRef = (
+      await persistAccessServiceTokenToVault({
+        credentials,
+        serviceTokenRef,
+        persist: input.persist,
+        secretStore: input.secretStore,
+        steps: input.steps,
+        rollback: input.rollback,
+      })
+    ).ref;
   }
 
   // 3. Build desired policies (service token non_identity + prevalidated operator/custom policies)
@@ -1237,6 +1252,7 @@ export async function ensureAccess(
       appId: ensured.app.id,
       previousApp: ensured.previousApp,
       previousPolicies: ensured.previousPolicies,
+      appMutated: Boolean(ensured.appMutated),
     });
   }
 

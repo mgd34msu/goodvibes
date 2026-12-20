@@ -520,4 +520,92 @@ describe('mod-skills wave-4b upgrades', () => {
       rmSync(base, { recursive: true, force: true });
     }
   });
+
+  test('discoverInRoot never poisons seenIds on skipped lower-tier/db entries and discoverInRoots honors tier precedence regardless of caller order', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'gv-skill-seenids-'));
+    const wsSkills = join(base, 'ws-skills');
+    const userSkills = join(base, 'user-skills');
+    const db = new Database(':memory:');
+    try {
+      mkdirSync(join(wsSkills, 'deploy'), { recursive: true });
+      mkdirSync(join(userSkills, 'deploy'), { recursive: true });
+
+      writeFileSync(
+        join(wsSkills, 'deploy', 'SKILL.md'),
+        '---\nname: deploy\ndescription: Workspace v1\n---\nWorkspace body v1',
+      );
+      writeFileSync(
+        join(userSkills, 'deploy', 'SKILL.md'),
+        '---\nname: deploy\ndescription: User shadow\n---\nUser shadow body',
+      );
+
+      // 1. Fresh discovery with caller-ordered lower-tier root BEFORE higher-tier root still picks workspace
+      const reg = new SkillRegistry(db);
+      reg.discoverInRoots([
+        { dir: userSkills, tier: 'user' },
+        { dir: wsSkills, tier: 'workspace' },
+      ]);
+      expect(reg.list().find((s) => s.id === 'deploy')?.sourceTier).toBe('workspace');
+      expect(reg.list().find((s) => s.id === 'deploy')?.description).toBe('Workspace v1');
+
+      // Approve v1, then edit the workspace skill on disk to v2
+      reg.setGovernance('deploy', { reviewState: 'approved', enabled: true });
+      writeFileSync(
+        join(wsSkills, 'deploy', 'SKILL.md'),
+        '---\nname: deploy\ndescription: Workspace v2\n---\nWorkspace body v2',
+      );
+
+      // 2. Direct discoverInRoot with shared seenIds (user first, then workspace) MUST NOT let skipped user entry block workspace refresh
+      const sharedSeen = new Set<string>();
+      const skippedUser = reg.discoverInRoot(userSkills, 'user', sharedSeen);
+      expect(skippedUser).toHaveLength(0);
+      expect(sharedSeen.has('deploy')).toBe(false);
+
+      const refreshedWs = reg.discoverInRoot(wsSkills, 'workspace', sharedSeen);
+      expect(refreshedWs.map((s) => s.id)).toEqual(['deploy']);
+      expect(sharedSeen.has('deploy')).toBe(true);
+      expect(reg.list().find((s) => s.id === 'deploy')?.description).toBe('Workspace v2');
+      expect(reg.list().find((s) => s.id === 'deploy')?.sourceTier).toBe('workspace');
+      expect(reg.list().find((s) => s.id === 'deploy')?.reviewState).toBe('draft');
+
+      // 3. skills.discoverRoots RPC with lower-tier before higher-tier also refreshes workspace skill
+      reg.setGovernance('deploy', { reviewState: 'approved', enabled: true });
+      writeFileSync(
+        join(wsSkills, 'deploy', 'SKILL.md'),
+        '---\nname: deploy\ndescription: Workspace v3\n---\nWorkspace body v3',
+      );
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createSkillsModule(reg);
+      await mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+      await rpcs.get('skills.discoverRoots')!({
+        roots: [
+          { dir: userSkills, tier: 'user' },
+          { dir: wsSkills, tier: 'workspace' },
+        ],
+      });
+      expect(reg.list().find((s) => s.id === 'deploy')?.description).toBe('Workspace v3');
+      expect(reg.list().find((s) => s.id === 'deploy')?.sourceTier).toBe('workspace');
+      expect(reg.list().find((s) => s.id === 'deploy')?.reviewState).toBe('draft');
+
+      // 4. Existing DB-backed skill skipped in discoverInRoot also does not poison seenIds
+      reg.upsertSkill({ name: 'owner-db-skill', description: 'DB owned', body: 'DB body' });
+      mkdirSync(join(wsSkills, 'owner-db-skill'), { recursive: true });
+      writeFileSync(
+        join(wsSkills, 'owner-db-skill', 'SKILL.md'),
+        '---\nname: owner-db-skill\ndescription: Disk attempt\n---\nDisk body',
+      );
+      const dbSeen = new Set<string>();
+      reg.discoverInRoot(wsSkills, 'workspace', dbSeen);
+      expect(dbSeen.has('owner-db-skill')).toBe(false);
+      expect(reg.list().find((s) => s.id === 'owner-db-skill')?.sourceTier).toBe('db');
+
+      await mod.dispose?.();
+    } finally {
+      db.close();
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });

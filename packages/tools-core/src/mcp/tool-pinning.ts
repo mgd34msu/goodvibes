@@ -202,6 +202,13 @@ export function toPinnableMcpTool(tool: PinnableMcpTool): PinnableMcpTool {
   };
 }
 
+export interface McpServerPinSnapshot {
+  readonly serverKey: string;
+  readonly existed: boolean;
+  readonly updatedAt?: string | undefined;
+  readonly tools?: Readonly<Record<string, string>> | undefined;
+}
+
 export class McpToolPinStore {
   constructor(readonly filePath: string) {}
 
@@ -322,6 +329,57 @@ export class McpToolPinStore {
       data.servers.set(key, { updatedAt: new Date().toISOString(), tools: hashes });
       this.save(data);
       return { status: 'verified', serverKey: key, drifted: [], pinnedCount: hashes.size };
+    });
+  }
+
+  /**
+   * Capture a point-in-time snapshot of a single server's pin entry under the exclusive lock
+   * so callers (e.g. `mcp.repin` rollback) can restore it atomically without clobbering sibling servers.
+   */
+  snapshotServerPin(serverName: string, endpoint: string): McpServerPinSnapshot {
+    const key = pinServerKey(serverName, endpoint);
+    return withExclusivePinLockSync(`${this.filePath}.lock`, () => {
+      const data = this.load();
+      const rawKey = `${serverName}::${endpoint}`;
+      const existing = data.servers.get(key) ?? (rawKey !== key ? data.servers.get(rawKey) : undefined);
+      if (!existing) {
+        return { serverKey: key, existed: false };
+      }
+      const toolsObj = Object.create(null) as Record<string, string>;
+      for (const [toolName, hash] of existing.tools) {
+        defineOwnDataProperty(toolsObj, toolName, hash);
+      }
+      return {
+        serverKey: key,
+        existed: true,
+        updatedAt: existing.updatedAt,
+        tools: toolsObj,
+      };
+    });
+  }
+
+  /**
+   * Atomically restore (or remove) a single server's pin entry under the exclusive lock
+   * using `writeFileAtomic`, preserving concurrent writes for all other servers.
+   */
+  restoreServerPin(snapshot: McpServerPinSnapshot): void {
+    withExclusivePinLockSync(`${this.filePath}.lock`, () => {
+      const data = this.load();
+      if (!snapshot.existed) {
+        if (!data.servers.delete(snapshot.serverKey)) return;
+      } else {
+        const restoredTools = new Map<string, string>();
+        if (snapshot.tools) {
+          for (const [toolName, hash] of Object.entries(snapshot.tools)) {
+            if (typeof hash === 'string') restoredTools.set(toolName, hash);
+          }
+        }
+        data.servers.set(snapshot.serverKey, {
+          updatedAt: snapshot.updatedAt ?? new Date().toISOString(),
+          tools: restoredTools,
+        });
+      }
+      this.save(data);
     });
   }
 }

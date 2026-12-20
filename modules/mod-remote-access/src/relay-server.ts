@@ -105,6 +105,8 @@ const DEFAULT_MAX_PENDING_DAEMON_CONTROL_FRAMES = 256;
 const DEFAULT_SOCKET_BACKPRESSURE_EXTRA_BYTES = 64 * 1024;
 const DEFAULT_MAX_BUFFERED_BYTES_PER_IP = 16 * 1024 * 1024;
 const DEFAULT_MAX_PIPE_FORWARD_BYTES_PER_WINDOW = 16 * 1024 * 1024;
+const DEFAULT_MAX_PIPE_FORWARD_FRAMES_PER_WINDOW = 4_096;
+const MIN_PIPE_FORWARD_FRAME_CHARGE_BYTES = 256;
 const DEFAULT_PIPE_FORWARD_WINDOW_MS = 1_000;
 const DEFAULT_DAEMON_OUTBOUND_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
 
@@ -147,6 +149,7 @@ export interface RelayServerOptions {
   readonly backpressureLimit?: number | undefined;
   readonly maxBufferedBytesPerIp?: number | undefined;
   readonly maxPipeForwardBytesPerSec?: number | undefined;
+  readonly maxPipeForwardFramesPerSec?: number | undefined;
   readonly nowFn?: (() => number) | undefined;
   /** Optional observer invoked on every forwarded opaque binary frame (useful for zero-knowledge audits). */
   readonly onForwardBinary?: ((meta: { readonly direction: 'c2d' | 'd2c'; readonly pipeId: string; readonly bytes: Uint8Array }) => void) | undefined;
@@ -180,6 +183,10 @@ interface ActivePipeSlot {
   lastBinaryActivityAt: number;
   c2dWindowResetAt: number;
   c2dBytesInWindow: number;
+  c2dFramesInWindow: number;
+  d2cWindowResetAt: number;
+  d2cBytesInWindow: number;
+  d2cFramesInWindow: number;
   recentC2dBytes: number;
 }
 
@@ -230,6 +237,7 @@ export class RelayServer {
   private readonly socketBackpressureLimit: number;
   private readonly maxBufferedBytesPerIp: number;
   private readonly maxPipeForwardBytesPerSec: number;
+  private readonly maxPipeForwardFramesPerSec: number;
   private readonly onForwardBinary?: RelayServerOptions['onForwardBinary'];
 
   constructor(options?: RelayServerOptions) {
@@ -276,8 +284,13 @@ export class RelayServer {
       options?.maxBufferedBytesPerIp ?? DEFAULT_MAX_BUFFERED_BYTES_PER_IP,
     );
     this.maxPipeForwardBytesPerSec = Math.max(
-      this.maxMessageBytes,
+      MIN_PIPE_FORWARD_FRAME_CHARGE_BYTES,
+      this.maxMessageBytes + 16,
       options?.maxPipeForwardBytesPerSec ?? DEFAULT_MAX_PIPE_FORWARD_BYTES_PER_WINDOW,
+    );
+    this.maxPipeForwardFramesPerSec = Math.max(
+      1,
+      options?.maxPipeForwardFramesPerSec ?? DEFAULT_MAX_PIPE_FORWARD_FRAMES_PER_WINDOW,
     );
     this.limiter = new AddressRateLimiter(handshakeRate, 60_000, this.nowFn);
     this.attachLimiter = new AddressRateLimiter(
@@ -626,6 +639,22 @@ export class RelayServer {
           return;
         }
         if (pipe && pipe.rid === daemon.rid) {
+          const now = this.nowFn();
+          if (pipe.d2cWindowResetAt <= now) {
+            pipe.d2cWindowResetAt = now + DEFAULT_PIPE_FORWARD_WINDOW_MS;
+            pipe.d2cBytesInWindow = 0;
+            pipe.d2cFramesInWindow = 0;
+          }
+          const d2cFrameWireBytes = decoded.payload.byteLength + 16;
+          const d2cThroughputCharge = Math.max(MIN_PIPE_FORWARD_FRAME_CHARGE_BYTES, d2cFrameWireBytes);
+          if (
+            pipe.d2cBytesInWindow + d2cThroughputCharge > this.maxPipeForwardBytesPerSec
+            || pipe.d2cFramesInWindow + 1 > this.maxPipeForwardFramesPerSec
+          ) {
+            this.sendError(pipe.clientSocket, 'rate-limited', 'Pipe binary throughput limit exceeded');
+            this.evictSocket(pipe.clientSocket, 1008, 'pipe-rate-limited');
+            return;
+          }
           const clientBuffered = pipe.clientSocket.getBufferedAmount?.() ?? 0;
           if (
             clientBuffered + decoded.payload.byteLength > this.socketBackpressureLimit
@@ -636,7 +665,9 @@ export class RelayServer {
           }
           pipe.hasBinaryActivity = true;
           pipe.hasDaemonBinaryActivity = true;
-          pipe.lastBinaryActivityAt = this.nowFn();
+          pipe.lastBinaryActivityAt = now;
+          pipe.d2cBytesInWindow += d2cThroughputCharge;
+          pipe.d2cFramesInWindow += 1;
           try {
             this.onForwardBinary?.({ direction: 'd2c', pipeId: decoded.pipeId, bytes: decoded.payload });
           } catch {
@@ -677,8 +708,14 @@ export class RelayServer {
         if (clientPipe.c2dWindowResetAt <= now) {
           clientPipe.c2dWindowResetAt = now + DEFAULT_PIPE_FORWARD_WINDOW_MS;
           clientPipe.c2dBytesInWindow = 0;
+          clientPipe.c2dFramesInWindow = 0;
         }
-        if (clientPipe.c2dBytesInWindow + bytes.byteLength > this.maxPipeForwardBytesPerSec) {
+        const frameWireBytes = bytes.byteLength + 16;
+        const c2dThroughputCharge = Math.max(MIN_PIPE_FORWARD_FRAME_CHARGE_BYTES, frameWireBytes);
+        if (
+          clientPipe.c2dBytesInWindow + c2dThroughputCharge > this.maxPipeForwardBytesPerSec
+          || clientPipe.c2dFramesInWindow + 1 > this.maxPipeForwardFramesPerSec
+        ) {
           this.sendError(socket, 'rate-limited', 'Pipe binary throughput limit exceeded');
           this.evictSocket(socket, 1008, 'pipe-rate-limited');
           return;
@@ -692,7 +729,6 @@ export class RelayServer {
               if (p) p.recentC2dBytes = 0;
             }
           }
-          const frameWireBytes = bytes.byteLength + 16;
           const softBinaryLimit = Math.max(
             64 * 1024,
             this.socketBackpressureLimit - DEFAULT_DAEMON_CONTROL_HEADROOM_BYTES,
@@ -736,7 +772,8 @@ export class RelayServer {
             clientPipe.c2dBytesBeforeDaemonReply += preHandshakeCharge;
           }
           clientPipe.lastBinaryActivityAt = now;
-          clientPipe.c2dBytesInWindow += bytes.byteLength;
+          clientPipe.c2dBytesInWindow += c2dThroughputCharge;
+          clientPipe.c2dFramesInWindow += 1;
           clientPipe.recentC2dBytes += frameWireBytes;
           try {
             this.onForwardBinary?.({ direction: 'c2d', pipeId: clientPipe.pipeId, bytes });
@@ -983,6 +1020,10 @@ export class RelayServer {
         lastBinaryActivityAt: now,
         c2dWindowResetAt: now + DEFAULT_PIPE_FORWARD_WINDOW_MS,
         c2dBytesInWindow: 0,
+        c2dFramesInWindow: 0,
+        d2cWindowResetAt: now + DEFAULT_PIPE_FORWARD_WINDOW_MS,
+        d2cBytesInWindow: 0,
+        d2cFramesInWindow: 0,
         recentC2dBytes: 0,
       };
       this.pipes.set(pipeId, slot);

@@ -123,6 +123,9 @@ const STATIC_HARDENED_GIT_FLAGS: readonly string[] = [
   '-c', 'http.extraHeader=',
   '-c', 'http.followRedirects=false',
   '-c', 'http.curloptResolve=',
+  '-c', 'http.delegation=none',
+  '-c', 'http.emptyAuth=false',
+  '-c', 'http.proactiveAuth=none',
 ];
 
 const DANGEROUS_GIT_ENV_KEYS: ReadonlySet<string> = new Set([
@@ -727,15 +730,17 @@ function isValidGitDirectory(dirPath: string): boolean {
   return inspectGitDirectoryStructure(dirPath).isValid;
 }
 
-interface DiscoveredRepoLayout {
+export interface DiscoveredRepoLayout {
   readonly configFiles: readonly string[];
   readonly submoduleConfigFiles: readonly string[];
   readonly gitDir?: string | undefined;
   readonly commonDir?: string | undefined;
   readonly worktreeRoot?: string | undefined;
+  /** True when the repository was discovered via a `.git` file (e.g. linked worktree or Git submodule). */
+  readonly discoveredViaGitFile?: boolean | undefined;
 }
 
-function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
+export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
   let startDir = resolve(repoRoot);
   try {
     startDir = realpathSync(startDir);
@@ -770,10 +775,12 @@ function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
       if (st.isDirectory()) {
         collectGitDirConfigFiles(dotGit, collected, submoduleCollected, scanBudget);
         if (isValidGitDirectory(dotGit)) {
+          const commonDir = resolveGitCommonDir(dotGit) ?? undefined;
           return {
             configFiles: [...collected],
             submoduleConfigFiles: [...submoduleCollected],
             gitDir: dotGit,
+            ...(commonDir !== undefined ? { commonDir } : {}),
             worktreeRoot: cur,
           };
         }
@@ -799,6 +806,7 @@ function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
           gitDir,
           ...(commonDir !== undefined ? { commonDir } : {}),
           worktreeRoot: cur,
+          discoveredViaGitFile: true,
         };
       } else {
         throw new ForgeGitHardeningError(`Refusing unsupported .git file type at "${dotGit}"`);
@@ -821,10 +829,12 @@ function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
     cur = parent;
   }
 
+  const bareCommonDir = bareGitDir !== undefined ? (resolveGitCommonDir(bareGitDir) ?? undefined) : undefined;
   return {
     configFiles: [...collected],
     submoduleConfigFiles: [...submoduleCollected],
     ...(bareGitDir !== undefined ? { gitDir: bareGitDir } : {}),
+    ...(bareCommonDir !== undefined ? { commonDir: bareCommonDir } : {}),
   };
 }
 
@@ -1270,16 +1280,24 @@ const FORBIDDEN_HTTP_TLS_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'sslcapath',
   'sslcert',
   'sslkey',
+  'sslcerttype',
+  'sslkeytype',
+  'sslcertpasswordprotected',
   'pinnedpubkey',
   'sslbackend',
   'schannelcheckrevoke',
+  'schannelusesslcainfo',
   'curloptresolve',
   'sslversion',
   'sslcipherlist',
   'proxysslcainfo',
   'proxysslcert',
   'proxysslkey',
+  'proxysslcertpasswordprotected',
   'proxysslverify',
+  'delegation',
+  'emptyauth',
+  'proactiveauth',
 ]);
 
 function resolveIncludePath(currentConfigPath: string, rawPath: string): string | null {
@@ -1320,7 +1338,6 @@ interface ConfigNeutralizationFindings {
   readonly httpCookieFiles: Set<string>;
   readonly httpExtraHeaders: Set<string>;
   readonly httpFollowRedirects: Set<string>;
-  readonly httpCurloptResolves: Set<string>;
   readonly pagerCommands: Set<string>;
   diffExternal: boolean;
   gpgProgram: boolean;
@@ -1382,9 +1399,48 @@ function assertSafeSubmoduleCoreWorktree(
   }
 }
 
+function assertSafeExactCoreWorktree(
+  configPath: string,
+  rawValue: string,
+  expectedWorktreeRoot: string,
+): void {
+  const trimmed = rawValue.trim();
+  if (
+    !trimmed
+    || trimmed.includes('\0')
+    || isAbsolute(trimmed)
+    || trimmed.startsWith('~')
+    || (process.platform !== 'win32' && trimmed.includes('\\'))
+  ) {
+    throw new ForgeGitHardeningError(
+      `Refusing repo-local "core.worktree" override in "${configPath}"`,
+    );
+  }
+  let realConfigDir: string;
+  let realExpectedRoot: string;
+  try {
+    realConfigDir = realpathSync(dirname(configPath));
+    realExpectedRoot = realpathSync(expectedWorktreeRoot);
+  } catch {
+    throw new ForgeGitHardeningError(
+      `Refusing repo-local "core.worktree" override in "${configPath}"`,
+    );
+  }
+  const resolved = resolvePathPosixStrict(realConfigDir, trimmed, 'core.worktree', {
+    allowMissingLeaf: false,
+    rejectSymlinkLeaf: true,
+  });
+  if (resolved !== realExpectedRoot) {
+    throw new ForgeGitHardeningError(
+      `Refusing out-of-worktree "core.worktree" override in "${configPath}"`,
+    );
+  }
+}
+
 interface InspectConfigOptions {
   readonly isSubmoduleConfig?: boolean | undefined;
   readonly allowedWorktreeRoots?: readonly string[] | undefined;
+  readonly allowedExactWorktreeRoot?: string | undefined;
 }
 
 function inspectConfigFileRecursive(
@@ -1421,6 +1477,8 @@ function inspectConfigFileRecursive(
     } else if (entry.section === 'core' && entry.subsection === undefined && entry.key === 'worktree') {
       if (options?.isSubmoduleConfig === true && depth === 0) {
         assertSafeSubmoduleCoreWorktree(normalized, entry.value, options.allowedWorktreeRoots ?? []);
+      } else if (options?.allowedExactWorktreeRoot !== undefined && depth === 0) {
+        assertSafeExactCoreWorktree(normalized, entry.value, options.allowedExactWorktreeRoot);
       } else {
         throw new ForgeGitHardeningError(
           `Refusing repo-local "core.worktree" override in "${normalized}"`,
@@ -1473,10 +1531,23 @@ function inspectConfigFileRecursive(
         findings.branchMergeOptions.add(assertNeutralizableSubsection(entry.subsection, 'branch', normalized));
       }
     } else if (entry.section === 'submodule' && entry.subsection !== undefined) {
-      findings.submodules.add(assertNeutralizableSubsection(entry.subsection, 'submodule', normalized));
+      const sub = assertNeutralizableSubsection(entry.subsection, 'submodule', normalized);
+      if (entry.key === 'gitdir' && entry.value.trim().length > 0) {
+        throw new ForgeGitHardeningError(
+          `Refusing repo-local submodule gitdir override "submodule.${sub}.gitdir" in "${normalized}"`,
+        );
+      }
+      findings.submodules.add(sub);
     } else if (entry.section === 'extensions' && entry.subsection === undefined && entry.key === 'objectformat') {
       if (entry.value.trim().toLowerCase() === 'sha256') {
         findings.objectFormatSha256 = true;
+      }
+    } else if (entry.section === 'extensions' && entry.subsection === undefined && entry.key === 'submodulepathconfig') {
+      const trimmedVal = entry.value.trim();
+      if (trimmedVal.length > 0 && !/^(?:false|no|off|0)$/i.test(trimmedVal)) {
+        throw new ForgeGitHardeningError(
+          `Refusing repo-local submodule path config extension "extensions.submodulePathConfig" in "${normalized}"`,
+        );
       }
     } else if (entry.section === 'gpg') {
       if (entry.key === 'program') {
@@ -1573,8 +1644,6 @@ function inspectConfigFileRecursive(
           findings.httpExtraHeaders.add(assertNeutralizableSubsection(entry.subsection, 'http', normalized));
         } else if (entry.key === 'followredirects') {
           findings.httpFollowRedirects.add(assertNeutralizableSubsection(entry.subsection, 'http', normalized));
-        } else if (entry.key === 'curloptresolve') {
-          findings.httpCurloptResolves.add(assertNeutralizableSubsection(entry.subsection, 'http', normalized));
         }
       }
     } else if (entry.section === 'pager') {
@@ -1686,15 +1755,22 @@ export function buildHardenedGitArgs(
       httpCookieFiles: new Set<string>(),
       httpExtraHeaders: new Set<string>(),
       httpFollowRedirects: new Set<string>(),
-      httpCurloptResolves: new Set<string>(),
       pagerCommands: new Set<string>(),
       diffExternal: false,
       gpgProgram: false,
       objectFormatSha256: false,
     };
     const visited = new Set<string>();
+    const primaryGitFileConfig =
+      layout.discoveredViaGitFile === true && layout.gitDir !== undefined && layout.worktreeRoot !== undefined
+        ? resolve(join(layout.gitDir, 'config'))
+        : undefined;
     for (const cfg of layout.configFiles) {
-      inspectConfigFileRecursive(cfg, 0, visited, findings);
+      const cfgOpts: InspectConfigOptions | undefined =
+        primaryGitFileConfig !== undefined && resolve(cfg) === primaryGitFileConfig
+          ? { allowedExactWorktreeRoot: layout.worktreeRoot }
+          : undefined;
+      inspectConfigFileRecursive(cfg, 0, visited, findings, cfgOpts);
     }
     const allowedWorktreeRoots: string[] = [];
     if (layout.worktreeRoot !== undefined) {
@@ -1826,9 +1902,6 @@ export function buildHardenedGitArgs(
     }
     for (const name of [...findings.httpFollowRedirects].sort()) {
       hardenedFlags.push('-c', `http.${name}.followRedirects=false`);
-    }
-    for (const name of [...findings.httpCurloptResolves].sort()) {
-      hardenedFlags.push('-c', `http.${name}.curloptResolve=`);
     }
     for (const cmd of [...findings.pagerCommands].sort()) {
       hardenedFlags.push('-c', `pager.${cmd}=false`);

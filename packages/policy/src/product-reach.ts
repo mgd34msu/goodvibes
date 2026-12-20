@@ -67,12 +67,14 @@ import {
   checkContainerBindMounts,
   checkEnvAssignmentToken,
   checkEnvSplitString,
+  checkFileListOrConfigReaderArgs,
   checkGitExecArgs,
   checkLiteralResourceText,
   checkRawInputEnv,
   checkRecursiveImplicitCwd,
   checkRemoteShellArgs,
   checkRsyncArgs,
+  checkSocatArgs,
   checkSystemdPropertyArg,
   checkSystemdWorkingDirArg,
   checkTarArgs,
@@ -1187,6 +1189,12 @@ function checkWalkedProgram(
     if (TAR_COMMANDS.has(name)) {
       const tarHit = checkTarArgs(prog.args, localHostNames, argBuiltFlags);
       if (tarHit) return tarHit;
+    }
+    const fileListHit = checkFileListOrConfigReaderArgs(name, prog.args, argBuiltFlags);
+    if (fileListHit) return fileListHit;
+    if (name === 'socat') {
+      const socatHit = checkSocatArgs(prog.words, cmdBase, homeDir, gvHomes, assignedValues);
+      if (socatHit) return socatHit;
     }
     if (name === 'bunx') {
       const bunxHit = checkBunXArgs('bunx', prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags);

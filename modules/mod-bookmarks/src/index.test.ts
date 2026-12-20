@@ -362,4 +362,69 @@ describe('mod-bookmarks', () => {
       expect(clean).toContain('REDACTED_NESTED_URL');
     }
   });
+
+  test('strips password-only Basic Auth (:password@host) and WHATWG single-slash / mixed-slash special-scheme credentials across url, title, notes, and tags', () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new BookmarkStore(db);
+      const pw = 'SuperSecretPat99';
+      const userPass = ['alice', ':', pw, '@'].join('');
+      const passOnly = [':', pw, '@'].join('');
+
+      const vectors: ReadonlyArray<string> = [
+        `${passOnly}dev.azure.com/org/proj`,
+        `${passOnly}redis.internal:6379`,
+        `http:/${userPass}example.test/p?token=tok_secret`,
+        `https:/${userPass}example.test/p?token=tok_secret`,
+        `https:\\/${userPass}example.test/p`,
+        `https:/\\${userPass}example.test/p`,
+        `https:\\${userPass}example.test/p`,
+        `https:\\\\${passOnly}example.test/p`,
+        `https:${userPass}example.test/p`,
+        `http:${passOnly}example.test/p`,
+        `ftp:/${userPass}ftp.example.test/file`,
+        `ftp:\\/${passOnly}ftp.example.test/file`,
+        `ws:/${userPass}ws.example.test/sock`,
+        `wss:/\\${passOnly}ws.example.test/sock`,
+      ];
+
+      for (const vec of vectors) {
+        // 1. Nested query param value
+        const viaQuery = sanitizeBookmarkUrl(`https://outer.example.test/go?next=${encodeURIComponent(vec)}`);
+        expect(viaQuery).not.toContain(pw);
+        expect(viaQuery).not.toContain('tok_secret');
+
+        // 2. Nested path segment
+        const viaPath = sanitizeBookmarkUrl(`https://outer.example.test/go/${encodeURIComponent(vec)}/done`);
+        expect(viaPath).not.toContain(pw);
+        expect(viaPath).not.toContain('tok_secret');
+
+        // 3. Bookmark title, notes, and tags
+        const saved = store.save({
+          url: 'https://outer.example.test/ref',
+          title: `Ref ${vec}`,
+          notes: `Direct link (${vec}) and inline`,
+          tags: [vec],
+        });
+        expect(saved.title).not.toContain(pw);
+        expect(saved.notes ?? '').not.toContain(pw);
+        expect(saved.tags.join(' ')).not.toContain(pw);
+      }
+
+      // Raw unencoded path segment with single-slash / password-only URL
+      expect(sanitizeBookmarkUrl(`https://outer.example.test/go/https:/${userPass}evil.test/p`)).not.toContain(pw);
+      expect(sanitizeBookmarkUrl(`https://outer.example.test/go/${passOnly}dev.azure.com/org`)).not.toContain(pw);
+
+      // Plain email addresses and non-URL colon text are preserved intact
+      const clean = store.save({
+        url: 'https://outer.example.test/contact',
+        title: 'Contact alice@example.com — https: enabled',
+        notes: 'Reach support@example.com for help',
+      });
+      expect(clean.title).toBe('Contact alice@example.com — https: enabled');
+      expect(clean.notes).toBe('Reach support@example.com for help');
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -1558,7 +1558,6 @@ export class SkillRegistry {
       const id = sanitizeSkillId(fm.name ?? fallbackName, fallbackName);
       // Higher-precedence roots win within a multi-root discovery pass while allowing subsequent refreshes and re-discovery after delete
       if (seenIds?.has(id)) continue;
-      seenIds?.add(id);
 
       const existing = this.skills.get(id);
       // Never allow disk discovery to clobber, demote, or re-tier an existing owner DB-backed skill
@@ -1577,6 +1576,9 @@ export class SkillRegistry {
       ) {
         continue;
       }
+      // Mark `id` as seen only after passing all skip guards so a skipped lower-precedence entry
+      // never blocks a subsequent higher-precedence root from refreshing the skill.
+      seenIds?.add(id);
       const prevBody = this.diskBodies.get(id) ?? existing?.inlineContent;
       const sourceChanged = Boolean(existing && (existing.sourceTier !== sourceTier || existing.path !== safePath));
       const bodyChanged = existing !== undefined && (prevBody === undefined || prevBody !== raw);
@@ -1690,9 +1692,12 @@ export class SkillRegistry {
       readonly dataDir?: string | undefined;
     }>,
   ): DiscoveredSkill[] {
+    const orderedRoots = [...roots].sort(
+      (a, b) => diskTierPrecedence(b.tier) - diskTierPrecedence(a.tier),
+    );
     const out: DiscoveredSkill[] = [];
     const seenIds = new Set<string>();
-    for (const r of roots) {
+    for (const r of orderedRoots) {
       out.push(
         ...this.discoverInRoot(
           r.dir,
@@ -2272,7 +2277,7 @@ export function createSkillsModule(
     manifest: {
       id: 'mod-skills',
       name: 'Skills Library',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Progressive-disclosure SKILL.md library with multi-root auto-discovery, trigger matching, cache-safe index deltas, secret-literal guard, readiness probes, governance, rollback ledger, and bundles',
       capabilities: [

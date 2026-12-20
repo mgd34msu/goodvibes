@@ -1,5 +1,20 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
@@ -74,31 +89,93 @@ export function expandAtFileMentions(
     seen.add(rawRel);
     try {
       // First enforce workspace containment (resolving symlinks and preventing .. traversal)
-      const safeAbs = assertWithinWorkspace(cwd, rawRel);
+      assertWithinWorkspace(cwd, rawRel);
       const rawCandidate = resolve(cwd, rawRel);
-      if (!existsSync(rawCandidate) && !existsSync(safeAbs)) continue;
-      // Check lstat on the raw un-dereferenced path so in-workspace symlinks are also rejected cleanly
-      const rawSt = lstatSync(rawCandidate);
-      if (rawSt.isSymbolicLink() || !rawSt.isFile()) {
-        warnings.push(`Skipped @${rawRel}: not a regular file`);
+      const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+      let fd: number;
+      try {
+        if (constants.O_NOFOLLOW === undefined) {
+          const preSt = lstatSync(rawCandidate);
+          if (preSt.isSymbolicLink() || !preSt.isFile()) {
+            warnings.push(`Skipped @${rawRel}: not a regular file`);
+            continue;
+          }
+        }
+        fd = openSync(rawCandidate, openFlags);
+      } catch (openErr) {
+        const code = (openErr as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') continue;
+        if (code === 'ELOOP' || code === 'EISDIR' || code === 'ENXIO') {
+          warnings.push(`Skipped @${rawRel}: not a regular file`);
+          continue;
+        }
+        throw openErr;
+      }
+      let rawBuf: Buffer;
+      try {
+        const st = fstatSync(fd);
+        if (!st.isFile()) {
+          warnings.push(`Skipped @${rawRel}: not a regular file`);
+          continue;
+        }
+        if (st.size > MAX_SINGLE_AT_FILE_BYTES) {
+          warnings.push(`Skipped @${rawRel}: exceeds ${Math.round(MAX_SINGLE_AT_FILE_BYTES / 1024)} KB single-file limit`);
+          continue;
+        }
+        const remainingBudget = maxTotalBytes - totalBytes;
+        if (st.size > remainingBudget) {
+          warnings.push(`Skipped @${rawRel}: exceeds ${Math.round(maxTotalBytes / 1024)} KB total @file budget`);
+          continue;
+        }
+        const hardLimit = Math.min(MAX_SINGLE_AT_FILE_BYTES, remainingBudget);
+        const chunks: Buffer[] = [];
+        const chunkBuf = Buffer.allocUnsafe(Math.min(65536, Math.max(1, hardLimit + 1)));
+        let readTotal = 0;
+        let overflowReason: 'single' | 'total' | null = null;
+        while (true) {
+          const n = readSync(fd, chunkBuf, 0, chunkBuf.length, null);
+          if (n <= 0) break;
+          readTotal += n;
+          if (readTotal > MAX_SINGLE_AT_FILE_BYTES) {
+            overflowReason = 'single';
+            break;
+          }
+          if (readTotal > remainingBudget) {
+            overflowReason = 'total';
+            break;
+          }
+          chunks.push(Buffer.from(chunkBuf.subarray(0, n)));
+        }
+        if (overflowReason === 'single') {
+          warnings.push(`Skipped @${rawRel}: exceeds ${Math.round(MAX_SINGLE_AT_FILE_BYTES / 1024)} KB single-file limit`);
+          continue;
+        }
+        if (overflowReason === 'total') {
+          warnings.push(`Skipped @${rawRel}: exceeds ${Math.round(maxTotalBytes / 1024)} KB total @file budget`);
+          continue;
+        }
+        rawBuf = Buffer.concat(chunks, readTotal);
+      } finally {
+        closeSync(fd);
+      }
+      if (rawBuf.includes(0)) {
+        warnings.push(`Skipped @${rawRel}: binary file`);
         continue;
       }
-      if (rawSt.size > MAX_SINGLE_AT_FILE_BYTES) {
-        warnings.push(`Skipped @${rawRel}: exceeds ${Math.round(MAX_SINGLE_AT_FILE_BYTES / 1024)} KB single-file limit`);
-        continue;
-      }
-      if (totalBytes + rawSt.size > maxTotalBytes) {
-        warnings.push(`Skipped @${rawRel}: exceeds ${Math.round(maxTotalBytes / 1024)} KB total @file budget`);
-        continue;
-      }
-      const rawContent = readFileSync(safeAbs, 'utf8');
+      const rawContent = rawBuf.toString('utf8');
       if (rawContent.includes('\u0000')) {
         warnings.push(`Skipped @${rawRel}: binary file`);
         continue;
       }
-      totalBytes += rawSt.size;
+      totalBytes += rawBuf.byteLength;
       attachedFiles.push(rawRel);
-      blocks.push(`<file path="${rawRel}">\n${redactLocalText(rawContent)}\n</file>`);
+      const safePathAttr = rawRel
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      const safeBody = redactLocalText(rawContent).replace(/<\/file>/gi, '<\\/file>');
+      blocks.push(`<file path="${safePathAttr}">\n${safeBody}\n</file>`);
     } catch {
       warnings.push(`Blocked @${rawRel}: outside workspace root`);
     }

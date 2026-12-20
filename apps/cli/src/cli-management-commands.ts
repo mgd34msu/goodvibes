@@ -88,16 +88,28 @@ export async function handleDoctorCommand(input: {
     });
     const mode: PermissionMode = parsed.mode ?? (parsed.autonomy ? autonomyLevelToPermissionMode(parsed.autonomy) : persisted.savedMode);
     const tokens = targetExpr.split(/\s+/);
-    const knownToolNames = new Set(['read', 'write', 'edit', 'multi_edit', 'exec', 'glob', 'grep', 'fetch', 'web_search', 'repo_map', 'todo', 'artifacts', 'bg_exec', 'delegate', 'delegate_wait']);
-    const isToolName = knownToolNames.has(tokens[0]!);
+    const BUILTIN_TOOL_RISK_CLASS: Readonly<Record<string, RiskClass>> = {
+      read: 'read',
+      write: 'write',
+      edit: 'write',
+      multi_edit: 'write',
+      undo_edit: 'write',
+      exec: 'exec',
+      glob: 'read',
+      grep: 'read',
+      fetch: 'network',
+      web_search: 'network',
+      repo_map: 'read',
+      todo: 'read',
+      artifacts: 'write',
+      bg_exec: 'exec',
+      delegate: 'exec',
+      delegate_wait: 'read',
+    };
+    const PATH_BASED_TOOLS = new Set(['read', 'write', 'edit', 'multi_edit', 'undo_edit', 'repo_map', 'artifacts']);
+    const isToolName = Object.hasOwn(BUILTIN_TOOL_RISK_CLASS, tokens[0]!);
     const toolName = isToolName ? tokens[0]! : 'exec';
-    const riskClass: RiskClass = toolName === 'read' || toolName === 'glob' || toolName === 'grep' || toolName === 'repo_map' || toolName === 'todo'
-      ? 'read'
-      : toolName === 'fetch' || toolName === 'web_search'
-        ? 'network'
-        : toolName === 'exec' || toolName === 'bg_exec'
-          ? 'exec'
-          : 'write';
+    const riskClass: RiskClass = isToolName ? BUILTIN_TOOL_RISK_CLASS[toolName]! : 'exec';
     const dec = await gate.evaluate({
       sessionId: 'doctor-explain',
       workspaceRoot: cwd,
@@ -106,7 +118,7 @@ export async function handleDoctorCommand(input: {
       summary: targetExpr,
       mode,
       ...(toolName === 'exec' || toolName === 'bg_exec' ? { command: isToolName ? tokens.slice(1).join(' ') : targetExpr } : {}),
-      ...(!isToolName ? {} : tokens[1] ? { targetPaths: [tokens[1]] } : {}),
+      ...(isToolName && PATH_BASED_TOOLS.has(toolName) && tokens[1] ? { targetPaths: [tokens[1]] } : {}),
     });
     const result = { target: targetExpr, toolName, riskClass, mode, decision: dec.action, decidedBy: dec.decidedBy, reason: dec.reason };
     out(parsed.output === 'json'
@@ -209,8 +221,7 @@ export async function handleDaemonManagementCommand(input: {
   readonly errOut: (s: string) => void;
 }): Promise<DaemonManagementResult> {
   const { parsed, cwd, wsUrl, client, snapshot, isTty, stdin, stdinText, out, errOut } = input;
-  const effectiveIsTty = isTty ?? Boolean(process.stdin.isTTY);
-  const options = { isTty: effectiveIsTty, stdin, stdinText };
+  const options = { isTty, stdin, stdinText };
 
   const run = async (): Promise<number | { readonly resumeTui: string } | null> => {
   if (parsed.command === 'status') {
@@ -258,10 +269,11 @@ export async function handleDaemonManagementCommand(input: {
     if (sub !== undefined && sub !== 'list') {
       return emitUsageError(`Unknown providers subcommand "${sub}". Usage: goodvibes providers [list|current|use <model>|discover <providerId>]`, parsed.output, out, errOut);
     }
-    const res = await client.call<{ providers: Array<{ id: string; displayName: string; configured: boolean; defaultModels: readonly string[] }> }>('providers.list', {});
+    const res = await client.call<{ providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; defaultModels?: readonly string[] }> }>('providers.list', {});
     if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
     for (const p of res.providers) {
-      out(`[${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(p.displayName).padEnd(26)} ${sanitizeDisplayText(p.defaultModels[0] ?? '')}\n`);
+      const label = p.displayName ?? p.name ?? p.id;
+      out(`[${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label).padEnd(26)} ${sanitizeDisplayText(p.defaultModels?.[0] ?? '')}\n`);
     }
     return 0;
   }
@@ -271,10 +283,10 @@ export async function handleDaemonManagementCommand(input: {
     if (sub !== undefined && sub !== 'status' && sub !== 'list') {
       return emitUsageError(`Unknown drivers subcommand "${sub}". Usage: goodvibes drivers [status|list]`, parsed.output, out, errOut);
     }
-    const res = await client.call<{ drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
+    const res = await client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
     if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
     for (const d of res.drivers) {
-      out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName)}${d.authenticated ? ' [auth]' : ''}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
+      out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName ?? d.id)}${d.authenticated ? ' [auth]' : ''}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
     }
     return 0;
   }
@@ -380,7 +392,7 @@ export async function handleDaemonManagementCommand(input: {
       } else if (positionalVal) {
         errOut('Warning: Passing secrets on command-line argv exposes them in process listings and shell history. Prefer `goodvibes secrets set <KEY> --stdin` or omit <VALUE> for a hidden TTY prompt.\n');
         val = positionalVal;
-      } else if (effectiveIsTty && parsed.output === 'text') {
+      } else if ((options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)) && parsed.output === 'text') {
         const entered = await readHiddenSecretFromTty(parsed.subArgs[1], out, options.stdin);
         if (entered === null) return 130;
         val = entered;
@@ -407,7 +419,7 @@ export async function handleDaemonManagementCommand(input: {
       }
       const confirmed = await confirmDestructiveCliAction({
         yes: Boolean(parsed.yes),
-        isTty: effectiveIsTty,
+        isTty: options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
         output: parsed.output,
         stdin: options.stdin,
         out,

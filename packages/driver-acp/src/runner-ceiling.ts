@@ -366,6 +366,29 @@ export function runnerCeilingRefusal(
   const extractedPaths: Array<{ readonly raw: string; readonly baseDir: string }> = [];
   const allBaseDirs: string[] = [task.workingDirectory];
   const rawLocationEntries: string[] = [];
+  const MAX_CEILING_BASE_DIRS = 32;
+  const MAX_CEILING_PATH_RESOLUTIONS = 256;
+  const ceilingPathCache = new Map<string, ReturnType<typeof parseCeilingPath>>();
+  let ceilingPathResolutionCount = 0;
+
+  const parseCeilingPathBounded = (
+    raw: string,
+    baseDir: string,
+  ): ReturnType<typeof parseCeilingPath> => {
+    const cacheKey = `${baseDir}\0${raw}`;
+    const cached = ceilingPathCache.get(cacheKey);
+    if (cached) return cached;
+    if (ceilingPathResolutionCount >= MAX_CEILING_PATH_RESOLUTIONS) {
+      return {
+        ok: false,
+        reason: 'base directory resolution budget exceeded in toolCall.rawInput',
+      };
+    }
+    ceilingPathResolutionCount += 1;
+    const res = parseCeilingPath(raw, baseDir);
+    ceilingPathCache.set(cacheKey, res);
+    return res;
+  };
 
   const collectBaseDirs = (
     obj: Record<string, unknown>,
@@ -373,7 +396,11 @@ export function runnerCeilingRefusal(
     depth = 0,
   ): { readonly ok: true; readonly bases: readonly string[] } | { readonly ok: false; readonly err: string } => {
     const found: string[] = [];
-    const inspectDirKeysOn = (targetObj: Record<string, unknown>, basesToResolve: readonly string[]): string | null => {
+    const inspectDirKeysOn = (
+      targetObj: Record<string, unknown>,
+      basesToResolve: readonly string[],
+      localFound: string[],
+    ): string | null => {
       for (const dirKey of ['working_dir', 'cwd', 'workingDirectory'] as const) {
         if (!Object.hasOwn(targetObj, dirKey) || targetObj[dirKey] === undefined) continue;
         const val = targetObj[dirKey];
@@ -381,12 +408,18 @@ export function runnerCeilingRefusal(
           return `ACP runner ceiling failed closed: non-string ${dirKey} in toolCall.rawInput`;
         }
         for (const parentBase of basesToResolve) {
-          const parsedBase = parseCeilingPath(val, parentBase);
+          const parsedBase = parseCeilingPathBounded(val, parentBase);
           if (!parsedBase.ok) {
             return `ACP runner ceiling failed closed: ${parsedBase.reason}`;
           }
+          if (!localFound.includes(parsedBase.resolved)) localFound.push(parsedBase.resolved);
           if (!found.includes(parsedBase.resolved)) found.push(parsedBase.resolved);
-          if (!allBaseDirs.includes(parsedBase.resolved)) allBaseDirs.push(parsedBase.resolved);
+          if (!allBaseDirs.includes(parsedBase.resolved)) {
+            if (allBaseDirs.length >= MAX_CEILING_BASE_DIRS) {
+              return 'ACP runner ceiling failed closed: too many distinct base directories in toolCall.rawInput';
+            }
+            allBaseDirs.push(parsedBase.resolved);
+          }
         }
       }
       return null;
@@ -406,9 +439,10 @@ export function runnerCeilingRefusal(
         return null;
       }
       if (!isPlainObject(node)) return null;
-      const err = inspectDirKeysOn(node, basesToResolve);
+      const localFound: string[] = [];
+      const err = inspectDirKeysOn(node, basesToResolve, localFound);
       if (err) return err;
-      const nextBases = found.length > 0 ? [...new Set([...basesToResolve, ...found])] : basesToResolve;
+      const nextBases = localFound.length > 0 ? [...new Set([...basesToResolve, ...localFound])] : basesToResolve;
       for (const val of Object.values(node)) {
         if (isPlainObject(val) || Array.isArray(val)) {
           const subErr = visitNestedDirs(val, nextBases, curDepth + 1);
@@ -417,9 +451,10 @@ export function runnerCeilingRefusal(
       }
       return null;
     };
-    const ownErr = inspectDirKeysOn(obj, parentBases);
+    const ownFound: string[] = [];
+    const ownErr = inspectDirKeysOn(obj, parentBases, ownFound);
     if (ownErr) return { ok: false, err: ownErr };
-    const ownPlusParent = found.length > 0 ? [...new Set([...parentBases, ...found])] : parentBases;
+    const ownPlusParent = ownFound.length > 0 ? [...new Set([...parentBases, ...ownFound])] : parentBases;
     // Also back-resolve sibling relative paths against ANY nested container's `working_dir`/`cwd`/`workingDirectory`
     for (const val of Object.values(obj)) {
       if (isPlainObject(val) || Array.isArray(val)) {

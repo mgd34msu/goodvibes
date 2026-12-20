@@ -10,6 +10,7 @@ import {
   type ShellWord,
 } from './tokenizer.ts';
 import {
+  applyShellCaseAttr,
   cloneChildProcessState,
   cloneWalkState,
   FIND_TWO_ARG_PREDICATES,
@@ -1866,9 +1867,10 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           targetState.opaqueVars.add(name);
         } else {
         const isArrayElement = rawName.includes('[');
+        const isCompoundArrayLiteral = rawRhs.trim().startsWith('(');
         const isAppend = a.value.slice(0, eq).endsWith('+');
         let trackedVal = val;
-        let builtRemainsOpaque = false;
+        let builtRemainsOpaque = isCompoundArrayLiteral;
         if (a.built) {
           if (a.substitutions.length > 0 || (a.currentShellSubstitutions?.length ?? 0) > 0) {
             builtRemainsOpaque = true;
@@ -1888,6 +1890,10 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           if (trackedVal.includes('$') || trackedVal.includes('`')) {
             builtRemainsOpaque = true;
           }
+        }
+        const caseAttr = !isCompoundArrayLiteral ? targetState.varCaseAttrs.get(name) : undefined;
+        if (caseAttr) {
+          trackedVal = applyShellCaseAttr(trackedVal, caseAttr)[0] ?? trackedVal;
         }
         if (isArrayElement || isAppend) {
           const prev = targetState.varValues.get(name) ?? '';

@@ -369,7 +369,7 @@ export function createPeerLinksModule(
     manifest: {
       id: 'mod-peer-links',
       name: 'Peer Daemon Links',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Authenticated peer daemon links with linkOrigin tracking, narrowed permission ceilings, and outbound RPC forwarding',
       capabilities: ['peers.createLink', 'peers.listLinks', 'peers.verifyToken', 'peers.rpc', 'peers.revokeLink'],
@@ -444,7 +444,7 @@ export function createPeerLinksModule(
         handler: async (p) => {
           const caller = getCallerPrincipal?.();
           if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
-            throw new Error('Forbidden: short-lived or continuation credentials cannot create peer links');
+            throw new Error('Forbidden: short-lived or continuation credentials cannot verify peer link tokens');
           }
           const liveHostCeiling = getHostCeiling();
           const effectiveHostCeiling = p.currentHostCeiling

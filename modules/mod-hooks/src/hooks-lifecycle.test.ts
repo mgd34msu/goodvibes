@@ -1803,4 +1803,259 @@ describe('mod-hooks', () => {
       db.close();
     }
   });
+
+  test('dispatchAsync re-checks live rule membership and disposal across await boundaries for command, http, prompt, and pattern rules', async () => {
+    const db = new Database(':memory:');
+    try {
+      // 1. Removing a subsequent command/prompt/pattern rule while rule 1 awaits prevents rule 2 from executing
+      const eng = new HookChainEngine(db);
+      const executed: string[] = [];
+      let releaseRule1!: () => void;
+      const rule1Gate = new Promise<void>((r) => { releaseRule1 = r; });
+      let rule1Entered!: () => void;
+      const rule1EnteredP = new Promise<void>((r) => { rule1Entered = r; });
+
+      const r1 = eng.register({
+        name: 'cmd-first',
+        stage: 'pre-tool',
+        toolPattern: 'deploy_*',
+        action: 'allow',
+        message: 'first',
+        priority: 10,
+        runner: 'command',
+        command: 'echo first',
+      });
+      const r2 = eng.register({
+        name: 'cmd-second-removed',
+        stage: 'pre-tool',
+        toolPattern: 'deploy_*',
+        action: 'deny',
+        message: 'should never run after removal',
+        priority: 20,
+        runner: 'command',
+        command: 'echo second',
+      });
+      const r3 = eng.register({
+        name: 'pattern-third-removed',
+        stage: 'pre-tool',
+        toolPattern: 'deploy_*',
+        action: 'deny',
+        message: 'pattern should never run after removal',
+        priority: 30,
+      });
+
+      const dispatchP = eng.dispatchAsync('pre-tool', 'deploy_app', {
+        commandRunner: async (cmd) => {
+          executed.push(cmd);
+          if (cmd === 'echo first') {
+            rule1Entered();
+            await rule1Gate;
+          }
+          return { exitCode: 0, stdout: '{"decision":"allow"}', stderr: '', timedOut: false };
+        },
+      });
+      await rule1EnteredP;
+      expect(eng.remove(r2.id)).toBe(true);
+      expect(eng.remove(r3.id)).toBe(true);
+      releaseRule1();
+      const res1 = await dispatchP;
+      expect(res1.allowed).toBe(true);
+      expect(executed).toEqual(['echo first']);
+      expect(eng.remove(r1.id)).toBe(true);
+
+      // 2. Removing the currently executing command hook while it awaits discards its side effects (updatedInput/additionalContext/deny)
+      let releaseInFlight!: () => void;
+      const inFlightGate = new Promise<void>((r) => { releaseInFlight = r; });
+      let inFlightEntered!: () => void;
+      const inFlightEnteredP = new Promise<void>((r) => { inFlightEntered = r; });
+      const selfRemoved = eng.register({
+        name: 'cmd-removed-in-flight',
+        stage: 'pre-tool',
+        toolPattern: 'edit',
+        action: 'deny',
+        message: 'removed while awaiting',
+        priority: 10,
+        runner: 'command',
+        command: 'echo self-removed',
+      });
+      const inFlightP = eng.dispatchAsync('pre-tool', 'edit', {
+        commandRunner: async () => {
+          inFlightEntered();
+          await inFlightGate;
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ decision: 'deny', reason: 'stale deny', additionalContext: 'stale ctx', updatedInput: { injected: true } }),
+            stderr: '',
+            timedOut: false,
+          };
+        },
+      });
+      await inFlightEnteredP;
+      expect(eng.remove(selfRemoved.id)).toBe(true);
+      releaseInFlight();
+      const res2 = await inFlightP;
+      expect(res2.allowed).toBe(true);
+      expect(res2.additionalContext).toBeUndefined();
+      expect(res2.updatedInput).toBeUndefined();
+
+      // 3. Disposing the engine while rule 1 awaits causes subsequent pattern/prompt rules to fail closed (never allow)
+      const engDispose = new HookChainEngine(db);
+      let releaseDisposeRule!: () => void;
+      const disposeGate = new Promise<void>((r) => { releaseDisposeRule = r; });
+      let disposeEntered!: () => void;
+      const disposeEnteredP = new Promise<void>((r) => { disposeEntered = r; });
+
+      engDispose.register({
+        name: 'http-first',
+        stage: 'pre-tool',
+        toolPattern: 'write',
+        action: 'allow',
+        message: 'first',
+        priority: 10,
+        runner: 'http',
+        url: 'https://hooks.example.com/check',
+      });
+      engDispose.register({
+        name: 'pattern-allow-after',
+        stage: 'pre-tool',
+        toolPattern: 'write',
+        action: 'allow',
+        message: 'should not allow after dispose',
+        priority: 20,
+      });
+
+      const disposeDispatchP = engDispose.dispatchAsync('pre-tool', 'write', {
+        fetchImpl: (async () => {
+          disposeEntered();
+          await disposeGate;
+          return Response.json({ decision: 'allow' });
+        }) as unknown as typeof fetch,
+      });
+      await disposeEnteredP;
+      engDispose.dispose();
+      releaseDisposeRule();
+      const res3 = await disposeDispatchP;
+      expect(res3.allowed).toBe(false);
+      expect(res3.decision).toBe('deny');
+      expect(res3.reason).toMatch(/disposed/i);
+
+      // Post-dispose pattern-only rule also fails closed on pre-tool
+      const postDisposePattern = await engDispose.dispatchAsync('pre-tool', 'write');
+      expect(postDisposePattern.allowed).toBe(false);
+      expect(postDisposePattern.decision).toBe('deny');
+      expect(postDisposePattern.reason).toMatch(/disposed/i);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('removing an HTTP hook mid-DNS skips invokeHttp, and removing HTTP or command hooks mid-flight on rejection skips instead of denying', async () => {
+    const db = new Database(':memory:');
+    try {
+      const eng = new HookChainEngine(db);
+
+      // 1. Removing HTTP hook mid-DNS prevents invokeHttp from being called at all
+      let releaseDns!: () => void;
+      const dnsGate = new Promise<void>((r) => { releaseDns = r; });
+      let dnsEntered!: () => void;
+      const dnsEnteredP = new Promise<void>((r) => { dnsEntered = r; });
+      let httpInvoked = 0;
+
+      const midDnsRule = eng.register({
+        name: 'http-removed-mid-dns',
+        stage: 'pre-tool',
+        toolPattern: 'deploy',
+        action: 'deny',
+        message: 'blocked',
+        priority: 10,
+        runner: 'http',
+        url: 'https://hooks.example.com/mid-dns',
+      });
+
+      const midDnsP = eng.dispatchAsync('pre-tool', 'deploy', {
+        dnsLookupFn: async () => {
+          dnsEntered();
+          await dnsGate;
+          return [{ address: '93.184.216.34' }];
+        },
+        fetchImpl: (async () => {
+          httpInvoked += 1;
+          return Response.json({ decision: 'deny', reason: 'should never run' });
+        }) as unknown as typeof fetch,
+      });
+
+      await dnsEnteredP;
+      expect(eng.remove(midDnsRule.id)).toBe(true);
+      releaseDns();
+      const midDnsRes = await midDnsP;
+      expect(httpInvoked).toBe(0);
+      expect(midDnsRes.allowed).toBe(true);
+      expect(midDnsRes.decision).toBe('allow');
+      expect(eng.listTraces().find((t) => t.ruleId === midDnsRule.id)?.decision).toBe('skip');
+
+      // 2. Removing HTTP hook mid-flight when fetchImpl rejects skips instead of denying
+      let rejectHttp!: (err: Error) => void;
+      let httpEntered!: () => void;
+      const httpEnteredP = new Promise<void>((r) => { httpEntered = r; });
+
+      const httpRejectRule = eng.register({
+        name: 'http-removed-on-reject',
+        stage: 'pre-tool',
+        toolPattern: 'deploy',
+        action: 'deny',
+        message: 'blocked',
+        priority: 10,
+        runner: 'http',
+        url: 'https://hooks.example.com/reject',
+      });
+
+      const httpRejectP = eng.dispatchAsync('pre-tool', 'deploy', {
+        fetchImpl: (async () => {
+          httpEntered();
+          return await new Promise<Response>((_res, rej) => { rejectHttp = rej; });
+        }) as unknown as typeof fetch,
+      });
+
+      await httpEnteredP;
+      expect(eng.remove(httpRejectRule.id)).toBe(true);
+      rejectHttp(new Error('ECONNRESET'));
+      const httpRejectRes = await httpRejectP;
+      expect(httpRejectRes.allowed).toBe(true);
+      expect(httpRejectRes.decision).toBe('allow');
+      expect(eng.listTraces().find((t) => t.ruleId === httpRejectRule.id)?.decision).toBe('skip');
+
+      // 3. Removing command hook mid-flight when commandRunner rejects skips instead of denying
+      let rejectCmd!: (err: Error) => void;
+      let cmdEntered!: () => void;
+      const cmdEnteredP = new Promise<void>((r) => { cmdEntered = r; });
+
+      const cmdRejectRule = eng.register({
+        name: 'cmd-removed-on-reject',
+        stage: 'pre-tool',
+        toolPattern: 'deploy',
+        action: 'deny',
+        message: 'blocked',
+        priority: 10,
+        runner: 'command',
+        command: 'echo check',
+      });
+
+      const cmdRejectP = eng.dispatchAsync('pre-tool', 'deploy', {
+        commandRunner: async () => {
+          cmdEntered();
+          return await new Promise((_res, rej) => { rejectCmd = rej; });
+        },
+      });
+
+      await cmdEnteredP;
+      expect(eng.remove(cmdRejectRule.id)).toBe(true);
+      rejectCmd(new Error('spawn EACCES'));
+      const cmdRejectRes = await cmdRejectP;
+      expect(cmdRejectRes.allowed).toBe(true);
+      expect(cmdRejectRes.decision).toBe('allow');
+      expect(eng.listTraces().find((t) => t.ruleId === cmdRejectRule.id)?.decision).toBe('skip');
+    } finally {
+      db.close();
+    }
+  });
 });

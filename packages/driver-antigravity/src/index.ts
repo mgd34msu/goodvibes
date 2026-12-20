@@ -126,10 +126,15 @@ export function sanitizeAntigravityHostEnvironment(
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
     PYTHONUNBUFFERED: '1',
   };
-  if (
-    process.platform === 'linux'
-    && !hasEnvKeyCaseInsensitive(sanitized, ['SSL_CERT_FILE', 'SSL_CERT_DIR', 'NIX_SSL_CERT_FILE'])
-  ) {
+  const hasCustomCaEnv = hasEnvKeyCaseInsensitive(sanitized, ['SSL_CERT_FILE', 'SSL_CERT_DIR', 'NIX_SSL_CERT_FILE']);
+  // Strip non-canonical case variants of SSL_CERT_FILE (e.g. `ssl_cert_file`) so they can never
+  // shadow canonical `SSL_CERT_FILE` through case-insensitive dangerous-env allowlisting.
+  for (const existing of Object.keys(sanitized)) {
+    if (existing !== 'SSL_CERT_FILE' && existing.toUpperCase() === 'SSL_CERT_FILE') {
+      delete sanitized[existing];
+    }
+  }
+  if (process.platform === 'linux' && !hasCustomCaEnv) {
     const caBundle = LINUX_CA_BUNDLE_CANDIDATES.find((p) => existsSync(p));
     if (caBundle) internalOverrides['SSL_CERT_FILE'] = caBundle;
   }

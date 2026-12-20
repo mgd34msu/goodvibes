@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import {
   getToolJsonSchema,
   jsonSchemaToGeminiSchema,
@@ -23,6 +22,7 @@ import {
   nonEmptyString,
   providerCostOrFallback,
   readSseLines,
+  readWireJsonResponse,
   setHeaderCaseInsensitive,
   stripProviderPrefix,
   type ConversationMessage,
@@ -348,8 +348,8 @@ export async function callGemini(
                 throw new Error(`Gemini stream exceeded ${MAX_STREAM_TOOL_CALLS} tool call cap`);
               }
               const rawFcArgs = fcRec['args'];
-              const fcArgsRec = rawFcArgs === undefined ? {} : asRecord(rawFcArgs);
-              const malformedArgs = rawFcArgs !== undefined && !fcArgsRec;
+              const fcArgsRec = rawFcArgs === undefined || rawFcArgs === null ? {} : asRecord(rawFcArgs);
+              const malformedArgs = rawFcArgs !== undefined && rawFcArgs !== null && !fcArgsRec;
               if (fcArgsRec) {
                 chargeAccumulatedChars(JSON.stringify(fcArgsRec).length);
               }
@@ -403,17 +403,24 @@ export async function callGemini(
           throw new ProviderHttpError('Gemini stream ended without a finish reason; the answer may be truncated', { statusCode: 502 });
         }
       } else {
-        const rawJson = await readBoundedJsonStrict(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, 'Gemini response');
+        const rawJson = await readWireJsonResponse(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, 'Gemini response');
         if (Array.isArray(rawJson)) {
           if (rawJson.length === 0) {
             throw new ProviderHttpError('Gemini returned an empty JSON array response', { statusCode: 502 });
           }
+          let sawPayloadChunk = false;
           for (const item of rawJson) {
             const itemRec = asRecord(item);
             if (!itemRec) {
               throw new ProviderHttpError('Gemini returned a non-object JSON chunk', { statusCode: 502 });
             }
             consumeChunk(itemRec, true);
+            if (Array.isArray(itemRec['candidates']) || asRecord(itemRec['promptFeedback']) !== null) {
+              sawPayloadChunk = true;
+            }
+          }
+          if (!sawPayloadChunk) {
+            throw new ProviderHttpError('Gemini returned a JSON response missing candidates and promptFeedback', { statusCode: 502 });
           }
         } else {
           const jsonRec = asRecord(rawJson);
@@ -421,6 +428,9 @@ export async function callGemini(
             throw new ProviderHttpError('Gemini returned a non-object JSON response', { statusCode: 502 });
           }
           consumeChunk(jsonRec, true);
+          if (!Array.isArray(jsonRec['candidates']) && asRecord(jsonRec['promptFeedback']) === null) {
+            throw new ProviderHttpError('Gemini returned a JSON response missing candidates and promptFeedback', { statusCode: 502 });
+          }
         }
       }
       const freshInput = Math.max(0, inputTokens - cacheReadTokens);

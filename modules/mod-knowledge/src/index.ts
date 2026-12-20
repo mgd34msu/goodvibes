@@ -276,6 +276,7 @@ function safeParseJsonRecord(raw: string | null): Record<string, unknown> | unde
 export class KnowledgeGraphStore {
   private readonly backend: VectorBackend;
   private vec0Available = false;
+  private vec0Dims = CODE_VECTOR_DIMS;
   private provider: EmbeddingProvider;
   private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 
@@ -378,17 +379,51 @@ export class KnowledgeGraphStore {
     `);
     this.syncFtsIfNeeded();
     this.backend = loadSqliteVecOrFallback(this.db);
-    if (this.backend === 'sqlite-vec') {
-      try {
-        this.db.exec(
-          `CREATE VIRTUAL TABLE IF NOT EXISTS mod_knowledge_vec0 USING vec0(node_id TEXT PRIMARY KEY, embedding float[${CODE_VECTOR_DIMS}])`,
-        );
-        this.vec0Available = true;
-      } catch {
-        this.vec0Available = false;
-      }
-    }
+    this.ensureVec0Schema(this.activeVectorDims());
     this.reconcileVectorSpace(embeddingSpaceKey(this.provider));
+  }
+
+  private activeVectorDims(provider: EmbeddingProvider = this.provider): number {
+    return Math.max(1, Math.floor(provider.dimensions || CODE_VECTOR_DIMS));
+  }
+
+  private ensureVec0Schema(dims: number): boolean {
+    if (this.backend !== 'sqlite-vec') {
+      this.vec0Available = false;
+      this.vec0Dims = dims;
+      return false;
+    }
+    try {
+      const existing = this.db.query<{ sql: string | null }, []>(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'mod_knowledge_vec0'",
+      ).get();
+      const sqlDimMatch = existing?.sql ? /float\[(\d+)\]/i.exec(existing.sql) : null;
+      const existingSqlDims = sqlDimMatch?.[1] ? Number.parseInt(sqlDimMatch[1], 10) : undefined;
+      const storedDimsRaw = this.getMeta('vec0_dims');
+      const storedDims = storedDimsRaw !== undefined ? Number.parseInt(storedDimsRaw, 10) : undefined;
+      const needsRecreate = Boolean(
+        existing && (
+          (existingSqlDims !== undefined && existingSqlDims !== dims)
+          || (storedDims !== undefined && storedDims !== dims)
+        ),
+      );
+      if (needsRecreate) {
+        this.db.exec('DROP TABLE IF EXISTS mod_knowledge_vec0');
+      }
+      this.db.exec(
+        `CREATE VIRTUAL TABLE IF NOT EXISTS mod_knowledge_vec0 USING vec0(node_id TEXT PRIMARY KEY, embedding float[${dims}])`,
+      );
+      this.vec0Available = true;
+      this.vec0Dims = dims;
+      if (storedDims !== dims) {
+        this.setMeta('vec0_dims', String(dims));
+      }
+      return needsRecreate;
+    } catch {
+      this.vec0Available = false;
+      this.vec0Dims = dims;
+      return false;
+    }
   }
 
   private syncFtsIfNeeded(): boolean {
@@ -447,24 +482,29 @@ export class KnowledgeGraphStore {
   }
 
   private reconcileVectorSpace(activeSpace: string): void {
+    const dims = this.activeVectorDims();
+    const expectedBytes = dims * 4;
     const prevSpace = this.getMeta('embedding_space');
+    const vec0Recreated = this.ensureVec0Schema(dims);
     const hasForeignVecs = Boolean(
-      this.db.query<{ x: number }, [string]>(
-        'SELECT 1 AS x FROM mod_knowledge_vectors WHERE space_id != ? LIMIT 1',
-      ).get(activeSpace),
+      this.db.query<{ x: number }, [string, number]>(
+        'SELECT 1 AS x FROM mod_knowledge_vectors WHERE space_id != ? OR LENGTH(embedding) != ? LIMIT 1',
+      ).get(activeSpace, expectedBytes),
     );
-    const spaceChanged = (prevSpace !== undefined && prevSpace !== activeSpace) || hasForeignVecs;
-    if (spaceChanged) {
-      this.db.query('DELETE FROM mod_knowledge_vectors WHERE space_id != ?').run(activeSpace);
+    const spaceChanged = (prevSpace !== undefined && prevSpace !== activeSpace) || hasForeignVecs || vec0Recreated;
+    if (hasForeignVecs || (prevSpace !== undefined && prevSpace !== activeSpace)) {
+      this.db.query(
+        'DELETE FROM mod_knowledge_vectors WHERE space_id != ? OR LENGTH(embedding) != ?',
+      ).run(activeSpace, expectedBytes);
     }
     if (this.vec0Available) {
       try {
         let needsResync = spaceChanged;
         if (!needsResync) {
           const activeIds = new Set(
-            this.db.query<{ node_id: string }, [string]>(
-              'SELECT node_id FROM mod_knowledge_vectors WHERE space_id = ?',
-            ).all(activeSpace).map((r) => r.node_id),
+            this.db.query<{ node_id: string }, [string, number]>(
+              'SELECT node_id FROM mod_knowledge_vectors WHERE space_id = ? AND LENGTH(embedding) = ?',
+            ).all(activeSpace, expectedBytes).map((r) => r.node_id),
           );
           const vec0Rows = this.db.query<{ node_id: string }, []>(
             'SELECT node_id FROM mod_knowledge_vec0',
@@ -483,9 +523,9 @@ export class KnowledgeGraphStore {
         }
         if (needsResync) {
           this.db.exec('DELETE FROM mod_knowledge_vec0');
-          const activeRows = this.db.query<{ node_id: string; embedding: Uint8Array }, [string]>(
-            'SELECT node_id, embedding FROM mod_knowledge_vectors WHERE space_id = ?',
-          ).all(activeSpace);
+          const activeRows = this.db.query<{ node_id: string; embedding: Uint8Array }, [string, number]>(
+            'SELECT node_id, embedding FROM mod_knowledge_vectors WHERE space_id = ? AND LENGTH(embedding) = ?',
+          ).all(activeSpace, expectedBytes);
           for (const row of activeRows) {
             try {
               this.db.query('INSERT INTO mod_knowledge_vec0 (node_id, embedding) VALUES (?, ?)').run(row.node_id, row.embedding);
@@ -575,9 +615,10 @@ export class KnowledgeGraphStore {
     ));
     const vectors = await provider.embedBatch(texts, signal);
     if (signal?.aborted) return 0;
+    const dims = this.activeVectorDims(provider);
     const now = Date.now();
     const tx = this.db.transaction(() => {
-      if (signal?.aborted || embeddingSpaceKey(this.provider) !== spaceId) return 0;
+      if (signal?.aborted || embeddingSpaceKey(this.provider) !== spaceId || this.activeVectorDims() !== dims) return 0;
       let indexed = 0;
       const revStmt = this.db.query<{ revision: number }, [string]>('SELECT revision FROM mod_knowledge_nodes WHERE id = ?');
       for (let i = 0; i < nodes.length; i += 1) {
@@ -587,8 +628,8 @@ export class KnowledgeGraphStore {
         // Guard against concurrent deletion or update during async embedBatch (prevents FK violation or stale overwrite)
         const currentRow = revStmt.get(node.id);
         if (!currentRow || currentRow.revision !== node.revision) continue;
-        const normalized = normalizeVector(vec, CODE_VECTOR_DIMS);
-        const blob = encodeEmbeddingBlob(normalized, CODE_VECTOR_DIMS);
+        const normalized = normalizeVector(vec, dims);
+        const blob = encodeEmbeddingBlob(normalized, dims);
         this.db.query(`
           INSERT INTO mod_knowledge_vectors (node_id, embedding, space_id, revision, updated_at)
           VALUES (?, ?, ?, ?, ?)
@@ -598,7 +639,7 @@ export class KnowledgeGraphStore {
             revision = excluded.revision,
             updated_at = excluded.updated_at
         `).run(node.id, blob, spaceId, node.revision, now);
-        if (this.vec0Available) {
+        if (this.vec0Available && this.vec0Dims === dims) {
           try {
             this.db.query('DELETE FROM mod_knowledge_vec0 WHERE node_id = ?').run(node.id);
             this.db.query('INSERT INTO mod_knowledge_vec0 (node_id, embedding) VALUES (?, ?)').run(node.id, blob);
@@ -615,14 +656,15 @@ export class KnowledgeGraphStore {
     if (signal?.aborted) return 0;
     const safeLimit = clampKnowledgeInt(limit, 500, 1, 2_000);
     const spaceId = embeddingSpaceKey(this.provider);
-    const rows = this.db.query<RawKnowledgeNodeRow, [string, number]>(`
+    const expectedBytes = this.activeVectorDims() * 4;
+    const rows = this.db.query<RawKnowledgeNodeRow, [string, number, number]>(`
       SELECT k.*
       FROM mod_knowledge_nodes k
       LEFT JOIN mod_knowledge_vectors v ON v.node_id = k.id
-      WHERE v.node_id IS NULL OR v.space_id != ? OR v.revision != k.revision
+      WHERE v.node_id IS NULL OR v.space_id != ? OR v.revision != k.revision OR LENGTH(v.embedding) != ?
       ORDER BY k.updated_at DESC, k.rowid DESC
       LIMIT ?
-    `).all(spaceId, safeLimit);
+    `).all(spaceId, expectedBytes, safeLimit);
     return this.indexNodes(rows.map(rowToKnowledgeNode), signal);
   }
 
@@ -635,14 +677,15 @@ export class KnowledgeGraphStore {
     readonly indexedCount: number;
     readonly awaitingReembed: number;
   } {
+    const dims = this.activeVectorDims();
     const spaceId = embeddingSpaceKey(this.provider);
     const total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_knowledge_nodes').get()?.c ?? 0;
-    const indexed = this.db.query<{ c: number }, [string]>(
-      'SELECT COUNT(*) AS c FROM mod_knowledge_vectors v JOIN mod_knowledge_nodes k ON k.id = v.node_id WHERE v.space_id = ? AND v.revision = k.revision',
-    ).get(spaceId)?.c ?? 0;
+    const indexed = this.db.query<{ c: number }, [string, number]>(
+      'SELECT COUNT(*) AS c FROM mod_knowledge_vectors v JOIN mod_knowledge_nodes k ON k.id = v.node_id WHERE v.space_id = ? AND v.revision = k.revision AND LENGTH(v.embedding) = ?',
+    ).get(spaceId, dims * 4)?.c ?? 0;
     return {
       backend: this.vec0Available ? 'sqlite-vec' : 'pure-ts-cosine',
-      dims: CODE_VECTOR_DIMS,
+      dims,
       spaceId,
       semanticRetrievalAvailable: isSemanticProvider(this.provider),
       totalNodes: total,
@@ -856,15 +899,17 @@ export class KnowledgeGraphStore {
         }
         if (qVec && embeddingSpaceKey(this.provider) === querySpaceId) {
           const spaceId = querySpaceId;
-          const qNormalized = normalizeVector(qVec, CODE_VECTOR_DIMS);
+          const dims = this.activeVectorDims(queryProvider);
+          const expectedBytes = dims * 4;
+          const qNormalized = normalizeVector(qVec, dims);
           const hasFilter = opts?.space !== undefined || Boolean(opts?.excludeBrowserHistory) || Boolean(opts?.excludeUntrusted);
           const desiredK = limit * 2;
           const oversampleK = hasFilter ? Math.min(256, Math.max(desiredK, limit * 8)) : Math.min(256, desiredK);
           let vec0Queried = false;
           let needsFilteredFallback = false;
-          if (this.vec0Available) {
+          if (this.vec0Available && this.vec0Dims === dims) {
             try {
-              const qBlob = encodeEmbeddingBlob(qNormalized, CODE_VECTOR_DIMS);
+              const qBlob = encodeEmbeddingBlob(qNormalized, dims);
               const knn = this.db.query<{ node_id: string; distance: number }, [Uint8Array, number]>(
                 'SELECT node_id, distance FROM mod_knowledge_vec0 WHERE embedding MATCH ? AND k = ?',
               ).all(qBlob, oversampleK);
@@ -899,13 +944,13 @@ export class KnowledgeGraphStore {
             const extraWhere = clauses.length > 0 ? ` AND ${clauses.join(' AND ')}` : '';
             const rows = this.db.query<
               { node_id: string; embedding: Uint8Array },
-              string[]
+              Array<string | number>
             >(`
               SELECT v.node_id, v.embedding
               FROM mod_knowledge_vectors v
               JOIN mod_knowledge_nodes k ON k.id = v.node_id
-              WHERE v.space_id = ?${extraWhere}
-            `).all(spaceId, ...filterParams);
+              WHERE v.space_id = ? AND LENGTH(v.embedding) = ?${extraWhere}
+            `).all(spaceId, expectedBytes, ...filterParams);
             if (rows.length > 0) {
               const entries = rows.map((r, idx) => ({ rowid: idx, embedding: r.embedding }));
               for (const hit of topKCosineSearch(qNormalized, entries, desiredK)) {
@@ -1791,7 +1836,7 @@ export function createKnowledgeModule(
     manifest: {
       id: 'mod-knowledge',
       name: 'Knowledge Graph & Wiki',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Versioned knowledge nodes, vector retrieval, entity aliases, browser history ingestion, and work-plan rows',
       capabilities: [

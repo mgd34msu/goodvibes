@@ -22,6 +22,7 @@ import { createCheckinsModule } from '@goodvibes/mod-checkins';
 import {
   CiWatchService,
   createCiWatchModule,
+  isCiWatchValidationError,
   type CiCheckRun,
   type CiWatchTarget,
 } from '@goodvibes/mod-ci-watch';
@@ -201,41 +202,102 @@ function resolveAllowedBrowserSecretKey(key: string): string | undefined {
  * Vault-only secret resolver for `mod-browser`:
  * - Strictly reads from `secretPort.get(canonical)` (NEVER falls back to `process.env`).
  * - Enforces valid vault key format, prototype-key guard, `isAllowedBrowserSecretKey`,
- *   internal prefix denylist (including `peer.*`/`peers.*`/`peer_link.*`), and case-insensitive `daemon-needed` scope rejection.
+ *   internal prefix denylist (including `peer.*`/`peers.*`/`peer_link.*`), and case-insensitive
+ *   `daemon-needed` scope rejection at EVERY hop of a bounded, cycle-checked internal ref chain.
  */
 export function createBrowserSecretResolver(
   secretPort: { readonly get: (key: string) => string | undefined },
 ): (key: string) => string | undefined {
   return (key: string): string | undefined => {
-    const canonical = resolveAllowedBrowserSecretKey(key);
-    if (!canonical) return undefined;
-    return secretPort.get(canonical);
+    const initialCanonical = resolveAllowedBrowserSecretKey(key);
+    if (!initialCanonical) return undefined;
+    const visited = new Set<string>([initialCanonical]);
+    let curKey = initialCanonical;
+    let authPrefix = '';
+    for (let hop = 0; hop <= MAX_VAULT_INDIRECTION_HOPS; hop += 1) {
+      const raw = secretPort.get(curKey);
+      if (raw === undefined) return undefined;
+      const parsed = parseInternalVaultUriRef(raw);
+      if (!parsed) {
+        if (isSecretRefString(raw)) return undefined;
+        return `${authPrefix}${raw}`;
+      }
+      if (hop >= MAX_VAULT_INDIRECTION_HOPS) return undefined;
+      if (isBlockedInternalVaultIndirection(raw)) return undefined;
+      const nextCanonical = resolveAllowedBrowserSecretKey(parsed.targetKey);
+      if (!nextCanonical || visited.has(nextCanonical)) return undefined;
+      visited.add(nextCanonical);
+      if (parsed.prefix) authPrefix = `${authPrefix}${parsed.prefix}`;
+      curKey = nextCanonical;
+    }
+    return undefined;
   };
 }
 
 /**
  * Async vault-only secret resolver for `mod-browser` (`browser.secretFill`), applying the exact same
  * key validation, prefix denylist (including `peer.*`/`peers.*`/`peer_link.*`), and `daemon-needed`
- * scope blocks while asynchronously dereferencing vault-stored external refs (e.g. `op://`).
+ * scope blocks at EVERY hop of internal `secret://`/`goodvibes://` chains while asynchronously
+ * dereferencing terminal vault-stored external refs (e.g. `op://`).
  */
 export function createBrowserSecretResolverAsync(
   secretPort: {
     readonly get: (key: string) => string | undefined;
     readonly getAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+    readonly getRaw?: ((key: string) => string | undefined) | undefined;
   },
 ): (key: string) => Promise<string | undefined> {
   return async (key: string): Promise<string | undefined> => {
-    const canonical = resolveAllowedBrowserSecretKey(key);
-    if (!canonical) return undefined;
-    if (secretPort.getAsync) {
-      return secretPort.getAsync(canonical);
+    const initialCanonical = resolveAllowedBrowserSecretKey(key);
+    if (!initialCanonical) return undefined;
+    const visited = new Set<string>([initialCanonical]);
+    let curKey = initialCanonical;
+    let authPrefix = '';
+    for (let hop = 0; hop <= MAX_VAULT_INDIRECTION_HOPS; hop += 1) {
+      if (secretPort.getRaw) {
+        const raw = secretPort.getRaw(curKey);
+        if (raw === undefined) return undefined;
+        const parsed = parseInternalVaultUriRef(raw);
+        if (!parsed) {
+          if (isSecretRefString(raw)) {
+            if (!secretPort.getAsync) return undefined;
+            const resolved = await secretPort.getAsync(curKey);
+            if (resolved === undefined || isSecretRefString(resolved)) return undefined;
+            return `${authPrefix}${resolved}`;
+          }
+          return `${authPrefix}${raw}`;
+        }
+        if (hop >= MAX_VAULT_INDIRECTION_HOPS) return undefined;
+        if (isBlockedInternalVaultIndirection(raw)) return undefined;
+        const nextCanonical = resolveAllowedBrowserSecretKey(parsed.targetKey);
+        if (!nextCanonical || visited.has(nextCanonical)) return undefined;
+        visited.add(nextCanonical);
+        if (parsed.prefix) authPrefix = `${authPrefix}${parsed.prefix}`;
+        curKey = nextCanonical;
+        continue;
+      }
+      const val = secretPort.getAsync ? await secretPort.getAsync(curKey) : secretPort.get(curKey);
+      if (val === undefined) return undefined;
+      const parsed = parseInternalVaultUriRef(val);
+      if (!parsed) {
+        if (isSecretRefString(val)) return undefined;
+        return `${authPrefix}${val}`;
+      }
+      if (hop >= MAX_VAULT_INDIRECTION_HOPS) return undefined;
+      if (isBlockedInternalVaultIndirection(val)) return undefined;
+      const nextCanonical = resolveAllowedBrowserSecretKey(parsed.targetKey);
+      if (!nextCanonical || visited.has(nextCanonical)) return undefined;
+      visited.add(nextCanonical);
+      if (parsed.prefix) authPrefix = `${authPrefix}${parsed.prefix}`;
+      curKey = nextCanonical;
     }
-    return secretPort.get(canonical);
+    return undefined;
   };
 }
 
 const SECRET_REF_STRING_RE = /^(?:(?:Bearer|Basic|Token)\s+)?(?:op|secret|goodvibes):\/\//i;
 const INTERNAL_VAULT_URI_REF_RE = /^(?:(?:Bearer|Basic|Token)\s+)?(?:secret|goodvibes):\/\//i;
+const MAX_VAULT_INDIRECTION_HOPS = 4;
 
 function isSecretRefString(raw: string): boolean {
   return SECRET_REF_STRING_RE.test(raw.trim());
@@ -259,6 +321,16 @@ function extractInternalVaultUriTargetKey(raw: string): string | undefined {
   return key && key.length > 0 ? key : undefined;
 }
 
+function parseInternalVaultUriRef(raw: string): { readonly prefix: string; readonly targetKey: string } | undefined {
+  const trimmed = raw.trim();
+  const authMatch = /^(Bearer|Basic|Token)\s+(.+)$/i.exec(trimmed);
+  const prefix = authMatch ? `${authMatch[1]} ` : '';
+  const uri = (authMatch ? authMatch[2]! : trimmed).trim();
+  const targetKey = extractInternalVaultUriTargetKey(uri);
+  if (!targetKey) return undefined;
+  return { prefix, targetKey };
+}
+
 function isBlockedInternalVaultIndirection(raw: string): boolean {
   const targetKey = extractInternalVaultUriTargetKey(raw);
   if (!targetKey) return false;
@@ -273,7 +345,13 @@ function isBlockedInternalVaultIndirection(raw: string): boolean {
     || lower.startsWith('remote.relay.')
     || lower.startsWith('email.account.')
     || lower.startsWith('calendar.account.')
+    || lower.startsWith('calendar.subscription.')
     || lower.startsWith('channels.')
+    || lower.startsWith('mcp.')
+    || lower.startsWith('hooks.url.')
+    || lower.startsWith('cloudflare.')
+    || lower === 'cloudflare_api_token'
+    || lower.startsWith('goodvibes_cloudflare_')
     || lower === 'goodvibes_relay_identity'
     || lower === 'goodvibes_cluster_group_material'
     || lower === 'goodvibes_daemon_token'
@@ -284,6 +362,18 @@ function isBlockedInternalVaultIndirection(raw: string): boolean {
     || lower === 'op_service_account_token'
     || lower === 'op_connect_token'
     || lower.startsWith('op_session_')
+    || lower === 'github.webhooksecret'
+    || lower === 'github_webhook_secret'
+    || lower === 'gitlab.webhooksecret'
+    || lower === 'gitlab_webhook_secret'
+    || lower === 'forgejo.webhooksecret'
+    || lower === 'forgejo_webhook_secret'
+    || lower === 'slack.signingsecret'
+    || lower === 'slack_signing_secret'
+    || lower === 'whatsapp.appsecret'
+    || lower === 'whatsapp_app_secret'
+    || lower === 'whatsapp.verifytoken'
+    || lower === 'whatsapp_verify_token'
   ) {
     return true;
   }
@@ -410,7 +500,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-memory': {
     id: 'mod-memory',
     name: 'Persistent Memory',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Cross-session operator & project memory store with hybrid vector search, temporal validity, usage tracking, and scheduled consolidation',
     capabilities: [
@@ -422,7 +512,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-knowledge': {
     id: 'mod-knowledge',
     name: 'Knowledge Graph & Wiki',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Versioned knowledge nodes, vector retrieval, entity aliases, browser history ingestion, and work-plan rows',
     capabilities: [
@@ -435,7 +525,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-schedules': {
     id: 'mod-schedules',
     name: 'Scheduled Automation',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Cron, one-shot (at), and interval (every) scheduled agent tasks with per-schedule timezones, overlap policies, DST-safe tracking, and dynamic sub-30s ticker dispatch',
     capabilities: ['schedules.create', 'schedules.list', 'schedules.toggle', 'schedules.delete', 'schedules.due', 'schedules.runs', 'schedules.markRun'],
@@ -443,7 +533,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-watchers': {
     id: 'mod-watchers',
     name: 'Workspace Watchers',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Native fs.watch file, directory, and glob workspace watchers with async chunked hashing, debouncing, own-write suppression, and standalone event bus emission',
     capabilities: ['watchers.register', 'watchers.list', 'watchers.poll', 'watchers.pause', 'watchers.resume', 'watchers.remove'],
@@ -451,7 +541,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-triggers': {
     id: 'mod-triggers',
     name: 'Event Triggers',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Event-driven trigger rules with jsonpath/regex/jq extractors, stream watchers, and owner-confirmed action grants',
     capabilities: [
@@ -463,7 +553,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-ci-watch': {
     id: 'mod-ci-watch',
     name: 'CI Watch',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Persistent multi-forge (GitHub/GitLab/Forgejo) pull request and branch CI monitoring with webhook ingestion, job log excerpts, push auto-minting, hardened repair prompts, and bounded continuation ledgers',
     capabilities: [
@@ -474,7 +564,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-workflows': {
     id: 'mod-workflows',
     name: 'DAG Workflows',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'SQLite-persisted resumable parallel DAG workflows with prompt/tool/approval steps, step checkpoints, conditional branching, file-conflict serialization, and per-step retries',
     capabilities: [
@@ -485,7 +575,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-browser': {
     id: 'mod-browser',
     name: 'Browser Automation',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Managed Chromium, CDP/ref DOM control engine, CardFieldGuard secret containment, failure remediation, and browser history readers',
     capabilities: [
@@ -498,7 +588,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-skills': {
     id: 'mod-skills',
     name: 'Skills Library',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Progressive-disclosure SKILL.md library with multi-root auto-discovery, trigger matching, cache-safe index deltas, secret-literal guard, readiness probes, governance, rollback ledger, and bundles',
     capabilities: [
@@ -510,7 +600,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-templates': {
     id: 'mod-templates',
     name: 'Prompt Templates',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Scoped prompt & workflow templates with YAML frontmatter, recursive inline composition, and safe variable/positional interpolation',
     capabilities: ['templates.save', 'templates.list', 'templates.render', 'templates.delete'],
@@ -518,7 +608,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-hooks': {
     id: 'mod-hooks',
     name: 'Lifecycle Hooks',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Pre/post tool and turn hook rules supporting effect/event-path matchers, rich JSON decisions, bounded trace logs, and async post-hooks',
     capabilities: ['hooks.register', 'hooks.list', 'hooks.remove', 'hooks.dispatch', 'hooks.traces'],
@@ -526,7 +616,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-email': {
     id: 'mod-email',
     name: 'Email (IMAP/SMTP/Gmail)',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'channel',
     description: 'Read, sync (IMAP/Gmail), and send (SMTP TLS/STARTTLS/Gmail) email with inbound exposure tainting and redaction',
     capabilities: [
@@ -539,7 +629,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-calendar': {
     id: 'mod-calendar',
     name: 'Calendar (CalDAV / Google / ICS)',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Multi-account calendar (Google OAuth / Graph / CalDAV), DST-accurate TZID RRULE recurrences, attendee RSVP, ICS subscriptions, and read-time exposure tainting',
     capabilities: [
@@ -553,7 +643,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-voice': {
     id: 'mod-voice',
     name: 'Voice (STT / TTS / Capture)',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Local microphone push-to-talk with SpeexDSP WASM noise suppression, streaming spoken turns, and OpenAI / ElevenLabs / Deepgram / Google / Azure / Whisper / Piper providers',
     capabilities: [
@@ -566,7 +656,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-payments': {
     id: 'mod-payments',
     name: 'Payment Containment',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Tokenized payment profiles, isolated encrypted card autofill, zero-tolerance checkout extraction/repricing, purchase windows, and boot recovery',
     capabilities: [
@@ -582,7 +672,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-homeassistant': {
     id: 'mod-homeassistant',
     name: 'Home Assistant',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Inspect smart-home entity states and call Home Assistant services',
     capabilities: ['ha.configure', 'ha.states', 'ha.getState', 'ha.listServices', 'ha.callService', 'ha.fireEvent'],
@@ -590,7 +680,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-bookmarks': {
     id: 'mod-bookmarks',
     name: 'Bookmarks',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Tagged research & reference bookmarks with credential-stripped URLs',
     capabilities: ['bookmarks.save', 'bookmarks.list', 'bookmarks.search', 'bookmarks.delete'],
@@ -598,7 +688,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-checkins': {
     id: 'mod-checkins',
     name: 'Personal Check-Ins',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Daily operator check-ins, energy tracking, and journal entries',
     capabilities: ['checkins.record', 'checkins.list', 'checkins.delete'],
@@ -606,7 +696,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-occasions': {
     id: 'mod-occasions',
     name: 'Important Dates & Occasions',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Track birthdays, anniversaries, gift history, ambient travel plans, owner-subject attribution, and per-year acks',
     capabilities: [
@@ -618,7 +708,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-channels': {
     id: 'mod-channels',
     name: 'Messaging Channels',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'channel',
     description: 'Telegram (durable offsets + delegated review + payment replies), Slack Socket Mode, Discord Gateway WS, WhatsApp, ntfy, Home Assistant chat, DLQ, and cross-channel health watcher',
     capabilities: [
@@ -634,7 +724,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-owner-profile': {
     id: 'mod-owner-profile',
     name: 'Owner Profile & Export Masking',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Store operator identity, sectioned notes with undo & open/closed disclosure, untrusted-turn write guard, and export masking',
     capabilities: [
@@ -645,7 +735,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-tailscale': {
     id: 'mod-tailscale',
     name: 'Tailscale',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Inspect Tailscale tailnet peers and manage guided HTTPS tailscale serve endpoints',
     capabilities: ['tailscale.status', 'tailscale.peers', 'tailscale.serveEnable', 'tailscale.serveDisable'],
@@ -653,7 +743,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-cloudflare': {
     id: 'mod-cloudflare',
     name: 'Cloudflare',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Manage Cloudflare Tunnels, Zero Trust Access (with cryptographic JWT verification), DNS, operational tokens, and contained cloudflared connectors via Cloudflare API v4',
     capabilities: [
@@ -672,7 +762,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-ssh': {
     id: 'mod-ssh',
     name: 'SSH Remote Hosts',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Registry and contained command runner for remote SSH hosts with strict option-injection protection',
     capabilities: ['ssh.hosts.upsert', 'ssh.hosts.list', 'ssh.hosts.delete', 'ssh.exec'],
@@ -680,7 +770,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-peer-links': {
     id: 'mod-peer-links',
     name: 'Peer Daemon Links',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Authenticated peer daemon links with linkOrigin tracking, narrowed permission ceilings, and outbound RPC forwarding',
     capabilities: ['peers.createLink', 'peers.listLinks', 'peers.verifyToken', 'peers.rpc', 'peers.revokeLink', 'peers.setOutboundToken'],
@@ -688,7 +778,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-cluster': {
     id: 'mod-cluster',
     name: 'Multi-Node Cluster',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Encrypted multi-node cluster mesh, group key rotation, CRDT authority sync, fail-closed config replication, per-surface elections, and worker job routing',
     capabilities: [
@@ -704,7 +794,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-remote-access': {
     id: 'mod-remote-access',
     name: 'Remote Access, E2EE Relay & WebAuthn Step-Up',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Zero-knowledge E2EE relay, Noise-NK secure channel, WebAuthn passkey step-up, multi-offer pairing handoffs, guided HTTPS, and RFC 8291 Web Push',
     capabilities: [
@@ -724,7 +814,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'forge-gitlab': {
     id: 'forge-gitlab',
     name: 'GitLab Forge',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'forge',
     description: 'GitLab merge requests, pipeline status checks, and issues via GitLab REST API v4',
     capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list'],
@@ -732,7 +822,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'forge-forgejo': {
     id: 'forge-forgejo',
     name: 'Forgejo / Gitea Forge',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'forge',
     description: 'Forgejo and Gitea pull requests, commit status checks, and issues via REST API v1',
     capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list'],
@@ -740,7 +830,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'tracker-linear': {
     id: 'tracker-linear',
     name: 'Linear Issue Tracker',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'List, create, and update Linear issues via the Linear GraphQL API',
     capabilities: ['linear.issues.list', 'linear.issues.create', 'linear.issues.update'],
@@ -748,7 +838,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'tracker-jira': {
     id: 'tracker-jira',
     name: 'Jira Issue Tracker',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Search, create, and transition Jira issues via Jira REST API v3',
     capabilities: ['jira.issues.search', 'jira.issues.create', 'jira.issues.transition'],
@@ -756,7 +846,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'secrets-1password': {
     id: 'secrets-1password',
     name: '1Password Secrets',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: '1Password CLI (op) vault metadata lookup, safe secret-reference verification, and op:// resolver integration (zero plaintext over RPC)',
     capabilities: ['onepassword.listItems', 'onepassword.verifyRef'],
@@ -764,7 +854,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-contracts': {
     id: 'mod-contracts',
     name: 'Work Contracts & Best-of-N',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Durable goal contracts, stakes-tiered autonomous acceptance, Best-of-N selector judging, citation verification, amendments, and execution-proof attestation',
     capabilities: [
@@ -778,7 +868,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-power': {
     id: 'mod-power',
     name: 'Power & Keep-Awake',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'OS sleep inhibition via Linux logind (systemd-inhibit/D-Bus) or macOS caffeinate, sleep-edge monitoring, work-signal refcounting, and remote keep-awake policy',
     capabilities: [
@@ -789,7 +879,7 @@ const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-observe': {
     id: 'mod-observe',
     name: 'Observability, OTLP & Judgment Monitors',
-    version: '4.0.0-alpha.1',
+    version: '4.0.0',
     kind: 'tool-pack',
     description: 'Usage/cost ledger, live OTLP metrics/traces exporter, diagnostic support bundles, and System One accuracy/drift/volume monitors',
     capabilities: [
@@ -840,6 +930,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onWatcherChanges?: ((changes: readonly WatcherChange[]) => Promise<void> | void) | undefined;
   readonly onWatchersReady?: ((registry: WatcherRegistry | null) => void) | undefined;
   readonly launchContractAttempt?: ContractRunLauncherFn | undefined;
+  readonly cancelContractSession?: ((sessionId: string) => Promise<void> | void) | undefined;
   readonly contractWorktreeProvisioner?: ContractWorktreeProvisioner | undefined;
   readonly resolveProjectPath?: ((projectId: string) => string | undefined) | undefined;
   readonly isAdminCaller?: (() => boolean) | undefined;
@@ -934,9 +1025,15 @@ export function createDefaultOptInCatalog(deps: {
     return deps.secretResolver?.(key);
   };
   // Vault-only resolver: NEVER reads `process.env` (preserving vault-vs-env tier separation),
-  // while dereferencing vault-stored `op://` refs and failing closed (`undefined`) on uncached refs
-  // or blocked internal `secret://` / `goodvibes://` URI indirection.
-  const resolveVaultOnlyKey = (key: string): string | undefined => {
+  // walks internal `secret://` / `goodvibes://` chains (bounded, cycle-checked) enforcing
+  // `isBlockedInternalVaultIndirection` (and optional per-hop `allowHopTarget`) at EVERY hop,
+  // and dereferences terminal vault-stored external refs (e.g. `op://`) fail-closed.
+  const hasVaultKey = (key: string): boolean =>
+    Boolean(deps.secretPort?.has?.(key) || deps.secretPort?.get(key) !== undefined);
+  const resolveVaultOnlyKey = (
+    key: string,
+    allowHopTarget?: (targetKey: string) => boolean,
+  ): string | undefined => {
     if (isInternalVaultUriRef(key)) return undefined;
     if (isSecretRefString(key)) {
       try {
@@ -948,53 +1045,95 @@ export function createDefaultOptInCatalog(deps: {
         return undefined;
       }
     }
-    if (!deps.secretPort) return deps.secretResolver?.(key);
-    const raw = deps.secretPort.get(key);
-    if (raw === undefined) return undefined;
-    if (isBlockedInternalVaultIndirection(raw)) return undefined;
-    if (isSecretRefString(raw)) {
-      try {
-        const resolved = deps.secretsStore?.resolveRef
-          ? deps.secretsStore.resolveRef(key, {})
-          : deps.secretResolver?.(key);
-        return resolved !== undefined && !isSecretRefString(resolved) ? resolved : undefined;
-      } catch {
-        return undefined;
-      }
+    if (!deps.secretPort) {
+      const val = deps.secretResolver?.(key);
+      return val !== undefined && !isSecretRefString(val) ? val : undefined;
     }
-    return raw;
+    const visited = new Set<string>([key.trim()]);
+    let curKey = key;
+    let authPrefix = '';
+    for (let hop = 0; hop <= MAX_VAULT_INDIRECTION_HOPS; hop += 1) {
+      const raw = deps.secretPort.get(curKey);
+      if (raw === undefined) return undefined;
+      const parsed = parseInternalVaultUriRef(raw);
+      if (!parsed) {
+        if (isSecretRefString(raw)) {
+          try {
+            const resolved = deps.secretsStore?.resolveRef
+              ? deps.secretsStore.resolveRef(raw, {})
+              : deps.secretResolver?.(curKey);
+            if (resolved === undefined || isSecretRefString(resolved)) return undefined;
+            return `${authPrefix}${resolved}`;
+          } catch {
+            return undefined;
+          }
+        }
+        return `${authPrefix}${raw}`;
+      }
+      if (hop >= MAX_VAULT_INDIRECTION_HOPS) return undefined;
+      if (isBlockedInternalVaultIndirection(raw)) return undefined;
+      const nextKey = parsed.targetKey.trim();
+      if (!nextKey || visited.has(nextKey)) return undefined;
+      if (allowHopTarget && !allowHopTarget(nextKey)) return undefined;
+      visited.add(nextKey);
+      if (parsed.prefix) authPrefix = `${authPrefix}${parsed.prefix}`;
+      curKey = nextKey;
+    }
+    return undefined;
   };
-  const resolveVaultOnlyKeyAsync = async (key: string): Promise<string | undefined> => {
+  const resolveVaultOnlyKeyAsync = async (
+    key: string,
+    allowHopTarget?: (targetKey: string) => boolean,
+  ): Promise<string | undefined> => {
     if (isInternalVaultUriRef(key)) return undefined;
     if (isSecretRefString(key)) {
-      if (deps.secretsStore?.resolveSecretStringAsync) {
-        return deps.secretsStore.resolveSecretStringAsync(key);
-      }
-      if (deps.secretsStore?.resolveRefAsync) {
-        return deps.secretsStore.resolveRefAsync(key, {});
-      }
-      return resolveSecretAsync(key);
+      const resolved = deps.secretsStore?.resolveSecretStringAsync
+        ? await deps.secretsStore.resolveSecretStringAsync(key)
+        : deps.secretsStore?.resolveRefAsync
+          ? await deps.secretsStore.resolveRefAsync(key, {})
+          : await resolveSecretAsync(key);
+      return resolved !== undefined && !isSecretRefString(resolved) ? resolved : undefined;
     }
-    if (!deps.secretPort) return resolveSecretAsync(key);
-    const raw = deps.secretPort.get(key);
-    if (raw === undefined) return undefined;
-    if (isBlockedInternalVaultIndirection(raw)) return undefined;
-    if (isSecretRefString(raw)) {
-      if (deps.secretsStore?.resolveSecretStringAsync) {
-        return deps.secretsStore.resolveSecretStringAsync(raw);
-      }
-      if (deps.secretsStore?.resolveRefAsync) {
-        return deps.secretsStore.resolveRefAsync(key, {});
-      }
-      return resolveSecretAsync(key);
+    if (!deps.secretPort) {
+      const val = await resolveSecretAsync(key);
+      return val !== undefined && !isSecretRefString(val) ? val : undefined;
     }
-    return raw;
+    const visited = new Set<string>([key.trim()]);
+    let curKey = key;
+    let authPrefix = '';
+    for (let hop = 0; hop <= MAX_VAULT_INDIRECTION_HOPS; hop += 1) {
+      const raw = deps.secretPort.get(curKey);
+      if (raw === undefined) return undefined;
+      const parsed = parseInternalVaultUriRef(raw);
+      if (!parsed) {
+        if (isSecretRefString(raw)) {
+          const resolved = deps.secretsStore?.resolveSecretStringAsync
+            ? await deps.secretsStore.resolveSecretStringAsync(raw)
+            : deps.secretsStore?.resolveRefAsync
+              ? await deps.secretsStore.resolveRefAsync(raw, {})
+              : await resolveSecretAsync(curKey);
+          if (resolved === undefined || isSecretRefString(resolved)) return undefined;
+          return `${authPrefix}${resolved}`;
+        }
+        return `${authPrefix}${raw}`;
+      }
+      if (hop >= MAX_VAULT_INDIRECTION_HOPS) return undefined;
+      if (isBlockedInternalVaultIndirection(raw)) return undefined;
+      const nextKey = parsed.targetKey.trim();
+      if (!nextKey || visited.has(nextKey)) return undefined;
+      if (allowHopTarget && !allowHopTarget(nextKey)) return undefined;
+      visited.add(nextKey);
+      if (parsed.prefix) authPrefix = `${authPrefix}${parsed.prefix}`;
+      curKey = nextKey;
+    }
+    return undefined;
   };
-  const vaultSecretResolver = resolveVaultOnlyKey;
+  const vaultSecretResolver = (key: string): string | undefined => resolveVaultOnlyKey(key);
+  const vaultSecretResolverAsync = (key: string): Promise<string | undefined> => resolveVaultOnlyKeyAsync(key);
   const resolvedSecretPort = deps.secretPort
     ? {
-        get: resolveVaultOnlyKey,
-        getAsync: resolveVaultOnlyKeyAsync,
+        get: vaultSecretResolver,
+        getAsync: vaultSecretResolverAsync,
         set: (key: string, value: string): void => { deps.secretPort!.set(key, value); },
         delete: (key: string): boolean => deps.secretPort!.delete(key),
         ...(deps.secretPort.has ? { has: (key: string): boolean => deps.secretPort!.has!(key) } : {}),
@@ -1002,7 +1141,7 @@ export function createDefaultOptInCatalog(deps: {
     : undefined;
   const asyncVaultSecretStore = deps.secretPort
     ? {
-        get: resolveVaultOnlyKeyAsync,
+        get: vaultSecretResolverAsync,
         set: (key: string, value: string): void => { deps.secretPort!.set(key, value); },
         delete: (key: string): boolean => deps.secretPort!.delete(key),
         ...(deps.secretPort.has ? { has: (key: string): boolean => deps.secretPort!.has!(key) } : {}),
@@ -1041,11 +1180,23 @@ export function createDefaultOptInCatalog(deps: {
   let activeOwnerProfile: OwnerProfileStore | null = null;
   let activeChannels: ChannelManager | null = null;
   let activeCiWatch: CiWatchService | null = null;
-  const browserSecretResolver = resolvedSecretPort
-    ? createBrowserSecretResolver(resolvedSecretPort)
+  const browserSecretPort = deps.secretPort
+    ? {
+        get: (key: string): string | undefined =>
+          resolveVaultOnlyKey(key, (hopKey) => Boolean(resolveAllowedBrowserSecretKey(hopKey))),
+        getAsync: (key: string): Promise<string | undefined> =>
+          resolveVaultOnlyKeyAsync(key, (hopKey) => Boolean(resolveAllowedBrowserSecretKey(hopKey))),
+        getRaw: (key: string): string | undefined => deps.secretPort!.get(key),
+      }
     : undefined;
-  const resolveBrowserSecretAsync = resolvedSecretPort
-    ? createBrowserSecretResolverAsync(resolvedSecretPort)
+  const browserSecretResolver = browserSecretPort
+    ? createBrowserSecretResolver(browserSecretPort)
+    : undefined;
+  const resolveBrowserSecretAsync = browserSecretPort
+    ? createBrowserSecretResolverAsync(browserSecretPort)
+    : undefined;
+  const isBrowserNeverRun = deps.isNeverRun
+    ? (command: string): boolean => Boolean(deps.isNeverRun!(command))
     : undefined;
   const effectiveExposure: ExposureTracker = new Proxy(deps.exposure, {
     get(target, prop) {
@@ -1114,13 +1265,13 @@ export function createDefaultOptInCatalog(deps: {
       getExtraSecrets: deps.getExtraSecrets,
     })),
     entry('mod-triggers', () => {
-      const resolvedDefaultCwd =
+      const resolveDefaultTriggerCwd = (): string | undefined =>
         (typeof deps.defaultTriggerCwd === 'function' ? deps.defaultTriggerCwd() : deps.defaultTriggerCwd)
         ?? deps.getProjectRoot?.();
       const inner = createTriggersModule(deps.db, deps.onTriggersReady, {
         isNeverRun: deps.isNeverRun,
         getExtraSecrets: deps.getExtraSecrets,
-        ...(resolvedDefaultCwd ? { defaultCwd: resolvedDefaultCwd } : {}),
+        defaultCwd: resolveDefaultTriggerCwd,
         ...(deps.onPromptTrigger ? { onPromptTrigger: deps.onPromptTrigger } : {}),
       });
       return {
@@ -1188,8 +1339,8 @@ export function createDefaultOptInCatalog(deps: {
           return githubForge.getChecks(target.owner, target.repo, target.ref);
         }
         if (target.forge === 'gitlab') {
-          const gitlab = new GitLabForgeService(fetch, process.env, { vaultSecretResolver });
-          const pipelines = await gitlab.listPipelineChecks(`${target.owner}/${target.repo}`, target.ref);
+          const gitlab = new GitLabForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
+          const pipelines = await gitlab.listPipelineChecks(`${target.owner}/${target.repo}`, target.ref, { latestOnly: true });
           return pipelines.map((pl) => {
             const mapped = mapGitLabStatusToCiCheck(pl.status);
             return {
@@ -1201,7 +1352,7 @@ export function createDefaultOptInCatalog(deps: {
           });
         }
         if (target.forge === 'forgejo') {
-          const forgejo = new ForgejoService(fetch, process.env, { vaultSecretResolver });
+          const forgejo = new ForgejoService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
           const checks = await forgejo.getCommitChecks(target.owner, target.repo, target.ref);
           return checks.map((c) => {
             const mapped = mapForgejoStatusToCiCheck(c.status);
@@ -1220,11 +1371,15 @@ export function createDefaultOptInCatalog(deps: {
         () => new CiWatchService(
           githubForge,
           deps.db,
-          { forgeCheckFetcher: multiForgeFetcher },
+          {
+            forgeCheckFetcher: multiForgeFetcher,
+            getExtraSecrets: deps.getExtraSecrets,
+          },
         ),
         {
           pollIntervalMs: 60_000,
           onFailure: dispatchCiFailure,
+          getExtraSecrets: deps.getExtraSecrets,
           onReady: (svc) => {
             activeCiWatch = svc;
             deps.onCiWatchReady?.(svc);
@@ -1331,20 +1486,31 @@ export function createDefaultOptInCatalog(deps: {
                   }
                 }
                 const isCompleteGitLabPipeline = payload['object_kind'] === 'pipeline';
-                const ingested = activeCiWatch.ingestWebhookCheckEvent({
-                  forge: 'gitlab',
-                  owner,
-                  repo,
-                  ref,
-                  ...(isCompleteGitLabPipeline ? { complete: true } : {}),
-                  checks: [{
-                    name: checkName,
-                    status: mapped.status,
-                    conclusion: mapped.conclusion,
-                    ...(typeof objAttrs?.['url'] === 'string' ? { detailsUrl: objAttrs['url'] } : {}),
-                    ...(safeExcerpt ? { jobLogExcerpt: safeExcerpt } : {}),
-                  }],
-                });
+                let ingested: ReturnType<CiWatchService['ingestWebhookCheckEvent']>;
+                try {
+                  ingested = activeCiWatch.ingestWebhookCheckEvent({
+                    forge: 'gitlab',
+                    owner,
+                    repo,
+                    ref,
+                    ...(isCompleteGitLabPipeline ? { complete: true } : {}),
+                    checks: [{
+                      name: checkName,
+                      status: mapped.status,
+                      conclusion: mapped.conclusion,
+                      ...(typeof objAttrs?.['url'] === 'string' ? { detailsUrl: objAttrs['url'] } : {}),
+                      ...(safeExcerpt ? { jobLogExcerpt: safeExcerpt } : {}),
+                    }],
+                  });
+                } catch (err) {
+                  if (isCiWatchValidationError(err)) {
+                    return {
+                      status: 400,
+                      body: { ok: false, code: 'INVALID_WEBHOOK', message: err.message },
+                    };
+                  }
+                  throw err;
+                }
                 matchedCount = ingested.matched.length;
                 newlyFailingCount = ingested.newlyFailing.length;
                 if (!excerptHeld) {
@@ -1438,19 +1604,30 @@ export function createDefaultOptInCatalog(deps: {
                     checkName = screenedName.text;
                   }
                 }
-                const ingested = activeCiWatch.ingestWebhookCheckEvent({
-                  forge: 'forgejo',
-                  owner,
-                  repo,
-                  ref,
-                  checks: [{
-                    name: checkName,
-                    status: mapped.status,
-                    conclusion: mapped.conclusion,
-                    ...(typeof payload['target_url'] === 'string' ? { detailsUrl: payload['target_url'] } : {}),
-                    ...(safeExcerpt ? { jobLogExcerpt: safeExcerpt } : {}),
-                  }],
-                });
+                let ingested: ReturnType<CiWatchService['ingestWebhookCheckEvent']>;
+                try {
+                  ingested = activeCiWatch.ingestWebhookCheckEvent({
+                    forge: 'forgejo',
+                    owner,
+                    repo,
+                    ref,
+                    checks: [{
+                      name: checkName,
+                      status: mapped.status,
+                      conclusion: mapped.conclusion,
+                      ...(typeof payload['target_url'] === 'string' ? { detailsUrl: payload['target_url'] } : {}),
+                      ...(safeExcerpt ? { jobLogExcerpt: safeExcerpt } : {}),
+                    }],
+                  });
+                } catch (err) {
+                  if (isCiWatchValidationError(err)) {
+                    return {
+                      status: 400,
+                      body: { ok: false, code: 'INVALID_WEBHOOK', message: err.message },
+                    };
+                  }
+                  throw err;
+                }
                 matchedCount = ingested.matched.length;
                 newlyFailingCount = ingested.newlyFailing.length;
                 if (!excerptHeld) {
@@ -1488,8 +1665,12 @@ export function createDefaultOptInCatalog(deps: {
       taintLedger: deps.taintLedger,
       judgmentPort: deps.judgmentPort,
       cardFieldGuard: sharedCardRedactor,
+      ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
     }), {
       isNonOwnerSession: deps.isNonOwnerSession,
+      isKnownSession: deps.isKnownSession,
+      resolveCallerSessionId: deps.resolveCallerSessionId,
+      ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
       taintLedger: deps.taintLedger,
       onReady: (b) => {
         activeBrowser = b;
@@ -1572,7 +1753,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('mod-email', () => wrapModuleWithWarmSecrets(createEmailModule(deps.db, effectiveExposure, undefined, {
       secretResolver: vaultSecretResolver,
       secretResolverAsync: resolveSecretAsync,
-      vaultSecretResolverAsync: resolveVaultOnlyKeyAsync,
+      vaultSecretResolverAsync,
       warmSecrets: warmExternalSecrets,
       secretStore: resolvedSecretPort,
       getExtraSecrets: deps.getExtraSecrets,
@@ -1581,6 +1762,8 @@ export function createDefaultOptInCatalog(deps: {
       judgmentPort: deps.judgmentPort,
       isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
       isNonOwnerSession: deps.isNonOwnerSession,
+      isKnownSession: deps.isKnownSession,
+      resolveCallerSessionId: deps.resolveCallerSessionId,
       pollIntervalMs: deps.emailPollIntervalMs ?? 60_000,
       ...(deps.onEmailTriageNotice ? {
         onTriageNotice: (notice) => {
@@ -1591,13 +1774,15 @@ export function createDefaultOptInCatalog(deps: {
     entry('mod-calendar', () => wrapModuleWithWarmSecrets(createCalendarModule(deps.db, {
       secretResolver: vaultSecretResolver,
       secretResolverAsync: resolveSecretAsync,
-      vaultSecretResolverAsync: resolveVaultOnlyKeyAsync,
+      vaultSecretResolverAsync,
       secretStore: resolvedSecretPort,
       getExtraSecrets: deps.getExtraSecrets,
       exposure: effectiveExposure,
       isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
       taintLedger: deps.taintLedger,
       isNonOwnerSession: deps.isNonOwnerSession,
+      isKnownSession: deps.isKnownSession,
+      resolveCallerSessionId: deps.resolveCallerSessionId,
     }))),
     entry('mod-voice', () => wrapModuleWithWarmSecrets(createVoiceModule(
       () => new VoiceService(
@@ -1608,7 +1793,8 @@ export function createDefaultOptInCatalog(deps: {
         undefined,
         vaultSecretResolver,
         resolveSecretAsync,
-        resolveVaultOnlyKeyAsync,
+        vaultSecretResolverAsync,
+        hasVaultKey,
       ),
     ))),
     entry('mod-payments', () => createPaymentsModule(deps.db, {
@@ -1635,7 +1821,7 @@ export function createDefaultOptInCatalog(deps: {
         taintLedger: deps.taintLedger,
         getExtraSecrets: deps.getExtraSecrets,
         secretResolverAsync: resolveSecretAsync,
-        vaultSecretResolverAsync: resolveVaultOnlyKeyAsync,
+        vaultSecretResolverAsync,
         secretStore: resolvedSecretPort,
         db: deps.db,
       }),
@@ -1683,7 +1869,7 @@ export function createDefaultOptInCatalog(deps: {
       const inner = wrapModuleWithWarmSecrets(createChannelsModule(deps.db, effectiveExposure, undefined, {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
-        vaultSecretResolverAsync: resolveVaultOnlyKeyAsync,
+        vaultSecretResolverAsync,
         secretStore: resolvedSecretPort,
         getExtraSecrets: deps.getExtraSecrets,
         onInboundMessage: deps.onChannelInbound,
@@ -1710,6 +1896,8 @@ export function createDefaultOptInCatalog(deps: {
         taintLedger: deps.taintLedger,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
+        isKnownSession: deps.isKnownSession,
+        resolveCallerSessionId: deps.resolveCallerSessionId,
       }));
       return {
         manifest: inner.manifest,
@@ -1722,7 +1910,7 @@ export function createDefaultOptInCatalog(deps: {
             const text = typeof rec['text'] === 'string' ? rec['text'] : '';
             if (!channelId || !text) return;
             await warmExternalSecrets();
-            await activeChannels.send(channelId, text, { skipDlq: true });
+            await activeChannels.send(channelId, text, { skipDlq: true, throwOnUndelivered: true });
           }, { replayClass: 'replay_safe' });
           enqueueChannelOutbound = async (channelId, text) => {
             if (ctx.enqueueOutbox) {
@@ -2025,7 +2213,16 @@ export function createDefaultOptInCatalog(deps: {
                       ...(p.allowInsecureHttp !== undefined ? { allowInsecureHttp: p.allowInsecureHttp } : {}),
                     })) as { readonly link: PeerLinkRecord; readonly bearerToken: string };
                     if (p.outboundBearerToken !== undefined && deps.secretPort) {
-                      deps.secretPort.set(peerOutboundTokenSecretKey(created.link.id), p.outboundBearerToken);
+                      try {
+                        deps.secretPort.set(peerOutboundTokenSecretKey(created.link.id), p.outboundBearerToken);
+                      } catch (secretErr) {
+                        try {
+                          activePeerStore?.revokeLink(created.link.id);
+                        } catch {
+                          // Best-effort cleanup of orphaned peer link on secret write error
+                        }
+                        throw secretErr;
+                      }
                     }
                     return created;
                   },
@@ -2255,7 +2452,7 @@ export function createDefaultOptInCatalog(deps: {
       };
     }),
     entry('forge-gitlab', () => wrapModuleWithWarmSecrets(createGitLabForgeModule(
-      new GitLabForgeService(fetch, process.env, { vaultSecretResolver }),
+      new GitLabForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
       {
         exposure: effectiveExposure,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
@@ -2267,7 +2464,7 @@ export function createDefaultOptInCatalog(deps: {
       },
     ))),
     entry('forge-forgejo', () => wrapModuleWithWarmSecrets(createForgejoModule(
-      new ForgejoService(fetch, process.env, { vaultSecretResolver }),
+      new ForgejoService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
       {
         exposure: effectiveExposure,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
@@ -2279,7 +2476,7 @@ export function createDefaultOptInCatalog(deps: {
       },
     ))),
     entry('tracker-linear', () => wrapModuleWithWarmSecrets(createLinearTrackerModule(
-      new LinearTrackerService(fetch, process.env, { vaultSecretResolver }),
+      new LinearTrackerService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
       {
         exposure: effectiveExposure,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
@@ -2291,7 +2488,7 @@ export function createDefaultOptInCatalog(deps: {
       },
     ))),
     entry('tracker-jira', () => wrapModuleWithWarmSecrets(createJiraTrackerModule(
-      new JiraTrackerService(fetch, process.env, { vaultSecretResolver }),
+      new JiraTrackerService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
       {
         exposure: effectiveExposure,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
@@ -2328,11 +2525,13 @@ export function createDefaultOptInCatalog(deps: {
       };
       return createContractsModule(deps.db, {
         launchAttempt: deps.launchContractAttempt,
+        cancelSession: deps.cancelContractSession,
         worktreeProvisioner: deps.contractWorktreeProvisioner,
         resolveProjectPath: deps.resolveProjectPath,
         isAdminCaller: deps.isAdminCaller ?? isCurrentPrincipalAdmin,
         isPeerCaller: () => isPeerPrincipal(requestPrincipalStorage.getStore()),
         allowWorktreeProvisioning: deps.allowWorktreeProvisioning ?? (() => !isPeerPrincipal(requestPrincipalStorage.getStore())),
+        requireOsContainment: deps.requireOsContainment,
         judgmentPort: deps.judgmentPort,
         hasDecisionId: deps.hasDecisionId,
         isNonOwnerSession: deps.isNonOwnerSession,

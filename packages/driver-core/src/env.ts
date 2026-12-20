@@ -174,16 +174,6 @@ export function sanitizeSubscriptionCliEnv(
   return out;
 }
 
-function expandTilde(rawPath: string, home: string): string {
-  const trimmed = rawPath.trim();
-  if (!home) return trimmed;
-  if (trimmed === '~') return home;
-  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    return join(home, trimmed.slice(2));
-  }
-  return trimmed;
-}
-
 function sameDirPath(a: string, b: string): boolean {
   const ra = resolve(a).replace(/[\\/]+$/, '');
   const rb = resolve(b).replace(/[\\/]+$/, '');
@@ -394,7 +384,7 @@ export function buildClaudeHarnessEnv(
   const rawDir =
     options?.claudeConfigDir?.trim()
     || (overrideConfigKeyPresent ? overrideConfigDir : inheritedConfigDir);
-  const expanded = rawDir ? expandTilde(rawDir, home) : '';
+  const expanded = rawDir ? expandTildeRaw(rawDir, home) : '';
   const canonicalExpanded = expanded && isAbsolute(expanded) ? canonicalizeDirForCompare(expanded) : '';
   const isDefaultClaudeDir = Boolean(
     canonicalExpanded
@@ -403,7 +393,7 @@ export function buildClaudeHarnessEnv(
   );
   const isNonDefaultProfile = Boolean(expanded && !isDefaultClaudeDir);
   const resolvedConfigDir = expanded
-    ? (isAbsolute(expanded) ? resolve(expanded) : expanded)
+    ? (isAbsolute(expanded) ? canonicalExpanded : expanded)
     : '';
 
   const sanitized = sanitizeSubscriptionCliEnv(baseEnv, ['CLAUDE_CONFIG_DIR'], options?.extraOverrides ?? {});

@@ -290,6 +290,12 @@ export async function synthesizeGoogleCloud(params: {
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Google Cloud TTS API key');
   const safeText = redactLocalText(params.text, [apiKey]);
   const fetchImpl = params.fetchImpl ?? fetch;
+  const trimmedVoiceName = params.voiceName?.trim();
+  const explicitLanguageCode = params.languageCode?.trim();
+  const derivedLanguageCode = trimmedVoiceName
+    ? /^([a-z]{2,3}(?:-[A-Za-z]{4})?-(?:[A-Za-z]{2}|\d{3}))(?=-|$)/i.exec(trimmedVoiceName)?.[1]
+    : undefined;
+  const languageCode = explicitLanguageCode || derivedLanguageCode || 'en-US';
   try {
     const resp = await cloudVoicePost(
       'https://texttospeech.googleapis.com/v1/text:synthesize',
@@ -303,8 +309,8 @@ export async function synthesizeGoogleCloud(params: {
         body: JSON.stringify({
           input: { text: safeText },
           voice: {
-            languageCode: params.languageCode ?? 'en-US',
-            ...(params.voiceName ? { name: params.voiceName } : {}),
+            languageCode,
+            ...(trimmedVoiceName ? { name: trimmedVoiceName } : {}),
           },
           audioConfig: { audioEncoding: 'MP3' },
         }),

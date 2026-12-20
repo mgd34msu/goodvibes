@@ -151,6 +151,8 @@ export interface WalkState {
   integers: Set<string>;
   /** Variables declared as namerefs (`declare -n` / `typeset -n` / `local -n`). */
   namerefs: Set<string>;
+  /** Case-conversion attributes declared via `declare`/`typeset`/`local` (`-l`, `-u`, `-c`). */
+  varCaseAttrs: Map<string, 'lower' | 'upper' | 'cap'>;
   /** Tracked concrete variable assignments (bounded) so bash arithmetic variable indirection (`x='a[$(cmd)]'; (( x ))`) is resolved. */
   varValues: Map<string, string>;
   /** Variable names whose runtime value is unknown/truncated (`read`, `printf -v`, `mapfile`, `getopts`, >4096 chars). */
@@ -285,6 +287,7 @@ export const cloneWalkState = (state: WalkState): WalkState => ({
   xtraceEnabled: state.xtraceEnabled,
   integers: new Set(state.integers),
   namerefs: new Set(state.namerefs),
+  varCaseAttrs: new Map(state.varCaseAttrs),
   varValues: new Map(state.varValues),
   opaqueVars: new Set(state.opaqueVars),
   varTrackingOverflowed: state.varTrackingOverflowed,
@@ -338,6 +341,7 @@ export const cloneChildProcessState = (state: WalkState): WalkState => {
     xtraceEnabled: false,
     integers: new Set(),
     namerefs: new Set(),
+    varCaseAttrs: new Map(),
     varValues: inheritedVars,
     opaqueVars: inheritedOpaque,
     varTrackingOverflowed: state.varTrackingOverflowed,
@@ -351,6 +355,18 @@ export const cloneChildProcessState = (state: WalkState): WalkState => {
 export const mergeFilesystemWrites = (parent: WalkState, child: WalkState): void => {
   if (child.opaqueWrite) parent.opaqueWrite = true;
   for (const wp of child.writtenPaths) parent.writtenPaths.add(wp);
+};
+
+/** Apply shell `declare`/`typeset`/`local` `-l`/`-u`/`-c` case-conversion attributes. */
+export const applyShellCaseAttr = (
+  value: string,
+  attr: 'lower' | 'upper' | 'cap',
+): readonly string[] => {
+  if (attr === 'lower') return [value.toLowerCase()];
+  if (attr === 'upper') return [value.toUpperCase()];
+  const firstCap = value.length > 0 ? value[0]!.toUpperCase() + value.slice(1).toLowerCase() : value;
+  const wordCap = value.replace(/(^|[^A-Za-z0-9])([A-Za-z])/g, (_, sep: string, ch: string) => `${sep}${ch.toUpperCase()}`);
+  return firstCap === wordCap ? [firstCap] : [firstCap, wordCap];
 };
 
 export const markOpaqueControlFlow = (state: WalkState): void => {

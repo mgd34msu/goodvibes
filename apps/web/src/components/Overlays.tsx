@@ -62,7 +62,7 @@ export function ToastStack(props: {
       {props.toasts.map((t) => (
         <div key={t.id} className={`gv-toast ${t.tone}`}>
           <span>{t.message}</span>
-          <button type="button" className="gv-icon-btn" onClick={() => props.onDismiss(t.id)}>
+          <button type="button" className="gv-icon-btn" aria-label="Dismiss notification" onClick={() => props.onDismiss(t.id)}>
             <X size={13} />
           </button>
         </div>
@@ -215,7 +215,7 @@ export function CommandPalette(props: {
   };
 
   const modal = (
-    <div ref={backdropRef} className="gv-modal-backdrop" onClick={props.onClose}>
+    <div ref={backdropRef} className="gv-modal-backdrop" onClick={() => props.onClose()}>
       <div ref={dialogRef} tabIndex={-1} className="gv-modal gv-palette" role="dialog" aria-modal="true" aria-label="Command Palette" onClick={(e) => e.stopPropagation()}>
         <div className="gv-palette-input-row">
           <Search size={16} />
@@ -329,11 +329,11 @@ export function ShortcutsModal(props: { readonly open: boolean; readonly onClose
     ['?', 'Toggle Keyboard Shortcuts Cheatsheet'],
   ];
   const modal = (
-    <div ref={backdropRef} className="gv-modal-backdrop" onClick={props.onClose}>
+    <div ref={backdropRef} className="gv-modal-backdrop" onClick={() => props.onClose()}>
       <div ref={dialogRef} tabIndex={-1} className="gv-modal" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts" onClick={(e) => e.stopPropagation()}>
         <div className="gv-row-between">
           <h3><Keyboard size={16} /> Keyboard Shortcuts</h3>
-          <button type="button" className="gv-icon-btn" onClick={props.onClose}><X size={16} /></button>
+          <button type="button" className="gv-icon-btn" aria-label="Close keyboard shortcuts" onClick={() => props.onClose()}><X size={16} /></button>
         </div>
         <div className="gv-shortcuts-grid">
           {rows.map(([keys, desc]) => (
@@ -861,7 +861,7 @@ export function ConnectionGate(props: {
               <KeyRound size={13} /> Verify with Passkey
             </button>
             {props.onDismissStepUp && (
-              <button type="button" className="gv-btn" onClick={props.onDismissStepUp}>
+              <button type="button" className="gv-btn" onClick={() => props.onDismissStepUp?.()}>
                 Dismiss
               </button>
             )}
@@ -1231,11 +1231,11 @@ export function ConfirmDialog(props: {
 
   if (!props.open) return null;
   const modal = (
-    <div ref={backdropRef} className="gv-modal-backdrop gv-modal-layer-confirm" onClick={props.onCancel}>
+    <div ref={backdropRef} className="gv-modal-backdrop gv-modal-layer-confirm" onClick={() => props.onCancel()}>
       <div ref={dialogRef} tabIndex={-1} className="gv-modal" role="alertdialog" aria-modal="true" aria-label={props.title} style={{ maxWidth: 420, padding: 18 }} onClick={(e) => e.stopPropagation()}>
         <div className="gv-row-between" style={{ marginBottom: 8 }}>
           <strong>{props.title}</strong>
-          <button type="button" className="gv-icon-btn" aria-label="Close confirmation dialog" onClick={props.onCancel}><X size={15} /></button>
+          <button type="button" className="gv-icon-btn" aria-label="Close confirmation dialog" onClick={() => props.onCancel()}><X size={15} /></button>
         </div>
         <p className="gv-muted" style={{ margin: '0 0 16px' }}>{props.message}</p>
         <div className="gv-row" style={{ justifyContent: 'flex-end' }}>
@@ -1243,7 +1243,7 @@ export function ConfirmDialog(props: {
             type="button"
             className="gv-btn"
             data-modal-initial-focus={props.danger ? 'true' : undefined}
-            onClick={props.onCancel}
+            onClick={() => props.onCancel()}
           >
             Cancel
           </button>
@@ -1251,7 +1251,7 @@ export function ConfirmDialog(props: {
             type="button"
             className={`gv-btn ${props.danger ? 'gv-btn-danger' : 'gv-btn-accent'}`}
             disabled={props.confirmDisabled}
-            onClick={props.onConfirm}
+            onClick={() => props.onConfirm()}
           >
             {props.confirmLabel ?? 'Confirm'}
           </button>

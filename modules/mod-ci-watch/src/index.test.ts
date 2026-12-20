@@ -1,7 +1,14 @@
 import { describe, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
 import { GitHubForgeService, type GitHubFetchLike } from '@goodvibes/forge-github';
 import { detectCiPushInCommand, parseGitHubRemoteSlug, resolveGitPushTarget } from './auto-watch.ts';
-import { CiWatchService } from './index.ts';
+import {
+  CiWatchService,
+  CiWatchValidationError,
+  createCiWatchModule,
+  isCiWatchValidationError,
+  selectLatestGitLabPipelineChecks,
+} from './index.ts';
 
 describe('mod-ci-watch', () => {
   test('reports failing check runs for watched refs', async () => {
@@ -90,5 +97,229 @@ describe('mod-ci-watch', () => {
     expect(overlongOwner.minted).toBe(false);
     const overlongBranch = await svc.autoMintFromCommand(`git push https://github.com/acme/repo ${longSlug}`, process.cwd());
     expect(overlongBranch.minted).toBe(false);
+  });
+
+  test('ci.watch.add and ci.watch.remove register with admin riskClass, policy revocation blocks unpinned continuations, GitLab selects latest pipeline only, dynamic extraSecrets redact write+read, and webhook validation throws CiWatchValidationError', async () => {
+    const db = new Database(':memory:');
+    try {
+      let liveSecrets: string[] = [];
+      const registeredRiskClasses = new Map<string, string>();
+      const mod = createCiWatchModule(
+        () => new CiWatchService(
+          new GitHubForgeService({ token: 't' }),
+          db,
+          {
+            forgeCheckFetcher: async () => [
+              { name: 'gitlab-pipeline-101', status: 'completed', conclusion: 'success', detailsUrl: 'https://gitlab.example/p/101' },
+              { name: 'gitlab-pipeline-100', status: 'completed', conclusion: 'failure', detailsUrl: 'https://gitlab.example/p/100' },
+            ],
+          },
+        ),
+        { getExtraSecrets: () => liveSecrets },
+      );
+      let activeSvc: CiWatchService | null = null;
+      const modWithReady = createCiWatchModule(
+        () => new CiWatchService(
+          new GitHubForgeService({ token: 't' }),
+          db,
+          {
+            forgeCheckFetcher: async () => [
+              { name: 'gitlab-pipeline-101', status: 'completed', conclusion: 'success', detailsUrl: 'https://gitlab.example/p/101' },
+              { name: 'gitlab-pipeline-100', status: 'completed', conclusion: 'failure', detailsUrl: 'https://gitlab.example/p/100' },
+            ],
+          },
+        ),
+        {
+          getExtraSecrets: () => liveSecrets,
+          onReady: (s) => { activeSvc = s; },
+        },
+      );
+      await mod.setup({
+        registerRpc: (reg: { method: string; riskClass: string }) => { registeredRiskClasses.set(reg.method, reg.riskClass); },
+      } as never);
+      expect(registeredRiskClasses.get('ci.watch.add')).toBe('admin');
+      expect(registeredRiskClasses.get('ci.watch.remove')).toBe('admin');
+      await mod.dispose?.();
+
+      await modWithReady.setup({
+        registerRpc: () => {},
+      } as never);
+      const svc = activeSvc!;
+
+      // H-5: GitLab latest pipeline selection prevents older failed pipeline #100 from poisoning passing #101
+      const selected = selectLatestGitLabPipelineChecks([
+        { name: 'gitlab-pipeline-100', status: 'completed', conclusion: 'failure' },
+        { name: 'gitlab-pipeline-101', status: 'completed', conclusion: 'success' },
+      ]);
+      expect(selected.map((c) => c.name)).toEqual(['gitlab-pipeline-101']);
+
+      const glWatch = svc.add('acme', 'app', 'main', { forge: 'gitlab', autoRetire: false });
+      const glRes = await svc.check(glWatch.id);
+      expect(glRes.target.lastStatus).toBe('passing');
+      expect(glRes.target.failingChecks).toEqual([]);
+
+      // H-4: After policy revocation, omitting expectedPolicyRevision or passing stale revision is refused
+      const revWatch = svc.add('acme', 'rev-repo', 'main', { policyRevision: 'v1' });
+      svc.revokeContinuationsForPolicyChange(revWatch.id, 'v2');
+      const unpinned = svc.beginContinuation({ watchId: revWatch.id, failingChecks: ['ci/test'] });
+      expect(unpinned.allowed).toBe(false);
+      expect(unpinned.reason).toContain('Policy revision mismatch');
+      const staleRev = svc.beginContinuation({ watchId: revWatch.id, failingChecks: ['ci/test'], expectedPolicyRevision: 'v1' });
+      expect(staleRev.allowed).toBe(false);
+      const aligned = svc.beginContinuation({ watchId: revWatch.id, failingChecks: ['ci/test'], expectedPolicyRevision: 'v2' });
+      expect(aligned.allowed).toBe(true);
+
+      // M-15: Dynamic extraSecrets redact check names, job log excerpts, persisted DB rows, and live reads
+      const customSecret = ['CUSTOM', 'VAULT', 'NONPREFIX', '987654'].join('_');
+      const lateSecret = ['LATE', 'ADDED', 'VAULT', '112233'].join('_');
+      liveSecrets = [customSecret];
+      const secWatch = svc.add('acme', 'sec-repo', 'main', { forge: 'forgejo' });
+      const ingested = svc.ingestWebhookCheckEvent({
+        forge: 'forgejo',
+        owner: 'acme',
+        repo: 'sec-repo',
+        ref: 'main',
+        checks: [{
+          name: `job-${customSecret}`,
+          status: 'completed',
+          conclusion: 'failure',
+          jobLogExcerpt: `failed with ${customSecret} and ${lateSecret}`,
+        }],
+      });
+      expect(ingested.checks[0]!.name).not.toContain(customSecret);
+      expect(ingested.checks[0]!.jobLogExcerpt).not.toContain(customSecret);
+      const dbRow = db.query<{ last_job_log_excerpt: string | null }, [string]>(
+        'SELECT last_job_log_excerpt FROM mod_ci_watch_targets WHERE id = ?',
+      ).get(secWatch.id);
+      expect(dbRow?.last_job_log_excerpt ?? '').not.toContain(customSecret);
+      // Newly added vault secret is also redacted on read
+      liveSecrets = [customSecret, lateSecret];
+      expect(svc.get(secWatch.id)?.lastJobLogExcerpt ?? '').not.toContain(lateSecret);
+      expect(svc.list().find((t) => t.id === secWatch.id)?.lastJobLogExcerpt ?? '').not.toContain(lateSecret);
+
+      // L-17: Malformed webhook ref/slug throws typed CiWatchValidationError (statusCode 400)
+      let caughtErr: unknown;
+      try {
+        svc.ingestWebhookCheckEvent({
+          forge: 'gitlab',
+          owner: 'acme',
+          repo: 'sec-repo',
+          ref: '../bad-ref',
+          checks: [],
+        });
+      } catch (err) {
+        caughtErr = err;
+      }
+      expect(isCiWatchValidationError(caughtErr)).toBe(true);
+      expect((caughtErr as CiWatchValidationError).statusCode).toBe(400);
+
+      await modWithReady.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('incremental webhook re-redacts persisted failingChecks against newly added extraSecrets and redacts returned/onFailure targets', async () => {
+    const db = new Database(':memory:');
+    try {
+      const lateCheckSecret = ['LATE', 'CHECK', 'SECRET', '424242'].join('_');
+      let liveSecrets: string[] = [];
+      let resolveWatch2Callback!: (snap: { readonly failingChecks: readonly string[]; readonly lastJobLogExcerpt?: string | undefined }) => void;
+      const watch2CallbackP = new Promise<{ readonly failingChecks: readonly string[]; readonly lastJobLogExcerpt?: string | undefined }>((r) => {
+        resolveWatch2Callback = r;
+      });
+      let watch2Id = '';
+
+      const svc = new CiWatchService(undefined, db, {
+        getExtraSecrets: () => liveSecrets,
+        onFailure: (target) => {
+          if (target.id === watch2Id) {
+            resolveWatch2Callback({
+              failingChecks: [...target.failingChecks],
+              lastJobLogExcerpt: target.lastJobLogExcerpt,
+            });
+          }
+        },
+      });
+
+      const watch = svc.add('acme', 'inc-redaction', 'main', { forge: 'forgejo' });
+
+      // Step 1: Persist a failing check before `lateCheckSecret` is registered in extraSecrets
+      svc.ingestWebhookCheckEvent({
+        forge: 'forgejo',
+        owner: 'acme',
+        repo: 'inc-redaction',
+        ref: 'main',
+        complete: true,
+        checks: [{
+          name: `lint-${lateCheckSecret}`,
+          status: 'completed',
+          conclusion: 'failure',
+          jobLogExcerpt: `err=${lateCheckSecret}`,
+        }],
+      });
+
+      // Step 2: Register `lateCheckSecret` in extraSecrets, then receive an incremental (`complete: false`) webhook
+      liveSecrets = [lateCheckSecret];
+      const incAdded = svc.ingestWebhookCheckEvent({
+        forge: 'forgejo',
+        owner: 'acme',
+        repo: 'inc-redaction',
+        ref: 'main',
+        complete: false,
+        checks: [{
+          name: 'unit-tests',
+          status: 'completed',
+          conclusion: 'failure',
+        }],
+      });
+      expect(incAdded.matched).toHaveLength(1);
+      expect(incAdded.matched[0]!.failingChecks.join(',')).not.toContain(lateCheckSecret);
+      expect(incAdded.matched[0]!.lastJobLogExcerpt ?? '').not.toContain(lateCheckSecret);
+
+      // Step 3: Incremental passing check for the originally-failing check name matches its re-redacted form and clears it
+      const incCleared = svc.ingestWebhookCheckEvent({
+        forge: 'forgejo',
+        owner: 'acme',
+        repo: 'inc-redaction',
+        ref: 'main',
+        complete: false,
+        checks: [{
+          name: `lint-${lateCheckSecret}`,
+          status: 'completed',
+          conclusion: 'success',
+        }],
+      });
+      expect(incCleared.matched[0]!.failingChecks).toEqual(['unit-tests']);
+
+      // Step 4: Verify onFailure receives redacted target when transitioning from pending -> failing with newly added extraSecret
+      const watch2 = svc.add('acme', 'inc-redaction-2', 'main', { forge: 'forgejo' });
+      watch2Id = watch2.id;
+      const transition = svc.ingestWebhookCheckEvent({
+        forge: 'forgejo',
+        owner: 'acme',
+        repo: 'inc-redaction-2',
+        ref: 'main',
+        complete: false,
+        checks: [{
+          name: `build-${lateCheckSecret}`,
+          status: 'completed',
+          conclusion: 'failure',
+          jobLogExcerpt: `leaked ${lateCheckSecret}`,
+        }],
+      });
+      expect(transition.newlyFailing).toHaveLength(1);
+      expect(transition.newlyFailing[0]!.id).toBe(watch2.id);
+      expect(transition.newlyFailing[0]!.failingChecks.join(',')).not.toContain(lateCheckSecret);
+      const lastCallback = await watch2CallbackP;
+      expect(lastCallback.failingChecks.length).toBe(1);
+      expect(lastCallback.failingChecks.join(',')).not.toContain(lateCheckSecret);
+      expect(lastCallback.lastJobLogExcerpt ?? '').not.toContain(lateCheckSecret);
+
+      expect(watch.id).toBeTruthy();
+      svc.dispose();
+    } finally {
+      db.close();
+    }
   });
 });

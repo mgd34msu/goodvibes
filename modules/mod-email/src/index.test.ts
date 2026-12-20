@@ -1,8 +1,17 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import * as net from 'node:net';
+import { EventEmitter } from 'node:events';
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { EmailService, fetchRecentViaImap } from './index.ts';
+import {
+  createEmailModule,
+  EmailService,
+  extractGmailBody,
+  fetchRecentViaImap,
+  runSingleFlight,
+  type GmailMessagePart,
+  type SingleFlightEntry,
+} from './index.ts';
 
 describe('mod-email', () => {
   test('ingests inbound mail with card redaction, marks session exposed on read, and sends outbound', async () => {
@@ -259,6 +268,250 @@ describe('mod-email', () => {
       const resolved = await svc.accounts.readCredentialsStrictAsync('legit-op-gmail');
       expect(resolved.unresolvedFields).toEqual([]);
       expect(resolved.credentials?.refreshToken).toBe('resolved-op-refresh-tok');
+    } finally {
+      db.close();
+    }
+  });
+
+  test('runSingleFlight evicts aborted entry immediately, extractGmailBody bounds deep recursion, and email tools enforce caller/known session checks without ephemeral exposure pollution', async () => {
+    // M-10: runSingleFlight evicts aborted entry immediately so a subsequent caller does not inherit the abort error
+    const map = new Map<string, SingleFlightEntry<string>>();
+    let attempts = 0;
+    let releaseFirst!: () => void;
+    const firstAbort = new AbortController();
+    const p1 = runSingleFlight(
+      map,
+      'acc_1',
+      async (sig) => {
+        attempts += 1;
+        if (attempts === 1) {
+          await new Promise<void>((resolve) => { releaseFirst = resolve; });
+          if (sig.aborted) throw new Error('first aborted');
+          return 'first';
+        }
+        return 'second-fresh';
+      },
+      firstAbort.signal,
+    );
+    firstAbort.abort(new Error('tick timeout'));
+    await expect(p1).rejects.toThrow(/tick timeout/);
+    // Before first promise even unwinds, second caller MUST start a fresh flight and succeed
+    const p2 = runSingleFlight(map, 'acc_1', async () => {
+      attempts += 1;
+      return 'second-fresh';
+    });
+    expect(await p2).toBe('second-fresh');
+    expect(attempts).toBe(2);
+    releaseFirst();
+
+    // L-13: Deeply nested Gmail parts (depth 2000) do not throw RangeError
+    let deep: GmailMessagePart = { mimeType: 'text/plain', body: { data: Buffer.from('deep-leaf').toString('base64url') } };
+    for (let i = 0; i < 2_000; i += 1) {
+      deep = { mimeType: 'multipart/mixed', parts: [deep] };
+    }
+    expect(extractGmailBody(deep, 'fallback-snippet')).toBe('fallback-snippet');
+
+    // M-5: email_list and email_read enforce resolveCallerSessionId & isKnownSession and never pollute ExposureTracker
+    const db = new Database(':memory:');
+    try {
+      const exposure = new ExposureTracker();
+      const known = new Set(['owner_sess']);
+      let callerSession: string | undefined = 'peer_sess';
+      const tools = new Map<string, (input: unknown, ctx?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }>>();
+      const mod = createEmailModule(db, exposure, undefined, {
+        isNonOwnerSession: (sid) => sid === 'peer_sess',
+        isKnownSession: (sid) => known.has(sid),
+        resolveCallerSessionId: () => callerSession,
+      });
+      await mod.setup({
+        registerRpc: () => {},
+        registerTool: (t: { name: string; execute: (i: unknown, c?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }> }) => {
+          tools.set(t.name, t.execute);
+        },
+      } as never);
+      const svc = new EmailService(db, exposure, undefined, { isKnownSession: (sid) => known.has(sid) });
+      const mail = svc.ingestInbound({ fromAddr: 'ext@example.test', toAddr: 'me@local.test', subject: 'Hello', body: 'Body' });
+      const listTool = tools.get('email_list')!;
+      const readTool = tools.get('email_read')!;
+
+      expect((await listTool({}, {})).isError).toBe(true);
+      expect((await readTool({ id: mail.id }, {})).isError).toBe(true);
+      callerSession = undefined;
+      expect((await listTool({}, { sessionId: 'mcp_ephemeral' })).isError).toBe(true);
+      expect((await readTool({ id: mail.id }, { sessionId: 'mcp_ephemeral' })).isError).toBe(true);
+      expect(exposure.hasAnyExposed()).toBe(false);
+
+      expect((await readTool({ id: mail.id }, { sessionId: 'owner_sess' })).isError).toBeFalsy();
+      expect(exposure.isExposed('owner_sess')).toBe(true);
+      await mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('IMAP buffer-limit fallback preserves UID/FLAGS across unsolicited untagged responses and aborts on UIDVALIDITY rotation', async () => {
+    const createMockImapSocket = (
+      responder: (cmd: string, emitData: (chunk: string) => void) => void,
+    ): net.Socket => {
+      const ee = new EventEmitter() as unknown as net.Socket;
+      let destroyed = false;
+      const rec = ee as unknown as Record<string, unknown>;
+      rec['destroyed'] = false;
+      rec['pause'] = () => ee;
+      rec['resume'] = () => ee;
+      rec['write'] = (data: string) => {
+        if (destroyed) return false;
+        const lines = data.split(/\r?\n/).filter(Boolean);
+        queueMicrotask(() => {
+          for (const line of lines) {
+            if (destroyed) break;
+            responder(line, (chunk) => {
+              if (!destroyed) ee.emit('data', Buffer.from(chunk, 'utf8'));
+            });
+          }
+        });
+        return true;
+      };
+      rec['destroy'] = () => {
+        destroyed = true;
+        rec['destroyed'] = true;
+        return ee;
+      };
+      queueMicrotask(() => {
+        if (!destroyed) ee.emit('data', Buffer.from('* OK IMAP ready\r\n', 'utf8'));
+      });
+      return ee;
+    };
+
+    // 1. Unsolicited `* 10 EXISTS` before `* 1 FETCH` must NOT corrupt UID or FLAGS during fallback
+    let connCount = 0;
+    const msgs = await fetchRecentViaImap({
+      host: 'imap.example.test',
+      port: 993,
+      user: 'u@example.test',
+      pass: 'p',
+      sinceUid: 10,
+      socketFactory: async () => {
+        connCount += 1;
+        const idx = connCount;
+        return createMockImapSocket((cmd, emit) => {
+          if (cmd.startsWith('A1 LOGIN')) emit('A1 OK logged in\r\n');
+          else if (cmd.startsWith('A2 SELECT')) emit('* 1 EXISTS\r\n* OK [UIDVALIDITY 42]\r\nA2 OK selected\r\n');
+          else if (cmd.startsWith('A2U UID FETCH')) emit('* 1 FETCH (UID 11)\r\nA2U OK done\r\n');
+          else if (cmd.startsWith('A3 UID FETCH') && idx === 1) {
+            // Trigger buffer cap on initial batch fetch (>256 KiB single line)
+            emit(`* 1 FETCH (UID 11 BODYSTRUCTURE (${'A'.repeat(300_000)}))\r\nA3 OK done\r\n`);
+          } else if (cmd.startsWith('A3 UID FETCH') && idx === 2) {
+            const hdr = 'From: alice@example.test\r\nTo: u@example.test\r\nSubject: Hi\r\n\r\n';
+            const body = 'Fallback body text';
+            emit(
+              `* 10 EXISTS\r\n* OK [ALERT] mailbox updated\r\n`
+              + `* 1 FETCH (UID 11 FLAGS (\\Seen \\Flagged) BODY[HEADER.FIELDS (FROM TO SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE CONTENT-TRANSFER-ENCODING)]<0> {${hdr.length}}\r\n${hdr}`
+              + ` BODY[TEXT]<0> {${body.length}}\r\n${body})\r\nA3 OK done\r\n`,
+            );
+          } else if (cmd.startsWith('A9 LOGOUT')) emit('A9 OK bye\r\n');
+        });
+      },
+    });
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]!.uid).toBe(11);
+    expect(msgs[0]!.flags).toEqual(['\\Seen', '\\Flagged']);
+    expect(msgs[0]!.uidValidity).toBe(42);
+
+    // 2. UIDVALIDITY rotation on fallback reconnect must fail closed instead of returning stale-UIDVALIDITY mail
+    let rotConn = 0;
+    await expect(
+      fetchRecentViaImap({
+        host: 'imap.example.test',
+        port: 993,
+        user: 'u@example.test',
+        pass: 'p',
+        sinceUid: 10,
+        socketFactory: async () => {
+          rotConn += 1;
+          const idx = rotConn;
+          return createMockImapSocket((cmd, emit) => {
+            if (cmd.startsWith('A1 LOGIN')) emit('A1 OK logged in\r\n');
+            else if (cmd.startsWith('A2 SELECT')) {
+              const uv = idx === 1 ? 42 : 99;
+              emit(`* 1 EXISTS\r\n* OK [UIDVALIDITY ${uv}]\r\nA2 OK selected\r\n`);
+            } else if (cmd.startsWith('A2U UID FETCH')) emit('* 1 FETCH (UID 11)\r\nA2U OK done\r\n');
+            else if (cmd.startsWith('A3 UID FETCH') && idx === 1) {
+              emit(`* 1 FETCH (UID 11 BODYSTRUCTURE (${'A'.repeat(300_000)}))\r\nA3 OK done\r\n`);
+            }
+          });
+        },
+      }),
+    ).rejects.toThrow(/UIDVALIDITY rotated/i);
+  });
+
+  test('multi-account background polling does not starve account #3 when accounts #1 and #2 hang/fail', async () => {
+    const db = new Database(':memory:');
+    try {
+      const secrets = new Map<string, string>();
+      const secretStore = {
+        get: (k: string) => secrets.get(k),
+        set: (k: string, v: string) => { secrets.set(k, v); },
+        delete: (k: string) => secrets.delete(k),
+      };
+      const svc = new EmailService(db, undefined, undefined, { secretStore });
+      for (const id of ['acc_hang_1', 'acc_hang_2', 'acc_healthy_3']) {
+        svc.accounts.registerAccount({
+          id,
+          label: id,
+          provider: 'gmail-oauth',
+          emailAddress: `${id}@example.test`,
+          credentials: { accessToken: 'tok', expiresAt: Date.now() + 3_600_000 },
+        });
+      }
+      const syncedAccounts: string[] = [];
+      let releaseHangs!: () => void;
+      const hangGate = new Promise<void>((resolve) => { releaseHangs = resolve; });
+      const origSyncAccount = svc.syncAccount.bind(svc);
+      (svc as unknown as { syncAccount: typeof origSyncAccount }).syncAccount = async (accountId, _limit, signal) => {
+        if (accountId === 'acc_healthy_3') {
+          syncedAccounts.push(accountId);
+          return { synced: 1, provider: 'gmail-oauth' };
+        }
+        await new Promise<void>((_resolve, reject) => {
+          const onAbort = (): void => reject(new Error('account hung'));
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
+          signal?.addEventListener('abort', onAbort, { once: true });
+          void hangGate.then(() => {
+            signal?.removeEventListener('abort', onAbort);
+            reject(new Error('account failed'));
+          });
+        });
+        return { synced: 0, provider: 'gmail-oauth' };
+      };
+
+      let capturedTick: ((signal: AbortSignal) => Promise<void>) | undefined;
+      svc.supervisor.startPolling = (_intervalMs, tick) => {
+        capturedTick = tick;
+      };
+      svc.startAutoSync(60_000);
+      expect(capturedTick).toBeDefined();
+
+      const tickAc = new AbortController();
+      const tickPromise = capturedTick!(tickAc.signal);
+      // Release the hanging accounts with failure after healthy #3 runs concurrently
+      releaseHangs();
+      await tickPromise;
+      expect(syncedAccounts).toEqual(['acc_healthy_3']);
+
+      // On the second tick, healthy account #3 is prioritized ahead of backed-off failing accounts #1 and #2
+      const tick2Attempted: string[] = [];
+      (svc as unknown as { syncAccount: typeof origSyncAccount }).syncAccount = async (accountId) => {
+        tick2Attempted.push(accountId);
+        return { synced: 0, provider: 'gmail-oauth' };
+      };
+      await capturedTick!(new AbortController().signal);
+      expect(tick2Attempted).toEqual(['acc_healthy_3']);
+
+      svc.dispose();
     } finally {
       db.close();
     }

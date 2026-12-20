@@ -66,6 +66,7 @@ function validateLinearUrl(raw: string): string {
 export interface LinearTrackerServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
+  readonly hasVaultKey?: ((key: string) => boolean) | undefined;
 }
 
 export class LinearTrackerService {
@@ -87,20 +88,30 @@ export class LinearTrackerService {
   }
 
   private async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
+    const vaultHasKey = Boolean(this.options?.hasVaultKey?.('LINEAR_API_KEY'));
     const rawVaultKey = this.options?.vaultSecretResolver?.('LINEAR_API_KEY');
     const rawEnvKey = this.env['LINEAR_API_KEY'];
     if (rawVaultKey !== undefined && /[\r\n\0]/.test(rawVaultKey)) {
       throw new Error('LINEAR_API_KEY contains invalid control characters');
     }
     const vaultKey = rawVaultKey?.trim();
+    if (vaultHasKey && !vaultKey) {
+      throw new Error('LINEAR_API_KEY is configured in the vault but could not be resolved (check external secret provider)');
+    }
     const keyFromVault = Boolean(vaultKey);
     const apiKey = assertResolvedToken(keyFromVault ? rawVaultKey : rawEnvKey, 'LINEAR_API_KEY');
+    const vaultHasUrl = Boolean(this.options?.hasVaultKey?.('LINEAR_API_URL'));
     const rawVaultUrl = this.options?.vaultSecretResolver?.('LINEAR_API_URL');
     const rawEnvUrl = this.env['LINEAR_API_URL'];
     if (rawVaultUrl !== undefined && /[\r\n\0]/.test(rawVaultUrl)) {
       throw new Error('LINEAR_API_URL contains invalid control characters');
     }
     const vaultUrl = rawVaultUrl?.trim();
+    if (vaultHasUrl && !vaultUrl) {
+      throw new Error(
+        'LINEAR_API_URL is configured in the vault but could not be resolved (check external secret provider); refusing to fall back to https://api.linear.app/graphql',
+      );
+    }
     const envUrl = rawEnvUrl?.trim();
     if (keyFromVault && !vaultUrl && envUrl) {
       throw new Error(
@@ -302,7 +313,7 @@ export function createLinearTrackerModule(
     manifest: {
       id: 'tracker-linear',
       name: 'Linear Issue Tracker',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'List, create, and update Linear issues via the Linear GraphQL API',
       capabilities: ['linear.issues.list', 'linear.issues.create', 'linear.issues.update'],
@@ -433,19 +444,31 @@ export function createLinearTrackerModule(
         activityLabel: () => 'Querying Linear issues',
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-          if (options?.isNonOwnerSession?.(toolSessionId)) {
+          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
+          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused linear_issues: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId || callerSessionId;
+          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
             return {
               output: 'Refused linear_issues: non-owner / peer-exposed session cannot access owner Linear credentials.',
+              isError: true,
+            };
+          }
+          if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
+            return {
+              output: `Refused linear_issues: unknown or closed sessionId "${effectiveSessionId}".`,
               isError: true,
             };
           }
           const p = i as { teamKey?: string; limit?: number };
           const issues = await service.listIssues(p);
           const output = issues.map((x) => `- ${x.identifier} [${x.state}]: ${x.title}`).join('\n') || '(no issues)';
-          if (toolSessionId) {
-            const origin = `linear:${p.teamKey?.trim() || 'all'}`;
-            options?.exposure?.record(toolSessionId, 'linear', origin);
-            options?.taintLedger?.recordRead(toolSessionId, 'linear', origin, output);
+          if (effectiveSessionId) {
+            recordRead(effectiveSessionId, `linear:${p.teamKey?.trim() || 'all'}`, output);
           }
           return { output, detail: `${issues.length} issues` };
         },

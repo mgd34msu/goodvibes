@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { RiskClass } from '@goodvibes/contracts';
 import { inferProviderFamily } from '@goodvibes/driver-core';
@@ -438,7 +438,17 @@ export class DaemonPluginHost {
   private readonly activatedHookPackBundles = new Map<string, ActivatedHookPackBundle>();
   private readonly activatedPolicyPackBundles = new Map<string, ActivatedPolicyPackBundle>();
   private readonly logs: DaemonPluginLogEntry[] = [];
+  private pendingOp: Promise<void> = Promise.resolve();
   private disposed = false;
+
+  private enqueueOp<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.pendingOp.then(fn);
+    this.pendingOp = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   constructor(options: DaemonPluginHostOptions) {
     this.hostOptions = options;
@@ -460,8 +470,15 @@ export class DaemonPluginHost {
   private loadPersistedSkillBundleState(): void {
     try {
       if (!existsSync(this.skillBundleStatePath)) return;
-      const parsed = JSON.parse(readFileSync(this.skillBundleStatePath, 'utf8')) as Partial<PersistedSkillBundleState>;
-      if (parsed.ownedSkillIdsByBundle && typeof parsed.ownedSkillIdsByBundle === 'object') {
+      const rawBytes = readRegularFileNoFollow(this.skillBundleStatePath, 1024 * 1024);
+      const parsedRaw: unknown = JSON.parse(rawBytes.toString('utf8'));
+      if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) return;
+      const parsed = parsedRaw as Partial<PersistedSkillBundleState>;
+      if (
+        parsed.ownedSkillIdsByBundle
+        && typeof parsed.ownedSkillIdsByBundle === 'object'
+        && !Array.isArray(parsed.ownedSkillIdsByBundle)
+      ) {
         for (const [bundleId, ids] of Object.entries(parsed.ownedSkillIdsByBundle)) {
           if (Array.isArray(ids)) {
             const clean = ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
@@ -475,7 +492,7 @@ export class DaemonPluginHost {
         }
       }
     } catch {
-      // Ignore corrupt/missing persisted state file
+      // Ignore corrupt/missing/symlink persisted state file
     }
   }
 
@@ -667,22 +684,35 @@ export class DaemonPluginHost {
             }
           }
           const normalizedIdLower = model.id.trim().toLowerCase();
+          const normalizedQualified = claimedProvider !== undefined ? `${claimedProvider}/${normalizedIdLower}` : undefined;
           for (const existingVm of this.virtualModels.values()) {
-            if (existingVm.pluginId === model.pluginId) continue;
-            if (
-              claimedProvider !== undefined
-              && existingVm.providerName?.trim().toLowerCase() === claimedProvider
-              && existingVm.id.trim().toLowerCase() === normalizedIdLower
-            ) {
+            const existingIdLower = existingVm.id.trim().toLowerCase();
+            const existingProviderLower = existingVm.providerName?.trim().toLowerCase();
+            const existingQualified = existingProviderLower !== undefined ? `${existingProviderLower}/${existingIdLower}` : undefined;
+            const collides =
+              existingIdLower === normalizedIdLower
+              || (normalizedQualified !== undefined && (existingIdLower === normalizedQualified || existingQualified === normalizedQualified))
+              || (existingQualified !== undefined && existingQualified === normalizedIdLower);
+            if (!collides) continue;
+            if (existingVm.pluginId !== model.pluginId) {
               throw new Error(
-                `Plugin "${model.pluginId}" cannot register virtual model "${claimedProvider}/${model.id}": already registered by plugin "${existingVm.pluginId}".`,
+                `Plugin "${model.pluginId}" cannot register virtual model "${claimedProvider ? `${claimedProvider}/` : ''}${model.id}": already registered by plugin "${existingVm.pluginId}".`,
+              );
+            }
+            if (existingVm.id !== model.id) {
+              throw new Error(
+                `Plugin "${model.pluginId}" cannot register duplicate virtual model "${model.id}" (conflicts with "${existingVm.id}").`,
               );
             }
           }
-          this.virtualModels.set(`${model.pluginId}:${model.id}`, model);
+          this.virtualModels.set(`${model.pluginId}:${normalizedIdLower}`, model);
         },
         unregisterVirtualModel: (id, pluginId) => {
-          this.virtualModels.delete(`${pluginId}:${id}`);
+          const normalizedIdLower = id.trim().toLowerCase();
+          this.virtualModels.delete(`${pluginId}:${normalizedIdLower}`);
+          if (normalizedIdLower !== id) {
+            this.virtualModels.delete(`${pluginId}:${id}`);
+          }
         },
         registerGatewayMethod: (method) => {
           this.gatewayMethods.set(`${method.pluginId}:${method.id}`, method);
@@ -702,10 +732,28 @@ export class DaemonPluginHost {
           this.channelPlugins.delete(`${pluginId}:${id}`);
         },
         registerPanel: (panel) => {
-          this.panels.set(`${panel.pluginId}:${panel.id}`, panel);
+          const lowerPanelId = panel.id.trim().toLowerCase();
+          for (const existing of this.panels.values()) {
+            if (existing.id.trim().toLowerCase() !== lowerPanelId) continue;
+            if (existing.pluginId !== panel.pluginId) {
+              throw new Error(
+                `Plugin "${panel.pluginId}" cannot register panel "${panel.id}": already registered by plugin "${existing.pluginId}".`,
+              );
+            }
+            if (existing.id !== panel.id) {
+              throw new Error(
+                `Plugin "${panel.pluginId}" cannot register duplicate panel "${panel.id}" (conflicts with "${existing.id}").`,
+              );
+            }
+          }
+          this.panels.set(`${panel.pluginId}:${lowerPanelId}`, panel);
         },
         unregisterPanel: (id, pluginId) => {
-          this.panels.delete(`${pluginId}:${id}`);
+          const lowerPanelId = id.trim().toLowerCase();
+          this.panels.delete(`${pluginId}:${lowerPanelId}`);
+          if (lowerPanelId !== id) {
+            this.panels.delete(`${pluginId}:${id}`);
+          }
         },
         onEvent: (sub) => {
           let set = this.eventSubscriptions.get(sub.pluginId);
@@ -1087,18 +1135,25 @@ export class DaemonPluginHost {
           policyGate.setPolicyPackRules(`${bundle.id}__probe`, [], [nr], { trustTier });
           policyGate.clearPolicyPackRules(`${bundle.id}__probe`);
           validNeverRun.push(nr);
-        } catch {
+        } catch (probeErr) {
           policyGate.clearPolicyPackRules(`${bundle.id}__probe`);
+          this.recordLog(
+            bundle.id,
+            'warn',
+            `Rejected policy-pack neverRun pattern "${nr.label}": ${probeErr instanceof Error ? probeErr.message : String(probeErr)}`,
+          );
         }
       }
       try {
         policyGate.setPolicyPackRules(bundle.id, packRules, validNeverRun, { trustTier });
       } catch (err) {
+        this.activatedPolicyPackBundles.delete(bundle.id);
         this.recordLog(
           bundle.id,
           'warn',
           `Failed applying policy-pack "${bundle.id}": ${err instanceof Error ? err.message : String(err)}`,
         );
+        throw err;
       }
     }
     this.recordLog(bundle.id, 'info', `Activated policy-pack bundle "${bundle.id}" (${bundle.rules.length} rules)`);
@@ -1237,10 +1292,17 @@ export class DaemonPluginHost {
     }
     const commandKey = normalizedName.toLowerCase();
     const existing = this.commands.get(commandKey);
-    if (existing && existing.pluginId !== cmd.pluginId) {
-      throw new Error(
-        `Plugin "${cmd.pluginId}" cannot register command "${normalizedName}": already registered by plugin "${existing.pluginId}".`,
-      );
+    if (existing) {
+      if (existing.pluginId !== cmd.pluginId) {
+        throw new Error(
+          `Plugin "${cmd.pluginId}" cannot register command "${normalizedName}": already registered by plugin "${existing.pluginId}".`,
+        );
+      }
+      if (existing.name !== normalizedName) {
+        throw new Error(
+          `Plugin "${cmd.pluginId}" cannot register duplicate command "${normalizedName}" (conflicts with "${existing.name}").`,
+        );
+      }
     }
     const wrapped: DaemonPluginCommand = {
       pluginId: cmd.pluginId,
@@ -1300,9 +1362,34 @@ export class DaemonPluginHost {
    * Load all eligible installed plugin and non-plugin bundles on startup without throwing on per-plugin errors/quarantine.
    */
   async loadAll(): Promise<readonly PluginRuntimeStatus[]> {
-    if (this.disposed) return [];
-    try {
-      const statuses = await this.host.loadAll();
+    return this.enqueueOp(async () => {
+      if (this.disposed) return [];
+      try {
+        const statuses = await this.host.loadAll();
+        this.reconcileStaleSkillBundles();
+        for (const st of statuses) {
+          if (st.state === 'quarantined' || st.state === 'error') {
+            this.recordLog(st.id, 'warn', `Plugin "${st.id}" ${st.state}${st.reason ? `: ${st.reason}` : ''}`);
+          }
+        }
+        return statuses;
+      } catch (err) {
+        this.recordLog('plugin-host', 'error', `Failed to load plugins: ${err instanceof Error ? err.message : String(err)}`);
+        return this.getStatus();
+      }
+    });
+  }
+
+  /**
+   * Atomically reload all installed plugins and non-plugin bundles in fresh QuickJS-WASM sandboxes.
+   */
+  async reload(): Promise<readonly PluginRuntimeStatus[]> {
+    return this.enqueueOp(async () => {
+      if (this.disposed) {
+        throw new Error('DaemonPluginHost has been disposed.');
+      }
+      this.cancelPendingPromptsForPlugin();
+      const statuses = await this.host.reload();
       this.reconcileStaleSkillBundles();
       for (const st of statuses) {
         if (st.state === 'quarantined' || st.state === 'error') {
@@ -1310,59 +1397,38 @@ export class DaemonPluginHost {
         }
       }
       return statuses;
-    } catch (err) {
-      this.recordLog('plugin-host', 'error', `Failed to load plugins: ${err instanceof Error ? err.message : String(err)}`);
-      return this.getStatus();
-    }
-  }
-
-  /**
-   * Atomically reload all installed plugins and non-plugin bundles in fresh QuickJS-WASM sandboxes.
-   */
-  async reload(): Promise<readonly PluginRuntimeStatus[]> {
-    if (this.disposed) {
-      throw new Error('DaemonPluginHost has been disposed.');
-    }
-    this.cancelPendingPromptsForPlugin();
-    const statuses = await this.host.reload();
-    this.reconcileStaleSkillBundles();
-    for (const st of statuses) {
-      if (st.state === 'quarantined' || st.state === 'error') {
-        this.recordLog(st.id, 'warn', `Plugin "${st.id}" ${st.state}${st.reason ? `: ${st.reason}` : ''}`);
-      }
-    }
-    return statuses;
+    });
   }
 
   /**
    * Immediately unload a single plugin or non-plugin bundle, freeing its QuickJS WASM VM immediately.
    */
   async unloadPlugin(pluginId: string): Promise<boolean> {
-    if (this.disposed) return false;
-    this.cancelPendingPromptsForPlugin(pluginId);
-    return this.host.unloadPlugin(pluginId);
+    return this.enqueueOp(async () => {
+      if (this.disposed) return false;
+      this.cancelPendingPromptsForPlugin(pluginId);
+      return this.host.unloadPlugin(pluginId);
+    });
   }
 
   /**
    * Unload a specific plugin (or all active plugins/bundles when `pluginId` is omitted),
-   * freeing QuickJS WASM VMs immediately via `PluginRuntimeHost.unloadPlugin(id)`.
+   * serialized behind `pendingOp` so concurrent `reload()`/`loadAll()` cannot race teardown.
    */
   async unload(pluginId?: string): Promise<{ readonly unloaded: readonly string[]; readonly statuses: readonly PluginRuntimeStatus[] }> {
-    if (this.disposed) {
-      return { unloaded: [], statuses: [] };
-    }
-    this.cancelPendingPromptsForPlugin(pluginId);
-    const targets = pluginId
-      ? [pluginId]
-      : this.host.getStatus().map((s) => `${s.kind}:${s.id}`);
-    const unloaded: string[] = [];
-    for (const id of targets) {
-      const removed = await this.host.unloadPlugin(id);
-      if (removed) {
-        unloaded.push(id);
+    return this.enqueueOp(async () => {
+      if (this.disposed) {
+        return { unloaded: [], statuses: [] };
       }
-    }
-    return { unloaded, statuses: this.getStatus() };
+      this.cancelPendingPromptsForPlugin(pluginId);
+      if (pluginId) {
+        const removed = await this.host.unloadPlugin(pluginId);
+        return { unloaded: removed ? [pluginId] : [], statuses: this.getStatus() };
+      }
+      const rawUnloaded = await this.host.unloadAll();
+      const unloaded = rawUnloaded.map((id) => (id.includes(':') ? id : `plugin:${id}`));
+      return { unloaded, statuses: this.getStatus() };
+    });
   }
 
   /**
@@ -1669,39 +1735,77 @@ export class DaemonPluginHost {
       }
       return true;
     };
-    // Match in strict multi-pass precedence so bare IDs or provider aliases can never shadow
-    // another plugin's explicitly qualified `plugin:<pluginId>/<id>` / `plugin:<pluginId>:<id>` / `<pluginId>/<id>` selector.
+    // Match in strict multi-pass precedence (case-insensitively normalized matching PluginRuntimeHost)
+    // so bare IDs or provider aliases can never shadow another plugin's explicitly qualified selector.
+    const trimmedLower = trimmed.toLowerCase();
     let found: PluginRuntimeVirtualModelRegistration | undefined;
-    for (const vm of this.virtualModels.values()) {
-      if (
-        (`plugin:${vm.pluginId}/${vm.id}` === trimmed || `plugin:${vm.pluginId}:${vm.id}` === trimmed)
-        && isEligibleVm(vm)
-      ) {
-        found = vm;
-        break;
+    if (trimmedLower.startsWith('plugin:')) {
+      for (const vm of this.virtualModels.values()) {
+        if (
+          (`plugin:${vm.pluginId}/${vm.id}` === trimmed || `plugin:${vm.pluginId}:${vm.id}` === trimmed)
+          && isEligibleVm(vm)
+        ) {
+          found = vm;
+          break;
+        }
       }
-    }
-    if (!found) {
+      if (!found) {
+        for (const vm of this.virtualModels.values()) {
+          if (
+            (`plugin:${vm.pluginId}/${vm.id}`.toLowerCase() === trimmedLower
+              || `plugin:${vm.pluginId}:${vm.id}`.toLowerCase() === trimmedLower)
+            && isEligibleVm(vm)
+          ) {
+            found = vm;
+            break;
+          }
+        }
+      }
+    } else {
       for (const vm of this.virtualModels.values()) {
         if (`${vm.pluginId}/${vm.id}` === trimmed && isEligibleVm(vm)) {
           found = vm;
           break;
         }
       }
-    }
-    if (!found) {
-      for (const vm of this.virtualModels.values()) {
-        if (vm.providerName !== undefined && `${vm.providerName}/${vm.id}` === trimmed && isEligibleVm(vm)) {
-          found = vm;
-          break;
+      if (!found) {
+        for (const vm of this.virtualModels.values()) {
+          if (`${vm.pluginId}/${vm.id}`.toLowerCase() === trimmedLower && isEligibleVm(vm)) {
+            found = vm;
+            break;
+          }
         }
       }
-    }
-    if (!found) {
-      for (const vm of this.virtualModels.values()) {
-        if (vm.id === trimmed && isEligibleVm(vm)) {
-          found = vm;
-          break;
+      if (!found) {
+        for (const vm of this.virtualModels.values()) {
+          if (vm.providerName !== undefined && `${vm.providerName}/${vm.id}` === trimmed && isEligibleVm(vm)) {
+            found = vm;
+            break;
+          }
+        }
+      }
+      if (!found) {
+        for (const vm of this.virtualModels.values()) {
+          if (vm.providerName !== undefined && `${vm.providerName}/${vm.id}`.toLowerCase() === trimmedLower && isEligibleVm(vm)) {
+            found = vm;
+            break;
+          }
+        }
+      }
+      if (!found) {
+        for (const vm of this.virtualModels.values()) {
+          if (vm.id === trimmed && isEligibleVm(vm)) {
+            found = vm;
+            break;
+          }
+        }
+      }
+      if (!found) {
+        for (const vm of this.virtualModels.values()) {
+          if (vm.id.toLowerCase() === trimmedLower && isEligibleVm(vm)) {
+            found = vm;
+            break;
+          }
         }
       }
     }
@@ -1765,28 +1869,29 @@ export class DaemonPluginHost {
       throw new Error('DaemonPluginHost has been disposed.');
     }
     const trimmed = methodOrId.trim();
-    // Match in strict multi-pass precedence so bare `id`/`method` registrations can never shadow
-    // another plugin's explicitly qualified `pluginId:id` selector.
+    // Qualified `pluginId:id` selectors (containing `:`) match ONLY qualified `${gm.pluginId}:${gm.id}`
+    // and NEVER fall back to bare `method`/`id` tiers.
     let found: PluginRuntimeGatewayMethodRegistration | undefined;
-    for (const gm of this.gatewayMethods.values()) {
-      if (`${gm.pluginId}:${gm.id}` === trimmed) {
-        found = gm;
-        break;
+    if (trimmed.includes(':')) {
+      for (const gm of this.gatewayMethods.values()) {
+        if (`${gm.pluginId}:${gm.id}` === trimmed) {
+          found = gm;
+          break;
+        }
       }
-    }
-    if (!found) {
+    } else {
       for (const gm of this.gatewayMethods.values()) {
         if (gm.method === trimmed) {
           found = gm;
           break;
         }
       }
-    }
-    if (!found) {
-      for (const gm of this.gatewayMethods.values()) {
-        if (gm.id === trimmed) {
-          found = gm;
-          break;
+      if (!found) {
+        for (const gm of this.gatewayMethods.values()) {
+          if (gm.id === trimmed) {
+            found = gm;
+            break;
+          }
         }
       }
     }
@@ -1869,26 +1974,30 @@ export class DaemonPluginHost {
   }
 
   /**
-   * Resolve a registered panel using strict 3-tier selector precedence:
-   * (1) exact qualified `pluginId:panelId`, (2) exact bare `panelId`,
-   * (3) case-insensitive match on `pluginId:panelId` or `panelId`.
+   * Resolve a registered panel matching `PluginRuntimeHost.findRegisteredPanel`:
+   * - Qualified selectors (`pluginId:panelId` containing `:`): match ONLY qualified `pluginId:panelId`
+   *   (exact, then case-insensitive) — NEVER fall back to bare `panelId`.
+   * - Bare selectors (no `:`): match bare `panelId` (exact, then case-insensitive).
    */
   private findRegisteredPanel(panelId: string): PluginRuntimePanelRegistration | undefined {
     const trimmed = panelId.trim();
     if (!trimmed) return undefined;
-    for (const panel of this.panels.values()) {
-      if (`${panel.pluginId}:${panel.id}` === trimmed) {
-        return panel;
+    const lower = trimmed.toLowerCase();
+    if (trimmed.includes(':')) {
+      for (const panel of this.panels.values()) {
+        if (`${panel.pluginId}:${panel.id}` === trimmed) {
+          return panel;
+        }
       }
+      for (const panel of this.panels.values()) {
+        if (`${panel.pluginId}:${panel.id}`.toLowerCase() === lower) {
+          return panel;
+        }
+      }
+      return undefined;
     }
     for (const panel of this.panels.values()) {
       if (panel.id === trimmed) {
-        return panel;
-      }
-    }
-    const lower = trimmed.toLowerCase();
-    for (const panel of this.panels.values()) {
-      if (`${panel.pluginId}:${panel.id}`.toLowerCase() === lower) {
         return panel;
       }
     }
@@ -2003,27 +2112,29 @@ export class DaemonPluginHost {
       throw new Error('DaemonPluginHost has been disposed.');
     }
     const trimmed = channelIdOrPath.trim();
-    // Match in strict multi-pass precedence: qualified `pluginId:id`, then exact `webhookPath`, then bare `id`.
+    // Qualified `pluginId:id` selectors (containing `:`) match ONLY `${ch.pluginId}:${ch.id}`
+    // and NEVER fall back to bare `webhookPath`/`id` tiers.
     let found: PluginRuntimeChannelRegistration | undefined;
-    for (const ch of this.channelPlugins.values()) {
-      if (`${ch.pluginId}:${ch.id}` === trimmed) {
-        found = ch;
-        break;
+    if (trimmed.includes(':')) {
+      for (const ch of this.channelPlugins.values()) {
+        if (`${ch.pluginId}:${ch.id}` === trimmed) {
+          found = ch;
+          break;
+        }
       }
-    }
-    if (!found) {
+    } else {
       for (const ch of this.channelPlugins.values()) {
         if (ch.webhookPath === trimmed) {
           found = ch;
           break;
         }
       }
-    }
-    if (!found) {
-      for (const ch of this.channelPlugins.values()) {
-        if (ch.id === trimmed) {
-          found = ch;
-          break;
+      if (!found) {
+        for (const ch of this.channelPlugins.values()) {
+          if (ch.id === trimmed) {
+            found = ch;
+            break;
+          }
         }
       }
     }
@@ -2063,31 +2174,36 @@ export class DaemonPluginHost {
     }
     const trimmed = channelId.trim();
     let found: PluginRuntimeChannelRegistration | undefined;
-    // Match in strict 3-tier precedence so non-unique `surface` registrations can NEVER shadow
-    // another plugin's qualified `pluginId:channelId` or unique `channelId`:
-    //   1. `${ch.pluginId}:${ch.id} === trimmed`
-    //   2. `ch.id === trimmed`
-    //   3. `ch.surface === trimmed`
-    for (const ch of this.channelPlugins.values()) {
-      if (`${ch.pluginId}:${ch.id}` === trimmed) {
-        found = ch;
-        break;
+    if (trimmed.includes(':')) {
+      // Qualified `pluginId:channelId` selector: NEVER fall back to bare id/surface tiers.
+      for (const ch of this.channelPlugins.values()) {
+        if (`${ch.pluginId}:${ch.id}` === trimmed) {
+          found = ch;
+          break;
+        }
       }
-    }
-    if (!found) {
+    } else {
+      // Bare selector precedence: (1) exact unique `ch.id`, (2) unique `ch.surface` (fail closed on ambiguity).
       for (const ch of this.channelPlugins.values()) {
         if (ch.id === trimmed) {
           found = ch;
           break;
         }
       }
-    }
-    if (!found) {
-      for (const ch of this.channelPlugins.values()) {
-        if (ch.surface === trimmed) {
-          found = ch;
-          break;
+      if (!found) {
+        const surfaceMatches: PluginRuntimeChannelRegistration[] = [];
+        for (const ch of this.channelPlugins.values()) {
+          if (ch.surface === trimmed) {
+            surfaceMatches.push(ch);
+          }
         }
+        if (surfaceMatches.length > 1) {
+          const owners = surfaceMatches.map((ch) => `${ch.pluginId}:${ch.id}`).join(', ');
+          throw new Error(
+            `Ambiguous plugin channel surface "${channelId}" matched multiple channels (${owners}); specify qualified "pluginId:channelId".`,
+          );
+        }
+        found = surfaceMatches[0];
       }
     }
     if (!found) {

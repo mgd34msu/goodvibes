@@ -953,7 +953,7 @@ export function createOccasionsModule(
     manifest: {
       id: 'mod-occasions',
       name: 'Important Dates & Occasions',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Track birthdays, anniversaries, gift history, ambient travel plans, owner-subject attribution, and per-year acks',
       capabilities: [
@@ -1234,13 +1234,24 @@ export function createOccasionsModule(
         activityLabel: () => 'Checking upcoming occasions',
         execute: async (input, toolCtx) => {
           const active = assertActive();
-          const normalizedSessionId = normalizeSessionId(toolCtx?.sessionId);
-          if (
-            (normalizedSessionId !== undefined && options?.isNonOwnerSession?.(normalizedSessionId))
-            || (normalizedSessionId === undefined && options?.isNonOwnerSession?.(''))
-          ) {
+          const toolSessionId = toolCtx?.sessionId?.trim() || undefined;
+          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
+          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused occasions_upcoming: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId ?? callerSessionId;
+          if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
             return {
               output: 'Refused occasions_upcoming: non-owner / peer-exposed session cannot read private owner data.',
+              isError: true,
+            };
+          }
+          if (effectiveSessionId !== undefined && active.hasSessionVerifier() && !active.isVerifiedSession(effectiveSessionId)) {
+            return {
+              output: `Refused occasions_upcoming: unknown or closed sessionId "${effectiveSessionId}".`,
               isError: true,
             };
           }
@@ -1266,20 +1277,31 @@ export function createOccasionsModule(
         activityLabel: (i) => redactLocalText(`Saving occasion ${(i as { title?: string }).title ?? ''}`, options?.getExtraSecrets?.()),
         execute: async (input, toolCtx) => {
           const active = assertActive();
-          const normalizedSessionId = normalizeSessionId(toolCtx?.sessionId);
-          if (
-            (normalizedSessionId !== undefined && options?.isNonOwnerSession?.(normalizedSessionId))
-            || (normalizedSessionId === undefined && options?.isNonOwnerSession?.(''))
-          ) {
+          const toolSessionId = toolCtx?.sessionId?.trim() || undefined;
+          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
+          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused occasions_save: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId ?? callerSessionId;
+          if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
             return {
               output: 'Refused occasions_save: non-owner / peer-exposed session cannot modify private owner occasions.',
+              isError: true,
+            };
+          }
+          if (effectiveSessionId !== undefined && active.hasSessionVerifier() && !active.isVerifiedSession(effectiveSessionId)) {
+            return {
+              output: `Refused occasions_save: unknown or closed sessionId "${effectiveSessionId}".`,
               isError: true,
             };
           }
           const p = input as { title: string; kind?: OccasionRecord['kind']; month: number; day: number; notes?: string };
           const saved = await active.saveClassified({
             ...p,
-            ...(normalizedSessionId !== undefined ? { sessionId: normalizedSessionId } : {}),
+            ...(effectiveSessionId !== undefined ? { sessionId: effectiveSessionId } : {}),
           });
           assertActive();
           return { output: `Saved occasion ${saved.id}: ${saved.title} (${saved.month}/${saved.day})`, detail: saved.id };

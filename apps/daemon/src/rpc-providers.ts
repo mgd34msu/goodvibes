@@ -1,5 +1,5 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { DriverIdSchema, type DriverId, type ModuleContext } from '@goodvibes/contracts';
@@ -28,6 +28,7 @@ import {
   McpHttpClient,
   mcpOAuthSecretKey,
   McpStdioPluginClient,
+  oauthTokenMatchesServerUrl,
   readRegularFileNoFollow,
   registerMcpOAuthClient,
   RESERVED_BUILTIN_PROVIDER_IDS,
@@ -58,55 +59,6 @@ const mcpOAuthFlowMeta = new WeakMap<
   PendingMcpOAuthFlow,
   { readonly existedAtStart: boolean; readonly expectedServerUrl: string }
 >();
-
-function readPinStoreServerEntry(
-  filePath: string,
-  serverKey: string,
-): { readonly fileExisted: boolean; readonly entry: unknown } {
-  if (!existsSync(filePath)) return { fileExisted: false, entry: undefined };
-  try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as {
-      readonly version?: unknown;
-      readonly servers?: Record<string, unknown>;
-    };
-    const entry =
-      parsed && typeof parsed === 'object' && parsed.servers && Object.prototype.hasOwnProperty.call(parsed.servers, serverKey)
-        ? structuredClone(parsed.servers[serverKey])
-        : undefined;
-    return { fileExisted: true, entry };
-  } catch {
-    return { fileExisted: true, entry: undefined };
-  }
-}
-
-function rollbackPinStoreServerEntry(
-  filePath: string,
-  serverKey: string,
-  prior: { readonly fileExisted: boolean; readonly entry: unknown },
-): void {
-  try {
-    if (!existsSync(filePath)) return;
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as {
-      readonly version?: unknown;
-      servers?: Record<string, unknown>;
-    };
-    if (!parsed || typeof parsed !== 'object' || !parsed.servers || typeof parsed.servers !== 'object') return;
-    if (prior.entry === undefined) {
-      delete parsed.servers[serverKey];
-    } else {
-      parsed.servers[serverKey] = prior.entry;
-    }
-    if (!prior.fileExisted && Object.keys(parsed.servers).length === 0) {
-      try { unlinkSync(filePath); } catch { /* ignore */ }
-      return;
-    }
-    const tmpPath = `${filePath}.rb-${randomBytes(6).toString('hex')}`;
-    writeFileSync(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, { mode: 0o600 });
-    renameSync(tmpPath, filePath);
-  } catch {
-    // Best-effort rollback; preserve original reconnect error
-  }
-}
 
 const MAX_SUBSCRIPTION_FLOWS = 64;
 const TERMINAL_SUBSCRIPTION_FLOW_RETENTION_MS = 5 * 60 * 1000;
@@ -627,13 +579,11 @@ export function registerProviderRpcs(
         }
         if (
           p.endpoint !== undefined
-          && p.reconnect !== false
-          && canReconnect
           && configuredEndpoint !== undefined
           && resolvedEndpoint !== configuredEndpoint
         ) {
           throw new Error(
-            `Refused mcp.repin for "${p.id}": explicit endpoint "${resolvedEndpoint}" does not match configured server endpoint "${configuredEndpoint}" while reconnect is enabled`,
+            `Refused mcp.repin for "${p.id}": explicit endpoint "${resolvedEndpoint}" does not match configured server endpoint "${configuredEndpoint}"`,
           );
         }
 
@@ -739,8 +689,7 @@ export function registerProviderRpcs(
           throw new Error('Daemon shutting down');
         }
 
-        const pinServerKeyStr = `${p.id}::${canonicalizeMcpPinEndpoint(resolvedEndpoint)}`;
-        const priorPinSnapshot = readPinStoreServerEntry(mcpPinStore.filePath, pinServerKeyStr);
+        const priorPinSnapshot = mcpPinStore.snapshotServerPin(p.id, resolvedEndpoint);
         const priorExpectedDigest = persisted?.expected_digest ?? null;
         const priorUpdatedAt = persisted?.updated_at ?? Date.now();
 
@@ -787,7 +736,11 @@ export function registerProviderRpcs(
             const reconnected = await daemon.connectAndPersistMcpServer(nextReconnectCfg);
             return { ok: true, ...pin, reconnected: true, toolNames: reconnected.toolNames };
           } catch (reconnectErr) {
-            rollbackPinStoreServerEntry(mcpPinStore.filePath, pin.serverKey, priorPinSnapshot);
+            try {
+              mcpPinStore.restoreServerPin(priorPinSnapshot);
+            } catch {
+              // Best-effort rollback; preserve original reconnect error
+            }
             if (persisted && !sink.isClosed()) {
               try {
                 sink.db
@@ -824,14 +777,38 @@ export function registerProviderRpcs(
       const validatedRedirectUri = validateMcpOAuthRedirectUri(p.redirectUri);
       const existingLive = mcpClients.get(p.id);
       const existingPersisted = sink.db
-        .query<{ url: string | null }, [string]>('SELECT url FROM mcp_servers WHERE id = ?')
+        .query<{ transport: string; url: string | null }, [string]>('SELECT transport, url FROM mcp_servers WHERE id = ?')
         .get(p.id);
       const existedAtStart = Boolean(existingLive || existingPersisted);
-      const expectedServerUrl = normalizeMcpUrlForComparison(
-        existingLive?.client.config.url ?? existingPersisted?.url ?? p.serverUrl,
-      );
+      const existingUrlRaw = existingLive?.client.config.url ?? existingPersisted?.url ?? undefined;
+      if (existedAtStart) {
+        const existingTransport = existingLive?.client.config.transport ?? existingPersisted?.transport;
+        if (existingTransport !== 'http' && existingTransport !== 'sse') {
+          throw new Error(
+            `Refused mcp.oauthStart for "${p.id}": server uses non-HTTP transport "${existingTransport ?? 'unknown'}"`,
+          );
+        }
+        const existingUrl = normalizeMcpUrlForComparison(existingUrlRaw);
+        const requestedUrl = normalizeMcpUrlForComparison(p.serverUrl);
+        if (existingUrl && requestedUrl !== existingUrl) {
+          throw new Error(
+            `Refused mcp.oauthStart for "${p.id}": serverUrl "${requestedUrl}" does not match configured server URL "${existingUrl}"`,
+          );
+        }
+      }
+      const expectedServerUrl = normalizeMcpUrlForComparison(existingUrlRaw ?? p.serverUrl);
       const fetchOpts = { ...(p.allowHttp ? { allowHttp: true } : {}) };
       const prm = await discoverProtectedResourceMetadata(p.serverUrl, fetchOpts);
+      if (existingUrlRaw && !oauthTokenMatchesServerUrl(prm.resource, existingUrlRaw)) {
+        throw new Error(
+          `Refused mcp.oauthStart for "${p.id}": discovered OAuth resource "${prm.resource}" does not match configured server URL "${expectedServerUrl}"`,
+        );
+      }
+      if (!oauthTokenMatchesServerUrl(prm.resource, p.serverUrl)) {
+        throw new Error(
+          `Refused mcp.oauthStart for "${p.id}": discovered OAuth resource "${prm.resource}" does not match requested server URL "${normalizeMcpUrlForComparison(p.serverUrl)}"`,
+        );
+      }
       const authServerUrl = prm.authorization_servers[0];
       if (!authServerUrl) {
         throw new Error(`Protected resource metadata for "${p.serverUrl}" returned no authorization_servers`);
@@ -939,11 +916,15 @@ export function registerProviderRpcs(
             if (currentTransport !== 'http' && currentTransport !== 'sse') {
               throw new Error(`MCP server "${pending.serverId}" was retargeted to non-HTTP transport before OAuth completed`);
             }
-            const currentUrl = normalizeMcpUrlForComparison(liveEntry?.client.config.url ?? persistedRow?.url ?? undefined);
+            const currentUrlRaw = liveEntry?.client.config.url ?? persistedRow?.url ?? undefined;
+            const currentUrl = normalizeMcpUrlForComparison(currentUrlRaw);
             const expectedUrl = meta?.expectedServerUrl ?? normalizeMcpUrlForComparison(pending.serverUrl);
             const resourceUrl = normalizeMcpUrlForComparison(pending.serverUrl);
             if (currentUrl && currentUrl !== expectedUrl && currentUrl !== resourceUrl) {
               throw new Error(`MCP server "${pending.serverId}" was retargeted before OAuth completed`);
+            }
+            if (currentUrlRaw && !oauthTokenMatchesServerUrl(pending.serverUrl, currentUrlRaw)) {
+              throw new Error(`MCP server "${pending.serverId}" URL does not match OAuth resource "${pending.serverUrl}"`);
             }
           }
         };
@@ -1371,48 +1352,76 @@ export function registerProviderRpcs(
       })).max(24).optional(),
     }).optional(),
     handler: async (p) => {
-      if (Array.isArray(p?.extraEndpoints) && p.extraEndpoints.length > 0) {
-        const caller = requestPrincipalStorage.getStore();
-        if (
-          caller?.kind === 'device'
-          && !caller.scopes.includes('admin')
-          && !caller.scopes.includes('network')
-        ) {
-          throw new Error('Forbidden: providers.discoverLocal with extraEndpoints requires owner, admin, or network scope');
-        }
+      const caller = requestPrincipalStorage.getStore();
+      const isRestrictedDevice =
+        caller?.kind === 'device'
+        && !caller.scopes.includes('admin')
+        && !caller.scopes.includes('network');
+      if (Array.isArray(p?.extraEndpoints) && p.extraEndpoints.length > 0 && isRestrictedDevice) {
+        throw new Error('Forbidden: providers.discoverLocal with extraEndpoints requires owner, admin, or network scope');
       }
-      // Also include any custom endpoints saved in daemon settings (`providers.localEndpoints`) or `decision.baseUrl`
-      const savedExtras = sink.getSetting<unknown>('providers.localEndpoints', []);
+      // Only include host-saved custom endpoints (`providers.localEndpoints` / `decision.baseUrl`)
+      // and host environment overrides for owner/admin/network callers.
       const extraEndpoints: Array<{ readonly id?: string | undefined; readonly displayName?: string | undefined; readonly baseUrl: string }> = [
         ...(p?.extraEndpoints ?? []),
       ];
-      if (Array.isArray(savedExtras)) {
-        for (const entry of savedExtras) {
-          if (typeof entry === 'string' && entry.trim()) {
-            extraEndpoints.push({ baseUrl: entry.trim() });
-          } else if (entry && typeof entry === 'object' && typeof (entry as Record<string, unknown>)['baseUrl'] === 'string') {
-            const rec = entry as Record<string, unknown>;
-            extraEndpoints.push({
-              ...(typeof rec['id'] === 'string' ? { id: rec['id'] } : {}),
-              ...(typeof rec['displayName'] === 'string' ? { displayName: rec['displayName'] } : {}),
-              baseUrl: (rec['baseUrl'] as string).trim(),
-            });
+      if (!isRestrictedDevice) {
+        const savedExtras = sink.getSetting<unknown>('providers.localEndpoints', []);
+        if (Array.isArray(savedExtras)) {
+          for (const entry of savedExtras) {
+            if (typeof entry === 'string' && entry.trim()) {
+              extraEndpoints.push({ baseUrl: entry.trim() });
+            } else if (entry && typeof entry === 'object' && typeof (entry as Record<string, unknown>)['baseUrl'] === 'string') {
+              const rec = entry as Record<string, unknown>;
+              extraEndpoints.push({
+                ...(typeof rec['id'] === 'string' ? { id: rec['id'] } : {}),
+                ...(typeof rec['displayName'] === 'string' ? { displayName: rec['displayName'] } : {}),
+                baseUrl: (rec['baseUrl'] as string).trim(),
+              });
+            }
           }
         }
+        if (live.currentDecisionTarget?.endpoint && endpointKind(live.currentDecisionTarget.endpoint) === 'local') {
+          extraEndpoints.push({
+            id: 'decision-target',
+            displayName: 'Configured Local Decision Target',
+            baseUrl: live.currentDecisionTarget.endpoint,
+          });
+        }
       }
-      if (live.currentDecisionTarget?.endpoint && endpointKind(live.currentDecisionTarget.endpoint) === 'local') {
-        extraEndpoints.push({
-          id: 'decision-target',
-          displayName: 'Configured Local Decision Target',
-          baseUrl: live.currentDecisionTarget.endpoint,
-        });
-      }
+      const discovered = await discoverLocalOpenAiRuntimes({
+        timeoutMs: p?.timeoutMs,
+        includeDefaults: p?.includeDefaults,
+        extraEndpoints,
+        ...(isRestrictedDevice ? { env: {} } : {}),
+      });
+      const secretValues = daemon.secretValuesProvider();
+      const sanitizeDiscoveredUrl = (rawUrl: string): string => {
+        try {
+          const parsed = new URL(rawUrl);
+          return redactLocalText(`${parsed.origin}${parsed.pathname}`, secretValues);
+        } catch {
+          return redactLocalText(rawUrl, secretValues);
+        }
+      };
+      const sanitizedRuntimes = discovered.map((rt) => {
+        const base = {
+          id: rt.id,
+          displayName: rt.displayName,
+          reachable: rt.reachable,
+          models: rt.models,
+          ...(rt.custom !== undefined ? { custom: rt.custom } : {}),
+        };
+        if (isRestrictedDevice) {
+          return base;
+        }
+        return {
+          ...base,
+          baseUrl: sanitizeDiscoveredUrl(rt.baseUrl),
+        };
+      });
       return {
-        runtimes: await discoverLocalOpenAiRuntimes({
-          timeoutMs: p?.timeoutMs,
-          includeDefaults: p?.includeDefaults,
-          extraEndpoints,
-        }),
+        runtimes: redactValue(sanitizedRuntimes, 'local', { secretValues }),
       };
     },
   });
@@ -1530,12 +1539,44 @@ export function registerProviderRpcs(
         }
         return res;
       }
+      const allowedDeviceFlowSecretKeys = new Set<string>([
+        'GITHUB_COPILOT_TOKEN',
+        'COPILOT_GITHUB_TOKEN',
+        'OPENAI_CODEX_ACCESS_TOKEN',
+      ]);
+      for (const bp of BUILTIN_PROVIDERS) {
+        if (bp.apiKeyEnv) allowedDeviceFlowSecretKeys.add(bp.apiKeyEnv);
+        if (bp.altApiKeyEnv) allowedDeviceFlowSecretKeys.add(bp.altApiKeyEnv);
+      }
+      if (nativeDriver) {
+        for (const prov of await nativeDriver.listProvidersAsync()) {
+          if (prov.apiKeyEnv) allowedDeviceFlowSecretKeys.add(prov.apiKeyEnv);
+          if (prov.altApiKeyEnv) allowedDeviceFlowSecretKeys.add(prov.altApiKeyEnv);
+        }
+      }
+      const targetKey = (p.secretKey ?? 'GITHUB_COPILOT_TOKEN').trim();
+      if (!allowedDeviceFlowSecretKeys.has(targetKey)) {
+        throw new Error(
+          `Refused auth.deviceFlow.poll secretKey "${targetKey}": only configured provider credential keys are allowed`,
+        );
+      }
+      const epochProvider =
+        targetKey === 'GITHUB_COPILOT_TOKEN' || targetKey === 'COPILOT_GITHUB_TOKEN'
+          ? 'github-copilot'
+          : targetKey === 'OPENAI_CODEX_ACCESS_TOKEN'
+            ? 'openai-codex'
+            : undefined;
+      const startEpoch = epochProvider ? (providerFlowEpochs.get(epochProvider) ?? 0) : undefined;
       const res = await pollDeviceCodeOAuthFn(p);
       if (res.status === 'authorized') {
-        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-          return { status: 'error' as const, error: 'Daemon shutting down.' };
+        if (
+          (epochProvider !== undefined && (providerFlowEpochs.get(epochProvider) ?? 0) !== startEpoch)
+          || live.daemonStopped
+          || daemonShutdownAbort.signal.aborted
+          || sink.isClosed()
+        ) {
+          return { status: 'error' as const, error: 'Sign-in flow was cancelled or superseded by sign-out.' };
         }
-        const targetKey = p.secretKey ?? 'GITHUB_COPILOT_TOKEN';
         secrets.set(targetKey, res.accessToken, 'daemon-needed');
         nativeDriver?.providerHealth.clearAll();
         return { status: 'authorized' as const, storedKey: targetKey };

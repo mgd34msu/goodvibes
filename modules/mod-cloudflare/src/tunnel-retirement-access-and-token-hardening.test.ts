@@ -1,16 +1,26 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ContainmentUnavailableError } from '@goodvibes/sandbox';
 import {
   CloudflareAccessManager,
   restoreAccessApplicationState,
   validateAccessPolicyInput,
 } from './access-client.ts';
 import { CloudflareApiClient } from './client.ts';
-import { ACCESS_APP_NAME, ACCESS_SERVICE_TOKEN_NAME, CLOUDFLARE_TUNNEL_TOKEN_KEY } from './constants.ts';
+import {
+  ACCESS_APP_NAME,
+  ACCESS_SERVICE_TOKEN_NAME,
+  CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY,
+  CLOUDFLARE_TUNNEL_TOKEN_KEY,
+} from './constants.ts';
 import { CloudflareControlPlaneManager } from './manager.ts';
 import { describeDeployedResources } from './provisioned.ts';
 import { ensureKvNamespace, ensureSecretsStore } from './resources.ts';
 import { formatVaultSecretRef } from './token-resolvers.ts';
+import { CloudflareTunnelConnector } from './tunnel-connector.ts';
 import type { CloudflareProvisionStep, CloudflareSecretStorePort } from './types.ts';
 
 function createInMemoryVault(): CloudflareSecretStorePort & { readonly data: Map<string, string> } {
@@ -690,5 +700,636 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
     });
     expect(store.id).toBe('ss_explicit_target');
     expect(store.name).toBe('custom-operator-store');
+  });
+
+  test('ensureManagedApp skips PUT on policy-sync rollback when app was not mutated and preserves allowed_idps when mutated', async () => {
+    const appPuts: Array<{ path: string; body: Record<string, unknown> }> = [];
+    let failPolicyUpdate = true;
+
+    const client = new CloudflareApiClient(['cf', 'm2', 'tok', '1111'].join('_'), {
+      fetchImpl: async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        const path = url.pathname.replace('/client/v4', '');
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+
+        if (method === 'GET' && path === '/accounts/acc_m2/access/apps/app_unmutated') {
+          return Response.json({
+            success: true,
+            result: {
+              id: 'app_unmutated',
+              name: ACCESS_APP_NAME,
+              domain: 'gv.example.com',
+              type: 'self_hosted',
+              session_duration: '12h',
+              allowed_idps: ['idp_okta_1'],
+              auto_redirect_to_identity: true,
+            },
+          });
+        }
+        if (method === 'GET' && path === '/accounts/acc_m2/access/apps/app_mutated') {
+          return Response.json({
+            success: true,
+            result: {
+              id: 'app_mutated',
+              name: ACCESS_APP_NAME,
+              domain: 'GV.EXAMPLE.COM',
+              type: 'self_hosted',
+              session_duration: '12h',
+              allowed_idps: ['idp_okta_1'],
+              auto_redirect_to_identity: true,
+            },
+          });
+        }
+        if (method === 'PUT' && path.startsWith('/accounts/acc_m2/access/apps/') && !path.includes('/policies')) {
+          appPuts.push({ path, body: body ?? {} });
+          return Response.json({
+            success: true,
+            result: {
+              id: path.split('/').pop(),
+              ...(body ?? {}),
+            },
+          });
+        }
+        if (method === 'GET' && path.endsWith('/policies')) {
+          return Response.json({
+            success: true,
+            result: [
+              {
+                id: 'pol_1',
+                name: 'Existing Policy',
+                decision: 'allow',
+                precedence: 1,
+                include: [{ email: { email: 'alice@example.com' } }],
+              },
+            ],
+          });
+        }
+        if (method === 'POST' && path.endsWith('/policies')) {
+          if (failPolicyUpdate) {
+            return Response.json({ success: false, errors: [{ code: 1000, message: 'policy sync boom' }] }, { status: 500 });
+          }
+          return Response.json({ success: true, result: { id: 'pol_2', ...(body ?? {}) } });
+        }
+        if (method === 'PUT' && path.includes('/policies/')) {
+          return Response.json({ success: true, result: { id: 'pol_1', ...(body ?? {}) } });
+        }
+        return Response.json({ success: true, result: [] });
+      },
+    });
+
+    const mgr = new CloudflareAccessManager(client);
+
+    // 1. Unmutated app: policy sync fails -> rollback MUST NOT PUT /access/apps/app_unmutated (allowed_idps untouched!)
+    await expect(
+      mgr.ensureManagedApp('acc_m2', {
+        domain: 'gv.example.com',
+        appId: 'app_unmutated',
+        appName: ACCESS_APP_NAME,
+        policies: [
+          validateAccessPolicyInput({
+            name: 'New Policy',
+            decision: 'allow',
+            include: [{ email: { email: 'bob@example.com' } }],
+          }),
+        ],
+      }),
+    ).rejects.toThrow(/policy sync boom/i);
+    expect(appPuts).toHaveLength(0);
+
+    // 2. Mutated app (uppercase domain -> lowercase): both update AND rollback PUT MUST preserve allowed_idps & auto_redirect_to_identity
+    await expect(
+      mgr.ensureManagedApp('acc_m2', {
+        domain: 'gv.example.com',
+        appId: 'app_mutated',
+        appName: ACCESS_APP_NAME,
+        policies: [
+          validateAccessPolicyInput({
+            name: 'New Policy',
+            decision: 'allow',
+            include: [{ email: { email: 'bob@example.com' } }],
+          }),
+        ],
+      }),
+    ).rejects.toThrow(/policy sync boom/i);
+    expect(appPuts).toHaveLength(2);
+    expect(appPuts[0]?.body['allowed_idps']).toEqual(['idp_okta_1']);
+    expect(appPuts[0]?.body['auto_redirect_to_identity']).toBe(true);
+    expect(appPuts[1]?.body['allowed_idps']).toEqual(['idp_okta_1']);
+    expect(appPuts[1]?.body['auto_redirect_to_identity']).toBe(true);
+
+    // 3. Direct restoreAccessApplicationState(..., { restoreApp: false }) skips PUT while still restoring policies
+    appPuts.length = 0;
+    failPolicyUpdate = false;
+    await restoreAccessApplicationState(
+      client,
+      'acc_m2',
+      { id: 'app_unmutated', name: ACCESS_APP_NAME, domain: 'gv.example.com', allowedIdps: ['idp_okta_1'] },
+      [],
+      { restoreApp: false },
+    );
+    expect(appPuts).toHaveLength(0);
+  });
+
+  test('probeTokenFileSupport retries with isolateNetwork: false on ContainmentUnavailableError instead of downgrading to env', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-cf-probe-m3-'));
+    try {
+      const fakeBin = join(dir, 'cloudflared-m3-stub');
+      writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const probeCalls: Array<{ readonly isolateNetwork?: boolean | undefined }> = [];
+
+      const connector = new CloudflareTunnelConnector({
+        binary: fakeBin,
+        cwd: dir,
+        sandboxPolicy: 'contain',
+        spawnProbeProcess: (_argv, opts) => {
+          probeCalls.push({ isolateNetwork: opts?.isolateNetwork });
+          if (opts?.isolateNetwork) {
+            throw new ContainmentUnavailableError('bwrap --unshare-net unavailable on Landlock-only host');
+          }
+          const helpBytes = new TextEncoder().encode('Usage: cloudflared tunnel run --token-file <path>\n');
+          return {
+            pid: 99_999,
+            sandboxBackend: 'none',
+            sandboxedWithBwrap: false,
+            wrappedCmd: [fakeBin, 'tunnel', 'run', '--help'],
+            containmentStatus: 'host',
+            stdout: new ReadableStream({
+              start(controller) {
+                controller.enqueue(helpBytes);
+                controller.close();
+              },
+            }),
+            stderr: new ReadableStream({
+              start(controller) {
+                controller.close();
+              },
+            }),
+            exited: Promise.resolve(0),
+            kill: () => {},
+          };
+        },
+      });
+
+      const supports = await (
+        connector as unknown as { probeTokenFileSupport(binary: string, gen: number): Promise<boolean> }
+      ).probeTokenFileSupport(fakeBin, 0);
+      expect(supports).toBe(true);
+      expect(probeCalls).toEqual([{ isolateNetwork: true }, { isolateNetwork: false }]);
+      await connector.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('replacing an owned Access service token tracks the prior token in retiredServiceTokenIds and clears stale accessServiceTokenRef', async () => {
+    const db = new Database(':memory:');
+    const vault = createInMemoryVault();
+    const deletedTokenIds: string[] = [];
+    const oldTokenRef = formatVaultSecretRef(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY);
+    await vault.set(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY, JSON.stringify({
+      clientId: 'cid-old-1',
+      clientSecret: 'csec-old-1',
+    }));
+
+    const mgr = new CloudflareControlPlaneManager({
+      db,
+      secretStore: vault,
+      env: { CLOUDFLARE_API_TOKEN: ['cf', 'm45', 'tok', '1111'].join('_') },
+      fetchImpl: async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        const path = url.pathname.replace('/client/v4', '');
+
+        if (method === 'GET' && path === '/zones') {
+          return Response.json({
+            success: true,
+            result: [{ id: 'z_m45', name: 'example.com', status: 'active', account: { id: 'acc_m45' } }],
+          });
+        }
+        if (method === 'GET' && path === '/zones/z_m45') {
+          return Response.json({
+            success: true,
+            result: { id: 'z_m45', name: 'example.com', status: 'active', account: { id: 'acc_m45' } },
+          });
+        }
+        if (method === 'GET' && path === '/accounts/acc_m45/access/organizations') {
+          return Response.json({ success: true, result: { auth_domain: 'acme.cloudflareaccess.com' } });
+        }
+        if (method === 'GET' && path === '/accounts/acc_m45/access/apps') {
+          return Response.json({
+            success: true,
+            result: [{ id: 'app_m45', name: ACCESS_APP_NAME, domain: 'gv.example.com', aud: 'aud_m45' }],
+          });
+        }
+        if (method === 'GET' && path === '/accounts/acc_m45/access/apps/app_m45') {
+          return Response.json({
+            success: true,
+            result: { id: 'app_m45', name: ACCESS_APP_NAME, domain: 'gv.example.com', aud: 'aud_m45' },
+          });
+        }
+        if (method === 'GET' && path === '/accounts/acc_m45/access/apps/app_m45/policies') {
+          return Response.json({ success: true, result: [] });
+        }
+        if (method === 'POST' && path === '/accounts/acc_m45/access/apps/app_m45/policies') {
+          return Response.json({ success: true, result: { id: 'pol_m45', name: 'GoodVibes Service Token', decision: 'non_identity', include: [] } });
+        }
+        if (method === 'GET' && path === '/accounts/acc_m45/access/service_tokens') {
+          return Response.json({
+            success: true,
+            result: [
+              { id: 'st_owned_1', name: ACCESS_SERVICE_TOKEN_NAME, client_id: 'cid-old-1', expires_at: '2099-01-01T00:00:00Z' },
+              { id: 'st_existing_2', name: 'Operator Custom Token', client_id: 'cid-existing-2', expires_at: '2099-01-01T00:00:00Z' },
+            ],
+          });
+        }
+        if (method === 'DELETE' && path.startsWith('/accounts/acc_m45/access/service_tokens/')) {
+          deletedTokenIds.push(path.split('/').pop() ?? '');
+          return Response.json({ success: true, result: {} });
+        }
+        if (method === 'DELETE' && path.startsWith('/accounts/acc_m45/access/apps/')) {
+          return Response.json({ success: true, result: {} });
+        }
+        return Response.json({ success: true, result: [] });
+      },
+    });
+
+    // Seed existing GoodVibes-owned service token st_owned_1 with vault ref
+    mgr.state.updateConfig({
+      enabled: true,
+      accountId: 'acc_m45',
+      zoneId: 'z_m45',
+      zoneName: 'example.com',
+      daemonHostname: 'gv.example.com',
+      accessAppId: 'app_m45',
+      accessAppAud: 'aud_m45',
+      accessServiceTokenId: 'st_owned_1',
+      accessServiceTokenRef: oldTokenRef,
+    });
+    mgr.state.mergeProvisioned({
+      accountId: 'acc_m45',
+      access: {
+        appId: 'app_m45',
+        hostname: 'gv.example.com',
+        aud: 'aud_m45',
+        serviceTokenId: 'st_owned_1',
+      },
+    });
+
+    // Switch to existing st_existing_2 without supplying a new accessServiceTokenRef
+    const provRes = await mgr.provision({
+      accountId: 'acc_m45',
+      zoneName: 'example.com',
+      daemonHostname: 'gv.example.com',
+      accessServiceTokenId: 'st_existing_2',
+      components: { zeroTrustAccess: true, zeroTrustTunnel: false, dns: false },
+    });
+    expect(provRes.ok).toBe(true);
+
+    // M-4: Prior owned token st_owned_1 is tracked in retiredServiceTokenIds (not orphaned!)
+    const provisioned = mgr.state.readProvisioned();
+    expect(provisioned?.access?.serviceTokenId).toBe('st_existing_2');
+    expect(provisioned?.access?.serviceTokenAdopted).toBe(true);
+    expect(provisioned?.access?.retiredServiceTokenIds).toEqual(['st_owned_1']);
+    expect(provRes.steps.some((s) => s.name === 'zero-trust-access-service-token-previous-retired')).toBe(true);
+
+    // M-5: Stale accessServiceTokenRef pointing to st_owned_1 is cleared!
+    const cfg = mgr.state.readConfig();
+    expect(cfg.accessServiceTokenId).toBe('st_existing_2');
+    expect(cfg.accessServiceTokenRef).toBe('');
+    expect(provRes.steps.some((s) => s.name === 'zero-trust-access-service-token-ref-cleared')).toBe(true);
+
+    // disable({ deleteAccess: true }) deletes the retired owned st_owned_1 (and spares adopted st_existing_2)
+    const disRes = await mgr.disable({ deleteAccess: true });
+    expect(disRes.ok).toBe(true);
+    expect(deletedTokenIds).toEqual(['st_owned_1']);
+
+    await mgr.dispose();
+    db.close();
+  });
+
+  test('expired owned Access service token falling back to existing named token retires expired token and clears stale accessServiceTokenRef', async () => {
+    const db = new Database(':memory:');
+    const vault = createInMemoryVault();
+    const oldTokenRef = formatVaultSecretRef(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY);
+    await vault.set(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY, JSON.stringify({
+      clientId: 'cid-exp-1',
+      clientSecret: 'csec-exp-1',
+    }));
+
+    const mgr = new CloudflareControlPlaneManager({
+      db,
+      secretStore: vault,
+      nowFn: () => Date.parse('2026-06-01T00:00:00Z'),
+      env: { CLOUDFLARE_API_TOKEN: ['cf', 'm45exp', 'tok', '1111'].join('_') },
+      fetchImpl: async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        const path = url.pathname.replace('/client/v4', '');
+
+        if (method === 'GET' && path === '/zones') {
+          return Response.json({
+            success: true,
+            result: [{ id: 'z_exp', name: 'example.com', status: 'active', account: { id: 'acc_exp' } }],
+          });
+        }
+        if (method === 'GET' && path === '/zones/z_exp') {
+          return Response.json({
+            success: true,
+            result: { id: 'z_exp', name: 'example.com', status: 'active', account: { id: 'acc_exp' } },
+          });
+        }
+        if (method === 'GET' && path === '/accounts/acc_exp/access/organizations') {
+          return Response.json({ success: true, result: { auth_domain: 'acme.cloudflareaccess.com' } });
+        }
+        if (method === 'GET' && path === '/accounts/acc_exp/access/apps/app_exp') {
+          return Response.json({
+            success: true,
+            result: { id: 'app_exp', name: ACCESS_APP_NAME, domain: 'gv.example.com', aud: 'aud_exp' },
+          });
+        }
+        if (method === 'GET' && path === '/accounts/acc_exp/access/apps/app_exp/policies') {
+          return Response.json({ success: true, result: [] });
+        }
+        if (method === 'POST' && path === '/accounts/acc_exp/access/apps/app_exp/policies') {
+          return Response.json({ success: true, result: { id: 'pol_exp', name: 'GoodVibes Service Token', decision: 'non_identity', include: [] } });
+        }
+        if (method === 'GET' && path === '/accounts/acc_exp/access/service_tokens') {
+          return Response.json({
+            success: true,
+            result: [
+              { id: 'st_expired_owned', name: ACCESS_SERVICE_TOKEN_NAME, client_id: 'cid-exp-1', expires_at: '2025-01-01T00:00:00Z' },
+              { id: 'st_named_fallback', name: `${ACCESS_SERVICE_TOKEN_NAME} (2026-01-01)`, client_id: 'cid-fallback-2', expires_at: '2099-01-01T00:00:00Z' },
+            ],
+          });
+        }
+        return Response.json({ success: true, result: [] });
+      },
+    });
+
+    mgr.state.updateConfig({
+      enabled: true,
+      accountId: 'acc_exp',
+      zoneId: 'z_exp',
+      zoneName: 'example.com',
+      daemonHostname: 'gv.example.com',
+      accessAppId: 'app_exp',
+      accessAppAud: 'aud_exp',
+      accessServiceTokenId: 'st_expired_owned',
+      accessServiceTokenRef: oldTokenRef,
+    });
+    mgr.state.mergeProvisioned({
+      accountId: 'acc_exp',
+      access: {
+        appId: 'app_exp',
+        hostname: 'gv.example.com',
+        aud: 'aud_exp',
+        serviceTokenId: 'st_expired_owned',
+      },
+    });
+
+    // Re-provision without explicit accessServiceTokenId -> expired token falls back to st_named_fallback
+    const provRes = await mgr.provision({
+      accountId: 'acc_exp',
+      zoneName: 'example.com',
+      daemonHostname: 'gv.example.com',
+      components: { zeroTrustAccess: true, zeroTrustTunnel: false, dns: false },
+    });
+    expect(provRes.ok).toBe(true);
+    expect(mgr.state.readProvisioned()?.access?.serviceTokenId).toBe('st_named_fallback');
+    expect(mgr.state.readProvisioned()?.access?.retiredServiceTokenIds).toEqual(['st_expired_owned']);
+    expect(mgr.state.readConfig().accessServiceTokenId).toBe('st_named_fallback');
+    expect(mgr.state.readConfig().accessServiceTokenRef).toBe('');
+
+    await mgr.dispose();
+    db.close();
+  });
+
+  test('indirect tunnelName switch without input.tunnelId stops inheriting prior custom tunnelTokenRef (with vault and with secretStore: undefined)', async () => {
+    const tun2Token = ['tok', 'indirect', 'tun2', '3333'].join('_');
+    const makeFetch = () => async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const path = url.pathname.replace('/client/v4', '');
+
+      if (method === 'GET' && path === '/accounts') {
+        return Response.json({ success: true, result: [{ id: 'acc_ind', name: 'Indirect' }] });
+      }
+      if (method === 'GET' && path === '/zones') {
+        return Response.json({ success: true, result: [{ id: 'zone_ind', name: 'example.com', status: 'active' }] });
+      }
+      if (method === 'GET' && path === '/accounts/acc_ind/cfd_tunnel') {
+        return Response.json({
+          success: true,
+          result: [{ id: 'tun_ind_2', name: 'gv-ind-2', status: 'healthy' }],
+        });
+      }
+      if (method === 'GET' && path === '/accounts/acc_ind/cfd_tunnel/tun_ind_2/token') {
+        return Response.json({ success: true, result: tun2Token });
+      }
+      if (method === 'GET' && path === '/accounts/acc_ind/cfd_tunnel/tun_ind_2/configurations') {
+        return Response.json({ success: true, result: { config: { ingress: [{ service: 'http_status:404' }] } } });
+      }
+      if (method === 'PUT' && path === '/accounts/acc_ind/cfd_tunnel/tun_ind_2/configurations') {
+        return Response.json({ success: true, result: {} });
+      }
+      return Response.json({ success: true, result: [] });
+    };
+
+    // Case A: secretStore provided -> writes tun_ind_2 token to default vault key instead of inheriting custom tun_ind_1 ref
+    const dbWithVault = new Database(':memory:');
+    const vault = createInMemoryVault();
+    vault.data.set('CLOUDFLARE_CUSTOM_IND_1', ['tok', 'custom', 'ind1', '1111'].join('_'));
+    const mgrWithVault = new CloudflareControlPlaneManager({
+      db: dbWithVault,
+      secretStore: vault,
+      env: { CLOUDFLARE_API_TOKEN: ['cf', 'ind', 'tok', '1111'].join('_') },
+      fetchImpl: makeFetch(),
+    });
+    try {
+      mgrWithVault.state.updateConfig({
+        enabled: true,
+        accountId: 'acc_ind',
+        zoneId: 'zone_ind',
+        zoneName: 'example.com',
+        daemonHostname: 'old.example.com',
+        tunnelId: '',
+        tunnelName: 'gv-ind-1',
+        tunnelTokenRef: formatVaultSecretRef('CLOUDFLARE_CUSTOM_IND_1'),
+      });
+      mgrWithVault.state.replaceProvisioned({
+        version: 1,
+        accountId: 'acc_ind',
+        updatedAt: 1000,
+        tunnel: { id: 'tun_ind_1', name: 'gv-ind-1', hostname: 'old.example.com' },
+      });
+
+      const resA = await mgrWithVault.provision({
+        accountId: 'acc_ind',
+        zoneName: 'example.com',
+        tunnelName: 'gv-ind-2',
+        daemonHostname: 'new.example.com',
+        tunnelServiceUrl: 'http://127.0.0.1:4878',
+        components: { zeroTrustTunnel: true },
+      });
+      expect(resA.ok).toBe(true);
+      expect(resA.tunnel?.id).toBe('tun_ind_2');
+      expect(mgrWithVault.state.readConfig().tunnelTokenRef).toBe(formatVaultSecretRef(CLOUDFLARE_TUNNEL_TOKEN_KEY));
+      expect(vault.data.get(CLOUDFLARE_TUNNEL_TOKEN_KEY)).toBe(tun2Token);
+    } finally {
+      await mgrWithVault.dispose();
+      dbWithVault.close();
+    }
+
+    // Case B: secretStore: undefined -> vault write did NOT occur, so stale custom tunnelTokenRef is cleared with warning step
+    const dbNoVault = new Database(':memory:');
+    const mgrNoVault = new CloudflareControlPlaneManager({
+      db: dbNoVault,
+      secretStore: undefined,
+      env: { CLOUDFLARE_API_TOKEN: ['cf', 'ind', 'tok', '2222'].join('_') },
+      fetchImpl: makeFetch(),
+    });
+    try {
+      mgrNoVault.state.updateConfig({
+        enabled: true,
+        accountId: 'acc_ind',
+        zoneId: 'zone_ind',
+        zoneName: 'example.com',
+        daemonHostname: 'old.example.com',
+        tunnelId: '',
+        tunnelName: 'gv-ind-1',
+        tunnelTokenRef: formatVaultSecretRef('CLOUDFLARE_CUSTOM_IND_1'),
+      });
+      mgrNoVault.state.replaceProvisioned({
+        version: 1,
+        accountId: 'acc_ind',
+        updatedAt: 1000,
+        tunnel: { id: 'tun_ind_1', name: 'gv-ind-1', hostname: 'old.example.com' },
+      });
+
+      const resB = await mgrNoVault.provision({
+        accountId: 'acc_ind',
+        zoneName: 'example.com',
+        tunnelName: 'gv-ind-2',
+        daemonHostname: 'new.example.com',
+        tunnelServiceUrl: 'http://127.0.0.1:4878',
+        components: { zeroTrustTunnel: true },
+      });
+      expect(resB.ok).toBe(true);
+      expect(resB.tunnel?.id).toBe('tun_ind_2');
+      expect(resB.tunnel?.tokenRef).toBeUndefined();
+      expect(mgrNoVault.state.readConfig().tunnelTokenRef).toBe('');
+      expect(resB.steps.some((s) => s.name === 'zero-trust-tunnel-token-ref-cleared' && s.status === 'warning')).toBe(true);
+    } finally {
+      await mgrNoVault.dispose();
+      dbNoVault.close();
+    }
+  });
+
+  test('switching Access service token when secretStore is undefined clears stale accessServiceTokenRef even when new credentials are generated in memory', async () => {
+    const db = new Database(':memory:');
+    const mgr = new CloudflareControlPlaneManager({
+      db,
+      secretStore: undefined,
+      nowFn: () => Date.parse('2026-06-01T00:00:00Z'),
+      env: { CLOUDFLARE_API_TOKEN: ['cf', 'novault', 'st', '1111'].join('_') },
+      fetchImpl: async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        const path = url.pathname.replace('/client/v4', '');
+
+        if (method === 'GET' && path === '/zones') {
+          return Response.json({
+            success: true,
+            result: [{ id: 'z_nv', name: 'example.com', status: 'active', account: { id: 'acc_nv' } }],
+          });
+        }
+        if (method === 'GET' && path === '/zones/z_nv') {
+          return Response.json({
+            success: true,
+            result: { id: 'z_nv', name: 'example.com', status: 'active', account: { id: 'acc_nv' } },
+          });
+        }
+        if (method === 'GET' && path === '/accounts/acc_nv/access/organizations') {
+          return Response.json({ success: true, result: { auth_domain: 'acme.cloudflareaccess.com' } });
+        }
+        if (method === 'GET' && path === '/accounts/acc_nv/access/apps/app_nv') {
+          return Response.json({
+            success: true,
+            result: { id: 'app_nv', name: ACCESS_APP_NAME, domain: 'gv.example.com', aud: 'aud_nv' },
+          });
+        }
+        if (method === 'GET' && path === '/accounts/acc_nv/access/apps/app_nv/policies') {
+          return Response.json({ success: true, result: [] });
+        }
+        if (method === 'POST' && path === '/accounts/acc_nv/access/apps/app_nv/policies') {
+          return Response.json({
+            success: true,
+            result: { id: 'pol_nv', name: 'GoodVibes Service Token', decision: 'non_identity', include: [] },
+          });
+        }
+        if (method === 'GET' && path === '/accounts/acc_nv/access/service_tokens') {
+          return Response.json({
+            success: true,
+            result: [
+              { id: 'st_old_exp', name: ACCESS_SERVICE_TOKEN_NAME, client_id: 'cid-old', expires_at: '2025-01-01T00:00:00Z' },
+            ],
+          });
+        }
+        if (method === 'POST' && path === '/accounts/acc_nv/access/service_tokens') {
+          return Response.json({
+            success: true,
+            result: {
+              id: 'st_new_created',
+              name: `${ACCESS_SERVICE_TOKEN_NAME} (2026-06-01)`,
+              client_id: 'cid-new-created',
+              client_secret: ['csec', 'new', 'created', '9999'].join('_'),
+              expires_at: '2027-06-01T00:00:00Z',
+            },
+          });
+        }
+        return Response.json({ success: true, result: [] });
+      },
+    });
+
+    try {
+      mgr.state.updateConfig({
+        enabled: true,
+        accountId: 'acc_nv',
+        zoneId: 'z_nv',
+        zoneName: 'example.com',
+        daemonHostname: 'gv.example.com',
+        accessAppId: 'app_nv',
+        accessAppAud: 'aud_nv',
+        accessServiceTokenId: 'st_old_exp',
+        accessServiceTokenRef: formatVaultSecretRef('CLOUDFLARE_CUSTOM_ST_OLD'),
+      });
+      mgr.state.mergeProvisioned({
+        accountId: 'acc_nv',
+        access: {
+          appId: 'app_nv',
+          hostname: 'gv.example.com',
+          aud: 'aud_nv',
+          serviceTokenId: 'st_old_exp',
+        },
+      });
+
+      const res = await mgr.provision({
+        accountId: 'acc_nv',
+        zoneName: 'example.com',
+        daemonHostname: 'gv.example.com',
+        components: { zeroTrustAccess: true, zeroTrustTunnel: false, dns: false },
+      });
+
+      expect(res.ok).toBe(true);
+      expect(res.access?.serviceTokenId).toBe('st_new_created');
+      expect(res.access?.serviceTokenRef).toBeUndefined();
+      expect(mgr.state.readConfig().accessServiceTokenId).toBe('st_new_created');
+      expect(mgr.state.readConfig().accessServiceTokenRef).toBe('');
+      expect(res.steps.some((s) => s.name === 'zero-trust-access-service-token-ref-cleared' && s.status === 'warning')).toBe(true);
+    } finally {
+      await mgr.dispose();
+      db.close();
+    }
   });
 });

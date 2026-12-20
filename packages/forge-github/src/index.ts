@@ -1,5 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { existsSync, realpathSync } from 'node:fs';
 import { isIP } from 'node:net';
+import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -8,14 +10,16 @@ import {
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
   isRestrictedHost,
+  isV4GoodVibesWorktreePath,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   runContained,
+  spawnContainedProcess,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import { buildHardenedGitArgs, buildHardenedGitEnv, ForgeGitHardeningError } from './git-hardening.ts';
+import { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, ForgeGitHardeningError } from './git-hardening.ts';
 
 export { ForgeGitHardeningError };
 
@@ -26,8 +30,87 @@ const MAX_REMOTE_URL_LIST_BYTES = 64 * 1024;
 const GITHUB_REQUEST_TIMEOUT_MS = 15_000;
 const MAX_MARKER_PAGINATION_PAGES = 25;
 const MAX_ISSUES_PAGINATION_PAGES = 10;
+const MAX_CHECKS_PAGINATION_PAGES = 10;
 const DEFAULT_ISSUES_PAGE_TARGET = 30;
 const DEFAULT_PUBLIC_GITHUB_API_HOSTS = new Set(['api.github.com', 'uploads.github.com']);
+
+function isPathEqualOrInside(candidate: string, ancestor: string): boolean {
+  const candNorm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
+  const ancNorm = ancestor.length > 1 ? ancestor.replace(/\/+$/, '') : ancestor;
+  if (candNorm === ancNorm) return true;
+  const rel = relative(ancNorm, candNorm);
+  return rel !== '' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel);
+}
+
+function pruneMinimalBinds(sandboxCwd: string, rawCandidates: readonly (string | undefined)[]): string[] {
+  let realSandboxCwd = resolve(sandboxCwd);
+  try { realSandboxCwd = realpathSync(realSandboxCwd); } catch { /* ignore */ }
+  const resolved = new Set<string>();
+  for (const candidate of rawCandidates) {
+    if (!candidate) continue;
+    try {
+      if (!existsSync(candidate)) continue;
+      const realCand = realpathSync(candidate);
+      if (isPathEqualOrInside(realCand, realSandboxCwd)) continue;
+      resolved.add(realCand);
+    } catch {
+      // Skip missing or unreadable candidate
+    }
+  }
+  const sorted = [...resolved].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+  const kept: string[] = [];
+  for (const cand of sorted) {
+    if (kept.some((existing) => isPathEqualOrInside(cand, existing))) continue;
+    kept.push(cand);
+  }
+  return kept;
+}
+
+async function readStreamBoundedGit(
+  stream: ReadableStream<Uint8Array> | null | undefined,
+  maxBytes: number,
+  killSignal: AbortSignal,
+): Promise<{ readonly text: string; readonly truncated: boolean }> {
+  if (!stream) return { text: '', truncated: false };
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+  const onKill = (): void => {
+    void reader.cancel().catch(() => {});
+  };
+  killSignal.addEventListener('abort', onKill, { once: true });
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      if (total + value.byteLength <= maxBytes) {
+        chunks.push(value);
+        total += value.byteLength;
+      } else {
+        const remaining = maxBytes - total;
+        if (remaining > 0) {
+          chunks.push(value.subarray(0, remaining));
+          total += remaining;
+        }
+        truncated = true;
+      }
+    }
+  } catch {
+    // Stream cancelled during forced termination
+  } finally {
+    killSignal.removeEventListener('abort', onKill);
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { text: new TextDecoder().decode(combined), truncated };
+}
 
 function canonicalizeGitHubHost(hostname: string): string {
   return hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
@@ -556,7 +639,7 @@ export class GitHubForgeService {
     const h: Record<string, string> = {
       accept: 'application/vnd.github+json',
       'content-type': 'application/json',
-      'user-agent': 'GoodVibes/4.0.0-alpha.1',
+      'user-agent': 'GoodVibes/4.0.0',
       'x-github-api-version': '2022-11-28',
     };
     if (token) h['authorization'] = `Bearer ${token}`;
@@ -638,6 +721,7 @@ export class GitHubForgeService {
       typeof this.requireOsContainment === 'function'
         ? Boolean(this.requireOsContainment())
         : Boolean(this.requireOsContainment);
+    const effectiveUseBubblewrap = requireContainment || this.useBubblewrap;
     const allowHttpsProtocol = options?.allowHttpsProtocol ?? false;
     const hardenedArgs = buildHardenedGitArgs(safeCwd, args, {
       allowHttpsProtocol,
@@ -647,15 +731,81 @@ export class GitHubForgeService {
     });
     const sanitizedBase = buildSanitizedEnv(process.env);
     const hardenedEnv = buildHardenedGitEnv(sanitizedBase, { allowHttpsProtocol });
+    const maxBytes = maxOutputBytes ?? 256 * 1024;
+
+    if (effectiveUseBubblewrap) {
+      const layout = discoverRepoLayout(safeCwd);
+      let effectiveSandboxCwd = safeCwd;
+      if (
+        layout.worktreeRoot
+        && isV4GoodVibesWorktreePath(layout.worktreeRoot)
+        && !isPathEqualOrInside(layout.worktreeRoot, effectiveSandboxCwd)
+      ) {
+        effectiveSandboxCwd = assertSafeWorkspaceDir(layout.worktreeRoot, 'git worktree root');
+      }
+      const effectiveGitArgs = effectiveSandboxCwd !== safeCwd
+        ? ['-C', safeCwd, ...hardenedArgs]
+        : hardenedArgs;
+      const extraRwBinds = pruneMinimalBinds(effectiveSandboxCwd, [
+        safeCwd,
+        layout.worktreeRoot,
+        layout.commonDir,
+        layout.gitDir,
+      ]);
+      const handle = spawnContainedProcess(['git', ...effectiveGitArgs], {
+        cwd: effectiveSandboxCwd,
+        env: hardenedEnv,
+        allowDangerousEnvKeys: ['GIT_ASKPASS'],
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+        sandboxPolicy: 'contain',
+        boundary: requireContainment ? 'required' : 'host-allowed',
+        ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
+      });
+
+      const readerKillController = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        if (timeoutMs > 0) {
+          timer = setTimeout(() => {
+            handle.kill('SIGTERM');
+            killTimer = setTimeout(() => {
+              handle.kill('SIGKILL');
+              readerKillController.abort();
+            }, 1_500);
+            (killTimer as unknown as { unref?: () => void }).unref?.();
+          }, timeoutMs);
+          (timer as unknown as { unref?: () => void }).unref?.();
+        }
+        const [stdoutRes, stderrRes, exitCode] = await Promise.all([
+          readStreamBoundedGit(handle.stdout, maxBytes, readerKillController.signal),
+          readStreamBoundedGit(handle.stderr, maxBytes, readerKillController.signal),
+          handle.exited,
+        ]);
+        return {
+          exitCode,
+          stdout: stdoutRes.text,
+          stderr: stderrRes.text,
+          truncated: stdoutRes.truncated || stderrRes.truncated,
+        };
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
+      }
+    }
+
     return runContained(['git', ...hardenedArgs], {
       cwd: safeCwd,
       workspaceRoot: safeCwd,
       env: hardenedEnv,
       replaceEnv: true,
+      allowDangerousEnvKeys: ['GIT_ASKPASS'],
       timeoutMs,
       ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
-      boundary: requireContainment ? 'required' : 'host-allowed',
-      useBubblewrap: requireContainment || this.useBubblewrap,
+      boundary: 'host-allowed',
+      useBubblewrap: false,
     });
   }
 
@@ -821,19 +971,23 @@ export class GitHubForgeService {
     if (!trimmedRef || trimmedRef === '.' || trimmedRef === '..' || trimmedRef.split('/').some((seg) => seg === '.' || seg === '..')) {
       throw new Error(`Invalid git ref: "${ref}"`);
     }
-    const body = await this.requestJson<{
-      check_runs?: Array<{ name: string; status: string; conclusion: string | null; details_url?: string }>;
-    }>(
-      `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/commits/${encodeURIComponent(trimmedRef)}/check-runs`,
-      {},
-      'GitHub check-runs',
-    );
-    return (body.check_runs ?? []).map((c) => ({
-      name: c.name,
-      status: c.status,
-      conclusion: c.conclusion,
-      detailsUrl: c.details_url,
-    }));
+    const out: GitHubCheckRun[] = [];
+    let nextPath: string | null = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/commits/${encodeURIComponent(trimmedRef)}/check-runs?per_page=100`;
+    for (let page = 0; page < MAX_CHECKS_PAGINATION_PAGES && nextPath !== null; page += 1) {
+      const { data: body, headers } = await this.requestJsonWithHeaders<{
+        check_runs?: Array<{ name: string; status: string; conclusion: string | null; details_url?: string }>;
+      }>(nextPath, {}, 'GitHub check-runs');
+      for (const c of body.check_runs ?? []) {
+        out.push({
+          name: c.name,
+          status: c.status,
+          conclusion: c.conclusion,
+          detailsUrl: c.details_url,
+        });
+      }
+      nextPath = extractNextPagePath(headers.get('link'), this.apiBaseUrl);
+    }
+    return out;
   }
 
   async listIssues(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<Array<{ readonly number: number; readonly title: string; readonly state: string; readonly url: string }>> {
@@ -954,7 +1108,7 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
     manifest: {
       id: 'forge-github',
       name: 'GitHub Forge',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'forge',
       description: 'Commit, push, open pull requests, comment, manage issues, and inspect CI checks on GitHub',
       capabilities: ['github.commit', 'github.push', 'github.pr', 'github.issues', 'github.checks'],

@@ -1,6 +1,6 @@
 # Providers, Models & Subscriptions
 
-GoodVibes v4 supports **53 built-in native providers**, live model catalog discovery, **same-tier multi-provider synthetic failover pools**, native subscription OAuth, and **6 external CLI harnesses** behind one unified `AgentDriver` interface.
+GoodVibes v4.0.0 supports **54 built-in native providers**, custom user-defined providers (`~/.goodvibes/v4/providers.json`), live model catalog discovery, local loopback runtimes, **same-tier multi-provider synthetic failover pools**, native subscription OAuth, and **6 additional drivers** behind one unified `AgentDriver` interface (7 drivers total).
 
 ---
 
@@ -9,9 +9,32 @@ GoodVibes v4 supports **53 built-in native providers**, live model catalog disco
 `ModelCatalogService` (`packages/driver-native/src/model-catalog-service.ts`) keeps the catalog current automatically:
 
 1. **`models.dev` live sync**: Fetches `https://models.dev/api.json` with a 24-hour TTL, `ETag` / `304 Not Modified` revalidation, and an atomic disk cache at `~/.goodvibes/v4/cache/model-catalog.json`.
-2. **Parallel live `/models` discovery**: Queries configured providers (OpenAI-compatible `/models`, Anthropic `/v1/models`, Gemini `/v1beta/models`, OpenAI Codex `/codex/models?client_version=4.0.0`, AWS Bedrock, Google Vertex AI) and caches per-provider results under `~/.goodvibes/v4/cache/provider-models/`.
-3. **Local loopback runtime probing**: Discovers running local models on **Ollama**, **LM Studio**, **llama.cpp**, **vLLM**, and **SGLang** (`free` / local tier — never misclassified as paid subscriptions).
+2. **Parallel live `/models` discovery**: Queries configured providers (OpenAI-compatible `/models`, Anthropic `/v1/models`, Gemini `/v1beta/models`, OpenAI Codex `/codex/models`, AWS Bedrock, Google Vertex AI) and caches per-provider results under `~/.goodvibes/v4/cache/provider-models/`.
+3. **Local loopback runtime probing**: Discovers running local models on **Ollama** (`127.0.0.1:11434`), **LM Studio** (`127.0.0.1:1234`), **llama.cpp** (`127.0.0.1:8080`), **vLLM** (`127.0.0.1:8000`), and **SGLang** (`127.0.0.1:30000`) (`free` / local tier — never misclassified as paid subscriptions).
 4. **On-demand refresh**: Press `Ctrl+R` inside `/model` or `/providers`, or click **Refresh** in WebUI / Desktop.
+
+### Custom Providers (`~/.goodvibes/v4/providers.json`)
+
+Add private gateways, self-hosted inference servers, or OpenAI/Anthropic/Gemini-compatible endpoints in `~/.goodvibes/v4/providers.json` (JSON array or `{ "providers": [...] }`):
+
+```json
+{
+  "providers": [
+    {
+      "id": "my-gateway",
+      "displayName": "Internal Model Gateway",
+      "protocol": "openai",
+      "baseUrl": "https://models.example.internal/v1",
+      "apiKeyEnv": "MY_GATEWAY_API_KEY",
+      "defaultModels": ["my-gateway/coder-large"]
+    }
+  ]
+}
+```
+
+- Supported `protocol` values: `"openai"` (default), `"anthropic"`, or `"gemini"`.
+- Set `"localOnly": true` for loopback-only servers.
+- Custom provider IDs must not collide with built-in provider IDs, the reserved `multi` prefix, or contain `/`, `:`, or whitespace. All base URLs pass canonical service-URL SSRF validation.
 
 ### Provider-First Navigation & Separated Search
 
@@ -67,16 +90,16 @@ All four native streaming adapters (`openai`, `openai-responses`, `anthropic`, `
 
 ## Unified `AgentDriver` Harnesses & Concurrent Routing
 
-GoodVibes supports 7 drivers behind one `AgentDriver` contract:
+GoodVibes supports **7 drivers** behind one `AgentDriver` contract:
 
 | Driver ID | Role |
 | --- | --- |
-| `native` | GoodVibes Native engine (default for all unmapped providers) |
+| `native` | GoodVibes Native engine (default for all unmapped providers; supports all 54 built-in + custom providers) |
 | `claude-code` | Sandboxed Claude Code CLI harness |
 | `codex` | Sandboxed OpenAI Codex CLI harness |
 | `opencode` | Sandboxed OpenCode CLI harness |
 | `muse` | Sandboxed Muse CLI harness |
-| `acp` | Bidirectional ACP (Agent Client Protocol) driver |
-| `antigravity` | Built behind `AgentDriver`, unit-tested against local stubs only; **live/E2E disabled** pending Google ToS/AUP clarification |
+| `acp` | Bidirectional ACP (Agent Client Protocol) JSON-RPC 2.0 driver |
+| `antigravity` | Built behind `AgentDriver` and unit-tested against local stubs only; **live and E2E execution paused** pending Google Terms of Service and Acceptable Use Policy clarification |
 
 Per-provider routing (`drivers.providers` / `drivers.setProvider`) lets you route e.g. `anthropic` to `claude-code` and `openai` to `codex` concurrently while strictly blocking cross-vendor account-ban routing (such as sending Anthropic models through a Codex harness).

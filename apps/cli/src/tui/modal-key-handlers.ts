@@ -25,6 +25,7 @@ import {
   filterProviderModalEntries,
   filterSessionModalEntries,
   filterSettingsEntries,
+  isSettingsSidebarVisible,
   measureChangesDiffMaxScroll,
   measureContextInspectorScroll,
   ONBOARDING_TOPICS,
@@ -916,7 +917,7 @@ export function activateSettingsEntry(
           actions.renderNow();
         });
     } else if (entry.id === 'cycle:driver') {
-      const targetSessionId = tui.activeSessionId;
+      const targetSessionId = wm.sessionId ?? tui.activeSessionId;
       void tui.client.call('session.update', { sessionId: targetSessionId, driverId: nextChoice as DriverId })
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
@@ -1123,11 +1124,22 @@ export function handleWorkspaceModalKey(
   if (wm.kind === 'settings') {
     const searching = wm.query.trim().length > 0;
     const presentTopics = getSettingsTopics(wm.entries);
+    const sidebarVisible = isSettingsSidebarVisible(tui.getSize().cols, presentTopics.length, searching);
+    if (!sidebarVisible && wm.focusRegion === 'topics') {
+      wm.focusRegion = 'rows';
+    }
     const activeTopic = presentTopics[Math.max(0, Math.min(presentTopics.length - 1, wm.topicIndex))];
     const filtered = filterSettingsEntries(wm.entries, wm.query, searching ? undefined : activeTopic);
 
     if (ev.name === 'tab' && !searching) {
-      wm.focusRegion = wm.focusRegion === 'topics' ? 'rows' : 'topics';
+      if (sidebarVisible) {
+        wm.focusRegion = wm.focusRegion === 'topics' ? 'rows' : 'topics';
+      } else if (presentTopics.length > 1) {
+        const delta = ev.shift ? presentTopics.length - 1 : 1;
+        wm.topicIndex = (wm.topicIndex + delta) % presentTopics.length;
+        wm.selectedIndex = 0;
+        wm.focusRegion = 'rows';
+      }
       wm.statusNotice = undefined;
       wm.pendingYoloConfirm = false;
       actions.renderNow();
@@ -1203,7 +1215,7 @@ export function handleWorkspaceModalKey(
       const entry = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
       if (entry?.kind === 'cycle') {
         activateSettingsEntry(tui, actions, wm, entry, -1);
-      } else if (!searching) {
+      } else if (!searching && sidebarVisible) {
         wm.focusRegion = 'topics';
         wm.statusNotice = undefined;
         wm.pendingYoloConfirm = false;
@@ -1461,7 +1473,7 @@ export function handleWorkspaceModalKey(
         return;
       }
       const hostGen = tui.hostGen;
-      const targetSid = tui.activeSessionId;
+      const targetSid = wm.sessionId ?? tui.activeSessionId;
       setModalInFlight(wm, opKey, true);
       actions.closeModal(null);
       void tui.client.call('compaction.restore', { sessionId: targetSid, snapshotRef: snap.snapshotId })
@@ -2060,16 +2072,20 @@ export function handleWorkspaceModalKey(
               setModalInFlight(wm, 'mcp:save', false);
             });
         } else {
-          actions.setTransientStatus('MCP server requires both Name and Command/URL');
+          const msg = 'MCP server requires both Name and Command/URL';
+          wm.statusNotice = msg;
+          actions.setTransientStatus(msg);
         }
         actions.renderNow();
       } else if (ev.name === 'backspace') {
         if (wm.formField === 0) wm.form.name = deleteLastCodePoint(wm.form.name);
         else if (wm.formField === 3) wm.form.target = deleteLastCodePoint(wm.form.target);
+        if (!isModalInFlight(wm, 'mcp:save')) wm.statusNotice = undefined;
         actions.renderNow();
       } else if (ev.char && !ev.ctrl && !ev.alt) {
         if (wm.formField === 0) wm.form.name += ev.char;
         else if (wm.formField === 3) wm.form.target += ev.char;
+        if (!isModalInFlight(wm, 'mcp:save')) wm.statusNotice = undefined;
         actions.renderNow();
       }
       return;
@@ -2271,24 +2287,30 @@ export function handleWorkspaceModalKey(
     if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
       if (flat.length === 0) {
         wm.selectedIndex = 0;
-      } else if (ev.name === 'home') {
-        wm.selectedIndex = 0;
-      } else if (ev.name === 'pageup') {
-        wm.selectedIndex = Math.max(0, wm.selectedIndex - 5);
       } else {
-        wm.selectedIndex = (wm.selectedIndex - 1 + flat.length) % flat.length;
+        const cur = Math.max(0, Math.min(flat.length - 1, wm.selectedIndex));
+        if (ev.name === 'home') {
+          wm.selectedIndex = 0;
+        } else if (ev.name === 'pageup') {
+          wm.selectedIndex = Math.max(0, cur - 5);
+        } else {
+          wm.selectedIndex = (cur - 1 + flat.length) % flat.length;
+        }
       }
       wm.statusNotice = undefined;
       actions.renderNow();
     } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
       if (flat.length === 0) {
         wm.selectedIndex = 0;
-      } else if (ev.name === 'end') {
-        wm.selectedIndex = flat.length - 1;
-      } else if (ev.name === 'pagedown') {
-        wm.selectedIndex = Math.min(flat.length - 1, wm.selectedIndex + 5);
       } else {
-        wm.selectedIndex = (wm.selectedIndex + 1) % flat.length;
+        const cur = Math.max(0, Math.min(flat.length - 1, wm.selectedIndex));
+        if (ev.name === 'end') {
+          wm.selectedIndex = flat.length - 1;
+        } else if (ev.name === 'pagedown') {
+          wm.selectedIndex = Math.min(flat.length - 1, cur + 5);
+        } else {
+          wm.selectedIndex = (cur + 1) % flat.length;
+        }
       }
       wm.statusNotice = undefined;
       actions.renderNow();
@@ -2304,7 +2326,7 @@ export function handleWorkspaceModalKey(
         return;
       }
       const hostGen = tui.hostGen;
-      const targetSessionId = tui.activeSessionId;
+      const targetSessionId = wm.sessionId ?? tui.activeSessionId;
       actions.closeModal(null);
       void tui.client.call('session.update', { sessionId: targetSessionId, model: chosen.model.id })
         .then(() => {
@@ -2570,8 +2592,17 @@ export function handleWorkspaceModalKey(
           });
       } else {
         const keyName = focused.apiKeyEnv ?? `${focused.id.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`;
-        void tui.client.call('secrets.delete', { key: keyName })
-          .then(async () => {
+        const keysToDelete = [
+          keyName,
+          ...(focused.altApiKeyEnv && focused.altApiKeyEnv !== keyName ? [focused.altApiKeyEnv] : []),
+        ];
+        void Promise.all(
+          keysToDelete.map(async (k) => {
+            const res = await tui.client.call<{ deleted?: boolean } | null>('secrets.delete', { key: k });
+            return { key: k, deleted: Boolean(res?.deleted) };
+          }),
+        )
+          .then(async (results) => {
             if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
             const updated = await actions.loadProvidersForModal();
             if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
@@ -2579,7 +2610,8 @@ export function handleWorkspaceModalKey(
             wm.providers = updated;
             reconcileProviderSelection(wm, currentFocusedId ?? targetId);
             wm.refreshing = false;
-            wm.statusNotice = `Removed ${keyName}`;
+            const removedKeys = results.filter((r) => r.deleted).map((r) => r.key);
+            wm.statusNotice = `Removed ${(removedKeys.length > 0 ? removedKeys : keysToDelete).join(', ')}`;
             actions.renderNow();
           })
           .catch((err) => {
@@ -2720,7 +2752,7 @@ export function handleWorkspaceModalKey(
         return;
       }
       const hostGen = tui.hostGen;
-      const targetSessionId = tui.activeSessionId;
+      const targetSessionId = wm.sessionId ?? tui.activeSessionId;
       actions.closeModal(null);
       void tui.client.call('session.update', { sessionId: targetSessionId, driverId: picked.id as DriverId })
         .then(() => {
@@ -2808,7 +2840,7 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
     } else if (wm.tab === 'exposure' && ev.char === 'c') {
       const reqTab: PermissionsTab = wm.tab;
-      const targetSessionId = tui.activeSessionId;
+      const targetSessionId = wm.sessionId ?? tui.activeSessionId;
       const opKey = `perm:exposure:${targetSessionId}`;
       if (isModalInFlight(wm, opKey)) return;
       if (!checkOrArmModalConfirm(wm, opKey)) {
@@ -3032,7 +3064,8 @@ export function handleWorkspaceModalKey(
           actions.renderNow();
           return;
         }
-        const cps = tui.client.getState().checkpointsBySession[tui.activeSessionId] ?? [];
+        const targetSessionId = wm.sessionId ?? tui.activeSessionId;
+        const cps = tui.client.getState().checkpointsBySession[targetSessionId] ?? [];
         const target = cps.find((c) => c.id === focused.id);
         if (target) {
           const opKey = `insp:restore:${target.id}`;
@@ -3045,7 +3078,7 @@ export function handleWorkspaceModalKey(
           setModalInFlight(wm, opKey, true);
           actions.closeModal(null);
           const st = tui.client.getState();
-          const activeSess = st.sessions.find((s) => s.id === tui.activeSessionId);
+          const activeSess = st.sessions.find((s) => s.id === targetSessionId);
           const activeProj = activeSess?.projectId
             ? st.projects.find((p) => p.id === activeSess.projectId)
             : undefined;
@@ -3285,7 +3318,7 @@ export function handleWorkspaceModalKey(
     wm.pendingYoloConfirm = false;
 
     const hostGen = tui.hostGen;
-    const targetSessionId = tui.activeSessionId;
+    const targetSessionId = wm.sessionId ?? tui.activeSessionId;
     const saveTasks: Array<{
       readonly topicIdx: number;
       readonly fieldIdx: number;

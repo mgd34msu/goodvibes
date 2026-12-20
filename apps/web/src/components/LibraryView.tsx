@@ -518,7 +518,7 @@ export function LibraryView(props: {
                 <div className="gv-card">
                   <div className="gv-row-between">
                     <strong>Skill Preview: {skillPreview.name}</strong>
-                    <button type="button" className="gv-icon-btn" onClick={() => setSkillPreview(null)}><X size={14} /></button>
+                    <button type="button" className="gv-icon-btn" aria-label="Close skill preview" onClick={() => setSkillPreview(null)}><X size={14} /></button>
                   </div>
                   <pre className="gv-code" style={{ maxHeight: 340, overflowY: 'auto' }}>{skillPreview.content}</pre>
                 </div>

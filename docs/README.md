@@ -1,24 +1,24 @@
 # GoodVibes v4 Documentation
 
-Welcome to the GoodVibes v4 documentation. Every guide below reflects the live v4 architecture on `main`.
+Welcome to the GoodVibes v4.0.0 documentation. Every guide below reflects the live v4 architecture on `main`. See [CHANGELOG.md](../CHANGELOG.md) for the v4.0.0 release summary and [SECURITY.md](../SECURITY.md) for vulnerability reporting and supported versions.
 
 ## Getting Started
 
-- [Installation & Setup](installation.md) — Installing from release or checkout, managing the background daemon service, Desktop app prerequisites, and uninstalling.
-- [Migrating from GoodVibes v3](migration-v3.md) — One-way, read-only import from v3 (`~/.goodvibes/v3/` or `~/.goodvibes/`) into isolated `~/.goodvibes/v4/` (with optional `--archive-v3`).
+- [Installation & Setup](installation.md) — Installing from release or checkout, managing the background daemon service, local Web UI auto-connect, Desktop app prerequisites, and uninstalling.
+- [Migrating from GoodVibes v3](migration-v3.md) — One-way, read-only import from v3 (`~/.goodvibes/v3/` or `~/.goodvibes/`) into isolated `~/.goodvibes/v4/` (with explicit `--archive-v3` opt-in).
 
 ## Using GoodVibes
 
-- [Terminal App (TUI) Guide](terminal-app.md) — Borderless 2D cell-grid TUI, workspace modals, collision-free keyboard shortcuts, Work Tree inspection, inline shell (`!` / `!!`), and themes.
-- [Providers, Models & Subscriptions](providers-and-models.md) — 53 built-in providers, live `models.dev` catalog refresh, OpenAI ChatGPT/Codex & GitHub Copilot OAuth sign-in, same-tier `multi/<slug>` synthetic failover pools, persisted defaults, and external CLI harnesses.
-- [Autonomy Slider & Permissions](autonomy-and-permissions.md) — 6-stop Autonomy Slider (`off`–`yolo`), 5 permission modes, System One / Jev decision batteries, `never-run` hard safety rails, and exposure taint boundaries.
-- [WebUI, Desktop App, Remote Access & Cluster](web-desktop-and-remote.md) — Shared React WebUI, Tauri v2 Desktop shell, QR device pairing, E2EE remote relay, Cloudflare Tunnel, Tailscale, Peer Links, and Cluster Mesh.
-- [Opt-In Modules, MCP & Extensibility](modules-and-mcp.md) — Directory of all 35 opt-in `defineModule(...)` modules, MCP servers/clients with SHA-256 tool pinning, skills, hooks, and plugins.
+- [Terminal App (TUI) Guide](terminal-app.md) — Borderless 2D cell-grid TUI, workspace modals, 70 declarative slash commands, collision-free keyboard shortcuts, Work Tree inspection, `--ssh` remote workspaces, inline shell (`!` / `!!`), and 14 bundled themes.
+- [Providers, Models & Subscriptions](providers-and-models.md) — 54 built-in providers, custom `~/.goodvibes/v4/providers.json`, live `models.dev` catalog refresh, local runtime discovery, OpenAI ChatGPT/Codex & GitHub Copilot OAuth sign-in, same-tier `multi/<slug>` failover pools, persisted defaults, and all 7 `AgentDriver` harnesses (including the Antigravity pause note).
+- [Autonomy Slider & Permissions](autonomy-and-permissions.md) — 6-stop Autonomy Slider (`off`–`yolo`), 5 permission modes, 22 security gate / 90 total System One / Jev decision batteries, bounded shell AST walker & `ProductReachProbe`, `never-run` hard safety rails, managed policy, and persistent exposure taint boundaries.
+- [WebUI, Desktop App, Remote Access & Cluster](web-desktop-and-remote.md) — Shared React WebUI with local loopback browser auto-connect, Tauri v2 Desktop shell, Multi-Host Connection Pool, QR device pairing, zero-knowledge Noise-NK E2EE relay, WebAuthn passkey step-up, Cloudflare Zero Trust, Tailscale, Peer Links, Cluster Mesh, and Phone Node.
+- [Opt-In Modules, MCP & Extensibility](modules-and-mcp.md) — Directory of all 35 opt-in `defineModule(...)` modules, MCP pinning / OAuth 2.1 / elicitation, skills, hooks, and Ed25519-signed QuickJS-isolated plugin bundles.
 
 ## Reference & Operations
 
-- [CLI Subcommands & Flags](cli-flags.md) — Authoritative reference for `goodvibes`, headless `goodvibes run`, and all flags.
+- [CLI Subcommands & Flags](cli-flags.md) — Authoritative reference for `goodvibes`, headless `goodvibes run`, and all subcommands and flags.
 - [Exit Codes](exit-codes.md) — Standard exit codes across every GoodVibes binary.
-- [Architecture](architecture.md) — Monorepo layout, spine layering, event-sourced WAL SQLite kernel, wire protocol, and all 12 CI validation gates.
-- [Security Model](security.md) — Sandboxing, SSRF/DNS-rebinding containment, 3-tier redaction, encrypted secrets, and Antigravity safety rules.
+- [Architecture](architecture.md) — Monorepo layout (25 packages, 35 modules, 4 apps), spine layering, event-sourced WAL SQLite kernel, wire protocol, and all 12 CI validation gates.
+- [Security Model](security.md) — Bounded shell AST walker, OS sandboxing (`bwrap`/Landlock/Seatbelt), `PolicyGate` + `ProductReachProbe`, `StreamingSecretScrubber`, write-only OS-keychain-backed vault, Git hardening, per-principal WS/SSE/RPC isolation, SSRF containment, and Antigravity safety rules.
 - [Complete LLM Reference (`llms-full.txt`)](llms-full.txt) — Single-file machine-readable documentation index generated by `bun run llms:generate`.

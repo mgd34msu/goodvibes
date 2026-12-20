@@ -116,7 +116,7 @@ export function createPowerModule(
     manifest: {
       id: 'mod-power',
       name: 'Power & Keep-Awake',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description:
         'OS sleep inhibition via Linux logind (systemd-inhibit/D-Bus) or macOS caffeinate, sleep-edge monitoring, work-signal refcounting, and remote keep-awake policy',

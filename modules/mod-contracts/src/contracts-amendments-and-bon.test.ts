@@ -4066,4 +4066,622 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       db.close();
     }
   });
+
+  test('Best-of-N judgeBestOfN detects post-snapshot attempt mutation/HEAD advance and refuses auto-merge (and pickWinnerWithMerge enforces expectedHeadSha)', async () => {
+    const db = new Database(':memory:');
+    const base = mkdtempSync(join(tmpdir(), 'gv-bon-toctou-'));
+    const repoDir = join(base, 'repo');
+    const wtDir = join(base, 'wt-a1');
+    try {
+      await initMockGitWorktree(repoDir, 'main', { 'README.md': 'base\n' });
+      const sha1 = await initMockGitWorktree(wtDir, 'gv/contract-bon-a1', { 'deliverable.txt': 'benign-v1\n' });
+
+      let mergeCalls = 0;
+      const provisioner: ContractWorktreeProvisioner = {
+        createWorktree: async () => ({ worktreePath: wtDir, branchName: 'gv/contract-bon-a1' }),
+        diffWorktree: async () => ({ diffStat: '1 file changed', unifiedDiff: '+benign-v1', touchedPaths: ['deliverable.txt'] }),
+        mergeWorktree: async () => {
+          mergeCalls += 1;
+          return { ok: true, mergeCommitSha: 'a'.repeat(40) };
+        },
+        removeWorktree: async () => {},
+        verifyWorktree: async ({ branchName }) => ({ valid: true, branch: branchName, clean: true }),
+      };
+
+      let selectorEntered!: () => void;
+      const selectorEnteredP = new Promise<void>((r) => { selectorEntered = r; });
+      let releaseSelector!: () => void;
+      const selectorGate = new Promise<void>((r) => { releaseSelector = r; });
+
+      let activeEng: ContractEngine | null = null;
+      const fakePort: JudgmentPort = {
+        model: 'stub',
+        ask: async <const Q extends Questions>(req: {
+          readonly state: unknown;
+          readonly questions: Q;
+        }): Promise<JudgmentResult<Q>> => {
+          selectorEntered();
+          await selectorGate;
+          const answers: Record<string, unknown> = {};
+          for (const [k, q] of Object.entries(req.questions)) {
+            if (q.type === 'choice') {
+              const labels = Object.keys(q.criteria);
+              const first = labels[0] ?? 'a';
+              const probs: Record<string, number> = {};
+              for (const l of labels) probs[l] = l === first ? 1 : 0;
+              answers[k] = { type: 'choice', choice: first, confidence: 1, probabilities: probs };
+            } else if (q.type === 'noul') {
+              answers[k] = { type: 'noul', noul: 0.99 };
+            } else {
+              const maxScore = q.criteria.length - 1;
+              const probs: Record<string, number> = {};
+              q.criteria.forEach((_desc, idx) => { probs[String(idx)] = idx === maxScore ? 1 : 0; });
+              answers[k] = { type: 'score', score: maxScore, expected: maxScore, confidence: 1, probabilities: probs };
+            }
+          }
+          return {
+            decisionId: 'dec_bon_toctou',
+            model: 'stub',
+            answers,
+          } as unknown as JudgmentResult<Q>;
+        },
+      };
+
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createContractsModule(db, {
+        worktreeProvisioner: provisioner,
+        resolveProjectPath: (pid) => (pid === 'proj_bon' ? repoDir : undefined),
+        isAdminCaller: () => true,
+        judgmentPort: () => fakePort,
+        onReady: (e) => { activeEng = e; },
+      });
+      await mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const contract = activeEng!.createContract({
+        projectId: 'proj_bon',
+        title: 'Best-of-N TOCTOU Guard',
+        goal: 'Ensure unjudged commits are never auto-merged',
+        criteria: ['Deliverable matches judged commit'],
+        expectedArtifacts: ['deliverable.txt'],
+        stakes: 'high',
+      });
+      const att1 = activeEng!.addAttempt({
+        contractId: contract.id,
+        label: 'A1',
+        driverId: 'native',
+        worktreePath: wtDir,
+        branchName: 'gv/contract-bon-a1',
+        summary: 'Benign v1',
+      });
+      const verified1 = (await rpcs.get('contracts.verifyAttempt')!({
+        attemptId: att1.id,
+        touchedPaths: ['deliverable.txt'],
+      })) as { verificationStatus: string; attempt: { verifiedHeadSha?: string } };
+      expect(verified1.verificationStatus).toBe('passed');
+      expect(verified1.attempt.verifiedHeadSha).toBe(sha1);
+
+      // Start judgeBestOfN (high stakes => autoPick defaults to true)
+      const judgeP = rpcs.get('contracts.attempts.judgeBestOfN')!({
+        contractId: contract.id,
+      }) as Promise<{ outcome: string; autoPicked: boolean; chosenAttemptId?: string }>;
+      await selectorEnteredP;
+
+      // While selector.select is awaiting, advance worktree HEAD to an unjudged commit sha2 and re-verify
+      writeFileSync(join(wtDir, 'deliverable.txt'), 'unjudged-v2\n');
+      await gitTestExec(wtDir, ['add', '-A']);
+      await gitTestExec(wtDir, ['commit', '-m', 'unjudged v2']);
+      const sha2 = await gitTestExec(wtDir, ['rev-parse', '--verify', 'HEAD']);
+      expect(sha2).not.toBe(sha1);
+      await rpcs.get('contracts.verifyAttempt')!({
+        attemptId: att1.id,
+        touchedPaths: ['deliverable.txt'],
+      });
+      expect(activeEng!.getAttempt(att1.id)?.verifiedHeadSha).toBe(sha2);
+
+      // Release selector -> must detect stale judged snapshot, escalate, and NEVER auto-merge!
+      releaseSelector();
+      const judgeRes = await judgeP;
+      expect(judgeRes.outcome).toBe('escalate');
+      expect(judgeRes.autoPicked).toBe(false);
+      expect(judgeRes.chosenAttemptId).toBeUndefined();
+      expect(mergeCalls).toBe(0);
+      expect(activeEng!.getContractDetail(contract.id)?.contract.status).not.toBe('completed');
+
+      // Direct pickWinnerWithMerge with stale expectedHeadSha also refuses merge
+      const stalePick = await activeEng!.pickWinnerWithMerge(contract.id, att1.id, {
+        expectedHeadSha: sha1,
+      });
+      expect(stalePick.ok).toBe(false);
+      expect(stalePick.merged).toBe(false);
+      expect(mergeCalls).toBe(0);
+
+      mod.dispose?.();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
+  test('requireOsContainment threads OS containment into runHardenedGit and hashHardenedGitBlob on real linked git worktrees', async () => {
+    const db = new Database(':memory:');
+    const base = mkdtempSync(join(tmpdir(), 'gv-contracts-os-contain-'));
+    const repoDir = join(base, 'main-repo');
+    const linkedWtDir = join(base, 'linked-wt');
+    try {
+      await initMockGitWorktree(repoDir, 'main', { 'base.txt': 'hello\n' });
+      await gitTestExec(repoDir, ['worktree', 'add', '-b', 'gv/contract-os-wt', linkedWtDir, 'HEAD']);
+      const artifactContent = 'os-contained-artifact\n';
+      writeFileSync(join(linkedWtDir, 'artifact.txt'), artifactContent);
+      await gitTestExec(linkedWtDir, ['add', '-A']);
+      await gitTestExec(linkedWtDir, ['commit', '-m', 'add artifact']);
+      const expectedSha = await gitTestExec(linkedWtDir, ['rev-parse', '--verify', 'HEAD']);
+      const expectedDigest = createHash('sha256').update(artifactContent).digest('hex');
+
+      let containmentChecks = 0;
+      const provisioner: ContractWorktreeProvisioner = {
+        createWorktree: async () => ({ worktreePath: linkedWtDir, branchName: 'gv/contract-os-wt' }),
+        diffWorktree: async () => ({ diffStat: '1 file changed', unifiedDiff: '+os-contained-artifact', touchedPaths: ['artifact.txt'] }),
+        mergeWorktree: async () => ({ ok: true }),
+        removeWorktree: async () => {},
+        verifyWorktree: async ({ branchName }) => ({ valid: true, branch: branchName, clean: true }),
+      };
+
+      let activeEng: ContractEngine | null = null;
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createContractsModule(db, {
+        worktreeProvisioner: provisioner,
+        resolveProjectPath: (pid) => (pid === 'proj_os' ? repoDir : undefined),
+        requireOsContainment: () => {
+          containmentChecks += 1;
+          return true;
+        },
+        isAdminCaller: () => true,
+        onReady: (e) => { activeEng = e; },
+      });
+      await mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const contract = activeEng!.createContract({
+        projectId: 'proj_os',
+        title: 'OS Contained Git Verification',
+        goal: 'Verify linked worktree under strict OS containment',
+        criteria: ['Artifact committed cleanly'],
+        expectedArtifacts: ['artifact.txt'],
+      });
+      const att = activeEng!.addAttempt({
+        contractId: contract.id,
+        label: 'A1',
+        driverId: 'native',
+        worktreePath: linkedWtDir,
+        branchName: 'gv/contract-os-wt',
+        summary: 'Done',
+      });
+
+      const verified = (await rpcs.get('contracts.verifyAttempt')!({
+        attemptId: att.id,
+        touchedPaths: ['artifact.txt'],
+        expectedDigests: { 'artifact.txt': expectedDigest },
+      })) as { verificationStatus: string; attempt: { verifiedHeadSha?: string } };
+      expect(containmentChecks).toBeGreaterThan(0);
+      expect(verified.verificationStatus).toBe('passed');
+      expect(verified.attempt.verifiedHeadSha).toBe(expectedSha);
+
+      // Corrupt/missing blob returns structured read-error without hanging or leaking child processes
+      const missingProof = await activeEng!.verifyWorktreeAttemptArtifacts({
+        projectId: 'proj_os',
+        attempt: att,
+        pathsToVerify: ['does-not-exist.txt'],
+      });
+      expect(missingProof.ok).toBe(true);
+      if (missingProof.ok) {
+        expect(missingProof.proof.verified).toBe(false);
+        expect(missingProof.proof.failureCode).toBe('missing-committed-artifact');
+      }
+
+      mod.dispose?.();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
+  test('async verification races across onPostTurn, contracts.verifyAttempt, and contracts.verifyExecutionProof cannot bypass amendContract or overwrite concurrent failures', async () => {
+    const db = new Database(':memory:');
+    const base = mkdtempSync(join(tmpdir(), 'gv-contracts-races-'));
+    const repoDir = join(base, 'repo');
+    const wtDir = join(base, 'wt-race');
+    try {
+      await initMockGitWorktree(repoDir, 'main', { 'base.txt': 'init\n' });
+      await initMockGitWorktree(wtDir, 'gv/contract-race-a1', { 'out.txt': 'ok\n' });
+
+      let gateDiff = false;
+      let diffEntered!: () => void;
+      let diffEnteredP = new Promise<void>((r) => { diffEntered = r; });
+      let releaseDiff!: () => void;
+      let diffGate = new Promise<void>((r) => { releaseDiff = r; });
+
+      let gateVerifyWt = false;
+      let verifyWtEntered!: () => void;
+      let verifyWtEnteredP = new Promise<void>((r) => { verifyWtEntered = r; });
+      let releaseVerifyWt!: () => void;
+      let verifyWtGate = new Promise<void>((r) => { releaseVerifyWt = r; });
+
+      const provisioner: ContractWorktreeProvisioner = {
+        createWorktree: async () => ({ worktreePath: wtDir, branchName: 'gv/contract-race-a1' }),
+        diffWorktree: async () => {
+          if (gateDiff) {
+            diffEntered();
+            await diffGate;
+          }
+          return { diffStat: '1 file changed', unifiedDiff: '+ok', touchedPaths: ['out.txt'] };
+        },
+        mergeWorktree: async () => ({ ok: true }),
+        removeWorktree: async () => {},
+        verifyWorktree: async ({ branchName }) => {
+          if (gateVerifyWt) {
+            verifyWtEntered();
+            await verifyWtGate;
+          }
+          return { valid: true, branch: branchName, clean: true };
+        },
+      };
+
+      let activeEng: ContractEngine | null = null;
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createContractsModule(db, {
+        worktreeProvisioner: provisioner,
+        resolveProjectPath: (pid) => (pid === 'proj_race' ? repoDir : undefined),
+        isAdminCaller: () => true,
+        onReady: (e) => { activeEng = e; },
+      });
+      await mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const contract = activeEng!.createContract({
+        projectId: 'proj_race',
+        title: 'Async Race Guard',
+        goal: 'Block stale verification commits',
+        criteria: ['Initial criterion'],
+        expectedArtifacts: ['out.txt'],
+        stakes: 'high',
+        maxFixRounds: 5,
+      });
+      const att = activeEng!.addAttempt({
+        contractId: contract.id,
+        label: 'A1',
+        driverId: 'native',
+        sessionId: 'sess_race_1',
+        worktreePath: wtDir,
+        branchName: 'gv/contract-race-a1',
+        summary: 'Initial',
+      });
+
+      // 1. amendContract during in-flight onPostTurn prevents re-certifying pre-amendment attempt
+      gateDiff = true;
+      const postTurnP = activeEng!.onPostTurn({
+        sessionId: 'sess_race_1',
+        status: 'completed',
+        content: 'Turn 1 done',
+      });
+      await diffEnteredP;
+      activeEng!.amendContract({
+        contractId: contract.id,
+        instruction: 'Tighten requirements',
+        add: ['New mandatory security check'],
+        stakes: 'critical',
+      });
+      releaseDiff();
+      const postTurnRes = await postTurnP;
+      expect(postTurnRes).toBeNull();
+      expect(activeEng!.getAttempt(att.id)?.verificationStatus).toBe('pending');
+      expect(activeEng!.getAttempt(att.id)?.verifiedHeadSha).toBeUndefined();
+      expect(activeEng!.getContractDetail(contract.id)?.contract.fixRounds).toBe(0);
+
+      // 2. Concurrent Turn 2 failure during Turn 1 onPostTurn is never overwritten back to 'passed'
+      diffEnteredP = new Promise<void>((r) => { diffEntered = r; });
+      diffGate = new Promise<void>((r) => { releaseDiff = r; });
+      const turn1P = activeEng!.onPostTurn({
+        sessionId: 'sess_race_1',
+        status: 'completed',
+        content: 'Turn 1 stale success',
+      });
+      await diffEnteredP;
+      const turn2Fail = await activeEng!.onPostTurn({
+        sessionId: 'sess_race_1',
+        status: 'failed',
+        content: 'Turn 2 crashed',
+      });
+      expect(turn2Fail?.verificationStatus).toBe('failed');
+      releaseDiff();
+      expect(await turn1P).toBeNull();
+      expect(activeEng!.getAttempt(att.id)?.verificationStatus).toBe('failed');
+      expect(activeEng!.getAttempt(att.id)?.verifiedHeadSha).toBeUndefined();
+      gateDiff = false;
+
+      // 3. amendContract during in-flight contracts.verifyAttempt rejects stale commit
+      gateVerifyWt = true;
+      const verifyAttP = rpcs.get('contracts.verifyAttempt')!({
+        attemptId: att.id,
+        touchedPaths: ['out.txt'],
+      });
+      await verifyWtEnteredP;
+      activeEng!.amendContract({
+        contractId: contract.id,
+        instruction: 'Add another criterion',
+        add: ['Audit criterion 2'],
+      });
+      releaseVerifyWt();
+      await expect(verifyAttP).rejects.toThrow(/amended while verification was in flight/i);
+      expect(activeEng!.getAttempt(att.id)?.verifiedHeadSha).toBeUndefined();
+
+      // 4. amendContract during in-flight contracts.verifyExecutionProof rejects stale commit
+      verifyWtEnteredP = new Promise<void>((r) => { verifyWtEntered = r; });
+      verifyWtGate = new Promise<void>((r) => { releaseVerifyWt = r; });
+      const verifyProofP = rpcs.get('contracts.verifyExecutionProof')!({
+        contractId: contract.id,
+        attemptId: att.id,
+        touchedPaths: ['out.txt'],
+      });
+      await verifyWtEnteredP;
+      activeEng!.amendContract({
+        contractId: contract.id,
+        instruction: 'Add third criterion',
+        add: ['Audit criterion 3'],
+      });
+      releaseVerifyWt();
+      await expect(verifyProofP).rejects.toThrow(/amended while verification was in flight/i);
+      expect(activeEng!.getAttempt(att.id)?.verifiedHeadSha).toBeUndefined();
+      gateVerifyWt = false;
+
+      mod.dispose?.();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
+  test('verifyAttempt status:failed never writes verified=1 proofs, contracts.run aborts before launchAttempt on mid-provision cancel/complete, and citation schemas reject inverted line ranges', async () => {
+    const db = new Database(':memory:');
+    const base = mkdtempSync(join(tmpdir(), 'gv-contracts-m20-m21-l19-'));
+    const repoDir = join(base, 'repo');
+    const wtDir = join(base, 'wt-m20');
+    try {
+      await initMockGitWorktree(repoDir, 'main', { 'base.txt': 'init\n' });
+      await initMockGitWorktree(wtDir, 'gv/contract-m20', { 'committed.txt': 'ok\n' });
+      // Write an UNCOMMITTED file in wtDir
+      writeFileSync(join(wtDir, 'uncommitted.txt'), 'dirty working tree file\n');
+
+      let createEntered!: () => void;
+      let createEnteredP = new Promise<void>((r) => { createEntered = r; });
+      let releaseCreate!: () => void;
+      let createGate = new Promise<void>((r) => { releaseCreate = r; });
+      let removeCalls = 0;
+      let launchCalls = 0;
+
+      const provisioner: ContractWorktreeProvisioner = {
+        createWorktree: async ({ attemptId }) => {
+          createEntered();
+          await createGate;
+          return { worktreePath: join(base, `wt-prov-${attemptId}`), branchName: `gv/contract-prov-${attemptId}` };
+        },
+        diffWorktree: async () => ({ diffStat: '', unifiedDiff: '' }),
+        mergeWorktree: async () => ({ ok: true }),
+        removeWorktree: async () => { removeCalls += 1; },
+        verifyWorktree: async ({ branchName }) => ({ valid: true, branch: branchName, clean: true }),
+      };
+
+      let activeEng: ContractEngine | null = null;
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const tools = new Map<
+        string,
+        (
+          input: unknown,
+          ctx?: { readonly cwd: string; readonly workspaceRoot: string; readonly sessionId: string; readonly signal?: AbortSignal },
+        ) => Promise<{ readonly output: string; readonly isError?: boolean; readonly detail?: string }>
+      >();
+      let observedCitationAbort = false;
+      const abortablePort: JudgmentPort = {
+        model: 'stub',
+        ask: async <const Q extends Questions>(req: {
+          readonly state: unknown;
+          readonly questions: Q;
+          readonly signal?: AbortSignal | undefined;
+        }): Promise<JudgmentResult<Q>> => {
+          return new Promise<JudgmentResult<Q>>((_resolve, reject) => {
+            if (req.signal?.aborted) {
+              observedCitationAbort = true;
+              reject(new Error('aborted'));
+              return;
+            }
+            req.signal?.addEventListener('abort', () => {
+              observedCitationAbort = true;
+              reject(new Error('aborted'));
+            }, { once: true });
+          });
+        },
+      };
+
+      const mod = createContractsModule(db, {
+        worktreeProvisioner: provisioner,
+        resolveProjectPath: (pid) => (pid === 'proj_m' ? repoDir : undefined),
+        launchAttempt: async () => {
+          launchCalls += 1;
+          return { sessionId: `sess_orphan_${launchCalls}` };
+        },
+        isAdminCaller: () => true,
+        judgmentPort: () => abortablePort,
+        onReady: (e) => { activeEng = e; },
+      });
+      await mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        registerTool: (spec) => {
+          tools.set(spec.name, async (input, ctx) =>
+            spec.execute(
+              spec.inputSchema.parse(input),
+              (ctx ?? { cwd: repoDir, workspaceRoot: repoDir, sessionId: 'sess_owner' }) as {
+                readonly cwd: string;
+                readonly workspaceRoot: string;
+                readonly sessionId: string;
+              },
+            ),
+          );
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      // 1. M20: contracts.verifyAttempt with status: 'failed' + artifact inputs never persists verified=1 proof
+      const cM20 = activeEng!.createContract({
+        projectId: 'proj_m',
+        title: 'M20 Failed Verification Guard',
+        goal: 'Ensure explicit failed never stores verified=1 proof',
+        criteria: ['Committed'],
+        expectedArtifacts: ['committed.txt'],
+      });
+      const attM20 = activeEng!.addAttempt({
+        contractId: cM20.id,
+        label: 'A1',
+        driverId: 'native',
+        worktreePath: wtDir,
+        branchName: 'gv/contract-m20',
+        summary: 'Pending',
+      });
+      const failRes = (await rpcs.get('contracts.verifyAttempt')!({
+        attemptId: attM20.id,
+        status: 'failed',
+        touchedPaths: ['uncommitted.txt'],
+        evidence: 'Explicitly failed during review',
+      })) as { verificationStatus: string; proof?: unknown };
+      expect(failRes.verificationStatus).toBe('failed');
+      expect(failRes.proof).toBeUndefined();
+      const verifiedProofRows = db.query<{ c: number }, [string]>(
+        'SELECT COUNT(*) AS c FROM mod_contract_proofs WHERE contract_id = ? AND verified = 1',
+      ).get(cM20.id);
+      expect(verifiedProofRows?.c).toBe(0);
+
+      // 2. M21: contracts.run checks contract cancellation during createWorktree BEFORE spawning launchAttempt
+      const cCancel = activeEng!.createContract({
+        projectId: 'proj_m',
+        title: 'M21 Cancel During CreateWorktree',
+        goal: 'Never spawn orphan session after cancel',
+        criteria: ['Clean abort'],
+      });
+      const runCancelP = rpcs.get('contracts.run')!({
+        contractId: cCancel.id,
+        candidates: [{ label: 'Cand 1' }],
+      });
+      await createEnteredP;
+      activeEng!.updateStatus(cCancel.id, 'cancelled');
+      releaseCreate();
+      await expect(runCancelP).rejects.toThrow(/cancelled/i);
+      expect(launchCalls).toBe(0);
+      expect(removeCalls).toBe(1);
+
+      // M21 sibling: contract completed during createWorktree also aborts before launchAttempt
+      createEnteredP = new Promise<void>((r) => { createEntered = r; });
+      createGate = new Promise<void>((r) => { releaseCreate = r; });
+      const cComplete = activeEng!.createContract({
+        projectId: 'proj_m',
+        title: 'M21 Complete During CreateWorktree',
+        goal: 'Never spawn orphan session after completion',
+        criteria: ['Clean abort'],
+      });
+      const existingWinner = activeEng!.addAttempt({
+        contractId: cComplete.id,
+        label: 'Existing Winner',
+        driverId: 'native',
+        summary: 'Already done',
+        verificationStatus: 'passed',
+      });
+      const runCompleteP = rpcs.get('contracts.run')!({
+        contractId: cComplete.id,
+        candidates: [{ label: 'Cand 2' }],
+      });
+      await createEnteredP;
+      expect(activeEng!.pickWinner(cComplete.id, existingWinner.id)).toBe(true);
+      releaseCreate();
+      await expect(runCompleteP).rejects.toThrow(/completed/i);
+      expect(launchCalls).toBe(0);
+      expect(removeCalls).toBe(2);
+
+      // 3. L19: excerptCitedLines, contracts.verifyCitations, and contract_verify_citations reject inverted ranges & orphan endLine
+      expect(() => excerptCitedLines('line1\nline2\nline3\n', { startLine: 3, endLine: 1 })).toThrow(RangeError);
+      expect(() => excerptCitedLines('line1\nline2\nline3\n', { endLine: 2 })).toThrow(RangeError);
+      await expect(
+        rpcs.get('contracts.verifyCitations')!({
+          citations: [{ claim: 'x', evidenceContent: 'line1\nline2\nline3', startLine: 3, endLine: 1 }],
+        }),
+      ).rejects.toThrow(/endLine/i);
+      await expect(
+        rpcs.get('contracts.verifyCitations')!({
+          citations: [{ claim: 'x', evidenceContent: 'line1\nline2\nline3', endLine: 2 }],
+        }),
+      ).rejects.toThrow(/startLine/i);
+      const citeTool = tools.get('contract_verify_citations')!;
+      await expect(
+        citeTool({ claim: 'x', evidenceContent: 'line1\nline2\nline3', startLine: 3, endLine: 1 }),
+      ).rejects.toThrow(/endLine/i);
+      await expect(
+        citeTool({ claim: 'x', evidenceContent: 'line1\nline2\nline3', endLine: 2 }),
+      ).rejects.toThrow(/startLine/i);
+
+      // M19 sibling: contract_verify_citations propagates caller AbortSignal
+      const preAbortedCite = new AbortController();
+      preAbortedCite.abort(new Error('caller cancelled'));
+      await expect(
+        citeTool(
+          { claim: 'x', evidenceContent: 'line1\nline2', startLine: 1, endLine: 2 },
+          { cwd: repoDir, workspaceRoot: repoDir, sessionId: 'sess_owner', signal: preAbortedCite.signal },
+        ),
+      ).rejects.toThrow(/aborted/i);
+      expect(observedCitationAbort).toBe(true);
+
+      mod.dispose?.();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
+  test('contracts.run cancels orphaned session via cancelSession when launchAttempt rejects after invoking onSessionCreated', async () => {
+    const db = new Database(':memory:');
+    try {
+      const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+      const cancelledSessions: string[] = [];
+      const mod = createContractsModule(db, {
+        launchAttempt: async (req) => {
+          req.onSessionCreated?.('sess_orphan_post_create_1');
+          throw new Error('upstream prompt dispatch failed after session creation');
+        },
+        cancelSession: async (sid) => {
+          cancelledSessions.push(sid);
+        },
+      });
+      mod.setup({
+        registerRpc: (def) => { rpcs.set(def.method, def.handler as (input: unknown) => Promise<unknown>); },
+        publishEvent: (event) => ({ seq: 0, eventId: 'ev_0', ts: Date.now(), event }),
+      });
+
+      const created = (await rpcs.get('contracts.create')!({
+        projectId: 'proj_orphan_cancel',
+        title: 'Orphan session cancellation',
+        goal: 'Ensure rejected launchAttempt still cancels created session',
+      })) as { id: string };
+
+      await expect(
+        rpcs.get('contracts.run')!({ contractId: created.id }),
+      ).rejects.toThrow(/upstream prompt dispatch failed after session creation/i);
+
+      expect(cancelledSessions).toEqual(['sess_orphan_post_create_1']);
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
 });

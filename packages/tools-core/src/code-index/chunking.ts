@@ -5,8 +5,36 @@ import { extname } from 'node:path';
  * `main@0793f5bee:platform/state/code-index-chunking.ts`.
  */
 
+import { sliceUtf16SafeStart } from '../sensitive-files.ts';
+
 export const DEFAULT_WINDOW_LINES = 60;
 export const DEFAULT_WINDOW_OVERLAP_LINES = 10;
+export const MAX_CHUNK_EMBED_CHARS = 8_000;
+
+function splitChunkBodyBounded(
+  header: string,
+  body: string,
+  maxChars = MAX_CHUNK_EMBED_CHARS,
+): string[] {
+  const full = `${header}\n${body}`;
+  if (full.length <= maxChars) return [full];
+  const headerPrefix = `${header}\n`;
+  const avail = Math.max(256, maxChars - headerPrefix.length);
+  const out: string[] = [];
+  let offset = 0;
+  while (offset < body.length) {
+    const remaining = body.slice(offset);
+    let piece = sliceUtf16SafeStart(remaining, avail);
+    if (piece.length === 0) {
+      piece = remaining.slice(0, 1);
+    }
+    if (piece.trim().length > 0) {
+      out.push(`${headerPrefix}${piece}`);
+    }
+    offset += piece.length;
+  }
+  return out.length > 0 ? out : [sliceUtf16SafeStart(full, maxChars)];
+}
 
 export interface CodeChunkDraft {
   readonly chunkId: string;
@@ -188,42 +216,55 @@ export async function chunkCodeFile(
   }
 
   if (symbols.length > 0) {
-    const chunks: CodeChunkDraft[] = symbols.map((sym, ordinal) => {
+    const chunks: CodeChunkDraft[] = [];
+    let ordinal = 0;
+    for (const sym of symbols) {
       const slice = lines.slice(sym.startLine - 1, sym.endLine).join('\n');
-      return {
-        chunkId: `${relPath}#${ordinal}`,
-        path: relPath,
-        lang,
-        symbol: sym.name,
-        kind: sym.kind,
-        startLine: sym.startLine,
-        endLine: sym.endLine,
-        embedText: `${lang} ${sym.kind} ${sym.name}\n${slice}`,
-      };
-    });
+      const header = `${lang} ${sym.kind} ${sym.name}`;
+      const pieces = splitChunkBodyBounded(header, slice);
+      for (const embedText of pieces) {
+        chunks.push({
+          chunkId: `${relPath}#${ordinal}`,
+          path: relPath,
+          lang,
+          symbol: sym.name,
+          kind: sym.kind,
+          startLine: sym.startLine,
+          endLine: sym.endLine,
+          embedText,
+        });
+        ordinal += 1;
+      }
+    }
     return { mode: 'symbols', chunks };
   }
 
-  // Sliding line-window fallback
-  const safeWindow = Math.max(10, windowLines);
-  const step = Math.max(1, safeWindow - Math.max(0, Math.min(safeWindow - 1, overlapLines)));
+  // Sliding line-window fallback (guard against NaN / Infinity inputs)
+  const finiteWindow = Number.isFinite(windowLines) ? Math.floor(windowLines) : DEFAULT_WINDOW_LINES;
+  const finiteOverlap = Number.isFinite(overlapLines) ? Math.floor(overlapLines) : DEFAULT_WINDOW_OVERLAP_LINES;
+  const safeWindow = Math.max(10, finiteWindow);
+  const step = Math.max(1, safeWindow - Math.max(0, Math.min(safeWindow - 1, finiteOverlap)));
   const chunks: CodeChunkDraft[] = [];
   let ordinal = 0;
   for (let startIdx = 0; startIdx < lines.length; startIdx += step) {
     const endIdx = Math.min(lines.length, startIdx + safeWindow);
     const slice = lines.slice(startIdx, endIdx).join('\n');
     if (slice.trim().length > 0) {
-      chunks.push({
-        chunkId: `${relPath}#${ordinal}`,
-        path: relPath,
-        lang,
-        symbol: '',
-        kind: 'window',
-        startLine: startIdx + 1,
-        endLine: endIdx,
-        embedText: `${lang} window ${relPath}\n${slice}`,
-      });
-      ordinal += 1;
+      const header = `${lang} window ${relPath}`;
+      const pieces = splitChunkBodyBounded(header, slice);
+      for (const embedText of pieces) {
+        chunks.push({
+          chunkId: `${relPath}#${ordinal}`,
+          path: relPath,
+          lang,
+          symbol: '',
+          kind: 'window',
+          startLine: startIdx + 1,
+          endLine: endIdx,
+          embedText,
+        });
+        ordinal += 1;
+      }
     }
     if (endIdx >= lines.length) break;
   }

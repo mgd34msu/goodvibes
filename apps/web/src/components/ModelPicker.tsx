@@ -6,10 +6,20 @@ import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalT
 
 export interface ProviderCatalogEntry {
   readonly id: string;
-  readonly displayName: string;
-  readonly defaultModels: readonly string[];
+  readonly displayName?: string | undefined;
+  readonly name?: string | undefined;
+  readonly defaultModels?: readonly string[] | undefined;
   readonly apiKeyEnv?: string | undefined;
   readonly configured: boolean;
+}
+
+export function resolveProviderDisplayName(entry: Pick<ProviderCatalogEntry, 'id' | 'displayName' | 'name'>): string {
+  const candidate = typeof entry.displayName === 'string' && entry.displayName.trim()
+    ? entry.displayName.trim()
+    : typeof entry.name === 'string' && entry.name.trim()
+      ? entry.name.trim()
+      : '';
+  return candidate || entry.id;
 }
 
 function shouldAutoFocusModelSearch(): boolean {
@@ -142,7 +152,10 @@ export function ModelPicker(props: {
           configured: true,
         }]
       : [];
-    const sorted = [...providers].sort((a, b) => Number(b.configured) - Number(a.configured) || a.displayName.localeCompare(b.displayName));
+    const sorted = [...providers].sort(
+      (a, b) => Number(b.configured) - Number(a.configured)
+        || resolveProviderDisplayName(a).localeCompare(resolveProviderDisplayName(b)),
+    );
     return [...synthEntry, ...sorted];
   }, [providers, catalogByProvider]);
 
@@ -150,14 +163,14 @@ export function ModelPicker(props: {
     if (!q) return allProviders;
     // Strict provider-name search: key ONLY off provider ID and display name
     return allProviders.filter(
-      (p) => p.id !== 'multi' && (p.displayName.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)),
+      (p) => p.id !== 'multi' && (resolveProviderDisplayName(p).toLowerCase().includes(q) || p.id.toLowerCase().includes(q)),
     );
   }, [allProviders, q]);
 
-  const activeProvider = useMemo(
-    () => allProviders.find((p) => p.id === selectedProviderId) ?? filteredProviders[0] ?? null,
-    [allProviders, selectedProviderId, filteredProviders],
-  );
+  const activeProvider = useMemo(() => {
+    const pool = q ? filteredProviders : allProviders;
+    return pool.find((p) => p.id === selectedProviderId) ?? pool[0] ?? null;
+  }, [allProviders, selectedProviderId, filteredProviders, q]);
 
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
@@ -195,9 +208,10 @@ export function ModelPicker(props: {
       const seen = new Set<string>();
       const synthList = catalogByProvider['multi'] ?? [];
       for (const m of synthList) {
-        if (extractBareWebModelName('multi', m).toLowerCase().includes(q) && !seen.has(m)) {
-          seen.add(m);
-          out.push(m);
+        const qualified = m.includes('/') ? m : `multi/${m}`;
+        if (extractBareWebModelName('multi', qualified).toLowerCase().includes(q) && !seen.has(qualified)) {
+          seen.add(qualified);
+          out.push(qualified);
         }
       }
       for (const p of allProviders) {
@@ -229,7 +243,7 @@ export function ModelPicker(props: {
             <Cpu size={16} />
             <strong>Model Picker ({providers.length} Providers)</strong>
           </div>
-          <button type="button" className="gv-icon-btn" onClick={onClose}><X size={16} /></button>
+          <button type="button" className="gv-icon-btn" aria-label="Close model picker" onClick={onClose}><X size={16} /></button>
         </div>
 
         <div className="gv-palette-input-row" style={{ padding: '10px 16px' }}>
@@ -262,7 +276,7 @@ export function ModelPicker(props: {
                   className={`gv-nav-item ${activeProvider?.id === p.id ? 'active' : ''}`}
                   onClick={() => setSelectedProviderId(p.id)}
                 >
-                  <span className="gv-truncate">{p.displayName}</span>
+                  <span className="gv-truncate">{resolveProviderDisplayName(p)}</span>
                   <span className="gv-row">
                     {p.configured && <span className="gv-pill gv-pill-ok">ready</span>}
                     <ChevronRight size={12} />
@@ -276,7 +290,7 @@ export function ModelPicker(props: {
           <div className="gv-model-col">
             <div className="gv-row-between gv-section-label" style={{ padding: '6px 6px 4px', gap: 8 }}>
               <span className="gv-truncate">
-                {q ? `2. Matching Models (${visibleModels.length})` : `2. Model${activeProvider ? ` — ${activeProvider.displayName}` : ''}`}
+                {q ? `2. Matching Models (${visibleModels.length})` : `2. Model${activeProvider ? ` — ${resolveProviderDisplayName(activeProvider)}` : ''}`}
               </span>
               {activeProvider && client && (
                 <button

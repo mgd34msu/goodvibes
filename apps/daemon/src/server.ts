@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve, sep } from 'node:path';
 import {
@@ -125,7 +125,6 @@ import {
   createWorkspaceContainmentTools,
   deleteSessionCeiling,
   isLoopbackHostName,
-  isPeerPrincipal,
   isRestrictedDevicePrincipal,
   isValidWildcardOriginPattern,
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
@@ -189,7 +188,7 @@ const DAEMON_VERSION: string = (() => {
   } catch {
     // fallback if bundled standalone
   }
-  return '4.0.0-alpha.1';
+  return '4.0.0';
 })();
 
 function resolveDefaultRollbackTargets(options: DaemonOptions): readonly RollbackTargetFile[] | undefined {
@@ -1358,7 +1357,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (safeWorktreePath === safeProjectPath) {
             return { valid: false, reason: 'Worktree path cannot be the main repository root' };
           }
-          if (!isMarkedProductWorktree(safeWorktreePath)) {
+          let expectedCommonGitDir: string | undefined;
+          try {
+            const dotGit = join(safeProjectPath, '.git');
+            const dotGitSt = lstatSync(dotGit);
+            if (!dotGitSt.isSymbolicLink() && dotGitSt.isDirectory()) {
+              expectedCommonGitDir = dotGit;
+            }
+          } catch {
+            // Fall back to `listWorktrees(safeProjectPath)` verification below when projectPath is a subdirectory/linked worktree
+          }
+          if (!isMarkedProductWorktree(safeWorktreePath, expectedCommonGitDir)) {
             return { valid: false, reason: 'Worktree is missing the GoodVibes ownership marker' };
           }
           const worktrees = await listWorktrees(safeProjectPath, {
@@ -2219,7 +2228,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       } catch {
         project = undefined;
       }
-      const checkDetails = checks && checks.length > 0 ? formatFailingCheckSummary(checks) : '';
+      const checkDetails = checks && checks.length > 0 ? formatFailingCheckSummary(checks, secretValuesProvider()) : '';
       const rawSummary = checkDetails || (target.failingChecks.length > 0 ? target.failingChecks.join(', ') : 'CI check failed');
       void (async () => {
         if (live.daemonStopped || sink.isClosed()) return;
@@ -2262,6 +2271,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             failingChecks: projectedChecks,
             logs: summary,
             extraSecrets: secretValuesProvider(),
+            expectedPolicyRevision: target.policyRevision,
             ...(contractDetail?.contract.goal ? { contractGoal: contractDetail.contract.goal } : {}),
             ...(contractDetail?.contract.criteria?.length ? { acceptanceCriteria: contractDetail.contract.criteria } : {}),
           });
@@ -3284,6 +3294,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         : (screened.holdReason ?? 'protected-input');
       let targetSessionId: string | undefined;
       let isNewlyBoundSession = false;
+      let wasAlreadyChannelBound = false;
       sink.db.exec(`
         CREATE TABLE IF NOT EXISTS channel_session_bindings (
           channel_id TEXT NOT NULL,
@@ -3312,6 +3323,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           sink.db.query(
             'INSERT OR IGNORE INTO channel_session_bindings (channel_id, session_id, created_at) VALUES (?, ?, ?)',
           ).run(msg.channelId, existingTarget.id, Date.now());
+        } else {
+          wasAlreadyChannelBound = true;
         }
         targetSessionId = existingTarget.id;
       }
@@ -3376,6 +3389,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             }]);
             return;
           }
+          const cached = activeDriverSessions.get(lockedTargetSessionId);
+          const preOverrides = engine.getSessionOverrides(lockedTargetSessionId);
+          const securityBoundaryChanged = Boolean(
+            !wasAlreadyChannelBound
+            || !isTriggerOrigin(lockedTargetSessionId)
+            || !exposure.isExposed(lockedTargetSessionId)
+            || preOverrides?.turnInputParty?.party !== 'other'
+            || preOverrides?.permissionMode !== 'plan'
+            || (cached && (cached.permissionMode !== 'plan' || !cached.isNonOwner || !cached.exposed)),
+          );
           markTriggerOrigin(lockedTargetSessionId);
           turnPipeline.narrowSessionCeiling(lockedTargetSessionId, undefined, {
             permissionMode: 'plan',
@@ -3383,8 +3406,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           });
           exposure.record(lockedTargetSessionId, 'channel', msg.channelId);
           policy.taintLedger.recordRead(lockedTargetSessionId, 'channel', msg.channelId, `${safeSender}\n${screened.text}`);
-          const cached = activeDriverSessions.get(lockedTargetSessionId);
-          if (cached) {
+          if (cached && (securityBoundaryChanged || (lockedSess.status === 'idle' && !lockedSess.activeTurnId))) {
             activeDriverSessions.delete(lockedTargetSessionId);
             await cached.session.stop().catch(() => {});
           }
@@ -3929,6 +3951,47 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           ...(req.worktree !== undefined ? { worktree: req.worktree } : {}),
         });
         return { sessionId: spawned.sessionId };
+      },
+      cancelContractSession: async (sessionId) => {
+        if (live.daemonStopped || sink.isClosed()) return;
+        const trimmed = sessionId.trim();
+        if (!trimmed) return;
+        await withKeyedLock(sessionMutationLocks, trimmed, async () => {
+          if (live.daemonStopped || sink.isClosed()) return;
+          pausedFleetSessions.delete(trimmed);
+          try {
+            engine.cancelTurn(trimmed);
+          } catch {
+            // Session may already be idle or deleted
+          }
+          const ds = activeDriverSessions.get(trimmed);
+          if (ds) {
+            activeDriverSessions.delete(trimmed);
+            await ds.session.interrupt().catch(() => {});
+            await ds.session.stop().catch(() => {});
+          }
+          await nativeDriver?.evictSession(trimmed).catch(() => {});
+          releaseDelegatedChild(trimmed);
+          try {
+            fleet.finishNode(`sub_${trimmed}`, 'error', { allowOverwritePaused: true });
+          } catch {
+            // Best-effort fleet update
+          }
+          if (!sink.isClosed() && sink.getSession(trimmed)) {
+            try {
+              engine.deleteSession(trimmed);
+            } catch {
+              // Best-effort cleanup of orphaned contract session
+            }
+          }
+          deleteSessionCeiling(sink, trimmed);
+          turnPipeline.clearPeerExposed(trimmed);
+          delegatedChildSessions.delete(trimmed);
+          delegationDepth.delete(trimmed);
+          triggerOriginSessions.delete(trimmed);
+          deleteSessionProvenance(trimmed);
+          pendingContextEdits.delete(trimmed);
+        });
       },
       contractWorktreeProvisioner,
       resolveProjectPath: (projectId) => sink.listProjects().find((p) => p.id === projectId)?.path,
@@ -4538,7 +4601,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       manifest: {
         id: 'core',
         name: 'GoodVibes Kernel Core',
-        version: '4.0.0-alpha.1',
+        version: '4.0.0',
         kind: 'core',
         description: 'Projects, sessions, turns, queues, approvals, drivers, settings, and module control',
         capabilities: ['sessions', 'turns', 'queues', 'approvals', 'drivers', 'modules'],
@@ -4754,7 +4817,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
                 ...reg,
                 handler: async (input) => {
                   const caller = requestPrincipalStorage.getStore();
-                  if (!isPeerPrincipal(caller)) {
+                  if (!isRestrictedDevicePrincipal(caller)) {
                     await syncObservedFleetProcesses();
                   }
                   return reg.handler(input);
@@ -4767,7 +4830,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
                 ...reg,
                 handler: async (input) => {
                   const caller = requestPrincipalStorage.getStore();
-                  if (!isPeerPrincipal(caller)) {
+                  if (!isRestrictedDevicePrincipal(caller)) {
                     await syncObservedFleetProcesses();
                   }
                   return reg.handler(input);

@@ -51,6 +51,7 @@ import {
   handleDaemonOrWebCommand,
   handleRelayCommand,
   invokeOneShotDaemonRpc,
+  isDisallowedSshDriverSetting,
   loadPersistedPolicyState,
   readLiveDiscovery,
   validatePolicyLists,
@@ -479,6 +480,43 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     return 0;
   }
 
+  if (parsed.command === 'help') {
+    out(formatCliHelpText(parsed));
+    return 0;
+  }
+
+  // Reject --port / --hostname outside server-hosting commands (`daemon`, `web`, `relay`) and offline
+  // intake inspection (`--intake-status`, `--intake-cancel`) BEFORE early-return subcommands so
+  // callers never see invalid flags silently ignored.
+  const allowsPortOrHostFlag =
+    parsed.command === 'daemon'
+    || parsed.command === 'web'
+    || parsed.command === 'relay'
+    || (parsed.command === 'run' && Boolean(parsed.intakeStatus || parsed.intakeCancel));
+  if ((parsed.port !== undefined || parsed.hostname !== undefined) && !allowsPortOrHostFlag) {
+    return emitUsageError(
+      '--port and --hostname are only valid with `goodvibes daemon`, `goodvibes web`, `goodvibes relay`, or offline `--intake-status`/`--intake-cancel`.',
+      parsed.output,
+      out,
+      errOut,
+    );
+  }
+
+  // Reject `-c / --config` overrides on subcommands that do not execute a session (prevents silent no-op).
+  const isSessionCommand =
+    parsed.command === 'tui'
+    || parsed.command === 'run'
+    || parsed.command === 'acp'
+    || (parsed.command === 'sessions' && parsed.subArgs[0] === 'resume');
+  if ((parsed.configOverrides?.length ?? 0) > 0 && !isSessionCommand) {
+    return emitUsageError(
+      `-c / --config is not supported for \`goodvibes ${parsed.command}\` (only interactive TUI, \`run\`, and \`acp\`).`,
+      parsed.output,
+      out,
+      errOut,
+    );
+  }
+
   if (parsed.command === 'completion') {
     const shell = (parsed.subArgs[0] ?? 'bash').toLowerCase();
     if (shell !== 'bash' && shell !== 'zsh' && shell !== 'fish') {
@@ -503,6 +541,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       cwd,
       dataDir,
       output: parsed.output,
+      yes: parsed.yes,
       out,
       errOut,
       ...(options.standaloneDaemonOptions?.managedPolicy !== undefined
@@ -598,43 +637,6 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         return 1;
       }
     }
-  }
-
-  if (parsed.command === 'help') {
-    out(formatCliHelpText(parsed));
-    return 0;
-  }
-
-  // Reject --port / --hostname outside server-hosting commands (`daemon`, `web`, `relay`) and offline
-  // intake inspection (`--intake-status`, `--intake-cancel`) so callers cannot silently corrupt live
-  // intake endpoint resolution while `bootstrapDaemonConnection` ignores `--port`.
-  const allowsPortOrHostFlag =
-    parsed.command === 'daemon'
-    || parsed.command === 'web'
-    || parsed.command === 'relay'
-    || (parsed.command === 'run' && Boolean(parsed.intakeStatus || parsed.intakeCancel));
-  if ((parsed.port !== undefined || parsed.hostname !== undefined) && !allowsPortOrHostFlag) {
-    return emitUsageError(
-      '--port and --hostname are only valid with `goodvibes daemon`, `goodvibes web`, `goodvibes relay`, or offline `--intake-status`/`--intake-cancel`.',
-      parsed.output,
-      out,
-      errOut,
-    );
-  }
-
-  // Reject `-c / --config` overrides on subcommands that do not execute a session (prevents silent no-op).
-  const isSessionCommand =
-    parsed.command === 'tui'
-    || parsed.command === 'run'
-    || parsed.command === 'acp'
-    || (parsed.command === 'sessions' && parsed.subArgs[0] === 'resume');
-  if ((parsed.configOverrides?.length ?? 0) > 0 && !isSessionCommand) {
-    return emitUsageError(
-      `-c / --config is not supported for \`goodvibes ${parsed.command}\` (only interactive TUI, \`run\`, and \`acp\`).`,
-      parsed.output,
-      out,
-      errOut,
-    );
   }
 
   // Non-TTY refusal for interactive TUI BEFORE starting any daemon (requires BOTH stdin and stdout TTY)
@@ -845,11 +847,11 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       );
     }
     const invalidDriverConfig = (parsed.configOverrides ?? []).find(
-      (ov) => ov.key === 'drivers.default' && ov.value !== 'native',
+      (ov) => isDisallowedSshDriverSetting(ov.key, ov.value),
     );
     if (invalidDriverConfig) {
       return emitUsageError(
-        `--ssh requires drivers.default="native" (got "${String(invalidDriverConfig.value)}"). External CLI harnesses cannot execute over SSH.`,
+        `Refused -c "${invalidDriverConfig.key}" while --ssh is active: only the "native" driver can execute tools over SSH (external CLI harnesses cannot execute over SSH).`,
         parsed.output,
         out,
         errOut,
@@ -1263,6 +1265,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           resumedRecord: resumedIntakeRecord,
         },
         options.isTty,
+        Boolean(parsed.standalone || embeddedDaemon !== null),
       );
     }
 
@@ -2241,15 +2244,16 @@ export async function runCli(options: CliRunOptions): Promise<number> {
                 ...(m.displayName && m.displayName !== m.id ? { detail: m.displayName } : {}),
               }));
             } else {
-              const provRes = await activeClient.call<{ providers: Array<{ id: string; displayName?: string; configured: boolean; defaultModels: readonly string[] }> }>('providers.list', {}).catch(() => ({ providers: [] }));
-              modelItems = provRes.providers.flatMap((p) =>
-                p.defaultModels.map((m) => ({
+              const provRes = await activeClient.call<{ providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; defaultModels?: readonly string[] }> }>('providers.list', {}).catch(() => ({ providers: [] }));
+              modelItems = provRes.providers.flatMap((p) => {
+                const label = p.displayName ?? p.name;
+                return (p.defaultModels ?? []).map((m) => ({
                   id: m,
                   label: m,
                   category: p.configured ? `${p.id} ✓` : p.id,
-                  ...(p.displayName ? { detail: p.displayName } : {}),
-                })),
-              );
+                  ...(label ? { detail: label } : {}),
+                }));
+              });
             }
             const picked = await invokePicker({
               title: 'Model Workspace',

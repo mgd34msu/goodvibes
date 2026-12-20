@@ -859,8 +859,21 @@ export class HookChainEngine {
     let pendingAsk: { readonly ruleName: string; readonly reason: string } | undefined;
 
     for (const rule of this.listInternal()) {
+      // Re-verify live rule membership across async `await` boundaries so rules removed or
+      // cleared during an earlier hook never execute commands, HTTP calls, prompts, or decisions.
+      if (this.rules.get(rule.id) !== rule) continue;
       if (rule.stage !== stage) continue;
       if (!matchesHookPattern(rule.toolPattern, toolName, context)) continue;
+
+      if (this.disposeController.signal.aborted) {
+        if (rule.asyncBackground && !stage.startsWith('pre-')) {
+          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: 0, detail: 'Hook skipped (disposed)' });
+          continue;
+        }
+        const reason = 'Hook dispatch cancelled: HookChainEngine disposed (fail-closed)';
+        this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
+        return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+      }
 
       const extra = this.extraSecrets();
       const effectiveInput: Readonly<Record<string, unknown>> | undefined = updatedInput
@@ -953,6 +966,10 @@ export class HookChainEngine {
           res = await runCmd(cmdSignal);
         } catch (err) {
           const dur = Date.now() - t0;
+          if (!this.disposeController.signal.aborted && !context?.signal?.aborted && this.rules.get(rule.id) !== rule) {
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
+            continue;
+          }
           const reason = redactLocalText(err instanceof Error ? err.message : 'Hook command execution failed', extra).slice(0, 300);
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `Hook command execution failed (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
@@ -966,6 +983,10 @@ export class HookChainEngine {
             : 'Hook command cancelled (fail-closed)';
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+        }
+        if (this.rules.get(rule.id) !== rule) {
+          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
+          continue;
         }
         if (res.timedOut) {
           const reason = 'Hook command timed out (fail-closed)';
@@ -1113,6 +1134,9 @@ export class HookChainEngine {
           );
           void (async () => {
             const safeDest = await resolveDestination(bgSignal);
+            if (this.disposeController.signal.aborted || bgSignal.aborted || this.rules.get(rule.id) !== rule) {
+              return;
+            }
             const r = await invokeHttp(safeDest, bgSignal);
             await r.body?.cancel().catch(() => {});
           })()
@@ -1132,20 +1156,54 @@ export class HookChainEngine {
             safeDest = await resolveDestination(httpSignal);
           } catch (err) {
             const dur = Date.now() - t0;
+            if (!this.disposeController.signal.aborted && !context?.signal?.aborted && this.rules.get(rule.id) !== rule) {
+              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
+              continue;
+            }
             const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'Hook HTTP URL rejected', url, extra).slice(0, 300);
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook URL blocked (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
+          }
+          if (this.disposeController.signal.aborted || context?.signal?.aborted) {
+            const dur = Date.now() - t0;
+            const reason = this.disposeController.signal.aborted
+              ? 'HTTP hook cancelled: HookChainEngine disposed (fail-closed)'
+              : 'HTTP hook cancelled (fail-closed)';
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          }
+          if (this.rules.get(rule.id) !== rule) {
+            const dur = Date.now() - t0;
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
+            continue;
           }
           let resp: Response;
           try {
             resp = await invokeHttp(safeDest, httpSignal);
           } catch (err) {
             const dur = Date.now() - t0;
+            if (!this.disposeController.signal.aborted && !context?.signal?.aborted && this.rules.get(rule.id) !== rule) {
+              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
+              continue;
+            }
             const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'HTTP hook request failed', url, extra).slice(0, 300);
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook request failed (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
           }
           const dur = Date.now() - t0;
+          if (this.disposeController.signal.aborted || context?.signal?.aborted) {
+            await resp.body?.cancel().catch(() => {});
+            const reason = this.disposeController.signal.aborted
+              ? 'HTTP hook cancelled: HookChainEngine disposed (fail-closed)'
+              : 'HTTP hook cancelled (fail-closed)';
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          }
+          if (this.rules.get(rule.id) !== rule) {
+            await resp.body?.cancel().catch(() => {});
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
+            continue;
+          }
           if (!resp.ok) {
             await resp.body?.cancel().catch(() => {});
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: `HTTP ${resp.status}` });
@@ -1158,11 +1216,27 @@ export class HookChainEngine {
             try {
               parsed = await readBoundedJsonStrict(resp, 32 * 1024, 'HTTP hook');
             } catch (err) {
+              const bodyDur = Date.now() - t0;
+              if (!this.disposeController.signal.aborted && !context?.signal?.aborted && this.rules.get(rule.id) !== rule) {
+                this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: bodyDur, detail: 'Hook removed while executing' });
+                continue;
+              }
               const detail = scrubHookErrorMessage(err instanceof Error ? err.message : 'Malformed or oversized JSON from HTTP hook', url, extra);
-              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail });
+              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: bodyDur, detail });
               return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook returned invalid JSON response: ${detail}`, ...(additionalContext.length ? { additionalContext } : {}) };
             }
             const validated = validateRichHookPayload(parsed, 'HTTP hook');
+            if (this.disposeController.signal.aborted || context?.signal?.aborted) {
+              const reason = this.disposeController.signal.aborted
+                ? 'HTTP hook cancelled: HookChainEngine disposed (fail-closed)'
+                : 'HTTP hook cancelled (fail-closed)';
+              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+              return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+            }
+            if (this.rules.get(rule.id) !== rule) {
+              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
+              continue;
+            }
             if (validated.kind === 'malformed') {
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: validated.reason });
               return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: validated.reason, ...(additionalContext.length ? { additionalContext } : {}) };
@@ -1199,6 +1273,13 @@ export class HookChainEngine {
       }
 
       if (rule.runner === 'prompt') {
+        if (this.disposeController.signal.aborted || context?.signal?.aborted) {
+          const reason = this.disposeController.signal.aborted
+            ? 'Prompt hook cancelled: HookChainEngine disposed (fail-closed)'
+            : 'Prompt hook cancelled (fail-closed)';
+          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
+          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+        }
         const port = this.judgmentPort?.();
         if (!port) {
           // Without a System One port, fail-closed for deny/ask rules and NEVER silently auto-allow
@@ -1235,6 +1316,17 @@ export class HookChainEngine {
             { site: 'mod-hooks.prompt-rule', signal },
           );
           const dur = Date.now() - t0;
+          if (this.disposeController.signal.aborted || context?.signal?.aborted) {
+            const reason = this.disposeController.signal.aborted
+              ? 'Prompt hook cancelled: HookChainEngine disposed (fail-closed)'
+              : 'Prompt hook cancelled (fail-closed)';
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          }
+          if (this.rules.get(rule.id) !== rule) {
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
+            continue;
+          }
           const reading = run.readings.applies;
           if (reading.outcome !== 'act') {
             // Abstain / uncertainty: fail-closed for deny/ask rules, skip allow/warn rules
@@ -1256,6 +1348,17 @@ export class HookChainEngine {
           }
         } catch {
           const dur = Date.now() - t0;
+          if (this.disposeController.signal.aborted || context?.signal?.aborted) {
+            const reason = this.disposeController.signal.aborted
+              ? 'Prompt hook cancelled: HookChainEngine disposed (fail-closed)'
+              : 'Prompt hook cancelled (fail-closed)';
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          }
+          if (this.rules.get(rule.id) !== rule) {
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
+            continue;
+          }
           if (rule.action === 'deny') {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: 'Prompt hook evaluation unavailable' });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: rule.message, ...(additionalContext.length ? { additionalContext } : {}) };
@@ -1345,7 +1448,7 @@ export function createHooksModule(
     manifest: {
       id: 'mod-hooks',
       name: 'Lifecycle Hooks',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Pre/post tool and turn hook rules supporting effect/event-path matchers, rich JSON decisions, bounded trace logs, and async post-hooks',
       capabilities: ['hooks.register', 'hooks.list', 'hooks.remove', 'hooks.dispatch', 'hooks.traces'],

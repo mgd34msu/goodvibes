@@ -189,7 +189,7 @@ export function createCheckinsModule(
     manifest: {
       id: 'mod-checkins',
       name: 'Personal Check-Ins',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Daily operator check-ins, energy tracking, and journal entries',
       capabilities: ['checkins.record', 'checkins.list', 'checkins.delete'],

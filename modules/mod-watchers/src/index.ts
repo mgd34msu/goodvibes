@@ -1986,7 +1986,7 @@ export function createWatchersModule(
     manifest: {
       id: 'mod-watchers',
       name: 'Workspace Watchers',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Native fs.watch file, directory, and glob workspace watchers with async chunked hashing, debouncing, own-write suppression, and standalone event bus emission',
       capabilities: [

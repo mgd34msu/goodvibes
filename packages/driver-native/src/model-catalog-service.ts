@@ -246,10 +246,12 @@ function sanitizeStoredModelsDevEntry(raw: unknown): StoredModelsDevEntry | null
   const provider = typeof rec['provider'] === 'string' ? rec['provider'].trim() : '';
   const displayName = typeof rec['displayName'] === 'string' && rec['displayName'].trim() ? rec['displayName'].trim() : rawId;
   if (!id || !rawId || !provider) return null;
-  const pricingTier: ModelCatalogPricingTier =
+  const rawPricingTier: ModelCatalogPricingTier =
     typeof rec['pricingTier'] === 'string' && VALID_PRICING_TIERS.has(rec['pricingTier'])
       ? (rec['pricingTier'] as ModelCatalogPricingTier)
       : 'unknown';
+  const isFreeTagged = rawId.toLowerCase().endsWith(':free') || id.toLowerCase().endsWith(':free');
+  const pricingTier: ModelCatalogPricingTier = isFreeTagged ? 'free' : rawPricingTier;
   const qualityTier: ModelCatalogQualityTier =
     typeof rec['qualityTier'] === 'string' && VALID_QUALITY_TIERS.has(rec['qualityTier'])
       ? (rec['qualityTier'] as ModelCatalogQualityTier)
@@ -257,7 +259,7 @@ function sanitizeStoredModelsDevEntry(raw: unknown): StoredModelsDevEntry | null
   const family = typeof rec['family'] === 'string' && rec['family'].trim() ? rec['family'].trim() : undefined;
   const contextWindow = asFiniteNumber(rec['contextWindow']);
   const maxOutputTokens = asFiniteNumber(rec['maxOutputTokens']);
-  const stripStoredPaidRates = pricingTier === 'subscription' || isLocalProviderId(provider);
+  const stripStoredPaidRates = pricingTier === 'subscription' || isLocalProviderId(provider) || isFreeTagged;
   const inputPerMTok = stripStoredPaidRates ? undefined : asFiniteNumber(rec['inputPerMTok']);
   const outputPerMTok = stripStoredPaidRates ? undefined : asFiniteNumber(rec['outputPerMTok']);
   const cacheReadPerMTok = stripStoredPaidRates ? undefined : asFiniteNumber(rec['cacheReadPerMTok']);
@@ -593,7 +595,8 @@ export function parseModelsDevApiJson(
       const releaseDate = typeof m['release_date'] === 'string' && m['release_date'].trim() ? m['release_date'].trim() : undefined;
 
       const entryPricingTier = inferPricingTier(providerId, rawId, inputPerMTok, outputPerMTok);
-      const omitPaidRates = entryPricingTier === 'subscription' || isLocalProviderId(providerId);
+      const isFreeTagged = rawId.toLowerCase().endsWith(':free') || qualified.toLowerCase().endsWith(':free');
+      const omitPaidRates = entryPricingTier === 'subscription' || isLocalProviderId(providerId) || isFreeTagged;
       entries.push({
         id: qualified,
         rawId,
@@ -1230,15 +1233,17 @@ export class ModelCatalogService {
           const isOnlyFallbackDefaults =
             unique.length === spec.defaultModels.length
             && unique.every((m) => defaultsSet.has(m.toLowerCase()));
-          // If discovery fell back to built-in defaults while we have a richer cache, keep the cache on non-force
-          if (isOnlyFallbackDefaults && latestPrev && latestPrev.models.length > unique.length && !force) {
+          // Never cache fallback defaultModels with a 1-hour TTL or overwrite an existing richer cache
+          // (even on force: true) — preserve latestPrev when present, and let buildSnapshot Step 3
+          // supply built-in defaults while leaving the provider stale for immediate retry.
+          if (isOnlyFallbackDefaults) {
             this.lastReports.set(pid, {
               providerId: pid,
-              count: latestPrev.models.length,
-              source: 'cache',
+              count: latestPrev ? latestPrev.models.length : unique.length,
+              source: latestPrev ? 'cache' : 'builtin',
               added: 0,
               removed: 0,
-              listedAt: latestPrev.fetchedAt,
+              ...(latestPrev ? { listedAt: latestPrev.fetchedAt } : {}),
             });
             return;
           }

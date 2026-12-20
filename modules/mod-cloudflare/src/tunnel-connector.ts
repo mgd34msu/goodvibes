@@ -2,6 +2,7 @@ import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync,
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
+  ContainmentUnavailableError,
   assertNotGoodVibesProductHome,
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
@@ -39,6 +40,8 @@ export interface CloudflareTunnelConnectorOptions {
   readonly tokenDelivery?: TunnelTokenDeliveryMode | undefined;
   /** Override `--token-file` probe (mainly for tests). */
   readonly supportsTokenFile?: ((binary: string) => Promise<boolean> | boolean) | undefined;
+  /** Override contained process spawn used by `--token-file` capability probe (mainly for tests). */
+  readonly spawnProbeProcess?: typeof spawnContainedProcess | undefined;
   /** Override `cloudflared` discovery (mainly for tests). */
   readonly findBinary?: (() => string | null) | undefined;
   /** Base environment to sanitize via `buildSanitizedEnv` (defaults to `process.env`). */
@@ -478,17 +481,32 @@ export class CloudflareTunnelConnector {
       }
       const cwd = this.resolveWorkingDir();
       const extraRoBinds = collectBinaryRoBinds(binary, this.options.extraRoBinds);
-      proc = spawnContainedProcess([binary, 'tunnel', 'run', '--help'], {
+      const spawnProbe = this.options.spawnProbeProcess ?? spawnContainedProcess;
+      const probeBaseOptions = {
         cwd,
         env: buildSanitizedEnv(this.options.baseEnv ?? process.env),
-        stdin: 'ignore',
-        stdout: 'pipe',
-        stderr: 'pipe',
+        stdin: 'ignore' as const,
+        stdout: 'pipe' as const,
+        stderr: 'pipe' as const,
         sandboxPolicy,
-        boundary: 'host-allowed',
-        isolateNetwork: sandboxPolicy === 'contain',
+        boundary: 'host-allowed' as const,
         extraRoBinds,
-      });
+      };
+      try {
+        proc = spawnProbe([binary, 'tunnel', 'run', '--help'], {
+          ...probeBaseOptions,
+          isolateNetwork: sandboxPolicy === 'contain',
+        });
+      } catch (err) {
+        if (sandboxPolicy === 'contain' && err instanceof ContainmentUnavailableError) {
+          proc = spawnProbe([binary, 'tunnel', 'run', '--help'], {
+            ...probeBaseOptions,
+            isolateNetwork: false,
+          });
+        } else {
+          throw err;
+        }
+      }
       this.probeChild = proc;
 
       let timedOut = false;

@@ -58,6 +58,14 @@ export function excerptCitedLines(
 ): string {
   const maxChars = range?.maxChars ?? 1_600;
   const normalized = content.replace(/\r\n/g, '\n');
+  if (range?.endLine !== undefined && (!range.startLine || range.startLine < 1)) {
+    throw new RangeError('Invalid citation line range: startLine must be >= 1 when endLine is specified');
+  }
+  if (range?.startLine !== undefined && range?.endLine !== undefined && range.endLine < range.startLine) {
+    throw new RangeError(
+      `Invalid citation line range: endLine (${range.endLine}) must be greater than or equal to startLine (${range.startLine})`,
+    );
+  }
   if (!range?.startLine || range.startLine < 1) {
     return headAndTail(normalized, maxChars).text;
   }

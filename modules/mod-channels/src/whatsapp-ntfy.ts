@@ -447,6 +447,27 @@ export class NtfySubscriber {
         const { done, value } = await reader.read();
         if (done) {
           reachedEof = true;
+          carry += decoder.decode();
+          if (carry.length > MAX_NTFY_LINE_BUFFER_CHARS) {
+            if (gen === this.startGen) {
+              try { this.abort?.abort(); } catch { /* ignore */ }
+            }
+            throw new Error('ntfy stream line exceeded maximum 256 KiB buffer cap');
+          }
+          if (!this.stopped && gen === this.startGen) {
+            const trimmedTail = carry.trim();
+            if (trimmedTail) {
+              try {
+                const obj = JSON.parse(trimmedTail) as unknown;
+                if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                  this.reconnectAttempts = 0;
+                }
+              } catch { /* ignore invalid JSON */ }
+              const ev = parseNtfyNdjsonLine(carry);
+              if (ev) this.options.onMessage(ev);
+            }
+          }
+          carry = '';
           break;
         }
         if (this.stopped || gen !== this.startGen) break;

@@ -25,6 +25,7 @@ import {
   type ShellWord,
 } from './tokenizer.ts';
 import {
+  applyShellCaseAttr,
   bumpFnMutation,
   cloneWalkState,
   CWD_BUILTIN_FN_NAMES,
@@ -1132,6 +1133,16 @@ export function walkShellCommand(
     }
 
     const head = effectiveWords[0]!;
+    if (
+      !head.fromBraceExpansion
+      && !(head.raw.startsWith("'") && head.raw.endsWith("'"))
+      && !(head.raw.startsWith('"') && head.raw.endsWith('"'))
+      && head.raw.includes('{')
+      && head.raw.includes('}')
+      && /\{[^}]*(?:,|\.\.)[^}]*\}/.test(head.raw)
+    ) {
+      noteUnread(`Unexpanded brace expression in program position "${head.raw}"`);
+    }
     const rawProgram = head.value;
     const prog = basename(rawProgram).toLowerCase();
     const rest = effectiveWords.slice(1);
@@ -1580,6 +1591,24 @@ export function walkShellCommand(
   const walkSimpleCommand = (node: CommandNode, state: WalkState, depth: number, pipedStdin = false): void => {
     for (const a of node.assignments) {
       allAssignments.push(a.value);
+      const eq = findAssignmentEquals(a.value);
+      if (eq > 0) {
+        const lhs = a.value.slice(0, eq);
+        const varName = stripArraySubscript(lhs.replace(/\+$/, ''));
+        const caseAttr = varName ? state.varCaseAttrs.get(varName) : undefined;
+        if (caseAttr && varName) {
+          const rhs = a.value.slice(eq + 1);
+          if (a.built || rhs.includes('$') || rhs.includes('`')) {
+            allAssignments.push(`${varName}=`);
+          } else {
+            for (const transformed of applyShellCaseAttr(rhs, caseAttr)) {
+              if (transformed !== rhs) {
+                allAssignments.push(`${lhs}=${transformed}`);
+              }
+            }
+          }
+        }
+      }
     }
     inspectWordsForSubstitutions(node.assignments, state, depth);
     inspectWordsForSubstitutions(node.words, state, depth);
@@ -1677,6 +1706,7 @@ export function walkShellCommand(
       xtraceEnabled: false,
       integers: new Set(),
       namerefs: new Set(),
+      varCaseAttrs: new Map(),
       varValues: new Map(),
       opaqueVars: new Set(),
       varTrackingOverflowed: false,

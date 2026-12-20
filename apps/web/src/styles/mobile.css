@@ -91,12 +91,18 @@
     box-shadow: var(--shadow);
   }
 
+  .gv-modal-backdrop.gv-settings-backdrop,
+  .gv-modal-backdrop:has(.gv-settings-modal) {
+    padding: 0;
+  }
+
   .gv-settings-modal {
     width: 100vw;
     height: 100dvh;
     max-width: 100vw;
     max-height: 100dvh;
     border-radius: 0;
+    border: 0;
   }
 
   .gv-settings-body { grid-template-columns: 1fr; }

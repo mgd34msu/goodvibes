@@ -214,4 +214,49 @@ describe('forge-forgejo', () => {
     }
     expect(fetchCalls).toBe(0);
   });
+
+  test('hasVaultKey fails closed on unresolved FORGEJO_API_BASE and forgejo_prs enforces caller/known session checks without polluting exposure', async () => {
+    const seenUrls: string[] = [];
+    const mockFetch = (async (url: string | URL | Request): Promise<Response> => {
+      seenUrls.push(String(url));
+      return Response.json([{ number: 7, title: 'PR', state: 'open', html_url: 'https://git.corp.example/pr/7', head: { ref: 'feat' }, base: { ref: 'main' } }]);
+    }) as unknown as typeof fetch;
+
+    const tok = ['fj', 'vault', 'tok', '5678'].join('_');
+    const svcUnresolved = new ForgejoService(
+      mockFetch,
+      { FORGEJO_API_BASE: 'https://ambient.example' },
+      {
+        vaultSecretResolver: (k) => (k === 'FORGEJO_TOKEN' ? tok : undefined),
+        hasVaultKey: (k) => k === 'FORGEJO_TOKEN' || k === 'FORGEJO_API_BASE',
+      },
+    );
+    await expect(svcUnresolved.listPullRequests('acme', 'app')).rejects.toThrow(/FORGEJO_API_BASE is configured in the vault/i);
+    expect(seenUrls).toEqual([]);
+
+    const svc = new ForgejoService(mockFetch, { FORGEJO_API_BASE: 'https://git.corp.example', FORGEJO_TOKEN: tok });
+    const recordedExposure: string[] = [];
+    let callerSession: string | undefined = 'peer_sess';
+    const knownSessions = new Set(['owner_sess']);
+    const tools = new Map<string, (input: unknown, ctx?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }>>();
+    const mod = createForgejoModule(svc, {
+      exposure: { record: (sid) => { recordedExposure.push(sid); } },
+      isNonOwnerSession: (sid) => sid === 'peer_sess',
+      isKnownSession: (sid) => knownSessions.has(sid),
+      resolveCallerSessionId: () => callerSession,
+    });
+    await mod.setup({
+      registerRpc: () => {},
+      registerTool: (t: { name: string; execute: (i: unknown, c?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }> }) => {
+        tools.set(t.name, t.execute);
+      },
+    } as never);
+    const tool = tools.get('forgejo_prs')!;
+    expect((await tool({ owner: 'acme', repo: 'app' }, {})).isError).toBe(true);
+    callerSession = undefined;
+    expect((await tool({ owner: 'acme', repo: 'app' }, { sessionId: 'mcp_ephemeral_1' })).isError).toBe(true);
+    expect(recordedExposure).toEqual([]);
+    expect((await tool({ owner: 'acme', repo: 'app' }, { sessionId: 'owner_sess' })).isError).toBeFalsy();
+    expect(recordedExposure).toEqual(['owner_sess']);
+  });
 });

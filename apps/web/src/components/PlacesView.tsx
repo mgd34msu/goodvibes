@@ -3,8 +3,8 @@ import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, Shie
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient } from '@goodvibes/client-runtime';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
-import { inspectBrowserPushState, sendTestPush, subscribeDevicePush, unsubscribeDevicePush } from '../lib/push-client.ts';
-import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { getSavedPushDeviceId, inspectBrowserPushState, sendTestPush, subscribeDevicePush, unsubscribeDevicePush } from '../lib/push-client.ts';
+import { errMsg, isRpcForbidden, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { resolveTabDeepLink, type TabDeepLinkRequest } from '../lib/work-deeplink.ts';
@@ -77,7 +77,8 @@ export function PlacesView(props: {
   const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
   const [tab, setTab] = useState<PlacesTab>(requestedTab ?? 'mcp');
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
-  const [remoteReady, setRemoteReady] = useState(false);
+  const [remoteDevicesRestricted, setRemoteDevicesRestricted] = useState(false);
+  const [remoteDevicesError, setRemoteDevicesError] = useState<string | null>(null);
 
   const [mcpServers, setMcpServers] = useState<Array<{ id: string; transport: string; toolCount: number; digest?: string }>>([]);
   const [mcpId, setMcpId] = useState('');
@@ -125,7 +126,7 @@ export function PlacesView(props: {
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
-  const [pushDeviceId, setPushDeviceId] = useState('');
+  const [pushDeviceId, setPushDeviceId] = useState(() => getSavedPushDeviceId(client));
   const [pushEndpoint, setPushEndpoint] = useState('');
   const [pushBusy, setPushBusy] = useState(false);
   const [mintingPairing, setMintingPairing] = useState(false);
@@ -247,7 +248,8 @@ export function PlacesView(props: {
       clearMintedRelaySecret();
       setDisabledMod(null);
       setConfirmAction(null);
-      setRemoteReady(false);
+      setRemoteDevicesRestricted(false);
+      setRemoteDevicesError(null);
       setMcpServers([]);
       setSecretKeys([]);
       setSecKey('');
@@ -264,7 +266,7 @@ export function PlacesView(props: {
       setClusterRoutes([]);
       setClusterRoutesAvailable(false);
       setClusterPower(undefined);
-      setPushDeviceId('');
+      setPushDeviceId(getSavedPushDeviceId(client));
       setPushEndpoint('');
       setPowerStatus(null);
       setPowerBusy(false);
@@ -310,15 +312,41 @@ export function PlacesView(props: {
           }
         }
       } else if (targetTab === 'remote' || targetTab === 'phone') {
-        setRemoteReady(false);
-        const res = await reqClient.call<{ devices: typeof pairedDevices }>('remote.listDevices', {});
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        const devs = res.devices ?? [];
-        const activeDevs = devs.filter((d) => !d.revokedAt);
-        setPairedDevices(devs);
-        setRelayDeviceId((prev) => (prev && activeDevs.some((d) => d.id === prev) ? prev : (activeDevs[0]?.id ?? '')));
-        setPushDeviceId((prev) => (prev && activeDevs.some((d) => d.id === prev) ? prev : (activeDevs[0]?.id ?? '')));
-        setRemoteReady(true);
+        const savedPushId = getSavedPushDeviceId(reqClient);
+        try {
+          const res = await reqClient.call<{ devices: typeof pairedDevices }>('remote.listDevices', {});
+          if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+          const devs = res.devices ?? [];
+          const activeDevs = devs.filter((d) => !d.revokedAt);
+          setRemoteDevicesRestricted(false);
+          setRemoteDevicesError(null);
+          setPairedDevices(devs);
+          setRelayDeviceId((prev) => (prev && activeDevs.some((d) => d.id === prev) ? prev : (activeDevs[0]?.id ?? '')));
+          setPushDeviceId((prev) => {
+            if (prev && activeDevs.some((d) => d.id === prev)) return prev;
+            if (savedPushId && (activeDevs.length === 0 ? devs.length === 0 : activeDevs.some((d) => d.id === savedPushId))) {
+              return savedPushId;
+            }
+            return activeDevs[0]?.id ?? '';
+          });
+        } catch (devErr) {
+          if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+          if (isRpcNotFound(devErr)) {
+            setDisabledMod('mod-remote-access');
+            return;
+          }
+          if (isRpcForbidden(devErr)) {
+            setRemoteDevicesRestricted(true);
+            setRemoteDevicesError(null);
+            setPairedDevices([]);
+            setPushDeviceId((prev) => prev || savedPushId);
+          } else {
+            setRemoteDevicesRestricted(false);
+            setRemoteDevicesError(errMsg(devErr));
+            setPushDeviceId((prev) => prev || savedPushId);
+            notifyRpcErr(devErr);
+          }
+        }
 
         if (targetTab === 'remote') {
           const [relayRes, codesRes, credsRes, routesRes] = await Promise.all([
@@ -442,12 +470,15 @@ export function PlacesView(props: {
         </div>
       ) : (
         <>
-          {tab === 'phone' && remoteReady && !hostChangedSinceEffect && (
+          {tab === 'phone' && !hostChangedSinceEffect && (
             <PhoneNodeView
               key={activeEnvironmentId ?? clientHostKey}
               client={client}
               executor={phoneExecutor}
               initialDevices={pairedDevices}
+              devicesRestricted={remoteDevicesRestricted}
+              devicesError={remoteDevicesError}
+              onRetryDevices={() => void loadTab('phone')}
               isPrimaryHost={activeEnvironmentId === undefined || activeEnvironmentId === 'default'}
               onNotify={onNotify}
             />
@@ -660,6 +691,7 @@ export function PlacesView(props: {
                     </div>
                     <input
                       type="checkbox"
+                      aria-label={`Toggle schedule ${s.name}`}
                       checked={s.enabled}
                       onChange={async (e) => {
                         const reqClient = client;
@@ -729,7 +761,7 @@ export function PlacesView(props: {
             </div>
           )}
 
-          {tab === 'remote' && remoteReady && (
+          {tab === 'remote' && !hostChangedSinceEffect && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Remote Device Pairing</strong>
@@ -975,7 +1007,18 @@ export function PlacesView(props: {
                     </span>
                   )}
                 </div>
-                {pairedDevices.length === 0 ? (
+                {remoteDevicesRestricted ? (
+                  <div className="gv-muted" style={{ fontSize: 12 }}>
+                    {pushDeviceId
+                      ? <>Paired locally as device <code>{pushDeviceId}</code>. Listing or revoking all paired devices requires owner/admin permissions.</>
+                      : 'Listing or revoking paired devices requires owner/admin permissions. Local Web Push registration remains available using your paired device ID.'}
+                  </div>
+                ) : remoteDevicesError ? (
+                  <div className="gv-banner-warn gv-row-between" role="alert" style={{ fontSize: 12 }}>
+                    <span>Could not load paired devices: {remoteDevicesError}</span>
+                    <button type="button" className="gv-btn" onClick={() => void loadTab('remote')}>Retry</button>
+                  </div>
+                ) : pairedDevices.length === 0 ? (
                   <div className="gv-muted" style={{ fontSize: 12 }}>No paired remote devices yet.</div>
                 ) : (
                   pairedDevices.map((d) => (

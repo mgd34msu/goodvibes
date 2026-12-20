@@ -195,8 +195,8 @@ export async function startDeviceCodeOAuth(
     deviceCode,
     userCode,
     verificationUri: parsedVerify.toString(),
-    intervalSec: typeof rawInterval === 'number' && Number.isFinite(rawInterval) ? rawInterval : 5,
-    expiresInSec: typeof rawExpiresIn === 'number' && Number.isFinite(rawExpiresIn) ? rawExpiresIn : 900,
+    intervalSec: typeof rawInterval === 'number' && Number.isFinite(rawInterval) && rawInterval > 0 ? rawInterval : 5,
+    expiresInSec: typeof rawExpiresIn === 'number' && Number.isFinite(rawExpiresIn) && rawExpiresIn > 0 ? rawExpiresIn : 900,
   };
 }
 
@@ -232,12 +232,12 @@ export function loadCustomProviders(customProvidersPath: string | undefined): Bu
         const id = typeof r['id'] === 'string' ? r['id'].trim().toLowerCase() : '';
         const baseUrl = typeof r['defaultBaseUrl'] === 'string' ? r['defaultBaseUrl'].trim() : typeof r['baseUrl'] === 'string' ? r['baseUrl'].trim() : '';
         if (!id || !baseUrl) continue;
-        // Reject custom IDs that collide with built-in providers, reserved `multi`, duplicates, or contain `/` or whitespace.
+        // Reject custom IDs that collide with built-in providers, reserved `multi`, duplicates, or contain `/`, `:`, or whitespace.
         if (
           id === 'multi'
           || BUILTIN_PROVIDER_MAP.has(id)
           || seenIds.has(id)
-          || /[\\/\s]/.test(id)
+          || /[\\/\s:]/.test(id)
         ) {
           continue;
         }
@@ -554,9 +554,10 @@ export async function resolveLiveProviderEndpoint(
         (await lookupCredentialAsync(custom.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver))
         ?? (custom.localOnly ? 'local' : undefined);
       ep = {
-        kind: custom.protocol === 'anthropic' ? 'anthropic' : custom.protocol === 'gemini' ? 'google' : 'openai',
+        kind: custom.protocol === 'anthropic' ? 'anthropic' : custom.protocol === 'gemini' ? 'google' : 'custom',
         baseUrl: custom.defaultBaseUrl,
         apiKey,
+        ...(custom.localOnly ? { localOnly: true } : {}),
       };
     } else {
       customResolved = ctx.resolveEndpoint?.(model);

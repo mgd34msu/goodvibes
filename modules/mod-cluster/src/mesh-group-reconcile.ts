@@ -13,6 +13,7 @@ import {
   selectAuthoritativeMemberSlot,
   verifyAndApplyAuthorityDelta,
   type AuthorityDocument,
+  type AuthorityEntry,
   type SignedAuthorityDelta,
 } from './authority-record.ts';
 import {
@@ -63,6 +64,7 @@ import {
   MAX_NEW_KEYLESS_REVOKED_MEMBERS_PER_DELTA,
   MAX_RETIRED_AUTHORITY_TRANSFERS,
   MAX_REVISION_JUMP,
+  MAX_WIRE_FRAME_BYTES,
   RESERVED_MESH_CONTROL_KINDS,
   RETIRED_AUTHORITY_TRANSFER_TTL_MS,
   type InboundAuthAttempt,
@@ -214,30 +216,45 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     const senderSignature = frame.signature;
     const tryBuildRevokedMemberRejectionNotice = (): InboundAuthDecision | null => {
       // If a genuinely revoked or superseded former member reconnects (proving possession of its revoked
-      // Ed25519 key), deliver its minimal signed revocation tombstone BEFORE closing so it releases singleton roles immediately.
+      // Ed25519 key), deliver ONLY the minimal signed revocation tombstone(s) whose key verified its
+      // presented signature BEFORE closing so it releases singleton roles immediately and fits within
+      // MAX_WIRE_FRAME_BYTES even after many historical slot rotations.
       const revokedSlots = this.memberEntriesForNode(senderNodeId).filter((e) =>
         isEffectivelyRevoked(this.authority!, 'member', e.id),
       );
       if (revokedSlots.length === 0) return null;
-      const provedRevokedIdentity = revokedSlots.some((slot) => {
+      const unsignedCanonical = canonicalJson(unsigned);
+      const matchingRevokedSlots = revokedSlots.filter((slot) => {
         const pem = typeof slot.state.identityPublicPem === 'string' ? slot.state.identityPublicPem : '';
-        return pem.length > 0 && verifyWithIdentity(pem, canonicalJson(unsigned), senderSignature);
+        return pem.length > 0 && verifyWithIdentity(pem, unsignedCanonical, senderSignature);
       });
-      if (!provedRevokedIdentity) return null;
-      const revocationDelta = buildSignedAuthorityDelta({
-        groupId: this.material!.groupId,
-        senderNodeId: this.nodeId,
-        senderIdentityPrivatePem: this.material!.nodeKeys.identityPrivatePem,
-        entries: revokedSlots,
-        issuedAt: this.clock.now(),
-        ...(this.authorityCompactionHorizonMs > 0
-          ? { compactionHorizonMs: this.authorityCompactionHorizonMs }
-          : {}),
-      });
+      if (matchingRevokedSlots.length === 0) return null;
+      const buildNoticeRaw = (entries: readonly AuthorityEntry[]): string => {
+        const revocationDelta = buildSignedAuthorityDelta({
+          groupId: this.material!.groupId,
+          senderNodeId: this.nodeId,
+          senderIdentityPrivatePem: this.material!.nodeKeys.identityPrivatePem,
+          entries,
+          issuedAt: this.clock.now(),
+          ...(this.authorityCompactionHorizonMs > 0
+            ? { compactionHorizonMs: this.authorityCompactionHorizonMs }
+            : {}),
+        });
+        return JSON.stringify({ kind: 'authority.signed', delta: revocationDelta });
+      };
+      let noticeRaw = buildNoticeRaw(matchingRevokedSlots);
+      if (Buffer.byteLength(noticeRaw, 'utf8') > MAX_WIRE_FRAME_BYTES) {
+        const newestProvingSlot = [...matchingRevokedSlots].sort((a, b) => b.revision - a.revision)[0];
+        if (!newestProvingSlot) return null;
+        noticeRaw = buildNoticeRaw([newestProvingSlot]);
+        if (Buffer.byteLength(noticeRaw, 'utf8') > MAX_WIRE_FRAME_BYTES) {
+          return null;
+        }
+      }
       return {
         authenticated: false,
         consumed: true,
-        rejectionNoticeRaw: JSON.stringify({ kind: 'authority.signed', delta: revocationDelta }),
+        rejectionNoticeRaw: noticeRaw,
         closeAfterNotice: true,
       };
     };
@@ -1132,25 +1149,32 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       this.fencingSyncEligiblePeers.delete(peerId);
       this.transport?.revokePeerAuth?.(peerId);
     }
-    if (forcedRotationDelta) {
-      this.broadcastSignedAuthorityDelta(forcedRotationDelta);
-    }
-
     const finalActiveKey = this.keyring.getCurrentKey();
-    if (!finalActiveKey || finalActiveKey.revoked) {
-      this.releaseEvictedRoles();
-    } else if (
-      !selfRevoked &&
-      !this.disposed &&
-      !this.isGroupTransitionInFlight() &&
-      this.material &&
-      this.authority &&
-      !this.election &&
-      !this.isMemberRevoked(this.nodeId)
-    ) {
-      this.initElection();
-    } else if (authorityChanged && this.election) {
-      this.election.refreshPeerVersions();
+    try {
+      if (forcedRotationDelta) {
+        this.broadcastSignedAuthorityDelta(forcedRotationDelta);
+      }
+    } finally {
+      if (!finalActiveKey || finalActiveKey.revoked) {
+        this.releaseEvictedRoles();
+      } else if (
+        !selfRevoked &&
+        !this.disposed &&
+        !this.isGroupTransitionInFlight() &&
+        this.material &&
+        this.authority &&
+        !this.election &&
+        !this.isMemberRevoked(this.nodeId)
+      ) {
+        try {
+          this.syncLocalMemberVersionIfNeeded();
+        } catch {
+          // isolate version broadcast failure so election recovery still starts
+        }
+        this.initElection();
+      } else if (authorityChanged && this.election) {
+        this.election.refreshPeerVersions();
+      }
     }
 
     if (!this.disposed && this.material && this.authority && !this.isMemberRevoked(this.nodeId)) {

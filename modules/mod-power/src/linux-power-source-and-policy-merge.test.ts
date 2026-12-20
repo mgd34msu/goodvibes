@@ -383,4 +383,31 @@ describe('mod-power', () => {
 
     await mgr.dispose();
   });
+
+  test('setPolicy persists unclamped configuredDefaultLeaseTtlMs so raising maxLeaseTtlMs survives reloadConfig', async () => {
+    const backing = new Map<string, unknown>();
+    const mgr = new PowerManager({
+      seam: createFakeSeam().seam,
+      enableClockJump: false,
+      powerSourcePollIntervalMs: 0,
+      readConfig: (k) => backing.get(k),
+      writeConfig: (k, v) => { backing.set(k, v); },
+    });
+    await mgr.start();
+
+    await mgr.setPolicy({ maxLeaseTtlMs: 60_000 });
+    await mgr.setPolicy({ defaultLeaseTtlMs: 120_000 });
+    expect(mgr.getPolicy().defaultLeaseTtlMs).toBe(60_000);
+    expect(backing.get('power.defaultLeaseTtlMs')).toBe(120_000);
+
+    await mgr.setPolicy({ maxLeaseTtlMs: 300_000 });
+    expect(mgr.getPolicy().defaultLeaseTtlMs).toBe(120_000);
+    expect(backing.get('power.maxLeaseTtlMs')).toBe(300_000);
+
+    // Reloading from disk must keep defaultLeaseTtlMs at 120_000 (not revert to 60_000)
+    await mgr.reloadConfig();
+    expect(mgr.getPolicy().defaultLeaseTtlMs).toBe(120_000);
+
+    await mgr.dispose();
+  });
 });

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { segmentGraphemes } from './width.ts';
 
 /**
  * Rebindable `KeybindingsManager` (leader sequences, context scopes, navigation translation,
@@ -321,70 +322,73 @@ export class KeybindingsManager {
 }
 
 export const KILL_RING_MAX = 32;
-const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
+const WORD_CHAR_RE = /^[\p{L}\p{N}\p{M}_]/u;
 
-function snapCodePointStart(text: string, pos: number): number {
-  let idx = Math.max(0, Math.min(text.length, pos));
-  if (idx > 0 && idx < text.length) {
-    const lo = text.charCodeAt(idx);
-    const hi = text.charCodeAt(idx - 1);
-    if (lo >= 0xdc00 && lo <= 0xdfff && hi >= 0xd800 && hi <= 0xdbff) {
-      idx -= 1;
-    }
-  }
-  return idx;
+interface GraphemeSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly seg: string;
 }
 
-function prevCodePointStart(text: string, pos: number): number {
-  if (pos <= 0) return 0;
-  if (pos >= 2) {
-    const lo = text.charCodeAt(pos - 1);
-    const hi = text.charCodeAt(pos - 2);
-    if (lo >= 0xdc00 && lo <= 0xdfff && hi >= 0xd800 && hi <= 0xdbff) {
-      return pos - 2;
-    }
+function buildGraphemeSpans(text: string): GraphemeSpan[] {
+  const segs = segmentGraphemes(text);
+  const spans: GraphemeSpan[] = [];
+  let offset = 0;
+  for (const seg of segs) {
+    const end = offset + seg.length;
+    spans.push({ start: offset, end, seg });
+    offset = end;
   }
-  return pos - 1;
-}
-
-function nextCodePointEnd(text: string, pos: number): number {
-  if (pos >= text.length) return text.length;
-  const cp = text.codePointAt(pos);
-  return pos + (cp !== undefined && cp > 0xffff ? 2 : 1);
+  return spans;
 }
 
 export function wordBoundaryBack(text: string, cursor: number): number {
-  let pos = snapCodePointStart(text, cursor);
-  while (pos > 0) {
-    const prev = prevCodePointStart(text, pos);
-    const ch = text.slice(prev, pos);
-    if (WORD_CHAR_RE.test(ch)) break;
-    pos = prev;
+  const clamped = Math.max(0, Math.min(text.length, cursor));
+  if (clamped <= 0) return 0;
+  const spans = buildGraphemeSpans(text);
+  // Find the index of the first grapheme ending >= clamped; if cursor sits strictly inside a
+  // grapheme, step back starting from that grapheme so we never split a combining cluster.
+  let idx = spans.length;
+  for (let i = 0; i < spans.length; i += 1) {
+    const s = spans[i]!;
+    if (clamped <= s.start) {
+      idx = i;
+      break;
+    }
+    if (clamped < s.end) {
+      idx = i + 1;
+      break;
+    }
   }
-  while (pos > 0) {
-    const prev = prevCodePointStart(text, pos);
-    const ch = text.slice(prev, pos);
-    if (!WORD_CHAR_RE.test(ch)) break;
-    pos = prev;
+  while (idx > 0 && !WORD_CHAR_RE.test(spans[idx - 1]!.seg)) {
+    idx -= 1;
   }
-  return pos;
+  while (idx > 0 && WORD_CHAR_RE.test(spans[idx - 1]!.seg)) {
+    idx -= 1;
+  }
+  return idx < spans.length ? spans[idx]!.start : text.length;
 }
 
 export function wordBoundaryForward(text: string, cursor: number): number {
-  let pos = snapCodePointStart(text, cursor);
-  while (pos < text.length) {
-    const next = nextCodePointEnd(text, pos);
-    const ch = text.slice(pos, next);
-    if (WORD_CHAR_RE.test(ch)) break;
-    pos = next;
+  const clamped = Math.max(0, Math.min(text.length, cursor));
+  if (clamped >= text.length) return text.length;
+  const spans = buildGraphemeSpans(text);
+  // Find the grapheme containing or starting at clamped so we always move on cluster boundaries.
+  let idx = spans.length;
+  for (let i = 0; i < spans.length; i += 1) {
+    const s = spans[i]!;
+    if (clamped < s.end) {
+      idx = i;
+      break;
+    }
   }
-  while (pos < text.length) {
-    const next = nextCodePointEnd(text, pos);
-    const ch = text.slice(pos, next);
-    if (!WORD_CHAR_RE.test(ch)) break;
-    pos = next;
+  while (idx < spans.length && !WORD_CHAR_RE.test(spans[idx]!.seg)) {
+    idx += 1;
   }
-  return pos;
+  while (idx < spans.length && WORD_CHAR_RE.test(spans[idx]!.seg)) {
+    idx += 1;
+  }
+  return idx < spans.length ? spans[idx]!.start : text.length;
 }
 
 /**

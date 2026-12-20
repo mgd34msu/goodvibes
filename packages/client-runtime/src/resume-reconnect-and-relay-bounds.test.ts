@@ -433,4 +433,278 @@ describe('GoodVibesClient resume/reconnect invariants and relay WebSocket adapte
       }
     }
   });
+
+  test('wrapWebSocketAsRelaySocket replays close to late onClose() listeners after immediate close or already-CLOSED socket', () => {
+    // 1. Socket closes immediately after wrap, before onClose() is registered
+    const listeners = new Map<string, Set<(ev: unknown) => void>>();
+    const immediateCloseWs = {
+      readyState: WebSocket.OPEN as number,
+      binaryType: 'arraybuffer',
+      addEventListener: (type: string, cb: (ev: unknown) => void) => {
+        let set = listeners.get(type);
+        if (!set) { set = new Set(); listeners.set(type, set); }
+        set.add(cb);
+      },
+      send: () => {},
+      close: () => { immediateCloseWs.readyState = WebSocket.CLOSED; },
+    };
+    const wrapped = wrapWebSocketAsRelaySocket(immediateCloseWs as unknown as WebSocket);
+    immediateCloseWs.readyState = WebSocket.CLOSED;
+    for (const cb of listeners.get('close') ?? []) {
+      cb({ code: 1006, reason: 'immediate-drop' });
+    }
+    const lateSeen: Array<{ code?: number; reason?: string }> = [];
+    wrapped.onClose((code, reason) => {
+      lateSeen.push({
+        ...(code !== undefined ? { code } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+      });
+    });
+    expect(lateSeen).toEqual([{ code: 1006, reason: 'immediate-drop' }]);
+
+    // 2. Socket is already CLOSED at wrap time
+    const alreadyClosedWs = {
+      readyState: WebSocket.CLOSED,
+      binaryType: 'arraybuffer',
+      addEventListener: () => {},
+      send: () => {},
+      close: () => {},
+    };
+    const wrappedClosed = wrapWebSocketAsRelaySocket(alreadyClosedWs as unknown as WebSocket);
+    let closedReplayCount = 0;
+    wrappedClosed.onClose((code) => {
+      closedReplayCount += 1;
+      expect(code).toBe(1006);
+    });
+    expect(closedReplayCount).toBe(1);
+  });
+
+  test('GoodVibesClient.resume() fails fast on half-open Relay tunnel when replacement routes fail, tears down dead tunnel, and arms reconnect', async () => {
+    let tunnelClosedReason: string | null = null;
+    let dialCount = 0;
+    const relayRoute: ClientRoute = {
+      id: 'relay-1',
+      kind: 'relay',
+      url: 'wss://relay.example.test/ws',
+      primary: true,
+      relay: {
+        rendezvousId: 'rid_test_halfopen',
+        daemonStaticPub: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      },
+    };
+    const fakeTunnel: RelayTunnelConnection = {
+      get isConnected() { return tunnelClosedReason === null; },
+      activePipeId: 'pipe-halfopen',
+      transcriptHash: null,
+      verificationCode: null,
+      request: async () => ({ status: 200, headers: {}, body: new Uint8Array() }),
+      cancelRequest: async () => {},
+      fetch: async () => {
+        // Long-lived open SSE response stream that stays open until aborted
+        return new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      },
+      ping: () => new Promise<number>(() => {}), // Blackholed half-open TCP socket: never resolves!
+      close: (reason?: string) => { tunnelClosedReason = reason ?? 'closed'; },
+      onClose: () => () => {},
+    };
+
+    const client = new GoodVibesClient({
+      routes: [relayRoute],
+      reconnect: true,
+      maxReconnectDelayMs: 60_000,
+      rpcTimeoutMs: 0,
+      relay: {
+        dialer: {
+          dial: async () => {
+            dialCount += 1;
+            if (dialCount === 1) return fakeTunnel;
+            throw new Error('network unreachable');
+          },
+        },
+      },
+    });
+
+    await client.connect();
+    expect(client.getState().connection).toBe('connected');
+
+    const resumeTimer = new FakeResumeTimer();
+    const resumeP = client.resume({ resumeReplacementAfterMs: 10, timer: resumeTimer });
+    // Fire the 10ms replacement timer -> replacement dial fails immediately while half-open ping is still within existingProbeTimeoutMs
+    resumeTimer.fireAll();
+    await flushMicrotasks();
+    expect(tunnelClosedReason).toBeNull();
+    // Fire the existingProbeTimeoutMs deadline -> half-open ping MUST now be aborted and torn down cleanly!
+    resumeTimer.fireAll();
+    await expect(resumeP).rejects.toThrow(/All resume connection probes and replacement routes failed/i);
+
+    // Dead tunnel was torn down and reconnect backoff is armed (not stuck in 'connected'!)
+    expect(tunnelClosedReason).not.toBeNull();
+    expect(client.getState().connection).toBe('reconnecting');
+    client.disconnect();
+  });
+
+  test('GoodVibesClient.resume() tears down confirmed-dead half-open SSE transport and schedules reconnect, while preserving live transport on external abort', async () => {
+    let healthShouldFail = false;
+    let sseOpenCount = 0;
+    let sseAborted = false;
+
+    const sseRoute: ClientRoute = {
+      id: 'sse-1',
+      kind: 'loopback',
+      url: 'http://127.0.0.1:4731/api/events',
+      httpBaseUrl: 'http://127.0.0.1:4731',
+      primary: true,
+    };
+
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/health')) {
+        if (healthShouldFail) {
+          throw new Error('network down');
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      sseOpenCount += 1;
+      if (sseOpenCount > 1) {
+        throw new Error('sse replacement dial failed');
+      }
+      init?.signal?.addEventListener('abort', () => { sseAborted = true; });
+      return new Response(new ReadableStream({ start() {} }), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    }) as unknown as typeof fetch;
+
+    const client = new GoodVibesClient({
+      routes: [sseRoute],
+      transport: 'sse',
+      reconnect: true,
+      maxReconnectDelayMs: 60_000,
+      rpcTimeoutMs: 0,
+      fetchImpl,
+    });
+
+    await client.connect();
+    expect(client.getState().connection).toBe('connected');
+
+    // 1. External caller abort MUST NOT tear down the live SSE transport
+    const externalAbort = new AbortController();
+    externalAbort.abort(new Error('caller cancelled'));
+    await expect(client.resume({ signal: externalAbort.signal })).rejects.toThrow(/caller cancelled/i);
+    expect(sseAborted).toBe(false);
+    expect(client.getState().connection).toBe('connected');
+
+    // 2. Confirmed-dead half-open SSE wake probe + failed replacement MUST tear down dead SSE and arm reconnect
+    healthShouldFail = true;
+    const resumeTimer = new FakeResumeTimer();
+    const resumeP = client.resume({ resumeReplacementAfterMs: 10, timer: resumeTimer });
+    await expect(resumeP).rejects.toThrow(/All resume connection probes and replacement routes failed/i);
+    expect(sseAborted).toBe(true);
+    expect(client.getState().connection).toBe('reconnecting');
+
+    client.disconnect();
+  });
+
+  test('GoodVibesClient.resume() bounds hanging WS probe with existingProbeTimeoutMs when replacement dialers are absent or slow', async () => {
+    ControllableWebSocket.instances = [];
+    ControllableWebSocket.failUrls = new Set();
+    ControllableWebSocket.autoOpenUrls = new Set(['ws://127.0.0.1:4732/ws']);
+
+    const wsRoute: ClientRoute = {
+      id: 'ws-halfopen',
+      kind: 'loopback',
+      url: 'ws://127.0.0.1:4732/ws',
+      primary: true,
+    };
+    const client = new GoodVibesClient({
+      routes: [wsRoute],
+      transport: 'ws',
+      reconnect: true,
+      maxReconnectDelayMs: 60_000,
+      heartbeatIntervalMs: 0,
+      rpcTimeoutMs: 0,
+      webSocketImpl: ControllableWebSocket as unknown as typeof WebSocket,
+    });
+    await client.connect();
+    expect(client.getState().connection).toBe('connected');
+    const firstWs = ControllableWebSocket.instances[0]!;
+
+    // Replacement route fails quickly; first WS ignores ping completely
+    ControllableWebSocket.autoOpenUrls = new Set();
+    ControllableWebSocket.failUrls = new Set(['ws://127.0.0.1:4732/ws']);
+
+    const resumeTimer = new FakeResumeTimer();
+    const resumeP = client.resume({
+      resumeReplacementAfterMs: 150,
+      existingProbeTimeoutMs: 500,
+      timer: resumeTimer,
+    });
+    // Fire 150ms replacement timer -> replacement route fails fast, probe remains alive within 500ms budget
+    resumeTimer.fireAll();
+    await flushMicrotasks();
+    expect(firstWs.closeCalls.length).toBe(0);
+    // Fire remaining 350ms existingProbeTimeoutMs deadline -> hanging probe is aborted and socket closed
+    resumeTimer.fireAll();
+    await expect(resumeP).rejects.toThrow(/All resume connection probes and replacement routes failed/i);
+    expect(firstWs.closeCalls.length).toBeGreaterThanOrEqual(1);
+    expect(client.getState().connection).toBe('reconnecting');
+    client.disconnect();
+  });
+
+  test('GoodVibesClient.resume() keeps healthy 250ms-RTT existing WS alive when backup replacement routes fail fast at 155ms', async () => {
+    ControllableWebSocket.instances = [];
+    ControllableWebSocket.failUrls = new Set();
+    ControllableWebSocket.autoOpenUrls = new Set(['ws://127.0.0.1:4733/ws']);
+
+    const primaryRoute: ClientRoute = {
+      id: 'ws-healthy-250ms',
+      kind: 'loopback',
+      url: 'ws://127.0.0.1:4733/ws',
+      primary: true,
+    };
+    const backupRoute: ClientRoute = {
+      id: 'lan-backup-down',
+      kind: 'lan',
+      url: 'ws://192.168.1.200:4733/ws',
+    };
+    const client = new GoodVibesClient({
+      routes: [primaryRoute, backupRoute],
+      transport: 'ws',
+      reconnect: true,
+      maxReconnectDelayMs: 60_000,
+      heartbeatIntervalMs: 0,
+      rpcTimeoutMs: 0,
+      webSocketImpl: ControllableWebSocket as unknown as typeof WebSocket,
+    });
+    await client.connect();
+    expect(client.getState().connection).toBe('connected');
+    const firstWs = ControllableWebSocket.instances[0]!;
+
+    // All replacement routes fail immediately once launched at 150ms
+    ControllableWebSocket.autoOpenUrls = new Set();
+    ControllableWebSocket.failUrls = new Set(['ws://127.0.0.1:4733/ws', 'ws://192.168.1.200:4733/ws']);
+
+    const resumeTimer = new FakeResumeTimer();
+    const resumeP = client.resume({
+      resumeReplacementAfterMs: 150,
+      existingProbeTimeoutMs: 5000,
+      timer: resumeTimer,
+    });
+
+    // At 150ms, replacement dialers start and reject in 5ms -> existing probe MUST NOT be aborted!
+    resumeTimer.fireAll();
+    await flushMicrotasks();
+    expect(firstWs.closeCalls.length).toBe(0);
+
+    // At 250ms (well before 5000ms existingProbeTimeoutMs), existing WS replies with pong -> wins!
+    firstWs.emit('message', { data: JSON.stringify({ kind: 'pong', ts: Date.now() }) });
+    const winner = await resumeP;
+    expect(winner?.id).toBe('ws-healthy-250ms');
+    expect(firstWs.closeCalls.length).toBe(0);
+    expect(client.getState().connection).toBe('connected');
+    client.disconnect();
+  });
 });

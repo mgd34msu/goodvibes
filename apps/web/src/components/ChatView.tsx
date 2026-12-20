@@ -31,6 +31,7 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
+import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeCopyText, safeGetLocalStorage } from '../lib/safe-browser.ts';
@@ -473,11 +474,23 @@ export function ChatView(props: {
   // Ctrl+F opens in-chat search; capture-phase Escape closes search without cancelling active turn
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      const action = evaluateChatSearchKeydown({
+        key: e.key,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+        defaultPrevented: e.defaultPrevented,
+        searchOpen,
+        modalOpen: hasOpenModal(),
+        target: e.target,
+        activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+        doc: typeof document !== 'undefined' ? document : null,
+      });
+      if (action === 'open') {
         e.preventDefault();
         setSearchOpen(true);
-      } else if (e.key === 'Escape' && searchOpen) {
-        if (e.defaultPrevented || hasOpenModal()) return;
+      } else if (action === 'close') {
         e.preventDefault();
         e.stopImmediatePropagation();
         setSearchOpen(false);
@@ -1594,11 +1607,12 @@ export function ChatView(props: {
             </div>
           )}
           {searchOpen && (
-            <div className="gv-row" style={{ flex: 1 }}>
+            <div className="gv-row" data-chat-search="true" style={{ flex: 1 }}>
               <Search size={13} />
               <input
                 autoFocus
                 className="gv-input"
+                aria-label="Search in conversation"
                 style={{ flex: 1, maxWidth: 280 }}
                 placeholder="Search in conversation..."
                 value={searchQuery}
@@ -1615,7 +1629,7 @@ export function ChatView(props: {
               {searchMatches.length > 1 && (
                 <button type="button" className="gv-btn" onClick={() => setSearchCursor((c) => (c + 1) % searchMatches.length)}>Next</button>
               )}
-              <button type="button" className="gv-icon-btn" onClick={() => { setSearchOpen(false); setSearchQuery(''); }}>
+              <button type="button" className="gv-icon-btn" aria-label="Close conversation search" onClick={() => { setSearchOpen(false); setSearchQuery(''); }}>
                 <X size={13} />
               </button>
             </div>
@@ -1771,12 +1785,12 @@ export function ChatView(props: {
                       <RotateCcw size={13} />
                     </button>
                     {m.role === 'assistant' && displayContent && (
-                      <button type="button" className="gv-icon-btn" title="Speak message" onClick={() => void speakMessage(displayContent)}>
+                      <button type="button" className="gv-icon-btn" title="Speak message" aria-label="Speak message" onClick={() => void speakMessage(displayContent)}>
                         <Volume2 size={13} />
                       </button>
                     )}
                     {m.role === 'assistant' && (
-                      <button type="button" className="gv-icon-btn" title="Export session Markdown" onClick={() => void handleExportSession('markdown')}>
+                      <button type="button" className="gv-icon-btn" title="Export session Markdown" aria-label="Export session Markdown" onClick={() => void handleExportSession('markdown')}>
                         <Download size={13} />
                       </button>
                     )}

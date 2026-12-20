@@ -217,7 +217,7 @@ function digitRuns(text: string): Array<{ readonly run: string; readonly digits:
  * - Standalone short-digit CVV regex that NEVER corrupts prices like `$41.23` or `742.00`.
  */
 export class CardMaterialRedactor implements CardFieldGuard {
-  private readonly liveByPage = new Map<string, Set<string>>();
+  private readonly liveByPage = new Map<string, { readonly sessionId: string; readonly pageId: string; readonly secrets: Set<string> }>();
   private readonly cardFillBindingByPage = new Map<string, LiveCardFillBinding>();
   private storedSecretProviders: Array<() => readonly string[]> = [];
 
@@ -235,7 +235,8 @@ export class CardMaterialRedactor implements CardFieldGuard {
 
   arm(sessionId: string, pageId: string, secrets: readonly string[]): void {
     const k = this.key(sessionId, pageId);
-    const set = this.liveByPage.get(k) ?? new Set<string>();
+    const existing = this.liveByPage.get(k);
+    const set = existing?.secrets ?? new Set<string>();
     for (const raw of secrets) {
       const trimmed = raw.trim();
       if (trimmed.length < 3) continue;
@@ -249,7 +250,7 @@ export class CardMaterialRedactor implements CardFieldGuard {
         }
       }
     }
-    if (set.size > 0) this.liveByPage.set(k, set);
+    if (set.size > 0) this.liveByPage.set(k, { sessionId, pageId, secrets: set });
   }
 
   disarm(sessionId: string, pageId: string): void {
@@ -260,8 +261,8 @@ export class CardMaterialRedactor implements CardFieldGuard {
 
   disarmSession(sessionId: string): void {
     const prefix = `${sessionId}::`;
-    for (const k of [...this.liveByPage.keys()]) {
-      if (k.startsWith(prefix)) this.liveByPage.delete(k);
+    for (const [k, entry] of [...this.liveByPage.entries()]) {
+      if (entry.sessionId === sessionId) this.liveByPage.delete(k);
     }
     for (const k of [...this.cardFillBindingByPage.keys()]) {
       if (k.startsWith(prefix)) this.cardFillBindingByPage.delete(k);
@@ -288,15 +289,15 @@ export class CardMaterialRedactor implements CardFieldGuard {
   }
 
   hasLiveMaterial(sessionId: string, pageId: string): boolean {
-    const set = this.liveByPage.get(this.key(sessionId, pageId));
-    return Boolean(set && set.size > 0);
+    const entry = this.liveByPage.get(this.key(sessionId, pageId));
+    return Boolean(entry && entry.secrets.size > 0);
   }
 
   /** Return all currently armed and stored long secret strings (PANs, >= 6 chars) for daemon-wide event/tool redaction. */
   allLiveSecretValues(): string[] {
     const out = new Set<string>();
-    for (const set of this.liveByPage.values()) {
-      for (const s of set) {
+    for (const entry of this.liveByPage.values()) {
+      for (const s of entry.secrets) {
         if (s.length >= 6) out.add(s);
       }
     }
@@ -314,15 +315,26 @@ export class CardMaterialRedactor implements CardFieldGuard {
     const out = new Set<string>();
     if (sessionId && pageId) {
       const exact = this.liveByPage.get(this.key(sessionId, pageId));
-      if (exact) for (const s of exact) out.add(s);
+      if (exact) for (const s of exact.secrets) out.add(s);
     } else if (sessionId) {
-      const prefix = `${sessionId}::`;
-      for (const [k, set] of this.liveByPage.entries()) {
-        if (k.startsWith(prefix)) for (const s of set) out.add(s);
+      for (const entry of this.liveByPage.values()) {
+        if (entry.sessionId === sessionId) for (const s of entry.secrets) out.add(s);
+      }
+    } else if (pageId) {
+      for (const entry of this.liveByPage.values()) {
+        if (entry.pageId === pageId) {
+          for (const s of entry.secrets) out.add(s);
+        } else {
+          // Never leak short-digit CVVs or short tokens from unrelated pages onto another page;
+          // retain only full PAN-length (>= 12 chars) live secrets for cross-tab PAN exfiltration defense.
+          for (const s of entry.secrets) {
+            if (s.length >= 12) out.add(s);
+          }
+        }
       }
     } else {
-      for (const set of this.liveByPage.values()) {
-        for (const s of set) out.add(s);
+      for (const entry of this.liveByPage.values()) {
+        for (const s of entry.secrets) out.add(s);
       }
     }
     // Always protect stored PANs (>= 6 chars, never short digits) even before fillCard or after disarm

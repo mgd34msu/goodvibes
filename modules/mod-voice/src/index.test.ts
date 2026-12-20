@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { VoiceService } from './index.ts';
+import { VoiceService, buildRecorderCommand, synthesizeGoogleCloud } from './index.ts';
 
 describe('mod-voice', () => {
   test('synthesizes TTS and transcribes STT via configured local endpoints', async () => {
@@ -15,5 +15,90 @@ describe('mod-voice', () => {
     expect(tts.audioBase64).toBe(Buffer.from([1, 2, 3]).toString('base64'));
     const stt = await svc.transcribe({ audioBase64: tts.audioBase64 });
     expect(stt.text).toBe('hello world');
+  });
+
+  test('pw-record backend passes --raw for headerless little-endian PCM capture', () => {
+    const spec = buildRecorderCommand('pw-record', { sampleRate: 16_000, device: 'alsa_input.usb' });
+    expect(spec.command).toContain('--raw');
+    expect(spec.command).toContain('--format=s16');
+    expect(spec.command).toContain('--rate=16000');
+    expect(spec.command).toContain('--channels=1');
+    expect(spec.command).toContain('--target=alsa_input.usb');
+    expect(spec.command[spec.command.length - 1]).toBe('-');
+  });
+
+  test('Google Cloud TTS derives languageCode from non-en-US voiceName unless explicitly provided', async () => {
+    const bodies: Array<{ voice?: { languageCode?: string; name?: string } }> = [];
+    const mockFetch = async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      bodies.push(JSON.parse(String(init?.body ?? '{}')) as { voice?: { languageCode?: string; name?: string } });
+      return Response.json({ audioContent: Buffer.from([7, 8, 9]).toString('base64') });
+    };
+    const key = ['gcp', 'tts', 'unit', 'key'].join('-');
+    await synthesizeGoogleCloud({
+      apiKey: key,
+      text: 'Bonjour',
+      voiceName: 'fr-FR-Standard-A',
+      fetchImpl: mockFetch,
+    });
+    await synthesizeGoogleCloud({
+      apiKey: key,
+      text: 'Hola',
+      voiceName: 'es-419-Neural2-B',
+      fetchImpl: mockFetch,
+    });
+    await synthesizeGoogleCloud({
+      apiKey: key,
+      text: 'Explicit override',
+      voiceName: 'fr-FR-Standard-A',
+      languageCode: 'fr-CA',
+      fetchImpl: mockFetch,
+    });
+    expect(bodies[0]?.voice?.languageCode).toBe('fr-FR');
+    expect(bodies[0]?.voice?.name).toBe('fr-FR-Standard-A');
+    expect(bodies[1]?.voice?.languageCode).toBe('es-419');
+    expect(bodies[2]?.voice?.languageCode).toBe('fr-CA');
+  });
+
+  test('fails closed when vault OPENAI_BASE_URL exists but resolves to undefined instead of falling back to public OpenAI', async () => {
+    const requestedUrls: string[] = [];
+    const mockFetch = async (url: string | URL | Request): Promise<Response> => {
+      requestedUrls.push(String(url));
+      return new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-type': 'audio/mpeg' } });
+    };
+    const key = ['voice', 'vault', 'openai', 'key'].join('_');
+    const svc = new VoiceService(
+      mockFetch,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      async (k) => (k === 'OPENAI_API_KEY' ? key : undefined),
+      (k) => k === 'OPENAI_API_KEY' || k === 'OPENAI_BASE_URL',
+    );
+    await expect(svc.synthesize({ text: 'Hello', provider: 'openai' })).rejects.toThrow(
+      /OPENAI_BASE_URL in vault is malformed or contains an unresolved secret reference/i,
+    );
+    expect(requestedUrls).toEqual([]);
+  });
+
+  test('listProviders() reports available:false when OPENAI_API_KEY exists in vault as unresolved ref even if present in env', async () => {
+    const envKey = ['env', 'openai', 'fallback', 'key'].join('_');
+    const svc = new VoiceService(
+      async () => new Response('', { status: 500 }),
+      { OPENAI_API_KEY: envKey },
+      undefined,
+      undefined,
+      undefined,
+      () => undefined, // sync vault resolver cannot resolve external ref
+      undefined,
+      async () => undefined, // async vault resolver also cannot resolve external ref
+      (k) => k === 'OPENAI_API_KEY',
+    );
+    const syncOpenAi = svc.listProviders().find((p) => p.id === 'openai');
+    const asyncOpenAi = (await svc.listProvidersAsync()).find((p) => p.id === 'openai');
+    expect(syncOpenAi?.available).toBe(false);
+    expect(asyncOpenAi?.available).toBe(false);
   });
 });

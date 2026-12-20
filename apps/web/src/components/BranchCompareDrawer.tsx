@@ -84,6 +84,9 @@ export function BranchCompareDrawer(props: {
   const [mode, setMode] = useState<'chat' | 'git'>(initialMode);
   const [targetSessionId, setTargetSessionId] = useState<string>('');
   const [targetMessages, setTargetMessages] = useState<MessageRecord[]>([]);
+  const [loadingChat, setLoadingChat] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [chatRefreshNonce, setChatRefreshNonce] = useState(0);
   const [showAllDiffRows, setShowAllDiffRows] = useState(false);
 
   const [gitBranches, setGitBranches] = useState<string[]>([]);
@@ -122,6 +125,8 @@ export function BranchCompareDrawer(props: {
       setShowAllDiffRows(false);
       setTargetSessionId('');
       setTargetMessages([]);
+      setLoadingChat(false);
+      setChatError(null);
       setGitBranches([]);
       setCurrentGitBranch('');
       setBaseRef('');
@@ -179,22 +184,42 @@ export function BranchCompareDrawer(props: {
   useEffect(() => {
     if (!open || mode !== 'chat' || !client || !targetSessionId) {
       setTargetMessages([]);
+      setLoadingChat(false);
+      setChatError(null);
       return undefined;
     }
+    const reqClient = client;
     let cancelled = false;
     setShowAllDiffRows(false);
-    void client
+    setTargetMessages([]);
+    setChatError(null);
+    setLoadingChat(true);
+    void reqClient
       .call<{ messages: MessageRecord[] }>('session.detail', { sessionId: targetSessionId })
       .then((res) => {
-        if (!cancelled) setTargetMessages(res.messages ?? []);
+        if (!cancelled && activeClientRef.current === reqClient) {
+          setTargetMessages(res.messages ?? []);
+          setChatError(null);
+        }
       })
-      .catch(() => {
-        if (!cancelled) setTargetMessages([]);
+      .catch((err) => {
+        if (!cancelled && activeClientRef.current === reqClient) {
+          setTargetMessages([]);
+          const msg = errMsg(err);
+          setChatError(msg);
+          if (!isStepUpCancelledError(err)) onNotify(msg, 'error');
+        }
+      })
+      .finally(() => {
+        if (!cancelled && activeClientRef.current === reqClient) {
+          setLoadingChat(false);
+        }
       });
     return () => {
       cancelled = true;
+      setLoadingChat(false);
     };
-  }, [open, mode, client, targetSessionId]);
+  }, [open, mode, client, targetSessionId, chatRefreshNonce, onNotify]);
 
   const loadGitBranches = useCallback(async (): Promise<void> => {
     const reqClient = client;
@@ -271,13 +296,13 @@ export function BranchCompareDrawer(props: {
   }, [open, mode, client, activeCwd, baseRef, targetRef, diffRefreshNonce, onNotify]);
 
   const chatDiff = useMemo(() => {
-    if (otherSiblings.length === 0 || !targetSessionId) {
+    if (loadingChat || chatError !== null || otherSiblings.length === 0 || !targetSessionId) {
       return { rows: [], additions: 0, deletions: 0, truncated: false };
     }
     const format = (msgs: readonly MessageRecord[]): string =>
       msgs.map((m) => `[${m.role.toUpperCase()}] ${m.content}`).join('\n\n');
     return computeLineDiff(format(activeMessages), format(targetMessages));
-  }, [activeMessages, targetMessages, otherSiblings.length, targetSessionId]);
+  }, [activeMessages, targetMessages, loadingChat, chatError, otherSiblings.length, targetSessionId]);
 
   const visibleChatRows = useMemo(
     () => (showAllDiffRows ? chatDiff.rows : chatDiff.rows.slice(0, DEFAULT_VISIBLE_DIFF_ROWS)),
@@ -350,13 +375,24 @@ export function BranchCompareDrawer(props: {
                   )}
                 </div>
               </div>
-              <div className="gv-row" style={{ fontSize: 12 }}>
-                <span className="gv-text-success">+{chatDiff.additions} lines</span>
-                <span className="gv-text-danger">-{chatDiff.deletions} lines</span>
-                {chatDiff.truncated && <span className="gv-pill gv-pill-warn">simplified diff (large transcript)</span>}
-              </div>
+              {!loadingChat && chatError === null && (
+                <div className="gv-row" style={{ fontSize: 12 }}>
+                  <span className="gv-text-success">+{chatDiff.additions} lines</span>
+                  <span className="gv-text-danger">-{chatDiff.deletions} lines</span>
+                  {chatDiff.truncated && <span className="gv-pill gv-pill-warn">simplified diff (large transcript)</span>}
+                </div>
+              )}
               <div className="gv-branch-diff-scroll">
-                {chatDiff.rows.length === 0 ? (
+                {loadingChat ? (
+                  <div className="gv-muted" style={{ padding: 12 }}>Loading branch transcript…</div>
+                ) : chatError !== null ? (
+                  <div className="gv-banner-warn gv-row-between" role="alert" style={{ margin: 8 }}>
+                    <span>Failed to load branch transcript: {chatError}</span>
+                    <button type="button" className="gv-btn" onClick={() => setChatRefreshNonce((n) => n + 1)}>
+                      <RefreshCw size={12} /> Retry
+                    </button>
+                  </div>
+                ) : chatDiff.rows.length === 0 ? (
                   <div className="gv-muted" style={{ padding: 12 }}>Transcripts are identical.</div>
                 ) : (
                   <>

@@ -29,6 +29,7 @@ import {
   isRelayTunneledRequest,
   validateHttpBaseUrl,
   verifyWebAuthnAssertion,
+  verifyWebAuthnRegistration,
   wrapDispatchWithStepUp,
   type RelayIdentityKeyPair,
   type RemoteAccessCallerPrincipal,
@@ -1060,6 +1061,171 @@ describe('mod-remote-access', () => {
         authenticatorDataBase64Url: base64UrlEncode(authData),
       });
       expect(completed.credentialId).toBe(base64UrlEncode(credIdBytes));
+      harness.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('stepup.registration.complete preserves tauri://localhost origin and never permits opaque "null" origin', async () => {
+    const db = new Database(':memory:');
+    try {
+      const harness = createTestModuleHarness({
+        db,
+        resolveWebAuthnPolicy: () => ({
+          rpId: 'localhost',
+          expectedOrigins: ['http://127.0.0.1:4410', 'tauri://localhost'],
+        }),
+      });
+
+      const key = makeEd25519KeyPair();
+
+      // 1. Opaque "null" origin MUST be rejected even though tauri://localhost is allowlisted
+      const beginNull = await harness.callRpc<{ challenge: string }>('stepup.registration.begin', {
+        principalId: 'owner',
+        label: 'Opaque Null Attempt',
+      });
+      const nullCredId = randomBytes(16);
+      const nullAuthData = makeRegistrationAuthData('localhost', nullCredId, base64UrlDecode(key.coseB64));
+      const nullClientData = new TextEncoder().encode(JSON.stringify({
+        type: 'webauthn.create',
+        challenge: beginNull.challenge,
+        origin: 'null',
+      }));
+      await expect(harness.callRpc('stepup.registration.complete', {
+        challenge: beginNull.challenge,
+        clientDataJSONBase64Url: base64UrlEncode(nullClientData),
+        authenticatorDataBase64Url: base64UrlEncode(nullAuthData),
+      })).rejects.toThrow(/origin/i);
+
+      // 2. Legitimate tauri://localhost registration MUST succeed
+      const beginTauri = await harness.callRpc<{ challenge: string }>('stepup.registration.begin', {
+        principalId: 'owner',
+        label: 'Tauri Desktop Passkey',
+      });
+      const tauriCredId = randomBytes(16);
+      const tauriAuthData = makeRegistrationAuthData('localhost', tauriCredId, base64UrlDecode(key.coseB64));
+      const tauriClientData = new TextEncoder().encode(JSON.stringify({
+        type: 'webauthn.create',
+        challenge: beginTauri.challenge,
+        origin: 'tauri://localhost',
+      }));
+      const completed = await harness.callRpc<{ credentialId: string }>('stepup.registration.complete', {
+        challenge: beginTauri.challenge,
+        clientDataJSONBase64Url: base64UrlEncode(tauriClientData),
+        authenticatorDataBase64Url: base64UrlEncode(tauriAuthData),
+      });
+      expect(completed.credentialId).toBe(base64UrlEncode(tauriCredId));
+
+      // 3. Defense-in-depth: direct verifyWebAuthnRegistration rejects "null" even if passed in expectedOrigin
+      const directResult = verifyWebAuthnRegistration({
+        registration: {
+          clientDataJSONBase64Url: base64UrlEncode(nullClientData),
+          authenticatorDataBase64Url: base64UrlEncode(nullAuthData),
+        },
+        expectedChallengeBase64Url: beginNull.challenge,
+        expectedOrigin: ['null', 'tauri://localhost'],
+        expectedRpId: 'localhost',
+      });
+      expect(directResult.ok).toBe(false);
+      if (!directResult.ok) {
+        expect(directResult.refusalCode).toBe('origin-mismatch');
+      }
+
+      harness.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('stepup.registration.complete preserves case-sensitive non-HTTP WebAuthn origins (android:apk-key-hash) while normalizing tauri://localhost and rejecting "null"', async () => {
+    const db = new Database(':memory:');
+    try {
+      const androidOrigin = 'android:apk-key-hash:AbCdEf123456';
+      const harness = createTestModuleHarness({
+        db,
+        resolveWebAuthnPolicy: () => ({
+          rpId: 'goodvibes.example',
+          expectedOrigins: [androidOrigin, 'TAURI://LOCALHOST/'],
+        }),
+      });
+
+      const key = makeEd25519KeyPair();
+
+      // 1. Exact-case android:apk-key-hash:<base64url> origin MUST succeed
+      const beginAndroid = await harness.callRpc<{ challenge: string }>('stepup.registration.begin', {
+        principalId: 'owner',
+        label: 'Android Passkey',
+      });
+      const androidCredId = randomBytes(16);
+      const androidAuthData = makeRegistrationAuthData('goodvibes.example', androidCredId, base64UrlDecode(key.coseB64));
+      const androidClientData = new TextEncoder().encode(JSON.stringify({
+        type: 'webauthn.create',
+        challenge: beginAndroid.challenge,
+        origin: androidOrigin,
+      }));
+      const completedAndroid = await harness.callRpc<{ credentialId: string }>('stepup.registration.complete', {
+        challenge: beginAndroid.challenge,
+        clientDataJSONBase64Url: base64UrlEncode(androidClientData),
+        authenticatorDataBase64Url: base64UrlEncode(androidAuthData),
+      });
+      expect(completedAndroid.credentialId).toBe(base64UrlEncode(androidCredId));
+
+      // 2. Wrong-case android:apk-key-hash origin MUST be rejected (base64url is case-sensitive)
+      const beginWrongCase = await harness.callRpc<{ challenge: string }>('stepup.registration.begin', {
+        principalId: 'owner',
+        label: 'Wrong Case Android Passkey',
+      });
+      const wrongCaseCredId = randomBytes(16);
+      const wrongCaseAuthData = makeRegistrationAuthData('goodvibes.example', wrongCaseCredId, base64UrlDecode(key.coseB64));
+      const wrongCaseClientData = new TextEncoder().encode(JSON.stringify({
+        type: 'webauthn.create',
+        challenge: beginWrongCase.challenge,
+        origin: androidOrigin.toLowerCase(),
+      }));
+      await expect(harness.callRpc('stepup.registration.complete', {
+        challenge: beginWrongCase.challenge,
+        clientDataJSONBase64Url: base64UrlEncode(wrongCaseClientData),
+        authenticatorDataBase64Url: base64UrlEncode(wrongCaseAuthData),
+      })).rejects.toThrow(/origin/i);
+
+      // 3. Normalized tauri://localhost still succeeds
+      const beginTauri = await harness.callRpc<{ challenge: string }>('stepup.registration.begin', {
+        principalId: 'owner',
+        label: 'Tauri Passkey',
+      });
+      const tauriCredId = randomBytes(16);
+      const tauriAuthData = makeRegistrationAuthData('goodvibes.example', tauriCredId, base64UrlDecode(key.coseB64));
+      const tauriClientData = new TextEncoder().encode(JSON.stringify({
+        type: 'webauthn.create',
+        challenge: beginTauri.challenge,
+        origin: 'tauri://localhost',
+      }));
+      const completedTauri = await harness.callRpc<{ credentialId: string }>('stepup.registration.complete', {
+        challenge: beginTauri.challenge,
+        clientDataJSONBase64Url: base64UrlEncode(tauriClientData),
+        authenticatorDataBase64Url: base64UrlEncode(tauriAuthData),
+      });
+      expect(completedTauri.credentialId).toBe(base64UrlEncode(tauriCredId));
+
+      // 4. Opaque "null" origin is still rejected
+      const beginNull = await harness.callRpc<{ challenge: string }>('stepup.registration.begin', {
+        principalId: 'owner',
+        label: 'Null Origin Attempt',
+      });
+      const nullCredId = randomBytes(16);
+      const nullAuthData = makeRegistrationAuthData('goodvibes.example', nullCredId, base64UrlDecode(key.coseB64));
+      const nullClientData = new TextEncoder().encode(JSON.stringify({
+        type: 'webauthn.create',
+        challenge: beginNull.challenge,
+        origin: 'null',
+      }));
+      await expect(harness.callRpc('stepup.registration.complete', {
+        challenge: beginNull.challenge,
+        clientDataJSONBase64Url: base64UrlEncode(nullClientData),
+        authenticatorDataBase64Url: base64UrlEncode(nullAuthData),
+      })).rejects.toThrow(/origin/i);
+
       harness.dispose();
     } finally {
       db.close();

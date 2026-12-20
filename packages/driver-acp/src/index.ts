@@ -197,9 +197,9 @@ export class AcpAgentDriver implements AgentDriver {
     if (this.options.command && this.options.command.length > 0) {
       return this.options.command;
     }
-    const fromEnv = parseAcpAgentCommandEnv(
-      process.env['ACP_AGENT_CMD'] ?? process.env['GOODVIBES_ACP_COMMAND'],
-    );
+    const fromEnv =
+      parseAcpAgentCommandEnv(process.env['ACP_AGENT_CMD'])
+      ?? parseAcpAgentCommandEnv(process.env['GOODVIBES_ACP_COMMAND']);
     return fromEnv && fromEnv.length > 0 ? fromEnv : ['acp'];
   }
 
@@ -300,12 +300,20 @@ export class AcpAgentDriver implements AgentDriver {
           '/etc/pki/tls/certs/ca-bundle.crt',
           '/etc/ssl/ca-bundle.pem',
         ]);
+        const sslCertEntries = Object.entries(baseEnv).filter(([k]) => k.toUpperCase() === 'SSL_CERT_FILE');
+        const allSslCertsVerified =
+          sslCertEntries.length > 0
+          && sslCertEntries.every(([, v]) => typeof v === 'string' && VERIFIED_LINUX_CA_BUNDLES.has(v.trim()));
+        if (allSslCertsVerified && (sslCertEntries.length > 1 || sslCertEntries[0]?.[0] !== 'SSL_CERT_FILE')) {
+          const verifiedVal = sslCertEntries[0]![1]!.trim();
+          for (const [k] of sslCertEntries) delete baseEnv[k];
+          baseEnv['SSL_CERT_FILE'] = verifiedVal;
+        }
         const allowedDangerousEnvKeys = (this.options.allowDangerousEnvKeys ?? []).filter((k) => {
           const upper = k.trim().toUpperCase();
           if (!upper) return false;
           if (upper === 'SSL_CERT_FILE') {
-            const val = baseEnv['SSL_CERT_FILE']?.trim();
-            return Boolean(val && VERIFIED_LINUX_CA_BUNDLES.has(val));
+            return allSslCertsVerified;
           }
           return true;
         });
@@ -773,7 +781,7 @@ export class AcpAgentDriver implements AgentDriver {
     try {
       initResult = asRecord(await request('initialize', {
         protocolVersion: ACP_PROTOCOL_VERSION,
-        clientInfo: { name: 'GoodVibes', version: '4.0.0-alpha.1' },
+        clientInfo: { name: 'GoodVibes', version: '4.0.0' },
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       }, handshakeTimeoutMs));
 
@@ -794,10 +802,14 @@ export class AcpAgentDriver implements AgentDriver {
 
     try {
       const isReadOnlySession = isPlanMode || isNonOwnerSession;
+      const agentCaps = asRecord(initResult?.['agentCapabilities']);
+      const mcpCaps = asRecord(agentCaps?.['mcpCapabilities']);
+      const supportsHttpMcp = mcpCaps?.['http'] !== false;
       const acpMcpServers: Array<Record<string, unknown>> = [];
       if (!isReadOnlySession) {
         for (const s of sanitizeMcpServers(sessionOpts.mcpServers)) {
           if (s.url) {
+            if (!supportsHttpMcp) continue;
             acpMcpServers.push({
               name: s.id,
               type: 'http',
@@ -898,6 +910,7 @@ export class AcpAgentDriver implements AgentDriver {
     let turnInFlight = false;
     let turnsCompleted = 0;
     let stopPromise: Promise<void> | null = null;
+    let activeTurnInterruptFn: (() => void) | null = null;
 
     return {
       driverId: this.id,
@@ -940,8 +953,10 @@ export class AcpAgentDriver implements AgentDriver {
           }
         }
         turnInFlight = true;
+        const turnInterruptAbort = new AbortController();
+        const effectiveTurnSignal = AbortSignal.any([signal, turnInterruptAbort.signal]);
         activeCallbacks = callbacks;
-        activeTurnSignal = signal;
+        activeTurnSignal = effectiveTurnSignal;
         activeOutput = '';
         outputTruncated = false;
         let cancelFallbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -950,6 +965,7 @@ export class AcpAgentDriver implements AgentDriver {
         let promptSettled = false;
         let countedAbortedPrompt = false;
         let turnSettled = false;
+        let abortHandled = false;
         let resolveCancelFallback!: (res: DriverTurnResult) => void;
         const cancelFallbackPromise = new Promise<DriverTurnResult>((r) => { resolveCancelFallback = r; });
         const clearHardCancelKillTimer = (): void => {
@@ -959,6 +975,9 @@ export class AcpAgentDriver implements AgentDriver {
           }
         };
         const onAbort = (): void => {
+          if (abortHandled) return;
+          abortHandled = true;
+          turnInterruptAbort.abort();
           permissionWire.cancelAllPending('ACP turn aborted');
           writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: acpSessionId } });
           if (!cancelFallbackTimer) {
@@ -996,6 +1015,7 @@ export class AcpAgentDriver implements AgentDriver {
             (cancelFallbackTimer as unknown as { unref?: () => void }).unref?.();
           }
         };
+        activeTurnInterruptFn = onAbort;
         signal.addEventListener('abort', onAbort, { once: true });
         try {
           const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
@@ -1025,16 +1045,18 @@ export class AcpAgentDriver implements AgentDriver {
               const res = asRecord(rawRes);
               const stopReason = String(res?.['stopReason'] ?? 'end_turn');
               const usage = mapAcpUsage(res?.['usage']);
-              if (usage && !turnSettled && !signal.aborted) callbacks.onUsage?.(usage);
+              if (usage && !turnSettled && !effectiveTurnSignal.aborted) {
+                try { callbacks.onUsage?.(usage); } catch { /* isolate observer callback error */ }
+              }
               turnSettled = true;
               return {
                 content: activeOutput,
-                cancelled: signal.aborted || stopReason === 'cancelled',
+                cancelled: effectiveTurnSignal.aborted || stopReason === 'cancelled',
                 ...(usage ? { usage } : {}),
               } as DriverTurnResult;
             },
             (err) => {
-              if (signal.aborted && !disconnected && !closed && !stopping) {
+              if (effectiveTurnSignal.aborted && !disconnected && !closed && !stopping) {
                 turnSettled = true;
                 return { content: activeOutput, cancelled: true } as DriverTurnResult;
               }
@@ -1053,7 +1075,11 @@ export class AcpAgentDriver implements AgentDriver {
             clearTimeout(cancelFallbackTimer);
             cancelFallbackTimer = null;
           }
+          if (activeTurnInterruptFn === onAbort) {
+            activeTurnInterruptFn = null;
+          }
           signal.removeEventListener('abort', onAbort);
+          turnInterruptAbort.abort();
           permissionWire.cancelAllPending('ACP turn ended');
           activeCallbacks = null;
           activeTurnSignal = null;
@@ -1084,7 +1110,12 @@ export class AcpAgentDriver implements AgentDriver {
         }
       },
       interrupt: async () => {
-        writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: acpSessionId } });
+        if (activeTurnInterruptFn) {
+          activeTurnInterruptFn();
+        } else {
+          permissionWire.cancelAllPending('ACP turn interrupted');
+          writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: acpSessionId } });
+        }
       },
       stop: async () => {
         if (stopPromise) return stopPromise;

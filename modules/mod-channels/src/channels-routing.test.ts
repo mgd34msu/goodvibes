@@ -3067,4 +3067,117 @@ describe('mod-channels', () => {
       db.close();
     }
   });
+
+  test('send() with throwOnUndelivered records failure/DLQ exactly once without double-wrapping and masks errors when disposed mid-flight', async () => {
+    const db = new Database(':memory:');
+    try {
+      // 1. HTTP 500 with throwOnUndelivered: single failure count, single DLQ row, single-wrapped message
+      const mgrHttp = new ChannelManager(db, undefined, undefined, {
+        fetchImpl: (async () => new Response('upstream err', { status: 500 })) as unknown as typeof fetch,
+      });
+      const wh = mgrHttp.upsertProfile({
+        kind: 'webhook',
+        label: 'Alert Hook',
+        target: 'https://hooks.example.test/single-fail',
+      });
+      let httpErr = '';
+      try {
+        await mgrHttp.send(wh.id, 'ping', { throwOnUndelivered: true });
+        throw new Error('expected throwOnUndelivered to reject');
+      } catch (err) {
+        httpErr = err instanceof Error ? err.message : String(err);
+      }
+      expect(httpErr).toBe('Channel delivery failed: HTTP 500');
+      expect(httpErr.match(/Channel delivery failed:/g)?.length).toBe(1);
+      expect(mgrHttp.dlq.list()).toHaveLength(1);
+      const httpHealth = mgrHttp.health.listAll().find((h) => h.channelId === wh.id);
+      expect(httpHealth?.consecutiveFailures).toBe(1);
+      mgrHttp.dispose();
+
+      // 2. Custom outbound returning delivered:false with throwOnUndelivered: single failure + single DLQ + single wrap
+      const dbOut = new Database(':memory:');
+      try {
+        const mgrOut = new ChannelManager(dbOut, undefined, async () => ({ delivered: false }));
+        const ch = mgrOut.upsertProfile({
+          kind: 'webhook',
+          label: 'Outbound Hook',
+          target: 'https://hooks.example.test/outbound-fail',
+        });
+        let outErr = '';
+        try {
+          await mgrOut.send(ch.id, 'ping', { throwOnUndelivered: true });
+          throw new Error('expected outbound throwOnUndelivered to reject');
+        } catch (err) {
+          outErr = err instanceof Error ? err.message : String(err);
+        }
+        expect(outErr).toBe('Channel delivery failed: Channel endpoint rejected delivery');
+        expect(outErr.match(/Channel delivery failed:/g)?.length).toBe(1);
+        expect(mgrOut.dlq.list()).toHaveLength(1);
+        expect(mgrOut.health.listAll().find((h) => h.channelId === ch.id)?.consecutiveFailures).toBe(1);
+        mgrOut.dispose();
+      } finally {
+        dbOut.close();
+      }
+
+      // 3. Mid-flight dispose() masks error detail AND respects throwOnUndelivered without mutating DLQ/health
+      const dbDisp = new Database(':memory:');
+      try {
+        const slackTok = ['xoxb', 'disposed', 'secret', '9911'].join('-');
+        const extraSec = ['EXTRA', 'DISPOSED', 'SECRET', '4455'].join('_');
+        let releaseFetch!: () => void;
+        let fetchGate = new Promise<void>((r) => { releaseFetch = r; });
+        let enteredFetch!: () => void;
+        let enteredFetchP = new Promise<void>((r) => { enteredFetch = r; });
+
+        const makeDisposingMgr = () => new ChannelManager(dbDisp, undefined, undefined, {
+          secretResolver: (k) => (k === 'SLACK_BOT_TOKEN' ? slackTok : undefined),
+          getExtraSecrets: () => [extraSec],
+          fetchImpl: (async () => {
+            enteredFetch();
+            await fetchGate;
+            return Response.json({ ok: false, error: `token=${slackTok} extra=${extraSec}` }, { status: 200 });
+          }) as unknown as typeof fetch,
+        });
+
+        // 3a. throwOnUndelivered: true after mid-flight dispose
+        const mgrDisp1 = makeDisposingMgr();
+        const slack1 = mgrDisp1.upsertProfile({ kind: 'slack', label: 'Slack 1', target: 'C11111' });
+        const send1P = mgrDisp1.send(slack1.id, 'hello', { throwOnUndelivered: true });
+        await enteredFetchP;
+        mgrDisp1.dispose();
+        releaseFetch();
+        let dispThrowMsg = '';
+        try {
+          await send1P;
+          throw new Error('expected disposed throwOnUndelivered to reject');
+        } catch (err) {
+          dispThrowMsg = err instanceof Error ? err.message : String(err);
+        }
+        expect(dispThrowMsg).toMatch(/^Channel delivery failed: /);
+        expect(dispThrowMsg.match(/Channel delivery failed:/g)?.length).toBe(1);
+        expect(dispThrowMsg).not.toContain(slackTok);
+        expect(dispThrowMsg).not.toContain(extraSec);
+        expect(mgrDisp1.dlq.list()).toHaveLength(0);
+        expect(mgrDisp1.health.listAll().find((h) => h.channelId === slack1.id)).toBeUndefined();
+
+        // 3b. throwOnUndelivered: false after mid-flight dispose still masks returned error
+        fetchGate = new Promise<void>((r) => { releaseFetch = r; });
+        enteredFetchP = new Promise<void>((r) => { enteredFetch = r; });
+        const mgrDisp2 = makeDisposingMgr();
+        const send2P = mgrDisp2.send(slack1.id, 'hello', { throwOnUndelivered: false });
+        await enteredFetchP;
+        mgrDisp2.dispose();
+        releaseFetch();
+        const res2 = await send2P;
+        expect(res2.delivered).toBe(false);
+        expect(res2.error).toBeDefined();
+        expect(res2.error).not.toContain(slackTok);
+        expect(res2.error).not.toContain(extraSec);
+      } finally {
+        dbDisp.close();
+      }
+    } finally {
+      db.close();
+    }
+  });
 });

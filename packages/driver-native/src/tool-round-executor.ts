@@ -305,7 +305,7 @@ export async function executeToolCallRound(
       }
       let desc: ReturnType<CoreToolDefinition['describeActivity']>;
       try {
-        desc = tool.describeActivity(parsed.data);
+        desc = tool.describeActivity(parsed.data, { sessionId, workspaceRoot: cwd });
       } catch (descErr) {
         const extraSecrets = secretValuesProvider?.();
         const rawMsg = descErr instanceof Error ? descErr.message : String(descErr);
@@ -529,7 +529,7 @@ export async function executeToolCallRound(
                 }
                 effectiveData = parsedUpdated.data;
                 try {
-                  effectiveDesc = tool.describeActivity(effectiveData);
+                  effectiveDesc = tool.describeActivity(effectiveData, { sessionId, workspaceRoot: cwd });
                 } catch (descErr) {
                   const extraSecrets = secretValuesProvider?.();
                   const rawMsg = descErr instanceof Error ? descErr.message : String(descErr);

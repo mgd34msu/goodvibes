@@ -1077,7 +1077,7 @@ export async function executeActionGrant(
     readonly requirePinnedAction?: boolean | undefined;
     readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
     readonly timeoutMs?: number | undefined;
-    readonly defaultCwd?: string | undefined;
+    readonly defaultCwd?: string | (() => string | undefined) | undefined;
     readonly signal?: AbortSignal | undefined;
     readonly useBubblewrap?: boolean | undefined;
     readonly boundary?: 'required' | 'host-allowed' | undefined;
@@ -1101,7 +1101,8 @@ export async function executeActionGrant(
     return { ok: false, refused: true, exitCode: -1, stdout: '', stderr: '', error: redactLocalText(verified.reason, extraSecrets()) };
   }
   const g = verified.grant;
-  let cwd = g.cwd ?? options?.defaultCwd ?? process.cwd();
+  const resolvedDefaultCwd = typeof options?.defaultCwd === 'function' ? options.defaultCwd() : options?.defaultCwd;
+  let cwd = g.cwd ?? resolvedDefaultCwd ?? process.cwd();
   try {
     cwd = assertSafeWorkspaceDir(cwd);
   } catch (err) {

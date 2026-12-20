@@ -14,6 +14,8 @@ import {
   CODEMODE_INTERRUPT_TIMEOUT,
   CODEMODE_JOBS_PER_POLL,
   CODEMODE_MAX_CONCURRENT_TOOL_CALLS,
+  CODEMODE_MAX_STORE_KEYS,
+  CODEMODE_MAX_STORE_TOTAL_BYTES,
   CODEMODE_MAX_TOTAL_TOOL_CALLS,
   executeCodemodeInQuickJS,
   type CodemodeDeterministicOptions,
@@ -40,6 +42,9 @@ export interface CodemodeSettings {
 const DEFAULT_CODEMODE_TIMEOUT_MS = 120_000;
 const DEFAULT_CODEMODE_MAX_MEMORY_MB = 256;
 const DEFAULT_CODEMODE_MAX_OUTPUT_TOKENS = 8_000;
+const MAX_CODEMODE_SCRIPT_BYTES = 256 * 1024;
+const MAX_CLASSIFY_PROMPT_CHARS = 16_384;
+const MAX_CLASSIFY_LABEL_CHARS = 256;
 const MAX_SPILL_FILES = 64;
 const SPILL_TTL_MS = 60 * 60 * 1_000;
 
@@ -90,6 +95,9 @@ function spillOverflowOutput(fullText: string, maxChars: number): { readonly tex
  * or Bun import attribute macro declarations BEFORE `Bun.Transpiler` ever parses the code.
  */
 export function transpileCodemodeTypeScript(source: string): string {
+  if (Buffer.byteLength(source, 'utf8') > MAX_CODEMODE_SCRIPT_BYTES) {
+    throw new Error(`Codemode script exceeds maximum size (${MAX_CODEMODE_SCRIPT_BYTES} bytes).`);
+  }
   const wrapped = `async function __codemode_main__() {\n${source}\n}\n__codemode_main__();\n`;
   // Tree-sitter AST validation MUST run before Bun.Transpiler.scan(), which otherwise evaluates
   // Bun `with { type: "macro" }` / `assert { type: "macro" }` imports directly in the host process.
@@ -171,11 +179,16 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
     const workerUrl = new URL('./sandbox-worker.ts', import.meta.url);
     const worker = new Worker(workerUrl.href, { type: 'module' });
     let settled = false;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
 
     const finish = (result: CodemodeExecutionResult): void => {
       if (settled) return;
       settled = true;
       clearTimeout(hardTimer);
+      if (graceTimer !== undefined) {
+        clearTimeout(graceTimer);
+        graceTimer = undefined;
+      }
       options.signal?.removeEventListener('abort', onAbort);
       worker.terminate();
       resolve(result);
@@ -184,7 +197,9 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
     const forceStop = (code: number, message: string, timedOut: boolean, aborted: boolean): void => {
       Atomics.store(interruptView, 0, code);
       // Grace period for clean QuickJS interrupt before forced worker termination
-      const grace = setTimeout(() => {
+      if (graceTimer !== undefined) clearTimeout(graceTimer);
+      graceTimer = setTimeout(() => {
+        graceTimer = undefined;
         finish({
           ok: false,
           consoleLines: [],
@@ -196,7 +211,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
           ...(aborted ? { aborted: true } : {}),
         });
       }, 150);
-      if (typeof grace.unref === 'function') grace.unref();
+      if (typeof graceTimer.unref === 'function') graceTimer.unref();
     };
 
     const hardTimer = setTimeout(() => {
@@ -221,6 +236,17 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         images: [],
         storeUpdates: {},
         error: `codemode worker error: ${ev.message || 'unknown error'}`,
+      });
+    };
+
+    worker.onmessageerror = () => {
+      finish({
+        ok: false,
+        consoleLines: [],
+        textOutputs: [],
+        images: [],
+        storeUpdates: {},
+        error: 'codemode worker message deserialization error',
       });
     };
 
@@ -299,16 +325,27 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
       }
     };
 
-    worker.postMessage({
-      type: 'run',
-      jsCode,
-      toolDescriptors: options.toolDescriptors,
-      initialStore,
-      timeoutMs,
-      maxMemoryMb,
-      interruptBuf,
-      ...(options.deterministic ? { deterministic: options.deterministic } : {}),
-    });
+    try {
+      worker.postMessage({
+        type: 'run',
+        jsCode,
+        toolDescriptors: options.toolDescriptors,
+        initialStore,
+        timeoutMs,
+        maxMemoryMb,
+        interruptBuf,
+        ...(options.deterministic ? { deterministic: options.deterministic } : {}),
+      });
+    } catch (postErr) {
+      finish({
+        ok: false,
+        consoleLines: [],
+        textOutputs: [],
+        images: [],
+        storeUpdates: {},
+        error: `codemode worker dispatch failed: ${postErr instanceof Error ? postErr.message : String(postErr)}`,
+      });
+    }
   });
 }
 
@@ -335,22 +372,33 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
     riskClass: 'read',
     description: 'Nested codemode delegate tool classifying a prompt against candidate labels via System One.',
     inputSchema: z.object({
-      prompt: z.string().min(1),
-      labels: z.array(z.string().min(1)).min(1).max(32),
+      prompt: z.string().min(1).max(MAX_CLASSIFY_PROMPT_CHARS),
+      labels: z.array(z.string().min(1).max(MAX_CLASSIFY_LABEL_CHARS)).min(1).max(32),
     }),
     describeActivity(input) {
       return { label: `Classifying (${input.labels.length} labels)` };
     },
     async execute(input, ctx) {
-      if (!ctx.judgmentPort) {
-        // Deterministic fallback scoring when no System One port is configured
-        const pLower = input.prompt.toLowerCase();
-        const hit = input.labels.find((l) => pLower.includes(l.toLowerCase())) ?? input.labels[0]!;
-        return { ok: true, output: JSON.stringify({ label: hit, method: 'lexical-fallback' }), summary: hit };
+      const extraSecrets = ctx.secretValuesProvider?.();
+      const safePrompt = redactLocalText(input.prompt, extraSecrets);
+      const safeLabels = input.labels.map((l) => redactLocalText(l, extraSecrets));
+      const isExposed = ctx.exposure?.isExposed(ctx.sessionId) === true;
+
+      if (!ctx.judgmentPort || isExposed) {
+        // Deterministic local lexical scoring when no System One port is configured OR when the session
+        // is already exposed to untrusted content (prevents remote judgmentPort exfiltration under riskClass='read').
+        const pLower = safePrompt.toLowerCase();
+        const hit = safeLabels.find((l) => pLower.includes(l.toLowerCase())) ?? safeLabels[0]!;
+        const method = !ctx.judgmentPort ? 'lexical-fallback' : 'lexical-fallback-exposed';
+        return {
+          ok: true,
+          output: redactLocalText(JSON.stringify({ label: hit, method }), extraSecrets),
+          summary: hit,
+        };
       }
-      let bestLabel = input.labels[0]!;
+      let bestLabel = safeLabels[0]!;
       let bestProb = -1;
-      for (const label of input.labels) {
+      for (const label of safeLabels) {
         if (ctx.signal?.aborted) {
           return { ok: false, output: '', error: 'codemode_classify aborted' };
         }
@@ -360,7 +408,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
           (signal) =>
             codemodeClassifyBattery.run(
               ctx.judgmentPort!,
-              { prompt: input.prompt, label },
+              { prompt: safePrompt, label },
               { site: 'tools-core.codemode.classify', signal },
             ),
         );
@@ -372,7 +420,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       }
       return {
         ok: true,
-        output: JSON.stringify({ label: bestLabel, probability: bestProb }),
+        output: redactLocalText(JSON.stringify({ label: bestLabel, probability: bestProb }), extraSecrets),
         summary: bestLabel,
       };
     },
@@ -479,16 +527,24 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         if (!tool) throw new Error(`Unknown tool "${name}"`);
         const parsed = tool.inputSchema.parse(args);
         const res = await tool.execute(parsed, subCtx);
-        if (!res.ok) throw new Error(res.error || res.output || `Tool "${name}" failed`);
-        return res.output;
+        const fallbackSecrets = subCtx.secretValuesProvider?.();
+        if (!res.ok) {
+          throw new Error(redactLocalText(res.error || res.output || `Tool "${name}" failed`, fallbackSecrets));
+        }
+        return redactLocalText(res.output, fallbackSecrets);
       };
+
+      const initialStoreSnapshot: Record<string, unknown> = Object.assign(
+        Object.create(null) as Record<string, unknown>,
+        sessionStore,
+      );
 
       let result: CodemodeExecutionResult;
       try {
         result = await runCodemodeSandbox({
           code: input.code,
           toolDescriptors: descriptors,
-          initialStore: sessionStore,
+          initialStore: initialStoreSnapshot,
           timeoutMs: effectiveTimeout,
           maxMemoryMb,
           signal: localAbort.signal,
@@ -505,8 +561,19 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       }
 
       if (result.ok) {
+        let totalStoreBytes = 0;
+        for (const existingVal of Object.values(sessionStore)) {
+          totalStoreBytes += Buffer.byteLength(JSON.stringify(existingVal) ?? 'null', 'utf8');
+        }
         for (const [k, v] of Object.entries(result.storeUpdates)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          const isNew = !(k in sessionStore);
+          if (isNew && Object.keys(sessionStore).length >= CODEMODE_MAX_STORE_KEYS) continue;
+          const nextBytes = Buffer.byteLength(JSON.stringify(v) ?? 'null', 'utf8');
+          const prevBytes = !isNew ? Buffer.byteLength(JSON.stringify(sessionStore[k]) ?? 'null', 'utf8') : 0;
+          if (totalStoreBytes - prevBytes + nextBytes > CODEMODE_MAX_STORE_TOTAL_BYTES) continue;
           sessionStore[k] = v;
+          totalStoreBytes = totalStoreBytes - prevBytes + nextBytes;
         }
       }
 

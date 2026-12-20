@@ -107,6 +107,7 @@ function parseCsiModifierFlags(modToken: string | undefined): {
   readonly alt: boolean;
   readonly ctrl: boolean;
   readonly capsLock: boolean;
+  readonly unsupportedMod: boolean;
 } {
   const parts = (modToken && modToken.length > 0 ? modToken : '1').split(':');
   const modValue = Number.parseInt(parts[0] || '1', 10);
@@ -118,6 +119,7 @@ function parseCsiModifierFlags(modToken: string | undefined): {
     alt: (bits & 2) !== 0,
     ctrl: (bits & 4) !== 0,
     capsLock: (bits & 64) !== 0,
+    unsupportedMod: (bits & 0b111000) !== 0,
   };
 }
 
@@ -737,6 +739,11 @@ export class TerminalInputDecoder {
             if (!modifyOtherKeys && mod.eventType === '3') {
               continue;
             }
+            // Ignore chords carrying Super (8), Hyper (16), or Meta (32) so OS/WM shortcuts
+            // never fall through and trigger unmodified TUI actions.
+            if (mod.unsupportedMod) {
+              continue;
+            }
             const charCode = modifyOtherKeys
               ? Number.parseInt(parts[2] ?? '0', 10)
               : Number.parseInt(keyCodes[0] ?? '0', 10);
@@ -799,7 +806,7 @@ export class TerminalInputDecoder {
           }
 
           const navMod = parseCsiModifierFlags(parts[1]);
-          if (navMod.eventType === '3') continue;
+          if (navMod.eventType === '3' || navMod.unsupportedMod) continue;
           const modOpts = { ctrl: navMod.ctrl, alt: navMod.alt, shift: navMod.shift };
 
           if (final === 'A') events.push(makeKeyEvent('up', modOpts));
@@ -1208,7 +1215,7 @@ export function buildScreenFrame(
 
   // 1. Build 1-Row Gradient Header + 1 Blank Gap Row (NO horizontal rule — matches main-tui-cockpit.png)
   const brandWord = paintGradientText('GoodVibes', tokens.brand, tokens.brandEnd, { bold: true, noColor });
-  const versionStr = sanitizeDisplayText(state.header.version ?? state.splash.version ?? '4.0.0-alpha.1');
+  const versionStr = sanitizeDisplayText(state.header.version ?? state.splash.version ?? '4.0.0');
   const safeTitle = state.header.sessionTitle ? sanitizeDisplayText(state.header.sessionTitle) : '';
   const whereText = state.header.failoverNote
     ? sanitizeDisplayText(state.header.failoverNote)
@@ -1942,10 +1949,12 @@ export function buildScreenFrame(
         const charPos = plainApprovalRow.indexOf(matchNeedle);
         if (charPos >= 0) {
           const displayX = getDisplayWidth(plainApprovalRow.slice(0, charPos));
-          const span = matchNeedle === needle ? getDisplayWidth(needle) + 2 : getDisplayWidth(altNeedle);
+          const isStyledPill = matchNeedle === needle;
+          const x = isStyledPill ? Math.max(0, displayX - 1) : displayX;
+          const span = isStyledPill ? getDisplayWidth(needle) + 1 : getDisplayWidth(altNeedle);
           modalHitTargets.push({
             id: `approval:${key}:${state.pendingApproval.id}`,
-            x: Math.max(0, displayX - 1),
+            x,
             y: targetRowY,
             width: span,
             height: 1,
@@ -1988,6 +1997,7 @@ export function buildScreenFrame(
       const layer = buildShortcutsHelpModal({
         cols,
         rows: height,
+        scrollOffset: modal.selectedIndex,
         isLight: state.isLightTheme,
         tokens,
       });

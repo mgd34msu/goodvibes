@@ -7,6 +7,7 @@ import { runContained } from '@goodvibes/sandbox';
 import {
   buildHardenedGitArgs,
   buildHardenedGitEnv,
+  discoverRepoLayout,
   ForgeGitHardeningError,
 } from './git-hardening.ts';
 import {
@@ -589,6 +590,152 @@ describe('forge-github', () => {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('commits cleanly under OS containment from repo subdirectories, external linked worktrees, and ~/.goodvibes/v4/worktrees', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-forge-wt-contain-'));
+    const repo = join(root, 'repo');
+    const subDir = join(repo, 'packages', 'sub');
+    const extWt = join(root, 'linked-wt');
+    const v4Wt = join(homedir(), '.goodvibes', 'v4', 'worktrees', `gv-forge-test-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    try {
+      mkdirSync(subDir, { recursive: true });
+      await runContained(['git', 'init', '-b', 'main'], { cwd: repo, workspaceRoot: repo });
+      await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: repo, workspaceRoot: repo });
+      await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: repo, workspaceRoot: repo });
+      writeFileSync(join(subDir, 'file.txt'), 'v1\n', 'utf8');
+      await runContained(['git', 'add', '-A'], { cwd: repo, workspaceRoot: repo });
+      await runContained(['git', 'commit', '-m', 'init'], { cwd: repo, workspaceRoot: repo });
+
+      const addExt = await runContained(['git', 'worktree', 'add', '-b', 'feat-ext', extWt], { cwd: repo, workspaceRoot: root });
+      expect(addExt.exitCode).toBe(0);
+      mkdirSync(join(homedir(), '.goodvibes', 'v4', 'worktrees'), { recursive: true });
+      const addV4 = await runContained(['git', 'worktree', 'add', '-b', 'feat-v4', v4Wt], { cwd: repo, workspaceRoot: repo });
+      expect(addV4.exitCode).toBe(0);
+
+      const svc = new GitHubForgeService({
+        token: 'test-token',
+        useBubblewrap: true,
+        requireOsContainment: false,
+      });
+
+      // 1. Subdirectory commit under OS containment
+      writeFileSync(join(subDir, 'file.txt'), 'v2-sub\n', 'utf8');
+      const subCommit = await svc.commit(subDir, 'commit from subdir');
+      expect(subCommit.sha).toMatch(/^[0-9a-f]{40}$/i);
+
+      // 2. External linked worktree commit under OS containment
+      writeFileSync(join(extWt, 'packages', 'sub', 'file.txt'), 'v2-ext\n', 'utf8');
+      const extCommit = await svc.commit(extWt, 'commit from external linked worktree');
+      expect(extCommit.sha).toMatch(/^[0-9a-f]{40}$/i);
+
+      // 3. Managed ~/.goodvibes/v4/worktrees/<id> subdirectory commit under OS containment
+      writeFileSync(join(v4Wt, 'packages', 'sub', 'file.txt'), 'v2-v4-sub\n', 'utf8');
+      const v4Commit = await svc.commit(join(v4Wt, 'packages', 'sub'), 'commit from v4 worktree subdir');
+      expect(v4Commit.sha).toMatch(/^[0-9a-f]{40}$/i);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(v4Wt, { recursive: true, force: true });
+    }
+  });
+
+  test('getChecks requests per_page=100 and follows Link rel="next" pagination beyond 30 checks', async () => {
+    const requestedUrls: string[] = [];
+    const fakeFetch: GitHubFetchLike = async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (!url.includes('page=2')) {
+        const page1Runs = Array.from({ length: 100 }, (_, i) => ({
+          name: `job-${i + 1}`,
+          status: 'completed',
+          conclusion: 'success',
+          details_url: `https://github.com/org/repo/runs/${i + 1}`,
+        }));
+        return new Response(JSON.stringify({ check_runs: page1Runs }), {
+          status: 200,
+          headers: {
+            link: '<https://api.github.com/repos/org/repo/commits/abc123/check-runs?per_page=100&page=2>; rel="next"',
+          },
+        });
+      }
+      const page2Runs = Array.from({ length: 35 }, (_, i) => ({
+        name: `job-${101 + i}`,
+        status: 'completed',
+        conclusion: i === 34 ? 'failure' : 'success',
+        details_url: `https://github.com/org/repo/runs/${101 + i}`,
+      }));
+      return new Response(JSON.stringify({ check_runs: page2Runs }), { status: 200 });
+    };
+
+    const svc = new GitHubForgeService({ token: 'test-token', fetchImpl: fakeFetch });
+    const checks = await svc.getChecks('org', 'repo', 'abc123');
+    expect(requestedUrls[0]).toContain('/commits/abc123/check-runs?per_page=100');
+    expect(requestedUrls.length).toBe(2);
+    expect(checks.length).toBe(135);
+    expect(checks[134]?.name).toBe('job-135');
+    expect(checks[134]?.conclusion).toBe('failure');
+  });
+
+  test('forge git-hardening syncs HTTP delegation/TLS key-type blocks, submodule core.worktree, commonDir, and Git 2.55+ submodulePathConfig/gitdir', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-forge-harden-sync-'));
+    const sup = join(root, 'super');
+    const subSrc = join(root, 'sub-src');
+    try {
+      mkdirSync(sup, { recursive: true });
+      mkdirSync(subSrc, { recursive: true });
+      for (const r of [sup, subSrc]) {
+        await runContained(['git', 'init', '-b', 'main'], { cwd: r, workspaceRoot: r });
+        await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: r, workspaceRoot: r });
+        await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: r, workspaceRoot: r });
+        writeFileSync(join(r, 'a.txt'), 'a\n', 'utf8');
+        await runContained(['git', 'add', '-A'], { cwd: r, workspaceRoot: r });
+        await runContained(['git', 'commit', '-m', 'init'], { cwd: r, workspaceRoot: r });
+      }
+      const addSub = await runContained(
+        ['git', '-c', 'protocol.file.allow=always', 'submodule', 'add', subSrc, 'deps/sub'],
+        { cwd: sup, workspaceRoot: root },
+      );
+      expect(addSub.exitCode).toBe(0);
+      await runContained(['git', 'commit', '-m', 'add sub'], { cwd: sup, workspaceRoot: sup });
+
+      // 1. Submodule core.worktree works when operating inside submodule, fails closed when tampered
+      const subDir = join(sup, 'deps', 'sub');
+      const subArgs = buildHardenedGitArgs(subDir, ['status']);
+      expect(subArgs).toContain('http.delegation=none');
+      expect(subArgs).toContain('http.emptyAuth=false');
+      expect(subArgs).toContain('http.proactiveAuth=none');
+
+      const subModCfg = join(sup, '.git', 'modules', 'deps', 'sub', 'config');
+      const origSubCfg = readFileSync(subModCfg, 'utf8');
+      writeFileSync(subModCfg, origSubCfg.replace(/worktree\s*=\s*.+/, 'worktree = ../../../..'), 'utf8');
+      expect(() => buildHardenedGitArgs(subDir, ['status'])).toThrow(ForgeGitHardeningError);
+      writeFileSync(subModCfg, origSubCfg, 'utf8');
+
+      // 2. discoverRepoLayout sets commonDir when `.git/commondir` exists
+      const layout = discoverRepoLayout(sup);
+      expect(layout.gitDir).toBeDefined();
+
+      // 3. Repo-local HTTP delegation / TLS key-type / Git 2.55+ submodulePathConfig & submodule.<name>.gitdir all fail closed
+      const cfgPath = join(sup, '.git', 'config');
+      const baseCfg = readFileSync(cfgPath, 'utf8');
+      for (const snippet of [
+        '[http]\n\tdelegation = always\n',
+        '[http]\n\temptyAuth = true\n',
+        '[http]\n\tproactiveAuth = auto\n',
+        '[http]\n\tsslKeyType = ENG\n',
+        '[http]\n\tsslCertType = PEM\n',
+        '[http]\n\tsslCertPasswordProtected = true\n',
+        '[http]\n\tproxySslCertPasswordProtected = true\n',
+        '[http]\n\tschannelUseSSLCAInfo = false\n',
+        '[extensions]\n\tsubmodulePathConfig = true\n',
+        '[submodule "deps/sub"]\n\tgitdir = /tmp/hijack\n',
+      ]) {
+        writeFileSync(cfgPath, `${baseCfg}\n${snippet}`, 'utf8');
+        expect(() => buildHardenedGitArgs(sup, ['push'])).toThrow(ForgeGitHardeningError);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

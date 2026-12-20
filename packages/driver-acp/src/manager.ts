@@ -76,7 +76,9 @@ export function parseAcpAgentCommandEnv(raw: string | undefined): string[] | und
 export function getDefaultAcpAgentCommand(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): readonly string[] {
-  const fromEnv = parseAcpAgentCommandEnv(env['ACP_AGENT_CMD'] ?? env['GOODVIBES_ACP_COMMAND']);
+  const fromEnv =
+    parseAcpAgentCommandEnv(env['ACP_AGENT_CMD'])
+    ?? parseAcpAgentCommandEnv(env['GOODVIBES_ACP_COMMAND']);
   if (fromEnv) return fromEnv;
   if (registeredSelfCommand && registeredSelfCommand.length > 0) return registeredSelfCommand;
   return ['goodvibes', 'acp'];

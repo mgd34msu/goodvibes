@@ -62,12 +62,15 @@ function classifyWireControlKind(raw: string): string | null {
   return null;
 }
 
+const MAX_PRE_AUTH_AUTHORITY_NOTICES_PER_OUTBOUND_CONN = 2;
+
 interface OutboundPeerSocketState {
   readonly ws: WsLikeSocket;
   readonly peerId: string;
   readonly createdAt: number;
   authenticated: boolean;
   preAuthChallenges: number;
+  preAuthAuthorityNotices: number;
   preAuthArmedAt: number | null;
   readonly pendingQueue: string[];
   pendingQueueBytes: number;
@@ -808,7 +811,9 @@ export class WsMeshTransport implements ClusterTransport {
           state.pendingQueueBytes = 0;
           this.outboundSockets.delete(peerId);
           this.rejectOutboundWaiters(state, new Error('Re-authentication required'));
-          this.notifyPeerDisconnected(peerId);
+          if (!this.hasAuthenticatedConnectionForPeer(peerId)) {
+            this.notifyPeerDisconnected(peerId);
+          }
           try {
             state.ws.close();
           } catch {
@@ -908,39 +913,45 @@ export class WsMeshTransport implements ClusterTransport {
 
   revokePeerAuth(peerId: string): void {
     this.peerConnectEpochs.delete(peerId);
-    let notified = false;
+    let hadAuthedConn = false;
     const out = this.outboundSockets.get(peerId);
     if (out) {
+      if (out.authenticated) {
+        hadAuthedConn = true;
+      }
       out.authenticated = false;
       out.pendingQueue.length = 0;
       out.pendingQueueBytes = 0;
       this.outboundSockets.delete(peerId);
       this.rejectOutboundWaiters(out, new Error(`Cluster mesh peer "${peerId}" was revoked`));
-      this.notifyPeerDisconnected(peerId);
-      notified = true;
+    }
+    const inboundToClose: Array<ServerWebSocket<InboundPeerSocketData>> = [];
+    for (const [connId, ws] of [...this.inboundSockets.entries()]) {
+      if (ws.data.verifiedPeerId === peerId || (!ws.data.authenticated && ws.data.peerId === peerId)) {
+        if (ws.data.authenticated && ws.data.verifiedPeerId === peerId) {
+          hadAuthedConn = true;
+        }
+        ws.data.authenticated = false;
+        ws.data.verifiedPeerId = null;
+        this.inboundSockets.delete(connId);
+        inboundToClose.push(ws);
+      }
+    }
+    if (out) {
       try {
         out.ws.close();
       } catch {
         // ignore
       }
     }
-    let revokedAuthedInbound = false;
-    for (const [connId, ws] of [...this.inboundSockets.entries()]) {
-      if (ws.data.verifiedPeerId === peerId || (!ws.data.authenticated && ws.data.peerId === peerId)) {
-        if (ws.data.authenticated && ws.data.verifiedPeerId === peerId) {
-          revokedAuthedInbound = true;
-        }
-        ws.data.authenticated = false;
-        ws.data.verifiedPeerId = null;
-        this.inboundSockets.delete(connId);
-        try {
-          ws.close(1008, 'Peer revoked');
-        } catch {
-          // ignore
-        }
+    for (const ws of inboundToClose) {
+      try {
+        ws.close(1008, 'Peer revoked');
+      } catch {
+        // ignore
       }
     }
-    if (!notified && revokedAuthedInbound && !this.hasAuthenticatedConnectionForPeer(peerId)) {
+    if (hadAuthedConn && !this.hasAuthenticatedConnectionForPeer(peerId)) {
       this.notifyPeerDisconnected(peerId);
     }
   }
@@ -1112,12 +1123,15 @@ export class WsMeshTransport implements ClusterTransport {
   }
 
   private evictOutboundSocket(peerId: string, state: OutboundPeerSocketState, reason: string): void {
+    const wasAuthed = state.authenticated;
     state.authenticated = false;
     state.pendingQueue.length = 0;
     state.pendingQueueBytes = 0;
     if (this.outboundSockets.get(peerId) === state) {
       this.outboundSockets.delete(peerId);
-      this.notifyPeerDisconnected(peerId);
+      if (wasAuthed && !this.hasAuthenticatedConnectionForPeer(peerId)) {
+        this.notifyPeerDisconnected(peerId);
+      }
     }
     this.rejectOutboundWaiters(state, new Error(reason));
     try {
@@ -1355,14 +1369,7 @@ export class WsMeshTransport implements ClusterTransport {
             : Buffer.from(rawMessage).toString('utf8');
           if (Buffer.byteLength(text, 'utf8') > MAX_WIRE_FRAME_BYTES) {
             self.droppedOversizedFrames += 1;
-            ws.data.authenticated = false;
-            ws.data.verifiedPeerId = null;
-            self.inboundSockets.delete(ws.data.connId);
-            try {
-              ws.close(1009, 'Frame exceeds MAX_WIRE_FRAME_BYTES');
-            } catch {
-              // ignore
-            }
+            self.evictInboundSocket(ws.data.connId, ws, 1009, 'Frame exceeds MAX_WIRE_FRAME_BYTES');
             return;
           }
           if (!ws.data.authenticated) {
@@ -1689,6 +1696,7 @@ export class WsMeshTransport implements ClusterTransport {
 
       const existing = this.outboundSockets.get(peerId);
       if (existing) {
+        const wasAuthed = existing.authenticated;
         existing.authenticated = false;
         existing.pendingQueue.length = 0;
         existing.pendingQueueBytes = 0;
@@ -1697,7 +1705,9 @@ export class WsMeshTransport implements ClusterTransport {
           existing,
           new Error(`Outbound connection to cluster mesh peer "${peerId}" was superseded or disconnected`),
         );
-        this.notifyPeerDisconnected(peerId);
+        if (wasAuthed && !this.hasAuthenticatedConnectionForPeer(peerId)) {
+          this.notifyPeerDisconnected(peerId);
+        }
         try {
           existing.ws.close();
         } catch {
@@ -1754,12 +1764,14 @@ export class WsMeshTransport implements ClusterTransport {
           createdAt: this.nowFn(),
           authenticated: this.outboundAuthenticator === null,
           preAuthChallenges: 0,
+          preAuthAuthorityNotices: 0,
           preAuthArmedAt: null,
           pendingQueue: [],
           pendingQueueBytes: 0,
           authWaiters: [],
         };
         const cleanupFailedSocket = (reasonErr?: Error): void => {
+          const wasAuthed = state.authenticated;
           state.authenticated = false;
           state.pendingQueue.length = 0;
           state.pendingQueueBytes = 0;
@@ -1770,7 +1782,7 @@ export class WsMeshTransport implements ClusterTransport {
           if (reasonErr) {
             this.rejectOutboundWaiters(state, reasonErr);
           }
-          if (wasActive) {
+          if (wasActive && wasAuthed && !this.hasAuthenticatedConnectionForPeer(peerId)) {
             this.notifyPeerDisconnected(peerId);
           }
           try {
@@ -1799,9 +1811,16 @@ export class WsMeshTransport implements ClusterTransport {
               if (decision.authenticated && decision.peerId === peerId) {
                 state.authenticated = true;
                 state.preAuthChallenges = 0;
+                state.preAuthAuthorityNotices = 0;
                 state.preAuthArmedAt = null;
                 this.flushOutboundPending(peerId, state);
+                if (this.closed || this.outboundSockets.get(peerId) !== state || !state.authenticated) {
+                  return;
+                }
                 this.resolveOutboundWaiters(state);
+                if (this.closed || this.outboundSockets.get(peerId) !== state || !state.authenticated) {
+                  return;
+                }
                 this.notifyPeerAuthenticated(peerId);
                 return;
               }
@@ -1809,7 +1828,7 @@ export class WsMeshTransport implements ClusterTransport {
               return;
             }
             // Before server identity auth completes, allow ONLY mesh.challenge (to complete mutual auth)
-            // and single-frame Ed25519-signed authority.signed revocation notices (so evicted peers release roles).
+            // and bounded single-frame Ed25519-signed authority.signed revocation notices (so evicted peers release roles).
             // Chunked authority.signed.chunk transfers are NEVER accepted pre-auth to prevent chunk-slot DoS.
             if (controlKind === 'mesh.challenge') {
               state.preAuthChallenges += 1;
@@ -1827,7 +1846,24 @@ export class WsMeshTransport implements ClusterTransport {
                   return;
                 }
               }
-            } else if (controlKind !== 'authority.signed') {
+            } else if (controlKind === 'authority.signed') {
+              state.preAuthAuthorityNotices += 1;
+              if (state.preAuthAuthorityNotices > MAX_PRE_AUTH_AUTHORITY_NOTICES_PER_OUTBOUND_CONN) {
+                cleanupFailedSocket(
+                  new Error(`Pre-auth authority.signed limit exceeded for cluster mesh peer "${peerId}"`),
+                );
+                return;
+              }
+              if (state.preAuthArmedAt === null) {
+                state.preAuthArmedAt = this.nowFn();
+                this.ensurePreAuthPruneTimer();
+              }
+              const now = this.nowFn();
+              if (now < state.preAuthArmedAt || now - state.preAuthArmedAt >= this.preAuthTimeoutMs) {
+                cleanupFailedSocket(new Error(`Pre-auth timeout exceeded for cluster mesh peer "${peerId}"`));
+                return;
+              }
+            } else {
               return;
             }
           } else if (controlKind === 'mesh.auth.ok') {
@@ -1843,13 +1879,16 @@ export class WsMeshTransport implements ClusterTransport {
           }
         });
         ws.addEventListener('close', () => {
+          const wasAuthed = state.authenticated;
           state.authenticated = false;
           state.pendingQueue.length = 0;
           state.pendingQueueBytes = 0;
           const wasActive = this.outboundSockets.get(peerId) === state;
           if (wasActive) this.outboundSockets.delete(peerId);
           this.rejectOutboundWaiters(state, new Error(`WebSocket closed for cluster mesh peer "${peerId}"`));
-          if (wasActive) this.notifyPeerDisconnected(peerId);
+          if (wasActive && wasAuthed && !this.hasAuthenticatedConnectionForPeer(peerId)) {
+            this.notifyPeerDisconnected(peerId);
+          }
         });
         this.outboundSockets.set(peerId, state);
 
@@ -1980,9 +2019,12 @@ export class WsMeshTransport implements ClusterTransport {
 
   disconnectPeer(peerId: string): void {
     this.peerConnectEpochs.delete(peerId);
-    let notified = false;
+    let hadAuthedConn = false;
     const out = this.outboundSockets.get(peerId);
     if (out) {
+      if (out.authenticated) {
+        hadAuthedConn = true;
+      }
       out.authenticated = false;
       out.pendingQueue.length = 0;
       out.pendingQueueBytes = 0;
@@ -1991,31 +2033,34 @@ export class WsMeshTransport implements ClusterTransport {
         out,
         new Error(`Outbound connection to cluster mesh peer "${peerId}" was superseded or disconnected`),
       );
-      this.notifyPeerDisconnected(peerId);
-      notified = true;
+    }
+    const inboundToClose: Array<ServerWebSocket<InboundPeerSocketData>> = [];
+    for (const [connId, inc] of [...this.inboundSockets.entries()]) {
+      if (inc.data.verifiedPeerId === peerId || (!inc.data.authenticated && inc.data.peerId === peerId)) {
+        if (inc.data.authenticated && inc.data.verifiedPeerId === peerId) {
+          hadAuthedConn = true;
+        }
+        inc.data.authenticated = false;
+        inc.data.verifiedPeerId = null;
+        this.inboundSockets.delete(connId);
+        inboundToClose.push(inc);
+      }
+    }
+    if (out) {
       try {
         out.ws.close();
       } catch {
         // ignore
       }
     }
-    let closedAuthedInbound = false;
-    for (const [connId, inc] of [...this.inboundSockets.entries()]) {
-      if (inc.data.verifiedPeerId === peerId || (!inc.data.authenticated && inc.data.peerId === peerId)) {
-        if (inc.data.authenticated && inc.data.verifiedPeerId === peerId) {
-          closedAuthedInbound = true;
-        }
-        inc.data.authenticated = false;
-        inc.data.verifiedPeerId = null;
-        this.inboundSockets.delete(connId);
-        try {
-          inc.close();
-        } catch {
-          // ignore
-        }
+    for (const inc of inboundToClose) {
+      try {
+        inc.close();
+      } catch {
+        // ignore
       }
     }
-    if (!notified && closedAuthedInbound && !this.hasAuthenticatedConnectionForPeer(peerId)) {
+    if (hadAuthedConn && !this.hasAuthenticatedConnectionForPeer(peerId)) {
       this.notifyPeerDisconnected(peerId);
     }
   }

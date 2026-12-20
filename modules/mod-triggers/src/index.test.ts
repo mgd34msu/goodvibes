@@ -1,5 +1,8 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { matchesCondition, toObservation } from './extract.ts';
 import { TriggerEngine } from './index.ts';
 
@@ -110,6 +113,53 @@ describe('mod-triggers', () => {
       expect(pushed.events[0]!.line).toContain('[REDACTED]');
     } finally {
       db.close();
+    }
+  });
+
+  test('resolves dynamic defaultCwd callback on grant execution instead of freezing at engine instantiation', async () => {
+    const db = new Database(':memory:');
+    const dirA = realpathSync(mkdtempSync(join(tmpdir(), 'gv-trig-cwd-a-')));
+    const dirB = realpathSync(mkdtempSync(join(tmpdir(), 'gv-trig-cwd-b-')));
+    try {
+      let currentWorkspace = dirA;
+      const eng = new TriggerEngine(db, {
+        defaultCwd: () => currentWorkspace,
+        useBubblewrap: false,
+        boundary: 'host-allowed',
+      });
+      const grant = eng.registerGrant({
+        id: 'grant_pwd_dynamic',
+        description: 'Print current working directory',
+        command: '/bin/sh',
+        args: ['-c', 'pwd -P'],
+        confirmedBy: 'owner',
+      });
+      const rule = eng.create({
+        name: 'Check cwd',
+        eventType: 'cwd.check',
+        contains: 'go',
+        actionPrompt: 'print cwd',
+        grantId: grant.id,
+        grantDigest: grant.digest,
+        cooldownMs: 0,
+      });
+
+      const first = await eng.evaluateAndExecute('cwd.check', 'go', 1_000);
+      expect(first).toHaveLength(1);
+      expect(first[0]!.grantResult?.ok).toBe(true);
+      expect(first[0]!.grantResult?.stdout.trim()).toBe(dirA);
+
+      // Update workspace dynamically after instantiation
+      currentWorkspace = dirB;
+      const second = await eng.evaluateAndExecute('cwd.check', 'go', 2_000);
+      expect(second).toHaveLength(1);
+      expect(second[0]!.rule.id).toBe(rule.id);
+      expect(second[0]!.grantResult?.ok).toBe(true);
+      expect(second[0]!.grantResult?.stdout.trim()).toBe(dirB);
+    } finally {
+      db.close();
+      rmSync(dirA, { recursive: true, force: true });
+      rmSync(dirB, { recursive: true, force: true });
     }
   });
 });

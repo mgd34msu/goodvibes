@@ -1093,13 +1093,26 @@ export class CloudflareControlPlaneManager {
       // the daemon hostname is NEVER routed through the tunnel before requested Access protection is active.
       // Vault writes for newly minted Access service tokens are deferred until Access, Ingress, and DNS succeed.
       let accessServiceTokenRef: string | undefined;
+      const explicitInputServiceTokenId = cleanString(input.accessServiceTokenId);
+      const explicitInputServiceTokenRef = cleanString(input.accessServiceTokenRef);
+      const priorConfiguredServiceTokenId =
+        cleanString(sameAccountProvisioned?.access?.serviceTokenId)
+        || cleanString(sameAccountConfig?.accessServiceTokenId);
+      const switchingServiceTokenId = Boolean(
+        explicitInputServiceTokenId
+        && priorConfiguredServiceTokenId
+        && explicitInputServiceTokenId !== priorConfiguredServiceTokenId,
+      );
+      const inheritedServiceTokenRef = switchingServiceTokenId
+        ? undefined
+        : (sameAccountConfig?.accessServiceTokenRef || undefined);
       if (components.zeroTrustAccess) {
         accessOutcome = await ensureAccess(client, {
           accountId,
           daemonHostname,
           accessAppId: explicitAccessAppId || (reuseConfiguredAccessAppId ? sameAccountConfig?.accessAppId : undefined),
-          accessServiceTokenId: cleanString(input.accessServiceTokenId) || sameAccountConfig?.accessServiceTokenId || undefined,
-          accessServiceTokenRef: cleanString(input.accessServiceTokenRef) || sameAccountConfig?.accessServiceTokenRef || undefined,
+          accessServiceTokenId: explicitInputServiceTokenId || sameAccountConfig?.accessServiceTokenId || undefined,
+          accessServiceTokenRef: explicitInputServiceTokenRef || inheritedServiceTokenRef,
           allowedEmails: input.accessAllowedEmails,
           allowedDomains: input.accessAllowedDomains,
           policies: input.accessPolicies,
@@ -1362,9 +1375,12 @@ export class CloudflareControlPlaneManager {
         }
       }
 
+      let wroteTunnelToken = false;
       let wroteDefaultTunnelToken = false;
+      let wroteAccessServiceToken = false;
       let wroteDefaultAccessToken = false;
       const abortedReplacementTunnelIds: string[] = [];
+      const explicitInputTunnelTokenRef = cleanString(input.tunnelTokenRef);
       const prevTunnelId = sameAccountProvisioned?.tunnel?.id || sameAccountConfig?.tunnelId || '';
       if (hostnamePublicationBlocked && tunnelOutcome?.created && prevTunnelId && prevTunnelId !== tunnelOutcome.id) {
         // Avoid clobbering a working previous tunnel when a replacement tunnel cannot be activated:
@@ -1395,22 +1411,30 @@ export class CloudflareControlPlaneManager {
           }
         }
       } else if (tunnelOutcome && !hostnamePublicationBlocked && tunnelOutcome.connectorToken) {
-        tunnelTokenRef = await persistTunnelTokenToVault({
+        // Never carry a previous tunnel's custom tunnelTokenRef into a different active tunnel
+        // (including indirect switches by tunnelName without an explicit input.tunnelId).
+        const tunnelTokenRefForPersist =
+          prevTunnelId && tunnelOutcome.id !== prevTunnelId && !explicitInputTunnelTokenRef
+            ? undefined
+            : tunnelTokenRef;
+        const tunnelPersistRes = await persistTunnelTokenToVault({
           token: tunnelOutcome.connectorToken,
           created: tunnelOutcome.created,
-          tokenRef: tunnelTokenRef,
+          tokenRef: tunnelTokenRefForPersist,
           persist,
           secretStore: this.secretStore,
           steps,
           rollback: rollbackTracker,
         });
-        if (persist && this.secretStore && extractVaultSecretKey(tunnelTokenRef) === CLOUDFLARE_TUNNEL_TOKEN_KEY) {
+        tunnelTokenRef = tunnelPersistRes.ref;
+        wroteTunnelToken = tunnelPersistRes.wroteToVault;
+        if (wroteTunnelToken && extractVaultSecretKey(tunnelTokenRef) === CLOUDFLARE_TUNNEL_TOKEN_KEY) {
           wroteDefaultTunnelToken = true;
         }
       }
 
       if (!hostnamePublicationBlocked && accessOutcome?.generatedCredentials) {
-        accessServiceTokenRef = await persistAccessServiceTokenToVault({
+        const accessPersistRes = await persistAccessServiceTokenToVault({
           credentials: accessOutcome.generatedCredentials,
           serviceTokenRef: accessServiceTokenRef,
           persist,
@@ -1418,8 +1442,31 @@ export class CloudflareControlPlaneManager {
           steps,
           rollback: rollbackTracker,
         });
-        if (persist && this.secretStore && extractVaultSecretKey(accessServiceTokenRef) === CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY) {
+        accessServiceTokenRef = accessPersistRes.ref;
+        wroteAccessServiceToken = accessPersistRes.wroteToVault;
+        if (wroteAccessServiceToken && extractVaultSecretKey(accessServiceTokenRef) === CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY) {
           wroteDefaultAccessToken = true;
+        }
+      }
+
+      const tunnelChangedWithoutFreshVaultToken = Boolean(
+        !hostnamePublicationBlocked
+        && !abortedNewTunnel
+        && prevTunnelId
+        && tunnelOutcome
+        && tunnelOutcome.id !== prevTunnelId
+        && !wroteTunnelToken
+        && !explicitInputTunnelTokenRef,
+      );
+      if (tunnelChangedWithoutFreshVaultToken) {
+        tunnelTokenRef = undefined;
+        if (sameAccountConfig?.tunnelTokenRef) {
+          steps.push({
+            name: 'zero-trust-tunnel-token-ref-cleared',
+            status: 'warning',
+            message: `Cleared previous Tunnel token vault reference because active tunnel changed from ${prevTunnelId} to ${tunnelOutcome!.id} without persisting a new tunnel token or an explicit tunnelTokenRef.`,
+            resourceId: tunnelOutcome!.id,
+          });
         }
       }
 
@@ -1486,7 +1533,30 @@ export class CloudflareControlPlaneManager {
       const effectiveAccessAppId = abortedCreatedAccessApp ? undefined : accessOutcome?.appId;
       const effectiveAccessAud = abortedCreatedAccessApp ? undefined : accessOutcome?.aud;
       const effectiveServiceTokenId = abortedNewServiceToken ? undefined : accessOutcome?.serviceTokenId;
-      const effectiveServiceTokenRef = abortedNewServiceToken ? undefined : accessServiceTokenRef;
+      const serviceTokenChanged = Boolean(
+        priorConfiguredServiceTokenId
+        && effectiveServiceTokenId
+        && effectiveServiceTokenId !== priorConfiguredServiceTokenId,
+      );
+      const serviceTokenChangedWithoutFreshVaultToken = Boolean(
+        !hostnamePublicationBlocked
+        && !abortedNewServiceToken
+        && serviceTokenChanged
+        && !wroteAccessServiceToken
+        && !explicitInputServiceTokenRef,
+      );
+      const effectiveServiceTokenRef =
+        abortedNewServiceToken || serviceTokenChangedWithoutFreshVaultToken
+          ? undefined
+          : accessServiceTokenRef;
+      if (serviceTokenChangedWithoutFreshVaultToken && sameAccountConfig?.accessServiceTokenRef) {
+        steps.push({
+          name: 'zero-trust-access-service-token-ref-cleared',
+          status: 'warning',
+          message: `Cleared previous Access service token vault reference because active service token changed from ${priorConfiguredServiceTokenId} to ${effectiveServiceTokenId} without persisting new credentials or an explicit accessServiceTokenRef.`,
+          resourceId: effectiveServiceTokenId,
+        });
+      }
       const shouldRetirePrevAccessApp = Boolean(
         persist
           && hostnameChanged
@@ -1605,6 +1675,26 @@ export class CloudflareControlPlaneManager {
               : []),
           ]),
         ];
+        const prevServiceTokenOwned = Boolean(
+          sameAccountProvisioned?.access?.serviceTokenId
+          && !sameAccountProvisioned.access.serviceTokenAdopted,
+        );
+        const replacedOwnedPrevServiceTokenId =
+          !hostnamePublicationBlocked
+          && prevServiceTokenOwned
+          && sameAccountProvisioned?.access?.serviceTokenId
+          && effectiveServiceTokenId
+          && effectiveServiceTokenId !== sameAccountProvisioned.access.serviceTokenId
+            ? sameAccountProvisioned.access.serviceTokenId
+            : '';
+        if (replacedOwnedPrevServiceTokenId) {
+          steps.push({
+            name: 'zero-trust-access-service-token-previous-retired',
+            status: 'warning',
+            message: `Previous owned Zero Trust Access service token ${replacedOwnedPrevServiceTokenId} was replaced by ${effectiveServiceTokenId}; tracking it in retired service tokens for disable().`,
+            resourceId: replacedOwnedPrevServiceTokenId,
+          });
+        }
         const activePersistedServiceTokenId = hostnamePublicationBlocked
           ? (sameAccountProvisioned?.access?.serviceTokenId ?? '')
           : (effectiveServiceTokenId ?? sameAccountProvisioned?.access?.serviceTokenId ?? '');
@@ -1616,6 +1706,9 @@ export class CloudflareControlPlaneManager {
             ...abortedServiceTokenIds.filter(
               (id) => Boolean(id) && id !== activePersistedServiceTokenId,
             ),
+            ...(replacedOwnedPrevServiceTokenId && replacedOwnedPrevServiceTokenId !== activePersistedServiceTokenId
+              ? [replacedOwnedPrevServiceTokenId]
+              : []),
           ]),
         ];
         const nextProvisionedTunnel = hostnamePublicationBlocked && hasPersistedActiveTunnel
@@ -1801,10 +1894,14 @@ export class CloudflareControlPlaneManager {
               ? { accessTeamDomain: teamDomain }
               : {}),
             ...(!hostnamePublicationBlocked && effectiveServiceTokenId
-              ? { accessServiceTokenId: effectiveServiceTokenId }
-              : {}),
-            ...(!hostnamePublicationBlocked && effectiveServiceTokenRef
-              ? { accessServiceTokenRef: effectiveServiceTokenRef }
+              ? {
+                  accessServiceTokenId: effectiveServiceTokenId,
+                  ...(effectiveServiceTokenRef
+                    ? { accessServiceTokenRef: effectiveServiceTokenRef }
+                    : serviceTokenChanged
+                      ? { accessServiceTokenRef: '' }
+                      : {}),
+                }
               : {}),
           });
 

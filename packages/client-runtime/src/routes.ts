@@ -29,6 +29,7 @@ export const DEFAULT_FLAKY_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_DEAD_BACKOFF_MS = 30 * 60 * 1000; // 30 minutes
 export const DEFAULT_DEAD_FAILURE_THRESHOLD = 3;
 export const DEFAULT_RESUME_REPLACEMENT_AFTER_MS = 150;
+export const DEFAULT_RESUME_EXISTING_PROBE_TIMEOUT_MS = 5_000;
 export const DEFAULT_ROUTE_ENVIRONMENT = 'default';
 
 export interface ClientRelayRouteConfig {
@@ -103,6 +104,7 @@ export interface CandidateDialer<T> {
 
 export interface RaceResumeOptions<T> {
   readonly resumeReplacementAfterMs?: number | undefined;
+  readonly existingProbeTimeoutMs?: number | undefined;
   readonly timer?: ResumeRaceTimer | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly disposeConnection?: ((connection: T) => void) | undefined;
@@ -341,6 +343,7 @@ export function raceResumeConnection<T>(
     let existingFinished = false;
     let remainingCandidates = orderedDialers.length;
     let cancelTimer: (() => void) | null = null;
+    let cancelProbeTimeout: (() => void) | null = null;
     const errors: string[] = [];
 
     const existingController = new AbortController();
@@ -350,6 +353,15 @@ export function raceResumeConnection<T>(
       if (cancelTimer) {
         const fn = cancelTimer;
         cancelTimer = null;
+        fn();
+      }
+    };
+
+    const clearAllTimers = (): void => {
+      clearScheduledTimer();
+      if (cancelProbeTimeout) {
+        const fn = cancelProbeTimeout;
+        cancelProbeTimeout = null;
         fn();
       }
     };
@@ -373,6 +385,37 @@ export function raceResumeConnection<T>(
       outerSignal?.removeEventListener('abort', onOuterAbort);
     };
 
+    const effectiveProbeTimeoutMs =
+      options?.existingProbeTimeoutMs !== undefined
+        ? options.existingProbeTimeoutMs
+        : DEFAULT_RESUME_EXISTING_PROBE_TIMEOUT_MS;
+
+    const scheduleProbeTimeout = (delayMs: number): void => {
+      if (
+        settled
+        || existingFinished
+        || cancelProbeTimeout !== null
+        || !Number.isFinite(effectiveProbeTimeoutMs)
+        || effectiveProbeTimeoutMs <= 0
+      ) {
+        return;
+      }
+      cancelProbeTimeout = timer.schedule(Math.max(0, delayMs), () => {
+        cancelProbeTimeout = null;
+        if (settled || existingFinished) return;
+        existingFinished = true;
+        if (!existingController.signal.aborted) {
+          existingController.abort(new Error(`Existing connection probe timed out after ${effectiveProbeTimeoutMs}ms`));
+        }
+        errors.push(`existing-probe: timed out after ${effectiveProbeTimeoutMs}ms`);
+        if (!replacementRaceStarted && orderedDialers.length > 0) {
+          startReplacementRace();
+        } else {
+          failIfExhausted();
+        }
+      });
+    };
+
     const failIfExhausted = (): void => {
       if (settled) return;
       if (existingFinished && (!replacementRaceStarted || remainingCandidates === 0)) {
@@ -381,7 +424,7 @@ export function raceResumeConnection<T>(
           return;
         }
         settled = true;
-        clearScheduledTimer();
+        clearAllTimers();
         cleanupOuterSignal();
         const detail = errors.length > 0 ? `: ${errors.join('; ')}` : '';
         reject(new Error(`All resume connection probes and replacement routes failed${detail}`));
@@ -391,7 +434,7 @@ export function raceResumeConnection<T>(
     const onOuterAbort = (): void => {
       if (settled) return;
       settled = true;
-      clearScheduledTimer();
+      clearAllTimers();
       cleanupOuterSignal();
       abortLosers(null);
       reject(normalizeAbortError(outerSignal?.reason));
@@ -403,6 +446,10 @@ export function raceResumeConnection<T>(
       if (settled || replacementRaceStarted) return;
       replacementRaceStarted = true;
       clearScheduledTimer();
+      if (!existingFinished && Number.isFinite(effectiveProbeTimeoutMs) && effectiveProbeTimeoutMs > 0) {
+        const remainingProbeMs = Math.max(0, effectiveProbeTimeoutMs - Math.max(0, replacementAfterMs));
+        scheduleProbeTimeout(remainingProbeMs);
+      }
       if (orderedDialers.length === 0) {
         failIfExhausted();
         return;
@@ -419,12 +466,13 @@ export function raceResumeConnection<T>(
         }
         void dialPromise.then(
           (connection) => {
+            candidateControllers.delete(candidate);
             if (settled || ctrl.signal.aborted) {
               safeDispose(connection, candidate.dispose, options?.disposeConnection);
               return;
             }
             settled = true;
-            clearScheduledTimer();
+            clearAllTimers();
             cleanupOuterSignal();
             const cancelledCount = abortLosers(ctrl);
             try {
@@ -441,6 +489,7 @@ export function raceResumeConnection<T>(
             });
           },
           (err) => {
+            candidateControllers.delete(candidate);
             const errorObj = err instanceof Error ? err : new Error(String(err));
             remainingCandidates -= 1;
             if (!settled && !ctrl.signal.aborted) {
@@ -469,6 +518,18 @@ export function raceResumeConnection<T>(
       }
     }
 
+    // Bound how long an existing half-open probe can hang before timing out.
+    // When replacement racing is scheduled later with a longer probe deadline, the remaining
+    // timeout budget is armed inside startReplacementRace() so only the replacement timer is
+    // active prior to replacementAfterMs while preserving the exact effectiveProbeTimeoutMs deadline.
+    if (
+      orderedDialers.length === 0
+      || replacementAfterMs <= 0
+      || effectiveProbeTimeoutMs <= replacementAfterMs
+    ) {
+      scheduleProbeTimeout(effectiveProbeTimeoutMs);
+    }
+
     let probePromise: Promise<ResumeProbeResult<T>>;
     try {
       probePromise = Promise.resolve(existingProbe(existingController.signal));
@@ -478,8 +539,14 @@ export function raceResumeConnection<T>(
 
     void probePromise.then(
       (probeResult) => {
+        const wasAlreadyFinished = existingFinished;
         existingFinished = true;
-        if (settled || existingController.signal.aborted) {
+        if (cancelProbeTimeout) {
+          const fn = cancelProbeTimeout;
+          cancelProbeTimeout = null;
+          fn();
+        }
+        if (settled || wasAlreadyFinished || existingController.signal.aborted) {
           if (probeResult.ok && probeResult.connection !== undefined) {
             safeDispose(probeResult.connection, undefined, options?.disposeConnection);
           }
@@ -487,7 +554,7 @@ export function raceResumeConnection<T>(
         }
         if (probeResult.ok && probeResult.connection !== undefined) {
           settled = true;
-          clearScheduledTimer();
+          clearAllTimers();
           cleanupOuterSignal();
           const cancelledCount = abortLosers(existingController);
           resolve({
@@ -506,12 +573,18 @@ export function raceResumeConnection<T>(
         }
       },
       (err) => {
+        const wasAlreadyFinished = existingFinished;
         existingFinished = true;
+        if (cancelProbeTimeout) {
+          const fn = cancelProbeTimeout;
+          cancelProbeTimeout = null;
+          fn();
+        }
         const msg = err instanceof Error ? err.message : String(err);
-        if (!settled && !existingController.signal.aborted) {
+        if (!settled && !wasAlreadyFinished && !existingController.signal.aborted) {
           errors.push(`existing-probe: ${msg}`);
         }
-        if (!settled && !replacementRaceStarted && orderedDialers.length > 0) {
+        if (!settled && !wasAlreadyFinished && !replacementRaceStarted && orderedDialers.length > 0) {
           startReplacementRace();
         } else {
           failIfExhausted();

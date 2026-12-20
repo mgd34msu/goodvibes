@@ -498,4 +498,370 @@ describe('FTS5 surrogate safety and closed-session lifecycle invariants', () => 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('EventSink.commitRaw delivers re-entrant subscriber commits in strict monotonic seq order', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-fanout-order-'));
+    try {
+      const sink = new EventSink(join(dir, 'kernel.db'));
+      const seenBySub2: Array<{ seq: number; type: string }> = [];
+      let unsubSub3: (() => void) | undefined;
+      const seenBySub3: string[] = [];
+
+      sink.subscribe((env) => {
+        if (env.event.type === 'approval.requested') {
+          unsubSub3?.();
+          sink.commit([
+            {
+              event: {
+                type: 'fleet.upserted',
+                node: {
+                  id: 'session:s1',
+                  sessionId: 's1',
+                  kind: 'session',
+                  label: 'S1',
+                  status: 'waiting',
+                  isBackgroundService: false,
+                  updatedAt: Date.now(),
+                },
+              },
+              sessionId: 's1',
+            },
+          ]);
+        } else if (env.event.type === 'fleet.upserted') {
+          sink.commit([
+            {
+              event: {
+                type: 'fleet.removed',
+                nodeId: 'session:s1',
+              },
+              sessionId: 's1',
+            },
+          ]);
+        }
+      });
+
+      sink.subscribe((env) => {
+        seenBySub2.push({ seq: env.seq, type: env.event.type });
+      });
+
+      unsubSub3 = sink.subscribe((env) => {
+        seenBySub3.push(env.event.type);
+      });
+
+      sink.commit([
+        {
+          event: {
+            type: 'approval.requested',
+            approval: {
+              id: 'app-reentrant-1',
+              sessionId: 's1',
+              turnId: 't1',
+              callId: 'c1',
+              toolName: 'exec',
+              riskClass: 'exec',
+              summary: 'Run command',
+              status: 'pending',
+              createdAt: Date.now(),
+            },
+          },
+          sessionId: 's1',
+        },
+      ]);
+
+      expect(seenBySub2.map((e) => e.type)).toEqual([
+        'approval.requested',
+        'fleet.upserted',
+        'fleet.removed',
+      ]);
+      expect(seenBySub2[0]!.seq).toBeLessThan(seenBySub2[1]!.seq);
+      expect(seenBySub2[1]!.seq).toBeLessThan(seenBySub2[2]!.seq);
+      // Subscriber 3 was unsubscribed during Subscriber 1 handling approval.requested
+      expect(seenBySub3).toEqual([]);
+
+      sink.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('turn settlement and runEffectRow exit abort turn controllers and deny pending approvals without persisting rules', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-turn-settle-cleanup-'));
+    try {
+      const sink = new EventSink(join(dir, 'kernel.db'));
+      const policy = new PolicyGate();
+      const engine = new SessionEngine(sink, policy);
+      engine.setPermissionMode('ask');
+      const proj = engine.upsertProject({ name: 'SettleCleanup', path: dir });
+      const sess = engine.createSession({ projectId: proj.id, title: 'Settle Cleanup' });
+
+      let observedSignal: AbortSignal | undefined;
+      let danglingGatePromise: Promise<{ readonly allowed: boolean }> | undefined;
+      let pendingApprovalId: string | undefined;
+      let releaseTurn!: () => void;
+      const turnDone = new Promise<void>((r) => { releaseTurn = r; });
+
+      sink.subscribe((env) => {
+        if (env.event.type === 'approval.requested') {
+          pendingApprovalId = env.event.approval.id;
+        }
+      });
+
+      engine.setTurnExecutor(async (ctx) => {
+        observedSignal = ctx.signal;
+        // Start an unawaited concurrent approval WITHOUT passing ctx.signal (simulating MCP elicitation / external driver)
+        danglingGatePromise = engine.gateToolAction({
+          sessionId: ctx.session.id,
+          turnId: ctx.turnId,
+          callId: 'call-dangling',
+          workspaceRoot: dir,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: 'Dangling approval',
+          command: 'git status',
+        });
+        await Promise.resolve();
+        // Return cleanly without awaiting danglingGatePromise -> runEffectRow settles the turn
+        releaseTurn();
+      });
+
+      const sent = engine.sendMessage(sess.id, 'Trigger turn');
+      expect(sent.queued).toBe(false);
+      await turnDone;
+      // Wait for runEffectRow settlement & finally to run
+      const gateResult = await danglingGatePromise!;
+
+      expect(gateResult.allowed).toBe(false);
+      expect(observedSignal?.aborted).toBe(true);
+      expect(pendingApprovalId).toBeDefined();
+      expect(sink.listApprovals(true)).toHaveLength(0);
+      expect(sink.getApproval(pendingApprovalId!)?.status).toBe('denied');
+      // Late approval attempt after turn settlement MUST return undefined and persist zero rules
+      expect(engine.resolveApproval(pendingApprovalId!, true, { scope: 'always' })).toBeUndefined();
+      expect(policy.listRules()).toHaveLength(0);
+
+      // Orphaned pending approval in SQLite on a recovered turn with no live controller is also denied by cancelTurn fallback
+      const orphanSess = engine.createSession({ projectId: proj.id, title: 'Orphan Cancel' });
+      const orphanTurnId = 'turn-orphan-1';
+      sink.commit([
+        {
+          event: {
+            type: 'turn.started',
+            sessionId: orphanSess.id,
+            turnId: orphanTurnId,
+            userMessageId: 'u-orphan-1',
+            assistantMessageId: 'a-orphan-1',
+            driverId: orphanSess.driverId,
+          },
+          sessionId: orphanSess.id,
+        },
+        {
+          event: {
+            type: 'approval.requested',
+            approval: {
+              id: 'app-orphan-1',
+              sessionId: orphanSess.id,
+              turnId: orphanTurnId,
+              callId: 'c-orphan-1',
+              toolName: 'exec',
+              riskClass: 'exec',
+              summary: 'Recovered orphan approval',
+              status: 'pending',
+              createdAt: Date.now(),
+            },
+          },
+          sessionId: orphanSess.id,
+        },
+      ]);
+      expect(sink.getApproval('app-orphan-1')?.status).toBe('pending');
+      expect(engine.cancelTurn(orphanSess.id)).toBe(true);
+      expect(sink.getApproval('app-orphan-1')?.status).toBe('denied');
+      expect(sink.listApprovals(true)).toHaveLength(0);
+
+      engine.dispose();
+      sink.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('deleted sessions fail closed in gateToolAction and purge session-scoped PolicyGate rules', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-deleted-session-'));
+    try {
+      const sink = new EventSink(join(dir, 'kernel.db'));
+      const policy = new PolicyGate();
+      const engine = new SessionEngine(sink, policy);
+      engine.setPermissionMode('ask');
+      const proj = engine.upsertProject({ name: 'DelProj', path: dir });
+      const sessA = engine.createSession({ projectId: proj.id, title: 'Session A' });
+      const sessB = engine.createSession({ projectId: proj.id, title: 'Session B' });
+
+      // Remember session-scoped rules for A and B plus a workspace rule
+      policy.remember({
+        scope: 'session',
+        sessionId: sessA.id,
+        workspaceRoot: dir,
+        toolName: 'exec',
+        commandPrefix: 'git status',
+        action: 'allow',
+      });
+      policy.remember({
+        scope: 'session',
+        sessionId: sessB.id,
+        workspaceRoot: dir,
+        toolName: 'exec',
+        commandPrefix: 'git diff',
+        action: 'allow',
+      });
+      policy.remember({
+        scope: 'workspace',
+        workspaceRoot: dir,
+        toolName: 'exec',
+        commandPrefix: 'git log',
+        action: 'allow',
+      });
+      expect(policy.listRules()).toHaveLength(3);
+
+      engine.deleteSession(sessA.id);
+
+      // L-01: Session A's in-memory session-scoped rule MUST be purged while Session B and workspace rules survive
+      const remainingRules = policy.listRules();
+      expect(remainingRules).toHaveLength(2);
+      expect(remainingRules.some((r) => r.sessionId === sessA.id)).toBe(false);
+      expect(remainingRules.some((r) => r.sessionId === sessB.id)).toBe(true);
+      expect(remainingRules.some((r) => r.scope === 'workspace')).toBe(true);
+
+      // M-04: gateToolAction MUST fail closed for both read and write on deleted session without creating orphan approvals
+      const readRes = await engine.gateToolAction({
+        sessionId: sessA.id,
+        turnId: 't-del-read',
+        callId: 'c-del-read',
+        workspaceRoot: dir,
+        toolName: 'read',
+        riskClass: 'read',
+        summary: 'Read after delete',
+      });
+      expect(readRes.allowed).toBe(false);
+      expect(readRes.reason).toContain('deleted');
+
+      const writeRes = await engine.gateToolAction({
+        sessionId: sessA.id,
+        turnId: 't-del-write',
+        callId: 'c-del-write',
+        workspaceRoot: dir,
+        toolName: 'write',
+        riskClass: 'write',
+        summary: 'Write after delete',
+        targetPaths: [join(dir, 'file.ts')],
+      });
+      expect(writeRes.allowed).toBe(false);
+      expect(sink.listApprovals(true)).toHaveLength(0);
+
+      engine.dispose();
+      sink.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('activeToolMeta isolates identical callIds across concurrent sessions and turns', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-tool-meta-iso-'));
+    try {
+      const sink = new EventSink(join(dir, 'kernel.db'));
+      const policy = new PolicyGate();
+      const engine = new SessionEngine(sink, policy);
+      engine.setPermissionMode('yolo');
+      const proj = engine.upsertProject({ name: 'MetaIso', path: dir });
+      const sessA = engine.createSession({ projectId: proj.id, title: 'Session A' });
+      const sessB = engine.createSession({ projectId: proj.id, title: 'Session B' });
+
+      const postEvents: Array<{
+        sessionId: string;
+        turnId: string;
+        toolName: string;
+        rawCommand?: string | undefined;
+        toolCwd?: string | undefined;
+        callDetail?: string | undefined;
+      }> = [];
+      engine.setLifecycleHooks({
+        onPostTool: async (hctx) => {
+          postEvents.push({
+            sessionId: hctx.sessionId,
+            turnId: hctx.turnId,
+            toolName: hctx.toolName,
+            rawCommand: hctx.rawCommand,
+            toolCwd: hctx.toolCwd,
+            callDetail: hctx.callDetail,
+          });
+        },
+      });
+
+      // Both sessions concurrently use the exact same bare callId `"call_0"`
+      await engine.gateToolAction({
+        sessionId: sessA.id,
+        turnId: 'turn-A',
+        callId: 'call_0',
+        workspaceRoot: dir,
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: 'Session A command',
+        command: 'echo alpha',
+        rawInput: { command: 'echo alpha', cwd: '/ws/alpha' },
+      });
+      engine.emitToolCall(sessA.id, 'turn-A', {
+        callId: 'call_0',
+        toolName: 'exec',
+        label: 'exec alpha',
+        detail: 'alpha detail',
+        status: 'running',
+        startedAt: Date.now(),
+      });
+
+      await engine.gateToolAction({
+        sessionId: sessB.id,
+        turnId: 'turn-B',
+        callId: 'call_0',
+        workspaceRoot: dir,
+        toolName: 'read',
+        riskClass: 'read',
+        summary: 'Session B read',
+        rawInput: { cwd: '/ws/beta' },
+      });
+      engine.emitToolCall(sessB.id, 'turn-B', {
+        callId: 'call_0',
+        toolName: 'read',
+        label: 'read beta',
+        detail: 'beta detail',
+        status: 'running',
+        startedAt: Date.now(),
+      });
+
+      // Completing Session B's `"call_0"` MUST NOT corrupt or delete Session A's `"call_0"` metadata
+      await engine.emitToolResultWithHooks(sessB.id, 'turn-B', 'call_0', 'done', 'beta ok');
+      await engine.emitToolResultWithHooks(sessA.id, 'turn-A', 'call_0', 'done', 'alpha ok');
+
+      expect(postEvents).toEqual([
+        {
+          sessionId: sessB.id,
+          turnId: 'turn-B',
+          toolName: 'read',
+          rawCommand: undefined,
+          toolCwd: '/ws/beta',
+          callDetail: 'beta detail',
+        },
+        {
+          sessionId: sessA.id,
+          turnId: 'turn-A',
+          toolName: 'exec',
+          rawCommand: 'echo alpha',
+          toolCwd: '/ws/alpha',
+          callDetail: 'alpha detail',
+        },
+      ]);
+
+      engine.dispose();
+      sink.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

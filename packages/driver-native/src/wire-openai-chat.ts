@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
 import type { DriverTurnUsage } from '@goodvibes/driver-core';
 import { redactLocalText } from '@goodvibes/redaction';
-import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { signAwsSigV4Request } from './cloud-auth.ts';
 import { computeStablePromptCacheKey } from './prompt-cache.ts';
@@ -22,6 +21,7 @@ import {
   nonEmptyString,
   providerCostOrFallback,
   readSseLines,
+  readWireJsonResponse,
   setHeaderCaseInsensitive,
   stripProviderPrefix,
   type ConversationMessage,
@@ -240,7 +240,7 @@ export async function callOpenAiCompatible(
 
       const classified = await classifyResponseStream(resp);
       if (classified.kind !== 'sse' || !classified.stream) {
-        const rawJson = await readBoundedJsonStrict(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, 'OpenAI response');
+        const rawJson = await readWireJsonResponse(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, `Provider ${endpoint.kind}`);
         if (!asRecord(rawJson)) {
           throw new ProviderHttpError(`Provider ${endpoint.kind} returned a non-object JSON response`, { statusCode: 502 });
         }
@@ -270,8 +270,8 @@ export async function callOpenAiCompatible(
             body: safeBody,
           });
         }
-        if (json.choices !== undefined && json.choices !== null && !Array.isArray(json.choices)) {
-          throw new ProviderHttpError(`Provider ${endpoint.kind} returned malformed choices`, { statusCode: 502 });
+        if (!Array.isArray(json.choices)) {
+          throw new ProviderHttpError(`Provider ${endpoint.kind} returned missing or malformed choices`, { statusCode: 502 });
         }
         const firstChoice = Array.isArray(json.choices) ? asRecord(json.choices[0]) : null;
         const msgRec = asRecord(firstChoice?.['message']);

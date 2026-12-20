@@ -302,12 +302,19 @@ export async function reapOrphanedDarwinSleepWatchers(
     const stamped = extractDarwinSleepWatchOwner(row.args);
     if (!stamped) continue;
     const { ownerPid } = stamped;
-    if (ownerPid === selfPid) continue;
-    const liveOwnerStartTime = isAlive(ownerPid) ? getStartTime(ownerPid) : null;
+    const ownerStartTime = stamped.ownerStartTime ?? row.ownerStartTime;
+    const ownerAlive = ownerPid === selfPid || isAlive(ownerPid);
+    const liveOwnerStartTime = ownerAlive ? getStartTime(ownerPid) : null;
+    if (ownerPid === selfPid) {
+      const hasStartEvidence =
+        liveOwnerStartTime !== null
+        && (ownerStartTime !== undefined || row.startTime !== undefined);
+      if (!hasStartEvidence) continue;
+    }
     if (!isOwnerDeadOrRecycled({
       ownerPid,
-      isAlive,
-      ownerStartTime: stamped.ownerStartTime ?? row.ownerStartTime,
+      isAlive: (pid) => pid === selfPid || isAlive(pid),
+      ownerStartTime,
       childStartTime: row.startTime,
       liveOwnerStartTime,
       startTimeSkewTolerance: DARWIN_START_TIME_SKEW_TOLERANCE_SEC,

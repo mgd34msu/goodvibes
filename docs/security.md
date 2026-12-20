@@ -1,27 +1,67 @@
 # GoodVibes v4 Security Model
 
-GoodVibes v4 enforces defense in depth across its spine, drivers, tools, daemon, and all 35 opt-in modules, backed by **12 automated CI validation gates** (`bun run validate`).
+GoodVibes v4.0.0 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 35 opt-in modules, continuously verified by **12 automated CI validation gates** (`bun run validate`).
 
 ---
 
 ## Core Security Controls
 
-- **Model-Agnostic Decisions System (`packages/judgment` + `packages/policy`)**: Supports hosted Jev or any self-hosted System One-compatible decision model with ordered failover across **22 security gate batteries** (`gateRegistry`, part of **89** registered System One batteries across the platform). Confident negative readings deny; unsure or unavailable readings fail safe to `ask`. Without a configured decision model in `medium` / `high` (`jev-decides`), writes, shell exec, network, and admin actions fail safe to `ask`.
-- **Owner & Built-In `never-run` Hard Safety Rail**: Built-in catastrophic patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw block-device `dd` / redirection, `chmod -R 777 /`) and owner-registered `permissions.neverRun` patterns are enforced **even in `yolo` mode**, with wrapper unwrapping across `sudo`, `env`, `sh -c`, `bash -c`, `zsh -c`, `eval`, `xargs`, `nohup`, `nice`, `time`, `command`, and `exec`.
-- **Persistent Taint & Exposure Boundaries**: Reading untrusted external content (web fetch, browser, email, external channels, MCP tool outputs) records a durable SQLite `session_exposure` entry that survives daemon restarts and propagates via `exposure.inherit` to spawned child subagents and forks. Exposure stays sticky until explicitly cleared by the owner (`exposure.clear`) or a fresh session is started.
-- **Tiered Durable Permission Rules**: Remembered `workspace` and `always` rules support `toolName`, `commandPrefix`, and `pathPrefix` scoping, stored in SQLite (`permission_rules`).
-- **3-Tier Redaction (`packages/redaction`)**:
-  - `local`: masks verified credentials, inline secrets, and Luhn+IIN payment cards ONLY — strictly idempotent and never hiding `/home/<user>` or collapsing normal terminal/tool output to `[REDACTED]`.
+### Bounded Shell AST Walker, `PolicyGate` & `ProductReachProbe` (`@goodvibes/policy`, `@goodvibes/judgment`)
+
+- **Bounded Shell AST Walker (`packages/policy/src/shell-ast/`)**: Every shell command is parsed through a bounded AST tokenizer and walker (`walkShellCommand`) before evaluation. It unwraps nested wrappers and execution chains (`sudo`, `env`, `sh -c`, `bash -c`, `zsh -c`, `eval`, `xargs`, `find -exec`, `parallel`, `nohup`, `nice`, `time`, `command`, `exec`, `systemd-run`, `strace`), tracks variable assignments, `$(...)` / backtick substitutions, unquoted heredocs, redirections, `cd`/`pushd` transitions, and bounded local script reads, failing conservatively on opaque control flow.
+- **`ProductReachProbe` (`packages/policy/src/product-reach.ts`)**: Inspects parsed programs, path candidates, container bind mounts, `tar`/`rsync`/`socat`/remote-shell arguments, inline interpreters, and environment mutations to prevent untrusted commands from reaching or modifying GoodVibes state directories (`~/.goodvibes/`), vault files, daemon credentials, or policy configuration.
+- **Owner & Built-In `never-run` Hard Safety Rail**: Built-in catastrophic patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw block-device `dd` / redirection, `chmod -R 777 /`) and owner-registered `permissions.neverRun` patterns are unconditionally denied **across every autonomy level — including `yolo`**.
+- **Model-Agnostic Decisions System**: Supports hosted Jev or any self-hosted System One-compatible decision model with ordered failover across **22 security gate batteries** (`gateRegistry`, part of **90** registered System One batteries across the platform). Confident negative readings deny; unsure or unavailable readings fail safe to `ask`. Without a configured decision model in `medium` / `high` (`jev-decides`), writes, shell execution, network egress, and admin actions fail safe to `ask`.
+- **Managed Policy & Tiered Durable Permission Rules**: Immutable operator/enterprise policy ceilings (`managed-policy.ts`) layer above session settings; remembered `workspace` and `always` rules support `toolName`, `commandPrefix`, and `pathPrefix` scoping in SQLite (`permission_rules`).
+- **Persistent Taint & Exposure Boundaries**: Reading untrusted external content (web fetch, browser pages, email, external channels, MCP tool outputs) records a durable SQLite `session_exposure` entry (`ExposureTracker` and `UntrustedContentLedger`) that survives daemon restarts and propagates via `exposure.inherit` to forked sessions and spawned child subagents until explicitly cleared by the owner (`exposure.clear`) or a fresh session is started.
+
+### OS Process Containment (`@goodvibes/sandbox`)
+
+- **Linux `bubblewrap` (`bwrap`) & Landlock Fallback**:
+  - Primary Linux isolation runs under `bwrap` with isolated mount/PID/IPC/UTS namespaces, `--new-session` (TIOCSTI defense), `--die-with-parent`, read-only system trees (`/usr`, `/bin`, `/lib`, `/opt`, `/nix/store`, `/etc`), tmpfs overlays hiding `~/.goodvibes` and sensitive `$HOME` paths, private per-command temp directories, and optional `--unshare-net`.
+  - On Linux kernels with Landlock LSM enabled where `bwrap` is unavailable, `@goodvibes/sandbox` detects and falls back to kernel **Landlock** (`landlock_create_ruleset`, `landlock_add_rule`, `PR_SET_NO_NEW_PRIVS`, `landlock_restrict_self`).
+- **macOS Seatbelt (`sandbox-exec`)**: `(deny default)` allowlist profiles restricting writes to the workspace `cwd` + private temp directory + `/dev/null`, with explicit `file-read*` denials over sensitive `$HOME` credential/keychain/browser/`.goodvibes` paths plus `/etc/shadow` and `/etc/master.passwd`, and optional `(deny network*)`.
+- **Sanitized Child Environments**: Strips ambient secret environment variables and dynamic-linker / runtime injection variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV`, `NODE_OPTIONS`).
+- **Canonical Containment Enforcement**: Core shell tools, external CLI harnesses, and out-of-process stdio MCP servers route through `wrapContainedCommand` / `runContained`, enforced via AST checks in `scripts/architecture-check.ts`.
+
+### `StreamingSecretScrubber` & 3-Tier Redaction (`@goodvibes/redaction`)
+
+- **`StreamingSecretScrubber`**: Uses an O(|text|) Aho-Corasick automaton over registered exact secrets with bounded lookahead holdback (`4096` chars) and ANSI escape awareness so secrets split across chunk boundaries or interleaved with terminal escape codes are scrubbed cleanly across tool outputs, SSE/WebSocket streams, and PTY sessions.
+- **3-Tier Deterministic Redaction**:
+  - `local`: Masks verified credentials, inline secrets, and Luhn+IIN payment cards ONLY — strictly idempotent and never hiding `/home/<user>` or collapsing normal terminal/tool output to `[REDACTED]`.
   - `export`: `local` + owner-profile and home-path/username anonymization (used for session export and `support-bundle`).
-  - `telemetry`: metadata and counters only (withholds free-text content).
-- **OS Sandboxing (`packages/sandbox`)**:
-  - Linux `bwrap`: isolated mount/PID/IPC/UTS namespaces, `--new-session` (TIOCSTI defense), `--die-with-parent`, read-only `/usr`, `/bin`, `/lib`, `/opt`, `/nix/store`, `/etc`, tmpfs state cover over `~/.goodvibes`, optional `--unshare-net`.
-  - macOS Seatbelt (`sandbox-exec`): write allowlist restricted to `cwd` + `/tmp` + `/dev/null`, explicit `file-read*` denials over sensitive `$HOME` credential/keychain/browser/`.goodvibes` paths plus `/etc/shadow` & `/etc/master.passwd`, optional `(deny network*)`.
-  - Sanitized child environments strip ambient secret keys and dynamic-linker injection variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV`, `NODE_OPTIONS`).
-  - Core shell tools, external CLI harnesses, and out-of-process stdio MCP plugins route through `wrapContainedCommand` / `runContained`, enforced by `scripts/architecture-check.ts`.
-- **Encrypted Secrets & Scope Registry (`packages/secrets`)**: AES-256-GCM at-rest secret storage (`0600` keyfile, atomic temp-file + rename persistence at `~/.goodvibes/v4/secrets.enc`) enforcing `CredentialScopeRegistry` (116 declared keys across `daemon-needed` vs `surface-local`, verified by `scripts/credential-scope-check.ts`).
-- **SSRF & DNS Rebinding Protection (`packages/sandbox/src/ssrf.ts`)**: Single canonical containment module across all packages and opt-in modules (enforced by `scripts/architecture-check.ts`) — blocks loopback, RFC1918, CGNAT, multicast, Teredo/ISATAP/ULA/link-local IPv6, and cloud metadata IPs (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`) across literal hosts, DNS resolution, and every redirect hop, plus strictly bounded response stream readers.
-- **MCP Tool Pinning & OAuth Safety (`packages/tools-core`)**: Pins discovered MCP tool schemas by SHA-256 digest (`McpToolPinStore`) to detect silent schema tampering, enforces SSRF checks on HTTP/SSE MCP transports and OAuth discovery/DCR endpoints, and validates redirect URIs strictly.
-- **Daemon Auth, Pairing & E2EE Remote Relay (`apps/daemon`, `modules/mod-remote-access`)**: Constant-time bearer verification, `0600` `daemon.json`, scoped single-use rate-limited pairing codes, strict `Origin` checks on WS upgrades and cookie logouts, step-up authentication on admin RPCs, monotonic permission ceilings for peer links, and end-to-end encrypted relay frames.
-- **Read-Only One-Way v3 Migration (`packages/import-v3`)**: Never mutates v3 files by default; imports into isolated `~/.goodvibes/v4/goodvibes.db` and never auto-decrypts v3 encrypted secrets. Organizing loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/` happens only when explicitly requested via `--archive-v3`.
+  - `telemetry`: Metadata and counters only (withholds free-text content).
+- **Tokenized Payments (`mod-payments`)**: Stores tokenized payment references only — never raw PAN or CVV values.
+
+### Write-Only Encrypted Vault & OS Keychain Custody (`@goodvibes/secrets`)
+
+- **AAD-Bound AES-256-GCM v2 Vault (`~/.goodvibes/v4/secrets.enc`)**: Every stored entry is encrypted with per-entry AAD (`['goodvibes.secrets.v1', secretKey]`) inside an outer AAD-bound envelope (`goodvibes.secrets.v2`) to prevent cross-key ciphertext substitution, persisted with atomic temp-file + rename writes and cross-process SQLite write locking (`secrets.lock.sqlite`).
+- **OS Keychain Master-Key Custody**: Automatically stores the 32-byte master key in the platform OS keychain — **macOS Keychain**, **Linux Secret Service**, or **Windows DPAPI** — writing only a non-secret SHA-256 fingerprint (`secrets.key.meta`) on disk and securely wiping and unlinking plaintext `secrets.key` on migration (with `0600` file fallback on headless/isolated hosts).
+- **Write-Only RPC Surface & Scope Registry**: Daemon RPC exposes `secrets.set`, `secrets.list` (metadata only), and `secrets.delete` — secret values are never returned in plaintext over RPC. Every key is classified in `CredentialScopeRegistry` (**127** declared keys across `daemon-needed` vs `surface-local`, enforced by `scripts/credential-scope-check.ts`). External secret references (such as `op://` via `secrets-1password`) resolve lazily without copying plaintext into disk config.
+
+### Git Execution Hardening (`@goodvibes/vcs-git`)
+
+- Invokes Git through a strict hardened flag profile disabling hooks (`core.hooksPath=/dev/null`), `core.fsmonitor`, `core.sshCommand`, remote/external protocols (`protocol.*.allow=never`), submodule recursion, external diff/merge/editor/gpg/credential helpers, and automatic GC.
+- Validates repository layouts, gitfiles, symlinks (bounded hop cap), config includes (bounded depth and file count), and index size limits before executing workspace Git operations (`GitHardeningError`).
+
+### Per-Principal Daemon Isolation & Remote Access (`apps/daemon`, `@goodvibes/relay-protocol`, `mod-remote-access`, `mod-cloudflare`)
+
+- **Per-Principal WS/SSE/RPC Isolation (`apps/daemon/src/auth-principals.ts`)**: Enforces strict separation across `owner`, paired device, restricted device, peer-link, and session-scoped principals across HTTP endpoints, WebSocket subscriptions, SSE streams, and RPC dispatch. Snapshots and event envelopes are sanitized per principal so restricted or session-scoped clients cannot observe unrelated domains or sessions.
+- **Local Loopback Auth & Auto-Connect**: Daemon stores a `0600` bearer token in `~/.goodvibes/v4/daemon.json` and verifies tokens in constant time. Local browser auto-connect at `http://127.0.0.1:4878/` requires a same-origin `POST /api/local-session` presenting a daemon-minted bootstrap header (`x-goodvibes-local-bootstrap`), verified `Sec-Fetch-Site: same-origin` / `Host` / `Origin` match, and Linux `/proc/net/tcp*` peer-UID verification (failing closed to explicit bearer sign-in when peer-UID verification is unavailable).
+- **Noise-NK E2EE Relay & WebAuthn Passkey Step-Up**: Remote relay traffic uses a Noise-NK-shaped handshake (`P-256` and `X25519`) with `aes-256-gcm` / `chacha20-poly1305` AEAD, transcript- and counter-bound AAD, and deterministic SAS verification codes. Privileged remote RPCs enforce WebAuthn passkey step-up (`ES256`, `EdDSA`, `RS256`) with bounded CBOR parsing and monotonic `signCount` clone detection.
+- **Cloudflare Zero Trust & Peer Links**: Verifies Cloudflare Access JWTs (`RS256`/`ES256`) against cached JWKS endpoints, blocks cross-origin/HTTP-downgrade redirects when forwarding Access service-token headers, and enforces monotonic permission ceilings (`session.tightenCeiling`) on peer links.
+
+### SSRF & DNS Rebinding Protection (`packages/sandbox/src/ssrf.ts`)
+
+- Single canonical containment module across all packages and opt-in modules (enforced by `scripts/architecture-check.ts`).
+- Blocks loopback, RFC1918, CGNAT, multicast, Teredo/ISATAP/ULA/link-local IPv6, and cloud metadata IPs (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`) across literal hosts, DNS resolution, and every redirect hop, using DNS-pinned HTTP requests and strictly bounded response readers.
+
+### Sandboxed Plugins & Hardened MCP (`packages/tools-core`)
+
+- **QuickJS-WASM Plugin Sandbox**: Runs `untrusted` and `limited` plugins with zero host globals, transitive relative-only import validation confined to the plugin directory, 64 MiB heap / 256 KiB stack / 10 s timeout caps, Ed25519 manifest + code-digest signature verification, SHA-256 pinned USTAR bundle unpacking, and content-bound trust tiers (`plugin-trust.json`).
+- **MCP Pinning, OAuth 2.1 & Elicitation**: Pins discovered MCP tool schemas by SHA-256 digest (`McpToolPinStore`) to block rug-pull schema tampering, enforces SSRF checks across HTTP/SSE MCP transports and OAuth 2.1 discovery/DCR endpoints, and validates `elicitation/create` payloads against strict schema and policy rules.
+
+### Read-Only v3 Migration & Antigravity Safety Policy
+
+- **Read-Only One-Way v3 Migration (`packages/import-v3`)**: Never mutates v3 files by default; imports into isolated `~/.goodvibes/v4/goodvibes.db` and never auto-decrypts v3 encrypted secrets. Organizing loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/` happens only on explicit `--archive-v3` opt-in.
 - **Antigravity (`agy`) Safety Rule**: `packages/driver-antigravity` is built behind `AgentDriver` and unit-tested strictly against local stubs (`spawnImpl`). No live or E2E testing is performed against Antigravity until Google clarifies its Terms of Service and Acceptable Use Policy — enforced by AST check in `scripts/architecture-check.ts`.

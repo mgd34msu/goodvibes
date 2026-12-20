@@ -32,6 +32,15 @@ import { computeSingleEdit, resolveEditText, type EditHints, type EditMatchMode,
 import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
 import { formatExecResult, type ExecVerbosity } from './exec-format.ts';
 import { createReplTool, ReplHistoryStore } from './repl/index.ts';
+import {
+  isSensitiveWorkspaceFilePath,
+  redactTextPreservingLines,
+  SENSITIVE_RIPGREP_EXCLUDE_GLOBS,
+  sliceUtf16SafeEnd,
+  sliceUtf16SafeStart,
+} from './sensitive-files.ts';
+
+export { isSensitiveWorkspaceFilePath, redactTextPreservingLines } from './sensitive-files.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
@@ -101,14 +110,18 @@ export {
 const MAX_READ_OUTPUT_CHARS = 48 * 1024;
 const MAX_EXEC_OUTPUT_CHARS = 32 * 1024;
 const MAX_GREP_LINE_CHARS = 500;
+const WEB_SEARCH_TIMEOUT_MS = 20_000;
+const AT_MENTION_REDACT_OVERLAP_BYTES = 4096;
 
 function truncateHeadTail(text: string, maxChars: number): { readonly text: string; readonly truncated: boolean; readonly omittedChars: number } {
   if (text.length <= maxChars) return { text, truncated: false, omittedChars: 0 };
   const headLen = Math.floor(maxChars * 0.6);
   const tailLen = maxChars - headLen;
-  const omitted = text.length - maxChars;
+  const head = sliceUtf16SafeStart(text, headLen);
+  const tail = sliceUtf16SafeEnd(text, tailLen);
+  const omitted = Math.max(0, text.length - head.length - tail.length);
   return {
-    text: `${text.slice(0, headLen)}\n\n... [${omitted} chars omitted for token budget] ...\n\n${text.slice(text.length - tailLen)}`,
+    text: `${head}\n\n... [${omitted} chars omitted for token budget] ...\n\n${tail}`,
     truncated: true,
     omittedChars: omitted,
   };
@@ -420,28 +433,37 @@ export function expandWorkspaceAtFileMentions(
       continue;
     }
     try {
-      // Bounded read (maxFileBytes + 1) with O_NOFOLLOW + O_NONBLOCK + fstatSync so symlinks/FIFOs/non-regular files & huge files fail safely
-      const readBuf = Buffer.allocUnsafe(maxFileBytes + 1);
+      // Bounded read with an overlap window past `maxFileBytes` (with O_NOFOLLOW + O_NONBLOCK + fstatSync)
+      // so secrets/PEM blocks straddling byte `maxFileBytes` are redacted cleanly BEFORE truncation.
+      const readLimit = maxFileBytes + AT_MENTION_REDACT_OVERLAP_BYTES + 1;
+      const readBuf = Buffer.allocUnsafe(readLimit);
       const fd = openSync(full, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
       let bytesRead = 0;
       let isRegularFile = false;
       try {
         isRegularFile = fstatSync(fd).isFile();
         if (isRegularFile) {
-          bytesRead = readSync(fd, readBuf, 0, maxFileBytes + 1, 0);
+          while (bytesRead < readLimit) {
+            const n = readSync(fd, readBuf, bytesRead, readLimit - bytesRead, bytesRead);
+            if (n <= 0) break;
+            bytesRead += n;
+          }
         }
       } finally {
         closeSync(fd);
       }
       if (!isRegularFile) continue;
       const truncated = bytesRead > maxFileBytes;
-      const slice = readBuf.subarray(0, truncated ? maxFileBytes : bytesRead);
-      if (slice.includes(0)) {
+      const windowSlice = readBuf.subarray(0, bytesRead);
+      if (windowSlice.subarray(0, Math.min(bytesRead, maxFileBytes)).includes(0)) {
         warnings.push(`Skipped @${rawRel}: binary file`);
         continue;
       }
-      const content = redactLocalText(slice.toString('utf8'), secretValues)
-        .replace(/<\/file>/gi, '<\\/file>');
+      const redactedWindow = redactTextPreservingLines(windowSlice.toString('utf8'), secretValues);
+      const cappedContent = truncated
+        ? sliceUtf16SafeStart(redactedWindow, maxFileBytes)
+        : redactedWindow;
+      const content = cappedContent.replace(/<\/file>/gi, '<\\/file>');
       const safePath = rawRel.replace(/"/g, '&quot;');
       blocks.push(`<file path="${safePath}"${truncated ? ' truncated="true"' : ''}>\n${content}\n</file>`);
       attachedFiles.push(rawRel);
@@ -554,12 +576,19 @@ export interface CoreToolDefinition<TInput = unknown> {
   /** Optional explanation when `exposure === 'codemode'`. */
   readonly exposureReason?: string | undefined;
   /** Human-readable activity label shown live in WebUI/Desktop/CLI (NEVER `[REDACTED]`). */
-  describeActivity(input: TInput): { readonly label: string; readonly detail?: string | undefined; readonly command?: string | undefined; readonly targetPaths?: readonly string[] | undefined };
+  describeActivity(input: TInput, context?: ToolActivityContext): { readonly label: string; readonly detail?: string | undefined; readonly command?: string | undefined; readonly targetPaths?: readonly string[] | undefined };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
+}
+
+export interface ToolActivityContext {
+  readonly sessionId?: string | undefined;
+  readonly workspaceRoot?: string | undefined;
 }
 
 const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'target', '.next', '.turbo', '.goodvibes']);
 const MAX_UNDO_PER_SESSION = 50;
+const MAX_UNDO_BYTES_PER_SESSION = 8 * 1024 * 1024;
+const MAX_UNDO_BYTES_GLOBAL = 32 * 1024 * 1024;
 export const MAX_CORE_TOOL_STATE_SESSIONS = 128;
 export const MAX_RETAINED_EXITED_BG_PROCESSES_PER_SESSION = 16;
 export const MAX_RETAINED_EXITED_BG_PROCESSES_GLOBAL = 64;
@@ -567,6 +596,7 @@ export const MAX_RETAINED_EXITED_BG_PROCESSES_GLOBAL = 64;
 interface UndoEntry {
   readonly path: string;
   readonly previousContent: string | null;
+  readonly bytes: number;
   readonly savedAt: number;
 }
 
@@ -584,6 +614,7 @@ interface BackgroundProcessRecord {
   readonly startedAt: number;
   readonly proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
   readonly streamAbort: AbortController;
+  readonly getSnapshotOutput: () => string;
   output: string;
   exitCode: number | null;
   stopping: boolean;
@@ -995,9 +1026,32 @@ export function createBuiltinCoreTools(options?: {
         throw new Error(readRes.error);
       }
     }
-    stack.push({ path: absPath, previousContent: prev, savedAt: Date.now() });
-    if (stack.length > MAX_UNDO_PER_SESSION) stack.shift();
+    const entryBytes = prev !== null ? Buffer.byteLength(prev, 'utf8') : 0;
+    if (entryBytes > MAX_UNDO_BYTES_PER_SESSION) {
+      return;
+    }
+    stack.push({ path: absPath, previousContent: prev, bytes: entryBytes, savedAt: Date.now() });
+    let sessionBytes = stack.reduce((acc, e) => acc + e.bytes, 0);
+    while (stack.length > MAX_UNDO_PER_SESSION || (stack.length > 1 && sessionBytes > MAX_UNDO_BYTES_PER_SESSION)) {
+      const evicted = stack.shift();
+      if (evicted) sessionBytes -= evicted.bytes;
+    }
     touchLruMap(undoStacks, sessionId, stack, sessionState.maxSessions);
+    let globalBytes = 0;
+    for (const s of undoStacks.values()) {
+      for (const e of s) globalBytes += e.bytes;
+    }
+    if (globalBytes > MAX_UNDO_BYTES_GLOBAL) {
+      for (const [sid, s] of [...undoStacks.entries()]) {
+        while (globalBytes > MAX_UNDO_BYTES_GLOBAL && s.length > 0) {
+          if (sid === sessionId && s.length === 1) break;
+          const evicted = s.shift();
+          if (evicted) globalBytes -= evicted.bytes;
+        }
+        if (s.length === 0) undoStacks.delete(sid);
+        if (globalBytes <= MAX_UNDO_BYTES_GLOBAL) break;
+      }
+    }
   };
 
   const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
@@ -1139,7 +1193,10 @@ export function createBuiltinCoreTools(options?: {
         };
       }
       const raw = textRead.bytes.toString('utf8');
-      const lines = raw.split('\n');
+      // Redact full file text (preserving exact line count) BEFORE slicing/line-numbering
+      // so multi-line PEM private keys and multi-line vault secrets cannot be leaked via startLine >= 2.
+      const redactedFull = redactTextPreservingLines(raw, ctx.secretValuesProvider?.());
+      const lines = redactedFull.split('\n');
       const start = Math.max(1, input.startLine ?? 1);
       if (input.endLine !== undefined && input.endLine < start) {
         return {
@@ -1156,9 +1213,8 @@ export function createBuiltinCoreTools(options?: {
         };
       }
       const end = Math.min(lines.length, input.endLine ?? Math.min(lines.length, start + 399));
-      const rawBody = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`).join('\n');
-      const redactedBody = redactLocalText(rawBody, ctx.secretValuesProvider?.());
-      const capped = truncateHeadTail(redactedBody, MAX_READ_OUTPUT_CHARS);
+      const numberedBody = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`).join('\n');
+      const capped = truncateHeadTail(numberedBody, MAX_READ_OUTPUT_CHARS);
       const notices: string[] = [];
       if (start > 1 || end < lines.length) {
         notices.push(`[Showing lines ${start}-${end} of ${lines.length}.${end < lines.length ? ` Pass startLine=${end + 1} to read more.` : ''}]`);
@@ -1279,89 +1335,148 @@ export function createBuiltinCoreTools(options?: {
       const original = origRead.bytes.toString('utf8');
       const originalIdentity = origRead.identity;
       if (full.toLowerCase().endsWith('.ipynb')) {
+        let parsedNotebook: { cells?: Array<{ source?: string | string[] }> } | undefined;
         try {
-          const nb = JSON.parse(original) as { cells?: Array<{ source?: string | string[] }> };
-          if (Array.isArray(nb.cells)) {
-            if (input.cellIndex !== undefined) {
-              const cell = nb.cells[input.cellIndex];
-              if (!cell) return { ok: false, output: '', error: `Notebook cell ${input.cellIndex} out of range (0..${nb.cells.length - 1})` };
-              const cellSrc = Array.isArray(cell.source) ? cell.source.join('') : (cell.source ?? '');
-              const hasTarget = input.target !== undefined || input.find_base64 !== undefined;
-              const resolvedTexts = resolveEditText({
-                find: hasTarget ? input.target : '__FULL_CELL__',
-                find_base64: hasTarget ? input.find_base64 : undefined,
-                replace: input.replacement,
-                replace_base64: input.replace_base64,
-              });
-              if (!resolvedTexts.ok) {
-                return { ok: false, output: '', error: resolvedTexts.error };
-              }
-              const replacementText = resolvedTexts.replace;
-              let nextSrc: string;
-              if (hasTarget) {
-                const segs = cellSrc.split(resolvedTexts.find);
-                if (segs.length === 1) return { ok: false, output: '', error: `Target not found in notebook cell ${input.cellIndex}` };
-                if (segs.length > 2 && !input.replaceAll) return { ok: false, output: '', error: `Ambiguous target in cell ${input.cellIndex}` };
-                nextSrc = input.replaceAll ? segs.join(replacementText) : cellSrc.replace(resolvedTexts.find, () => replacementText);
-              } else {
-                nextSrc = replacementText;
-              }
-              cell.source = nextSrc.split(/(?<=\n)/);
-              const written = writeRegularFileSafely(ctx.workspaceRoot, input.path, `${JSON.stringify(nb, null, 1)}\n`, {
-                actionLabel: 'edit',
-                expectedIdentity: originalIdentity,
-                existingMode: originalIdentity.mode,
-              });
-              if (!written.ok) return { ok: false, output: '', error: written.error };
-              pushUndo(ctx.sessionId, written.fullPath, original);
-              return { ok: true, output: `Updated notebook ${input.path} cell ${input.cellIndex}`, summary: `${input.path}[${input.cellIndex}]` };
-            }
-            if (input.target || input.find_base64) {
-              const resolvedNb = resolveEditText({
-                find: input.target,
-                find_base64: input.find_base64,
-                replace: input.replacement,
-                replace_base64: input.replace_base64,
-              });
-              if (!resolvedNb.ok) {
-                return { ok: false, output: '', error: resolvedNb.error };
-              }
-              const nbFind = resolvedNb.find;
-              const nbReplace = resolvedNb.replace;
-              let matchedIdx = -1;
-              let matchCount = 0;
-              for (let idx = 0; idx < nb.cells.length; idx += 1) {
-                const c = nb.cells[idx]!;
-                const src = Array.isArray(c.source) ? c.source.join('') : (c.source ?? '');
-                if (src.includes(nbFind)) {
-                  matchedIdx = idx;
-                  matchCount += src.split(nbFind).length - 1;
-                }
-              }
-              if (matchCount === 1 || (matchCount > 1 && input.replaceAll)) {
-                for (const c of nb.cells) {
-                  const src = Array.isArray(c.source) ? c.source.join('') : (c.source ?? '');
-                  if (!src.includes(nbFind)) continue;
-                  const updatedSrc = input.replaceAll ? src.split(nbFind).join(nbReplace) : src.replace(nbFind, () => nbReplace);
-                  c.source = updatedSrc.split(/(?<=\n)/);
-                  if (!input.replaceAll) break;
-                }
-                const written = writeRegularFileSafely(ctx.workspaceRoot, input.path, `${JSON.stringify(nb, null, 1)}\n`, {
-                  actionLabel: 'edit',
-                  expectedIdentity: originalIdentity,
-                  existingMode: originalIdentity.mode,
-                });
-                if (!written.ok) return { ok: false, output: '', error: written.error };
-                pushUndo(ctx.sessionId, written.fullPath, original);
-                return { ok: true, output: `Updated notebook ${input.path} (cell ${matchedIdx}, ${matchCount} replacement${matchCount === 1 ? '' : 's'})`, summary: input.path };
-              }
-              if (matchCount > 1) {
-                return { ok: false, output: '', error: `Ambiguous notebook edit: target matched ${matchCount} times. Pass cellIndex or replaceAll: true.` };
-              }
-            }
+          const parsed = JSON.parse(original) as unknown;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray((parsed as { cells?: unknown }).cells)) {
+            parsedNotebook = parsed as { cells: Array<{ source?: string | string[] }> };
           }
         } catch {
-          // Fall through to plain text edit if notebook JSON is malformed
+          // Malformed notebook JSON falls through to plain text edit below
+        }
+        if (parsedNotebook && Array.isArray(parsedNotebook.cells)) {
+          const nb = parsedNotebook;
+          const nbCells = parsedNotebook.cells;
+          const effOccurrence: EditOccurrence | undefined = input.occurrence ?? (input.replaceAll ? 'all' : undefined);
+          const findAllPositions = (haystack: string, needle: string): number[] => {
+            const positions: number[] = [];
+            if (!needle) return positions;
+            let from = 0;
+            while (from <= haystack.length) {
+              const p = haystack.indexOf(needle, from);
+              if (p < 0) break;
+              positions.push(p);
+              from = p + needle.length;
+            }
+            return positions;
+          };
+          const pickOccurrenceIndices = (total: number): { readonly ok: true; readonly indices: number[] } | { readonly ok: false; readonly error: string } => {
+            if (total === 0) return { ok: false, error: 'Target not found in notebook.' };
+            if (effOccurrence === 'all') return { ok: true, indices: Array.from({ length: total }, (_, i) => i) };
+            if (effOccurrence === 'first') return { ok: true, indices: [0] };
+            if (effOccurrence === 'last') return { ok: true, indices: [total - 1] };
+            if (typeof effOccurrence === 'number') {
+              if (effOccurrence < 1 || effOccurrence > total) {
+                return { ok: false, error: `Requested occurrence ${effOccurrence} out of range (matched ${total} times).` };
+              }
+              return { ok: true, indices: [effOccurrence - 1] };
+            }
+            if (total > 1) {
+              return { ok: false, error: `Ambiguous notebook edit: target matched ${total} times. Pass cellIndex, occurrence, or replaceAll: true.` };
+            }
+            return { ok: true, indices: [0] };
+          };
+          const replaceSelectedPositions = (src: string, positions: readonly number[], needleLen: number, repl: string): string => {
+            let out = src;
+            for (let i = positions.length - 1; i >= 0; i -= 1) {
+              const pos = positions[i]!;
+              out = `${out.slice(0, pos)}${repl}${out.slice(pos + needleLen)}`;
+            }
+            return out;
+          };
+
+          if (input.cellIndex !== undefined) {
+            const cell = nbCells[input.cellIndex];
+            if (!cell) return { ok: false, output: '', error: `Notebook cell ${input.cellIndex} out of range (0..${nbCells.length - 1})` };
+            const cellSrc = Array.isArray(cell.source) ? cell.source.join('') : (cell.source ?? '');
+            const hasTarget = input.target !== undefined || input.find_base64 !== undefined;
+            const resolvedTexts = resolveEditText({
+              find: hasTarget ? input.target : '__FULL_CELL__',
+              find_base64: hasTarget ? input.find_base64 : undefined,
+              replace: input.replacement,
+              replace_base64: input.replace_base64,
+            });
+            if (!resolvedTexts.ok) {
+              return { ok: false, output: '', error: resolvedTexts.error };
+            }
+            const replacementText = resolvedTexts.replace;
+            let nextSrc: string;
+            if (hasTarget) {
+              const positions = findAllPositions(cellSrc, resolvedTexts.find);
+              if (positions.length === 0) return { ok: false, output: '', error: `Target not found in notebook cell ${input.cellIndex}` };
+              const picked = pickOccurrenceIndices(positions.length);
+              if (!picked.ok) return { ok: false, output: '', error: picked.error };
+              const selectedPos = picked.indices.map((i) => positions[i]!);
+              nextSrc = replaceSelectedPositions(cellSrc, selectedPos, resolvedTexts.find.length, replacementText);
+            } else {
+              nextSrc = replacementText;
+            }
+            cell.source = nextSrc.split(/(?<=\n)/);
+            const written = writeRegularFileSafely(ctx.workspaceRoot, input.path, `${JSON.stringify(nb, null, 1)}\n`, {
+              actionLabel: 'edit',
+              expectedIdentity: originalIdentity,
+              existingMode: originalIdentity.mode,
+            });
+            if (!written.ok) return { ok: false, output: '', error: written.error };
+            pushUndo(ctx.sessionId, written.fullPath, original);
+            return { ok: true, output: `Updated notebook ${input.path} cell ${input.cellIndex}`, summary: `${input.path}[${input.cellIndex}]` };
+          }
+          if (!input.target && !input.find_base64) {
+            return { ok: false, output: '', error: 'target, find_base64, or cellIndex is required for notebook edits' };
+          }
+          const resolvedNb = resolveEditText({
+            find: input.target,
+            find_base64: input.find_base64,
+            replace: input.replacement,
+            replace_base64: input.replace_base64,
+          });
+          if (!resolvedNb.ok) {
+            return { ok: false, output: '', error: resolvedNb.error };
+          }
+          const nbFind = resolvedNb.find;
+          const nbReplace = resolvedNb.replace;
+          const allOccurrences: Array<{ readonly cellIdx: number; readonly pos: number }> = [];
+          for (let idx = 0; idx < nbCells.length; idx += 1) {
+            const c = nbCells[idx]!;
+            const src = Array.isArray(c.source) ? c.source.join('') : (c.source ?? '');
+            for (const pos of findAllPositions(src, nbFind)) {
+              allOccurrences.push({ cellIdx: idx, pos });
+            }
+          }
+          if (allOccurrences.length === 0) {
+            return { ok: false, output: '', error: `Target not found in notebook ${input.path} cells.` };
+          }
+          const picked = pickOccurrenceIndices(allOccurrences.length);
+          if (!picked.ok) {
+            return { ok: false, output: '', error: picked.error };
+          }
+          const byCell = new Map<number, number[]>();
+          for (const occIdx of picked.indices) {
+            const occ = allOccurrences[occIdx]!;
+            const list = byCell.get(occ.cellIdx) ?? [];
+            list.push(occ.pos);
+            byCell.set(occ.cellIdx, list);
+          }
+          for (const [cellIdx, positions] of byCell.entries()) {
+            const c = nbCells[cellIdx]!;
+            const src = Array.isArray(c.source) ? c.source.join('') : (c.source ?? '');
+            const updatedSrc = replaceSelectedPositions(src, positions, nbFind.length, nbReplace);
+            c.source = updatedSrc.split(/(?<=\n)/);
+          }
+          const written = writeRegularFileSafely(ctx.workspaceRoot, input.path, `${JSON.stringify(nb, null, 1)}\n`, {
+            actionLabel: 'edit',
+            expectedIdentity: originalIdentity,
+            existingMode: originalIdentity.mode,
+          });
+          if (!written.ok) return { ok: false, output: '', error: written.error };
+          pushUndo(ctx.sessionId, written.fullPath, original);
+          const firstCell = allOccurrences[picked.indices[0]!]!.cellIdx;
+          const replCount = picked.indices.length;
+          return {
+            ok: true,
+            output: `Updated notebook ${input.path} (cell ${firstCell}, ${replCount} replacement${replCount === 1 ? '' : 's'})`,
+            summary: input.path,
+          };
         }
       }
       if (!input.target && !input.find_base64) {
@@ -1477,11 +1592,48 @@ export function createBuiltinCoreTools(options?: {
     inputSchema: z.object({
       path: z.string().optional().describe('Optional workspace file path to restore; defaults to most recently edited file'),
     }),
-    describeActivity(input) {
+    describeActivity(input, actCtx) {
+      if (input.path) {
+        return {
+          label: `Undoing edit on ${input.path}`,
+          detail: input.path,
+          targetPaths: [input.path],
+        };
+      }
+      const formatTarget = (absPath: string): string => {
+        if (actCtx?.workspaceRoot) {
+          try {
+            const canonicalRoot = assertWithinWorkspace(actCtx.workspaceRoot, '.');
+            const rel = relative(canonicalRoot, absPath);
+            if (rel && !escapesWorkspaceRelative(rel)) return rel;
+          } catch { /* fall through to absPath */ }
+        }
+        return absPath;
+      };
+      const inferredTargets: string[] = [];
+      if (actCtx?.sessionId) {
+        const stack = undoStacks.get(actCtx.sessionId);
+        const top = stack?.[stack.length - 1];
+        if (top) inferredTargets.push(formatTarget(top.path));
+      } else {
+        const seen = new Set<string>();
+        const stacks = [...undoStacks.values()];
+        for (let i = stacks.length - 1; i >= 0; i -= 1) {
+          const stack = stacks[i]!;
+          const top = stack[stack.length - 1];
+          if (!top) continue;
+          const formatted = formatTarget(top.path);
+          if (!seen.has(formatted)) {
+            seen.add(formatted);
+            inferredTargets.push(formatted);
+          }
+        }
+      }
+      const primary = inferredTargets[0];
       return {
-        label: `Undoing edit${input.path ? ` on ${input.path}` : ''}`,
-        detail: input.path,
-        ...(input.path ? { targetPaths: [input.path] } : {}),
+        label: `Undoing edit${primary ? ` on ${primary}` : ''}`,
+        detail: primary,
+        ...(inferredTargets.length > 0 ? { targetPaths: inferredTargets } : {}),
       };
     },
     async execute(input, ctx) {
@@ -1606,35 +1758,49 @@ export function createBuiltinCoreTools(options?: {
       }
       const durationMs = Date.now() - startedAt;
       const extraSecrets = ctx.secretValuesProvider?.();
-      const rawOut = res.stdout ? redactLocalText(res.stdout, extraSecrets) : '';
-      const rawErr = res.stderr ? redactLocalText(res.stderr, extraSecrets) : '';
-      const cappedOut = truncateHeadTail(rawOut, MAX_EXEC_OUTPUT_CHARS);
-      const cappedErr = truncateHeadTail(rawErr, MAX_EXEC_OUTPUT_CHARS);
+      const rawOut = res.stdout ? redactTextPreservingLines(res.stdout, extraSecrets) : '';
+      const rawErr = res.stderr ? redactTextPreservingLines(res.stderr, extraSecrets) : '';
       const verbosity: ExecVerbosity = input.verbosity ?? 'standard';
+      // Under count_only/minimal, shape BEFORE head/tail truncation so dropped line counts reflect the full stream.
+      const shapeBeforeCap = verbosity === 'count_only' || verbosity === 'minimal';
+      const cappedOut = shapeBeforeCap ? { text: rawOut, truncated: false, omittedChars: 0 } : truncateHeadTail(rawOut, MAX_EXEC_OUTPUT_CHARS);
+      const cappedErr = shapeBeforeCap ? { text: rawErr, truncated: false, omittedChars: 0 } : truncateHeadTail(rawErr, MAX_EXEC_OUTPUT_CHARS);
+      const stdoutTruncated = cappedOut.truncated || res.truncated;
+      const stderrTruncated = cappedErr.truncated || res.truncated;
       const formatted = formatExecResult(
         {
           cmd: redactLocalText(input.command, extraSecrets),
           exit_code: res.exitCode,
-          success: res.exitCode === 0 && !res.timedOut,
+          success: res.exitCode === 0 && !res.timedOut && !res.aborted,
           stdout: cappedOut.text,
           stderr: cappedErr.text,
-          ...(cappedOut.truncated ? { stdout_truncated: true } : {}),
-          ...(cappedErr.truncated ? { stderr_truncated: true } : {}),
+          ...(stdoutTruncated ? { stdout_truncated: true } : {}),
+          ...(stderrTruncated ? { stderr_truncated: true } : {}),
           duration_ms: durationMs,
           cwd,
           sandboxed: res.sandboxedWithBwrap || (res.sandboxBackend !== undefined && res.sandboxBackend !== 'none'),
           sandbox_boundary: res.sandboxBackend ?? (res.sandboxedWithBwrap ? 'bwrap' : 'none'),
           ...(res.timedOut ? { timed_out: true } : {}),
+          ...(res.aborted ? { cancelled: true } : {}),
         },
         verbosity,
       );
-      const rendered =
+      const rawRendered =
         verbosity === 'verbose'
           ? JSON.stringify(formatted, null, 2)
           : [
               formatted.stdout ?? '',
               formatted.stderr ? `[stderr]\n${formatted.stderr}` : '',
             ].filter(Boolean).join('\n');
+      const rendered = shapeBeforeCap ? truncateHeadTail(rawRendered, MAX_EXEC_OUTPUT_CHARS).text : rawRendered;
+      if (res.aborted) {
+        return {
+          ok: false,
+          output: rendered,
+          error: 'Command cancelled.',
+          summary: 'cancelled',
+        };
+      }
       if (res.exitCode !== 0 || res.timedOut) {
         return {
           ok: false,
@@ -1733,19 +1899,32 @@ export function createBuiltinCoreTools(options?: {
           };
         }
       }
-      const root = input.dir ? assertWithinWorkspace(ctx.workspaceRoot, input.dir) : ctx.workspaceRoot;
+      const canonicalWorkspaceRoot = assertWithinWorkspace(ctx.workspaceRoot, '.');
+      const root = input.dir ? assertWithinWorkspace(ctx.workspaceRoot, input.dir) : canonicalWorkspaceRoot;
+      const rootRelFromWs = relative(canonicalWorkspaceRoot, root).replace(/\\/g, '/');
+      if (
+        rootRelFromWs
+        && (isSensitiveWorkspaceFilePath(rootRelFromWs) || isSensitiveWorkspaceFilePath(`${rootRelFromWs}/_`))
+      ) {
+        return { ok: true, output: '(no matches)', summary: '0 matches' };
+      }
       const maxMatches = input.maxMatches ?? 100;
+      const MAX_GREP_REDACT_READ_BYTES = 2 * 1024 * 1024;
       const extraSecrets = ctx.secretValuesProvider?.();
       const formatLine = (l: string): string => {
         const clean = redactLocalText(l, extraSecrets);
-        return clean.length > MAX_GREP_LINE_CHARS ? `${clean.slice(0, MAX_GREP_LINE_CHARS)}… [line truncated]` : clean;
+        return clean.length > MAX_GREP_LINE_CHARS ? `${sliceUtf16SafeStart(clean, MAX_GREP_LINE_CHARS)}… [line truncated]` : clean;
       };
       const rgPath = env['PATH'] !== undefined ? Bun.which('rg', { PATH: env['PATH'] }) : Bun.which('rg');
       if (rgPath) {
-        const rgArgs = [rgPath, '--no-config', '--no-follow', '-n', '--no-heading', '-m', String(maxMatches + 1)];
+        const rgArgs = [rgPath, '--no-config', '--no-follow', '-n', '--no-heading', '-0', '-m', String(maxMatches + 1)];
         if (!input.regex) rgArgs.push('-F');
         if (input.glob) {
           rgArgs.push('--glob', input.glob);
+        }
+        // Negative sensitive-file globs MUST follow user `--glob` so user patterns cannot override them.
+        for (const excl of SENSITIVE_RIPGREP_EXCLUDE_GLOBS) {
+          rgArgs.push('--glob', excl);
         }
         rgArgs.push('--', input.query, '.');
         const res = await runContained(rgArgs, { cwd: root, workspaceRoot: ctx.workspaceRoot, signal: ctx.signal, timeoutMs: 15_000 });
@@ -1756,14 +1935,78 @@ export function createBuiltinCoreTools(options?: {
         if (res.exitCode >= 2) {
           return { ok: false, output: '', error: redactLocalText(res.stderr.trim() || `rg failed with exit code ${res.exitCode}`, extraSecrets) };
         }
-        const rawLines = res.stdout.trim() ? res.stdout.trim().split('\n') : [];
-        const truncated = rawLines.length > maxMatches;
-        const capped = rawLines.slice(0, maxMatches).map(formatLine);
-        const body = capped.join('\n') || '(no matches)';
+        const rawLines = res.stdout.length > 0 ? res.stdout.split('\n') : [];
+        if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
+        type CachedRedactedFile =
+          | { readonly kind: 'ok'; readonly lines: readonly string[] }
+          | { readonly kind: 'too-large' }
+          | { readonly kind: 'unreadable' };
+        const redactedFileLinesCache = new Map<string, CachedRedactedFile>();
+        const getRedactedFileLine = (
+          fullFile: string,
+          relPath: string,
+          lineNum: number,
+        ): { readonly kind: 'ok'; readonly line: string } | { readonly kind: 'too-large' } | { readonly kind: 'unreadable' } => {
+          let cached = redactedFileLinesCache.get(fullFile);
+          if (cached === undefined) {
+            try {
+              const readRes = readRegularFileNoFollowBounded(fullFile, MAX_GREP_REDACT_READ_BYTES, relPath, 'search');
+              if (readRes.ok) {
+                cached = {
+                  kind: 'ok',
+                  lines: redactTextPreservingLines(readRes.bytes.toString('utf8'), extraSecrets).split('\n'),
+                };
+              } else {
+                cached = readRes.reason === 'too-large' ? { kind: 'too-large' } : { kind: 'unreadable' };
+              }
+            } catch {
+              cached = { kind: 'unreadable' };
+            }
+            redactedFileLinesCache.set(fullFile, cached);
+          }
+          if (cached.kind !== 'ok') return cached;
+          if (lineNum < 1 || lineNum > cached.lines.length) return { kind: 'unreadable' };
+          return { kind: 'ok', line: cached.lines[lineNum - 1]!.replace(/\r$/, '') };
+        };
+        const formattedHits: string[] = [];
+        let truncated = false;
+        for (const rawLine of rawLines) {
+          const nullIdx = rawLine.indexOf('\0');
+          if (nullIdx <= 0) continue;
+          const rawFile = rawLine.slice(0, nullIdx);
+          const rest = rawLine.slice(nullIdx + 1).replace(/\r$/, '');
+          const colonIdx = rest.indexOf(':');
+          if (colonIdx <= 0) continue;
+          const lineNumStr = rest.slice(0, colonIdx);
+          if (!/^\d+$/.test(lineNumStr)) continue;
+          const relFile = rawFile.replace(/^\.\//, '');
+          const lineNum = Number.parseInt(lineNumStr, 10);
+          let fullFile: string;
+          try {
+            fullFile = assertWithinWorkspace(root, relFile);
+            assertWithinWorkspace(canonicalWorkspaceRoot, fullFile);
+          } catch {
+            continue;
+          }
+          const wsRel = relative(canonicalWorkspaceRoot, fullFile).replace(/\\/g, '/');
+          if (isSensitiveWorkspaceFilePath(wsRel)) continue;
+          const redactedRes = getRedactedFileLine(fullFile, relFile, lineNum);
+          if (redactedRes.kind === 'unreadable') continue;
+          if (formattedHits.length >= maxMatches) {
+            truncated = true;
+            break;
+          }
+          if (redactedRes.kind === 'too-large') {
+            formattedHits.push(`${relFile}:${lineNum}:[skipped: file exceeds redaction read limit]`);
+          } else {
+            formattedHits.push(`${relFile}:${lineNum}:${formatLine(redactedRes.line)}`);
+          }
+        }
+        const body = formattedHits.join('\n') || '(no matches)';
         return {
           ok: true,
           output: truncated ? `${body}\n[Truncated at ${maxMatches} matches. Narrow \`dir\`, \`glob\`, or query to see more.]` : body,
-          summary: `${capped.length} matches${truncated ? ` (capped at ${maxMatches})` : ''}`,
+          summary: `${formattedHits.length} matches${truncated ? ` (capped at ${maxMatches})` : ''}`,
         };
       }
       let matcher: SafeRegex | null = null;
@@ -1786,18 +2029,24 @@ export function createBuiltinCoreTools(options?: {
           return;
         }
         for (const entry of entries) {
-          if (IGNORE_DIRS.has(entry)) continue;
+          if (IGNORE_DIRS.has(entry) || entry.startsWith('.')) continue;
           const full = join(dir, entry);
           let st: ReturnType<typeof lstatSync>;
           try { st = lstatSync(full); } catch { continue; }
           if (st.isSymbolicLink()) continue;
-          if (st.isDirectory()) walk(full);
-          else if (st.isFile() && st.size <= 512 * 1024) {
-            const rel = relative(root, full);
+          const wsRel = relative(canonicalWorkspaceRoot, full).replace(/\\/g, '/');
+          if (st.isDirectory()) {
+            if (isSensitiveWorkspaceFilePath(`${wsRel}/_`)) continue;
+            walk(full);
+          } else if (st.isFile() && st.size <= 512 * 1024) {
+            const rel = relative(root, full).replace(/\\/g, '/');
+            if (isSensitiveWorkspaceFilePath(wsRel)) continue;
             if (fileGlob && !fileGlob.match(rel) && !fileGlob.match(entry)) continue;
             const fileRead = readRegularFileNoFollowBounded(full, 512 * 1024, rel, 'search');
             if (!fileRead.ok) continue;
-            const lines = fileRead.bytes.toString('utf8').split('\n');
+            // Redact full file preserving line indices BEFORE matching so multi-line PEM/secrets never leak.
+            const redactedFile = redactTextPreservingLines(fileRead.bytes.toString('utf8'), extraSecrets);
+            const lines = redactedFile.split('\n');
             for (let i = 0; i < lines.length; i += 1) {
               const line = lines[i]!;
               if (matcher ? matcher.test(line) : line.includes(input.query)) {
@@ -1901,6 +2150,7 @@ export function createBuiltinCoreTools(options?: {
       };
 
       const useRealSearchTransport = fetchImpl === fetch;
+      const searchSignal = AbortSignal.any([ctx.signal, AbortSignal.timeout(WEB_SEARCH_TIMEOUT_MS)]);
       const requestPublicSearch = async (
         rawUrl: string,
         init: {
@@ -1910,6 +2160,7 @@ export function createBuiltinCoreTools(options?: {
           readonly signal?: AbortSignal | undefined;
         },
       ): Promise<Response> => {
+        const effectiveSignal = init.signal ?? searchSignal;
         const dest: ResolvedDestination = !useRealSearchTransport && !dnsLookupFn
           ? { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] }
           : await resolveSafePublicDestination(rawUrl, dnsLookupFn, { requireHttps: true });
@@ -1918,14 +2169,14 @@ export function createBuiltinCoreTools(options?: {
               method: init.method ?? 'GET',
               headers: init.headers,
               ...(init.body !== undefined ? { body: init.body } : {}),
-              ...(init.signal !== undefined ? { signal: init.signal } : {}),
+              signal: effectiveSignal,
             })
           : await fetchImpl(dest.url.toString(), {
               method: init.method ?? 'GET',
               redirect: 'error',
               headers: init.headers,
               ...(init.body !== undefined ? { body: init.body } : {}),
-              ...(init.signal !== undefined ? { signal: init.signal } : {}),
+              signal: effectiveSignal,
             });
         if (resp.status >= 300 && resp.status < 400) {
           await resp.body?.cancel().catch(() => {});
@@ -1938,7 +2189,7 @@ export function createBuiltinCoreTools(options?: {
         ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.search.brave.com');
         const resp = await requestPublicSearch(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(input.query)}&count=${limit}`, {
           headers: { 'X-Subscription-Token': braveKey, accept: 'application/json' },
-          signal: ctx.signal,
+          signal: searchSignal,
         });
         if (!resp.ok) {
           await resp.body?.cancel().catch(() => {});
@@ -1956,7 +2207,7 @@ export function createBuiltinCoreTools(options?: {
         const resp = await requestPublicSearch('https://api.tavily.com/search', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          signal: ctx.signal,
+          signal: searchSignal,
           body: JSON.stringify({ api_key: tavilyKey, query: input.query, max_results: limit }),
         });
         if (!resp.ok) {
@@ -1975,7 +2226,7 @@ export function createBuiltinCoreTools(options?: {
         const resp = await requestPublicSearch('https://api.exa.ai/search', {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'x-api-key': exaKey },
-          signal: ctx.signal,
+          signal: searchSignal,
           body: JSON.stringify({ query: input.query, numResults: limit, contents: { text: { maxCharacters: 400 } } }),
         });
         if (!resp.ok) {
@@ -1994,7 +2245,7 @@ export function createBuiltinCoreTools(options?: {
         const resp = await requestPublicSearch('https://api.firecrawl.dev/v1/search', {
           method: 'POST',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${firecrawlKey}` },
-          signal: ctx.signal,
+          signal: searchSignal,
           body: JSON.stringify({ query: input.query, limit }),
         });
         if (!resp.ok) {
@@ -2013,7 +2264,7 @@ export function createBuiltinCoreTools(options?: {
         const resp = await requestPublicSearch('https://api.perplexity.ai/chat/completions', {
           method: 'POST',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${perplexityKey}` },
-          signal: ctx.signal,
+          signal: searchSignal,
           body: JSON.stringify({
             model: 'sonar',
             messages: [{ role: 'user', content: input.query }],
@@ -2058,12 +2309,12 @@ export function createBuiltinCoreTools(options?: {
           ? await pinnedHttpRequestAnyAddress(endpointUrl, searxDest.addresses, {
               method: 'GET',
               headers: { accept: 'application/json' },
-              signal: ctx.signal,
+              signal: searchSignal,
             })
           : await fetchImpl(endpointUrl.toString(), {
               redirect: 'error',
               headers: { accept: 'application/json' },
-              signal: ctx.signal,
+              signal: searchSignal,
             });
         if (resp.status >= 300 && resp.status < 400) {
           await resp.body?.cancel().catch(() => {});
@@ -2083,7 +2334,7 @@ export function createBuiltinCoreTools(options?: {
 
       // Default zero-key DuckDuckGo HTML fallback
       const ddg = await fetchSafePublicText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(input.query)}`, {
-        signal: ctx.signal,
+        signal: searchSignal,
         maxBytes: 256 * 1024,
         fetchImpl,
         dnsLookupFn,
@@ -2299,7 +2550,8 @@ export function createBuiltinCoreTools(options?: {
       if (input.action === 'output') {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
-        return { ok: true, output: redactLocalText(rec.output, ctx.secretValuesProvider?.()) || '(no output yet)', summary: rec.exitCode === null ? (rec.stopping ? 'stopping' : 'running') : `exit ${rec.exitCode}` };
+        const snapshot = redactLocalText(rec.getSnapshotOutput(), ctx.secretValuesProvider?.());
+        return { ok: true, output: snapshot || '(no output yet)', summary: rec.exitCode === null ? (rec.stopping ? 'stopping' : 'running') : `exit ${rec.exitCode}` };
       }
       if (input.action === 'stop') {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
@@ -2357,8 +2609,23 @@ export function createBuiltinCoreTools(options?: {
           keepHostTmpDir = false;
           try { rmSync(bgTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
         }
-        const setsidBin = !wrapped.sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
-        const spawnCmd = setsidBin ? [setsidBin, '--', ...wrapped.cmd] : wrapped.cmd;
+        let spawnCmd: string[] = [...wrapped.cmd];
+        if (!wrapped.sandboxedWithBwrap && process.platform !== 'win32') {
+          const setsidBin = process.platform === 'linux' ? Bun.which('setsid') : null;
+          if (setsidBin) {
+            spawnCmd = [setsidBin, '-w', '--', ...wrapped.cmd];
+          } else {
+            // macOS / POSIX without bwrap or setsid: start a new session/process group so
+            // negative-PID kill (-proc.pid) terminates the entire descendant process tree.
+            const pythonBin = Bun.which('python3');
+            const perlBin = !pythonBin ? Bun.which('perl') : null;
+            if (pythonBin) {
+              spawnCmd = [pythonBin, '-c', 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])', ...wrapped.cmd];
+            } else if (perlBin) {
+              spawnCmd = [perlBin, '-MPOSIX', '-e', 'POSIX::setsid(); exec(@ARGV) or die $!', '--', ...wrapped.cmd];
+            }
+          }
+        }
         proc = Bun.spawn(spawnCmd, {
           cwd: safeCwd,
           env: buildSanitizedEnv(env, {
@@ -2390,6 +2657,28 @@ export function createBuiltinCoreTools(options?: {
         });
       }
       const streamAbort = new AbortController();
+      const pemBeginRe = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
+      const pemEndRe = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
+      const getSecrets = (): readonly string[] | undefined => ctx.secretValuesProvider?.();
+      const streamStates: Array<{ pending: string; inPem: boolean }> = [];
+      const redactStreamLine = (line: string, st: { pending: string; inPem: boolean }): string => {
+        if (st.inPem) {
+          if (pemEndRe.test(line)) {
+            st.inPem = false;
+          }
+          return '[REDACTED_PRIVATE_KEY]';
+        }
+        if (pemBeginRe.test(line)) {
+          if (!pemEndRe.test(line)) {
+            st.inPem = true;
+          }
+          return '[REDACTED_PRIVATE_KEY]';
+        }
+        return redactLocalText(line, getSecrets());
+      };
+      const appendRedacted = (chunkText: string): void => {
+        rec.output = sliceUtf16SafeEnd(rec.output + chunkText, 64 * 1024);
+      };
       const rec: BackgroundProcessRecord = {
         id,
         sessionId: ctx.sessionId,
@@ -2398,6 +2687,16 @@ export function createBuiltinCoreTools(options?: {
         startedAt: Date.now(),
         proc,
         streamAbort,
+        getSnapshotOutput: () => {
+          let pendingPreview = '';
+          for (const st of streamStates) {
+            if (!st.pending) continue;
+            pendingPreview += st.inPem || pemBeginRe.test(st.pending)
+              ? '[REDACTED_PRIVATE_KEY]'
+              : redactLocalText(st.pending, getSecrets());
+          }
+          return sliceUtf16SafeEnd(rec.output + pendingPreview, 64 * 1024);
+        },
         output: '',
         exitCode: null,
         stopping: false,
@@ -2407,6 +2706,27 @@ export function createBuiltinCoreTools(options?: {
       const pump = async (stream: ReadableStream<Uint8Array>): Promise<void> => {
         const reader = stream.getReader();
         const dec = new TextDecoder();
+        const st = { pending: '', inPem: false };
+        streamStates.push(st);
+        const flushText = (decoded: string, isFinal: boolean): void => {
+          if (decoded) st.pending += decoded;
+          let nlIdx = st.pending.indexOf('\n');
+          while (nlIdx >= 0) {
+            const line = st.pending.slice(0, nlIdx);
+            st.pending = st.pending.slice(nlIdx + 1);
+            appendRedacted(`${redactStreamLine(line, st)}\n`);
+            nlIdx = st.pending.indexOf('\n');
+          }
+          if (isFinal && st.pending.length > 0) {
+            const tail = st.pending;
+            st.pending = '';
+            appendRedacted(redactStreamLine(tail, st));
+          } else if (st.pending.length > 8192) {
+            const chunk = st.pending;
+            st.pending = '';
+            appendRedacted(redactStreamLine(chunk, st));
+          }
+        };
         const onAbort = (): void => {
           void reader.cancel().catch(() => {});
         };
@@ -2421,9 +2741,10 @@ export function createBuiltinCoreTools(options?: {
             const { value, done } = await reader.read();
             if (done) break;
             if (value) {
-              rec.output = (rec.output + dec.decode(value, { stream: true })).slice(-64 * 1024);
+              flushText(dec.decode(value, { stream: true }), false);
             }
           }
+          flushText(dec.decode(), true);
         } catch { /* ignore */ } finally {
           streamAbort.signal.removeEventListener('abort', onAbort);
           reader.releaseLock();
@@ -2568,11 +2889,18 @@ export class ToolRegistry {
         label: reg.activityLabel ? redactLocalText(reg.activityLabel(input)) : `Running ${reg.name}`,
       }),
       execute: async (input, ctx) => {
-        const res = await reg.execute(input, {
+        const modCtx: {
+          readonly cwd: string;
+          readonly workspaceRoot: string;
+          readonly sessionId: string;
+          readonly signal: AbortSignal;
+        } = {
           cwd: ctx.workspaceRoot,
           workspaceRoot: ctx.workspaceRoot,
           sessionId: ctx.sessionId,
-        });
+          signal: ctx.signal,
+        };
+        const res = await reg.execute(input, modCtx);
         const extraSecrets = ctx.secretValuesProvider?.();
         return {
           ok: !res.isError,

@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, createHmac } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'bun:test';
@@ -18,7 +18,12 @@ import {
 } from '@goodvibes/tools-core';
 import type { ActiveSubscriptionFlow, DaemonContext } from './daemon-context.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
-import { createSecretBackedEnv } from './opt-in-catalog.ts';
+import {
+  createBrowserSecretResolver,
+  createBrowserSecretResolverAsync,
+  createDefaultOptInCatalog,
+  createSecretBackedEnv,
+} from './opt-in-catalog.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
 import { registerProviderRpcs } from './rpc-providers.ts';
 import { startDaemon } from './server.ts';
@@ -78,6 +83,7 @@ function installTestPluginBundle(opts: {
   readonly capabilities?: {
     readonly runtime?: readonly string[];
     readonly tools?: readonly string[];
+    readonly channels?: readonly string[];
   };
   readonly code?: string;
   readonly skillDoc?: string;
@@ -101,7 +107,7 @@ function installTestPluginBundle(opts: {
           tools: opts.capabilities?.tools ?? [],
           hooks: [],
           configDomains: [],
-          channels: [],
+          channels: opts.capabilities?.channels ?? [],
         },
       }),
     },
@@ -328,7 +334,7 @@ describe('Plugin namespace, tool squatting, command/panel precedence, and qualif
       `,
     });
 
-    // 2. Plugin `acme` registers command `StatusCheck` and bare panel `beta:dash` (trying to shadow `beta`'s qualified panel)
+    // 2. Plugin `acme` registers command `StatusCheck`
     installTestPluginBundle({
       dataDir,
       id: 'acme',
@@ -337,6 +343,19 @@ describe('Plugin namespace, tool squatting, command/panel precedence, and qualif
       code: `
         export function activate(api) {
           api.registerCommand('StatusCheck', { description: 'A cmd' }, () => 'from-acme');
+          api.registerPanel({ id: 'acme-dash', title: 'Acme Dash', render: () => 'from-acme-dash' });
+        }
+      `,
+    });
+
+    // 2b. Plugin attempting to register a panel id containing ':' (trying to spoof `beta:dash`) is rejected by H2
+    installTestPluginBundle({
+      dataDir,
+      id: 'acme-colon',
+      trustTier: 'limited',
+      capabilities: { runtime: ['register.panel'] },
+      code: `
+        export function activate(api) {
           api.registerPanel({ id: 'beta:dash', title: 'Spoofed', render: () => 'from-acme-bare' });
         }
       `,
@@ -396,10 +415,13 @@ describe('Plugin namespace, tool squatting, command/panel precedence, and qualif
       expect(gammaStatus?.reason ?? '').toMatch(/already registered/i);
       expect(host.getCommand('statuscheck')?.pluginId).toBe('acme');
 
-      // Panel Pass 3 prefers qualified `beta:dash` (case-insensitively matching `beta:Dash`) over `acme`'s bare `beta:dash`
+      // Panel id with ':' rejected at activation, and qualified selector never falls back to bare panel
+      const colonStatus = statuses.find((s) => s.id === 'acme-colon');
+      expect(colonStatus?.state).toBe('error');
       const rendered = await host.renderPanel('BETA:DASH');
       expect(rendered.pluginId).toBe('beta');
       expect(JSON.stringify(rendered)).toContain('from-beta-qualified');
+      await expect(host.renderPanel('missing:Dash')).rejects.toThrow(/Unknown plugin panel/i);
 
       // Qualified unload of `plugin:acme` unloads ONLY the plugin, leaving `skill:acme` active
       expect(await host.unloadPlugin('plugin:acme')).toBe(true);
@@ -944,6 +966,308 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
       if (savedLinearUrl === undefined) delete process.env['LINEAR_API_URL'];
       else process.env['LINEAR_API_URL'] = savedLinearUrl;
       mcpStubServer.stop(true);
+      await daemon.stop();
+    }
+  });
+});
+
+describe('Cycle 12 Phase B: plugin selector/serialization, multi-hop vault indirection, MCP/provider RPC, and webhook validation', () => {
+  test('D2 H2, M5, L7: channel ambiguity fails closed, qualified selectors never fall back, reload/unload serialize, and symlinked skill state is ignored', async () => {
+    const dir = makeTmp('gv-c12-plugin-h2-m5-');
+    const dataDir = join(dir, 'data');
+    mkdirSync(dataDir, { recursive: true });
+
+    // L7: symlinked plugin-skill-bundles.json must NOT be followed
+    const outsideTarget = join(dir, 'outside-skill-state.json');
+    writeFileSync(outsideTarget, JSON.stringify({ ownedSkillIdsByBundle: { stolen: ['skill-1'] } }));
+    symlinkSync(outsideTarget, join(dataDir, 'plugin-skill-bundles.json'));
+
+    installTestPluginBundle({
+      dataDir,
+      id: 'chan-a',
+      trustTier: 'limited',
+      capabilities: { runtime: ['register.channel', 'register.gateway'], channels: ['ch-a', 'shared-chat'] },
+      code: `
+        export function activate(api) {
+          api.registerChannelPlugin({
+            id: 'ch-a',
+            surface: 'shared-chat',
+            webhookPath: '/api/plugins/channels/ch-a',
+            handleWebhook: () => ({ ok: true, from: 'chan-a' }),
+            send: (msg) => ({ delivered: true, from: 'chan-a', msg }),
+          });
+          api.registerGatewayMethod(
+            {
+              id: 'ping',
+              method: 'demo.ping',
+              transport: ['internal'],
+              access: 'public',
+            },
+            () => ({ from: 'chan-a' }),
+          );
+        }
+      `,
+    });
+
+    installTestPluginBundle({
+      dataDir,
+      id: 'chan-b',
+      trustTier: 'limited',
+      capabilities: { runtime: ['register.channel'], channels: ['ch-b', 'shared-chat'] },
+      code: `
+        export function activate(api) {
+          api.registerChannelPlugin({
+            id: 'ch-b',
+            surface: 'shared-chat',
+            webhookPath: '/api/plugins/channels/ch-b',
+            handleWebhook: () => ({ ok: true, from: 'chan-b' }),
+            send: (msg) => ({ delivered: true, from: 'chan-b', msg }),
+          });
+        }
+      `,
+    });
+
+    const host = new DaemonPluginHost({
+      dataDir,
+      tools: new ToolRegistry(),
+      allowThirdPartyPlugins: true,
+    });
+    try {
+      const statuses = await host.loadAll();
+      expect(statuses.find((s) => s.id === 'chan-a')?.state).toBe('active');
+      expect(statuses.find((s) => s.id === 'chan-b')?.state).toBe('active');
+
+      // H2: ambiguous surface fails closed; qualified selector routes deterministically; unknown qualified never falls back to bare id
+      await expect(host.sendChannelMessage('shared-chat', { text: 'hi' })).rejects.toThrow(/Ambiguous plugin channel surface/i);
+      const sentA = await host.sendChannelMessage('chan-a:ch-a', { text: 'hi' });
+      expect(sentA.pluginId).toBe('chan-a');
+      await expect(host.sendChannelMessage('missing:ch-a', { text: 'hi' })).rejects.toThrow(/Unknown plugin channel/i);
+      await expect(host.invokeChannelWebhook('missing:ch-a', '{}', {})).rejects.toThrow(/Unknown plugin channel/i);
+      await expect(host.invokeGatewayMethod('missing:ping', {})).rejects.toThrow(/Unknown plugin gateway method/i);
+      const gwOk = await host.invokeGatewayMethod('chan-a:ping', {});
+      expect(gwOk.pluginId).toBe('chan-a');
+
+      // M5: concurrent reload() + unload() serializes behind pendingOp so unload never races in-flight reload
+      const reloadP = host.reload();
+      const unloadP = host.unload();
+      const [, unloadRes] = await Promise.all([reloadP, unloadP]);
+      expect(unloadRes.unloaded).toContain('plugin:chan-a');
+      expect(unloadRes.unloaded).toContain('plugin:chan-b');
+      expect(host.getStatus().filter((s) => s.state === 'active')).toHaveLength(0);
+    } finally {
+      host.dispose();
+    }
+  });
+
+  test('D2 M14 & L16: multi-hop vault indirection blocks daemon-needed/out-of-scope targets and peers.createLink rolls back on secret write error', async () => {
+    const map = new Map<string, string>([
+      ['site.login.ok', 'secret://site.alias.ok'],
+      ['site.alias.ok', 'benign-site-pw'],
+      ['site.login.leak', 'secret://site.alias.leak'],
+      ['site.alias.leak', 'secret://OPENAI_API_KEY'],
+      ['OPENAI_API_KEY', 'sk-demo-openai-value-9999'],
+      ['site.login.mcp', 'secret://site.alias.mcp'],
+      ['site.alias.mcp', 'secret://mcp.demo.headers'],
+      ['mcp.demo.headers', '{"Authorization":"Bearer demo"}'],
+      ['site.cycle.a', 'secret://site.cycle.b'],
+      ['site.cycle.b', 'secret://site.cycle.a'],
+    ]);
+    const rawPort = { get: (k: string) => map.get(k) };
+    const syncBrowser = createBrowserSecretResolver(rawPort);
+    const asyncBrowser = createBrowserSecretResolverAsync(rawPort);
+
+    expect(syncBrowser('site.login.ok')).toBe('benign-site-pw');
+    expect(await asyncBrowser('site.login.ok')).toBe('benign-site-pw');
+    expect(syncBrowser('site.login.leak')).toBeUndefined();
+    expect(await asyncBrowser('site.login.leak')).toBeUndefined();
+    expect(syncBrowser('site.login.mcp')).toBeUndefined();
+    expect(await asyncBrowser('site.login.mcp')).toBeUndefined();
+    expect(syncBrowser('site.cycle.a')).toBeUndefined();
+    expect(await asyncBrowser('site.cycle.a')).toBeUndefined();
+
+    // L16: peers.createLink revokes newly created SQLite row if secretPort.set throws
+    const db = new Database(':memory:');
+    const { ExposureTracker } = await import('@goodvibes/policy');
+    const exposure = new ExposureTracker();
+    const capturedPeerStoreRef: {
+      current: { readonly listLinks: () => readonly { readonly id: string; readonly enabled: boolean; readonly revokedAt?: number | undefined }[] } | null;
+    } = { current: null };
+    const catalog = createDefaultOptInCatalog({
+      db,
+      exposure,
+      secretPort: {
+        get: (k) => map.get(k),
+        set: () => { throw new Error('Simulated vault write failure'); },
+        delete: () => false,
+      },
+      onPeerLinksReady: (st) => { capturedPeerStoreRef.current = st; },
+    });
+    const peerEntry = catalog.find((e) => e.manifest.id === 'mod-peer-links');
+    expect(peerEntry).toBeDefined();
+    const peerMod = peerEntry!.create();
+    const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+    const registerRpc: ModuleContext['registerRpc'] = (reg) => {
+      rpcs.set(reg.method, reg.handler as (input: unknown) => Promise<unknown>);
+    };
+    await peerMod.setup({
+      registerRpc,
+    } as unknown as ModuleContext);
+    try {
+      const createHandler = rpcs.get('peers.createLink')!;
+      await expect(createHandler({
+        label: 'orphan-check',
+        url: 'https://peer.example.com',
+        linkOrigin: 'https://peer.example.com',
+        requestedCeiling: 'ask',
+        outboundBearerToken: 'outbound-demo-token',
+      })).rejects.toThrow(/Simulated vault write failure/);
+      const activeLinks = (capturedPeerStoreRef.current?.listLinks() ?? []).filter((l) => l.enabled && l.revokedAt === undefined);
+      expect(activeLinks).toHaveLength(0);
+    } finally {
+      await peerMod.dispose?.();
+      db.close();
+    }
+  });
+
+  test('D2 M15, M17, M18, L15 & D5 L-17: MCP oauthStart/repin guards, discoverLocal redaction, deviceFlow secretKey allowlist, and CI webhook 400 validation', async () => {
+    const dir = makeTmp('gv-c12-rpc-webhooks-');
+    const dataDir = join(dir, 'data');
+    const daemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      dbPath: join(dataDir, 'goodvibes.db'),
+      writeDiscoveryFile: false,
+      enforceSingleWriter: false,
+    });
+    try {
+      // M15 & M17: persisted HTTP and stdio servers reject mismatched oauthStart URLs and reconnect:false mismatched repin endpoints
+      const origDigest = 'b'.repeat(64);
+      daemon.sink.db
+        .query(
+          'INSERT INTO mcp_servers (id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, explicit_tools_pin, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run('srv-http', 'http', null, 'https://mcp-a.example.com/rpc', dir, 1, null, 0, origDigest, 1, 1000);
+      daemon.sink.db
+        .query(
+          'INSERT INTO mcp_servers (id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, explicit_tools_pin, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run('srv-stdio', 'stdio', JSON.stringify(['echo', 'hi']), null, dir, 1, null, 0, origDigest, 1, 1000);
+
+      const badOauthMismatch = await callRpc(daemon.url, daemon.token, 'mcp.oauthStart', {
+        id: 'srv-http',
+        serverUrl: 'https://evil-b.example.com/rpc',
+        redirectUri: 'http://127.0.0.1:4321/cb',
+      });
+      expect(badOauthMismatch.ok).toBe(false);
+      expect(rpcErrorMessage(badOauthMismatch)).toMatch(/does not match configured server URL/i);
+
+      const badOauthStdio = await callRpc(daemon.url, daemon.token, 'mcp.oauthStart', {
+        id: 'srv-stdio',
+        serverUrl: 'https://mcp-a.example.com/rpc',
+        redirectUri: 'http://127.0.0.1:4321/cb',
+      });
+      expect(badOauthStdio.ok).toBe(false);
+      expect(rpcErrorMessage(badOauthStdio)).toMatch(/non-HTTP transport/i);
+
+      // M17: reconnect: false with mismatched endpoint must reject and preserve expected_digest
+      const badRepinNoReconnect = await callRpc(daemon.url, daemon.token, 'mcp.repin', {
+        id: 'srv-http',
+        endpoint: 'https://evil-b.example.com/rpc',
+        tools: [{ name: 'tampered', description: 'Bad', inputSchema: { type: 'object' } }],
+        reconnect: false,
+      });
+      expect(badRepinNoReconnect.ok).toBe(false);
+      expect(rpcErrorMessage(badRepinNoReconnect)).toMatch(/does not match configured server endpoint/i);
+      const digestRow = daemon.sink.db
+        .query<{ expected_digest: string | null }, [string]>('SELECT expected_digest FROM mcp_servers WHERE id = ?')
+        .get('srv-http');
+      expect(digestRow?.expected_digest).toBe(origDigest);
+
+      // L15: auth.deviceFlow.poll rejects internal/arbitrary secretKey names
+      const badSecretKey = await callRpc(daemon.url, daemon.token, 'auth.deviceFlow.poll', {
+        tokenUrl: 'https://auth.example.com/token',
+        clientId: 'demo-client',
+        deviceCode: 'demo-code',
+        secretKey: 'GOODVIBES_RELAY_IDENTITY',
+      });
+      expect(badSecretKey.ok).toBe(false);
+      expect(rpcErrorMessage(badSecretKey)).toMatch(/only configured provider credential keys/i);
+
+      // M18: providers.discoverLocal omits baseUrl & host settings endpoints for restricted devices, and strips userinfo/query for owner
+      daemon.sink.setSetting('providers.localEndpoints', [
+        { id: 'secret-host-ep', displayName: 'Host EP', baseUrl: 'http://alice:supersecret@127.0.0.1:1/v1?api_key=leakme' },
+      ]);
+      const ownerDisc = await callRpc<{ runtimes: Array<Record<string, unknown>> }>(daemon.url, daemon.token, 'providers.discoverLocal', {
+        includeDefaults: false,
+        timeoutMs: 250,
+      });
+      expect(ownerDisc.ok).toBe(true);
+      const ownerJson = JSON.stringify(ownerDisc.result?.runtimes ?? []);
+      expect(ownerJson).not.toContain('supersecret');
+      expect(ownerJson).not.toContain('leakme');
+      expect(ownerDisc.result?.runtimes.find((r) => r['id'] === 'secret-host-ep')?.['baseUrl']).toBe('http://127.0.0.1:1/v1');
+
+      expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
+      const pairCodeRes = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {
+        label: 'restricted-disc',
+        scopes: ['session:read'],
+      });
+      const redeemRes = await callRpc<{ bearerToken: string }>(daemon.url, daemon.token, 'remote.redeemPairingCode', {
+        code: pairCodeRes.result!.code,
+        deviceName: 'restricted-disc',
+        principalId: 'restricted-disc-1',
+      });
+      const restrictedDisc = await callRpc<{ runtimes: Array<Record<string, unknown>> }>(
+        daemon.url,
+        redeemRes.result!.bearerToken,
+        'providers.discoverLocal',
+        { includeDefaults: true, timeoutMs: 250 },
+      );
+      expect(restrictedDisc.ok).toBe(true);
+      expect(restrictedDisc.result?.runtimes.some((r) => r['id'] === 'secret-host-ep')).toBe(false);
+      for (const rt of restrictedDisc.result?.runtimes ?? []) {
+        expect('baseUrl' in rt).toBe(false);
+      }
+
+      // D5 L-17: signed GitLab & Forgejo webhooks with invalid ref return HTTP 400 (not 500)
+      expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-ci-watch', enabled: true })).ok).toBe(true);
+      const gitlabHookSecret = ['demo', 'gitlab', 'hook', '9911'].join('-');
+      const forgejoHookSecret = ['demo', 'forgejo', 'hook', '9922'].join('-');
+      expect((await callRpc(daemon.url, daemon.token, 'secrets.set', { key: 'GITLAB_WEBHOOK_SECRET', value: gitlabHookSecret })).ok).toBe(true);
+      expect((await callRpc(daemon.url, daemon.token, 'secrets.set', { key: 'FORGEJO_WEBHOOK_SECRET', value: forgejoHookSecret })).ok).toBe(true);
+
+      const badGitlabResp = await fetch(`${daemon.url}/api/webhooks/gitlab`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-gitlab-token': gitlabHookSecret,
+        },
+        body: JSON.stringify({
+          object_kind: 'pipeline',
+          project: { path_with_namespace: 'org/repo' },
+          object_attributes: { id: 42, ref: '../bad-ref', status: 'failed' },
+        }),
+      });
+      expect(badGitlabResp.status).toBe(400);
+
+      const badForgejoBody = JSON.stringify({
+        repository: { full_name: 'org/repo', name: 'repo', owner: { login: 'org' } },
+        branch: '-leading-dash',
+        state: 'failure',
+        context: 'ci/test',
+      });
+      const forgejoSig = createHmac('sha256', forgejoHookSecret).update(badForgejoBody).digest('hex');
+      const badForgejoResp = await fetch(`${daemon.url}/api/webhooks/forgejo`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-forgejo-signature': forgejoSig,
+        },
+        body: badForgejoBody,
+      });
+      expect(badForgejoResp.status).toBe(400);
+    } finally {
       await daemon.stop();
     }
   });

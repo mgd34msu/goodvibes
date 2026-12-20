@@ -415,17 +415,39 @@ export class MemoryStore {
     this.syncFtsIfNeeded();
     this.backend = loadSqliteVecOrFallback(this.db);
     const activeSpace = embeddingSpaceKey(this.provider);
-    if (this.backend === 'sqlite-vec') {
-      try {
-        this.db.exec(
-          `CREATE VIRTUAL TABLE IF NOT EXISTS mod_memory_vec0 USING vec0(record_id TEXT PRIMARY KEY, embedding float[${CODE_VECTOR_DIMS}])`,
-        );
-        this.vec0Available = true;
-      } catch {
-        this.vec0Available = false;
-      }
-    }
+    this.ensureVec0Schema(this.activeDimensions(this.provider));
     this.reconcileVectorSpace(activeSpace);
+  }
+
+  private activeDimensions(provider: EmbeddingProvider = this.provider): number {
+    const raw = provider.dimensions;
+    return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : CODE_VECTOR_DIMS;
+  }
+
+  private ensureVec0Schema(dims: number): void {
+    if (this.backend !== 'sqlite-vec') {
+      this.vec0Available = false;
+      return;
+    }
+    try {
+      const existingRow = this.db.query<{ sql: string | null }, []>(
+        "SELECT sql FROM sqlite_master WHERE name = 'mod_memory_vec0' LIMIT 1",
+      ).get();
+      const existingDimsMatch = existingRow?.sql ? /float\[(\d+)\]/i.exec(existingRow.sql) : null;
+      const existingDims = existingDimsMatch ? Number.parseInt(existingDimsMatch[1]!, 10) : undefined;
+      if (existingRow && existingDims !== dims) {
+        this.db.exec('DROP TABLE IF EXISTS mod_memory_vec0');
+      }
+      this.db.exec(
+        `CREATE VIRTUAL TABLE IF NOT EXISTS mod_memory_vec0 USING vec0(record_id TEXT PRIMARY KEY, embedding float[${dims}])`,
+      );
+      if (this.getMeta('vec0_dims') !== String(dims)) {
+        this.setMeta('vec0_dims', String(dims));
+      }
+      this.vec0Available = true;
+    } catch {
+      this.vec0Available = false;
+    }
   }
 
   private syncFtsIfNeeded(): boolean {
@@ -562,6 +584,7 @@ export class MemoryStore {
   setEmbeddingProvider(provider: EmbeddingProvider): void {
     const nextSpace = embeddingSpaceKey(provider);
     this.provider = provider;
+    this.ensureVec0Schema(this.activeDimensions(provider));
     this.reconcileVectorSpace(nextSpace);
   }
 
@@ -688,8 +711,9 @@ export class MemoryStore {
         // Guard against concurrent deletion or update during async embedBatch (prevents FK violation or stale overwrite)
         const currentRow = revStmt.get(rec.id);
         if (!currentRow || currentRow.revision !== rec.revision) continue;
-        const normalized = normalizeVector(vec, CODE_VECTOR_DIMS);
-        const blob = encodeEmbeddingBlob(normalized, CODE_VECTOR_DIMS);
+        const dims = this.activeDimensions(provider);
+        const normalized = normalizeVector(vec, dims);
+        const blob = encodeEmbeddingBlob(normalized, dims);
         this.db.query(`
           INSERT INTO mod_memory_vectors (record_id, embedding, space_id, source_revision, updated_at)
           VALUES (?, ?, ?, ?, ?)
@@ -739,7 +763,7 @@ export class MemoryStore {
     ).get(spaceId)?.c ?? 0;
     return {
       backend: this.vec0Available ? 'sqlite-vec' : 'pure-ts-cosine',
-      dims: CODE_VECTOR_DIMS,
+      dims: this.activeDimensions(this.provider),
       spaceId,
       semanticRetrievalAvailable: isSemanticProvider(this.provider),
       totalRecords: total,
@@ -1004,7 +1028,8 @@ export class MemoryStore {
         if (qVec && embeddingSpaceKey(this.provider) === querySpaceId) {
           vectorSemanticAvailable = isSemanticProvider(queryProvider);
           const spaceId = querySpaceId;
-          const qNormalized = normalizeVector(qVec, CODE_VECTOR_DIMS);
+          const dims = this.activeDimensions(queryProvider);
+          const qNormalized = normalizeVector(qVec, dims);
           const hasFilter = !includeExpired || opts?.scope !== undefined || opts?.scopeId !== undefined || visibleSessionId !== undefined;
           const desiredK = limit * 2;
           const oversampleK = hasFilter ? Math.min(256, Math.max(desiredK, limit * 8)) : Math.min(256, desiredK);
@@ -1012,7 +1037,7 @@ export class MemoryStore {
           let needsFilteredFallback = false;
           if (this.vec0Available) {
             try {
-              const qBlob = encodeEmbeddingBlob(qNormalized, CODE_VECTOR_DIMS);
+              const qBlob = encodeEmbeddingBlob(qNormalized, dims);
               const knn = this.db.query<{ record_id: string; distance: number }, [Uint8Array, number]>(
                 'SELECT record_id, distance FROM mod_memory_vec0 WHERE embedding MATCH ? AND k = ?',
               ).all(qBlob, oversampleK);
@@ -2060,7 +2085,7 @@ export function createMemoryModule(
     manifest: {
       id: 'mod-memory',
       name: 'Persistent Memory',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Cross-session operator & project memory store with hybrid vector search, temporal validity, usage tracking, and scheduled consolidation',
       capabilities: [

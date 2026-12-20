@@ -27,6 +27,12 @@ export interface CaldavConfig {
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly extraSecrets?: readonly string[] | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+function combineCaldavSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([timeout, signal]) : timeout;
 }
 
 function caldavSecrets(cfg: CaldavConfig): readonly string[] {
@@ -428,7 +434,7 @@ export async function discoverCaldavCalendars(cfg: CaldavConfig): Promise<Caldav
     method: 'PROPFIND',
     headers: authHeaders(cfg, { depth: '1', 'content-type': 'application/xml; charset=utf-8' }),
     body,
-    signal: AbortSignal.timeout(15_000),
+    signal: combineCaldavSignal(15_000, cfg.signal),
   }, secrets);
   if (!resp.ok && resp.status !== 207) {
     await resp.body?.cancel().catch(() => {});
@@ -484,7 +490,7 @@ export async function reportCaldavEvents(
     method: 'REPORT',
     headers: authHeaders(cfg, { depth: '1', 'content-type': 'application/xml; charset=utf-8' }),
     body,
-    signal: AbortSignal.timeout(20_000),
+    signal: combineCaldavSignal(20_000, cfg.signal),
   }, caldavSecrets(cfg));
   if (!resp.ok && resp.status !== 207) {
     await resp.body?.cancel().catch(() => {});
@@ -613,7 +619,7 @@ export async function getCaldavEvent(
   const resp = await caldavRequest(dest, fetchImpl, {
     method: 'GET',
     headers: authHeaders(cfg, { accept: 'text/calendar, */*' }),
-    signal: AbortSignal.timeout(15_000),
+    signal: combineCaldavSignal(15_000, cfg.signal),
   }, caldavSecrets(cfg));
   if (!resp.ok) {
     await resp.body?.cancel().catch(() => {});
@@ -641,7 +647,7 @@ export async function putCaldavEvent(
     method: 'PUT',
     headers,
     body: icsBody,
-    signal: AbortSignal.timeout(15_000),
+    signal: combineCaldavSignal(15_000, cfg.signal),
   }, caldavSecrets(cfg));
   const etag = sanitizeHttpHeaderValue(resp.headers.get('etag') ?? undefined);
   await resp.body?.cancel().catch(() => {});
@@ -662,7 +668,7 @@ export async function deleteCaldavEvent(
   const resp = await caldavRequest(dest, fetchImpl, {
     method: 'DELETE',
     headers: authHeaders(cfg, safeIfMatch ? { 'if-match': safeIfMatch } : {}),
-    signal: AbortSignal.timeout(15_000),
+    signal: combineCaldavSignal(15_000, cfg.signal),
   }, caldavSecrets(cfg));
   await resp.body?.cancel().catch(() => {});
   if (!resp.ok && resp.status !== 404 && resp.status !== 410) {

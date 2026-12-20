@@ -682,6 +682,7 @@ export async function executeHeadlessRun(
     readonly resumedRecord?: NativeIntakeJournalRecord | undefined;
   } | undefined,
   isTty?: boolean | undefined,
+  isolatedDaemon?: boolean | undefined,
 ): Promise<number> {
   // Capture durable intake record BEFORE dispatching `turn.send` so crashes/disconnects are recoverable.
   // Fail closed on EVERY `NativeIntakeJournalError` and any non-ROFS persistence error (`exitCodeForStopReason('native-unknown')`);
@@ -1448,9 +1449,17 @@ export async function executeHeadlessRun(
       }
       const pluginPrompt = parsePluginPromptEvent(env.event);
       if (pluginPrompt) {
-        // Headless non-interactive runs cannot answer interactive plugin prompts; cancel immediately
-        // so the plugin callback does not hang until timeout.
-        void client.call('plugins.respondPrompt', { promptId: pluginPrompt.promptId, cancelled: true }).catch(() => {});
+        const promptSessionId = pluginPrompt.sessionId ?? env.sessionId;
+        const ownedByThisRun = Boolean(
+          promptSessionId && (promptSessionId === sessionId || trackedChildSessions.has(promptSessionId)),
+        );
+        const isIsolated = Boolean(isolatedDaemon || parsed.standalone);
+        if (ownedByThisRun || isIsolated) {
+          // Headless non-interactive runs cannot answer interactive plugin prompts; cancel immediately
+          // ONLY when scoped to this run or an isolated standalone/ephemeral daemon so concurrent
+          // interactive TUI/WebUI prompts on a shared daemon are never aborted.
+          void client.call('plugins.respondPrompt', { promptId: pluginPrompt.promptId, cancelled: true }).catch(() => {});
+        }
         return;
       }
       if (cancelling) {

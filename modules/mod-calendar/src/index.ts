@@ -970,7 +970,7 @@ export function expandRruleOccurrences(
   return results.sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
 }
 
-function removeRecurrenceOverrideFromIcs(
+export function removeRecurrenceOverrideFromIcs(
   icsData: string,
   targetRecurrenceIso: string,
   remoteUid?: string,
@@ -984,7 +984,7 @@ function removeRecurrenceOverrideFromIcs(
     readonly endIdx: number;
     readonly uid: string;
     readonly recurrenceMs: number | null;
-    readonly hasRrule: boolean;
+    readonly hasRecurrence: boolean;
     readonly existingExdateMs: Set<number>;
   }
 
@@ -994,7 +994,7 @@ function removeRecurrenceOverrideFromIcs(
   let childDepth = 0;
   let uid = '';
   let recurrenceMs: number | null = null;
-  let hasRrule = false;
+  let hasRecurrence = false;
   let existingExdateMs = new Set<number>();
 
   for (let i = 0; i < unfoldedLines.length; i += 1) {
@@ -1006,13 +1006,13 @@ function removeRecurrenceOverrideFromIcs(
         childDepth = 0;
         uid = '';
         recurrenceMs = null;
-        hasRrule = false;
+        hasRecurrence = false;
         existingExdateMs = new Set<number>();
       }
       continue;
     }
     if (/^END:VEVENT$/i.test(trimmed)) {
-      blocks.push({ startIdx: blockStart, endIdx: i, uid, recurrenceMs, hasRrule, existingExdateMs });
+      blocks.push({ startIdx: blockStart, endIdx: i, uid, recurrenceMs, hasRecurrence, existingExdateMs });
       inEvent = false;
       blockStart = -1;
       childDepth = 0;
@@ -1032,7 +1032,7 @@ function removeRecurrenceOverrideFromIcs(
     const { name, params } = parseIcsPropertyParams(unfoldedLines[i]!.slice(0, colon));
     const val = unfoldedLines[i]!.slice(colon + 1);
     if (name === 'UID') uid = val.trim();
-    else if (name === 'RRULE') hasRrule = true;
+    else if (name === 'RRULE' || name === 'RDATE') hasRecurrence = true;
     else if (name === 'RECURRENCE-ID') {
       const p = parseIcsZonedDateTime(val, params['TZID']);
       if (p) {
@@ -1073,7 +1073,7 @@ function removeRecurrenceOverrideFromIcs(
   for (let b = 0; b < blocks.length; b += 1) {
     if (removedIndices.has(b)) continue;
     const blk = blocks[b]!;
-    if (blk.recurrenceMs === null && blk.hasRrule && !blk.existingExdateMs.has(targetMs)) {
+    if (blk.recurrenceMs === null && blk.hasRecurrence && !blk.existingExdateMs.has(targetMs)) {
       exdateInsertBefore.add(blk.endIdx);
     }
   }
@@ -1107,6 +1107,8 @@ function normalizeCalendarSessionId(
 
 export class CalendarStore {
   readonly accounts: CalendarAccountRegistry;
+  private readonly disposeController = new AbortController();
+  private disposed = false;
 
   constructor(
     private readonly db: Database,
@@ -1120,6 +1122,8 @@ export class CalendarStore {
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly exposure?: ExposureTracker | undefined;
       readonly taintLedger?: UntrustedContentLedger | undefined;
+      readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+      readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
     },
   ) {
     this.db.exec(`
@@ -1145,7 +1149,55 @@ export class CalendarStore {
       this.options?.dnsLookupFn,
       this.options?.getExtraSecrets,
       this.options?.secretResolverAsync ?? this.options?.vaultSecretResolverAsync,
+      this.disposeController.signal,
     );
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.disposeController.abort(new Error('CalendarStore has been disposed'));
+  }
+
+  private assertNotDisposed(): void {
+    if (this.disposed || this.disposeController.signal.aborted) {
+      throw new Error('CalendarStore has been disposed');
+    }
+  }
+
+  private requestSignal(timeoutMs: number): AbortSignal {
+    return AbortSignal.any([AbortSignal.timeout(timeoutMs), this.disposeController.signal]);
+  }
+
+  private hasSessionsTable(): boolean {
+    try {
+      const row = this.db.query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions' LIMIT 1",
+      ).get();
+      return row !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  hasSessionVerifier(): boolean {
+    return this.options?.isKnownSession !== undefined || this.hasSessionsTable();
+  }
+
+  isVerifiedSession(sessionId: string): boolean {
+    if (this.options?.isKnownSession) {
+      return Boolean(this.options.isKnownSession(sessionId));
+    }
+    if (this.hasSessionsTable()) {
+      try {
+        const row = this.db.query<{ status: string }, [string]>(
+          'SELECT status FROM sessions WHERE id = ?',
+        ).get(sessionId);
+        return row !== null && row.status !== 'closed';
+      } catch {
+        return false;
+      }
+    }
+    return true;
   }
 
   private ensureAdditiveColumns(): void {
@@ -1310,7 +1362,7 @@ export class CalendarStore {
 
   private recordReadExposure(ev: CalendarEventRecord, sessionId?: string): void {
     const cleanSessionId = normalizeCalendarSessionId(sessionId);
-    if (!cleanSessionId) return;
+    if (!cleanSessionId || !this.isVerifiedSession(cleanSessionId)) return;
     if (ev.untrustedExternal || ev.organizer) {
       const origin = ev.organizer ? `calendar:${ev.organizer}` : `calendar:${ev.calendarId}`;
       this.options?.exposure?.record(cleanSessionId, 'calendar', origin);
@@ -1533,7 +1585,7 @@ export class CalendarStore {
           mergedOverrides = byId ?? byRemoteUid;
         }
         try {
-          out.push(...expandRruleOccurrences(rec, from.ms, to.ms, 200, mergedOverrides));
+          out.push(...expandRruleOccurrences(rec, from.ms, to.ms, clampedLimit, mergedOverrides));
         } catch {
           // Isolate malformed recurrence rows so one corrupted event can never DoS range() queries
         }
@@ -1660,6 +1712,7 @@ export class CalendarStore {
     readonly fetchImpl: typeof fetch | undefined;
     readonly dnsLookupFn: DnsLookupFn | undefined;
     readonly extraSecrets: readonly string[] | undefined;
+    readonly signal: AbortSignal;
   }> {
     if (acc.provider !== 'caldav') {
       throw new Error(`Calendar account "${acc.id}" is not a CalDAV account (provider="${acc.provider}")`);
@@ -1684,6 +1737,7 @@ export class CalendarStore {
       fetchImpl: this.options?.fetchImpl,
       dnsLookupFn: this.options?.dnsLookupFn,
       extraSecrets: this.extraSecrets(),
+      signal: this.disposeController.signal,
     };
   }
 
@@ -1695,7 +1749,7 @@ export class CalendarStore {
     return ev.remoteUid ?? ev.id.replace(/^msgraph_(?:[0-9a-f]{10}_)?/, '');
   }
 
-  private syncSiblingEtagsForRemoteHref(accountId: string, remoteHref: string, etag: string): void {
+  private syncSiblingEtagsForRemoteHref(accountId: string, remoteHref: string, etag: string | null): void {
     this.db.query(
       'UPDATE mod_calendar_events SET etag = ? WHERE account_id = ? AND remote_href = ?',
     ).run(etag, accountId, remoteHref);
@@ -1703,10 +1757,12 @@ export class CalendarStore {
 
   /** Update attendee RSVP locally AND propagate to remote provider (Google Calendar / MS Graph / CalDAV PUT) when linked to an account. */
   async rsvpWithSync(eventId: string, attendeeEmail: string, status: RsvpStatus): Promise<CalendarEventRecord> {
+    this.assertNotDisposed();
     const safeEmail = assertSafeAttendeeEmail(attendeeEmail);
     const existing = this.get(eventId);
     if (!existing) throw new Error(`Calendar event not found: ${eventId}`);
     let updatedEtag = existing.etag;
+    let caldavEtagUpdated = false;
     let caldavAccountId: string | undefined;
     if (existing.accountId) {
       const acc = this.accounts.getAccount(existing.accountId);
@@ -1723,7 +1779,9 @@ export class CalendarStore {
       } else if (acc?.provider === 'caldav' && existing.remoteHref) {
         caldavAccountId = acc.id;
         const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc);
+        this.assertNotDisposed();
         const remote = await getCaldavEvent(caldavCfg, existing.remoteHref);
+        this.assertNotDisposed();
         const baseIcs = /BEGIN:VEVENT/i.test(remote.icsData) ? remote.icsData : exportEventsToIcs([existing]);
         const ics = patchAttendeePartstatInIcs(baseIcs, safeEmail, status, {
           ...(existing.recurrenceId !== undefined ? { recurrenceId: existing.recurrenceId } : {}),
@@ -1736,15 +1794,36 @@ export class CalendarStore {
           ics,
           remote.etag ?? existing.etag,
         );
-        if (putRes.etag) updatedEtag = putRes.etag;
+        this.assertNotDisposed();
+        let nextEtag: string | undefined = putRes.etag;
+        if (!nextEtag) {
+          // RFC 4791 §5.3.2.1: PUT often responds 204 without an ETag; never keep the stale pre-PUT ETag.
+          try {
+            const refreshed = await getCaldavEvent(caldavCfg, existing.remoteHref);
+            nextEtag = refreshed.etag;
+          } catch {
+            nextEtag = undefined;
+          }
+          this.assertNotDisposed();
+        }
+        updatedEtag = nextEtag;
+        caldavEtagUpdated = true;
       }
     }
+    this.assertNotDisposed();
     const updated = this.rsvp(eventId, safeEmail, status);
-    const finalRecord = updatedEtag !== updated.etag ? this.upsert({ ...updated, etag: updatedEtag }) : updated;
-    // M-17: Propagate the fresh CalDAV ETag to ALL local sibling rows (master + RECURRENCE-ID overrides)
+    let finalRecord = updated;
+    if (caldavEtagUpdated || updatedEtag !== updated.etag) {
+      const { etag: _prevEtag, ...baseUpdated } = updated;
+      finalRecord = this.upsert({
+        ...baseUpdated,
+        ...(updatedEtag ? { etag: updatedEtag } : {}),
+      });
+    }
+    // M-17 / M-11: Propagate fresh CalDAV ETag (or clear stale pre-PUT ETag to NULL) across ALL sibling rows
     // sharing the same remote_href so subsequent deletes/updates never fail with HTTP 412.
-    if (caldavAccountId && existing.remoteHref && updatedEtag) {
-      this.syncSiblingEtagsForRemoteHref(caldavAccountId, existing.remoteHref, updatedEtag);
+    if (caldavAccountId && existing.remoteHref && caldavEtagUpdated) {
+      this.syncSiblingEtagsForRemoteHref(caldavAccountId, existing.remoteHref, updatedEtag ?? null);
     }
     return finalRecord;
   }
@@ -1825,9 +1904,12 @@ export class CalendarStore {
   }
 
   async syncSubscription(subscriptionId: string): Promise<{ readonly notModified: boolean; readonly imported: number }> {
+    this.assertNotDisposed();
     const res = await this.accounts.fetchSubscriptionIcs(subscriptionId, { deferCommit: true });
+    this.assertNotDisposed();
     if (res.notModified || !res.icsText) return { notModified: true, imported: 0 };
     const imp = this.importIcs(res.icsText, res.calendarId, true);
+    this.assertNotDisposed();
     this.accounts.commitSubscriptionSync(subscriptionId, res.etag);
     return { notModified: false, imported: imp.imported };
   }
@@ -1837,8 +1919,10 @@ export class CalendarStore {
     readonly username: string;
     readonly password: string;
   }): Promise<Awaited<ReturnType<typeof discoverCaldavCalendars>>> {
+    this.assertNotDisposed();
     const resolvedUser = await this.resolveExplicitCredentialAsync(input.username, 'username');
     const resolvedPass = await this.resolveExplicitCredentialAsync(input.password, 'password');
+    this.assertNotDisposed();
     return discoverCaldavCalendars({
       baseUrl: input.url,
       username: resolvedUser,
@@ -1846,6 +1930,7 @@ export class CalendarStore {
       fetchImpl: this.options?.fetchImpl,
       dnsLookupFn: this.options?.dnsLookupFn,
       extraSecrets: this.extraSecrets(),
+      signal: this.disposeController.signal,
     });
   }
 
@@ -2089,6 +2174,7 @@ export class CalendarStore {
       }
     }
 
+    this.assertNotDisposed();
     const resources = await reportCaldavEvents(
       {
         baseUrl: safeUrl,
@@ -2097,11 +2183,14 @@ export class CalendarStore {
         fetchImpl,
         dnsLookupFn: this.options?.dnsLookupFn,
         extraSecrets: this.extraSecrets(),
+        signal: this.disposeController.signal,
       },
       { ...(input.fromIso ? { fromIso: input.fromIso } : {}), ...(input.toIso ? { toIso: input.toIso } : {}) },
     );
+    this.assertNotDisposed();
     let synced = 0;
     for (const res of resources) {
+      this.assertNotDisposed();
       // M-18: Resolve & validate CalDAV resource href INSIDE per-resource try/catch so one
       // malformed/uncontained resource href never aborts syncing the rest of the batch.
       let resolvedHref: string;
@@ -2131,14 +2220,17 @@ export class CalendarStore {
 
   /** Sync upcoming events from Microsoft Graph Calendar (`/v1.0/me/events`) for a registered `msgraph-oauth` account. */
   async syncMicrosoftGraphCalendar(accountId: string, calendarId = 'msgraph', limit = 50): Promise<{ readonly synced: number }> {
+    this.assertNotDisposed();
     const acc = this.accounts.getAccount(accountId);
     if (!acc) throw new Error(`Unknown calendar account: ${accountId}`);
     if (acc.provider !== 'msgraph-oauth') {
       throw new Error(`Calendar account "${accountId}" is not a Microsoft Graph account (provider="${acc.provider}")`);
     }
     const events = await this.accounts.fetchMicrosoftGraphEvents(accountId, limit);
+    this.assertNotDisposed();
     let synced = 0;
     for (const ev of events) {
+      this.assertNotDisposed();
       try {
         this.upsert({
           id: msgraphEventId(calendarId, ev.id, accountId),
@@ -2166,6 +2258,7 @@ export class CalendarStore {
 
   /** Sync upcoming events from Google Calendar REST API using `GOOGLE_CALENDAR_ACCESS_TOKEN` or a registered `google-oauth` account. */
   async syncGoogleCalendar(calendarId = 'primary', accountId?: string): Promise<{ readonly synced: number }> {
+    this.assertNotDisposed();
     const safeCalendarId = assertSafeCalendarPathSegment(calendarId.trim() || 'primary', 'Google Calendar calendarId');
     if (accountId) {
       const acc = this.accounts.getAccount(accountId);
@@ -2177,6 +2270,7 @@ export class CalendarStore {
     const token = accountId
       ? await this.accounts.resolveFreshAccessToken(accountId, Date.now(), 'google-oauth')
       : await this.lookupAsync('GOOGLE_CALENDAR_ACCESS_TOKEN');
+    this.assertNotDisposed();
     if (!token) throw new Error('GOOGLE_CALENDAR_ACCESS_TOKEN is not configured');
     const fetchImpl = this.options?.fetchImpl ?? fetch;
     const encCal = encodeURIComponent(safeCalendarId);
@@ -2184,6 +2278,7 @@ export class CalendarStore {
     let pageToken: string | undefined;
     let synced = 0;
     for (let page = 0; page < 5; page++) {
+      this.assertNotDisposed();
       const url = `https://www.googleapis.com/calendar/v3/calendars/${encCal}/events?maxResults=100&singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(new Date().toISOString())}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
       if (new URL(url).pathname !== expectedListPathname) {
         throw new Error('Invalid Google Calendar calendarId: resolved URL pathname escaped events endpoint');
@@ -2191,11 +2286,12 @@ export class CalendarStore {
       let resp: Response;
       if (fetchImpl === fetch || this.options?.dnsLookupFn) {
         const dest = await resolveSafePublicDestination(assertSafePublicHttpsUrl(url).toString(), this.options?.dnsLookupFn, { requireHttps: true });
+        this.assertNotDisposed();
         if (fetchImpl === fetch && dest.addresses.length > 0) {
           resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
             method: 'GET',
             headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
-            signal: AbortSignal.timeout(15_000),
+            signal: this.requestSignal(15_000),
           });
           if (resp.status >= 300 && resp.status < 400) {
             await resp.body?.cancel().catch(() => {});
@@ -2205,15 +2301,19 @@ export class CalendarStore {
           resp = await fetchImpl(dest.url.toString(), {
             redirect: 'error',
             headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
-            signal: AbortSignal.timeout(15_000),
+            signal: this.requestSignal(15_000),
           });
         }
       } else {
         resp = await fetchImpl(url, {
           redirect: 'error',
           headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
-          signal: AbortSignal.timeout(15_000),
+          signal: this.requestSignal(15_000),
         });
+      }
+      if (this.disposed || this.disposeController.signal.aborted) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error('CalendarStore has been disposed');
       }
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
@@ -2233,6 +2333,7 @@ export class CalendarStore {
           end?: { dateTime?: string; date?: string; timeZone?: string };
         }>;
       };
+      this.assertNotDisposed();
       const parseGoogleDateOnlyStart = (dateStr?: string): string | null => {
         if (!dateStr) return null;
         const m = DATE_ONLY_ISO_RE.exec(dateStr.trim());
@@ -2306,6 +2407,7 @@ export class CalendarStore {
 
   /** Delete an event locally AND propagate DELETE to remote provider (CalDAV / Google / MS Graph) when linked to an account. */
   async deleteWithSync(id: string): Promise<boolean> {
+    this.assertNotDisposed();
     const existing = this.get(id);
     if (!existing) return false;
     let deleteLocalCaldavOverrides = false;
@@ -2313,6 +2415,7 @@ export class CalendarStore {
       const acc = this.accounts.getAccount(existing.accountId);
       if (acc?.provider === 'caldav' && existing.remoteHref) {
         const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc);
+        this.assertNotDisposed();
         if (existing.recurrenceId) {
           let remote: { readonly icsData: string; readonly etag?: string | undefined } | null = null;
           try {
@@ -2325,6 +2428,7 @@ export class CalendarStore {
               throw err;
             }
           }
+          this.assertNotDisposed();
           if (remote !== null) {
             const patch = removeRecurrenceOverrideFromIcs(remote.icsData, existing.recurrenceId, existing.remoteUid);
             if (patch.kind === 'put') {
@@ -2334,10 +2438,20 @@ export class CalendarStore {
                 patch.icsData,
                 remote.etag ?? existing.etag,
               );
-              // M-17: Update ETag across ALL sibling rows sharing this remote_href (master + remaining overrides)
-              if (putRes.etag) {
-                this.syncSiblingEtagsForRemoteHref(acc.id, existing.remoteHref, putRes.etag);
+              this.assertNotDisposed();
+              let nextEtag: string | undefined = putRes.etag;
+              if (!nextEtag) {
+                // RFC 4791 §5.3.2.1: PUT returning 204 without ETag invalidates the pre-PUT ETag.
+                try {
+                  const refreshed = await getCaldavEvent(caldavCfg, existing.remoteHref);
+                  nextEtag = refreshed.etag;
+                } catch {
+                  nextEtag = undefined;
+                }
+                this.assertNotDisposed();
               }
+              // M-17 / M-11: Update ETag (or clear stale pre-PUT ETag to NULL) across ALL sibling rows sharing this remote_href
+              this.syncSiblingEtagsForRemoteHref(acc.id, existing.remoteHref, nextEtag ?? null);
               // Keep local master event's ETag & EXDATE in sync when present so the deleted instance is not re-expanded.
               // Resolve local master via @-prefix slicing first, falling back to (calendar_id, account_id, remote_href/remote_uid).
               const atIdx = existing.id.lastIndexOf('@');
@@ -2369,10 +2483,11 @@ export class CalendarStore {
                 const existingExdates = localMaster.exdates ?? [];
                 const alreadyExcluded = existingExdates.some((ex) => Date.parse(ex) === targetMs);
                 const nextExdates = alreadyExcluded ? existingExdates : [...existingExdates, existing.recurrenceId];
+                const { etag: _staleEtag, ...masterBase } = localMaster;
                 this.upsert({
-                  ...localMaster,
+                  ...masterBase,
                   exdates: nextExdates,
-                  ...(putRes.etag ? { etag: putRes.etag } : {}),
+                  ...(nextEtag ? { etag: nextEtag } : {}),
                 });
               }
             } else if (patch.kind === 'delete_standalone') {
@@ -2381,6 +2496,7 @@ export class CalendarStore {
                 existing.remoteHref,
                 remote.etag ?? existing.etag,
               );
+              this.assertNotDisposed();
             } else {
               throw new Error(
                 `Refused deleting CalDAV RECURRENCE-ID override "${existing.id}": could not isolate single override inside remote ICS resource (refusing whole-series HTTP DELETE).`,
@@ -2393,14 +2509,18 @@ export class CalendarStore {
             existing.remoteHref,
             existing.etag,
           );
+          this.assertNotDisposed();
           deleteLocalCaldavOverrides = true;
         }
       } else if (acc?.provider === 'msgraph-oauth' && existing.id.startsWith('msgraph_')) {
         await this.accounts.deleteMicrosoftGraphEvent(acc.id, CalendarStore.extractMsGraphRemoteEventId(existing));
+        this.assertNotDisposed();
       } else if (acc?.provider === 'google-oauth' && existing.id.startsWith('gcal_')) {
         await this.accounts.deleteGoogleEvent(acc.id, CalendarStore.extractGoogleRemoteEventId(existing), existing.calendarId || 'primary');
+        this.assertNotDisposed();
       }
     }
+    this.assertNotDisposed();
     const deletedMaster = this.delete(id);
     if (deleteLocalCaldavOverrides && existing.accountId) {
       const escapedId = existing.id.replace(/[\\%_]/g, '\\$&');
@@ -2441,6 +2561,8 @@ export function createCalendarModule(
     readonly taintLedger?: UntrustedContentLedger | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+    readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+    readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
   },
 ): GoodVibesModule {
   let store: CalendarStore | null = null;
@@ -2457,7 +2579,7 @@ export function createCalendarModule(
     manifest: {
       id: 'mod-calendar',
       name: 'Calendar (CalDAV / Google / ICS)',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Multi-account calendar (Google OAuth / Graph / CalDAV), DST-accurate TZID RRULE recurrences, attendee RSVP, ICS subscriptions, and read-time exposure tainting',
       capabilities: [
@@ -2477,13 +2599,23 @@ export function createCalendarModule(
       // H-25: Fail closed — ALWAYS invoke isNonOwnerSession even when sessionId is omitted.
       const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
         const clean = normalizeCalendarSessionId(sessionId, { rejectBlank: true });
-        const normalized = clean ?? '';
+        const callerSessionId = normalizeCalendarSessionId(options?.resolveCallerSessionId?.());
+        if (callerSessionId !== undefined && clean !== undefined && clean !== callerSessionId) {
+          throw new Error(
+            `Refused ${method}: sessionId "${clean}" does not match caller session "${callerSessionId}".`,
+          );
+        }
+        const effectiveSessionId = clean ?? callerSessionId;
+        const normalized = effectiveSessionId ?? '';
         if (options?.isNonOwnerSession?.(normalized)) {
           throw new Error(
             `Refused ${method}: non-owner / peer-exposed session${normalized ? ` "${normalized}"` : ''} cannot access private owner calendar.`,
           );
         }
-        return clean;
+        if (effectiveSessionId && requireStore().hasSessionVerifier() && !requireStore().isVerifiedSession(effectiveSessionId)) {
+          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
+        }
+        return effectiveSessionId;
       };
       ctx.registerRpc({
         method: 'calendar.upsert',
@@ -2745,10 +2877,24 @@ export function createCalendarModule(
         activityLabel: (input) => `Checking calendar ${(input as { fromIso?: string }).fromIso ?? ''}`,
         execute: async (input, toolCtx) => {
           const active = requireStore();
-          const sid = normalizeCalendarSessionId(toolCtx?.sessionId);
+          const toolSessionId = normalizeCalendarSessionId(toolCtx?.sessionId);
+          const callerSessionId = normalizeCalendarSessionId(options?.resolveCallerSessionId?.());
+          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused calendar_range: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const sid = toolSessionId ?? callerSessionId;
           if (options?.isNonOwnerSession?.(sid ?? '')) {
             return {
               output: 'Refused calendar_range: non-owner / peer-exposed session cannot read private owner data.',
+              isError: true,
+            };
+          }
+          if (sid && active.hasSessionVerifier() && !active.isVerifiedSession(sid)) {
+            return {
+              output: `Refused calendar_range: unknown or closed sessionId "${sid}".`,
               isError: true,
             };
           }
@@ -2776,10 +2922,24 @@ export function createCalendarModule(
         activityLabel: (input) => `Scheduling ${redactLocalText((input as { title?: string }).title ?? 'event', options?.getExtraSecrets?.())}`,
         execute: async (input, toolCtx) => {
           const active = requireStore();
-          const sid = normalizeCalendarSessionId(toolCtx?.sessionId) ?? '';
+          const toolSessionId = normalizeCalendarSessionId(toolCtx?.sessionId);
+          const callerSessionId = normalizeCalendarSessionId(options?.resolveCallerSessionId?.());
+          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused calendar_upsert: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const sid = (toolSessionId ?? callerSessionId) ?? '';
           if (options?.isNonOwnerSession?.(sid)) {
             return {
               output: 'Refused calendar_upsert: non-owner / peer-exposed session cannot modify private owner calendar.',
+              isError: true,
+            };
+          }
+          if (sid && active.hasSessionVerifier() && !active.isVerifiedSession(sid)) {
+            return {
+              output: `Refused calendar_upsert: unknown or closed sessionId "${sid}".`,
               isError: true,
             };
           }
@@ -2803,6 +2963,7 @@ export function createCalendarModule(
     dispose() {
       disposed = true;
       generation += 1;
+      store?.dispose();
       store = null;
     },
   });

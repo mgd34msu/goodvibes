@@ -724,8 +724,9 @@ export function openExternalEditor(
   if (argv.length === 0 || !argv[0]) {
     return { ok: false, text: initialText, error: 'No $VISUAL or $EDITOR configured' };
   }
-  const tmpDir = mkdtempSync(join(tmpdir(), 'goodvibes-prompt-'));
+  let tmpDir: string | undefined;
   try {
+    tmpDir = mkdtempSync(join(tmpdir(), 'goodvibes-prompt-'));
     try { chmodSync(tmpDir, 0o700); } catch { /* ignore */ }
     const tmpPath = join(tmpDir, 'prompt.md');
     writeFileSync(tmpPath, initialText, { mode: 0o600, flag: 'wx' });
@@ -739,6 +740,8 @@ export function openExternalEditor(
   } catch (err) {
     return { ok: false, text: initialText, error: err instanceof Error ? err.message : String(err) };
   } finally {
-    try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    if (tmpDir) {
+      try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
   }
 }

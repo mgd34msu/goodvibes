@@ -158,7 +158,7 @@ export function ArtifactsPanel(props: {
           </div>
           <div className="gv-row">
             <kbd className="gv-kbd">Esc</kbd>
-            <button type="button" className="gv-icon-btn" onClick={onClose}><X size={16} /></button>
+            <button type="button" className="gv-icon-btn" aria-label="Close session artifacts" onClick={onClose}><X size={16} /></button>
           </div>
         </div>
 

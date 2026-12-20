@@ -53,6 +53,7 @@ import { AutonomySlider } from './components/AutonomySlider.tsx';
 import { ChatView } from './components/ChatView.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
 import { Spark } from './components/Spark.tsx';
+import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
 import { hasOpenModal } from './lib/modal-portal.ts';
 import {
   CommandPalette,
@@ -902,7 +903,8 @@ export function App() {
 
   const handleGlobalStepUpVerified = useCallback(
     async (entry: PendingGlobalStepUpEntry, assertion: string, verifiedPromptId?: string): Promise<void> => {
-      if (verifiedPromptId !== undefined && entry.promptId !== verifiedPromptId) {
+      const normalizedVerifiedId = typeof verifiedPromptId === 'string' ? verifiedPromptId : undefined;
+      if (normalizedVerifiedId !== undefined && entry.promptId !== normalizedVerifiedId) {
         return;
       }
       // Re-verify active host identity, epoch, and queue head before retrying the privileged RPC
@@ -944,7 +946,8 @@ export function App() {
   );
 
   const handleGlobalStepUpCancel = useCallback((entry: PendingGlobalStepUpEntry, cancelledPromptId?: string): void => {
-    if (cancelledPromptId !== undefined && entry.promptId !== cancelledPromptId) {
+    const normalizedCancelledId = typeof cancelledPromptId === 'string' ? cancelledPromptId : undefined;
+    if (normalizedCancelledId !== undefined && entry.promptId !== normalizedCancelledId) {
       return;
     }
     const idx = globalStepUpQueueRef.current.indexOf(entry);
@@ -980,7 +983,8 @@ export function App() {
     await handleAppStepUpVerified(assertion, verifiedPromptId);
   }, [activeGlobalStepUp, activeGlobalStepUpMatchesHost, handleAppStepUpVerified, handleGlobalStepUpVerified]);
 
-  const handleActiveStepUpCancel = useCallback((cancelledPromptId?: string): void => {
+  const handleActiveStepUpCancel = useCallback((rawCancelledPromptId?: string): void => {
+    const cancelledPromptId = typeof rawCancelledPromptId === 'string' ? rawCancelledPromptId : undefined;
     if (activeGlobalStepUp && activeGlobalStepUpMatchesHost) {
       handleGlobalStepUpCancel(activeGlobalStepUp, cancelledPromptId);
       return;
@@ -2194,35 +2198,47 @@ export function App() {
   // Global keyboard shortcuts (Ctrl/Cmd+K/P, Ctrl/Cmd+J, Alt+N, Ctrl/Cmd+B, Ctrl/Cmd+,, Esc, ?)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
-      if (signedOut) return;
-      const target = e.target as HTMLElement | null;
-      const inInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
-      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'p')) {
+      if (signedOut || e.defaultPrevented) return;
+      if (hasOpenModal()) return;
+      const inInput = isEditableKeyTarget(e.target);
+      const action = evaluateAppGlobalShortcut({
+        key: e.key,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+        defaultPrevented: e.defaultPrevented,
+        signedOut,
+        modalOpen: hasOpenModal(),
+        target: e.target,
+        doc: typeof document !== 'undefined' ? document : null,
+      });
+      if (action === 'palette') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'j') {
+      if (action === 'inspector') {
         e.preventDefault();
         toggleInspector();
         return;
       }
-      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
+      if (action === 'new_chat') {
         e.preventDefault();
         void handleNewChat();
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
+      if (action === 'artifacts') {
         e.preventDefault();
         setArtifactsOpen((v) => !v);
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+      if (action === 'sidebar') {
         e.preventDefault();
         toggleSidebar();
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+      if (action === 'settings') {
         e.preventDefault();
         setSettingsOpen((v) => {
           const next = !v;
@@ -2231,12 +2247,12 @@ export function App() {
         });
         return;
       }
-      if (e.key === '?' && !inInput) {
+      if (action === 'shortcuts') {
         e.preventDefault();
         setShortcutsOpen((v) => !v);
         return;
       }
-      if (e.key === 'Escape') {
+      if (action === 'escape') {
         if (e.defaultPrevented) return;
         if (hasOpenModal()) return;
         if (accountMenuOpen) { setAccountMenuOpen(false); return; }
@@ -3412,7 +3428,11 @@ export function App() {
               await targetClient.resume();
               notify('Passkey step-up verified — connection resumed', 'success');
             }}
-            onDismissStepUp={state.connection !== 'connected' && activeStepUpPrompt ? handleActiveStepUpCancel : undefined}
+            onDismissStepUp={
+              state.connection !== 'connected' && activeStepUpPrompt
+                ? () => handleActiveStepUpCancel(activeStepUpPrompt.promptId)
+                : undefined
+            }
             onDismissPair={() => {
               initialPairPendingRef.current = false;
               setPendingPair(null);

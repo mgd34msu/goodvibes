@@ -105,7 +105,18 @@ export function parseMinorUnits(raw: string | number, currency = 'USD'): MinorUn
     s = s.slice(leadSymMatch[0].length).trim();
   }
 
-  // 4. Validate & strip trailing 3-letter ISO currency code (e.g. "19.99 USD", "19.99EUR")
+  // 4a. Validate & strip trailing non-ISO / non-\p{Sc} local currency designators BEFORE the 3-letter ISO regex
+  // so 3-letter ASCII local markers (`NIS`, `SFr`, `lei`, `ksh`, `tsh`, `ush`, `dhs`) are never shadowed.
+  const trailLocalMatch = TRAIL_LOCAL_MARKER_RE.exec(s);
+  if (trailLocalMatch) {
+    const allowed = lookupLocalCurrencyMarker(trailLocalMatch[1]!);
+    if (allowed) {
+      if (!allowed.includes(code)) return null;
+      s = s.slice(0, s.length - trailLocalMatch[0].length).trim();
+    }
+  }
+
+  // 4b. Validate & strip trailing 3-letter ISO currency code (e.g. "19.99 USD", "19.99EUR")
   const trailIsoMatch = /(?:\s+|(?<=[\d\p{Sc}]))([A-Za-z]{3})$/u.exec(s);
   if (trailIsoMatch) {
     const suffCode = trailIsoMatch[1]!.toUpperCase();
@@ -128,16 +139,6 @@ export function parseMinorUnits(raw: string | number, currency = 'USD'): MinorUn
     const allowed = CURRENCY_SYMBOL_CODES[sym];
     if (!allowed || !allowed.includes(code)) return null;
     s = s.slice(0, s.length - trailSymMatch[0].length).trim();
-  }
-
-  // 6b. Validate & strip trailing non-ISO / non-\p{Sc} local currency designators (e.g. "12.99 Fr.", "129 kr", "49,99 zł", "299 Kč", "4990 Ft")
-  const trailLocalMatch = TRAIL_LOCAL_MARKER_RE.exec(s);
-  if (trailLocalMatch) {
-    const allowed = lookupLocalCurrencyMarker(trailLocalMatch[1]!);
-    if (allowed) {
-      if (!allowed.includes(code)) return null;
-      s = s.slice(0, s.length - trailLocalMatch[0].length).trim();
-    }
   }
 
   // Reject any remaining currency symbol, sign, or non-numeric ornament

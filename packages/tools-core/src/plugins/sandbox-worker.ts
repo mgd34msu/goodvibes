@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { Lang, parse as parseAstGrep, type SgNode } from '@ast-grep/napi';
 import variant from '@jitl/quickjs-wasmfile-release-sync';
@@ -14,9 +14,11 @@ import {
 } from 'quickjs-emscripten-core';
 import type { JsonSchemaObject } from '../json-schema.ts';
 import {
+  type CapturedPluginDirectorySnapshot,
   type PluginCapability,
   type PluginTrustTier,
   PluginTierRefusalError,
+  readRegularFileNoFollow,
   resolveCapabilityManifest,
 } from './trust.ts';
 
@@ -621,66 +623,215 @@ export function assertNoPluginImportMacros(
   }
 }
 
+const VIRTUAL_PLUGIN_ROOT = '/plugin';
+const MAX_SANDBOX_SELECTOR_ID_CHARS = 128;
+
+function isInvalidPluginSelectorIdentifier(value: string): boolean {
+  return (
+    value.length === 0
+    || value.length > MAX_SANDBOX_SELECTOR_ID_CHARS
+    || /[\s:/\x00-\x1f\x7f]/.test(value)
+  );
+}
+
+function resolveSnapshotRelativeImport(
+  snapshot: CapturedPluginDirectorySnapshot,
+  importerRelPosix: string,
+  specifier: string,
+): string {
+  if (!specifier.startsWith('./') && !specifier.startsWith('../')) {
+    throw new Error(`Sandboxed plugin import refused: non-relative specifier "${specifier}" is not allowed.`);
+  }
+  if (specifier.includes('\0') || specifier.includes('?') || specifier.includes('#')) {
+    throw new Error(`Sandboxed plugin import refused: illegal characters in specifier "${specifier}".`);
+  }
+  const importerDir = posix.dirname(importerRelPosix);
+  const rawBase = posix.normalize(importerDir === '.' ? specifier : posix.join(importerDir, specifier));
+  const base = rawBase.replace(/^\.\//, '');
+  if (
+    !base
+    || base === '..'
+    || base.startsWith('../')
+    || base.startsWith('/')
+  ) {
+    throw new Error(`Plugin file escapes plugin directory: "${specifier}"`);
+  }
+  const segs = base.split('/');
+  if (
+    segs.some(
+      (seg) =>
+        seg === 'node_modules'
+        || seg.toLowerCase() === '.git'
+        || seg.toLowerCase() === '.bundle-grant.json',
+    )
+  ) {
+    throw new Error(`Sandboxed plugin import refused: forbidden path traversal or reserved file in "${specifier}".`);
+  }
+  const candidates: string[] = [];
+  if (ALLOWED_PLUGIN_EXTENSIONS.has(posix.extname(base).toLowerCase())) {
+    candidates.push(base);
+  } else {
+    candidates.push(base);
+    for (const ext of ALLOWED_PLUGIN_EXTENSIONS) {
+      candidates.push(`${base}${ext}`);
+    }
+    for (const ext of ALLOWED_PLUGIN_EXTENSIONS) {
+      candidates.push(posix.join(base, `index${ext}`));
+    }
+  }
+  for (const cand of candidates) {
+    if (Object.hasOwn(snapshot.files, cand) || Object.hasOwn(snapshot.fileContents, cand)) {
+      const ext = posix.extname(cand).toLowerCase();
+      if (!ALLOWED_PLUGIN_EXTENSIONS.has(ext)) {
+        throw new Error(`Sandboxed plugin import refused: unsupported extension "${ext}"`);
+      }
+      const lower = cand.toLowerCase();
+      if (lower === '.bundle-grant.json' || lower.endsWith('/.bundle-grant.json')) {
+        throw new Error('Sandboxed plugin import refused: ".bundle-grant.json" is reserved and cannot be imported.');
+      }
+      if (!Object.hasOwn(snapshot.fileContents, cand)) {
+        throw new Error(`Plugin file "${cand}" exceeds snapshot capture limit or was not captured.`);
+      }
+      return cand;
+    }
+  }
+  throw new Error(`Sandboxed plugin import "${specifier}" could not be resolved inside plugin directory.`);
+}
+
 /**
  * Pre-validate entry and all transitive relative imports inside `pluginDir`, then bundle in-memory
- * to CommonJS (`target: 'browser'`, `env: 'disable'`) exclusively from the validated source cache.
+ * to CommonJS (`target: 'browser'`, `env: 'disable'`) exclusively from the validated source cache
+ * using synthetic virtual paths (`/plugin/...`) so host paths are never inlined into plugin bundles.
  */
 export async function bundleLimitedPluginSource(
   pluginDir: string,
   entryRelativePath = 'index.js',
+  options?: { readonly snapshot?: CapturedPluginDirectorySnapshot | undefined },
 ): Promise<{ readonly code: string; readonly files: readonly string[] }> {
   const rootReal = realpathSync(resolve(pluginDir));
-  const normEntry = entryRelativePath.replaceAll('\\', '/');
+  const snapshot = options?.snapshot;
+  if (snapshot && resolve(snapshot.rootRealpath) !== resolve(rootReal)) {
+    throw new Error('Captured plugin snapshot root does not match plugin directory.');
+  }
+
+  const normEntry = posix.normalize(entryRelativePath.replaceAll('\\', '/')).replace(/^\.\//, '');
   if (
-    normEntry.startsWith('/')
+    !normEntry
+    || normEntry.startsWith('/')
+    || normEntry === '..'
+    || normEntry.startsWith('../')
     || normEntry.includes('\0')
     || normEntry.split('/').some((seg) => seg === '..' || seg === 'node_modules' || seg.toLowerCase() === '.git')
   ) {
     throw new Error(`Unsafe plugin entry path: "${entryRelativePath}"`);
   }
-  const entryAbs = resolve(rootReal, entryRelativePath);
-  const entryReal = assertNoSymlinksAlongPath(rootReal, entryAbs);
-  const entryExt = extname(entryReal).toLowerCase();
+
+  const entryExt = posix.extname(normEntry).toLowerCase();
   if (!ALLOWED_PLUGIN_EXTENSIONS.has(entryExt)) {
     throw new Error(`Unsupported plugin entry extension "${entryExt}"`);
   }
 
-  const sourceCache = new Map<string, string>();
-  const validatedFiles = new Set<string>();
-  const queue: string[] = [entryReal];
+  const virtualSourceCache = new Map<string, string>();
+  const validatedVirtualFiles = new Set<string>();
+  const relPosixList: string[] = [];
+  const toVirtualPath = (relPosix: string): string => `${VIRTUAL_PLUGIN_ROOT}/${relPosix}`;
+  const fromVirtualPath = (vPath: string): string =>
+    vPath.startsWith(`${VIRTUAL_PLUGIN_ROOT}/`) ? vPath.slice(VIRTUAL_PLUGIN_ROOT.length + 1) : vPath;
 
-  while (queue.length > 0) {
-    const file = queue.shift()!;
-    if (sourceCache.has(file)) continue;
-    const st = statSync(file);
-    if (st.size > MAX_LIMITED_PLUGIN_FILE_BYTES) {
-      throw new Error(`Plugin file "${relative(rootReal, file)}" exceeds ${MAX_LIMITED_PLUGIN_FILE_BYTES} byte limit.`);
+  if (snapshot) {
+    if (!Object.hasOwn(snapshot.files, normEntry)) {
+      throw new Error(`Plugin entry file "${normEntry}" not found in verified directory snapshot.`);
     }
-    const source = readFileSync(file, 'utf8');
-    const relDisplay = relative(rootReal, file);
-    const ext = extname(file).toLowerCase();
-    if (ext !== '.json') {
-      // AST-validate BEFORE Bun.Transpiler or Bun.build ever sees untrusted plugin source.
-      assertNoPluginImportMacros(source, ext, relDisplay);
-    }
-    sourceCache.set(file, source);
-    validatedFiles.add(file);
-    if (ext === '.json') continue;
+    const queue: string[] = [normEntry];
+    while (queue.length > 0) {
+      const relPosix = queue.shift()!;
+      const vPath = toVirtualPath(relPosix);
+      if (virtualSourceCache.has(vPath)) continue;
+      const bytes = snapshot.fileContents[relPosix];
+      if (!bytes) {
+        throw new Error(`Plugin file "${relPosix}" exceeds ${MAX_LIMITED_PLUGIN_FILE_BYTES} byte limit or was not captured in snapshot.`);
+      }
+      if (bytes.byteLength > MAX_LIMITED_PLUGIN_FILE_BYTES) {
+        throw new Error(`Plugin file "${relPosix}" exceeds ${MAX_LIMITED_PLUGIN_FILE_BYTES} byte limit.`);
+      }
+      const source = bytes.toString('utf8');
+      const ext = posix.extname(relPosix).toLowerCase();
+      if (ext !== '.json') {
+        // AST-validate BEFORE Bun.Transpiler or Bun.build ever sees untrusted plugin source.
+        assertNoPluginImportMacros(source, ext, relPosix);
+      }
+      virtualSourceCache.set(vPath, source);
+      validatedVirtualFiles.add(vPath);
+      relPosixList.push(relPosix);
+      if (ext === '.json') continue;
 
-    const transpiler = new Bun.Transpiler({
-      loader: loaderForExt(ext),
-      target: 'browser',
-      macro: {},
-    });
-    const imports = transpiler.scanImports(source);
-    for (const imp of imports) {
-      const target = resolveRelativeImport(rootReal, file, imp.path);
-      if (!sourceCache.has(target)) queue.push(target);
+      const transpiler = new Bun.Transpiler({
+        loader: loaderForExt(ext),
+        target: 'browser',
+        macro: {},
+      });
+      const imports = transpiler.scanImports(source);
+      for (const imp of imports) {
+        const targetRel = resolveSnapshotRelativeImport(snapshot, relPosix, imp.path);
+        const targetVPath = toVirtualPath(targetRel);
+        if (!virtualSourceCache.has(targetVPath)) queue.push(targetRel);
+      }
+    }
+  } else {
+    const entryAbs = resolve(rootReal, entryRelativePath);
+    const entryReal = assertNoSymlinksAlongPath(rootReal, entryAbs);
+    const queue: string[] = [entryReal];
+    while (queue.length > 0) {
+      const file = queue.shift()!;
+      const relPosix = relative(rootReal, file).split(sep).join('/');
+      const vPath = toVirtualPath(relPosix);
+      if (virtualSourceCache.has(vPath)) continue;
+      const bytes = readRegularFileNoFollow(file, MAX_LIMITED_PLUGIN_FILE_BYTES);
+      const source = bytes.toString('utf8');
+      const ext = extname(file).toLowerCase();
+      if (ext !== '.json') {
+        // AST-validate BEFORE Bun.Transpiler or Bun.build ever sees untrusted plugin source.
+        assertNoPluginImportMacros(source, ext, relPosix);
+      }
+      virtualSourceCache.set(vPath, source);
+      validatedVirtualFiles.add(vPath);
+      relPosixList.push(relPosix);
+      if (ext === '.json') continue;
+
+      const transpiler = new Bun.Transpiler({
+        loader: loaderForExt(ext),
+        target: 'browser',
+        macro: {},
+      });
+      const imports = transpiler.scanImports(source);
+      for (const imp of imports) {
+        const target = resolveRelativeImport(rootReal, file, imp.path);
+        const targetRel = relative(rootReal, target).split(sep).join('/');
+        if (!virtualSourceCache.has(toVirtualPath(targetRel))) queue.push(target);
+      }
     }
   }
 
+  const virtualEntry = toVirtualPath(normEntry);
+  const virtualFilesMap: Record<string, string> = {};
+  for (const [vPath, contents] of virtualSourceCache.entries()) {
+    virtualFilesMap[vPath] = contents;
+  }
+
+  const resolveVirtualImport = (importerVPath: string, specifier: string): string => {
+    const importerRel = fromVirtualPath(importerVPath);
+    if (snapshot) {
+      return toVirtualPath(resolveSnapshotRelativeImport(snapshot, importerRel, specifier));
+    }
+    const importerReal = resolve(rootReal, importerRel);
+    const resolvedReal = resolveRelativeImport(rootReal, importerReal, specifier);
+    const resolvedRel = relative(rootReal, resolvedReal).split(sep).join('/');
+    return toVirtualPath(resolvedRel);
+  };
+
   const built = await Bun.build({
-    entrypoints: [entryReal],
+    entrypoints: [virtualEntry],
+    files: virtualFilesMap,
     format: 'cjs',
     target: 'browser',
     env: 'disable',
@@ -692,19 +843,19 @@ export async function bundleLimitedPluginSource(
             if ((args.kind as string) === 'macro') {
               throw new Error(`Sandboxed plugin import macro refused: "${args.path}"`);
             }
-            if (args.path === entryReal) {
-              return { path: entryReal, namespace: 'confined' };
+            if (args.path === virtualEntry) {
+              return { path: virtualEntry, namespace: 'confined' };
             }
-            const importer = args.importer || entryReal;
-            const resolved = resolveRelativeImport(rootReal, importer, args.path);
+            const importer = args.importer || virtualEntry;
+            const resolved = resolveVirtualImport(importer, args.path);
             return { path: resolved, namespace: 'confined' };
           });
           build.onLoad({ filter: /.*/, namespace: 'confined' }, (args) => {
-            const contents = sourceCache.get(args.path);
-            if (contents === undefined || !validatedFiles.has(args.path)) {
+            const contents = virtualSourceCache.get(args.path);
+            if (contents === undefined || !validatedVirtualFiles.has(args.path)) {
               throw new Error(`Unvalidated plugin source requested: "${args.path}"`);
             }
-            const ext = extname(args.path).toLowerCase();
+            const ext = posix.extname(args.path).toLowerCase();
             return {
               contents,
               loader: ext === '.json' ? 'json' : loaderForExt(ext),
@@ -720,7 +871,7 @@ export async function bundleLimitedPluginSource(
     throw new Error(`Failed to bundle sandboxed plugin: ${msgs || 'unknown build error'}`);
   }
   const code = await built.outputs[0]!.text();
-  return { code, files: [...sourceCache.keys()].map((p) => relative(rootReal, p)) };
+  return { code, files: relPosixList };
 }
 
 function assertQuickJsAllocated(ctx: QuickJSContext, handle: QuickJSHandle): QuickJSHandle {
@@ -1301,7 +1452,7 @@ export function isPluginDomainAllowed(hostname: string, allowedDomains: readonly
       const base = d.slice(2);
       return Boolean(base) && (normHost === base || normHost.endsWith(`.${base}`));
     }
-    return normHost === d || normHost.endsWith(`.${d}`);
+    return normHost === d;
   });
 }
 
@@ -1527,6 +1678,7 @@ export interface LoadLimitedPluginOptions {
   readonly pluginId: string;
   readonly pluginDir: string;
   readonly entry?: string | undefined;
+  readonly snapshot?: CapturedPluginDirectorySnapshot | undefined;
   readonly trustTier: PluginTrustTier;
   readonly declaredCapabilities?: readonly PluginCapability[] | undefined;
   readonly allowedDomains?: readonly string[] | undefined;
@@ -1573,7 +1725,11 @@ export async function loadLimitedPluginInSandbox(
     );
   }
   const grantedSet = new Set<PluginCapability>(capRes.granted);
-  const { code } = await bundleLimitedPluginSource(options.pluginDir, options.entry ?? 'index.js');
+  const { code } = await bundleLimitedPluginSource(
+    options.pluginDir,
+    options.entry ?? 'index.js',
+    options.snapshot ? { snapshot: options.snapshot } : undefined,
+  );
 
   const qjs = await createIsolatedQuickJsModule();
   const runtime = qjs.newRuntime();
@@ -2482,7 +2638,11 @@ export async function loadLimitedPluginInSandbox(
     }
     await localEventDepthStore.run(nextDepth, async () => {
       for (const listener of listeners) {
-        if (disposed) break;
+        if (disposed || !listener.alive) continue;
+        const stillSubscribed =
+          eventListeners.get(eventName)?.has(listener) === true
+          || (eventName !== '*' && eventListeners.get('*')?.has(listener) === true);
+        if (!stillSubscribed) continue;
         await callVmFunction(listener, [payload]);
       }
     });
@@ -2912,8 +3072,10 @@ export async function loadLimitedPluginInSandbox(
       : typeof desc['method'] === 'string'
         ? desc['method'].trim()
         : '';
-    if (!rawId || /[\s\0]/.test(rawId)) {
-      return returnSafeError('registerGatewayMethod descriptor.id must be a non-empty identifier without whitespace');
+    if (isInvalidPluginSelectorIdentifier(rawId)) {
+      return returnSafeError(
+        `registerGatewayMethod descriptor.id must be a non-empty identifier (<= ${MAX_SANDBOX_SELECTOR_ID_CHARS} chars) without whitespace, ":", "/", or control characters`,
+      );
     }
     let access: 'public' | 'authenticated' | 'operator' | 'internal' = 'authenticated';
     if (desc['access'] !== undefined) {
@@ -2936,7 +3098,15 @@ export async function loadLimitedPluginInSandbox(
       }
       if (filtered.length > 0) transport = filtered;
     }
+    if (desc['method'] !== undefined && typeof desc['method'] !== 'string') {
+      return returnSafeError('registerGatewayMethod descriptor.method must be a string when provided');
+    }
     const methodName = typeof desc['method'] === 'string' && desc['method'].trim() ? desc['method'].trim() : rawId;
+    if (isInvalidPluginSelectorIdentifier(methodName)) {
+      return returnSafeError(
+        `registerGatewayMethod descriptor.method must be a non-empty identifier (<= ${MAX_SANDBOX_SELECTOR_ID_CHARS} chars) without whitespace, ":", "/", or control characters`,
+      );
+    }
     const validatedDesc: Record<string, unknown> = {
       ...desc,
       id: rawId,
@@ -3021,11 +3191,15 @@ export async function loadLimitedPluginInSandbox(
     try {
       handlerH = ctx.getProp(pluginH, 'handleWebhook');
       sendH = ctx.getProp(pluginH, 'send');
-      if (!id || /[\s\0]/.test(id)) {
-        return returnSafeError('registerChannelPlugin requires a non-empty id without whitespace');
+      if (isInvalidPluginSelectorIdentifier(id)) {
+        return returnSafeError(
+          `registerChannelPlugin requires a non-empty id (<= ${MAX_SANDBOX_SELECTOR_ID_CHARS} chars) without whitespace, ":", "/", or control characters`,
+        );
       }
-      if (!surface || /[\s\0]/.test(surface)) {
-        return returnSafeError('registerChannelPlugin requires a non-empty surface without whitespace');
+      if (isInvalidPluginSelectorIdentifier(surface)) {
+        return returnSafeError(
+          `registerChannelPlugin requires a non-empty surface (<= ${MAX_SANDBOX_SELECTOR_ID_CHARS} chars) without whitespace, ":", "/", or control characters`,
+        );
       }
       const pathErr = validatePluginChannelWebhookPath(webhookPath);
       if (pathErr) {
@@ -3295,6 +3469,9 @@ export async function loadLimitedPluginInSandbox(
       if (id.length > MAX_SANDBOX_PANEL_ID_CHARS) {
         return returnSafeError(`registerPanel id exceeds maximum length (${MAX_SANDBOX_PANEL_ID_CHARS} chars)`);
       }
+      if (isInvalidPluginSelectorIdentifier(id)) {
+        return returnSafeError('registerPanel id must not contain whitespace, ":", "/", or control characters');
+      }
       title = title.slice(0, MAX_SANDBOX_PANEL_TITLE_CHARS);
       const onActionKind = ctx.typeof(onActionH);
       if (onActionKind !== 'undefined' && !ctx.sameValue(onActionH, ctx.null)) {
@@ -3418,21 +3595,44 @@ export async function loadLimitedPluginInSandbox(
     });
   });
 
+  // Guarded rejected Promise helper (allocates error & checked deferred without throwing across FFI on OOM)
+  const rejectPromiseWithError = (err: unknown): QuickJSHandle => {
+    const deferred = newCheckedPromise();
+    if (!deferred) return ctx.undefined;
+    const eh = err instanceof PluginTierRefusalError
+      ? stampRefusal(err)
+      : newSafeError(err instanceof Error ? err.message : String(err));
+    if (!eh) {
+      try { deferred.dispose(); } catch { /* disposed or OOM */ }
+      return ctx.undefined;
+    }
+    try {
+      deferred.reject(eh);
+    } catch {
+      hostOom = true;
+      try { deferred.dispose(); } catch { /* disposed or OOM */ }
+      return ctx.undefined;
+    } finally {
+      eh.dispose();
+    }
+    return deferred.handle;
+  };
+
   attachFn(apiObj, 'emitEvent', (nameH, payloadH) => {
     if (disposed || cpuQuarantined || hostOom) {
-      return returnSafeError(cpuQuarantineReason ?? `Plugin "${options.pluginId}" is disposed`);
+      return rejectPromiseWithError(new Error(cpuQuarantineReason ?? `Plugin "${options.pluginId}" is disposed`));
     }
     const eventName = readTrimmedString(nameH);
     if (!eventName) {
-      return returnSafeError('emitEvent requires a non-empty eventName');
+      return rejectPromiseWithError(new Error('emitEvent requires a non-empty eventName'));
     }
     if (eventName.length > MAX_SANDBOX_EVENT_NAME_CHARS) {
-      return returnSafeError(`Event name exceeds maximum length (${MAX_SANDBOX_EVENT_NAME_CHARS} chars)`);
+      return rejectPromiseWithError(new Error(`Event name exceeds maximum length (${MAX_SANDBOX_EVENT_NAME_CHARS} chars)`));
     }
     const emitCheck = isPluginEventEmissionAllowed(eventName, options.trustTier);
     if (!emitCheck.allowed) {
       if (options.trustTier !== 'trusted' && eventName !== '*') {
-        return returnStampedRefusal(
+        return rejectPromiseWithError(
           new PluginTierRefusalError(
             emitCheck.reason ?? `Plugin "${options.pluginId}" is not permitted to emit event "${eventName.slice(0, 64)}".`,
             'events:emit',
@@ -3440,10 +3640,14 @@ export async function loadLimitedPluginInSandbox(
           ),
         );
       }
-      return returnSafeError(emitCheck.reason ?? `Plugin "${options.pluginId}" is not permitted to emit event "${eventName.slice(0, 64)}".`);
+      return rejectPromiseWithError(
+        new Error(emitCheck.reason ?? `Plugin "${options.pluginId}" is not permitted to emit event "${eventName.slice(0, 64)}".`),
+      );
     }
     if (localPendingEvents >= MAX_SANDBOX_PENDING_EVENTS) {
-      return returnSafeError(`Plugin "${options.pluginId}" exceeded max pending events (${MAX_SANDBOX_PENDING_EVENTS})`);
+      return rejectPromiseWithError(
+        new Error(`Plugin "${options.pluginId}" exceeded max pending events (${MAX_SANDBOX_PENDING_EVENTS})`),
+      );
     }
     const now = Date.now();
     if (now - localEventWindowStartMs >= SANDBOX_EVENT_WINDOW_MS) {
@@ -3451,8 +3655,10 @@ export async function loadLimitedPluginInSandbox(
       localEventWindowCount = 0;
     }
     if (localEventWindowCount >= MAX_SANDBOX_EVENTS_PER_WINDOW) {
-      return returnSafeError(
-        `Plugin "${options.pluginId}" exceeded event emission rate limit (${MAX_SANDBOX_EVENTS_PER_WINDOW} events per ${SANDBOX_EVENT_WINDOW_MS}ms)`,
+      return rejectPromiseWithError(
+        new Error(
+          `Plugin "${options.pluginId}" exceeded event emission rate limit (${MAX_SANDBOX_EVENTS_PER_WINDOW} events per ${SANDBOX_EVENT_WINDOW_MS}ms)`,
+        ),
       );
     }
 
@@ -3464,12 +3670,12 @@ export async function loadLimitedPluginInSandbox(
       try {
         hostReservation = options.host.reserveEventEmit(eventName);
       } catch (err) {
-        return err instanceof PluginTierRefusalError
-          ? returnStampedRefusal(err)
-          : returnSafeError(err instanceof Error ? err.message : String(err));
+        return rejectPromiseWithError(err);
       }
     } else if (inheritedLocalDepth > MAX_SANDBOX_EVENT_DEPTH) {
-      return returnSafeError(`Plugin "${options.pluginId}" event dispatch depth limit (${MAX_SANDBOX_EVENT_DEPTH}) exceeded`);
+      return rejectPromiseWithError(
+        new Error(`Plugin "${options.pluginId}" event dispatch depth limit (${MAX_SANDBOX_EVENT_DEPTH}) exceeded`),
+      );
     }
 
     let scheduled = false;
@@ -3566,29 +3772,6 @@ export async function loadLimitedPluginInSandbox(
       throw err;
     }
   });
-
-  // Guarded rejected Promise helper (allocates error & checked deferred without throwing across FFI on OOM)
-  const rejectPromiseWithError = (err: unknown): QuickJSHandle => {
-    const deferred = newCheckedPromise();
-    if (!deferred) return ctx.undefined;
-    const eh = err instanceof PluginTierRefusalError
-      ? stampRefusal(err)
-      : newSafeError(err instanceof Error ? err.message : String(err));
-    if (!eh) {
-      try { deferred.dispose(); } catch { /* disposed or OOM */ }
-      return ctx.undefined;
-    }
-    try {
-      deferred.reject(eh);
-    } catch {
-      hostOom = true;
-      try { deferred.dispose(); } catch { /* disposed or OOM */ }
-      return ctx.undefined;
-    } finally {
-      eh.dispose();
-    }
-    return deferred.handle;
-  };
 
   const uiObj = ctx.newObject();
   try {

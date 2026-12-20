@@ -339,6 +339,26 @@ function inferBareModelFamily(m: string): string | undefined {
   return undefined;
 }
 
+function isValidDirectVendorModelSuffix(rest: string): boolean {
+  if (!rest || rest.includes('/') || BEDROCK_MODEL_RE.test(rest)) return false;
+  const colonIdx = rest.indexOf(':');
+  if (colonIdx !== -1) {
+    const colonPrefix = rest.slice(0, colonIdx);
+    const colonSuffix = rest.slice(colonIdx + 1);
+    if (
+      !colonPrefix
+      || !colonSuffix
+      || colonPrefix === 'hf'
+      || Object.hasOwn(DIRECT_VENDOR_PREFIX_FAMILY, colonPrefix)
+      || COLON_NON_DIRECT_PROVIDERS.has(colonPrefix)
+      || !BARE_MODEL_TAG_SUFFIX_RE.test(colonSuffix)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function inferProviderFamily(model?: string): string | undefined {
   if (!model) return undefined;
   const m = model.trim().toLowerCase();
@@ -349,22 +369,7 @@ export function inferProviderFamily(model?: string): string | undefined {
     const rest = m.slice(slashIdx + 1);
     if (!Object.hasOwn(DIRECT_VENDOR_PREFIX_FAMILY, prefix)) return undefined;
     const prefixFamily = DIRECT_VENDOR_PREFIX_FAMILY[prefix]!;
-    if (!rest || rest.includes('/') || BEDROCK_MODEL_RE.test(rest)) return undefined;
-    const colonIdx = rest.indexOf(':');
-    if (colonIdx !== -1) {
-      const colonPrefix = rest.slice(0, colonIdx);
-      const colonSuffix = rest.slice(colonIdx + 1);
-      if (
-        !colonPrefix
-        || !colonSuffix
-        || colonPrefix === 'hf'
-        || Object.hasOwn(DIRECT_VENDOR_PREFIX_FAMILY, colonPrefix)
-        || COLON_NON_DIRECT_PROVIDERS.has(colonPrefix)
-        || !BARE_MODEL_TAG_SUFFIX_RE.test(colonSuffix)
-      ) {
-        return undefined;
-      }
-    }
+    if (!isValidDirectVendorModelSuffix(rest)) return undefined;
     const suffixFamily = inferBareModelFamily(rest);
     if (suffixFamily && suffixFamily !== prefixFamily) return undefined;
     return prefixFamily;
@@ -377,7 +382,7 @@ export function inferProviderFamily(model?: string): string | undefined {
     // Treat `<provider>:<model>` as an explicit provider prefix unless the suffix is a bare model tag (`:latest`, `:1.5b`, `:q4_k_m`, `:0`)
     if (Object.hasOwn(DIRECT_VENDOR_PREFIX_FAMILY, prefix) && !BARE_MODEL_TAG_SUFFIX_RE.test(suffix)) {
       const prefixFamily = DIRECT_VENDOR_PREFIX_FAMILY[prefix]!;
-      if (suffix.includes('/')) return undefined;
+      if (!isValidDirectVendorModelSuffix(suffix)) return undefined;
       const suffixFamily = inferBareModelFamily(suffix);
       if (suffixFamily && suffixFamily !== prefixFamily) return undefined;
       return prefixFamily;

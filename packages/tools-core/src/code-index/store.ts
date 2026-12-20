@@ -8,6 +8,11 @@ import { redactLocalText } from '@goodvibes/redaction';
 import { assertWithinWorkspace, compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 import { codeSearchRerankBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
 import type { CoreToolDefinition } from '../index.ts';
+import {
+  isSensitiveWorkspaceFilePath,
+  redactTextPreservingLines,
+  sliceUtf16SafeStart,
+} from '../sensitive-files.ts';
 import { chunkCodeFile } from './chunking.ts';
 import {
   EmbeddingProviderRegistry,
@@ -35,6 +40,8 @@ export const CODE_INDEX_MAX_FILES = 50_000;
 export const CODE_INDEX_MAX_FILE_BYTES = 1024 * 1024;
 export const CODE_INDEX_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
 export const EMBED_BATCH_SIZE = 64;
+export const EMBED_BATCH_MAX_BYTES = 128 * 1024;
+export const MAX_EMBED_QUERY_CHARS = 4_096;
 export const MAX_CONSECUTIVE_INDEX_FAILURES = 5;
 export const DEFAULT_REINDEX_DEBOUNCE_MS = 300;
 const STALE_MTIME_TOLERANCE_MS = 1;
@@ -389,6 +396,7 @@ export interface CodeIndexStoreOptions {
   readonly maxFileBytes?: number | undefined;
   readonly maxTotalBytes?: number | undefined;
   readonly keepCurrent?: boolean | undefined;
+  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
 }
 
 export class CodeIndexStore {
@@ -398,6 +406,7 @@ export class CodeIndexStore {
   private readonly maxFiles: number;
   private readonly maxFileBytes: number;
   private readonly maxTotalBytes: number;
+  private readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   private db: Database | null = null;
   private vectorBackend: VectorBackend = 'pure-ts-cosine';
   private vectorDims: number = CODE_VECTOR_DIMS;
@@ -415,7 +424,16 @@ export class CodeIndexStore {
     this.maxFileBytes = opts.maxFileBytes ?? CODE_INDEX_MAX_FILE_BYTES;
     this.maxTotalBytes = opts.maxTotalBytes ?? CODE_INDEX_MAX_TOTAL_BYTES;
     this.keepCurrentFlag = opts.keepCurrent ?? false;
+    this.secretValuesProvider = opts.secretValuesProvider;
     this.open();
+  }
+
+  private mergeSecretValues(extra?: readonly string[]): readonly string[] | undefined {
+    const provided = this.secretValuesProvider?.();
+    if (!provided?.length && !extra?.length) return undefined;
+    if (!provided?.length) return extra;
+    if (!extra?.length) return provided;
+    return [...provided, ...extra];
   }
 
   private open(): void {
@@ -703,7 +721,7 @@ export class CodeIndexStore {
     const relPath = checked.relPath;
     const fullPath = checked.fullPath;
     const segments = relPath.split('/').filter(Boolean);
-    if (segments.some((seg) => ALWAYS_IGNORE_DIRS.has(seg))) {
+    if (segments.some((seg) => ALWAYS_IGNORE_DIRS.has(seg)) || isSensitiveWorkspaceFilePath(relPath)) {
       this.removeFileChunks(db, relPath);
       return 'skipped';
     }
@@ -753,7 +771,9 @@ export class CodeIndexStore {
       if (existing?.file_revision === read.revision) return 'unchanged';
     }
 
-    const chunked = await chunkCodeFile(relPath, read.content);
+    const mergedSecrets = this.mergeSecretValues();
+    const redactedContent = redactTextPreservingLines(read.content, mergedSecrets);
+    const chunked = await chunkCodeFile(relPath, redactedContent);
     if (
       this.epoch !== startEpoch
       || this.mutationEpoch !== startMutationEpoch
@@ -767,7 +787,8 @@ export class CodeIndexStore {
       return 'removed';
     }
 
-    const vectors = await this.embedTextsBatched(provider, chunked.chunks.map((c) => c.embedText), options?.signal);
+    const redactedTexts = chunked.chunks.map((c) => redactTextPreservingLines(c.embedText, mergedSecrets));
+    const vectors = await this.embedTextsBatched(provider, redactedTexts, options?.signal);
     if (
       this.epoch !== startEpoch
       || this.mutationEpoch !== startMutationEpoch
@@ -832,28 +853,49 @@ export class CodeIndexStore {
     signal?: AbortSignal,
   ): Promise<readonly (readonly number[])[]> {
     const out: Array<readonly number[]> = [];
-    for (let i = 0; i < texts.length; i += EMBED_BATCH_SIZE) {
-      const batch = texts.slice(i, i + EMBED_BATCH_SIZE);
-      const vecs = await provider.embedBatch(batch, signal);
+    let batch: string[] = [];
+    let batchBytes = 0;
+    const flush = async (): Promise<void> => {
+      if (batch.length === 0) return;
+      const toSend = batch;
+      batch = [];
+      batchBytes = 0;
+      const vecs = await provider.embedBatch(toSend, signal);
       out.push(...vecs);
+    };
+    for (const text of texts) {
+      const itemBytes = Buffer.byteLength(text, 'utf8');
+      if (batch.length > 0 && (batch.length >= EMBED_BATCH_SIZE || batchBytes + itemBytes > EMBED_BATCH_MAX_BYTES)) {
+        await flush();
+      }
+      batch.push(text);
+      batchBytes += itemBytes;
     }
+    await flush();
     return out;
   }
 
   /**
    * Single-flight full workspace build respecting nested `.gitignore` files, byte/file caps,
-   * SHA-256 skip of unchanged files, and monotonic close-epoch cancellation.
+   * sensitive-file exclusions, secret redaction, SHA-256 skip of unchanged files, and monotonic
+   * close-epoch cancellation.
    */
-  buildFull(signal?: AbortSignal): Promise<CodeIndexBuildReport> {
+  buildFull(
+    signal?: AbortSignal,
+    options?: { readonly secretValues?: readonly string[] | undefined },
+  ): Promise<CodeIndexBuildReport> {
     if (this.activeBuild) return this.activeBuild;
-    const run = this.runBuildFull(signal).finally(() => {
+    const run = this.runBuildFull(signal, options?.secretValues).finally(() => {
       this.activeBuild = null;
     });
     this.activeBuild = run;
     return run;
   }
 
-  private async runBuildFull(signal?: AbortSignal): Promise<CodeIndexBuildReport> {
+  private async runBuildFull(
+    signal?: AbortSignal,
+    extraSecretValues?: readonly string[],
+  ): Promise<CodeIndexBuildReport> {
     const startedAt = Date.now();
     const startEpoch = this.epoch;
     const db = this.requireDb();
@@ -909,7 +951,7 @@ export class CodeIndexStore {
           }
           walk(full, localRules);
         } else if (st.isFile()) {
-          if (isIgnoredByRules(rel, false, localRules)) {
+          if (isSensitiveWorkspaceFilePath(rel) || isIgnoredByRules(rel, false, localRules)) {
             skipped.ignoredByGitignore += 1;
             continue;
           }
@@ -975,13 +1017,16 @@ export class CodeIndexStore {
       }
 
       try {
-        const chunked = await chunkCodeFile(rel, read.content);
+        const mergedSecrets = this.mergeSecretValues(extraSecretValues);
+        const redactedContent = redactTextPreservingLines(read.content, mergedSecrets);
+        const chunked = await chunkCodeFile(rel, redactedContent);
         if (this.epoch !== startEpoch || this.mutationEpoch !== buildMutationEpoch || !this.db) { aborted = true; break; }
         if (chunked.mode === 'window') skipped.chunkedByWindow += 1;
         if (chunked.mode === 'empty' || chunked.chunks.length === 0) {
           this.removeFileChunks(db, rel);
         } else {
-          const vectors = await this.embedTextsBatched(provider, chunked.chunks.map((c) => c.embedText), signal);
+          const redactedTexts = chunked.chunks.map((c) => redactTextPreservingLines(c.embedText, mergedSecrets));
+          const vectors = await this.embedTextsBatched(provider, redactedTexts, signal);
           if (
             this.epoch !== startEpoch
             || this.mutationEpoch !== buildMutationEpoch
@@ -1116,8 +1161,9 @@ export class CodeIndexStore {
     const activeSpace = embeddingSpaceKey(provider);
     const storedSpace = this.readMeta(db, 'embedding_space');
 
+    const mergedSecrets = this.mergeSecretValues(options?.secretValues);
     if (storedSpace !== activeSpace || provider.dimensions !== this.vectorDims) {
-      const lexical = await this.searchLexical(query, limit, options?.judgmentPort, options?.secretValues, options?.signal, startEpoch);
+      const lexical = await this.searchLexical(query, limit, options?.judgmentPort, mergedSecrets, options?.signal, startEpoch);
       return {
         hits: lexical,
         retrieval: 'lexical',
@@ -1129,7 +1175,9 @@ export class CodeIndexStore {
       };
     }
 
-    const [queryVec] = await provider.embedBatch([query], options?.signal);
+    const boundedQuery = sliceUtf16SafeStart(query, MAX_EMBED_QUERY_CHARS);
+    const safeEmbedQuery = redactLocalText(boundedQuery, mergedSecrets);
+    const [queryVec] = await provider.embedBatch([safeEmbedQuery], options?.signal);
     if (this.epoch !== startEpoch || !this.db) {
       throw new Error('CodeIndexStore was closed during search.');
     }
@@ -1141,7 +1189,7 @@ export class CodeIndexStore {
       || postActiveSpace !== activeSpace
       || provider.dimensions !== this.vectorDims
     ) {
-      const lexical = await this.searchLexical(query, limit, options?.judgmentPort, options?.secretValues, options?.signal, startEpoch);
+      const lexical = await this.searchLexical(query, limit, options?.judgmentPort, mergedSecrets, options?.signal, startEpoch);
       return {
         hits: lexical,
         retrieval: 'lexical',
@@ -1178,7 +1226,7 @@ export class CodeIndexStore {
         end_line: number;
       } | null;
       if (!row) continue;
-      const rawSnippet = this.readChunkSnippet(row.path, row.start_line, row.end_line);
+      const snippet = this.readChunkSnippet(row.path, row.start_line, row.end_line, undefined, 600, mergedSecrets);
       hits.push({
         chunkId: row.chunk_id,
         path: row.path,
@@ -1189,7 +1237,7 @@ export class CodeIndexStore {
         endLine: row.end_line,
         score: m.similarity,
         retrieval: retrievalMode,
-        snippet: rawSnippet !== undefined ? redactLocalText(rawSnippet, options?.secretValues) : undefined,
+        snippet,
       });
     }
     return { hits, retrieval: retrievalMode };
@@ -1201,10 +1249,17 @@ export class CodeIndexStore {
     endLine: number,
     expectedMtime?: number,
     maxChars = 600,
+    secretValues?: readonly string[],
   ): string | undefined {
+    if (isSensitiveWorkspaceFilePath(relPath)) {
+      return '';
+    }
     const checked = resolveSafeNonSymlinkFile(this.workspaceRoot, relPath);
     if (checked.kind !== 'ok') {
       return undefined;
+    }
+    if (isSensitiveWorkspaceFilePath(checked.relPath)) {
+      return '';
     }
     const full = checked.fullPath;
     let fd: number | undefined;
@@ -1215,8 +1270,10 @@ export class CodeIndexStore {
       if (expectedMtime !== undefined && Math.abs(Math.floor(st.mtimeMs) - expectedMtime) > STALE_MTIME_TOLERANCE_MS) {
         return undefined;
       }
-      const lines = readFileSync(fd, 'utf8').split('\n');
-      return lines.slice(Math.max(0, startLine - 1), endLine).join('\n').slice(0, maxChars);
+      const redactedContent = redactTextPreservingLines(readFileSync(fd, 'utf8'), secretValues);
+      const lines = redactedContent.split('\n');
+      const sliced = lines.slice(Math.max(0, startLine - 1), endLine).join('\n');
+      return sliceUtf16SafeStart(sliced, maxChars);
     } catch {
       return undefined;
     } finally {
@@ -1298,10 +1355,11 @@ export class CodeIndexStore {
       if (this.epoch !== startEpoch || !this.db) {
         throw new Error('CodeIndexStore was closed during search.');
       }
-      const fullSnippet =
-        this.readChunkSnippet(c.path, c.start_line, c.end_line, c.mtime, MAX_LEXICAL_SOURCE_BYTES) ?? `${c.path}:${c.symbol}`;
-      const redactedFullSnippet = redactLocalText(fullSnippet, secretValues);
-      const snippet = redactedFullSnippet.slice(0, 600);
+      const readSnippet = this.readChunkSnippet(c.path, c.start_line, c.end_line, c.mtime, MAX_LEXICAL_SOURCE_BYTES, secretValues);
+      const redactedFullSnippet = readSnippet !== undefined
+        ? readSnippet
+        : redactLocalText(`${c.path}:${c.symbol}`, secretValues);
+      const snippet = sliceUtf16SafeStart(redactedFullSnippet, 600);
       const hay = `${c.path} ${c.symbol} ${redactedFullSnippet}`.toLowerCase();
       let overlap = 0;
       for (const t of terms) {
@@ -1514,7 +1572,9 @@ export function createCodebaseTools(
     inputSchema: z.object({}),
     describeActivity: () => ({ label: 'Building codebase semantic index' }),
     async execute(_input, ctx) {
-      const rep = await resolveStore(ctx.workspaceRoot).buildFull(ctx.signal);
+      const rep = await resolveStore(ctx.workspaceRoot).buildFull(ctx.signal, {
+        secretValues: ctx.secretValuesProvider?.(),
+      });
       return {
         ok: !rep.aborted,
         output: JSON.stringify(rep, null, 2),

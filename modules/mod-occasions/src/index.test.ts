@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import type { ModuleContext } from '@goodvibes/contracts';
+import type { ModuleContext, ModuleToolRegistration } from '@goodvibes/contracts';
 import { createOccasionsModule, OccasionStore } from './index.ts';
 
 describe('mod-occasions', () => {
@@ -58,6 +58,47 @@ describe('mod-occasions', () => {
     } finally {
       if (prevTz === undefined) delete process.env['TZ'];
       else process.env['TZ'] = prevTz;
+      db.close();
+    }
+  });
+
+  test('occasions_upcoming and occasions_save enforce resolveCallerSessionId and isKnownSession', async () => {
+    const db = new Database(':memory:');
+    try {
+      let callerSession: string | undefined = 'peer_sess';
+      const knownSessions = new Set(['owner_sess']);
+      const tools = new Map<string, (input: unknown, ctx?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }>>();
+      const mod = createOccasionsModule(db, {
+        isNonOwnerSession: (sid) => sid === 'peer_sess',
+        isKnownSession: (sid) => knownSessions.has(sid),
+        resolveCallerSessionId: () => callerSession,
+      });
+      await mod.setup({
+        registerRpc: () => {},
+        registerTool: (t: ModuleToolRegistration) => {
+          tools.set(t.name, (i, c) =>
+            t.execute(t.inputSchema.parse(i), { cwd: process.cwd(), workspaceRoot: process.cwd(), sessionId: c?.sessionId ?? '' }),
+          );
+        },
+      } as unknown as ModuleContext);
+      try {
+        const upcoming = tools.get('occasions_upcoming')!;
+        const save = tools.get('occasions_save')!;
+        // Non-owner caller session blocks even when toolCtx.sessionId is omitted
+        expect((await upcoming({ withinDays: 30 }, {})).isError).toBe(true);
+        expect((await save({ title: 'Mom', month: 5, day: 10 }, {})).isError).toBe(true);
+        // Mismatched callerSessionId vs toolSessionId is refused
+        callerSession = 'owner_sess';
+        expect((await upcoming({ withinDays: 30 }, { sessionId: 'other_sess' })).isError).toBe(true);
+        // Unknown / ephemeral MCP sessionId is refused
+        callerSession = undefined;
+        expect((await upcoming({ withinDays: 30 }, { sessionId: 'mcp_ephemeral_1' })).isError).toBe(true);
+        // Known owner session succeeds
+        expect((await upcoming({ withinDays: 30 }, { sessionId: 'owner_sess' })).isError).toBeFalsy();
+      } finally {
+        await mod.dispose?.();
+      }
+    } finally {
       db.close();
     }
   });

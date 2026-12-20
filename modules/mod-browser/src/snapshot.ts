@@ -217,16 +217,36 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
       .replace(/^-(\\d)/, (_, d) => '-\\\\3' + d + ' ');
   }
 
+  function hasCollisionInScope(sel, target, scope) {
+    if (!scope || typeof scope.querySelectorAll !== 'function') return false;
+    try {
+      const probe = scope.querySelectorAll('__gv_probe_nonexistent__');
+      if (!probe || probe.length > 0) return false;
+      const matches = scope.querySelectorAll(sel);
+      if (!matches || matches.length === 0) return false;
+      return matches.length > 1 || matches[0] !== target;
+    } catch {
+      return false;
+    }
+  }
+
   function uniqueSelectorInRoot(el) {
-    if (el.id) return '#' + cssEscapeIdent(el.id);
+    const scope = (typeof el.getRootNode === 'function' ? el.getRootNode() : null) || el.ownerDocument || document;
+    if (el.id) {
+      const idSel = '#' + cssEscapeIdent(el.id);
+      if (!hasCollisionInScope(idSel, el, scope)) return idSel;
+    }
     const parts = [];
     let cur = el;
-    while (cur && cur.nodeType === 1 && parts.length < 8) {
-      let part = cur.tagName.toLowerCase();
+    const MAX_ASCENT_DEPTH = 128;
+    while (cur && cur.nodeType === 1 && parts.length < MAX_ASCENT_DEPTH) {
       if (cur.id) {
-        parts.unshift('#' + cssEscapeIdent(cur.id));
-        break;
+        const anchored = ['#' + cssEscapeIdent(cur.id)].concat(parts).join(' > ');
+        if (!hasCollisionInScope(anchored, el, scope)) {
+          return anchored;
+        }
       }
+      let part = cur.tagName.toLowerCase();
       const parentEl = cur.parentElement;
       const siblingContainer = parentEl || (cur.parentNode && cur.parentNode.children ? cur.parentNode : null);
       if (siblingContainer) {
@@ -236,6 +256,12 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
         }
       }
       parts.unshift(part);
+      if (parts.length >= 8) {
+        const candidate = parts.join(' > ');
+        if (!hasCollisionInScope(candidate, el, scope)) {
+          return candidate;
+        }
+      }
       cur = parentEl;
     }
     return parts.join(' > ');

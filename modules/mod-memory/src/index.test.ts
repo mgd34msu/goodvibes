@@ -1,6 +1,8 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { MemoryStore } from './index.ts';
+import type { EmbeddingProvider } from '@goodvibes/tools-core';
+import type { JudgmentPort, JudgmentResult, Questions } from '@goodvibes/judgment';
+import { MemoryStore, MemoryUsageTracker } from './index.ts';
 
 describe('mod-memory', () => {
   test('saves, redacts secrets, searches by keywords, and deletes memories', () => {
@@ -54,6 +56,71 @@ describe('mod-memory', () => {
       expect(() => store.decideProposal(run.proposals[0]!.id, 'delete')).toThrow(/already merged/i);
       expect(store.list().length).toBe(1);
       expect(store.list()[0]!.content).toContain('single quotes');
+    } finally {
+      db.close();
+    }
+  });
+
+  test('preserves provider.dimensions (768-dim) without truncating to 384 and handles injected memory id === "none" in MemoryUsageTracker without RangeError', async () => {
+    const db = new Database(':memory:');
+    try {
+      // M-14: 768-dim provider stores full 768-float embeddings (3072 bytes) and reports dims: 768
+      const dims = 768;
+      const provider768: EmbeddingProvider = {
+        id: 'test-http',
+        model: 'nomic-embed-text',
+        dimensions: dims,
+        semanticRetrievalAvailable: true,
+        embedBatch: async (texts) => texts.map((t) => {
+          const v = Array.from({ length: dims }, () => 0);
+          // Place distinguishing signal strictly in upper dimensions (> 384) so truncation would break cosine similarity
+          if (t.includes('alpha-upper')) v[700] = 1;
+          else v[701] = 1;
+          return v;
+        }),
+      };
+      const store = new MemoryStore(db, { embeddingProvider: provider768 });
+      expect(store.vectorStats().dims).toBe(768);
+      const mA = store.save({ scope: 'global', title: 'Doc A', content: 'alpha-upper details' });
+      const mB = store.save({ scope: 'global', title: 'Doc B', content: 'beta-upper details' });
+      await store.reindexStale();
+      const rowA = db.query<{ embedding: Uint8Array }, [string]>('SELECT embedding FROM mod_memory_vectors WHERE record_id = ?').get(mA.id);
+      expect(rowA?.embedding.byteLength).toBe(768 * 4);
+      const hits = await store.hybridSearch('alpha-upper', { mode: 'semantic', limit: 2 });
+      expect(hits[0]?.record.id).toBe(mA.id);
+      expect(mB.id).not.toBe(mA.id);
+
+      // L-15: Memory with caller-chosen id === 'none' does not cause MemoryUsageTracker.onTurnCompleted to throw RangeError
+      const noneMem = store.save({ id: 'none', scope: 'global', title: 'Sentinel Memory', content: 'Always use bun run test' });
+      expect(noneMem.id).toBe('none');
+      const fakePort: JudgmentPort = {
+        model: 'test-model',
+        ask: async <const Q extends Questions>() => ({
+          decisionId: 'dec_test_none' as never,
+          answers: {
+            rank: {
+              type: 'choice',
+              choice: 'mem_0',
+              confidence: 0.95,
+              probabilities: { mem_0: 0.95, none: 0.05 },
+            },
+          },
+          model: 'test-model',
+          requestedModel: 'test-model',
+          usage: { inputTokens: 10, outputTokens: 5 },
+          latencyMs: 1,
+          requestId: 'req_test_none',
+        }) as unknown as JudgmentResult<Q>,
+      };
+      const tracker = new MemoryUsageTracker({
+        store,
+        judgmentPort: () => fakePort,
+      });
+      tracker.onComposed('turn-none', ['none'], Date.now(), 'sess-none');
+      const usage = await tracker.onTurnCompleted('turn-none', 'I ran bun run test as instructed.');
+      expect(usage.assessed).toEqual(['none']);
+      expect(usage.referenced).toEqual(['none']);
+      tracker.dispose();
     } finally {
       db.close();
     }

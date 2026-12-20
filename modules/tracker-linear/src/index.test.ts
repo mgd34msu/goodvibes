@@ -292,4 +292,49 @@ describe('tracker-linear', () => {
     }
     expect(fetchCalls).toBe(0);
   });
+
+  test('hasVaultKey fails closed on unresolved LINEAR_API_URL and linear_issues enforces caller/known session checks without polluting exposure', async () => {
+    const seenUrls: string[] = [];
+    const mockFetch = (async (url: string | URL | Request): Promise<Response> => {
+      seenUrls.push(String(url));
+      return Response.json({ data: { issues: { nodes: [{ id: '1', identifier: 'ENG-1', title: 'Task', url: 'https://linear.app/1', state: { name: 'Todo' } }] } } });
+    }) as unknown as typeof fetch;
+
+    const key = ['lin', 'vault', 'key', '5678'].join('_');
+    const svcUnresolved = new LinearTrackerService(
+      mockFetch,
+      {},
+      {
+        vaultSecretResolver: (k) => (k === 'LINEAR_API_KEY' ? key : undefined),
+        hasVaultKey: (k) => k === 'LINEAR_API_KEY' || k === 'LINEAR_API_URL',
+      },
+    );
+    await expect(svcUnresolved.listIssues()).rejects.toThrow(/LINEAR_API_URL is configured in the vault/i);
+    expect(seenUrls).toEqual([]);
+
+    const svc = new LinearTrackerService(mockFetch, { LINEAR_API_KEY: key });
+    const recordedExposure: string[] = [];
+    let callerSession: string | undefined = 'peer_sess';
+    const knownSessions = new Set(['owner_sess']);
+    const tools = new Map<string, (input: unknown, ctx?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }>>();
+    const mod = createLinearTrackerModule(svc, {
+      exposure: { record: (sid) => { recordedExposure.push(sid); } },
+      isNonOwnerSession: (sid) => sid === 'peer_sess',
+      isKnownSession: (sid) => knownSessions.has(sid),
+      resolveCallerSessionId: () => callerSession,
+    });
+    await mod.setup({
+      registerRpc: () => {},
+      registerTool: (t: { name: string; execute: (i: unknown, c?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }> }) => {
+        tools.set(t.name, t.execute);
+      },
+    } as never);
+    const tool = tools.get('linear_issues')!;
+    expect((await tool({}, {})).isError).toBe(true);
+    callerSession = undefined;
+    expect((await tool({}, { sessionId: 'mcp_ephemeral_1' })).isError).toBe(true);
+    expect(recordedExposure).toEqual([]);
+    expect((await tool({}, { sessionId: 'owner_sess' })).isError).toBeFalsy();
+    expect(recordedExposure).toEqual(['owner_sess']);
+  });
 });

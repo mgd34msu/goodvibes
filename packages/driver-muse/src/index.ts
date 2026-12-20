@@ -416,6 +416,7 @@ export class MuseAgentDriver implements AgentDriver {
     interface ActiveTurn {
       callbacks: DriverTurnCallbacks;
       signal: AbortSignal;
+      turnAbort: AbortController;
       output: string;
       outputTruncated: boolean;
       usage?: DriverTurnUsage | undefined;
@@ -583,7 +584,7 @@ export class MuseAgentDriver implements AgentDriver {
         || (pendingAbortedTurnStarts > 0 && !activeTurnId)
         || Boolean(reqTurnId && (abortedTurnIds.has(reqTurnId) || (activeTurnId && reqTurnId !== activeTurnId)));
       const effectiveSignal = turnRef
-        ? AbortSignal.any([approvalAbort.signal, turnRef.signal, sessionAbort.signal])
+        ? AbortSignal.any([approvalAbort.signal, turnRef.signal, turnRef.turnAbort.signal, sessionAbort.signal])
         : AbortSignal.any([approvalAbort.signal, sessionAbort.signal]);
 
       let approved = false;
@@ -623,7 +624,16 @@ export class MuseAgentDriver implements AgentDriver {
       const wasAborted = approvalAbort.signal.aborted;
       const abortReason = wasAborted ? approvalAbort.signal.reason : undefined;
       const skipNotificationDecide = abortReason === 'approval-resolved' || abortReason === 'superseded';
-      if (wasAborted || closed || stopping || disconnected || !turnRef || activeTurn !== turnRef || turnRef.signal.aborted) {
+      if (
+        wasAborted
+        || closed
+        || stopping
+        || disconnected
+        || !turnRef
+        || activeTurn !== turnRef
+        || turnRef.signal.aborted
+        || turnRef.turnAbort.signal.aborted
+      ) {
         approved = false;
       }
 
@@ -831,16 +841,27 @@ export class MuseAgentDriver implements AgentDriver {
         return;
       }
 
+      const safeInvokeCallback = (fn: () => void): void => {
+        try {
+          fn();
+        } catch {
+          /* isolate observer callback errors from Muse transport loop */
+        }
+      };
+
       const appendMuseDelta = (chunk: string): void => {
         if (!chunk || !activeTurn) return;
-        if (activeTurn.output.length + chunk.length <= MAX_MUSE_OUTPUT_BYTES) {
-          activeTurn.output += chunk;
-        } else if (!activeTurn.outputTruncated) {
-          const rem = Math.max(0, MAX_MUSE_OUTPUT_BYTES - activeTurn.output.length);
-          if (rem > 0) activeTurn.output += chunk.slice(0, rem);
-          activeTurn.outputTruncated = true;
+        const turnRef = activeTurn;
+        if (turnRef.output.length + chunk.length <= MAX_MUSE_OUTPUT_BYTES) {
+          turnRef.output += chunk;
+        } else if (!turnRef.outputTruncated) {
+          const rem = Math.max(0, MAX_MUSE_OUTPUT_BYTES - turnRef.output.length);
+          if (rem > 0) turnRef.output += chunk.slice(0, rem);
+          turnRef.outputTruncated = true;
         }
-        activeTurn.callbacks.onDelta(chunk);
+        safeInvokeCallback(() => {
+          turnRef.callbacks.onDelta(chunk);
+        });
       };
 
       const emitMuseUsageObj = (raw: Record<string, unknown> | null): void => {
@@ -868,8 +889,11 @@ export class MuseAgentDriver implements AgentDriver {
             outputTokens,
             ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
           };
-          activeTurn.usage = turnUsage;
-          activeTurn.callbacks.onUsage?.(turnUsage);
+          const turnRef = activeTurn;
+          turnRef.usage = turnUsage;
+          safeInvokeCallback(() => {
+            turnRef.callbacks.onUsage?.(turnUsage);
+          });
         }
       };
 
@@ -889,7 +913,10 @@ export class MuseAgentDriver implements AgentDriver {
           const trackedKind = hasDeltaId ? itemKinds.get(deltaKey) : undefined;
           if (trackedKind === 'reasoning' || trackedKind === 'thinking') {
             recordItemDelta(deltaKey, delta);
-            activeTurn.callbacks.onThinkingDelta?.(delta);
+            const turnRef = activeTurn;
+            safeInvokeCallback(() => {
+              turnRef.callbacks.onThinkingDelta?.(delta);
+            });
             return;
           }
           if (trackedKind !== undefined && trackedKind !== 'message' && trackedKind !== 'agentMessage') {
@@ -922,11 +949,17 @@ export class MuseAgentDriver implements AgentDriver {
             const msgKey = callId || '__reasoning__';
             const prevText = itemAgentTexts.get(msgKey) ?? '';
             const prevLen = itemEmittedLen.get(msgKey) ?? prevText.length;
+            const turnRef = activeTurn;
             if (prevLen === 0) {
-              activeTurn.callbacks.onThinkingDelta?.(text);
+              safeInvokeCallback(() => {
+                turnRef.callbacks.onThinkingDelta?.(text);
+              });
               recordItemFullText(msgKey, text);
             } else if (text.startsWith(prevText) && text.length > prevLen) {
-              activeTurn.callbacks.onThinkingDelta?.(text.slice(prevLen));
+              const suffix = text.slice(prevLen);
+              safeInvokeCallback(() => {
+                turnRef.callbacks.onThinkingDelta?.(suffix);
+              });
               recordItemFullText(msgKey, text);
             }
           }
@@ -974,28 +1007,37 @@ export class MuseAgentDriver implements AgentDriver {
         if (method === 'item/started') {
           const toolName = String(item['toolName'] ?? item['tool'] ?? item['name'] ?? kind);
           const labelSource = item['label'] ?? item['title'] ?? item['commandText'] ?? item['objective'] ?? `Muse ${toolName}`;
-          activeTurn.callbacks.onToolCall({
-            callId: callId || randomUUID(),
-            toolName,
-            label: redactLocalText(String(labelSource)),
-            status: 'running',
-            startedAt: Date.now(),
+          const turnRef = activeTurn;
+          safeInvokeCallback(() => {
+            turnRef.callbacks.onToolCall({
+              callId: callId || randomUUID(),
+              toolName,
+              label: redactLocalText(String(labelSource)),
+              status: 'running',
+              startedAt: Date.now(),
+            });
           });
         } else if (method === 'item/completed' && callId) {
           const failed = item['status'] === 'failed' || item['status'] === 'declined' || item['status'] === 'error' || item['isError'] === true;
           const detailRaw = item['detail'] ?? item['output'] ?? item['error'];
           const detail = typeof detailRaw === 'string' ? redactLocalText(detailRaw).slice(0, 200) : undefined;
-          activeTurn.callbacks.onToolResult(callId, failed ? 'error' : 'done', detail, failed ? (detail ?? 'Tool error') : undefined);
+          const turnRef = activeTurn;
+          safeInvokeCallback(() => {
+            turnRef.callbacks.onToolResult(callId, failed ? 'error' : 'done', detail, failed ? (detail ?? 'Tool error') : undefined);
+          });
         }
       } else if (method === 'item/toolCall') {
         const callId = String(params['callId'] ?? params['id'] ?? randomUUID());
         const toolName = String(params['toolName'] ?? params['name'] ?? 'muse_tool');
-        activeTurn.callbacks.onToolCall({
-          callId,
-          toolName,
-          label: redactLocalText(String(params['label'] ?? `Muse ${toolName}`)),
-          status: 'running',
-          startedAt: Date.now(),
+        const turnRef = activeTurn;
+        safeInvokeCallback(() => {
+          turnRef.callbacks.onToolCall({
+            callId,
+            toolName,
+            label: redactLocalText(String(params['label'] ?? `Muse ${toolName}`)),
+            status: 'running',
+            startedAt: Date.now(),
+          });
         });
       } else if (method === 'item/toolResult') {
         const callId = String(params['callId'] ?? params['id'] ?? '');
@@ -1005,7 +1047,10 @@ export class MuseAgentDriver implements AgentDriver {
           const errText = isErr
             ? (typeof params['error'] === 'string' ? redactLocalText(params['error']).slice(0, 200) : (detail ?? 'Tool error'))
             : undefined;
-          activeTurn.callbacks.onToolResult(callId, isErr ? 'error' : 'done', detail, errText);
+          const turnRef = activeTurn;
+          safeInvokeCallback(() => {
+            turnRef.callbacks.onToolResult(callId, isErr ? 'error' : 'done', detail, errText);
+          });
         }
       } else if (method === 'turn/completed') {
         const turnObj = asRecord(params['turn']) ?? params;
@@ -1169,7 +1214,7 @@ export class MuseAgentDriver implements AgentDriver {
       const mcpServersConfig = isReadOnlySession ? undefined : buildMuseMcpServersConfig(sessionOpts.mcpServers);
       // Mandatory MSP initialize handshake before session/resume or session/start
       const initResult = asRecord(await request('initialize', {
-        clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: '4.0.0-alpha.1' },
+        clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: '4.0.0' },
         capabilities: {
           requestedCapabilities: mcpServersConfig ? ['sessionMcp'] : [],
         },
@@ -1343,17 +1388,20 @@ export class MuseAgentDriver implements AgentDriver {
               untrackedHardCancelTimers.push(timer);
             }
           };
+          const turnAbort = new AbortController();
           const myTurn: ActiveTurn = {
             callbacks,
             signal,
+            turnAbort,
             output: '',
             outputTruncated: false,
-            resolve: (r) => { if (!r.cancelled) completedTurns += 1; activeTurnId = undefined; cleanup(); resolve(r); },
-            reject: (e) => { activeTurnId = undefined; cleanup(); reject(e); },
+            resolve: (r) => { if (!r.cancelled) completedTurns += 1; activeTurnId = undefined; turnAbort.abort('turn-ended'); cleanup(); resolve(r); },
+            reject: (e) => { activeTurnId = undefined; turnAbort.abort('turn-ended'); cleanup(); reject(e); },
           };
           const onAbort = (): void => {
             if (abortRequested) return;
             abortRequested = true;
+            turnAbort.abort('turn-interrupted');
             if (activeTurnInterruptFn === onAbort) {
               activeTurnInterruptFn = null;
             }

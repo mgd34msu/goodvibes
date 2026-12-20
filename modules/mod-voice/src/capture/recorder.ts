@@ -125,7 +125,7 @@ export function buildRecorderCommand(
   const dev = validateAudioCaptureDevice(options?.device, backend, platform);
 
   if (backend === 'pw-record') {
-    const args = ['pw-record', '--format=s16', `--rate=${rate}`, '--channels=1'];
+    const args = ['pw-record', '--raw', '--format=s16', `--rate=${rate}`, '--channels=1'];
     if (dev) args.push(`--target=${dev}`);
     args.push('-');
     return { backend, command: args, sampleRate: rate, channels: 1 };

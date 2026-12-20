@@ -34,6 +34,19 @@ import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
 const MARKETPLACE_FETCH_TIMEOUT_MS = 30_000;
 const MAX_KEY_FILE_BYTES = 64 * 1024;
+const KNOWN_BUNDLE_TRUST_KINDS = new Set(['plugin', 'skill', 'hook-pack', 'policy-pack']);
+
+function splitQualifiedTrustId(rawId: string): { readonly kind?: string | undefined; readonly bareId: string } {
+  const colonIdx = rawId.indexOf(':');
+  if (colonIdx > 0) {
+    const prefix = rawId.slice(0, colonIdx);
+    const rest = rawId.slice(colonIdx + 1);
+    if (KNOWN_BUNDLE_TRUST_KINDS.has(prefix) && rest.length > 0) {
+      return { kind: prefix, bareId: rest };
+    }
+  }
+  return { bareId: rawId };
+}
 
 function readFlag(args: readonly string[], name: string, valueFlags: ReadonlySet<string> = VALUE_FLAGS): string | undefined {
   for (let i = 0; i < args.length; i += 1) {
@@ -373,6 +386,7 @@ export async function handlePluginSubcommand(input: {
   readonly cwd: string;
   readonly dataDir: string;
   readonly output: 'text' | 'json' | 'stream-json';
+  readonly yes?: boolean | undefined;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
   readonly fetchImpl?: typeof fetch | undefined;
@@ -431,7 +445,8 @@ export async function handlePluginSubcommand(input: {
     if (pluginId && managedPolicy?.lockedSettings) {
       const rawAllowlist = managedPolicy.lockedSettings['plugins.allowed'] ?? managedPolicy.lockedSettings['plugins.allowlist'];
       if (Array.isArray(rawAllowlist) && rawAllowlist.every((entry): entry is string => typeof entry === 'string')) {
-        if (!rawAllowlist.includes(pluginId)) {
+        const { bareId } = splitQualifiedTrustId(pluginId);
+        if (!rawAllowlist.includes(pluginId) && !rawAllowlist.includes(bareId)) {
           return emitError(
             `Plugin "${pluginId}" is not permitted by enterprise managed policy allowlist (${managedPolicy.organization}).`,
             1,
@@ -848,7 +863,7 @@ export async function handlePluginSubcommand(input: {
       const refLoc = pos[0]?.trim();
       const sha256 = readFlag(subRest, '--sha256')?.trim() ?? '';
       const gitRef = readFlag(subRest, '--ref')?.trim();
-      const confirmYes = yesFlag.value;
+      const confirmYes = yesFlag.value || Boolean(input.yes);
       if (!refLoc) {
         return emitError('Usage: goodvibes plugin bundles install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]', 2, 'usage_error');
       }
@@ -963,7 +978,7 @@ export async function handlePluginSubcommand(input: {
               type: 'module',
               main: 'index.ts',
               devDependencies: {
-                '@goodvibes/plugin-sdk': '^4.0.0-alpha.1',
+                '@goodvibes/plugin-sdk': '^4.0.0',
               },
             },
             null,
@@ -1328,7 +1343,8 @@ export async function handlePluginSubcommand(input: {
     if (confirmFlag.error) {
       return emitError(confirmFlag.error, 2, 'usage_error');
     }
-    const confirmYes = confirmFlag.value;
+    const confirmYes = confirmFlag.value || Boolean(input.yes);
+    const { kind: qualifiedKind, bareId } = splitQualifiedTrustId(id);
     const pluginDir = dirFlag ? resolve(cwd, dirFlag) : undefined;
     if (pluginDir && !existsSync(pluginDir)) {
       return emitError(`Plugin directory does not exist: ${pluginDir}`, 1, 'not_found');
@@ -1337,50 +1353,82 @@ export async function handlePluginSubcommand(input: {
     let mainFile: string | undefined;
     let manifestName: string | undefined;
     let bundleManifestId: string | undefined;
+    let bundleManifestKind: string | undefined;
     if (pluginDir) {
       const manifestPath = join(pluginDir, 'manifest.json');
       if (existsSync(manifestPath)) {
+        let parsedJson: unknown;
         try {
-          const parsedManifest = validatePluginManifest(
-            JSON.parse(readRegularFileBounded(manifestPath, MAX_MARKETPLACE_INDEX_BYTES)),
+          parsedJson = JSON.parse(readRegularFileBounded(manifestPath, MAX_MARKETPLACE_INDEX_BYTES));
+        } catch (err) {
+          return emitError(
+            `Refused setting trust for "${id}": malformed manifest.json in "${pluginDir}" (${err instanceof Error ? err.message : String(err)}).`,
+            1,
+            'invalid_manifest',
           );
-          if (parsedManifest.ok) {
-            manifestName = parsedManifest.manifest.name;
-            if (parsedManifest.manifest.main) {
-              mainFile = parsedManifest.manifest.main;
-            }
-          }
-        } catch {
-          // Leave manifestName/mainFile undefined; checked below before granting signed-manifest trust
+        }
+        const parsedManifest = validatePluginManifest(parsedJson);
+        if (!parsedManifest.ok) {
+          return emitError(
+            `Refused setting trust for "${id}": invalid manifest.json in "${pluginDir}" (${parsedManifest.errors.join('; ')}).`,
+            1,
+            'invalid_manifest',
+          );
+        }
+        manifestName = parsedManifest.manifest.name;
+        if (parsedManifest.manifest.main) {
+          mainFile = parsedManifest.manifest.main;
         }
       }
-      if (manifestName === undefined) {
-        const bundleManifestPath = join(pluginDir, 'goodvibes-bundle.json');
-        if (existsSync(bundleManifestPath)) {
-          try {
-            const parsedBundle = validateBundleManifest(
-              JSON.parse(readRegularFileBounded(bundleManifestPath, MAX_MARKETPLACE_INDEX_BYTES)),
-            );
-            if (parsedBundle.ok) {
-              bundleManifestId = parsedBundle.manifest.id;
-            }
-          } catch {
-            // Leave bundleManifestId undefined
-          }
+      const bundleManifestPath = join(pluginDir, 'goodvibes-bundle.json');
+      if (existsSync(bundleManifestPath)) {
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(readRegularFileBounded(bundleManifestPath, MAX_MARKETPLACE_INDEX_BYTES));
+        } catch (err) {
+          return emitError(
+            `Refused setting trust for "${id}": malformed goodvibes-bundle.json in "${pluginDir}" (${err instanceof Error ? err.message : String(err)}).`,
+            1,
+            'invalid_manifest',
+          );
         }
+        const parsedBundle = validateBundleManifest(parsedJson);
+        if (!parsedBundle.ok) {
+          return emitError(
+            `Refused setting trust for "${id}": invalid goodvibes-bundle.json in "${pluginDir}" (${parsedBundle.errors.join('; ')}).`,
+            1,
+            'invalid_manifest',
+          );
+        }
+        bundleManifestId = parsedBundle.manifest.id;
+        bundleManifestKind = parsedBundle.manifest.kind;
       }
     }
 
-    if (manifestName !== undefined && manifestName !== id) {
+    if (manifestName !== undefined && manifestName !== bareId) {
       return emitError(
-        `Refused setting trust for "${id}": manifest.json name "${manifestName}" does not match target plugin id "${id}".`,
+        `Refused setting trust for "${id}": manifest.json name "${manifestName}" does not match target plugin id "${bareId}".`,
         1,
         'manifest_name_mismatch',
       );
     }
-    if (manifestName === undefined && bundleManifestId !== undefined && bundleManifestId !== id) {
+    if (bundleManifestId !== undefined && bundleManifestId !== bareId) {
       return emitError(
-        `Refused setting trust for "${id}": goodvibes-bundle.json id "${bundleManifestId}" does not match target plugin id "${id}".`,
+        `Refused setting trust for "${id}": goodvibes-bundle.json id "${bundleManifestId}" does not match target plugin id "${bareId}".`,
+        1,
+        'manifest_name_mismatch',
+      );
+    }
+    if (qualifiedKind !== undefined && bundleManifestKind !== undefined && bundleManifestKind !== qualifiedKind) {
+      return emitError(
+        `Refused setting trust for "${id}": goodvibes-bundle.json kind "${bundleManifestKind}" does not match target kind "${qualifiedKind}".`,
+        1,
+        'manifest_name_mismatch',
+      );
+    }
+    if (qualifiedKind !== undefined && qualifiedKind !== 'plugin' && manifestName !== undefined && bundleManifestKind === undefined) {
+      return emitError(
+        `Refused setting trust for "${id}": manifest.json describes a "plugin", not "${qualifiedKind}".`,
         1,
         'manifest_name_mismatch',
       );
@@ -1398,9 +1446,9 @@ export async function handlePluginSubcommand(input: {
         if (!pluginDir) {
           return emitError('Granting "trusted" with --pubkey also requires --dir <pluginDir>.', 2, 'usage_error');
         }
-        if (manifestName !== id) {
+        if (manifestName !== bareId) {
           return emitError(
-            `Refused granting "trusted" to "${id}": valid manifest.json with name "${id}" is required in "${pluginDir}" for signed-manifest trust.`,
+            `Refused granting "trusted" to "${id}": valid manifest.json with name "${bareId}" is required in "${pluginDir}" for signed-manifest trust.`,
             1,
             'manifest_name_mismatch',
           );

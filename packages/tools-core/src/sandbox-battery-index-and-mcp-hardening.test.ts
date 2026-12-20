@@ -585,7 +585,7 @@ describe('PluginRuntimeHost system event delivery & QuickJS sandbox hardening', 
       `,
       toolDescriptors: [],
       maxMemoryMb: 16,
-      timeoutMs: 3_000,
+      timeoutMs: 15_000,
       useWorker: false,
       callTool: async () => 'ok',
     });

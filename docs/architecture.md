@@ -1,15 +1,15 @@
 # GoodVibes v4 Architecture
 
-GoodVibes v4 replaces the legacy v3 monolith with a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` enforced via AST), **React**, and **Tauri v2 (Rust)**.
+GoodVibes v4.0.0 replaces the legacy v3 monolith with a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` enforced via AST), **React**, and **Tauri v2 (Rust)**.
 
 ---
 
 ## Monorepo Layout
 
 ```text
-packages/     Core platform spine, unified drivers, and shared libraries
+packages/     25 core platform spine, unified driver, protocol, and shared service packages
 modules/      35 opt-in defineModule(...) extensions (lazily loaded, live-toggleable)
-apps/         Unified surfaces sharing one daemon & wire protocol
+apps/         4 unified surfaces (cli, daemon, web, desktop) sharing one daemon & wire protocol
 scripts/      12 CI validation gates, isolated test runner, docs generator, installers
 docs/         User, operator, security, and generated LLM reference docs
 ```
@@ -21,18 +21,18 @@ Spine packages form the foundational core and **must never import upward** from 
 | Package | Responsibility |
 | --- | --- |
 | `@goodvibes/contracts` | Canonical Zod schemas, RPC envelopes, 7 `DriverId`s, 5 `PermissionMode`s, 6 `AutonomyLevel`s, and event types |
-| `@goodvibes/redaction` | Deterministic 3-tier redactor (`local`, `export`, `telemetry`), credential detectors, and Luhn+IIN payment card masking |
-| `@goodvibes/judgment` | Model-agnostic System One / Jev decision client, 22 security gate / 89 total decision batteries, ordered fallbacks, and calibration support |
-| `@goodvibes/policy` | `PolicyGate`, autonomy-to-mode resolution, `never-run` hard-deny rail with wrapper unwrapping, `ExposureTracker`, `UntrustedContentLedger`, and `CredentialScopeRegistry` |
-| `@goodvibes/sandbox` | Canonical process containment (`runContained`, `wrapContainedCommand` for Linux `bwrap` & macOS Seatbelt), symlink/workspace boundary validation, local runtime discovery, and canonical SSRF / DNS-rebinding guards |
-| `@goodvibes/secrets` | Encrypted AES-256-GCM at-rest secret store (`~/.goodvibes/v4/secrets.enc`) with atomic writes and scope enforcement |
-| `@goodvibes/kernel` | Atomic WAL `bun:sqlite` `EventSink`, `SessionEngine`, `EffectWorker`, command receipts, and durable turn/session projections |
+| `@goodvibes/redaction` | Deterministic 3-tier redactor (`local`, `export`, `telemetry`), `StreamingSecretScrubber` (Aho-Corasick exact match + bounded holdback + ANSI escape awareness), credential detectors, and Luhn+IIN payment card masking |
+| `@goodvibes/judgment` | Model-agnostic System One / Jev decision client, ordered fallbacks, confidence calibration, and decision battery framework |
+| `@goodvibes/policy` | `PolicyGate`, autonomy-to-mode resolution, bounded shell AST walker (`walkShellCommand`), `ProductReachProbe`, `never-run` hard-deny rail, 22 core security gate batteries (`gateRegistry`), managed policy overlays, `ExposureTracker`, `UntrustedContentLedger`, and 127-key `CredentialScopeRegistry` |
+| `@goodvibes/sandbox` | Canonical OS process containment (`runContained`, `wrapContainedCommand` for Linux `bwrap` + Landlock fallback and macOS Seatbelt), symlink/workspace boundary validation, local runtime discovery, safe regex compilation, and canonical SSRF / DNS-rebinding guards (`ssrf.ts`) |
+| `@goodvibes/secrets` | Write-only AES-256-GCM v2 AAD-bound encrypted secret store (`~/.goodvibes/v4/secrets.enc`), OS keychain master-key custody (macOS Keychain, Linux Secret Service, Windows DPAPI), cross-process SQLite locking, atomic writes, external ref resolvers, and scope enforcement |
+| `@goodvibes/kernel` | Atomic WAL `bun:sqlite` `EventSink`, `SessionEngine`, `EffectWorker`, command receipts, WebSocket outbox, and durable turn/session projections |
 
 ### 2. Unified `AgentDriver` Layer (`packages/driver-*`)
 
 All engines implement the single `AgentDriver` contract in `@goodvibes/driver-core`:
 
-- `@goodvibes/driver-native` — GoodVibes Native engine (default for unmapped providers), 53 built-in providers, `ModelCatalogService` (`models.dev` + live `/models` + local runtimes + same-tier `multi/<slug>` failover pools), resilient SSE stream sniffing across all 4 wire protocols (`openai`, `openai-responses`, `anthropic`, `google`), prompt caching, multi-strategy compaction, cloud/subscription OAuth, and parallel tool execution.
+- `@goodvibes/driver-native` — GoodVibes Native engine (default for unmapped providers), 54 built-in providers plus custom `~/.goodvibes/v4/providers.json`, `ModelCatalogService` (`models.dev` + live `/models` + local runtimes + same-tier `multi/<slug>` failover pools), resilient SSE stream sniffing across all 4 wire protocols (`openai`, `openai-responses`, `anthropic`, `google`), prompt caching, multi-strategy compaction, cloud/subscription OAuth, and parallel tool execution.
 - `@goodvibes/driver-claude-code` — Sandboxed Claude Code CLI harness.
 - `@goodvibes/driver-codex` — Sandboxed OpenAI Codex CLI harness.
 - `@goodvibes/driver-opencode` — Sandboxed OpenCode CLI harness.
@@ -40,23 +40,25 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 - `@goodvibes/driver-acp` — Bidirectional ACP (Agent Client Protocol) JSON-RPC 2.0 driver and stdio host.
 - `@goodvibes/driver-antigravity` — Antigravity (`agy`) driver built behind `AgentDriver`, unit-tested strictly against local stubs (live/E2E execution paused pending Google ToS/AUP clarification).
 
-### 3. Shared Services (`packages/`)
+### 3. Shared Services, Protocols & SDK (`packages/`)
 
-- `@goodvibes/tools-core` — Built-in core tools (`read`, `write`, `edit`, `multi_edit`, `bash`, `glob`, `grep`, `web_fetch`), semantic code index, `@file` expansion, and out-of-process MCP client/server (stdio, HTTP, SSE, OAuth discovery/DCR, SHA-256 tool digest pinning).
-- `@goodvibes/vcs-git` — Git status/diff/stage/unstage/commit, hunk staging/reversion, per-thread worktrees, and hidden-ref turn checkpoints synchronized with conversation rollback.
-- `@goodvibes/forge-github` — GitHub issues, pull requests, checks, and reviews.
-- `@goodvibes/pty` — Managed VT100 PTY terminal sessions with output redaction.
-- `@goodvibes/preview` — Dev-server port scanning and embedded live preview.
-- `@goodvibes/fleet` — Active-only Fleet & subagent orchestration graph.
-- `@goodvibes/import-v3` — Strictly read-only, idempotent one-way v3 migrator.
-- `@goodvibes/client-runtime` — Shared WebSocket RPC + cursor-resumable delta state store used by WebUI, Desktop, and CLI/TUI.
+- `@goodvibes/tools-core` — Built-in core tools (`read`, `write`, `edit`, `multi_edit`, `bash`, `glob`, `grep`, `web_fetch`), semantic code index, `@file` expansion, QuickJS-WASM sandboxed plugin host, Ed25519-signed SHA-256 pinned capability bundles, and out-of-process MCP client/server (stdio, HTTP, SSE, OAuth 2.1 discovery/DCR/PKCE, SHA-256 tool digest pinning, `elicitation/create`).
+- `@goodvibes/plugin-sdk` — Typed public SDK and contracts for authoring capability-gated GoodVibes plugins, panels, tools, hooks, and channels.
+- `@goodvibes/relay-protocol` — Shared zero-knowledge E2EE Noise-NK handshake (`P-256` and `X25519`), `aes-256-gcm` / `chacha20-poly1305` framed tunnel, SAS verification codes, and bounded wire protocol shared by daemon and clients.
+- `@goodvibes/vcs-git` — Hardened Git execution (`GitHardeningError`), status/diff/stage/unstage/commit, hunk staging/reversion, per-thread worktrees, and hidden-ref turn checkpoints synchronized with conversation rollback.
+- `@goodvibes/forge-github` — GitHub issues, pull requests, checks, webhooks, and reviews.
+- `@goodvibes/pty` — Managed VT100 PTY terminal sessions with streaming output redaction.
+- `@goodvibes/preview` — Dev-server port scanning and embedded live preview tunneling.
+- `@goodvibes/fleet` — Active-only Fleet & subagent orchestration graph with aggregate usage tracking.
+- `@goodvibes/import-v3` — Strictly read-only, idempotent one-way v3 migrator across 16 store categories (with explicit `--archive-v3` opt-in).
+- `@goodvibes/client-runtime` — Shared WebSocket RPC + cursor-resumable delta state store, `MultiEnvironmentConnectionPool` (6-tier route selection with power-state awareness), E2EE relay client, and wire compaction used by WebUI, Desktop, and CLI/TUI.
 
 ### 4. Unified Applications (`apps/`)
 
-- `apps/daemon` — Single-process WAL SQLite daemon serving HTTP/WS RPCs, cursor-resumable delta streams, bearer + cookie/pairing auth, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, and live module lifecycles.
-- `apps/web` — Code-split React WebUI (Chat, Work, Library, Personal, Places, Fleet, Diff Multibuffer, Multi-tab xterm PTY, Live Preview, Mobile PWA).
+- `apps/daemon` — Single-process WAL SQLite daemon serving HTTP/WS RPCs, cursor-resumable delta streams, SSE fallback, per-principal auth isolation, seamless loopback same-origin browser bootstrap, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, durable `PhoneCommandStore`, auto-updater with boot rollback, and live module/plugin lifecycles.
+- `apps/web` — Code-split React WebUI (Chat, Work, Library, Personal, Automation, Places, Infra, Phone Node, Fleet DAG, Diff Multibuffer, Multi-tab xterm PTY, Live Preview, Mobile PWA).
 - `apps/desktop` — Thin Tauri v2 (Rust) desktop shell wrapping `apps/web` with hardened CSP and deep-link validation.
-- `apps/cli` — Unified `goodvibes` CLI/TUI (including `--agent` and legacy `goodvibes-agent` alias), 2D cell-grid ANSI TUI compositor, borderless modal kit, 68 declarative slash commands, `--inline`/`--accessible`/`--ssh` modes, and headless `goodvibes run`.
+- `apps/cli` — Unified `goodvibes` CLI/TUI (with `--agent` and legacy `goodvibes-agent` alias), 2D cell-grid ANSI TUI compositor, borderless modal kit, 70 declarative slash commands, `--inline`/`--accessible`/`--ssh`/`--standalone` modes, `/hosts` multi-host switching, and headless `goodvibes run`.
 
 ---
 
@@ -66,10 +68,11 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 flowchart LR
   TUI["CLI / TUI (apps/cli)"] -->|WS RPC + Cursor Stream| Daemon["Daemon (apps/daemon)"]
   Web["WebUI / Desktop (apps/web + apps/desktop)"] -->|WS RPC + Cursor Stream| Daemon
+  Remote["Mobile / Remote Client"] -->|E2EE Noise-NK Relay / Tailscale / CF Zero Trust| Daemon
   Daemon --> Engine["SessionEngine + EventSink (WAL SQLite)"]
   Engine --> Drivers["AgentDriver (Native + CLI Harnesses)"]
   Engine --> Policy["PolicyGate + System One / Jev + Sandbox"]
-  Engine --> Modules["35 Opt-In Modules + MCP"]
+  Engine --> Modules["35 Opt-In Modules + MCP + QuickJS Plugins"]
 ```
 
 - Every state mutation commits atomically in SQLite (`events`, materialized projections, idempotency receipts, outbox effects).
@@ -88,13 +91,13 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 | --- | --- | --- |
 | `any:check` | `bun run any:check` | Zero `any` annotations or casts via TypeScript AST |
 | `architecture:check` | `bun run architecture:check` | Spine layering, contained-spawn allowlist, canonical SSRF boundary, zero live Antigravity spawns in tests |
-| `commands:check` | `bun run commands:check` | All 68 slash commands declarative via `defineCommand` with valid metadata |
+| `commands:check` | `bun run commands:check` | All 70 slash commands declarative via `defineCommand` with valid metadata |
 | `credential-literals:check` | `bun run credential-literals:check` | 16 secret/token/PEM/JWT/URL-password/Luhn-card detectors |
-| `credential-scope:check` | `bun run credential-scope:check` | Every `secrets.set(...)` key classified in `packages/policy/src/credential-scope.ts` |
+| `credential-scope:check` | `bun run credential-scope:check` | All 127 declared `secrets.set(...)` keys classified in `packages/policy/src/credential-scope.ts` |
 | `contracts:check` | `bun run contracts:check` | Core Zod schemas, 7 driver IDs, 5 permission modes |
 | `llms:check` | `bun run llms:check` | `docs/llms-full.txt` matches `bun run llms:generate` |
 | `typecheck` | `bun run typecheck` | Full `tsc -b` strict composite build |
-| `test` | `bun run test` | Full isolated, network-blocked test suite (`211` files, `1,615+` tests) |
+| `test` | `bun run test` | Full isolated, network-blocked test suite (`334` test files across `packages/`, `modules/`, and `apps/`) |
 | `build:web` | `bun run build:web` | Production Vite build of `apps/web` |
 | `desktop:cargo-test` | `cargo test` in `apps/desktop/src-tauri` | Rust desktop unit tests |
 | `desktop:cargo-clippy` | `cargo clippy --all-targets -- -D warnings` | Zero Rust warnings |

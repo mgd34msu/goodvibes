@@ -3732,4 +3732,80 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('KnowledgeGraphStore respects dynamic provider.dimensions (768/1024-dim) without truncating to 384 dims and updates vectorStats/vec0 on provider switch', async () => {
+    const makeHighDimProvider = (dims: number, tailSignalIdx: number): EmbeddingProvider => ({
+      id: `custom-highdim-${dims}`,
+      model: `embed-${dims}`,
+      dimensions: dims,
+      semanticRetrievalAvailable: true,
+      embedBatch: async (texts: readonly string[]) =>
+        texts.map((text) => {
+          const vec = new Array<number>(dims).fill(0);
+          // Place distinguishing signal ONLY in dimensions >= 384 (truncated if hardcoded to 384!)
+          if (text.includes('quantum-tail')) {
+            vec[tailSignalIdx] = 1;
+          } else {
+            vec[tailSignalIdx + 1] = 1;
+          }
+          return vec;
+        }),
+    });
+
+    const db = new Database(':memory:');
+    try {
+      const provider768 = makeHighDimProvider(768, 500);
+      const store = new KnowledgeGraphStore(db, { embeddingProvider: provider768 });
+      expect(store.vectorStats().dims).toBe(768);
+      expect(store.vectorStats().spaceId).toContain(':768');
+
+      const nTarget = store.upsertNode({
+        space: 'research',
+        slug: 'tail-a',
+        title: 'Alpha Entry',
+        body: 'quantum-tail observation payload',
+      });
+      store.upsertNode({
+        space: 'research',
+        slug: 'tail-b',
+        title: 'Beta Entry',
+        body: 'other observation payload',
+      });
+      expect(await store.reindexStale()).toBe(2);
+
+      // Persisted blob byte length MUST be 768 * 4 = 3072 bytes (NOT 384 * 4 = 1536 bytes)
+      const blobRow = db.query<{ len: number }, [string]>(
+        'SELECT LENGTH(embedding) AS len FROM mod_knowledge_vectors WHERE node_id = ?',
+      ).get(nTarget.id);
+      expect(blobRow?.len).toBe(768 * 4);
+
+      const stats768 = store.vectorStats();
+      expect(stats768.dims).toBe(768);
+      expect(stats768.indexedCount).toBe(2);
+      expect(stats768.awaitingReembed).toBe(0);
+
+      // Vector-only retrieval MUST discriminate on dimension 500 (proving dimensions 384..767 are preserved)
+      const hits = await store.hybridSearch('quantum-tail', { mode: 'semantic', includeNeighbors: false, limit: 5 });
+      expect(hits.length).toBe(1);
+      expect(hits[0]?.node.id).toBe(nTarget.id);
+
+      // Switching to a 1024-dim provider updates dims, clears incompatible blobs/vec0, and reindexes at 1024 dims
+      store.setEmbeddingProvider(makeHighDimProvider(1024, 900));
+      expect(store.vectorStats().dims).toBe(1024);
+      expect(store.vectorStats().indexedCount).toBe(0);
+      expect(store.vectorStats().awaitingReembed).toBe(2);
+      expect(await store.reindexStale()).toBe(2);
+
+      const blobRow1024 = db.query<{ len: number }, [string]>(
+        'SELECT LENGTH(embedding) AS len FROM mod_knowledge_vectors WHERE node_id = ?',
+      ).get(nTarget.id);
+      expect(blobRow1024?.len).toBe(1024 * 4);
+      expect(store.vectorStats().indexedCount).toBe(2);
+      const hits1024 = await store.hybridSearch('quantum-tail', { mode: 'semantic', includeNeighbors: false, limit: 5 });
+      expect(hits1024.length).toBe(1);
+      expect(hits1024[0]?.node.id).toBe(nTarget.id);
+    } finally {
+      db.close();
+    }
+  });
 });

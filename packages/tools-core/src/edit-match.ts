@@ -686,7 +686,7 @@ function findFunctionScopeRanges(
   };
 
   // 1. `function foo(...)` declarations (including async / generator / export)
-  const fnDeclRe = new RegExp(`\\bfunction\\s*\\*?\\s*${fnName}\\b`, 'g');
+  const fnDeclRe = new RegExp(`\\bfunction(?:\\s*\\*\\s*|\\s+)${fnName}\\b`, 'g');
   let m: RegExpExecArray | null;
   while ((m = fnDeclRe.exec(content)) !== null) {
     const end = findFunctionBodyEndAfterSignature(content, m.index + m[0].length);
@@ -771,7 +771,7 @@ function findFunctionScopeRanges(
   // 4. Class/object method declarations `foo(...): ReturnType { ... }`
   if (!CONTROL_FLOW_KEYWORDS.has(rawFnName)) {
     const methodRe = new RegExp(
-      `(?:^|[\\n;{])([ \\t]*(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\\s+)*\\*?\\s*${fnName})(?=[ \\t]*[<(])`,
+      `(?:^|[\\n;{])([ \\t]*(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\\s+)*(?:\\*\\s*)?${fnName})(?=[ \\t]*[<(])`,
       'g',
     );
     while ((m = methodRe.exec(content)) !== null) {
@@ -1230,9 +1230,12 @@ export async function computeSingleEdit(
         const lineStart = lineStarts[sym.lineIdx]!;
         const lineEnd = sym.lineIdx + 1 < lineStarts.length ? lineStarts[sym.lineIdx + 1]! : content.length;
         const lineSlice = content.slice(lineStart, lineEnd);
-        const pos = lineSlice.indexOf(find);
-        if (pos >= 0) {
+        let searchFrom = 0;
+        while (searchFrom <= lineSlice.length) {
+          const pos = lineSlice.indexOf(find, searchFrom);
+          if (pos < 0) break;
           matchedSpans.push({ start: lineStart + pos, end: lineStart + pos + find.length, text: find });
+          searchFrom = pos + Math.max(1, find.length);
         }
       }
     }

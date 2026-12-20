@@ -287,7 +287,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
           ],
           tools: ['read_metrics', 'default_risk_tool', 'emit_and_prompt'],
           hooks: [...PLUGIN_HOOK_STAGES],
-          channels: ['slack-bridge'],
+          channels: ['slack-bridge', 'slack'],
           configDomains: ['omni'],
         },
         files: [

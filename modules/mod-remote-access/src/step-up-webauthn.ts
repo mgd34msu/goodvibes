@@ -449,8 +449,17 @@ export function p1363ToDerEcdsa(sig64: Uint8Array): Uint8Array {
 }
 
 function originAllowed(actual: string, expected: string | readonly string[]): boolean {
-  if (typeof expected === 'string') return actual === expected;
-  return expected.includes(actual);
+  const normalizedActual = actual.trim().toLowerCase();
+  if (!normalizedActual || normalizedActual === 'null') return false;
+  if (typeof expected === 'string') {
+    const normalizedExpected = expected.trim().toLowerCase();
+    if (!normalizedExpected || normalizedExpected === 'null') return false;
+    return actual === expected;
+  }
+  return expected.some((candidate) => {
+    const normalizedCandidate = candidate.trim().toLowerCase();
+    return Boolean(normalizedCandidate) && normalizedCandidate !== 'null' && actual === candidate;
+  });
 }
 
 /**

@@ -267,6 +267,7 @@ export class SessionEngine {
       resolve: (res: { readonly approved: boolean; readonly scope: ApprovalScope; readonly ownerApproval?: OwnerApproval | undefined }) => void;
       detachAbort: () => void;
       sessionId: string;
+      turnId: string;
       toolName: string;
       riskClass: RiskClass;
       workspaceRoot: string;
@@ -369,6 +370,7 @@ export class SessionEngine {
       this.outboxRetryTimer = null;
     }
     for (const pending of this.pendingApprovals.values()) {
+      pending.detachAbort();
       try { pending.resolve({ approved: false, scope: 'once' }); } catch { /* ignore */ }
     }
     this.pendingApprovals.clear();
@@ -635,14 +637,21 @@ export class SessionEngine {
     for (const [approvalId, pending] of [...this.pendingApprovals.entries()]) {
       if (pending.sessionId === sessionId) {
         this.pendingApprovals.delete(approvalId);
+        pending.detachAbort();
         try { pending.resolve({ approved: false, scope: 'once' }); } catch { /* ignore */ }
       }
     }
+    this.clearToolMetaForSession(sessionId);
     this.sessionOverrides.delete(sessionId);
     this.sink.deleteSetting(`session.overrides.${sessionId}`);
     this.policy.exposure.clear(sessionId);
     this.policy.taintLedger.clear(sessionId);
     this.policy.clearOwnerApprovals(sessionId);
+    for (const rule of this.policy.listRules()) {
+      if (rule.scope === 'session' && rule.sessionId === sessionId && rule.id) {
+        this.policy.revokeRule(rule.id);
+      }
+    }
     this.clearStreamScrubbersForSession(sessionId);
     this.sink.flushStreamingDeltas();
     for (const m of this.sink.listMessages(sessionId)) {
@@ -757,6 +766,7 @@ export class SessionEngine {
     const active = this.activeAbortControllers.get(sessionId);
     if (active) {
       active.controller.abort();
+      this.denyPendingApprovalsForTurn(sessionId, active.turnId, 'Turn cancelled before approval');
       return true;
     }
     // If no live controller exists (e.g. recovered orphan turn), settle immediately.
@@ -959,9 +969,28 @@ export class SessionEngine {
     ]);
   }
 
+  private static toolMetaKey(sessionId: string, turnId: string, callId: string): string {
+    return `${sessionId}\0${turnId}\0${callId}`;
+  }
+
+  private clearToolMetaForSession(sessionId: string): void {
+    const prefix = `${sessionId}\0`;
+    for (const key of [...this.activeToolMeta.keys()]) {
+      if (key.startsWith(prefix)) this.activeToolMeta.delete(key);
+    }
+  }
+
+  private clearToolMetaForTurn(sessionId: string, turnId: string): void {
+    const prefix = `${sessionId}\0${turnId}\0`;
+    for (const key of [...this.activeToolMeta.keys()]) {
+      if (key.startsWith(prefix)) this.activeToolMeta.delete(key);
+    }
+  }
+
   emitToolCall(sessionId: string, turnId: string, tool: ToolActivitySummary): void {
-    const prev = this.activeToolMeta.get(tool.callId);
-    this.activeToolMeta.set(tool.callId, {
+    const metaKey = SessionEngine.toolMetaKey(sessionId, turnId, tool.callId);
+    const prev = this.activeToolMeta.get(metaKey);
+    this.activeToolMeta.set(metaKey, {
       toolName: tool.toolName,
       ...(prev?.riskClass !== undefined ? { riskClass: prev.riskClass } : {}),
       callDetail: tool.detail ?? prev?.callDetail,
@@ -1002,9 +1031,10 @@ export class SessionEngine {
     detail?: string,
     error?: string,
   ): Promise<string | undefined> {
-    const meta = this.activeToolMeta.get(callId);
+    const metaKey = SessionEngine.toolMetaKey(sessionId, turnId, callId);
+    const meta = this.activeToolMeta.get(metaKey);
     const toolName = meta?.toolName ?? 'unknown';
-    this.activeToolMeta.delete(callId);
+    this.activeToolMeta.delete(metaKey);
     const extraSecrets = this.secretValuesProvider?.();
     const safeDetail = detail !== undefined ? redactLocalText(detail, extraSecrets) : undefined;
     const safeError = error !== undefined ? redactLocalText(error, extraSecrets) : undefined;
@@ -1106,10 +1136,73 @@ export class SessionEngine {
     }
   }
 
-  private clearAbortControllerForTurn(sessionId: string, turnId: string): void {
+  private abortAndClearControllerForTurn(sessionId: string, turnId: string): void {
     const active = this.activeAbortControllers.get(sessionId);
     if (active && active.turnId === turnId) {
       this.activeAbortControllers.delete(sessionId);
+      if (!active.controller.signal.aborted) {
+        try {
+          active.controller.abort();
+        } catch {
+          // ignore abort listener errors
+        }
+      }
+    }
+  }
+
+  private denyPendingApprovalsForTurn(sessionId: string, turnId: string, reason: string): void {
+    const now = Date.now();
+    for (const [approvalId, pending] of [...this.pendingApprovals.entries()]) {
+      if (pending.sessionId !== sessionId || pending.turnId !== turnId) continue;
+      this.pendingApprovals.delete(approvalId);
+      pending.detachAbort();
+      if (!this.disposed && !this.sink.isClosed()) {
+        try {
+          const existing = this.sink.getApproval(approvalId);
+          if (existing && existing.status === 'pending') {
+            this.sink.commit([{
+              event: {
+                type: 'approval.resolved',
+                approval: {
+                  ...existing,
+                  status: 'denied',
+                  decisionReason: reason,
+                  resolvedAt: now,
+                },
+              },
+              sessionId,
+            }]);
+          }
+        } catch {
+          // ignore commit errors during teardown
+        }
+      }
+      try {
+        pending.resolve({ approved: false, scope: 'once' });
+      } catch {
+        // ignore resolver errors
+      }
+    }
+    if (!this.disposed && !this.sink.isClosed()) {
+      try {
+        for (const existing of this.sink.listApprovals(true)) {
+          if (existing.sessionId !== sessionId || existing.turnId !== turnId) continue;
+          this.sink.commit([{
+            event: {
+              type: 'approval.resolved',
+              approval: {
+                ...existing,
+                status: 'denied',
+                decisionReason: reason,
+                resolvedAt: now,
+              },
+            },
+            sessionId,
+          }]);
+        }
+      } catch {
+        // ignore commit errors during teardown
+      }
     }
   }
 
@@ -1119,7 +1212,9 @@ export class SessionEngine {
   }
 
   settleTurnCompleted(sessionId: string, turnId: string, assistantMessageId: string, content: string): void {
-    this.clearAbortControllerForTurn(sessionId, turnId);
+    this.abortAndClearControllerForTurn(sessionId, turnId);
+    this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn completed before approval');
+    this.clearToolMetaForTurn(sessionId, turnId);
     if (this.isSupersededTurn(sessionId, turnId)) {
       this.clearStreamScrubbersForTurn(sessionId, turnId);
       return;
@@ -1163,7 +1258,9 @@ export class SessionEngine {
   }
 
   settleTurnCancelled(sessionId: string, turnId: string, assistantMessageId: string, partialContent: string): void {
-    this.clearAbortControllerForTurn(sessionId, turnId);
+    this.abortAndClearControllerForTurn(sessionId, turnId);
+    this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn cancelled before approval');
+    this.clearToolMetaForTurn(sessionId, turnId);
     if (this.isSupersededTurn(sessionId, turnId)) {
       this.clearStreamScrubbersForTurn(sessionId, turnId);
       return;
@@ -1213,7 +1310,9 @@ export class SessionEngine {
   }
 
   settleTurnFailed(sessionId: string, turnId: string, assistantMessageId: string, error: string): void {
-    this.clearAbortControllerForTurn(sessionId, turnId);
+    this.abortAndClearControllerForTurn(sessionId, turnId);
+    this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn failed before approval');
+    this.clearToolMetaForTurn(sessionId, turnId);
     if (this.isSupersededTurn(sessionId, turnId)) {
       this.clearStreamScrubbersForTurn(sessionId, turnId);
       return;
@@ -1277,8 +1376,11 @@ export class SessionEngine {
   // Approvals & Policy
   // -------------------------------------------------------------------------
 
-  private isSessionClosed(sessionId: string): boolean {
-    return this.sink.getSession(sessionId)?.status === 'closed';
+  private getSessionUnavailableReason(sessionId: string): string | undefined {
+    const session = this.sink.getSession(sessionId);
+    if (!session) return 'Session not found or deleted';
+    if (session.status === 'closed') return 'Session is closed';
+    return undefined;
   }
 
   async gateToolAction(input: {
@@ -1316,8 +1418,9 @@ export class SessionEngine {
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
     }
-    if (this.isSessionClosed(input.sessionId)) {
-      return { allowed: false, scope: 'once', reason: 'Session is closed' };
+    const unavailableInit = this.getSessionUnavailableReason(input.sessionId);
+    if (unavailableInit) {
+      return { allowed: false, scope: 'once', reason: unavailableInit };
     }
     if (input.signal?.aborted) {
       return { allowed: false, scope: 'once', reason: 'Approval request cancelled before evaluation' };
@@ -1332,6 +1435,7 @@ export class SessionEngine {
     let effectiveExactMatchFields = input.exactMatchFields;
     let effectiveStripQuotedFields = input.stripQuotedFields;
     let hookAdditionalContext: string | undefined;
+    const metaKey = SessionEngine.toolMetaKey(input.sessionId, input.turnId, input.callId);
     const recordToolExecMeta = (): void => {
       const rawCmd = effectiveCommand ?? (typeof effectiveRawInput?.['command'] === 'string' ? effectiveRawInput['command'] : undefined);
       const rawCwd = typeof effectiveRawInput?.['cwd'] === 'string' && effectiveRawInput['cwd'].trim()
@@ -1339,8 +1443,8 @@ export class SessionEngine {
         : typeof effectiveRawInput?.['working_dir'] === 'string' && effectiveRawInput['working_dir'].trim()
           ? effectiveRawInput['working_dir'].trim()
           : undefined;
-      const prev = this.activeToolMeta.get(input.callId);
-      this.activeToolMeta.set(input.callId, {
+      const prev = this.activeToolMeta.get(metaKey);
+      this.activeToolMeta.set(metaKey, {
         toolName: prev?.toolName ?? input.toolName,
         riskClass: input.riskClass,
         ...(prev?.callDetail !== undefined ? { callDetail: prev.callDetail } : {}),
@@ -1368,8 +1472,9 @@ export class SessionEngine {
         if (this.disposed || this.sink.isClosed()) {
           return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
         }
-        if (this.isSessionClosed(input.sessionId)) {
-          return { allowed: false, scope: 'once', reason: 'Session is closed' };
+        const unavailableAfterHook = this.getSessionUnavailableReason(input.sessionId);
+        if (unavailableAfterHook) {
+          return { allowed: false, scope: 'once', reason: unavailableAfterHook };
         }
         if (input.signal?.aborted) {
           return { allowed: false, scope: 'once', reason: 'Approval request cancelled during pre-tool hook' };
@@ -1469,8 +1574,9 @@ export class SessionEngine {
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
     }
-    if (this.isSessionClosed(input.sessionId)) {
-      return { allowed: false, scope: 'once', reason: 'Session is closed' };
+    const unavailableAfterEval = this.getSessionUnavailableReason(input.sessionId);
+    if (unavailableAfterEval) {
+      return { allowed: false, scope: 'once', reason: unavailableAfterEval };
     }
     if (input.signal?.aborted) {
       return { allowed: false, scope: 'once', reason: 'Approval request cancelled during policy evaluation' };
@@ -1533,8 +1639,9 @@ export class SessionEngine {
       if (this.disposed || this.sink.isClosed()) {
         return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
       }
-      if (this.isSessionClosed(input.sessionId)) {
-        return { allowed: false, scope: 'once', reason: 'Session is closed' };
+      const unavailableAfterAuto = this.getSessionUnavailableReason(input.sessionId);
+      if (unavailableAfterAuto) {
+        return { allowed: false, scope: 'once', reason: unavailableAfterAuto };
       }
       if (resolved.decisionId !== undefined) {
         effectiveDecisionId = resolved.decisionId;
@@ -1572,8 +1679,9 @@ export class SessionEngine {
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
     }
-    if (this.isSessionClosed(input.sessionId)) {
-      return { allowed: false, scope: 'once', reason: 'Session is closed' };
+    const unavailableBeforePrompt = this.getSessionUnavailableReason(input.sessionId);
+    if (unavailableBeforePrompt) {
+      return { allowed: false, scope: 'once', reason: unavailableBeforePrompt };
     }
     if (input.signal?.aborted) {
       return { allowed: false, scope: 'once', reason: 'Approval request cancelled before prompting owner' };
@@ -1686,6 +1794,7 @@ export class SessionEngine {
           input.signal?.removeEventListener('abort', onAbort);
         },
         sessionId: input.sessionId,
+        turnId: input.turnId,
         toolName: input.toolName,
         riskClass: input.riskClass,
         workspaceRoot: input.workspaceRoot,
@@ -1719,8 +1828,9 @@ export class SessionEngine {
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
     }
-    if (this.isSessionClosed(input.sessionId)) {
-      return { allowed: false, scope: 'once', reason: 'Session is closed' };
+    const unavailableAfterOutcome = this.getSessionUnavailableReason(input.sessionId);
+    if (unavailableAfterOutcome) {
+      return { allowed: false, scope: 'once', reason: unavailableAfterOutcome };
     }
 
     return {
@@ -1748,7 +1858,8 @@ export class SessionEngine {
       this.pendingApprovals.delete(approvalId);
       pending.detachAbort();
     }
-    const sessionClosed = this.isSessionClosed(existing.sessionId);
+    const sessionUnavailableReason = this.getSessionUnavailableReason(existing.sessionId);
+    const sessionClosed = sessionUnavailableReason !== undefined;
     const effectiveApproved = approved && !sessionClosed;
     const requestedScope: ApprovalScope = sessionClosed ? 'once' : (options?.scope ?? 'once');
     // Actions reaching GoodVibes product state / CLI / secrets or flagged by content taint are strictly
@@ -1802,7 +1913,7 @@ export class SessionEngine {
         consume: true,
       });
     }
-    const decisionReason = sessionClosed ? (options?.reason ?? 'Session is closed') : options?.reason;
+    const decisionReason = sessionClosed ? (options?.reason ?? sessionUnavailableReason) : options?.reason;
     const resolved: ApprovalRecord = {
       ...existing,
       status: effectiveApproved ? 'approved' : 'denied',
@@ -2188,6 +2299,7 @@ export class SessionEngine {
           this.computeOutboxBackoffMs(row.attempts),
         );
         if (outcome.status === 'pending') {
+          this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn attempt failed and will retry');
           this.clearStreamScrubbersForTurn(sessionId, turnId);
           this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId, false);
           this.sink.resetAssistantMessageForRetry(sessionId, turnId, userMessageId, assistantMessageId, current.driverId);
@@ -2203,8 +2315,16 @@ export class SessionEngine {
       }
     } finally {
       this.clearStreamScrubbersForTurn(sessionId, turnId);
+      this.clearToolMetaForTurn(sessionId, turnId);
       if (this.activeAbortControllers.get(sessionId)?.controller === controller) {
         this.activeAbortControllers.delete(sessionId);
+      }
+      if (!controller.signal.aborted) {
+        try {
+          controller.abort();
+        } catch {
+          // ignore abort listener errors
+        }
       }
     }
   }

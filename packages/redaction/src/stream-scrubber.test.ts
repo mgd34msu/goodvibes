@@ -662,4 +662,155 @@ describe('StreamingSecretScrubber', () => {
     expect(hugeRes.full).not.toContain('LEAKED_AFTER_INNER_QUOTE');
     expect(hugeRes.full).toContain('visible_tail');
   });
+
+  test('redacts single-token URL credentials across chunk boundaries before holdback-triggering host chars and on overflow', () => {
+    const pat = ['my', 'secret', 'pat', '9876543210'].join('_');
+    // Chunks split right after `@` before host chars that trigger partial-prefix / card holdback (`g`, `e`, `s`, `k`, `2`-`6`)
+    for (const host of ['github.com/org/repo', 'gitlab.com/org/repo', 'example.com/a', 's3.amazonaws.com/b', 'k8s.io/c', '42.example.org/d']) {
+      const { full, emittedChunks } = feedChunks(new StreamingSecretScrubber(), [
+        `git clone https://${pat}@`,
+        host[0]!,
+        `${host.slice(1)}\n`,
+      ]);
+      expect(full, `host=${host}`).not.toContain(pat);
+      expect(full, `host=${host}`).toBe(`git clone https://[REDACTED]@${host}\n`);
+      for (const piece of emittedChunks) {
+        expect(piece).not.toContain(pat);
+      }
+    }
+
+    // Stream ending right after single host char still redacts on flush
+    const eofRes = feedChunks(new StreamingSecretScrubber(), [`https://${pat}@`, 'g']);
+    expect(eofRes.full).toBe('https://[REDACTED]@g');
+    expect(eofRes.full).not.toContain(pat);
+
+    // Oversized single-token URL userinfo followed immediately by an issuer token triggering holdback overflow
+    const longUserinfo = ['tok', 'a'.repeat(180)].join('_');
+    const trailingGh = ['ghp', 'B'.repeat(40)].join('_');
+    const overflowRes = feedChunks(
+      new StreamingSecretScrubber({ maxHoldbackChars: 128 }),
+      [`https://${longUserinfo}@`, trailingGh, ' done'],
+    );
+    expect(overflowRes.full).not.toContain('aaaaaaaa');
+    expect(overflowRes.full).not.toContain('BBBBBBBB');
+    expect(overflowRes.full).toContain('https://[REDACTED]@');
+    expect(overflowRes.full).toContain(' done');
+  });
+
+  test('preserves cross-chunk pattern redaction when a registered exact secret overlaps a keyword, URL scheme, or header prefix', () => {
+    // Registered exact secret `"pass"` overlapping `"password="`
+    const pwRes = feedChunks(new StreamingSecretScrubber({ secretValues: ['pass'] }), ['password', '=MyRealSecret99 ']);
+    expect(pwRes.full).toBe(redactLocalText('password=MyRealSecret99 ', ['pass']));
+    expect(pwRes.full).not.toContain('MyRealSecret99');
+
+    // Registered exact secret `"http"` overlapping `"https://user:secret@host"` and single-token URL
+    const urlRes = feedChunks(
+      new StreamingSecretScrubber({ secretValues: ['http'] }),
+      ['https://user:', 'TopSecretPw88@example.com '],
+    );
+    expect(urlRes.full).toBe(redactLocalText('https://user:TopSecretPw88@example.com ', ['http']));
+    expect(urlRes.full).not.toContain('TopSecretPw88');
+
+    // Registered exact secret `"Bear"` overlapping `"Bearer <token>"`
+    const bearerTok = ['tok', 'BearerVal99887766'].join('_');
+    const bearerRes = feedChunks(
+      new StreamingSecretScrubber({ secretValues: ['Bear'] }),
+      ['Bearer', ` ${bearerTok} `],
+    );
+    expect(bearerRes.full).not.toContain(bearerTok);
+    expect(bearerRes.full).toContain('[REDACTED_TOKEN]');
+
+    // Registered exact secret `"Auth"` / `"Cook"` overlapping Authorization / Cookie headers
+    const authRes = feedChunks(
+      new StreamingSecretScrubber({ secretValues: ['Auth'] }),
+      ['Authorization', ': SecretHeaderVal123', ' extra\n'],
+    );
+    expect(authRes.full).not.toContain('SecretHeaderVal123');
+    expect(authRes.full).not.toContain('extra');
+    expect(authRes.full).toContain('[REDACTED_AUTH]');
+
+    const cookRes = feedChunks(
+      new StreamingSecretScrubber({ secretValues: ['Cook'] }),
+      ['Cookie', ': session=SecretCookieVal456', '; theme=dark\n'],
+    );
+    expect(cookRes.full).not.toContain('SecretCookieVal456');
+    expect(cookRes.full).toContain('[REDACTED_COOKIE]');
+
+    // Benign colored text after an exact-secret-redacted lookbehind preserves ANSI color codes
+    const colorRes = feedChunks(
+      new StreamingSecretScrubber({ secretValues: ['pass'] }),
+      ['pass', '\x1b[32mhello\x1b[0m'],
+    );
+    expect(colorRes.full).toBe('[REDACTED]\x1b[32mhello\x1b[0m');
+  });
+
+  test('enterWhitespaceWait scrubs payload-bearing ANSI escapes and carries incomplete ANSI tails without leaking', () => {
+    const ghTok = ['ghp', 'A'.repeat(36)].join('_');
+    const completeRes = feedChunks(
+      new StreamingSecretScrubber({ maxHoldbackChars: 64 }),
+      [`password=${' '.repeat(80)}\x1b]0;${ghTok}\x07${' '.repeat(80)}`, 'realpass99\n'],
+    );
+    expect(completeRes.full).not.toContain(ghTok);
+    expect(completeRes.full).not.toContain('realpass99');
+    expect(completeRes.full).toContain('[REDACTED_GITHUB_TOKEN]');
+
+    // Incomplete OSC sequence trailing at whitespace-wait overflow must be held in swallowAnsiCarry
+    const partialTok = ['ghp', 'B'.repeat(36)].join('_');
+    const splitOscRes = feedChunks(
+      new StreamingSecretScrubber({ maxHoldbackChars: 64 }),
+      [
+        `password=${' '.repeat(70)}\x1b]0;${partialTok.slice(0, 16)}`,
+        `${partialTok.slice(16)}\x07 realpass77\n`,
+      ],
+    );
+    expect(splitOscRes.full).not.toContain(partialTok);
+    expect(splitOscRes.full).not.toContain(partialTok.slice(0, 16));
+    expect(splitOscRes.full).not.toContain('realpass77');
+    expect(splitOscRes.full).toContain('[REDACTED_GITHUB_TOKEN]');
+
+    // Unclosed OSC at EOF after whitespace-wait overflow must never leak on flush()
+    const unclosedRes = feedChunks(
+      new StreamingSecretScrubber({ maxHoldbackChars: 64 }),
+      [`password=${' '.repeat(70)}\x1b]0;${partialTok.slice(0, 20)}`],
+    );
+    expect(unclosedRes.full).not.toContain('BBBBBBBB');
+  });
+
+  test('redacts oversized issuer tokens and Bearer/unquoted secrets with split trailing ANSI escapes at holdback overflow', () => {
+    const issuerCases: ReadonlyArray<readonly [string, string]> = [
+      ['ghp', 'Z'.repeat(220)],
+      ['github_pat', 'Y'.repeat(220)],
+      ['glpat', 'X'.repeat(220)],
+      ['xoxb', 'W'.repeat(220)],
+      ['sk_live', 'V'.repeat(220)],
+      ['sk-proj', 'U'.repeat(220)],
+      ['key', 'T'.repeat(220)],
+    ];
+    for (const [prefix, body] of issuerCases) {
+      const sep = prefix === 'glpat' || prefix === 'xoxb' || prefix === 'sk-proj' || prefix === 'key' ? '-' : '_';
+      const token = `${prefix}${sep}${body}`;
+      // Split CSI color code `\x1b[31` + `;1m` + extra secret suffix across holdback overflow
+      const { full, emittedChunks } = feedChunks(
+        new StreamingSecretScrubber({ maxHoldbackChars: 128 }),
+        [`${token}\x1b[31`, `;1m${body.slice(0, 32)} end`],
+      );
+      expect(full, `prefix=${prefix}`).not.toContain(body.slice(0, 12));
+      expect(full, `prefix=${prefix}`).toContain('[REDACTED_');
+      expect(full, `prefix=${prefix}`).toContain(' end');
+      for (const piece of emittedChunks) {
+        expect(piece, `chunk leak prefix=${prefix}`).not.toContain(body.slice(0, 12));
+      }
+    }
+
+    // Sibling: oversized Bearer token with split CSI `\x1b[31` + `;1m` must not prematurely exit swallow mode on `;`
+    const bearerBody = 'Q'.repeat(220);
+    const bearerTail = 'R'.repeat(40);
+    const bearerRes = feedChunks(
+      new StreamingSecretScrubber({ maxHoldbackChars: 128 }),
+      [`Bearer ${bearerBody}\x1b[31`, `;1m${bearerTail} after`],
+    );
+    expect(bearerRes.full).not.toContain('QQQQQQ');
+    expect(bearerRes.full).not.toContain('RRRRRR');
+    expect(bearerRes.full).toBe('[REDACTED_TOKEN] after'.replace('[REDACTED_TOKEN]', 'Bearer [REDACTED_TOKEN]'));
+  });
 });

@@ -7,6 +7,13 @@ import {
 } from './shell-ast/command-walk.ts';
 import { extractCompoundArraySubscripts, type ShellWord } from './shell-ast/tokenizer.ts';
 import {
+  parseSocatCliArgs,
+  splitSocatAddressKeywordAndRest,
+  splitSocatAddressParamAndOptions,
+  splitSocatDualAddresses,
+  unquoteSocatArg,
+} from './shell-ast/walk-types.ts';
+import {
   CONTAINER_OTHER_SHORT_VALUE_FLAGS,
   GIT_EXEC_ENV_RE,
   GIT_RUNNING_KEY_RE,
@@ -1183,8 +1190,24 @@ export function checkContainerBindMounts(
     }
     let volumeSpec: string | undefined;
     let mountSpec: string | undefined;
+    let rootfsSpec: string | undefined;
+    let chrootDirSpec: string | undefined;
     let specBuilt: boolean | undefined;
-    if (ct === '--volume' && ci + 1 < containerTokens.length) {
+    if (ct === '--rootfs' && ci + 1 < containerTokens.length) {
+      ci += 1;
+      rootfsSpec = stripOuterRawQuotes(containerTokens[ci]!);
+      specBuilt = tokenBuiltFlags?.[ci];
+    } else if (ct.startsWith('--rootfs=')) {
+      rootfsSpec = stripOuterRawQuotes(ct.slice('--rootfs='.length));
+      specBuilt = tokenBuiltFlags?.[ci];
+    } else if (ct === '--chrootdirs' && ci + 1 < containerTokens.length) {
+      ci += 1;
+      chrootDirSpec = stripOuterRawQuotes(containerTokens[ci]!);
+      specBuilt = tokenBuiltFlags?.[ci];
+    } else if (ct.startsWith('--chrootdirs=')) {
+      chrootDirSpec = stripOuterRawQuotes(ct.slice('--chrootdirs='.length));
+      specBuilt = tokenBuiltFlags?.[ci];
+    } else if (ct === '--volume' && ci + 1 < containerTokens.length) {
       ci += 1;
       volumeSpec = containerTokens[ci]!.replace(/^["']|["']$/g, '');
       specBuilt = tokenBuiltFlags?.[ci];
@@ -1232,6 +1255,29 @@ export function checkContainerBindMounts(
         if (!handledShort) {
           // Pure boolean short cluster; `--` following it legitimately ends options.
         }
+      }
+    }
+    if (rootfsSpec !== undefined) {
+      const trimmedRootfs = rootfsSpec.trim();
+      const colonIdx = trimmedRootfs.indexOf(':');
+      const hostPart = colonIdx >= 0 ? trimmedRootfs.slice(0, colonIdx) : trimmedRootfs;
+      if (
+        !trimmedRootfs
+        || checkContainerHostSource(hostPart, specBuilt)
+        || (colonIdx >= 0 && checkContainerHostSource(trimmedRootfs, specBuilt))
+      ) {
+        return {
+          reachesProduct: true,
+          reason: `Container rootfs "${rootfsSpec}" exposes GoodVibes state directory.`,
+        };
+      }
+    }
+    if (chrootDirSpec !== undefined) {
+      if (!chrootDirSpec.trim() || checkContainerHostSource(chrootDirSpec.trim(), specBuilt)) {
+        return {
+          reachesProduct: true,
+          reason: `Container chrootdirs "${chrootDirSpec}" exposes GoodVibes state directory.`,
+        };
       }
     }
     if (volumeSpec) {
@@ -1655,7 +1701,7 @@ export function extractRsyncRemoteHost(operand: string): string | null {
 }
 
 const RSYNC_VALUE_LONG_FLAGS: ReadonlySet<string> = new Set([
-  '--exclude', '--include', '--filter', '--exclude-from', '--include-from', '--files-from',
+  '--exclude', '--include', '--filter', '--exclude-from', '--include-from',
   '--compare-dest', '--copy-dest', '--link-dest', '--temp-dir', '--backup-dir', '--suffix',
   '--bwlimit', '--timeout', '--contimeout', '--address', '--port', '--sockopts', '--outbuf',
   '--iconv', '--chmod', '--chown', '--usermap', '--groupmap', '--out-format', '--log-file',
@@ -1718,6 +1764,9 @@ export function checkRsyncArgs(
         || word.startsWith('--rsync-path=')
       ) {
         return { reachesProduct: true, reason: `Command "rsync" uses arbitrary remote shell/program option (${word}).` };
+      }
+      if (word === '--files-from' || word.startsWith('--files-from=')) {
+        return { reachesProduct: true, reason: `Command "rsync" reads target paths dynamically via ${word}.` };
       }
       if (word.startsWith('--')) {
         if (!word.includes('=')) {
@@ -1783,7 +1832,7 @@ export const TAR_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
 ]);
 
 export const TAR_SAFE_VALUE_LONG_FLAGS: ReadonlySet<string> = new Set([
-  '--directory', '--exclude', '--exclude-from', '--files-from', '--strip-components', '--strip',
+  '--directory', '--exclude', '--exclude-from', '--strip-components', '--strip',
   '--transform', '--xform', '--format', '--blocking-factor', '--record-size', '--tape-length',
   '--label', '--newer', '--after-date', '--newer-mtime', '--mtime', '--owner', '--group', '--mode',
   '--sort', '--quoting-style', '--add-file', '--starting-file', '--listed-incremental', '--level',
@@ -1833,6 +1882,12 @@ export function checkTarArgs(
           reason: `Command "tar" executes arbitrary program via old-style option bundle (${word}).`,
         };
       }
+      if (word.includes('T')) {
+        return {
+          reachesProduct: true,
+          reason: `Command "tar" reads target paths dynamically via old-style option bundle (${word}).`,
+        };
+      }
       let cursor = 1;
       for (let j = 0; j < word.length; j += 1) {
         const ch = word[j]!;
@@ -1865,6 +1920,9 @@ export function checkTarArgs(
     if (word.startsWith('--file=')) {
       archiveOperands.push(word.slice('--file='.length));
       continue;
+    }
+    if (word === '--files-from' || word.startsWith('--files-from=')) {
+      return { reachesProduct: true, reason: `Command "tar" reads target file paths dynamically via ${word}.` };
     }
     if (word === '--to-command' || word.startsWith('--to-command=')) {
       return { reachesProduct: true, reason: `Command "tar" executes arbitrary command via ${word}.` };
@@ -1930,6 +1988,9 @@ export function checkTarArgs(
       // `-V -- --checkpoint-action=exec=...` and `-V --force-local ...` desyncs).
       for (let pos = 1; pos < word.length; pos += 1) {
         const ch = word[pos]!;
+        if (ch === 'T') {
+          return { reachesProduct: true, reason: `Command "tar" reads target file paths dynamically via ${word}.` };
+        }
         if (ch === 'f') {
           const attached = word.slice(pos + 1);
           if (attached.length > 0) {
@@ -1960,6 +2021,269 @@ export function checkTarArgs(
           reachesProduct: true,
           reason: `Command "tar" connects to remote archive on this machine ("${archive}").`,
         };
+      }
+    }
+  }
+  return null;
+}
+
+const CURL_SHORT_VALUE_FLAGS_OTHER_THAN_K: ReadonlySet<string> = new Set([
+  'A', 'b', 'c', 'C', 'd', 'D', 'e', 'E', 'F', 'H', 'm', 'o', 'Q', 'r', 't', 'T', 'u', 'U', 'w', 'x', 'X', 'y', 'Y', 'z',
+]);
+const WGET_SHORT_VALUE_FLAGS_OTHER_THAN_I: ReadonlySet<string> = new Set([
+  'o', 'a', 't', 'O', 'B', 'e', 'T', 'w', 'Q', 'U', 'P', 'l', 'A', 'R', 'D', 'X',
+]);
+const CPIO_SHORT_VALUE_FLAGS_OTHER_THAN_OP: ReadonlySet<string> = new Set([
+  'C', 'D', 'F', 'H', 'I', 'M', 'O', 'R',
+]);
+const SOCAT_FILE_OR_SOCKET_KEYWORD_RE =
+  /^(?:OPEN|FILE|GOPEN|CREATE|PIPE|UNIX(?:-(?:CONNECT|CLIENT|SENDTO|LISTEN|RECV|RECVFROM|DGRAM|L))?|ABSTRACT(?:-(?:CONNECT|CLIENT|SENDTO|LISTEN|RECV|RECVFROM))?)$/i;
+
+/**
+ * Fail closed on utilities that read arbitrary target file paths or URLs from stdin,
+ * external file lists, or config files (`find -files0-from`, `sort`/`wc`/`du --files0-from`,
+ * `curl -K`/`--config`/`--expand-*`, `wget -i`/`--input-file`/`--config`, `cpio -o`/`-p`/`-E`,
+ * `zip -@`/`--names-stdin`, `7z`/`jar @listfile`).
+ */
+export function checkFileListOrConfigReaderArgs(
+  name: string,
+  args: readonly string[],
+  argBuiltFlags?: readonly boolean[],
+): ProductReachResult | null {
+  if (name === 'find') {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i]!;
+      if (a === '-files0-from' || a.startsWith('-files0-from=')) {
+        return {
+          reachesProduct: true,
+          reason: `Command "find" reads starting paths dynamically via ${a}.`,
+        };
+      }
+    }
+    return null;
+  }
+
+  if (name === 'sort' || name === 'wc' || name === 'du') {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i]!;
+      if (a === '--') break;
+      if (argBuiltFlags?.[i] && a.startsWith('-')) {
+        return { reachesProduct: true, reason: `Command "${name}" uses dynamic option "${a}".` };
+      }
+      if (matchesLongOpt(a, '--files0-from', 4)) {
+        return {
+          reachesProduct: true,
+          reason: `Command "${name}" reads target file paths dynamically via ${a}.`,
+        };
+      }
+    }
+    return null;
+  }
+
+  if (name === 'curl') {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i]!;
+      if (a === '--') break;
+      if (!a.startsWith('-') || a === '-') continue;
+      if (a === '-K' || a === '--config' || a.startsWith('--config=') || a.startsWith('--expand-')) {
+        return {
+          reachesProduct: true,
+          reason: `Command "curl" reads URLs/options dynamically via ${a}.`,
+        };
+      }
+      if (!a.startsWith('--') && a.length >= 2) {
+        if (matchShortValueFlag(a, args[i + 1], 'K', CURL_SHORT_VALUE_FLAGS_OTHER_THAN_K) !== undefined) {
+          return {
+            reachesProduct: true,
+            reason: `Command "curl" reads URLs/options dynamically via ${a}.`,
+          };
+        }
+        // Advance past separate value of other curl short value flags (e.g. `-H`, `-d`, `-u`) so their value isn't misparsed.
+        for (let pos = 1; pos < a.length; pos += 1) {
+          const ch = a[pos]!;
+          if (CURL_SHORT_VALUE_FLAGS_OTHER_THAN_K.has(ch)) {
+            if (pos === a.length - 1 && i + 1 < args.length) i += 1;
+            break;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  if (name === 'wget') {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i]!;
+      if (a === '--') break;
+      if (!a.startsWith('-') || a === '-') continue;
+      if (
+        a === '-i'
+        || a === '--input-file'
+        || a.startsWith('--input-file=')
+        || a === '--config'
+        || a.startsWith('--config=')
+      ) {
+        return {
+          reachesProduct: true,
+          reason: `Command "wget" reads URLs/options dynamically via ${a}.`,
+        };
+      }
+      if (!a.startsWith('--') && a.length >= 2) {
+        if (matchShortValueFlag(a, args[i + 1], 'i', WGET_SHORT_VALUE_FLAGS_OTHER_THAN_I) !== undefined) {
+          return {
+            reachesProduct: true,
+            reason: `Command "wget" reads URLs dynamically via ${a}.`,
+          };
+        }
+        for (let pos = 1; pos < a.length; pos += 1) {
+          const ch = a[pos]!;
+          if (WGET_SHORT_VALUE_FLAGS_OTHER_THAN_I.has(ch)) {
+            if (pos === a.length - 1 && i + 1 < args.length) i += 1;
+            break;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  if (name === 'cpio') {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i]!;
+      if (a === '--') break;
+      if (!a.startsWith('-') || a === '-') continue;
+      if (
+        a === '--create'
+        || a === '--pass-through'
+        || a === '--pattern-file'
+        || a.startsWith('--pattern-file=')
+      ) {
+        return {
+          reachesProduct: true,
+          reason: `Command "cpio" reads target file paths dynamically via ${a}.`,
+        };
+      }
+      if (!a.startsWith('--') && a.length >= 2) {
+        for (let pos = 1; pos < a.length; pos += 1) {
+          const ch = a[pos]!;
+          if (ch === 'o' || ch === 'p' || ch === 'E') {
+            return {
+              reachesProduct: true,
+              reason: `Command "cpio" reads target file paths dynamically via ${a}.`,
+            };
+          }
+          if (CPIO_SHORT_VALUE_FLAGS_OTHER_THAN_OP.has(ch)) {
+            if (pos === a.length - 1 && i + 1 < args.length) i += 1;
+            break;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  if (name === 'zip') {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i]!;
+      if (a === '--') break;
+      if (a === '-@' || a === '--names-stdin') {
+        return {
+          reachesProduct: true,
+          reason: `Command "zip" reads target file paths dynamically from stdin via ${a}.`,
+        };
+      }
+      if (a.startsWith('-') && !a.startsWith('--') && a.length > 2 && a.includes('@')) {
+        return {
+          reachesProduct: true,
+          reason: `Command "zip" reads target file paths dynamically from stdin via ${a}.`,
+        };
+      }
+    }
+    return null;
+  }
+
+  if (name === '7z' || name === '7za' || name === '7zz' || name === 'jar') {
+    for (const a of args) {
+      if (a.startsWith('@') && a.length > 1) {
+        return {
+          reachesProduct: true,
+          reason: `Command "${name}" reads target file paths dynamically from list file "${a}".`,
+        };
+      }
+    }
+    return null;
+  }
+
+  return null;
+}
+
+/**
+ * Inspect `socat` CLI write flags (`-r`, `-R`, `-L`, `-W`, `-lf`) and file/Unix-socket address
+ * specs (`OPEN:`, `FILE:`, `GOPEN:`, `CREATE:`, `PIPE:`, `UNIX-CONNECT:`, `UNIX-LISTEN:`, etc.)
+ * plus path-bearing address options (`chdir=`, `chroot=`, `capath=`, `bind=`, `cafile=`, `cert=`, `key=`, `lockfile=`).
+ */
+export function checkSocatArgs(
+  words: readonly ShellWord[],
+  cmdBase: string,
+  homeDir: string,
+  gvHomes: readonly string[],
+  assignedValues?: ReadonlyMap<string, readonly string[]>,
+): ProductReachResult | null {
+  const { addresses, writeFiles } = parseSocatCliArgs(words.slice(1));
+  for (const wf of writeFiles) {
+    if (shellPathCandidateReachesHomes(wf.path, cmdBase, gvHomes, homeDir, false, wf.source.built, assignedValues, true)) {
+      return {
+        reachesProduct: true,
+        reason: `Command "socat" log/lock/dump file "${wf.path}" reaches GoodVibes state directory.`,
+      };
+    }
+  }
+  for (const addrWord of addresses) {
+    for (const seg of splitSocatDualAddresses(addrWord.value)) {
+      const parsed = splitSocatAddressKeywordAndRest(seg);
+      if (!parsed) {
+        const bare = unquoteSocatArg(seg.trim());
+        if (bare && bare !== '-' && shellPathCandidateReachesHomes(bare, cmdBase, gvHomes, homeDir, false, addrWord.built, assignedValues, true)) {
+          return {
+            reachesProduct: true,
+            reason: `Command "socat" address "${bare}" reaches GoodVibes state directory.`,
+          };
+        }
+        continue;
+      }
+      const { param, options } = splitSocatAddressParamAndOptions(parsed.rest);
+      if (SOCAT_FILE_OR_SOCKET_KEYWORD_RE.test(parsed.keyword)) {
+        const target = unquoteSocatArg(param).trim();
+        if (target && shellPathCandidateReachesHomes(target, cmdBase, gvHomes, homeDir, false, addrWord.built, assignedValues, true)) {
+          return {
+            reachesProduct: true,
+            reason: `Command "socat" ${parsed.keyword} target "${target}" reaches GoodVibes state directory.`,
+          };
+        }
+      }
+      if (options) {
+        for (const opt of options.split(',')) {
+          const eq = opt.indexOf('=');
+          if (eq <= 0) continue;
+          const key = opt.slice(0, eq).trim().toLowerCase();
+          const val = unquoteSocatArg(opt.slice(eq + 1).trim());
+          if (!val) continue;
+          if (key === 'chroot' || key === 'chdir' || key === 'capath') {
+            if (shellPathCandidateReachesHomes(val, cmdBase, gvHomes, homeDir, true, addrWord.built, assignedValues, true)) {
+              return {
+                reachesProduct: true,
+                reason: `Command "socat" address option "${key}=${val}" reaches or encloses GoodVibes state directory.`,
+              };
+            }
+          } else if (key === 'bind' || key === 'cafile' || key === 'cert' || key === 'key' || key === 'lockfile') {
+            if (shellPathCandidateReachesHomes(val, cmdBase, gvHomes, homeDir, false, addrWord.built, assignedValues, true)) {
+              return {
+                reachesProduct: true,
+                reason: `Command "socat" address option "${key}=${val}" reaches GoodVibes state directory.`,
+              };
+            }
+          }
+        }
       }
     }
   }

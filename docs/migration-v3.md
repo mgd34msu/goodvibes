@@ -1,6 +1,6 @@
 # Migrating from GoodVibes v3 to v4
 
-GoodVibes v4 stores all runtime state in a versioned directory (`~/.goodvibes/v4` or `$GOODVIBES_HOME`), keeping major releases cleanly separated and reserving `~/.goodvibes/next/` exclusively for unreleased development branches (such as a future v5 `goodvibes-next` branch):
+GoodVibes v4.0.0 stores all runtime state in a versioned directory (`~/.goodvibes/v4/` or `$GOODVIBES_HOME`), keeping major releases cleanly separated from v3 and reserving `~/.goodvibes/next/` exclusively for unreleased development branches:
 
 ```text
 ~/.goodvibes/
@@ -9,11 +9,11 @@ GoodVibes v4 stores all runtime state in a versioned directory (`~/.goodvibes/v4
   next/     Reserved exclusively for unreleased goodvibes-next branches
 ```
 
-The final v3 codebase remains accessible on the [`v3-archive`](https://github.com/mgd34msu/goodvibes/tree/v3-archive) branch.
+The final v3 codebase (`v3.11.1`) remains accessible on the [`v3-archive`](https://github.com/mgd34msu/goodvibes/tree/v3-archive) branch.
 
 ---
 
-## One-Way Read-Only Import & Optional v3 Archiving
+## One-Way Read-Only Import & Explicit `--archive-v3` Opt-In
 
 Run from the CLI:
 
@@ -29,9 +29,9 @@ goodvibes import-v3 --archive-v3
 goodvibes import-v3 --source /path/to/old-goodvibes
 ```
 
-Or open **Settings → Migration** in the WebUI / Desktop app, optionally check **Also organize loose legacy `~/.goodvibes/*` v3 files into `~/.goodvibes/v3/` after import**, and click **Run v3 Import**.
+Or open **Settings → Migration** in the WebUI / Desktop app, optionally enable **Also organize loose legacy `~/.goodvibes/*` v3 files into `~/.goodvibes/v3/` after import**, and click **Run v3 Import**.
 
-By default, `importFromV3` (`packages/import-v3`) is **strictly read-only** (`{ readonly: true }` for SQLite; zero writes or deletes on v3 data) and **idempotent** (`INSERT OR IGNORE`), so you can safely re-run it at any time. Passing `--archive-v3` (or `archiveV3: true` over RPC) tidies loose legacy v3 files at the root of `~/.goodvibes/` into `~/.goodvibes/v3/` so `~/.goodvibes/` contains only clean versioned folders (`v3/`, `v4/`, future `v5/`). Running `--archive-v3` when v3 files are already inside `~/.goodvibes/v3/` is a safe no-op.
+By default, `importFromV3` (`packages/import-v3`) is **strictly read-only** (`{ readonly: true }` for SQLite; zero writes or deletes on v3 data) and **idempotent** (`INSERT OR IGNORE`), so it is safe to re-run at any time. Passing `--archive-v3` (or `archiveV3: true` over RPC) moves loose legacy v3 files at the root of `~/.goodvibes/` into `~/.goodvibes/v3/` while leaving `v4/`, `next/`, and all other versioned directories untouched. Running `--archive-v3` when v3 files are already inside `~/.goodvibes/v3/` is a safe no-op.
 
 ### What Gets Migrated (16 Store Categories)
 
@@ -60,6 +60,6 @@ By default, `importFromV3` (`packages/import-v3`) is **strictly read-only** (`{ 
 > Encrypted v3 `secrets.enc` files are intentionally **not** auto-decrypted during import.
 
 After importing:
-1. Run `/login` (or `/providers`) in the TUI — or open **Settings → Providers** in WebUI/Desktop — to sign in to subscriptions (OpenAI ChatGPT/Codex OAuth, GitHub Copilot, Claude Code) or store API keys in v4's isolated AES-256-GCM secrets store (`~/.goodvibes/v4/secrets.enc`).
+1. Run `/login` (or `/providers`) in the TUI — or open **Settings → Providers** in WebUI/Desktop — to sign in to subscriptions (OpenAI ChatGPT/Codex OAuth, GitHub Copilot, Claude Code) or store API keys in v4's isolated, OS-keychain-backed AES-256-GCM vault (`~/.goodvibes/v4/secrets.enc`).
 2. Run `/model` to select your default model (persisted automatically in `model.default`).
-3. Verify your workspace and routing with `goodvibes doctor`.
+3. Verify your workspace, daemon health, and routing with `goodvibes doctor`.

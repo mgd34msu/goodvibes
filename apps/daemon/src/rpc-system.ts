@@ -1665,7 +1665,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
       const isPeer = isPeerPrincipal(caller);
-      if (!isPeer) {
+      if (!isRestrictedDevicePrincipal(caller)) {
         await syncObservedFleetProcesses();
       }
       const includeBackground = p?.includeBackground ?? false;

@@ -58,9 +58,25 @@ export interface CiWebhookCheckEvent {
   readonly complete?: boolean | undefined;
 }
 
+export class CiWatchValidationError extends Error {
+  readonly code = 'INVALID_CI_WATCH_INPUT';
+  readonly statusCode = 400;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'CiWatchValidationError';
+  }
+}
+
+export function isCiWatchValidationError(err: unknown): err is CiWatchValidationError {
+  return err instanceof CiWatchValidationError
+    || (err instanceof Error && err.name === 'CiWatchValidationError');
+}
+
 export interface CiWatchServiceOptions {
   readonly forgeCheckFetcher?: ForgeCheckFetcher | undefined;
   readonly onFailure?: ((target: CiWatchTarget, checks: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
+  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 }
 
 export type CiContinuationStatus = 'running' | 'completed' | 'failed' | 'revoked' | 'resolved';
@@ -165,7 +181,10 @@ function isFailingCheck(c: CiCheckRun): boolean {
   return FAILING_CONCLUSIONS.has(c.conclusion);
 }
 
-function extractFailingJobLogExcerpt(checks: readonly CiCheckRun[]): string | undefined {
+function extractFailingJobLogExcerpt(
+  checks: readonly CiCheckRun[],
+  extraSecrets?: readonly string[],
+): string | undefined {
   const parts: string[] = [];
   let totalPreBounded = 0;
   const maxAggregateChars = MAX_JOB_LOG_EXCERPT_CHARS * 4;
@@ -176,9 +195,9 @@ function extractFailingJobLogExcerpt(checks: readonly CiCheckRun[]): string | un
     const boundedRaw = rawTrimmed.length > MAX_CHECK_LOG_INPUT_CHARS
       ? rawTrimmed.slice(0, MAX_CHECK_LOG_INPUT_CHARS)
       : rawTrimmed;
-    const trimmed = sanitizeAndRedactLogText(boundedRaw).trim();
+    const trimmed = sanitizeAndRedactLogText(boundedRaw, extraSecrets).trim();
     if (!trimmed) continue;
-    const safeName = sanitizeAndRedactLogText(c.name.slice(0, MAX_CHECK_NAME_CHARS * 2)).slice(0, MAX_CHECK_NAME_CHARS);
+    const safeName = sanitizeAndRedactLogText(c.name.slice(0, MAX_CHECK_NAME_CHARS * 2), extraSecrets).slice(0, MAX_CHECK_NAME_CHARS);
     const entry = `[${safeName}]\n${trimmed}`;
     parts.push(entry);
     totalPreBounded += entry.length;
@@ -206,7 +225,7 @@ function safeParseStringArray(raw: string | null | undefined): string[] {
 function validateRepoSlug(value: string, label: string, allowSubgroups = false): string {
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 256) {
-    throw new Error(`Invalid ${label}: "${value.slice(0, 80)}"`);
+    throw new CiWatchValidationError(`Invalid ${label}: "${value.slice(0, 80)}"`);
   }
   if (allowSubgroups) {
     const segments = trimmed.split('/');
@@ -215,12 +234,12 @@ function validateRepoSlug(value: string, label: string, allowSubgroups = false):
       || segments.length > 20
       || segments.some((seg) => !seg || seg === '.' || seg === '..' || !/^[a-zA-Z0-9._-]+$/.test(seg))
     ) {
-      throw new Error(`Invalid ${label}: "${value.slice(0, 80)}"`);
+      throw new CiWatchValidationError(`Invalid ${label}: "${value.slice(0, 80)}"`);
     }
     return trimmed;
   }
   if (!/^[a-zA-Z0-9._-]+$/.test(trimmed) || trimmed === '.' || trimmed === '..') {
-    throw new Error(`Invalid ${label}: "${value.slice(0, 80)}"`);
+    throw new CiWatchValidationError(`Invalid ${label}: "${value.slice(0, 80)}"`);
   }
   return trimmed;
 }
@@ -228,28 +247,63 @@ function validateRepoSlug(value: string, label: string, allowSubgroups = false):
 function validateWatchRef(value: string): string {
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 256 || trimmed.startsWith('-') || trimmed.includes('..') || !/^[a-zA-Z0-9._/@+-]+$/.test(trimmed)) {
-    throw new Error(`Invalid git ref: "${value.slice(0, 80)}"`);
+    throw new CiWatchValidationError(`Invalid git ref: "${value.slice(0, 80)}"`);
   }
   return trimmed;
 }
 
-export function formatFailingCheckSummary(checks: readonly CiCheckRun[]): string {
+const GITLAB_PIPELINE_CHECK_NAME_RE = /^gitlab-pipeline-(\d+)$/;
+
+/**
+ * When a GitLab check fetcher returns historical branch pipelines (`gitlab-pipeline-<id>`),
+ * reduce to only the latest pipeline (highest numeric ID) so older failed pipelines never
+ * permanently poison an already-green branch into `'failing'`.
+ */
+export function selectLatestGitLabPipelineChecks(checks: readonly CiCheckRun[]): CiCheckRun[] {
+  if (checks.length <= 1) return [...checks];
+  let best: CiCheckRun | undefined;
+  let bestId = -1;
+  for (const check of checks) {
+    const match = GITLAB_PIPELINE_CHECK_NAME_RE.exec(check.name);
+    if (!match) {
+      // Contains non-pipeline job checks; preserve the full snapshot untouched.
+      return [...checks];
+    }
+    const id = Number(match[1]);
+    if (!Number.isSafeInteger(id)) {
+      return [...checks];
+    }
+    if (!best || id > bestId) {
+      best = check;
+      bestId = id;
+    }
+  }
+  return best ? [best] : [];
+}
+
+export function formatFailingCheckSummary(
+  checks: readonly CiCheckRun[],
+  extraSecrets?: readonly string[],
+): string {
   const failing = checks.filter(isFailingCheck);
   if (failing.length === 0) return '';
   return failing
     .map((c) => {
-      const safeName = sanitizeAndRedactLogText(c.name.slice(0, MAX_CHECK_NAME_CHARS * 2)).slice(0, MAX_CHECK_NAME_CHARS);
-      const safeUrl = c.detailsUrl ? sanitizeAndRedactLogText(c.detailsUrl.slice(0, MAX_CHECK_URL_CHARS * 2)).slice(0, MAX_CHECK_URL_CHARS) : '';
+      const safeName = sanitizeAndRedactLogText(c.name.slice(0, MAX_CHECK_NAME_CHARS * 2), extraSecrets).slice(0, MAX_CHECK_NAME_CHARS);
+      const safeUrl = c.detailsUrl ? sanitizeAndRedactLogText(c.detailsUrl.slice(0, MAX_CHECK_URL_CHARS * 2), extraSecrets).slice(0, MAX_CHECK_URL_CHARS) : '';
       const urlPart = safeUrl ? ` (${safeUrl})` : '';
       const excerptPart = c.jobLogExcerpt?.trim()
-        ? `\n${sanitizeAndRedactLogText(c.jobLogExcerpt.trim().slice(0, MAX_CHECK_LOG_INPUT_CHARS)).slice(0, 1_000)}`
+        ? `\n${sanitizeAndRedactLogText(c.jobLogExcerpt.trim().slice(0, MAX_CHECK_LOG_INPUT_CHARS), extraSecrets).slice(0, 1_000)}`
         : '';
       return `${safeName}: ${c.conclusion ?? c.status}${urlPart}${excerptPart}`;
     })
     .join('\n');
 }
 
-function sanitizeCheckRuns(rawChecks: readonly CiCheckRun[]): CiCheckRun[] {
+function sanitizeCheckRuns(
+  rawChecks: readonly CiCheckRun[],
+  extraSecrets?: readonly string[],
+): CiCheckRun[] {
   return rawChecks.slice(0, MAX_CHECKS_PER_EVENT).map((c) => {
     const boundedName = c.name.length > MAX_CHECK_NAME_CHARS * 4 ? c.name.slice(0, MAX_CHECK_NAME_CHARS * 4) : c.name;
     const boundedUrl = c.detailsUrl !== undefined && c.detailsUrl.length > MAX_CHECK_URL_CHARS * 2
@@ -259,13 +313,13 @@ function sanitizeCheckRuns(rawChecks: readonly CiCheckRun[]): CiCheckRun[] {
       ? c.jobLogExcerpt.slice(0, MAX_CHECK_LOG_INPUT_CHARS * 2)
       : c.jobLogExcerpt;
     return {
-      name: sanitizeAndRedactLogText(boundedName).slice(0, MAX_CHECK_NAME_CHARS),
-      status: sanitizeAndRedactLogText(c.status.slice(0, MAX_CHECK_STATUS_CHARS * 2)).slice(0, MAX_CHECK_STATUS_CHARS),
+      name: sanitizeAndRedactLogText(boundedName, extraSecrets).slice(0, MAX_CHECK_NAME_CHARS),
+      status: sanitizeAndRedactLogText(c.status.slice(0, MAX_CHECK_STATUS_CHARS * 2), extraSecrets).slice(0, MAX_CHECK_STATUS_CHARS),
       conclusion: c.conclusion !== null
-        ? sanitizeAndRedactLogText(c.conclusion.slice(0, MAX_CHECK_STATUS_CHARS * 2)).slice(0, MAX_CHECK_STATUS_CHARS)
+        ? sanitizeAndRedactLogText(c.conclusion.slice(0, MAX_CHECK_STATUS_CHARS * 2), extraSecrets).slice(0, MAX_CHECK_STATUS_CHARS)
         : null,
-      ...(boundedUrl !== undefined ? { detailsUrl: sanitizeAndRedactLogText(boundedUrl).slice(0, MAX_CHECK_URL_CHARS) } : {}),
-      ...(boundedLog !== undefined ? { jobLogExcerpt: sanitizeAndRedactLogText(boundedLog).slice(0, MAX_CHECK_LOG_INPUT_CHARS) } : {}),
+      ...(boundedUrl !== undefined ? { detailsUrl: sanitizeAndRedactLogText(boundedUrl, extraSecrets).slice(0, MAX_CHECK_URL_CHARS) } : {}),
+      ...(boundedLog !== undefined ? { jobLogExcerpt: sanitizeAndRedactLogText(boundedLog, extraSecrets).slice(0, MAX_CHECK_LOG_INPUT_CHARS) } : {}),
     };
   });
 }
@@ -286,6 +340,7 @@ interface TargetDbRow {
   readonly auto_retire: number;
   readonly retired_at: number | null;
   readonly policy_revision: string;
+  readonly policy_revoked_at?: number | null | undefined;
   readonly max_repairs: number;
   readonly repair_attempts: number;
   readonly updated_at: number;
@@ -314,9 +369,44 @@ export class CiWatchService {
   private readonly targetCheckSeqs = new Map<string, number>();
   private readonly targetAppliedCheckSeqs = new Map<string, number>();
   private readonly targetRowOrders = new Map<string, number>();
+  private readonly policyRevokedAtByTarget = new Map<string, number>();
   private nextTargetRowOrder = 1;
   private disposed = false;
   private stateGeneration = 0;
+  private extraSecretsProvider?: (() => readonly string[]) | undefined;
+
+  private currentExtraSecrets(additional?: readonly string[]): readonly string[] | undefined {
+    const dynamic = this.extraSecretsProvider?.() ?? this.options?.getExtraSecrets?.();
+    if (!dynamic?.length && !additional?.length) return undefined;
+    if (!dynamic?.length) return additional;
+    if (!additional?.length) return dynamic;
+    return [...dynamic, ...additional];
+  }
+
+  private redactTargetForRead(target: CiWatchTarget): CiWatchTarget {
+    const extra = this.currentExtraSecrets();
+    if (!extra || extra.length === 0) return target;
+    return {
+      ...target,
+      failingChecks: target.failingChecks.map((name) => sanitizeAndRedactLogText(name, extra).slice(0, MAX_CHECK_NAME_CHARS)),
+      ...(target.lastJobLogExcerpt !== undefined
+        ? { lastJobLogExcerpt: sanitizeAndRedactLogText(target.lastJobLogExcerpt, extra) }
+        : {}),
+    };
+  }
+
+  private redactContinuationForRead(rec: CiContinuationRecord): CiContinuationRecord {
+    const extra = this.currentExtraSecrets();
+    if (!extra || extra.length === 0) return rec;
+    return {
+      ...rec,
+      failingChecks: rec.failingChecks.map((name) => sanitizeAndRedactLogText(name, extra).slice(0, MAX_CHECK_NAME_CHARS)),
+    };
+  }
+
+  setExtraSecretsProvider(provider: (() => readonly string[]) | undefined): void {
+    this.extraSecretsProvider = provider;
+  }
 
   private bumpTargetMutationRev(id: string): number {
     const next = (this.targetMutationRevs.get(id) ?? 0) + 1;
@@ -359,6 +449,7 @@ export class CiWatchService {
         auto_retire INTEGER NOT NULL DEFAULT 1,
         retired_at INTEGER,
         policy_revision TEXT NOT NULL DEFAULT 'v1',
+        policy_revoked_at INTEGER,
         max_repairs INTEGER NOT NULL DEFAULT 3,
         repair_attempts INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
@@ -395,6 +486,7 @@ export class CiWatchService {
       ['auto_retire', 'INTEGER NOT NULL DEFAULT 1'],
       ['retired_at', 'INTEGER'],
       ['policy_revision', "TEXT NOT NULL DEFAULT 'v1'"],
+      ['policy_revoked_at', 'INTEGER'],
       ['max_repairs', 'INTEGER NOT NULL DEFAULT 3'],
       ['repair_attempts', 'INTEGER NOT NULL DEFAULT 0'],
     ];
@@ -430,6 +522,7 @@ export class CiWatchService {
       this.targetMutationRevs.delete(removedId);
       this.targetCheckSeqs.delete(removedId);
       this.targetAppliedCheckSeqs.delete(removedId);
+      this.policyRevokedAtByTarget.delete(removedId);
     }
   }
 
@@ -453,6 +546,9 @@ export class CiWatchService {
         }
       } else {
         this.bumpTargetRowOrder(r.id);
+      }
+      if (typeof r.policy_revoked_at === 'number' && Number.isFinite(r.policy_revoked_at)) {
+        this.policyRevokedAtByTarget.set(r.id, r.policy_revoked_at);
       }
       this.targets.set(r.id, {
         id: r.id,
@@ -514,11 +610,12 @@ export class CiWatchService {
   }
 
   private persist(target: CiWatchTarget): void {
+    const extraSecrets = this.currentExtraSecrets();
     this.bumpTargetRowOrder(target.id);
     this.db?.query(`
       INSERT OR REPLACE INTO mod_ci_watch_targets
-      (id, forge, project_id, owner, repo, ref, last_status, failing_checks_json, last_job_log_excerpt, contract_id, pr_number, auto_retire, retired_at, policy_revision, max_repairs, repair_attempts, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, forge, project_id, owner, repo, ref, last_status, failing_checks_json, last_job_log_excerpt, contract_id, pr_number, auto_retire, retired_at, policy_revision, policy_revoked_at, max_repairs, repair_attempts, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       target.id,
       target.forge,
@@ -527,13 +624,14 @@ export class CiWatchService {
       target.repo,
       target.ref,
       target.lastStatus,
-      JSON.stringify(target.failingChecks.map((name) => sanitizeAndRedactLogText(name))),
-      target.lastJobLogExcerpt !== undefined ? sanitizeAndRedactLogText(target.lastJobLogExcerpt) : null,
+      JSON.stringify(target.failingChecks.map((name) => sanitizeAndRedactLogText(name, extraSecrets))),
+      target.lastJobLogExcerpt !== undefined ? sanitizeAndRedactLogText(target.lastJobLogExcerpt, extraSecrets) : null,
       target.contractId ?? null,
       target.prNumber ?? null,
       target.autoRetire ? 1 : 0,
       target.retiredAt ?? null,
       target.policyRevision,
+      this.policyRevokedAtByTarget.get(target.id) ?? null,
       target.maxRepairs,
       target.repairAttempts,
       target.updatedAt,
@@ -544,6 +642,7 @@ export class CiWatchService {
   }
 
   private persistContinuation(rec: CiContinuationRecord): void {
+    const extraSecrets = this.currentExtraSecrets();
     this.db?.query(`
       INSERT INTO mod_ci_continuations
       (id, watch_id, contract_id, repo, ref, failing_checks_json, session_id, attempt_number, max_attempts, policy_revision, status, created_at, updated_at)
@@ -559,7 +658,7 @@ export class CiWatchService {
       rec.contractId ?? null,
       rec.repo,
       rec.ref,
-      JSON.stringify(rec.failingChecks.map((name) => sanitizeAndRedactLogText(name))),
+      JSON.stringify(rec.failingChecks.map((name) => sanitizeAndRedactLogText(name, extraSecrets))),
       rec.sessionId ?? null,
       rec.attemptNumber,
       rec.maxAttempts,
@@ -715,9 +814,9 @@ export class CiWatchService {
         };
         this.targets.set(existing.id, rearmed);
         this.persist(rearmed);
-        return { minted: false, target: rearmed, reason: 'Active watch re-armed for new push' };
+        return { minted: false, target: this.redactTargetForRead(rearmed), reason: 'Active watch re-armed for new push' };
       }
-      return { minted: false, target: existing, reason: 'Active watch already exists for this ref' };
+      return { minted: false, target: this.redactTargetForRead(existing), reason: 'Active watch already exists for this ref' };
     }
     const target = this.add(resolved.owner, resolved.repo, resolved.ref, {
       ...opts,
@@ -728,11 +827,13 @@ export class CiWatchService {
 
   list(includeRetired = false): CiWatchTarget[] {
     const all = [...this.targets.values()];
-    return includeRetired ? all : all.filter((t) => t.retiredAt === undefined);
+    const filtered = includeRetired ? all : all.filter((t) => t.retiredAt === undefined);
+    return filtered.map((t) => this.redactTargetForRead(t));
   }
 
   get(id: string): CiWatchTarget | undefined {
-    return this.targets.get(id);
+    const target = this.targets.get(id);
+    return target ? this.redactTargetForRead(target) : undefined;
   }
 
   remove(id: string): boolean {
@@ -742,6 +843,7 @@ export class CiWatchService {
     this.targetCheckSeqs.delete(id);
     this.targetAppliedCheckSeqs.delete(id);
     this.targetRowOrders.delete(id);
+    this.policyRevokedAtByTarget.delete(id);
     for (const [cid, cont] of [...this.continuations.entries()]) {
       if (cont.watchId === id) this.continuations.delete(cid);
     }
@@ -758,6 +860,7 @@ export class CiWatchService {
     this.targetCheckSeqs.clear();
     this.targetAppliedCheckSeqs.clear();
     this.targetRowOrders.clear();
+    this.policyRevokedAtByTarget.clear();
   }
 
   dispose(): void {
@@ -776,10 +879,18 @@ export class CiWatchService {
     if (target.retiredAt !== undefined) {
       return { allowed: false, reason: `CI watch ${target.id} is already retired` };
     }
-    if (input.expectedPolicyRevision !== undefined && input.expectedPolicyRevision !== target.policyRevision) {
+    if (input.expectedPolicyRevision !== undefined) {
+      const expected = input.expectedPolicyRevision.trim();
+      if (!expected || expected !== target.policyRevision) {
+        return {
+          allowed: false,
+          reason: `Policy revision mismatch (${input.expectedPolicyRevision} !== ${target.policyRevision}); autonomous CI repair revoked`,
+        };
+      }
+    } else if (this.policyRevokedAtByTarget.has(target.id)) {
       return {
         allowed: false,
-        reason: `Policy revision mismatch (${input.expectedPolicyRevision} !== ${target.policyRevision}); autonomous CI repair revoked`,
+        reason: `Policy revision mismatch (missing expectedPolicyRevision after policy change to ${target.policyRevision}); autonomous CI repair revoked`,
       };
     }
     const safeMaxRepairs = sanitizeMaxRepairs(target.maxRepairs, false);
@@ -809,9 +920,10 @@ export class CiWatchService {
     this.targets.set(target.id, updatedTarget);
     this.persist(updatedTarget);
 
+    const extraSecrets = this.currentExtraSecrets(input.extraSecrets);
     const redactedFailingChecks = input.failingChecks
       .slice(0, MAX_FAILING_CHECKS_PER_TARGET)
-      .map((name) => sanitizeAndRedactLogText(name, input.extraSecrets).slice(0, MAX_CHECK_NAME_CHARS));
+      .map((name) => sanitizeAndRedactLogText(name, extraSecrets).slice(0, MAX_CHECK_NAME_CHARS));
     const cont: CiContinuationRecord = {
       id: `cicont_${randomUUID().slice(0, 10)}`,
       watchId: target.id,
@@ -841,7 +953,7 @@ export class CiWatchService {
       logs: effectiveLogs,
       ...(input.contractGoal ? { contractGoal: input.contractGoal } : {}),
       ...(input.acceptanceCriteria ? { acceptanceCriteria: input.acceptanceCriteria } : {}),
-      ...(input.extraSecrets ? { extraSecrets: input.extraSecrets } : {}),
+      ...(extraSecrets ? { extraSecrets } : {}),
       attemptNumber,
       maxAttempts: target.maxRepairs,
     };
@@ -864,7 +976,7 @@ export class CiWatchService {
     };
     this.continuations.set(id, updated);
     this.persistContinuation(updated);
-    return updated;
+    return this.redactContinuationForRead(updated);
   }
 
   completeContinuationBySession(
@@ -886,10 +998,15 @@ export class CiWatchService {
 
   revokeContinuationsForPolicyChange(watchId: string, newPolicyRevision: string): number {
     if (this.disposed) return 0;
+    const safeRevision = newPolicyRevision.trim();
+    if (!safeRevision || safeRevision.length > 128) {
+      throw new CiWatchValidationError('Invalid policyRevision: must be 1-128 characters');
+    }
     const target = this.targets.get(watchId);
     const now = Date.now();
     if (target) {
-      const updatedTarget: CiWatchTarget = { ...target, policyRevision: newPolicyRevision, updatedAt: now };
+      this.policyRevokedAtByTarget.set(watchId, now);
+      const updatedTarget: CiWatchTarget = { ...target, policyRevision: safeRevision, updatedAt: now };
       this.targets.set(watchId, updatedTarget);
       this.persist(updatedTarget);
     }
@@ -909,7 +1026,7 @@ export class CiWatchService {
       .reverse()
       .filter((c) => !watchId || c.watchId === watchId)
       .sort((a, b) => b.createdAt - a.createdAt);
-    return items.slice(0, safeLimit);
+    return items.slice(0, safeLimit).map((c) => this.redactContinuationForRead(c));
   }
 
   private applyCheckResults(
@@ -923,15 +1040,19 @@ export class CiWatchService {
   } {
     const latest = this.targets.get(id);
     if (!latest) throw new Error(`Unknown CI watch target: ${id}`);
+    const extraSecrets = this.currentExtraSecrets();
     const isCompleteSnapshot = options?.complete ?? true;
-    const checks = sanitizeCheckRuns(rawChecks);
+    const scopedRawChecks = latest.forge === 'gitlab' && isCompleteSnapshot
+      ? selectLatestGitLabPipelineChecks(rawChecks)
+      : rawChecks;
+    const checks = sanitizeCheckRuns(scopedRawChecks, extraSecrets);
     const prevStatus = latest.lastStatus;
     if (latest.retiredAt !== undefined) {
-      return { target: latest, prevStatus, checks };
+      return { target: this.redactTargetForRead(latest), prevStatus, checks };
     }
     const eventFailing = checks
       .filter(isFailingCheck)
-      .map((c) => sanitizeAndRedactLogText(c.name).slice(0, MAX_CHECK_NAME_CHARS));
+      .map((c) => sanitizeAndRedactLogText(c.name, extraSecrets).slice(0, MAX_CHECK_NAME_CHARS));
     let failing: string[];
     if (isCompleteSnapshot) {
       failing = [...new Set(eventFailing)].slice(0, MAX_FAILING_CHECKS_PER_TARGET);
@@ -939,11 +1060,12 @@ export class CiWatchService {
       const passedInEvent = new Set(
         checks
           .filter((c) => c.status === 'completed' && c.conclusion !== null && PASSING_CONCLUSIONS.has(c.conclusion))
-          .map((c) => sanitizeAndRedactLogText(c.name).slice(0, MAX_CHECK_NAME_CHARS)),
+          .map((c) => sanitizeAndRedactLogText(c.name, extraSecrets).slice(0, MAX_CHECK_NAME_CHARS)),
       );
       const merged = new Set<string>();
       for (const existingName of latest.failingChecks) {
-        if (!passedInEvent.has(existingName)) merged.add(existingName);
+        const redactedExisting = sanitizeAndRedactLogText(existingName, extraSecrets).slice(0, MAX_CHECK_NAME_CHARS);
+        if (!passedInEvent.has(redactedExisting)) merged.add(redactedExisting);
       }
       for (const failedName of eventFailing) {
         merged.add(failedName);
@@ -959,7 +1081,7 @@ export class CiWatchService {
         ? 'passing'
         : 'pending';
     const jobLogExcerpt = lastStatus === 'failing'
-      ? (extractFailingJobLogExcerpt(checks) ?? latest.lastJobLogExcerpt)
+      ? (extractFailingJobLogExcerpt(checks, extraSecrets) ?? (latest.lastJobLogExcerpt !== undefined ? sanitizeAndRedactLogText(latest.lastJobLogExcerpt, extraSecrets) : undefined))
       : undefined;
     const now = Date.now();
     const shouldRetire = lastStatus === 'passing' && latest.autoRetire;
@@ -983,7 +1105,7 @@ export class CiWatchService {
         }
       }
     }
-    return { target: updated, prevStatus, checks };
+    return { target: this.redactTargetForRead(updated), prevStatus, checks };
   }
 
   hasOnFailureCallback(): boolean {
@@ -1007,13 +1129,14 @@ export class CiWatchService {
     const safeRepo = validateRepoSlug(event.repo, 'repo');
     const safeRef = validateWatchRef(event.ref);
 
+    const extraSecrets = this.currentExtraSecrets();
     const matched: CiWatchTarget[] = [];
     const newlyFailing: CiWatchTarget[] = [];
-    let normalizedChecks: CiCheckRun[] = sanitizeCheckRuns(event.checks);
+    let normalizedChecks: CiCheckRun[] = sanitizeCheckRuns(event.checks, extraSecrets);
 
     const eventProjectId = event.projectId !== undefined ? event.projectId.trim() : undefined;
     if (event.projectId !== undefined && !eventProjectId) {
-      throw new Error('Invalid webhook projectId: must be non-empty when provided');
+      throw new CiWatchValidationError('Invalid webhook projectId: must be non-empty when provided');
     }
 
     for (const candidate of [...this.targets.values()]) {
@@ -1075,9 +1198,13 @@ export class CiWatchService {
     const currentMutationRev = this.targetMutationRevs.get(id) ?? 0;
     const appliedCheckSeq = this.targetAppliedCheckSeqs.get(id) ?? 0;
     if (currentMutationRev !== startMutationRev || myCheckSeq < appliedCheckSeq) {
+      const extraSecrets = this.currentExtraSecrets();
+      const scopedRaw = latest.forge === 'gitlab'
+        ? selectLatestGitLabPipelineChecks(rawChecks)
+        : rawChecks;
       return {
-        target: latest,
-        checks: sanitizeCheckRuns(rawChecks),
+        target: this.redactTargetForRead(latest),
+        checks: sanitizeCheckRuns(scopedRaw, extraSecrets),
         prevStatus: latest.lastStatus,
         newlyFailing: false,
       };
@@ -1105,11 +1232,15 @@ export function createCiWatchModule(
     readonly onFailure?: ((target: CiWatchTarget, checks?: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
     readonly pollIntervalMs?: number | undefined;
     readonly onReady?: ((svc: CiWatchService | null) => void) | undefined;
+    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   },
 ): GoodVibesModule {
   let service: CiWatchService | null = typeof serviceOrFactory === 'function' ? null : serviceOrFactory;
   const getService = (): CiWatchService => {
     if (!service) service = typeof serviceOrFactory === 'function' ? serviceOrFactory() : serviceOrFactory;
+    if (options?.getExtraSecrets) {
+      service.setExtraSecretsProvider(options.getExtraSecrets);
+    }
     return service;
   };
   let poller: ReturnType<typeof setInterval> | null = null;
@@ -1120,7 +1251,7 @@ export function createCiWatchModule(
     manifest: {
       id: 'mod-ci-watch',
       name: 'CI Watch',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Persistent multi-forge (GitHub/GitLab/Forgejo) pull request and branch CI monitoring with webhook ingestion, job log excerpts, push auto-minting, hardened repair prompts, and bounded continuation ledgers',
       capabilities: [
@@ -1189,7 +1320,7 @@ export function createCiWatchModule(
       }
       ctx.registerRpc({
         method: 'ci.watch.add',
-        riskClass: 'write',
+        riskClass: 'admin',
         description: 'Watch CI checks for a GitHub, GitLab, or Forgejo repository ref',
         inputSchema: z.object({
           forge: z.enum(['github', 'gitlab', 'forgejo']).optional(),
@@ -1227,7 +1358,7 @@ export function createCiWatchModule(
       });
       ctx.registerRpc({
         method: 'ci.watch.remove',
-        riskClass: 'write',
+        riskClass: 'admin',
         description: 'Stop watching a CI ref',
         inputSchema: z.object({ id: z.string().min(1).max(128) }),
         handler: async (p) => ({ removed: assertActive().remove(p.id) }),

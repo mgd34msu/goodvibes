@@ -785,15 +785,25 @@ export class ScheduleStore {
     };
   }
 
+  private redactScheduleForRead(rec: ScheduleRecord): ScheduleRecord {
+    const extra = this.extraSecrets();
+    if (!extra || extra.length === 0) return rec;
+    return {
+      ...rec,
+      name: redactLocalText(rec.name, extra),
+      prompt: redactLocalText(rec.prompt, extra),
+    };
+  }
+
   get(id: string): ScheduleRecord | undefined {
     const row = this.db.query<RawScheduleRow, [string]>('SELECT * FROM mod_schedules WHERE id = ?').get(id);
-    return row ? rowToScheduleRecord(row) : undefined;
+    return row ? this.redactScheduleForRead(rowToScheduleRecord(row)) : undefined;
   }
 
   list(): ScheduleRecord[] {
     return this.db.query<RawScheduleRow, []>(
       'SELECT * FROM mod_schedules ORDER BY created_at DESC, rowid DESC',
-    ).all().map(rowToScheduleRecord);
+    ).all().map((row) => this.redactScheduleForRead(rowToScheduleRecord(row)));
   }
 
   setEnabled(id: string, enabled: boolean): boolean {
@@ -1112,12 +1122,13 @@ export class ScheduleStore {
       : this.db.query<{ id: string; schedule_id: string; ran_at: number; status: string; note: string | null }, [number]>(
           'SELECT * FROM mod_schedule_runs ORDER BY ran_at DESC, rowid DESC LIMIT ?',
         ).all(clamped);
+    const extra = this.extraSecrets();
     return rows.map((r) => ({
       id: r.id,
       scheduleId: r.schedule_id,
       ranAt: r.ran_at,
       status: r.status as ScheduleRunStatus,
-      ...(r.note ? { note: r.note } : {}),
+      ...(r.note ? { note: redactLocalText(r.note, extra) } : {}),
     }));
   }
 }
@@ -1669,7 +1680,7 @@ export function createSchedulesModule(
     manifest: {
       id: 'mod-schedules',
       name: 'Scheduled Automation',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Cron, one-shot (at), and interval (every) scheduled agent tasks with per-schedule timezones, overlap policies, DST-safe tracking, and dynamic sub-30s ticker dispatch',
       capabilities: ['schedules.create', 'schedules.list', 'schedules.toggle', 'schedules.delete', 'schedules.due', 'schedules.runs', 'schedules.markRun'],

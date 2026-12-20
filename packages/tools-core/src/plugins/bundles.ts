@@ -954,23 +954,71 @@ export function installVerifiedBundle(params: {
       { mode: 0o600 },
     );
 
-    let postInstallLst: ReturnType<typeof lstatSync> | undefined;
+    // Prepare & validate the bundle receipt BEFORE swapping installDir so a validation failure
+    // or disk I/O error (ENOSPC/EACCES) never destroys the prior working install or leaves a
+    // bundle on disk without a matching receipt.
+    const receipt: InstalledBundleReceipt = {
+      id: m.id,
+      kind: m.kind,
+      name: m.name,
+      version: m.version,
+      sha256: params.sha256,
+      source: params.source,
+      installDir,
+      installedAt: new Date().toISOString(),
+      trustTier: plan.trustTier,
+      quarantined: plan.quarantine.required,
+      grantedCapabilities: plan.activeCapabilities,
+      revokedCapabilities: plan.quarantine.revokedCapabilities,
+    };
+    const receiptsDir = ensureConfinedRealDirectory(
+      join(ecosystemRoot.abs, 'installed'),
+      'bundle receipts directory',
+      ecosystemRoot.real,
+    ).abs;
+    const receiptPath = join(receiptsDir, `${m.kind}-${m.id}.json`);
+    let existingReceiptLst: ReturnType<typeof lstatSync> | undefined;
     try {
-      postInstallLst = lstatSync(installDir);
+      existingReceiptLst = lstatSync(receiptPath);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== 'ENOENT') throw err;
     }
-    if (postInstallLst && (postInstallLst.isSymbolicLink() || !postInstallLst.isDirectory())) {
-      throw new Error(`Refused to overwrite symlinked or non-directory bundle install path: "${installDir}"`);
+    if (existingReceiptLst && (existingReceiptLst.isSymbolicLink() || !existingReceiptLst.isFile())) {
+      throw new Error(`Refused to overwrite symlinked or non-regular bundle receipt: "${receiptPath}"`);
     }
-    const hadExisting = postInstallLst !== undefined;
-    if (hadExisting) {
-      renameSync(installDir, backupDir);
-    }
+    const receiptTmp = `${receiptPath}.tmp.${process.pid}.${randomUUID()}`;
+    writeFileSync(receiptTmp, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
+
+    let postInstallLst: ReturnType<typeof lstatSync> | undefined;
+    let swappedInstallDir = false;
+    let hadExisting = false;
     try {
+      try {
+        postInstallLst = lstatSync(installDir);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT') throw err;
+      }
+      if (postInstallLst && (postInstallLst.isSymbolicLink() || !postInstallLst.isDirectory())) {
+        throw new Error(`Refused to overwrite symlinked or non-directory bundle install path: "${installDir}"`);
+      }
+      hadExisting = postInstallLst !== undefined;
+      if (hadExisting) {
+        renameSync(installDir, backupDir);
+      }
       renameSync(stageDir, installDir);
+      swappedInstallDir = true;
+      renameSync(receiptTmp, receiptPath);
     } catch (swapErr) {
+      try {
+        if (existsSync(receiptTmp)) rmSync(receiptTmp, { force: true });
+      } catch { /* best-effort cleanup */ }
+      if (swappedInstallDir) {
+        try {
+          rmSync(installDir, { recursive: true, force: true });
+        } catch { /* best-effort rollback */ }
+      }
       if (hadExisting && existsSync(backupDir) && !existsSync(installDir)) {
         try { renameSync(backupDir, installDir); } catch { /* best-effort rollback */ }
       }
@@ -979,45 +1027,11 @@ export function installVerifiedBundle(params: {
     if (hadExisting && existsSync(backupDir)) {
       rmSync(backupDir, { recursive: true, force: true });
     }
+    return receipt;
   } catch (err) {
     rmSync(stageDir, { recursive: true, force: true });
     throw err;
   }
-
-  const receipt: InstalledBundleReceipt = {
-    id: m.id,
-    kind: m.kind,
-    name: m.name,
-    version: m.version,
-    sha256: params.sha256,
-    source: params.source,
-    installDir,
-    installedAt: new Date().toISOString(),
-    trustTier: plan.trustTier,
-    quarantined: plan.quarantine.required,
-    grantedCapabilities: plan.activeCapabilities,
-    revokedCapabilities: plan.quarantine.revokedCapabilities,
-  };
-  const receiptsDir = ensureConfinedRealDirectory(
-    join(ecosystemRoot.abs, 'installed'),
-    'bundle receipts directory',
-    ecosystemRoot.real,
-  ).abs;
-  const receiptPath = join(receiptsDir, `${m.kind}-${m.id}.json`);
-  let existingReceiptLst: ReturnType<typeof lstatSync> | undefined;
-  try {
-    existingReceiptLst = lstatSync(receiptPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT') throw err;
-  }
-  if (existingReceiptLst && (existingReceiptLst.isSymbolicLink() || !existingReceiptLst.isFile())) {
-    throw new Error(`Refused to overwrite symlinked or non-regular bundle receipt: "${receiptPath}"`);
-  }
-  const receiptTmp = `${receiptPath}.tmp.${process.pid}.${randomUUID()}`;
-  writeFileSync(receiptTmp, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
-  renameSync(receiptTmp, receiptPath);
-  return receipt;
 }
 
 const MAX_BUNDLE_RECEIPT_BYTES = 256 * 1024;

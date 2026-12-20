@@ -24,6 +24,7 @@ export function stripAnsi(text: string): string {
 
 const GRAPHEME_SEGMENTER = new Intl.Segmenter('en', { granularity: 'grapheme' });
 const ASCII_PRINTABLE_RE = /^[\x20-\x7e]*$/;
+const EMOJI_EXTENDED_PICTOGRAPHIC_RE = /^\p{Extended_Pictographic}$/u;
 
 /** Segment a plain string into extended grapheme clusters (preserving ZWJ emoji, skin tones, combining marks). */
 export function segmentGraphemes(text: string): string[] {
@@ -152,11 +153,22 @@ export function graphemeDisplayWidth(cluster: string): number {
   }
   if (firstCp === undefined) return 0;
   if (firstCp === 0x09) return TAB_WIDTH;
-  if (firstCp < 0x20 || (firstCp >= 0x7f && firstCp < 0xa0)) return 0;
-  if (hasZwj || hasVs16 || hasKeycap || hasSkinTone || riCount >= 2) {
+  const firstWidth = charDisplayWidth(firstCp);
+  if (firstWidth === 0) return 0;
+  if (firstWidth >= 2) return 2;
+  if (hasKeycap) {
+    if ((firstCp >= 0x30 && firstCp <= 0x39) || firstCp === 0x23 || firstCp === 0x2a) {
+      return 2;
+    }
+    return firstWidth;
+  }
+  if (riCount >= 2 && firstCp >= 0x1f1e6 && firstCp <= 0x1f1ff) {
     return 2;
   }
-  return charDisplayWidth(firstCp);
+  if ((hasZwj || hasVs16 || hasSkinTone) && EMOJI_EXTENDED_PICTOGRAPHIC_RE.test(String.fromCodePoint(firstCp))) {
+    return 2;
+  }
+  return firstWidth;
 }
 
 /** Return terminal display width of an ANSI-styled or plain string. */

@@ -197,7 +197,10 @@ function sanitizeBatteryText(
   extraSecrets?: readonly string[],
   secretValuesProvider?: () => readonly string[],
 ): string {
-  const combinedSecrets = extraSecrets ?? secretValuesProvider?.();
+  const providerSecrets = secretValuesProvider?.();
+  const combinedSecrets = extraSecrets && providerSecrets
+    ? [...extraSecrets, ...providerSecrets]
+    : (extraSecrets ?? providerSecrets);
   const redacted = redactLocalText(raw, combinedSecrets);
   return redacted.length <= maxChars ? redacted : `${redacted.slice(0, maxChars)}…`;
 }

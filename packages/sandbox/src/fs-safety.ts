@@ -232,16 +232,16 @@ export function writeFileAtomic(
   }
 }
 
-function ancestorChain(targetPath: string): string[] {
+export function ancestorChain(targetPath: string, dirnameFn: (p: string) => string = dirname): string[] {
   const folders: string[] = [];
   let at = targetPath;
   for (;;) {
     folders.unshift(at);
-    const up = dirname(at);
+    const up = dirnameFn(at);
     if (up === at) break;
     at = up;
   }
-  return folders.length > 0 && folders[0] !== sep ? [sep, ...folders] : folders;
+  return folders;
 }
 
 function systemOwnerUids(): ReadonlySet<number> {

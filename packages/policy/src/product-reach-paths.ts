@@ -428,7 +428,7 @@ export const SAFE_PRODUCT_READONLY_SUBCMD_RE = /^\s*(?:--version|-v|-V|--help|-h
 export const PRODUCT_HOME_LITERAL_RE = /(?:^|[\s/"'=<>(`;|&:,])\.goodvibes(?:\/|$|[\s"'`;|&<>)\]:,}])|\$GOODVIBES_(?:DAEMON_)?HOME\b|\$\{GOODVIBES_(?:DAEMON_)?HOME\}/i;
 export const PRODUCT_ENV_MARK_RE = /\bGOODVIBES_[A-Z0-9_]+\b/;
 export const GIT_RUNNING_KEY_PATTERN =
-  'core\\.(?:hooksPath|fsmonitor|sshCommand|pager|editor|askPass|gitProxy|alternateRefsCommand)'
+  'core\\.(?:hooksPath|fsmonitor|sshCommand|pager|editor|askPass|gitProxy|alternateRefsCommand|worktree)'
   + '|init\\.templateDir'
   + '|gpg\\.(?:[a-z0-9-]+\\.)?program'
   + '|gpg\\.ssh\\.defaultKeyCommand'
@@ -1141,6 +1141,101 @@ export function buildShellAssignedVarMap(
       addVal(varName, OPAQUE_ASSIGNED_VAR_MARKER);
       continue;
     }
+    const trimmedRhs = rawRhs.trim();
+    if (trimmedRhs.startsWith('(')) {
+      // Compound array literal (`A=(/)`, `G=(.good)`, `A=([0]=/ "foo")`, `A+=(/)`):
+      // parse element tokens into the variable's candidate value set rather than storing literal `'(/)'`,
+      // and mark opaque on unclosed quotes, ANSI-C quotes, nested parens, command substitutions, or overflow.
+      if (!trimmedRhs.endsWith(')')) {
+        addVal(varName, OPAQUE_ASSIGNED_VAR_MARKER);
+        continue;
+      }
+      const inner = trimmedRhs.slice(1, -1);
+      let idx = 0;
+      let opaqueArray = false;
+      let elemCount = 0;
+      const pushArrayElem = (rawElem: string): void => {
+        if (!rawElem) return;
+        // Strip optional associative/indexed array subscript prefix `[idx]=` / `[idx]+=`
+        let elem = rawElem;
+        if (elem.startsWith('[')) {
+          const closeBracket = elem.indexOf(']');
+          if (closeBracket > 0) {
+            const afterBracket = elem.slice(closeBracket + 1);
+            if (afterBracket.startsWith('+=')) elem = afterBracket.slice(2);
+            else if (afterBracket.startsWith('=')) elem = afterBracket.slice(1);
+          }
+        }
+        if (
+          elem.length >= 2
+          && ((elem.startsWith('"') && elem.endsWith('"')) || (elem.startsWith("'") && elem.endsWith("'")))
+        ) {
+          elem = elem.slice(1, -1);
+        }
+        elemCount += 1;
+        if (elemCount > MAX_ASSIGNED_VALUES_PER_VAR) {
+          opaqueArray = true;
+          return;
+        }
+        addVal(varName, elem);
+      };
+      while (idx < inner.length) {
+        while (idx < inner.length && /\s/.test(inner[idx]!)) idx += 1;
+        if (idx >= inner.length) break;
+        let tok = '';
+        while (idx < inner.length && !/\s/.test(inner[idx]!)) {
+          const ch = inner[idx]!;
+          if (ch === '\\' && idx + 1 < inner.length) {
+            tok += inner[idx + 1]!;
+            idx += 2;
+            continue;
+          }
+          if (ch === '$' && inner[idx + 1] === "'") {
+            opaqueArray = true;
+            idx = inner.length;
+            break;
+          }
+          if (ch === "'" || ch === '"') {
+            const quote = ch;
+            idx += 1;
+            let closed = false;
+            while (idx < inner.length) {
+              const qch = inner[idx]!;
+              if (quote === '"' && qch === '\\' && idx + 1 < inner.length) {
+                tok += inner[idx + 1]!;
+                idx += 2;
+                continue;
+              }
+              if (qch === quote) {
+                closed = true;
+                idx += 1;
+                break;
+              }
+              tok += qch;
+              idx += 1;
+            }
+            if (!closed) {
+              opaqueArray = true;
+              break;
+            }
+            continue;
+          }
+          if (ch === '(' || ch === ')' || ch === '`') {
+            opaqueArray = true;
+          }
+          tok += ch;
+          idx += 1;
+        }
+        if (tok.includes('$(') || tok.includes('`')) opaqueArray = true;
+        pushArrayElem(tok);
+      }
+      if (opaqueArray) {
+        addVal(varName, OPAQUE_ASSIGNED_VAR_MARKER);
+      } else if (elemCount === 0) {
+        addVal(varName, '');
+      }
+      continue;
+    }
     let val = rawRhs;
     if (
       val.length >= 2
@@ -1276,28 +1371,115 @@ export function expandShellAssignedVars(
           }
           if (op === '%') {
             const pat = opArg.startsWith('%') ? opArg.slice(1) : opArg;
-            if (/[*?[$`]/.test(pat)) {
+            const hasMetaOrEsc = /[*?[$`\\'"]/.test(pat);
+            if (hasMetaOrEsc) {
               hasUnsupportedExpansion = true;
-            } else if (pat && baseVal.endsWith(pat)) {
-              pushRep(baseVal.slice(0, baseVal.length - pat.length));
+            }
+            const effPat = hasMetaOrEsc && !/[*?[$`'"]/.test(pat) ? pat.replace(/\\(.)/g, '$1') : pat;
+            if (!/[*?[$`'"]/.test(pat) && effPat && baseVal.endsWith(effPat)) {
+              pushRep(baseVal.slice(0, baseVal.length - effPat.length));
             }
           } else if (op === '#') {
             const pat = opArg.startsWith('#') ? opArg.slice(1) : opArg;
-            if (/[*?[$`]/.test(pat)) {
+            const hasMetaOrEsc = /[*?[$`\\'"]/.test(pat);
+            if (hasMetaOrEsc) {
               hasUnsupportedExpansion = true;
-            } else if (pat && baseVal.startsWith(pat)) {
-              pushRep(baseVal.slice(pat.length));
+            }
+            const effPat = hasMetaOrEsc && !/[*?[$`'"]/.test(pat) ? pat.replace(/\\(.)/g, '$1') : pat;
+            if (!/[*?[$`'"]/.test(pat) && effPat && baseVal.startsWith(effPat)) {
+              pushRep(baseVal.slice(effPat.length));
             }
           } else if (op === '/') {
-            const isAll = opArg.startsWith('/');
-            const rest = isAll ? opArg.slice(1) : opArg;
-            const slashIdx = rest.indexOf('/');
-            const pat = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
-            const sub = slashIdx >= 0 ? rest.slice(slashIdx + 1) : '';
-            if (/[*?[$`]/.test(pat)) {
+            let subMode: 'first' | 'all' | 'prefix' | 'suffix' = 'first';
+            let rest = opArg;
+            if (opArg.startsWith('/')) {
+              subMode = 'all';
+              rest = opArg.slice(1);
+            } else if (opArg.startsWith('#')) {
+              subMode = 'prefix';
+              rest = opArg.slice(1);
+            } else if (opArg.startsWith('%')) {
+              subMode = 'suffix';
+              rest = opArg.slice(1);
+            }
+            // Split pattern and replacement at the first unescaped `/`.
+            let slashIdx = -1;
+            for (let si = 0; si < rest.length; si += 1) {
+              if (rest[si] === '\\' && si + 1 < rest.length) {
+                si += 1;
+                continue;
+              }
+              if (rest[si] === '/') {
+                slashIdx = si;
+                break;
+              }
+            }
+            const rawPat = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+            const rawSub = slashIdx >= 0 ? rest.slice(slashIdx + 1) : '';
+            const patHasGlobOrQuote = /[*?[$`'"]/.test(rawPat);
+            const patHasBackslash = rawPat.includes('\\');
+            const subHasUnsafe = /[$`\\'"]/.test(rawSub);
+            if (patHasGlobOrQuote || patHasBackslash || subHasUnsafe) {
               hasUnsupportedExpansion = true;
-            } else if (pat) {
-              pushRep(isAll ? baseVal.split(pat).join(sub) : baseVal.replace(pat, sub));
+            }
+            if (!patHasGlobOrQuote) {
+              const effPat = patHasBackslash ? rawPat.replace(/\\(.)/g, '$1') : rawPat;
+              const buildReplacementCandidates = (matched: string): string[] => {
+                const cands: string[] = [];
+                const pushCand = (c: string): void => {
+                  if (!cands.includes(c)) cands.push(c);
+                };
+                if (!rawSub.includes('&') && !rawSub.includes('\\')) {
+                  pushCand(rawSub);
+                  return cands;
+                }
+                // Bash 5.2+ `patsub_replacement` expands unescaped `&` to the matched text and `\&` to `&`.
+                let expandedAmp = '';
+                let literalUnesc = '';
+                for (let ri = 0; ri < rawSub.length; ri += 1) {
+                  const ch = rawSub[ri]!;
+                  if (ch === '\\' && ri + 1 < rawSub.length) {
+                    const next = rawSub[ri + 1]!;
+                    expandedAmp += next;
+                    literalUnesc += next;
+                    ri += 1;
+                    continue;
+                  }
+                  if (ch === '&') {
+                    expandedAmp += matched;
+                    literalUnesc += '&';
+                  } else {
+                    expandedAmp += ch;
+                    literalUnesc += ch;
+                  }
+                }
+                pushCand(expandedAmp);
+                pushCand(literalUnesc);
+                return cands;
+              };
+              if (subMode === 'prefix') {
+                if (baseVal.startsWith(effPat)) {
+                  for (const repStr of buildReplacementCandidates(effPat)) {
+                    pushRep(`${repStr}${baseVal.slice(effPat.length)}`);
+                  }
+                }
+              } else if (subMode === 'suffix') {
+                if (baseVal.endsWith(effPat)) {
+                  for (const repStr of buildReplacementCandidates(effPat)) {
+                    pushRep(`${baseVal.slice(0, baseVal.length - effPat.length)}${repStr}`);
+                  }
+                }
+              } else if (effPat) {
+                if (subMode === 'all') {
+                  for (const repStr of buildReplacementCandidates(effPat)) {
+                    pushRep(baseVal.split(effPat).join(repStr));
+                  }
+                } else if (baseVal.includes(effPat)) {
+                  for (const repStr of buildReplacementCandidates(effPat)) {
+                    pushRep(baseVal.replace(effPat, () => repStr));
+                  }
+                }
+              }
             }
           } else if (op === ',') {
             if (opArg === ',' || opArg === '') {
@@ -1356,6 +1538,11 @@ export function expandShellAssignedVars(
               ? opArg.slice(1)
               : opArg;
             pushRep(fallbackVal);
+            if (/[\\'"]/.test(fallbackVal)) {
+              hasUnsupportedExpansion = true;
+              const unquoted = fallbackVal.replace(/^["']|["']$/g, '').replace(/\\(.)/g, '$1');
+              if (unquoted !== fallbackVal) pushRep(unquoted);
+            }
           }
         }
         if (!resolvedConcrete) {
@@ -1393,6 +1580,14 @@ export function expandShellAssignedVars(
     if (!anyChanged || truncated) break;
     if (pass === MAX_ASSIGNED_VAR_PASSES - 1) {
       truncated = true;
+    }
+  }
+  for (const cand of current) {
+    if (cand.includes('${')) {
+      hasUnsupportedExpansion = true;
+    }
+    if (cand.includes('$(') || cand.includes('`')) {
+      hasOpaqueAssignedVar = true;
     }
   }
   return { values: current, truncated, hasOpaqueAssignedVar, hasUnresolvedVar, hasUnsupportedExpansion };

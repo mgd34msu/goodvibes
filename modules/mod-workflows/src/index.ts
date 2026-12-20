@@ -2341,7 +2341,7 @@ export function createWorkflowsModule(
     manifest: {
       id: 'mod-workflows',
       name: 'DAG Workflows',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'SQLite-persisted resumable parallel DAG workflows with prompt/tool/approval steps, step checkpoints, conditional branching, file-conflict serialization, and per-step retries',
       capabilities: [
@@ -2520,15 +2520,30 @@ export function createWorkflowsModule(
           const resolvedParentRunId = toolCtx?.sessionId
             ? options?.resolveParentRunId?.(toolCtx.sessionId)?.trim() || undefined
             : undefined;
+          const rawToolSignal = toolCtx && typeof toolCtx === 'object'
+            ? (toolCtx as { readonly signal?: unknown }).signal
+            : undefined;
+          const callerSignal = rawToolSignal instanceof AbortSignal ? rawToolSignal : undefined;
+          if (callerSignal?.aborted) {
+            return {
+              output: `Workflow ${parsed.workflowId} cancelled before start`,
+              isError: true,
+            };
+          }
           const run = await active.run(parsed.workflowId, defaultRunner, {
             projectId: parsed.projectId,
             ...(toolCtx?.sessionId ? { callerSessionId: toolCtx.sessionId } : {}),
             ...(resolvedParentRunId ? { parentRunId: resolvedParentRunId } : {}),
+            ...(callerSignal ? { signal: callerSignal } : {}),
             inputs: parsed.inputs,
             toolRunner: options?.toolRunner,
           });
           assertActive();
-          return { output: `Workflow ${run.workflowId} ${run.status} (${run.results.length} steps)`, detail: run.runId, isError: run.status === 'failed' };
+          return {
+            output: `Workflow ${run.workflowId} ${run.status} (${run.results.length} steps)`,
+            detail: run.runId,
+            isError: run.status === 'failed' || run.status === 'cancelled',
+          };
         },
       });
     },

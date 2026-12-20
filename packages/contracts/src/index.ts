@@ -675,7 +675,15 @@ export interface ModuleToolRegistration {
   readonly riskClass: RiskClass;
   readonly inputSchema: z.ZodTypeAny;
   readonly activityLabel?: ((input: unknown) => string) | undefined;
-  readonly execute: (input: unknown, ctx: { readonly cwd: string; readonly workspaceRoot: string; readonly sessionId: string }) => Promise<{ readonly output: string; readonly isError?: boolean; readonly detail?: string }>;
+  readonly execute: (
+    input: unknown,
+    ctx: {
+      readonly cwd: string;
+      readonly workspaceRoot: string;
+      readonly sessionId: string;
+      readonly signal?: AbortSignal | undefined;
+    },
+  ) => Promise<{ readonly output: string; readonly isError?: boolean; readonly detail?: string }>;
 }
 
 export interface ModuleEventFilter {

@@ -116,16 +116,20 @@ interface NodeMeta {
 export interface FleetReadFilterOptions {
   /** True for peer links: hides host `/proc` observed processes (`obs_*`), background services (`svc_*`), external harnesses, and nodes without a session binding. */
   readonly isPeer?: boolean | undefined;
+  /** True for non-admin / restricted principals (non-admin paired devices, peers, session-scoped continuation tokens): hides host-global processes/services (`obs_*`, `svc_*`, `isBackgroundService`, `external-harness`, `background-service`) and strips `observedPid`. */
+  readonly hideHostProcesses?: boolean | undefined;
   /** True for non-admin / restricted principals (non-admin paired devices, peers, session-scoped continuation tokens): strips pending owner approval attention details. */
   readonly hideApprovalDetails?: boolean | undefined;
   /** Optional continuation-token session scope: only returns nodes bound to this `sessionId`. */
   readonly sessionId?: string | undefined;
+  /** Optional stable principal identifier (e.g. `owner` or `device:<id>`) used for per-principal registration quotas. */
+  readonly principalKey?: string | undefined;
   /** Optional principal-tier text redactor (e.g., export redactor for restricted devices, local redactor for owners). */
   readonly redactText?: ((text: string) => string) | undefined;
 }
 
 export interface CreateFleetModuleOptions {
-  /** Optional live principal read-filter resolver used by `fleet.list`, `fleet.inspect`, and `fleet.archive`. */
+  /** Optional live principal read-filter resolver used by fleet read, register, control, and cleanup RPCs. */
   readonly resolveReadFilter?: (() => FleetReadFilterOptions | undefined) | undefined;
 }
 
@@ -136,8 +140,11 @@ const PROTECTED_UPSERT_TRANSITION_STATES = new Set<ProcessState>([
   ...TERMINAL_STATES,
 ]);
 const RESERVED_OBSERVED_ID_RE = /^obs_/i;
+const RESERVED_SERVICE_ID_RE = /^svc_/i;
 const RESERVED_ENGINE_MANAGED_ID_RE = /^(?:session:|turn_|sub_|svc_)/i;
 const MAX_LIVE_FLEET_NODES = 256;
+const MAX_LIVE_FLEET_NODES_PER_SESSION = 32;
+const MAX_LIVE_FLEET_NODES_PER_PRINCIPAL = 32;
 const MAX_FLEET_LABEL_CHARS = 200;
 const MAX_CONTROL_FAILURE_CHARS = 300;
 
@@ -516,20 +523,45 @@ export function computeFleetAggregateUsage(nodes: readonly FleetProcessNode[]): 
   };
 }
 
-function isPeerVisibleFleetNode(node: FleetNodeRecord): boolean {
+function isHostGlobalFleetNode(node: Pick<FleetNodeRecord, 'id' | 'kind' | 'isBackgroundService'>): boolean {
   return (
-    Boolean(node.sessionId)
-    && !node.isBackgroundService
-    && !RESERVED_OBSERVED_ID_RE.test(node.id)
-    && !node.id.startsWith('svc_')
-    && node.kind !== 'external-harness'
-    && node.kind !== 'background-service'
+    Boolean(node.isBackgroundService)
+    || RESERVED_OBSERVED_ID_RE.test(node.id)
+    || RESERVED_SERVICE_ID_RE.test(node.id)
+    || node.kind === 'external-harness'
+    || node.kind === 'background-service'
   );
+}
+
+function isPeerVisibleFleetNode(node: FleetNodeRecord): boolean {
+  return Boolean(node.sessionId) && !isHostGlobalFleetNode(node);
+}
+
+function shouldHideHostProcesses(filter: FleetReadFilterOptions): boolean {
+  return filter.hideHostProcesses === true || filter.isPeer === true || filter.hideApprovalDetails === true;
+}
+
+function isRestrictedFleetFilter(filter: FleetReadFilterOptions | undefined): boolean {
+  return Boolean(
+    filter
+      && (filter.hideHostProcesses === true
+        || filter.isPeer === true
+        || filter.hideApprovalDetails === true
+        || filter.sessionId !== undefined),
+  );
+}
+
+function isNodeVisibleToFilter(node: FleetNodeRecord, filter: FleetReadFilterOptions): boolean {
+  if (filter.isPeer === true && !isPeerVisibleFleetNode(node)) return false;
+  if (shouldHideHostProcesses(filter) && isHostGlobalFleetNode(node)) return false;
+  if (filter.sessionId !== undefined && node.sessionId !== filter.sessionId) return false;
+  return true;
 }
 
 /**
  * Filter and redact raw `FleetNodeRecord` items according to caller principal boundaries
- * (peer host-process isolation, continuation-token session scoping, and tier-appropriate redaction).
+ * (host-process & background-service isolation for restricted devices and peers,
+ * continuation-token session scoping, and tier-appropriate redaction).
  */
 export function filterFleetNodesForPrincipal(
   nodes: readonly FleetNodeRecord[],
@@ -537,8 +569,7 @@ export function filterFleetNodesForPrincipal(
 ): FleetNodeRecord[] {
   const out: FleetNodeRecord[] = [];
   for (const node of nodes) {
-    if (filter.isPeer && !isPeerVisibleFleetNode(node)) continue;
-    if (filter.sessionId && node.sessionId !== filter.sessionId) continue;
+    if (!isNodeVisibleToFilter(node, filter)) continue;
     const safeLabel = scrubInlineCredentials(node.label, filter.redactText);
     out.push(safeLabel === node.label ? node : { ...node, label: safeLabel });
   }
@@ -547,18 +578,19 @@ export function filterFleetNodesForPrincipal(
 
 /**
  * Filter and redact rich `FleetProcessNode` items according to caller principal boundaries
- * (peer host-process isolation, non-admin approval hiding, continuation-token session scoping,
- * and tier-appropriate redaction of labels, activity text, attention details, and control failures).
+ * (host-process & background-service isolation for restricted devices and peers, non-admin approval
+ * hiding, continuation-token session scoping, and tier-appropriate redaction of labels, activity
+ * text, attention details, and control failures).
  */
 export function filterFleetProcessNodesForPrincipal(
   nodes: readonly FleetProcessNode[],
   filter: FleetReadFilterOptions,
 ): FleetProcessNode[] {
-  const hideApprovals = filter.hideApprovalDetails === true || filter.isPeer === true;
+  const hideHost = shouldHideHostProcesses(filter);
+  const hideApprovals = hideHost || filter.hideApprovalDetails === true;
   const out: FleetProcessNode[] = [];
   for (const node of nodes) {
-    if (filter.isPeer && !isPeerVisibleFleetNode(node)) continue;
-    if (filter.sessionId && node.sessionId !== filter.sessionId) continue;
+    if (!isNodeVisibleToFilter(node, filter)) continue;
 
     const safeLabel = scrubInlineCredentials(node.label, filter.redactText);
     const safeActivity: ProcessActivity | undefined = node.activity
@@ -600,7 +632,7 @@ export function filterFleetProcessNodesForPrincipal(
       ...(safeAttention !== undefined ? { needsAttention: safeAttention } : {}),
       ...(safeActivity !== undefined ? { activity: safeActivity } : {}),
       ...(safeControlFailure !== undefined ? { controlFailure: safeControlFailure } : {}),
-      ...(!filter.isPeer && origPid !== undefined ? { observedPid: origPid } : {}),
+      ...(!hideHost && origPid !== undefined ? { observedPid: origPid } : {}),
     });
   }
   return out;
@@ -2249,7 +2281,7 @@ export function createFleetModule(
     manifest: {
       id: 'fleet',
       name: 'Agent Fleet & Harnesses',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'core',
       description: 'Active subagents and external CLI harnesses with fine-grained lifecycle control and telemetry',
       capabilities: [
@@ -2311,6 +2343,40 @@ export function createFleetModule(
         if (!readFilter) return node;
         return filterFleetNodesForPrincipal([node], readFilter)[0];
       };
+      const registeredByPrincipal = new Map<string, Set<string>>();
+      const getLivePrincipalNodes = (principalBucket: string): Set<string> => {
+        let bucket = registeredByPrincipal.get(principalBucket);
+        if (!bucket) {
+          bucket = new Set<string>();
+          registeredByPrincipal.set(principalBucket, bucket);
+          return bucket;
+        }
+        for (const id of [...bucket]) {
+          if (!fleet.getProcessNode(id)) {
+            bucket.delete(id);
+          }
+        }
+        return bucket;
+      };
+      const assertCanControlNode = (nodeId: string): void => {
+        const readFilter = options?.resolveReadFilter?.();
+        if (!readFilter) return;
+        const isRestrictedCaller = isRestrictedFleetFilter(readFilter);
+        if (isRestrictedCaller && (RESERVED_OBSERVED_ID_RE.test(nodeId) || RESERVED_SERVICE_ID_RE.test(nodeId))) {
+          throw new Error('Forbidden: only admin principals may control host-observed or background-service fleet nodes');
+        }
+        const target = fleet.getProcessNode(nodeId);
+        if (!target) return;
+        if (isRestrictedCaller && isHostGlobalFleetNode(target)) {
+          throw new Error(`Forbidden: only admin principals may control ${target.kind} fleet nodes`);
+        }
+        if (readFilter.sessionId !== undefined && target.sessionId !== readFilter.sessionId) {
+          throw new Error('Forbidden: session-scoped principal may only control fleet nodes bound to its own session');
+        }
+        if (readFilter.isPeer === true && !isPeerVisibleFleetNode(target)) {
+          throw new Error('Forbidden: peer principals may only control session-bound non-host fleet nodes');
+        }
+      };
 
       ctx.registerRpc({
         method: 'fleet.register',
@@ -2338,13 +2404,17 @@ export function createFleetModule(
             throw new Error('Only background-service fleet nodes may set isBackgroundService=true');
           }
           const readFilter = options?.resolveReadFilter?.();
-          const isRestrictedCaller = Boolean(
-            readFilter && (readFilter.isPeer === true || readFilter.hideApprovalDetails === true || readFilter.sessionId !== undefined),
-          );
+          const isRestrictedCaller = isRestrictedFleetFilter(readFilter);
           if (isRestrictedCaller && (p.kind === 'background-service' || p.kind === 'external-harness')) {
             throw new Error(`Forbidden: only admin principals may register ${p.kind} fleet nodes`);
           }
+          if (isRestrictedCaller && p.state === 'awaiting-approval') {
+            throw new Error('Forbidden: only admin principals may register fleet nodes in awaiting-approval state');
+          }
           const existing = p.id !== undefined ? fleet.getProcessNode(p.id) : undefined;
+          if (existing && isRestrictedCaller && isHostGlobalFleetNode(existing)) {
+            throw new Error(`Forbidden: only admin principals may update ${existing.kind} fleet nodes`);
+          }
           if (readFilter?.sessionId !== undefined) {
             if (p.sessionId !== readFilter.sessionId) {
               throw new Error('Forbidden: session-scoped principal may only register fleet nodes bound to its own session');
@@ -2353,16 +2423,46 @@ export function createFleetModule(
               throw new Error('Forbidden: cannot update fleet node outside caller session scope');
             }
           }
-          if (readFilter?.isPeer === true && !p.sessionId) {
-            throw new Error('Forbidden: peer principals must bind registered fleet nodes to a sessionId');
+          if (readFilter?.isPeer === true) {
+            if (!p.sessionId) {
+              throw new Error('Forbidden: peer principals must bind registered fleet nodes to a sessionId');
+            }
+            if (existing && !isPeerVisibleFleetNode(existing)) {
+              throw new Error('Forbidden: peer principals may only update session-bound non-host fleet nodes');
+            }
           }
           if (p.kind === 'session' && !existing) {
             throw new Error('Session fleet nodes are engine-managed and cannot be created via fleet.register');
           }
-          if (!existing && fleet.listNodes(true).length >= MAX_LIVE_FLEET_NODES) {
-            throw new Error(`Maximum live fleet nodes (${MAX_LIVE_FLEET_NODES}) reached; clean finished nodes first`);
+          const principalBucket = isRestrictedCaller
+            ? (readFilter?.principalKey ?? (readFilter?.sessionId ? `session:${readFilter.sessionId}` : 'restricted'))
+            : undefined;
+          if (!existing) {
+            const allLiveNodes = fleet.listNodes(true);
+            if (allLiveNodes.length >= MAX_LIVE_FLEET_NODES) {
+              throw new Error(`Maximum live fleet nodes (${MAX_LIVE_FLEET_NODES}) reached; clean finished nodes first`);
+            }
+            if (p.sessionId !== undefined) {
+              const sessionNodeCount = allLiveNodes.filter((n) => n.sessionId === p.sessionId).length;
+              if (sessionNodeCount >= MAX_LIVE_FLEET_NODES_PER_SESSION) {
+                throw new Error(
+                  `Maximum live fleet nodes per session (${MAX_LIVE_FLEET_NODES_PER_SESSION}) reached for session "${p.sessionId}"; clean finished nodes first`,
+                );
+              }
+            }
+            if (principalBucket !== undefined) {
+              const principalNodes = getLivePrincipalNodes(principalBucket);
+              if (principalNodes.size >= MAX_LIVE_FLEET_NODES_PER_PRINCIPAL) {
+                throw new Error(
+                  `Maximum live fleet nodes per principal (${MAX_LIVE_FLEET_NODES_PER_PRINCIPAL}) reached; clean finished nodes first`,
+                );
+              }
+            }
           }
           const created = fleet.upsertNode(p);
+          if (principalBucket !== undefined) {
+            getLivePrincipalNodes(principalBucket).add(created.id);
+          }
           return filterNodeRecord(created) ?? created;
         },
       });
@@ -2372,6 +2472,7 @@ export function createFleetModule(
         description: 'Gracefully stop an active fleet worker',
         inputSchema: z.object({ nodeId: z.string().min(1) }),
         handler: async (p) => {
+          assertCanControlNode(p.nodeId);
           const stopped = fleet.stopNode(p.nodeId);
           return { ok: Boolean(stopped), node: filterNodeRecord(stopped) };
         },
@@ -2382,6 +2483,7 @@ export function createFleetModule(
         description: 'Interrupt an active fleet worker gracefully',
         inputSchema: z.object({ nodeId: z.string().min(1) }),
         handler: async (p) => {
+          assertCanControlNode(p.nodeId);
           const node = fleet.interruptNode(p.nodeId);
           return { ok: Boolean(node), node: filterProcessNode(node) };
         },
@@ -2392,6 +2494,7 @@ export function createFleetModule(
         description: 'Force-kill an active fleet worker',
         inputSchema: z.object({ nodeId: z.string().min(1) }),
         handler: async (p) => {
+          assertCanControlNode(p.nodeId);
           const node = fleet.killNode(p.nodeId);
           return { ok: Boolean(node), node: filterProcessNode(node) };
         },
@@ -2402,6 +2505,7 @@ export function createFleetModule(
         description: 'Pause a fleet worker without terminating it',
         inputSchema: z.object({ nodeId: z.string().min(1) }),
         handler: async (p) => {
+          assertCanControlNode(p.nodeId);
           const node = fleet.pauseNode(p.nodeId);
           return { ok: Boolean(node), node: filterProcessNode(node) };
         },
@@ -2412,6 +2516,7 @@ export function createFleetModule(
         description: 'Resume a paused fleet worker',
         inputSchema: z.object({ nodeId: z.string().min(1) }),
         handler: async (p) => {
+          assertCanControlNode(p.nodeId);
           const node = await fleet.resumeNodeAsync(p.nodeId);
           return { ok: Boolean(node), node: filterProcessNode(node) };
         },
@@ -2422,6 +2527,7 @@ export function createFleetModule(
         description: 'Send a steering message to a live conversational fleet worker',
         inputSchema: z.object({ nodeId: z.string().min(1), message: z.string().min(1) }),
         handler: async (p) => {
+          assertCanControlNode(p.nodeId);
           const node = await fleet.steerNodeAsync(p.nodeId, p.message);
           return { ok: Boolean(node), node: filterProcessNode(node) };
         },
@@ -2431,7 +2537,13 @@ export function createFleetModule(
         riskClass: 'write',
         description: 'Archive and remove finished (done/error/interrupted/killed) non-background fleet nodes',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ cleaned: fleet.cleanFinishedNodes() }),
+        handler: async () => {
+          const readFilter = options?.resolveReadFilter?.();
+          if (isRestrictedFleetFilter(readFilter)) {
+            throw new Error('Forbidden: only admin principals may clean finished fleet nodes');
+          }
+          return { cleaned: fleet.cleanFinishedNodes() };
+        },
       });
       ctx.registerRpc({
         method: 'fleet.archive',

@@ -45,7 +45,7 @@ describe('TUI display width & vaporwave splash', () => {
       toolCount: 16,
       workingDir: '/tmp/workspace',
       lastSessionId: 'sess_prev',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
     }, {});
     const joinedColor = colorLines.join('\n');
     expect(joinedColor).toContain('\x1b[1;38;2;0;255;255m');
@@ -57,12 +57,12 @@ describe('TUI display width & vaporwave splash', () => {
     expect(plain).toContain('/tmp/workspace');
     expect(plain).toContain('/resume sess_prev');
 
-    const plainLines = renderSplashAnsi(100, { noColor: true, version: '4.0.0-alpha.1' }, {});
+    const plainLines = renderSplashAnsi(100, { noColor: true, version: '4.0.0' }, {});
     expect(plainLines.join('\n')).not.toContain('\x1b[');
     expect(plainLines.join('\n')).toContain(ART_LINES[0]!);
 
     // Narrow pane switches cleanly to compact header without overflowing
-    const narrowLines = renderSplashAnsi(50, { noColor: true, version: '4.0.0-alpha.1' }, {});
+    const narrowLines = renderSplashAnsi(50, { noColor: true, version: '4.0.0' }, {});
     expect(narrowLines.join('\n')).toContain('G O O D V I B E S');
 
     // Sibling path sharing HOME prefix is NOT collapsed, exact HOME/subdir IS collapsed
@@ -192,7 +192,7 @@ describe('TUI double-buffered full-screen compositor & input decoder', () => {
         model: 'openai/gpt-5',
         provider: 'native',
         toolCount: 16,
-        version: '4.0.0-alpha.1',
+        version: '4.0.0',
       },
       transcriptLines: [],
       composer,
@@ -278,7 +278,7 @@ describe('TUI double-buffered full-screen compositor & input decoder', () => {
         model: 'openai/gpt-5',
         provider: 'native',
         toolCount: 16,
-        version: '4.0.0-alpha.1',
+        version: '4.0.0',
       },
       transcriptLines: lines25,
       composer,

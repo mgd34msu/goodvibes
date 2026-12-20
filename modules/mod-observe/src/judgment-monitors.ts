@@ -184,13 +184,295 @@ const OUTCOME_SEVERITY: Readonly<Record<Outcome, number>> = {
   escalate: 2,
 };
 
+function clampUnitSignal(v: number): number {
+  return Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0.5));
+}
+
+function summarizeStructuredReadings(
+  raw: unknown,
+  fallbackAction: string | undefined,
+): { readonly signal: number; readonly outcome: Outcome; readonly got: string } | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+
+  // 1. Canonical `defineRerank({ together: true })` reading:
+  //    `{ none: number, top: [{ id: string, share: number, verdict: 'yes' | 'no' | 'uncertain' }] }`
+  if (typeof r.none === 'number' && Number.isFinite(r.none) && Array.isArray(r.top)) {
+    const validTop = r.top.every((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+      const t = item as Record<string, unknown>;
+      return (
+        typeof t.id === 'string'
+        && typeof t.share === 'number'
+        && Number.isFinite(t.share)
+        && (t.verdict === 'yes' || t.verdict === 'no' || t.verdict === 'uncertain')
+      );
+    });
+    if (validTop) {
+      const top = r.top as ReadonlyArray<{ readonly id: string; readonly share: number; readonly verdict: 'yes' | 'no' | 'uncertain' }>;
+      const best = top[0];
+      let signal: number;
+      let outcome: Outcome;
+      let got: string;
+      if (!best) {
+        signal = clampUnitSignal(r.none);
+        outcome = 'act';
+        got = fallbackAction ?? 'none';
+      } else {
+        const denom = best.share + r.none;
+        const pBest = denom > 0 ? best.share / denom : 0;
+        if (best.verdict === 'yes') {
+          signal = clampUnitSignal(pBest);
+          outcome = 'act';
+          got = fallbackAction ?? best.id;
+        } else if (best.verdict === 'no') {
+          signal = clampUnitSignal(denom > 0 ? 1 - pBest : r.none);
+          outcome = 'act';
+          got = fallbackAction ?? 'none';
+        } else {
+          signal = clampUnitSignal(pBest);
+          outcome = 'confirm';
+          got = fallbackAction ?? 'uncertain';
+        }
+      }
+      return { signal, outcome, got };
+    }
+  }
+
+  // 2. Canonical `defineHierarchy` reading: `{ path: string[], child: string, confidence: number }`
+  if (
+    Array.isArray(r.path)
+    && r.path.every((p) => typeof p === 'string')
+    && typeof r.child === 'string'
+    && typeof r.confidence === 'number'
+    && Number.isFinite(r.confidence)
+  ) {
+    return {
+      signal: clampUnitSignal(r.confidence),
+      outcome: 'act',
+      got: fallbackAction ?? r.child,
+    };
+  }
+
+  // 3. Canonical `defineLadder` reading:
+  //    `{ route: string, rung: number | null, probabilities: Record<string, number> }`
+  //    (also accepts legacy string `rung`)
+  if (
+    typeof r.route === 'string'
+    && (
+      r.rung === null
+      || (typeof r.rung === 'number' && Number.isInteger(r.rung) && r.rung >= 0)
+      || typeof r.rung === 'string'
+    )
+    && r.probabilities !== null
+    && typeof r.probabilities === 'object'
+    && !Array.isArray(r.probabilities)
+  ) {
+    const probs = Object.values(r.probabilities as Record<string, unknown>).filter(
+      (v): v is number => typeof v === 'number' && Number.isFinite(v),
+    );
+    const maxProb = probs.length > 0 ? Math.max(...probs) : 0.5;
+    return {
+      signal: clampUnitSignal(maxProb),
+      outcome: 'act',
+      got: fallbackAction ?? r.route,
+    };
+  }
+
+  // 4. Canonical `defineCounter` reading: `{ count: number, uncertain: number[] }`
+  //    (also accepts legacy non-negative integer `uncertain: number`)
+  if (
+    typeof r.count === 'number'
+    && Number.isFinite(r.count)
+    && r.count >= 0
+    && Object.keys(r).length === 2
+    && (
+      (Array.isArray(r.uncertain) && r.uncertain.every((x) => typeof x === 'number' && Number.isFinite(x)))
+      || (typeof r.uncertain === 'number' && Number.isInteger(r.uncertain) && r.uncertain >= 0)
+    )
+  ) {
+    const uncertainCount = Array.isArray(r.uncertain) ? r.uncertain.length : r.uncertain;
+    const total = r.count + uncertainCount;
+    return {
+      signal: clampUnitSignal(total > 0 ? r.count / total : 1),
+      outcome: uncertainCount > 0 ? 'escalate' : 'act',
+      got: fallbackAction ?? String(r.count),
+    };
+  }
+
+  // 5. Legacy `defineExistence` boolean reading: `{ exists: boolean, answer: string | null, top: Array<...> }`
+  //    (canonical `defineExistence` logs `exists: YesNoReading`, which `collectLeafReadings` captures directly)
+  if (typeof r.exists === 'boolean' && (r.answer === null || typeof r.answer === 'string') && Array.isArray(r.top)) {
+    const first = r.top[0] && typeof r.top[0] === 'object' && !Array.isArray(r.top[0])
+      ? (r.top[0] as Record<string, unknown>)
+      : undefined;
+    const rawProb = typeof first?.probability === 'number' && Number.isFinite(first.probability)
+      ? first.probability
+      : (r.exists ? 1 : 0);
+    return {
+      signal: clampUnitSignal(rawProb),
+      outcome: 'act',
+      got: fallbackAction ?? (r.answer ?? (r.exists ? 'exists' : 'none')),
+    };
+  }
+
+  // 6. Canonical `defineStructureRecovery` readings:
+  //    - stitch: `{ joins: Record<number, number> }` (or legacy array)
+  //    - classify: `{ types: string[] }`
+  const keys = Object.keys(r);
+  if (keys.length === 1 && r.joins !== undefined && r.joins !== null) {
+    if (Array.isArray(r.joins)) {
+      return { signal: 1, outcome: 'act', got: fallbackAction ?? 'joins' };
+    }
+    if (typeof r.joins === 'object') {
+      const joinVals = Object.values(r.joins as Record<string, unknown>);
+      if (joinVals.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+        const nums = joinVals as number[];
+        const meanCert = nums.length > 0
+          ? nums.reduce((acc, p) => acc + Math.max(p, 1 - p), 0) / nums.length
+          : 1;
+        return { signal: clampUnitSignal(meanCert), outcome: 'act', got: fallbackAction ?? 'joins' };
+      }
+    }
+  }
+  if (keys.length === 1 && Array.isArray(r.types) && r.types.every((t) => typeof t === 'string')) {
+    return { signal: 1, outcome: 'act', got: fallbackAction ?? (r.types as string[]).join(',') };
+  }
+
+  // 7. Canonical `featurize` reading: `{ columns: Record<string, unknown> }`
+  if (
+    keys.length === 1
+    && r.columns !== null
+    && typeof r.columns === 'object'
+    && !Array.isArray(r.columns)
+  ) {
+    return { signal: 1, outcome: 'act', got: fallbackAction ?? 'columns' };
+  }
+
+  // 8. Canonical `defineExtractionVerifier` reading:
+  //    `{ escalate: boolean, fired: FieldCheck[], checks: FieldCheck[] }`
+  if (
+    typeof r.escalate === 'boolean'
+    && Array.isArray(r.fired)
+    && Array.isArray(r.checks)
+    && r.checks.every((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+      const c = item as Record<string, unknown>;
+      return typeof c.field === 'string' && typeof c.metric === 'string' && typeof c.p === 'number' && Number.isFinite(c.p);
+    })
+  ) {
+    const checks = r.checks as ReadonlyArray<{ readonly p: number }>;
+    const strongest = checks.length === 0 ? 0 : Math.max(...checks.map((c) => c.p));
+    return {
+      signal: clampUnitSignal(r.escalate ? strongest : 1 - strongest),
+      outcome: r.escalate ? 'escalate' : 'act',
+      got: fallbackAction ?? String(r.escalate),
+    };
+  }
+
+  // 9. Canonical `defineFunctionCaller` reading:
+  //    `{ fn: string, args: Record<string, unknown>, omitted: string[], confidence: number, weakest: string, outcome: Outcome }`
+  if (
+    typeof r.fn === 'string'
+    && r.args !== null
+    && typeof r.args === 'object'
+    && !Array.isArray(r.args)
+    && Array.isArray(r.omitted)
+    && typeof r.confidence === 'number'
+    && Number.isFinite(r.confidence)
+    && typeof r.weakest === 'string'
+    && isOutcome(r.outcome)
+  ) {
+    return {
+      signal: clampUnitSignal(r.confidence),
+      outcome: r.outcome,
+      got: fallbackAction ?? r.fn,
+    };
+  }
+
+  // 10. Canonical `defineDatePartsReader` reading:
+  //     `{ date: string | null, confidence: number | null, outcome: Outcome, note: string, today: string, parts: Record<string, ...> }`
+  if (
+    (r.date === null || typeof r.date === 'string')
+    && (r.confidence === null || (typeof r.confidence === 'number' && Number.isFinite(r.confidence)))
+    && isOutcome(r.outcome)
+    && typeof r.note === 'string'
+    && typeof r.today === 'string'
+    && r.parts !== null
+    && typeof r.parts === 'object'
+    && !Array.isArray(r.parts)
+  ) {
+    return {
+      signal: clampUnitSignal(r.confidence ?? 0),
+      outcome: r.outcome,
+      got: fallbackAction ?? (r.date ?? 'none'),
+    };
+  }
+
+  // 11. Canonical `definePolicyChecklist` reading:
+  //     `{ action: string, policy: string, hazards: Record<string, number>, severity: { score: number, confidence: number }, severityNormalized: number }`
+  if (
+    typeof r.action === 'string'
+    && typeof r.policy === 'string'
+    && r.hazards !== null
+    && typeof r.hazards === 'object'
+    && !Array.isArray(r.hazards)
+    && r.severity !== null
+    && typeof r.severity === 'object'
+    && !Array.isArray(r.severity)
+    && typeof r.severityNormalized === 'number'
+    && Number.isFinite(r.severityNormalized)
+  ) {
+    const sev = r.severity as Record<string, unknown>;
+    const hazardVals = Object.values(r.hazards as Record<string, unknown>);
+    if (
+      typeof sev.score === 'number'
+      && Number.isFinite(sev.score)
+      && typeof sev.confidence === 'number'
+      && Number.isFinite(sev.confidence)
+      && hazardVals.every((v) => typeof v === 'number' && Number.isFinite(v))
+    ) {
+      const nums = hazardVals as number[];
+      const strongest = nums.length > 0 ? Math.max(...nums) : 0;
+      const signal = r.action === 'pass' ? 1 - strongest : strongest;
+      return {
+        signal: clampUnitSignal(signal),
+        outcome: r.action === 'review' ? 'escalate' : 'act',
+        got: fallbackAction ?? r.action,
+      };
+    }
+  }
+
+  // 12. Canonical `defineRankRecheck` wide step reading: `{ gate: number, shortlist: Array<{ id: string, ... }> }`
+  if (
+    keys.length === 2
+    && typeof r.gate === 'number'
+    && Number.isFinite(r.gate)
+    && Array.isArray(r.shortlist)
+  ) {
+    const first = r.shortlist[0] && typeof r.shortlist[0] === 'object' && !Array.isArray(r.shortlist[0])
+      ? (r.shortlist[0] as Record<string, unknown>)
+      : undefined;
+    const topId = typeof first?.id === 'string' ? first.id : 'none';
+    return {
+      signal: clampUnitSignal(Math.max(r.gate, 1 - r.gate)),
+      outcome: 'act',
+      got: fallbackAction ?? topId,
+    };
+  }
+
+  return null;
+}
+
 function summarizeEntryReadings(
   raw: unknown,
   fallbackAction: string | undefined,
 ): { readonly signal: number; readonly outcome: Outcome; readonly got: string } | null {
   const leaves: AnyReading[] = [];
   collectLeafReadings(raw, leaves);
-  if (leaves.length === 0) return null;
+  if (leaves.length === 0) {
+    return summarizeStructuredReadings(raw, fallbackAction);
+  }
   // Use canonical `@goodvibes/judgment` `readingSignal` (never inverts `'no'` probability!)
   // and worst-case `outcome` across constituent readings.
   let signalSum = 0;

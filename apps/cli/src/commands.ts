@@ -17,6 +17,7 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
+import { isDisallowedSshDriverSetting } from './cli-daemon-bootstrap.ts';
 import {
   CliMultiHostController,
   formatCliHostList,
@@ -779,10 +780,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('drivers');
           return;
         }
-        const res = await ctx.client.call<{ drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
+        const res = await ctx.client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
         for (const d of res.drivers) {
           const authTag = d.authenticated ? ' [auth]' : '';
-          ctx.write(`  ${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName)}${authTag}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
+          ctx.write(`  ${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName ?? d.id)}${authTag}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
         }
       },
     }),
@@ -848,10 +849,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const q = filter.toLowerCase();
-        const res = await ctx.client.call<{ providers: Array<{ id: string; displayName: string; configured: boolean; defaultModels: readonly string[] }> }>('providers.list', {});
-        const matched = res.providers.filter((p) => !q || p.id.includes(q) || p.displayName.toLowerCase().includes(q));
+        const res = await ctx.client.call<{ providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; defaultModels?: readonly string[] }> }>('providers.list', {});
+        const matched = res.providers.filter((p) => {
+          const label = p.displayName ?? p.name ?? p.id;
+          return !q || p.id.toLowerCase().includes(q) || label.toLowerCase().includes(q);
+        });
         for (const p of matched.slice(0, 30)) {
-          ctx.write(`  [${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(p.displayName)} (${sanitizeDisplayText(p.defaultModels[0] ?? '')})\n`);
+          const label = p.displayName ?? p.name ?? p.id;
+          const firstModel = p.defaultModels?.[0] ?? '';
+          ctx.write(`  [${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label)} (${sanitizeDisplayText(firstModel)})\n`);
         }
         if (matched.length > 30) ctx.write(`  ...and ${matched.length - 30} more (use /providers <filter>)\n`);
       },
@@ -1314,8 +1320,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (args[0] === 'set' && args[1] && args[2] !== undefined) {
           let val: unknown = args.slice(2).join(' ');
           try { val = JSON.parse(String(val)); } catch { /* string */ }
-          if (ctx.sshActive && args[1] === 'drivers.default' && val !== 'native') {
-            ctx.write(`Refused setting "drivers.default" to "${sanitizeDisplayText(String(val))}" while --ssh is active: only "native" driver can execute tools over SSH.\n`);
+          if (ctx.sshActive && isDisallowedSshDriverSetting(args[1], val)) {
+            ctx.write(`Refused setting "${sanitizeDisplayText(args[1])}" while --ssh is active: only the "native" driver can execute tools over SSH.\n`);
             return;
           }
           if (ctx.sshActive && (args[1].toLowerCase() === 'modules.enabled' || args[1].toLowerCase().startsWith('modules.'))) {
@@ -1735,13 +1741,19 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (lower === 'github-copilot') {
-          const flow = await ctx.client.call<{ flowId?: string; userCode?: string; verificationUri?: string; expiresInSec?: number }>('auth.subscription.start', { provider: 'github-copilot' });
+          const flow = await ctx.client.call<{ flowId?: string; userCode?: string; verificationUri?: string; expiresInSec?: number }>('auth.subscription.start', {
+            provider: 'github-copilot',
+            ...(ctx.sshActive ? { remote: true } : {}),
+          });
           const flowSuffix = flow.flowId ? ` (flow ${sanitizeDisplayText(flow.flowId)})` : '';
           ctx.write(`Open ${sanitizeDisplayText(flow.verificationUri ?? '')} and enter code: ${sanitizeDisplayText(flow.userCode ?? '')} (expires in ${flow.expiresInSec ?? 900}s)${flowSuffix}\n`);
           return;
         }
         if (lower === 'openai-codex' || lower === 'codex' || lower === 'chatgpt') {
-          const flow = await ctx.client.call<{ authorizationUrl?: string; flowId: string }>('auth.subscription.start', { provider: 'openai-codex' });
+          const flow = await ctx.client.call<{ authorizationUrl?: string; flowId: string }>('auth.subscription.start', {
+            provider: 'openai-codex',
+            ...(ctx.sshActive ? { remote: true } : {}),
+          });
           ctx.write(`Open ${sanitizeDisplayText(flow.authorizationUrl ?? '')} to sign in to OpenAI ChatGPT / Codex subscription (flow ${sanitizeDisplayText(flow.flowId)}).\n`);
           return;
         }
@@ -1791,7 +1803,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['check', 'status'] : []),
       async run(_args, ctx) {
         const st = ctx.client.getState();
-        ctx.write(`GoodVibes v4 (4.0.0-alpha.1) · Daemon: ${st.connection} · Update via \`git pull && ./scripts/install-from-checkout.sh\`.\n`);
+        ctx.write(`GoodVibes v4 (4.0.0) · Daemon: ${st.connection} · Update via \`git pull && ./scripts/install-from-checkout.sh\`.\n`);
       },
     }),
     defineCommand({

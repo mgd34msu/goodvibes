@@ -457,11 +457,13 @@ describe('WebUI surface safety invariants across ChatView, PlacesView, PhoneNode
     expect(guardIdx).toBeGreaterThan(-1);
     expect(slashIdx).toBeGreaterThan(guardIdx);
 
-    // LOW-8: InspectorPanels guards github.pr.list / checks / create with prevCwdRef and generation refs
+    // InspectorPanels guards github.pr.list / checks / create with synchronous activeCwdRef and separate generation refs
     expect(inspectorSrc).toContain('ghPrReqGenRef');
+    expect(inspectorSrc).toContain('createPrGenRef');
     expect(inspectorSrc).toContain('ghChecksReqGenRef');
-    expect(inspectorSrc).toContain('prevCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen');
-    expect(inspectorSrc).toContain('prevCwdRef.current !== reqCwd || ghChecksReqGenRef.current !== reqChecksGen');
+    expect(inspectorSrc).toContain('activeCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen');
+    expect(inspectorSrc).toContain('activeCwdRef.current !== reqCwd || createPrGenRef.current !== reqCreateGen');
+    expect(inspectorSrc).toContain('activeCwdRef.current !== reqCwd || ghChecksReqGenRef.current !== reqChecksGen');
 
     // LOW-9: LibraryView invalidates in-flight templates.render on closeRenderModal
     expect(librarySrc).toContain('renderModalGenRef');

@@ -1337,13 +1337,16 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
 
     const closedSess = daemon.engine.createSession({ projectId: proj.id, title: 'Closed Channel Target' });
     daemon.sink.commit([{ event: { type: 'session.updated', session: { ...closedSess, status: 'closed' } }, sessionId: closedSess.id }]);
-    expect((await rpc(daemon.url, daemon.token, 'channels.receiveInbound', {
+    const closedInbound = await rpc(daemon.url, daemon.token, 'channels.receiveInbound', {
       channelId: chId,
       sender: 'guest',
       content: 'hello closed session',
       sessionId: closedSess.id,
-    })).ok).toBe(true);
+    });
+    expect(closedInbound.ok).toBe(false);
+    expect(closedInbound.message).toMatch(/unknown or closed sessionId/i);
     expect(daemon.sink.listMessages(closedSess.id).length).toBe(0);
+    expect(daemon.sink.listExposures().filter((e) => e.sessionId === closedSess.id).length).toBe(0);
 
     // D4-29: Same-millisecond burst of quarantined inbound messages produces distinct UUID quarantine IDs (never Date.now collisions)
     const chVaultSecret = 'ch_quarantine_secret_value_88123';

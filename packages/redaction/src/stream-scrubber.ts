@@ -238,6 +238,9 @@ const ACTIVE_URL_PASSWORD_RE =
 const ACTIVE_URL_SINGLE_USERINFO_RE =
   /\b(?:https?|wss?|ftp|sftp|imap|imaps|smtp|smtps|postgres|postgresql|mysql|redis|rediss|mongodb(?:\+srv)?|amqps?|socks5h?|ldaps?|ssh|nats):\/\/([^:@/\s?#\\]+@?)$/i;
 
+const COMPLETE_URL_SINGLE_USERINFO_RE =
+  /\b(?:https?|wss?|ftp|sftp|imap|imaps|smtp|smtps|postgres|postgresql|mysql|redis|rediss|mongodb(?:\+srv)?|amqps?|socks5h?|ldaps?|ssh|nats):\/\/([^:@/\s?#\\]{8,})@(?=[^@\s/?#\\])/i;
+
 const ACTIVE_OVERFLOW_JWT_RE =
   /(?<![A-Za-z0-9])(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?|eyJ[A-Za-z0-9_-]{64,}(?:\.(?:e(?:y(?:J[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?)?)?)?)?)$/;
 
@@ -706,10 +709,24 @@ export class StreamingSecretScrubber {
       const patternHoldStart = this.computePatternHoldStart(scanPending, scanLookbehind);
       let strippedHoldStart = Math.min(exactHoldStart, patternHoldStart);
 
-      // Never slice strictly inside a complete exact secret match
+      // Never slice strictly inside a complete exact secret match or right after `@` of a
+      // single-token URL userinfo (`scheme://<token>@` before the positive-lookahead host char).
       let adjusted = true;
       while (adjusted && strippedHoldStart > 0) {
         adjusted = false;
+        const cutPrefix = scanLookbehind + scanPending.slice(0, strippedHoldStart);
+        const urlSingleCut = ACTIVE_URL_SINGLE_USERINFO_RE.exec(cutPrefix);
+        if (urlSingleCut && urlSingleCut[1] && urlSingleCut[1].endsWith('@')) {
+          const valStartInCtx = cutPrefix.length - urlSingleCut[1].length;
+          const holdCtxIdx = valStartInCtx - urlSingleCut.index > LOOKBEHIND_CHARS - 16
+            ? urlSingleCut.index
+            : valStartInCtx;
+          const targetHold = holdCtxIdx > scanLookbehind.length ? holdCtxIdx - scanLookbehind.length : 0;
+          if (targetHold < strippedHoldStart) {
+            strippedHoldStart = targetHold;
+            adjusted = true;
+          }
+        }
         for (const m of exactMatches) {
           if (m.start < strippedHoldStart && strippedHoldStart < m.end) {
             strippedHoldStart = m.start;
@@ -794,16 +811,12 @@ export class StreamingSecretScrubber {
     return bIdx === b.length;
   }
 
-  private setLookbehind(text: string): void {
-    const visible = text.includes('\x1b') ? stripAnsiSequences(text) : text;
-    this.lookbehind = visible.length > LOOKBEHIND_CHARS ? visible.slice(-LOOKBEHIND_CHARS) : visible;
-  }
-
-  private appendLookbehind(emitted: string): void {
-    if (emitted.length === 0) return;
-    // Bound lookbehind strictly by visible (ANSI-stripped) characters so repeated ANSI
-    // escape sequences can never evict preceding credential prefixes from lookbehind.
-    const visible = emitted.includes('\x1b') ? stripAnsiSequences(emitted) : emitted;
+  private appendLookbehind(rawOrMarker: string): void {
+    if (rawOrMarker.length === 0) return;
+    // Bound lookbehind strictly by visible (ANSI-stripped) unredacted characters so repeated ANSI
+    // escape sequences or short exact-secret redactions overlapping keywords/schemes/headers
+    // (`"pass"`, `"http"`, `"Bear"`, `"Auth"`, `"Cook"`) can never blind cross-chunk patterns.
+    const visible = rawOrMarker.includes('\x1b') ? stripAnsiSequences(rawOrMarker) : rawOrMarker;
     if (visible.length === 0) return;
     if (visible.length >= LOOKBEHIND_CHARS) {
       this.lookbehind = visible.slice(-LOOKBEHIND_CHARS);
@@ -818,7 +831,7 @@ export class StreamingSecretScrubber {
     if (this.lookbehind.length === 0) {
       const redacted = redactLocalText(chunk, secrets);
       if (redacted !== chunk) this.redactedAny = true;
-      this.appendLookbehind(redacted);
+      this.appendLookbehind(chunk);
       return redacted;
     }
     let effectiveChunk = chunk;
@@ -826,44 +839,55 @@ export class StreamingSecretScrubber {
       effectiveChunk = effectiveChunk.replace(LEADING_TELEGRAM_SECRET_RE, ':[REDACTED_TELEGRAM_TOKEN]');
       this.redactedAny = true;
     }
+    const redactedLookbehind = redactLocalText(this.lookbehind, secrets);
+    // If `lookbehind` alone triggers redaction (e.g. an exact secret overlapping a keyword),
+    // avoid letting that lookbehind redaction strip benign ANSI escapes from an otherwise clean `effectiveChunk`.
+    if (
+      effectiveChunk.includes('\x1b')
+      && !this.lookbehind.includes('\x1b')
+      && redactedLookbehind !== this.lookbehind
+    ) {
+      const strippedChunk = stripAnsiSequences(effectiveChunk);
+      const redactedStrippedCombined = redactLocalText(this.lookbehind + strippedChunk, secrets);
+      if (redactedStrippedCombined === redactedLookbehind + strippedChunk) {
+        let emitted = redactPayloadBearingAnsiEscapes(effectiveChunk, (payload) => redactLocalText(payload, secrets));
+        if (secrets.some((s) => s.length >= 4 && s.includes('\x1b'))) {
+          emitted = redactLocalText(emitted, secrets);
+        }
+        if (emitted !== chunk) this.redactedAny = true;
+        this.appendLookbehind(effectiveChunk);
+        return emitted;
+      }
+    }
     const combined = this.lookbehind + effectiveChunk;
     const redactedCombined = redactLocalText(combined, secrets);
     let emitted: string;
-    if (redactedCombined.startsWith(this.lookbehind)) {
-      emitted = redactedCombined.slice(this.lookbehind.length);
+    if (redactedCombined.startsWith(redactedLookbehind)) {
+      emitted = redactedCombined.slice(redactedLookbehind.length);
       if (emitted !== chunk) this.redactedAny = true;
-      this.appendLookbehind(emitted);
-    } else {
-      const redactedLookbehind = redactLocalText(this.lookbehind, secrets);
-      if (redactedCombined.startsWith(redactedLookbehind)) {
-        emitted = redactedCombined.slice(redactedLookbehind.length);
-        if (emitted !== chunk) this.redactedAny = true;
-        this.appendLookbehind(emitted);
-      } else if (this.lookbehind.includes('\x1b')) {
-        // When ANSI sequences were stripped from `combined` due to a secret match, align against
-        // the ANSI-stripped lookbehind so previously-emitted colored prefixes are never duplicated.
-        const strippedLookbehind = stripAnsiSequences(this.lookbehind);
-        const redactedStrippedLookbehind = redactLocalText(strippedLookbehind, secrets);
-        if (redactedCombined.startsWith(strippedLookbehind)) {
-          emitted = redactedCombined.slice(strippedLookbehind.length);
-        } else if (redactedCombined.startsWith(redactedStrippedLookbehind)) {
-          emitted = redactedCombined.slice(redactedStrippedLookbehind.length);
-        } else {
-          const lcp = commonPrefixLength(redactedStrippedLookbehind, redactedCombined);
-          emitted = redactedCombined.slice(lcp);
-        }
-        this.redactedAny = true;
-        this.setLookbehind(redactedCombined);
+    } else if (this.lookbehind.includes('\x1b')) {
+      // When ANSI sequences were stripped from `combined` due to a secret match, align against
+      // the ANSI-stripped lookbehind so previously-emitted colored prefixes are never duplicated.
+      const strippedLookbehind = stripAnsiSequences(this.lookbehind);
+      const redactedStrippedLookbehind = redactLocalText(strippedLookbehind, secrets);
+      if (redactedCombined.startsWith(strippedLookbehind)) {
+        emitted = redactedCombined.slice(strippedLookbehind.length);
+      } else if (redactedCombined.startsWith(redactedStrippedLookbehind)) {
+        emitted = redactedCombined.slice(redactedStrippedLookbehind.length);
       } else {
-        // A redaction overlapped the `lookbehind | effectiveChunk` boundary.
-        // Emit from the divergence point in `redactedCombined` so the redacted suffix
-        // in `effectiveChunk` is NEVER emitted in plaintext.
-        const lcp = commonPrefixLength(redactedLookbehind, redactedCombined);
+        const lcp = commonPrefixLength(redactedStrippedLookbehind, redactedCombined);
         emitted = redactedCombined.slice(lcp);
-        this.redactedAny = true;
-        this.setLookbehind(redactedCombined);
       }
+      this.redactedAny = true;
+    } else {
+      // A redaction overlapped the `lookbehind | effectiveChunk` boundary.
+      // Emit from the divergence point in `redactedCombined` so the redacted suffix
+      // in `effectiveChunk` is NEVER emitted in plaintext.
+      const lcp = commonPrefixLength(redactedLookbehind, redactedCombined);
+      emitted = redactedCombined.slice(lcp);
+      this.redactedAny = true;
     }
+    this.appendLookbehind(effectiveChunk);
     return emitted;
   }
 
@@ -980,7 +1004,10 @@ export class StreamingSecretScrubber {
     if (mode.kind === 'await_ws_value') {
       const scrubEmittedWs = (rawWs: string): string => {
         if (!rawWs.includes('\x1b')) return rawWs;
-        const scrubbed = redactPayloadBearingAnsiEscapes(rawWs, (payload) => redactLocalText(payload, secrets));
+        let scrubbed = redactPayloadBearingAnsiEscapes(rawWs, (payload) => redactLocalText(payload, secrets));
+        if (secrets.some((s) => s.length >= 4 && s.includes('\x1b'))) {
+          scrubbed = redactLocalText(scrubbed, secrets);
+        }
         if (scrubbed !== rawWs) this.redactedAny = true;
         return scrubbed;
       };
@@ -1341,6 +1368,10 @@ export class StreamingSecretScrubber {
       return '';
     };
 
+    const trailingIncompleteAnsi = pendingAnsi && pendingAnsi.trailingIncompleteAnsiStart < this.pending.length
+      ? this.pending.slice(pendingAnsi.trailingIncompleteAnsiStart)
+      : '';
+
     const enterWhitespaceWait = (
       wsStartInCtx: number,
       syntheticPrefix: string,
@@ -1351,11 +1382,25 @@ export class StreamingSecretScrubber {
       const pre = rawIdx > 0 && rawIdx <= this.pending.length
         ? this.redactAndAdvanceLookbehind(this.pending.slice(0, rawIdx), secrets)
         : '';
-      const wsRaw = rawIdx < this.pending.length ? this.pending.slice(rawIdx) : '';
+      const incompleteStart = pendingAnsi
+        ? Math.max(rawIdx, pendingAnsi.trailingIncompleteAnsiStart)
+        : this.pending.length;
+      let wsEmit = rawIdx < incompleteStart ? this.pending.slice(rawIdx, incompleteStart) : '';
+      const trailingAnsi = incompleteStart < this.pending.length ? this.pending.slice(incompleteStart) : '';
+      if (wsEmit.includes('\x1b')) {
+        let scrubbed = redactPayloadBearingAnsiEscapes(wsEmit, (payload) => redactLocalText(payload, secrets));
+        if (secrets.some((s) => s.length >= 4 && s.includes('\x1b'))) {
+          scrubbed = redactLocalText(scrubbed, secrets);
+        }
+        if (scrubbed !== wsEmit) {
+          this.redactedAny = true;
+          wsEmit = scrubbed;
+        }
+      }
       this.pending = '';
       this.swallowMode = { kind: 'await_ws_value', syntheticPrefix, horizontalOnly };
-      this.swallowAnsiCarry = '';
-      return pre + wsRaw;
+      this.swallowAnsiCarry = trailingAnsi;
+      return pre + wsEmit;
     };
 
     // 0. Oversized whitespace gap after Auth/Cookie header, Bearer/Basic, inline assignment, or CVV
@@ -1414,6 +1459,7 @@ export class StreamingSecretScrubber {
       this.appendLookbehind(replacement);
       this.pending = '';
       this.swallowMode = { kind: 'escaped_quoted', quote: escQ.quote, backslashes: escQ.trailingBackslashes };
+      this.swallowAnsiCarry = trailingIncompleteAnsi;
       return pre + replacement;
     }
     const dq = ACTIVE_ASSIGN_DQUOTE_RE.exec(context);
@@ -1424,6 +1470,7 @@ export class StreamingSecretScrubber {
       this.appendLookbehind(replacement);
       this.pending = '';
       this.swallowMode = { kind: 'quoted', quote: '"', escaped: hasOddTrailingBackslashes(dq[1]) };
+      this.swallowAnsiCarry = trailingIncompleteAnsi;
       return pre + replacement;
     }
     const sq = ACTIVE_ASSIGN_SQUOTE_RE.exec(context);
@@ -1434,6 +1481,7 @@ export class StreamingSecretScrubber {
       this.appendLookbehind(replacement);
       this.pending = '';
       this.swallowMode = { kind: 'quoted', quote: "'", escaped: hasOddTrailingBackslashes(sq[1]) };
+      this.swallowAnsiCarry = trailingIncompleteAnsi;
       return pre + replacement;
     }
     const uq = ACTIVE_ASSIGN_UNQUOTED_RE.exec(context);
@@ -1444,6 +1492,7 @@ export class StreamingSecretScrubber {
       this.appendLookbehind(replacement);
       this.pending = '';
       this.swallowMode = { kind: 'unquoted_assign' };
+      this.swallowAnsiCarry = trailingIncompleteAnsi;
       return pre + replacement;
     }
 
@@ -1456,6 +1505,7 @@ export class StreamingSecretScrubber {
       this.appendLookbehind(replacement);
       this.pending = '';
       this.swallowMode = { kind: 'char_class', test: (ch) => /[A-Za-z0-9._~+/:=-]/.test(ch) };
+      this.swallowAnsiCarry = trailingIncompleteAnsi;
       return pre + replacement;
     }
     const basic = ACTIVE_BASIC_VALUE_RE.exec(context);
@@ -1466,6 +1516,7 @@ export class StreamingSecretScrubber {
       this.appendLookbehind(replacement);
       this.pending = '';
       this.swallowMode = { kind: 'char_class', test: (ch) => /[A-Za-z0-9+/=]/.test(ch) };
+      this.swallowAnsiCarry = trailingIncompleteAnsi;
       return pre + replacement;
     }
 
@@ -1478,6 +1529,7 @@ export class StreamingSecretScrubber {
       this.appendLookbehind(replacement);
       this.pending = '';
       this.swallowMode = { kind: 'char_class', test: (ch) => !/[@/\s\x07\x1b]/.test(ch) };
+      this.swallowAnsiCarry = trailingIncompleteAnsi;
       return pre + replacement;
     }
     const urlSingle = ACTIVE_URL_SINGLE_USERINFO_RE.exec(context);
@@ -1487,11 +1539,42 @@ export class StreamingSecretScrubber {
       const replacement = hasTrailingAt ? '[REDACTED]@' : '[REDACTED]';
       this.redactedAny = true;
       this.appendLookbehind(replacement);
-      this.pending = '';
-      if (!hasTrailingAt) {
+      if (hasTrailingAt) {
+        this.pending = trailingIncompleteAnsi;
+        this.swallowAnsiCarry = '';
+      } else {
+        this.pending = '';
         this.swallowMode = { kind: 'char_class', test: (ch) => !/[:@/\s?#\\\x07\x1b]/.test(ch) };
+        this.swallowAnsiCarry = trailingIncompleteAnsi;
       }
       return pre + replacement;
+    }
+    const completeUrlSingle = COMPLETE_URL_SINGLE_USERINFO_RE.exec(context);
+    if (completeUrlSingle && completeUrlSingle[1]) {
+      const atEndInCtx = completeUrlSingle.index + completeUrlSingle[0].length;
+      const atEndInScanPending = atEndInCtx - lbLen;
+      if (atEndInScanPending > 0 && atEndInScanPending <= scanPending.length) {
+        const userStartInCtx = atEndInCtx - 1 - completeUrlSingle[1].length;
+        const pre = flushPrefixBefore(userStartInCtx);
+        const probeWithHostChar = context.slice(completeUrlSingle.index, Math.min(context.length, atEndInCtx + 1));
+        const rawAfterAt = pendingAnsi
+          ? (pendingAnsi.strippedToRaw[atEndInScanPending] ?? this.pending.length)
+          : atEndInScanPending;
+        if (redactLocalText(probeWithHostChar, secrets) !== probeWithHostChar) {
+          this.redactedAny = true;
+          this.appendLookbehind('[REDACTED]@');
+          this.pending = this.pending.slice(rawAfterAt);
+          return pre + '[REDACTED]@';
+        }
+        const userStartInScanPending = Math.max(0, userStartInCtx - lbLen);
+        const rawUserStart = pendingAnsi
+          ? (pendingAnsi.strippedToRaw[userStartInScanPending] ?? 0)
+          : userStartInScanPending;
+        const rawSlice = this.pending.slice(rawUserStart, rawAfterAt);
+        const emitted = this.redactAndAdvanceLookbehind(rawSlice, secrets);
+        this.pending = this.pending.slice(rawAfterAt);
+        return pre + emitted;
+      }
     }
 
     // 2c. Oversized multi-segment JWT (`eyJ<hdr>.eyJ<payload...>`) or SendGrid key (`SG.<part1...>`)
@@ -1504,6 +1587,7 @@ export class StreamingSecretScrubber {
       this.appendLookbehind(replacement);
       this.pending = '';
       this.swallowMode = { kind: 'char_class', test: (ch) => /[A-Za-z0-9_.-]/.test(ch) };
+      this.swallowAnsiCarry = trailingIncompleteAnsi;
       return pre + replacement;
     }
     const overflowSg = ACTIVE_OVERFLOW_SENDGRID_RE.exec(context);
@@ -1514,16 +1598,19 @@ export class StreamingSecretScrubber {
       this.appendLookbehind(replacement);
       this.pending = '';
       this.swallowMode = { kind: 'char_class', test: (ch) => /[A-Za-z0-9_.-]/.test(ch) };
+      this.swallowAnsiCarry = trailingIncompleteAnsi;
       return pre + replacement;
     }
 
     // 3. Oversized issuer token / Slack webhook already matching `redactLocalText`
-    const redactedPending = redactLocalText(this.pending, secrets);
-    if (redactedPending !== this.pending && /^\[REDACTED(?:_[A-Z]+)*\]$/.test(redactedPending)) {
+    // Evaluate on ANSI-stripped `scanPending` so a split trailing ANSI escape (e.g. `\x1b[31`)
+    // cannot defeat the full-placeholder check and leak 4,096+ trailing plaintext bytes.
+    const redactedScanPending = redactLocalText(scanPending, secrets);
+    if (redactedScanPending !== scanPending && /^\[REDACTED(?:_[A-Z]+)*\]$/.test(redactedScanPending)) {
       const isSlack = ACTIVE_SLACK_WEBHOOK_RE.test(context);
       const isJwtOrSg = /^(?:eyJ|SG\.)/.test(scanPending);
       this.redactedAny = true;
-      this.appendLookbehind(redactedPending);
+      this.appendLookbehind(redactedScanPending);
       this.pending = '';
       this.swallowMode = {
         kind: 'char_class',
@@ -1533,7 +1620,8 @@ export class StreamingSecretScrubber {
             ? (ch) => /[A-Za-z0-9_.-]/.test(ch)
             : (ch) => /[A-Za-z0-9_-]/.test(ch),
       };
-      return redactedPending;
+      this.swallowAnsiCarry = trailingIncompleteAnsi;
+      return redactedScanPending;
     }
 
     // 3b. If holdback overflowed solely due to ANSI escape padding inside an active secret candidate,

@@ -614,6 +614,78 @@ describe('150ms deterministic resume replacement racing', () => {
     expect(result.connection).toBe('relay-fast-win');
     expect(timer.scheduled[0]?.cancelled).toBe(true);
   });
+
+  test('does not abort a healthy 250ms existing probe when backup replacement routes fail in 5ms, while still timing out hanging probes at existingProbeTimeoutMs', async () => {
+    // (b) Healthy 250ms probe wins after backup replacements reject immediately at 150ms
+    const timerHealthy = new FakeResumeTimer();
+    const existingHealthy = createDeferred<{ readonly ok: boolean; readonly connection?: string }>();
+    let healthyAborted = false;
+
+    const healthyRaceP = raceResumeConnection<string>(
+      (signal) => {
+        signal.addEventListener('abort', () => { healthyAborted = true; });
+        return existingHealthy.promise;
+      },
+      [
+        {
+          route: { id: 'lan-down', kind: 'lan', url: 'ws://192.168.1.9:3210/ws' },
+          dial: async () => { throw new Error('ECONNREFUSED'); },
+        },
+        {
+          route: { id: 'relay-down', kind: 'relay', url: 'wss://relay.example/ws' },
+          dial: async () => { throw new Error('503 Service Unavailable'); },
+        },
+      ],
+      { resumeReplacementAfterMs: 150, existingProbeTimeoutMs: 5000, timer: timerHealthy },
+    );
+
+    // Fire 150ms replacement timer -> both backup routes reject fast, remaining 4850ms probe deadline armed
+    expect(timerHealthy.fireAll()).toBe(1);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(healthyAborted).toBe(false);
+    expect(timerHealthy.scheduled).toHaveLength(2);
+    expect(timerHealthy.scheduled[1]?.delayMs).toBe(4850);
+    expect(timerHealthy.scheduled[1]?.cancelled).toBe(false);
+
+    // Existing probe answers at 250ms -> wins and cancels the 4850ms timeout!
+    existingHealthy.resolve({ ok: true, connection: 'healthy-250ms-conn' });
+    const healthyResult = await healthyRaceP;
+    expect(healthyResult).toEqual({
+      source: 'existing',
+      connection: 'healthy-250ms-conn',
+      replacementRaceStarted: true,
+      cancelledCount: 0,
+    });
+    expect(healthyAborted).toBe(false);
+    expect(timerHealthy.scheduled[1]?.cancelled).toBe(true);
+
+    // (a) Hanging half-open probe still terminates cleanly when existingProbeTimeoutMs elapses
+    const timerHanging = new FakeResumeTimer();
+    let hangingAborted = false;
+    const hangingRaceP = raceResumeConnection<string>(
+      (signal) => new Promise(() => {
+        signal.addEventListener('abort', () => { hangingAborted = true; });
+      }),
+      [
+        {
+          route: { id: 'lan-down', kind: 'lan', url: 'ws://192.168.1.9:3210/ws' },
+          dial: async () => { throw new Error('ECONNREFUSED'); },
+        },
+      ],
+      { resumeReplacementAfterMs: 150, existingProbeTimeoutMs: 5000, timer: timerHanging },
+    );
+
+    expect(timerHanging.fireAll()).toBe(1);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(hangingAborted).toBe(false);
+
+    // Fire remaining 4850ms probe timeout -> aborts hanging probe and rejects cleanly
+    expect(timerHanging.fireAll()).toBe(1);
+    await expect(hangingRaceP).rejects.toThrow(/timed out after 5000ms/i);
+    expect(hangingAborted).toBe(true);
+  });
 });
 
 describe('ClientRelayTunnel E2EE Noise-NK handshake, pairing codec, and GoodVibesClient multi-route relay failover', () => {

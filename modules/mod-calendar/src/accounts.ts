@@ -188,6 +188,7 @@ export class CalendarAccountRegistry {
     private readonly dnsLookupFn?: DnsLookupFn,
     private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
     private readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined,
+    private readonly disposeSignal?: AbortSignal | undefined,
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_calendar_accounts (
@@ -560,11 +561,23 @@ export class CalendarAccountRegistry {
     return trimmed;
   }
 
+  private assertNotDisposed(): void {
+    if (this.disposeSignal?.aborted) {
+      throw new Error('Calendar account registry has been disposed');
+    }
+  }
+
+  private combineSignal(timeoutMs: number): AbortSignal {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    return this.disposeSignal ? AbortSignal.any([timeout, this.disposeSignal]) : timeout;
+  }
+
   async resolveFreshAccessToken(
     accountId: string,
     nowMs = Date.now(),
     expectedProvider?: 'google-oauth' | 'msgraph-oauth',
   ): Promise<string> {
+    this.assertNotDisposed();
     if (expectedProvider) {
       this.assertAccountProvider(accountId, expectedProvider);
     }
@@ -589,11 +602,13 @@ export class CalendarAccountRegistry {
       readonly requireHttps?: boolean | undefined;
     },
   ): Promise<Response> {
+    this.assertNotDisposed();
     const parsed = init.requireHttps ? assertSafePublicHttpsUrl(rawUrl) : assertSafePublicHttpUrl(rawUrl);
     const shouldResolve = this.fetchImpl === fetch || this.dnsLookupFn !== undefined;
     const dest = shouldResolve
       ? await resolveSafePublicDestination(parsed.toString(), this.dnsLookupFn, { requireHttps: init.requireHttps })
       : { url: parsed, addresses: [] as readonly string[] };
+    this.assertNotDisposed();
     if (this.fetchImpl === fetch && dest.addresses.length > 0) {
       const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
         ...(init.method ? { method: init.method } : {}),
@@ -624,6 +639,7 @@ export class CalendarAccountRegistry {
       throw new Error(`Calendar account "${accountId}" is not an OAuth account (provider="${acc.provider}")`);
     }
     const { credentials: creds, unresolvedFields } = await this.readCredentialsStrictAsync(accountId);
+    this.assertNotDisposed();
     if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
       throw new Error(`Account "${accountId}" was removed or rotated while reading OAuth credentials`);
     }
@@ -672,13 +688,15 @@ export class CalendarAccountRegistry {
       requireHttps: true,
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: form.toString(),
-      signal: AbortSignal.timeout(15_000),
+      signal: this.combineSignal(15_000),
     });
+    this.assertNotDisposed();
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`Calendar OAuth refresh failed: HTTP ${resp.status}`);
     }
     const rawPayload: unknown = await readBoundedJsonStrict(resp, 64 * 1024, 'calendar OAuth refresh');
+    this.assertNotDisposed();
     if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
       throw new Error(`Calendar OAuth refresh returned invalid payload for account "${accountId}"`);
     }
@@ -722,7 +740,9 @@ export class CalendarAccountRegistry {
     if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
       throw new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`);
     }
+    this.assertNotDisposed();
     const rawCreds = await this.readRawCredentialsAsync(accountId);
+    this.assertNotDisposed();
     if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
       throw new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`);
     }
@@ -759,8 +779,10 @@ export class CalendarAccountRegistry {
     status: RsvpStatus,
     calendarId = 'primary',
   ): Promise<{ readonly ok: boolean }> {
+    this.assertNotDisposed();
     const safeEmail = assertSafeAttendeeEmail(attendeeEmail);
     const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'google-oauth');
+    this.assertNotDisposed();
     const mapStatus: Readonly<Record<RsvpStatus, string>> = {
       ACCEPTED: 'accepted',
       DECLINED: 'declined',
@@ -780,8 +802,9 @@ export class CalendarAccountRegistry {
     const getResp = await this.publicRequest(eventUrl, {
       requireHttps: true,
       headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
-      signal: AbortSignal.timeout(15_000),
+      signal: this.combineSignal(15_000),
     });
+    this.assertNotDisposed();
     if (!getResp.ok) {
       await getResp.body?.cancel().catch(() => {});
       throw new Error(`Google Calendar pre-RSVP fetch failed (HTTP ${getResp.status}); refusing PATCH to avoid overwriting existing attendees`);
@@ -790,6 +813,7 @@ export class CalendarAccountRegistry {
       etag?: string;
       attendees?: Array<Record<string, unknown>>;
     };
+    this.assertNotDisposed();
     const rawEtag =
       (typeof existing.etag === 'string' ? existing.etag.trim() : '')
       || (getResp.headers.get('etag')?.trim() ?? '');
@@ -811,15 +835,18 @@ export class CalendarAccountRegistry {
         ...(safeEtag ? { 'If-Match': safeEtag } : {}),
       },
       body: JSON.stringify({ attendees: existingAttendees }),
-      signal: AbortSignal.timeout(15_000),
+      signal: this.combineSignal(15_000),
     });
     await resp.body?.cancel().catch(() => {});
+    this.assertNotDisposed();
     if (!resp.ok) throw new Error(`Google Calendar RSVP failed: HTTP ${resp.status}`);
     return { ok: true };
   }
 
   async deleteGoogleEvent(accountId: string, eventId: string, calendarId = 'primary'): Promise<{ readonly deleted: boolean }> {
+    this.assertNotDisposed();
     const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'google-oauth');
+    this.assertNotDisposed();
     const calRaw = calendarId.trim() || 'primary';
     const safeCal = assertSafeCalendarPathSegment(calRaw, 'Google Calendar calendarId');
     const safeEventId = assertSafeCalendarPathSegment(eventId, 'Google Calendar eventId');
@@ -834,9 +861,10 @@ export class CalendarAccountRegistry {
       method: 'DELETE',
       requireHttps: true,
       headers: { authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(15_000),
+      signal: this.combineSignal(15_000),
     });
     await resp.body?.cancel().catch(() => {});
+    this.assertNotDisposed();
     if (!resp.ok && resp.status !== 404) throw new Error(`Google Calendar delete failed: HTTP ${resp.status}`);
     return { deleted: resp.status !== 404 };
   }
@@ -854,7 +882,9 @@ export class CalendarAccountRegistry {
     readonly attendees?: ReadonlyArray<{ readonly email: string; readonly name?: string | undefined; readonly status: RsvpStatus }> | undefined;
     readonly etag?: string | undefined;
   }>> {
+    this.assertNotDisposed();
     const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth');
+    this.assertNotDisposed();
     const resp = await this.publicRequest(
       `https://graph.microsoft.com/v1.0/me/events?$top=${Math.min(100, Math.max(1, limit))}&$select=id,subject,start,end,location,bodyPreview,organizer,attendees`,
       {
@@ -864,9 +894,10 @@ export class CalendarAccountRegistry {
           accept: 'application/json',
           prefer: 'outlook.timezone="UTC"',
         },
-        signal: AbortSignal.timeout(15_000),
+        signal: this.combineSignal(15_000),
       },
     );
+    this.assertNotDisposed();
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`Microsoft Graph calendar sync failed: HTTP ${resp.status}`);
@@ -884,6 +915,7 @@ export class CalendarAccountRegistry {
         attendees?: Array<{ emailAddress?: { address?: string; name?: string }; status?: { response?: string } }>;
       }>;
     };
+    this.assertNotDisposed();
     const mapMsStatus = (s?: string): RsvpStatus => {
       const low = (s ?? '').toLowerCase();
       if (low === 'accepted' || low === 'organizer') return 'ACCEPTED';
@@ -969,12 +1001,14 @@ export class CalendarAccountRegistry {
 
   /** RSVP to a Microsoft Graph calendar event (`/accept`, `/decline`, `/tentativelyAccept`). */
   async rsvpMicrosoftGraphEvent(accountId: string, eventId: string, status: RsvpStatus): Promise<{ readonly ok: boolean }> {
+    this.assertNotDisposed();
     if (status === 'NEEDS-ACTION') {
       throw new Error('Microsoft Graph calendar RSVP does not support NEEDS-ACTION (use ACCEPTED, DECLINED, or TENTATIVE).');
     }
     const safeEventId = assertSafeCalendarPathSegment(eventId, 'Microsoft Graph eventId');
     const encEventId = encodeURIComponent(safeEventId);
     const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth');
+    this.assertNotDisposed();
     const action = status === 'ACCEPTED' ? 'accept' : status === 'DECLINED' ? 'decline' : 'tentativelyAccept';
     const rsvpUrl = assertExactPathname(
       `https://graph.microsoft.com/v1.0/me/events/${encEventId}/${action}`,
@@ -988,19 +1022,22 @@ export class CalendarAccountRegistry {
         requireHttps: true,
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify({ sendResponse: true }),
-        signal: AbortSignal.timeout(15_000),
+        signal: this.combineSignal(15_000),
       },
     );
     await resp.body?.cancel().catch(() => {});
+    this.assertNotDisposed();
     if (!resp.ok) throw new Error(`Microsoft Graph RSVP failed: HTTP ${resp.status}`);
     return { ok: true };
   }
 
   /** Delete a Microsoft Graph calendar event. */
   async deleteMicrosoftGraphEvent(accountId: string, eventId: string): Promise<{ readonly deleted: boolean }> {
+    this.assertNotDisposed();
     const safeEventId = assertSafeCalendarPathSegment(eventId, 'Microsoft Graph eventId');
     const encEventId = encodeURIComponent(safeEventId);
     const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth');
+    this.assertNotDisposed();
     const deleteUrl = assertExactPathname(
       `https://graph.microsoft.com/v1.0/me/events/${encEventId}`,
       `/v1.0/me/events/${encEventId}`,
@@ -1012,10 +1049,11 @@ export class CalendarAccountRegistry {
         method: 'DELETE',
         requireHttps: true,
         headers: { authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(15_000),
+        signal: this.combineSignal(15_000),
       },
     );
     await resp.body?.cancel().catch(() => {});
+    this.assertNotDisposed();
     if (!resp.ok && resp.status !== 404) throw new Error(`Microsoft Graph delete failed: HTTP ${resp.status}`);
     return { deleted: resp.status !== 404 };
   }
@@ -1089,6 +1127,7 @@ export class CalendarAccountRegistry {
     readonly etag?: string | undefined;
     readonly calendarId: string;
   }> {
+    this.assertNotDisposed();
     const sub = this.listSubscriptions().find((s) => s.id === subscriptionId);
     if (!sub) throw new Error(`Unknown calendar subscription: ${subscriptionId}`);
     const primaryKey = `calendar.subscription.${subscriptionId}`;
@@ -1110,20 +1149,23 @@ export class CalendarAccountRegistry {
     if (!rawUrl) {
       throw new Error(`Subscription URL for "${subscriptionId}" contains an unresolved secret reference`);
     }
+    this.assertNotDisposed();
     const cleanSubEtag = sub.etag?.replace(/[\r\n\0]+/g, '').trim() || undefined;
     let resp: Response;
     try {
       resp = await this.publicRequest(rawUrl, {
         requireHttps: true,
         headers: cleanSubEtag ? { 'if-none-match': cleanSubEtag } : {},
-        signal: AbortSignal.timeout(15_000),
+        signal: this.combineSignal(15_000),
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(scrubSubscriptionErrorMessage(msg, rawUrl, this.getExtraSecrets?.()));
     }
+    this.assertNotDisposed();
     if (resp.status === 304) {
       await resp.body?.cancel().catch(() => {});
+      this.assertNotDisposed();
       this.db.query('UPDATE mod_calendar_subscriptions SET last_synced_at = ? WHERE id = ?').run(Date.now(), subscriptionId);
       return { notModified: true, calendarId: sub.calendarId, ...(sub.etag ? { etag: sub.etag } : {}) };
     }
@@ -1138,6 +1180,7 @@ export class CalendarAccountRegistry {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(scrubSubscriptionErrorMessage(msg, rawUrl, this.getExtraSecrets?.()));
     }
+    this.assertNotDisposed();
     const etag = resp.headers.get('etag')?.replace(/[\r\n\0]+/g, '').trim() || undefined;
     if (!options?.deferCommit) {
       this.commitSubscriptionSync(subscriptionId, etag);
@@ -1147,6 +1190,7 @@ export class CalendarAccountRegistry {
 
   /** Persist a subscription's ETag and last-sync timestamp after import completes. */
   commitSubscriptionSync(subscriptionId: string, etag?: string): void {
+    this.assertNotDisposed();
     this.db.query('UPDATE mod_calendar_subscriptions SET etag = ?, last_synced_at = ? WHERE id = ?')
       .run(etag ?? null, Date.now(), subscriptionId);
   }

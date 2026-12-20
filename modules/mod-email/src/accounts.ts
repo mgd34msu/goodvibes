@@ -132,11 +132,16 @@ function decodeBase64UrlUtf8(raw: string): string {
   return Buffer.from(normalized, 'base64').toString('utf8');
 }
 
+const MAX_GMAIL_PART_DEPTH = 32;
+const MAX_GMAIL_PART_NODES = 2_000;
+
 export function extractGmailBody(payload?: GmailMessagePart, snippet?: string): string {
   let plain = '';
   let html = '';
-  const walk = (part?: GmailMessagePart): void => {
-    if (!part) return;
+  let visitedNodes = 0;
+  const walk = (part?: GmailMessagePart, depth = 0): void => {
+    if (!part || depth > MAX_GMAIL_PART_DEPTH || visitedNodes >= MAX_GMAIL_PART_NODES) return;
+    visitedNodes += 1;
     const mime = (part.mimeType ?? '').toLowerCase();
     if (part.body?.data && !part.filename) {
       if (mime === 'text/plain' && !plain) {
@@ -148,10 +153,10 @@ export function extractGmailBody(payload?: GmailMessagePart, snippet?: string): 
       }
     }
     if (Array.isArray(part.parts)) {
-      for (const child of part.parts) walk(child);
+      for (const child of part.parts) walk(child, depth + 1);
     }
   };
-  walk(payload);
+  walk(payload, 0);
   if (plain.trim()) return plain.trim();
   if (html.trim()) return stripHtmlToText(html);
   return snippet ?? '';
@@ -200,6 +205,10 @@ export function runSingleFlight<T>(
     return Promise.reject(reason instanceof Error ? reason : new Error('Operation aborted'));
   }
   let entry = map.get(key);
+  if (entry && entry.controller.signal.aborted) {
+    map.delete(key);
+    entry = undefined;
+  }
   if (!entry) {
     const controller = new AbortController();
     let resolvePromise!: (p: Promise<T>) => void;
@@ -244,6 +253,9 @@ export function runSingleFlight<T>(
       cleanup();
       target.activeCallers -= 1;
       if (target.activeCallers <= 0) {
+        if (map.get(key) === target) {
+          map.delete(key);
+        }
         try {
           target.controller.abort(callerSignal?.reason ?? new Error('All callers aborted'));
         } catch { /* ignore */ }
@@ -1166,9 +1178,18 @@ export class EmailAccountRegistry {
       const headers = msg.payload?.headers ?? [];
       const hdr = (name: string): string | undefined =>
         headers.find((h) => h.name?.toLowerCase() === name)?.value?.trim() || undefined;
-      const extractedBody = bodyTruncatedByFallback
-        ? (msg.snippet ? `${msg.snippet}\n\n[Truncated: full message exceeded 512 KiB sync limit]` : '[Truncated: full message exceeded 512 KiB sync limit]')
-        : extractGmailBody(msg.payload, msg.snippet);
+      let extractedBody: string;
+      if (bodyTruncatedByFallback) {
+        extractedBody = msg.snippet
+          ? `${msg.snippet}\n\n[Truncated: full message exceeded 512 KiB sync limit]`
+          : '[Truncated: full message exceeded 512 KiB sync limit]';
+      } else {
+        try {
+          extractedBody = extractGmailBody(msg.payload, msg.snippet);
+        } catch {
+          extractedBody = msg.snippet ?? '';
+        }
+      }
       out.push({
         externalId: `gmail:${accountId}:${id}`,
         ...(msg.threadId ? { threadId: msg.threadId } : {}),

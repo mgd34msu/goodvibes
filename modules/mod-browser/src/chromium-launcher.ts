@@ -1,4 +1,16 @@
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
 import { connect as netConnect, createServer as createNetServer, isIP, type Socket } from 'node:net';
 import { homedir } from 'node:os';
@@ -49,6 +61,129 @@ export interface ChromiumDiagnostic {
 }
 
 const SAFE_PROFILE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
+const CHROMIUM_VERSION_BANNER_RE = /^(?:Google\s+Chrome|Chromium|Ungoogled\s+Chromium|Brave\s+Browser|Microsoft\s+Edge)\b[^\n]*\b\d+\.\d+/i;
+const MAX_ACTIVE_PORT_FILE_BYTES = 4_096;
+const O_NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+const O_NONBLOCK_FLAG = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
+
+function isExistingRegularFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function assertNotSymlinkIfExists(targetPath: string, label: string): void {
+  try {
+    const st = lstatSync(targetPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refused managed Chromium launch: ${label} must not be a symlink.`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`Refused managed Chromium launch: ${label} is not a directory.`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw err;
+  }
+}
+
+function ensureSafeProfileDirectory(profilesRoot: string, profileName: string): string {
+  const resolvedRoot = resolve(profilesRoot);
+  assertNotSymlinkIfExists(resolvedRoot, 'profilesRoot');
+  mkdirSync(resolvedRoot, { recursive: true, mode: 0o700 });
+  const rootLstat = lstatSync(resolvedRoot);
+  if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+    throw new Error('Refused managed Chromium launch: profilesRoot must be a real non-symlink directory.');
+  }
+  const profileDir = resolve(resolvedRoot, profileName);
+  const relProfile = relative(resolvedRoot, profileDir);
+  if (
+    !relProfile
+    || relProfile === '..'
+    || relProfile.startsWith(`..${sep}`)
+    || relProfile.startsWith('../')
+    || relProfile.startsWith('..\\')
+    || isAbsolute(relProfile)
+  ) {
+    throw new Error(`Browser profile path escaped profiles root: "${profileName}"`);
+  }
+  assertNotSymlinkIfExists(profileDir, `profileDir "${profileName}"`);
+  mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  const profileLstat = lstatSync(profileDir);
+  if (profileLstat.isSymbolicLink() || !profileLstat.isDirectory()) {
+    throw new Error(`Refused managed Chromium launch: profileDir "${profileName}" must be a real non-symlink directory.`);
+  }
+  const realRoot = realpathSync(resolvedRoot);
+  const realProfile = realpathSync(profileDir);
+  const realRel = relative(realRoot, realProfile);
+  if (
+    !realRel
+    || realRel === '..'
+    || realRel.startsWith(`..${sep}`)
+    || realRel.startsWith('../')
+    || realRel.startsWith('..\\')
+    || isAbsolute(realRel)
+  ) {
+    throw new Error(`Refused managed Chromium launch: profileDir "${profileName}" escaped profilesRoot via symlink.`);
+  }
+  return realProfile;
+}
+
+function assertSafeActivePortFilePath(activePortFile: string, profileDir: string): void {
+  try {
+    const st = lstatSync(activePortFile);
+    if (st.isSymbolicLink()) {
+      throw new Error('Refused managed Chromium launch: DevToolsActivePort must not be a symlink.');
+    }
+    if (!st.isFile()) {
+      throw new Error('Refused managed Chromium launch: DevToolsActivePort must be a regular file.');
+    }
+    const realFile = realpathSync(activePortFile);
+    const rel = relative(profileDir, realFile);
+    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new Error('Refused managed Chromium launch: DevToolsActivePort escaped profileDir.');
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw err;
+  }
+}
+
+function readBoundedActivePortFile(activePortFile: string): string | null {
+  let fd: number | undefined;
+  try {
+    const lst = lstatSync(activePortFile);
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_ACTIVE_PORT_FILE_BYTES) {
+      return null;
+    }
+    fd = openSync(activePortFile, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
+    const fst = fstatSync(fd);
+    if (!fst.isFile() || fst.size > MAX_ACTIVE_PORT_FILE_BYTES) {
+      return null;
+    }
+    const buf = Buffer.allocUnsafe(MAX_ACTIVE_PORT_FILE_BYTES + 1);
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = readSync(fd, buf, offset, buf.length - offset, null);
+      if (n <= 0) break;
+      offset += n;
+    }
+    if (offset > MAX_ACTIVE_PORT_FILE_BYTES) {
+      return null;
+    }
+    return buf.subarray(0, offset).toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch { /* ignore */ }
+    }
+  }
+}
 
 const BROWSER_NON_SECRET_ENV_KEYS = [
   'DISPLAY',
@@ -102,19 +237,19 @@ const CANDIDATE_BINARIES: Readonly<Record<string, readonly string[]>> = {
 export function discoverChromiumBinary(overridePath?: string): string | null {
   if (overridePath?.trim()) {
     const p = resolve(overridePath.trim());
-    return existsSync(p) ? p : null;
+    return isExistingRegularFile(p) ? p : null;
   }
   const envBin = process.env['GOODVIBES_CHROMIUM_PATH'];
-  if (envBin?.trim() && existsSync(envBin.trim())) {
+  if (envBin?.trim() && isExistingRegularFile(envBin.trim())) {
     return envBin.trim();
   }
   const list = CANDIDATE_BINARIES[process.platform] ?? CANDIDATE_BINARIES['linux']!;
   for (const candidate of list) {
     if (candidate.startsWith('/')) {
-      if (existsSync(candidate)) return candidate;
+      if (isExistingRegularFile(candidate)) return candidate;
     } else {
       const found = Bun.which(candidate);
-      if (found && existsSync(found)) return found;
+      if (found && isExistingRegularFile(found)) return found;
     }
   }
   return null;
@@ -216,15 +351,16 @@ function parseBoundPortFromChildArtifacts(
     } catch { /* ignore malformed stderr line */ }
   }
   if (existsSync(activePortFile)) {
-    try {
-      const raw = readFileSync(activePortFile, 'utf8').trim();
+    const rawContent = readBoundedActivePortFile(activePortFile);
+    if (rawContent) {
+      const raw = rawContent.trim();
       const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
       const port = lines[0] ? Number.parseInt(lines[0], 10) : Number.NaN;
       const wsPath = lines[1];
       if (Number.isInteger(port) && port >= 1 && port <= 65535 && wsPath && wsPath.startsWith('/devtools/browser/')) {
         return { port, wsHint: `ws://127.0.0.1:${port}${wsPath}` };
       }
-    } catch { /* ignore incomplete file write */ }
+    }
   }
   return null;
 }
@@ -761,20 +897,26 @@ export class ManagedChromiumManager {
   private internalCdpBaseUrl: string | undefined = undefined;
   private internalWsEndpoint: string | undefined = undefined;
   private readonly defaultProfilesRoot: string;
+  private readonly defaultExecutablePath?: string | undefined;
   private readonly fetchImpl: typeof fetch;
   private readonly extraSecrets?: (() => readonly string[]) | undefined;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
+  private readonly isNeverRun?: ((command: string) => boolean) | undefined;
 
   constructor(options?: {
     readonly profilesRoot?: string | undefined;
+    readonly executablePath?: string | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly extraSecrets?: (() => readonly string[]) | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
+    readonly isNeverRun?: ((command: string) => boolean) | undefined;
   }) {
     this.defaultProfilesRoot = options?.profilesRoot ?? join(homedir(), '.goodvibes', 'v4', 'browser', 'profiles');
+    this.defaultExecutablePath = options?.executablePath;
     this.fetchImpl = options?.fetchImpl ?? fetch;
     this.extraSecrets = options?.extraSecrets;
     this.dnsLookupFn = options?.dnsLookupFn;
+    this.isNeverRun = options?.isNeverRun;
   }
 
   private resolveExtraSecrets(override?: (() => readonly string[]) | undefined): readonly string[] | undefined {
@@ -814,12 +956,26 @@ export class ManagedChromiumManager {
   }
 
   async verifyBinary(executablePath: string, cwd = ensurePrivateSafeTmpCwd('goodvibes-browser')): Promise<{ readonly ok: boolean; readonly version?: string; readonly error?: string }> {
+    const resolvedBin = resolve(executablePath.trim());
+    if (this.isNeverRun?.(resolvedBin) || this.isNeverRun?.(executablePath)) {
+      return { ok: false, error: 'Refused Chromium binary blocked by neverRun policy.' };
+    }
+    if (!isExistingRegularFile(resolvedBin)) {
+      return { ok: false, error: `Chromium executable is not a regular file: ${resolvedBin}` };
+    }
     mkdirSync(cwd, { recursive: true });
-    const res = await runContained([executablePath, '--version'], { cwd, timeoutMs: 5_000 });
+    const res = await runContained([resolvedBin, '--version'], { cwd, timeoutMs: 5_000 });
     if (res.exitCode !== 0) {
       return { ok: false, error: res.stderr.trim() || `Exit ${res.exitCode}` };
     }
-    return { ok: true, version: res.stdout.trim().slice(0, 160) };
+    const versionBanner = res.stdout.trim().slice(0, 160);
+    if (!CHROMIUM_VERSION_BANNER_RE.test(versionBanner)) {
+      return {
+        ok: false,
+        error: 'Refused binary: --version output did not match a Chromium/Chrome/Brave/Edge version banner.',
+      };
+    }
+    return { ok: true, version: versionBanner };
   }
 
   async launch(options?: ManagedChromiumOptions & { readonly judgmentPort?: JudgmentPort | undefined }): Promise<ManagedChromiumStatus> {
@@ -849,12 +1005,23 @@ export class ManagedChromiumManager {
       return this.statusState;
     }
 
-    const bin = discoverChromiumBinary(options?.executablePath);
+    const bin = discoverChromiumBinary(options?.executablePath ?? this.defaultExecutablePath);
     if (!bin) {
       const err = 'No Chromium/Chrome executable found. Install Chromium or set GOODVIBES_CHROMIUM_PATH.';
-      this.internalCdpBaseUrl = undefined;
-      this.internalWsEndpoint = undefined;
-      this.statusState = { running: false, cdpConnected: false, lastError: err };
+      if (gen === this.launchGen) {
+        this.internalCdpBaseUrl = undefined;
+        this.internalWsEndpoint = undefined;
+        this.statusState = { running: false, cdpConnected: false, lastError: err };
+      }
+      throw new Error(err);
+    }
+    if (this.isNeverRun?.(bin)) {
+      const err = 'Refused managed Chromium launch: executable blocked by neverRun policy.';
+      if (gen === this.launchGen) {
+        this.internalCdpBaseUrl = undefined;
+        this.internalWsEndpoint = undefined;
+        this.statusState = { running: false, cdpConnected: false, executablePath: bin, lastError: err };
+      }
       throw new Error(err);
     }
 
@@ -863,12 +1030,7 @@ export class ManagedChromiumManager {
       throw new Error(`Invalid browser profile name: "${profileName}"`);
     }
     const profilesRoot = resolve(options?.profilesRoot ?? this.defaultProfilesRoot);
-    const profileDir = resolve(profilesRoot, profileName);
-    const relProfile = relative(profilesRoot, profileDir);
-    if (!relProfile || relProfile === '..' || relProfile.startsWith(`..${sep}`) || relProfile.startsWith('../') || relProfile.startsWith('..\\') || isAbsolute(relProfile)) {
-      throw new Error(`Browser profile path escaped profiles root: "${profileName}"`);
-    }
-    mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+    const profileDir = ensureSafeProfileDirectory(profilesRoot, profileName);
 
     const safeCwd = ensurePrivateSafeTmpCwd('goodvibes-browser');
     const verified = await this.verifyBinary(bin, safeCwd);
@@ -896,6 +1058,7 @@ export class ManagedChromiumManager {
       : (options.debugPort === 0 ? 0 : Math.max(1024, Math.min(65535, Math.floor(options.debugPort))));
     const fetchFn = options?.fetchImpl ?? this.fetchImpl;
     const activePortFile = join(profileDir, 'DevToolsActivePort');
+    assertSafeActivePortFilePath(activePortFile, profileDir);
     try {
       rmSync(activePortFile, { force: true });
     } catch { /* ignore */ }
@@ -903,6 +1066,9 @@ export class ManagedChromiumManager {
     // Never silently attach to a pre-existing process listening on a fixed debugPort!
     if (requestedPort > 0) {
       const portFree = await isLoopbackPortFree(requestedPort);
+      if (gen !== this.launchGen) {
+        throw new Error('Managed Chromium launch cancelled by shutdown.');
+      }
       if (!portFree) {
         const err = `Refused managed Chromium launch: debugPort ${requestedPort} on 127.0.0.1 is already in use by another process.`;
         this.internalCdpBaseUrl = undefined;
@@ -921,6 +1087,9 @@ export class ManagedChromiumManager {
         await preProbe.body?.cancel().catch(() => {});
       } catch {
         preExistingListening = false;
+      }
+      if (gen !== this.launchGen) {
+        throw new Error('Managed Chromium launch cancelled by shutdown.');
       }
       if (preExistingListening) {
         const err = `Refused managed Chromium launch: debugPort ${requestedPort} already has an active CDP listener prior to launch.`;
@@ -1119,9 +1288,11 @@ export class ManagedChromiumManager {
       if (this.pinningProxy === localProxy) this.pinningProxy = null;
       await localProxy?.close().catch(() => {});
       const err = 'Managed Chromium exited unexpectedly immediately after CDP startup.';
-      this.internalCdpBaseUrl = undefined;
-      this.internalWsEndpoint = undefined;
-      this.statusState = { running: false, cdpConnected: false, executablePath: bin, profileDir, lastError: err };
+      if (gen === this.launchGen) {
+        this.internalCdpBaseUrl = undefined;
+        this.internalWsEndpoint = undefined;
+        this.statusState = { running: false, cdpConnected: false, executablePath: bin, profileDir, lastError: err };
+      }
       throw new Error(err);
     }
 

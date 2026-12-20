@@ -444,6 +444,52 @@ export interface SedScriptAnalysis {
   readonly writeFiles: readonly string[];
 }
 
+const COMPLETE_SED_ADDR_CMD_RE = /^(?:\d+(?:,\d+|~\d+)?|\$)[dDpPqQ=]$/;
+
+function hasCompleteSedDelimitedCmd(token: string): boolean {
+  let i = 0;
+  const len = token.length;
+  if (i < len && token[i] === '$') {
+    i += 1;
+  } else {
+    while (i < len && token[i]! >= '0' && token[i]! <= '9') i += 1;
+    if (i < len && (token[i] === ',' || token[i] === '~')) {
+      i += 1;
+      while (i < len && token[i]! >= '0' && token[i]! <= '9') i += 1;
+    }
+  }
+  while (i < len && (token[i] === ' ' || token[i] === '\t')) i += 1;
+  if (i + 3 >= len) return false;
+  const cmd = token[i]!;
+  if (cmd !== 's' && cmd !== 'y') return false;
+  const delim = token[i + 1]!;
+  return !/[a-zA-Z0-9_\s\\]/.test(delim);
+}
+
+function isLikelyCompleteGnuSedScript(token: string): boolean {
+  if (!token || token.startsWith('.')) return false;
+  const analysis = analyzeSedScript(token);
+  if (analysis.unterminated) return false;
+  if (token.includes('/') || token.includes(';') || token.includes('\n') || token.includes('{') || /\s/.test(token)) {
+    return true;
+  }
+  return hasCompleteSedDelimitedCmd(token) || COMPLETE_SED_ADDR_CMD_RE.test(token);
+}
+
+/**
+ * Classifies whether `positionals[1]` of a `sed -i ...` command (without `-e`/`-f`)
+ * could be a BSD `sed -i <suffix> <script> <file...>` script rather than a GNU `sed -i <script> <file...>` target filename.
+ */
+export function classifyBsdInPlaceSecondPositional(
+  positionals: readonly string[],
+): 'definite-script' | 'candidate-script' | 'filename' {
+  if (positionals.length < 3) return 'filename';
+  const first = positionals[0]!;
+  if (first === '' || first.startsWith('.')) return 'definite-script';
+  if (isLikelyCompleteGnuSedScript(first)) return 'filename';
+  return 'candidate-script';
+}
+
 /**
  * Statement-level GNU/POSIX `sed` script analyzer.
  * Detects GNU shell execution (`e` command, `s///e` substitute flag), unterminated delimiters or
@@ -815,15 +861,18 @@ export function checkSedArgs(
         if (pos === word.length - 1 && at + 1 < args.length) at += 1;
         break;
       }
+      if (!'nErsuzbcVh'.includes(ch)) {
+        return { reachesProduct: true, reason: `sed uses unrecognized short option "-${ch}".` };
+      }
     }
   }
 
-  const checkOneScript = (scriptText: string, label: string): ProductReachResult | null => {
+  const checkOneScript = (scriptText: string, label: string, ignoreUnterminated = false): ProductReachResult | null => {
     const analysis = analyzeSedScript(scriptText);
     if (analysis.hasExec) {
       return { reachesProduct: true, reason: `GNU sed ${label} executes arbitrary shell commands via e / s///e.` };
     }
-    if (analysis.unterminated) {
+    if (!ignoreUnterminated && analysis.unterminated) {
       return { reachesProduct: true, reason: `sed ${label} contains unterminated delimiters or trailing continuation backslash.` };
     }
     for (const f of [...analysis.readFiles, ...analysis.writeFiles]) {
@@ -841,13 +890,16 @@ export function checkSedArgs(
     }
     const hit0 = checkOneScript(firstPos.text, 'expression');
     if (hit0) return hit0;
-    if (sawBareShortInPlace && positionals.length >= 2) {
-      const secondPos = positionals[1]!;
-      if (secondPos.built) {
-        return { reachesProduct: true, reason: 'sed executes dynamic expression.' };
+    if (sawBareShortInPlace) {
+      const bsdMode = classifyBsdInPlaceSecondPositional(positionals.map((p) => p.text));
+      if (bsdMode !== 'filename') {
+        const secondPos = positionals[1]!;
+        if (secondPos.built) {
+          return { reachesProduct: true, reason: 'sed executes dynamic expression.' };
+        }
+        const hit1 = checkOneScript(secondPos.text, 'expression', bsdMode === 'candidate-script');
+        if (hit1) return hit1;
       }
-      const hit1 = checkOneScript(secondPos.text, 'expression');
-      if (hit1) return hit1;
     }
     return null;
   }
@@ -973,15 +1025,44 @@ export function codeReferencesProc(text: string): boolean {
   return false;
 }
 
-export const CODE_RUNS_RE = /\b(?:os\.system|os\.popen|os\.exec\w*|os\.spawn\w*|subprocess\b|pty\.spawn|commands\.getoutput|child_process|execSync|spawnSync|execFile\w*|Bun\.spawn\w*|Bun\.\$|Deno\.(?:run|Command)|IO\.popen|Open3\b|Process\.spawn|Kernel\.(?:system|exec|spawn)|shell_exec|passthru|proc_open|Runtime\.getRuntime)\b|\bsystem\s*\(|\bpopen\s*\(|\bexec[lv]?p?e?\s*\(|%x[({[]|\bqx\s*[({[/]/;
+export const CODE_RUNS_RE = /\b(?:os\.system|os\.popen|os\.exec\w*|os\.spawn\w*|subprocess\b|pty\.spawn|commands\.getoutput|child_process|execSync|spawnSync|execFile\w*|Bun\.spawn\w*|Bun\.\$|Deno\.(?:run|Command)|IO\.popen|Open3\b|Process\.spawn|Kernel\.(?:system|exec|spawn|send|public_send|__send__)|Object\.const_get|instance_eval|class_eval|module_eval|shell_exec|passthru|proc_open|Runtime\.getRuntime|importlib\b|ctypes\b|__builtins__|builtins\b|process\.binding|process\.dlopen|vm\.runIn\w*)\b|\b(?:system|popen|exec[lv]?p?e?|eval|compile|getattr|__import__|__send__|call_user_func(?:_array)?|create_function)\s*\(|\b(?:new\s+)?Function\s*\(|\$[A-Za-z_][A-Za-z0-9_]*\s*\(|%x[({[]|\bqx\s*[({[/]/;
 export const CODE_GLOB_WALK_RE = /\b(?:glob\.i?glob|fs\.glob(?:Sync)?|Dir\.glob|Bun\.Glob|File::Find|filepath\.(?:Glob|Walk(?:Dir)?)|Deno\.readDir(?:Sync)?|os\.(?:walk|scandir|listdir))\b|\.\s*r?glob\s*\(|\bDir\s*\[/;
-export const CODE_IO_OR_ENV_RE = /\b(?:open|readFile\w*|writeFile\w*|appendFile\w*|createReadStream|createWriteStream|readdir\w*|unlink\w*|rename\w*|copyFile\w*|stat\w*|lstat\w*|realpath\w*|readlink\w*|mkdir\w*|rmdir\w*|rmSync|Bun\.file|Bun\.write|Deno\.(?:read\w*|write\w*|open\w*|stat\w*|env)|pathlib|Path|shutil|os\.environ|os\.getenv|os\.walk|os\.listdir|os\.scandir|os\.path|process\.env|Bun\.env|File\.(?:read|open|write|readlines|binread)|IO\.(?:read|foreach|readlines|binread)|file_get_contents|file_put_contents|fopen|readfile|io\.open)\b|\$ENV\s*\{|\bENV\s*\[/;
+export const CODE_IO_OR_ENV_RE = /\b(?:open|readFile\w*|writeFile\w*|appendFile\w*|createReadStream|createWriteStream|readdir\w*|unlink\w*|rename\w*|copyFile\w*|stat\w*|lstat\w*|realpath\w*|readlink\w*|mkdir\w*|rmdir\w*|rmSync|os\.(?:remove|replace|chmod|chown|symlink|link|truncate|open|stat|lstat|readlink|access|environ|getenv|walk|listdir|scandir|path)|fs\.(?:rm|cp|cpSync|chmod|chmodSync|chown|chownSync|symlink|symlinkSync|link|linkSync|open|openSync|promises)|node:fs|node:sqlite|bun:sqlite|better-sqlite3|sqlite3|SQLite3|Database|PDO|Bun\.file|Bun\.write|Deno\.(?:read\w*|write\w*|open\w*|stat\w*|env|remove\w*|copyFile\w*|chmod\w*|symlink\w*)|pathlib|Path|shutil|tarfile|zipfile|configparser|fileinput|linecache|process\.env|Bun\.env|FileUtils|File\.(?:read|open|write|readlines|binread|delete|unlink|chmod|symlink|rename)|IO\.(?:read|foreach|readlines|binread)|file_get_contents|file_put_contents|fopen|readfile|scandir|io\.open)\b|\$ENV\s*\{|\bENV\s*\[/;
 export const CODE_CHDIR_RE = /\b(?:os\.|process\.|Dir\.|Deno\.)?(?:f?chdir)(?:\s*\(\s*(?:['"`][^'"`\n]*(?:\.\.|~|\/)|[^'"`\s)])|\s+['"`][^'"`\n]*(?:\.\.|~|\/))/;
 export const CODE_BUILT_RE = /(['"])[^'"\n]*\1\s*(?:(?:\+|\.\.?|,)\s*)?(['"])|['"`][^'"`\n]*['"`]\s*(?:\+|\.\.?)\s*[A-Za-z_$]|\b[A-Za-z_][A-Za-z0-9_]*\s*(?:\+|\.\.?)\s*['"`]|#\{|\.join\s*\(|\bchr\s*\(|fromCharCode|\bbytes\s*\(|\bbytearray\s*\(|Buffer\.from\s*\(|\bb64decode|base64|\batob\s*\(|\.decode\s*\(|fromhex|unhexlify|\[::-1\]|\.reverse\s*\(|\bcodecs\b|rot13|\bpack\s*\(|\$\{|%\s*\(|\bf['"]|\.format\s*\(|\bsprintf\b|\bconcat\s*\(|\beval\s*\(|new Function\s*\(|\bcompile\s*\(|\bgetattr\s*\(|\b__import__\s*\(|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]+\}|\\U[0-9a-fA-F]{8}|\\o\{[0-7]+\}|\\[0-7]{2,3}|\b(?:os\.|process\.|Dir\.|Deno\.)?f?chdir(?:\s*\(|\s+['"`])/;
 
 const DYNAMIC_IO_CALL_HEAD_RE =
-  /\b(?:open|readFile\w*|writeFile\w*|appendFile\w*|createReadStream|createWriteStream|readdir\w*|unlink\w*|rename\w*|copyFile\w*|stat\w*|lstat\w*|realpath\w*|readlink\w*|mkdir\w*|rmdir\w*|rmSync|system|popen|exec\w*|spawn\w*|File\.\w+|IO\.\w+|Path|file_get_contents|file_put_contents|fopen|readfile|io\.open)\s*\(/g;
+  /\b(?:open|readFile\w*|writeFile\w*|appendFile\w*|createReadStream|createWriteStream|readdir\w*|unlink\w*|rename\w*|copyFile\w*|stat\w*|lstat\w*|realpath\w*|readlink\w*|mkdir\w*|rmdir\w*|rmSync|os\.(?:remove|replace|chmod|chown|symlink|link|open)|fs\.(?:rm|cp|cpSync|chmod|chmodSync|symlink|symlinkSync|open|openSync)|sqlite3\.connect|Database|system|popen|exec\w*|spawn\w*|File\.\w+|IO\.\w+|Path|file_get_contents|file_put_contents|fopen|readfile|io\.open)\s*\(/g;
 const DYNAMIC_IO_CALL_OP_RE = /\+|\.\.?|<<|#\{/;
+const DYNAMIC_MODULE_LOAD_HEAD_RE = /\b(?:require|import)\s*\(/g;
+const STATIC_MODULE_SPEC_RE = /^\s*(?:'[^'\\]*'|"[^"\\]*")\s*$/;
+
+/** Single-pass O(N) check for dynamic JS/TS `require(expr)` or `import(expr)` calls. */
+function hasDynamicRequireOrImport(text: string): boolean {
+  if (!text.includes('(')) return false;
+  DYNAMIC_MODULE_LOAD_HEAD_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  let scannedUntil = 0;
+  while ((m = DYNAMIC_MODULE_LOAD_HEAD_RE.exec(text)) !== null) {
+    const openAfter = m.index + m[0].length;
+    if (openAfter < scannedUntil) continue;
+    let depth = 1;
+    let idx = openAfter;
+    const limit = Math.min(text.length, openAfter + 512);
+    while (idx < limit && depth > 0) {
+      const ch = text[idx]!;
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth -= 1;
+      idx += 1;
+    }
+    const argSlice = text.slice(openAfter, depth === 0 ? idx - 1 : idx);
+    if (depth !== 0 || !STATIC_MODULE_SPEC_RE.test(argSlice)) {
+      return true;
+    }
+    scannedUntil = idx;
+  }
+  return false;
+}
 
 /** Single-pass O(N) multi-line scanner for dynamic operators (`+`, `.`, `..`, `<<`, `#{`) inside IO/exec call args. */
 function hasDynamicIoCallArg(text: string): boolean {
@@ -1059,9 +1140,11 @@ export function codeReachesProduct(code: string, gvHomes: readonly string[]): bo
       return true;
     }
     if (CODE_HOME_RE.test(text) || codeReferencesProc(text) || CODE_CHDIR_RE.test(text)) return true;
-    if (CODE_RUNS_RE.test(text) || CODE_GLOB_WALK_RE.test(text)) return true;
+    if (CODE_RUNS_RE.test(text) || CODE_GLOB_WALK_RE.test(text) || hasDynamicRequireOrImport(text)) return true;
   }
-  if (CODE_IO_OR_ENV_RE.test(code) && codeHasBuiltExpression(code)) return true;
+  if (forms.some((text) => CODE_IO_OR_ENV_RE.test(text)) && (decoded !== code || codeHasBuiltExpression(code))) {
+    return true;
+  }
   return false;
 }
 
@@ -2085,7 +2168,7 @@ export function checkUnsandboxedBuildRun(
       'count', 'covermode', 'coverpkg', 'coverprofile', 'cpu', 'cpuprofile', 'fuzz',
       'fuzztime', 'fuzzminimizetime', 'list', 'memprofile', 'memprofilerate',
       'mutexprofile', 'mutexprofilefraction', 'outputdir', 'parallel', 'shuffle',
-      'timeout', 'trace', 'C', 'f',
+      'timeout', 'trace', 'f',
     ]);
     let prevGoFlagCouldTakeValue = false;
     for (let gi = 0; gi < args.length; gi += 1) {
@@ -2108,6 +2191,17 @@ export function checkUnsandboxedBuildRun(
         return {
           reachesProduct: true,
           reason: `Unsandboxed "go ${a}" executes arbitrary code that cannot be verified clear of GoodVibes state.`,
+        };
+      }
+      if (
+        a === '-C'
+        || a === '--C'
+        || a.startsWith('-C=')
+        || a.startsWith('--C=')
+      ) {
+        return {
+          reachesProduct: true,
+          reason: `Unsandboxed "go ${a}" changes working directory to an unverified project.`,
         };
       }
       if (
@@ -2185,7 +2279,11 @@ export function checkUnsandboxedBuildRun(
         };
       }
       if (cargoSub === undefined) {
-        if (a === '-C' || (a.startsWith('-C') && a.length > 2)) {
+        if (
+          a === '-C'
+          || (a.startsWith('-C') && a.length > 2)
+          || matchShortValueFlag(a, args[ci + 1], 'C', new Set(['F', 'p', 'j', 'Z'])) !== undefined
+        ) {
           return {
             reachesProduct: true,
             reason: 'Unsandboxed "cargo -C" changes working directory to an unverified project.',
@@ -2230,7 +2328,7 @@ export function checkUnsandboxedBuildRun(
   }
   if (name === 'swift') {
     const SWIFT_VALUE_FLAGS = new Set([
-      '--package-path', '--scratch-path', '--build-path', '--configuration', '-c',
+      '--scratch-path', '--build-path', '--configuration', '-c',
       '--triple', '--sdk', '--toolchain', '--swift-version', '-Xcc', '-Xswiftc',
       '-Xlinker', '-Xcxx', '--jobs', '-j',
     ]);
@@ -2250,6 +2348,12 @@ export function checkUnsandboxedBuildRun(
         return {
           reachesProduct: true,
           reason: `Unsandboxed "swift" uses dynamic subcommand or option "${a}" that cannot be verified clear of GoodVibes state.`,
+        };
+      }
+      if (a === '--package-path' || a.startsWith('--package-path=')) {
+        return {
+          reachesProduct: true,
+          reason: 'Unsandboxed "swift --package-path" targets an unverified project directory outside the gate.',
         };
       }
       if (a === 'run') {

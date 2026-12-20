@@ -1313,8 +1313,19 @@ const PROTECTED_COVER_ROOTS: ReadonlySet<string> = new Set([
   '/dev',
   '/dev/null',
   '/dev/tty',
+  '/dev/shm',
+  '/proc',
+  '/sys',
+  '/run',
+  '/var/run',
   '/tmp',
   '/private/tmp',
+  '/var/tmp',
+  '/private/var/tmp',
+  '/boot',
+  '/root',
+  '/home',
+  '/Users',
   '/usr',
   '/bin',
   '/sbin',
@@ -1323,6 +1334,7 @@ const PROTECTED_COVER_ROOTS: ReadonlySet<string> = new Set([
   '/System',
   '/Library',
   '/etc',
+  '/private',
   '/private/etc',
   '/var',
   '/private/var',
@@ -2097,12 +2109,13 @@ export function buildLandlockWrappedCommand(
       roSet.add(realRo);
     }
   }
-  // Keep existing write-only-denied toolchain/config paths readable in Landlock while strictly excluded from rwSet.
+  // Keep existing write-only-denied toolchain/config paths readable in Landlock while strictly excluded from rwSet
+  // and refusing forbidden system roots (`/proc`, `/sys`, `/run`, `/dev/shm`, `/tmp`, `/var/tmp`, foreign homes).
   for (const roToolchain of writeOnlyDeniedTargets) {
     if (!existsSync(roToolchain)) continue;
     try {
       const realRoToolchain = resolveRealOrParent(roToolchain);
-      if (!overlapsDenied(roToolchain) && !overlapsDenied(realRoToolchain)) {
+      if (isSafeLandlockExtra(roToolchain, false) && isSafeLandlockExtra(realRoToolchain, false)) {
         roSet.add(realRoToolchain);
       }
     } catch {

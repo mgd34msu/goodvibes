@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { REASONING_BUDGET_TOKENS } from './provider-catalog.ts';
 import { documentedMaxOutput, normalizedAnthropicCapKey } from './catalog.ts';
@@ -38,6 +37,7 @@ import {
   nonEmptyString,
   providerCostOrFallback,
   readSseLines,
+  readWireJsonResponse,
   setHeaderCaseInsensitive,
   stripProviderPrefix,
   type ConversationMessage,
@@ -988,7 +988,7 @@ export async function callAnthropic(
         for (const remaining of activeBlocks.values()) finalizeBlock(remaining);
         activeBlocks.clear();
       } else {
-        const rawJson = await readBoundedJsonStrict(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, 'Anthropic response');
+        const rawJson = await readWireJsonResponse(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, anthropicLabel);
         if (!asRecord(rawJson)) {
           throw new ProviderHttpError(`${anthropicLabel} returned a non-object JSON response`, { statusCode: 502 });
         }
@@ -1015,8 +1015,8 @@ export async function callAnthropic(
           });
         }
         finishReason = typeof json.stop_reason === 'string' ? json.stop_reason : undefined;
-        if (json.content !== undefined && json.content !== null && !Array.isArray(json.content)) {
-          throw new ProviderHttpError(`${anthropicLabel} returned malformed content array`, { statusCode: 502 });
+        if (!Array.isArray(json.content)) {
+          throw new ProviderHttpError(`${anthropicLabel} returned missing or malformed content array`, { statusCode: 502 });
         }
         for (const rawBlock of Array.isArray(json.content) ? json.content : []) {
           const blockRec = asRecord(rawBlock);

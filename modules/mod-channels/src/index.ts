@@ -228,7 +228,29 @@ function requiresHttpsUrlTarget(kind: ChannelKind): boolean {
 function validateChannelTarget(kind: ChannelKind, raw: string, extraSecrets?: readonly string[]): string {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error('Channel target cannot be empty');
-  const looksLikeUrl = kind === 'webhook' || kind === 'ntfy' || /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+  if (kind === 'whatsapp') {
+    if (hasScheme) {
+      throw new Error('WhatsApp channel target must be "<phoneNumberId>:<senderPhone|*>", not a URL.');
+    }
+    const parts = trimmed.split(':');
+    if (parts.length !== 2) {
+      throw new Error('WhatsApp channel target must be "<phoneNumberId>:<senderPhone|*>".');
+    }
+    const phoneId = parts[0]!.trim();
+    const sender = parts[1]!.trim();
+    if (!phoneId || !sender) {
+      throw new Error('WhatsApp channel target must specify both non-empty phoneNumberId and sender (or "*").');
+    }
+    return `${phoneId}:${sender}`;
+  }
+  if (kind === 'homeassistant') {
+    if (hasScheme) {
+      throw new Error('Home Assistant channel target must be a notify service slug (e.g. "persistent_notification" or "notify.mobile_app"), not a URL.');
+    }
+    return trimmed;
+  }
+  const looksLikeUrl = kind === 'webhook' || kind === 'ntfy' || hasScheme;
   if (looksLikeUrl) {
     let parsed: URL;
     try {
@@ -250,18 +272,6 @@ function validateChannelTarget(kind: ChannelKind, raw: string, extraSecrets?: re
       throw new Error(`Blocked restricted channel host: ${parsed.hostname}`);
     }
     return parsed.toString();
-  }
-  if (kind === 'whatsapp') {
-    const parts = trimmed.split(':');
-    if (parts.length !== 2) {
-      throw new Error('WhatsApp channel target must be "<phoneNumberId>:<senderPhone|*>".');
-    }
-    const phoneId = parts[0]!.trim();
-    const sender = parts[1]!.trim();
-    if (!phoneId || !sender) {
-      throw new Error('WhatsApp channel target must specify both non-empty phoneNumberId and sender (or "*").');
-    }
-    return `${phoneId}:${sender}`;
   }
   return trimmed;
 }
@@ -318,6 +328,8 @@ export class ChannelManager {
       readonly onHomeAssistantTurn?: ((ctx: { readonly conversationId: string; readonly deviceId: string; readonly area?: string | undefined; readonly text: string; readonly authority: 'owner-typed' | 'untrusted-spoken' }) => Promise<string> | string) | undefined;
       readonly isHomeAssistantDevicePaired?: ((deviceId: string) => boolean) | undefined;
       readonly taintLedger?: UntrustedContentLedger | undefined;
+      readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+      readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
     },
   ) {
     this.db.exec(`
@@ -458,9 +470,57 @@ export class ChannelManager {
     return undefined;
   }
 
+  private hasSessionsTable(): boolean {
+    try {
+      const row = this.db.query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions' LIMIT 1",
+      ).get();
+      return row !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  hasSessionVerifier(): boolean {
+    return this.options?.isKnownSession !== undefined || this.hasSessionsTable();
+  }
+
+  isVerifiedSession(sessionId: string): boolean {
+    if (this.options?.isKnownSession) {
+      return Boolean(this.options.isKnownSession(sessionId));
+    }
+    if (this.hasSessionsTable()) {
+      try {
+        const row = this.db.query<{ status: string }, [string]>(
+          'SELECT status FROM sessions WHERE id = ?',
+        ).get(sessionId);
+        return row !== null && row.status !== 'closed';
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private isOutboundCapableProfile(profile: Pick<ChannelProfile, 'kind' | 'target'>): boolean {
+    if (profile.kind === 'whatsapp') {
+      const parts = profile.target.split(':');
+      const phoneId = parts[0]?.trim() ?? '';
+      const recipient = parts[1]?.trim() ?? '';
+      if (!phoneId || !recipient || recipient === '*' || !/^\d{5,20}$/.test(normalizeWhatsAppPhone(recipient))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private healthyPeerChannelIds(excludeId: string): string[] {
     return this.listProfiles()
       .filter((p) => p.enabled && p.id !== excludeId)
+      .filter((p) => {
+        const raw = this.getRawProfile(p.id);
+        return raw ? this.isOutboundCapableProfile(raw) : false;
+      })
       .filter((p) => this.health.get(p.id)?.healthy !== false)
       .map((p) => p.id);
   }
@@ -614,7 +674,7 @@ export class ChannelManager {
       this.db.query(
         'DELETE FROM mod_channel_messages WHERE id NOT IN (SELECT id FROM mod_channel_messages ORDER BY received_at DESC LIMIT ?)',
       ).run(MAX_RETAINED_CHANNEL_MESSAGES);
-      if (normalizedSessionId) {
+      if (normalizedSessionId && this.isVerifiedSession(normalizedSessionId)) {
         this.exposure?.record(normalizedSessionId, `channel:${profile.kind}`, `${profile.id}:${sender}`);
         this.options?.taintLedger?.recordRead(normalizedSessionId, `channel:${profile.kind}`, `${profile.id}:${sender}`, `${sender}\n${content}`);
       }
@@ -903,17 +963,15 @@ export class ChannelManager {
     return verifyWhatsAppChallenge({ mode, token, challenge, expectedVerifyToken: expected });
   }
 
-  /** List quarantined delegated Telegram reviews, recording exposure and taint when read by a session. */
+  /** List quarantined delegated Telegram reviews, recording exposure and taint when read by a verified session. */
   listDelegatedReviews(state?: DelegatedReviewState, sessionId?: string): DelegatedReviewRecord[] {
-    const cleanSessionId = sessionId?.trim() || undefined;
+    const cleanSessionId = sessionId?.trim() || this.options?.resolveCallerSessionId?.()?.trim() || undefined;
     const reviews = this.delegatedReviews.list(state);
-    if (reviews.length > 0) {
-      // Fail-closed: record exposure/taint even when sessionId is omitted so hasAnyExposed() reflects the untrusted read.
-      const taintSessionId = cleanSessionId ?? '__unscoped_delegated_read__';
+    if (reviews.length > 0 && cleanSessionId && this.isVerifiedSession(cleanSessionId)) {
       for (const r of reviews) {
         const source = `${r.channelId}:${r.sender}`;
-        this.exposure?.record(taintSessionId, 'channel:telegram-delegated', source);
-        this.options?.taintLedger?.recordRead(taintSessionId, 'channel:telegram-delegated', source, `${r.sender}\n${r.content}`);
+        this.exposure?.record(cleanSessionId, 'channel:telegram-delegated', source);
+        this.options?.taintLedger?.recordRead(cleanSessionId, 'channel:telegram-delegated', source, `${r.sender}\n${r.content}`);
       }
     }
     return reviews;
@@ -1488,7 +1546,14 @@ export class ChannelManager {
     return true;
   }
 
-  async send(channelId: string, text: string, opts?: { readonly skipDlq?: boolean | undefined }): Promise<{ readonly delivered: boolean }> {
+  async send(
+    channelId: string,
+    text: string,
+    opts?: {
+      readonly skipDlq?: boolean | undefined;
+      readonly throwOnUndelivered?: boolean | undefined;
+    },
+  ): Promise<{ readonly delivered: boolean; readonly error?: string | undefined }> {
     if (this.disposed) {
       throw new Error('ChannelManager has been disposed');
     }
@@ -1504,38 +1569,54 @@ export class ChannelManager {
     };
     const safeText = redactLocalText(text, extra);
 
-    const recordOk = (delivered: boolean, errDetail?: string): { readonly delivered: boolean } => {
-      if (this.disposed) return { delivered };
-      const peers = this.healthyPeerChannelIds(profile.id);
+    const recordOk = (delivered: boolean, errDetail?: string): { readonly delivered: boolean; readonly error?: string | undefined } => {
       if (delivered) {
-        const alert = this.health.recordSuccess(profile.id, peers);
-        if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
-      } else {
-        const reason = errDetail ? maskChannelTarget(errDetail, errorSecrets) : 'Channel endpoint rejected delivery';
-        if (!opts?.skipDlq) {
-          this.dlq.enqueue({
-            channelId: profile.id,
-            maskedTarget: maskChannelTarget(profile.target, errorSecrets),
-            rawTarget: profile.target,
-            text: redactLocalText(safeText, errorSecrets),
-            errorReason: reason,
-          });
+        if (!this.disposed) {
+          const peers = this.healthyPeerChannelIds(profile.id);
+          const alert = this.health.recordSuccess(profile.id, peers);
+          if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
         }
-        const alert = this.health.recordFailure(profile.id, reason, peers);
-        if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
+        return { delivered: true };
       }
-      return { delivered };
+      const reason = errDetail ? maskChannelTarget(errDetail, errorSecrets) : 'Channel endpoint rejected delivery';
+      if (this.disposed) {
+        return { delivered: false, error: reason };
+      }
+      const peers = this.healthyPeerChannelIds(profile.id);
+      if (!opts?.skipDlq) {
+        this.dlq.enqueue({
+          channelId: profile.id,
+          maskedTarget: maskChannelTarget(profile.target, errorSecrets),
+          rawTarget: profile.target,
+          text: redactLocalText(safeText, errorSecrets),
+          errorReason: reason,
+        });
+      }
+      const alert = this.health.recordFailure(profile.id, reason, peers);
+      if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
+      return { delivered: false, error: reason };
+    };
+
+    const finalize = (
+      res: { readonly delivered: boolean; readonly error?: string | undefined },
+    ): { readonly delivered: boolean; readonly error?: string | undefined } => {
+      if (!res.delivered && opts?.throwOnUndelivered) {
+        throw new Error(`Channel delivery failed: ${res.error ?? 'unknown error'}`);
+      }
+      return res;
     };
 
     if (this.outbound) {
+      let outboundRes: { readonly delivered: boolean; readonly error?: string | undefined };
       try {
         const r = await this.outbound(profile, safeText);
-        return recordOk(r.delivered);
+        outboundRes = recordOk(r.delivered);
       } catch (err) {
-        const msg = maskChannelTarget(err instanceof Error ? err.message : String(err), errorSecrets);
-        recordOk(false, msg);
-        throw new Error(`Channel delivery failed: ${msg}`);
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const res = recordOk(false, rawMsg);
+        throw new Error(`Channel delivery failed: ${res.error ?? 'Channel endpoint rejected delivery'}`);
       }
+      return finalize(outboundRes);
     }
 
     const fetchImpl = this.options?.fetchImpl ?? fetch;
@@ -1574,6 +1655,7 @@ export class ChannelManager {
       });
     };
 
+    let deliveryResult: { readonly delivered: boolean; readonly error?: string | undefined };
     try {
       if (profile.kind === 'telegram' && !isUrl) {
         const rawToken = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN');
@@ -1589,10 +1671,8 @@ export class ChannelManager {
           true,
         );
         await resp.body?.cancel().catch(() => {});
-        return recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
-      }
-
-      if (profile.kind === 'slack' && !isUrl) {
+        deliveryResult = recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
+      } else if (profile.kind === 'slack' && !isUrl) {
         const token = await this.lookupSecretAsync('SLACK_BOT_TOKEN');
         addErrorSecret(token);
         if (!token) throw new Error('SLACK_BOT_TOKEN is not configured');
@@ -1602,14 +1682,20 @@ export class ChannelManager {
           JSON.stringify({ channel: profile.target, text: safeText }),
           true,
         );
-        const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Slack API');
-        const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
-          ? (rawData as { ok?: unknown; error?: unknown })
-          : {};
-        return recordOk(resp.ok && data.ok === true, typeof data.error === 'string' ? data.error : undefined);
-      }
-
-      if (profile.kind === 'discord' && !isUrl) {
+        if (!resp.ok) {
+          await resp.body?.cancel().catch(() => {});
+          deliveryResult = recordOk(false, `HTTP ${resp.status}`);
+        } else {
+          const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Slack API');
+          const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
+            ? (rawData as { ok?: unknown; error?: unknown })
+            : {};
+          const slackErr = typeof data.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : (data.ok === true ? undefined : `Slack API error (HTTP ${resp.status})`);
+          deliveryResult = recordOk(data.ok === true, slackErr);
+        }
+      } else if (profile.kind === 'discord' && !isUrl) {
         const token = await this.lookupSecretAsync('DISCORD_BOT_TOKEN');
         addErrorSecret(token);
         if (!token) throw new Error('DISCORD_BOT_TOKEN is not configured');
@@ -1624,10 +1710,8 @@ export class ChannelManager {
           true,
         );
         await resp.body?.cancel().catch(() => {});
-        return recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
-      }
-
-      if (profile.kind === 'whatsapp') {
+        deliveryResult = recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
+      } else if (profile.kind === 'whatsapp') {
         const accessToken = await this.lookupSecretAsync('WHATSAPP_ACCESS_TOKEN');
         addErrorSecret(accessToken);
         if (!accessToken) throw new Error('WHATSAPP_ACCESS_TOKEN is not configured');
@@ -1645,10 +1729,8 @@ export class ChannelManager {
           fetchImpl,
           dnsLookupFn: this.options?.dnsLookupFn,
         });
-        return recordOk(res.delivered, res.delivered ? undefined : 'WhatsApp API error');
-      }
-
-      if (profile.kind === 'ntfy') {
+        deliveryResult = recordOk(res.delivered, res.delivered ? undefined : 'WhatsApp API error');
+      } else if (profile.kind === 'ntfy') {
         const accessToken = await this.resolvePinnedNtfyAccessTokenAsync(profile.target);
         addErrorSecret(accessToken);
         const res = await publishNtfy({
@@ -1658,10 +1740,8 @@ export class ChannelManager {
           fetchImpl,
           dnsLookupFn: this.options?.dnsLookupFn,
         });
-        return recordOk(res.delivered, res.delivered ? undefined : 'ntfy publish error');
-      }
-
-      if (profile.kind === 'homeassistant') {
+        deliveryResult = recordOk(res.delivered, res.delivered ? undefined : 'ntfy publish error');
+      } else if (profile.kind === 'homeassistant') {
         let persistedHaUrl: string | undefined;
         const haTable = this.db.query<{ name: string }, []>(
           "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mod_homeassistant_config'",
@@ -1800,33 +1880,34 @@ export class ChannelManager {
           });
         }
         await resp.body?.cancel().catch(() => {});
-        return recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
+        deliveryResult = recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
+      } else {
+        // Webhook / URL delivery with full SSRF + DNS rebinding guard (always validated synchronously even with injected fetchImpl)
+        const requireHttps = requiresHttpsUrlTarget(profile.kind);
+        const parsed = requireHttps
+          ? assertSafePublicHttpsUrl(profile.target)
+          : assertSafePublicHttpUrl(profile.target);
+        const payload =
+          profile.kind === 'discord'
+            ? { content: safeText }
+            : profile.kind === 'telegram'
+              ? { chat_id: parsed.searchParams.get('chat_id') ?? undefined, text: safeText }
+              : { text: safeText, content: safeText };
+        const resp = await postPinnedPublic(
+          parsed.toString(),
+          { 'content-type': 'application/json' },
+          JSON.stringify(payload),
+          requireHttps,
+        );
+        await resp.body?.cancel().catch(() => {});
+        deliveryResult = recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
       }
-
-      // Webhook / URL delivery with full SSRF + DNS rebinding guard (always validated synchronously even with injected fetchImpl)
-      const requireHttps = requiresHttpsUrlTarget(profile.kind);
-      const parsed = requireHttps
-        ? assertSafePublicHttpsUrl(profile.target)
-        : assertSafePublicHttpUrl(profile.target);
-      const payload =
-        profile.kind === 'discord'
-          ? { content: safeText }
-          : profile.kind === 'telegram'
-            ? { chat_id: parsed.searchParams.get('chat_id') ?? undefined, text: safeText }
-            : { text: safeText, content: safeText };
-      const resp = await postPinnedPublic(
-        parsed.toString(),
-        { 'content-type': 'application/json' },
-        JSON.stringify(payload),
-        requireHttps,
-      );
-      await resp.body?.cancel().catch(() => {});
-      return recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
     } catch (err) {
-      const msg = maskChannelTarget(err instanceof Error ? err.message : String(err), errorSecrets);
-      recordOk(false, msg);
-      throw new Error(`Channel delivery failed: ${msg}`);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const res = recordOk(false, rawMsg);
+      throw new Error(`Channel delivery failed: ${res.error ?? 'Channel endpoint rejected delivery'}`);
     }
+    return finalize(deliveryResult);
   }
 
   /**
@@ -1922,6 +2003,8 @@ export function createChannelsModule(
     readonly taintLedger?: UntrustedContentLedger | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+    readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+    readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
   },
 ): GoodVibesModule {
   let manager: ChannelManager | null = null;
@@ -1935,7 +2018,7 @@ export function createChannelsModule(
     manifest: {
       id: 'mod-channels',
       name: 'Messaging Channels',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'channel',
       description: 'Telegram (durable offsets + delegated review + payment replies), Slack Socket Mode, Discord Gateway WS, WhatsApp, ntfy, Home Assistant chat, DLQ, and cross-channel health watcher',
       capabilities: [
@@ -1953,14 +2036,27 @@ export function createChannelsModule(
       disposed = false;
       options?.onReady?.(getManager());
       const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = sessionId?.trim() ?? '';
-        // Fail closed: ALWAYS invoke isNonOwnerSession even when sessionId is omitted.
-        if (options?.isNonOwnerSession?.(normalized)) {
+        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
+        if (sessionId !== undefined && !normalized) {
+          throw new Error('sessionId cannot be empty or whitespace-only.');
+        }
+        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
+        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
           throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session${normalized ? ` "${normalized}"` : ''} cannot access private owner channels.`,
+            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
           );
         }
-        return normalized || undefined;
+        const effectiveSessionId = normalized ?? callerSessionId;
+        // Fail closed: ALWAYS invoke isNonOwnerSession even when sessionId is omitted.
+        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session${effectiveSessionId ? ` "${effectiveSessionId}"` : ''} cannot access private owner channels.`,
+          );
+        }
+        if (effectiveSessionId && getManager().hasSessionVerifier() && !getManager().isVerifiedSession(effectiveSessionId)) {
+          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
+        }
+        return effectiveSessionId;
       };
       ctx.registerRpc({
         method: 'channels.upsertProfile',
@@ -2303,10 +2399,24 @@ export function createChannelsModule(
         inputSchema: z.object({ channelId: z.string().min(1), text: z.string().min(1).max(65_536) }),
         activityLabel: (input) => `Sending message to channel ${(input as { channelId?: string }).channelId ?? ''}`,
         execute: async (input, toolCtx) => {
-          const sid = (toolCtx?.sessionId ?? '').trim();
+          const toolSessionId = (toolCtx?.sessionId ?? '').trim();
+          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
+          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused channel_send: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const sid = toolSessionId || callerSessionId;
           if (options?.isNonOwnerSession?.(sid)) {
             return {
               output: 'Refused channel_send: non-owner / peer-exposed session cannot send messages on owner channels.',
+              isError: true,
+            };
+          }
+          if (sid && getManager().hasSessionVerifier() && !getManager().isVerifiedSession(sid)) {
+            return {
+              output: `Refused channel_send: unknown or closed sessionId "${sid}".`,
               isError: true,
             };
           }

@@ -952,6 +952,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           workspaceRoot: key,
           dbPath: indexDbPath,
           embeddings: new EmbeddingProviderRegistry(resolveEmbeddingProvider()),
+          secretValuesProvider,
         });
         codeIndexStores.set(key, store);
         codeIndexSchedulers.set(key, new CodeIndexReindexScheduler(store));
@@ -973,7 +974,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             secretValues: secretValuesProvider(),
           });
           const parsed = tool.inputSchema.parse(repaired.args);
-          const desc = tool.describeActivity(parsed);
+          const desc = tool.describeActivity(parsed, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot });
           const sess = sink.getSession(ctx.sessionId);
           const rawInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
             ? (parsed as Record<string, unknown>)
@@ -1962,6 +1963,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const turnPrompt = promptBlocks.length > 0
             ? `${promptBlocks.join('\n\n')}\n\n[User Request]\n${ctx.prompt}`
             : ctx.prompt;
+          const pendingToolResultHooks = new Set<Promise<unknown>>();
           const turnCallbacks: NativeDriverTurnCallbacks = {
             ...(ctx.attachments && ctx.attachments.length > 0 ? { attachments: ctx.attachments } : {}),
             userMessageId: ctx.userMessageId,
@@ -1996,7 +1998,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             },
             onToolResult: (callId, status, detail, error) => {
               if (!isCurrentTurnActive()) return undefined;
-              return engine.emitToolResultWithHooks(ctx.session.id, ctx.turnId, callId, status, detail, error);
+              const p = engine.emitToolResultWithHooks(ctx.session.id, ctx.turnId, callId, status, detail, error);
+              if (p) {
+                pendingToolResultHooks.add(p);
+                void p.finally(() => {
+                  pendingToolResultHooks.delete(p);
+                });
+              }
+              return p;
             },
             onApproval: async (req, sig) => (await evaluateTurnApproval(req, sig)).approved,
             onApprovalDetailed: evaluateTurnApproval,
@@ -2017,6 +2026,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                   runDriverTurn,
                 )
               : await runDriverTurn();
+          if (isCurrentTurnActive() && !result.cancelled && !ctx.signal.aborted && pendingToolResultHooks.size > 0) {
+            await Promise.allSettled([...pendingToolResultHooks]);
+          }
           if (isCurrentTurnActive()) {
             if (result.usage) {
               emitUsageIfChanged(result.usage);
@@ -2406,7 +2418,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       secretValues: secretValuesProvider(),
     });
     const parsed = tool.inputSchema.parse(repaired.args);
-    const desc = tool.describeActivity(parsed);
     await runPreSessionHooks({
       projectId: project.id,
       title: `Workflow tool: ${step.name}`,
@@ -2422,6 +2433,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(context.inputs ? { inputs: context.inputs } : {}),
     };
     registerAndInheritWorkflowSession(context.runId, sess.id, context.priorOutputs, toolLineage);
+    const desc = tool.describeActivity(parsed, { sessionId: sess.id, workspaceRoot: project.path });
     const parsedInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : rawArgs;

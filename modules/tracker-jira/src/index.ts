@@ -66,6 +66,7 @@ function validateJiraBaseUrl(raw: string): string {
 export interface JiraTrackerServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
+  readonly hasVaultKey?: ((key: string) => boolean) | undefined;
 }
 
 export class JiraTrackerService {
@@ -86,6 +87,8 @@ export class JiraTrackerService {
   }
 
   private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
+    const vaultHasBase = Boolean(this.options?.hasVaultKey?.('JIRA_BASE_URL'));
+    const vaultHasToken = Boolean(this.options?.hasVaultKey?.('JIRA_API_TOKEN'));
     const rawBaseVault = this.options?.vaultSecretResolver?.('JIRA_BASE_URL');
     const rawBaseEnv = this.env['JIRA_BASE_URL'];
     const rawTokenVault = this.options?.vaultSecretResolver?.('JIRA_API_TOKEN');
@@ -99,6 +102,12 @@ export class JiraTrackerService {
     const vaultBase = rawBaseVault?.trim();
     const envBase = rawBaseEnv?.trim();
     const vaultToken = rawTokenVault?.trim();
+    if (vaultHasBase && !vaultBase) {
+      throw new Error('JIRA_BASE_URL is configured in the vault but could not be resolved (check external secret provider)');
+    }
+    if (vaultHasToken && !vaultToken) {
+      throw new Error('JIRA_API_TOKEN is configured in the vault but could not be resolved (check external secret provider)');
+    }
     const tokenFromVault = Boolean(vaultToken);
     if (!tokenFromVault && !vaultBase && rawBaseEnv !== undefined && /[\r\n\0]/.test(rawBaseEnv)) {
       throw new Error('JIRA_BASE_URL contains invalid control characters');
@@ -112,10 +121,14 @@ export class JiraTrackerService {
     const rawBase = tokenFromVault ? rawBaseVault : (vaultBase ? rawBaseVault : rawBaseEnv);
     if (!rawBase?.trim()) throw new Error('JIRA_BASE_URL is not configured');
     const token = assertResolvedCredential(tokenFromVault ? rawTokenVault : rawTokenEnv, 'JIRA_API_TOKEN');
+    const vaultHasEmail = Boolean(this.options?.hasVaultKey?.('JIRA_EMAIL'));
     const rawEmailVault = this.options?.vaultSecretResolver?.('JIRA_EMAIL');
     const rawEmailEnv = this.env['JIRA_EMAIL'];
     if (rawEmailVault !== undefined && /[\r\n\0]/.test(rawEmailVault)) {
       throw new Error('JIRA_EMAIL contains invalid control characters');
+    }
+    if (vaultHasEmail && !rawEmailVault?.trim()) {
+      throw new Error('JIRA_EMAIL is configured in the vault but could not be resolved (check external secret provider)');
     }
     if (!tokenFromVault && !rawEmailVault?.trim() && rawEmailEnv !== undefined && /[\r\n\0]/.test(rawEmailEnv)) {
       throw new Error('JIRA_EMAIL contains invalid control characters');
@@ -272,7 +285,7 @@ export function createJiraTrackerModule(
     manifest: {
       id: 'tracker-jira',
       name: 'Jira Issue Tracker',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Search, create, and transition Jira issues via Jira REST API v3',
       capabilities: ['jira.issues.search', 'jira.issues.create', 'jira.issues.transition'],
@@ -398,19 +411,31 @@ export function createJiraTrackerModule(
         activityLabel: () => 'Searching Jira issues',
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-          if (options?.isNonOwnerSession?.(toolSessionId)) {
+          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
+          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused jira_issues: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId || callerSessionId;
+          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
             return {
               output: 'Refused jira_issues: non-owner / peer-exposed session cannot access owner Jira credentials.',
+              isError: true,
+            };
+          }
+          if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
+            return {
+              output: `Refused jira_issues: unknown or closed sessionId "${effectiveSessionId}".`,
               isError: true,
             };
           }
           const p = i as { jql: string; maxResults?: number };
           const issues = await service.searchIssues({ jql: p.jql, maxResults: p.maxResults ?? 20 });
           const output = issues.map((x) => `- ${x.key} [${x.status}]: ${x.summary}`).join('\n') || '(no issues)';
-          if (toolSessionId) {
-            const origin = `jira:${p.jql.trim().slice(0, 80)}`;
-            options?.exposure?.record(toolSessionId, 'jira', origin);
-            options?.taintLedger?.recordRead(toolSessionId, 'jira', origin, output);
+          if (effectiveSessionId) {
+            recordRead(effectiveSessionId, `jira:${p.jql.trim().slice(0, 80)}`, output);
           }
           return { output, detail: `${issues.length} issues` };
         },

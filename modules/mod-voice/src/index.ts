@@ -146,6 +146,7 @@ export class VoiceService {
     private readonly secretResolver?: (key: string) => string | undefined,
     private readonly secretResolverAsync?: (key: string) => Promise<string | undefined>,
     private readonly vaultSecretResolverAsync?: (key: string) => Promise<string | undefined>,
+    private readonly hasVaultKey?: (key: string) => boolean,
   ) {
     this.extraSecrets = extraSecrets;
     const validateSpokenProvider = (raw?: string): VoiceTtsProvider | undefined => {
@@ -213,6 +214,7 @@ export class VoiceService {
     key: string,
     isUrlKey = URL_CONFIG_KEYS.has(key),
   ): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
+    const presentInVault = Boolean(this.hasVaultKey?.(key));
     if (this.vaultSecretResolverAsync) {
       const raw = (await this.vaultSecretResolverAsync(key))?.trim();
       if (raw) {
@@ -232,6 +234,9 @@ export class VoiceService {
         return { present: true, value: resolved };
       }
     }
+    if (presentInVault) {
+      return { present: true, value: undefined };
+    }
     return { present: false, value: undefined };
   }
 
@@ -247,9 +252,13 @@ export class VoiceService {
 
   private lookup(key: string): string | undefined {
     const isUrlKey = URL_CONFIG_KEYS.has(key);
+    const presentInVault = Boolean(this.hasVaultKey?.(key));
     const syncVaultRaw = this.secretResolver?.(key)?.trim();
     if (syncVaultRaw) {
       return failClosedSecretValue(syncVaultRaw, isUrlKey);
+    }
+    if (presentInVault) {
+      return undefined;
     }
     return this.lookupEnv(key);
   }
@@ -830,7 +839,7 @@ export function createVoiceModule(
     manifest: {
       id: 'mod-voice',
       name: 'Voice (STT / TTS / Capture)',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Local microphone push-to-talk with SpeexDSP WASM noise suppression, streaming spoken turns, and OpenAI / ElevenLabs / Deepgram / Google / Azure / Whisper / Piper providers',
       capabilities: [

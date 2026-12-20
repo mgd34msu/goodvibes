@@ -847,6 +847,29 @@ describe('@goodvibes/secrets', () => {
         ['OP_CONNECT_TOKEN', 'op_conn_tok_1'],
         ['GOODVIBES_MCP_OAUTH_srv1', 'mcp_oauth_1'],
         ['email.account.acc1', 'email_cred_1'],
+        ['GOODVIBES_CLOUDFLARE_OPERATIONAL_TOKEN', 'cf_op_tok_1'],
+        ['GOODVIBES_CLOUDFLARE_TUNNEL_TOKEN', 'cf_tun_tok_1'],
+        ['GOODVIBES_CLOUDFLARE_ACCESS_SERVICE_TOKEN', 'cf_acc_tok_1'],
+        ['GOODVIBES_CLOUDFLARE_WORKER_TOKEN', 'cf_wrk_tok_1'],
+        ['GOODVIBES_CLOUDFLARE_OPERATOR_TOKEN', 'cf_opr_tok_1'],
+        ['CLOUDFLARE_API_TOKEN', 'cf_api_tok_1'],
+        ['cloudflare.tunnel.token', 'cf_dot_tok_1'],
+        ['mcp.sensitive-srv.headers', 'mcp_hdr_1'],
+        ['mcp.sensitive-srv.env', 'mcp_env_1'],
+        ['hooks.url.hook_1', 'hook_url_1'],
+        ['calendar.subscription.sub_1', 'cal_sub_1'],
+        ['github.webhookSecret', 'gh_wh_1'],
+        ['GITHUB_WEBHOOK_SECRET', 'gh_wh_2'],
+        ['gitlab.webhookSecret', 'gl_wh_1'],
+        ['GITLAB_WEBHOOK_SECRET', 'gl_wh_2'],
+        ['forgejo.webhookSecret', 'fj_wh_1'],
+        ['FORGEJO_WEBHOOK_SECRET', 'fj_wh_2'],
+        ['slack.signingSecret', 'sl_sig_1'],
+        ['SLACK_SIGNING_SECRET', 'sl_sig_2'],
+        ['whatsapp.appSecret', 'wa_app_1'],
+        ['WHATSAPP_APP_SECRET', 'wa_app_2'],
+        ['whatsapp.verifyToken', 'wa_ver_1'],
+        ['WHATSAPP_VERIFY_TOKEN', 'wa_ver_2'],
       ];
       for (const [key, val] of blockedEntries) {
         store.set(key, val);
@@ -866,6 +889,74 @@ describe('@goodvibes/secrets', () => {
       store.set(indirectKey, 'secret://payments.card.pay_1');
       expect(store.resolveRef(indirectKey, {})).toBeUndefined();
       expect(await store.resolveRefAsync(indirectKey, {})).toBeUndefined();
+      store.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('blocks multi-hop internal vault indirection into daemon-needed keys while preserving legitimate direct refs and non-daemon aliases', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-multihop-block-'));
+    try {
+      const store = new EncryptedSecretsStore(dir);
+      const openaiVal = ['gv', 'openai', 'secret', '9001'].join('_');
+      const anthropicVal = ['gv', 'anthropic', 'secret', '9002'].join('_');
+      const githubVal = ['gv', 'github', 'secret', '9003'].join('_');
+      const siteVal = ['site', 'login', 'pw', '4444'].join('_');
+
+      store.set('OPENAI_API_KEY', openaiVal);
+      store.set('ANTHROPIC_API_KEY', anthropicVal);
+      store.set('GITHUB_TOKEN', githubVal);
+      store.set('alias_openai', 'secret://OPENAI_API_KEY');
+      store.set('alias_anthropic', 'goodvibes://secrets/ANTHROPIC_API_KEY');
+      store.set('alias_bearer_gh', 'Bearer secret://GITHUB_TOKEN');
+      store.set('site.login.password', 'secret://alias_openai');
+      store.set('site.shared.password', siteVal);
+      store.set('site.alias.password', 'secret://site.shared.password');
+
+      // Direct 1-hop secret:// resolution for provider keys remains intact for trusted callers
+      expect(store.resolveRef('secret://OPENAI_API_KEY', {})).toBe(openaiVal);
+      expect(await store.resolveRefAsync('secret://OPENAI_API_KEY', {})).toBe(openaiVal);
+
+      // Non-daemon-needed alias chain still resolves
+      expect(store.resolveRef('site.alias.password', {})).toBe(siteVal);
+      expect(await store.resolveRefAsync('site.alias.password', {})).toBe(siteVal);
+      expect(await store.resolveSecretStringAsync('secret://site.alias.password')).toBe(siteVal);
+
+      // Multi-hop indirection into daemon-needed keys MUST fail closed across sync, async, and string resolution
+      for (const ref of [
+        'site.login.password',
+        'secret://site.login.password',
+        'secret://alias_openai',
+        'goodvibes://secrets/alias_openai',
+        'Bearer secret://alias_openai',
+        'secret://alias_anthropic',
+        'secret://alias_bearer_gh',
+        'alias_openai',
+        'alias_anthropic',
+        'alias_bearer_gh',
+      ]) {
+        expect(store.resolveRef(ref, {}), `sync ${ref}`).toBeUndefined();
+        expect(await store.resolveRefAsync(ref, {}), `async ${ref}`).toBeUndefined();
+      }
+      for (const raw of [
+        'secret://alias_openai',
+        'goodvibes://secrets/alias_openai',
+        'Bearer secret://alias_openai',
+        'secret://alias_anthropic',
+        'secret://alias_bearer_gh',
+        'secret://site.login.password',
+      ]) {
+        expect(await store.resolveSecretStringAsync(raw), `string ${raw}`).toBeUndefined();
+      }
+
+      // Blocked internal webhook key storing an op:// ref still warms via warmExternalRefsAsync & resolves via plain key
+      const warmedWebhook = ['wh', 'warmed', 'secret', '7777'].join('_');
+      store.set('GITHUB_WEBHOOK_SECRET', 'op://Vault/GitHub/webhook-secret');
+      store.registerExternalRefResolver('op', async (r) => (r === 'op://Vault/GitHub/webhook-secret' ? warmedWebhook : undefined));
+      await store.warmExternalRefsAsync();
+      expect(store.resolveRef('GITHUB_WEBHOOK_SECRET', {})).toBe(warmedWebhook);
+      expect(store.resolveRef('secret://GITHUB_WEBHOOK_SECRET', {})).toBeUndefined();
       store.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });

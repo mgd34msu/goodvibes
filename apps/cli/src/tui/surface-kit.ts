@@ -1,4 +1,4 @@
-import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
+import { stripAllAnsi } from './ansi-sanitize.ts';
 import { appendZeroWidthCluster, clampTerminalDimension, createEmptyCell, sanitizeCellChar, type Cell, type Line, type SurfaceLayer } from './cell-grid.ts';
 import { DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS, type TuiThemeTokens } from './themes.ts';
 import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, truncateDisplay } from './width.ts';
@@ -132,7 +132,10 @@ export function tailText(text: string, width: number): string {
 
 export function wrapLines(text: string, width: number): string[] {
   if (width <= 0) return [];
-  const safe = sanitizeDisplayText(text);
+  const safe = stripAllAnsi(text)
+    .replace(/\r\n?/g, '\n')
+    .replace(/\t/g, '  ')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
   if (!safe) return [''];
   const out: string[] = [];
   for (const para of safe.split('\n')) {
@@ -140,24 +143,43 @@ export function wrapLines(text: string, width: number): string[] {
       out.push('');
       continue;
     }
-    const words = para.split(/\s+/);
-    let line = '';
+    if (getDisplayWidth(para) <= width) {
+      out.push(para);
+      continue;
+    }
+    const leadMatch = /^([ ]+)/.exec(para);
+    const rawLead = leadMatch ? leadMatch[1]! : '';
+    const lead = rawLead.length < width ? rawLead : ' '.repeat(Math.max(0, width - 1));
+    const rest = para.slice(rawLead.length);
+    const words = rest.split(/\s+/);
+    let line = lead;
+    let hasWordOnLine = false;
     for (const word of words) {
       if (!word) continue;
-      if (!line) {
-        if (getDisplayWidth(word) <= width) {
+      if (!hasWordOnLine) {
+        const prefixW = getDisplayWidth(line);
+        const avail = Math.max(1, width - prefixW);
+        if (getDisplayWidth(word) <= avail) {
+          line += word;
+          hasWordOnLine = true;
+        } else if (prefixW > 0 && getDisplayWidth(word) <= width) {
+          out.push(line);
           line = word;
+          hasWordOnLine = true;
         } else {
-          out.push(truncateDisplay(word, width));
+          out.push(`${line}${truncateDisplay(word, avail)}`);
+          line = '';
+          hasWordOnLine = false;
         }
       } else if (getDisplayWidth(line) + 1 + getDisplayWidth(word) <= width) {
         line += ` ${word}`;
       } else {
         out.push(line);
         line = getDisplayWidth(word) <= width ? word : truncateDisplay(word, width);
+        hasWordOnLine = true;
       }
     }
-    if (line) out.push(line);
+    if (hasWordOnLine) out.push(line);
   }
   return out.length > 0 ? out : [''];
 }
@@ -258,8 +280,8 @@ export class SurfaceCanvas {
       }
     };
     for (const cluster of segmentGraphemes(safe)) {
-      const w = graphemeDisplayWidth(cluster);
-      if (w <= 0) {
+      const rawW = graphemeDisplayWidth(cluster);
+      if (rawW <= 0) {
         const attachX = cx - 1;
         if (attachX >= 0 && attachX < this.width) {
           const prevCell = row[attachX];
@@ -290,13 +312,15 @@ export class SurfaceCanvas {
         }
         continue;
       }
+      const safeCh = sanitizeCellChar(cluster);
+      const w = Math.max(1, graphemeDisplayWidth(safeCh));
       if (cx >= 0 && cx + w - 1 < this.width) {
         clearOrphanWideAt(cx);
         if (w === 2) clearOrphanWideAt(cx + 1);
         const prev = row[cx]!;
         const nextBg = style.bg !== undefined ? style.bg : prev.bg;
         row[cx] = {
-          char: sanitizeCellChar(cluster),
+          char: safeCh,
           fg: style.fg ?? this.tokens.text,
           bg: nextBg,
           bold: style.bold ?? false,

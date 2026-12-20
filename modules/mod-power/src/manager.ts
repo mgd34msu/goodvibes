@@ -566,7 +566,7 @@ export class PowerManager {
     if (patch.allowOnBattery !== undefined) persistEntries.push(['power.allowOnBattery', this.policy.allowOnBattery]);
     if (patch.inhibitWhileWorking !== undefined) persistEntries.push(['power.inhibitWhileWorking', this.policy.inhibitWhileWorking]);
     if (patch.workInhibitMaxMinutes !== undefined) persistEntries.push(['power.workInhibitMaxMinutes', this.policy.workInhibitMaxMinutes]);
-    if (patch.defaultLeaseTtlMs !== undefined) persistEntries.push(['power.defaultLeaseTtlMs', this.policy.defaultLeaseTtlMs]);
+    if (patch.defaultLeaseTtlMs !== undefined) persistEntries.push(['power.defaultLeaseTtlMs', this.configuredDefaultLeaseTtlMs]);
     if (patch.maxLeaseTtlMs !== undefined) persistEntries.push(['power.maxLeaseTtlMs', this.policy.maxLeaseTtlMs]);
     if (patch.inhibitMode !== undefined) persistEntries.push(['power.inhibitMode', this.policy.inhibitMode]);
     if (patch.remoteEnabled !== undefined) persistEntries.push(['power.remoteEnabled', this.policy.remoteEnabled]);

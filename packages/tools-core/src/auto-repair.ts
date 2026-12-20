@@ -113,19 +113,28 @@ function getSchemaType(schema: JsonSchemaObject | undefined): string | undefined
   return undefined;
 }
 
-export function editDistance(a: string, b: string): number {
+export function editDistance(a: string, b: string, maxDist?: number): number {
   const m = a.length;
   const n = b.length;
+  if (maxDist !== undefined && Math.abs(m - n) > maxDist) {
+    return maxDist + 1;
+  }
   const dp = new Array<number>(n + 1);
   for (let j = 0; j <= n; j += 1) dp[j] = j;
   for (let i = 1; i <= m; i += 1) {
     let prev = dp[0]!;
     dp[0] = i;
+    let rowMin = i;
     for (let j = 1; j <= n; j += 1) {
       const tmp = dp[j]!;
       const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      dp[j] = Math.min(dp[j]! + 1, dp[j - 1]! + 1, prev + cost);
+      const next = Math.min(dp[j]! + 1, dp[j - 1]! + 1, prev + cost);
+      dp[j] = next;
+      if (next < rowMin) rowMin = next;
       prev = tmp;
+    }
+    if (maxDist !== undefined && rowMin > maxDist) {
+      return maxDist + 1;
     }
   }
   return dp[n]!;
@@ -452,8 +461,9 @@ function collectUnknownParametersWalk(
         let closest: string | undefined;
         let closestDist = Number.POSITIVE_INFINITY;
         for (const name of declared) {
-          const d = editDistance(key.toLowerCase(), name.toLowerCase());
           const threshold = Math.max(1, Math.floor(Math.min(key.length, name.length) / 3));
+          if (Math.abs(key.length - name.length) > threshold) continue;
+          const d = editDistance(key.toLowerCase(), name.toLowerCase(), threshold);
           if (d <= threshold && d < closestDist) {
             closest = name;
             closestDist = d;
@@ -552,6 +562,13 @@ export function formatRepairs(
   renameCaseAndAliases(args, schema, repairs);
   relocateVerbosity(args, schema, repairs);
   repairShapesAndScalars(args, schema, repairs, pendingBooleans);
+  // Re-run alias/case normalization & scalar repair after stringified objects/arrays are parsed
+  const beforeSecondPass = repairs.length;
+  renameCaseAndAliases(args, schema, repairs);
+  if (repairs.length > beforeSecondPass) {
+    relocateVerbosity(args, schema, repairs);
+    repairShapesAndScalars(args, schema, repairs, pendingBooleans);
+  }
 
   return { args, repairs, pendingBooleans };
 }

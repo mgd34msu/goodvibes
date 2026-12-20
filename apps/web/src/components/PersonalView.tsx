@@ -784,6 +784,11 @@ export function PersonalView(props: {
                           run: () => runGuardedMutation(
                             (reqClient) => reqClient.call('payments.deleteProfile', { id: c.id }),
                             async () => {
+                              budgetGenRef.current += 1;
+                              payCheckGenRef.current += 1;
+                              setBudgetView(null);
+                              setPayCheckResult('');
+                              setRuleProfileId((prev) => (prev === c.id ? '' : prev));
                               await loadTab();
                               onNotify(`Deleted payment profile ${c.label}`, 'info');
                             },

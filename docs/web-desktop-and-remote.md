@@ -1,53 +1,82 @@
 # WebUI, Desktop App, Remote Access & Cluster Mesh
 
-GoodVibes v4 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`packages/client-runtime`) across the browser, mobile PWA, and the thin Tauri v2 Desktop shell (`apps/desktop`).
+GoodVibes v4.0.0 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, mobile PWA, and the thin Tauri v2 Desktop shell (`apps/desktop`).
 
 ---
 
-## React WebUI & Tauri Desktop Shell
+## React WebUI, Seamless Local Auto-Connect & Tauri Desktop Shell
 
 Launch the built-in web server directly from the daemon:
 
 ```sh
 bun run build:web
-goodvibes web --port 4878
+goodvibes web --port 4878 --open
 ```
 
-Or run the live Vite dev server alongside the daemon:
+Or run the live Vite dev server alongside the daemon during development:
 
 ```sh
 bun run dev:daemon
 bun run dev:web
 ```
 
+### Seamless Local Loopback Browser Auto-Connect
+
+Opening **`http://127.0.0.1:4878/`** from a browser on the same machine connects automatically without manually copying bearer tokens:
+
+- The daemon injects a per-process bootstrap token into the served local HTML (`<meta name="gv-local-bootstrap">`).
+- The WebUI exchanges it via same-origin `POST /api/local-session` with the `x-goodvibes-local-bootstrap` header, `Sec-Fetch-Site: same-origin`, and strict loopback `Host` / `Origin` matching.
+- On Linux, the daemon verifies via `/proc/net/tcp*` that the incoming loopback TCP socket belongs to the same OS UID as the daemon before minting an `HttpOnly; SameSite=Strict` session cookie (failing closed to explicit bearer-token sign-in whenever peer-UID verification is unavailable or relayed).
+
 ### Workspaces & 100% Web/Desktop Parity
 
-- **Chat**: Streaming markdown, syntax highlighting, attachments, queued follow-ups, mid-turn steering (`Ctrl+Enter`), approval cards, Provider-first `ModelPicker` (with persisted defaults & reasoning effort), and branch compare drawer.
-- **Developer Cockpit**: Active-only **Fleet** orchestration DAG, multi-file **Diff Multibuffer** with hunk staging/reversion, **Multi-tab xterm VT100 PTY**, and **Embedded Live Preview** with dev-server port scanning.
-- **Work**: Projects, Git worktrees, tasks, CI Watch, and GitHub/GitLab/Forgejo/Linear/Jira integrations.
-- **Library**: Persistent Memory, Knowledge Wiki/Graphs, Skills, Hooks, Prompt Templates, and Bookmarks.
+- **Chat**: Streaming markdown, syntax highlighting, attachments, queued follow-ups, mid-turn steering (`Ctrl+Enter`), approval cards, Provider-first `ModelPicker` (with persisted defaults & reasoning effort), `CompactionRestoreCard`, `AttemptComparison`, `ArtifactsPanel`, and `BranchCompareDrawer`.
+- **Developer Cockpit**: Active-only **Fleet** orchestration DAG, multi-file **Diff Multibuffer** with hunk staging/reversion, **Multi-tab xterm VT100 PTY**, and **Embedded Live Preview** with dev-server port scanning and scoped preview tunnels.
+- **Work & Automation**: Projects, Git worktrees, tasks, CI Watch, GitHub/GitLab/Forgejo/Linear/Jira integrations, plus **Automation** (schedules, workflows, watchers, triggers).
+- **Library**: Persistent Memory (with provenance chips & consolidation receipts), Knowledge Wiki/Map/Packet panels, Skills, Hooks, Prompt Templates, and Bookmarks.
 - **Personal**: Calendar, Email, Occasions, Check-ins, Voice, Home Assistant, and tokenized Payments.
-- **Places**: Remote Access, Paired Devices, Peer Links, Cloudflare Tunnel, Tailscale, SSH Hosts, and Cluster Mesh nodes.
-- **Settings & `Ctrl+K` Command Palette**: Providers & OAuth subscriptions, Autonomy Slider, Modules, Permissions, Migration, and Support Bundle export.
+- **Places & Infra**: Remote Access, Paired Devices, Peer Links, Cloudflare Zero Trust, Tailscale, SSH Hosts, Cluster Mesh nodes, and Multi-Host status.
+- **Phone Node**: Durable remote phone command dispatch (`PhoneNodeView` backed by SQLite `PhoneCommandStore`).
+- **Settings & `Ctrl+K` Command Palette**: Providers & OAuth subscriptions, 6-stop Autonomy Slider, Modules, Permissions, Migration, and Support Bundle export.
 
 The Tauri v2 Desktop shell (`apps/desktop/src-tauri`) wraps `apps/web` with strict loopback discovery, hardened CSP (`tauri.conf.json`), validated `goodvibes://` deep links, and zero duplicated UI logic.
 
 ---
 
-## Device Pairing & Authentication
+## Multi-Host Connection Pool (`@goodvibes/client-runtime`)
 
-- **Local Owner Auth**: Daemon writes a `0600` bearer token to `~/.goodvibes/v4/daemon.json` and verifies tokens in constant time.
-- **Scoped QR Device Pairing**: Generate short-lived, single-use, rate-limited pairing codes (`goodvibes pair` or WebUI **Settings → Remote / Devices**) and scan with the built-in mobile QR scanner (`PairingQrScanner`).
-- **Step-Up Authentication & Origin Validation**: Sensitive admin RPCs enforce step-up verification, and WebSocket upgrades / cookie logouts validate `Origin` strictly against allowed loopback and configured remote origins.
+`MultiEnvironmentConnectionPool` (`packages/client-runtime/src/pool.ts`) lets the WebUI, Desktop app, and CLI (`/hosts`) stay connected to multiple named GoodVibes daemons simultaneously:
+
+- Maintains a **6-tier route selector** per host (`MultiRouteSelector`) dynamically updated from cluster membership and reachability probes across direct loopback, LAN, Tailscale, Cloudflare Zero Trust, SSH, and E2EE relay endpoints.
+- Tracks host power states (`online`, `sleeping`, `offline`, `unknown`) and automatically skips sleeping or offline machines during connect and wake/resume cycles.
+- Binds credentials strictly to each host's canonical endpoint identities so tokens and relay keys are never leaked across environments.
 
 ---
 
-## Remote Access & Tunnels
+## Device Pairing, Phone Node & WebAuthn Passkey Step-Up
+
+- **Local Owner Auth**: Daemon writes a `0600` bearer token to `~/.goodvibes/v4/daemon.json` and verifies tokens in constant time.
+- **Scoped QR Device Pairing**: Generate short-lived, single-use, rate-limited pairing codes (`goodvibes pair` or WebUI **Settings → Remote / Devices**) and scan with the built-in mobile QR scanner (`PairingQrScanner`).
+- **Phone Node (`PhoneNodeView` + `PhoneCommandStore`)**: Dispatches typed commands to paired mobile devices and persists pending commands, expirations, and execution results in SQLite (`daemon_phone_commands`) across daemon restarts.
+- **WebAuthn Passkey Step-Up (`modules/mod-remote-access/src/step-up-webauthn.ts`)**: High-privilege remote RPCs require hardware/platform passkey step-up verification supporting **EC2 `ES256` (P-256)**, **OKP `EdDSA` (Ed25519)**, and **RSA `RS256`**, backed by bounded CBOR decoding, `rpIdHash` / `UP` / `UV` flag checks, and monotonic `signCount` clone detection.
+- **Per-Principal Isolation & Origin Validation**: Owner, paired device, restricted device, peer-link, and session-scoped principals are strictly isolated across HTTP, WebSocket, SSE, and RPC streams, with strict `Origin` checks on WebSocket upgrades and cookie logouts.
+
+---
+
+## Remote Access, E2EE Noise-NK Relay & Tunnels
 
 Enable only the remote transport modules you need via `/modules` or **Settings → Modules**:
 
-- **E2EE Remote Relay (`mod-remote-access`)**: End-to-end encrypted relay channel for reaching your local daemon from phones or laptops without exposing plaintext traffic to relay infrastructure.
-- **Cloudflare Tunnel Control Plane (`mod-cloudflare`)**: Manage `cloudflared` named/quick tunnels, custom hostnames, and reachability health directly from GoodVibes.
+- **Zero-Knowledge E2EE Noise-NK Relay (`@goodvibes/relay-protocol`, `mod-remote-access`)**:
+  - Connects remote browsers, phones, and laptops to a local daemon through an untrusted relay without exposing plaintext traffic.
+  - Uses a Noise-NK-shaped handshake supporting both **P-256** and **X25519** key agreements, **`aes-256-gcm`** and **`chacha20-poly1305`** AEAD cipher suites, transcript- and counter-bound AAD on every frame for replay protection, and a deterministic **SAS verification code** (`channel.verificationCode`) to verify peer identity out of band.
+  - Self-host your own relay anywhere with:
+    ```sh
+    goodvibes relay serve --hostname 0.0.0.0 --port 4880
+    ```
+- **Cloudflare Zero Trust (`mod-cloudflare`)**:
+  - Manages `cloudflared` named and quick tunnels, custom hostnames, and reachability health directly from GoodVibes.
+  - Supports **Cloudflare Access** Zero Trust policies with `RS256`/`ES256` Access JWT verification, coalesced JWKS caching, and redirect-safe `CF-Access-Client-Id` / `CF-Access-Client-Secret` service-token forwarding (preventing credential leaks across cross-origin or HTTP-downgrade redirects).
 - **Tailscale (`mod-tailscale`)**: Tailnet status, peer discovery, and Tailscale Serve/Funnel integration.
 - **Peer Links (`mod-peer-links`)**: Scoped cross-owner/peer daemon links with monotonic permission ceilings (`session.tightenCeiling`) and restricted worktree controls.
 
@@ -55,5 +84,8 @@ Enable only the remote transport modules you need via `/modules` or **Settings �
 
 ## Multi-Machine Cluster Mesh & Power Management
 
-- **Cluster Mesh (`mod-cluster`)**: Discover, authenticate, and coordinate tasks across multiple GoodVibes daemons over an authenticated mesh transport with heartbeat health, capability routing, and remote job dispatch.
-- **Power Management (`mod-power`)**: Prevent sleep during long-running autonomous turns/fleet runs (`systemd-inhibit` / `caffeinate`) and monitor battery/AC status.
+- **Cluster Mesh (`mod-cluster`)**: Connects multiple GoodVibes daemons into an authenticated multi-machine mesh featuring:
+  - Cryptographic group membership, sealed envelopes, key-epoch rotation, and revocation handling.
+  - Leader election with fencing monotonicity and CRDT-based authority and configuration replication.
+  - Live heartbeat health, capability-based job routing (`/cluster route <capability...>`), and remote dispatch.
+- **Power Management (`mod-power`)**: Prevents OS sleep during long-running autonomous turns and fleet runs (`systemd-inhibit` / `caffeinate`) and reports battery/AC power state to the cluster and connection pool.

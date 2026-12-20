@@ -2070,7 +2070,13 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       || lower.startsWith('remote.relay.')
       || lower.startsWith('email.account.')
       || lower.startsWith('calendar.account.')
+      || lower.startsWith('calendar.subscription.')
       || lower.startsWith('channels.')
+      || lower.startsWith('mcp.')
+      || lower.startsWith('hooks.url.')
+      || lower.startsWith('cloudflare.')
+      || lower === 'cloudflare_api_token'
+      || lower.startsWith('goodvibes_cloudflare_')
       || lower === 'goodvibes_relay_identity'
       || lower === 'goodvibes_cluster_group_material'
       || lower === 'goodvibes_daemon_token'
@@ -2081,6 +2087,28 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       || lower === 'op_service_account_token'
       || lower === 'op_connect_token'
       || lower.startsWith('op_session_')
+      || lower === 'github.webhooksecret'
+      || lower === 'github_webhook_secret'
+      || lower === 'gitlab.webhooksecret'
+      || lower === 'gitlab_webhook_secret'
+      || lower === 'forgejo.webhooksecret'
+      || lower === 'forgejo_webhook_secret'
+      || lower === 'slack.signingsecret'
+      || lower === 'slack_signing_secret'
+      || lower === 'whatsapp.appsecret'
+      || lower === 'whatsapp_app_secret'
+      || lower === 'whatsapp.verifytoken'
+      || lower === 'whatsapp_verify_token'
+    );
+  }
+
+  private static isDaemonNeededKey(key: string): boolean {
+    const trimmed = key.trim();
+    if (!trimmed) return false;
+    return (
+      classifyCredentialScope(trimmed)?.scope === 'daemon-needed'
+      || classifyCredentialScope(trimmed.toUpperCase())?.scope === 'daemon-needed'
+      || classifyCredentialScope(trimmed.toLowerCase())?.scope === 'daemon-needed'
     );
   }
 
@@ -2222,6 +2250,9 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       if (depth >= MAX_INTERNAL_REF_DEPTH) return undefined;
       const normalizedKey = internalKey.trim();
       if (!normalizedKey) return undefined;
+      // Block chained/multi-hop internal vault indirection into `daemon-needed` keys
+      // (e.g. `site.login.password = "secret://alias"` -> `alias = "secret://OPENAI_API_KEY"`).
+      if (depth >= 1 && EncryptedSecretsStore.isDaemonNeededKey(normalizedKey)) return undefined;
       if (visited?.has(normalizedKey)) return undefined;
       const nextVisited = new Set(visited);
       nextVisited.add(normalizedKey);
@@ -2404,6 +2435,9 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       if (depth >= MAX_INTERNAL_REF_DEPTH) return undefined;
       const normalizedKey = internalKey.trim();
       if (!normalizedKey) return undefined;
+      // Block chained/multi-hop internal vault indirection into `daemon-needed` keys
+      // (e.g. `site.login.password = "secret://alias"` -> `alias = "secret://OPENAI_API_KEY"`).
+      if (depth >= 1 && EncryptedSecretsStore.isDaemonNeededKey(normalizedKey)) return undefined;
       if (visited?.has(normalizedKey)) return undefined;
       const nextVisited = new Set(visited);
       nextVisited.add(normalizedKey);
@@ -2483,6 +2517,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       : options;
 
     const candidates = new Set<string>();
+    const vaultDirectWarmKeys = new Set<string>();
     const shouldWarmVaultValue = (rawVal: string): boolean => {
       const trimmed = rawVal.trim();
       return (
@@ -2498,7 +2533,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
         const key = rawKey.trim();
         if (!key) continue;
         candidates.add(key);
-        // If `key` is a plain key shadowed by `env`, also warm `secret://${key}` directly so
+        // If `key` is a plain key shadowed by `env`, also warm its vault entry directly so
         // vault-stored external refs are warmed even when `env` defines the same key.
         if (
           extractUriScheme(key) === null
@@ -2508,14 +2543,14 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
           const envVal = Object.hasOwn(env, key) && typeof env[key] === 'string' ? env[key]!.trim() : '';
           const vaultVal = this.entries[key]!.value.trim();
           if (envVal.length > 0 && vaultVal !== envVal && shouldWarmVaultValue(vaultVal)) {
-            candidates.add(`secret://${key}`);
+            vaultDirectWarmKeys.add(key);
           }
         }
       }
     } else {
       for (const [key, entry] of Object.entries(this.entries)) {
         if (shouldWarmVaultValue(entry.value)) {
-          candidates.add(`secret://${key}`);
+          vaultDirectWarmKeys.add(key);
         }
       }
       for (const [envKey, envVal] of Object.entries(env)) {
@@ -2526,21 +2561,31 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
           ? this.entries[envKey]
           : undefined;
         // Skip duplicate work if the vault entry already queued the exact same raw ref string
-        if (vaultEntry && vaultEntry.value.trim() === trimmedEnv && candidates.has(`secret://${envKey}`)) {
+        if (vaultEntry && vaultEntry.value.trim() === trimmedEnv && vaultDirectWarmKeys.has(envKey)) {
           continue;
         }
         candidates.add(envKey);
       }
     }
-    await Promise.all(
-      [...candidates].map(async (key) => {
+    await Promise.all([
+      ...[...candidates].map(async (key) => {
         try {
           await this.resolveRefAsync(key, env, effectiveOptions);
         } catch {
           // Best-effort warming: individual external ref failures do not abort warming other keys
         }
       }),
-    );
+      ...[...vaultDirectWarmKeys].map(async (key) => {
+        try {
+          const stored = this.get(key);
+          if (stored !== undefined) {
+            await this.dereferenceIfRegisteredExternalRef(stored, effectiveOptions, 1, new Set([key]));
+          }
+        } catch {
+          // Best-effort warming: individual external ref failures do not abort warming other keys
+        }
+      }),
+    ]);
   }
 
   /**
@@ -2598,7 +2643,7 @@ export function createSecretsModule(
     manifest: {
       id: 'core-secrets',
       name: 'Encrypted Secrets Store',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'core',
       description: 'AES-256-GCM encrypted at-rest credential store with scope-registry enforcement',
       capabilities: ['secrets.set', 'secrets.list', 'secrets.has', 'secrets.delete'],

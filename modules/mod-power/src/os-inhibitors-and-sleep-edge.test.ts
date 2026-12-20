@@ -1336,4 +1336,138 @@ describe('mod-power: Cycle 8 hardening (#44, #45, #58, #59)', () => {
     expect(offReasons[0]).toContain('root');
     stop?.();
   });
+
+  test('Linux logind seam dynamically falls back when systemd-inhibit (< 257) rejects --no-ask-password', async () => {
+    const seenProbeArgvs: string[][] = [];
+    const seenSpawnArgvs: string[][] = [];
+    const stubChild = createStubChild(7101);
+    const seam = createLinuxLogindSeam({
+      whichFn: (bin) => (bin === 'systemd-inhibit' ? '/usr/bin/systemd-inhibit' : null),
+      runCommand: async (argv) => {
+        seenProbeArgvs.push([...argv]);
+        if (argv.includes('--no-ask-password')) {
+          return { exitCode: 1, stdout: '', stderr: "systemd-inhibit: unrecognized option '--no-ask-password'", timedOut: false };
+        }
+        return { exitCode: 0, stdout: '', stderr: '', timedOut: false };
+      },
+      spawnInhibitor: (_cmd, argv) => {
+        seenSpawnArgvs.push([...argv]);
+        return stubChild.handle;
+      },
+      startProbeMs: 0,
+    });
+
+    expect(await seam.isAvailable()).toBe(true);
+    expect(seenProbeArgvs).toEqual([
+      ['/usr/bin/systemd-inhibit', '--list', '--no-legend', '--no-ask-password'],
+      ['/usr/bin/systemd-inhibit', '--list', '--no-legend'],
+    ]);
+
+    const handle = await seam.inhibit({ classes: ['sleep'], who: 'GoodVibes', why: 'work' });
+    expect(handle).not.toBeNull();
+    expect(seenSpawnArgvs).toHaveLength(1);
+    expect(seenSpawnArgvs[0]).not.toContain('--no-ask-password');
+    expect(seenSpawnArgvs[0]?.[seenSpawnArgvs[0].length - 1]).toBe('cat');
+    await handle!.release();
+
+    // Lazy probe when inhibit() is called without prior isAvailable()
+    const lazySpawnArgvs: string[][] = [];
+    const lazyChild = createStubChild(7102);
+    const lazySeam = createLinuxLogindSeam({
+      whichFn: (bin) => (bin === 'systemd-inhibit' ? '/usr/bin/systemd-inhibit' : null),
+      runCommand: async (argv) => {
+        if (argv.includes('--no-ask-password')) {
+          return { exitCode: 1, stdout: '', stderr: "unrecognized option '--no-ask-password'", timedOut: false };
+        }
+        return { exitCode: 0, stdout: '', stderr: '', timedOut: false };
+      },
+      spawnInhibitor: (_cmd, argv) => {
+        lazySpawnArgvs.push([...argv]);
+        if (argv.includes('--no-ask-password')) {
+          const failing = createStubChild(7103);
+          failing.exit(1);
+          return failing.handle;
+        }
+        return lazyChild.handle;
+      },
+      startProbeMs: 0,
+    });
+    const lazyHandle = await lazySeam.inhibit({ classes: ['idle'], who: 'GoodVibes', why: 'work' });
+    expect(lazyHandle).not.toBeNull();
+    expect(lazySpawnArgvs).toHaveLength(2);
+    expect(lazySpawnArgvs[0]).toContain('--no-ask-password');
+    expect(lazySpawnArgvs[1]).not.toContain('--no-ask-password');
+    await lazyHandle!.release();
+  });
+
+  test('Linux and macOS orphan reapers reap recycled-selfPid predecessor orphans while sparing own children', async () => {
+    const killedLinux: number[] = [];
+    const linuxReaped = await reapOrphanedLinuxPowerChildren('GoodVibes', {
+      selfPid: 500,
+      listProcesses: () => [
+        // Own current process entry (live startTime = 9000)
+        { pid: 500, args: 'goodvibes-daemon', startTime: '9000' },
+        // Predecessor child whose PID happened to match recycled selfPid=500 (ownerStartTime 1000 != 9000) -> MUST REAP
+        {
+          pid: 1101,
+          args: 'systemd-inhibit --what=sleep --who=GoodVibes [owner-pid 500] --why=work cat',
+          ownerPidEnv: 500,
+          ownerStartTime: '1000',
+          startTime: '1050',
+        },
+        // Legacy predecessor child without ownerStartTime, started before selfPid=500 (startTime 2000 < 9000) -> MUST REAP
+        {
+          pid: 1102,
+          args: 'systemd-inhibit --what=idle --who=GoodVibes [owner-pid 500] --why=work cat',
+          startTime: '2000',
+        },
+        // Current process's own child (matching ownerStartTime 9000, started at 9050) -> MUST SPARE
+        {
+          pid: 1103,
+          args: 'systemd-inhibit --what=sleep --who=GoodVibes [owner-pid 500] --why=work cat',
+          ownerPidEnv: 500,
+          ownerStartTime: '9000',
+          startTime: '9050',
+        },
+        // Current process's own child without start-time metadata -> MUST SPARE
+        {
+          pid: 1104,
+          args: 'systemd-inhibit --what=sleep --who=GoodVibes [owner-pid 500] --why=work cat',
+        },
+      ],
+      isAlive: (pid) => pid === 500,
+      kill: (pid) => { killedLinux.push(pid); },
+    });
+    expect(linuxReaped).toBe(2);
+    expect(killedLinux).toEqual([1101, 1102]);
+
+    const killedDarwin: number[] = [];
+    const darwinReaped = await reapOrphanedDarwinSleepWatchers({
+      selfPid: 500,
+      listProcesses: () => [
+        { pid: 500, args: 'goodvibes-daemon', startTime: '9000' },
+        // Recycled selfPid predecessor watcher (ownerStart 1000 != 9000) -> MUST REAP
+        {
+          pid: 2101,
+          args: '/usr/bin/log stream --style ndjson --predicate process == "kernel" AND NOT (eventMessage == "GoodvibesSleepWatchOwner500:1000")',
+          startTime: '1005',
+        },
+        // Own watcher (ownerStart 9000 == 9000) -> MUST SPARE
+        {
+          pid: 2102,
+          args: '/usr/bin/log stream --style ndjson --predicate process == "kernel" AND NOT (eventMessage == "GoodvibesSleepWatchOwner500:9000")',
+          startTime: '9001',
+        },
+        // Own legacy watcher without start-time metadata -> MUST SPARE
+        {
+          pid: 2103,
+          args: '/usr/bin/log stream --style ndjson --predicate process == "kernel" AND NOT (eventMessage == "GoodvibesSleepWatchOwner500")',
+        },
+      ],
+      isAlive: (pid) => pid === 500,
+      kill: (pid) => { killedDarwin.push(pid); },
+    });
+    expect(darwinReaped).toBe(1);
+    expect(killedDarwin).toEqual([2101]);
+  });
 });

@@ -574,8 +574,8 @@ export function roleLinesToCells(roleLines: readonly RoleLine[], isLight = false
         ) {
           continue;
         }
-        const w = graphemeDisplayWidth(cluster);
-        if (w === 0) {
+        const rawW = graphemeDisplayWidth(cluster);
+        if (rawW === 0) {
           // Attach combining mark / VS16 / ZWJ to preceding lead cell (bounded length & O(1))
           if (cells.length > 0) {
             const last = cells[cells.length - 1]!;
@@ -607,11 +607,12 @@ export function roleLinesToCells(roleLines: readonly RoleLine[], isLight = false
           }
           continue;
         }
+        const safeCh = sanitizeCellChar(cluster);
+        const w = Math.max(1, graphemeDisplayWidth(safeCh));
         if (width !== undefined && cells.length + w > width) {
           lineOverflow = true;
           break;
         }
-        const safeCh = sanitizeCellChar(cluster);
         cells.push({
           char: safeCh,
           fg: style.fg,

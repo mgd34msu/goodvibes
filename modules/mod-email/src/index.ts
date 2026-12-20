@@ -118,6 +118,8 @@ export interface EmailTransportOptions {
   readonly smtpSocketFactory?: ((host: string, port: number, implicitTls: boolean) => Promise<net.Socket | tls.TLSSocket>) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+  readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+  readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
 }
 
 const VALID_FOLDERS = new Set<EmailFolder>(['inbox', 'sent', 'drafts']);
@@ -1302,6 +1304,16 @@ export async function fetchRecentViaImap(config: {
                 if (!/^A2\s+OK\b/i.test(sStatus)) {
                   throw new Error(`IMAP SELECT INBOX failed during fallback: ${redactLocalText(sStatus || 'missing tagged response', [config.pass])}`);
                 }
+                const fallbackSelMeta = parseImapSelectMetadata(s);
+                if (
+                  selMeta.uidValidity !== undefined
+                  && fallbackSelMeta.uidValidity !== undefined
+                  && fallbackSelMeta.uidValidity !== selMeta.uidValidity
+                ) {
+                  throw new Error(
+                    `IMAP UIDVALIDITY rotated during fallback reconnect (${selMeta.uidValidity} -> ${fallbackSelMeta.uidValidity}); aborting stale UID fallback`,
+                  );
+                }
               } catch (connErr) {
                 closeFallback();
                 transientErr = connErr;
@@ -1317,6 +1329,7 @@ export async function fetchRecentViaImap(config: {
               const sChunks = await fallbackIo.readImapChunksUntilTag('A3');
               let singleStatusLine = '';
               let sawFetch = false;
+              let inFetch = false;
               let metaBuffer = '';
               let prevNonBodyLiteral = false;
               let hdrRaw = '';
@@ -1329,6 +1342,20 @@ export async function fetchRecentViaImap(config: {
                 }
                 if (/^\*\s+\d+\s+FETCH\b/i.test(c.line)) {
                   sawFetch = true;
+                  inFetch = true;
+                  metaBuffer = '';
+                  prevNonBodyLiteral = false;
+                } else if (!inFetch) {
+                  // Ignore RFC 3501 unsolicited untagged responses (e.g. `* N EXISTS`, `* N EXPUNGE`, `* OK [ALERT]`)
+                  // arriving before `* <seq> FETCH (...)`.
+                  continue;
+                } else if (
+                  !prevNonBodyLiteral
+                  && /^\*\s+(?:\d+\s+(?:EXISTS|RECENT|EXPUNGE)|OK|NO|BAD|BYE|FLAGS|CAPABILITY)\b/i.test(c.line)
+                ) {
+                  // Unsolicited untagged response after FETCH completed; do not append into FETCH metadata.
+                  inFetch = false;
+                  continue;
                 }
                 const sep = metaBuffer.length === 0 || prevNonBodyLiteral ? '' : ' ';
                 if (c.literal !== undefined) {
@@ -1648,7 +1675,41 @@ export class EmailService {
   readonly supervisor: InboundMailSupervisor;
   private readonly disposeController = new AbortController();
   private readonly inFlightAccountSyncs = new Map<string, SingleFlightEntry<{ readonly synced: number; readonly provider: EmailAccountProvider }>>();
+  private readonly accountPollBackoff = new Map<string, { consecutiveFailures: number; nextEligibleAt: number }>();
+  private autoSyncCursor = 0;
   private disposed = false;
+
+  private hasSessionsTable(): boolean {
+    try {
+      const row = this.db.query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions' LIMIT 1",
+      ).get();
+      return row !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  hasSessionVerifier(): boolean {
+    return this.transport?.isKnownSession !== undefined || this.hasSessionsTable();
+  }
+
+  isVerifiedSession(sessionId: string): boolean {
+    if (this.transport?.isKnownSession) {
+      return Boolean(this.transport.isKnownSession(sessionId));
+    }
+    if (this.hasSessionsTable()) {
+      try {
+        const row = this.db.query<{ status: string }, [string]>(
+          'SELECT status FROM sessions WHERE id = ?',
+        ).get(sessionId);
+        return row !== null && row.status !== 'closed';
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
 
   constructor(
     private readonly db: Database,
@@ -1705,29 +1766,68 @@ export class EmailService {
   /** Start background inbound polling across all registered email accounts via InboundMailSupervisor. */
   startAutoSync(intervalMs = 60_000): void {
     if (this.disposed) return;
+    const clampedInterval = Math.max(15_000, Number.isFinite(intervalMs) ? Math.floor(intervalMs) : 60_000);
     const perAccountTimeoutMs = MAIL_SESSION_DEADLINE_MS + 5_000;
-    this.supervisor.startPolling(intervalMs, async (tickSignal) => {
-      for (const acc of this.accounts.listAccounts()) {
-        if (this.disposed || tickSignal.aborted) break;
-        const accAc = new AbortController();
-        const onTickAbort = (): void => {
-          try { accAc.abort(tickSignal.reason ?? new Error('Inbound mail tick aborted')); } catch { /* ignore */ }
-        };
-        if (tickSignal.aborted) break;
-        tickSignal.addEventListener('abort', onTickAbort, { once: true });
-        const timer = setTimeout(() => {
-          try { accAc.abort(new Error(`Account "${acc.id}" sync exceeded overall deadline (${perAccountTimeoutMs}ms)`)); } catch { /* ignore */ }
-        }, perAccountTimeoutMs);
-        (timer as unknown as { unref?: () => void }).unref?.();
-        try {
-          await this.syncAccount(acc.id, 20, accAc.signal);
-        } catch {
-          // Isolate per-account timeouts/errors so sibling accounts keep syncing
-        } finally {
-          clearTimeout(timer);
-          tickSignal.removeEventListener('abort', onTickAbort);
-        }
+    const MAX_CONCURRENT_ACCOUNT_SYNCS = 3;
+    this.supervisor.startPolling(clampedInterval, async (tickSignal) => {
+      const allAccounts = this.accounts.listAccounts();
+      if (allAccounts.length === 0) return;
+      // Clean backoff entries for removed accounts
+      const liveIds = new Set(allAccounts.map((a) => a.id));
+      for (const staleId of this.accountPollBackoff.keys()) {
+        if (!liveIds.has(staleId)) this.accountPollBackoff.delete(staleId);
       }
+      // Rotate starting offset every tick so hanging accounts can never starve later accounts
+      const startOffset = this.autoSyncCursor % allAccounts.length;
+      this.autoSyncCursor = (startOffset + 1) % allAccounts.length;
+      const rotated = [
+        ...allAccounts.slice(startOffset),
+        ...allAccounts.slice(0, startOffset),
+      ];
+      const now = Date.now();
+      // Prioritize healthy/due accounts before backed-off failing accounts
+      const eligible = rotated.filter((acc) => {
+        const st = this.accountPollBackoff.get(acc.id);
+        return !st || now >= st.nextEligibleAt;
+      });
+      const queue = eligible.length > 0 ? eligible : rotated;
+      let nextIdx = 0;
+      const workerCount = Math.min(MAX_CONCURRENT_ACCOUNT_SYNCS, queue.length);
+      const runWorker = async (): Promise<void> => {
+        while (!this.disposed && !tickSignal.aborted) {
+          const idx = nextIdx;
+          nextIdx += 1;
+          if (idx >= queue.length) break;
+          const acc = queue[idx]!;
+          const accAc = new AbortController();
+          const onTickAbort = (): void => {
+            try { accAc.abort(tickSignal.reason ?? new Error('Inbound mail tick aborted')); } catch { /* ignore */ }
+          };
+          if (tickSignal.aborted) break;
+          tickSignal.addEventListener('abort', onTickAbort, { once: true });
+          const timer = setTimeout(() => {
+            try { accAc.abort(new Error(`Account "${acc.id}" sync exceeded overall deadline (${perAccountTimeoutMs}ms)`)); } catch { /* ignore */ }
+          }, perAccountTimeoutMs);
+          (timer as unknown as { unref?: () => void }).unref?.();
+          try {
+            await this.syncAccount(acc.id, 20, accAc.signal);
+            this.accountPollBackoff.delete(acc.id);
+          } catch {
+            // Isolate per-account timeouts/errors and back off repeatedly failing accounts so healthy accounts never starve
+            const prev = this.accountPollBackoff.get(acc.id);
+            const failures = (prev?.consecutiveFailures ?? 0) + 1;
+            const backoffMs = Math.min(15 * 60_000, clampedInterval * (2 ** Math.min(failures - 1, 4)));
+            this.accountPollBackoff.set(acc.id, {
+              consecutiveFailures: failures,
+              nextEligibleAt: Date.now() + backoffMs,
+            });
+          } finally {
+            clearTimeout(timer);
+            tickSignal.removeEventListener('abort', onTickAbort);
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
     });
   }
 
@@ -2104,7 +2204,7 @@ export class EmailService {
       sizeBytes: r.size_bytes,
       createdAt: r.created_at,
     }));
-    if (normalizedSessionId && attachments.length > 0) {
+    if (normalizedSessionId && attachments.length > 0 && this.isVerifiedSession(normalizedSessionId)) {
       const parent = this.db.query<{ folder: string; from_addr: string }, [string]>(
         'SELECT folder, from_addr FROM mod_emails WHERE id = ?',
       ).get(emailId);
@@ -2125,7 +2225,7 @@ export class EmailService {
       [string]
     >('SELECT * FROM mod_email_attachments WHERE id = ?').get(attachmentId);
     if (!r) throw new Error(`Email attachment not found: ${attachmentId}`);
-    if (normalizedSessionId) {
+    if (normalizedSessionId && this.isVerifiedSession(normalizedSessionId)) {
       this.exposure?.record(normalizedSessionId, 'email', `attachment:${r.filename}`);
       const ct = r.content_type.trim().toLowerCase().split(';')[0] ?? '';
       const fn = r.filename.trim().toLowerCase();
@@ -2209,7 +2309,7 @@ export class EmailService {
       [string]
     >('SELECT * FROM mod_emails WHERE thread_id = ? ORDER BY received_at ASC').all(threadId);
     return rows.map((r) => {
-      if (normalizedSessionId && r.folder === 'inbox') {
+      if (normalizedSessionId && r.folder === 'inbox' && this.isVerifiedSession(normalizedSessionId)) {
         this.exposure?.record(normalizedSessionId, 'email', r.from_addr);
         this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', r.from_addr, `${r.from_addr}\n${r.subject}\n${r.body}`);
       }
@@ -2688,9 +2788,18 @@ export class EmailService {
         if (!msg) continue;
         const headers = msg.payload?.headers ?? [];
         const hdr = (n: string): string => headers.find((h) => h.name?.toLowerCase() === n)?.value ?? '';
-        const fullBody = truncatedFallback
-          ? (msg.snippet ? `${msg.snippet}\n\n[Truncated: full message exceeded 512 KiB sync limit]` : '[Truncated: full message exceeded 512 KiB sync limit]')
-          : extractGmailBody(msg.payload, msg.snippet);
+        let fullBody: string;
+        if (truncatedFallback) {
+          fullBody = msg.snippet
+            ? `${msg.snippet}\n\n[Truncated: full message exceeded 512 KiB sync limit]`
+            : '[Truncated: full message exceeded 512 KiB sync limit]';
+        } else {
+          try {
+            fullBody = extractGmailBody(msg.payload, msg.snippet);
+          } catch {
+            fullBody = msg.snippet ?? '';
+          }
+        }
         const externalId = `gmail_${rawId}`;
         const extKey = `ext_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
         const beforeCount = this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0;
@@ -2792,7 +2901,7 @@ export class EmailService {
     >('SELECT * FROM mod_emails WHERE (? IS NULL OR folder = ?) ORDER BY received_at DESC LIMIT ?')
       .all(folder ?? null, folder ?? null, clampedLimit);
     return rows.map((r) => {
-      if (normalizedSessionId && r.folder === 'inbox') {
+      if (normalizedSessionId && r.folder === 'inbox' && this.isVerifiedSession(normalizedSessionId)) {
         this.exposure?.record(normalizedSessionId, 'email', r.from_addr);
         this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', r.from_addr, `${r.from_addr}\n${r.subject}\n${r.body}`);
       }
@@ -2812,7 +2921,7 @@ export class EmailService {
       [string]
     >('SELECT * FROM mod_emails WHERE id = ?').get(id);
     if (!r) throw new Error(`Email not found: ${id}`);
-    if (normalizedSessionId && r.folder === 'inbox') {
+    if (normalizedSessionId && r.folder === 'inbox' && this.isVerifiedSession(normalizedSessionId)) {
       this.exposure?.record(normalizedSessionId, 'email', r.from_addr);
       this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', r.from_addr, `${r.from_addr}\n${r.subject}\n${r.body}`);
     }
@@ -3032,7 +3141,7 @@ export function createEmailModule(
     manifest: {
       id: 'mod-email',
       name: 'Email (IMAP/SMTP/Gmail)',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'channel',
       description: 'Read, sync (IMAP/Gmail), and send (SMTP TLS/STARTTLS/Gmail) email with inbound exposure tainting and redaction',
       capabilities: [
@@ -3051,13 +3160,23 @@ export function createEmailModule(
           throw new Error(`Refused ${method}: sessionId cannot be empty or whitespace-only.`);
         }
         const normalized = normalizeEmailSessionId(sessionId);
-        // Fail closed: ALWAYS invoke isNonOwnerSession even when sessionId is omitted.
-        if (transport?.isNonOwnerSession?.(normalized ?? '')) {
+        const callerSessionId = normalizeEmailSessionId(transport?.resolveCallerSessionId?.());
+        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
           throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session${normalized ? ` "${normalized}"` : ''} cannot access private owner email.`,
+            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
           );
         }
-        return normalized;
+        const effectiveSessionId = normalized ?? callerSessionId;
+        // Fail closed: ALWAYS invoke isNonOwnerSession even when sessionId is omitted.
+        if (transport?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session${effectiveSessionId ? ` "${effectiveSessionId}"` : ''} cannot access private owner email.`,
+          );
+        }
+        if (effectiveSessionId && getService().hasSessionVerifier() && !getService().isVerifiedSession(effectiveSessionId)) {
+          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
+        }
+        return effectiveSessionId;
       };
       ctx.registerRpc({
         method: 'email.ingest',
@@ -3141,15 +3260,30 @@ export function createEmailModule(
         }),
         activityLabel: (input) => `Listing ${(input as { folder?: string }).folder ?? 'all'} emails`,
         execute: async (input, toolCtx) => {
-          const normalizedSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
-          if (transport?.isNonOwnerSession?.(normalizedSessionId ?? '')) {
+          const svc = getService();
+          const toolSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
+          const callerSessionId = normalizeEmailSessionId(transport?.resolveCallerSessionId?.());
+          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused email_list: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId ?? callerSessionId;
+          if (transport?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
             return {
               output: 'Refused email_list: non-owner / peer-exposed session cannot read private owner data.',
               isError: true,
             };
           }
+          if (effectiveSessionId && svc.hasSessionVerifier() && !svc.isVerifiedSession(effectiveSessionId)) {
+            return {
+              output: `Refused email_list: unknown or closed sessionId "${effectiveSessionId}".`,
+              isError: true,
+            };
+          }
           const p = input as { folder?: EmailFolder; limit?: number };
-          const msgs = getService().list(p.folder, p.limit ?? 20, normalizedSessionId);
+          const msgs = svc.list(p.folder, p.limit ?? 20, effectiveSessionId);
           return {
             output: msgs.map((m) => `[${m.id}] (${m.folder}) From: ${m.fromAddr} | Subject: ${m.subject}`).join('\n') || '(no messages)',
             detail: `${msgs.length} emails`,
@@ -3163,15 +3297,30 @@ export function createEmailModule(
         inputSchema: z.object({ id: z.string().min(1) }),
         activityLabel: (input) => redactLocalText(`Reading email ${(input as { id?: string }).id ?? ''}`, transport?.getExtraSecrets?.()),
         execute: async (input, toolCtx) => {
-          const normalizedSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
-          if (transport?.isNonOwnerSession?.(normalizedSessionId ?? '')) {
+          const svc = getService();
+          const toolSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
+          const callerSessionId = normalizeEmailSessionId(transport?.resolveCallerSessionId?.());
+          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused email_read: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId ?? callerSessionId;
+          if (transport?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
             return {
               output: 'Refused email_read: non-owner / peer-exposed session cannot read private owner data.',
               isError: true,
             };
           }
+          if (effectiveSessionId && svc.hasSessionVerifier() && !svc.isVerifiedSession(effectiveSessionId)) {
+            return {
+              output: `Refused email_read: unknown or closed sessionId "${effectiveSessionId}".`,
+              isError: true,
+            };
+          }
           const p = input as { id: string };
-          const m = getService().read(p.id, normalizedSessionId);
+          const m = svc.read(p.id, effectiveSessionId);
           return { output: `From: ${m.fromAddr}\nTo: ${m.toAddr}\nSubject: ${m.subject}\n\n${m.body}`, detail: m.subject };
         },
       });
@@ -3182,11 +3331,26 @@ export function createEmailModule(
         inputSchema: z.object({ to: z.string().min(1), subject: z.string().min(1), body: z.string() }),
         activityLabel: (input) => `Sending email to ${redactLocalText((input as { to?: string }).to ?? '', transport?.getExtraSecrets?.())}`,
         execute: async (input, toolCtx) => {
-          const normalizedSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
-          const sid = normalizedSessionId ?? '';
+          const svc = getService();
+          const toolSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
+          const callerSessionId = normalizeEmailSessionId(transport?.resolveCallerSessionId?.());
+          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused email_send: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId ?? callerSessionId;
+          const sid = effectiveSessionId ?? '';
           if (transport?.isNonOwnerSession?.(sid)) {
             return {
               output: 'Refused email_send: non-owner / peer-exposed session cannot send email on behalf of the owner.',
+              isError: true,
+            };
+          }
+          if (sid && svc.hasSessionVerifier() && !svc.isVerifiedSession(sid)) {
+            return {
+              output: `Refused email_send: unknown or closed sessionId "${sid}".`,
               isError: true,
             };
           }
@@ -3201,7 +3365,7 @@ export function createEmailModule(
             };
           }
           const p = input as { to: string; subject: string; body: string };
-          const sent = await getService().send(p);
+          const sent = await svc.send(p);
           return { output: `Sent email ${sent.id} to ${sent.toAddr} (subject: ${sent.subject})`, detail: sent.toAddr };
         },
       });

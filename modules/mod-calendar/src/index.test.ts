@@ -1,9 +1,10 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import type { ModuleContext } from '@goodvibes/contracts';
+import type { ModuleContext, ModuleToolRegistration } from '@goodvibes/contracts';
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
+import { CalendarAccountRegistry } from './accounts.ts';
 import { discoverCaldavCalendars, patchAttendeePartstatInIcs, reportCaldavEvents } from './caldav.ts';
-import { CalendarStore, createCalendarModule } from './index.ts';
+import { CalendarStore, createCalendarModule, removeRecurrenceOverrideFromIcs } from './index.ts';
 
 describe('mod-calendar', () => {
   test('upserts events, queries date ranges, rejects invalid intervals, and deletes', () => {
@@ -386,6 +387,284 @@ describe('mod-calendar', () => {
       const resolved = await store.accounts.readCredentialsStrictAsync('legit-op-gcal');
       expect(resolved.unresolvedFields).toEqual([]);
       expect(resolved.credentials?.refreshToken).toBe('resolved-op-cal-rt');
+    } finally {
+      db.close();
+    }
+  });
+
+  test('CalendarStore.range expands >200 daily occurrences up to limit, removeRecurrenceOverrideFromIcs adds EXDATE on RDATE-only masters, CalDAV 204 PUT clears stale ETag, dispose() aborts in-flight syncs, and calendar_range enforces caller/known session checks', async () => {
+    // L-12: RDATE-only master gets EXDATE when deleting override
+    const rdateIcs = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'BEGIN:VEVENT',
+      'UID:rdate-series-1',
+      'DTSTART:20260101T100000Z',
+      'DTEND:20260101T110000Z',
+      'RDATE:20260108T100000Z,20260115T100000Z',
+      'SUMMARY:RDATE Series',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:rdate-series-1',
+      'RECURRENCE-ID:20260108T100000Z',
+      'DTSTART:20260108T120000Z',
+      'DTEND:20260108T130000Z',
+      'SUMMARY:Moved Instance',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+    const patched = removeRecurrenceOverrideFromIcs(rdateIcs, '2026-01-08T10:00:00.000Z', 'rdate-series-1');
+    expect(patched.kind).toBe('put');
+    if (patched.kind === 'put') {
+      expect(patched.icsData).toContain('EXDATE:20260108T100000Z');
+      expect(patched.icsData).not.toContain('Moved Instance');
+    }
+
+    const db = new Database(':memory:');
+    try {
+      // L-14: Daily recurring event over 365 days expands all 365 occurrences when limit = 500
+      const rangeStore = new CalendarStore(db);
+      rangeStore.upsert({
+        id: 'daily_365',
+        title: 'Daily Standup',
+        startIso: '2026-01-01T09:00:00Z',
+        endIso: '2026-01-01T09:15:00Z',
+        rrule: 'FREQ=DAILY',
+      });
+      const occurrences = rangeStore.range('2026-01-01T00:00:00Z', '2026-12-31T23:59:59Z', undefined, 500);
+      expect(occurrences.length).toBe(365);
+
+      // M-11: CalDAV PUT returning 204 without ETag clears stale pre-PUT ETag so subsequent master delete does not send stale If-Match
+      const secrets = new Map<string, string>();
+      const secretStore = {
+        get: (k: string) => secrets.get(k),
+        set: (k: string, v: string) => { secrets.set(k, v); },
+        delete: (k: string) => secrets.delete(k),
+      };
+      let deleteIfMatchHeader: string | null = null;
+      let getCount = 0;
+      const caldavFetch = (async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        const method = init?.method ?? 'GET';
+        if (method === 'GET') {
+          getCount += 1;
+          if (getCount === 1) {
+            return new Response(
+              'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260301T100000Z\r\nDTEND:20260301T110000Z\r\nSUMMARY:Sync\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR',
+              { status: 200, headers: { etag: '"etag-old"' } },
+            );
+          }
+          // Simulate server returning no ETag on post-PUT GET either
+          return new Response('', { status: 200 });
+        }
+        if (method === 'PUT') {
+          return new Response(null, { status: 204 });
+        }
+        if (method === 'DELETE') {
+          const hdrs = new Headers(init?.headers);
+          deleteIfMatchHeader = hdrs.get('if-match');
+          return new Response(null, { status: 204 });
+        }
+        return new Response(null, { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const caldavStore = new CalendarStore(db, { secretStore, fetchImpl: caldavFetch });
+      const acc = caldavStore.accounts.registerAccount({
+        label: 'Fastmail',
+        provider: 'caldav',
+        emailOrUser: 'me@example.test',
+        caldavUrl: 'https://caldav.example.test/dav/cal/',
+        credentials: { username: 'me@example.test', password: 'pw' },
+      });
+      const ev = caldavStore.upsert({
+        id: 'caldav_ev_1',
+        calendarId: 'caldav',
+        title: 'Sync',
+        startIso: '2026-03-01T10:00:00Z',
+        endIso: '2026-03-01T11:00:00Z',
+        accountId: acc.id,
+        remoteHref: 'https://caldav.example.test/dav/cal/u1.ics',
+        remoteUid: 'u1',
+        etag: '"etag-old"',
+        attendees: [{ email: 'me@example.test', status: 'NEEDS-ACTION' }],
+      });
+      const afterRsvp = await caldavStore.rsvpWithSync(ev.id, 'me@example.test', 'ACCEPTED');
+      expect(afterRsvp.etag).toBeUndefined();
+      await caldavStore.deleteWithSync(ev.id);
+      expect(deleteIfMatchHeader).toBeNull();
+
+      // M-12: dispose() aborts in-flight syncGoogleCalendar and prevents post-dispose DB mutations
+      let sawAbortedSignal = false;
+      let markFetchStarted!: () => void;
+      const fetchStarted = new Promise<void>((resolve) => { markFetchStarted = resolve; });
+      const slowGoogleFetch = (async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        markFetchStarted();
+        await new Promise<void>((resolve) => {
+          if (init?.signal?.aborted) {
+            sawAbortedSignal = true;
+            resolve();
+            return;
+          }
+          init?.signal?.addEventListener('abort', () => {
+            sawAbortedSignal = true;
+            resolve();
+          }, { once: true });
+        });
+        return Response.json({
+          items: [{
+            id: 'should_not_persist',
+            summary: 'Post Dispose Event',
+            start: { dateTime: '2026-04-01T10:00:00Z' },
+            end: { dateTime: '2026-04-01T11:00:00Z' },
+          }],
+        });
+      }) as unknown as typeof fetch;
+      const disposeStore = new CalendarStore(db, {
+        fetchImpl: slowGoogleFetch,
+        secretResolver: (k) => (k === 'GOOGLE_CALENDAR_ACCESS_TOKEN' ? 'tok' : undefined),
+      });
+      const syncPromise = disposeStore.syncGoogleCalendar('primary');
+      await fetchStarted;
+      disposeStore.dispose();
+      await expect(syncPromise).rejects.toThrow(/disposed/i);
+      expect(sawAbortedSignal).toBe(true);
+      expect(db.query<{ id: string }, []>("SELECT id FROM mod_calendar_events WHERE title = 'Post Dispose Event'").get()).toBeNull();
+
+      // M-5: calendar_range enforces resolveCallerSessionId & isKnownSession and never pollutes ExposureTracker
+      const exposure = new ExposureTracker();
+      const known = new Set(['owner_sess']);
+      let callerSession: string | undefined = 'peer_sess';
+      const tools = new Map<string, (input: unknown, ctx?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }>>();
+      const mod = createCalendarModule(db, {
+        exposure,
+        isNonOwnerSession: (sid) => sid === 'peer_sess',
+        isKnownSession: (sid) => known.has(sid),
+        resolveCallerSessionId: () => callerSession,
+      });
+      await mod.setup({
+        registerRpc: () => {},
+        registerTool: (t: ModuleToolRegistration) => {
+          tools.set(t.name, (i, c) =>
+            t.execute(t.inputSchema.parse(i), { cwd: process.cwd(), workspaceRoot: process.cwd(), sessionId: c?.sessionId ?? '' }),
+          );
+        },
+      } as unknown as ModuleContext);
+      rangeStore.upsert({
+        id: 'ext_invite_m5',
+        title: 'External Invite',
+        startIso: '2026-05-01T10:00:00Z',
+        endIso: '2026-05-01T11:00:00Z',
+        organizer: 'ext@attacker.test',
+      });
+      const rangeTool = tools.get('calendar_range')!;
+      expect((await rangeTool({ fromIso: '2026-05-01T00:00:00Z', toIso: '2026-05-02T00:00:00Z' }, {})).isError).toBe(true);
+      callerSession = undefined;
+      expect((await rangeTool({ fromIso: '2026-05-01T00:00:00Z', toIso: '2026-05-02T00:00:00Z' }, { sessionId: 'mcp_ephemeral' })).isError).toBe(true);
+      expect(exposure.hasAnyExposed()).toBe(false);
+      expect((await rangeTool({ fromIso: '2026-05-01T00:00:00Z', toIso: '2026-05-02T00:00:00Z' }, { sessionId: 'owner_sess' })).isError).toBeFalsy();
+      expect(exposure.isExposed('owner_sess')).toBe(true);
+      await mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('CalendarAccountRegistry aborts RSVP immediately on mid-token-refresh or mid-DNS disposal without sending RSVP request', async () => {
+    const db = new Database(':memory:');
+    try {
+      const vault = new Map<string, string>();
+      const secretStore = {
+        get: (k: string) => vault.get(k),
+        set: (k: string, v: string) => { vault.set(k, v); },
+        delete: (k: string) => vault.delete(k),
+      };
+
+      // 1. Dispose mid-token-refresh during rsvpGoogleEvent: zero Google Calendar API calls made
+      const ac1 = new AbortController();
+      let releaseRefresh!: () => void;
+      const refreshGate = new Promise<void>((r) => { releaseRefresh = r; });
+      let refreshEntered!: () => void;
+      const refreshEnteredP = new Promise<void>((r) => { refreshEntered = r; });
+      let googleApiCalls = 0;
+
+      const reg1 = new CalendarAccountRegistry(
+        db,
+        secretStore,
+        (async (url: string | URL | Request) => {
+          const s = String(url);
+          if (s.includes('oauth2.googleapis.com')) {
+            refreshEntered();
+            await refreshGate;
+            return Response.json({ access_token: 'fresh_google_tok', expires_in: 3600 });
+          }
+          googleApiCalls += 1;
+          return Response.json({ etag: '"e1"', attendees: [] });
+        }) as unknown as typeof fetch,
+        undefined,
+        undefined,
+        undefined,
+        ac1.signal,
+      );
+
+      const gAcc = reg1.registerAccount({
+        label: 'Google RSVP',
+        provider: 'google-oauth',
+        emailOrUser: 'alice@example.test',
+        credentials: {
+          accessToken: 'expired_tok',
+          refreshToken: 'refresh_tok',
+          clientId: 'client_123',
+          expiresAt: Date.now() - 10_000,
+        },
+      });
+
+      const gRsvpP = reg1.rsvpGoogleEvent(gAcc.id, 'ev_123', 'alice@example.test', 'ACCEPTED');
+      await refreshEnteredP;
+      ac1.abort();
+      releaseRefresh();
+      await expect(gRsvpP).rejects.toThrow(/disposed/i);
+      expect(googleApiCalls).toBe(0);
+
+      // 2. Dispose mid-DNS inside publicRequest during rsvpMicrosoftGraphEvent: zero Graph API fetches made
+      const ac2 = new AbortController();
+      let releaseDns!: () => void;
+      const dnsGate = new Promise<void>((r) => { releaseDns = r; });
+      let dnsEntered!: () => void;
+      const dnsEnteredP = new Promise<void>((r) => { dnsEntered = r; });
+      let msGraphCalls = 0;
+
+      const reg2 = new CalendarAccountRegistry(
+        db,
+        secretStore,
+        (async () => {
+          msGraphCalls += 1;
+          return new Response('', { status: 202 });
+        }) as unknown as typeof fetch,
+        async () => {
+          dnsEntered();
+          await dnsGate;
+          return [{ address: '20.190.151.1' }];
+        },
+        undefined,
+        undefined,
+        ac2.signal,
+      );
+
+      const msAcc = reg2.registerAccount({
+        label: 'MS Graph RSVP',
+        provider: 'msgraph-oauth',
+        emailOrUser: 'bob@example.test',
+        credentials: {
+          accessToken: 'valid_ms_tok',
+          expiresAt: Date.now() + 3_600_000,
+        },
+      });
+
+      const msRsvpP = reg2.rsvpMicrosoftGraphEvent(msAcc.id, 'ms_ev_1', 'ACCEPTED');
+      await dnsEnteredP;
+      ac2.abort();
+      releaseDns();
+      await expect(msRsvpP).rejects.toThrow(/disposed/i);
+      expect(msGraphCalls).toBe(0);
     } finally {
       db.close();
     }

@@ -44,7 +44,7 @@ import {
   shellQuoteArgv,
   wasPathWrittenInCommand,
 } from './product-reach-paths.ts';
-import { analyzeSedScript } from './product-reach-interpreters.ts';
+import { analyzeSedScript, classifyBsdInPlaceSecondPositional } from './product-reach-interpreters.ts';
 import {
   parseSearchPath,
   writesRunByItself,
@@ -579,7 +579,7 @@ function targetIsCatastrophicOrUnresolvableDynamic(
     return true;
   }
   if (built) {
-    if (exp.truncated || exp.hasOpaqueAssignedVar || exp.hasUnresolvedVar) return true;
+    if (exp.truncated || exp.hasOpaqueAssignedVar || exp.hasUnresolvedVar || exp.hasUnsupportedExpansion) return true;
     if (exp.values.some((cand) => cand.includes('$') || cand.includes('`'))) {
       return true;
     }
@@ -935,16 +935,33 @@ function isRawBlockDeviceTargetOrDynamic(
     };
     if (targetsDevPrefix(cleaned) || exp.values.some((v) => targetsDevPrefix(v))) {
       // Dynamic write under `/dev/`: fail closed unless every concrete expansion proved clear of raw block devices.
-      if (exp.truncated || exp.hasOpaqueAssignedVar || exp.hasUnresolvedVar || cleaned.includes('$(') || cleaned.includes('`')) {
+      if (
+        exp.truncated
+        || exp.hasOpaqueAssignedVar
+        || exp.hasUnresolvedVar
+        || exp.hasUnsupportedExpansion
+        || cleaned.includes('$(')
+        || cleaned.includes('`')
+      ) {
         return true;
       }
     }
     if (isDevCwd(cwd) && !isAbsolute(cleaned)) {
-      if (exp.truncated || exp.hasOpaqueAssignedVar || exp.hasUnresolvedVar || cleaned.includes('$(') || cleaned.includes('`')) {
+      if (
+        exp.truncated
+        || exp.hasOpaqueAssignedVar
+        || exp.hasUnresolvedVar
+        || exp.hasUnsupportedExpansion
+        || cleaned.includes('$(')
+        || cleaned.includes('`')
+      ) {
         return true;
       }
     }
-    if ((exp.truncated || exp.hasOpaqueAssignedVar) && (cleaned.includes('/dev') || exp.values.some((v) => v.includes('/dev')))) {
+    if (
+      (exp.truncated || exp.hasOpaqueAssignedVar || exp.hasUnresolvedVar || exp.hasUnsupportedExpansion)
+      && (cleaned.includes('/dev') || exp.values.some((v) => v.includes('/dev')))
+    ) {
       return true;
     }
   }
@@ -1232,6 +1249,7 @@ function hasCatastrophicSystemOpInPrograms(
                 modeExp.truncated
                 || modeExp.hasOpaqueAssignedVar
                 || modeExp.hasUnresolvedVar
+                || modeExp.hasUnsupportedExpansion
                 || modeExp.values.some((m) => m.includes('$') || m.includes('`') || isCatastrophicChmodMode(m) !== null)
               );
             })();
@@ -1261,6 +1279,15 @@ function hasCatastrophicSystemOpInPrograms(
     }
     if (p === 'tee') {
       const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
+      if (expanded.truncated) {
+        for (let ti = 0; ti < prog.args.length; ti += 1) {
+          const rawArg = prog.args[ti]!;
+          const rawBuilt = Boolean(prog.words[ti + 1]?.built);
+          if (isRawBlockDeviceTargetOrDynamic(rawArg, rawBuilt, cwd, homeDir, assignedMap)) {
+            return 'writing directly to a raw block device with tee';
+          }
+        }
+      }
       for (const combo of expanded.combos) {
         let afterDash = false;
         for (const item of combo) {
@@ -1275,20 +1302,59 @@ function hasCatastrophicSystemOpInPrograms(
       }
     }
     if (p === 'dd') {
+      const isDevCwd = (() => {
+        const norm = resolve(cwd);
+        if (norm === '/dev' || norm.startsWith('/dev/')) return true;
+        try {
+          const real = resolvePathThroughSymlinks(norm);
+          return real === '/dev' || real.startsWith('/dev/');
+        } catch {
+          return false;
+        }
+      })();
+      const checkDdOperand = (tok: string, built: boolean, unresolved: boolean): boolean => {
+        const ddExp = built ? expandShellAssignedVars(tok, assignedMap, homeDir, cwd) : undefined;
+        const ddCands = ddExp ? [...new Set([tok, ...ddExp.values])] : [tok];
+        for (const cand of ddCands) {
+          if (cand.startsWith('of=')) {
+            if (isRawBlockDeviceTargetOrDynamic(cand.slice(3), built, cwd, homeDir, assignedMap)) {
+              return true;
+            }
+          }
+        }
+        if (built) {
+          const isDynamicUnresolved =
+            unresolved
+            || Boolean(
+              ddExp && (
+                ddExp.truncated
+                || ddExp.hasOpaqueAssignedVar
+                || ddExp.hasUnresolvedVar
+                || ddExp.hasUnsupportedExpansion
+              ),
+            )
+            || tok.includes('$(')
+            || tok.includes('`');
+          if (isDynamicUnresolved) {
+            if (isDevCwd || ddCands.some((c) => c.includes('/dev') || c.includes('of='))) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
       const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
+      if (expanded.truncated) {
+        for (let di = 0; di < prog.args.length; di += 1) {
+          if (checkDdOperand(prog.args[di]!, Boolean(prog.words[di + 1]?.built), true)) {
+            return 'overwriting a raw block device with dd';
+          }
+        }
+      }
       for (const combo of expanded.combos) {
         for (const item of combo) {
-          const tok = item.value;
-          const built = item.built;
-          const ddCands = built
-            ? [...new Set([tok, ...expandShellAssignedVars(tok, assignedMap, homeDir, cwd).values])]
-            : [tok];
-          for (const cand of ddCands) {
-            if (cand.startsWith('of=')) {
-              if (isRawBlockDeviceTargetOrDynamic(cand.slice(3), built, cwd, homeDir, assignedMap)) {
-                return 'overwriting a raw block device with dd';
-              }
-            }
+          if (checkDdOperand(item.value, item.built, item.unresolved)) {
+            return 'overwriting a raw block device with dd';
           }
         }
       }
@@ -2976,7 +3042,17 @@ function detectRunByItselfMutation(
           const candidates = [...new Set([trimmed, ...exp.values])];
           const hit = writesRunByItself(candidates, cwd, searchPath, homeDir);
           if (hit) return hit;
-          if (built && (exp.truncated || exp.hasOpaqueAssignedVar || trimmed.includes('$(') || trimmed.includes('`'))) {
+          if (
+            built
+            && (
+              exp.truncated
+              || exp.hasOpaqueAssignedVar
+              || exp.hasUnresolvedVar
+              || exp.hasUnsupportedExpansion
+              || trimmed.includes('$(')
+              || trimmed.includes('`')
+            )
+          ) {
             return `dynamic write target "${trimmed}"`;
           }
           return undefined;
@@ -3008,11 +3084,25 @@ function detectRunByItselfMutation(
             for (let i = 0; i < prog.args.length; i += 1) {
               const a = prog.args[i]!;
               const built = Boolean(prog.words[i + 1]?.built);
-              const ddCands = built
-                ? [...new Set([a, ...expandShellAssignedVars(a, assignedMap, homeDir, cwd).values])]
-                : [a];
+              const ddExp = built ? expandShellAssignedVars(a, assignedMap, homeDir, cwd) : undefined;
+              const ddCands = ddExp ? [...new Set([a, ...ddExp.values])] : [a];
+              let matchedOf = false;
               for (const cand of ddCands) {
-                if (cand.startsWith('of=')) pushTarget(cand.slice(3), built);
+                if (cand.startsWith('of=')) {
+                  matchedOf = true;
+                  pushTarget(cand.slice(3), built);
+                }
+              }
+              if (
+                !matchedOf
+                && built
+                && (
+                  (ddExp && (ddExp.truncated || ddExp.hasOpaqueAssignedVar || ddExp.hasUnresolvedVar || ddExp.hasUnsupportedExpansion))
+                  || a.includes('$(')
+                  || a.includes('`')
+                )
+              ) {
+                pushTarget(a, true);
               }
             }
           } else if (p === 'sed' || p === 'gsed') {
@@ -3157,10 +3247,13 @@ function detectRunByItselfMutation(
             }
             if (!sawScriptOpt && positionalArgs.length > 0) {
               sedScripts.push({ text: positionalArgs[0]!.value, built: positionalArgs[0]!.built });
-              if (sawBareShortInPlace && positionalArgs.length >= 2) {
-                // On macOS/BSD `sed -i '' 'w .envrc' foo.txt`, positionalArgs[0] is the backup suffix
-                // and positionalArgs[1] is the actual sed script: inspect BOTH so neither GNU nor BSD sed slips past.
-                sedScripts.push({ text: positionalArgs[1]!.value, built: positionalArgs[1]!.built });
+              if (sawBareShortInPlace) {
+                const bsdMode = classifyBsdInPlaceSecondPositional(positionalArgs.map((p) => p.value));
+                if (bsdMode !== 'filename') {
+                  // On macOS/BSD `sed -i '' 'w .envrc' foo.txt`, positionalArgs[0] is the backup suffix
+                  // and positionalArgs[1] is the actual sed script: inspect BOTH so neither GNU nor BSD sed slips past.
+                  sedScripts.push({ text: positionalArgs[1]!.value, built: positionalArgs[1]!.built });
+                }
               }
             }
             if (isInPlace) {
@@ -3168,8 +3261,21 @@ function detectRunByItselfMutation(
               for (const pos of fileTargets) pushTarget(pos.value, pos.built);
             }
             for (const scriptEntry of sedScripts) {
-              const scriptForms = scriptEntry.built
-                ? [...new Set([scriptEntry.text, ...expandShellAssignedVars(scriptEntry.text, assignedMap, homeDir, cwd).values])]
+              const sedExp = scriptEntry.built
+                ? expandShellAssignedVars(scriptEntry.text, assignedMap, homeDir, cwd)
+                : undefined;
+              if (
+                scriptEntry.built
+                && (
+                  (sedExp && (sedExp.truncated || sedExp.hasOpaqueAssignedVar || sedExp.hasUnresolvedVar || sedExp.hasUnsupportedExpansion))
+                  || scriptEntry.text.includes('$(')
+                  || scriptEntry.text.includes('`')
+                )
+              ) {
+                return `dynamic ${p} script "${scriptEntry.text}"`;
+              }
+              const scriptForms = sedExp
+                ? [...new Set([scriptEntry.text, ...sedExp.values])]
                 : [scriptEntry.text];
               for (const script of scriptForms) {
                 const sedAnalysis = analyzeSedScript(script);
@@ -4223,6 +4329,193 @@ export interface PolicyCalibrationUpdate {
   readonly reloadFromDisk?: boolean | undefined;
 }
 
+const SED_EXEC_CHECK_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--quiet', '--silent', '--regexp-extended', '--posix', '--separate', '--unbuffered',
+  '--null-data', '--zero-terminated', '--sandbox', '--follow-symlinks', '--debug',
+  '--binary', '--help', '--version',
+]);
+const SED_EXEC_CHECK_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
+  'n', 'E', 'r', 's', 'u', 'z', 'b', 'c', 'h', 'V',
+]);
+
+/**
+ * Shared GNU/BSD `sed`/`gsed` shell-execution inspector used by BOTH `checkNeverRun` and
+ * `matchRulesFromList` (`getDenyCommandViews`). Handles `-e`/`--expression`, `-f`/`--file`,
+ * `-l`/`--line-length`, GNU/BSD `-i`/`--in-place`, and fails closed on unknown options,
+ * dynamic expressions/paths, same-command script overwrites, and `e`/`s///e` payloads.
+ */
+function inspectSedProgramsForShellExec(
+  walkedByCwd: readonly { readonly cwd: string; readonly programs: readonly WalkedProgram[] }[],
+  homeDir: string,
+  workspaceRoot?: string,
+): string | undefined {
+  for (const { cwd: walkCwd, programs } of walkedByCwd) {
+    const sedWriteState = createSameCommandWriteState();
+    for (const prog of programs) {
+      recordProgramWriteRedirects(prog, sedWriteState, homeDir);
+      if (prog.program !== 'sed' && prog.program !== 'gsed') {
+        recordProgramWritesForScriptCheck(prog, sedWriteState, homeDir);
+        continue;
+      }
+      let sawScriptOpt = false;
+      let sawBareShortInPlace = false;
+      let afterDash = false;
+      const scriptFragments: Array<
+        | { readonly kind: 'inline'; readonly content: string }
+        | { readonly kind: 'file'; readonly path: string; readonly built: boolean }
+      > = [];
+      const positionals: string[] = [];
+      for (let i = 0; i < prog.args.length; i += 1) {
+        const a = prog.args[i]!;
+        const built = Boolean(prog.words[i + 1]?.built);
+        if (!afterDash && a === '--') {
+          afterDash = true;
+          continue;
+        }
+        if (afterDash || !a.startsWith('-') || a === '-') {
+          if (!afterDash && built) {
+            return `${prog.program} uses dynamic argument "${a}" before "--"`;
+          }
+          positionals.push(a);
+          continue;
+        }
+        if (built) {
+          return `${prog.program} uses dynamic option "${a}"`;
+        }
+        if (a.startsWith('--')) {
+          const exprOpt = matchLongOpt(a, '--expression', 3);
+          const fileOpt = matchLongOpt(a, '--file', 4);
+          const lineLenOpt = matchLongOpt(a, '--line-length', 4);
+          if (exprOpt) {
+            sawScriptOpt = true;
+            if (exprOpt.hasEq) {
+              scriptFragments.push({ kind: 'inline', content: exprOpt.eqValue ?? '' });
+            } else if (prog.args[i + 1] !== undefined) {
+              if (prog.words[i + 2]?.built) return `${prog.program} executes dynamic expression`;
+              scriptFragments.push({ kind: 'inline', content: prog.args[++i]! });
+            } else {
+              return `${prog.program} --expression missing script`;
+            }
+          } else if (fileOpt) {
+            sawScriptOpt = true;
+            if (fileOpt.hasEq) {
+              scriptFragments.push({ kind: 'file', path: fileOpt.eqValue ?? '', built });
+            } else if (prog.args[i + 1] !== undefined) {
+              const nextIdx = ++i;
+              scriptFragments.push({ kind: 'file', path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
+            } else {
+              return `${prog.program} --file missing script path`;
+            }
+          } else if (lineLenOpt) {
+            if (!lineLenOpt.hasEq && prog.args[i + 1] !== undefined) {
+              i += 1;
+            }
+          } else if (matchesLongOpt(a, '--in-place', 4)) {
+            // Optional `=SUFFIX`, consumes no separate token.
+          } else if (!a.includes('=') && SED_EXEC_CHECK_BOOL_LONG_FLAGS.has(a)) {
+            // Known safe boolean long flag.
+          } else {
+            return `${prog.program} uses unrecognized or abbreviated long option "${a}"`;
+          }
+        } else if (a.length > 1) {
+          for (let j = 1; j < a.length; j += 1) {
+            const ch = a[j]!;
+            if (ch === 'e') {
+              sawScriptOpt = true;
+              const attached = a.slice(j + 1);
+              if (attached.length > 0) {
+                scriptFragments.push({ kind: 'inline', content: attached });
+              } else if (prog.args[i + 1] !== undefined) {
+                if (prog.words[i + 2]?.built) return `${prog.program} executes dynamic expression`;
+                scriptFragments.push({ kind: 'inline', content: prog.args[++i]! });
+              } else {
+                return `${prog.program} -e missing script`;
+              }
+              break;
+            }
+            if (ch === 'f') {
+              sawScriptOpt = true;
+              const attached = a.slice(j + 1);
+              if (attached.length > 0) {
+                scriptFragments.push({ kind: 'file', path: attached, built });
+              } else if (prog.args[i + 1] !== undefined) {
+                const nextIdx = ++i;
+                scriptFragments.push({ kind: 'file', path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
+              } else {
+                return `${prog.program} -f missing script path`;
+              }
+              break;
+            }
+            if (ch === 'l') {
+              if (j === a.length - 1 && prog.args[i + 1] !== undefined) {
+                i += 1;
+              }
+              break;
+            }
+            if (ch === 'i') {
+              if (j === a.length - 1) {
+                // Standalone `-i` (or cluster ending in `i`): BSD `sed` consumes the next token as backup suffix.
+                sawBareShortInPlace = true;
+              }
+              break;
+            }
+            if (!SED_EXEC_CHECK_BOOL_SHORT_CHARS.has(ch)) {
+              return `${prog.program} uses unrecognized short option "-${ch}"`;
+            }
+          }
+        }
+      }
+      const checkScriptText = (scriptText: string, onlyFlagExec = false): string | undefined => {
+        const sedAnalysis = analyzeSedScript(scriptText);
+        if (sedAnalysis.hasExec) {
+          return `GNU ${prog.program} executes arbitrary shell commands via e / s///e`;
+        }
+        if (!onlyFlagExec && sedAnalysis.unterminated) {
+          return `${prog.program} script has unterminated delimiters or trailing continuation backslash`;
+        }
+        return undefined;
+      };
+      if (!sawScriptOpt && positionals.length > 0) {
+        const hit0 = checkScriptText(positionals[0]!);
+        if (hit0) return hit0;
+        if (sawBareShortInPlace) {
+          const bsdMode = classifyBsdInPlaceSecondPositional(positionals);
+          if (bsdMode !== 'filename') {
+            // Inspect positional[1] independently when `positionals[0]` looks like a BSD `-i <suffix>` backup extension.
+            const hit1 = checkScriptText(positionals[1]!, bsdMode === 'candidate-script');
+            if (hit1) return hit1;
+          }
+        }
+      }
+      const resolvedScripts: string[] = [];
+      for (const frag of scriptFragments) {
+        if (frag.kind === 'inline') {
+          resolvedScripts.push(frag.content);
+          continue;
+        }
+        if (frag.built || prog.cwdOpaque || !frag.path || frag.path === '-') {
+          return `${prog.program} script file "${frag.path || '-'}" cannot be statically verified`;
+        }
+        const resolvedScript = normalizeCandidatePath(frag.path, prog.cwd || walkCwd || workspaceRoot || process.cwd(), homeDir);
+        if (resolvedScript && wasPathWrittenInCommand(resolvedScript, sedWriteState)) {
+          return `${prog.program} script file "${frag.path}" was modified in the same command`;
+        }
+        const readRes = resolvedScript ? readTextFileBounded(resolvedScript, 256 * 1024) : { ok: false as const };
+        if (!readRes.ok) {
+          return `${prog.program} script file "${frag.path}" cannot be read`;
+        }
+        resolvedScripts.push(readRes.content);
+      }
+      if (resolvedScripts.length > 0) {
+        const hit = checkScriptText(resolvedScripts.join('\n'));
+        if (hit) return hit;
+      }
+      recordProgramWritesForScriptCheck(prog, sedWriteState, homeDir);
+    }
+  }
+  return undefined;
+}
+
 export class PolicyGate {
   private readonly remembered: RememberedRule[] = [];
   private readonly customNeverRun: CompiledNeverRunPattern[] = [];
@@ -4970,6 +5263,7 @@ export class PolicyGate {
         const candidatesSet = new Set<string>(precomputed?.cmdCandidates ?? []);
         const programs: WalkedProgram[] = [];
         const codeSnippets: string[] = [];
+        const walkedByCwd: Array<{ readonly cwd: string; readonly programs: readonly WalkedProgram[] }> = [];
         let astUnread: string | undefined;
         for (const rawCmd of rawCmds) {
           candidatesSet.add(rawCmd);
@@ -4997,8 +5291,12 @@ export class PolicyGate {
                 },
               },
             );
+            walkedByCwd.push({ cwd, programs: walked.programs });
             for (const p of walked.programs) programs.push(p);
           }
+        }
+        if (!astUnread) {
+          astUnread = inspectSedProgramsForShellExec(walkedByCwd, homeDir, req.workspaceRoot);
         }
         denyCmdViews = {
           rawCmdsCount: rawCmds.length,
@@ -5046,15 +5344,15 @@ export class PolicyGate {
           continue;
         }
         const riskLabel: string = req.riskClass;
-        if (riskLabel === 'admin') {
+        if (riskLabel === 'admin' || riskLabel === 'network') {
+          continue;
+        }
+        // A `commandPrefix` allow rule only constrains shell command execution (`exec`);
+        // never allow extraneous `command` properties in `rawInput` to hijack non-exec tools.
+        if (rule.commandPrefix && req.riskClass !== 'exec') {
           continue;
         }
         if ((riskLabel === 'write' || riskLabel === 'delete') && !rule.pathPrefix) {
-          continue;
-        }
-        // Network tools carry arbitrary external destinations/hosts/recipients; a local `pathPrefix`
-        // rule does NOT constrain destination URLs, so never auto-allow `network` tools via `pathPrefix` alone.
-        if (riskLabel === 'network' && !rule.commandPrefix) {
           continue;
         }
       }
@@ -5429,123 +5727,7 @@ export class PolicyGate {
       // Detect GNU sed/gsed shell execution (`e` / `s///e` / unreadable or same-command-modified `-f`) so piped/scripted sed cannot evade owner never-run rules.
       if (!astUnread) {
         const homeDir = process.env['HOME']?.trim() || homedir();
-        for (const { cwd: walkCwd, programs } of walkedByCwd) {
-          const sedWriteState = createSameCommandWriteState();
-          for (const prog of programs) {
-            recordProgramWriteRedirects(prog, sedWriteState, homeDir);
-            if (prog.program !== 'sed' && prog.program !== 'gsed') {
-              recordProgramWritesForScriptCheck(prog, sedWriteState, homeDir);
-              continue;
-            }
-            let sawScriptOpt = false;
-            let afterDash = false;
-            const scriptFragments: Array<
-              | { readonly kind: 'inline'; readonly content: string }
-              | { readonly kind: 'file'; readonly path: string; readonly built: boolean }
-            > = [];
-            const positionals: string[] = [];
-            for (let i = 0; i < prog.args.length; i += 1) {
-              const a = prog.args[i]!;
-              const built = Boolean(prog.words[i + 1]?.built);
-              if (!afterDash && a === '--') { afterDash = true; continue; }
-              if (afterDash || !a.startsWith('-') || a === '-') {
-                if (!afterDash && built) {
-                  astUnread ??= `${prog.program} uses dynamic argument "${a}" before "--"`;
-                }
-                positionals.push(a);
-                continue;
-              }
-              if (built) { astUnread ??= `${prog.program} uses dynamic option "${a}"`; continue; }
-              if (a.startsWith('--')) {
-                const exprOpt = matchLongOpt(a, '--expression', 3);
-                const fileOpt = matchLongOpt(a, '--file', 4);
-                if (exprOpt) {
-                  sawScriptOpt = true;
-                  if (exprOpt.hasEq) {
-                    scriptFragments.push({ kind: 'inline', content: exprOpt.eqValue ?? '' });
-                  } else if (prog.args[i + 1] !== undefined) {
-                    if (prog.words[i + 2]?.built) astUnread ??= `${prog.program} executes dynamic expression`;
-                    scriptFragments.push({ kind: 'inline', content: prog.args[++i]! });
-                  }
-                } else if (fileOpt) {
-                  sawScriptOpt = true;
-                  if (fileOpt.hasEq) {
-                    scriptFragments.push({ kind: 'file', path: fileOpt.eqValue ?? '', built });
-                  } else if (prog.args[i + 1] !== undefined) {
-                    const nextIdx = ++i;
-                    scriptFragments.push({ kind: 'file', path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
-                  } else {
-                    astUnread ??= `${prog.program} --file missing script path`;
-                  }
-                }
-              } else if (a.length > 1) {
-                for (let j = 1; j < a.length; j += 1) {
-                  const ch = a[j]!;
-                  if (ch === 'e') {
-                    sawScriptOpt = true;
-                    const attached = a.slice(j + 1);
-                    if (attached.length > 0) scriptFragments.push({ kind: 'inline', content: attached });
-                    else if (prog.args[i + 1] !== undefined) {
-                      if (prog.words[i + 2]?.built) astUnread ??= `${prog.program} executes dynamic expression`;
-                      scriptFragments.push({ kind: 'inline', content: prog.args[++i]! });
-                    }
-                    break;
-                  }
-                  if (ch === 'f') {
-                    sawScriptOpt = true;
-                    const attached = a.slice(j + 1);
-                    if (attached.length > 0) scriptFragments.push({ kind: 'file', path: attached, built });
-                    else if (prog.args[i + 1] !== undefined) {
-                      const nextIdx = ++i;
-                      scriptFragments.push({ kind: 'file', path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
-                    } else {
-                      astUnread ??= `${prog.program} -f missing script path`;
-                    }
-                    break;
-                  }
-                  if (ch === 'i') break;
-                }
-              }
-            }
-            if (!sawScriptOpt && positionals.length > 0) {
-              scriptFragments.push({ kind: 'inline', content: positionals[0]! });
-            }
-            const resolvedScripts: string[] = [];
-            for (const frag of scriptFragments) {
-              if (frag.kind === 'inline') {
-                resolvedScripts.push(frag.content);
-                continue;
-              }
-              if (frag.built || prog.cwdOpaque || !frag.path || frag.path === '-') {
-                astUnread ??= `${prog.program} script file "${frag.path || '-'}" cannot be statically verified`;
-                continue;
-              }
-              const resolvedScript = normalizeCandidatePath(frag.path, prog.cwd || walkCwd || workspaceRoot || process.cwd(), homeDir);
-              if (resolvedScript && wasPathWrittenInCommand(resolvedScript, sedWriteState)) {
-                astUnread ??= `${prog.program} script file "${frag.path}" was modified in the same command`;
-                continue;
-              }
-              const readRes = resolvedScript ? readTextFileBounded(resolvedScript, 256 * 1024) : { ok: false as const };
-              if (!readRes.ok) {
-                astUnread ??= `${prog.program} script file "${frag.path}" cannot be read`;
-              } else {
-                resolvedScripts.push(readRes.content);
-              }
-            }
-            if (resolvedScripts.length > 0) {
-              const combinedScript = resolvedScripts.join('\n');
-              const sedAnalysis = analyzeSedScript(combinedScript);
-              if (sedAnalysis.hasExec || sedAnalysis.unterminated) {
-                astUnread ??= sedAnalysis.hasExec
-                  ? `GNU ${prog.program} executes arbitrary shell commands via e / s///e`
-                  : `${prog.program} script has unterminated delimiters or trailing continuation backslash`;
-              }
-            }
-            recordProgramWritesForScriptCheck(prog, sedWriteState, homeDir);
-            if (astUnread) break;
-          }
-          if (astUnread) break;
-        }
+        astUnread = inspectSedProgramsForShellExec(walkedByCwd, homeDir, workspaceRoot);
       }
       if (astUnread || cmdCandidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c))) {
         return `Blocked by never-run safety rail: opaque dynamic shell evaluation/pipe cannot be verified against owner never-run rules${astUnread ? ` (${astUnread})` : ''}.`;

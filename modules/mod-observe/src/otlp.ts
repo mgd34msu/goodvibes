@@ -177,7 +177,7 @@ function clampFiniteNonNegDouble(value: number): number {
 export function buildOtlpTracesPayload(
   spans: readonly ObserveSpanRecord[],
   serviceName = 'goodvibes-daemon',
-  serviceVersion = '4.0.0-alpha.1',
+  serviceVersion = '4.0.0',
   redactionContext?: ExportRedactionContext,
 ): Record<string, unknown> {
   const safeServiceName = redactExportText(serviceName, redactionContext).slice(0, 128);
@@ -229,7 +229,7 @@ export interface OtlpDeltaMetricsParams {
 export function buildOtlpDeltaMetricsPayload(
   params: OtlpDeltaMetricsParams,
   serviceName = 'goodvibes-daemon',
-  serviceVersion = '4.0.0-alpha.1',
+  serviceVersion = '4.0.0',
   redactionContext?: ExportRedactionContext,
 ): Record<string, unknown> {
   const fallbackNow = Date.now();
@@ -273,8 +273,10 @@ export function buildOtlpDeltaMetricsPayload(
               },
               {
                 name: 'goodvibes.cost.usd',
-                gauge: {
-                  dataPoints: [{ timeUnixNano: endNano, asDouble: safeCostUsd }],
+                sum: {
+                  aggregationTemporality: 1, // AGGREGATION_TEMPORALITY_DELTA (rolling window / per-turn delta)
+                  isMonotonic: true,
+                  dataPoints: [{ startTimeUnixNano: startNano, timeUnixNano: endNano, asDouble: safeCostUsd }],
                 },
               },
             ],

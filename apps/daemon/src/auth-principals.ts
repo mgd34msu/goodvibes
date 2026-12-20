@@ -1073,7 +1073,9 @@ export function buildFleetReadFilterForPrincipal(
     ?? buildDefaultExportRedactionContext();
   return {
     isPeer,
+    hideHostProcesses: isRestricted,
     hideApprovalDetails: isRestricted,
+    principalKey: principal ? toPrincipalKey(principal) : 'owner',
     ...(principal?.sessionId ? { sessionId: principal.sessionId } : {}),
     redactText: isRestricted
       ? (text: string) => redactExportText(text, effectiveCtx)
@@ -1211,6 +1213,7 @@ export function reclampSessionCeilingForLiveGlobal(
   policy: PolicyGate,
   sessionId: string,
   isPeerExposed = false,
+  options?: { readonly allowRestoreToCeiling?: boolean | undefined },
 ): boolean {
   if (sink.isClosed()) return false;
   const existing = engine.getSessionOverrides(sessionId);
@@ -1223,6 +1226,7 @@ export function reclampSessionCeilingForLiveGlobal(
     sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
   );
   const hostAutonomy = policy.clampAutonomyLevel(sink.getAutonomyLevel());
+  const allowRestoreToCeiling = options?.allowRestoreToCeiling === true;
 
   let nextPerm: PermissionMode | undefined;
   let nextAutonomy: AutonomyLevel | undefined;
@@ -1230,13 +1234,22 @@ export function reclampSessionCeilingForLiveGlobal(
   if (ceiling) {
     if (ceiling.permissionCeiling !== undefined) {
       nextPerm = intersectPermissionModes(hostMode, ceiling.permissionCeiling);
+      if (!allowRestoreToCeiling && existing?.permissionMode !== undefined) {
+        nextPerm = intersectPermissionModes(nextPerm, existing.permissionMode);
+      }
     } else if (existing?.permissionMode !== undefined) {
       nextPerm = intersectPermissionModes(hostMode, existing.permissionMode);
     }
     if (ceiling.autonomyCeiling !== undefined) {
       nextAutonomy = intersectAutonomyLevels(hostAutonomy, ceiling.autonomyCeiling);
+      if (!allowRestoreToCeiling && existing?.autonomyLevel !== undefined) {
+        nextAutonomy = intersectAutonomyLevels(nextAutonomy, existing.autonomyLevel);
+      }
     } else if (nextPerm !== undefined) {
       nextAutonomy = intersectAutonomyLevels(hostAutonomy, permissionModeToAutonomyLevel(nextPerm));
+      if (!allowRestoreToCeiling && existing?.autonomyLevel !== undefined) {
+        nextAutonomy = intersectAutonomyLevels(nextAutonomy, existing.autonomyLevel);
+      }
     } else if (existing?.autonomyLevel !== undefined) {
       nextAutonomy = intersectAutonomyLevels(hostAutonomy, existing.autonomyLevel);
     }
@@ -1299,7 +1312,16 @@ export function reclampAllSessionCeilingsForLiveGlobal(
   if (sink.isClosed()) return changed;
   for (const s of sink.listSessions()) {
     if (s.status === 'closed') continue;
-    if (reclampSessionCeilingForLiveGlobal(sink, engine, policy, s.id, isPeerExposedFn?.(s.id) ?? false)) {
+    if (
+      reclampSessionCeilingForLiveGlobal(
+        sink,
+        engine,
+        policy,
+        s.id,
+        isPeerExposedFn?.(s.id) ?? false,
+        { allowRestoreToCeiling: true },
+      )
+    ) {
       changed.add(s.id);
     }
   }

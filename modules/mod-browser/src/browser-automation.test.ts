@@ -4962,7 +4962,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     chmodSync(fakeBin, 0o755);
 
     const ctrl = new BrowserController(new ExposureTracker(), fetch, {
-      chromiumManager: new ManagedChromiumManager({ profilesRoot: join(tmpDir, 'profiles') }),
+      chromiumManager: new ManagedChromiumManager({ profilesRoot: join(tmpDir, 'profiles'), executablePath: fakeBin }),
       dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
     });
     const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
@@ -4974,7 +4974,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
 
     try {
       const launchRes = (await rpcs.get('browser.launch')!({
-        executablePath: fakeBin,
         profileName: 'r22check',
         debugPort,
       })) as Record<string, unknown>;

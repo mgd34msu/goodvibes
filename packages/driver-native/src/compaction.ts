@@ -81,7 +81,12 @@ function redactCompactableMessage<T extends CompactableMessage>(
       if (tb && typeof tb === 'object' && !Array.isArray(tb)) {
         const tbRec = { ...(tb as Record<string, unknown>) };
         if (typeof tbRec['thinking'] === 'string') {
-          tbRec['thinking'] = redactLocalText(tbRec['thinking'], extraSecrets);
+          const originalThinking = tbRec['thinking'];
+          const redactedThinking = redactLocalText(originalThinking, extraSecrets);
+          tbRec['thinking'] = redactedThinking;
+          if (redactedThinking !== originalThinking) {
+            delete tbRec['signature'];
+          }
         }
         return tbRec;
       }
@@ -1541,7 +1546,7 @@ export async function compactStructured(
   const system = messages.filter((m) => m.role === 'system');
   const nonSystem = messages.filter((m) => m.role !== 'system');
   const systemTokens = estimateConversationTokens(system);
-  const bodyBudget = Math.max(1_024, options.contextWindow - systemTokens);
+  const bodyBudget = Math.max(256, options.contextWindow - systemTokens);
   const { older, tail } = partitionForCompaction(nonSystem, options.contextWindow, bodyBudget);
   if (older.length === 0) {
     throw new NothingToCompactError('No older turns available to compact');
@@ -1815,7 +1820,7 @@ export async function distillConversation(
   const system = messages.filter((m) => m.role === 'system');
   const nonSystem = messages.filter((m) => m.role !== 'system');
   const systemTokens = estimateConversationTokens(system);
-  const bodyBudget = Math.max(1_024, options.contextWindow - systemTokens);
+  const bodyBudget = Math.max(256, options.contextWindow - systemTokens);
   const { older, tail } = partitionForCompaction(nonSystem, options.contextWindow, bodyBudget);
   if (older.length === 0) {
     throw new NothingToCompactError('No older turns available to distill');
@@ -2326,9 +2331,12 @@ export class CompactionManager {
           : this._lifetime.signal;
         const assertStillActive = (): void => {
           if (this._disposed || effectiveSignal.aborted) {
-            throw new Error('Compaction aborted or disposed');
+            throw (effectiveSignal.reason instanceof Error && effectiveSignal.reason.name === 'AbortError'
+              ? effectiveSignal.reason
+              : Object.assign(new Error('Compaction aborted or disposed'), { name: 'AbortError' }));
           }
         };
+        assertStillActive();
 
         let compactedMsgs: CompactableMessage[];
         let summary: string;
@@ -2462,6 +2470,18 @@ export class CompactionManager {
                 const { images: _imgs, attachments: _atts, ...rest } = m;
                 const note = rest.content ? `${rest.content}\n[media omitted]` : '[media omitted]';
                 return { ...rest, content: note };
+              });
+            }
+            if (needsMoreReduction([...sys, ...trimmedNonSys])) {
+              // Strip thinkingBlocks (extended thinking / redacted thinking) if clipping text/media alone
+              // could not reduce tokens (e.g. extended-thinking turns hitting Anthropic context limits).
+              trimmedNonSys = trimmedNonSys.map((m) => {
+                const rec = m as unknown as Record<string, unknown>;
+                const tbs = rec['thinkingBlocks'];
+                if (!Array.isArray(tbs) || tbs.length === 0) return m;
+                const clone = { ...m } as Record<string, unknown>;
+                delete clone['thinkingBlocks'];
+                return clone as unknown as CompactableMessage;
               });
             }
             if (needsMoreReduction([...sys, ...trimmedNonSys])) {

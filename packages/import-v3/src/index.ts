@@ -61,6 +61,106 @@ const MAX_IMPORT_SQLITE_EXTRACTED_BYTES = 64 * 1024 * 1024;
 const MAX_IMPORT_JSON_ARRAY_ITEMS = 10_000;
 const MAX_IMPORT_JSONL_LINES = 50_000;
 const MAX_IMPORT_DIR_ENTRIES = 5_000;
+const IMPORT_CRON_MAX_LENGTH = 128;
+const IMPORT_CRON_MAX_LIST_PARTS = 64;
+const IMPORT_CRON_MONTH_LENGTHS = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
+const IMPORT_CRON_MONTH_ALIASES: Readonly<Record<string, string>> = {
+  JAN: '1', FEB: '2', MAR: '3', APR: '4', MAY: '5', JUN: '6',
+  JUL: '7', AUG: '8', SEP: '9', OCT: '10', NOV: '11', DEC: '12',
+};
+const IMPORT_CRON_DOW_ALIASES: Readonly<Record<string, string>> = {
+  SUN: '0', MON: '1', TUE: '2', WED: '3', THU: '4', FRI: '5', SAT: '6',
+};
+
+function parseImportedCronField(token: string, min: number, max: number): Set<number> | 'any' | null {
+  if (token === '*') return 'any';
+  const parts = token.split(',');
+  if (parts.length === 0 || parts.length > IMPORT_CRON_MAX_LIST_PARTS) return null;
+  const values = new Set<number>();
+  for (const rawPart of parts) {
+    const part = rawPart.trim();
+    if (!part) return null;
+    if (part === '*') {
+      for (let v = min; v <= max; v += 1) values.add(v);
+      continue;
+    }
+    const [base, stepRaw, extraStep] = part.split('/');
+    if (extraStep !== undefined || !base) return null;
+    let step = 1;
+    if (stepRaw !== undefined) {
+      if (!/^\d+$/.test(stepRaw)) return null;
+      step = Number(stepRaw);
+      if (!Number.isInteger(step) || step < 1 || step > max - min + 1) return null;
+    }
+    let from: number;
+    let to: number;
+    if (base === '*') {
+      from = min;
+      to = max;
+    } else if (stepRaw !== undefined && !base.includes('-')) {
+      if (!/^\d+$/.test(base)) return null;
+      from = Number(base);
+      if (!Number.isInteger(from) || from < min || from > max) return null;
+      to = max;
+    } else {
+      const [fromRaw, toRaw, extraRange] = base.split('-');
+      if (extraRange !== undefined || !fromRaw || !/^\d+$/.test(fromRaw)) return null;
+      from = Number(fromRaw);
+      if (!Number.isInteger(from) || from < min || from > max) return null;
+      if (toRaw === undefined) {
+        to = from;
+      } else {
+        if (!/^\d+$/.test(toRaw)) return null;
+        to = Number(toRaw);
+        if (!Number.isInteger(to) || to < min || to > max) return null;
+      }
+      if (from > to) return null;
+    }
+    for (let v = from; v <= to; v += step) values.add(v);
+  }
+  return values.size > 0 ? values : null;
+}
+
+/** Validate a standard 5-field POSIX cron expression (matching `mod-schedules` syntax & reachability). */
+function isValidImportedCronExpression(source: string): boolean {
+  const trimmed = source.trim();
+  if (trimmed.length === 0 || trimmed.length > IMPORT_CRON_MAX_LENGTH) return false;
+  const rawParts = trimmed.split(/\s+/);
+  if (rawParts.length !== 5) return false;
+  const normalized = rawParts.map((field, idx) => {
+    const upper = field.trim().toUpperCase();
+    if (idx === 3) {
+      return upper.replace(/\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\b/g, (m) => IMPORT_CRON_MONTH_ALIASES[m] ?? m);
+    }
+    if (idx === 4) {
+      const withUpperSun = upper.replace(/\b(MON|TUE|WED|THU|FRI|SAT|[1-6])-SUN\b/g, '$1-7');
+      return withUpperSun.replace(/\b(SUN|MON|TUE|WED|THU|FRI|SAT)\b/g, (m) => IMPORT_CRON_DOW_ALIASES[m] ?? m);
+    }
+    return upper;
+  });
+  const minute = parseImportedCronField(normalized[0]!, 0, 59);
+  const hour = parseImportedCronField(normalized[1]!, 0, 23);
+  const dom = parseImportedCronField(normalized[2]!, 1, 31);
+  const month = parseImportedCronField(normalized[3]!, 1, 12);
+  const dow = parseImportedCronField(normalized[4]!, 0, 7);
+  if (!minute || !hour || !dom || !month || !dow) return false;
+  if (dom !== 'any' && dow === 'any') {
+    let firstDay = 31;
+    for (let d = 1; d <= 31; d += 1) {
+      if (dom.has(d)) { firstDay = d; break; }
+    }
+    let reachable = false;
+    for (let m = 1; m <= 12; m += 1) {
+      if (month !== 'any' && !month.has(m)) continue;
+      if (firstDay <= IMPORT_CRON_MONTH_LENGTHS[m]!) {
+        reachable = true;
+        break;
+      }
+    }
+    if (!reachable) return false;
+  }
+  return true;
+}
 
 const SENSITIVE_HOME_DIR_NAMES = new Set([
   '.ssh',
@@ -621,20 +721,55 @@ export function archiveLegacyV3ToSubdir(
           hasConflict = true;
           break;
         }
-        // Symmetric SQLite sidecar conflict check:
-        // (1) Avoid moving an orphaned sidecar onto an already-archived base DB in `v3/`.
-        // (2) Avoid moving a base DB alongside pre-existing stale `-wal`/`-shm`/`-journal` sidecars in `v3/`.
+        // Symmetric SQLite sidecar conflict check across BOTH `realTargetDir` and `realRoot`:
+        // (1) Never move an orphaned sidecar onto an already-archived base DB in `v3/` or away from
+        //     a skipped (e.g., symlinked) base DB or sibling sidecar still remaining in `realRoot`.
+        // (2) Never move a base DB alongside pre-existing stale `-wal`/`-shm`/`-journal` sidecars in
+        //     `v3/` or away from a skipped (e.g., symlinked) sidecar still remaining in `realRoot`.
         for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
           if (name.endsWith(suffix) && name.length > suffix.length) {
             const baseName = name.slice(0, -suffix.length);
-            if (!group.includes(baseName) && pathExistsNoFollow(join(realTargetDir, baseName))) {
+            if (
+              !group.includes(baseName)
+              && (pathExistsNoFollow(join(realTargetDir, baseName)) || pathExistsNoFollow(join(realRoot, baseName)))
+            ) {
               hasConflict = true;
+              warnings.push(
+                redactLocalText(
+                  `Skipped "${name}" while archiving legacy v3 state to avoid splitting SQLite sidecar from "${baseName}".`,
+                ),
+              );
               break;
             }
+            for (const otherSuffix of SQLITE_SIDECAR_SUFFIXES) {
+              const siblingSidecar = `${baseName}${otherSuffix}`;
+              if (
+                siblingSidecar !== name
+                && !group.includes(siblingSidecar)
+                && (pathExistsNoFollow(join(realTargetDir, siblingSidecar)) || pathExistsNoFollow(join(realRoot, siblingSidecar)))
+              ) {
+                hasConflict = true;
+                warnings.push(
+                  redactLocalText(
+                    `Skipped "${name}" while archiving legacy v3 state to avoid splitting SQLite sidecar from "${siblingSidecar}".`,
+                  ),
+                );
+                break;
+              }
+            }
+            if (hasConflict) break;
           }
           const sidecarName = `${name}${suffix}`;
-          if (!group.includes(sidecarName) && pathExistsNoFollow(join(realTargetDir, sidecarName))) {
+          if (
+            !group.includes(sidecarName)
+            && (pathExistsNoFollow(join(realTargetDir, sidecarName)) || pathExistsNoFollow(join(realRoot, sidecarName)))
+          ) {
             hasConflict = true;
+            warnings.push(
+              redactLocalText(
+                `Skipped "${name}" while archiving legacy v3 state to avoid splitting SQLite database from "${sidecarName}".`,
+              ),
+            );
             break;
           }
         }
@@ -2644,12 +2779,18 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
                 : typeof r['task'] === 'string'
                   ? r['task'].trim()
                   : '';
-            if (!name || !cron || !prompt || cron.split(/\s+/).length !== 5) continue;
+            if (!name || !cron || !prompt) continue;
+            const normalizedCron = cron.split(/\s+/).join(' ');
+            const redactedCron = redactLocalText(normalizedCron);
+            if (redactedCron !== normalizedCron || !isValidImportedCronExpression(normalizedCron)) {
+              addWarning(redactLocalText(`Skipped schedule "${name}" from ${rel}: invalid 5-field cron expression "${redactedCron}".`));
+              continue;
+            }
             const id = typeof r['id'] === 'string' && r['id'].trim()
               ? `v3_${r['id'].trim()}`
-              : deterministicId('sched', `${rel}:${idx}:${name}:${cron}`);
+              : deterministicId('sched', `${rel}:${idx}:${name}:${normalizedCron}`);
             const enabled = r['enabled'] === false ? 0 : 1;
-            const res = insert.run(id, redactLocalText(name), cron, redactLocalText(prompt), enabled, null, Date.now());
+            const res = insert.run(id, redactLocalText(name), redactedCron, redactLocalText(prompt), enabled, null, Date.now());
             if (res.changes > 0) txSchedulesImported += 1;
           }
         });

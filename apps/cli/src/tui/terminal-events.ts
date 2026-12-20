@@ -29,6 +29,7 @@ import {
   filterModuleModalEntries,
   filterSessionModalEntries,
   filterSettingsEntries,
+  measureShortcutsModalScroll,
   measureSurfaceModalScroll,
   ONBOARDING_TOPICS,
   resolveModelWorkspaceView,
@@ -53,6 +54,7 @@ import {
   getCurrentAutonomyLevel,
   getTuiTheme,
   hydrateSessionTranscript,
+  isSessionScopedWorkspaceModal,
   isTurnRunning,
   persistSessionFolds,
   pushWorkTreeEvent,
@@ -96,6 +98,15 @@ export function handleTerminalEvent(
         tui.modal = { ...tui.modal, selectedIndex: nextIdx };
         actions.renderNow();
       }
+    } else if (tui.modal.kind === 'shortcuts') {
+      const { cols, rows } = tui.getSize();
+      const { maxScroll } = measureShortcutsModalScroll(cols, rows);
+      const cur = Math.max(0, Math.min(maxScroll, tui.modal.selectedIndex));
+      const nextIdx = up
+        ? Math.max(0, cur - 3)
+        : Math.min(maxScroll, cur + 3);
+      tui.modal = { ...tui.modal, selectedIndex: nextIdx };
+      actions.renderNow();
     } else if (tui.modal.kind === 'surface' && !tui.modal.surfaceLayer) {
       const { cols, rows } = tui.getSize();
       const { maxScroll } = measureSurfaceModalScroll(tui.modal.bodyLines ?? [], cols, rows);
@@ -134,8 +145,11 @@ export function handleTerminalEvent(
               actions.closeModal(filtered[idx]!);
             }
           } else if (tui.activeWorkspaceModal?.kind === 'settings') {
-            if (hit.id.startsWith('topic:')) {
-              const idx = Number.parseInt(hit.id.slice('topic:'.length), 10);
+            if (hit.id.startsWith('topic:') || hit.id.startsWith('tab:topic:')) {
+              const rawIdx = hit.id.startsWith('tab:topic:')
+                ? hit.id.slice('tab:topic:'.length)
+                : hit.id.slice('topic:'.length);
+              const idx = Number.parseInt(rawIdx, 10);
               if (Number.isFinite(idx) && idx >= 0) {
                 tui.activeWorkspaceModal.topicIndex = idx;
                 tui.activeWorkspaceModal.selectedIndex = 0;
@@ -260,7 +274,8 @@ export function handleTerminalEvent(
               const flat = resolveModelWorkspaceView(tui.activeWorkspaceModal).flat;
               const target = Number.isFinite(idx) ? flat[idx] : undefined;
               if (target) {
-                if (tui.activeWorkspaceModal.selectedIndex === idx) {
+                const clampedSel = Math.max(0, Math.min(flat.length - 1, tui.activeWorkspaceModal.selectedIndex));
+                if (clampedSel === idx) {
                   if (target.kind === 'provider') {
                     tui.activeWorkspaceModal.selectedProvider = target.provider.id;
                     tui.activeWorkspaceModal.query = '';
@@ -268,7 +283,7 @@ export function handleTerminalEvent(
                     actions.renderNow();
                   } else {
                     const hostGen = tui.hostGen;
-                    const targetSessionId = tui.activeSessionId;
+                    const targetSessionId = tui.activeWorkspaceModal.sessionId ?? tui.activeSessionId;
                     actions.closeModal(null);
                     void tui.client.call('session.update', { sessionId: targetSessionId, model: target.model.id })
                       .then(() => {
@@ -713,7 +728,20 @@ export function handleTerminalEvent(
       return;
     }
     if (tui.modal.kind === 'shortcuts') {
-      if (nav === 'choose' || ev.char === '?' || ev.char === 'q') actions.closeModal(null);
+      const { cols, rows } = tui.getSize();
+      const { maxScroll } = measureShortcutsModalScroll(cols, rows);
+      const cur = Math.max(0, Math.min(maxScroll, tui.modal.selectedIndex));
+      if (nav === 'choose' || ev.char === '?' || ev.char === 'q') {
+        actions.closeModal(null);
+      } else if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
+        const step = ev.name === 'home' ? maxScroll : ev.name === 'pageup' ? 8 : 1;
+        tui.modal = { ...tui.modal, selectedIndex: Math.max(0, cur - step) };
+        actions.renderNow();
+      } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
+        const step = ev.name === 'end' ? maxScroll : ev.name === 'pagedown' ? 8 : 1;
+        tui.modal = { ...tui.modal, selectedIndex: Math.min(maxScroll, cur + step) };
+        actions.renderNow();
+      }
       return;
     }
     if (tui.modal.kind === 'surface' && !tui.modal.surfaceLayer) {
@@ -1469,6 +1497,16 @@ export function handleDaemonEvent(
         actions.setTransientStatus('Active session was deleted — switched to another session');
         actions.resyncActiveSession('Active session was deleted — switched to another session');
       } else {
+        tui.modalGen += 1;
+        if (isSessionScopedWorkspaceModal(tui.activeWorkspaceModal)) {
+          tui.activeWorkspaceModal = null;
+          tui.modal = null;
+          if (tui.modalResolve) {
+            const prev = tui.modalResolve;
+            tui.modalResolve = null;
+            prev(null);
+          }
+        }
         hydrateSessionTranscript(tui, tui.activeSessionId);
         actions.setTransientStatus('Active session was deleted');
         actions.syncSpinner();

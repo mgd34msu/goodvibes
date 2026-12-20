@@ -13,6 +13,7 @@ export interface ParsedPluginPromptEvent {
   readonly kind: 'select' | 'confirm' | 'input';
   readonly prompt: string;
   readonly choices?: readonly string[] | undefined;
+  readonly sessionId?: string | undefined;
 }
 
 export function parsePluginNotifyEvent(rawEvent: unknown): ParsedPluginNotifyEvent | null {
@@ -44,12 +45,16 @@ export function parsePluginPromptEvent(rawEvent: unknown): ParsedPluginPromptEve
   const choices = rawKind === 'select' && Array.isArray(rec['choices'])
     ? rec['choices'].filter((c): c is string => typeof c === 'string')
     : undefined;
+  const sessionId = typeof rec['sessionId'] === 'string' && rec['sessionId'].trim()
+    ? rec['sessionId'].trim()
+    : undefined;
   return {
     promptId,
     pluginId,
     kind: rawKind,
     prompt,
     ...(choices ? { choices } : {}),
+    ...(sessionId ? { sessionId } : {}),
   };
 }
 

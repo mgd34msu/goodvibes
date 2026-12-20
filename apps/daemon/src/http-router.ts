@@ -2568,6 +2568,50 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           if (live.daemonStopped || sink.isClosed()) {
             return withCors(new Response('Service Unavailable', { status: 503 }));
           }
+          if (routeAuthRes) {
+            const postBodyAuth = needsAsyncRouteCf ? await auth.resolveRequestAuthAsync(req) : auth.resolveRequestAuth(req);
+            if (!auth.isSameAuthContinuity(routeAuthRes, postBodyAuth)) {
+              return withCors(new Response('Unauthorized', { status: 401 }));
+            }
+            if (matchedModuleRoute.auth === 'owner' && postBodyAuth.principal.kind !== 'owner') {
+              return withCors(
+                Response.json(
+                  { ok: false, code: 'FORBIDDEN', message: `Route ${matchedModuleRoute.method} ${matchedModuleRoute.path} requires owner authentication` },
+                  { status: 403 },
+                ),
+              );
+            }
+            if (isSessionScopedPrincipal(postBodyAuth.principal)) {
+              return withCors(
+                Response.json(
+                  {
+                    ok: false,
+                    code: 'FORBIDDEN',
+                    message: `Forbidden: continuation token scoped to session "${postBodyAuth.principal.sessionId}" cannot access module HTTP route ${matchedModuleRoute.method} ${matchedModuleRoute.path}`,
+                  },
+                  { status: 403 },
+                ),
+              );
+            }
+            if (isPeerPrincipal(postBodyAuth.principal)) {
+              return withCors(
+                Response.json(
+                  {
+                    ok: false,
+                    code: 'FORBIDDEN',
+                    message: `Forbidden: peer link "${postBodyAuth.principal.kind === 'device' ? postBodyAuth.principal.deviceId : 'peer'}" cannot access module HTTP route ${matchedModuleRoute.method} ${matchedModuleRoute.path}`,
+                  },
+                  { status: 403 },
+                ),
+              );
+            }
+            const postBodyBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+            if (postBodyBadRelay) return withCors(postBodyBadRelay);
+            routeAuthRes = postBodyAuth;
+            routePrincipal = postBodyAuth.principal;
+            routeTransport = classifyRequestTransport(postBodyAuth);
+            routeIsRelayed = isRelayedHttpRequest(req.headers, routeTransport);
+          }
           if (Buffer.byteLength(rawBody, 'utf8') > MAX_RPC_BODY_BYTES) {
             return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds limit' }, { status: 413 }));
           }

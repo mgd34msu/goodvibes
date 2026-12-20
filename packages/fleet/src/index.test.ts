@@ -1106,4 +1106,295 @@ describe('fleet', () => {
       sink.close();
     }
   });
+
+  test('hides host-global nodes and observedPid for non-admin restricted devices across list, inspect, and archive', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const fleet = new FleetCoordinator(sink);
+      fleet.upsertNode({
+        id: 'session:S1',
+        label: 'Session S1',
+        kind: 'session',
+        sessionId: 'S1',
+        state: 'running',
+      });
+      fleet.recordUsage('session:S1', { inputTokens: 120, outputTokens: 30, costUsd: 0.02, costSource: 'provider' });
+      fleet.upsertNode({
+        id: 'svc_daemon_heartbeat',
+        label: 'Heartbeat Service',
+        kind: 'background-service',
+        isBackgroundService: true,
+        state: 'running',
+      });
+      fleet.upsertNode({
+        id: 'ext_codex_1',
+        label: 'External Codex Harness',
+        kind: 'external-harness',
+        driverId: 'codex',
+        state: 'running',
+      });
+      fleet.recordUsage('ext_codex_1', { inputTokens: 9000, outputTokens: 1000, costUsd: 1.5, costSource: 'provider' });
+      fleet.syncObservedExternalProcesses([
+        { pid: 43210, driverId: 'claude-code', command: 'claude chat', label: 'Observed Claude Code (pid 43210)' },
+      ]);
+      // Archive a finished observed external process to verify fleet.archive isolation too
+      fleet.syncObservedExternalProcesses([]);
+      fleet.syncObservedExternalProcesses([
+        { pid: 43211, driverId: 'claude-code', command: 'claude chat', label: 'Observed Claude Code (pid 43211)' },
+      ]);
+      // Archive a finished external-harness node and a finished session node
+      fleet.upsertNode({
+        id: 'ext_done_1',
+        label: 'Done External Harness',
+        kind: 'external-harness',
+        state: 'done',
+      });
+      fleet.upsertNode({
+        id: 'w_done_1',
+        label: 'Done Worker',
+        kind: 'subagent',
+        sessionId: 'S1',
+        state: 'done',
+      });
+      fleet.cleanFinishedNodes();
+
+      let currentFilter: {
+        readonly isPeer?: boolean;
+        readonly hideHostProcesses?: boolean;
+        readonly hideApprovalDetails?: boolean;
+        readonly sessionId?: string;
+      } = {
+        isPeer: false,
+        hideApprovalDetails: true,
+      };
+      const mod = createFleetModule(fleet, { resolveReadFilter: () => currentFilter });
+      const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+      mod.setup({
+        registerRpc: (def) => {
+          rpcs.set(def.method, async (input) => await def.handler(def.inputSchema.parse(input)));
+        },
+        registerTool: () => {},
+        publishEvent: (event, sessionId) => ({ seq: 0, eventId: 'test', ts: Date.now(), event, ...(sessionId ? { sessionId } : {}) }),
+      });
+
+      // Non-admin paired device (even with isPeer: false) must not see obs_*, svc_*, background-service, external-harness, or observedPid
+      const restrictedList = (await rpcs.get('fleet.list')!({ includeBackground: true })) as {
+        nodes: Array<{ id: string; kind: string }>;
+      };
+      expect(restrictedList.nodes.map((n) => n.id)).toEqual(['session:S1']);
+
+      const restrictedInspect = (await rpcs.get('fleet.inspect')!({ includeBackground: true })) as {
+        nodes: Array<{ id: string; observedPid?: number }>;
+        aggregate: { usage: { inputTokens: number }; costUsd: number | null };
+      };
+      expect(restrictedInspect.nodes.map((n) => n.id)).toEqual(['session:S1']);
+      expect(restrictedInspect.nodes.every((n) => n.observedPid === undefined)).toBe(true);
+      expect(restrictedInspect.aggregate.usage.inputTokens).toBe(120);
+      expect(restrictedInspect.aggregate.costUsd).toBe(0.02);
+
+      const restrictedArchive = (await rpcs.get('fleet.archive')!({})) as {
+        nodes: Array<{ id: string; observedPid?: number }>;
+      };
+      expect(restrictedArchive.nodes.map((n) => n.id)).toEqual(['w_done_1']);
+      expect(restrictedArchive.nodes.every((n) => n.observedPid === undefined)).toBe(true);
+
+      // Explicit hideHostProcesses: true also enforces isolation
+      currentFilter = { isPeer: false, hideHostProcesses: true, hideApprovalDetails: false };
+      const hideHostInspect = (await rpcs.get('fleet.inspect')!({ includeBackground: true })) as {
+        nodes: Array<{ id: string }>;
+      };
+      expect(hideHostInspect.nodes.map((n) => n.id)).toEqual(['session:S1']);
+
+      // Owner / admin filter sees all nodes including observedPid and background services
+      currentFilter = { isPeer: false, hideHostProcesses: false, hideApprovalDetails: false };
+      const ownerInspect = (await rpcs.get('fleet.inspect')!({ includeBackground: true })) as {
+        nodes: Array<{ id: string; observedPid?: number }>;
+      };
+      expect(ownerInspect.nodes.some((n) => n.id === 'svc_daemon_heartbeat')).toBe(true);
+      expect(ownerInspect.nodes.some((n) => n.id === 'ext_codex_1')).toBe(true);
+      expect(ownerInspect.nodes.find((n) => n.id === 'obs_claude-code_43211')?.observedPid).toBe(43211);
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('enforces principal and node-kind authorization on fleet control and clean RPCs, and per-session/per-principal quotas plus awaiting-approval restriction on fleet.register', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const invoked: string[] = [];
+      const fleet = new FleetCoordinator(sink, {
+        onStopNode: (n) => invoked.push(`stop:${n.id}`),
+        onInterruptNode: (n) => invoked.push(`interrupt:${n.id}`),
+        onKillNode: (n) => invoked.push(`kill:${n.id}`),
+        onPauseNode: (n) => invoked.push(`pause:${n.id}`),
+        onResumeNode: (n) => {
+          invoked.push(`resume:${n.id}`);
+          return true;
+        },
+        onSteerNode: (n) => {
+          invoked.push(`steer:${n.id}`);
+          return true;
+        },
+      });
+      fleet.upsertNode({
+        id: 'svc_daemon_heartbeat',
+        label: 'Heartbeat Service',
+        kind: 'background-service',
+        isBackgroundService: true,
+        state: 'running',
+      });
+      fleet.upsertNode({
+        id: 'ext_harness_1',
+        label: 'External Harness',
+        kind: 'external-harness',
+        state: 'running',
+      });
+      fleet.syncObservedExternalProcesses([
+        { pid: 55111, driverId: 'codex', command: 'codex exec', label: 'Observed Codex (pid 55111)' },
+      ]);
+      fleet.upsertNode({
+        id: 'session:S1',
+        label: 'Session 1',
+        kind: 'session',
+        sessionId: 'S1',
+        state: 'running',
+      });
+      fleet.upsertNode({
+        id: 'session:S2',
+        label: 'Session 2',
+        kind: 'session',
+        sessionId: 'S2',
+        state: 'running',
+      });
+      fleet.upsertNode({
+        id: 'done_worker',
+        label: 'Finished Worker',
+        kind: 'subagent',
+        sessionId: 'S2',
+        state: 'done',
+      });
+
+      let currentFilter: {
+        readonly isPeer?: boolean;
+        readonly hideHostProcesses?: boolean;
+        readonly hideApprovalDetails?: boolean;
+        readonly sessionId?: string;
+        readonly principalKey?: string;
+      } = {
+        isPeer: false,
+        hideHostProcesses: true,
+        hideApprovalDetails: true,
+        principalKey: 'device:dev-restricted',
+      };
+      const mod = createFleetModule(fleet, { resolveReadFilter: () => currentFilter });
+      const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+      mod.setup({
+        registerRpc: (def) => {
+          rpcs.set(def.method, async (input) => await def.handler(def.inputSchema.parse(input)));
+        },
+        registerTool: () => {},
+        publishEvent: (event, sessionId) => ({ seq: 0, eventId: 'test', ts: Date.now(), event, ...(sessionId ? { sessionId } : {}) }),
+      });
+
+      // Restricted non-admin caller cannot stop/interrupt/kill/pause/resume/steer host-global nodes
+      for (const targetId of ['svc_daemon_heartbeat', 'ext_harness_1', 'obs_codex_55111']) {
+        await expect(rpcs.get('fleet.stop')!({ nodeId: targetId })).rejects.toThrow(/Forbidden/i);
+        await expect(rpcs.get('fleet.interrupt')!({ nodeId: targetId })).rejects.toThrow(/Forbidden/i);
+        await expect(rpcs.get('fleet.kill')!({ nodeId: targetId })).rejects.toThrow(/Forbidden/i);
+        await expect(rpcs.get('fleet.pause')!({ nodeId: targetId })).rejects.toThrow(/Forbidden/i);
+        await expect(rpcs.get('fleet.resume')!({ nodeId: targetId })).rejects.toThrow(/Forbidden/i);
+        await expect(rpcs.get('fleet.steer')!({ nodeId: targetId, message: 'hi' })).rejects.toThrow(/Forbidden/i);
+      }
+      // Restricted caller cannot run daemon-wide fleet.clean
+      await expect(rpcs.get('fleet.clean')!({})).rejects.toThrow(/Forbidden.*clean/i);
+      // Restricted caller cannot register nodes in awaiting-approval state
+      await expect(
+        rpcs.get('fleet.register')!({
+          id: 'spoof_approval',
+          label: 'Fake approval',
+          kind: 'subagent',
+          sessionId: 'S1',
+          state: 'awaiting-approval',
+        }),
+      ).rejects.toThrow(/awaiting-approval/i);
+      expect(invoked).toEqual([]);
+
+      // Session-scoped principal cannot control nodes belonging to another session
+      currentFilter = {
+        isPeer: false,
+        hideHostProcesses: true,
+        hideApprovalDetails: true,
+        sessionId: 'S1',
+        principalKey: 'device:dev-scoped',
+      };
+      await expect(rpcs.get('fleet.kill')!({ nodeId: 'session:S2' })).rejects.toThrow(/own session/i);
+      await expect(rpcs.get('fleet.steer')!({ nodeId: 'session:S2', message: 'hi' })).rejects.toThrow(/own session/i);
+      expect(invoked).toEqual([]);
+
+      // Per-principal registration quota (32 live nodes) blocks unbounded registration across distinct sessions
+      currentFilter = {
+        isPeer: false,
+        hideHostProcesses: true,
+        hideApprovalDetails: true,
+        principalKey: 'device:quota-test',
+      };
+      for (let i = 0; i < 32; i += 1) {
+        await rpcs.get('fleet.register')!({
+          id: `qp_${i}`,
+          label: `Quota worker ${i}`,
+          kind: 'subagent',
+          sessionId: `quota_sess_${i}`,
+          state: 'running',
+        });
+      }
+      await expect(
+        rpcs.get('fleet.register')!({
+          id: 'qp_overflow',
+          label: 'Quota overflow',
+          kind: 'subagent',
+          sessionId: 'quota_sess_overflow',
+          state: 'running',
+        }),
+      ).rejects.toThrow(/per principal/i);
+
+      // Removing a node frees quota immediately
+      fleet.removeNode('qp_0');
+      await expect(
+        rpcs.get('fleet.register')!({
+          id: 'qp_replacement',
+          label: 'Replacement',
+          kind: 'subagent',
+          sessionId: 'quota_sess_replacement',
+          state: 'running',
+        }),
+      ).resolves.toBeDefined();
+
+      // Per-session registration quota (32 live nodes in one session) even for admin callers
+      currentFilter = { isPeer: false, hideHostProcesses: false, hideApprovalDetails: false };
+      for (let i = 0; i < 32; i += 1) {
+        await rpcs.get('fleet.register')!({
+          id: `qs_${i}`,
+          label: `Session quota worker ${i}`,
+          kind: 'subagent',
+          sessionId: 'S_QUOTA',
+          state: 'running',
+        });
+      }
+      await expect(
+        rpcs.get('fleet.register')!({
+          id: 'qs_overflow',
+          label: 'Session quota overflow',
+          kind: 'subagent',
+          sessionId: 'S_QUOTA',
+          state: 'running',
+        }),
+      ).rejects.toThrow(/per session/i);
+
+      // Admin caller can run fleet.clean and clean finished nodes
+      const cleanRes = (await rpcs.get('fleet.clean')!({})) as { cleaned: number };
+      expect(cleanRes.cleaned).toBe(1);
+    } finally {
+      sink.close();
+    }
+  });
 });

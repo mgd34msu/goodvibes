@@ -140,16 +140,20 @@ export function linuxInhibitChildArgs(
   who: string,
   why: string,
   mode: PowerInhibitMode = 'block',
+  options?: { readonly noAskPassword?: boolean | undefined },
 ): string[] {
   const safeWhy = sanitizeInhibitText(why, 'GoodVibes active work', 120);
-  return [
+  const args = [
     `--what=${cls}`,
     `--who=${who}`,
     `--why=${safeWhy}`,
     `--mode=${mode}`,
-    '--no-ask-password',
-    'cat',
   ];
+  if (options?.noAskPassword !== false) {
+    args.push('--no-ask-password');
+  }
+  args.push('cat');
+  return args;
 }
 
 /**
@@ -510,11 +514,18 @@ export async function reapOrphanedLinuxPowerChildren(
   for (const row of rows) {
     if (row.pid === selfPid || row.pid <= 1) continue;
     const ownerPid = stampedLinuxOwnerPid(row, whoPrefix);
-    if (ownerPid === null || ownerPid === selfPid) continue;
-    const liveOwnerStartTime = isAlive(ownerPid) ? getStartTime(ownerPid) : null;
+    if (ownerPid === null) continue;
+    const ownerAlive = ownerPid === selfPid || isAlive(ownerPid);
+    const liveOwnerStartTime = ownerAlive ? getStartTime(ownerPid) : null;
+    if (ownerPid === selfPid) {
+      const hasStartEvidence =
+        liveOwnerStartTime !== null
+        && (row.ownerStartTime !== undefined || row.startTime !== undefined);
+      if (!hasStartEvidence) continue;
+    }
     if (!isOwnerDeadOrRecycled({
       ownerPid,
-      isAlive,
+      isAlive: (pid) => pid === selfPid || isAlive(pid),
       ownerStartTime: row.ownerStartTime,
       childStartTime: row.startTime,
       liveOwnerStartTime,
@@ -621,21 +632,45 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
       ? Math.floor(options.startProbeMs)
       : DEFAULT_START_PROBE_MS;
 
+  let probedBinPath: string | null = null;
+  let supportsNoAskPassword: boolean | null = null;
+
+  const probeSystemdInhibit = async (binPath: string): Promise<{ readonly available: boolean; readonly noAskPassword: boolean }> => {
+    try {
+      const withFlag = await runCommand(
+        [binPath, '--list', '--no-legend', '--no-ask-password'],
+        { timeoutMs: 5_000, env: options.env, cwd: options.cwd },
+      );
+      if (withFlag.exitCode === 0 && !withFlag.timedOut) {
+        probedBinPath = binPath;
+        supportsNoAskPassword = true;
+        return { available: true, noAskPassword: true };
+      }
+      if (!withFlag.timedOut) {
+        const withoutFlag = await runCommand(
+          [binPath, '--list', '--no-legend'],
+          { timeoutMs: 5_000, env: options.env, cwd: options.cwd },
+        );
+        if (withoutFlag.exitCode === 0 && !withoutFlag.timedOut) {
+          probedBinPath = binPath;
+          supportsNoAskPassword = false;
+          return { available: true, noAskPassword: false };
+        }
+      }
+      return { available: false, noAskPassword: supportsNoAskPassword ?? true };
+    } catch {
+      return { available: false, noAskPassword: supportsNoAskPassword ?? true };
+    }
+  };
+
   return {
     platform: 'linux-logind',
 
     async isAvailable(): Promise<boolean> {
       const caps = detectLinuxPowerCapabilities(whichFn);
       if (!caps.systemdInhibitPath) return false;
-      try {
-        const res = await runCommand(
-          [caps.systemdInhibitPath, '--list', '--no-legend', '--no-ask-password'],
-          { timeoutMs: 5_000, env: options.env, cwd: options.cwd },
-        );
-        return res.exitCode === 0 && !res.timedOut;
-      } catch {
-        return false;
-      }
+      const probed = await probeSystemdInhibit(caps.systemdInhibitPath);
+      return probed.available;
     },
 
     async reapOrphans(): Promise<number> {
@@ -650,6 +685,11 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
       const caps = detectLinuxPowerCapabilities(whichFn);
       const binPath = caps.systemdInhibitPath;
       if (!binPath) return null;
+
+      let useNoAskPassword = probedBinPath === binPath && supportsNoAskPassword !== null
+        ? supportsNoAskPassword
+        : true;
+      let probedInThisCall = probedBinPath === binPath && supportsNoAskPassword !== null;
 
       const mode: PowerInhibitMode = input.mode ?? 'block';
       const children: Array<{
@@ -675,9 +715,9 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
       };
       const uniqueClasses = [...new Set(input.classes)];
 
-      for (const cls of uniqueClasses) {
-        const args = linuxInhibitChildArgs(cls, stampedWho, input.why, mode);
-        const probed = await probeSpawnedInhibitor(
+      const spawnClass = (cls: PowerInhibitClass, noAskPassword: boolean): Promise<ProbedInhibitorChild | null> => {
+        const args = linuxInhibitChildArgs(cls, stampedWho, input.why, mode, { noAskPassword });
+        return probeSpawnedInhibitor(
           () => spawnInhibitor(binPath, args, {
             env: childEnv,
             cwd: options.cwd,
@@ -688,6 +728,18 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
           probeMs,
           options.timers,
         );
+      };
+
+      for (const cls of uniqueClasses) {
+        let probed = await spawnClass(cls, useNoAskPassword);
+        if (!probed && useNoAskPassword && !probedInThisCall) {
+          probedInThisCall = true;
+          const capability = await probeSystemdInhibit(binPath);
+          if (capability.available && !capability.noAskPassword) {
+            useNoAskPassword = false;
+            probed = await spawnClass(cls, false);
+          }
+        }
         if (probed) {
           children.push({ cls, child: probed.child, untrack: probed.untrack, exited: false });
           granted.push(cls);

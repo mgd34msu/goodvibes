@@ -21,13 +21,14 @@ import {
   resolveKitTokens,
   scrollCountText,
   searchRow,
+  tailText,
   wrapLines,
   type InsetLine,
   type KitHint,
   type KitRow,
 } from './surface-kit.ts';
 import { getThemeTokens, type TuiThemePalette, type TuiThemeTokens } from './themes.ts';
-import { wrapAnsiLine } from './width.ts';
+import { getDisplayWidth, wrapAnsiLine } from './width.ts';
 
 function safeIsoTimestamp(value: unknown): string {
   const d = new Date(typeof value === 'number' || typeof value === 'string' ? value : NaN);
@@ -1068,23 +1069,65 @@ export function buildMcpWorkspaceModal(input: {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   if (input.mode === 'form' && input.form) {
     const f = input.form;
+    const noticeText = input.statusNotice ? sanitizeModalInput(input.statusNotice) : '';
     const frame = beginModal(input.cols, input.rows, {
       title: 'MCP Workspace',
       crumbs: [f.editingId ? `Edit ${f.editingId}` : 'Add Server'],
       hints: [['tab', 'next field'], ['←→', 'cycle'], ['⏎', 'save'], ['esc', 'back']],
       width: Math.min(76, Math.max(44, input.cols - 6)),
-      height: fitModalHeight(input.rows, 6),
+      height: fitModalHeight(input.rows, noticeText ? 10 : 6),
       center: true,
       tokens,
       isLight: input.isLight,
     });
+    const innerW = Math.max(12, frame.r - frame.l + 1);
+    const maxValW = Math.max(10, innerW - 20);
+    const formatEditable = (raw: string, focused: boolean): string => {
+      const clean = sanitizeModalInput(raw);
+      if (!clean) return focused ? '(required)▏' : '(required)';
+      if (focused) {
+        const avail = Math.max(1, maxValW - 1);
+        const visible = getDisplayWidth(clean) > avail
+          ? `…${tailText(clean, Math.max(1, avail - 1))}`
+          : clean;
+        return `${visible}▏`;
+      }
+      return clipText(clean, maxValW);
+    };
     const rows: KitRow[] = [
-      { label: 'Name', right: `${sanitizeModalInput(f.name) || '(required)'}${f.focusedField === 0 ? '▏' : ''}`, selected: f.focusedField === 0, hitId: 'mcp-field:0' },
+      { label: 'Name', right: formatEditable(f.name, f.focusedField === 0), selected: f.focusedField === 0, hitId: 'mcp-field:0' },
       { label: 'Scope', right: `◀ ${f.scope} ▶`, selected: f.focusedField === 1, hitId: 'mcp-field:1' },
       { label: 'Transport', right: `◀ ${f.transport} ▶`, selected: f.focusedField === 2, hitId: 'mcp-field:2' },
-      { label: 'Command / URL', right: `${sanitizeModalInput(f.target) || '(required)'}${f.focusedField === 3 ? '▏' : ''}`, selected: f.focusedField === 3, hitId: 'mcp-field:3' },
+      { label: 'Command / URL', right: formatEditable(f.target, f.focusedField === 3), selected: f.focusedField === 3, hitId: 'mcp-field:3' },
     ];
-    drawList(frame.canvas, { rows, top: frame.top, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    const formBottom = Math.min(frame.bottom, frame.top + rows.length - 1);
+    drawList(frame.canvas, { rows, top: frame.top, bottom: formBottom, x0: frame.l, x1: frame.r });
+    if (noticeText && formBottom + 1 <= frame.bottom) {
+      const noticeFg = /failed|error/i.test(noticeText)
+        ? tokens.error
+        : /redacted|required|warn/i.test(noticeText)
+          ? tokens.warning
+          : /saving|connecting|refresh/i.test(noticeText)
+            ? tokens.brand
+            : tokens.success;
+      const cardTop = formBottom + 2;
+      const cardH = frame.bottom - cardTop + 1;
+      if (cardH >= 3) {
+        const p = inset(frame.canvas, frame.l, cardTop, innerW, cardH);
+        insetLines(frame.canvas, p, p.l, p.top, [
+          { text: noticeText, style: { fg: noticeFg, bold: true } },
+        ]);
+      } else {
+        const noticeRow = Math.min(frame.bottom, formBottom + 1);
+        const wrapped = wrapLines(noticeText, innerW);
+        let y = noticeRow;
+        for (const wl of wrapped) {
+          if (y > frame.bottom) break;
+          frame.canvas.put(frame.l, y, clipText(wl, innerW), { fg: noticeFg, bold: true });
+          y += 1;
+        }
+      }
+    }
     return finishModal(frame);
   }
 
@@ -1281,7 +1324,7 @@ function scoreBareModelMatch(m: ModelCatalogEntry, q: string): number {
 /** Score a provider STRICTLY against its provider ID and provider display name. */
 function scoreProviderMatch(p: ModelWorkspaceProviderSummary, q: string): number {
   const id = p.id.toLowerCase();
-  const name = p.displayName.toLowerCase();
+  const name = (p.displayName ?? p.id).toLowerCase();
   if (id === q || name === q) return 100;
   if (id.startsWith(q)) return 90;
   if (name.startsWith(q)) return 85;
@@ -2059,6 +2102,12 @@ export function filterSettingsEntries(
   return [...items];
 }
 
+export function isSettingsSidebarVisible(cols: number, topicCount: number, searching: boolean): boolean {
+  if (searching || cols < NARROW_MODAL_BREAKPOINT || topicCount <= 1) return false;
+  const layout = computeModalFrameLayout(cols, 40, { center: true });
+  return layout.innerWidth >= 72;
+}
+
 export function buildSettingsModal(input: {
   readonly entries: readonly SettingsModalEntry[];
   readonly query: string;
@@ -2109,12 +2158,13 @@ export function buildSettingsModal(input: {
     || focused?.id === 'cycle:compact'
     || focused?.id === 'open:context'
   );
+  const showSidebarHint = isSettingsSidebarVisible(input.cols, topics.length, searching);
   const frame = beginModal(input.cols, input.rows, {
     title: 'Settings',
     crumbs: searching ? ['Search'] : activeTopic ? [activeTopic] : undefined,
     hints: searching
       ? [['↑↓', 'move'], ['⏎', 'change'], ['←→', 'cycle'], ['esc', 'clear']]
-      : [['tab', 'pane'], ['↑↓', 'move'], ['⏎/space', 'change'], ['←→', 'cycle'], ['esc', 'close']],
+      : [['tab', showSidebarHint ? 'pane' : 'topic'], ['↑↓', 'move'], ['⏎/space', 'change'], ['←→', 'cycle'], ['esc', 'close']],
     height: fitModalHeight(input.rows, stableBody),
     center: true,
     tokens,
@@ -2126,6 +2176,9 @@ export function buildSettingsModal(input: {
     : `${input.entries.length} settings`;
   searchRow(frame, frame.top, input.query, 'Search settings by name, key or what they do', countLabel);
 
+  const live = input.liveContext;
+  const showSidebar = !searching && !frame.canvas.compact && topics.length > 1 && (frame.r - frame.l + 1) >= 72;
+  const effectiveFocusRegion = showSidebar ? focusRegion : 'rows';
   const bodyTop = frame.top + 2;
   const rowItems: KitRow[] = filtered.length === 0
     ? [{ label: 'No settings match this query.', muted: true }]
@@ -2153,14 +2206,12 @@ export function buildSettingsModal(input: {
           desc: searching ? `[${entry.category}]` : undefined,
           right: rightDisplay,
           rightFg,
-          selected: focusRegion === 'rows' && idx === clamped,
-          current: focusRegion === 'topics' && idx === clamped,
+          selected: effectiveFocusRegion === 'rows' && idx === clamped,
+          current: effectiveFocusRegion === 'topics' && idx === clamped,
           hitId: `setting:${entry.id}`,
         };
       });
 
-  const live = input.liveContext;
-  const showSidebar = !searching && !frame.canvas.compact && topics.length > 1 && (frame.r - frame.l + 1) >= 72;
   if (showSidebar) {
     const railW = 18;
     const railX1 = frame.l + railW - 1;
@@ -2311,11 +2362,38 @@ export function buildSettingsModal(input: {
       }
     }
   } else {
+    let listTop = bodyTop;
+    if (!searching && topics.length > 1 && bodyTop <= frame.bottom) {
+      const availW = Math.max(10, frame.r - frame.l + 1);
+      // Compute a sliding tab window that ALWAYS includes `safeTopicIdx` within the compact width
+      let startIdx = 0;
+      const tabWidth = (label: string): number => getDisplayWidth(` ${label} `) + 1;
+      let spanToActive = 0;
+      for (let i = safeTopicIdx; i >= 0; i -= 1) {
+        const w = tabWidth(topics[i]!);
+        if (i < safeTopicIdx && spanToActive + w > availW) {
+          startIdx = i + 1;
+          break;
+        }
+        spanToActive += w;
+        startIdx = i;
+      }
+      const visibleTabs = topics.slice(startIdx).map((t, offset) => {
+        const idx = startIdx + offset;
+        return {
+          id: `topic:${idx}`,
+          label: t,
+          active: idx === safeTopicIdx,
+        };
+      });
+      drawTabs(frame.canvas, frame.l, bodyTop, visibleTabs, frame.r);
+      listTop = Math.min(frame.bottom, bodyTop + 2);
+    }
     const docH = focused || input.statusNotice ? 4 : 0;
-    const listBottom = Math.max(bodyTop, frame.bottom - (docH > 0 ? docH + 1 : 0));
-    const res = drawList(frame.canvas, { rows: rowItems, top: bodyTop, bottom: listBottom, x0: frame.l, x1: frame.r });
+    const listBottom = Math.max(listTop, frame.bottom - (docH > 0 ? docH + 1 : 0));
+    const res = drawList(frame.canvas, { rows: rowItems, top: listTop, bottom: listBottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
-    const cardTop = Math.min(listBottom + 1, bodyTop + Math.max(1, res.rendered) + 1);
+    const cardTop = Math.min(listBottom + 1, listTop + Math.max(1, res.rendered) + 1);
     if ((focused || input.statusNotice) && cardTop + 2 <= frame.bottom) {
       const p = inset(frame.canvas, frame.l, cardTop, frame.r - frame.l + 1, Math.min(4, frame.bottom - cardTop + 1));
       insetLines(frame.canvas, p, p.l, p.top, [
@@ -2406,13 +2484,55 @@ export function buildAutonomyModal(input: {
   } else {
     const listBottom = Math.max(bodyTop, frame.bottom - 2);
     drawList(frame.canvas, { rows, top: bodyTop, bottom: listBottom, x0: frame.l, x1: frame.r });
-    const statusMsg = input.confirmingYolo
-      ? '▲ Confirm YOLO! Press Enter again or Esc to cancel.'
-      : focused.description;
-    frame.canvas.put(frame.l, frame.bottom, clipText(statusMsg, innerW), {
-      fg: input.confirmingYolo ? tokens.error : tokens.textMuted,
-      bold: Boolean(input.confirmingYolo),
-    });
+    const postureLine: { readonly text: string; readonly fg: string; readonly bold: boolean } | null = input.fallbackActive
+      ? {
+          text: `⚠ Decision model unavailable — falling back to low (HITL).${input.fallbackReason ? ` ${input.fallbackReason}` : ''}`,
+          fg: tokens.warning,
+          bold: true,
+        }
+      : input.decisionModelAvailable === false
+        ? {
+            text: '○ No System One model configured yet (medium/high fall back to low HITL).',
+            fg: tokens.textMuted,
+            bold: false,
+          }
+        : input.decisionModelAvailable === true
+          ? {
+              text: '● System One decision model ready for Medium and High autonomy.',
+              fg: tokens.success,
+              bold: false,
+            }
+          : null;
+    if (frame.bottom - 1 > listBottom && postureLine) {
+      if (input.confirmingYolo) {
+        frame.canvas.put(frame.l, frame.bottom - 1, clipText(postureLine.text, innerW), {
+          fg: postureLine.fg,
+          bold: postureLine.bold,
+        });
+        frame.canvas.put(frame.l, frame.bottom, clipText('▲ Confirm YOLO! Press Enter again or Esc to cancel.', innerW), {
+          fg: tokens.error,
+          bold: true,
+        });
+      } else {
+        frame.canvas.put(frame.l, frame.bottom - 1, clipText(focused.description, innerW), {
+          fg: tokens.textMuted,
+        });
+        frame.canvas.put(frame.l, frame.bottom, clipText(postureLine.text, innerW), {
+          fg: postureLine.fg,
+          bold: postureLine.bold,
+        });
+      }
+    } else {
+      const statusMsg = input.confirmingYolo
+        ? '▲ Confirm YOLO! Press Enter again or Esc to cancel.'
+        : input.fallbackActive && postureLine
+          ? postureLine.text
+          : focused.description;
+      frame.canvas.put(frame.l, frame.bottom, clipText(statusMsg, innerW), {
+        fg: input.confirmingYolo ? tokens.error : input.fallbackActive ? tokens.warning : tokens.textMuted,
+        bold: Boolean(input.confirmingYolo || input.fallbackActive),
+      });
+    }
   }
   return finishModal(frame);
 }
@@ -2820,61 +2940,107 @@ const SHORTCUT_SECTIONS: readonly ShortcutSection[] = [
   },
 ];
 
+type ShortcutColumnRow =
+  | { readonly kind: 'blank' }
+  | { readonly kind: 'header'; readonly title: string }
+  | { readonly kind: 'item'; readonly key: string; readonly desc: string };
+
+function flattenShortcutSections(secs: readonly ShortcutSection[]): ShortcutColumnRow[] {
+  const out: ShortcutColumnRow[] = [];
+  secs.forEach((sec, sIdx) => {
+    if (sIdx > 0) out.push({ kind: 'blank' });
+    out.push({ kind: 'header', title: sec.title });
+    for (const [key, desc] of sec.items) {
+      out.push({ kind: 'item', key, desc });
+    }
+  });
+  return out;
+}
+
+export function measureShortcutsModalScroll(cols: number, rows: number): {
+  readonly totalRows: number;
+  readonly visibleRows: number;
+  readonly maxScroll: number;
+} {
+  const twoCol = cols >= 88;
+  const leftRows = flattenShortcutSections([SHORTCUT_SECTIONS[0]!, SHORTCUT_SECTIONS[2]!]);
+  const rightRows = flattenShortcutSections([SHORTCUT_SECTIONS[1]!, SHORTCUT_SECTIONS[3]!]);
+  const allRows = flattenShortcutSections(SHORTCUT_SECTIONS);
+  const totalRows = twoCol ? Math.max(leftRows.length, rightRows.length) : allRows.length;
+  const desiredBody = totalRows + 1;
+  const layout = computeModalFrameLayout(cols, rows, {
+    hints: [['↑↓/PgUp/PgDn', 'scroll'], ['esc / ?', 'close']],
+    height: fitModalHeight(rows, desiredBody),
+    center: true,
+  });
+  const visibleRows = Math.max(1, layout.bottom - layout.top + 1);
+  return {
+    totalRows,
+    visibleRows,
+    maxScroll: Math.max(0, totalRows - visibleRows),
+  };
+}
+
 export function buildShortcutsHelpModal(input: {
   readonly cols: number;
   readonly rows: number;
+  readonly scrollOffset?: number | undefined;
   readonly isLight?: boolean | undefined;
   readonly tokens?: TuiThemeTokens | undefined;
 }): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   const twoCol = input.cols >= 88;
-  const leftSections = [SHORTCUT_SECTIONS[0]!, SHORTCUT_SECTIONS[2]!];
-  const rightSections = [SHORTCUT_SECTIONS[1]!, SHORTCUT_SECTIONS[3]!];
-  const calcColHeight = (secs: readonly ShortcutSection[]): number =>
-    secs.reduce((sum, s, i) => sum + 1 + s.items.length + (i > 0 ? 1 : 0), 0);
-  const desiredBody = twoCol
-    ? Math.max(calcColHeight(leftSections), calcColHeight(rightSections)) + 1
-    : calcColHeight(SHORTCUT_SECTIONS) + 1;
+  const leftRows = flattenShortcutSections([SHORTCUT_SECTIONS[0]!, SHORTCUT_SECTIONS[2]!]);
+  const rightRows = flattenShortcutSections([SHORTCUT_SECTIONS[1]!, SHORTCUT_SECTIONS[3]!]);
+  const allRows = flattenShortcutSections(SHORTCUT_SECTIONS);
+  const totalRows = twoCol ? Math.max(leftRows.length, rightRows.length) : allRows.length;
+  const desiredBody = totalRows + 1;
+  const scrollMetrics = measureShortcutsModalScroll(input.cols, input.rows);
+  const scrollable = scrollMetrics.maxScroll > 0;
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'GoodVibes Keyboard Shortcuts',
     sub: 'rebindable via ~/.goodvibes/v4/keybindings.json',
-    hints: [['esc / ?', 'close']],
+    hints: scrollable ? [['↑↓/PgUp/PgDn', 'scroll'], ['esc / ?', 'close']] : [['esc / ?', 'close']],
     height: fitModalHeight(input.rows, desiredBody),
     center: true,
     tokens,
     isLight: input.isLight,
   });
 
-  const drawSectionColumn = (secs: readonly ShortcutSection[], x0: number, x1: number): void => {
-    let y = frame.top;
+  const visibleRows = Math.max(1, frame.bottom - frame.top + 1);
+  const maxScroll = Math.max(0, totalRows - visibleRows);
+  const offset = Math.max(0, Math.min(maxScroll, input.scrollOffset ?? 0));
+  frame.hintRight = scrollCountText(offset, Math.max(0, totalRows - offset - visibleRows));
+
+  const drawRowsColumn = (colRows: readonly ShortcutColumnRow[], x0: number, x1: number): void => {
     const colW = Math.max(18, x1 - x0 + 1);
     const keyColW = Math.min(17, Math.max(12, Math.floor(colW * 0.4)));
-    secs.forEach((sec, sIdx) => {
-      if (sIdx > 0) y += 1;
-      if (y > frame.bottom) return;
-      frame.canvas.gradFg(x0, y, '✦', tokens.brand, tokens.brandEnd);
-      frame.canvas.put(x0 + 2, y, clipText(sec.title.toLowerCase(), colW - 2), { fg: tokens.accent, bold: true });
-      y += 1;
-      for (const [key, desc] of sec.items) {
-        if (y > frame.bottom) break;
-        drawKeycap(frame.canvas, x0, y, key);
+    for (let i = 0; i < visibleRows; i += 1) {
+      const y = frame.top + i;
+      if (y > frame.bottom) break;
+      const row = colRows[offset + i];
+      if (!row || row.kind === 'blank') continue;
+      if (row.kind === 'header') {
+        frame.canvas.gradFg(x0, y, '✦', tokens.brand, tokens.brandEnd);
+        frame.canvas.put(x0 + 2, y, clipText(row.title.toLowerCase(), colW - 2), { fg: tokens.accent, bold: true });
+      } else {
+        drawKeycap(frame.canvas, x0, y, row.key);
         const descX = x0 + keyColW;
         const descW = Math.max(4, x1 - descX + 1);
-        frame.canvas.put(descX, y, clipText(desc, descW), { fg: tokens.textMuted });
-        y += 1;
+        frame.canvas.put(descX, y, clipText(row.desc, descW), { fg: tokens.textMuted });
       }
-    });
+    }
   };
 
   if (twoCol) {
     const innerW = frame.r - frame.l + 1;
     const midGap = 4;
     const leftW = Math.floor((innerW - midGap) / 2);
-    drawSectionColumn(leftSections, frame.l, frame.l + leftW - 1);
-    drawSectionColumn(rightSections, frame.l + leftW + midGap, frame.r);
+    drawRowsColumn(leftRows, frame.l, frame.l + leftW - 1);
+    drawRowsColumn(rightRows, frame.l + leftW + midGap, frame.r);
   } else {
-    drawSectionColumn(SHORTCUT_SECTIONS, frame.l, frame.r);
+    drawRowsColumn(allRows, frame.l, frame.r);
   }
   return finishModal(frame);
 }
@@ -2924,18 +3090,19 @@ export function filterProviderModalEntries(
     if (filter === 'configured' && !p.configured) return false;
     if (filter === 'unconfigured' && p.configured) return false;
     if (!q) return true;
+    const displayLabel = (p.displayName ?? p.id).toLowerCase();
     return (
       p.id.toLowerCase().includes(q)
-      || p.displayName.toLowerCase().includes(q)
+      || displayLabel.includes(q)
       || (p.apiKeyEnv ?? '').toLowerCase().includes(q)
       || (p.subscriptionProvider ? 'subscription oauth login'.includes(q) : false)
-      || p.defaultModels.some((m) => m.toLowerCase().includes(q))
+      || (p.defaultModels ?? []).some((m) => m.toLowerCase().includes(q))
     );
   });
   const score = (p: ProviderModalEntry): number => {
     if (!q) return (p.configured ? 10 : 0) + (p.subscriptionProvider ? 5 : 0);
     const id = p.id.toLowerCase();
-    const name = p.displayName.toLowerCase();
+    const name = (p.displayName ?? p.id).toLowerCase();
     const env = (p.apiKeyEnv ?? '').toLowerCase();
     if (id === q) return 100;
     if (id.startsWith(q)) return 90;
@@ -2976,7 +3143,7 @@ export function buildProvidersModal(input: {
     mark: p.configured ? '●' : '○',
     markFg: p.configured ? tokens.success : tokens.textFaint,
     label: p.id,
-    desc: p.displayName,
+    desc: p.displayName ?? p.id,
     right: p.subscriptionProvider
       ? (p.configured ? 'sub · on' : 'OAuth sub')
       : (p.modelCount && p.modelCount > 0 ? `${p.modelCount} ${p.modelCount === 1 ? 'model' : 'models'}` : p.configured ? 'ready' : 'off'),
@@ -3031,7 +3198,7 @@ export function buildProvidersModal(input: {
     if (input.mode === 'set-key' && keyTarget) {
       const masked = input.keyDraft.length > 0 ? '•'.repeat(Math.min(28, input.keyDraft.length)) : '';
       return [
-        { text: `Configure ${keyTarget.displayName} (${keyTarget.id})`, style: { fg: tokens.text, bold: true } },
+        { text: `Configure ${keyTarget.displayName ?? keyTarget.id} (${keyTarget.id})`, style: { fg: tokens.text, bold: true } },
         { text: `Enter ${keyTarget.apiKeyEnv ?? `${keyTarget.id.toUpperCase()}_API_KEY`}:`, style: { fg: tokens.brand, bold: true } },
         { text: `▏ ${masked}▌`, style: { fg: tokens.text } },
         { text: 'Stored encrypted in the local vault; Enter to save, Esc to cancel.', style: { fg: tokens.textFaint } },
@@ -3075,7 +3242,7 @@ export function buildProvidersModal(input: {
     if (submodeLines.length > 0) {
       if (focused) {
         lines.push(
-          { text: focused.displayName, style: { fg: tokens.text, bold: true } },
+          { text: focused.displayName ?? focused.id, style: { fg: tokens.text, bold: true } },
           { text: `${focused.id}${focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
           { text: '' },
           { text: `Status: ${focused.configured ? '● signed in / configured' : '○ not configured'}`, style: { fg: focused.configured ? tokens.success : tokens.warning } },
@@ -3085,7 +3252,7 @@ export function buildProvidersModal(input: {
       lines.push(...submodeLines);
     } else if (focused) {
       lines.push(
-        { text: focused.displayName, style: { fg: tokens.text, bold: true } },
+        { text: focused.displayName ?? focused.id, style: { fg: tokens.text, bold: true } },
         { text: `${focused.id}${focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
         { text: '' },
         { text: `Status: ${focused.configured ? '● signed in / configured' : '○ not configured'}`, style: { fg: focused.configured ? tokens.success : tokens.warning } },
@@ -3107,7 +3274,7 @@ export function buildProvidersModal(input: {
       } else if (focused.localOnly) {
         lines.push({ text: 'Auth: local loopback runtime (no API key required)', style: { fg: tokens.textMuted } });
       }
-      const previewModels = focused.defaultModels.slice(0, 3);
+      const previewModels = (focused.defaultModels ?? []).slice(0, 3);
       if (previewModels.length > 0) {
         lines.push({ text: '' }, { text: 'Featured models:', style: { fg: tokens.textMuted } });
         for (const m of previewModels) {

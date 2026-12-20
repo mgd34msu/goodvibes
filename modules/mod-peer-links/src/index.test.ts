@@ -81,6 +81,20 @@ describe('mod-peer-links', () => {
       const res = (await createLink(payload)) as { readonly bearerToken: string; readonly link: { readonly id: string } };
       expect(res.bearerToken.startsWith('gvpeer_')).toBe(true);
       expect(res.link.id).toBeTruthy();
+
+      // peers.verifyToken rejects short-lived / continuation credentials with an accurate error message
+      const verifyToken = rpcs.get('peers.verifyToken')!;
+      caller = { kind: 'owner', authSource: 'continuation', credentialExpiresAt: Date.now() + 60_000 };
+      await expect(
+        verifyToken({ linkId: res.link.id, presentedToken: res.bearerToken }),
+      ).rejects.toThrow('Forbidden: short-lived or continuation credentials cannot verify peer link tokens');
+
+      caller = { kind: 'owner', authSource: 'token' };
+      const verified = (await verifyToken({
+        linkId: res.link.id,
+        presentedToken: res.bearerToken,
+      })) as { readonly valid: boolean };
+      expect(verified.valid).toBe(true);
     } finally {
       void mod.dispose?.();
       db.close();

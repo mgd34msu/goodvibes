@@ -201,7 +201,7 @@ export function classifyProviderFailure(err: unknown): ClassifiedProviderFailure
   }
   if (
     statusCode === undefined
-    && /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|fetch failed|socket hang up|network/i.test(message)
+    && /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|fetch failed|socket hang up|network|stream closed prematurely/i.test(message)
   ) {
     return { category: 'network', retryable: true, message };
   }

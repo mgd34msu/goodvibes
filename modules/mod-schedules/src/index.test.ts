@@ -58,4 +58,34 @@ describe('mod-schedules', () => {
       db.close();
     }
   });
+
+  test('re-redacts persisted schedule names, prompts, and run notes against live extraSecrets on read (get, list, listRuns)', () => {
+    const db = new Database(':memory:');
+    try {
+      let liveSecrets: string[] = [];
+      const lateSecret = ['LATE', 'SCHED', 'VAULT', 'SECRET', '445566'].join('_');
+      const store = new ScheduleStore(db, { getExtraSecrets: () => liveSecrets });
+
+      // Persisted BEFORE secret was added to the vault
+      const created = store.create({
+        name: `Backup ${lateSecret}`,
+        cron: '0 3 * * *',
+        prompt: `Run backup using ${lateSecret}`,
+      });
+      store.markRunRecord(created.id, Date.now(), 'dispatched', `Note containing ${lateSecret}`);
+
+      // Once secret is added to live vault, ALL read paths must redact it immediately
+      liveSecrets = [lateSecret];
+      const fetched = store.get(created.id);
+      expect(fetched?.name).not.toContain(lateSecret);
+      expect(fetched?.prompt).not.toContain(lateSecret);
+      const listed = store.list();
+      expect(listed[0]?.name).not.toContain(lateSecret);
+      expect(listed[0]?.prompt).not.toContain(lateSecret);
+      const runs = store.listRuns(created.id);
+      expect(runs[0]?.note).not.toContain(lateSecret);
+    } finally {
+      db.close();
+    }
+  });
 });

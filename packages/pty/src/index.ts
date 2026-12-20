@@ -76,6 +76,8 @@ interface VtScreenState {
 
 interface EscapeStripState {
   pendingEsc?: boolean | undefined;
+  pendingCsi?: string | undefined;
+  pendingCharsetEsc?: '(' | ')' | undefined;
   inDangerousEscape?: boolean | undefined;
   inDangerousEscapeIsOsc?: boolean | undefined;
   dangerousEscapeSawEsc?: boolean | undefined;
@@ -117,6 +119,8 @@ interface ActivePty {
   latestSecrets?: readonly string[] | undefined;
   /** Cross-chunk escape and VT line-edit state for native PTY stream. */
   pendingEsc?: boolean | undefined;
+  pendingCsi?: string | undefined;
+  pendingCharsetEsc?: '(' | ')' | undefined;
   inDangerousEscape?: boolean | undefined;
   inDangerousEscapeIsOsc?: boolean | undefined;
   dangerousEscapeSawEsc?: boolean | undefined;
@@ -164,6 +168,8 @@ export interface PtyStreamingRedactionState {
   rawTail: string;
   totalChars: number;
   pendingEsc?: boolean | undefined;
+  pendingCsi?: string | undefined;
+  pendingCharsetEsc?: '(' | ')' | undefined;
   inDangerousEscape?: boolean | undefined;
   inDangerousEscapeIsOsc?: boolean | undefined;
   dangerousEscapeSawEsc?: boolean | undefined;
@@ -251,9 +257,10 @@ const MAX_VT_LINE_TRACK_CHARS = 8 * 1024;
 const MIN_VT_COMMITTED_TAIL_CHARS = 8 * 1024;
 const MAX_STREAM_VT_SCREEN_ROWS = 200;
 const MAX_SANITIZE_VT_SCREEN_ROWS = 16_384;
-const VT_LINE_EDIT_CSI_RE = /\x1b\[[0-?]*[ -/]*[ABCDEFGHIJKLMPSTXZ@`abdfsu]/;
+const MAX_PENDING_CSI_BYTES = 64;
+const VT_LINE_EDIT_CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[ABCDEFGHIJKLMPSTXZ@`abdfsu]/;
 const VT_LINE_EDIT_TWO_BYTE_RE = /\x1b[78DEM]/;
-const VT_VERTICAL_SCREEN_RE = /\x1b\[[0-?]*[ -/]*[ABEFHJLMSTdfsu]|\x1b[78DEM]/;
+const VT_VERTICAL_SCREEN_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[ABEFHJLMSTdfsu]|\x1b[78DEM]/;
 const PEM_BEGIN_LINE_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 const PEM_END_LINE_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 const ASSIGN_KEY_PREFIX_SRC =
@@ -263,6 +270,43 @@ const OPEN_ASSIGN_SQUOTE_RE = new RegExp(`${ASSIGN_KEY_PREFIX_SRC}('(?:\\\\[\\s\
 
 function isDangerousC1Introducer(ch: string): boolean {
   return ch === '\x9d' || ch === '\x90' || ch === '\x98' || ch === '\x9e' || ch === '\x9f';
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/** Keep up to `maxChars` trailing UTF-16 code units without starting on an orphaned low surrogate. */
+function sliceTailSafeUtf16(str: string, maxChars: number): string {
+  if (str.length <= maxChars) return str;
+  if (maxChars <= 0) return '';
+  let start = str.length - maxChars;
+  if (
+    start > 0
+    && start < str.length
+    && isLowSurrogate(str.charCodeAt(start))
+    && isHighSurrogate(str.charCodeAt(start - 1))
+  ) {
+    start += 1;
+  }
+  return str.slice(start);
+}
+
+/** Adjust a split boundary `end` within `[minEnd, str.length]` so a UTF-16 surrogate pair is never split. */
+function adjustSplitIndexSafeUtf16(str: string, end: number, minEnd: number): number {
+  if (
+    end > minEnd
+    && end < str.length
+    && isHighSurrogate(str.charCodeAt(end - 1))
+    && isLowSurrogate(str.charCodeAt(end))
+  ) {
+    return end - 1;
+  }
+  return end;
 }
 
 function isUnsafeStreamingCtrlCode(code: number): boolean {
@@ -332,6 +376,45 @@ function stripDangerousTerminalEscapesStreaming(
       continue;
     }
 
+    if (state.pendingCsi !== undefined) {
+      if (code >= 0x20 && code <= 0x3f) {
+        if (state.pendingCsi.length < MAX_PENDING_CSI_BYTES) {
+          state.pendingCsi += ch;
+        } else {
+          // Overlong malformed CSI: discard prefix and drain remaining CSI bytes safely.
+          state.pendingCsi = undefined;
+          state.inC1Csi = true;
+        }
+        continue;
+      }
+      const prefix = state.pendingCsi;
+      state.pendingCsi = undefined;
+      if (code >= 0x40 && code <= 0x7e) {
+        out += `${prefix}${ch}`;
+        continue;
+      }
+      // Interrupted / malformed CSI: drop incomplete prefix and re-process this byte.
+      i -= 1;
+      continue;
+    }
+
+    if (state.pendingCharsetEsc !== undefined) {
+      const designator = state.pendingCharsetEsc;
+      state.pendingCharsetEsc = undefined;
+      if (
+        ch === '\x1b'
+        || isDangerousC1Introducer(ch)
+        || ch === '\x9b'
+        || ch === '\x9c'
+        || isUnsafeStreamingCtrlCode(code)
+      ) {
+        i -= 1;
+        continue;
+      }
+      out += `\x1b${designator}${ch}`;
+      continue;
+    }
+
     if (state.inDangerousEscape) {
       if (state.dangerousEscapeSawEsc) {
         state.dangerousEscapeSawEsc = false;
@@ -362,6 +445,17 @@ function stripDangerousTerminalEscapesStreaming(
         state.inDangerousEscape = true;
         state.inDangerousEscapeIsOsc = ch === ']';
         state.dangerousEscapeSawEsc = false;
+        continue;
+      }
+      if (ch === '[') {
+        // Buffer 7-bit CSI sequences until their final byte (0x40..0x7e) arrives so split
+        // cursor-movement sequences across PTY read chunks never desync `vtScreen`.
+        state.pendingCsi = '\x1b[';
+        continue;
+      }
+      if (ch === '(' || ch === ')') {
+        // Buffer 3-byte charset selection sequences (`\x1b(B`, `\x1b)0`) atomically across chunks.
+        state.pendingCharsetEsc = ch;
         continue;
       }
       if (isDangerousC1Introducer(ch)) {
@@ -477,201 +571,213 @@ function applyToVtScreen(
 
   for (let i = 0; i < clean.length; i += 1) {
     const ch = clean[i]!;
-    if (ch === '\x1b') {
-      const next = clean[i + 1];
-      if (next === '[') {
-        let j = i + 2;
-        let params = '';
-        while (j < clean.length) {
-          const code = clean.charCodeAt(j);
-          if (code >= 0x40 && code <= 0x7e) break;
-          params += clean[j]!;
-          j += 1;
-        }
-        if (j < clean.length) {
-          const finalCh = clean[j]!;
-          const paramParts = params.split(';');
-          const firstParamRaw = paramParts[0] ?? '';
-          const parsedParam = /^\d+$/.test(firstParamRaw) ? Number.parseInt(firstParamRaw, 10) : 0;
-          const rowArr = screen.rows[screen.row]!;
-          if (finalCh === 'A') {
-            const steps = Math.max(1, parsedParam || 1);
-            const nextRow = Math.max(0, screen.row - steps);
-            if (nextRow !== screen.row) movedVertically = true;
-            screen.row = nextRow;
-            touchedRows.add(screen.row);
-          } else if (finalCh === 'B') {
-            const steps = Math.min(Math.max(1, parsedParam || 1), maxRows);
-            const prevRow = screen.row;
-            ensureVtScreenRow(screen, screen.row + steps, maxRows);
-            if (screen.row !== prevRow) movedVertically = true;
-            touchedRows.add(screen.row);
-          } else if (finalCh === 'E') {
-            const steps = Math.min(Math.max(1, parsedParam || 1), maxRows);
-            const prevRow = screen.row;
-            ensureVtScreenRow(screen, screen.row + steps, maxRows);
-            screen.col = 0;
-            if (screen.row !== prevRow) movedVertically = true;
-            touchedRows.add(screen.row);
-          } else if (finalCh === 'F') {
-            const steps = Math.max(1, parsedParam || 1);
-            const nextRow = Math.max(0, screen.row - steps);
-            if (nextRow !== screen.row) movedVertically = true;
-            screen.row = nextRow;
-            screen.col = 0;
-            touchedRows.add(screen.row);
-          } else if (finalCh === 'C' || finalCh === 'a') {
-            const steps = Math.min(Math.max(1, parsedParam || 1), MAX_VT_LINE_TRACK_CHARS);
-            screen.col = Math.min(MAX_VT_LINE_TRACK_CHARS, screen.col + steps);
-          } else if (finalCh === 'D') {
-            const steps = Math.max(1, parsedParam || 1);
-            screen.col = Math.max(0, screen.col - steps);
-          } else if (finalCh === 'G' || finalCh === '`') {
-            screen.col = Math.min(Math.max(0, (parsedParam || 1) - 1), MAX_VT_LINE_TRACK_CHARS);
-          } else if (finalCh === 'd') {
-            const targetRow = Math.min(Math.max(0, (parsedParam || 1) - 1), maxRows - 1);
-            if (targetRow !== screen.row) movedVertically = true;
-            ensureVtScreenRow(screen, targetRow, maxRows);
-            touchedRows.add(screen.row);
-          } else if (finalCh === 'H' || finalCh === 'f') {
-            const rowRaw = paramParts[0] ?? '';
-            const colRaw = paramParts[1] ?? '';
-            const parsedRow = /^\d+$/.test(rowRaw) ? Number.parseInt(rowRaw, 10) : 1;
-            const parsedCol = /^\d+$/.test(colRaw) ? Number.parseInt(colRaw, 10) : 1;
-            const targetRow = Math.min(Math.max(0, (parsedRow || 1) - 1), maxRows - 1);
-            if (targetRow !== screen.row) movedVertically = true;
-            ensureVtScreenRow(screen, targetRow, maxRows);
-            screen.col = Math.min(Math.max(0, (parsedCol || 1) - 1), MAX_VT_LINE_TRACK_CHARS);
-            touchedRows.add(screen.row);
-          } else if (finalCh === 's') {
-            screen.savedRow = screen.row;
-            screen.savedCol = screen.col;
-          } else if (finalCh === 'u') {
-            if (screen.savedRow !== undefined) {
-              const targetRow = Math.min(Math.max(0, screen.savedRow), screen.rows.length - 1);
-              if (targetRow !== screen.row) movedVertically = true;
-              screen.row = targetRow;
-              touchedRows.add(screen.row);
-            }
-            if (screen.savedCol !== undefined) {
-              screen.col = Math.min(Math.max(0, screen.savedCol), MAX_VT_LINE_TRACK_CHARS);
-            }
-          } else if (finalCh === 'Z') {
-            const steps = Math.min(Math.max(1, parsedParam || 1), Math.ceil(screen.col / 8) + 1);
-            let targetCol = screen.col;
-            for (let k = 0; k < steps && targetCol > 0; k += 1) {
-              targetCol = Math.floor((targetCol - 1) / 8) * 8;
-            }
-            screen.col = targetCol;
-          } else if (finalCh === 'I') {
-            const steps = Math.min(Math.max(1, parsedParam || 1), Math.ceil(MAX_VT_LINE_TRACK_CHARS / 8));
-            let targetCol = screen.col;
-            for (let k = 0; k < steps && targetCol < MAX_VT_LINE_TRACK_CHARS; k += 1) {
-              targetCol = Math.min((Math.floor(targetCol / 8) + 1) * 8, MAX_VT_LINE_TRACK_CHARS);
-            }
-            screen.col = targetCol;
-          } else if (finalCh === 'K') {
-            if (parsedParam === 0) {
-              if (screen.col < rowArr.length) rowArr.length = screen.col;
-            } else if (parsedParam === 1) {
-              const end = Math.min(screen.col, rowArr.length);
-              rowArr.splice(0, end);
-              screen.col = 0;
-            } else if (parsedParam === 2) {
-              rowArr.length = 0;
-            }
-            touchedRows.add(screen.row);
-          } else if (finalCh === 'J') {
-            if (parsedParam === 0) {
-              if (screen.col < rowArr.length) rowArr.length = screen.col;
-              for (let r = screen.row + 1; r < screen.rows.length; r += 1) {
-                screen.rows[r] = [];
-                touchedRows.add(r);
-              }
-            } else if (parsedParam === 1) {
-              for (let r = 0; r < screen.row; r += 1) {
-                screen.rows[r] = [];
-                touchedRows.add(r);
-              }
-              const end = Math.min(screen.col, rowArr.length);
-              rowArr.splice(0, end);
-              screen.col = 0;
-            } else if (parsedParam === 2 || parsedParam === 3) {
-              for (let r = 0; r < screen.rows.length; r += 1) {
-                screen.rows[r] = [];
-                touchedRows.add(r);
-              }
-            }
-            touchedRows.add(screen.row);
-          } else if (finalCh === 'P') {
-            const delCount = Math.max(1, parsedParam || 1);
-            if (screen.col < rowArr.length) {
-              rowArr.splice(screen.col, delCount);
-            }
-            touchedRows.add(screen.row);
-          } else if (finalCh === 'X') {
-            const eraseCount = Math.min(Math.max(1, parsedParam || 1), Math.max(0, rowArr.length - screen.col));
-            for (let k = 0; k < eraseCount; k += 1) {
-              rowArr[screen.col + k] = ' ';
-            }
-            touchedRows.add(screen.row);
-          } else if (finalCh === '@') {
-            const insertCount = Math.min(
-              Math.max(1, parsedParam || 1),
-              Math.max(0, MAX_VT_LINE_TRACK_CHARS - rowArr.length),
-            );
-            while (rowArr.length < screen.col) rowArr.push(' ');
-            if (insertCount > 0) {
-              rowArr.splice(screen.col, 0, ...new Array<string>(insertCount).fill(' '));
-            }
-            touchedRows.add(screen.row);
-          } else if (finalCh === 'b') {
-            if (screen.lastChar) {
-              const repCount = Math.min(
-                Math.max(1, parsedParam || 1),
-                Math.max(0, MAX_VT_LINE_TRACK_CHARS - screen.col),
-              );
-              for (let k = 0; k < repCount; k += 1) {
-                writeCharToVtScreen(screen, screen.lastChar);
-              }
-              touchedRows.add(screen.row);
-            }
-          } else if (finalCh === 'L') {
-            const count = Math.min(Math.max(1, parsedParam || 1), maxRows);
-            for (let k = 0; k < count; k += 1) {
-              screen.rows.splice(screen.row, 0, []);
-            }
-            if (screen.rows.length > maxRows) screen.rows.length = maxRows;
-            movedVertically = true;
-            touchedRows.add(screen.row);
-          } else if (finalCh === 'M') {
-            const count = Math.min(Math.max(1, parsedParam || 1), Math.max(1, screen.rows.length - screen.row));
-            screen.rows.splice(screen.row, count);
-            if (screen.rows.length === 0) screen.rows.push([]);
-            if (screen.row >= screen.rows.length) screen.row = screen.rows.length - 1;
-            movedVertically = true;
-            touchedRows.add(screen.row);
-          } else if (finalCh === 'S') {
-            const count = Math.min(Math.max(1, parsedParam || 1), screen.rows.length);
-            screen.rows.splice(0, count);
-            if (screen.rows.length === 0) screen.rows.push([]);
-            screen.row = Math.max(0, screen.row - count);
-            movedVertically = true;
-            touchedRows.add(screen.row);
-          } else if (finalCh === 'T') {
-            const count = Math.min(Math.max(1, parsedParam || 1), maxRows);
-            for (let k = 0; k < count; k += 1) {
-              screen.rows.unshift([]);
-            }
-            if (screen.rows.length > maxRows) screen.rows.length = maxRows;
-            screen.row = Math.min(screen.rows.length - 1, screen.row + count);
-            movedVertically = true;
-            touchedRows.add(screen.row);
-          }
-          i = j;
+    const isC1Csi = ch === '\x9b';
+    const is7BitCsi = ch === '\x1b' && clean[i + 1] === '[';
+    if (isC1Csi || is7BitCsi) {
+      let j = isC1Csi ? i + 1 : i + 2;
+      let params = '';
+      while (j < clean.length) {
+        const code = clean.charCodeAt(j);
+        if (code < 0x20 || code > 0x3f) break;
+        params += clean[j]!;
+        j += 1;
+      }
+      if (j < clean.length) {
+        const finalCode = clean.charCodeAt(j);
+        if (finalCode < 0x40 || finalCode > 0x7e) {
+          // Malformed CSI interrupted by a non-final byte: drop CSI prefix and re-process byte at `j`.
+          i = j - 1;
           continue;
         }
-      } else if (next !== undefined) {
+        const finalCh = clean[j]!;
+        const paramParts = params.split(';');
+        const firstParamRaw = paramParts[0] ?? '';
+        const parsedParam = /^\d+$/.test(firstParamRaw) ? Number.parseInt(firstParamRaw, 10) : 0;
+        const rowArr = screen.rows[screen.row]!;
+        if (finalCh === 'A') {
+          const steps = Math.max(1, parsedParam || 1);
+          const nextRow = Math.max(0, screen.row - steps);
+          if (nextRow !== screen.row) movedVertically = true;
+          screen.row = nextRow;
+          touchedRows.add(screen.row);
+        } else if (finalCh === 'B') {
+          const steps = Math.min(Math.max(1, parsedParam || 1), maxRows);
+          const prevRow = screen.row;
+          ensureVtScreenRow(screen, screen.row + steps, maxRows);
+          if (screen.row !== prevRow) movedVertically = true;
+          touchedRows.add(screen.row);
+        } else if (finalCh === 'E') {
+          const steps = Math.min(Math.max(1, parsedParam || 1), maxRows);
+          const prevRow = screen.row;
+          ensureVtScreenRow(screen, screen.row + steps, maxRows);
+          screen.col = 0;
+          if (screen.row !== prevRow) movedVertically = true;
+          touchedRows.add(screen.row);
+        } else if (finalCh === 'F') {
+          const steps = Math.max(1, parsedParam || 1);
+          const nextRow = Math.max(0, screen.row - steps);
+          if (nextRow !== screen.row) movedVertically = true;
+          screen.row = nextRow;
+          screen.col = 0;
+          touchedRows.add(screen.row);
+        } else if (finalCh === 'C' || finalCh === 'a') {
+          const steps = Math.min(Math.max(1, parsedParam || 1), MAX_VT_LINE_TRACK_CHARS);
+          screen.col = Math.min(MAX_VT_LINE_TRACK_CHARS, screen.col + steps);
+        } else if (finalCh === 'D') {
+          const steps = Math.max(1, parsedParam || 1);
+          screen.col = Math.max(0, screen.col - steps);
+        } else if (finalCh === 'G' || finalCh === '`') {
+          screen.col = Math.min(Math.max(0, (parsedParam || 1) - 1), MAX_VT_LINE_TRACK_CHARS);
+        } else if (finalCh === 'd') {
+          const targetRow = Math.min(Math.max(0, (parsedParam || 1) - 1), maxRows - 1);
+          if (targetRow !== screen.row) movedVertically = true;
+          ensureVtScreenRow(screen, targetRow, maxRows);
+          touchedRows.add(screen.row);
+        } else if (finalCh === 'H' || finalCh === 'f') {
+          const rowRaw = paramParts[0] ?? '';
+          const colRaw = paramParts[1] ?? '';
+          const parsedRow = /^\d+$/.test(rowRaw) ? Number.parseInt(rowRaw, 10) : 1;
+          const parsedCol = /^\d+$/.test(colRaw) ? Number.parseInt(colRaw, 10) : 1;
+          const targetRow = Math.min(Math.max(0, (parsedRow || 1) - 1), maxRows - 1);
+          if (targetRow !== screen.row) movedVertically = true;
+          ensureVtScreenRow(screen, targetRow, maxRows);
+          screen.col = Math.min(Math.max(0, (parsedCol || 1) - 1), MAX_VT_LINE_TRACK_CHARS);
+          touchedRows.add(screen.row);
+        } else if (finalCh === 's') {
+          screen.savedRow = screen.row;
+          screen.savedCol = screen.col;
+        } else if (finalCh === 'u') {
+          if (screen.savedRow !== undefined) {
+            const targetRow = Math.min(Math.max(0, screen.savedRow), screen.rows.length - 1);
+            if (targetRow !== screen.row) movedVertically = true;
+            screen.row = targetRow;
+            touchedRows.add(screen.row);
+          }
+          if (screen.savedCol !== undefined) {
+            screen.col = Math.min(Math.max(0, screen.savedCol), MAX_VT_LINE_TRACK_CHARS);
+          }
+        } else if (finalCh === 'Z') {
+          const steps = Math.min(Math.max(1, parsedParam || 1), Math.ceil(screen.col / 8) + 1);
+          let targetCol = screen.col;
+          for (let k = 0; k < steps && targetCol > 0; k += 1) {
+            targetCol = Math.floor((targetCol - 1) / 8) * 8;
+          }
+          screen.col = targetCol;
+        } else if (finalCh === 'I') {
+          const steps = Math.min(Math.max(1, parsedParam || 1), Math.ceil(MAX_VT_LINE_TRACK_CHARS / 8));
+          let targetCol = screen.col;
+          for (let k = 0; k < steps && targetCol < MAX_VT_LINE_TRACK_CHARS; k += 1) {
+            targetCol = Math.min((Math.floor(targetCol / 8) + 1) * 8, MAX_VT_LINE_TRACK_CHARS);
+          }
+          screen.col = targetCol;
+        } else if (finalCh === 'K') {
+          if (parsedParam === 0) {
+            if (screen.col < rowArr.length) rowArr.length = screen.col;
+          } else if (parsedParam === 1) {
+            const end = Math.min(screen.col, rowArr.length);
+            rowArr.splice(0, end);
+            screen.col = 0;
+          } else if (parsedParam === 2) {
+            rowArr.length = 0;
+          }
+          touchedRows.add(screen.row);
+        } else if (finalCh === 'J') {
+          if (parsedParam === 0) {
+            if (screen.col < rowArr.length) rowArr.length = screen.col;
+            for (let r = screen.row + 1; r < screen.rows.length; r += 1) {
+              screen.rows[r] = [];
+              touchedRows.add(r);
+            }
+          } else if (parsedParam === 1) {
+            for (let r = 0; r < screen.row; r += 1) {
+              screen.rows[r] = [];
+              touchedRows.add(r);
+            }
+            const end = Math.min(screen.col, rowArr.length);
+            rowArr.splice(0, end);
+            screen.col = 0;
+          } else if (parsedParam === 2 || parsedParam === 3) {
+            for (let r = 0; r < screen.rows.length; r += 1) {
+              screen.rows[r] = [];
+              touchedRows.add(r);
+            }
+          }
+          touchedRows.add(screen.row);
+        } else if (finalCh === 'P') {
+          const delCount = Math.max(1, parsedParam || 1);
+          if (screen.col < rowArr.length) {
+            rowArr.splice(screen.col, delCount);
+          }
+          touchedRows.add(screen.row);
+        } else if (finalCh === 'X') {
+          const eraseCount = Math.min(Math.max(1, parsedParam || 1), Math.max(0, rowArr.length - screen.col));
+          for (let k = 0; k < eraseCount; k += 1) {
+            rowArr[screen.col + k] = ' ';
+          }
+          touchedRows.add(screen.row);
+        } else if (finalCh === '@') {
+          const insertCount = Math.min(
+            Math.max(1, parsedParam || 1),
+            Math.max(0, MAX_VT_LINE_TRACK_CHARS - rowArr.length),
+          );
+          while (rowArr.length < screen.col) rowArr.push(' ');
+          if (insertCount > 0) {
+            rowArr.splice(screen.col, 0, ...new Array<string>(insertCount).fill(' '));
+          }
+          touchedRows.add(screen.row);
+        } else if (finalCh === 'b') {
+          if (screen.lastChar) {
+            const repCount = Math.min(
+              Math.max(1, parsedParam || 1),
+              Math.max(0, MAX_VT_LINE_TRACK_CHARS - screen.col),
+            );
+            for (let k = 0; k < repCount; k += 1) {
+              writeCharToVtScreen(screen, screen.lastChar);
+            }
+            touchedRows.add(screen.row);
+          }
+        } else if (finalCh === 'L') {
+          const count = Math.min(Math.max(1, parsedParam || 1), maxRows);
+          for (let k = 0; k < count; k += 1) {
+            screen.rows.splice(screen.row, 0, []);
+          }
+          if (screen.rows.length > maxRows) screen.rows.length = maxRows;
+          movedVertically = true;
+          touchedRows.add(screen.row);
+        } else if (finalCh === 'M') {
+          const count = Math.min(Math.max(1, parsedParam || 1), Math.max(1, screen.rows.length - screen.row));
+          screen.rows.splice(screen.row, count);
+          if (screen.rows.length === 0) screen.rows.push([]);
+          if (screen.row >= screen.rows.length) screen.row = screen.rows.length - 1;
+          movedVertically = true;
+          touchedRows.add(screen.row);
+        } else if (finalCh === 'S') {
+          const count = Math.min(Math.max(1, parsedParam || 1), screen.rows.length);
+          screen.rows.splice(0, count);
+          if (screen.rows.length === 0) screen.rows.push([]);
+          screen.row = Math.max(0, screen.row - count);
+          movedVertically = true;
+          touchedRows.add(screen.row);
+        } else if (finalCh === 'T') {
+          const count = Math.min(Math.max(1, parsedParam || 1), maxRows);
+          for (let k = 0; k < count; k += 1) {
+            screen.rows.unshift([]);
+          }
+          if (screen.rows.length > maxRows) screen.rows.length = maxRows;
+          screen.row = Math.min(screen.rows.length - 1, screen.row + count);
+          movedVertically = true;
+          touchedRows.add(screen.row);
+        }
+        i = j;
+        continue;
+      }
+      // Truncated CSI at EOF: drop all scanned parameter/intermediate bytes cleanly.
+      i = j - 1;
+      continue;
+    }
+    if (ch === '\x1b') {
+      const next = clean[i + 1];
+      if (next !== undefined) {
         if (next === '7') {
           screen.savedRow = screen.row;
           screen.savedCol = screen.col;
@@ -1082,7 +1188,7 @@ function recordCommittedLine(
   }
   const tailCap = Math.max(MIN_VT_COMMITTED_TAIL_CHARS, maxSecretLen + 512);
   const nextTail = `${streamState.vtCommittedTail ?? ''}${committedLine}`;
-  streamState.vtCommittedTail = nextTail.length > tailCap ? nextTail.slice(-tailCap) : nextTail;
+  streamState.vtCommittedTail = sliceTailSafeUtf16(nextTail, tailCap);
 }
 
 function rebuildBackupLineStartScrubber(streamState: EscapeStripState): StreamingSecretScrubber {
@@ -1112,7 +1218,7 @@ function appendRedactedToState(
   state.buffer += emitted;
   state.totalChars += emitted.length;
   if (state.buffer.length > maxBufferChars) {
-    state.buffer = state.buffer.slice(-maxBufferChars);
+    state.buffer = sliceTailSafeUtf16(state.buffer, maxBufferChars);
   }
   return emitted;
 }
@@ -1147,108 +1253,118 @@ function simulateVtSingleLine(raw: string): string {
   };
   for (let i = 0; i < clean.length; i += 1) {
     const ch = clean[i]!;
-    if (ch === '\x1b') {
-      const next = clean[i + 1];
-      if (next === '[') {
-        let j = i + 2;
-        let params = '';
-        while (j < clean.length) {
-          const code = clean.charCodeAt(j);
-          if (code >= 0x40 && code <= 0x7e) break;
-          params += clean[j]!;
-          j += 1;
-        }
-        if (j < clean.length) {
-          const finalCh = clean[j]!;
-          const firstParamRaw = params.split(';', 1)[0] ?? '';
-          const parsedParam = /^\d+$/.test(firstParamRaw) ? Number.parseInt(firstParamRaw, 10) : 0;
-          if (finalCh === 'D') {
-            const steps = Math.min(Math.max(1, parsedParam || 1), left.length);
-            for (let k = 0; k < steps; k += 1) {
-              right.push(left.pop()!);
-            }
-          } else if (finalCh === 'C' || finalCh === 'a') {
-            const steps = Math.min(Math.max(1, parsedParam || 1), MAX_VT_LINE_TRACK_CHARS);
-            for (let k = 0; k < steps; k += 1) {
-              if (right.length > 0) left.push(right.pop()!);
-              else if (left.length < MAX_VT_LINE_TRACK_CHARS) left.push(' ');
-            }
-          } else if (finalCh === 'G' || finalCh === '`') {
-            moveCursorToCol((parsedParam || 1) - 1);
-          } else if (finalCh === 'H' || finalCh === 'f') {
-            const paramParts = params.split(';');
-            const colRaw = paramParts[1] ?? '';
-            const parsedCol = /^\d+$/.test(colRaw) ? Number.parseInt(colRaw, 10) : 1;
-            moveCursorToCol((parsedCol || 1) - 1);
-          } else if (finalCh === 'E' || finalCh === 'F') {
-            moveCursorToCol(0);
-          } else if (finalCh === 's') {
-            savedCol = left.length;
-          } else if (finalCh === 'u') {
-            if (savedCol !== undefined) {
-              moveCursorToCol(savedCol);
-            }
-          } else if (finalCh === 'Z') {
-            // CBT: Cursor Backward Tabulation to previous 8-column tab stops.
-            const steps = Math.min(Math.max(1, parsedParam || 1), Math.ceil(left.length / 8) + 1);
-            let targetCol = left.length;
-            for (let k = 0; k < steps && targetCol > 0; k += 1) {
-              targetCol = Math.floor((targetCol - 1) / 8) * 8;
-            }
-            while (left.length > targetCol) {
-              right.push(left.pop()!);
-            }
-          } else if (finalCh === 'I') {
-            // CHT: Cursor Horizontal Tabulation forward to next 8-column tab stops.
-            const steps = Math.min(Math.max(1, parsedParam || 1), Math.ceil(MAX_VT_LINE_TRACK_CHARS / 8));
-            let targetCol = left.length;
-            for (let k = 0; k < steps && targetCol < MAX_VT_LINE_TRACK_CHARS; k += 1) {
-              targetCol = Math.min((Math.floor(targetCol / 8) + 1) * 8, MAX_VT_LINE_TRACK_CHARS);
-            }
-            moveCursorToCol(targetCol);
-          } else if (finalCh === 'K' || finalCh === 'J') {
-            if (parsedParam === 0) {
-              right.length = 0;
-            } else if (parsedParam === 1) {
-              left.length = 0;
-            } else if (parsedParam === 2 || (finalCh === 'J' && parsedParam === 3)) {
-              left.length = 0;
-              right.length = 0;
-            }
-          } else if (finalCh === 'P') {
-            const delCount = Math.min(Math.max(1, parsedParam || 1), right.length);
-            for (let k = 0; k < delCount; k += 1) {
-              right.pop();
-            }
-          } else if (finalCh === 'X') {
-            const eraseCount = Math.min(Math.max(1, parsedParam || 1), right.length);
-            for (let k = 0; k < eraseCount; k += 1) {
-              right[right.length - 1 - k] = ' ';
-            }
-          } else if (finalCh === '@') {
-            const insertCount = Math.min(
-              Math.max(1, parsedParam || 1),
-              Math.max(0, MAX_VT_LINE_TRACK_CHARS - (left.length + right.length)),
-            );
-            for (let k = 0; k < insertCount; k += 1) {
-              right.push(' ');
-            }
-          } else if (finalCh === 'b') {
-            if (lastPrintedChar) {
-              const repCount = Math.min(
-                Math.max(1, parsedParam || 1),
-                Math.max(0, MAX_VT_LINE_TRACK_CHARS - left.length),
-              );
-              for (let k = 0; k < repCount; k += 1) {
-                if (right.length > 0) right.pop();
-                left.push(lastPrintedChar);
-              }
-            }
-          }
-          i = j;
+    const isC1Csi = ch === '\x9b';
+    const is7BitCsi = ch === '\x1b' && clean[i + 1] === '[';
+    if (isC1Csi || is7BitCsi) {
+      let j = isC1Csi ? i + 1 : i + 2;
+      let params = '';
+      while (j < clean.length) {
+        const code = clean.charCodeAt(j);
+        if (code < 0x20 || code > 0x3f) break;
+        params += clean[j]!;
+        j += 1;
+      }
+      if (j < clean.length) {
+        const finalCode = clean.charCodeAt(j);
+        if (finalCode < 0x40 || finalCode > 0x7e) {
+          i = j - 1;
           continue;
         }
-      } else if (next !== undefined) {
+        const finalCh = clean[j]!;
+        const firstParamRaw = params.split(';', 1)[0] ?? '';
+        const parsedParam = /^\d+$/.test(firstParamRaw) ? Number.parseInt(firstParamRaw, 10) : 0;
+        if (finalCh === 'D') {
+          const steps = Math.min(Math.max(1, parsedParam || 1), left.length);
+          for (let k = 0; k < steps; k += 1) {
+            right.push(left.pop()!);
+          }
+        } else if (finalCh === 'C' || finalCh === 'a') {
+          const steps = Math.min(Math.max(1, parsedParam || 1), MAX_VT_LINE_TRACK_CHARS);
+          for (let k = 0; k < steps; k += 1) {
+            if (right.length > 0) left.push(right.pop()!);
+            else if (left.length < MAX_VT_LINE_TRACK_CHARS) left.push(' ');
+          }
+        } else if (finalCh === 'G' || finalCh === '`') {
+          moveCursorToCol((parsedParam || 1) - 1);
+        } else if (finalCh === 'H' || finalCh === 'f') {
+          const paramParts = params.split(';');
+          const colRaw = paramParts[1] ?? '';
+          const parsedCol = /^\d+$/.test(colRaw) ? Number.parseInt(colRaw, 10) : 1;
+          moveCursorToCol((parsedCol || 1) - 1);
+        } else if (finalCh === 'E' || finalCh === 'F') {
+          moveCursorToCol(0);
+        } else if (finalCh === 's') {
+          savedCol = left.length;
+        } else if (finalCh === 'u') {
+          if (savedCol !== undefined) {
+            moveCursorToCol(savedCol);
+          }
+        } else if (finalCh === 'Z') {
+          // CBT: Cursor Backward Tabulation to previous 8-column tab stops.
+          const steps = Math.min(Math.max(1, parsedParam || 1), Math.ceil(left.length / 8) + 1);
+          let targetCol = left.length;
+          for (let k = 0; k < steps && targetCol > 0; k += 1) {
+            targetCol = Math.floor((targetCol - 1) / 8) * 8;
+          }
+          while (left.length > targetCol) {
+            right.push(left.pop()!);
+          }
+        } else if (finalCh === 'I') {
+          // CHT: Cursor Horizontal Tabulation forward to next 8-column tab stops.
+          const steps = Math.min(Math.max(1, parsedParam || 1), Math.ceil(MAX_VT_LINE_TRACK_CHARS / 8));
+          let targetCol = left.length;
+          for (let k = 0; k < steps && targetCol < MAX_VT_LINE_TRACK_CHARS; k += 1) {
+            targetCol = Math.min((Math.floor(targetCol / 8) + 1) * 8, MAX_VT_LINE_TRACK_CHARS);
+          }
+          moveCursorToCol(targetCol);
+        } else if (finalCh === 'K' || finalCh === 'J') {
+          if (parsedParam === 0) {
+            right.length = 0;
+          } else if (parsedParam === 1) {
+            left.length = 0;
+          } else if (parsedParam === 2 || (finalCh === 'J' && parsedParam === 3)) {
+            left.length = 0;
+            right.length = 0;
+          }
+        } else if (finalCh === 'P') {
+          const delCount = Math.min(Math.max(1, parsedParam || 1), right.length);
+          for (let k = 0; k < delCount; k += 1) {
+            right.pop();
+          }
+        } else if (finalCh === 'X') {
+          const eraseCount = Math.min(Math.max(1, parsedParam || 1), right.length);
+          for (let k = 0; k < eraseCount; k += 1) {
+            right[right.length - 1 - k] = ' ';
+          }
+        } else if (finalCh === '@') {
+          const insertCount = Math.min(
+            Math.max(1, parsedParam || 1),
+            Math.max(0, MAX_VT_LINE_TRACK_CHARS - (left.length + right.length)),
+          );
+          for (let k = 0; k < insertCount; k += 1) {
+            right.push(' ');
+          }
+        } else if (finalCh === 'b') {
+          if (lastPrintedChar) {
+            const repCount = Math.min(
+              Math.max(1, parsedParam || 1),
+              Math.max(0, MAX_VT_LINE_TRACK_CHARS - left.length),
+            );
+            for (let k = 0; k < repCount; k += 1) {
+              if (right.length > 0) right.pop();
+              left.push(lastPrintedChar);
+            }
+          }
+        }
+        i = j;
+        continue;
+      }
+      i = j - 1;
+      continue;
+    }
+    if (ch === '\x1b') {
+      const next = clean[i + 1];
+      if (next !== undefined) {
         if (next === '7') {
           savedCol = left.length;
           i += 1;
@@ -1620,7 +1736,8 @@ export function applyStreamingChunkRedaction(
         if (streamState.vtPartialPending && streamState.vtPartialPending.length > 0) {
           streamState.vtPartialPending += segBody;
           if (streamState.vtPartialPending.length > MAX_VT_LINE_TRACK_CHARS) {
-            const overflowLen = streamState.vtPartialPending.length - MAX_VT_LINE_TRACK_CHARS;
+            const rawOverflowLen = streamState.vtPartialPending.length - MAX_VT_LINE_TRACK_CHARS;
+            const overflowLen = adjustSplitIndexSafeUtf16(streamState.vtPartialPending, rawOverflowLen, 1);
             toPushNow = streamState.vtPartialPending.slice(0, overflowLen);
             streamState.vtPartialPending = streamState.vtPartialPending.slice(overflowLen);
           }
@@ -1647,7 +1764,7 @@ export function applyStreamingChunkRedaction(
           );
         }
         if (emitted) {
-          const nextEmitted = `${streamState.vtLineEmitted ?? ''}${emitted}`.slice(-MAX_VT_LINE_TRACK_CHARS);
+          const nextEmitted = sliceTailSafeUtf16(`${streamState.vtLineEmitted ?? ''}${emitted}`, MAX_VT_LINE_TRACK_CHARS);
           streamState.vtLineEmitted = nextEmitted;
           streamState.vtLineVisibleLen = Math.max(
             streamState.vtLineVisibleLen ?? 0,
@@ -1745,6 +1862,14 @@ export function flushStreamingChunkRedaction(
   const streamState: EscapeStripState = escapeState ?? state;
   state.latestSecrets = extraSecrets;
   streamState.latestSecrets = extraSecrets;
+  // Drop any truncated trailing escape/CSI/charset sequences at EOF so they never leak raw fragments.
+  streamState.pendingEsc = false;
+  streamState.pendingCsi = undefined;
+  streamState.pendingCharsetEsc = undefined;
+  streamState.inC1Csi = false;
+  streamState.inDangerousEscape = false;
+  streamState.inDangerousEscapeIsOsc = false;
+  streamState.dangerousEscapeSawEsc = false;
   let totalFlushed = '';
 
   if (streamState.vtScreenUsedVerticalEdit && streamState.vtScreen) {
@@ -2432,10 +2557,14 @@ export class PtyManager {
       return;
     }
     let currentOffset = prevTotalChars;
-    for (let pos = 0; pos < emittedChunk.length; pos += MAX_EMIT_CHUNK_CHARS) {
-      const slice = emittedChunk.slice(pos, pos + MAX_EMIT_CHUNK_CHARS);
+    let pos = 0;
+    while (pos < emittedChunk.length) {
+      const rawEnd = Math.min(pos + MAX_EMIT_CHUNK_CHARS, emittedChunk.length);
+      const end = adjustSplitIndexSafeUtf16(emittedChunk, rawEnd, pos + 1);
+      const slice = emittedChunk.slice(pos, end);
       currentOffset += slice.length;
       this.safeEmitEvent({ type: 'pty.output', ptyId, chunk: slice, offset: currentOffset });
+      pos = end;
     }
   }
 
@@ -3193,7 +3322,7 @@ export function createPtyModule(manager: PtyManager, options?: CreatePtyModuleOp
     manifest: {
       id: 'pty',
       name: 'Integrated Terminal (PTY)',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'core',
       description: 'Real kernel pseudo-terminal sessions with live SIGWINCH resize embedded in WebUI, Desktop, and CLI',
       capabilities: ['pty.create', 'pty.write', 'pty.resize', 'pty.buffer', 'pty.list', 'pty.kill'],

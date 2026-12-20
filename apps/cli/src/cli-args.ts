@@ -22,7 +22,7 @@ import {
   UNSAFE_COMPLETION_CHARS_RE,
 } from './tui-helpers.ts';
 
-export const CLI_VERSION = '4.0.0-alpha.1';
+export const CLI_VERSION = '4.0.0';
 
 /**
  * Readline tab-completer for inline / accessible TUI sessions.

@@ -4,15 +4,19 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { z } from 'zod';
 import { defineModule, type EventEnvelope, type ModuleContext, type RpcMethodRegistration } from '@goodvibes/contracts';
-import { EventSink } from '@goodvibes/kernel';
+import { EventSink, SessionEngine } from '@goodvibes/kernel';
 import { PolicyGate } from '@goodvibes/policy';
 import {
+  buildFleetReadFilterForPrincipal,
   createDaemonAuthManager,
   createWorkspaceContainmentTools,
   PEER_DENIED_EVENT_DOMAINS,
+  reclampAllSessionCeilingsForLiveGlobal,
+  reclampSessionCeilingForLiveGlobal,
   requestPrincipalStorage,
   RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS,
   sanitizeEventEnvelopeForPrincipal,
+  writeSessionCeiling,
   type AuthPrincipal,
 } from './auth-principals.ts';
 
@@ -295,5 +299,74 @@ describe('auth-principals workspace containment, relay sweep, and event sanitiza
       expect(peerSess.event.session.title).not.toContain('alice@private.example');
       expect(peerSess.event.session.title).not.toContain('super-secret-value-999');
     }
+  });
+
+  test('D1 M-01: reclampSessionCeilingForLiveGlobal preserves stricter session overrides on peer-exposed sessions while reclampAll restores global unlock ceilings', () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const policy = new PolicyGate();
+      const engine = new SessionEngine(sink, policy);
+      const proj = engine.upsertProject({ name: 'P', path: tmpdir() });
+      const peerSess = engine.createSession({ projectId: proj.id, title: 'Peer Session' });
+      const dynSess = engine.createSession({ projectId: proj.id, title: 'Dynamic Ceiling Session' });
+
+      sink.setSetting('permissions.mode', 'just-vibes');
+      sink.setSetting('autonomy.level', 'max');
+      writeSessionCeiling(sink, peerSess.id, { permissionCeiling: 'just-vibes', autonomyCeiling: 'max' });
+      writeSessionCeiling(sink, dynSess.id, { permissionCeiling: 'just-vibes', autonomyCeiling: 'max' });
+
+      // Admin writes stricter `plan` / `off` override on peer-exposed session
+      engine.setSessionOverrides(peerSess.id, { permissionMode: 'plan', autonomyLevel: 'off' });
+      const changed = reclampSessionCeilingForLiveGlobal(sink, engine, policy, peerSess.id, true);
+      expect(changed).toBe(false);
+      expect(engine.getSessionOverrides(peerSess.id)?.permissionMode).toBe('plan');
+      expect(engine.getSessionOverrides(peerSess.id)?.autonomyLevel).toBe('off');
+
+      // Dynamic non-tightened session still locks down and restores up to its ceiling across global transitions
+      engine.setSessionOverrides(dynSess.id, { permissionMode: 'just-vibes', autonomyLevel: 'max' });
+      sink.setSetting('permissions.mode', 'plan');
+      sink.setSetting('autonomy.level', 'off');
+      const locked = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
+      expect(locked.has(dynSess.id)).toBe(true);
+      expect(engine.getSessionOverrides(dynSess.id)?.permissionMode).toBe('plan');
+      sink.setSetting('permissions.mode', 'yolo');
+      sink.setSetting('autonomy.level', 'max');
+      const unlocked = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
+      expect(unlocked.has(dynSess.id)).toBe(true);
+      expect(engine.getSessionOverrides(dynSess.id)?.permissionMode).toBe('just-vibes');
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('D4 H-01 / L-06: buildFleetReadFilterForPrincipal sets hideHostProcesses and principalKey per principal tier', () => {
+    const owner: AuthPrincipal = { kind: 'owner' };
+    const adminDevice: AuthPrincipal = { kind: 'device', deviceId: 'dev-admin', scopes: ['admin', 'session:read'] };
+    const restrictedDevice: AuthPrincipal = { kind: 'device', deviceId: 'dev-restricted', scopes: ['session:read', 'exec'] };
+    const peer: AuthPrincipal = { kind: 'device', deviceId: 'peer-1', scopes: ['session:read'], peerCeiling: 'ask' };
+
+    const ownerFilter = buildFleetReadFilterForPrincipal(owner);
+    expect(ownerFilter.isPeer).toBe(false);
+    expect(ownerFilter.hideHostProcesses).toBe(false);
+    expect(ownerFilter.hideApprovalDetails).toBe(false);
+    expect(ownerFilter.principalKey).toBe('owner');
+
+    const adminFilter = buildFleetReadFilterForPrincipal(adminDevice);
+    expect(adminFilter.isPeer).toBe(false);
+    expect(adminFilter.hideHostProcesses).toBe(false);
+    expect(adminFilter.hideApprovalDetails).toBe(false);
+    expect(adminFilter.principalKey).toBe('device:dev-admin');
+
+    const restrictedFilter = buildFleetReadFilterForPrincipal(restrictedDevice);
+    expect(restrictedFilter.isPeer).toBe(false);
+    expect(restrictedFilter.hideHostProcesses).toBe(true);
+    expect(restrictedFilter.hideApprovalDetails).toBe(true);
+    expect(restrictedFilter.principalKey).toBe('device:dev-restricted');
+
+    const peerFilter = buildFleetReadFilterForPrincipal(peer);
+    expect(peerFilter.isPeer).toBe(true);
+    expect(peerFilter.hideHostProcesses).toBe(true);
+    expect(peerFilter.hideApprovalDetails).toBe(true);
+    expect(peerFilter.principalKey).toBe('device:peer-1');
   });
 });

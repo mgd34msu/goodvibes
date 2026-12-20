@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
@@ -19,6 +18,7 @@ import {
   nonEmptyString,
   providerCostOrFallback,
   readSseLines,
+  readWireJsonResponse,
   setHeaderCaseInsensitive,
   stripProviderPrefix,
   type ConversationMessage,
@@ -538,7 +538,7 @@ export async function callOpenAiResponses(
           if (acc.name) toolCalls.push({ id: acc.id, name: acc.name, args, ...(malformedArgs ? { malformedArgs: true } : {}) });
         }
       } else {
-        const rawJson = await readBoundedJsonStrict(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, 'OpenAI Responses response');
+        const rawJson = await readWireJsonResponse(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, 'OpenAI Responses');
         if (!asRecord(rawJson)) {
           throw new ProviderHttpError('OpenAI Responses returned a non-object JSON response', { statusCode: 502 });
         }
@@ -585,6 +585,9 @@ export async function callOpenAiResponses(
         }
         if (json.output !== undefined && json.output !== null && !Array.isArray(json.output)) {
           throw new ProviderHttpError('OpenAI Responses returned malformed output array', { statusCode: 502 });
+        }
+        if (!Array.isArray(json.output) && typeof json.output_text !== 'string') {
+          throw new ProviderHttpError('OpenAI Responses returned missing output and output_text', { statusCode: 502 });
         }
         const hasOutputText = typeof json.output_text === 'string' && json.output_text.length > 0;
         for (const rawItem of Array.isArray(json.output) ? json.output : []) {

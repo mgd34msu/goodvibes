@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
+import { ancestorChain } from './fs-safety.ts';
 import {
   buildLandlockWrappedCommand,
   buildSanitizedEnv,
@@ -13,6 +14,7 @@ import {
   detectBubblewrapPath,
   detectContainmentCapabilities,
   detectLandlockBackend,
+  discoverLocalOpenAiRuntimes,
   discoverOpenAiModels,
   ensurePrivateDir,
   runContained,
@@ -966,5 +968,96 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('buildLandlockWrappedCommand refuses forbidden system roots from poisoned toolchain env vars and symlinks in roSet', () => {
+    if (process.platform !== 'linux') return;
+    const base = mkdtempSync(join(tmpdir(), 'gv-ll-poison-'));
+    const ws = join(base, 'ws');
+    const fakeHome = join(base, 'home');
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(fakeHome, { recursive: true });
+    const prevGobin = process.env['GOBIN'];
+    const prevRustup = process.env['RUSTUP_HOME'];
+    const prevBun = process.env['BUN_INSTALL'];
+    const prevHome = process.env['HOME'];
+    try {
+      // Poisoned toolchain env vars pointing at forbidden system roots
+      process.env['HOME'] = fakeHome;
+      process.env['GOBIN'] = '/proc';
+      process.env['RUSTUP_HOME'] = '/dev/shm';
+      process.env['BUN_INSTALL'] = '/run';
+      // Symlink inside $HOME (`~/bin -> /proc`)
+      symlinkSync('/proc', join(fakeHome, 'bin'));
+
+      const wrapped = buildLandlockWrappedCommand(['echo', 'hi'], {
+        cwd: ws,
+        python3Path: '/usr/bin/python3',
+        abiVersion: 1,
+      });
+      const cfgRaw = wrapped[4];
+      expect(typeof cfgRaw).toBe('string');
+      const cfg = JSON.parse(cfgRaw!) as { readonly ro: readonly string[]; readonly rw: readonly string[] };
+      expect(cfg.ro).not.toContain('/proc');
+      expect(cfg.ro).not.toContain('/dev/shm');
+      expect(cfg.ro).not.toContain('/run');
+      expect(cfg.ro).not.toContain('/tmp');
+    } finally {
+      if (prevGobin === undefined) delete process.env['GOBIN']; else process.env['GOBIN'] = prevGobin;
+      if (prevRustup === undefined) delete process.env['RUSTUP_HOME']; else process.env['RUSTUP_HOME'] = prevRustup;
+      if (prevBun === undefined) delete process.env['BUN_INSTALL']; else process.env['BUN_INSTALL'] = prevBun;
+      if (prevHome === undefined) delete process.env['HOME']; else process.env['HOME'] = prevHome;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test('ancestorChain terminates cleanly at platform roots without prepending bare backslash on Windows drive or UNC paths', () => {
+    expect(ancestorChain('C:\\Users\\alice\\app', win32.dirname)).toEqual([
+      'C:\\',
+      'C:\\Users',
+      'C:\\Users\\alice',
+      'C:\\Users\\alice\\app',
+    ]);
+    const unc = ancestorChain('\\\\server\\share\\dir\\file', win32.dirname);
+    expect(unc[0]).not.toBe('\\');
+    expect(unc[unc.length - 1]).toBe('\\\\server\\share\\dir\\file');
+    expect(ancestorChain('/a/b/c')).toEqual(['/', '/a', '/a/b', '/a/b/c']);
+  });
+
+  test('discoverLocalOpenAiRuntimes preserves apiKey from authenticated extraEndpoints sharing a default URL', async () => {
+    const seenAuth = new Map<string, string | null>();
+    const found = await discoverLocalOpenAiRuntimes({
+      env: {},
+      includeDefaults: true,
+      extraEndpoints: [
+        {
+          id: 'auth-vllm',
+          displayName: 'Authenticated vLLM',
+          baseUrl: 'http://127.0.0.1:8000/v1',
+          apiKey: 'local-vllm-secret-123',
+        },
+      ],
+      fetchImpl: async (url, init) => {
+        const urlStr = typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
+        const hdrs = init?.headers as Record<string, string> | undefined;
+        const auth = hdrs?.['authorization'] ?? hdrs?.['Authorization'] ?? null;
+        seenAuth.set(urlStr, auth);
+        if (urlStr === 'http://127.0.0.1:8000/v1/models') {
+          if (auth === 'Bearer local-vllm-secret-123') {
+            return new Response(JSON.stringify({ data: [{ id: 'llama-3.1-8b' }] }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response('Unauthorized', { status: 401 });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    });
+    expect(seenAuth.get('http://127.0.0.1:8000/v1/models')).toBe('Bearer local-vllm-secret-123');
+    const vllm = found.find((r) => r.baseUrl === 'http://127.0.0.1:8000/v1');
+    expect(vllm?.reachable).toBe(true);
+    expect(vllm?.models).toEqual(['llama-3.1-8b']);
+    expect(vllm?.displayName).toBe('Authenticated vLLM');
   });
 });

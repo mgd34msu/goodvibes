@@ -823,6 +823,21 @@ export function InfraView(props: {
     };
   }, []);
 
+  const loadCloudflareTunnels = async (accountId = cfAccountId.trim()): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient || !accountId) return;
+    const reqHostGen = hostGenRef.current;
+    const reqGen = ++cfListGenRef.current;
+    try {
+      const res = await reqClient.call<{ tunnels: typeof cfTunnels }>('cloudflare.tunnels.list', { accountId });
+      if (reqGen === cfListGenRef.current && activeTabRef.current === 'cloudflare' && isCurrentHost(reqClient, reqHostGen)) {
+        setCfTunnels(res.tunnels ?? []);
+      }
+    } catch (err) {
+      if (reqGen === cfListGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+    }
+  };
+
   const loadTab = async (expectedTab: InfraSubTab = tab): Promise<void> => {
     const reqClient = client;
     if (!reqClient || activeClientRef.current !== reqClient) return;
@@ -1143,20 +1158,7 @@ export function InfraView(props: {
                   type="button"
                   className="gv-btn"
                   disabled={!cfAccountId.trim()}
-                  onClick={async () => {
-                    const reqClient = client;
-                    if (!reqClient) return;
-                    const reqHostGen = hostGenRef.current;
-                    const reqGen = ++cfListGenRef.current;
-                    try {
-                      const res = await reqClient.call<{ tunnels: typeof cfTunnels }>('cloudflare.tunnels.list', { accountId: cfAccountId.trim() });
-                      if (reqGen === cfListGenRef.current && activeTabRef.current === 'cloudflare' && isCurrentHost(reqClient, reqHostGen)) {
-                        setCfTunnels(res.tunnels ?? []);
-                      }
-                    } catch (err) {
-                      if (reqGen === cfListGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                    }
-                  }}
+                  onClick={() => void loadCloudflareTunnels()}
                 >
                   Load Tunnels
                 </button>
@@ -1170,8 +1172,10 @@ export function InfraView(props: {
                   onClick={() => void runGuardedStepUp(
                     'cloudflare.tunnels.create',
                     { accountId: cfAccountId.trim(), name: cfTunnelName.trim() },
-                    () => {
+                    async () => {
+                      const createdAccountId = cfAccountId.trim();
                       setCfTunnelName('');
+                      await loadCloudflareTunnels(createdAccountId);
                       onNotify('Created Cloudflare tunnel', 'success');
                     },
                   )}

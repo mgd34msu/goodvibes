@@ -206,6 +206,8 @@ export interface CloudflareAccessAppRecord {
   readonly aud?: string | undefined;
   readonly type?: string | undefined;
   readonly sessionDuration?: string | undefined;
+  readonly allowedIdps?: readonly string[] | undefined;
+  readonly autoRedirectToIdentity?: boolean | undefined;
 }
 
 export interface CloudflareAccessServiceTokenRecord {

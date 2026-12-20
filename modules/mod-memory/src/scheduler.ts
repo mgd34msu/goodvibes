@@ -119,13 +119,21 @@ export class MemoryUsageTracker {
         const extraSecrets = explicitSecrets && storeSecrets
           ? [...explicitSecrets, ...storeSecrets]
           : (explicitSecrets ?? storeSecrets);
+        // Map memory IDs to collision-proof candidate keys so reserved rerank sentinels
+        // (e.g. a memory saved with id === 'none') never cause rankTogether() to throw RangeError.
+        const candidateKeyToMemoryId = new Map<string, string>();
+        const candidates = records.map((r, idx) => {
+          const candidateKey = `mem_${idx}`;
+          candidateKeyToMemoryId.set(candidateKey, r.id);
+          return {
+            id: candidateKey,
+            content: `${redactLocalText(r.title, extraSecrets)}: ${redactLocalText(r.content, extraSecrets).slice(0, 400)}`,
+          };
+        });
         const ranked = await memoryUsageBattery.rerank(
           port,
           redactLocalText(responseTrimmed, extraSecrets).slice(0, 3000),
-          records.map((r) => ({
-            id: r.id,
-            content: `${redactLocalText(r.title, extraSecrets)}: ${redactLocalText(r.content, extraSecrets).slice(0, 400)}`,
-          })),
+          candidates,
           { site: 'mod-memory.usage-tracker', signal: controller.signal },
         );
         if (this.disposed || controller.signal.aborted) {
@@ -138,7 +146,10 @@ export class MemoryUsageTracker {
         }
         for (const item of ranked.ranked) {
           if (item.reading.verdict === 'yes' && item.reading.outcome === 'act') {
-            referencedIds.add(item.id);
+            const realMemoryId = candidateKeyToMemoryId.get(item.id);
+            if (realMemoryId !== undefined) {
+              referencedIds.add(realMemoryId);
+            }
           }
         }
       } catch {

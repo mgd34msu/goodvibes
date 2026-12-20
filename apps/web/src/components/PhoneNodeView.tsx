@@ -40,7 +40,7 @@ import {
   unsubscribeDevicePush,
   type BrowserPushState,
 } from '../lib/push-client.ts';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { errMsg, isRpcForbidden } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
@@ -81,14 +81,46 @@ function probeCapabilities(): BrowserCapabilities {
   };
 }
 
+export function resolveSelectedPushDeviceId(input: {
+  readonly devices: readonly PairedDeviceRow[];
+  readonly savedDeviceId: string;
+  readonly previousDeviceId: string;
+}): string {
+  const active = input.devices.filter((d) => !d.revokedAt);
+  if (active.length === 0) {
+    // When the device list is empty (e.g. non-admin paired phone hitting 403 on remote.listDevices
+    // or transient fetch error), preserve the host-scoped saved paired deviceId so Web Push stays usable.
+    // Only clear when an authoritative non-empty list shows every device is revoked.
+    return input.devices.length === 0 ? input.savedDeviceId : '';
+  }
+  if (input.savedDeviceId && active.some((d) => d.id === input.savedDeviceId)) {
+    return input.savedDeviceId;
+  }
+  if (input.previousDeviceId && active.some((d) => d.id === input.previousDeviceId)) {
+    return input.previousDeviceId;
+  }
+  return active[0]?.id ?? '';
+}
+
 export function PhoneNodeView(props: {
   readonly client: GoodVibesClient | null;
   readonly executor?: PhoneNodeExecutor | undefined;
   readonly initialDevices?: readonly PairedDeviceRow[] | undefined;
+  readonly devicesRestricted?: boolean | undefined;
+  readonly devicesError?: string | null | undefined;
+  readonly onRetryDevices?: (() => void) | undefined;
   readonly isPrimaryHost?: boolean | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, initialDevices, isPrimaryHost = true, onNotify } = props;
+  const {
+    client,
+    initialDevices,
+    devicesRestricted: parentDevicesRestricted = false,
+    devicesError: parentDevicesError = null,
+    onRetryDevices,
+    isPrimaryHost = true,
+    onNotify,
+  } = props;
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const devicesReqGenRef = useRef(0);
   const mountedRef = useRef(true);
@@ -152,6 +184,8 @@ export function PhoneNodeView(props: {
 
   const [caps, setCaps] = useState<BrowserCapabilities>(probeCapabilities);
   const [devices, setDevices] = useState<PairedDeviceRow[]>(() => (initialDevices ? [...initialDevices] : []));
+  const [localDevicesRestricted, setLocalDevicesRestricted] = useState(false);
+  const [localDevicesError, setLocalDevicesError] = useState<string | null>(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(() => getSavedPushDeviceId(client));
   const [pairingBaseOrigin, setPairingBaseOrigin] = useState<string>(() => getDefaultPairingOrigin(client));
   const [qrSvgUri, setQrSvgUri] = useState('');
@@ -192,6 +226,8 @@ export function PhoneNodeView(props: {
       hostGenRef.current += 1;
       devicesReqGenRef.current += 1;
       setDevices(initialDevices ? [...initialDevices] : []);
+      setLocalDevicesRestricted(false);
+      setLocalDevicesError(null);
       setPushState({
         supported: false,
         secureContext: false,
@@ -230,16 +266,17 @@ export function PhoneNodeView(props: {
 
   const syncSelectedDevice = useCallback((list: readonly PairedDeviceRow[], persistDefault = false): void => {
     const reqClient = client;
-    const active = list.filter((d) => !d.revokedAt);
     const savedForHost = getSavedPushDeviceId(reqClient);
     setSelectedDeviceId((prev) => {
-      if (savedForHost && active.some((d) => d.id === savedForHost)) return savedForHost;
-      if (prev && active.some((d) => d.id === prev)) return prev;
-      const first = active[0]?.id ?? '';
-      if (persistDefault && first && activeClientRef.current === reqClient) {
-        savePushDeviceId(first, reqClient);
+      const next = resolveSelectedPushDeviceId({
+        devices: list,
+        savedDeviceId: savedForHost,
+        previousDeviceId: prev,
+      });
+      if (persistDefault && next && next !== savedForHost && activeClientRef.current === reqClient) {
+        savePushDeviceId(next, reqClient);
       }
-      return first;
+      return next;
     });
   }, [client]);
 
@@ -262,11 +299,22 @@ export function PhoneNodeView(props: {
       const res = await reqClient.call<{ devices: PairedDeviceRow[] }>('remote.listDevices', {});
       if (reqGen !== devicesReqGenRef.current || !isCurrentHost(reqClient, reqHostGen)) return;
       const list = res.devices ?? [];
+      setLocalDevicesRestricted(false);
+      setLocalDevicesError(null);
       setDevices(list);
       syncSelectedDevice(list, true);
     } catch (err) {
       if (reqGen !== devicesReqGenRef.current || !isCurrentHost(reqClient, reqHostGen)) return;
-      notifyRpcErr(err);
+      if (isRpcForbidden(err)) {
+        setLocalDevicesRestricted(true);
+        setLocalDevicesError(null);
+        setDevices([]);
+        syncSelectedDevice([], false);
+      } else {
+        setLocalDevicesRestricted(false);
+        setLocalDevicesError(errMsg(err));
+        notifyRpcErr(err);
+      }
     }
   }, [client, notifyRpcErr, syncSelectedDevice]);
 
@@ -422,7 +470,7 @@ export function PhoneNodeView(props: {
   const bindThisDeviceAsNode = (): void => {
     const targetDevice = activeDevices.find((d) => d.id === selectedDeviceId);
     const nextIdentity: PhoneNodeIdentity = {
-      nodeId: targetDevice?.id ?? `phone_${Date.now().toString(36)}`,
+      nodeId: targetDevice?.id ?? (selectedDeviceId || `phone_${Date.now().toString(36)}`),
       label: nodeLabelInput.trim() || targetDevice?.name || 'Phone Node',
     };
     savePhoneNodeIdentity(nextIdentity, client);
@@ -475,6 +523,9 @@ export function PhoneNodeView(props: {
       }
     }
   };
+
+  const effectiveDevicesRestricted = parentDevicesRestricted || localDevicesRestricted;
+  const effectiveDevicesError = parentDevicesError ?? localDevicesError;
 
   const pushBadgeLabel = pushState.subscribed
     ? 'subscribed'
@@ -544,9 +595,16 @@ export function PhoneNodeView(props: {
             </div>
           )}
           {activeDevices.length === 0 ? (
-            <div className="gv-muted" style={{ fontSize: 12 }}>
-              Pair this device first via QR code to bind Web Push alerts to an active paired device.
-            </div>
+            selectedDeviceId ? (
+              <div className="gv-muted" style={{ fontSize: 12 }}>
+                Using locally paired device ID <code>{selectedDeviceId}</code>
+                {effectiveDevicesRestricted ? ' (full companion device list requires owner/admin access).' : '.'}
+              </div>
+            ) : (
+              <div className="gv-muted" style={{ fontSize: 12 }}>
+                Pair this device first via QR code to bind Web Push alerts to an active paired device.
+              </div>
+            )
           ) : (
             <select
               aria-label="Target paired device for Web Push"
@@ -737,11 +795,38 @@ export function PhoneNodeView(props: {
       <div className="gv-card">
         <div className="gv-row-between">
           <strong>Paired Companion Devices ({devices.length})</strong>
-          <button type="button" className="gv-btn" onClick={() => void loadDevices()}>
+          <button
+            type="button"
+            className="gv-btn"
+            onClick={() => {
+              if (onRetryDevices) onRetryDevices();
+              else void loadDevices();
+            }}
+          >
             <RefreshCw size={12} /> Refresh
           </button>
         </div>
-        {devices.length === 0 ? (
+        {effectiveDevicesRestricted ? (
+          <div className="gv-muted" style={{ fontSize: 12 }}>
+            {selectedDeviceId
+              ? <>Paired locally as device <code>{selectedDeviceId}</code>. Listing or revoking other companion devices requires owner/admin permissions.</>
+              : 'Listing or revoking companion devices requires owner/admin permissions. Local Phone Node controls and capability grants remain active above.'}
+          </div>
+        ) : effectiveDevicesError ? (
+          <div className="gv-banner-warn gv-row-between" role="alert" style={{ fontSize: 12 }}>
+            <span>Could not load paired devices: {effectiveDevicesError}</span>
+            <button
+              type="button"
+              className="gv-btn"
+              onClick={() => {
+                if (onRetryDevices) onRetryDevices();
+                else void loadDevices();
+              }}
+            >
+              Retry
+            </button>
+          </div>
+        ) : devices.length === 0 ? (
           <div className="gv-muted" style={{ fontSize: 12 }}>No paired remote devices yet.</div>
         ) : (
           devices.map((dev) => (

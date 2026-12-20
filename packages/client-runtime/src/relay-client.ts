@@ -240,7 +240,9 @@ export function wrapWebSocketAsRelaySocket(
   const textListeners = new Set<(data: string) => void>();
   const binaryListeners = new Set<(data: Uint8Array) => void>();
   const closeListeners = new Set<(code?: number, reason?: string) => void>();
-  let closedNotified = false;
+  let closedNotified = ws.readyState === WebSocket.CLOSED;
+  let closedCode: number | undefined = closedNotified ? 1006 : undefined;
+  let closedReason: string | undefined = closedNotified ? 'websocket-closed' : undefined;
   let pendingQueue: Promise<void> | null = null;
   let pendingCount = 0;
   let pendingBytes = 0;
@@ -258,9 +260,13 @@ export function wrapWebSocketAsRelaySocket(
   const notifyClose = (code?: number, reason?: string): void => {
     if (closedNotified) return;
     closedNotified = true;
+    closedCode = code;
+    closedReason = reason;
     pendingCount = 0;
     pendingBytes = 0;
-    for (const cb of [...closeListeners]) {
+    const listeners = [...closeListeners];
+    closeListeners.clear();
+    for (const cb of listeners) {
       try { cb(code, reason); } catch { /* ignore */ }
     }
   };
@@ -405,6 +411,10 @@ export function wrapWebSocketAsRelaySocket(
       binaryListeners.add(cb);
     },
     onClose(cb): void {
+      if (closedNotified) {
+        try { cb(closedCode, closedReason); } catch { /* ignore */ }
+        return;
+      }
       closeListeners.add(cb);
     },
   };

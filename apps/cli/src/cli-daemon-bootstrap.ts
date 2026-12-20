@@ -11,6 +11,7 @@ import {
   type RiskClass,
 } from '@goodvibes/contracts';
 import { startDaemon, type DaemonOptions, type RunningDaemon } from '@goodvibes/daemon';
+import type { AgentDriver } from '@goodvibes/driver-core';
 import { EventSink } from '@goodvibes/kernel';
 import {
   loadManagedPolicy,
@@ -871,8 +872,18 @@ function readPersistedSnapshotReadOnly(
     if (hasSettings) {
       const rows = db.query<{ key: string; value_json: string }, []>('SELECT key, value_json FROM settings').all();
       for (const row of rows) {
-        // Never auto-load local opt-in modules inside an isolated --ssh embedded daemon
-        if (row.key === 'modules.enabled') continue;
+        const lowerKey = row.key.toLowerCase();
+        // Never auto-load local opt-in modules or external CLI driver mappings inside an isolated
+        // --ssh embedded daemon (remote SSH tool overrides only wrap NativeAgentDriver).
+        if (
+          lowerKey === 'modules.enabled'
+          || lowerKey.startsWith('modules.')
+          || lowerKey === 'drivers.default'
+          || lowerKey === 'drivers.providers'
+          || lowerKey.startsWith('drivers.')
+        ) {
+          continue;
+        }
         const isPolicySetting =
           row.key === 'permissions.neverRun'
           || row.key.startsWith('permissions.')
@@ -970,6 +981,61 @@ function copyReadOnlySshClientFiles(sourceDataDir: string, targetDataDir: string
   }
 }
 
+/**
+ * Return true when setting `key` to `value` would violate `--ssh` native-only driver isolation.
+ * Only `drivers.default = "native"` and `drivers.providers = { [provider]: "native", ... }`
+ * (including empty `{}`) are permitted while `--ssh` is active.
+ */
+export function isDisallowedSshDriverSetting(key: string, value: unknown): boolean {
+  const lower = key.trim().toLowerCase();
+  if (!lower.startsWith('drivers.')) return false;
+  if (lower === 'drivers.default') {
+    return value !== 'native';
+  }
+  if (lower === 'drivers.providers') {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return true;
+    return Object.values(value as Record<string, unknown>).some((v) => v !== 'native');
+  }
+  return true;
+}
+
+/**
+ * Lock an ephemeral `--ssh` embedded daemon's `DriverRegistry` to `'native'`-only by replacing
+ * every non-native driver with a fail-closed stub so external local CLI harnesses can NEVER be
+ * spawned even if provider/driver settings are mutated later.
+ */
+function enforceSshNativeOnlyDrivers(daemon: RunningDaemon): void {
+  for (const drv of daemon.drivers.list()) {
+    if (drv.id === 'native') continue;
+    const blockedId = drv.id;
+    const blockedName = drv.displayName;
+    const blockedDriver: AgentDriver = {
+      id: blockedId,
+      displayName: blockedName,
+      capabilities: drv.capabilities,
+      async probeStatus() {
+        return {
+          id: blockedId,
+          displayName: blockedName,
+          installed: false,
+          authenticated: false,
+          models: [],
+          capabilities: drv.capabilities,
+          testingNote: 'Disabled under --ssh remote-only isolation (native driver only)',
+        };
+      },
+      async startSession() {
+        throw new Error(
+          `External CLI harness "${blockedId}" is disabled under --ssh remote-only isolation; only the "native" driver can execute tools over SSH.`,
+        );
+      },
+    };
+    daemon.drivers.register(blockedDriver);
+  }
+  daemon.sink.setSetting('drivers.default', 'native');
+  daemon.sink.setSetting('drivers.providers', {});
+}
+
 export interface BootstrappedDaemonConnection {
   readonly wsUrl: string;
   readonly token: string;
@@ -989,32 +1055,13 @@ export async function bootstrapDaemonConnection(input: {
   let wsUrl: string;
   let token: string;
 
-  if (standalone) {
-    if (!standaloneDaemonOptions?.dataDir) {
-      ephemeralStandaloneDir = mkdtempSync(join(tmpdir(), 'gv-standalone-'));
-      chmodSync(ephemeralStandaloneDir, 0o700);
-    }
-    try {
-      embeddedDaemon = await startDaemon({
-        port: 0,
-        writeDiscoveryFile: false,
-        ...(ephemeralStandaloneDir ? { dataDir: ephemeralStandaloneDir } : {}),
-        ...standaloneDaemonOptions,
-      });
-    } catch (startErr) {
-      if (ephemeralStandaloneDir) {
-        rmSync(ephemeralStandaloneDir, { recursive: true, force: true });
-      }
-      throw startErr;
-    }
-    wsUrl = embeddedDaemon.wsUrl;
-    token = embeddedDaemon.token;
-  } else if (sshTarget) {
+  if (sshTarget) {
     // ALWAYS isolate --ssh inside a fresh ephemeral dataDir seeded read-only with credentials and
     // policy/settings (never copying `ecosystem/` local plugins, `mcp-servers.json`, `mcp_servers`
-    // rows, or `modules.enabled`). This guarantees an --ssh embedded daemon NEVER auto-spawns
-    // persisted local stdio MCP servers, NEVER loads local plugins, NEVER auto-loads local opt-in
-    // modules, and never contends for a running local daemon's home lock.
+    // rows, or `modules.enabled`), EVEN when `--standalone` is also passed. This guarantees an
+    // --ssh embedded daemon NEVER auto-spawns persisted local stdio MCP servers, NEVER loads local
+    // plugins, NEVER auto-loads local opt-in modules, NEVER spawns non-native external CLI drivers,
+    // and never contends for or mutates a local daemon's dataDir.
     const sshSourceDir = standaloneDaemonOptions?.dataDir ?? dataDir;
     ephemeralStandaloneDir = mkdtempSync(join(tmpdir(), 'gv-ssh-client-'));
     chmodSync(ephemeralStandaloneDir, 0o700);
@@ -1043,8 +1090,29 @@ export async function bootstrapDaemonConnection(input: {
         dataDir: ephemeralStandaloneDir,
         dbPath: ephemeralDbPath,
       });
+      enforceSshNativeOnlyDrivers(embeddedDaemon);
     } catch (startErr) {
       rmSync(ephemeralStandaloneDir, { recursive: true, force: true });
+      throw startErr;
+    }
+    wsUrl = embeddedDaemon.wsUrl;
+    token = embeddedDaemon.token;
+  } else if (standalone) {
+    if (!standaloneDaemonOptions?.dataDir) {
+      ephemeralStandaloneDir = mkdtempSync(join(tmpdir(), 'gv-standalone-'));
+      chmodSync(ephemeralStandaloneDir, 0o700);
+    }
+    try {
+      embeddedDaemon = await startDaemon({
+        port: 0,
+        writeDiscoveryFile: false,
+        ...(ephemeralStandaloneDir ? { dataDir: ephemeralStandaloneDir } : {}),
+        ...standaloneDaemonOptions,
+      });
+    } catch (startErr) {
+      if (ephemeralStandaloneDir) {
+        rmSync(ephemeralStandaloneDir, { recursive: true, force: true });
+      }
       throw startErr;
     }
     wsUrl = embeddedDaemon.wsUrl;

@@ -412,7 +412,7 @@ describe('regressions', () => {
       manifest: {
         id: 'mod-r8-race',
         name: 'R8 Lifecycle Race Module',
-        version: '4.0.0-alpha.1',
+        version: '4.0.0',
         kind: 'tool-pack',
         description: 'Test module with deterministic async setup/dispose gates',
         capabilities: ['r8.race'],
@@ -422,7 +422,7 @@ describe('regressions', () => {
           manifest: {
             id: 'mod-r8-race',
             name: 'R8 Lifecycle Race Module',
-            version: '4.0.0-alpha.1',
+            version: '4.0.0',
             kind: 'tool-pack',
             description: 'Test module with deterministic async setup/dispose gates',
             capabilities: ['r8.race'],

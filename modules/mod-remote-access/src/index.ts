@@ -1834,7 +1834,7 @@ export function createRemoteAccessModule(
     manifest: {
       id: 'mod-remote-access',
       name: 'Remote Access, E2EE Relay & WebAuthn Step-Up',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Zero-knowledge E2EE relay, Noise-NK secure channel, WebAuthn passkey step-up, multi-offer pairing handoffs, guided HTTPS, and RFC 8291 Web Push',
       capabilities: [
@@ -2244,19 +2244,39 @@ export function createRemoteAccessModule(
             }
           }
           const policy = options?.resolveWebAuthnPolicy?.();
+          const normalizeWebAuthnOrigin = (origin: string): string | null => {
+            const trimmed = origin.trim();
+            if (!trimmed) return null;
+            try {
+              const parsed = new URL(trimmed);
+              if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.origin !== 'null') {
+                return parsed.origin.toLowerCase();
+              }
+              if (
+                parsed.protocol === 'tauri:'
+                && parsed.host
+                && (parsed.pathname === '' || parsed.pathname === '/')
+                && !parsed.search
+                && !parsed.hash
+              ) {
+                return `${parsed.protocol}//${parsed.host.toLowerCase()}`;
+              }
+            } catch {
+              // Non-URL / non-special origin string falls through to trimmed case-preserving normalization.
+            }
+            const cleaned = trimmed.replace(/\/+$/, '');
+            if (!cleaned || cleaned.toLowerCase() === 'null') return null;
+            return cleaned;
+          };
           let effectiveExpectedOrigin: string | readonly string[];
           if (policy) {
-            const normalizedAllowed = policy.expectedOrigins.map((o) => {
-              try {
-                return new URL(o).origin.toLowerCase();
-              } catch {
-                return o.trim().toLowerCase();
-              }
-            });
+            const normalizedAllowed = policy.expectedOrigins
+              .map((o) => normalizeWebAuthnOrigin(o))
+              .filter((o): o is string => o !== null);
             if (p.expectedOrigin !== undefined) {
-              const normalizedSupplied = new URL(validateHttpBaseUrl(p.expectedOrigin)).origin.toLowerCase();
-              if (!normalizedAllowed.includes(normalizedSupplied)) {
-                throw new Error(`Forbidden: expectedOrigin "${normalizedSupplied}" is not permitted by daemon WebAuthn policy`);
+              const normalizedSupplied = normalizeWebAuthnOrigin(validateHttpBaseUrl(p.expectedOrigin));
+              if (!normalizedSupplied || !normalizedAllowed.includes(normalizedSupplied)) {
+                throw new Error(`Forbidden: expectedOrigin "${normalizedSupplied ?? p.expectedOrigin}" is not permitted by daemon WebAuthn policy`);
               }
               effectiveExpectedOrigin = normalizedSupplied;
             } else {
@@ -2266,7 +2286,11 @@ export function createRemoteAccessModule(
             if (!p.expectedOrigin) {
               throw new Error('expectedOrigin is required when daemon WebAuthn policy is not configured');
             }
-            effectiveExpectedOrigin = new URL(validateHttpBaseUrl(p.expectedOrigin)).origin.toLowerCase();
+            const normalizedSupplied = normalizeWebAuthnOrigin(validateHttpBaseUrl(p.expectedOrigin));
+            if (!normalizedSupplied) {
+              throw new Error('expectedOrigin must be a valid non-opaque origin');
+            }
+            effectiveExpectedOrigin = normalizedSupplied;
           }
           return svc.stepUp.completeRegistration({
             challenge: p.challenge,

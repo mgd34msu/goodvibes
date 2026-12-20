@@ -1,4 +1,5 @@
 import { delimiter, isAbsolute, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { expandShellBraces, shellGlobMatches } from './shell-ast/tokenizer.ts';
 import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
@@ -196,7 +197,16 @@ export function writesRunByItself(
     if (!raw) continue;
     const braceRes = expandShellBraces(raw, 64);
     if (braceRes.truncated) return raw;
-    for (const variant of braceRes.values) {
+    for (const rawVariant of braceRes.values) {
+      let variant = rawVariant;
+      if (/^file:\//i.test(variant)) {
+        try {
+          variant = fileURLToPath(variant);
+        } catch {
+          // Malformed or percent-encoded-separator `file://` URI: fail closed.
+          return raw;
+        }
+      }
       let rawBase = directory ?? process.cwd();
       let rawUnresolved = variant;
       let given: string;

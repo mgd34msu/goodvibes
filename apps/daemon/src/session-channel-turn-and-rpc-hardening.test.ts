@@ -479,4 +479,261 @@ describe('Daemon session, channel, turn, and RPC security hardening', () => {
       rmSync(wsDir, { recursive: true, force: true });
     }
   });
+
+  test('D1 M-01: admin session.setOverrides tightens a peer-exposed session without reverting upward and survives global unlock', async () => {
+    const dataDir = makeTempDir('gv-d1m01-data-');
+    const wsDir = makeTempDir('gv-d1m01-ws-');
+    const daemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      writeDiscoveryFile: false,
+      managedPolicy: null,
+    });
+    try {
+      const proj = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'project.upsert', { name: 'P', path: wsDir });
+      expect(proj.ok).toBe(true);
+      expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-peer-links', enabled: true })).ok).toBe(true);
+      expect((await rpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'just-vibes' })).ok).toBe(true);
+
+      const link = await rpc<{ readonly bearerToken: string }>(daemon.url, daemon.token, 'peers.createLink', {
+        label: 'Peer JustVibes',
+        url: 'https://peer-d1m01.example.test',
+        linkOrigin: 'peer-d1m01.example.test',
+        requestedCeiling: 'just-vibes',
+      });
+      expect(link.ok).toBe(true);
+
+      const peerSess = await rpc<{ readonly id: string }>(daemon.url, link.result!.bearerToken, 'session.create', {
+        projectId: proj.result!.id,
+        title: 'Peer Exposed Session',
+      });
+      expect(peerSess.ok).toBe(true);
+      const sid = peerSess.result!.id;
+      expect(daemon.engine.getSessionOverrides(sid)?.permissionMode).toBe('just-vibes');
+
+      // Admin tightens peer-exposed session to `plan` via session.setOverrides
+      const tighten = await rpc(daemon.url, daemon.token, 'session.setOverrides', {
+        sessionId: sid,
+        permissionMode: 'plan',
+      });
+      expect(tighten.ok).toBe(true);
+      expect(daemon.engine.getSessionOverrides(sid)?.permissionMode).toBe('plan');
+      expect(daemon.engine.getSessionOverrides(sid)?.autonomyLevel).toBe('off');
+
+      // Global mode unlock (`ask` -> `yolo`) MUST NOT widen the tightened peer-exposed session back to `just-vibes`
+      expect((await rpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'ask' })).ok).toBe(true);
+      expect((await rpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'yolo' })).ok).toBe(true);
+      expect(daemon.engine.getSessionOverrides(sid)?.permissionMode).toBe('plan');
+      expect(daemon.engine.getSessionOverrides(sid)?.autonomyLevel).toBe('off');
+
+      // Admin attempting to widen above the narrowed peer ceiling stays clamped
+      const widen = await rpc(daemon.url, daemon.token, 'session.setOverrides', {
+        sessionId: sid,
+        permissionMode: 'yolo',
+      });
+      expect(widen.ok).toBe(true);
+      expect(daemon.engine.getSessionOverrides(sid)?.permissionMode).toBe('plan');
+    } finally {
+      await daemon.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(wsDir, { recursive: true, force: true });
+    }
+  });
+
+  test('D4 M-25: handleChannelInbound queues follow-up messages on already-hardened running channel sessions without killing active driver while still evicting owner drivers', async () => {
+    const isolatedEnvKeys = ['TYPESAFE_API_KEY', 'GOODVIBES_DECISION_API_KEY', 'TYPESAFE_BASE_URL'] as const;
+    const savedEnv: Partial<Record<(typeof isolatedEnvKeys)[number], string | undefined>> = {};
+    for (const k of isolatedEnvKeys) {
+      savedEnv[k] = process.env[k];
+      delete process.env[k];
+    }
+    const dataDir = makeTempDir('gv-d4m25-data-');
+    const wsDir = makeTempDir('gv-d4m25-ws-');
+
+    interface SessionHandleRecord {
+      readonly sessionId: string;
+      readonly isOwnerStart: boolean;
+      sendTurnCount: number;
+      stopCount: number;
+    }
+    const handles: SessionHandleRecord[] = [];
+    let releaseFirstChannelTurn!: () => void;
+    let markFirstChannelTurnStarted!: () => void;
+    const firstChannelTurnStarted = new Promise<void>((resolve) => {
+      markFirstChannelTurnStarted = resolve;
+    });
+    const firstChannelTurnGate = new Promise<void>((resolve) => {
+      releaseFirstChannelTurn = resolve;
+    });
+    let pausedOnce = false;
+
+    const stubDriver: AgentDriver = {
+      id: 'native',
+      displayName: 'Channel Boundary Stub',
+      capabilities: { streaming: true, tools: false, steer: false, rollback: false, usageProbe: false },
+      async probeStatus() {
+        return { id: 'native', displayName: 'Channel Boundary Stub', installed: true, authenticated: true, models: ['m1'], capabilities: this.capabilities };
+      },
+      async startSession(opts) {
+        const rec: SessionHandleRecord = {
+          sessionId: opts.sessionId,
+          isOwnerStart: opts.turnInputParty?.party !== 'other',
+          sendTurnCount: 0,
+          stopCount: 0,
+        };
+        handles.push(rec);
+        return {
+          driverId: 'native',
+          sessionId: opts.sessionId,
+          async sendTurn(prompt, callbacks) {
+            rec.sendTurnCount += 1;
+            if (!rec.isOwnerStart && !pausedOnce) {
+              pausedOnce = true;
+              markFirstChannelTurnStarted();
+              await firstChannelTurnGate;
+            }
+            const reply = `ack:${prompt}`;
+            callbacks.onDelta(reply);
+            return { content: reply, cancelled: false };
+          },
+          async interrupt() {},
+          async stop() {
+            rec.stopCount += 1;
+          },
+        };
+      },
+    };
+
+    const daemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      writeDiscoveryFile: false,
+      managedPolicy: null,
+      customDrivers: [stubDriver],
+    });
+    try {
+      const proj = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'project.upsert', { name: 'P', path: wsDir });
+      expect(proj.ok).toBe(true);
+      expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-channels', enabled: true })).ok).toBe(true);
+      const ch = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'channels.upsertProfile', {
+        kind: 'webhook',
+        label: 'M25Chan',
+        target: 'https://example.test/m25',
+      });
+      expect(ch.ok).toBe(true);
+      const channelId = ch.result!.id;
+
+      const waitTurnCount = (sid: string, targetCount: number): Promise<void> =>
+        new Promise((resolve) => {
+          let completed = 0;
+          const unsub = daemon.sink.subscribe((env) => {
+            if (env.sessionId === sid && env.event.type === 'turn.completed') {
+              completed += 1;
+              if (completed >= targetCount) {
+                unsub();
+                resolve();
+              }
+            }
+          });
+        });
+
+      // Part 1: Inbound plugin channel webhook creates a hardened channel session and starts Turn 1
+      const origFindChannel = daemon.pluginHost.findChannelByWebhookPath.bind(daemon.pluginHost);
+      const origInvokeWebhook = daemon.pluginHost.invokeChannelWebhook.bind(daemon.pluginHost);
+      daemon.pluginHost.findChannelByWebhookPath = (path: string) =>
+        path === '/api/plugins/channels/m25-hook'
+          ? {
+              pluginId: 'm25',
+              id: 'ch',
+              surface: 'm25-chat',
+              webhookPath: '/api/plugins/channels/m25-hook',
+              handleWebhook: async () => null,
+            }
+          : origFindChannel(path);
+      daemon.pluginHost.invokeChannelWebhook = async (path: string, body: string, headers?: Record<string, string>) =>
+        path === '/api/plugins/channels/m25-hook'
+          ? {
+              pluginId: 'm25',
+              id: 'ch',
+              surface: 'm25-chat',
+              webhookPath: '/api/plugins/channels/m25-hook',
+              result: JSON.parse(body) as unknown,
+            }
+          : origInvokeWebhook(path, body, headers);
+
+      const wh1 = await fetch(`${daemon.url}/api/plugins/channels/m25-hook`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sender: 'alice', content: 'first channel message' }),
+      });
+      expect(wh1.status).toBe(200);
+      await firstChannelTurnStarted;
+
+      const boundRow = daemon.sink.db.query<{ session_id: string }, [string]>(
+        'SELECT session_id FROM channel_session_bindings WHERE channel_id = ? LIMIT 1',
+      ).get('plugin:m25:ch');
+      expect(boundRow?.session_id).toBeDefined();
+      const chanSid = boundRow!.session_id;
+
+      const chanHandle = handles.find((h) => h.sessionId === chanSid);
+      expect(chanHandle).toBeDefined();
+      expect(chanHandle!.isOwnerStart).toBe(false);
+      expect(chanHandle!.stopCount).toBe(0);
+
+      // While Turn 1 is STILL running on the already-hardened channel session, send a second inbound message
+      const bothChannelTurnsDone = waitTurnCount(chanSid, 2);
+      const wh2 = await fetch(`${daemon.url}/api/plugins/channels/m25-hook`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sender: 'alice', content: 'second channel message', sessionId: chanSid }),
+      });
+      expect(wh2.status).toBe(200);
+
+      // Active hardened channel driver MUST NOT have been stopped mid-turn!
+      expect(chanHandle!.stopCount).toBe(0);
+      expect(daemon.sink.listQueued(chanSid).length).toBe(1);
+
+      releaseFirstChannelTurn();
+      await bothChannelTurnsDone;
+      expect(chanHandle!.sendTurnCount).toBe(2);
+      expect(chanHandle!.stopCount).toBe(0);
+
+      // Part 2: First untrusted channel escalation onto an existing OWNER session MUST still evict & stop the owner driver
+      const ownerSess = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'session.create', {
+        projectId: proj.result!.id,
+        title: 'Owner Session',
+        driverId: 'native',
+        model: 'm1',
+      });
+      expect(ownerSess.ok).toBe(true);
+      const ownerSid = ownerSess.result!.id;
+      const ownerTurn1Done = waitTurnCount(ownerSid, 1);
+      expect((await rpc(daemon.url, daemon.token, 'turn.send', { sessionId: ownerSid, content: 'owner hello' })).ok).toBe(true);
+      await ownerTurn1Done;
+      const ownerHandle = handles.find((h) => h.sessionId === ownerSid && h.isOwnerStart);
+      expect(ownerHandle).toBeDefined();
+      expect(ownerHandle!.stopCount).toBe(0);
+
+      const escalatedTurnDone = waitTurnCount(ownerSid, 1);
+      expect((await rpc(daemon.url, daemon.token, 'channels.receiveInbound', {
+        channelId,
+        sessionId: ownerSid,
+        sender: 'mallory',
+        content: 'untrusted escalation',
+      })).ok).toBe(true);
+      await escalatedTurnDone;
+      expect(ownerHandle!.stopCount).toBe(1);
+    } finally {
+      releaseFirstChannelTurn();
+      await daemon.stop().catch(() => {});
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(wsDir, { recursive: true, force: true });
+      for (const k of isolatedEnvKeys) {
+        if (savedEnv[k] !== undefined) process.env[k] = savedEnv[k];
+        else delete process.env[k];
+      }
+    }
+  });
 });

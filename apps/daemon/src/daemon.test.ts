@@ -45,7 +45,7 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
       manifest: {
         id: 'mod-demo',
         name: 'Demo Opt-In',
-        version: '4.0.0-alpha.1',
+        version: '4.0.0',
         kind: 'tool-pack' as const,
         description: 'Demo module for live enable/disable',
         capabilities: ['demo.ping'],

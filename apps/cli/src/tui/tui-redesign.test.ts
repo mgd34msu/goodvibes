@@ -59,7 +59,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
           queuedCount: 0,
           turnRunning: false,
           sessionTitle: 'Audit rate-limit',
-          version: '4.0.0-alpha.1',
+          version: '4.0.0',
           where: 'this computer',
           contextPercent: 1,
         },
@@ -76,7 +76,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
 
     const plain = frame.rows.map((r) => stripAnsi(r));
     // 1. Clean 1-row header + blank gap (NO horizontal rule)
-    expect(plain[0]).toContain('GoodVibes 4.0.0-alpha.1');
+    expect(plain[0]).toContain('GoodVibes 4.0.0');
     expect(plain[0]).toContain('Audit rate-limit');
     expect(plain[0]).toContain('this computer');
     expect(plain[1]?.trim()).toBe('');

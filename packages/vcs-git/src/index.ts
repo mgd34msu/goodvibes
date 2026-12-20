@@ -48,6 +48,7 @@ export interface GitWorktreeInfo {
   readonly headSha: string;
   readonly isMain: boolean;
   readonly markedByProduct?: boolean | undefined;
+  readonly locked?: boolean | undefined;
 }
 
 export interface RollbackSyncResult {
@@ -151,7 +152,17 @@ function readRegularSmallWorktreeFile(filePath: string): string | null {
   }
 }
 
-function worktreeAdminDir(worktreePath: string): string | null {
+function resolveRepoCommonGitDir(repoRoot: string): string | undefined {
+  try {
+    const layout = discoverRepoLayout(repoRoot);
+    const dir = layout.commonDir ?? layout.gitDir;
+    return dir ? realpathSync(dir) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function worktreeAdminDir(worktreePath: string, expectedCommonGitDir?: string): string | null {
   try {
     const wtSt = lstatSync(worktreePath);
     if (wtSt.isSymbolicLink() || !wtSt.isDirectory()) return null;
@@ -182,6 +193,17 @@ function worktreeAdminDir(worktreePath: string): string | null {
     if (dirname(realAdminDir) !== realWorktreesDir || dirname(realWorktreesDir) !== realCommonGitDir) {
       return null;
     }
+    // A linked worktree's common `.git` directory can never live inside the linked worktree itself
+    // (blocks in-worktree forged `.fake/worktrees/x/{commondir,gitdir,goodvibes-created}` markers).
+    if (isPathEqualOrInside(realCommonGitDir, realWorktreePath)) {
+      return null;
+    }
+    if (expectedCommonGitDir !== undefined) {
+      const realExpectedCommon = realpathSync(expectedCommonGitDir);
+      if (realCommonGitDir !== realExpectedCommon) {
+        return null;
+      }
+    }
 
     // Verify mutual back-pointers (`commondir` -> commonGitDir and `gitdir` -> worktree/.git).
     const commonDirPath = join(realAdminDir, 'commondir');
@@ -206,9 +228,50 @@ function worktreeAdminDir(worktreePath: string): string | null {
   }
 }
 
+function isWorktreeLockedInCommonDir(worktreePath: string, commonGitDir: string | undefined): boolean {
+  if (!commonGitDir) return false;
+  let realTarget: string;
+  try {
+    realTarget = realpathSync(worktreePath);
+  } catch {
+    realTarget = resolve(worktreePath);
+  }
+  const worktreesDir = join(commonGitDir, 'worktrees');
+  let names: string[];
+  try {
+    const st = lstatSync(worktreesDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    names = readdirSync(worktreesDir);
+  } catch {
+    return false;
+  }
+  for (const name of names) {
+    const adminDir = join(worktreesDir, name);
+    try {
+      const st = lstatSync(adminDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      if (!existsSync(join(adminDir, 'locked'))) continue;
+      const gitdirPath = join(adminDir, 'gitdir');
+      const content = readRegularSmallWorktreeFile(gitdirPath);
+      if (content === null) continue;
+      const rawBack = parseStrictGitPointerPath(content, undefined, 'worktree gitdir back-pointer', gitdirPath);
+      const resolvedGitFile = resolve(adminDir, rawBack);
+      const backWorktreeDir = dirname(resolvedGitFile);
+      let realBackWorktreeDir = backWorktreeDir;
+      try { realBackWorktreeDir = realpathSync(backWorktreeDir); } catch { /* may be partially deleted */ }
+      if (realBackWorktreeDir === realTarget || backWorktreeDir === realTarget) {
+        return true;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
 /** Record durable product-ownership marker inside the worktree's git administrative directory. */
-export function markProductWorktree(worktreePath: string): boolean {
-  const adminDir = worktreeAdminDir(worktreePath);
+export function markProductWorktree(worktreePath: string, expectedCommonGitDir?: string): boolean {
+  const adminDir = worktreeAdminDir(worktreePath, expectedCommonGitDir);
   if (!adminDir) return false;
   const markerPath = join(adminDir, PRODUCT_WORKTREE_MARKER_FILE);
   try {
@@ -230,8 +293,8 @@ export function markProductWorktree(worktreePath: string): boolean {
 }
 
 /** True when `worktreePath` carries GoodVibes's durable worktree ownership marker. */
-export function isMarkedProductWorktree(worktreePath: string): boolean {
-  const adminDir = worktreeAdminDir(worktreePath);
+export function isMarkedProductWorktree(worktreePath: string, expectedCommonGitDir?: string): boolean {
+  const adminDir = worktreeAdminDir(worktreePath, expectedCommonGitDir);
   if (!adminDir) return false;
   try {
     const st = lstatSync(join(adminDir, PRODUCT_WORKTREE_MARKER_FILE));
@@ -411,6 +474,9 @@ async function git(
   const allowGitIndex = options?.env?.['GIT_INDEX_FILE'] !== undefined
     ? (['GIT_INDEX_FILE'] as const)
     : undefined;
+  const allowedGitEnvKeys: readonly string[] = allowGitIndex
+    ? ['GIT_ASKPASS', 'GIT_INDEX_FILE']
+    : ['GIT_ASKPASS'];
   const sanitizedEnv = buildSanitizedEnv(baseProcessEnv, options?.env, [], allowGitIndex);
   const hardenedEnv = buildHardenedGitEnv(
     sanitizedEnv,
@@ -449,7 +515,7 @@ async function git(
     const handle = spawnContainedProcess(['git', ...effectiveGitArgs], {
       cwd: effectiveSandboxCwd,
       env: hardenedEnv,
-      ...(allowGitIndex ? { allowDangerousEnvKeys: allowGitIndex } : {}),
+      allowDangerousEnvKeys: allowedGitEnvKeys,
       stdin: 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
@@ -500,7 +566,7 @@ async function git(
     replaceEnv: true,
     boundary: 'host-allowed',
     useBubblewrap: false,
-    ...(allowGitIndex ? { allowDangerousEnvKeys: allowGitIndex } : {}),
+    allowDangerousEnvKeys: allowedGitEnvKeys,
     ...(options?.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
   });
   return {
@@ -575,6 +641,11 @@ export async function getGitStatus(cwd: string, containment?: VcsContainmentOpti
   if (porcelainRes.truncated) {
     throw new Error('git status output exceeded maximum buffer limit and was truncated.');
   }
+  if (!porcelainRes.ok) {
+    throw new Error(
+      `git status failed (exit ${porcelainRes.exitCode}): ${porcelainRes.stderr.trim() || porcelainRes.stdout.trim()}`,
+    );
+  }
   const statMap = new Map<string, { add: number; del: number }>();
   if (unstagedNumstatRes.ok && !unstagedNumstatRes.truncated) parseNumstatZ(unstagedNumstatRes.stdout, statMap);
   if (stagedNumstatRes.ok && !stagedNumstatRes.truncated) parseNumstatZ(stagedNumstatRes.stdout, statMap);
@@ -623,8 +694,14 @@ export async function listGitBranches(cwd: string, containment?: VcsContainmentO
   const c = pickContainment(containment);
   const [curRes, listRes] = await Promise.all([
     git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'], c),
-    git(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes'], c),
+    git(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes'], {
+      ...c,
+      maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES,
+    }),
   ]);
+  if (listRes.truncated) {
+    throw new Error('Failed to list git branches: output exceeded limit and was truncated');
+  }
   const current = curRes.ok ? curRes.stdout.trim() : '';
   const branches = listRes.ok
     ? [...new Set(listRes.stdout.split('\n').map((s) => s.trim()).filter((s) => Boolean(s) && !s.endsWith('/HEAD')))]
@@ -654,6 +731,9 @@ export async function getGitDiff(
     const base = assertSafeGitRef(refs.baseRef, 'baseRef');
     const target = assertSafeGitRef(refs.targetRef, 'targetRef');
     args.push(`${base}...${target}`);
+  } else if (refs?.targetRef) {
+    assertSafeGitRef(refs.targetRef, 'targetRef');
+    throw new Error('git diff requires baseRef when targetRef is specified');
   } else if (refs?.baseRef) {
     args.push(assertSafeGitRef(refs.baseRef, 'baseRef'));
   } else if (mode === 'staged') {
@@ -673,7 +753,9 @@ export async function getGitDiff(
 }
 
 export async function listWorktrees(cwd: string, containment?: VcsContainmentOptions): Promise<GitWorktreeInfo[]> {
-  const res = await git(cwd, ['worktree', 'list', '--porcelain', '-z'], {
+  const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
+  const expectedCommonGitDir = resolveRepoCommonGitDir(safeCwd);
+  const res = await git(safeCwd, ['worktree', 'list', '--porcelain', '-z'], {
     ...pickContainment(containment),
     maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES,
   });
@@ -682,7 +764,7 @@ export async function listWorktrees(cwd: string, containment?: VcsContainmentOpt
   }
   if (!res.ok) return [];
   const entries: GitWorktreeInfo[] = [];
-  let current: { path?: string; head?: string; branch?: string } = {};
+  let current: { path?: string; head?: string; branch?: string; locked?: boolean } = {};
   const flush = (): void => {
     if (current.path !== undefined && current.path.length > 0) {
       const isMain = entries.length === 0;
@@ -691,7 +773,11 @@ export async function listWorktrees(cwd: string, containment?: VcsContainmentOpt
         headSha: current.head ?? '',
         branch: current.branch ?? 'detached',
         isMain,
-        markedByProduct: isMain ? false : isMarkedProductWorktree(current.path),
+        markedByProduct:
+          isMain || expectedCommonGitDir === undefined
+            ? false
+            : isMarkedProductWorktree(current.path, expectedCommonGitDir),
+        ...(current.locked ? { locked: true } : {}),
       });
     }
     current = {};
@@ -704,6 +790,7 @@ export async function listWorktrees(cwd: string, containment?: VcsContainmentOpt
     if (record.startsWith('worktree ')) current.path = record.slice('worktree '.length);
     else if (record.startsWith('HEAD ')) current.head = record.slice('HEAD '.length);
     else if (record.startsWith('branch ')) current.branch = record.slice('branch '.length).replace(/^refs\/heads\//, '');
+    else if (record === 'locked' || record.startsWith('locked ')) current.locked = true;
   }
   flush();
   return entries;
@@ -769,7 +856,10 @@ export async function createWorktree(input: {
     }
     throw new Error(`git worktree add failed: ${res.stderr || res.stdout}`);
   }
-  const markedByProduct = markProductWorktree(target);
+  const expectedCommonGitDir = resolveRepoCommonGitDir(safeRepoRoot);
+  const markedByProduct = expectedCommonGitDir !== undefined
+    ? markProductWorktree(target, expectedCommonGitDir)
+    : false;
   const head = await git(target, ['rev-parse', 'HEAD'], c);
   return {
     path: target,
@@ -794,19 +884,24 @@ export async function removeWorktree(
   }
   const parentDir = dirname(target);
   if (isContainmentRequested(c) && !canBindExtraRwDir(parentDir)) {
+    const expectedCommonGitDir = resolveRepoCommonGitDir(safeRepoRoot);
     const worktrees = await listWorktrees(safeRepoRoot, c);
-    const registered = worktrees.some((wt) => {
+    const matched = worktrees.find((wt) => {
       try {
         return !wt.isMain && assertSafeWorkspaceDir(wt.path, 'worktreePath') === target;
       } catch {
         return false;
       }
     });
-    if (!registered) {
+    if (!matched) {
       throw new Error(`git worktree remove failed: '${target}' is not a working tree`);
     }
-    const adminDir = worktreeAdminDir(target);
-    if (adminDir && existsSync(join(adminDir, 'locked'))) {
+    const adminDir = worktreeAdminDir(target, expectedCommonGitDir);
+    if (
+      matched.locked === true
+      || (adminDir !== null && existsSync(join(adminDir, 'locked')))
+      || (adminDir === null && isWorktreeLockedInCommonDir(target, expectedCommonGitDir))
+    ) {
       throw new Error(`git worktree remove failed: '${target}' is locked`);
     }
     if (!force && existsSync(target)) {
@@ -1117,8 +1212,8 @@ export async function mergeWorktreeBranch(
   if (strategy === 'merge') {
     const customMsg = opts?.commitMessage?.trim();
     const mergeArgs = customMsg
-      ? [...branchMergeOptOverride, 'merge', '--no-gpg-sign', '--commit', '--no-squash', '-m', customMsg, safeBranch]
-      : [...branchMergeOptOverride, 'merge', '--no-gpg-sign', '--commit', '--no-squash', '--no-edit', safeBranch];
+      ? [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--commit', '--no-squash', '-m', customMsg, safeBranch]
+      : [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--commit', '--no-squash', '--no-edit', safeBranch];
     const res = await git(safeRepoRoot, mergeArgs, execOpts);
     if (res.ok) {
       const lingeringMergeHead = await git(safeRepoRoot, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c);
@@ -1143,7 +1238,7 @@ export async function mergeWorktreeBranch(
   }
 
   // strategy === 'squash'
-  const squashRes = await git(safeRepoRoot, [...branchMergeOptOverride, 'merge', '--no-gpg-sign', '--squash', safeBranch], execOpts);
+  const squashRes = await git(safeRepoRoot, [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--squash', safeBranch], execOpts);
   if (!squashRes.ok) {
     const conflictFiles = await collectUnmergedConflictFiles(safeRepoRoot, c);
     await cleanupFailedMergeState(safeRepoRoot, headBefore, true, c);
@@ -1190,7 +1285,8 @@ export async function removeManagedWorktree(
   if (safeWorktreePath === safeRepoRoot) {
     throw new Error('Refused to remove main repository root as a worktree');
   }
-  if (!isMarkedProductWorktree(safeWorktreePath)) {
+  const expectedCommonGitDir = resolveRepoCommonGitDir(safeRepoRoot);
+  if (expectedCommonGitDir === undefined || !isMarkedProductWorktree(safeWorktreePath, expectedCommonGitDir)) {
     throw new Error(
       `Refused to remove unmanaged worktree "${safeWorktreePath}": missing ${PRODUCT_WORKTREE_MARKER_FILE} marker`,
     );
@@ -1250,7 +1346,7 @@ const WORKTREE_ACTIVITY_SKIP_DIRS = new Set(['.git', 'node_modules', '.next', 'd
 const WORKTREE_ACTIVITY_MAX_DEPTH = 6;
 const WORKTREE_ACTIVITY_MAX_ENTRIES = 2_000;
 
-function getManagedWorktreeActivityMs(worktreePath: string): number {
+function getManagedWorktreeActivityMs(worktreePath: string, expectedCommonGitDir?: string): number {
   let latestMs = 0;
   const recordMtime = (p: string): void => {
     try {
@@ -1262,7 +1358,7 @@ function getManagedWorktreeActivityMs(worktreePath: string): number {
   };
 
   recordMtime(worktreePath);
-  const adminDir = worktreeAdminDir(worktreePath);
+  const adminDir = worktreeAdminDir(worktreePath, expectedCommonGitDir);
   if (adminDir) {
     recordMtime(adminDir);
     recordMtime(join(adminDir, PRODUCT_WORKTREE_MARKER_FILE));
@@ -1335,6 +1431,7 @@ export async function pruneOrphanManagedWorktrees(
     }
   }
 
+  const expectedCommonGitDir = resolveRepoCommonGitDir(safeRepoRoot);
   const worktrees = await listWorktrees(safeRepoRoot, c);
   const removedWorktreePaths: string[] = [];
   const deletedBranches: string[] = [];
@@ -1348,7 +1445,7 @@ export async function pruneOrphanManagedWorktrees(
     const wtPath = normalizeWorktreePathForComparison(wt.path);
     if (wtPath === safeRepoRoot) continue;
 
-    if (!isMarkedProductWorktree(wtPath)) {
+    if (expectedCommonGitDir === undefined || !isMarkedProductWorktree(wtPath, expectedCommonGitDir)) {
       skippedUnmarkedPaths.push(wtPath);
       continue;
     }
@@ -1359,7 +1456,7 @@ export async function pruneOrphanManagedWorktrees(
     }
 
     if (minAgeMs > 0) {
-      const activityMs = getManagedWorktreeActivityMs(wtPath);
+      const activityMs = getManagedWorktreeActivityMs(wtPath, expectedCommonGitDir);
       if (activityMs > 0 && nowMs - activityMs < minAgeMs) {
         skippedTooNewPaths.push(wtPath);
         continue;
@@ -2105,7 +2202,7 @@ export function createVcsGitModule(options?: {
     manifest: {
       id: 'vcs-git',
       name: 'Git & Worktrees',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'vcs',
       description: 'Git status, unified diffs, per-thread worktrees, and hidden-ref checkpoints',
       capabilities: [

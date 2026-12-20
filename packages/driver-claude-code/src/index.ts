@@ -695,19 +695,23 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       childAbort = new AbortController();
       const childMcpFile = mcpConfigPath;
       const childMcpDir = mcpBindDir;
+      let childMcpScrubbed = false;
+      const scrubChildMcpFile = (): void => {
+        if (childMcpScrubbed || !childMcpFile) return;
+        childMcpScrubbed = true;
+        try { writeFileSync(childMcpFile, '', { encoding: 'utf8', mode: 0o600 }); } catch { /* ignore */ }
+        try { rmSync(childMcpFile, { force: true }); } catch { /* ignore */ }
+        if (mcpConfigFile === childMcpFile) mcpConfigFile = null;
+      };
       const cleanupChildMcp = (): void => {
-        if (childMcpFile) {
-          try { writeFileSync(childMcpFile, '', { encoding: 'utf8', mode: 0o600 }); } catch { /* ignore */ }
-          try { rmSync(childMcpFile, { force: true }); } catch { /* ignore */ }
-          if (mcpConfigFile === childMcpFile) mcpConfigFile = null;
-        }
+        scrubChildMcpFile();
         if (childMcpDir) {
           try { rmSync(childMcpDir, { recursive: true, force: true }); } catch { /* ignore */ }
           if (mcpConfigDir === childMcpDir) mcpConfigDir = null;
         }
       };
       void drainStream(child.stderr, stderrRing, childAbort.signal);
-      void readLoop(child, childAbort, cleanupChildMcp);
+      void readLoop(child, childAbort, scrubChildMcpFile, cleanupChildMcp);
       return child;
     };
 
@@ -738,7 +742,19 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       }
     };
 
-    const handleLine = async (child: ClaudeSubprocessLike, raw: string): Promise<void> => {
+    const safeInvokeCallback = (fn: () => void): void => {
+      try {
+        fn();
+      } catch {
+        /* isolate observer callback errors from driver transport loop */
+      }
+    };
+
+    const handleLine = async (
+      child: ClaudeSubprocessLike,
+      raw: string,
+      scrubChildMcpFile: () => void,
+    ): Promise<void> => {
       let parsed: unknown;
       try {
         parsed = JSON.parse(raw);
@@ -748,11 +764,10 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       const msg = asRecord(parsed);
       if (!msg) return;
       // Claude Code reads --mcp-config synchronously at startup before emitting any NDJSON frame;
-      // scrub and unlink mcp.json immediately so tools executed by Claude can never read MCP secrets.
-      if (mcpConfigFile) {
-        scrubMcpConfigFile();
-      }
-      if (typeof msg['session_id'] === 'string') {
+      // scrub and unlink THIS child's mcp.json immediately so tools executed by Claude can never
+      // read MCP secrets (and a stale child can never scrub a newly-spawned child's mcp.json).
+      scrubChildMcpFile();
+      if (proc === child && typeof msg['session_id'] === 'string') {
         const trimmedSid = msg['session_id'].trim();
         if (trimmedSid && !trimmedSid.startsWith('-')) {
           claudeSessionId = trimmedSid;
@@ -763,6 +778,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       const type = String(msg['type'] ?? '');
 
       if (type === 'rate_limit_event') {
+        if (proc !== child) return;
         const info = asRecord(msg['rate_limit_info']);
         if (info) {
           const pct = toClaudeFractionPct(info['utilization_precise'] ?? info['utilization']);
@@ -775,9 +791,10 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           if (idx >= 0) windows[idx] = entry;
           else windows.push(entry);
           this.lastRateLimitWindowsByProfile.set(profileKey, windows);
-          activeTurn?.callbacks.onUsageLimitsUpdate?.(
-            normalizeClaudeUsageLimits({ windows }, { partial: true }),
-          );
+          const limits = normalizeClaudeUsageLimits({ windows }, { partial: true });
+          safeInvokeCallback(() => {
+            activeTurn?.callbacks.onUsageLimitsUpdate?.(limits);
+          });
         }
         return;
       }
@@ -851,10 +868,8 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             let denyReason: string | undefined;
             let denyAdditionalContext: string | undefined;
             let effectiveToolInput: Record<string, unknown> = toolInput;
-            // Belt-and-suspenders: guarantee MCP config is scrubbed before any tool is ever allowed
-            if (mcpConfigFile) {
-              scrubMcpConfigFile();
-            }
+            // Belt-and-suspenders: guarantee THIS child's MCP config is scrubbed before any tool is ever allowed
+            scrubChildMcpFile();
             const driverHardDeny =
               (isNonOwnerSession && (riskClass !== 'read' || Boolean(unverifiableReason)))
               || (isPlanMode && ((riskClass !== 'read' && riskClass !== 'exec') || Boolean(unverifiableReason)));
@@ -960,12 +975,15 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             if (!activeTurn.seenToolCallIds.has(callId)) {
               activeTurn.seenToolCallIds.add(callId);
               const name = String(block['name'] ?? 'tool');
-              activeTurn.callbacks.onToolCall({
-                callId,
-                toolName: name,
-                label: `Claude running ${name}`,
-                status: 'running',
-                startedAt: Date.now(),
+              const turnRef = activeTurn;
+              safeInvokeCallback(() => {
+                turnRef.callbacks.onToolCall({
+                  callId,
+                  toolName: name,
+                  label: `Claude running ${name}`,
+                  status: 'running',
+                  startedAt: Date.now(),
+                });
               });
             }
           }
@@ -973,11 +991,19 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         }
         const delta = asRecord(ev?.['delta']);
         if (delta?.['type'] === 'text_delta' && typeof delta['text'] === 'string') {
-          activeTurn.sawStreamDelta = true;
-          appendOutput(activeTurn, delta['text']);
-          activeTurn.callbacks.onDelta(delta['text']);
+          const textDelta = delta['text'];
+          const turnRef = activeTurn;
+          turnRef.sawStreamDelta = true;
+          appendOutput(turnRef, textDelta);
+          safeInvokeCallback(() => {
+            turnRef.callbacks.onDelta(textDelta);
+          });
         } else if (delta?.['type'] === 'thinking_delta' && typeof delta['thinking'] === 'string') {
-          activeTurn.callbacks.onThinkingDelta?.(delta['thinking']);
+          const thinkingDelta = delta['thinking'];
+          const turnRef = activeTurn;
+          safeInvokeCallback(() => {
+            turnRef.callbacks.onThinkingDelta?.(thinkingDelta);
+          });
         }
       } else if (type === 'user') {
         activeTurn.sawStreamDelta = false;
@@ -1001,12 +1027,16 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
               if (joined) rawText = joined;
             }
             const rawDetail = rawText !== undefined ? redactLocalText(rawText).slice(0, 200) : undefined;
-            activeTurn.callbacks.onToolResult(
-              b['tool_use_id'],
-              isErr ? 'error' : 'done',
-              rawDetail,
-              isErr ? rawDetail ?? 'Tool error' : undefined,
-            );
+            const toolUseId = b['tool_use_id'];
+            const turnRef = activeTurn;
+            safeInvokeCallback(() => {
+              turnRef.callbacks.onToolResult(
+                toolUseId,
+                isErr ? 'error' : 'done',
+                rawDetail,
+                isErr ? rawDetail ?? 'Tool error' : undefined,
+              );
+            });
           }
         }
       } else if (type === 'assistant') {
@@ -1025,12 +1055,15 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             if (!activeTurn.seenToolCallIds.has(callId)) {
               activeTurn.seenToolCallIds.add(callId);
               const name = String(b['name'] ?? 'tool');
-              activeTurn.callbacks.onToolCall({
-                callId,
-                toolName: name,
-                label: `Claude running ${name}`,
-                status: 'running',
-                startedAt: Date.now(),
+              const turnRef = activeTurn;
+              safeInvokeCallback(() => {
+                turnRef.callbacks.onToolCall({
+                  callId,
+                  toolName: name,
+                  label: `Claude running ${name}`,
+                  status: 'running',
+                  startedAt: Date.now(),
+                });
               });
             }
           } else if (b?.['type'] === 'text' && typeof b['text'] === 'string') {
@@ -1039,8 +1072,11 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         }
         if (collectedText.length > 0) {
           if (!activeTurn.sawStreamDelta) {
-            appendOutput(activeTurn, collectedText);
-            activeTurn.callbacks.onDelta(collectedText);
+            const turnRef = activeTurn;
+            appendOutput(turnRef, collectedText);
+            safeInvokeCallback(() => {
+              turnRef.callbacks.onDelta(collectedText);
+            });
           }
           activeTurn.sawStreamDelta = false;
         }
@@ -1076,8 +1112,11 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           turn.reject(new Error(`${prefix}${errors}`));
         } else {
           if (typeof msg['result'] === 'string' && turn.output.length === 0) {
-            appendOutput(turn, msg['result']);
-            turn.callbacks.onDelta(msg['result']);
+            const resultText = msg['result'];
+            appendOutput(turn, resultText);
+            safeInvokeCallback(() => {
+              turn.callbacks.onDelta(resultText);
+            });
           }
           const turnUsage: DriverTurnUsage = {
             inputTokens: turn.inputTokens,
@@ -1085,7 +1124,9 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             ...(turn.cacheReadTokens !== undefined ? { cacheReadTokens: turn.cacheReadTokens } : {}),
             ...(turn.costUsd !== undefined ? { costUsd: turn.costUsd } : {}),
           };
-          turn.callbacks.onUsage?.(turnUsage);
+          safeInvokeCallback(() => {
+            turn.callbacks.onUsage?.(turnUsage);
+          });
           turn.resolve({
             content: turn.output,
             cancelled: false,
@@ -1098,6 +1139,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     const readLoop = async (
       child: ClaudeSubprocessLike,
       currentChildAbort: AbortController,
+      scrubChildMcpFile: () => void,
       cleanupChildMcp: () => void,
     ): Promise<void> => {
       const reader = child.stdout.getReader();
@@ -1124,17 +1166,20 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             const tail = decoder.decode();
             if (tail) {
               for (const line of lineBuf.push(tail)) {
-                await handleLine(child, line);
+                if (closed || currentChildAbort.signal.aborted) break;
+                await handleLine(child, line, scrubChildMcpFile);
               }
             }
             for (const line of lineBuf.flush()) {
-              await handleLine(child, line);
+              if (closed || currentChildAbort.signal.aborted) break;
+              await handleLine(child, line, scrubChildMcpFile);
             }
             break;
           }
           if (!value) continue;
           for (const line of lineBuf.push(decoder.decode(value, { stream: true }))) {
-            await handleLine(child, line);
+            if (closed || currentChildAbort.signal.aborted) break;
+            await handleLine(child, line, scrubChildMcpFile);
           }
         }
       } catch (err) {

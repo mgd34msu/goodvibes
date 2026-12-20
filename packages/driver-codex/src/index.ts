@@ -13,6 +13,7 @@ import {
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
   hasHarnessWritePayload,
+  inferProviderFamily,
   isNonOwnerTurn,
   isRateLimitOrQuotaError,
   NdjsonLineBuffer,
@@ -296,7 +297,7 @@ export class CodexAgentDriver implements AgentDriver {
       void drainStream(proc.stderr, undefined, probeAbort.signal);
       readOutPromise = readOut();
       await req('initialize', {
-        clientInfo: { name: 'GoodVibes', version: '4.0.0-alpha.1' },
+        clientInfo: { name: 'GoodVibes', version: '4.0.0' },
         capabilities: { experimentalApi: true },
       });
       writeMsg({ jsonrpc: '2.0', method: 'initialized', params: {} });
@@ -341,6 +342,7 @@ export class CodexAgentDriver implements AgentDriver {
       const rawId = typeof r?.['id'] === 'string' ? r['id'].trim() : typeof r?.['model'] === 'string' ? r['model'].trim() : '';
       if (!rawId) continue;
       const id = rawId.includes('/') ? rawId : `openai/${rawId}`;
+      if (inferProviderFamily(id) !== 'openai') continue;
       const displayName = typeof r?.['displayName'] === 'string' ? r['displayName'] : id;
       out.push({ id, displayName, providerId: 'openai' });
     }
@@ -604,7 +606,14 @@ export class CodexAgentDriver implements AgentDriver {
       readonly unverifiableReason?: string | undefined;
     }): Promise<{ readonly approved: boolean; readonly scope: 'once' | 'session' | 'workspace' | 'always' }> => {
       const turnRef = activeTurn;
-      if (!turnRef || turnRef.signal.aborted || sessionAbort.signal.aborted || closed || stopping) {
+      if (
+        !turnRef
+        || turnRef.signal.aborted
+        || turnRef.turnAbort.signal.aborted
+        || sessionAbort.signal.aborted
+        || closed
+        || stopping
+      ) {
         return { approved: false, scope: 'once' };
       }
       const approvalSignal = AbortSignal.any([turnRef.signal, turnRef.turnAbort.signal, sessionAbort.signal]);
@@ -766,6 +775,14 @@ export class CodexAgentDriver implements AgentDriver {
       writeMsg({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unsupported method: ${method}` } });
     };
 
+    const safeInvokeCallback = (fn: () => void): void => {
+      try {
+        fn();
+      } catch {
+        /* isolate observer callback errors from Codex transport loop */
+      }
+    };
+
     const handleNotification = (method: string, params: Record<string, unknown>): void => {
       const notifThreadId = extractParamThreadId(params);
       if (notifThreadId && threadId && notifThreadId !== threadId) {
@@ -804,26 +821,32 @@ export class CodexAgentDriver implements AgentDriver {
       if (method === 'item/agentMessage/delta') {
         const delta = typeof params['delta'] === 'string' ? params['delta'] : '';
         if (delta) {
-          if (activeTurn.output.length + delta.length <= MAX_CODEX_OUTPUT_BYTES) {
-            activeTurn.output += delta;
-          } else if (!activeTurn.outputTruncated) {
-            const rem = Math.max(0, MAX_CODEX_OUTPUT_BYTES - activeTurn.output.length);
-            if (rem > 0) activeTurn.output += delta.slice(0, rem);
-            activeTurn.outputTruncated = true;
+          const turnRef = activeTurn;
+          if (turnRef.output.length + delta.length <= MAX_CODEX_OUTPUT_BYTES) {
+            turnRef.output += delta;
+          } else if (!turnRef.outputTruncated) {
+            const rem = Math.max(0, MAX_CODEX_OUTPUT_BYTES - turnRef.output.length);
+            if (rem > 0) turnRef.output += delta.slice(0, rem);
+            turnRef.outputTruncated = true;
           }
-          activeTurn.callbacks.onDelta(delta);
+          safeInvokeCallback(() => {
+            turnRef.callbacks.onDelta(delta);
+          });
         }
       } else if (method === 'item/started') {
         const item = asRecord(params['item']) ?? params;
         const callId = String(item['id'] ?? randomUUID());
         const type = String(item['type'] ?? 'tool');
         if (type !== 'agentMessage') {
-          activeTurn.callbacks.onToolCall({
-            callId,
-            toolName: type,
-            label: redactLocalText(String(item['command'] ?? item['title'] ?? `Codex ${type}`)),
-            status: 'running',
-            startedAt: Date.now(),
+          const turnRef = activeTurn;
+          safeInvokeCallback(() => {
+            turnRef.callbacks.onToolCall({
+              callId,
+              toolName: type,
+              label: redactLocalText(String(item['command'] ?? item['title'] ?? `Codex ${type}`)),
+              status: 'running',
+              startedAt: Date.now(),
+            });
           });
         }
       } else if (method === 'item/completed') {
@@ -831,10 +854,11 @@ export class CodexAgentDriver implements AgentDriver {
         const callId = String(item['id'] ?? '');
         const type = String(item['type'] ?? 'tool');
         if (callId && type !== 'agentMessage') {
-          activeTurn.callbacks.onToolResult(
-            callId,
-            item['status'] === 'failed' || item['status'] === 'declined' ? 'error' : 'done',
-          );
+          const turnRef = activeTurn;
+          const status = item['status'] === 'failed' || item['status'] === 'declined' ? 'error' : 'done';
+          safeInvokeCallback(() => {
+            turnRef.callbacks.onToolResult(callId, status);
+          });
         }
       } else if (method === 'thread/tokenUsage/updated') {
         const tokenUsage = asRecord(params['tokenUsage']);
@@ -851,8 +875,11 @@ export class CodexAgentDriver implements AgentDriver {
           outputTokens,
           ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
         };
-        activeTurn.usage = turnUsage;
-        activeTurn.callbacks.onUsage?.(turnUsage);
+        const turnRef = activeTurn;
+        turnRef.usage = turnUsage;
+        safeInvokeCallback(() => {
+          turnRef.callbacks.onUsage?.(turnUsage);
+        });
       } else if (method === 'turn/completed') {
         const turnObj = asRecord(params['turn']) ?? params;
         const completedTurnId = typeof turnObj['id'] === 'string'
@@ -987,7 +1014,7 @@ export class CodexAgentDriver implements AgentDriver {
 
     try {
       await request('initialize', {
-        clientInfo: { name: 'GoodVibes', version: '4.0.0-alpha.1' },
+        clientInfo: { name: 'GoodVibes', version: '4.0.0' },
         capabilities: { experimentalApi: true },
       }, handshakeTimeoutMs);
       writeMsg({ jsonrpc: '2.0', method: 'initialized', params: {} });
@@ -1119,6 +1146,7 @@ export class CodexAgentDriver implements AgentDriver {
           };
           const triggerInterrupt = async (): Promise<void> => {
             abortRequested = true;
+            turnAbort.abort();
             if (activeTurn === myTurn && activeTurnId) {
               armCancelFallback();
               await request('turn/interrupt', { threadId, turnId: activeTurnId }, 2_000).catch(() => {});

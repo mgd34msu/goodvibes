@@ -858,10 +858,12 @@ export class ElectionNode {
       !tracker.hasObservedRemoteToken &&
       tracker.state !== 'holding' &&
       !tracker.starting;
-    const tokenWithinCeiling = peerToken <= MAX_CATCHUP_FENCING_TOKEN;
-    const tokenWithinJump =
-      peerToken <= tracker.highestSeenFencingToken + MAX_FENCING_TOKEN_JUMP || catchUpEligible;
-    const tokenAccepted = tokenAuthoritative && tokenWithinCeiling && tokenWithinJump;
+    const tokenWithinNormalJump =
+      peerToken <= MAX_FENCING_TOKEN &&
+      peerToken <= tracker.highestSeenFencingToken + MAX_FENCING_TOKEN_JUMP;
+    const tokenWithinCatchUp =
+      catchUpEligible && peerToken <= MAX_CATCHUP_FENCING_TOKEN;
+    const tokenAccepted = tokenAuthoritative && (tokenWithinNormalJump || tokenWithinCatchUp);
     if (tokenAccepted) {
       if (
         msg.type === 'announce' &&

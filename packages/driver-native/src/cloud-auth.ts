@@ -433,7 +433,10 @@ export async function listBedrockModels(options: {
     } else {
       await ipRes.body?.cancel().catch(() => {});
     }
-  } catch {
+  } catch (err) {
+    if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      throw err;
+    }
     // Inference profile listing is best-effort; foundation IDs remain valid
   }
 
@@ -1221,6 +1224,9 @@ export class OpenAiCodexAuthManager {
     if (res.status === 400 || res.status === 401 || res.status === 403) {
       const rawBody = await readBoundedTextStrict(res, 64 * 1024, 'OpenAI OAuth error').catch(() => '');
       const safeBody = redactLocalText(rawBody, [bundle.accessToken, ...(bundle.refreshToken ? [bundle.refreshToken] : [])]);
+      if (this.generation === startGen && this.current?.bundle === bundle) {
+        this.current = null;
+      }
       return { status: 'session-dead', reason: `OpenAI subscription sign-in has ended (${res.status}): ${safeBody.slice(0, 200)}` };
     }
     if (!res.ok) {
@@ -1633,8 +1639,8 @@ export async function startCopilotDeviceAuth(options?: {
     deviceCode,
     userCode,
     verificationUri: verifyUrl.toString(),
-    intervalSec: typeof rawInterval === 'number' && Number.isFinite(rawInterval) ? rawInterval : 5,
-    expiresInSec: typeof rawExpiresIn === 'number' && Number.isFinite(rawExpiresIn) ? rawExpiresIn : 900,
+    intervalSec: typeof rawInterval === 'number' && Number.isFinite(rawInterval) && rawInterval > 0 ? rawInterval : 5,
+    expiresInSec: typeof rawExpiresIn === 'number' && Number.isFinite(rawExpiresIn) && rawExpiresIn > 0 ? rawExpiresIn : 900,
   };
 }
 

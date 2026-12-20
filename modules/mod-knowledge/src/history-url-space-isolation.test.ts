@@ -502,4 +502,53 @@ describe('mod-knowledge URL/title history scrubbing and untrusted bare-space iso
       expect(clean!.url).toContain('REDACTED_NESTED_URL');
     }
   });
+
+  test('strips password-only Basic Auth (:password@host) and WHATWG single-slash / mixed-slash special-scheme credentials in URLs and titles with full sanitizer parity', () => {
+    const pw = 'SuperSecretPat99';
+    const userPass = ['alice', ':', pw, '@'].join('');
+    const passOnly = [':', pw, '@'].join('');
+
+    const vectors: ReadonlyArray<string> = [
+      `${passOnly}dev.azure.com/org/proj`,
+      `${passOnly}redis.internal:6379`,
+      `http:/${userPass}example.test/p?token=tok_secret`,
+      `https:/${userPass}example.test/p?token=tok_secret`,
+      `https:\\/${userPass}example.test/p`,
+      `https:/\\${userPass}example.test/p`,
+      `https:\\${userPass}example.test/p`,
+      `https:\\\\${passOnly}example.test/p`,
+      `https:${userPass}example.test/p`,
+      `http:${passOnly}example.test/p`,
+      `ftp:/${userPass}ftp.example.test/file`,
+      `ftp:\\/${passOnly}ftp.example.test/file`,
+      `ws:/${userPass}ws.example.test/sock`,
+      `wss:/\\${passOnly}ws.example.test/sock`,
+    ];
+
+    for (const vec of vectors) {
+      const viaQuery = sanitizeHistoryUrl(`https://outer.example.test/go?next=${encodeURIComponent(vec)}`);
+      expect(viaQuery).not.toBeNull();
+      expect(viaQuery!.url).not.toContain(pw);
+      expect(viaQuery!.url).not.toContain('tok_secret');
+
+      const viaPath = sanitizeHistoryUrl(`https://outer.example.test/go/${encodeURIComponent(vec)}/done`);
+      expect(viaPath).not.toBeNull();
+      expect(viaPath!.url).not.toContain(pw);
+      expect(viaPath!.url).not.toContain('tok_secret');
+
+      const titleSingle = sanitizeHistoryTitle(vec, 'outer.example.test');
+      expect(titleSingle).not.toContain(pw);
+      expect(titleSingle).not.toContain('tok_secret');
+
+      const titleInline = sanitizeHistoryTitle(`Opened (${vec}) now`, 'outer.example.test');
+      expect(titleInline).not.toContain(pw);
+      expect(titleInline).not.toContain('tok_secret');
+    }
+
+    expect(sanitizeHistoryUrl(`https://outer.example.test/go/https:/${userPass}evil.test/p`)!.url).not.toContain(pw);
+    expect(sanitizeHistoryUrl(`https://outer.example.test/go/${passOnly}dev.azure.com/org`)!.url).not.toContain(pw);
+    expect(sanitizeHistoryTitle('Contact alice@example.com — https: enabled', 'example.com')).toBe(
+      'Contact alice@example.com — https: enabled',
+    );
+  });
 });

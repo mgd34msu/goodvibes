@@ -1,12 +1,13 @@
 import { Database } from 'bun:sqlite';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { UntrustedContentLedger } from '@goodvibes/policy';
+import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import {
   BrowserController,
+  createBrowserModule,
   DefaultCardFieldGuard,
   ManagedChromiumManager,
   placesOrder,
@@ -16,6 +17,7 @@ import {
 } from './index.ts';
 import {
   buildControlSnapshot,
+  COLLECT_CONTROLS_CDP_SCRIPT,
   isCardFieldControl,
   isSensitiveControl,
   keyCanSubmit,
@@ -1281,6 +1283,533 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
         { domain: 'example.com', limit: 5, includeBookmarks: false },
       );
       expect(sItems.map((i) => i.url)).toEqual(['https://example.com/safari-hit']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('browser.launch refuses caller-supplied executablePath, verifyBinary enforces Chromium banner and isNeverRun, and profilesRoot/profileDir/DevToolsActivePort reject symlinks', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-browser-launch-sec-'));
+    try {
+      // 1. Non-Chromium binary MUST be refused by verifyBinary
+      const nonChromeBin = join(dir, 'fake-shell.sh');
+      writeFileSync(nonChromeBin, '#!/bin/sh\necho "GNU bash 5.2.0"\nexit 0\n', 'utf8');
+      chmodSync(nonChromeBin, 0o755);
+
+      const goodChromeBin = join(dir, 'good-chromium.sh');
+      writeFileSync(goodChromeBin, '#!/bin/sh\necho "Chromium 135.0.0.0"\nexit 0\n', 'utf8');
+      chmodSync(goodChromeBin, 0o755);
+
+      const mgr = new ManagedChromiumManager({
+        profilesRoot: join(dir, 'profiles'),
+        isNeverRun: (cmd) => cmd.includes('blocked-chromium'),
+      });
+      const nonChromeRes = await mgr.verifyBinary(nonChromeBin);
+      expect(nonChromeRes.ok).toBe(false);
+      expect(nonChromeRes.error).toMatch(/banner/i);
+
+      const goodChromeRes = await mgr.verifyBinary(goodChromeBin);
+      expect(goodChromeRes.ok).toBe(true);
+
+      // 2. isNeverRun blocks binary BEFORE execution
+      const blockedBin = join(dir, 'blocked-chromium.sh');
+      const markerFile = join(dir, 'never-run-executed.txt');
+      writeFileSync(blockedBin, `#!/bin/sh\necho ran > ${JSON.stringify(markerFile)}\necho "Chromium 135.0.0.0"\nexit 0\n`, 'utf8');
+      chmodSync(blockedBin, 0o755);
+      const blockedRes = await mgr.verifyBinary(blockedBin);
+      expect(blockedRes.ok).toBe(false);
+      expect(blockedRes.error).toMatch(/neverRun/i);
+      await expect(mgr.launch({ executablePath: blockedBin })).rejects.toThrow(/neverRun/i);
+
+      // 3. browser.launch RPC rejects caller-supplied executablePath
+      const ctrl = new BrowserController(new ExposureTracker(), fetch, {
+        chromiumManager: new ManagedChromiumManager({ profilesRoot: join(dir, 'rpc-profiles') }),
+      });
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createBrowserModule(ctrl);
+      await mod.setup({
+        registerRpc: (spec) => {
+          rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
+        },
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      });
+      await expect(
+        rpcs.get('browser.launch')!({ executablePath: nonChromeBin, profileName: 'default' }),
+      ).rejects.toThrow();
+      await mod.dispose?.();
+
+      // 4. Symlinked profilesRoot, profileDir, and DevToolsActivePort are refused fail-closed
+      const outsideDir = join(dir, 'outside');
+      mkdirSync(outsideDir, { recursive: true });
+      const symRoot = join(dir, 'sym-profiles-root');
+      symlinkSync(outsideDir, symRoot);
+      const symRootMgr = new ManagedChromiumManager({ profilesRoot: symRoot });
+      await expect(symRootMgr.launch({ executablePath: goodChromeBin })).rejects.toThrow(/symlink/i);
+
+      const realRoot = join(dir, 'real-profiles');
+      mkdirSync(realRoot, { recursive: true });
+      symlinkSync(outsideDir, join(realRoot, 'escaped'));
+      const symProfileMgr = new ManagedChromiumManager({ profilesRoot: realRoot });
+      await expect(symProfileMgr.launch({ executablePath: goodChromeBin, profileName: 'escaped' })).rejects.toThrow(/symlink/i);
+
+      const normalProfile = join(realRoot, 'validprof');
+      mkdirSync(normalProfile, { recursive: true });
+      const secretTarget = join(dir, 'secret.txt');
+      writeFileSync(secretTarget, '9222\n/devtools/browser/fake\n', 'utf8');
+      symlinkSync(secretTarget, join(normalProfile, 'DevToolsActivePort'));
+      await expect(symProfileMgr.launch({ executablePath: goodChromeBin, profileName: 'validprof' })).rejects.toThrow(/DevToolsActivePort.*symlink/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('OOPIF iframe target attachment survives Page.setDownloadBehavior rejection without terminating the cross-origin iframe', async () => {
+    let iframeTerminated = false;
+    let iframeResumed = false;
+    let iframeFetchEnabled = false;
+    let iframeDownloadCalls = 0;
+    let resolveOopifDone!: () => void;
+    const oopifDone = new Promise<void>((resolve) => { resolveOopifDone = resolve; });
+
+    const cdpServer = Bun.serve<{ id: string }>({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req, server): Response | undefined {
+        const url = new URL(req.url);
+        if (url.pathname === '/json/version') {
+          return Response.json({
+            Browser: 'Chromium/135.0',
+            webSocketDebuggerUrl: `ws://127.0.0.1:${server.port}/devtools/browser/oopif-test`,
+          });
+        }
+        if (url.pathname === '/devtools/browser/oopif-test') {
+          server.upgrade(req, { data: { id: 'oopif-test' } });
+          return undefined;
+        }
+        return new Response('not found', { status: 404 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as {
+            id: number;
+            method: string;
+            params?: Record<string, unknown>;
+            sessionId?: string;
+          };
+          if (msg.method === 'Target.getTargets') {
+            ws.send(JSON.stringify({ id: msg.id, result: { targetInfos: [] } }));
+            return;
+          }
+          if (msg.method === 'Target.createTarget') {
+            ws.send(JSON.stringify({ id: msg.id, result: { targetId: 'page-primary' } }));
+            return;
+          }
+          if (msg.method === 'Target.attachToTarget') {
+            ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'sess-primary' } }));
+            return;
+          }
+          if (msg.method === 'Target.closeTarget') {
+            if (msg.params?.['targetId'] === 'oopif-stripe') {
+              iframeTerminated = true;
+              resolveOopifDone();
+            }
+            ws.send(JSON.stringify({ id: msg.id, result: { success: true } }));
+            return;
+          }
+          if (msg.sessionId === 'sess-oopif') {
+            if (msg.method === 'Browser.setDownloadBehavior' || msg.method === 'Page.setDownloadBehavior') {
+              iframeDownloadCalls += 1;
+              ws.send(JSON.stringify({ id: msg.id, error: { code: -32000, message: 'Not allowed' } }));
+              return;
+            }
+            if (msg.method === 'Fetch.enable') {
+              iframeFetchEnabled = true;
+            }
+            if (msg.method === 'Runtime.runIfWaitingForDebugger') {
+              iframeResumed = true;
+              resolveOopifDone();
+            }
+            ws.send(JSON.stringify({ id: msg.id, result: { result: { value: true } } }));
+            return;
+          }
+          if (msg.method === 'Page.navigate') {
+            ws.send(JSON.stringify({ id: msg.id, result: { frameId: 'page-primary' } }));
+            // Emit OOPIF cross-origin payment iframe attachment
+            ws.send(JSON.stringify({
+              method: 'Target.attachedToTarget',
+              params: {
+                sessionId: 'sess-oopif',
+                targetInfo: {
+                  targetId: 'oopif-stripe',
+                  type: 'iframe',
+                  url: 'https://js.stripe.com/v3/elements-inner-card.html',
+                  parentFrameId: 'page-primary',
+                },
+                waitingForDebugger: true,
+              },
+            }));
+            ws.send(JSON.stringify({
+              method: 'Page.frameNavigated',
+              sessionId: 'sess-primary',
+              params: { frame: { id: 'page-primary', url: 'https://shop.example.test/checkout' } },
+            }));
+            ws.send(JSON.stringify({
+              method: 'Page.loadEventFired',
+              sessionId: 'sess-primary',
+              params: {},
+            }));
+            return;
+          }
+          if (msg.method === 'Page.getFrameTree') {
+            ws.send(JSON.stringify({
+              id: msg.id,
+              result: { frameTree: { frame: { id: 'page-primary', url: 'https://shop.example.test/checkout' }, childFrames: [] } },
+            }));
+            return;
+          }
+          if (msg.method === 'Page.createIsolatedWorld') {
+            ws.send(JSON.stringify({ id: msg.id, result: { executionContextId: 7 } }));
+            return;
+          }
+          if (msg.method === 'Runtime.evaluate') {
+            const expr = String(msg.params?.['expression'] ?? '');
+            const value = expr.includes('JSON.stringify')
+              ? JSON.stringify({ href: 'https://shop.example.test/checkout', title: 'Checkout', text: 'Pay now' })
+              : 'https://shop.example.test/checkout';
+            ws.send(JSON.stringify({ id: msg.id, result: { result: { value } } }));
+            return;
+          }
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        },
+      },
+    });
+
+    const ctrl = new BrowserController(new ExposureTracker(), fetch, {
+      cdpBaseUrl: `http://127.0.0.1:${cdpServer.port}`,
+      dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
+    try {
+      const page = await ctrl.open('https://shop.example.test/checkout', 'sess-oopif-owner');
+      expect(page.backend).toBe('cdp');
+      await oopifDone;
+      expect(iframeDownloadCalls).toBe(0);
+      expect(iframeFetchEnabled).toBe(true);
+      expect(iframeResumed).toBe(true);
+      expect(iframeTerminated).toBe(false);
+    } finally {
+      await ctrl.clear();
+      cdpServer.stop(true);
+    }
+  });
+
+  test('createBrowserModule enforces isKnownSession, resolveCallerSessionId, and post-dispose guards across RPCs and tools', async () => {
+    const exposure = new ExposureTracker();
+    const ctrl = new BrowserController(
+      exposure,
+      async () => new Response('<html><title>Docs</title><body>Hello</body></html>'),
+      { dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }] },
+    );
+    const knownSessions = new Set(['sess-owner-1']);
+    let callerSession: string | undefined;
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    const tools = new Map<string, (input: unknown, ctx?: { readonly sessionId?: string }) => Promise<{ output: string; isError?: boolean }>>();
+    const mod = createBrowserModule(ctrl, {
+      isKnownSession: (sid) => knownSessions.has(sid),
+      resolveCallerSessionId: () => callerSession,
+      isNonOwnerSession: (sid) => sid === 'sess-peer-1',
+    });
+    await mod.setup({
+      registerRpc: (spec) => {
+        rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
+      },
+      registerTool: (spec) => {
+        tools.set(spec.name, (input, ctx) =>
+          spec.execute(spec.inputSchema.parse(input), {
+            cwd: process.cwd(),
+            workspaceRoot: process.cwd(),
+            sessionId: ctx?.sessionId ?? '',
+          }),
+        );
+      },
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+    });
+
+    // 1. Unknown/phantom sessionId MUST be refused on RPC and tool without opening a tab or polluting ExposureTracker
+    await expect(
+      rpcs.get('browser.open')!({ url: 'https://example.com', sessionId: 'sess-phantom' }),
+    ).rejects.toThrow(/unknown or closed sessionId/i);
+    const phantomToolRes = await tools.get('browser_open')!({ url: 'https://example.com' }, { sessionId: 'sess-phantom' });
+    expect(phantomToolRes.isError).toBe(true);
+    expect(phantomToolRes.output).toMatch(/unknown or closed sessionId/i);
+    expect(ctrl.list()).toHaveLength(0);
+    expect(exposure.hasAnyExposed()).toBe(false);
+
+    // 2. Caller session mismatch is refused; omitted sessionId falls back to resolveCallerSessionId
+    callerSession = 'sess-peer-1';
+    const nonOwnerViaCaller = await tools.get('browser_open')!({ url: 'https://example.com' }, {});
+    expect(nonOwnerViaCaller.isError).toBe(true);
+    expect(nonOwnerViaCaller.output).toMatch(/non-owner/i);
+
+    callerSession = 'sess-owner-1';
+    await expect(
+      rpcs.get('browser.open')!({ url: 'https://example.com', sessionId: 'sess-other' }),
+    ).rejects.toThrow(/does not match caller session/i);
+    const mismatchTool = await tools.get('browser_open')!({ url: 'https://example.com' }, { sessionId: 'sess-other' });
+    expect(mismatchTool.isError).toBe(true);
+    expect(mismatchTool.output).toMatch(/does not match caller session/i);
+
+    // Known owner session succeeds cleanly
+    const okPage = (await rpcs.get('browser.open')!({ url: 'https://example.com' })) as { pageId: string; sessionId?: string };
+    expect(okPage.sessionId).toBe('sess-owner-1');
+    expect(exposure.isExposed('sess-owner-1')).toBe(true);
+
+    // 3. After dispose(), ALL RPCs and tools refuse without spawning or mutating state
+    await mod.dispose?.();
+    await expect(rpcs.get('browser.status')!(undefined)).rejects.toThrow(/disposed/i);
+    await expect(rpcs.get('browser.open')!({ url: 'https://example.com' })).rejects.toThrow(/disposed/i);
+    await expect(rpcs.get('browser.launch')!(undefined)).rejects.toThrow(/disposed/i);
+    const postDisposeTool = await tools.get('browser_open')!({ url: 'https://example.com' }, { sessionId: 'sess-owner-1' });
+    expect(postDisposeTool.isError).toBe(true);
+    expect(postDisposeTool.output).toMatch(/disposed/i);
+  });
+
+  test('stale ManagedChromiumManager launch generation failing debugPort pre-check does not clobber active status, DefaultCardFieldGuard scopes CVV by pageId, deep SPA selectors ascend past 8 levels, and readLocalBrowserHistory applies sinceMs consistently to Chromium/Safari bookmarks', async () => {
+    // 1. DefaultCardFieldGuard scopes 3-4 digit CVV redaction to the armed pageId when sessionId is undefined
+    const guard = new DefaultCardFieldGuard();
+    const pan = ['4111', '1111', '1111', '9999'].join('');
+    guard.arm('sess-checkout', 'page-checkout', [pan, '742']);
+    expect(guard.containsLiveMaterial('Order 742 shipped', undefined, 'page-other')).toBe(false);
+    expect(guard.redact('Order 742 shipped', undefined, 'page-other')).toBe('Order 742 shipped');
+    expect(guard.redact('Code 742', undefined, 'page-checkout')).toBe('Code [REDACTED_CVV]');
+    expect(guard.redact(`Pan ${pan}`, undefined, 'page-other')).not.toContain(pan);
+
+    // 2. Stale launch generation failing debugPort pre-check must NOT overwrite active statusState
+    const dir = mkdtempSync(join(tmpdir(), 'gv-stale-gen-'));
+    try {
+      const goodBin = join(dir, 'good-chrome.sh');
+      writeFileSync(goodBin, '#!/bin/sh\necho "Chromium 135.0.0.0"\nexit 0\n', 'utf8');
+      chmodSync(goodBin, 0o755);
+
+      let releaseProbe!: () => void;
+      const probeStarted = new Promise<void>((resolveStarted) => {
+        const probeGate = new Promise<void>((resolveGate) => {
+          releaseProbe = resolveGate;
+        });
+        void probeGate;
+        resolveStarted();
+      });
+      await probeStarted;
+
+      let gateResolve!: () => void;
+      const gate = new Promise<void>((r) => { gateResolve = r; });
+      const occupiedSrv = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('ok') });
+      const freePortSrv = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('ok') });
+      const freePort = freePortSrv.port!;
+      freePortSrv.stop(true);
+      try {
+        const mgr = new ManagedChromiumManager({
+          profilesRoot: join(dir, 'profiles'),
+          fetchImpl: (async () => {
+            await gate;
+            return new Response(JSON.stringify({ Browser: 'Stale' }), { status: 200 });
+          }) as unknown as typeof fetch,
+        });
+        const launch1 = mgr.launch({ executablePath: goodBin, debugPort: freePort });
+        // Cancel launch1 by calling shutdown() (bumps launchGen) while launch1 is awaiting preProbe
+        await Promise.resolve();
+        await Promise.resolve();
+        await mgr.shutdown();
+        // Inject a fresh status marker to verify launch1's stale preProbe error branch cannot clobber it
+        const statusBeforeRelease = mgr.getStatus();
+        gateResolve();
+        await expect(launch1).rejects.toThrow(/cancelled by shutdown/i);
+        expect(mgr.getStatus().lastError).toBe(statusBeforeRelease.lastError);
+      } finally {
+        occupiedSrv.stop(true);
+        releaseProbe();
+      }
+
+      // 3. Deep >8-level SPA without IDs produces unique selectors for sibling branches
+      type DeepEl = {
+        nodeType: number;
+        tagName: string;
+        id: string;
+        children: DeepEl[];
+        parentElement: DeepEl | null;
+        parentNode: DeepEl | null;
+        innerText: string;
+        textContent: string;
+        getAttribute: (name: string) => string | null;
+        hasAttribute: () => boolean;
+        closest: () => null;
+        matches: (sel: string) => boolean;
+        getRootNode: () => unknown;
+      };
+      const makeDeepEl = (tag: string, text = ''): DeepEl => ({
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        id: '',
+        children: [],
+        parentElement: null,
+        parentNode: null,
+        innerText: text,
+        textContent: text,
+        getAttribute: () => null,
+        hasAttribute: () => false,
+        closest: () => null,
+        matches: () => false,
+        getRootNode: () => deepDoc,
+      });
+      const attach = (p: DeepEl, c: DeepEl): DeepEl => {
+        p.children.push(c);
+        c.parentElement = p;
+        c.parentNode = p;
+        return c;
+      };
+      const body = makeDeepEl('body');
+      const buildBranch = (label: string): DeepEl => {
+        let cur = attach(body, makeDeepEl('section'));
+        for (let i = 0; i < 10; i += 1) {
+          cur = attach(cur, makeDeepEl('div'));
+        }
+        return attach(cur, makeDeepEl('button', label));
+      };
+      const btnA = buildBranch('Branch A');
+      const btnB = buildBranch('Branch B');
+      const allNodes: DeepEl[] = [];
+      const collectNodes = (n: DeepEl): void => {
+        allNodes.push(n);
+        for (const ch of n.children) collectNodes(ch);
+      };
+      collectNodes(body);
+      const matchesSimplePart = (el: DeepEl, part: string): boolean => {
+        const nthMatch = /^([a-z0-9-]+):nth-of-type\((\d+)\)$/i.exec(part);
+        if (nthMatch) {
+          const tag = nthMatch[1]!.toUpperCase();
+          const idx = Number.parseInt(nthMatch[2]!, 10);
+          if (el.tagName !== tag || !el.parentElement) return false;
+          const sibs = el.parentElement.children.filter((c) => c.tagName === tag);
+          return sibs.indexOf(el) + 1 === idx;
+        }
+        return el.tagName === part.toUpperCase();
+      };
+      const matchesChain = (el: DeepEl, sel: string): boolean => {
+        const parts = sel.split(' > ').map((s) => s.trim());
+        let cur: DeepEl | null = el;
+        for (let i = parts.length - 1; i >= 0; i -= 1) {
+          if (!cur || !matchesSimplePart(cur, parts[i]!)) return false;
+          cur = cur.parentElement;
+        }
+        return true;
+      };
+      const deepDoc = {
+        title: 'Deep SPA',
+        body,
+        querySelector: () => null,
+        querySelectorAll: (sel: string): DeepEl[] => {
+          if (sel === '*') return allNodes;
+          if (sel.includes('__gv_probe_nonexistent__')) return [];
+          if (sel.includes('button')) {
+            if (sel.includes(' > ')) return allNodes.filter((n) => matchesChain(n, sel));
+            return [btnA, btnB];
+          }
+          return [];
+        },
+      };
+      const collectedJson = (new Function('document', 'location', `return ${COLLECT_CONTROLS_CDP_SCRIPT}`)(
+        deepDoc,
+        { href: 'https://spa.example.test/' },
+      )) as string;
+      const collected = JSON.parse(collectedJson) as { controls: Array<{ name: string; selector: string }> };
+      const selA = collected.controls.find((c) => c.name === 'Branch A')?.selector;
+      const selB = collected.controls.find((c) => c.name === 'Branch B')?.selector;
+      expect(selA).toBeDefined();
+      expect(selB).toBeDefined();
+      expect(selA).not.toBe(selB);
+      expect(deepDoc.querySelectorAll(selA!)).toEqual([btnA]);
+      expect(deepDoc.querySelectorAll(selB!)).toEqual([btnB]);
+
+      // 4. sinceMs filters out undated Chromium and Safari bookmarks consistently with Firefox
+      const chromeBookmarks = join(dir, 'ChromeBookmarks');
+      const nowMs = Date.now();
+      const chromeEpochOffsetMs = 11_644_473_600_000;
+      const recentWebkitMicros = String((nowMs + chromeEpochOffsetMs) * 1000);
+      writeFileSync(
+        chromeBookmarks,
+        JSON.stringify({
+          roots: {
+            bookmark_bar: {
+              children: [
+                { type: 'url', name: 'Undated Chrome', url: 'https://undated.example.test/a' },
+                { type: 'url', name: 'Dated Chrome', url: 'https://dated.example.test/b', date_added: recentWebkitMicros },
+              ],
+            },
+          },
+        }),
+        'utf8',
+      );
+      const chromeRes = readLocalBrowserHistory(
+        { id: 'c-since', browser: 'Chrome', family: 'chromium', profile: 'Default', bookmarksPath: chromeBookmarks },
+        { sinceMs: nowMs - 60_000, includeBookmarks: true },
+      );
+      expect(chromeRes.map((i) => i.url)).toEqual(['https://dated.example.test/b']);
+
+      const safariBookmarks = join(dir, 'Bookmarks.plist');
+      writeFileSync(
+        safariBookmarks,
+        '<plist><dict><key>URLString</key><string>https://safari-undated.example.test/x</string></dict></plist>',
+        'utf8',
+      );
+      const safariWithSince = readLocalBrowserHistory(
+        { id: 's-since', browser: 'Safari', family: 'safari', profile: 'Default', bookmarksPath: safariBookmarks },
+        { sinceMs: nowMs - 60_000, includeBookmarks: true },
+      );
+      expect(safariWithSince).toEqual([]);
+      const safariWithoutSince = readLocalBrowserHistory(
+        { id: 's-all', browser: 'Safari', family: 'safari', profile: 'Default', bookmarksPath: safariBookmarks },
+        { includeBookmarks: true },
+      );
+      expect(safariWithoutSince.map((i) => i.url)).toEqual(['https://safari-undated.example.test/x']);
+
+      // 5. Differential-parity URL sanitizer test for password-only Basic Auth and WHATWG single/mixed-slash special schemes
+      const pw = 'SuperSecretPat99';
+      const userPass = ['alice', ':', pw, '@'].join('');
+      const passOnly = [':', pw, '@'].join('');
+      const vectors: ReadonlyArray<string> = [
+        `${passOnly}dev.azure.com/org/proj`,
+        `${passOnly}redis.internal:6379`,
+        `http:/${userPass}example.test/p?token=tok_secret`,
+        `https:/${userPass}example.test/p?token=tok_secret`,
+        `https:\\/${userPass}example.test/p`,
+        `https:/\\${userPass}example.test/p`,
+        `https:\\${userPass}example.test/p`,
+        `https:\\\\${passOnly}example.test/p`,
+        `https:${userPass}example.test/p`,
+        `http:${passOnly}example.test/p`,
+        `ftp:/${userPass}ftp.example.test/file`,
+        `ftp:\\/${passOnly}ftp.example.test/file`,
+        `ws:/${userPass}ws.example.test/sock`,
+        `wss:/\\${passOnly}ws.example.test/sock`,
+      ];
+      for (const vec of vectors) {
+        const q = sanitizeBrowserHistoryUrl(`https://outer.example.test/go?next=${encodeURIComponent(vec)}`);
+        expect(q).not.toBeNull();
+        expect(q!.url).not.toContain(pw);
+        expect(q!.url).not.toContain('tok_secret');
+
+        const p = sanitizeBrowserHistoryUrl(`https://outer.example.test/go/${encodeURIComponent(vec)}/done`);
+        expect(p).not.toBeNull();
+        expect(p!.url).not.toContain(pw);
+        expect(p!.url).not.toContain('tok_secret');
+
+        expect(sanitizeBrowserHistoryTitle(vec, 'outer.example.test')).not.toContain(pw);
+        expect(sanitizeBrowserHistoryTitle(`Opened (${vec}) now`, 'outer.example.test')).not.toContain(pw);
+      }
+      expect(sanitizeBrowserHistoryUrl(`https://outer.example.test/go/https:/${userPass}evil.test/p`)!.url).not.toContain(pw);
+      expect(sanitizeBrowserHistoryUrl(`https://outer.example.test/go/${passOnly}dev.azure.com/org`)!.url).not.toContain(pw);
+      expect(sanitizeBrowserHistoryTitle('Contact alice@example.com — https: enabled', 'example.com')).toBe(
+        'Contact alice@example.com — https: enabled',
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

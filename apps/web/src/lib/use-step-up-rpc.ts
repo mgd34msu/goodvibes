@@ -163,7 +163,8 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
   const handleVerified = useCallback(async (assertion: string, verifiedPromptId?: string): Promise<void> => {
     const current = queueRef.current[0];
     if (!current) return;
-    if (verifiedPromptId !== undefined && current.promptId !== verifiedPromptId) {
+    const normalizedVerifiedId = typeof verifiedPromptId === 'string' ? verifiedPromptId : undefined;
+    if (normalizedVerifiedId !== undefined && current.promptId !== normalizedVerifiedId) {
       return;
     }
     if (unmountedRef.current || latestClientRef.current !== current.client) {
@@ -201,7 +202,8 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
   const handleCancel = useCallback((cancelledPromptId?: string): void => {
     const current = queueRef.current[0];
     if (!current) return;
-    if (cancelledPromptId !== undefined && current.promptId !== cancelledPromptId) {
+    const normalizedCancelledId = typeof cancelledPromptId === 'string' ? cancelledPromptId : undefined;
+    if (normalizedCancelledId !== undefined && current.promptId !== normalizedCancelledId) {
       return;
     }
     queueRef.current.shift();

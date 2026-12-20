@@ -346,16 +346,34 @@ export class OpenCodeAgentDriver implements AgentDriver {
         const deadline = Date.now() + 5_000;
         const probeAuth = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
         let healthReady = false;
+        let portConflict = false;
         while (Date.now() < deadline && !childExited) {
           let ready = false;
           try {
-            const h = await fetchImpl(`${baseClean}/global/health`, {
+            // Probe unauthenticated first so we never send Basic auth credentials to an
+            // unauthenticated loopback port-squatter racing allocateLoopbackPort()'s bind/close window.
+            const unauthResp = await fetchImpl(`${baseClean}/global/health`, {
               method: 'GET',
               redirect: 'error',
-              headers: { authorization: probeAuth, accept: 'application/json' },
+              headers: { accept: 'application/json' },
               signal: AbortSignal.timeout(500),
             });
-            ready = await isValidOpenCodeHealthResponse(h);
+            await unauthResp.body?.cancel().catch(() => {});
+            if (unauthResp.status !== 401) {
+              if (unauthResp.ok) {
+                portConflict = true;
+                break;
+              }
+              ready = false;
+            } else {
+              const h = await fetchImpl(`${baseClean}/global/health`, {
+                method: 'GET',
+                redirect: 'error',
+                headers: { authorization: probeAuth, accept: 'application/json' },
+                signal: AbortSignal.timeout(500),
+              });
+              ready = await isValidOpenCodeHealthResponse(h);
+            }
           } catch {
             ready = false;
           }
@@ -363,9 +381,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
             healthReady = true;
             break;
           }
-          await new Promise((r) => setTimeout(r, 100));
+          await new Promise<void>((r) => {
+            const t = setTimeout(r, 100);
+            (t as unknown as { unref?: () => void }).unref?.();
+          });
         }
-        if (childExited || !healthReady) return [];
+        if (childExited || portConflict || !healthReady) return [];
       }
       const headers: Record<string, string> = {
         accept: 'application/json',
@@ -735,6 +756,14 @@ export class OpenCodeAgentDriver implements AgentDriver {
         }
       };
 
+      const safeInvokeCallback = (fn: () => void): void => {
+        try {
+          fn();
+        } catch {
+          /* isolate observer callback errors from OpenCode SSE stream */
+        }
+      };
+
       const processSseLine = (rawLine: string): void => {
         const line = rawLine.replace(/\r$/, '');
         if (!line.startsWith('data:')) return;
@@ -797,7 +826,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
         }
         if (delta && !suppressDeltas?.()) {
           appendFull(delta);
-          callbacks.onDelta(delta);
+          safeInvokeCallback(() => {
+            callbacks.onDelta(delta);
+          });
         }
         if (partRec?.['type'] === 'tool') {
           const callId = firstNonEmptyString(partRec['callID'], partRec['id']);
@@ -807,19 +838,25 @@ export class OpenCodeAgentDriver implements AgentDriver {
             if (st === 'completed' || st === 'done') {
               const rawOutput = stringifySafeText(stateRec?.['output']);
               const detail = rawOutput !== undefined ? redactLocalText(rawOutput).slice(0, 200) : undefined;
-              callbacks.onToolResult(callId, 'done', detail);
+              safeInvokeCallback(() => {
+                callbacks.onToolResult(callId, 'done', detail);
+              });
             } else if (st === 'error' || st === 'failed') {
               const rawErr = stringifySafeText(stateRec?.['error']) ?? stringifySafeText(stateRec?.['output']) ?? 'Tool error';
               const errText = redactLocalText(rawErr).slice(0, 200);
-              callbacks.onToolResult(callId, 'error', errText, errText);
+              safeInvokeCallback(() => {
+                callbacks.onToolResult(callId, 'error', errText, errText);
+              });
             } else {
               const rawTitle = firstNonEmptyString(stateRec?.['title']) ?? `OpenCode ${toolName}`;
-              callbacks.onToolCall({
-                callId,
-                toolName,
-                label: redactLocalText(rawTitle),
-                status: 'running',
-                startedAt: Date.now(),
+              safeInvokeCallback(() => {
+                callbacks.onToolCall({
+                  callId,
+                  toolName,
+                  label: redactLocalText(rawTitle),
+                  status: 'running',
+                  startedAt: Date.now(),
+                });
               });
             }
           }
@@ -834,14 +871,18 @@ export class OpenCodeAgentDriver implements AgentDriver {
             const errText = toolStatus === 'error'
               ? redactLocalText(stringifySafeText(toolRec['error']) ?? rawDetail ?? 'Tool error')
               : undefined;
-            callbacks.onToolResult(callId, toolStatus, redactedDetail, errText);
+            safeInvokeCallback(() => {
+              callbacks.onToolResult(callId, toolStatus, redactedDetail, errText);
+            });
           } else if (callId && toolName) {
-            callbacks.onToolCall({
-              callId,
-              toolName,
-              label: `OpenCode ${toolName}`,
-              status: 'running',
-              startedAt: Date.now(),
+            safeInvokeCallback(() => {
+              callbacks.onToolCall({
+                callId,
+                toolName,
+                label: `OpenCode ${toolName}`,
+                status: 'running',
+                startedAt: Date.now(),
+              });
             });
           }
         }
@@ -1143,6 +1184,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
 
     let handoffPrefix = formatHandoffPrefix(sessionOpts);
     let turnInFlight = false;
+    let activeTurnInterruptFn: (() => void) | null = null;
     let closed = false;
     const sessionAbort = new AbortController();
     let stopPromise: Promise<void> | null = null;
@@ -1199,6 +1241,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           }
         }
         const turnDoneAbort = new AbortController();
+        const turnInterruptAbort = new AbortController();
         const eventStreamAbort = new AbortController();
         const turnTimeoutAbort = new AbortController();
         const effectiveTurnTimeoutMs = Math.max(5_000, this.options.turnTimeoutMs ?? DEFAULT_OPENCODE_TURN_TIMEOUT_MS);
@@ -1206,7 +1249,19 @@ export class OpenCodeAgentDriver implements AgentDriver {
           turnTimeoutAbort.abort();
         }, effectiveTurnTimeoutMs);
         (turnTimeoutTimer as unknown as { unref?: () => void }).unref?.();
-        const combinedSignal = AbortSignal.any([signal, sessionAbort.signal, childExitAbort.signal, turnTimeoutAbort.signal]);
+        const combinedSignal = AbortSignal.any([
+          signal,
+          turnInterruptAbort.signal,
+          sessionAbort.signal,
+          childExitAbort.signal,
+          turnTimeoutAbort.signal,
+        ]);
+        const onDirectInterrupt = (): void => {
+          turnDoneAbort.abort();
+          eventStreamAbort.abort();
+          turnInterruptAbort.abort();
+        };
+        activeTurnInterruptFn = onDirectInterrupt;
         const onOuterAbort = (): void => {
           turnDoneAbort.abort();
           eventStreamAbort.abort();
@@ -1543,7 +1598,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
               ...(typeof cacheRec?.['read'] === 'number' && Number.isFinite(cacheRec['read']) ? { cacheReadTokens: cacheRec['read'] } : {}),
               ...(costNum !== undefined ? { costUsd: costNum } : {}),
             };
-            callbacks.onUsage?.(usage);
+            try { callbacks.onUsage?.(usage); } catch { /* isolate observer callback error */ }
           }
           const rawParts = Array.isArray(msgRec['parts']) ? msgRec['parts'] : [];
           const partsText = rawParts
@@ -1557,14 +1612,17 @@ export class OpenCodeAgentDriver implements AgentDriver {
             : partsText;
           if (text) {
             if (!streamedFromEventBus) {
-              callbacks.onDelta(text);
+              try { callbacks.onDelta(text); } catch { /* isolate observer callback error */ }
             } else if (!eventBusOutputTruncated && text.startsWith(streamedFromEventBus) && text.length > streamedFromEventBus.length) {
-              callbacks.onDelta(text.slice(streamedFromEventBus.length));
+              try { callbacks.onDelta(text.slice(streamedFromEventBus.length)); } catch { /* isolate observer callback error */ }
             }
           }
           return { content: text || streamedFromEventBus, cancelled: combinedSignal.aborted, ...(usage ? { usage } : {}) };
         } finally {
           clearTimeout(turnTimeoutTimer);
+          if (activeTurnInterruptFn === onDirectInterrupt) {
+            activeTurnInterruptFn = null;
+          }
           markEventBusReady();
           combinedSignal.removeEventListener('abort', markEventBusReady);
           turnDoneAbort.abort();
@@ -1584,6 +1642,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         activeModel = model;
       },
       interrupt: async () => {
+        activeTurnInterruptFn?.();
         await triggerSessionAbort();
       },
       stop: async () => {

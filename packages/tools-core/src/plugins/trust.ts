@@ -297,6 +297,102 @@ export interface CapturedPluginDirectorySnapshot extends PluginDirectorySnapshot
 
 const DEFAULT_MAX_CAPTURE_FILE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_CAPTURE_TOTAL_BYTES = 8 * 1024 * 1024;
+const MAX_SNAPSHOT_ENTRIES = 10_000;
+const MAX_SNAPSHOT_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_SNAPSHOT_TOTAL_BYTES = 64 * 1024 * 1024;
+const SNAPSHOT_STREAM_CHUNK_BYTES = 64 * 1024;
+
+function hashAndMaybeCaptureRegularFileNoFollow(
+  filePath: string,
+  relPosix: string,
+  opts: {
+    readonly maxFileBytes: number;
+    readonly remainingTotalBytes: number;
+    readonly capture?: {
+      readonly maxFileBytes: number;
+      readonly remainingTotalBytes: number;
+      readonly shouldCapture?: ((relPosix: string, size: number) => boolean) | undefined;
+    } | undefined;
+  },
+): { readonly digest: string; readonly bytesRead: number; readonly captured?: Buffer | undefined } {
+  const lst = lstatSync(filePath);
+  if (lst.isSymbolicLink()) {
+    throw new Error(`Refused symbolic link: "${filePath}"`);
+  }
+  if (!lst.isFile()) {
+    throw new Error(`Refused non-regular file: "${filePath}"`);
+  }
+  if (lst.size > opts.maxFileBytes) {
+    throw new Error(`Plugin file "${relPosix}" exceeded ${opts.maxFileBytes} byte snapshot limit.`);
+  }
+  if (lst.size > opts.remainingTotalBytes) {
+    throw new Error(`Plugin directory exceeded ${MAX_SNAPSHOT_TOTAL_BYTES} byte total snapshot limit.`);
+  }
+  const flags =
+    fsConstants.O_RDONLY
+    | (fsConstants.O_NOFOLLOW ?? 0)
+    | (fsConstants.O_NONBLOCK ?? 0);
+  const fd = openSync(filePath, flags);
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) {
+      throw new Error(`Refused non-regular file: "${filePath}"`);
+    }
+    if (fst.size > opts.maxFileBytes) {
+      throw new Error(`Plugin file "${relPosix}" exceeded ${opts.maxFileBytes} byte snapshot limit.`);
+    }
+    if (fst.size > opts.remainingTotalBytes) {
+      throw new Error(`Plugin directory exceeded ${MAX_SNAPSHOT_TOTAL_BYTES} byte total snapshot limit.`);
+    }
+
+    const captureCfg = opts.capture;
+    let shouldBuffer = Boolean(
+      captureCfg
+      && (!captureCfg.shouldCapture || captureCfg.shouldCapture(relPosix, fst.size))
+      && fst.size <= captureCfg.maxFileBytes
+      && fst.size <= captureCfg.remainingTotalBytes,
+    );
+    const captureLimit = captureCfg
+      ? Math.min(captureCfg.maxFileBytes, captureCfg.remainingTotalBytes)
+      : 0;
+
+    const hash = createHash('sha256');
+    const chunks: Buffer[] = [];
+    const chunkBuf = Buffer.allocUnsafe(SNAPSHOT_STREAM_CHUNK_BYTES);
+    let totalRead = 0;
+
+    while (true) {
+      const n = readSync(fd, chunkBuf, 0, chunkBuf.byteLength, null);
+      if (n <= 0) break;
+      totalRead += n;
+      if (totalRead > opts.maxFileBytes) {
+        throw new Error(`Plugin file "${relPosix}" exceeded ${opts.maxFileBytes} byte snapshot limit.`);
+      }
+      if (totalRead > opts.remainingTotalBytes) {
+        throw new Error(`Plugin directory exceeded ${MAX_SNAPSHOT_TOTAL_BYTES} byte total snapshot limit.`);
+      }
+      const slice = chunkBuf.subarray(0, n);
+      hash.update(slice);
+      if (shouldBuffer) {
+        if (totalRead > captureLimit) {
+          shouldBuffer = false;
+          chunks.length = 0;
+        } else {
+          chunks.push(Buffer.from(slice));
+        }
+      }
+    }
+
+    const digest = `sha256:${hash.digest('hex')}`;
+    return {
+      digest,
+      bytesRead: totalRead,
+      ...(shouldBuffer ? { captured: Buffer.concat(chunks, totalRead) } : {}),
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function walkPluginDirectorySnapshot(
   pluginDir: string,
@@ -320,11 +416,17 @@ function walkPluginDirectorySnapshot(
   const allTrustFiles: Record<string, string> = Object.create(null) as Record<string, string>;
   const fileContents: Record<string, Buffer> = Object.create(null) as Record<string, Buffer>;
   let totalCapturedBytes = 0;
+  let totalWalkedBytes = 0;
+  let totalEntries = 0;
 
   const walk = (absDir: string): void => {
     const entries = readdirSync(absDir, { withFileTypes: true });
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
+      totalEntries += 1;
+      if (totalEntries > MAX_SNAPSHOT_ENTRIES) {
+        throw new Error(`Plugin directory exceeded ${MAX_SNAPSHOT_ENTRIES} entry snapshot limit.`);
+      }
       const absPath = join(absDir, entry.name);
       const lst = lstatSync(absPath);
       if (lst.isSymbolicLink()) {
@@ -343,20 +445,28 @@ function walkPluginDirectorySnapshot(
       const relPosix = relative(rootReal, absPath).split(sep).join('/');
       if (relPosix === '.bundle-grant.json') continue;
       const shouldHashCode = relPosix !== 'manifest.json';
-      const bytes = readRegularFileNoFollow(absPath);
-      const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-      allTrustFiles[relPosix] = digest;
+      const remainingTotalBytes = Math.max(0, MAX_SNAPSHOT_TOTAL_BYTES - totalWalkedBytes);
+      const streamed = hashAndMaybeCaptureRegularFileNoFollow(absPath, relPosix, {
+        maxFileBytes: MAX_SNAPSHOT_FILE_BYTES,
+        remainingTotalBytes,
+        ...(capture
+          ? {
+              capture: {
+                maxFileBytes: capture.maxFileBytes,
+                remainingTotalBytes: Math.max(0, capture.maxTotalBytes - totalCapturedBytes),
+                ...(capture.shouldCapture ? { shouldCapture: capture.shouldCapture } : {}),
+              },
+            }
+          : {}),
+      });
+      totalWalkedBytes += streamed.bytesRead;
+      allTrustFiles[relPosix] = streamed.digest;
       if (shouldHashCode) {
-        files[relPosix] = digest;
+        files[relPosix] = streamed.digest;
       }
-      if (
-        capture
-        && (!capture.shouldCapture || capture.shouldCapture(relPosix, bytes.byteLength))
-        && bytes.byteLength <= capture.maxFileBytes
-        && totalCapturedBytes + bytes.byteLength <= capture.maxTotalBytes
-      ) {
-        fileContents[relPosix] = bytes;
-        totalCapturedBytes += bytes.byteLength;
+      if (streamed.captured !== undefined) {
+        fileContents[relPosix] = streamed.captured;
+        totalCapturedBytes += streamed.captured.byteLength;
       }
     }
   };

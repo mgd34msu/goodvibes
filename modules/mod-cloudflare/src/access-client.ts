@@ -390,6 +390,7 @@ export class CloudflareAccessManager {
     readonly policies: readonly CloudflareAccessPolicyRecord[];
     readonly skippedForeignApp?: CloudflareAccessAppRecord | undefined;
     readonly created: boolean;
+    readonly appMutated?: boolean | undefined;
     readonly previousApp?: CloudflareAccessAppRecord | undefined;
     readonly previousPolicies?: readonly CloudflareAccessPolicyRecord[] | undefined;
   }> {
@@ -411,6 +412,7 @@ export class CloudflareAccessManager {
 
     let app: CloudflareAccessAppRecord | undefined;
     let created = false;
+    let appMutated = false;
     let previousApp: CloudflareAccessAppRecord | undefined;
     let previousPolicies: readonly CloudflareAccessPolicyRecord[] | undefined;
 
@@ -443,7 +445,12 @@ export class CloudflareAccessManager {
           domain,
           ...(preservedType ? { type: preservedType } : {}),
           ...(existingApp.sessionDuration ? { sessionDuration: existingApp.sessionDuration } : {}),
+          ...(existingApp.allowedIdps ? { allowedIdps: existingApp.allowedIdps } : {}),
+          ...(existingApp.autoRedirectToIdentity !== undefined
+            ? { autoRedirectToIdentity: existingApp.autoRedirectToIdentity }
+            : {}),
         });
+        appMutated = true;
       }
     } else {
       const match =
@@ -475,7 +482,12 @@ export class CloudflareAccessManager {
             domain,
             ...(preservedType ? { type: preservedType } : {}),
             ...(match.sessionDuration ? { sessionDuration: match.sessionDuration } : {}),
+            ...(match.allowedIdps ? { allowedIdps: match.allowedIdps } : {}),
+            ...(match.autoRedirectToIdentity !== undefined
+              ? { autoRedirectToIdentity: match.autoRedirectToIdentity }
+              : {}),
           });
+          appMutated = true;
         }
       } else {
         app = await this.client.createAccessApplication(accountId, { name: appName, domain });
@@ -520,6 +532,7 @@ export class CloudflareAccessManager {
         app,
         policies: ensuredPolicies,
         created,
+        appMutated,
         ...(!created && previousApp ? { previousApp } : {}),
         ...(!created && previousPolicies ? { previousPolicies } : {}),
       };
@@ -527,7 +540,9 @@ export class CloudflareAccessManager {
       if (created && app.id) {
         await this.client.deleteAccessApplication(accountId, app.id).catch(() => {});
       } else if (!created && previousApp && previousPolicies) {
-        await restoreAccessApplicationState(this.client, accountId, previousApp, previousPolicies).catch(() => {});
+        await restoreAccessApplicationState(this.client, accountId, previousApp, previousPolicies, {
+          restoreApp: appMutated,
+        }).catch(() => {});
       }
       throw err;
     }
@@ -540,18 +555,25 @@ export async function restoreAccessApplicationState(
   accountId: string,
   previousApp: CloudflareAccessAppRecord,
   previousPolicies: readonly CloudflareAccessPolicyRecord[],
+  options?: { readonly restoreApp?: boolean | undefined },
 ): Promise<void> {
   const errors: string[] = [];
-  const previousType = pickPreservedAccessAppType(previousApp.type);
-  try {
-    await client.updateAccessApplication(accountId, previousApp.id, {
-      name: previousApp.name,
-      domain: previousApp.domain,
-      ...(previousType ? { type: previousType } : {}),
-      ...(previousApp.sessionDuration ? { sessionDuration: previousApp.sessionDuration } : {}),
-    });
-  } catch (err) {
-    errors.push(`restore app "${previousApp.id}": ${err instanceof Error ? err.message : String(err)}`);
+  if (options?.restoreApp !== false) {
+    const previousType = pickPreservedAccessAppType(previousApp.type);
+    try {
+      await client.updateAccessApplication(accountId, previousApp.id, {
+        name: previousApp.name,
+        domain: previousApp.domain,
+        ...(previousType ? { type: previousType } : {}),
+        ...(previousApp.sessionDuration ? { sessionDuration: previousApp.sessionDuration } : {}),
+        ...(previousApp.allowedIdps ? { allowedIdps: previousApp.allowedIdps } : {}),
+        ...(previousApp.autoRedirectToIdentity !== undefined
+          ? { autoRedirectToIdentity: previousApp.autoRedirectToIdentity }
+          : {}),
+      });
+    } catch (err) {
+      errors.push(`restore app "${previousApp.id}": ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   const currentPolicies = await client.listAccessPolicies(accountId, previousApp.id);

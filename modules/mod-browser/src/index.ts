@@ -1392,6 +1392,7 @@ export class BrowserController {
       readonly chromiumManager?: ManagedChromiumManager | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly allowPageWebSockets?: boolean | undefined;
+      readonly isNeverRun?: ((command: string) => boolean) | undefined;
     },
   ) {
     const rawCdp = options?.cdpBaseUrl ?? process.env['GOODVIBES_BROWSER_CDP_URL'];
@@ -1408,6 +1409,7 @@ export class BrowserController {
       fetchImpl: this.fetchImpl as typeof fetch,
       ...(this.secretValuesProvider ? { extraSecrets: this.secretValuesProvider } : {}),
       ...(this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : {}),
+      ...(options?.isNeverRun ? { isNeverRun: options.isNeverRun } : {}),
     });
   }
 
@@ -2537,10 +2539,14 @@ export class BrowserController {
             await activeCdp.send('Page.enable', {}, targetSessionId);
             await activeCdp.send('Runtime.enable', {}, targetSessionId);
           }
-          // H5: Deny all drive-by file downloads (Content-Disposition: attachment, <a download>, blob:, data:)
-          await activeCdp.send('Browser.setDownloadBehavior', { behavior: 'deny' }, targetSessionId).catch(async () => {
-            await activeCdp.send('Page.setDownloadBehavior', { behavior: 'deny' }, targetSessionId);
-          });
+          // H5: Deny all drive-by file downloads (Content-Disposition: attachment, <a download>, blob:, data:).
+          // Chromium rejects `Browser.setDownloadBehavior` and `Page.setDownloadBehavior` on OOPIF (`iframe`)
+          // targets ("Not allowed"); download denial is already enforced at the browser root and top-level page.
+          if (targetType !== 'iframe') {
+            await activeCdp.send('Browser.setDownloadBehavior', { behavior: 'deny' }, targetSessionId).catch(async () => {
+              await activeCdp.send('Page.setDownloadBehavior', { behavior: 'deny' }, targetSessionId);
+            });
+          }
           // H2 & H3: Install network guard (WebSocket/WebSocketStream when disallowed, WebTransport, RTCPeerConnection,
           // ServiceWorker registration block, window.open popup sealing, iframe/object/window[0] sealing) — fail closed!
           await activeCdp.send(
@@ -3077,7 +3083,7 @@ export class BrowserController {
         this.recordBrowserExposure(normalizedSessionId, currentUrl.origin, this.sanitizeUrlForTaint(currentUrl, normalizedSessionId));
       }
       const signal = AbortSignal.timeout(15_000);
-      const headers = { 'user-agent': 'GoodVibes-Browser/4.0.0-alpha.1' };
+      const headers = { 'user-agent': 'GoodVibes-Browser/4.0.0' };
       resp = this.fetchImpl === fetch && currentDest.addresses.length > 0
         ? await pinnedHttpRequestAnyAddress(currentUrl, currentDest.addresses, {
             method: 'GET',
@@ -4891,12 +4897,20 @@ export function createBrowserModule(
   options?: {
     readonly onReady?: ((ctrl: BrowserController | null) => void) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+    readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+    readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
+    readonly isNeverRun?: ((command: string) => boolean) | undefined;
     readonly taintLedger?: BrowserTaintLedgerPort | undefined;
   },
 ): GoodVibesModule {
   const effectiveFactory: BrowserController | (() => BrowserController) = controllerOrFactory
-    ?? (() => new BrowserController(undefined, fetch, options?.taintLedger ? { taintLedger: options.taintLedger } : undefined));
+    ?? (() => new BrowserController(undefined, fetch, {
+      ...(options?.taintLedger ? { taintLedger: options.taintLedger } : {}),
+      ...(options?.isNeverRun ? { isNeverRun: options.isNeverRun } : {}),
+    }));
   let controller: BrowserController | null = typeof effectiveFactory === 'function' ? null : effectiveFactory;
+  let disposed = false;
+  let generation = 0;
   const getController = (): BrowserController => {
     if (!controller) controller = typeof effectiveFactory === 'function' ? effectiveFactory() : effectiveFactory;
     return controller;
@@ -4905,7 +4919,7 @@ export function createBrowserModule(
     manifest: {
       id: 'mod-browser',
       name: 'Browser Automation',
-      version: '4.0.0-alpha.1',
+      version: '4.0.0',
       kind: 'tool-pack',
       description: 'Managed Chromium, CDP/ref DOM control engine, CardFieldGuard secret containment, failure remediation, and browser history readers',
       capabilities: [
@@ -4931,34 +4945,84 @@ export function createBrowserModule(
       ],
     },
     setup(ctx) {
-      const ctrl = getController();
-      options?.onReady?.(ctrl);
+      disposed = false;
+      generation += 1;
+      const myGen = generation;
+      const activeCtrl = getController();
+      const assertActive = (): BrowserController => {
+        if (disposed || myGen !== generation || !controller) {
+          throw new Error('Browser module has been disposed.');
+        }
+        return activeCtrl;
+      };
+      options?.onReady?.(activeCtrl);
       const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
+        assertActive();
         if (sessionId !== undefined && sessionId.trim().length === 0) {
           throw new Error(`Refused ${method}: sessionId cannot be empty or whitespace-only.`);
         }
         const normalized = sessionId?.trim();
-        if (options?.isNonOwnerSession?.(normalized ?? '')) {
+        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
+        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
+          throw new Error(`Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`);
+        }
+        const effectiveSessionId = normalized ?? callerSessionId;
+        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
           throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session${normalized ? ` "${normalized}"` : ''} cannot access private owner browser.`,
+            `Refused ${method}: non-owner / peer-exposed session${effectiveSessionId ? ` "${effectiveSessionId}"` : ''} cannot access private owner browser.`,
           );
         }
-        return normalized;
+        if (effectiveSessionId !== undefined && options?.isKnownSession && !options.isKnownSession(effectiveSessionId)) {
+          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
+        }
+        return effectiveSessionId;
+      };
+      const resolveToolSession = (
+        toolName: string,
+        nonOwnerMessage: string,
+        toolCtx?: { readonly sessionId?: string | undefined },
+      ): { readonly ok: true; readonly ctrl: BrowserController; readonly sessionId?: string | undefined } | { readonly ok: false; readonly output: string } => {
+        if (disposed || myGen !== generation || !controller) {
+          return { ok: false, output: `Refused ${toolName}: browser module has been disposed.` };
+        }
+        const provided = toolCtx?.sessionId?.trim() || undefined;
+        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
+        if (callerSessionId !== undefined && provided !== undefined && provided !== callerSessionId) {
+          return {
+            ok: false,
+            output: `Refused ${toolName}: sessionId "${provided}" does not match caller session "${callerSessionId}".`,
+          };
+        }
+        const effectiveSessionId = provided ?? callerSessionId;
+        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
+          return { ok: false, output: nonOwnerMessage };
+        }
+        if (effectiveSessionId !== undefined && options?.isKnownSession && !options.isKnownSession(effectiveSessionId)) {
+          return {
+            ok: false,
+            output: `Refused ${toolName}: unknown or closed sessionId "${effectiveSessionId}".`,
+          };
+        }
+        return { ok: true, ctrl: activeCtrl, ...(effectiveSessionId !== undefined ? { sessionId: effectiveSessionId } : {}) };
       };
       ctx.registerRpc({
         method: 'browser.launch',
         riskClass: 'admin',
         description: 'Launch a managed local Chromium instance with isolated v4 profile and loopback CDP',
         inputSchema: z.object({
-          executablePath: z.string().min(1).optional(),
           profileName: z.string().min(1).max(48).optional(),
           headless: z.boolean().optional(),
           debugPort: z.number().int().min(1024).max(65535).optional(),
           sessionId: z.string().trim().min(1).optional(),
-        }).optional(),
+        }).strict().optional(),
         handler: async (p) => {
+          const ctrl = assertActive();
           assertOwnerSession('browser.launch', p?.sessionId);
-          return ctrl.launchManagedChromium(p);
+          return ctrl.launchManagedChromium({
+            ...(p?.profileName !== undefined ? { profileName: p.profileName } : {}),
+            ...(p?.headless !== undefined ? { headless: p.headless } : {}),
+            ...(p?.debugPort !== undefined ? { debugPort: p.debugPort } : {}),
+          });
         },
       });
       ctx.registerRpc({
@@ -4967,6 +5031,7 @@ export function createBrowserModule(
         description: 'Inspect managed Chromium runtime status and open page count',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
         handler: async (p) => {
+          const ctrl = assertActive();
           assertOwnerSession('browser.status', p?.sessionId);
           return { managed: ctrl.getManagedChromiumStatus(), openPages: ctrl.list().length };
         },
@@ -4977,6 +5042,7 @@ export function createBrowserModule(
         description: 'Gracefully stop the managed local Chromium process',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
         handler: async (p) => {
+          const ctrl = assertActive();
           assertOwnerSession('browser.shutdown', p?.sessionId);
           await ctrl.shutdownManagedChromium();
           return { stopped: true };
@@ -4988,6 +5054,7 @@ export function createBrowserModule(
         description: 'Open a web URL safely and record session external exposure',
         inputSchema: z.object({ url: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
+          const ctrl = assertActive();
           const sid = assertOwnerSession('browser.open', p.sessionId);
           return ctrl.open(p.url, sid);
         },
@@ -4998,6 +5065,7 @@ export function createBrowserModule(
         description: 'Read current text snapshot of an open browser page',
         inputSchema: z.object({ pageId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
+          const ctrl = assertActive();
           const sid = assertOwnerSession('browser.snapshot', p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.snapshot(p.pageId, sid);
@@ -5009,6 +5077,7 @@ export function createBrowserModule(
         description: 'Capture a scrubbed, ref-indexed DOM/accessibility control snapshot (`e1`, `e2`, ...)',
         inputSchema: z.object({ pageId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
+          const ctrl = assertActive();
           const sid = assertOwnerSession('browser.snapshotControls', p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           const snap = await ctrl.snapshotControls(p.pageId, sid);
@@ -5033,6 +5102,7 @@ export function createBrowserModule(
           sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
+          const ctrl = assertActive();
           const sid = assertOwnerSession('browser.actRef', p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.actRef(p.pageId, p);
@@ -5049,6 +5119,7 @@ export function createBrowserModule(
           sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
+          const ctrl = assertActive();
           const sid = assertOwnerSession('browser.click', p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.click(p.pageId, p.selector, { confirmed: p.confirmed });
@@ -5065,6 +5136,7 @@ export function createBrowserModule(
           sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
+          const ctrl = assertActive();
           const sid = assertOwnerSession('browser.type', p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.type(p.pageId, p.selector, p.text);
@@ -5092,6 +5164,7 @@ export function createBrowserModule(
           sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
+          const ctrl = assertActive();
           const sid = assertOwnerSession('browser.secretFill', p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.secretFill(p.pageId, p.selector, p.secretKey, { expectedSite: p.expectedSite });
@@ -5103,6 +5176,7 @@ export function createBrowserModule(
         description: 'Capture a PNG screenshot of a CDP browser page',
         inputSchema: z.object({ pageId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
+          const ctrl = assertActive();
           const sid = assertOwnerSession('browser.screenshot', p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.screenshot(p.pageId, sid);
@@ -5114,6 +5188,7 @@ export function createBrowserModule(
         description: 'Evaluate JavaScript in a CDP browser page and return redacted result',
         inputSchema: z.object({ pageId: z.string().min(1), expression: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
+          const ctrl = assertActive();
           const sid = assertOwnerSession('browser.evaluate', p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.evaluate(p.pageId, p.expression, sid);
@@ -5125,6 +5200,7 @@ export function createBrowserModule(
         description: 'List cookie metadata (names/domains, never values) for a CDP browser page',
         inputSchema: z.object({ pageId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
+          const ctrl = assertActive();
           const sid = assertOwnerSession('browser.cookies', p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.cookies(p.pageId, sid);
@@ -5136,6 +5212,7 @@ export function createBrowserModule(
         description: 'Assess an open browser page for prompt injection and login/CAPTCHA walls',
         inputSchema: z.object({ pageId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
+          const ctrl = assertActive();
           const sid = assertOwnerSession('browser.assessSafety', p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.assessPageSafety(p.pageId);
@@ -5147,6 +5224,7 @@ export function createBrowserModule(
         description: 'Classify a browser DOM/navigation failure into a concrete recovery strategy',
         inputSchema: z.object({ pageId: z.string().min(1), errorMessage: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
+          const ctrl = assertActive();
           const sid = assertOwnerSession('browser.remediateFailure', p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.remediateFailure(p.pageId, p.errorMessage);
@@ -5158,6 +5236,7 @@ export function createBrowserModule(
         description: 'Discover local Chromium, Firefox, and Safari browser history profiles',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
         handler: async (p) => {
+          const ctrl = assertActive();
           assertOwnerSession('browser.history.profiles', p?.sessionId);
           return { profiles: ctrl.discoverHistoryProfiles() };
         },
@@ -5174,6 +5253,7 @@ export function createBrowserModule(
           sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
+          const ctrl = assertActive();
           const sid = assertOwnerSession('browser.history.read', p.sessionId);
           return ctrl.readHistory(p.profileId, { ...p, sessionId: sid });
         },
@@ -5184,6 +5264,7 @@ export function createBrowserModule(
         description: 'List open browser pages',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
         handler: async (p) => {
+          const ctrl = assertActive();
           const sid = assertOwnerSession('browser.list', p?.sessionId);
           return { pages: ctrl.list(sid) };
         },
@@ -5194,6 +5275,7 @@ export function createBrowserModule(
         description: 'Close a browser page session',
         inputSchema: z.object({ pageId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
+          const ctrl = assertActive();
           const sid = assertOwnerSession('browser.close', p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return { closed: ctrl.close(p.pageId, sid) };
@@ -5212,21 +5294,20 @@ export function createBrowserModule(
             const parsed = new URL(rawUrl);
             parsed.username = '';
             parsed.password = '';
-            return `Opening ${ctrl.redactActivityText(parsed.toString())}`;
+            return `Opening ${activeCtrl.redactActivityText(parsed.toString())}`;
           } catch {
             return 'Opening URL';
           }
         },
         execute: async (input, toolCtx) => {
-          const sid = toolCtx?.sessionId?.trim() ?? '';
-          if (options?.isNonOwnerSession?.(sid)) {
-            return {
-              output: 'Refused browser_open: non-owner / peer-exposed session cannot access private owner browser.',
-              isError: true,
-            };
-          }
+          const resolved = resolveToolSession(
+            'browser_open',
+            'Refused browser_open: non-owner / peer-exposed session cannot access private owner browser.',
+            toolCtx,
+          );
+          if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { url: string };
-          const page = await ctrl.open(p.url, sid || undefined);
+          const page = await resolved.ctrl.open(p.url, resolved.sessionId);
           return { output: `Page ID: ${page.pageId} (${page.backend})\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}`, detail: page.title || page.url };
         },
       });
@@ -5237,16 +5318,15 @@ export function createBrowserModule(
         inputSchema: z.object({ pageId: z.string().min(1) }),
         activityLabel: (i) => `Snapshotting controls on ${(i as { pageId?: string }).pageId ?? 'page'}`,
         execute: async (input, toolCtx) => {
-          const sid = toolCtx?.sessionId?.trim() ?? '';
-          if (options?.isNonOwnerSession?.(sid)) {
-            return {
-              output: 'Refused browser_snapshot: non-owner / peer-exposed session cannot read private owner data.',
-              isError: true,
-            };
-          }
+          const resolved = resolveToolSession(
+            'browser_snapshot',
+            'Refused browser_snapshot: non-owner / peer-exposed session cannot read private owner data.',
+            toolCtx,
+          );
+          if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string };
-          ctrl.assertPageOwnedBySession(p.pageId, sid || undefined);
-          const snap = await ctrl.snapshotControls(p.pageId, sid || undefined);
+          resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
+          const snap = await resolved.ctrl.snapshotControls(p.pageId, resolved.sessionId);
           const lines = snap.controls.map((c) => `${c.ref} [${c.role}${c.submits ? ',submit' : ''}${c.sensitive ? ',sensitive' : ''}] ${c.name || c.selector}`);
           return {
             output: `# ${snap.title}\nURL: ${snap.url}\n\nControls (${snap.controls.length}):\n${lines.join('\n') || '(none)'}`,
@@ -5267,18 +5347,17 @@ export function createBrowserModule(
           key: z.string().optional(),
           deltaY: z.number().int().optional(),
         }),
-        activityLabel: (i) => ctrl.redactActivityText(`Browser ${(i as { action?: string }).action ?? 'act'} on ${(i as { ref?: string }).ref ?? ''}`),
+        activityLabel: (i) => activeCtrl.redactActivityText(`Browser ${(i as { action?: string }).action ?? 'act'} on ${(i as { ref?: string }).ref ?? ''}`),
         execute: async (input, toolCtx) => {
-          const sid = toolCtx?.sessionId?.trim() ?? '';
-          if (options?.isNonOwnerSession?.(sid)) {
-            return {
-              output: 'Refused browser_act: non-owner / peer-exposed session cannot control private owner browser.',
-              isError: true,
-            };
-          }
+          const resolved = resolveToolSession(
+            'browser_act',
+            'Refused browser_act: non-owner / peer-exposed session cannot control private owner browser.',
+            toolCtx,
+          );
+          if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string } & BrowserRefActionInput;
-          ctrl.assertPageOwnedBySession(p.pageId, sid || undefined);
-          const res = await ctrl.actRef(p.pageId, p);
+          resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
+          const res = await resolved.ctrl.actRef(p.pageId, p);
           return { output: `Performed ${res.action} on ${res.ref}` };
         },
       });
@@ -5287,18 +5366,17 @@ export function createBrowserModule(
         description: 'Click an element on an open CDP browser page by CSS selector.',
         riskClass: 'write',
         inputSchema: z.object({ pageId: z.string().min(1), selector: z.string().min(1) }),
-        activityLabel: (input) => ctrl.redactActivityText(`Clicking ${(input as { selector?: string }).selector ?? ''}`),
+        activityLabel: (input) => activeCtrl.redactActivityText(`Clicking ${(input as { selector?: string }).selector ?? ''}`),
         execute: async (input, toolCtx) => {
-          const sid = toolCtx?.sessionId?.trim() ?? '';
-          if (options?.isNonOwnerSession?.(sid)) {
-            return {
-              output: 'Refused browser_click: non-owner / peer-exposed session cannot control private owner browser.',
-              isError: true,
-            };
-          }
+          const resolved = resolveToolSession(
+            'browser_click',
+            'Refused browser_click: non-owner / peer-exposed session cannot control private owner browser.',
+            toolCtx,
+          );
+          if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string; selector: string };
-          ctrl.assertPageOwnedBySession(p.pageId, sid || undefined);
-          await ctrl.click(p.pageId, p.selector);
+          resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
+          await resolved.ctrl.click(p.pageId, p.selector);
           return { output: `Clicked ${p.selector} on ${p.pageId}` };
         },
       });
@@ -5307,18 +5385,17 @@ export function createBrowserModule(
         description: 'Type text into a DOM input on an open CDP browser page.',
         riskClass: 'write',
         inputSchema: z.object({ pageId: z.string().min(1), selector: z.string().min(1), text: z.string() }),
-        activityLabel: (input) => ctrl.redactActivityText(`Typing into ${(input as { selector?: string }).selector ?? ''}`),
+        activityLabel: (input) => activeCtrl.redactActivityText(`Typing into ${(input as { selector?: string }).selector ?? ''}`),
         execute: async (input, toolCtx) => {
-          const sid = toolCtx?.sessionId?.trim() ?? '';
-          if (options?.isNonOwnerSession?.(sid)) {
-            return {
-              output: 'Refused browser_type: non-owner / peer-exposed session cannot control private owner browser.',
-              isError: true,
-            };
-          }
+          const resolved = resolveToolSession(
+            'browser_type',
+            'Refused browser_type: non-owner / peer-exposed session cannot control private owner browser.',
+            toolCtx,
+          );
+          if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string; selector: string; text: string };
-          ctrl.assertPageOwnedBySession(p.pageId, sid || undefined);
-          await ctrl.type(p.pageId, p.selector, p.text);
+          resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
+          await resolved.ctrl.type(p.pageId, p.selector, p.text);
           return { output: `Typed into ${p.selector} on ${p.pageId}` };
         },
       });
@@ -5333,24 +5410,26 @@ export function createBrowserModule(
         }),
         activityLabel: (i) => `Reading browser history (${(i as { profileId?: string }).profileId ?? ''})`,
         execute: async (input, toolCtx) => {
-          const sid = toolCtx?.sessionId?.trim() ?? '';
-          if (options?.isNonOwnerSession?.(sid)) {
-            return {
-              output: 'Refused browser_history_read: non-owner / peer-exposed session cannot read private owner data.',
-              isError: true,
-            };
-          }
+          const resolved = resolveToolSession(
+            'browser_history_read',
+            'Refused browser_history_read: non-owner / peer-exposed session cannot read private owner data.',
+            toolCtx,
+          );
+          if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { profileId: string; limit?: number; domain?: string };
-          const res = ctrl.readHistory(p.profileId, { limit: p.limit ?? 30, domain: p.domain, sessionId: sid || undefined });
+          const res = resolved.ctrl.readHistory(p.profileId, { limit: p.limit ?? 30, domain: p.domain, sessionId: resolved.sessionId });
           const lines = res.items.map((it) => `- ${it.title} (${it.url}) [${it.source}]`);
           return { output: lines.join('\n') || 'No matching history items.', detail: `${res.items.length} entries` };
         },
       });
     },
     async dispose() {
+      disposed = true;
+      generation += 1;
       options?.onReady?.(null);
-      await controller?.clear();
+      const current = controller;
       if (typeof effectiveFactory === 'function') controller = null;
+      await current?.clear();
     },
   });
 }

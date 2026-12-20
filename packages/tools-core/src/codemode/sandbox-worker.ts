@@ -789,7 +789,36 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     }
   };
 
+function safeCoerceToString(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+    return String(value);
+  }
+  if (typeof value === 'symbol') {
+    return value.description ? `Symbol(${value.description})` : 'Symbol()';
+  }
   try {
+    return JSON.stringify(value) ?? '[object]';
+  } catch {
+    return '[object]';
+  }
+}
+
+function safeCoerceToNumber(value: unknown, fallback: number): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  return fallback;
+}
+
+  try {
+    let hostCallbacksLocked = false;
     if (checkStopped()) {
       return makeStoppedResult();
     }
@@ -805,7 +834,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       let msg = '';
       try {
         if (!stoppedBeforeDump) {
-          msg = String(safeDumpQuickJS(ctx, lockRes.error));
+          msg = formatDumpedError(safeDumpQuickJS(ctx, lockRes.error));
         }
       } finally {
         lockRes.error.dispose();
@@ -947,7 +976,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
         let msg = '';
         try {
           if (!stoppedBeforeDump) {
-            msg = String(safeDumpQuickJS(ctx, detRes.error));
+            msg = formatDumpedError(safeDumpQuickJS(ctx, detRes.error));
           }
         } finally {
           detRes.error.dispose();
@@ -969,7 +998,8 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     const makeConsoleFn = (level: string): QuickJSHandle =>
       ctx.newFunction(level, (...args) => {
         if (
-          checkStopped()
+          hostCallbacksLocked
+          || checkStopped()
           || consoleLines.length >= CODEMODE_MAX_CONSOLE_LINES
           || consoleCalls >= CODEMODE_MAX_CONSOLE_LINES
           || bufferedChars >= CODEMODE_MAX_BUFFERED_OUTPUT_CHARS
@@ -1031,7 +1061,8 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
 
     const textFn = ctx.newFunction('text', (valHandle) => {
       if (
-        checkStopped()
+        hostCallbacksLocked
+        || checkStopped()
         || textOutputs.length >= CODEMODE_MAX_TEXT_OUTPUTS
         || textCalls >= CODEMODE_MAX_TEXT_OUTPUTS
         || bufferedChars >= CODEMODE_MAX_BUFFERED_OUTPUT_CHARS
@@ -1061,6 +1092,9 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
 
     const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
     const imageFn = ctx.newFunction('image', (dataHandle, mimeHandle) => {
+      if (hostCallbacksLocked || checkStopped()) {
+        return returnSafeError('codemode execution stopped');
+      }
       if (images.length >= CODEMODE_MAX_IMAGES) {
         return returnSafeError(`codemode image cap exceeded (max ${CODEMODE_MAX_IMAGES})`);
       }
@@ -1083,7 +1117,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
         if (typeof dumpedMime === 'string') {
           mime = dumpedMime.trim().toLowerCase();
         } else if (dumpedMime !== null && dumpedMime !== undefined) {
-          mime = String(dumpedMime).trim().toLowerCase();
+          mime = safeCoerceToString(dumpedMime).trim().toLowerCase();
         }
       }
       let base64 = rawData;
@@ -1116,7 +1150,10 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
 
     // 3. Branch-scoped KV store (`store`, `load`, `listStoreKeys`)
     const storeFn = ctx.newFunction('store', (keyHandle, valHandle) => {
-      const key = String(dumpQjs(keyHandle) ?? '');
+      if (hostCallbacksLocked || checkStopped()) {
+        return returnSafeError('codemode execution stopped');
+      }
+      const key = safeCoerceToString(dumpQjs(keyHandle));
       if (!key || key.length > CODEMODE_MAX_STORE_KEY_CHARS || FORBIDDEN_DUMP_KEYS.has(key)) {
         return returnSafeError(`Invalid store key "${key.slice(0, 40)}"`);
       }
@@ -1124,7 +1161,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
         return returnSafeError(`store write cap exceeded (${CODEMODE_MAX_STORE_WRITES})`);
       }
       const val = sanitizeValue(dumpQjs(valHandle));
-      if (checkStopped() || timedOut || aborted || hostOom) {
+      if (hostCallbacksLocked || checkStopped() || timedOut || aborted || hostOom) {
         return returnSafeError('codemode execution interrupted');
       }
       const encoded = JSON.stringify(val) ?? 'null';
@@ -1157,7 +1194,8 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     }
 
     const loadFn = ctx.newFunction('load', (keyHandle) => {
-      const key = String(dumpQjs(keyHandle) ?? '');
+      if (hostCallbacksLocked || checkStopped()) return ctx.undefined;
+      const key = safeCoerceToString(dumpQjs(keyHandle));
       if (!key || FORBIDDEN_DUMP_KEYS.has(key) || !(key in kvStore)) return ctx.undefined;
       return toQuickJSValueNoThrow(kvStore[key]);
     });
@@ -1167,7 +1205,10 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       loadFn.dispose();
     }
 
-    const listKeysFn = ctx.newFunction('listStoreKeys', () => toQuickJSValueNoThrow(Object.keys(kvStore)));
+    const listKeysFn = ctx.newFunction('listStoreKeys', () => {
+      if (hostCallbacksLocked || checkStopped()) return ctx.undefined;
+      return toQuickJSValueNoThrow(Object.keys(kvStore));
+    });
     try {
       ctx.setProp(ctx.global, 'listStoreKeys', listKeysFn);
     } finally {
@@ -1190,18 +1231,18 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     }
 
     const searchToolsFn = ctx.newFunction('searchTools', (qHandle, limitHandle) => {
-      if (checkStopped()) return ctx.undefined;
+      if (hostCallbacksLocked || checkStopped()) return ctx.undefined;
       const dumpedQ = safeDumpQuickJS(ctx, qHandle, {
         intrinsicIsArray: intrinsicIsArrayHandle,
         checkStopped,
         maxStringChars: 32_768,
         maxTotalChars: 32_768,
       });
-      if (checkStopped()) return ctx.undefined;
+      if (hostCallbacksLocked || checkStopped()) return ctx.undefined;
       const q = typeof dumpedQ === 'string' && !dumpedQ.startsWith('[StringTooLarge:') && dumpedQ !== '[MaxBytes]' && dumpedQ !== '[UnserializableString]'
         ? dumpedQ
         : '';
-      const lim = limitHandle ? Number(dumpQjs(limitHandle)) : 10;
+      const lim = limitHandle ? safeCoerceToNumber(dumpQjs(limitHandle), 10) : 10;
       return toQuickJSValueNoThrow(bm25SearchTools(params.toolDescriptors, q, Number.isFinite(lim) ? lim : 10, checkStopped));
     });
     try {
@@ -1211,7 +1252,8 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     }
 
     const describeToolFn = ctx.newFunction('describeTool', (nameHandle) => {
-      const name = String(dumpQjs(nameHandle) ?? '');
+      if (hostCallbacksLocked || checkStopped()) return ctx.undefined;
+      const name = safeCoerceToString(dumpQjs(nameHandle));
       const found = params.toolDescriptors.find((d) => d.name === name);
       return found ? toQuickJSValueNoThrow(found) : ctx.undefined;
     });
@@ -1222,7 +1264,8 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     }
 
     const describeNsFn = ctx.newFunction('describeNamespace', (prefixHandle) => {
-      const prefix = String(dumpQjs(prefixHandle) ?? '');
+      if (hostCallbacksLocked || checkStopped()) return ctx.undefined;
+      const prefix = safeCoerceToString(dumpQjs(prefixHandle));
       const matches = params.toolDescriptors.filter(
         (d) => d.name.startsWith(`${prefix}.`) || d.name.startsWith(`${prefix}:`) || d.name.startsWith(`${prefix}_`),
       );
@@ -1256,10 +1299,13 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       return deferred.handle;
     };
     const callToolHostFn = ctx.newFunction('__gv_call_tool', (nameHandle, argsHandle) => {
-      if (disposed || checkStopped() || timedOut || aborted || hostOom) {
+      if (hostCallbacksLocked || disposed || checkStopped() || timedOut || aborted || hostOom) {
         return rejectDeferredImmediate('codemode execution stopped');
       }
-      const name = String(dumpQjs(nameHandle) ?? '');
+      const name = safeCoerceToString(dumpQjs(nameHandle));
+      if (hostCallbacksLocked || disposed || checkStopped() || timedOut || aborted || hostOom) {
+        return rejectDeferredImmediate('codemode execution stopped');
+      }
       if (name === 'codemode') {
         return rejectDeferredImmediate('Recursive codemode invocation is forbidden.');
       }
@@ -1270,6 +1316,9 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
         return rejectDeferredImmediate(`codemode total tool call limit (${CODEMODE_MAX_TOTAL_TOOL_CALLS}) exceeded.`);
       }
       const rawArgs = argsHandle ? dumpQjs(argsHandle) : {};
+      if (hostCallbacksLocked || disposed || checkStopped() || timedOut || aborted || hostOom) {
+        return rejectDeferredImmediate('codemode execution stopped');
+      }
       const argsObj: Record<string, unknown> =
         typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs)
           ? (rawArgs as Record<string, unknown>)
@@ -1380,7 +1429,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       let msg = '';
       try {
         if (!stoppedBeforeDump) {
-          msg = String(safeDumpQuickJS(ctx, proxyBootstrap.error));
+          msg = formatDumpedError(safeDumpQuickJS(ctx, proxyBootstrap.error));
         }
       } finally {
         proxyBootstrap.error.dispose();
@@ -1398,6 +1447,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     // 6. Evaluate guest code and pump async microtasks / host tool promises until settled
     const evalRes = ctx.evalCode(params.jsCode, '<codemode>');
     if (evalRes.error) {
+      hostCallbacksLocked = true;
       const stoppedBeforeDump = checkStopped() || timedOut || aborted;
       let dumped: unknown;
       try {
@@ -1441,6 +1491,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
             if (checkStopped() || timedOut || aborted) break;
             const job = runtime.executePendingJobs(1);
             if (job.error) {
+              hostCallbacksLocked = true;
               const stoppedBeforeDump = checkStopped() || timedOut || aborted;
               let dumped: unknown;
               try {
@@ -1516,6 +1567,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
         };
       }
       if (promiseState.type === 'rejected') {
+        hostCallbacksLocked = true;
         const stoppedBeforeDump = checkStopped() || timedOut || aborted;
         let dumped: unknown;
         try {
@@ -1539,6 +1591,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
         };
       }
       if (promiseState.type === 'fulfilled') {
+        hostCallbacksLocked = true;
         const stoppedBeforeDump = checkStopped() || timedOut || aborted;
         let val: unknown;
         try {
@@ -1560,6 +1613,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
           storeUpdates,
         };
       }
+      hostCallbacksLocked = true;
       const val = dumpQjs(resultHandle);
       if (checkStopped() || timedOut || aborted) {
         return makeStoppedResult();

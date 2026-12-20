@@ -1,23 +1,33 @@
 # Installation & Setup
 
-GoodVibes v4 runs on **Linux** and **macOS** (`x64` and `arm64`) and stores all runtime state under `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`).
+GoodVibes v4.0.0 runs on **Linux** and **macOS** (`x64` and `arm64`) and stores all runtime state under `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`).
 
 ```text
 ~/.goodvibes/
-  v3/       Archived v3 configuration (or legacy loose files before --archive-v3)
+  v3/       Archived v3 configuration (created via --archive-v3)
   v4/       GoodVibes v4 runtime state (goodvibes.db, secrets.enc, daemon.json, cache/, worktrees/)
   next/     Reserved exclusively for unreleased goodvibes-next development branches
 ```
 
 ---
 
-## Option 1: Install from a Git Checkout (Recommended for Developers)
+## Option 1: Install from a Release (Recommended)
+
+`scripts/install.sh` is POSIX `sh`-compatible with mandatory SHA-256 checksum verification and atomic binary swaps:
+
+```sh
+sh scripts/install.sh [--version <tag|latest>] [--bin-dir <path>] [--from-dir <local-release-dir>] [--yes]
+```
+
+---
+
+## Option 2: Install from a Git Checkout
 
 ### Prerequisites
 
 - [Bun](https://bun.sh) `>= 1.3.14`
 - Git
-- **Linux OS sandbox (recommended):** `bubblewrap` (`bwrap`)
+- **Linux OS sandbox (recommended):** `bubblewrap` (`bwrap`), with automatic Linux Landlock fallback on Landlock-enabled kernels
 - **Desktop shell only (optional):** Rust toolchain (`stable` + `clippy`), plus on Linux: `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `pkg-config`
 
 ### Install Shims
@@ -31,26 +41,17 @@ bun install
 
 This creates executable shims in `~/.local/bin` (override with `GOODVIBES_BIN_DIR`):
 
-- `goodvibes` — Unified interactive TUI & CLI (`apps/cli/src/index.ts`, with `goodvibes-agent` kept as a compatibility alias for `goodvibes --agent`)
+- `goodvibes` — Unified interactive TUI & CLI (`apps/cli/src/index.ts`)
+- `goodvibes-agent` — Compatibility alias for `goodvibes --agent` (`apps/cli/src/agent-alias.ts`)
 - `goodvibes-daemon` — Local background daemon server (`apps/daemon/src/index.ts`)
 
 Ensure `~/.local/bin` is on your `PATH`.
 
 ---
 
-## Option 2: Remote Release Installer
-
-For published releases, `scripts/install.sh` is POSIX `sh`-compatible with mandatory SHA-256 checksum verification and atomic binary swaps:
-
-```sh
-sh scripts/install.sh [--version <tag|latest>] [--bin-dir <path>] [--from-dir <local-release-dir>] [--yes]
-```
-
----
-
 ## First-Time Launch & Onboarding
 
-1. **Start the daemon** (or let `goodvibes` auto-start an embedded/local daemon):
+1. **Start the daemon** (or let `goodvibes` auto-start a local daemon):
    ```sh
    goodvibes daemon
    ```
@@ -62,10 +63,15 @@ sh scripts/install.sh [--version <tag|latest>] [--bin-dir <path>] [--from-dir <l
    ```sh
    goodvibes
    ```
-3. **Authenticate a provider or subscription:**
-   - Run `/login` (or `/providers`) inside the TUI to sign in via **OpenAI ChatGPT / Codex OAuth**, **GitHub Copilot Device Flow**, **Claude Code**, or to store an encrypted API key for any of the 53 built-in providers.
+3. **Or open the Local Web UI:**
+   ```sh
+   goodvibes web --port 4878 --open
+   ```
+   Opening `http://127.0.0.1:4878/` from a local browser connects automatically via loopback same-origin bootstrap without manually copying bearer tokens.
+4. **Authenticate a provider or subscription:**
+   - Run `/login` (or `/providers`) inside the TUI to sign in via **OpenAI ChatGPT / Codex OAuth**, **GitHub Copilot Device Flow**, **Claude Code**, or to store an encrypted API key for any of the **54 built-in providers** (or custom providers in `~/.goodvibes/v4/providers.json`).
    - Run `/model` to pick your default model (automatically persisted in `model.default` across restarts).
-   - Run `/setup` for the guided multi-topic Onboarding Wizard.
+   - Run `/setup` (or `goodvibes setup`) for the guided multi-topic Onboarding Wizard.
 
 ---
 
@@ -78,6 +84,7 @@ goodvibes service print      # Inspect the generated service unit/plist
 goodvibes service install    # Install the user service
 goodvibes service start      # Start the background daemon
 goodvibes service status     # Check daemon reachability and service status
+goodvibes service check      # Verify installed unit/plist health
 goodvibes service restart    # Restart after an upgrade
 goodvibes service stop       # Stop the service
 goodvibes service uninstall  # Remove the user service
@@ -101,6 +108,18 @@ bun run dev:web
 
 ---
 
+## Shell Completions
+
+Generate completions for Bash, Zsh, or Fish:
+
+```sh
+goodvibes completion bash
+goodvibes completion zsh
+goodvibes completion fish
+```
+
+---
+
 ## Environment Variables
 
 | Variable | Purpose |
@@ -119,7 +138,8 @@ bun run dev:web
 goodvibes status
 goodvibes doctor
 goodvibes doctor routing
-goodvibes doctor explain
+goodvibes doctor hooks
+goodvibes doctor explain "rm -rf build"
 goodvibes doctor --strict
 ```
 

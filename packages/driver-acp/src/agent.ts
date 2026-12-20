@@ -54,7 +54,7 @@ export type AcpPromptOutcome =
 
 export interface AcpHostTurnHandler {
   createSession(cwd: string, mcpServers?: readonly DriverMcpServerSpec[]): Promise<string>;
-  loadSession?(sessionId: string): Promise<boolean>;
+  loadSession?(sessionId: string, mcpServers?: readonly DriverMcpServerSpec[]): Promise<boolean>;
   closeSession?(sessionId: string): Promise<void>;
   cancelSession?(sessionId: string): Promise<void>;
   supportsHttpMcp?: boolean | undefined;
@@ -421,7 +421,7 @@ export function createAcpStdioHost(
               id,
               result: {
                 protocolVersion: negotiatedVer,
-                agentInfo: { name: 'GoodVibes', version: '4.0.0-alpha.1' },
+                agentInfo: { name: 'GoodVibes', version: '4.0.0' },
                 agentCapabilities: {
                   loadSession: Boolean(handler.loadSession),
                   promptCapabilities: {
@@ -478,14 +478,14 @@ export function createAcpStdioHost(
             if (id !== undefined) send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'sessionId is required' } });
             return;
           }
-          if (params['mcpServers'] !== undefined) {
-            const parsedMcp = parseSessionMcpServers(params['mcpServers'], Boolean(handler.supportsHttpMcp));
-            if (!parsedMcp.ok) {
-              if (id !== undefined) send({ jsonrpc: '2.0', id, error: { code: -32602, message: parsedMcp.message } });
-              return;
-            }
+          const parsedMcp = parseSessionMcpServers(params['mcpServers'], Boolean(handler.supportsHttpMcp));
+          if (!parsedMcp.ok) {
+            if (id !== undefined) send({ jsonrpc: '2.0', id, error: { code: -32602, message: parsedMcp.message } });
+            return;
           }
-          const loaded = handler.loadSession ? await handler.loadSession(sessionId) : false;
+          const loaded = handler.loadSession
+            ? await handler.loadSession(sessionId, parsedMcp.servers)
+            : false;
           if (disposed) {
             if (loaded && handler.closeSession) {
               await handler.closeSession(sessionId).catch(() => {});
@@ -509,12 +509,15 @@ export function createAcpStdioHost(
             }
             return;
           }
-          // Delete from knownSessions BEFORE awaiting async teardown to prevent concurrent session/prompt race
+          // Delete from knownSessions & activePrompts BEFORE awaiting async teardown so an immediate
+          // session/load + session/prompt is not blocked by the closing prompt's unwind window,
+          // and stale session/update notifications are suppressed immediately.
           knownSessions.delete(sessionId);
           const active = activePrompts.get(sessionId);
           if (active) {
             active.cancelled = true;
             active.abortController.abort();
+            activePrompts.delete(sessionId);
           }
           if (handler.cancelSession && active) {
             await handler.cancelSession(sessionId).catch(() => {});
@@ -577,12 +580,20 @@ export function createAcpStdioHost(
           };
           activePrompts.set(sessionId, state);
 
+          const isPromptLive = (): boolean =>
+            !disposed
+            && knownSessions.has(sessionId)
+            && !state.cancelled
+            && !state.abortController.signal.aborted
+            && activePrompts.get(sessionId) === state;
+
           try {
             const seenTools = new Set<string>();
             const outcome = await handler.runPrompt(
               sessionId,
               prompt,
               (delta) => {
+                if (!isPromptLive()) return;
                 send({
                   jsonrpc: '2.0',
                   method: 'session/update',
@@ -593,6 +604,7 @@ export function createAcpStdioHost(
                 });
               },
               (tool) => {
+                if (!isPromptLive()) return;
                 const isFirst = tool.isStart ?? !seenTools.has(tool.callId);
                 seenTools.add(tool.callId);
                 if (isFirst && (tool.status === 'pending' || tool.status === 'in_progress')) {
@@ -632,6 +644,7 @@ export function createAcpStdioHost(
               },
               {
                 onThinkingDelta: (thought) => {
+                  if (!isPromptLive()) return;
                   send({
                     jsonrpc: '2.0',
                     method: 'session/update',
@@ -651,18 +664,22 @@ export function createAcpStdioHost(
               },
             );
 
-            if (id !== undefined) {
-              if (outcome && outcome.outcome === 'failed') {
+            if (id !== undefined && !disposed) {
+              if (state.cancelled || state.abortController.signal.aborted || activePrompts.get(sessionId) !== state) {
+                send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
+              } else if (outcome && outcome.outcome === 'failed') {
                 const safeError = sanitizeDriverErrorText(outcome.error);
                 send({ jsonrpc: '2.0', id, error: { code: -32000, message: safeError || 'Prompt execution failed' } });
-              } else if (state.cancelled || state.abortController.signal.aborted || (outcome && outcome.outcome === 'cancelled')) {
+              } else if (outcome && outcome.outcome === 'cancelled') {
                 send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
               } else {
                 send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
               }
             }
           } finally {
-            activePrompts.delete(sessionId);
+            if (activePrompts.get(sessionId) === state) {
+              activePrompts.delete(sessionId);
+            }
           }
           return;
         }

@@ -83,10 +83,12 @@ export type { WorkspaceModalKind } from '../commands.ts';
 export type ActiveWorkspaceModal =
   | {
       readonly kind: 'context';
+      readonly sessionId?: string | undefined;
       scrollBack: number;
     }
   | {
       readonly kind: 'compaction';
+      readonly sessionId?: string | undefined;
       entries: readonly CompactionHistoryEntry[];
       selectedIndex: number;
     }
@@ -123,6 +125,7 @@ export type ActiveWorkspaceModal =
     }
   | {
       readonly kind: 'model';
+      readonly sessionId?: string | undefined;
       models: readonly ModelCatalogEntry[];
       providerNames: Readonly<Record<string, string>>;
       selectedProvider: string | null;
@@ -153,12 +156,14 @@ export type ActiveWorkspaceModal =
     }
   | {
       readonly kind: 'drivers';
+      readonly sessionId?: string | undefined;
       drivers: DriverModalEntry[];
       selectedIndex: number;
       statusNotice?: string | undefined;
     }
   | {
       readonly kind: 'permissions';
+      readonly sessionId?: string | undefined;
       tab: PermissionsTab;
       rules: PermissionRuleEntry[];
       neverRun: NeverRunEntry[];
@@ -171,6 +176,7 @@ export type ActiveWorkspaceModal =
   | {
       readonly kind: 'inspector';
       readonly resourceKind: ResourceInspectorModalKind;
+      readonly sessionId?: string | undefined;
       title: string;
       subtitle?: string | undefined;
       emptyMessage: string;
@@ -183,6 +189,7 @@ export type ActiveWorkspaceModal =
     }
   | {
       readonly kind: 'setup';
+      readonly sessionId?: string | undefined;
       topicIndex: number;
       selectedIndex: number;
       fieldsByTopic: Record<OnboardingTopic, OnboardingField[]>;
@@ -190,6 +197,7 @@ export type ActiveWorkspaceModal =
     }
   | {
       readonly kind: 'settings';
+      readonly sessionId?: string | undefined;
       entries: SettingsModalEntry[];
       query: string;
       selectedIndex: number;
@@ -230,6 +238,25 @@ export type ActiveWorkspaceModal =
       selectedIndex: number;
       statusNotice?: string | undefined;
     };
+
+export function isSessionScopedWorkspaceModal(wm: ActiveWorkspaceModal | null): boolean {
+  if (!wm) return false;
+  switch (wm.kind) {
+    case 'permissions':
+    case 'compaction':
+    case 'context':
+    case 'model':
+    case 'drivers':
+    case 'settings':
+    case 'setup':
+    case 'sessions':
+      return true;
+    case 'inspector':
+      return wm.resourceKind === 'checkpoints';
+    default:
+      return false;
+  }
+}
 
 export type TranscriptBlock =
   | { readonly kind: 'lines'; readonly lines: readonly string[]; renderedCount: number; readonly streamSegmentId?: number | undefined }
@@ -904,7 +931,7 @@ export function appendMarkdownBlock(s: TuiSessionState, markdownSource: string):
     syntaxHighlighter: s.syntaxHighlighter,
     inlineImages: false,
   });
-  const lines = pushRenderedLines(s, rendered);
+  const lines = pushRenderedLines(s, rendered, false, true);
   s.transcriptBlocks.push({ kind: 'markdown', source: markdownSource, renderedCount: lines.length });
   s.transcriptLines.push(...lines);
   pruneTranscriptOverflow(s);

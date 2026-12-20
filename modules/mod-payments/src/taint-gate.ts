@@ -5,6 +5,7 @@ import {
   type UntrustedContentLedger,
 } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
+import { registrableDomain } from './fill-card.ts';
 import { stripInvisibleFormatChars } from './money.ts';
 
 /**
@@ -167,22 +168,112 @@ export async function evaluatePaymentTaintWithLedger(input: {
     const extraSecrets = input.getExtraSecrets?.();
     const scrubField = (value: string | undefined): string | undefined =>
       value === undefined ? undefined : redactLocalText(value, extraSecrets);
-    const fields: Record<string, string | undefined> = {
+    const scrubbedSources = sources.map((src) => ({
+      ...src,
+      origin: redactLocalText(src.origin, extraSecrets),
+      text: redactLocalText(src.text, extraSecrets),
+    }));
+
+    const baseFields: Record<string, string | undefined> = {
       item: scrubField(intent.item),
       summary: scrubField(intent.summary),
       requestedMax: scrubField(intent.requestedMax),
     };
-    const exactMatchFields: string[] = [];
-    if (!intent.merchantDiscovered) {
-      fields['merchant'] = scrubField(intent.merchant);
-      fields['merchantDomain'] = scrubField(intent.merchantDomain);
-      fields['checkoutUrl'] = scrubField(intent.checkoutUrl);
-      exactMatchFields.push('merchant', 'merchantDomain', 'checkoutUrl');
+    const countNonEmptyFields = (fields: Readonly<Record<string, string | undefined>>): string[] =>
+      Object.keys(fields).filter((k) => {
+        const v = fields[k];
+        return typeof v === 'string' && stripInvisibleFormatChars(v).trim().length > 0;
+      });
+
+    if (intent.merchantDiscovered) {
+      const checkedFields = countNonEmptyFields(baseFields);
+      if (checkedFields.length === 0) {
+        return {
+          allowed: false,
+          origin: 'content',
+          requiresExplicitOwnerApproval: true,
+          reason: 'Refused content-initiated purchase: no non-empty purchase fields were available for untrusted-content derivation comparison.',
+          findings: [],
+          checkedFields: [],
+        };
+      }
+      const findings = await findContentTaint(baseFields, scrubbedSources, {
+        port: input.judgmentPort?.(),
+        exactMatchFields: [],
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+      input.signal?.throwIfAborted();
+      if (findings.length > 0) {
+        return {
+          allowed: false,
+          origin: 'content',
+          requiresExplicitOwnerApproval: true,
+          reason: describePaymentTaint(findings),
+          findings,
+          checkedFields,
+        };
+      }
+      return {
+        allowed: true,
+        origin: 'owner',
+        requiresExplicitOwnerApproval: true,
+        reason: null,
+        findings: [],
+        checkedFields,
+      };
     }
-    const checkedFields = Object.keys(fields).filter((k) => {
-      const v = fields[k];
-      return typeof v === 'string' && stripInvisibleFormatChars(v).trim().length > 0;
-    });
+
+    // Partition untrusted sources into:
+    // 1. Third-party sources (all non-browser surfaces like email/channels/calendar, AND any browser
+    //    origin on a different registrable domain): MUST check merchant, merchantDomain, and checkoutUrl
+    //    via exactMatchFields so third-party prompt injections can never name a merchant.
+    // 2. Same-merchant browser sources (`surface === 'browser'` on the exact same registrable domain):
+    //    Visiting the merchant's own checkout page via `mod-browser` inevitably records the merchant's
+    //    own URL/domain/name into `taintLedger`. Omit merchant/merchantDomain (and same-domain checkoutUrl)
+    //    from exactMatchFields against the merchant's own browser pages while STILL checking item, summary,
+    //    requestedMax (and any cross-domain checkoutUrl) against those pages so checkout never deadlocks
+    //    and on-page prompt injections remain blocked.
+    const targetRegDomain = intent.merchantDomain ? registrableDomain(intent.merchantDomain) : '';
+    const sameMerchantBrowserSources: typeof scrubbedSources = [];
+    const thirdPartySources: typeof scrubbedSources = [];
+    for (const src of scrubbedSources) {
+      if (
+        targetRegDomain.length > 0
+        && src.surface === 'browser'
+        && registrableDomain(src.origin) === targetRegDomain
+      ) {
+        sameMerchantBrowserSources.push(src);
+      } else {
+        thirdPartySources.push(src);
+      }
+    }
+
+    const fullFields: Record<string, string | undefined> = {
+      ...baseFields,
+      merchant: scrubField(intent.merchant),
+      merchantDomain: scrubField(intent.merchantDomain),
+      checkoutUrl: scrubField(intent.checkoutUrl),
+    };
+    const checkoutUrlRegDomain = intent.checkoutUrl ? registrableDomain(intent.checkoutUrl) : '';
+    const sameMerchantFields: Record<string, string | undefined> = {
+      ...baseFields,
+      ...(intent.checkoutUrl !== undefined && checkoutUrlRegDomain !== targetRegDomain
+        ? { checkoutUrl: scrubField(intent.checkoutUrl) }
+        : {}),
+    };
+    const sameMerchantExactFields =
+      intent.checkoutUrl !== undefined && checkoutUrlRegDomain !== targetRegDomain
+        ? ['checkoutUrl']
+        : [];
+
+    const checkedFieldSet = new Set<string>();
+    if (thirdPartySources.length > 0) {
+      for (const f of countNonEmptyFields(fullFields)) checkedFieldSet.add(f);
+    }
+    if (sameMerchantBrowserSources.length > 0) {
+      for (const f of countNonEmptyFields(sameMerchantFields)) checkedFieldSet.add(f);
+    }
+    const checkedFields = [...checkedFieldSet];
     if (checkedFields.length === 0) {
       return {
         allowed: false,
@@ -193,28 +284,54 @@ export async function evaluatePaymentTaintWithLedger(input: {
         checkedFields: [],
       };
     }
-    const scrubbedSources = sources.map((src) => ({
-      ...src,
-      origin: redactLocalText(src.origin, extraSecrets),
-      text: redactLocalText(src.text, extraSecrets),
-    }));
 
-    const findings = await findContentTaint(fields, scrubbedSources, {
-      port: input.judgmentPort?.(),
-      exactMatchFields,
-      ...(input.signal ? { signal: input.signal } : {}),
-    });
-    input.signal?.throwIfAborted();
+    if (thirdPartySources.length > 0) {
+      const thirdPartyFindings = await findContentTaint(fullFields, thirdPartySources, {
+        port: input.judgmentPort?.(),
+        exactMatchFields: ['merchant', 'merchantDomain', 'checkoutUrl'],
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+      input.signal?.throwIfAborted();
+      if (thirdPartyFindings.length > 0) {
+        return {
+          allowed: false,
+          origin: 'content',
+          requiresExplicitOwnerApproval: true,
+          reason: describePaymentTaint(thirdPartyFindings),
+          findings: thirdPartyFindings,
+          checkedFields,
+        };
+      }
+    }
 
-    if (findings.length > 0) {
-      return {
-        allowed: false,
-        origin: 'content',
-        requiresExplicitOwnerApproval: true,
-        reason: describePaymentTaint(findings),
-        findings,
-        checkedFields,
-      };
+    if (sameMerchantBrowserSources.length > 0) {
+      const sameMerchantChecked = countNonEmptyFields(sameMerchantFields);
+      if (sameMerchantChecked.length === 0) {
+        return {
+          allowed: false,
+          origin: 'content',
+          requiresExplicitOwnerApproval: true,
+          reason: 'Refused content-initiated purchase: no non-empty purchase fields were available for untrusted-content derivation comparison.',
+          findings: [],
+          checkedFields,
+        };
+      }
+      const sameMerchantFindings = await findContentTaint(sameMerchantFields, sameMerchantBrowserSources, {
+        port: input.judgmentPort?.(),
+        exactMatchFields: sameMerchantExactFields,
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+      input.signal?.throwIfAborted();
+      if (sameMerchantFindings.length > 0) {
+        return {
+          allowed: false,
+          origin: 'content',
+          requiresExplicitOwnerApproval: true,
+          reason: describePaymentTaint(sameMerchantFindings),
+          findings: sameMerchantFindings,
+          checkedFields,
+        };
+      }
     }
 
     return {

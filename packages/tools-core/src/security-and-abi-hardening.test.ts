@@ -1027,7 +1027,9 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
       const rgBigPem = await rgGrep.execute({ query: bigPemInner }, ctx);
       expect(rgBigPem.ok).toBe(true);
       expect(rgBigPem.output).not.toContain(bigPemInner);
-      expect(rgBigPem.output).toContain('[skipped: file exceeds redaction read limit]');
+      if (Bun.which('rg')) {
+        expect(rgBigPem.output).toContain('[skipped: file exceeds redaction read limit]');
+      }
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -21,7 +21,7 @@ import { handlePluginSubcommand } from './plugin-command.ts';
 import { installSshToolOverrides, parseSshTarget, SshToolShimClient } from './ssh-remote.ts';
 
 function makeTmpDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), prefix));
+  return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
 }
 
 function flushMicrotasks(): Promise<void> {
@@ -31,12 +31,14 @@ function flushMicrotasks(): Promise<void> {
 async function waitUntil(
   predicate: () => boolean,
   label = 'condition',
-  maxTicks = 4000,
+  timeoutMs = 5_000,
 ): Promise<void> {
-  for (let i = 0; i < maxTicks; i += 1) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
     if (predicate()) return;
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
+  if (predicate()) return;
   throw new Error(`Timed out waiting for ${label}`);
 }
 

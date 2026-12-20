@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { JudgmentPort, JudgmentResult, Questions } from '@goodvibes/judgment';
@@ -2453,7 +2453,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
 
   test('Wave 5B: worktree-backed Best-of-N provisioning, onPostTurn diff & verification, verifyAttempt RPC, and merge-first pickWinner', async () => {
     const db = new Database(':memory:');
-    const ws = mkdtempSync(join(tmpdir(), 'gv-contract-wt-'));
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'gv-contract-wt-')));
     try {
       const wt1Dir = join(ws, 'wt-1');
       const wt2Dir = join(ws, 'wt-2');
@@ -3778,7 +3778,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
 
   test('enforces critical stakes non-auto-act in judgeBestOfN, worktree=false in contracts.run for peers, onPostTurn pending reset & fixRounds, project-scoped unique sessionId, peer path redaction, and path caps/dedup', async () => {
     const db = new Database(':memory:');
-    const base = mkdtempSync(join(tmpdir(), 'gv-contract-r11-'));
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'gv-contract-r11-')));
     const repoDir = join(base, 'repo');
     const wtDir = join(base, 'wt-1');
     const branchName = 'gv/contract/r11-1';

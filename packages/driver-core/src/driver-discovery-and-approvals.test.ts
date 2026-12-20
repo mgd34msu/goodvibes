@@ -620,7 +620,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
     expect(combinedRes.approved).toBe(false);
 
     // resolveHarnessSandboxBinds honors options.env.HOME & case-insensitive claude_config_dir for claude-code AND acp
-    const envHome = mkdtempSync(join(tmpdir(), 'gv-env-home-'));
+    const envHome = realpathSync(mkdtempSync(join(tmpdir(), 'gv-env-home-')));
     try {
       const { mkdirSync } = await import('node:fs');
       const customCfg = join(envHome, 'custom-claude');

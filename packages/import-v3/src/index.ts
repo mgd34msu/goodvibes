@@ -2957,20 +2957,22 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
               if (isAbsolute(rawTarget)) {
                 // Prefer the longest matching registered project root containing `rawTarget`.
                 // NEVER fall back to `dirname(absTarget)` (prevents admitting `$HOME`, `~/.ssh`, `~/.aws`, or `tmpdir()`).
-                const absTarget = resolve(rawTarget);
+                const targetVariants = resolvePathVariants(rawTarget);
                 let bestMatch = '';
                 for (const projPath of existingByPath.keys()) {
                   const absProj = resolve(projPath);
-                  const relFromProj = relative(absProj, absTarget);
-                  if (
-                    relFromProj
-                    && relFromProj !== '..'
-                    && !relFromProj.startsWith(`..${sep}`)
-                    && !relFromProj.startsWith('../')
-                    && !isAbsolute(relFromProj)
-                    && absProj.length > bestMatch.length
-                  ) {
-                    bestMatch = absProj;
+                  for (const absTarget of targetVariants) {
+                    const relFromProj = relative(absProj, absTarget);
+                    if (
+                      relFromProj
+                      && relFromProj !== '..'
+                      && !relFromProj.startsWith(`..${sep}`)
+                      && !relFromProj.startsWith('../')
+                      && !isAbsolute(relFromProj)
+                      && absProj.length > bestMatch.length
+                    ) {
+                      bestMatch = absProj;
+                    }
                   }
                 }
                 if (!bestMatch) {

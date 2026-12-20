@@ -5330,7 +5330,8 @@ export class PolicyGate {
             } catch {
               return false;
             }
-            return this.pathMatchesPrefix(absWd, wsLex) && this.pathMatchesPrefix(realWd, wsReal);
+            return (this.pathMatchesPrefix(absWd, wsLex) || this.pathMatchesPrefix(absWd, wsReal))
+              && this.pathMatchesPrefix(realWd, wsReal);
           });
           if (!allWorkingDirsInside) continue;
         }

@@ -5,7 +5,8 @@
  * Without an embedded `<meta http-equiv="Content-Security-Policy">`, a `srcDoc` iframe
  * inherits the parent WebUI's CSP (which allows `connect-src 'self' https: wss:` and
  * external media/images). Hardening ensures untrusted HTML rendered via `srcDoc` cannot
- * exfiltrate data, hijack relative URLs via `<base>`, or inject weaker CSP `<meta>` tags.
+ * exfiltrate data, hijack relative URLs via `<base>`, redirect via `<meta http-equiv="refresh">`,
+ * or inject weaker/conflicting `<meta http-equiv="...">` directives.
  */
 
 export const MAX_SANDBOXED_HTML_BYTES = 2 * 1024 * 1024;
@@ -23,15 +24,694 @@ export class SandboxedHtmlTooLargeError extends Error {
   }
 }
 
-const META_TAG_RE = /<meta\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
-const META_CSP_HTTP_EQUIV_RE =
-  /\bhttp-equiv\s*=\s*(?:"[^"]*content-security-policy[^"]*"|'[^']*content-security-policy[^']*'|content-security-policy(?:-report-only)?(?=\s|\/|>|$))/i;
-const BASE_TAG_RE = /<\/?base\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+interface ParsedHtmlAttr {
+  readonly name: string;
+  readonly value: string;
+}
 
-const LEADING_WS_OR_COMMENT_RE = /^(?:\s+|<!--[\s\S]*?-->)+/;
-const DOCTYPE_RE = /^<!doctype\b[^>]*>/i;
-const HTML_OPEN_RE = /^<html\b(?:[^>"']|"[^"]*"|'[^']*')*>/i;
-const HEAD_OPEN_RE = /^<head\b(?:[^>"']|"[^"]*"|'[^']*')*>/i;
+interface ParsedHtmlTag {
+  readonly end: number;
+  readonly isEndTag: boolean;
+  readonly tagName: string;
+  readonly selfClosing: boolean;
+  readonly attrs: readonly ParsedHtmlAttr[];
+}
+
+const LEADING_DOCTYPE_RE = /^[ \t\n\f\r]*(<!doctype\b[^>]*>)/i;
+const MAX_STRIP_PASSES = 8;
+
+const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
+  amp: '&',
+  AMP: '&',
+  lt: '<',
+  LT: '<',
+  gt: '>',
+  GT: '>',
+  quot: '"',
+  QUOT: '"',
+  apos: "'",
+  hyphen: '-',
+  dash: '-',
+  minus: '-',
+  colon: ':',
+  Colon: ':',
+  semi: ';',
+  tab: '\t',
+  Tab: '\t',
+  newline: '\n',
+  NewLine: '\n',
+  nbsp: '\u00a0',
+  equals: '=',
+  Equal: '=',
+  sol: '/',
+  bsol: '\\',
+  num: '#',
+  percnt: '%',
+  lpar: '(',
+  rpar: ')',
+  comma: ',',
+  period: '.',
+  lowbar: '_',
+};
+
+const RAWTEXT_ELEMENTS = new Set([
+  'style',
+  'xmp',
+  'iframe',
+  'noembed',
+  'noframes',
+]);
+
+const RCDATA_ELEMENTS = new Set([
+  'textarea',
+  'title',
+]);
+
+// HTML5 §13.2.6.5 foreign-content breakout start tags
+const FOREIGN_BREAKOUT_TAGS = new Set([
+  'b', 'big', 'blockquote', 'body', 'br', 'center', 'code', 'dd', 'div', 'dl', 'dt',
+  'em', 'embed', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'hr', 'i', 'img', 'li',
+  'listing', 'menu', 'meta', 'nobr', 'ol', 'p', 'pre', 'ruby', 's', 'small', 'span',
+  'strong', 'strike', 'sub', 'sup', 'table', 'tt', 'u', 'ul', 'var',
+]);
+
+function isAsciiWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\f' || ch === '\r';
+}
+
+function isAsciiAlphaCode(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+function isAsciiDigitCode(code: number): boolean {
+  return code >= 0x30 && code <= 0x39;
+}
+
+function isAsciiHexDigitCode(code: number): boolean {
+  return (
+    isAsciiDigitCode(code)
+    || (code >= 0x41 && code <= 0x46)
+    || (code >= 0x61 && code <= 0x66)
+  );
+}
+
+function safeFromCodePoint(codePoint: number): string {
+  if (
+    !Number.isFinite(codePoint)
+    || codePoint <= 0
+    || codePoint > 0x10ffff
+    || (codePoint >= 0xd800 && codePoint <= 0xdfff)
+  ) {
+    return '\uFFFD';
+  }
+  return String.fromCodePoint(codePoint);
+}
+
+/**
+ * Decode HTML numeric (`&#...;`, `&#x...;`, with optional trailing `;`) and named
+ * character references cleanly in linear time without backtracking.
+ */
+export function decodeHtmlEntities(input: string): string {
+  if (!input.includes('&')) return input;
+  const len = input.length;
+  let out = '';
+  let i = 0;
+
+  while (i < len) {
+    const amp = input.indexOf('&', i);
+    if (amp === -1) {
+      out += input.slice(i);
+      break;
+    }
+    out += input.slice(i, amp);
+
+    if (amp + 1 >= len) {
+      out += '&';
+      break;
+    }
+
+    if (input[amp + 1] === '#') {
+      const next = input[amp + 2];
+      if (next === 'x' || next === 'X') {
+        let j = amp + 3;
+        while (j < len && isAsciiHexDigitCode(input.charCodeAt(j))) j += 1;
+        if (j > amp + 3) {
+          const cp = Number.parseInt(input.slice(amp + 3, j), 16);
+          out += safeFromCodePoint(cp);
+          i = j < len && input[j] === ';' ? j + 1 : j;
+          continue;
+        }
+      } else {
+        let j = amp + 2;
+        while (j < len && isAsciiDigitCode(input.charCodeAt(j))) j += 1;
+        if (j > amp + 2) {
+          const cp = Number.parseInt(input.slice(amp + 2, j), 10);
+          out += safeFromCodePoint(cp);
+          i = j < len && input[j] === ';' ? j + 1 : j;
+          continue;
+        }
+      }
+      out += '&';
+      i = amp + 1;
+      continue;
+    }
+
+    let j = amp + 1;
+    while (j < len && (isAsciiAlphaCode(input.charCodeAt(j)) || isAsciiDigitCode(input.charCodeAt(j)))) {
+      j += 1;
+    }
+    if (j > amp + 1 && j < len && input[j] === ';') {
+      const entityName = input.slice(amp + 1, j);
+      const resolved = NAMED_HTML_ENTITIES[entityName] ?? NAMED_HTML_ENTITIES[entityName.toLowerCase()];
+      if (resolved !== undefined) {
+        out += resolved;
+        i = j + 1;
+        continue;
+      }
+    }
+
+    out += '&';
+    i = amp + 1;
+  }
+
+  return out;
+}
+
+/**
+ * HTML5 §13.2.5.43–50 comment state machine: handles abrupt closings (`<!-->`, `<!--->`),
+ * standard closings (`-->`), and comment-end-bang closings (`--!>`).
+ */
+function scanHtmlCommentEnd(html: string, start: number): number {
+  const len = html.length;
+  let pos = start + 4; // right after '<!--'
+  if (pos >= len) return len;
+
+  // Comment start state
+  if (html[pos] === '>') return pos + 1;
+  let state: 'comment' | 'endDash' | 'end' | 'endBang' = 'comment';
+  if (html[pos] === '-') {
+    pos += 1;
+    if (pos >= len) return len;
+    // Comment start dash state
+    if (html[pos] === '>') return pos + 1;
+    if (html[pos] === '-') {
+      pos += 1;
+      state = 'end';
+    }
+  }
+
+  while (pos < len) {
+    const ch = html[pos]!;
+    if (state === 'comment') {
+      if (ch === '-') state = 'endDash';
+      pos += 1;
+    } else if (state === 'endDash') {
+      if (ch === '-') {
+        state = 'end';
+        pos += 1;
+      } else {
+        state = 'comment';
+        // reconsume
+      }
+    } else if (state === 'end') {
+      if (ch === '>') return pos + 1;
+      if (ch === '!') {
+        state = 'endBang';
+        pos += 1;
+      } else if (ch === '-') {
+        pos += 1;
+      } else {
+        state = 'comment';
+        // reconsume
+      }
+    } else {
+      // endBang
+      if (ch === '>') return pos + 1;
+      if (ch === '-') {
+        state = 'endDash';
+        pos += 1;
+      } else {
+        state = 'comment';
+        // reconsume
+      }
+    }
+  }
+
+  return len;
+}
+
+/**
+ * HTML5 §13.2.5.8 & §13.2.5.32–40 start/end tag & attribute tokenizer.
+ * Crucially, unquoted attribute values end ONLY at ASCII whitespace or `>` (quotes inside
+ * unquoted values such as `<meta x=a" http-equiv=refresh>` do NOT open quoted strings).
+ */
+function parseHtmlTag(html: string, start: number): ParsedHtmlTag {
+  const len = html.length;
+  let pos = start + 1;
+  let isEndTag = false;
+  if (pos < len && html[pos] === '/') {
+    isEndTag = true;
+    pos += 1;
+  }
+
+  const nameStart = pos;
+  while (pos < len) {
+    const ch = html[pos]!;
+    if (isAsciiWhitespace(ch) || ch === '/' || ch === '>') break;
+    pos += 1;
+  }
+  const tagName = html.slice(nameStart, pos).toLowerCase();
+  const attrs: ParsedHtmlAttr[] = [];
+  let selfClosing = false;
+
+  type AttrState =
+    | 'beforeName'
+    | 'name'
+    | 'afterName'
+    | 'beforeValue'
+    | 'doubleQuoted'
+    | 'singleQuoted'
+    | 'unquoted'
+    | 'afterQuoted'
+    | 'selfClosing';
+
+  let state: AttrState = 'beforeName';
+  let curName = '';
+  let curVal = '';
+
+  const flushAttr = (): void => {
+    if (curName.length > 0) {
+      attrs.push({ name: curName, value: curVal });
+      curName = '';
+      curVal = '';
+    }
+  };
+
+  while (pos < len) {
+    const ch = html[pos]!;
+
+    if (state === 'beforeName') {
+      if (isAsciiWhitespace(ch)) {
+        pos += 1;
+      } else if (ch === '/') {
+        state = 'selfClosing';
+        pos += 1;
+      } else if (ch === '>') {
+        pos += 1;
+        break;
+      } else {
+        curName = ch;
+        curVal = '';
+        state = 'name';
+        pos += 1;
+      }
+    } else if (state === 'selfClosing') {
+      if (ch === '>') {
+        selfClosing = true;
+        pos += 1;
+        break;
+      }
+      state = 'beforeName';
+      // reconsume
+    } else if (state === 'name') {
+      if (isAsciiWhitespace(ch)) {
+        state = 'afterName';
+        pos += 1;
+      } else if (ch === '=') {
+        state = 'beforeValue';
+        pos += 1;
+      } else if (ch === '/') {
+        flushAttr();
+        state = 'selfClosing';
+        pos += 1;
+      } else if (ch === '>') {
+        flushAttr();
+        pos += 1;
+        break;
+      } else {
+        curName += ch;
+        pos += 1;
+      }
+    } else if (state === 'afterName') {
+      if (isAsciiWhitespace(ch)) {
+        pos += 1;
+      } else if (ch === '=') {
+        state = 'beforeValue';
+        pos += 1;
+      } else if (ch === '/') {
+        flushAttr();
+        state = 'selfClosing';
+        pos += 1;
+      } else if (ch === '>') {
+        flushAttr();
+        pos += 1;
+        break;
+      } else {
+        flushAttr();
+        curName = ch;
+        curVal = '';
+        state = 'name';
+        pos += 1;
+      }
+    } else if (state === 'beforeValue') {
+      if (isAsciiWhitespace(ch)) {
+        pos += 1;
+      } else if (ch === '"') {
+        state = 'doubleQuoted';
+        pos += 1;
+      } else if (ch === "'") {
+        state = 'singleQuoted';
+        pos += 1;
+      } else if (ch === '>') {
+        flushAttr();
+        pos += 1;
+        break;
+      } else {
+        curVal = ch;
+        state = 'unquoted';
+        pos += 1;
+      }
+    } else if (state === 'doubleQuoted') {
+      if (ch === '"') {
+        flushAttr();
+        state = 'afterQuoted';
+        pos += 1;
+      } else {
+        curVal += ch;
+        pos += 1;
+      }
+    } else if (state === 'singleQuoted') {
+      if (ch === "'") {
+        flushAttr();
+        state = 'afterQuoted';
+        pos += 1;
+      } else {
+        curVal += ch;
+        pos += 1;
+      }
+    } else if (state === 'unquoted') {
+      if (isAsciiWhitespace(ch)) {
+        flushAttr();
+        state = 'beforeName';
+        pos += 1;
+      } else if (ch === '>') {
+        flushAttr();
+        pos += 1;
+        break;
+      } else {
+        curVal += ch;
+        pos += 1;
+      }
+    } else {
+      // afterQuoted
+      if (isAsciiWhitespace(ch)) {
+        state = 'beforeName';
+        pos += 1;
+      } else if (ch === '/') {
+        state = 'selfClosing';
+        pos += 1;
+      } else if (ch === '>') {
+        pos += 1;
+        break;
+      } else {
+        state = 'beforeName';
+        // reconsume missing-whitespace-between-attributes
+      }
+    }
+  }
+
+  flushAttr();
+  return { end: pos, isEndTag, tagName, selfClosing, attrs };
+}
+
+function matchesTagDelimiterAt(html: string, idx: number): boolean {
+  if (idx >= html.length) return false;
+  const ch = html[idx]!;
+  return isAsciiWhitespace(ch) || ch === '/' || ch === '>';
+}
+
+function matchesAsciiTagNameAt(html: string, idx: number, lowerTagName: string): boolean {
+  const n = lowerTagName.length;
+  if (idx + n > html.length) return false;
+  for (let k = 0; k < n; k += 1) {
+    let code = html.charCodeAt(idx + k);
+    if (code >= 0x41 && code <= 0x5a) code += 0x20;
+    if (code !== lowerTagName.charCodeAt(k)) return false;
+  }
+  return matchesTagDelimiterAt(html, idx + n);
+}
+
+/**
+ * Scan RAWTEXT / RCDATA content until the first matching `</tagName>` followed by
+ * ASCII whitespace, `/`, or `>` (HTML5 §13.2.5.14–16).
+ */
+function scanRawTextEnd(
+  html: string,
+  start: number,
+  lowerTagName: string,
+): { readonly contentEnd: number; readonly end: number } {
+  const len = html.length;
+  let pos = start;
+  while (pos < len) {
+    const lt = html.indexOf('</', pos);
+    if (lt === -1) return { contentEnd: len, end: len };
+    if (matchesAsciiTagNameAt(html, lt + 2, lowerTagName)) {
+      const closeTag = parseHtmlTag(html, lt);
+      return { contentEnd: lt, end: closeTag.end };
+    }
+    pos = lt + 2;
+  }
+  return { contentEnd: len, end: len };
+}
+
+/**
+ * HTML5 §13.2.5.17–29 script data / escaped / double-escaped scanner.
+ */
+function scanScriptDataEnd(html: string, start: number): number {
+  const len = html.length;
+  let pos = start;
+  let mode: 'normal' | 'escaped' | 'doubleEscaped' = 'normal';
+
+  while (pos < len) {
+    if (mode === 'normal') {
+      const lt = html.indexOf('<', pos);
+      if (lt === -1) return len;
+      if (html.startsWith('<!--', lt)) {
+        // HTML5 §13.2.5.21–24: after `<!--`, tokenizer is in script-data-escaped-dash-dash;
+        // `<!-->` and `<!--->` return immediately to normal script data state.
+        let after = lt + 4;
+        while (after < len && html[after] === '-') after += 1;
+        if (after < len && html[after] === '>') {
+          pos = after + 1;
+        } else {
+          mode = 'escaped';
+          pos = lt + 4;
+        }
+        continue;
+      }
+      if (html[lt + 1] === '/' && matchesAsciiTagNameAt(html, lt + 2, 'script')) {
+        return parseHtmlTag(html, lt).end;
+      }
+      pos = lt + 1;
+    } else if (mode === 'escaped') {
+      const ch = html[pos]!;
+      if (ch === '-' && html.startsWith('-->', pos)) {
+        mode = 'normal';
+        pos += 3;
+        continue;
+      }
+      if (ch === '<') {
+        if (html[pos + 1] === '/' && matchesAsciiTagNameAt(html, pos + 2, 'script')) {
+          return parseHtmlTag(html, pos).end;
+        }
+        if (matchesAsciiTagNameAt(html, pos + 1, 'script')) {
+          mode = 'doubleEscaped';
+          pos += 7;
+          continue;
+        }
+      }
+      pos += 1;
+    } else {
+      // doubleEscaped
+      const ch = html[pos]!;
+      if (ch === '-' && html.startsWith('-->', pos)) {
+        mode = 'normal';
+        pos += 3;
+        continue;
+      }
+      if (ch === '<' && html[pos + 1] === '/' && matchesAsciiTagNameAt(html, pos + 2, 'script')) {
+        mode = 'escaped';
+        pos += 8;
+        continue;
+      }
+      pos += 1;
+    }
+  }
+
+  return len;
+}
+
+function getMetaHttpEquivValue(attrs: readonly ParsedHtmlAttr[]): string | null {
+  for (const attr of attrs) {
+    const rawLower = attr.name.toLowerCase();
+    const decodedName = decodeHtmlEntities(attr.name).trim().toLowerCase();
+    if (
+      rawLower === 'http-equiv'
+      || decodedName === 'http-equiv'
+      || decodedName.replace(/[\u0000-\u0020]/g, '') === 'http-equiv'
+    ) {
+      return decodeHtmlEntities(attr.value).trim().toLowerCase();
+    }
+  }
+  return null;
+}
+
+function stripUnsafeTagsOnce(html: string): { readonly output: string; readonly changed: boolean } {
+  const len = html.length;
+  let out = '';
+  let changed = false;
+  let i = 0;
+  let foreignDepth = 0;
+
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      out += html.slice(i);
+      break;
+    }
+    if (lt > i) {
+      out += html.slice(i, lt);
+      i = lt;
+    }
+
+    if (i + 1 >= len) {
+      out += '<';
+      break;
+    }
+
+    const next = html[i + 1]!;
+
+    // Comment or markup declaration / DOCTYPE / bogus comment
+    if (next === '!') {
+      if (html.startsWith('<!--', i)) {
+        const end = scanHtmlCommentEnd(html, i);
+        out += html.slice(i, end);
+        i = end;
+        continue;
+      }
+      const gt = html.indexOf('>', i + 2);
+      const end = gt === -1 ? len : gt + 1;
+      out += html.slice(i, end);
+      i = end;
+      continue;
+    }
+
+    // Bogus comment `<?...>`
+    if (next === '?') {
+      const gt = html.indexOf('>', i + 2);
+      const end = gt === -1 ? len : gt + 1;
+      out += html.slice(i, end);
+      i = end;
+      continue;
+    }
+
+    // End tag or bogus comment `</...`
+    if (next === '/') {
+      if (i + 2 < len && isAsciiAlphaCode(html.charCodeAt(i + 2))) {
+        const tag = parseHtmlTag(html, i);
+        if (tag.tagName === 'base') {
+          out += ' ';
+          changed = true;
+          i = tag.end;
+          continue;
+        }
+        if (tag.tagName === 'svg' || tag.tagName === 'math') {
+          foreignDepth = Math.max(0, foreignDepth - 1);
+        }
+        out += html.slice(i, tag.end);
+        i = tag.end;
+        continue;
+      }
+      const gt = html.indexOf('>', i + 2);
+      const end = gt === -1 ? len : gt + 1;
+      out += html.slice(i, end);
+      i = end;
+      continue;
+    }
+
+    // Start tag `<[A-Za-z]...`
+    if (isAsciiAlphaCode(next.charCodeAt(0))) {
+      const tag = parseHtmlTag(html, i);
+      if (tag.tagName === 'base') {
+        out += ' ';
+        changed = true;
+        i = tag.end;
+        continue;
+      }
+      if (tag.tagName === 'meta' && getMetaHttpEquivValue(tag.attrs) !== null) {
+        if (foreignDepth > 0) foreignDepth = 0;
+        out += ' ';
+        changed = true;
+        i = tag.end;
+        continue;
+      }
+
+      out += html.slice(i, tag.end);
+      i = tag.end;
+
+      if ((tag.tagName === 'svg' || tag.tagName === 'math') && !tag.selfClosing) {
+        foreignDepth += 1;
+        continue;
+      }
+
+      if (foreignDepth > 0) {
+        if (FOREIGN_BREAKOUT_TAGS.has(tag.tagName)) {
+          foreignDepth = 0;
+        }
+        continue;
+      }
+
+      if (tag.selfClosing) continue;
+
+      if (tag.tagName === 'script') {
+        const end = scanScriptDataEnd(html, i);
+        out += html.slice(i, end);
+        i = end;
+      } else if (RAWTEXT_ELEMENTS.has(tag.tagName) || RCDATA_ELEMENTS.has(tag.tagName)) {
+        const res = scanRawTextEnd(html, i, tag.tagName);
+        out += html.slice(i, res.end);
+        i = res.end;
+      } else if (tag.tagName === 'noscript') {
+        // Handle `<noscript>` safely for both scripting-enabled (RAWTEXT closing at first
+        // `</noscript>`) and scripting-disabled parsers (strip forbidden tags inside body).
+        const res = scanRawTextEnd(html, i, 'noscript');
+        const inner = html.slice(i, res.contentEnd);
+        const innerStripped = stripUnsafeTagsOnce(inner);
+        if (innerStripped.changed) changed = true;
+        out += innerStripped.output;
+        out += html.slice(res.contentEnd, res.end);
+        i = res.end;
+      }
+      continue;
+    }
+
+    // Literal `<` not followed by tag/comment starter
+    out += '<';
+    i += 1;
+  }
+
+  return { output: out, changed };
+}
+
+function stripUnsafeSandboxedTags(html: string): string {
+  let current = html;
+  for (let pass = 0; pass < MAX_STRIP_PASSES; pass += 1) {
+    const next = stripUnsafeTagsOnce(current);
+    current = next.output;
+    if (!next.changed) break;
+  }
+  return current;
+}
 
 export function buildSandboxedSrcDocCsp(options?: {
   readonly allowForms?: boolean | undefined;
@@ -52,16 +732,11 @@ export function buildSandboxedSrcDocCsp(options?: {
   return directives.join('; ');
 }
 
-function advanceLeadingTrivia(html: string, start: number): number {
-  const slice = html.slice(start);
-  const match = LEADING_WS_OR_COMMENT_RE.exec(slice);
-  return match ? start + match[0].length : start;
-}
-
 /**
- * Enforce the client-side byte cap, strip any untrusted `<meta http-equiv="content-security-policy">`
- * and `<base>` tags, and prepend the authoritative strict CSP `<meta>` tag as the very first
- * element inside `<head>` (or at the document prologue if no `<head>` exists).
+ * Enforce the client-side byte cap, strip all untrusted `<base>` / `</base>` tags and all
+ * `<meta http-equiv=...>` tags via a deterministic HTML5-compliant scanner, and unconditionally
+ * prepend the authoritative strict CSP `<meta>` tag at index 0 (preserving only an optional
+ * leading UTF-8 BOM and at most one strict leading `<!doctype...>`).
  */
 export function hardenSandboxedSrcDocHtml(
   rawHtml: string,
@@ -73,9 +748,12 @@ export function hardenSandboxedSrcDocHtml(
     throw new SandboxedHtmlTooLargeError(byteLength, maxBytes);
   }
 
-  const stripped = rawHtml
-    .replace(META_TAG_RE, (tag) => (META_CSP_HTTP_EQUIV_RE.test(tag) ? '' : tag))
-    .replace(BASE_TAG_RE, '');
+  const withoutBom = rawHtml.startsWith('\uFEFF') ? rawHtml.slice(1) : rawHtml;
+  const doctypeMatch = LEADING_DOCTYPE_RE.exec(withoutBom);
+  const doctype = doctypeMatch?.[1] ?? '';
+  const bodyHtml = doctypeMatch ? withoutBom.slice(doctypeMatch[0].length) : withoutBom;
+
+  const stripped = stripUnsafeSandboxedTags(bodyHtml);
 
   const csp = buildSandboxedSrcDocCsp({
     allowForms: options?.allowForms,
@@ -83,22 +761,5 @@ export function hardenSandboxedSrcDocHtml(
   });
   const cspMetaTag = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
 
-  let cursor = advanceLeadingTrivia(stripped, 0);
-  const doctypeMatch = DOCTYPE_RE.exec(stripped.slice(cursor));
-  if (doctypeMatch) {
-    cursor += doctypeMatch[0].length;
-    cursor = advanceLeadingTrivia(stripped, cursor);
-  }
-  const htmlMatch = HTML_OPEN_RE.exec(stripped.slice(cursor));
-  if (htmlMatch) {
-    cursor += htmlMatch[0].length;
-    cursor = advanceLeadingTrivia(stripped, cursor);
-  }
-  const headMatch = HEAD_OPEN_RE.exec(stripped.slice(cursor));
-  if (headMatch) {
-    const insertAt = cursor + headMatch[0].length;
-    return `${stripped.slice(0, insertAt)}${cspMetaTag}${stripped.slice(insertAt)}`;
-  }
-
-  return `${stripped.slice(0, cursor)}${cspMetaTag}${stripped.slice(cursor)}`;
+  return `${doctype}${cspMetaTag}${stripped}`;
 }

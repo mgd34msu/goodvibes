@@ -536,4 +536,85 @@ describe('product-reach, never-run, commandPrefix, non-owner, ReDoS & source-scr
       });
     }
   });
+
+  test('curl and wget side-output flags writing run-by-itself targets require approval while stdout sentinel - is ignored', async () => {
+    await withTempWorkspace('gv-fetch-side-out-', async (ws, homeDir) => {
+      const origHome = process.env['HOME'];
+      process.env['HOME'] = homeDir;
+      try {
+        const gate = new PolicyGate();
+        const target = join(homeDir, '.bashrc');
+        const mutationCmds = [
+          `curl -D ${target} https://example.com`,
+          `curl -sD${target} https://example.com`,
+          `curl -c ${target} https://example.com`,
+          `curl -sc${target} https://example.com`,
+          `curl --dump-header ${target} https://example.com`,
+          `curl --dump-header=${target} https://example.com`,
+          `curl --cookie-jar ${target} https://example.com`,
+          `curl --cookie-jar=${target} https://example.com`,
+          `curl --etag-save ${target} https://example.com`,
+          `curl --etag-save=${target} https://example.com`,
+          `curl --trace ${target} https://example.com`,
+          `curl --trace=${target} https://example.com`,
+          `curl --trace-ascii ${target} https://example.com`,
+          `curl --trace-ascii=${target} https://example.com`,
+          `curl --stderr ${target} https://example.com`,
+          `curl --stderr=${target} https://example.com`,
+          `curl --alt-svc ${target} https://example.com`,
+          `curl --alt-svc=${target} https://example.com`,
+          `curl --hsts ${target} https://example.com`,
+          `curl --hsts=${target} https://example.com`,
+          `wget -O - -o ${target} https://example.com`,
+          `wget --spider -qo${target} https://example.com`,
+          `wget -O - -a ${target} https://example.com`,
+          `wget --spider -qa${target} https://example.com`,
+          `wget -O - --output-file ${target} https://example.com`,
+          `wget -O - --output-file=${target} https://example.com`,
+          `wget -O - --append-output ${target} https://example.com`,
+          `wget -O - --append-output=${target} https://example.com`,
+          `wget -O - --save-cookies ${target} https://example.com`,
+          `wget -O - --save-cookies=${target} https://example.com`,
+          `wget -O - --rejected-log ${target} https://example.com`,
+          `wget -O - --rejected-log=${target} https://example.com`,
+          `wget -O - --hsts-file ${target} https://example.com`,
+          `wget -O - --hsts-file=${target} https://example.com`,
+          `wget -O - --warc-file ${target} https://example.com`,
+          `wget -O - --warc-file=${target} https://example.com`,
+        ];
+        for (const cmd of mutationCmds) {
+          const res = await gate.evaluate({
+            sessionId: 'sess_fetch_side',
+            workspaceRoot: ws,
+            toolName: 'exec',
+            riskClass: 'exec',
+            summary: cmd,
+            command: cmd,
+            mode: 'just-vibes',
+          });
+          expect(res.action, `side-output write "${cmd}" must require approval`).toBe('ask');
+        }
+
+        // Stdout sentinel `-` must not trigger a false-positive run-by-itself mutation
+        for (const safeCmd of [
+          'curl -D - -c - --stderr - https://example.com',
+          'wget -O - -o - --save-cookies=- https://example.com',
+        ]) {
+          const res = await gate.evaluate({
+            sessionId: 'sess_fetch_stdout',
+            workspaceRoot: ws,
+            toolName: 'exec',
+            riskClass: 'exec',
+            summary: safeCmd,
+            command: safeCmd,
+            mode: 'just-vibes',
+          });
+          expect(res.action, `stdout sentinel "${safeCmd}" must not false-positive`).toBe('allow');
+        }
+      } finally {
+        if (origHome === undefined) delete process.env['HOME'];
+        else process.env['HOME'] = origHome;
+      }
+    });
+  });
 });

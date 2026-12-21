@@ -3,6 +3,7 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { PtyStreamWriter, type PendingPtyChunk } from '../lib/pty-hydration.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import {
   createTerminalBackend,
   readTerminalTheme,
@@ -11,17 +12,29 @@ import {
   type TerminalBackendPreference,
   type TerminalDisposable,
 } from '../lib/terminal-backend.ts';
+import { StepUpVerificationModal } from './Overlays.tsx';
 
 export function XtermTerminal(props: {
   readonly client: GoodVibesClient;
   readonly ptyId: string;
   readonly isNativePty?: boolean | undefined;
   readonly preferredBackend?: TerminalBackendPreference | undefined;
+  readonly createBackend?: typeof createTerminalBackend | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onSendToChat?: ((text: string) => void) | undefined;
   readonly onKill: (ptyId: string) => void;
 }) {
-  const { client, ptyId, isNativePty, preferredBackend = 'auto', onNotify, onSendToChat, onKill } = props;
+  const {
+    client,
+    ptyId,
+    isNativePty,
+    preferredBackend = 'auto',
+    createBackend = createTerminalBackend,
+    onNotify,
+    onSendToChat,
+    onKill,
+  } = props;
+  const { callWithStepUp, pendingPrompt, handleVerified, handleCancel, cancelAll } = useStepUpRpc(client);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const backendRef = useRef<TerminalBackend | null>(null);
   const exitedRef = useRef(false);
@@ -44,7 +57,7 @@ export function XtermTerminal(props: {
     let unsubState: (() => void) | null = null;
     let hydrateGen = 0;
 
-    void createTerminalBackend({
+    void createBackend({
       convertEol: isNativePty === false,
       theme: readTerminalTheme(),
       preference: preferredBackend,
@@ -77,7 +90,7 @@ export function XtermTerminal(props: {
         if (resizeTimer) clearTimeout(resizeTimer);
         resizeTimer = setTimeout(() => {
           if (!disposed && !exitedRef.current) {
-            void client.call('pty.resize', { ptyId, cols, rows }).catch(() => {});
+            void callWithStepUp('pty.resize', { ptyId, cols, rows }).catch(() => {});
           }
         }, 90);
       };
@@ -157,7 +170,7 @@ export function XtermTerminal(props: {
 
       dataDisposable = backend.onData((data) => {
         if (disposed || exitedRef.current || suppressingReplayOnData) return;
-        void client.call('pty.write', { ptyId, data }).catch((err) => {
+        void callWithStepUp('pty.write', { ptyId, data }).catch((err) => {
           if (!disposed && !isStepUpCancelledError(err)) {
             onNotify(errMsg(err), 'error');
           }
@@ -191,7 +204,13 @@ export function XtermTerminal(props: {
       backendRef.current?.dispose();
       backendRef.current = null;
     };
-  }, [client, ptyId, preferredBackend, onNotify]);
+  }, [client, callWithStepUp, createBackend, ptyId, preferredBackend, onNotify]);
+
+  useEffect(() => {
+    return () => {
+      cancelAll('Terminal switched before passkey step-up completed.');
+    };
+  }, [ptyId, cancelAll]);
 
   useEffect(() => {
     backendRef.current?.setConvertEol(isNativePty === false);
@@ -214,7 +233,7 @@ export function XtermTerminal(props: {
     if (exitedRef.current) return;
     const reqClient = client;
     const reqPtyId = ptyId;
-    void reqClient.call('pty.write', { ptyId: reqPtyId, data: seq }).catch((err) => {
+    void callWithStepUp('pty.write', { ptyId: reqPtyId, data: seq }).catch((err) => {
       if (
         mountedRef.current
         && activeClientRef.current === reqClient
@@ -275,6 +294,13 @@ export function XtermTerminal(props: {
         data-terminal-surface="true"
         data-terminal-backend={activeBackendKind}
         aria-label="Interactive VT100 terminal"
+      />
+      <StepUpVerificationModal
+        open={pendingPrompt !== null}
+        prompt={pendingPrompt}
+        client={client}
+        onCancel={handleCancel}
+        onVerified={handleVerified}
       />
     </div>
   );

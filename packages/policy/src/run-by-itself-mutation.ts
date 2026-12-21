@@ -28,6 +28,15 @@ import {
 import type { PolicyRequest } from './policy-types.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
 import { readTextFileBounded } from './command-expansion.ts';
+import {
+  CURL_SHORT_VALUE_FLAGS,
+  matchCurlSideOutputLongOpt,
+  matchWgetSideOutputLongOpt,
+  PATCH_LONG_VALUE_SPECS,
+  PATCH_SHORT_VALUE_FLAGS,
+  WGET_LONG_VALUE_FLAGS,
+  WGET_SHORT_VALUE_FLAGS,
+} from './run-by-itself-fetch-flags.ts';
 
 
 const RUN_BY_ITSELF_WRITER_PROGS: ReadonlySet<string> = new Set([
@@ -197,51 +206,6 @@ function extractSedWriteTargets(script: string): string[] {
   }
   return targets;
 }
-
-const CURL_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  'A', 'b', 'c', 'C', 'd', 'D', 'e', 'E', 'F', 'H', 'K', 'm', 'P', 'Q', 'r', 't', 'T', 'u', 'U', 'w', 'x', 'X', 'y', 'Y', 'z',
-]);
-
-const WGET_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  'o', 'a', 'i', 't', 'T', 'w', 'Q', 'l', 'A', 'R', 'D', 'I', 'X', 'U', 'e', 'B',
-]);
-
-const WGET_LONG_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  '--output-file', '--append-output', '--input-file', '--base', '--config', '--execute',
-  '--tries', '--timeout', '--dns-timeout', '--connect-timeout', '--read-timeout', '--wait',
-  '--waitretry', '--limit-rate', '--quota', '--user', '--password', '--http-user', '--http-password',
-  '--proxy-user', '--proxy-password', '--header', '--user-agent', '--referer', '--post-data',
-  '--post-file', '--method', '--body-data', '--body-file', '--accept', '--reject', '--domains',
-  '--exclude-domains', '--include-directories', '--exclude-directories', '--level', '--bind-address',
-  '--ca-certificate', '--ca-directory', '--certificate', '--private-key', '--load-cookies', '--save-cookies',
-  '--warc-file', '--warc-header', '--warc-max-size', '--warc-tempdir', '--warc-dedup',
-  '--hsts-file', '--rejected-log', '--default-page', '--progress', '--start-pos',
-  '--bind-dns-address', '--dns-servers', '--prefer-family', '--ftp-user', '--ftp-password',
-  '--secure-protocol', '--certificate-type', '--private-key-type', '--crl-file', '--pinnedpubkey',
-  '--ciphers', '--random-file', '--egd-file', '--compression', '--accept-regex', '--reject-regex',
-  '--regex-type', '--cut-dirs', '--restrict-file-names', '--local-encoding', '--remote-encoding',
-  '--retry-on-http-error', '--report-speed', '--backups', '--proxy', '--https-proxy', '--http-proxy',
-  '--ftp-proxy', '--use-askpass',
-]);
-
-const PATCH_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  'B', 'D', 'F', 'g', 'i', 'p', 'V', 'Y', 'z',
-]);
-
-const PATCH_LONG_VALUE_SPECS: ReadonlyArray<readonly [string, number]> = [
-  ['--input', 4],
-  ['--strip', 4],
-  ['--fuzz', 4],
-  ['--get', 3],
-  ['--ifdef', 4],
-  ['--prefix', 4],
-  ['--suffix', 4],
-  ['--version-control', 10],
-  ['--basename-prefix', 5],
-  ['--read-only', 5],
-  ['--quoting-style', 4],
-  ['--reject-format', 11],
-];
 
 const CP_MV_LN_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set(['S']);
 const INSTALL_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set(['g', 'm', 'o', 'S', 'Z']);
@@ -920,6 +884,7 @@ export function detectRunByItselfMutation(
                 urls.push(a);
                 continue;
               }
+              const curlSideOpt = matchCurlSideOutputLongOpt(a);
               if (a === '--output' && prog.args[i + 1] !== undefined) {
                 const nextIdx = ++i;
                 const target = prog.args[nextIdx]!;
@@ -927,6 +892,13 @@ export function detectRunByItselfMutation(
               } else if (a.startsWith('--output=')) {
                 const target = a.slice('--output='.length);
                 if (target !== '-') explicitOutputs.push({ value: target, built });
+              } else if (curlSideOpt !== null && !curlSideOpt.hasEq && prog.args[i + 1] !== undefined) {
+                const nextIdx = ++i;
+                const target = prog.args[nextIdx]!;
+                if (target && target !== '-') pushTarget(target, Boolean(prog.words[nextIdx + 1]?.built));
+              } else if (curlSideOpt !== null && curlSideOpt.hasEq) {
+                const target = curlSideOpt.eqValue ?? '';
+                if (target && target !== '-') pushTarget(target, built);
               } else if (a === '--output-dir' && prog.args[i + 1] !== undefined) {
                 const nextIdx = ++i;
                 outputDir = { value: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) };
@@ -954,6 +926,13 @@ export function detectRunByItselfMutation(
                       const next = prog.args[nextIdx]!;
                       if (next !== '-') explicitOutputs.push({ value: next, built: Boolean(prog.words[nextIdx + 1]?.built) });
                     }
+                    break;
+                  }
+                  if (ch === 'D' || ch === 'c') {
+                    const attached = a.slice(j + 1);
+                    const targetBuilt = attached.length > 0 ? built : Boolean(prog.words[i + 2]?.built);
+                    const target = attached.length > 0 ? attached : prog.args[++i];
+                    if (target && target !== '-') pushTarget(target, targetBuilt);
                     break;
                   }
                   if (ch === 'O') {
@@ -991,6 +970,7 @@ export function detectRunByItselfMutation(
               }
               const wgetOutOpt = matchLongOpt(a, '--output-document', 10);
               const wgetDirOpt = matchLongOpt(a, '--directory-prefix', 5);
+              const wgetSideOpt = matchWgetSideOutputLongOpt(a);
               if (matchesBoolLongOpt(a, '--spider', 4)) {
                 isSpider = true;
               } else if (matchesBoolLongOpt(a, '--no-spider', 7)) {
@@ -1012,6 +992,13 @@ export function detectRunByItselfMutation(
                   hasExplicitOutput = true;
                   pushTarget(target, built);
                 }
+              } else if (wgetSideOpt !== null && !wgetSideOpt.hasEq && prog.args[i + 1] !== undefined) {
+                const nextIdx = ++i;
+                const target = prog.args[nextIdx]!;
+                if (target && target !== '-') pushTarget(target, Boolean(prog.words[nextIdx + 1]?.built));
+              } else if (wgetSideOpt !== null && wgetSideOpt.hasEq) {
+                const target = wgetSideOpt.eqValue ?? '';
+                if (target && target !== '-') pushTarget(target, built);
               } else if (wgetDirOpt !== null && !wgetDirOpt.hasEq && prog.args[i + 1] !== undefined) {
                 const nextIdx = ++i;
                 outputDirs.push({ value: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
@@ -1032,6 +1019,13 @@ export function detectRunByItselfMutation(
                       hasExplicitOutput = true;
                       pushTarget(target, targetBuilt);
                     }
+                    break;
+                  }
+                  if (ch === 'o' || ch === 'a') {
+                    const attached = a.slice(j + 1);
+                    const targetBuilt = attached.length > 0 ? built : Boolean(prog.words[i + 2]?.built);
+                    const target = attached.length > 0 ? attached : prog.args[++i];
+                    if (target && target !== '-') pushTarget(target, targetBuilt);
                     break;
                   }
                   if (ch === 'P') {

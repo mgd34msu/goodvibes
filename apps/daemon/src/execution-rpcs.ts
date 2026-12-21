@@ -29,6 +29,7 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { readBoundedRedactedMcpResource } from './mcp-gateway.ts';
 import { applyNonOwnerPostureAndReclamp } from './non-owner-posture.ts';
 
 // ---------------------------------------------------------------------------
@@ -38,7 +39,6 @@ import { applyNonOwnerPostureAndReclamp } from './non-owner-posture.ts';
 
 const VALID_SERVER_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const VALID_VAULT_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
-const MAX_APP_HTML_BYTES = 2 * 1024 * 1024;
 
 function sanitizeWorkspaceRootForCaller(
   root: SessionWorkspaceRoot,
@@ -209,11 +209,22 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         sink.commit([{ sessionId: p.sessionId, event: { type: 'session.updated', session: updatedSession } }]);
       }
 
-      // Evict cached driver session so next turn launches with updated additionalWorkspaceRoots
+      const isNonOwner = applyNonOwnerPostureAndReclamp(
+        daemon,
+        p.sessionId,
+        caller,
+        'session.workspace.attach',
+        p.path,
+      );
+
+      // Evict cached driver session so next turn launches with updated additionalWorkspaceRoots and posture
       const ds = activeDriverSessions.get(p.sessionId);
       if (ds) {
         activeDriverSessions.delete(p.sessionId);
         await ds.session.stop().catch(() => {});
+      }
+      if (isNonOwner) {
+        await nativeDriver?.evictSession(p.sessionId).catch(() => {});
       }
 
       const stripPaths = shouldStripHostPathsForPrincipal(caller);
@@ -260,15 +271,26 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         sink.commit([{ sessionId: p.sessionId, event: { type: 'session.updated', session: updatedSession } }]);
       }
 
-      if (detached) {
+      const caller = requestPrincipalStorage.getStore();
+      const isNonOwner = applyNonOwnerPostureAndReclamp(
+        daemon,
+        p.sessionId,
+        caller,
+        'session.workspace.detach',
+        targetPath,
+      );
+
+      if (detached || isNonOwner) {
         const ds = activeDriverSessions.get(p.sessionId);
         if (ds) {
           activeDriverSessions.delete(p.sessionId);
           await ds.session.stop().catch(() => {});
         }
+        if (isNonOwner) {
+          await nativeDriver?.evictSession(p.sessionId).catch(() => {});
+        }
       }
 
-      const caller = requestPrincipalStorage.getStore();
       const stripPaths = shouldStripHostPathsForPrincipal(caller);
       const remaining = sink.listSessionWorkspaces(p.sessionId);
       return {
@@ -505,6 +527,23 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         summaryText = buildAutoBranchSummary(chain, secrets);
       }
 
+      const caller = requestPrincipalStorage.getStore();
+      const isNonOwner = applyNonOwnerPostureAndReclamp(
+        daemon,
+        p.sessionId,
+        caller,
+        'session.branch.summarize',
+        typeof p.summary === 'string' && p.summary.trim().length > 0 ? p.summary.trim() : summaryText,
+      );
+      if (isNonOwner) {
+        const ds = activeDriverSessions.get(p.sessionId);
+        if (ds) {
+          activeDriverSessions.delete(p.sessionId);
+          await ds.session.stop().catch(() => {});
+        }
+        await nativeDriver?.evictSession(p.sessionId).catch(() => {});
+      }
+
       const saved = sink.saveBranchSummary(
         {
           sessionId: p.sessionId,
@@ -517,7 +556,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       );
       return redactRpcOutputForPrincipal(
         { ok: true, summary: saved },
-        requestPrincipalStorage.getStore(),
+        caller,
         buildExportRedactionContext(),
       );
     }),
@@ -796,7 +835,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       if (decision.action !== 'allow') {
         throw new Error(`Policy denied mcp.apps.readResource: ${decision.reason}`);
       }
-      const res = await entry.client.readResource(p.uri.trim());
       const caller = requestPrincipalStorage.getStore();
       const redactionCtx = getPrincipalRedactionContext(caller, buildExportRedactionContext());
       const isRestricted = isRestrictedDevicePrincipal(caller);
@@ -804,37 +842,19 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         isRestricted
           ? redactExportText(raw, redactionCtx)
           : redactLocalText(raw, redactionCtx.secretValues);
-      let totalBytes = 0;
-      const contents = res.contents.map((c) => {
-        let nextText = c.text;
-        let nextBlob = c.blob;
-        if (typeof c.text === 'string') {
-          const textBytes = Buffer.byteLength(c.text, 'utf8');
-          totalBytes += textBytes;
-          if (textBytes > MAX_APP_HTML_BYTES || totalBytes > MAX_APP_HTML_BYTES) {
-            throw new Error('MCP App resource exceeds 2 MiB limit');
-          }
-          nextText = redactAppText(c.text);
-        }
-        if (typeof c.blob === 'string') {
-          const compactBase64 = c.blob.replace(/\s+/g, '');
-          if (Math.floor((compactBase64.length * 3) / 4) > MAX_APP_HTML_BYTES + 4) {
-            throw new Error('MCP App resource exceeds 2 MiB limit');
-          }
-          const decodedBuf = Buffer.from(compactBase64, 'base64');
-          totalBytes += decodedBuf.byteLength;
-          if (decodedBuf.byteLength > MAX_APP_HTML_BYTES || totalBytes > MAX_APP_HTML_BYTES) {
-            throw new Error('MCP App resource exceeds 2 MiB limit');
-          }
-          const redactedDecoded = redactAppText(decodedBuf.toString('utf8'));
-          nextBlob = Buffer.from(redactedDecoded, 'utf8').toString('base64');
-        }
-        return {
-          ...c,
-          ...(nextText !== undefined ? { text: nextText } : {}),
-          ...(nextBlob !== undefined ? { blob: nextBlob } : {}),
-        };
+      const readOut = await readBoundedRedactedMcpResource({
+        client: entry.client,
+        uri: p.uri.trim(),
+        redactText: redactAppText,
+        secretValues: redactionCtx.secretValues,
       });
+      if (!readOut.ok) {
+        if (readOut.code === 'PAYLOAD_TOO_LARGE') {
+          throw new Error('MCP App resource exceeds 2 MiB limit');
+        }
+        throw new Error(readOut.message);
+      }
+      const contents = readOut.contents;
       const query = new URLSearchParams({ uri: p.uri.trim(), ...(p.sessionId ? { sessionId: p.sessionId } : {}) });
       return {
         ok: true,

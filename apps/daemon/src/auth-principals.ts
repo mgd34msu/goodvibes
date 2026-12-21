@@ -763,7 +763,7 @@ export function authorizePrincipalSessionScope(
       if (!requestedSid) {
         return `Forbidden: user "${principal.userId}" must bind registered fleet nodes to an allowed session`;
       }
-      if (lookup?.resolveSessionProjectId && !isSessionInAllowedWorkspace(requestedSid)) {
+      if (!isSessionInAllowedWorkspace(requestedSid)) {
         return `Forbidden: user "${principal.userId}" cannot register fleet nodes for session "${requestedSid}" outside allowed workspaces`;
       }
       if (paramsObj && Object.prototype.hasOwnProperty.call(paramsObj, 'id') && paramsObj['id'] !== undefined) {
@@ -782,27 +782,27 @@ export function authorizePrincipalSessionScope(
             if (!existingSid) {
               return `Forbidden: user "${principal.userId}" cannot overwrite unscoped fleet node "${trimmedId}"`;
             }
-            if (lookup?.resolveSessionProjectId && !isSessionInAllowedWorkspace(existingSid)) {
+            if (!isSessionInAllowedWorkspace(existingSid)) {
               return `Forbidden: user "${principal.userId}" cannot overwrite fleet node "${trimmedId}" outside allowed workspaces`;
             }
           }
-          if (existingSid !== undefined && lookup?.resolveSessionProjectId && !isSessionInAllowedWorkspace(existingSid)) {
+          if (existingSid !== undefined && !isSessionInAllowedWorkspace(existingSid)) {
             return `Forbidden: user "${principal.userId}" cannot register fleet node "${trimmedId}" outside allowed workspaces`;
           }
           if (trimmedId.startsWith('session:')) {
             const idSid = trimmedId.slice('session:'.length).trim();
-            if (!idSid || (lookup?.resolveSessionProjectId && !isSessionInAllowedWorkspace(idSid))) {
+            if (!idSid || !isSessionInAllowedWorkspace(idSid)) {
               return `Forbidden: user "${principal.userId}" cannot register engine session fleet node "${trimmedId}"`;
             }
           }
           if (trimmedId.startsWith('sub_')) {
             const idSid = trimmedId.slice('sub_'.length).trim();
-            if (!idSid || (lookup?.resolveSessionProjectId && !isSessionInAllowedWorkspace(idSid))) {
+            if (!idSid || !isSessionInAllowedWorkspace(idSid)) {
               return `Forbidden: user "${principal.userId}" cannot register delegated fleet node "${trimmedId}"`;
             }
           }
           if (trimmedId.startsWith('turn_')) {
-            if (!existingSid || (lookup?.resolveSessionProjectId && !isSessionInAllowedWorkspace(existingSid))) {
+            if (!existingSid || !isSessionInAllowedWorkspace(existingSid)) {
               return `Forbidden: user "${principal.userId}" cannot register turn fleet node "${trimmedId}"`;
             }
           }
@@ -814,7 +814,7 @@ export function authorizePrincipalSessionScope(
           return `Forbidden: user "${principal.userId}" requires a valid parentId`;
         }
         const parentSid = resolveFleetNodeSessionIdWithFallback(parentId, lookup);
-        if (!parentSid || (lookup?.resolveSessionProjectId && !isSessionInAllowedWorkspace(parentSid))) {
+        if (!parentSid || !isSessionInAllowedWorkspace(parentSid)) {
           return `Forbidden: user "${principal.userId}" cannot attach to parent fleet node "${parentId}" outside allowed workspaces`;
         }
       }

@@ -207,6 +207,7 @@ export interface PluginHookCommandRequest {
   readonly payload: Readonly<Record<string, unknown>>;
   readonly timeoutMs: number;
   readonly requireOsContainment?: boolean | undefined;
+  readonly readOnlyCwd?: boolean | undefined;
 }
 
 export interface PluginHookCommandResult {

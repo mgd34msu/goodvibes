@@ -483,6 +483,25 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
         parentId: badParent,
       }, lookup)).not.toBeNull();
     }
+
+    // Fail-closed: omitting lookup or lookup.resolveSessionProjectId MUST deny fleet.register!
+    expect(authorizePrincipalSessionScope(wsUser, 'fleet.register', {
+      id: 'worker-a-1',
+      sessionId: 'sess-a',
+    })).not.toBeNull();
+    expect(authorizePrincipalSessionScope(wsUser, 'fleet.register', {
+      id: 'session:sess-a',
+      sessionId: 'sess-a',
+    }, {})).not.toBeNull();
+    expect(authorizePrincipalSessionScope(wsUser, 'fleet.register', {
+      id: 'sub_sess-a',
+      sessionId: 'sess-a',
+    }, {})).not.toBeNull();
+    expect(authorizePrincipalSessionScope(wsUser, 'fleet.register', {
+      id: 'worker-a-3',
+      sessionId: 'sess-a',
+      parentId: 'session:sess-a',
+    }, {})).not.toBeNull();
   });
 
   test('non-owner posture & live-global reclamp apply across branch.switch (evicting native driver), rewind, compaction.restore, fork, compact, and local + remote delegation', async () => {
@@ -1175,5 +1194,235 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     });
     expect(hugeTextRpc.body.ok).toBe(false);
     expect(hugeTextRpc.body.message ?? hugeTextRpc.body.error).toMatch(/2 MiB|2097152|exceeded maximum allowed size/i);
+  });
+
+  test('non-owner posture, live-global reclamp, and cached driver eviction apply on session.update, session.workspace.{attach,detach}, and session.branch.summarize', async () => {
+    const dir = makeTempDir('gv-posture-rem4-');
+    const dataDir = join(dir, 'data');
+    const wsA = join(dir, 'ws-a');
+    const wsB = join(dir, 'ws-b');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(wsA, { recursive: true });
+    mkdirSync(wsB, { recursive: true });
+
+    const nativeDriver = new TrackingNativeDriver({
+      tools: new ToolRegistry(),
+      env: { OPENAI_API_KEY: 'test-key-posture-rem4' },
+      fetchImpl: async () =>
+        Response.json({
+          id: 'chatcmpl-test',
+          object: 'chat.completion',
+          created: Math.floor(Date.now() / 1000),
+          model: 'gpt-4.1',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok-reply' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+    });
+
+    const idp = createOidcMockIdp();
+    const daemon = await startDaemon({
+      dataDir,
+      host: '127.0.0.1',
+      port: 0,
+      writeDiscoveryFile: false,
+      managedPolicy: null,
+      customDrivers: [nativeDriver],
+    });
+    activeDaemons.push(daemon);
+    const ownerAuth = { authorization: `Bearer ${daemon.token}` };
+    expect((await callRpc(daemon.url, ownerAuth, 'permissions.setMode', { mode: 'yolo' })).body.ok).toBe(true);
+
+    const projA = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'project.upsert', { name: 'WsA', path: wsA })).body.result!;
+    const projB = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'project.upsert', { name: 'WsB', path: wsB })).body.result!;
+    const devToken = await pairDeviceToken(daemon.url, daemon.token, ['session:read', 'session:write'], 'NonAdminMut', 'dev-rem4-1');
+    const devAuth = { authorization: `Bearer ${devToken}` };
+
+    expect((await callRpc(daemon.url, ownerAuth, 'auth.oidc.configure', {
+      enabled: true,
+      issuerUrl: idp.issuerBase,
+      clientId: 'gv-editor-ws',
+      clientSecret: 'test-oidc-editor',
+      redirectUri: `${daemon.url}/api/auth/oidc/callback`,
+      roleMapping: { editors: 'editor' },
+      defaultRole: 'viewer',
+      allowInsecureLoopback: true,
+    })).body.ok).toBe(true);
+    idp.setNextUser({ sub: 'u-ws-editor', email: 'editor@example.test', groups: ['editors'] });
+    const editorCookie = await idp.loginCookie(daemon.url);
+    const editorAuth = { cookie: editorCookie, origin: daemon.url };
+
+    const warmOwnerTurn = async (sid: string): Promise<void> => {
+      const done = waitForEvent(daemon.sink, (e) => e.sessionId === sid && e.event.type === 'turn.completed');
+      expect((await callRpc(daemon.url, ownerAuth, 'turn.send', { sessionId: sid, content: 'warm owner turn' })).body.ok).toBe(true);
+      await done;
+    };
+
+    // 1. session.update by non-admin device -> non-owner posture + reclamp + cached native driver eviction
+    const sUpdate = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
+      projectId: projA.id,
+      title: 'UpdateSess',
+      driverId: 'native',
+      model: 'openai/gpt-4.1',
+    })).body.result!;
+    await warmOwnerTurn(sUpdate.id);
+    const startsBeforeUpdate = nativeDriver.startCount;
+    expect((await callRpc(daemon.url, devAuth, 'session.update', {
+      sessionId: sUpdate.id,
+      title: 'Untrusted Renamed Title',
+    })).body.ok).toBe(true);
+    expect(daemon.engine.getSessionOverrides(sUpdate.id)?.turnInputParty?.party).toBe('other');
+    expect(daemon.engine.getSessionOverrides(sUpdate.id)?.permissionMode).toBe('jev-decides');
+    expect(readSessionCeiling(daemon.sink, sUpdate.id)?.permissionCeiling).toBe('jev-decides');
+    expect(daemon.sink.listExposures().some((e) => e.sessionId === sUpdate.id && e.surface === 'session.update')).toBe(true);
+    await warmOwnerTurn(sUpdate.id);
+    expect(nativeDriver.startCount).toBeGreaterThan(startsBeforeUpdate);
+
+    // 2. session.workspace.attach by non-owner OIDC editor -> non-owner posture + reclamp + driver eviction
+    const sAttach = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
+      projectId: projA.id,
+      title: 'AttachSess',
+      driverId: 'native',
+      model: 'openai/gpt-4.1',
+    })).body.result!;
+    await warmOwnerTurn(sAttach.id);
+    const startsBeforeAttach = nativeDriver.startCount;
+    expect((await callRpc(daemon.url, editorAuth, 'session.workspace.attach', {
+      sessionId: sAttach.id,
+      path: wsB,
+      projectId: projB.id,
+    })).body.ok).toBe(true);
+    expect(daemon.engine.getSessionOverrides(sAttach.id)?.turnInputParty?.party).toBe('other');
+    expect(daemon.sink.listExposures().some((e) => e.sessionId === sAttach.id && e.surface === 'session.workspace.attach')).toBe(true);
+    await warmOwnerTurn(sAttach.id);
+    expect(nativeDriver.startCount).toBeGreaterThan(startsBeforeAttach);
+
+    // 3. session.workspace.detach by non-owner OIDC editor -> non-owner posture + reclamp + driver eviction
+    const sDetach = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
+      projectId: projA.id,
+      title: 'DetachSess',
+      driverId: 'native',
+      model: 'openai/gpt-4.1',
+    })).body.result!;
+    expect((await callRpc(daemon.url, ownerAuth, 'session.workspace.attach', {
+      sessionId: sDetach.id,
+      path: wsB,
+      projectId: projB.id,
+    })).body.ok).toBe(true);
+    await warmOwnerTurn(sDetach.id);
+    const startsBeforeDetach = nativeDriver.startCount;
+    expect((await callRpc(daemon.url, editorAuth, 'session.workspace.detach', {
+      sessionId: sDetach.id,
+      path: wsB,
+    })).body.ok).toBe(true);
+    expect(daemon.engine.getSessionOverrides(sDetach.id)?.turnInputParty?.party).toBe('other');
+    expect(daemon.sink.listExposures().some((e) => e.sessionId === sDetach.id && e.surface === 'session.workspace.detach')).toBe(true);
+    await warmOwnerTurn(sDetach.id);
+    expect(nativeDriver.startCount).toBeGreaterThan(startsBeforeDetach);
+
+    // 4. session.branch.summarize by non-admin device -> non-owner posture + reclamp + cached native driver eviction
+    const sSumm = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
+      projectId: projA.id,
+      title: 'SummSess',
+      driverId: 'native',
+      model: 'openai/gpt-4.1',
+    })).body.result!;
+    await warmOwnerTurn(sSumm.id);
+    const summMsgs = daemon.sink.listMessages(sSumm.id);
+    expect(summMsgs.length).toBeGreaterThan(0);
+    const startsBeforeSumm = nativeDriver.startCount;
+    const summRes = await callRpc(daemon.url, devAuth, 'session.branch.summarize', {
+      sessionId: sSumm.id,
+      leafMessageId: summMsgs[summMsgs.length - 1]!.id,
+      summary: 'untrusted branch summary injection',
+    });
+    expect(summRes.body).toMatchObject({ ok: true });
+    expect(daemon.engine.getSessionOverrides(sSumm.id)?.turnInputParty?.party).toBe('other');
+    expect(daemon.engine.getSessionOverrides(sSumm.id)?.permissionMode).toBe('jev-decides');
+    expect(readSessionCeiling(daemon.sink, sSumm.id)?.permissionCeiling).toBe('jev-decides');
+    expect(daemon.sink.listExposures().some((e) => e.sessionId === sSumm.id && e.surface === 'session.branch.summarize')).toBe(true);
+    await warmOwnerTurn(sSumm.id);
+    expect(nativeDriver.startCount).toBeGreaterThan(startsBeforeSumm);
+  });
+
+  test('room-bound guest cannot enumerate or access sibling rooms sharing the same sessionId via rooms.list or rooms.get', async () => {
+    const dir = makeTempDir('gv-room-guest-iso-');
+    const dataDir = join(dir, 'data');
+    const wsDir = join(dir, 'ws');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(wsDir, { recursive: true });
+
+    const daemon = await startDaemon({
+      dataDir,
+      host: '127.0.0.1',
+      port: 0,
+      writeDiscoveryFile: false,
+      managedPolicy: null,
+    });
+    activeDaemons.push(daemon);
+    const ownerAuth = { authorization: `Bearer ${daemon.token}` };
+    const proj = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'project.upsert', { name: 'RoomIsoWS', path: wsDir })).body.result!;
+    const sess = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
+      projectId: proj.id,
+      title: 'SharedSession',
+      driverId: 'native',
+    })).body.result!;
+
+    // Create TWO rooms backed by the SAME sessionId
+    const roomA = (await callRpc<{ room: { id: string } }>(daemon.url, ownerAuth, 'rooms.create', {
+      title: 'Room Alpha',
+      projectId: proj.id,
+      sessionId: sess.id,
+    })).body.result!.room;
+    const roomB = (await callRpc<{ room: { id: string } }>(daemon.url, ownerAuth, 'rooms.create', {
+      title: 'Room Beta Private',
+      projectId: proj.id,
+      sessionId: sess.id,
+    })).body.result!.room;
+
+    // Create a room-bound share link for Room A (carrying BOTH sessionId and roomId!)
+    const roomShare = (await callRpc<{ token: string }>(daemon.url, ownerAuth, 'share.create', {
+      sessionId: sess.id,
+      roomId: roomA.id,
+      role: 'view',
+    })).body.result!;
+    const redeemRoom = await fetch(`${daemon.url}/api/share/redeem`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: roomShare.token }),
+    });
+    expect(redeemRoom.status).toBe(200);
+    const roomGuestCookie = redeemRoom.headers.get('set-cookie')?.split(';')[0] ?? '';
+    const roomGuestAuth = { cookie: roomGuestCookie, origin: daemon.url };
+
+    // rooms.list for Room A guest MUST ONLY include Room A and NEVER leak sibling Room B!
+    const listRes = await callRpc<{ rooms: Array<{ id: string; title: string }> }>(daemon.url, roomGuestAuth, 'rooms.list', {});
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.ok).toBe(true);
+    const listedIds = (listRes.body.result?.rooms ?? []).map((r) => r.id);
+    expect(listedIds).toEqual([roomA.id]);
+    expect(listedIds).not.toContain(roomB.id);
+
+    // rooms.get for sibling Room B MUST be forbidden!
+    const getSibling = await callRpc(daemon.url, roomGuestAuth, 'rooms.get', { roomId: roomB.id });
+    expect(getSibling.status).toBe(403);
+
+    // Session-only guest (no roomId) still sees session rooms
+    const sessShare = (await callRpc<{ token: string }>(daemon.url, ownerAuth, 'share.create', {
+      sessionId: sess.id,
+      role: 'view',
+    })).body.result!;
+    const redeemSess = await fetch(`${daemon.url}/api/share/redeem`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: sessShare.token }),
+    });
+    expect(redeemSess.status).toBe(200);
+    const sessGuestCookie = redeemSess.headers.get('set-cookie')?.split(';')[0] ?? '';
+    const sessGuestAuth = { cookie: sessGuestCookie, origin: daemon.url };
+    const sessListRes = await callRpc<{ rooms: Array<{ id: string }> }>(daemon.url, sessGuestAuth, 'rooms.list', {});
+    expect(sessListRes.body.ok).toBe(true);
+    const sessListedIds = (sessListRes.body.result?.rooms ?? []).map((r) => r.id);
+    expect(sessListedIds).toContain(roomA.id);
+    expect(sessListedIds).toContain(roomB.id);
   });
 });

@@ -576,21 +576,69 @@ export function buildSecurityCapabilitiesDescriptor(options: {
   };
 }
 
+function stripWinDevicePrefix(rawPath: string): string {
+  const slashNorm = rawPath.trim().replaceAll('/', '\\');
+  if (/^\\\\[?.]\\unc\\/i.test(slashNorm)) {
+    return `\\\\${slashNorm.slice(8)}`;
+  }
+  if (/^\\\\[?.]\\/.test(slashNorm)) {
+    return slashNorm.slice(4);
+  }
+  return slashNorm;
+}
+
+function stripWinSegmentTrailingDotsSpaces(seg: string): string {
+  if (seg === '.' || seg === '..') return seg;
+  return seg.replace(/[. ]+$/, '');
+}
+
 function isSensitiveWindowsGrantPath(rawPath: string): boolean {
-  const segments = rawPath
-    .trim()
-    .replaceAll('/', '\\')
+  const cleaned = stripWinDevicePrefix(rawPath);
+  const segments = cleaned
     .split('\\')
     .filter(Boolean)
-    .map((s) => s.toLowerCase());
+    .map((s) => stripWinSegmentTrailingDotsSpaces(s).toLowerCase());
   return segments.some((seg) => SENSITIVE_WINDOWS_SUBPATH_SEGMENTS.has(seg));
 }
 
 function normalizeWinAclCompare(rawPath: string): string {
-  const normalized = win32.normalize(rawPath.trim().replaceAll('/', '\\'));
-  const stripped = /^[a-zA-Z]:\\$/.test(normalized) || normalized === '\\'
-    ? normalized
-    : normalized.replace(/\\+$/, '');
+  const cleaned = stripWinDevicePrefix(rawPath);
+  const normalized = win32.normalize(cleaned);
+  let root = '';
+  let rest = normalized;
+  const uncMatch = /^(\\\\[^\\]+\\[^\\]+)(?:\\(.*))?$/.exec(normalized);
+  if (uncMatch?.[1]) {
+    root = uncMatch[1];
+    rest = uncMatch[2] ?? '';
+  } else {
+    const driveMatch = /^([a-zA-Z]:\\?)(.*)$/.exec(normalized);
+    if (driveMatch?.[1]) {
+      root = driveMatch[1];
+      rest = driveMatch[2] ?? '';
+    } else if (normalized.startsWith('\\')) {
+      root = '\\';
+      rest = normalized.slice(1);
+    }
+  }
+  const segs = rest
+    .split('\\')
+    .filter(Boolean)
+    .map((s) => stripWinSegmentTrailingDotsSpaces(s))
+    .filter(Boolean);
+  let rebuilt: string;
+  if (root) {
+    if (segs.length === 0) {
+      rebuilt = root;
+    } else {
+      rebuilt = root.endsWith('\\') ? `${root}${segs.join('\\')}` : `${root}\\${segs.join('\\')}`;
+    }
+  } else {
+    rebuilt = segs.join('\\');
+  }
+  const renorm = win32.normalize(rebuilt);
+  const stripped = /^[a-zA-Z]:\\$/.test(renorm) || renorm === '\\'
+    ? renorm
+    : renorm.replace(/\\+$/, '');
   return stripped.toLowerCase();
 }
 

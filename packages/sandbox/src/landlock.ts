@@ -11,6 +11,7 @@ import {
   FORBIDDEN_SYSTEM_PREFIXES,
   FORBIDDEN_SYSTEM_ROOTS,
   isPathAtOrInside,
+  isPathEqual,
   isPathStrictlyInside,
   isProtectedCoverRoot,
   isV4GoodVibesWorktreePath,
@@ -141,6 +142,7 @@ export function buildLandlockWrappedCommand(
       }
       return list;
     });
+  const expandedProductHomes = expandLandlockTargets(productHomes);
   const expandedDenied = expandLandlockTargets(deniedTargets);
   const expandedWriteDenied = [...expandedDenied, ...expandLandlockTargets(writeOnlyDeniedTargets)];
   if (
@@ -150,12 +152,21 @@ export function buildLandlockWrappedCommand(
     throw new Error(`Refused to sandbox command with working directory inside sensitive path (${realCwd}).`);
   }
 
-  const overlapsDenied = (candidate: string): boolean =>
-    expandedDenied.some((d) => !escapesRelative(relative(d, candidate)) || !escapesRelative(relative(candidate, d)));
+  const overlapsDenied = (candidate: string, allowV4WorktreeRo = false): boolean =>
+    expandedDenied.some((d) => {
+      if (
+        allowV4WorktreeRo
+        && expandedProductHomes.some((ph) => isPathEqual(d, ph))
+        && isPathStrictlyInside(candidate, d)
+      ) {
+        return false;
+      }
+      return !escapesRelative(relative(d, candidate)) || !escapesRelative(relative(candidate, d));
+    });
   const overlapsWriteDenied = (candidate: string): boolean =>
     expandedWriteDenied.some((d) => !escapesRelative(relative(d, candidate)) || !escapesRelative(relative(candidate, d)));
 
-  const isSafeLandlockExtra = (candidate: string, isWritable: boolean): boolean => {
+  const isSafeLandlockExtra = (candidate: string, isWritable: boolean, allowV4WorktreeRo = false): boolean => {
     const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
     if (
       norm === '/'
@@ -178,7 +189,7 @@ export function buildLandlockWrappedCommand(
       return false;
     }
     if (realHome && (norm === realHome || !escapesRelative(relative(norm, realHome)))) return false;
-    if (isWritable ? overlapsWriteDenied(norm) : overlapsDenied(norm)) return false;
+    if (isWritable ? overlapsWriteDenied(norm) : overlapsDenied(norm, allowV4WorktreeRo)) return false;
     if (isWritable && (norm === '/opt' || norm.startsWith('/opt/') || norm === '/nix' || norm.startsWith('/nix/'))) {
       return false;
     }
@@ -292,7 +303,10 @@ export function buildLandlockWrappedCommand(
     if (!rawRo || !rawRo.trim()) continue;
     const absRo = resolve(rawRo);
     const realRo = resolveRealOrParent(rawRo);
-    if (isSafeLandlockExtra(absRo, false) && isSafeLandlockExtra(realRo, false)) {
+    const allowV4WorktreeRo =
+      isV4GoodVibesWorktreePath(absRo, rawHome || realHome)
+      && isV4GoodVibesWorktreePath(realRo, rawHome || realHome);
+    if (isSafeLandlockExtra(absRo, false, allowV4WorktreeRo) && isSafeLandlockExtra(realRo, false, allowV4WorktreeRo)) {
       safeExtraRoPaths.push(realRo);
       if (existsSync(rawRo)) {
         roSet.add(realRo);

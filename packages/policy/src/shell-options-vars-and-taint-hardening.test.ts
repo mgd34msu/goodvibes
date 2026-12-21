@@ -510,8 +510,18 @@ describe('shell variable expansion, GNU/Git long-option abbreviations, askEach h
     expect(hasGitExecConfigText('git -c core.sshCommand="sh -c id" fetch')).toBe(true);
     expect(hasGitExecConfigText('git config --global core.hooksPath /tmp/h')).toBe(true);
     expect(hasSshExecOptText('ssh -o ProxyCommand="id" host')).toBe(true);
+    expect(hasSshExecOptText('ssh -4o ProxyCommand="id" host')).toBe(true);
+    expect(hasSshExecOptText('ssh -6oLocalCommand="id" host')).toBe(true);
+    expect(hasSshExecOptText('ssh -4no PermitLocalCommand=yes host')).toBe(true);
+    expect(hasSshExecOptText('ssh -qo ProxyCommand=id host')).toBe(true);
+    expect(hasSshExecOptText('ssh -4o StrictHostKeyChecking=no user@example.com')).toBe(false);
     expect(hasSshExecOptText('ssh user@127.0.0.1')).toBe(true);
     expect(hasSshConfigFileText('ssh -F /tmp/cfg host')).toBe(true);
+    expect(hasSshConfigFileText('ssh -4F /tmp/cfg host')).toBe(true);
+    expect(hasSshConfigFileText('ssh -6F/tmp/cfg host')).toBe(true);
+    expect(hasSshConfigFileText('ssh -4J bastion host')).toBe(true);
+    expect(hasSshConfigFileText('scp -6F /tmp/cfg a b')).toBe(true);
+    expect(hasSshConfigFileText('ssh -4 -p 2222 user@example.com')).toBe(false);
     expect(hasDockerHomeMountText('docker run -v /:/host alpine sh')).toBe(true);
     expect(hasDockerHomeMountText('docker run --mount type=bind,src=$HOME,dst=/h alpine')).toBe(true);
     expect(codeReferencesProc('cat("/proc/self/environ")')).toBe(true);

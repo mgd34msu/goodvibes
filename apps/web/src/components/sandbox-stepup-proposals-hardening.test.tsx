@@ -7,16 +7,17 @@ import {
   type ClientRoute,
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
-import type { OneUseSecretPromptRecord } from '@goodvibes/contracts';
+import type { OneUseSecretPromptRecord, SessionRecord } from '@goodvibes/contracts';
 import { DocumentSafetyLimitError, parsePdfDocument } from '../lib/document-parsers.ts';
 import { createGhosttyWasmTerminalBackend, isSafeSelfHostedWasmUrl } from '../lib/ghostty-terminal-backend.ts';
-import { readTerminalTheme } from '../lib/terminal-backend.ts';
+import { readTerminalTheme, type TerminalBackend, type TerminalBackendSelection } from '../lib/terminal-backend.ts';
 import {
   MAX_SANDBOXED_HTML_BYTES,
   SandboxedHtmlTooLargeError,
   buildSandboxedSrcDocCsp,
   hardenSandboxedSrcDocHtml,
 } from '../lib/sandbox-html-csp.ts';
+import { ChatView } from './ChatView.tsx';
 import { CredentialsAndAcpPanel } from './CredentialsAndAcpPanel.tsx';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
 import { McpAppFrame } from './McpAppFrame.tsx';
@@ -25,6 +26,7 @@ import { PluginPanelRenderer, type RenderedPluginPanel } from './PluginPanelRend
 import { PluginsManagerTab } from './PluginsManagerTab.tsx';
 import { SecretPromptModal } from './SecretPromptModal.tsx';
 import { SessionOpsPanel } from './SessionOpsPanel.tsx';
+import { XtermTerminal } from './XtermTerminal.tsx';
 
 function flushMicrotasks(): Promise<void> {
   return Promise.resolve()
@@ -74,6 +76,26 @@ class StepUpTestClient extends GoodVibesClient {
   override getActiveRoute(): ClientRoute { return this.stubRoute; }
   override getAuthToken(): string | undefined { return this.stubToken; }
   override subscribeEvents(): () => void { return () => {}; }
+  override subscribeState(): () => void { return () => {}; }
+  override async loadSessionDetail(sessionId: string): ReturnType<GoodVibesClient['loadSessionDetail']> {
+    this.calls.push({ method: 'loadSessionDetail', params: { sessionId } });
+    return {
+      session: {
+        id: sessionId,
+        projectId: 'proj_1',
+        title: 'Session',
+        driverId: 'native',
+        status: 'idle',
+        activeTurnId: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      messages: [],
+      queued: [],
+      checkpoints: [],
+      cursor: 0,
+    };
+  }
 
   override async call<T = unknown>(
     method: string,
@@ -297,6 +319,7 @@ class MiniElement extends MiniNode {
   getAttribute(k: string): string | null { return this.attrs.get(k.toLowerCase()) ?? null; }
   hasAttribute(k: string): boolean { return this.attrs.has(k.toLowerCase()); }
   focus(): void { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
+  scrollIntoView(): void {}
 
   querySelectorAll(selector: string): MiniElement[] {
     const out: MiniElement[] = [];
@@ -432,6 +455,13 @@ function toggleCheckbox(el: MiniElement, checked: boolean): void {
   }
 }
 
+function triggerLoad(el: MiniElement): void {
+  const onLoad = getReactProps(el)['onLoad'];
+  if (typeof onLoad === 'function') {
+    onLoad({ target: el, currentTarget: el });
+  }
+}
+
 function clickBtnByText(root: MiniElement, label: string): void {
   const target = root.querySelectorAll('button').find((b) => b.textContent.includes(label));
   if (!target) throw new Error(`Button containing "${label}" not found`);
@@ -544,7 +574,8 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     const metaIdx = hardened.indexOf('<meta http-equiv="Content-Security-Policy"');
     const titleIdx = hardened.indexOf('<title>Demo</title>');
     expect(headIdx).toBeGreaterThan(-1);
-    expect(metaIdx).toBe(headIdx + '<HEAD data-x="1">'.length);
+    expect(metaIdx).toBe(0);
+    expect(metaIdx).toBeLessThan(headIdx);
     expect(metaIdx).toBeLessThan(titleIdx);
 
     const noHead = hardenSandboxedSrcDocHtml('<base href="https://x.test/"><p>Fragment</p>');
@@ -1032,6 +1063,399 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
       expect(fetchCalls).toBe(0);
     } finally {
       globalThis.fetch = prevFetch;
+    }
+  });
+
+  test('McpAppFrame and PluginPanelRenderer detect unexpected second srcDoc onLoad navigation, tear down iframe, and ignore subsequent postMessage RPCs', async () => {
+    const { win, rootEl } = installMiniDom();
+    const notices: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];
+    const client = new StepUpTestClient(
+      {
+        'mcp.apps.readResource': () => ({
+          ok: true,
+          contents: [{ uri: 'ui://nav/app', mimeType: 'text/html', text: '<p>Initial Doc</p>' }],
+        }),
+      },
+      { token: 'gv_bearer_nav_test' },
+    );
+
+    const root = createRoot(toDomContainer(rootEl));
+    await act(async () => {
+      root.render(
+        <McpAppFrame
+          client={client}
+          serverId="nav"
+          resourceUri="ui://nav/app"
+          sessionId="sess_nav"
+          onNotify={(msg, tone) => notices.push({ msg, tone })}
+        />,
+      );
+      await flushMicrotasks();
+    });
+
+    const iframe = rootEl.querySelector('iframe')!;
+    expect(iframe).not.toBeNull();
+    const posted: Array<Record<string, unknown>> = [];
+    const fakeWin = { postMessage: (msg: Record<string, unknown>) => { posted.push(msg); } };
+    iframe.contentWindow = fakeWin;
+
+    // Initial srcDoc load (count = 1) permits postMessage RPCs normally
+    await act(async () => {
+      triggerLoad(iframe);
+      win.dispatchEvent(new MiniEvent('message', {
+        origin: 'null',
+        source: fakeWin,
+        data: { jsonrpc: '2.0', id: 1, method: 'ui/initialize', params: {} },
+      }));
+      await flushMicrotasks();
+    });
+    expect(posted).toHaveLength(1);
+    expect(posted[0]?.['id']).toBe(1);
+
+    // Unexpected second load (count = 2) indicates self-navigation -> tear down iframe, show error banner, ignore postMessage
+    await act(async () => {
+      triggerLoad(iframe);
+      await flushMicrotasks();
+    });
+    expect(rootEl.querySelector('iframe')).toBeNull();
+    expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
+    expect(notices.some((n) => n.tone === 'error' && n.msg.includes('navigation'))).toBe(true);
+
+    // Subsequent postMessage RPCs from the navigated frame are ignored
+    const prevCalls = client.calls.length;
+    await act(async () => {
+      win.dispatchEvent(new MiniEvent('message', {
+        origin: 'null',
+        source: fakeWin,
+        data: { jsonrpc: '2.0', id: 2, method: 'ui/initialize', params: {} },
+      }));
+      win.dispatchEvent(new MiniEvent('message', {
+        origin: 'null',
+        source: fakeWin,
+        data: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'danger', arguments: {} } },
+      }));
+      await flushMicrotasks();
+    });
+    expect(posted).toHaveLength(1);
+    expect(client.calls.length).toBe(prevCalls);
+    expect(rootEl.querySelector('[data-testid="mcp-app-tool-confirm"]')).toBeNull();
+
+    // Sibling surface: PluginPanelRenderer srcDoc second onLoad tears down iframe and shows alert
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = Object.assign(
+      async (): Promise<Response> => new Response('<p>Plugin View</p>', { status: 200 }),
+      { preconnect: () => {} },
+    );
+    try {
+      const panel: RenderedPluginPanel = { pluginId: 'p1', id: 'nav-panel', title: 'Nav Panel', hasUiHtml: true };
+      await act(async () => {
+        root.render(<PluginPanelRenderer panel={panel} client={client} httpBaseUrl="http://127.0.0.1:4878" />);
+        await flushMicrotasks();
+      });
+      const plugFrame = rootEl.querySelector('iframe')!;
+      expect(plugFrame).not.toBeNull();
+      await act(async () => {
+        triggerLoad(plugFrame);
+        await flushMicrotasks();
+      });
+      expect(rootEl.querySelector('iframe')).not.toBeNull();
+      await act(async () => {
+        triggerLoad(plugFrame);
+        await flushMicrotasks();
+      });
+      expect(rootEl.querySelector('iframe')).toBeNull();
+      expect(rootEl.textContent).toContain('Blocked unexpected plugin view iframe navigation');
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+
+    await act(async () => { root.unmount(); });
+  });
+
+  test('ChatView handles 428 STEP_UP_REQUIRED on queue.edit, queue.delete, and retryFailedTurn with a raw unproxied client', async () => {
+    installFakeWebAuthn();
+    const { win, rootEl } = installMiniDom();
+
+    const session: SessionRecord = {
+      id: 'sess_stepup_chat',
+      projectId: 'proj_1',
+      title: 'StepUp Chat',
+      driverId: 'native',
+      status: 'idle',
+      activeTurnId: null,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const state: ClientRuntimeState = {
+      ...createInitialClientState(),
+      connection: 'connected',
+      sessions: [session],
+      messagesBySession: {
+        [session.id]: [
+          {
+            id: 'msg_u1',
+            sessionId: session.id,
+            role: 'user',
+            content: 'Run deployment check',
+            deliveryState: 'sent',
+            createdAt: 1001,
+            updatedAt: 1001,
+          },
+          {
+            id: 'msg_a1',
+            sessionId: session.id,
+            role: 'assistant',
+            content: 'Error: 503 service unavailable',
+            deliveryState: 'failed',
+            createdAt: 1002,
+            updatedAt: 1002,
+          },
+        ],
+      },
+      queuedBySession: {
+        [session.id]: [
+          {
+            id: 'q_item_1',
+            sessionId: session.id,
+            content: 'Follow-up prompt',
+            position: 0,
+            createdAt: 1003,
+          },
+        ],
+      },
+    };
+
+    const rawClient = new StepUpTestClient({
+      'queue.edit': (_params, opts) => {
+        if (!opts?.stepUpAssertion) throw makeStepUpError('queue.edit');
+        return { ok: true };
+      },
+      'queue.delete': (_params, opts) => {
+        if (!opts?.stepUpAssertion) throw makeStepUpError('queue.delete');
+        return { ok: true };
+      },
+      'session.rewind': (_params, opts) => {
+        if (!opts?.stepUpAssertion) throw makeStepUpError('session.rewind');
+        return { ok: true };
+      },
+      'turn.send': (_params, opts) => {
+        if (!opts?.stepUpAssertion) throw makeStepUpError('turn.send');
+        return { ok: true };
+      },
+    });
+
+    const notices: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];
+    const root = createRoot(toDomContainer(rootEl));
+    await act(async () => {
+      root.render(
+        <ChatView
+          client={rawClient}
+          state={state}
+          activeSession={session}
+          activeCwd="/tmp/work"
+          reasoningEffort="medium"
+          onChangeReasoningEffort={() => {}}
+          onSlashCommand={async () => false}
+          onNotify={(msg, tone) => notices.push({ msg, tone })}
+          onSelectSession={() => {}}
+          onEnsureSession={async () => session.id}
+          onOpenSettings={() => {}}
+          onOpenInspectorTab={() => {}}
+        />,
+      );
+      await flushMicrotasks();
+    });
+
+    // 1. queue.edit -> 428 -> StepUpVerificationModal -> retried with assertion
+    await act(async () => {
+      const queuedTray = rootEl.querySelector('section[aria-label="Queued follow-up messages"]')!;
+      clickBtnByText(queuedTray, 'Edit');
+      await flushMicrotasks();
+    });
+    const queuedTrayAfterEdit = rootEl.querySelector('section[aria-label="Queued follow-up messages"]')!;
+    const queueInput = queuedTrayAfterEdit.querySelector('input')!;
+    await act(async () => {
+      changeInput(queueInput, 'Updated follow-up prompt');
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      clickBtnByText(queuedTrayAfterEdit, 'Save');
+      await flushMicrotasks();
+    });
+    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+    await act(async () => {
+      clickBtnByText(win.document.body, 'Verify with Passkey');
+      await flushMicrotasks();
+    });
+    const queueEditCalls = rawClient.calls.filter((c) => c.method === 'queue.edit');
+    expect(queueEditCalls).toHaveLength(2);
+    expect(queueEditCalls[1]?.params).toEqual({
+      sessionId: session.id,
+      itemId: 'q_item_1',
+      content: 'Updated follow-up prompt',
+    });
+    expect(queueEditCalls[1]?.options?.stepUpAssertion).toBeTruthy();
+
+    // 2. queue.delete -> 428 -> StepUpVerificationModal -> retried with assertion
+    await act(async () => {
+      const queuedTray = rootEl.querySelector('section[aria-label="Queued follow-up messages"]')!;
+      clickBtnByText(queuedTray, 'Remove');
+      await flushMicrotasks();
+    });
+    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+    await act(async () => {
+      clickBtnByText(win.document.body, 'Verify with Passkey');
+      await flushMicrotasks();
+    });
+    const queueDeleteCalls = rawClient.calls.filter((c) => c.method === 'queue.delete');
+    expect(queueDeleteCalls).toHaveLength(2);
+    expect(queueDeleteCalls[1]?.params).toEqual({
+      sessionId: session.id,
+      itemId: 'q_item_1',
+    });
+    expect(queueDeleteCalls[1]?.options?.stepUpAssertion).toBeTruthy();
+
+    // 3. retryFailedTurn (session.rewind + turn.send) -> 428 -> StepUpVerificationModal -> both retried with assertion
+    await act(async () => {
+      clickBtnByText(rootEl, 'Retry');
+      await flushMicrotasks();
+    });
+    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+    await act(async () => {
+      clickBtnByText(win.document.body, 'Verify with Passkey');
+      await flushMicrotasks();
+    });
+    // Now turn.send also triggers 428 step-up
+    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+    await act(async () => {
+      clickBtnByText(win.document.body, 'Verify with Passkey');
+      await flushMicrotasks();
+    });
+    const rewindCalls = rawClient.calls.filter((c) => c.method === 'session.rewind');
+    const sendCalls = rawClient.calls.filter((c) => c.method === 'turn.send');
+    expect(rewindCalls).toHaveLength(2);
+    expect(rewindCalls[1]?.options?.stepUpAssertion).toBeTruthy();
+    expect(sendCalls).toHaveLength(2);
+    expect(sendCalls[1]?.options?.stepUpAssertion).toBeTruthy();
+    expect(notices.some((n) => n.tone === 'error')).toBe(false);
+
+    await act(async () => { root.unmount(); });
+  });
+
+  test('XtermTerminal handles 428 STEP_UP_REQUIRED on pty.write (shortcut & onData) and pty.resize with a raw unproxied client', async () => {
+    installFakeWebAuthn();
+    const { win, rootEl } = installMiniDom();
+
+    let capturedOnData: ((data: string) => void) | null = null;
+    const fakeBackend: TerminalBackend = {
+      kind: 'xterm',
+      cols: 100,
+      rows: 30,
+      open: () => {},
+      fit: () => ({ cols: 100, rows: 30 }),
+      focus: () => {},
+      setTheme: () => {},
+      setConvertEol: () => {},
+      reset: () => {},
+      write: (_chunk: string, cb?: () => void) => { cb?.(); },
+      onData: (listener) => {
+        capturedOnData = listener;
+        return { dispose: () => { capturedOnData = null; } };
+      },
+      extractRecentText: () => '',
+      dispose: () => {},
+    };
+    const fakeCreateBackend = async (): Promise<TerminalBackendSelection> => ({ backend: fakeBackend });
+
+    const scheduledTimers: Array<() => void> = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    (globalThis as Record<string, unknown>)['setTimeout'] = (fn: () => void) => {
+      scheduledTimers.push(fn);
+      return scheduledTimers.length;
+    };
+    (globalThis as Record<string, unknown>)['clearTimeout'] = () => {};
+
+    const rawClient = new StepUpTestClient({
+      'pty.buffer': () => ({ buffer: 'ready$ ', totalChars: 7 }),
+      'pty.resize': (_params, opts) => {
+        if (!opts?.stepUpAssertion) throw makeStepUpError('pty.resize');
+        return { ok: true };
+      },
+      'pty.write': (_params, opts) => {
+        if (!opts?.stepUpAssertion) throw makeStepUpError('pty.write');
+        return { ok: true };
+      },
+    });
+
+    const notices: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];
+    const root = createRoot(toDomContainer(rootEl));
+    try {
+      await act(async () => {
+        root.render(
+          <XtermTerminal
+            client={rawClient}
+            ptyId="pty_stepup_1"
+            createBackend={fakeCreateBackend}
+            onNotify={(msg, tone) => notices.push({ msg, tone })}
+            onKill={() => {}}
+          />,
+        );
+        await flushMicrotasks();
+      });
+
+      // 1. Trigger deterministic resize timer -> pty.resize 428 -> StepUpVerificationModal -> verified retry
+      expect(scheduledTimers.length).toBeGreaterThan(0);
+      await act(async () => {
+        const timerFn = scheduledTimers.pop()!;
+        timerFn();
+        await flushMicrotasks();
+      });
+      expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+      await act(async () => {
+        clickBtnByText(win.document.body, 'Verify with Passkey');
+        await flushMicrotasks();
+      });
+      const resizeCalls = rawClient.calls.filter((c) => c.method === 'pty.resize');
+      expect(resizeCalls).toHaveLength(2);
+      expect(resizeCalls[1]?.params).toEqual({ ptyId: 'pty_stepup_1', cols: 100, rows: 30 });
+      expect(resizeCalls[1]?.options?.stepUpAssertion).toBeTruthy();
+
+      // 2. Shortcut button Ctrl+C -> pty.write 428 -> StepUpVerificationModal -> verified retry
+      await act(async () => {
+        clickBtnByText(rootEl, 'Ctrl+C');
+        await flushMicrotasks();
+      });
+      expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+      await act(async () => {
+        clickBtnByText(win.document.body, 'Verify with Passkey');
+        await flushMicrotasks();
+      });
+
+      // 3. Interactive terminal onData -> pty.write 428 -> StepUpVerificationModal -> verified retry
+      expect(capturedOnData).not.toBeNull();
+      await act(async () => {
+        capturedOnData!('ls\n');
+        await flushMicrotasks();
+      });
+      expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+      await act(async () => {
+        clickBtnByText(win.document.body, 'Verify with Passkey');
+        await flushMicrotasks();
+      });
+
+      const writeCalls = rawClient.calls.filter((c) => c.method === 'pty.write');
+      expect(writeCalls).toHaveLength(4);
+      expect(writeCalls[1]?.params).toEqual({ ptyId: 'pty_stepup_1', data: '\u0003' });
+      expect(writeCalls[1]?.options?.stepUpAssertion).toBeTruthy();
+      expect(writeCalls[3]?.params).toEqual({ ptyId: 'pty_stepup_1', data: 'ls\n' });
+      expect(writeCalls[3]?.options?.stepUpAssertion).toBeTruthy();
+      expect(notices.some((n) => n.tone === 'error')).toBe(false);
+
+      await act(async () => { root.unmount(); });
+    } finally {
+      (globalThis as Record<string, unknown>)['setTimeout'] = origSetTimeout;
+      (globalThis as Record<string, unknown>)['clearTimeout'] = origClearTimeout;
     }
   });
 });

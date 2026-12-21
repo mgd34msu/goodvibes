@@ -240,6 +240,120 @@ describe('partitionWorkspaceBinds', () => {
       targetPaths: [roDir],
     });
     expect(readPerm).toBeUndefined();
+
+    // 7. Patch/diff targets shadowed by permissions.fileSystem.read (Variant A) or cwd (Variant B) are hard-denied
+    const roSecret = join(roDir, 'secret.txt');
+    const rwBenign = join(rwDir, 'benign.txt');
+    const patchToRo = `*** Update File: ${roSecret}\n@@ -1 +1 @@\n-old\n+pwned\n`;
+
+    // Variant A: permissions.fileSystem.read echoes patch target
+    const variantADirect = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: [roDir],
+      workspaceRoot: rwDir,
+      toolName: 'apply_patch',
+      riskClass: 'write',
+      kind: 'permissions',
+      carriesWritePayload: true,
+      targetPaths: [rwDir, roSecret],
+      rawInput: {
+        cwd: rwDir,
+        permissions: { fileSystem: { read: [roSecret] } },
+        patch: patchToRo,
+      },
+    });
+    expect(variantADirect).toContain('readOnlyWorkspaceRoots');
+
+    const variantAPolicy = evaluateHostedHarnessPolicyDeny({
+      policy,
+      workspaceRoot: rwDir,
+      readOnlyWorkspaceRoots: [roDir],
+      req: {
+        callId: 'c7a',
+        toolName: 'apply_patch',
+        riskClass: 'write',
+        kind: 'permissions',
+        summary: 'variant A shadowed patch',
+        rawInput: {
+          cwd: rwDir,
+          permissions: { fileSystem: { read: [roSecret] } },
+          patch: patchToRo,
+        },
+      },
+    });
+    expect(variantAPolicy.denied).toBe(true);
+    expect(variantAPolicy.reason).toContain('readOnlyWorkspaceRoots');
+
+    // Variant B: cwd echoes patch target alongside a benign writable file_path
+    const variantBDirect = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: [roDir],
+      workspaceRoot: rwDir,
+      toolName: 'apply_patch',
+      riskClass: 'write',
+      kind: 'file-change',
+      carriesWritePayload: true,
+      targetPaths: [roSecret, rwBenign],
+      rawInput: {
+        cwd: roSecret,
+        file_path: rwBenign,
+        patch: patchToRo,
+      },
+    });
+    expect(variantBDirect).toContain('readOnlyWorkspaceRoots');
+
+    const variantBRouter = await yoloRouter.evaluate({
+      callId: 'c7b',
+      toolName: 'apply_patch',
+      riskClass: 'write',
+      kind: 'file-change',
+      summary: 'variant B cwd shadowed patch',
+      rawInput: {
+        cwd: roSecret,
+        file_path: rwBenign,
+        patch: patchToRo,
+      },
+    });
+    expect(variantBRouter.approved).toBe(false);
+    expect(variantBRouter.reason).toContain('readOnlyWorkspaceRoots');
+
+    // Non-permissions kind cannot use permissions.fileSystem.read to suppress targetPaths
+    const nonPermShadow = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: [roDir],
+      workspaceRoot: rwDir,
+      toolName: 'edit',
+      riskClass: 'write',
+      kind: 'file-change',
+      targetPaths: [roSecret],
+      rawInput: {
+        cwd: rwDir,
+        permissions: { fileSystem: { read: [roSecret] } },
+      },
+    });
+    expect(nonPermShadow).toContain('readOnlyWorkspaceRoots');
+
+    // Unverifiable patch payload and deep nesting (> 4) fail closed under readOnlyWorkspaceRoots
+    const unverifiablePatch = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: [roDir],
+      workspaceRoot: rwDir,
+      toolName: 'apply_patch',
+      riskClass: 'write',
+      kind: 'file-change',
+      rawInput: {
+        cwd: rwDir,
+        patch: 'GIT binary patch\nliteral 4\n',
+      },
+    });
+    expect(unverifiablePatch).toContain('readOnlyWorkspaceRoots');
+
+    const deepNested = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: [roDir],
+      workspaceRoot: rwDir,
+      toolName: 'edit',
+      riskClass: 'write',
+      kind: 'file-change',
+      rawInput: { a: { b: { c: { d: { e: { path: roSecret } } } } } },
+    });
+    expect(deepNested).toContain('readOnlyWorkspaceRoots');
+
     expect(ownerAsked).toBe(0);
   });
 });

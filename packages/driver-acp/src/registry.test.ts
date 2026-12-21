@@ -675,6 +675,147 @@ describe('AcpAgentDriver capability-negotiated steer, rollback, and usageProbe',
       expect(mgrSpawns[0]!.extraRoBinds).toContain(roDir);
       expect(mgrSpawns[0]!.extraRwBinds ?? []).not.toContain(roDir);
       await mgr.stopAll();
+
+      // 6. ACP 'other', undefined, and unrecognized write-risk kinds cannot bypass readOnlyWorkspaceRoots when writeScope is unset
+      const roOnlyTask = {
+        workingDirectory: rwDir,
+        readOnlyWorkspaceRoots: [roDir],
+      };
+      expect(
+        runnerCeilingRefusal(roOnlyTask, {
+          kind: 'other',
+          title: 'write_file',
+          rawInput: { path: join(roDir, 'secret.txt'), content: 'pwned' },
+        }),
+      ).toContain('readOnlyWorkspaceRoots');
+      expect(
+        runnerCeilingRefusal(roOnlyTask, {
+          kind: undefined,
+          title: 'write_file',
+          rawInput: { path: join(roDir, 'secret.txt'), content: 'pwned' },
+        }),
+      ).toContain('readOnlyWorkspaceRoots');
+      expect(
+        runnerCeilingRefusal(roOnlyTask, {
+          kind: 'write',
+          title: 'write_file',
+          rawInput: { path: join(roDir, 'secret.txt') },
+        }),
+      ).toContain('readOnlyWorkspaceRoots');
+      expect(
+        runnerCeilingRefusal(roOnlyTask, {
+          kind: 'other',
+          title: 'write_file',
+          rawInput: {},
+        }),
+      ).toContain('zero target paths');
+      expect(
+        runnerCeilingRefusal(roOnlyTask, {
+          kind: 'other',
+          title: 'write_file',
+          rawInput: { path: join(rwDir, 'ok.txt'), content: 'safe' },
+        }),
+      ).toBeNull();
+      for (const safeKind of ['read', 'search', 'think', 'fetch'] as const) {
+        expect(
+          runnerCeilingRefusal(roOnlyTask, {
+            kind: safeKind,
+            title: `${safeKind}_file`,
+            rawInput: { path: join(roDir, 'secret.txt') },
+          }),
+        ).toBeNull();
+      }
+
+      // AcpAgentDriver denies 'other' and undefined kinds targeting readOnlyWorkspaceRoots (without writeScope)
+      // while allowing 'read' on the same read-only root to proceed to onApproval.
+      const seenApprovedTitles: string[] = [];
+      const otherKindDriver = new AcpAgentDriver({
+        command: ['acp-ro-other-kind'],
+        spawnImpl: createStubAcpSpawn({
+          onRpc: (method, _params, id, emit) => {
+            if (method === 'session/prompt') {
+              emit({
+                jsonrpc: '2.0',
+                id: 911,
+                method: 'session/request_permission',
+                params: {
+                  sessionId: 'acp_stub_sess',
+                  toolCall: {
+                    toolCallId: 'tc_other_ro',
+                    kind: 'other',
+                    title: 'write_other_ro',
+                    rawInput: { path: join(roDir, 'secret.txt'), content: 'pwned' },
+                  },
+                  options: [
+                    { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                    { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                  ],
+                },
+              });
+              emit({
+                jsonrpc: '2.0',
+                id: 912,
+                method: 'session/request_permission',
+                params: {
+                  sessionId: 'acp_stub_sess',
+                  toolCall: {
+                    toolCallId: 'tc_undef_ro',
+                    title: 'write_undef_ro',
+                    rawInput: { path: join(roDir, 'secret.txt'), content: 'pwned' },
+                  },
+                  options: [
+                    { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                    { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                  ],
+                },
+              });
+              emit({
+                jsonrpc: '2.0',
+                id: 913,
+                method: 'session/request_permission',
+                params: {
+                  sessionId: 'acp_stub_sess',
+                  toolCall: {
+                    toolCallId: 'tc_read_ro',
+                    kind: 'read',
+                    title: 'read_ro_allowed',
+                    rawInput: { path: join(roDir, 'secret.txt') },
+                  },
+                  options: [
+                    { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                    { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                  ],
+                },
+              });
+              queueMicrotask(() => {
+                emit({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+              });
+              return true;
+            }
+            return false;
+          },
+        }),
+      });
+      const otherKindSess = await otherKindDriver.startSession({
+        sessionId: 'acp_other_kind_ro',
+        cwd: rwDir,
+        readOnlyWorkspaceRoots: [roDir],
+      });
+      await otherKindSess.sendTurn(
+        'test other and undefined kinds against roDir',
+        {
+          onDelta: () => {},
+          onToolCall: () => {},
+          onToolResult: () => {},
+          onApproval: async (req) => {
+            seenApprovedTitles.push(req.toolName);
+            return true;
+          },
+        },
+        new AbortController().signal,
+      );
+      expect(seenApprovedTitles).toEqual(['read_ro_allowed']);
+      await otherKindSess.stop();
     } finally {
       rmSync(base, { recursive: true, force: true });
     }

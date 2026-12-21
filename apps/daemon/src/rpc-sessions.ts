@@ -480,14 +480,21 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(safeTitle !== undefined ? { title: safeTitle } : {}),
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
       });
-      if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
-        daemon.narrowSessionCeiling(p.sessionId);
-      }
-      if (p.worktreePath !== undefined || p.driverId !== undefined || p.model === null) {
+      const isNonOwner = applyNonOwnerPostureAndReclamp(
+        daemon,
+        p.sessionId,
+        caller,
+        'session.update',
+        [p.title, p.model ?? undefined, p.branchName, p.driverId].filter(Boolean).join(' ') || 'session.update',
+      );
+      if (isNonOwner || p.worktreePath !== undefined || p.driverId !== undefined || p.model === null) {
         const active = activeDriverSessions.get(p.sessionId);
         if (active) {
           activeDriverSessions.delete(p.sessionId);
           await active.session.stop().catch(() => {});
+        }
+        if (isNonOwner) {
+          await nativeDriver?.evictSession(p.sessionId).catch(() => {});
         }
       }
       return sanitizeSessionRecordForPrincipal(updated, caller, buildExportRedactionContext());

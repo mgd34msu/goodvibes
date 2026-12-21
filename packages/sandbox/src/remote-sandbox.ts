@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import type { ContainmentResourceLimits } from './backends.ts';
@@ -533,25 +533,152 @@ export class DockerIronProxySandboxProvider implements RemoteSandboxProvider {
     const sortedRoBinds = [...safeExtraRoBinds].sort(
       (a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b),
     );
-    const emittedRoTargets = new Set<string>();
-    const emitRoMount = (source: string, target: string): void => {
-      if (emittedRoTargets.has(target)) return;
-      emittedRoTargets.add(target);
-      args.push('--mount', `type=bind,source=${source},target=${target},readonly`);
+    const plannedRoMounts: Array<{ readonly source: string; readonly target: string }> = [];
+    const seenRoTargets = new Set<string>();
+    const planRoMount = (source: string, target: string): void => {
+      if (seenRoTargets.has(target)) return;
+      seenRoTargets.add(target);
+      plannedRoMounts.push({ source, target });
     };
     for (const safeBind of sortedRoBinds) {
       if (!cwdIsReadOnly && isPathStrictlyInside(safeBind, safeCwd)) {
         const relPosix = relative(safeCwd, safeBind).replace(/\\/g, '/');
         if (relPosix && !escapesRelative(relPosix)) {
-          emitRoMount(safeBind, `/workspace/${relPosix}`);
+          planRoMount(safeBind, `/workspace/${relPosix}`);
         }
       }
       if (!isPathEqual(safeBind, safeCwd) || safeExtraRwBinds.some((rw) => isPathStrictlyInside(safeBind, rw))) {
-        emitRoMount(safeBind, safeBind);
+        planRoMount(safeBind, safeBind);
       }
     }
     if (cwdIsReadOnly && safeExtraRwBinds.some((rw) => isPathStrictlyInside(safeCwd, rw))) {
-      emitRoMount(safeCwd, safeCwd);
+      planRoMount(safeCwd, safeCwd);
+    }
+    plannedRoMounts.sort((a, b) => a.target.split('/').length - b.target.split('/').length || a.target.localeCompare(b.target));
+
+    // Linux VFS rename() hardening (mirroring wrap.ts):
+    // Protect intermediate writable ancestors >= 2 segments deep for nested RO binds inside
+    // writable `/workspace` (`safeCwd`) and `safeExtraRwBinds` by overlaying each intermediate
+    // ancestor with `type=tmpfs,destination=<ancestor>` + explicit `type=bind` for non-RO sibling
+    // entries BEFORE mounting the nested `,readonly` targets, so `mv ancestor ancestor.moved` returns EBUSY.
+    const writableMounts: Array<{ readonly hostRoot: string; readonly containerRoot: string }> = [];
+    if (!cwdIsReadOnly) {
+      writableMounts.push({ hostRoot: safeCwd, containerRoot: '/workspace' });
+    }
+    for (const rw of safeExtraRwBinds) {
+      writableMounts.push({ hostRoot: rw, containerRoot: rw });
+    }
+    const existingRoDirContainers = new Set<string>();
+    const existingRoDirHosts = new Set<string>();
+    for (const ro of plannedRoMounts) {
+      try {
+        const st = lstatSync(ro.source);
+        if (st.isDirectory()) {
+          existingRoDirContainers.add(ro.target);
+          existingRoDirHosts.add(ro.source);
+        }
+      } catch {
+        // Non-existent or inaccessible RO target is not an existing RO directory
+      }
+    }
+    const isAtOrInsideAny = (candidate: string, roots: ReadonlySet<string>): boolean => {
+      for (const root of roots) {
+        if (isPathAtOrInside(candidate, root)) return true;
+      }
+      return false;
+    };
+    const isStrictlyInsideAny = (candidate: string, roots: ReadonlySet<string>): boolean => {
+      for (const root of roots) {
+        if (isPathStrictlyInside(candidate, root)) return true;
+      }
+      return false;
+    };
+
+    const ancestorOverlays = new Map<string, string>();
+    for (const ro of plannedRoMounts) {
+      if (isStrictlyInsideAny(ro.target, existingRoDirContainers)) continue;
+      for (const wm of writableMounts) {
+        if (!isPathStrictlyInside(ro.target, wm.containerRoot)) continue;
+        const relPosix = relative(wm.containerRoot, ro.target).replace(/\\/g, '/');
+        if (!relPosix || escapesRelative(relPosix)) continue;
+        const segs = relPosix.split('/').filter(Boolean);
+        if (segs.length < 2) continue;
+        for (let depth = 1; depth < segs.length; depth += 1) {
+          const ancestorSegs = segs.slice(0, depth);
+          const containerAnc = `${wm.containerRoot === '/' ? '' : wm.containerRoot}/${ancestorSegs.join('/')}`;
+          const hostAnc = join(wm.hostRoot, ...ancestorSegs);
+          if (isAtOrInsideAny(containerAnc, existingRoDirContainers)) continue;
+          if (/[:,\r\n\0]/.test(containerAnc) || /[:,\r\n\0]/.test(hostAnc)) {
+            throw new Error(
+              `Refused nested read-only Docker mount "${ro.target}": intermediate ancestor "${hostAnc}" contains unsafe mount delimiter characters`,
+            );
+          }
+          let ancSt: ReturnType<typeof lstatSync>;
+          try {
+            ancSt = lstatSync(hostAnc);
+          } catch {
+            throw new Error(
+              `Refused nested read-only Docker mount "${ro.target}": intermediate ancestor "${hostAnc}" does not exist or cannot be inspected`,
+            );
+          }
+          if (ancSt.isSymbolicLink() || !ancSt.isDirectory()) {
+            throw new Error(
+              `Refused nested read-only Docker mount "${ro.target}": intermediate ancestor "${hostAnc}" is not a real directory`,
+            );
+          }
+          const existingHost = ancestorOverlays.get(containerAnc);
+          if (existingHost !== undefined && !isPathEqual(existingHost, hostAnc)) {
+            throw new Error(
+              `Refused nested read-only Docker mount "${ro.target}": conflicting overlay sources for "${containerAnc}"`,
+            );
+          }
+          ancestorOverlays.set(containerAnc, hostAnc);
+        }
+      }
+    }
+
+    const sortedOverlayAncestors = [...ancestorOverlays.entries()].sort(
+      (a, b) => a[0].split('/').length - b[0].split('/').length || a[0].localeCompare(b[0]),
+    );
+    for (const [containerAnc, hostAnc] of sortedOverlayAncestors) {
+      let entries: string[];
+      try {
+        entries = readdirSync(hostAnc).sort();
+      } catch {
+        throw new Error(
+          `Refused nested read-only Docker mount: intermediate ancestor "${hostAnc}" cannot be enumerated for tmpfs overlay`,
+        );
+      }
+      args.push('--mount', `type=tmpfs,destination=${containerAnc}`);
+      for (const name of entries) {
+        if (!name || /[:,\r\n\0]/.test(name)) continue;
+        if (DOCKER_SENSITIVE_BIND_SEGMENTS.has(name.toLowerCase())) continue;
+        const childContainer = `${containerAnc}/${name}`;
+        const childHost = join(hostAnc, name);
+        if (
+          ancestorOverlays.has(childContainer)
+          || seenRoTargets.has(childContainer)
+          || isAtOrInsideAny(childContainer, existingRoDirContainers)
+          || isAtOrInsideAny(childHost, existingRoDirHosts)
+          || plannedRoMounts.some((m) => isPathStrictlyInside(m.target, childContainer) || isPathStrictlyInside(m.source, childHost))
+        ) {
+          continue;
+        }
+        let childSt: ReturnType<typeof lstatSync>;
+        try {
+          childSt = lstatSync(childHost);
+        } catch {
+          continue;
+        }
+        if (childSt.isSymbolicLink()) continue;
+        if (childSt.isDirectory() || childSt.isFile()) {
+          args.push('--mount', `type=bind,source=${childHost},target=${childContainer}`);
+        }
+      }
+    }
+
+    for (const ro of plannedRoMounts) {
+      args.push('--mount', `type=bind,source=${ro.source},target=${ro.target},readonly`);
     }
 
     const memBytes = options.resourceLimits?.maxMemoryBytes;

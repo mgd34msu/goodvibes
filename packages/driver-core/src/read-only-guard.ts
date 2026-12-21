@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import type { RiskClass } from '@goodvibes/contracts';
 import { normalizeCandidatePath } from '@goodvibes/policy';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { parsePatchTargetPaths } from './approval-router.ts';
 
 function isPlainObj(val: unknown): val is Readonly<Record<string, unknown>> {
   if (val === null || typeof val !== 'object' || Array.isArray(val)) return false;
@@ -202,6 +203,27 @@ export function collectCandidateCwds(
 
 const CWD_META_KEYS: ReadonlySet<string> = new Set(['cwd', 'working_dir', 'workingDirectory']);
 const FS_PERM_KEYS = ['fileSystem', 'filesystem', 'file_system'] as const;
+const PATCH_PAYLOAD_KEYS = [
+  'patch',
+  'patches',
+  'patchText',
+  'patch_text',
+  'unifiedDiff',
+  'unified_diff',
+  'diff',
+] as const;
+const PATCH_PAYLOAD_KEY_SET: ReadonlySet<string> = new Set(PATCH_PAYLOAD_KEYS);
+const NESTED_PATCH_TEXT_KEYS = [
+  'diff',
+  'content',
+  'text',
+  'patchText',
+  'patch_text',
+  'unifiedDiff',
+  'unified_diff',
+  'body',
+  'value',
+] as const;
 
 function expandCandidatePathForms(rawPath: string, homeDir: string): string[] {
   const trimmed = rawPath.trim();
@@ -278,17 +300,129 @@ export function evaluateReadOnlyWorkspaceRootDeny(
   const readPermValues = new Set<string>();
   const nonMetaStringValues = new Set<string>();
   const explicitWritePermPaths: string[] = [];
+  const explicitPatchTargets: string[] = [];
   let hasReadPerm = false;
   let hasWritePerm = false;
-  let malformedPermReason: string | undefined;
+  let hasPatchPayload = false;
+  let unverifiableReason: string | undefined;
+
+  const addExplicitPatchTarget = (p: string): void => {
+    const trimmed = p.trim();
+    if (!trimmed) return;
+    nonMetaStringValues.add(trimmed);
+    if (!explicitPatchTargets.includes(trimmed)) explicitPatchTargets.push(trimmed);
+  };
 
   if (input.rawInput) {
+    const parsePatchString = (patchText: string, label: string, requireAtLeastOne: boolean): number => {
+      const parsed = parsePatchTargetPaths(patchText);
+      if (parsed.unverifiableReason) {
+        unverifiableReason ??= parsed.unverifiableReason;
+      }
+      let added = 0;
+      for (const p of parsed.paths) {
+        addExplicitPatchTarget(p);
+        added += 1;
+      }
+      if (requireAtLeastOne && added === 0) {
+        unverifiableReason ??= `Unverifiable patch payload lacking target paths in "${label}"`;
+      }
+      return added;
+    };
+
+    const inspectPatchValue = (
+      pVal: unknown,
+      keyLabel: string,
+      pDepth: number,
+      inArray: boolean,
+    ): number => {
+      if (pVal === null || pVal === undefined) return 0;
+      if (pDepth > 4) {
+        if (isPlainObj(pVal) || Array.isArray(pVal)) {
+          unverifiableReason ??= `Patch payload "${keyLabel}" exceeded nesting depth limit in ${input.toolName}`;
+        }
+        return 0;
+      }
+      if (typeof pVal === 'string') {
+        if (!pVal.trim()) {
+          if (inArray) {
+            unverifiableReason ??= `Empty patch string entry in "${keyLabel}" for ${input.toolName}`;
+          }
+          return 0;
+        }
+        return parsePatchString(pVal, keyLabel, true);
+      }
+      if (Array.isArray(pVal)) {
+        let total = 0;
+        for (const item of pVal) {
+          if (typeof item === 'string') {
+            total += inspectPatchValue(item, keyLabel, pDepth + 1, true);
+          } else if (isPlainObj(item)) {
+            total += inspectPatchObject(item, keyLabel, pDepth + 1);
+          } else if (Array.isArray(item)) {
+            total += inspectPatchValue(item, keyLabel, pDepth + 1, true);
+          } else {
+            unverifiableReason ??= `Malformed entry in "${keyLabel}" patch array for ${input.toolName}`;
+          }
+        }
+        return total;
+      }
+      if (isPlainObj(pVal)) {
+        return inspectPatchObject(pVal, keyLabel, pDepth + 1);
+      }
+      unverifiableReason ??= `Malformed "${keyLabel}" patch payload (${typeof pVal}) in ${input.toolName}`;
+      return 0;
+    };
+
+    const inspectPatchObject = (
+      pObj: Readonly<Record<string, unknown>>,
+      keyLabel: string,
+      pDepth: number,
+    ): number => {
+      if (pDepth > 4) {
+        unverifiableReason ??= `Patch payload "${keyLabel}" exceeded nesting depth limit in ${input.toolName}`;
+        return 0;
+      }
+      const beforePatchCount = explicitPatchTargets.length;
+      const beforeStringsCount = nonMetaStringValues.size;
+      inspectNode(pObj, pDepth);
+      let subCount = explicitPatchTargets.length - beforePatchCount;
+      let sawStringField = nonMetaStringValues.size > beforeStringsCount;
+      for (const [ok, ov] of Object.entries(pObj)) {
+        if (!CWD_META_KEYS.has(ok) && typeof ov === 'string' && ov.trim()) {
+          sawStringField = true;
+        }
+      }
+      for (const textKey of NESTED_PATCH_TEXT_KEYS) {
+        if (PATCH_PAYLOAD_KEY_SET.has(textKey)) continue;
+        if (!Object.hasOwn(pObj, textKey) || pObj[textKey] === undefined || pObj[textKey] === null) continue;
+        const tv = pObj[textKey];
+        if (typeof tv === 'string') {
+          if (tv.trim().length > 0) {
+            subCount += parsePatchString(tv, `${keyLabel}.${textKey}`, true);
+          }
+        } else {
+          subCount += inspectPatchValue(tv, `${keyLabel}.${textKey}`, pDepth + 1, false);
+        }
+      }
+      if (subCount === 0 && !sawStringField) {
+        unverifiableReason ??= `Unverifiable object entry lacking target paths in "${keyLabel}" for ${input.toolName}`;
+      }
+      return subCount + (sawStringField ? 1 : 0);
+    };
+
     const inspectNode = (node: unknown, depth: number): void => {
-      if (depth > 4 || node === null || node === undefined) return;
+      if (node === null || node === undefined) return;
+      if (depth > 4) {
+        if (isPlainObj(node) || Array.isArray(node)) {
+          unverifiableReason ??= `Payload nesting depth exceeded in ${input.toolName}`;
+        }
+        return;
+      }
       if (Array.isArray(node)) {
         for (const item of node) {
           if (typeof item === 'string' && item.trim()) nonMetaStringValues.add(item.trim());
-          else inspectNode(item, depth + 1);
+          else if (isPlainObj(item) || Array.isArray(item)) inspectNode(item, depth + 1);
         }
         return;
       }
@@ -298,16 +432,23 @@ export function evaluateReadOnlyWorkspaceRootDeny(
           if (typeof v === 'string' && v.trim()) cwdMetaValues.add(v.trim());
           continue;
         }
+        if (PATCH_PAYLOAD_KEY_SET.has(k) && v !== undefined && v !== null) {
+          if (typeof v === 'string' && !v.trim()) continue;
+          if (Array.isArray(v) && v.length === 0) continue;
+          hasPatchPayload = true;
+          inspectPatchValue(v, k, depth + 1, false);
+          continue;
+        }
         if (k === 'permissions' && v !== undefined && v !== null) {
           if (!isPlainObj(v)) {
-            malformedPermReason ??= `Malformed permissions field in ${input.toolName} payload`;
+            unverifiableReason ??= `Malformed permissions field in ${input.toolName} payload`;
             continue;
           }
           for (const fsKey of FS_PERM_KEYS) {
             if (!Object.hasOwn(v, fsKey) || v[fsKey] === undefined || v[fsKey] === null) continue;
             const fsPerm = v[fsKey];
             if (!isPlainObj(fsPerm)) {
-              malformedPermReason ??= `Malformed permissions.${fsKey} field in ${input.toolName} payload`;
+              unverifiableReason ??= `Malformed permissions.${fsKey} field in ${input.toolName} payload`;
               continue;
             }
             if (Object.hasOwn(fsPerm, 'read') && fsPerm['read'] !== undefined && fsPerm['read'] !== null) {
@@ -322,11 +463,11 @@ export function evaluateReadOnlyWorkspaceRootDeny(
               hasWritePerm = true;
               const writeVal = fsPerm['write'];
               if (!Array.isArray(writeVal)) {
-                malformedPermReason ??= `Non-array permissions.${fsKey}.write in ${input.toolName} payload`;
+                unverifiableReason ??= `Non-array permissions.${fsKey}.write in ${input.toolName} payload`;
               } else {
                 for (const item of writeVal) {
                   if (typeof item !== 'string' || !item.trim()) {
-                    malformedPermReason ??= `Malformed entry in permissions.${fsKey}.write for ${input.toolName}`;
+                    unverifiableReason ??= `Malformed entry in permissions.${fsKey}.write for ${input.toolName}`;
                   } else {
                     const trimmed = item.trim();
                     nonMetaStringValues.add(trimmed);
@@ -335,11 +476,32 @@ export function evaluateReadOnlyWorkspaceRootDeny(
                 }
               }
             }
+            for (const [fsk, fsv] of Object.entries(fsPerm)) {
+              if (fsk === 'read' || fsk === 'write') continue;
+              if (PATCH_PAYLOAD_KEY_SET.has(fsk) && fsv !== undefined && fsv !== null) {
+                if (typeof fsv === 'string' && !fsv.trim()) continue;
+                if (Array.isArray(fsv) && fsv.length === 0) continue;
+                hasPatchPayload = true;
+                inspectPatchValue(fsv, fsk, depth + 2, false);
+              } else if (typeof fsv === 'string' && fsv.trim()) {
+                nonMetaStringValues.add(fsv.trim());
+              } else if (isPlainObj(fsv) || Array.isArray(fsv)) {
+                inspectNode(fsv, depth + 2);
+              }
+            }
           }
           for (const [pk, pv] of Object.entries(v)) {
             if (pk === 'fileSystem' || pk === 'filesystem' || pk === 'file_system') continue;
-            if (typeof pv === 'string' && pv.trim()) nonMetaStringValues.add(pv.trim());
-            else inspectNode(pv, depth + 1);
+            if (PATCH_PAYLOAD_KEY_SET.has(pk) && pv !== undefined && pv !== null) {
+              if (typeof pv === 'string' && !pv.trim()) continue;
+              if (Array.isArray(pv) && pv.length === 0) continue;
+              hasPatchPayload = true;
+              inspectPatchValue(pv, pk, depth + 1, false);
+            } else if (typeof pv === 'string' && pv.trim()) {
+              nonMetaStringValues.add(pv.trim());
+            } else if (isPlainObj(pv) || Array.isArray(pv)) {
+              inspectNode(pv, depth + 1);
+            }
           }
           continue;
         }
@@ -353,11 +515,21 @@ export function evaluateReadOnlyWorkspaceRootDeny(
     inspectNode(input.rawInput, 0);
   }
 
-  if (malformedPermReason) {
-    return `Blocked write under readOnlyWorkspaceRoots: ${malformedPermReason}`;
+  if (unverifiableReason) {
+    return `Blocked write under readOnlyWorkspaceRoots: ${unverifiableReason}`;
   }
 
+  const isPureReadOnlyPermGrant =
+    input.kind === 'permissions'
+    && hasReadPerm
+    && !hasWritePerm
+    && input.carriesWritePayload !== true
+    && !hasPatchPayload;
+
   const explicitTargets: string[] = [...explicitWritePermPaths];
+  for (const pt of explicitPatchTargets) {
+    if (!explicitTargets.includes(pt)) explicitTargets.push(pt);
+  }
   for (const rawTarget of input.targetPaths ?? []) {
     if (typeof rawTarget !== 'string') continue;
     if (rawTarget.includes('\0')) {
@@ -365,10 +537,10 @@ export function evaluateReadOnlyWorkspaceRootDeny(
     }
     const trimmed = rawTarget.trim();
     if (!trimmed) continue;
-    if (
-      (cwdMetaValues.has(trimmed) || readPermValues.has(trimmed))
-      && !nonMetaStringValues.has(trimmed)
-    ) {
+    const suppressedByCwdMeta = cwdMetaValues.has(trimmed) && !nonMetaStringValues.has(trimmed);
+    const suppressedByReadPerm =
+      isPureReadOnlyPermGrant && readPermValues.has(trimmed) && !nonMetaStringValues.has(trimmed);
+    if (suppressedByCwdMeta || suppressedByReadPerm) {
       continue;
     }
     if (!explicitTargets.includes(trimmed)) explicitTargets.push(trimmed);
@@ -391,9 +563,7 @@ export function evaluateReadOnlyWorkspaceRootDeny(
   // If no explicit write targets were named, allow pure read-only permissions grants,
   // otherwise fail closed when the working directory itself is inside readOnlyWorkspaceRoots.
   if (explicitTargets.length === 0) {
-    const isReadOnlyPermOnly =
-      hasReadPerm && !hasWritePerm && input.carriesWritePayload !== true && input.kind === 'permissions';
-    if (!isReadOnlyPermOnly) {
+    if (!isPureReadOnlyPermGrant) {
       for (const baseDir of baseDirs) {
         if (isPathWithinAnyBindRoot(baseDir, validRoRoots, input.workspaceRoot)) {
           return `Blocked ${input.toolName}: working directory "${baseDir}" is inside readOnlyWorkspaceRoots`;

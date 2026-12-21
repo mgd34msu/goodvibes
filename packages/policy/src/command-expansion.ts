@@ -7,7 +7,7 @@ import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } fro
 import { homedir } from 'node:os';
 import { basename, isAbsolute } from 'node:path';
 import { assertWithinWorkspace, isWindowsStylePath, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
-import { extractAttachedShortFlagPaths } from './short-flag-paths.ts';
+import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import { extractRawInputPaths, normalizeCandidatePath } from './product-reach.ts';
 import {
   buildShellAssignedVarMap,
@@ -708,21 +708,13 @@ export function expandCommandPathsForSensitiveCheck(
             : [arg];
           for (const cand of argCands) {
             if (!cand) continue;
-            const eq = cand.indexOf('=');
-            if (eq > 0 && eq < cand.length - 1) {
-              addPath(cand.slice(eq + 1), cwd, assignedMap);
-            }
-            if (!cand.startsWith('-')) {
-              addPath(cand, cwd, assignedMap);
-            } else if (!cand.startsWith('--') && cand.length > 2) {
-              const attachedCandidates = extractAttachedShortFlagPaths(cand);
-              if (attachedCandidates.length > 0) {
-                for (const attached of attachedCandidates) {
-                  addPath(attached, cwd, assignedMap);
-                }
-              } else {
-                addPath(cand.slice(2), cwd, assignedMap);
-              }
+            const tokenCandidates = extractTokenPathCandidates(cand);
+            const candidates =
+              cand.startsWith('-') && !cand.startsWith('--') && !cand.includes('=') && cand.length > 2 && tokenCandidates.length === 0
+                ? [cand.slice(2)]
+                : tokenCandidates;
+            for (const extracted of candidates) {
+              addPath(extracted, cwd, assignedMap);
             }
           }
         }

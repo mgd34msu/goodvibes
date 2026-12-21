@@ -1885,4 +1885,237 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('bwrap symlink-backed overlays never re-expose nested RO dirs or sensitive subtrees read-write', async () => {
+    if (detectBubblewrapPath() === null) return;
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'gv-bwrap-symlink-overlay-ro-')));
+    const origHome = process.env['HOME'];
+    const origKube = process.env['KUBECONFIG'];
+    try {
+      const fakeHome = join(base, 'home');
+      const dotfilesCfg = join(fakeHome, 'dotfiles', 'config');
+      const roSubDir = join(dotfilesCfg, 'ro-sub');
+      const deepSubDir = join(dotfilesCfg, 'deep');
+      const deepRoFile = join(deepSubDir, 'locked.txt');
+      const secSubDir = join(dotfilesCfg, 'sec-sub');
+      const kubeFile = join(secSubDir, 'kube.yaml');
+      const ghostParent = join(dotfilesCfg, 'ghost-parent');
+      const ghostRoTarget = join(ghostParent, 'future-ro');
+      const safeSubDir = join(dotfilesCfg, 'safe-sub');
+      const topRoDir = join(fakeHome, 'top-ro');
+      const topRoInner = join(topRoDir, 'inner');
+
+      for (const d of [roSubDir, deepSubDir, secSubDir, ghostParent, safeSubDir, topRoInner]) {
+        mkdirSync(d, { recursive: true });
+      }
+      writeFileSync(join(roSubDir, 'ro.txt'), 'ro-sub-original', 'utf8');
+      writeFileSync(deepRoFile, 'deep-ro-original', 'utf8');
+      writeFileSync(kubeFile, 'kube-secret', 'utf8');
+      writeFileSync(join(safeSubDir, 'ok.txt'), 'safe-original', 'utf8');
+      writeFileSync(join(topRoInner, 'secret.txt'), 'top-ro-original', 'utf8');
+
+      // Symlink ~/.config -> ~/dotfiles/config (contains nested RO dir, RO file ancestor, sensitive ancestor, nonexistent RO ancestor, and safe sibling)
+      symlinkSync(dotfilesCfg, join(fakeHome, '.config'));
+      // Symlink ~/.cache -> ~/top-ro/inner (directly inside an existing nested RO directory)
+      symlinkSync(topRoInner, join(fakeHome, '.cache'));
+
+      process.env['HOME'] = fakeHome;
+      process.env['KUBECONFIG'] = kubeFile;
+
+      const wrapped = wrapContainedCommand(['/bin/sh', '-c', 'true'], {
+        cwd: fakeHome,
+        useBubblewrap: true,
+        extraRoBinds: [roSubDir, deepRoFile, ghostRoTarget, topRoDir],
+      });
+      // None of the nested RO or sensitive-ancestor children may be RW-bound via ~/.config or ~/.cache
+      for (let i = 0; i < wrapped.cmd.length - 2; i += 1) {
+        if (wrapped.cmd[i] === '--bind') {
+          const dst = wrapped.cmd[i + 2]!;
+          expect(dst).not.toBe(join(fakeHome, '.config', 'ro-sub'));
+          expect(dst).not.toBe(join(fakeHome, '.config', 'deep'));
+          expect(dst).not.toBe(join(fakeHome, '.config', 'sec-sub'));
+          expect(dst).not.toBe(join(fakeHome, '.config', 'ghost-parent'));
+          expect(dst).not.toBe(join(fakeHome, '.cache', 'secret.txt'));
+        }
+      }
+
+      // Live bwrap execution proves writes via ~/.config/* and ~/.cache/* cannot mutate RO or sensitive targets,
+      // while benign sibling ~/.config/safe-sub/ok.txt remains accessible.
+      const liveRes = await runContained(
+        [
+          '/bin/sh',
+          '-c',
+          [
+            'echo pwn > .config/ro-sub/ro.txt 2>/dev/null || true',
+            'echo pwn > .config/deep/locked.txt 2>/dev/null || true',
+            'cat .config/sec-sub/kube.yaml 2>/dev/null; r_kube=$?',
+            'echo pwn > .config/sec-sub/kube.yaml 2>/dev/null || true',
+            'echo pwn > .config/ghost-parent/future-ro 2>/dev/null || true',
+            'echo pwn > .cache/secret.txt 2>/dev/null || true',
+            'cat .config/safe-sub/ok.txt',
+            'printf "|%s" "$r_kube"',
+          ].join('; '),
+        ],
+        {
+          cwd: fakeHome,
+          useBubblewrap: true,
+          extraRoBinds: [roSubDir, deepRoFile, ghostRoTarget, topRoDir],
+        },
+      );
+      expect(liveRes.sandboxedWithBwrap).toBe(true);
+      expect(liveRes.stdout).toMatch(/^safe-original\|[1-9]/);
+      expect(readFileSync(join(roSubDir, 'ro.txt'), 'utf8')).toBe('ro-sub-original');
+      expect(readFileSync(deepRoFile, 'utf8')).toBe('deep-ro-original');
+      expect(readFileSync(kubeFile, 'utf8')).toBe('kube-secret');
+      expect(existsSync(ghostRoTarget)).toBe(false);
+      expect(readFileSync(join(topRoInner, 'secret.txt'), 'utf8')).toBe('top-ro-original');
+    } finally {
+      if (origHome === undefined) delete process.env['HOME'];
+      else process.env['HOME'] = origHome;
+      if (origKube === undefined) delete process.env['KUBECONFIG'];
+      else process.env['KUBECONFIG'] = origKube;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test('bwrap, Landlock, and Seatbelt allow v4 GoodVibes worktree extraRoBinds while rejecting product-home, v3 worktrees, and sensitive paths', async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'gv-v4-worktree-ro-')));
+    const origHome = process.env['HOME'];
+    const origKube = process.env['KUBECONFIG'];
+    try {
+      const fakeHome = join(base, 'home');
+      const workCwd = join(base, 'project-a');
+      const gvRoot = join(fakeHome, '.goodvibes');
+      const gvV4 = join(gvRoot, 'v4');
+      const v4WtRoot = join(gvV4, 'worktrees');
+      const v4Wt1 = join(v4WtRoot, 'wt-1');
+      const v4Wt2 = join(v4WtRoot, 'wt-2');
+      const v4Wt1Locked = join(v4Wt1, 'locked');
+      const v3Wt = join(gvRoot, 'worktrees', 'v3-wt');
+      const v3SubWt = join(gvRoot, 'v3', 'worktrees', 'v3-wt');
+      const extLinkToWt = join(base, 'ext-link-to-wt');
+      const evilWtLink = join(v4WtRoot, 'evil-link');
+      const kubeInWt2 = join(v4Wt2, 'kube.yaml');
+
+      for (const d of [workCwd, v4Wt1Locked, v4Wt2, v3Wt, v3SubWt]) {
+        mkdirSync(d, { recursive: true });
+      }
+      writeFileSync(join(gvV4, 'vault.db'), 'vault-secret', 'utf8');
+      writeFileSync(join(v4Wt1, 'readme.txt'), 'wt1-readme', 'utf8');
+      writeFileSync(join(v4Wt1Locked, 'pinned.txt'), 'locked-content', 'utf8');
+      writeFileSync(kubeInWt2, 'kube-in-wt2', 'utf8');
+      symlinkSync(v4Wt1, extLinkToWt);
+      symlinkSync(join(gvV4, 'vault.db'), evilWtLink);
+
+      process.env['HOME'] = fakeHome;
+      process.env['KUBECONFIG'] = kubeInWt2;
+
+      const rejectedRoBinds = [
+        gvRoot,
+        gvV4,
+        v4WtRoot,
+        join(gvV4, 'vault.db'),
+        v3Wt,
+        v3SubWt,
+        extLinkToWt,
+        evilWtLink,
+        v4Wt2, // contains relocated sensitive KUBECONFIG
+      ];
+
+      // 1. Landlock: allows v4Wt1 RO, rejects all non-worktree/v3/symlink/sensitive paths and extraRwBinds on v4Wt1
+      const ll = buildLandlockWrappedCommand(['/bin/true'], {
+        python3Path: '/usr/bin/python3',
+        abiVersion: 4,
+        cwd: workCwd,
+        homeDir: fakeHome,
+        privateTmpDir: join(base, 'tmp'),
+        extraRoBinds: [v4Wt1, ...rejectedRoBinds],
+        extraRwBinds: [v4Wt1],
+      });
+      const llCfg = JSON.parse(ll[4]!) as { ro: string[]; rw: string[] };
+      expect(llCfg.ro).toContain(v4Wt1);
+      expect(llCfg.rw).not.toContain(v4Wt1);
+      for (const rejected of rejectedRoBinds) {
+        expect(llCfg.ro, `Landlock must reject extraRoBind ${rejected}`).not.toContain(rejected);
+      }
+
+      // 2. Seatbelt: carves out v4Wt1 read AFTER productHomeDenyReadRules and BEFORE otherDenyReadRules, and denies writes
+      const sbpl = buildSeatbeltProfile(workCwd, true, fakeHome, join(base, 'tmp'), {
+        extraRoBinds: [v4Wt1, ...rejectedRoBinds],
+        extraRwBinds: [v4Wt1],
+      });
+      const denyGvReadIdx = sbpl.indexOf(`(deny file-read* (subpath "${gvRoot}")`);
+      const carveOutReadIdx = sbpl.indexOf(`(allow file-read* (subpath "${v4Wt1}")`);
+      const denyShadowIdx = sbpl.indexOf('(deny file-read* (literal "/etc/shadow")');
+      expect(denyGvReadIdx).toBeGreaterThan(-1);
+      expect(carveOutReadIdx).toBeGreaterThan(denyGvReadIdx);
+      expect(denyShadowIdx).toBeGreaterThan(carveOutReadIdx);
+      expect(sbpl).toContain(`(deny file-write* (subpath "${v4Wt1}") (literal "${v4Wt1}"))`);
+      for (const rejected of [v3Wt, v3SubWt, extLinkToWt, evilWtLink, v4Wt2]) {
+        expect(sbpl, `Seatbelt must not allow extraRoBind ${rejected}`).not.toContain(`(subpath "${rejected}")`);
+      }
+
+      // 3. bwrap: allows v4Wt1 RO (and nested RO inside v4Wt1 cwd), rejects all forbidden paths, verified live!
+      if (detectBubblewrapPath() !== null) {
+        const wrapped = wrapContainedCommand(['/bin/true'], {
+          cwd: workCwd,
+          useBubblewrap: true,
+          extraRoBinds: [v4Wt1, ...rejectedRoBinds],
+          extraRwBinds: [v4Wt1],
+        });
+        expect(wrapped.cmd).toContain(v4Wt1);
+        for (const rejected of [v3Wt, v3SubWt, extLinkToWt, evilWtLink, v4Wt2]) {
+          expect(wrapped.cmd, `bwrap must reject extraRoBind ${rejected}`).not.toContain(rejected);
+        }
+
+        const liveRo = await runContained(
+          [
+            '/bin/sh',
+            '-c',
+            [
+              `cat "${join(v4Wt1, 'readme.txt')}"`,
+              `echo pwn > "${join(v4Wt1, 'readme.txt')}" 2>/dev/null; r_w=$?`,
+              `cat "${join(gvV4, 'vault.db')}" 2>/dev/null; r_v=$?`,
+              'printf "|%s|%s" "$r_w" "$r_v"',
+            ].join('; '),
+          ],
+          {
+            cwd: workCwd,
+            useBubblewrap: true,
+            extraRoBinds: [v4Wt1, ...rejectedRoBinds],
+          },
+        );
+        expect(liveRo.sandboxedWithBwrap).toBe(true);
+        expect(liveRo.stdout).toMatch(/^wt1-readme\|[1-9]\|[1-9]$/);
+        expect(readFileSync(join(v4Wt1, 'readme.txt'), 'utf8')).toBe('wt1-readme');
+
+        // Also verify nested RO bind inside a v4 worktree cwd
+        const liveNestedInWt = await runContained(
+          [
+            '/bin/sh',
+            '-c',
+            [
+              `cat "${join(v4Wt1Locked, 'pinned.txt')}"`,
+              `echo pwn > "${join(v4Wt1Locked, 'pinned.txt')}" 2>/dev/null; r_l=$?`,
+              'printf "|%s" "$r_l"',
+            ].join('; '),
+          ],
+          {
+            cwd: v4Wt1,
+            useBubblewrap: true,
+            extraRoBinds: [v4Wt1Locked],
+          },
+        );
+        expect(liveNestedInWt.sandboxedWithBwrap).toBe(true);
+        expect(liveNestedInWt.stdout).toMatch(/^locked-content\|[1-9]$/);
+        expect(readFileSync(join(v4Wt1Locked, 'pinned.txt'), 'utf8')).toBe('locked-content');
+      }
+    } finally {
+      if (origHome === undefined) delete process.env['HOME'];
+      else process.env['HOME'] = origHome;
+      if (origKube === undefined) delete process.env['KUBECONFIG'];
+      else process.env['KUBECONFIG'] = origKube;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });

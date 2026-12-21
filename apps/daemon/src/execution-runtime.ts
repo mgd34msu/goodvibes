@@ -9,7 +9,14 @@ import {
   type TurnSuspensionRecord,
 } from '@goodvibes/contracts';
 import { DynamicAcpRegistry } from '@goodvibes/driver-acp';
+import {
+  detectUnverifiableCommand,
+  extractHarnessApprovalTargets,
+  hasHarnessWritePayload,
+  resolveEffectiveHarnessRiskClass,
+} from '@goodvibes/driver-core';
 import { CredentialPoolManager } from '@goodvibes/driver-native';
+import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   createPythonPtcTool,
@@ -27,6 +34,7 @@ import {
   restoreMultiRepoCheckpointGroup,
   type SessionManagedWorktreeTarget,
 } from '@goodvibes/vcs-git';
+import { reclampSessionCeilingForLiveGlobal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { McpUpstreamGateway } from './mcp-gateway.ts';
 
@@ -197,33 +205,101 @@ export function createDaemonExecutionRuntime(
     },
   });
 
+  const isAutonomousSession = (sid: string): boolean =>
+    daemon.delegatedChildSessions.has(sid)
+    || (daemon.delegationDepth.get(sid) ?? 0) > 0
+    || daemon.triggerOriginSessions.has(sid)
+    || daemon.isTriggerOrigin(sid);
+
+  const effectiveGateTurnInputParty = (sid: string) => {
+    const ovParty = daemon.engine.getSessionOverrides(sid)?.turnInputParty;
+    if (ovParty?.party === 'other') return ovParty;
+    if (daemon.isPeerExposed(sid)) return { party: 'other' as const, who: 'peer' };
+    return ovParty;
+  };
+
   const pythonPtc = new PythonPtcKernelManager({
     registry: daemon.tools,
-    policyGate: daemon.policy,
     permissionMode: (sessionId) => {
+      reclampSessionCeilingForLiveGlobal(
+        daemon.sink,
+        daemon.engine,
+        daemon.policy,
+        sessionId,
+        daemon.isPeerExposed(sessionId),
+      );
       const ov = daemon.engine.getSessionOverrides(sessionId);
       return daemon.policy.clampPermissionMode(
         ov?.permissionMode ?? daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
       );
     },
-    onPolicyAsk: async (req) => {
+    policyCheck: async (req) => {
+      reclampSessionCeilingForLiveGlobal(
+        daemon.sink,
+        daemon.engine,
+        daemon.policy,
+        req.sessionId,
+        daemon.isPeerExposed(req.sessionId),
+      );
       const sess = daemon.sink.getSession(req.sessionId);
+      const rawInputObj = req.rawInput && typeof req.rawInput === 'object' && !Array.isArray(req.rawInput)
+        ? req.rawInput
+        : undefined;
+      const ptcHasCommands = Boolean(req.command?.trim()) || extractHarnessApprovalTargets({
+        toolName: req.toolName,
+        riskClass: req.riskClass,
+        command: req.command,
+        rawInput: rawInputObj,
+      }).commands.length > 0;
+      const ptcRiskClass = resolveEffectiveHarnessRiskClass(
+        req.riskClass,
+        ptcHasCommands,
+        hasHarnessWritePayload(rawInputObj),
+      );
+      const ptcUnverifiable = detectUnverifiableCommand({
+        toolName: req.toolName,
+        riskClass: ptcRiskClass,
+        command: req.command,
+        rawInput: rawInputObj,
+      });
+      const taintSpec = rawInputObj ? extractOutgoingTaintSpecForTool(req.toolName, rawInputObj) : undefined;
+      const ownerEmail = daemon.live.ownerProfileStore?.get()?.email?.trim();
+      const ptcParty = effectiveGateTurnInputParty(req.sessionId);
       const gate = await daemon.engine.gateToolAction({
         sessionId: req.sessionId,
         turnId: sess?.activeTurnId ?? 'python_ptc',
         callId: `ptc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
         workspaceRoot: req.workspaceRoot,
         toolName: req.toolName,
-        riskClass: req.riskClass,
+        riskClass: ptcRiskClass,
         summary: req.summary,
         ...(req.command !== undefined ? { command: req.command } : {}),
         ...(req.targetPaths !== undefined ? { targetPaths: req.targetPaths } : {}),
-        ...(req.rawInput !== undefined ? { rawInput: req.rawInput } : {}),
+        ...(rawInputObj !== undefined ? { rawInput: rawInputObj } : {}),
+        ...(ptcUnverifiable !== undefined ? { rawCommandUnverifiable: ptcUnverifiable } : {}),
+        ...(ptcParty ? { turnInputParty: ptcParty } : {}),
+        ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
+        ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
+        ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
+        ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
         goodvibesHomes: [daemon.dataDir],
         sandboxed: daemon.hasOsContainment(),
+        autonomous: isAutonomousSession(req.sessionId),
         signal: req.signal,
       });
-      return gate.allowed;
+      if (!gate.allowed) {
+        return {
+          action: 'deny',
+          reason: gate.reason,
+          decidedBy: 'rule',
+        };
+      }
+      return {
+        action: 'allow',
+        reason: gate.reason,
+        decidedBy: 'rule',
+        ...(gate.isolateNetwork !== undefined ? { isolateNetwork: gate.isolateNetwork } : {}),
+      };
     },
     ...(daemon.policy.requiresOsContainment() ? { requireSandbox: true } : {}),
   });

@@ -643,6 +643,7 @@ export class PythonPtcKernelManager {
         cwd: safeWorkspace,
         ...(binds.extraRwBinds.length > 0 ? { extraRwBinds: binds.extraRwBinds } : {}),
         ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
+        ...(binds.readOnlyCwd ? { readOnlyCwd: true } : {}),
         isolateNetwork: containment.isolateNetwork,
         signal: ctx.signal,
       });

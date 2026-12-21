@@ -104,7 +104,10 @@ export interface ComposerAttachment {
 }
 
 export async function retryFailedTurn(params: {
-  readonly client: Pick<GoodVibesClient, 'call' | 'loadSessionDetail'>;
+  readonly client: {
+    readonly call: <TResult = unknown>(method: string, params?: Record<string, unknown>) => Promise<TResult>;
+    readonly loadSessionDetail: GoodVibesClient['loadSessionDetail'];
+  };
   readonly sessionId: string;
   readonly messages: readonly MessageRecord[];
   readonly shouldContinue?: (() => boolean) | undefined;
@@ -1205,7 +1208,7 @@ export function ChatView(props: {
       && activeSessionIdRef.current === reqSessionId;
     try {
       const retried = await retryFailedTurn({
-        client: reqClient,
+        client: { call: callWithStepUp, loadSessionDetail: reqClient.loadSessionDetail.bind(reqClient) },
         sessionId: reqSessionId,
         messages,
         shouldContinue: isStillActiveSession,
@@ -1712,9 +1715,9 @@ export function ChatView(props: {
           </div>
           {queued.map((item, idx) => {
             const saveQueuedEdit = async (): Promise<void> => {
-              if (!activeSessionId || !editingQueueText.trim()) return;
+              if (!client || !activeSessionId || !editingQueueText.trim()) return;
               try {
-                await client?.call('queue.edit', {
+                await callWithStepUp('queue.edit', {
                   sessionId: activeSessionId,
                   itemId: item.id,
                   content: editingQueueText.trim(),
@@ -1772,7 +1775,7 @@ export function ChatView(props: {
                       <button
                         type="button"
                         className="gv-btn gv-btn-danger"
-                        onClick={() => activeSessionId && void client?.call('queue.delete', { sessionId: activeSessionId, itemId: item.id }).catch((e) => notifyRpcErr(e))}
+                        onClick={() => client && activeSessionId && void callWithStepUp('queue.delete', { sessionId: activeSessionId, itemId: item.id }).catch(notifyRpcErr)}
                       >
                         Remove
                       </button>

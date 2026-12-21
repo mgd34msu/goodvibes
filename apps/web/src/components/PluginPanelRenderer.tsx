@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { isTauriDesktop } from '../lib/desktop-bridge.ts';
 import {
@@ -403,6 +403,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
   const [authHtmlDoc, setAuthHtmlDoc] = useState<string | null>(null);
   const [authHtmlLoading, setAuthHtmlLoading] = useState(false);
   const [authHtmlError, setAuthHtmlError] = useState<string | null>(null);
+  const authHtmlLoadCountRef = useRef(0);
 
   const isRelayTransport = Boolean(
     client && (
@@ -432,6 +433,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
   );
 
   const hostGuard = useHostEpoch(client, qualifiedPanelId, () => {
+    authHtmlLoadCountRef.current = 0;
     setAuthHtmlDoc(null);
     setAuthHtmlLoading(false);
     setAuthHtmlError(null);
@@ -439,6 +441,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
 
   useEffect(() => {
     if (!needsAuthenticatedHtmlFetch || !client) {
+      authHtmlLoadCountRef.current = 0;
       setAuthHtmlDoc(null);
       setAuthHtmlLoading(false);
       setAuthHtmlError(null);
@@ -446,6 +449,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     }
     const req = hostGuard.capture();
     const abort = typeof AbortController === 'function' ? new AbortController() : null;
+    authHtmlLoadCountRef.current = 0;
     setAuthHtmlLoading(true);
     setAuthHtmlError(null);
 
@@ -847,6 +851,13 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
                     sandbox="allow-scripts allow-forms"
                     referrerPolicy="no-referrer"
                     srcDoc={authHtmlDoc}
+                    onLoad={() => {
+                      authHtmlLoadCountRef.current += 1;
+                      if (authHtmlLoadCountRef.current > 1) {
+                        setAuthHtmlDoc(null);
+                        setAuthHtmlError('Blocked unexpected plugin view iframe navigation.');
+                      }
+                    }}
                     style={{
                       width: '100%',
                       minHeight: 280,

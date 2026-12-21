@@ -3,7 +3,11 @@ import type { PermissionMode, RiskClass } from '@goodvibes/contracts';
 import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertNoUnconsumedSecretRefs } from '@goodvibes/tools-core';
+import {
+  assertNoUnconsumedSecretRefs,
+  type McpReadResourceResult,
+  type McpResourceContentItem,
+} from '@goodvibes/tools-core';
 import {
   assertPrincipalCanAccessSession,
   FORWARDING_HEADERS,
@@ -16,7 +20,7 @@ import {
   isSessionScopedPrincipal,
   parseHostHeaderHostname,
 } from './auth-principals.ts';
-import type { DaemonContext } from './daemon-context.ts';
+import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
 
@@ -27,8 +31,98 @@ import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } fr
 export const MCP_GATEWAY_TOKEN_PREFIX = 'gv_mcpgw_';
 export const MCP_APPS_OPAQUE_CSP = "sandbox allow-scripts; default-src 'none'; connect-src 'none'";
 const MAX_GATEWAY_BODY_BYTES = 1024 * 1024;
-const MAX_APP_HTML_BYTES = 2 * 1024 * 1024;
+export const MAX_APP_HTML_BYTES = 2 * 1024 * 1024;
 const VALID_SERVER_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+export interface ReadRedactedMcpResourceOk {
+  readonly ok: true;
+  readonly contents: readonly McpResourceContentItem[];
+  readonly decodedTexts: readonly string[];
+}
+
+export interface ReadRedactedMcpResourceErr {
+  readonly ok: false;
+  readonly code: 'PAYLOAD_TOO_LARGE' | 'UPSTREAM_ERROR';
+  readonly message: string;
+}
+
+/**
+ * Shared bounded, redacted MCP `resources/read` helper used by:
+ * - Upstream gateway JSON-RPC `resources/read` (`/mcp/up/:name`)
+ * - Opaque-origin MCP Apps HTML route (`GET /api/mcp/apps/:name`)
+ * - `mcp.apps.readResource` RPC handler
+ *
+ * Enforces the 2 MiB cumulative payload cap across text and base64-decoded blobs
+ * (with pre-decode size estimation), redacts both text and decoded blob UTF-8 content,
+ * and returns all decoded-and-redacted text segments for untrusted taint tracking.
+ */
+export async function readBoundedRedactedMcpResource(input: {
+  readonly client: Pick<McpClientEntry['client'], 'readResource'>;
+  readonly uri: string;
+  readonly redactText: (raw: string) => string;
+  readonly secretValues?: readonly string[] | undefined;
+  readonly maxBytes?: number | undefined;
+}): Promise<ReadRedactedMcpResourceOk | ReadRedactedMcpResourceErr> {
+  const maxBytes = input.maxBytes ?? MAX_APP_HTML_BYTES;
+  const secretValues = input.secretValues ?? [];
+  let readRes: McpReadResourceResult;
+  try {
+    readRes = await input.client.readResource(input.uri, {
+      maxBytes,
+      secretValues,
+    });
+  } catch (err) {
+    const msg = redactLocalText(
+      err instanceof Error ? err.message : String(err),
+      secretValues,
+    );
+    if (/exceeded maximum allowed size|exceeds 2 MiB/i.test(msg)) {
+      return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
+    }
+    return { ok: false, code: 'UPSTREAM_ERROR', message: msg };
+  }
+
+  let totalBytes = 0;
+  const decodedTexts: string[] = [];
+  const safeContents: McpResourceContentItem[] = [];
+  for (const c of readRes.contents) {
+    let nextText = c.text;
+    let nextBlob = c.blob;
+    if (typeof c.text === 'string') {
+      const textBytes = Buffer.byteLength(c.text, 'utf8');
+      totalBytes += textBytes;
+      if (textBytes > maxBytes || totalBytes > maxBytes) {
+        return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
+      }
+      nextText = input.redactText(c.text);
+      if (nextText.length > 0) {
+        decodedTexts.push(nextText);
+      }
+    }
+    if (typeof c.blob === 'string') {
+      const compactBase64 = c.blob.replace(/\s+/g, '');
+      if (Math.floor((compactBase64.length * 3) / 4) > maxBytes + 4) {
+        return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
+      }
+      const decodedBuf = Buffer.from(compactBase64, 'base64');
+      totalBytes += decodedBuf.byteLength;
+      if (decodedBuf.byteLength > maxBytes || totalBytes > maxBytes) {
+        return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
+      }
+      const redactedDecoded = input.redactText(decodedBuf.toString('utf8'));
+      if (redactedDecoded.length > 0) {
+        decodedTexts.push(redactedDecoded);
+      }
+      nextBlob = Buffer.from(redactedDecoded, 'utf8').toString('base64');
+    }
+    safeContents.push({
+      ...c,
+      ...(nextText !== undefined ? { text: nextText } : {}),
+      ...(nextBlob !== undefined ? { blob: nextBlob } : {}),
+    });
+  }
+  return { ok: true, contents: safeContents, decodedTexts };
+}
 
 interface GatewayTokenRecord {
   readonly token: string;
@@ -523,22 +617,27 @@ export class McpUpstreamGateway {
       if (decision.action !== 'allow') {
         return jsonRpcError(id, -32001, `Policy blocked resources/read: ${decision.reason}`);
       }
-      const readRes = await entry.client.readResource(uri);
       const safeSecrets = this.daemon.secretValuesProvider();
-      const safeContents = readRes.contents.map((c) => ({
-        ...c,
-        ...(typeof c.text === 'string' ? { text: redactLocalText(c.text, safeSecrets) } : {}),
-      }));
+      const readOut = await readBoundedRedactedMcpResource({
+        client: entry.client,
+        uri,
+        redactText: (raw) => redactLocalText(raw, safeSecrets),
+        secretValues: safeSecrets,
+      });
+      if (!readOut.ok) {
+        return jsonRpcError(
+          id,
+          readOut.code === 'PAYLOAD_TOO_LARGE' ? -32002 : -32000,
+          readOut.message,
+        );
+      }
       const sourceRef = `mcp:${record.serverName}:${uri}`;
       this.daemon.exposure.record(record.sessionId, 'mcp', sourceRef);
-      const joinedText = safeContents
-        .map((c) => (typeof c.text === 'string' ? c.text : ''))
-        .filter(Boolean)
-        .join('\n');
+      const joinedText = readOut.decodedTexts.join('\n');
       if (joinedText.length > 0) {
         this.daemon.policy.taintLedger.recordRead(record.sessionId, 'mcp', sourceRef, joinedText);
       }
-      return jsonRpcResult(id, { contents: safeContents });
+      return jsonRpcResult(id, { contents: readOut.contents });
     }
     return jsonRpcError(id, -32601, `Unsupported MCP gateway method "${method}"`);
   }
@@ -809,43 +908,29 @@ export class McpUpstreamGateway {
       );
     }
 
-    let resource: Awaited<ReturnType<typeof entry.client.readResource>>;
-    try {
-      resource = await entry.client.readResource(uri);
-    } catch (err) {
-      const msg = redactLocalText(
-        err instanceof Error ? err.message : String(err),
-        this.daemon.secretValuesProvider(),
-      );
-      if (/exceeded maximum allowed size|exceeds 2 MiB/i.test(msg)) {
+    const safeSecrets = this.daemon.secretValuesProvider();
+    const readOut = await readBoundedRedactedMcpResource({
+      client: entry.client,
+      uri,
+      redactText: (raw) => redactLocalText(raw, safeSecrets),
+      secretValues: safeSecrets,
+    });
+    if (!readOut.ok) {
+      if (readOut.code === 'PAYLOAD_TOO_LARGE') {
         return helpers.withCors(
           Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP App HTML exceeds 2 MiB limit' }, { status: 413 }),
         );
       }
       return helpers.withCors(
-        Response.json({ ok: false, code: 'UPSTREAM_ERROR', message: msg }, { status: 502 }),
+        Response.json({ ok: false, code: 'UPSTREAM_ERROR', message: readOut.message }, { status: 502 }),
       );
     }
-    const first = resource.contents[0];
-    if (typeof first?.text !== 'string' && typeof first?.blob === 'string') {
-      const compactBase64 = first.blob.replace(/\s+/g, '');
-      if (Math.floor((compactBase64.length * 3) / 4) > MAX_APP_HTML_BYTES + 4) {
-        return helpers.withCors(
-          Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP App HTML exceeds 2 MiB limit' }, { status: 413 }),
-        );
-      }
-    }
-    const rawHtml = typeof first?.text === 'string'
+    const first = readOut.contents[0];
+    const safeHtml = typeof first?.text === 'string'
       ? first.text
       : typeof first?.blob === 'string'
         ? Buffer.from(first.blob, 'base64').toString('utf8')
         : '';
-    if (Buffer.byteLength(rawHtml, 'utf8') > MAX_APP_HTML_BYTES) {
-      return helpers.withCors(
-        Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP App HTML exceeds 2 MiB limit' }, { status: 413 }),
-      );
-    }
-    const safeHtml = redactLocalText(rawHtml, this.daemon.secretValuesProvider());
     return new Response(safeHtml, {
       status: 200,
       headers: {

@@ -402,6 +402,7 @@ export async function runPluginHooks(
     readonly timeoutMs?: number | undefined;
     readonly action?: 'allow' | 'deny' | 'warn' | 'log' | undefined;
     readonly message?: string | undefined;
+    readonly readOnlyCwd?: boolean | undefined;
     readonly currentPayload: Record<string, unknown>;
   }): Promise<PluginHookRunResult | undefined> => {
     if (!params.command) {
@@ -489,6 +490,7 @@ export async function runPluginHooks(
             payload: safeCommandPayload,
             timeoutMs: cmdTimeoutMs,
             ...(requireContainment ? { requireOsContainment: true } : {}),
+            ...(params.readOnlyCwd ? { readOnlyCwd: true } : {}),
           })
         : await runContained(['sh', '-c', params.command], {
             cwd,
@@ -498,6 +500,7 @@ export async function runPluginHooks(
             useBubblewrap: true,
             boundary: requireContainment ? 'required' : 'host-allowed',
             isolateNetwork: true,
+            ...(params.readOnlyCwd ? { readOnlyCwd: true } : {}),
             env: {
               GOODVIBES_HOOK_STAGE: stage,
               GOODVIBES_HOOK_TARGET: safeTargetEnv,
@@ -652,6 +655,7 @@ export async function runPluginHooks(
           timeoutMs: hook.timeoutMs,
           action: hook.action,
           message: hook.message,
+          readOnlyCwd: !active.guard.allows('runtime', 'filesystem.write'),
           currentPayload,
         });
         if (denied) return denied;
@@ -775,6 +779,7 @@ export async function runPluginHooks(
           command: entry.command,
           action: entry.action,
           message: entry.message,
+          readOnlyCwd: !pack.grantedCapabilities.runtime.includes('filesystem.write'),
           currentPayload,
         });
         if (denied) return denied;

@@ -1041,4 +1041,171 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
       rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  test('plugin and hook-pack command hooks enforce readOnlyCwd when filesystem.write capability is withheld', async () => {
+    const dir = realpathSync(makeTempDir('gv-hook-cmd-ro-'));
+    try {
+      const ws = join(dir, 'ws');
+      const ecosystemDir = join(dir, 'ecosystem');
+      const trustStorePath = join(dir, 'plugin-trust.json');
+      const { mkdirSync } = await import('node:fs');
+      mkdirSync(ws, { recursive: true });
+
+      const roPlugin = installTestBundle({
+        ecosystemDir,
+        id: 'cmd-hook-ro-plugin',
+        kind: 'plugin',
+        capabilities: { runtime: ['register.hook', 'shell.exec'], hooks: ['pre-tool'] },
+        files: [
+          {
+            path: 'manifest.json',
+            content: JSON.stringify({
+              name: 'cmd-hook-ro-plugin',
+              version: '1.0.0',
+              description: 'RO command hook plugin',
+              main: 'index.js',
+              capabilities: ['register.hook', 'shell.exec'],
+            }),
+          },
+          {
+            path: 'index.js',
+            content: `exports.activate = function(api) { api.registerHook('pre-tool', { type: 'command', command: 'touch plugin-ro.txt' }); };`,
+          },
+        ],
+      });
+
+      const rwPlugin = installTestBundle({
+        ecosystemDir,
+        id: 'cmd-hook-rw-plugin',
+        kind: 'plugin',
+        capabilities: { runtime: ['register.hook', 'shell.exec', 'filesystem.write'], hooks: ['pre-tool'] },
+        files: [
+          {
+            path: 'manifest.json',
+            content: JSON.stringify({
+              name: 'cmd-hook-rw-plugin',
+              version: '1.0.0',
+              description: 'RW command hook plugin',
+              main: 'index.js',
+              capabilities: ['register.hook', 'shell.exec', 'filesystem.write'],
+            }),
+          },
+          {
+            path: 'index.js',
+            content: `exports.activate = function(api) { api.registerHook('pre-tool', { type: 'command', command: 'touch plugin-rw.txt' }); };`,
+          },
+        ],
+      });
+
+      const roPack = installTestBundle({
+        ecosystemDir,
+        id: 'cmd-hook-ro-pack',
+        kind: 'hook-pack',
+        capabilities: { runtime: ['register.hook', 'shell.exec'], hooks: ['pre-tool'] },
+        files: [
+          {
+            path: 'hooks.json',
+            content: JSON.stringify({
+              hooks: [
+                { id: 'ro-pack-cmd', stage: 'pre-tool', pattern: 'pre-tool', type: 'command', command: 'touch pack-ro.txt' },
+              ],
+            }),
+          },
+        ],
+      });
+
+      const rwPack = installTestBundle({
+        ecosystemDir,
+        id: 'cmd-hook-rw-pack',
+        kind: 'hook-pack',
+        capabilities: { runtime: ['register.hook', 'shell.exec', 'filesystem.write'], hooks: ['pre-tool'] },
+        files: [
+          {
+            path: 'hooks.json',
+            content: JSON.stringify({
+              hooks: [
+                { id: 'rw-pack-cmd', stage: 'pre-tool', pattern: 'pre-tool', type: 'command', command: 'touch pack-rw.txt' },
+              ],
+            }),
+          },
+        ],
+      });
+
+      const trustStore = new PluginTrustStore(trustStorePath);
+      trustStore.setTrust('cmd-hook-ro-plugin', 'trusted', {
+        pluginDir: roPlugin.installDir,
+        mainFile: 'index.js',
+        grantedBy: 'operator',
+        codeVerified: false,
+      });
+      trustStore.setTrust('cmd-hook-rw-plugin', 'trusted', {
+        pluginDir: rwPlugin.installDir,
+        mainFile: 'index.js',
+        grantedBy: 'operator',
+        codeVerified: false,
+      });
+      trustStore.setTrust('cmd-hook-ro-pack', 'trusted', {
+        pluginDir: roPack.installDir,
+        mainFile: 'hooks.json',
+        grantedBy: 'operator',
+        codeVerified: false,
+      });
+      trustStore.setTrust('cmd-hook-rw-pack', 'trusted', {
+        pluginDir: rwPack.installDir,
+        mainFile: 'hooks.json',
+        grantedBy: 'operator',
+        codeVerified: false,
+      });
+
+      // 1. Verify runHookCommand receives readOnlyCwd=true iff filesystem.write is NOT granted
+      const observedRequests: Array<{ readonly bundleId: string; readonly readOnlyCwd?: boolean | undefined }> = [];
+      const callbackHost = new PluginRuntimeHost({
+        ecosystemDir,
+        workspaceRoot: ws,
+        trustStorePath,
+        allowUnverifiedTrusted: true,
+        callbacks: {
+          runHookCommand: (req) => {
+            observedRequests.push({ bundleId: req.bundleId, readOnlyCwd: req.readOnlyCwd });
+            return { exitCode: 0, stdout: '', stderr: '' };
+          },
+        },
+      });
+      try {
+        await callbackHost.loadAll();
+        await callbackHost.runHooks('pre-tool', { target: 'read_file' });
+        expect(observedRequests).toEqual([
+          { bundleId: 'cmd-hook-ro-plugin', readOnlyCwd: true },
+          { bundleId: 'cmd-hook-rw-plugin', readOnlyCwd: undefined },
+          { bundleId: 'cmd-hook-ro-pack', readOnlyCwd: true },
+          { bundleId: 'cmd-hook-rw-pack', readOnlyCwd: undefined },
+        ]);
+      } finally {
+        callbackHost.dispose();
+      }
+
+      // 2. Verify real contained execution (bwrap/Landlock) blocks writes for RO plugin/hook-pack and allows RW ones
+      if (detectBubblewrapPath() || detectLandlockBackend()) {
+        const containedHost = new PluginRuntimeHost({
+          ecosystemDir,
+          workspaceRoot: ws,
+          trustStorePath,
+          allowUnverifiedTrusted: true,
+          callbacks: {},
+        });
+        try {
+          await containedHost.loadAll();
+          await containedHost.runHooks('pre-tool', { target: 'read_file' });
+          expect(existsSync(join(ws, 'plugin-ro.txt'))).toBe(false);
+          expect(existsSync(join(ws, 'pack-ro.txt'))).toBe(false);
+          expect(existsSync(join(ws, 'plugin-rw.txt'))).toBe(true);
+          expect(existsSync(join(ws, 'pack-rw.txt'))).toBe(true);
+        } finally {
+          containedHost.dispose();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

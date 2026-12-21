@@ -301,10 +301,10 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
   ): boolean => {
     if (!caller || isOwnerPrincipal(caller) || isAdminPrincipal(caller)) return true;
     if (caller.kind === 'guest') {
-      return Boolean(
-        (caller.roomId && caller.roomId === room.id)
-        || (room.sessionId && room.sessionId === caller.sessionId),
-      );
+      if (caller.roomId) {
+        return caller.roomId === room.id;
+      }
+      return Boolean(room.sessionId && room.sessionId === caller.sessionId);
     }
     if (caller.kind === 'user') {
       if (room.projectId && !isPrincipalAllowedProject(caller, room.projectId)) {

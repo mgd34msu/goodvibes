@@ -647,4 +647,151 @@ describe('Remote sandbox providers', () => {
     expect(winCwdInRo.every((g) => g.access === 'read-only')).toBe(true);
     expect(winCwdInRo.some((g) => g.path === 'C:\\Work\\locked\\sub' && g.access === 'read-only')).toBe(true);
   });
+
+  test('Docker buildDockerCreateArgs overlays intermediate ancestors >= 2 segments deep with tmpfs + safe siblings before nested RO binds', () => {
+    const base = makeTempDir('gv-docker-nested-ro-overlay-');
+    const ws = join(base, 'ws');
+    const wsA = join(ws, 'a');
+    const wsAB = join(wsA, 'b');
+    const wsABRo = join(wsAB, 'locked.txt');
+    const wsASib = join(wsA, 'sibling.txt');
+    const wsABOther = join(wsAB, 'other.txt');
+    const extraParent = join(base, 'parent');
+    const extraA = join(extraParent, 'a');
+    const extraARoDir = join(extraA, 'ro-dir');
+    const extraASibDir = join(extraA, 'rw-sib');
+    const extraASsh = join(extraA, '.ssh');
+    const extraALink = join(extraA, 'link-sib');
+
+    for (const d of [wsAB, extraARoDir, extraASibDir, extraASsh]) {
+      mkdirSync(d, { recursive: true });
+    }
+    writeFileSync(wsABRo, 'locked', 'utf8');
+    writeFileSync(wsASib, 'sib', 'utf8');
+    writeFileSync(wsABOther, 'other', 'utf8');
+    symlinkSync(extraASibDir, extraALink);
+
+    const realWs = realpathSync(ws);
+    const realWsABRo = realpathSync(wsABRo);
+    const realWsASib = realpathSync(wsASib);
+    const realWsABOther = realpathSync(wsABOther);
+    const realExtraParent = realpathSync(extraParent);
+    const realExtraA = realpathSync(extraA);
+    const realExtraARoDir = realpathSync(extraARoDir);
+    const realExtraASibDir = realpathSync(extraASibDir);
+    const realExtraASsh = realpathSync(extraASsh);
+    const linkSibPath = join(realExtraA, 'link-sib');
+
+    const provider = new DockerIronProxySandboxProvider();
+    const sidecar = buildIronProxySidecarConfig({ sessionId: 'ovl1', isolateNetwork: true });
+
+    const args = provider.buildDockerCreateArgs(
+      'ovl1',
+      {
+        cwd: ws,
+        extraRwBinds: [extraParent],
+        extraRoBinds: [wsABRo, extraARoDir],
+      },
+      sidecar,
+    );
+
+    // 1. Inside writable /workspace: /workspace/a and /workspace/a/b overlaid with tmpfs + non-RO siblings BEFORE RO bind
+    const wsTmpfsAIdx = args.indexOf('type=tmpfs,destination=/workspace/a');
+    const wsSibIdx = args.indexOf(`type=bind,source=${realWsASib},target=/workspace/a/sibling.txt`);
+    const wsTmpfsABIdx = args.indexOf('type=tmpfs,destination=/workspace/a/b');
+    const wsOtherIdx = args.indexOf(`type=bind,source=${realWsABOther},target=/workspace/a/b/other.txt`);
+    const wsRoIdx = args.indexOf(`type=bind,source=${realWsABRo},target=/workspace/a/b/locked.txt,readonly`);
+    expect(wsTmpfsAIdx).toBeGreaterThan(-1);
+    expect(wsSibIdx).toBeGreaterThan(wsTmpfsAIdx);
+    expect(wsTmpfsABIdx).toBeGreaterThan(wsTmpfsAIdx);
+    expect(wsOtherIdx).toBeGreaterThan(wsTmpfsABIdx);
+    expect(wsRoIdx).toBeGreaterThan(wsTmpfsABIdx);
+    expect(args).not.toContain(`type=bind,source=${realWs}/a/b,target=/workspace/a/b`);
+    expect(args).not.toContain(`type=bind,source=${realWsABRo},target=/workspace/a/b/locked.txt`);
+
+    // 2. Inside extraRwBinds (/tmp/.../parent): /parent/a overlaid with tmpfs + safe sibling rw-sib, skipping ro-dir, .ssh, and symlinks
+    const rwParentIdx = args.indexOf(`type=bind,source=${realExtraParent},target=${realExtraParent}`);
+    const extraTmpfsAIdx = args.indexOf(`type=tmpfs,destination=${realExtraA}`);
+    const extraSibIdx = args.indexOf(`type=bind,source=${realExtraASibDir},target=${realExtraASibDir}`);
+    const extraRoIdx = args.indexOf(`type=bind,source=${realExtraARoDir},target=${realExtraARoDir},readonly`);
+    expect(rwParentIdx).toBeGreaterThan(-1);
+    expect(extraTmpfsAIdx).toBeGreaterThan(rwParentIdx);
+    expect(extraSibIdx).toBeGreaterThan(extraTmpfsAIdx);
+    expect(extraRoIdx).toBeGreaterThan(extraTmpfsAIdx);
+    expect(args).not.toContain(`type=bind,source=${realExtraARoDir},target=${realExtraARoDir}`);
+    expect(args).not.toContain(`type=bind,source=${realExtraASsh},target=${realExtraASsh}`);
+    expect(args).not.toContain(`type=bind,source=${linkSibPath},target=${linkSibPath}`);
+
+    // 3. readOnlyCwd nested >= 2 segments deep inside extraRwBinds overlays intermediate ancestor before mounting cwd RO
+    const roCwdNestedArgs = provider.buildDockerCreateArgs(
+      'ovl2',
+      {
+        cwd: extraARoDir,
+        readOnlyCwd: true,
+        extraRwBinds: [extraParent],
+      },
+      sidecar,
+    );
+    const ancTmpfsIdx = roCwdNestedArgs.indexOf(`type=tmpfs,destination=${realExtraA}`);
+    const roCwdHostIdx = roCwdNestedArgs.indexOf(`type=bind,source=${realExtraARoDir},target=${realExtraARoDir},readonly`);
+    expect(ancTmpfsIdx).toBeGreaterThan(-1);
+    expect(roCwdHostIdx).toBeGreaterThan(ancTmpfsIdx);
+
+    // 4. Fail closed if an intermediate ancestor does not exist on host
+    const missingAncTarget = join(ws, 'missing-anc', 'locked.txt');
+    expect(() =>
+      provider.buildDockerCreateArgs('ovl3', { cwd: ws, extraRoBinds: [missingAncTarget] }, sidecar),
+    ).toThrow(/intermediate ancestor/i);
+  });
+
+  test('Windows AppContainer ACL spec canonicalizes Win32 device/UNC prefixes and strips trailing dots/spaces per non-root segment', () => {
+    // Device prefixes (\\?\, \\.\, \\?\UNC\, \\.\UNC\) and trailing dots/spaces cannot bypass RO-dominates-RW
+    const grants = buildAppContainerWorkspaceAclSpec({
+      workspacePath: 'C:\\Work\\app',
+      appContainerSid: 'S-1-15-2-9',
+      extraRoBinds: ['C:\\Work\\locked', '\\\\server\\share\\ro-dir'],
+      extraRwBinds: [
+        '\\\\?\\C:\\Work\\locked',
+        '\\\\.\\C:\\Work\\locked\\sub',
+        '//?/C:/Work/locked/deep',
+        'C:\\Work\\locked. ',
+        'C:\\Work\\locked . \\sub...',
+        '\\\\?\\UNC\\server\\share\\ro-dir',
+        '\\\\.\\UNC\\server\\share\\ro-dir. \\sub',
+        'C:\\Work\\allowed-rw',
+      ],
+    });
+    expect(grants.map((g) => `${g.access}:${g.path}`)).toEqual([
+      'read-write:C:\\Work\\app',
+      'read-write:C:\\Work\\allowed-rw',
+      'read-only:C:\\Work\\locked',
+      'read-only:\\\\server\\share\\ro-dir',
+    ]);
+
+    // Trailing dots/spaces and device prefixes cannot bypass sensitive path filtering
+    const sensitiveGrants = buildAppContainerWorkspaceAclSpec({
+      workspacePath: 'C:\\Work\\app',
+      appContainerSid: 'S-1-15-2-10',
+      extraRoBinds: [
+        'C:\\Users\\alice\\.ssh. ',
+        '\\\\?\\C:\\Users\\alice\\.goodvibes...',
+        '\\\\?\\UNC\\srv\\share\\.aws . \\creds',
+      ],
+      extraRwBinds: [
+        '\\\\.\\C:\\Users\\alice\\.npmrc.',
+        'C:\\Users\\alice\\.gnupg  \\keys',
+      ],
+    });
+    expect(sensitiveGrants.map((g) => `${g.access}:${g.path}`)).toEqual([
+      'read-write:C:\\Work\\app',
+    ]);
+
+    // Workspace matching an RO bind via extended prefix or trailing dot becomes read-only
+    const wsBypass = buildAppContainerWorkspaceAclSpec({
+      workspacePath: '\\\\?\\C:\\Work\\locked. \\sub',
+      appContainerSid: 'S-1-15-2-11',
+      extraRoBinds: ['C:\\Work\\locked'],
+    });
+    expect(wsBypass.every((g) => g.access === 'read-only')).toBe(true);
+  });
 });

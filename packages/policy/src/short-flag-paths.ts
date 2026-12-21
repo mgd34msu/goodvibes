@@ -51,3 +51,76 @@ export function extractAttachedShortFlagPaths(tok: string): string[] {
   }
   return out;
 }
+
+const CURL_FORM_SUFFIX_RE = /;(?:type|filename|headers|encoder)=/i;
+
+/**
+ * Shared token-to-path candidate extractor used across product-reach rules,
+ * command path expansion, and remembered-rule workspace scoping.
+ *
+ * Extracts candidates across bare operands, `=` RHS values (including clustered
+ * short flags such as `-sFfile=@ssh_link`), attached short-flag tails, leading
+ * `@`/`<` file-read prefixes, curl `-F` form suffixes (`;type=...`, `;filename=...`,
+ * `;headers=...`, `;encoder=...`), and comma-separated `key=val` fragments
+ * (e.g. `--mount=type=bind,source=/repo-b,target=/mnt`).
+ */
+export function extractTokenPathCandidates(rawTok: string): string[] {
+  const tok = rawTok.replace(/^["']|["']$/g, '');
+  if (!tok) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const pushCandidate = (raw: string): void => {
+    const clean = raw.replace(/^["']|["']$/g, '');
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+    // Strip curl `-F` / `--form` parameter suffixes (`;type=...`, `;filename=...`, `;headers=...`, `;encoder=...`)
+    // and also inspect `;headers=@file` values which read header files from disk.
+    const formSuffixIdx = clean.search(CURL_FORM_SUFFIX_RE);
+    if (formSuffixIdx > 0) {
+      pushCandidate(clean.slice(0, formSuffixIdx));
+      for (const seg of clean.slice(formSuffixIdx + 1).split(';')) {
+        const hdrMatch = /^headers=(.+)$/i.exec(seg.trim());
+        if (hdrMatch?.[1]) {
+          pushCandidate(hdrMatch[1]);
+        }
+      }
+    }
+    // Strip curl/HTTPie/gcc/rsp leading `@` or `<` file-read prefixes (`curl -d @/tmp/link`,
+    // `curl --data=@ssh_link`, `curl -F file=@ssh_link`, `curl -F file=<ssh_link`, `gcc @secret_link`).
+    if ((clean.startsWith('@') || clean.startsWith('<')) && clean.length > 1) {
+      pushCandidate(clean.slice(1));
+    }
+    // Inspect comma-separated `key=val` fragments (e.g. `--mount=type=bind,source=/repo-b,target=/mnt`
+    // or bare operand `type=bind,source=/repo-b,target=/mnt`).
+    if (clean.includes(',')) {
+      for (const part of clean.split(',')) {
+        const pEq = part.indexOf('=');
+        if (pEq > 0 && pEq < part.length - 1) {
+          pushCandidate(part.slice(pEq + 1));
+        }
+      }
+    }
+    // Also split nested `key=val` inside non-flag fragments (e.g. attached tail `file=@ssh_link`).
+    if (!clean.startsWith('-')) {
+      const innerEq = clean.indexOf('=');
+      if (innerEq > 0 && innerEq < clean.length - 1) {
+        pushCandidate(clean.slice(innerEq + 1));
+      }
+    }
+  };
+  if (!tok.startsWith('-')) {
+    // Always include the token itself (even when it contains `=`, e.g. `cat ./a=b` symlink).
+    pushCandidate(tok);
+  }
+  const eqIdx = tok.indexOf('=');
+  if (eqIdx > 0 && eqIdx < tok.length - 1) {
+    pushCandidate(tok.slice(eqIdx + 1));
+  }
+  if (tok.startsWith('-') && !tok.startsWith('--') && tok.length > 2) {
+    for (const attached of extractAttachedShortFlagPaths(tok)) {
+      pushCandidate(attached);
+    }
+  }
+  return out;
+}

@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { extractAttachedShortFlagPaths } from './short-flag-paths.ts';
+import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import {
   getWrapperBoolLongFlags,
   getWrapperOptionalLongFlags,
@@ -1334,46 +1334,7 @@ export function checkContainerBindMounts(
   return null;
 }
 
-export function extractArgPathCandidates(rawTok: string): string[] {
-  const tok = rawTok.replace(/^["']|["']$/g, '');
-  if (!tok) return [];
-  const candidatesToCheck: string[] = [];
-  const pushCandidate = (raw: string): void => {
-    const clean = raw.replace(/^["']|["']$/g, '');
-    if (!clean) return;
-    if (!candidatesToCheck.includes(clean)) candidatesToCheck.push(clean);
-    // Strip curl/HTTPie/form leading `@` or `<` file-read prefixes (`curl -d @/tmp/link`, `-F file=@/tmp/link`, `-F file=</tmp/link`).
-    if ((clean.startsWith('@') || clean.startsWith('<')) && clean.length > 1) {
-      const stripped = clean.slice(1).replace(/^["']|["']$/g, '');
-      if (stripped && !candidatesToCheck.includes(stripped)) {
-        candidatesToCheck.push(stripped);
-      }
-    }
-  };
-  if (!tok.startsWith('-')) {
-    // Always include the token itself (even when it contains `=`, e.g. `cat ./a=b` symlink).
-    pushCandidate(tok);
-  }
-  const eqIdx = tok.indexOf('=');
-  if (eqIdx > 0 && eqIdx < tok.length - 1) {
-    const rhs = tok.slice(eqIdx + 1).replace(/^["']|["']$/g, '');
-    pushCandidate(rhs);
-    // Also inspect comma-separated `key=val` fragments (e.g. `--mount=type=bind,source=/home/u,target=/mnt`)
-    if (rhs.includes(',')) {
-      for (const part of rhs.split(',')) {
-        const pEq = part.indexOf('=');
-        if (pEq > 0 && pEq < part.length - 1) {
-          pushCandidate(part.slice(pEq + 1));
-        }
-      }
-    }
-  } else if (tok.startsWith('-') && !tok.startsWith('--') && tok.length > 2) {
-    for (const attached of extractAttachedShortFlagPaths(tok)) {
-      pushCandidate(attached);
-    }
-  }
-  return candidatesToCheck;
-}
+export const extractArgPathCandidates = extractTokenPathCandidates;
 
 export function checkRecursiveImplicitCwd(
   recCmd: string,

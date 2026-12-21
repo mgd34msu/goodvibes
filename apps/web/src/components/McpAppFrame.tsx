@@ -164,10 +164,13 @@ export function McpAppFrame(props: McpAppFrameProps) {
   const pendingContextUpdateRef = useRef<unknown>(undefined);
   const pendingToolCallRef = useRef<PendingMcpAppToolCall | null>(null);
   const executingToolRef = useRef(false);
+  const srcDocLoadCountRef = useRef(0);
+  const navigationViolationRef = useRef(false);
   const [pendingToolCall, setPendingToolCall] = useState<PendingMcpAppToolCall | null>(null);
   const [untrustedContextNotice, setUntrustedContextNotice] = useState<string | null>(null);
   const [resourcePreview, setResourcePreview] = useState<string>('');
   const [frameSrcDoc, setFrameSrcDoc] = useState<string | null>(null);
+  const [navigationViolation, setNavigationViolation] = useState(false);
   const [loadingFrameDoc, setLoadingFrameDoc] = useState(false);
   const [loadingResource, setLoadingResource] = useState(false);
   const [executingTool, setExecutingTool] = useState(false);
@@ -210,10 +213,13 @@ export function McpAppFrame(props: McpAppFrameProps) {
     pendingContextUpdateRef.current = undefined;
     pendingToolCallRef.current = null;
     executingToolRef.current = false;
+    srcDocLoadCountRef.current = 0;
+    navigationViolationRef.current = false;
     setPendingToolCall(null);
     setUntrustedContextNotice(null);
     setResourcePreview('');
     setFrameSrcDoc(null);
+    setNavigationViolation(false);
     setLoadingFrameDoc(false);
     setLoadingResource(false);
     setExecutingTool(false);
@@ -222,11 +228,17 @@ export function McpAppFrame(props: McpAppFrameProps) {
 
   useEffect(() => {
     if (!needsSrcDocFallback || !client || !isValidUiUri) {
+      srcDocLoadCountRef.current = 0;
+      navigationViolationRef.current = false;
       setFrameSrcDoc(null);
+      setNavigationViolation(false);
       setLoadingFrameDoc(false);
       return;
     }
     const req = hostGuard.capture();
+    srcDocLoadCountRef.current = 0;
+    navigationViolationRef.current = false;
+    setNavigationViolation(false);
     setLoadingFrameDoc(true);
     setErrorText(null);
     void callWithStepUp<unknown>('mcp.apps.readResource', {
@@ -239,6 +251,9 @@ export function McpAppFrame(props: McpAppFrameProps) {
       const hardened = hardenSandboxedSrcDocHtml(
         html ?? '<p>MCP App resource returned no renderable HTML content.</p>',
       );
+      srcDocLoadCountRef.current = 0;
+      navigationViolationRef.current = false;
+      setNavigationViolation(false);
       setFrameSrcDoc(hardened);
     }).catch((err) => {
       if (!hostGuard.isCurrent(req)) return;
@@ -253,7 +268,23 @@ export function McpAppFrame(props: McpAppFrameProps) {
     });
   }, [callWithStepUp, client, hostGuard, isValidUiUri, needsSrcDocFallback, normalizedSessionId, normalizedUri, onNotify, serverId]);
 
+  const handleSrcDocLoad = (): void => {
+    if (!needsSrcDocFallback || frameSrcDoc === null || navigationViolationRef.current) return;
+    srcDocLoadCountRef.current += 1;
+    if (srcDocLoadCountRef.current > 1) {
+      navigationViolationRef.current = true;
+      pendingContextUpdateRef.current = undefined;
+      pendingToolCallRef.current = null;
+      setPendingToolCall(null);
+      setNavigationViolation(true);
+      const msg = 'Blocked unexpected MCP App iframe navigation; postMessage bridge disconnected.';
+      setErrorText(msg);
+      onNotify?.(msg, 'error');
+    }
+  };
+
   const postToFrame = (payload: Record<string, unknown>): void => {
+    if (navigationViolationRef.current) return;
     const win = iframeRef.current?.contentWindow;
     if (!win) return;
     // Sandboxed iframe without allow-same-origin has opaque origin 'null'
@@ -263,6 +294,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
   useEffect(() => {
     if (!isValidUiUri) return undefined;
     const onMessage = (ev: MessageEvent): void => {
+      if (navigationViolationRef.current) return;
       const frameWin = iframeRef.current?.contentWindow;
       if (!frameWin || ev.source !== frameWin) return;
       // Enforce opaque sandboxed origin
@@ -558,13 +590,14 @@ export function McpAppFrame(props: McpAppFrameProps) {
           <div className="gv-card gv-muted" style={{ fontSize: 12 }}>
             Loading authenticated MCP App resource…
           </div>
-        ) : frameSrcDoc !== null ? (
+        ) : frameSrcDoc !== null && !navigationViolation ? (
           <iframe
             ref={iframeRef}
             title={`MCP App ${serverId} ${normalizedUri}`}
             sandbox="allow-scripts"
             srcDoc={frameSrcDoc}
             referrerPolicy="no-referrer"
+            onLoad={handleSrcDocLoad}
             style={{ width: '100%', minHeight: 240, border: '1px solid var(--gv-border)', borderRadius: 6 }}
           />
         ) : null

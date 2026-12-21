@@ -503,8 +503,8 @@ export const RUNS_MORE_CODE_ENV_RE = new RegExp(`^(?:${RUNS_MORE_CODE_ENV_CORE.r
 export const RUNS_MORE_CODE_ASSIGN_RE = new RegExp(`(?:^|[\\s;|&(\`'"'])(?:${RUNS_MORE_CODE_ENV_CORE})\\s*\\+?=`, 'i');
 export const SSH_EXEC_OPT_VAL_RE = /^\s*(?:LocalCommand|PermitLocalCommand|ProxyCommand|RemoteCommand|ProxyJump|KnownHostsCommand|Include|PKCS11Provider|SecurityKeyProvider)(?:\s*=|\s+)/i;
 const SSH_HEAD_RE = /\b(?:ssh|mosh|autossh|slogin|scp|sftp)\b/i;
-const SSH_EXEC_OPT_TAIL_RE = /(?:-o\s*["']?(?:LocalCommand|PermitLocalCommand|ProxyCommand|RemoteCommand|ProxyJump|KnownHostsCommand|Include|PKCS11Provider|SecurityKeyProvider)|(?:^|[\s@\[])(?:localhost\.?|127\.\d{1,3}(?:\.\d{1,3}){0,3}|0\.0\.0\.0|::1|::ffff:127\.\d+\.\d+\.\d+)(?=$|[\s:\]/"']))/i;
-const SSH_CONFIG_FILE_TAIL_RE = /(?:^|\s)-[a-zA-Z]*[FJ](?:\s|\S)/;
+const SSH_EXEC_OPT_TAIL_RE = /(?:(?:^|\s)-[a-zA-Z0-9]*o\s*["']?(?:LocalCommand|PermitLocalCommand|ProxyCommand|RemoteCommand|ProxyJump|KnownHostsCommand|Include|PKCS11Provider|SecurityKeyProvider)|(?:^|[\s@\[])(?:localhost\.?|127\.\d{1,3}(?:\.\d{1,3}){0,3}|0\.0\.0\.0|::1|::ffff:127\.\d+\.\d+\.\d+)(?=$|[\s:\]/"']))/i;
+const SSH_CONFIG_FILE_TAIL_RE = /(?:^|\s)-[a-zA-Z0-9]*[FJ](?:\s|\S)/;
 export function hasSshExecOptText(text: string): boolean {
   return lineHasOrderedMatch(text, SSH_HEAD_RE, SSH_EXEC_OPT_TAIL_RE);
 }

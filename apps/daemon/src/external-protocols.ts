@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { EventEnvelope, SessionRecord } from '@goodvibes/contracts';
-import { STEP_UP_ASSERTION_HEADER } from '@goodvibes/mod-remote-access';
+import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '@goodvibes/mod-remote-access';
 import { redactExportText, redactLocalText } from '@goodvibes/redaction';
 import {
   authorizePrincipalSessionScope,
@@ -12,7 +12,9 @@ import {
   relayStepUpVerifiedStorage,
   requestPrincipalStorage,
   toPrincipalKey,
+  type ActiveSseClient,
   type AuthPrincipal,
+  type DeviceAuthKind,
   type ResolvedRequestAuth,
 } from './auth-principals.ts';
 import { getPrincipalRedactionContext } from './principal-isolation.ts';
@@ -402,6 +404,149 @@ export class ExternalProtocolsHandler {
     return { ok: true, body: parsed as Record<string, unknown>, ...(liveAuth ? { authRes: liveAuth } : {}) };
   }
 
+  private createManagedSseResponse(input: {
+    readonly req: Request;
+    readonly helpers: HttpRequestHelpers;
+    readonly liveAuth: ResolvedRequestAuth;
+    readonly run: (ctx: {
+      readonly signal: AbortSignal;
+      readonly revalidate: () => AuthPrincipal | null;
+      readonly sendJson: (payload: Record<string, unknown>) => boolean;
+      readonly closeNormal: (trailingLine?: string) => void;
+    }) => void;
+  }): Response {
+    const { req, helpers, liveAuth, run } = input;
+    const encoder = new TextEncoder();
+    const presentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
+    let abortAndClose: () => void = () => {};
+
+    const stream = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        let closed = false;
+        let currentPrincipal: AuthPrincipal = liveAuth.principal;
+        const streamAbort = new AbortController();
+        const combinedSignal = AbortSignal.any([req.signal, streamAbort.signal]);
+
+        const cleanup = (): void => {
+          if (closed) return;
+          closed = true;
+          this.daemon.auth.activeSseClients.delete(clientHandle);
+          req.signal.removeEventListener('abort', onReqAbort);
+        };
+
+        abortAndClose = (): void => {
+          const wasClosed = closed;
+          cleanup();
+          if (!streamAbort.signal.aborted) {
+            streamAbort.abort();
+          }
+          if (!wasClosed) {
+            try { controller.close(); } catch { /* already closed */ }
+          }
+        };
+
+        const onReqAbort = (): void => {
+          abortAndClose();
+        };
+
+        const revalidate = (): AuthPrincipal | null => {
+          if (closed || req.signal.aborted || streamAbort.signal.aborted) {
+            return null;
+          }
+          if (!this.daemon.auth.isCookieSessionAlive(liveAuth.cookieId)) {
+            abortAndClose();
+            return null;
+          }
+          const liveNow = this.daemon.auth.revalidateStoredPrincipal({
+            rawToken: liveAuth.rawToken,
+            principal: currentPrincipal,
+            authSource: liveAuth.authSource,
+          });
+          if (!liveNow) {
+            abortAndClose();
+            return null;
+          }
+          if (presentedRelayCode && !this.daemon.auth.isPresentedRelayCodeActive(presentedRelayCode)) {
+            abortAndClose();
+            return null;
+          }
+          currentPrincipal = liveNow;
+          clientHandle.principal = liveNow;
+          return liveNow;
+        };
+
+        const sendJson = (payload: Record<string, unknown>): boolean => {
+          if (closed) return false;
+          try {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+            return true;
+          } catch {
+            abortAndClose();
+            return false;
+          }
+        };
+
+        const closeNormal = (trailingLine?: string): void => {
+          if (closed) return;
+          if (trailingLine !== undefined) {
+            if (!revalidate()) return;
+            try {
+              controller.enqueue(encoder.encode(trailingLine));
+            } catch {
+              abortAndClose();
+              return;
+            }
+          }
+          cleanup();
+          try { controller.close(); } catch { /* already closed */ }
+        };
+
+        const isPeer = currentPrincipal.kind === 'device' && currentPrincipal.peerCeiling !== undefined;
+        const clientHandle: ActiveSseClient = {
+          ...(currentPrincipal.kind === 'device'
+            ? { deviceId: currentPrincipal.deviceId, authKind: (isPeer ? 'peer' : 'device') as DeviceAuthKind }
+            : {}),
+          principalKey: toPrincipalKey(currentPrincipal),
+          ...(liveAuth.cookieId ? { cookieId: liveAuth.cookieId } : {}),
+          ...(presentedRelayCode ? { relayCode: presentedRelayCode } : {}),
+          principal: currentPrincipal,
+          revalidatePrincipal: revalidate,
+          close: () => {
+            abortAndClose();
+          },
+        };
+
+        this.daemon.auth.activeSseClients.add(clientHandle);
+        req.signal.addEventListener('abort', onReqAbort, { once: true });
+
+        if (!revalidate()) {
+          return;
+        }
+
+        run({
+          signal: combinedSignal,
+          revalidate,
+          sendJson,
+          closeNormal,
+        });
+      },
+      cancel: () => {
+        abortAndClose();
+      },
+    });
+
+    return helpers.withCors(
+      new Response(stream, {
+        status: 200,
+        headers: {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        },
+      }),
+    );
+  }
+
   private executeTurnAndAwait(
     sessionId: string,
     prompt: string,
@@ -541,7 +686,8 @@ export class ExternalProtocolsHandler {
     }
     const parsed = await this.readJsonBody(req, helpers, auth.authRes);
     if (!parsed.ok) return parsed.response;
-    const livePrincipal = parsed.authRes?.principal ?? auth.principal;
+    const liveAuth = parsed.authRes ?? auth.authRes;
+    const livePrincipal = liveAuth.principal;
     if (!this.canStartTurns(livePrincipal)) {
       return helpers.withCors(
         Response.json({ ok: false, code: 'FORBIDDEN', message: 'Caller lacks write scope for /v1/chat/completions' }, { status: 403 }),
@@ -598,30 +744,12 @@ export class ExternalProtocolsHandler {
     const effectiveModel = model ?? session.model ?? 'goodvibes-default';
 
     if (streamRequested) {
-      const encoder = new TextEncoder();
-      const stream = new ReadableStream<Uint8Array>({
-        start: (controller) => {
-          let closed = false;
-          const sendChunk = (chunkObj: Record<string, unknown>): void => {
-            if (closed) return;
-            try {
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunkObj)}\n\n`));
-            } catch {
-              closed = true;
-            }
-          };
-          const closeStream = (): void => {
-            if (closed) return;
-            closed = true;
-            try {
-              controller.enqueue(encoder.encode('data: [DONE]\n\n'));
-              controller.close();
-            } catch {
-              // already closed
-            }
-          };
-
-          sendChunk({
+      return this.createManagedSseResponse({
+        req,
+        helpers,
+        liveAuth,
+        run: ({ signal, revalidate, sendJson, closeNormal }) => {
+          sendJson({
             id: completionId,
             object: 'chat.completion.chunk',
             created: createdSec,
@@ -634,12 +762,14 @@ export class ExternalProtocolsHandler {
             session.id,
             prompt,
             isNonOwner,
-            req.signal,
+            signal,
             (delta) => {
+              const activePrincipal = revalidate();
+              if (!activePrincipal) return;
               streamedAnyDelta = true;
-              const safeDelta = this.redactForExternal(delta, livePrincipal);
+              const safeDelta = this.redactForExternal(delta, activePrincipal);
               if (safeDelta.length > 0) {
-                sendChunk({
+                sendJson({
                   id: completionId,
                   object: 'chat.completion.chunk',
                   created: createdSec,
@@ -649,9 +779,11 @@ export class ExternalProtocolsHandler {
               }
             },
           ).then((outcome) => {
+            const activePrincipal = revalidate();
+            if (!activePrincipal) return;
             if (!streamedAnyDelta && outcome.content) {
-              const safeContent = this.redactForExternal(outcome.content, livePrincipal);
-              sendChunk({
+              const safeContent = this.redactForExternal(outcome.content, activePrincipal);
+              sendJson({
                 id: completionId,
                 object: 'chat.completion.chunk',
                 created: createdSec,
@@ -659,7 +791,7 @@ export class ExternalProtocolsHandler {
                 choices: [{ index: 0, delta: { content: safeContent }, finish_reason: null }],
               });
             }
-            sendChunk({
+            sendJson({
               id: completionId,
               object: 'chat.completion.chunk',
               created: createdSec,
@@ -672,20 +804,10 @@ export class ExternalProtocolsHandler {
                 },
               ],
             });
-            closeStream();
+            closeNormal('data: [DONE]\n\n');
           });
         },
       });
-      return helpers.withCors(
-        new Response(stream, {
-          status: 200,
-          headers: {
-            'content-type': 'text/event-stream; charset=utf-8',
-            'cache-control': 'no-store',
-            'x-content-type-options': 'nosniff',
-          },
-        }),
-      );
     }
 
     const outcome = await this.executeTurnAndAwait(session.id, prompt, isNonOwner, req.signal);
@@ -961,7 +1083,8 @@ export class ExternalProtocolsHandler {
     if (!auth.ok) return auth.response;
     const parsed = await this.readJsonBody(req, helpers, auth.authRes);
     if (!parsed.ok) return parsed.response;
-    const livePrincipal = parsed.authRes?.principal ?? auth.principal;
+    const liveAuth = parsed.authRes ?? auth.authRes;
+    const livePrincipal = liveAuth.principal;
     const livePrincipalKey = toPrincipalKey(livePrincipal);
 
     return requestPrincipalStorage.run(livePrincipal, async () => {
@@ -1110,25 +1233,12 @@ export class ExternalProtocolsHandler {
       this.trackRun(task);
 
       if (method === 'tasks/sendSubscribe') {
-        const encoder = new TextEncoder();
-        const stream = new ReadableStream<Uint8Array>({
-          start: (controller) => {
-            let closed = false;
-            const sendSse = (payload: Record<string, unknown>): void => {
-              if (closed) return;
-              try {
-                controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
-              } catch {
-                closed = true;
-              }
-            };
-            const closeSse = (): void => {
-              if (closed) return;
-              closed = true;
-              try { controller.close(); } catch { /* ignore */ }
-            };
-
-            sendSse({
+        return this.createManagedSseResponse({
+          req,
+          helpers,
+          liveAuth,
+          run: ({ signal, revalidate, sendJson, closeNormal }) => {
+            sendJson({
               jsonrpc: '2.0',
               id: rpcId,
               result: {
@@ -1143,11 +1253,13 @@ export class ExternalProtocolsHandler {
               session.id,
               prompt,
               isNonOwner,
-              req.signal,
+              signal,
               (delta) => {
-                const safeDelta = this.redactForExternal(delta, livePrincipal);
+                const activePrincipal = revalidate();
+                if (!activePrincipal) return;
+                const safeDelta = this.redactForExternal(delta, activePrincipal);
                 if (!safeDelta) return;
-                sendSse({
+                sendJson({
                   jsonrpc: '2.0',
                   id: rpcId,
                   result: {
@@ -1164,8 +1276,10 @@ export class ExternalProtocolsHandler {
               task.output = outcome.content;
               task.error = outcome.error;
               task.updatedAt = this.daemon.clockNow();
-              const safeFinal = this.redactForExternal(outcome.content, livePrincipal);
-              sendSse({
+              const activePrincipal = revalidate();
+              if (!activePrincipal) return;
+              const safeFinal = this.redactForExternal(outcome.content, activePrincipal);
+              sendJson({
                 jsonrpc: '2.0',
                 id: rpcId,
                 result: {
@@ -1179,20 +1293,10 @@ export class ExternalProtocolsHandler {
                   final: true,
                 },
               });
-              closeSse();
+              closeNormal();
             });
           },
         });
-        return helpers.withCors(
-          new Response(stream, {
-            status: 200,
-            headers: {
-              'content-type': 'text/event-stream; charset=utf-8',
-              'cache-control': 'no-store',
-              'x-content-type-options': 'nosniff',
-            },
-          }),
-        );
       }
 
       const outcome = await this.executeTurnAndAwait(session.id, prompt, isNonOwner, req.signal);

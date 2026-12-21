@@ -209,6 +209,7 @@ export function wrapContainedCommand(
         }
         return list;
       });
+    const expandedProductHomes = expandBwrapTargets(productHomes);
     const expandedDeniedTargets = expandBwrapTargets(deniedHomeTargets);
     const expandedWriteDeniedTargets = [...expandedDeniedTargets, ...expandBwrapTargets(writeOnlyDeniedTargets)];
     if (
@@ -360,7 +361,7 @@ export function wrapContainedCommand(
       const extraRwBindsArgs: string[] = [];
       const addedRwBinds: string[] = [];
       const seenRwBinds = new Set<string>([realCwd]);
-      const isSafeExtraBind = (candidate: string, isWritable: boolean): boolean => {
+      const isSafeExtraBind = (candidate: string, isWritable: boolean, allowV4WorktreeRo = false): boolean => {
         const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
         if (
           norm === '/'
@@ -386,7 +387,19 @@ export function wrapContainedCommand(
         }
         if (realHome && (norm === realHome || !escapesRelative(relative(norm, realHome)))) return false;
         const blockedTargets = isWritable ? expandedWriteDeniedTargets : expandedDeniedTargets;
-        if (blockedTargets.some((d) => !escapesRelative(relative(d, norm)) || !escapesRelative(relative(norm, d)))) {
+        if (
+          blockedTargets.some((d) => {
+            if (
+              allowV4WorktreeRo
+              && !isWritable
+              && expandedProductHomes.some((ph) => isPathEqual(d, ph))
+              && isPathStrictlyInside(norm, d)
+            ) {
+              return false;
+            }
+            return !escapesRelative(relative(d, norm)) || !escapesRelative(relative(norm, d));
+          })
+        ) {
           return false;
         }
         if (isWritable && (norm === '/opt' || norm.startsWith('/opt/') || norm === '/nix' || norm.startsWith('/nix/'))) {
@@ -399,7 +412,10 @@ export function wrapContainedCommand(
         if (!rawRo || !rawRo.trim()) continue;
         const absRo = resolve(rawRo);
         const realRo = resolveRealOrParent(rawRo);
-        if (!isSafeExtraBind(absRo, false) || !isSafeExtraBind(realRo, false)) continue;
+        const allowV4WorktreeRo =
+          isV4GoodVibesWorktreePath(absRo, rawHome || realHome)
+          && isV4GoodVibesWorktreePath(realRo, rawHome || realHome);
+        if (!isSafeExtraBind(absRo, false, allowV4WorktreeRo) || !isSafeExtraBind(realRo, false, allowV4WorktreeRo)) continue;
         safeExtraRoPaths.push(realRo);
         if (!existsSync(rawRo) || seenRoBinds.has(realRo) || isPathEqual(realRo, realCwd)) continue;
         seenRoBinds.add(realRo);
@@ -674,7 +690,7 @@ export function wrapContainedCommand(
         }
         if (!isAtOrInsideAnyRoot(norm, writableBoundRoots)) return true;
         if (!isPathEqual(norm, lexicalCandidate) && isPathAtOrInside(lexicalCandidate, norm)) return true;
-        if (isInsideSensitiveDirCover(norm) || isSensitivePathOrTarget(norm)) return true;
+        if (isInsideSensitiveDirCover(norm) || isSensitivePathOrTarget(norm) || isInsideExistingNestedRoDir(norm)) return true;
         return false;
       };
       const resolveOverlaySourceDir = (candidate: string): string | null => {
@@ -808,6 +824,19 @@ export function wrapContainedCommand(
         }
         return false;
       };
+      const effectiveNonexistentNestedRoPathSet = new Set<string>(effectiveNonexistentNestedRoPaths);
+      const hasProtectedDescendant = (candidate: string): boolean => {
+        for (const target of coveredSensitiveTargets) {
+          if (isPathStrictlyInside(target, candidate)) return true;
+        }
+        for (const roPath of postRwRoBindPaths) {
+          if (isPathStrictlyInside(roPath, candidate)) return true;
+        }
+        for (const roPath of effectiveNonexistentNestedRoPaths) {
+          if (isPathStrictlyInside(roPath, candidate)) return true;
+        }
+        return false;
+      };
       const overlayMounts: string[] = [];
       for (const overlayDir of sortedParentOverlays) {
         overlayMounts.push('--tmpfs', overlayDir);
@@ -824,8 +853,22 @@ export function wrapContainedCommand(
         for (const name of children) {
           const childMountPath = join(overlayDir, name);
           const childHostPath = join(sourceDir, name);
-          if (overlayDirs.has(childMountPath) || postRwRoBindPathSet.has(childMountPath)) continue;
-          if (isSensitivePathOrTarget(childMountPath) || isSensitivePathOrTarget(childHostPath)) continue;
+          if (
+            overlayDirs.has(childMountPath)
+            || overlayDirs.has(childHostPath)
+            || postRwRoBindPathSet.has(childMountPath)
+            || postRwRoBindPathSet.has(childHostPath)
+            || effectiveNonexistentNestedRoPathSet.has(childMountPath)
+            || effectiveNonexistentNestedRoPathSet.has(childHostPath)
+            || isInsideExistingNestedRoDir(childMountPath)
+            || isInsideExistingNestedRoDir(childHostPath)
+          ) continue;
+          if (
+            isSensitivePathOrTarget(childMountPath)
+            || isSensitivePathOrTarget(childHostPath)
+            || hasProtectedDescendant(childMountPath)
+            || hasProtectedDescendant(childHostPath)
+          ) continue;
           const childSt = pathEntryLstat(childHostPath);
           if (!childSt) continue;
           if (childSt.isDirectory() || childSt.isFile()) {

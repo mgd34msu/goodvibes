@@ -1194,4 +1194,87 @@ describe('MCP workspace binding, Apps resource URI traversal, stdio setsid -w & 
       await remoteManager.teardownAll();
     }
   });
+
+  test('PythonPtcKernelManager forwards readOnlyCwd=true to remoteSandbox.createSession for read-only sessions and read-only cwd', async () => {
+    if (!Bun.which('python3')) return;
+    const ws = makeTempDir('gv-ptc-remote-ro-');
+    const stateDir = makeTempDir('gv-ptc-remote-ro-state-');
+    const capturedSessionOpts: Array<{ readonly sessionId?: string | undefined; readonly readOnlyCwd?: boolean | undefined }> = [];
+    let sessionSeq = 0;
+
+    const remoteProvider: RemoteSandboxProvider = {
+      kind: 'modal',
+      createSession: async (opts): Promise<RemoteSandboxSessionHandle> => {
+        sessionSeq += 1;
+        capturedSessionOpts.push({ sessionId: opts.sessionId, readOnlyCwd: opts.readOnlyCwd });
+        return {
+          id: `rem_ro_${sessionSeq}`,
+          kind: 'modal',
+          isolateNetwork: Boolean(opts.isolateNetwork),
+          createdAt: Date.now(),
+        };
+      },
+      exec: async (_sessionId, argv, opts): Promise<RemoteSandboxExecResult> => {
+        const rewritten = argv.map((arg) => arg.replaceAll('/tmp/gv-ptc-state-', `${stateDir}/gv-ptc-state-`));
+        const proc = Bun.spawn(rewritten, { ...(opts?.cwd ? { cwd: opts.cwd } : {}), stdout: 'pipe', stderr: 'pipe' });
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        return { exitCode, stdout, stderr, timedOut: false, aborted: false, durationMs: 1 };
+      },
+      destroySession: async () => {},
+      healthCheck: async () => ({ ok: true, kind: 'modal' }),
+    };
+
+    const manager = new PythonPtcKernelManager({
+      registry: new ToolRegistry(),
+      remoteSandbox: remoteProvider,
+    });
+    try {
+      // 1. Writable session: readOnlyCwd is omitted
+      const rwRes = await manager.eval(
+        { code: '1 + 1' },
+        {
+          sessionId: 'ptc-remote-ro-sess',
+          workspaceRoot: ws,
+          signal: new AbortController().signal,
+          hasOsContainment: () => true,
+        },
+      );
+      expect(rwRes.ok).toBe(true);
+      expect(capturedSessionOpts[0]).toEqual({ sessionId: 'ptc-remote-ro-sess', readOnlyCwd: undefined });
+
+      // 2. Read-only session (e.g. plan / non-owner turn): posture respawn passes readOnlyCwd: true
+      const roSessionRes = await manager.eval(
+        { code: '2 + 2' },
+        {
+          sessionId: 'ptc-remote-ro-sess',
+          workspaceRoot: ws,
+          isReadOnlySession: true,
+          signal: new AbortController().signal,
+          hasOsContainment: () => true,
+        },
+      );
+      expect(roSessionRes.ok).toBe(true);
+      expect(capturedSessionOpts[1]).toEqual({ sessionId: 'ptc-remote-ro-sess', readOnlyCwd: true });
+
+      // 3. Primary workspaceRoot listed in readOnlyWorkspaceRoots: createSession receives readOnlyCwd: true
+      const roRootRes = await manager.eval(
+        { code: '3 + 3' },
+        {
+          sessionId: 'ptc-remote-ro-root-sess',
+          workspaceRoot: ws,
+          readOnlyWorkspaceRoots: [ws],
+          signal: new AbortController().signal,
+          hasOsContainment: () => true,
+        },
+      );
+      expect(roRootRes.ok).toBe(true);
+      expect(capturedSessionOpts[2]).toEqual({ sessionId: 'ptc-remote-ro-root-sess', readOnlyCwd: true });
+    } finally {
+      await manager.teardownAll();
+    }
+  });
 });

@@ -13,7 +13,7 @@ import {
   matchesForbiddenSystemPath,
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
-import { extractAttachedShortFlagPaths } from './short-flag-paths.ts';
+import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import {
   extractCommandCandidatesFromRawInput,
   extractRawInputPaths,
@@ -330,27 +330,22 @@ function extractCommandPathsForWorkspaceScope(
           opaque = true;
           continue;
         }
-        const eq = arg.indexOf('=');
-        if (eq > 0 && eq < arg.length - 1) {
-          paths.push({ raw: arg.slice(eq + 1), cwd: progCwd });
-        }
-        if (!arg.startsWith('-')) {
-          paths.push({ raw: arg, cwd: progCwd });
-        } else if (!arg.startsWith('--') && arg.length > 2) {
-          const attachedCandidates = extractAttachedShortFlagPaths(arg);
-          const candidates = attachedCandidates.length > 0 ? attachedCandidates : [arg.slice(2)];
-          for (const attached of candidates) {
-            if (/[/\\~]|^\.\.|^file:\/\//i.test(attached) || isWindowsStylePath(attached)) {
-              paths.push({ raw: attached, cwd: progCwd });
-            } else {
-              // Also inspect bare relative attached values (e.g. `grep -fsecret_link`, `grep -ifsecret_link`)
-              // when the entry exists on disk (including live or dangling symlinks).
-              try {
-                lstatSync(resolve(progCwd, attached));
-                paths.push({ raw: attached, cwd: progCwd });
-              } catch {
-                // Non-existent bare flag tail (e.g. `-la`, `-in`) is not an on-disk path/symlink
-              }
+        const tokenCandidates = extractTokenPathCandidates(arg);
+        const isShortFlagWithoutEq = arg.startsWith('-') && !arg.startsWith('--') && !arg.includes('=') && arg.length > 2;
+        const candidates = isShortFlagWithoutEq && tokenCandidates.length === 0
+          ? [arg.slice(2)]
+          : tokenCandidates;
+        for (const candidate of candidates) {
+          if (!isShortFlagWithoutEq || /[/\\~]|^\.\.|^file:\/\//i.test(candidate) || isWindowsStylePath(candidate)) {
+            paths.push({ raw: candidate, cwd: progCwd });
+          } else {
+            // Also inspect bare relative attached values (e.g. `grep -fsecret_link`, `grep -ifsecret_link`)
+            // when the entry exists on disk (including live or dangling symlinks).
+            try {
+              lstatSync(resolve(progCwd, candidate));
+              paths.push({ raw: candidate, cwd: progCwd });
+            } catch {
+              // Non-existent bare flag tail (e.g. `-la`, `-in`) is not an on-disk path/symlink
             }
           }
         }

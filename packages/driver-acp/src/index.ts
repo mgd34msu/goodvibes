@@ -7,6 +7,7 @@ import {
   collectPreservedSecretEnvKeys,
   createStderrRingBuffer,
   drainStream,
+  evaluateReadOnlyWorkspaceRootDeny,
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
   isPathWithinAnyBindRoot,
@@ -736,10 +737,29 @@ export class AcpAgentDriver implements AgentDriver {
               }
             }
 
+            const approvalKind: 'command' | 'file-change' | 'tool' =
+              effectiveRiskClass === 'exec'
+                ? 'command'
+                : (lowerAcpKind === 'edit' || lowerAcpKind === 'delete' || lowerAcpKind === 'move' || carriesWritePayload)
+                  ? 'file-change'
+                  : 'tool';
+            const roDenyReason = evaluateReadOnlyWorkspaceRootDeny({
+              readOnlyWorkspaceRoots: combinedReadOnlyRoots,
+              workspaceRoot: sessionOpts.cwd,
+              toolName: title,
+              riskClass: effectiveRiskClass,
+              kind: approvalKind,
+              acpKind,
+              targetPaths,
+              rawInput: extracted.normalizedRawInput ?? rawInput,
+              carriesWritePayload,
+            });
+
             // 2. Driver-layer read-only & non-owner enforcement (even when caller bypasses approval router)
             const driverHardDeny =
               (isNonOwnerSession && (effectiveRiskClass !== 'read' || Boolean(unverifiableReason)))
-              || (isPlanMode && ((effectiveRiskClass !== 'read' && effectiveRiskClass !== 'exec') || Boolean(unverifiableReason)));
+              || (isPlanMode && ((effectiveRiskClass !== 'read' && effectiveRiskClass !== 'exec') || Boolean(unverifiableReason)))
+              || Boolean(roDenyReason);
 
             if (ceilingRefusal || driverHardDeny) {
               response = permissionOutcomeFor(optionsList, { approved: false, scope: 'once' });
@@ -752,11 +772,7 @@ export class AcpAgentDriver implements AgentDriver {
                 toolName: title,
                 riskClass: effectiveRiskClass,
                 summary: redactLocalText(`ACP ${title}`),
-                kind: (effectiveRiskClass === 'exec'
-                  ? 'command'
-                  : (lowerAcpKind === 'edit' || lowerAcpKind === 'delete' || lowerAcpKind === 'move' || carriesWritePayload)
-                    ? 'file-change'
-                    : 'tool') as 'command' | 'file-change' | 'tool',
+                kind: approvalKind,
                 acpKind,
                 command: extracted.primaryCommand,
                 ...(targetPaths.length > 0 ? { targetPaths } : {}),

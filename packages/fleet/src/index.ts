@@ -20,6 +20,7 @@ import {
   isRemoteFleetNode,
   isRestrictedFleetFilter,
   RESERVED_OBSERVED_ID_RE,
+  RESERVED_SERVICE_ID_RE,
   scrubInlineCredentials,
   sessionAllowedByList,
   type FleetControlVerb,
@@ -2365,6 +2366,12 @@ export function createFleetModule(
             }
           }
           const parentNode = p.parentId !== undefined ? fleet.getProcessNode(p.parentId) : undefined;
+          if (
+            isRestrictedCaller && p.parentId !== undefined
+            && (RESERVED_OBSERVED_ID_RE.test(p.parentId) || RESERVED_SERVICE_ID_RE.test(p.parentId) || (parentNode && isHostGlobalFleetNode(parentNode)))
+          ) {
+            throw new Error('Forbidden: restricted principals cannot attach fleet nodes to host-global or service parents');
+          }
           const parentSidFromId =
             p.parentId !== undefined && p.parentId.startsWith('session:') && p.parentId.length > 'session:'.length
               ? p.parentId.slice('session:'.length)
@@ -2409,7 +2416,7 @@ export function createFleetModule(
             if (existing && !isPeerVisibleFleetNode(existing)) {
               throw new Error('Forbidden: peer principals may only update session-bound non-host fleet nodes');
             }
-            if (p.parentId !== undefined && (RESERVED_OBSERVED_ID_RE.test(p.parentId) || (parentNode && !isPeerVisibleFleetNode(parentNode)))) {
+            if (p.parentId !== undefined && (RESERVED_OBSERVED_ID_RE.test(p.parentId) || RESERVED_SERVICE_ID_RE.test(p.parentId) || (parentNode && !isPeerVisibleFleetNode(parentNode)))) {
               throw new Error('Forbidden: peer principals may only attach fleet nodes to session-bound non-host parents');
             }
           }

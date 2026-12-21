@@ -118,12 +118,8 @@ export function buildSeatbeltProfile(
     }
     return matchesForbiddenSystemPath(candidate, true);
   };
-  const filterExtraBind = (rawPath: string, allowSystemRo: boolean): string[] => {
-    const abs = resolve(rawPath);
-    const real = resolveRealOrParent(rawPath);
-    if (real === '/' || (realHome && isPathAtOrInside(realHome, real, true))) return [];
-    if (isForbiddenSystemTarget(abs, allowSystemRo) || isForbiddenSystemTarget(real, allowSystemRo)) return [];
-    const expandedDeniedTargets = (allowSystemRo ? deniedHomeTargets : [...deniedHomeTargets, ...writeOnlyDeniedTargets]).flatMap((d) => {
+  const expandSeatbeltTargets = (targets: readonly string[]): string[] =>
+    targets.flatMap((d) => {
       const list = [d];
       try {
         const resolved = resolveRealOrParent(d);
@@ -133,19 +129,38 @@ export function buildSeatbeltProfile(
       }
       return list;
     });
-    if (
-      expandedDeniedTargets.some((d) =>
-        isPathAtOrInside(real, d, true)
-        || isPathAtOrInside(d, real, true)
-        || isPathAtOrInside(abs, d, true)
-        || isPathAtOrInside(d, abs, true),
-      )
-    ) {
+  const expandedProductHomeTargets = expandSeatbeltTargets(productHomeTargets);
+  const filterExtraBind = (rawPath: string, allowSystemRo: boolean): string[] => {
+    const abs = resolve(rawPath);
+    const real = resolveRealOrParent(rawPath);
+    if (real === '/' || (realHome && isPathAtOrInside(realHome, real, true))) return [];
+    if (isForbiddenSystemTarget(abs, allowSystemRo) || isForbiddenSystemTarget(real, allowSystemRo)) return [];
+    const isV4WorktreeRo =
+      allowSystemRo
+      && isV4GoodVibesWorktreePathImpl(abs, homeDir, process.env, true)
+      && isV4GoodVibesWorktreePathImpl(real, homeDir, process.env, true);
+    const expandedDeniedTargets = expandSeatbeltTargets(
+      allowSystemRo ? deniedHomeTargets : [...deniedHomeTargets, ...writeOnlyDeniedTargets],
+    );
+    const overlapsTarget = (cand: string, d: string): boolean => {
+      if (
+        isV4WorktreeRo
+        && expandedProductHomeTargets.some((ph) => isPathEqual(d, ph, true))
+        && isPathStrictlyInside(cand, d, true)
+      ) {
+        return false;
+      }
+      return isPathAtOrInside(cand, d, true) || isPathAtOrInside(d, cand, true);
+    };
+    if (expandedDeniedTargets.some((d) => overlapsTarget(real, d) || overlapsTarget(abs, d))) {
       return [];
     }
     return [...new Set([...macPathVariants(abs), ...macPathVariants(real)])];
   };
   const extraRoVariants = (extra?.extraRoBinds ?? []).flatMap((p) => filterExtraBind(p, true));
+  const extraRoWorktreeVariants = extraRoVariants.filter((p) =>
+    isV4GoodVibesWorktreePathImpl(p, homeDir, process.env, true),
+  );
   const cwdIsReadOnly =
     Boolean(extra?.readOnlyCwd)
     || extraRoVariants.some((ro) => cwdVariants.some((cv) => isPathAtOrInside(cv, ro, true)));
@@ -333,8 +348,16 @@ export function buildSeatbeltProfile(
     '(literal "/dev/dtracehelper")',
     '(literal "/dev/tty")',
   ].join(' ');
+  const worktreeReadTargets = [
+    ...new Set([
+      ...(isGoodVibesWorktree ? cwdVariants : []),
+      ...extraRoWorktreeVariants,
+    ]),
+  ];
   const worktreeAllowExpr = cwdVariants.map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ');
-  const worktreeReadCarveOut = isGoodVibesWorktree ? [`(allow file-read* ${worktreeAllowExpr})`] : [];
+  const worktreeReadCarveOut = worktreeReadTargets.length > 0
+    ? [`(allow file-read* ${worktreeReadTargets.map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`]
+    : [];
   const worktreeWriteCarveOut = isGoodVibesWorktree && !cwdIsReadOnly ? [`(allow file-write* ${worktreeAllowExpr})`] : [];
 
   // Explicitly deny writes to every read-only bind (and to cwd when cwdIsReadOnly) AFTER

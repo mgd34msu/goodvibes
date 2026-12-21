@@ -408,14 +408,11 @@ export function runnerCeilingRefusal(
     return `ACP runner ceiling refused "${carriesCommandPayload ? `${toolCall.kind ?? 'unknown'} (contains shell command)` : (toolCall.kind ?? 'unknown')}" under active writeScope (arbitrary execution cannot be write-scoped)`;
   }
 
-  // When only workingDirectories (no explicit writeScope) is active, execute without write payload is unaffected
-  if (
-    !hasWriteScopeCeiling
-    && !carriesWritePayload
-    && rawKind !== 'edit'
-    && rawKind !== 'delete'
-    && rawKind !== 'move'
-  ) {
+  // When only workingDirectories / readOnlyWorkspaceRoots (no explicit writeScope) is active,
+  // execute without a write payload is unaffected here (handled by command policy / OS containment);
+  // ALL other non-read-only kinds (including 'edit', 'delete', 'move', 'other', '', 'write', or
+  // unrecognized kinds) MUST undergo target-path extraction and canonicalReadOnlyRoots checks.
+  if (!hasWriteScopeCeiling && !carriesWritePayload && rawKind === 'execute') {
     return null;
   }
 
@@ -839,7 +836,9 @@ export function runnerCeilingRefusal(
     const writeKindLabel =
       rawKind === 'edit' || rawKind === 'delete' || rawKind === 'move'
         ? rawKind
-        : `${rawKind || 'unknown'} (contains write payload)`;
+        : carriesWritePayload
+          ? `${rawKind || 'unknown'} (contains write payload)`
+          : (rawKind || 'unknown');
     return `ACP runner ceiling failed closed: "${writeKindLabel}" tool call named zero target paths under ${scopeLabel}`;
   }
 

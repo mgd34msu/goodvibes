@@ -1436,6 +1436,8 @@ describe('fleet', () => {
         readonly sessionId?: string | undefined;
         readonly principalKind?: string | undefined;
         readonly principalRole?: string | undefined;
+        readonly isPeer?: boolean | undefined;
+        readonly hideHostProcesses?: boolean | undefined;
       } = {
         principalKind: 'user',
         principalRole: 'editor',
@@ -1492,6 +1494,33 @@ describe('fleet', () => {
       ).rejects.toThrow(/Forbidden/i);
       await expect(
         register({ id: 'child_sess_ok', parentId: 'session:sess_ws_a', label: 'Own Session Parent', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
+      ).resolves.toBeDefined();
+
+      // 6. Peer principals reject svc_* parentId (even when not live in sink), and hideHostProcesses-only
+      //    restricted principals reject obs_*, svc_*, background-service, and external-harness parents.
+      fleet.upsertNode({
+        id: 'bg_service_node',
+        label: 'Background Service',
+        kind: 'background-service',
+        isBackgroundService: true,
+        state: 'running',
+      });
+      currentFilter = { isPeer: true };
+      await expect(
+        register({ id: 'peer_svc_child', parentId: 'svc_daemon', label: 'Peer Svc Child', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
+      ).rejects.toThrow(/Forbidden/i);
+      await expect(
+        register({ id: 'peer_obs_child', parentId: 'obs_999', label: 'Peer Obs Child', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
+      ).rejects.toThrow(/Forbidden/i);
+
+      currentFilter = { hideHostProcesses: true };
+      for (const restrictedParent of ['obs_123', 'svc_daemon', 'bg_service_node', 'ext_host']) {
+        await expect(
+          register({ id: `restricted_child_${restrictedParent}`, parentId: restrictedParent, label: 'Restricted Child', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
+        ).rejects.toThrow(/Forbidden/i);
+      }
+      await expect(
+        register({ id: 'restricted_child_ok', parentId: 'worker_ws_a', label: 'Allowed Subagent Child', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
       ).resolves.toBeDefined();
     } finally {
       sink.close();

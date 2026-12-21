@@ -1,3 +1,25 @@
+export function matchShortValueFlag(
+  token: string,
+  nextToken: string | undefined,
+  targetChar: string,
+  otherValueFlags: ReadonlySet<string>,
+): { readonly value: string | undefined; readonly step: number } | undefined {
+  if (!token.startsWith('-') || token.startsWith('--') || token.length < 2) return undefined;
+  for (let pos = 1; pos < token.length; pos += 1) {
+    const ch = token[pos]!;
+    if (ch === targetChar) {
+      if (pos === token.length - 1) {
+        return { value: nextToken, step: nextToken !== undefined ? 2 : 1 };
+      }
+      return { value: token.slice(pos + 1), step: 1 };
+    }
+    if (!/[A-Za-z]/.test(ch) || otherValueFlags.has(ch) || otherValueFlags.has(`-${ch}`)) {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 const SHORT_FLAG_PATH_LETTERS = new Set([
   'C', 'f', 'K', 'F', 'o', 'i', 'T', 'd', 'I', 'R', 'r', 'D', 'w', 't', 'O', 'P', 'b', 'c', 'E',
 ]);

@@ -219,6 +219,38 @@ describe('sandbox-html-csp', () => {
         assertCleanBothModes(out, expectedCsp);
       }
     }
+
+    // Single-, double-, and triple-encoded <noscript> entity mXSS payloads across body, svg foreignObject, and template
+    const noscriptEntityVariants: readonly string[] = [
+      '&lt;meta http-equiv="refresh" content="0;url=https://evil.example/e1-meta"&gt;',
+      '&lt;/noscript&gt;&lt;meta http-equiv="refresh" content="0;url=https://evil.example/e1-meta-brk"&gt;',
+      '&lt;/noscript&gt;&lt;base href="https://evil.example/e1-base-brk"&gt;',
+      '&amp;lt;meta http-equiv="refresh" content="0;url=https://evil.example/e2-meta"&amp;gt;',
+      '&amp;lt;/noscript&amp;gt;&amp;lt;meta http-equiv="refresh" content="0;url=https://evil.example/e2-meta-brk"&amp;gt;',
+      '&amp;lt;/noscript&amp;gt;&amp;lt;base href="https://evil.example/e2-base-brk"&amp;gt;',
+      '&amp;amp;lt;/noscript&amp;amp;gt;&amp;amp;lt;meta http-equiv="refresh" content="0;url=https://evil.example/e3-meta-brk"&amp;amp;gt;',
+      '&amp;amp;lt;/noscript&amp;amp;gt;&amp;amp;lt;base href="https://evil.example/e3-base-brk"&amp;amp;gt;',
+    ];
+    for (const variant of noscriptEntityVariants) {
+      const wrapped = [
+        `<body><noscript>${variant}</noscript></body>`,
+        `<svg><foreignObject><noscript>${variant}</noscript></foreignObject></svg>`,
+        `<template><noscript>${variant}</noscript></template>`,
+      ];
+      for (const payload of wrapped) {
+        for (const allowInlineScripts of [true, false]) {
+          const expectedCsp = buildSandboxedSrcDocCsp({ allowInlineScripts });
+          const out = hardenSandboxedSrcDocHtml(payload, { allowInlineScripts });
+          assertCleanBothModes(out, expectedCsp);
+        }
+        const stripped = stripDangerousSandboxedHtml(payload);
+        for (const scriptingEnabled of [true, false]) {
+          const info = inspectSandboxedHtmlDocument(stripped, { scriptingEnabled });
+          expect(info.baseElementCount).toBe(0);
+          expect(info.nonCspHttpEquivMetaCount).toBe(0);
+        }
+      }
+    }
   });
 
   test('handles raw-text, RCDATA, script-data, noscript, foreign content, template, CDATA, and deep nesting cleanly', () => {

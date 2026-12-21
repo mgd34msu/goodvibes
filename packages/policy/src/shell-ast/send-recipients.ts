@@ -1,5 +1,6 @@
 import { walkShellCommand, type WalkedProgram } from './command-walk.ts';
-import { matchLongOpt } from './fetch-write-flags.ts';
+import { matchesBoolLongOpt, matchLongOpt } from './fetch-write-flags.ts';
+import { WGET_SAFE_NO_LONG_FLAGS } from './option-flag-specs.ts';
 import { expandShellBraces } from './tokenizer.ts';
 import { resolvePathFollowSymlinks } from './walk-paths.ts';
 import {
@@ -648,15 +649,20 @@ function splitCurlTransfers(args: readonly string[]): string[][] {
   const transfers: string[][] = [];
   let current: string[] = [];
   let afterDoubleDash = false;
+  let prevUnknownFlag = false;
   for (let index = 0; index < args.length; index += 1) {
     const word = args[index]!;
+    const followedUnknownFlag = prevUnknownFlag;
+    prevUnknownFlag = false;
     if (afterDoubleDash) {
       current.push(word);
       continue;
     }
     if (word === '--') {
-      afterDoubleDash = true;
       current.push(word);
+      if (!followedUnknownFlag) {
+        afterDoubleDash = true;
+      }
       continue;
     }
     if (word === '--next' || word === '-:') {
@@ -670,6 +676,8 @@ function splitCurlTransfers(args: readonly string[]): string[][] {
       const flag = eq > 0 ? word.slice(0, eq) : word;
       if (eq < 0 && (CURL_VALUED.has(flag) || flag.startsWith('--expand-')) && index + 1 < args.length) {
         current.push(args[++index]!);
+      } else if (eq < 0 && !CURL_KNOWN_BOOLEAN.has(flag) && !flag.startsWith('--no-')) {
+        prevUnknownFlag = true;
       }
       continue;
     }
@@ -684,7 +692,10 @@ function splitCurlTransfers(args: readonly string[]): string[][] {
           continue;
         }
         const flag = `-${word[at]}`;
-        if (!CURL_VALUED.has(flag)) continue;
+        if (!CURL_VALUED.has(flag)) {
+          if (!CURL_KNOWN_BOOLEAN.has(flag) && at + 1 === word.length) prevUnknownFlag = true;
+          continue;
+        }
         current.push(`-${word.slice(segmentStart)}`);
         if (at + 1 === word.length && index + 1 < args.length) {
           current.push(args[++index]!);
@@ -849,6 +860,7 @@ function analyzeCurlTransfer(args: readonly string[], out: ShellSendRecipient[],
       continue;
     }
     if (word === '--') {
+      if (followedUnknownFlag) continue;
       afterDoubleDash = true;
       continue;
     }
@@ -982,7 +994,11 @@ function analyzeWget(args: readonly string[], out: ShellSendRecipient[], unread:
     const followedUnknownFlag = prevUnknownFlag;
     prevUnknownFlag = false;
     if (afterDoubleDash) { urls.push(word); continue; }
-    if (word === '--') { afterDoubleDash = true; continue; }
+    if (word === '--') {
+      if (followedUnknownFlag) continue;
+      afterDoubleDash = true;
+      continue;
+    }
     const eq = word.indexOf('=');
     const flag = word.startsWith('--') && eq > 0 ? word.slice(0, eq) : word;
     const value = word.startsWith('--') && eq > 0 ? word.slice(eq + 1) : undefined;
@@ -990,7 +1006,7 @@ function analyzeWget(args: readonly string[], out: ShellSendRecipient[], unread:
       if (!followedUnknownFlag) spider = true;
       continue;
     }
-    if (flag === '--no-spider') { spider = false; continue; }
+    if (matchesBoolLongOpt(word, '--no-spider', 7)) { spider = false; continue; }
     if (flag === '--method') {
       const m = (value ?? args[++index])?.toUpperCase();
       if (m !== undefined) {
@@ -1043,7 +1059,7 @@ function analyzeWget(args: readonly string[], out: ShellSendRecipient[], unread:
     }
     if (word.startsWith('--')) {
       // GNU wget accepts unique getopt_long prefixes (e.g. `--in=urls.txt`, `--conf=evil.wgetrc`, `--exec=...`, `--post-f=...`).
-      const isKnownExact = WGET_VALUED.has(flag) || WGET_KNOWN_BOOLEAN.has(flag) || flag.startsWith('--no-');
+      const isKnownExact = WGET_VALUED.has(flag) || WGET_KNOWN_BOOLEAN.has(flag) || WGET_SAFE_NO_LONG_FLAGS.has(flag);
       if (!isKnownExact) {
         if (
           (flag.length >= 4 && ('--input-file'.startsWith(flag) || '--config'.startsWith(flag) || '--execute'.startsWith(flag)))
@@ -1089,7 +1105,7 @@ function analyzeWget(args: readonly string[], out: ShellSendRecipient[], unread:
   if (hasConfig) {
     unread.push('wget reads URLs or directives from file/config (-i/--input-file/--config/-e)');
   }
-  if (!hasConfig && !hasWriteFlag && ((spider && method === undefined) || method === 'HEAD' || method === 'OPTIONS')) return;
+  if (unread.length === 0 && !hasConfig && !hasWriteFlag && ((spider && method === undefined) || method === 'HEAD' || method === 'OPTIONS')) return;
 
   for (const rawInput of urls) {
     const braceExpanded = expandShellBraces(rawInput, 32);

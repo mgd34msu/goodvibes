@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -208,6 +208,14 @@ pub fn load_desktop_hosts_from(data_dir: &Path) -> DesktopHostsStore {
 
 /// Atomically persist `<data_dir>/desktop-hosts.json` with strict `0600` permissions on Unix.
 pub fn save_desktop_hosts_to(data_dir: &Path, store: &DesktopHostsStore) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(data_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Refusing symlink or non-directory desktop hosts state dir: {}",
+                data_dir.display()
+            ));
+        }
+    }
     fs::create_dir_all(data_dir)
         .map_err(|e| format!("Failed creating desktop hosts state dir: {e}"))?;
     #[cfg(unix)]
@@ -215,12 +223,20 @@ pub fn save_desktop_hosts_to(data_dir: &Path, store: &DesktopHostsStore) -> Resu
         let _ = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700));
     }
     let path = data_dir.join("desktop-hosts.json");
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(format!(
+                "Refusing to overwrite symlink or directory at {}",
+                path.display()
+            ));
+        }
+    }
     let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = data_dir.join(format!("desktop-hosts.{}.{seq}.tmp", std::process::id()));
     let serialized = serde_json::to_string_pretty(store)
         .map_err(|e| format!("Failed serializing desktop-hosts.json: {e}"))?;
     let mut opts = OpenOptions::new();
-    opts.create(true).truncate(true).write(true);
+    opts.create_new(true).write(true);
     #[cfg(unix)]
     {
         opts.mode(0o600);
@@ -232,17 +248,13 @@ pub fn save_desktop_hosts_to(data_dir: &Path, store: &DesktopHostsStore) -> Resu
         .and_then(|()| file.write_all(b"\n"))
         .and_then(|()| file.flush())
         .map_err(|e| format!("Failed writing temp desktop-hosts.json: {e}"))?;
-    drop(file);
     #[cfg(unix)]
     {
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
+    drop(file);
     fs::rename(&tmp_path, &path)
         .map_err(|e| format!("Failed replacing desktop-hosts.json: {e}"))?;
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
     Ok(())
 }
 
@@ -1180,7 +1192,7 @@ pub fn save_window_state_to(data_dir: &Path, state: WindowState) -> Result<(), S
     let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = data_dir.join(format!("window-state.{}.{seq}.tmp", std::process::id()));
     let mut opts = OpenOptions::new();
-    opts.create(true).truncate(true).write(true);
+    opts.create_new(true).write(true);
     #[cfg(unix)]
     {
         opts.mode(0o600);
@@ -1192,16 +1204,12 @@ pub fn save_window_state_to(data_dir: &Path, state: WindowState) -> Result<(), S
         .and_then(|()| file.write_all(b"\n"))
         .and_then(|()| file.flush())
         .map_err(|e| format!("Failed writing temp window state: {e}"))?;
+    #[cfg(unix)]
+    {
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
     drop(file);
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-    }
     fs::rename(&tmp_path, &path).map_err(|e| format!("Failed replacing window state: {e}"))?;
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
     Ok(())
 }
 
@@ -1808,22 +1816,69 @@ pub fn daemon_boot_log_path(data_dir: &Path) -> PathBuf {
 
 /// Ensure `<data_dir>/logs/desktop-daemon-boot.log` exists with owner-only permissions
 /// (`0700` dir / `0600` file on Unix), rotating to `.log.1` when the current file reaches 1 MiB.
+/// Refuses symlinks or non-regular files at `logs/`, `desktop-daemon-boot.log`, and `.log.1`.
 pub fn prepare_daemon_boot_log(data_dir: &Path) -> Result<(PathBuf, fs::File), String> {
     let logs_dir = data_dir.join("logs");
+    if let Ok(meta) = fs::symlink_metadata(&logs_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Refusing symlink or non-directory daemon logs dir: {}",
+                logs_dir.display()
+            ));
+        }
+    }
     fs::create_dir_all(&logs_dir)
         .map_err(|e| format!("Failed creating daemon logs dir {}: {e}", logs_dir.display()))?;
+    let logs_dir_meta = fs::symlink_metadata(&logs_dir)
+        .map_err(|e| format!("Failed inspecting daemon logs dir {}: {e}", logs_dir.display()))?;
+    if logs_dir_meta.file_type().is_symlink() || !logs_dir_meta.is_dir() {
+        return Err(format!(
+            "Refusing symlink or non-directory daemon logs dir: {}",
+            logs_dir.display()
+        ));
+    }
     #[cfg(unix)]
     {
         let _ = fs::set_permissions(&logs_dir, fs::Permissions::from_mode(0o700));
     }
     let log_path = daemon_boot_log_path(data_dir);
-    if let Ok(meta) = fs::metadata(&log_path) {
+    let existing_meta = match fs::symlink_metadata(&log_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "Refusing symlink or non-regular daemon boot log: {}",
+                    log_path.display()
+                ));
+            }
+            Some(meta)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(format!(
+                "Failed inspecting daemon boot log {}: {err}",
+                log_path.display()
+            ));
+        }
+    };
+    if let Some(meta) = existing_meta {
         if meta.len() >= DAEMON_BOOT_LOG_MAX_BYTES {
             let rotated = logs_dir.join("desktop-daemon-boot.log.1");
+            if let Ok(rot_meta) = fs::symlink_metadata(&rotated) {
+                if rot_meta.file_type().is_symlink() || rot_meta.is_dir() {
+                    return Err(format!(
+                        "Refusing symlink or directory at rotated daemon boot log: {}",
+                        rotated.display()
+                    ));
+                }
+            }
             let _ = fs::rename(&log_path, &rotated);
             #[cfg(unix)]
             {
-                let _ = fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600));
+                if let Ok(rot_meta) = fs::symlink_metadata(&rotated) {
+                    if !rot_meta.file_type().is_symlink() && rot_meta.is_file() {
+                        let _ = fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600));
+                    }
+                }
             }
         }
     }
@@ -1836,9 +1891,27 @@ pub fn prepare_daemon_boot_log(data_dir: &Path) -> Result<(PathBuf, fs::File), S
     let file = opts
         .open(&log_path)
         .map_err(|e| format!("Failed opening daemon boot log {}: {e}", log_path.display()))?;
+    let post_link_meta = fs::symlink_metadata(&log_path)
+        .map_err(|e| format!("Failed verifying daemon boot log {}: {e}", log_path.display()))?;
+    let file_meta = file
+        .metadata()
+        .map_err(|e| format!("Failed stating opened daemon boot log {}: {e}", log_path.display()))?;
+    if post_link_meta.file_type().is_symlink() || !post_link_meta.is_file() || !file_meta.is_file()
+    {
+        return Err(format!(
+            "Refusing symlink or non-regular daemon boot log: {}",
+            log_path.display()
+        ));
+    }
     #[cfg(unix)]
     {
-        let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+        if file_meta.dev() != post_link_meta.dev() || file_meta.ino() != post_link_meta.ino() {
+            return Err(format!(
+                "Refusing daemon boot log whose path changed during open: {}",
+                log_path.display()
+            ));
+        }
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
     Ok((log_path, file))
 }
@@ -1855,14 +1928,38 @@ fn append_daemon_boot_log_line(data_dir: &Path, line: &str) {
 
 /// Read up to the last `max_lines` lines from `<data_dir>/logs/desktop-daemon-boot.log`
 /// (bounded to the trailing 16 KiB so large logs never allocate excessively).
+/// Refuses symlinks or non-regular files at `logs/` or `desktop-daemon-boot.log`.
 pub fn read_daemon_boot_log_tail(data_dir: &Path, max_lines: usize) -> Vec<String> {
+    let logs_dir = data_dir.join("logs");
+    let Ok(dir_meta) = fs::symlink_metadata(&logs_dir) else {
+        return Vec::new();
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Vec::new();
+    }
     let path = daemon_boot_log_path(data_dir);
+    let Ok(link_meta) = fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Vec::new();
+    }
     let Ok(mut file) = fs::File::open(&path) else {
         return Vec::new();
     };
-    let Ok(len) = file.metadata().map(|m| m.len()) else {
+    let Ok(file_meta) = file.metadata() else {
         return Vec::new();
     };
+    if !file_meta.is_file() {
+        return Vec::new();
+    }
+    #[cfg(unix)]
+    {
+        if file_meta.dev() != link_meta.dev() || file_meta.ino() != link_meta.ino() {
+            return Vec::new();
+        }
+    }
+    let len = file_meta.len();
     if len == 0 || max_lines == 0 {
         return Vec::new();
     }
@@ -3776,6 +3873,69 @@ mod tests {
         assert!(!diag.daemon_alive);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinks_for_daemon_boot_log_logs_dir_and_desktop_hosts() {
+        // 1. Symlink at logs/desktop-daemon-boot.log is refused by both prepare and read_tail
+        let dir = temp_test_dir("boot-log-symlink");
+        let logs_dir = dir.join("logs");
+        fs::create_dir_all(&logs_dir).expect("mkdir logs");
+        let decoy = dir.join("decoy-target.txt");
+        fs::write(&decoy, "secret-decoy-line\n").expect("write decoy");
+        let log_link = logs_dir.join("desktop-daemon-boot.log");
+        std::os::unix::fs::symlink(&decoy, &log_link).expect("symlink boot log");
+
+        assert!(
+            prepare_daemon_boot_log(&dir).is_err(),
+            "prepare_daemon_boot_log must refuse symlinked desktop-daemon-boot.log"
+        );
+        assert!(
+            read_daemon_boot_log_tail(&dir, 10).is_empty(),
+            "read_daemon_boot_log_tail must refuse symlinked desktop-daemon-boot.log"
+        );
+        assert_eq!(
+            fs::read_to_string(&decoy).expect("read decoy"),
+            "secret-decoy-line\n",
+            "decoy target must remain untouched"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Symlink at logs/ directory itself is refused by both prepare and read_tail
+        let dir_sym = temp_test_dir("boot-logs-dir-symlink");
+        let target_logs = dir_sym.join("real-logs");
+        fs::create_dir_all(&target_logs).expect("mkdir real logs");
+        fs::write(target_logs.join("desktop-daemon-boot.log"), "leaked-line\n")
+            .expect("write target log");
+        std::os::unix::fs::symlink(&target_logs, dir_sym.join("logs"))
+            .expect("symlink logs dir");
+
+        assert!(
+            prepare_daemon_boot_log(&dir_sym).is_err(),
+            "prepare_daemon_boot_log must refuse symlinked logs directory"
+        );
+        assert!(
+            read_daemon_boot_log_tail(&dir_sym, 10).is_empty(),
+            "read_daemon_boot_log_tail must refuse symlinked logs directory"
+        );
+        let _ = fs::remove_dir_all(&dir_sym);
+
+        // 3. Sibling save_desktop_hosts_to refuses symlinked desktop-hosts.json
+        let hosts_dir = temp_test_dir("hosts-symlink");
+        let hosts_decoy = hosts_dir.join("hosts-decoy.txt");
+        fs::write(&hosts_decoy, "unchanged").expect("write hosts decoy");
+        std::os::unix::fs::symlink(&hosts_decoy, hosts_dir.join("desktop-hosts.json"))
+            .expect("symlink desktop-hosts.json");
+        assert!(
+            save_desktop_hosts_to(&hosts_dir, &default_desktop_hosts_store()).is_err(),
+            "save_desktop_hosts_to must refuse overwriting symlinked desktop-hosts.json"
+        );
+        assert_eq!(
+            fs::read_to_string(&hosts_decoy).expect("read hosts decoy"),
+            "unchanged"
+        );
+        let _ = fs::remove_dir_all(&hosts_dir);
     }
 
     #[cfg(unix)]

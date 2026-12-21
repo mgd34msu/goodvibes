@@ -25,11 +25,12 @@ const VALID_MCP_APP_NAV_TOKEN_RE = /^[a-fA-F0-9]{32,128}$/;
 /**
  * Authoritative opaque-origin HTTP Content-Security-Policy for `GET /api/mcp/apps/:serverName`.
  * Matches `buildSandboxedSrcDocCsp({ allowInlineScripts: true, allowForms: false })` plus
- * `sandbox allow-scripts` so the daemon's byte-0 navigation/liveness bootstrap `<script>`
- * and MCP App UI scripts execute while blocking network egress, framing, forms, and `<base>`.
+ * `sandbox allow-scripts` and `frame-ancestors` parity with `PLUGIN_PANEL_HTML_SANDBOX_CSP`
+ * so the daemon's byte-0 navigation/liveness bootstrap `<script>` and MCP App UI scripts
+ * execute while blocking network egress, cross-origin framing, forms, and `<base>`.
  */
 export const MCP_APPS_OPAQUE_CSP =
-  "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'";
+  "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://tauri.localhost https://tauri.localhost tauri://localhost";
 
 /**
  * Authoritative opaque-origin HTTP Content-Security-Policy for `GET /api/plugins/panel-html/:pluginId/:panelId`.
@@ -419,12 +420,14 @@ function stripUntrustedHtmlToSafeDoc(
   for (let pass = 0; pass < limit; pass += 1) {
     const primaryDoc = parseHtml5(current, { scriptingEnabled: primary });
     const removedPrimary = stripForbiddenNodesFromParent(primaryDoc);
-    let serialized = serializeHtml5(primaryDoc);
+    // Always serialize with `scriptingEnabled: false` so `<noscript>` text nodes are
+    // HTML-escaped and can never decode entities or break out across serialization passes.
+    let serialized = serializeHtml5(primaryDoc, { scriptingEnabled: false });
 
     const secondaryDoc = parseHtml5(serialized, { scriptingEnabled: secondary });
     const removedSecondary = stripForbiddenNodesFromParent(secondaryDoc);
     if (removedSecondary) {
-      serialized = serializeHtml5(secondaryDoc);
+      serialized = serializeHtml5(secondaryDoc, { scriptingEnabled: false });
     }
 
     // Re-parse the serialized HTML under BOTH browser scripting modes to mathematically
@@ -446,6 +449,71 @@ function stripUntrustedHtmlToSafeDoc(
   throw new SandboxedHtmlHardeningError();
 }
 
+interface AssertSafeFinalHtmlOptions {
+  readonly expectCspMeta?: boolean | undefined;
+  readonly expectedCsp?: string | undefined;
+  readonly expectBootstrapScriptFirst?: boolean | undefined;
+  readonly expectedBootstrapScriptBody?: string | undefined;
+}
+
+/**
+ * Fail-closed post-serialization verifier invoked on the exact final HTML string returned by
+ * every public entrypoint. Re-parses the exact emitted bytes under BOTH `scriptingEnabled: true`
+ * and `scriptingEnabled: false` and throws `SandboxedHtmlHardeningError` on any violation.
+ */
+function assertSafeFinalHtml(html: string, options?: AssertSafeFinalHtmlOptions): void {
+  const expectCspMeta = options?.expectCspMeta === true;
+  const expectBootstrapScriptFirst = options?.expectBootstrapScriptFirst === true;
+
+  for (const scriptingEnabled of [true, false] as const) {
+    const inspection = inspectSandboxedHtmlDocument(html, { scriptingEnabled });
+    if (inspection.baseElementCount > 0 || inspection.nonCspHttpEquivMetaCount > 0) {
+      throw new SandboxedHtmlHardeningError(
+        `Final sandboxed HTML failed post-serialization verification (scriptingEnabled=${String(scriptingEnabled)}): `
+        + `base=${inspection.baseElementCount}, nonCspHttpEquivMeta=${inspection.nonCspHttpEquivMetaCount}`,
+      );
+    }
+
+    if (expectCspMeta) {
+      if (
+        inspection.cspMetaValues.length !== 1
+        || !inspection.firstHeadChildIsCspMeta
+        || (options?.expectedCsp !== undefined && inspection.cspMetaValues[0] !== options.expectedCsp)
+      ) {
+        throw new SandboxedHtmlHardeningError(
+          `Final sandboxed HTML failed CSP <meta> placement verification (scriptingEnabled=${String(scriptingEnabled)})`,
+        );
+      }
+    } else if (inspection.cspMetaValues.length > 0) {
+      throw new SandboxedHtmlHardeningError(
+        `Final sandboxed HTML unexpectedly contained a CSP <meta> element (scriptingEnabled=${String(scriptingEnabled)})`,
+      );
+    }
+
+    if (expectBootstrapScriptFirst) {
+      if (expectCspMeta) {
+        if (
+          inspection.secondHeadChildTag !== 'script'
+          || (options?.expectedBootstrapScriptBody !== undefined
+            && inspection.secondHeadChildText !== options.expectedBootstrapScriptBody)
+        ) {
+          throw new SandboxedHtmlHardeningError(
+            `Final sandboxed HTML failed bootstrap <script> placement verification after CSP <meta> (scriptingEnabled=${String(scriptingEnabled)})`,
+          );
+        }
+      } else if (
+        inspection.firstHeadChildTag !== 'script'
+        || (options?.expectedBootstrapScriptBody !== undefined
+          && inspection.firstHeadChildText !== options.expectedBootstrapScriptBody)
+      ) {
+        throw new SandboxedHtmlHardeningError(
+          `Final sandboxed HTML failed bootstrap <script> placement verification (scriptingEnabled=${String(scriptingEnabled)})`,
+        );
+      }
+    }
+  }
+}
+
 /**
  * Strip all `<base>` and `<meta http-equiv=...>` elements from an HTML document served directly
  * over HTTP (e.g., `GET /api/plugins/panel-html/:pluginId/:panelId` or `GET /api/mcp/apps/:serverName`),
@@ -463,7 +531,9 @@ export function stripDangerousSandboxedHtml(
     maxBytes: options?.maxBytes,
     maxStripPasses: options?.maxStripPasses,
   });
-  return serializeHtml5(safeDoc);
+  const finalHtml = serializeHtml5(safeDoc, { scriptingEnabled: false });
+  assertSafeFinalHtml(finalHtml, { expectCspMeta: false });
+  return finalHtml;
 }
 
 /**
@@ -484,13 +554,21 @@ export function hardenMcpAppServedHtml(
     maxBytes: options?.maxBytes,
   });
   const trimmedToken = typeof rawNavToken === 'string' ? rawNavToken.trim() : undefined;
+  let bootstrapBody: string | undefined;
   if (isValidMcpAppNavToken(trimmedToken)) {
+    bootstrapBody = buildNavRevokeBootstrapScriptBody(trimmedToken);
     const head = findOrCreateHeadElement(safeDoc);
     const scriptEl = defaultTreeAdapter.createElement('script', parse5Html.NS.HTML, []);
-    defaultTreeAdapter.insertText(scriptEl, buildNavRevokeBootstrapScriptBody(trimmedToken));
+    defaultTreeAdapter.insertText(scriptEl, bootstrapBody);
     prependElementToHead(head, scriptEl);
   }
-  return serializeHtml5(safeDoc);
+  const finalHtml = serializeHtml5(safeDoc, { scriptingEnabled: false });
+  assertSafeFinalHtml(finalHtml, {
+    expectCspMeta: false,
+    expectBootstrapScriptFirst: bootstrapBody !== undefined,
+    expectedBootstrapScriptBody: bootstrapBody,
+  });
+  return finalHtml;
 }
 
 /**
@@ -520,12 +598,14 @@ export function hardenSandboxedSrcDocHtml(
   //   1. <meta http-equiv="Content-Security-Policy" content="...">
   //   2. <script>...</script> (if navigationRevokeToken provided and inline scripts allowed)
   //   3. ...remaining sanitized <head> children
+  let bootstrapBody: string | undefined;
   if (options?.navigationRevokeToken !== undefined && allowInlineScripts) {
     if (!SAFE_REVOKE_TOKEN_RE.test(options.navigationRevokeToken)) {
       throw new SandboxedHtmlHardeningError('Invalid navigation revocation token');
     }
+    bootstrapBody = buildNavRevokeBootstrapScriptBody(options.navigationRevokeToken);
     const scriptEl = defaultTreeAdapter.createElement('script', parse5Html.NS.HTML, []);
-    defaultTreeAdapter.insertText(scriptEl, buildNavRevokeBootstrapScriptBody(options.navigationRevokeToken));
+    defaultTreeAdapter.insertText(scriptEl, bootstrapBody);
     prependElementToHead(head, scriptEl);
   }
 
@@ -539,7 +619,14 @@ export function hardenSandboxedSrcDocHtml(
   ]);
   prependElementToHead(head, cspMetaEl);
 
-  return serializeHtml5(safeDoc);
+  const finalHtml = serializeHtml5(safeDoc, { scriptingEnabled: false });
+  assertSafeFinalHtml(finalHtml, {
+    expectCspMeta: true,
+    expectedCsp: csp,
+    expectBootstrapScriptFirst: bootstrapBody !== undefined,
+    expectedBootstrapScriptBody: bootstrapBody,
+  });
+  return finalHtml;
 }
 
 export interface SandboxedHtmlInspection {
@@ -550,6 +637,7 @@ export interface SandboxedHtmlInspection {
   readonly cspMetaValues: readonly string[];
   readonly firstHeadChildIsCspMeta: boolean;
   readonly firstHeadChildTag: string | null;
+  readonly firstHeadChildText: string | null;
   readonly secondHeadChildTag: string | null;
   readonly secondHeadChildText: string | null;
 }
@@ -621,6 +709,7 @@ export function inspectSandboxedHtmlDocument(
   const secondChild = headEl?.childNodes[1];
 
   const firstHeadChildTag = firstChild && isElementNode(firstChild) ? firstChild.tagName.toLowerCase() : null;
+  const firstHeadChildText = firstChild && isElementNode(firstChild) ? getElementText(firstChild) : null;
   const firstHeadChildIsCspMeta =
     firstChild !== undefined
     && isElementNode(firstChild)
@@ -641,6 +730,7 @@ export function inspectSandboxedHtmlDocument(
     cspMetaValues,
     firstHeadChildIsCspMeta,
     firstHeadChildTag,
+    firstHeadChildText,
     secondHeadChildTag,
     secondHeadChildText,
   };

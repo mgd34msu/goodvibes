@@ -469,7 +469,8 @@ export function handleTuiSessionControlEvent(
   if (event.type === 'turn.resumed') {
     if (event.sessionId === tui.activeSessionId) {
       tui.turnActive = true;
-      const by = event.resumedBy ? ` (${event.resumedBy})` : '';
+      const sanitizedBy = event.resumedBy ? sanitizeDisplayText(event.resumedBy) : '';
+      const by = sanitizedBy ? ` (${sanitizedBy})` : '';
       appendTextToTranscript(tui, `[Turn resumed${by}]`);
       actions.syncSpinner();
       actions.renderNow();

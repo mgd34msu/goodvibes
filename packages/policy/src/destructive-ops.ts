@@ -6,6 +6,11 @@
 import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import {
+  checkContainerUnrecoverableArgs,
+  checkDbClientUnrecoverableExpanded,
+  UNRECOVERABLE_DB_CLIENTS,
+} from './destructive-unrecoverable.ts';
 import { normalizeCandidatePath } from './product-reach.ts';
 import {
   buildShellAssignedVarMap,
@@ -1307,20 +1312,8 @@ export function hasCatastrophicSystemOpInPrograms(
 const UNRECOVERABLE_REMOVERS: ReadonlySet<string> = new Set([
   'rm', 'unlink', 'shred', 'srm', 'wipe', 'wipefs', 'mkswap', 'blkdiscard',
 ]);
-const UNRECOVERABLE_DB_CLIENTS: ReadonlySet<string> = new Set([
-  'psql', 'mysql', 'mariadb', 'sqlite3', 'sqlcmd', 'clickhouse-client', 'cockroach', 'mongo', 'mongosh', 'redis-cli', 'duckdb',
-]);
-const UNRECOVERABLE_DB_RE = /\b(?:drop\s+(?:table|database|schema|collection|index|view)|truncate\s+(?:table\s+)?[`"\w]|flushall|flushdb|dropdatabase\s*\(|\.drop\s*\()/i;
 const GIT_GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = new Set([
   '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--attr-source', '--super-prefix',
-]);
-const CONTAINER_GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = new Set([
-  '-c', '-H', '-l',
-  '--config', '--context', '--host', '--log-level', '--tlscacert', '--tlscert', '--tlskey',
-  '--cni-config-dir', '--conmon', '--connection', '--events-backend', '--hooks-dir',
-  '--identity', '--module', '--network-cmd-path', '--network-config-dir', '--out',
-  '--root', '--runroot', '--runtime', '--runtime-flag', '--secret', '--storage-driver',
-  '--storage-opt', '--tmpdir', '--transient-store', '--url', '--volumepath',
 ]);
 
 function splitGitSubcommandOptions(
@@ -1406,6 +1399,152 @@ function splitGitSubcommandOptions(
   return { optionArgs: subArgs, pathArgs: [], hasDoubleDash: false };
 }
 
+function checkGitUnrecoverableArgs(args: readonly string[]): string | undefined {
+  let gi = 0;
+  while (gi < args.length && args[gi]!.startsWith('-')) {
+    const f = args[gi]!;
+    if (f === '--') { gi += 1; break; }
+    gi += GIT_GLOBAL_VALUE_OPTIONS.has(f) ? 2 : 1;
+  }
+  const sub = args[gi];
+  const subArgs = args.slice(gi + 1);
+  const { optionArgs, pathArgs, hasDoubleDash } = splitGitSubcommandOptions(sub, subArgs);
+  const has = (...flags: string[]) => optionArgs.some((word) => flags.includes(word));
+  const hasGitBoolOpt = (fullOpt: string, minPrefixLen: number): boolean =>
+    optionArgs.some((word) => matchesBoolLongOpt(word, fullOpt, minPrefixLen));
+  const shortFlag = (letter: string, stopBeforeChars?: ReadonlySet<string>) =>
+    optionArgs.some((word) => {
+      if (!word.startsWith('-') || word.startsWith('--') || word.length < 2) return false;
+      for (let pos = 1; pos < word.length; pos += 1) {
+        const ch = word[pos]!;
+        if (ch === letter) return true;
+        if (!/[A-Za-z]/.test(ch) || stopBeforeChars?.has(ch)) return false;
+      }
+      return false;
+    });
+
+  if (sub === 'clean') {
+    let dryRun = false;
+    for (let i = 0; i < optionArgs.length; i += 1) {
+      const word = optionArgs[i]!;
+      const exclOpt = matchLongOpt(word, '--exclude', 3);
+      if (word === '-e' || (exclOpt !== null && !exclOpt.hasEq)) { i += 1; continue; }
+      if (exclOpt !== null) continue;
+      if (matchesBoolLongOpt(word, '--no-dry-run', 6)) { dryRun = false; continue; }
+      if (word === '-n' || matchesBoolLongOpt(word, '--dry-run', 3)) { dryRun = true; continue; }
+      if (/^-[A-Za-z]+$/.test(word)) {
+        const eAt = word.indexOf('e');
+        const flagsPart = eAt >= 0 ? word.slice(1, eAt) : word.slice(1);
+        if (flagsPart.includes('n')) dryRun = true;
+        if (eAt === word.length - 1) i += 1;
+      }
+    }
+    if (!dryRun) {
+      return 'unrecoverable untracked file deletion via "git clean"';
+    }
+  }
+  if (sub === 'reset' && (hasGitBoolOpt('--hard', 3) || hasGitBoolOpt('--merge', 4) || hasGitBoolOpt('--keep', 3))) {
+    return 'unrecoverable working-tree reset via "git reset"';
+  }
+  if (
+    sub === 'checkout'
+    && (
+      hasDoubleDash
+      || optionArgs.includes('.')
+      || pathArgs.includes('.')
+      || has('-f', '-B')
+      || hasGitBoolOpt('--force', 3)
+      || shortFlag('f', new Set(['b', 'B', 'U']))
+      || shortFlag('B', new Set(['b', 'U']))
+    )
+  ) {
+    return 'unrecoverable working-tree discard via "git checkout"';
+  }
+  if (sub === 'switch') {
+    const switchStopBefore = new Set(['c']);
+    const hasForceOrDiscard =
+      has('-f', '-C', '--force')
+      || hasGitBoolOpt('--discard-changes', 4)
+      || optionArgs.some((word) => matchesLongOpt(word, '--force-create', 8))
+      || shortFlag('f', new Set(['c', 'C']))
+      || shortFlag('C', switchStopBefore);
+    if (hasForceOrDiscard) {
+      return 'unrecoverable working-tree or branch discard via "git switch"';
+    }
+  }
+  if (sub === 'restore') {
+    const restoreValLongSpecs: ReadonlyArray<readonly [string, number]> = [
+      ['--source', 4],
+      ['--conflict', 3],
+      ['--unified', 3],
+      ['--inter-hunk-context', 4],
+      ['--pathspec-from-file', 13],
+    ];
+    let staged = false;
+    let worktree: boolean | undefined;
+    for (let i = 0; i < optionArgs.length; i += 1) {
+      const word = optionArgs[i]!;
+      if (word === '-s' || word === '-U') { i += 1; continue; }
+      const matchedVal = restoreValLongSpecs.map(([full, min]) => matchLongOpt(word, full, min)).find((m) => m !== null);
+      if (matchedVal) {
+        if (!matchedVal.hasEq) i += 1;
+        continue;
+      }
+      if (matchesBoolLongOpt(word, '--staged', 4) || word === '-S') { staged = true; continue; }
+      if (matchesBoolLongOpt(word, '--no-staged', 7)) { staged = false; continue; }
+      if (matchesBoolLongOpt(word, '--worktree', 3) || word === '-W') { worktree = true; continue; }
+      if (matchesBoolLongOpt(word, '--no-worktree', 6)) { worktree = false; continue; }
+      if (/^-[A-Za-z]+$/.test(word)) {
+        for (let at = 1; at < word.length; at += 1) {
+          const ch = word[at]!;
+          if (ch === 'S') staged = true;
+          else if (ch === 'W') worktree = true;
+          else if (ch === 's' || ch === 'U') {
+            if (at === word.length - 1) i += 1;
+            break;
+          }
+        }
+      }
+    }
+    const stagedOnly = staged && worktree !== true;
+    if (subArgs.length > 0 && !stagedOnly) {
+      return 'unrecoverable working-tree discard via "git restore"';
+    }
+  }
+  if (
+    sub === 'branch'
+    && (
+      shortFlag('D')
+      || ((hasGitBoolOpt('--delete', 3) || shortFlag('d')) && (hasGitBoolOpt('--force', 6) || shortFlag('f')))
+    )
+  ) {
+    return 'unrecoverable branch deletion via "git branch -D"';
+  }
+  if (sub === 'stash' && (optionArgs[0] === 'drop' || optionArgs[0] === 'clear')) {
+    return `unrecoverable stash loss via "git stash ${optionArgs[0]}"`;
+  }
+  if (sub === 'worktree' && optionArgs[0] === 'remove' && (hasGitBoolOpt('--force', 3) || shortFlag('f'))) {
+    return 'unrecoverable worktree removal via "git worktree remove --force"';
+  }
+  if (
+    sub === 'push'
+    && (
+      has('-f', '-d')
+      || hasGitBoolOpt('--force', 5)
+      || hasGitBoolOpt('--mirror', 3)
+      || hasGitBoolOpt('--delete', 4)
+      || hasGitBoolOpt('--prune', 5)
+      || optionArgs.some((a) => matchesLongOpt(a, '--force-with-lease', 9))
+      || shortFlag('f', new Set(['o']))
+      || shortFlag('d', new Set(['o']))
+      || subArgs.some((a) => (a.startsWith('+') || a.startsWith(':')) && a.length > 1)
+    )
+  ) {
+    return 'history-rewriting or deleting remote refs via "git push"';
+  }
+  return undefined;
+}
+
 /**
  * Deterministic AST unrecoverable-deletion rail (lifted from v3 `platform/gate/unrecoverable-commands.ts`):
  * flags destructive data/history-losing commands that cannot be reversed via git/trash,
@@ -1416,7 +1555,7 @@ export function detectUnrecoverableDeletion(
   assignments: readonly string[] = [],
 ): string | undefined {
   const homeDir = process.env['HOME']?.trim() || homedir();
-  const assignedMap = assignments.length > 0
+  const assignedMap = programs.length > 0 || assignments.length > 0
     ? buildShellAssignedVarMap(collectCombinedShellAssignments(assignments, programs), process.env)
     : undefined;
   for (const prog of programs) {
@@ -1455,179 +1594,36 @@ export function detectUnrecoverableDeletion(
       }
     }
     if (p === 'git') {
-      let gi = 0;
-      while (gi < args.length && args[gi]!.startsWith('-')) {
-        const f = args[gi]!;
-        if (f === '--') { gi += 1; break; }
-        gi += GIT_GLOBAL_VALUE_OPTIONS.has(f) ? 2 : 1;
-      }
-      const sub = args[gi];
-      const subArgs = args.slice(gi + 1);
-      const { optionArgs, pathArgs, hasDoubleDash } = splitGitSubcommandOptions(sub, subArgs);
-      const has = (...flags: string[]) => optionArgs.some((word) => flags.includes(word));
-      const hasGitBoolOpt = (fullOpt: string, minPrefixLen: number): boolean =>
-        optionArgs.some((word) => matchesBoolLongOpt(word, fullOpt, minPrefixLen));
-      const shortFlag = (letter: string, stopBeforeChars?: ReadonlySet<string>) =>
-        optionArgs.some((word) => {
-          if (!word.startsWith('-') || word.startsWith('--') || word.length < 2) return false;
-          for (let pos = 1; pos < word.length; pos += 1) {
-            const ch = word[pos]!;
-            if (ch === letter) return true;
-            if (!/[A-Za-z]/.test(ch) || stopBeforeChars?.has(ch)) return false;
-          }
-          return false;
-        });
-
-      if (sub === 'clean') {
-        let dryRun = false;
-        for (let i = 0; i < optionArgs.length; i += 1) {
-          const word = optionArgs[i]!;
-          const exclOpt = matchLongOpt(word, '--exclude', 3);
-          if (word === '-e' || (exclOpt !== null && !exclOpt.hasEq)) { i += 1; continue; }
-          if (exclOpt !== null) continue;
-          if (matchesBoolLongOpt(word, '--no-dry-run', 6)) { dryRun = false; continue; }
-          if (word === '-n' || matchesBoolLongOpt(word, '--dry-run', 3)) { dryRun = true; continue; }
-          if (/^-[A-Za-z]+$/.test(word)) {
-            const eAt = word.indexOf('e');
-            const flagsPart = eAt >= 0 ? word.slice(1, eAt) : word.slice(1);
-            if (flagsPart.includes('n')) dryRun = true;
-            if (eAt === word.length - 1) i += 1;
-          }
+      const directHit = checkGitUnrecoverableArgs(args);
+      if (directHit) return directHit;
+      if (assignedMap) {
+        const exp = expandProgramArgCandidates(prog, assignedMap, homeDir, prog.cwd || process.cwd());
+        for (const combo of exp.combos) {
+          const hit = checkGitUnrecoverableArgs(combo.map((it) => it.value));
+          if (hit) return hit;
         }
-        if (!dryRun) {
-          return 'unrecoverable untracked file deletion via "git clean"';
-        }
-      }
-      if (sub === 'reset' && (hasGitBoolOpt('--hard', 3) || hasGitBoolOpt('--merge', 4) || hasGitBoolOpt('--keep', 3))) {
-        return 'unrecoverable working-tree reset via "git reset"';
-      }
-      if (
-        sub === 'checkout'
-        && (
-          hasDoubleDash
-          || optionArgs.includes('.')
-          || pathArgs.includes('.')
-          || has('-f', '-B')
-          || hasGitBoolOpt('--force', 3)
-          || shortFlag('f', new Set(['b', 'B', 'U']))
-          || shortFlag('B', new Set(['b', 'U']))
-        )
-      ) {
-        return 'unrecoverable working-tree discard via "git checkout"';
-      }
-      if (sub === 'switch') {
-        const switchStopBefore = new Set(['c']);
-        const hasForceOrDiscard =
-          has('-f', '-C', '--force')
-          || hasGitBoolOpt('--discard-changes', 4)
-          || optionArgs.some((word) => matchesLongOpt(word, '--force-create', 8))
-          || shortFlag('f', new Set(['c', 'C']))
-          || shortFlag('C', switchStopBefore);
-        if (hasForceOrDiscard) {
-          return 'unrecoverable working-tree or branch discard via "git switch"';
-        }
-      }
-      if (sub === 'restore') {
-        const restoreValLongSpecs: ReadonlyArray<readonly [string, number]> = [
-          ['--source', 4],
-          ['--conflict', 3],
-          ['--unified', 3],
-          ['--inter-hunk-context', 4],
-          ['--pathspec-from-file', 13],
-        ];
-        let staged = false;
-        let worktree: boolean | undefined;
-        for (let i = 0; i < optionArgs.length; i += 1) {
-          const word = optionArgs[i]!;
-          if (word === '-s' || word === '-U') { i += 1; continue; }
-          const matchedVal = restoreValLongSpecs.map(([full, min]) => matchLongOpt(word, full, min)).find((m) => m !== null);
-          if (matchedVal) {
-            if (!matchedVal.hasEq) i += 1;
-            continue;
-          }
-          if (matchesBoolLongOpt(word, '--staged', 4) || word === '-S') { staged = true; continue; }
-          if (matchesBoolLongOpt(word, '--no-staged', 7)) { staged = false; continue; }
-          if (matchesBoolLongOpt(word, '--worktree', 3) || word === '-W') { worktree = true; continue; }
-          if (matchesBoolLongOpt(word, '--no-worktree', 6)) { worktree = false; continue; }
-          if (/^-[A-Za-z]+$/.test(word)) {
-            for (let at = 1; at < word.length; at += 1) {
-              const ch = word[at]!;
-              if (ch === 'S') staged = true;
-              else if (ch === 'W') worktree = true;
-              else if (ch === 's' || ch === 'U') {
-                if (at === word.length - 1) i += 1;
-                break;
-              }
-            }
-          }
-        }
-        const stagedOnly = staged && worktree !== true;
-        if (subArgs.length > 0 && !stagedOnly) {
-          return 'unrecoverable working-tree discard via "git restore"';
-        }
-      }
-      if (
-        sub === 'branch'
-        && (
-          shortFlag('D')
-          || ((hasGitBoolOpt('--delete', 3) || shortFlag('d')) && (hasGitBoolOpt('--force', 6) || shortFlag('f')))
-        )
-      ) {
-        return 'unrecoverable branch deletion via "git branch -D"';
-      }
-      if (sub === 'stash' && (optionArgs[0] === 'drop' || optionArgs[0] === 'clear')) {
-        return `unrecoverable stash loss via "git stash ${optionArgs[0]}"`;
-      }
-      if (sub === 'worktree' && optionArgs[0] === 'remove' && (hasGitBoolOpt('--force', 3) || shortFlag('f'))) {
-        return 'unrecoverable worktree removal via "git worktree remove --force"';
-      }
-      if (
-        sub === 'push'
-        && (
-          has('-f', '-d')
-          || hasGitBoolOpt('--force', 5)
-          || hasGitBoolOpt('--mirror', 3)
-          || hasGitBoolOpt('--delete', 4)
-          || hasGitBoolOpt('--prune', 5)
-          || optionArgs.some((a) => matchesLongOpt(a, '--force-with-lease', 9))
-          || shortFlag('f', new Set(['o']))
-          || shortFlag('d', new Set(['o']))
-          || subArgs.some((a) => (a.startsWith('+') || a.startsWith(':')) && a.length > 1)
-        )
-      ) {
-        return 'history-rewriting or deleting remote refs via "git push"';
       }
     }
     if (p === 'docker' || p === 'podman') {
-      let ci = 0;
-      while (ci < args.length && args[ci]!.startsWith('-')) {
-        const opt = args[ci]!;
-        if (opt === '--') { ci += 1; break; }
-        if (opt.startsWith('--')) {
-          ci += !opt.includes('=') && CONTAINER_GLOBAL_VALUE_OPTIONS.has(opt) ? 2 : 1;
-        } else {
-          ci += CONTAINER_GLOBAL_VALUE_OPTIONS.has(opt) ? 2 : 1;
+      const directHit = checkContainerUnrecoverableArgs(p, args);
+      if (directHit) return directHit;
+      if (assignedMap) {
+        const exp = expandProgramArgCandidates(prog, assignedMap, homeDir, prog.cwd || process.cwd());
+        for (const combo of exp.combos) {
+          const hit = checkContainerUnrecoverableArgs(p, combo.map((it) => it.value));
+          if (hit) return hit;
         }
-      }
-      const sub = args[ci];
-      const action = args[ci + 1];
-      const rest = args.slice(ci + 2);
-      if (sub === 'volume' && (action === 'rm' || action === 'remove' || action === 'prune')) {
-        return `unrecoverable container volume loss via "${p} volume ${action}"`;
-      }
-      if (
-        sub === 'system'
-        && action === 'prune'
-        && rest.some((w) => w === '--volumes' || (w.startsWith('--volumes=') && !/^--volumes=(?:0|f|false)$/i.test(w)))
-      ) {
-        return `unrecoverable container volume prune via "${p} system prune --volumes"`;
       }
     }
     if (UNRECOVERABLE_DB_CLIENTS.has(p)) {
-      const joined = args.join(' ');
-      if (UNRECOVERABLE_DB_RE.test(joined)) {
-        return `unrecoverable database destruction via "${p}"`;
-      }
+      const exp = expandProgramArgCandidates(
+        prog,
+        assignedMap ?? new Map<string, readonly string[]>(),
+        homeDir,
+        prog.cwd || process.cwd(),
+      );
+      const dbHit = checkDbClientUnrecoverableExpanded(p, exp);
+      if (dbHit) return dbHit;
     }
   }
   return undefined;

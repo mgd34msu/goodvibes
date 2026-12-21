@@ -16,6 +16,10 @@ import {
   checkWholeCommandText,
   matchShortValueFlag,
 } from './product-reach-rules.ts';
+import {
+  BUN_DENO_BENIGN_SUB_BOOL_FLAGS,
+  BUN_DENO_BENIGN_SUB_VALUE_FLAGS,
+} from './shell-ast/option-flag-specs.ts';
 
 export const AWK_POSIX_REGEX_PRECEDING_KEYWORDS: ReadonlySet<string> = new Set([
   'print', 'printf', 'return', 'else', 'do', 'in',
@@ -1983,15 +1987,6 @@ export function checkInlineInterpreterArgs(
     }
     if (benign.has(firstPos)) {
       // Inspect post-subcommand flags (`bun test --config=./evil.toml`, `bun test --shell=...`, `--preload`, `--cwd`, `deno check -c ...`)
-      const BENIGN_SUB_BOOL_FLAGS = new Set([
-        '--watch', '--only', '--todo', '--coverage', '--silent', '--quiet', '--all', '--no-check',
-        '--check', '--doc', '--allow-all', '-A', '--allow-read', '--allow-write', '--allow-net',
-        '--allow-env', '--allow-run', '--help', '-h', '--version', '-V', '--dots', '--smol',
-      ]);
-      const BENIGN_SUB_VALUE_FLAGS = new Set([
-        '-t', '--test-name-pattern', '--timeout', '--filter', '--reporter', '--import-map',
-        '--lock', '--seed', '--max-concurrency', '--concurrency', '--rerun-each',
-      ]);
       let afterDoubleDash = false;
       let prevSubFlagCouldTakeValue = false;
       for (let j = firstPositionalIdx + 1; j < args.length; j += 1) {
@@ -2024,9 +2019,9 @@ export function checkInlineInterpreterArgs(
             continue;
           }
           if (!w.includes('=')) {
-            if (BENIGN_SUB_VALUE_FLAGS.has(w)) {
+            if (BUN_DENO_BENIGN_SUB_VALUE_FLAGS.has(w)) {
               if (j + 1 < args.length) j += 1;
-            } else if (!BENIGN_SUB_BOOL_FLAGS.has(w)) {
+            } else if (!BUN_DENO_BENIGN_SUB_BOOL_FLAGS.has(w)) {
               prevSubFlagCouldTakeValue = true;
             }
           }

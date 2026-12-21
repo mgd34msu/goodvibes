@@ -1,7 +1,24 @@
 import { closeSync, lstatSync, openSync, readlinkSync, readSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
-import { collectFetchSameCommandWrites } from './fetch-write-flags.ts';
+import {
+  collectFetchSameCommandWrites,
+  matchesBoolLongOpt,
+  matchesLongOpt,
+  matchLongOpt,
+  type FetchArgWordLike,
+  type FetchWriteSink,
+} from './fetch-write-flags.ts';
+import {
+  PATCH_ALL_SHORT_VALUE_CHARS,
+  PATCH_LONG_VALUE_SPECS,
+  PATCH_SAFE_BOOL_LONG_FLAGS,
+  PATCH_SAFE_BOOL_SHORT_CHARS,
+  SORT_LONG_VALUE_FLAGS,
+  SORT_SAFE_BOOL_LONG_FLAGS,
+  SORT_SAFE_BOOL_SHORT_CHARS,
+  SORT_SHORT_VALUE_CHARS,
+} from './option-flag-specs.ts';
 import type { ShellNode, ShellRedirect } from './parser.ts';
 import {
   extractCompoundArraySubscripts,
@@ -210,6 +227,971 @@ export function detectScriptLanguage(filePath: string, content: string): 'shell'
   if (lower.endsWith('.php')) return 'php';
   if (lower.endsWith('.lua')) return 'lua';
   return 'shell';
+}
+
+/** Linear-time scanner for GNU/POSIX sed `e` / `w` / `W` and `s<d>...<d>...<d><flags>[ewW]` (no regex backtracking). */
+export function hasSedExecOrWriteCommand(script: string): boolean {
+  // Trailing unescaped backslash can join a subsequent `-e` script into `e`/`w`.
+  if (/(?:^|[^\\])(?:\\\\)*\\$/.test(script)) {
+    return true;
+  }
+  const n = script.length;
+  let i = 0;
+  let atCmdStart = true;
+  const skipDelimited = (start: number, delim: string): number => {
+    let p = start;
+    while (p < n) {
+      const ch = script[p]!;
+      if (ch === '\\') {
+        p += 2;
+        continue;
+      }
+      if (ch === '[') {
+        p += 1;
+        if (p < n && script[p] === '^') p += 1;
+        if (p < n && script[p] === ']') p += 1;
+        while (p < n && script[p] !== ']') {
+          if (script[p] === '[' && p + 1 < n && (script[p + 1] === ':' || script[p + 1] === '.' || script[p + 1] === '=')) {
+            const closeIdx = script.indexOf(`${script[p + 1]!}]`, p + 2);
+            if (closeIdx >= 0) {
+              p = closeIdx + 2;
+              continue;
+            }
+            return n;
+          }
+          p += 1;
+        }
+        if (p < n) p += 1;
+        continue;
+      }
+      if (ch === delim) return p;
+      p += 1;
+    }
+    return -1;
+  };
+  while (i < n) {
+    const ch = script[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i += 1;
+      continue;
+    }
+    if (ch === ';' || ch === '\n' || ch === '{' || ch === '}') {
+      atCmdStart = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '#') {
+      const nl = script.indexOf('\n', i);
+      if (nl < 0) break;
+      i = nl + 1;
+      atCmdStart = true;
+      continue;
+    }
+    if (!atCmdStart) {
+      i += 1;
+      continue;
+    }
+    if (/[0-9$,~+!]/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '/') {
+      const end = skipDelimited(i + 1, '/');
+      if (end < 0) return true;
+      i = end + 1;
+      while (i < n && /[IM]/.test(script[i]!)) i += 1;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < n) {
+      const delim = script[i + 1]!;
+      const end = skipDelimited(i + 2, delim);
+      if (end < 0) return true;
+      i = end + 1;
+      while (i < n && /[IM]/.test(script[i]!)) i += 1;
+      continue;
+    }
+    if (ch === 'e') {
+      return true;
+    }
+    if (ch === 'w' || ch === 'W') {
+      const restAfterW = script.slice(i + 1).replace(/^[ \t]+/, '');
+      if (restAfterW.length > 0 && restAfterW[0] !== '\n') {
+        return true;
+      }
+      atCmdStart = false;
+      i += 1;
+      continue;
+    }
+    if (ch === 's' && i + 1 < n) {
+      const delim = script[i + 1]!;
+      if (delim === '\\' || /\s/.test(delim)) return true;
+      const patEnd = skipDelimited(i + 2, delim);
+      if (patEnd < 0) return true;
+      let repEnd = patEnd + 1;
+      while (repEnd < n) {
+        const rch = script[repEnd]!;
+        if (rch === '\\') {
+          repEnd += 2;
+          continue;
+        }
+        if (rch === delim) break;
+        repEnd += 1;
+      }
+      if (repEnd >= n) return true;
+      let f = repEnd + 1;
+      while (f < n && /[0-9gipImM \t]/.test(script[f]!)) f += 1;
+      if (f < n && (script[f] === 'e' || script[f] === 'w' || script[f] === 'W')) {
+        return true;
+      }
+      i = f;
+      atCmdStart = false;
+      continue;
+    }
+    if (ch === 'y' && i + 1 < n) {
+      const delim = script[i + 1]!;
+      if (delim === '\\' || /\s/.test(delim)) return true;
+      let p1 = i + 2;
+      while (p1 < n) {
+        if (script[p1] === '\\') { p1 += 2; continue; }
+        if (script[p1] === delim) break;
+        p1 += 1;
+      }
+      if (p1 >= n) return true;
+      let p2 = p1 + 1;
+      while (p2 < n) {
+        if (script[p2] === '\\') { p2 += 2; continue; }
+        if (script[p2] === delim) break;
+        p2 += 1;
+      }
+      if (p2 >= n) return true;
+      i = p2 + 1;
+      atCmdStart = false;
+      continue;
+    }
+    if ((ch === 'a' || ch === 'i' || ch === 'c') && i + 1 < n) {
+      let p = i + 1;
+      while (p < n) {
+        const nl = script.indexOf('\n', p);
+        if (nl < 0) { p = n; break; }
+        const prevNonCr = nl > 0 && script[nl - 1] === '\r' ? nl - 2 : nl - 1;
+        let bsCount = 0;
+        let k = prevNonCr;
+        while (k >= 0 && script[k] === '\\') {
+          bsCount += 1;
+          k -= 1;
+        }
+        p = nl + 1;
+        if (bsCount % 2 === 0) break;
+      }
+      i = p;
+      atCmdStart = true;
+      continue;
+    }
+    atCmdStart = false;
+    i += 1;
+  }
+  return false;
+}
+
+function makeSubWord<TWord extends FetchArgWordLike>(base: TWord, value: string, raw: string): TWord {
+  return { ...base, raw, value };
+}
+
+/**
+ * Single canonical same-command file-write tracker shared by `walk-paths.ts`
+ * (`recordFileWritingProgram`) and `product-reach-paths.ts` (`recordProgramWritesForScriptCheck`).
+ */
+export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
+  prog: string,
+  rest: readonly TWord[],
+  sink: FetchWriteSink<TWord>,
+): void {
+  if (prog === 'tee' || prog === 'sponge' || prog === 'touch' || prog === 'truncate') {
+    const TOUCH_VAL_SHORTS = new Set(['d', 'r', 't']);
+    const TOUCH_BOOL_SHORTS = new Set(['a', 'c', 'f', 'h', 'm']);
+    const TRUNCATE_VAL_SHORTS = new Set(['r', 's']);
+    const TRUNCATE_BOOL_SHORTS = new Set(['c', 'o']);
+    let afterDash = false;
+    let prevFlagCouldTakeValue = false;
+    for (let idx = 0; idx < rest.length; idx += 1) {
+      const w = rest[idx]!;
+      if (!afterDash && w.value === '--') {
+        if (prevFlagCouldTakeValue) {
+          prevFlagCouldTakeValue = false;
+          continue;
+        }
+        afterDash = true;
+        continue;
+      }
+      prevFlagCouldTakeValue = false;
+      if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
+        if (w.built) { sink.markOpaque(); continue; }
+        if (prog === 'touch' || prog === 'truncate') {
+          if (w.value.startsWith('--')) {
+            if (!w.value.includes('=')) {
+              const isVal = prog === 'touch'
+                ? (matchesBoolLongOpt(w.value, '--date', 3) || matchesBoolLongOpt(w.value, '--reference', 3) || matchesBoolLongOpt(w.value, '--time', 3))
+                : (matchesBoolLongOpt(w.value, '--reference', 3) || matchesBoolLongOpt(w.value, '--size', 3));
+              if (isVal) {
+                if (idx + 1 < rest.length) idx += 1;
+              } else if (w.value !== '--no-create' && w.value !== '--no-dereference' && w.value !== '--io-blocks' && w.value !== '--help' && w.value !== '--version') {
+                prevFlagCouldTakeValue = true;
+              }
+            }
+          } else {
+            const valSet = prog === 'touch' ? TOUCH_VAL_SHORTS : TRUNCATE_VAL_SHORTS;
+            const boolSet = prog === 'touch' ? TOUCH_BOOL_SHORTS : TRUNCATE_BOOL_SHORTS;
+            for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
+              const ch = w.value[cIdx]!;
+              if (valSet.has(ch)) {
+                if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
+                break;
+              }
+              if (!boolSet.has(ch)) {
+                if (cIdx === w.value.length - 1) prevFlagCouldTakeValue = true;
+                continue;
+              }
+            }
+          }
+        }
+        continue;
+      }
+      if (prog === 'tee' && w.value === '-') continue;
+      sink.recordWord(w);
+    }
+    return;
+  }
+
+  if (prog === 'dd') {
+    for (const w of rest) {
+      if (w.built) {
+        sink.markOpaque();
+        continue;
+      }
+      if (w.value.startsWith('of=')) {
+        const rawEq = w.raw.indexOf('=');
+        sink.recordWord(makeSubWord(w, w.value.slice(3), rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice(3)));
+      }
+    }
+    return;
+  }
+
+  if (prog === 'cp' || prog === 'mv' || prog === 'install' || prog === 'ln') {
+    const CP_VALUE_FLAGS = new Set(['-t', '--target-directory', '-S', '--suffix', '-m', '--mode', '-o', '--owner', '-g', '--group']);
+    const CP_SHORT_VALUE_CHARS = new Set(['t', 'S', 'm', 'o', 'g']);
+    const CP_BOOL_LONG_FLAGS = new Set([
+      '--archive', '--recursive', '--parents', '--force', '--interactive', '--no-clobber',
+      '--update', '--verbose', '--dereference', '--no-dereference', '--link', '--symbolic-link',
+      '--no-target-directory', '--strip-trailing-slashes', '--one-file-system', '--remove-destination',
+      '--preserve', '--attributes-only', '--copy-contents', '--relative', '--directory', '--help', '--version',
+    ]);
+    const CP_BOOL_SHORT_CHARS = new Set(['a', 'b', 'd', 'f', 'H', 'i', 'l', 'L', 'n', 'P', 'p', 'r', 'R', 's', 'T', 'u', 'v', 'x', 'D', 'C', 'c']);
+    let afterDash = false;
+    let prevFlagCouldTakeValue = false;
+    let isRecursiveCp = false;
+    let targetDirWord: TWord | undefined;
+    const positionals: TWord[] = [];
+    for (let idx = 0; idx < rest.length; idx += 1) {
+      const w = rest[idx]!;
+      if (!afterDash && w.value === '--') {
+        if (prevFlagCouldTakeValue) {
+          prevFlagCouldTakeValue = false;
+          continue;
+        }
+        afterDash = true;
+        continue;
+      }
+      prevFlagCouldTakeValue = false;
+      if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
+        if (w.built) { sink.markOpaque(); continue; }
+        if (prog === 'cp' && (w.value === '-r' || w.value === '-R' || w.value === '-a' || matchesBoolLongOpt(w.value, '--recursive', 4) || matchesBoolLongOpt(w.value, '--archive', 4) || matchesBoolLongOpt(w.value, '--parents', 4))) {
+          isRecursiveCp = true;
+          continue;
+        }
+        const targetDirOpt = matchLongOpt(w.value, '--target-directory', 4);
+        if (w.value === '-t' || (targetDirOpt !== null && !targetDirOpt.hasEq)) {
+          targetDirWord = rest[idx + 1];
+          if (targetDirWord) idx += 1;
+          else sink.markOpaque();
+          continue;
+        }
+        if (targetDirOpt !== null && targetDirOpt.hasEq) {
+          const rawEq = w.raw.indexOf('=');
+          targetDirWord = makeSubWord(w, targetDirOpt.eqValue ?? '', rawEq >= 0 ? w.raw.slice(rawEq + 1) : (targetDirOpt.eqValue ?? ''));
+          continue;
+        }
+        if (w.value.startsWith('--')) {
+          if (!w.value.includes('=')) {
+            if (CP_VALUE_FLAGS.has(w.value)) {
+              if (idx + 1 < rest.length) idx += 1;
+            } else if (!CP_BOOL_LONG_FLAGS.has(w.value)) {
+              prevFlagCouldTakeValue = true;
+            }
+          }
+          continue;
+        }
+        for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
+          const ch = w.value[cIdx]!;
+          if (prog === 'cp' && (ch === 'r' || ch === 'R' || ch === 'a')) {
+            isRecursiveCp = true;
+            continue;
+          }
+          if (ch === 't') {
+            const rem = w.value.slice(cIdx + 1);
+            if (rem.length > 0) {
+              targetDirWord = makeSubWord(w, rem, w.raw.slice(cIdx + 1));
+            } else {
+              targetDirWord = rest[idx + 1];
+              if (targetDirWord) idx += 1;
+              else sink.markOpaque();
+            }
+            break;
+          }
+          if (CP_SHORT_VALUE_CHARS.has(ch)) {
+            if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
+            break;
+          }
+          if (!CP_BOOL_SHORT_CHARS.has(ch)) {
+            if (cIdx === w.value.length - 1) prevFlagCouldTakeValue = true;
+            continue;
+          }
+        }
+        continue;
+      }
+      positionals.push(w);
+    }
+    if (isRecursiveCp) sink.markOpaque();
+    if (prog === 'mv') {
+      const sources = targetDirWord ? positionals : positionals.slice(0, -1);
+      for (const src of sources) {
+        if (src.value.endsWith('/')) { sink.markOpaque(); break; }
+        const resolvedSrc = sink.resolveDirWord(src);
+        if (resolvedSrc !== undefined && sink.isExistingDir?.(resolvedSrc) === true) {
+          sink.markOpaque();
+          break;
+        }
+      }
+    }
+    if (targetDirWord) {
+      const resolvedDir = sink.resolveDirWord(targetDirWord);
+      if (!resolvedDir) { sink.markOpaque(); return; }
+      for (const src of positionals) {
+        if (src.built || src.hasUnquotedGlob || /[*?[{]/.test(src.value)) sink.markOpaque();
+        else sink.recordPath(join(resolvedDir, basename(src.value)), false);
+      }
+    } else if (prog === 'ln' && positionals.length === 1) {
+      const src = positionals[0]!;
+      const baseCwd = sink.resolveDirWord(undefined);
+      if (!baseCwd || src.built || src.hasUnquotedGlob || /[*?[{]/.test(src.value)) sink.markOpaque();
+      else sink.recordPath(join(baseCwd, basename(src.value)), false);
+    } else if (positionals.length >= 2) {
+      const dest = positionals[positionals.length - 1]!;
+      sink.recordWord(dest);
+      const resolvedDest = sink.resolveDirWord(dest);
+      if (resolvedDest) {
+        const destIsDir = dest.value.endsWith('/') || dest.value === '.' || dest.value === '..' || positionals.length > 2
+          || sink.isExistingDir?.(resolvedDest) === true;
+        if (destIsDir) {
+          for (const src of positionals.slice(0, -1)) {
+            if (src.built || src.hasUnquotedGlob || /[*?[{]/.test(src.value)) sink.markOpaque();
+            else sink.recordPath(join(resolvedDest, basename(src.value)), false);
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if (prog === 'find') {
+    for (let idx = 0; idx < rest.length; idx += 1) {
+      const w = rest[idx]!;
+      if (w.built) { sink.markOpaque(); continue; }
+      if (w.value === '-fprint' || w.value === '-fprint0' || w.value === '-fls' || w.value === '-fprintf') {
+        const target = rest[idx + 1];
+        if (target) {
+          sink.recordWord(target);
+          idx += w.value === '-fprintf' ? 2 : 1;
+        } else {
+          sink.markOpaque();
+        }
+        continue;
+      }
+      if (w.value === '-exec' || w.value === '-execdir' || w.value === '-ok' || w.value === '-okdir') {
+        let j = idx + 1;
+        let prevVal = '';
+        while (j < rest.length) {
+          const v = rest[j]!.value;
+          if (v === ';' || (v === '+' && prevVal === '{}')) break;
+          prevVal = v;
+          j += 1;
+        }
+        idx = j;
+        continue;
+      }
+      if (FIND_TWO_ARG_PREDICATES.has(w.value)) { idx += 2; continue; }
+      if (isFindOneArgPredicate(w.value)) { idx += 1; continue; }
+    }
+    return;
+  }
+
+  if (collectFetchSameCommandWrites(prog, rest, sink)) {
+    return;
+  }
+
+  if (prog === 'rsync') {
+    const RSYNC_SHORT_VALUE_CHARS = new Set(['B', 'e', 'f', 'M', 'T', '@']);
+    const RSYNC_BOOL_SHORT_CHARS = new Set(['a', 'v', 'q', 'c', 'r', 'R', 'b', 'u', 'd', 'l', 'L', 'k', 'K', 'H', 'p', 'E', 'A', 'X', 'o', 'g', 't', 'O', 'J', 'D', 'S', 'n', 'W', 'x', 'z', 'C', 'F', 'i', 's', '0', '4', '6', '8', 'h', 'P', 'I', 'm', 'U', 'y', 'V']);
+    const RSYNC_LONG_VALUE_FLAGS = new Set([
+      '--rsh', '--rsync-path', '--exclude', '--exclude-from', '--include', '--include-from', '--files-from',
+      '--filter', '--compare-dest', '--copy-dest', '--link-dest', '--backup-dir', '--suffix', '--bwlimit',
+      '--max-size', '--min-size', '--temp-dir', '--log-file', '--log-file-format', '--out-format',
+      '--chmod', '--chown', '--usermap', '--groupmap', '--iconv', '--address', '--port', '--sockopts',
+      '--password-file', '--timeout', '--contimeout', '--block-size', '--compress-level', '--skip-compress',
+      '--modify-window', '--max-delete', '--partial-dir', '--info', '--debug', '--outbuf', '--remote-option',
+      '--stop-after', '--stop-at', '--write-batch', '--only-write-batch', '--read-batch',
+    ]);
+    const RSYNC_BOOL_LONG_FLAGS = new Set([
+      '--archive', '--verbose', '--quiet', '--checksum', '--recursive', '--relative', '--dry-run',
+      '--delete', '--force', '--partial', '--compress', '--progress', '--stats', '--help', '--version',
+    ]);
+    let afterDash = false;
+    let prevFlagCouldTakeValue = false;
+    let isDryRun = false;
+    let isRecursive = false;
+    const positionals: TWord[] = [];
+    for (let idx = 0; idx < rest.length; idx += 1) {
+      const w = rest[idx]!;
+      if (!afterDash && w.value === '--') {
+        if (prevFlagCouldTakeValue) { prevFlagCouldTakeValue = false; continue; }
+        afterDash = true;
+        continue;
+      }
+      prevFlagCouldTakeValue = false;
+      if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
+        if (w.built) { sink.markOpaque(); continue; }
+        if (w.value.startsWith('--')) {
+          const eq = w.value.indexOf('=');
+          const flagName = eq > 0 ? w.value.slice(0, eq) : w.value;
+          if (flagName === '--dry-run') isDryRun = true;
+          else if (flagName === '--recursive' || flagName === '--archive' || flagName === '--relative') isRecursive = true;
+          else if (flagName === '--write-batch' || flagName === '--only-write-batch' || flagName === '--log-file') {
+            const valWord: TWord | undefined = eq > 0
+              ? makeSubWord(w, w.value.slice(eq + 1), w.raw.indexOf('=') >= 0 ? w.raw.slice(w.raw.indexOf('=') + 1) : w.value.slice(eq + 1))
+              : rest[idx + 1];
+            if (eq < 0 && valWord) idx += 1;
+            sink.recordWord(valWord);
+          } else if (eq < 0) {
+            if (RSYNC_LONG_VALUE_FLAGS.has(flagName) && idx + 1 < rest.length) idx += 1;
+            else if (!RSYNC_BOOL_LONG_FLAGS.has(flagName)) prevFlagCouldTakeValue = true;
+          }
+          continue;
+        }
+        for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
+          const ch = w.value[cIdx]!;
+          if (ch === 'n') isDryRun = true;
+          else if (ch === 'r' || ch === 'a' || ch === 'R') isRecursive = true;
+          else if (RSYNC_SHORT_VALUE_CHARS.has(ch)) {
+            if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
+            break;
+          } else if (!RSYNC_BOOL_SHORT_CHARS.has(ch)) {
+            if (cIdx === w.value.length - 1) prevFlagCouldTakeValue = true;
+            continue;
+          }
+        }
+        continue;
+      }
+      positionals.push(w);
+    }
+    if (!isDryRun && positionals.length >= 2) {
+      const dest = positionals[positionals.length - 1]!;
+      const isRemoteDest = !dest.built && /^(?:rsync:\/\/|[^/\s]+:)/.test(dest.value);
+      if (!isRemoteDest) {
+        sink.recordWord(dest);
+        if (isRecursive) {
+          sink.markOpaque();
+        } else {
+          const resolvedDest = sink.resolveDirWord(dest);
+          if (resolvedDest) {
+            const destIsDir = dest.value.endsWith('/') || dest.value === '.' || dest.value === '..' || positionals.length > 2
+              || sink.isExistingDir?.(resolvedDest) === true;
+            if (destIsDir) {
+              for (const src of positionals.slice(0, -1)) {
+                if (src.built || src.hasUnquotedGlob || /[*?[{]/.test(src.value)) {
+                  sink.markOpaque();
+                } else {
+                  const cleanSrc = src.value.replace(/\/+$/, '');
+                  const colonAt = cleanSrc.lastIndexOf(':');
+                  const srcPath = colonAt >= 0 && !cleanSrc.slice(0, colonAt).includes('/') ? cleanSrc.slice(colonAt + 1) : cleanSrc;
+                  const base = basename(srcPath);
+                  if (base && base !== '.' && base !== '..') sink.recordPath(join(resolvedDest, base), false);
+                  else sink.markOpaque();
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if (prog === 'sed' || prog === 'gsed') {
+    const SED_BOOL_LONG_FLAGS = new Set([
+      '--quiet', '--silent', '--regexp-extended', '--posix', '--separate', '--unbuffered',
+      '--null-data', '--zero-terminated', '--sandbox', '--follow-symlinks', '--debug',
+      '--binary', '--help', '--version',
+    ]);
+    const SED_BOOL_SHORT_CHARS = new Set(['n', 'E', 'r', 's', 'u', 'z', 'b', 'c', 'h', 'V']);
+    let isInPlace = false;
+    let sawBareShortInPlace = false;
+    let sawScriptOpt = false;
+    let afterDash = false;
+    let prevFlagCouldTakeValue = false;
+    const scriptBodies: string[] = [];
+    const positionals: TWord[] = [];
+    for (let idx = 0; idx < rest.length; idx += 1) {
+      const w = rest[idx]!;
+      if (!afterDash && w.value === '--') {
+        if (prevFlagCouldTakeValue) { prevFlagCouldTakeValue = false; continue; }
+        afterDash = true;
+        continue;
+      }
+      prevFlagCouldTakeValue = false;
+      if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
+        if (w.built) { sink.markOpaque(); continue; }
+        if (w.value.startsWith('--')) {
+          const eq = w.value.indexOf('=');
+          const flag = eq > 0 ? w.value.slice(0, eq) : w.value;
+          if (matchesLongOpt(w.value, '--in-place', 3)) {
+            isInPlace = true;
+            continue;
+          }
+          const expOpt = matchLongOpt(w.value, '--expression', 3);
+          const fileOpt = matchLongOpt(w.value, '--file', 4);
+          if (expOpt || fileOpt) {
+            sawScriptOpt = true;
+            if (fileOpt) {
+              sink.markOpaque();
+              if (!fileOpt.hasEq && idx + 1 < rest.length) idx += 1;
+            } else if (expOpt!.hasEq) {
+              scriptBodies.push(expOpt!.eqValue ?? '');
+            } else {
+              const nextWord = rest[idx + 1];
+              if (nextWord) {
+                if (nextWord.built) sink.markOpaque();
+                else scriptBodies.push(nextWord.value);
+              }
+              if (idx + 1 < rest.length) idx += 1;
+            }
+            continue;
+          }
+          const lineLenOpt = matchLongOpt(w.value, '--line-length', 4);
+          if (lineLenOpt) {
+            if (!lineLenOpt.hasEq && idx + 1 < rest.length) idx += 1;
+            continue;
+          }
+          if (eq < 0 && !SED_BOOL_LONG_FLAGS.has(flag)) {
+            prevFlagCouldTakeValue = true;
+          }
+          continue;
+        }
+        for (let j = 1; j < w.value.length; j += 1) {
+          const ch = w.value[j]!;
+          if (ch === 'i') {
+            isInPlace = true;
+            if (j === w.value.length - 1) sawBareShortInPlace = true;
+            break;
+          }
+          if (ch === 'e' || ch === 'f') {
+            sawScriptOpt = true;
+            const attached = w.value.slice(j + 1);
+            if (ch === 'f') {
+              sink.markOpaque();
+            } else if (attached.length > 0) {
+              scriptBodies.push(attached);
+            } else if (idx + 1 < rest.length) {
+              const nextWord = rest[idx + 1]!;
+              if (nextWord.built) sink.markOpaque();
+              else scriptBodies.push(nextWord.value);
+            }
+            if (j === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
+            break;
+          }
+          if (ch === 'l') {
+            if (j === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
+            break;
+          }
+          if (!SED_BOOL_SHORT_CHARS.has(ch)) {
+            if (j === w.value.length - 1) prevFlagCouldTakeValue = true;
+            continue;
+          }
+        }
+        continue;
+      }
+      positionals.push(w);
+    }
+    if (!sawScriptOpt && positionals.length > 0) {
+      if (positionals[0]!.built) sink.markOpaque();
+      else scriptBodies.push(positionals[0]!.value);
+      if (sawBareShortInPlace && positionals.length >= 2) {
+        if (positionals[1]!.built) sink.markOpaque();
+        else scriptBodies.push(positionals[1]!.value);
+      }
+    }
+    if (scriptBodies.length > 0 && hasSedExecOrWriteCommand(scriptBodies.join('\n'))) {
+      sink.markOpaque();
+    }
+    if (isInPlace) {
+      const fileOperands = sawScriptOpt ? positionals : positionals.slice(1);
+      for (const f of fileOperands) sink.recordWord(f);
+    }
+    return;
+  }
+
+  if (prog === 'sort') {
+    let afterDash = false;
+    let prevFlagCouldTakeValue = false;
+    for (let idx = 0; idx < rest.length; idx += 1) {
+      const w = rest[idx]!;
+      if (!afterDash && w.value === '--') {
+        if (prevFlagCouldTakeValue) { prevFlagCouldTakeValue = false; continue; }
+        afterDash = true;
+        continue;
+      }
+      prevFlagCouldTakeValue = false;
+      if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
+        if (w.built) { sink.markOpaque(); continue; }
+        const sortOutOpt = matchLongOpt(w.value, '--output', 3);
+        if (w.value === '-o' || (sortOutOpt !== null && !sortOutOpt.hasEq)) {
+          sink.recordWord(rest[idx + 1]);
+          if (idx + 1 < rest.length) idx += 1;
+          continue;
+        }
+        if (sortOutOpt !== null && sortOutOpt.hasEq) {
+          const rawEq = w.raw.indexOf('=');
+          const eqVal = sortOutOpt.eqValue ?? '';
+          sink.recordWord(makeSubWord(w, eqVal, rawEq >= 0 ? w.raw.slice(rawEq + 1) : eqVal));
+          continue;
+        }
+        if (w.value.startsWith('--')) {
+          if (!w.value.includes('=')) {
+            if (SORT_LONG_VALUE_FLAGS.has(w.value) && idx + 1 < rest.length) idx += 1;
+            else if (!SORT_SAFE_BOOL_LONG_FLAGS.has(w.value)) prevFlagCouldTakeValue = true;
+          }
+          continue;
+        }
+        for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
+          const ch = w.value[cIdx]!;
+          if (ch === 'o') {
+            const attached = w.value.slice(cIdx + 1);
+            if (attached.length > 0) {
+              sink.recordWord(makeSubWord(w, attached, w.raw.slice(cIdx + 1)));
+            } else {
+              sink.recordWord(rest[idx + 1]);
+              if (idx + 1 < rest.length) idx += 1;
+            }
+            break;
+          }
+          if (SORT_SHORT_VALUE_CHARS.has(ch)) {
+            if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
+            break;
+          }
+          if (!SORT_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+            if (cIdx === w.value.length - 1) prevFlagCouldTakeValue = true;
+            continue;
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if (prog === 'tar' || prog === 'gtar' || prog === 'bsdtar') {
+    const first = rest[0];
+    if (
+      rest.some((w) => w.built)
+      || (first && !first.value.startsWith('-') && first.value.includes('x'))
+      || rest.some((w) => matchesBoolLongOpt(w.value, '--extract', 4) || matchesBoolLongOpt(w.value, '--get', 4) || (w.value.startsWith('-') && !w.value.startsWith('--') && w.value.includes('x')))
+    ) {
+      sink.markOpaque();
+    }
+    return;
+  }
+
+  if (prog === 'unzip') {
+    const UNZIP_VALUE_FLAGS = new Set(['-d', '-P', '-O', '-I']);
+    let isReadOnlyUnzip = false;
+    for (let idx = 0; idx < rest.length; idx += 1) {
+      const w = rest[idx]!;
+      if (w.built) {
+        isReadOnlyUnzip = false;
+        break;
+      }
+      if (w.value === '--' || w.value === '-x' || !w.value.startsWith('-') || w.value === '-') {
+        break;
+      }
+      if (UNZIP_VALUE_FLAGS.has(w.value)) {
+        idx += 1;
+        continue;
+      }
+      if (w.value === '-l' || w.value === '-t' || w.value === '-v' || w.value === '-p' || w.value === '-Z') {
+        isReadOnlyUnzip = true;
+      } else if (!w.value.startsWith('--') && w.value.length > 2) {
+        for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
+          const ch = w.value[cIdx]!;
+          if (ch === 'd' || ch === 'P' || ch === 'O' || ch === 'I') {
+            if (cIdx === w.value.length - 1) idx += 1;
+            break;
+          }
+          if (ch === 'l' || ch === 't' || ch === 'v' || ch === 'p' || ch === 'Z') {
+            isReadOnlyUnzip = true;
+          }
+        }
+      }
+    }
+    if (!isReadOnlyUnzip) {
+      sink.markOpaque();
+    }
+    return;
+  }
+
+  if (prog === 'patch') {
+    const PATCH_ALL_LONG_VALUE_SPECS: ReadonlyArray<readonly [string, number]> = [
+      ...PATCH_LONG_VALUE_SPECS,
+      ['--output', 3],
+      ['--reject-file', 11],
+      ['--directory', 4],
+    ];
+    let isDryRun = false;
+    let prevFlagCouldTakeValue = false;
+    for (let idx = 0; idx < rest.length; idx += 1) {
+      const w = rest[idx]!;
+      if (w.value === '--') {
+        if (prevFlagCouldTakeValue) { prevFlagCouldTakeValue = false; continue; }
+        break;
+      }
+      prevFlagCouldTakeValue = false;
+      if (w.built) {
+        isDryRun = false;
+        break;
+      }
+      if (!w.value.startsWith('-') || w.value === '-') continue;
+      if (matchesBoolLongOpt(w.value, '--dry-run', 4) || w.value === '-C') {
+        isDryRun = true;
+        continue;
+      }
+      if (w.value.startsWith('--')) {
+        if (!w.value.includes('=')) {
+          if (PATCH_ALL_LONG_VALUE_SPECS.some(([full, min]) => matchesBoolLongOpt(w.value, full, min))) {
+            idx += 1;
+          } else if (!PATCH_SAFE_BOOL_LONG_FLAGS.has(w.value)) {
+            prevFlagCouldTakeValue = true;
+          }
+        }
+        continue;
+      }
+      for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
+        const ch = w.value[cIdx]!;
+        if (ch === 'C') {
+          isDryRun = true;
+          continue;
+        }
+        if (PATCH_ALL_SHORT_VALUE_CHARS.has(ch)) {
+          if (cIdx === w.value.length - 1) idx += 1;
+          break;
+        }
+        if (!PATCH_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+          if (cIdx === w.value.length - 1) prevFlagCouldTakeValue = true;
+          continue;
+        }
+      }
+    }
+    if (!isDryRun) {
+      sink.markOpaque();
+    }
+    return;
+  }
+
+  if (prog === 'socat') {
+    const socatWords: ShellWord[] = rest.map((w) => ({
+      raw: w.raw,
+      value: w.value,
+      built: Boolean(w.built),
+      substitutions: [],
+    }));
+    const { addresses, writeFiles } = parseSocatCliArgs(socatWords);
+    for (const wf of writeFiles) {
+      sink.recordPath(wf.path, Boolean(wf.source.built));
+    }
+    for (const w of addresses) {
+      if (w.built) { sink.markOpaque(); continue; }
+      for (const segment of splitSocatDualAddresses(w.value)) {
+        const parsed = splitSocatAddressKeywordAndRest(segment);
+        if (
+          parsed
+          && (parsed.keyword === 'OPEN' || parsed.keyword === 'CREATE' || parsed.keyword === 'GOPEN' || parsed.keyword === 'FILE')
+        ) {
+          const { param } = splitSocatAddressParamAndOptions(parsed.rest);
+          const unquotedPath = unquoteSocatArg(param);
+          if (unquotedPath.length > 0) {
+            sink.recordPath(unquotedPath, Boolean(w.built));
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if (prog === 'git') {
+    const GIT_GLOBAL_VALS = new Set([
+      '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--attr-source', '--super-prefix',
+    ]);
+    const GIT_WRITE_SUBCMDS = new Set([
+      'apply', 'checkout', 'restore', 'reset', 'switch', 'merge', 'rebase', 'cherry-pick',
+      'stash', 'pull', 'am', 'revert', 'clean', 'rm', 'mv', 'submodule', 'archive',
+    ]);
+    let gi = 0;
+    while (gi < rest.length) {
+      const w = rest[gi]!;
+      if (w.built) { sink.markOpaque(); return; }
+      if (w.value === '--') { gi += 1; break; }
+      if (!w.value.startsWith('-') || w.value === '-') break;
+      if (!w.value.includes('=') && GIT_GLOBAL_VALS.has(w.value)) {
+        gi += 2;
+        continue;
+      }
+      gi += 1;
+    }
+    const sub = rest[gi];
+    if (sub && (sub.built || GIT_WRITE_SUBCMDS.has(sub.value))) {
+      sink.markOpaque();
+    }
+    return;
+  }
+
+  if (prog === 'link') {
+    const positionals = rest.filter((w) => !w.value.startsWith('-'));
+    if (positionals.length >= 2) sink.recordWord(positionals[1]);
+    else sink.markOpaque();
+    return;
+  }
+
+  if (prog === 'gawk' || prog === 'awk' || prog === 'mawk' || prog === 'nawk') {
+    const AWK_OTHER_VAL_SHORTS = new Set(['F', 'v', 'W']);
+    const AWK_OTHER_VAL_LONGS = new Set(['--field-separator', '--assign', '--debug', '--dump-variables', '--pretty-print', '--profile']);
+    let sawMainSourceFlag = false;
+    const inlinePrograms: string[] = [];
+    let afterDash = false;
+    for (let idx = 0; idx < rest.length; idx += 1) {
+      const w = rest[idx]!;
+      if (!afterDash && w.value === '--') { afterDash = true; continue; }
+      if (w.built) { sink.markOpaque(); return; }
+      if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
+        if (w.value.startsWith('--')) {
+          const eq = w.value.indexOf('=');
+          const flag = eq > 0 ? w.value.slice(0, eq) : w.value;
+          if (
+            (flag.length >= 3 && '--include'.startsWith(flag))
+            || (flag.length >= 3 && '--file'.startsWith(flag))
+            || (flag.length >= 3 && '--exec'.startsWith(flag))
+            || (flag.length >= 3 && '--load'.startsWith(flag))
+          ) {
+            sink.markOpaque();
+            return;
+          }
+          if (flag.length >= 3 && '--source'.startsWith(flag)) {
+            sawMainSourceFlag = true;
+            if (eq > 0) inlinePrograms.push(w.value.slice(eq + 1));
+            else if (idx + 1 < rest.length) {
+              inlinePrograms.push(rest[idx + 1]!.value);
+              idx += 1;
+            }
+            continue;
+          }
+          if (eq < 0 && AWK_OTHER_VAL_LONGS.has(flag) && idx + 1 < rest.length) idx += 1;
+          continue;
+        }
+        for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
+          const ch = w.value[cIdx]!;
+          if (ch === 'i' || ch === 'f' || ch === 'E' || ch === 'l') { sink.markOpaque(); return; }
+          if (ch === 'e') {
+            sawMainSourceFlag = true;
+            const rem = w.value.slice(cIdx + 1);
+            if (rem.length > 0) inlinePrograms.push(rem);
+            else if (idx + 1 < rest.length) {
+              inlinePrograms.push(rest[idx + 1]!.value);
+              idx += 1;
+            }
+            break;
+          }
+          if (AWK_OTHER_VAL_SHORTS.has(ch)) {
+            if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
+            break;
+          }
+        }
+        continue;
+      }
+      if (!sawMainSourceFlag) {
+        sawMainSourceFlag = true;
+        inlinePrograms.push(w.value);
+      }
+    }
+    for (const snippet of inlinePrograms) {
+      if (snippet.includes('>') || snippet.includes('|') || /\bsystem\s*\(/.test(snippet)) {
+        sink.markOpaque();
+        return;
+      }
+    }
+    return;
+  }
+
+  if (prog === '7z' || prog === '7za' || prog === '7zz' || prog === '7zr' || prog === 'unrar' || prog === 'rar') {
+    const first = rest[0];
+    if (!first || first.built || (first.value !== 'l' && first.value !== 't')) {
+      sink.markOpaque();
+    }
+    return;
+  }
+
+  if (
+    prog === 'gunzip'
+    || prog === 'bunzip2'
+    || prog === 'unxz'
+    || prog === 'unzstd'
+    || prog === 'unlz4'
+    || prog === 'cpio'
+    || prog === 'ar'
+    || prog === 'pax'
+    || prog === 'shar'
+    || prog === 'split'
+    || prog === 'csplit'
+    || prog === 'ed'
+    || prog === 'ex'
+    || prog === 'red'
+  ) {
+    sink.markOpaque();
+    return;
+  }
+
+  if (prog === 'gzip' || prog === 'bzip2' || prog === 'xz' || prog === 'zstd' || prog === 'lz4') {
+    let isReadOnly = false;
+    for (let idx = 0; idx < rest.length; idx += 1) {
+      const w = rest[idx]!;
+      if (w.value === '--') break;
+      if (w.built) { isReadOnly = false; break; }
+      if (!w.value.startsWith('-') || w.value === '-') continue;
+      if (w.value === '-S' || w.value === '--suffix' || w.value === '-o') {
+        idx += 1;
+        continue;
+      }
+      if (w.value === '-c' || w.value === '--stdout' || w.value === '--to-stdout' || w.value === '-t' || w.value === '--test' || w.value === '-l' || w.value === '--list') {
+        isReadOnly = true;
+      }
+    }
+    if (!isReadOnly) {
+      sink.markOpaque();
+    }
+  }
 }
 
 export function createPathWalkHelpers(ctx: WalkContext) {
@@ -526,998 +1508,29 @@ export function createPathWalkHelpers(ctx: WalkContext) {
     }
   };
 
-  /** Linear-time scanner for GNU/POSIX sed `e` / `w` / `W` and `s<d>...<d>...<d><flags>[ewW]` (no regex backtracking). */
-  const hasSedExecOrWriteCommand = (script: string): boolean => {
-    // Trailing unescaped backslash can join a subsequent `-e` script into `e`/`w`.
-    if (/(?:^|[^\\])(?:\\\\)*\\$/.test(script)) {
-      return true;
-    }
-    const n = script.length;
-    let i = 0;
-    let atCmdStart = true;
-    const skipDelimited = (start: number, delim: string): number => {
-      let p = start;
-      while (p < n) {
-        const ch = script[p]!;
-        if (ch === '\\') {
-          p += 2;
-          continue;
-        }
-        if (ch === '[') {
-          p += 1;
-          if (p < n && script[p] === '^') p += 1;
-          if (p < n && script[p] === ']') p += 1;
-          while (p < n && script[p] !== ']') {
-            if (script[p] === '[' && p + 1 < n && (script[p + 1] === ':' || script[p + 1] === '.' || script[p + 1] === '=')) {
-              const closeIdx = script.indexOf(`${script[p + 1]!}]`, p + 2);
-              if (closeIdx >= 0) {
-                p = closeIdx + 2;
-                continue;
-              }
-              return n;
-            }
-            p += 1;
-          }
-          if (p < n) p += 1;
-          continue;
-        }
-        if (ch === delim) return p;
-        p += 1;
-      }
-      return -1;
-    };
-    while (i < n) {
-      const ch = script[i]!;
-      if (ch === ' ' || ch === '\t' || ch === '\r') {
-        i += 1;
-        continue;
-      }
-      if (ch === ';' || ch === '\n' || ch === '{' || ch === '}') {
-        atCmdStart = true;
-        i += 1;
-        continue;
-      }
-      if (ch === '#') {
-        const nl = script.indexOf('\n', i);
-        if (nl < 0) break;
-        i = nl + 1;
-        atCmdStart = true;
-        continue;
-      }
-      if (!atCmdStart) {
-        i += 1;
-        continue;
-      }
-      // Consume optional sed addresses: numbers, `$`, `,`, `~`, `+`, `!`, `/regex/`, `\<d>regex<d>`
-      if (/[0-9$,~+!]/.test(ch)) {
-        i += 1;
-        continue;
-      }
-      if (ch === '/') {
-        const end = skipDelimited(i + 1, '/');
-        if (end < 0) return true;
-        i = end + 1;
-        while (i < n && /[IM]/.test(script[i]!)) i += 1;
-        continue;
-      }
-      if (ch === '\\' && i + 1 < n) {
-        const delim = script[i + 1]!;
-        const end = skipDelimited(i + 2, delim);
-        if (end < 0) return true;
-        i = end + 1;
-        while (i < n && /[IM]/.test(script[i]!)) i += 1;
-        continue;
-      }
-      if (ch === 'e') {
-        return true;
-      }
-      if (ch === 'w' || ch === 'W') {
-        // GNU/POSIX sed allows `w/path` (no space) AND `w /path`.
-        const restAfterW = script.slice(i + 1).replace(/^[ \t]+/, '');
-        if (restAfterW.length > 0 && restAfterW[0] !== '\n') {
-          return true;
-        }
-        atCmdStart = false;
-        i += 1;
-        continue;
-      }
-      if (ch === 's' && i + 1 < n) {
-        const delim = script[i + 1]!;
-        if (delim === '\\' || /\s/.test(delim)) return true;
-        const patEnd = skipDelimited(i + 2, delim);
-        if (patEnd < 0) return true;
-        let repEnd = patEnd + 1;
-        while (repEnd < n) {
-          const rch = script[repEnd]!;
-          if (rch === '\\') {
-            repEnd += 2;
-            continue;
-          }
-          if (rch === delim) break;
-          repEnd += 1;
-        }
-        if (repEnd >= n) return true;
-        let f = repEnd + 1;
-        while (f < n && /[0-9gipImM \t]/.test(script[f]!)) f += 1;
-        if (f < n && (script[f] === 'e' || script[f] === 'w' || script[f] === 'W')) {
-          return true;
-        }
-        i = f;
-        atCmdStart = false;
-        continue;
-      }
-      if (ch === 'y' && i + 1 < n) {
-        const delim = script[i + 1]!;
-        if (delim === '\\' || /\s/.test(delim)) return true;
-        let p1 = i + 2;
-        while (p1 < n) {
-          if (script[p1] === '\\') { p1 += 2; continue; }
-          if (script[p1] === delim) break;
-          p1 += 1;
-        }
-        if (p1 >= n) return true;
-        let p2 = p1 + 1;
-        while (p2 < n) {
-          if (script[p2] === '\\') { p2 += 2; continue; }
-          if (script[p2] === delim) break;
-          p2 += 1;
-        }
-        if (p2 >= n) return true;
-        i = p2 + 1;
-        atCmdStart = false;
-        continue;
-      }
-      if ((ch === 'a' || ch === 'i' || ch === 'c') && i + 1 < n) {
-        // Text commands consume through end of line (and continued lines ending with `\`).
-        let p = i + 1;
-        while (p < n) {
-          const nl = script.indexOf('\n', p);
-          if (nl < 0) { p = n; break; }
-          const prevNonCr = nl > 0 && script[nl - 1] === '\r' ? nl - 2 : nl - 1;
-          let bsCount = 0;
-          let k = prevNonCr;
-          while (k >= 0 && script[k] === '\\') {
-            bsCount += 1;
-            k -= 1;
-          }
-          p = nl + 1;
-          if (bsCount % 2 === 0) break;
-        }
-        i = p;
-        atCmdStart = true;
-        continue;
-      }
-      atCmdStart = false;
-      i += 1;
-    }
-    return false;
-  };
-
   const recordFileWritingProgram = (prog: string, rest: readonly ShellWord[], targetState: WalkState): void => {
-    if (prog === 'tee') {
-      let afterDash = false;
-      for (const w of rest) {
-        if (!afterDash && w.value === '--') { afterDash = true; continue; }
-        if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-          if (w.built) targetState.opaqueWrite = true;
-          continue;
-        }
-        if (w.value === '-') continue;
-        recordWriteWord(w, targetState);
-      }
-      return;
-    }
-    if (prog === 'dd') {
-      for (const w of rest) {
-        if (w.built) {
-          targetState.opaqueWrite = true;
-          continue;
-        }
-        if (w.value.startsWith('of=')) {
-          const rawEq = w.raw.indexOf('=');
-          recordWriteWord(
-            {
-              raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice(3),
-              value: w.value.slice(3),
-              built: w.built,
-              substitutions: w.substitutions,
-            },
-            targetState,
-          );
-        }
-      }
-      return;
-    }
-    if (prog === 'cp' || prog === 'mv' || prog === 'install' || prog === 'ln') {
-      const CP_VALUE_FLAGS = new Set(['-t', '--target-directory', '-S', '--suffix', '-m', '--mode', '-o', '--owner', '-g', '--group']);
-      const CP_SHORT_VALUE_CHARS = new Set(['t', 'S', 'm', 'o', 'g']);
-      let afterDash = false;
-      let isRecursiveCp = false;
-      let targetDirWord: ShellWord | undefined;
-      const positionals: ShellWord[] = [];
-      for (let idx = 0; idx < rest.length; idx += 1) {
-        const w = rest[idx]!;
-        if (!afterDash && w.value === '--') { afterDash = true; continue; }
-        if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-          if (w.built) {
-            targetState.opaqueWrite = true;
-            continue;
-          }
-          if (prog === 'cp' && (w.value === '-r' || w.value === '-R' || w.value === '-a' || w.value === '--recursive' || w.value === '--archive')) {
-            isRecursiveCp = true;
-            continue;
-          }
-          if (prog === 'cp' && w.value.startsWith('--') && !w.value.includes('=')) {
-            if (w.value.length >= 4 && ('--parents'.startsWith(w.value) || '--recursive'.startsWith(w.value) || '--archive'.startsWith(w.value))) {
-              isRecursiveCp = true;
-              continue;
-            }
-          }
-          if (w.value === '-t' || (w.value.startsWith('--') && !w.value.includes('=') && w.value.length >= 4 && '--target-directory'.startsWith(w.value))) {
-            targetDirWord = rest[idx + 1];
-            if (targetDirWord) idx += 1;
-            else targetState.opaqueWrite = true;
-            continue;
-          }
-          if (w.value.startsWith('--') && w.value.includes('=')) {
-            const eq = w.value.indexOf('=');
-            const flagName = w.value.slice(0, eq);
-            if (flagName.length >= 4 && '--target-directory'.startsWith(flagName)) {
-              const rawEq = w.raw.indexOf('=');
-              targetDirWord = {
-                raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice(eq + 1),
-                value: w.value.slice(eq + 1),
-                built: w.built,
-                substitutions: w.substitutions,
-              };
-              continue;
-            }
-          }
-          if (!w.value.startsWith('--') && w.value.length > 2) {
-            for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
-              const ch = w.value[cIdx]!;
-              if (prog === 'cp' && (ch === 'r' || ch === 'R' || ch === 'a')) {
-                isRecursiveCp = true;
-                continue;
-              }
-              if (ch === 't') {
-                const rem = w.value.slice(cIdx + 1);
-                if (rem.length > 0) {
-                  targetDirWord = {
-                    raw: w.raw.slice(cIdx + 1),
-                    value: rem,
-                    built: w.built,
-                    substitutions: w.substitutions,
-                  };
-                } else {
-                  targetDirWord = rest[idx + 1];
-                  if (targetDirWord) idx += 1;
-                  else targetState.opaqueWrite = true;
-                }
-                break;
-              }
-              if (CP_SHORT_VALUE_CHARS.has(ch)) {
-                if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
-                break;
-              }
-            }
-            continue;
-          }
-          if (CP_VALUE_FLAGS.has(w.value)) {
-            if (idx + 1 < rest.length) idx += 1;
-          }
-          continue;
-        }
-        positionals.push(w);
-      }
-      if (isRecursiveCp) {
-        targetState.opaqueWrite = true;
-      }
-      if (prog === 'mv') {
-        const sources = targetDirWord ? positionals : positionals.slice(0, -1);
-        for (const src of sources) {
-          if (src.value.endsWith('/')) {
-            targetState.opaqueWrite = true;
-            break;
-          }
-          if (!src.built && !src.hasUnquotedGlob && !targetState.cwdOpaque) {
-            const cSrc = classifyShellPath(src, homeDir);
-            if (cSrc.kind !== 'opaque-tilde' && !(cSrc.kind === 'home' && targetState.homeMutated)) {
-              const resolvedSrc =
-                cSrc.kind === 'home' || cSrc.kind === 'absolute'
-                  ? cSrc.resolved
-                  : resolve(targetState.cwd, cSrc.value);
-              try {
-                if (statSync(resolvedSrc).isDirectory()) {
-                  targetState.opaqueWrite = true;
-                  break;
-                }
-              } catch {
-                // ignore nonexistent source
-              }
-            }
-          }
-        }
-      }
-      if (targetDirWord) {
-        if (targetDirWord.built || targetDirWord.hasUnquotedGlob || targetState.cwdOpaque) {
-          targetState.opaqueWrite = true;
-          return;
-        }
-        const classifiedDir = classifyShellPath(targetDirWord, homeDir);
-        if (classifiedDir.kind === 'opaque-tilde' || (classifiedDir.kind === 'home' && targetState.homeMutated)) {
-          targetState.opaqueWrite = true;
-          return;
-        }
-        const resolvedDir =
-          classifiedDir.kind === 'home' || classifiedDir.kind === 'absolute'
-            ? classifiedDir.resolved
-            : resolve(targetState.cwd, classifiedDir.value);
-        for (const src of positionals) {
-          if (src.built || src.hasUnquotedGlob || /[*?[{]/.test(src.value)) {
-            targetState.opaqueWrite = true;
-          } else {
-            recordWritePathString(join(resolvedDir, basename(src.value)), targetState);
-          }
-        }
-      } else if (prog === 'ln' && positionals.length === 1) {
-        // `ln [-sf] <target>` creates `./basename(target)` in the current working directory.
-        const src = positionals[0]!;
-        if (targetState.cwdOpaque || src.built || src.hasUnquotedGlob || /[*?[{]/.test(src.value)) {
-          targetState.opaqueWrite = true;
-        } else {
-          recordWritePathString(join(targetState.cwd, basename(src.value)), targetState);
-        }
-      } else if (positionals.length >= 2) {
-        const dest = positionals[positionals.length - 1]!;
-        recordWriteWord(dest, targetState);
-        if (!dest.built && !dest.hasUnquotedGlob && !targetState.cwdOpaque) {
-          const classifiedDest = classifyShellPath(dest, homeDir);
-          if (classifiedDest.kind !== 'opaque-tilde' && !(classifiedDest.kind === 'home' && targetState.homeMutated)) {
-            const resolvedDest =
-              classifiedDest.kind === 'home' || classifiedDest.kind === 'absolute'
-                ? classifiedDest.resolved
-                : resolve(targetState.cwd, classifiedDest.value);
-            let destIsDir = dest.value.endsWith('/') || dest.value === '.' || dest.value === '..' || positionals.length > 2;
-            if (!destIsDir) {
-              try {
-                destIsDir = statSync(resolvedDest).isDirectory();
-              } catch {
-                // ignore
-              }
-            }
-            if (destIsDir) {
-              for (const src of positionals.slice(0, -1)) {
-                if (src.built || src.hasUnquotedGlob || /[*?[{]/.test(src.value)) {
-                  targetState.opaqueWrite = true;
-                } else {
-                  recordWritePathString(join(resolvedDest, basename(src.value)), targetState);
-                }
-              }
-            }
-          }
-        }
-      }
-      return;
-    }
-    if (prog === 'find') {
-      for (let idx = 0; idx < rest.length; idx += 1) {
-        const w = rest[idx]!;
-        if (w.built) {
-          targetState.opaqueWrite = true;
-          continue;
-        }
-        if (w.value === '-fprint' || w.value === '-fprint0' || w.value === '-fls' || w.value === '-fprintf') {
-          const target = rest[idx + 1];
-          if (target) {
-            recordWriteWord(target, targetState);
-            idx += w.value === '-fprintf' ? 2 : 1;
-          } else {
-            targetState.opaqueWrite = true;
-          }
-          continue;
-        }
-        if (w.value === '-exec' || w.value === '-execdir' || w.value === '-ok' || w.value === '-okdir') {
-          let j = idx + 1;
-          let prevVal = '';
-          while (j < rest.length) {
-            const v = rest[j]!.value;
-            if (v === ';' || (v === '+' && prevVal === '{}')) break;
-            prevVal = v;
-            j += 1;
-          }
-          idx = j;
-          continue;
-        }
-        if (FIND_TWO_ARG_PREDICATES.has(w.value)) {
-          idx += 2;
-          continue;
-        }
-        if (isFindOneArgPredicate(w.value)) {
-          idx += 1;
-          continue;
-        }
-      }
-      return;
-    }
-    if (prog === 'curl' || prog === 'wget' || prog === 'ssh' || prog === 'slogin' || prog === 'autossh' || prog === 'scp') {
-      const resolveDirWord = (dirWord: ShellWord | undefined): string | undefined => {
-        if (!dirWord) return targetState.cwdOpaque ? undefined : targetState.cwd;
-        if (dirWord.built || dirWord.hasUnquotedGlob || targetState.cwdOpaque) return undefined;
-        const c = classifyShellPath(dirWord, homeDir);
-        if (c.kind === 'opaque-tilde' || (c.kind === 'home' && targetState.homeMutated)) return undefined;
-        return c.kind === 'home' || c.kind === 'absolute' ? c.resolved : resolve(targetState.cwd, c.value);
-      };
-      const resolveDirPath = (rawDir: string): string | undefined =>
-        resolveDirWord({ raw: rawDir, value: rawDir, built: false, substitutions: [] });
-      collectFetchSameCommandWrites(prog, rest, {
-        recordWord: (w) => recordWriteWord(w, targetState),
-        recordPath: (rawPath, built) => {
-          if (built) targetState.opaqueWrite = true;
-          else recordWritePathString(rawPath, targetState);
-        },
-        markOpaque: () => { targetState.opaqueWrite = true; },
-        resolveDirWord,
-        resolveDirPath,
-        isExistingDir: (resolvedPath) => {
-          try { return statSync(resolvedPath).isDirectory(); } catch { return false; }
-        },
-      });
-      return;
-    }
-    if (prog === 'rsync') {
-      const RSYNC_SHORT_VALUE_CHARS = new Set(['B', 'e', 'f', 'M', 'T', '@']);
-      const RSYNC_LONG_VALUE_FLAGS = new Set([
-        '--rsh', '--rsync-path', '--exclude', '--exclude-from', '--include', '--include-from', '--files-from',
-        '--filter', '--compare-dest', '--copy-dest', '--link-dest', '--backup-dir', '--suffix', '--bwlimit',
-        '--max-size', '--min-size', '--temp-dir', '--log-file', '--log-file-format', '--out-format',
-        '--chmod', '--chown', '--usermap', '--groupmap', '--iconv', '--address', '--port', '--sockopts',
-        '--password-file', '--timeout', '--contimeout', '--block-size', '--compress-level', '--skip-compress',
-        '--modify-window', '--max-delete', '--partial-dir', '--info', '--debug', '--outbuf', '--remote-option',
-        '--stop-after', '--stop-at', '--write-batch', '--only-write-batch', '--read-batch',
-      ]);
-      let afterDash = false;
-      let isDryRun = false;
-      let isRecursive = false;
-      const positionals: ShellWord[] = [];
-      for (let idx = 0; idx < rest.length; idx += 1) {
-        const w = rest[idx]!;
-        if (!afterDash && w.value === '--') { afterDash = true; continue; }
-        if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-          if (w.built) {
-            targetState.opaqueWrite = true;
-            continue;
-          }
-          if (w.value.startsWith('--')) {
-            const eq = w.value.indexOf('=');
-            const flagName = eq > 0 ? w.value.slice(0, eq) : w.value;
-            if (flagName === '--dry-run') {
-              isDryRun = true;
-            } else if (flagName === '--recursive' || flagName === '--archive' || flagName === '--relative') {
-              isRecursive = true;
-            } else if (flagName === '--write-batch' || flagName === '--only-write-batch' || flagName === '--log-file') {
-              const valWord: ShellWord | undefined = eq > 0
-                ? { raw: w.raw.slice(w.raw.indexOf('=') + 1), value: w.value.slice(eq + 1), built: w.built, substitutions: w.substitutions }
-                : rest[idx + 1];
-              if (eq < 0 && valWord) idx += 1;
-              recordWriteWord(valWord, targetState);
-            } else if (eq < 0 && RSYNC_LONG_VALUE_FLAGS.has(flagName) && idx + 1 < rest.length) {
-              idx += 1;
-            }
-            continue;
-          }
-          for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
-            const ch = w.value[cIdx]!;
-            if (ch === 'n') isDryRun = true;
-            else if (ch === 'r' || ch === 'a' || ch === 'R') isRecursive = true;
-            else if (RSYNC_SHORT_VALUE_CHARS.has(ch)) {
-              if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
-              break;
-            }
-          }
-          continue;
-        }
-        positionals.push(w);
-      }
-      if (!isDryRun && positionals.length >= 2) {
-        const dest = positionals[positionals.length - 1]!;
-        const isRemoteDest = !dest.built && /^(?:rsync:\/\/|[^/\s]+:)/.test(dest.value);
-        if (!isRemoteDest) {
-          recordWriteWord(dest, targetState);
-          if (isRecursive) {
-            targetState.opaqueWrite = true;
-          } else if (!dest.built && !dest.hasUnquotedGlob && !targetState.cwdOpaque) {
-            const classifiedDest = classifyShellPath(dest, homeDir);
-            if (classifiedDest.kind !== 'opaque-tilde' && !(classifiedDest.kind === 'home' && targetState.homeMutated)) {
-              const resolvedDest =
-                classifiedDest.kind === 'home' || classifiedDest.kind === 'absolute'
-                  ? classifiedDest.resolved
-                  : resolve(targetState.cwd, classifiedDest.value);
-              let destIsDir = dest.value.endsWith('/') || dest.value === '.' || dest.value === '..' || positionals.length > 2;
-              if (!destIsDir) {
-                try {
-                  destIsDir = statSync(resolvedDest).isDirectory();
-                } catch {
-                  // ignore
-                }
-              }
-              if (destIsDir) {
-                for (const src of positionals.slice(0, -1)) {
-                  if (src.built || src.hasUnquotedGlob || /[*?[{]/.test(src.value)) {
-                    targetState.opaqueWrite = true;
-                  } else {
-                    const cleanSrc = src.value.replace(/\/+$/, '');
-                    const colonAt = cleanSrc.lastIndexOf(':');
-                    const srcPath = colonAt >= 0 && !cleanSrc.slice(0, colonAt).includes('/') ? cleanSrc.slice(colonAt + 1) : cleanSrc;
-                    const base = basename(srcPath);
-                    if (base && base !== '.' && base !== '..') {
-                      recordWritePathString(join(resolvedDest, base), targetState);
-                    } else {
-                      targetState.opaqueWrite = true;
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-      return;
-    }
-    if (prog === 'sed' || prog === 'gsed') {
-      let isInPlace = false;
-      let sawScriptOpt = false;
-      let afterDash = false;
-      const scriptBodies: string[] = [];
-      const positionals: ShellWord[] = [];
-      for (let idx = 0; idx < rest.length; idx += 1) {
-        const w = rest[idx]!;
-        if (!afterDash && w.value === '--') { afterDash = true; continue; }
-        if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-          if (w.built) {
-            targetState.opaqueWrite = true;
-            continue;
-          }
-          if (w.value === '--in-place' || w.value.startsWith('--in-place=')) {
-            isInPlace = true;
-            continue;
-          }
-          if (w.value.startsWith('--')) {
-            const eq = w.value.indexOf('=');
-            const flag = eq > 0 ? w.value.slice(0, eq) : w.value;
-            const isExpOpt = flag.length >= 3 && '--expression'.startsWith(flag);
-            const isFileOpt = flag.length >= 3 && '--file'.startsWith(flag);
-            const isInPlaceOpt = flag.length >= 4 && '--in-place'.startsWith(flag);
-            if (isInPlaceOpt) {
-              isInPlace = true;
-              continue;
-            }
-            if (isExpOpt || isFileOpt) {
-              sawScriptOpt = true;
-              if (isFileOpt) {
-                targetState.opaqueWrite = true;
-                if (eq < 0 && idx + 1 < rest.length) idx += 1;
-              } else if (eq > 0) {
-                scriptBodies.push(w.value.slice(eq + 1));
-              } else {
-                const nextWord = rest[idx + 1];
-                if (nextWord) scriptBodies.push(nextWord.value);
-                if (idx + 1 < rest.length) idx += 1;
-              }
-              continue;
-            }
-            continue;
-          }
-          if (!w.value.startsWith('--')) {
-            for (let j = 1; j < w.value.length; j += 1) {
-              const ch = w.value[j]!;
-              if (ch === 'i') {
-                isInPlace = true;
-                break;
-              }
-              if (ch === 'e' || ch === 'f') {
-                sawScriptOpt = true;
-                const attached = w.value.slice(j + 1);
-                if (ch === 'f') {
-                  targetState.opaqueWrite = true;
-                } else if (attached.length > 0) {
-                  scriptBodies.push(attached);
-                } else if (idx + 1 < rest.length) {
-                  scriptBodies.push(rest[idx + 1]!.value);
-                }
-                if (j === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
-                break;
-              }
-            }
-          }
-          continue;
-        }
-        positionals.push(w);
-      }
-      if (!sawScriptOpt && positionals.length > 0) {
-        scriptBodies.push(positionals[0]!.value);
-      }
-      // GNU sed `e` / `s///e` executes arbitrary shell commands and `w`/`W` writes arbitrary files.
-      // Join `-e` fragments with `\n` (matching GNU sed) so multi-`-e` backslash continuations are caught.
-      if (scriptBodies.length > 0 && hasSedExecOrWriteCommand(scriptBodies.join('\n'))) {
-        targetState.opaqueWrite = true;
-      }
-      if (isInPlace) {
-        const fileOperands = sawScriptOpt ? positionals : positionals.slice(1);
-        for (const f of fileOperands) {
-          recordWriteWord(f, targetState);
-        }
-      }
-      return;
-    }
-    if (prog === 'sort') {
-      const SORT_SHORT_VALUE_CHARS = new Set(['k', 't', 'T', 'S', 'o']);
-      const SORT_LONG_VALUE_FLAGS = new Set([
-        '--key', '--field-separator', '--temporary-directory', '--buffer-size', '--output',
-        '--batch-size', '--compress-program', '--files0-from', '--parallel', '--random-source', '--sort',
-      ]);
-      let afterDash = false;
-      for (let idx = 0; idx < rest.length; idx += 1) {
-        const w = rest[idx]!;
-        if (!afterDash && w.value === '--') { afterDash = true; continue; }
-        if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-          if (w.built) {
-            targetState.opaqueWrite = true;
-            continue;
-          }
-          if (w.value === '-o' || w.value === '--output') {
-            recordWriteWord(rest[idx + 1], targetState);
-            if (idx + 1 < rest.length) idx += 1;
-            continue;
-          }
-          if (w.value.startsWith('--output=')) {
-            const rawEq = w.raw.indexOf('=');
-            recordWriteWord(
-              {
-                raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice('--output='.length),
-                value: w.value.slice('--output='.length),
-                built: w.built,
-                substitutions: w.substitutions,
-              },
-              targetState,
-            );
-            continue;
-          }
-          if (w.value.startsWith('--')) {
-            if (!w.value.includes('=') && SORT_LONG_VALUE_FLAGS.has(w.value) && idx + 1 < rest.length) {
-              idx += 1;
-            }
-            continue;
-          }
-          for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
-            const ch = w.value[cIdx]!;
-            if (ch === 'o') {
-              const attached = w.value.slice(cIdx + 1);
-              if (attached.length > 0) {
-                recordWriteWord(
-                  { raw: w.raw.slice(cIdx + 1), value: attached, built: w.built, substitutions: w.substitutions },
-                  targetState,
-                );
-              } else {
-                recordWriteWord(rest[idx + 1], targetState);
-                if (idx + 1 < rest.length) idx += 1;
-              }
-              break;
-            }
-            if (SORT_SHORT_VALUE_CHARS.has(ch)) {
-              if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
-              break;
-            }
-          }
-        }
-      }
-      return;
-    }
-    if (prog === 'sponge') {
-      let afterDash = false;
-      for (const w of rest) {
-        if (!afterDash && w.value === '--') { afterDash = true; continue; }
-        if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-          if (w.built) targetState.opaqueWrite = true;
-          continue;
-        }
-        recordWriteWord(w, targetState);
-      }
-      return;
-    }
-    if (prog === 'tar' || prog === 'gtar' || prog === 'bsdtar') {
-      const first = rest[0];
-      if (
-        rest.some((w) => w.built)
-        || (first && !first.value.startsWith('-') && first.value.includes('x'))
-        || rest.some((w) => w.value === '--extract' || w.value === '--get' || (w.value.startsWith('-') && !w.value.startsWith('--') && w.value.includes('x')))
-      ) {
-        targetState.opaqueWrite = true;
-      }
-      return;
-    }
-    if (prog === 'unzip') {
-      const UNZIP_VALUE_FLAGS = new Set(['-d', '-P', '-O', '-I']);
-      let isReadOnlyUnzip = false;
-      for (let idx = 0; idx < rest.length; idx += 1) {
-        const w = rest[idx]!;
-        if (w.built) {
-          isReadOnlyUnzip = false;
-          break;
-        }
-        if (w.value === '--' || !w.value.startsWith('-') || w.value === '-') {
-          // Options after the archive operand (e.g. `-x -l`) are exclusion/member specs, NOT unzip mode flags.
-          break;
-        }
-        if (UNZIP_VALUE_FLAGS.has(w.value)) {
-          idx += 1;
-          continue;
-        }
-        if (w.value === '-l' || w.value === '-t' || w.value === '-v' || w.value === '-p' || w.value === '-Z') {
-          isReadOnlyUnzip = true;
-        } else if (!w.value.startsWith('--') && w.value.length > 2) {
-          for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
-            const ch = w.value[cIdx]!;
-            if (ch === 'd' || ch === 'P' || ch === 'O' || ch === 'I') {
-              if (cIdx === w.value.length - 1) idx += 1;
-              break;
-            }
-            if (ch === 'l' || ch === 't' || ch === 'v' || ch === 'p' || ch === 'Z') {
-              isReadOnlyUnzip = true;
-            }
-          }
-        }
-      }
-      if (!isReadOnlyUnzip) {
-        targetState.opaqueWrite = true;
-      }
-      return;
-    }
-    if (prog === 'patch') {
-      const PATCH_SHORT_VALUE_CHARS = new Set(['p', 'F', 'i', 'o', 'r', 'D', 'B', 'Y', 'z', 'V', 'd', 'g']);
-      const PATCH_LONG_VALUE_FLAGS = new Set([
-        '--strip', '--fuzz', '--input', '--output', '--reject-file', '--ifdef', '--prefix',
-        '--basename-prefix', '--suffix', '--version-control', '--directory', '--get',
-        '--reject-format', '--quoting-style', '--read-only',
-      ]);
-      let isDryRun = false;
-      for (let idx = 0; idx < rest.length; idx += 1) {
-        const w = rest[idx]!;
-        if (w.value === '--') break;
-        if (w.built) {
-          isDryRun = false;
-          break;
-        }
-        if (!w.value.startsWith('-') || w.value === '-') continue;
-        if (w.value === '--dry-run' || w.value === '-C') {
-          isDryRun = true;
-          continue;
-        }
-        if (w.value.startsWith('--')) {
-          if (!w.value.includes('=') && PATCH_LONG_VALUE_FLAGS.has(w.value)) {
-            idx += 1;
-          }
-          continue;
-        }
-        for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
-          const ch = w.value[cIdx]!;
-          if (ch === 'C') {
-            isDryRun = true;
-            continue;
-          }
-          if (PATCH_SHORT_VALUE_CHARS.has(ch)) {
-            if (cIdx === w.value.length - 1) idx += 1;
-            break;
-          }
-        }
-      }
-      if (!isDryRun) {
-        targetState.opaqueWrite = true;
-      }
-      return;
-    }
-    if (prog === 'socat') {
-      const { addresses, writeFiles } = parseSocatCliArgs(rest);
-      for (const wf of writeFiles) {
-        recordWriteWord(
-          {
-            raw: wf.path,
-            value: wf.path,
-            built: wf.source.built,
-            substitutions: wf.source.substitutions,
-          },
-          targetState,
-        );
-      }
-      for (const w of addresses) {
-        if (w.built) {
-          targetState.opaqueWrite = true;
-          continue;
-        }
-        for (const segment of splitSocatDualAddresses(w.value)) {
-          const parsed = splitSocatAddressKeywordAndRest(segment);
-          if (
-            parsed
-            && (parsed.keyword === 'OPEN' || parsed.keyword === 'CREATE' || parsed.keyword === 'GOPEN' || parsed.keyword === 'FILE')
-          ) {
-            const { param } = splitSocatAddressParamAndOptions(parsed.rest);
-            const unquotedPath = unquoteSocatArg(param);
-            if (unquotedPath.length > 0) {
-              recordWriteWord(
-                { raw: unquotedPath, value: unquotedPath, built: w.built, substitutions: w.substitutions },
-                targetState,
-              );
-            }
-          }
-        }
-      }
-      return;
-    }
-    if (prog === 'git') {
-      const GIT_GLOBAL_VALS = new Set([
-        '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--attr-source', '--super-prefix',
-      ]);
-      const GIT_WRITE_SUBCMDS = new Set([
-        'apply', 'checkout', 'restore', 'reset', 'switch', 'merge', 'rebase', 'cherry-pick',
-        'stash', 'pull', 'am', 'revert', 'clean', 'rm', 'mv', 'submodule',
-      ]);
-      let gi = 0;
-      while (gi < rest.length) {
-        const w = rest[gi]!;
-        if (w.built) {
-          targetState.opaqueWrite = true;
-          return;
-        }
-        if (w.value === '--') { gi += 1; break; }
-        if (!w.value.startsWith('-') || w.value === '-') break;
-        if (!w.value.includes('=') && GIT_GLOBAL_VALS.has(w.value)) {
-          gi += 2;
-          continue;
-        }
-        gi += 1;
-      }
-      const sub = rest[gi];
-      if (sub && (sub.built || GIT_WRITE_SUBCMDS.has(sub.value))) {
-        targetState.opaqueWrite = true;
-      }
-      return;
-    }
-    if (prog === 'link') {
-      const positionals = rest.filter((w) => !w.value.startsWith('-'));
-      if (positionals.length >= 2) {
-        recordWriteWord(positionals[1], targetState);
-      } else {
-        targetState.opaqueWrite = true;
-      }
-      return;
-    }
-    if (prog === 'gawk' || prog === 'awk' || prog === 'mawk' || prog === 'nawk') {
-      const AWK_OTHER_VAL_SHORTS = new Set(['F', 'v', 'W']);
-      const AWK_OTHER_VAL_LONGS = new Set(['--field-separator', '--assign', '--debug', '--dump-variables', '--pretty-print', '--profile']);
-      let sawMainSourceFlag = false;
-      const inlinePrograms: string[] = [];
-      let afterDash = false;
-      for (let idx = 0; idx < rest.length; idx += 1) {
-        const w = rest[idx]!;
-        if (!afterDash && w.value === '--') { afterDash = true; continue; }
-        if (w.built) {
-          targetState.opaqueWrite = true;
-          return;
-        }
-        if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-          if (w.value.startsWith('--')) {
-            const eq = w.value.indexOf('=');
-            const flag = eq > 0 ? w.value.slice(0, eq) : w.value;
-            if (
-              (flag.length >= 3 && '--include'.startsWith(flag))
-              || (flag.length >= 3 && '--file'.startsWith(flag))
-              || (flag.length >= 3 && '--exec'.startsWith(flag))
-              || (flag.length >= 3 && '--load'.startsWith(flag))
-            ) {
-              targetState.opaqueWrite = true;
-              return;
-            }
-            if (flag.length >= 3 && '--source'.startsWith(flag)) {
-              sawMainSourceFlag = true;
-              if (eq > 0) inlinePrograms.push(w.value.slice(eq + 1));
-              else if (idx + 1 < rest.length) {
-                inlinePrograms.push(rest[idx + 1]!.value);
-                idx += 1;
-              }
-              continue;
-            }
-            if (eq < 0 && AWK_OTHER_VAL_LONGS.has(flag) && idx + 1 < rest.length) {
-              idx += 1;
-            }
-            continue;
-          }
-          for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
-            const ch = w.value[cIdx]!;
-            if (ch === 'i' || ch === 'f' || ch === 'E' || ch === 'l') {
-              targetState.opaqueWrite = true;
-              return;
-            }
-            if (ch === 'e') {
-              sawMainSourceFlag = true;
-              const rem = w.value.slice(cIdx + 1);
-              if (rem.length > 0) inlinePrograms.push(rem);
-              else if (idx + 1 < rest.length) {
-                inlinePrograms.push(rest[idx + 1]!.value);
-                idx += 1;
-              }
-              break;
-            }
-            if (AWK_OTHER_VAL_SHORTS.has(ch)) {
-              if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
-              break;
-            }
-          }
-          continue;
-        }
-        if (!sawMainSourceFlag) {
-          sawMainSourceFlag = true;
-          inlinePrograms.push(w.value);
-        }
-      }
-      for (const snippet of inlinePrograms) {
-        if (snippet.includes('>') || snippet.includes('|') || /\bsystem\s*\(/.test(snippet)) {
-          targetState.opaqueWrite = true;
-          return;
-        }
-      }
-      return;
-    }
-    if (prog === '7z' || prog === '7za' || prog === '7zr' || prog === 'unrar' || prog === 'rar') {
-      const first = rest[0];
-      if (!first || first.built || (first.value !== 'l' && first.value !== 't')) {
-        targetState.opaqueWrite = true;
-      }
-      return;
-    }
-    if (
-      prog === 'gunzip'
-      || prog === 'bunzip2'
-      || prog === 'unxz'
-      || prog === 'unzstd'
-      || prog === 'unlz4'
-      || prog === 'cpio'
-      || prog === 'ar'
-      || prog === 'pax'
-      || prog === 'shar'
-      || prog === 'split'
-      || prog === 'csplit'
-      || prog === 'ed'
-      || prog === 'ex'
-      || prog === 'red'
-    ) {
-      targetState.opaqueWrite = true;
-      return;
-    }
-    if (prog === 'gzip' || prog === 'bzip2' || prog === 'xz' || prog === 'zstd' || prog === 'lz4') {
-      const isReadOnly = rest.some(
-        (w) => !w.built && (w.value === '-c' || w.value === '--stdout' || w.value === '--to-stdout' || w.value === '-t' || w.value === '--test' || w.value === '-l' || w.value === '--list'),
-      );
-      if (!isReadOnly) {
-        targetState.opaqueWrite = true;
-      }
-      return;
-    }
-    if (prog === 'truncate') {
-      let afterDash = false;
-      for (let idx = 0; idx < rest.length; idx += 1) {
-        const w = rest[idx]!;
-        if (!afterDash && w.value === '--') { afterDash = true; continue; }
-        if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-          if (w.built) { targetState.opaqueWrite = true; continue; }
-          if (w.value === '-s' || w.value === '--size' || w.value === '-r' || w.value === '--reference') {
-            idx += 1;
-          }
-          continue;
-        }
-        recordWriteWord(w, targetState);
-      }
-      return;
-    }
+    const resolveDirWord = (dirWord: ShellWord | undefined): string | undefined => {
+      if (!dirWord) return targetState.cwdOpaque ? undefined : targetState.cwd;
+      if (dirWord.built || dirWord.hasUnquotedGlob || targetState.cwdOpaque) return undefined;
+      const c = classifyShellPath(dirWord, homeDir);
+      if (c.kind === 'opaque-tilde' || (c.kind === 'home' && targetState.homeMutated)) return undefined;
+      return c.kind === 'home' || c.kind === 'absolute' ? c.resolved : resolve(targetState.cwd, c.value);
+    };
+    const resolveDirPath = (rawDir: string): string | undefined =>
+      resolveDirWord({ raw: rawDir, value: rawDir, built: false, substitutions: [] });
+    collectProgramSameCommandWrites(prog, rest, {
+      recordWord: (w) => recordWriteWord(w, targetState),
+      recordPath: (rawPath, built) => {
+        if (built) targetState.opaqueWrite = true;
+        else recordWritePathString(rawPath, targetState);
+      },
+      markOpaque: () => { targetState.opaqueWrite = true; },
+      resolveDirWord,
+      resolveDirPath,
+      isExistingDir: (resolvedPath) => {
+        try { return statSync(resolvedPath).isDirectory(); } catch { return false; }
+      },
+    });
   };
 
   const applyEnvAssignments = (

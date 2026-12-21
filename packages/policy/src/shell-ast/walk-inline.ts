@@ -8,6 +8,7 @@ import {
   type WalkContext,
   type WalkProgramCallContext,
 } from './walk-types.ts';
+import { BUN_DENO_BENIGN_SUB_BOOL_FLAGS, BUN_DENO_BENIGN_SUB_VALUE_FLAGS } from './option-flag-specs.ts';
 import { BUN_VALUE_FLAGS } from './walk-wrappers.ts';
 
 export function handleInlineInterpreter(
@@ -1141,9 +1142,17 @@ export function handleInlineInterpreter(
         ]);
         if (BUN_SUBCOMMANDS.has(firstPos.value)) {
           // Scan flags AFTER `bun test` / `bun build` / etc. for `--preload`, `-r`, `--require`, `--import`, `--loader`, `--cwd`, `-e`/`--eval`
+          let prevSubFlagCouldTakeValue = false;
           for (let bi = firstPositionalIdx + 1; bi < rest.length; bi += 1) {
             const bw = rest[bi]!;
-            if (bw.value === '--') break;
+            if (bw.value === '--') {
+              if (prevSubFlagCouldTakeValue) {
+                prevSubFlagCouldTakeValue = false;
+                continue;
+              }
+              break;
+            }
+            prevSubFlagCouldTakeValue = false;
             if (!bw.value.startsWith('-') || bw.value === '-') continue;
             if (bw.value === '--cwd') {
               const dirWord = rest[bi + 1];
@@ -1206,8 +1215,15 @@ export function handleInlineInterpreter(
                 }
                 continue;
               }
-              if (eq < 0 && inlineCodeSpec.otherValueLongs.has(flagName) && bi + 1 < rest.length) {
-                bi += 1;
+              if (eq < 0) {
+                if (
+                  (inlineCodeSpec.otherValueLongs.has(flagName) || BUN_DENO_BENIGN_SUB_VALUE_FLAGS.has(flagName))
+                  && bi + 1 < rest.length
+                ) {
+                  bi += 1;
+                } else if (!BUN_DENO_BENIGN_SUB_BOOL_FLAGS.has(flagName)) {
+                  prevSubFlagCouldTakeValue = true;
+                }
               }
               continue;
             }
@@ -1247,6 +1263,14 @@ export function handleInlineInterpreter(
                     bi += 1;
                   }
                   break;
+                }
+                if (BUN_DENO_BENIGN_SUB_VALUE_FLAGS.has(`-${ch}`)) {
+                  if (bk + 1 === bw.value.length && bi + 1 < rest.length) bi += 1;
+                  break;
+                }
+                if (!BUN_DENO_BENIGN_SUB_BOOL_FLAGS.has(`-${ch}`)) {
+                  if (bk + 1 === bw.value.length) prevSubFlagCouldTakeValue = true;
+                  continue;
                 }
               }
             }

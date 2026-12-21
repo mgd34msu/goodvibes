@@ -886,7 +886,7 @@ export function inspectSedProgramsForShellExec(
         | { readonly kind: 'inline'; readonly content: string }
         | { readonly kind: 'file'; readonly path: string; readonly built: boolean }
       > = [];
-      const positionals: string[] = [];
+      const positionals: Array<{ readonly text: string; readonly built: boolean }> = [];
       for (let i = 0; i < prog.args.length; i += 1) {
         const a = prog.args[i]!;
         const built = Boolean(prog.words[i + 1]?.built);
@@ -898,7 +898,7 @@ export function inspectSedProgramsForShellExec(
           if (!afterDash && built) {
             return `${prog.program} uses dynamic argument "${a}" before "--"`;
           }
-          positionals.push(a);
+          positionals.push({ text: a, built });
           continue;
         }
         if (built) {
@@ -998,13 +998,19 @@ export function inspectSedProgramsForShellExec(
         return undefined;
       };
       if (!sawScriptOpt && positionals.length > 0) {
-        const hit0 = checkScriptText(positionals[0]!);
+        if (positionals[0]!.built) {
+          return `${prog.program} executes dynamic expression`;
+        }
+        const hit0 = checkScriptText(positionals[0]!.text);
         if (hit0) return hit0;
         if (sawBareShortInPlace) {
-          const bsdMode = classifyBsdInPlaceSecondPositional(positionals);
+          const bsdMode = classifyBsdInPlaceSecondPositional(positionals.map((p) => p.text));
           if (bsdMode !== 'filename') {
+            if (positionals[1]!.built) {
+              return `${prog.program} executes dynamic expression`;
+            }
             // Inspect positional[1] independently when `positionals[0]` looks like a BSD `-i <suffix>` backup extension.
-            const hit1 = checkScriptText(positionals[1]!, bsdMode === 'candidate-script');
+            const hit1 = checkScriptText(positionals[1]!.text, bsdMode === 'candidate-script');
             if (hit1) return hit1;
           }
         }

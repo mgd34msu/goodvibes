@@ -1,6 +1,6 @@
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { getWrapperValueFlags, type WalkedProgram } from './shell-ast/command-walk.ts';
@@ -10,14 +10,13 @@ import {
   stripRedirectFdPrefix,
 } from './shell-ast/tokenizer.ts';
 import {
-  collectFetchSameCommandWrites,
   matchesBoolLongOpt,
   matchesLongOpt,
   matchLongOpt,
   type FetchArgWordLike,
 } from './shell-ast/fetch-write-flags.ts';
 import { SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-recipients.ts';
-import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
+import { collectProgramSameCommandWrites, resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
 
 export { matchesBoolLongOpt, matchesLongOpt, matchLongOpt };
 
@@ -1725,19 +1724,6 @@ export function createSameCommandWriteState(): SameCommandWriteState {
 }
 
 const WRITE_REDIRECT_FD_PREFIX_RE = /^\d+>&$/;
-const CP_MV_LN_VALUE_SHORT_FLAGS = new Set(['-S', '-m', '-o', '-g']);
-const CP_MV_LN_VALUE_LONG_SPECS: ReadonlyArray<readonly [string, number]> = [
-  ['--suffix', 4],
-  ['--backup', 3],
-  ['--mode', 3],
-  ['--owner', 3],
-  ['--group', 3],
-  ['--context', 5],
-];
-function isCpMvLnValueFlagWithoutEq(tok: string): boolean {
-  if (CP_MV_LN_VALUE_SHORT_FLAGS.has(tok)) return true;
-  return CP_MV_LN_VALUE_LONG_SPECS.some(([full, min]) => matchesBoolLongOpt(tok, full, min));
-}
 
 function recordSameCommandWriteTarget(
   rawTarget: string | undefined,
@@ -1792,6 +1778,8 @@ export function recordProgramWriteRedirects(
 /**
  * Track file paths written or mutated by a walked shell program so subsequent
  * `awk -f` / `sed -f` script reads in the same command never trust stale disk content.
+ * Delegates to the single canonical `collectProgramSameCommandWrites` tracker in
+ * `walk-paths.ts` so the two same-command write trackers can never diverge.
  */
 export function recordProgramWritesForScriptCheck(
   prog: WalkedProgram,
@@ -1799,365 +1787,42 @@ export function recordProgramWritesForScriptCheck(
   homeDir: string,
 ): void {
   recordProgramWriteRedirects(prog, state, homeDir);
-  const p = prog.program;
-  const args = prog.args;
   const cwd = prog.cwd;
   const cwdOpaque = prog.cwdOpaque;
-
-  if (p === 'tee' || p === 'sponge' || p === 'touch' || p === 'truncate') {
-    let afterDash = false;
-    for (let i = 0; i < args.length; i += 1) {
-      const a = args[i]!;
-      const built = prog.words[i + 1]?.built;
-      if (!afterDash && a === '--') { afterDash = true; continue; }
-      if (!afterDash && a.startsWith('-') && a.length > 1) {
-        if (built) state.opaqueWrite = true;
-        if (
-          (p === 'touch' && (
-            a === '-d' || a === '-r' || a === '-t'
-            || matchesBoolLongOpt(a, '--date', 3)
-            || matchesBoolLongOpt(a, '--reference', 3)
-            || matchesBoolLongOpt(a, '--time', 3)
-          ))
-          || (p === 'truncate' && (
-            a === '-r' || a === '-s'
-            || matchesBoolLongOpt(a, '--reference', 3)
-            || matchesBoolLongOpt(a, '--size', 3)
-          ))
-        ) {
-          i += 1;
-        }
-        continue;
-      }
-      recordSameCommandWriteTarget(a, built, cwd, cwdOpaque, state, homeDir);
-    }
-    return;
-  }
-
-  if (p === 'dd') {
-    for (let i = 0; i < args.length; i += 1) {
-      const a = args[i]!;
-      const built = prog.words[i + 1]?.built;
-      if (a.startsWith('of=')) {
-        recordSameCommandWriteTarget(a.slice(3), built, cwd, cwdOpaque, state, homeDir);
-      } else if (built) {
-        state.opaqueWrite = true;
-      }
-    }
-    return;
-  }
-
-  if (p === 'cp' || p === 'mv' || p === 'install' || p === 'ln') {
-    let afterDash = false;
-    let targetDir: { readonly value: string; readonly built: boolean } | undefined;
-    const positionals: Array<{ readonly value: string; readonly built: boolean }> = [];
-    for (let i = 0; i < args.length; i += 1) {
-      const a = args[i]!;
-      const built = Boolean(prog.words[i + 1]?.built);
-      if (!afterDash && a === '--') { afterDash = true; continue; }
-      if (!afterDash && a.startsWith('-') && a.length > 1) {
-        if (built) state.opaqueWrite = true;
-        const targetDirOpt = matchLongOpt(a, '--target-directory', 3);
-        if (a === '-t' || (targetDirOpt !== null && !targetDirOpt.hasEq)) {
-          const next = args[i + 1];
-          if (next !== undefined) {
-            targetDir = { value: next, built: Boolean(prog.words[i + 2]?.built) };
-            i += 1;
-          }
-          continue;
-        }
-        if (targetDirOpt !== null && targetDirOpt.hasEq) {
-          targetDir = { value: targetDirOpt.eqValue ?? '', built };
-          continue;
-        }
-        if (!a.startsWith('--') && a.includes('t')) {
-          const tIdx = a.indexOf('t');
-          const attached = a.slice(tIdx + 1);
-          if (attached.length > 0) {
-            targetDir = { value: attached, built };
-          } else if (i + 1 < args.length) {
-            targetDir = { value: args[i + 1]!, built: Boolean(prog.words[i + 2]?.built) };
-            i += 1;
-          }
-          continue;
-        }
-        if (isCpMvLnValueFlagWithoutEq(a) && i + 1 < args.length) {
-          i += 1;
-        }
-        continue;
-      }
-      positionals.push({ value: a, built });
-    }
-    if (targetDir) {
-      if (targetDir.built || cwdOpaque || SHELL_GLOB_OR_VAR_RE.test(targetDir.value)) {
-        state.opaqueWrite = true;
-        return;
-      }
-      const normDir = normalizeCandidatePath(targetDir.value, cwd, homeDir);
-      if (!normDir) {
-        state.opaqueWrite = true;
-        return;
-      }
-      for (const src of positionals) {
-        if (src.built || SHELL_GLOB_OR_VAR_RE.test(src.value)) {
-          state.opaqueWrite = true;
-        } else {
-          recordSameCommandWriteTarget(join(normDir, basename(src.value)), false, cwd, cwdOpaque, state, homeDir);
-        }
-      }
-    } else if (positionals.length >= 2) {
-      const dest = positionals[positionals.length - 1]!;
-      recordSameCommandWriteTarget(dest.value, dest.built, cwd, cwdOpaque, state, homeDir);
-      if (!dest.built && !cwdOpaque && !SHELL_GLOB_OR_VAR_RE.test(dest.value)) {
-        const normDest = normalizeCandidatePath(dest.value, cwd, homeDir);
-        if (normDest) {
-          let destIsDir = dest.value.endsWith('/') || dest.value === '.' || dest.value === '..' || positionals.length > 2;
-          if (!destIsDir) {
-            try { destIsDir = statSync(normDest).isDirectory(); } catch { /* ignore */ }
-          }
-          if (destIsDir) {
-            for (const src of positionals.slice(0, -1)) {
-              if (src.built || SHELL_GLOB_OR_VAR_RE.test(src.value)) {
-                state.opaqueWrite = true;
-              } else {
-                recordSameCommandWriteTarget(join(normDest, basename(src.value)), false, cwd, cwdOpaque, state, homeDir);
-              }
-            }
-          }
-        }
-      }
-    } else if (p === 'ln' && positionals.length === 1) {
-      const src = positionals[0]!;
-      if (src.built || cwdOpaque || SHELL_GLOB_OR_VAR_RE.test(src.value)) {
-        state.opaqueWrite = true;
-      } else {
-        recordSameCommandWriteTarget(basename(src.value), false, cwd, cwdOpaque, state, homeDir);
-      }
-    }
-    return;
-  }
-
-  if (p === 'find') {
-    for (let i = 0; i < args.length; i += 1) {
-      const a = args[i]!;
-      const built = Boolean(prog.words[i + 1]?.built);
-      if (built) {
-        state.opaqueWrite = true;
-        continue;
-      }
-      if (a === '-fprintf' || a === '-fprint' || a === '-fprint0' || a === '-fls') {
-        const outFile = args[i + 1];
-        const outBuilt = Boolean(prog.words[i + 2]?.built);
-        if (outFile !== undefined) {
-          recordSameCommandWriteTarget(outFile, outBuilt, cwd, cwdOpaque, state, homeDir);
-          i += a === '-fprintf' ? 2 : 1;
-        } else {
-          state.opaqueWrite = true;
-        }
-      }
-    }
-    return;
-  }
-
-  if (p === 'curl' || p === 'wget' || p === 'ssh' || p === 'slogin' || p === 'autossh' || p === 'scp') {
-    const fetchWords: FetchArgWordLike[] = args.map((val, idx) => {
-      const w = prog.words[idx + 1];
-      return {
-        raw: w?.raw ?? val,
-        value: val,
-        built: w?.built,
-        hasUnquotedGlob: w?.hasUnquotedGlob,
-        hasUnquotedBrace: w?.hasUnquotedBrace,
-      };
-    });
-    const resolveDirPath = (rawDir: string): string | undefined => {
-      if (cwdOpaque || SHELL_GLOB_OR_VAR_RE.test(rawDir)) return undefined;
-      return normalizeCandidatePath(rawDir, cwd, homeDir) ?? undefined;
+  const argWords: FetchArgWordLike[] = prog.args.map((val, idx) => {
+    const w = prog.words[idx + 1];
+    return {
+      raw: w?.raw ?? val,
+      value: val,
+      built: w?.built,
+      hasUnquotedGlob: w?.hasUnquotedGlob,
+      hasUnquotedBrace: w?.hasUnquotedBrace,
     };
-    const resolveDirWord = (dirWord: FetchArgWordLike | undefined): string | undefined => {
-      if (!dirWord) return cwdOpaque ? undefined : cwd;
-      if (dirWord.built || dirWord.hasUnquotedGlob) return undefined;
-      return resolveDirPath(dirWord.value);
-    };
-    collectFetchSameCommandWrites(p, fetchWords, {
-      recordWord: (w) => {
-        if (!w) state.opaqueWrite = true;
-        else recordSameCommandWriteTarget(w.value, w.built, cwd, cwdOpaque, state, homeDir);
-      },
-      recordPath: (rawPath, built) => {
-        recordSameCommandWriteTarget(rawPath, built, cwd, cwdOpaque, state, homeDir);
-      },
-      markOpaque: () => { state.opaqueWrite = true; },
-      resolveDirWord,
-      resolveDirPath,
-      isExistingDir: (resolvedPath) => {
-        try { return statSync(resolvedPath).isDirectory(); } catch { return false; }
-      },
-    });
-    return;
-  }
-
-  if (p === 'rsync') {
-    let afterDash = false;
-    const positionals: Array<{ readonly value: string; readonly built: boolean }> = [];
-    for (let i = 0; i < args.length; i += 1) {
-      const a = args[i]!;
-      const built = Boolean(prog.words[i + 1]?.built);
-      if (!afterDash && a === '--') { afterDash = true; continue; }
-      if (!afterDash && a.startsWith('-') && a.length > 1) {
-        if (built) state.opaqueWrite = true;
-        if (a === '--write-batch' || a === '--only-write-batch' || a === '--log-file') {
-          const val = args[i + 1];
-          if (val !== undefined) {
-            recordSameCommandWriteTarget(val, Boolean(prog.words[i + 2]?.built), cwd, cwdOpaque, state, homeDir);
-            i += 1;
-          } else {
-            state.opaqueWrite = true;
-          }
-          continue;
-        }
-        if (a.startsWith('--write-batch=') || a.startsWith('--only-write-batch=') || a.startsWith('--log-file=')) {
-          recordSameCommandWriteTarget(a.slice(a.indexOf('=') + 1), built, cwd, cwdOpaque, state, homeDir);
-          continue;
-        }
-        if (
-          a === '-e' || a === '--rsh' || a === '-f' || a === '--filter'
-          || a === '--exclude' || a === '--include' || a === '--exclude-from'
-          || a === '--include-from' || a === '--files-from' || a === '-T' || a === '--temp-dir'
-        ) {
-          i += 1;
-        }
-        continue;
-      }
-      positionals.push({ value: a, built });
-    }
-    if (positionals.length >= 2) {
-      const dest = positionals[positionals.length - 1]!;
-      recordSameCommandWriteTarget(dest.value, dest.built, cwd, cwdOpaque, state, homeDir);
-      if (!dest.built && !cwdOpaque && !SHELL_GLOB_OR_VAR_RE.test(dest.value)) {
-        const normDest = normalizeCandidatePath(dest.value, cwd, homeDir);
-        if (normDest) {
-          let destIsDir = dest.value.endsWith('/') || dest.value === '.' || dest.value === '..' || positionals.length > 2;
-          if (!destIsDir) {
-            try { destIsDir = statSync(normDest).isDirectory(); } catch { /* ignore */ }
-          }
-          if (destIsDir) {
-            state.opaqueWrite = true;
-          }
-        }
-      }
-    }
-    return;
-  }
-
-  if (p === 'sort') {
-    const SORT_VALUE_SHORTS = new Set(['k', 't', 'S', 'T']);
-    const SORT_BOOL_SHORTS = new Set(['b', 'c', 'C', 'd', 'f', 'g', 'h', 'i', 'm', 'M', 'n', 'r', 'R', 's', 'u', 'V', 'z']);
-    const SORT_VALUE_LONGS = new Set([
-      '--key', '--field-separator', '--buffer-size', '--temporary-directory',
-      '--compress-program', '--random-source', '--batch-size', '--files0-from',
-      '--sort', '--parallel',
-    ]);
-    const SORT_BOOL_LONGS = new Set([
-      '--ignore-leading-blanks', '--dictionary-order', '--ignore-case',
-      '--general-numeric-sort', '--ignore-nonprinting', '--month-sort',
-      '--human-numeric-sort', '--numeric-sort', '--random-sort', '--reverse',
-      '--version-sort', '--check', '--merge', '--stable', '--unique',
-      '--zero-terminated', '--debug', '--help', '--version',
-    ]);
-    let afterDash = false;
-    let prevFlagCouldTakeValue = false;
-    for (let i = 0; i < args.length; i += 1) {
-      const a = args[i]!;
-      const built = Boolean(prog.words[i + 1]?.built);
-      if (!afterDash && a === '--') {
-        if (prevFlagCouldTakeValue) {
-          prevFlagCouldTakeValue = false;
-          continue;
-        }
-        afterDash = true;
-        continue;
-      }
-      prevFlagCouldTakeValue = false;
-      if (afterDash || !a.startsWith('-') || a.length <= 1) continue;
-      if (built) { state.opaqueWrite = true; continue; }
-      const sortOutOpt = matchLongOpt(a, '--output', 3);
-      if (a === '-o' || (sortOutOpt !== null && !sortOutOpt.hasEq)) {
-        if (i + 1 < args.length) {
-          recordSameCommandWriteTarget(args[i + 1], Boolean(prog.words[i + 2]?.built), cwd, cwdOpaque, state, homeDir);
-          i += 1;
-        }
-      } else if (sortOutOpt !== null && sortOutOpt.hasEq) {
-        recordSameCommandWriteTarget(sortOutOpt.eqValue ?? '', built, cwd, cwdOpaque, state, homeDir);
-      } else if (a.startsWith('--')) {
-        if (!a.includes('=')) {
-          if (SORT_VALUE_LONGS.has(a)) {
-            if (i + 1 < args.length) i += 1;
-          } else if (!SORT_BOOL_LONGS.has(a)) {
-            prevFlagCouldTakeValue = true;
-          }
-        }
-      } else {
-        for (let j = 1; j < a.length; j += 1) {
-          const ch = a[j]!;
-          if (ch === 'o') {
-            const attached = a.slice(j + 1);
-            if (attached.length > 0) {
-              recordSameCommandWriteTarget(attached, built, cwd, cwdOpaque, state, homeDir);
-            } else if (i + 1 < args.length) {
-              recordSameCommandWriteTarget(args[i + 1], Boolean(prog.words[i + 2]?.built), cwd, cwdOpaque, state, homeDir);
-              i += 1;
-            }
-            break;
-          }
-          if (SORT_VALUE_SHORTS.has(ch)) {
-            if (j === a.length - 1 && i + 1 < args.length) i += 1;
-            break;
-          }
-          if (!SORT_BOOL_SHORTS.has(ch)) {
-            prevFlagCouldTakeValue = true;
-            break;
-          }
-        }
-      }
-    }
-    return;
-  }
-
-  if (p === 'sed' || p === 'gsed') {
-    const hasWrite = args.some((a, idx) =>
-      prog.words[idx + 1]?.built === true
-      || matchesLongOpt(a, '--in-place', 3)
-      || (a.startsWith('-') && !a.startsWith('--') && a.includes('i')),
-    );
-    if (hasWrite) {
-      state.opaqueWrite = true;
-    }
-    return;
-  }
-
-  if (p === 'tar' || p === 'gtar' || p === 'bsdtar') {
-    const first = args[0];
-    if (
-      args.some((_, idx) => prog.words[idx + 1]?.built === true)
-      || (first && !first.startsWith('-') && first.includes('x'))
-      || args.some((a) => matchesBoolLongOpt(a, '--extract', 4) || matchesBoolLongOpt(a, '--get', 4) || (a.startsWith('-') && !a.startsWith('--') && a.includes('x')))
-    ) {
-      state.opaqueWrite = true;
-    }
-    return;
-  }
-
-  if (p === 'unzip') {
-    const isReadOnly = args.some((a, idx) => !prog.words[idx + 1]?.built && (a === '-l' || a === '-t' || a === '-v' || a === '-p' || a === '-Z'));
-    if (!isReadOnly) state.opaqueWrite = true;
-    return;
-  }
-
-  if (p === 'patch') {
-    const isDryRun = args.some((a, idx) => !prog.words[idx + 1]?.built && (matchesBoolLongOpt(a, '--dry-run', 4) || a === '-C'));
-    if (!isDryRun) state.opaqueWrite = true;
-  }
+  });
+  const resolveDirPath = (rawDir: string): string | undefined => {
+    if (cwdOpaque || SHELL_GLOB_OR_VAR_RE.test(rawDir)) return undefined;
+    return normalizeCandidatePath(rawDir, cwd, homeDir) ?? undefined;
+  };
+  const resolveDirWord = (dirWord: FetchArgWordLike | undefined): string | undefined => {
+    if (!dirWord) return cwdOpaque ? undefined : cwd;
+    if (dirWord.built || dirWord.hasUnquotedGlob) return undefined;
+    return resolveDirPath(dirWord.value);
+  };
+  collectProgramSameCommandWrites(prog.program, argWords, {
+    recordWord: (w) => {
+      if (!w) state.opaqueWrite = true;
+      else recordSameCommandWriteTarget(w.value, w.built, cwd, cwdOpaque, state, homeDir);
+    },
+    recordPath: (rawPath, built) => {
+      recordSameCommandWriteTarget(rawPath, built, cwd, cwdOpaque, state, homeDir);
+    },
+    markOpaque: () => { state.opaqueWrite = true; },
+    resolveDirWord,
+    resolveDirPath,
+    isExistingDir: (resolvedPath) => {
+      try { return statSync(resolvedPath).isDirectory(); } catch { return false; }
+    },
+  });
 }
 
 export function wasPathWrittenInCommand(

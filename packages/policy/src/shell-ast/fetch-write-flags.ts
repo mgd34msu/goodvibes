@@ -1,5 +1,30 @@
 import { basename, isAbsolute, join } from 'node:path';
+import {
+  CURL_LONG_VALUE_FLAGS,
+  CURL_SAFE_BOOL_LONG_FLAGS,
+  CURL_SAFE_BOOL_SHORT_CHARS,
+  CURL_SHORT_VALUE_FLAGS,
+  CURL_SIDE_OUTPUT_LONG_FLAGS,
+  WGET_LONG_VALUE_FLAGS,
+  WGET_SAFE_BOOL_LONG_FLAGS,
+  WGET_SAFE_BOOL_SHORT_CHARS,
+  WGET_SHORT_VALUE_FLAGS,
+  WGET_SIDE_OUTPUT_LONG_SPECS,
+} from './option-flag-specs.ts';
 import { SSH_VALUE_FLAG_CHARS } from './ssh-recipients.ts';
+
+export {
+  CURL_LONG_VALUE_FLAGS,
+  CURL_SAFE_BOOL_LONG_FLAGS,
+  CURL_SAFE_BOOL_SHORT_CHARS,
+  CURL_SHORT_VALUE_FLAGS,
+  CURL_SIDE_OUTPUT_LONG_FLAGS,
+  WGET_LONG_VALUE_FLAGS,
+  WGET_SAFE_BOOL_LONG_FLAGS,
+  WGET_SAFE_BOOL_SHORT_CHARS,
+  WGET_SHORT_VALUE_FLAGS,
+  WGET_SIDE_OUTPUT_LONG_SPECS,
+};
 
 /**
  * Matches a GNU `getopt_long` or Git `parse-options` long option token (`--opt`, `--opt=val`,
@@ -30,55 +55,6 @@ export function matchesBoolLongOpt(tok: string, fullOpt: string, minPrefixLen = 
   const m = matchLongOpt(tok, fullOpt, minPrefixLen);
   return m !== null && !m.hasEq;
 }
-
-export const CURL_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  'A', 'b', 'c', 'C', 'd', 'D', 'e', 'E', 'F', 'H', 'K', 'm', 'o', 'P', 'Q', 'r', 't', 'T', 'u', 'U', 'w', 'x', 'X', 'y', 'Y', 'z',
-]);
-
-export const CURL_SIDE_OUTPUT_LONG_FLAGS: ReadonlySet<string> = new Set([
-  '--dump-header', '--cookie-jar', '--etag-save', '--trace', '--trace-ascii', '--stderr', '--alt-svc', '--hsts', '--ssl-sessions', '--libcurl',
-]);
-
-export const CURL_LONG_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  '--output', '--output-dir', '--config', '--write-out',
-  ...CURL_SIDE_OUTPUT_LONG_FLAGS,
-  '--url', '--url-query', '--request', '--header', '--data', '--data-raw', '--data-binary', '--data-urlencode', '--data-ascii',
-  '--json', '--form', '--form-string', '--user', '--user-agent', '--referer', '--proxy', '--proxy-user',
-  '--cookie', '--max-time', '--connect-timeout', '--retry', '--resolve', '--connect-to', '--interface',
-  '--cacert', '--capath', '--cert', '--key', '--unix-socket', '--abstract-unix-socket', '--upload-file', '--range',
-  '--trace-config', '--variable',
-]);
-
-export const WGET_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  'o', 'a', 'i', 't', 'T', 'w', 'Q', 'l', 'A', 'R', 'D', 'I', 'X', 'U', 'e', 'B', 'O', 'P',
-]);
-
-export const WGET_SIDE_OUTPUT_LONG_SPECS: ReadonlyArray<readonly [string, number]> = [
-  ['--output-file', 10],
-  ['--append-output', 4],
-  ['--save-cookies', 8],
-  ['--rejected-log', 9],
-  ['--hsts-file', 4],
-  ['--warc-file', 8],
-];
-
-export const WGET_LONG_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  '--output-document', '--directory-prefix', '--output-file', '--append-output', '--input-file', '--base', '--config', '--execute',
-  '--tries', '--timeout', '--dns-timeout', '--connect-timeout', '--read-timeout', '--wait',
-  '--waitretry', '--limit-rate', '--quota', '--user', '--password', '--http-user', '--http-password',
-  '--proxy-user', '--proxy-password', '--header', '--user-agent', '--referer', '--post-data',
-  '--post-file', '--method', '--body-data', '--body-file', '--accept', '--reject', '--domains',
-  '--exclude-domains', '--include-directories', '--exclude-directories', '--level', '--bind-address',
-  '--ca-certificate', '--ca-directory', '--certificate', '--private-key', '--load-cookies', '--save-cookies',
-  '--warc-file', '--warc-header', '--warc-max-size', '--warc-tempdir', '--warc-dedup',
-  '--hsts-file', '--rejected-log', '--default-page', '--progress', '--start-pos',
-  '--bind-dns-address', '--dns-servers', '--prefer-family', '--ftp-user', '--ftp-password',
-  '--secure-protocol', '--certificate-type', '--private-key-type', '--crl-file', '--pinnedpubkey',
-  '--ciphers', '--random-file', '--egd-file', '--compression', '--accept-regex', '--reject-regex',
-  '--regex-type', '--cut-dirs', '--restrict-file-names', '--local-encoding', '--remote-encoding',
-  '--retry-on-http-error', '--report-speed', '--backups', '--proxy', '--https-proxy', '--http-proxy',
-  '--ftp-proxy',
-]);
 
 const SCP_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set([
   'c', 'D', 'F', 'i', 'J', 'l', 'o', 'P', 'S', 'X',
@@ -240,7 +216,13 @@ export function inspectWgetExecuteDirective(directive: string, built: boolean): 
   if (normKey === 'spider') {
     return { targets: [], spiderOverride: !isWgetFalseValue(rawVal) };
   }
-  if (normKey === 'recursive' || normKey === 'mirror' || normKey === 'contentdisposition' || normKey === 'pagerequisites') {
+  if (
+    normKey === 'recursive'
+    || normKey === 'mirror'
+    || normKey === 'contentdisposition'
+    || normKey === 'pagerequisites'
+    || normKey === 'trustservernames'
+  ) {
     return isWgetFalseValue(rawVal) ? { targets: [] } : { targets: [], dynamicWrite: true };
   }
   if (normKey === 'outputdocument') {
@@ -416,13 +398,23 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
       }
     };
 
+    let prevFlagCouldTakeValue = false;
     for (let idx = 0; idx < rest.length; idx += 1) {
       const w = rest[idx]!;
       if (!afterDash && (w.value === '--next' || w.value === '-:')) {
+        prevFlagCouldTakeValue = false;
         flushTransfer();
         continue;
       }
-      if (!afterDash && w.value === '--') { afterDash = true; continue; }
+      if (!afterDash && w.value === '--') {
+        if (prevFlagCouldTakeValue) {
+          prevFlagCouldTakeValue = false;
+          continue;
+        }
+        afterDash = true;
+        continue;
+      }
+      prevFlagCouldTakeValue = false;
       if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
         if (w.built) {
           sink.markOpaque();
@@ -431,14 +423,15 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
         if (w.value.startsWith('--')) {
           const eq = w.value.indexOf('=');
           const flagName = eq > 0 ? w.value.slice(0, eq) : w.value;
+          const isKnownVal = CURL_LONG_VALUE_FLAGS.has(flagName) || flagName.startsWith('--expand-');
           const valWord: TWord | undefined = eq > 0
             ? makeSliceWord(
                 w,
                 w.value.slice(eq + 1),
                 w.raw.indexOf('=') >= 0 ? w.raw.slice(w.raw.indexOf('=') + 1) : w.value.slice(eq + 1),
               )
-            : (CURL_LONG_VALUE_FLAGS.has(flagName) || flagName.startsWith('--expand-') ? rest[idx + 1] : undefined);
-          if (eq < 0 && (CURL_LONG_VALUE_FLAGS.has(flagName) || flagName.startsWith('--expand-')) && valWord) {
+            : (isKnownVal ? rest[idx + 1] : undefined);
+          if (eq < 0 && isKnownVal && valWord) {
             idx += 1;
           }
           if (matchCurlFailClosedFlag(w.value) !== undefined) {
@@ -460,6 +453,8 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
             else if (valWord.value !== '-') sink.recordWord(valWord);
           } else if (flagName === '--write-out') {
             handleWriteOut(valWord);
+          } else if (eq < 0 && !isKnownVal && !CURL_SAFE_BOOL_LONG_FLAGS.has(flagName) && !flagName.startsWith('--no-')) {
+            prevFlagCouldTakeValue = true;
           }
           continue;
         }
@@ -501,6 +496,10 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
           if (CURL_SHORT_VALUE_FLAGS.has(ch)) {
             if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
             break;
+          }
+          if (!CURL_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+            if (cIdx === w.value.length - 1) prevFlagCouldTakeValue = true;
+            continue;
           }
         }
         continue;
@@ -561,9 +560,18 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
       }
     };
 
+    let prevFlagCouldTakeValue = false;
     for (let idx = 0; idx < rest.length; idx += 1) {
       const w = rest[idx]!;
-      if (!afterDash && w.value === '--') { afterDash = true; continue; }
+      if (!afterDash && w.value === '--') {
+        if (prevFlagCouldTakeValue) {
+          prevFlagCouldTakeValue = false;
+          continue;
+        }
+        afterDash = true;
+        continue;
+      }
+      prevFlagCouldTakeValue = false;
       if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
         if (w.built) {
           sink.markOpaque();
@@ -640,12 +648,17 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
             matchesBoolLongOpt(w.value, '--recursive', 5)
             || matchesBoolLongOpt(w.value, '--mirror', 4)
             || matchesBoolLongOpt(w.value, '--content-disposition', 10)
+            || matchesBoolLongOpt(w.value, '--trust-server-names', 4)
           ) {
             sawRecursiveOrDynamicDest = true;
             continue;
           }
-          if (eq < 0 && WGET_LONG_VALUE_FLAGS.has(flagName) && idx + 1 < rest.length) {
-            idx += 1;
+          if (eq < 0) {
+            if (WGET_LONG_VALUE_FLAGS.has(flagName) && idx + 1 < rest.length) {
+              idx += 1;
+            } else if (!WGET_SAFE_BOOL_LONG_FLAGS.has(flagName)) {
+              prevFlagCouldTakeValue = true;
+            }
           }
           continue;
         }
@@ -693,6 +706,10 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
           if (WGET_SHORT_VALUE_FLAGS.has(ch)) {
             if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
             break;
+          }
+          if (!WGET_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+            if (cIdx === w.value.length - 1) prevFlagCouldTakeValue = true;
+            continue;
           }
         }
         continue;

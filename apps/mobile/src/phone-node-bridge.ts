@@ -53,6 +53,10 @@ export interface MobilePhoneNodeClient {
   call<TResult = unknown>(method: string, params?: unknown): Promise<TResult>;
 }
 
+export interface MobilePhoneNodeAttachOptions {
+  readonly drainOnAttach?: boolean | undefined;
+}
+
 export interface MobilePhoneNodeBridgeOptions {
   readonly deviceId: string;
   readonly initialGrants?: Partial<DeviceGrants> | undefined;
@@ -317,19 +321,66 @@ export class MobilePhoneNodeBridge {
     }
   }
 
+  private async executeAndReport(
+    client: MobilePhoneNodeClient,
+    envelope: unknown,
+    isDetached: () => boolean = () => false,
+  ): Promise<boolean> {
+    if (isDetached()) return false;
+    const command = parsePhoneCommandEnvelope(envelope);
+    if (!command) return false;
+    const result = await this.executeCommand(command);
+    if (!result || isDetached()) return false;
+    await client.call('phone.commandResult', result).catch(() => {});
+    return true;
+  }
+
   /**
-   * Subscribe to daemon events on `client`, execute matching `phone.command` events,
+   * Poll `phone.pendingCommands` on the daemon for this device and route every queued
+   * command through the same deduplication, expiry, grant enforcement, execution, and
+   * `phone.commandResult` reporting path as live `phone.command` events.
+   */
+  async drainPending(
+    client: MobilePhoneNodeClient,
+    isDetached: () => boolean = () => false,
+  ): Promise<number> {
+    if (isDetached()) return 0;
+    const res = await client.call<{ readonly commands?: readonly unknown[] }>(
+      'phone.pendingCommands',
+      { deviceId: this.deviceId },
+    );
+    if (isDetached()) return 0;
+    const commands = Array.isArray(res?.commands) ? res.commands : [];
+    let handled = 0;
+    for (const rawCommand of commands) {
+      if (isDetached()) break;
+      const executed = await this.executeAndReport(client, rawCommand, isDetached);
+      if (executed) handled += 1;
+    }
+    return handled;
+  }
+
+  /**
+   * Subscribe to daemon events on `client`, drain queued `phone.pendingCommands`
+   * (unless `drainOnAttach === false`), execute matching `phone.command` events,
    * and report outcomes back via `phone.commandResult`.
    */
-  attach(client: MobilePhoneNodeClient): () => void {
-    return client.subscribeEvents((envelope) => {
-      const command = parsePhoneCommandEnvelope(envelope);
-      if (!command) return;
-      void this.executeCommand(command).then((result) => {
-        if (!result) return;
-        void client.call('phone.commandResult', result).catch(() => {});
-      });
+  attach(client: MobilePhoneNodeClient, options?: MobilePhoneNodeAttachOptions): () => void {
+    let detached = false;
+    const isDetached = (): boolean => detached;
+
+    const unsubscribe = client.subscribeEvents((envelope) => {
+      void this.executeAndReport(client, envelope, isDetached).catch(() => {});
     });
+
+    if (options?.drainOnAttach !== false) {
+      void this.drainPending(client, isDetached).catch(() => {});
+    }
+
+    return () => {
+      detached = true;
+      unsubscribe();
+    };
   }
 }
 

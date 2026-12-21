@@ -29,10 +29,17 @@ import type { PolicyRequest } from './policy-types.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
 import { readTextFileBounded } from './command-expansion.ts';
 import {
+  CURL_LONG_VALUE_FLAGS,
+  CURL_SAFE_BOOL_LONG_FLAGS,
+  CURL_SAFE_BOOL_SHORT_CHARS,
   CURL_SHORT_VALUE_FLAGS,
   expandCurlBlockTargets,
   extractSshLogWriteTargets,
   extractUrlBasename,
+  GIT_CONFIG_BOOL_LONG_FLAGS,
+  GIT_CONFIG_MUTATING_LONG_SPECS,
+  GIT_CONFIG_READONLY_LONG_SPECS,
+  GIT_CONFIG_VALUE_LONG_SPECS,
   inspectCurlWriteOutValue,
   inspectWgetExecuteDirective,
   matchCurlFailClosedFlag,
@@ -40,10 +47,23 @@ import {
   matchWgetFailClosedFlag,
   matchWgetSideOutputLongOpt,
   PATCH_LONG_VALUE_SPECS,
+  PATCH_SAFE_BOOL_LONG_FLAGS,
+  PATCH_SAFE_BOOL_SHORT_CHARS,
   PATCH_SHORT_VALUE_FLAGS,
+  TAR_MUTATION_BOOL_LONG_FLAGS,
+  TAR_MUTATION_SHORT_VALUE_CHARS,
+  TAR_MUTATION_VAL_LONG_FLAGS,
   WGET_LONG_VALUE_FLAGS,
+  WGET_SAFE_BOOL_LONG_FLAGS,
+  WGET_SAFE_BOOL_SHORT_CHARS,
   WGET_SHORT_VALUE_FLAGS,
 } from './run-by-itself-fetch-flags.ts';
+import {
+  SORT_LONG_VALUE_FLAGS,
+  SORT_SAFE_BOOL_LONG_FLAGS,
+  SORT_SAFE_BOOL_SHORT_CHARS,
+  SORT_SHORT_VALUE_CHARS,
+} from './shell-ast/option-flag-specs.ts';
 
 
 const RUN_BY_ITSELF_WRITER_PROGS: ReadonlySet<string> = new Set([
@@ -504,20 +524,6 @@ export function detectRunByItselfMutation(
               }
             }
           } else if (p === 'sort') {
-            const SORT_VAL_SHORTS = new Set(['k', 't', 'S', 'T']);
-            const SORT_BOOL_SHORTS = new Set(['b', 'c', 'C', 'd', 'f', 'g', 'h', 'i', 'm', 'M', 'n', 'r', 'R', 's', 'u', 'V', 'z']);
-            const SORT_VAL_LONGS = new Set([
-              '--key', '--field-separator', '--buffer-size', '--temporary-directory',
-              '--compress-program', '--random-source', '--batch-size', '--files0-from',
-              '--sort', '--parallel',
-            ]);
-            const SORT_BOOL_LONGS = new Set([
-              '--ignore-leading-blanks', '--dictionary-order', '--ignore-case',
-              '--general-numeric-sort', '--ignore-nonprinting', '--month-sort',
-              '--human-numeric-sort', '--numeric-sort', '--random-sort', '--reverse',
-              '--version-sort', '--check', '--merge', '--stable', '--unique',
-              '--zero-terminated', '--debug', '--help', '--version',
-            ]);
             let afterDoubleDash = false;
             let prevSortFlagCouldTakeValue = false;
             for (let i = 0; i < prog.args.length; i += 1) {
@@ -543,9 +549,9 @@ export function detectRunByItselfMutation(
                 if (target) pushTarget(target, built);
               } else if (a.startsWith('--')) {
                 if (!a.includes('=')) {
-                  if (SORT_VAL_LONGS.has(a)) {
+                  if (SORT_LONG_VALUE_FLAGS.has(a)) {
                     if (i + 1 < prog.args.length) i += 1;
-                  } else if (!SORT_BOOL_LONGS.has(a)) {
+                  } else if (!SORT_SAFE_BOOL_LONG_FLAGS.has(a)) {
                     prevSortFlagCouldTakeValue = true;
                   }
                 }
@@ -562,11 +568,11 @@ export function detectRunByItselfMutation(
                     }
                     break;
                   }
-                  if (SORT_VAL_SHORTS.has(ch)) {
+                  if (SORT_SHORT_VALUE_CHARS.has(ch)) {
                     if (j === a.length - 1 && i + 1 < prog.args.length) i += 1;
                     break;
                   }
-                  if (!SORT_BOOL_SHORTS.has(ch)) {
+                  if (!SORT_SAFE_BOOL_SHORT_CHARS.has(ch)) {
                     prevSortFlagCouldTakeValue = true;
                     break;
                   }
@@ -640,43 +646,6 @@ export function detectRunByItselfMutation(
             }
             if (gitSub === 'config') {
               const configArgs = prog.args.slice(gitSubIdx + 1);
-              const READONLY_CONFIG_LONG_SPECS: ReadonlyArray<readonly [string, number]> = [
-                ['--list', 4],
-                ['--get', 4],
-                ['--get-all', 4],
-                ['--get-regexp', 4],
-                ['--get-urlmatch', 4],
-                ['--get-color', 4],
-                ['--get-colorbool', 4],
-                ['--help', 3],
-              ];
-              const MUTATING_CONFIG_LONG_SPECS: ReadonlyArray<readonly [string, number]> = [
-                ['--add', 4],
-                ['--replace-all', 5],
-                ['--unset', 4],
-                ['--unset-all', 8],
-                ['--rename-section', 5],
-                ['--remove-section', 5],
-                ['--edit', 3],
-              ];
-              const VALUE_CONFIG_LONG_SPECS: ReadonlyArray<readonly [string, number]> = [
-                ['--file', 4],
-                ['--blob', 4],
-                ['--type', 3],
-                ['--default', 3],
-                ['--comment', 3],
-                ['--value', 3],
-                ['--url', 4],
-                ['--get-color', 10],
-                ['--get-colorbool', 10],
-                ['--get-urlmatch', 10],
-              ];
-              const BOOL_CONFIG_LONG_FLAGS = new Set([
-                '--global', '--system', '--local', '--worktree', '--list', '--get', '--get-all',
-                '--get-regexp', '--null', '--includes', '--no-includes', '--show-origin',
-                '--show-scope', '--name-only', '--fixed-value', '--bool', '--int',
-                '--bool-or-int', '--path', '--expiry-date', '--help',
-              ]);
               let hasReadOnlyFlag = false;
               let hasMutatingFlag = false;
               let cfgAfterDash = false;
@@ -716,13 +685,13 @@ export function detectRunByItselfMutation(
                 prevCfgFlagCouldTakeValue = false;
                 if (!cfgAfterDash && ca.startsWith('-') && ca.length > 1) {
                   if (ca.startsWith('--')) {
-                    if (MUTATING_CONFIG_LONG_SPECS.some(([full, min]) => matchesBoolLongOpt(ca, full, min))) {
+                    if (GIT_CONFIG_MUTATING_LONG_SPECS.some(([full, min]) => matchesBoolLongOpt(ca, full, min))) {
                       hasMutatingFlag = true;
                       continue;
                     }
-                    if (READONLY_CONFIG_LONG_SPECS.some(([full, min]) => matchesBoolLongOpt(ca, full, min))) {
+                    if (GIT_CONFIG_READONLY_LONG_SPECS.some(([full, min]) => matchesBoolLongOpt(ca, full, min))) {
                       hasReadOnlyFlag = true;
-                      const matchedRoVal = VALUE_CONFIG_LONG_SPECS.map(([full, min]) => matchLongOpt(ca, full, min)).find((m) => m !== null);
+                      const matchedRoVal = GIT_CONFIG_VALUE_LONG_SPECS.map(([full, min]) => matchLongOpt(ca, full, min)).find((m) => m !== null);
                       if (matchedRoVal && !matchedRoVal.hasEq && ci + 1 < configArgs.length) {
                         ci += 1;
                       }
@@ -738,14 +707,14 @@ export function detectRunByItselfMutation(
                       }
                       continue;
                     }
-                    const matchedVal = VALUE_CONFIG_LONG_SPECS.map(([full, min]) => matchLongOpt(ca, full, min)).find((m) => m !== null);
+                    const matchedVal = GIT_CONFIG_VALUE_LONG_SPECS.map(([full, min]) => matchLongOpt(ca, full, min)).find((m) => m !== null);
                     if (matchedVal) {
                       if (!matchedVal.hasEq && ci + 1 < configArgs.length) {
                         ci += 1;
                       }
                       continue;
                     }
-                    if (!ca.includes('=') && !BOOL_CONFIG_LONG_FLAGS.has(ca)) {
+                    if (!ca.includes('=') && !GIT_CONFIG_BOOL_LONG_FLAGS.has(ca)) {
                       prevCfgFlagCouldTakeValue = true;
                     }
                     continue;
@@ -818,6 +787,7 @@ export function detectRunByItselfMutation(
             const allExplicitOutputs: Array<{ readonly value: string; readonly built: boolean }> = [];
             const allUrls: string[] = [];
             let afterDoubleDash = false;
+            let prevCurlFlagCouldTakeValue = false;
             const flushCurlBlock = (): void => {
               expandCurlBlockTargets(explicitOutputs, urls, remoteName, outputDir, cwd, pushTarget);
               allExplicitOutputs.push(...explicitOutputs);
@@ -828,14 +798,17 @@ export function detectRunByItselfMutation(
               explicitOutputs = [];
               urls = [];
               afterDoubleDash = false;
+              prevCurlFlagCouldTakeValue = false;
             };
             for (let i = 0; i < prog.args.length; i += 1) {
               const a = prog.args[i]!;
               const built = Boolean(prog.words[i + 1]?.built);
               if (!afterDoubleDash && a === '--') {
+                if (prevCurlFlagCouldTakeValue) { prevCurlFlagCouldTakeValue = false; continue; }
                 afterDoubleDash = true;
                 continue;
               }
+              prevCurlFlagCouldTakeValue = false;
               if (!afterDoubleDash && (a === '--next' || a === '-:')) {
                 flushCurlBlock();
                 continue;
@@ -846,6 +819,7 @@ export function detectRunByItselfMutation(
               }
               const curlFailClosed = matchCurlFailClosedFlag(a);
               if (curlFailClosed) return curlFailClosed;
+              if (a === '--remote-header-name') return 'curl --remote-header-name writes server-controlled filename';
               const curlSideOpt = matchCurlSideOutputLongOpt(a);
               if ((a === '--output' && prog.args[i + 1] !== undefined) || a.startsWith('--output=')) {
                 const isEq = a.startsWith('--output=');
@@ -873,10 +847,16 @@ export function detectRunByItselfMutation(
                 urls.push(a.startsWith('--url=') ? a.slice('--url='.length) : prog.args[++i]!);
               } else if (a === '--remote-name' || a === '--remote-name-all') {
                 remoteName = true;
+              } else if (a.startsWith('--')) {
+                if (!a.includes('=')) {
+                  if (CURL_LONG_VALUE_FLAGS.has(a)) { if (prog.args[i + 1] !== undefined) i += 1; }
+                  else if (!CURL_SAFE_BOOL_LONG_FLAGS.has(a) && !a.startsWith('--no-')) prevCurlFlagCouldTakeValue = true;
+                }
               } else if (!a.startsWith('--') && a.length > 1) {
                 for (let j = 1; j < a.length; j += 1) {
                   const ch = a[j]!;
                   if (ch === 'K') return 'curl -K (config file)';
+                  if (ch === 'J') return 'curl -J (remote-header-name) writes server-controlled filename';
                   if (ch === 'o') {
                     const attached = a.slice(j + 1);
                     if (attached.length > 0) {
@@ -914,6 +894,10 @@ export function detectRunByItselfMutation(
                     if (j === a.length - 1 && prog.args[i + 1]) i += 1;
                     break;
                   }
+                  if (!CURL_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+                    if (j === a.length - 1) prevCurlFlagCouldTakeValue = true;
+                    continue;
+                  }
                 }
               }
             }
@@ -928,19 +912,30 @@ export function detectRunByItselfMutation(
             const outputDirs: Array<{ readonly value: string; readonly built: boolean }> = [];
             const urls: string[] = [];
             let afterDoubleDash = false;
+            let prevWgetFlagCouldTakeValue = false;
             for (let i = 0; i < prog.args.length; i += 1) {
               const a = prog.args[i]!;
               const built = Boolean(prog.words[i + 1]?.built);
               if (!afterDoubleDash && a === '--') {
+                if (prevWgetFlagCouldTakeValue) { prevWgetFlagCouldTakeValue = false; continue; }
                 afterDoubleDash = true;
                 continue;
               }
+              prevWgetFlagCouldTakeValue = false;
               if (afterDoubleDash || !a.startsWith('-') || a === '-') {
                 urls.push(a);
                 continue;
               }
               const wgetFailClosed = matchWgetFailClosedFlag(a);
               if (wgetFailClosed) return wgetFailClosed;
+              if (
+                matchesBoolLongOpt(a, '--content-disposition', 10)
+                || matchesBoolLongOpt(a, '--trust-server-names', 4)
+                || matchesBoolLongOpt(a, '--recursive', 5)
+                || matchesBoolLongOpt(a, '--mirror', 4)
+              ) {
+                return `wget ${a} writes server-controlled or recursive filenames`;
+              }
               const wgetOutOpt = matchLongOpt(a, '--output-document', 10);
               const wgetDirOpt = matchLongOpt(a, '--directory-prefix', 5);
               const wgetSideOpt = matchWgetSideOutputLongOpt(a);
@@ -948,6 +943,7 @@ export function detectRunByItselfMutation(
               const applyWgetExec = (dirVal: string, dirBuilt: boolean): string | undefined => {
                 const ex = inspectWgetExecuteDirective(dirVal, dirBuilt);
                 if (ex.failClosedReason) return ex.failClosedReason;
+                if (ex.dynamicWrite) return 'wget -e dynamic server-controlled write';
                 if (ex.spiderOverride !== undefined) isSpider = ex.spiderOverride;
                 if (ex.outputToStdout) outputToStdout = true;
                 if (ex.hasExplicitOutput) hasExplicitOutput = true;
@@ -993,8 +989,11 @@ export function detectRunByItselfMutation(
                 const val = wgetExecOpt.hasEq ? (wgetExecOpt.eqValue ?? '') : prog.args[++i]!;
                 const hit = applyWgetExec(val, valBuilt);
                 if (hit) return hit;
-              } else if (WGET_LONG_VALUE_FLAGS.has(a) && prog.args[i + 1]) {
-                i += 1;
+              } else if (a.startsWith('--')) {
+                if (!a.includes('=')) {
+                  if (WGET_LONG_VALUE_FLAGS.has(a)) { if (prog.args[i + 1] !== undefined) i += 1; }
+                  else if (!WGET_SAFE_BOOL_LONG_FLAGS.has(a)) prevWgetFlagCouldTakeValue = true;
+                }
               } else if (!a.startsWith('--') && a.length > 1) {
                 for (let j = 1; j < a.length; j += 1) {
                   const ch = a[j]!;
@@ -1024,9 +1023,8 @@ export function detectRunByItselfMutation(
                     if (target) outputDirs.push({ value: target, built: targetBuilt });
                     break;
                   }
-                  if (ch === 'i') {
-                    return 'wget -i (input file)';
-                  }
+                  if (ch === 'i') return 'wget -i (input file)';
+                  if (ch === 'r' || ch === 'm') return `wget -${ch} writes recursive server-controlled filenames`;
                   if (ch === 'e') {
                     const attached = a.slice(j + 1);
                     const valBuilt = attached.length > 0 ? built : Boolean(prog.words[i + 2]?.built);
@@ -1040,6 +1038,10 @@ export function detectRunByItselfMutation(
                   if (WGET_SHORT_VALUE_FLAGS.has(ch)) {
                     if (j === a.length - 1 && prog.args[i + 1]) i += 1;
                     break;
+                  }
+                  if (!WGET_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+                    if (j === a.length - 1) prevWgetFlagCouldTakeValue = true;
+                    continue;
                   }
                 }
               }
@@ -1067,13 +1069,16 @@ export function detectRunByItselfMutation(
             const outputFiles: Array<{ readonly value: string; readonly built: boolean }> = [];
             let isDryRun = false;
             let afterDoubleDash = false;
+            let prevPatchFlagCouldTakeValue = false;
             for (let i = 0; i < prog.args.length; i += 1) {
               const a = prog.args[i]!;
               const built = Boolean(prog.words[i + 1]?.built);
               if (!afterDoubleDash && a === '--') {
+                if (prevPatchFlagCouldTakeValue) { prevPatchFlagCouldTakeValue = false; continue; }
                 afterDoubleDash = true;
                 continue;
               }
+              prevPatchFlagCouldTakeValue = false;
               if (afterDoubleDash || !a.startsWith('-')) {
                 positionalFiles.push({ value: a, built });
                 pushTarget(a, built);
@@ -1106,8 +1111,14 @@ export function detectRunByItselfMutation(
                   patchDirs.push({ value: dir, built });
                   pushTarget(dir, built);
                 }
-              } else if (PATCH_LONG_VALUE_SPECS.some(([full, min]) => matchesBoolLongOpt(a, full, min)) && prog.args[i + 1] !== undefined) {
-                i += 1;
+              } else if (a.startsWith('--')) {
+                if (!a.includes('=')) {
+                  if (PATCH_LONG_VALUE_SPECS.some(([full, min]) => matchesBoolLongOpt(a, full, min))) {
+                    if (prog.args[i + 1] !== undefined) i += 1;
+                  } else if (!PATCH_SAFE_BOOL_LONG_FLAGS.has(a)) {
+                    prevPatchFlagCouldTakeValue = true;
+                  }
+                }
               } else if (!a.startsWith('--') && a.length > 1) {
                 for (let j = 1; j < a.length; j += 1) {
                   const ch = a[j]!;
@@ -1132,7 +1143,10 @@ export function detectRunByItselfMutation(
                     if (j === a.length - 1 && prog.args[i + 1]) i += 1;
                     break;
                   }
-                  if (!/[A-Za-z]/.test(ch)) break;
+                  if (!PATCH_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+                    if (j === a.length - 1) prevPatchFlagCouldTakeValue = true;
+                    continue;
+                  }
                 }
               }
             }
@@ -1150,23 +1164,6 @@ export function detectRunByItselfMutation(
               pushTarget(cwd, false);
             }
           } else if (p === 'tar' || p === 'gtar' || p === 'bsdtar') {
-            const TAR_SHORT_VALUE_CHARS = new Set(['f', 'T', 'X', 'b', 'V', 'L', 'F', 'K', 'N', 'H', 'g', 'I']);
-            const TAR_BOOL_LONG_FLAGS = new Set([
-              '--gzip', '--gunzip', '--ungzip', '--bzip2', '--xz', '--lzip', '--lzma', '--lzop', '--zstd',
-              '--auto-compress', '--no-auto-compress', '--compress', '--uncompress', '--verbose',
-              '--preserve-permissions', '--same-permissions', '--same-owner', '--no-same-owner',
-              '--no-same-permissions', '--numeric-owner', '--keep-old-files', '--skip-old-files',
-              '--overwrite', '--unlink-first', '--recursive-unlink', '--remove-files', '--dereference',
-              '--hard-dereference', '--one-file-system', '--sparse', '--to-stdout', '--force-local',
-              '--help', '--version',
-            ]);
-            const TAR_VAL_LONG_FLAGS = new Set([
-              '--exclude', '--exclude-from', '--files-from', '--strip-components', '--strip',
-              '--transform', '--xform', '--format', '--blocking-factor', '--record-size',
-              '--tape-length', '--label', '--newer', '--after-date', '--newer-mtime', '--mtime',
-              '--owner', '--group', '--mode', '--sort', '--quoting-style', '--add-file',
-              '--starting-file', '--listed-incremental', '--level', '--suffix', '--warning',
-            ]);
             let isList = false;
             let isCreate = false;
             let isExtract = false;
@@ -1195,7 +1192,7 @@ export function detectRunByItselfMutation(
                     if (archive !== '-') archiveFiles.push({ value: archive, built: Boolean(prog.words[cursor + 1]?.built) });
                     cursor += 1;
                   }
-                } else if (TAR_SHORT_VALUE_CHARS.has(ch)) {
+                } else if (TAR_MUTATION_SHORT_VALUE_CHARS.has(ch)) {
                   if (cursor < prog.args.length) cursor += 1;
                 }
               }
@@ -1238,9 +1235,9 @@ export function detectRunByItselfMutation(
                 if (archive && archive !== '-') archiveFiles.push({ value: archive, built });
               } else if (a.startsWith('--')) {
                 if (!a.includes('=')) {
-                  if (TAR_VAL_LONG_FLAGS.has(a)) {
+                  if (TAR_MUTATION_VAL_LONG_FLAGS.has(a)) {
                     if (prog.args[i + 1] !== undefined) i += 1;
-                  } else if (!TAR_BOOL_LONG_FLAGS.has(a)) {
+                  } else if (!TAR_MUTATION_BOOL_LONG_FLAGS.has(a)) {
                     prevTarFlagCouldTakeValue = true;
                   }
                 }
@@ -1278,7 +1275,7 @@ export function detectRunByItselfMutation(
                     }
                     break;
                   }
-                  if (TAR_SHORT_VALUE_CHARS.has(ch)) {
+                  if (TAR_MUTATION_SHORT_VALUE_CHARS.has(ch)) {
                     if (j === a.length - 1 && prog.args[i + 1]) i += 1;
                     break;
                   }
@@ -1298,16 +1295,15 @@ export function detectRunByItselfMutation(
             }
           } else if (p === 'unzip') {
             let isReadOnlyUnzip = false;
+            let sawArchiveOrExclude = false;
             const extractDirs: Array<{ readonly value: string; readonly built: boolean }> = [];
             let afterDoubleDash = false;
             for (let i = 0; i < prog.args.length; i += 1) {
               const a = prog.args[i]!;
               const built = Boolean(prog.words[i + 1]?.built);
-              if (!afterDoubleDash && a === '--') {
-                afterDoubleDash = true;
-                continue;
-              }
-              if (afterDoubleDash || !a.startsWith('-') || a === '-') continue;
+              if (!afterDoubleDash && a === '--') { afterDoubleDash = true; sawArchiveOrExclude = true; continue; }
+              if (afterDoubleDash || !a.startsWith('-') || a === '-') { sawArchiveOrExclude = true; continue; }
+              if (a === '-x') { sawArchiveOrExclude = true; continue; }
               if (a === '-d' && prog.args[i + 1] !== undefined) {
                 const nextIdx = ++i;
                 extractDirs.push({ value: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
@@ -1316,21 +1312,20 @@ export function detectRunByItselfMutation(
               if (!a.startsWith('--') && a.length > 1) {
                 for (let j = 1; j < a.length; j += 1) {
                   const ch = a[j]!;
-                  if (ch === 'l' || ch === 'Z' || ch === 't' || ch === 'v' || ch === 'p') {
+                  if (!sawArchiveOrExclude && !built && (ch === 'l' || ch === 'Z' || ch === 't' || ch === 'v' || ch === 'p')) {
                     isReadOnlyUnzip = true;
                     continue;
                   }
                   if (ch === 'd') {
                     const attached = a.slice(j + 1);
-                    if (attached.length > 0) {
-                      extractDirs.push({ value: attached, built });
-                    } else if (prog.args[i + 1] !== undefined) {
+                    if (attached.length > 0) extractDirs.push({ value: attached, built });
+                    else if (prog.args[i + 1] !== undefined) {
                       const nextIdx = ++i;
                       extractDirs.push({ value: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
                     }
                     break;
                   }
-                  if (ch === 'P') {
+                  if (ch === 'P' || ch === 'O' || ch === 'I') {
                     if (j === a.length - 1 && prog.args[i + 1]) i += 1;
                     break;
                   }
@@ -1400,13 +1395,16 @@ export function detectRunByItselfMutation(
             const explicitTargetDirs: Array<{ readonly value: string; readonly built: boolean }> = [];
             const positionals: Array<{ readonly value: string; readonly built: boolean }> = [];
             let afterDoubleDash = false;
+            let prevCopyFlagCouldTakeValue = false;
             for (let i = 0; i < prog.args.length; i += 1) {
               const a = prog.args[i]!;
               const built = Boolean(prog.words[i + 1]?.built);
               if (!afterDoubleDash && a === '--') {
+                if (prevCopyFlagCouldTakeValue) { prevCopyFlagCouldTakeValue = false; continue; }
                 afterDoubleDash = true;
                 continue;
               }
+              prevCopyFlagCouldTakeValue = false;
               if (afterDoubleDash || !a.startsWith('-')) {
                 positionals.push({ value: a, built });
                 pushTarget(a, built);
@@ -1420,10 +1418,7 @@ export function detectRunByItselfMutation(
               const eq = a.indexOf('=');
               if (targetDirOpt !== null && targetDirOpt.hasEq) {
                 const dir = targetDirOpt.eqValue ?? '';
-                if (dir) {
-                  explicitTargetDirs.push({ value: dir, built });
-                  pushTarget(dir, built);
-                }
+                if (dir) { explicitTargetDirs.push({ value: dir, built }); pushTarget(dir, built); }
               } else if (targetDirOpt !== null && !targetDirOpt.hasEq && prog.args[i + 1] !== undefined) {
                 const nextIdx = ++i;
                 const dir = prog.args[nextIdx]!;
@@ -1455,6 +1450,8 @@ export function detectRunByItselfMutation(
                 }
               } else if (eq > 0 && eq < a.length - 1) {
                 pushTarget(a.slice(eq + 1), built);
+              } else if (a.startsWith('--') && eq < 0 && a !== '--archive' && a !== '--recursive' && a !== '--force' && a !== '--verbose' && a !== '--interactive' && a !== '--no-clobber' && a !== '--update') {
+                prevCopyFlagCouldTakeValue = true;
               }
             }
             const targetDirs: Array<{ readonly value: string; readonly built: boolean }> = explicitTargetDirs.length > 0

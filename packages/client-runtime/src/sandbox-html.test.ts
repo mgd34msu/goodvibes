@@ -109,6 +109,9 @@ describe('shared WHATWG HTML5 sandbox-html hardening', () => {
     expect(MCP_APPS_OPAQUE_CSP).toContain("frame-src 'none'");
     expect(MCP_APPS_OPAQUE_CSP).toContain("form-action 'none'");
     expect(MCP_APPS_OPAQUE_CSP).toContain("base-uri 'none'");
+    expect(MCP_APPS_OPAQUE_CSP).toContain(
+      "frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://tauri.localhost https://tauri.localhost tauri://localhost",
+    );
     expect(MCP_APPS_OPAQUE_CSP).not.toContain('allow-same-origin');
     expect(MCP_APPS_OPAQUE_CSP).not.toContain('allow-top-navigation');
 
@@ -118,6 +121,9 @@ describe('shared WHATWG HTML5 sandbox-html hardening', () => {
     expect(PLUGIN_PANEL_HTML_SANDBOX_CSP).toContain("frame-src 'none'");
     expect(PLUGIN_PANEL_HTML_SANDBOX_CSP).toContain("form-action 'none'");
     expect(PLUGIN_PANEL_HTML_SANDBOX_CSP).toContain("base-uri 'none'");
+    expect(PLUGIN_PANEL_HTML_SANDBOX_CSP).toContain(
+      "frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://tauri.localhost https://tauri.localhost tauri://localhost",
+    );
   });
 
   test('preserves valid DOCTYPE at byte 0, strips malformed DOCTYPE, and places CSP + bootstrap first in <head>', () => {
@@ -206,6 +212,59 @@ describe('shared WHATWG HTML5 sandbox-html hardening', () => {
       }
       const directOut = stripDangerousSandboxedHtml(payload);
       assertCleanParsedAstBothModes(directOut, {});
+    }
+  });
+
+  test('eliminates single-, double-, and triple-encoded <noscript> entity mXSS across all 3 entrypoints and both scripting modes', () => {
+    const token = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const encodedTagVariants: readonly string[] = [
+      // Single-encoded (no breakout and with </noscript> breakout)
+      '&lt;meta http-equiv="refresh" content="0;url=https://evil.example/ns-1-meta"&gt;',
+      '&lt;/noscript&gt;&lt;meta http-equiv="refresh" content="0;url=https://evil.example/ns-1-meta-brk"&gt;',
+      '&lt;base href="https://evil.example/ns-1-base"&gt;',
+      '&lt;/noscript&gt;&lt;base href="https://evil.example/ns-1-base-brk"&gt;',
+      // Double-encoded (no breakout and with </noscript> breakout)
+      '&amp;lt;meta http-equiv="refresh" content="0;url=https://evil.example/ns-2-meta"&amp;gt;',
+      '&amp;lt;/noscript&amp;gt;&amp;lt;meta http-equiv="refresh" content="0;url=https://evil.example/ns-2-meta-brk"&amp;gt;',
+      '&amp;lt;base href="https://evil.example/ns-2-base"&amp;gt;',
+      '&amp;lt;/noscript&amp;gt;&amp;lt;base href="https://evil.example/ns-2-base-brk"&amp;gt;',
+      // Triple-encoded (no breakout and with </noscript> breakout)
+      '&amp;amp;lt;meta http-equiv="refresh" content="0;url=https://evil.example/ns-3-meta"&amp;amp;gt;',
+      '&amp;amp;lt;/noscript&amp;amp;gt;&amp;amp;lt;meta http-equiv="refresh" content="0;url=https://evil.example/ns-3-meta-brk"&amp;amp;gt;',
+      '&amp;amp;lt;base href="https://evil.example/ns-3-base"&amp;amp;gt;',
+      '&amp;amp;lt;/noscript&amp;amp;gt;&amp;amp;lt;base href="https://evil.example/ns-3-base-brk"&amp;amp;gt;',
+    ];
+
+    const containers: ReadonlyArray<(inner: string) => string> = [
+      (inner) => `<body><noscript>${inner}</noscript></body>`,
+      (inner) => `<svg><foreignObject><noscript>${inner}</noscript></foreignObject></svg>`,
+      (inner) => `<template><noscript>${inner}</noscript></template>`,
+    ];
+
+    for (const variant of encodedTagVariants) {
+      for (const wrap of containers) {
+        const payload = wrap(variant);
+        for (const allowInlineScripts of [true, false]) {
+          const expectedCsp = buildSandboxedSrcDocCsp({ allowInlineScripts });
+          const srcDocOut = hardenSandboxedSrcDocHtml(payload, {
+            allowInlineScripts,
+            ...(allowInlineScripts ? { navigationRevokeToken: token } : {}),
+          });
+          assertCleanParsedAstBothModes(srcDocOut, {
+            expectedCsp,
+            ...(allowInlineScripts ? { expectNavToken: token } : {}),
+          });
+        }
+
+        const servedOut = hardenMcpAppServedHtml(payload, token);
+        assertCleanParsedAstBothModes(servedOut, {
+          expectNavToken: token,
+          expectFirstHeadTag: 'script',
+        });
+
+        const strippedOut = stripDangerousSandboxedHtml(payload);
+        assertCleanParsedAstBothModes(strippedOut, {});
+      }
     }
   });
 

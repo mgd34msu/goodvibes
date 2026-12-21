@@ -1,10 +1,13 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import {
   createInitialClientState,
   GoodVibesClient,
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
-import type { CheckpointRecord, OneUseSecretPromptRecord } from '@goodvibes/contracts';
+import type { CheckpointRecord, OneUseSecretPromptRecord, SessionEvent } from '@goodvibes/contracts';
 import {
   createBuiltinSlashCommands,
   type SlashCommandContext,
@@ -17,10 +20,13 @@ import { isStreamingOnlyStateDelta } from './tui/frame-scheduler.ts';
 import {
   extractMcpAppUiUri,
   formatMcpAppTextFallback,
+  handleTuiSessionControlEvent,
   inspectMcpAppResourceFallback,
   MaskedSecretPromptController,
   parseMcpServerNameFromToolName,
 } from './tui/secret-prompt-handler.ts';
+import { resolveTuiTheme } from './tui/themes.ts';
+import { createInitialTuiState, type TuiSessionActions } from './tui/tui-state.ts';
 
 interface RecordedRpc {
   readonly method: string;
@@ -398,5 +404,111 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt & MCP App fall
     expect(isStreamingOnlyStateDelta(base, withPrompt, 'sess_1')).toBe(false);
     expect(isStreamingOnlyStateDelta(base, withSuspended, 'sess_1')).toBe(false);
     expect(isStreamingOnlyStateDelta(base, withSignal, 'sess_1')).toBe(false);
+  });
+
+  test('handleTuiSessionControlEvent sanitizes ANSI/OSC/BiDi sequences in turn.resumed resumedBy and sibling control events', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'gv-cli-secret-prompt-'));
+    try {
+      const session = {
+        id: 'sess_ctrl_1',
+        projectId: 'proj_a',
+        title: 'Control event sanitization',
+        driverId: 'native' as const,
+        status: 'idle' as const,
+        activeTurnId: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+      };
+      const state: ClientRuntimeState = {
+        ...createInitialClientState(),
+        sessions: [session],
+      };
+      const client = new StubGoodVibesClient(state, () => ({ ok: true }));
+      const tui = createInitialTuiState({
+        client,
+        cwd: tempDir,
+        dataDir: tempDir,
+        cliVersion: '4.0.0-test',
+        initialSession: session,
+        initialAgentPaneOpen: false,
+        initialThemeId: 'default',
+        initialModeOverride: undefined,
+        noColor: true,
+        quiet: false,
+        verbose: false,
+        toolCount: 0,
+        initialHistory: [],
+        commands: [],
+        slashMap: new Map(),
+        getEffectiveTheme: (id) => resolveTuiTheme(id),
+        executeLine: async () => {},
+        writeStdout: () => {},
+      });
+      const actions: TuiSessionActions = {
+        renderNow: () => {},
+        setTransientStatus: () => {},
+        syncSpinner: () => {},
+        stopSubscriptionPoll: () => {},
+        cancelSubscriptionAuth: () => {},
+        closeModal: () => {},
+        openWorkspaceModal: async () => {},
+        openShortcutsModal: () => {},
+        openApprovalDetailModal: () => {},
+        applyAutonomyLevel: async () => {},
+        triggerModelWorkspaceRefresh: () => {},
+        loadProvidersForModal: async () => [],
+        startSubscriptionAuthFlow: () => {},
+        refreshGitDirty: () => {},
+        refreshAutonomyFallback: () => {},
+        resyncActiveSession: () => {},
+        setThemeId: () => {},
+        setSessionId: () => {},
+        executeSlashLine: async () => {},
+        runWithSuspendedTty: (fn) => { fn(); },
+        completeComposerToken: () => {},
+        submitPromptText: () => {},
+        submitComposer: () => {},
+        openCommandPalette: async () => {},
+        openHistorySearch: async () => {},
+        openBlockActionsModal: async () => {},
+        openExternalEditorNow: () => {},
+        copyActiveSelection: () => false,
+      };
+
+      // Untrusted remote wire payload with ANSI CSI, OSC 52, and BiDi override in `resumedBy`
+      const maliciousResumedEvent: SessionEvent = JSON.parse(
+        JSON.stringify({
+          type: 'turn.resumed',
+          sessionId: 'sess_ctrl_1',
+          turnId: 'turn_1',
+          suspensionId: 'susp_1',
+          resumedBy: '\u001b]52;c;ZXZpbA==\u0007\u001b[31mmanual\u202e\u001b[0m',
+        }),
+      );
+      expect(handleTuiSessionControlEvent(tui, actions, maliciousResumedEvent)).toBe(true);
+
+      // Control-only resumedBy strips cleanly without empty parentheses or raw ESC bytes
+      const controlOnlyResumedEvent: SessionEvent = JSON.parse(
+        JSON.stringify({
+          type: 'turn.resumed',
+          sessionId: 'sess_ctrl_1',
+          turnId: 'turn_1',
+          suspensionId: 'susp_2',
+          resumedBy: '\u001b]0;pwned\u0007\u001b[2J',
+        }),
+      );
+      expect(handleTuiSessionControlEvent(tui, actions, controlOnlyResumedEvent)).toBe(true);
+
+      const transcriptText = tui.transcriptLines.join('\n');
+      expect(transcriptText).toContain('[Turn resumed (manual)]');
+      expect(transcriptText).toContain('[Turn resumed]');
+      expect(transcriptText).not.toContain('()');
+      expect(transcriptText).not.toContain('\u001b');
+      expect(transcriptText).not.toContain('\u0007');
+      expect(transcriptText).not.toContain('\u202e');
+      expect(transcriptText).not.toContain('ZXZpbA==');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

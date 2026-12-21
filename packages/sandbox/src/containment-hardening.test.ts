@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join, win32 } from 'node:path';
 import { ancestorChain } from './fs-safety.ts';
+import { isDisallowedWindowsUncHostOrShare } from './paths.ts';
 import {
   assertSafeWorkspaceDir,
   buildAppContainerWorkspaceAclSpec,
@@ -2280,5 +2281,33 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       else process.env['DOCKER_CONFIG'] = origDocker;
       rmSync(base, { recursive: true, force: true });
     }
+  });
+
+  test('isDisallowedWindowsUncHostOrShare blocks canonical and alternate IPv4/IPv6 loopback and unspecified encodings', () => {
+    for (const server of [
+      '--0001.ipv6-literal.net',
+      '0-0--1.ipv6-literal.net',
+      '0-0-0-0-0-ffff-7f00-0001.ipv6-literal.net',
+      '--127.0.0.1.ipv6-literal.net',
+      '--1seth0.ipv6-literal.net',
+      '017700000001',
+      '0x0',
+      '0.0',
+      '127.0x0.0.1',
+      '::0001',
+      '0:0:0:0:0:ffff:7f00:0001',
+      '::127.0.0.1',
+      '::0.0.0.1',
+      '::ffff:0.0.0.0',
+    ]) {
+      expect(isDisallowedWindowsUncHostOrShare(server, 'share'), `expected disallowed UNC server: ${server}`).toBe(true);
+    }
+
+    // Benign remote non-loopback UNC servers with non-admin shares remain allowed
+    expect(isDisallowedWindowsUncHostOrShare('fileserver.corp.example', 'share')).toBe(false);
+    expect(isDisallowedWindowsUncHostOrShare('192.168.1.50', 'share')).toBe(false);
+    expect(isDisallowedWindowsUncHostOrShare('2001-db8--1.ipv6-literal.net', 'share')).toBe(false);
+    // Administrative `$` shares remain blocked even on remote servers
+    expect(isDisallowedWindowsUncHostOrShare('fileserver.corp.example', 'C$')).toBe(true);
   });
 });

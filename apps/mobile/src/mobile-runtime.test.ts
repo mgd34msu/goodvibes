@@ -437,9 +437,11 @@ describe('MobilePhoneNodeBridge & Live Activity state', () => {
     for (const fn of listeners) fn(customEnvelope);
     await Promise.resolve();
     await Promise.resolve();
-    expect(rpcCalls.length).toBe(1);
-    expect(rpcCalls[0]?.method).toBe('phone.commandResult');
-    expect(rpcCalls[0]?.params).toEqual({
+    const pendingDrainCalls = rpcCalls.filter((c) => c.method === 'phone.pendingCommands');
+    expect(pendingDrainCalls).toEqual([{ method: 'phone.pendingCommands', params: { deviceId: 'dev_phone_42' } }]);
+    const resultCalls = rpcCalls.filter((c) => c.method === 'phone.commandResult');
+    expect(resultCalls.length).toBe(1);
+    expect(resultCalls[0]?.params).toEqual({
       commandId: 'phcmd_live_1',
       deviceId: 'dev_phone_42',
       ok: true,
@@ -447,6 +449,148 @@ describe('MobilePhoneNodeBridge & Live Activity state', () => {
     });
 
     detach();
+  });
+
+  test('drainPending and attach automatically drain queued phone.pendingCommands, deduplicate live events, enforce grants/expiry, and report phone.commandResult', async () => {
+    const listeners = new Set<(env: unknown) => void>();
+    const rpcCalls: Array<{ method: string; params: unknown }> = [];
+    let locationCalls = 0;
+    let cameraCalls = 0;
+    const now = 1_700_000_050_000;
+
+    const queuedCommands: readonly Record<string, unknown>[] = [
+      {
+        event: 'phone.command',
+        commandId: 'phcmd_q_allow',
+        deviceId: 'dev_mobile_drain',
+        command: 'location.get',
+        expiresAtMs: now + 30_000,
+      },
+      {
+        event: 'phone.command',
+        commandId: 'phcmd_q_deny',
+        deviceId: 'dev_mobile_drain',
+        command: 'camera.capture',
+        expiresAtMs: now + 30_000,
+      },
+      {
+        event: 'phone.command',
+        commandId: 'phcmd_q_expired',
+        deviceId: 'dev_mobile_drain',
+        command: 'location.get',
+        expiresAtMs: now - 1_000,
+      },
+      {
+        event: 'phone.command',
+        commandId: 'phcmd_q_other_device',
+        deviceId: 'dev_other_phone',
+        command: 'location.get',
+        expiresAtMs: now + 30_000,
+      },
+    ];
+
+    let resolveThirdResult: (() => void) | undefined;
+    const thirdResultReported = new Promise<void>((resolve) => {
+      resolveThirdResult = resolve;
+    });
+
+    const client: MobilePhoneNodeClient = {
+      subscribeEvents(fn) {
+        listeners.add(fn);
+        return () => { listeners.delete(fn); };
+      },
+      async call<TResult = unknown>(method: string, params?: unknown): Promise<TResult> {
+        rpcCalls.push({ method, params });
+        if (method === 'phone.pendingCommands') {
+          return { commands: queuedCommands } as TResult;
+        }
+        if (method === 'phone.commandResult' && rpcCalls.filter((c) => c.method === 'phone.commandResult').length >= 3) {
+          resolveThirdResult?.();
+        }
+        return { ok: true } as TResult;
+      },
+    };
+
+    const bridge = new MobilePhoneNodeBridge({
+      deviceId: 'dev_mobile_drain',
+      initialGrants: {
+        location: 'allow',
+        camera: 'deny',
+      },
+      nowFn: () => now,
+      capabilities: {
+        getLocation: async () => {
+          locationCalls += 1;
+          return { latitude: 40.7128, longitude: -74.006 };
+        },
+        captureCamera: async () => {
+          cameraCalls += 1;
+          return { ok: true };
+        },
+      },
+    });
+
+    // Attach triggers automatic `phone.pendingCommands` drain
+    const detach = bridge.attach(client);
+    await thirdResultReported;
+
+    expect(rpcCalls[0]).toEqual({
+      method: 'phone.pendingCommands',
+      params: { deviceId: 'dev_mobile_drain' },
+    });
+    expect(locationCalls).toBe(1);
+    expect(cameraCalls).toBe(0);
+
+    const results = rpcCalls
+      .filter((c) => c.method === 'phone.commandResult')
+      .map((c) => c.params as { readonly commandId: string; readonly deviceId?: string; readonly ok: boolean; readonly error?: string; readonly output?: unknown });
+    expect(results).toHaveLength(3);
+    expect(results[0]).toEqual({
+      commandId: 'phcmd_q_allow',
+      deviceId: 'dev_mobile_drain',
+      ok: true,
+      output: { latitude: 40.7128, longitude: -74.006 },
+    });
+    expect(results[1]?.commandId).toBe('phcmd_q_deny');
+    expect(results[1]?.ok).toBe(false);
+    expect(results[1]?.error).toMatch(/denied/i);
+    expect(results[2]?.commandId).toBe('phcmd_q_expired');
+    expect(results[2]?.ok).toBe(false);
+    expect(results[2]?.error).toMatch(/expired/i);
+
+    // Live replay of an already-drained commandId is deduplicated
+    for (const fn of listeners) {
+      fn({
+        seq: 99,
+        ts: now,
+        event: {
+          type: 'phone.command',
+          commandId: 'phcmd_q_allow',
+          deviceId: 'dev_mobile_drain',
+          command: 'location.get',
+        },
+      });
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(locationCalls).toBe(1);
+    expect(rpcCalls.filter((c) => c.method === 'phone.commandResult')).toHaveLength(3);
+
+    // Direct drainPending returns 0 when all commands are already deduplicated
+    expect(await bridge.drainPending(client)).toBe(0);
+    detach();
+
+    // Error resilience: attach never throws synchronously or causes unhandled rejection when phone.pendingCommands fails
+    const failingClient: MobilePhoneNodeClient = {
+      subscribeEvents: () => () => {},
+      call: async () => {
+        throw new Error('daemon temporarily offline');
+      },
+    };
+    const detachFailing = bridge.attach(failingClient);
+    await Promise.resolve();
+    await Promise.resolve();
+    detachFailing();
   });
 
   test('formats Live Activity turn-progress state across turn and approval lifecycle events', () => {

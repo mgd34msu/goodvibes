@@ -1,6 +1,7 @@
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { parseIpv4AnyForm, parseIpv6Hextets } from './ssrf.ts';
 
 function joinRawPath(base: string, tail: string): string {
   if (!tail) return base;
@@ -258,19 +259,37 @@ const FORBIDDEN_SYSTEM_PREFIXES_LOWER: readonly string[] = FORBIDDEN_SYSTEM_PREF
 const WINDOWS_FORBIDDEN_ROOT_RE = /^(?:[a-z]:\/?|[a-z]:\/users|(?:\\\\|\/\/)[?.][\\/].*|(?:\\\\|\/\/)[^\\/]+(?:[\\/][^\\/]+)?[\\/]?)$/i;
 const WINDOWS_FORBIDDEN_SUBTREE_RE = /^[a-z]:\/(?:windows|program files(?: \(x86\))?|programdata|system volume information|recovery|\$recycle\.bin)(?:\/|$)/i;
 
-function isLoopbackIpv6String(rawHost: string): boolean {
-  const lower = rawHost.toLowerCase();
-  if (lower === '::1' || lower === '::') return true;
-  if (/^0*(?::0*){6}:0*[01]$/.test(lower)) return true;
-  if (/^::ffff:(?:127(?:\.\d{1,3}){1,3}|0\.0\.0\.0|0|7f[0-9a-f]{2}:[0-9a-f]{1,4}|0+:0+)$/i.test(lower)) return true;
+function isLoopbackOrUnspecifiedIpv6Hextets(h: readonly number[]): boolean {
+  if (h.length !== 8) return true;
+  const firstFiveZero = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+  // Unspecified `::` or loopback `::1`
+  if (firstFiveZero && h[5] === 0 && h[6] === 0 && (h[7] === 0 || h[7] === 1)) {
+    return true;
+  }
+  // IPv4-mapped `::ffff:a.b.c.d`, IPv4-compatible `::a.b.c.d`, or IPv4-translated `::ffff:0:a.b.c.d`
+  const isEmbeddedIpv4 =
+    (firstFiveZero && (h[5] === 0xffff || h[5] === 0))
+    || (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0);
+  if (isEmbeddedIpv4) {
+    const firstOctet = (h[6]! >> 8) & 0xff;
+    if (firstOctet === 127 || firstOctet === 0) return true;
+  }
   return false;
 }
 
+function isLoopbackOrUnspecifiedIpv6String(rawHost: string): boolean {
+  const withoutZone = rawHost.replace(/%.*$/, '');
+  const hextets = parseIpv6Hextets(withoutZone);
+  if (hextets === null) return true; // fail closed on malformed IPv6 literal
+  return isLoopbackOrUnspecifiedIpv6Hextets(hextets);
+}
+
 /**
- * Return true when a Windows UNC server is a local/loopback alias (`localhost`, `*.localhost`,
- * `127.*`, octal/hex/integer 127.0.0.0/8, `0.0.0.0`, `::1`, `::`, `::ffff:127.*`, `.`, `..`,
- * or Windows `*.ipv6-literal.net` loopback/unspecified) OR the share is a Windows hidden /
- * administrative share ending in `$` (`C$`, `ADMIN$`, `IPC$`, `PRINT$`, etc.).
+ * Return true when a Windows UNC server is a local/loopback/unspecified alias (`localhost`,
+ * `*.localhost`, any IPv4 octal/hex/decimal/shorthand/mixed-radix form in `127.0.0.0/8` or
+ * `0.0.0.0/8`, any IPv6 loopback/unspecified/embedded-IPv4 form including `*.ipv6-literal.net`,
+ * `.`, `..`) OR the share is a Windows hidden / administrative share ending in `$` (`C$`, `ADMIN$`,
+ * `IPC$`, `PRINT$`, etc.).
  */
 export function isDisallowedWindowsUncHostOrShare(server: string, share: string): boolean {
   const serverTrimmed = server.trim();
@@ -280,23 +299,18 @@ export function isDisallowedWindowsUncHostOrShare(server: string, share: string)
     ? serverNoTrail.slice(1, -1)
     : serverNoTrail;
   if (!host || host === '.' || host === '..') return true;
-  if (host.includes(':') && host.split(':').length < 3) return true;
   if (host === 'localhost' || host.endsWith('.localhost')) return true;
-  if (host === '0.0.0.0' || host === '0') return true;
-  if (/^127(?:\.\d{1,3}){1,3}$/.test(host)) return true;
-  if (/^0177(?:\.[0-7]+){1,3}$/.test(host)) return true;
-  if (/^0x7f(?:[0-9a-f]{0,6}|\.[0-9a-fx]+)+$/i.test(host)) return true;
-  if (/^\d{8,10}$/.test(host)) {
-    const n = Number(host);
-    if (Number.isInteger(n) && n >= 0 && n <= 0xffff_ffff && (((n >>> 24) & 0xff) === 127 || n === 0)) {
+  if (host.includes(':')) {
+    if (isLoopbackOrUnspecifiedIpv6String(host)) return true;
+  } else if (host.endsWith('.ipv6-literal.net')) {
+    const prefix = host.slice(0, -'.ipv6-literal.net'.length).replace(/s.*$/i, '');
+    const decodedIpv6 = prefix.replace(/-/g, ':');
+    if (isLoopbackOrUnspecifiedIpv6String(decodedIpv6)) return true;
+  } else {
+    const v4 = parseIpv4AnyForm(host);
+    if (v4 !== null && (v4[0] === 127 || v4[0] === 0)) {
       return true;
     }
-  }
-  if (isLoopbackIpv6String(host)) return true;
-  if (host.endsWith('.ipv6-literal.net')) {
-    const prefix = host.slice(0, -'.ipv6-literal.net'.length).replace(/s[^.]+$/i, '');
-    const decodedIpv6 = prefix.replace(/-/g, ':');
-    if (isLoopbackIpv6String(decodedIpv6)) return true;
   }
 
   const shareNorm = shareTrimmed.replace(/:.*$/, '').replace(/[. ]+$/, '').toLowerCase();

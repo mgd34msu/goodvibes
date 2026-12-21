@@ -62,7 +62,7 @@ function isMetadataIpv4(a: number, b: number, c: number, d: number): boolean {
  * hex `0x7f000001`, octal `0177.0.0.1`, shorthand `127.1` / `169.254.43518`).
  * Returns `[a, b, c, d]` or `null` if `host` is not an IPv4 numeric form.
  */
-function parseIpv4AnyForm(host: string): [number, number, number, number] | null {
+export function parseIpv4AnyForm(host: string): [number, number, number, number] | null {
   if (!host || host.includes(':')) return null;
   const parts = host.split('.');
   if (parts.length < 1 || parts.length > 4) return null;
@@ -102,7 +102,7 @@ function parseIpv4AnyForm(host: string): [number, number, number, number] | null
   ];
 }
 
-function parseIpv6Hextets(host: string): number[] | null {
+export function parseIpv6Hextets(host: string): number[] | null {
   const parts = host.split('::');
   if (parts.length > 2) return null;
   const parseSide = (s: string, allowEmbeddedIpv4: boolean): number[] | null => {

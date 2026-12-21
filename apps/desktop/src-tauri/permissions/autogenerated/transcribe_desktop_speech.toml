@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-transcribe-desktop-speech"
+description = "Enables the transcribe_desktop_speech command without any pre-configured scope."
+commands.allow = ["transcribe_desktop_speech"]
+
+[[permission]]
+identifier = "deny-transcribe-desktop-speech"
+description = "Denies the transcribe_desktop_speech command without any pre-configured scope."
+commands.deny = ["transcribe_desktop_speech"]

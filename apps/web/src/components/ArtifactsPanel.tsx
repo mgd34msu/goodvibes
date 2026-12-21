@@ -1,6 +1,7 @@
 import { Suspense, lazy, useMemo, useRef, useState } from 'react';
-import { Copy, Download, FileCode2, X } from 'lucide-react';
+import { Copy, Download, ExternalLink, FileCode2, FolderOpen, X } from 'lucide-react';
 import type { MessageRecord } from '@goodvibes/contracts';
+import { isDesktopShell, openWorkspaceFile, revealInFileManager } from '../lib/desktop-bridge.ts';
 import {
   detectDocumentKind,
   getDocumentMimeType,
@@ -22,6 +23,15 @@ export interface SessionArtifact {
   readonly content: string;
   readonly messageId: string;
   readonly isAttachment?: boolean | undefined;
+  readonly filePath?: string | undefined;
+}
+
+function extractSafeWorkspaceHintPath(hint: string): string | undefined {
+  const trimmed = hint.trim();
+  if (!trimmed || /\s/.test(trimmed) || !trimmed.includes('.') || trimmed.includes('://')) {
+    return undefined;
+  }
+  return trimmed;
 }
 
 /** Extract fenced code/SVG/JSON/Markdown artifacts AND file attachments from session messages cleanly. */
@@ -34,6 +44,7 @@ export function extractSessionArtifacts(messages: readonly MessageRecord[]): Ses
       const mime = typeof att.mimeType === 'string' ? att.mimeType.trim() : '';
       const name = typeof att.name === 'string' && att.name.trim() ? att.name : 'attachment';
       const docKind = detectDocumentKind(mime, name);
+      const attPath = typeof att.path === 'string' && att.path.trim() ? att.path.trim() : undefined;
       out.push({
         id: `${msg.id}_att_${att.id}`,
         title: `Attachment: ${name}`,
@@ -41,6 +52,7 @@ export function extractSessionArtifacts(messages: readonly MessageRecord[]): Ses
         content: typeof att.dataBase64 === 'string' && att.dataBase64 ? `data:${mime || (docKind ? getDocumentMimeType(docKind) : 'application/octet-stream')};base64,${att.dataBase64}` : (att.path ?? name),
         messageId: msg.id,
         isAttachment: true,
+        ...(attPath ? { filePath: attPath } : {}),
       });
     }
     if (msg.role !== 'assistant' || typeof msg.content !== 'string' || !msg.content) continue;
@@ -52,6 +64,7 @@ export function extractSessionArtifacts(messages: readonly MessageRecord[]): Ses
       const body = (match[3] ?? '').replace(/\n$/, '');
       if (body.trim().length < 8) continue;
       idx += 1;
+      const hintPath = extractSafeWorkspaceHintPath(hint);
       out.push({
         id: `${msg.id}_art_${idx}`,
         title: hint || `${lang.toUpperCase()} Artifact #${out.length + 1}`,
@@ -59,6 +72,7 @@ export function extractSessionArtifacts(messages: readonly MessageRecord[]): Ses
         content: body,
         messageId: msg.id,
         isAttachment: false,
+        ...(hintPath ? { filePath: hintPath } : {}),
       });
     }
   }
@@ -68,10 +82,11 @@ export function extractSessionArtifacts(messages: readonly MessageRecord[]): Ses
 export function ArtifactsPanel(props: {
   readonly open: boolean;
   readonly messages: readonly MessageRecord[];
+  readonly activeCwd?: string | undefined;
   readonly onClose: () => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { open, messages, onClose, onNotify } = props;
+  const { open, messages, activeCwd, onClose, onNotify } = props;
   const artifacts = useMemo(() => extractSessionArtifacts(messages), [messages]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const portalTarget = useModalPortalTarget();
@@ -189,6 +204,34 @@ export function ArtifactsPanel(props: {
                 <div className="gv-artifacts-detail-head">
                   <strong className="gv-artifacts-detail-title" title={active.title}>{active.title}</strong>
                   <div className="gv-artifacts-detail-actions">
+                    {isDesktopShell() && activeCwd && active.filePath && (
+                      <>
+                        <button
+                          type="button"
+                          className="gv-btn"
+                          title="Reveal in Folder"
+                          onClick={() => {
+                            void revealInFileManager(active.filePath!, activeCwd).then((ok) => {
+                              if (!ok) onNotify(`Could not reveal ${active.filePath} inside workspace`, 'error');
+                            });
+                          }}
+                        >
+                          <FolderOpen size={12} /> Reveal in Folder
+                        </button>
+                        <button
+                          type="button"
+                          className="gv-btn"
+                          title="Open File"
+                          onClick={() => {
+                            void openWorkspaceFile(active.filePath!, activeCwd).then((ok) => {
+                              if (!ok) onNotify(`Could not open ${active.filePath} inside workspace`, 'error');
+                            });
+                          }}
+                        >
+                          <ExternalLink size={12} /> Open File
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       className="gv-btn"

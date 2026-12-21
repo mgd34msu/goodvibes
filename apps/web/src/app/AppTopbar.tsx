@@ -12,13 +12,16 @@ import {
 import type { ConnectionState } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, ProjectRecord, SessionRecord } from '@goodvibes/contracts';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
-import { isTauriDesktop, openNewDesktopWindow } from '../lib/desktop-bridge.ts';
+import { isDesktopShell, isTauriDesktop, openNewDesktopWindow } from '../lib/desktop-bridge.ts';
 import type { PluginStatusEntry } from '../lib/plugin-ui-state.ts';
 import { applyPwaUpdate, promptPwaInstall, usePwaState } from '../lib/pwa.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
 const AutonomySlider = lazy(() =>
   import('../components/AutonomySlider.tsx').then((m) => ({ default: m.AutonomySlider })),
+);
+const DesktopHostSwitcher = lazy(() =>
+  import('../components/DesktopHostSwitcher.tsx').then((m) => ({ default: m.DesktopHostSwitcher })),
 );
 
 export interface AppTopbarProps {
@@ -158,16 +161,21 @@ export function AppTopbar(props: AppTopbarProps) {
         >
           Fleet{activeFleetCount > 0 ? ` · ${activeFleetCount}` : ''}
         </button>
-        {isTauriDesktop() && (
-          <button
-            type="button"
-            className="gv-icon-btn"
-            title="Open new window"
-            aria-label="Open new window"
-            onClick={() => void openNewDesktopWindow(`#/${destination}`)}
-          >
-            <SquarePlus size={15} />
-          </button>
+        {isDesktopShell() && (
+          <>
+            <Suspense fallback={null}>
+              <DesktopHostSwitcher />
+            </Suspense>
+            <button
+              type="button"
+              className="gv-icon-btn"
+              title="Open new window"
+              aria-label="Open new window"
+              onClick={() => void openNewDesktopWindow(`#/${destination}`)}
+            >
+              <SquarePlus size={15} />
+            </button>
+          </>
         )}
         <button
           type="button"

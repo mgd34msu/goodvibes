@@ -11,6 +11,7 @@ import {
 } from '@goodvibes/contracts';
 import {
   getDesktopInfo,
+  isDesktopShell,
   isLoopbackHostName,
   openExternalUrl,
   type DesktopInfo,
@@ -52,6 +53,9 @@ const PluginsManagerTab = lazy(() =>
 );
 const DriversAndContextPanel = lazy(() =>
   import('./DriversAndContextPanel.tsx').then((m) => ({ default: m.DriversAndContextPanel })),
+);
+const DesktopShellSettings = lazy(() =>
+  import('./DesktopShellSettings.tsx').then((m) => ({ default: m.DesktopShellSettings })),
 );
 
 export type UiTheme = 'dark' | 'light' | 'auto' | 'neon';
@@ -1643,14 +1647,22 @@ export function SettingsModal(props: {
                   {importStatus && <div className="gv-pill">{importStatus}</div>}
                 </div>
 
-                {desktopInfo && (
+                {isDesktopShell() ? (
+                  <Suspense fallback={<div className="gv-card gv-muted">Loading Desktop Shell controls…</div>}>
+                    <DesktopShellSettings
+                      desktopInfo={desktopInfo}
+                      activeSessionId={activeSessionId}
+                      onNotify={onNotify}
+                    />
+                  </Suspense>
+                ) : desktopInfo ? (
                   <div className="gv-card">
                     <strong>Tauri Desktop Shell Diagnostics</strong>
                     <div className="gv-muted" style={{ fontSize: 12 }}>
                       Version {desktopInfo.version} · Platform: {desktopInfo.platform} · State: <code>{desktopInfo.stateDir}</code>
                     </div>
                   </div>
-                )}
+                ) : null}
               </div>
             )}
             </div>

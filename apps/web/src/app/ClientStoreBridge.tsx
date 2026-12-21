@@ -21,6 +21,7 @@ export function ClientStateBridge(props: {
 export function ArtifactsPanelBridge(props: {
   readonly store: ClientStore;
   readonly sessionId: string | undefined;
+  readonly activeCwd?: string | undefined;
   readonly onClose: () => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
@@ -30,6 +31,7 @@ export function ArtifactsPanelBridge(props: {
       <ArtifactsPanel
         open
         messages={messages}
+        activeCwd={props.activeCwd}
         onClose={props.onClose}
         onNotify={props.onNotify}
       />

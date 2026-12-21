@@ -12,8 +12,6 @@
     "allow-get-desktop-info",
     "allow-open-external-url",
     "allow-send-notification",
-    "allow-load-window-state",
-    "allow-save-window-state",
     "allow-open-new-window",
     "allow-open-deep-link",
     "allow-take-pending-deep-link",
@@ -22,6 +20,12 @@
     "allow-restart-local-daemon",
     "allow-list-desktop-hosts",
     "allow-save-desktop-host",
-    "allow-switch-desktop-host"
+    "allow-switch-desktop-host",
+    "allow-open-preview-window",
+    "allow-close-preview-window",
+    "allow-capture-desktop-screenshot",
+    "allow-transcribe-desktop-speech",
+    "allow-reveal-in-file-manager",
+    "allow-open-workspace-file"
   ]
 }

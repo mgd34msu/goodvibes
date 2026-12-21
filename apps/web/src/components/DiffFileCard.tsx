@@ -1,5 +1,6 @@
 import { memo, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, MessageSquarePlus, RotateCcw } from 'lucide-react';
+import { ChevronDown, ChevronRight, ExternalLink, FolderOpen, MessageSquarePlus, RotateCcw } from 'lucide-react';
+import { isDesktopShell, openWorkspaceFile, revealInFileManager } from '../lib/desktop-bridge.ts';
 import type { ParsedDiffFile, ParsedDiffHunk, ParsedDiffLine } from '../lib/diff-parser.ts';
 
 const LARGE_DIFF_THRESHOLD = 300;
@@ -21,6 +22,8 @@ export interface DiffFileCardProps {
   readonly isStaged: boolean;
   readonly isUnstaged: boolean;
   readonly hasSendToChat: boolean;
+  readonly workspaceRoot?: string | undefined;
+  readonly onNotify?: ((msg: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
   readonly onToggleCollapse: (filePath: string) => void;
   readonly onStageFile: (filePath: string) => void;
   readonly onUnstageFile: (filePath: string) => void;
@@ -39,6 +42,8 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
     isStaged,
     isUnstaged,
     hasSendToChat,
+    workspaceRoot,
+    onNotify,
     onToggleCollapse,
     onStageFile,
     onUnstageFile,
@@ -104,6 +109,36 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
           {isUnstaged && <span className="gv-pill" style={{ fontSize: 10 }}>modified</span>}
           <span className="gv-text-success" style={{ fontSize: 11 }}>+{file.additions}</span>
           <span className="gv-text-danger" style={{ fontSize: 11 }}>-{file.deletions}</span>
+          {isDesktopShell() && workspaceRoot && (
+            <>
+              <button
+                type="button"
+                className="gv-icon-btn"
+                title="Reveal in Folder"
+                aria-label={`Reveal ${file.path} in folder`}
+                onClick={() => {
+                  void revealInFileManager(file.path, workspaceRoot).then((ok) => {
+                    if (!ok) onNotify?.(`Could not reveal ${file.path} inside workspace`, 'error');
+                  });
+                }}
+              >
+                <FolderOpen size={11} />
+              </button>
+              <button
+                type="button"
+                className="gv-icon-btn"
+                title="Open File"
+                aria-label={`Open ${file.path}`}
+                onClick={() => {
+                  void openWorkspaceFile(file.path, workspaceRoot).then((ok) => {
+                    if (!ok) onNotify?.(`Could not open ${file.path} inside workspace`, 'error');
+                  });
+                }}
+              >
+                <ExternalLink size={11} />
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="gv-icon-btn"

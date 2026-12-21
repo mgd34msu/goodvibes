@@ -5,7 +5,11 @@ import { act, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { subscribeDesktopMenuEvents } from '../lib/desktop-bridge.ts';
+import { ArtifactsPanel } from './ArtifactsPanel.tsx';
+import { DesktopShellSettings } from './DesktopShellSettings.tsx';
+import { DiffFileCard } from './DiffFileCard.tsx';
 import { ConnectionGate } from './Overlays.tsx';
+import { ScreenshotAnnotatorModal } from './ScreenshotAnnotatorModal.tsx';
 
 function flushMicrotasks(): Promise<void> {
   return Promise.resolve().then(() => Promise.resolve()).then(() => Promise.resolve());
@@ -201,6 +205,34 @@ class MiniElement extends MiniNode {
   value = '';
   type = '';
   placeholder = '';
+  checked = false;
+  selected = false;
+  defaultSelected = false;
+  tabIndex = 0;
+
+  get options(): MiniElement[] {
+    return this.childNodes.filter((c): c is MiniElement => c instanceof MiniElement && c.tagName === 'OPTION');
+  }
+
+  get length(): number {
+    return this.options.length;
+  }
+
+  focus(): void {}
+
+  querySelectorAll(): MiniElement[] {
+    return [];
+  }
+
+  contains(other: unknown): boolean {
+    if (other === this) return true;
+    let cur = other instanceof MiniNode ? other.parentNode : null;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
 
   constructor(tagName: string, doc: MiniDocument, ns = 'http://www.w3.org/1999/xhtml') {
     super(1, tagName.toUpperCase(), doc);
@@ -341,6 +373,14 @@ class MiniDocument extends MiniNode {
 
   createComment(text: string): MiniComment {
     return new MiniComment(text, this);
+  }
+
+  getElementById(id: string): MiniElement | null {
+    return findElements(this.documentElement, (el) => el.getAttribute('id') === id)[0] ?? null;
+  }
+
+  querySelectorAll(): MiniElement[] {
+    return [];
   }
 }
 
@@ -659,6 +699,209 @@ describe('Native Menu Event Bridge (open-settings & toggle-inspector)', () => {
         await flushMicrotasks();
       });
       expect(doc.body.textContent).toContain('inspector:closed');
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+});
+
+describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotator, File Reveal/Open)', () => {
+  test('DesktopShellSettings wires list/save/switch hosts, deep-link jump, new window, and start daemon', async () => {
+    const calls: Array<{ readonly cmd: string; readonly args?: Record<string, unknown> | undefined }> = [];
+    const { doc, rootEl } = installDom(async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (cmd === 'list_desktop_hosts') {
+        return {
+          activeHostId: 'local',
+          hosts: [
+            { id: 'local', label: 'Local Daemon', url: 'http://127.0.0.1:4878', routeTier: 'local', isDefault: true },
+            { id: 'prod', label: 'Prod Box', url: 'https://prod.tail.ts.net', routeTier: 'tailscale', isDefault: false },
+          ],
+        };
+      }
+      if (cmd === 'switch_desktop_host') {
+        return { id: 'prod', label: 'Prod Box', url: 'https://prod.tail.ts.net', routeTier: 'tailscale', isDefault: false };
+      }
+      if (cmd === 'open_deep_link') return '#/work';
+      if (cmd === 'open_new_window') return 'goodvibes-win-2';
+      if (cmd === 'start_local_daemon') return 'Started goodvibes-daemon';
+      return null;
+    });
+
+    const notes: string[] = [];
+    const root = createRoot(toDomContainer(rootEl));
+    try {
+      await act(async () => {
+        root.render(
+          <DesktopShellSettings
+            desktopInfo={{ version: '4.1.1', platform: 'linux', stateDir: '/home/dev/.goodvibes/v4', isDesktop: true }}
+            activeSessionId="sess_42"
+            onNotify={(m) => notes.push(m)}
+          />,
+        );
+        await flushMicrotasks();
+      });
+
+      expect(doc.body.textContent).toContain('Prod Box');
+      expect(doc.body.textContent).toContain('Desktop Host Profiles');
+
+      await act(async () => {
+        findButtonByText(doc.body, 'Switch').click();
+        await flushMicrotasks();
+      });
+      await act(async () => {
+        findButtonByText(doc.body, 'goodvibes://work').click();
+        await flushMicrotasks();
+      });
+      await act(async () => {
+        findButtonByText(doc.body, 'New Window').click();
+        await flushMicrotasks();
+      });
+      await act(async () => {
+        findButtonByText(doc.body, 'Start Daemon').click();
+        await flushMicrotasks();
+      });
+
+      expect(calls.some((c) => c.cmd === 'list_desktop_hosts')).toBe(true);
+      expect(calls.some((c) => c.cmd === 'switch_desktop_host' && c.args?.['hostId'] === 'prod')).toBe(true);
+      expect(calls.some((c) => c.cmd === 'open_deep_link' && c.args?.['url'] === 'goodvibes://work')).toBe(true);
+      expect(calls.some((c) => c.cmd === 'open_new_window')).toBe(true);
+      expect(calls.some((c) => c.cmd === 'start_local_daemon')).toBe(true);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  test('ScreenshotAnnotatorModal renders annotation toolbar and attaches PNG data URL', async () => {
+    const { doc, rootEl } = installDom();
+    const attached: string[] = [];
+    const root = createRoot(toDomContainer(rootEl));
+    try {
+      await act(async () => {
+        root.render(
+          <ScreenshotAnnotatorModal
+            open
+            screenshot={{
+              dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+              width: 640,
+              height: 480,
+              bytes: 2048,
+            }}
+            onClose={() => {}}
+            onAttach={(url) => attached.push(url)}
+          />,
+        );
+        await flushMicrotasks();
+      });
+
+      expect(doc.body.textContent).toContain('Annotate Screenshot');
+      expect(doc.body.textContent).toContain('640×480');
+      expect(doc.body.textContent).toContain('Draw');
+      expect(doc.body.textContent).toContain('Rect');
+      expect(doc.body.textContent).toContain('Arrow');
+
+      await act(async () => {
+        findButtonByText(doc.body, 'Attach to Chat').click();
+        await flushMicrotasks();
+      });
+      expect(attached).toEqual(['data:image/png;base64,iVBORw0KGgo=']);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  test('DiffFileCard and ArtifactsPanel show Reveal/Open buttons only in Desktop shell and invoke workspace-contained IPC', async () => {
+    // Non-desktop browser hides Reveal/Open buttons
+    installDom();
+    const webDiffHtml = renderToStaticMarkup(
+      <DiffFileCard
+        file={{ path: 'src/app.ts', additions: 1, deletions: 0, hunks: [], lines: [] }}
+        collapsed={false}
+        diffMode="head"
+        isStaged={false}
+        isUnstaged
+        hasSendToChat={false}
+        workspaceRoot="/home/dev/repo"
+        onToggleCollapse={() => {}}
+        onStageFile={() => {}}
+        onUnstageFile={() => {}}
+        onRevertFile={() => {}}
+        onStageHunk={() => {}}
+        onUnstageHunk={() => {}}
+        onRevertHunk={() => {}}
+      />,
+    );
+    expect(webDiffHtml).not.toContain('Reveal in Folder');
+    expect(webDiffHtml).not.toContain('Open File');
+
+    // Desktop shell shows Reveal/Open buttons and invokes reveal_in_file_manager + open_workspace_file
+    const calls: Array<{ readonly cmd: string; readonly args?: Record<string, unknown> | undefined }> = [];
+    const { doc, rootEl } = installDom(async (cmd, args) => {
+      calls.push({ cmd, args });
+      return undefined;
+    });
+    const root = createRoot(toDomContainer(rootEl));
+    try {
+      await act(async () => {
+        root.render(
+          <>
+            <DiffFileCard
+              file={{ path: 'src/app.ts', additions: 1, deletions: 0, hunks: [], lines: [] }}
+              collapsed={false}
+              diffMode="head"
+              isStaged={false}
+              isUnstaged
+              hasSendToChat={false}
+              workspaceRoot="/home/dev/repo"
+              onToggleCollapse={() => {}}
+              onStageFile={() => {}}
+              onUnstageFile={() => {}}
+              onRevertFile={() => {}}
+              onStageHunk={() => {}}
+              onUnstageHunk={() => {}}
+              onRevertHunk={() => {}}
+            />
+            <ArtifactsPanel
+              open
+              activeCwd="/home/dev/repo"
+              messages={[
+                {
+                  id: 'm1',
+                  sessionId: 's1',
+                  role: 'assistant',
+                  content: '```ts src/util.ts\nexport const ok = true;\n```',
+                  createdAt: 1,
+                  updatedAt: 1,
+                  deliveryState: 'sent',
+                },
+              ]}
+              onClose={() => {}}
+              onNotify={() => {}}
+            />
+          </>,
+        );
+        await flushMicrotasks();
+      });
+
+      const revealDiffBtn = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.getAttribute('aria-label') === 'Reveal src/app.ts in folder')[0];
+      const openDiffBtn = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.getAttribute('aria-label') === 'Open src/app.ts')[0];
+      expect(revealDiffBtn).toBeDefined();
+      expect(openDiffBtn).toBeDefined();
+
+      await act(async () => {
+        revealDiffBtn!.click();
+        openDiffBtn!.click();
+        findButtonByText(doc.body, 'Reveal in Folder').click();
+        findButtonByText(doc.body, 'Open File').click();
+        await flushMicrotasks();
+      });
+
+      expect(calls).toEqual([
+        { cmd: 'reveal_in_file_manager', args: { path: 'src/app.ts', workspaceRoot: '/home/dev/repo' } },
+        { cmd: 'open_workspace_file', args: { path: 'src/app.ts', workspaceRoot: '/home/dev/repo' } },
+        { cmd: 'reveal_in_file_manager', args: { path: 'src/util.ts', workspaceRoot: '/home/dev/repo' } },
+        { cmd: 'open_workspace_file', args: { path: 'src/util.ts', workspaceRoot: '/home/dev/repo' } },
+      ]);
     } finally {
       act(() => root.unmount());
     }

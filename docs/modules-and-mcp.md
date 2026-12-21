@@ -99,15 +99,43 @@ goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
 - **Hooks**: Configure lifecycle hooks (`pre-session`, pre/post tool execution) via `/hooks` or `goodvibes hooks`.
 - **Plugins & Capability Bundles (`@goodvibes/plugin-sdk`, `packages/tools-core/src/plugins/`)**:
   - **Deny-by-Default Capabilities & Content-Bound Trust Tiers**: Plugins declare capabilities across safe (`register.panel`, `filesystem.read`), limited (`register.command`, `register.tool`, `register.provider`, `register.hook`, `register.gateway`, `register.channel`), and high-risk (`filesystem.write`, `network.outbound`, `shell.exec`, `events:read`) sets. Trust grants (`untrusted`, `limited`, `trusted`) are bound to plugin content digests in `plugin-trust.json` so modifying code invalidates prior elevation.
-  - **QuickJS-WASM Isolation & Triple-Parser Macro Blocking**: `untrusted` and `limited` plugins execute inside a QuickJS-WASM sandbox (`sandbox-worker.ts`) with the virtual `@goodvibes/plugin-sdk`, **zero host `process`, `Bun`, `fs`, `child_process`, `fetch`, or `require` globals**, triple-parser import-macro blocking (`TypeScript` AST + `Bun.Transpiler.scanImports` + `@ast-grep/napi`), transitive relative-only import validation confined strictly inside the plugin directory, confined `goodvibes plugin build`, a **64 MiB** heap cap, **256 KiB** stack cap, **10 s** per-invocation interrupt deadline, and rate-limited host bridges.
+  - **Worker-Isolated QuickJS-WASM Sandbox & Triple-Parser Macro Blocking**: Sandboxed plugins execute inside dedicated Bun Worker threads (`worker-proxy.ts` / `plugin-worker-entry.ts`) backed by QuickJS-WASM and a `SharedArrayBuffer` Atomics interrupt channel, keeping the main daemon event loop responsive even if a plugin spins synchronously. Plugins receive the virtual `@goodvibes/plugin-sdk`, **zero host `process`, `Bun`, `fs`, `child_process`, `fetch`, or `require` globals**, triple-parser import-macro blocking (`TypeScript` AST + `Bun.Transpiler.scanImports` + `@ast-grep/napi`), transitive relative-only import validation confined strictly inside the plugin directory, confined `goodvibes plugin build`, a **64 MiB** heap cap, **256 KiB** stack cap, **10 s** per-invocation interrupt deadline, and rate-limited host bridges.
+  - **Plugin-Scoped Persistent SQLite KV Storage (`api.storage`)**: Every active plugin gets a namespace-isolated persistent key-value API (`api.storage.{get,set,delete,list}`) backed by the daemon's `plugin_kv_storage` SQLite table with per-plugin quotas (max 500 keys, 64 KiB per value, 2 MiB total per plugin), vault secret redaction on write, and automatic cleanup on bundle uninstall.
   - **Signed & SHA-256 Pinned Bundles**: Package plugins, skills, hook packs, or policy packs as USTAR bundles with mandatory `--sha256` pinning (`MAX_BUNDLE_BYTES = 64 MiB`, symlink/path-traversal refusal) and Ed25519 manifest + code-digest signing and verification:
     ```sh
     goodvibes plugin init --id my-plugin --kind plugin
-    goodvibes plugin validate --manifest ./my-plugin/manifest.json
-    goodvibes plugin sign --dir ./my-plugin --key ./ed25519.pem
-    goodvibes plugin verify --dir ./my-plugin --pubkey ./ed25519.pub.pem --require-code-digests
+    goodvibes plugin build ./my-plugin --out ./my-plugin-dist [--bundle-npm]
+    goodvibes plugin validate ./my-plugin-dist
+    goodvibes plugin sign --dir ./my-plugin-dist --key ./ed25519.pem
+    goodvibes plugin verify --dir ./my-plugin-dist --pubkey ./ed25519.pub.pem --require-code-digests
     goodvibes plugin bundles install <ref> --sha256 <sha256-hex> [--yes]
-    goodvibes plugin trust my-plugin limited --dir ./my-plugin
+    goodvibes plugin trust my-plugin limited --dir ./my-plugin-dist
     goodvibes plugin reload
     ```
-  - **Live Reload & Panels**: Reload plugins on the fly with `goodvibes plugin reload` or `/reload`, and inspect or trigger plugin UI panels with `goodvibes plugin panel [<panelId> [actionId]]` or `/panels`.
+  - **Live Reload, Opt-In Dev Hot Reload & Panels**: Reload plugins on the fly with `goodvibes plugin reload` or `/reload`, opt into debounced file-watch hot reload for local `limited` dev plugins via setting `plugins.devHotReload = true` (ignores `.git/`, `node_modules/`, swap files, and symlinks; never escalates `untrusted` or silently rebinds `trusted`; broadcasts `plugin.changed` so WebUI/TUI refresh live), and inspect or trigger plugin UI panels with `goodvibes plugin panel [<panelId> [actionId]]` or `/panels`.
+
+### Building Plugins & Opt-In npm Bundling (`--bundle-npm`)
+
+By default, `goodvibes plugin build <dir> [--out <outDir>]` bundles only local relative TypeScript/JavaScript modules inside `<dir>`, keeps `@goodvibes/plugin-sdk` external (injected as an immutable virtual module by QuickJS-WASM), produces a self-contained output directory with **zero `node_modules/` and zero symlinks**, and **rejects all bare npm specifiers fail-closed**.
+
+To bundle pure-JavaScript third-party packages installed locally inside the plugin directory, opt in explicitly with `--bundle-npm`:
+
+```sh
+# 1. Always disable install lifecycle scripts when installing third-party dependencies
+cd ./my-plugin
+npm install --ignore-scripts   # or: bun install --ignore-scripts
+
+# 2. Bundle strictly from ./my-plugin/node_modules/ into a clean dist directory
+goodvibes plugin build ./my-plugin --out ./my-plugin-dist --bundle-npm
+```
+
+**Confinement & Security Guarantees for `--bundle-npm`:**
+
+- **Strict `<pluginDir>/node_modules/` Confinement (Zero Upward Walk)**: Bare npm specifiers (including scoped `@scope/pkg` and `@scope/pkg/subpath` plus `package.json` conditional `exports`, `browser`, `module`, `main`, and `index.*` fallbacks) resolve **exclusively** inside canonical `<pluginDir>/node_modules/`. GoodVibes never walks up into parent, workspace, or global `node_modules/`.
+- **Symlink Escape Rejection**: Every package directory and resolved dependency file is canonicalized via `realpath` and verified to remain strictly inside `<pluginDir>/node_modules/` (and inside its package directory for `package.json` entry fields). Any symlink escaping `<pluginDir>/node_modules/` is rejected fail-closed.
+- **Node/Bun Built-Ins & Native Addons Blocked**: `node:*`, `bun:*`, `bun`, bare Node built-in module names (`fs`, `path`, `child_process`, `crypto`, `http`, `https`, `net`, `os`, `vm`, `worker_threads`, `module`, `process`, etc.), and native/WASM addons (`.node`, `.wasm`) are refused fail-closed across direct and transitive dependencies.
+- **Triple-Parser Import-Macro Guard on Every Transitive Dependency**: Every resolved file inside `node_modules/` passes `assertNoPluginImportMacros` (`TypeScript` AST + `Bun.Transpiler.scanImports` + `@ast-grep/napi`) **before** transpilation or bundling so a malicious dependency using `with { type: "macro" }` can never execute code on the host during `plugin build`.
+- **Fail-Closed Resource Caps**: Bundling enforces an upper cap of **250 bundled files** (`MAX_BUNDLED_NPM_FILES`) and **4 MiB** total bundled output (`MAX_BUNDLED_NPM_BYTES`).
+- **Supply-Chain Safety & Capability Inheritance**:
+  - Always pass `--ignore-scripts` (`npm install --ignore-scripts` / `bun install --ignore-scripts`) when installing dependencies so third-party `preinstall`/`postinstall` hooks cannot run on the host.
+  - Bundled npm code executes inside the plugin's QuickJS-WASM sandbox and **inherits all capabilities declared by the plugin manifest** once trusted/granted (for example, `filesystem.read`, `register.tool`, or `network.outbound` at `trusted` tier). Audit every bundled dependency accordingly.

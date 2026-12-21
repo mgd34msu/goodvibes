@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
 import {
   ArrowUp,
+  Camera,
   ChevronDown,
   GitBranch,
   Mic,
@@ -50,6 +51,11 @@ import {
   useThinkingByMessage,
 } from '../lib/client-store.ts';
 import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
+import {
+  captureDesktopScreenshot,
+  isDesktopShell,
+  type DesktopScreenshotResult,
+} from '../lib/desktop-bridge.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import {
   BUILTIN_SLASH_SUGGESTIONS,
@@ -87,6 +93,9 @@ const BranchCompareDrawer = lazy(() =>
 );
 const ModelPicker = lazy(() =>
   import('./ModelPicker.tsx').then((m) => ({ default: m.ModelPicker })),
+);
+const ScreenshotAnnotatorModal = lazy(() =>
+  import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
 );
 
 const VIRTUALIZE_THRESHOLD = 40;
@@ -235,6 +244,8 @@ export function ChatView(props: {
 
   const [composer, setComposer] = useState('');
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [capturingScreenshot, setCapturingScreenshot] = useState(false);
+  const [pendingScreenshot, setPendingScreenshot] = useState<DesktopScreenshotResult | null>(null);
   const [dragging, setDragging] = useState(false);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = useState('');
@@ -1955,6 +1966,36 @@ export function ChatView(props: {
               >
                 <Plus size={16} />
               </button>
+              {isDesktopShell() && (
+                <button
+                  type="button"
+                  className="gv-icon-btn"
+                  title="Capture & annotate desktop screenshot"
+                  aria-label="Capture screenshot"
+                  disabled={capturingScreenshot}
+                  onClick={() => {
+                    if (capturingScreenshot) return;
+                    setCapturingScreenshot(true);
+                    void captureDesktopScreenshot('region')
+                      .then((shot) => {
+                        if (unmountedRef.current) return;
+                        if (shot) {
+                          setPendingScreenshot(shot);
+                        } else {
+                          onNotify('Screenshot capture returned no image', 'info');
+                        }
+                      })
+                      .catch((err) => {
+                        if (!unmountedRef.current) onNotify(errMsg(err), 'error');
+                      })
+                      .finally(() => {
+                        if (!unmountedRef.current) setCapturingScreenshot(false);
+                      });
+                  }}
+                >
+                  <Camera size={15} />
+                </button>
+              )}
               <button
                 type="button"
                 className={`gv-icon-btn ${recording ? 'active' : ''}`}
@@ -2147,6 +2188,35 @@ export function ChatView(props: {
             branchSiblings={branchSiblings}
             onSelectSession={onSelectSession}
             onNotify={onNotify}
+          />
+        </Suspense>
+      )}
+
+      {pendingScreenshot && (
+        <Suspense fallback={null}>
+          <ScreenshotAnnotatorModal
+            open
+            screenshot={pendingScreenshot}
+            onClose={() => setPendingScreenshot(null)}
+            onAttach={(annotatedDataUrl) => {
+              const commaIdx = annotatedDataUrl.indexOf(',');
+              const dataBase64 = commaIdx >= 0 ? annotatedDataUrl.slice(commaIdx + 1) : annotatedDataUrl;
+              const approxBytes = Math.floor((dataBase64.length * 3) / 4);
+              const name = `screenshot-${Date.now()}.png`;
+              setAttachments((prev) => [
+                ...prev,
+                {
+                  id: `shot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  name,
+                  mimeType: 'image/png',
+                  sizeBytes: approxBytes,
+                  dataBase64,
+                  textPreview: `[Image: ${name}]`,
+                },
+              ]);
+              setPendingScreenshot(null);
+              onNotify(`Attached ${name} to chat`, 'success');
+            }}
           />
         </Suspense>
       )}

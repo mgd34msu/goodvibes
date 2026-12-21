@@ -211,10 +211,24 @@ function main(): void {
       violations.push('Failed to parse any IPC commands from apps/desktop/src-tauri/build.rs');
     }
 
-    const requiredCommands = ['get_daemon_boot_diagnostics', 'restart_local_daemon'] as const;
+    const requiredCommands = [
+      'get_daemon_boot_diagnostics',
+      'restart_local_daemon',
+      'open_preview_window',
+      'close_preview_window',
+      'capture_desktop_screenshot',
+      'transcribe_desktop_speech',
+      'reveal_in_file_manager',
+      'open_workspace_file',
+    ] as const;
     for (const reqCmd of requiredCommands) {
       if (!commands.includes(reqCmd)) {
         violations.push(`apps/desktop/src-tauri/build.rs missing required IPC command "${reqCmd}"`);
+      }
+    }
+    for (const removedCmd of ['load_window_state', 'save_window_state'] as const) {
+      if (commands.includes(removedCmd)) {
+        violations.push(`apps/desktop/src-tauri/build.rs still declares removed dead IPC command "${removedCmd}"`);
       }
     }
 

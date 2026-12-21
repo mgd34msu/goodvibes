@@ -19,9 +19,11 @@ import {
   isTauriDesktop,
   parseSafeDaemonUrl,
   restartLocalDaemon,
+  startLocalDaemon,
   subscribeDesktopDaemonEvents,
   triggerGuardedLocalReauthReload,
   validateDaemonWsUrl,
+  waitForDesktopDaemon,
   type DaemonBootDiagnostics,
 } from '../lib/desktop-bridge.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
@@ -566,6 +568,7 @@ export function ConnectionGate(props: {
   const [stepUpModalOpen, setStepUpModalOpen] = useState(false);
   const [connectBusy, setConnectBusy] = useState(false);
   const [bootDiagnostics, setBootDiagnostics] = useState<DaemonBootDiagnostics | null>(null);
+  const [startingDaemon, setStartingDaemon] = useState(false);
   const [restartingDaemon, setRestartingDaemon] = useState(false);
   const [refreshingDiagnostics, setRefreshingDiagnostics] = useState(false);
   const userConnectGenRef = useRef(0);
@@ -693,6 +696,7 @@ export function ConnectionGate(props: {
       setBootStatus('');
       setQrCrossOriginWarning(false);
       setBootDiagnostics(null);
+      setStartingDaemon(false);
       setRestartingDaemon(false);
     }
   }, [props.connection, props.blockedExternalNotice, effectiveStepUpPrompt, hasPendingPair]);
@@ -743,8 +747,38 @@ export function ConnectionGate(props: {
     return () => { cancelled = true; unsub(); };
   }, [hasPendingPair, isDesktop, props.blockedExternalNotice, props.connection, props.lastError, reconnectDiscoveredLocal]);
 
+  const handleStartLocalDaemon = useCallback(async (): Promise<void> => {
+    if (!isTauriDesktop() || startingDaemon || restartingDaemon) return;
+    const pollGen = ++localBootPollGenRef.current;
+    setStartingDaemon(true);
+    setBootStatus('Starting local daemon…');
+    try {
+      const msg = await startLocalDaemon();
+      if (!mountedRef.current || localBootPollGenRef.current !== pollGen) return;
+      setBootStatus(msg || 'Local daemon start requested…');
+      const waited = await waitForDesktopDaemon({ timeoutMs: 4000, fallbackPollIntervalMs: 400 });
+      if (!mountedRef.current || localBootPollGenRef.current !== pollGen) return;
+      await refreshBootDiagnostics();
+      if (!mountedRef.current || localBootPollGenRef.current !== pollGen) return;
+      if (waited.status === 'ready') {
+        onReconnectRef.current(waited.info.wsUrl, waited.info.token ?? '');
+      } else if (waited.status === 'boot-error') {
+        setBootStatus(waited.error.message);
+      } else {
+        await reconnectDiscoveredLocal();
+      }
+    } catch (err) {
+      if (mountedRef.current && localBootPollGenRef.current === pollGen) {
+        setBootStatus(errMsg(err));
+        void refreshBootDiagnostics();
+      }
+    } finally {
+      if (mountedRef.current && localBootPollGenRef.current === pollGen) setStartingDaemon(false);
+    }
+  }, [reconnectDiscoveredLocal, refreshBootDiagnostics, restartingDaemon, startingDaemon]);
+
   const handleRestartLocalDaemon = useCallback(async (): Promise<void> => {
-    if (!isTauriDesktop() || restartingDaemon) return;
+    if (!isTauriDesktop() || restartingDaemon || startingDaemon) return;
     const pollGen = ++localBootPollGenRef.current;
     setRestartingDaemon(true);
     setBootStatus('Restarting local daemon…');
@@ -767,7 +801,7 @@ export function ConnectionGate(props: {
     } finally {
       if (mountedRef.current && localBootPollGenRef.current === pollGen) setRestartingDaemon(false);
     }
-  }, [reconnectDiscoveredLocal, refreshBootDiagnostics, restartingDaemon]);
+  }, [reconnectDiscoveredLocal, refreshBootDiagnostics, restartingDaemon, startingDaemon]);
 
   if (props.connection === 'connected' && !props.blockedExternalNotice && !effectiveStepUpPrompt && !hasPendingPair) return null;
 
@@ -1035,10 +1069,10 @@ export function ConnectionGate(props: {
             <button
               type="button"
               className="gv-btn gv-btn-accent"
-              disabled={restartingDaemon}
-              onClick={() => void handleRestartLocalDaemon()}
+              disabled={startingDaemon || restartingDaemon}
+              onClick={() => void handleStartLocalDaemon()}
             >
-              <Play size={13} /> {restartingDaemon ? 'Starting…' : 'Start Local Daemon'}
+              <Play size={13} /> {startingDaemon ? 'Starting…' : 'Start Local Daemon'}
             </button>
           )}
           {mode !== 'relay' && (
@@ -1146,10 +1180,15 @@ export function ConnectionGate(props: {
               )}
             </div>
             <div className="gv-row" style={{ gap: 6 }}>
-              <button type="button" className="gv-btn" disabled={refreshingDiagnostics || restartingDaemon} onClick={() => void refreshBootDiagnostics()}>
+              <button type="button" className="gv-btn" disabled={refreshingDiagnostics || startingDaemon || restartingDaemon} onClick={() => void refreshBootDiagnostics()}>
                 <RefreshCw size={12} /> {refreshingDiagnostics ? 'Refreshing…' : 'Refresh Log'}
               </button>
-              <button type="button" className="gv-btn gv-btn-accent" disabled={restartingDaemon} onClick={() => void handleRestartLocalDaemon()}>
+              {!bootDiagnostics?.daemonAlive && (
+                <button type="button" className="gv-btn" disabled={startingDaemon || restartingDaemon} onClick={() => void handleStartLocalDaemon()}>
+                  <Play size={13} /> {startingDaemon ? 'Starting…' : 'Start Local Daemon'}
+                </button>
+              )}
+              <button type="button" className="gv-btn gv-btn-accent" disabled={startingDaemon || restartingDaemon} onClick={() => void handleRestartLocalDaemon()}>
                 <Play size={13} /> {restartingDaemon ? 'Restarting Local Daemon…' : 'Restart Local Daemon'}
               </button>
             </div>

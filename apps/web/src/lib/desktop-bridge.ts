@@ -20,6 +20,20 @@ export interface DesktopInfo {
   readonly isDesktop: boolean;
 }
 
+export interface DesktopScreenshotResult {
+  readonly dataUrl: string;
+  readonly width?: number | undefined;
+  readonly height?: number | undefined;
+  readonly bytes: number;
+}
+
+export interface DesktopSpeechResult {
+  readonly available: boolean;
+  readonly text?: string | undefined;
+  readonly backend: string;
+  readonly reason?: string | undefined;
+}
+
 export type DaemonWsUrlValidation =
   | {
       readonly ok: true;
@@ -142,6 +156,10 @@ declare global {
 
 export function isTauriDesktop(): boolean {
   return typeof window !== 'undefined' && typeof window.__TAURI_INTERNALS__?.invoke === 'function';
+}
+
+export function isDesktopShell(): boolean {
+  return isTauriDesktop();
 }
 
 async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T | null> {
@@ -936,6 +954,116 @@ export async function openDeepLink(url: string): Promise<string | null> {
     return await invokeTauri<string>('open_deep_link', { url });
   } catch {
     return null;
+  }
+}
+
+export async function openDesktopPreviewWindow(url: string, title?: string): Promise<boolean> {
+  if (!isTauriDesktop()) return false;
+  const parsed = parseSafeDaemonUrl(url);
+  if (
+    !parsed
+    || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+    || !isLoopbackHostName(parsed.hostname)
+    || !parsed.port
+  ) {
+    return false;
+  }
+  try {
+    const label = await invokeTauri<string>('open_preview_window', {
+      url: parsed.toString(),
+      ...(title?.trim() ? { title: title.trim() } : {}),
+    });
+    return Boolean(label);
+  } catch {
+    return false;
+  }
+}
+
+export async function closeDesktopPreviewWindow(): Promise<boolean> {
+  if (!isTauriDesktop()) return false;
+  try {
+    const closed = await invokeTauri<boolean>('close_preview_window');
+    return closed === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function captureDesktopScreenshot(
+  mode: 'region' | 'screen' = 'region',
+): Promise<DesktopScreenshotResult | null> {
+  if (!isTauriDesktop()) return null;
+  const raw = await invokeTauri<unknown>('capture_desktop_screenshot', { mode });
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const dataUrl = typeof obj['dataUrl'] === 'string' ? obj['dataUrl'] : '';
+  const bytes = typeof obj['bytes'] === 'number' ? obj['bytes'] : 0;
+  if (!dataUrl.startsWith('data:image/png;base64,') || !Number.isFinite(bytes) || bytes <= 0) {
+    return null;
+  }
+  const width = typeof obj['width'] === 'number' && Number.isFinite(obj['width']) ? obj['width'] : undefined;
+  const height = typeof obj['height'] === 'number' && Number.isFinite(obj['height']) ? obj['height'] : undefined;
+  return {
+    dataUrl,
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
+    bytes,
+  };
+}
+
+export async function transcribeDesktopSpeech(
+  timeoutSecs?: number,
+): Promise<DesktopSpeechResult | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    const raw = await invokeTauri<unknown>(
+      'transcribe_desktop_speech',
+      timeoutSecs !== undefined ? { timeoutSecs } : {},
+    );
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    const available = obj['available'] === true;
+    const backend = typeof obj['backend'] === 'string' ? obj['backend'] : 'none';
+    const text = typeof obj['text'] === 'string' && obj['text'].trim() ? obj['text'].trim() : undefined;
+    const reason = typeof obj['reason'] === 'string' && obj['reason'].trim() ? obj['reason'].trim() : undefined;
+    return {
+      available,
+      backend,
+      ...(text !== undefined ? { text } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function revealInFileManager(path: string, workspaceRoot: string): Promise<boolean> {
+  const cleanPath = path.trim();
+  const cleanRoot = workspaceRoot.trim();
+  if (!cleanPath || !cleanRoot || !isTauriDesktop()) return false;
+  try {
+    await invokeTauri<void>('reveal_in_file_manager', {
+      path: cleanPath,
+      workspaceRoot: cleanRoot,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function openWorkspaceFile(path: string, workspaceRoot: string): Promise<boolean> {
+  const cleanPath = path.trim();
+  const cleanRoot = workspaceRoot.trim();
+  if (!cleanPath || !cleanRoot || !isTauriDesktop()) return false;
+  try {
+    await invokeTauri<void>('open_workspace_file', {
+      path: cleanPath,
+      workspaceRoot: cleanRoot,
+    });
+    return true;
+  } catch {
+    return false;
   }
 }
 

@@ -5,8 +5,6 @@ fn main() {
             "get_desktop_info",
             "open_external_url",
             "send_notification",
-            "load_window_state",
-            "save_window_state",
             "open_new_window",
             "open_deep_link",
             "take_pending_deep_link",
@@ -16,6 +14,12 @@ fn main() {
             "list_desktop_hosts",
             "save_desktop_host",
             "switch_desktop_host",
+            "open_preview_window",
+            "close_preview_window",
+            "capture_desktop_screenshot",
+            "transcribe_desktop_speech",
+            "reveal_in_file_manager",
+            "open_workspace_file",
         ]),
     );
     tauri_build::try_build(attributes).expect("failed to run tauri-build");

@@ -992,8 +992,21 @@ fn verifies_desktop_bridge_and_tauri_csp_conformance() {
     assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-list-desktop-hosts")));
     assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-save-desktop-host")));
     assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-switch-desktop-host")));
+    assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-open-preview-window")));
+    assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-close-preview-window")));
+    assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-capture-desktop-screenshot")));
+    assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-transcribe-desktop-speech")));
+    assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-reveal-in-file-manager")));
+    assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-open-workspace-file")));
+    assert!(!cap_perms.iter().any(|p| p.as_str() == Some("allow-load-window-state")));
+    assert!(!cap_perms.iter().any(|p| p.as_str() == Some("allow-save-window-state")));
+    assert!(
+        !cap_windows.iter().any(|w| w.as_str() == Some(PREVIEW_WINDOW_LABEL)),
+        "goodvibes-preview window must not receive privileged Tauri IPC capabilities"
+    );
 
     // 2. Every Tauri invokeTauri() command in desktop-bridge.ts is registered in lib.rs generate_handler!
+    //    AND every registered command is invoked by desktop-bridge.ts (zero dead IPC commands).
     let bridge_src = fs::read_to_string(repo_root.join("apps/web/src/lib/desktop-bridge.ts"))
         .expect("read desktop-bridge.ts");
     let registered_cmds = [
@@ -1001,8 +1014,6 @@ fn verifies_desktop_bridge_and_tauri_csp_conformance() {
         "get_desktop_info",
         "open_external_url",
         "send_notification",
-        "load_window_state",
-        "save_window_state",
         "open_new_window",
         "open_deep_link",
         "take_pending_deep_link",
@@ -1012,30 +1023,38 @@ fn verifies_desktop_bridge_and_tauri_csp_conformance() {
         "list_desktop_hosts",
         "save_desktop_host",
         "switch_desktop_host",
+        "open_preview_window",
+        "close_preview_window",
+        "capture_desktop_screenshot",
+        "transcribe_desktop_speech",
+        "reveal_in_file_manager",
+        "open_workspace_file",
     ];
-    let mut checked_cmds = 0usize;
-    for line in bridge_src.lines() {
-        if let Some(pos) = line.find("invokeTauri") {
-            let tail = &line[pos + "invokeTauri".len()..];
-            if let Some(paren) = tail.find('(') {
-                let after_paren = tail[paren + 1..].trim_start();
-                if let Some(rest) = after_paren.strip_prefix('\'') {
-                    if let Some(end) = rest.find('\'') {
-                        let cmd = &rest[..end];
-                        assert!(
-                            registered_cmds.contains(&cmd),
-                            "desktop-bridge.ts invokes unregistered Tauri command: {cmd}"
-                        );
-                        checked_cmds += 1;
-                    }
-                }
+    let mut invoked_cmds = std::collections::HashSet::<String>::new();
+    let mut scan: &str = &bridge_src;
+    while let Some(pos) = scan.find("invokeTauri") {
+        scan = &scan[pos + "invokeTauri".len()..];
+        let Some(paren) = scan.find('(') else {
+            break;
+        };
+        let after_paren = scan[paren + 1..].trim_start();
+        if let Some(rest) = after_paren.strip_prefix('\'') {
+            if let Some(end) = rest.find('\'') {
+                let cmd = &rest[..end];
+                assert!(
+                    registered_cmds.contains(&cmd),
+                    "desktop-bridge.ts invokes unregistered Tauri command: {cmd}"
+                );
+                invoked_cmds.insert(cmd.to_string());
             }
         }
     }
-    assert!(
-        checked_cmds >= 6,
-        "expected desktop-bridge.ts conformance check to inspect at least 6 Tauri commands, found {checked_cmds}"
-    );
+    for reg in registered_cmds {
+        assert!(
+            invoked_cmds.contains(reg),
+            "Registered Tauri command '{reg}' has no wrapper in desktop-bridge.ts (dead IPC)"
+        );
+    }
 
     // 3. Canonical @goodvibes/contracts defines all expected drivers, permission modes, and autonomy levels
     let mut contracts_src = fs::read_to_string(repo_root.join("packages/contracts/src/index.ts"))
@@ -1365,4 +1384,274 @@ fn terminates_verified_live_local_daemon_pid_before_restart() {
     assert!(!is_daemon_pid_alive(pid), "daemon pid must be terminated after restart stop");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validates_preview_window_urls_strictly_loopback_only() {
+    for good in [
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:3000/app?tab=home#top",
+        "http://localhost:8080/dashboard",
+        "https://127.0.0.1:8443/preview",
+        "http://[::1]:4321/",
+    ] {
+        assert!(
+            validate_preview_window_url(good).is_ok(),
+            "should allow loopback preview URL: {good}"
+        );
+    }
+
+    for bad in [
+        "",
+        "https://example.com:443/app",
+        "http://192.168.1.25:3000",
+        "http://0.0.0.0:3000",
+        "http://127.0.0.1/no-port",
+        "http://127.0.0.1:0/zero-port",
+        "http://user:pass@127.0.0.1:3000",
+        "http://127.0.0.1:3000@evil.example/",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "data:text/html,<h1>hi</h1>",
+        "ws://127.0.0.1:3000/ws",
+        "http://127.0.0.1:3000/\r\nX-Test: 1",
+        "http://127.0.0.1:3000/<script>",
+    ] {
+        assert!(
+            validate_preview_window_url(bad).is_err(),
+            "must reject non-loopback or unsafe preview URL: {bad}"
+        );
+    }
+
+    assert_eq!(format_preview_window_title(None), "GoodVibes Preview");
+    assert_eq!(
+        format_preview_window_title(Some("  Vite App\n\x00 ")),
+        "GoodVibes Preview — Vite App"
+    );
+}
+
+#[test]
+fn enforces_canonical_workspace_containment_and_blocks_symlink_escapes() {
+    let root = temp_test_dir("ws-contain");
+    let workspace = root.join("workspace");
+    let nested = workspace.join("src");
+    let outside = root.join("outside");
+    fs::create_dir_all(&nested).expect("mkdir nested");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+
+    let valid_file = nested.join("main.ts");
+    let outside_file = outside.join("secret.txt");
+    let launcher_file = workspace.join("evil.desktop");
+    fs::write(&valid_file, "export const x = 1;\n").expect("write valid");
+    fs::write(&outside_file, "top-secret\n").expect("write outside");
+    fs::write(&launcher_file, "[Desktop Entry]\nExec=id\n").expect("write launcher");
+
+    let ws_str = workspace.to_string_lossy().to_string();
+
+    // Valid relative and absolute files inside workspace succeed
+    let rel_open = resolve_open_file_target("src/main.ts", &ws_str).expect("relative open");
+    assert_eq!(rel_open, fs::canonicalize(&valid_file).unwrap());
+    let abs_open =
+        resolve_open_file_target(&valid_file.to_string_lossy(), &ws_str).expect("abs open");
+    assert_eq!(abs_open, fs::canonicalize(&valid_file).unwrap());
+
+    let reveal = resolve_reveal_target("src/main.ts", &ws_str).expect("reveal target");
+    #[cfg(target_os = "macos")]
+    assert_eq!(reveal, fs::canonicalize(&valid_file).unwrap());
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(reveal, fs::canonicalize(&nested).unwrap());
+
+    // Traversal outside workspace is blocked
+    assert!(resolve_contained_workspace_path("../outside/secret.txt", &ws_str).is_err());
+    assert!(resolve_contained_workspace_path(&outside_file.to_string_lossy(), &ws_str).is_err());
+
+    // Sensitive system roots are refused as workspace_root
+    assert!(resolve_contained_workspace_path("hosts", "/etc").is_err());
+    assert!(resolve_contained_workspace_path("etc/hosts", "/").is_err());
+
+    // Directories are refused by open_workspace_file (only regular files)
+    assert!(resolve_open_file_target("src", &ws_str).is_err());
+
+    // OS desktop launcher files are refused by open_workspace_file
+    assert!(resolve_open_file_target("evil.desktop", &ws_str).is_err());
+
+    // Symlink inside workspace pointing outside workspace MUST be refused
+    #[cfg(unix)]
+    {
+        let escape_link = nested.join("escape.txt");
+        std::os::unix::fs::symlink(&outside_file, &escape_link).expect("create escape symlink");
+        assert!(
+            resolve_contained_workspace_path("src/escape.txt", &ws_str).is_err(),
+            "symlink escaping workspace must be rejected"
+        );
+        assert!(resolve_reveal_target("src/escape.txt", &ws_str).is_err());
+        assert!(resolve_open_file_target("src/escape.txt", &ws_str).is_err());
+
+        let escape_dir = workspace.join("escape-dir");
+        std::os::unix::fs::symlink(&outside, &escape_dir).expect("create dir symlink");
+        assert!(
+            resolve_contained_workspace_path("escape-dir/secret.txt", &ws_str).is_err(),
+            "nested symlink directory escaping workspace must be rejected"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn selects_screenshot_backends_and_enforces_png_size_and_format_bounds() {
+    // Mode parsing
+    assert_eq!(parse_screenshot_mode(None).unwrap(), ScreenshotMode::Region);
+    assert_eq!(parse_screenshot_mode(Some("region")).unwrap(), ScreenshotMode::Region);
+    assert_eq!(parse_screenshot_mode(Some("screen")).unwrap(), ScreenshotMode::Screen);
+    assert!(parse_screenshot_mode(Some("window;rm -rf /")).is_err());
+
+    // Wayland/Hyprland backend selection
+    assert_eq!(
+        select_screenshot_backend("linux", ScreenshotMode::Region, true, |t| {
+            matches!(t, "slurp" | "grim")
+        })
+        .unwrap(),
+        ScreenshotBackend::GrimSlurp
+    );
+    assert_eq!(
+        select_screenshot_backend("linux", ScreenshotMode::Screen, true, |t| t == "grim").unwrap(),
+        ScreenshotBackend::GrimFull
+    );
+    assert_eq!(
+        select_screenshot_backend("linux", ScreenshotMode::Region, true, |t| t == "spectacle")
+            .unwrap(),
+        ScreenshotBackend::Spectacle
+    );
+    assert_eq!(
+        select_screenshot_backend("linux", ScreenshotMode::Region, true, |t| {
+            t == "gnome-screenshot"
+        })
+        .unwrap(),
+        ScreenshotBackend::GnomeScreenshot
+    );
+    // X11 fallback tools
+    assert_eq!(
+        select_screenshot_backend("linux", ScreenshotMode::Region, false, |t| t == "import")
+            .unwrap(),
+        ScreenshotBackend::ImageMagickImport
+    );
+    assert_eq!(
+        select_screenshot_backend("linux", ScreenshotMode::Screen, false, |t| t == "scrot")
+            .unwrap(),
+        ScreenshotBackend::Scrot
+    );
+    // macOS
+    assert_eq!(
+        select_screenshot_backend("macos", ScreenshotMode::Region, false, |t| {
+            t == "screencapture"
+        })
+        .unwrap(),
+        ScreenshotBackend::MacOsScreencapture
+    );
+    // No tools installed returns clear error
+    assert!(select_screenshot_backend("linux", ScreenshotMode::Region, true, |_| false).is_err());
+
+    // Base64 encoder sanity
+    assert_eq!(encode_base64(b""), "");
+    assert_eq!(encode_base64(b"f"), "Zg==");
+    assert_eq!(encode_base64(b"fo"), "Zm8=");
+    assert_eq!(encode_base64(b"foo"), "Zm9v");
+    assert_eq!(encode_base64(b"GoodVibes"), "R29vZFZpYmVz");
+
+    // Valid minimal PNG header (16x12)
+    let mut fake_png = vec![
+        137, 80, 78, 71, 13, 10, 26, 10, // PNG signature
+        0, 0, 0, 13, // IHDR length
+        b'I', b'H', b'D', b'R',
+        0, 0, 0, 16, // width = 16
+        0, 0, 0, 12, // height = 12
+        8, 6, 0, 0, 0,
+    ];
+    assert_eq!(parse_png_dimensions(&fake_png), Some((16, 12)));
+    let res = build_screenshot_result_from_bytes(&fake_png).expect("valid png result");
+    assert!(res.data_url.starts_with("data:image/png;base64,"));
+    assert_eq!(res.width, Some(16));
+    assert_eq!(res.height, Some(12));
+    assert_eq!(res.bytes, fake_png.len());
+
+    // Rejects non-PNG payload and oversized payload (> 8 MiB)
+    assert!(build_screenshot_result_from_bytes(b"not a png").is_err());
+    fake_png.resize(MAX_SCREENSHOT_BYTES + 1, 0);
+    assert!(build_screenshot_result_from_bytes(&fake_png).is_err());
+
+    // Bounded file read enforces size cap and rejects symlinks
+    let dir = temp_test_dir("shot-bounds");
+    let small_path = dir.join("small.png");
+    let mut small_png = vec![
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 8, 0, 0,
+        0, 8,
+    ];
+    fs::write(&small_path, &small_png).expect("write small png");
+    assert_eq!(read_bounded_png_file(&small_path, 64).unwrap(), small_png);
+    assert!(read_bounded_png_file(&small_path, 8).is_err());
+
+    #[cfg(unix)]
+    {
+        let link_path = dir.join("link.png");
+        std::os::unix::fs::symlink(&small_path, &link_path).expect("symlink png");
+        assert!(read_bounded_png_file(&link_path, 64).is_err());
+    }
+
+    small_png.clear();
+    let empty_path = dir.join("empty.png");
+    fs::write(&empty_path, &small_png).expect("write empty");
+    assert!(read_bounded_png_file(&empty_path, 64).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validates_speech_timeout_bounds_and_backend_selection() {
+    assert_eq!(clamp_speech_timeout_secs(None), DEFAULT_SPEECH_TIMEOUT_SECS);
+    assert_eq!(clamp_speech_timeout_secs(Some(0)), MIN_SPEECH_TIMEOUT_SECS);
+    assert_eq!(clamp_speech_timeout_secs(Some(1)), MIN_SPEECH_TIMEOUT_SECS);
+    assert_eq!(clamp_speech_timeout_secs(Some(20)), 20);
+    assert_eq!(clamp_speech_timeout_secs(Some(999)), MAX_SPEECH_TIMEOUT_SECS);
+
+    let model = PathBuf::from("/tmp/ggml-base.en.bin");
+    let whisper_plan = select_speech_backend(
+        "linux",
+        |t| matches!(t, "whisper-cli" | "arecord"),
+        || Some(model.clone()),
+    )
+    .expect("whisper plan");
+    assert_eq!(
+        whisper_plan,
+        SpeechBackendPlan::WhisperCli {
+            whisper_bin: "whisper-cli".to_string(),
+            recorder_bin: "arecord".to_string(),
+            model_path: model.clone(),
+        }
+    );
+
+    // Missing model returns clear unavailability reason
+    let no_model_err = select_speech_backend(
+        "linux",
+        |t| matches!(t, "whisper-cli" | "arecord"),
+        || None,
+    )
+    .expect_err("missing model");
+    assert!(no_model_err.contains("GGML Whisper model"));
+
+    // macOS falls back to `hear` when whisper-cli is absent
+    assert_eq!(
+        select_speech_backend("macos", |t| t == "hear", || None).expect("macos hear"),
+        SpeechBackendPlan::MacOsHear
+    );
+
+    // Neither installed returns helpful unavailable reason
+    let unavailable = select_speech_backend("linux", |_| false, || None)
+        .expect_err("no backend");
+    assert!(unavailable.contains("No local OS speech-to-text backend"));
+
+    // Model candidates prioritize explicit env override
+    let cands = resolve_whisper_model_candidates(Path::new("/home/dev/.goodvibes/v4"), Some("/custom/model.bin"));
+    assert_eq!(cands[0], PathBuf::from("/custom/model.bin"));
+    assert!(cands.iter().any(|p| p.ends_with("models/ggml-base.en.bin")));
 }

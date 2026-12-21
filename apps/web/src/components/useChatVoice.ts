@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type { ConnectionState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { isDesktopShell, transcribeDesktopSpeech } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import type { VoiceStreamClient } from '../lib/voice-stream-client.ts';
@@ -33,7 +34,7 @@ export interface UseChatVoiceResult {
 export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   const { client, connection, setComposer, onNotify } = params;
   const [recording, setRecording] = useState(false);
-  const [voiceCaptureMode, setVoiceCaptureMode] = useState<'idle' | 'daemon' | 'browser'>('idle');
+  const [voiceCaptureMode, setVoiceCaptureMode] = useState<'idle' | 'daemon' | 'browser' | 'desktop'>('idle');
   const [speakingActive, setSpeakingActive] = useState(false);
   const [wakeEnabled, setWakeEnabled] = useState<boolean>(isWakeEnabledInStorage);
   const [wakePhrase, setWakePhrase] = useState<string>(getStoredWakePhrase);
@@ -330,6 +331,12 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
 
     if (recording || recordingPendingRef.current) {
       recordingPendingRef.current = false;
+      if (voiceCaptureMode === 'desktop') {
+        voiceClientGenRef.current += 1;
+        setRecording(false);
+        setVoiceCaptureMode('idle');
+        return;
+      }
       if (voiceCaptureMode === 'daemon' && voiceStreamRef.current) {
         const activeStream = voiceStreamRef.current;
         setRecording(false);
@@ -384,50 +391,85 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       void bargeInSpeech();
     }
 
-    if (reqClient && connection === 'connected') {
-      recordingPendingRef.current = true;
-      void ensureVoiceStreamClient(reqClient)
-        .then((activeStream) => {
-          if (!activeStream || !isVoiceCurrent() || !recordingPendingRef.current) {
-            return null;
-          }
-          return activeStream.startCapture({ enableNoiseSuppression: true }).then((res) => ({ activeStream, res }));
-        })
-        .then((outcome) => {
-          if (!outcome) {
-            if (recordingPendingRef.current && isVoiceCurrent()) {
-              recordingPendingRef.current = false;
+    const startFallbackVoiceInput = (): void => {
+      if (reqClient && connection === 'connected') {
+        recordingPendingRef.current = true;
+        void ensureVoiceStreamClient(reqClient)
+          .then((activeStream) => {
+            if (!activeStream || !isVoiceCurrent() || !recordingPendingRef.current) {
+              return null;
+            }
+            return activeStream.startCapture({ enableNoiseSuppression: true }).then((res) => ({ activeStream, res }));
+          })
+          .then((outcome) => {
+            if (!outcome) {
+              if (recordingPendingRef.current && isVoiceCurrent()) {
+                recordingPendingRef.current = false;
+                startBrowserVoiceInput();
+              }
+              return;
+            }
+            const { activeStream, res } = outcome;
+            if (!isVoiceCurrent() || !recordingPendingRef.current || voiceStreamRef.current !== activeStream) {
+              if (res.mode === 'daemon') {
+                void activeStream.cancelCapture();
+              }
+              return;
+            }
+            recordingPendingRef.current = false;
+            if (res.mode === 'daemon') {
+              setVoiceCaptureMode('daemon');
+              setRecording(true);
+              onNotify(`Recording via ${res.spec.backend} push-to-talk (click Mic again to transcribe)...`, 'info');
+              return;
+            }
+            startBrowserVoiceInput();
+          })
+          .catch(() => {
+            const wasPending = recordingPendingRef.current;
+            recordingPendingRef.current = false;
+            if (wasPending && isVoiceCurrent()) {
               startBrowserVoiceInput();
             }
-            return;
-          }
-          const { activeStream, res } = outcome;
-          if (!isVoiceCurrent() || !recordingPendingRef.current || voiceStreamRef.current !== activeStream) {
-            if (res.mode === 'daemon') {
-              void activeStream.cancelCapture();
+          });
+        return;
+      }
+      startBrowserVoiceInput();
+    };
+
+    if (isDesktopShell()) {
+      recordingPendingRef.current = true;
+      setVoiceCaptureMode('desktop');
+      setRecording(true);
+      void transcribeDesktopSpeech(15)
+        .then((res) => {
+          if (!isVoiceCurrent()) return;
+          recordingPendingRef.current = false;
+          setRecording(false);
+          setVoiceCaptureMode('idle');
+          if (res?.available) {
+            if (res.text?.trim()) {
+              const phrase = res.text.trim();
+              setComposer((prev) => (prev ? `${prev} ${phrase}` : phrase));
+              onNotify(`Transcribed dictation via ${res.backend}`, 'success');
+            } else {
+              onNotify('No speech detected during desktop dictation', 'info');
             }
             return;
           }
-          recordingPendingRef.current = false;
-          if (res.mode === 'daemon') {
-            setVoiceCaptureMode('daemon');
-            setRecording(true);
-            onNotify(`Recording via ${res.spec.backend} push-to-talk (click Mic again to transcribe)...`, 'info');
-            return;
-          }
-          startBrowserVoiceInput();
+          startFallbackVoiceInput();
         })
         .catch(() => {
-          const wasPending = recordingPendingRef.current;
+          if (!isVoiceCurrent()) return;
           recordingPendingRef.current = false;
-          if (wasPending && isVoiceCurrent()) {
-            startBrowserVoiceInput();
-          }
+          setRecording(false);
+          setVoiceCaptureMode('idle');
+          startFallbackVoiceInput();
         });
       return;
     }
 
-    startBrowserVoiceInput();
+    startFallbackVoiceInput();
   };
 
   const speakMessage = async (text: string): Promise<void> => {

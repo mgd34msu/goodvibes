@@ -1,6 +1,8 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AppWindow,
   ExternalLink,
+  FolderOpen,
   GitBranch,
   GitCommitHorizontal,
   GitPullRequest,
@@ -18,7 +20,15 @@ import {
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
-import { openExternalUrl } from '../lib/desktop-bridge.ts';
+import {
+  closeDesktopPreviewWindow,
+  isDesktopShell,
+  isLoopbackHostName,
+  openDesktopPreviewWindow,
+  openExternalUrl,
+  parseSafeDaemonUrl,
+  revealInFileManager,
+} from '../lib/desktop-bridge.ts';
 import { parseUnifiedDiff, type ParsedDiffHunk } from '../lib/diff-parser.ts';
 import {
   buildPreviewTunnelWsUrl,
@@ -230,6 +240,7 @@ export function InspectorPanels(props: {
   // Live Preview state
   const [selectedPreviewUrl, setSelectedPreviewUrl] = useState<string>('');
   const [previewNonce, setPreviewNonce] = useState(0);
+  const [previewWindowOpen, setPreviewWindowOpen] = useState(false);
   const [viewportMode, setViewportMode] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
   const [tunnelState, setTunnelState] = useState<PreviewTunnelState | 'idle'>('idle');
   const [tunnelUrl, setTunnelUrl] = useState<string>('');
@@ -1242,6 +1253,8 @@ export function InspectorPanels(props: {
                       isStaged={isStaged}
                       isUnstaged={isUnstaged}
                       hasSendToChat={Boolean(onSendToChat)}
+                      workspaceRoot={activeCwd}
+                      onNotify={onNotify}
                       onToggleCollapse={handleToggleCollapseDiffFile}
                       onStageFile={handleStageDiffFile}
                       onUnstageFile={handleUnstageDiffFile}
@@ -1264,17 +1277,34 @@ export function InspectorPanels(props: {
                   <span className="gv-truncate">
                     <strong>{wt.branch}</strong> {wt.isMain ? '(main)' : ''} · <code>{wt.path}</code>
                   </span>
-                  {!wt.isMain && (
-                    <button
-                      type="button"
-                      className="gv-icon-btn"
-                      title="Remove worktree"
-                      aria-label={`Remove worktree ${wt.branch}`}
-                      onClick={() => activeCwd && setConfirmRemoveWorktree({ path: wt.path, branch: wt.branch, cwd: activeCwd })}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  )}
+                  <div className="gv-row" style={{ gap: 4 }}>
+                    {isDesktopShell() && activeCwd && (
+                      <button
+                        type="button"
+                        className="gv-icon-btn"
+                        title="Reveal in folder"
+                        aria-label={`Reveal worktree ${wt.branch} in folder`}
+                        onClick={() => {
+                          void revealInFileManager(wt.path, activeCwd).then((ok) => {
+                            if (!ok) onNotify('Path is outside the active workspace root', 'error');
+                          });
+                        }}
+                      >
+                        <FolderOpen size={12} />
+                      </button>
+                    )}
+                    {!wt.isMain && (
+                      <button
+                        type="button"
+                        className="gv-icon-btn"
+                        title="Remove worktree"
+                        aria-label={`Remove worktree ${wt.branch}`}
+                        onClick={() => activeCwd && setConfirmRemoveWorktree({ path: wt.path, branch: wt.branch, cwd: activeCwd })}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
               <div className="gv-row">
@@ -1614,6 +1644,51 @@ export function InspectorPanels(props: {
                       <ExternalLink size={14} />
                     </button>
                   )}
+                  {isDesktopShell() && currentPreview && (() => {
+                    const parsed = parseSafeDaemonUrl(currentPreview.url);
+                    const isLoopbackPreview = Boolean(
+                      parsed
+                      && (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+                      && isLoopbackHostName(parsed.hostname)
+                      && parsed.port,
+                    );
+                    if (!isLoopbackPreview) return null;
+                    return (
+                      <>
+                        <button
+                          type="button"
+                          className="gv-btn"
+                          title="Open in dedicated native Desktop Preview Window"
+                          onClick={() => {
+                            void openDesktopPreviewWindow(currentPreview.url, currentPreview.title).then((ok) => {
+                              if (ok) {
+                                setPreviewWindowOpen(true);
+                                onNotify(`Opened preview window for ${currentPreview.title}`, 'success');
+                              } else {
+                                onNotify('Could not open native preview window (loopback URL required)', 'error');
+                              }
+                            });
+                          }}
+                        >
+                          <AppWindow size={13} /> Open in Preview Window
+                        </button>
+                        {previewWindowOpen && (
+                          <button
+                            type="button"
+                            className="gv-btn"
+                            title="Close dedicated Desktop Preview Window"
+                            onClick={() => {
+                              void closeDesktopPreviewWindow().then(() => {
+                                setPreviewWindowOpen(false);
+                              });
+                            }}
+                          >
+                            <X size={12} /> Close Window
+                          </button>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
                 {isRelayedPreview && (
                   <div className="gv-card" data-preview-relay-mode="true" style={{ fontSize: 12 }}>

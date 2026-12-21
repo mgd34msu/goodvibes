@@ -1361,6 +1361,7 @@ export function App() {
         <ArtifactsPanelBridge
           store={clientStore}
           sessionId={activeSessionId}
+          activeCwd={activeCwd}
           onClose={() => setArtifactsOpen(false)}
           onNotify={notify}
         />

@@ -37,12 +37,12 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 - `@goodvibes/driver-codex` — Sandboxed OpenAI Codex CLI harness.
 - `@goodvibes/driver-opencode` — Sandboxed OpenCode CLI harness.
 - `@goodvibes/driver-muse` — Sandboxed Muse CLI harness.
-- `@goodvibes/driver-acp` — Bidirectional ACP (Agent Client Protocol) JSON-RPC 2.0 driver and stdio host.
-- `@goodvibes/driver-antigravity` — Antigravity (`agy`) driver built behind `AgentDriver`, unit-tested strictly against local stubs (live/E2E execution paused pending Google ToS/AUP clarification).
+- `@goodvibes/driver-acp` — Bidirectional ACP (Agent Client Protocol) JSON-RPC 2.0 driver, stdio host, and first-class presets (`claude-code-acp`, `cursor-agent`, `kiro-cli`, `pi-acp`).
+- `@goodvibes/driver-antigravity` — Antigravity (`agy`) driver built behind `AgentDriver` with steer/rollback support via ACP; unit-tested strictly against local `spawnImpl` stubs.
 
 ### 3. Shared Services, Protocols & SDK (`packages/`)
 
-- `@goodvibes/tools-core` — Built-in core tools (`read`, `write`, `edit`, `multi_edit`, `bash`, `glob`, `grep`, `web_fetch`), semantic code index, `@file` expansion, QuickJS-WASM sandboxed plugin host, Ed25519-signed SHA-256 pinned capability bundles, and out-of-process MCP client/server (stdio, HTTP, SSE, OAuth 2.1 discovery/DCR/PKCE, SHA-256 tool digest pinning, `elicitation/create`).
+- `@goodvibes/tools-core` — Built-in core tools (`read`, `write`, `edit`, `multi_edit`, `bash`, `glob`, `grep`, `web_fetch`), semantic code index, `@file` expansion, Worker-isolated QuickJS-WASM sandboxed plugin host with persistent SQLite KV (`api.storage`), opt-in `--bundle-npm` bundler, opt-in dev hot reload, Ed25519-signed SHA-256 pinned capability bundles, and out-of-process MCP client/server (stdio, HTTP, SSE, OAuth 2.1 discovery/DCR/PKCE, SHA-256 tool digest pinning, `elicitation/create`).
 - `@goodvibes/plugin-sdk` — Typed public SDK and contracts for authoring capability-gated GoodVibes plugins, panels, tools, hooks, and channels.
 - `@goodvibes/relay-protocol` — Shared zero-knowledge E2EE Noise-NK handshake (`P-256` and `X25519`), `aes-256-gcm` / `chacha20-poly1305` framed tunnel, SAS verification codes, and bounded wire protocol shared by daemon and clients.
 - `@goodvibes/vcs-git` — Hardened Git execution (`GitHardeningError`), status/diff/stage/unstage/commit, hunk staging/reversion, per-thread worktrees, and hidden-ref turn checkpoints synchronized with conversation rollback.
@@ -57,7 +57,7 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 
 - `apps/daemon` — Single-process WAL SQLite daemon serving 643 classified HTTP/WS RPCs, cursor-resumable delta streams, SSE fallback, WAL read worker, versioned schema migrations, multi-user OIDC/SSO & rooms, Thread Handoff v2, unified MCP Gateway, `/v1` + A2A endpoints, per-principal auth isolation, seamless loopback same-origin browser bootstrap, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, durable `PhoneCommandStore`, multi-binary auto-updater with boot rollback, and live module/plugin lifecycles.
 - `apps/web` — Code-split React WebUI & installable mobile PWA (Chat, Work, Library, Personal, Automation, Places, Infra, Phone Node, Fleet DAG, Diff Multibuffer, Multi-tab xterm PTY, Live Preview, Service Worker offline/update lifecycle) enforced under a 550 KB eager JS bundle budget.
-- `apps/desktop` — Thin Tauri v2 (Rust) desktop shell wrapping `apps/web` with hardened CSP, single-instance handoff, multi-monitor window-state clamping, and deep-link validation.
+- `apps/desktop` — Thin Tauri v2 (Rust) desktop shell wrapping `apps/web` with hardened CSP, single-instance handoff, multi-monitor window-state clamping, deep-link validation, host switcher, dedicated preview window, native screenshot capture + annotator, native speech dictation hook, and workspace-contained file reveal/open.
 - `apps/cli` — Unified `goodvibes` CLI/TUI (with `--agent` and legacy `goodvibes-agent` alias), 2D cell-grid ANSI TUI compositor with frame coalescing, borderless modal kit, 71 declarative slash commands, `--inline`/`--accessible`/`--ssh`/`--standalone` modes, `/hosts` multi-host switching, `db salvage` / `backup` CLI, and headless `goodvibes run`.
 
 ---
@@ -90,12 +90,12 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 | Check | Command | Enforces |
 | --- | --- | --- |
 | `any:check` | `bun run any:check` | Zero `any` types and zero production double-casts via TypeScript AST |
-| `architecture:check` | `bun run architecture:check` | Spine layering, contained-spawn allowlist, canonical SSRF boundary, zero live Antigravity spawns in tests |
+| `architecture:check` | `bun run architecture:check` | Spine layering, daemon opt-in module decoupling, contained-spawn allowlist, canonical SSRF boundary, zero live Antigravity spawns in tests |
 | `commands:check` | `bun run commands:check` | All 71 slash commands declarative via `defineCommand` with valid metadata |
 | `credential-literals:check` | `bun run credential-literals:check` | 16 secret/token/PEM/JWT/URL-password/Luhn-card detectors |
 | `credential-scope:check` | `bun run credential-scope:check` | All declared `secrets.set(...)` keys classified in `packages/policy/src/credential-scope.ts` |
 | `contracts:check` | `bun run contracts:check` | Core Zod schemas, 7 driver IDs, 5 permission modes |
-| `ddl:check` | `bun run ddl:check` | All 147 SQLite tables unique across production files (0 duplicates) |
+| `ddl:check` | `bun run ddl:check` | All 149 SQLite tables unique across production files (0 duplicates) |
 | `module-abi:check` | `bun run module-abi:check` | All 37 opt-in modules use `ModuleContext` ABI with zero cross-module queries and zero eager `mod_*` tables at boot |
 | `rpc-auth:check` | `bun run rpc-auth:check` | All 643 RPC methods classified across owner-only, admin, and scoped principals |
 | `rpc-surface:check` | `bun run rpc-surface:check` | Full client-to-daemon RPC surface coverage (`ui-planned=0`, `uncovered=0`) |
@@ -105,6 +105,6 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 | `test` | `bun run test` | Full isolated, network-blocked test suite (`421` test files across `packages/`, `modules/`, and `apps/`) |
 | `build:web` | `bun run build:web` | Production Vite build of `apps/web` |
 | `web:bundle-budget` | `bun run web:bundle-budget` | Eager WebUI JS (`<= 550 KB`) and font budgets |
-| `desktop:bundle-check` | `bun run desktop:bundle-check` | Tauri `index.html` assets, `visible=false`, hardened CSP, and 15/15 IPC capabilities |
-| `desktop:cargo-test` | `cargo test` in `apps/desktop/src-tauri` | Rust desktop unit tests (`23` tests) |
+| `desktop:bundle-check` | `bun run desktop:bundle-check` | Tauri `index.html` assets, `visible=false`, hardened CSP, and 19/19 IPC capabilities |
+| `desktop:cargo-test` | `cargo test` in `apps/desktop/src-tauri` | Rust desktop unit tests (`27` tests) |
 | `desktop:cargo-clippy` | `cargo clippy --all-targets -- -D warnings` | Zero Rust warnings |

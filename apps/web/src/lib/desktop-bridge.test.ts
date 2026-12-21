@@ -2,17 +2,24 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
+  captureDesktopScreenshot,
+  closeDesktopPreviewWindow,
   consumePairingFragment,
   defaultSameOriginWsUrl,
   getAppBasePath,
   getDaemonBootDiagnostics,
+  isDesktopShell,
   matchesCurrentSwScope,
+  openDesktopPreviewWindow,
+  openWorkspaceFile,
   parseSafeDaemonUrl,
   resolveDaemonConnection,
   restartLocalDaemon,
+  revealInFileManager,
   saveDesktopHost,
   subscribeDesktopDaemonEvents,
   subscribeDesktopMenuEvents,
+  transcribeDesktopSpeech,
   validateDaemonWsUrl,
   waitForDesktopDaemon,
   type DaemonBootErrorEvent,
@@ -492,5 +499,114 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     expect('relay_url' in hostPayload).toBe(false);
     expect('route_tier' in hostPayload).toBe(false);
     expect('is_default' in hostPayload).toBe(false);
+  });
+
+  test('Desktop Shell v2 IPC wrappers validate inputs, map arguments cleanly, and zero dead IPC commands remain', async () => {
+    // Non-Tauri browser fails closed
+    installFakeWindow('https://app.goodvibes.test/');
+    expect(isDesktopShell()).toBe(false);
+    expect(await openDesktopPreviewWindow('http://127.0.0.1:5173', 'Vite')).toBe(false);
+    expect(await closeDesktopPreviewWindow()).toBe(false);
+    expect(await captureDesktopScreenshot('region')).toBeNull();
+    expect(await transcribeDesktopSpeech(10)).toBeNull();
+    expect(await revealInFileManager('src/index.ts', '/repo')).toBe(false);
+    expect(await openWorkspaceFile('src/index.ts', '/repo')).toBe(false);
+
+    const calls: Array<{ readonly cmd: string; readonly args?: Record<string, unknown> | undefined }> = [];
+    installFakeWindow('tauri://localhost/', {
+      tauriInvoke: async (cmd, args) => {
+        calls.push({ cmd, args });
+        if (cmd === 'open_preview_window') return 'goodvibes-preview';
+        if (cmd === 'close_preview_window') return true;
+        if (cmd === 'capture_desktop_screenshot') {
+          return {
+            dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+            width: 320,
+            height: 200,
+            bytes: 1024,
+          };
+        }
+        if (cmd === 'transcribe_desktop_speech') {
+          return {
+            available: true,
+            text: 'open pull requests',
+            backend: 'whisper-cli',
+          };
+        }
+        if (cmd === 'reveal_in_file_manager' || cmd === 'open_workspace_file') {
+          return undefined;
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      },
+    });
+    expect(isDesktopShell()).toBe(true);
+
+    // Unsafe preview URLs are rejected before IPC invoke
+    expect(await openDesktopPreviewWindow('https://evil.example:443/app')).toBe(false);
+    expect(await openDesktopPreviewWindow('file:///etc/passwd')).toBe(false);
+    expect(await openDesktopPreviewWindow('javascript:alert(1)')).toBe(false);
+    expect(await openDesktopPreviewWindow('http://127.0.0.1/no-port')).toBe(false);
+    expect(calls).toHaveLength(0);
+
+    // Valid loopback preview URL + close
+    expect(await openDesktopPreviewWindow('http://127.0.0.1:5173/app', 'Vite Dev')).toBe(true);
+    expect(await closeDesktopPreviewWindow()).toBe(true);
+
+    // Screenshot capture + speech transcription
+    const shot = await captureDesktopScreenshot('region');
+    expect(shot).toEqual({
+      dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      width: 320,
+      height: 200,
+      bytes: 1024,
+    });
+    const speech = await transcribeDesktopSpeech(12);
+    expect(speech).toEqual({
+      available: true,
+      text: 'open pull requests',
+      backend: 'whisper-cli',
+    });
+
+    // Workspace-contained file reveal & open
+    expect(await revealInFileManager('src/index.ts', '/home/dev/repo')).toBe(true);
+    expect(await openWorkspaceFile('src/index.ts', '/home/dev/repo')).toBe(true);
+    expect(await revealInFileManager('', '/home/dev/repo')).toBe(false);
+    expect(await openWorkspaceFile('src/index.ts', '   ')).toBe(false);
+
+    expect(calls).toEqual([
+      { cmd: 'open_preview_window', args: { url: 'http://127.0.0.1:5173/app', title: 'Vite Dev' } },
+      { cmd: 'close_preview_window', args: undefined },
+      { cmd: 'capture_desktop_screenshot', args: { mode: 'region' } },
+      { cmd: 'transcribe_desktop_speech', args: { timeoutSecs: 12 } },
+      { cmd: 'reveal_in_file_manager', args: { path: 'src/index.ts', workspaceRoot: '/home/dev/repo' } },
+      { cmd: 'open_workspace_file', args: { path: 'src/index.ts', workspaceRoot: '/home/dev/repo' } },
+    ]);
+
+    // Verify 100% IPC sync & zero dead commands across lib.rs, build.rs, capabilities/default.json, and desktop-bridge.ts
+    const tauriRoot = resolve(import.meta.dir, '../../../desktop/src-tauri');
+    const libRs = readFileSync(resolve(tauriRoot, 'src/lib.rs'), 'utf8');
+    const buildRs = readFileSync(resolve(tauriRoot, 'build.rs'), 'utf8');
+    const capJson = JSON.parse(readFileSync(resolve(tauriRoot, 'capabilities/default.json'), 'utf8')) as {
+      readonly permissions: readonly string[];
+    };
+    const bridgeSrc = readFileSync(resolve(import.meta.dir, 'desktop-bridge.ts'), 'utf8');
+
+    expect(libRs).not.toContain('fn load_window_state(');
+    expect(libRs).not.toContain('fn save_window_state(');
+    expect(buildRs).not.toContain('"load_window_state"');
+    expect(buildRs).not.toContain('"save_window_state"');
+    expect(capJson.permissions).not.toContain('allow-load-window-state');
+    expect(capJson.permissions).not.toContain('allow-save-window-state');
+
+    const buildCmds = [...buildRs.matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]!);
+    const handlerBlock = /generate_handler!\s*\[([\s\S]*?)\]/.exec(libRs)?.[1] ?? '';
+    const handlerCmds = [...handlerBlock.matchAll(/\b([a-z][a-z0-9_]+)\b/g)].map((m) => m[1]!);
+    const bridgeCmds = [...bridgeSrc.matchAll(/invokeTauri(?:<[^>]+>)?\s*\(\s*'([a-z0-9_]+)'/g)].map((m) => m[1]!);
+
+    expect(new Set(handlerCmds)).toEqual(new Set(buildCmds));
+    expect(new Set(bridgeCmds)).toEqual(new Set(buildCmds));
+    for (const cmd of buildCmds) {
+      expect(capJson.permissions).toContain(`allow-${cmd.replace(/_/g, '-')}`);
+    }
   });
 });

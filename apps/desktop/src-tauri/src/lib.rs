@@ -1,6 +1,9 @@
 pub mod daemon;
 pub mod discovery;
+pub mod files;
 pub mod hosts;
+pub mod media;
+pub mod preview_window;
 pub mod routes;
 pub mod single_instance;
 pub mod window_state;
@@ -18,10 +21,24 @@ pub use discovery::{
     probe_daemon_health, read_daemon_discovery_from, resolve_daemon_discovery,
     resolve_daemon_discovery_with_env, resolve_v4_home, DaemonDiscovery,
 };
+pub use files::{
+    resolve_contained_workspace_path, resolve_open_file_target, resolve_reveal_target,
+};
 pub use hosts::{
     default_desktop_hosts_store, format_desktop_window_title, is_valid_safe_host_id,
     load_desktop_hosts_from, save_desktop_host_in, save_desktop_hosts_to, switch_desktop_host_in,
     DesktopHostProfile, DesktopHostsStore, SwitchHostPayload, DEFAULT_HOST_ID, DEFAULT_HOST_LABEL,
+};
+pub use media::{
+    build_screenshot_result_from_bytes, clamp_speech_timeout_secs, encode_base64,
+    parse_png_dimensions, parse_screenshot_mode, read_bounded_png_file,
+    resolve_whisper_model_candidates, select_screenshot_backend, select_speech_backend,
+    DesktopSpeechResult, ScreenshotBackend, ScreenshotCaptureResult, ScreenshotMode,
+    SpeechBackendPlan, DEFAULT_SPEECH_TIMEOUT_SECS, MAX_SCREENSHOT_BYTES, MAX_SPEECH_TIMEOUT_SECS,
+    MIN_SPEECH_TIMEOUT_SECS,
+};
+pub use preview_window::{
+    format_preview_window_title, validate_preview_window_url, PREVIEW_WINDOW_LABEL,
 };
 pub use routes::{
     parse_deep_link_route, select_primary_window_label, validate_external_url,
@@ -56,6 +73,9 @@ use daemon::{
     start_local_daemon_blocking, DaemonBootTracker,
 };
 use discovery::discover_daemon_blocking;
+use files::{open_workspace_file_blocking, reveal_in_file_manager_blocking};
+use media::{capture_desktop_screenshot_blocking, transcribe_desktop_speech_blocking};
+use preview_window::{close_preview_window_blocking, open_preview_window_blocking};
 use routes::extract_host_id_from_hash_route;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use single_instance::SingleInstanceGuard;
@@ -80,7 +100,7 @@ pub struct DesktopInfo {
     pub is_desktop: bool,
 }
 
-fn spawn_and_reap(mut cmd: Command) -> Result<(), String> {
+pub(crate) fn spawn_and_reap(mut cmd: Command) -> Result<(), String> {
     let mut child = cmd.spawn().map_err(|e| format!("Spawn failed: {e}"))?;
     std::thread::spawn(move || {
         let _ = child.wait();
@@ -175,18 +195,66 @@ fn send_notification(title: String, body: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn load_window_state() -> Option<WindowState> {
-    load_window_state_from(&resolve_v4_home())
-}
-
-#[tauri::command]
-fn save_window_state(state: WindowState) -> Result<(), String> {
-    save_window_state_to(&resolve_v4_home(), state)
-}
-
-#[tauri::command]
 fn take_pending_deep_link(state: tauri::State<'_, PendingDeepLink>) -> Option<String> {
     state.0.lock().ok().and_then(|mut g| g.take())
+}
+
+#[tauri::command]
+async fn open_preview_window(
+    app: tauri::AppHandle,
+    url: String,
+    title: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        open_preview_window_blocking(&app, &url, title.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Failed to join preview window task: {e}"))?
+}
+
+#[tauri::command]
+async fn close_preview_window(app: tauri::AppHandle) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || close_preview_window_blocking(&app))
+        .await
+        .map_err(|e| format!("Failed to join close preview window task: {e}"))?
+}
+
+#[tauri::command]
+async fn capture_desktop_screenshot(
+    mode: Option<String>,
+) -> Result<ScreenshotCaptureResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        capture_desktop_screenshot_blocking(mode.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Failed to join screenshot capture task: {e}"))?
+}
+
+#[tauri::command]
+async fn transcribe_desktop_speech(
+    timeout_secs: Option<u32>,
+) -> Result<DesktopSpeechResult, String> {
+    tauri::async_runtime::spawn_blocking(move || transcribe_desktop_speech_blocking(timeout_secs))
+        .await
+        .map_err(|e| format!("Failed to join speech transcription task: {e}"))
+}
+
+#[tauri::command]
+async fn reveal_in_file_manager(path: String, workspace_root: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        reveal_in_file_manager_blocking(&path, &workspace_root)
+    })
+    .await
+    .map_err(|e| format!("Failed to join reveal file task: {e}"))?
+}
+
+#[tauri::command]
+async fn open_workspace_file(path: String, workspace_root: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        open_workspace_file_blocking(&path, &workspace_root)
+    })
+    .await
+    .map_err(|e| format!("Failed to join open workspace file task: {e}"))?
 }
 
 fn active_host_window_title() -> String {
@@ -727,8 +795,6 @@ pub fn run() {
             get_desktop_info,
             open_external_url,
             send_notification,
-            load_window_state,
-            save_window_state,
             open_new_window,
             open_deep_link,
             take_pending_deep_link,
@@ -738,6 +804,12 @@ pub fn run() {
             list_desktop_hosts,
             save_desktop_host,
             switch_desktop_host,
+            open_preview_window,
+            close_preview_window,
+            capture_desktop_screenshot,
+            transcribe_desktop_speech,
+            reveal_in_file_manager,
+            open_workspace_file,
         ])
         .build(tauri::generate_context!())
         .expect("error while building GoodVibes desktop");

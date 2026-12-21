@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { unrefTimer, type PermissionMode } from '@goodvibes/contracts';
 import type { PolicyDecision, PolicyGate, PolicyRequest } from '@goodvibes/policy';
@@ -9,8 +9,6 @@ import {
   stopChildGracefully,
   type ContainedProcessHandle,
   type ContainedProcessOptions,
-  type RemoteSandboxProvider,
-  type RemoteSandboxSessionHandle,
 } from '@goodvibes/sandbox';
 import {
   resolveToolContainment,
@@ -22,7 +20,6 @@ import { resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import {
   applyPythonPtcUpdatedInput,
-  buildRemotePythonPtcScript,
   capTextBytes,
   redactUnknownForKernel,
   resolveDesiredPythonPtcPosture,
@@ -271,8 +268,6 @@ export interface PythonPtcKernelManagerOptions {
   readonly pythonBin?: string | undefined;
   /** Defaults to `spawnContainedProcess` from `@goodvibes/sandbox`. */
   readonly spawnProcess?: PythonPtcSpawnProcessFn | undefined;
-  /** Optional cloud/container `RemoteSandboxProvider` used instead of local contained process. */
-  readonly remoteSandbox?: RemoteSandboxProvider | undefined;
   readonly clock?: (() => number) | undefined;
 }
 
@@ -291,7 +286,7 @@ export interface PythonPtcEvalResult {
   readonly result?: unknown;
   readonly error?: string | undefined;
   readonly toolCalls: number;
-  readonly backend: 'local-contained' | 'remote-sandbox';
+  readonly backend: 'local-contained';
   readonly timedOut?: boolean | undefined;
   readonly aborted?: boolean | undefined;
 }
@@ -299,7 +294,7 @@ export interface PythonPtcEvalResult {
 export interface PythonPtcSessionInfo {
   readonly sessionId: string;
   readonly workspaceRoot: string;
-  readonly backend: 'local-contained' | 'remote-sandbox';
+  readonly backend: 'local-contained';
   readonly createdAt: number;
   readonly lastUsedAt: number;
   readonly evalCount: number;
@@ -341,23 +336,7 @@ interface LocalKernelSession {
   stderrTail: string;
 }
 
-interface RemoteKernelSession {
-  readonly kind: 'remote-sandbox';
-  readonly sessionId: string;
-  readonly workspaceRoot: string;
-  readonly posture: PythonPtcSecurityPosture;
-  readonly remoteHandle: RemoteSandboxSessionHandle;
-  readonly stateFilePath: string;
-  readonly createdAt: number;
-  lastUsedAt: number;
-  evalCount: number;
-  toolCallCount: number;
-  alive: boolean;
-  idleTimer?: ReturnType<typeof setTimeout> | undefined;
-  tail: Promise<void>;
-}
-
-type KernelSession = LocalKernelSession | RemoteKernelSession;
+type KernelSession = LocalKernelSession;
 
 // ---------------------------------------------------------------------------
 // Manager Implementation
@@ -372,7 +351,6 @@ export class PythonPtcKernelManager {
   private readonly maxOutputBytes: number;
   private readonly pythonBin: string;
   private readonly spawnProcess: PythonPtcSpawnProcessFn;
-  private readonly remoteSandbox?: RemoteSandboxProvider | undefined;
   private readonly clock: () => number;
 
   constructor(private readonly options: PythonPtcKernelManagerOptions) {
@@ -383,7 +361,6 @@ export class PythonPtcKernelManager {
     this.maxOutputBytes = Math.max(1_024, Math.floor(options.maxOutputBytes ?? DEFAULT_PTC_MAX_OUTPUT_BYTES));
     this.pythonBin = options.pythonBin?.trim() || 'python3';
     this.spawnProcess = options.spawnProcess ?? spawnContainedProcess;
-    this.remoteSandbox = options.remoteSandbox;
     this.clock = options.clock ?? (() => Date.now());
   }
 
@@ -430,15 +407,6 @@ export class PythonPtcKernelManager {
       session.idleTimer = undefined;
     }
 
-    if (session.kind === 'remote-sandbox') {
-      try {
-        await this.remoteSandbox?.destroySession(session.remoteHandle.id);
-      } catch {
-        // Best-effort remote teardown
-      }
-      return true;
-    }
-
     if (session.activeEval) {
       const active = session.activeEval;
       session.activeEval = undefined;
@@ -475,7 +443,7 @@ export class PythonPtcKernelManager {
         stderr: '',
         error: `Python PTC code exceeds maximum size (${MAX_PTC_CODE_BYTES} bytes).`,
         toolCalls: 0,
-        backend: this.remoteSandbox ? 'remote-sandbox' : 'local-contained',
+        backend: 'local-contained',
       };
     }
     if (ctx.signal.aborted) {
@@ -485,12 +453,12 @@ export class PythonPtcKernelManager {
         stderr: '',
         error: 'Python PTC execution aborted.',
         toolCalls: 0,
-        backend: this.remoteSandbox ? 'remote-sandbox' : 'local-contained',
+        backend: 'local-contained',
         aborted: true,
       };
     }
 
-    const backend = this.remoteSandbox ? 'remote-sandbox' : 'local-contained';
+    const backend = 'local-contained' as const;
     for (let attempt = 0; attempt < 4; attempt += 1) {
       if (ctx.signal.aborted) {
         return {
@@ -545,9 +513,8 @@ export class PythonPtcKernelManager {
         const postQueue = resolveDesiredPythonPtcPosture(
           this.withLiveContainment(ctx),
           input,
-          Boolean(this.remoteSandbox),
         );
-        if (!this.remoteSandbox && postQueue.containment.blockedError) {
+        if (postQueue.containment.blockedError) {
           if (this.sessions.get(ctx.sessionId) === kernel) {
             await this.teardownSession(ctx.sessionId, postQueue.containment.blockedError);
           }
@@ -575,9 +542,6 @@ export class PythonPtcKernelManager {
               toolCalls: 0,
               backend: kernel.kind,
             };
-          }
-          if (kernel.kind === 'remote-sandbox') {
-            return await this.evalInRemoteSandbox(kernel, input, ctx);
           }
           return await this.evalInLocalKernel(kernel, input, ctx);
         }
@@ -648,9 +612,8 @@ export class PythonPtcKernelManager {
     const { safeWorkspace, containment, binds, desiredPosture } = resolveDesiredPythonPtcPosture(
       this.withLiveContainment(ctx),
       input,
-      Boolean(this.remoteSandbox),
     );
-    if (!this.remoteSandbox && containment.blockedError) {
+    if (containment.blockedError) {
       await this.teardownSession(ctx.sessionId);
       return { ok: false, error: containment.blockedError };
     }
@@ -664,36 +627,6 @@ export class PythonPtcKernelManager {
     }
 
     await this.evictLruIfFull(ctx.sessionId);
-
-    if (this.remoteSandbox) {
-      const remoteHandle = await this.remoteSandbox.createSession({
-        sessionId: ctx.sessionId,
-        cwd: safeWorkspace,
-        ...(binds.extraRwBinds.length > 0 ? { extraRwBinds: binds.extraRwBinds } : {}),
-        ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
-        ...(binds.readOnlyCwd ? { readOnlyCwd: true } : {}),
-        isolateNetwork: containment.isolateNetwork,
-        signal: ctx.signal,
-      });
-      const now = this.clock();
-      const session: RemoteKernelSession = {
-        kind: 'remote-sandbox',
-        sessionId: ctx.sessionId,
-        workspaceRoot: safeWorkspace,
-        posture: desiredPosture,
-        remoteHandle,
-        stateFilePath: `/tmp/gv-ptc-state-${randomUUID().slice(0, 8)}.json`,
-        createdAt: now,
-        lastUsedAt: now,
-        evalCount: 0,
-        toolCallCount: 0,
-        alive: true,
-        tail: Promise.resolve(),
-      };
-      this.sessions.set(ctx.sessionId, session);
-      this.touchSession(session);
-      return { ok: true, session };
-    }
 
     const evalFramePrefix = `${PTC_FRAME_PREFIX}E:${randomBytes(16).toString('hex')}:`;
     const toolFramePrefix = `${PTC_FRAME_PREFIX}T:${randomBytes(16).toString('hex')}:`;
@@ -1144,116 +1077,6 @@ export class PythonPtcKernelManager {
         },
       });
     });
-  }
-
-  private async evalInRemoteSandbox(
-    session: RemoteKernelSession,
-    input: PythonPtcEvalInput,
-    ctx: ToolExecutionContext,
-  ): Promise<PythonPtcEvalResult> {
-    if (!this.remoteSandbox) {
-      return {
-        ok: false,
-        stdout: '',
-        stderr: '',
-        error: 'RemoteSandboxProvider is not configured.',
-        toolCalls: 0,
-        backend: 'remote-sandbox',
-      };
-    }
-    const extraSecrets = ctx.secretValuesProvider?.();
-    const timeoutMs = Math.max(100, Math.floor(input.timeoutMs ?? this.defaultEvalTimeoutMs));
-    const resultMarker = `__GV_PTC_REMOTE_${randomBytes(16).toString('hex')}__:`;
-    const remoteScript = buildRemotePythonPtcScript({
-      stateFilePath: session.stateFilePath,
-      resultMarker,
-      code: input.code,
-      bindings: input.bindings,
-    });
-
-    const res = await this.remoteSandbox.exec(
-      session.remoteHandle.id,
-      [this.pythonBin, '-I', '-c', remoteScript],
-      {
-        cwd: session.workspaceRoot,
-        timeoutMs,
-        maxOutputBytes: this.maxOutputBytes,
-        signal: ctx.signal,
-      },
-    );
-    session.evalCount += 1;
-    const rawStderr = capTextBytes(redactLocalText(res.stderr, extraSecrets), this.maxOutputBytes).text;
-    if (res.timedOut || res.aborted) {
-      return {
-        ok: false,
-        stdout: capTextBytes(redactLocalText(res.stdout, extraSecrets), this.maxOutputBytes).text,
-        stderr: rawStderr,
-        error: res.timedOut ? `Remote Python PTC timed out after ${timeoutMs}ms` : 'Remote Python PTC aborted.',
-        toolCalls: 0,
-        backend: 'remote-sandbox',
-        ...(res.timedOut ? { timedOut: true } : {}),
-        ...(res.aborted ? { aborted: true } : {}),
-      };
-    }
-
-    const lines = res.stdout.split('\n');
-    let parsedPayload: Record<string, unknown> | undefined;
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i]!.replace(/\r$/, '');
-      if (line.startsWith(resultMarker)) {
-        try {
-          const obj: unknown = JSON.parse(line.slice(resultMarker.length));
-          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-            parsedPayload = obj as Record<string, unknown>;
-            break;
-          }
-        } catch {
-          // fall through
-        }
-      }
-    }
-
-    if (parsedPayload) {
-      const safeStdout = capTextBytes(
-        redactLocalText(typeof parsedPayload['stdout'] === 'string' ? parsedPayload['stdout'] : '', extraSecrets),
-        this.maxOutputBytes,
-      ).text;
-      const mergedStderr = [
-        typeof parsedPayload['stderr'] === 'string' ? parsedPayload['stderr'] : '',
-        rawStderr,
-      ].filter(Boolean).join('\n');
-      const safeStderr = capTextBytes(redactLocalText(mergedStderr, extraSecrets), this.maxOutputBytes).text;
-      const ok = res.exitCode === 0 && parsedPayload['ok'] === true;
-      const safeError = typeof parsedPayload['error'] === 'string'
-        ? redactLocalText(parsedPayload['error'], extraSecrets)
-        : (!ok ? (safeStderr || `Exited with code ${res.exitCode}`) : undefined);
-      const safeResult = Object.hasOwn(parsedPayload, 'result')
-        ? redactUnknownForKernel(parsedPayload['result'], extraSecrets)
-        : undefined;
-      return {
-        ok,
-        stdout: safeStdout,
-        stderr: safeStderr,
-        ...(safeResult !== undefined ? { result: safeResult } : {}),
-        ...(safeError !== undefined ? { error: safeError } : {}),
-        toolCalls: 0,
-        backend: 'remote-sandbox',
-      };
-    }
-
-    const filteredFallbackStdout = lines
-      .filter((line) => !line.replace(/\r$/, '').startsWith(resultMarker))
-      .join('\n');
-    const safeStdout = capTextBytes(redactLocalText(filteredFallbackStdout, extraSecrets), this.maxOutputBytes).text;
-    const ok = res.exitCode === 0;
-    return {
-      ok,
-      stdout: safeStdout,
-      stderr: rawStderr,
-      ...(ok ? {} : { error: rawStderr || `Exited with code ${res.exitCode}` }),
-      toolCalls: 0,
-      backend: 'remote-sandbox',
-    };
   }
 
   /**

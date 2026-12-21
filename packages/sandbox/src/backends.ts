@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { release } from 'node:os';
+import { dlopen, FFIType } from 'bun:ffi';
 import { detectLinuxCgroupStaticHint } from './linux-cgroup.ts';
 
 export class ContainmentUnavailableError extends Error {
@@ -23,7 +24,7 @@ export interface ContainmentResourceLimits {
 }
 
 export interface LandlockBackendInfo {
-  readonly python3Path: string;
+  readonly launcherPath: string;
   readonly abiVersion: number;
 }
 
@@ -73,14 +74,38 @@ let cachedBwrapNetIsolated: boolean | undefined;
 let cachedSeatbeltPath: string | null | undefined;
 let cachedLandlockBackend: LandlockBackendInfo | null | undefined;
 
-const LANDLOCK_ABI_PROBE_PY = [
-  'import ctypes, sys',
-  'libc = ctypes.CDLL(None, use_errno=True)',
-  'libc.syscall.restype = ctypes.c_long',
-  'ver = libc.syscall(ctypes.c_long(444), ctypes.c_void_p(0), ctypes.c_size_t(0), ctypes.c_uint32(1))',
-  'if ver < 1: sys.exit(1)',
-  'print(int(ver))',
-].join('\n');
+const LINUX_LIBC_CANDIDATES = [
+  'libc.so.6',
+  'libc.musl-x86_64.so.1',
+  'libc.musl-aarch64.so.1',
+  'libc.so',
+] as const;
+
+const SYS_LANDLOCK_CREATE_RULESET = 444n;
+const LANDLOCK_CREATE_RULESET_VERSION = 1;
+
+function probeLandlockAbiNative(): number | null {
+  for (const libName of LINUX_LIBC_CANDIDATES) {
+    try {
+      const lib = dlopen(libName, {
+        syscall: {
+          args: [FFIType.i64, FFIType.ptr, FFIType.u64, FFIType.u32],
+          returns: FFIType.i64,
+        },
+      });
+      const abi = Number(
+        lib.symbols.syscall(SYS_LANDLOCK_CREATE_RULESET, null, 0n, LANDLOCK_CREATE_RULESET_VERSION),
+      );
+      if (Number.isFinite(abi) && abi >= 1) {
+        return abi;
+      }
+      return null;
+    } catch {
+      // Try next libc soname candidate
+    }
+  }
+  return null;
+}
 
 function readTextFileSafe(path: string): string | null {
   try {
@@ -105,8 +130,8 @@ export function detectLandlockBackend(): LandlockBackendInfo | null {
     cachedLandlockBackend = null;
     return null;
   }
-  const py = Bun.which('python3');
-  if (!py || !existsSync(py)) {
+  const launcherPath = process.execPath;
+  if (!launcherPath || !existsSync(launcherPath)) {
     cachedLandlockBackend = null;
     return null;
   }
@@ -121,20 +146,10 @@ export function detectLandlockBackend(): LandlockBackendInfo | null {
     cachedLandlockBackend = null;
     return null;
   }
-  try {
-    const probe = runBackendSyncProbe([py, '-I', '-c', LANDLOCK_ABI_PROBE_PY], {
-      stdout: 'pipe',
-      stderr: 'ignore',
-    });
-    if (probe.exitCode === 0) {
-      const abi = Number.parseInt(new TextDecoder().decode(probe.stdout).trim(), 10);
-      if (Number.isFinite(abi) && abi >= 1) {
-        cachedLandlockBackend = { python3Path: py, abiVersion: abi };
-        return cachedLandlockBackend;
-      }
-    }
-  } catch {
-    // Landlock probe failed
+  const abi = probeLandlockAbiNative();
+  if (abi !== null && abi >= 1) {
+    cachedLandlockBackend = { launcherPath, abiVersion: abi };
+    return cachedLandlockBackend;
   }
   cachedLandlockBackend = null;
   return null;
@@ -261,8 +276,7 @@ export function detectContainmentCapabilities(
       if (!hasCustomProbes && cachedLandlockBackend !== undefined) {
         landlockLauncherAvailable = cachedLandlockBackend !== null;
       } else {
-        const py3 = which('python3');
-        landlockLauncherAvailable = Boolean(py3 && fileExists(py3));
+        landlockLauncherAvailable = Boolean(process.execPath && fileExists(process.execPath));
       }
     }
 

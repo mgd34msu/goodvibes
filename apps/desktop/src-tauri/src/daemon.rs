@@ -1,0 +1,566 @@
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::Manager;
+
+use crate::discovery::{
+    is_daemon_pid_alive, is_daemon_reachable, resolve_daemon_discovery, resolve_v4_home,
+};
+use crate::emit_webview_app_event;
+use crate::hosts::ensure_safe_state_dir;
+
+pub(crate) const DAEMON_BOOT_LOG_MAX_BYTES: u64 = 1024 * 1024;
+const DAEMON_BOOT_LOG_TAIL_LINES: usize = 40;
+const DAEMON_BOOT_LOG_TAIL_BYTES: u64 = 16 * 1024;
+
+pub(crate) struct DaemonBootTracker(pub(crate) Mutex<Option<String>>);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonReadyPayload {
+    pub url: String,
+    pub ws_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBootErrorPayload {
+    pub message: String,
+    pub log_tail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBootDiagnostics {
+    pub log_path: String,
+    pub last_error: Option<String>,
+    pub tail_lines: Vec<String>,
+    pub daemon_alive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonRestartResult {
+    pub ok: bool,
+    pub message: String,
+    pub url: Option<String>,
+    pub ws_url: Option<String>,
+    pub log_path: String,
+    pub last_error: Option<String>,
+    pub tail_lines: Vec<String>,
+    pub daemon_alive: bool,
+}
+
+/// Build ordered candidate `(binary_path, needs_daemon_subcommand)` list for local daemon auto-start.
+pub fn daemon_binary_candidates(
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Vec<(PathBuf, bool)> {
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = exe_dir {
+        search_dirs.push(dir.to_path_buf());
+    }
+    if let Some(home) = home_dir {
+        search_dirs.push(home.join(".goodvibes").join("bin"));
+        search_dirs.push(home.join(".local").join("bin"));
+    }
+    let bin_names: &[(&str, bool)] = &[("goodvibes-daemon", false), ("goodvibes", true)];
+
+    for dir in &search_dirs {
+        for &(name, needs_arg) in bin_names {
+            let p = dir.join(name);
+            if p.is_file() {
+                candidates.push((p, needs_arg));
+            }
+        }
+    }
+    for &(name, needs_arg) in bin_names {
+        candidates.push((PathBuf::from(name), needs_arg));
+    }
+    candidates
+}
+
+fn find_checkout_daemon_entry(start_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut cur = start_dir?.to_path_buf();
+    for _ in 0..8 {
+        let candidate = cur.join("apps").join("daemon").join("src").join("index.ts");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+/// Canonical path to the desktop-managed local daemon boot diagnostics log.
+pub fn daemon_boot_log_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("logs").join("desktop-daemon-boot.log")
+}
+
+/// Ensure `<data_dir>/logs/desktop-daemon-boot.log` exists with owner-only permissions
+/// (`0700` dir / `0600` file on Unix), rotating to `.log.1` when the current file reaches 1 MiB.
+/// Refuses symlinks or non-regular files at `logs/`, `desktop-daemon-boot.log`, and `.log.1`.
+pub fn prepare_daemon_boot_log(data_dir: &Path) -> Result<(PathBuf, fs::File), String> {
+    ensure_safe_state_dir(data_dir, "daemon state dir")?;
+    let logs_dir = data_dir.join("logs");
+    ensure_safe_state_dir(&logs_dir, "daemon logs dir")?;
+    let log_path = daemon_boot_log_path(data_dir);
+    let existing_meta = match fs::symlink_metadata(&log_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "Refusing symlink or non-regular daemon boot log: {}",
+                    log_path.display()
+                ));
+            }
+            Some(meta)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(format!(
+                "Failed inspecting daemon boot log {}: {err}",
+                log_path.display()
+            ));
+        }
+    };
+    if let Some(meta) = existing_meta {
+        if meta.len() >= DAEMON_BOOT_LOG_MAX_BYTES {
+            let rotated = logs_dir.join("desktop-daemon-boot.log.1");
+            if let Ok(rot_meta) = fs::symlink_metadata(&rotated) {
+                if rot_meta.file_type().is_symlink() || rot_meta.is_dir() {
+                    return Err(format!(
+                        "Refusing symlink or directory at rotated daemon boot log: {}",
+                        rotated.display()
+                    ));
+                }
+            }
+            let _ = fs::rename(&log_path, &rotated);
+            #[cfg(unix)]
+            {
+                if let Ok(rot_meta) = fs::symlink_metadata(&rotated) {
+                    if !rot_meta.file_type().is_symlink() && rot_meta.is_file() {
+                        let _ = fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600));
+                    }
+                }
+            }
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&log_path)
+        .map_err(|e| format!("Failed opening daemon boot log {}: {e}", log_path.display()))?;
+    let post_link_meta = fs::symlink_metadata(&log_path)
+        .map_err(|e| format!("Failed verifying daemon boot log {}: {e}", log_path.display()))?;
+    let file_meta = file
+        .metadata()
+        .map_err(|e| format!("Failed stating opened daemon boot log {}: {e}", log_path.display()))?;
+    if post_link_meta.file_type().is_symlink() || !post_link_meta.is_file() || !file_meta.is_file()
+    {
+        return Err(format!(
+            "Refusing symlink or non-regular daemon boot log: {}",
+            log_path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        if file_meta.dev() != post_link_meta.dev() || file_meta.ino() != post_link_meta.ino() {
+            return Err(format!(
+                "Refusing daemon boot log whose path changed during open: {}",
+                log_path.display()
+            ));
+        }
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    Ok((log_path, file))
+}
+
+fn append_daemon_boot_log_line(data_dir: &Path, line: &str) {
+    if let Ok((_, mut file)) = prepare_daemon_boot_log(data_dir) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(file, "[{ts}] {line}");
+    }
+}
+
+/// Read up to the last `max_lines` lines from `<data_dir>/logs/desktop-daemon-boot.log`
+/// (bounded to the trailing 16 KiB so large logs never allocate excessively).
+/// Refuses symlinks or non-regular files at `logs/` or `desktop-daemon-boot.log`.
+pub fn read_daemon_boot_log_tail(data_dir: &Path, max_lines: usize) -> Vec<String> {
+    let Ok(root_meta) = fs::symlink_metadata(data_dir) else {
+        return Vec::new();
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Vec::new();
+    }
+    let logs_dir = data_dir.join("logs");
+    let Ok(dir_meta) = fs::symlink_metadata(&logs_dir) else {
+        return Vec::new();
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Vec::new();
+    }
+    let path = daemon_boot_log_path(data_dir);
+    let Ok(link_meta) = fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Vec::new();
+    }
+    let Ok(mut file) = fs::File::open(&path) else {
+        return Vec::new();
+    };
+    let Ok(file_meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !file_meta.is_file() {
+        return Vec::new();
+    }
+    #[cfg(unix)]
+    {
+        if file_meta.dev() != link_meta.dev() || file_meta.ino() != link_meta.ino() {
+            return Vec::new();
+        }
+    }
+    let len = file_meta.len();
+    if len == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let start = len.saturating_sub(DAEMON_BOOT_LOG_TAIL_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.take(DAEMON_BOOT_LOG_TAIL_BYTES).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect();
+    if start > 0 && !lines.is_empty() {
+        // Drop potentially partial first line when seeking mid-file.
+        lines.remove(0);
+    }
+    if lines.len() > max_lines {
+        let keep_from = lines.len() - max_lines;
+        lines.drain(..keep_from);
+    }
+    lines
+}
+
+/// Collect a point-in-time snapshot of local daemon boot diagnostics for `data_dir`.
+pub fn collect_daemon_boot_diagnostics_in(
+    data_dir: &Path,
+    last_error: Option<String>,
+) -> DaemonBootDiagnostics {
+    let daemon_alive = resolve_daemon_discovery(data_dir)
+        .ok()
+        .filter(is_daemon_reachable)
+        .is_some();
+    DaemonBootDiagnostics {
+        log_path: daemon_boot_log_path(data_dir).display().to_string(),
+        last_error,
+        tail_lines: read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES),
+        daemon_alive,
+    }
+}
+
+fn spawn_daemon_with_log(cmd: &mut Command, data_dir: &Path, label: &str) -> Result<u32, String> {
+    let (_, mut log_file) = prepare_daemon_boot_log(data_dir)?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = writeln!(log_file, "[{ts}] Launching local daemon: {label}");
+    let stderr_file = log_file
+        .try_clone()
+        .map_err(|e| format!("Failed cloning daemon boot log handle: {e}"))?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {label}: {e}"))?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
+fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<String, String> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let home_dir = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(PathBuf::from);
+    let candidates = daemon_binary_candidates(exe_dir.as_deref(), home_dir.as_deref());
+
+    for (bin, needs_daemon_arg) in candidates {
+        let mut cmd = Command::new(&bin);
+        if needs_daemon_arg {
+            cmd.arg("daemon");
+        }
+        let label = if needs_daemon_arg {
+            format!("{} daemon", bin.display())
+        } else {
+            bin.display().to_string()
+        };
+        if let Ok(pid) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {
+            return Ok(format!("Started {} (pid {pid})", bin.display()));
+        }
+    }
+
+    // Checkout fallback: when launched from `apps/desktop/src-tauri/target/...` without
+    // globally installed binaries, auto-start the workspace daemon via `bun`.
+    if let Some(entry) = find_checkout_daemon_entry(exe_dir.as_deref()) {
+        let mut bun_bins: Vec<PathBuf> = Vec::new();
+        if let Some(home) = home_dir.as_deref() {
+            let local_bun = home.join(".bun").join("bin").join("bun");
+            if local_bun.is_file() {
+                bun_bins.push(local_bun);
+            }
+        }
+        bun_bins.push(PathBuf::from("bun"));
+        for bun in bun_bins {
+            let mut cmd = Command::new(&bun);
+            cmd.arg(&entry);
+            let label = format!("{} {}", bun.display(), entry.display());
+            if let Ok(pid) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {
+                return Ok(format!("Started {} {} (pid {pid})", bun.display(), entry.display()));
+            }
+        }
+    }
+
+    let err = "Could not find `goodvibes-daemon` or `goodvibes` in sibling dir, ~/.goodvibes/bin, ~/.local/bin, or PATH".to_string();
+    append_daemon_boot_log_line(data_dir, &format!("Boot error: {err}"));
+    Err(err)
+}
+
+pub(crate) fn start_local_daemon_blocking() -> Result<String, String> {
+    start_local_daemon_blocking_in(&resolve_v4_home())
+}
+
+fn set_last_boot_error(app: &tauri::AppHandle, err: Option<String>) {
+    if let Ok(mut guard) = app.state::<DaemonBootTracker>().0.lock() {
+        *guard = err;
+    }
+}
+
+pub(crate) fn get_last_boot_error(app: &tauri::AppHandle) -> Option<String> {
+    app.state::<DaemonBootTracker>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+pub(crate) fn ensure_local_daemon_and_notify(
+    app: &tauri::AppHandle,
+    data_dir: &Path,
+    wait_attempts: usize,
+) -> DaemonRestartResult {
+    if let Ok(disc) = resolve_daemon_discovery(data_dir) {
+        if is_daemon_reachable(&disc) {
+            set_last_boot_error(app, None);
+            let ready = DaemonReadyPayload {
+                url: disc.url.clone(),
+                ws_url: disc.ws_url.clone(),
+            };
+            emit_webview_app_event(app, "goodvibes:daemon-ready", &ready);
+            let diag = collect_daemon_boot_diagnostics_in(data_dir, None);
+            return DaemonRestartResult {
+                ok: true,
+                message: format!("Local daemon is running at {}", disc.url),
+                url: Some(disc.url),
+                ws_url: Some(disc.ws_url),
+                log_path: diag.log_path,
+                last_error: diag.last_error,
+                tail_lines: diag.tail_lines,
+                daemon_alive: true,
+            };
+        }
+    }
+
+    let spawn_msg = match start_local_daemon_blocking_in(data_dir) {
+        Ok(msg) => msg,
+        Err(err) => {
+            set_last_boot_error(app, Some(err.clone()));
+            let tail_lines = read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES);
+            let payload = DaemonBootErrorPayload {
+                message: err.clone(),
+                log_tail: tail_lines.join("\n"),
+            };
+            emit_webview_app_event(app, "goodvibes:daemon-boot-error", &payload);
+            return DaemonRestartResult {
+                ok: false,
+                message: err.clone(),
+                url: None,
+                ws_url: None,
+                log_path: daemon_boot_log_path(data_dir).display().to_string(),
+                last_error: Some(err),
+                tail_lines,
+                daemon_alive: false,
+            };
+        }
+    };
+
+    for _ in 0..wait_attempts {
+        if let Ok(disc) = resolve_daemon_discovery(data_dir) {
+            if is_daemon_reachable(&disc) {
+                set_last_boot_error(app, None);
+                let ready = DaemonReadyPayload {
+                    url: disc.url.clone(),
+                    ws_url: disc.ws_url.clone(),
+                };
+                emit_webview_app_event(app, "goodvibes:daemon-ready", &ready);
+                let tail_lines = read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES);
+                return DaemonRestartResult {
+                    ok: true,
+                    message: spawn_msg,
+                    url: Some(disc.url),
+                    ws_url: Some(disc.ws_url),
+                    log_path: daemon_boot_log_path(data_dir).display().to_string(),
+                    last_error: None,
+                    tail_lines,
+                    daemon_alive: true,
+                };
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let err = format!(
+        "Local daemon process was started ({spawn_msg}) but did not become reachable. Inspect {}",
+        daemon_boot_log_path(data_dir).display()
+    );
+    append_daemon_boot_log_line(data_dir, &format!("Boot timeout: {err}"));
+    set_last_boot_error(app, Some(err.clone()));
+    let tail_lines = read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES);
+    let payload = DaemonBootErrorPayload {
+        message: err.clone(),
+        log_tail: tail_lines.join("\n"),
+    };
+    emit_webview_app_event(app, "goodvibes:daemon-boot-error", &payload);
+    DaemonRestartResult {
+        ok: false,
+        message: err.clone(),
+        url: None,
+        ws_url: None,
+        log_path: daemon_boot_log_path(data_dir).display().to_string(),
+        last_error: Some(err),
+        tail_lines,
+        daemon_alive: false,
+    }
+}
+
+#[cfg(unix)]
+fn send_posix_signal(pid: u32, sig: i32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
+        return false;
+    }
+    // SAFETY: Caller has verified `pid` is a live user-owned daemon PID distinct from self.
+    unsafe { kill(raw_pid, sig) == 0 }
+}
+
+/// Terminate the currently discovered live local daemon PID (SIGTERM -> wait -> SIGKILL / taskkill)
+/// so `restart_local_daemon` actually restarts a running daemon instead of returning a no-op.
+pub fn terminate_live_local_daemon_in(data_dir: &Path) -> Result<Option<u32>, String> {
+    let Ok(disc) = resolve_daemon_discovery(data_dir) else {
+        return Ok(None);
+    };
+    let pid = disc.pid;
+    if pid == 0 || pid == std::process::id() || !is_daemon_pid_alive(pid) {
+        return Ok(None);
+    }
+    append_daemon_boot_log_line(
+        data_dir,
+        &format!("Stopping existing local daemon pid {pid} before restart"),
+    );
+
+    #[cfg(unix)]
+    {
+        let _ = send_posix_signal(pid, 15); // SIGTERM
+    }
+
+    for _ in 0..30 {
+        if !is_daemon_pid_alive(pid) && !is_daemon_reachable(&disc) {
+            return Ok(Some(pid));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    append_daemon_boot_log_line(
+        data_dir,
+        &format!("Local daemon pid {pid} did not exit after SIGTERM; escalating to force kill"),
+    );
+    #[cfg(unix)]
+    {
+        let _ = send_posix_signal(pid, 9); // SIGKILL
+    }
+
+    for _ in 0..15 {
+        if !is_daemon_pid_alive(pid) && !is_daemon_reachable(&disc) {
+            return Ok(Some(pid));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    Err(format!(
+        "Timed out waiting for local daemon pid {pid} to stop before restart"
+    ))
+}
+
+pub(crate) fn restart_local_daemon_and_notify(
+    app: &tauri::AppHandle,
+    data_dir: &Path,
+    wait_attempts: usize,
+) -> DaemonRestartResult {
+    if let Err(err) = terminate_live_local_daemon_in(data_dir) {
+        append_daemon_boot_log_line(data_dir, &format!("Restart stop error: {err}"));
+        set_last_boot_error(app, Some(err.clone()));
+        let tail_lines = read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES);
+        let payload = DaemonBootErrorPayload {
+            message: err.clone(),
+            log_tail: tail_lines.join("\n"),
+        };
+        emit_webview_app_event(app, "goodvibes:daemon-boot-error", &payload);
+        return DaemonRestartResult {
+            ok: false,
+            message: err.clone(),
+            url: None,
+            ws_url: None,
+            log_path: daemon_boot_log_path(data_dir).display().to_string(),
+            last_error: Some(err),
+            tail_lines,
+            daemon_alive: true,
+        };
+    }
+    ensure_local_daemon_and_notify(app, data_dir, wait_attempts)
+}

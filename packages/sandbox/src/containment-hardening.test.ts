@@ -283,6 +283,17 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     expect(linuxKernelFallback.landlockSupported).toBe(true);
     expect(linuxKernelFallback.unavailableReason).toContain('bwrap');
 
+    // Simulated Linux host with Landlock and NO bwrap or python3 still supports Landlock via Bun FFI
+    const linuxLandlockOnly = detectContainmentCapabilities({
+      platform: 'linux',
+      which: () => null,
+      fileExists: (p) => p === process.execPath,
+      readFile: (p) => (p === '/sys/kernel/security/lsm' ? 'capability,landlock' : null),
+    });
+    expect(linuxLandlockOnly.available).toBe(true);
+    expect(linuxLandlockOnly.landlockSupported).toBe(true);
+    expect(linuxLandlockOnly.preferredBackend).toBe('landlock');
+
     // Simulated macOS host with Seatbelt
     const macCaps = detectContainmentCapabilities({
       platform: 'darwin',
@@ -473,7 +484,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     }
   });
 
-  test('Landlock omits /dev root (blocking /dev/shm) and emits zero Python 3.14+ DeprecationWarning on stderr', async () => {
+  test('Landlock omits /dev root (blocking /dev/shm) and executes natively via Bun FFI without python3', async () => {
     const landlock = detectLandlockBackend();
     if (!landlock) return;
 
@@ -481,25 +492,24 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     try {
       const wrapped = buildLandlockWrappedCommand(
         [
-          landlock.python3Path,
+          '/bin/sh',
           '-c',
           [
-            'import os',
-            'assert len(open("/dev/urandom", "rb").read(4)) == 4',
-            'open("/dev/null", "wb").write(b"ok")',
-            'try:',
-            '    os.listdir("/dev/shm")',
-            '    raise SystemExit(2)',
-            'except PermissionError:',
-            '    print("SHM_BLOCKED")',
+            'head -c 4 /dev/urandom >/dev/null || exit 2',
+            'printf ok >/dev/null || exit 3',
+            'ls /dev/shm >/dev/null 2>&1 && exit 4',
+            'echo SHM_BLOCKED',
           ].join('\n'),
         ],
         {
-          python3Path: landlock.python3Path,
+          launcherPath: landlock.launcherPath,
           abiVersion: landlock.abiVersion,
           cwd: work,
         },
       );
+      expect(wrapped[0]).toBe(landlock.launcherPath);
+      expect(wrapped[1]).toBe('-e');
+      expect(wrapped[2]).not.toContain('python3');
       const cfg = JSON.parse(wrapped[4]!) as { ro: string[]; rw: string[] };
       expect(cfg.ro).not.toContain('/dev');
       expect(cfg.ro).toContain('/dev/urandom');
@@ -518,7 +528,6 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       ]);
       expect(exitCode).toBe(0);
       expect(stdout.trim()).toBe('SHM_BLOCKED');
-      expect(stderr).not.toContain('DeprecationWarning');
       expect(stderr.trim()).toBe('');
     } finally {
       rmSync(work, { recursive: true, force: true });
@@ -649,7 +658,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
 
       // 2. Linux Landlock: excludes ~/.cargo, customCargo, and customGitCfg from rwSet when cwd = $HOME or cwd = ~/.cargo
       const llHome = buildLandlockWrappedCommand(['/bin/true'], {
-        python3Path: '/usr/bin/python3',
+        launcherPath: process.execPath,
         abiVersion: 4,
         cwd: fakeHome,
         homeDir: fakeHome,
@@ -662,7 +671,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       expect(llHomeCfg.rw).toContain(workSubdir);
 
       const llCargo = buildLandlockWrappedCommand(['/bin/true'], {
-        python3Path: '/usr/bin/python3',
+        launcherPath: process.execPath,
         abiVersion: 4,
         cwd: cargoDir,
         homeDir: fakeHome,
@@ -832,7 +841,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
 
       // 2. Landlock: keeps toolchain dirs in roSet and strictly excludes them from rwSet
       const ll = buildLandlockWrappedCommand(['/bin/true'], {
-        python3Path: '/usr/bin/python3',
+        launcherPath: process.execPath,
         abiVersion: 4,
         cwd: fakeHome,
         homeDir: fakeHome,
@@ -1017,7 +1026,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
 
       const wrapped = buildLandlockWrappedCommand(['echo', 'hi'], {
         cwd: ws,
-        python3Path: '/usr/bin/python3',
+        launcherPath: process.execPath,
         abiVersion: 1,
       });
       const cfgRaw = wrapped[4];
@@ -1251,14 +1260,14 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     writeFileSync(sshBin, '#!/bin/sh\necho nope\n', { mode: 0o755 });
     try {
       const wrapped = buildLandlockWrappedCommand([sshBin], {
-        python3Path: '/usr/bin/python3',
+        launcherPath: process.execPath,
         abiVersion: 3,
         cwd: ws,
         homeDir: fakeHome,
       });
-      const launcherSrc = wrapped[3] ?? '';
+      const launcherSrc = wrapped[2] ?? '';
       expect(launcherSrc).toContain('O_NOFOLLOW');
-      expect(launcherSrc).toContain('S_ISLNK');
+      expect(launcherSrc).toContain('isSymbolicLink');
       const cfgJson = JSON.parse(wrapped[4] ?? '{}') as { ro?: string[] };
       expect(cfgJson.ro ?? []).not.toContain(sshBin);
       expect((cfgJson.ro ?? []).some((p) => p.includes('.ssh'))).toBe(false);
@@ -1334,7 +1343,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
 
       // 2. Linux Landlock config checks
       const llExplicitRo = buildLandlockWrappedCommand(['/bin/echo', 'hi'], {
-        python3Path: '/usr/bin/python3',
+        launcherPath: process.execPath,
         abiVersion: 3,
         cwd: roRoot,
         readOnlyCwd: true,
@@ -1345,7 +1354,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       expect(llExplicitCfg.ro ?? []).toContain(realRoRoot);
 
       const llRoSub = buildLandlockWrappedCommand(['/bin/echo', 'hi'], {
-        python3Path: '/usr/bin/python3',
+        launcherPath: process.execPath,
         abiVersion: 3,
         cwd: roSub,
         extraRoBinds: [roRoot],
@@ -1358,7 +1367,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       expect(llRoSubCfg.ro ?? []).toContain(realRoSub);
 
       const llNestedRo = buildLandlockWrappedCommand(['/bin/echo', 'hi'], {
-        python3Path: '/usr/bin/python3',
+        launcherPath: process.execPath,
         abiVersion: 3,
         cwd: ws,
         extraRoBinds: [wsNestedRo],
@@ -1443,7 +1452,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
 
       // 4a. Landlock: extraRwBinds ancestor of readOnlyCwd must NEVER add ancestor or readOnlyCwd to rwSet
       const llAncestorRw = buildLandlockWrappedCommand(['/bin/echo', 'hi'], {
-        python3Path: '/usr/bin/python3',
+        launcherPath: process.execPath,
         abiVersion: 3,
         cwd: nestedRoCwd,
         readOnlyCwd: true,
@@ -1461,7 +1470,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
 
       // 4b. Landlock: privateTmpDir ancestor of readOnlyCwd also cannot defeat readOnlyCwd
       const llTmpAncestor = buildLandlockWrappedCommand(['/bin/echo', 'hi'], {
-        python3Path: '/usr/bin/python3',
+        launcherPath: process.execPath,
         abiVersion: 3,
         cwd: nestedRoCwd,
         readOnlyCwd: true,
@@ -1730,7 +1739,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
 
       // 1. Landlock: allows v4Wt1 RO, rejects all non-worktree/v3/symlink/sensitive paths and extraRwBinds on v4Wt1
       const ll = buildLandlockWrappedCommand(['/bin/true'], {
-        python3Path: '/usr/bin/python3',
+        launcherPath: process.execPath,
         abiVersion: 4,
         cwd: workCwd,
         homeDir: fakeHome,
@@ -1856,7 +1865,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
 
       // 1a. Landlock unit check (writable cwd = v4Wt): neither v4Wt nor kube files may be in rw or ro
       const llRw = buildLandlockWrappedCommand(['/bin/true'], {
-        python3Path: '/usr/bin/python3',
+        launcherPath: process.execPath,
         abiVersion: 4,
         cwd: v4Wt,
         homeDir: fakeHome,
@@ -1874,7 +1883,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
 
       // 1b. Landlock unit check (readOnlyCwd = true): v4Wt and kube files must not be exposed RO either
       const llRo = buildLandlockWrappedCommand(['/bin/true'], {
-        python3Path: '/usr/bin/python3',
+        launcherPath: process.execPath,
         abiVersion: 4,
         cwd: v4Wt,
         homeDir: fakeHome,
@@ -1905,7 +1914,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
             ].join('; '),
           ],
           {
-            python3Path: llBackend.python3Path,
+            launcherPath: llBackend.launcherPath,
             abiVersion: llBackend.abiVersion,
             cwd: v4Wt,
             homeDir: fakeHome,
@@ -1958,7 +1967,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
 
         expect(() =>
           buildLandlockWrappedCommand(['/bin/true'], {
-            python3Path: '/usr/bin/python3',
+            launcherPath: process.execPath,
             abiVersion: 4,
             cwd: v4Wt,
             homeDir: fakeHome,

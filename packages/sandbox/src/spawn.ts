@@ -193,6 +193,11 @@ export async function runContained(
       readOnlyCwd: options.readOnlyCwd,
       resourceLimits: options.resourceLimits,
     });
+    if (sandboxBackend === 'landlock') {
+      // Ensure compiled standalone Bun binaries act as `bun -e` for the Landlock FFI launcher
+      // (unset inside the launcher immediately before `execvp` so the target command never sees it).
+      env['BUN_BE_BUN'] = '1';
+    }
 
     let timedOut = false;
     let aborted = false;
@@ -438,6 +443,9 @@ export function spawnContainedProcess(
         });
     if (wrapped.containmentStatus === 'unavailable' && wrapped.containmentWarning) {
       options.onContainmentFallback?.(wrapped.containmentWarning);
+    }
+    if (wrapped.sandboxBackend === 'landlock') {
+      cleanEnv['BUN_BE_BUN'] = '1';
     }
 
     const setsidBin = !wrapped.sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;

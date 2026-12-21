@@ -445,7 +445,7 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
   });
 
   test('saveDesktopHost sends exact camelCase DesktopHostProfile fields matching Rust #[serde(rename_all = "camelCase")]', async () => {
-    const rustSrc = readFileSync(resolve(import.meta.dir, '../../../desktop/src-tauri/src/lib.rs'), 'utf8');
+    const rustSrc = readFileSync(resolve(import.meta.dir, '../../../desktop/src-tauri/src/hosts.rs'), 'utf8');
     expect(rustSrc).toContain('#[serde(rename_all = "camelCase")]\npub struct DesktopHostProfile');
 
     const invocations: Array<{ readonly cmd: string; readonly args?: Record<string, unknown> | undefined }> = [];

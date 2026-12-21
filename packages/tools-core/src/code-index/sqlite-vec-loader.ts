@@ -26,7 +26,7 @@ export function resetSqliteVecLoaderCacheForTests(): void {
 
 function resolveCompiledVecExtensionPath(): string {
   const execDir = dirname(process.execPath);
-  const ext = process.platform === 'darwin' ? 'dylib' : process.platform === 'win32' ? 'dll' : 'so';
+  const ext = process.platform === 'darwin' ? 'dylib' : 'so';
   return join(execDir, 'lib', `sqlite-vec-${process.platform}-${process.arch}`, `vec0.${ext}`);
 }
 

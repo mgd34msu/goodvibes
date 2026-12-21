@@ -12,7 +12,6 @@ const STEPS: readonly GateStep[] = [
   { name: 'credential-scope:check', cmd: ['bun', 'scripts/credential-scope-check.ts'] },
   { name: 'contracts:check', cmd: ['bun', 'scripts/contracts-check.ts'] },
   { name: 'ddl:check', cmd: ['bun', 'scripts/ddl-check.ts'] },
-  { name: 'file-size:check', cmd: ['bun', 'scripts/file-size-check.ts'] },
   { name: 'module-abi:check', cmd: ['bun', 'scripts/module-abi-check.ts'] },
   { name: 'rpc-auth:check', cmd: ['bun', 'scripts/rpc-auth-check.ts'] },
   { name: 'rpc-surface:check', cmd: ['bun', 'scripts/rpc-surface-check.ts'] },

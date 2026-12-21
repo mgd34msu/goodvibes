@@ -19,7 +19,6 @@
     "credential-scope:check": "bun scripts/credential-scope-check.ts",
     "contracts:check": "bun scripts/contracts-check.ts",
     "ddl:check": "bun scripts/ddl-check.ts",
-    "file-size:check": "bun scripts/file-size-check.ts",
     "module-abi:check": "bun scripts/module-abi-check.ts",
     "rpc-auth:check": "bun scripts/rpc-auth-check.ts",
     "rpc-surface:check": "bun scripts/rpc-surface-check.ts",

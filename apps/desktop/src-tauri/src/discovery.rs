@@ -1,0 +1,570 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+#[cfg(all(unix, not(target_os = "linux")))]
+use std::process::Command;
+use std::time::Duration;
+
+use crate::routes::validate_external_url;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonDiscovery {
+    pub pid: u32,
+    pub host: String,
+    pub port: u16,
+    pub url: String,
+    pub ws_url: String,
+    pub token: String,
+}
+
+/// Resolve the isolated GoodVibes v4 state directory (`GOODVIBES_HOME` or `~/.goodvibes/v4`).
+pub fn resolve_v4_home() -> PathBuf {
+    if let Ok(explicit) = std::env::var("GOODVIBES_HOME") {
+        if !explicit.trim().is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".goodvibes").join("v4")
+}
+
+/// Normalize a host string for comparison (trim whitespace, strip IPv6 brackets, lowercase).
+pub(crate) fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
+/// Returns true iff `host` is a strict local loopback address.
+pub fn is_loopback_host(host: &str) -> bool {
+    let normalized = normalize_host(host);
+    normalized == "localhost" || normalized == "127.0.0.1" || normalized == "::1"
+}
+
+/// Parse an authority string (`host[:port]` or `[ipv6][:port]`) rejecting userinfo (`@`),
+/// empty hosts, malformed brackets, or port 0 / non-numeric ports.
+pub(crate) fn parse_authority(authority: &str) -> Result<(String, Option<u16>), String> {
+    if authority.is_empty() || authority.contains('@') {
+        return Err("URL authority is empty or contains disallowed userinfo (@)".to_string());
+    }
+    let (raw_host, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((h, tail)) = after_bracket.split_once(']') else {
+            return Err("Malformed IPv6 bracket in URL authority".to_string());
+        };
+        if tail.is_empty() {
+            (h, None)
+        } else if let Some(p) = tail.strip_prefix(':') {
+            (h, Some(p))
+        } else {
+            return Err("Unexpected characters after IPv6 bracket in URL authority".to_string());
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        // Reject unbracketed IPv6 literals (more than one colon)
+        if h.contains(':') {
+            return Err("IPv6 literals must be bracketed".to_string());
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+
+    if raw_host.is_empty()
+        || raw_host.starts_with('.')
+        || raw_host.ends_with('.')
+        || raw_host.contains("..")
+    {
+        return Err("URL must include a valid host".to_string());
+    }
+
+    let port = match port_opt {
+        Some(p_str) => {
+            let parsed = p_str
+                .parse::<u16>()
+                .map_err(|_| "URL contains invalid port".to_string())?;
+            if parsed == 0 {
+                return Err("URL port must be non-zero".to_string());
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    Ok((normalize_host(raw_host), port))
+}
+
+/// Parse a strict loopback URL with an explicit non-zero port, returning normalized `(host, port)`.
+fn parse_loopback_url_host_port(url: &str, allowed_schemes: &[&str]) -> Option<(String, u16)> {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let rest = allowed_schemes
+        .iter()
+        .find_map(|scheme| url.strip_prefix(scheme))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port_opt) = parse_authority(authority).ok()?;
+    let port = port_opt?;
+    if !is_loopback_host(&host) {
+        return None;
+    }
+    Some((host, port))
+}
+
+/// Returns true iff `url` uses one of `allowed_schemes` and targets a strict loopback `host:port`
+/// with zero userinfo (`@`), control chars, or whitespace.
+pub fn is_valid_loopback_url(url: &str, allowed_schemes: &[&str]) -> bool {
+    parse_loopback_url_host_port(url, allowed_schemes).is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_real_uid(status_text: &str) -> Option<u32> {
+    status_text.lines().find_map(|line| {
+        let rest = line.strip_prefix("Uid:")?;
+        rest.split_whitespace().next()?.parse::<u32>().ok()
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn posix_pid_exists(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` performs a POSIX signal-0 liveness check without delivering
+    // any signal and has no memory safety preconditions.
+    unsafe { kill(raw_pid, 0) == 0 }
+}
+
+/// Verify that a `daemon.json` PID refers to a live process owned by the current user
+/// (and matching a GoodVibes/Bun/Node runtime where inspectable). Prevents stale `daemon.json`
+/// files from trusting a different process that later reused the loopback port.
+pub fn is_daemon_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !posix_pid_exists(pid) {
+            return false;
+        }
+        let status_path = format!("/proc/{pid}/status");
+        let Ok(status_text) = fs::read_to_string(&status_path) else {
+            return false;
+        };
+        if let Some(state) = status_text.lines().find_map(|line| {
+            let rest = line.strip_prefix("State:")?;
+            rest.split_whitespace().next()
+        }) {
+            if state == "Z" || state == "X" {
+                return false;
+            }
+        }
+        if let (Ok(self_status), Some(target_uid)) = (
+            fs::read_to_string("/proc/self/status"),
+            parse_proc_real_uid(&status_text),
+        ) {
+            if let Some(self_uid) = parse_proc_real_uid(&self_status) {
+                if target_uid != self_uid {
+                    return false;
+                }
+            }
+        }
+        if let Ok(cmdline_bytes) = fs::read(format!("/proc/{pid}/cmdline")) {
+            if !cmdline_bytes.is_empty() {
+                let cmdline = String::from_utf8_lossy(&cmdline_bytes)
+                    .replace('\0', " ")
+                    .to_ascii_lowercase();
+                let is_self_in_test = cfg!(test) && pid == std::process::id();
+                if !is_self_in_test
+                    && !cmdline.contains("goodvibes")
+                    && !cmdline.contains("bun")
+                    && !cmdline.contains("node")
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // Do NOT treat EPERM as an owned live daemon; kill(pid, 0) must return 0.
+        if !posix_pid_exists(pid) {
+            return false;
+        }
+        extern "C" {
+            fn getuid() -> u32;
+        }
+        // SAFETY: `getuid()` has no preconditions and returns the current process real UID.
+        let self_uid = unsafe { getuid() };
+        let Ok(out) = Command::new("ps")
+            .args(["-o", "uid=,stat=,comm=,args=", "-p", &pid.to_string()])
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let line = String::from_utf8_lossy(&out.stdout);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Ok(target_uid) = parts.next().unwrap_or("").parse::<u32>() else {
+            return false;
+        };
+        if target_uid != self_uid {
+            return false;
+        }
+        let stat = parts.next().unwrap_or("");
+        if stat.starts_with('Z') || stat.starts_with('X') {
+            return false;
+        }
+        let is_self_in_test = cfg!(test) && pid == std::process::id();
+        if is_self_in_test {
+            return true;
+        }
+        let rest_lower = trimmed.to_ascii_lowercase();
+        rest_lower.contains("goodvibes") || rest_lower.contains("bun") || rest_lower.contains("node")
+    }
+}
+
+/// Read daemon discovery metadata from `<data_dir>/daemon.json`, verifying loopback binding,
+/// live daemon PID ownership/identity, AND strict cross-field `host:port` consistency between
+/// `host`, `port`, `url`, and `ws_url`.
+pub fn read_daemon_discovery_from(data_dir: &Path) -> Result<DaemonDiscovery, String> {
+    let path = data_dir.join("daemon.json");
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|e| format!("Could not stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "Refusing symlink or non-regular daemon discovery file: {}",
+            path.display()
+        ));
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let mut parsed = serde_json::from_str::<DaemonDiscovery>(&raw)
+        .map_err(|e| format!("Invalid daemon.json: {e}"))?;
+    if parsed.pid == 0 || !is_daemon_pid_alive(parsed.pid) {
+        return Err(format!(
+            "Refusing stale or foreign daemon.json PID {}",
+            parsed.pid
+        ));
+    }
+    if parsed.port == 0 {
+        return Err("Refusing port 0 in daemon.json".to_string());
+    }
+    let normalized_host = normalize_host(&parsed.host);
+    let expected_host = match normalized_host.as_str() {
+        "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" => "::1".to_string(),
+        h if is_loopback_host(h) => h.to_string(),
+        _ => {
+            return Err(format!(
+                "Refusing non-loopback daemon discovery host: {}",
+                parsed.host
+            ));
+        }
+    };
+    let Some((ws_host, ws_port)) = parse_loopback_url_host_port(&parsed.ws_url, &["ws://"]) else {
+        return Err("Refusing non-loopback daemon WebSocket URL in daemon.json".to_string());
+    };
+    let Some((http_host, http_port)) = parse_loopback_url_host_port(&parsed.url, &["http://"]) else {
+        return Err("Refusing non-loopback daemon HTTP URL in daemon.json".to_string());
+    };
+    if ws_host != expected_host || ws_port != parsed.port {
+        return Err(format!(
+            "Refusing mismatched daemon.json wsUrl ({ws_host}:{ws_port}) vs host:port ({expected_host}:{})",
+            parsed.port
+        ));
+    }
+    if http_host != expected_host || http_port != parsed.port {
+        return Err(format!(
+            "Refusing mismatched daemon.json url ({http_host}:{http_port}) vs host:port ({expected_host}:{})",
+            parsed.port
+        ));
+    }
+    validate_daemon_token(&parsed.token)?;
+    parsed.host = expected_host;
+    Ok(parsed)
+}
+
+/// Reject control characters and CR/LF in daemon bearer tokens before HTTP header interpolation.
+fn validate_daemon_token(token: &str) -> Result<(), String> {
+    if token.chars().any(|c| c.is_control()) {
+        return Err("Daemon token contains disallowed control characters or line breaks".to_string());
+    }
+    Ok(())
+}
+
+/// Case-insensitive ASCII prefix strip that never panics on multi-byte UTF-8 char boundaries.
+pub(crate) fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix_bytes = prefix.as_bytes();
+    let head = input.as_bytes().get(..prefix_bytes.len())?;
+    if head.eq_ignore_ascii_case(prefix_bytes) {
+        input.get(prefix_bytes.len()..)
+    } else {
+        None
+    }
+}
+
+/// Returns true when a discovered daemon endpoint requires TLS (`https://` or `wss://`).
+fn is_tls_discovery(discovery: &DaemonDiscovery) -> bool {
+    let url = discovery.url.trim();
+    let ws_url = discovery.ws_url.trim();
+    strip_ascii_prefix_ignore_case(url, "https://").is_some()
+        || strip_ascii_prefix_ignore_case(ws_url, "wss://").is_some()
+}
+
+/// Derive the `/health` request path from `discovery.url`, preserving any configured path prefix.
+fn extract_health_path(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Ok("/health".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Daemon URL contains disallowed whitespace or control characters".to_string());
+    }
+    let rest = strip_ascii_prefix_ignore_case(trimmed, "http://")
+        .or_else(|| strip_ascii_prefix_ignore_case(trimmed, "https://"))
+        .ok_or_else(|| "Daemon URL must start with http:// or https://".to_string())?;
+    let raw_path = match rest.split_once('/') {
+        Some((_, path)) => format!("/{path}"),
+        None => String::new(),
+    };
+    let without_qf = raw_path.split(['?', '#']).next().unwrap_or("");
+    let trimmed_path = without_qf.trim_end_matches('/');
+    let base_path = trimmed_path.strip_suffix("/ws").unwrap_or(trimmed_path);
+    if base_path.is_empty() {
+        Ok("/health".to_string())
+    } else if base_path.ends_with("/health") {
+        Ok(base_path.to_string())
+    } else {
+        Ok(format!("{base_path}/health"))
+    }
+}
+
+/// Decode an RFC 9112 `Transfer-Encoding: chunked` HTTP/1.1 body from raw bytes.
+fn decode_chunked_bytes(mut remaining: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(crlf_pos) = remaining.windows(2).position(|w| w == b"\r\n") else {
+            return Err("Malformed chunked HTTP response from daemon /health".to_string());
+        };
+        let size_line = std::str::from_utf8(&remaining[..crlf_pos])
+            .map_err(|_| "Invalid UTF-8 chunk size in daemon /health response".to_string())?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() {
+            return Err("Empty chunk size in daemon /health response".to_string());
+        }
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| "Invalid hex chunk size in daemon /health response".to_string())?;
+        remaining = &remaining[crlf_pos + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        let Some(payload) = remaining.get(..chunk_len) else {
+            return Err("Truncated chunk payload in daemon /health response".to_string());
+        };
+        if remaining.get(chunk_len..chunk_len + 2) != Some(b"\r\n") {
+            return Err("Missing CRLF after chunk payload in daemon /health response".to_string());
+        }
+        out.extend_from_slice(payload);
+        remaining = &remaining[chunk_len + 2..];
+    }
+    Ok(out)
+}
+
+/// Perform a real loopback plaintext HTTP GET `<base_path>/health` probe against a discovered daemon and parse JSON.
+pub fn probe_daemon_health(discovery: &DaemonDiscovery) -> Result<serde_json::Value, String> {
+    if is_tls_discovery(discovery) {
+        return Err(
+            "Refusing plaintext TCP health probe against TLS (https://) daemon override".to_string(),
+        );
+    }
+    if discovery.port == 0 {
+        return Err("Cannot TCP-probe remote daemon override without explicit loopback port".to_string());
+    }
+    if discovery.pid > 0 && !is_daemon_pid_alive(discovery.pid) {
+        return Err(format!(
+            "Refusing health probe for stale or foreign daemon PID {}",
+            discovery.pid
+        ));
+    }
+    validate_daemon_token(&discovery.token)?;
+    let health_path = extract_health_path(&discovery.url)?;
+    let normalized = normalize_host(&discovery.host);
+    if !is_loopback_host(&normalized) {
+        return Err(format!("Refusing non-loopback health probe host: {}", discovery.host));
+    }
+    let addr = if normalized == "::1" {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), discovery.port)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), discovery.port)
+    };
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+        .map_err(|e| format!("Failed connecting to daemon health endpoint: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let host_hdr = if normalized == "::1" {
+        format!("[::1]:{}", discovery.port)
+    } else {
+        format!("{}:{}", normalized, discovery.port)
+    };
+    // Never transmit the daemon bearer token on the unauthenticated /health liveness probe.
+    let req = format!("GET {health_path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("Failed writing health request: {e}"))?;
+    let mut resp_bytes = Vec::new();
+    stream
+        .take(64 * 1024)
+        .read_to_end(&mut resp_bytes)
+        .map_err(|e| format!("Failed reading health response: {e}"))?;
+    let Some(header_end) = resp_bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("Malformed HTTP response from daemon /health".to_string());
+    };
+    let head = String::from_utf8_lossy(&resp_bytes[..header_end]);
+    let raw_body = &resp_bytes[header_end + 4..];
+    let status_line = head.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        return Err(format!("Daemon /health returned HTTP {status_code}"));
+    }
+    let is_chunked = head.lines().skip(1).any(|line| {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        name.trim().eq_ignore_ascii_case("transfer-encoding")
+            && value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+    });
+    let decoded_body: Vec<u8>;
+    let body_bytes = if is_chunked {
+        decoded_body = decode_chunked_bytes(raw_body)?;
+        decoded_body.as_slice()
+    } else {
+        raw_body
+    };
+    let body = std::str::from_utf8(body_bytes)
+        .map_err(|e| format!("Daemon /health returned non-UTF8 body: {e}"))?;
+    serde_json::from_str::<serde_json::Value>(body.trim())
+        .map_err(|e| format!("Daemon /health returned invalid JSON: {e}"))
+}
+
+/// Check whether a discovered local daemon is actively serving a healthy `/health` response
+/// on loopback. Prevents stale `daemon.json` files (left behind after a crash/reboot, or when
+/// another unrelated local service occupies the port) from skipping daemon startup.
+pub fn is_daemon_reachable(discovery: &DaemonDiscovery) -> bool {
+    if discovery.port == 0 || is_tls_discovery(discovery) {
+        // Explicit remote or TLS GOODVIBES_DAEMON_URL override does not use plaintext local TCP probe / autostart
+        return true;
+    }
+    match probe_daemon_health(discovery) {
+        Ok(json) => json.get("ok").and_then(|v| v.as_bool()) == Some(true),
+        Err(_) => false,
+    }
+}
+
+/// Resolve daemon discovery checking explicit URL/token override before `<data_dir>/daemon.json`.
+/// Rejects plaintext `http://` overrides targeting non-loopback hosts and normalizes paths cleanly
+/// without mangling query strings or doubling `/ws`.
+pub fn resolve_daemon_discovery_with_env(
+    data_dir: &Path,
+    url_override: Option<&str>,
+    token_override: Option<&str>,
+) -> Result<DaemonDiscovery, String> {
+    if let Some(raw_url) = url_override {
+        let trimmed = raw_url.trim();
+        if !trimmed.is_empty() {
+            let safe = validate_external_url(trimmed)?;
+            if safe.contains('?') || safe.contains('#') {
+                return Err(
+                    "GOODVIBES_DAEMON_URL must be a base origin/path without query strings or fragments"
+                        .to_string(),
+                );
+            }
+            let (is_tls, rest) = if let Some(r) = safe.strip_prefix("https://") {
+                (true, r)
+            } else if let Some(r) = safe.strip_prefix("http://") {
+                (false, r)
+            } else {
+                return Err("GOODVIBES_DAEMON_URL must start with http:// or https://".to_string());
+            };
+            let (authority, path_tail) = match rest.split_once('/') {
+                Some((auth, path)) => (auth, format!("/{path}")),
+                None => (rest, String::new()),
+            };
+            let (host, port_opt) = parse_authority(authority)?;
+            let loopback = is_loopback_host(&host);
+            if !is_tls && !loopback {
+                return Err(format!(
+                    "Refusing plaintext non-loopback GOODVIBES_DAEMON_URL ({host}); use https:// for remote daemons"
+                ));
+            }
+            let base_path = path_tail.trim_end_matches('/');
+            let ws_path = if base_path.ends_with("/ws") {
+                base_path.to_string()
+            } else {
+                format!("{base_path}/ws")
+            };
+            let ws_scheme = if is_tls { "wss" } else { "ws" };
+            let http_scheme = if is_tls { "https" } else { "http" };
+            let normalized_url = format!("{http_scheme}://{authority}{base_path}");
+            let ws_url = format!("{ws_scheme}://{authority}{ws_path}");
+            let token = token_override.unwrap_or_default().to_string();
+            validate_daemon_token(&token)?;
+            let port = if loopback && !is_tls {
+                port_opt.unwrap_or(0)
+            } else {
+                0
+            };
+            return Ok(DaemonDiscovery {
+                pid: 0,
+                host,
+                port,
+                url: normalized_url,
+                ws_url,
+                token,
+            });
+        }
+    }
+    read_daemon_discovery_from(data_dir)
+}
+
+/// Resolve daemon discovery checking `GOODVIBES_DAEMON_URL` override before `daemon.json`.
+pub fn resolve_daemon_discovery(data_dir: &Path) -> Result<DaemonDiscovery, String> {
+    let url_override = std::env::var("GOODVIBES_DAEMON_URL").ok();
+    let token_override = std::env::var("GOODVIBES_DAEMON_TOKEN").ok();
+    resolve_daemon_discovery_with_env(
+        data_dir,
+        url_override.as_deref(),
+        token_override.as_deref(),
+    )
+}
+
+pub(crate) fn discover_daemon_blocking() -> Result<DaemonDiscovery, String> {
+    let disc = resolve_daemon_discovery(&resolve_v4_home())?;
+    if !is_daemon_reachable(&disc) {
+        return Err(format!("Local daemon on {}:{} is not reachable yet", disc.host, disc.port));
+    }
+    Ok(disc)
+}

@@ -60,7 +60,7 @@ const SAS_WORDLIST: readonly string[] = [
   'fennel', 'finch', 'flicker', 'foxglove', 'gannet', 'gentian', 'gibbon', 'ginkgo',
   'goldfinch', 'goshawk', 'grebe', 'grouse', 'halcyon', 'hawthorn', 'heather', 'heron',
   'hickory', 'hoopoe', 'hyacinth', 'ibex', 'ibis', 'impala', 'ironwood', 'jacana',
-  'jackal', 'jaguar', 'jaybird', 'kestrel2', 'kinglet', 'kiwi', 'kudu', 'lapwing',
+  'jackal', 'jaguar', 'jaybird', 'kingfisher', 'kinglet', 'kiwi', 'kudu', 'lapwing',
   'larkspur', 'lemming', 'leopard', 'lilac', 'linnet', 'lizard', 'lobelia', 'lynx',
   'magpie', 'mallard', 'mandarin', 'mantis', 'marigold', 'marmot', 'marten', 'merlin',
   'mimosa', 'minnow', 'monal', 'mongoose', 'moorhen', 'mulberry', 'muskox', 'myrtle',
@@ -685,9 +685,6 @@ export async function aesGcmDecrypt(
 // ─── Pure RFC 8439 ChaCha20-Poly1305 AEAD (runtime-neutral across Browser/Bun/Node) ─
 
 const CHACHA20_CONSTANTS = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574] as const;
-const POLY1305_P = (1n << 130n) - 5n;
-const POLY1305_R_CLAMP = 0x0ffffffc_0ffffffc_0ffffffc_0fffffffn;
-const POLY1305_MASK128 = (1n << 128n) - 1n;
 
 function rotl32(v: number, n: number): number {
   return ((v << n) | (v >>> (32 - n))) >>> 0;
@@ -747,29 +744,122 @@ function chacha20Xor(key32: Uint8Array, counterStart: number, nonce12: Uint8Arra
   return out;
 }
 
-function leBytesToBigInt(bytes: Uint8Array): bigint {
-  let acc = 0n;
-  for (let i = bytes.byteLength - 1; i >= 0; i -= 1) {
-    acc = (acc << 8n) | BigInt(bytes[i]!);
-  }
-  return acc;
-}
-
+/**
+ * Constant-time RFC 8439 Poly1305 MAC using 10 fixed 13-bit limbs (130 bits total).
+ * Avoids variable-time BigInt modular arithmetic while keeping every intermediate
+ * accumulation strictly below 2^34 (exact inside IEEE-754 double integers).
+ */
 function poly1305Tag(otk32: Uint8Array, macData: Uint8Array): Uint8Array {
-  const r = leBytesToBigInt(otk32.subarray(0, 16)) & POLY1305_R_CLAMP;
-  const s = leBytesToBigInt(otk32.subarray(16, 32));
-  let acc = 0n;
-  for (let offset = 0; offset < macData.byteLength; offset += 16) {
-    const chunk = macData.subarray(offset, Math.min(macData.byteLength, offset + 16));
-    const n = leBytesToBigInt(chunk) | (1n << BigInt(8 * chunk.byteLength));
-    acc = ((acc + n) * r) % POLY1305_P;
+  // Clamp r per RFC 8439 Section 2.5
+  const rb = new Uint8Array(17);
+  for (let i = 0; i < 16; i += 1) rb[i] = otk32[i]!;
+  rb[3] = rb[3]! & 15;
+  rb[7] = rb[7]! & 15;
+  rb[11] = rb[11]! & 15;
+  rb[15] = rb[15]! & 15;
+  rb[4] = rb[4]! & 252;
+  rb[8] = rb[8]! & 252;
+  rb[12] = rb[12]! & 252;
+
+  const r = new Uint32Array(10);
+  for (let limb = 0; limb < 10; limb += 1) {
+    const bitOff = limb * 13;
+    const byteOff = bitOff >>> 3;
+    const shift = bitOff & 7;
+    const word = (rb[byteOff]! | ((rb[byteOff + 1] ?? 0) << 8) | ((rb[byteOff + 2] ?? 0) << 16)) >>> shift;
+    r[limb] = word & 0x1fff;
   }
-  const tagVal = (acc + s) & POLY1305_MASK128;
+
+  const h = new Uint32Array(10);
+  const block = new Uint8Array(18);
+  const t = new Float64Array(10);
+
+  for (let offset = 0; offset < macData.byteLength; offset += 16) {
+    const len = Math.min(16, macData.byteLength - offset);
+    block.fill(0);
+    for (let i = 0; i < len; i += 1) block[i] = macData[offset + i]!;
+    block[len] = 1; // hibit = 2^(8 * len)
+
+    // h += block (10 x 13-bit limbs)
+    for (let limb = 0; limb < 10; limb += 1) {
+      const bitOff = limb * 13;
+      const byteOff = bitOff >>> 3;
+      const shift = bitOff & 7;
+      const word = (block[byteOff]! | (block[byteOff + 1]! << 8) | ((block[byteOff + 2] ?? 0) << 16)) >>> shift;
+      h[limb] = (h[limb]! + (word & 0x1fff)) >>> 0;
+    }
+
+    // h = (h * r) mod (2^130 - 5), using 2^130 === 5 (mod p)
+    for (let k = 0; k < 10; k += 1) {
+      let sum = 0;
+      for (let i = 0; i <= k; i += 1) {
+        sum += h[i]! * r[k - i]!;
+      }
+      for (let i = k + 1; i < 10; i += 1) {
+        sum += 5 * h[i]! * r[10 + k - i]!;
+      }
+      t[k] = sum;
+    }
+
+    // Carry propagation across 10 x 13-bit limbs
+    let carry = 0;
+    for (let k = 0; k < 10; k += 1) {
+      const v = t[k]! + carry;
+      carry = Math.floor(v / 8192);
+      h[k] = (v - carry * 8192) >>> 0;
+    }
+    // Fold top carry back with * 5
+    let v0 = h[0]! + carry * 5;
+    let c0 = Math.floor(v0 / 8192);
+    h[0] = (v0 - c0 * 8192) >>> 0;
+    h[1] = (h[1]! + c0) >>> 0;
+  }
+
+  // Full carry propagation
+  let c = 0;
+  for (let k = 0; k < 10; k += 1) {
+    const v = h[k]! + c;
+    h[k] = v & 0x1fff;
+    c = v >>> 13;
+  }
+  c *= 5;
+  for (let k = 0; k < 10; k += 1) {
+    const v = h[k]! + c;
+    h[k] = v & 0x1fff;
+    c = v >>> 13;
+  }
+
+  // Branchless conditional subtraction of p = 2^130 - 5:
+  // Compute g = h + 5; if g >= 2^130 (carry out of limb 9 == 1), select g mod 2^130.
+  const g = new Uint32Array(10);
+  let gc = 5;
+  for (let k = 0; k < 10; k += 1) {
+    const v = h[k]! + gc;
+    g[k] = v & 0x1fff;
+    gc = v >>> 13;
+  }
+  // mask = 0xffffffff if gc === 1 else 0x00000000
+  const mask = (0 - (gc & 1)) >>> 0;
+  const invMask = (~mask) >>> 0;
+  for (let k = 0; k < 10; k += 1) {
+    h[k] = ((h[k]! & invMask) | (g[k]! & mask)) >>> 0;
+  }
+
+  // Pack lowest 128 bits of h into little-endian bytes and add s (otk32[16..32]) mod 2^128
   const tag = new Uint8Array(16);
-  let cur = tagVal;
-  for (let i = 0; i < 16; i += 1) {
-    tag[i] = Number(cur & 0xffn);
-    cur >>= 8n;
+  let addCarry = 0;
+  for (let byteIdx = 0; byteIdx < 16; byteIdx += 1) {
+    const bitStart = byteIdx * 8;
+    const l0 = Math.floor(bitStart / 13);
+    const l0Shift = bitStart % 13;
+    let hByte = (h[l0]! >>> l0Shift) & 0xff;
+    const bitsFromL0 = 13 - l0Shift;
+    if (bitsFromL0 < 8 && l0 + 1 < 10) {
+      hByte |= ((h[l0 + 1]! << bitsFromL0) & 0xff);
+    }
+    const sum = hByte + otk32[16 + byteIdx]! + addCarry;
+    tag[byteIdx] = sum & 0xff;
+    addCarry = sum >>> 8;
   }
   return tag;
 }

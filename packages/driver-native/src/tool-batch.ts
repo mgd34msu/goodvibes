@@ -126,8 +126,7 @@ export function pathsOverlap(a: string, b: string): boolean {
     const depth = Math.max(countDotDot(a), countDotDot(b)) + 2;
     let seg = '__gv_rel__';
     while (a.includes(seg) || b.includes(seg)) seg += '_';
-    const rootPrefix = process.platform === 'win32' ? 'C:\\' : '/';
-    const syntheticRoot = `${rootPrefix}${Array.from({ length: depth }, (_, i) => `${seg}${i}`).join(sep)}`;
+    const syntheticRoot = `/${Array.from({ length: depth }, (_, i) => `${seg}${i}`).join(sep)}`;
     const ra = normalize(resolve(syntheticRoot, a)).toLowerCase();
     const rb = normalize(resolve(syntheticRoot, b)).toLowerCase();
     return foldedPathsOverlap(ra, rb);

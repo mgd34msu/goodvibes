@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -7,9 +7,6 @@ import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import type {
   ContainedProcessHandle,
   ContainedProcessOptions,
-  RemoteSandboxExecResult,
-  RemoteSandboxProvider,
-  RemoteSandboxSessionHandle,
 } from '@goodvibes/sandbox';
 import { detectBubblewrapPath, spawnContainedProcess } from '@goodvibes/sandbox';
 import {
@@ -310,77 +307,6 @@ describe('Python PTC security posture respawn, host quota/nonce enforcement & re
       expect(rQuota.error).toMatch(/tool call limit \(2\) exceeded/i);
       expect(rQuota.toolCalls).toBe(2);
       expect(hostToolExecutions).toBe(2);
-    } finally {
-      await manager.teardownAll();
-    }
-  });
-
-  test('evalInRemoteSandbox captures AST expressions, persists state safely, rejects call_tool, and respawns on exposure', async () => {
-    if (!hasPython3) return;
-    const ws = makeTempDir('gv-ptc-remote-');
-    const createdSessions: Array<{ readonly id: string; readonly isolateNetwork: boolean }> = [];
-    const destroyedSessions: string[] = [];
-
-    const remoteProvider: RemoteSandboxProvider = {
-      kind: 'modal',
-      createSession: async (opts): Promise<RemoteSandboxSessionHandle> => {
-        const id = `rem_${createdSessions.length + 1}`;
-        createdSessions.push({ id, isolateNetwork: Boolean(opts.isolateNetwork) });
-        return { id, kind: 'modal', isolateNetwork: Boolean(opts.isolateNetwork), createdAt: Date.now() };
-      },
-      exec: async (_sessionId, argv, opts): Promise<RemoteSandboxExecResult> => {
-        const proc = Bun.spawn([...argv], { ...(opts?.cwd ? { cwd: opts.cwd } : {}), stdout: 'pipe', stderr: 'pipe' });
-        const [stdout, stderr, exitCode] = await Promise.all([
-          new Response(proc.stdout).text(),
-          new Response(proc.stderr).text(),
-          proc.exited,
-        ]);
-        return { exitCode, stdout, stderr, timedOut: false, aborted: false, durationMs: 1 };
-      },
-      destroySession: async (id) => {
-        destroyedSessions.push(id);
-      },
-      healthCheck: async () => ({ ok: true, kind: 'modal' }),
-    };
-
-    const manager = new PythonPtcKernelManager({
-      registry: new ToolRegistry(),
-      remoteSandbox: remoteProvider,
-    });
-    const exposure = new ExposureTracker();
-    const makeCtx = (): ToolExecutionContext => ({
-      sessionId: 'ptc-rem-1',
-      workspaceRoot: ws,
-      signal: new AbortController().signal,
-      exposure,
-      hasOsContainment: () => true,
-    });
-
-    try {
-      // AST last-expression capture
-      const r1 = await manager.eval({ code: 'val = 10\nval + 5' }, makeCtx());
-      expect(r1.ok).toBe(true);
-      expect(r1.result).toBe(15);
-
-      // Persistent state across calls without handle leaks
-      const r2 = await manager.eval({ code: 'val * 2' }, makeCtx());
-      expect(r2.ok).toBe(true);
-      expect(r2.result).toBe(20);
-
-      // Explicit RuntimeError on call_tool in remoteSandbox mode
-      const rCall = await manager.eval({ code: 'call_tool("read", {"path": "x"})' }, makeCtx());
-      expect(rCall.ok).toBe(false);
-      expect(rCall.error).toMatch(/call_tool is not supported in remoteSandbox mode/i);
-
-      // Exposure escalation destroys old non-isolated remote session and creates an isolated one
-      expect(createdSessions[0]!.isolateNetwork).toBe(false);
-      exposure.record('ptc-rem-1', 'web', 'https://untrusted.example');
-      const r3 = await manager.eval({ code: '"val" in globals()' }, makeCtx());
-      expect(r3.ok).toBe(true);
-      expect(r3.result).toBe(false);
-      expect(destroyedSessions).toContain('rem_1');
-      expect(createdSessions.length).toBe(2);
-      expect(createdSessions[1]!.isolateNetwork).toBe(true);
     } finally {
       await manager.teardownAll();
     }
@@ -1001,75 +927,6 @@ describe('MCP workspace binding, Apps resource URI traversal, stdio setsid -w & 
     }
   });
 
-  test('evalInRemoteSandbox survives nested non-JSON values without crashing or leaking temp state files', async () => {
-    if (!Bun.which('python3')) return;
-    const ws = makeTempDir('gv-ptc-rem-nonjson-');
-    const stateDir = makeTempDir('gv-ptc-rem-statedir-');
-
-    const remoteProvider: RemoteSandboxProvider = {
-      kind: 'modal',
-      createSession: async (opts): Promise<RemoteSandboxSessionHandle> => ({
-        id: 'rem_nonjson_1',
-        kind: 'modal',
-        isolateNetwork: Boolean(opts.isolateNetwork),
-        createdAt: Date.now(),
-      }),
-      exec: async (_sessionId, argv, opts): Promise<RemoteSandboxExecResult> => {
-        // Redirect `/tmp/gv-ptc-state-` into our isolated temp dir so we can assert zero leaked `.tmp.*` files
-        const rewritten = argv.map((arg) => arg.replaceAll('/tmp/gv-ptc-state-', `${stateDir}/gv-ptc-state-`));
-        const proc = Bun.spawn(rewritten, { ...(opts?.cwd ? { cwd: opts.cwd } : {}), stdout: 'pipe', stderr: 'pipe' });
-        const [stdout, stderr, exitCode] = await Promise.all([
-          new Response(proc.stdout).text(),
-          new Response(proc.stderr).text(),
-          proc.exited,
-        ]);
-        return { exitCode, stdout, stderr, timedOut: false, aborted: false, durationMs: 1 };
-      },
-      destroySession: async () => {},
-      healthCheck: async () => ({ ok: true, kind: 'modal' }),
-    };
-
-    const manager = new PythonPtcKernelManager({
-      registry: new ToolRegistry(),
-      remoteSandbox: remoteProvider,
-    });
-    const ctx: ToolExecutionContext = {
-      sessionId: 'ptc-rem-nonjson',
-      workspaceRoot: ws,
-      signal: new AbortController().signal,
-      hasOsContainment: () => true,
-    };
-
-    try {
-      const r1 = await manager.eval(
-        {
-          code: [
-            'keep_num = 42',
-            'keep_nested = {"a": [1, 2, "three"]}',
-            'bad_list = [object()]',
-            'bad_dict = {"s": {1, 2}}',
-            'bad_nan = float("nan")',
-            'cyc = []',
-            'cyc.append(cyc)',
-            'keep_num + 1',
-          ].join('\n'),
-        },
-        ctx,
-      );
-      expect(r1.ok).toBe(true);
-      expect(r1.result).toBe(43);
-
-      const r2 = await manager.eval({ code: '[keep_num, keep_nested["a"][2], "bad_list" in globals()]' }, ctx);
-      expect(r2.ok).toBe(true);
-      expect(r2.result).toEqual([42, 'three', false]);
-
-      const stateFiles = readdirSync(stateDir);
-      expect(stateFiles.some((f) => f.includes('.tmp.'))).toBe(false);
-    } finally {
-      await manager.teardownAll();
-    }
-  });
-
   test('validateMcpResourceUri fails closed beyond max decode depth and repo_map reports accurate label on secret ref', async () => {
     // 4x-encoded path traversal & deep percent-encoding MUST fail closed
     expect(() => validateMcpResourceUri('ui://app/%2525252e%2525252e/secret')).toThrow(/depth|traversal|percent-encoding/i);
@@ -1106,10 +963,9 @@ describe('MCP workspace binding, Apps resource URI traversal, stdio setsid -w & 
     ).rejects.toThrow(/exec tool input/);
   });
 
-  test('PythonPtcKernelManager sanitizes NaN/Infinity floats with allow_nan=False in both local and remote modes without hanging or leaking resultMarker', async () => {
+  test('PythonPtcKernelManager sanitizes NaN/Infinity floats with allow_nan=False without hanging', async () => {
     if (!Bun.which('python3')) return;
     const ws = makeTempDir('gv-ptc-nan-');
-    const stateDir = makeTempDir('gv-ptc-nan-state-');
 
     const seenToolArgs: unknown[] = [];
     const registry = new ToolRegistry();
@@ -1125,7 +981,7 @@ describe('MCP workspace binding, Apps resource URI traversal, stdio setsid -w & 
       },
     });
 
-    // 1. Local persistent kernel: non-finite floats in return values & tool call args never hang JSON parsing
+    // Local persistent kernel: non-finite floats in return values & tool call args never hang JSON parsing
     const localManager = new PythonPtcKernelManager({
       registry,
       defaultEvalTimeoutMs: 5_000,
@@ -1148,133 +1004,6 @@ describe('MCP workspace binding, Apps resource URI traversal, stdio setsid -w & 
       expect(seenToolArgs).toEqual([{ val: 'nan' }]);
     } finally {
       await localManager.teardownAll();
-    }
-
-    // 2. Remote sandbox: non-finite floats serialize as valid RFC-8259 JSON without leaking __GV_PTC_REMOTE_ marker
-    const remoteProvider: RemoteSandboxProvider = {
-      kind: 'modal',
-      createSession: async (opts): Promise<RemoteSandboxSessionHandle> => ({
-        id: 'rem_nan_1',
-        kind: 'modal',
-        isolateNetwork: Boolean(opts.isolateNetwork),
-        createdAt: Date.now(),
-      }),
-      exec: async (_sessionId, argv, opts): Promise<RemoteSandboxExecResult> => {
-        const rewritten = argv.map((arg) => arg.replaceAll('/tmp/gv-ptc-state-', `${stateDir}/gv-ptc-state-`));
-        const proc = Bun.spawn(rewritten, { ...(opts?.cwd ? { cwd: opts.cwd } : {}), stdout: 'pipe', stderr: 'pipe' });
-        const [stdout, stderr, exitCode] = await Promise.all([
-          new Response(proc.stdout).text(),
-          new Response(proc.stderr).text(),
-          proc.exited,
-        ]);
-        return { exitCode, stdout, stderr, timedOut: false, aborted: false, durationMs: 1 };
-      },
-      destroySession: async () => {},
-      healthCheck: async () => ({ ok: true, kind: 'modal' }),
-    };
-    const remoteManager = new PythonPtcKernelManager({
-      registry: new ToolRegistry(),
-      remoteSandbox: remoteProvider,
-    });
-    const remoteCtx: ToolExecutionContext = {
-      sessionId: 'ptc-remote-nan',
-      workspaceRoot: ws,
-      signal: new AbortController().signal,
-      hasOsContainment: () => true,
-    };
-    try {
-      const rRemote = await remoteManager.eval(
-        { code: '[float("nan"), float("inf"), float("-inf"), 2.25]' },
-        remoteCtx,
-      );
-      expect(rRemote.ok).toBe(true);
-      expect(rRemote.result).toEqual(['nan', 'inf', '-inf', 2.25]);
-      expect(rRemote.stdout).not.toContain('__GV_PTC_REMOTE_');
-    } finally {
-      await remoteManager.teardownAll();
-    }
-  });
-
-  test('PythonPtcKernelManager forwards readOnlyCwd=true to remoteSandbox.createSession for read-only sessions and read-only cwd', async () => {
-    if (!Bun.which('python3')) return;
-    const ws = makeTempDir('gv-ptc-remote-ro-');
-    const stateDir = makeTempDir('gv-ptc-remote-ro-state-');
-    const capturedSessionOpts: Array<{ readonly sessionId?: string | undefined; readonly readOnlyCwd?: boolean | undefined }> = [];
-    let sessionSeq = 0;
-
-    const remoteProvider: RemoteSandboxProvider = {
-      kind: 'modal',
-      createSession: async (opts): Promise<RemoteSandboxSessionHandle> => {
-        sessionSeq += 1;
-        capturedSessionOpts.push({ sessionId: opts.sessionId, readOnlyCwd: opts.readOnlyCwd });
-        return {
-          id: `rem_ro_${sessionSeq}`,
-          kind: 'modal',
-          isolateNetwork: Boolean(opts.isolateNetwork),
-          createdAt: Date.now(),
-        };
-      },
-      exec: async (_sessionId, argv, opts): Promise<RemoteSandboxExecResult> => {
-        const rewritten = argv.map((arg) => arg.replaceAll('/tmp/gv-ptc-state-', `${stateDir}/gv-ptc-state-`));
-        const proc = Bun.spawn(rewritten, { ...(opts?.cwd ? { cwd: opts.cwd } : {}), stdout: 'pipe', stderr: 'pipe' });
-        const [stdout, stderr, exitCode] = await Promise.all([
-          new Response(proc.stdout).text(),
-          new Response(proc.stderr).text(),
-          proc.exited,
-        ]);
-        return { exitCode, stdout, stderr, timedOut: false, aborted: false, durationMs: 1 };
-      },
-      destroySession: async () => {},
-      healthCheck: async () => ({ ok: true, kind: 'modal' }),
-    };
-
-    const manager = new PythonPtcKernelManager({
-      registry: new ToolRegistry(),
-      remoteSandbox: remoteProvider,
-    });
-    try {
-      // 1. Writable session: readOnlyCwd is omitted
-      const rwRes = await manager.eval(
-        { code: '1 + 1' },
-        {
-          sessionId: 'ptc-remote-ro-sess',
-          workspaceRoot: ws,
-          signal: new AbortController().signal,
-          hasOsContainment: () => true,
-        },
-      );
-      expect(rwRes.ok).toBe(true);
-      expect(capturedSessionOpts[0]).toEqual({ sessionId: 'ptc-remote-ro-sess', readOnlyCwd: undefined });
-
-      // 2. Read-only session (e.g. plan / non-owner turn): posture respawn passes readOnlyCwd: true
-      const roSessionRes = await manager.eval(
-        { code: '2 + 2' },
-        {
-          sessionId: 'ptc-remote-ro-sess',
-          workspaceRoot: ws,
-          isReadOnlySession: true,
-          signal: new AbortController().signal,
-          hasOsContainment: () => true,
-        },
-      );
-      expect(roSessionRes.ok).toBe(true);
-      expect(capturedSessionOpts[1]).toEqual({ sessionId: 'ptc-remote-ro-sess', readOnlyCwd: true });
-
-      // 3. Primary workspaceRoot listed in readOnlyWorkspaceRoots: createSession receives readOnlyCwd: true
-      const roRootRes = await manager.eval(
-        { code: '3 + 3' },
-        {
-          sessionId: 'ptc-remote-ro-root-sess',
-          workspaceRoot: ws,
-          readOnlyWorkspaceRoots: [ws],
-          signal: new AbortController().signal,
-          hasOsContainment: () => true,
-        },
-      );
-      expect(roRootRes.ok).toBe(true);
-      expect(capturedSessionOpts[2]).toEqual({ sessionId: 'ptc-remote-ro-root-sess', readOnlyCwd: true });
-    } finally {
-      await manager.teardownAll();
     }
   });
 

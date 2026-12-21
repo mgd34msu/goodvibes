@@ -959,7 +959,7 @@ flowchart LR
 
 Never run plain `bun test`; always use `bun run test` or `bun run validate` (`scripts/test.ts` isolates `HOME`/`TMPDIR`, blocks all outbound non-loopback network traffic via `scripts/test-network-guard.ts`, and refuses clock sleeps, module mocks, snapshots, and skipped/todo tests).
 
-`bun run validate` runs all **20 automated checks** sequentially:
+`bun run validate` runs all **19 automated checks** sequentially:
 
 | Check | Command | Enforces |
 | --- | --- | --- |
@@ -967,10 +967,9 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 | `architecture:check` | `bun run architecture:check` | Spine layering, contained-spawn allowlist, canonical SSRF boundary, zero live Antigravity spawns in tests |
 | `commands:check` | `bun run commands:check` | All 71 slash commands declarative via `defineCommand` with valid metadata |
 | `credential-literals:check` | `bun run credential-literals:check` | 16 secret/token/PEM/JWT/URL-password/Luhn-card detectors |
-| `credential-scope:check` | `bun run credential-scope:check` | All 148 declared `secrets.set(...)` keys classified in `packages/policy/src/credential-scope.ts` |
+| `credential-scope:check` | `bun run credential-scope:check` | All declared `secrets.set(...)` keys classified in `packages/policy/src/credential-scope.ts` |
 | `contracts:check` | `bun run contracts:check` | Core Zod schemas, 7 driver IDs, 5 permission modes |
 | `ddl:check` | `bun run ddl:check` | All 147 SQLite tables unique across production files (0 duplicates) |
-| `file-size:check` | `bun run file-size:check` | 1,500 LOC file-size ceiling with zero growth on grandfathered files |
 | `module-abi:check` | `bun run module-abi:check` | All 37 opt-in modules use `ModuleContext` ABI with zero cross-module queries and zero eager `mod_*` tables at boot |
 | `rpc-auth:check` | `bun run rpc-auth:check` | All 643 RPC methods classified across owner-only, admin, and scoped principals |
 | `rpc-surface:check` | `bun run rpc-surface:check` | Full client-to-daemon RPC surface coverage (`ui-planned=0`, `uncovered=0`) |

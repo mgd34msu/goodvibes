@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { ExposureTracker, PolicyGate, UntrustedContentLedger } from '@goodvibes/policy';
-import type { RemoteSandboxProvider } from '@goodvibes/sandbox';
 import {
   CodeIndexStore,
   CodemodeReplayDivergenceError,
@@ -978,7 +977,7 @@ describe('OneUseSecretRefStore, request_user_secret & wire blocking', () => {
 // 5. Persistent Python PTC Kernel
 // ===========================================================================
 
-describe('Persistent Python PTC kernel (state, policy, taint, LRU, teardown, remote)', () => {
+describe('Persistent Python PTC kernel (state, policy, taint, LRU, teardown)', () => {
   test('maintains persistent state across calls, enforces PolicyGate, propagates taint, and handles LRU + teardown', async () => {
     const ws = makeTempDir('gv-p6-ptc-');
     const secretVal = 'gv-ptc-secret-990011';
@@ -1092,54 +1091,5 @@ describe('Persistent Python PTC kernel (state, policy, taint, LRU, teardown, rem
     } finally {
       await manager.teardownAll();
     }
-  });
-
-  test('supports injected RemoteSandboxProvider lifecycle (create, exec, destroy)', async () => {
-    const ws = makeTempDir('gv-p6-ptc-remote-');
-    const created: string[] = [];
-    const destroyed: string[] = [];
-    const executed: string[][] = [];
-
-    const remoteProvider: RemoteSandboxProvider = {
-      kind: 'modal',
-      createSession: async (opts) => {
-        const id = `remote_${opts.sessionId ?? 'x'}`;
-        created.push(id);
-        return { id, kind: 'modal', isolateNetwork: Boolean(opts.isolateNetwork), createdAt: Date.now() };
-      },
-      exec: async (_sid, argv) => {
-        executed.push([...argv]);
-        return {
-          exitCode: 0,
-          stdout: 'remote-ptc-ok\n',
-          stderr: '',
-          timedOut: false,
-          aborted: false,
-          durationMs: 5,
-        };
-      },
-      destroySession: async (sid) => {
-        destroyed.push(sid);
-      },
-      healthCheck: async () => ({ ok: true, kind: 'modal' }),
-    };
-
-    const manager = new PythonPtcKernelManager({
-      registry: new ToolRegistry(),
-      remoteSandbox: remoteProvider,
-    });
-
-    const res = await manager.eval(
-      { code: 'print("remote")' },
-      { sessionId: 'rs1', workspaceRoot: ws, signal: new AbortController().signal },
-    );
-    expect(res.ok).toBe(true);
-    expect(res.backend).toBe('remote-sandbox');
-    expect(res.stdout).toContain('remote-ptc-ok');
-    expect(created).toEqual(['remote_rs1']);
-    expect(executed.length).toBe(1);
-
-    await manager.teardownSession('rs1');
-    expect(destroyed).toEqual(['remote_rs1']);
   });
 });

@@ -482,11 +482,8 @@ export function resolveVertexBaseUrl(region: string, override?: string): string 
 export function resolveWellKnownAdcPath(env: Readonly<Record<string, string | undefined>> = process.env): string {
   const explicit = env['GOOGLE_APPLICATION_CREDENTIALS']?.trim();
   if (explicit) return explicit;
-  const home = env['HOME']?.trim() || env['USERPROFILE']?.trim() || homedir();
-  const gcloudDir = env['CLOUDSDK_CONFIG']?.trim()
-    || (process.platform === 'win32'
-      ? (env['APPDATA']?.trim() ? join(env['APPDATA'].trim(), 'gcloud') : join(home, 'AppData', 'Roaming', 'gcloud'))
-      : join(home, '.config', 'gcloud'));
+  const home = env['HOME']?.trim() || homedir();
+  const gcloudDir = env['CLOUDSDK_CONFIG']?.trim() || join(home, '.config', 'gcloud');
   return join(gcloudDir, 'application_default_credentials.json');
 }
 

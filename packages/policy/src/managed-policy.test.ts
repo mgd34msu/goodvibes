@@ -10,7 +10,6 @@ import {
   ManagedPolicyError,
   ManagedPolicySchema,
   PolicyGate,
-  WINDOWS_MANAGED_POLICY_PATH,
   applyManagedPolicyToAutonomyLevel,
   applyManagedPolicyToPermissionMode,
   createJudgmentPolicyEvaluator,
@@ -56,7 +55,6 @@ describe('OS-native ManagedPolicy loader & fail-closed validation', () => {
   test('returns canonical admin-owned OS paths per platform and null when absent', () => {
     expect(getManagedPolicyPaths('linux')).toEqual([LINUX_MANAGED_POLICY_PATH]);
     expect(getManagedPolicyPaths('darwin')).toEqual([MACOS_MANAGED_PLIST_PATH, MACOS_MANAGED_JSON_PATH]);
-    expect(getManagedPolicyPaths('win32')).toEqual([WINDOWS_MANAGED_POLICY_PATH]);
 
     const dir = makeTempDir('gv-mp-missing-');
     try {

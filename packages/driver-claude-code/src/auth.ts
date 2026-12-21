@@ -362,7 +362,7 @@ export class ClaudeAuthFlowManager {
     const configDir = input?.claudeConfigDir ?? resolveClaudeProfileDir(this.options?.stateDir, input?.profileId);
     const bin = this.options?.binaryPath ?? resolveHarnessBinary('claude', { env: this.options?.env }) ?? 'claude';
     const cwd = resolveSafeProbeCwd(input?.cwd);
-    const useRemoteCodeMode = Boolean(input?.remote) || process.platform === 'win32';
+    const useRemoteCodeMode = Boolean(input?.remote);
 
     let tempDir: string | undefined;
     let urlFile: string | undefined;

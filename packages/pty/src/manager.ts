@@ -74,7 +74,7 @@ export interface PtyManagerOptions {
   readonly useBubblewrap?: boolean | undefined;
   /** Require OS network namespace / sandbox isolation for spawned PTY shells. */
   readonly isolateNetwork?: boolean | undefined;
-  /** Optional OS resource limits (Linux cgroup v2 / Win32 Job Object) applied to spawned PTYs. */
+  /** Optional OS resource limits (Linux cgroup v2) applied to spawned PTYs. */
   readonly resourceLimits?: ContainmentResourceLimits | undefined;
   /**
    * Optional live resolver returning the caller's principal/session/workspace context

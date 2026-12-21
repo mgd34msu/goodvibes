@@ -7541,18 +7541,11 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     }
 
     // ---------------------------------------------------------------------
-    // Finding 5 [P2]: resolveWellKnownAdcPath(env) respects env['HOME'] and env['USERPROFILE']
+    // Finding 5 [P2]: resolveWellKnownAdcPath(env) respects env['HOME'], CLOUDSDK_CONFIG, and GOOGLE_APPLICATION_CREDENTIALS
     // ---------------------------------------------------------------------
     {
       expect(resolveWellKnownAdcPath({ HOME: '/sandbox/home-r15' })).toBe(
-        process.platform === 'win32'
-          ? join('/sandbox/home-r15', 'AppData', 'Roaming', 'gcloud', 'application_default_credentials.json')
-          : join('/sandbox/home-r15', '.config', 'gcloud', 'application_default_credentials.json'),
-      );
-      expect(resolveWellKnownAdcPath({ HOME: '   ', USERPROFILE: '/sandbox/userprofile-r15' })).toBe(
-        process.platform === 'win32'
-          ? join('/sandbox/userprofile-r15', 'AppData', 'Roaming', 'gcloud', 'application_default_credentials.json')
-          : join('/sandbox/userprofile-r15', '.config', 'gcloud', 'application_default_credentials.json'),
+        join('/sandbox/home-r15', '.config', 'gcloud', 'application_default_credentials.json'),
       );
       expect(resolveWellKnownAdcPath({
         HOME: '/sandbox/home-r15',

@@ -282,12 +282,8 @@ describe('ManagedPolicy allowedAcpAgents, Windows path guards & credential scope
     }
   });
 
-  test('remote sandbox, forge API base, and internal secret-ref block invariants hold on CREDENTIAL_SCOPE_DECLARATIONS', () => {
+  test('forge API base and internal secret-ref block invariants hold on CREDENTIAL_SCOPE_DECLARATIONS', () => {
     for (const key of [
-      'MODAL_TOKEN_ID',
-      'MODAL_TOKEN_SECRET',
-      'DAYTONA_API_KEY',
-      'VERCEL_TOKEN',
       'BITBUCKET_API_BASE',
       'AZURE_DEVOPS_API_BASE',
     ]) {

@@ -24,10 +24,9 @@ export { DEFAULT_MAX_MANAGED_POLICY_BYTES, ManagedPolicyError, type ManagedPolic
  *
  * Enterprise IT / MDM administrators deploy a read-only policy file at an admin-owned
  * OS path (never overridden by environment variables in production):
- * - Linux: `/etc/goodvibes/policy.json`
+ * - Linux (including WSL2): `/etc/goodvibes/policy.json`
  * - macOS: `/Library/Managed Preferences/com.goodvibes.app.plist` (XML plist or binary `bplist00`) or
  *          `/Library/Application Support/GoodVibes/policy.json`
- * - Windows: `C:\Program Files\GoodVibes\policy.json`
  *
  * Security invariants:
  * - Absent policy file -> `null` (no managed policy configured).
@@ -42,7 +41,6 @@ export { DEFAULT_MAX_MANAGED_POLICY_BYTES, ManagedPolicyError, type ManagedPolic
 export const LINUX_MANAGED_POLICY_PATH = '/etc/goodvibes/policy.json';
 export const MACOS_MANAGED_PLIST_PATH = '/Library/Managed Preferences/com.goodvibes.app.plist';
 export const MACOS_MANAGED_JSON_PATH = '/Library/Application Support/GoodVibes/policy.json';
-export const WINDOWS_MANAGED_POLICY_PATH = 'C:\\Program Files\\GoodVibes\\policy.json';
 
 export const ManagedPolicyLimitsSchema = z
   .object({
@@ -103,8 +101,6 @@ export function getManagedPolicyPaths(platform: NodeJS.Platform = process.platfo
   switch (platform) {
     case 'darwin':
       return [MACOS_MANAGED_PLIST_PATH, MACOS_MANAGED_JSON_PATH];
-    case 'win32':
-      return [WINDOWS_MANAGED_POLICY_PATH];
     case 'linux':
     default:
       return [LINUX_MANAGED_POLICY_PATH];

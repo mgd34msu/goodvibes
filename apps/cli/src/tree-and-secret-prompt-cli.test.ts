@@ -20,9 +20,10 @@ import { isStreamingOnlyStateDelta } from './tui/frame-scheduler.ts';
 import {
   extractMcpAppUiUri,
   formatMcpAppTextFallback,
+  getActiveTuiSecretPrompt,
+  handleTuiSecretPromptInput,
   handleTuiSessionControlEvent,
   inspectMcpAppResourceFallback,
-  MaskedSecretPromptController,
   parseMcpServerNameFromToolName,
 } from './tui/secret-prompt-handler.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
@@ -264,78 +265,142 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt & MCP App fall
     expect(out.join('')).toContain('repo:/work/repo-b');
   });
 
-  test('MaskedSecretPromptController never echoes characters and calls secretPrompt.submit / secretPrompt.cancel', async () => {
-    const rpcCalls: RecordedRpc[] = [];
-    const statusLines: string[] = [];
-    const controller = new MaskedSecretPromptController(
-      {
-        call: async <T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> => {
-          rpcCalls.push({ method, params });
-          return { ok: true } as T;
+  test('handleTuiSecretPromptInput never echoes characters and calls secretPrompt.submit / secretPrompt.cancel', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'gv-cli-secret-input-'));
+    try {
+      const session = {
+        id: 'sess_1',
+        projectId: 'proj_a',
+        title: 'Secret prompt session',
+        driverId: 'native' as const,
+        status: 'idle' as const,
+        activeTurnId: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+      };
+      const state: ClientRuntimeState = {
+        ...createInitialClientState(),
+        sessions: [session],
+      };
+      const client = new StubGoodVibesClient(state, () => ({ ok: true }));
+      const statusLines: string[] = [];
+      const tui = createInitialTuiState({
+        client,
+        cwd: tempDir,
+        dataDir: tempDir,
+        cliVersion: '4.0.0-test',
+        initialSession: session,
+        initialAgentPaneOpen: false,
+        initialThemeId: 'default',
+        initialModeOverride: undefined,
+        noColor: true,
+        quiet: false,
+        verbose: false,
+        toolCount: 0,
+        initialHistory: [],
+        commands: [],
+        slashMap: new Map(),
+        getEffectiveTheme: (id) => resolveTuiTheme(id),
+        executeLine: async () => {},
+        writeStdout: () => {},
+      });
+      const actions: TuiSessionActions = {
+        renderNow: () => {},
+        setTransientStatus: (line) => { statusLines.push(line); },
+        syncSpinner: () => {},
+        stopSubscriptionPoll: () => {},
+        cancelSubscriptionAuth: () => {},
+        closeModal: () => {},
+        openWorkspaceModal: async () => {},
+        openShortcutsModal: () => {},
+        openApprovalDetailModal: () => {},
+        applyAutonomyLevel: async () => {},
+        triggerModelWorkspaceRefresh: () => {},
+        loadProvidersForModal: async () => [],
+        startSubscriptionAuthFlow: () => {},
+        refreshGitDirty: () => {},
+        refreshAutonomyFallback: () => {},
+        resyncActiveSession: () => {},
+        setThemeId: () => {},
+        setSessionId: () => {},
+        executeSlashLine: async () => {},
+        runWithSuspendedTty: (fn) => { fn(); },
+        completeComposerToken: () => {},
+        submitPromptText: () => {},
+        submitComposer: () => {},
+        openCommandPalette: async () => {},
+        openHistorySearch: async () => {},
+        openBlockActionsModal: async () => {},
+        openExternalEditorNow: () => {},
+        copyActiveSelection: () => false,
+      };
+
+      const prompt1: OneUseSecretPromptRecord = {
+        id: 'sp_cli_1',
+        sessionId: 'sess_1',
+        label: 'Registry Passphrase',
+        allowedToolName: 'deploy_cli',
+        status: 'pending',
+        expiresAt: 9_000_000,
+        createdAt: 1000,
+      };
+      expect(handleTuiSessionControlEvent(tui, actions, {
+        type: 'secret_prompt.requested',
+        prompt: prompt1,
+      })).toBe(true);
+      expect(getActiveTuiSecretPrompt(tui)?.prompt.id).toBe('sp_cli_1');
+
+      const typedSecret = 'my-ephemeral-pass-99';
+      for (const ch of typedSecret) {
+        expect(handleTuiSecretPromptInput(tui, actions, { kind: 'key', name: ch, char: ch })).toBe(true);
+      }
+      handleTuiSecretPromptInput(tui, actions, { kind: 'key', name: 'X', char: 'X' });
+      handleTuiSecretPromptInput(tui, actions, { kind: 'key', name: 'backspace' });
+
+      const combinedStatus = statusLines.join('\n');
+      expect(combinedStatus).not.toContain('my-ephemeral');
+      expect(combinedStatus).not.toContain('pass-99');
+      expect(combinedStatus).toContain('•'.repeat(typedSecret.length));
+
+      handleTuiSecretPromptInput(tui, actions, { kind: 'key', name: 'enter' });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(client.calls).toHaveLength(1);
+      expect(client.calls[0]).toEqual({
+        method: 'secretPrompt.submit',
+        params: {
+          promptId: 'sp_cli_1',
+          value: typedSecret,
         },
-      },
-      (line) => {
-        statusLines.push(line);
-      },
-    );
+      });
+      expect(getActiveTuiSecretPrompt(tui)).toBeNull();
 
-    const prompt1: OneUseSecretPromptRecord = {
-      id: 'sp_cli_1',
-      sessionId: 'sess_1',
-      label: 'Registry Passphrase',
-      allowedToolName: 'deploy_cli',
-      status: 'pending',
-      expiresAt: 9_000_000,
-      createdAt: 1000,
-    };
-    controller.enqueue(prompt1);
-    expect(controller.hasActivePrompt()).toBe(true);
+      const prompt2: OneUseSecretPromptRecord = {
+        ...prompt1,
+        id: 'sp_cli_2',
+        label: 'Secondary Passphrase',
+      };
+      handleTuiSessionControlEvent(tui, actions, {
+        type: 'secret_prompt.requested',
+        prompt: prompt2,
+      });
+      handleTuiSecretPromptInput(tui, actions, { kind: 'paste', text: 'do-not-submit' });
+      expect(statusLines.join('\n')).not.toContain('do-not-submit');
 
-    const typedSecret = 'my-ephemeral-pass-99';
-    for (const ch of typedSecret) {
-      expect(await controller.handleTerminalInput({ kind: 'key', name: ch, char: ch })).toBe(true);
+      handleTuiSecretPromptInput(tui, actions, { kind: 'key', name: 'escape' });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(client.calls).toHaveLength(2);
+      expect(client.calls[1]).toEqual({
+        method: 'secretPrompt.cancel',
+        params: {
+          promptId: 'sp_cli_2',
+        },
+      });
+      expect(getActiveTuiSecretPrompt(tui)).toBeNull();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
     }
-    // Add one extra char then backspace it
-    await controller.handleTerminalInput({ kind: 'key', name: 'X', char: 'X' });
-    await controller.handleTerminalInput({ kind: 'key', name: 'backspace' });
-
-    // Confirm NONE of the emitted status lines ever echo the secret or substrings of it
-    const combinedStatus = statusLines.join('\n');
-    expect(combinedStatus).not.toContain('my-ephemeral');
-    expect(combinedStatus).not.toContain('pass-99');
-    expect(combinedStatus).toContain('•'.repeat(typedSecret.length));
-
-    // Submit on Enter
-    await controller.handleTerminalInput({ kind: 'key', name: 'enter' });
-    expect(rpcCalls).toHaveLength(1);
-    expect(rpcCalls[0]).toEqual({
-      method: 'secretPrompt.submit',
-      params: {
-        promptId: 'sp_cli_1',
-        value: typedSecret,
-      },
-    });
-    expect(controller.hasActivePrompt()).toBe(false);
-
-    // Enqueue second prompt, paste text, then cancel with Escape
-    const prompt2: OneUseSecretPromptRecord = {
-      ...prompt1,
-      id: 'sp_cli_2',
-      label: 'Secondary Passphrase',
-    };
-    controller.enqueue(prompt2);
-    await controller.handleTerminalInput({ kind: 'paste', text: 'do-not-submit' });
-    expect(statusLines.join('\n')).not.toContain('do-not-submit');
-
-    await controller.handleTerminalInput({ kind: 'key', name: 'escape' });
-    expect(rpcCalls).toHaveLength(2);
-    expect(rpcCalls[1]).toEqual({
-      method: 'secretPrompt.cancel',
-      params: {
-        promptId: 'sp_cli_2',
-      },
-    });
-    expect(controller.hasActivePrompt()).toBe(false);
   });
 
   test('MCP Apps CLI/TUI text fallback extracts ui:// URI, strips scripts/HTML, and calls mcp.apps.readResource', async () => {

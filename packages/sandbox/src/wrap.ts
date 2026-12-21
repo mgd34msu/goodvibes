@@ -1046,7 +1046,7 @@ export function wrapContainedCommand(
       return applyPostWrapResourceLimits(
         {
           cmd: buildLandlockWrappedCommand(argv, {
-            python3Path: landlock.python3Path,
+            launcherPath: landlock.launcherPath,
             abiVersion: landlock.abiVersion,
             cwd: realCwd,
             isolateNetwork: options.isolateNetwork,

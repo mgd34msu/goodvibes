@@ -152,7 +152,6 @@ export {
   ManagedPolicyLimitsSchema,
   ManagedPolicySchema,
   PERMISSION_MODE_RANK,
-  WINDOWS_MANAGED_POLICY_PATH,
   applyManagedPolicyToAutonomyLevel,
   applyManagedPolicyToPermissionMode,
   getManagedPolicyPaths,

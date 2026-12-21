@@ -1,0 +1,1368 @@
+use super::*;
+use crate::daemon::DAEMON_BOOT_LOG_MAX_BYTES;
+#[cfg(unix)]
+use crate::discovery::posix_pid_exists;
+use crate::window_state::{WINDOW_ZOOM_MAX, WINDOW_ZOOM_MIN};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+use std::time::Duration;
+
+fn temp_test_dir(tag: &str) -> PathBuf {
+    let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("gv-tauri-{tag}-{}-{seq}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn validates_external_urls_strictly() {
+    assert!(validate_external_url("https://github.com/goodvibes").is_ok());
+    assert!(validate_external_url("https://example.com/search?q=hello%20world&tab=issues#top").is_ok());
+    assert!(validate_external_url("http://127.0.0.1:4878").is_ok());
+    assert!(validate_external_url("http://[::1]:4878/chat").is_ok());
+    assert!(validate_external_url("file:///etc/passwd").is_err());
+    assert!(validate_external_url("javascript:alert(1)").is_err());
+    assert!(validate_external_url("data:text/html,<script>alert(1)</script>").is_err());
+    assert!(validate_external_url("https://").is_err());
+    assert!(validate_external_url("https://.evil.com").is_err());
+    assert!(validate_external_url("https://trusted.com@evil.com/path").is_err());
+    assert!(validate_external_url("https://user:pass@example.com").is_err());
+    assert!(validate_external_url("https://example.com:0/path").is_err());
+    assert!(validate_external_url("https://example.com:notaport/path").is_err());
+    assert!(validate_external_url("https://example.com/\nfoo").is_err());
+    assert!(validate_external_url("https://example.com/$(whoami)").is_err());
+    assert!(validate_external_url("https://example.com/;rm").is_err());
+    assert!(validate_external_url("https://example.com/`id`").is_err());
+}
+
+#[test]
+fn validates_loopback_host_and_url_matrix() {
+    assert!(is_loopback_host("127.0.0.1"));
+    assert!(is_loopback_host("localhost"));
+    assert!(is_loopback_host("LOCALHOST"));
+    assert!(is_loopback_host("::1"));
+    assert!(is_loopback_host("[::1]"));
+    assert!(!is_loopback_host("0.0.0.0"));
+    assert!(!is_loopback_host("192.168.1.10"));
+    assert!(!is_loopback_host("127.0.0.1.evil.test"));
+
+    assert!(is_valid_loopback_url("ws://127.0.0.1:4878/ws", &["ws://"]));
+    assert!(is_valid_loopback_url("ws://localhost:4878/ws", &["ws://"]));
+    assert!(is_valid_loopback_url("ws://[::1]:4878/ws", &["ws://"]));
+    assert!(is_valid_loopback_url("http://127.0.0.1:4878", &["http://"]));
+
+    // Reject port 0, missing port, wrong scheme, userinfo, non-loopback, control chars
+    assert!(!is_valid_loopback_url("ws://127.0.0.1:0/ws", &["ws://"]));
+    assert!(!is_valid_loopback_url("ws://127.0.0.1/ws", &["ws://"]));
+    assert!(!is_valid_loopback_url("wss://127.0.0.1:4878/ws", &["ws://"]));
+    assert!(!is_valid_loopback_url("ws://127.0.0.1:4878@attacker.example/ws", &["ws://"]));
+    assert!(!is_valid_loopback_url("ws://10.0.0.5:4878/ws", &["ws://"]));
+    assert!(!is_valid_loopback_url("ws://127.0.0.1:4878/ws\r\n", &["ws://"]));
+    assert!(!is_valid_loopback_url("ws://[::1:4878/ws", &["ws://"]));
+}
+
+#[test]
+fn resolves_daemon_discovery_with_env_override_and_fallback() {
+    let dir = temp_test_dir("disc-env");
+    let payload = DaemonDiscovery {
+        pid: std::process::id(),
+        host: "127.0.0.1".to_string(),
+        port: 4878,
+        url: "http://127.0.0.1:4878".to_string(),
+        ws_url: "ws://127.0.0.1:4878/ws".to_string(),
+        token: "tok_file".to_string(),
+    };
+    fs::write(
+        dir.join("daemon.json"),
+        serde_json::to_string(&payload).expect("serialize"),
+    )
+    .expect("write");
+
+    // Fallback to daemon.json when no override
+    let from_file = resolve_daemon_discovery_with_env(&dir, None, None).expect("file");
+    assert_eq!(from_file, payload);
+
+    // HTTPS override upgrades to wss:// and strips trailing slash
+    let from_https = resolve_daemon_discovery_with_env(
+        &dir,
+        Some("https://gv.example.ts.net/"),
+        Some("tok_env"),
+    )
+    .expect("https override");
+    assert_eq!(from_https.ws_url, "wss://gv.example.ts.net/ws");
+    assert_eq!(from_https.token, "tok_env");
+    assert_eq!(from_https.port, 0);
+    assert!(is_daemon_reachable(&from_https));
+
+    // HTTP override allowed ONLY for loopback hosts and preserves explicit loopback port for probing
+    let from_http = resolve_daemon_discovery_with_env(
+        &dir,
+        Some("http://127.0.0.1:4999"),
+        None,
+    )
+    .expect("http loopback override");
+    assert_eq!(from_http.host, "127.0.0.1");
+    assert_eq!(from_http.port, 4999);
+    assert_eq!(from_http.ws_url, "ws://127.0.0.1:4999/ws");
+    assert_eq!(from_http.token, "");
+
+    let from_http_v6 = resolve_daemon_discovery_with_env(
+        &dir,
+        Some("http://[::1]:4999"),
+        None,
+    )
+    .expect("ipv6 loopback override");
+    assert_eq!(from_http_v6.host, "::1");
+    assert_eq!(from_http_v6.port, 4999);
+    assert_eq!(from_http_v6.ws_url, "ws://[::1]:4999/ws");
+
+    // Remote HTTPS override with explicit port keeps port 0 so local TCP autostart probe is skipped
+    let from_https_port = resolve_daemon_discovery_with_env(
+        &dir,
+        Some("https://gv.example.ts.net:8443/"),
+        Some("tok_port"),
+    )
+    .expect("https port override");
+    assert_eq!(from_https_port.port, 0);
+    assert!(is_daemon_reachable(&from_https_port));
+
+    // Subpath override preserves path and avoids doubling /ws
+    let from_subpath = resolve_daemon_discovery_with_env(
+        &dir,
+        Some("https://gv.example.ts.net/api/v4/"),
+        Some("tok_sub"),
+    )
+    .expect("subpath override");
+    assert_eq!(from_subpath.ws_url, "wss://gv.example.ts.net/api/v4/ws");
+
+    let from_ws_path = resolve_daemon_discovery_with_env(
+        &dir,
+        Some("https://gv.example.ts.net/ws"),
+        None,
+    )
+    .expect("already /ws path");
+    assert_eq!(from_ws_path.ws_url, "wss://gv.example.ts.net/ws");
+
+    // Reject plaintext non-loopback HTTP override (no ws:// token downgrade)
+    assert!(resolve_daemon_discovery_with_env(&dir, Some("http://10.0.0.5:4878"), Some("tok")).is_err());
+    assert!(resolve_daemon_discovery_with_env(&dir, Some("http://daemon.example.com:4878"), None).is_err());
+
+    // Reject query/fragment or userinfo in daemon override URL
+    assert!(resolve_daemon_discovery_with_env(&dir, Some("https://host.example/foo?bar=1"), None).is_err());
+    assert!(resolve_daemon_discovery_with_env(&dir, Some("https://host.example/foo#frag"), None).is_err());
+    assert!(resolve_daemon_discovery_with_env(&dir, Some("https://trusted@evil.example"), None).is_err());
+
+    // Unsafe URL override fails closed
+    assert!(resolve_daemon_discovery_with_env(&dir, Some("javascript:alert(1)"), None).is_err());
+
+    // Reject tampered non-loopback, port-0, or mismatched host:port daemon.json
+    let bad_host = DaemonDiscovery { host: "10.0.0.5".to_string(), ..payload.clone() };
+    fs::write(dir.join("daemon.json"), serde_json::to_string(&bad_host).expect("ser")).expect("w");
+    assert!(read_daemon_discovery_from(&dir).is_err());
+
+    let bad_port = DaemonDiscovery { port: 0, ..payload.clone() };
+    fs::write(dir.join("daemon.json"), serde_json::to_string(&bad_port).expect("ser")).expect("w");
+    assert!(read_daemon_discovery_from(&dir).is_err());
+
+    let bad_ws = DaemonDiscovery {
+        ws_url: "ws://127.0.0.1:4878@attacker.example/ws".to_string(),
+        ..payload.clone()
+    };
+    fs::write(dir.join("daemon.json"), serde_json::to_string(&bad_ws).expect("ser")).expect("w");
+    assert!(read_daemon_discovery_from(&dir).is_err());
+
+    // Cross-field port mismatch: host:port is 4878 but wsUrl redirects to rogue loopback port 9999
+    let mismatched_ws_port = DaemonDiscovery {
+        ws_url: "ws://127.0.0.1:9999/ws".to_string(),
+        ..payload.clone()
+    };
+    fs::write(dir.join("daemon.json"), serde_json::to_string(&mismatched_ws_port).expect("ser")).expect("w");
+    assert!(read_daemon_discovery_from(&dir).is_err());
+
+    // Cross-field HTTP URL port mismatch
+    let mismatched_http_port = DaemonDiscovery {
+        url: "http://127.0.0.1:9999".to_string(),
+        ..payload.clone()
+    };
+    fs::write(dir.join("daemon.json"), serde_json::to_string(&mismatched_http_port).expect("ser")).expect("w");
+    assert!(read_daemon_discovery_from(&dir).is_err());
+
+    // Cross-field host mismatch (127.0.0.1 vs localhost)
+    let mismatched_host = DaemonDiscovery {
+        ws_url: "ws://localhost:4878/ws".to_string(),
+        ..payload
+    };
+    fs::write(dir.join("daemon.json"), serde_json::to_string(&mismatched_host).expect("ser")).expect("w");
+    assert!(read_daemon_discovery_from(&dir).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn maps_wildcard_daemon_bind_hosts_to_loopback_and_rejects_non_loopback_urls() {
+    let dir = temp_test_dir("disc-wildcard");
+
+    // 0.0.0.0 bind host with 127.0.0.1 loopback URLs normalizes host -> 127.0.0.1
+    let v4_wild = DaemonDiscovery {
+        pid: std::process::id(),
+        host: "0.0.0.0".to_string(),
+        port: 4878,
+        url: "http://127.0.0.1:4878".to_string(),
+        ws_url: "ws://127.0.0.1:4878/ws".to_string(),
+        token: "tok_v4".to_string(),
+    };
+    fs::write(dir.join("daemon.json"), serde_json::to_string(&v4_wild).expect("ser")).expect("w");
+    let parsed_v4 = read_daemon_discovery_from(&dir).expect("0.0.0.0 with 127.0.0.1 URLs");
+    assert_eq!(parsed_v4.host, "127.0.0.1");
+    assert_eq!(parsed_v4.port, 4878);
+    assert_eq!(parsed_v4.ws_url, "ws://127.0.0.1:4878/ws");
+
+    // :: and [::] bind hosts with [::1] loopback URLs normalize host -> ::1
+    for raw_v6_host in ["::", "[::]"] {
+        let v6_wild = DaemonDiscovery {
+            pid: std::process::id(),
+            host: raw_v6_host.to_string(),
+            port: 4878,
+            url: "http://[::1]:4878".to_string(),
+            ws_url: "ws://[::1]:4878/ws".to_string(),
+            token: "tok_v6".to_string(),
+        };
+        fs::write(dir.join("daemon.json"), serde_json::to_string(&v6_wild).expect("ser")).expect("w");
+        let parsed_v6 = read_daemon_discovery_from(&dir).expect(":: with [::1] URLs");
+        assert_eq!(parsed_v6.host, "::1");
+        assert_eq!(parsed_v6.port, 4878);
+        assert_eq!(parsed_v6.ws_url, "ws://[::1]:4878/ws");
+    }
+
+    // Reject 0.0.0.0 with non-loopback wsUrl (e.g. LAN IP or wildcard in wsUrl)
+    let bad_v4_lan_ws = DaemonDiscovery {
+        ws_url: "ws://10.0.0.5:4878/ws".to_string(),
+        ..v4_wild.clone()
+    };
+    fs::write(dir.join("daemon.json"), serde_json::to_string(&bad_v4_lan_ws).expect("ser")).expect("w");
+    assert!(read_daemon_discovery_from(&dir).is_err());
+
+    let bad_v4_wild_ws = DaemonDiscovery {
+        ws_url: "ws://0.0.0.0:4878/ws".to_string(),
+        ..v4_wild.clone()
+    };
+    fs::write(dir.join("daemon.json"), serde_json::to_string(&bad_v4_wild_ws).expect("ser")).expect("w");
+    assert!(read_daemon_discovery_from(&dir).is_err());
+
+    // Reject 0.0.0.0 mismatched with [::1]
+    let bad_v4_v6_mismatch = DaemonDiscovery {
+        url: "http://[::1]:4878".to_string(),
+        ws_url: "ws://[::1]:4878/ws".to_string(),
+        ..v4_wild
+    };
+    fs::write(dir.join("daemon.json"), serde_json::to_string(&bad_v4_v6_mismatch).expect("ser")).expect("w");
+    assert!(read_daemon_discovery_from(&dir).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn probes_real_loopback_health_endpoint_without_leaking_bearer_token_and_verifies_pid() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("addr").port();
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let leaked_auth = req.to_ascii_lowercase().contains("authorization:");
+            let (status, body) = if req.starts_with("GET /health HTTP/1.1") && !leaked_auth {
+                ("200 OK", r#"{"ok":true,"status":"healthy","version":"4.0.0"}"#)
+            } else {
+                ("400 Bad Request", r#"{"ok":false,"error":"unexpected auth header"}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let disc = DaemonDiscovery {
+        pid: std::process::id(),
+        host: "127.0.0.1".to_string(),
+        port,
+        url: format!("http://127.0.0.1:{port}"),
+        ws_url: format!("ws://127.0.0.1:{port}/ws"),
+        token: "tok_health_probe".to_string(),
+    };
+
+    let json = probe_daemon_health(&disc).expect("production health probe must succeed");
+    assert_eq!(json["ok"], serde_json::Value::Bool(true));
+    assert_eq!(json["status"], serde_json::Value::String("healthy".to_string()));
+
+    // Stale/dead PID must be rejected before probing
+    let dead_disc = DaemonDiscovery {
+        pid: u32::MAX,
+        ..disc.clone()
+    };
+    assert!(probe_daemon_health(&dead_disc).is_err());
+
+    let _ = handle.join();
+    assert!(!is_daemon_reachable(&disc));
+    assert!(probe_daemon_health(&disc).is_err());
+}
+
+#[test]
+fn respects_base_path_skips_plaintext_tls_loopback_and_rejects_crlf_tokens() {
+    // 1. Loopback HTTP override with base_path probes <base_path>/health
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("addr").port();
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let (status, body) = if req.starts_with("GET /api/v4/health HTTP/1.1") {
+                ("200 OK", r#"{"ok":true}"#)
+            } else {
+                ("404 Not Found", r#"{"ok":false}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let dir = temp_test_dir("disc-tls-crlf");
+    let sub_disc = resolve_daemon_discovery_with_env(
+        &dir,
+        Some(&format!("http://127.0.0.1:{port}/api/v4")),
+        Some("tok_subpath"),
+    )
+    .expect("subpath loopback discovery");
+    let json = probe_daemon_health(&sub_disc).expect("subpath health probe must succeed");
+    assert_eq!(json["ok"], serde_json::Value::Bool(true));
+    let _ = handle.join();
+
+    // 2. Loopback TLS override skips plaintext TCP probe & avoids false-failing autostart
+    for tls_url in [
+        "https://127.0.0.1:4878",
+        "https://localhost:8443/api/v4",
+        "https://[::1]:8443",
+    ] {
+        let tls_disc = resolve_daemon_discovery_with_env(&dir, Some(tls_url), Some("tok_tls"))
+            .expect("tls loopback discovery");
+        assert_eq!(tls_disc.port, 0);
+        assert!(is_daemon_reachable(&tls_disc));
+        assert!(probe_daemon_health(&tls_disc).is_err());
+    }
+    // Even a manually-constructed TLS discovery with non-zero port refuses plaintext probe
+    let manual_tls = DaemonDiscovery {
+        pid: 0,
+        host: "127.0.0.1".to_string(),
+        port: 8443,
+        url: "https://127.0.0.1:8443".to_string(),
+        ws_url: "wss://127.0.0.1:8443/ws".to_string(),
+        token: "tok_tls".to_string(),
+    };
+    assert!(probe_daemon_health(&manual_tls).is_err());
+    assert!(is_daemon_reachable(&manual_tls));
+
+    // 3. Reject CR/LF and control characters in tokens (prevents raw HTTP header injection)
+    for bad_token in [
+        "tok\r\nX-Injected: yes",
+        "tok\nX-Injected: yes",
+        "tok\x00evil",
+    ] {
+        assert!(
+            resolve_daemon_discovery_with_env(&dir, Some("http://127.0.0.1:4999"), Some(bad_token)).is_err()
+        );
+        let bad_disc = DaemonDiscovery {
+            pid: std::process::id(),
+            host: "127.0.0.1".to_string(),
+            port: 4999,
+            url: "http://127.0.0.1:4999".to_string(),
+            ws_url: "ws://127.0.0.1:4999/ws".to_string(),
+            token: bad_token.to_string(),
+        };
+        assert!(probe_daemon_health(&bad_disc).is_err());
+        fs::write(
+            dir.join("daemon.json"),
+            serde_json::to_string(&bad_disc).expect("serialize bad disc"),
+        )
+        .expect("write bad disc");
+        assert!(read_daemon_discovery_from(&dir).is_err());
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolves_posix_daemon_binary_candidates() {
+    let dir = temp_test_dir("posix-bins");
+    let exe_dir = dir.join("exe");
+    let home_dir = dir.join("home");
+    let gv_bin = home_dir.join(".goodvibes").join("bin");
+    fs::create_dir_all(&exe_dir).expect("mkdir exe");
+    fs::create_dir_all(&gv_bin).expect("mkdir bin");
+    fs::write(gv_bin.join("goodvibes-daemon"), b"stub").expect("write unix daemon");
+
+    let unix_cands = daemon_binary_candidates(Some(&exe_dir), Some(&home_dir));
+    assert_eq!(unix_cands[0], (gv_bin.join("goodvibes-daemon"), false));
+    assert!(!unix_cands.iter().any(|(p, _)| p.to_string_lossy().ends_with(".exe")));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validates_deep_link_and_window_routes_matrix() {
+    for (input, expected) in [
+        (None, "index.html#/chat"),
+        (Some(""), "index.html#/chat"),
+        (Some("#/chat"), "index.html#/chat"),
+        (Some("#/work"), "index.html#/work"),
+        (Some("#/library"), "index.html#/library"),
+        (Some("#/personal"), "index.html#/personal"),
+        (Some("#/places"), "index.html#/places"),
+        (Some("#/phone"), "index.html#/phone"),
+        (Some("#/settings"), "index.html#/settings"),
+        (Some("#/session/sess_01-ab"), "index.html#/session/sess_01-ab"),
+    ] {
+        assert_eq!(validate_window_route(input).expect("valid route"), expected);
+    }
+
+    let overlong_session = format!("#/session/{}", "a".repeat(129));
+    for bad in [
+        "/../../etc/passwd",
+        "/index.html?ws=ws://evil",
+        "#/session/",
+        "#/session/bad/slash",
+        &overlong_session,
+    ] {
+        assert!(validate_window_route(Some(bad)).is_err(), "should reject {bad}");
+    }
+
+    for (uri, expected) in [
+        ("goodvibes://chat", "index.html#/chat"),
+        ("goodvibes://work", "index.html#/work"),
+        ("goodvibes://library", "index.html#/library"),
+        ("goodvibes://personal", "index.html#/personal"),
+        ("goodvibes://places", "index.html#/places"),
+        ("goodvibes://phone", "index.html#/phone"),
+        ("goodvibes://settings", "index.html#/settings"),
+        ("goodvibes://session/sess_abc-123", "index.html#/session/sess_abc-123"),
+    ] {
+        assert_eq!(parse_deep_link_route(uri).expect("valid deep link"), expected);
+    }
+
+    for bad_uri in [
+        "goodvibes://session/../etc",
+        "https://goodvibes.dev/chat",
+        "goodvibes://chat?ws=ws://evil",
+        "goodvibes://unknown-dest",
+    ] {
+        assert!(parse_deep_link_route(bad_uri).is_err(), "should reject {bad_uri}");
+    }
+}
+
+#[test]
+fn clamps_window_state_and_handles_corrupt_files() {
+    let dir = temp_test_dir("win-state");
+    assert!(load_window_state_from(&dir).is_none());
+
+    save_window_state_to(
+        &dir,
+        WindowState {
+            width: 200,
+            height: 99999,
+            x: Some(-99999),
+            y: Some(99999),
+            maximized: true,
+        },
+    )
+    .expect("save");
+    let loaded = load_window_state_from(&dir).expect("load");
+    assert_eq!(loaded.width, 800);
+    assert_eq!(loaded.height, 4320);
+    assert_eq!(loaded.x, Some(-4096));
+    assert_eq!(loaded.y, Some(8640));
+    assert!(loaded.maximized);
+
+    // Corrupt JSON fails gracefully to None
+    fs::write(dir.join("window-state.json"), "{not valid json").expect("corrupt");
+    assert!(load_window_state_from(&dir).is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sanitizes_notification_text_safely() {
+    assert_eq!(sanitize_notification_text("  Hello\x00\n\tWorld!  ", 50), "HelloWorld!");
+    // Multi-byte UTF-8 truncation must never slice mid-codepoint
+    let unicode = "🔥 GoodVibes — 日本語テスト";
+    let truncated = sanitize_notification_text(unicode, 6);
+    assert_eq!(truncated.chars().count(), 6);
+    assert!(truncated.starts_with('🔥'));
+}
+
+#[test]
+fn selects_primary_window_with_fallback_when_main_is_closed() {
+    assert_eq!(
+        select_primary_window_label(["goodvibes-win-2", "main", "goodvibes-win-1"]),
+        Some("main")
+    );
+    assert_eq!(
+        select_primary_window_label(["goodvibes-win-2", "goodvibes-win-1"]),
+        Some("goodvibes-win-1")
+    );
+    assert_eq!(select_primary_window_label(std::iter::empty::<&str>()), None);
+}
+
+#[test]
+fn verifies_async_daemon_commands_avoid_blocking_ui_thread() {
+    let lib_src = fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
+        .expect("read src/lib.rs");
+    assert!(
+        lib_src.contains("async fn discover_daemon()"),
+        "discover_daemon must be async so blocking health/PID probes run off the UI thread"
+    );
+    assert!(
+        lib_src.contains("async fn start_local_daemon()"),
+        "start_local_daemon must be async so binary spawning runs off the UI thread"
+    );
+    assert!(
+        lib_src.contains("async fn get_daemon_boot_diagnostics("),
+        "get_daemon_boot_diagnostics must be async so log/probe IO runs off the UI thread"
+    );
+    assert!(
+        lib_src.contains("async fn restart_local_daemon("),
+        "restart_local_daemon must be async so daemon launch/wait runs off the UI thread"
+    );
+}
+
+#[test]
+fn clamps_window_state_to_available_monitors_and_handles_unplugged_display() {
+    let primary = MonitorBounds {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        scale_factor: 1.0,
+        is_primary: true,
+    };
+    let secondary = MonitorBounds {
+        x: 1920,
+        y: 0,
+        width: 2560,
+        height: 1440,
+        scale_factor: 1.0,
+        is_primary: false,
+    };
+
+    // 1. Saved rect fully on secondary display stays put when secondary is still attached
+    let on_secondary = WindowState {
+        width: 1200,
+        height: 800,
+        x: Some(2100),
+        y: Some(150),
+        maximized: false,
+    };
+    assert_eq!(
+        clamp_window_state_to_monitors(on_secondary.clone(), &[primary, secondary]),
+        on_secondary
+    );
+
+    // 2. When external display is unplugged, saved rect has 0% intersection -> centered on primary
+    let unplugged = clamp_window_state_to_monitors(on_secondary, &[primary]);
+    assert_eq!(unplugged.width, 1200);
+    assert_eq!(unplugged.height, 800);
+    assert_eq!(unplugged.x, Some(360)); // (1920 - 1200) / 2
+    assert_eq!(unplugged.y, Some(140)); // (1080 - 800) / 2
+    assert!(!unplugged.maximized);
+
+    // 3. Partially off-screen but >= 25% visible (e.g. 50% visible on right edge) -> kept
+    let half_visible = WindowState {
+        width: 1000,
+        height: 600,
+        x: Some(1420), // 500px inside [0, 1920] => 50% area
+        y: Some(200),
+        maximized: false,
+    };
+    assert_eq!(
+        clamp_window_state_to_monitors(half_visible.clone(), &[primary]),
+        half_visible
+    );
+
+    // 4. Mostly off-screen (< 25% visible, only 10% inside) -> clamped back to centered primary
+    let barely_visible = WindowState {
+        width: 1000,
+        height: 600,
+        x: Some(1820), // 100px inside [0, 1920] => 10% area (< 25%)
+        y: Some(200),
+        maximized: true,
+    };
+    let recentered = clamp_window_state_to_monitors(barely_visible, &[primary]);
+    assert_eq!(recentered.x, Some(460));
+    assert_eq!(recentered.y, Some(240));
+    assert!(recentered.maximized);
+
+    // 5. Oversized window from unplugged 4K monitor shrinks to fit smaller laptop primary display
+    let laptop = MonitorBounds {
+        x: 0,
+        y: 0,
+        width: 2560,
+        height: 1600,
+        scale_factor: 2.0, // logical 1280x800
+        is_primary: true,
+    };
+    let huge_unplugged = WindowState {
+        width: 2400,
+        height: 1300,
+        x: Some(3000),
+        y: Some(100),
+        maximized: false,
+    };
+    let fit_laptop = clamp_window_state_to_monitors(huge_unplugged, &[laptop]);
+    assert_eq!(fit_laptop.width, 1280);
+    assert_eq!(fit_laptop.height, 800);
+    assert_eq!(fit_laptop.x, Some(0));
+    assert_eq!(fit_laptop.y, Some(0));
+
+    // 6. Empty monitor list falls back cleanly to basic clamp
+    let no_monitors = clamp_window_state_to_monitors(
+        WindowState {
+            width: 1000,
+            height: 700,
+            x: Some(100),
+            y: Some(100),
+            maximized: false,
+        },
+        &[],
+    );
+    assert_eq!(no_monitors.x, Some(100));
+    assert_eq!(no_monitors.y, Some(100));
+}
+
+#[test]
+fn rotates_daemon_boot_log_sets_permissions_and_reads_tail() {
+    let dir = temp_test_dir("boot-log");
+    let (log_path, mut file) = prepare_daemon_boot_log(&dir).expect("prepare log");
+    assert_eq!(log_path, dir.join("logs").join("desktop-daemon-boot.log"));
+    writeln!(file, "line-1").expect("write line 1");
+    writeln!(file, "line-2").expect("write line 2");
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        let dir_mode = fs::metadata(dir.join("logs"))
+            .expect("logs dir meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = fs::metadata(&log_path)
+            .expect("log file meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "logs dir must be 0700 on Unix");
+        assert_eq!(file_mode, 0o600, "boot log file must be 0600 on Unix");
+    }
+
+    let tail = read_daemon_boot_log_tail(&dir, 10);
+    assert_eq!(tail, vec!["line-1".to_string(), "line-2".to_string()]);
+
+    // Grow log to >= 1 MiB and verify rotation to desktop-daemon-boot.log.1
+    let big = vec![b'x'; DAEMON_BOOT_LOG_MAX_BYTES as usize];
+    fs::write(&log_path, &big).expect("write 1 MiB log");
+    let (_, mut fresh) = prepare_daemon_boot_log(&dir).expect("rotate log");
+    writeln!(fresh, "post-rotation-entry").expect("write post rotation");
+    drop(fresh);
+
+    let rotated = dir.join("logs").join("desktop-daemon-boot.log.1");
+    assert!(rotated.is_file(), "expected rotated .log.1 file");
+    assert_eq!(
+        fs::metadata(&rotated).expect("rotated meta").len(),
+        DAEMON_BOOT_LOG_MAX_BYTES
+    );
+    assert_eq!(
+        read_daemon_boot_log_tail(&dir, 10),
+        vec!["post-rotation-entry".to_string()]
+    );
+
+    let diag = collect_daemon_boot_diagnostics_in(&dir, Some("sample boot error".to_string()));
+    assert_eq!(diag.log_path, log_path.display().to_string());
+    assert_eq!(diag.last_error.as_deref(), Some("sample boot error"));
+    assert_eq!(diag.tail_lines, vec!["post-rotation-entry".to_string()]);
+    assert!(!diag.daemon_alive);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlinks_for_daemon_boot_log_logs_dir_and_desktop_hosts() {
+    // 1. Symlink at logs/desktop-daemon-boot.log is refused by both prepare and read_tail
+    let dir = temp_test_dir("boot-log-symlink");
+    let logs_dir = dir.join("logs");
+    fs::create_dir_all(&logs_dir).expect("mkdir logs");
+    let decoy = dir.join("decoy-target.txt");
+    fs::write(&decoy, "secret-decoy-line\n").expect("write decoy");
+    let log_link = logs_dir.join("desktop-daemon-boot.log");
+    std::os::unix::fs::symlink(&decoy, &log_link).expect("symlink boot log");
+
+    assert!(
+        prepare_daemon_boot_log(&dir).is_err(),
+        "prepare_daemon_boot_log must refuse symlinked desktop-daemon-boot.log"
+    );
+    assert!(
+        read_daemon_boot_log_tail(&dir, 10).is_empty(),
+        "read_daemon_boot_log_tail must refuse symlinked desktop-daemon-boot.log"
+    );
+    assert_eq!(
+        fs::read_to_string(&decoy).expect("read decoy"),
+        "secret-decoy-line\n",
+        "decoy target must remain untouched"
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    // 2. Symlink at logs/ directory itself is refused by both prepare and read_tail
+    let dir_sym = temp_test_dir("boot-logs-dir-symlink");
+    let target_logs = dir_sym.join("real-logs");
+    fs::create_dir_all(&target_logs).expect("mkdir real logs");
+    fs::write(target_logs.join("desktop-daemon-boot.log"), "leaked-line\n")
+        .expect("write target log");
+    std::os::unix::fs::symlink(&target_logs, dir_sym.join("logs"))
+        .expect("symlink logs dir");
+
+    assert!(
+        prepare_daemon_boot_log(&dir_sym).is_err(),
+        "prepare_daemon_boot_log must refuse symlinked logs directory"
+    );
+    assert!(
+        read_daemon_boot_log_tail(&dir_sym, 10).is_empty(),
+        "read_daemon_boot_log_tail must refuse symlinked logs directory"
+    );
+    let _ = fs::remove_dir_all(&dir_sym);
+
+    // 3. Sibling save_desktop_hosts_to refuses symlinked desktop-hosts.json
+    let hosts_dir = temp_test_dir("hosts-symlink");
+    let hosts_decoy = hosts_dir.join("hosts-decoy.txt");
+    fs::write(&hosts_decoy, "unchanged").expect("write hosts decoy");
+    std::os::unix::fs::symlink(&hosts_decoy, hosts_dir.join("desktop-hosts.json"))
+        .expect("symlink desktop-hosts.json");
+    assert!(
+        save_desktop_hosts_to(&hosts_dir, &default_desktop_hosts_store()).is_err(),
+        "save_desktop_hosts_to must refuse overwriting symlinked desktop-hosts.json"
+    );
+    assert_eq!(
+        fs::read_to_string(&hosts_decoy).expect("read hosts decoy"),
+        "unchanged"
+    );
+    let _ = fs::remove_dir_all(&hosts_dir);
+
+    // 4. Symlinked data_dir itself is refused by save_window_state_to, prepare_daemon_boot_log,
+    //    and try_acquire_single_instance_in without modifying the symlink target's permissions
+    let sym_root = temp_test_dir("state-dir-symlink-root");
+    let decoy_dir = sym_root.join("decoy-target-dir");
+    fs::create_dir_all(&decoy_dir).expect("mkdir decoy dir");
+    fs::set_permissions(&decoy_dir, fs::Permissions::from_mode(0o755))
+        .expect("chmod decoy dir 0755");
+    let link_data_dir = sym_root.join("symlinked-home");
+    std::os::unix::fs::symlink(&decoy_dir, &link_data_dir).expect("symlink data_dir");
+
+    assert!(
+        save_window_state_to(
+            &link_data_dir,
+            WindowState {
+                width: 1200,
+                height: 800,
+                x: None,
+                y: None,
+                maximized: false,
+            },
+        )
+        .is_err(),
+        "save_window_state_to must refuse symlinked data_dir"
+    );
+    assert!(
+        prepare_daemon_boot_log(&link_data_dir).is_err(),
+        "prepare_daemon_boot_log must refuse symlinked data_dir"
+    );
+    assert!(
+        read_daemon_boot_log_tail(&link_data_dir, 10).is_empty(),
+        "read_daemon_boot_log_tail must refuse symlinked data_dir"
+    );
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+    {
+        assert!(
+            try_acquire_single_instance_in(&link_data_dir, &SingleInstanceMessage::Focus)
+                .is_err(),
+            "try_acquire_single_instance_in must refuse symlinked data_dir"
+        );
+    }
+    let decoy_mode = fs::symlink_metadata(&decoy_dir)
+        .expect("decoy dir meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        decoy_mode, 0o755,
+        "symlinked data_dir refusal must not chmod symlink target directory"
+    );
+    let _ = fs::remove_dir_all(&sym_root);
+}
+
+#[cfg(unix)]
+#[test]
+fn checks_unix_pid_without_spawning_subprocess() {
+    assert!(posix_pid_exists(std::process::id()));
+    assert!(!posix_pid_exists(0));
+    assert!(!posix_pid_exists(u32::MAX));
+    assert!(is_daemon_pid_alive(std::process::id()));
+    assert!(!is_daemon_pid_alive(0));
+    assert!(!is_daemon_pid_alive(u32::MAX));
+
+    // Verify neither lib.rs nor discovery.rs spawns /bin/ps for PID liveness checks
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for rel in ["src/lib.rs", "src/discovery.rs"] {
+        let src = fs::read_to_string(manifest_dir.join(rel)).expect("read source file");
+        assert!(
+            !src.contains("Command::new(\"/bin/ps\")"),
+            "{rel}: is_daemon_pid_alive must not spawn /bin/ps subprocesses"
+        );
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+#[test]
+fn single_instance_unix_socket_focus_and_deep_link_handoff() {
+    use std::sync::mpsc;
+
+    let dir = temp_test_dir("single-inst");
+    let sock_path = dir.join("desktop-instance.sock");
+
+    // 1. Primary instance binds the Unix socket with 0600 permissions
+    let primary = match try_acquire_single_instance_in(&dir, &SingleInstanceMessage::Focus)
+        .expect("acquire primary")
+    {
+        SingleInstanceAcquire::Primary(listener) => listener,
+        SingleInstanceAcquire::SecondaryNotified => panic!("expected primary role"),
+    };
+
+    let sock_mode = fs::metadata(&sock_path)
+        .expect("sock meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(sock_mode, 0o600, "single-instance socket must be 0600");
+
+    let (tx, rx) = mpsc::channel::<SingleInstanceMessage>();
+    let handle = primary.spawn_dispatch(move |msg| {
+        let _ = tx.send(msg);
+    });
+
+    // 2. Secondary launch without deep link sends FOCUS and exits as SecondaryNotified
+    let second_focus = try_acquire_single_instance_in(&dir, &SingleInstanceMessage::Focus)
+        .expect("secondary focus");
+    assert!(matches!(second_focus, SingleInstanceAcquire::SecondaryNotified));
+    let received_focus = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("primary receives FOCUS");
+    assert_eq!(received_focus, SingleInstanceMessage::Focus);
+
+    // 3. Secondary launch with validated deep link delivers ROUTE to running primary
+    let deep_route = parse_deep_link_route("goodvibes://session/sess_warm_99")
+        .expect("parse deep link")
+        .trim_start_matches("index.html")
+        .to_string();
+    let second_link = try_acquire_single_instance_in(
+        &dir,
+        &SingleInstanceMessage::DeepLink(deep_route.clone()),
+    )
+    .expect("secondary deep link");
+    assert!(matches!(second_link, SingleInstanceAcquire::SecondaryNotified));
+    let received_link = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("primary receives deep link");
+    assert_eq!(received_link, SingleInstanceMessage::DeepLink(deep_route));
+
+    // 4. Malformed route sent directly to socket is rejected (never dispatched)
+    {
+        let mut rogue = std::os::unix::net::UnixStream::connect(&sock_path).expect("connect");
+        rogue
+            .write_all(b"ROUTE:/../../etc/passwd\n")
+            .expect("write rogue");
+        let mut reply = [0u8; 8];
+        let n = rogue.read(&mut reply).expect("read reply");
+        assert_eq!(&reply[..n], b"ERR\n");
+    }
+    assert!(rx.try_recv().is_err(), "invalid route must never dispatch");
+
+    // 5. Clean shutdown removes socket
+    handle.stop();
+    assert!(!sock_path.exists(), "socket must be removed on clean stop");
+
+    // 6. Stale socket (listener dropped without unlink -> ECONNREFUSED) is cleaned and rebound
+    {
+        let stale_listener =
+            std::os::unix::net::UnixListener::bind(&sock_path).expect("bind stale");
+        drop(stale_listener);
+    }
+    assert!(sock_path.exists(), "stale socket file exists");
+    let recovered = try_acquire_single_instance_in(&dir, &SingleInstanceMessage::Focus)
+        .expect("recover stale socket");
+    let recovered_listener = match recovered {
+        SingleInstanceAcquire::Primary(l) => l,
+        SingleInstanceAcquire::SecondaryNotified => {
+            panic!("expected primary after stale ECONNREFUSED cleanup")
+        }
+    };
+    let recovered_handle = recovered_listener.spawn_dispatch(|_| {});
+    recovered_handle.stop();
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn steps_and_clamps_window_zoom_levels() {
+    assert_eq!(step_zoom_level(1.0, ZoomAction::In), 1.1);
+    assert_eq!(step_zoom_level(1.1, ZoomAction::Out), 1.0);
+    assert_eq!(step_zoom_level(1.7, ZoomAction::Reset), 1.0);
+    assert_eq!(step_zoom_level(WINDOW_ZOOM_MAX, ZoomAction::In), WINDOW_ZOOM_MAX);
+    assert_eq!(step_zoom_level(WINDOW_ZOOM_MIN, ZoomAction::Out), WINDOW_ZOOM_MIN);
+    assert_eq!(step_zoom_level(f64::NAN, ZoomAction::In), 1.1);
+}
+
+#[test]
+fn verifies_desktop_bridge_and_tauri_csp_conformance() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .expect("repo root");
+
+    // 1. tauri.conf.json keeps strict CSP, hidden startup main window (no flash), and no broad http: img-src
+    let tauri_conf = fs::read_to_string(manifest_dir.join("tauri.conf.json"))
+        .expect("read tauri.conf.json");
+    let conf_json: serde_json::Value =
+        serde_json::from_str(&tauri_conf).expect("parse tauri.conf.json");
+    assert_eq!(
+        conf_json["app"]["windows"][0]["visible"],
+        serde_json::Value::Bool(false),
+        "main window must start with visible: false so setup() positions it before showing"
+    );
+    let csp = conf_json["app"]["security"]["csp"]
+        .as_str()
+        .expect("csp string");
+    assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval'"), "CSP must lock script-src to 'self' 'wasm-unsafe-eval'");
+    assert!(csp.contains("worker-src 'self' blob:"), "CSP must allow self-hosted blob: workers for document viewers");
+    assert!(csp.contains("object-src 'none'"), "CSP must forbid plugins via object-src 'none'");
+    assert!(csp.contains("font-src 'self'"), "CSP must lock font-src to 'self'");
+    assert!(csp.contains("base-uri 'self'"), "CSP must lock base-uri to 'self'");
+    assert!(csp.contains("form-action 'self'"), "CSP must lock form-action to 'self'");
+    assert!(
+        csp.contains("frame-src 'self' https: http://127.0.0.1:* http://localhost:* http://[::1]:*;"),
+        "CSP frame-src must allow remote https: previews and IPv4/IPv6 loopback previews"
+    );
+    assert!(
+        !csp.split(|c: char| c.is_whitespace() || c == ';')
+            .any(|tok| tok == "'unsafe-eval'" || tok == "unsafe-eval"),
+        "CSP must not allow 'unsafe-eval'"
+    );
+    assert!(!csp.contains("img-src 'self' data: blob: https: http:;"), "CSP must not permit broad remote http: images");
+
+    // 1b. Explicit Tauri v2 capability ACL manifest exists, scopes windows, and grants new daemon diagnostic commands
+    let cap_raw = fs::read_to_string(manifest_dir.join("capabilities/default.json"))
+        .expect("read capabilities/default.json");
+    let cap_json: serde_json::Value =
+        serde_json::from_str(&cap_raw).expect("parse capabilities/default.json");
+    assert_eq!(cap_json["identifier"], "default");
+    let cap_windows = cap_json["windows"].as_array().expect("windows array");
+    assert!(cap_windows.iter().any(|w| w.as_str() == Some("main")));
+    let cap_perms = cap_json["permissions"].as_array().expect("permissions array");
+    assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-get-daemon-boot-diagnostics")));
+    assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-restart-local-daemon")));
+    assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-list-desktop-hosts")));
+    assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-save-desktop-host")));
+    assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-switch-desktop-host")));
+
+    // 2. Every Tauri invokeTauri() command in desktop-bridge.ts is registered in lib.rs generate_handler!
+    let bridge_src = fs::read_to_string(repo_root.join("apps/web/src/lib/desktop-bridge.ts"))
+        .expect("read desktop-bridge.ts");
+    let registered_cmds = [
+        "discover_daemon",
+        "get_desktop_info",
+        "open_external_url",
+        "send_notification",
+        "load_window_state",
+        "save_window_state",
+        "open_new_window",
+        "open_deep_link",
+        "take_pending_deep_link",
+        "start_local_daemon",
+        "get_daemon_boot_diagnostics",
+        "restart_local_daemon",
+        "list_desktop_hosts",
+        "save_desktop_host",
+        "switch_desktop_host",
+    ];
+    let mut checked_cmds = 0usize;
+    for line in bridge_src.lines() {
+        if let Some(pos) = line.find("invokeTauri") {
+            let tail = &line[pos + "invokeTauri".len()..];
+            if let Some(paren) = tail.find('(') {
+                let after_paren = tail[paren + 1..].trim_start();
+                if let Some(rest) = after_paren.strip_prefix('\'') {
+                    if let Some(end) = rest.find('\'') {
+                        let cmd = &rest[..end];
+                        assert!(
+                            registered_cmds.contains(&cmd),
+                            "desktop-bridge.ts invokes unregistered Tauri command: {cmd}"
+                        );
+                        checked_cmds += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        checked_cmds >= 6,
+        "expected desktop-bridge.ts conformance check to inspect at least 6 Tauri commands, found {checked_cmds}"
+    );
+
+    // 3. Canonical @goodvibes/contracts defines all expected drivers, permission modes, and autonomy levels
+    let mut contracts_src = fs::read_to_string(repo_root.join("packages/contracts/src/index.ts"))
+        .expect("read packages/contracts/src/index.ts");
+    if let Ok(core_records) =
+        fs::read_to_string(repo_root.join("packages/contracts/src/core-records.ts"))
+    {
+        contracts_src.push('\n');
+        contracts_src.push_str(&core_records);
+    }
+    for driver in ["'native'", "'claude-code'", "'codex'", "'opencode'", "'muse'", "'acp'", "'antigravity'"] {
+        assert!(contracts_src.contains(driver), "contracts missing driver {driver}");
+    }
+    for mode in ["'ask'", "'jev-decides'", "'plan'", "'just-vibes'", "'yolo'"] {
+        assert!(contracts_src.contains(mode), "contracts missing permission mode {mode}");
+    }
+    for level in ["'off'", "'low'", "'medium'", "'high'", "'max'", "'yolo'"] {
+        assert!(contracts_src.contains(level), "contracts missing autonomy level {level}");
+    }
+
+    // 4. Daemon HTTP router & auth-principals expose /health, /api/rpc, /api/events, /ws, /mcp, and media-src CSP parity
+    let daemon_router_src = fs::read_to_string(repo_root.join("apps/daemon/src/http-router.ts"))
+        .expect("read apps/daemon/src/http-router.ts");
+    let daemon_auth_src = fs::read_to_string(repo_root.join("apps/daemon/src/auth-principals.ts"))
+        .expect("read apps/daemon/src/auth-principals.ts");
+    assert!(daemon_router_src.contains("'/health'"));
+    assert!(daemon_router_src.contains("'/api/rpc'"));
+    assert!(daemon_router_src.contains("'/api/events'"));
+    assert!(daemon_router_src.contains("'/ws'"));
+    assert!(daemon_router_src.contains("'/mcp'"));
+    assert!(daemon_auth_src.contains("media-src 'self' data: blob:"));
+}
+
+#[test]
+fn validates_host_deep_links_and_window_routes_strictly() {
+    let max_id = "a".repeat(64);
+    let overlong_id = "a".repeat(65);
+    let max_deep = format!("goodvibes://host/{max_id}/chat");
+    let max_expected = format!("index.html#/host/{max_id}/chat");
+    let overlong_deep = format!("goodvibes://host/{overlong_id}/chat");
+    let overlong_win = format!("#/host/{overlong_id}/chat");
+
+    for (uri, expected) in [
+        ("goodvibes://host/prod-1", "index.html#/host/prod-1"),
+        ("goodvibes://host/prod-1/", "index.html#/host/prod-1"),
+        ("goodvibes://host/gpu_01.ts.net/chat", "index.html#/host/gpu_01.ts.net/chat"),
+        ("goodvibes://host/gpu_01.ts.net/work", "index.html#/host/gpu_01.ts.net/work"),
+        ("goodvibes://host/gpu_01.ts.net/settings", "index.html#/host/gpu_01.ts.net/settings"),
+        (
+            "goodvibes://host/prod-1/session/sess_abc-123",
+            "index.html#/host/prod-1/session/sess_abc-123",
+        ),
+        (max_deep.as_str(), max_expected.as_str()),
+    ] {
+        assert_eq!(parse_deep_link_route(uri).expect("valid host deep link"), expected);
+        let hash_only = expected.trim_start_matches("index.html");
+        assert_eq!(validate_window_route(Some(hash_only)).expect("valid host window route"), expected);
+        assert_eq!(
+            decode_single_instance_message(uri),
+            Some(SingleInstanceMessage::DeepLink(hash_only.to_string()))
+        );
+    }
+
+    // Reject traversal, empty id, >64 chars, CRLF/control chars, query strings, unknown subroutes
+    for bad_uri in [
+        "goodvibes://host/",
+        "goodvibes://host/.",
+        "goodvibes://host/..",
+        "goodvibes://host/../etc/passwd",
+        "goodvibes://host/prod..1/chat",
+        "goodvibes://host/prod%2f..%2fetc/chat",
+        "goodvibes://host/prod\r\n/chat",
+        "goodvibes://host/prod\n/chat",
+        "goodvibes://host/prod\x00/chat",
+        "goodvibes://host/prod-1/chat?ws=ws://evil",
+        "goodvibes://host/prod-1/unknown-page",
+        "goodvibes://host/prod-1/session/../etc",
+        "goodvibes://host/bad host/chat",
+        overlong_deep.as_str(),
+    ] {
+        assert!(
+            parse_deep_link_route(bad_uri).is_err(),
+            "parse_deep_link_route must reject {bad_uri:?}"
+        );
+    }
+
+    for bad_win in [
+        "#/host/",
+        "#/host/..",
+        "#/host/../etc",
+        "#/host/prod..1/chat",
+        "#/host/prod\r\n/chat",
+        "#/host/prod-1/chat?ws=ws://evil",
+        "#/host/prod-1/unknown",
+        "#/host/prod-1/session/../etc",
+        overlong_win.as_str(),
+    ] {
+        assert!(
+            validate_window_route(Some(bad_win)).is_err(),
+            "validate_window_route must reject {bad_win:?}"
+        );
+    }
+}
+
+#[test]
+fn persists_desktop_hosts_store_with_0600_permissions_and_validates_profiles() {
+    let dir = temp_test_dir("desktop-hosts");
+
+    // 1. Default store when desktop-hosts.json does not exist yet
+    let initial = load_desktop_hosts_from(&dir);
+    assert_eq!(initial.active_host_id, "local");
+    assert_eq!(initial.hosts.len(), 1);
+    assert_eq!(initial.hosts[0].id, "local");
+
+    // 2. Save a remote Tailscale host profile as default -> enforces 0600 & single default
+    let store = save_desktop_host_in(
+        &dir,
+        DesktopHostProfile {
+            id: "prod-gpu.1".to_string(),
+            label: "Prod GPU".to_string(),
+            url: "https://gpu.tail.ts.net:4878/".to_string(),
+            relay_url: Some("https://relay.goodvibes.example/".to_string()),
+            route_tier: "tailnet".to_string(),
+            is_default: true,
+        },
+    )
+    .expect("save prod host");
+    assert_eq!(store.hosts.len(), 2);
+    assert!(!store.hosts.iter().find(|h| h.id == "local").unwrap().is_default);
+    let prod = store.hosts.iter().find(|h| h.id == "prod-gpu.1").unwrap();
+    assert!(prod.is_default);
+    assert_eq!(prod.route_tier, "tailscale");
+    assert_eq!(prod.url, "https://gpu.tail.ts.net:4878");
+    assert_eq!(prod.relay_url.as_deref(), Some("https://relay.goodvibes.example"));
+    assert_eq!(format_desktop_window_title(prod), "GoodVibes — Prod GPU [tailscale]");
+
+    let file_path = dir.join("desktop-hosts.json");
+    assert!(file_path.is_file());
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&file_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "desktop-hosts.json must be mode 0600 on Unix");
+    }
+
+    // 3. Reload & switch active host
+    let (switched_store, active) =
+        switch_desktop_host_in(&dir, "prod-gpu.1").expect("switch to prod host");
+    assert_eq!(switched_store.active_host_id, "prod-gpu.1");
+    assert_eq!(active.id, "prod-gpu.1");
+    let reloaded = load_desktop_hosts_from(&dir);
+    assert_eq!(reloaded.active_host_id, "prod-gpu.1");
+    assert_eq!(reloaded.hosts.len(), 2);
+
+    // 4. Reject unknown host on switch, invalid IDs, plaintext non-loopback URLs, userinfo URLs
+    assert!(switch_desktop_host_in(&dir, "does-not-exist").is_err());
+    assert!(switch_desktop_host_in(&dir, "../escape").is_err());
+    for bad_profile in [
+        DesktopHostProfile {
+            id: "../evil".to_string(),
+            label: "Bad".to_string(),
+            url: "https://ok.example:4878".to_string(),
+            relay_url: None,
+            route_tier: "tailscale".to_string(),
+            is_default: false,
+        },
+        DesktopHostProfile {
+            id: "plaintext-remote".to_string(),
+            label: "Plaintext".to_string(),
+            url: "http://10.0.0.5:4878".to_string(),
+            relay_url: None,
+            route_tier: "lan".to_string(),
+            is_default: false,
+        },
+        DesktopHostProfile {
+            id: "userinfo-url".to_string(),
+            label: "Creds".to_string(),
+            url: "https://user:pass@ok.example:4878".to_string(),
+            relay_url: None,
+            route_tier: "public".to_string(),
+            is_default: false,
+        },
+        DesktopHostProfile {
+            id: "bad-tier".to_string(),
+            label: "Tier".to_string(),
+            url: "https://ok.example:4878".to_string(),
+            relay_url: None,
+            route_tier: "carrier-pigeon".to_string(),
+            is_default: false,
+        },
+    ] {
+        assert!(
+            save_desktop_host_in(&dir, bad_profile).is_err(),
+            "must reject invalid host profile"
+        );
+    }
+
+    // 5. Corrupt desktop-hosts.json falls back cleanly to default local store
+    fs::write(&file_path, "{not-valid-json").expect("corrupt json");
+    let fallback = load_desktop_hosts_from(&dir);
+    assert_eq!(fallback.active_host_id, "local");
+    assert_eq!(fallback.hosts.len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validates_plugins_routes_rejects_symlinks_and_hardens_window_state() {
+    // 1. Plugins deep links & window routes & host subroutes
+    assert_eq!(
+        parse_deep_link_route("goodvibes://plugins").unwrap(),
+        "index.html#/plugins"
+    );
+    assert_eq!(
+        parse_deep_link_route("goodvibes://plugins/ops-suite:dash").unwrap(),
+        "index.html#/plugins/ops-suite:dash"
+    );
+    assert_eq!(
+        parse_deep_link_route("goodvibes://host/prod/plugins/ops-suite:dash").unwrap(),
+        "index.html#/host/prod/plugins/ops-suite:dash"
+    );
+    assert_eq!(
+        validate_window_route(Some("#/plugins/ops-suite:dash")).unwrap(),
+        "index.html#/plugins/ops-suite:dash"
+    );
+    assert!(parse_deep_link_route("goodvibes://plugins/../etc/passwd").is_err());
+    assert!(validate_window_route(Some("#/plugins/a/b/c")).is_err());
+
+    // 2. save_window_state_to enforces 0700 dir + atomic 0600 file and rejects symlinks
+    let dir = temp_test_dir("window-state-hardening");
+    let state = WindowState {
+        width: 1200,
+        height: 800,
+        x: Some(50),
+        y: Some(60),
+        maximized: false,
+    };
+    save_window_state_to(&dir, state.clone()).expect("save window state");
+    let loaded = load_window_state_from(&dir).expect("load window state");
+    assert_eq!(loaded, state);
+
+    #[cfg(unix)]
+    {
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(dir.join("window-state.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "data dir must be 0700");
+        assert_eq!(file_mode, 0o600, "window-state.json must be 0600");
+
+        // Symlink rejection on daemon.json, window-state.json, and desktop-instance.sock
+        let sym_dir = temp_test_dir("symlink-rejection");
+        let decoy = sym_dir.join("decoy.txt");
+        fs::write(&decoy, "{}").unwrap();
+        std::os::unix::fs::symlink(&decoy, sym_dir.join("daemon.json")).unwrap();
+        std::os::unix::fs::symlink(&decoy, sym_dir.join("window-state.json")).unwrap();
+        std::os::unix::fs::symlink(&decoy, sym_dir.join("desktop-instance.sock")).unwrap();
+
+        assert!(
+            read_daemon_discovery_from(&sym_dir).is_err(),
+            "must refuse symlinked daemon.json"
+        );
+        assert!(
+            load_window_state_from(&sym_dir).is_none(),
+            "must refuse symlinked window-state.json on load"
+        );
+        assert!(
+            save_window_state_to(&sym_dir, state.clone()).is_err(),
+            "must refuse overwriting symlinked window-state.json"
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            assert!(
+                try_acquire_single_instance_in(&sym_dir, &SingleInstanceMessage::Focus).is_err(),
+                "must refuse symlinked desktop-instance.sock"
+            );
+        }
+        let _ = fs::remove_dir_all(&sym_dir);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn terminates_verified_live_local_daemon_pid_before_restart() {
+    let dir = temp_test_dir("restart-terminate-pid");
+    // Spawn a benign bun/node child so `is_daemon_pid_alive` recognizes the runtime process name
+    let mut child = match Command::new("bun")
+        .args(["-e", "setInterval(() => {}, 10000)"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+    };
+    let pid = child.id();
+    // Reap in a background thread so the process does not linger as a zombie when terminated
+    let reaper = std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    assert!(is_daemon_pid_alive(pid), "spawned bun child must register as live daemon pid");
+
+    let disc = serde_json::json!({
+        "host": "127.0.0.1",
+        "port": 49991,
+        "pid": pid,
+        "url": "http://127.0.0.1:49991",
+        "wsUrl": "ws://127.0.0.1:49991/ws",
+        "token": "test-restart-token"
+    });
+    fs::write(dir.join("daemon.json"), disc.to_string()).unwrap();
+
+    let stopped = terminate_live_local_daemon_in(&dir).expect("terminate live daemon");
+    assert_eq!(stopped, Some(pid));
+    let _ = reaper.join();
+    assert!(!is_daemon_pid_alive(pid), "daemon pid must be terminated after restart stop");
+
+    let _ = fs::remove_dir_all(&dir);
+}

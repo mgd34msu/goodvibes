@@ -12,138 +12,13 @@ import {
 } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
-  CLI_VERSION,
   emitUsageError,
-  formatCliHelpText,
-  generateShellCompletion,
   type ParsedCliArgs,
 } from '../cli-args.ts';
 import { readLiveDiscovery } from '../cli-daemon-bootstrap.ts';
 import { handleDoctorCommand } from '../cli-management-commands.ts';
-import { handleServiceSubcommand } from '../subcommands.ts';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
-
-export type PreDispatchResult =
-  | { readonly kind: 'exit'; readonly exitCode: number }
-  | { readonly kind: 'continue'; readonly parsed: ParsedCliArgs };
-
-/**
- * Handle early flag validation and non-daemon commands (`version`, `help`, `completion`, `service`, `open`).
- */
-export async function handleEarlyCliCommands(input: {
-  readonly parsed: ParsedCliArgs;
-  readonly options: CliRunOptions;
-  readonly cwd: string;
-  readonly out: (s: string) => void;
-  readonly errOut: (s: string) => void;
-}): Promise<PreDispatchResult> {
-  let parsed = input.parsed;
-  const { options, cwd, out, errOut } = input;
-
-  if (parsed.command === 'version') {
-    out(`goodvibes ${CLI_VERSION}\n`);
-    return { kind: 'exit', exitCode: 0 };
-  }
-
-  if (parsed.command === 'help') {
-    out(formatCliHelpText(parsed));
-    return { kind: 'exit', exitCode: 0 };
-  }
-
-  // Reject --port / --hostname outside server-hosting commands (`daemon`, `web`, `relay`) and offline
-  // intake inspection (`--intake-status`, `--intake-cancel`) BEFORE early-return subcommands so
-  // callers never see invalid flags silently ignored.
-  const allowsPortOrHostFlag =
-    parsed.command === 'daemon'
-    || parsed.command === 'web'
-    || parsed.command === 'relay'
-    || (parsed.command === 'run' && Boolean(parsed.intakeStatus || parsed.intakeCancel));
-  if ((parsed.port !== undefined || parsed.hostname !== undefined) && !allowsPortOrHostFlag) {
-    return {
-      kind: 'exit',
-      exitCode: emitUsageError(
-        '--port and --hostname are only valid with `goodvibes daemon`, `goodvibes web`, `goodvibes relay`, or offline `--intake-status`/`--intake-cancel`.',
-        parsed.output,
-        out,
-        errOut,
-      ),
-    };
-  }
-
-  // Reject `-c / --config` overrides on subcommands that do not execute a session (prevents silent no-op).
-  const isSessionCommand =
-    parsed.command === 'tui'
-    || parsed.command === 'run'
-    || parsed.command === 'acp'
-    || (parsed.command === 'sessions' && parsed.subArgs[0] === 'resume');
-  if ((parsed.configOverrides?.length ?? 0) > 0 && !isSessionCommand) {
-    return {
-      kind: 'exit',
-      exitCode: emitUsageError(
-        `-c / --config is not supported for \`goodvibes ${parsed.command}\` (only interactive TUI, \`run\`, and \`acp\`).`,
-        parsed.output,
-        out,
-        errOut,
-      ),
-    };
-  }
-
-  if (parsed.command === 'completion') {
-    const shell = (parsed.subArgs[0] ?? 'bash').toLowerCase();
-    if (shell !== 'bash' && shell !== 'zsh' && shell !== 'fish') {
-      return {
-        kind: 'exit',
-        exitCode: emitUsageError(`Unsupported completion shell "${shell}" (expected bash, zsh, or fish)`, parsed.output, out, errOut),
-      };
-    }
-    out(generateShellCompletion(shell));
-    return { kind: 'exit', exitCode: 0 };
-  }
-
-  if (parsed.command === 'service') {
-    const exitCode = await handleServiceSubcommand(parsed.subArgs, cwd, out, errOut, {
-      yes: parsed.yes,
-      isTty: options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
-      stdin: options.stdin,
-      output: parsed.output,
-    });
-    return { kind: 'exit', exitCode };
-  }
-
-  if (parsed.command === 'open') {
-    const target = parsed.subArgs[0]?.trim() ?? '';
-    const route = target.replace(/^goodvibes:\/\//i, '').replace(/^\/+/, '');
-    const allowedTop = new Set(['chat', 'work', 'library', 'personal', 'places', 'settings']);
-    const sessionMatch = /^session\/([A-Za-z0-9_-]{1,80})$/.exec(route);
-    const isValidRoute = target.toLowerCase().startsWith('goodvibes://') && (
-      route === ''
-      || allowedTop.has(route)
-      || Boolean(sessionMatch)
-    );
-    if (!isValidRoute) {
-      return {
-        kind: 'exit',
-        exitCode: emitUsageError('Usage: goodvibes open goodvibes://<chat|work|library|personal|places|settings|session/<id>>', parsed.output, out, errOut),
-      };
-    }
-    const isInteractive = (options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)) && parsed.output === 'text';
-    if (isInteractive) {
-      parsed = {
-        ...parsed,
-        command: 'tui',
-        prompt: undefined,
-        ...(sessionMatch ? { resumeSessionId: sessionMatch[1]! } : {}),
-        agentPane: parsed.agentPane || route === 'work' || route === 'places',
-      };
-    } else {
-      out(`GoodVibes deep link target: #/${route || 'chat'}\n`);
-      return { kind: 'exit', exitCode: 0 };
-    }
-  }
-
-  return { kind: 'continue', parsed };
-}
 
 /**
  * Handle offline `import-v3`, standalone `providers`, `doctor`, offline `fleet`/`ps`,

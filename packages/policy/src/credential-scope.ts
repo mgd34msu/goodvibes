@@ -157,12 +157,6 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'oidc.clientSecret', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon OIDC/SSO client secret used for server-side token exchange in multi-user authentication.' },
   { key: 'OP_SERVICE_ACCOUNT_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon secrets-1password resolves 1Password references.' },
 
-  // Remote cloud sandbox backends
-  { key: 'MODAL_TOKEN_ID', match: 'exact', scope: 'daemon-needed', why: 'Daemon Modal remote sandbox provider authenticates API calls.' },
-  { key: 'MODAL_TOKEN_SECRET', match: 'exact', scope: 'daemon-needed', why: 'Daemon Modal remote sandbox provider authenticates API calls.' },
-  { key: 'DAYTONA_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon Daytona remote sandbox provider authenticates API calls.' },
-  { key: 'VERCEL_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon Vercel remote sandbox provider authenticates API calls.' },
-
   // Expanded forges & messaging channel adapters
   { key: 'BITBUCKET_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-bitbucket authenticates Bitbucket API requests.' },
   { key: 'BITBUCKET_API_BASE', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-bitbucket configured custom Bitbucket API base URL.' },

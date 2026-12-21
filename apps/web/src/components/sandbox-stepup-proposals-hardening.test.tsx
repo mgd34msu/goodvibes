@@ -4,12 +4,15 @@ import { createRoot } from 'react-dom/client';
 import {
   GoodVibesClient,
   createInitialClientState,
+  type ActiveClientTransport,
   type ClientRoute,
   type ClientRuntimeState,
+  type RelayTunnelConnection,
 } from '@goodvibes/client-runtime';
 import type { OneUseSecretPromptRecord, SessionRecord } from '@goodvibes/contracts';
 import { DocumentSafetyLimitError, parsePdfDocument } from '../lib/document-parsers.ts';
 import { createGhosttyWasmTerminalBackend, isSafeSelfHostedWasmUrl } from '../lib/ghostty-terminal-backend.ts';
+import { fetchRelayedPreviewDocument } from '../lib/preview-tunnel-client.ts';
 import { readTerminalTheme, type TerminalBackend, type TerminalBackendSelection } from '../lib/terminal-backend.ts';
 import {
   MAX_SANDBOXED_HTML_BYTES,
@@ -20,6 +23,7 @@ import {
 import { ChatView } from './ChatView.tsx';
 import { CredentialsAndAcpPanel } from './CredentialsAndAcpPanel.tsx';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
+import { InspectorPanels } from './InspectorPanels.tsx';
 import { McpAppFrame } from './McpAppFrame.tsx';
 import { buildOidcStartUrl } from './OidcSsoControls.tsx';
 import { PluginPanelRenderer, type RenderedPluginPanel } from './PluginPanelRenderer.tsx';
@@ -50,6 +54,8 @@ class StepUpTestClient extends GoodVibesClient {
   private readonly stubState: ClientRuntimeState = createInitialClientState();
   private readonly stubRoute: ClientRoute;
   private readonly stubToken?: string | undefined;
+  private readonly stubTransport: ActiveClientTransport;
+  private readonly stubRelayTunnel: RelayTunnelConnection | null;
 
   constructor(
     handlers: Record<
@@ -59,6 +65,8 @@ class StepUpTestClient extends GoodVibesClient {
     opts?: {
       readonly route?: ClientRoute | undefined;
       readonly token?: string | undefined;
+      readonly transport?: ActiveClientTransport | undefined;
+      readonly relayTunnel?: RelayTunnelConnection | null | undefined;
     },
   ) {
     super({ wsUrl: opts?.route?.url ?? 'ws://127.0.0.1:4878/ws', token: opts?.token });
@@ -70,10 +78,14 @@ class StepUpTestClient extends GoodVibesClient {
       httpBaseUrl: 'http://127.0.0.1:4878',
     };
     this.stubToken = opts?.token;
+    this.stubTransport = opts?.transport ?? (opts?.route?.kind === 'relay' ? 'relay' : 'ws');
+    this.stubRelayTunnel = opts?.relayTunnel ?? null;
   }
 
   override getState(): ClientRuntimeState { return this.stubState; }
   override getActiveRoute(): ClientRoute { return this.stubRoute; }
+  override getActiveTransport(): ActiveClientTransport { return this.stubTransport; }
+  override getRelayTunnel(): RelayTunnelConnection | null { return this.stubRelayTunnel; }
   override getAuthToken(): string | undefined { return this.stubToken; }
   override subscribeEvents(): () => void { return () => {}; }
   override subscribeState(): () => void { return () => {}; }
@@ -648,7 +660,19 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     const fakeWin = { postMessage: (msg: Record<string, unknown>) => { posted.push(msg); } };
     iframe.contentWindow = fakeWin;
 
+    // Pre-onLoad postMessage requests must be rejected before initial load #1
     await act(async () => {
+      win.dispatchEvent(new MiniEvent('message', {
+        origin: 'null',
+        source: fakeWin,
+        data: { jsonrpc: '2.0', id: 0, method: 'ui/initialize', params: {} },
+      }));
+      await flushMicrotasks();
+    });
+    expect(posted).toHaveLength(0);
+
+    await act(async () => {
+      triggerLoad(iframe);
       win.dispatchEvent(new MiniEvent('message', {
         origin: 'null',
         source: fakeWin,
@@ -1168,6 +1192,324 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     } finally {
       globalThis.fetch = prevFetch;
     }
+
+    // Sibling surface 2: Direct <iframe src> in McpAppFrame enforces pre-load rejection,
+    // single-shot ui/initialize, and 2nd-onLoad teardown
+    const directMcpClient = new StepUpTestClient({
+      'mcp.apps.readResource': () => ({ ok: true, contents: [] }),
+    });
+    await act(async () => {
+      root.render(
+        <McpAppFrame
+          client={directMcpClient}
+          serverId="direct-srv"
+          resourceUri="ui://direct-srv/app"
+          sessionId="sess_direct"
+          httpBaseUrl="http://127.0.0.1:4878"
+        />,
+      );
+      await flushMicrotasks();
+    });
+    const directMcpFrame = rootEl.querySelector('iframe')!;
+    expect(directMcpFrame).not.toBeNull();
+    expect(directMcpFrame.getAttribute('src')).toContain('/api/mcp/apps/direct-srv');
+    const directPosted: Array<Record<string, unknown>> = [];
+    const directFakeWin = { postMessage: (msg: Record<string, unknown>) => { directPosted.push(msg); } };
+    directMcpFrame.contentWindow = directFakeWin;
+
+    // Pre-onLoad message is rejected
+    await act(async () => {
+      win.dispatchEvent(new MiniEvent('message', {
+        origin: 'null',
+        source: directFakeWin,
+        data: { jsonrpc: '2.0', id: 10, method: 'ui/initialize', params: {} },
+      }));
+      await flushMicrotasks();
+    });
+    expect(directPosted).toHaveLength(0);
+
+    // Load #1 allows first ui/initialize; second ui/initialize triggers navigation teardown
+    await act(async () => {
+      triggerLoad(directMcpFrame);
+      win.dispatchEvent(new MiniEvent('message', {
+        origin: 'null',
+        source: directFakeWin,
+        data: { jsonrpc: '2.0', id: 11, method: 'ui/initialize', params: {} },
+      }));
+      await flushMicrotasks();
+    });
+    expect(directPosted).toHaveLength(1);
+    expect(rootEl.querySelector('iframe')).not.toBeNull();
+
+    await act(async () => {
+      win.dispatchEvent(new MiniEvent('message', {
+        origin: 'null',
+        source: directFakeWin,
+        data: { jsonrpc: '2.0', id: 12, method: 'ui/initialize', params: {} },
+      }));
+      await flushMicrotasks();
+    });
+    expect(rootEl.querySelector('iframe')).toBeNull();
+    expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
+    expect(directPosted).toHaveLength(1);
+
+    // Direct <iframe src> second onLoad also tears down immediately
+    await act(async () => {
+      root.render(
+        <McpAppFrame
+          client={directMcpClient}
+          serverId="direct-srv"
+          resourceUri="ui://direct-srv/app2"
+          sessionId="sess_direct"
+          httpBaseUrl="http://127.0.0.1:4878"
+        />,
+      );
+      await flushMicrotasks();
+    });
+    const directMcpFrame2 = rootEl.querySelector('iframe')!;
+    expect(directMcpFrame2).not.toBeNull();
+    await act(async () => {
+      triggerLoad(directMcpFrame2);
+      await flushMicrotasks();
+    });
+    expect(rootEl.querySelector('iframe')).not.toBeNull();
+    await act(async () => {
+      triggerLoad(directMcpFrame2);
+      await flushMicrotasks();
+    });
+    expect(rootEl.querySelector('iframe')).toBeNull();
+    expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
+
+    // Sibling surface 3: McpAppFrame srcDoc pagehide/beforeunload revocation beacon tears down
+    // BEFORE a slow-loading navigated page can ever fire onLoad #2 or send postMessage
+    await act(async () => {
+      root.render(
+        <McpAppFrame
+          client={client}
+          serverId="beacon-srv"
+          resourceUri="ui://beacon-srv/app"
+          sessionId="sess_beacon"
+          onNotify={(msg, tone) => notices.push({ msg, tone })}
+        />,
+      );
+      await flushMicrotasks();
+    });
+    const beaconFrame = rootEl.querySelector('iframe')!;
+    expect(beaconFrame).not.toBeNull();
+    const tokenMatch = /__gvMcpFrameUnloading:"([A-Za-z0-9_-]+)"/.exec(beaconFrame.srcdoc);
+    expect(tokenMatch?.[1]).toBeTruthy();
+    const activeToken = tokenMatch![1]!;
+    const beaconPosted: Array<Record<string, unknown>> = [];
+    const beaconFakeWin = { postMessage: (msg: Record<string, unknown>) => { beaconPosted.push(msg); } };
+    beaconFrame.contentWindow = beaconFakeWin;
+
+    await act(async () => {
+      triggerLoad(beaconFrame);
+      // Wrong/spoofed token does not tear down
+      win.dispatchEvent(new MiniEvent('message', {
+        origin: 'null',
+        source: beaconFakeWin,
+        data: { __gvMcpFrameUnloading: 'wrong-token-value' },
+      }));
+      await flushMicrotasks();
+    });
+    expect(rootEl.querySelector('iframe')).not.toBeNull();
+
+    // Active token from capture-phase pagehide/beforeunload tears down immediately (without 2nd load!)
+    await act(async () => {
+      win.dispatchEvent(new MiniEvent('message', {
+        origin: 'null',
+        source: beaconFakeWin,
+        data: { __gvMcpFrameUnloading: activeToken },
+      }));
+      win.dispatchEvent(new MiniEvent('message', {
+        origin: 'null',
+        source: beaconFakeWin,
+        data: { jsonrpc: '2.0', id: 99, method: 'resources/read', params: { uri: 'ui://beacon-srv/app' } },
+      }));
+      await flushMicrotasks();
+    });
+    expect(rootEl.querySelector('iframe')).toBeNull();
+    expect(beaconPosted).toHaveLength(0);
+
+    // Sibling surface 4: Direct <iframe src> in PluginPanelRenderer tears down on 2nd onLoad
+    const directPlugClient = new StepUpTestClient({});
+    const directPanel: RenderedPluginPanel = { pluginId: 'p2', id: 'direct-nav', title: 'Direct Nav', hasUiHtml: true };
+    await act(async () => {
+      root.render(<PluginPanelRenderer panel={directPanel} client={directPlugClient} httpBaseUrl="http://127.0.0.1:4878" />);
+      await flushMicrotasks();
+    });
+    const directPlugFrame = rootEl.querySelector('iframe')!;
+    expect(directPlugFrame).not.toBeNull();
+    expect(directPlugFrame.getAttribute('src')).toContain('/api/plugins/panel-html/p2/direct-nav');
+    await act(async () => {
+      triggerLoad(directPlugFrame);
+      await flushMicrotasks();
+    });
+    expect(rootEl.querySelector('iframe')).not.toBeNull();
+    await act(async () => {
+      triggerLoad(directPlugFrame);
+      await flushMicrotasks();
+    });
+    expect(rootEl.querySelector('iframe')).toBeNull();
+    expect(rootEl.textContent).toContain('Blocked unexpected plugin view iframe navigation');
+
+    await act(async () => { root.unmount(); });
+  });
+
+  test('fetchRelayedPreviewDocument hardens relayed HTML, enforces 2 MiB & convergence caps, and InspectorPanels tears down relayed preview iframe on 2nd onLoad', async () => {
+    const makeRelayTunnel = (responder: (path: string) => Response): RelayTunnelConnection => ({
+      isConnected: true,
+      activePipeId: 'pipe_prev_1',
+      transcriptHash: null,
+      verificationCode: null,
+      ping: async () => 1,
+      request: async () => ({ status: 200, headers: {}, body: new Uint8Array() }),
+      cancelRequest: async () => {},
+      close: () => {},
+      onClose: () => () => {},
+      fetch: async (input: string | URL) => responder(String(input)),
+    });
+
+    // 1. Hardens relayed HTML with allowForms: true and strips foreign-content / refresh / base vectors
+    const hostileHtml =
+      '<!DOCTYPE html><svg><desc><span></desc><style><meta http-equiv="refresh" content="0;url=https://evil.com"></style></svg><base href="https://evil.com/"><p>Preview OK</p>';
+    const relayClient = new StepUpTestClient(
+      {},
+      {
+        route: { id: 'r1', kind: 'relay', url: 'wss://relay.example.test/ws' },
+        transport: 'relay',
+        relayTunnel: makeRelayTunnel(
+          () => new Response(hostileHtml, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } }),
+        ),
+      },
+    );
+
+    const hardenedDoc = await fetchRelayedPreviewDocument(relayClient, '/api/preview/http?port=5173&host=127.0.0.1');
+    expect(hardenedDoc.ok).toBe(true);
+    expect(hardenedDoc.html).toContain('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'');
+    expect(hardenedDoc.html).toContain("form-action 'self'");
+    expect(hardenedDoc.html).toContain("connect-src 'none'");
+    expect(hardenedDoc.html).toContain('<p>Preview OK</p>');
+    expect(hardenedDoc.html).not.toContain('evil.com');
+    expect(hardenedDoc.html?.toLowerCase()).not.toContain('<base');
+
+    // 2. Rejects oversized HTML via Content-Length pre-read AND UTF-8 body length with 413
+    const clOversizedClient = new StepUpTestClient(
+      {},
+      {
+        route: { id: 'r2', kind: 'relay', url: 'wss://relay.example.test/ws' },
+        transport: 'relay',
+        relayTunnel: makeRelayTunnel(
+          () => new Response('<p>tiny</p>', {
+            status: 200,
+            headers: { 'content-type': 'text/html', 'content-length': String(MAX_SANDBOXED_HTML_BYTES + 1) },
+          }),
+        ),
+      },
+    );
+    const clRes = await fetchRelayedPreviewDocument(clOversizedClient, '/api/preview/http?port=5173&host=127.0.0.1');
+    expect(clRes.ok).toBe(false);
+    expect(clRes.status).toBe(413);
+    expect(clRes.error).toContain('safety cap');
+
+    const bodyOversizedClient = new StepUpTestClient(
+      {},
+      {
+        route: { id: 'r3', kind: 'relay', url: 'wss://relay.example.test/ws' },
+        transport: 'relay',
+        relayTunnel: makeRelayTunnel(
+          () => new Response('€'.repeat(700_000), {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          }),
+        ),
+      },
+    );
+    const bodyRes = await fetchRelayedPreviewDocument(bodyOversizedClient, '/api/preview/http?port=5173&host=127.0.0.1');
+    expect(bodyRes.ok).toBe(false);
+    expect(bodyRes.status).toBe(413);
+
+    // 3. Rejects hardening failure cleanly with 422
+    const unhardenedClient = new StepUpTestClient(
+      {},
+      {
+        route: { id: 'r4', kind: 'relay', url: 'wss://relay.example.test/ws' },
+        transport: 'relay',
+        relayTunnel: makeRelayTunnel(
+          () => new Response('<style>'.repeat(80), {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          }),
+        ),
+      },
+    );
+    const hardErrRes = await fetchRelayedPreviewDocument(unhardenedClient, '/api/preview/http?port=5173&host=127.0.0.1');
+    expect(hardErrRes.ok).toBe(false);
+    expect(hardErrRes.status).toBe(422);
+
+    // 4. InspectorPanels relayed preview iframe renders hardened srcDoc and tears down on 2nd onLoad
+    const { rootEl } = installMiniDom();
+    const state: ClientRuntimeState = {
+      ...createInitialClientState(),
+      connection: 'connected',
+      previews: [
+        {
+          id: 'prev_relay_1',
+          projectId: 'proj_1',
+          port: 5173,
+          url: 'http://127.0.0.1:5173',
+          title: 'Relayed Vite',
+          alive: true,
+          detectedAt: 1000,
+        },
+      ],
+    };
+
+    const root = createRoot(toDomContainer(rootEl));
+    await act(async () => {
+      root.render(
+        <InspectorPanels
+          client={relayClient}
+          state={state}
+          activeTab="preview"
+          onSelectTab={() => {}}
+          activeCwd="/tmp/repo"
+          onClose={() => {}}
+          onNotify={() => {}}
+        />,
+      );
+      await flushMicrotasks();
+    });
+
+    const previewFrame = rootEl.querySelector('iframe')!;
+    expect(previewFrame).not.toBeNull();
+    expect(previewFrame.srcdoc).toContain('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'');
+    expect(previewFrame.srcdoc).not.toContain('evil.com');
+
+    // Initial load #1 stays mounted
+    await act(async () => {
+      triggerLoad(previewFrame);
+      await flushMicrotasks();
+    });
+    expect(rootEl.querySelector('iframe')).not.toBeNull();
+
+    // Second load #2 triggers teardown and renders alert banner
+    await act(async () => {
+      triggerLoad(previewFrame);
+      await flushMicrotasks();
+    });
+    expect(rootEl.querySelector('iframe')).toBeNull();
+    expect(rootEl.textContent).toContain('Blocked unexpected relayed preview iframe navigation');
+
+    // Reload button bumps previewNonce and cleanly resets load counter + remounts hardened preview
+    const reloadBtn = rootEl.querySelector('button[title="Reload preview"]')!;
+    expect(reloadBtn).not.toBeNull();
+    await act(async () => {
+      clickElement(reloadBtn);
+      await flushMicrotasks();
+    });
+    expect(rootEl.querySelector('iframe')).not.toBeNull();
 
     await act(async () => { root.unmount(); });
   });

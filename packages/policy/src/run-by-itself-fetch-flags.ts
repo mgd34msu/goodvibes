@@ -1,11 +1,11 @@
-import { matchLongOpt } from './product-reach-paths.ts';
+import { matchLongOpt, SSH_VALUE_FLAGS } from './product-reach-paths.ts';
 
 export const CURL_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set([
   'A', 'b', 'c', 'C', 'd', 'D', 'e', 'E', 'F', 'H', 'K', 'm', 'P', 'Q', 'r', 't', 'T', 'u', 'U', 'w', 'x', 'X', 'y', 'Y', 'z',
 ]);
 
 export const CURL_SIDE_OUTPUT_LONG_FLAGS: ReadonlySet<string> = new Set([
-  '--dump-header', '--cookie-jar', '--etag-save', '--trace', '--trace-ascii', '--stderr', '--alt-svc', '--hsts',
+  '--dump-header', '--cookie-jar', '--etag-save', '--trace', '--trace-ascii', '--stderr', '--alt-svc', '--hsts', '--ssl-sessions',
 ]);
 
 export const WGET_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set([
@@ -16,8 +16,8 @@ export const WGET_SIDE_OUTPUT_LONG_SPECS: ReadonlyArray<readonly [string, number
   ['--output-file', 10],
   ['--append-output', 4],
   ['--save-cookies', 8],
-  ['--rejected-log', 10],
-  ['--hsts-file', 8],
+  ['--rejected-log', 9],
+  ['--hsts-file', 4],
   ['--warc-file', 8],
 ];
 
@@ -71,4 +71,52 @@ export function matchWgetSideOutputLongOpt(arg: string): { readonly hasEq: boole
     if (m !== null) return m;
   }
   return null;
+}
+
+const SSH_EXTRA_VALUE_FLAGS: ReadonlySet<string> = new Set(['F', 'J', 'o', 'P']);
+
+/**
+ * Extract file paths written by `ssh` / `slogin` / `autossh` `-E <log_file>` (both
+ * separate `-E <file>` and attached/clustered `-E<file>`, `-4E<file>`), stopping at
+ * `--` or the first positional destination host so remote command arguments are ignored.
+ */
+export function extractSshLogWriteTargets(
+  program: string,
+  args: readonly string[],
+  words: ReadonlyArray<{ readonly built?: boolean | undefined }>,
+): Array<{ readonly value: string; readonly built: boolean }> {
+  const targets: Array<{ readonly value: string; readonly built: boolean }> = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
+    if (a === '--' || !a.startsWith('-') || a === '-') {
+      break;
+    }
+    if (a.startsWith('--')) {
+      continue;
+    }
+    const built = Boolean(words[i + 1]?.built);
+    for (let j = 1; j < a.length; j += 1) {
+      const ch = a[j]!;
+      if (ch === 'E') {
+        const attached = a.slice(j + 1);
+        if (attached.length > 0) {
+          targets.push({ value: attached, built });
+        } else if (args[i + 1] !== undefined) {
+          const nextIdx = ++i;
+          const target = args[nextIdx]!;
+          if (target) {
+            targets.push({ value: target, built: Boolean(words[nextIdx + 1]?.built) });
+          }
+        }
+        break;
+      }
+      if (SSH_VALUE_FLAGS.has(ch) || SSH_EXTRA_VALUE_FLAGS.has(ch) || (program === 'autossh' && ch === 'M')) {
+        if (j === a.length - 1 && args[i + 1] !== undefined) {
+          i += 1;
+        }
+        break;
+      }
+    }
+  }
+  return targets;
 }

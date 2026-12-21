@@ -145,20 +145,21 @@ export function buildLandlockWrappedCommand(
   const expandedProductHomes = expandLandlockTargets(productHomes);
   const expandedDenied = expandLandlockTargets(deniedTargets);
   const expandedWriteDenied = [...expandedDenied, ...expandLandlockTargets(writeOnlyDeniedTargets)];
+  const isWorktreeExemptProductHome = (d: string, target: string, isV4Wt: boolean): boolean =>
+    isV4Wt
+    && expandedProductHomes.some((ph) => isPathEqual(d, ph))
+    && isPathStrictlyInside(target, d);
   if (
-    !isRealCwdGoodVibesWorktree
-    && expandedDenied.some((d) => !escapesRelative(relative(d, realCwd)))
+    expandedDenied.some(
+      (d) => !isWorktreeExemptProductHome(d, realCwd, isRealCwdGoodVibesWorktree) && !escapesRelative(relative(d, realCwd)),
+    )
   ) {
     throw new Error(`Refused to sandbox command with working directory inside sensitive path (${realCwd}).`);
   }
 
   const overlapsDenied = (candidate: string, allowV4WorktreeRo = false): boolean =>
     expandedDenied.some((d) => {
-      if (
-        allowV4WorktreeRo
-        && expandedProductHomes.some((ph) => isPathEqual(d, ph))
-        && isPathStrictlyInside(candidate, d)
-      ) {
+      if (isWorktreeExemptProductHome(d, candidate, allowV4WorktreeRo)) {
         return false;
       }
       return !escapesRelative(relative(d, candidate)) || !escapesRelative(relative(candidate, d));
@@ -333,16 +334,23 @@ export function buildLandlockWrappedCommand(
   const effectiveRoExclusions = cwdIsReadOnly ? [...safeExtraRoPaths, realCwd] : safeExtraRoPaths;
   const rwSet = new Set<string>();
   const rwExclusions = [...expandedWriteDenied, ...effectiveRoExclusions];
-  const isAtOrInsideAnyExclusion = (candidate: string, ignoreWorktreeDenied: boolean): boolean => {
+  const isAtOrInsideAnyExclusion = (candidate: string, isV4Wt: boolean): boolean => {
     if (effectiveRoExclusions.some((ro) => isPathAtOrInside(candidate, ro))) return true;
-    if (!ignoreWorktreeDenied && expandedWriteDenied.some((d) => isPathAtOrInside(candidate, d))) return true;
+    if (
+      expandedWriteDenied.some(
+        (d) => !isWorktreeExemptProductHome(d, candidate, isV4Wt) && isPathAtOrInside(candidate, d),
+      )
+    ) {
+      return true;
+    }
     return false;
   };
-  const hasStrictExclusionInside = (rootDir: string, ignoreWorktreeDenied: boolean): boolean => {
+  const hasStrictExclusionInside = (rootDir: string, isV4Wt: boolean): boolean => {
     if (effectiveRoExclusions.some((ro) => isPathStrictlyInside(ro, rootDir))) return true;
     if (
-      !ignoreWorktreeDenied
-      && expandedWriteDenied.some((d) => isPathStrictlyInside(d, rootDir))
+      expandedWriteDenied.some(
+        (d) => !isWorktreeExemptProductHome(d, rootDir, isV4Wt) && isPathStrictlyInside(d, rootDir),
+      )
     ) {
       return true;
     }
@@ -350,13 +358,13 @@ export function buildLandlockWrappedCommand(
   };
   const grantRwExcludingSubtrees = (
     rootDir: string,
-    ignoreWorktreeDenied: boolean,
+    isV4Wt: boolean,
     depthRemaining = 6,
   ): void => {
-    if (isAtOrInsideAnyExclusion(rootDir, ignoreWorktreeDenied)) {
+    if (isAtOrInsideAnyExclusion(rootDir, isV4Wt)) {
       return;
     }
-    if (!hasStrictExclusionInside(rootDir, ignoreWorktreeDenied)) {
+    if (!hasStrictExclusionInside(rootDir, isV4Wt)) {
       rwSet.add(rootDir);
       return;
     }
@@ -393,19 +401,19 @@ export function buildLandlockWrappedCommand(
         continue;
       }
       if (
-        isAtOrInsideAnyExclusion(child, ignoreWorktreeDenied)
-        || isAtOrInsideAnyExclusion(childReal, ignoreWorktreeDenied)
+        isAtOrInsideAnyExclusion(child, isV4Wt)
+        || isAtOrInsideAnyExclusion(childReal, isV4Wt)
       ) {
         continue;
       }
       if (
-        hasStrictExclusionInside(child, ignoreWorktreeDenied)
-        || hasStrictExclusionInside(childReal, ignoreWorktreeDenied)
+        hasStrictExclusionInside(child, isV4Wt)
+        || hasStrictExclusionInside(childReal, isV4Wt)
       ) {
         if (childLstat.isSymbolicLink() || !childLstat.isDirectory()) {
           continue;
         }
-        grantRwExcludingSubtrees(childReal, ignoreWorktreeDenied, depthRemaining - 1);
+        grantRwExcludingSubtrees(childReal, isV4Wt, depthRemaining - 1);
       } else {
         rwSet.add(childReal);
       }
@@ -414,8 +422,9 @@ export function buildLandlockWrappedCommand(
 
   if (cwdIsReadOnly) {
     // Never add a read-only cwd to rwSet; grant RO access to realCwd (or its non-sensitive children if cwd contains denied targets).
-    const deniedStrictlyInsideCwd = !isRealCwdGoodVibesWorktree
-      && expandedDenied.some((d) => isPathStrictlyInside(d, realCwd));
+    const deniedStrictlyInsideCwd = expandedDenied.some(
+      (d) => !isWorktreeExemptProductHome(d, realCwd, isRealCwdGoodVibesWorktree) && isPathStrictlyInside(d, realCwd),
+    );
     if (!deniedStrictlyInsideCwd) {
       roSet.add(realCwd);
     } else {
@@ -435,7 +444,10 @@ export function buildLandlockWrappedCommand(
         }
         const relToCwd = relative(realCwd, childReal);
         if (!relToCwd || escapesRelative(relToCwd)) continue;
-        if (!overlapsDenied(child) && !overlapsDenied(childReal)) {
+        if (
+          !overlapsDenied(child, isRealCwdGoodVibesWorktree)
+          && !overlapsDenied(childReal, isRealCwdGoodVibesWorktree)
+        ) {
           roSet.add(childReal);
         }
       }
@@ -444,7 +456,12 @@ export function buildLandlockWrappedCommand(
     grantRwExcludingSubtrees(realCwd, isRealCwdGoodVibesWorktree);
     // When realCwd had only nested extraRoBinds excluded (no sensitive read-denied subtrees),
     // keep realCwd readable so directory listings and reads inside realCwd succeed.
-    if (!rwSet.has(realCwd) && (isRealCwdGoodVibesWorktree || !expandedDenied.some((d) => isPathStrictlyInside(d, realCwd)))) {
+    if (
+      !rwSet.has(realCwd)
+      && !expandedDenied.some(
+        (d) => !isWorktreeExemptProductHome(d, realCwd, isRealCwdGoodVibesWorktree) && isPathStrictlyInside(d, realCwd),
+      )
+    ) {
       roSet.add(realCwd);
     }
   }

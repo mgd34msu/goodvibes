@@ -554,6 +554,9 @@ export interface PluginHostFetchResponse {
 export interface PluginHostExecOptions {
   readonly cwd?: string | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly readOnlyCwd?: boolean | undefined;
+  readonly isolateNetwork?: boolean | undefined;
+  readonly requireOsContainment?: boolean | undefined;
 }
 
 export interface PluginHostExecResult {

@@ -820,15 +820,16 @@ export async function defaultHostExec(
     100,
     Math.min(MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS, opts?.timeoutMs ?? DEFAULT_PLUGIN_HOST_EXEC_TIMEOUT_MS),
   );
-  const isolateNetwork = !guard.allows('runtime', 'network.outbound');
-  const readOnlyCwd = !guard.allows('runtime', 'filesystem.write');
+  const isolateNetwork = !guard.allows('runtime', 'network.outbound') || opts?.isolateNetwork === true;
+  const readOnlyCwd = !guard.allows('runtime', 'filesystem.write') || opts?.readOnlyCwd === true;
+  const requireOsContainment = ctx.isOsContainmentRequired() || opts?.requireOsContainment === true;
   const res = await runContained(argv, {
     cwd,
     workspaceRoot: root,
     timeoutMs,
     maxOutputBytes: MAX_PLUGIN_HOST_EXEC_BYTES,
     useBubblewrap: true,
-    boundary: ctx.isOsContainmentRequired() ? 'required' : 'host-allowed',
+    boundary: requireOsContainment ? 'required' : 'host-allowed',
     isolateNetwork,
     ...(readOnlyCwd ? { readOnlyCwd: true } : {}),
   });

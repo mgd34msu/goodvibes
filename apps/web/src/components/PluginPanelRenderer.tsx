@@ -403,7 +403,8 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
   const [authHtmlDoc, setAuthHtmlDoc] = useState<string | null>(null);
   const [authHtmlLoading, setAuthHtmlLoading] = useState(false);
   const [authHtmlError, setAuthHtmlError] = useState<string | null>(null);
-  const authHtmlLoadCountRef = useRef(0);
+  const [navViolation, setNavViolation] = useState(false);
+  const iframeLoadCountRef = useRef(0);
 
   const isRelayTransport = Boolean(
     client && (
@@ -433,15 +434,24 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
   );
 
   const hostGuard = useHostEpoch(client, qualifiedPanelId, () => {
-    authHtmlLoadCountRef.current = 0;
+    iframeLoadCountRef.current = 0;
+    setNavViolation(false);
     setAuthHtmlDoc(null);
     setAuthHtmlLoading(false);
     setAuthHtmlError(null);
   });
 
   useEffect(() => {
+    if (!needsAuthenticatedHtmlFetch) {
+      iframeLoadCountRef.current = 0;
+      setNavViolation(false);
+    }
+  }, [needsAuthenticatedHtmlFetch, panelFrameUrl]);
+
+  useEffect(() => {
     if (!needsAuthenticatedHtmlFetch || !client) {
-      authHtmlLoadCountRef.current = 0;
+      iframeLoadCountRef.current = 0;
+      setNavViolation(false);
       setAuthHtmlDoc(null);
       setAuthHtmlLoading(false);
       setAuthHtmlError(null);
@@ -449,7 +459,8 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     }
     const req = hostGuard.capture();
     const abort = typeof AbortController === 'function' ? new AbortController() : null;
-    authHtmlLoadCountRef.current = 0;
+    iframeLoadCountRef.current = 0;
+    setNavViolation(false);
     setAuthHtmlLoading(true);
     setAuthHtmlError(null);
 
@@ -532,6 +543,17 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     }
     return structured.tabs.find((t) => t.active)?.id ?? structured.tabs[0]?.id ?? null;
   }, [optimisticTabId, structured]);
+
+  const handleIframeLoad = (): void => {
+    iframeLoadCountRef.current += 1;
+    if (iframeLoadCountRef.current > 1) {
+      setNavViolation(true);
+      if (needsAuthenticatedHtmlFetch) {
+        setAuthHtmlDoc(null);
+      }
+      setAuthHtmlError('Blocked unexpected plugin view iframe navigation.');
+    }
+  };
 
   const triggerDangerAction = (req: PluginPanelDangerRequest): void => {
     if (onRequestDangerAction) {
@@ -840,9 +862,9 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
                   <div className="gv-card gv-muted" style={{ fontSize: 12 }}>
                     Loading authenticated plugin view…
                   </div>
-                ) : authHtmlError ? (
+                ) : (authHtmlError || navViolation) ? (
                   <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
-                    {authHtmlError}
+                    {authHtmlError ?? 'Blocked unexpected plugin view iframe navigation.'}
                   </div>
                 ) : authHtmlDoc !== null ? (
                   <iframe
@@ -851,13 +873,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
                     sandbox="allow-scripts allow-forms"
                     referrerPolicy="no-referrer"
                     srcDoc={authHtmlDoc}
-                    onLoad={() => {
-                      authHtmlLoadCountRef.current += 1;
-                      if (authHtmlLoadCountRef.current > 1) {
-                        setAuthHtmlDoc(null);
-                        setAuthHtmlError('Blocked unexpected plugin view iframe navigation.');
-                      }
-                    }}
+                    onLoad={handleIframeLoad}
                     style={{
                       width: '100%',
                       minHeight: 280,
@@ -867,13 +883,18 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
                     }}
                   />
                 ) : null
+              ) : navViolation ? (
+                <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
+                  Blocked unexpected plugin view iframe navigation.
+                </div>
               ) : (
                 <iframe
                   title={`${panelTitle} (sandboxed plugin view)`}
                   data-plugin-panel-iframe={qualifiedPanelId}
                   sandbox="allow-scripts allow-forms"
                   referrerPolicy="no-referrer"
-                  src={buildPluginPanelHtmlUrl(httpBaseUrl, panel.pluginId, panel.id)}
+                  src={panelFrameUrl}
+                  onLoad={handleIframeLoad}
                   style={{
                     width: '100%',
                     minHeight: 280,

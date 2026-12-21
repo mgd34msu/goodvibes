@@ -356,4 +356,234 @@ describe('partitionWorkspaceBinds', () => {
 
     expect(ownerAsked).toBe(0);
   });
+
+  test('anchors relative readOnlyWorkspaceRoots once against workspaceRoot so rawInput.cwd cannot shift them', async () => {
+    const base = makeTempDir('gv-ro-anchor-');
+    const ws = join(base, 'ws');
+    const roSub = join(ws, 'ro-sub');
+    const nested = join(ws, 'nested');
+    const nestedRoSub = join(nested, 'ro-sub');
+    const siblingRo = join(base, 'sibling-ro');
+    const externalDir = join(base, 'external');
+    mkdirSync(roSub, { recursive: true });
+    mkdirSync(nestedRoSub, { recursive: true });
+    mkdirSync(siblingRo, { recursive: true });
+    mkdirSync(externalDir, { recursive: true });
+    const symRelRo = join(ws, 'sym-rel-ro');
+    symlinkSync(siblingRo, symRelRo, 'dir');
+
+    // Relative RO root 'ro-sub' means <ws>/ro-sub. Shifting rawInput.cwd to <ws>/nested
+    // and targeting '../ro-sub/secret.ts' resolves to <ws>/ro-sub/secret.ts and MUST be blocked.
+    const shiftedRelativeBypass = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: ['ro-sub'],
+      workspaceRoot: ws,
+      toolName: 'write',
+      riskClass: 'write',
+      kind: 'file-change',
+      targetPaths: ['../ro-sub/secret.ts'],
+      rawInput: {
+        cwd: nested,
+        file_path: '../ro-sub/secret.ts',
+      },
+    });
+    expect(shiftedRelativeBypass).toContain('readOnlyWorkspaceRoots');
+
+    // External rawInput.cwd cannot shift relative '../sibling-ro' away from <base>/sibling-ro.
+    const shiftedSiblingBypass = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: ['../sibling-ro'],
+      workspaceRoot: ws,
+      toolName: 'edit',
+      riskClass: 'write',
+      kind: 'file-change',
+      targetPaths: [join(siblingRo, 'locked.ts')],
+      rawInput: {
+        cwd: externalDir,
+        file_path: join(siblingRo, 'locked.ts'),
+      },
+    });
+    expect(shiftedSiblingBypass).toContain('readOnlyWorkspaceRoots');
+
+    // Relative symlinked RO root 'sym-rel-ro' -> <base>/sibling-ro still blocks canonical writes under shifted cwd.
+    const shiftedSymlinkBypass = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: ['sym-rel-ro'],
+      workspaceRoot: ws,
+      toolName: 'edit',
+      riskClass: 'write',
+      kind: 'file-change',
+      targetPaths: [join(siblingRo, 'future', 'new.ts')],
+      rawInput: {
+        cwd: nested,
+        file_path: join(siblingRo, 'future', 'new.ts'),
+      },
+    });
+    expect(shiftedSymlinkBypass).toContain('readOnlyWorkspaceRoots');
+
+    // Writing to absolute <ws>/nested/ro-sub/ok.ts with cwd=<ws>/nested MUST NOT be falsely matched
+    // against <ws>/ro-sub (proving relative RO roots are anchored to workspaceRoot, not shifted by cwd).
+    const distinctNestedWrite = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: ['ro-sub'],
+      workspaceRoot: ws,
+      toolName: 'write',
+      riskClass: 'write',
+      kind: 'file-change',
+      targetPaths: [join(nestedRoSub, 'ok.ts')],
+      rawInput: {
+        cwd: nested,
+        file_path: join(nestedRoSub, 'ok.ts'),
+      },
+    });
+    expect(distinctNestedWrite).toBeUndefined();
+
+    // End-to-end router check in yolo mode confirms relative RO root blocks shifted cwd writes
+    const policy = new PolicyGate();
+    const yoloRouter = createHarnessApprovalRouter({
+      sessionId: 'sess-ro-rel-anchor',
+      workspaceRoot: ws,
+      policy,
+      getPermissionMode: () => 'yolo',
+      approvalMode: 'interactive',
+      readOnlyWorkspaceRoots: ['ro-sub'],
+      askOwner: async () => ({ approved: true, scope: 'once' }),
+    });
+    const routerRes = await yoloRouter.evaluate({
+      callId: 'c-rel-1',
+      toolName: 'write',
+      riskClass: 'write',
+      kind: 'file-change',
+      summary: 'write shifted relative ro',
+      rawInput: {
+        cwd: nested,
+        file_path: '../ro-sub/secret.ts',
+      },
+    });
+    expect(routerRes.approved).toBe(false);
+    expect(routerRes.reason).toContain('readOnlyWorkspaceRoots');
+  });
+
+  test('extracts structured patch object path keys and fails closed on opaque patch objects lacking target paths', () => {
+    const base = makeTempDir('gv-ro-patch-obj-');
+    const rwDir = join(base, 'rw');
+    const roDir = join(base, 'ro');
+    mkdirSync(rwDir, { recursive: true });
+    mkdirSync(roDir, { recursive: true });
+    const roSecret = join(roDir, 'secret.ts');
+    const rwOk = join(rwDir, 'ok.ts');
+
+    // 1. Structured patch object with file_path pointing into roDir MUST be denied even without pre-populated targetPaths
+    const objFilePathDeny = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: [roDir],
+      workspaceRoot: rwDir,
+      toolName: 'apply_patch',
+      riskClass: 'write',
+      kind: 'file-change',
+      rawInput: {
+        cwd: rwDir,
+        patch: {
+          file_path: roSecret,
+          hunks: [{ oldStart: 1, newStart: 1 }],
+        },
+      },
+    });
+    expect(objFilePathDeny).toContain('readOnlyWorkspaceRoots');
+
+    // 2. Structured patch object with rename/uri/notebook keys (e.g. newPath, uri, notebook_path) pointing into roDir MUST be denied
+    const objRenameDeny = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: [roDir],
+      workspaceRoot: rwDir,
+      toolName: 'apply_patch',
+      riskClass: 'write',
+      kind: 'file-change',
+      rawInput: {
+        cwd: rwDir,
+        patch: {
+          oldPath: rwOk,
+          newPath: roSecret,
+        },
+      },
+    });
+    expect(objRenameDeny).toContain('readOnlyWorkspaceRoots');
+
+    const objUriDeny = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: [roDir],
+      workspaceRoot: rwDir,
+      toolName: 'apply_patch',
+      riskClass: 'write',
+      kind: 'file-change',
+      rawInput: {
+        cwd: rwDir,
+        patch: {
+          uri: `file://${roSecret}`,
+        },
+      },
+    });
+    expect(objUriDeny).toContain('readOnlyWorkspaceRoots');
+
+    // 3. Nested patch object entry inside array with path shadowed by cwd MUST still be denied
+    const objCwdShadowDeny = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: [roDir],
+      workspaceRoot: rwDir,
+      toolName: 'apply_patch',
+      riskClass: 'write',
+      kind: 'file-change',
+      targetPaths: [roSecret, rwOk],
+      rawInput: {
+        cwd: roSecret,
+        file_path: rwOk,
+        patches: [{ target_path: roSecret }],
+      },
+    });
+    expect(objCwdShadowDeny).toContain('readOnlyWorkspaceRoots');
+
+    // 4. Structured patch object targeting only a writable path via known path key is permitted
+    const objWritableOk = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: [roDir],
+      workspaceRoot: rwDir,
+      toolName: 'apply_patch',
+      riskClass: 'write',
+      kind: 'file-change',
+      rawInput: {
+        cwd: rwDir,
+        patch: {
+          file_path: rwOk,
+          hunks: [{ oldStart: 1, newStart: 1 }],
+        },
+      },
+    });
+    expect(objWritableOk).toBeUndefined();
+
+    // 5. Opaque structured patch object with arbitrary non-path string fields MUST fail closed (no string-field exemption)
+    const opaquePatchObj = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: [roDir],
+      workspaceRoot: rwDir,
+      toolName: 'apply_patch',
+      riskClass: 'write',
+      kind: 'file-change',
+      rawInput: {
+        cwd: rwDir,
+        patch: {
+          format: 'opaque-v2',
+          comment: 'non-path metadata only',
+          blob: 'YWJjZA==',
+        },
+      },
+    });
+    expect(opaquePatchObj).toContain('Unverifiable object entry lacking target paths');
+
+    // 6. Opaque patch object inside patches array alongside a valid writable patch entry MUST still fail closed
+    const mixedOpaquePatchArray = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: [roDir],
+      workspaceRoot: rwDir,
+      toolName: 'apply_patch',
+      riskClass: 'write',
+      kind: 'file-change',
+      rawInput: {
+        cwd: rwDir,
+        patches: [
+          { path: rwOk },
+          { note: 'smuggled opaque entry' },
+        ],
+      },
+    });
+    expect(mixedOpaquePatchArray).toContain('Unverifiable object entry lacking target paths');
+  });
 });

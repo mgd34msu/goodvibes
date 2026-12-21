@@ -565,6 +565,8 @@ describe('product-reach, never-run, commandPrefix, non-owner, ReDoS & source-scr
           `curl --alt-svc=${target} https://example.com`,
           `curl --hsts ${target} https://example.com`,
           `curl --hsts=${target} https://example.com`,
+          `curl --ssl-sessions ${target} https://example.com`,
+          `curl --ssl-sessions=${target} https://example.com`,
           `wget -O - -o ${target} https://example.com`,
           `wget --spider -qo${target} https://example.com`,
           `wget -O - -a ${target} https://example.com`,
@@ -577,10 +579,24 @@ describe('product-reach, never-run, commandPrefix, non-owner, ReDoS & source-scr
           `wget -O - --save-cookies=${target} https://example.com`,
           `wget -O - --rejected-log ${target} https://example.com`,
           `wget -O - --rejected-log=${target} https://example.com`,
+          `wget -O - --rejecte ${target} https://example.com`,
+          `wget -O - --rejected=${target} https://example.com`,
           `wget -O - --hsts-file ${target} https://example.com`,
           `wget -O - --hsts-file=${target} https://example.com`,
+          `wget -O - --hs ${target} https://example.com`,
+          `wget -O - --hst=${target} https://example.com`,
+          `wget -O - --hsts=${target} https://example.com`,
           `wget -O - --warc-file ${target} https://example.com`,
           `wget -O - --warc-file=${target} https://example.com`,
+          `ssh -E ${target} user@example.com`,
+          `ssh -E${target} user@example.com`,
+          `ssh -4E ${target} user@example.com`,
+          `ssh -4E${target} user@example.com`,
+          `ssh -p 2222 -E ${target} user@example.com`,
+          `slogin -E ${target} user@example.com`,
+          `slogin -4E${target} user@example.com`,
+          `autossh -M 0 -E ${target} user@example.com`,
+          `autossh -M 0 -4E${target} user@example.com`,
         ];
         for (const cmd of mutationCmds) {
           const res = await gate.evaluate({
@@ -595,10 +611,12 @@ describe('product-reach, never-run, commandPrefix, non-owner, ReDoS & source-scr
           expect(res.action, `side-output write "${cmd}" must require approval`).toBe('ask');
         }
 
-        // Stdout sentinel `-` must not trigger a false-positive run-by-itself mutation
+        // Stdout sentinel `-`, non-colliding wget `--reject`, and remote args after ssh host must not false-positive
         for (const safeCmd of [
           'curl -D - -c - --stderr - https://example.com',
           'wget -O - -o - --save-cookies=- https://example.com',
+          'wget -O - --reject html https://example.com',
+          `ssh user@example.com echo -E ${target}`,
         ]) {
           const res = await gate.evaluate({
             sessionId: 'sess_fetch_stdout',
@@ -609,11 +627,54 @@ describe('product-reach, never-run, commandPrefix, non-owner, ReDoS & source-scr
             command: safeCmd,
             mode: 'just-vibes',
           });
-          expect(res.action, `stdout sentinel "${safeCmd}" must not false-positive`).toBe('allow');
+          expect(res.action, `safe command "${safeCmd}" must not false-positive`).toBe('allow');
         }
       } finally {
         if (origHome === undefined) delete process.env['HOME'];
         else process.env['HOME'] = origHome;
+      }
+    });
+  });
+
+  test('ssh/slogin/autossh -I (PKCS#11 dlopen) and sftp -b (batch escape) are blocked by product-reach while benign ssh/sftp remain allowed', async () => {
+    await withTempWorkspace('gv-ssh-i-sftp-b-', async (ws, homeDir) => {
+      const gvHome = join(homeDir, '.goodvibes');
+      for (const blockedCmd of [
+        'ssh -I /tmp/pkcs11.so user@example.com',
+        'ssh -4I /tmp/pkcs11.so user@example.com',
+        'ssh -4I/tmp/pkcs11.so user@example.com',
+        'slogin -I /tmp/pkcs11.so user@example.com',
+        'slogin -6I/tmp/pkcs11.so user@example.com',
+        'autossh -M 0 -I /tmp/pkcs11.so user@example.com',
+        'autossh -M 0 -4I/tmp/pkcs11.so user@example.com',
+        'sftp -b /tmp/batch.txt user@example.com',
+        'sftp -4b /tmp/batch.txt user@example.com',
+        'sftp -4b/tmp/batch.txt user@example.com',
+        'sftp -B 4096 -b /tmp/batch.txt user@example.com',
+      ]) {
+        const res = reachesProductPastGate({
+          toolName: 'exec',
+          workspaceRoot: ws,
+          command: blockedCmd,
+          goodvibesHomes: [gvHome],
+          env: { HOME: homeDir },
+        });
+        expect(res.reachesProduct, `"${blockedCmd}" must be blocked`).toBe(true);
+      }
+
+      for (const safeCmd of [
+        'ssh -4 -p 2222 user@example.com',
+        'ssh -b 192.168.1.2 -p 2222 user@example.com',
+        'sftp -B 32768 -P 2222 user@example.com',
+      ]) {
+        const res = reachesProductPastGate({
+          toolName: 'exec',
+          workspaceRoot: ws,
+          command: safeCmd,
+          goodvibesHomes: [gvHome],
+          env: { HOME: homeDir },
+        });
+        expect(res.reachesProduct, `"${safeCmd}" must not false-positive`).toBe(false);
       }
     });
   });

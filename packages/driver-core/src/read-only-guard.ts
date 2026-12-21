@@ -56,6 +56,7 @@ export function isPathWithinAnyBindRoot(
   candidatePath: string,
   roots: readonly string[] | undefined,
   baseDir?: string,
+  rootsBaseDir: string | undefined = baseDir,
 ): boolean {
   if (!roots || roots.length === 0) return false;
   const trimmedCandidate = candidatePath.trim();
@@ -65,8 +66,8 @@ export function isPathWithinAnyBindRoot(
   for (const rawRoot of roots) {
     const trimmedRoot = typeof rawRoot === 'string' ? rawRoot.trim() : '';
     if (!trimmedRoot) continue;
-    const rootAbs = baseDir ? resolve(baseDir, trimmedRoot) : resolve(trimmedRoot);
-    const rootCanon = canonicalizeBindRootBestEffort(trimmedRoot, baseDir);
+    const rootAbs = rootsBaseDir ? resolve(rootsBaseDir, trimmedRoot) : resolve(trimmedRoot);
+    const rootCanon = canonicalizeBindRootBestEffort(trimmedRoot, rootsBaseDir);
     if (
       isBindPathAtOrInside(rootCanon, candCanon)
       || isBindPathAtOrInside(rootAbs, candAbs)
@@ -224,6 +225,38 @@ const NESTED_PATCH_TEXT_KEYS = [
   'body',
   'value',
 ] as const;
+const PATCH_OBJECT_PATH_KEYS = [
+  'path',
+  'file_path',
+  'filePath',
+  'filepath',
+  'file',
+  'target',
+  'targetPath',
+  'target_path',
+  'old_path',
+  'new_path',
+  'oldPath',
+  'newPath',
+  'from',
+  'to',
+  'source',
+  'src',
+  'destination',
+  'dest',
+  'uri',
+  'fileUri',
+  'file_uri',
+  'notebook_path',
+  'notebookPath',
+] as const;
+const PATCH_OBJECT_PATH_ARRAY_KEYS = [
+  'paths',
+  'files',
+  'targets',
+  'targetPaths',
+  'target_paths',
+] as const;
 
 function expandCandidatePathForms(rawPath: string, homeDir: string): string[] {
   const trimmed = rawPath.trim();
@@ -270,16 +303,22 @@ export function evaluateReadOnlyWorkspaceRootDeny(
   input: ReadOnlyWorkspaceRootDenyInput,
 ): string | undefined {
   if (!input.readOnlyWorkspaceRoots || input.readOnlyWorkspaceRoots.length === 0) return undefined;
-  const validRoRoots: string[] = [];
+  const wsAbs = resolve(input.workspaceRoot);
+  const anchoredRoRoots: string[] = [];
+  const addAnchoredRoRoot = (p: string): void => {
+    if (p && !anchoredRoRoots.includes(p)) anchoredRoRoots.push(p);
+  };
   for (const rawRoot of input.readOnlyWorkspaceRoots) {
     if (typeof rawRoot !== 'string') continue;
     if (rawRoot.includes('\0')) {
       return `Blocked ${input.toolName}: invalid readOnlyWorkspaceRoots entry contains NUL byte`;
     }
     const trimmed = rawRoot.trim();
-    if (trimmed) validRoRoots.push(trimmed);
+    if (!trimmed) continue;
+    addAnchoredRoRoot(resolve(wsAbs, trimmed));
+    addAnchoredRoRoot(canonicalizeBindRootBestEffort(trimmed, wsAbs));
   }
-  if (validRoRoots.length === 0) return undefined;
+  if (anchoredRoRoots.length === 0) return undefined;
 
   const normAcpKind = typeof input.acpKind === 'string' ? input.acpKind.trim().toLowerCase() : '';
   const isMutating =
@@ -306,9 +345,11 @@ export function evaluateReadOnlyWorkspaceRootDeny(
   let hasPatchPayload = false;
   let unverifiableReason: string | undefined;
 
+  let patchTargetsSeen = 0;
   const addExplicitPatchTarget = (p: string): void => {
     const trimmed = p.trim();
     if (!trimmed) return;
+    patchTargetsSeen += 1;
     nonMetaStringValues.add(trimmed);
     if (!explicitPatchTargets.includes(trimmed)) explicitPatchTargets.push(trimmed);
   };
@@ -374,6 +415,47 @@ export function evaluateReadOnlyWorkspaceRootDeny(
       return 0;
     };
 
+    const extractPatchObjectPaths = (node: unknown, depth: number): number => {
+      if (depth > 4 || node === null || node === undefined) return 0;
+      if (Array.isArray(node)) {
+        let total = 0;
+        for (const item of node) {
+          if (isPlainObj(item) || Array.isArray(item)) {
+            total += extractPatchObjectPaths(item, depth + 1);
+          }
+        }
+        return total;
+      }
+      if (!isPlainObj(node)) return 0;
+      let total = 0;
+      for (const pathKey of PATCH_OBJECT_PATH_KEYS) {
+        if (!Object.hasOwn(node, pathKey)) continue;
+        const pv = node[pathKey];
+        if (typeof pv === 'string' && pv.trim()) {
+          addExplicitPatchTarget(pv);
+          total += 1;
+        }
+      }
+      for (const arrKey of PATCH_OBJECT_PATH_ARRAY_KEYS) {
+        if (!Object.hasOwn(node, arrKey)) continue;
+        const av = node[arrKey];
+        if (!Array.isArray(av)) continue;
+        for (const item of av) {
+          if (typeof item === 'string' && item.trim()) {
+            addExplicitPatchTarget(item);
+            total += 1;
+          }
+        }
+      }
+      for (const [k, v] of Object.entries(node)) {
+        if (PATCH_PAYLOAD_KEY_SET.has(k)) continue;
+        if (isPlainObj(v) || Array.isArray(v)) {
+          total += extractPatchObjectPaths(v, depth + 1);
+        }
+      }
+      return total;
+    };
+
     const inspectPatchObject = (
       pObj: Readonly<Record<string, unknown>>,
       keyLabel: string,
@@ -383,16 +465,10 @@ export function evaluateReadOnlyWorkspaceRootDeny(
         unverifiableReason ??= `Patch payload "${keyLabel}" exceeded nesting depth limit in ${input.toolName}`;
         return 0;
       }
-      const beforePatchCount = explicitPatchTargets.length;
-      const beforeStringsCount = nonMetaStringValues.size;
+      const beforePatchSeen = patchTargetsSeen;
       inspectNode(pObj, pDepth);
-      let subCount = explicitPatchTargets.length - beforePatchCount;
-      let sawStringField = nonMetaStringValues.size > beforeStringsCount;
-      for (const [ok, ov] of Object.entries(pObj)) {
-        if (!CWD_META_KEYS.has(ok) && typeof ov === 'string' && ov.trim()) {
-          sawStringField = true;
-        }
-      }
+      extractPatchObjectPaths(pObj, pDepth);
+      let subCount = patchTargetsSeen - beforePatchSeen;
       for (const textKey of NESTED_PATCH_TEXT_KEYS) {
         if (PATCH_PAYLOAD_KEY_SET.has(textKey)) continue;
         if (!Object.hasOwn(pObj, textKey) || pObj[textKey] === undefined || pObj[textKey] === null) continue;
@@ -405,10 +481,10 @@ export function evaluateReadOnlyWorkspaceRootDeny(
           subCount += inspectPatchValue(tv, `${keyLabel}.${textKey}`, pDepth + 1, false);
         }
       }
-      if (subCount === 0 && !sawStringField) {
+      if (subCount === 0) {
         unverifiableReason ??= `Unverifiable object entry lacking target paths in "${keyLabel}" for ${input.toolName}`;
       }
-      return subCount + (sawStringField ? 1 : 0);
+      return subCount;
     };
 
     const inspectNode = (node: unknown, depth: number): void => {
@@ -553,7 +629,7 @@ export function evaluateReadOnlyWorkspaceRootDeny(
     const forms = expandCandidatePathForms(target, homeDir);
     for (const form of forms) {
       for (const baseDir of baseDirs) {
-        if (isPathWithinAnyBindRoot(form, validRoRoots, baseDir)) {
+        if (isPathWithinAnyBindRoot(form, anchoredRoRoots, baseDir, wsAbs)) {
           return `Blocked ${input.toolName}: target "${target}" is inside readOnlyWorkspaceRoots`;
         }
       }
@@ -565,7 +641,7 @@ export function evaluateReadOnlyWorkspaceRootDeny(
   if (explicitTargets.length === 0) {
     if (!isPureReadOnlyPermGrant) {
       for (const baseDir of baseDirs) {
-        if (isPathWithinAnyBindRoot(baseDir, validRoRoots, input.workspaceRoot)) {
+        if (isPathWithinAnyBindRoot(baseDir, anchoredRoRoots, wsAbs, wsAbs)) {
           return `Blocked ${input.toolName}: working directory "${baseDir}" is inside readOnlyWorkspaceRoots`;
         }
       }

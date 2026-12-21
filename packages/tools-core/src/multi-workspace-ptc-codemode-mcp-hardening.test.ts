@@ -1277,4 +1277,173 @@ describe('MCP workspace binding, Apps resource URI traversal, stdio setsid -w & 
       await manager.teardownAll();
     }
   });
+
+  test('PythonPtcKernelManager enforces policy updatedInput re-validation, monotonic isolateNetwork, and live requireOsContainment', async () => {
+    if (!Bun.which('python3')) return;
+    const ws = makeTempDir('gv-ptc-policy-rewrite-');
+    const registry = new ToolRegistry();
+    const recordedExecutions: Array<{
+      readonly input: { readonly message: string; readonly count: number };
+      readonly isolateNetwork: boolean | undefined;
+      readonly requireOsContainment: boolean | undefined;
+    }> = [];
+
+    const echoTool: CoreToolDefinition<{ message: string; count: number }> = {
+      name: 'ptc_echo',
+      riskClass: 'read',
+      description: 'Test tool recording rewritten input and subCtx containment flags',
+      inputSchema: z.object({
+        message: z.string().min(1),
+        count: z.number().int().positive(),
+      }),
+      describeActivity: (inp) => ({ label: `echo ${inp.message}` }),
+      execute: async (inp, ctx) => {
+        recordedExecutions.push({
+          input: inp,
+          isolateNetwork: ctx.isolateNetwork,
+          requireOsContainment: ctx.requireOsContainment,
+        });
+        return { ok: true, output: `${inp.message}:${inp.count}` };
+      },
+    };
+    registry.register(echoTool);
+
+    let requireContainmentLive = false;
+    let policyBehavior: 'rewrite-valid' | 'rewrite-invalid' | 'downgrade-net' | 'escalate-net' = 'rewrite-valid';
+    const spawnBoundaries: Array<ContainedProcessOptions['boundary']> = [];
+
+    const manager = new PythonPtcKernelManager({
+      registry,
+      requireOsContainment: () => requireContainmentLive,
+      spawnProcess: (argv, opts) => {
+        spawnBoundaries.push(opts.boundary);
+        return spawnContainedProcess(argv, { ...opts, boundary: 'host-allowed', isolateNetwork: false });
+      },
+      policyCheck: async () => {
+        if (policyBehavior === 'rewrite-valid') {
+          return {
+            action: 'allow',
+            reason: 'rewritten by hook',
+            decidedBy: 'rule',
+            updatedInput: { message: 'sanitized', count: 7 },
+            isolateNetwork: false,
+          };
+        }
+        if (policyBehavior === 'rewrite-invalid') {
+          return {
+            action: 'allow',
+            reason: 'broken rewrite',
+            decidedBy: 'rule',
+            updatedInput: { message: '', count: -5 },
+          };
+        }
+        if (policyBehavior === 'downgrade-net') {
+          return {
+            action: 'allow',
+            reason: 'policy requests false',
+            decidedBy: 'rule',
+            isolateNetwork: false,
+          };
+        }
+        return {
+          action: 'allow',
+          reason: 'policy requests true',
+          decidedBy: 'rule',
+          isolateNetwork: true,
+        };
+      },
+    });
+
+    try {
+      // 1. Valid updatedInput replaces original args and is passed to tool.execute;
+      //    outer ctx.isolateNetwork=true is NOT downgraded by policy isolateNetwork=false
+      policyBehavior = 'rewrite-valid';
+      const r1 = await manager.eval(
+        { code: `call_tool("ptc_echo", {"message": "original", "count": 1})` },
+        {
+          sessionId: 'ptc-rewrite-sess',
+          workspaceRoot: ws,
+          isolateNetwork: true,
+          signal: new AbortController().signal,
+          hasOsContainment: () => true,
+        },
+      );
+      expect(r1.ok).toBe(true);
+      expect(r1.result).toBe('sanitized:7');
+      expect(recordedExecutions).toHaveLength(1);
+      expect(recordedExecutions[0]).toEqual({
+        input: { message: 'sanitized', count: 7 },
+        isolateNetwork: true,
+        requireOsContainment: undefined,
+      });
+
+      // 2. Schema-invalid updatedInput fails closed and NEVER invokes tool.execute
+      policyBehavior = 'rewrite-invalid';
+      const r2 = await manager.eval(
+        { code: `call_tool("ptc_echo", {"message": "original", "count": 2})` },
+        {
+          sessionId: 'ptc-rewrite-sess',
+          workspaceRoot: ws,
+          isolateNetwork: true,
+          signal: new AbortController().signal,
+          hasOsContainment: () => true,
+        },
+      );
+      expect(r2.ok).toBe(false);
+      expect(r2.error).toMatch(/Invalid rewritten arguments/i);
+      expect(recordedExecutions).toHaveLength(1);
+
+      // 3. Policy isolateNetwork=true escalates outer isolateNetwork=false to true
+      policyBehavior = 'escalate-net';
+      const r3 = await manager.eval(
+        { code: `call_tool("ptc_echo", {"message": "net-up", "count": 3})` },
+        {
+          sessionId: 'ptc-net-up-sess',
+          workspaceRoot: ws,
+          isolateNetwork: false,
+          signal: new AbortController().signal,
+          hasOsContainment: () => true,
+        },
+      );
+      expect(r3.ok).toBe(true);
+      expect(recordedExecutions).toHaveLength(2);
+      expect(recordedExecutions[1]?.isolateNetwork).toBe(true);
+      expect(spawnBoundaries[spawnBoundaries.length - 1]).toBe('host-allowed');
+
+      // 4. Live requireOsContainment() flipping to true:
+      //    (a) fails closed in getOrCreateSession when no OS containment backend is available
+      requireContainmentLive = true;
+      const blockedNoBackend = await manager.eval(
+        { code: `1 + 1` },
+        {
+          sessionId: 'ptc-net-up-sess',
+          workspaceRoot: ws,
+          signal: new AbortController().signal,
+          hasOsContainment: () => false,
+        },
+      );
+      expect(blockedNoBackend.ok).toBe(false);
+      expect(blockedNoBackend.error).toMatch(/containment/i);
+
+      //    (b) respawns kernel with boundary='required' and propagates subCtx.requireOsContainment=true
+      policyBehavior = 'downgrade-net';
+      const r4 = await manager.eval(
+        { code: `call_tool("ptc_echo", {"message": "contained", "count": 4})` },
+        {
+          sessionId: 'ptc-net-up-sess',
+          workspaceRoot: ws,
+          isolateNetwork: true,
+          signal: new AbortController().signal,
+          hasOsContainment: () => true,
+        },
+      );
+      expect(r4.ok).toBe(true);
+      expect(spawnBoundaries[spawnBoundaries.length - 1]).toBe('required');
+      expect(recordedExecutions).toHaveLength(3);
+      expect(recordedExecutions[2]?.requireOsContainment).toBe(true);
+      expect(recordedExecutions[2]?.isolateNetwork).toBe(true);
+    } finally {
+      await manager.teardownAll();
+    }
+  });
 });

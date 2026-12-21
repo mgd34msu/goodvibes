@@ -353,7 +353,18 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       expect(paired.ok).toBe(true);
       const devToken = paired.result!.bearerToken;
 
-      // Non-admin device creates a session requesting `yolo` while global is `yolo`
+      // Owner creates a session requesting `yolo` while global is `yolo`
+      const ownerSess = await callRpc<{ id: string }>(daemon.url, daemon.token, 'session.create', {
+        projectId: proj.id,
+        title: 'Owner Yolo Session',
+        permissionMode: 'yolo',
+      });
+      expect(ownerSess.ok).toBe(true);
+      const ownerSid = ownerSess.result!.id;
+      expect(daemon.engine.getSessionOverrides(ownerSid)?.permissionMode).toBe('yolo');
+
+      // Non-admin device creates a session requesting `yolo` while global is `yolo`:
+      // monotonic non-owner posture clamps non-admin devices to `jev-decides` with turnInputParty='other'
       const devSess = await callRpc<{ id: string }>(daemon.url, devToken, 'session.create', {
         projectId: proj.id,
         title: 'Dev Yolo Session',
@@ -361,7 +372,8 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       });
       expect(devSess.ok).toBe(true);
       const devSid = devSess.result!.id;
-      expect(daemon.engine.getSessionOverrides(devSid)?.permissionMode).toBe('yolo');
+      expect(daemon.engine.getSessionOverrides(devSid)?.permissionMode).toBe('jev-decides');
+      expect(daemon.engine.getSessionOverrides(devSid)?.turnInputParty?.party).toBe('other');
 
       // Peer link with `just-vibes` ceiling creates a session while global is `yolo`
       const peerLink = await callRpc<{ bearerToken: string }>(daemon.url, daemon.token, 'peers.createLink', {
@@ -378,9 +390,12 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       expect(peerSess.ok).toBe(true);
       const peerSid = peerSess.result!.id;
       expect(daemon.engine.getSessionOverrides(peerSid)?.permissionMode).toBe('just-vibes');
+      expect(daemon.engine.getSessionOverrides(peerSid)?.turnInputParty?.party).toBe('other');
 
       // Owner globally locks down the daemon to `plan`
       expect((await callRpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'plan' })).ok).toBe(true);
+      expect(daemon.engine.getSessionOverrides(ownerSid)?.permissionMode).toBe('plan');
+      expect(daemon.engine.getSessionOverrides(ownerSid)?.autonomyLevel).toBe('off');
       expect(daemon.engine.getSessionOverrides(devSid)?.permissionMode).toBe('plan');
       expect(daemon.engine.getSessionOverrides(devSid)?.autonomyLevel).toBe('off');
       expect(daemon.engine.getSessionOverrides(peerSid)?.permissionMode).toBe('plan');
@@ -401,13 +416,15 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       });
       expect(gateRes.allowed).toBe(false);
 
-      // Owner switches global back to `yolo`: peer session MUST stay clamped at `just-vibes`
+      // Owner switches global back to `yolo`: owner session restores `yolo`, peer stays clamped at `just-vibes`, non-admin stays clamped at `jev-decides`
       expect((await callRpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'yolo' })).ok).toBe(true);
+      expect(daemon.engine.getSessionOverrides(ownerSid)?.permissionMode).toBe('yolo');
       expect(daemon.engine.getSessionOverrides(peerSid)?.permissionMode).toBe('just-vibes');
-      expect(daemon.engine.getSessionOverrides(devSid)?.permissionMode).toBe('yolo');
+      expect(daemon.engine.getSessionOverrides(devSid)?.permissionMode).toBe('jev-decides');
 
       // Lockdown via `autonomy.set({ level: 'off' })` also clamps immediately
       expect((await callRpc(daemon.url, daemon.token, 'autonomy.set', { level: 'off' })).ok).toBe(true);
+      expect(daemon.engine.getSessionOverrides(ownerSid)?.permissionMode).toBe('plan');
       expect(daemon.engine.getSessionOverrides(devSid)?.permissionMode).toBe('plan');
       expect(daemon.engine.getSessionOverrides(peerSid)?.permissionMode).toBe('plan');
     } finally {

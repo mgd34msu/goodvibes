@@ -1925,7 +1925,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(decision.reason ? { reason: decision.reason } : {}),
               ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}),
               ...(decision.additionalContext ? { additionalContext: decision.additionalContext } : {}),
-              ...(decision.isolateNetwork !== undefined ? { isolateNetwork: decision.isolateNetwork } : {}),
+              ...(decision.isolateNetwork === true ? { isolateNetwork: true } : {}),
             };
           };
           let skillsDeltaBlock = '';
@@ -2487,7 +2487,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         secretValuesProvider,
         judgmentPort: live.currentJudgmentPort,
         requireOsContainment: policy.requiresOsContainment(),
-        ...(gate.isolateNetwork !== undefined ? { isolateNetwork: gate.isolateNetwork } : {}),
+        ...(gate.isolateNetwork === true ? { isolateNetwork: true } : {}),
       });
     } catch (execErr) {
       snapshotWorkflowRunExposure(context.runId, sess.id, toolLineage);

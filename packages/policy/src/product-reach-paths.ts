@@ -504,12 +504,14 @@ export const RUNS_MORE_CODE_ASSIGN_RE = new RegExp(`(?:^|[\\s;|&(\`'"'])(?:${RUN
 export const SSH_EXEC_OPT_VAL_RE = /^\s*(?:LocalCommand|PermitLocalCommand|ProxyCommand|RemoteCommand|ProxyJump|KnownHostsCommand|Include|PKCS11Provider|SecurityKeyProvider)(?:\s*=|\s+)/i;
 const SSH_HEAD_RE = /\b(?:ssh|mosh|autossh|slogin|scp|sftp)\b/i;
 const SSH_EXEC_OPT_TAIL_RE = /(?:(?:^|\s)-[a-zA-Z0-9]*o\s*["']?(?:LocalCommand|PermitLocalCommand|ProxyCommand|RemoteCommand|ProxyJump|KnownHostsCommand|Include|PKCS11Provider|SecurityKeyProvider)|(?:^|[\s@\[])(?:localhost\.?|127\.\d{1,3}(?:\.\d{1,3}){0,3}|0\.0\.0\.0|::1|::ffff:127\.\d+\.\d+\.\d+)(?=$|[\s:\]/"']))/i;
-const SSH_CONFIG_FILE_TAIL_RE = /(?:^|\s)-[a-zA-Z0-9]*[FJ](?:\s|\S)/;
+const SSH_CONFIG_FILE_TAIL_RE = /(?:^|\s)-[a-zA-Z0-9]*[FJI](?:\s|\S)/;
+const SFTP_EXEC_TAIL_RE = /(?:^|\s)-[a-zA-Z0-9]*[SDb](?:\s|\S)/;
+const SCP_EXEC_TAIL_RE = /(?:^|\s)-[a-zA-Z0-9]*[SD](?:\s|\S)/;
 export function hasSshExecOptText(text: string): boolean {
   return lineHasOrderedMatch(text, SSH_HEAD_RE, SSH_EXEC_OPT_TAIL_RE);
 }
 export function hasSshConfigFileText(text: string): boolean {
-  return lineHasOrderedMatch(text, SSH_HEAD_RE, SSH_CONFIG_FILE_TAIL_RE);
+  return lineHasOrderedMatch(text, SSH_HEAD_RE, SSH_CONFIG_FILE_TAIL_RE) || lineHasOrderedMatch(text, /\bsftp\b/i, SFTP_EXEC_TAIL_RE) || lineHasOrderedMatch(text, /\bscp\b/i, SCP_EXEC_TAIL_RE);
 }
 export const PROC_SECRETS_RE = /\/proc\/(?:\d+|self|thread-self)\/(?:environ|cmdline|mem|maps|root(?:\/|$)|fd(?:\/|$))/i;
 const DOCKER_HEAD_RE = /\b(?:docker|podman|nerdctl|finch)\b/i;

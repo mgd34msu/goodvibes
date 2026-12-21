@@ -1342,6 +1342,68 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     expect(daemon.sink.listExposures().some((e) => e.sessionId === sSumm.id && e.surface === 'session.branch.summarize')).toBe(true);
     await warmOwnerTurn(sSumm.id);
     expect(nativeDriver.startCount).toBeGreaterThan(startsBeforeSumm);
+
+    // 5. session.create by non-admin device and OIDC editor -> non-owner posture + taint + reclamped ceiling
+    const devCreated = (await callRpc<{ id: string }>(daemon.url, devAuth, 'session.create', {
+      projectId: projA.id,
+      title: 'Device Created Untrusted Session',
+      driverId: 'native',
+      model: 'openai/gpt-4.1',
+    })).body.result!;
+    expect(daemon.engine.getSessionOverrides(devCreated.id)?.turnInputParty?.party).toBe('other');
+    expect(daemon.engine.getSessionOverrides(devCreated.id)?.permissionMode).toBe('jev-decides');
+    expect(readSessionCeiling(daemon.sink, devCreated.id)?.permissionCeiling).toBe('jev-decides');
+    expect(daemon.sink.listExposures().some((e) => e.sessionId === devCreated.id && e.surface === 'session.create')).toBe(true);
+
+    const editorCreated = (await callRpc<{ id: string }>(daemon.url, editorAuth, 'session.create', {
+      projectId: projA.id,
+      title: 'Editor Created Session',
+      driverId: 'native',
+      model: 'openai/gpt-4.1',
+    })).body.result!;
+    expect(daemon.engine.getSessionOverrides(editorCreated.id)?.turnInputParty?.party).toBe('other');
+    expect(daemon.sink.listExposures().some((e) => e.sessionId === editorCreated.id && e.surface === 'session.create')).toBe(true);
+
+    // 6. queue.delete rejects missing/closed sessions and applies non-owner posture + cached driver eviction
+    const missingQDel = await callRpc(daemon.url, ownerAuth, 'queue.delete', {
+      sessionId: 'sess_does_not_exist',
+      itemId: 'q_none',
+    });
+    expect(missingQDel.body.ok).toBe(false);
+
+    const sQueueClosed = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
+      projectId: projA.id,
+      title: 'ClosedQueueSess',
+      driverId: 'native',
+    })).body.result!;
+    const curClosed = daemon.sink.getSession(sQueueClosed.id)!;
+    daemon.sink.commit([{ sessionId: sQueueClosed.id, event: { type: 'session.updated', session: { ...curClosed, status: 'closed' } } }]);
+    const closedQDel = await callRpc(daemon.url, ownerAuth, 'queue.delete', {
+      sessionId: sQueueClosed.id,
+      itemId: 'q_closed',
+    });
+    expect(closedQDel.body.ok).toBe(false);
+
+    const sQueueDel = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
+      projectId: projA.id,
+      title: 'QueueDelPostureSess',
+      driverId: 'native',
+      model: 'openai/gpt-4.1',
+    })).body.result!;
+    await warmOwnerTurn(sQueueDel.id);
+    const startsBeforeQDel = nativeDriver.startCount;
+    const devQDel = await callRpc<{ ok: boolean; deleted: boolean }>(daemon.url, devAuth, 'queue.delete', {
+      sessionId: sQueueDel.id,
+      itemId: 'nonexistent-queue-item',
+    });
+    expect(devQDel.body.ok).toBe(true);
+    expect(devQDel.body.result?.deleted).toBe(false);
+    expect(daemon.engine.getSessionOverrides(sQueueDel.id)?.turnInputParty?.party).toBe('other');
+    expect(daemon.engine.getSessionOverrides(sQueueDel.id)?.permissionMode).toBe('jev-decides');
+    expect(readSessionCeiling(daemon.sink, sQueueDel.id)?.permissionCeiling).toBe('jev-decides');
+    expect(daemon.sink.listExposures().some((e) => e.sessionId === sQueueDel.id && e.surface === 'queue.delete')).toBe(true);
+    await warmOwnerTurn(sQueueDel.id);
+    expect(nativeDriver.startCount).toBeGreaterThan(startsBeforeQDel);
   });
 
   test('room-bound guest cannot enumerate or access sibling rooms sharing the same sessionId via rooms.list or rooms.get', async () => {
@@ -1406,7 +1468,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     const getSibling = await callRpc(daemon.url, roomGuestAuth, 'rooms.get', { roomId: roomB.id });
     expect(getSibling.status).toBe(403);
 
-    // Session-only guest (no roomId) still sees session rooms
+    // Session-only guest (no roomId) MUST NOT enumerate or access rooms attached to the session
     const sessShare = (await callRpc<{ token: string }>(daemon.url, ownerAuth, 'share.create', {
       sessionId: sess.id,
       role: 'view',
@@ -1421,8 +1483,11 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     const sessGuestAuth = { cookie: sessGuestCookie, origin: daemon.url };
     const sessListRes = await callRpc<{ rooms: Array<{ id: string }> }>(daemon.url, sessGuestAuth, 'rooms.list', {});
     expect(sessListRes.body.ok).toBe(true);
-    const sessListedIds = (sessListRes.body.result?.rooms ?? []).map((r) => r.id);
-    expect(sessListedIds).toContain(roomA.id);
-    expect(sessListedIds).toContain(roomB.id);
+    expect(sessListRes.body.result?.rooms ?? []).toEqual([]);
+
+    const sessGetRoomA = await callRpc(daemon.url, sessGuestAuth, 'rooms.get', { roomId: roomA.id });
+    expect(sessGetRoomA.status).toBe(403);
+    const sessGetRoomB = await callRpc(daemon.url, sessGuestAuth, 'rooms.get', { roomId: roomB.id });
+    expect(sessGetRoomB.status).toBe(403);
   });
 });

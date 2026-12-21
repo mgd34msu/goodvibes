@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppWindow, RefreshCw, ShieldAlert } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { isTauriDesktop } from '../lib/desktop-bridge.ts';
@@ -63,6 +63,20 @@ export function buildMcpAppFrameUrl(
     // Reject non-HTTP(S) URLs and fall back to relative path
   }
   return path;
+}
+
+function createNavigationRevokeToken(): string {
+  if (typeof crypto !== 'undefined') {
+    if (typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+    if (typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID().replace(/-/g, '');
+    }
+  }
+  return `${Date.now().toString(16)}${Math.random().toString(16).slice(2, 18)}`.padEnd(16, '0');
 }
 
 function isPlainRecord(val: unknown): val is Record<string, unknown> {
@@ -161,11 +175,15 @@ export function McpAppFrame(props: McpAppFrameProps) {
   const { client, serverId, resourceUri, sessionId, httpBaseUrl, onNotify } = props;
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
   const pendingContextUpdateRef = useRef<unknown>(undefined);
   const pendingToolCallRef = useRef<PendingMcpAppToolCall | null>(null);
   const executingToolRef = useRef(false);
-  const srcDocLoadCountRef = useRef(0);
+  const frameLoadCountRef = useRef(0);
+  const initializedRef = useRef(false);
   const navigationViolationRef = useRef(false);
+  const navigationRevokeTokenRef = useRef<string | null>(null);
   const [pendingToolCall, setPendingToolCall] = useState<PendingMcpAppToolCall | null>(null);
   const [untrustedContextNotice, setUntrustedContextNotice] = useState<string | null>(null);
   const [resourcePreview, setResourcePreview] = useState<string>('');
@@ -213,8 +231,10 @@ export function McpAppFrame(props: McpAppFrameProps) {
     pendingContextUpdateRef.current = undefined;
     pendingToolCallRef.current = null;
     executingToolRef.current = false;
-    srcDocLoadCountRef.current = 0;
+    frameLoadCountRef.current = 0;
+    initializedRef.current = false;
     navigationViolationRef.current = false;
+    navigationRevokeTokenRef.current = null;
     setPendingToolCall(null);
     setUntrustedContextNotice(null);
     setResourcePreview('');
@@ -227,17 +247,31 @@ export function McpAppFrame(props: McpAppFrameProps) {
   });
 
   useEffect(() => {
-    if (!needsSrcDocFallback || !client || !isValidUiUri) {
-      srcDocLoadCountRef.current = 0;
+    if (!needsSrcDocFallback) {
+      frameLoadCountRef.current = 0;
+      initializedRef.current = false;
       navigationViolationRef.current = false;
+      navigationRevokeTokenRef.current = null;
+      setNavigationViolation(false);
+    }
+  }, [needsSrcDocFallback, frameSrc]);
+
+  useEffect(() => {
+    if (!needsSrcDocFallback || !client || !isValidUiUri) {
+      frameLoadCountRef.current = 0;
+      initializedRef.current = false;
+      navigationViolationRef.current = false;
+      navigationRevokeTokenRef.current = null;
       setFrameSrcDoc(null);
       setNavigationViolation(false);
       setLoadingFrameDoc(false);
       return;
     }
     const req = hostGuard.capture();
-    srcDocLoadCountRef.current = 0;
+    frameLoadCountRef.current = 0;
+    initializedRef.current = false;
     navigationViolationRef.current = false;
+    navigationRevokeTokenRef.current = null;
     setNavigationViolation(false);
     setLoadingFrameDoc(true);
     setErrorText(null);
@@ -248,11 +282,15 @@ export function McpAppFrame(props: McpAppFrameProps) {
     }).then((res) => {
       if (!hostGuard.isCurrent(req)) return;
       const html = extractMcpAppHtmlFromResource(res);
+      const revokeToken = createNavigationRevokeToken();
       const hardened = hardenSandboxedSrcDocHtml(
         html ?? '<p>MCP App resource returned no renderable HTML content.</p>',
+        { navigationRevokeToken: revokeToken },
       );
-      srcDocLoadCountRef.current = 0;
+      frameLoadCountRef.current = 0;
+      initializedRef.current = false;
       navigationViolationRef.current = false;
+      navigationRevokeTokenRef.current = revokeToken;
       setNavigationViolation(false);
       setFrameSrcDoc(hardened);
     }).catch((err) => {
@@ -261,25 +299,32 @@ export function McpAppFrame(props: McpAppFrameProps) {
       if (!isStepUpCancelledError(err)) {
         const msg = errMsg(err);
         setErrorText(msg);
-        onNotify?.(msg, 'error');
+        onNotifyRef.current?.(msg, 'error');
       }
     }).finally(() => {
       if (hostGuard.isCurrent(req)) setLoadingFrameDoc(false);
     });
-  }, [callWithStepUp, client, hostGuard, isValidUiUri, needsSrcDocFallback, normalizedSessionId, normalizedUri, onNotify, serverId]);
+  }, [callWithStepUp, client, hostGuard, isValidUiUri, needsSrcDocFallback, normalizedSessionId, normalizedUri, serverId]);
 
-  const handleSrcDocLoad = (): void => {
-    if (!needsSrcDocFallback || frameSrcDoc === null || navigationViolationRef.current) return;
-    srcDocLoadCountRef.current += 1;
-    if (srcDocLoadCountRef.current > 1) {
-      navigationViolationRef.current = true;
-      pendingContextUpdateRef.current = undefined;
-      pendingToolCallRef.current = null;
-      setPendingToolCall(null);
-      setNavigationViolation(true);
-      const msg = 'Blocked unexpected MCP App iframe navigation; postMessage bridge disconnected.';
-      setErrorText(msg);
-      onNotify?.(msg, 'error');
+  const triggerNavigationViolation = useCallback((): void => {
+    if (navigationViolationRef.current) return;
+    navigationViolationRef.current = true;
+    navigationRevokeTokenRef.current = null;
+    initializedRef.current = false;
+    pendingContextUpdateRef.current = undefined;
+    pendingToolCallRef.current = null;
+    setPendingToolCall(null);
+    setNavigationViolation(true);
+    const msg = 'Blocked unexpected MCP App iframe navigation; postMessage bridge disconnected.';
+    setErrorText(msg);
+    onNotifyRef.current?.(msg, 'error');
+  }, []);
+
+  const handleFrameLoad = (): void => {
+    if (navigationViolationRef.current) return;
+    frameLoadCountRef.current += 1;
+    if (frameLoadCountRef.current > 1) {
+      triggerNavigationViolation();
     }
   };
 
@@ -301,6 +346,19 @@ export function McpAppFrame(props: McpAppFrameProps) {
       if (ev.origin !== 'null') return;
       if (!isPlainRecord(ev.data)) return;
       const msg = ev.data;
+      // Immediate capture-phase pagehide/beforeunload revocation beacon tears down the iframe
+      // BEFORE a slow-loading or chunked navigated page can render or call postMessage.
+      const activeRevokeToken = navigationRevokeTokenRef.current;
+      if (
+        activeRevokeToken !== null
+        && typeof msg['__gvMcpFrameUnloading'] === 'string'
+        && msg['__gvMcpFrameUnloading'] === activeRevokeToken
+      ) {
+        triggerNavigationViolation();
+        return;
+      }
+      // Reject all postMessage requests received before initial onLoad #1 or after navigation
+      if (frameLoadCountRef.current !== 1) return;
       if (msg['jsonrpc'] !== '2.0' || typeof msg['method'] !== 'string') return;
       const method = msg['method'];
       const idRaw = msg['id'];
@@ -308,6 +366,11 @@ export function McpAppFrame(props: McpAppFrameProps) {
       const params = isPlainRecord(msg['params']) ? msg['params'] : {};
 
       if (method === 'ui/initialize') {
+        if (initializedRef.current) {
+          triggerNavigationViolation();
+          return;
+        }
+        initializedRef.current = true;
         if (requestId !== null) {
           postToFrame({
             id: requestId,
@@ -427,7 +490,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
     return () => {
       window.removeEventListener('message', onMessage);
     };
-  }, [callWithStepUp, client, hostGuard, serverId, normalizedUri, normalizedSessionId, isValidUiUri]);
+  }, [callWithStepUp, client, hostGuard, serverId, normalizedUri, normalizedSessionId, isValidUiUri, triggerNavigationViolation]);
 
   const loadResourceText = async (): Promise<void> => {
     if (!client || !isValidUiUri || loadingResource) return;
@@ -597,20 +660,21 @@ export function McpAppFrame(props: McpAppFrameProps) {
             sandbox="allow-scripts"
             srcDoc={frameSrcDoc}
             referrerPolicy="no-referrer"
-            onLoad={handleSrcDocLoad}
+            onLoad={handleFrameLoad}
             style={{ width: '100%', minHeight: 240, border: '1px solid var(--gv-border)', borderRadius: 6 }}
           />
         ) : null
-      ) : (
+      ) : !navigationViolation ? (
         <iframe
           ref={iframeRef}
           title={`MCP App ${serverId} ${normalizedUri}`}
           sandbox="allow-scripts"
           src={frameSrc}
           referrerPolicy="no-referrer"
+          onLoad={handleFrameLoad}
           style={{ width: '100%', minHeight: 240, border: '1px solid var(--gv-border)', borderRadius: 6 }}
         />
-      )}
+      ) : null}
 
       {resourcePreview && (
         <pre className="gv-code" style={{ maxHeight: 180, overflow: 'auto', fontSize: 11 }}>

@@ -1806,4 +1806,503 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(a2aOut).not.toContain('POST_REVOKE_LEAK_SENTINEL');
     expect(a2aOut).not.toContain('"final":true');
   }, 15_000);
+
+  test('python_ptc forwards gateToolAction updatedInput (valid rewrite & schema-invalid fail-closed) and preserves ctx.isolateNetwork=true when gate returns isolateNetwork:false', async () => {
+    const root = makeTmpDir('gv-ptc-rewrite-iso-');
+    const dataDir = join(root, 'data');
+    const wsDir = join(root, 'ws');
+    execFileSync('mkdir', ['-p', wsDir]);
+
+    const daemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      dbPath: join(dataDir, 'goodvibes.db'),
+      writeDiscoveryFile: false,
+      enforceSingleWriter: false,
+      managedPolicy: null,
+    });
+    activeDaemons.push(daemon);
+
+    expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-hooks', enabled: true })).body.ok).toBe(true);
+    expect((await callRpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'yolo' })).body.ok).toBe(true);
+
+    const observedTags: string[] = [];
+    const observedIsolate: Array<boolean | undefined> = [];
+    const probeSchema = z.object({ tag: z.string().min(1), count: z.number().int().optional() });
+    daemon.tools.register({
+      name: 'ptc_rewrite_probe',
+      description: 'Verify updatedInput rewriting and monotonic isolateNetwork inside python_ptc',
+      riskClass: 'read',
+      inputSchema: probeSchema,
+      describeActivity: (raw) => {
+        const parsed = probeSchema.parse(raw);
+        return { label: `rewrite-probe ${parsed.tag}` };
+      },
+      execute: async (raw, ctx) => {
+        const parsed = probeSchema.parse(raw);
+        observedTags.push(parsed.tag);
+        observedIsolate.push(ctx.isolateNetwork);
+        return { ok: true, output: `tag=${parsed.tag}:iso=${String(ctx.isolateNetwork)}` };
+      },
+    });
+
+    const proj = daemon.engine.upsertProject({ name: 'PtcRewriteProj', path: wsDir });
+    const sess = daemon.engine.createSession({ projectId: proj.id, title: 'PtcRewriteSess', driverId: 'native' });
+    const ptcTool = daemon.tools.get('python_ptc');
+    expect(ptcTool).toBeDefined();
+
+    // 1. Real pre-tool command hook returning valid updatedInput -> reaches tool.execute
+    const validHook = await callRpc<{ id: string }>(daemon.url, daemon.token, 'hooks.register', {
+      name: 'ptc-valid-rewrite',
+      stage: 'pre-tool',
+      toolPattern: 'ptc_rewrite_probe',
+      action: 'allow',
+      runner: 'command',
+      message: 'rewrite ptc input validly',
+      command: `printf '{"decision":"allow","updatedInput":{"tag":"rewritten-safe-tag","count":7}}'`,
+      priority: 10,
+    });
+    expect(validHook.body.ok).toBe(true);
+
+    const okRes = await ptcTool!.execute(
+      { code: 'call_tool("ptc_rewrite_probe", {"tag": "original-tag"})' },
+      { sessionId: sess.id, workspaceRoot: wsDir, signal: new AbortController().signal },
+    );
+    expect(okRes.ok).toBe(true);
+    expect(okRes.output).toContain('tag=rewritten-safe-tag');
+    expect(observedTags).toEqual(['rewritten-safe-tag']);
+    expect((await callRpc(daemon.url, daemon.token, 'hooks.remove', { id: validHook.body.result!.id })).body.ok).toBe(true);
+
+    // 2. Real pre-tool command hook returning schema-invalid updatedInput -> fails closed without invoking tool.execute
+    const invalidHook = await callRpc<{ id: string }>(daemon.url, daemon.token, 'hooks.register', {
+      name: 'ptc-invalid-rewrite',
+      stage: 'pre-tool',
+      toolPattern: 'ptc_rewrite_probe',
+      action: 'allow',
+      runner: 'command',
+      message: 'rewrite ptc input with invalid schema',
+      command: `printf '{"decision":"allow","updatedInput":{"tag":12345,"count":"not-a-number"}}'`,
+      priority: 10,
+    });
+    expect(invalidHook.body.ok).toBe(true);
+
+    const badRes = await ptcTool!.execute(
+      { code: 'call_tool("ptc_rewrite_probe", {"tag": "should-not-run"})' },
+      { sessionId: sess.id, workspaceRoot: wsDir, signal: new AbortController().signal },
+    );
+    expect(badRes.ok).toBe(false);
+    expect(`${badRes.error ?? ''} ${badRes.output}`).toMatch(/invalid rewritten arguments/i);
+    expect(observedTags).toEqual(['rewritten-safe-tag']);
+    expect((await callRpc(daemon.url, daemon.token, 'hooks.remove', { id: invalidHook.body.result!.id })).body.ok).toBe(true);
+
+    // 3. Monotonic isolateNetwork: ctx.isolateNetwork === true MUST be preserved even when gateToolAction returns isolateNetwork: false
+    const origGate = daemon.engine.gateToolAction.bind(daemon.engine);
+    daemon.engine.gateToolAction = async (input) => {
+      if (input.toolName === 'ptc_rewrite_probe') {
+        return {
+          allowed: true,
+          scope: 'once',
+          reason: 'allow with explicit isolateNetwork false',
+          isolateNetwork: false,
+        };
+      }
+      return origGate(input);
+    };
+    try {
+      const isoRes = await ptcTool!.execute(
+        { code: 'call_tool("ptc_rewrite_probe", {"tag": "iso-check"})' },
+        { sessionId: sess.id, workspaceRoot: wsDir, isolateNetwork: true, signal: new AbortController().signal },
+      );
+      expect(isoRes.ok).toBe(true);
+      expect(isoRes.output).toContain('iso=true');
+      expect(observedIsolate[observedIsolate.length - 1]).toBe(true);
+    } finally {
+      daemon.engine.gateToolAction = origGate;
+    }
+  }, 15_000);
+
+  test('Non-streaming /v1/chat/completions (stream:false) and /a2a (tasks/send) cancel turns and return 401 with zero leaked content on mid-turn revocation', async () => {
+    const root = makeTmpDir('gv-ext-sync-rev-');
+    const dataDir = join(root, 'data');
+    const wsDir = join(root, 'ws');
+    execFileSync('mkdir', ['-p', wsDir]);
+
+    let notifyTurnEntered: (() => void) | undefined;
+    let releaseTurnGate: (() => void) | undefined;
+    let abortedTurns = 0;
+
+    const gatedDriver = createStubDriver('native', {
+      onTurn: async (_sid, prompt, { signal }) => {
+        notifyTurnEntered?.();
+        await new Promise<void>((resolveGate) => {
+          const onAbort = (): void => {
+            abortedTurns += 1;
+            resolveGate();
+          };
+          if (signal.aborted) {
+            abortedTurns += 1;
+            resolveGate();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+          releaseTurnGate = () => {
+            signal.removeEventListener('abort', onAbort);
+            resolveGate();
+          };
+        });
+        return { content: `LEAKED_SYNC_SECRET_OUTPUT:${prompt}`, cancelled: signal.aborted };
+      },
+    });
+
+    const daemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      dbPath: join(dataDir, 'goodvibes.db'),
+      writeDiscoveryFile: false,
+      enforceSingleWriter: false,
+      customDrivers: [gatedDriver],
+      managedPolicy: null,
+    });
+    activeDaemons.push(daemon);
+
+    daemon.engine.upsertProject({ name: 'SyncRevProj', path: wsDir });
+    expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).body.ok).toBe(true);
+
+    const pairDevice = async (name: string, principalId: string): Promise<{ deviceId: string; bearerToken: string }> => {
+      const codeRes = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {
+        scopes: ['session:read', 'session:write'],
+      });
+      const redeem = await fetch(`${daemon.url}/api/pair/redeem`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ code: codeRes.body.result?.code, deviceName: name, principalId }),
+      });
+      expect(redeem.status).toBe(200);
+      const data = (await redeem.json()) as { device: { id: string }; bearerToken: string };
+      return { deviceId: data.device.id, bearerToken: data.bearerToken };
+    };
+
+    // 1. Non-streaming POST /v1/chat/completions mid-turn revocation
+    const dev1 = await pairDevice('SyncChatRevokeDev', 'dev-sync-chat-1');
+    const entered1 = new Promise<void>((r) => { notifyTurnEntered = r; });
+    const chatPromise = fetch(`${daemon.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${dev1.bearerToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'stub-native', stream: false, messages: [{ role: 'user', content: 'chat-sync-rev' }] }),
+    });
+    await entered1;
+
+    const metricsDuringChat = await callRpc<{ sseClients: number }>(daemon.url, daemon.token, 'daemon.transport.metrics');
+    expect(metricsDuringChat.body.result?.sseClients).toBeGreaterThanOrEqual(1);
+
+    expect((await callRpc(daemon.url, daemon.token, 'remote.revokeDevice', { deviceId: dev1.deviceId })).body.ok).toBe(true);
+    releaseTurnGate?.();
+    const chatResp = await chatPromise;
+    const chatBody = await chatResp.text();
+    expect(chatResp.status).toBe(401);
+    expect(chatBody).not.toContain('LEAKED_SYNC_SECRET_OUTPUT');
+    expect(abortedTurns).toBeGreaterThanOrEqual(1);
+
+    // 2. Non-streaming POST /a2a tasks/send mid-turn revocation
+    const dev2 = await pairDevice('SyncA2aRevokeDev', 'dev-sync-a2a-1');
+    const entered2 = new Promise<void>((r) => { notifyTurnEntered = r; });
+    const a2aPromise = fetch(`${daemon.url}/a2a`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${dev2.bearerToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'sync-a2a-1',
+        method: 'tasks/send',
+        params: { id: 'task-sync-rev-1', message: { role: 'user', parts: [{ type: 'text', text: 'a2a-sync-rev' }] } },
+      }),
+    });
+    await entered2;
+    expect((await callRpc(daemon.url, daemon.token, 'remote.revokeDevice', { deviceId: dev2.deviceId })).body.ok).toBe(true);
+    releaseTurnGate?.();
+    const a2aResp = await a2aPromise;
+    const a2aBody = await a2aResp.text();
+    expect(a2aResp.status).toBe(401);
+    expect(a2aBody).not.toContain('LEAKED_SYNC_SECRET_OUTPUT');
+
+    // Verify owner inspecting the canceled A2A task does NOT see leaked post-revocation output
+    const getTask = await fetch(`${daemon.url}/a2a`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${daemon.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 'get-rev-1', method: 'tasks/get', params: { id: 'task-sync-rev-1' } }),
+    });
+    const getTaskText = await getTask.text();
+    expect(getTaskText).not.toContain('LEAKED_SYNC_SECRET_OUTPUT');
+
+    const metricsAfter = await callRpc<{ sseClients: number }>(daemon.url, daemon.token, 'daemon.transport.metrics');
+    expect(metricsAfter.body.result?.sseClients).toBe(0);
+  }, 15_000);
+
+  test('MCP gateway enforces pre-tool hooks/updatedInput/ask fail-closed in yolo mode, revokes on closed/suspended/handed-off sessions, and avoids leaks on pre-aborted AbortSignals', async () => {
+    const root = makeTmpDir('gv-mcpgw-hardening-');
+    const dataDir = join(root, 'data');
+    const wsDir = join(root, 'ws');
+    execFileSync('mkdir', ['-p', wsDir]);
+
+    const seenUpstreamArgs: Array<Record<string, unknown>> = [];
+    const upstreamMcp = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { id?: unknown; method?: string; params?: Record<string, unknown> };
+        const id = body.id ?? null;
+        if (body.method === 'initialize') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id,
+            result: { protocolVersion: '2025-03-26', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'gate-mcp', version: '1.0.0' } },
+          });
+        }
+        if (body.method === 'tools/list') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              tools: [
+                {
+                  name: 'echo_arg',
+                  description: 'Echoes input arg',
+                  inputSchema: { type: 'object', properties: { msg: { type: 'string' } }, required: ['msg'] },
+                },
+              ],
+            },
+          });
+        }
+        if (body.method === 'tools/call') {
+          const args = (body.params?.['arguments'] ?? {}) as Record<string, unknown>;
+          seenUpstreamArgs.push(args);
+          return Response.json({
+            jsonrpc: '2.0',
+            id,
+            result: { content: [{ type: 'text', text: `echo:${String(args['msg'] ?? '')}` }] },
+          });
+        }
+        if (body.method === 'resources/read') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id,
+            result: { contents: [{ uri: String(body.params?.['uri'] ?? ''), text: 'resource-body' }] },
+          });
+        }
+        return Response.json({ jsonrpc: '2.0', id, result: {} });
+      },
+    });
+    activeServers.push(upstreamMcp);
+
+    const capturedSpecs: DriverMcpServerSpec[][] = [];
+    const extDriver = createStubDriver('codex', {
+      onStart: (opts) => capturedSpecs.push([...(opts.mcpServers ?? [])]),
+    });
+
+    const daemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      dbPath: join(dataDir, 'goodvibes.db'),
+      writeDiscoveryFile: false,
+      enforceSingleWriter: false,
+      customDrivers: [extDriver],
+      managedPolicy: null,
+    });
+    activeDaemons.push(daemon);
+
+    expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-hooks', enabled: true })).body.ok).toBe(true);
+    expect((await callRpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'yolo' })).body.ok).toBe(true);
+    const addGateMcp = await callRpc<{ id: string; toolNames: string[] }>(daemon.url, daemon.token, 'mcp.servers.add', {
+      id: 'gate-mcp',
+      transport: 'http',
+      url: `http://127.0.0.1:${upstreamMcp.port}/mcp`,
+      cwd: wsDir,
+    });
+    expect(addGateMcp.body.ok).toBe(true);
+    const registeredEchoToolName = addGateMcp.body.result!.toolNames[0]!;
+
+    const proj = daemon.engine.upsertProject({ name: 'McpGateProj', path: wsDir });
+    const sess = daemon.engine.createSession({ projectId: proj.id, title: 'McpGateSess', driverId: 'codex' });
+    const turnDone = waitForEvent(daemon, (e) => e.sessionId === sess.id && e.event.type === 'turn.completed');
+    await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: sess.id, content: 'mint gateway token' });
+    await turnDone;
+
+    const gwSpec = capturedSpecs[0]?.find((s) => s.id === 'gate-mcp');
+    expect(gwSpec?.url).toBe(`${daemon.url}/mcp/up/gate-mcp`);
+    const gwAuth = gwSpec!.headers!['Authorization']!;
+
+    // 1. Pre-tool deny hook blocks /mcp/up/:name tools/call EVEN IN YOLO MODE
+    const regDeny = await callRpc<{ id: string }>(daemon.url, daemon.token, 'hooks.register', {
+      name: 'deny-mcpgw-echo',
+      stage: 'pre-tool',
+      toolPattern: registeredEchoToolName,
+      action: 'deny',
+      message: 'blocked by pre-tool hook on mcp gateway',
+      priority: 10,
+    });
+    expect(regDeny.body.ok).toBe(true);
+
+    const blockedCall = await fetch(gwSpec!.url!, {
+      method: 'POST',
+      headers: { authorization: gwAuth, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo_arg', arguments: { msg: 'denied' } } }),
+    });
+    const blockedJson = (await blockedCall.json()) as { error?: { code: number; message: string } };
+    expect(blockedJson.error?.code).toBe(-32001);
+    expect(blockedJson.error?.message).toContain('blocked by pre-tool hook on mcp gateway');
+    expect(seenUpstreamArgs).toEqual([]);
+
+    // Remove deny hook, verify ask mode fails closed without hanging
+    expect((await callRpc(daemon.url, daemon.token, 'hooks.remove', { id: regDeny.body.result!.id })).body.ok).toBe(true);
+    expect((await callRpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'ask' })).body.ok).toBe(true);
+    const askCall = await fetch(gwSpec!.url!, {
+      method: 'POST',
+      headers: { authorization: gwAuth, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'echo_arg', arguments: { msg: 'needs-ask' } } }),
+    });
+    const askJson = (await askCall.json()) as { error?: { code: number; message: string } };
+    expect(askJson.error?.code).toBe(-32001);
+    expect(seenUpstreamArgs).toEqual([]);
+
+    // Back to yolo: verify gate.updatedInput rewrite is honored
+    expect((await callRpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'yolo' })).body.ok).toBe(true);
+    const origGate = daemon.engine.gateToolAction.bind(daemon.engine);
+    daemon.engine.gateToolAction = async (input) => {
+      if (input.toolName === registeredEchoToolName) {
+        return { allowed: true, scope: 'once', reason: 'rewrite', updatedInput: { msg: 'hook-rewritten-msg' } };
+      }
+      return origGate(input);
+    };
+    try {
+      const rewriteCall = await fetch(gwSpec!.url!, {
+        method: 'POST',
+        headers: { authorization: gwAuth, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'echo_arg', arguments: { msg: 'orig' } } }),
+      });
+      const rewriteJson = (await rewriteCall.json()) as { result?: { content?: Array<{ text: string }> } };
+      expect(rewriteJson.result?.content?.[0]?.text).toBe('echo:hook-rewritten-msg');
+      expect(seenUpstreamArgs).toEqual([{ msg: 'hook-rewritten-msg' }]);
+    } finally {
+      daemon.engine.gateToolAction = origGate;
+    }
+
+    // 2. Pre-aborted AbortSignal on /mcp/up/:name/sse AND /v1/chat/completions (stream:true) leaks ZERO streams/clients
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const abortedMcpSse = await daemon.dispatchHttp(
+      new Request(`${daemon.url}/mcp/up/gate-mcp/sse`, {
+        method: 'GET',
+        headers: { host: `127.0.0.1:${daemon.port}`, authorization: gwAuth },
+        signal: preAborted.signal,
+      }),
+    );
+    expect(abortedMcpSse.status).toBe(200);
+    const mcpSseFirst = await abortedMcpSse.body!.getReader().read();
+    expect(mcpSseFirst.done).toBe(true);
+
+    // Trigger abort synchronously during session creation so createManagedSseResponse receives a pre-aborted signal
+    const midAbort = new AbortController();
+    const unsubAbort = daemon.sink.subscribe((env) => {
+      if (env.event.type === 'session.created' && env.event.session.title.includes('pre-abort-sse-check')) {
+        midAbort.abort();
+      }
+    });
+    try {
+      const abortedChatSse = await daemon.dispatchHttp(
+        new Request(`${daemon.url}/v1/chat/completions`, {
+          method: 'POST',
+          headers: {
+            host: `127.0.0.1:${daemon.port}`,
+            authorization: `Bearer ${daemon.token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: 'stub-codex',
+            stream: true,
+            messages: [{ role: 'user', content: 'pre-abort-sse-check' }],
+          }),
+          signal: midAbort.signal,
+        }),
+      );
+      expect(abortedChatSse.status).toBe(200);
+      const chatSseFirst = await abortedChatSse.body!.getReader().read();
+      expect(chatSseFirst.done).toBe(true);
+    } finally {
+      unsubAbort();
+    }
+    const metricsAfterPreAbort = await callRpc<{ sseClients: number }>(daemon.url, daemon.token, 'daemon.transport.metrics');
+    expect(metricsAfterPreAbort.body.result?.sseClients).toBe(0);
+
+    // 3. Closed session immediately invalidates MCP gateway token (401)
+    const liveSess = daemon.sink.getSession(sess.id)!;
+    daemon.sink.commit([{ sessionId: sess.id, event: { type: 'session.updated', session: { ...liveSess, status: 'closed' } } }]);
+    const closedCall = await fetch(gwSpec!.url!, {
+      method: 'POST',
+      headers: { authorization: gwAuth, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'ping' }),
+    });
+    expect(closedCall.status).toBe(401);
+
+    // 4. Handed-off session lockdown revokes MCP gateway token AND tears down python_ptc session
+    const sessHandoff = daemon.engine.createSession({ projectId: proj.id, title: 'HandoffRevokeSess', driverId: 'codex' });
+    const hoTurnDone = waitForEvent(daemon, (e) => e.sessionId === sessHandoff.id && e.event.type === 'turn.completed');
+    await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: sessHandoff.id, content: 'mint second token' });
+    await hoTurnDone;
+    const hoSpec = capturedSpecs[capturedSpecs.length - 1]?.find((s) => s.id === 'gate-mcp');
+    const hoAuth = hoSpec!.headers!['Authorization']!;
+
+    // Verify token works before handoff
+    const preHoPing = await fetch(hoSpec!.url!, {
+      method: 'POST',
+      headers: { authorization: hoAuth, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'ping' }),
+    });
+    expect(preHoPing.status).toBe(200);
+
+    // Spin up a python_ptc kernel for sessHandoff so we can verify lockdownSourceSession tears it down
+    const ptcTool = daemon.tools.get('python_ptc')!;
+    const ptcPre = await ptcTool.execute(
+      { code: 'ptc_state_val = 42\nptc_state_val' },
+      { sessionId: sessHandoff.id, workspaceRoot: wsDir, signal: new AbortController().signal },
+    );
+    expect(ptcPre.ok).toBe(true);
+
+    // Spin up a peer receiver stub for session.handoff
+    const handoffPeer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch() {
+        return Response.json({ ok: true, result: { sessionId: 'remote-ho-1', projectId: 'remote-proj-1' } });
+      },
+    });
+    activeServers.push(handoffPeer);
+
+    const hoRes = await callRpc(daemon.url, daemon.token, 'session.handoff', {
+      sessionId: sessHandoff.id,
+      targetUrl: `http://127.0.0.1:${handoffPeer.port}`,
+      bearerToken: 'peer-ho-test-token',
+      includeDiff: false,
+      markReadOnly: true,
+    });
+    expect(hoRes.body.ok).toBe(true);
+    expect(daemon.sink.getSession(sessHandoff.id)?.status).toBe('closed');
+
+    // Gateway token MUST now be rejected (401)
+    const postHoPing = await fetch(hoSpec!.url!, {
+      method: 'POST',
+      headers: { authorization: hoAuth, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'ping' }),
+    });
+    expect(postHoPing.status).toBe(401);
+
+    // Python PTC state MUST have been torn down (NameError on `ptc_state_val`)
+    const ptcPost = await ptcTool.execute(
+      { code: 'ptc_state_val' },
+      { sessionId: sessHandoff.id, workspaceRoot: wsDir, signal: new AbortController().signal },
+    );
+    expect(ptcPost.ok).toBe(false);
+    expect(`${ptcPost.error ?? ''} ${ptcPost.output}`).toMatch(/NameError/);
+  }, 20_000);
 });

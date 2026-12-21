@@ -450,7 +450,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       return {
         allowed: dec.action === 'allow',
         reason: dec.reason,
-        ...(dec.action !== 'deny' && dec.isolateNetwork !== undefined ? { isolateNetwork: dec.isolateNetwork } : {}),
+        ...(dec.action !== 'deny' && dec.isolateNetwork === true ? { isolateNetwork: true } : {}),
       };
     },
     onToolResult: ({ toolName, args, result, workspaceRoot: wsRoot }) => {

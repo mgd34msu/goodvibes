@@ -15,12 +15,21 @@ export interface HardenSandboxedSrcDocOptions {
   readonly allowForms?: boolean | undefined;
   readonly allowInlineScripts?: boolean | undefined;
   readonly maxBytes?: number | undefined;
+  readonly maxStripPasses?: number | undefined;
+  readonly navigationRevokeToken?: string | undefined;
 }
 
 export class SandboxedHtmlTooLargeError extends Error {
   constructor(byteLength: number, maxBytes: number) {
     super(`Sandboxed HTML exceeds safety cap (${byteLength} > ${maxBytes} bytes)`);
     this.name = 'SandboxedHtmlTooLargeError';
+  }
+}
+
+export class SandboxedHtmlHardeningError extends Error {
+  constructor(message = 'Sandboxed HTML failed to converge to a safe state within maximum hardening passes') {
+    super(message);
+    this.name = 'SandboxedHtmlHardeningError';
   }
 }
 
@@ -39,6 +48,15 @@ interface ParsedHtmlTag {
 
 const LEADING_DOCTYPE_RE = /^[ \t\n\f\r]*(<!doctype\b[^>]*>)/i;
 const MAX_STRIP_PASSES = 8;
+const MAX_RAWTEXT_NESTING_DEPTH = 64;
+const SAFE_REVOKE_TOKEN_RE = /^[A-Za-z0-9_-]{8,128}$/;
+
+interface OpenElementFrame {
+  readonly ns: 'html' | 'svg' | 'math';
+  readonly tagName: string;
+  readonly isHtmlIntegrationPoint: boolean;
+  readonly isMathMlTextIntegrationPoint: boolean;
+}
 
 const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
   amp: '&',
@@ -87,12 +105,32 @@ const RCDATA_ELEMENTS = new Set([
   'title',
 ]);
 
-// HTML5 §13.2.6.5 foreign-content breakout start tags
+// HTML5 §13.2.6.5 foreign-content breakout start tags (plus `<font>` with color/face/size)
 const FOREIGN_BREAKOUT_TAGS = new Set([
   'b', 'big', 'blockquote', 'body', 'br', 'center', 'code', 'dd', 'div', 'dl', 'dt',
   'em', 'embed', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'hr', 'i', 'img', 'li',
   'listing', 'menu', 'meta', 'nobr', 'ol', 'p', 'pre', 'ruby', 's', 'small', 'span',
   'strong', 'strike', 'sub', 'sup', 'table', 'tt', 'u', 'ul', 'var',
+]);
+
+const SVG_HTML_INTEGRATION_POINTS = new Set(['desc', 'foreignobject', 'title']);
+const MATHML_TEXT_INTEGRATION_POINTS = new Set(['mi', 'mo', 'mn', 'ms', 'mtext']);
+const HTML_VOID_ELEMENTS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
+  'param', 'source', 'track', 'wbr',
+]);
+// HTML5 §13.2.4.2 special elements (stop HTML "any other end tag" popping)
+const HTML_SPECIAL_ELEMENTS = new Set([
+  'address', 'applet', 'area', 'article', 'aside', 'base', 'basefont', 'bgsound',
+  'blockquote', 'body', 'br', 'button', 'caption', 'center', 'col', 'colgroup', 'dd',
+  'details', 'dir', 'div', 'dl', 'dt', 'embed', 'fieldset', 'figcaption', 'figure',
+  'footer', 'form', 'frame', 'frameset', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head',
+  'header', 'hgroup', 'hr', 'html', 'iframe', 'img', 'input', 'keygen', 'li', 'link',
+  'listing', 'main', 'marquee', 'menu', 'meta', 'nav', 'noembed', 'noframes',
+  'noscript', 'object', 'ol', 'p', 'param', 'plaintext', 'pre', 'script', 'search',
+  'section', 'select', 'source', 'style', 'summary', 'table', 'tbody', 'td',
+  'template', 'textarea', 'tfoot', 'th', 'thead', 'title', 'tr', 'track', 'ul',
+  'wbr', 'xmp',
 ]);
 
 function isAsciiWhitespace(ch: string): boolean {
@@ -487,7 +525,10 @@ function scanRawTextEnd(
 /**
  * HTML5 §13.2.5.17–29 script data / escaped / double-escaped scanner.
  */
-function scanScriptDataEnd(html: string, start: number): number {
+function scanScriptDataEnd(
+  html: string,
+  start: number,
+): { readonly contentEnd: number; readonly end: number } {
   const len = html.length;
   let pos = start;
   let mode: 'normal' | 'escaped' | 'doubleEscaped' = 'normal';
@@ -495,7 +536,7 @@ function scanScriptDataEnd(html: string, start: number): number {
   while (pos < len) {
     if (mode === 'normal') {
       const lt = html.indexOf('<', pos);
-      if (lt === -1) return len;
+      if (lt === -1) return { contentEnd: len, end: len };
       if (html.startsWith('<!--', lt)) {
         // HTML5 §13.2.5.21–24: after `<!--`, tokenizer is in script-data-escaped-dash-dash;
         // `<!-->` and `<!--->` return immediately to normal script data state.
@@ -510,7 +551,7 @@ function scanScriptDataEnd(html: string, start: number): number {
         continue;
       }
       if (html[lt + 1] === '/' && matchesAsciiTagNameAt(html, lt + 2, 'script')) {
-        return parseHtmlTag(html, lt).end;
+        return { contentEnd: lt, end: parseHtmlTag(html, lt).end };
       }
       pos = lt + 1;
     } else if (mode === 'escaped') {
@@ -522,7 +563,7 @@ function scanScriptDataEnd(html: string, start: number): number {
       }
       if (ch === '<') {
         if (html[pos + 1] === '/' && matchesAsciiTagNameAt(html, pos + 2, 'script')) {
-          return parseHtmlTag(html, pos).end;
+          return { contentEnd: pos, end: parseHtmlTag(html, pos).end };
         }
         if (matchesAsciiTagNameAt(html, pos + 1, 'script')) {
           mode = 'doubleEscaped';
@@ -548,7 +589,96 @@ function scanScriptDataEnd(html: string, start: number): number {
     }
   }
 
-  return len;
+  return { contentEnd: len, end: len };
+}
+
+function isForeignBreakoutStartTag(tag: ParsedHtmlTag): boolean {
+  if (FOREIGN_BREAKOUT_TAGS.has(tag.tagName)) return true;
+  if (tag.tagName === 'font') {
+    return tag.attrs.some((attr) => {
+      const lower = attr.name.toLowerCase();
+      return lower === 'color' || lower === 'face' || lower === 'size';
+    });
+  }
+  return false;
+}
+
+function isHtmlAnnotationXml(attrs: readonly ParsedHtmlAttr[]): boolean {
+  for (const attr of attrs) {
+    if (attr.name.toLowerCase() === 'encoding') {
+      const val = decodeHtmlEntities(attr.value).trim().toLowerCase();
+      if (val === 'text/html' || val === 'application/xhtml+xml') return true;
+    }
+  }
+  return false;
+}
+
+function hasOpenForeignAncestor(stack: readonly OpenElementFrame[]): boolean {
+  for (let idx = stack.length - 1; idx >= 0; idx -= 1) {
+    if (stack[idx]!.ns !== 'html') return true;
+  }
+  return false;
+}
+
+function shouldProcessStartTagInHtmlMode(stack: readonly OpenElementFrame[], tagName: string): boolean {
+  const top = stack[stack.length - 1];
+  if (!top || top.ns === 'html') return true;
+  if (top.isHtmlIntegrationPoint) return true;
+  if (top.isMathMlTextIntegrationPoint && tagName !== 'mglyph' && tagName !== 'malignmark') {
+    return true;
+  }
+  if (top.ns === 'math' && top.tagName === 'annotation-xml' && tagName === 'svg') {
+    return true;
+  }
+  return false;
+}
+
+function popForeignOnEndTag(stack: OpenElementFrame[], tagName: string): void {
+  if (stack.length === 0) return;
+  const top = stack[stack.length - 1]!;
+  if (top.ns === 'html') {
+    // HTML5 §13.2.6.4.7 "Any other end tag": walk upwards stopping at special elements
+    for (let idx = stack.length - 1; idx >= 0; idx -= 1) {
+      const frame = stack[idx]!;
+      if (frame.tagName === tagName) {
+        stack.length = idx;
+        return;
+      }
+      if (
+        (frame.ns === 'html' && HTML_SPECIAL_ELEMENTS.has(frame.tagName))
+        || frame.isHtmlIntegrationPoint
+        || frame.isMathMlTextIntegrationPoint
+      ) {
+        return;
+      }
+    }
+    return;
+  }
+  // HTML5 §13.2.6.5 foreign content "Any other end tag"
+  for (let idx = stack.length - 1; idx >= 0; idx -= 1) {
+    const frame = stack[idx]!;
+    if (frame.ns === 'html') {
+      for (let h = idx; h >= 0; h -= 1) {
+        const htmlFrame = stack[h]!;
+        if (htmlFrame.tagName === tagName) {
+          stack.length = h;
+          return;
+        }
+        if (
+          (htmlFrame.ns === 'html' && HTML_SPECIAL_ELEMENTS.has(htmlFrame.tagName))
+          || htmlFrame.isHtmlIntegrationPoint
+          || htmlFrame.isMathMlTextIntegrationPoint
+        ) {
+          return;
+        }
+      }
+      return;
+    }
+    if (frame.tagName === tagName) {
+      stack.length = idx;
+      return;
+    }
+  }
 }
 
 function getMetaHttpEquivValue(attrs: readonly ParsedHtmlAttr[]): string | null {
@@ -566,12 +696,18 @@ function getMetaHttpEquivValue(attrs: readonly ParsedHtmlAttr[]): string | null 
   return null;
 }
 
-function stripUnsafeTagsOnce(html: string): { readonly output: string; readonly changed: boolean } {
+function stripUnsafeTagsOnce(
+  html: string,
+  depth = 0,
+): { readonly output: string; readonly changed: boolean } {
+  if (depth > MAX_RAWTEXT_NESTING_DEPTH) {
+    throw new SandboxedHtmlHardeningError('Sandboxed HTML exceeded maximum raw-text nesting depth');
+  }
   const len = html.length;
   let out = '';
   let changed = false;
   let i = 0;
-  let foreignDepth = 0;
+  const stack: OpenElementFrame[] = [];
 
   while (i < len) {
     const lt = html.indexOf('<', i);
@@ -591,10 +727,18 @@ function stripUnsafeTagsOnce(html: string): { readonly output: string; readonly 
 
     const next = html[i + 1]!;
 
-    // Comment or markup declaration / DOCTYPE / bogus comment
+    // Comment, foreign CDATA section (HTML5 §13.2.5.69), DOCTYPE, or bogus comment
     if (next === '!') {
       if (html.startsWith('<!--', i)) {
         const end = scanHtmlCommentEnd(html, i);
+        out += html.slice(i, end);
+        i = end;
+        continue;
+      }
+      const top = stack[stack.length - 1];
+      if (top && top.ns !== 'html' && html.startsWith('<![CDATA[', i)) {
+        const cdataEnd = html.indexOf(']]>', i + 9);
+        const end = cdataEnd === -1 ? len : cdataEnd + 3;
         out += html.slice(i, end);
         i = end;
         continue;
@@ -625,9 +769,7 @@ function stripUnsafeTagsOnce(html: string): { readonly output: string; readonly 
           i = tag.end;
           continue;
         }
-        if (tag.tagName === 'svg' || tag.tagName === 'math') {
-          foreignDepth = Math.max(0, foreignDepth - 1);
-        }
+        popForeignOnEndTag(stack, tag.tagName);
         out += html.slice(i, tag.end);
         i = tag.end;
         continue;
@@ -649,7 +791,7 @@ function stripUnsafeTagsOnce(html: string): { readonly output: string; readonly 
         continue;
       }
       if (tag.tagName === 'meta' && getMetaHttpEquivValue(tag.attrs) !== null) {
-        if (foreignDepth > 0) foreignDepth = 0;
+        // Stripped tag is removed from output; never pop foreign stack for a removed tag.
         out += ' ';
         changed = true;
         i = tag.end;
@@ -659,38 +801,89 @@ function stripUnsafeTagsOnce(html: string): { readonly output: string; readonly 
       out += html.slice(i, tag.end);
       i = tag.end;
 
-      if ((tag.tagName === 'svg' || tag.tagName === 'math') && !tag.selfClosing) {
-        foreignDepth += 1;
-        continue;
+      let inHtmlMode = shouldProcessStartTagInHtmlMode(stack, tag.tagName);
+
+      if (!inHtmlMode) {
+        if (isForeignBreakoutStartTag(tag)) {
+          while (stack.length > 0) {
+            const top = stack[stack.length - 1]!;
+            if (top.ns === 'html' || top.isHtmlIntegrationPoint || top.isMathMlTextIntegrationPoint) {
+              break;
+            }
+            stack.pop();
+          }
+          inHtmlMode = true;
+        } else {
+          const top = stack[stack.length - 1]!;
+          if (!tag.selfClosing) {
+            stack.push({
+              ns: top.ns,
+              tagName: tag.tagName,
+              isHtmlIntegrationPoint:
+                (top.ns === 'svg' && SVG_HTML_INTEGRATION_POINTS.has(tag.tagName))
+                || (top.ns === 'math' && tag.tagName === 'annotation-xml' && isHtmlAnnotationXml(tag.attrs)),
+              isMathMlTextIntegrationPoint:
+                top.ns === 'math' && MATHML_TEXT_INTEGRATION_POINTS.has(tag.tagName),
+            });
+          }
+          continue;
+        }
       }
 
-      if (foreignDepth > 0) {
-        if (FOREIGN_BREAKOUT_TAGS.has(tag.tagName)) {
-          foreignDepth = 0;
+      // HTML mode processing
+      if (tag.tagName === 'svg' || tag.tagName === 'math') {
+        if (!tag.selfClosing) {
+          stack.push({
+            ns: tag.tagName,
+            tagName: tag.tagName,
+            isHtmlIntegrationPoint: false,
+            isMathMlTextIntegrationPoint: false,
+          });
         }
         continue;
       }
 
-      if (tag.selfClosing) continue;
-
       if (tag.tagName === 'script') {
-        const end = scanScriptDataEnd(html, i);
-        out += html.slice(i, end);
-        i = end;
-      } else if (RAWTEXT_ELEMENTS.has(tag.tagName) || RCDATA_ELEMENTS.has(tag.tagName)) {
-        const res = scanRawTextEnd(html, i, tag.tagName);
-        out += html.slice(i, res.end);
+        const res = scanScriptDataEnd(html, i);
+        if (hasOpenForeignAncestor(stack)) {
+          const inner = html.slice(i, res.contentEnd);
+          const innerStripped = stripUnsafeTagsOnce(inner, depth + 1);
+          if (innerStripped.changed) changed = true;
+          out += innerStripped.output;
+          out += html.slice(res.contentEnd, res.end);
+        } else {
+          out += html.slice(i, res.end);
+        }
         i = res.end;
-      } else if (tag.tagName === 'noscript') {
-        // Handle `<noscript>` safely for both scripting-enabled (RAWTEXT closing at first
-        // `</noscript>`) and scripting-disabled parsers (strip forbidden tags inside body).
-        const res = scanRawTextEnd(html, i, 'noscript');
+        continue;
+      }
+
+      if (
+        RAWTEXT_ELEMENTS.has(tag.tagName)
+        || RCDATA_ELEMENTS.has(tag.tagName)
+        || tag.tagName === 'noscript'
+      ) {
+        // Always scan to the HTML5 RAWTEXT/RCDATA close tag so an unclosed quote inside the body
+        // cannot swallow following HTML, AND always recursively strip `<base>` / `<meta http-equiv>`
+        // inside the raw body so no foreign-content/integration-point differential can ever leave
+        // forbidden tags intact.
+        const res = scanRawTextEnd(html, i, tag.tagName);
         const inner = html.slice(i, res.contentEnd);
-        const innerStripped = stripUnsafeTagsOnce(inner);
+        const innerStripped = stripUnsafeTagsOnce(inner, depth + 1);
         if (innerStripped.changed) changed = true;
         out += innerStripped.output;
         out += html.slice(res.contentEnd, res.end);
         i = res.end;
+        continue;
+      }
+
+      if (hasOpenForeignAncestor(stack) && !HTML_VOID_ELEMENTS.has(tag.tagName)) {
+        stack.push({
+          ns: 'html',
+          tagName: tag.tagName,
+          isHtmlIntegrationPoint: false,
+          isMathMlTextIntegrationPoint: false,
+        });
       }
       continue;
     }
@@ -703,14 +896,22 @@ function stripUnsafeTagsOnce(html: string): { readonly output: string; readonly 
   return { output: out, changed };
 }
 
-function stripUnsafeSandboxedTags(html: string): string {
+function stripUnsafeSandboxedTags(html: string, maxPasses = MAX_STRIP_PASSES): string {
+  const limit = Math.min(MAX_STRIP_PASSES, Math.max(1, Math.floor(maxPasses)));
   let current = html;
-  for (let pass = 0; pass < MAX_STRIP_PASSES; pass += 1) {
+  for (let pass = 0; pass < limit; pass += 1) {
     const next = stripUnsafeTagsOnce(current);
     current = next.output;
-    if (!next.changed) break;
+    if (!next.changed) return current;
   }
-  return current;
+  throw new SandboxedHtmlHardeningError();
+}
+
+function buildNavigationRevokeBeaconTag(token: string): string {
+  if (!SAFE_REVOKE_TOKEN_RE.test(token)) {
+    throw new SandboxedHtmlHardeningError('Invalid navigation revocation token');
+  }
+  return `<script>(function(){try{var p=window.parent,pm=p&&p.postMessage?p.postMessage.bind(p):null,m=Object.freeze({__gvMcpFrameUnloading:${JSON.stringify(token)}}),s=false;function r(){if(s||!pm)return;s=true;try{pm(m,"*");}catch(_e){}}window.addEventListener("pagehide",r,true);window.addEventListener("beforeunload",r,true);}catch(_e){}})();</script>`;
 }
 
 export function buildSandboxedSrcDocCsp(options?: {
@@ -753,13 +954,16 @@ export function hardenSandboxedSrcDocHtml(
   const doctype = doctypeMatch?.[1] ?? '';
   const bodyHtml = doctypeMatch ? withoutBom.slice(doctypeMatch[0].length) : withoutBom;
 
-  const stripped = stripUnsafeSandboxedTags(bodyHtml);
+  const stripped = stripUnsafeSandboxedTags(bodyHtml, options?.maxStripPasses);
 
   const csp = buildSandboxedSrcDocCsp({
     allowForms: options?.allowForms,
     allowInlineScripts: options?.allowInlineScripts,
   });
   const cspMetaTag = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
+  const revokeBeacon = options?.navigationRevokeToken !== undefined && options?.allowInlineScripts !== false
+    ? buildNavigationRevokeBeaconTag(options.navigationRevokeToken)
+    : '';
 
-  return `${doctype}${cspMetaTag}${stripped}`;
+  return `${doctype}${cspMetaTag}${revokeBeacon}${stripped}`;
 }

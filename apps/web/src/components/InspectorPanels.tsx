@@ -239,6 +239,8 @@ export function InspectorPanels(props: {
   const [tunnelError, setTunnelError] = useState<string | null>(null);
   const [relayedPreviewDoc, setRelayedPreviewDoc] = useState<RelayedPreviewDocument | null>(null);
   const [relayedPreviewLoading, setRelayedPreviewLoading] = useState(false);
+  const [relayedPreviewNavViolation, setRelayedPreviewNavViolation] = useState(false);
+  const relayedPreviewLoadCountRef = useRef(0);
   const tunnelHandleRef = useRef<PreviewTunnelClientHandle | null>(null);
   const tunnelGenRef = useRef(0);
 
@@ -704,6 +706,8 @@ export function InspectorPanels(props: {
   })();
 
   useEffect(() => {
+    relayedPreviewLoadCountRef.current = 0;
+    setRelayedPreviewNavViolation(false);
     if (activeTab !== 'preview' || !isRelayedPreview || !resolvedPreview?.relayPath) {
       setRelayedPreviewDoc(null);
       setRelayedPreviewLoading(false);
@@ -714,6 +718,8 @@ export function InspectorPanels(props: {
     void fetchRelayedPreviewDocument(client, resolvedPreview.relayPath, { signal: controller.signal })
       .then((doc) => {
         if (!controller.signal.aborted) {
+          relayedPreviewLoadCountRef.current = 0;
+          setRelayedPreviewNavViolation(false);
           setRelayedPreviewDoc(doc);
           setRelayedPreviewLoading(false);
         }
@@ -1663,6 +1669,10 @@ export function InspectorPanels(props: {
                   isRelayedPreview ? (
                     relayedPreviewLoading ? (
                       <div className="gv-card gv-muted">Loading preview over E2EE Relay…</div>
+                    ) : relayedPreviewNavViolation ? (
+                      <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
+                        Blocked unexpected relayed preview iframe navigation.
+                      </div>
                     ) : relayedPreviewDoc && !relayedPreviewDoc.ok ? (
                       <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
                         {relayedPreviewDoc.error ?? `Relayed preview error (HTTP ${relayedPreviewDoc.status})`}
@@ -1675,6 +1685,13 @@ export function InspectorPanels(props: {
                           srcDoc={relayedPreviewDoc.html}
                           sandbox="allow-scripts allow-forms"
                           referrerPolicy="no-referrer"
+                          onLoad={() => {
+                            relayedPreviewLoadCountRef.current += 1;
+                            if (relayedPreviewLoadCountRef.current > 1) {
+                              setRelayedPreviewNavViolation(true);
+                              setRelayedPreviewDoc(null);
+                            }
+                          }}
                           className="gv-preview-iframe"
                         />
                       </div>

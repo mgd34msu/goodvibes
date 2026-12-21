@@ -2118,4 +2118,167 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       rmSync(base, { recursive: true, force: true });
     }
   });
+
+  test('v4 worktree cwd never exempts relocated sensitive credentials (KUBECONFIG inside worktree, GNUPGHOME = worktree) in Landlock or bwrap', async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'gv-v4-wt-relocated-creds-')));
+    const origHome = process.env['HOME'];
+    const origKube = process.env['KUBECONFIG'];
+    const origGnupg = process.env['GNUPGHOME'];
+    const origDocker = process.env['DOCKER_CONFIG'];
+    try {
+      const fakeHome = join(base, 'home');
+      const v4WtRoot = join(fakeHome, '.goodvibes', 'v4', 'worktrees');
+      const v4Wt = join(v4WtRoot, 'wt-creds');
+      const v4WtSub = join(v4Wt, 'sub');
+      const kubeDirect = join(v4Wt, 'kube.yaml');
+      const kubeNested = join(v4WtSub, 'kube-nested.yaml');
+      const safeDirect = join(v4Wt, 'readme.txt');
+      const safeNested = join(v4WtSub, 'ok.txt');
+
+      mkdirSync(v4WtSub, { recursive: true });
+      writeFileSync(kubeDirect, 'kube-direct-secret', 'utf8');
+      writeFileSync(kubeNested, 'kube-nested-secret', 'utf8');
+      writeFileSync(safeDirect, 'safe-direct-data', 'utf8');
+      writeFileSync(safeNested, 'safe-nested-data', 'utf8');
+
+      process.env['HOME'] = fakeHome;
+      delete process.env['GNUPGHOME'];
+      delete process.env['DOCKER_CONFIG'];
+
+      // Case 1: KUBECONFIG placed inside v4 worktree (direct + nested) with cwd = v4Wt
+      process.env['KUBECONFIG'] = `${kubeDirect}:${kubeNested}`;
+
+      // 1a. Landlock unit check (writable cwd = v4Wt): neither v4Wt nor kube files may be in rw or ro
+      const llRw = buildLandlockWrappedCommand(['/bin/true'], {
+        python3Path: '/usr/bin/python3',
+        abiVersion: 4,
+        cwd: v4Wt,
+        homeDir: fakeHome,
+        privateTmpDir: join(base, 'tmp-rw'),
+      });
+      const llRwCfg = JSON.parse(llRw[4]!) as { ro: string[]; rw: string[] };
+      expect(llRwCfg.rw).not.toContain(v4Wt);
+      expect(llRwCfg.ro).not.toContain(v4Wt);
+      expect(llRwCfg.rw).not.toContain(kubeDirect);
+      expect(llRwCfg.ro).not.toContain(kubeDirect);
+      expect(llRwCfg.rw).not.toContain(kubeNested);
+      expect(llRwCfg.ro).not.toContain(kubeNested);
+      expect(llRwCfg.rw).toContain(safeDirect);
+      expect(llRwCfg.rw).toContain(safeNested);
+
+      // 1b. Landlock unit check (readOnlyCwd = true): v4Wt and kube files must not be exposed RO either
+      const llRo = buildLandlockWrappedCommand(['/bin/true'], {
+        python3Path: '/usr/bin/python3',
+        abiVersion: 4,
+        cwd: v4Wt,
+        homeDir: fakeHome,
+        readOnlyCwd: true,
+        privateTmpDir: join(base, 'tmp-ro'),
+      });
+      const llRoCfg = JSON.parse(llRo[4]!) as { ro: string[]; rw: string[] };
+      expect(llRoCfg.rw).not.toContain(v4Wt);
+      expect(llRoCfg.ro).not.toContain(v4Wt);
+      expect(llRoCfg.ro).not.toContain(kubeDirect);
+      expect(llRoCfg.ro).not.toContain(kubeNested);
+      expect(llRoCfg.ro).not.toContain(v4WtSub);
+      expect(llRoCfg.ro).toContain(safeDirect);
+
+      // 1c. Live Landlock execution (when available on host)
+      const llBackend = detectLandlockBackend();
+      if (llBackend !== null) {
+        const llLiveCmd = buildLandlockWrappedCommand(
+          [
+            '/bin/sh',
+            '-c',
+            [
+              `cat "${safeDirect}"`,
+              `cat "${safeNested}"`,
+              `cat "${kubeDirect}" 2>/dev/null; r_kd=$?`,
+              `cat "${kubeNested}" 2>/dev/null; r_kn=$?`,
+              'printf "|%s|%s" "$r_kd" "$r_kn"',
+            ].join('; '),
+          ],
+          {
+            python3Path: llBackend.python3Path,
+            abiVersion: llBackend.abiVersion,
+            cwd: v4Wt,
+            homeDir: fakeHome,
+            privateTmpDir: join(base, 'tmp-live-ll'),
+          },
+        );
+        const proc = Bun.spawn(llLiveCmd, { cwd: v4Wt, stdout: 'pipe', stderr: 'pipe' });
+        const stdout = await new Response(proc.stdout).text();
+        await proc.exited;
+        expect(stdout).toMatch(/^safe-direct-datasafe-nested-data\|[1-9]\|[1-9]$/);
+      }
+
+      // 1d. Live bwrap execution (when available on host): kube files inside v4Wt are covered with /dev/null
+      if (detectBubblewrapPath() !== null) {
+        const bwrapRes = await runContained(
+          [
+            '/bin/sh',
+            '-c',
+            [
+              `cat "${safeDirect}"`,
+              `cat "${safeNested}"`,
+              `test ! -s "${kubeDirect}"; r_kd=$?`,
+              `test ! -s "${kubeNested}"; r_kn=$?`,
+              `echo pwn > "${kubeDirect}" 2>/dev/null; r_kw=$?`,
+              `echo pwn > "${kubeNested}" 2>/dev/null; r_knw=$?`,
+              'printf "|%s|%s|%s|%s" "$r_kd" "$r_kn" "$r_kw" "$r_knw"',
+            ].join('; '),
+          ],
+          {
+            cwd: v4Wt,
+            useBubblewrap: true,
+          },
+        );
+        expect(bwrapRes.sandboxedWithBwrap).toBe(true);
+        expect(bwrapRes.stdout).toMatch(/^safe-direct-datasafe-nested-data\|0\|0\|[1-9]\|[1-9]$/);
+        expect(readFileSync(kubeDirect, 'utf8')).toBe('kube-direct-secret');
+        expect(readFileSync(kubeNested, 'utf8')).toBe('kube-nested-secret');
+      }
+
+      // Case 2: GNUPGHOME = v4Wt (or ancestor v4WtRoot) or DOCKER_CONFIG = v4Wt MUST be refused outright
+      delete process.env['KUBECONFIG'];
+      for (const [envKey, envVal] of [
+        ['GNUPGHOME', v4Wt],
+        ['GNUPGHOME', v4WtRoot],
+        ['DOCKER_CONFIG', v4Wt],
+      ] as const) {
+        delete process.env['GNUPGHOME'];
+        delete process.env['DOCKER_CONFIG'];
+        process.env[envKey] = envVal;
+
+        expect(() =>
+          buildLandlockWrappedCommand(['/bin/true'], {
+            python3Path: '/usr/bin/python3',
+            abiVersion: 4,
+            cwd: v4Wt,
+            homeDir: fakeHome,
+            privateTmpDir: join(base, 'tmp-refuse'),
+          }),
+        ).toThrow(/Refused to sandbox command with working directory inside sensitive path/);
+
+        if (detectBubblewrapPath() !== null || detectLandlockBackend() !== null) {
+          expect(() =>
+            wrapContainedCommand(['/bin/true'], {
+              cwd: v4Wt,
+              useBubblewrap: true,
+            }),
+          ).toThrow(/Refused to sandbox command with working directory inside sensitive path/);
+        }
+      }
+    } finally {
+      if (origHome === undefined) delete process.env['HOME'];
+      else process.env['HOME'] = origHome;
+      if (origKube === undefined) delete process.env['KUBECONFIG'];
+      else process.env['KUBECONFIG'] = origKube;
+      if (origGnupg === undefined) delete process.env['GNUPGHOME'];
+      else process.env['GNUPGHOME'] = origGnupg;
+      if (origDocker === undefined) delete process.env['DOCKER_CONFIG'];
+      else process.env['DOCKER_CONFIG'] = origDocker;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });

@@ -118,6 +118,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     assertPrincipalCanAccessSession(caller, sink.getSession(sessionId));
   };
 
+  const evictCachedDriver = async (sessionId: string, includeNative = true): Promise<void> => {
+    const active = activeDriverSessions.get(sessionId);
+    if (active) {
+      activeDriverSessions.delete(sessionId);
+      await active.session.stop().catch(() => {});
+    }
+    if (includeNative) await nativeDriver?.evictSession(sessionId).catch(() => {});
+  };
+
   const redactAttachments = (
     attachments: readonly AttachmentRecord[] | undefined,
   ): AttachmentRecord[] | undefined => {
@@ -246,6 +255,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
         ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
       });
+      applyNonOwnerPostureAndReclamp(
+        daemon,
+        created.id,
+        caller,
+        'session.create',
+        [safeTitle, p.branchName, p.driverId, p.model].filter(Boolean).join(' ') || 'session.create',
+      );
       return sanitizeSessionRecordForPrincipal(created, caller, buildExportRedactionContext());
     },
   });
@@ -488,14 +504,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         [p.title, p.model ?? undefined, p.branchName, p.driverId].filter(Boolean).join(' ') || 'session.update',
       );
       if (isNonOwner || p.worktreePath !== undefined || p.driverId !== undefined || p.model === null) {
-        const active = activeDriverSessions.get(p.sessionId);
-        if (active) {
-          activeDriverSessions.delete(p.sessionId);
-          await active.session.stop().catch(() => {});
-        }
-        if (isNonOwner) {
-          await nativeDriver?.evictSession(p.sessionId).catch(() => {});
-        }
+        await evictCachedDriver(p.sessionId, isNonOwner);
       }
       return sanitizeSessionRecordForPrincipal(updated, caller, buildExportRedactionContext());
     }),
@@ -653,12 +662,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       );
       pendingContextEdits.delete(p.sessionId);
       await daemon.execution?.onSessionRewind(p.sessionId);
-      const ds = activeDriverSessions.get(p.sessionId);
-      if (ds) {
-        activeDriverSessions.delete(p.sessionId);
-        await ds.session.stop().catch(() => {});
-      }
-      await nativeDriver?.evictSession(p.sessionId).catch(() => {});
+      await evictCachedDriver(p.sessionId, true);
       return { ok: true, removedMessages: removed, workspaceRestored };
     }),
   });
@@ -735,12 +739,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       deleteSessionProvenance(p.sessionId);
       pausedFleetSessions.delete(p.sessionId);
       pendingContextEdits.delete(p.sessionId);
-      const ds = activeDriverSessions.get(p.sessionId);
-      if (ds) {
-        activeDriverSessions.delete(p.sessionId);
-        await ds.session.stop().catch(() => {});
-      }
-      await nativeDriver?.evictSession(p.sessionId).catch(() => {});
+      await evictCachedDriver(p.sessionId, true);
       await daemon.execution?.cleanupSessionResources(p.sessionId, existingBeforeDelete, existingWorkspacesBeforeDelete);
       return { ok: true };
     }),
@@ -1074,8 +1073,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const queuedExists = sink.listQueued(p.sessionId).some((q) => q.id === p.itemId);
       if (!queuedExists) throw new Error(`Queued message not found: ${p.itemId}`);
       const caller = requestPrincipalStorage.getStore();
-      applyNonOwnerSessionInputPosture(daemon, p.sessionId, caller, 'queue.edit', p.content);
-      reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
+      const isNonOwner = applyNonOwnerPostureAndReclamp(daemon, p.sessionId, caller, 'queue.edit', p.content);
+      if (isNonOwner) await evictCachedDriver(p.sessionId, true);
       const safeQueuedContent = redactLocalText(p.content, secretValuesProvider());
       engine.editQueuedMessage(p.sessionId, p.itemId, safeQueuedContent);
       return { ok: true };
@@ -1089,6 +1088,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({ sessionId: z.string().min(1), itemId: z.string().min(1) }),
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
+      const targetSession = sink.getSession(p.sessionId);
+      if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
+      if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      const caller = requestPrincipalStorage.getStore();
+      const isNonOwner = applyNonOwnerPostureAndReclamp(daemon, p.sessionId, caller, 'queue.delete', p.itemId);
+      if (isNonOwner) await evictCachedDriver(p.sessionId, true);
       const deleted = engine.deleteQueuedMessage(p.sessionId, p.itemId);
       return { ok: true, deleted };
     }),
@@ -1741,12 +1746,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ];
         sink.commit(batch);
         pendingContextEdits.delete(p.sessionId);
-        const active = activeDriverSessions.get(p.sessionId);
-        if (active) {
-          activeDriverSessions.delete(p.sessionId);
-          await active.session.stop().catch(() => {});
-        }
-        await nativeDriver?.evictSession(p.sessionId).catch(() => {});
+        await evictCachedDriver(p.sessionId, true);
         if (live.hooksEngine) {
           await live.hooksEngine.dispatchAsync('post-compact', 'manual', {
             cwd,
@@ -2019,11 +2019,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           }
           daemon.narrowSessionCeiling(detail.session.id, undefined, { permissionMode: 'plan' });
         }
-        const active = activeDriverSessions.get(detail.session.id);
-        if (active) {
-          activeDriverSessions.delete(detail.session.id);
-          await active.session.stop().catch(() => {});
-        }
+        daemon.execution?.mcpGateway.revokeBySession(detail.session.id);
+        await daemon.execution?.pythonPtc.teardownSession(detail.session.id).catch(() => {});
+        await evictCachedDriver(detail.session.id, true);
       };
 
       if (p.version === 2 && daemon.handoffV2) {

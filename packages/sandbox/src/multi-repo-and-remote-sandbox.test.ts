@@ -794,4 +794,85 @@ describe('Remote sandbox providers', () => {
     });
     expect(wsBypass.every((g) => g.access === 'read-only')).toBe(true);
   });
+
+  test('Windows AppContainer ACL spec rejects NTFS ADS colons, NT device paths (GLOBALROOT/Volume), and forbidden Windows system paths', () => {
+    // 1. Reject NTFS ADS (:$DATA, ::$INDEX_ALLOCATION, :stream) and NT device paths (GLOBALROOT, Volume{...}, PhysicalDrive)
+    const adsAndDevice = buildAppContainerWorkspaceAclSpec({
+      workspacePath: 'C:\\Work\\app',
+      appContainerSid: 'S-1-15-2-12',
+      extraRoBinds: [
+        'C:\\Work\\locked',
+        'C:\\Work\\ok-ro:$DATA',
+        'C:\\Work\\ok-ro::$INDEX_ALLOCATION',
+        '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\Work',
+        '\\\\.\\GLOBALROOT\\Device\\HarddiskVolume3\\Users\\alice\\.ssh',
+        '//?/GLOBALROOT/Device/HarddiskVolume3/Work',
+        '\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\Work',
+        '\\\\.\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\Windows',
+        '\\\\.\\PhysicalDrive0',
+      ],
+      extraRwBinds: [
+        'C:\\Work\\locked:$DATA',
+        'C:\\Work\\locked::$INDEX_ALLOCATION',
+        '\\\\?\\C:\\Work\\locked::$INDEX_ALLOCATION',
+        '\\\\server\\share\\ro-dir:$DATA',
+        'C:\\Users\\alice\\.ssh:$DATA',
+        'C:\\Users\\alice\\.ssh. ::$INDEX_ALLOCATION',
+        'C:\\Work\\other:hidden',
+        '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\Work\\rw',
+        '\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\Work\\rw',
+        'C:\\Work\\safe-rw',
+      ],
+    });
+    expect(adsAndDevice.map((g) => `${g.access}:${g.path}`)).toEqual([
+      'read-write:C:\\Work\\app',
+      'read-write:C:\\Work\\safe-rw',
+      'read-only:C:\\Work\\locked',
+    ]);
+
+    // 2. Reject forbidden Windows system paths (C:\, C:\Windows, C:\Users, C:\Program Files, C:\ProgramData, and normalized/dotted variants)
+    const forbiddenSystemPaths = [
+      'C:\\',
+      'C:',
+      'C:\\Windows',
+      'C:\\Windows\\System32',
+      'C:\\Windows. ',
+      'C:\\Work\\..\\Windows',
+      'C:\\Work\\..\\..',
+      '\\\\?\\C:\\Windows\\System32',
+      'C:\\Users',
+      'C:\\Users. ',
+      'C:\\Program Files',
+      'C:\\Program Files (x86)\\Vendor',
+      'C:\\ProgramData',
+      'C:\\ProgramData\\ssh',
+    ];
+    const sysGrants = buildAppContainerWorkspaceAclSpec({
+      workspacePath: 'C:\\Users\\alice\\repo',
+      appContainerSid: 'S-1-15-2-13',
+      extraRoBinds: forbiddenSystemPaths,
+      extraRwBinds: forbiddenSystemPaths,
+    });
+    expect(sysGrants.map((g) => `${g.access}:${g.path}`)).toEqual([
+      'read-write:C:\\Users\\alice\\repo',
+    ]);
+
+    // 3. Forbidden system path or ADS or device path supplied as workspacePath itself yields zero grant for it
+    for (const badWorkspace of [
+      'C:\\',
+      'C:\\Windows',
+      'C:\\Users',
+      'C:\\Program Files',
+      'C:\\ProgramData',
+      'C:\\Work\\app::$INDEX_ALLOCATION',
+      '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\Work',
+      '\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\Work',
+    ]) {
+      const res = buildAppContainerWorkspaceAclSpec({
+        workspacePath: badWorkspace,
+        appContainerSid: 'S-1-15-2-14',
+      });
+      expect(res, `workspacePath "${badWorkspace}" must be rejected`).toEqual([]);
+    }
+  });
 });

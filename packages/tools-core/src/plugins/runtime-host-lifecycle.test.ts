@@ -377,4 +377,153 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('custom hostFetch/hostExec callbacks reject unconsumed secret-ref handles and receive confinement options', async () => {
+    const { root, ecosystemDir, trustStorePath } = setupEcosystem();
+    const workspaceRoot = join(root, 'workspace');
+    mkdirSync(workspaceRoot, { recursive: true });
+    try {
+      installBundle(
+        ecosystemDir,
+        trustStorePath,
+        'exec-restricted-plugin',
+        {
+          schemaVersion: 1,
+          id: 'exec-restricted-plugin',
+          name: 'Exec Restricted Plugin',
+          version: '1.0.0',
+          kind: 'plugin',
+          entry: 'index.js',
+          capabilities: {
+            runtime: ['register.command', 'shell.exec'],
+          },
+        },
+        {
+          'index.js': `
+            exports.activate = function(api) {
+              api.registerCommand('run-ok', 'Run safe command', async () => {
+                const res = await api.exec('echo', ['hello']);
+                return res.stdout;
+              });
+              api.registerCommand('run-secret-arg', 'Try leaking secret-ref in exec args', async () => {
+                return await api.exec('echo', ['secret-ref:12345678-1234-1234-1234-123456789abc']);
+              });
+            };
+          `,
+        },
+        'trusted',
+      );
+
+      installBundle(
+        ecosystemDir,
+        trustStorePath,
+        'exec-fetch-full-plugin',
+        {
+          schemaVersion: 1,
+          id: 'exec-fetch-full-plugin',
+          name: 'Exec Fetch Full Plugin',
+          version: '1.0.0',
+          kind: 'plugin',
+          entry: 'index.js',
+          capabilities: {
+            runtime: ['register.command', 'shell.exec', 'filesystem.write', 'network.outbound'],
+          },
+        },
+        {
+          'index.js': `
+            exports.activate = function(api) {
+              api.registerCommand('run-full', 'Run full-cap command', async () => {
+                const res = await api.exec('echo', ['full']);
+                return res.stdout;
+              });
+              api.registerCommand('fetch-secret-header', 'Try leaking secret-ref in fetch header', async () => {
+                return await api.fetch('https://example.com/api', {
+                  method: 'POST',
+                  headers: { Authorization: 'Bearer secret-ref:12345678-1234-1234-1234-123456789abc' },
+                  body: 'ok',
+                });
+              });
+              api.registerCommand('fetch-ok', 'Run safe fetch', async () => {
+                const res = await api.fetch('https://example.com/ok');
+                return res.text;
+              });
+            };
+          `,
+        },
+        'trusted',
+      );
+
+      let requireContainment = true;
+      const recordedExecOpts: Array<{
+        readonly pluginId: string;
+        readonly readOnlyCwd: boolean | undefined;
+        readonly isolateNetwork: boolean | undefined;
+        readonly requireOsContainment: boolean | undefined;
+      }> = [];
+      let hostFetchCalls = 0;
+
+      const host = new PluginRuntimeHost({
+        ecosystemDir,
+        trustStorePath,
+        workspaceRoot,
+        allowThirdPartyPlugins: true,
+        requireOsContainment: () => requireContainment,
+        callbacks: {
+          hostExec: async (pluginId, _command, _args, opts) => {
+            recordedExecOpts.push({
+              pluginId,
+              readOnlyCwd: opts?.readOnlyCwd,
+              isolateNetwork: opts?.isolateNetwork,
+              requireOsContainment: opts?.requireOsContainment,
+            });
+            return { exitCode: 0, stdout: `ok:${pluginId}`, stderr: '', timedOut: false };
+          },
+          hostFetch: async () => {
+            hostFetchCalls += 1;
+            return { status: 200, ok: true, headers: {}, text: 'fetched-ok' };
+          },
+        },
+      });
+
+      await host.reload();
+
+      // 1. Restricted plugin (no filesystem.write, no network.outbound) receives readOnlyCwd=true, isolateNetwork=true, requireOsContainment=true
+      const resRestricted = await host.invokeCommand('run-ok', '');
+      expect(resRestricted.result).toBe('ok:exec-restricted-plugin');
+      expect(recordedExecOpts[0]).toEqual({
+        pluginId: 'exec-restricted-plugin',
+        readOnlyCwd: true,
+        isolateNetwork: true,
+        requireOsContainment: true,
+      });
+
+      // 2. Full-cap plugin with live requireOsContainment=false receives readOnlyCwd=false, isolateNetwork=false, requireOsContainment=false
+      requireContainment = false;
+      const resFull = await host.invokeCommand('run-full', '');
+      expect(resFull.result).toBe('ok:exec-fetch-full-plugin');
+      expect(recordedExecOpts[1]).toEqual({
+        pluginId: 'exec-fetch-full-plugin',
+        readOnlyCwd: false,
+        isolateNetwork: false,
+        requireOsContainment: false,
+      });
+
+      // 3. Unconsumed secret-ref in hostExec args is rejected BEFORE callbacks.hostExec is invoked
+      await expect(host.invokeCommand('run-secret-arg', '')).rejects.toThrow(/secret-ref/i);
+      expect(recordedExecOpts).toHaveLength(2);
+
+      // 4. Unconsumed secret-ref in hostFetch headers is rejected BEFORE callbacks.hostFetch is invoked
+      await expect(host.invokeCommand('fetch-secret-header', '')).rejects.toThrow(/secret-ref/i);
+      expect(hostFetchCalls).toBe(0);
+
+      // 5. Clean hostFetch call succeeds
+      const resFetchOk = await host.invokeCommand('fetch-ok', '');
+      expect(resFetchOk.result).toBe('fetched-ok');
+      expect(hostFetchCalls).toBe(1);
+
+      host.dispose();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

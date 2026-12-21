@@ -30,6 +30,7 @@ import { collectCombinedShellAssignments } from './destructive-ops.ts';
 import { readTextFileBounded } from './command-expansion.ts';
 import {
   CURL_SHORT_VALUE_FLAGS,
+  extractSshLogWriteTargets,
   matchCurlSideOutputLongOpt,
   matchWgetSideOutputLongOpt,
   PATCH_LONG_VALUE_SPECS,
@@ -41,7 +42,7 @@ import {
 
 const RUN_BY_ITSELF_WRITER_PROGS: ReadonlySet<string> = new Set([
   'tee', 'cp', 'mv', 'install', 'ln', 'touch', 'dd', 'sed', 'gsed', 'sort', 'sponge', 'curl', 'wget', 'rsync', 'patch', 'crontab',
-  'tar', 'gtar', 'bsdtar', 'unzip', 'git',
+  'tar', 'gtar', 'bsdtar', 'unzip', 'git', 'ssh', 'slogin', 'autossh',
 ]);
 
 
@@ -1389,6 +1390,8 @@ export function detectRunByItselfMutation(
               break;
             }
             if (!sawListFlag || sawMutatingOrUnknown) return 'crontab';
+          } else if (p === 'ssh' || p === 'slogin' || p === 'autossh') {
+            for (const t of extractSshLogWriteTargets(p, prog.args, prog.words)) pushTarget(t.value, t.built);
           } else {
             const shortValueFlags = p === 'install' ? INSTALL_SHORT_VALUE_FLAGS : CP_MV_LN_SHORT_VALUE_FLAGS;
             const supportsTargetDirFlag = p === 'cp' || p === 'mv' || p === 'install' || p === 'ln';

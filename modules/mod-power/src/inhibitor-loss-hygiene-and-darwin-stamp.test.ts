@@ -80,7 +80,7 @@ describe('mod-power inhibitor loss teardown, stdin FD hygiene, and macOS ownerSt
     let exitHooksUnregistered = false;
     const pm = new PowerManager({
       seam,
-      policy: { mode: 'while-active', inhibitMode: 'block' },
+      policy: { mode: 'while-active', inhibitMode: 'block', allowOnBattery: true },
       enableClockJump: false,
       registerProcessExitHooks: () => () => {
         exitHooksUnregistered = true;

@@ -456,6 +456,13 @@ function changeInput(el: MiniElement, value: string): void {
   }
 }
 
+function triggerLoad(el: MiniElement): void {
+  const onLoad = getReactProps(el)['onLoad'];
+  if (typeof onLoad === 'function') {
+    onLoad({ target: el, currentTarget: el });
+  }
+}
+
 function clickBtnByText(root: MiniElement, label: string): void {
   const target = root.querySelectorAll('button').find((b) => b.textContent.includes(label));
   if (!target) throw new Error(`Button containing "${label}" not found`);
@@ -699,6 +706,7 @@ describe('Plugin Manager, MCP App Frame, Kanban CAS & PDF Inflate Contracts', ()
     iframe.contentWindow = fakeWin;
 
     await act(async () => {
+      triggerLoad(iframe);
       win.dispatchEvent(new MiniEvent('message', {
         origin: 'null',
         source: fakeWin,

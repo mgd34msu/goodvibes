@@ -977,7 +977,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         taintLedger: policy.taintLedger,
         secretValuesProvider,
         requireOsContainment: policy.requiresOsContainment(),
-        ...(decision.isolateNetwork !== undefined ? { isolateNetwork: decision.isolateNetwork } : {}),
+        ...(decision.isolateNetwork === true ? { isolateNetwork: true } : {}),
       });
       const secretVals = secretValuesProvider();
       return {

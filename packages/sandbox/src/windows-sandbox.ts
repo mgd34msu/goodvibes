@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { win32 } from 'node:path';
 import { dlopen, FFIType, ptr } from 'bun:ffi';
 import type { ContainmentResourceLimits } from './backends.ts';
+import { matchesForbiddenSystemPath } from './paths.ts';
 
 // ---------------------------------------------------------------------------
 // Win32 Job Object Constants & Struct Layouts (64-bit Windows ABI)
@@ -587,17 +588,19 @@ function stripWinDevicePrefix(rawPath: string): string {
   return slashNorm;
 }
 
-function stripWinSegmentTrailingDotsSpaces(seg: string): string {
+function stripWinSegmentAdsAndTrailingDotsSpaces(seg: string): string {
   if (seg === '.' || seg === '..') return seg;
-  return seg.replace(/[. ]+$/, '');
+  return seg.replace(/:.*$/, '').replace(/[. ]+$/, '');
 }
 
 function isSensitiveWindowsGrantPath(rawPath: string): boolean {
   const cleaned = stripWinDevicePrefix(rawPath);
-  const segments = cleaned
+  const withoutDrive = /^[a-zA-Z]:/.test(cleaned) ? cleaned.slice(2) : cleaned;
+  const segments = withoutDrive
     .split('\\')
     .filter(Boolean)
-    .map((s) => stripWinSegmentTrailingDotsSpaces(s).toLowerCase());
+    .map((s) => stripWinSegmentAdsAndTrailingDotsSpaces(s).toLowerCase())
+    .filter(Boolean);
   return segments.some((seg) => SENSITIVE_WINDOWS_SUBPATH_SEGMENTS.has(seg));
 }
 
@@ -623,7 +626,7 @@ function normalizeWinAclCompare(rawPath: string): string {
   const segs = rest
     .split('\\')
     .filter(Boolean)
-    .map((s) => stripWinSegmentTrailingDotsSpaces(s))
+    .map((s) => stripWinSegmentAdsAndTrailingDotsSpaces(s))
     .filter(Boolean);
   let rebuilt: string;
   if (root) {
@@ -642,6 +645,39 @@ function normalizeWinAclCompare(rawPath: string): string {
   return stripped.toLowerCase();
 }
 
+function isDisallowedWindowsGrantPath(rawPath: string): boolean {
+  const slashNorm = rawPath.trim().replaceAll('/', '\\');
+  if (!slashNorm) return true;
+  if (/^\\\\[?.]\\/.test(slashNorm)) {
+    // Only allow Win32 extended drive-letter (`\\?\C:\...`) or UNC (`\\?\UNC\server\share...`) paths.
+    // Reject all NT device/object-manager paths (`\\?\GLOBALROOT\...`, `\\?\Volume{...}\...`, etc.).
+    const isDriveExtended = /^\\\\[?.]\\[a-zA-Z]:(?:\\|$)/.test(slashNorm);
+    const isUncExtended = /^\\\\[?.]\\unc\\[^\\]+\\[^\\]+(?:\\|$)/i.test(slashNorm);
+    if (!isDriveExtended && !isUncExtended) {
+      return true;
+    }
+  }
+  const cleaned = stripWinDevicePrefix(rawPath);
+  // Reject any non-drive-letter `:` (NTFS Alternate Data Streams such as `:$DATA`, `::$INDEX_ALLOCATION`).
+  const hasNonDriveColon = /^[a-zA-Z]:/.test(cleaned)
+    ? cleaned.slice(2).includes(':')
+    : cleaned.includes(':');
+  if (hasNonDriveColon) {
+    return true;
+  }
+  if (isSensitiveWindowsGrantPath(rawPath)) {
+    return true;
+  }
+  const normalizedCompare = normalizeWinAclCompare(rawPath);
+  if (
+    matchesForbiddenSystemPath(cleaned, true)
+    || (normalizedCompare !== '' && matchesForbiddenSystemPath(normalizedCompare, true))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function isWinPathAtOrInside(candidate: string, ancestor: string): boolean {
   const cand = normalizeWinAclCompare(candidate);
   const anc = normalizeWinAclCompare(ancestor);
@@ -653,8 +689,9 @@ function isWinPathAtOrInside(candidate: string, ancestor: string): boolean {
 
 /**
  * Compute explicit workspace ACL grants for an AppContainer SID, refusing any sensitive
- * credential/product-home paths (`.ssh`, `.aws`, `.goodvibes`, etc.) and enforcing
- * read-only dominance over read-write grants.
+ * credential/product-home paths (`.ssh`, `.aws`, `.goodvibes`, etc.), NTFS ADS, NT device
+ * paths (`\\?\GLOBALROOT`, `\\?\Volume{...}`), and forbidden Windows system paths, while
+ * enforcing read-only dominance over read-write grants.
  */
 export function buildAppContainerWorkspaceAclSpec(options: {
   readonly workspacePath: string;
@@ -667,7 +704,7 @@ export function buildAppContainerWorkspaceAclSpec(options: {
   const seenRoKeys = new Set<string>();
   for (const ro of options.extraRoBinds ?? []) {
     const trimmed = ro.trim();
-    if (!trimmed || isSensitiveWindowsGrantPath(trimmed)) continue;
+    if (!trimmed || isDisallowedWindowsGrantPath(trimmed)) continue;
     const key = normalizeWinAclCompare(trimmed);
     if (!key || seenRoKeys.has(key)) continue;
     seenRoKeys.add(key);
@@ -675,7 +712,7 @@ export function buildAppContainerWorkspaceAclSpec(options: {
   }
 
   const workspaceTrimmed = options.workspacePath.trim();
-  const workspaceValid = Boolean(workspaceTrimmed) && !isSensitiveWindowsGrantPath(workspaceTrimmed);
+  const workspaceValid = Boolean(workspaceTrimmed) && !isDisallowedWindowsGrantPath(workspaceTrimmed);
   const workspaceIsReadOnly =
     Boolean(options.readOnlyCwd)
     || (workspaceValid && validRoPaths.some((ro) => isWinPathAtOrInside(workspaceTrimmed, ro)));
@@ -687,7 +724,7 @@ export function buildAppContainerWorkspaceAclSpec(options: {
   const seen = new Set<string>();
   const addGrant = (rawPath: string, access: 'read-write' | 'read-only'): void => {
     const trimmed = rawPath.trim();
-    if (!trimmed || isSensitiveWindowsGrantPath(trimmed)) return;
+    if (!trimmed || isDisallowedWindowsGrantPath(trimmed)) return;
     const key = normalizeWinAclCompare(trimmed);
     if (!key || seen.has(key)) return;
     seen.add(key);
@@ -709,7 +746,7 @@ export function buildAppContainerWorkspaceAclSpec(options: {
   }
   for (const rw of options.extraRwBinds ?? []) {
     const trimmed = rw.trim();
-    if (!trimmed || isSensitiveWindowsGrantPath(trimmed)) continue;
+    if (!trimmed || isDisallowedWindowsGrantPath(trimmed)) continue;
     // RO always dominates RW: exclude any RW grant at/inside an RO root or an ancestor whose
     // inherited `(OI)(CI)` write ACE would make a nested RO root or read-only cwd writable.
     if (effectiveRoRoots.some((ro) => isWinPathAtOrInside(trimmed, ro) || isWinPathAtOrInside(ro, trimmed))) {

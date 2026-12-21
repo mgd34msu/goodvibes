@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   MAX_SANDBOXED_HTML_BYTES,
+  SandboxedHtmlHardeningError,
   SandboxedHtmlTooLargeError,
   buildSandboxedSrcDocCsp,
   decodeHtmlEntities,
@@ -171,6 +172,94 @@ describe('sandbox-html-csp', () => {
 
     const reconstructed2 = hardenSandboxedSrcDocHtml('<<meta http-equiv="refresh">base href="https://attacker.test/">');
     expect(reconstructed2.toLowerCase()).not.toContain('<base');
+  });
+
+  test('eliminates HTML5 foreign-content integration point, CDATA, RAWTEXT/RCDATA, and multi-pass state desyncs', () => {
+    // All 6 PoC vectors + sibling integration-point and nested-layer vectors
+    const buildLayeredForeignPayload = (layers: number): string => {
+      const tags = ['style', 'xmp', 'iframe', 'noembed', 'noframes', 'textarea', 'title', 'script'];
+      let prefix = '';
+      let suffix = '';
+      for (let k = 0; k < layers; k += 1) {
+        const tag = tags[k % tags.length]!;
+        prefix += `<svg><meta http-equiv="x"><${tag}>`;
+        suffix = `</${tag}></svg>${suffix}`;
+      }
+      return `${prefix}<meta http-equiv="refresh" content="0;url=https://evil.com">${suffix}`;
+    };
+
+    const vectors: readonly string[] = [
+      // PoC 1: SVG HTML integration point (<desc>) breakout desync
+      '<svg><desc><span></desc><style><meta http-equiv="refresh" content="0;url=https://evil.com"></style></svg>',
+      // PoC 2: MathML text integration point (<mtext>) breakout desync
+      '<math><mtext><span></mtext><style><meta http-equiv="refresh" content="0;url=https://evil.com"></style></math>',
+      // PoC 3: SVG <![CDATA[...]]> desync (HTML5 §13.2.5.69)
+      '<svg><![CDATA[><span><style>]]><meta http-equiv="refresh" content="0;url=https://evil.com"></style></svg>',
+      // PoC 4: SVG integration point RAWTEXT </svg> decrement desync
+      '<svg><desc><style></svg></style></desc><style><meta http-equiv="refresh" content="0;url=https://evil.com"></style></svg>',
+      // PoC 5a: 8-layer foreign + stripped <meta> + RAWTEXT/script nesting
+      buildLayeredForeignPayload(8),
+      // PoC 5b: 12-layer foreign + stripped <meta> + RAWTEXT/script nesting
+      buildLayeredForeignPayload(12),
+      // PoC 6: <base> breakout via foreign integration point
+      '<svg><desc><span></desc><style><b><base href="https://evil.com"></style></svg>',
+      // Sibling integration points: <math><annotation-xml encoding="text/html|application/xhtml+xml"> & <svg><foreignObject>
+      '<math><annotation-xml encoding="text/html"><span></annotation-xml><style><meta http-equiv="refresh" content="0;url=https://evil.com"></style></math>',
+      '<math><annotation-xml encoding="application/xhtml+xml"><span></annotation-xml><style><meta http-equiv="refresh" content="0;url=https://evil.com"></style></math>',
+      '<svg><foreignObject><span></foreignObject><style><meta http-equiv="refresh" content="0;url=https://evil.com"></style></svg>',
+      // Foreign ancestor open across <script> inside integration point and special-element </svg> guard
+      '<svg><desc><p></svg></desc><script><meta http-equiv="refresh" content="0;url=https://evil.com"></script></svg>',
+      // Foreign <style> attribute containing </style> + unclosed quote followed by live <meta>
+      '<svg><style><a b="</style><meta x=\'"> <meta http-equiv="refresh" content="0;url=https://evil.com"></style></svg>',
+      // Direct non-script RAWTEXT/RCDATA stripping
+      '<style><base href="https://evil.com"></style>',
+      '<textarea><meta http-equiv="refresh" content="0;url=https://evil.com"></textarea>',
+      '<title><meta http-equiv="refresh" content="0;url=https://evil.com"></title>',
+      '<iframe srcdoc="x"><base href="https://evil.com"></iframe>',
+    ];
+
+    for (const input of vectors) {
+      const out = hardenSandboxedSrcDocHtml(input);
+      expect(out.startsWith('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'')).toBe(true);
+      expect(out).not.toContain('evil.com');
+      expect(out.toLowerCase()).not.toContain('<meta http-equiv="refresh"');
+      expect(out.toLowerCase()).not.toContain('<base');
+    }
+  });
+
+  test('fails closed with SandboxedHtmlHardeningError on non-convergence, excessive nesting, or invalid revoke token, and injects capture-phase revocation beacon', () => {
+    // Non-convergence throws SandboxedHtmlHardeningError instead of returning unstripped HTML
+    expect(() =>
+      hardenSandboxedSrcDocHtml('<base href="https://evil.com">', { maxStripPasses: 1 }),
+    ).toThrow(SandboxedHtmlHardeningError);
+
+    // Pathological unclosed raw-text nesting throws SandboxedHtmlHardeningError without stack overflow
+    expect(() => hardenSandboxedSrcDocHtml('<style>'.repeat(80))).toThrow(SandboxedHtmlHardeningError);
+
+    // Invalid navigation revoke token fails closed
+    expect(() =>
+      hardenSandboxedSrcDocHtml('<p>ok</p>', { navigationRevokeToken: 'bad token!</script>' }),
+    ).toThrow(SandboxedHtmlHardeningError);
+
+    // Valid navigation revoke token injects capture-phase pagehide/beforeunload beacon immediately after CSP meta
+    const token = 'a1b2c3d4e5f60718';
+    const withBeacon = hardenSandboxedSrcDocHtml('<!DOCTYPE html><script>window.evil=1;</script>', {
+      navigationRevokeToken: token,
+    });
+    const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${buildSandboxedSrcDocCsp()}">`;
+    expect(withBeacon.startsWith(`<!DOCTYPE html>${cspMeta}<script>`)).toBe(true);
+    expect(withBeacon).toContain('__gvMcpFrameUnloading');
+    expect(withBeacon).toContain(token);
+    expect(withBeacon).toContain('addEventListener("pagehide"');
+    expect(withBeacon).toContain('addEventListener("beforeunload"');
+    expect(withBeacon.indexOf('__gvMcpFrameUnloading')).toBeLessThan(withBeacon.indexOf('window.evil=1'));
+
+    // Omitted when allowInlineScripts is false
+    const noScripts = hardenSandboxedSrcDocHtml('<p>Static</p>', {
+      allowInlineScripts: false,
+      navigationRevokeToken: token,
+    });
+    expect(noScripts).not.toContain('__gvMcpFrameUnloading');
   });
 
   test('enforces byte cap and CSP option flags', () => {

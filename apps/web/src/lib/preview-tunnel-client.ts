@@ -1,5 +1,11 @@
 import type { ActiveClientTransport, GoodVibesClient } from '@goodvibes/client-runtime';
 import { getAppBasePath, isLoopbackHostName, parseSafeDaemonUrl } from './desktop-bridge.ts';
+import {
+  MAX_SANDBOXED_HTML_BYTES,
+  SandboxedHtmlHardeningError,
+  SandboxedHtmlTooLargeError,
+  hardenSandboxedSrcDocHtml,
+} from './sandbox-html-csp.ts';
 import { resolveClientAuthToken, type ClientWithOptionalAuthToken } from './step-up-rpc.ts';
 
 export type PreviewTunnelHost = '127.0.0.1' | '::1';
@@ -258,6 +264,20 @@ export async function fetchRelayedPreviewDocument(
       ...(options?.signal ? { signal: options.signal } : {}),
     });
     const contentType = res.headers.get('content-type') ?? 'text/plain';
+    const contentLenHeader = res.headers.get('content-length');
+    if (contentLenHeader) {
+      const declaredLen = Number.parseInt(contentLenHeader, 10);
+      if (Number.isFinite(declaredLen) && declaredLen > MAX_SANDBOXED_HTML_BYTES) {
+        return {
+          ok: false,
+          status: res.ok ? 413 : res.status,
+          contentType: 'text/plain',
+          error: res.ok
+            ? new SandboxedHtmlTooLargeError(declaredLen, MAX_SANDBOXED_HTML_BYTES).message
+            : `Relayed preview failed (HTTP ${res.status})`,
+        };
+      }
+    }
     const bodyText = await res.text();
     if (!res.ok) {
       return {
@@ -268,11 +288,39 @@ export async function fetchRelayedPreviewDocument(
       };
     }
     const isHtml = /text\/html|application\/xhtml\+xml/i.test(contentType);
+    if (isHtml) {
+      try {
+        const hardenedHtml = hardenSandboxedSrcDocHtml(bodyText, { allowForms: true });
+        return {
+          ok: true,
+          status: res.status,
+          contentType,
+          html: hardenedHtml,
+        };
+      } catch (err) {
+        if (err instanceof SandboxedHtmlTooLargeError) {
+          return { ok: false, status: 413, contentType: 'text/plain', error: err.message };
+        }
+        if (err instanceof SandboxedHtmlHardeningError) {
+          return { ok: false, status: 422, contentType: 'text/plain', error: err.message };
+        }
+        throw err;
+      }
+    }
+    const byteLength = new TextEncoder().encode(bodyText).byteLength;
+    if (byteLength > MAX_SANDBOXED_HTML_BYTES) {
+      return {
+        ok: false,
+        status: 413,
+        contentType: 'text/plain',
+        error: new SandboxedHtmlTooLargeError(byteLength, MAX_SANDBOXED_HTML_BYTES).message,
+      };
+    }
     return {
       ok: true,
       status: res.status,
       contentType,
-      ...(isHtml ? { html: bodyText } : { text: bodyText }),
+      text: bodyText,
     };
   } catch (err) {
     return {

@@ -1,6 +1,7 @@
 import { posix } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { isBundlePrivilegeDowngraded } from './bundle-activation.ts';
 import {
   createBundleCapabilityGuard,
@@ -677,6 +678,7 @@ export async function performPluginReload(
               );
             }
             guard.enforce('runtime', 'network.outbound');
+            assertNoUnconsumedSecretRefs({ url, headers: init?.headers, body: init?.body }, `plugin "${pluginId}" fetch request`);
             if (ctx.callbacks.hostFetch) {
               const resp = await ctx.callbacks.hostFetch(pluginId, url, init);
               const extraSecrets = ctx.callbacks.secretValuesProvider?.();
@@ -705,6 +707,7 @@ export async function performPluginReload(
               );
             }
             guard.enforce('runtime', 'shell.exec');
+            assertNoUnconsumedSecretRefs({ command, args, cwd: opts?.cwd }, `plugin "${pluginId}" exec request`);
             if (ctx.callbacks.hostExec) {
               const root = ctx.getEffectiveWorkspaceRoot();
               const normalizedCwd = opts?.cwd
@@ -714,6 +717,9 @@ export async function performPluginReload(
               const normalizedOpts: PluginHostExecOptions = {
                 ...(opts ?? {}),
                 cwd: normalizedCwd,
+                readOnlyCwd: !guard.allows('runtime', 'filesystem.write'),
+                isolateNetwork: !guard.allows('runtime', 'network.outbound'),
+                requireOsContainment: ctx.isOsContainmentRequired(),
               };
               const res = await ctx.callbacks.hostExec(pluginId, command, args, normalizedOpts);
               const extraSecrets = ctx.callbacks.secretValuesProvider?.();

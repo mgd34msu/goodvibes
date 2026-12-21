@@ -212,9 +212,14 @@ export function wrapContainedCommand(
     const expandedProductHomes = expandBwrapTargets(productHomes);
     const expandedDeniedTargets = expandBwrapTargets(deniedHomeTargets);
     const expandedWriteDeniedTargets = [...expandedDeniedTargets, ...expandBwrapTargets(writeOnlyDeniedTargets)];
+    const isWorktreeExemptProductHome = (d: string, target: string, isV4Wt: boolean): boolean =>
+      isV4Wt
+      && expandedProductHomes.some((ph) => isPathEqual(d, ph))
+      && isPathStrictlyInside(target, d);
     if (
-      !isRealCwdGoodVibesWorktree
-      && expandedDeniedTargets.some((d) => !escapesRelative(relative(d, realCwd)))
+      expandedDeniedTargets.some(
+        (d) => !isWorktreeExemptProductHome(d, realCwd, isRealCwdGoodVibesWorktree) && !escapesRelative(relative(d, realCwd)),
+      )
     ) {
       throw new Error(`Refused to sandbox command with working directory inside sensitive path (${realCwd}).`);
     }
@@ -389,12 +394,7 @@ export function wrapContainedCommand(
         const blockedTargets = isWritable ? expandedWriteDeniedTargets : expandedDeniedTargets;
         if (
           blockedTargets.some((d) => {
-            if (
-              allowV4WorktreeRo
-              && !isWritable
-              && expandedProductHomes.some((ph) => isPathEqual(d, ph))
-              && isPathStrictlyInside(norm, d)
-            ) {
+            if (isWorktreeExemptProductHome(d, norm, allowV4WorktreeRo && !isWritable)) {
               return false;
             }
             return !escapesRelative(relative(d, norm)) || !escapesRelative(relative(norm, d));
@@ -670,7 +670,14 @@ export function wrapContainedCommand(
       const coveredSensitiveTargets = new Set<string>(sensitiveTargetSet);
       const isSensitivePathOrTarget = (candidate: string): boolean => {
         if (coveredSensitiveTargets.has(candidate)) return true;
-        return sensitiveSpecs.some((s) => isPathAtOrInside(candidate, s.target));
+        return sensitiveSpecs.some(
+          (s) =>
+            !(
+              isRealCwdGoodVibesWorktree
+              && isWorktreeExemptProductHome(s.target, candidate, isV4GoodVibesWorktreePath(candidate, realHome))
+            )
+            && isPathAtOrInside(candidate, s.target),
+        );
       };
       const isForbiddenOverlaySourceDir = (realDir: string, lexicalCandidate: string): boolean => {
         const norm = realDir.length > 1 ? realDir.replace(/\/+$/, '') : realDir;

@@ -298,10 +298,11 @@ export function createDaemonExecutionRuntime(
         action: 'allow',
         reason: gate.reason,
         decidedBy: 'rule',
-        ...(gate.isolateNetwork !== undefined ? { isolateNetwork: gate.isolateNetwork } : {}),
+        ...(gate.isolateNetwork === true ? { isolateNetwork: true } : {}),
+        ...(gate.updatedInput !== undefined ? { updatedInput: gate.updatedInput } : {}),
       };
     },
-    ...(daemon.policy.requiresOsContainment() ? { requireSandbox: true } : {}),
+    requireOsContainment: () => daemon.policy.requiresOsContainment(),
   });
 
   const mcpGateway = new McpUpstreamGateway(daemon);
@@ -732,6 +733,7 @@ export function createDaemonExecutionRuntime(
       ...(input.payload !== undefined ? { payload: input.payload } : {}),
       createdAt: daemon.clockNow(),
     });
+    mcpGateway.revokeBySession(input.sessionId);
     if (suspension.wakeAt !== undefined) {
       daemon.engine.enqueueOutboxEffect(
         SUSPENSION_WAKEUP_OUTBOX_KIND,

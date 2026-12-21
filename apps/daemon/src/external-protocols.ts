@@ -404,6 +404,60 @@ export class ExternalProtocolsHandler {
     return { ok: true, body: parsed as Record<string, unknown>, ...(liveAuth ? { authRes: liveAuth } : {}) };
   }
 
+  private createManagedAuthHandle(input: {
+    readonly req: Request;
+    readonly liveAuth: ResolvedRequestAuth;
+    readonly isInactive: () => boolean;
+    readonly onRevoke: () => void;
+  }): {
+    readonly clientHandle: ActiveSseClient;
+    readonly revalidate: () => AuthPrincipal | null;
+  } {
+    const { req, liveAuth, isInactive, onRevoke } = input;
+    const presentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
+    let currentPrincipal: AuthPrincipal = liveAuth.principal;
+
+    const revalidate = (): AuthPrincipal | null => {
+      if (isInactive()) return null;
+      if (!this.daemon.auth.isCookieSessionAlive(liveAuth.cookieId)) {
+        onRevoke();
+        return null;
+      }
+      const liveNow = this.daemon.auth.revalidateStoredPrincipal({
+        rawToken: liveAuth.rawToken,
+        principal: currentPrincipal,
+        authSource: liveAuth.authSource,
+      });
+      if (!liveNow) {
+        onRevoke();
+        return null;
+      }
+      if (presentedRelayCode && !this.daemon.auth.isPresentedRelayCodeActive(presentedRelayCode)) {
+        onRevoke();
+        return null;
+      }
+      currentPrincipal = liveNow;
+      clientHandle.principal = liveNow;
+      return liveNow;
+    };
+
+    const isPeer = currentPrincipal.kind === 'device' && currentPrincipal.peerCeiling !== undefined;
+    const clientHandle: ActiveSseClient = {
+      ...(currentPrincipal.kind === 'device'
+        ? { deviceId: currentPrincipal.deviceId, authKind: (isPeer ? 'peer' : 'device') as DeviceAuthKind }
+        : {}),
+      principalKey: toPrincipalKey(currentPrincipal),
+      ...(liveAuth.cookieId ? { cookieId: liveAuth.cookieId } : {}),
+      ...(presentedRelayCode ? { relayCode: presentedRelayCode } : {}),
+      principal: currentPrincipal,
+      revalidatePrincipal: revalidate,
+      close: () => {
+        onRevoke();
+      },
+    };
+    return { clientHandle, revalidate };
+  }
+
   private createManagedSseResponse(input: {
     readonly req: Request;
     readonly helpers: HttpRequestHelpers;
@@ -417,13 +471,11 @@ export class ExternalProtocolsHandler {
   }): Response {
     const { req, helpers, liveAuth, run } = input;
     const encoder = new TextEncoder();
-    const presentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
     let abortAndClose: () => void = () => {};
 
     const stream = new ReadableStream<Uint8Array>({
       start: (controller) => {
         let closed = false;
-        let currentPrincipal: AuthPrincipal = liveAuth.principal;
         const streamAbort = new AbortController();
         const combinedSignal = AbortSignal.any([req.signal, streamAbort.signal]);
 
@@ -449,31 +501,12 @@ export class ExternalProtocolsHandler {
           abortAndClose();
         };
 
-        const revalidate = (): AuthPrincipal | null => {
-          if (closed || req.signal.aborted || streamAbort.signal.aborted) {
-            return null;
-          }
-          if (!this.daemon.auth.isCookieSessionAlive(liveAuth.cookieId)) {
-            abortAndClose();
-            return null;
-          }
-          const liveNow = this.daemon.auth.revalidateStoredPrincipal({
-            rawToken: liveAuth.rawToken,
-            principal: currentPrincipal,
-            authSource: liveAuth.authSource,
-          });
-          if (!liveNow) {
-            abortAndClose();
-            return null;
-          }
-          if (presentedRelayCode && !this.daemon.auth.isPresentedRelayCodeActive(presentedRelayCode)) {
-            abortAndClose();
-            return null;
-          }
-          currentPrincipal = liveNow;
-          clientHandle.principal = liveNow;
-          return liveNow;
-        };
+        const { clientHandle, revalidate } = this.createManagedAuthHandle({
+          req,
+          liveAuth,
+          isInactive: () => closed || req.signal.aborted || streamAbort.signal.aborted,
+          onRevoke: abortAndClose,
+        });
 
         const sendJson = (payload: Record<string, unknown>): boolean => {
           if (closed) return false;
@@ -501,20 +534,11 @@ export class ExternalProtocolsHandler {
           try { controller.close(); } catch { /* already closed */ }
         };
 
-        const isPeer = currentPrincipal.kind === 'device' && currentPrincipal.peerCeiling !== undefined;
-        const clientHandle: ActiveSseClient = {
-          ...(currentPrincipal.kind === 'device'
-            ? { deviceId: currentPrincipal.deviceId, authKind: (isPeer ? 'peer' : 'device') as DeviceAuthKind }
-            : {}),
-          principalKey: toPrincipalKey(currentPrincipal),
-          ...(liveAuth.cookieId ? { cookieId: liveAuth.cookieId } : {}),
-          ...(presentedRelayCode ? { relayCode: presentedRelayCode } : {}),
-          principal: currentPrincipal,
-          revalidatePrincipal: revalidate,
-          close: () => {
-            abortAndClose();
-          },
-        };
+        if (req.signal.aborted) {
+          cleanup();
+          try { controller.close(); } catch { /* already closed */ }
+          return;
+        }
 
         this.daemon.auth.activeSseClients.add(clientHandle);
         req.signal.addEventListener('abort', onReqAbort, { once: true });
@@ -545,6 +569,93 @@ export class ExternalProtocolsHandler {
         },
       }),
     );
+  }
+
+  private async executeTurnWithManagedAuth(input: {
+    readonly req: Request;
+    readonly helpers: HttpRequestHelpers;
+    readonly liveAuth: ResolvedRequestAuth;
+    readonly sessionId: string;
+    readonly prompt: string;
+    readonly isNonOwner: boolean;
+  }): Promise<
+    | { readonly ok: true; readonly outcome: TurnCompletionOutcome; readonly principal: AuthPrincipal }
+    | { readonly ok: false; readonly response: Response }
+  > {
+    const { req, helpers, liveAuth, sessionId, prompt, isNonOwner } = input;
+    if (req.signal.aborted) {
+      return { ok: false, response: helpers.withCors(new Response('Client Closed Request', { status: 499 })) };
+    }
+    const authAbort = new AbortController();
+    const combinedSignal = AbortSignal.any([req.signal, authAbort.signal]);
+    let revoked = false;
+    let cleaned = false;
+
+    const cleanup = (): void => {
+      if (cleaned) return;
+      cleaned = true;
+      this.daemon.auth.activeSseClients.delete(clientHandle);
+      req.signal.removeEventListener('abort', cleanup);
+    };
+
+    const revokeAndAbort = (): void => {
+      revoked = true;
+      cleanup();
+      if (!authAbort.signal.aborted) {
+        authAbort.abort();
+      }
+    };
+
+    const { clientHandle, revalidate } = this.createManagedAuthHandle({
+      req,
+      liveAuth,
+      isInactive: () => revoked || authAbort.signal.aborted,
+      onRevoke: revokeAndAbort,
+    });
+
+    const unauthorizedResponse = (): Response =>
+      helpers.withCors(
+        Response.json(
+          { ok: false, code: 'UNAUTHORIZED', message: 'Authentication revoked or expired during turn execution' },
+          { status: 401, headers: { 'cache-control': 'no-store' } },
+        ),
+      );
+    const forbiddenResponse = (): Response =>
+      helpers.withCors(
+        Response.json(
+          { ok: false, code: 'FORBIDDEN', message: 'Caller no longer has scope for target session' },
+          { status: 403, headers: { 'cache-control': 'no-store' } },
+        ),
+      );
+
+    if (req.signal.aborted) {
+      return { ok: false, response: helpers.withCors(new Response('Client Closed Request', { status: 499 })) };
+    }
+    this.daemon.auth.activeSseClients.add(clientHandle);
+    req.signal.addEventListener('abort', cleanup, { once: true });
+
+    let outcome: TurnCompletionOutcome;
+    try {
+      const prePrincipal = revalidate();
+      if (!prePrincipal) return { ok: false, response: unauthorizedResponse() };
+      if (!this.canStartTurns(prePrincipal) || !this.canReadSession(prePrincipal, sessionId)) {
+        return { ok: false, response: forbiddenResponse() };
+      }
+      outcome = await this.executeTurnAndAwait(sessionId, prompt, isNonOwner, combinedSignal);
+    } finally {
+      cleanup();
+    }
+
+    if (revoked) return { ok: false, response: unauthorizedResponse() };
+    if (req.signal.aborted) {
+      return { ok: false, response: helpers.withCors(new Response('Client Closed Request', { status: 499 })) };
+    }
+    const postPrincipal = revalidate();
+    if (!postPrincipal) return { ok: false, response: unauthorizedResponse() };
+    if (!this.canStartTurns(postPrincipal) || !this.canReadSession(postPrincipal, sessionId)) {
+      return { ok: false, response: forbiddenResponse() };
+    }
+    return { ok: true, outcome, principal: postPrincipal };
   }
 
   private executeTurnAndAwait(
@@ -810,13 +921,22 @@ export class ExternalProtocolsHandler {
       });
     }
 
-    const outcome = await this.executeTurnAndAwait(session.id, prompt, isNonOwner, req.signal);
+    const managed = await this.executeTurnWithManagedAuth({
+      req,
+      helpers,
+      liveAuth,
+      sessionId: session.id,
+      prompt,
+      isNonOwner,
+    });
+    if (!managed.ok) return managed.response;
+    const { outcome, principal: activePrincipal } = managed;
     if (outcome.status === 'failed') {
       return helpers.withCors(
         Response.json(
           {
             error: {
-              message: this.redactForExternal(outcome.error ?? 'Turn execution failed', livePrincipal),
+              message: this.redactForExternal(outcome.error ?? 'Turn execution failed', activePrincipal),
               type: 'server_error',
             },
           },
@@ -824,7 +944,7 @@ export class ExternalProtocolsHandler {
         ),
       );
     }
-    const safeContent = this.redactForExternal(outcome.content, livePrincipal);
+    const safeContent = this.redactForExternal(outcome.content, activePrincipal);
     return helpers.withCors(
       Response.json(
         {
@@ -1299,12 +1419,27 @@ export class ExternalProtocolsHandler {
         });
       }
 
-      const outcome = await this.executeTurnAndAwait(session.id, prompt, isNonOwner, req.signal);
+      const managed = await this.executeTurnWithManagedAuth({
+        req,
+        helpers,
+        liveAuth,
+        sessionId: session.id,
+        prompt,
+        isNonOwner,
+      });
+      if (!managed.ok) {
+        task.status = 'canceled';
+        task.output = undefined;
+        task.error = undefined;
+        task.updatedAt = this.daemon.clockNow();
+        return managed.response;
+      }
+      const { outcome, principal: activePrincipal } = managed;
       task.status = outcome.status;
       task.output = outcome.content;
       task.error = outcome.error;
       task.updatedAt = this.daemon.clockNow();
-      const safeOut = this.redactForExternal(outcome.content, livePrincipal);
+      const safeOut = this.redactForExternal(outcome.content, activePrincipal);
       return helpers.withCors(
         Response.json(
           {

@@ -1565,8 +1565,14 @@ export function checkRemoteShellArgs(
       if (flag === 'F' || flag === 'J') {
         return { reachesProduct: true, reason: `Remote shell "${name}" uses -${flag} config/jump option.` };
       }
+      if ((name === 'ssh' || name === 'slogin' || name === 'autossh') && flag === 'I') {
+        return { reachesProduct: true, reason: `Remote shell "${name}" uses -I PKCS#11 provider option.` };
+      }
       if ((name === 'scp' || name === 'sftp') && (flag === 'S' || flag === 'D')) {
         return { reachesProduct: true, reason: `Remote file transfer "${name}" uses -${flag} executable override option.` };
+      }
+      if (name === 'sftp' && flag === 'b') {
+        return { reachesProduct: true, reason: `Remote file transfer "sftp" uses -b batch file option.` };
       }
       if (flag === 'o') {
         const hasAttached = i < word.length - 1;

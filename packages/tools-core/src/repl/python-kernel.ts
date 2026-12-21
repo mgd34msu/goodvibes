@@ -230,9 +230,13 @@ _gv_boot()
 // Types
 // ---------------------------------------------------------------------------
 
+export type PythonPtcPolicyDecision = PolicyDecision & {
+  readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
+};
+
 export type PythonPtcPolicyEvaluator = (
   request: PolicyRequest,
-) => Promise<PolicyDecision> | PolicyDecision;
+) => Promise<PythonPtcPolicyDecision> | PythonPtcPolicyDecision;
 
 export type PythonPtcPolicyAskHandler = (
   request: PolicyRequest,
@@ -248,6 +252,7 @@ export interface PythonPtcKernelManagerOptions {
   readonly registry: ToolRegistry;
   readonly policyGate?: PolicyGate | undefined;
   readonly policyCheck?: PythonPtcPolicyEvaluator | undefined;
+  readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly permissionMode?: PermissionMode | ((sessionId: string) => PermissionMode) | undefined;
   readonly onPolicyAsk?: PythonPtcPolicyAskHandler | undefined;
   readonly maxSessions?: number | undefined;
@@ -601,13 +606,24 @@ export class PythonPtcKernelManager {
     }
   }
 
+  private isOsContainmentRequired(): boolean {
+    const req = this.options.requireOsContainment;
+    return typeof req === 'function' ? req() : req === true;
+  }
+
+  private withLiveContainment(ctx: ToolExecutionContext): ToolExecutionContext {
+    return this.isOsContainmentRequired() && !ctx.requireOsContainment
+      ? { ...ctx, requireOsContainment: true }
+      : ctx;
+  }
+
   private async getOrCreateSession(
     ctx: ToolExecutionContext,
     input: PythonPtcEvalInput,
   ): Promise<{ readonly ok: true; readonly session: KernelSession } | { readonly ok: false; readonly error: string }> {
     const wsRoots = resolveWorkspaceRoots(ctx);
     const safeWorkspace = assertSafeWorkspaceDir(ctx.workspaceRoot, 'workspace root');
-    const containment = resolveToolContainment(ctx, {
+    const containment = resolveToolContainment(this.withLiveContainment(ctx), {
       requireSandbox: input.requireSandbox,
       isolateNetwork: input.isolateNetwork,
     });
@@ -866,7 +882,7 @@ export class PythonPtcKernelManager {
         });
         return;
       }
-      const preContainment = resolveToolContainment(active.ctx);
+      const preContainment = resolveToolContainment(this.withLiveContainment(active.ctx));
       if (
         preContainment.blockedError
         || (preContainment.isolateNetwork && !session.posture.isolateNetwork)
@@ -893,7 +909,7 @@ export class PythonPtcKernelManager {
         (res) => {
           active.inFlightToolCalls = Math.max(0, active.inFlightToolCalls - 1);
           if (!session.alive) return;
-          const postContainment = resolveToolContainment(active.ctx);
+          const postContainment = resolveToolContainment(this.withLiveContainment(active.ctx));
           if (
             postContainment.blockedError
             || (postContainment.isolateNetwork && !session.posture.isolateNetwork)
@@ -919,7 +935,7 @@ export class PythonPtcKernelManager {
         (err: unknown) => {
           active.inFlightToolCalls = Math.max(0, active.inFlightToolCalls - 1);
           if (!session.alive) return;
-          const postContainment = resolveToolContainment(active.ctx);
+          const postContainment = resolveToolContainment(this.withLiveContainment(active.ctx));
           if (
             postContainment.blockedError
             || (postContainment.isolateNetwork && !session.posture.isolateNetwork)
@@ -1331,7 +1347,8 @@ export class PythonPtcKernelManager {
     }
 
     const wsRoots = resolveWorkspaceRoots(ctx);
-    const containment = resolveToolContainment(ctx);
+    const preCtx = this.withLiveContainment(ctx);
+    const containment = resolveToolContainment(preCtx);
     const activity = tool.describeActivity(parsed.data, {
       sessionId: ctx.sessionId,
       workspaceRoot: ctx.workspaceRoot,
@@ -1357,6 +1374,7 @@ export class PythonPtcKernelManager {
     };
 
     let policyIsolateNetwork: boolean | undefined;
+    let effectiveInput: unknown = parsed.data;
     const evaluator: PythonPtcPolicyEvaluator | undefined =
       this.options.policyCheck
       ?? (this.options.policyGate ? (req) => this.options.policyGate!.evaluate(req) : undefined);
@@ -1383,14 +1401,29 @@ export class PythonPtcKernelManager {
       if (decision.isolateNetwork !== undefined) {
         policyIsolateNetwork = decision.isolateNetwork;
       }
+      if (decision.updatedInput !== undefined) {
+        const reParsed = tool.inputSchema.safeParse(decision.updatedInput);
+        if (!reParsed.success) {
+          return {
+            ok: false,
+            error: redactLocalText(`Invalid rewritten arguments for "${name}": ${reParsed.error.message}`, extraSecrets),
+          };
+        }
+        effectiveInput = reParsed.data;
+      }
     }
 
+    const postCtx = this.withLiveContainment(ctx);
+    const effectiveIsolateNetwork: boolean | undefined =
+      postCtx.isolateNetwork === true || policyIsolateNetwork === true
+        ? true
+        : (policyIsolateNetwork ?? postCtx.isolateNetwork);
     const subCtx: ToolExecutionContext = {
-      ...ctx,
-      ...(policyIsolateNetwork !== undefined ? { isolateNetwork: policyIsolateNetwork } : {}),
+      ...postCtx,
+      ...(effectiveIsolateNetwork !== undefined ? { isolateNetwork: effectiveIsolateNetwork } : {}),
     };
 
-    const res = await tool.execute(parsed.data, subCtx);
+    const res = await tool.execute(effectiveInput, subCtx);
     const safeSecrets = subCtx.secretValuesProvider?.();
     if (!res.ok) {
       return {

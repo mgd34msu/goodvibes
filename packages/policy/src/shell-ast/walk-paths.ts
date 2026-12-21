@@ -30,6 +30,7 @@ import {
   stripRedirectFdPrefix,
   type ShellWord,
 } from './tokenizer.ts';
+import { extractNetworkExecWriteTargets } from './walk-network-exec.ts';
 import {
   applyShellCaseAttr,
   cloneChildProcessState,
@@ -42,12 +43,7 @@ import {
   MAX_TRACKED_VAR_VALUE_CHARS,
   MAX_TRACKED_VARS,
   mergeFilesystemWrites,
-  parseSocatCliArgs,
-  splitSocatAddressKeywordAndRest,
-  splitSocatAddressParamAndOptions,
-  splitSocatDualAddresses,
   stripArraySubscript,
-  unquoteSocatArg,
   type WalkContext,
   type WalkState,
 } from './walk-types.ts';
@@ -1132,33 +1128,12 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
     return;
   }
 
-  if (prog === 'socat') {
-    const socatWords: ShellWord[] = rest.map((w) => ({
-      raw: w.raw,
-      value: w.value,
-      built: Boolean(w.built),
-      substitutions: [],
-    }));
-    const { addresses, writeFiles } = parseSocatCliArgs(socatWords);
-    for (const wf of writeFiles) {
-      sink.recordPath(wf.path, Boolean(wf.source.built));
+  if (prog === 'socat' || prog === 'ncat' || prog === 'nc' || prog === 'netcat') {
+    const netRes = extractNetworkExecWriteTargets(prog, rest);
+    for (const t of netRes.targets) {
+      sink.recordPath(t.value, t.built);
     }
-    for (const w of addresses) {
-      if (w.built) { sink.markOpaque(); continue; }
-      for (const segment of splitSocatDualAddresses(w.value)) {
-        const parsed = splitSocatAddressKeywordAndRest(segment);
-        if (
-          parsed
-          && (parsed.keyword === 'OPEN' || parsed.keyword === 'CREATE' || parsed.keyword === 'GOPEN' || parsed.keyword === 'FILE')
-        ) {
-          const { param } = splitSocatAddressParamAndOptions(parsed.rest);
-          const unquotedPath = unquoteSocatArg(param);
-          if (unquotedPath.length > 0) {
-            sink.recordPath(unquotedPath, Boolean(w.built));
-          }
-        }
-      }
-    }
+    if (netRes.opaque) sink.markOpaque();
     return;
   }
 

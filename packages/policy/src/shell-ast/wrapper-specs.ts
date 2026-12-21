@@ -527,3 +527,30 @@ export function getWrapperBoolLongFlags(wrapper: string): ReadonlySet<string> {
 export function getWrapperOptionalLongFlags(wrapper: string): ReadonlySet<string> {
   return WRAPPER_SPECS[wrapper]?.optionalLongFlags ?? new Set();
 }
+
+/**
+ * Strip `lldb` `platform shell` / `shell` options (`-t`/`--timeout`, `-h`/`--host`, `--`)
+ * to recover the underlying shell command payload for AST walking and never-run checks.
+ */
+export function stripLldbShellOptions(rawCmd: string): string {
+  let restCmd = rawCmd.trim();
+  while (restCmd.startsWith('-')) {
+    if (restCmd === '--') return '';
+    const ddMatch = /^--(?:\s+([\s\S]*))$/.exec(restCmd);
+    if (ddMatch) return ddMatch[1]!.trim();
+    const timeoutMatch = /^(?:--timeout(?:=\S+|\s+\S+)|-t\S+|-t\s+\S+)\s+([\s\S]*)$/.exec(restCmd);
+    if (timeoutMatch) {
+      restCmd = timeoutMatch[1]!.trim();
+      continue;
+    }
+    const hostMatch = /^(?:-h|--host)\s+([\s\S]*)$/.exec(restCmd);
+    if (hostMatch) {
+      restCmd = hostMatch[1]!.trim();
+      continue;
+    }
+    const optMatch = /^(?:-[A-Za-z0-9]\S*|--[A-Za-z-]+(?:=\S+)?)\s+([\s\S]*)$/.exec(restCmd);
+    if (!optMatch) break;
+    restCmd = optMatch[1]!.trim();
+  }
+  return restCmd;
+}

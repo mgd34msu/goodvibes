@@ -2,10 +2,16 @@ import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import {
   canDynamicWordBeFlag,
+  CONTAINER_GLOBAL_VALUE_LONG_FLAGS,
   type GlobHint,
+  NCAT_BOOL_LONG_FLAGS,
+  NCAT_BOOL_SHORT_CHARS,
+  NCAT_SHORT_VALUE_CHARS,
+  NCAT_VALUE_LONG_FLAGS,
   RSYNC_BOOL_LONG_FLAGS,
   RSYNC_BOOL_SHORT_CHARS,
   RSYNC_VALUE_LONG_FLAGS,
+  skipContainerGlobalFlags,
 } from './shell-ast/option-flag-specs.ts';
 import { MOSH_SAFE_BOOL_OPTS, MOSH_SAFE_VALUE_OPTS } from './shell-ast/ssh-recipients.ts';
 import { extractTokenPathCandidates, matchShortValueFlag } from './short-flag-paths.ts';
@@ -15,6 +21,7 @@ import {
   getWrapperOptionalLongFlags,
   getWrapperValueFlags,
 } from './shell-ast/command-walk.ts';
+import { matchWatchexecOptionalFlag } from './shell-ast/wrapper-specs.ts';
 import { extractCompoundArraySubscripts, type ShellWord } from './shell-ast/tokenizer.ts';
 import {
   parseSocatCliArgs,
@@ -601,6 +608,109 @@ export const SUDO_LONG_VALUE_FLAGS = deriveWrapperLongValueFlags('sudo');
 export const SUDO_BOOL_LONG_FLAGS = getWrapperBoolLongFlags('sudo');
 export const SUDO_OPTIONAL_LONG_FLAGS = getWrapperOptionalLongFlags('sudo');
 export const SUDO_SHORT_VALUE_CHARS = deriveWrapperShortValueChars('sudo');
+export const WATCHEXEC_OTHER_LONG_VALUE_FLAGS = deriveWrapperLongValueFlags('watchexec', ['--env', '--workdir']);
+export const WATCHEXEC_OTHER_SHORT_VALUE_CHARS = deriveWrapperShortValueChars('watchexec', ['E']);
+export const WATCHEXEC_BOOL_LONG_FLAGS = getWrapperBoolLongFlags('watchexec');
+export const WATCHEXEC_OPTIONAL_LONG_FLAGS = getWrapperOptionalLongFlags('watchexec');
+
+export function checkWatchexecArgs(
+  args: readonly string[],
+  words: readonly ShellWord[],
+  cmdBase: string,
+  homeDir: string,
+  gvHomes: readonly string[],
+  assignedValues?: ReadonlyMap<string, readonly string[]>,
+): ProductReachResult | null {
+  const argWords = words.slice(1);
+  for (let si = 0; si < args.length; si += 1) {
+    const a = args[si]!;
+    const w = words[si + 1];
+    if (a === '--') break;
+    if (canDynamicWordBeFlag(a, Boolean(w?.built), w?.hasUnquotedGlob ? w.raw : false)) {
+      return { reachesProduct: true, reason: `Command "watchexec" uses dynamic or globbed option "${a}".` };
+    }
+    if (a === '-E' || a === '--env') {
+      const val = args[si + 1];
+      if (val === undefined) {
+        return { reachesProduct: true, reason: `Command "watchexec" option "${a}" is missing its value.` };
+      }
+      const hit = checkWrapperEnvArg('watchexec', val, words[si + 2]);
+      if (hit) return hit;
+      si += 1;
+      continue;
+    }
+    if (a.startsWith('--env=')) {
+      const val = a.slice('--env='.length);
+      const hit = checkWrapperEnvArg('watchexec', val, sliceWordAfterEq(w, val));
+      if (hit) return hit;
+      continue;
+    }
+    if (a === '--workdir' || a.startsWith('--workdir=')) {
+      const hasEq = a.includes('=');
+      const dirVal = hasEq ? a.slice('--workdir='.length) : args[si + 1];
+      const dirWord = hasEq ? sliceWordAfterEq(w, dirVal ?? '') : words[si + 2];
+      if (!dirVal || shellPathCandidateReachesHomes(dirVal, cmdBase, gvHomes, homeDir, true, dirWord?.built, assignedValues, true)) {
+        return {
+          reachesProduct: true,
+          reason: `Command "watchexec" --workdir "${dirVal ?? ''}" reaches or encloses GoodVibes state directory.`,
+        };
+      }
+      if (!hasEq) si += 1;
+      continue;
+    }
+    const optMatch = matchWatchexecOptionalFlag(argWords, si);
+    if (optMatch.handled) {
+      si += optMatch.advance - 1;
+      continue;
+    }
+    if (WATCHEXEC_OTHER_LONG_VALUE_FLAGS.has(a)) {
+      si += 1;
+      continue;
+    }
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      if (eq > 0) {
+        const flagName = a.slice(0, eq);
+        if (WATCHEXEC_OTHER_LONG_VALUE_FLAGS.has(flagName) || WATCHEXEC_OPTIONAL_LONG_FLAGS.has(flagName)) {
+          continue;
+        }
+        return { reachesProduct: true, reason: `Command "watchexec" uses unrecognized or abbreviated long option "${a}".` };
+      }
+      if (WATCHEXEC_BOOL_LONG_FLAGS.has(a) || WATCHEXEC_OPTIONAL_LONG_FLAGS.has(a)) {
+        continue;
+      }
+      return { reachesProduct: true, reason: `Command "watchexec" uses unrecognized or abbreviated long option "${a}".` };
+    }
+    if (a.startsWith('-') && a.length > 1) {
+      for (let j = 1; j < a.length; j += 1) {
+        const ch = a[j]!;
+        const rem = a.slice(j + 1);
+        if (ch === 'E') {
+          if (rem.length > 0) {
+            const hit = checkWrapperEnvArg('watchexec', rem, sliceWordAtOffset(w, rem, j + 1));
+            if (hit) return hit;
+          } else if (si + 1 < args.length) {
+            const val = args[si + 1]!;
+            const hit = checkWrapperEnvArg('watchexec', val, words[si + 2]);
+            if (hit) return hit;
+            si += 1;
+          } else {
+            return { reachesProduct: true, reason: 'Command "watchexec" option "-E" is missing its value.' };
+          }
+          break;
+        }
+        if (WATCHEXEC_OTHER_SHORT_VALUE_CHARS.has(ch)) {
+          if (rem.length === 0 && si + 1 < args.length) si += 1;
+          break;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  return null;
+}
+
 export const SYSTEMD_RUN_OTHER_LONG_VALUE_FLAGS = deriveWrapperLongValueFlags('systemd-run', ['--setenv', '--property', '--working-directory']);
 export const SYSTEMD_RUN_BOOL_LONG_FLAGS = getWrapperBoolLongFlags('systemd-run');
 export const SYSTEMD_RUN_OTHER_SHORT_VALUE_CHARS = deriveWrapperShortValueChars('systemd-run', ['E', 'p']);
@@ -803,29 +913,64 @@ export function checkContainerBindMounts(
     }
     return shellPathCandidateReachesHomes(src, cmdBase, gvHomes, homeDir, true, isBuilt, assignedValues, true);
   };
-  const CONTAINER_GLOBAL_VALUE_FLAGS = new Set([
-    '-H', '--host', '-c', '--context', '--config', '-l', '--log-level',
-    '--tlscacert', '--tlscert', '--tlskey', '--storage-opt', '--root', '--runroot',
-    '--connection', '--identity', '--url', '--namespace', '-n', '--address', '-a',
-  ]);
   const DANGEROUS_CONTAINER_CAPS = new Set([
     'ALL', 'SYS_ADMIN', 'DAC_OVERRIDE', 'DAC_READ_SEARCH', 'SYS_PTRACE', 'SYS_MODULE', 'SYS_RAWIO', 'MKNOD', 'SYS_CHROOT',
   ]);
   const isComposeBinary = runtimeName === 'docker-compose' || runtimeName === 'podman-compose';
   const COMPOSE_READONLY_SUBS = new Set(['version', 'ps', 'ls', 'images', 'logs', 'top', 'port', 'help']);
+  const COMPOSE_GLOBAL_VALUE_FLAGS = new Set([
+    '-f', '--file', '-p', '--project-name', '--project-directory',
+    '--env-file', '--profile', '--ansi', '--progress', '--parallel',
+  ]);
+  const COMPOSE_GLOBAL_SHORT_VALUE_CHARS = new Set(['f', 'p']);
+  const findComposeSubcommand = (
+    tokens: readonly string[],
+    builtFlags?: readonly boolean[],
+    globFlags?: readonly GlobHint[],
+  ): { readonly sub: string; readonly sawHelpOrVersion: boolean; readonly dynamicToken?: string } => {
+    let sawHelpOrVersion = false;
+    for (let ci = 0; ci < tokens.length; ci += 1) {
+      const tok = stripOuterRawQuotes(tokens[ci]!);
+      if (tok === '--') {
+        return { sub: stripOuterRawQuotes(tokens[ci + 1] ?? '').toLowerCase(), sawHelpOrVersion };
+      }
+      if (builtFlags?.[ci] || canDynamicWordBeFlag(tok, false, globFlags?.[ci])) {
+        return { sub: '', sawHelpOrVersion, dynamicToken: tokens[ci]! };
+      }
+      if (!tok.startsWith('-')) {
+        return { sub: tok.toLowerCase(), sawHelpOrVersion };
+      }
+      if (tok === '--version' || tok === '-v' || tok === '--help' || tok === '-h') {
+        sawHelpOrVersion = true;
+        continue;
+      }
+      if (!tok.includes('=') && COMPOSE_GLOBAL_VALUE_FLAGS.has(tok) && ci + 1 < tokens.length) {
+        ci += 1;
+        continue;
+      }
+      if (!tok.startsWith('--') && tok.length > 2) {
+        for (let j = 1; j < tok.length; j += 1) {
+          if (COMPOSE_GLOBAL_SHORT_VALUE_CHARS.has(tok[j]!)) {
+            if (j === tok.length - 1 && ci + 1 < tokens.length) ci += 1;
+            break;
+          }
+        }
+      }
+    }
+    return { sub: '', sawHelpOrVersion };
+  };
   if (isComposeBinary) {
-    const firstSubIdx = containerTokens.findIndex(
-      (t, idx) => tokenBuiltFlags?.[idx] || canDynamicWordBeFlag(stripOuterRawQuotes(t), false, tokenGlobFlags?.[idx]) || !stripOuterRawQuotes(t).startsWith('-'),
-    );
-    if (firstSubIdx >= 0 && (tokenBuiltFlags?.[firstSubIdx] || canDynamicWordBeFlag(stripOuterRawQuotes(containerTokens[firstSubIdx]!), false, tokenGlobFlags?.[firstSubIdx]))) {
+    const composeInfo = findComposeSubcommand(containerTokens, tokenBuiltFlags, tokenGlobFlags);
+    if (composeInfo.dynamicToken !== undefined) {
       return {
         reachesProduct: true,
-        reason: `Container compose command "${runtimeName}" uses dynamic or globbed option/subcommand "${containerTokens[firstSubIdx]}".`,
+        reason: `Container compose command "${runtimeName}" uses dynamic or globbed option/subcommand "${composeInfo.dynamicToken}".`,
       };
     }
-    const firstSub = firstSubIdx >= 0 ? containerTokens[firstSubIdx] : undefined;
-    const cleanSub = firstSub ? stripOuterRawQuotes(firstSub).toLowerCase() : '';
-    if (!cleanSub || (!COMPOSE_READONLY_SUBS.has(cleanSub) && !containerTokens.includes('--version') && !containerTokens.includes('-v') && !containerTokens.includes('--help'))) {
+    const isSafeComposeBin =
+      (composeInfo.sub.length > 0 && COMPOSE_READONLY_SUBS.has(composeInfo.sub))
+      || (composeInfo.sub.length === 0 && composeInfo.sawHelpOrVersion);
+    if (!isSafeComposeBin) {
       return {
         reachesProduct: true,
         reason: `Container compose command "${runtimeName}" can mount host directories or GoodVibes state via compose file.`,
@@ -833,24 +978,21 @@ export function checkContainerBindMounts(
     }
   }
 
-  // Locate container subcommand(s) skipping global flags (e.g. `docker --context x build ~`, `docker buildx build ~`, `docker container cp ~ ctr:/x`).
-  let subIdx = 0;
-  while (subIdx < containerTokens.length) {
-    const tok = stripOuterRawQuotes(containerTokens[subIdx]!);
-    if (tok === '--') { subIdx += 1; break; }
-    if (tokenBuiltFlags?.[subIdx] || canDynamicWordBeFlag(tok, false, tokenGlobFlags?.[subIdx])) {
-      return {
-        reachesProduct: true,
-        reason: `Container command uses dynamic or globbed option/subcommand "${tok}".`,
-      };
-    }
-    if (!tok.startsWith('-')) break;
-    if (!tok.includes('=') && CONTAINER_GLOBAL_VALUE_FLAGS.has(tok) && subIdx + 1 < containerTokens.length) {
-      subIdx += 2;
-      continue;
-    }
-    subIdx += 1;
+  // Locate container subcommand(s) using the canonical global-flag walker (handling clustered
+  // short value flags like `-Dl info`, `-Dc default`, `-DH unix://...` and unknown flags before `--`).
+  const skippedGlobal = skipContainerGlobalFlags(
+    containerTokens,
+    tokenBuiltFlags,
+    tokenGlobFlags,
+    stripOuterRawQuotes,
+  );
+  if (skippedGlobal.dynamicToken !== undefined) {
+    return {
+      reachesProduct: true,
+      reason: `Container command uses dynamic or globbed option/subcommand "${skippedGlobal.dynamicToken}".`,
+    };
   }
+  const subIdx = skippedGlobal.subIdx;
   const sub = subIdx < containerTokens.length ? stripOuterRawQuotes(containerTokens[subIdx]!).toLowerCase() : '';
   let effectiveSub = sub;
   let subArgsStart = subIdx + 1;
@@ -953,34 +1095,20 @@ export function checkContainerBindMounts(
   }
 
   if (effectiveSub === 'compose') {
-    const COMPOSE_GLOBAL_VALUE_FLAGS = new Set([
-      '-f', '--file', '-p', '--project-name', '--project-directory',
-      '--env-file', '--profile', '--ansi', '--progress', '--parallel',
-    ]);
-    const composeRest = containerTokens.slice(subArgsStart);
-    let composeSub = '';
-    let sawLeadingHelpOrVersion = false;
-    for (let ci = 0; ci < composeRest.length; ci += 1) {
-      const tok = stripOuterRawQuotes(composeRest[ci]!);
-      if (tok === '--') {
-        composeSub = stripOuterRawQuotes(composeRest[ci + 1] ?? '').toLowerCase();
-        break;
-      }
-      if (!tok.startsWith('-')) {
-        composeSub = tok.toLowerCase();
-        break;
-      }
-      if (tok === '--version' || tok === '-v' || tok === '--help' || tok === '-h') {
-        sawLeadingHelpOrVersion = true;
-        continue;
-      }
-      if (!tok.includes('=') && COMPOSE_GLOBAL_VALUE_FLAGS.has(tok) && ci + 1 < composeRest.length) {
-        ci += 1;
-      }
+    const composeInfo = findComposeSubcommand(
+      containerTokens.slice(subArgsStart),
+      tokenBuiltFlags?.slice(subArgsStart),
+      tokenGlobFlags?.slice(subArgsStart),
+    );
+    if (composeInfo.dynamicToken !== undefined) {
+      return {
+        reachesProduct: true,
+        reason: `Container compose command uses dynamic or globbed option/subcommand "${composeInfo.dynamicToken}".`,
+      };
     }
     const isSafeCompose =
-      (composeSub.length > 0 && COMPOSE_READONLY_SUBS.has(composeSub))
-      || (composeSub.length === 0 && sawLeadingHelpOrVersion);
+      (composeInfo.sub.length > 0 && COMPOSE_READONLY_SUBS.has(composeInfo.sub))
+      || (composeInfo.sub.length === 0 && composeInfo.sawHelpOrVersion);
     if (!isSafeCompose) {
       return {
         reachesProduct: true,
@@ -1118,7 +1246,8 @@ export function checkContainerBindMounts(
     }
   }
   const CONTAINER_RUN_VALUE_LONG_FLAGS = new Set([
-    ...CONTAINER_GLOBAL_VALUE_FLAGS,
+    ...CONTAINER_GLOBAL_VALUE_LONG_FLAGS,
+    '-H', '-c', '-l', '-n', '-a',
     '--label', '--env', '--name', '--workdir', '--user', '--network', '--net', '--publish',
     '--hostname', '--entrypoint', '--memory', '--cpus', '--platform', '--restart',
     '--stop-signal', '--stop-timeout', '--log-driver', '--log-opt', '--add-host', '--dns',
@@ -2062,20 +2191,6 @@ export function checkSocatArgs(
   return null;
 }
 
-const NCAT_REACH_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  '-p', '-s', '-w', '-i', '-o', '-x', '-m', '-G', '-g', '-I', '-O', '-q', '-T', '-V', '-P',
-  '--proxy', '--proxy-type', '--proxy-auth', '--proxy-dns', '--source-port', '--source',
-  '--output', '--hex-dump', '--ssl-cert', '--ssl-key', '--ssl-trustfile', '--ssl-ciphers',
-  '--ssl-servername', '--ssl-alpn', '--max-conns', '--allow', '--allowfile', '--deny',
-  '--denyfile', '--delay', '--idle-timeout', '--wait',
-]);
-const NCAT_REACH_SHORT_VALUE_CHARS: ReadonlySet<string> = new Set([
-  'p', 's', 'w', 'i', 'o', 'x', 'm', 'G', 'g', 'I', 'O', 'q', 'T', 'V', 'P',
-]);
-const NCAT_REACH_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
-  '4', '6', 'C', 'k', 'l', 'n', 't', 'u', 'v', 'z', 'U', 'N', 'F', 'h', 'd', 'r', 'M', 'S', 'D',
-]);
-
 export function checkNcatArgs(name: string, words: readonly ShellWord[]): ProductReachResult | null {
   const args = words.slice(1);
   let prevFlagCouldTakeValue = false;
@@ -2097,14 +2212,14 @@ export function checkNcatArgs(name: string, words: readonly ShellWord[]): Produc
     }
     if (!w.value.startsWith('-') || w.value === '-') continue;
     if (w.value.startsWith('--')) {
-      if (!w.value.includes('=') && NCAT_REACH_VALUE_FLAGS.has(w.value)) {
+      if (!w.value.includes('=') && (NCAT_VALUE_LONG_FLAGS.has(w.value) || !NCAT_BOOL_LONG_FLAGS.has(w.value))) {
         prevFlagCouldTakeValue = true;
       }
       continue;
     }
     for (let ci = 1; ci < w.value.length; ci += 1) {
       const ch = w.value[ci]!;
-      if (NCAT_REACH_SHORT_VALUE_CHARS.has(ch) || !NCAT_REACH_BOOL_SHORT_CHARS.has(ch)) {
+      if (NCAT_SHORT_VALUE_CHARS.has(ch) || !NCAT_BOOL_SHORT_CHARS.has(ch)) {
         if (ci === w.value.length - 1) prevFlagCouldTakeValue = true;
         break;
       }
@@ -2510,7 +2625,7 @@ export function checkGitExecArgs(
       break;
     }
     prevSubFlagCouldTakeValue = false;
-    if (subBuiltFlags?.[index] || canDynamicWordBeFlag(word, false, Boolean(subGlobFlags?.[index]))) {
+    if (subBuiltFlags?.[index] || canDynamicWordBeFlag(word, false, subGlobFlags?.[index])) {
       return { reachesProduct: true, reason: `Command "git ${sub}" uses dynamic option or argument "${word}".` };
     }
     if (

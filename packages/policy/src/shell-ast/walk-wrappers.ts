@@ -24,6 +24,7 @@ import {
   LLDB_SCRIPT_FLAGS,
   matchWatchexecOptionalFlag,
   PROOT_MOUNT_FLAGS,
+  stripLldbShellOptions,
   SYSTEMD_OPAQUE_TARGET_FLAGS,
   WATCHEXEC_CLEAR_VALUE_RE,
   WRAPPER_SPECS,
@@ -37,6 +38,19 @@ export {
 };
 
 const flags = (...names: string[]): ReadonlySet<string> => new Set(names);
+
+function matchCommandLongFlagPrefix(
+  flagName: string,
+  commandFlags: ReadonlySet<string> | undefined,
+): string | undefined {
+  if (!commandFlags || !flagName.startsWith('--') || flagName.length < 4) return undefined;
+  for (const cf of commandFlags) {
+    if (cf.startsWith('--') && cf.startsWith(flagName)) {
+      return cf;
+    }
+  }
+  return undefined;
+}
 
 export const SHELL_INTERPRETERS = new Set([
   'sh', 'bash', 'bash5', 'zsh', 'zsh5', 'dash', 'ksh', 'ksh93', 'pdksh', 'oksh',
@@ -504,28 +518,6 @@ export function createWrapperHelpers(ctx: WalkContext) {
       const splitFirstWord = (text: string): readonly [string, string] => {
         const m = /^(\S+)(?:\s+([\s\S]*))?$/.exec(text);
         return m ? [m[1]!, (m[2] ?? '').trim()] : [text, ''];
-      };
-      const stripLldbShellOptions = (rawCmd: string): string => {
-        let restCmd = rawCmd.trim();
-        while (restCmd.startsWith('-')) {
-          if (restCmd === '--') return '';
-          const ddMatch = /^--(?:\s+([\s\S]*))$/.exec(restCmd);
-          if (ddMatch) return ddMatch[1]!.trim();
-          const timeoutMatch = /^(?:--timeout(?:=\S+|\s+\S+)|-t\S+|-t\s+\S+)\s+([\s\S]*)$/.exec(restCmd);
-          if (timeoutMatch) {
-            restCmd = timeoutMatch[1]!.trim();
-            continue;
-          }
-          const hostMatch = /^(?:-h|--host)\s+([\s\S]*)$/.exec(restCmd);
-          if (hostMatch) {
-            restCmd = hostMatch[1]!.trim();
-            continue;
-          }
-          const optMatch = /^(?:-[A-Za-z0-9]\S*|--[A-Za-z-]+(?:=\S+)?)\s+([\s\S]*)$/.exec(restCmd);
-          if (!optMatch) break;
-          restCmd = optMatch[1]!.trim();
-        }
-        return restCmd;
       };
       const inspectDebuggerLine = (rawLine: string, nestDepth: number): void => {
         if (nestDepth > 4) {
@@ -1003,7 +995,7 @@ export function handleWrapperSpec(
       const isGdbEvalCmd =
         optName === 'ex'
         || optName === 'iex'
-        || (optName.length >= 4 && 'eval-command'.startsWith(optName))
+        || (optName.length >= 2 && 'eval-command'.startsWith(optName))
         || (optName.length >= 6 && 'init-eval-command'.startsWith(optName));
       if (isGdbEvalCmd) {
         const cmdWord = eq >= 0 ? eqWord : workRest[i + 1];
@@ -1608,7 +1600,7 @@ export function handleWrapperSpec(
               if (prog === 'systemd-run' && shortFlag === '-p') {
                 if (/^WorkingDirectory=/i.test(attachedWord.value)) systemdPreservesOrSetsCwd = true;
                 inspectSystemdProperty(attachedWord, childState);
-              } else if ((prog === 'systemd-run' || prog === 'strace') && shortFlag === '-E') {
+              } else if ((prog === 'systemd-run' || prog === 'strace' || prog === 'watchexec') && shortFlag === '-E') {
                 recordWrapperEnvWord(attachedWord, childState);
               } else if (prog === 'env' && shortFlag === '-u') {
                 if (attachedWord.built) {
@@ -1629,7 +1621,7 @@ export function handleWrapperSpec(
                 if (prog === 'systemd-run' && shortFlag === '-p') {
                   if (/^WorkingDirectory=/i.test(valWord.value)) systemdPreservesOrSetsCwd = true;
                   inspectSystemdProperty(valWord, childState);
-                } else if ((prog === 'systemd-run' || prog === 'strace') && shortFlag === '-E') {
+                } else if ((prog === 'systemd-run' || prog === 'strace' || prog === 'watchexec') && shortFlag === '-E') {
                   recordWrapperEnvWord(valWord, childState);
                 } else if (prog === 'env' && shortFlag === '-u') {
                   if (valWord.built) {
@@ -1832,6 +1824,22 @@ export function handleWrapperSpec(
           noteUnread(`${prog} uses unrecognized or abbreviated long option "${w.value}"`);
           childState.cwdOpaque = true;
           childState.mutations += 1;
+          const matchedCmdFlag = matchCommandLongFlagPrefix(flagName, spec.commandFlags);
+          if (matchedCmdFlag) {
+            i += 1;
+            ranCommandFlag = true;
+            if (isGdbProg || prog === 'lldb') {
+              collectDebuggerRunArgs(valWord.value);
+            }
+            if (prog === 'env' && matchedCmdFlag === '--split-string') {
+              spliceEnvSplit(flagName, valWord, i);
+            } else if (prog === 'su' || prog === 'runuser') {
+              suCommandWords.push({ flag: flagName, word: valWord });
+            } else {
+              runWrapperCommandFlag(prog, flagName, valWord, childState, depth, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
+            }
+            continue;
+          }
           i += 1;
           continue;
         }
@@ -1874,6 +1882,23 @@ export function handleWrapperSpec(
         childState.cwdOpaque = true;
         childState.mutations += 1;
         sawUnrecognizedBareLongOpt = true;
+        const matchedCmdFlag = matchCommandLongFlagPrefix(w.value, spec.commandFlags);
+        if (matchedCmdFlag && workRest[i + 1]) {
+          const cmdWord = workRest[i + 1]!;
+          ranCommandFlag = true;
+          if (isGdbProg || prog === 'lldb') {
+            collectDebuggerRunArgs(cmdWord.value);
+          }
+          if (prog === 'env' && matchedCmdFlag === '--split-string') {
+            spliceEnvSplit(w.value, cmdWord, i + 2);
+          } else if (prog === 'su' || prog === 'runuser') {
+            suCommandWords.push({ flag: w.value, word: cmdWord });
+          } else {
+            runWrapperCommandFlag(prog, w.value, cmdWord, childState, depth, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
+          }
+          i += 2;
+          continue;
+        }
         if (workRest[i + 1] && (!workRest[i + 1]!.value.startsWith('-') || workRest[i + 1]!.value === '--')) {
           spawnConsumedNextAltBranch(i);
         }

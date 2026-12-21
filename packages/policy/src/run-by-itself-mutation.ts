@@ -20,6 +20,7 @@ import {
 } from './product-reach-paths.ts';
 import { analyzeSedScript, classifyBsdInPlaceSecondPositional } from './product-reach-interpreters.ts';
 import { parseSearchPath, writesRunByItself } from './run-by-itself.ts';
+import { extractNetworkExecWriteTargets } from './shell-ast/walk-network-exec.ts';
 import {
   REDIRECT_FD_PREFIX_RE,
   stripRedirectFdPrefix,
@@ -121,9 +122,8 @@ const GIT_CONFIG_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
 
 const RUN_BY_ITSELF_WRITER_PROGS: ReadonlySet<string> = new Set([
   'tee', 'cp', 'mv', 'install', 'ln', 'touch', 'dd', 'sed', 'gsed', 'sort', 'sponge', 'curl', 'wget', 'rsync', 'patch', 'crontab',
-  'tar', 'gtar', 'bsdtar', 'unzip', 'git', 'ssh', 'slogin', 'autossh',
+  'tar', 'gtar', 'bsdtar', 'unzip', 'git', 'ssh', 'slogin', 'autossh', 'socat', 'ncat', 'nc', 'netcat',
 ]);
-
 
 function extractSedWriteTargets(script: string): readonly string[] {
   return analyzeSedScript(script).writeFiles;
@@ -1380,12 +1380,14 @@ export function detectRunByItselfMutation(
             for (let i = 0; i < prog.args.length; i += 1) {
               const a = prog.args[i]!;
               if (a === '--') break;
-              if (isDynamicOption(a, prog.words[i + 1], Boolean(prog.words[i + 1]?.built))) {
-                return `${p} uses dynamic option "${a}"`;
-              }
+              if (isDynamicOption(a, prog.words[i + 1], Boolean(prog.words[i + 1]?.built))) return `${p} uses dynamic option "${a}"`;
               if (!a.startsWith('-') || a === '-') break;
             }
             for (const t of extractSshLogWriteTargets(p, prog.args, prog.words)) pushTarget(t.value, t.built);
+          } else if (p === 'socat' || p === 'ncat' || p === 'nc' || p === 'netcat') {
+            const netRes = extractNetworkExecWriteTargets(p, prog.words.slice(1));
+            for (const t of netRes.targets) pushTarget(t.value, t.built);
+            if (netRes.opaque) return `${p} uses dynamic or globbed option/target`;
           } else {
             const shortValueFlags = p === 'install' ? INSTALL_SHORT_VALUE_FLAGS : CP_MV_LN_SHORT_VALUE_FLAGS;
             const supportsTargetDirFlag = p === 'cp' || p === 'mv' || p === 'install' || p === 'ln';

@@ -1,5 +1,11 @@
 import { matchLongOpt } from './fetch-write-flags.ts';
-import { canDynamicWordBeFlag } from './option-flag-specs.ts';
+import {
+  canDynamicWordBeFlag,
+  NCAT_BOOL_LONG_FLAGS,
+  NCAT_BOOL_SHORT_CHARS,
+  NCAT_SHORT_VALUE_CHARS,
+  NCAT_VALUE_LONG_FLAGS,
+} from './option-flag-specs.ts';
 import type { ShellWord } from './tokenizer.ts';
 import {
   cloneChildProcessState,
@@ -13,24 +19,165 @@ import {
   type WalkProgramCallContext,
 } from './walk-types.ts';
 
-const NCAT_VALUE_LONG_FLAGS: ReadonlySet<string> = new Set([
-  '--proxy', '--proxy-type', '--proxy-auth', '--proxy-dns', '--source-port', '--source',
-  '--output', '--hex-dump', '--ssl-cert', '--ssl-key', '--ssl-trustfile', '--ssl-ciphers',
-  '--ssl-servername', '--ssl-alpn', '--max-conns', '--allow', '--allowfile', '--deny',
-  '--denyfile', '--delay', '--idle-timeout', '--wait',
-]);
-const NCAT_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
-  '--listen', '--keep-open', '--broker', '--chat', '--ssl', '--ssl-verify', '--udp',
-  '--sctp', '--unixsock', '--vsock', '--verbose', '--nodns', '--send-only', '--recv-only',
-  '--no-shutdown', '--append-output', '--crlf', '--telnet', '--zero', '--ipv4', '--ipv6',
-  '--version', '--help',
-]);
-const NCAT_SHORT_VALUE_CHARS: ReadonlySet<string> = new Set([
-  'p', 's', 'w', 'i', 'o', 'x', 'm', 'G', 'g', 'I', 'O', 'q', 'T', 'V', 'P',
-]);
-const NCAT_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
-  '4', '6', 'C', 'k', 'l', 'n', 't', 'u', 'v', 'z', 'U', 'N', 'F', 'h', 'd', 'r', 'M', 'S', 'D',
-]);
+export interface NetworkExecWriteWord {
+  readonly raw: string;
+  readonly value: string;
+  readonly built?: boolean | undefined;
+  readonly hasUnquotedGlob?: boolean | undefined;
+}
+
+export interface NetworkExecWriteTargets {
+  readonly targets: ReadonlyArray<{ readonly value: string; readonly built: boolean }>;
+  readonly opaque: boolean;
+}
+
+/**
+ * Shared write-target extractor for `socat` and `ncat`/`nc`/`netcat` used by both
+ * same-command script write tracking (`walk-paths.ts`) and auto-execution persistence
+ * protection (`run-by-itself-mutation.ts`).
+ */
+export function extractNetworkExecWriteTargets(
+  prog: 'socat' | 'ncat' | 'nc' | 'netcat',
+  rest: readonly NetworkExecWriteWord[],
+): NetworkExecWriteTargets {
+  const targets: Array<{ readonly value: string; readonly built: boolean }> = [];
+  let opaque = false;
+
+  if (prog === 'socat') {
+    const socatWords: ShellWord[] = rest.map((w) => ({
+      raw: w.raw,
+      value: w.value,
+      built: Boolean(w.built),
+      ...(w.hasUnquotedGlob ? { hasUnquotedGlob: true } : {}),
+      substitutions: [],
+    }));
+    const { addresses, writeFiles } = parseSocatCliArgs(socatWords);
+    const preAddrCount = socatWords.length - addresses.length;
+    for (let pi = 0; pi < preAddrCount; pi += 1) {
+      const optW = socatWords[pi]!;
+      if (optW.value === '--') break;
+      if (optW.built || canDynamicWordBeFlag(optW.value, false, optW.hasUnquotedGlob ? optW.raw : false)) {
+        opaque = true;
+      }
+    }
+    for (const wf of writeFiles) {
+      targets.push({ value: wf.path, built: Boolean(wf.source.built) });
+    }
+    for (const w of addresses) {
+      if (w.built || canDynamicWordBeFlag(w.value, false, w.hasUnquotedGlob ? w.raw : false)) {
+        opaque = true;
+        if (w.built) continue;
+      }
+      for (const segment of splitSocatDualAddresses(w.value)) {
+        const parsed = splitSocatAddressKeywordAndRest(segment);
+        if (!parsed) {
+          const bare = unquoteSocatArg(segment.trim());
+          if (bare.length > 0 && bare !== '-') {
+            targets.push({ value: bare, built: Boolean(w.built) });
+          }
+          continue;
+        }
+        const { param, options } = splitSocatAddressParamAndOptions(parsed.rest);
+        if (
+          parsed.keyword === 'OPEN'
+          || parsed.keyword === 'CREATE'
+          || parsed.keyword === 'GOPEN'
+          || parsed.keyword === 'FILE'
+        ) {
+          const unquotedPath = unquoteSocatArg(param);
+          if (unquotedPath.length > 0) {
+            targets.push({ value: unquotedPath, built: Boolean(w.built) });
+          }
+        }
+        if (options) {
+          for (const opt of options.split(',')) {
+            const eq = opt.indexOf('=');
+            if (eq <= 0) continue;
+            if (opt.slice(0, eq).trim().toLowerCase() === 'lockfile') {
+              const val = unquoteSocatArg(opt.slice(eq + 1).trim());
+              if (val.length > 0) targets.push({ value: val, built: Boolean(w.built) });
+            }
+          }
+        }
+      }
+    }
+    return { targets, opaque };
+  }
+
+  let prevFlagCouldTakeValue = false;
+  for (let i = 0; i < rest.length; i += 1) {
+    const w = rest[i]!;
+    if (w.value === '--') {
+      if (prevFlagCouldTakeValue) {
+        prevFlagCouldTakeValue = false;
+        continue;
+      }
+      break;
+    }
+    prevFlagCouldTakeValue = false;
+    if (canDynamicWordBeFlag(w.value, Boolean(w.built), w.hasUnquotedGlob ? w.raw : false)) {
+      opaque = true;
+      continue;
+    }
+    if (!w.value.startsWith('-') || w.value === '-') continue;
+    if (w.value.startsWith('--')) {
+      const outOpt = matchLongOpt(w.value, '--output', 4);
+      const hexOpt = matchLongOpt(w.value, '--hex-dump', 4);
+      const matched = outOpt ?? hexOpt;
+      if (matched) {
+        if (matched.hasEq) {
+          const val = matched.eqValue ?? '';
+          if (val.length > 0) targets.push({ value: val, built: Boolean(w.built) });
+          else opaque = true;
+        } else {
+          const next = rest[i + 1];
+          if (next) {
+            targets.push({ value: next.value, built: Boolean(next.built) });
+            i += 1;
+          } else {
+            opaque = true;
+          }
+        }
+        continue;
+      }
+      if (!w.value.includes('=')) {
+        if (NCAT_VALUE_LONG_FLAGS.has(w.value)) {
+          if (i + 1 < rest.length) i += 1;
+        } else if (!NCAT_BOOL_LONG_FLAGS.has(w.value)) {
+          prevFlagCouldTakeValue = true;
+        }
+      }
+      continue;
+    }
+    for (let ci = 1; ci < w.value.length; ci += 1) {
+      const ch = w.value[ci]!;
+      if (ch === 'o' || ch === 'x') {
+        const rem = w.value.slice(ci + 1);
+        if (rem.length > 0) {
+          targets.push({ value: rem, built: Boolean(w.built) });
+        } else {
+          const next = rest[i + 1];
+          if (next) {
+            targets.push({ value: next.value, built: Boolean(next.built) });
+            i += 1;
+          } else {
+            opaque = true;
+          }
+        }
+        break;
+      }
+      if (NCAT_SHORT_VALUE_CHARS.has(ch)) {
+        if (ci === w.value.length - 1 && i + 1 < rest.length) i += 1;
+        break;
+      }
+      if (!NCAT_BOOL_SHORT_CHARS.has(ch)) {
+        if (ci === w.value.length - 1) prevFlagCouldTakeValue = true;
+        break;
+      }
+    }
+  }
+  return { targets, opaque };
+}
 
 /**
  * Inspect `socat` and `ncat`/`nc`/`netcat` invocations for inline command execution,
@@ -146,7 +293,7 @@ export function walkNetworkExecProgram(
       }
       if (!w.value.startsWith('-') || w.value === '-') continue;
       if (w.value.startsWith('--')) {
-        const execOpt = matchLongOpt(w.value, '--exec', 4);
+        const execOpt = matchLongOpt(w.value, '--exec', 3);
         const shOpt = matchLongOpt(w.value, '--sh-exec', 4);
         const luaOpt = matchLongOpt(w.value, '--lua-exec', 4);
         const matched = execOpt ?? shOpt ?? luaOpt;
@@ -172,9 +319,36 @@ export function walkNetworkExecProgram(
           }
           continue;
         }
-        if (!w.value.includes('=')) {
-          if (NCAT_VALUE_LONG_FLAGS.has(w.value) || !NCAT_BOOL_LONG_FLAGS.has(w.value)) {
-            prevFlagCouldTakeValue = true;
+        const eq = w.value.indexOf('=');
+        const flagName = eq > 0 ? w.value.slice(0, eq) : w.value;
+        if (eq > 0) {
+          if (!NCAT_VALUE_LONG_FLAGS.has(flagName)) {
+            handled = true;
+            noteUnread(`${prog} uses unrecognized or abbreviated long option "${w.value}"`);
+            const eqVal = w.value.slice(eq + 1);
+            if (eqVal.trim()) {
+              const specState = cloneChildProcessState(ncState);
+              specState.cwdOpaque = true;
+              walkText(eqVal, specState, depth + 1, true);
+              mergeFilesystemWrites(state, specState);
+            }
+          }
+          continue;
+        }
+        if (NCAT_VALUE_LONG_FLAGS.has(w.value)) {
+          prevFlagCouldTakeValue = true;
+          continue;
+        }
+        if (!NCAT_BOOL_LONG_FLAGS.has(w.value)) {
+          handled = true;
+          noteUnread(`${prog} uses unrecognized or abbreviated long option "${w.value}"`);
+          prevFlagCouldTakeValue = true;
+          const nextCandidate = rest[ni + 1];
+          if (nextCandidate && nextCandidate.value.trim()) {
+            const specState = cloneChildProcessState(ncState);
+            specState.cwdOpaque = true;
+            walkText(nextCandidate.value, specState, depth + 1, true);
+            mergeFilesystemWrites(state, specState);
           }
         }
         continue;

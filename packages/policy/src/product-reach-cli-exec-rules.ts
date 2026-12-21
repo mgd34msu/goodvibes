@@ -165,7 +165,7 @@ function inspectDbExecScriptFile(
 }
 
 function dbClientTextHasDirectExec(name: string, text: string): boolean {
-  if (name === 'sqlite3' || name === 'duckdb') return sqliteTextHasDirectExecOrUnsafeDot(text);
+  if (name === 'sqlite3' || name === 'duckdb') return sqliteTextHasDirectExecOrUnsafeDot(text, name === 'duckdb');
   if (name === 'psql') return PSQL_DIRECT_EXEC_RE.test(text);
   if (name === 'mysql' || name === 'mariadb') return mysqlTextHasDirectExec(text);
   return false;

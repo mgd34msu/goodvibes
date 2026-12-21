@@ -1660,6 +1660,7 @@ export function checkInlineInterpreterArgs(
   gvHomes: readonly string[],
   argBuiltFlags?: readonly boolean[],
   unsandboxed = true,
+  argGlobFlags?: readonly GlobHint[],
 ): ProductReachResult | null {
   const name = rawName.toLowerCase();
   if (!isInlineInterpreterName(name)) return null;
@@ -1749,7 +1750,7 @@ export function checkInlineInterpreterArgs(
 
   const isBenignQueryFlag = (w: string): boolean =>
     BENIGN_INTERPRETER_QUERY_FLAGS.has(w) && !(w === '-v' && (isPython || isErl));
-  if (args.length > 0 && args.every((w, idx) => !argBuiltFlags?.[idx] && isBenignQueryFlag(w))) {
+  if (args.length > 0 && args.every((w, idx) => !argBuiltFlags?.[idx] && !argGlobFlags?.[idx] && isBenignQueryFlag(w))) {
     return null;
   }
 
@@ -1763,8 +1764,8 @@ export function checkInlineInterpreterArgs(
     if (word === '-') {
       return { reachesProduct: true, reason: `Interpreter "${name}" reads code from standard input (-).` };
     }
-    if (argBuiltFlags?.[i]) {
-      return { reachesProduct: true, reason: `Interpreter "${name}" uses dynamic option or operand "${word}".` };
+    if (argBuiltFlags?.[i] || canDynamicWordBeFlag(word, false, argGlobFlags?.[i])) {
+      return { reachesProduct: true, reason: `Interpreter "${name}" uses dynamic or globbed option or operand "${word}".` };
     }
     if (!word.startsWith('-')) {
       firstPositionalIdx = i;
@@ -1862,6 +1863,7 @@ export function checkInlineInterpreterArgs(
         homeDir,
         gvHomes,
         argBuiltFlags?.slice(firstPositionalIdx + 1),
+        argGlobFlags?.slice(firstPositionalIdx + 1),
       );
     }
     if (name === 'bun' && firstPos === 'exec') {
@@ -1875,8 +1877,8 @@ export function checkInlineInterpreterArgs(
         if (w === '-') {
           return { reachesProduct: true, reason: 'Interpreter "bun exec" reads code from standard input (-).' };
         }
-        if (argBuiltFlags?.[j]) {
-          return { reachesProduct: true, reason: `Interpreter "bun exec" uses dynamic option or command "${w}".` };
+        if (argBuiltFlags?.[j] || canDynamicWordBeFlag(w, false, argGlobFlags?.[j])) {
+          return { reachesProduct: true, reason: `Interpreter "bun exec" uses dynamic or globbed option or command "${w}".` };
         }
         if (!w.startsWith('-')) {
           targetIdx = j;
@@ -1927,8 +1929,8 @@ export function checkInlineInterpreterArgs(
         if (w === '-') {
           return { reachesProduct: true, reason: `Interpreter "${name} run" reads code from standard input (-).` };
         }
-        if (argBuiltFlags?.[j]) {
-          return { reachesProduct: true, reason: `Interpreter "${name} run" uses dynamic option or target "${w}".` };
+        if (argBuiltFlags?.[j] || canDynamicWordBeFlag(w, false, argGlobFlags?.[j])) {
+          return { reachesProduct: true, reason: `Interpreter "${name} run" uses dynamic or globbed option or target "${w}".` };
         }
         if (!w.startsWith('-')) {
           targetIdx = j;
@@ -1998,8 +2000,8 @@ export function checkInlineInterpreterArgs(
           continue;
         }
         prevSubFlagCouldTakeValue = false;
-        if (!afterDoubleDash && argBuiltFlags?.[j]) {
-          return { reachesProduct: true, reason: `Interpreter "${name} ${firstPos}" uses dynamic option or argument "${w}".` };
+        if (!afterDoubleDash && (argBuiltFlags?.[j] || canDynamicWordBeFlag(w, false, argGlobFlags?.[j]))) {
+          return { reachesProduct: true, reason: `Interpreter "${name} ${firstPos}" uses dynamic or globbed option or argument "${w}".` };
         }
         if (!afterDoubleDash && w.startsWith('-') && w !== '-') {
           if (

@@ -73,6 +73,7 @@ import {
   checkSystemdPropertyArg,
   checkSystemdWorkingDirArg,
   checkTarArgs,
+  checkWatchexecArgs,
   checkWholeCommandText,
   checkWrapperEnvArg,
   ENV_BOOL_LONG_FLAGS,
@@ -942,6 +943,10 @@ function checkWalkedProgram(
         break;
       }
     }
+    if (name === 'watchexec') {
+      const wxHit = checkWatchexecArgs(prog.args, prog.words, cmdBase, homeDir, gvHomes, assignedValues);
+      if (wxHit) return wxHit;
+    }
     if (name === 'export' || name === 'declare' || name === 'typeset' || name === 'local' || name === 'readonly') {
       let afterOpts = false;
       let isNameref = false;
@@ -1215,7 +1220,7 @@ function checkWalkedProgram(
     }
     const buildRunHit = checkUnsandboxedBuildRun(name, prog.args, unsandboxed, argBuiltFlags, argGlobFlags);
     if (buildRunHit) return buildRunHit;
-    const inlineHit = checkInlineInterpreterArgs(name, prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, unsandboxed);
+    const inlineHit = checkInlineInterpreterArgs(name, prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, unsandboxed, argGlobFlags);
     if (inlineHit) return inlineHit;
   }
 
@@ -1779,6 +1784,9 @@ export function reachesProductPastGate(
         }
         const fallbackRawRest = unwrapped.restAfterHead.split(/\s+/).filter(Boolean);
         const fallbackRestBuilt = fallbackRawRest.map((t) => !(t.startsWith("'") && t.endsWith("'")) && /[$`]/.test(t));
+        const fallbackRestGlobs = fallbackRawRest.map((t) =>
+          !(t.startsWith("'") && t.endsWith("'")) && !(t.startsWith('"') && t.endsWith('"')) && /[*?[]|[@+!]\(/.test(t) ? t : false,
+        );
         if (REMOTE_SHELLS.has(unwrapped.headBase)) {
           const remoteHit = checkRemoteShellArgs(
             unwrapped.headBase,
@@ -1837,6 +1845,7 @@ export function reachesProductPastGate(
             gvHomes,
             fallbackRestBuilt,
             unsandboxed,
+            fallbackRestGlobs,
           );
           if (inlineHit) return inlineHit;
         }

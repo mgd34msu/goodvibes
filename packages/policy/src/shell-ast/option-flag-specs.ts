@@ -298,41 +298,112 @@ export const RSYNC_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
   '8', 'h', 'P', 'I', 'm', 'U', 'y', 'V',
 ]);
 
-const POSIX_CLASS_MATCHES_PUNCT: ReadonlySet<string> = new Set([
-  'punct', 'graph', 'print', 'ascii',
+export const CONTAINER_GLOBAL_SHORT_VALUE_CHARS: ReadonlySet<string> = new Set(['c', 'H', 'l', 'n', 'a']);
+export const CONTAINER_GLOBAL_SAFE_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set(['D', 'v', 'h']);
+export const CONTAINER_GLOBAL_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--debug', '--debug-full', '--tls', '--tlsverify', '--version', '--help',
+  '--rootless-cni', '--remote', '--insecure-registry', '--experimental',
 ]);
-const POSIX_CLASS_NO_PUNCT: ReadonlySet<string> = new Set([
-  'alnum', 'alpha', 'blank', 'cntrl', 'digit', 'lower', 'space', 'upper', 'xdigit', 'word',
+export const CONTAINER_GLOBAL_VALUE_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--config', '--context', '--host', '--log-level', '--tlscacert', '--tlscert', '--tlskey',
+  '--cni-config-dir', '--conmon', '--connection', '--events-backend', '--hooks-dir',
+  '--identity', '--module', '--network-cmd-path', '--network-config-dir', '--out',
+  '--root', '--runroot', '--runtime', '--runtime-flag', '--secret', '--storage-driver',
+  '--storage-opt', '--tmpdir', '--transient-store', '--url', '--volumepath',
+  '--namespace', '--address',
 ]);
-
-type GlobBracketElement =
-  | { readonly kind: 'char'; readonly ch: string; readonly quoted: boolean }
-  | { readonly kind: 'class'; readonly marker: ':' | '.' | '='; readonly inner: string };
 
 /**
- * Return true when an unquoted POSIX shell glob pattern `raw` could expand to a pathname
- * beginning with `targetChar` (`'-'` for CLI flags, `'@'` for `@listfile` operands, or `'+'`
- * for `vim`/`nvim` Ex commands).
- *
- * Inspects the first effective element of `raw` with full POSIX/Bash quote & backslash awareness:
- * - Skips leading line continuations and empty quotes (`''`, `""`, `$''`).
- * - Unquoted `*`, `?`, or Bash extglob `@(` / `+(` / `!(` / `*(` / `?(` -> conservatively returns `true`.
- * - Unquoted bracket expression `[...]` (with `!`/`^` negation, leading `]`, POSIX classes like
- *   `[:punct:]`, collating symbols `[.name.]`, equivalence classes `[=name=]`, ASCII ranges `a-z`,
- *   and quoted/escaped characters such as `\]`, `"]"`, `']'`, `\-`, `"-"`, `'-'`, `$'...'`) ->
- *   returns `true` iff `targetChar` could be matched, failing closed (`true`) on unclosed/ambiguous
- *   brackets, named collating/equivalence classes, or quote-removed unmatched trailing `]` tokens
- *   such as `[a]-]rf`.
- * - Fixed literal character `c` -> returns `c === targetChar` (so `src/*.ts`, `./*.json`, `foo?.txt`,
- *   `[a-z]*.ts`, `[0-9]*`, `[a-z][0-9].ts` return `false`, eliminating false positives on benign path globs).
+ * Canonical global-flag walker shared by container product-reach and unrecoverable-loss
+ * analyzers (`docker`, `podman`, `nerdctl`, `ctr`). Parses single-dash short clusters
+ * char-by-char (matching `spf13/pflag`: `-Dl info` consumes `info`, `-Dlinfo` attaches it)
+ * and tracks `prevFlagCouldTakeValue` across unknown non-`=` flags before `--`.
  */
-export function globCanMatchLeadingChar(raw: string, targetChar: '-' | '@' | '+'): boolean {
-  if (!raw) return false;
+export function skipContainerGlobalFlags(
+  args: readonly string[],
+  argBuiltFlags?: readonly boolean[],
+  argGlobFlags?: readonly GlobHint[],
+  normalizeToken?: (raw: string) => string,
+): { readonly subIdx: number; readonly dynamicToken?: string } {
+  let ci = 0;
+  let prevFlagCouldTakeValue = false;
+  while (ci < args.length) {
+    const rawTok = args[ci]!;
+    const opt = normalizeToken ? normalizeToken(rawTok) : rawTok;
+    if (opt === '--') {
+      if (prevFlagCouldTakeValue) {
+        prevFlagCouldTakeValue = false;
+        ci += 1;
+        continue;
+      }
+      ci += 1;
+      break;
+    }
+    if (argBuiltFlags?.[ci] || canDynamicWordBeFlag(opt, false, argGlobFlags?.[ci])) {
+      return { subIdx: ci, dynamicToken: opt };
+    }
+    if (!opt.startsWith('-') || opt === '-') {
+      if (prevFlagCouldTakeValue) {
+        prevFlagCouldTakeValue = false;
+        ci += 1;
+        continue;
+      }
+      break;
+    }
+    prevFlagCouldTakeValue = false;
+    if (opt.startsWith('--')) {
+      if (!opt.includes('=')) {
+        if (CONTAINER_GLOBAL_VALUE_LONG_FLAGS.has(opt)) {
+          ci += 2;
+          continue;
+        }
+        if (!CONTAINER_GLOBAL_SAFE_BOOL_LONG_FLAGS.has(opt)) {
+          prevFlagCouldTakeValue = true;
+        }
+      }
+      ci += 1;
+      continue;
+    }
+    let consumedNext = false;
+    for (let j = 1; j < opt.length; j += 1) {
+      const ch = opt[j]!;
+      if (CONTAINER_GLOBAL_SHORT_VALUE_CHARS.has(ch)) {
+        if (j === opt.length - 1) consumedNext = true;
+        break;
+      }
+      if (!CONTAINER_GLOBAL_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+        if (j === opt.length - 1) prevFlagCouldTakeValue = true;
+      }
+    }
+    ci += consumedNext ? 2 : 1;
+  }
+  return { subIdx: ci };
+}
 
-  // Skip leading line continuations and empty quotes (`''`, `""`, `$''`) to find the first effective element.
-  let pos = 0;
-  let firstChar: string | undefined;
-  let firstIsUnquoted = false;
+export const NCAT_VALUE_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--proxy', '--proxy-type', '--proxy-auth', '--proxy-dns', '--source-port', '--source',
+  '--output', '--hex-dump', '--ssl-cert', '--ssl-key', '--ssl-trustfile', '--ssl-ciphers',
+  '--ssl-servername', '--ssl-alpn', '--max-conns', '--allow', '--allowfile', '--deny',
+  '--denyfile', '--delay', '--idle-timeout', '--wait',
+]);
+export const NCAT_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--listen', '--keep-open', '--broker', '--chat', '--ssl', '--ssl-verify', '--udp',
+  '--sctp', '--unixsock', '--vsock', '--verbose', '--nodns', '--send-only', '--recv-only',
+  '--no-shutdown', '--append-output', '--crlf', '--telnet', '--zero', '--ipv4', '--ipv6',
+  '--version', '--help',
+]);
+export const NCAT_SHORT_VALUE_CHARS: ReadonlySet<string> = new Set([
+  'p', 's', 'w', 'i', 'o', 'x', 'm', 'G', 'g', 'I', 'O', 'q', 'T', 'V', 'P',
+]);
+export const NCAT_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
+  '4', '6', 'C', 'k', 'l', 'n', 't', 'u', 'v', 'z', 'U', 'N', 'F', 'h', 'd', 'r', 'M', 'S', 'D',
+]);
+
+function skipEmptyQuotesAndContinuations(
+  raw: string,
+  start: number,
+): { readonly pos: number; readonly unclosed: boolean } {
+  let pos = start;
   while (pos < raw.length) {
     const cont = lineContinuationLength(raw, pos);
     if (cont > 0) {
@@ -340,261 +411,188 @@ export function globCanMatchLeadingChar(raw: string, targetChar: '-' | '@' | '+'
       continue;
     }
     const ch = raw[pos]!;
-    if (ch === '\\' && pos + 1 < raw.length) {
-      firstChar = raw[pos + 1]!;
-      firstIsUnquoted = false;
-      break;
-    }
-    if (ch === "'") {
-      const close = raw.indexOf("'", pos + 1);
-      if (close < 0) return true;
-      if (close === pos + 1) {
-        pos = close + 1;
-        continue;
-      }
-      firstChar = raw[pos + 1]!;
-      firstIsUnquoted = false;
-      break;
+    if (ch === "'" && raw[pos + 1] === "'") {
+      pos += 2;
+      continue;
     }
     if (ch === '"') {
       let di = pos + 1;
-      let foundChar: string | undefined;
-      while (di < raw.length && raw[di] !== '"') {
+      while (di < raw.length) {
         const dcont = lineContinuationLength(raw, di);
         if (dcont > 0) {
           di += dcont;
           continue;
         }
-        const dch = raw[di]!;
-        if (dch === '$' || dch === '`') return true;
-        if (dch === '\\' && di + 1 < raw.length) {
-          const next = raw[di + 1]!;
-          foundChar = next === '$' || next === '`' || next === '"' || next === '\\' ? next : '\\';
-          break;
-        }
-        foundChar = dch;
         break;
       }
-      if (foundChar !== undefined) {
-        firstChar = foundChar;
-        firstIsUnquoted = false;
-        break;
+      if (di >= raw.length) return { pos, unclosed: true };
+      if (raw[di] === '"') {
+        pos = di + 1;
+        continue;
       }
-      if (di >= raw.length) return true;
-      pos = di + 1;
-      continue;
+      break;
     }
     if (ch === '$' && raw[pos + 1] === "'") {
       const close = findAnsiCQuoteClose(raw, pos + 2);
-      if (close < 0) return true;
-      const decoded = decodeAnsiCBody(raw.slice(pos + 2, close));
-      if (decoded.length === 0) {
+      if (close < 0) return { pos, unclosed: true };
+      if (decodeAnsiCBody(raw.slice(pos + 2, close)).length === 0) {
         pos = close + 1;
         continue;
       }
-      firstChar = decoded[0]!;
-      firstIsUnquoted = false;
       break;
     }
     if (ch === '$' && raw[pos + 1] === '"') {
-      pos += 1;
-      continue;
-    }
-    firstChar = ch;
-    firstIsUnquoted = true;
-    break;
-  }
-
-  if (firstChar === undefined) return false;
-  if (!firstIsUnquoted) return firstChar === targetChar;
-  if (firstChar === targetChar) return true;
-  if (firstChar === '*' || firstChar === '?') return true;
-  if ((firstChar === '@' || firstChar === '+' || firstChar === '!') && raw[pos + 1] === '(') return true;
-  if (firstChar !== '[') return false;
-
-  let i = pos + 1;
-  while (i < raw.length) {
-    const cont = lineContinuationLength(raw, i);
-    if (cont > 0) {
-      i += cont;
-      continue;
-    }
-    break;
-  }
-  let negated = false;
-  if (raw[i] === '!' || raw[i] === '^') {
-    negated = true;
-    i += 1;
-  }
-
-  const elements: GlobBracketElement[] = [];
-  let closeIdx = -1;
-  while (i < raw.length) {
-    const cont = lineContinuationLength(raw, i);
-    if (cont > 0) {
-      i += cont;
-      continue;
-    }
-    const ch = raw[i]!;
-    if (ch === ']' && elements.length > 0) {
-      closeIdx = i;
-      break;
-    }
-    if (ch === '\\' && i + 1 < raw.length) {
-      elements.push({ kind: 'char', ch: raw[i + 1]!, quoted: true });
-      i += 2;
-      continue;
-    }
-    if (ch === "'") {
-      const close = raw.indexOf("'", i + 1);
-      if (close < 0) return true;
-      for (let q = i + 1; q < close; q += 1) {
-        elements.push({ kind: 'char', ch: raw[q]!, quoted: true });
-      }
-      i = close + 1;
-      continue;
-    }
-    if (ch === '"') {
-      let di = i + 1;
-      while (di < raw.length && raw[di] !== '"') {
+      let di = pos + 2;
+      while (di < raw.length) {
         const dcont = lineContinuationLength(raw, di);
         if (dcont > 0) {
           di += dcont;
           continue;
         }
-        const dch = raw[di]!;
-        if (dch === '$' || dch === '`') return true;
-        if (dch === '\\' && di + 1 < raw.length) {
-          const next = raw[di + 1]!;
-          if (next === '$' || next === '`' || next === '"' || next === '\\') {
-            elements.push({ kind: 'char', ch: next, quoted: true });
-          } else {
-            elements.push({ kind: 'char', ch: '\\', quoted: true });
-            elements.push({ kind: 'char', ch: next, quoted: true });
-          }
-          di += 2;
-          continue;
-        }
-        elements.push({ kind: 'char', ch: dch, quoted: true });
-        di += 1;
+        break;
       }
-      if (di >= raw.length) return true;
-      i = di + 1;
-      continue;
-    }
-    if (ch === '$' && raw[i + 1] === "'") {
-      const close = findAnsiCQuoteClose(raw, i + 2);
-      if (close < 0) return true;
-      const decoded = decodeAnsiCBody(raw.slice(i + 2, close));
-      for (let q = 0; q < decoded.length; q += 1) {
-        elements.push({ kind: 'char', ch: decoded[q]!, quoted: true });
+      if (di >= raw.length) return { pos, unclosed: true };
+      if (raw[di] === '"') {
+        pos = di + 1;
+        continue;
       }
-      i = close + 1;
-      continue;
+      break;
     }
-    if (ch === '$' && raw[i + 1] === '"') {
-      i += 1;
-      continue;
+    break;
+  }
+  return { pos, unclosed: false };
+}
+
+/**
+ * Return true when an unquoted POSIX shell glob pattern `raw` could expand to a pathname
+ * beginning with `targetChar` (`'-'` for CLI flags, `'@'` for `@listfile` operands, or `'+'`
+ * for `vim`/`nvim` Ex commands).
+ *
+ * Designed as a strict simple-allowlist (fail-closed on everything else):
+ * - Strips only leading empty quotes (`''`, `""`, `$''`, `$""`) and `\\\n` line continuations.
+ * - Fixed non-glob leading literal char (plain or quoted literal prefix like `'src/'*.ts`) ->
+ *   returns `firstChar === targetChar`.
+ * - Leading `*`, `?`, `$`, `` ` ``, or Bash extglob `@`/`+`/`!` followed (after optional
+ *   line continuations / empty quotes) by `(` -> returns `true`.
+ * - Leading unquoted bracket expression `[...]` -> returns `false` ONLY when the bracket
+ *   closes cleanly, has no unmatched trailing `]` spanning non-`]` chars (or trailing `-`),
+ *   and its body consists strictly of simple unquoted, unescaped, non-negated, non-nested
+ *   printable ASCII characters and well-ordered ASCII ranges (`a-z`, `0-9`, `A-Za-z0-9_`)
+ *   proven disjoint from `targetChar`. Any quote, backslash, newline, `!`/`^`, nested `[`,
+ *   `$`, `` ` ``, inverted range, or unclosed bracket immediately fails closed (`true`).
+ */
+export function globCanMatchLeadingChar(raw: string, targetChar: '-' | '@' | '+'): boolean {
+  if (!raw) return false;
+
+  const skipped = skipEmptyQuotesAndContinuations(raw, 0);
+  if (skipped.unclosed) return true;
+  const pos = skipped.pos;
+  if (pos >= raw.length) return false;
+
+  const ch = raw[pos]!;
+  if (ch === '\\') {
+    if (pos + 1 >= raw.length) return true;
+    return raw[pos + 1]! === targetChar;
+  }
+  if (ch === "'") {
+    const close = raw.indexOf("'", pos + 1);
+    if (close < 0) return true;
+    return raw[pos + 1]! === targetChar;
+  }
+  if (ch === '"') {
+    let di = pos + 1;
+    while (di < raw.length && raw[di] !== '"') {
+      const dcont = lineContinuationLength(raw, di);
+      if (dcont > 0) {
+        di += dcont;
+        continue;
+      }
+      const dch = raw[di]!;
+      if (dch === '$' || dch === '`') return true;
+      if (dch === '\\') {
+        if (di + 1 >= raw.length) return true;
+        // Inside double quotes, `\x` decodes to one of `$`, `` ` ``, `"`, `\` (none is `-`, `@`, `+`).
+        return false;
+      }
+      return dch === targetChar;
     }
-    if (ch === '$' || ch === '`') {
+    return true;
+  }
+  if (ch === '$' && raw[pos + 1] === "'") {
+    const close = findAnsiCQuoteClose(raw, pos + 2);
+    if (close < 0) return true;
+    const decoded = decodeAnsiCBody(raw.slice(pos + 2, close));
+    return decoded.length > 0 && decoded[0]! === targetChar;
+  }
+  if (ch === '$' && raw[pos + 1] === '"') {
+    // Non-empty `$"..."` locale translation string: fail closed.
+    return true;
+  }
+
+  if (ch === targetChar) return true;
+  if (ch === '*' || ch === '?' || ch === '$' || ch === '`') return true;
+  if (ch === '@' || ch === '+' || ch === '!') {
+    const afterExt = skipEmptyQuotesAndContinuations(raw, pos + 1);
+    if (afterExt.unclosed) return true;
+    if (raw[afterExt.pos] === '(') return true;
+    return false;
+  }
+  if (ch !== '[') return false;
+
+  const closeIdx = raw.indexOf(']', pos + 1);
+  // Missing `]` or leading `[]...]` -> fail closed.
+  if (closeIdx <= pos + 1) return true;
+
+  const body = raw.slice(pos + 1, closeIdx);
+  // Fail closed on ANY quote, backslash, newline, negation, nested `[`, expansion, or non-ASCII char.
+  for (let i = 0; i < body.length; i += 1) {
+    const bc = body[i]!;
+    const code = bc.charCodeAt(0);
+    if (
+      code < 0x20
+      || code > 0x7e
+      || bc === "'"
+      || bc === '"'
+      || bc === '\\'
+      || bc === '!'
+      || bc === '^'
+      || bc === '['
+      || bc === '$'
+      || bc === '`'
+    ) {
       return true;
     }
-    if (ch === '[' && (raw[i + 1] === ':' || raw[i + 1] === '.' || raw[i + 1] === '=')) {
-      const marker = raw[i + 1] as ':' | '.' | '=';
-      const endPos = raw.indexOf(`${marker}]`, i + 2);
-      if (endPos >= 0) {
-        const inner = raw.slice(i + 2, endPos);
-        const hasLaterClose = raw.indexOf(']', endPos + 2) >= 0;
-        if (hasLaterClose) {
-          if (marker === ':') {
-            const lower = inner.toLowerCase();
-            if (!POSIX_CLASS_MATCHES_PUNCT.has(lower) && !POSIX_CLASS_NO_PUNCT.has(lower)) {
-              // Unknown POSIX character class: fail closed regardless of negation.
-              return true;
-            }
-          }
-          elements.push({ kind: 'class', marker, inner });
-          i = endPos + 2;
-          continue;
-        }
-      }
-    }
-    elements.push({ kind: 'char', ch, quoted: false });
-    i += 1;
   }
-  // Fail closed on unclosed/ambiguous bracket expressions when `hasUnquotedGlob` is true.
-  if (closeIdx < 0) return true;
 
-  // Defense-in-depth for callers passing quote-removed strings (e.g. `[a]-]rf` from `[a\]-]rf`):
-  // if an unmatched `]` appears after `closeIdx` before any subsequent `[`, the first `]` may have
-  // been escaped/quoted in the original shell token, so fail closed when the intervening span could
-  // match `targetChar` (contains `targetChar`, `-` range, POSIX class marker, or bracket is negated).
+  // Defense-in-depth for quote-stripped callers: if an unmatched `]` appears in the tail before
+  // any subsequent `[`, fail closed whenever anything other than empty/immediate `]` sits before
+  // it (e.g. `[a]-]rf`, `[a]]-]rf`) or the bracket body ends with `-` (which could form a range).
   const tail = raw.slice(closeIdx + 1);
-  const nextClose = tail.indexOf(']');
-  if (nextClose >= 0) {
-    const nextOpen = tail.indexOf('[');
-    if (nextOpen < 0 || nextClose < nextOpen) {
-      const between = tail.slice(0, nextClose);
-      if (
-        between.includes(targetChar)
-        || between.includes('-')
-        || between.includes('[:')
-        || between.includes('[.')
-        || between.includes('[=')
-        || (negated && between.length > 0)
-      ) {
-        return true;
-      }
+  const nextOpen = tail.indexOf('[');
+  const tailSegment = nextOpen >= 0 ? tail.slice(0, nextOpen) : tail;
+  const lastClose = tailSegment.lastIndexOf(']');
+  if (lastClose >= 0) {
+    if (body.endsWith('-') || /[^\]]/.test(tailSegment.slice(0, lastClose))) {
+      return true;
     }
   }
 
   const targetCode = targetChar.charCodeAt(0);
-  let matched = false;
   let k = 0;
-  while (k < elements.length) {
-    const el = elements[k]!;
-    if (el.kind === 'class') {
-      if (el.marker === ':') {
-        const lower = el.inner.toLowerCase();
-        if (POSIX_CLASS_MATCHES_PUNCT.has(lower)) {
-          matched = true;
-        } else if (!POSIX_CLASS_NO_PUNCT.has(lower)) {
-          return true;
-        }
-      } else {
-        // Collating symbols `[.name.]` and equivalence classes `[=name=]`:
-        // Named symbols like `[.hyphen.]`, `[.commercial-at.]`, `[.plus-sign.]`, `[=hyphen=]`
-        // can expand to `targetChar` in glibc/POSIX fnmatch. Fail closed unless single literal non-target char.
-        const nextEl = elements[k + 1];
-        const startsRange =
-          k + 2 < elements.length && nextEl?.kind === 'char' && nextEl.ch === '-' && !nextEl.quoted;
-        if (negated || startsRange || el.inner.length !== 1 || el.inner === targetChar) {
-          return true;
-        }
-      }
-      k += 1;
-      continue;
-    }
-    const nextEl = elements[k + 1];
-    if (k + 2 < elements.length && nextEl?.kind === 'char' && nextEl.ch === '-' && !nextEl.quoted) {
-      const hiEl = elements[k + 2]!;
-      if (hiEl.kind !== 'char') {
-        return true;
-      }
-      const lo = el.ch.charCodeAt(0);
-      const hi = hiEl.ch.charCodeAt(0);
-      if (lo <= hi && targetCode >= lo && targetCode <= hi) {
-        matched = true;
-      }
+  while (k < body.length) {
+    const cur = body[k]!;
+    const lo = cur.charCodeAt(0);
+    if (k + 2 < body.length && body[k + 1] === '-') {
+      const hi = body.charCodeAt(k + 2);
+      if (lo > hi) return true;
+      if (targetCode >= lo && targetCode <= hi) return true;
       k += 3;
       continue;
     }
-    if (el.ch === targetChar) {
-      matched = true;
-    }
+    if (cur === targetChar) return true;
     k += 1;
   }
-  return negated ? !matched : matched;
+  return false;
 }
 
 function dynamicWordStaticPrefix(value: string): string | undefined {

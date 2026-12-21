@@ -416,7 +416,7 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
-      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built), Boolean(w.hasUnquotedGlob))) {
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built), w.hasUnquotedGlob ? w.raw : false)) {
         sink.markOpaque();
         continue;
       }
@@ -573,7 +573,7 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
-      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built), Boolean(w.hasUnquotedGlob))) {
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built), w.hasUnquotedGlob ? w.raw : false)) {
         sink.markOpaque();
         continue;
       }
@@ -758,7 +758,7 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
       const w = rest[i]!;
       const a = w.value;
       if (a === '--') break;
-      if (canDynamicWordBeFlag(a, Boolean(w.built), Boolean(w.hasUnquotedGlob))) {
+      if (canDynamicWordBeFlag(a, Boolean(w.built), w.hasUnquotedGlob ? w.raw : false)) {
         sink.markOpaque();
         continue;
       }
@@ -798,7 +798,7 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
       const w = rest[i]!;
       const a = w.value;
       if (!afterDash && a === '--') { afterDash = true; continue; }
-      if (!afterDash && canDynamicWordBeFlag(a, Boolean(w.built), Boolean(w.hasUnquotedGlob))) {
+      if (!afterDash && canDynamicWordBeFlag(a, Boolean(w.built), w.hasUnquotedGlob ? w.raw : false)) {
         sink.markOpaque();
         continue;
       }

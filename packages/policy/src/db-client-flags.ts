@@ -8,12 +8,17 @@ export const SQLITE_SAFE_DISPLAY_DOT_CMDS: ReadonlySet<string> = new Set([
   '.databases', '.indexes', '.show', '.version', '.help', '.quit', '.q', '.exit',
 ]);
 
-export const SQLITE_FILEIO_FUNC_RE = /\b(?:readfile|writefile|edit|load_extension)\s*\(/i;
+export const SQLITE_FILEIO_FUNC_RE =
+  /(?:^|[\s,(;=+\-*/|&~<>!])(?:"(?:readfile|writefile|edit|load_extension)"|\[(?:readfile|writefile|edit|load_extension)\]|`(?:readfile|writefile|edit|load_extension)`|(?:readfile|writefile|edit|load_extension)\b)\s*\(/i;
+export const SQLITE_FILE_STMT_RE =
+  /(?:^|[\r\n;])\s*(?:vacuum\b(?:\s+\S+)?\s+into\b|attach\b)|\b(?:vacuum\s+into\b|attach\s+database\b)/i;
+export const DUCKDB_FILE_EXT_RE =
+  /\bcopy\b[\s\S]*\b(?:to|from)\b|(?:^|[\r\n;])\s*(?:(?:force\s+)?install|load)\s+\S|(?:^|[\s,(;=+\-*/|&~<>!])(?:"(?:read_(?:text|blob|csv(?:_auto)?|json(?:_auto)?|ndjson(?:_auto|_objects)?|parquet|xlsx)|(?:parquet|csv|json|sqlite|postgres)_scan)"|\[(?:read_(?:text|blob|csv(?:_auto)?|json(?:_auto)?|ndjson(?:_auto|_objects)?|parquet|xlsx)|(?:parquet|csv|json|sqlite|postgres)_scan)\]|`(?:read_(?:text|blob|csv(?:_auto)?|json(?:_auto)?|ndjson(?:_auto|_objects)?|parquet|xlsx)|(?:parquet|csv|json|sqlite|postgres)_scan)`|(?:read_(?:text|blob|csv(?:_auto)?|json(?:_auto)?|ndjson(?:_auto|_objects)?|parquet|xlsx)|(?:parquet|csv|json|sqlite|postgres)_scan)\b)\s*\(/i;
 export const SQLITE_READ_DOT_RE = /(?:^|[\r\n])\s*\.rea(?:d)?(?:\s+([^\r\n]+)|(?=$|[\r\n]))/gi;
 export const SQLITE_ANY_DOT_CMD_RE = /(?:^|[\r\n])\s*(\.[a-z][a-z0-9_-]*)/gi;
 
 export const PSQL_DIRECT_EXEC_RE =
-  /\\(?:!|o(?:ut)?\b|w(?:rite)?\b|g(?:x)?(?:\s*\||\s+\S)|gexec\b|copy\b|cd\b|setenv\b|s\b|e(?:dit|f|v)?\b|lo_import\b|lo_export\b)|\\[a-zA-Z?!][^\r\n]*`[^`\r\n]*`/i;
+  /\\(?:!|o(?:ut)?\b|w(?:rite)?\b|g(?:x)?(?:\s*\(|\s*\||\s+\S)|gexec\b|copy\b|cd\b|setenv\b|s\b|e(?:dit|f|v)?\b|lo_import\b|lo_export\b)|\\[a-zA-Z?!][^\r\n]*`[^`\r\n]*`/i;
 export const PSQL_INCLUDE_RE =
   /\\(?:include(?:_relative)?|i[r]?)(?:\s+([^\r\n;]+)|(?=$|[\r\n;]))/gi;
 
@@ -30,11 +35,21 @@ export function mysqlTextHasDirectExec(text: string): boolean {
   return MYSQL_DIRECT_EXEC_RE.test(text) || MYSQL_SHORT_EXEC_RE.test(text);
 }
 
-export function sqliteTextHasDirectExecOrUnsafeDot(text: string): boolean {
+export function sqliteTextHasDirectExecOrUnsafeDot(text: string, isDuckDb = false): boolean {
   const commentStripped = text
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ')
     .replace(/--[^\r\n]*/g, ' ');
-  if (SQLITE_FILEIO_FUNC_RE.test(text) || SQLITE_FILEIO_FUNC_RE.test(commentStripped)) return true;
+  if (
+    SQLITE_FILEIO_FUNC_RE.test(text)
+    || SQLITE_FILEIO_FUNC_RE.test(commentStripped)
+    || SQLITE_FILE_STMT_RE.test(text)
+    || SQLITE_FILE_STMT_RE.test(commentStripped)
+  ) {
+    return true;
+  }
+  if (isDuckDb && (DUCKDB_FILE_EXT_RE.test(text) || DUCKDB_FILE_EXT_RE.test(commentStripped))) {
+    return true;
+  }
   for (const m of text.matchAll(SQLITE_ANY_DOT_CMD_RE)) {
     const cmd = m[1]!.toLowerCase();
     if (cmd === '.rea' || cmd === '.read') continue;

@@ -68,7 +68,7 @@ export function parsePerlGetoptLong(
       break;
     }
     prevFlagCouldTakeValue = false;
-    if (canDynamicWordBeFlag(tok, Boolean(word?.built), Boolean(word?.hasUnquotedGlob))) {
+    if (canDynamicWordBeFlag(tok, Boolean(word?.built), word?.hasUnquotedGlob ? word.raw : false)) {
       unread.push(`${cmdLabel} uses dynamic or globbed option "${tok}"`);
       continue;
     }

@@ -16,6 +16,7 @@ import {
 } from './product-reach.ts';
 import { shellQuoteArgv } from './product-reach-paths.ts';
 import { inspectShellSendRecipients, walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
+import { stripLldbShellOptions, WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import {
   checkOwnerApproval,
   describeContentTaint,
@@ -213,7 +214,7 @@ export function checkNeverRunWithPatterns(
               const isEvalOpt =
                 optName === 'ex'
                 || optName === 'iex'
-                || (optName.length >= 4 && 'eval-command'.startsWith(optName))
+                || (optName.length >= 2 && 'eval-command'.startsWith(optName))
                 || (optName.length >= 6 && 'init-eval-command'.startsWith(optName));
               if (isEvalOpt) {
                 if (eq >= 0) {
@@ -258,27 +259,43 @@ export function checkNeverRunWithPatterns(
           for (let i = 0; i < prog.args.length && recoveryBudget > 0; i += 1) {
             const a = prog.args[i]!;
             let expr: string | undefined;
-            if (a === '-o' || a === '--one-line' || a === '-O' || a === '--one-line-before-file') {
+            if (
+              a === '-o' || a === '--one-line'
+              || a === '-O' || a === '--one-line-before-file'
+              || a === '-k' || a === '--one-line-on-crash'
+            ) {
               expr = prog.args[i + 1];
               if (expr !== undefined) i += 1;
-            } else if (a.startsWith('--one-line=') || a.startsWith('--one-line-before-file=')) {
+            } else if (
+              !a.startsWith('--')
+              && a.length > 2
+              && (a.startsWith('-o') || a.startsWith('-O') || a.startsWith('-k'))
+            ) {
+              expr = a.slice(2);
+            } else if (a.startsWith('--one') && a.includes('=')) {
               expr = a.slice(a.indexOf('=') + 1);
+            } else if (a.startsWith('--one') && !a.includes('=') && prog.args[i + 1] !== undefined) {
+              expr = prog.args[i + 1];
+              i += 1;
             }
             if (expr) {
               const trimmedExpr = expr.trim();
               let shellBody: string | undefined;
               if (trimmedExpr.startsWith('!')) {
                 shellBody = trimmedExpr.slice(1);
-              } else if (/^platform\s+shell\s+/i.test(trimmedExpr)) {
-                let rest = trimmedExpr.replace(/^platform\s+shell\s+/i, '');
-                while (/^-(?:[A-Za-z0-9]\S*|--[A-Za-z-]+(?:=\S+)?)\s+/.test(rest)) {
-                  if (/^--\s+/.test(rest)) {
-                    rest = rest.replace(/^--\s+/, '');
-                    break;
+              } else {
+                const m = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmedExpr);
+                const tok = (m?.[1] ?? '').toLowerCase();
+                const restExpr = (m?.[2] ?? '').trim();
+                if (tok.length >= 2 && 'shell'.startsWith(tok)) {
+                  shellBody = stripLldbShellOptions(restExpr);
+                } else if (tok.length >= 2 && 'platform'.startsWith(tok)) {
+                  const sub = /^(\S+)(?:\s+([\s\S]*))?$/.exec(restExpr);
+                  const subTok = (sub?.[1] ?? '').toLowerCase();
+                  if (subTok.length >= 2 && 'shell'.startsWith(subTok)) {
+                    shellBody = stripLldbShellOptions((sub?.[2] ?? '').trim());
                   }
-                  rest = rest.replace(/^-(?:[A-Za-z0-9]\S*|--[A-Za-z-]+(?:=\S+)?)\s+/, '');
                 }
-                shellBody = rest;
               }
               if (shellBody) {
                 const hit = checkRecoveredCommand(shellBody, progCwd);
@@ -289,6 +306,30 @@ export function checkNeverRunWithPatterns(
           continue;
         }
         if (!WRAPPER_RECOVERY_PROGS.has(pName)) continue;
+        const wrapperCmdFlags = WRAPPER_SPECS[pName]?.commandFlags;
+        if (wrapperCmdFlags && wrapperCmdFlags.size > 0) {
+          for (let ci = 0; ci < prog.args.length && recoveryBudget > 0; ci += 1) {
+            const a = prog.args[ci]!;
+            if (a === '--') break;
+            if (!a.startsWith('--')) continue;
+            const eq = a.indexOf('=');
+            const flagName = eq > 0 ? a.slice(0, eq) : a;
+            if (flagName.length < 4) continue;
+            let matchesCmdLong = false;
+            for (const cf of wrapperCmdFlags) {
+              if (cf.startsWith('--') && cf.startsWith(flagName)) {
+                matchesCmdLong = true;
+                break;
+              }
+            }
+            if (!matchesCmdLong) continue;
+            const payload = eq > 0 ? a.slice(eq + 1) : prog.args[ci + 1];
+            if (payload) {
+              const hit = checkRecoveredCommand(payload, progCwd);
+              if (hit) return hit;
+            }
+          }
+        }
         let idx0 = 0;
         let prevUnknownOpt = false;
         while (idx0 < prog.args.length) {

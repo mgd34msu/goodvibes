@@ -13,7 +13,7 @@ import {
   type SameCommandWriteState,
 } from './product-reach-paths.ts';
 import { checkWholeCommandText, matchShortValueFlag } from './product-reach-rules.ts';
-import { BUN_DENO_BENIGN_SUB_BOOL_FLAGS, BUN_DENO_BENIGN_SUB_VALUE_FLAGS, canDynamicWordBeFlag } from './shell-ast/option-flag-specs.ts';
+import { BUN_DENO_BENIGN_SUB_BOOL_FLAGS, BUN_DENO_BENIGN_SUB_VALUE_FLAGS, canDynamicWordBeFlag, type GlobHint } from './shell-ast/option-flag-specs.ts';
 
 export const AWK_POSIX_REGEX_PRECEDING_KEYWORDS: ReadonlySet<string> = new Set([
   'print', 'printf', 'return', 'else', 'do', 'in',
@@ -270,7 +270,7 @@ export function checkAwkArgs(
   homeDir: string,
   argBuiltFlags?: readonly boolean[],
   writeState?: SameCommandWriteState,
-  argGlobFlags?: readonly boolean[],
+  argGlobFlags?: readonly GlobHint[],
 ): ProductReachResult | null {
   const programFiles: Array<{ readonly path: string; readonly built: boolean }> = [];
   const sourceSnippets: Array<{ readonly text: string; readonly built: boolean }> = [];
@@ -284,7 +284,7 @@ export function checkAwkArgs(
       positionalAt = at + 1;
       break;
     }
-    if (canDynamicWordBeFlag(word, built, Boolean(argGlobFlags?.[at]))) {
+    if (canDynamicWordBeFlag(word, built, argGlobFlags?.[at])) {
       return { reachesProduct: true, reason: `awk uses dynamic option "${word}".` };
     }
     if (!word.startsWith('-') || word === '-') {
@@ -728,7 +728,7 @@ export function checkSedArgs(
   argBuiltFlags?: readonly boolean[],
   writeState?: SameCommandWriteState,
   assignedValues?: ReadonlyMap<string, readonly string[]>,
-  argGlobFlags?: readonly boolean[],
+  argGlobFlags?: readonly GlobHint[],
 ): ProductReachResult | null {
   type SedFragment =
     | { readonly kind: 'expr'; readonly text: string; readonly built: boolean }
@@ -748,7 +748,7 @@ export function checkSedArgs(
     // GNU `sed` uses `getopt_long` permutation by default and parses `-e`, `-f`, `--expression`,
     // `--file`, and `-i` even AFTER positional filenames; keep scanning all args until `--`.
     if (afterDoubleDash || !word.startsWith('-') || word === '-') {
-      if (!afterDoubleDash && canDynamicWordBeFlag(word, false, Boolean(argGlobFlags?.[at]))) {
+      if (!afterDoubleDash && canDynamicWordBeFlag(word, false, argGlobFlags?.[at])) {
         return { reachesProduct: true, reason: `sed uses globbed option "${word}".` };
       }
       if (!afterDoubleDash && built && (positionals.length > 0 || sawScriptOpt)) {
@@ -1201,8 +1201,9 @@ export function checkBunXArgs(
   homeDir: string,
   gvHomes: readonly string[],
   argBuiltFlags?: readonly boolean[],
+  argGlobFlags?: readonly GlobHint[],
 ): ProductReachResult | null {
-  if (args.length > 0 && args.every((w, idx) => !argBuiltFlags?.[idx] && BENIGN_INTERPRETER_QUERY_FLAGS.has(w))) {
+  if (args.length > 0 && args.every((w, idx) => !argBuiltFlags?.[idx] && !argGlobFlags?.[idx] && BENIGN_INTERPRETER_QUERY_FLAGS.has(w))) {
     return null;
   }
   let at = 0;
@@ -1212,7 +1213,7 @@ export function checkBunXArgs(
       at += 1;
       break;
     }
-    if (argBuiltFlags?.[at]) {
+    if (argBuiltFlags?.[at] || canDynamicWordBeFlag(word, false, argGlobFlags?.[at])) {
       return { reachesProduct: true, reason: `Command "${label}" uses dynamic option or package "${word}".` };
     }
     if (!word.startsWith('-') || word === '-') break;
@@ -1220,7 +1221,7 @@ export function checkBunXArgs(
       word === '-p'
       || word === '--package'
       || word.startsWith('--package=')
-      || (!word.startsWith('--') && /^-[A-Za-z]*p/.test(word))
+      || (!word.startsWith('--') && /^-[A-Za-z0-9]*p/.test(word))
     ) {
       return {
         reachesProduct: true,
@@ -1275,8 +1276,9 @@ export function checkNpxArgs(
   gvHomes: readonly string[],
   argBuiltFlags?: readonly boolean[],
   label = 'npx',
+  argGlobFlags?: readonly GlobHint[],
 ): ProductReachResult | null {
-  if (args.length > 0 && args.every((w, idx) => !argBuiltFlags?.[idx] && BENIGN_INTERPRETER_QUERY_FLAGS.has(w))) {
+  if (args.length > 0 && args.every((w, idx) => !argBuiltFlags?.[idx] && !argGlobFlags?.[idx] && BENIGN_INTERPRETER_QUERY_FLAGS.has(w))) {
     return null;
   }
   const isPnpmOrYarn = label.startsWith('pnpm') || label.startsWith('yarn') || label === 'pnpx';
@@ -1288,7 +1290,7 @@ export function checkNpxArgs(
       at += 1;
       break;
     }
-    if (argBuiltFlags?.[at]) {
+    if (argBuiltFlags?.[at] || canDynamicWordBeFlag(word, false, argGlobFlags?.[at])) {
       return { reachesProduct: true, reason: `Command "${label}" uses dynamic option or package "${word}".` };
     }
     if (!word.startsWith('-') || word === '-') break;
@@ -1296,7 +1298,7 @@ export function checkNpxArgs(
       word === '-p'
       || word === '--package'
       || word.startsWith('--package=')
-      || (!word.startsWith('--') && /^-[A-Za-z]*p/.test(word))
+      || (!word.startsWith('--') && /^-[A-Za-z0-9]*p/.test(word))
     ) {
       return {
         reachesProduct: true,
@@ -1378,7 +1380,7 @@ export function checkNpxArgs(
     return { reachesProduct: true, reason: `Command "${label}" has no executable command operand.` };
   }
   // npm/pnpm/yarn also parse global config/shell/chdir options after the command name up to `--`.
-  const postHit = scanPkgRunnerOptions(label, args.slice(at), cmdBase, homeDir, gvHomes, argBuiltFlags?.slice(at), true);
+  const postHit = scanPkgRunnerOptions(label, args.slice(at), cmdBase, homeDir, gvHomes, argBuiltFlags?.slice(at), true, argGlobFlags?.slice(at));
   if (postHit) return postHit;
   return null;
 }
@@ -1420,6 +1422,7 @@ function scanPkgRunnerOptions(
   gvHomes: readonly string[],
   argBuiltFlags: readonly boolean[] | undefined,
   postCommandOnly: boolean,
+  argGlobFlags?: readonly GlobHint[],
 ): ProductReachResult | null {
   let prevFlagCouldTakeValue = false;
   for (let i = 0; i < args.length; i += 1) {
@@ -1432,7 +1435,7 @@ function scanPkgRunnerOptions(
       break;
     }
     prevFlagCouldTakeValue = false;
-    if (argBuiltFlags?.[i] && !postCommandOnly) {
+    if ((argBuiltFlags?.[i] && !postCommandOnly) || canDynamicWordBeFlag(arg, false, argGlobFlags?.[i])) {
       return { reachesProduct: true, reason: `Command "${label}" uses dynamic option or argument "${arg}".` };
     }
     if (!arg.startsWith('-') || arg === '-') continue;
@@ -1494,15 +1497,16 @@ export function checkPackageRunnerArgs(
   homeDir: string,
   gvHomes: readonly string[],
   argBuiltFlags?: readonly boolean[],
+  argGlobFlags?: readonly GlobHint[],
 ): ProductReachResult | null {
   if (name === 'npx' || name === 'pnpx') {
-    return checkNpxArgs(args, cmdBase, homeDir, gvHomes, argBuiltFlags, name);
+    return checkNpxArgs(args, cmdBase, homeDir, gvHomes, argBuiltFlags, name, argGlobFlags);
   }
   if (name !== 'npm' && name !== 'pnpm' && name !== 'yarn') return null;
 
   // Scan ALL arguments up to `--` (both before AND after the subcommand), because npm/pnpm/yarn
   // accept global config, script-shell, onload-script, and working-directory options anywhere before `--`.
-  const optHit = scanPkgRunnerOptions(name, args, cmdBase, homeDir, gvHomes, argBuiltFlags, false);
+  const optHit = scanPkgRunnerOptions(name, args, cmdBase, homeDir, gvHomes, argBuiltFlags, false, argGlobFlags);
   if (optHit) return optHit;
 
   // Locate the first positional subcommand (skipping leading flags and their values).
@@ -1564,12 +1568,7 @@ export function checkPackageRunnerArgs(
     || ((name === 'pnpm' || name === 'yarn') && (sub === 'exec' || sub === 'dlx'))
   ) {
     return checkNpxArgs(
-      args.slice(pi + 1),
-      cmdBase,
-      homeDir,
-      gvHomes,
-      argBuiltFlags?.slice(pi + 1),
-      `${name} ${sub}`,
+      args.slice(pi + 1), cmdBase, homeDir, gvHomes, argBuiltFlags?.slice(pi + 1), `${name} ${sub}`, argGlobFlags?.slice(pi + 1),
     );
   }
   return null;
@@ -1681,23 +1680,23 @@ export function checkInlineInterpreterArgs(
 
   const isInlineOrPreload = (word: string): boolean =>
     ['-c', '-e', '-r', '-p', '--eval', '--print', '--require', '--import', '--loader', '--experimental-loader', '--preload'].includes(word)
-    || (!word.startsWith('--') && /^-[A-Za-z]*[cerp]/.test(word))
+    || (!word.startsWith('--') && /^-[A-Za-z0-9]*[cerp]/.test(word))
     || (isPhp && (
       ['-d', '-z', '--define', '--zend-extension', '--php-ini'].includes(word)
       || /^--(?:define|zend-extension|php-ini)=/.test(word)
-      || (!word.startsWith('--') && /^-[A-Za-z]*[BREFdz]/.test(word))
+      || (!word.startsWith('--') && /^-[A-Za-z0-9]*[BREFdz]/.test(word))
     ))
     || (isBunOrDeno && (
       word === '--config' || word.startsWith('--config=')
       || word === '--shell' || word.startsWith('--shell=')
-      || word === '-c' || (!word.startsWith('--') && /^-[A-Za-z]*c/.test(word))
+      || word === '-c' || (!word.startsWith('--') && /^-[A-Za-z0-9]*c/.test(word))
     ))
-    || (isPerl && !word.startsWith('--') && /^-[A-Za-z]*E/.test(word))
-    || (isLua && !word.startsWith('--') && /^-[A-Za-z]*l/.test(word))
+    || (isPerl && !word.startsWith('--') && /^-[A-Za-z0-9]*E/.test(word))
+    || (isLua && !word.startsWith('--') && /^-[A-Za-z0-9]*l/.test(word))
     || (isPwsh && /^--?(?:c|command|e|ec|enc|encodedcommand|f|file)(?:=|:|$)/i.test(word))
     || (isJulia && (
       word === '-E' || word === '-L' || word === '--load' || word.startsWith('--load=')
-      || (!word.startsWith('--') && /^-[A-Za-z]*[EL]/.test(word))
+      || (!word.startsWith('--') && /^-[A-Za-z0-9]*[EL]/.test(word))
     ))
     || (isElixir && (
       word === '-S' || word === '-pr' || word === '--rpc-eval' || word.startsWith('--rpc-eval=')
@@ -1706,17 +1705,17 @@ export function checkInlineInterpreterArgs(
       word === '-eval' || word === '--eval' || word.startsWith('--eval=') || word === '-s' || word === '-run'
     ))
     || (isGuile && (
-      word === '-l' || word === '-s' || (!word.startsWith('--') && /^-[A-Za-z]*[ls]/.test(word))
+      word === '-l' || word === '-s' || (!word.startsWith('--') && /^-[A-Za-z0-9]*[ls]/.test(word))
     ))
     || (isRacket && (
       word === '-f' || word === '-t' || word === '-l' || word === '--load' || word.startsWith('--load=')
-      || (!word.startsWith('--') && /^-[A-Za-z]*[ftl]/.test(word))
+      || (!word.startsWith('--') && /^-[A-Za-z0-9]*[ftl]/.test(word))
     ))
     || /^--(?:eval|print|require|import|loader|experimental-loader|preload)=/.test(word);
 
   const isModuleFlag = (word: string): boolean =>
-    (isPython && !word.startsWith('--') && /^-[A-Za-z]*m/.test(word))
-    || (isPerl && !word.startsWith('--') && /^-[A-Za-z]*[Mm]/.test(word));
+    (isPython && !word.startsWith('--') && /^-[A-Za-z0-9]*m/.test(word))
+    || (isPerl && !word.startsWith('--') && /^-[A-Za-z0-9]*[Mm]/.test(word));
 
   const valueFlags: ReadonlySet<string> = isBunOrDeno
     ? BUN_DENO_VALUE_FLAGS
@@ -1772,8 +1771,8 @@ export function checkInlineInterpreterArgs(
       break;
     }
     if (
-      ((isPython || isLua || isNode || isJulia) && (word === '--interactive' || (!word.startsWith('--') && /^-[A-Za-z]*i/.test(word))))
-      || (isPhp && (word === '--interactive' || (!word.startsWith('--') && /^-[A-Za-z]*a/.test(word))))
+      ((isPython || isLua || isNode || isJulia) && (word === '--interactive' || (!word.startsWith('--') && /^-[A-Za-z0-9]*i/.test(word))))
+      || (isPhp && (word === '--interactive' || (!word.startsWith('--') && /^-[A-Za-z0-9]*a/.test(word))))
     ) {
       return { reachesProduct: true, reason: `Interpreter "${name}" enters interactive stdin execution (${word}).` };
     }
@@ -2005,7 +2004,7 @@ export function checkInlineInterpreterArgs(
         if (!afterDoubleDash && w.startsWith('-') && w !== '-') {
           if (
             isInlineOrPreload(w)
-            || (!w.startsWith('--') && /^-[A-Za-z]*c/.test(w))
+            || (!w.startsWith('--') && /^-[A-Za-z0-9]*c/.test(w))
           ) {
             return { reachesProduct: true, reason: `Interpreter "${name} ${firstPos}" uses restricted config/preload/code option (${w}).` };
           }
@@ -2063,7 +2062,7 @@ export function checkUnsandboxedBuildRun(
   args: readonly string[],
   unsandboxed: boolean,
   argBuiltFlags?: readonly boolean[],
-  argGlobFlags?: readonly boolean[],
+  argGlobFlags?: readonly GlobHint[],
 ): ProductReachResult | null {
   if (!unsandboxed) return null;
   if (name === 'make' || name === 'gmake' || name === 'bmake') {
@@ -2088,7 +2087,7 @@ export function checkUnsandboxedBuildRun(
         break;
       }
       prevMakeFlagCouldTakeValue = false;
-      if (argBuiltFlags?.[i] || canDynamicWordBeFlag(w, false, Boolean(argGlobFlags?.[i]))) {
+      if (argBuiltFlags?.[i] || canDynamicWordBeFlag(w, false, argGlobFlags?.[i])) {
         return {
           reachesProduct: true,
           reason: `Unsandboxed "${name}" uses dynamic option or target "${w}" that cannot be verified clear of GoodVibes state.`,
@@ -2176,7 +2175,7 @@ export function checkUnsandboxedBuildRun(
         break;
       }
       prevGoFlagCouldTakeValue = false;
-      if (argBuiltFlags?.[gi]) {
+      if (argBuiltFlags?.[gi] || canDynamicWordBeFlag(a, false, argGlobFlags?.[gi])) {
         return {
           reachesProduct: true,
           reason: `Unsandboxed "go" uses dynamic subcommand or option "${a}" that cannot be verified clear of GoodVibes state.`,
@@ -2255,7 +2254,7 @@ export function checkUnsandboxedBuildRun(
         break;
       }
       prevCargoFlagCouldTakeValue = false;
-      if (argBuiltFlags?.[ci]) {
+      if (argBuiltFlags?.[ci] || canDynamicWordBeFlag(a, false, argGlobFlags?.[ci])) {
         return {
           reachesProduct: true,
           reason: `Unsandboxed "cargo" uses dynamic subcommand or option "${a}" that cannot be verified clear of GoodVibes state.`,
@@ -2339,7 +2338,7 @@ export function checkUnsandboxedBuildRun(
         break;
       }
       prevSwiftFlagCouldTakeValue = false;
-      if (argBuiltFlags?.[si]) {
+      if (argBuiltFlags?.[si] || canDynamicWordBeFlag(a, false, argGlobFlags?.[si])) {
         return {
           reachesProduct: true,
           reason: `Unsandboxed "swift" uses dynamic subcommand or option "${a}" that cannot be verified clear of GoodVibes state.`,

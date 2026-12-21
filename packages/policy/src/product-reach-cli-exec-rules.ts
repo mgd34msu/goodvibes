@@ -5,8 +5,8 @@ import {
   getDbClientNonSqlValueFlags,
   getDbClientSafeBoolShortChars,
   isDbClientSafeBoolFlag,
-  MYSQL_DIRECT_EXEC_RE,
   MYSQL_INCLUDE_RE,
+  mysqlTextHasDirectExec,
   PSQL_DIRECT_EXEC_RE,
   PSQL_INCLUDE_RE,
   SQLITE_READ_DOT_RE,
@@ -22,7 +22,7 @@ import {
   wasPathWrittenInCommand,
 } from './product-reach-paths.ts';
 import { matchesLongOpt, matchLongOpt } from './shell-ast/fetch-write-flags.ts';
-import { canDynamicWordBeFlag, canDynamicWordBePlusCmd } from './shell-ast/option-flag-specs.ts';
+import { canDynamicWordBeFlag, canDynamicWordBePlusCmd, type GlobHint } from './shell-ast/option-flag-specs.ts';
 import type { ShellRedirect } from './shell-ast/parser.ts';
 import { stripRedirectFdPrefix } from './shell-ast/tokenizer.ts';
 
@@ -167,7 +167,7 @@ function inspectDbExecScriptFile(
 function dbClientTextHasDirectExec(name: string, text: string): boolean {
   if (name === 'sqlite3' || name === 'duckdb') return sqliteTextHasDirectExecOrUnsafeDot(text);
   if (name === 'psql') return PSQL_DIRECT_EXEC_RE.test(text);
-  if (name === 'mysql' || name === 'mariadb') return MYSQL_DIRECT_EXEC_RE.test(text);
+  if (name === 'mysql' || name === 'mariadb') return mysqlTextHasDirectExec(text);
   return false;
 }
 
@@ -213,7 +213,7 @@ export function checkCliExecToolArgs(
   name: string,
   args: readonly string[],
   argBuiltFlags: readonly boolean[] | undefined,
-  argGlobFlags: readonly boolean[] | undefined,
+  argGlobFlags: readonly GlobHint[] | undefined,
   cmdBase: string,
   homeDir: string,
   redirects?: readonly ShellRedirect[],
@@ -234,7 +234,7 @@ export function checkCliExecToolArgs(
         break;
       }
       prevFlagCouldTakeValue = false;
-      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), Boolean(argGlobFlags?.[i]))) {
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), argGlobFlags?.[i])) {
         return { reachesProduct: true, reason: `Command "${name}" uses dynamic or globbed option "${a}".` };
       }
       if (!a.startsWith('-') || a === '-') continue;
@@ -281,7 +281,7 @@ export function checkCliExecToolArgs(
         break;
       }
       prevFlagCouldTakeValue = false;
-      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), Boolean(argGlobFlags?.[i]))) {
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), argGlobFlags?.[i])) {
         return { reachesProduct: true, reason: `Command "${name}" uses dynamic or globbed option "${a}".` };
       }
       if (!a.startsWith('-') || a === '-') continue;
@@ -394,11 +394,12 @@ export function checkCliExecToolArgs(
 
     let afterDash = false;
     let prevFlagCouldTakeValue = false;
+    let positionalIndex = 0;
     const isSqliteLike = name === 'sqlite3' || name === 'duckdb';
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
       const built = Boolean(argBuiltFlags?.[i]);
-      const glob = Boolean(argGlobFlags?.[i]);
+      const glob = argGlobFlags?.[i];
       if (!afterDash && a === '--') {
         if (prevFlagCouldTakeValue) {
           prevFlagCouldTakeValue = false;
@@ -562,10 +563,17 @@ export function checkCliExecToolArgs(
         continue;
       }
       const resolvedPos = resolveDynamicDbArg(a, built);
+      if (resolvedPos.unresolved && ((isSqliteLike && positionalIndex >= 1) || a.startsWith('.') || a.includes('\\'))) {
+        return {
+          reachesProduct: true,
+          reason: `Command "${name}" executes dynamic positional SQL or meta-command "${a}".`,
+        };
+      }
       for (const rv of resolvedPos.values) {
         const hit = checkDbClientInlineText(name, rv, cmdBase, homeDir, gvHomes, writeState);
         if (hit) return hit;
       }
+      positionalIndex += 1;
     }
     return null;
   }
@@ -583,7 +591,7 @@ export function checkCliExecToolArgs(
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
       const built = Boolean(argBuiltFlags?.[i]);
-      const glob = Boolean(argGlobFlags?.[i]);
+      const glob = argGlobFlags?.[i];
       if (!afterDash && a === '--') {
         if (prevFlagCouldTakeValue) {
           prevFlagCouldTakeValue = false;
@@ -668,7 +676,7 @@ export function checkCliExecToolArgs(
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
       if (a === '--') break;
-      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), Boolean(argGlobFlags?.[i]))) {
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), argGlobFlags?.[i])) {
         return { reachesProduct: true, reason: `Editor "${name}" uses dynamic or globbed option "${a}".` };
       }
     }
@@ -687,7 +695,7 @@ export function checkCliExecToolArgs(
         break;
       }
       prevFlagCouldTakeValue = false;
-      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), Boolean(argGlobFlags?.[i]))) {
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), argGlobFlags?.[i])) {
         return { reachesProduct: true, reason: `Command "cmake" uses dynamic or globbed option "${a}".` };
       }
       if (
@@ -753,7 +761,7 @@ export function checkCliExecToolArgs(
         break;
       }
       prevFlagCouldTakeValue = false;
-      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), Boolean(argGlobFlags?.[i]))) {
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), argGlobFlags?.[i])) {
         return { reachesProduct: true, reason: `Command "man" uses dynamic or globbed option "${a}".` };
       }
       if (!a.startsWith('-') || a === '-') continue;

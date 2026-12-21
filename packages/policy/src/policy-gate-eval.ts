@@ -164,6 +164,7 @@ export function checkNeverRunWithPatterns(
       'nohup', 'setsid', 'strace', 'ltrace', 'bwrap', 'proot', 'firejail', 'unshare',
       'nsenter', 'chroot', 'systemd-run', 'su', 'runuser', 'watch', 'flock', 'script',
       'time', 'command', 'builtin', 'exec', 'busybox', 'chronic', 'unbuffer', 'caffeinate',
+      'watchexec', 'entr',
     ]);
     const GDB_RECOVERY_PROGS = new Set(['gdb', 'gdb-multiarch', 'rust-gdb', 'cgdb']);
     const recoveredWalks: string[] = [];
@@ -205,25 +206,46 @@ export function checkNeverRunWithPatterns(
           for (let i = 0; i < prog.args.length && recoveryBudget > 0; i += 1) {
             const a = prog.args[i]!;
             let expr: string | undefined;
-            if (
-              a === '-ex' || a === '--ex' || a === '-iex' || a === '--iex'
-              || a === '--eval-command' || a === '--init-eval-command'
-            ) {
-              expr = prog.args[i + 1];
-              if (expr !== undefined) i += 1;
-            } else if (
-              a.startsWith('--ex=') || a.startsWith('--iex=')
-              || a.startsWith('--eval-command=') || a.startsWith('--init-eval-command=')
-            ) {
-              expr = a.slice(a.indexOf('=') + 1);
+            if (a.startsWith('-') && a !== '-' && a !== '--') {
+              const gdbBody = a.startsWith('--') ? a.slice(2) : a.slice(1);
+              const eq = gdbBody.indexOf('=');
+              const optName = eq >= 0 ? gdbBody.slice(0, eq) : gdbBody;
+              const isEvalOpt =
+                optName === 'ex'
+                || optName === 'iex'
+                || (optName.length >= 4 && 'eval-command'.startsWith(optName))
+                || (optName.length >= 6 && 'init-eval-command'.startsWith(optName));
+              if (isEvalOpt) {
+                if (eq >= 0) {
+                  expr = gdbBody.slice(eq + 1);
+                } else {
+                  expr = prog.args[i + 1];
+                  if (expr !== undefined) i += 1;
+                }
+              }
             }
             if (expr) {
               const trimmedExpr = expr.trim();
-              const shellBody = trimmedExpr.startsWith('!')
-                ? trimmedExpr.slice(1)
-                : /^(?:shell|sh)\s+/i.test(trimmedExpr)
-                  ? trimmedExpr.replace(/^(?:shell|sh)\s+/i, '')
-                  : undefined;
+              let shellBody: string | undefined;
+              if (trimmedExpr.startsWith('!')) {
+                shellBody = trimmedExpr.slice(1);
+              } else {
+                const m = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmedExpr);
+                const tok = (m?.[1] ?? '').toLowerCase();
+                const restExpr = (m?.[2] ?? '').trim();
+                if (tok.length >= 2 && tok.length <= 5 && 'shell'.startsWith(tok)) {
+                  shellBody = restExpr;
+                } else if (tok === '|' || (tok.length >= 3 && tok.length <= 4 && 'pipe'.startsWith(tok))) {
+                  const customDelim = /^-d\s+(\S+)\s+([\s\S]+)$/.exec(restExpr);
+                  if (customDelim) {
+                    const idx = customDelim[2]!.indexOf(customDelim[1]!);
+                    if (idx >= 0) shellBody = customDelim[2]!.slice(idx + customDelim[1]!.length).trim();
+                  } else {
+                    const barIdx = restExpr.indexOf('|');
+                    if (barIdx >= 0) shellBody = restExpr.slice(barIdx + 1).trim();
+                  }
+                }
+              }
               if (shellBody) {
                 const hit = checkRecoveredCommand(shellBody, progCwd);
                 if (hit) return hit;
@@ -249,12 +271,12 @@ export function checkNeverRunWithPatterns(
                 shellBody = trimmedExpr.slice(1);
               } else if (/^platform\s+shell\s+/i.test(trimmedExpr)) {
                 let rest = trimmedExpr.replace(/^platform\s+shell\s+/i, '');
-                while (/^-(?:[A-Za-z]\S*|--[A-Za-z-]+(?:=\S+)?)\s+/.test(rest)) {
+                while (/^-(?:[A-Za-z0-9]\S*|--[A-Za-z-]+(?:=\S+)?)\s+/.test(rest)) {
                   if (/^--\s+/.test(rest)) {
                     rest = rest.replace(/^--\s+/, '');
                     break;
                   }
-                  rest = rest.replace(/^-(?:[A-Za-z]\S*|--[A-Za-z-]+(?:=\S+)?)\s+/, '');
+                  rest = rest.replace(/^-(?:[A-Za-z0-9]\S*|--[A-Za-z-]+(?:=\S+)?)\s+/, '');
                 }
                 shellBody = rest;
               }

@@ -208,7 +208,7 @@ export function detectRunByItselfMutation(
           }
           const p = prog.program;
           const isDynamicOption = (rawArg: string, word: ShellWord | undefined, built: boolean): boolean => {
-            if (word?.hasUnquotedGlob && canDynamicWordBeFlag(rawArg, false, true)) return true;
+            if (word?.hasUnquotedGlob && canDynamicWordBeFlag(rawArg, false, word.raw)) return true;
             if (!canDynamicWordBeFlag(rawArg, built)) return false;
             const exp = expandShellAssignedVars(rawArg, assignedMap, homeDir, cwd);
             if (
@@ -1447,7 +1447,7 @@ export function detectRunByItselfMutation(
                     if (j === a.length - 1 && prog.args[i + 1]) i += 1;
                     break;
                   }
-                  if (!/[A-Za-z]/.test(ch)) break;
+                  if (!/[A-Za-z0-9]/.test(ch)) break;
                 }
               } else if (eq > 0 && eq < a.length - 1) {
                 pushTarget(a.slice(eq + 1), built);

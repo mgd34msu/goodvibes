@@ -13,20 +13,28 @@ export const SQLITE_READ_DOT_RE = /(?:^|[\r\n])\s*\.rea(?:d)?(?:\s+([^\r\n]+)|(?
 export const SQLITE_ANY_DOT_CMD_RE = /(?:^|[\r\n])\s*(\.[a-z][a-z0-9_-]*)/gi;
 
 export const PSQL_DIRECT_EXEC_RE =
-  /(?:^|[\s;])\\(?:!|o(?:ut)?\b|w(?:rite)?\b|g(?:x)?(?:\s*\||\s+\S)|gexec\b|copy\b|cd\b|setenv\b|s\b|e(?:dit|f|v)?\b|lo_import\b|lo_export\b)/i;
+  /\\(?:!|o(?:ut)?\b|w(?:rite)?\b|g(?:x)?(?:\s*\||\s+\S)|gexec\b|copy\b|cd\b|setenv\b|s\b|e(?:dit|f|v)?\b|lo_import\b|lo_export\b)|\\[a-zA-Z?!][^\r\n]*`[^`\r\n]*`/i;
 export const PSQL_INCLUDE_RE =
-  /(?:^|[\s;])\\(?:include(?:_relative)?|i[r]?)(?:\s+([^\r\n;]+)|(?=$|[\r\n;]))/gi;
+  /\\(?:include(?:_relative)?|i[r]?)(?:\s+([^\r\n;]+)|(?=$|[\r\n;]))/gi;
 
-export const MYSQL_DIRECT_EXEC_RE = /(?:^|[\r\n;])\s*(?:\\!|system\b|tee\b|pager\b)/i;
-export const MYSQL_INCLUDE_RE = /(?:^|[\r\n;])\s*(?:source\s+|\\\.\s*)([^\r\n;]+)/gi;
+export const MYSQL_DIRECT_EXEC_RE = /(?:\\!|(?:^|[\r\n;])\s*(?:system\b|tee\b|pager\b))/i;
+export const MYSQL_SHORT_EXEC_RE = /\\[PT](?=\s|$|\b)/;
+export const MYSQL_INCLUDE_RE = /(?:(?:^|[\r\n;])\s*source\s+|\\\.\s*)([^\r\n;]+)/gi;
 
 export const DB_NESTED_INCLUDE_RE =
-  /(?:^|[\s;])(?:\\(?:include(?:_relative)?|i[r]?)\s+|\.rea(?:d)?\s+|source\s+|\\\.\s+)/i;
+  /\\(?:include(?:_relative)?|i[r]?)\s+|(?:^|[\s;])(?:\.rea(?:d)?\s+|source\s+)|\\\.\s*\S/i;
 export const SQL_SCRIPT_INCLUDE_RE =
-  /(?:^|[\s;])(?:\\(?:include(?:_relative)?|i[r]?)\s+|\.rea(?:d)?\s+|source\s+|\\\.\s+)|\bload\s*\(/i;
+  /\\(?:include(?:_relative)?|i[r]?)\s+|(?:^|[\s;])(?:\.rea(?:d)?\s+|source\s+)|\\\.\s*\S|\bload\s*\(/i;
+
+export function mysqlTextHasDirectExec(text: string): boolean {
+  return MYSQL_DIRECT_EXEC_RE.test(text) || MYSQL_SHORT_EXEC_RE.test(text);
+}
 
 export function sqliteTextHasDirectExecOrUnsafeDot(text: string): boolean {
-  if (SQLITE_FILEIO_FUNC_RE.test(text)) return true;
+  const commentStripped = text
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/--[^\r\n]*/g, ' ');
+  if (SQLITE_FILEIO_FUNC_RE.test(text) || SQLITE_FILEIO_FUNC_RE.test(commentStripped)) return true;
   for (const m of text.matchAll(SQLITE_ANY_DOT_CMD_RE)) {
     const cmd = m[1]!.toLowerCase();
     if (cmd === '.rea' || cmd === '.read') continue;

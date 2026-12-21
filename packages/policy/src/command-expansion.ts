@@ -493,8 +493,9 @@ function hasUnsafeGitFlagInLine(cmd: string): boolean {
         break;
       }
       prevFlagCouldTakeValue = false;
-      const rawHasUnquotedGlob = !(rawTok.startsWith("'") && rawTok.endsWith("'")) && !(rawTok.startsWith('"') && rawTok.endsWith('"')) && (/[*?[]/.test(rawTok) || /[@+!*?]\(/.test(rawTok));
-      if (canDynamicWordBeFlag(tok, /[$`\\]/.test(rawTok), rawHasUnquotedGlob)) {
+      const strippedEmpty = rawTok.replace(/^(?:''|"")+/, '');
+      const rawHasUnquotedGlob = !(strippedEmpty.startsWith("'") && strippedEmpty.endsWith("'")) && !(strippedEmpty.startsWith('"') && strippedEmpty.endsWith('"')) && (/[*?[]/.test(strippedEmpty) || /[@+!*?]\(/.test(strippedEmpty));
+      if (canDynamicWordBeFlag(tok, /[$`\\]/.test(rawTok), rawHasUnquotedGlob ? rawTok : false)) {
         return true;
       }
       if (!tok.startsWith('-') || tok === '-') continue;

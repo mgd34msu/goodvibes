@@ -143,7 +143,7 @@ export function matchParallelOption(
     return { kind: 'replace', value: opt.slice(2), step: 1 };
   }
   // Clustered short options (e.g. `-0q`, `-qj 1`, `-kj 1`, `-qj+0`, `-kI{}`)
-  if (opt.startsWith('-') && !opt.startsWith('--') && opt.length > 2 && /[0A-Za-z]/.test(opt[1]!)) {
+  if (opt.startsWith('-') && !opt.startsWith('--') && opt.length > 2 && /[A-Za-z0-9]/.test(opt[1]!)) {
     for (let cIdx = 1; cIdx < opt.length; cIdx += 1) {
       const ch = opt[cIdx]!;
       const rem = opt.slice(cIdx + 1);
@@ -521,7 +521,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
             restCmd = hostMatch[1]!.trim();
             continue;
           }
-          const optMatch = /^(?:-[A-Za-z]\S*|--[A-Za-z-]+(?:=\S+)?)\s+([\s\S]*)$/.exec(restCmd);
+          const optMatch = /^(?:-[A-Za-z0-9]\S*|--[A-Za-z-]+(?:=\S+)?)\s+([\s\S]*)$/.exec(restCmd);
           if (!optMatch) break;
           restCmd = optMatch[1]!.trim();
         }
@@ -742,6 +742,14 @@ export function handleWrapperSpec(
   ctx: WalkContext,
   call: WalkProgramCallContext,
   spec: WrapperSpec,
+  branchOpts?: {
+    readonly depth: number;
+    readonly budget: { remaining: number };
+    readonly initialState?: WalkState | undefined;
+    readonly initialWatchexecNoShell?: boolean | undefined;
+    readonly initialWatchExecMode?: boolean | undefined;
+    readonly initialEntrShellMode?: boolean | undefined;
+  },
 ): void {
   const {
     noteUnread,
@@ -756,17 +764,19 @@ export function handleWrapperSpec(
     runWrapperCommandFlag,
   } = ctx;
   const { redirects, state, depth, optionsWalk, rawProgram, prog, rest } = call;
+  const branchDepth = branchOpts?.depth ?? 0;
+  const branchBudget = branchOpts?.budget ?? { remaining: 8 };
 
   // `command`, `builtin`, and bare keyword `time` run inside the current shell; external `/usr/bin/time` or other wrappers run in a child process.
-  const runInSameShell = spec.sameShell === true && !rawProgram.includes('/');
-  const childState = runInSameShell ? state : cloneChildProcessState(state);
+  const runInSameShell = spec.sameShell === true && !rawProgram.includes('/') && !branchOpts?.initialState;
+  const childState = branchOpts?.initialState ?? (runInSameShell ? state : cloneChildProcessState(state));
   if (prog === 'chroot') {
     childState.cwdOpaque = true;
     childState.mutations += 1;
   }
   let pkexecKeepCwd = false;
   const sgExtraPositionals: ShellWord[] = [];
-  if (!runInSameShell && optionsWalk?.prefixAssignments?.length) {
+  if (!runInSameShell && !branchOpts?.initialState && optionsWalk?.prefixAssignments?.length) {
     applyEnvAssignments(optionsWalk.prefixAssignments, childState, depth, true);
   }
   const isChrootOrRootFlag = (flag: string): boolean =>
@@ -808,11 +818,33 @@ export function handleWrapperSpec(
   let i = 0;
   let consumedPos = 0;
   let activePositionalPattern = spec.positionalPattern;
-  let watchExecMode = false;
-  let entrShellMode = false;
-  let watchexecNoShell = false;
+  let watchExecMode = branchOpts?.initialWatchExecMode ?? false;
+  let entrShellMode = branchOpts?.initialEntrShellMode ?? false;
+  let watchexecNoShell = branchOpts?.initialWatchexecNoShell ?? false;
   let watchexecOptionalAmbiguous = false;
   let wrapperShellMode = false;
+  const spawnConsumedNextAltBranch = (skipFromIndex: number): void => {
+    if (branchDepth >= 4 || branchBudget.remaining <= 0) return;
+    if (skipFromIndex + 2 > workRest.length) return;
+    const altRest = workRest.slice(skipFromIndex + 2);
+    if (altRest.length === 0) return;
+    branchBudget.remaining -= 1;
+    const altState = cloneWalkState(childState);
+    altState.cwdOpaque = true;
+    handleWrapperSpec(
+      ctx,
+      { ...call, state: childState, rest: altRest },
+      spec,
+      {
+        depth: branchDepth + 1,
+        budget: branchBudget,
+        initialState: altState,
+        initialWatchexecNoShell: watchexecNoShell,
+        initialWatchExecMode: watchExecMode,
+        initialEntrShellMode: entrShellMode,
+      },
+    );
+  };
   let systemdOpaqueTarget = false;
   let systemdPreservesOrSetsCwd = false;
   let wrapperQueryOnly = false;
@@ -933,65 +965,96 @@ export function handleWrapperSpec(
       i += 1;
       break;
     }
-    if (isGdbProg && !w.built) {
-      if (w.value === '-args' || w.value === '--args') {
+    if (isGdbProg && w.value.startsWith('-') && w.value !== '-' && w.value !== '--') {
+      if (w.built) {
+        noteUnread(`${prog} uses dynamic option "${w.value}"`);
+      }
+      const isDoubleDash = w.value.startsWith('--');
+      const gdbBody = isDoubleDash ? w.value.slice(2) : w.value.slice(1);
+      const eq = gdbBody.indexOf('=');
+      const optName = eq >= 0 ? gdbBody.slice(0, eq) : gdbBody;
+      const rawEq = w.raw.indexOf('=');
+      const eqWord: ShellWord | undefined = eq >= 0
+        ? {
+            raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : gdbBody.slice(eq + 1),
+            value: gdbBody.slice(eq + 1),
+            built: w.built,
+            substitutions: w.substitutions,
+          }
+        : undefined;
+      const cmdPiped = optionsWalk?.pipedStdin === true || hasInputRedirect(redirects);
+      if (eq < 0 && optName === 'args') {
         gdbArgsMode = true;
         i += 1;
         break;
       }
-      if (w.value === '-batch' || w.value === '--batch' || w.value === '-batch-silent' || w.value === '--batch-silent') {
+      if (eq < 0 && (optName === 'batch' || optName === 'batch-silent')) {
         debuggerBatchMode = true;
         i += 1;
         continue;
       }
-      if (w.value === '-version' || w.value === '--version' || w.value === '-v' || w.value === '-help' || w.value === '--help' || w.value === '-h') {
+      if (eq < 0 && (optName === 'version' || optName === 'v' || optName === 'help' || optName === 'h')) {
         debuggerQueryOnly = true;
         i += 1;
         continue;
       }
-      if (spec.boolLongFlags?.has(w.value)) {
+      // GNU gdb uses `getopt_long_only`: both single-dash and double-dash unique prefixes are valid
+      // (e.g. `-eval`, `--eval`, `-eval-command`, `-init-eval`, `--init-eval`, `-com`, `-init-com`).
+      const isGdbEvalCmd =
+        optName === 'ex'
+        || optName === 'iex'
+        || (optName.length >= 4 && 'eval-command'.startsWith(optName))
+        || (optName.length >= 6 && 'init-eval-command'.startsWith(optName));
+      if (isGdbEvalCmd) {
+        const cmdWord = eq >= 0 ? eqWord : workRest[i + 1];
+        ranCommandFlag = true;
+        if (cmdWord) {
+          collectDebuggerRunArgs(cmdWord.value);
+          runWrapperCommandFlag(prog, w.value, cmdWord, childState, depth, cmdPiped);
+        }
+        i += eq >= 0 ? 1 : (cmdWord ? 2 : 1);
+        continue;
+      }
+      const isGdbScriptCmd =
+        optName === 'x'
+        || optName === 'ix'
+        || (optName.length >= 3 && 'command'.startsWith(optName))
+        || (optName.length >= 6 && 'init-command'.startsWith(optName));
+      if (isGdbScriptCmd) {
+        const target = eq >= 0 ? (eqWord?.value ?? '') : (workRest[i + 1]?.value ?? '');
+        ranCommandFlag = true;
+        noteUnread(`${prog} ${w.value} executes commands from external script file "${target}"`);
+        i += eq >= 0 ? 1 : (workRest[i + 1] ? 2 : 1);
+        continue;
+      }
+      if (optName === 'cd') {
+        const dirWord = eq >= 0 ? eqWord : workRest[i + 1];
+        if (dirWord) applyDirectoryChange(childState, dirWord, eq >= 0);
+        else childState.cwdOpaque = true;
+        i += eq >= 0 ? 1 : (dirWord ? 2 : 1);
+        continue;
+      }
+      if (optName === 'e' || optName === 'se' || (optName.length >= 3 && 'exec'.startsWith(optName))) {
+        const targetWord = eq >= 0 ? eqWord : workRest[i + 1];
+        if (targetWord) debuggerTargetWords.push(targetWord);
+        i += eq >= 0 ? 1 : (targetWord ? 2 : 1);
+        continue;
+      }
+      if (eq < 0 && spec.boolLongFlags?.has(w.value)) {
         i += 1;
         continue;
       }
-      // GDB accepts single-dash `-flag=val` (e.g. `-ex=shell ...`, `-x=file.gdb`, `-cd=/tmp`).
-      if (w.value.startsWith('-') && !w.value.startsWith('--') && w.value.includes('=')) {
-        const eq = w.value.indexOf('=');
-        const flagName = w.value.slice(0, eq);
-        const rawEq = w.raw.indexOf('=');
-        const valWord: ShellWord = {
-          raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice(eq + 1),
-          value: w.value.slice(eq + 1),
-          built: w.built,
-          substitutions: w.substitutions,
-        };
-        if (spec.commandFlags?.has(flagName)) {
-          ranCommandFlag = true;
-          collectDebuggerRunArgs(valWord.value);
-          runWrapperCommandFlag(prog, flagName, valWord, childState, depth, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
-          i += 1;
-          continue;
-        }
-        if (spec.chdirFlags?.has(flagName)) {
-          applyDirectoryChange(childState, valWord, true);
-          i += 1;
-          continue;
-        }
-        if (GDB_SCRIPT_FLAGS.has(flagName)) {
-          ranCommandFlag = true;
-          noteUnread(`${prog} ${flagName} executes commands from external script file "${valWord.value}"`);
-          i += 1;
-          continue;
-        }
-        if (flagName === '-e' || flagName === '--exec' || flagName === '-se') {
-          debuggerTargetWords.push(valWord);
-          i += 1;
-          continue;
-        }
-        if (spec.valueFlags?.has(flagName)) {
-          i += 1;
-          continue;
-        }
+      const flagPrefix = eq >= 0 ? w.value.slice(0, w.value.indexOf('=')) : w.value;
+      if (spec.valueFlags?.has(flagPrefix)) {
+        i += eq >= 0 ? 1 : (workRest[i + 1] ? 2 : 1);
+        continue;
       }
+      noteUnread(`${prog} uses unrecognized or abbreviated option "${w.value}"`);
+      childState.cwdOpaque = true;
+      childState.mutations += 1;
+      sawUnrecognizedBareLongOpt = true;
+      i += 1;
+      continue;
     }
     if (prog === 'lldb' && !w.built) {
       if (w.value === '-b' || w.value === '--batch') {
@@ -1069,7 +1132,10 @@ export function handleWrapperSpec(
     if (prog === 'watchexec') {
       const optRes = matchWatchexecOptionalFlag(workRest, i);
       if (optRes.handled) {
-        if (optRes.ambiguous) watchexecOptionalAmbiguous = true;
+        if (optRes.ambiguous) {
+          watchexecOptionalAmbiguous = true;
+          spawnConsumedNextAltBranch(i);
+        }
         i += optRes.advance;
         continue;
       }
@@ -1405,6 +1471,7 @@ export function handleWrapperSpec(
                 consumedNext = true;
               } else if (nextWord && !nextWord.value.startsWith('-') && workRest.slice(i + 1).some((tok) => tok.value === '--')) {
                 watchexecOptionalAmbiguous = true;
+                spawnConsumedNextAltBranch(i);
               }
               break;
             }
@@ -1807,6 +1874,9 @@ export function handleWrapperSpec(
         childState.cwdOpaque = true;
         childState.mutations += 1;
         sawUnrecognizedBareLongOpt = true;
+        if (workRest[i + 1] && (!workRest[i + 1]!.value.startsWith('-') || workRest[i + 1]!.value === '--')) {
+          spawnConsumedNextAltBranch(i);
+        }
         i += 1;
         continue;
       }
@@ -1824,11 +1894,14 @@ export function handleWrapperSpec(
       i += 1;
       continue;
     }
-    if (w.hasUnquotedGlob && canDynamicWordBeFlag(w.value, false, true)) {
+    if (w.hasUnquotedGlob && canDynamicWordBeFlag(w.value, false, w.raw)) {
       noteUnread(`${prog} uses globbed option "${w.value}"`);
       childState.cwdOpaque = true;
       childState.mutations += 1;
       sawUnrecognizedBareLongOpt = true;
+      if (workRest[i + 1] && (!workRest[i + 1]!.value.startsWith('-') || workRest[i + 1]!.value === '--')) {
+        spawnConsumedNextAltBranch(i);
+      }
       if (spec.commandFlags && spec.commandFlags.size > 0) {
         const eq = w.value.indexOf('=');
         const cmdCandidate: ShellWord | undefined = eq > 0

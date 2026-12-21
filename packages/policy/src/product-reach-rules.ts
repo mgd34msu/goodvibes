@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import {
   canDynamicWordBeFlag,
+  type GlobHint,
   RSYNC_BOOL_LONG_FLAGS,
   RSYNC_BOOL_SHORT_CHARS,
   RSYNC_VALUE_LONG_FLAGS,
@@ -778,6 +779,7 @@ export function checkContainerBindMounts(
   tokenBuiltFlags?: readonly boolean[],
   runtimeName?: string,
   assignedValues?: ReadonlyMap<string, readonly string[]>,
+  tokenGlobFlags?: readonly GlobHint[],
 ): ProductReachResult | null {
   const stripOuterRawQuotes = (raw: string): string => {
     if (tokenBuiltFlags !== undefined) return raw;
@@ -812,11 +814,13 @@ export function checkContainerBindMounts(
   const isComposeBinary = runtimeName === 'docker-compose' || runtimeName === 'podman-compose';
   const COMPOSE_READONLY_SUBS = new Set(['version', 'ps', 'ls', 'images', 'logs', 'top', 'port', 'help']);
   if (isComposeBinary) {
-    const firstSubIdx = containerTokens.findIndex((t, idx) => tokenBuiltFlags?.[idx] || !stripOuterRawQuotes(t).startsWith('-'));
-    if (firstSubIdx >= 0 && tokenBuiltFlags?.[firstSubIdx]) {
+    const firstSubIdx = containerTokens.findIndex(
+      (t, idx) => tokenBuiltFlags?.[idx] || canDynamicWordBeFlag(stripOuterRawQuotes(t), false, tokenGlobFlags?.[idx]) || !stripOuterRawQuotes(t).startsWith('-'),
+    );
+    if (firstSubIdx >= 0 && (tokenBuiltFlags?.[firstSubIdx] || canDynamicWordBeFlag(stripOuterRawQuotes(containerTokens[firstSubIdx]!), false, tokenGlobFlags?.[firstSubIdx]))) {
       return {
         reachesProduct: true,
-        reason: `Container compose command "${runtimeName}" uses dynamic option or subcommand "${containerTokens[firstSubIdx]}".`,
+        reason: `Container compose command "${runtimeName}" uses dynamic or globbed option/subcommand "${containerTokens[firstSubIdx]}".`,
       };
     }
     const firstSub = firstSubIdx >= 0 ? containerTokens[firstSubIdx] : undefined;
@@ -834,10 +838,10 @@ export function checkContainerBindMounts(
   while (subIdx < containerTokens.length) {
     const tok = stripOuterRawQuotes(containerTokens[subIdx]!);
     if (tok === '--') { subIdx += 1; break; }
-    if (tokenBuiltFlags?.[subIdx]) {
+    if (tokenBuiltFlags?.[subIdx] || canDynamicWordBeFlag(tok, false, tokenGlobFlags?.[subIdx])) {
       return {
         reachesProduct: true,
-        reason: `Container command uses dynamic option or subcommand "${tok}".`,
+        reason: `Container command uses dynamic or globbed option/subcommand "${tok}".`,
       };
     }
     if (!tok.startsWith('-')) break;
@@ -853,13 +857,13 @@ export function checkContainerBindMounts(
   if (sub === 'buildx' || sub === 'image' || sub === 'container' || sub === 'volume') {
     let nextIdx = subIdx + 1;
     while (nextIdx < containerTokens.length) {
-      if (tokenBuiltFlags?.[nextIdx]) {
+      const f = stripOuterRawQuotes(containerTokens[nextIdx]!);
+      if (tokenBuiltFlags?.[nextIdx] || canDynamicWordBeFlag(f, false, tokenGlobFlags?.[nextIdx])) {
         return {
           reachesProduct: true,
-          reason: `Container "${sub}" uses dynamic option or subcommand "${containerTokens[nextIdx]}".`,
+          reason: `Container "${sub}" uses dynamic or globbed option/subcommand "${containerTokens[nextIdx]}".`,
         };
       }
-      const f = stripOuterRawQuotes(containerTokens[nextIdx]!);
       if (!f.startsWith('-')) break;
       nextIdx += !f.includes('=') && (f === '--builder' || f === '-f') && nextIdx + 1 < containerTokens.length ? 2 : 1;
     }
@@ -897,10 +901,10 @@ export function checkContainerBindMounts(
         break;
       }
       prevVolFlagCouldTakeValue = false;
-      if (tokenBuiltFlags?.[vi]) {
+      if (tokenBuiltFlags?.[vi] || canDynamicWordBeFlag(tok, false, tokenGlobFlags?.[vi])) {
         return {
           reachesProduct: true,
-          reason: `Container "volume create" uses dynamic option or argument "${tok}".`,
+          reason: `Container "volume create" uses dynamic or globbed option/argument "${tok}".`,
         };
       }
       let optVal: string | undefined;
@@ -1010,6 +1014,12 @@ export function checkContainerBindMounts(
         continue;
       }
       prevBuildFlagCouldTakeValue = false;
+      if (!afterDash && canDynamicWordBeFlag(tok, false, tokenGlobFlags?.[bi])) {
+        return {
+          reachesProduct: true,
+          reason: `Container "build" uses globbed option "${tok}".`,
+        };
+      }
       if (!afterDash && tok.startsWith('-')) {
         if (tok === '--build-context' && bi + 1 < containerTokens.length) {
           bi += 1;
@@ -1083,6 +1093,12 @@ export function checkContainerBindMounts(
       const tok = stripOuterRawQuotes(containerTokens[ci2]!);
       const built = tokenBuiltFlags?.[ci2];
       if (!afterDash && tok === '--') { afterDash = true; continue; }
+      if (!afterDash && canDynamicWordBeFlag(tok, false, tokenGlobFlags?.[ci2])) {
+        return {
+          reachesProduct: true,
+          reason: `Container "cp" uses globbed option "${tok}".`,
+        };
+      }
       if (!afterDash && tok.startsWith('-') && tok !== '-') continue;
       if (tok === '-') continue;
       // Container operand is `CONTAINER:PATH` (colon before any slash, not starting with `/`, `.`, `~`).
@@ -1139,10 +1155,10 @@ export function checkContainerBindMounts(
       break;
     }
     prevContainerFlagCouldTakeValue = false;
-    if (tokenBuiltFlags?.[ci]) {
+    if (tokenBuiltFlags?.[ci] || canDynamicWordBeFlag(ct, false, tokenGlobFlags?.[ci])) {
       return {
         reachesProduct: true,
-        reason: `Container command uses dynamic option or operand "${ct}".`,
+        reason: `Container command uses dynamic or globbed option/operand "${ct}".`,
       };
     }
     if (ct === '--privileged' || ct.startsWith('--privileged=')) {
@@ -1520,7 +1536,7 @@ export function checkRemoteShellArgs(
   args: readonly string[],
   localHostNames: readonly string[],
   argBuiltFlags?: readonly boolean[],
-  argGlobFlags?: readonly boolean[],
+  argGlobFlags?: readonly GlobHint[],
 ): ProductReachResult | null {
   let firstPosIdx = args.length;
   for (let at = 0; at < args.length; at += 1) {
@@ -1529,7 +1545,7 @@ export function checkRemoteShellArgs(
       firstPosIdx = at + 1;
       break;
     }
-    if (argBuiltFlags?.[at] || canDynamicWordBeFlag(word, false, Boolean(argGlobFlags?.[at]))) {
+    if (argBuiltFlags?.[at] || canDynamicWordBeFlag(word, false, argGlobFlags?.[at])) {
       return { reachesProduct: true, reason: `Remote shell "${name}" uses dynamic option or host "${word}".` };
     }
     if (!word.startsWith('-') || word === '-') {
@@ -1656,7 +1672,7 @@ export function checkRsyncArgs(
   args: readonly string[],
   localHostNames: readonly string[],
   argBuiltFlags?: readonly boolean[],
-  argGlobFlags?: readonly boolean[],
+  argGlobFlags?: readonly GlobHint[],
 ): ProductReachResult | null {
   let afterDoubleDash = false;
   let prevFlagCouldTakeValue = false;
@@ -1671,7 +1687,7 @@ export function checkRsyncArgs(
       continue;
     }
     prevFlagCouldTakeValue = false;
-    if (!afterDoubleDash && (argBuiltFlags?.[i] || canDynamicWordBeFlag(word, false, Boolean(argGlobFlags?.[i])))) {
+    if (!afterDoubleDash && (argBuiltFlags?.[i] || canDynamicWordBeFlag(word, false, argGlobFlags?.[i]))) {
       return { reachesProduct: true, reason: `Command "rsync" uses dynamic option or operand "${word}".` };
     }
     if (!afterDoubleDash && word.startsWith('-') && word !== '-') {
@@ -1774,7 +1790,7 @@ export function checkTarArgs(
   args: readonly string[],
   localHostNames: readonly string[],
   argBuiltFlags?: readonly boolean[],
-  argGlobFlags?: readonly boolean[],
+  argGlobFlags?: readonly GlobHint[],
 ): ProductReachResult | null {
   let forceLocal = false;
   let prevFlagCouldTakeValue = false;
@@ -1789,7 +1805,7 @@ export function checkTarArgs(
       break;
     }
     prevFlagCouldTakeValue = false;
-    if (argBuiltFlags?.[i] || canDynamicWordBeFlag(word, false, Boolean(argGlobFlags?.[i]))) {
+    if (argBuiltFlags?.[i] || canDynamicWordBeFlag(word, false, argGlobFlags?.[i])) {
       return {
         reachesProduct: true,
         reason: `Command "tar" uses dynamic option or operand "${word}".`,
@@ -1964,7 +1980,19 @@ export function checkSocatArgs(
   gvHomes: readonly string[],
   assignedValues?: ReadonlyMap<string, readonly string[]>,
 ): ProductReachResult | null {
-  const { addresses, writeFiles } = parseSocatCliArgs(words.slice(1));
+  const argWords = words.slice(1);
+  const { addresses, writeFiles } = parseSocatCliArgs(argWords);
+  const preAddrCount = argWords.length - addresses.length;
+  for (let pi = 0; pi < preAddrCount; pi += 1) {
+    const w = argWords[pi]!;
+    if (w.value === '--') break;
+    if (w.built || canDynamicWordBeFlag(w.value, false, w.hasUnquotedGlob ? w.raw : false)) {
+      return {
+        reachesProduct: true,
+        reason: `Command "socat" uses dynamic or globbed option "${w.value}".`,
+      };
+    }
+  }
   for (const wf of writeFiles) {
     if (shellPathCandidateReachesHomes(wf.path, cmdBase, gvHomes, homeDir, false, wf.source.built, assignedValues, true)) {
       return {
@@ -1974,6 +2002,15 @@ export function checkSocatArgs(
     }
   }
   for (const addrWord of addresses) {
+    if (
+      addrWord.hasUnquotedGlob
+      && (addrWord.value.includes(':') || canDynamicWordBeFlag(addrWord.value, false, addrWord.raw))
+    ) {
+      return {
+        reachesProduct: true,
+        reason: `Command "socat" uses globbed address or option "${addrWord.value}".`,
+      };
+    }
     for (const seg of splitSocatDualAddresses(addrWord.value)) {
       const parsed = splitSocatAddressKeywordAndRest(seg);
       if (!parsed) {
@@ -2025,6 +2062,57 @@ export function checkSocatArgs(
   return null;
 }
 
+const NCAT_REACH_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-p', '-s', '-w', '-i', '-o', '-x', '-m', '-G', '-g', '-I', '-O', '-q', '-T', '-V', '-P',
+  '--proxy', '--proxy-type', '--proxy-auth', '--proxy-dns', '--source-port', '--source',
+  '--output', '--hex-dump', '--ssl-cert', '--ssl-key', '--ssl-trustfile', '--ssl-ciphers',
+  '--ssl-servername', '--ssl-alpn', '--max-conns', '--allow', '--allowfile', '--deny',
+  '--denyfile', '--delay', '--idle-timeout', '--wait',
+]);
+const NCAT_REACH_SHORT_VALUE_CHARS: ReadonlySet<string> = new Set([
+  'p', 's', 'w', 'i', 'o', 'x', 'm', 'G', 'g', 'I', 'O', 'q', 'T', 'V', 'P',
+]);
+const NCAT_REACH_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
+  '4', '6', 'C', 'k', 'l', 'n', 't', 'u', 'v', 'z', 'U', 'N', 'F', 'h', 'd', 'r', 'M', 'S', 'D',
+]);
+
+export function checkNcatArgs(name: string, words: readonly ShellWord[]): ProductReachResult | null {
+  const args = words.slice(1);
+  let prevFlagCouldTakeValue = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const w = args[i]!;
+    if (w.value === '--') {
+      if (prevFlagCouldTakeValue) {
+        prevFlagCouldTakeValue = false;
+        continue;
+      }
+      break;
+    }
+    prevFlagCouldTakeValue = false;
+    if (canDynamicWordBeFlag(w.value, w.built, w.hasUnquotedGlob ? w.raw : false)) {
+      return {
+        reachesProduct: true,
+        reason: `Command "${name}" uses dynamic or globbed option "${w.value}".`,
+      };
+    }
+    if (!w.value.startsWith('-') || w.value === '-') continue;
+    if (w.value.startsWith('--')) {
+      if (!w.value.includes('=') && NCAT_REACH_VALUE_FLAGS.has(w.value)) {
+        prevFlagCouldTakeValue = true;
+      }
+      continue;
+    }
+    for (let ci = 1; ci < w.value.length; ci += 1) {
+      const ch = w.value[ci]!;
+      if (NCAT_REACH_SHORT_VALUE_CHARS.has(ch) || !NCAT_REACH_BOOL_SHORT_CHARS.has(ch)) {
+        if (ci === w.value.length - 1) prevFlagCouldTakeValue = true;
+        break;
+      }
+    }
+  }
+  return null;
+}
+
 export function hasShortBoolFlag(
   token: string,
   targetChar: string,
@@ -2034,7 +2122,7 @@ export function hasShortBoolFlag(
   for (let pos = 1; pos < token.length; pos += 1) {
     const ch = token[pos]!;
     if (ch === targetChar) return true;
-    if (!/[A-Za-z]/.test(ch) || valueFlags.has(ch) || valueFlags.has(`-${ch}`)) return false;
+    if (!/[A-Za-z0-9]/.test(ch) || valueFlags.has(ch) || valueFlags.has(`-${ch}`)) return false;
   }
   return false;
 }
@@ -2046,7 +2134,7 @@ export function checkGitExecArgs(
   gvHomes?: readonly string[],
   argBuiltFlags?: readonly boolean[],
   assignedValues?: ReadonlyMap<string, readonly string[]>,
-  argGlobFlags?: readonly boolean[],
+  argGlobFlags?: readonly GlobHint[],
 ): ProductReachResult | null {
   const gitConfigPairRuns = (pair: string | undefined, isBuilt?: boolean): boolean => {
     if (pair === undefined || isBuilt) return true;
@@ -2080,7 +2168,7 @@ export function checkGitExecArgs(
       return null;
     }
     prevGlobalFlagCouldTakeValue = false;
-    if (argBuiltFlags?.[at] || canDynamicWordBeFlag(word, false, Boolean(argGlobFlags?.[at]))) {
+    if (argBuiltFlags?.[at] || canDynamicWordBeFlag(word, false, argGlobFlags?.[at])) {
       return { reachesProduct: true, reason: `Command "git" uses dynamic option or subcommand "${word}".` };
     }
     const isSeparateConfig = word === '-c' || word === '--config-env';
@@ -2206,7 +2294,7 @@ export function checkGitExecArgs(
         continue;
       }
       prevCfgFlagCouldTakeValue = false;
-      if (subBuiltFlags?.[index] || canDynamicWordBeFlag(word, false, Boolean(subGlobFlags?.[index]))) {
+      if (subBuiltFlags?.[index] || canDynamicWordBeFlag(word, false, subGlobFlags?.[index])) {
         return { reachesProduct: true, reason: `Command "git config" uses dynamic option or key "${word}".` };
       }
       if (word === '-e' || matchesBoolLongOpt(word, '--edit', 3) || hasShortBoolFlag(word, 'e', shortValueFlags)) {
@@ -2278,7 +2366,7 @@ export function checkGitExecArgs(
   if (sub === 'submodule') {
     for (let index = 0; index < subArgs.length; index += 1) {
       const word = subArgs[index]!;
-      if (subBuiltFlags?.[index] || canDynamicWordBeFlag(word, false, Boolean(subGlobFlags?.[index]))) {
+      if (subBuiltFlags?.[index] || canDynamicWordBeFlag(word, false, subGlobFlags?.[index])) {
         return { reachesProduct: true, reason: `Command "git submodule" uses dynamic subcommand or option "${word}".` };
       }
       if (word === '--') {

@@ -1277,7 +1277,7 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
     if (!hasExplicitRecipients && flags.some((f) => f === '-f' || f === '-u' || f === '-e' || f === '-H' || f === '--file')) {
       return { recipients: out, unreadReasons: unread };
     }
-    if (flags.some((f) => f === '-t' || (!f.startsWith('--') && /^-[A-Za-z]*t[A-Za-z]*$/.test(f)))) {
+    if (flags.some((f) => f === '-t' || (!f.startsWith('--') && /^-[A-Za-z0-9]*t[A-Za-z0-9]*$/.test(f)))) {
       unread.push(`${p} -t reads recipients dynamically from stdin headers`);
       return { recipients: out, unreadReasons: unread };
     }
@@ -1316,7 +1316,7 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       return { recipients: out, unreadReasons: unread };
     }
     const hasReadRecipientsFlag = flags.some(
-      (f) => f === '-t' || f === '--read-recipients' || (!f.startsWith('--') && /^-[A-Za-z]*t[A-Za-z]*$/.test(f)),
+      (f) => f === '-t' || f === '--read-recipients' || (!f.startsWith('--') && /^-[A-Za-z0-9]*t[A-Za-z0-9]*$/.test(f)),
     );
     const found = splitCsv(words).flatMap(extractEmailAddresses);
     const isNonSendMode = flags.some((f) => {
@@ -1511,7 +1511,7 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
         continue;
       }
       prevFlagCouldTakeValue = false;
-      if (!afterDoubleDash && canDynamicWordBeFlag(a, Boolean(w?.built), Boolean(w?.hasUnquotedGlob))) {
+      if (!afterDoubleDash && canDynamicWordBeFlag(a, Boolean(w?.built), w?.hasUnquotedGlob ? w.raw : false)) {
         unread.push(`${p} uses dynamic or globbed option "${a}"`);
         continue;
       }
@@ -1979,7 +1979,7 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
       const aBuilt = Boolean(prog.words[i + 1]?.built);
-      const aGlob = Boolean(prog.words[i + 1]?.hasUnquotedGlob);
+      const aGlob = prog.words[i + 1]?.hasUnquotedGlob ? prog.words[i + 1]!.raw : false;
       if (a === '--') {
         if (prevFlagCouldTakeValue) {
           prevFlagCouldTakeValue = false;

@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
-import { canDynamicWordBeFlag } from './shell-ast/option-flag-specs.ts';
+import { canDynamicWordBeFlag, type GlobHint } from './shell-ast/option-flag-specs.ts';
 import { getWrapperValueFlags, walkShellCommand, type WalkedProgram } from './shell-ast/command-walk.ts';
 import { REDIRECT_FD_PREFIX_RE, stripRedirectFdPrefix, type ShellWord } from './shell-ast/tokenizer.ts';
 import { checkCliExecToolArgs } from './product-reach-cli-exec-rules.ts';
@@ -64,6 +64,7 @@ import {
   checkFileListOrConfigReaderArgs,
   checkGitExecArgs,
   checkLiteralResourceText,
+  checkNcatArgs,
   checkRawInputEnv,
   checkRecursiveImplicitCwd,
   checkRemoteShellArgs,
@@ -506,7 +507,7 @@ function checkWalkedProgram(
     ? [prog.program, resolvedProgName]
     : [prog.program];
   const argBuiltFlags = prog.args.map((_, idx) => prog.words[idx + 1]?.built ?? false);
-  const argGlobFlags = prog.args.map((_, idx) => prog.words[idx + 1]?.hasUnquotedGlob ?? false);
+  const argGlobFlags: readonly GlobHint[] = prog.args.map((_, idx) => (prog.words[idx + 1]?.hasUnquotedGlob ? prog.words[idx + 1]!.raw : false));
 
   for (const name of programNamesToCheck) {
     if (name === 'exec') {
@@ -514,12 +515,12 @@ function checkWalkedProgram(
         const a = prog.args[ei]!;
         const w = prog.words[ei + 1];
         if (a === '--') break;
-        if (canDynamicWordBeFlag(a, Boolean(w?.built), Boolean(w?.hasUnquotedGlob))) {
+        if (canDynamicWordBeFlag(a, Boolean(w?.built), w?.hasUnquotedGlob ? w.raw : false)) {
           return { reachesProduct: true, reason: `Command "exec" uses dynamic or globbed option "${a}".` };
         }
         if (!a.startsWith('-') || a === '-') break;
         if (a === '-a') { ei += 1; continue; }
-        if (a === '-c' || (!a.startsWith('--') && /^-[A-Za-z]*c/.test(a))) {
+        if (a === '-c' || (!a.startsWith('--') && /^-[A-Za-z0-9]*c/.test(a))) {
           return { reachesProduct: true, reason: `Command "exec ${a}" clears environment variables.` };
         }
       }
@@ -762,7 +763,7 @@ function checkWalkedProgram(
         const a = prog.args[ei]!;
         const w = prog.words[ei + 1];
         if (a === '--') break;
-        if (w?.built || canDynamicWordBeFlag(a, false, Boolean(w?.hasUnquotedGlob))) {
+        if (w?.built || canDynamicWordBeFlag(a, false, w?.hasUnquotedGlob ? w.raw : false)) {
           return { reachesProduct: true, reason: `Shell builtin "enable" uses dynamic or globbed argument "${a}" which may load a native shared library (-f).` };
         }
         if (!a.startsWith('-') || a === '-') break;
@@ -1188,12 +1189,16 @@ function checkWalkedProgram(
       const socatHit = checkSocatArgs(prog.words, cmdBase, homeDir, gvHomes, assignedValues);
       if (socatHit) return socatHit;
     }
+    if (name === 'ncat' || name === 'nc' || name === 'netcat') {
+      const ncatHit = checkNcatArgs(name, prog.words);
+      if (ncatHit) return ncatHit;
+    }
     if (name === 'bunx') {
-      const bunxHit = checkBunXArgs('bunx', prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags);
+      const bunxHit = checkBunXArgs('bunx', prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, argGlobFlags);
       if (bunxHit) return bunxHit;
     }
     if (name === 'npx' || name === 'pnpx' || name === 'npm' || name === 'pnpm' || name === 'yarn') {
-      const pkgRunnerHit = checkPackageRunnerArgs(name, prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags);
+      const pkgRunnerHit = checkPackageRunnerArgs(name, prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, argGlobFlags);
       if (pkgRunnerHit) return pkgRunnerHit;
     }
     if (name === 'git') {
@@ -1284,7 +1289,7 @@ function checkWalkedProgram(
 
   const containerRuntime = programNamesToCheck.find((n) => CONTAINER_RUNTIMES.has(n));
   if (containerRuntime) {
-    const mountHit = checkContainerBindMounts(prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, containerRuntime, assignedValues);
+    const mountHit = checkContainerBindMounts(prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, containerRuntime, assignedValues, argGlobFlags);
     if (mountHit) return mountHit;
   }
 
@@ -1700,14 +1705,9 @@ export function reachesProductPastGate(
           continue;
         }
         if (CONTAINER_RUNTIMES.has(unwrapped.headBase)) {
-          const mountHit = checkContainerBindMounts(
-            unwrapped.restAfterHead.split(/\s+/).filter(Boolean),
-            cmdBase,
-            homeDir,
-            gvHomes,
-            undefined,
-            unwrapped.headBase,
-          );
+          const rawContainerToks = unwrapped.restAfterHead.split(/\s+/).filter(Boolean);
+          const containerGlobs: GlobHint[] = rawContainerToks.map((t) => (!(t.startsWith("'") && t.endsWith("'")) && !(t.startsWith('"') && t.endsWith('"')) && /[*?[]|[@+!*?]\(/.test(t) ? t : false));
+          const mountHit = checkContainerBindMounts(rawContainerToks, cmdBase, homeDir, gvHomes, undefined, unwrapped.headBase, undefined, containerGlobs);
           if (mountHit) return mountHit;
         }
         if (unwrapped.headBase === 'enable') {

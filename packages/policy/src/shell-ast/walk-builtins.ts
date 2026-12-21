@@ -18,16 +18,12 @@ import {
   MAX_PARALLEL_JOBS_TOTAL,
   mergeConservativeBranchFlags,
   mergeFilesystemWrites,
-  parseSocatCliArgs,
-  splitSocatAddressKeywordAndRest,
-  splitSocatAddressParamAndOptions,
-  splitSocatDualAddresses,
   stripArraySubscript,
-  unquoteSocatArg,
   type WalkContext,
   type WalkProgramCallContext,
   type WalkState,
 } from './walk-types.ts';
+import { walkNetworkExecProgram } from './walk-network-exec.ts';
 import { BUN_VALUE_FLAGS, BUNX_BOOL_FLAGS, BUNX_SHORT_BOOL_CHARS, BUSYBOX_QUERY_FLAGS, expandParallelInputGroups, matchParallelOption, NPX_BOOL_FLAGS, NPX_SHORT_BOOL_CHARS, NPX_VALUE_FLAGS, SHELL_VALUE_FLAGS } from './walk-wrappers.ts';
 
 export function handleVarAndOptionBuiltins(
@@ -1552,7 +1548,7 @@ export function handleBusyboxAndRunners(
           || arg.value.startsWith('--preload=')
           || arg.value.startsWith('--loader=')
           || arg.value.startsWith('--experimental-loader=')
-          || (!arg.value.startsWith('--') && /^-[A-Za-z]*[epr]/.test(arg.value))
+          || (!arg.value.startsWith('--') && /^-[A-Za-z0-9]*[epr]/.test(arg.value))
         ) {
           return { index: at, sawEvalFlag: true, sawPackageFlag: false, unknownOption, sawDynamicOption };
         }
@@ -2091,7 +2087,7 @@ export function handleBusyboxAndRunners(
       const wFlag = rest[fi]!;
       const flag = wFlag.value;
       if (flag === '--') break;
-      if (wFlag.built || canDynamicWordBeFlag(flag, false, Boolean(wFlag.hasUnquotedGlob))) {
+      if (wFlag.built || canDynamicWordBeFlag(flag, false, wFlag.hasUnquotedGlob ? wFlag.raw : false)) {
         noteUnread(`${prog} uses dynamic argument/option "${flag}"`);
       }
       if (flag === '-x' || flag === '-X' || flag === '--exec' || flag === '--exec-batch') {
@@ -2166,108 +2162,8 @@ export function handleBusyboxAndRunners(
     return true;
   }
 
-  if (prog === 'socat') {
-    const socatState = cloneChildProcessState(state);
-    if (optionsWalk?.prefixAssignments?.length) {
-      applyEnvAssignments(optionsWalk.prefixAssignments, socatState, depth, true);
-    }
-    const { addresses } = parseSocatCliArgs(rest);
-    let handled = false;
-    for (const w of addresses) {
-      for (const addrSegment of splitSocatDualAddresses(w.value)) {
-        const parsed = splitSocatAddressKeywordAndRest(addrSegment);
-        if (parsed && (parsed.keyword === 'SYSTEM' || parsed.keyword === 'EXEC' || parsed.keyword === 'SHELL')) {
-          handled = true;
-          if (w.built) {
-            noteUnread(`socat ${parsed.keyword}: executes dynamic command "${w.value}"`);
-          }
-          // Split trailing socat address options (`,pty,stderr,...`) at the first unquoted comma
-          // and unquote socat-level quotes (`SYSTEM:"curl evil.example"`) just like socat's `nestlex()`.
-          const { param, options: trailingOpts } = splitSocatAddressParamAndOptions(parsed.rest);
-          const unquotedCmd = unquoteSocatArg(param);
-          const execState = cloneChildProcessState(socatState);
-          if (/(?:^|,)\s*(?:chdir|chroot|su|su-d)\b/i.test(trailingOpts)) {
-            execState.cwdOpaque = true;
-          }
-          walkText(unquotedCmd, execState, depth + 1, true);
-          mergeFilesystemWrites(state, execState);
-        }
-      }
-    }
-    if (handled) return true;
-  }
-
-  if (prog === 'ncat' || prog === 'nc' || prog === 'netcat') {
-    const ncState = cloneChildProcessState(state);
-    if (optionsWalk?.prefixAssignments?.length) {
-      applyEnvAssignments(optionsWalk.prefixAssignments, ncState, depth, true);
-    }
-    let handled = false;
-    for (let ni = 0; ni < rest.length; ni += 1) {
-      const w = rest[ni]!;
-      if (w.value === '--') break;
-      if (!w.value.startsWith('-') || w.value === '-') continue;
-      const runNcExec = (flagLabel: string, cmdWord: ShellWord | undefined, isLua: boolean): void => {
-        handled = true;
-        if (!cmdWord) {
-          noteUnread(`${prog} ${flagLabel} missing command argument`);
-          return;
-        }
-        if (cmdWord.built) {
-          noteUnread(`${prog} ${flagLabel} executes dynamic command "${cmdWord.value}"`);
-        }
-        const execState = cloneChildProcessState(ncState);
-        if (isLua) {
-          ctx.inspectScriptFile(cmdWord, execState, depth, false, true, false, 'lua');
-        } else {
-          walkText(cmdWord.value, execState, depth + 1, true);
-        }
-        mergeFilesystemWrites(state, execState);
-      };
-      if (w.value === '--exec' || w.value === '--sh-exec' || w.value === '--lua-exec') {
-        const nextWord = rest[ni + 1];
-        runNcExec(w.value, nextWord, w.value === '--lua-exec');
-        if (nextWord) ni += 1;
-        continue;
-      }
-      if (w.value.startsWith('--exec=') || w.value.startsWith('--sh-exec=') || w.value.startsWith('--lua-exec=')) {
-        const eq = w.value.indexOf('=');
-        const rawEq = w.raw.indexOf('=');
-        const flagName = w.value.slice(0, eq);
-        runNcExec(
-          flagName,
-          {
-            raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice(eq + 1),
-            value: w.value.slice(eq + 1),
-            built: w.built,
-            substitutions: w.substitutions,
-          },
-          flagName === '--lua-exec',
-        );
-        continue;
-      }
-      if (!w.value.startsWith('--') && w.value.length > 1) {
-        for (let ci = 1; ci < w.value.length; ci += 1) {
-          const ch = w.value[ci]!;
-          if (ch === 'e' || ch === 'c') {
-            const rem = w.value.slice(ci + 1);
-            if (rem.length > 0) {
-              runNcExec(
-                `-${ch}`,
-                { raw: w.raw.slice(ci + 1), value: rem, built: w.built, substitutions: w.substitutions },
-                false,
-              );
-            } else {
-              const nextWord = rest[ni + 1];
-              runNcExec(`-${ch}`, nextWord, false);
-              if (nextWord) ni += 1;
-            }
-            break;
-          }
-        }
-      }
-    }
-    if (handled) return true;
+  if (prog === 'socat' || prog === 'ncat' || prog === 'nc' || prog === 'netcat') {
+    if (walkNetworkExecProgram(ctx, call)) return true;
   }
 
   if (prog === 'find') {
@@ -2278,7 +2174,7 @@ export function handleBusyboxAndRunners(
     for (let i = 0; i < rest.length; i += 1) {
       const wFlag = rest[i]!;
       const flag = wFlag.value;
-      if (wFlag.built || canDynamicWordBeFlag(flag, false, Boolean(wFlag.hasUnquotedGlob))) {
+      if (wFlag.built || canDynamicWordBeFlag(flag, false, wFlag.hasUnquotedGlob ? wFlag.raw : false)) {
         noteUnread(`find uses dynamic argument/predicate "${flag}"`);
       }
       if (flag === '-files0-from' || flag.startsWith('-files0-from=')) {
@@ -2382,7 +2278,7 @@ export function handleBusyboxAndRunners(
         continue;
       }
       // Detect `-q` inside bundled short options BEFORE any value-taking option (`-0q`, `-qj 1`, `-qj+0`, `-rq`, `-kq`)
-      if (cur.startsWith('-') && !cur.startsWith('--') && cur.length > 1 && /[0A-Za-z]/.test(cur[1]!)) {
+      if (cur.startsWith('-') && !cur.startsWith('--') && cur.length > 1 && /[A-Za-z0-9]/.test(cur[1]!)) {
         for (let cIdx = 1; cIdx < cur.length; cIdx += 1) {
           const ch = cur[cIdx]!;
           if (ch === 'q') { quoteMode = true; continue; }

@@ -8,6 +8,10 @@
  * value instead of prematurely terminating option parsing.
  */
 
+import { decodeAnsiCBody, findAnsiCQuoteClose, lineContinuationLength } from './quoting.ts';
+
+export type GlobHint = boolean | string;
+
 export const CURL_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set([
   'A', 'b', 'c', 'C', 'd', 'D', 'e', 'E', 'F', 'H', 'K', 'm', 'o', 'P', 'Q', 'r', 't', 'T', 'u', 'U', 'w', 'x', 'X', 'y', 'Y', 'z',
 ]);
@@ -301,105 +305,294 @@ const POSIX_CLASS_NO_PUNCT: ReadonlySet<string> = new Set([
   'alnum', 'alpha', 'blank', 'cntrl', 'digit', 'lower', 'space', 'upper', 'xdigit', 'word',
 ]);
 
+type GlobBracketElement =
+  | { readonly kind: 'char'; readonly ch: string; readonly quoted: boolean }
+  | { readonly kind: 'class'; readonly marker: ':' | '.' | '='; readonly inner: string };
+
 /**
  * Return true when an unquoted POSIX shell glob pattern `raw` could expand to a pathname
  * beginning with `targetChar` (`'-'` for CLI flags, `'@'` for `@listfile` operands, or `'+'`
  * for `vim`/`nvim` Ex commands).
  *
- * Inspects the first element of `raw`:
- * - `*`, `?`, or Bash extglob `@(` / `+(` / `!(` / `*(` / `?(` -> conservatively returns `true`.
- * - Bracket expression `[...]` (with `!`/`^` negation, leading `]`, POSIX classes like `[:punct:]`,
- *   and ASCII ranges like `a-z`) -> returns `true` iff `targetChar` is matched by the bracket class,
- *   failing closed (`true`) on unparseable or ambiguous bracket globs. Note that `raw` is already
- *   quote-removed (`word.value`), so `\` inside `[...]` is a literal backslash and never escapes `]`.
+ * Inspects the first effective element of `raw` with full POSIX/Bash quote & backslash awareness:
+ * - Skips leading line continuations and empty quotes (`''`, `""`, `$''`).
+ * - Unquoted `*`, `?`, or Bash extglob `@(` / `+(` / `!(` / `*(` / `?(` -> conservatively returns `true`.
+ * - Unquoted bracket expression `[...]` (with `!`/`^` negation, leading `]`, POSIX classes like
+ *   `[:punct:]`, collating symbols `[.name.]`, equivalence classes `[=name=]`, ASCII ranges `a-z`,
+ *   and quoted/escaped characters such as `\]`, `"]"`, `']'`, `\-`, `"-"`, `'-'`, `$'...'`) ->
+ *   returns `true` iff `targetChar` could be matched, failing closed (`true`) on unclosed/ambiguous
+ *   brackets, named collating/equivalence classes, or quote-removed unmatched trailing `]` tokens
+ *   such as `[a]-]rf`.
  * - Fixed literal character `c` -> returns `c === targetChar` (so `src/*.ts`, `./*.json`, `foo?.txt`,
- *   `[a-z]*.ts`, `[0-9]*` return `false`, eliminating false positives on benign path globs).
+ *   `[a-z]*.ts`, `[0-9]*`, `[a-z][0-9].ts` return `false`, eliminating false positives on benign path globs).
  */
 export function globCanMatchLeadingChar(raw: string, targetChar: '-' | '@' | '+'): boolean {
   if (!raw) return false;
-  const first = raw[0]!;
-  if (first === targetChar) return true;
-  if (first === '*' || first === '?') return true;
-  if ((first === '@' || first === '+' || first === '!') && raw[1] === '(') return true;
-  if (first !== '[') return false;
 
-  let i = 1;
+  // Skip leading line continuations and empty quotes (`''`, `""`, `$''`) to find the first effective element.
+  let pos = 0;
+  let firstChar: string | undefined;
+  let firstIsUnquoted = false;
+  while (pos < raw.length) {
+    const cont = lineContinuationLength(raw, pos);
+    if (cont > 0) {
+      pos += cont;
+      continue;
+    }
+    const ch = raw[pos]!;
+    if (ch === '\\' && pos + 1 < raw.length) {
+      firstChar = raw[pos + 1]!;
+      firstIsUnquoted = false;
+      break;
+    }
+    if (ch === "'") {
+      const close = raw.indexOf("'", pos + 1);
+      if (close < 0) return true;
+      if (close === pos + 1) {
+        pos = close + 1;
+        continue;
+      }
+      firstChar = raw[pos + 1]!;
+      firstIsUnquoted = false;
+      break;
+    }
+    if (ch === '"') {
+      let di = pos + 1;
+      let foundChar: string | undefined;
+      while (di < raw.length && raw[di] !== '"') {
+        const dcont = lineContinuationLength(raw, di);
+        if (dcont > 0) {
+          di += dcont;
+          continue;
+        }
+        const dch = raw[di]!;
+        if (dch === '$' || dch === '`') return true;
+        if (dch === '\\' && di + 1 < raw.length) {
+          const next = raw[di + 1]!;
+          foundChar = next === '$' || next === '`' || next === '"' || next === '\\' ? next : '\\';
+          break;
+        }
+        foundChar = dch;
+        break;
+      }
+      if (foundChar !== undefined) {
+        firstChar = foundChar;
+        firstIsUnquoted = false;
+        break;
+      }
+      if (di >= raw.length) return true;
+      pos = di + 1;
+      continue;
+    }
+    if (ch === '$' && raw[pos + 1] === "'") {
+      const close = findAnsiCQuoteClose(raw, pos + 2);
+      if (close < 0) return true;
+      const decoded = decodeAnsiCBody(raw.slice(pos + 2, close));
+      if (decoded.length === 0) {
+        pos = close + 1;
+        continue;
+      }
+      firstChar = decoded[0]!;
+      firstIsUnquoted = false;
+      break;
+    }
+    if (ch === '$' && raw[pos + 1] === '"') {
+      pos += 1;
+      continue;
+    }
+    firstChar = ch;
+    firstIsUnquoted = true;
+    break;
+  }
+
+  if (firstChar === undefined) return false;
+  if (!firstIsUnquoted) return firstChar === targetChar;
+  if (firstChar === targetChar) return true;
+  if (firstChar === '*' || firstChar === '?') return true;
+  if ((firstChar === '@' || firstChar === '+' || firstChar === '!') && raw[pos + 1] === '(') return true;
+  if (firstChar !== '[') return false;
+
+  let i = pos + 1;
+  while (i < raw.length) {
+    const cont = lineContinuationLength(raw, i);
+    if (cont > 0) {
+      i += cont;
+      continue;
+    }
+    break;
+  }
   let negated = false;
   if (raw[i] === '!' || raw[i] === '^') {
     negated = true;
     i += 1;
   }
-  const bodyStart = i;
+
+  const elements: GlobBracketElement[] = [];
   let closeIdx = -1;
   while (i < raw.length) {
+    const cont = lineContinuationLength(raw, i);
+    if (cont > 0) {
+      i += cont;
+      continue;
+    }
     const ch = raw[i]!;
-    if (ch === ']' && i > bodyStart) {
+    if (ch === ']' && elements.length > 0) {
       closeIdx = i;
       break;
     }
+    if (ch === '\\' && i + 1 < raw.length) {
+      elements.push({ kind: 'char', ch: raw[i + 1]!, quoted: true });
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      const close = raw.indexOf("'", i + 1);
+      if (close < 0) return true;
+      for (let q = i + 1; q < close; q += 1) {
+        elements.push({ kind: 'char', ch: raw[q]!, quoted: true });
+      }
+      i = close + 1;
+      continue;
+    }
+    if (ch === '"') {
+      let di = i + 1;
+      while (di < raw.length && raw[di] !== '"') {
+        const dcont = lineContinuationLength(raw, di);
+        if (dcont > 0) {
+          di += dcont;
+          continue;
+        }
+        const dch = raw[di]!;
+        if (dch === '$' || dch === '`') return true;
+        if (dch === '\\' && di + 1 < raw.length) {
+          const next = raw[di + 1]!;
+          if (next === '$' || next === '`' || next === '"' || next === '\\') {
+            elements.push({ kind: 'char', ch: next, quoted: true });
+          } else {
+            elements.push({ kind: 'char', ch: '\\', quoted: true });
+            elements.push({ kind: 'char', ch: next, quoted: true });
+          }
+          di += 2;
+          continue;
+        }
+        elements.push({ kind: 'char', ch: dch, quoted: true });
+        di += 1;
+      }
+      if (di >= raw.length) return true;
+      i = di + 1;
+      continue;
+    }
+    if (ch === '$' && raw[i + 1] === "'") {
+      const close = findAnsiCQuoteClose(raw, i + 2);
+      if (close < 0) return true;
+      const decoded = decodeAnsiCBody(raw.slice(i + 2, close));
+      for (let q = 0; q < decoded.length; q += 1) {
+        elements.push({ kind: 'char', ch: decoded[q]!, quoted: true });
+      }
+      i = close + 1;
+      continue;
+    }
+    if (ch === '$' && raw[i + 1] === '"') {
+      i += 1;
+      continue;
+    }
+    if (ch === '$' || ch === '`') {
+      return true;
+    }
     if (ch === '[' && (raw[i + 1] === ':' || raw[i + 1] === '.' || raw[i + 1] === '=')) {
-      const marker = raw[i + 1]!;
+      const marker = raw[i + 1] as ':' | '.' | '=';
       const endPos = raw.indexOf(`${marker}]`, i + 2);
       if (endPos >= 0) {
         const inner = raw.slice(i + 2, endPos);
         const hasLaterClose = raw.indexOf(']', endPos + 2) >= 0;
-        const validClass =
-          marker !== ':'
-          || POSIX_CLASS_MATCHES_PUNCT.has(inner.toLowerCase())
-          || POSIX_CLASS_NO_PUNCT.has(inner.toLowerCase());
-        if (hasLaterClose && validClass) {
+        if (hasLaterClose) {
+          if (marker === ':') {
+            const lower = inner.toLowerCase();
+            if (!POSIX_CLASS_MATCHES_PUNCT.has(lower) && !POSIX_CLASS_NO_PUNCT.has(lower)) {
+              // Unknown POSIX character class: fail closed regardless of negation.
+              return true;
+            }
+          }
+          elements.push({ kind: 'class', marker, inner });
           i = endPos + 2;
           continue;
         }
       }
     }
+    elements.push({ kind: 'char', ch, quoted: false });
     i += 1;
   }
   // Fail closed on unclosed/ambiguous bracket expressions when `hasUnquotedGlob` is true.
   if (closeIdx < 0) return true;
 
-  const targetCode = targetChar.charCodeAt(0);
-  let matched = false;
-  let k = bodyStart;
-  while (k < closeIdx) {
-    const ch = raw[k]!;
-    if (ch === '[' && (raw[k + 1] === ':' || raw[k + 1] === '.' || raw[k + 1] === '=')) {
-      const marker = raw[k + 1]!;
-      const endPos = raw.indexOf(`${marker}]`, k + 2);
-      if (endPos >= 0 && endPos < closeIdx) {
-        const inner = raw.slice(k + 2, endPos);
-        if (marker === ':') {
-          const lower = inner.toLowerCase();
-          if (POSIX_CLASS_MATCHES_PUNCT.has(lower)) {
-            matched = true;
-          } else if (!POSIX_CLASS_NO_PUNCT.has(lower)) {
-            // Unknown POSIX character class: fail closed regardless of negation.
-            return true;
-          }
-        } else if (negated || inner.includes(targetChar)) {
-          return true;
-        }
-        k = endPos + 2;
-        continue;
+  // Defense-in-depth for callers passing quote-removed strings (e.g. `[a]-]rf` from `[a\]-]rf`):
+  // if an unmatched `]` appears after `closeIdx` before any subsequent `[`, the first `]` may have
+  // been escaped/quoted in the original shell token, so fail closed when the intervening span could
+  // match `targetChar` (contains `targetChar`, `-` range, POSIX class marker, or bracket is negated).
+  const tail = raw.slice(closeIdx + 1);
+  const nextClose = tail.indexOf(']');
+  if (nextClose >= 0) {
+    const nextOpen = tail.indexOf('[');
+    if (nextOpen < 0 || nextClose < nextOpen) {
+      const between = tail.slice(0, nextClose);
+      if (
+        between.includes(targetChar)
+        || between.includes('-')
+        || between.includes('[:')
+        || between.includes('[.')
+        || between.includes('[=')
+        || (negated && between.length > 0)
+      ) {
+        return true;
       }
     }
-    const curChar = ch;
-    const nextIdx = k + 1;
-    if (nextIdx + 1 < closeIdx && raw[nextIdx] === '-') {
-      const hiChar = raw[nextIdx + 1]!;
-      const afterRange = nextIdx + 2;
-      const lo = curChar.charCodeAt(0);
-      const hi = hiChar.charCodeAt(0);
+  }
+
+  const targetCode = targetChar.charCodeAt(0);
+  let matched = false;
+  let k = 0;
+  while (k < elements.length) {
+    const el = elements[k]!;
+    if (el.kind === 'class') {
+      if (el.marker === ':') {
+        const lower = el.inner.toLowerCase();
+        if (POSIX_CLASS_MATCHES_PUNCT.has(lower)) {
+          matched = true;
+        } else if (!POSIX_CLASS_NO_PUNCT.has(lower)) {
+          return true;
+        }
+      } else {
+        // Collating symbols `[.name.]` and equivalence classes `[=name=]`:
+        // Named symbols like `[.hyphen.]`, `[.commercial-at.]`, `[.plus-sign.]`, `[=hyphen=]`
+        // can expand to `targetChar` in glibc/POSIX fnmatch. Fail closed unless single literal non-target char.
+        const nextEl = elements[k + 1];
+        const startsRange =
+          k + 2 < elements.length && nextEl?.kind === 'char' && nextEl.ch === '-' && !nextEl.quoted;
+        if (negated || startsRange || el.inner.length !== 1 || el.inner === targetChar) {
+          return true;
+        }
+      }
+      k += 1;
+      continue;
+    }
+    const nextEl = elements[k + 1];
+    if (k + 2 < elements.length && nextEl?.kind === 'char' && nextEl.ch === '-' && !nextEl.quoted) {
+      const hiEl = elements[k + 2]!;
+      if (hiEl.kind !== 'char') {
+        return true;
+      }
+      const lo = el.ch.charCodeAt(0);
+      const hi = hiEl.ch.charCodeAt(0);
       if (lo <= hi && targetCode >= lo && targetCode <= hi) {
         matched = true;
       }
-      k = afterRange;
+      k += 3;
       continue;
     }
-    if (curChar === targetChar) {
+    if (el.ch === targetChar) {
       matched = true;
     }
-    k = nextIdx;
+    k += 1;
   }
   return negated ? !matched : matched;
 }
@@ -420,17 +613,18 @@ function dynamicWordStaticPrefix(value: string): string | undefined {
 
 /**
  * Return true when a dynamically built shell word (`built === true`) OR an unquoted POSIX glob
- * (`hasUnquotedGlob === true`) could expand to a CLI flag starting with `-` (e.g. `"$F"`, `"-$F"`,
- * `$(echo -K)`, `<xargs-stdin>`, `{}`, `[-][K]`, `[-]-hard`, `[!a]K`, `[[:punct:]]K`, `?K`, `*`),
+ * (`hasUnquotedGlob` truthy — either `true` or the raw shell token string `word.raw`) could
+ * expand to a CLI flag starting with `-` (e.g. `"$F"`, `"-$F"`, `$(echo -K)`, `<xargs-stdin>`,
+ * `{}`, `[-][K]`, `[-]-hard`, `[!a]K`, `[[:punct:]]K`, `[a\]-]rf`, `[[.hyphen.]]rf`, `?K`, `*`),
  * while returning false for fixed non-flag prefixes (e.g. `"https://api.example.com/$ID"`,
  * `"./data/$FILE"`, `"/tmp/$FILE"`, `src/*.ts`, `./*.json`, `[a-z]*.ts`, `[0-9]*`).
  */
-export function canDynamicWordBeFlag(value: string, built: boolean, hasUnquotedGlob = false): boolean {
+export function canDynamicWordBeFlag(value: string, built: boolean, hasUnquotedGlob: GlobHint = false): boolean {
   if (built) {
     const prefix = dynamicWordStaticPrefix(value);
     if (prefix === undefined || prefix === '' || prefix.startsWith('-')) return true;
   }
-  if (hasUnquotedGlob && globCanMatchLeadingChar(value, '-')) {
+  if (hasUnquotedGlob && globCanMatchLeadingChar(typeof hasUnquotedGlob === 'string' ? hasUnquotedGlob : value, '-')) {
     return true;
   }
   return false;
@@ -438,16 +632,16 @@ export function canDynamicWordBeFlag(value: string, built: boolean, hasUnquotedG
 
 /**
  * Return true when a dynamically built shell word (`built === true`) OR an unquoted POSIX glob
- * (`hasUnquotedGlob === true`) could expand to an `@listfile` operand (e.g. `"$F"`, `"@$F"`,
- * `$(echo @list)`, `<xargs-stdin>`, `{}`, `[@]list.txt`, `?list.txt`), while returning false for
- * fixed non-`@` prefixes (e.g. `"./data/$FILE"`, `"out-$ID.7z"`, `src/*.txt`, `[a-z]*.txt`).
+ * (`hasUnquotedGlob` truthy) could expand to an `@listfile` operand (e.g. `"$F"`, `"@$F"`,
+ * `$(echo @list)`, `<xargs-stdin>`, `{}`, `[@]list.txt`, `[a\]@]list`, `[[.commercial-at.]]list`, `?list.txt`),
+ * while returning false for fixed non-`@` prefixes (e.g. `"./data/$FILE"`, `"out-$ID.7z"`, `src/*.txt`, `[a-z]*.txt`).
  */
-export function canDynamicWordBeAtList(value: string, built: boolean, hasUnquotedGlob = false): boolean {
+export function canDynamicWordBeAtList(value: string, built: boolean, hasUnquotedGlob: GlobHint = false): boolean {
   if (built) {
     const prefix = dynamicWordStaticPrefix(value);
     if (prefix === undefined || prefix === '' || prefix.startsWith('@')) return true;
   }
-  if (hasUnquotedGlob && globCanMatchLeadingChar(value, '@')) {
+  if (hasUnquotedGlob && globCanMatchLeadingChar(typeof hasUnquotedGlob === 'string' ? hasUnquotedGlob : value, '@')) {
     return true;
   }
   return false;
@@ -455,16 +649,16 @@ export function canDynamicWordBeAtList(value: string, built: boolean, hasUnquote
 
 /**
  * Return true when a dynamically built shell word (`built === true`) OR an unquoted POSIX glob
- * (`hasUnquotedGlob === true`) could expand to a `vim`/`nvim`/`ex` leading `+` Ex command
- * (e.g. `"[+]!sh"`, `"?+!sh"`, `"*!sh"`, `"$CMD"`, `"+$CMD"`), while returning false for benign
- * path globs (`src/*.ts`, `[a-z]*.ts`, `[0-9]*.log`).
+ * (`hasUnquotedGlob` truthy) could expand to a `vim`/`nvim`/`ex` leading `+` Ex command
+ * (e.g. `"[+]!sh"`, `"[a\]+]!id"`, `"[[.plus-sign.]]!id"`, `"?+!sh"`, `"*!sh"`, `"$CMD"`, `"+$CMD"`),
+ * while returning false for benign path globs (`src/*.ts`, `[a-z]*.ts`, `[0-9]*.log`).
  */
-export function canDynamicWordBePlusCmd(value: string, built: boolean, hasUnquotedGlob = false): boolean {
+export function canDynamicWordBePlusCmd(value: string, built: boolean, hasUnquotedGlob: GlobHint = false): boolean {
   if (built) {
     const prefix = dynamicWordStaticPrefix(value);
     if (prefix === undefined || prefix === '' || prefix.startsWith('+')) return true;
   }
-  if (hasUnquotedGlob && globCanMatchLeadingChar(value, '+')) {
+  if (hasUnquotedGlob && globCanMatchLeadingChar(typeof hasUnquotedGlob === 'string' ? hasUnquotedGlob : value, '+')) {
     return true;
   }
   return false;

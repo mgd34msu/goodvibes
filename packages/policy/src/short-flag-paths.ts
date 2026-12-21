@@ -13,7 +13,7 @@ export function matchShortValueFlag(
       }
       return { value: token.slice(pos + 1), step: 1 };
     }
-    if (!/[A-Za-z]/.test(ch) || otherValueFlags.has(ch) || otherValueFlags.has(`-${ch}`)) {
+    if (!/[A-Za-z0-9]/.test(ch) || otherValueFlags.has(ch) || otherValueFlags.has(`-${ch}`)) {
       return undefined;
     }
   }

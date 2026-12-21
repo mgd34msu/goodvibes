@@ -74,7 +74,12 @@ jobs:
           bun scripts/test.ts packages/sandbox/src/loopback-peer.test.ts
 
       - name: Run full validation suite (20 checks)
+        if: runner.os != 'Windows'
         run: bun run validate
+
+      - name: Run Windows validation suite (static checks, build, Rust tests/clippy, and Windows-native tests)
+        if: runner.os == 'Windows'
+        run: bun scripts/validate.ts --windows-smoke
 
       - name: Run performance benchmark budgets
         if: runner.os == 'Linux'

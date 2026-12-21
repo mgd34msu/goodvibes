@@ -2950,6 +2950,7 @@ pub fn run() {
         }
     };
 
+    #[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(unused_mut))]
     let mut builder = tauri::Builder::default()
         .manage(PendingDeepLink(Mutex::new(cold_deep_link)))
         .manage(DaemonBootTracker(Mutex::new(None)))

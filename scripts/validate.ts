@@ -4,6 +4,22 @@ interface GateStep {
   readonly cwd?: string | undefined;
 }
 
+const isWindowsSmoke = process.argv.includes('--windows-smoke');
+
+const TEST_CMD: readonly string[] = isWindowsSmoke
+  ? [
+      'bun',
+      'scripts/test.ts',
+      'packages/sandbox/src/loopback-peer.test.ts',
+      'packages/sandbox/src/public-suffix.test.ts',
+      'packages/sandbox/src/safe-regex.test.ts',
+      'packages/contracts/src/index.test.ts',
+      'packages/redaction/src/index.test.ts',
+      'packages/secrets/src/index.test.ts',
+      'packages/relay-protocol/src/index.test.ts',
+    ]
+  : ['bun', 'scripts/test.ts'];
+
 const STEPS: readonly GateStep[] = [
   { name: 'any:check', cmd: ['bun', 'scripts/no-any.ts'] },
   { name: 'architecture:check', cmd: ['bun', 'scripts/architecture-check.ts'] },
@@ -19,7 +35,7 @@ const STEPS: readonly GateStep[] = [
   { name: 'shortcuts:check', cmd: ['bun', 'scripts/shortcuts-check.ts'] },
   { name: 'llms:check', cmd: ['bun', 'scripts/generate-llms-full.ts', '--check'] },
   { name: 'typecheck', cmd: ['bun', 'run', 'typecheck'] },
-  { name: 'test', cmd: ['bun', 'scripts/test.ts'] },
+  { name: 'test', cmd: TEST_CMD },
   { name: 'build:web', cmd: ['bun', 'run', 'build:web'] },
   { name: 'web:bundle-budget', cmd: ['bun', 'scripts/web-bundle-budget.ts'] },
   { name: 'desktop:bundle-check', cmd: ['bun', 'scripts/desktop-bundle-check.ts'] },

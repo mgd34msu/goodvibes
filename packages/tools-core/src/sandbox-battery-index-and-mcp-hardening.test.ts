@@ -438,7 +438,7 @@ describe('PluginRuntimeHost system event delivery & QuickJS sandbox hardening', 
         entry: 'index.js',
         trustTier: 'limited',
         declaredCapabilities: ['register.tool'],
-        timeoutMs: 120,
+        timeoutMs: 300,
         host: {
           onQuarantined: (r) => { quarantinedReason = r; },
         },

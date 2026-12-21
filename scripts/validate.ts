@@ -13,10 +13,14 @@ const TEST_CMD: readonly string[] = isWindowsSmoke
       'packages/sandbox/src/loopback-peer.test.ts',
       'packages/sandbox/src/public-suffix.test.ts',
       'packages/sandbox/src/safe-regex.test.ts',
-      'packages/contracts/src/index.test.ts',
+      'packages/contracts/src/execution-schemas.test.ts',
+      'packages/contracts/src/handoff-and-rooms.test.ts',
+      'packages/contracts/src/module-abi.test.ts',
       'packages/redaction/src/index.test.ts',
+      'packages/redaction/src/stream-scrubber.test.ts',
       'packages/secrets/src/index.test.ts',
       'packages/relay-protocol/src/index.test.ts',
+      'packages/relay-protocol/src/tunnel-frame-bounds.test.ts',
     ]
   : ['bun', 'scripts/test.ts'];
 

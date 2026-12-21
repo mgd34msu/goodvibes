@@ -63,6 +63,74 @@ export const PLUGIN_NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
 export const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 export const MAX_MANIFEST_BYTES = 1024 * 1024;
 
+export const DEFAULT_PLUGIN_RUNTIME_VERSION: string = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(resolve(import.meta.dir, '../../package.json'), 'utf8')) as { version?: unknown };
+    if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
+  } catch {
+    // fallback if bundled standalone
+  }
+  return '4.2.1';
+})();
+
+/** Parse a `major.minor.patch` semver tuple (optionally prefixed with `v` or `>=`). */
+export function parseRuntimeSemver(raw: string): readonly [number, number, number] | null {
+  const cleaned = raw.trim().replace(/^(?:>=|v)/i, '').trim();
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.exec(cleaned);
+  if (!match?.[1] || !match[2] || !match[3]) return null;
+  const maj = Number(match[1]);
+  const min = Number(match[2]);
+  const pat = Number(match[3]);
+  if (!Number.isSafeInteger(maj) || !Number.isSafeInteger(min) || !Number.isSafeInteger(pat)) return null;
+  return [maj, min, pat] as const;
+}
+
+export interface MinRuntimeVersionCheckResult {
+  readonly ok: boolean;
+  readonly reason?: string | undefined;
+}
+
+/**
+ * Enforce manifest `minRuntimeVersion` against the active GoodVibes runtime version.
+ * Missing/empty `minRuntimeVersion` is always allowed; malformed or unsatisfied versions
+ * fail closed so incompatible plugins and bundles are quarantined before activation.
+ */
+export function checkMinRuntimeVersion(
+  currentRuntimeVersion: string,
+  minRuntimeVersion: string | undefined,
+): MinRuntimeVersionCheckResult {
+  if (minRuntimeVersion === undefined || !minRuntimeVersion.trim()) {
+    return { ok: true };
+  }
+  const required = parseRuntimeSemver(minRuntimeVersion);
+  if (!required) {
+    return {
+      ok: false,
+      reason: `invalid_min_runtime_version: "${minRuntimeVersion}" is not a valid semver string`,
+    };
+  }
+  const current = parseRuntimeSemver(currentRuntimeVersion);
+  if (!current) {
+    return {
+      ok: false,
+      reason: `invalid_runtime_version: "${currentRuntimeVersion}"`,
+    };
+  }
+  const [cMaj, cMin, cPat] = current;
+  const [rMaj, rMin, rPat] = required;
+  const satisfied =
+    cMaj > rMaj
+    || (cMaj === rMaj && cMin > rMin)
+    || (cMaj === rMaj && cMin === rMin && cPat >= rPat);
+  if (!satisfied) {
+    return {
+      ok: false,
+      reason: `min_runtime_version_not_met: requires >=${rMaj}.${rMin}.${rPat}, current runtime is ${cMaj}.${cMin}.${cPat}`,
+    };
+  }
+  return { ok: true };
+}
+
 export function readRegularFileNoFollow(filePath: string, maxBytes?: number): Buffer {
   const lst = lstatSync(filePath);
   if (lst.isSymbolicLink()) {

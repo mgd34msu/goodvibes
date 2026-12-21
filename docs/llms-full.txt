@@ -10,7 +10,7 @@ Generated from repository docs and live registries (`bun run llms:generate`).
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Website](https://img.shields.io/badge/goodvibes.sh-website-0a7ea4)](https://goodvibes.sh)
 
-GoodVibes v4.2.0 is an autonomous coding agent and personal assistant that runs on your own machine.
+GoodVibes v4.2.1 is an autonomous coding agent and personal assistant that runs on your own machine.
 
 Most AI coding tools live inside a single terminal tab: close the tab and work stops; try to let them run and you either drown in `Allow? [y/N]` prompts or turn safety off completely. GoodVibes is built around a persistent local daemon (`127.0.0.1:4878`), a single event-sourced WAL SQLite log, and a two-model architecture — your frontier model does the real work, while an optional fast decision model (**Jev** / System One) handles routine approvals and guardrails inside real OS sandboxing (`bubblewrap` / Landlock on Linux, Seatbelt on macOS).
 
@@ -18,7 +18,7 @@ Start a task in the terminal, spin up parallel agents in isolated git worktrees,
 
 Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), custom `~/.goodvibes/v4/providers.json` endpoints, automatic same-tier multi-provider failover (`multi/<slug>`), or sandboxed external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`).
 
-See [CHANGELOG.md](CHANGELOG.md) for the complete v4.2.0 release notes.
+See [CHANGELOG.md](CHANGELOG.md) for the complete v4.2.1 release notes.
 
 ---
 
@@ -155,7 +155,7 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 
 | Guide | What It Covers |
 | --- | --- |
-| [CHANGELOG.md](CHANGELOG.md) | GoodVibes v4.2.0 release notes and highlights |
+| [CHANGELOG.md](CHANGELOG.md) | GoodVibes v4.2.1 release notes and highlights |
 | [SECURITY.md](SECURITY.md) | Supported versions, vulnerability reporting SLA, and v4 security summary |
 | [docs/README.md](docs/README.md) | Complete documentation index |
 | [docs/installation.md](docs/installation.md) | Installing, upgrading, background service setup, Desktop builds, and uninstalling |
@@ -180,7 +180,7 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 <!-- source: docs/README.md -->
 # GoodVibes v4 Documentation
 
-Welcome to the GoodVibes v4.2.0 documentation. Every guide below reflects the live v4 architecture on `main`. See [CHANGELOG.md](../CHANGELOG.md) for the v4.2.0 release summary and [SECURITY.md](../SECURITY.md) for vulnerability reporting and supported versions.
+Welcome to the GoodVibes v4.2.1 documentation. Every guide below reflects the live v4 architecture on `main`. See [CHANGELOG.md](../CHANGELOG.md) for the v4.2.1 release summary and [SECURITY.md](../SECURITY.md) for vulnerability reporting and supported versions.
 
 ## Getting Started
 
@@ -206,7 +206,7 @@ Welcome to the GoodVibes v4.2.0 documentation. Every guide below reflects the li
 <!-- source: docs/installation.md -->
 # Installation & Setup
 
-GoodVibes v4.2.0 runs on **Linux** and **macOS** (`x64` and `arm64`, plus Windows via **WSL2**) and stores all runtime state under `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`).
+GoodVibes v4.2.1 runs on **Linux** and **macOS** (`x64` and `arm64`, plus Windows via **WSL2**) and stores all runtime state under `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`).
 
 ```text
 ~/.goodvibes/
@@ -364,7 +364,7 @@ To also remove v4 state, delete `~/.goodvibes/v4/` (or your custom `$GOODVIBES_H
 <!-- source: docs/terminal-app.md -->
 # Terminal App (TUI) Guide
 
-GoodVibes v4.2.0 ships a single unified terminal application (`goodvibes`) backed by a 2D cell-grid ANSI compositor with frame coalescing, borderless workspace modals, **71 declarative slash commands**, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
+GoodVibes v4.2.1 ships a single unified terminal application (`goodvibes`) backed by a 2D cell-grid ANSI compositor with frame coalescing, borderless workspace modals, **71 declarative slash commands**, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
 
 ---
 
@@ -482,7 +482,7 @@ Every modal with a live search box routes **all printable characters directly in
 <!-- source: docs/providers-and-models.md -->
 # Providers, Models & Subscriptions
 
-GoodVibes v4.2.0 supports **54 built-in native providers**, custom user-defined providers (`~/.goodvibes/v4/providers.json`), live model catalog discovery, local loopback runtimes, **same-tier multi-provider synthetic failover pools**, native subscription OAuth, and **6 additional drivers** behind one unified `AgentDriver` interface (7 drivers total).
+GoodVibes v4.2.1 supports **54 built-in native providers**, custom user-defined providers (`~/.goodvibes/v4/providers.json`), live model catalog discovery, local loopback runtimes, **same-tier multi-provider synthetic failover pools**, native subscription OAuth, and **6 additional drivers** behind one unified `AgentDriver` interface (7 drivers total).
 
 ---
 
@@ -589,7 +589,7 @@ Per-provider routing (`drivers.providers` / `drivers.setProvider`) lets you rout
 <!-- source: docs/autonomy-and-permissions.md -->
 # Autonomy Slider, Permissions & System One / Jev
 
-GoodVibes v4.2.0 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine.
+GoodVibes v4.2.1 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine.
 
 ---
 
@@ -666,7 +666,7 @@ Ingesting untrusted external content (web fetch, browser pages, email, external 
 <!-- source: docs/web-desktop-and-remote.md -->
 # WebUI, Desktop App, Remote Access & Cluster Mesh
 
-GoodVibes v4.2.0 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, installable mobile PWA (with Service Worker install/update lifecycle, Web Push, and Phone Node), and the thin Tauri v2 Desktop shell (`apps/desktop`).
+GoodVibes v4.2.1 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, installable mobile PWA (with Service Worker install/update lifecycle, Web Push, and Phone Node), and the thin Tauri v2 Desktop shell (`apps/desktop`).
 
 ---
 
@@ -759,7 +759,7 @@ Enable only the remote transport modules you need via `/modules` or **Settings �
 <!-- source: docs/modules-and-mcp.md -->
 # Opt-In Modules, MCP & Sandboxed Plugins
 
-GoodVibes v4.2.0 keeps its core spine small and fast by packaging **37 opt-in modules** under `modules/`, registered lazily via `defineModule(...)` on the canonical `ModuleContext` ABI and toggleable live (`modules.setEnabled`, `/modules`, or `goodvibes modules`), alongside full MCP client/server/gateway support and a capability-controlled plugin system.
+GoodVibes v4.2.1 keeps its core spine small and fast by packaging **37 opt-in modules** under `modules/`, registered lazily via `defineModule(...)` on the canonical `ModuleContext` ABI and toggleable live (`modules.setEnabled`, `/modules`, or `goodvibes modules`), alongside full MCP client/server/gateway support and a capability-controlled plugin system.
 
 ---
 
@@ -902,7 +902,7 @@ goodvibes plugin build ./my-plugin --out ./my-plugin-dist --bundle-npm
 <!-- source: docs/architecture.md -->
 # GoodVibes v4 Architecture
 
-GoodVibes v4.2.0 is a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` and zero production double-casts enforced via AST), **React**, and **Tauri v2 (Rust)**.
+GoodVibes v4.2.1 is a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` and zero production double-casts enforced via AST), **React**, and **Tauri v2 (Rust)**.
 
 ---
 
@@ -1014,7 +1014,7 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 <!-- source: docs/cli-flags.md -->
 # GoodVibes v4 CLI Subcommands & Flags
 
-GoodVibes v4.2.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daemon` and the `goodvibes-agent` compatibility shim for `goodvibes --agent`). Unknown flags, conflicting flags, or invalid arguments fail immediately with exit code `2` (and emit structured JSON errors when `--json` / `--output json|stream-json` is set).
+GoodVibes v4.2.1 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daemon` and the `goodvibes-agent` compatibility shim for `goodvibes --agent`). Unknown flags, conflicting flags, or invalid arguments fail immediately with exit code `2` (and emit structured JSON errors when `--json` / `--output json|stream-json` is set).
 
 ---
 
@@ -1163,7 +1163,7 @@ When `--json` or `--output json` / `--output stream-json` is passed, usage and r
 <!-- source: docs/security.md -->
 # GoodVibes v4 Security Model
 
-GoodVibes v4.2.0 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 37 opt-in modules, continuously verified by **19 automated CI validation checks** (`bun run validate`).
+GoodVibes v4.2.1 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 37 opt-in modules, continuously verified by **19 automated CI validation checks** (`bun run validate`).
 
 ---
 
@@ -1233,7 +1233,7 @@ GoodVibes v4.2.0 enforces defense in depth across its spine, drivers, tools, dae
 <!-- source: docs/migration-v3.md -->
 # Migrating from GoodVibes v3 to v4
 
-GoodVibes v4.2.0 stores all runtime state in a versioned directory (`~/.goodvibes/v4/` or `$GOODVIBES_HOME`), keeping major releases cleanly separated from v3 and reserving `~/.goodvibes/next/` exclusively for unreleased development branches:
+GoodVibes v4.2.1 stores all runtime state in a versioned directory (`~/.goodvibes/v4/` or `$GOODVIBES_HOME`), keeping major releases cleanly separated from v3 and reserving `~/.goodvibes/next/` exclusively for unreleased development branches:
 
 ```text
 ~/.goodvibes/

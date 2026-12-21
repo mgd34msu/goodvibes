@@ -946,7 +946,7 @@ describe('mod-cluster — full v3 parity & security proofs', () => {
     // Newer-version node joins -> preempts older holder!
     const eNew = new ElectionNode({
       nodeId: 'node-new',
-      version: '4.2.0',
+      version: '4.2.1',
       clock,
       send: (m) => txNew.send('*', JSON.stringify(m)),
       timing: { heartbeatIntervalMs: 1_000, peerTimeoutMs: 4_000, contestWindowMs: 2_000 },

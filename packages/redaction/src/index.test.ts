@@ -867,9 +867,11 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(redactLocalText(`Card 1 ${visaSpaced}`)).toBe('Card 1 [REDACTED_CARD]');
     expect(redactLocalText(`${visaSpaced} ${amexSpaced}`)).toBe('[REDACTED_CARD] [REDACTED_CARD]');
 
-    // Non-card long numeric IDs and non-Luhn runs remain untouched
+    // Non-card long numeric IDs, non-Luhn runs, and canonical RFC 4122 UUIDs remain untouched
     expect(redactLocalText('order 123456789012345678901234 ok')).toBe('order 123456789012345678901234 ok');
     expect(redactLocalText(`${nonLuhnSpaced} 12/28`)).toBe(`${nonLuhnSpaced} 12/28`);
+    const luhnLikeUuid = ['2e39c68e', '4111', '1111', '1111', '1111dfa3709d'].join('-');
+    expect(redactLocalText(`Session not found: ${luhnLikeUuid}`)).toBe(`Session not found: ${luhnLikeUuid}`);
   });
 
   test('redacts secrets and export owner identity inside OSC, DCS, SOS, PM, and APC escape sequences while preserving terminators and benign hyperlinks', () => {

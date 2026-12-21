@@ -1181,7 +1181,7 @@ export class MuseAgentDriver implements AgentDriver {
       const mcpServersConfig = isReadOnlySession ? undefined : buildMuseMcpServersConfig(sessionOpts.mcpServers);
       // Mandatory MSP initialize handshake before session/resume or session/start
       const initResult = asRecord(await request('initialize', {
-        clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: '4.2.0' },
+        clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: '4.2.1' },
         capabilities: {
           requestedCapabilities: mcpServersConfig ? ['sessionMcp'] : [],
         },

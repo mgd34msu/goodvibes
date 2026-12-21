@@ -8,6 +8,31 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [4.2.1] - 2026-12-21
+
+Patch release fixing compiled release binaries so QuickJS-WASM plugins, QuickJS-WASM codemode, all three OS Worker threads, and cross-target `@ast-grep/napi` native bindings work out of the box in standalone release archives, along with live agent `codemode` policy gating and audit hardening.
+
+### Fixed
+
+- **Compiled Release Binaries (`@goodvibes/tools-core`, `@goodvibes/kernel`, `apps/daemon`, `scripts/`, `.github/workflows/release.yml`)**:
+  - Statically embedded the QuickJS WASM binary (`@jitl/quickjs-wasmfile-release-sync/wasm` `with { type: 'file' }`) via `packages/tools-core/src/quickjs-module.ts` so both QuickJS plugins and `codemode` execute cleanly inside `bun build --compile` binaries without external `node_modules`.
+  - Bundled all three runtime Worker entrypoints (`plugin-worker-entry`, `sandbox-worker`, `sqlite-read-worker-entry`) with `--root .` via `scripts/build-release-binaries.ts` and updated all three Worker launchers to resolve their `/$bunfs/root/...` paths so Worker thread isolation and off-thread SQLite WAL reads stay active in compiled releases.
+  - Updated `.github/workflows/release.yml` to install target OS/arch native bindings (`--os`/`--cpu`), verify embedded WASM + Workers + `@ast-grep/napi` `.node` bindings on every target, and run `scripts/release-smoke.ts` against the compiled binaries installed via `scripts/install.sh` from an isolated temp workspace.
+  - Fixed `GOODVIBES_PORT=0` ephemeral port binding in `apps/daemon/src/index.ts` and exposed `readWorkerRunning` in `daemon.status` DB diagnostics.
+- **Live Turn Policy Gating for Non-Shell `exec` Tools (`@goodvibes/driver-core`)**:
+  - Updated `detectUnverifiableCommand` so GoodVibes' structured non-shell `exec` tools (`codemode`, `python_ptc`, `repl`, `delegate`, `bg_exec` `list`/`read`/`stop`, `workflows_run`) validate their structured payloads instead of being denied for lacking a shell `command` string, while keeping strict command verification on shell tools and unknown external `exec` tools.
+- **Plugin `minRuntimeVersion` Enforcement (`@goodvibes/tools-core`, `apps/daemon`)**:
+  - Enforced manifest `minRuntimeVersion` semver checks in both `PluginRuntimeHost` and `BundleActivationLoader` (wired to `DAEMON_VERSION`), quarantining incompatible or malformed manifests fail-closed before activation.
+- **Harness Environment Isolation & Test Hermeticity (`@goodvibes/driver-core`, `scripts/test.ts`)**:
+  - Stripped all ambient `CLAUDECODE` and `CLAUDE_CODE_*` keys by prefix across all harness sanitizers (allowing only the 4 explicit benign Claude hygiene switches via caller overrides) and stripped ambient nested-session env vars from isolated test subprocesses.
+- **UUID Redaction False Positive (`@goodvibes/redaction`)**:
+  - Prevented `collectPaymentCardSpans` from corrupting canonical RFC 4122 `8-4-4-4-12` UUIDs whose middle hex groups happen to be Luhn-valid decimal digits.
+- **WebUI Personal Operations Wiring & Polish (`apps/web`, `@goodvibes/driver-antigravity`, `.github/workflows/ci.yml`)**:
+  - Wired `calendar.accounts.{list,register,remove}`, `calendar.sync{Google,CalDav,MicrosoftGraph}`, `email.accounts.{list,register,remove}`, and `payments.card.{set,status,delete}` into `PersonalView.tsx`.
+  - Wired `isAntigravityVersionSupported` into `AntigravityAgentDriver.probeStatus()` and updated the CI validation step label to `(19 checks)`.
+
+---
+
 ## [4.2.0] - 2026-12-21
 
 Minor feature and architecture release delivering Worker-isolated QuickJS-WASM plugins with persistent SQLite KV storage, opt-in npm bundling and live dev hot reload, Desktop Shell v2 native controls, Antigravity + ACP presets, SQLite-persisted external protocol runs, daemon opt-in module decoupling, and sandbox/crypto cleanup.

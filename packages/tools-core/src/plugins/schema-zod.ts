@@ -382,6 +382,8 @@ export interface PluginRuntimeHostOptions {
   readonly watchDevPlugins?: boolean | undefined;
   /** Debounce interval in milliseconds for opt-in dev plugin hot reload (default `250`). */
   readonly devHotReloadDebounceMs?: number | undefined;
+  /** Active GoodVibes runtime semver used to enforce manifest `minRuntimeVersion` (defaults to package version). */
+  readonly runtimeVersion?: string | undefined;
   readonly callbacks: PluginRuntimeHostCallbacks;
 }
 

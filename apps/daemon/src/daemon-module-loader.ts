@@ -1121,7 +1121,7 @@ export async function registerCoreAndBuiltinModules(deps: {
     manifest: {
       id: 'core',
       name: 'GoodVibes Kernel Core',
-      version: '4.2.0',
+      version: '4.2.1',
       kind: 'core',
       description: 'Projects, sessions, turns, queues, approvals, drivers, settings, and module control',
       capabilities: ['sessions', 'turns', 'queues', 'approvals', 'drivers', 'modules'],

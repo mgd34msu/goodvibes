@@ -27,11 +27,19 @@ export function PersonalView(props: {
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
 
   const [emails, setEmails] = useState<Array<{ id: string; fromAddr: string; subject: string; body: string }>>([]);
+  const [emailAccounts, setEmailAccounts] = useState<Array<{ id: string; label: string; provider: string; emailAddress: string }>>([]);
   const [selectedEmail, setSelectedEmail] = useState<{ id: string; fromAddr: string; toAddr?: string; subject: string; body: string; createdAt?: number } | null>(null);
   const [events, setEvents] = useState<Array<{ id: string; title: string; startIso: string; endIso: string; location?: string }>>([]);
+  const [calendarAccounts, setCalendarAccounts] = useState<Array<{ id: string; label: string; provider: 'google-oauth' | 'msgraph-oauth' | 'caldav'; emailOrUser: string; caldavUrl?: string }>>([]);
   const [occasions, setOccasions] = useState<Array<{ id: string; title: string; month: number; day: number }>>([]);
   const [checkins, setCheckins] = useState<Array<{ id: string; mood?: string; note: string; createdAt: number }>>([]);
-  const [cards, setCards] = useState<Array<{ id: string; label: string; last4: string; spendLimitUsd: number }>>([]);
+  const [cards, setCards] = useState<Array<{ id: string; label: string; last4: string; expMonth?: number; expYear?: number; spendLimitUsd: number }>>([]);
+  const [cardVaultProfileId, setCardVaultProfileId] = useState('');
+  const [cardVaultNumber, setCardVaultNumber] = useState('');
+  const [cardVaultHolder, setCardVaultHolder] = useState('');
+  const [cardVaultCvv, setCardVaultCvv] = useState('');
+  const [cardVaultPostal, setCardVaultPostal] = useState('');
+  const [cardVaultStatus, setCardVaultStatus] = useState('');
   const [addresses, setAddresses] = useState<Array<{ id: string; label: string; recipient: string; street: string; city: string; region: string; postalCode: string; country: string }>>([]);
   const [standingRules, setStandingRules] = useState<Array<{ id: string; merchantPattern: string; maxAmountUsd: number; profileId: string }>>([]);
   const [budgetView, setBudgetView] = useState<{ profileLabel: string; dailySpentUsd: number; monthlySpentUsd: number; recent: Array<{ id: string; merchant: string; amountUsd: number; createdAt: number }> } | null>(null);
@@ -61,8 +69,19 @@ export function PersonalView(props: {
   const [mailTo, setMailTo] = useState('');
   const [mailSubject, setMailSubject] = useState('');
   const [mailBody, setMailBody] = useState('');
+  const [mailAccLabel, setMailAccLabel] = useState('');
+  const [mailAccProvider, setMailAccProvider] = useState<'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth'>('imap-smtp');
+  const [mailAccAddr, setMailAccAddr] = useState('');
+  const [mailAccImapHost, setMailAccImapHost] = useState('');
+  const [mailAccSmtpHost, setMailAccSmtpHost] = useState('');
+  const [mailAccSecret, setMailAccSecret] = useState('');
   const [calView, setCalView] = useState<'agenda' | 'month'>('month');
   const [calMonthOffset, setCalMonthOffset] = useState(0);
+  const [calAccLabel, setCalAccLabel] = useState('');
+  const [calAccProvider, setCalAccProvider] = useState<'google-oauth' | 'msgraph-oauth' | 'caldav'>('google-oauth');
+  const [calAccUser, setCalAccUser] = useState('');
+  const [calAccUrl, setCalAccUrl] = useState('');
+  const [calAccSecret, setCalAccSecret] = useState('');
   const [payLabel, setPayLabel] = useState('');
   const [payBrand, setPayBrand] = useState('Visa');
   const [payLast4, setPayLast4] = useState('');
@@ -147,11 +166,21 @@ export function PersonalView(props: {
       setDisabledMod(null);
       setConfirmAction(null);
       setEmails([]);
+      setEmailAccounts([]);
       setSelectedEmail(null);
       setEvents([]);
+      setCalendarAccounts([]);
       setOccasions([]);
       setCheckins([]);
       setCards([]);
+      setCardVaultProfileId('');
+      setCardVaultNumber('');
+      setCardVaultHolder('');
+      setCardVaultCvv('');
+      setCardVaultPostal('');
+      setCardVaultStatus('');
+      setMailAccSecret('');
+      setCalAccSecret('');
       setAddresses([]);
       setStandingRules([]);
       setBudgetView(null);
@@ -177,15 +206,23 @@ export function PersonalView(props: {
     setDisabledMod(null);
     try {
       if (targetTab === 'mail') {
-        const res = await reqClient.call<{ messages: typeof emails }>('email.list', {});
+        const [res, accRes] = await Promise.all([
+          reqClient.call<{ messages: typeof emails }>('email.list', {}),
+          reqClient.call<{ accounts: typeof emailAccounts }>('email.accounts.list', {}).catch(() => ({ accounts: [] })),
+        ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setEmails(res.messages ?? []);
+        setEmailAccounts(accRes.accounts ?? []);
       } else if (targetTab === 'calendar') {
         const fromIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
         const toIso = new Date(Date.now() + 365 * 86_400_000).toISOString();
-        const res = await reqClient.call<{ events: typeof events }>('calendar.range', { fromIso, toIso });
+        const [res, accRes] = await Promise.all([
+          reqClient.call<{ events: typeof events }>('calendar.range', { fromIso, toIso }),
+          reqClient.call<{ accounts: typeof calendarAccounts }>('calendar.accounts.list', {}).catch(() => ({ accounts: [] })),
+        ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setEvents(res.events ?? []);
+        setCalendarAccounts(accRes.accounts ?? []);
       } else if (targetTab === 'occasions') {
         const res = await reqClient.call<{ occasions: typeof occasions }>('occasions.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
@@ -235,6 +272,16 @@ export function PersonalView(props: {
     setConfirmAction(null);
     if (tab !== 'home') {
       setHaToken('');
+    }
+    if (tab !== 'payments') {
+      setCardVaultNumber('');
+      setCardVaultCvv('');
+    }
+    if (tab !== 'mail') {
+      setMailAccSecret('');
+    }
+    if (tab !== 'calendar') {
+      setCalAccSecret('');
     }
     emailReadGenRef.current += 1;
     payCheckGenRef.current += 1;
@@ -337,6 +384,104 @@ export function PersonalView(props: {
                 >
                   Add Event
                 </button>
+                <div className="gv-section-label">Connected Calendar Accounts ({calendarAccounts.length})</div>
+                <input className="gv-input" placeholder="Account label (Work Calendar)" value={calAccLabel} onChange={(e) => setCalAccLabel(e.target.value)} />
+                <select className="gv-input" value={calAccProvider} onChange={(e) => setCalAccProvider(e.target.value as 'google-oauth' | 'msgraph-oauth' | 'caldav')}>
+                  <option value="google-oauth">Google Calendar (OAuth)</option>
+                  <option value="msgraph-oauth">Microsoft Graph (OAuth)</option>
+                  <option value="caldav">CalDAV</option>
+                </select>
+                <input className="gv-input" placeholder="Email or username" value={calAccUser} onChange={(e) => setCalAccUser(e.target.value)} />
+                {calAccProvider === 'caldav' && (
+                  <input className="gv-input" placeholder="CalDAV URL (https://...)" value={calAccUrl} onChange={(e) => setCalAccUrl(e.target.value)} />
+                )}
+                <input
+                  className="gv-input"
+                  type="password"
+                  placeholder={calAccProvider === 'caldav' ? 'CalDAV password (optional)' : 'OAuth access token (optional)'}
+                  value={calAccSecret}
+                  onChange={(e) => setCalAccSecret(e.target.value)}
+                />
+                <div className="gv-row-wrap">
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    disabled={!calAccLabel.trim() || !calAccUser.trim() || (calAccProvider === 'caldav' && !calAccUrl.trim())}
+                    onClick={() => void runGuardedMutation(
+                      (c) => c.call('calendar.accounts.register', {
+                        label: calAccLabel.trim(),
+                        provider: calAccProvider,
+                        emailOrUser: calAccUser.trim(),
+                        ...(calAccProvider === 'caldav' && calAccUrl.trim() ? { caldavUrl: calAccUrl.trim() } : {}),
+                        ...(calAccSecret.trim()
+                          ? {
+                              credentials: calAccProvider === 'caldav'
+                                ? { username: calAccUser.trim(), password: calAccSecret.trim() }
+                                : { accessToken: calAccSecret.trim() },
+                            }
+                          : {}),
+                      }),
+                      async () => {
+                        setCalAccLabel(''); setCalAccUser(''); setCalAccUrl(''); setCalAccSecret('');
+                        await loadTab();
+                        onNotify('Registered calendar account', 'success');
+                      },
+                    )}
+                  >
+                    Connect Calendar
+                  </button>
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    onClick={() => void runGuardedMutation(
+                      (c) => c.call<{ synced?: number }>('calendar.syncGoogle', {}),
+                      async (res) => {
+                        await loadTab();
+                        onNotify(`Synced Google Calendar (${res.synced ?? 0} events)`, 'success');
+                      },
+                    )}
+                  >
+                    Sync Google
+                  </button>
+                </div>
+                {calendarAccounts.map((acc) => (
+                  <div key={acc.id} className="gv-row-between" style={{ fontSize: 12 }}>
+                    <span>{acc.label} ({acc.provider}) · {acc.emailOrUser}</span>
+                    <div className="gv-row">
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        onClick={() => void runGuardedMutation(
+                          (c) => acc.provider === 'google-oauth'
+                            ? c.call<{ synced?: number }>('calendar.syncGoogle', { accountId: acc.id })
+                            : acc.provider === 'msgraph-oauth'
+                              ? c.call<{ synced?: number }>('calendar.syncMicrosoftGraph', { accountId: acc.id })
+                              : c.call<{ synced?: number }>('calendar.syncCalDav', { accountId: acc.id }),
+                          async (res) => {
+                            await loadTab();
+                            onNotify(`Synced ${acc.label} (${res.synced ?? 0} events)`, 'success');
+                          },
+                        )}
+                      >
+                        Sync
+                      </button>
+                      <button
+                        type="button"
+                        className="gv-icon-btn"
+                        aria-label={`Remove calendar account ${acc.label}`}
+                        onClick={() => void runGuardedMutation(
+                          (c) => c.call('calendar.accounts.remove', { id: acc.id }),
+                          async () => {
+                            await loadTab();
+                            onNotify(`Removed calendar account ${acc.label}`, 'info');
+                          },
+                        )}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </div>
               <div className="gv-card">
                 <div className="gv-row-between">
@@ -486,6 +631,74 @@ export function PersonalView(props: {
                 >
                   <Send size={13} /> {sendingEmail ? 'Sending…' : 'Send Email'}
                 </button>
+                <div className="gv-section-label">Connected Email Accounts ({emailAccounts.length})</div>
+                <input className="gv-input" placeholder="Account label (Personal Mail)" value={mailAccLabel} onChange={(e) => setMailAccLabel(e.target.value)} />
+                <select className="gv-input" value={mailAccProvider} onChange={(e) => setMailAccProvider(e.target.value as 'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth')}>
+                  <option value="imap-smtp">IMAP / SMTP</option>
+                  <option value="gmail-oauth">Gmail (OAuth)</option>
+                  <option value="msgraph-oauth">Microsoft Graph (OAuth)</option>
+                </select>
+                <input className="gv-input" placeholder="Email address" value={mailAccAddr} onChange={(e) => setMailAccAddr(e.target.value)} />
+                {mailAccProvider === 'imap-smtp' && (
+                  <div className="gv-row">
+                    <input className="gv-input" placeholder="IMAP host" value={mailAccImapHost} onChange={(e) => setMailAccImapHost(e.target.value)} />
+                    <input className="gv-input" placeholder="SMTP host" value={mailAccSmtpHost} onChange={(e) => setMailAccSmtpHost(e.target.value)} />
+                  </div>
+                )}
+                <input
+                  className="gv-input"
+                  type="password"
+                  placeholder={mailAccProvider === 'imap-smtp' ? 'App password (optional)' : 'OAuth access token (optional)'}
+                  value={mailAccSecret}
+                  onChange={(e) => setMailAccSecret(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="gv-btn"
+                  disabled={!mailAccLabel.trim() || !mailAccAddr.trim()}
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('email.accounts.register', {
+                      label: mailAccLabel.trim(),
+                      provider: mailAccProvider,
+                      emailAddress: mailAccAddr.trim(),
+                      ...(mailAccImapHost.trim() ? { imapHost: mailAccImapHost.trim() } : {}),
+                      ...(mailAccSmtpHost.trim() ? { smtpHost: mailAccSmtpHost.trim() } : {}),
+                      ...(mailAccSecret.trim()
+                        ? {
+                            credentials: mailAccProvider === 'imap-smtp'
+                              ? { username: mailAccAddr.trim(), password: mailAccSecret.trim() }
+                              : { accessToken: mailAccSecret.trim() },
+                          }
+                        : {}),
+                    }),
+                    async () => {
+                      setMailAccLabel(''); setMailAccAddr(''); setMailAccImapHost(''); setMailAccSmtpHost(''); setMailAccSecret('');
+                      await loadTab();
+                      onNotify('Registered email account', 'success');
+                    },
+                  )}
+                >
+                  Connect Email Account
+                </button>
+                {emailAccounts.map((acc) => (
+                  <div key={acc.id} className="gv-row-between" style={{ fontSize: 12 }}>
+                    <span>{acc.label} ({acc.provider}) · {acc.emailAddress}</span>
+                    <button
+                      type="button"
+                      className="gv-icon-btn"
+                      aria-label={`Remove email account ${acc.label}`}
+                      onClick={() => void runGuardedMutation(
+                        (c) => c.call('email.accounts.remove', { id: acc.id }),
+                        async () => {
+                          await loadTab();
+                          onNotify(`Removed email account ${acc.label}`, 'info');
+                        },
+                      )}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ))}
               </div>
               <div className="gv-card">
                 <strong>Inbox ({emails.length})</strong>
@@ -713,6 +926,85 @@ export function PersonalView(props: {
                 >
                   Register Profile
                 </button>
+                {cards.length > 0 && (
+                  <>
+                    <div className="gv-section-label">Isolated Encrypted Card Vault</div>
+                    <p className="gv-muted" style={{ fontSize: 12 }}>Local/paired transport only. Card number is encrypted outside SQLite and cleared from memory immediately.</p>
+                    <select className="gv-input" value={cardVaultProfileId} onChange={(e) => setCardVaultProfileId(e.target.value)}>
+                      <option value="">Select profile…</option>
+                      {cards.map((c) => (
+                        <option key={c.id} value={c.id}>{c.label} (•••• {c.last4})</option>
+                      ))}
+                    </select>
+                    <input className="gv-input" placeholder="Cardholder name" value={cardVaultHolder} onChange={(e) => setCardVaultHolder(e.target.value)} />
+                    <input className="gv-input" type="password" autoComplete="off" placeholder="Card number (12–19 digits, matching last4)" value={cardVaultNumber} onChange={(e) => setCardVaultNumber(e.target.value.replace(/[^\d\s-]/g, ''))} />
+                    <div className="gv-row">
+                      <input className="gv-input" type="password" autoComplete="off" placeholder="CVV (optional)" maxLength={4} value={cardVaultCvv} onChange={(e) => setCardVaultCvv(e.target.value.replace(/\D/g, '').slice(0, 4))} />
+                      <input className="gv-input" placeholder="Postal code (optional)" value={cardVaultPostal} onChange={(e) => setCardVaultPostal(e.target.value)} />
+                    </div>
+                    <div className="gv-row-wrap">
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        disabled={!cardVaultProfileId || !cardVaultHolder.trim() || cardVaultNumber.replace(/\D/g, '').length < 12}
+                        onClick={() => {
+                          const targetCard = cards.find((c) => c.id === cardVaultProfileId);
+                          if (!targetCard) return;
+                          const num = cardVaultNumber;
+                          const cvv = cardVaultCvv;
+                          setCardVaultNumber('');
+                          setCardVaultCvv('');
+                          void runGuardedMutation(
+                            (c) => c.call('payments.card.set', {
+                              profileId: targetCard.id,
+                              number: num,
+                              cardholderName: cardVaultHolder.trim(),
+                              expMonth: targetCard.expMonth ?? 12,
+                              expYear: targetCard.expYear ?? (new Date().getFullYear() + 3),
+                              ...(cardVaultPostal.trim() ? { postalCode: cardVaultPostal.trim() } : {}),
+                              ...(cvv.trim() ? { securityCode: cvv.trim() } : {}),
+                            }),
+                            async () => {
+                              setCardVaultHolder(''); setCardVaultPostal('');
+                              setCardVaultStatus(`Stored encrypted card material for ${targetCard.label}`);
+                              onNotify(`Vaulted encrypted card for ${targetCard.label}`, 'success');
+                            },
+                          );
+                        }}
+                      >
+                        Vault Card Material
+                      </button>
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        disabled={!cardVaultProfileId}
+                        onClick={() => void runGuardedMutation(
+                          (c) => c.call<{ stored: boolean; last4?: string }>('payments.card.status', { profileId: cardVaultProfileId }),
+                          (res) => {
+                            setCardVaultStatus(res.stored ? `Encrypted card stored (•••• ${res.last4 ?? '****'})` : 'No encrypted card material stored');
+                          },
+                        )}
+                      >
+                        Check Vault Status
+                      </button>
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        disabled={!cardVaultProfileId}
+                        onClick={() => void runGuardedMutation(
+                          (c) => c.call('payments.card.delete', { profileId: cardVaultProfileId }),
+                          () => {
+                            setCardVaultStatus('Deleted vaulted card material');
+                            onNotify('Deleted vaulted card material', 'info');
+                          },
+                        )}
+                      >
+                        Delete Vaulted Card
+                      </button>
+                    </div>
+                    {cardVaultStatus && <div className="gv-muted" style={{ fontSize: 12 }}>{cardVaultStatus}</div>}
+                  </>
+                )}
               </div>
               <div className="gv-card">
                 <strong>Tokenized Payment Profiles ({cards.length})</strong>

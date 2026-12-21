@@ -24,6 +24,7 @@ export const DEFAULT_IDLE_MAINTENANCE_INTERVAL_MS = 5 * 60_000;
 
 export interface DaemonDbDiagnostics extends EventSinkDiagnostics {
   readonly readWorkerEnabled: boolean;
+  readonly readWorkerRunning: boolean;
   readonly archivedThroughSeq: number;
 }
 
@@ -39,6 +40,7 @@ export function buildDaemonDbDiagnostics(
     ...base,
     integrityWarning: safeIntegrityWarning,
     readWorkerEnabled: sink.isReadWorkerEnabled(),
+    readWorkerRunning: sink.isReadWorkerRunning(),
     archivedThroughSeq: sink.getArchivedThroughSeq(),
   };
 }

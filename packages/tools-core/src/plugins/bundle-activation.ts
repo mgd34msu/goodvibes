@@ -16,6 +16,8 @@ import {
 import { isBundleAllowedByPolicy, normalizeAllowedPluginsSet } from './status-mappers.ts';
 import {
   capturePluginDirectorySnapshot,
+  checkMinRuntimeVersion,
+  DEFAULT_PLUGIN_RUNTIME_VERSION,
   MAX_MANIFEST_BYTES,
   PluginTierRefusalError,
   PluginTrustStore,
@@ -544,6 +546,7 @@ export interface BundleActivationLoaderOptions {
   readonly allowThirdPartyPlugins?: boolean | undefined;
   readonly allowUnverifiedTrusted?: boolean | undefined;
   readonly allowedPlugins?: readonly string[] | undefined;
+  readonly runtimeVersion?: string | undefined;
   readonly callbacks?: BundleActivationCallbacks | undefined;
 }
 
@@ -1071,6 +1074,7 @@ export class BundleActivationLoader {
   private readonly allowThirdPartyPlugins: boolean;
   private readonly allowUnverifiedTrusted: boolean;
   private readonly allowedPluginsSet: ReadonlySet<string> | undefined;
+  private readonly runtimeVersion: string;
   private readonly callbacks: BundleActivationCallbacks;
 
   private readonly activeBundles = new Map<string, ActiveBundleRecord>();
@@ -1084,6 +1088,7 @@ export class BundleActivationLoader {
     this.allowThirdPartyPlugins = options.allowThirdPartyPlugins !== false;
     this.allowUnverifiedTrusted = options.allowUnverifiedTrusted === true;
     this.allowedPluginsSet = normalizeAllowedPluginsSet(options.allowedPlugins);
+    this.runtimeVersion = options.runtimeVersion ?? DEFAULT_PLUGIN_RUNTIME_VERSION;
     this.callbacks = options.callbacks ?? {};
   }
 
@@ -1293,6 +1298,24 @@ export class BundleActivationLoader {
         continue;
       }
       const manifest = manifestRead.manifest;
+
+      const runtimeCheck = checkMinRuntimeVersion(this.runtimeVersion, manifest.minRuntimeVersion);
+      if (!runtimeCheck.ok) {
+        await this.deactivateKeyIfActive(key);
+        if (this.disposed) break;
+        this.statuses.set(key, {
+          id: manifest.id,
+          name: manifest.id,
+          displayName: manifest.name,
+          kind: receipt.kind,
+          version: manifest.version,
+          trustTier: 'untrusted',
+          state: 'quarantined',
+          reason: runtimeCheck.reason ?? 'min_runtime_version_not_met',
+          hooks: [],
+        });
+        continue;
+      }
 
       const resolvedTrust = trustStore.tierForSnapshot(manifest.id, snapshot, receipt.kind);
       if (resolvedTrust.effectiveTier === 'untrusted') {

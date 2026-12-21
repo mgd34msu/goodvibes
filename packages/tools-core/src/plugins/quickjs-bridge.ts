@@ -1,13 +1,11 @@
-import variant from '@jitl/quickjs-wasmfile-release-sync';
 import { unrefTimer } from '@goodvibes/contracts';
-import {
-  newQuickJSWASMModuleFromVariant,
-  type QuickJSContext,
-  type QuickJSDeferredPromise,
-  type QuickJSHandle,
-  type QuickJSWASMModule,
-  type VmCallResult,
+import type {
+  QuickJSContext,
+  QuickJSDeferredPromise,
+  QuickJSHandle,
+  VmCallResult,
 } from 'quickjs-emscripten-core';
+import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
 import { PluginTierRefusalError } from './trust.ts';
 import {
   LIMITED_PLUGIN_MEMORY_BYTES,
@@ -28,14 +26,6 @@ const MAX_SAFE_DUMP_TOTAL_CHARS = 4 * 1024 * 1024;
 const MAX_SAFE_DUMP_KEY_CHARS = 4_096;
 
 export const FORBIDDEN_DUMP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-/**
- * Instantiate a fresh QuickJS WASM module per plugin execution so every
- * untrusted/limited plugin gets isolated linear memory.
- */
-function createIsolatedQuickJsModule(): Promise<QuickJSWASMModule> {
-  return newQuickJSWASMModuleFromVariant(variant);
-}
 
 export function assertQuickJsAllocated(ctx: QuickJSContext, handle: QuickJSHandle): QuickJSHandle {
   if (ctx.typeof(handle) === 'unknown') {

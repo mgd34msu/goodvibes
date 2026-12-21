@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { existsSync } from 'node:fs';
 import { unrefTimer } from '@goodvibes/contracts';
 import { bundleLimitedPluginSource } from './bundler.ts';
 import { loadLimitedPluginInSandbox } from './quickjs-loader.ts';
@@ -62,6 +63,16 @@ function reconstructError(error?: string, refusal?: SerializedTierRefusal): Erro
   return new Error(error ?? 'Plugin worker execution failed');
 }
 
+const BUNDLED_PLUGIN_WORKER_PATH = '/$bunfs/root/packages/tools-core/src/plugins/plugin-worker-entry.js';
+
+function resolvePluginWorkerSpecifier(): string | undefined {
+  const inBunfs = import.meta.url.includes('/$bunfs/') || import.meta.url.includes('/~BUN/');
+  if (inBunfs) {
+    return existsSync(BUNDLED_PLUGIN_WORKER_PATH) ? BUNDLED_PLUGIN_WORKER_PATH : undefined;
+  }
+  return new URL('./plugin-worker-entry.ts', import.meta.url).href;
+}
+
 /**
  * Load and execute a plugin's QuickJS-WASM VM inside a dedicated Bun `Worker` thread
  * backed by a `SharedArrayBuffer` Atomics interrupt channel.
@@ -70,16 +81,19 @@ function reconstructError(error?: string, refusal?: SerializedTierRefusal): Erro
  * enters an infinite synchronous loop (`while (true) {}`), and hard-terminates the
  * Worker on disposal or unrecoverable hang.
  *
- * Falls back transparently to in-thread `loadLimitedPluginInSandbox` only when
- * `options.useWorker === false`, `Worker` is unavailable, or running inside a
- * compiled `/$bunfs/` single-file binary where relative Worker URLs are unavailable.
+ * Uses the embedded `/$bunfs/root/packages/tools-core/src/plugins/plugin-worker-entry.js`
+ * Worker inside compiled release binaries, falling back to in-thread
+ * `loadLimitedPluginInSandbox` only when `options.useWorker === false`, `Worker` is
+ * unavailable, or a compiled binary was built without the worker entrypoint.
  */
 export async function loadLimitedPluginInWorker(
   options: LoadLimitedPluginOptions,
 ): Promise<SandboxedPluginInstance> {
-  const inBunfs = import.meta.url.includes('/$bunfs/') || import.meta.url.includes('/~BUN/');
-  const shouldUseWorker = options.useWorker !== false && !inBunfs && typeof Worker === 'function';
-  if (!shouldUseWorker) {
+  const workerSpecifier =
+    options.useWorker !== false && typeof Worker === 'function'
+      ? resolvePluginWorkerSpecifier()
+      : undefined;
+  if (!workerSpecifier) {
     return loadLimitedPluginInSandbox(options);
   }
 
@@ -115,8 +129,7 @@ export async function loadLimitedPluginInWorker(
   const syncHeader = new Int32Array(syncBuf, 0, PLUGIN_WORKER_SYNC_HEADER_BYTES / 4);
   const syncPayloadBytes = new Uint8Array(syncBuf, PLUGIN_WORKER_SYNC_HEADER_BYTES, PLUGIN_WORKER_SYNC_PAYLOAD_BYTES);
 
-  const workerUrl = new URL('./plugin-worker-entry.ts', import.meta.url);
-  const worker = new Worker(workerUrl.href, { type: 'module' });
+  const worker = new Worker(workerSpecifier, { type: 'module' });
 
   let disposed = false;
   let quarantinedNotified = false;

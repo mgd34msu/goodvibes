@@ -1,6 +1,6 @@
 # GoodVibes v4 Security Model
 
-GoodVibes v4.2.0 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 37 opt-in modules, continuously verified by **19 automated CI validation checks** (`bun run validate`).
+GoodVibes v4.2.1 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 37 opt-in modules, continuously verified by **19 automated CI validation checks** (`bun run validate`).
 
 ---
 

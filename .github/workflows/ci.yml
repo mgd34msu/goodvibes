@@ -73,7 +73,7 @@ jobs:
           "${TMP_C}.bin"
           bun scripts/test.ts packages/sandbox/src/loopback-peer.test.ts
 
-      - name: Run full validation suite (20 checks)
+      - name: Run full validation suite (19 checks)
         run: bun run validate
 
       - name: Run performance benchmark budgets

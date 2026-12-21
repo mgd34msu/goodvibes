@@ -78,6 +78,48 @@ const HARNESS_COMMAND_INPUT_KEYS: ReadonlySet<string> = new Set([
  * polymorphic or empty command payloads fail closed before ever reaching `yolo` or `jev-decides`.
  * Accepts both non-empty string commands AND valid non-empty `string[]` argv arrays (e.g. Codex `app-server`).
  */
+function hasNonEmptyStringField(obj: Readonly<Record<string, unknown>>, key: string): boolean {
+  const val = obj[key];
+  return typeof val === 'string' && val.trim().length > 0;
+}
+
+/**
+ * Built-in GoodVibes `riskClass: 'exec'` tools whose executable payload is a structured
+ * non-shell schema (QuickJS/Python code, REPL expression, subagent prompt, workflow ID,
+ * or `bg_exec` inspection/stop actions) rather than a shell `command` string.
+ * External shell wrappers and unknown `exec` tools remain strictly bound to command verification.
+ */
+function isVerifiedNonShellExecTool(
+  toolName: string,
+  kind: HarnessApprovalKind | undefined,
+  acpKind: string | undefined,
+  rawInput: Readonly<Record<string, unknown>>,
+): boolean {
+  if (kind === 'command') return false;
+  const acpLower = (acpKind ?? '').toLowerCase();
+  if (acpLower === 'execute' || acpLower === 'commandexecution') return false;
+  switch (toolName) {
+    case 'codemode':
+    case 'python_ptc':
+      return hasNonEmptyStringField(rawInput, 'code');
+    case 'repl': {
+      const mode = rawInput['mode'];
+      if (mode === 'history') return true;
+      return (mode === 'eval' || mode === undefined) && hasNonEmptyStringField(rawInput, 'expression');
+    }
+    case 'delegate':
+      return hasNonEmptyStringField(rawInput, 'prompt');
+    case 'bg_exec': {
+      const action = rawInput['action'];
+      return action === 'list' || action === 'read' || action === 'stop';
+    }
+    case 'workflows_run':
+      return hasNonEmptyStringField(rawInput, 'workflowId');
+    default:
+      return false;
+  }
+}
+
 export function detectUnverifiableCommand(
   toolNameOrReq:
     | string
@@ -379,6 +421,9 @@ export function detectUnverifiableCommand(
     const arbitraryNestedCmdErr = checkArbitraryNestedCommands(rawInput, '', 0);
     if (arbitraryNestedCmdErr) return arbitraryNestedCmdErr;
     if (isShellLike && !foundValidCommand) {
+      if (isVerifiedNonShellExecTool(req.toolName, req.kind, req.acpKind, rawInput)) {
+        return undefined;
+      }
       return `Missing verifiable command string in ${req.toolName} payload`;
     }
     return undefined;

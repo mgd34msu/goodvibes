@@ -66,6 +66,7 @@ export class PluginRuntimeHost {
   private readonly memoryBytes?: number | undefined;
   private readonly useWorker?: boolean | undefined;
   private readonly devHotReloadDebounceMs?: number | undefined;
+  private readonly runtimeVersion?: string | undefined;
   private readonly callbacks: PluginRuntimeHostCallbacks;
   private readonly bundleLoader: BundleActivationLoader;
 
@@ -97,6 +98,7 @@ export class PluginRuntimeHost {
     this.memoryBytes = options.memoryBytes;
     this.useWorker = options.useWorker;
     this.devHotReloadDebounceMs = options.devHotReloadDebounceMs;
+    this.runtimeVersion = options.runtimeVersion;
     this.callbacks = options.callbacks;
     this.bundleLoader = new BundleActivationLoader({
       ecosystemDir: options.ecosystemDir,
@@ -104,6 +106,7 @@ export class PluginRuntimeHost {
       allowThirdPartyPlugins: this.allowThirdPartyPlugins,
       allowUnverifiedTrusted: this.allowUnverifiedTrusted,
       ...(options.allowedPlugins !== undefined ? { allowedPlugins: options.allowedPlugins } : {}),
+      ...(this.runtimeVersion !== undefined ? { runtimeVersion: this.runtimeVersion } : {}),
       callbacks: options.callbacks,
     });
 
@@ -119,6 +122,7 @@ export class PluginRuntimeHost {
       ...(this.uiPromptWaitTimeoutMs !== undefined ? { uiPromptWaitTimeoutMs: this.uiPromptWaitTimeoutMs } : {}),
       ...(this.memoryBytes !== undefined ? { memoryBytes: this.memoryBytes } : {}),
       ...(this.useWorker !== undefined ? { useWorker: this.useWorker } : {}),
+      ...(this.runtimeVersion !== undefined ? { runtimeVersion: this.runtimeVersion } : {}),
       fallbackPluginKv: this.fallbackPluginKv,
       callbacks: this.callbacks,
       bundleLoader: this.bundleLoader,

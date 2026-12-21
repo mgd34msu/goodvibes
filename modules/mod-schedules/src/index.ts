@@ -1639,7 +1639,7 @@ export function createSchedulesModule(
     manifest: {
       id: 'mod-schedules',
       name: 'Scheduled Automation',
-      version: '4.2.0',
+      version: '4.2.1',
       kind: 'tool-pack',
       description: 'Cron, one-shot (at), and interval (every) scheduled agent tasks with per-schedule timezones, overlap policies, DST-safe tracking, and dynamic sub-30s ticker dispatch',
       capabilities: ['schedules.create', 'schedules.list', 'schedules.toggle', 'schedules.delete', 'schedules.due', 'schedules.runs', 'schedules.markRun'],

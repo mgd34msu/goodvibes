@@ -570,7 +570,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
     manifest: {
       id: 'mod-ssh',
       name: 'SSH Remote Hosts',
-      version: '4.2.0',
+      version: '4.2.1',
       kind: 'tool-pack',
       description: 'Registry and contained command runner for remote SSH hosts with strict option-injection protection',
       capabilities: ['ssh.hosts.upsert', 'ssh.hosts.list', 'ssh.hosts.delete', 'ssh.exec'],

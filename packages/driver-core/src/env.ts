@@ -149,6 +149,13 @@ function applyInternalOverrides(
  * Applies caller overrides BEFORE forbidden-var and dynamic-linker stripping so callers cannot re-inject
  * stripped keys, `LD_PRELOAD`/`DYLD_*`, `GOODVIBES_*` secrets, or ambient credentials.
  */
+const BENIGN_CLAUDE_HYGIENE_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
+  'CLAUDE_CODE_ENTRYPOINT',
+  'CLAUDE_CODE_DISABLE_AUTO_MEMORY',
+  'CLAUDE_CODE_DISABLE_TERMINAL_TITLE',
+  'CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS',
+]);
+
 export function sanitizeSubscriptionCliEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   extraStripKeys: readonly string[] = [],
@@ -161,12 +168,24 @@ export function sanitizeSubscriptionCliEnv(
     ...extraStripKeys,
   ].map((k) => k.toUpperCase()));
 
-  const merged = mergeCallerOverridesSafely(baseEnv, overrides);
+  // Strip 100% of ambient CLAUDECODE / CLAUDE_CODE_* from baseEnv BEFORE applying explicit
+  // caller overrides so outer Claude Code sessions never leak into Codex/Muse/Antigravity/etc.
+  const baseWithoutAmbientClaude: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(baseEnv)) {
+    const ku = k.toUpperCase();
+    if (ku === 'CLAUDECODE' || ku.startsWith('CLAUDE_CODE_')) continue;
+    baseWithoutAmbientClaude[k] = v;
+  }
+
+  const merged = mergeCallerOverridesSafely(baseWithoutAmbientClaude, overrides);
   const baseClean = stripDynamicLinkerEnv(merged);
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(baseClean)) {
     const ku = k.toUpperCase();
     if (stripUpper.has(ku)) continue;
+    if (ku === 'CLAUDECODE' || (ku.startsWith('CLAUDE_CODE_') && !BENIGN_CLAUDE_HYGIENE_OVERRIDE_KEYS.has(ku))) {
+      continue;
+    }
     if (ku.startsWith('GOODVIBES_') && ku !== 'GOODVIBES_ACP_STARTED_FOR') continue;
     if (AMBIENT_SECRET_KEY_RE.test(ku)) continue;
     out[k] = v;
@@ -705,6 +724,7 @@ function buildOpenCodeBaseEnv(
   for (const [k, v] of Object.entries(baseClean)) {
     const ku = k.toUpperCase();
     if (stripUpper.has(ku)) continue;
+    if (ku === 'CLAUDECODE' || ku.startsWith('CLAUDE_CODE_')) continue;
     if (ku.startsWith('OPENCODE_SERVER_')) continue;
     if (ku.startsWith('GOODVIBES_') && !(preserveAcpStartedFor && ku === 'GOODVIBES_ACP_STARTED_FOR')) {
       continue;

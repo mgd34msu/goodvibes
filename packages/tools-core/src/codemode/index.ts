@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -77,6 +77,16 @@ const MAX_CODEMODE_SCRIPT_BYTES = 256 * 1024;
 const MAX_CLASSIFY_PROMPT_CHARS = 16_384;
 const MAX_CLASSIFY_LABEL_CHARS = 256;
 const MAX_SPILL_FILES = 64;
+
+const BUNDLED_CODEMODE_WORKER_PATH = '/$bunfs/root/packages/tools-core/src/codemode/sandbox-worker.js';
+
+function resolveCodemodeWorkerSpecifier(): string | undefined {
+  const inBunfs = import.meta.url.includes('/$bunfs/') || import.meta.url.includes('/~BUN/');
+  if (inBunfs) {
+    return existsSync(BUNDLED_CODEMODE_WORKER_PATH) ? BUNDLED_CODEMODE_WORKER_PATH : undefined;
+  }
+  return new URL('./sandbox-worker.ts', import.meta.url).href;
+}
 const SPILL_TTL_MS = 60 * 60 * 1_000;
 
 const spillRegistry: Array<{ readonly path: string; readonly createdAt: number }> = [];
@@ -241,10 +251,12 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
     };
   };
 
-  const inBunfs = import.meta.url.includes('/$bunfs/') || import.meta.url.includes('/~BUN/');
-  const shouldUseWorker = options.useWorker !== false && !inBunfs && typeof Worker === 'function';
+  const workerSpecifier =
+    options.useWorker !== false && typeof Worker === 'function'
+      ? resolveCodemodeWorkerSpecifier()
+      : undefined;
 
-  if (!shouldUseWorker) {
+  if (!workerSpecifier) {
     const interruptBuf = new SharedArrayBuffer(8);
     const interruptView = new Int32Array(interruptBuf);
     Atomics.store(interruptView, 0, CODEMODE_INTERRUPT_RUNNING);
@@ -274,8 +286,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
   Atomics.store(interruptView, 0, CODEMODE_INTERRUPT_RUNNING);
 
   const workerResult = await new Promise<CodemodeExecutionResult>((resolve) => {
-    const workerUrl = new URL('./sandbox-worker.ts', import.meta.url);
-    const worker = new Worker(workerUrl.href, { type: 'module' });
+    const worker = new Worker(workerSpecifier, { type: 'module' });
     let settled = false;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
 

@@ -306,6 +306,8 @@ export interface DaemonPluginHostOptions {
   readonly devHotReloadDebounceMs?: number | undefined;
   /** Invoked whenever opt-in dev hot reload finishes reloading plugins. */
   readonly onHotReloaded?: ((changedPluginIds: readonly string[], statuses: readonly PluginRuntimeStatus[]) => void) | undefined;
+  /** Active GoodVibes daemon semver used to enforce manifest `minRuntimeVersion`. */
+  readonly runtimeVersion?: string | undefined;
 }
 
 const MAX_RETAINED_LOGS = 200;
@@ -606,6 +608,7 @@ export class DaemonPluginHost {
       ...(options.memoryBytes !== undefined ? { memoryBytes: options.memoryBytes } : {}),
       ...(options.devHotReload !== undefined ? { watchDevPlugins: options.devHotReload } : {}),
       ...(options.devHotReloadDebounceMs !== undefined ? { devHotReloadDebounceMs: options.devHotReloadDebounceMs } : {}),
+      ...(options.runtimeVersion !== undefined ? { runtimeVersion: options.runtimeVersion } : {}),
       uiPromptWaitTimeoutMs: Math.min(305_000, Math.max(MAX_UI_PROMPT_WAIT_MS, this.uiPromptTimeoutMs + 5_000)),
       callbacks: {
         registerTool: (tool) => this.handleRegisterTool(tool),

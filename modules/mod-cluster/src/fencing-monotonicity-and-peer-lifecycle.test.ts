@@ -443,12 +443,12 @@ describe('Cluster fencing monotonicity, outbound pre-auth caps, peer disconnect 
       }
       secretStoreB.set(CLUSTER_GROUP_MATERIAL_SECRET_KEY, JSON.stringify(parsedMatB));
 
-      // Restart Node B with upgraded software version 4.2.0 while still quarantined
+      // Restart Node B with upgraded software version 4.2.1 while still quarantined
       nodeB2 = new ClusterGroupRuntime({
         db: dbB,
         nodeId: 'node-b',
         label: 'Node B',
-        version: '4.2.0',
+        version: '4.2.1',
         clock,
         secretStore: secretStoreB,
         transport: mesh.attach('node-b'),
@@ -461,13 +461,13 @@ describe('Cluster fencing monotonicity, outbound pre-auth caps, peer disconnect 
       const applied = nodeB2.applySignedAuthorityDelta(rotated.authorityDelta);
       expect(applied.ok).toBe(true);
 
-      // Node B MUST have updated its attested member version to 4.2.0 BEFORE starting its ElectionNode!
-      expect(nodeB2.listMembers().find((m) => m.nodeId === 'node-b')?.version).toBe('4.2.0');
+      // Node B MUST have updated its attested member version to 4.2.1 BEFORE starting its ElectionNode!
+      expect(nodeB2.listMembers().find((m) => m.nodeId === 'node-b')?.version).toBe('4.2.1');
       const electionInstance = (
         nodeB2 as unknown as { election: { opts?: { version?: string } } | null }
       ).election;
       expect(electionInstance).not.toBeNull();
-      expect(electionInstance?.opts?.version).toBe('4.2.0');
+      expect(electionInstance?.opts?.version).toBe('4.2.1');
     } finally {
       await nodeA.dispose();
       if (nodeB2) await nodeB2.dispose();

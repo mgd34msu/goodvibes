@@ -703,6 +703,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.readWorker !== null && !this.closed;
   }
 
+  isReadWorkerRunning(): boolean {
+    return this.readWorker !== null && !this.closed && this.readWorker.isRunning();
+  }
+
   setRetentionPolicy(policy: Partial<EventRetentionPolicy>): EventRetentionPolicy {
     this.retentionPolicy = normalizeEventRetentionPolicy(policy, this.dataDir);
     return this.retentionPolicy;

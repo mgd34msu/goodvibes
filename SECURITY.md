@@ -35,9 +35,9 @@ Include:
 
 Reporters will be notified when the vulnerability is confirmed, when a fix is staged, and when a release ships.
 
-## Security Architecture (v4.2.0)
+## Security Architecture (v4.2.1)
 
-The full v4.2.0 security model is documented in [docs/security.md](./docs/security.md) and enforced continuously by 19 automated CI validation checks (`bun run validate`):
+The full v4.2.1 security model is documented in [docs/security.md](./docs/security.md) and enforced continuously by 19 automated CI validation checks (`bun run validate`):
 
 - **Spine Isolation & Canonical Containment**: Core spine packages (`contracts`, `redaction`, `judgment`, `policy`, `sandbox`, `secrets`, `kernel`) never import upward from `modules/` or `apps/`. All process containment, symlink/workspace boundary validation, Windows UNC normalization, and SSRF/DNS-rebinding validators live canonically in `@goodvibes/sandbox`.
 - **OS Sandboxing (`@goodvibes/sandbox`)**: Shell tools, external CLI harnesses, and out-of-process stdio MCP servers run via `runContained` / `wrapContainedCommand` using Linux `bubblewrap` (`--unshare-pid/ipc/uts`, `--new-session`, `--die-with-parent`, read-only system mounts, sensitive `$HOME` overlays) with Linux Landlock / cgroup v2 fallback and macOS Seatbelt `(deny default)` allowlists (Windows runs via WSL2), plus stripped dynamic-linker and secret environments.

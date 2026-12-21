@@ -983,7 +983,7 @@ export class AcpAgentDriver implements AgentDriver {
     try {
       initResult = asRecord(await request('initialize', {
         protocolVersion: ACP_PROTOCOL_VERSION,
-        clientInfo: { name: 'GoodVibes', version: '4.2.0' },
+        clientInfo: { name: 'GoodVibes', version: '4.2.1' },
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       }, handshakeTimeoutMs));
 

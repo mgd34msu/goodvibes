@@ -276,6 +276,22 @@ const runWorker = async (): Promise<void> => {
     const file = files[idx]!;
     const sandboxHome = mkdtempSync(join(tmpdir(), 'gv-next-test-'));
     const t0 = Date.now();
+    const cleanChildEnv: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      const ku = k.toUpperCase();
+      if (
+        ku === 'CLAUDECODE'
+        || ku.startsWith('CLAUDE_CODE_')
+        || ku === 'CLAUDE_EFFORT'
+        || ku === 'CLAUDE_PID'
+        || ku === 'CLAUDE_AGENT_SDK_VERSION'
+        || ku === 'ELECTRON_RUN_AS_NODE'
+        || ku === 'GOODVIBES_ACP_STARTED_FOR'
+      ) {
+        continue;
+      }
+      cleanChildEnv[k] = v;
+    }
     try {
       const proc = Bun.spawn(
         ['bun', 'test', '--timeout=0', '--preload', preloadPath, ...passthroughFlags, file],
@@ -283,7 +299,7 @@ const runWorker = async (): Promise<void> => {
           stdout: 'pipe',
           stderr: 'pipe',
           env: {
-            ...process.env,
+            ...cleanChildEnv,
             HOME: sandboxHome,
             GOODVIBES_HOME: join(sandboxHome, '.goodvibes', 'v4'),
             GOODVIBES_TEST_ISOLATED: '1',

@@ -89,6 +89,8 @@ import {
 } from './status-mappers.ts';
 import {
   capturePluginDirectorySnapshot,
+  checkMinRuntimeVersion,
+  DEFAULT_PLUGIN_RUNTIME_VERSION,
   MAX_MANIFEST_BYTES,
   PluginTierRefusalError,
   PluginTrustStore,
@@ -105,6 +107,7 @@ export interface PluginHostLifecycleContext extends PluginHostDispatchContext, H
   readonly uiPromptWaitTimeoutMs?: number | undefined;
   readonly memoryBytes?: number | undefined;
   readonly useWorker?: boolean | undefined;
+  readonly runtimeVersion?: string | undefined;
   readonly fallbackPluginKv: Map<string, Map<string, { readonly json: string; readonly bytes: number }>>;
   readonly statuses: Map<string, PluginRuntimeStatus>;
   resolveRawWorkspaceRoot(): string;
@@ -476,6 +479,21 @@ export async function performPluginReload(
       continue;
     }
     const manifest = manifestRead.manifest;
+
+    const runtimeCheck = checkMinRuntimeVersion(
+      ctx.runtimeVersion ?? DEFAULT_PLUGIN_RUNTIME_VERSION,
+      manifest.minRuntimeVersion,
+    );
+    if (!runtimeCheck.ok) {
+      await deactivateAndUnloadPlugin(ctx, receipt.id);
+      if (ctx.isDisposed()) break;
+      setQuarantinedReceipt(receipt, runtimeCheck.reason ?? 'min_runtime_version_not_met', {
+        id: manifest.id,
+        displayName: manifest.name,
+        version: manifest.version,
+      });
+      continue;
+    }
 
     const entryRes = resolvePluginEntryFileFromSnapshot(snapshot, manifestRead.raw);
     if (!entryRes.ok) {

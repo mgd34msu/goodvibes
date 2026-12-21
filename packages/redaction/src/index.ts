@@ -621,7 +621,11 @@ function collectPaymentCardSpans(text: string, outSpans: RedactionSpan[]): void 
         prev.end = s.end;
       }
     }
+    const uuidRanges = collectCanonicalUuidRanges(text);
     for (const iv of merged) {
+      if (uuidRanges.some((u) => iv.start >= u.start && iv.end <= u.end)) {
+        continue;
+      }
       outSpans.push({
         start: iv.start,
         end: iv.end,
@@ -630,6 +634,18 @@ function collectPaymentCardSpans(text: string, outSpans: RedactionSpan[]): void 
       });
     }
   }
+}
+
+const CANONICAL_UUID_RE = /(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])/g;
+
+function collectCanonicalUuidRanges(text: string): Array<{ readonly start: number; readonly end: number }> {
+  const ranges: Array<{ readonly start: number; readonly end: number }> = [];
+  CANONICAL_UUID_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = CANONICAL_UUID_RE.exec(text)) !== null) {
+    ranges.push({ start: m.index, end: m.index + m[0].length });
+  }
+  return ranges;
 }
 
 function collectInlineAssignmentSpans(

@@ -734,7 +734,7 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
       await act(async () => {
         root.render(
           <DesktopShellSettings
-            desktopInfo={{ version: '4.2.0', platform: 'linux', stateDir: '/home/dev/.goodvibes/v4', isDesktop: true }}
+            desktopInfo={{ version: '4.2.1', platform: 'linux', stateDir: '/home/dev/.goodvibes/v4', isDesktop: true }}
             activeSessionId="sess_42"
             onNotify={(m) => notes.push(m)}
           />,

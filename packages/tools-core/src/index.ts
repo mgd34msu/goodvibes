@@ -91,6 +91,7 @@ export * from './mcp/protocol.ts';
 export * from './mcp/oauth-discovery.ts';
 export * from './mcp/elicitation.ts';
 export * from './mcp/tool-pinning.ts';
+export * from './quickjs-module.ts';
 export * from './plugins/trust.ts';
 export * from './plugins/bundles.ts';
 export * from './plugins/sandbox-worker.ts';

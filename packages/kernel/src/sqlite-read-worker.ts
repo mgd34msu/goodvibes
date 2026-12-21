@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import type {
   ApprovalRecord,
   DriverId,
@@ -236,6 +237,19 @@ export interface SqliteReadWorkerOptions {
  *   read snapshots can never pin WAL checkpoints.
  * - `close()` terminates the worker cleanly and rejects any pending calls before DB close.
  */
+const BUNDLED_READ_WORKER_PATH = '/$bunfs/root/packages/kernel/src/sqlite-read-worker-entry.js';
+
+function resolveReadWorkerSpecifier(): string | URL {
+  const inBunfs = import.meta.url.includes('/$bunfs/') || import.meta.url.includes('/~BUN/');
+  if (inBunfs) {
+    if (existsSync(BUNDLED_READ_WORKER_PATH)) {
+      return BUNDLED_READ_WORKER_PATH;
+    }
+    throw new Error(`Bundled SQLite read worker missing from compiled binary (${BUNDLED_READ_WORKER_PATH})`);
+  }
+  return new URL('./sqlite-read-worker-entry.ts', import.meta.url);
+}
+
 export class SqliteReadWorkerClient {
   private worker: Worker | null = null;
   private nextId = 1;
@@ -270,7 +284,7 @@ export class SqliteReadWorkerClient {
       return this.worker;
     }
     const worker = new Worker(
-      new URL('./sqlite-read-worker-entry.ts', import.meta.url),
+      resolveReadWorkerSpecifier(),
       { type: 'module' },
     );
     worker.onmessage = (ev: MessageEvent): void => {

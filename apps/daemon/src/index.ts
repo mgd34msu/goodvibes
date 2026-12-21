@@ -61,7 +61,9 @@ export function formatDaemonStartupLines(input: {
 }
 
 async function runDaemonCli(): Promise<void> {
-  const port = Number.parseInt(process.env['GOODVIBES_PORT'] ?? '4878', 10) || 4878;
+  const rawPort = process.env['GOODVIBES_PORT'];
+  const parsedPort = rawPort !== undefined ? Number.parseInt(rawPort, 10) : Number.NaN;
+  const port = Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535 ? parsedPort : 4878;
   const host = process.env['GOODVIBES_HOST'] ?? '127.0.0.1';
   const webDistDir = resolveDaemonWebDistDir();
 

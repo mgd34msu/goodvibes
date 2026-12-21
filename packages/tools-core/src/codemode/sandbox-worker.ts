@@ -1,6 +1,6 @@
-import { newQuickJSWASMModuleFromVariant, type QuickJSContext, type QuickJSDeferredPromise, type QuickJSHandle } from 'quickjs-emscripten-core';
-import RELEASE_SYNC from '@jitl/quickjs-wasmfile-release-sync';
+import type { QuickJSContext, QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten-core';
 import { unrefTimer } from '@goodvibes/contracts';
+import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
 
 /**
  * Isolated QuickJS-WASM Worker for `codemode` execution,
@@ -604,20 +604,8 @@ export function bm25SearchTools(
   return scored.slice(0, maxLimit).map((s) => s.d);
 }
 
-/**
- * Instantiate a fresh QuickJS WASM module per script execution so every
- * untrusted execution gets isolated linear memory (preventing cross-execution
- * memory corruption or secret leakage if a guest triggers QuickJS OOM).
- */
-async function createIsolatedQuickJSModule(): Promise<Awaited<ReturnType<typeof newQuickJSWASMModuleFromVariant>>> {
-  return newQuickJSWASMModuleFromVariant(RELEASE_SYNC);
-}
-
-/**
- * Execute transpiled JS inside a fresh isolated QuickJS-WASM runtime with strict memory/stack/time caps.
- */
 export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promise<CodemodeExecutionResult> {
-  const quickjs = await createIsolatedQuickJSModule();
+  const quickjs = await createIsolatedQuickJsModule();
   const runtime = quickjs.newRuntime();
   const memMb = Math.max(16, Math.min(1024, Math.floor(params.maxMemoryMb || 256)));
   runtime.setMemoryLimit(memMb * 1024 * 1024);

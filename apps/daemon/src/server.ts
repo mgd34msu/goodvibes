@@ -687,6 +687,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       dataDir,
       tools,
       allowThirdPartyPlugins,
+      runtimeVersion: DAEMON_VERSION,
       ...(allowedPlugins !== undefined ? { allowedPlugins } : {}),
       getWorkspaceRoot: resolvePrimaryWorkspaceRoot,
       getSkillsRegistry: () => live.skillsRegistry,

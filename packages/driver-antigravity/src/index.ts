@@ -345,10 +345,16 @@ export class AntigravityAgentDriver implements AgentDriver {
 
   async probeStatus(): Promise<DriverStatusRecord> {
     const status = await this.acp.probeStatus();
+    const parsedVersion = status.version ? parseAntigravityCliVersion(status.version) : null;
+    const unsupportedVersion = Boolean(status.installed && parsedVersion && !isAntigravityVersionSupported(parsedVersion));
+    const minVerLabel = MIN_ANTIGRAVITY_ACP_VERSION.join('.');
     return {
       ...status,
+      ...(unsupportedVersion ? { installed: false, authenticated: false } : {}),
       e2eTestingPaused: false,
-      testingNote: ANTIGRAVITY_TESTING_NOTE,
+      testingNote: unsupportedVersion
+        ? `Antigravity CLI version ${status.version} is below minimum supported ${minVerLabel}; upgrade agy to >= ${minVerLabel}.`
+        : ANTIGRAVITY_TESTING_NOTE,
       models: ['google/gemini-2.5-pro', 'google/gemini-2.5-flash'],
       capabilities: this.capabilities,
     };

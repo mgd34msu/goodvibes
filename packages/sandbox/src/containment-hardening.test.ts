@@ -2358,4 +2358,21 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     expect(matchesForbiddenSystemPath('//fileserver/share/projects/app', true)).toBe(false);
     expect(matchesForbiddenSystemPath('\\\\fileserver\\share\\foo\\..\\projects\\app', true)).toBe(false);
   });
+
+  test('isDisallowedWindowsUncHostOrShare and matchesForbiddenSystemPath reject Windows WebDAV @SSL/@port UNC hosts', () => {
+    for (const webdavUnc of [
+      '\\\\localhost@80\\DavWWWRoot\\sub',
+      '\\\\127.0.0.1@SSL\\DavWWWRoot\\sub',
+      '\\\\localhost@SSL@443\\share\\sub',
+      '\\\\0--1.ipv6-literal.net@80\\share\\sub',
+      '//localhost@80/DavWWWRoot/sub',
+      '\\\\?\\UNC\\127.0.0.1@SSL\\DavWWWRoot\\sub',
+    ]) {
+      expect(matchesForbiddenSystemPath(webdavUnc, true), `expected forbidden WebDAV UNC path: ${webdavUnc}`).toBe(true);
+      expect(() => assertSafeWorkspaceDir(webdavUnc), `expected assertSafeWorkspaceDir to throw for: ${webdavUnc}`).toThrow(/system root/i);
+    }
+    expect(isDisallowedWindowsUncHostOrShare('localhost@80', 'DavWWWRoot')).toBe(true);
+    expect(isDisallowedWindowsUncHostOrShare('127.0.0.1@SSL', 'DavWWWRoot')).toBe(true);
+    expect(isDisallowedWindowsUncHostOrShare('fileserver.corp.example@443', 'share')).toBe(true);
+  });
 });

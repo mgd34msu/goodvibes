@@ -824,9 +824,19 @@ export function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()
     let hasReference = false;
     let afterDash = false;
     const positionals: string[] = [];
+    const globFlagPosIndices: number[] = [];
+    let globFlagHasEq = false;
     for (let i = chmodIdx + 1; i < tokens.length; i += 1) {
       const tok = tokens[i]!;
       if (!afterDash && tok === '--') { afterDash = true; continue; }
+      const tokHasGlob = !(tok.startsWith("'") || tok.startsWith('"')) && /[*?[]|[@+!*?]\(/.test(tok);
+      if (!afterDash && canDynamicWordBeFlag(tok, false, tokHasGlob)) {
+        recursive = true;
+        if (tok.includes('=')) globFlagHasEq = true;
+        globFlagPosIndices.push(positionals.length);
+        positionals.push(tok);
+        continue;
+      }
       if (!afterDash && tok.startsWith('--')) {
         if (matchesBoolLongOpt(tok, '--recursive', 5)) recursive = true;
         const refKind = isChmodReferenceFlag(tok);
@@ -850,17 +860,31 @@ export function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()
       }
       positionals.push(tok);
     }
-    if (recursive && hasReference && positionals.length >= 1) {
-      if (positionals.some((t) => isCatastrophicRmTargetPath(t, defaultCwd, homeDir))) {
-        return 'recursively copying arbitrary permissions onto / or home directory with chmod --reference';
+    const checkRawChmodPos = (posList: readonly string[], isRef: boolean): string | undefined => {
+      if (isRef && posList.length >= 1) {
+        if (posList.some((t) => isCatastrophicRmTargetPath(t, defaultCwd, homeDir))) {
+          return 'recursively copying arbitrary permissions onto / or home directory with chmod --reference';
+        }
       }
-    }
-    if (recursive && !hasReference && positionals.length >= 2) {
-      const modeKind = isCatastrophicChmodMode(positionals[0]!);
-      if (modeKind && positionals.slice(1).some((t) => isCatastrophicRmTargetPath(t, defaultCwd, homeDir))) {
-        return modeKind === 'world-writable'
-          ? 'recursively making / or home directory world-writable with chmod'
-          : 'recursively wiping permissions on / or home directory with chmod';
+      if (!isRef && posList.length >= 2) {
+        const modeKind = isCatastrophicChmodMode(posList[0]!);
+        if (modeKind && posList.slice(1).some((t) => isCatastrophicRmTargetPath(t, defaultCwd, homeDir))) {
+          return modeKind === 'world-writable'
+            ? 'recursively making / or home directory world-writable with chmod'
+            : 'recursively wiping permissions on / or home directory with chmod';
+        }
+      }
+      return undefined;
+    };
+    if (recursive) {
+      const directHit = checkRawChmodPos(positionals, hasReference);
+      if (directHit) return directHit;
+      if (globFlagPosIndices.length > 0) {
+        const globSet = new Set(globFlagPosIndices);
+        const withoutGlobs = positionals.filter((_, idx) => !globSet.has(idx));
+        const strippedHit = checkRawChmodPos(withoutGlobs, hasReference)
+          ?? (globFlagHasEq ? checkRawChmodPos(withoutGlobs, true) : undefined);
+        if (strippedHit) return strippedHit;
       }
     }
   }
@@ -899,6 +923,8 @@ export function hasCatastrophicSystemOpInPrograms(
         let hasReference = false;
         let hasUnresolvedSplittablePreDash = false;
         const unresolvedPreDashArgIndices: number[] = [];
+        const globFlagArgIndices: number[] = [];
+        let globFlagHasEq = false;
         let afterDash = false;
         const positionals: Array<{ readonly value: string; readonly built: boolean; readonly argIdx: number }> = [];
         for (let idx = 0; idx < combo.length; idx += 1) {
@@ -906,6 +932,13 @@ export function hasCatastrophicSystemOpInPrograms(
           const tok = item.value;
           const built = item.built;
           if (!afterDash && !item.unresolved && tok === '--') { afterDash = true; continue; }
+          if (!afterDash && !item.unresolved && canDynamicWordBeFlag(tok, false, Boolean(item.hasUnquotedGlob))) {
+            recursive = true;
+            if (tok.includes('=')) globFlagHasEq = true;
+            globFlagArgIndices.push(item.argIdx);
+            positionals.push({ value: tok, built, argIdx: item.argIdx });
+            continue;
+          }
           if (!afterDash && item.unresolved) {
             if (item.canSplit) hasUnresolvedSplittablePreDash = true;
             unresolvedPreDashArgIndices.push(item.argIdx);
@@ -988,6 +1021,13 @@ export function hasCatastrophicSystemOpInPrograms(
         if (recursive) {
           const hit = checkChmodPositionals(positionals, hasReference);
           if (hit) return hit;
+          if (globFlagArgIndices.length > 0) {
+            const globSet = new Set(globFlagArgIndices);
+            const withoutGlobs = positionals.filter((pItem) => !globSet.has(pItem.argIdx));
+            const strippedHit = checkChmodPositionals(withoutGlobs, hasReference)
+              ?? (globFlagHasEq ? checkChmodPositionals(withoutGlobs, true) : undefined);
+            if (strippedHit) return strippedHit;
+          }
         } else if (unresolvedPreDashArgIndices.length > 0) {
           // Any unresolved pre-`--` token could expand to `-R`: check if removing it as `-R` leaves a catastrophic invocation.
           for (const dropIdx of unresolvedPreDashArgIndices) {
@@ -1140,6 +1180,9 @@ export function hasCatastrophicSystemOpInPrograms(
           if (!item.unresolved && (tok.startsWith('-') || tok === '!' || tok === '(' || tok === ')' || tok === ',')) {
             break;
           }
+          if (!item.unresolved && canDynamicWordBeFlag(tok, false, Boolean(item.hasUnquotedGlob))) {
+            break;
+          }
           if (item.unresolved && item.canSplit) {
             // Unquoted unresolved expansion in find could split into startPoint + `-delete` / `-exec rm`
             hasDeleteAction = true;
@@ -1160,7 +1203,7 @@ export function hasCatastrophicSystemOpInPrograms(
         for (; !hasDeleteAction && fi < combo.length; fi += 1) {
           const item = combo[fi]!;
           const tok = item.value;
-          if (item.unresolved) {
+          if (item.unresolved || canDynamicWordBeFlag(tok, false, Boolean(item.hasUnquotedGlob))) {
             hasDeleteAction = true;
             break;
           }
@@ -1196,7 +1239,7 @@ export function hasCatastrophicSystemOpInPrograms(
                 while (headIdx < execItems.length) {
                   const wItem = execItems[headIdx]!;
                   const wt = wItem.value;
-                  if (wItem.unresolved) {
+                  if (wItem.unresolved || canDynamicWordBeFlag(wt, false, Boolean(wItem.hasUnquotedGlob))) {
                     hasDeleteAction = true;
                     break;
                   }
@@ -1373,7 +1416,7 @@ function checkGitUnrecoverableArgs(args: readonly string[], argGlobFlags?: reado
         if (eAt === word.length - 1) i += 1;
       }
     }
-    if (!dryRun) {
+    if (!dryRun || hasGlobOpt()) {
       return 'unrecoverable untracked file deletion via "git clean"';
     }
   }
@@ -1443,7 +1486,7 @@ function checkGitUnrecoverableArgs(args: readonly string[], argGlobFlags?: reado
       }
     }
     const stagedOnly = staged && worktree !== true;
-    if (subArgs.length > 0 && !stagedOnly) {
+    if (subArgs.length > 0 && (!stagedOnly || hasGlobOpt())) {
       return 'unrecoverable working-tree discard via "git restore"';
     }
   }

@@ -303,16 +303,19 @@ const POSIX_CLASS_NO_PUNCT: ReadonlySet<string> = new Set([
 
 /**
  * Return true when an unquoted POSIX shell glob pattern `raw` could expand to a pathname
- * beginning with `targetChar` (`'-'` for CLI flags or `'@'` for `@listfile` operands).
+ * beginning with `targetChar` (`'-'` for CLI flags, `'@'` for `@listfile` operands, or `'+'`
+ * for `vim`/`nvim` Ex commands).
  *
  * Inspects the first element of `raw`:
  * - `*`, `?`, or Bash extglob `@(` / `+(` / `!(` / `*(` / `?(` -> conservatively returns `true`.
  * - Bracket expression `[...]` (with `!`/`^` negation, leading `]`, POSIX classes like `[:punct:]`,
- *   and ASCII ranges like `a-z`) -> returns `true` iff `targetChar` is matched by the bracket class.
+ *   and ASCII ranges like `a-z`) -> returns `true` iff `targetChar` is matched by the bracket class,
+ *   failing closed (`true`) on unparseable or ambiguous bracket globs. Note that `raw` is already
+ *   quote-removed (`word.value`), so `\` inside `[...]` is a literal backslash and never escapes `]`.
  * - Fixed literal character `c` -> returns `c === targetChar` (so `src/*.ts`, `./*.json`, `foo?.txt`,
  *   `[a-z]*.ts`, `[0-9]*` return `false`, eliminating false positives on benign path globs).
  */
-export function globCanMatchLeadingChar(raw: string, targetChar: '-' | '@'): boolean {
+export function globCanMatchLeadingChar(raw: string, targetChar: '-' | '@' | '+'): boolean {
   if (!raw) return false;
   const first = raw[0]!;
   if (first === targetChar) return true;
@@ -334,21 +337,26 @@ export function globCanMatchLeadingChar(raw: string, targetChar: '-' | '@'): boo
       closeIdx = i;
       break;
     }
-    if (ch === '\\' && i + 1 < raw.length) {
-      i += 2;
-      continue;
-    }
     if (ch === '[' && (raw[i + 1] === ':' || raw[i + 1] === '.' || raw[i + 1] === '=')) {
       const marker = raw[i + 1]!;
       const endPos = raw.indexOf(`${marker}]`, i + 2);
       if (endPos >= 0) {
-        i = endPos + 2;
-        continue;
+        const inner = raw.slice(i + 2, endPos);
+        const hasLaterClose = raw.indexOf(']', endPos + 2) >= 0;
+        const validClass =
+          marker !== ':'
+          || POSIX_CLASS_MATCHES_PUNCT.has(inner.toLowerCase())
+          || POSIX_CLASS_NO_PUNCT.has(inner.toLowerCase());
+        if (hasLaterClose && validClass) {
+          i = endPos + 2;
+          continue;
+        }
       }
     }
     i += 1;
   }
-  if (closeIdx < 0) return false;
+  // Fail closed on unclosed/ambiguous bracket expressions when `hasUnquotedGlob` is true.
+  if (closeIdx < 0) return true;
 
   const targetCode = targetChar.charCodeAt(0);
   let matched = false;
@@ -362,29 +370,24 @@ export function globCanMatchLeadingChar(raw: string, targetChar: '-' | '@'): boo
         const inner = raw.slice(k + 2, endPos);
         if (marker === ':') {
           const lower = inner.toLowerCase();
-          if (POSIX_CLASS_MATCHES_PUNCT.has(lower) || !POSIX_CLASS_NO_PUNCT.has(lower)) {
+          if (POSIX_CLASS_MATCHES_PUNCT.has(lower)) {
             matched = true;
+          } else if (!POSIX_CLASS_NO_PUNCT.has(lower)) {
+            // Unknown POSIX character class: fail closed regardless of negation.
+            return true;
           }
-        } else if (inner.includes(targetChar)) {
-          matched = true;
+        } else if (negated || inner.includes(targetChar)) {
+          return true;
         }
         k = endPos + 2;
         continue;
       }
     }
-    let curChar = ch;
-    let nextIdx = k + 1;
-    if (ch === '\\' && k + 1 < closeIdx) {
-      curChar = raw[k + 1]!;
-      nextIdx = k + 2;
-    }
+    const curChar = ch;
+    const nextIdx = k + 1;
     if (nextIdx + 1 < closeIdx && raw[nextIdx] === '-') {
-      let hiChar = raw[nextIdx + 1]!;
-      let afterRange = nextIdx + 2;
-      if (hiChar === '\\' && nextIdx + 2 < closeIdx) {
-        hiChar = raw[nextIdx + 2]!;
-        afterRange = nextIdx + 3;
-      }
+      const hiChar = raw[nextIdx + 1]!;
+      const afterRange = nextIdx + 2;
       const lo = curChar.charCodeAt(0);
       const hi = hiChar.charCodeAt(0);
       if (lo <= hi && targetCode >= lo && targetCode <= hi) {
@@ -445,6 +448,23 @@ export function canDynamicWordBeAtList(value: string, built: boolean, hasUnquote
     if (prefix === undefined || prefix === '' || prefix.startsWith('@')) return true;
   }
   if (hasUnquotedGlob && globCanMatchLeadingChar(value, '@')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Return true when a dynamically built shell word (`built === true`) OR an unquoted POSIX glob
+ * (`hasUnquotedGlob === true`) could expand to a `vim`/`nvim`/`ex` leading `+` Ex command
+ * (e.g. `"[+]!sh"`, `"?+!sh"`, `"*!sh"`, `"$CMD"`, `"+$CMD"`), while returning false for benign
+ * path globs (`src/*.ts`, `[a-z]*.ts`, `[0-9]*.log`).
+ */
+export function canDynamicWordBePlusCmd(value: string, built: boolean, hasUnquotedGlob = false): boolean {
+  if (built) {
+    const prefix = dynamicWordStaticPrefix(value);
+    if (prefix === undefined || prefix === '' || prefix.startsWith('+')) return true;
+  }
+  if (hasUnquotedGlob && globCanMatchLeadingChar(value, '+')) {
     return true;
   }
   return false;

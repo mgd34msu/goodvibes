@@ -294,6 +294,8 @@ function isLoopbackOrUnspecifiedIpv6String(rawHost: string): boolean {
 export function isDisallowedWindowsUncHostOrShare(server: string, share: string): boolean {
   const serverTrimmed = server.trim();
   const shareTrimmed = share.trim();
+  // Fail closed on Windows WebClient/WebDAV UNC server qualifiers (`\\host@80\...`, `\\host@SSL\...`).
+  if (serverTrimmed.includes('@')) return true;
   const serverNoTrail = serverTrimmed.replace(/[. ]+$/, '').toLowerCase();
   const host = serverNoTrail.startsWith('[') && serverNoTrail.endsWith(']')
     ? serverNoTrail.slice(1, -1)

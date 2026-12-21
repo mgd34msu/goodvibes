@@ -113,7 +113,7 @@ export function checkFileListOrConfigReaderArgs(
         return { reachesProduct: true, reason: `Command "${name}" uses dynamic option "${a}".` };
       }
       if (!a.startsWith('-') || a === '-') continue;
-      if (matchesLongOpt(a, '--files0-from', 4)) {
+      if (matchesLongOpt(a, '--files0-from', name === 'sort' ? 4 : 3)) {
         return {
           reachesProduct: true,
           reason: `Command "${name}" reads target file paths dynamically via ${a}.`,
@@ -362,14 +362,14 @@ export function checkFileListOrConfigReaderArgs(
         return { reachesProduct: true, reason: `Command "cpio" uses dynamic option "${a}".` };
       }
       if (!a.startsWith('-') || a === '-') continue;
-      if (matchLongOpt(a, '--rsh-command', 5) !== null) {
+      if (matchLongOpt(a, '--rsh-command', 4) !== null) {
         return {
           reachesProduct: true,
           reason: `Command "cpio" executes arbitrary remote shell command via ${a}.`,
         };
       }
       if (
-        matchLongOpt(a, '--create', 4) !== null
+        matchLongOpt(a, '--create', 3) !== null
         || matchLongOpt(a, '--pass-through', 4) !== null
         || matchLongOpt(a, '--pattern-file', 5) !== null
       ) {

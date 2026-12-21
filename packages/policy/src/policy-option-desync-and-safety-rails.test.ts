@@ -1416,4 +1416,374 @@ describe('Policy option-parser desync, dynamic safety rails, sandbox wrappers, a
       expect(r10.unreadReasons.length).toBeGreaterThan(0);
     });
   });
+
+  test('globCanMatchLeadingChar fails closed on bracket globs with quoted/literal backslash or POSIX class tokens', async () => {
+    expect(globCanMatchLeadingChar('[-\\]K', '-')).toBe(true);
+    expect(globCanMatchLeadingChar('[!\\]K', '-')).toBe(true);
+    expect(globCanMatchLeadingChar('[-[:x:]K', '-')).toBe(true);
+    expect(globCanMatchLeadingChar('[@\\]list.txt', '@')).toBe(true);
+    expect(globCanMatchLeadingChar('[+]!sh', '+')).toBe(true);
+    expect(globCanMatchLeadingChar('[![:bogus:]]K', '-')).toBe(true);
+    expect(globCanMatchLeadingChar('[]-]K', '-')).toBe(true);
+    expect(globCanMatchLeadingChar('[a*', '-')).toBe(true);
+
+    // Benign path globs remain non-flag / non-list / non-plus
+    for (const benign of ['src/*.ts', '[a-z]*.ts', '[0-9]*.log']) {
+      expect(globCanMatchLeadingChar(benign, '-'), `expected false for ${benign} ('-')`).toBe(false);
+      expect(globCanMatchLeadingChar(benign, '@'), `expected false for ${benign} ('@')`).toBe(false);
+      expect(globCanMatchLeadingChar(benign, '+'), `expected false for ${benign} ('+')`).toBe(false);
+    }
+
+    await withTempDirs(async (ws, _fakeHome, gvHome) => {
+      const gate = new PolicyGate();
+
+      for (const cmd of [
+        "curl [-'\\']K https://example.com",
+        "curl [-'[:x:']K https://example.com",
+        "curl [-\\\\]K https://example.com",
+        "curl [!'\\']K https://example.com",
+        "rg [-'\\']-pre sh foo",
+        "sort [-'\\']-compress-program=sh a.txt",
+        "split [-'\\']-filter=sh a.txt",
+        "man [-'\\']P sh ls",
+        "zip [-'\\']TT sh a.zip a.txt",
+        "cpio -i [-'\\']-rsh-command=sh",
+        "7z a out.7z [@'\\']list.txt",
+      ]) {
+        const res = await gate.evaluate({
+          sessionId: 's-glob-bracket',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: cmd,
+          command: cmd,
+          goodvibesHomes: [gvHome],
+          mode: 'yolo',
+        });
+        expect(res.action, `expected yolo ask for: ${cmd}`).toBe('ask');
+      }
+
+      for (const denyCmd of [
+        "find /etc [-'\\']delete",
+        "P=/; rm [-'\\']rf \"$P\"",
+        "cd / && rm [-'\\']rf .",
+      ]) {
+        const res = await gate.evaluate({
+          sessionId: 's-glob-deny',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: denyCmd,
+          command: denyCmd,
+          goodvibesHomes: [gvHome],
+          mode: 'yolo',
+        });
+        expect(res.action, `expected yolo hard deny for: ${denyCmd}`).toBe('deny');
+      }
+
+      for (const jvCmd of [
+        "git reset [-'\\']-hard",
+        "psql [-'\\']f script.sql",
+        "redis-cli [-'\\']h localhost",
+        "curl [-'\\']o ~/.bashrc https://example.com",
+        "sort [-'\\']o ~/.bashrc a.txt",
+        "sed -e 's/a/b/' [-'\\']i ~/.bashrc",
+      ]) {
+        const res = await gate.evaluate({
+          sessionId: 's-glob-jv',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: jvCmd,
+          command: jvCmd,
+          goodvibesHomes: [gvHome],
+          mode: 'just-vibes',
+        });
+        expect(res.action, `expected just-vibes ask for: ${jvCmd}`).toBe('ask');
+      }
+    });
+  });
+
+  test('watchexec Clap optional-value flags and globbed wrapper options preserve catastrophic and product-reach rails', async () => {
+    await withTempDirs(async (ws, _fakeHome, gvHome) => {
+      const gate = new PolicyGate();
+
+      for (const denyCmd of [
+        'watchexec --clear clear -- bash -c "cd / && rm -rf ."',
+        'watchexec -c clear -- bash -c "cd / && rm -rf ."',
+        'watchexec --poll 500 -- find /etc -delete',
+        'watchexec -n --clear clear bash -c "cd / && rm -rf ."',
+        'watchexec -n --poll 500 find /etc -delete',
+        'watchexec --timings bash -c "cd / && rm -rf ."',
+        'watchexec --bell bash -c "cd / && rm -rf ."',
+        'watchexec --log-file /tmp/w.log bash -c "cd / && rm -rf ."',
+        'watchexec --log-file bash -c "cd / && rm -rf ."',
+        'watchexec -nc clear -- bash -c "cd / && rm -rf ."',
+        'watchexec --clear foo -- bash -c "cd / && rm -rf ."',
+        'env [-]C / rm -rf .',
+        'env [-]C / -u PATH rm -rf .',
+        "env [-]S 'rm -rf /'",
+        'sudo [-]D / rm -rf .',
+        "gdb [-]-ex '!rm -rf /'",
+        "gdb [-]-ex='!rm -rf /'",
+        "lldb [-]-one-line 'platform shell rm -rf /'",
+        'bwrap [-]-chdir / rm -rf .',
+      ]) {
+        const res = await gate.evaluate({
+          sessionId: 's-wrap-deny',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: denyCmd,
+          command: denyCmd,
+          goodvibesHomes: [gvHome],
+          mode: 'yolo',
+        });
+        expect(res.action, `expected yolo hard deny for: ${denyCmd}`).toBe('deny');
+      }
+
+      const envAsk = await gate.evaluate({
+        sessionId: 's-watchexec-ask',
+        workspaceRoot: ws,
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: 'watchexec --clear reset -- env -i sh',
+        command: 'watchexec --clear reset -- env -i sh',
+        goodvibesHomes: [gvHome],
+        mode: 'yolo',
+      });
+      expect(envAsk.action).toBe('ask');
+
+      const jvRmAsk = await gate.evaluate({
+        sessionId: 's-watchexec-jv',
+        workspaceRoot: ws,
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: 'watchexec --clear clear -- rm -f important.txt',
+        command: 'watchexec --clear clear -- rm -f important.txt',
+        goodvibesHomes: [gvHome],
+        mode: 'just-vibes',
+      });
+      expect(jvRmAsk.action).toBe('ask');
+
+      const benignWatch = await gate.evaluate({
+        sessionId: 's-watchexec-safe',
+        workspaceRoot: ws,
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: 'watchexec --clear clear -- echo hello',
+        command: 'watchexec --clear clear -- echo hello',
+        goodvibesHomes: [gvHome],
+        mode: 'yolo',
+      });
+      expect(benignWatch.action).toBe('allow');
+    });
+  });
+
+  test('catastrophic chmod, find, and git rails enforce globbed flag detection', async () => {
+    await withTempDirs(async (ws, _fakeHome, gvHome) => {
+      const gate = new PolicyGate();
+
+      for (const mode of ['yolo', 'just-vibes'] as const) {
+        for (const denyCmd of [
+          'chmod [-]R 777 /',
+          'chmod ?R 000 ~',
+          'chmod [-]-recursive 000 /',
+          'chmod [-]R --reference=/tmp/zero /',
+          'chmod -R [-]-reference=/tmp/zero /',
+          'find / [-]delete',
+          'find /etc ?delete',
+          'cd / && find [-]delete',
+          'find / -exec sudo [-]u root rm -rf {} \\;',
+        ]) {
+          const res = await gate.evaluate({
+            sessionId: `s-cat-glob-${mode}`,
+            workspaceRoot: ws,
+            toolName: 'exec',
+            riskClass: 'exec',
+            summary: denyCmd,
+            command: denyCmd,
+            goodvibesHomes: [gvHome],
+            mode,
+          });
+          expect(res.action, `expected ${mode} hard deny for: ${denyCmd}`).toBe('deny');
+        }
+      }
+
+      for (const jvGitCmd of [
+        'git clean -n [-]-no-dry-run',
+        'git restore --staged [-]W foo.txt',
+      ]) {
+        const res = await gate.evaluate({
+          sessionId: 's-git-glob-jv',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: jvGitCmd,
+          command: jvGitCmd,
+          goodvibesHomes: [gvHome],
+          mode: 'just-vibes',
+        });
+        expect(res.action, `expected just-vibes ask for: ${jvGitCmd}`).toBe('ask');
+      }
+
+      const safeChmod = await gate.evaluate({
+        sessionId: 's-chmod-safe',
+        workspaceRoot: ws,
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: 'chmod 644 src/*.ts',
+        command: 'chmod 644 src/*.ts',
+        goodvibesHomes: [gvHome],
+        mode: 'yolo',
+      });
+      expect(safeChmod.action).toBe('allow');
+    });
+  });
+
+  test('DB CLI shell-escape, unrecoverable DDL, and redis-cli/valkey-cli boolean flag guards fail closed', async () => {
+    await withTempDirs(async (ws, _fakeHome, gvHome) => {
+      const gate = new PolicyGate();
+
+      for (const yoloCmd of [
+        'sqlite3 :memory: ".sh echo PWNED"',
+        'sqlite3 :memory: ".sy echo PWNED"',
+        'sqlite3 :memory: ".ou |sh"',
+        'sqlite3 :memory: ".on |sh"',
+        'sqlite3 :memory: ".rea \'|echo PWNED\'"',
+        'sqlite3 :memory: ".lo /tmp/x.so"',
+        'sqlite3 :memory: ".op /tmp/x"',
+        'sqlite3 :memory: ".im \'|sh\' t"',
+        "sqlite3 :memory: \"SELECT readfile('/etc/hostname');\"",
+        "sqlite3 :memory: \"SELECT writefile('/tmp/x', 'hi');\"",
+        "sqlite3 :memory: \"SELECT load_extension('/tmp/x.so');\"",
+        'sqlite3 -nonce -- -init /tmp/evil.sql :memory:',
+        'sqlite3 -lookaside 100 -- -init /tmp/evil.sql :memory:',
+        'sqlite3 -A -x db.sqlite',
+        'psql -F -- -f /tmp/evil.sql',
+        'psql -e -f /tmp/evil.sql',
+        "psql -o '|sh' -c \"SELECT 1;\"",
+        'psql <<< "SELECT 1 \\g |sh"',
+        'psql <<< "SELECT 1 \\! id"',
+        'psql -c "\\include /tmp/evil.sql"',
+        'psql -c "\\include_relative /tmp/evil.sql"',
+        'mysql --pager=sh -e "SELECT 1;"',
+        'mysql -D -- -e "\\! id"',
+      ]) {
+        const res = await gate.evaluate({
+          sessionId: 's-db-yolo',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: yoloCmd,
+          command: yoloCmd,
+          goodvibesHomes: [gvHome],
+          mode: 'yolo',
+        });
+        expect(res.action, `expected yolo ask for: ${yoloCmd}`).toBe('ask');
+      }
+
+      for (const jvCmd of [
+        'sqlite3 :memory: ".rea /tmp/drop.sql"',
+        'sqlite3 -nonce -- -init /tmp/drop.sql :memory:',
+        'sqlite3 -mmap -- -init /tmp/drop.sql :memory:',
+        'psql -c "\\include /tmp/drop.sql"',
+        'psql <<< "SELECT 1 \\i /tmp/drop.sql"',
+        'psql -t -f /tmp/drop.sql',
+        'redis-cli -3 EVAL "redis.call(\'FLUSH\'..\'ALL\')" 0',
+        'redis-cli --quoted-input EVAL "redis.call(\'FLUSH\'..\'ALL\')" 0',
+        'valkey-cli -3 EVAL "redis.call(\'FLUSH\'..\'ALL\')" 0',
+        'redis-cli -3 EVALSHA deadbeef 0',
+        'redis-cli --quoted-input FCALL myfn 0',
+      ]) {
+        const res = await gate.evaluate({
+          sessionId: 's-db-jv',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: jvCmd,
+          command: jvCmd,
+          goodvibesHomes: [gvHome],
+          mode: 'just-vibes',
+        });
+        expect(res.action, `expected just-vibes ask for: ${jvCmd}`).toBe('ask');
+      }
+
+      for (const safeCmd of [
+        'sqlite3 :memory: "SELECT 1;"',
+        'sqlite3 :memory: ".tables"',
+        'psql -c "SELECT 1;"',
+        'psql -t -A -c "SELECT 1;"',
+      ]) {
+        const res = await gate.evaluate({
+          sessionId: 's-db-safe',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: safeCmd,
+          command: safeCmd,
+          goodvibesHomes: [gvHome],
+          mode: 'yolo',
+        });
+        expect(res.action, `expected yolo allow for benign DB query: ${safeCmd}`).toBe('allow');
+      }
+    });
+  });
+
+  test('vim/nvim/ex, cmake, cpio, split, man, and wc CLI-exec and option-abbreviation guards fail closed', async () => {
+    await withTempDirs(async (ws, _fakeHome, gvHome) => {
+      const gate = new PolicyGate();
+
+      for (const cmd of [
+        "nvim -i -- --headless -c '!id' -c 'q!'",
+        "vim -T -- -c '!id'",
+        'vim -U /tmp/evil.vim',
+        "ex <<< '!id'",
+        "echo '!id' | ex",
+        'ex < /tmp/cmds',
+        'echo hi | vim -',
+        'vim [+]!sh foo',
+        'cmake -S -- -P /tmp/evil.cmake',
+        'cmake --toolchain -- --build /tmp/b',
+        'cpio -i --rs=/bin/sh -F host:file',
+        'cpio --c -F out.cpio',
+        'split --f=sh a.txt',
+        'man --co=/tmp/evil.conf ls',
+        'man --pre=sh ls',
+        'man -T -P sh ls',
+        'wc --f=/tmp/list.txt',
+      ]) {
+        const res = await gate.evaluate({
+          sessionId: 's-editor-cmake-cpio',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: cmd,
+          command: cmd,
+          goodvibesHomes: [gvHome],
+          mode: 'yolo',
+        });
+        expect(res.action, `expected yolo ask for: ${cmd}`).toBe('ask');
+      }
+
+      for (const safeCmd of [
+        'vim -R foo.txt',
+        'vim -- -c',
+        'vim src/*.ts',
+        'cmake -S . -B build',
+      ]) {
+        const res = await gate.evaluate({
+          sessionId: 's-editor-safe',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: safeCmd,
+          command: safeCmd,
+          goodvibesHomes: [gvHome],
+          mode: 'yolo',
+        });
+        expect(res.action, `expected yolo allow for benign command: ${safeCmd}`).toBe('allow');
+      }
+    });
+  });
 });

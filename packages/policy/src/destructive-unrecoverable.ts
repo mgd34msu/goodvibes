@@ -1,5 +1,18 @@
 import { homedir } from 'node:os';
 import { readTextFileBounded } from './command-expansion.ts';
+import {
+  getDbClientNonSqlShortValueChars,
+  getDbClientNonSqlValueFlags,
+  getDbClientSafeBoolShortChars,
+  isDbClientSafeBoolFlag,
+  MYSQL_INCLUDE_RE,
+  PSQL_INCLUDE_RE,
+  REDIS_CLI_SAFE_BOOL_FLAGS,
+  REDIS_CLI_VALUE_FLAGS,
+  SQL_SCRIPT_INCLUDE_RE,
+  SQLITE_READ_DOT_RE,
+  SQLITE_TWO_ARG_VALUE_FLAGS,
+} from './db-client-flags.ts';
 import { normalizeCandidatePath } from './product-reach.ts';
 import { type SameCommandWriteState, wasPathWrittenInCommand } from './product-reach-paths.ts';
 import { matchLongOpt } from './shell-ast/fetch-write-flags.ts';
@@ -57,48 +70,21 @@ const DB_SQL_OR_EXEC_VALUE_FLAGS: ReadonlySet<string> = new Set([
   ...DB_SCRIPT_FILE_FLAGS, '-cmd', '--cmd', '--init-command',
 ]);
 
-const DB_NON_SQL_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  '-h', '--host', '-p', '--port', '-U', '--username', '-u', '--user', '-d', '--dbname',
-  '--database', '-P', '--password', '--pset', '-S', '--socket', '-F', '--field-separator',
-  '--format', '-t', '--timeout', '--url', '--uri', '-n', '-a', '-s', '--separator',
-  '-o', '--output', '-L', '--log-file', '-v', '--variable', '--set',
-  '-R', '--record-separator', '-T', '--table-attr', '--defaults-file', '--defaults-extra-file',
-  '--ssl-mode', '--ssl-ca', '--ssl-cert', '--ssl-key', '--protocol', '--default-character-set',
-  '-separator', '-nullvalue', '-newline', '-vfs',
-]);
+function isDbScriptFileFlag(p: string, flagName: string): boolean {
+  if (p === 'sqlite3') return flagName === '-init' || flagName === '--init';
+  if (p === 'duckdb') return flagName === '-init' || flagName === '--init' || flagName === '-f' || flagName === '--file';
+  if (p === 'psql') return flagName === '-f' || flagName === '--file';
+  if (p === 'mysql' || p === 'mariadb') return false;
+  return DB_SCRIPT_FILE_FLAGS.has(flagName);
+}
 
-const DB_NON_SQL_SHORT_VALUE_CHARS: ReadonlySet<string> = new Set([
-  'h', 'p', 'U', 'u', 'd', 'P', 'S', 'F', 't', 'o', 'L', 'v', 'R', 'T', 's',
-]);
-
-const DB_SAFE_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
-  'a', 'A', 'b', 'B', 'E', 'g', 'G', 'H', 'l', 'n', 'N', 'q', 'r', 'V', 'w', 'W', 'x', 'X', 'z', '1',
-]);
-
-const DB_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
-  '--echo-all', '--echo-errors', '--echo-hidden', '--echo-queries', '--no-align', '--expanded',
-  '--html', '--csv', '--json', '--tuples-only', '--quiet', '--single-transaction', '--single-step',
-  '--no-psqlrc', '--no-readline', '--no-password', '--password', '--version', '--help',
-  '--batch', '--raw', '--silent', '--skip-column-names', '--column-names', '--table', '--vertical',
-  '--compress', '--force', '--auto-rehash', '--skip-auto-rehash', '--readonly', '--bail', '--header',
-  '--noheader', '--list', '--line', '--markdown', '--box', '--tabs', '--ascii', '--readonly',
-]);
-
-const REDIS_CLI_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  '-h', '-p', '-s', '-a', '--pass', '--user', '-u', '--uri', '-n', '-r', '-i', '-d', '-D', '-3',
-  '-X', '--rdb', '--pipe-timeout', '--cacert', '--cacertdir', '--cert', '--key', '--sni',
-  '--pattern', '--memkeys-samples', '--ldb-sync-mode', '--cluster', '--count', '--scan-count',
-  '--tls-ciphers', '--tls-ciphersuites', '--quoted-input', '--eval-ldb',
-]);
-
-const REDIS_CLI_SAFE_BOOL_FLAGS: ReadonlySet<string> = new Set([
-  '-c', '-x', '--raw', '--no-raw', '--csv', '--stat', '--latency', '--latency-history',
-  '--latency-dist', '--lru-test', '--slave', '--replica', '--scan', '--bigkeys', '--memkeys',
-  '--hotkeys', '--tls', '--insecure', '--askpass', '--no-auth-warning', '--verbose', '--help',
-  '--version', '-v', '--resp3', '-2',
-]);
-
-const SQL_SCRIPT_INCLUDE_RE = /(?:^|[\r\n;])\s*(?:\\i[r]?\s+|\.read\s+|source\s+|\\\.\s+)|\bload\s*\(/i;
+function isDbSqlExecFlag(p: string, flagName: string): boolean {
+  if (p === 'sqlite3') return flagName === '-cmd' || flagName === '--cmd';
+  if (p === 'duckdb') return flagName === '-cmd' || flagName === '--cmd' || flagName === '-c' || flagName === '--command';
+  if (p === 'psql') return flagName === '-c' || flagName === '--command';
+  if (p === 'mysql' || p === 'mariadb') return flagName === '-e' || flagName === '--execute' || flagName === '--init-command';
+  return DB_SQL_OR_EXEC_VALUE_FLAGS.has(flagName);
+}
 
 function normalizeDbArgTokenForUnrecoverableCheck(token: string): string {
   if (token.startsWith('--')) {
@@ -342,21 +328,21 @@ function inspectInlineSqlForIncludes(
   ctx?: DbUnrecoverableInspectContext,
 ): string | undefined {
   if (p === 'sqlite3' || p === 'duckdb') {
-    for (const m of sqlText.matchAll(/(?:^|[\r\n])\s*\.read(?:\s+([^\r\n]+)|(?=$|[\r\n]))/gi)) {
+    for (const m of sqlText.matchAll(SQLITE_READ_DOT_RE)) {
       const target = m[1]?.trim();
       const hit = inspectDbScriptFile(p, target, unresolved, ctx);
       if (hit) return hit;
     }
   }
   if (p === 'psql') {
-    for (const m of sqlText.matchAll(/(?:^|[\r\n])\s*\\i[r]?(?:\s+([^\r\n]+)|(?=$|[\r\n]))/gi)) {
+    for (const m of sqlText.matchAll(PSQL_INCLUDE_RE)) {
       const target = m[1]?.trim();
       const hit = inspectDbScriptFile(p, target, unresolved, ctx);
       if (hit) return hit;
     }
   }
   if (p === 'mysql' || p === 'mariadb' || p === 'cqlsh') {
-    for (const m of sqlText.matchAll(/(?:^|[\r\n;])\s*(?:source\s+|\\\.\s*)([^\r\n;]+)/gi)) {
+    for (const m of sqlText.matchAll(MYSQL_INCLUDE_RE)) {
       const target = m[1]?.trim();
       const hit = inspectDbScriptFile(p, target, unresolved, ctx);
       if (hit) return hit;
@@ -538,9 +524,9 @@ export function checkDbClientUnrecoverableExpanded(
         }
 
         const isScriptFileLongPrefix =
-          matchLongOpt(v, '--file', 4) !== null
+          (p !== 'mysql' && p !== 'mariadb' && matchLongOpt(v, '--file', 4) !== null)
           || matchLongOpt(v, '--input-file', 5) !== null;
-        if (DB_SCRIPT_FILE_FLAGS.has(flagName) || isScriptFileLongPrefix) {
+        if (isDbScriptFileFlag(p, flagName) || isScriptFileLongPrefix) {
           if (eq > 0) {
             const hit = inspectDbScriptFile(p, v.slice(eq + 1), item.unresolved, ctx);
             if (hit) return hit;
@@ -555,10 +541,10 @@ export function checkDbClientUnrecoverableExpanded(
 
         const isSqlExecLongPrefix =
           matchLongOpt(v, '--command', 4) !== null
-          || matchLongOpt(v, '--execute', 4) !== null
+          || (p !== 'psql' && matchLongOpt(v, '--execute', 4) !== null)
           || matchLongOpt(v, '--eval', 4) !== null
           || matchLongOpt(v, '--query', 4) !== null;
-        if (DB_SQL_OR_EXEC_VALUE_FLAGS.has(flagName) || isSqlExecLongPrefix) {
+        if (isDbSqlExecFlag(p, flagName) || isSqlExecLongPrefix) {
           if (eq > 0) {
             if (item.unresolved) return `unrecoverable or dynamic database statement via "${p}"`;
             const incHit = inspectInlineSqlForIncludes(p, v.slice(eq + 1), false, ctx);
@@ -575,7 +561,15 @@ export function checkDbClientUnrecoverableExpanded(
           continue;
         }
 
-        if (DB_NON_SQL_VALUE_FLAGS.has(flagName)) {
+        if (isSqliteLike && SQLITE_TWO_ARG_VALUE_FLAGS.has(flagName)) {
+          if (eq < 0) {
+            i += Math.min(2, Math.max(0, combo.length - 1 - i));
+          }
+          continue;
+        }
+
+        const clientNonSqlValueFlags = getDbClientNonSqlValueFlags(p);
+        if (clientNonSqlValueFlags.has(flagName)) {
           if (eq < 0 && i + 1 < combo.length) {
             i += 1;
           }
@@ -585,10 +579,12 @@ export function checkDbClientUnrecoverableExpanded(
         // Short-flag cluster scanning (e.g. `psql -Xf drop.sql`, `mysql -Be "source x.sql"`),
         // skipping SQLite/DuckDB which use single-dash multi-letter option names (`-batch`, `-csv`).
         if (!isSqliteLike && !v.startsWith('--') && v.length > 2) {
+          const clientShortValChars = getDbClientNonSqlShortValueChars(p);
+          const clientSafeBoolShorts = getDbClientSafeBoolShortChars(p);
           for (let pos = 1; pos < v.length; pos += 1) {
             const ch = v[pos]!;
             const rem = v.slice(pos + 1);
-            if (ch === 'f' || (ch === 'i' && p === 'sqlcmd')) {
+            if ((ch === 'f' && p !== 'mysql' && p !== 'mariadb') || (ch === 'i' && p === 'sqlcmd')) {
               if (rem.length > 0) {
                 const hit = inspectDbScriptFile(p, rem, item.unresolved, ctx);
                 if (hit) return hit;
@@ -600,7 +596,11 @@ export function checkDbClientUnrecoverableExpanded(
               }
               break;
             }
-            if (ch === 'c' || ch === 'e' || ch === 'q' || ch === 'Q') {
+            const isExecShortChar =
+              (p === 'psql' && ch === 'c')
+              || ((p === 'mysql' || p === 'mariadb') && ch === 'e')
+              || (p !== 'psql' && p !== 'mysql' && p !== 'mariadb' && (ch === 'c' || ch === 'e' || ch === 'q' || ch === 'Q'));
+            if (isExecShortChar) {
               if (rem.length > 0) {
                 if (item.unresolved) return `unrecoverable or dynamic database statement via "${p}"`;
                 const incHit = inspectInlineSqlForIncludes(p, rem, false, ctx);
@@ -616,11 +616,11 @@ export function checkDbClientUnrecoverableExpanded(
               }
               break;
             }
-            if (DB_NON_SQL_SHORT_VALUE_CHARS.has(ch)) {
+            if (clientShortValChars.has(ch)) {
               if (rem.length === 0 && i + 1 < combo.length) i += 1;
               break;
             }
-            if (!DB_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+            if (!clientSafeBoolShorts.has(ch)) {
               if (rem.length === 0) prevFlagCouldTakeValue = true;
               break;
             }
@@ -631,13 +631,8 @@ export function checkDbClientUnrecoverableExpanded(
         if (item.unresolved) {
           return `unrecoverable or dynamic database statement via "${p}"`;
         }
-        if (eq < 0 && !DB_SAFE_BOOL_LONG_FLAGS.has(flagName)) {
-          if (v.startsWith('--') || v.length === 2) {
-            const shortChar = v.length === 2 ? v[1]! : '';
-            if (v.startsWith('--') || !DB_SAFE_BOOL_SHORT_CHARS.has(shortChar)) {
-              prevFlagCouldTakeValue = true;
-            }
-          }
+        if (eq < 0 && !isDbClientSafeBoolFlag(p, flagName)) {
+          prevFlagCouldTakeValue = true;
         }
         continue;
       }

@@ -251,7 +251,7 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
                 type="button"
                 className="gv-btn"
                 disabled={disabled || !activeSessionId}
-                onClick={() => void runRpc('session.contextEdit (list)', () => client!.call('session.contextEdit', {
+                onClick={() => void runRpc('session.contextEdit (list)', () => callWithStepUp('session.contextEdit', {
                   sessionId: activeSessionId!,
                   action: 'list',
                 }))}

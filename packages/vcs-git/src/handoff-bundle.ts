@@ -755,6 +755,9 @@ export async function captureWorkingTreeSnapshot(
   if (!lsRes.ok) {
     throw new Error(`Failed to list untracked files: ${lsRes.stderr || lsRes.stdout}`);
   }
+  if (lsRes.truncated) {
+    throw new Error('Failed to list untracked files: output exceeded maximum buffer limit and was truncated');
+  }
 
   const skippedPaths: Array<{ readonly path: string; readonly reason: string }> = [];
   const rawUntracked: Array<{ readonly path: string; readonly bytes: Buffer; readonly mode: number }> = [];
@@ -846,6 +849,7 @@ export async function captureWorkingTreeSnapshot(
 
   // Also scan any staged or unstaged binary/NUL-byte tracked files that `git diff` elides as "Binary files differ".
   const scanBinaryTrackedDiff = async (cached: boolean): Promise<void> => {
+    const scope = cached ? 'staged' : 'unstaged';
     const numstatRes = await runHardenedBundleGit(
       safeCwd,
       cached
@@ -853,11 +857,29 @@ export async function captureWorkingTreeSnapshot(
         : ['diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv'],
       { ...opts, maxOutputBytes: maxPatchBytes },
     );
-    if (!numstatRes.ok) return;
-    for (const entry of numstatRes.stdout.split('\0')) {
-      if (!entry.startsWith('-\t-\t')) continue;
-      const rel = entry.slice(4);
-      if (!rel) continue;
+    if (!numstatRes.ok) {
+      throw new HandoffSecretDetectedError(
+        `Refused to capture working-tree snapshot: failed to inspect ${scope} binary diff manifest for secret scanning`,
+      );
+    }
+    if (numstatRes.truncated) {
+      throw new HandoffSecretDetectedError(
+        `Refused to capture working-tree snapshot: ${scope} binary diff manifest exceeded secret-scan limit (${maxPatchBytes})`,
+      );
+    }
+    const tokens = numstatRes.stdout.split('\0');
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (!tok) continue;
+      const parts = tok.split('\t');
+      if (parts.length < 3) continue;
+      let rel = parts.slice(2).join('\t');
+      if (rel === '' && i + 2 < tokens.length) {
+        // Rename/copy record in `-z` format: `ADD\tDEL\t\0OLD\0NEW\0`
+        rel = tokens[i + 2] ?? '';
+        i += 2;
+      }
+      if (parts[0] !== '-' || parts[1] !== '-' || !rel) continue;
       let rawBytes: Buffer | undefined;
       if (cached) {
         const blobRes = await runHardenedBundleGit(
@@ -865,20 +887,30 @@ export async function captureWorkingTreeSnapshot(
           ['show', `:${rel}`],
           { ...opts, maxOutputBytes: maxPatchBytes },
         );
+        if (blobRes.truncated) {
+          throw new HandoffSecretDetectedError(
+            `Refused to capture working-tree snapshot: binary staged file "${rel}" exceeded secret-scan limit (${maxPatchBytes})`,
+          );
+        }
         if (blobRes.ok) {
           rawBytes = Buffer.from(blobRes.stdout, 'utf8');
         }
       } else {
-        try {
-          const abs = resolve(realCwd, rel);
-          if (isPathInsideDir(abs, realCwd)) {
-            const st = lstatOrNull(abs);
-            if (st !== null && !st.isSymbolicLink() && st.isFile() && st.size <= maxPatchBytes) {
+        const abs = resolve(realCwd, rel);
+        if (isPathInsideDir(abs, realCwd)) {
+          const st = lstatOrNull(abs);
+          if (st !== null && !st.isSymbolicLink() && st.isFile()) {
+            if (st.size > maxPatchBytes) {
+              throw new HandoffSecretDetectedError(
+                `Refused to capture working-tree snapshot: binary unstaged file "${rel}" exceeded maxPatchBytes (${maxPatchBytes}) and could not be secret-scanned`,
+              );
+            }
+            try {
               rawBytes = readFileSync(abs);
+            } catch {
+              // ignore unreadable working tree entry
             }
           }
-        } catch {
-          // ignore unreadable working tree entry
         }
       }
       if (!rawBytes) continue;
@@ -887,7 +919,7 @@ export async function captureWorkingTreeSnapshot(
         secretsDetected = true;
         if (!opts?.scrubOnSecretFallback) {
           throw new HandoffSecretDetectedError(
-            `Refused to capture working-tree snapshot: secret material detected in binary ${cached ? 'staged' : 'unstaged'} file "${rel}"`,
+            `Refused to capture working-tree snapshot: secret material detected in binary ${scope} file "${rel}"`,
           );
         }
       }

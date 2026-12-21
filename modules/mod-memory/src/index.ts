@@ -1216,8 +1216,8 @@ export class MemoryStore {
     return res;
   }
 
-  ingestReplicatedTombstone(tombstone: ReplicatedMemoryTombstone): MemoryReplicationIngestResult {
-    return ingestReplicatedTombstoneIntoDb(this.db, tombstone, { vec0Available: this.vec0Available });
+  ingestReplicatedTombstone(tombstone: ReplicatedMemoryTombstone, options?: { readonly authenticatedSenderId?: string | undefined }): MemoryReplicationIngestResult {
+    return ingestReplicatedTombstoneIntoDb(this.db, tombstone, { ...options, vec0Available: this.vec0Available });
   }
 
   recordInjected(ids: readonly string[], now = Date.now()): void {

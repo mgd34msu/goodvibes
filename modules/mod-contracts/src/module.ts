@@ -30,6 +30,7 @@ import {
   isSafeGitBranchName,
 } from './git-helpers.ts';
 import {
+  buildHostExportRedactionContext,
   isFixRoundBudgetExhausted,
   isTerminalContractStatus,
   sanitizeContractDetailForPeer,
@@ -182,6 +183,7 @@ export function createContractsModule(
         getBoard: () => { assertActive(); return getBoard(); },
         isPeer,
         isAdmin: options?.isAdminCaller,
+        shouldStripHostPaths: shouldStripPaths,
         judgmentPort: options?.judgmentPort,
         screenUntrustedContent: options?.screenUntrustedContent,
         exposure: options?.exposure,
@@ -214,7 +216,7 @@ export function createContractsModule(
           const contracts = assertActive().listContracts(p?.limit ?? 100);
           return {
             contracts: shouldStripPaths()
-              ? (redactValue(contracts, 'export') as WorkContractRecord[])
+              ? (redactValue(contracts, 'export', buildHostExportRedactionContext(options?.declaredSecrets?.())) as WorkContractRecord[])
               : contracts,
           };
         },
@@ -227,7 +229,7 @@ export function createContractsModule(
         handler: async (p) => {
           const d = assertActive().getContractDetail(p.contractId);
           if (!d) throw new Error(`Contract not found: ${p.contractId}`);
-          return shouldStripPaths() ? sanitizeContractDetailForPeer(d) : d;
+          return shouldStripPaths() ? sanitizeContractDetailForPeer(d, options?.declaredSecrets?.()) : d;
         },
       });
       ctx.registerRpc({
@@ -260,7 +262,9 @@ export function createContractsModule(
           const eng = assertActive();
           const checks = eng.listChecks(p.contractId, p.limit ?? 50);
           return {
-            checks: shouldStripPaths() ? (redactValue(checks, 'export') as ContractCheckReceipt[]) : checks,
+            checks: shouldStripPaths()
+              ? (redactValue(checks, 'export', buildHostExportRedactionContext(options?.declaredSecrets?.())) as ContractCheckReceipt[])
+              : checks,
             needsRecheckForPolicy: eng.needsRecheckForPolicy(p.contractId),
           };
         },
@@ -273,7 +277,7 @@ export function createContractsModule(
         handler: async (p) => {
           const proofs = assertActive().listProofs(p.contractId, p.limit ?? 50);
           return {
-            proofs: shouldStripPaths() ? sanitizeProofsForPeer(proofs) : proofs,
+            proofs: shouldStripPaths() ? sanitizeProofsForPeer(proofs, options?.declaredSecrets?.()) : proofs,
           };
         },
       });
@@ -1402,7 +1406,7 @@ export function createContractsModule(
                 isError: true,
               };
             }
-            const list = redactValue(eng.listContracts(parsed.limit ?? 20, projectId), 'export') as WorkContractRecord[];
+            const list = redactValue(eng.listContracts(parsed.limit ?? 20, projectId), 'export', buildHostExportRedactionContext(options?.declaredSecrets?.())) as WorkContractRecord[];
             return { output: JSON.stringify(list, null, 2), detail: `${list.length} contracts` };
           }
           const list = eng.listContracts(parsed.limit ?? 20);

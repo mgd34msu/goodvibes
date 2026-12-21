@@ -1,8 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { detectBubblewrapPath, detectLandlockBackend } from '@goodvibes/sandbox';
+import { createBundleCapabilityGuard } from './plugins/bundles.ts';
+import { defaultHostExec } from './plugins/confinement.ts';
 import {
   buildUstarTar,
   installVerifiedBundle,
@@ -993,6 +996,49 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('defaultHostExec enforces readOnlyCwd when filesystem.write capability is withheld', async () => {
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'gv-plugin-exec-ro-')));
+    try {
+      const ctx = {
+        callbacks: {},
+        getEffectiveWorkspaceRoot: () => ws,
+        isOsContainmentRequired: () => false,
+      };
+      const roGuard = createBundleCapabilityGuard('ro-exec-plugin', { runtime: ['shell.exec'], tools: [], hooks: [], configDomains: [], channels: [] });
+      const rwGuard = createBundleCapabilityGuard('rw-exec-plugin', { runtime: ['shell.exec', 'filesystem.write'], tools: [], hooks: [], configDomains: [], channels: [] });
+
+      // Reading workspace works without filesystem.write
+      const readRes = await defaultHostExec(ctx, 'ro-exec-plugin', roGuard, 'sh', ['-c', 'pwd']);
+      expect(readRes.exitCode).toBe(0);
+
+      if (detectBubblewrapPath() || detectLandlockBackend()) {
+        // Without filesystem.write, OS containment mounts cwd read-only so file creation fails
+        const roWriteRes = await defaultHostExec(
+          ctx,
+          'ro-exec-plugin',
+          roGuard,
+          'sh',
+          ['-c', 'touch blocked.txt'],
+        );
+        expect(roWriteRes.exitCode).not.toBe(0);
+        expect(existsSync(join(ws, 'blocked.txt'))).toBe(false);
+
+        // With filesystem.write granted, file creation inside workspace succeeds
+        const rwWriteRes = await defaultHostExec(
+          ctx,
+          'rw-exec-plugin',
+          rwGuard,
+          'sh',
+          ['-c', 'touch allowed.txt'],
+        );
+        expect(rwWriteRes.exitCode).toBe(0);
+        expect(existsSync(join(ws, 'allowed.txt'))).toBe(true);
+      }
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
     }
   });
 });

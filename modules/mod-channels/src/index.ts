@@ -87,9 +87,9 @@ function parseTelegramTarget(rawTarget: string): {
     ...(rawSenders.length > 0 ? { allowedSenderIds: rawSenders } : {}),
   };
 }
-const EXTERNAL_URL_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+const EXTERNAL_URL_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:(?!(?:https?|ircs):\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
-const URL_SECRET_KEYS = new Set(['NTFY_SERVER_URL', 'HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL', 'MATRIX_HOMESERVER_URL', 'MATTERMOST_SERVER_URL', 'TEAMS_SERVICE_URL', 'channels.target.origin:matrix', 'channels.target.origin:mattermost', 'channels.target.origin:teams']);
+const URL_SECRET_KEYS = new Set(['NTFY_SERVER_URL', 'HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL', 'MATRIX_HOMESERVER_URL', 'MATTERMOST_SERVER_URL', 'TEAMS_SERVICE_URL', 'IRC_SERVER_URL', 'channels.target.origin:matrix', 'channels.target.origin:mattermost', 'channels.target.origin:teams', 'channels.target.origin:irc']);
 
 function isUnresolvedSecretRef(value: string, isUrlKey = false): boolean {
   if (/[\r\n\0]/.test(value)) return true;

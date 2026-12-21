@@ -17,10 +17,12 @@ const MAX_PDF_PAGES = 200;
 const MAX_PDF_TOTAL_INFLATED_BYTES = 24 * 1024 * 1024;
 const MAX_PDF_INFLATE_RATIO = 100;
 const MAX_PDF_CONTENT_REFS_PER_PAGE = 256;
+const MAX_PDF_TOTAL_EXTRACTED_CHARS = 8 * 1024 * 1024;
+const MAX_PDF_TOTAL_LINES = 50_000;
 const MAX_TABLE_ROWS = 500;
 const MAX_TABLE_COLS = 64;
 
-class DocumentSafetyLimitError extends Error {
+export class DocumentSafetyLimitError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'DocumentSafetyLimitError';
@@ -508,8 +510,26 @@ function decodePdfHexString(hex: string): string {
   return out;
 }
 
-function extractTextLinesFromPdfContent(content: string): string[] {
+function extractTextLinesFromPdfContent(
+  content: string,
+  maxLines = MAX_PDF_TOTAL_LINES,
+  maxChars = MAX_PDF_TOTAL_EXTRACTED_CHARS,
+): string[] {
   const lines: string[] = [];
+  let totalChars = 0;
+  const pushBoundedLine = (raw: string): void => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    totalChars += trimmed.length;
+    if (lines.length + 1 > maxLines) {
+      throw new DocumentSafetyLimitError(`PDF extracted line count exceeds safety limit (${maxLines} lines)`);
+    }
+    if (totalChars > maxChars) {
+      throw new DocumentSafetyLimitError(`PDF extracted text exceeds safety limit (${maxChars} chars)`);
+    }
+    lines.push(trimmed);
+  };
+
   const btRe = /\bBT\b([\s\S]*?)\bET\b/g;
   for (const btMatch of content.matchAll(btRe)) {
     const block = btMatch[1] ?? '';
@@ -540,19 +560,25 @@ function extractTextLinesFromPdfContent(content: string): string[] {
           i += 1;
         }
         currentLine += decodePdfLiteralString(lit);
+        if (totalChars + currentLine.length > maxChars) {
+          throw new DocumentSafetyLimitError(`PDF extracted text exceeds safety limit (${maxChars} chars)`);
+        }
         continue;
       }
       if (ch === '<' && block[i + 1] !== '<') {
         const end = block.indexOf('>', i + 1);
         if (end > i) {
           currentLine += decodePdfHexString(block.slice(i + 1, end));
+          if (totalChars + currentLine.length > maxChars) {
+            throw new DocumentSafetyLimitError(`PDF extracted text exceeds safety limit (${maxChars} chars)`);
+          }
           i = end + 1;
           continue;
         }
       }
       if (block.startsWith('T*', i) || block.startsWith('Td', i) || block.startsWith('TD', i)) {
         if (currentLine.trim()) {
-          lines.push(currentLine.trim());
+          pushBoundedLine(currentLine);
           currentLine = '';
         }
         i += 2;
@@ -561,7 +587,7 @@ function extractTextLinesFromPdfContent(content: string): string[] {
       i += 1;
     }
     if (currentLine.trim()) {
-      lines.push(currentLine.trim());
+      pushBoundedLine(currentLine);
     }
   }
   return lines;
@@ -608,17 +634,19 @@ export async function parsePdfDocument(bytes: Uint8Array): Promise<ParsedPdfDocu
     objects.set(num, { dict: rawBody });
   }
 
-  const decodedStreamCache = new Map<number, string>();
+  const extractedLinesCache = new Map<number, readonly string[]>();
   let totalInflatedBytes = 0;
 
-  const decodeStream = async (objNum: number): Promise<string> => {
-    const cached = decodedStreamCache.get(objNum);
+  const decodeStreamLines = async (objNum: number): Promise<readonly string[]> => {
+    const cached = extractedLinesCache.get(objNum);
     if (cached !== undefined) return cached;
     const obj = objects.get(objNum);
     if (!obj?.streamBytes) {
-      decodedStreamCache.set(objNum, '');
-      return '';
+      const empty: readonly string[] = [];
+      extractedLinesCache.set(objNum, empty);
+      return empty;
     }
+    let contentStr: string;
     if (/\/Filter\s*(?:\[\s*)?\/FlateDecode\b/.test(obj.dict)) {
       const remainingBudget = MAX_PDF_TOTAL_INFLATED_BYTES - totalInflatedBytes;
       if (remainingBudget <= 0) {
@@ -634,8 +662,9 @@ export async function parsePdfDocument(bytes: Uint8Array): Promise<ParsedPdfDocu
         if (err instanceof DocumentSafetyLimitError) {
           throw err;
         }
-        decodedStreamCache.set(objNum, '');
-        return '';
+        const empty: readonly string[] = [];
+        extractedLinesCache.set(objNum, empty);
+        return empty;
       }
       if (inflated.byteLength / Math.max(1, obj.streamBytes.byteLength) > MAX_PDF_INFLATE_RATIO) {
         throw new DocumentSafetyLimitError(
@@ -648,15 +677,21 @@ export async function parsePdfDocument(bytes: Uint8Array): Promise<ParsedPdfDocu
           `PDF total decompressed size exceeds safety limit (${MAX_PDF_TOTAL_INFLATED_BYTES} bytes)`,
         );
       }
-      const decoded = new TextDecoder('latin1').decode(inflated);
-      decodedStreamCache.set(objNum, decoded);
-      return decoded;
+      contentStr = new TextDecoder('latin1').decode(inflated);
+    } else {
+      contentStr = new TextDecoder('latin1').decode(obj.streamBytes);
     }
-    const plain = new TextDecoder('latin1').decode(obj.streamBytes);
-    decodedStreamCache.set(objNum, plain);
-    return plain;
+    const lines = extractTextLinesFromPdfContent(
+      contentStr,
+      MAX_PDF_TOTAL_LINES,
+      MAX_PDF_TOTAL_EXTRACTED_CHARS,
+    );
+    extractedLinesCache.set(objNum, lines);
+    return lines;
   };
 
+  let totalExtractedChars = 0;
+  let totalExtractedLines = 0;
   const pages: ParsedPdfPage[] = [];
   for (const [, obj] of objects) {
     if (pages.length >= MAX_PDF_PAGES) break;
@@ -673,24 +708,43 @@ export async function parsePdfDocument(bytes: Uint8Array): Promise<ParsedPdfDocu
     }
 
     const contentRefs: number[] = [];
+    const seenPageRefs = new Set<number>();
     const singleRef = /\/Contents\s+(\d+)\s+\d+\s+R/.exec(obj.dict);
     if (singleRef?.[1]) {
-      contentRefs.push(Number.parseInt(singleRef[1], 10));
+      const refNum = Number.parseInt(singleRef[1], 10);
+      seenPageRefs.add(refNum);
+      contentRefs.push(refNum);
     } else {
       const arrayRef = /\/Contents\s*\[([\s\S]*?)\]/.exec(obj.dict);
       if (arrayRef?.[1]) {
         for (const r of arrayRef[1].matchAll(/(\d+)\s+\d+\s+R/g)) {
           if (contentRefs.length >= MAX_PDF_CONTENT_REFS_PER_PAGE) break;
-          if (r[1]) contentRefs.push(Number.parseInt(r[1], 10));
+          if (!r[1]) continue;
+          const refNum = Number.parseInt(r[1], 10);
+          if (seenPageRefs.has(refNum)) continue;
+          seenPageRefs.add(refNum);
+          contentRefs.push(refNum);
         }
       }
     }
 
     const pageLines: string[] = [];
     for (const refNum of contentRefs) {
-      const contentStr = await decodeStream(refNum);
-      if (contentStr) {
-        pageLines.push(...extractTextLinesFromPdfContent(contentStr));
+      const streamLines = await decodeStreamLines(refNum);
+      for (const line of streamLines) {
+        totalExtractedLines += 1;
+        totalExtractedChars += line.length;
+        if (totalExtractedLines > MAX_PDF_TOTAL_LINES) {
+          throw new DocumentSafetyLimitError(
+            `PDF total extracted line count exceeds safety limit (${MAX_PDF_TOTAL_LINES} lines)`,
+          );
+        }
+        if (totalExtractedChars > MAX_PDF_TOTAL_EXTRACTED_CHARS) {
+          throw new DocumentSafetyLimitError(
+            `PDF total extracted text exceeds safety limit (${MAX_PDF_TOTAL_EXTRACTED_CHARS} chars)`,
+          );
+        }
+        pageLines.push(line);
       }
     }
     pages.push({
@@ -702,7 +756,11 @@ export async function parsePdfDocument(bytes: Uint8Array): Promise<ParsedPdfDocu
   }
 
   if (pages.length === 0) {
-    const fallbackLines = extractTextLinesFromPdfContent(latin1);
+    const fallbackLines = extractTextLinesFromPdfContent(
+      latin1,
+      MAX_PDF_TOTAL_LINES,
+      MAX_PDF_TOTAL_EXTRACTED_CHARS,
+    );
     pages.push({
       pageNumber: 1,
       width: 612,

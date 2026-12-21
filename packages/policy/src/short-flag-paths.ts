@@ -1,5 +1,5 @@
 const SHORT_FLAG_PATH_LETTERS = new Set([
-  'C', 'f', 'K', 'F', 'o', 'i', 'T', 'd', 'I', 'R', 'r', 'D', 'w', 't', 'O', 'P',
+  'C', 'f', 'K', 'F', 'o', 'i', 'T', 'd', 'I', 'R', 'r', 'D', 'w', 't', 'O', 'P', 'b', 'c', 'E',
 ]);
 
 /**
@@ -32,16 +32,16 @@ export function extractAttachedShortFlagPaths(tok: string): string[] {
   const scanLimit = Math.min(tok.length - 1, 16);
   for (let idx = 1; idx < scanLimit; idx += 1) {
     const ch = tok[idx]!;
-    if (!/[a-zA-Z]/.test(ch)) break;
+    if (!/[a-zA-Z0-9]/.test(ch)) break;
     if (SHORT_FLAG_PATH_LETTERS.has(ch)) {
       push(tok.slice(idx + 1));
     }
   }
-  const trailingPathMatch = /^-[a-zA-Z]+([/~$@<].*|\.\.?[\\/].*)$/.exec(tok);
+  const trailingPathMatch = /^-[a-zA-Z0-9]+([/~$@<].*|\.\.?[\\/].*)$/.exec(tok);
   if (trailingPathMatch?.[1]) {
     push(trailingPathMatch[1]);
   }
-  const winTrailingMatch = /^-[a-zA-Z]+([A-Za-z]:[\\/].*|\\\\.*|\/\/.*)$/.exec(tok);
+  const winTrailingMatch = /^-[a-zA-Z0-9]+([A-Za-z]:[\\/].*|\\\\.*|\/\/.*)$/.exec(tok);
   if (winTrailingMatch?.[1]) {
     push(winTrailingMatch[1]);
   }

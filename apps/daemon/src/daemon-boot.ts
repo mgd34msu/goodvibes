@@ -48,7 +48,7 @@ import {
   requestPrincipalStorage,
   withKeyedLock,
 } from './auth-principals.ts';
-import { applyNonOwnerSessionInputPosture } from './non-owner-posture.ts';
+import { applyNonOwnerPostureAndReclamp } from './non-owner-posture.ts';
 import { DaemonAutoUpdater } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
 import { createDaemonClusterBridges } from './cluster-bridges.ts';
@@ -1204,8 +1204,8 @@ export function createDaemonFleetCoordinator(deps: {
         }
         assertSessionTurnDriverAllowed(sess);
         const caller = requestPrincipalStorage.getStore();
-        const isNonOwnerCaller = applyNonOwnerSessionInputPosture(
-          { exposure, policy, markPeerExposed, narrowSessionCeiling },
+        const isNonOwnerCaller = applyNonOwnerPostureAndReclamp(
+          { sink, engine, policy, exposure, isPeerExposed, markPeerExposed, narrowSessionCeiling },
           targetSessionId,
           caller,
           'fleet.steer',

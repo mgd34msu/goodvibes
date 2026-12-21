@@ -20,7 +20,11 @@ export interface OidcStatusSnapshot {
 export function buildOidcStartUrl(daemonUrl: string, startPath = '/api/auth/oidc/start'): string | null {
   const validated = validateDaemonWsUrl(daemonUrl);
   if (!validated.ok) return null;
-  const cleanPath = startPath.startsWith('/') ? startPath : `/${startPath}`;
+  const trimmedPath = startPath.trim();
+  if (!trimmedPath || trimmedPath.startsWith('//') || trimmedPath.startsWith('/\\') || /[\x00-\x1f\x7f\\]/.test(trimmedPath)) {
+    return null;
+  }
+  const cleanPath = trimmedPath.startsWith('/') ? trimmedPath : `/${trimmedPath}`;
   return `${validated.httpBaseUrl}${cleanPath}`;
 }
 

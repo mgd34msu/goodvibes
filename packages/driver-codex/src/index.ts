@@ -10,6 +10,7 @@ import {
   buildNonOwnerPartyEnv,
   createStderrRingBuffer,
   drainStream,
+  evaluateReadOnlyWorkspaceRootDeny,
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
   hasHarnessWritePayload,
@@ -142,7 +143,11 @@ export class CodexAgentDriver implements AgentDriver {
     cwd: string,
     sandboxPolicy?: SpawnSandboxPolicy,
     turnInputParty?: DriverSessionOptions['turnInputParty'],
-    workspaceBinds?: { readonly roRoots: readonly string[]; readonly rwRoots: readonly string[] },
+    workspaceBinds?: {
+      readonly roRoots: readonly string[];
+      readonly rwRoots: readonly string[];
+      readonly primaryReadOnly?: boolean | undefined;
+    },
   ): CodexSubprocessLike {
     const bin = this.options.binaryPath ?? resolveHarnessBinary('codex', { env: this.options.env }) ?? 'codex';
     const sourceEnv = this.options.env ?? process.env;
@@ -173,6 +178,7 @@ export class CodexAgentDriver implements AgentDriver {
       sandboxPolicy: effectiveSandboxPolicy,
       boundary: requireOsContainment ? 'required' : 'host-allowed',
       isolateNetwork: false,
+      ...(workspaceBinds?.primaryReadOnly ? { readOnlyCwd: true } : {}),
       extraRoBinds: mergedRoBinds,
       extraRwBinds: mergedRwBinds,
     });
@@ -703,16 +709,29 @@ export class CodexAgentDriver implements AgentDriver {
           writeMsg({ jsonrpc: '2.0', id, result: { decision: 'decline' } });
           return;
         }
+        const approvalKind: 'command' | 'file-change' | 'permissions' =
+          isPerm ? 'permissions' : effectiveRiskClass === 'write' ? 'file-change' : 'command';
         const extracted = extractHarnessApprovalTargets({
           toolName,
           riskClass: effectiveRiskClass,
-          kind: isPerm ? 'permissions' : effectiveRiskClass === 'write' ? 'file-change' : 'command',
+          kind: approvalKind,
           rawInput: params,
         });
         const command = extracted.primaryCommand;
         const targetPaths = [...extracted.targetPaths];
         const unverifiableReason = extracted.unverifiableReason;
-        if (isPlanMode && Boolean(unverifiableReason)) {
+        const effectiveRawInput = (extracted.normalizedRawInput as Record<string, unknown> | undefined) ?? params;
+        const roDenyReason = evaluateReadOnlyWorkspaceRootDeny({
+          readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots,
+          workspaceRoot: sessionOpts.cwd,
+          toolName,
+          riskClass: effectiveRiskClass,
+          kind: approvalKind,
+          targetPaths,
+          rawInput: effectiveRawInput,
+          carriesWritePayload,
+        });
+        if (roDenyReason || (isPlanMode && Boolean(unverifiableReason))) {
           writeMsg({ jsonrpc: '2.0', id, result: { decision: 'decline' } });
           return;
         }
@@ -721,11 +740,11 @@ export class CodexAgentDriver implements AgentDriver {
           toolName,
           // Never downgrade 'write' or 'admin' down to 'exec', and always elevate write-bearing payloads to 'write'.
           riskClass: effectiveRiskClass,
-          kind: isPerm ? 'permissions' : effectiveRiskClass === 'write' ? 'file-change' : 'command',
+          kind: approvalKind,
           summary: command ? `Codex command: ${redactLocalText(command).slice(0, 80)}` : `Codex ${method}`,
           command,
           ...(targetPaths.length > 0 ? { targetPaths } : {}),
-          rawInput: (extracted.normalizedRawInput as Record<string, unknown> | undefined) ?? params,
+          rawInput: effectiveRawInput,
           ...(unverifiableReason ? { unverifiableReason } : {}),
         });
         // Always reply single-use `'accept'` (never `'acceptForSession'`) so GoodVibes PolicyGate
@@ -763,18 +782,41 @@ export class CodexAgentDriver implements AgentDriver {
         const command = extracted.primaryCommand;
         const targetPaths = [...extracted.targetPaths];
         const unverifiableReason = extracted.unverifiableReason;
+        const effectiveRawInput = (extracted.normalizedRawInput as Record<string, unknown> | undefined) ?? params;
+        const userInputKind: 'command' | 'file-change' | 'tool' =
+          extracted.commands.length > 0 ? 'command' : targetPaths.length > 0 ? 'file-change' : 'tool';
+        const roDenyReason = evaluateReadOnlyWorkspaceRootDeny({
+          readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots,
+          workspaceRoot: sessionOpts.cwd,
+          toolName,
+          riskClass: 'write',
+          kind: userInputKind,
+          targetPaths,
+          rawInput: effectiveRawInput,
+          carriesWritePayload: hasHarnessWritePayload(params),
+        });
+        if (roDenyReason) {
+          const answers = Object.create(null) as Record<string, { readonly answers: readonly string[] }>;
+          for (let i = 0; i < questions.length; i += 1) {
+            const qr = asRecord(questions[i]);
+            const qId = typeof qr?.['id'] === 'string' && qr['id'].trim() ? qr['id'].trim() : `q_${i}`;
+            answers[qId] = { answers: ['no'] };
+          }
+          writeMsg({ jsonrpc: '2.0', id, result: { answers } });
+          return;
+        }
         // Preserve 'write' riskClass (never downgrade to 'exec' where benign read-only commands could fast-path).
         const outcome = await evaluateCodexApproval({
           callId: String(params['itemId'] ?? randomUUID()),
           toolName,
           riskClass: 'write',
-          kind: extracted.commands.length > 0 ? 'command' : targetPaths.length > 0 ? 'file-change' : 'tool',
+          kind: userInputKind,
           summary: redactLocalText(
             qTexts.join('; ') || (command ? `Codex user input: ${command}` : 'Codex tool requested confirmation'),
           ).slice(0, 120),
           ...(command ? { command } : {}),
           ...(targetPaths.length > 0 ? { targetPaths } : {}),
-          rawInput: (extracted.normalizedRawInput as Record<string, unknown> | undefined) ?? params,
+          rawInput: effectiveRawInput,
           ...(unverifiableReason ? { unverifiableReason } : {}),
         });
         const answers = Object.create(null) as Record<string, { readonly answers: readonly string[] }>;

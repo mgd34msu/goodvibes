@@ -9,6 +9,7 @@ import type {
   CodemodeRunRecord,
   CodemodeRunStatus,
   DriverId,
+  FleetNodeRecord,
   MessageRecord,
   SessionEvent,
   SessionRecord,
@@ -115,7 +116,14 @@ function rowToSessionWorkspace(r: RawSessionWorkspaceRow): SessionWorkspaceRoot 
   };
 }
 
-export function attachSessionWorkspaceInDb(
+export function assertSessionNotClosedInDb(db: Database, sessionId: string): void {
+  const row = db.query<{ status: string }, [string]>('SELECT status FROM sessions WHERE id = ?').get(sessionId);
+  if (row?.status === 'closed') {
+    throw new Error(`Session "${sessionId}" is closed`);
+  }
+}
+
+function upsertSessionWorkspaceRowInDb(
   db: Database,
   sessionId: string,
   input: Omit<SessionWorkspaceRoot, 'attachedAt'> & { readonly attachedAt?: number | undefined },
@@ -153,8 +161,22 @@ export function attachSessionWorkspaceInDb(
   };
 }
 
-export function detachSessionWorkspaceInDb(db: Database, sessionId: string, path: string): boolean {
+function deleteSessionWorkspaceRowInDb(db: Database, sessionId: string, path: string): boolean {
   return db.query('DELETE FROM session_workspaces WHERE session_id = ? AND path = ?').run(sessionId, path).changes > 0;
+}
+
+export function attachSessionWorkspaceInDb(
+  db: Database,
+  sessionId: string,
+  input: Omit<SessionWorkspaceRoot, 'attachedAt'> & { readonly attachedAt?: number | undefined },
+): SessionWorkspaceRoot {
+  assertSessionNotClosedInDb(db, sessionId);
+  return upsertSessionWorkspaceRowInDb(db, sessionId, input);
+}
+
+export function detachSessionWorkspaceInDb(db: Database, sessionId: string, path: string): boolean {
+  assertSessionNotClosedInDb(db, sessionId);
+  return deleteSessionWorkspaceRowInDb(db, sessionId, path);
 }
 
 export function listSessionWorkspacesInDb(db: Database, sessionId: string): SessionWorkspaceRoot[] {
@@ -194,12 +216,12 @@ export function syncSessionWorkspacesInDb(
 ): void {
   const keepPaths = new Set(roots.map((r) => r.path));
   for (const r of roots) {
-    attachSessionWorkspaceInDb(db, sessionId, r);
+    upsertSessionWorkspaceRowInDb(db, sessionId, r);
   }
   const existing = listSessionWorkspacesInDb(db, sessionId);
   for (const cur of existing) {
     if (!keepPaths.has(cur.path)) {
-      detachSessionWorkspaceInDb(db, sessionId, cur.path);
+      deleteSessionWorkspaceRowInDb(db, sessionId, cur.path);
     }
   }
 }
@@ -267,6 +289,7 @@ function runAtomic<T>(db: Database, fn: () => T): T {
 }
 
 export function suspendTurnInDb(db: Database, input: SuspendTurnInput): TurnSuspensionRecord {
+  assertSessionNotClosedInDb(db, input.sessionId);
   const id = input.id?.trim() || `susp_${randomUUID().slice(0, 12)}`;
   const createdAt = input.createdAt ?? Date.now();
   const payloadJson = input.payloadJson !== undefined
@@ -381,6 +404,7 @@ export function recordTurnSignalInDb(
   db: Database,
   input: RecordTurnSignalInput,
 ): { readonly signal: TurnSignalRecord; readonly deduplicated: boolean } {
+  assertSessionNotClosedInDb(db, input.sessionId);
   const idempotencyKey = input.idempotencyKey?.trim() || undefined;
   const id = input.id?.trim() || `sig_${randomUUID().slice(0, 12)}`;
   const createdAt = input.createdAt ?? Date.now();
@@ -503,6 +527,7 @@ function rowToCodemodeRun(r: RawCodemodeRunRow): CodemodeRunRecord {
 }
 
 export function createCodemodeRunInDb(db: Database, input: CreateCodemodeRunInput): CodemodeRunRecord {
+  assertSessionNotClosedInDb(db, input.sessionId);
   const id = input.id?.trim() || `cm_${randomUUID().slice(0, 12)}`;
   const createdAt = input.createdAt ?? Date.now();
   db.query(`
@@ -529,11 +554,12 @@ export function appendCodemodeJournalEntryInDb(
   input: AppendCodemodeJournalEntryInput,
   secretValues?: readonly string[],
 ): CodemodeJournalEntry {
-  if (input.sessionId !== undefined) {
-    const run = getCodemodeRunInDb(db, input.runId);
-    if (!run || run.sessionId !== input.sessionId) {
-      throw new Error(`Codemode run "${input.runId}" does not belong to session "${input.sessionId}"`);
-    }
+  const run = getCodemodeRunInDb(db, input.runId);
+  if (input.sessionId !== undefined && (!run || run.sessionId !== input.sessionId)) {
+    throw new Error(`Codemode run "${input.runId}" does not belong to session "${input.sessionId}"`);
+  }
+  if (run) {
+    assertSessionNotClosedInDb(db, run.sessionId);
   }
   const createdAt = input.createdAt ?? Date.now();
   const redactedResultJson = redactLocalText(input.resultJson, secretValues);
@@ -836,6 +862,7 @@ export function saveBranchSummaryInDb(
   input: SaveBranchSummaryInput,
   secretValues?: readonly string[],
 ): BranchSummaryRecord {
+  assertSessionNotClosedInDb(db, input.sessionId);
   const id = input.id?.trim() || `bs_${randomUUID().slice(0, 12)}`;
   const createdAt = input.createdAt ?? Date.now();
   const safeSummary = redactLocalText(input.summary, secretValues);
@@ -1189,28 +1216,113 @@ export function rewindSessionMessagesWithBridge(
   return removedCount;
 }
 
+function settleStreamingMessagesForSuspensionInDb(
+  db: Database,
+  sessionId: string,
+  targetState: 'sent' | 'cancelled',
+  secretValues?: readonly string[],
+  now = Date.now(),
+): MessageRecord[] {
+  const rows = db.query<RawMessageRowWithTree, [string]>(
+    "SELECT * FROM messages WHERE session_id = ? AND delivery_state = 'streaming' ORDER BY created_at ASC, rowid ASC",
+  ).all(sessionId);
+  if (rows.length === 0) return [];
+  const selectDeltaEvents = db.query<{ seq: number; payload_json: string }, [string]>(
+    "SELECT seq, payload_json FROM events WHERE session_id = ? AND type IN ('turn.delta', 'turn.thinking_delta')",
+  );
+  const updateEventPayload = db.query('UPDATE events SET payload_json = ? WHERE seq = ?');
+  const updateMsg = db.query('UPDATE messages SET content = ?, thinking = ?, delivery_state = ?, updated_at = ? WHERE id = ?');
+  let cachedDeltaRows: Array<{ seq: number; payload_json: string }> | undefined;
+  const settled: MessageRecord[] = [];
+  for (const r of rows) {
+    const safeContent = redactLocalText(r.content, secretValues);
+    const safeThinking = r.thinking !== null ? redactLocalText(r.thinking, secretValues) : null;
+    if (safeContent !== r.content || (r.thinking !== null && safeThinking !== r.thinking)) {
+      if (!cachedDeltaRows) cachedDeltaRows = selectDeltaEvents.all(sessionId);
+      for (const evRow of cachedDeltaRows) {
+        try {
+          const parsed = JSON.parse(evRow.payload_json) as { turnId?: string; assistantMessageId?: string; delta?: string };
+          if (parsed.assistantMessageId === r.id && (!r.turn_id || parsed.turnId === r.turn_id) && typeof parsed.delta === 'string') {
+            parsed.delta = '[REDACTED]';
+            updateEventPayload.run(JSON.stringify(parsed), evRow.seq);
+          }
+        } catch {
+          // ignore malformed row
+        }
+      }
+    }
+    updateMsg.run(safeContent, safeThinking, targetState, now, r.id);
+    settled.push(rowToMessageWithTree({ ...r, content: safeContent, thinking: safeThinking, delivery_state: targetState, updated_at: now }));
+  }
+  return settled;
+}
+
+export function buildFleetTransitionEventInDb(
+  db: Database,
+  sessionId: string,
+  fromStatuses: readonly FleetNodeRecord['status'][],
+  nextStatus: FleetNodeRecord['status'],
+  now = Date.now(),
+): { readonly sessionId: string; readonly event: SessionEvent } | undefined {
+  const row = db.query<{
+    id: string; parent_id: string | null; session_id: string | null; kind: string; driver_id: string | null;
+    label: string; status: string; is_background_service: number;
+    host_node_id: string | null; remote_session_id: string | null; fencing_token: number | null;
+  }, [string]>('SELECT * FROM fleet_nodes WHERE id = ?').get(`session:${sessionId}`);
+  if (!row || row.is_background_service === 1 || !fromStatuses.includes(row.status as FleetNodeRecord['status'])) return undefined;
+  const node: FleetNodeRecord = {
+    id: row.id,
+    ...(row.parent_id ? { parentId: row.parent_id } : {}),
+    ...(row.session_id ? { sessionId: row.session_id } : {}),
+    kind: row.kind as FleetNodeRecord['kind'],
+    ...(row.driver_id ? { driverId: row.driver_id as DriverId } : {}),
+    label: row.label,
+    status: nextStatus,
+    isBackgroundService: false,
+    ...(row.host_node_id ? { hostNodeId: row.host_node_id } : {}),
+    ...(row.remote_session_id ? { remoteSessionId: row.remote_session_id } : {}),
+    ...(row.fencing_token !== null && row.fencing_token !== undefined ? { fencingToken: row.fencing_token } : {}),
+    updatedAt: now,
+  };
+  return { sessionId, event: { type: 'fleet.upserted', node } };
+}
+
 export function suspendTurnWithBridge(bridge: SessionTreeAndDurableBridge, input: SuspendTurnInput): TurnSuspensionRecord {
+  bridge.flushStreamingDeltas();
   let rec: TurnSuspensionRecord | undefined;
   bridge.commitAtomic(() => {
     const sess = bridge.getSession(input.sessionId);
     if (!sess) throw new Error(`Session not found: ${input.sessionId}`);
     if (sess.status === 'closed') throw new Error(`Session "${input.sessionId}" is closed`);
     rec = suspendTurnInDb(bridge.db, input);
-    return {
-      events: [{
+    bridge.purgeSessionDeltaTracking(input.sessionId);
+    const settledMsgs = settleStreamingMessagesForSuspensionInDb(
+      bridge.db,
+      input.sessionId,
+      'sent',
+      bridge.getEffectiveSecrets(),
+      rec.createdAt,
+    );
+    const events: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = settledMsgs.map((message) => ({
+      sessionId: rec!.sessionId,
+      event: { type: 'message.upserted', message },
+    }));
+    events.push({
+      sessionId: rec.sessionId,
+      event: {
+        type: 'turn.suspended',
         sessionId: rec.sessionId,
-        event: {
-          type: 'turn.suspended',
-          sessionId: rec.sessionId,
-          ...(rec.turnId ? { turnId: rec.turnId } : {}),
-          suspensionId: rec.id,
-          reason: rec.reason,
-          ...(rec.wakeAt !== undefined ? { wakeAt: rec.wakeAt } : {}),
-          ...(rec.signalName ? { signalName: rec.signalName } : {}),
-          at: rec.createdAt,
-        },
-      }],
-    };
+        ...(rec.turnId ? { turnId: rec.turnId } : {}),
+        suspensionId: rec.id,
+        reason: rec.reason,
+        ...(rec.wakeAt !== undefined ? { wakeAt: rec.wakeAt } : {}),
+        ...(rec.signalName ? { signalName: rec.signalName } : {}),
+        at: rec.createdAt,
+      },
+    });
+    const fleetEvent = buildFleetTransitionEventInDb(bridge.db, rec.sessionId, ['running'], 'waiting', rec.createdAt);
+    if (fleetEvent) events.push(fleetEvent);
+    return { events };
   });
   return rec!;
 }
@@ -1220,6 +1332,7 @@ export function resumeSuspensionWithBridge(
   suspensionId: string,
   opts?: { readonly resumedAt?: number | undefined; readonly resumedBy?: 'timer' | 'signal' | 'manual' | undefined; readonly signalName?: string | undefined },
 ): TurnSuspensionRecord | undefined {
+  bridge.flushStreamingDeltas();
   let rec: TurnSuspensionRecord | undefined;
   bridge.commitAtomic(() => {
     const row = bridge.db.query<{ session_id: string; status: string }, [string]>(
@@ -1230,20 +1343,34 @@ export function resumeSuspensionWithBridge(
     if (!sess || sess.status === 'closed') return null;
     rec = resumeSuspensionInDb(bridge.db, suspensionId, opts?.resumedAt);
     if (!rec) return null;
-    return {
-      events: [{
+    const now = rec.resumedAt ?? Date.now();
+    bridge.purgeSessionDeltaTracking(rec.sessionId);
+    const settledMsgs = settleStreamingMessagesForSuspensionInDb(
+      bridge.db,
+      rec.sessionId,
+      'sent',
+      bridge.getEffectiveSecrets(),
+      now,
+    );
+    const events: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = settledMsgs.map((message) => ({
+      sessionId: rec!.sessionId,
+      event: { type: 'message.upserted', message },
+    }));
+    events.push({
+      sessionId: rec.sessionId,
+      event: {
+        type: 'turn.resumed',
         sessionId: rec.sessionId,
-        event: {
-          type: 'turn.resumed',
-          sessionId: rec.sessionId,
-          ...(rec.turnId ? { turnId: rec.turnId } : {}),
-          suspensionId: rec.id,
-          ...(opts?.resumedBy ? { resumedBy: opts.resumedBy } : {}),
-          ...(opts?.signalName ? { signalName: opts.signalName } : {}),
-          ...(rec.resumedAt !== undefined ? { at: rec.resumedAt } : {}),
-        },
-      }],
-    };
+        ...(rec.turnId ? { turnId: rec.turnId } : {}),
+        suspensionId: rec.id,
+        ...(opts?.resumedBy ? { resumedBy: opts.resumedBy } : {}),
+        ...(opts?.signalName ? { signalName: opts.signalName } : {}),
+        ...(rec.resumedAt !== undefined ? { at: rec.resumedAt } : {}),
+      },
+    });
+    const fleetEvent = buildFleetTransitionEventInDb(bridge.db, rec.sessionId, ['running', 'waiting'], 'idle', now);
+    if (fleetEvent) events.push(fleetEvent);
+    return { events };
   });
   return rec;
 }

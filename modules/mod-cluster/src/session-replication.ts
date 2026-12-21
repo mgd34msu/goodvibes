@@ -408,41 +408,109 @@ export interface SessionReplicationManagerOptions {
   readonly localNodeId: string;
   readonly localManagedPolicy?: ClusterManagedPolicy | null | undefined;
   readonly nowFn?: (() => number) | undefined;
+  readonly isAuthorizedOwnerTransfer?: ((ctx: {
+    readonly sessionId: string;
+    readonly currentOwnerNodeId: string;
+    readonly currentFencingEpoch: number;
+    readonly newOwnerNodeId: string;
+    readonly newFencingEpoch: number;
+  }) => boolean) | undefined;
+}
+
+const SESSION_PROTOTYPE_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  for (const key of Object.getOwnPropertyNames(rec)) {
+    if (SESSION_PROTOTYPE_KEYS.has(key.toLowerCase())) return false;
+  }
+  return true;
+}
+
+function isValidClusterManagedPolicy(value: unknown): value is ClusterManagedPolicy {
+  if (!isPlainObject(value)) return false;
+  if (value.schemaVersion !== 1) return false;
+  if (typeof value.organization !== 'string') return false;
+  if (value.supportUrl !== undefined && typeof value.supportUrl !== 'string') return false;
+  if (value.lockedSettings !== undefined && !isPlainObject(value.lockedSettings)) return false;
+  if (value.limits !== undefined) {
+    if (!isPlainObject(value.limits)) return false;
+    const limits = value.limits;
+    if (limits.maxAutonomyLevel !== undefined && typeof limits.maxAutonomyLevel !== 'string') return false;
+    if (limits.maxPermissionMode !== undefined && typeof limits.maxPermissionMode !== 'string') return false;
+    if (
+      limits.allowedDrivers !== undefined
+      && (!Array.isArray(limits.allowedDrivers) || !limits.allowedDrivers.every((d) => typeof d === 'string'))
+    ) {
+      return false;
+    }
+    if (limits.allowRemoteAccess !== undefined && typeof limits.allowRemoteAccess !== 'boolean') return false;
+    if (limits.allowLocalBrowser !== undefined && typeof limits.allowLocalBrowser !== 'boolean') return false;
+    if (limits.allowThirdPartyPlugins !== undefined && typeof limits.allowThirdPartyPlugins !== 'boolean') return false;
+    if (limits.requireOsContainment !== undefined && typeof limits.requireOsContainment !== 'boolean') return false;
+  }
+  return true;
+}
+
+function isValidEventSummary(value: unknown): value is SessionReplicaEventSummary {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value.eventSeq === 'number'
+    && Number.isFinite(value.eventSeq)
+    && typeof value.kind === 'string'
+    && typeof value.summary === 'string'
+    && typeof value.at === 'number'
+    && Number.isFinite(value.at)
+  );
+}
+
+function mergeManagedPoliciesMonotonic(
+  a: ClusterManagedPolicy | null | undefined,
+  b: ClusterManagedPolicy | null | undefined,
+  fallbackOrg: string,
+): ClusterManagedPolicy | undefined {
+  if (!a && !b) return undefined;
+  const limits = intersectManagedPolicies(a, b);
+  return {
+    schemaVersion: 1,
+    organization: a?.organization ?? b?.organization ?? fallbackOrg,
+    ...(Object.keys(limits).length > 0 ? { limits } : {}),
+  };
 }
 
 function isExposureState(value: unknown): value is ReplicatedExposureState {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const rec = value as Record<string, unknown>;
-  if (typeof rec.incomplete !== 'boolean' || !Array.isArray(rec.entries)) return false;
-  return rec.entries.every(
+  if (!isPlainObject(value)) return false;
+  if (typeof value.incomplete !== 'boolean' || !Array.isArray(value.entries)) return false;
+  return value.entries.every(
     (e) =>
-      Boolean(e)
-      && typeof e === 'object'
-      && typeof (e as Record<string, unknown>).surface === 'string'
-      && typeof (e as Record<string, unknown>).origin === 'string'
-      && typeof (e as Record<string, unknown>).at === 'number',
+      isPlainObject(e)
+      && typeof e.surface === 'string'
+      && typeof e.origin === 'string'
+      && typeof e.at === 'number'
+      && Number.isFinite(e.at),
   );
 }
 
 function isTaintState(value: unknown): value is ReplicatedTaintState {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const rec = value as Record<string, unknown>;
-  if (typeof rec.incomplete !== 'boolean' || !Array.isArray(rec.sources)) return false;
-  return rec.sources.every(
+  if (!isPlainObject(value)) return false;
+  if (typeof value.incomplete !== 'boolean' || !Array.isArray(value.sources)) return false;
+  return value.sources.every(
     (s) =>
-      Boolean(s)
-      && typeof s === 'object'
-      && typeof (s as Record<string, unknown>).id === 'string'
-      && typeof (s as Record<string, unknown>).surface === 'string'
-      && typeof (s as Record<string, unknown>).origin === 'string'
-      && typeof (s as Record<string, unknown>).text === 'string'
-      && typeof (s as Record<string, unknown>).recordedAt === 'number',
+      isPlainObject(s)
+      && typeof s.id === 'string'
+      && typeof s.surface === 'string'
+      && typeof s.origin === 'string'
+      && typeof s.text === 'string'
+      && typeof s.recordedAt === 'number'
+      && Number.isFinite(s.recordedAt),
   );
 }
 
 export class SessionReplicationManager {
   readonly localNodeId: string;
   private readonly localManagedPolicy: ClusterManagedPolicy | null | undefined;
+  private readonly isAuthorizedOwnerTransfer: SessionReplicationManagerOptions['isAuthorizedOwnerTransfer'];
   private readonly nowFn: () => number;
   private readonly snapshots = new Map<string, SessionReplicaSnapshot>();
   private readonly chunkAssembler: MeshFrameChunkAssembler;
@@ -450,6 +518,7 @@ export class SessionReplicationManager {
   constructor(options: SessionReplicationManagerOptions) {
     this.localNodeId = validateMeshNodeId(options.localNodeId, 'SessionReplicationManager localNodeId');
     this.localManagedPolicy = options.localManagedPolicy;
+    this.isAuthorizedOwnerTransfer = options.isAuthorizedOwnerTransfer;
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.chunkAssembler = new MeshFrameChunkAssembler(this.nowFn);
   }
@@ -493,12 +562,32 @@ export class SessionReplicationManager {
         `Session "${sessionId}" is a read-only replica owned by "${existing.ownerNodeId}"; perform a fenced ownership transfer with epoch > ${existing.fencingEpoch}`,
       );
     }
+    if (input.originPolicy !== undefined && input.originPolicy !== null && !isValidClusterManagedPolicy(input.originPolicy)) {
+      throw new Error(`Malformed originPolicy for session "${sessionId}"`);
+    }
+    if (input.workerPolicy !== undefined && input.workerPolicy !== null && !isValidClusterManagedPolicy(input.workerPolicy)) {
+      throw new Error(`Malformed workerPolicy for session "${sessionId}"`);
+    }
+    if (input.events !== undefined && (!Array.isArray(input.events) || !input.events.every(isValidEventSummary))) {
+      throw new Error(`Malformed events for session "${sessionId}"`);
+    }
 
-    const originPolicy = input.originPolicy ?? existing?.originPolicy ?? this.localManagedPolicy ?? undefined;
-    const workerPolicy = input.workerPolicy ?? existing?.workerPolicy ?? this.localManagedPolicy ?? undefined;
+    const effectiveJobCeiling = existing
+      ? intersectPermissionCeiling(existing.jobCeiling, input.jobCeiling)
+      : input.jobCeiling;
+    const originPolicy = mergeManagedPoliciesMonotonic(
+      existing?.originPolicy,
+      input.originPolicy ?? (existing ? undefined : this.localManagedPolicy),
+      this.localManagedPolicy?.organization ?? 'cluster-origin',
+    );
+    const workerPolicy = mergeManagedPoliciesMonotonic(
+      mergeManagedPoliciesMonotonic(existing?.workerPolicy, input.workerPolicy, 'cluster-worker'),
+      this.localManagedPolicy,
+      this.localManagedPolicy?.organization ?? 'cluster-worker',
+    );
     const { effectiveMode, effectivePolicyLimits } = computeEffectiveSessionPermissionMode({
       workerMode: input.workerMode,
-      jobCeiling: input.jobCeiling,
+      jobCeiling: effectiveJobCeiling,
       originPolicy,
       workerPolicy,
     });
@@ -521,7 +610,7 @@ export class SessionReplicationManager {
       seq,
       readOnly: false,
       workerMode: input.workerMode,
-      jobCeiling: input.jobCeiling,
+      jobCeiling: effectiveJobCeiling,
       effectiveMode,
       ...(originPolicy !== undefined ? { originPolicy } : {}),
       ...(workerPolicy !== undefined ? { workerPolicy } : {}),
@@ -622,6 +711,28 @@ export class SessionReplicationManager {
           reason: `Stale session fencingEpoch ${frame.fencingEpoch} rejected (current=${existing.fencingEpoch})`,
         };
       }
+      if (frame.fencingEpoch === existing.fencingEpoch && frame.ownerNodeId !== existing.ownerNodeId) {
+        return {
+          accepted: false,
+          reason: `Conflicting session owner "${frame.ownerNodeId}" at same fencingEpoch ${frame.fencingEpoch} (current owner="${existing.ownerNodeId}")`,
+        };
+      }
+      if (
+        existing.ownerNodeId === this.localNodeId
+        && frame.ownerNodeId !== this.localNodeId
+        && !this.isAuthorizedOwnerTransfer?.({
+          sessionId: frame.sessionId,
+          currentOwnerNodeId: existing.ownerNodeId,
+          currentFencingEpoch: existing.fencingEpoch,
+          newOwnerNodeId: frame.ownerNodeId,
+          newFencingEpoch: frame.fencingEpoch,
+        })
+      ) {
+        return {
+          accepted: false,
+          reason: `Refused unilateral ownership takeover of locally owned session "${frame.sessionId}" by "${frame.ownerNodeId}" (epoch ${frame.fencingEpoch}); explicit fenced transferOwnership required`,
+        };
+      }
       if (frame.fencingEpoch === existing.fencingEpoch && frame.seq <= existing.seq) {
         return {
           accepted: false,
@@ -631,32 +742,53 @@ export class SessionReplicationManager {
     }
 
     const rawPayload = frame.payload;
-    if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+    if (!isPlainObject(rawPayload)) {
       return { accepted: false, reason: 'Malformed payload in session.delta frame' };
     }
     const workerMode = rawPayload.workerMode as PermissionMode;
     const jobCeiling = rawPayload.jobCeiling as PermissionMode;
-    if (!Object.hasOwn(SESSION_PERMISSION_MODE_RANK, workerMode) || !Object.hasOwn(SESSION_PERMISSION_MODE_RANK, jobCeiling)) {
+    if (
+      typeof workerMode !== 'string'
+      || typeof jobCeiling !== 'string'
+      || !Object.hasOwn(SESSION_PERMISSION_MODE_RANK, workerMode)
+      || !Object.hasOwn(SESSION_PERMISSION_MODE_RANK, jobCeiling)
+    ) {
       return { accepted: false, reason: 'Invalid workerMode or jobCeiling in session.delta payload' };
     }
     if (!isExposureState(rawPayload.exposure) || !isTaintState(rawPayload.taintLedger)) {
       return { accepted: false, reason: 'Malformed exposure or taintLedger in session.delta payload' };
     }
+    if (rawPayload.originPolicy !== undefined && !isValidClusterManagedPolicy(rawPayload.originPolicy)) {
+      return { accepted: false, reason: 'Malformed originPolicy in session.delta payload' };
+    }
+    if (rawPayload.workerPolicy !== undefined && !isValidClusterManagedPolicy(rawPayload.workerPolicy)) {
+      return { accepted: false, reason: 'Malformed workerPolicy in session.delta payload' };
+    }
+    if (rawPayload.events !== undefined && (!Array.isArray(rawPayload.events) || !rawPayload.events.every(isValidEventSummary))) {
+      return { accepted: false, reason: 'Malformed events in session.delta payload' };
+    }
 
-    const originPolicy = (rawPayload.originPolicy as ClusterManagedPolicy | undefined) ?? existing?.originPolicy;
-    // Clamp against BOTH the origin policy AND this local node's managed policy!
-    const workerPolicy = (rawPayload.workerPolicy as ClusterManagedPolicy | undefined) ?? this.localManagedPolicy ?? existing?.workerPolicy;
+    const effectiveJobCeiling = existing
+      ? intersectPermissionCeiling(existing.jobCeiling, jobCeiling)
+      : jobCeiling;
+    const incomingOriginPolicy = rawPayload.originPolicy;
+    const incomingWorkerPolicy = rawPayload.workerPolicy;
+    const originPolicy = mergeManagedPoliciesMonotonic(
+      existing?.originPolicy,
+      incomingOriginPolicy,
+      'cluster-origin',
+    );
+    // Clamp against existing worker policy, incoming worker policy, AND this local node's managed policy!
+    const workerPolicy = mergeManagedPoliciesMonotonic(
+      mergeManagedPoliciesMonotonic(existing?.workerPolicy, incomingWorkerPolicy, 'cluster-worker'),
+      this.localManagedPolicy,
+      this.localManagedPolicy?.organization ?? 'cluster-worker',
+    );
     const { effectiveMode, effectivePolicyLimits } = computeEffectiveSessionPermissionMode({
       workerMode,
-      jobCeiling,
+      jobCeiling: effectiveJobCeiling,
       originPolicy,
-      workerPolicy: this.localManagedPolicy
-        ? {
-            schemaVersion: 1,
-            organization: this.localManagedPolicy.organization,
-            limits: intersectManagedPolicies(workerPolicy, this.localManagedPolicy),
-          }
-        : workerPolicy,
+      workerPolicy,
     });
 
     const mergedExposure = mergeExposureMonotonic(
@@ -667,9 +799,7 @@ export class SessionReplicationManager {
       existing?.taintLedger ?? emptyTaintState(),
       rawPayload.taintLedger,
     );
-    const incomingEvents = Array.isArray(rawPayload.events)
-      ? (rawPayload.events as SessionReplicaEventSummary[])
-      : [];
+    const incomingEvents: readonly SessionReplicaEventSummary[] = rawPayload.events ?? [];
     const lastEventSeq = typeof rawPayload.lastEventSeq === 'number' && Number.isFinite(rawPayload.lastEventSeq)
       ? Math.max(existing?.lastEventSeq ?? 0, rawPayload.lastEventSeq)
       : (existing?.lastEventSeq ?? 0);
@@ -681,7 +811,7 @@ export class SessionReplicationManager {
       seq: frame.seq,
       readOnly: frame.ownerNodeId !== this.localNodeId,
       workerMode,
-      jobCeiling,
+      jobCeiling: effectiveJobCeiling,
       effectiveMode,
       ...(originPolicy !== undefined ? { originPolicy } : {}),
       ...(workerPolicy !== undefined ? { workerPolicy } : {}),
@@ -730,24 +860,16 @@ export class SessionReplicationManager {
         : existing.jobCeiling;
     const nextWorkerMode = input.newWorkerMode ?? existing.workerMode;
 
-    // Dual-node ManagedPolicy: ALWAYS preserve origin policy AND intersect with new worker policy + local policy.
+    // Dual-node ManagedPolicy: ALWAYS preserve origin policy AND monotonically intersect existing, new, and local worker policies.
     const originPolicy = existing.originPolicy;
-    const combinedWorkerLimits = intersectManagedPolicies(
-      input.newWorkerPolicy ?? existing.workerPolicy,
+    const effectiveWorkerPolicy = mergeManagedPoliciesMonotonic(
+      mergeManagedPoliciesMonotonic(existing.workerPolicy, input.newWorkerPolicy, 'cluster-worker'),
       this.localManagedPolicy,
+      input.newWorkerPolicy?.organization
+        ?? this.localManagedPolicy?.organization
+        ?? existing.workerPolicy?.organization
+        ?? 'cluster-worker',
     );
-    const hasCombinedWorkerLimits = Object.keys(combinedWorkerLimits).length > 0;
-    const effectiveWorkerPolicy: ClusterManagedPolicy | undefined = hasCombinedWorkerLimits
-      ? {
-          schemaVersion: 1,
-          organization:
-            input.newWorkerPolicy?.organization
-            ?? this.localManagedPolicy?.organization
-            ?? existing.workerPolicy?.organization
-            ?? 'cluster-worker',
-          limits: combinedWorkerLimits,
-        }
-      : undefined;
 
     const { effectiveMode, effectivePolicyLimits } = computeEffectiveSessionPermissionMode({
       workerMode: nextWorkerMode,

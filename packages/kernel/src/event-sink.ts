@@ -2164,11 +2164,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       cancelled = treeDurable.cancelActiveSuspensionsInDb(this.db, sessionId, now);
       const sess = this.getSession(sessionId);
       if (!sess || sess.status !== 'suspended') return null;
+      const fleetEv = treeDurable.buildFleetTransitionEventInDb(this.db, sessionId, ['running', 'waiting'], 'idle', now);
       return {
-        events: [{
-          sessionId,
-          event: { type: 'session.updated', session: { ...sess, status: 'idle', activeTurnId: null, updatedAt: now } },
-        }],
+        events: [
+          { sessionId, event: { type: 'session.updated', session: { ...sess, status: 'idle', activeTurnId: null, updatedAt: now } } },
+          ...(fleetEv ? [fleetEv] : []),
+        ],
       };
     });
     return cancelled;

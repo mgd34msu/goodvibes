@@ -11,6 +11,7 @@ import {
   collectAllowedSecretEnvKeys,
   createStderrRingBuffer,
   drainStream,
+  evaluateReadOnlyWorkspaceRootDeny,
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
   hasHarnessWritePayload,
@@ -461,6 +462,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           sandboxPolicy: effectiveSandboxPolicy,
           boundary: requireOsContainment ? 'required' : 'host-allowed',
           isolateNetwork: false,
+          ...(workspaceBinds.primaryReadOnly ? { readOnlyCwd: true } : {}),
           extraRoBinds: mergedRoBinds,
           extraRwBinds: mergedRwBinds,
         });
@@ -985,9 +987,20 @@ export class OpenCodeAgentDriver implements AgentDriver {
             // Always reply single-use `'once'` (never `'always'`) so GoodVibes PolicyGate evaluates
             // hard rails on every subsequent OpenCode call.
             let decision: 'once' | 'reject' = 'reject';
+            const roDenyReason = evaluateReadOnlyWorkspaceRootDeny({
+              readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots,
+              workspaceRoot: sessionOpts.cwd,
+              toolName: permToolName,
+              riskClass,
+              kind: approvalKind,
+              targetPaths: permPaths,
+              rawInput: approvalReq.rawInput,
+              carriesWritePayload,
+            });
             const hardDenyReadOnly =
               (permPolicy.isNonOwner && (riskClass !== 'read' || Boolean(unverifiableReason)))
-              || (permPolicy.isPlan && ((riskClass !== 'read' && riskClass !== 'exec') || Boolean(unverifiableReason)));
+              || (permPolicy.isPlan && ((riskClass !== 'read' && riskClass !== 'exec') || Boolean(unverifiableReason)))
+              || Boolean(roDenyReason);
             if (!hardDenyReadOnly && !permAbortSignal.aborted && !closed) {
               try {
                 if (callbacks.onApprovalDetailed) {

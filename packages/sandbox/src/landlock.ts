@@ -316,15 +316,16 @@ export function buildLandlockWrappedCommand(
     }
   }
 
+  const effectiveRoExclusions = cwdIsReadOnly ? [...safeExtraRoPaths, realCwd] : safeExtraRoPaths;
   const rwSet = new Set<string>();
-  const rwExclusions = [...expandedWriteDenied, ...safeExtraRoPaths];
+  const rwExclusions = [...expandedWriteDenied, ...effectiveRoExclusions];
   const isAtOrInsideAnyExclusion = (candidate: string, ignoreWorktreeDenied: boolean): boolean => {
-    if (safeExtraRoPaths.some((ro) => isPathAtOrInside(candidate, ro))) return true;
+    if (effectiveRoExclusions.some((ro) => isPathAtOrInside(candidate, ro))) return true;
     if (!ignoreWorktreeDenied && expandedWriteDenied.some((d) => isPathAtOrInside(candidate, d))) return true;
     return false;
   };
   const hasStrictExclusionInside = (rootDir: string, ignoreWorktreeDenied: boolean): boolean => {
-    if (safeExtraRoPaths.some((ro) => isPathStrictlyInside(ro, rootDir))) return true;
+    if (effectiveRoExclusions.some((ro) => isPathStrictlyInside(ro, rootDir))) return true;
     if (
       !ignoreWorktreeDenied
       && expandedWriteDenied.some((d) => isPathStrictlyInside(d, rootDir))
@@ -438,7 +439,7 @@ export function buildLandlockWrappedCommand(
     : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
   const tmpTarget = assertNotForbiddenSystemCwd(effectiveTmp, 'Landlock private temp directory');
   if (existsSync(tmpTarget) && !overlapsDenied(tmpTarget)) {
-    rwSet.add(tmpTarget);
+    grantRwExcludingSubtrees(tmpTarget, false);
   }
   if (existsSync('/dev/null')) rwSet.add('/dev/null');
   if (existsSync('/dev/tty')) rwSet.add('/dev/tty');

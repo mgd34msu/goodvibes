@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { win32 } from 'node:path';
 import { dlopen, FFIType, ptr } from 'bun:ffi';
 import type { ContainmentResourceLimits } from './backends.ts';
 
@@ -585,23 +586,62 @@ function isSensitiveWindowsGrantPath(rawPath: string): boolean {
   return segments.some((seg) => SENSITIVE_WINDOWS_SUBPATH_SEGMENTS.has(seg));
 }
 
+function normalizeWinAclCompare(rawPath: string): string {
+  const normalized = win32.normalize(rawPath.trim().replaceAll('/', '\\'));
+  const stripped = /^[a-zA-Z]:\\$/.test(normalized) || normalized === '\\'
+    ? normalized
+    : normalized.replace(/\\+$/, '');
+  return stripped.toLowerCase();
+}
+
+function isWinPathAtOrInside(candidate: string, ancestor: string): boolean {
+  const cand = normalizeWinAclCompare(candidate);
+  const anc = normalizeWinAclCompare(ancestor);
+  if (!cand || !anc) return false;
+  if (cand === anc) return true;
+  const prefix = anc.endsWith('\\') ? anc : `${anc}\\`;
+  return cand.startsWith(prefix);
+}
+
 /**
  * Compute explicit workspace ACL grants for an AppContainer SID, refusing any sensitive
- * credential/product-home paths (`.ssh`, `.aws`, `.goodvibes`, etc.).
+ * credential/product-home paths (`.ssh`, `.aws`, `.goodvibes`, etc.) and enforcing
+ * read-only dominance over read-write grants.
  */
 export function buildAppContainerWorkspaceAclSpec(options: {
   readonly workspacePath: string;
   readonly appContainerSid: string;
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
+  readonly readOnlyCwd?: boolean | undefined;
 }): readonly WindowsWorkspaceAclGrant[] {
+  const validRoPaths: string[] = [];
+  const seenRoKeys = new Set<string>();
+  for (const ro of options.extraRoBinds ?? []) {
+    const trimmed = ro.trim();
+    if (!trimmed || isSensitiveWindowsGrantPath(trimmed)) continue;
+    const key = normalizeWinAclCompare(trimmed);
+    if (!key || seenRoKeys.has(key)) continue;
+    seenRoKeys.add(key);
+    validRoPaths.push(trimmed);
+  }
+
+  const workspaceTrimmed = options.workspacePath.trim();
+  const workspaceValid = Boolean(workspaceTrimmed) && !isSensitiveWindowsGrantPath(workspaceTrimmed);
+  const workspaceIsReadOnly =
+    Boolean(options.readOnlyCwd)
+    || (workspaceValid && validRoPaths.some((ro) => isWinPathAtOrInside(workspaceTrimmed, ro)));
+  const effectiveRoRoots = workspaceValid && workspaceIsReadOnly
+    ? [...validRoPaths, workspaceTrimmed]
+    : [...validRoPaths];
+
   const grants: WindowsWorkspaceAclGrant[] = [];
   const seen = new Set<string>();
   const addGrant = (rawPath: string, access: 'read-write' | 'read-only'): void => {
     const trimmed = rawPath.trim();
     if (!trimmed || isSensitiveWindowsGrantPath(trimmed)) return;
-    const key = `${access}:${trimmed.toLowerCase()}`;
-    if (seen.has(key)) return;
+    const key = normalizeWinAclCompare(trimmed);
+    if (!key || seen.has(key)) return;
     seen.add(key);
     grants.push({
       path: trimmed,
@@ -611,11 +651,25 @@ export function buildAppContainerWorkspaceAclSpec(options: {
     });
   };
 
-  addGrant(options.workspacePath, 'read-write');
-  for (const rw of options.extraRwBinds ?? []) {
-    addGrant(rw, 'read-write');
+  if (workspaceValid) {
+    // Because NTFS `(OI)(CI)(RX,W,DC)` ACEs inherit downward, never grant RW to a workspace
+    // that is read-only or contains a nested RO root.
+    const workspaceMustBeRo =
+      workspaceIsReadOnly
+      || effectiveRoRoots.some((ro) => isWinPathAtOrInside(ro, workspaceTrimmed));
+    addGrant(workspaceTrimmed, workspaceMustBeRo ? 'read-only' : 'read-write');
   }
-  for (const ro of options.extraRoBinds ?? []) {
+  for (const rw of options.extraRwBinds ?? []) {
+    const trimmed = rw.trim();
+    if (!trimmed || isSensitiveWindowsGrantPath(trimmed)) continue;
+    // RO always dominates RW: exclude any RW grant at/inside an RO root or an ancestor whose
+    // inherited `(OI)(CI)` write ACE would make a nested RO root or read-only cwd writable.
+    if (effectiveRoRoots.some((ro) => isWinPathAtOrInside(trimmed, ro) || isWinPathAtOrInside(ro, trimmed))) {
+      continue;
+    }
+    addGrant(trimmed, 'read-write');
+  }
+  for (const ro of validRoPaths) {
     addGrant(ro, 'read-only');
   }
   return grants;
@@ -631,6 +685,7 @@ export function prepareWindowsAppContainerLaunch(options: {
   readonly isolateNetwork: boolean;
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
+  readonly readOnlyCwd?: boolean | undefined;
   readonly appContainerSidLabel?: string | undefined;
   readonly capabilitySids?: readonly string[] | undefined;
   readonly capabilitySidPointers?: readonly bigint[] | undefined;
@@ -682,6 +737,7 @@ export function prepareWindowsAppContainerLaunch(options: {
       appContainerSid: options.appContainerSidLabel ?? profileName,
       extraRoBinds: options.extraRoBinds,
       extraRwBinds: options.extraRwBinds,
+      readOnlyCwd: options.readOnlyCwd,
     });
 
     let freed = false;

@@ -809,8 +809,32 @@ export class McpUpstreamGateway {
       );
     }
 
-    const resource = await entry.client.readResource(uri);
+    let resource: Awaited<ReturnType<typeof entry.client.readResource>>;
+    try {
+      resource = await entry.client.readResource(uri);
+    } catch (err) {
+      const msg = redactLocalText(
+        err instanceof Error ? err.message : String(err),
+        this.daemon.secretValuesProvider(),
+      );
+      if (/exceeded maximum allowed size|exceeds 2 MiB/i.test(msg)) {
+        return helpers.withCors(
+          Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP App HTML exceeds 2 MiB limit' }, { status: 413 }),
+        );
+      }
+      return helpers.withCors(
+        Response.json({ ok: false, code: 'UPSTREAM_ERROR', message: msg }, { status: 502 }),
+      );
+    }
     const first = resource.contents[0];
+    if (typeof first?.text !== 'string' && typeof first?.blob === 'string') {
+      const compactBase64 = first.blob.replace(/\s+/g, '');
+      if (Math.floor((compactBase64.length * 3) / 4) > MAX_APP_HTML_BYTES + 4) {
+        return helpers.withCors(
+          Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP App HTML exceeds 2 MiB limit' }, { status: 413 }),
+        );
+      }
+    }
     const rawHtml = typeof first?.text === 'string'
       ? first.text
       : typeof first?.blob === 'string'

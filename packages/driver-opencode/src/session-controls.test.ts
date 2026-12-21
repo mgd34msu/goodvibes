@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { OpenCodeAgentDriver } from './index.ts';
 
 describe('OpenCodeAgentDriver steer, rollback, and usageProbe parity', () => {
@@ -143,12 +146,20 @@ describe('OpenCodeAgentDriver steer, rollback, and usageProbe parity', () => {
     await session.stop();
   });
 
-  test('splits readOnlyWorkspaceRoots into extraRoBinds only (never extraRwBinds) on contained spawn', async () => {
-    const capturedOpts: Array<{ readonly extraRoBinds?: readonly string[] | undefined; readonly extraRwBinds?: readonly string[] | undefined }> = [];
+  test('splits readOnlyWorkspaceRoots into extraRoBinds and sets readOnlyCwd for plan, non-owner, and read-only cwd on HTTP transport', async () => {
+    const capturedOpts: Array<{
+      readonly extraRoBinds?: readonly string[] | undefined;
+      readonly extraRwBinds?: readonly string[] | undefined;
+      readonly readOnlyCwd?: boolean | undefined;
+    }> = [];
     const driver = new OpenCodeAgentDriver({
       binaryPath: 'opencode',
       spawnContainedImpl: (argv, opts) => {
-        capturedOpts.push({ extraRoBinds: opts.extraRoBinds, extraRwBinds: opts.extraRwBinds });
+        capturedOpts.push({
+          extraRoBinds: opts.extraRoBinds,
+          extraRwBinds: opts.extraRwBinds,
+          readOnlyCwd: opts.readOnlyCwd,
+        });
         let resolveExit!: (code: number) => void;
         const exited = new Promise<number>((r) => { resolveExit = r; });
         return {
@@ -181,9 +192,116 @@ describe('OpenCodeAgentDriver steer, rollback, and usageProbe parity', () => {
       readOnlyWorkspaceRoots: ['/workspace/ro-repo'],
     });
     expect(capturedOpts).toHaveLength(1);
+    expect(capturedOpts[0]!.readOnlyCwd).toBeUndefined();
     expect(capturedOpts[0]!.extraRwBinds).toContain('/workspace/rw-repo');
     expect(capturedOpts[0]!.extraRwBinds).not.toContain('/workspace/ro-repo');
     expect(capturedOpts[0]!.extraRoBinds).toContain('/workspace/ro-repo');
     await session.stop();
+
+    for (const opts of [
+      { sessionId: 'gv_oc_ro_plan', cwd: '/workspace/primary', permissionMode: 'plan' as const },
+      { sessionId: 'gv_oc_ro_nonowner', cwd: '/workspace/primary', turnInputParty: { party: 'other' as const, who: 'peer' } },
+      { sessionId: 'gv_oc_ro_cwd', cwd: '/workspace/ro-repo', readOnlyWorkspaceRoots: ['/workspace/ro-repo'] },
+    ]) {
+      const prevLen = capturedOpts.length;
+      const s = await driver.startSession(opts);
+      expect(capturedOpts.length).toBe(prevLen + 1);
+      expect(capturedOpts[prevLen]!.readOnlyCwd).toBe(true);
+      await s.stop();
+    }
+  });
+
+  test('hard-denies OpenCode HTTP permission requests targeting readOnlyWorkspaceRoots (including symlinked nonexistent targets) before onApproval', async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'gv-oc-ro-perm-')));
+    const rwDir = join(base, 'rw');
+    const roDir = join(base, 'ro');
+    mkdirSync(rwDir, { recursive: true });
+    mkdirSync(roDir, { recursive: true });
+    const symToRo = join(rwDir, 'sym-ro');
+    symlinkSync(roDir, symToRo, 'dir');
+
+    try {
+      const postedDecisions = new Map<string, string>();
+      const approvedIds: string[] = [];
+      let resolveAllPosted!: () => void;
+      const allPosted = new Promise<void>((r) => { resolveAllPosted = r; });
+
+      const driver = new OpenCodeAgentDriver({
+        baseUrl: 'http://127.0.0.1:41999',
+        password: 'test-opencode-password-1234',
+        fetchImpl: async (url, init) => {
+          const u = String(url);
+          if (u.endsWith('/session')) return Response.json({ id: 'oc_ro_perm_1' });
+          if (u.includes('/permissions/')) {
+            const permId = u.slice(u.lastIndexOf('/permissions/') + '/permissions/'.length);
+            const body = JSON.parse(String(init?.body ?? '{}')) as { response?: string };
+            postedDecisions.set(permId, body.response ?? '');
+            if (postedDecisions.size === 4) resolveAllPosted();
+            return Response.json({ ok: true });
+          }
+          if (u.endsWith('/event')) {
+            const enc = new TextEncoder();
+            const stream = new ReadableStream<Uint8Array>({
+              start(ctrl) {
+                const events = [
+                  {
+                    type: 'permission.asked',
+                    properties: { id: 'p_ro_edit', sessionID: 'oc_ro_perm_1', permission: 'edit', pattern: join(symToRo, 'future', 'blocked.ts') },
+                  },
+                  {
+                    type: 'permission.asked',
+                    properties: { id: 'p_ro_ext', sessionID: 'oc_ro_perm_1', permission: 'external_directory', patterns: [`${roDir}/*`] },
+                  },
+                  {
+                    type: 'permission.asked',
+                    properties: { id: 'p_ro_read', sessionID: 'oc_ro_perm_1', permission: 'read', pattern: join(roDir, 'ok.ts') },
+                  },
+                  {
+                    type: 'permission.asked',
+                    properties: { id: 'p_rw_edit', sessionID: 'oc_ro_perm_1', permission: 'edit', pattern: join(rwDir, 'ok.ts') },
+                  },
+                ];
+                for (const ev of events) {
+                  ctrl.enqueue(enc.encode(`data: ${JSON.stringify(ev)}\n\n`));
+                }
+              },
+            });
+            return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+          }
+          if (u.endsWith('/message')) {
+            await allPosted;
+            return Response.json({ parts: [{ type: 'text', text: 'done' }] });
+          }
+          return Response.json({});
+        },
+      });
+      const session = await driver.startSession({
+        sessionId: 'gv_oc_ro_perm',
+        cwd: rwDir,
+        additionalWorkspaceRoots: [roDir],
+        readOnlyWorkspaceRoots: [roDir],
+      });
+      await session.sendTurn(
+        'test ro perm',
+        {
+          onDelta: () => {},
+          onToolCall: () => {},
+          onToolResult: () => {},
+          onApproval: async (req) => {
+            approvedIds.push(req.callId);
+            return true;
+          },
+        },
+        new AbortController().signal,
+      );
+      expect(approvedIds).toEqual(['p_ro_read', 'p_rw_edit']);
+      expect(postedDecisions.get('p_ro_edit')).toBe('reject');
+      expect(postedDecisions.get('p_ro_ext')).toBe('reject');
+      expect(postedDecisions.get('p_ro_read')).toBe('once');
+      expect(postedDecisions.get('p_rw_edit')).toBe('once');
+      await session.stop();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });

@@ -50,6 +50,7 @@ def _gv_boot():
     import contextlib
     import io
     import json
+    import math
     import os
     import sys
     import traceback
@@ -84,7 +85,10 @@ def _gv_boot():
     def _to_jsonable(val, depth=0):
         if depth > 16:
             return repr(val)
-        if val is None or isinstance(val, (bool, int, float, str)):
+        if isinstance(val, float):
+            f = float(val)
+            return f if math.isfinite(f) else repr(f)
+        if val is None or isinstance(val, (bool, int, str)):
             return val
         if isinstance(val, (list, tuple)):
             return [_to_jsonable(x, depth + 1) for x in val]
@@ -112,7 +116,7 @@ def _gv_boot():
                 "id": call_id,
                 "method": "tool.call",
                 "params": {"name": name, "args": to_json(args)},
-            }, ensure_ascii=False, separators=(",", ":")) + "\\n")
+            }, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\\n")
             c_out.flush()
             while True:
                 line = c_in.readline()
@@ -151,7 +155,7 @@ def _gv_boot():
     user_ns = {"__builtins__": __builtins__, "call_tool": call_tool_fn, "tools": tools_proxy}
 
     def _send_eval(obj):
-        ctrl_out.write(eval_prefix + json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\\n")
+        ctrl_out.write(eval_prefix + json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\\n")
         ctrl_out.flush()
 
     def _handle_eval(req_id, params):
@@ -1132,12 +1136,15 @@ export class PythonPtcKernelManager {
     const timeoutMs = Math.max(100, Math.floor(input.timeoutMs ?? this.defaultEvalTimeoutMs));
     const resultMarker = `__GV_PTC_REMOTE_${randomBytes(16).toString('hex')}__:`;
     const remoteScript = [
-      'import ast, contextlib, io, json, os, sys, traceback',
+      'import ast, contextlib, io, json, math, os, sys, traceback',
       `state_path = ${JSON.stringify(session.stateFilePath)}`,
       `result_marker = ${JSON.stringify(resultMarker)}`,
       'def _to_jsonable(val, depth=0):',
       '  if depth > 16: return repr(val)',
-      '  if val is None or isinstance(val, (bool, int, float, str)): return val',
+      '  if isinstance(val, float):',
+      '    f = float(val)',
+      '    return f if math.isfinite(f) else repr(f)',
+      '  if val is None or isinstance(val, (bool, int, str)): return val',
       '  if isinstance(val, (list, tuple)): return [_to_jsonable(x, depth + 1) for x in val]',
       '  if isinstance(val, dict): return {str(k): _to_jsonable(v, depth + 1) for k, v in val.items()}',
       '  return repr(val)',
@@ -1208,7 +1215,7 @@ export class PythonPtcKernelManager {
       'payload = {"ok": ok, "stdout": stdout_buf.getvalue(), "stderr": stderr_buf.getvalue()}',
       'if ok and result_val is not None: payload["result"] = _to_jsonable(result_val)',
       'if not ok: payload["error"] = error_text or "Remote Python execution failed"',
-      'sys.stdout.write(result_marker + json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\\n")',
+      'sys.stdout.write(result_marker + json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\\n")',
       'sys.stdout.flush()',
     ].join('\n');
 
@@ -1282,7 +1289,10 @@ export class PythonPtcKernelManager {
       };
     }
 
-    const safeStdout = capTextBytes(redactLocalText(res.stdout, extraSecrets), this.maxOutputBytes).text;
+    const filteredFallbackStdout = lines
+      .filter((line) => !line.replace(/\r$/, '').startsWith(resultMarker))
+      .join('\n');
+    const safeStdout = capTextBytes(redactLocalText(filteredFallbackStdout, extraSecrets), this.maxOutputBytes).text;
     const ok = res.exitCode === 0;
     return {
       ok,

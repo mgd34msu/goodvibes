@@ -163,7 +163,7 @@ export function CredentialsAndAcpPanel(props: CredentialsAndAcpPanelProps) {
   const refreshSlots = async (targetProvider = poolProvider): Promise<void> => {
     const req = hostGuard.capture();
     const prov = targetProvider.trim();
-    const res = await runRpc('providers.credentials.list', () => client!.call('providers.credentials.list', {
+    const res = await runRpc('providers.credentials.list', () => callWithStepUp('providers.credentials.list', {
       ...(prov ? { providerId: prov } : {}),
     }));
     if (res !== undefined && hostGuard.isCurrent(req)) setSlots(normalizeCredentialSlots(res));

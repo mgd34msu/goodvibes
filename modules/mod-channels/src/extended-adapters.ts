@@ -21,6 +21,7 @@ export type ExtendedChannelKind = (typeof EXTENDED_CHANNEL_KINDS)[number];
 export const MATRIX_ORIGIN_SECRET_KEY = 'channels.target.origin:matrix';
 export const MATTERMOST_ORIGIN_SECRET_KEY = 'channels.target.origin:mattermost';
 export const TEAMS_ORIGIN_SECRET_KEY = 'channels.target.origin:teams';
+export const IRC_ORIGIN_SECRET_KEY = 'channels.target.origin:irc';
 
 export function isExtendedChannelKind(kind: string): kind is ExtendedChannelKind {
   return (EXTENDED_CHANNEL_KINDS as readonly string[]).includes(kind);
@@ -114,6 +115,41 @@ export interface ParsedIrcTarget {
   readonly port: number;
   readonly channel: string;
   readonly nick: string;
+}
+
+export interface ParsedPinnedIrcOrigin {
+  readonly host: string;
+  readonly port: number;
+  readonly canonicalOrigin: string;
+}
+
+export function parsePinnedIrcServerOrigin(rawUrl: string): ParsedPinnedIrcOrigin {
+  assertNoIrcControlChars(rawUrl, 'server URL');
+  const trimmed = rawUrl.trim();
+  if (!/^ircs:\/\//i.test(trimmed)) {
+    throw new Error('IRC pinned server URL must use TLS ircs://<host>[:port] (cleartext irc:// is refused)');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(`https://${trimmed.slice('ircs://'.length)}`);
+  } catch {
+    throw new Error('Invalid IRC pinned server URL: expected ircs://<host>[:port]');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Refused IRC server URL with embedded credentials; store IRC_PASSWORD in the encrypted vault');
+  }
+  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+    throw new Error('Invalid IRC pinned server URL: specify only ircs://<host>[:port] without path, query, or fragment');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host || isRestrictedHost(host) || isCloudMetadataHost(host)) {
+    throw new Error(`Blocked restricted IRC server host: ${host || '(empty)'}`);
+  }
+  const port = parsed.port ? Number(parsed.port) : 6697;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid IRC TLS port: ${parsed.port}`);
+  }
+  return { host, port, canonicalOrigin: `ircs://${host}:${port}` };
 }
 
 export function parseIrcTarget(rawTarget: string): ParsedIrcTarget {
@@ -453,19 +489,19 @@ async function resolveTieredTokenAndOrigin(
   originSecretKey: string,
   originEnvKey: string,
 ): Promise<{ readonly token: string | undefined; readonly pinnedOriginUrl: string | undefined; readonly fromVault: boolean }> {
-  if (ctx.lookupVaultSecretAsync) {
-    const vaultToken = (await ctx.lookupVaultSecretAsync(tokenKey))?.trim();
+  if (ctx.lookupVaultSecretAsync || ctx.lookupLegacySecretAsync) {
+    const vaultToken = (await ctx.lookupVaultSecretAsync?.(tokenKey))?.trim();
     if (vaultToken) {
-      const vaultOrigin = (await ctx.lookupVaultSecretAsync(originEnvKey))?.trim()
-        || (await ctx.lookupVaultSecretAsync(originSecretKey))?.trim()
+      const vaultOrigin = (await ctx.lookupVaultSecretAsync?.(originEnvKey))?.trim()
+        || (await ctx.lookupVaultSecretAsync?.(originSecretKey))?.trim()
         || undefined;
       return { token: vaultToken, pinnedOriginUrl: vaultOrigin, fromVault: true };
     }
     if (ctx.lookupLegacySecretAsync) {
       const legacyToken = (await ctx.lookupLegacySecretAsync(tokenKey))?.trim();
       if (legacyToken) {
-        const vaultOrigin = (await ctx.lookupVaultSecretAsync(originEnvKey))?.trim()
-          || (await ctx.lookupVaultSecretAsync(originSecretKey))?.trim()
+        const vaultOrigin = (await ctx.lookupVaultSecretAsync?.(originEnvKey))?.trim()
+          || (await ctx.lookupVaultSecretAsync?.(originSecretKey))?.trim()
           || undefined;
         const legacyOrigin = (await ctx.lookupLegacySecretAsync(originEnvKey))?.trim()
           || (await ctx.lookupLegacySecretAsync(originSecretKey))?.trim()
@@ -475,11 +511,14 @@ async function resolveTieredTokenAndOrigin(
     }
     const envToken = (await ctx.lookupEnvSecretAsync?.(tokenKey))?.trim();
     if (envToken) {
-      const vaultOrigin = (await ctx.lookupVaultSecretAsync(originEnvKey))?.trim()
-        || (await ctx.lookupVaultSecretAsync(originSecretKey))?.trim()
+      const vaultOrigin = (await ctx.lookupVaultSecretAsync?.(originEnvKey))?.trim()
+        || (await ctx.lookupVaultSecretAsync?.(originSecretKey))?.trim()
+        || undefined;
+      const legacyOrigin = (await ctx.lookupLegacySecretAsync?.(originEnvKey))?.trim()
+        || (await ctx.lookupLegacySecretAsync?.(originSecretKey))?.trim()
         || undefined;
       const envOrigin = (await ctx.lookupEnvSecretAsync?.(originEnvKey))?.trim() || undefined;
-      return { token: envToken, pinnedOriginUrl: vaultOrigin ?? envOrigin, fromVault: false };
+      return { token: envToken, pinnedOriginUrl: vaultOrigin ?? legacyOrigin ?? envOrigin, fromVault: false };
     }
     return { token: undefined, pinnedOriginUrl: undefined, fromVault: false };
   }
@@ -701,12 +740,28 @@ export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Prom
     return resp.ok ? { delivered: true } : { delivered: false, error: `Mattermost webhook HTTP ${resp.status}` };
   }
 
-  // IRC over TLS with strict CRLF injection rejection & SSRF/DNS pinning across all resolved addresses
+  // IRC over TLS with strict CRLF injection rejection, host/port credential pinning & SSRF/DNS pinning across all resolved addresses
   const parsedIrc = parseIrcTarget(ctx.target);
-  const password = await ctx.lookupSecretAsync('IRC_PASSWORD');
+  const { token: password, pinnedOriginUrl: pinnedIrcOriginUrl } = await resolveTieredTokenAndOrigin(
+    ctx,
+    'IRC_PASSWORD',
+    IRC_ORIGIN_SECRET_KEY,
+    'IRC_SERVER_URL',
+  );
   ctx.addErrorSecret(password);
   if (password !== undefined) {
     assertNoIrcControlChars(password, 'password');
+    if (!pinnedIrcOriginUrl) {
+      throw new Error(
+        'Refusing to send IRC_PASSWORD to unpinned IRC server: configure IRC_SERVER_URL or channels.extended.configure({ ircServerUrl }) first',
+      );
+    }
+    const pinnedIrc = parsePinnedIrcServerOrigin(pinnedIrcOriginUrl);
+    if (parsedIrc.host !== pinnedIrc.host || parsedIrc.port !== pinnedIrc.port) {
+      throw new Error(
+        `Refusing to send IRC_PASSWORD to mismatched IRC server "ircs://${parsedIrc.host}:${parsedIrc.port}" (pinned server is "${pinnedIrc.canonicalOrigin}")`,
+      );
+    }
   }
   const privmsgFrame = formatIrcPrivmsgFrame(parsedIrc.channel, ctx.text);
   const frames: string[] = [];
@@ -753,6 +808,7 @@ export interface ConfigureExtendedChannelsInput {
   readonly mattermostServerUrl?: string | undefined;
   readonly mattermostWebhookSecret?: string | undefined;
   readonly ircPassword?: string | undefined;
+  readonly ircServerUrl?: string | undefined;
 }
 
 function validatePinnedServiceOrigin(rawUrl: string, label: string): string {
@@ -818,6 +874,11 @@ export function configureExtendedChannelCredentials(
     secretStore.set('IRC_PASSWORD', cleanPass, 'daemon-needed');
     updatedKeys.push('IRC_PASSWORD');
   }
+  if (input.ircServerUrl !== undefined) {
+    const pinned = parsePinnedIrcServerOrigin(checkClean(input.ircServerUrl, 'IRC_SERVER_URL'));
+    secretStore.set(IRC_ORIGIN_SECRET_KEY, pinned.canonicalOrigin, 'daemon-needed');
+    updatedKeys.push(IRC_ORIGIN_SECRET_KEY);
+  }
   return { updatedKeys };
 }
 
@@ -881,6 +942,7 @@ export function registerExtendedChannelRpcs(
       mattermostServerUrl: z.string().min(1).max(2_048).optional(),
       mattermostWebhookSecret: z.string().min(1).max(4_096).optional(),
       ircPassword: z.string().min(1).max(4_096).optional(),
+      ircServerUrl: z.string().min(1).max(2_048).optional(),
       sessionId: z.string().trim().min(1).max(256).optional(),
     }),
     handler: async (p) => {

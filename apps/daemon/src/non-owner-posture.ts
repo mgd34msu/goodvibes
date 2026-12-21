@@ -1,4 +1,6 @@
+import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ExposureTracker, PolicyGate } from '@goodvibes/policy';
+import { reclampSessionCeilingForLiveGlobal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import {
   getPrincipalPermissionCeiling,
@@ -13,6 +15,13 @@ export interface NonOwnerPostureDeps {
   readonly policy: { readonly taintLedger: Pick<PolicyGate['taintLedger'], 'recordRead'> };
   readonly markPeerExposed: (sessionId: string) => void;
   readonly narrowSessionCeiling: DaemonContext['narrowSessionCeiling'];
+}
+
+export interface NonOwnerPostureReclampDeps extends NonOwnerPostureDeps {
+  readonly sink: EventSink;
+  readonly engine: SessionEngine;
+  readonly policy: PolicyGate;
+  readonly isPeerExposed: (sessionId: string) => boolean;
 }
 
 /**
@@ -52,4 +61,28 @@ export function applyNonOwnerSessionInputPosture(
     turnInputParty: { party: 'other', who },
   });
   return true;
+}
+
+/**
+ * Apply monotonic non-owner posture AND immediately re-clamp materialized session overrides
+ * against the live global `permissions.mode` / `autonomy.level`.
+ */
+export function applyNonOwnerPostureAndReclamp(
+  deps: NonOwnerPostureReclampDeps,
+  sessionId: string,
+  caller: AuthPrincipal | undefined,
+  surface: string,
+  rawText: string,
+): boolean {
+  const applied = applyNonOwnerSessionInputPosture(deps, sessionId, caller, surface, rawText);
+  if (applied) {
+    reclampSessionCeilingForLiveGlobal(
+      deps.sink,
+      deps.engine,
+      deps.policy,
+      sessionId,
+      deps.isPeerExposed(sessionId),
+    );
+  }
+  return applied;
 }

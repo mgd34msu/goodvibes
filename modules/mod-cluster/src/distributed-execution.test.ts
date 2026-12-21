@@ -1133,4 +1133,372 @@ describe('MemoryReplicationBridge & SessionReplicationManager', () => {
       meshDb.close();
     }
   });
+
+  test('SessionReplicationManager enforces owner/epoch fencing, monotonic ceiling/policy narrowing, and malformed payload validation; MemoryReplicationBridge binds originNodeId; expired leases reject non-cancel controls', async () => {
+    // 1. SessionReplicationManager: same-epoch conflict, unilateral local takeover block, monotonic narrowing, malformed payload rejection
+    const strictOrigin: ClusterManagedPolicy = {
+      schemaVersion: 1,
+      organization: 'StrictOrigin',
+      limits: {
+        maxPermissionMode: 'ask',
+        allowedDrivers: ['codex', 'native'],
+        requireOsContainment: true,
+        allowRemoteAccess: false,
+      },
+    };
+    const localStrictWorker: ClusterManagedPolicy = {
+      schemaVersion: 1,
+      organization: 'StrictWorker',
+      limits: {
+        maxPermissionMode: 'jev-decides',
+        allowedDrivers: ['codex'],
+      },
+    };
+    const relaxedPolicy: ClusterManagedPolicy = {
+      schemaVersion: 1,
+      organization: 'Relaxed',
+      limits: {
+        maxPermissionMode: 'yolo',
+        allowedDrivers: ['native', 'codex', 'claude-code'],
+        requireOsContainment: false,
+        allowRemoteAccess: true,
+      },
+    };
+
+    const mgrLocal = new SessionReplicationManager({ localNodeId: 'node-owner', localManagedPolicy: strictOrigin });
+    const owned = mgrLocal.upsertOwnedSession({
+      sessionId: 'sess-mono',
+      fencingEpoch: 2,
+      workerMode: 'yolo',
+      jobCeiling: 'ask',
+      originPolicy: strictOrigin,
+      workerPolicy: localStrictWorker,
+    });
+    expect(owned.jobCeiling).toBe('ask');
+    expect(owned.effectivePolicyLimits.requireOsContainment).toBe(true);
+    expect(owned.effectivePolicyLimits.allowRemoteAccess).toBe(false);
+    expect(owned.effectivePolicyLimits.allowedDrivers).toEqual(['codex']);
+
+    // Sibling upsertOwnedSession cannot widen jobCeiling or relax originPolicy/workerPolicy!
+    const upsertedRelaxed = mgrLocal.upsertOwnedSession({
+      sessionId: 'sess-mono',
+      fencingEpoch: 2,
+      workerMode: 'yolo',
+      jobCeiling: 'yolo',
+      originPolicy: relaxedPolicy,
+      workerPolicy: relaxedPolicy,
+    });
+    expect(upsertedRelaxed.jobCeiling).toBe('ask');
+    expect(upsertedRelaxed.effectiveMode).toBe('ask');
+    expect(upsertedRelaxed.effectivePolicyLimits.requireOsContainment).toBe(true);
+    expect(upsertedRelaxed.effectivePolicyLimits.allowRemoteAccess).toBe(false);
+    expect(upsertedRelaxed.effectivePolicyLimits.allowedDrivers).toEqual(['codex']);
+
+    // Unilateral takeover of locally owned session by another peer (even with higher epoch!) MUST be refused
+    const unilateralTakeover = mgrLocal.ingestSessionDelta('node-peer', {
+      kind: 'session.delta',
+      sessionId: 'sess-mono',
+      ownerNodeId: 'node-peer',
+      fencingEpoch: 99,
+      seq: 1,
+      payload: {
+        workerMode: 'yolo',
+        jobCeiling: 'yolo',
+        exposure: { entries: [], incomplete: false },
+        taintLedger: { sources: [], incomplete: false },
+        lastEventSeq: 1,
+      },
+      sentAt: 1_700_000_001_000,
+    });
+    expect(unilateralTakeover.accepted).toBe(false);
+    expect(unilateralTakeover.reason).toMatch(/unilateral ownership takeover/i);
+    expect(mgrLocal.getSnapshot('sess-mono')?.ownerNodeId).toBe('node-owner');
+    expect(mgrLocal.getSnapshot('sess-mono')?.readOnly).toBe(false);
+
+    // After explicit transferOwnership, deltas from the new owner ARE accepted and stay monotonically narrowed
+    mgrLocal.transferOwnership({
+      sessionId: 'sess-mono',
+      newOwnerNodeId: 'node-peer',
+      newFencingEpoch: 3,
+      newWorkerPolicy: relaxedPolicy,
+    });
+    expect(mgrLocal.getSnapshot('sess-mono')?.readOnly).toBe(true);
+    expect(mgrLocal.getSnapshot('sess-mono')?.effectivePolicyLimits.allowedDrivers).toEqual(['codex']);
+
+    // Same-epoch conflicting owner on replica MUST be refused
+    const sameEpochConflict = mgrLocal.ingestSessionDelta('node-third', {
+      kind: 'session.delta',
+      sessionId: 'sess-mono',
+      ownerNodeId: 'node-third',
+      fencingEpoch: 3,
+      seq: 2,
+      payload: {
+        workerMode: 'ask',
+        jobCeiling: 'ask',
+        exposure: { entries: [], incomplete: false },
+        taintLedger: { sources: [], incomplete: false },
+        lastEventSeq: 2,
+      },
+      sentAt: 1_700_000_002_000,
+    });
+    expect(sameEpochConflict.accepted).toBe(false);
+    expect(sameEpochConflict.reason).toMatch(/Conflicting session owner/i);
+
+    // Inbound delta from legitimate owner attempting to wipe/relax jobCeiling & policies stays monotonically narrowed
+    const relaxedDelta = mgrLocal.ingestSessionDelta('node-peer', {
+      kind: 'session.delta',
+      sessionId: 'sess-mono',
+      ownerNodeId: 'node-peer',
+      fencingEpoch: 3,
+      seq: 2,
+      payload: {
+        workerMode: 'yolo',
+        jobCeiling: 'yolo',
+        originPolicy: relaxedPolicy,
+        workerPolicy: relaxedPolicy,
+        exposure: { entries: [], incomplete: false },
+        taintLedger: { sources: [], incomplete: false },
+        lastEventSeq: 5,
+      },
+      sentAt: 1_700_000_003_000,
+    });
+    expect(relaxedDelta.accepted).toBe(true);
+    expect(relaxedDelta.snapshot?.jobCeiling).toBe('ask');
+    expect(relaxedDelta.snapshot?.effectiveMode).toBe('ask');
+    expect(relaxedDelta.snapshot?.effectivePolicyLimits.requireOsContainment).toBe(true);
+    expect(relaxedDelta.snapshot?.effectivePolicyLimits.allowRemoteAccess).toBe(false);
+    expect(relaxedDelta.snapshot?.effectivePolicyLimits.allowedDrivers).toEqual(['codex']);
+
+    // Malformed originPolicy, workerPolicy, and events MUST reject cleanly without throwing TypeError
+    const badPolicyFrame = JSON.parse(JSON.stringify({
+      kind: 'session.delta',
+      sessionId: 'sess-mono',
+      ownerNodeId: 'node-peer',
+      fencingEpoch: 3,
+      seq: 3,
+      payload: {
+        workerMode: 'ask',
+        jobCeiling: 'ask',
+        originPolicy: { schemaVersion: 1, organization: 'Bad', limits: { allowedDrivers: 'not-an-array' } },
+        exposure: { entries: [], incomplete: false },
+        taintLedger: { sources: [], incomplete: false },
+        lastEventSeq: 6,
+      },
+      sentAt: 1_700_000_004_000,
+    }));
+    expect(() => mgrLocal.ingestSessionDelta('node-peer', badPolicyFrame)).not.toThrow();
+    expect(mgrLocal.ingestSessionDelta('node-peer', badPolicyFrame).accepted).toBe(false);
+
+    const badWorkerPolicyFrame = JSON.parse(JSON.stringify({
+      kind: 'session.delta',
+      sessionId: 'sess-mono',
+      ownerNodeId: 'node-peer',
+      fencingEpoch: 3,
+      seq: 3,
+      payload: {
+        workerMode: 'ask',
+        jobCeiling: 'ask',
+        workerPolicy: { schemaVersion: 1, organization: 'Bad', limits: null },
+        exposure: { entries: [], incomplete: false },
+        taintLedger: { sources: [], incomplete: false },
+        lastEventSeq: 6,
+      },
+      sentAt: 1_700_000_004_000,
+    }));
+    expect(() => mgrLocal.ingestSessionDelta('node-peer', badWorkerPolicyFrame)).not.toThrow();
+    expect(mgrLocal.ingestSessionDelta('node-peer', badWorkerPolicyFrame).accepted).toBe(false);
+
+    const badEventsFrame = JSON.parse(JSON.stringify({
+      kind: 'session.delta',
+      sessionId: 'sess-mono',
+      ownerNodeId: 'node-peer',
+      fencingEpoch: 3,
+      seq: 3,
+      payload: {
+        workerMode: 'ask',
+        jobCeiling: 'ask',
+        exposure: { entries: [], incomplete: false },
+        taintLedger: { sources: [], incomplete: false },
+        lastEventSeq: 6,
+        events: [null, { eventSeq: 'bad', kind: 42 }],
+      },
+      sentAt: 1_700_000_004_000,
+    }));
+    expect(() => mgrLocal.ingestSessionDelta('node-peer', badEventsFrame)).not.toThrow();
+    expect(mgrLocal.ingestSessionDelta('node-peer', badEventsFrame).accepted).toBe(false);
+
+    // 2. MemoryReplicationBridge binds inner entries[*].originNodeId & tombstones[*].originNodeId to authenticatedSenderId
+    const seenContexts: string[] = [];
+    const seenEntries: string[] = [];
+    const seenTombs: string[] = [];
+    const memPort: ReplicableMemoryStorePort = {
+      exportReplicableMemories: () => ({ entries: [], tombstones: [], maxLamportRev: 0 }),
+      ingestReplicatedMemory: (entry, context) => {
+        seenEntries.push(entry.id);
+        if (context) seenContexts.push(`entry:${context.authenticatedSenderId}`);
+        return { applied: true };
+      },
+      ingestReplicatedTombstone: (tomb, context) => {
+        seenTombs.push(tomb.memoryId);
+        if (context) seenContexts.push(`tomb:${context.authenticatedSenderId}`);
+        return { applied: true };
+      },
+    };
+    const bridge = new MemoryReplicationBridge({ store: memPort, localNodeId: 'node-b' });
+    const spoofRes = await bridge.ingestDeltaFrame('node-evil', {
+      kind: 'memory.delta',
+      originNodeId: 'node-evil',
+      lamportRev: 10,
+      entries: [
+        {
+          id: 'mem-forged-owner',
+          scope: 'global',
+          title: 'Spoofed owner',
+          content: 'Trying to impersonate trusted owner node',
+          tags: [],
+          cls: 'fact',
+          confidence: 90,
+          reviewState: 'fresh',
+          provenance: ['device:primary'],
+          writtenBy: 'owner',
+          originNodeId: 'node-trusted-owner',
+          lamportRev: 10,
+          updatedAt: 1_700_000_000_000,
+        },
+        {
+          id: 'mem-forged-tiebreak',
+          scope: 'global',
+          title: 'Spoofed tiebreak',
+          content: 'Trying to win LWW tie-break with zzzzzzzz',
+          tags: [],
+          cls: 'fact',
+          confidence: 90,
+          reviewState: 'fresh',
+          provenance: [],
+          writtenBy: 'agent',
+          originNodeId: 'zzzzzzzz',
+          lamportRev: 10,
+          updatedAt: 1_700_000_000_000,
+        },
+        {
+          id: 'mem-honest',
+          scope: 'global',
+          title: 'Honest entry',
+          content: 'Matches authenticated sender',
+          tags: [],
+          cls: 'fact',
+          confidence: 90,
+          reviewState: 'fresh',
+          provenance: [],
+          writtenBy: 'agent',
+          originNodeId: 'node-evil',
+          lamportRev: 10,
+          updatedAt: 1_700_000_000_000,
+        },
+      ],
+      tombstones: [
+        {
+          memoryId: 'dead-spoofed',
+          originNodeId: 'zzzzzzzz',
+          lamportRev: 10,
+          deletedAt: 1_700_000_000_000,
+        },
+        {
+          memoryId: 'dead-honest',
+          originNodeId: 'node-evil',
+          lamportRev: 10,
+          deletedAt: 1_700_000_000_000,
+        },
+      ],
+      sentAt: 1_700_000_000_000,
+    });
+    expect(spoofRes.acceptedEntries).toBe(1);
+    expect(spoofRes.acceptedTombstones).toBe(1);
+    expect(spoofRes.rejected).toBe(3);
+    expect(seenEntries).toEqual(['mem-honest']);
+    expect(seenTombs).toEqual(['dead-honest']);
+    expect(seenContexts).toEqual(['entry:node-evil', 'tomb:node-evil']);
+
+    // 3. Expired leases reject non-cancellation control actions (pause, resume, steer) in dispatchControl & handleControlFrame, while allowing kill/interrupt
+    const leaseDb = new Database(':memory:');
+    try {
+      let nowMs = 1_700_000_000_000;
+      const leases = new ClusterJobLeaseManager(leaseDb, { nowFn: () => nowMs });
+      const firedControls: JobControlFrame[] = [];
+      leases.onControl((f) => firedControls.push(f));
+
+      const lease1 = leases.claimJob({
+        jobId: 'job-exp-ctrl',
+        sessionId: 'sess-exp-ctrl',
+        ownerNodeId: 'node-owner',
+        workerNodeId: 'node-worker',
+        leaseTtlMs: 5_000,
+      });
+
+      // Advance clock past expiresAt without sweeping
+      nowMs = lease1.expiresAt + 100;
+      await expect(
+        leases.dispatchControl({ jobId: 'job-exp-ctrl', senderNodeId: 'node-owner', action: 'pause' }),
+      ).rejects.toThrow(/expired/i);
+      await expect(
+        leases.dispatchControl({ jobId: 'job-exp-ctrl', senderNodeId: 'node-owner', action: 'resume' }),
+      ).rejects.toThrow(/expired/i);
+      await expect(
+        leases.dispatchControl({ jobId: 'job-exp-ctrl', senderNodeId: 'node-owner', action: 'steer', steerMessage: 'pivot' }),
+      ).rejects.toThrow(/expired/i);
+      expect(leases.getLease('job-exp-ctrl')?.status).toBe('active');
+      expect(firedControls).toHaveLength(0);
+
+      for (const action of ['pause', 'resume', 'steer'] as const) {
+        const res = leases.handleControlFrame({
+          kind: 'job.control',
+          jobId: 'job-exp-ctrl',
+          sessionId: 'sess-exp-ctrl',
+          senderNodeId: 'node-owner',
+          targetWorkerNodeId: 'node-worker',
+          fencingEpoch: lease1.fencingEpoch,
+          action,
+          ...(action === 'steer' ? { steerMessage: 'pivot' } : {}),
+          issuedAt: nowMs,
+        });
+        expect(res.accepted).toBe(false);
+        expect(res.reason).toMatch(/expired/i);
+      }
+      expect(leases.getLease('job-exp-ctrl')?.status).toBe('active');
+      expect(firedControls).toHaveLength(0);
+
+      // Cancellation (kill / interrupt) IS still permitted on an expired active lease
+      const killFrame = await leases.dispatchControl({
+        jobId: 'job-exp-ctrl',
+        senderNodeId: 'node-owner',
+        action: 'kill',
+        reason: 'cleanup expired job',
+      });
+      expect(killFrame.action).toBe('kill');
+      expect(leases.getLease('job-exp-ctrl')?.status).toBe('cancelled');
+
+      const lease2 = leases.claimJob({
+        jobId: 'job-exp-ctrl-2',
+        sessionId: 'sess-exp-ctrl-2',
+        ownerNodeId: 'node-owner',
+        workerNodeId: 'node-worker',
+        leaseTtlMs: 5_000,
+      });
+      nowMs = lease2.expiresAt + 100;
+      const interruptRes = leases.handleControlFrame({
+        kind: 'job.control',
+        jobId: 'job-exp-ctrl-2',
+        sessionId: 'sess-exp-ctrl-2',
+        senderNodeId: 'node-owner',
+        targetWorkerNodeId: 'node-worker',
+        fencingEpoch: lease2.fencingEpoch,
+        action: 'interrupt',
+        issuedAt: nowMs,
+      });
+      expect(interruptRes.accepted).toBe(true);
+      expect(leases.getLease('job-exp-ctrl-2')?.status).toBe('cancelled');
+    } finally {
+      leaseDb.close();
+    }
+  });
 });

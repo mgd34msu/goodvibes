@@ -323,4 +323,62 @@ describe('NativeAgentDriver multi-workspace forwarding & credential pool hardeni
       driver.dispose();
     }
   });
+
+  test('propagates isReadOnlySession=true into tool execution when GOODVIBES_ACP_STARTED_FOR is inherited via options.env or process.env', async () => {
+    const ws = makeTempDir('gv-nat-acp-ro-');
+    const observedReadOnly: Array<boolean | undefined> = [];
+    const { z } = await import('zod');
+
+    const runCase = async (optsEnv: Record<string, string> | undefined, procVal: string | undefined): Promise<void> => {
+      const prev = process.env['GOODVIBES_ACP_STARTED_FOR'];
+      if (procVal !== undefined) process.env['GOODVIBES_ACP_STARTED_FOR'] = procVal;
+      else delete process.env['GOODVIBES_ACP_STARTED_FOR'];
+
+      const tools = new ToolRegistry();
+      tools.register({
+        name: 'probe_ro_ctx',
+        riskClass: 'read',
+        description: 'Records ctx.isReadOnlySession',
+        inputSchema: z.object({}),
+        describeActivity: () => ({ label: 'probe' }),
+        execute: async (_input, ctx) => {
+          observedReadOnly.push(ctx.isReadOnlySession);
+          return { ok: true, output: 'ok' };
+        },
+      });
+      let calls = 0;
+      const driver = new NativeAgentDriver({
+        tools,
+        env: optsEnv ?? { OPENAI_API_KEY: 'test-key' },
+        fetchImpl: async () => {
+          calls += 1;
+          return calls === 1
+            ? openAiToolCallReply([{ id: 'c_probe', name: 'probe_ro_ctx', args: {} }])
+            : openAiTextReply('done');
+        },
+      });
+      try {
+        const session = await driver.startSession({
+          sessionId: `sess-acp-ro-${observedReadOnly.length}`,
+          cwd: ws,
+          model: 'openai/gpt-4.1',
+        });
+        await session.sendTurn(
+          'probe',
+          { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
+          new AbortController().signal,
+        );
+        await session.stop();
+      } finally {
+        if (prev === undefined) delete process.env['GOODVIBES_ACP_STARTED_FOR'];
+        else process.env['GOODVIBES_ACP_STARTED_FOR'] = prev;
+      }
+    };
+
+    await runCase({ OPENAI_API_KEY: 'test-key', GOODVIBES_ACP_STARTED_FOR: 'other:peer' }, undefined);
+    await runCase({ OPENAI_API_KEY: 'test-key' }, 'other:inherited-env');
+    await runCase({ OPENAI_API_KEY: 'test-key' }, undefined);
+
+    expect(observedReadOnly).toEqual([true, true, undefined]);
+  });
 });

@@ -1716,6 +1716,143 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         expect(liveNestedRo.exitCode).not.toBe(0);
         expect(existsSync(join(wsNestedRo, 'pwn'))).toBe(false);
       }
+
+      // 4. Landlock & bwrap hardening for extraRwBinds ancestors of readOnlyCwd, nested RO VFS parent-rename,
+      // and nonexistent nested safeExtraRoPaths
+      const rwAncestor = join(base, 'rw-parent');
+      const rwSub = join(rwAncestor, 'sub');
+      const nestedRoCwd = join(rwSub, 'repo-a');
+      const rwSiblingDir = join(rwAncestor, 'writable-sibling');
+      const rwSubSiblingFile = join(rwSub, 'sibling.txt');
+      mkdirSync(nestedRoCwd, { recursive: true });
+      mkdirSync(rwSiblingDir, { recursive: true });
+      writeFileSync(join(nestedRoCwd, 'locked.txt'), 'original\n');
+      writeFileSync(rwSubSiblingFile, 'before\n');
+
+      const realRwAncestor = realpathSync(rwAncestor);
+      const realRwSub = realpathSync(rwSub);
+      const realNestedRoCwd = realpathSync(nestedRoCwd);
+      const realRwSiblingDir = realpathSync(rwSiblingDir);
+      const realRwSubSiblingFile = realpathSync(rwSubSiblingFile);
+
+      // 4a. Landlock: extraRwBinds ancestor of readOnlyCwd must NEVER add ancestor or readOnlyCwd to rwSet
+      const llAncestorRw = buildLandlockWrappedCommand(['/bin/echo', 'hi'], {
+        python3Path: '/usr/bin/python3',
+        abiVersion: 3,
+        cwd: nestedRoCwd,
+        readOnlyCwd: true,
+        extraRwBinds: [rwAncestor],
+        homeDir: base,
+      });
+      const llAncestorCfg = JSON.parse(llAncestorRw[4] ?? '{}') as { ro?: string[]; rw?: string[] };
+      expect(llAncestorCfg.rw ?? []).not.toContain(realRwAncestor);
+      expect(llAncestorCfg.rw ?? []).not.toContain(realRwSub);
+      expect(llAncestorCfg.rw ?? []).not.toContain(realNestedRoCwd);
+      expect(llAncestorCfg.rw ?? []).toContain(realRwSiblingDir);
+      expect(llAncestorCfg.rw ?? []).toContain(realRwSubSiblingFile);
+      expect(llAncestorCfg.ro ?? []).toContain(realNestedRoCwd);
+      expect(llAncestorCfg.ro ?? []).toContain(realRwAncestor);
+
+      // 4b. Landlock: privateTmpDir ancestor of readOnlyCwd also cannot defeat readOnlyCwd
+      const llTmpAncestor = buildLandlockWrappedCommand(['/bin/echo', 'hi'], {
+        python3Path: '/usr/bin/python3',
+        abiVersion: 3,
+        cwd: nestedRoCwd,
+        readOnlyCwd: true,
+        privateTmpDir: rwAncestor,
+        homeDir: base,
+      });
+      const llTmpCfg = JSON.parse(llTmpAncestor[4] ?? '{}') as { ro?: string[]; rw?: string[] };
+      expect(llTmpCfg.rw ?? []).not.toContain(realRwAncestor);
+      expect(llTmpCfg.rw ?? []).not.toContain(realNestedRoCwd);
+
+      // 4c. Live Linux bwrap proofs:
+      //  - nested RO bind inside writable cwd blocks `mv sub sub.moved` (EBUSY) while sibling stays writable
+      //  - nested readOnlyCwd inside extraRwBinds emits `--ro-bind realCwd realCwd` AFTER overlay mounts,
+      //    blocks writes to readOnlyCwd (EROFS) AND blocks `mv sub sub.moved` (EBUSY)
+      //  - nonexistent nested safeExtraRoPaths cannot be created on host and leave zero host artifacts
+      if (detectBubblewrapPath()) {
+        // Nested RO bind parent-rename proof
+        const wsSubSibling = join(wsSub, 'writable-sibling.txt');
+        writeFileSync(wsSubSibling, 'init\n');
+        const realWsSubSibling = realpathSync(wsSubSibling);
+        const wNestedRo = wrapContainedCommand(['/bin/true'], {
+          cwd: ws,
+          useBubblewrap: true,
+          extraRoBinds: [wsNestedRo],
+        });
+        const nestedOverlayIdx = wNestedRo.cmd.join(' ').indexOf(`--tmpfs ${realWsSub}`);
+        const nestedRoBindIdx = wNestedRo.cmd.join(' ').indexOf(`--ro-bind ${realWsNestedRo} ${realWsNestedRo}`);
+        expect(nestedOverlayIdx).toBeGreaterThan(-1);
+        expect(nestedRoBindIdx).toBeGreaterThan(nestedOverlayIdx);
+
+        const liveRenameNestedRo = await runContained(
+          [
+            '/bin/sh',
+            '-c',
+            `! mv "${realWsSub}" "${realWsSub}.moved" 2>/dev/null && ! touch "${realWsNestedRo}/pwn" 2>/dev/null && echo updated > "${realWsSubSibling}"`,
+          ],
+          { cwd: ws, useBubblewrap: true, extraRoBinds: [wsNestedRo] },
+        );
+        expect(liveRenameNestedRo.exitCode).toBe(0);
+        expect(existsSync(`${wsSub}.moved`)).toBe(false);
+        expect(existsSync(join(wsNestedRo, 'pwn'))).toBe(false);
+        expect(readFileSync(wsSubSibling, 'utf8').trim()).toBe('updated');
+
+        // Nested readOnlyCwd inside extraRwBinds ancestor proof
+        const wNestedRoCwd = wrapContainedCommand(['/bin/true'], {
+          cwd: nestedRoCwd,
+          useBubblewrap: true,
+          readOnlyCwd: true,
+          extraRwBinds: [rwAncestor],
+        });
+        const wNestedRoCwdJoined = wNestedRoCwd.cmd.join(' ');
+        const subOverlayIdx = wNestedRoCwdJoined.indexOf(`--tmpfs ${realRwSub}`);
+        const cwdRoBindIdx = wNestedRoCwdJoined.indexOf(`--ro-bind ${realNestedRoCwd} ${realNestedRoCwd}`);
+        expect(subOverlayIdx).toBeGreaterThan(-1);
+        expect(cwdRoBindIdx).toBeGreaterThan(subOverlayIdx);
+
+        const liveNestedRoCwd = await runContained(
+          [
+            '/bin/sh',
+            '-c',
+            [
+              `! touch "${realNestedRoCwd}/pwn" 2>/dev/null`,
+              `! mv "${realRwSub}" "${realRwSub}.moved" 2>/dev/null`,
+              `! mv "${realNestedRoCwd}" "${realNestedRoCwd}.moved" 2>/dev/null`,
+              `test "$(cat "${realNestedRoCwd}/locked.txt")" = "original"`,
+              `echo sibling-ok > "${realRwSubSiblingFile}"`,
+            ].join(' && '),
+          ],
+          { cwd: nestedRoCwd, useBubblewrap: true, readOnlyCwd: true, extraRwBinds: [rwAncestor] },
+        );
+        expect(liveNestedRoCwd.exitCode).toBe(0);
+        expect(existsSync(join(nestedRoCwd, 'pwn'))).toBe(false);
+        expect(existsSync(`${rwSub}.moved`)).toBe(false);
+        expect(readFileSync(rwSubSiblingFile, 'utf8').trim()).toBe('sibling-ok');
+
+        // Nonexistent nested safeExtraRoPaths cannot be created on host and leave zero host files/dirs
+        const nonexistentRo1 = join(wsSub, 'future-ro');
+        const nonexistentDir = join(ws, 'missing-parent');
+        const nonexistentRo2 = join(nonexistentDir, 'future-child');
+        const liveMissingRo = await runContained(
+          [
+            '/bin/sh',
+            '-c',
+            [
+              `! mkdir "${nonexistentRo1}" 2>/dev/null`,
+              `! mkdir -p "${nonexistentRo2}/sub" 2>/dev/null`,
+              `! mv "${realWsSub}" "${realWsSub}.moved" 2>/dev/null`,
+              `echo discarded > "${nonexistentRo1}" 2>/dev/null || true`,
+            ].join(' && '),
+          ],
+          { cwd: ws, useBubblewrap: true, extraRoBinds: [nonexistentRo1, nonexistentRo2] },
+        );
+        expect(liveMissingRo.exitCode).toBe(0);
+        expect(existsSync(nonexistentRo1)).toBe(false);
+        expect(existsSync(nonexistentDir)).toBe(false);
+        expect(existsSync(`${wsSub}.moved`)).toBe(false);
+      }
     } finally {
       rmSync(base, { recursive: true, force: true });
     }

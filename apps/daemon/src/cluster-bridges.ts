@@ -63,6 +63,7 @@ import type {
   SpawnDelegatedSessionRequest,
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
+import { applyNonOwnerPostureAndReclamp } from './non-owner-posture.ts';
 
 export interface DaemonClusterBridges {
   readonly getJobLeaseManager: () => ClusterJobLeaseManager | null;
@@ -535,7 +536,9 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
     );
     const parentCeiling = req.parentSessionId ? readSessionCeiling(daemon.sink, req.parentSessionId)?.permissionCeiling : undefined;
     const caller = requestPrincipalStorage.getStore();
-    const callerCeiling = getPrincipalPermissionCeiling(caller);
+    const callerCeiling =
+      getPrincipalPermissionCeiling(caller)
+      ?? (caller?.kind === 'device' && !caller.scopes.includes('admin') ? 'jev-decides' : undefined);
     let jobCeiling: PermissionMode = hostMode;
     if (parentCeiling) {
       jobCeiling = intersectPermissionModes(jobCeiling, parentCeiling);
@@ -574,6 +577,7 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
       daemon.markPeerExposed(child.id);
     }
     daemon.narrowSessionCeiling(child.id, req.parentSessionId, { permissionMode: effectiveMode });
+    applyNonOwnerPostureAndReclamp(daemon, child.id, caller, 'delegate.spawn', req.prompt);
     const parentDepth = req.parentSessionId ? (daemon.delegationDepth.get(req.parentSessionId) ?? 0) : 0;
     daemon.markDelegatedChild(child.id, parentDepth + 1);
 

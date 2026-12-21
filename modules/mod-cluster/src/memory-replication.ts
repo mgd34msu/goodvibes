@@ -61,6 +61,10 @@ export interface MemoryReplicationIngestOutcome {
   readonly reason?: string | undefined;
 }
 
+export interface ReplicatedMemoryIngestContext {
+  readonly authenticatedSenderId: string;
+}
+
 export interface ReplicableMemoryStorePort {
   exportReplicableMemories(
     sinceLamportRev: number,
@@ -71,9 +75,11 @@ export interface ReplicableMemoryStorePort {
   ): MemoryReplicationExportBatch;
   ingestReplicatedMemory(
     entry: ReplicatedMemoryEntryPayload,
+    context?: ReplicatedMemoryIngestContext,
   ): MemoryReplicationIngestOutcome | Promise<MemoryReplicationIngestOutcome>;
   ingestReplicatedTombstone(
     tombstone: ReplicatedMemoryTombstonePayload,
+    context?: ReplicatedMemoryIngestContext,
   ): MemoryReplicationIngestOutcome | Promise<MemoryReplicationIngestOutcome>;
 }
 
@@ -396,8 +402,17 @@ export class MemoryReplicationBridge {
       this.lastRejectionReason = reason;
       return { acceptedEntries: 0, acceptedTombstones: 0, rejected: 1, errors: [reason] };
     }
-    if (frame.originNodeId !== authenticatedSenderId) {
-      const reason = `Memory delta sender mismatch ("${frame.originNodeId}" !== "${authenticatedSenderId}")`;
+    let verifiedSenderId: string;
+    try {
+      verifiedSenderId = validateMeshNodeId(authenticatedSenderId, 'Memory delta authenticatedSenderId');
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.rejectedEntries += 1;
+      this.lastRejectionReason = reason;
+      return { acceptedEntries: 0, acceptedTombstones: 0, rejected: 1, errors: [reason] };
+    }
+    if (frame.originNodeId !== verifiedSenderId) {
+      const reason = `Memory delta sender mismatch ("${frame.originNodeId}" !== "${verifiedSenderId}")`;
       this.rejectedEntries += 1;
       this.lastRejectionReason = reason;
       return { acceptedEntries: 0, acceptedTombstones: 0, rejected: 1, errors: [reason] };
@@ -420,7 +435,14 @@ export class MemoryReplicationBridge {
         if (!this.allowedScopes.includes(validated.scope)) {
           throw new Error(`Scope "${validated.scope}" is not opted-in on receiving node`);
         }
-        const res = await this.store.ingestReplicatedMemory(validated);
+        if (validated.originNodeId !== verifiedSenderId) {
+          throw new Error(
+            `Replicated memory entry originNodeId "${validated.originNodeId}" does not match authenticated sender "${verifiedSenderId}"`,
+          );
+        }
+        const res = await this.store.ingestReplicatedMemory(validated, {
+          authenticatedSenderId: verifiedSenderId,
+        });
         if (res.applied) {
           acceptedEntries += 1;
           this.acceptedEntries += 1;
@@ -437,7 +459,14 @@ export class MemoryReplicationBridge {
     for (const rawTomb of frame.tombstones) {
       try {
         const validated = validateReplicatedMemoryTombstonePayload(rawTomb);
-        const res = await this.store.ingestReplicatedTombstone(validated);
+        if (validated.originNodeId !== verifiedSenderId) {
+          throw new Error(
+            `Replicated memory tombstone originNodeId "${validated.originNodeId}" does not match authenticated sender "${verifiedSenderId}"`,
+          );
+        }
+        const res = await this.store.ingestReplicatedTombstone(validated, {
+          authenticatedSenderId: verifiedSenderId,
+        });
         if (res.applied) {
           acceptedTombstones += 1;
           this.acceptedTombstones += 1;

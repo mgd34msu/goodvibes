@@ -803,25 +803,28 @@ export function sanitizeEventEnvelopeForPrincipal(
     } else if (domain === 'room') {
       if (envelope.event.type === 'room.created') {
         const rm = envelope.event.room;
-        const pKey = toPrincipalKey(principal);
-        const allowedRoom = Boolean(
-          (rm.projectId && principal.workspaceIds.includes(rm.projectId))
-          || rm.participants.some((pt) => pt.principalId === pKey),
-        );
-        if (!allowedRoom) return null;
+        if (rm.projectId) {
+          if (!principal.workspaceIds.includes(rm.projectId)) return null;
+        } else {
+          const pKey = toPrincipalKey(principal);
+          if (!rm.participants.some((pt) => pt.principalId === pKey)) return null;
+        }
       } else {
         const roomEv = envelope.event as { readonly roomId?: string };
         const evRoomId = roomEv.roomId;
-        const allowedViaRoom = Boolean(evRoomId && isRoomAllowedForPrincipal?.(evRoomId, principal));
-        const allowedViaSession = Boolean(
-          envelope.sessionId
-          && resolveSessionProjectId
-          && (() => {
-            const projId = resolveSessionProjectId(envelope.sessionId);
-            return Boolean(projId && principal.workspaceIds.includes(projId));
-          })(),
-        );
-        if (!allowedViaRoom && !allowedViaSession) return null;
+        if (evRoomId && isRoomAllowedForPrincipal) {
+          if (!isRoomAllowedForPrincipal(evRoomId, principal)) return null;
+        } else {
+          const allowedViaSession = Boolean(
+            envelope.sessionId
+            && resolveSessionProjectId
+            && (() => {
+              const projId = resolveSessionProjectId(envelope.sessionId);
+              return Boolean(projId && principal.workspaceIds.includes(projId));
+            })(),
+          );
+          if (!allowedViaSession) return null;
+        }
       }
     } else if (envelope.sessionId) {
       const projId = resolveSessionProjectId?.(envelope.sessionId);
@@ -1039,4 +1042,50 @@ export function redactRpcOutputForPrincipal<T>(
     return redactValue(value, 'export', effectiveCtx) as T;
   }
   return redactValue(value, 'local', { secretValues: effectiveCtx.secretValues }) as T;
+}
+
+export function sanitizeGitRpcOutputForPrincipal<T>(
+  method: string,
+  value: T,
+  principal: AuthPrincipal | undefined,
+  redactionContext?: ExportRedactionContext | undefined,
+): T {
+  let out: unknown = value;
+  if (shouldStripHostPathsForPrincipal(principal) && out && typeof out === 'object' && !Array.isArray(out)) {
+    const rec = out as Record<string, unknown>;
+    if (method === 'git.worktree.list' && Array.isArray(rec['worktrees'])) {
+      out = {
+        ...rec,
+        worktrees: rec['worktrees'].map((entry) => {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+          const wt = entry as Record<string, unknown>;
+          const rawPath = typeof wt['path'] === 'string' ? wt['path'] : '';
+          return {
+            ...wt,
+            path: rawPath ? `[workspace]/${basename(rawPath) || 'worktree'}` : '[workspace]',
+          };
+        }),
+      };
+    } else if (method === 'git.worktree.create' && typeof rec['path'] === 'string') {
+      out = {
+        ...rec,
+        path: `[workspace]/${basename(rec['path']) || 'worktree'}`,
+      };
+    } else if (method === 'git.checkpoint.create' && 'repoPath' in rec) {
+      const { repoPath: _rp, ...rest } = rec;
+      out = rest;
+    } else if (
+      method === 'git.checkpoint.restore'
+      && rec['safetyCheckpoint']
+      && typeof rec['safetyCheckpoint'] === 'object'
+      && !Array.isArray(rec['safetyCheckpoint'])
+    ) {
+      const sc = rec['safetyCheckpoint'] as Record<string, unknown>;
+      if ('repoPath' in sc) {
+        const { repoPath: _rp, ...restSc } = sc;
+        out = { ...rec, safetyCheckpoint: restSc };
+      }
+    }
+  }
+  return redactRpcOutputForPrincipal(out as T, principal, redactionContext);
 }

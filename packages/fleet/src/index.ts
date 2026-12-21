@@ -2364,8 +2364,27 @@ export function createFleetModule(
               throw new Error('Forbidden: non-owner user principal must bind registered fleet nodes to an allowed session');
             }
           }
-          if (readFilter?.allowedSessionIds !== undefined && !sessionAllowedByList(p.sessionId, readFilter.allowedSessionIds)) {
-            throw new Error('Forbidden: principal may only register fleet nodes within allowed sessions');
+          const parentNode = p.parentId !== undefined ? fleet.getProcessNode(p.parentId) : undefined;
+          const parentSidFromId =
+            p.parentId !== undefined && p.parentId.startsWith('session:') && p.parentId.length > 'session:'.length
+              ? p.parentId.slice('session:'.length)
+              : undefined;
+          if (readFilter?.allowedSessionIds !== undefined) {
+            if (!sessionAllowedByList(p.sessionId, readFilter.allowedSessionIds)) {
+              throw new Error('Forbidden: principal may only register fleet nodes within allowed sessions');
+            }
+            if (existing && !sessionAllowedByList(existing.sessionId, readFilter.allowedSessionIds)) {
+              throw new Error('Forbidden: cannot update fleet node outside caller allowed sessions');
+            }
+            if (p.parentId !== undefined) {
+              const parentAllowed = parentNode
+                ? sessionAllowedByList(parentNode.sessionId, readFilter.allowedSessionIds)
+                  && (!isRestrictedCaller || !isHostGlobalFleetNode(parentNode))
+                : parentSidFromId !== undefined && sessionAllowedByList(parentSidFromId, readFilter.allowedSessionIds);
+              if (!parentAllowed) {
+                throw new Error('Forbidden: parentId must reference a fleet node or session within allowed sessions');
+              }
+            }
           }
           if (readFilter?.sessionId !== undefined) {
             if (p.sessionId !== readFilter.sessionId) {
@@ -2374,6 +2393,14 @@ export function createFleetModule(
             if (existing && existing.sessionId !== readFilter.sessionId) {
               throw new Error('Forbidden: cannot update fleet node outside caller session scope');
             }
+            if (p.parentId !== undefined) {
+              const parentAllowed = parentNode
+                ? parentNode.sessionId === readFilter.sessionId && !isHostGlobalFleetNode(parentNode)
+                : parentSidFromId === readFilter.sessionId;
+              if (!parentAllowed) {
+                throw new Error('Forbidden: parentId must reference a fleet node or session within caller session scope');
+              }
+            }
           }
           if (readFilter?.isPeer === true) {
             if (!p.sessionId) {
@@ -2381,6 +2408,9 @@ export function createFleetModule(
             }
             if (existing && !isPeerVisibleFleetNode(existing)) {
               throw new Error('Forbidden: peer principals may only update session-bound non-host fleet nodes');
+            }
+            if (p.parentId !== undefined && (RESERVED_OBSERVED_ID_RE.test(p.parentId) || (parentNode && !isPeerVisibleFleetNode(parentNode)))) {
+              throw new Error('Forbidden: peer principals may only attach fleet nodes to session-bound non-host parents');
             }
           }
           if (p.kind === 'session' && !existing) {

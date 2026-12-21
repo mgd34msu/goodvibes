@@ -9,6 +9,7 @@ import {
   buildNonOwnerPartyEnv,
   createStderrRingBuffer,
   drainStream,
+  evaluateReadOnlyWorkspaceRootDeny,
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
   hasHarnessWritePayload,
@@ -245,6 +246,7 @@ export class MuseAgentDriver implements AgentDriver {
         sandboxPolicy: effectiveSandboxPolicy,
         boundary: requireOsContainment ? 'required' : 'host-allowed',
         isolateNetwork: false,
+        ...(workspaceBinds.primaryReadOnly ? { readOnlyCwd: true } : {}),
         extraRoBinds: mergedRoBinds,
         extraRwBinds: mergedRwBinds,
       });
@@ -545,15 +547,22 @@ export class MuseAgentDriver implements AgentDriver {
         ? AbortSignal.any([approvalAbort.signal, turnRef.signal, turnRef.turnAbort.signal, sessionAbort.signal])
         : AbortSignal.any([approvalAbort.signal, sessionAbort.signal]);
 
+      const approvalKind: 'command' | 'file-change' | 'tool' =
+        effectiveRiskClass === 'exec' ? 'command' : (targetPaths.length > 0 || carriesWritePayload) ? 'file-change' : 'tool';
+      const roDenyReason = evaluateReadOnlyWorkspaceRootDeny({
+        readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots, workspaceRoot: sessionOpts.cwd,
+        toolName, riskClass: effectiveRiskClass, kind: approvalKind, targetPaths,
+        rawInput: extracted.normalizedRawInput ?? params, carriesWritePayload,
+      });
       let approved = false;
       try {
-        if (!isReadOnlySession && !isStaleReqTurn && turnRef && !effectiveSignal.aborted && !closed && !stopping && !disconnected) {
+        if (!isReadOnlySession && !roDenyReason && !isStaleReqTurn && turnRef && !effectiveSignal.aborted && !closed && !stopping && !disconnected) {
           const req = {
             callId: approvalId,
             toolName,
             // Preserve 'write' riskClass for non-shell tools AND elevate write-bearing shell payloads to 'write'.
             riskClass: effectiveRiskClass,
-            kind: (effectiveRiskClass === 'exec' ? 'command' : (targetPaths.length > 0 || carriesWritePayload) ? 'file-change' : 'tool') as 'command' | 'file-change' | 'tool',
+            kind: approvalKind,
             summary: command
               ? `Muse: ${redactLocalText(command).slice(0, 80)}`
               : `Muse ${redactLocalText(toolName).slice(0, 120)}`,

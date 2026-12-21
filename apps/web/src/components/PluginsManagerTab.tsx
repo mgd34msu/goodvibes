@@ -291,6 +291,8 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   const { client, connected, callWithStepUp: externalCallWithStepUp, onNotify } = props;
   const internalStepUp = useStepUpRpc(client);
   const invokeAdminRpc = externalCallWithStepUp ?? internalStepUp.callWithStepUp;
+  const invokeAdminRpcRef = useRef(invokeAdminRpc);
+  invokeAdminRpcRef.current = invokeAdminRpc;
 
   const [statusData, setStatusData] = useState<PluginStatusResponse | null>(null);
   const [bundles, setBundles] = useState<readonly InstalledBundleEntry[]>([]);
@@ -370,9 +372,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     setError(null);
     try {
       const [statusRes, bundlesRes, trustRes] = await Promise.allSettled([
-        reqClient.call<PluginStatusResponse>('plugins.status', { includeLogs: true }),
-        reqClient.call<{ readonly bundles?: readonly InstalledBundleEntry[] | undefined }>('plugins.bundles.list', {}),
-        reqClient.call<{
+        invokeAdminRpcRef.current<PluginStatusResponse>('plugins.status', { includeLogs: true }),
+        invokeAdminRpcRef.current<{ readonly bundles?: readonly InstalledBundleEntry[] | undefined }>('plugins.bundles.list', {}),
+        invokeAdminRpcRef.current<{
           readonly records?: readonly PluginTrustRecordEntry[] | undefined;
         }>('plugins.trust.list', {}),
       ]);
@@ -380,7 +382,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
 
       if (statusRes.status === 'fulfilled' && statusRes.value && typeof statusRes.value === 'object') {
         setStatusData(statusRes.value);
-      } else if (statusRes.status === 'rejected') {
+      } else if (statusRes.status === 'rejected' && !isStepUpCancelledError(statusRes.reason)) {
         setError(errMsg(statusRes.reason));
       }
 
@@ -595,7 +597,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     setError(null);
     try {
       const trimmedPem = verifyPubkeyPem.trim();
-      const res = await reqClient.call<unknown>('plugins.verify', {
+      const res = await invokeAdminRpc<unknown>('plugins.verify', {
         id,
         ...(validKind ? { kind: validKind } : {}),
         ...(trimmedPem ? { publicKeyPem: trimmedPem } : {}),
@@ -634,7 +636,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         .map((s) => s.trim())
         .filter(Boolean);
       const isHttp = /^https?:\/\//i.test(target);
-      const res = await reqClient.call<{
+      const res = await invokeAdminRpc<{
         readonly signed?: boolean | undefined;
         readonly index?: {
           readonly version?: number | undefined;

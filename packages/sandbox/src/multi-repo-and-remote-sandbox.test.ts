@@ -544,4 +544,107 @@ describe('Remote sandbox providers', () => {
       else process.env['KUBECONFIG'] = origKube;
     }
   });
+
+  test('Docker buildDockerCreateArgs and Windows AppContainer ACL spec enforce RO-dominates-RW and readOnlyCwd', () => {
+    const base = makeTempDir('gv-ro-dom-');
+    const parent = join(base, 'parent');
+    const repoA = join(parent, 'repo-a');
+    const repoASub = join(repoA, 'sub');
+    const repoAVendor = join(repoA, 'vendor');
+    const repoB = join(base, 'repo-b');
+    const repoBSub = join(repoB, 'sub');
+    const repoBDeep = join(repoBSub, 'deep');
+    mkdirSync(repoASub, { recursive: true });
+    mkdirSync(repoAVendor, { recursive: true });
+    mkdirSync(repoBDeep, { recursive: true });
+
+    const realParent = realpathSync(parent);
+    const realRepoA = realpathSync(repoA);
+    const realRepoASub = realpathSync(repoASub);
+    const realRepoAVendor = realpathSync(repoAVendor);
+    const realRepoB = realpathSync(repoB);
+    const realRepoBSub = realpathSync(repoBSub);
+    const realRepoBDeep = realpathSync(repoBDeep);
+
+    const provider = new DockerIronProxySandboxProvider();
+    const sidecar = buildIronProxySidecarConfig({ sessionId: 'rodom1', isolateNetwork: true });
+
+    // 1. Explicit readOnlyCwd makes /workspace readonly and excludes RW binds inside cwd
+    const roCwdArgs = provider.buildDockerCreateArgs(
+      'rodom1',
+      { cwd: repoA, readOnlyCwd: true, extraRwBinds: [repoA, repoASub, repoB] },
+      sidecar,
+    );
+    expect(roCwdArgs).toContain(`type=bind,source=${realRepoA},target=/workspace,readonly`);
+    expect(roCwdArgs).not.toContain(`type=bind,source=${realRepoA},target=/workspace`);
+    expect(roCwdArgs).not.toContain(`type=bind,source=${realRepoASub},target=${realRepoASub}`);
+    expect(roCwdArgs).toContain(`type=bind,source=${realRepoB},target=${realRepoB}`);
+
+    // 2. cwd inside extraRoBinds makes /workspace readonly and excludes same-path / child RW binds
+    const cwdInRoArgs = provider.buildDockerCreateArgs(
+      'rodom2',
+      { cwd: repoASub, extraRoBinds: [repoA, repoB], extraRwBinds: [repoB, repoBSub] },
+      sidecar,
+    );
+    expect(cwdInRoArgs).toContain(`type=bind,source=${realRepoASub},target=/workspace,readonly`);
+    expect(cwdInRoArgs).not.toContain(`type=bind,source=${realRepoB},target=${realRepoB}`);
+    expect(cwdInRoArgs).not.toContain(`type=bind,source=${realRepoBSub},target=${realRepoBSub}`);
+    expect(cwdInRoArgs).toContain(`type=bind,source=${realRepoB},target=${realRepoB},readonly`);
+
+    // 3. Nested RO binds inside RW binds are emitted AFTER RW binds and shallowest-first;
+    //    nested RO binds inside writable cwd are also mounted readonly under /workspace/<rel>
+    const nestedArgs = provider.buildDockerCreateArgs(
+      'rodom3',
+      {
+        cwd: repoA,
+        extraRwBinds: [repoB],
+        extraRoBinds: [repoBDeep, repoBSub, repoAVendor],
+      },
+      sidecar,
+    );
+    const rwBIdx = nestedArgs.indexOf(`type=bind,source=${realRepoB},target=${realRepoB}`);
+    const roBSubIdx = nestedArgs.indexOf(`type=bind,source=${realRepoBSub},target=${realRepoBSub},readonly`);
+    const roBDeepIdx = nestedArgs.indexOf(`type=bind,source=${realRepoBDeep},target=${realRepoBDeep},readonly`);
+    expect(rwBIdx).toBeGreaterThan(-1);
+    expect(roBSubIdx).toBeGreaterThan(rwBIdx);
+    expect(roBDeepIdx).toBeGreaterThan(roBSubIdx);
+    expect(nestedArgs).toContain(`type=bind,source=${realRepoAVendor},target=/workspace/vendor,readonly`);
+    expect(nestedArgs).toContain(`type=bind,source=${realRepoAVendor},target=${realRepoAVendor},readonly`);
+
+    // 4. readOnlyCwd with extraRwBinds ancestor mounts BOTH /workspace and host-path cwd readonly AFTER ancestor RW
+    const ancestorArgs = provider.buildDockerCreateArgs(
+      'rodom4',
+      { cwd: repoA, readOnlyCwd: true, extraRwBinds: [parent] },
+      sidecar,
+    );
+    expect(ancestorArgs).toContain(`type=bind,source=${realRepoA},target=/workspace,readonly`);
+    const rwParentIdx = ancestorArgs.indexOf(`type=bind,source=${realParent},target=${realParent}`);
+    const roHostCwdIdx = ancestorArgs.indexOf(`type=bind,source=${realRepoA},target=${realRepoA},readonly`);
+    expect(rwParentIdx).toBeGreaterThan(-1);
+    expect(roHostCwdIdx).toBeGreaterThan(rwParentIdx);
+
+    // 5. Sibling Windows AppContainer buildAppContainerWorkspaceAclSpec enforces RO-dominates-RW & readOnlyCwd
+    const winRoCwd = buildAppContainerWorkspaceAclSpec({
+      workspacePath: 'C:\\Work\\parent\\repo-a',
+      appContainerSid: 'S-1-15-2-1',
+      readOnlyCwd: true,
+      extraRwBinds: ['C:\\Work\\parent', 'C:\\Work\\parent\\repo-a\\sub', 'C:\\Work\\repo-b', 'C:\\Work\\repo-c'],
+      extraRoBinds: ['c:/work/repo-b/', 'C:\\Work\\repo-b\\nested'],
+    });
+    expect(winRoCwd.map((g) => `${g.access}:${g.path}`)).toEqual([
+      'read-only:C:\\Work\\parent\\repo-a',
+      'read-write:C:\\Work\\repo-c',
+      'read-only:c:/work/repo-b/',
+      'read-only:C:\\Work\\repo-b\\nested',
+    ]);
+    // Workspace inside extraRoBinds becomes read-only even without explicit readOnlyCwd
+    const winCwdInRo = buildAppContainerWorkspaceAclSpec({
+      workspacePath: 'C:\\Work\\locked\\sub',
+      appContainerSid: 'S-1-15-2-2',
+      extraRoBinds: ['c:\\work\\LOCKED'],
+      extraRwBinds: ['C:\\Work\\locked\\sub\\deep'],
+    });
+    expect(winCwdInRo.every((g) => g.access === 'read-only')).toBe(true);
+    expect(winCwdInRo.some((g) => g.path === 'C:\\Work\\locked\\sub' && g.access === 'read-only')).toBe(true);
+  });
 });

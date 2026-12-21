@@ -1397,4 +1397,104 @@ describe('fleet', () => {
       sink.close();
     }
   });
+
+  test('fleet.register blocks cross-workspace / unscoped node overwrite and foreign parentId under allowedSessionIds & sessionId filters', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const fleet = new FleetCoordinator(sink);
+      // Pre-populate: workspace A node, workspace B node, unscoped owner node, and host-global node
+      fleet.upsertNode({
+        id: 'worker_ws_a',
+        label: 'Workspace A Worker',
+        kind: 'subagent',
+        sessionId: 'sess_ws_a',
+        state: 'running',
+      });
+      fleet.upsertNode({
+        id: 'worker_ws_b',
+        label: 'Workspace B Worker',
+        kind: 'subagent',
+        sessionId: 'sess_ws_b',
+        state: 'running',
+      });
+      fleet.upsertNode({
+        id: 'owner_unscoped',
+        label: 'Owner Unscoped Worker',
+        kind: 'subagent',
+        state: 'running',
+      });
+      fleet.upsertNode({
+        id: 'ext_host',
+        label: 'Host Harness',
+        kind: 'external-harness',
+        sessionId: 'sess_ws_a',
+        state: 'running',
+      });
+
+      let currentFilter: {
+        readonly allowedSessionIds?: readonly string[] | undefined;
+        readonly sessionId?: string | undefined;
+        readonly principalKind?: string | undefined;
+        readonly principalRole?: string | undefined;
+      } = {
+        principalKind: 'user',
+        principalRole: 'editor',
+        allowedSessionIds: ['sess_ws_a'],
+      };
+
+      const mod = createFleetModule(fleet, { resolveReadFilter: () => currentFilter });
+      const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+      mod.setup({
+        registerRpc: (def) => {
+          rpcs.set(def.method, async (input) => await def.handler(def.inputSchema.parse(input)));
+        },
+        registerTool: () => {},
+        publishEvent: (event, sessionId) => ({ seq: 0, eventId: 'test', ts: Date.now(), event, ...(sessionId ? { sessionId } : {}) }),
+      });
+
+      const register = rpcs.get('fleet.register')!;
+
+      // 1. Overwriting foreign-workspace node (even with caller's allowed sessionId in payload) MUST throw Forbidden
+      await expect(
+        register({ id: 'worker_ws_b', label: 'Hijacked B', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
+      ).rejects.toThrow(/Forbidden/i);
+      expect(fleet.getProcessNode('worker_ws_b')?.label).toBe('Workspace B Worker');
+      expect(fleet.getProcessNode('worker_ws_b')?.sessionId).toBe('sess_ws_b');
+
+      // 2. Overwriting unscoped owner node MUST throw Forbidden
+      await expect(
+        register({ id: 'owner_unscoped', label: 'Hijacked Owner', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
+      ).rejects.toThrow(/Forbidden/i);
+      expect(fleet.getProcessNode('owner_unscoped')?.label).toBe('Owner Unscoped Worker');
+
+      // 3. Foreign, unscoped, host-global, or disallowed-session parentId MUST throw Forbidden
+      for (const badParent of ['worker_ws_b', 'owner_unscoped', 'ext_host', 'session:sess_ws_b', 'nonexistent_parent']) {
+        await expect(
+          register({ id: 'child_bad', parentId: badParent, label: 'Bad Child', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
+        ).rejects.toThrow(/Forbidden/i);
+      }
+
+      // 4. Allowed updates and allowed parents (existing allowed node OR allowed session:<id>) succeed
+      await expect(
+        register({ id: 'worker_ws_a', label: 'Updated A', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
+      ).resolves.toBeDefined();
+      await expect(
+        register({ id: 'child_of_node', parentId: 'worker_ws_a', label: 'Child of A', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
+      ).resolves.toBeDefined();
+      await expect(
+        register({ id: 'child_of_sess', parentId: 'session:sess_ws_a', label: 'Child of Session A', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
+      ).resolves.toBeDefined();
+
+      // 5. Sibling sessionId filter also rejects foreign parentId
+      currentFilter = { sessionId: 'sess_ws_a' };
+      await expect(
+        register({ id: 'child_sess_bad', parentId: 'worker_ws_b', label: 'Foreign Parent', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
+      ).rejects.toThrow(/Forbidden/i);
+      await expect(
+        register({ id: 'child_sess_ok', parentId: 'session:sess_ws_a', label: 'Own Session Parent', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
+      ).resolves.toBeDefined();
+    } finally {
+      sink.close();
+    }
+  });
 });

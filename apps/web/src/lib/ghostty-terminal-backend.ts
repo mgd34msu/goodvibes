@@ -141,12 +141,20 @@ export function feedGhosttyWasmExports(
   }
 }
 
+export function isSafeSelfHostedWasmUrl(wasmUrl: string): boolean {
+  const trimmed = wasmUrl.trim();
+  if (!trimmed || !trimmed.startsWith('/')) return false;
+  if (trimmed.startsWith('//') || trimmed.startsWith('/\\')) return false;
+  if (/[\x00-\x1f\x7f\\]/.test(trimmed)) return false;
+  return true;
+}
+
 async function instantiateSelfHostedGhosttyWasm(wasmUrl: string): Promise<GhosttyWasmRuntime | null> {
   if (typeof fetch !== 'function' || typeof WebAssembly?.instantiate !== 'function') {
     return null;
   }
   const trimmed = wasmUrl.trim();
-  if (!trimmed || !trimmed.startsWith('/')) {
+  if (!isSafeSelfHostedWasmUrl(trimmed)) {
     return null;
   }
   const resp = await fetch(trimmed, { credentials: 'same-origin' });

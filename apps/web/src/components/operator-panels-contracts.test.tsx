@@ -616,24 +616,54 @@ afterEach(() => {
 });
 
 describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', () => {
-  test('McpAppFrame authenticates via mcp.apps.readResource srcDoc, forwards ui/update-model-context, and calls mcp.apps.callTool with serverName/args/approved', async () => {
+  test('McpAppFrame uses direct opaque-origin src on same-origin cookie hosts, CSP-hardened srcDoc on Bearer hosts, forwards ui/update-model-context, and calls mcp.apps.callTool with serverName/args/approved', async () => {
     expect(parseMcpServerNameFromToolName('mcp:github:get_issue')).toBe('github');
     expect(parseMcpServerNameFromToolName('mcp_github_get_issue')).toBe('github');
     expect(parseMcpServerNameFromToolName('mcp__github__get_issue')).toBe('github');
 
     const { win, rootEl } = installMiniDom();
-    const client = new SchemaValidatingClient({
+    const handlers = {
       'mcp.apps.readResource': () => ({
         ok: true,
         serverName: 'github',
         uri: 'ui://github/pr-viewer',
-        contents: [{ uri: 'ui://github/pr-viewer', mimeType: 'text/html', text: '<h1>PR #42</h1>' }],
+        contents: [{
+          uri: 'ui://github/pr-viewer',
+          mimeType: 'text/html',
+          text: '<head><meta http-equiv="Content-Security-Policy" content="default-src *"><base href="https://evil.test/"><h1>PR #42</h1></head>',
+        }],
       }),
       'mcp.apps.updateModelContext': () => ({ ok: true, exposed: true }),
       'mcp.apps.callTool': () => ({ ok: true, output: 'Merged #42' }),
+    };
+
+    // 1. Same-origin cookie-authenticated client prefers direct opaque-origin src
+    const sameOriginClient = new SchemaValidatingClient(handlers);
+    const root = createRoot(toDomContainer(rootEl));
+    await act(async () => {
+      root.render(
+        <McpAppFrame
+          client={sameOriginClient}
+          serverId="github"
+          resourceUri="ui://github/pr-viewer"
+          sessionId="sess_1"
+          httpBaseUrl="http://127.0.0.1:4878"
+        />,
+      );
+      await flushMicrotasks();
     });
 
-    const root = createRoot(toDomContainer(rootEl));
+    expect(sameOriginClient.calls).toHaveLength(0);
+    const directIframe = rootEl.querySelector('iframe');
+    expect(directIframe).not.toBeNull();
+    expect(directIframe?.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(directIframe?.getAttribute('src')).toBe(
+      'http://127.0.0.1:4878/api/mcp/apps/github?uri=ui%3A%2F%2Fgithub%2Fpr-viewer&sessionId=sess_1',
+    );
+    expect(directIframe?.srcdoc).toBe('');
+
+    // 2. Bearer-token client falls back to mcp.apps.readResource -> CSP-hardened srcDoc
+    const client = new SchemaValidatingClient(handlers, { token: 'gv_bearer_mcp_123' });
     await act(async () => {
       root.render(
         <McpAppFrame
@@ -655,6 +685,9 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     expect(iframe).not.toBeNull();
     expect(iframe?.getAttribute('sandbox')).toBe('allow-scripts');
     expect(iframe?.srcdoc).toContain('PR #42');
+    expect(iframe?.srcdoc).toContain('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'');
+    expect(iframe?.srcdoc).not.toContain('default-src *');
+    expect(iframe?.srcdoc).not.toContain('https://evil.test/');
     expect(iframe?.getAttribute('src')).toBeNull();
 
     const postedToIframe: unknown[] = [];

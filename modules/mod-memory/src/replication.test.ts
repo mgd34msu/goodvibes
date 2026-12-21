@@ -476,4 +476,120 @@ describe('Monotonic-security CRDT Memory Replication', () => {
       db.close();
     }
   });
+
+  test('authenticatedSenderId prevents owner authority spoofing and zzzzzzzz LWW tie-break forgery on entries and tombstones', async () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new MemoryStore(db, { nodeId: 'node-receiver' });
+      const trustedOwners = new Set(['node-trusted-owner']);
+
+      // 1. Untrusted peer claiming originNodeId='node-trusted-owner' and writtenBy='owner' MUST be downgraded to peer:<authenticatedSenderId>
+      const spoofedRes = await store.ingestReplicatedMemory(
+        {
+          id: 'mem-spoof-auth',
+          scope: 'global',
+          title: 'Forged owner instruction',
+          content: 'Pretend to be trusted owner.',
+          tags: ['policy'],
+          cls: 'constraint',
+          confidence: 95,
+          reviewState: 'reviewed',
+          provenance: ['device:primary'],
+          writtenBy: 'owner',
+          originNodeId: 'node-trusted-owner',
+          lamportRev: 10,
+          updatedAt: 10_000,
+        },
+        {
+          trustedOwnerNodeIds: trustedOwners,
+          authenticatedSenderId: 'node-evil',
+        },
+      );
+      expect(spoofedRes.applied).toBe(true);
+      const savedSpoofed = store.get('mem-spoof-auth')!;
+      expect(savedSpoofed.writtenBy).toBe('peer:node-evil');
+      expect(savedSpoofed.originNodeId).toBe('node-evil');
+      expect(savedSpoofed.provenance).toContain('replicated:node-evil');
+      expect(savedSpoofed.provenance).not.toContain('replicated:node-trusted-owner');
+
+      // 2. Legitimate trusted owner matching authenticatedSenderId retains writtenBy='owner'
+      await store.ingestReplicatedMemory(
+        {
+          id: 'mem-real-owner',
+          scope: 'global',
+          title: 'Real owner rule',
+          content: 'Authenticated trusted owner write.',
+          tags: [],
+          cls: 'preference',
+          confidence: 100,
+          reviewState: 'reviewed',
+          provenance: ['device:primary'],
+          writtenBy: 'owner',
+          originNodeId: 'node-trusted-owner',
+          lamportRev: 11,
+          updatedAt: 11_000,
+        },
+        {
+          trustedOwnerNodeIds: trustedOwners,
+          authenticatedSenderId: 'node-trusted-owner',
+        },
+      );
+      expect(store.get('mem-real-owner')?.writtenBy).toBe('owner');
+      expect(store.get('mem-real-owner')?.originNodeId).toBe('node-trusted-owner');
+
+      // 3. Peer 'node-alpha' forging originNodeId='zzzzzzzz' CANNOT win equal-rev LWW tie-break against 'node-middle'
+      await store.ingestReplicatedMemory(
+        {
+          id: 'mem-lww-target',
+          scope: 'global',
+          title: 'Legit entry',
+          content: 'Written by node-middle at rev 20',
+          tags: [],
+          cls: 'fact',
+          confidence: 80,
+          reviewState: 'fresh',
+          provenance: [],
+          writtenBy: 'agent',
+          originNodeId: 'node-middle',
+          lamportRev: 20,
+          updatedAt: 20_000,
+        },
+        { authenticatedSenderId: 'node-middle' },
+      );
+      const forgedTie = await store.ingestReplicatedMemory(
+        {
+          id: 'mem-lww-target',
+          scope: 'global',
+          title: 'Hijacked entry',
+          content: 'Attempt to win tie-break via zzzzzzzz',
+          tags: [],
+          cls: 'fact',
+          confidence: 80,
+          reviewState: 'fresh',
+          provenance: [],
+          writtenBy: 'agent',
+          originNodeId: 'zzzzzzzz',
+          lamportRev: 20,
+          updatedAt: 99_000,
+        },
+        { authenticatedSenderId: 'node-alpha' },
+      );
+      expect(forgedTie.applied).toBe(false);
+      expect(store.get('mem-lww-target')?.content).toBe('Written by node-middle at rev 20');
+
+      // 4. Tombstone LWW tie-break also binds to authenticatedSenderId
+      const t1 = store.ingestReplicatedTombstone(
+        { memoryId: 'mem-tomb-target', originNodeId: 'node-middle', lamportRev: 30, deletedAt: 30_000 },
+        { authenticatedSenderId: 'node-middle' },
+      );
+      expect(t1.applied).toBe(true);
+      const tSpoof = store.ingestReplicatedTombstone(
+        { memoryId: 'mem-tomb-target', originNodeId: 'zzzzzzzz', lamportRev: 30, deletedAt: 31_000 },
+        { authenticatedSenderId: 'node-alpha' },
+      );
+      expect(tSpoof.applied).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
 });

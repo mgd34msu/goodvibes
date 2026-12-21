@@ -8,6 +8,7 @@ import { runSchemaMigrations } from '@goodvibes/kernel';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { MOD_CONTRACTS_MIGRATIONS } from './migrations.ts';
 import { triageInboundForgeItem, type ForgeTriageScreener } from './triage.ts';
+import { buildHostExportRedactionContext } from './types.ts';
 
 export const KANBAN_CARD_STATUSES = [
   'backlog',
@@ -743,6 +744,7 @@ export interface RegisterKanbanRpcDeps {
   readonly getBoard: () => KanbanBoardStore;
   readonly isPeer: () => boolean;
   readonly isAdmin?: (() => boolean) | undefined;
+  readonly shouldStripHostPaths?: (() => boolean) | undefined;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   readonly screenUntrustedContent?: ForgeTriageScreener | undefined;
   readonly exposure?: ExposureTracker | undefined;
@@ -751,6 +753,15 @@ export interface RegisterKanbanRpcDeps {
 }
 
 export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDeps): void {
+  const shouldRedactExport = (): boolean =>
+    deps.isPeer() || Boolean(deps.shouldStripHostPaths?.()) || !deps.isAdmin?.();
+  const redactCardExport = (card: KanbanCardRecord): KanbanCardRecord =>
+    redactValue(
+      card,
+      'export',
+      buildHostExportRedactionContext(deps.declaredSecrets?.()),
+    ) as KanbanCardRecord;
+
   ctx.registerRpc({
     method: 'kanban.cards.list',
     riskClass: 'read',
@@ -767,8 +778,12 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
     handler: async (p) => {
       const cards = deps.getBoard().listCards(p);
       return {
-        cards: deps.isPeer()
-          ? (redactValue(cards, 'export') as KanbanCardRecord[])
+        cards: shouldRedactExport()
+          ? (redactValue(
+              cards,
+              'export',
+              buildHostExportRedactionContext(deps.declaredSecrets?.()),
+            ) as KanbanCardRecord[])
           : cards,
       };
     },
@@ -813,7 +828,7 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
     }),
     handler: async (p) => {
       if (deps.isPeer()) throw new Error('Peer callers cannot mutate Kanban cards.');
-      if (p.allowQuarantinedOverride && deps.isAdmin && !deps.isAdmin()) {
+      if (p.allowQuarantinedOverride && !deps.isAdmin?.()) {
         throw new Error('Only owner/admin callers can override quarantine on a Kanban card.');
       }
       if (p.forceLeaseOverride && !deps.isAdmin?.()) {
@@ -823,7 +838,11 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
       const clampedWipCap = p.wipCap !== undefined && !deps.isAdmin?.()
         ? Math.min(p.wipCap, board.defaultWipCap)
         : p.wipCap;
-      return board.moveCard({ ...p, ...(clampedWipCap !== undefined ? { wipCap: clampedWipCap } : {}) });
+      const result = board.moveCard({ ...p, ...(clampedWipCap !== undefined ? { wipCap: clampedWipCap } : {}) });
+      if (result.ok && shouldRedactExport()) {
+        return { ...result, card: redactCardExport(result.card) };
+      }
+      return result;
     },
   });
 
@@ -845,7 +864,11 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
       const clampedWipCap = p.wipCap !== undefined && !deps.isAdmin?.()
         ? Math.min(p.wipCap, board.defaultWipCap)
         : p.wipCap;
-      return board.claimCard({ ...p, ...(clampedWipCap !== undefined ? { wipCap: clampedWipCap } : {}) });
+      const result = board.claimCard({ ...p, ...(clampedWipCap !== undefined ? { wipCap: clampedWipCap } : {}) });
+      if (result.ok && shouldRedactExport()) {
+        return { ...result, card: redactCardExport(result.card) };
+      }
+      return result;
     },
   });
 
@@ -863,14 +886,18 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
     }),
     handler: async (p) => {
       if (deps.isPeer()) throw new Error('Peer callers cannot release Kanban leases.');
-      if (p.force && deps.isAdmin && !deps.isAdmin()) {
+      if (p.force && !deps.isAdmin?.()) {
         throw new Error('Only owner/admin callers can force-release a Kanban lease.');
       }
       const board = deps.getBoard();
       const clampedWipCap = p.wipCap !== undefined && !deps.isAdmin?.()
         ? Math.min(p.wipCap, board.defaultWipCap)
         : p.wipCap;
-      return board.releaseCard({ ...p, ...(clampedWipCap !== undefined ? { wipCap: clampedWipCap } : {}) });
+      const result = board.releaseCard({ ...p, ...(clampedWipCap !== undefined ? { wipCap: clampedWipCap } : {}) });
+      if (result.ok && shouldRedactExport()) {
+        return { ...result, card: redactCardExport(result.card) };
+      }
+      return result;
     },
   });
 

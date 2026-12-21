@@ -821,6 +821,7 @@ export async function defaultHostExec(
     Math.min(MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS, opts?.timeoutMs ?? DEFAULT_PLUGIN_HOST_EXEC_TIMEOUT_MS),
   );
   const isolateNetwork = !guard.allows('runtime', 'network.outbound');
+  const readOnlyCwd = !guard.allows('runtime', 'filesystem.write');
   const res = await runContained(argv, {
     cwd,
     workspaceRoot: root,
@@ -829,6 +830,7 @@ export async function defaultHostExec(
     useBubblewrap: true,
     boundary: ctx.isOsContainmentRequired() ? 'required' : 'host-allowed',
     isolateNetwork,
+    ...(readOnlyCwd ? { readOnlyCwd: true } : {}),
   });
   const extraSecrets = ctx.callbacks.secretValuesProvider?.();
   return {

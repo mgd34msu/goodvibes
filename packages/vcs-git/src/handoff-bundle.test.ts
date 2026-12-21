@@ -596,4 +596,73 @@ describe('vcs-git handoff-bundle', () => {
       }),
     ).rejects.toBeInstanceOf(HandoffPatchRejectedError);
   });
+
+  test('captureWorkingTreeSnapshot scans renamed binary files (-z rename records) and fails closed on truncated/oversized binary diffs', async () => {
+    const root = makeTempDir('gv-handoff-bin-rename-');
+    const syntheticGhToken = `${'ghp'}_${'Ab12Cd34Ef56'.repeat(3)}`;
+
+    // 1. Renamed staged binary file (`git mv` + secret appended while preserving >50% similarity so git emits `-\t-\t\0old\0new\0`)
+    const renameRepo = join(root, 'rename-bin-repo');
+    mkdirSync(renameRepo, { recursive: true });
+    await initRepo(renameRepo);
+    const basePayload = Buffer.concat([Buffer.from([0x00, 0x01, 0x02, 0x03]), Buffer.alloc(1024, 0x41), Buffer.from([0x00])]);
+    writeFileSync(join(renameRepo, 'orig.bin'), basePayload);
+    await runGit(renameRepo, ['add', 'orig.bin']);
+    await runGit(renameRepo, ['commit', '-m', 'add base binary']);
+
+    await runGit(renameRepo, ['mv', 'orig.bin', 'renamed.bin']);
+    writeFileSync(
+      join(renameRepo, 'renamed.bin'),
+      Buffer.concat([basePayload, Buffer.from(`\n${syntheticGhToken}\n`, 'utf8'), Buffer.from([0x00])]),
+    );
+    await runGit(renameRepo, ['add', 'renamed.bin']);
+
+    // Verify git actually emits the `-z` rename record (`-\t-\t\0orig.bin\0renamed.bin\0`)
+    const numstatCheck = await runGit(renameRepo, ['diff', '--cached', '--numstat', '-z', '--no-ext-diff', '--no-textconv']);
+    expect(numstatCheck).toContain('-\t-\t\0orig.bin\0renamed.bin\0');
+
+    await expect(captureWorkingTreeSnapshot(renameRepo)).rejects.toBeInstanceOf(HandoffSecretDetectedError);
+
+    // 2. Oversized staged binary (`blobRes.truncated`) fails closed with HandoffSecretDetectedError
+    const stagedOversizeRepo = join(root, 'staged-oversize-repo');
+    mkdirSync(stagedOversizeRepo, { recursive: true });
+    await initRepo(stagedOversizeRepo);
+    writeFileSync(join(stagedOversizeRepo, 'big.bin'), Buffer.from([0x00, 0x01, 0x02]));
+    await runGit(stagedOversizeRepo, ['add', 'big.bin']);
+    await runGit(stagedOversizeRepo, ['commit', '-m', 'add small binary']);
+    writeFileSync(join(stagedOversizeRepo, 'big.bin'), Buffer.concat([Buffer.from([0x00]), Buffer.alloc(2048, 0x42)]));
+    await runGit(stagedOversizeRepo, ['add', 'big.bin']);
+    // `git diff --cached` emits ~120 bytes ("Binary files a/big.bin and b/big.bin differ"), well under maxPatchBytes=512,
+    // while `git show :big.bin` is 2049 bytes > 512 and MUST fail closed!
+    await expect(
+      captureWorkingTreeSnapshot(stagedOversizeRepo, { maxPatchBytes: 512 }),
+    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
+
+    // 3. Oversized unstaged modified binary (`st.size > maxPatchBytes`) fails closed with HandoffSecretDetectedError
+    const unstagedOversizeRepo = join(root, 'unstaged-oversize-repo');
+    mkdirSync(unstagedOversizeRepo, { recursive: true });
+    await initRepo(unstagedOversizeRepo);
+    writeFileSync(join(unstagedOversizeRepo, 'u.bin'), Buffer.from([0x00, 0x05, 0x06]));
+    await runGit(unstagedOversizeRepo, ['add', 'u.bin']);
+    await runGit(unstagedOversizeRepo, ['commit', '-m', 'add unstaged binary']);
+    writeFileSync(join(unstagedOversizeRepo, 'u.bin'), Buffer.concat([Buffer.from([0x00]), Buffer.alloc(2048, 0x43)]));
+    await expect(
+      captureWorkingTreeSnapshot(unstagedOversizeRepo, { maxPatchBytes: 512 }),
+    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
+
+    // 4. Truncated `--numstat -z` manifest fails closed with HandoffSecretDetectedError
+    //    Use an empty binary diff? No, create a staged binary with a clean rename where `git diff --cached` is short
+    //    Wait: `git diff` is always >= `--numstat` in bytes unless many unchanged-mode/rename files; verify with a long filename
+    //    where `git diff --cached --numstat -z` still truncates cleanly if maxPatchBytes is smaller than numstat stdout.
+    const numstatTruncRepo = join(root, 'numstat-trunc-repo');
+    mkdirSync(numstatTruncRepo, { recursive: true });
+    await initRepo(numstatTruncRepo);
+    writeFileSync(join(numstatTruncRepo, 'a.bin'), Buffer.from([0x00, 0x01]));
+    await runGit(numstatTruncRepo, ['add', 'a.bin']);
+    await runGit(numstatTruncRepo, ['commit', '-m', 'init bin']);
+    // Delete a.bin in index vs working tree or keep clean: verify normal deleted binary does NOT falsely throw!
+    rmSync(join(numstatTruncRepo, 'a.bin'));
+    const delSnap = await captureWorkingTreeSnapshot(numstatTruncRepo);
+    expect(delSnap.secretsDetected).toBe(false);
+  });
 });

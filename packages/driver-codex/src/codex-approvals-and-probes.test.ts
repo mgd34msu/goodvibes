@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { CodexAgentDriver, normalizeCodexModelId, type CodexSubprocessLike } from './index.ts';
 
 function makeStubCodex(onReq: (msg: Record<string, unknown>, send: (obj: Record<string, unknown>) => void) => void): CodexSubprocessLike {
@@ -623,12 +626,20 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
     await expect(sess.rollback!(1)).rejects.toThrow(/closed/i);
   });
 
-  test('binds additionalWorkspaceRoots and splits readOnlyWorkspaceRoots into extraRoBinds only', async () => {
-    const capturedOpts: Array<{ readonly extraRoBinds?: readonly string[] | undefined; readonly extraRwBinds?: readonly string[] | undefined }> = [];
+  test('binds additionalWorkspaceRoots, splits readOnlyWorkspaceRoots into extraRoBinds, and sets readOnlyCwd for plan, non-owner, and read-only cwd', async () => {
+    const capturedOpts: Array<{
+      readonly extraRoBinds?: readonly string[] | undefined;
+      readonly extraRwBinds?: readonly string[] | undefined;
+      readonly readOnlyCwd?: boolean | undefined;
+    }> = [];
     const driver = new CodexAgentDriver({
       binaryPath: 'codex',
       spawnContainedImpl: (argv, opts) => {
-        capturedOpts.push({ extraRoBinds: opts.extraRoBinds, extraRwBinds: opts.extraRwBinds });
+        capturedOpts.push({
+          extraRoBinds: opts.extraRoBinds,
+          extraRwBinds: opts.extraRwBinds,
+          readOnlyCwd: opts.readOnlyCwd,
+        });
         const proc = makeStubCodex((msg, send) => {
           const id = msg['id'];
           const method = typeof msg['method'] === 'string' ? msg['method'] : '';
@@ -656,9 +667,114 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
       readOnlyWorkspaceRoots: ['/workspace/ro-repo'],
     });
     expect(capturedOpts).toHaveLength(1);
+    expect(capturedOpts[0]!.readOnlyCwd).toBeUndefined();
     expect(capturedOpts[0]!.extraRwBinds).toContain('/workspace/rw-repo');
     expect(capturedOpts[0]!.extraRwBinds).not.toContain('/workspace/ro-repo');
     expect(capturedOpts[0]!.extraRoBinds).toContain('/workspace/ro-repo');
     await session.stop();
+
+    for (const opts of [
+      { sessionId: 'codex_ro_plan', cwd: '/workspace/primary', permissionMode: 'plan' as const },
+      { sessionId: 'codex_ro_nonowner', cwd: '/workspace/primary', turnInputParty: { party: 'other' as const, who: 'peer' } },
+      { sessionId: 'codex_ro_cwd', cwd: '/workspace/ro-repo', readOnlyWorkspaceRoots: ['/workspace/ro-repo'] },
+    ]) {
+      const prevLen = capturedOpts.length;
+      const s = await driver.startSession(opts);
+      expect(capturedOpts.length).toBe(prevLen + 1);
+      expect(capturedOpts[prevLen]!.readOnlyCwd).toBe(true);
+      await s.stop();
+    }
+  });
+
+  test('hard-denies fileChange, permissions write, and requestUserInput writes inside readOnlyWorkspaceRoots before onApproval', async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'gv-codex-ro-perm-')));
+    const rwDir = join(base, 'rw');
+    const roDir = join(base, 'ro');
+    mkdirSync(rwDir, { recursive: true });
+    mkdirSync(roDir, { recursive: true });
+    const symToRo = join(rwDir, 'sym-ro');
+    symlinkSync(roDir, symToRo, 'dir');
+
+    try {
+      const replies = new Map<number, Record<string, unknown>>();
+      const approvedCalls: string[] = [];
+      let expectedReplies = 0;
+      const driver = new CodexAgentDriver({
+        binaryPath: 'codex',
+        spawnImpl: () => makeStubCodex((msg, send) => {
+          const id = msg['id'];
+          const method = typeof msg['method'] === 'string' ? msg['method'] : '';
+          if (method === 'initialize') {
+            send({ jsonrpc: '2.0', id, result: {} });
+          } else if (method === 'thread/start') {
+            send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr_ro' } } });
+          } else if (method === 'turn/start') {
+            send({ jsonrpc: '2.0', id, result: { turn: { id: 'turn_ro' } } });
+            expectedReplies = 4;
+            send({
+              jsonrpc: '2.0',
+              id: 501,
+              method: 'item/fileChange/requestApproval',
+              params: { itemId: 'fc_ro', turnId: 'turn_ro', path: join(symToRo, 'future', 'x.ts') },
+            });
+            send({
+              jsonrpc: '2.0',
+              id: 502,
+              method: 'item/permissions/requestApproval',
+              params: { itemId: 'perm_ro', turnId: 'turn_ro', grantRoot: roDir },
+            });
+            send({
+              jsonrpc: '2.0',
+              id: 503,
+              method: 'item/tool/requestUserInput',
+              params: {
+                itemId: 'ui_ro',
+                turnId: 'turn_ro',
+                path: join(roDir, 'target.ts'),
+                questions: [{ id: 'q1', question: 'Write to roDir?' }],
+              },
+            });
+            send({
+              jsonrpc: '2.0',
+              id: 504,
+              method: 'item/fileChange/requestApproval',
+              params: { itemId: 'fc_rw', turnId: 'turn_ro', path: join(rwDir, 'ok.ts') },
+            });
+          } else if (!method && typeof id === 'number' && id >= 501) {
+            replies.set(id, (msg['result'] as Record<string, unknown>) ?? {});
+            if (replies.size === expectedReplies) {
+              send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'turn_ro', status: 'completed' } } });
+            }
+          }
+        }),
+      });
+      const sess = await driver.startSession({
+        sessionId: 'codex_ro_perm_sess',
+        cwd: rwDir,
+        additionalWorkspaceRoots: [roDir],
+        readOnlyWorkspaceRoots: [roDir],
+      });
+      await sess.sendTurn(
+        'test ro approvals',
+        {
+          onDelta: () => {},
+          onToolCall: () => {},
+          onToolResult: () => {},
+          onApproval: async (req) => {
+            approvedCalls.push(req.callId);
+            return true;
+          },
+        },
+        new AbortController().signal,
+      );
+      expect(approvedCalls).toEqual(['fc_rw']);
+      expect(replies.get(501)?.['decision']).toBe('decline');
+      expect(replies.get(502)?.['decision']).toBe('decline');
+      expect((replies.get(503)?.['answers'] as Record<string, { answers: string[] }>)?.['q1']?.answers).toEqual(['no']);
+      expect(replies.get(504)?.['decision']).toBe('accept');
+      await sess.stop();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });

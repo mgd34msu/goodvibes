@@ -670,11 +670,11 @@ export function detectRunByItselfMutation(
               } else if (gitOutOpt !== null && gitOutOpt.hasEq) {
                 const target = gitOutOpt.eqValue ?? '';
                 if (target) pushTarget(target, built);
-              } else if (gitSub === 'archive' && a === '-o' && prog.args[i + 1] !== undefined) {
+              } else if (gitSub === 'archive' && !a.startsWith('--') && /^-[a-zA-Z0-9]*o$/.test(a) && prog.args[i + 1] !== undefined) {
                 const nextIdx = ++i;
                 pushTarget(prog.args[nextIdx]!, Boolean(prog.words[nextIdx + 1]?.built));
-              } else if (gitSub === 'archive' && !a.startsWith('--') && /^-[a-zA-Z]*o(.+)$/.test(a)) {
-                pushTarget(/^-[a-zA-Z]*o(.+)$/.exec(a)![1]!, built);
+              } else if (gitSub === 'archive' && !a.startsWith('--') && /^-[a-zA-Z0-9]*o(.+)$/.test(a)) {
+                pushTarget(/^-[a-zA-Z0-9]*o(.+)$/.exec(a)![1]!, built);
               } else if (a.startsWith('-') && a !== '-' && !a.includes('=')) {
                 if (gitSub === 'archive' && GIT_ARCHIVE_VAL_LONGS.has(a)) {
                   if (prog.args[i + 1] !== undefined) i += 1;

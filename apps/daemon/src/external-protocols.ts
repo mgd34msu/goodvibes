@@ -1,15 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { EventEnvelope, SessionRecord } from '@goodvibes/contracts';
 import { STEP_UP_ASSERTION_HEADER } from '@goodvibes/mod-remote-access';
-import { redactExportText } from '@goodvibes/redaction';
+import { redactExportText, redactLocalText } from '@goodvibes/redaction';
 import {
   authorizePrincipalSessionScope,
   createSessionScopeLookup,
-  getPrincipalPermissionCeiling,
   isGuestPrincipal,
-  isNonOwnerTurnPrincipal,
   isOwnerPrincipal,
-  isPeerPrincipal,
   isRelayedHttpRequest,
   isUserPrincipal,
   relayStepUpVerifiedStorage,
@@ -22,6 +19,7 @@ import { getPrincipalRedactionContext } from './principal-isolation.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
+import { applyNonOwnerPostureAndReclamp } from './non-owner-posture.ts';
 
 // ---------------------------------------------------------------------------
 // External Protocol Surfaces:
@@ -201,20 +199,13 @@ export class ExternalProtocolsHandler {
     protocolSurface: string,
     rawPrompt: string,
   ): boolean {
-    const isNonOwner = !isOwnerPrincipal(principal) || isNonOwnerTurnPrincipal(principal);
-    if (!isNonOwner) return false;
-    const who = toPrincipalKey(principal);
-    if (isPeerPrincipal(principal)) {
-      this.daemon.markPeerExposed(sessionId);
-    }
-    this.daemon.exposure.record(sessionId, protocolSurface, `${protocolSurface}:${who}`);
-    this.daemon.policy.taintLedger.recordRead(sessionId, 'other', `${protocolSurface}:${who}`, rawPrompt);
-    const principalCeiling = getPrincipalPermissionCeiling(principal);
-    this.daemon.narrowSessionCeiling(sessionId, undefined, {
-      ...(principalCeiling !== undefined ? { permissionMode: principalCeiling } : {}),
-      turnInputParty: { party: 'other', who },
-    });
-    return true;
+    return applyNonOwnerPostureAndReclamp(
+      this.daemon,
+      sessionId,
+      principal,
+      protocolSurface,
+      rawPrompt,
+    );
   }
 
   private resolveOrCreateSession(
@@ -267,9 +258,10 @@ export class ExternalProtocolsHandler {
     if (!project) {
       return { ok: false, status: 400, message: 'No accessible registered project available to create session' };
     }
+    const safeTitle = redactLocalText(opts.title, this.daemon.secretValuesProvider()).slice(0, 120);
     const created = this.daemon.engine.createSession({
       projectId: project.id,
-      title: opts.title.slice(0, 120),
+      title: safeTitle,
       ...(opts.model ? { model: opts.model } : {}),
     });
     return { ok: true, session: created };
@@ -470,7 +462,8 @@ export class ExternalProtocolsHandler {
 
       unsub = this.daemon.sink.subscribe(onEvent);
       try {
-        const res = this.daemon.engine.sendMessage(sessionId, prompt, {
+        const safePrompt = redactLocalText(prompt, this.daemon.secretValuesProvider());
+        const res = this.daemon.engine.sendMessage(sessionId, safePrompt, {
           explicitOwnerTurn: !isNonOwner,
         });
         targetTurnId = res.turnId;
@@ -816,13 +809,14 @@ export class ExternalProtocolsHandler {
       this.trackRun(run);
       this.attachRunLifecycleTracker(run);
 
+      const safePrompt = redactLocalText(prompt, this.daemon.secretValuesProvider());
       if (suspendUntil !== undefined || waitForSignal !== undefined) {
         const susp = this.daemon.execution?.suspendSessionTurn({
           sessionId: session.id,
           reason: waitForSignal ? `Waiting for signal "${waitForSignal}"` : 'Durable scheduled wakeup',
           ...(suspendUntil !== undefined ? { wakeAt: suspendUntil } : {}),
           ...(waitForSignal ? { signalName: waitForSignal } : {}),
-          ...(prompt ? { payload: { resumePrompt: prompt } } : {}),
+          ...(safePrompt ? { payload: { resumePrompt: safePrompt } } : {}),
         });
         run.status = 'suspended';
         run.updatedAt = this.daemon.clockNow();
@@ -841,7 +835,7 @@ export class ExternalProtocolsHandler {
         );
       }
 
-      const sendRes = this.daemon.engine.sendMessage(session.id, prompt, {
+      const sendRes = this.daemon.engine.sendMessage(session.id, safePrompt, {
         explicitOwnerTurn: !isNonOwner,
       });
       run.turnId = sendRes.turnId;
@@ -1024,6 +1018,9 @@ export class ExternalProtocolsHandler {
     }
 
     if (method === 'tasks/cancel') {
+      if (!this.canStartTurns(livePrincipal)) {
+        return a2aError(-32003, 'Forbidden: caller lacks write scope to cancel A2A tasks', 403);
+      }
       const taskId = typeof params['id'] === 'string' ? params['id'].trim() : '';
       if (!taskId) return a2aError(-32602, 'tasks/cancel requires string params.id');
       const task = this.runsById.get(taskId);

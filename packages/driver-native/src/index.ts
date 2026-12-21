@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { DriverStatusRecord, ReasoningEffort } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
+  isNonOwnerTurn,
   type AgentDriver,
   type DriverSessionOptions,
   type DriverTurnCallbacks,
@@ -2358,7 +2359,7 @@ export class NativeAgentDriver implements AgentDriver {
             pendingRepairUserMessageId = undefined;
             toolsExecutedThisTurn = true;
 
-            const isReadOnlySession = sessionOpts.permissionMode === 'plan' || sessionOpts.turnInputParty?.party === 'other';
+            const isReadOnlySession = sessionOpts.permissionMode === 'plan' || isNonOwnerTurn(sessionOpts.turnInputParty, this.options.env) || isNonOwnerTurn(sessionOpts.turnInputParty, process.env);
             const toolRoundOutcome = await executeToolCallRound({
               toolCalls: roundToolCalls, tools: this.options.tools, pinnedWireTools,
               sessionId: sessionOpts.sessionId, cwd: sessionOpts.cwd,

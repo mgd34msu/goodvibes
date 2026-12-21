@@ -15,6 +15,8 @@ import {
   collectRelocatedWriteDeniedEnvPaths,
   escapesRelative,
   isPathAtOrInside,
+  isPathEqual,
+  isPathStrictlyInside,
   isProtectedCoverRoot,
   listGoodVibesProductHomes,
   resolvePathThroughSymlinks,
@@ -49,6 +51,7 @@ export interface RemoteSandboxSessionOptions {
   readonly cwd: string;
   readonly extraRwBinds?: readonly string[] | undefined;
   readonly extraRoBinds?: readonly string[] | undefined;
+  readonly readOnlyCwd?: boolean | undefined;
   readonly isolateNetwork?: boolean | undefined;
   readonly image?: string | undefined;
   readonly env?: Readonly<Record<string, string>> | undefined;
@@ -476,7 +479,21 @@ export class DockerIronProxySandboxProvider implements RemoteSandboxProvider {
     sidecar: IronProxySidecarConfig,
   ): readonly string[] {
     const safeId = assertSafeContainerId(sessionId);
-    const safeCwd = assertSafeDockerBindPath(options.cwd, 'docker sandbox workspace', { isWritable: true });
+    const safeExtraRoBinds: string[] = [];
+    const seenRoBinds = new Set<string>();
+    for (const rawRo of options.extraRoBinds ?? []) {
+      const safeBind = assertSafeDockerBindPath(rawRo, 'docker extraRoBind', { isWritable: false });
+      if (seenRoBinds.has(safeBind)) continue;
+      seenRoBinds.add(safeBind);
+      safeExtraRoBinds.push(safeBind);
+    }
+    const prelimSafeCwd = assertSafeDockerBindPath(options.cwd, 'docker sandbox workspace', { isWritable: false });
+    const cwdIsReadOnly =
+      Boolean(options.readOnlyCwd)
+      || safeExtraRoBinds.some((ro) => isPathAtOrInside(prelimSafeCwd, ro));
+    const safeCwd = cwdIsReadOnly
+      ? prelimSafeCwd
+      : assertSafeDockerBindPath(options.cwd, 'docker sandbox workspace', { isWritable: true });
     const containerName = `gv-sb-${safeId}`;
     const image = assertSafeDockerImage(options.image ?? this.defaultImage, 'container image');
 
@@ -495,21 +512,46 @@ export class DockerIronProxySandboxProvider implements RemoteSandboxProvider {
       '--workdir',
       '/workspace',
       '--mount',
-      `type=bind,source=${safeCwd},target=/workspace`,
+      `type=bind,source=${safeCwd},target=/workspace${cwdIsReadOnly ? ',readonly' : ''}`,
     ];
 
-    const seenBinds = new Set<string>([safeCwd]);
+    const effectiveRoRoots = cwdIsReadOnly ? [...safeExtraRoBinds, safeCwd] : safeExtraRoBinds;
+    const seenRwBinds = new Set<string>([safeCwd]);
+    const safeExtraRwBinds: string[] = [];
     for (const rawRw of options.extraRwBinds ?? []) {
       const safeBind = assertSafeDockerBindPath(rawRw, 'docker extraRwBind', { isWritable: true });
-      if (seenBinds.has(safeBind)) continue;
-      seenBinds.add(safeBind);
+      if (seenRwBinds.has(safeBind)) continue;
+      // RO always dominates RW: exclude any extraRwBind at or inside an extraRoBind or read-only cwd.
+      if (effectiveRoRoots.some((ro) => isPathAtOrInside(safeBind, ro))) continue;
+      seenRwBinds.add(safeBind);
+      safeExtraRwBinds.push(safeBind);
+    }
+    for (const safeBind of safeExtraRwBinds) {
       args.push('--mount', `type=bind,source=${safeBind},target=${safeBind}`);
     }
-    for (const rawRo of options.extraRoBinds ?? []) {
-      const safeBind = assertSafeDockerBindPath(rawRo, 'docker extraRoBind', { isWritable: false });
-      if (seenBinds.has(safeBind)) continue;
-      seenBinds.add(safeBind);
-      args.push('--mount', `type=bind,source=${safeBind},target=${safeBind},readonly`);
+
+    const sortedRoBinds = [...safeExtraRoBinds].sort(
+      (a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b),
+    );
+    const emittedRoTargets = new Set<string>();
+    const emitRoMount = (source: string, target: string): void => {
+      if (emittedRoTargets.has(target)) return;
+      emittedRoTargets.add(target);
+      args.push('--mount', `type=bind,source=${source},target=${target},readonly`);
+    };
+    for (const safeBind of sortedRoBinds) {
+      if (!cwdIsReadOnly && isPathStrictlyInside(safeBind, safeCwd)) {
+        const relPosix = relative(safeCwd, safeBind).replace(/\\/g, '/');
+        if (relPosix && !escapesRelative(relPosix)) {
+          emitRoMount(safeBind, `/workspace/${relPosix}`);
+        }
+      }
+      if (!isPathEqual(safeBind, safeCwd) || safeExtraRwBinds.some((rw) => isPathStrictlyInside(safeBind, rw))) {
+        emitRoMount(safeBind, safeBind);
+      }
+    }
+    if (cwdIsReadOnly && safeExtraRwBinds.some((rw) => isPathStrictlyInside(safeCwd, rw))) {
+      emitRoMount(safeCwd, safeCwd);
     }
 
     const memBytes = options.resourceLimits?.maxMemoryBytes;
@@ -549,7 +591,7 @@ export class DockerIronProxySandboxProvider implements RemoteSandboxProvider {
   }
 
   async createSession(options: RemoteSandboxSessionOptions): Promise<RemoteSandboxSessionHandle> {
-    const safeCwd = assertSafeDockerBindPath(options.cwd, 'docker sandbox workspace');
+    const safeCwd = assertSafeDockerBindPath(options.cwd, 'docker sandbox workspace', { isWritable: false });
     const sessionId = assertSafeContainerId(options.sessionId ?? `dk_${randomUUID().slice(0, 12)}`);
     const isolateNetwork = options.isolateNetwork ?? true;
     const sidecar = buildIronProxySidecarConfig({

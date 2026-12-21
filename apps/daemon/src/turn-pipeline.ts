@@ -69,6 +69,7 @@ import type {
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
+import { applyNonOwnerPostureAndReclamp } from './non-owner-posture.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
 const MAX_CONCURRENT_SUBAGENTS = 8;
@@ -445,6 +446,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           }
         }
         narrowSessionCeiling(child.id, req.parentSessionId);
+        applyNonOwnerPostureAndReclamp(
+          { sink, engine, policy, exposure, isPeerExposed, markPeerExposed, narrowSessionCeiling },
+          child.id,
+          requestPrincipalStorage.getStore(),
+          'delegate.spawn',
+          req.prompt,
+        );
         markDelegatedChild(child.id, parentDepth + 1);
         fleet.upsertNode({
           id: `sub_${child.id}`,

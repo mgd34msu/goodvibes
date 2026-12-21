@@ -957,6 +957,7 @@ export async function salvageGoodVibesHomeDatabase(
     const stagedTargetDb = join(stagingDir, `${dbName}.salvaged`);
     targetDb = new Database(stagedTargetDb);
     chmodPrivateFile(stagedTargetDb);
+    targetDb.exec('PRAGMA auto_vacuum = INCREMENTAL;');
     targetDb.exec('PRAGMA trusted_schema = OFF;');
     targetDb.exec('PRAGMA foreign_keys = OFF;');
     targetDb.exec('PRAGMA journal_mode = DELETE;');

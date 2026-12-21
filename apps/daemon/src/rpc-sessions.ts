@@ -67,7 +67,7 @@ import {
   writeSessionCeiling,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { applyNonOwnerSessionInputPosture } from './non-owner-posture.ts';
+import { applyNonOwnerPostureAndReclamp, applyNonOwnerSessionInputPosture } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
@@ -570,7 +570,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         markTriggerOrigin(forked.id, p.sessionId);
       }
       daemon.narrowSessionCeiling(forked.id, p.sessionId);
-      return sanitizeSessionRecordForPrincipal(forked, requestPrincipalStorage.getStore(), buildExportRedactionContext());
+      const caller = requestPrincipalStorage.getStore();
+      applyNonOwnerPostureAndReclamp(daemon, forked.id, caller, 'session.fork', safeForkTitle ?? source.title);
+      return sanitizeSessionRecordForPrincipal(forked, caller, buildExportRedactionContext());
     }),
   });
 
@@ -614,9 +616,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         firstRemovedTurnId = removedSlice.find((m) => m.turnId)?.turnId;
         expectedRemovedCount = removedSlice.length;
       }
-      if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
-        daemon.narrowSessionCeiling(p.sessionId);
-      }
+      applyNonOwnerPostureAndReclamp(daemon, p.sessionId, caller, 'session.rewind', p.upToMessageId ?? 'clearAll');
       let workspaceRestored = false;
       let safetyCheckpointsToRecord: readonly import('@goodvibes/contracts').CheckpointRecord[] = [];
       if (p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId) {
@@ -1365,6 +1365,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (sess.status !== 'idle' || sess.activeTurnId) {
         throw new Error(`Cannot compact session "${p.sessionId}" while status is ${sess.status}`);
       }
+      applyNonOwnerPostureAndReclamp(daemon, p.sessionId, requestPrincipalStorage.getStore(), 'session.compact', `maxChars:${p.maxChars ?? 'default'}`);
       sink.flushStreamingDeltas();
       const stored = sink.listMessages(p.sessionId);
       const cwd = resolveSessionCwd(p.sessionId);
@@ -1808,6 +1809,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (sess.status === 'closed') {
         throw new Error(`Session "${p.sessionId}" is closed and cannot accept context edits`);
       }
+      if (sess.status !== 'idle' || Boolean(sess.activeTurnId)) {
+        throw new Error(`Cannot edit context while session "${p.sessionId}" is ${sess.status}`);
+      }
       if (!p.operation) {
         throw new Error('session.contextEdit requires operation ("rewrite" | "omit") when action is "add"');
       }
@@ -1818,15 +1822,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         throw new Error('session.contextEdit operation="rewrite" requires replacementContent');
       }
       const rawEditText = [p.operation, p.replacementContent ?? '', p.reason ?? ''].filter(Boolean).join(' ');
-      const isNonOwnerEdit = applyNonOwnerSessionInputPosture(daemon, p.sessionId, caller, 'session.contextEdit', rawEditText);
-      if (isNonOwnerEdit) {
-        reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
+      if (applyNonOwnerPostureAndReclamp(daemon, p.sessionId, caller, 'session.contextEdit', rawEditText)) {
         const cachedDs = activeDriverSessions.get(p.sessionId);
-        if (cachedDs && sess.status === 'idle' && (!cachedDs.isNonOwner || !cachedDs.exposed)) {
+        if (cachedDs && (!cachedDs.isNonOwner || !cachedDs.exposed)) {
           activeDriverSessions.delete(p.sessionId);
           await cachedDs.session.stop().catch(() => {});
+          await nativeDriver?.evictSession(p.sessionId).catch(() => {});
         }
       }
+      const liveNative = activeDriverSessions.get(p.sessionId)?.session as NativeDriverSession | undefined;
       // Resolve 0-based non-system conversation `targetIndex` against the exact hydrated non-system
       // conversation list (matching `turn-pipeline.ts` cold hydration filter) to a stable `targetMessageId`
       // so live multi-round tool turns, `.slice(-40)` cold hydration, and manual `session.compact` all target the exact same message.
@@ -1844,7 +1848,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           (m) => m.id === trimmedTargetId && m.role === 'system',
         );
         const matchesLiveSystem = Boolean(
-          activeNative?.getHistoryMessageIds?.().some(
+          liveNative?.getHistoryMessageIds?.().some(
             (m) => m.id === trimmedTargetId && m.role === 'system',
           ),
         );
@@ -1882,10 +1886,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(safeReason !== undefined ? { reason: safeReason } : {}),
       };
       let entry: ContextEditEntry;
-      if (activeNative?.addContextEdit) {
+      if (liveNative?.addContextEdit) {
         let nativeEditInput = editInput;
         if (resolvedTargetMessageId === undefined && resolvedTargetIndex !== undefined) {
-          const liveNonSystemCount = activeNative.getHistoryMessageIds?.().filter((m) => m.role !== 'system').length;
+          const liveNonSystemCount = liveNative.getHistoryMessageIds?.().filter((m) => m.role !== 'system').length;
           if (liveNonSystemCount !== undefined) {
             const futureOffset = Math.max(0, resolvedTargetIndex - hydratedNonSystemMessages.length);
             nativeEditInput = {
@@ -1894,7 +1898,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             };
           }
         }
-        entry = activeNative.addContextEdit(nativeEditInput);
+        entry = liveNative.addContextEdit(nativeEditInput);
       } else {
         entry = createContextEdit(editInput);
       }
@@ -1904,7 +1908,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const existing = pendingContextEdits.get(p.sessionId) ?? [];
       existing.push(pendingEntry);
       pendingContextEdits.set(p.sessionId, existing);
-      const edits = activeNative?.getContextEdits?.() ?? existing;
+      const edits = liveNative?.getContextEdits?.() ?? existing;
       const addPayload = { ok: true, sessionId: p.sessionId, edit: entry, edits };
       if (isRestrictedDevicePrincipal(caller)) {
         return redactValue(addPayload, 'export', buildExportRedactionContext()) as typeof addPayload;
@@ -2333,6 +2337,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const snap = nativeDriver.compactionSnapshots.get(p.snapshotRef, p.sessionId);
       if (!snap) throw new Error(`Compaction snapshot not found: ${p.snapshotRef}`);
+      applyNonOwnerPostureAndReclamp(daemon, p.sessionId, requestPrincipalStorage.getStore(), 'compaction.restore', p.snapshotRef);
       sink.flushStreamingDeltas();
       const prevMessages = sink.listMessages(p.sessionId);
       const prevCount = prevMessages.length;

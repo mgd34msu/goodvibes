@@ -671,7 +671,9 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
                 .query<{ project_id: string | null }, [string]>('SELECT project_id FROM rooms WHERE id = ?')
                 .get(roomId);
               if (!row) return false;
-              if (row.project_id && p.workspaceIds.includes(row.project_id)) return true;
+              if (row.project_id) {
+                return p.workspaceIds.includes(row.project_id);
+              }
               const part = sink.db
                 .query<{ id: string }, [string, string]>(
                   'SELECT id FROM room_participants WHERE room_id = ? AND principal_id = ? LIMIT 1',

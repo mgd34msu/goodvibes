@@ -763,23 +763,24 @@ export class SessionEngine {
     const session = this.sink.getSession(sessionId);
     if (!session || session.status === 'closed') return false;
     if (session.status === 'suspended') {
+      const activeSusp = this.sink.getActiveSuspension(sessionId);
       const active = this.activeAbortControllers.get(sessionId);
-      if (active) {
-        active.controller.abort();
-        this.denyPendingApprovalsForTurn(sessionId, active.turnId, 'Turn cancelled before approval');
-      } else if (session.activeTurnId) {
-        this.denyPendingApprovalsForTurn(sessionId, session.activeTurnId, 'Turn cancelled before approval');
-      }
+      const targetTurnId = active?.turnId ?? session.activeTurnId ?? activeSusp?.turnId;
+      if (active) active.controller.abort();
+      this.denyPendingApprovalsForTurn(sessionId, undefined, 'Turn cancelled before approval');
       this.sink.cancelActiveSuspensions(sessionId);
-      if (session.activeTurnId) {
-        const assistant = this.sink.listStreamingMessages(sessionId).findLast((m) => m.turnId === session.activeTurnId && m.role === 'assistant');
-        if (assistant) {
-          this.flushStreamScrubbers(sessionId, session.activeTurnId, assistant.id, true);
-          const partialContent = redactLocalText(this.sink.getMessage(assistant.id)?.content ?? assistant.content, this.secretValuesProvider?.());
-          this.sink.commit([{ event: { type: 'turn.cancelled', sessionId, turnId: session.activeTurnId, assistantMessageId: assistant.id, partialContent }, sessionId }]);
-        }
+      this.flushSuspendedStreamScrubbersForSession(sessionId, true);
+      for (const assistant of this.sink.listStreamingMessages(sessionId)) {
+        if (assistant.role !== 'assistant') continue;
+        const msgTurnId = assistant.turnId ?? targetTurnId ?? sessionId;
+        const streamRedacted = this.flushStreamScrubbers(sessionId, msgTurnId, assistant.id, true);
+        this.scrubPersistedStreamArtifacts(sessionId, msgTurnId, assistant.id, false, streamRedacted);
+        const partialContent = redactLocalText(this.sink.getMessage(assistant.id)?.content ?? assistant.content, this.secretValuesProvider?.());
+        this.sink.commit([{ event: { type: 'turn.cancelled', sessionId, turnId: msgTurnId, assistantMessageId: assistant.id, partialContent }, sessionId }]);
       }
-      this.drainNextQueuedTurn(sessionId);
+      const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle', false);
+      this.sink.commit([fleetUpdate.entry]);
+      if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
       return true;
     }
     if (!session.activeTurnId) return false;
@@ -903,28 +904,73 @@ export class SessionEngine {
     return entry;
   }
 
-  private flushStreamScrubbers(sessionId: string, turnId: string, assistantMessageId: string, emit = true): boolean {
+  private drainStreamScrubber(
+    sessionId: string,
+    turnId: string,
+    assistantMessageId: string,
+  ): { readonly found: boolean; readonly redacted: boolean; readonly contentTail: string; readonly thinkingTail: string } {
     const key = this.streamScrubberKey(sessionId, turnId, assistantMessageId);
     const entry = this.activeStreamScrubbers.get(key);
-    if (!entry) return false;
+    if (!entry) return { found: false, redacted: false, contentTail: '', thinkingTail: '' };
     this.activeStreamScrubbers.delete(key);
     const contentTail = entry.content.flush();
     const thinkingTail = entry.thinking.flush();
-    const redacted = entry.content.hasRedacted || entry.thinking.hasRedacted;
-    if (!emit || this.disposed || this.sink.isClosed()) return redacted;
+    return { found: true, redacted: entry.content.hasRedacted || entry.thinking.hasRedacted, contentTail, thinkingTail };
+  }
+
+  private flushStreamScrubbers(sessionId: string, turnId: string, assistantMessageId: string, emit = true): boolean {
+    const { found, redacted, contentTail, thinkingTail } = this.drainStreamScrubber(sessionId, turnId, assistantMessageId);
+    if (!found || !emit || this.disposed || this.sink.isClosed()) return redacted;
     if (contentTail) {
-      this.sink.emitStreamingDelta(
-        { type: 'turn.delta', sessionId, turnId, assistantMessageId, delta: contentTail },
-        sessionId,
-      );
+      this.sink.emitStreamingDelta({ type: 'turn.delta', sessionId, turnId, assistantMessageId, delta: contentTail }, sessionId);
     }
     if (thinkingTail) {
-      this.sink.emitStreamingDelta(
-        { type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta: thinkingTail },
-        sessionId,
-      );
+      this.sink.emitStreamingDelta({ type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta: thinkingTail }, sessionId);
     }
     return redacted;
+  }
+
+  private flushSuspendedStreamScrubbersForSession(sessionId: string, cancelIfStreaming = false): void {
+    for (const entry of [...this.activeStreamScrubbers.values()]) {
+      if (entry.sessionId === sessionId) {
+        this.settleSuspendedTurnMessage(entry.sessionId, entry.turnId, entry.assistantMessageId, cancelIfStreaming);
+      }
+    }
+  }
+
+  private settleSuspendedTurnMessage(sessionId: string, turnId: string, assistantMessageId: string, cancelIfStreaming = false): void {
+    const { redacted, contentTail, thinkingTail } = this.drainStreamScrubber(sessionId, turnId, assistantMessageId);
+    if (this.disposed || this.sink.isClosed()) return;
+    const msg = this.sink.getMessage(assistantMessageId);
+    if (!msg) return;
+    const extraSecrets = this.secretValuesProvider?.();
+    if (msg.deliveryState === 'streaming') {
+      if (contentTail) this.sink.emitStreamingDelta({ type: 'turn.delta', sessionId, turnId, assistantMessageId, delta: contentTail }, sessionId);
+      if (thinkingTail) this.sink.emitStreamingDelta({ type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta: thinkingTail }, sessionId);
+      this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId, false, redacted);
+      const cur = this.sink.getMessage(assistantMessageId) ?? msg;
+      const safeContent = redactLocalText(cur.content, extraSecrets);
+      const safeThinking = cur.thinking !== undefined ? redactLocalText(cur.thinking, extraSecrets) : undefined;
+      if (cancelIfStreaming) {
+        this.sink.commit([{ event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent: safeContent }, sessionId }]);
+      } else {
+        this.sink.commit([{ event: { type: 'message.upserted', message: { ...cur, content: safeContent, ...(safeThinking !== undefined ? { thinking: safeThinking } : {}), deliveryState: 'sent', updatedAt: Date.now() } }, sessionId }]);
+      }
+      return;
+    }
+    if (!contentTail && !thinkingTail && !redacted) return;
+    const mergedContent = redactLocalText(`${msg.content}${contentTail}`, extraSecrets);
+    const mergedThinking = msg.thinking !== undefined || thinkingTail
+      ? redactLocalText(`${msg.thinking ?? ''}${thinkingTail}`, extraSecrets)
+      : undefined;
+    this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId, false, redacted);
+    this.sink.commit([{
+      event: {
+        type: 'message.upserted',
+        message: { ...msg, content: mergedContent, ...(mergedThinking !== undefined ? { thinking: mergedThinking } : {}), updatedAt: Date.now() },
+      },
+      sessionId,
+    }]);
   }
 
   private clearStreamScrubbersForTurn(sessionId: string, turnId: string): void {
@@ -1152,10 +1198,10 @@ export class SessionEngine {
     }
   }
 
-  private denyPendingApprovalsForTurn(sessionId: string, turnId: string, reason: string): void {
+  private denyPendingApprovalsForTurn(sessionId: string, turnId: string | undefined, reason: string): void {
     const now = Date.now();
     for (const [approvalId, pending] of [...this.pendingApprovals.entries()]) {
-      if (pending.sessionId !== sessionId || pending.turnId !== turnId) continue;
+      if (pending.sessionId !== sessionId || (turnId !== undefined && pending.turnId !== turnId)) continue;
       this.pendingApprovals.delete(approvalId);
       pending.detachAbort();
       if (!this.disposed && !this.sink.isClosed()) {
@@ -1188,7 +1234,7 @@ export class SessionEngine {
     if (!this.disposed && !this.sink.isClosed()) {
       try {
         for (const existing of this.sink.listApprovals(true)) {
-          if (existing.sessionId !== sessionId || existing.turnId !== turnId) continue;
+          if (existing.sessionId !== sessionId || (turnId !== undefined && existing.turnId !== turnId)) continue;
           this.sink.commit([{
             event: {
               type: 'approval.resolved',
@@ -1208,6 +1254,43 @@ export class SessionEngine {
     }
   }
 
+  private buildSessionFleetUpsertEvent(
+    sessionId: string,
+    defaultStatus: FleetNodeRecord['status'],
+    preserveWaitingWithoutApprovals = false,
+  ): {
+    readonly entry: { readonly event: Parameters<EventSink['commit']>[0][number]['event']; readonly sessionId: string };
+    readonly isTerminated: boolean;
+  } {
+    const sess = this.sink.getSession(sessionId);
+    const existingFleetNode = this.sink.listFleetNodes().find((n) => n.id === `session:${sessionId}`);
+    const isTerminated = Boolean(this.isSessionTerminated?.(sessionId)) || existingFleetNode?.status === 'done';
+    const preservePausedWaiting = !isTerminated && (
+      Boolean(this.isSessionPaused?.(sessionId))
+      || (preserveWaitingWithoutApprovals && existingFleetNode?.status === 'waiting' && this.sink.listApprovals(true).every((a) => a.sessionId !== sessionId))
+    );
+    const status: FleetNodeRecord['status'] = isTerminated ? 'done' : preservePausedWaiting ? 'waiting' : defaultStatus;
+    return {
+      isTerminated,
+      entry: {
+        event: {
+          type: 'fleet.upserted',
+          node: {
+            id: `session:${sessionId}`,
+            sessionId,
+            kind: 'session',
+            ...(sess?.driverId ? { driverId: sess.driverId } : {}),
+            label: sess?.title ?? sessionId,
+            status,
+            isBackgroundService: false,
+            updatedAt: Date.now(),
+          },
+        },
+        sessionId,
+      },
+    };
+  }
+
   private isSupersededTurn(sessionId: string, turnId: string): boolean {
     const sess = this.sink.getSession(sessionId);
     return !sess || sess.status === 'closed' || sess.status === 'suspended' || sess.activeTurnId !== turnId;
@@ -1217,144 +1300,42 @@ export class SessionEngine {
     this.abortAndClearControllerForTurn(sessionId, turnId);
     this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn completed before approval');
     this.clearToolMetaForTurn(sessionId, turnId);
-    if (this.isSupersededTurn(sessionId, turnId)) {
-      this.clearStreamScrubbersForTurn(sessionId, turnId);
-      return;
-    }
+    if (this.isSupersededTurn(sessionId, turnId)) { this.clearStreamScrubbersForTurn(sessionId, turnId); return; }
     const streamRedacted = this.flushStreamScrubbers(sessionId, turnId, assistantMessageId, true);
     this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId, true, streamRedacted);
     const safeContent = redactLocalText(content, this.secretValuesProvider?.());
-    const sess = this.sink.getSession(sessionId);
-    const existingFleetNode = this.sink.listFleetNodes().find((n) => n.id === `session:${sessionId}`);
-    const isTerminated = Boolean(this.isSessionTerminated?.(sessionId))
-      || existingFleetNode?.status === 'done';
-    const preservePausedWaiting = !isTerminated && Boolean(this.isSessionPaused?.(sessionId));
-    const nextFleetStatus: FleetNodeRecord['status'] = isTerminated
-      ? 'done'
-      : preservePausedWaiting
-        ? 'waiting'
-        : 'idle';
-    this.sink.commit([
-      { event: { type: 'turn.completed', sessionId, turnId, assistantMessageId, content: safeContent }, sessionId },
-      {
-        event: {
-          type: 'fleet.upserted',
-          node: {
-            id: `session:${sessionId}`,
-            sessionId,
-            kind: 'session',
-            ...(sess?.driverId ? { driverId: sess.driverId } : {}),
-            label: sess?.title ?? sessionId,
-            status: nextFleetStatus,
-            isBackgroundService: false,
-            updatedAt: Date.now(),
-          },
-        },
-        sessionId,
-      },
-    ]);
+    const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle');
+    this.sink.commit([{ event: { type: 'turn.completed', sessionId, turnId, assistantMessageId, content: safeContent }, sessionId }, fleetUpdate.entry]);
     void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'completed', content: safeContent })).catch(() => {});
-    if (!isTerminated) {
-      this.drainNextQueuedTurn(sessionId);
-    }
+    if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 
   settleTurnCancelled(sessionId: string, turnId: string, assistantMessageId: string, partialContent: string): void {
     this.abortAndClearControllerForTurn(sessionId, turnId);
     this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn cancelled before approval');
     this.clearToolMetaForTurn(sessionId, turnId);
-    if (this.isSupersededTurn(sessionId, turnId)) {
-      this.clearStreamScrubbersForTurn(sessionId, turnId);
-      return;
-    }
+    if (this.isSupersededTurn(sessionId, turnId)) { this.clearStreamScrubbersForTurn(sessionId, turnId); return; }
     const streamRedacted = this.flushStreamScrubbers(sessionId, turnId, assistantMessageId, true);
     this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId, true, streamRedacted);
     const safePartial = redactLocalText(partialContent, this.secretValuesProvider?.());
-    const sess = this.sink.getSession(sessionId);
-    const existingFleetNode = this.sink.listFleetNodes().find((n) => n.id === `session:${sessionId}`);
-    const isTerminated = Boolean(this.isSessionTerminated?.(sessionId))
-      || existingFleetNode?.status === 'done';
-    const preservePausedWaiting = !isTerminated && (
-      Boolean(this.isSessionPaused?.(sessionId))
-      || (
-        existingFleetNode?.status === 'waiting'
-        && this.sink.listApprovals(true).every((a) => a.sessionId !== sessionId)
-      )
-    );
-    const nextFleetStatus: FleetNodeRecord['status'] = isTerminated
-      ? 'done'
-      : preservePausedWaiting
-        ? 'waiting'
-        : 'idle';
-    this.sink.commit([
-      { event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent: safePartial }, sessionId },
-      {
-        event: {
-          type: 'fleet.upserted',
-          node: {
-            id: `session:${sessionId}`,
-            sessionId,
-            kind: 'session',
-            ...(sess?.driverId ? { driverId: sess.driverId } : {}),
-            label: sess?.title ?? sessionId,
-            status: nextFleetStatus,
-            isBackgroundService: false,
-            updatedAt: Date.now(),
-          },
-        },
-        sessionId,
-      },
-    ]);
+    const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle', true);
+    this.sink.commit([{ event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent: safePartial }, sessionId }, fleetUpdate.entry]);
     void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'cancelled', content: safePartial })).catch(() => {});
-    if (!isTerminated) {
-      this.drainNextQueuedTurn(sessionId);
-    }
+    if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 
   settleTurnFailed(sessionId: string, turnId: string, assistantMessageId: string, error: string): void {
     this.abortAndClearControllerForTurn(sessionId, turnId);
     this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn failed before approval');
     this.clearToolMetaForTurn(sessionId, turnId);
-    if (this.isSupersededTurn(sessionId, turnId)) {
-      this.clearStreamScrubbersForTurn(sessionId, turnId);
-      return;
-    }
+    if (this.isSupersededTurn(sessionId, turnId)) { this.clearStreamScrubbersForTurn(sessionId, turnId); return; }
     const streamRedacted = this.flushStreamScrubbers(sessionId, turnId, assistantMessageId, true);
     this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId, true, streamRedacted);
     const safeError = redactLocalText(error, this.secretValuesProvider?.());
-    const sess = this.sink.getSession(sessionId);
-    const existingFleetNode = this.sink.listFleetNodes().find((n) => n.id === `session:${sessionId}`);
-    const isTerminated = Boolean(this.isSessionTerminated?.(sessionId))
-      || existingFleetNode?.status === 'done';
-    const preservePausedWaiting = !isTerminated && Boolean(this.isSessionPaused?.(sessionId));
-    const nextFleetStatus: FleetNodeRecord['status'] = isTerminated
-      ? 'done'
-      : preservePausedWaiting
-        ? 'waiting'
-        : 'error';
-    this.sink.commit([
-      { event: { type: 'turn.failed', sessionId, turnId, assistantMessageId, error: safeError }, sessionId },
-      {
-        event: {
-          type: 'fleet.upserted',
-          node: {
-            id: `session:${sessionId}`,
-            sessionId,
-            kind: 'session',
-            ...(sess?.driverId ? { driverId: sess.driverId } : {}),
-            label: sess?.title ?? sessionId,
-            status: nextFleetStatus,
-            isBackgroundService: false,
-            updatedAt: Date.now(),
-          },
-        },
-        sessionId,
-      },
-    ]);
+    const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'error');
+    this.sink.commit([{ event: { type: 'turn.failed', sessionId, turnId, assistantMessageId, error: safeError }, sessionId }, fleetUpdate.entry]);
     void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'failed', content: safeError })).catch(() => {});
-    if (!isTerminated) {
-      this.drainNextQueuedTurn(sessionId);
-    }
+    if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 
   /** Dequeue and start the next persisted queued message for an idle, non-paused, non-terminated session (e.g. after daemon restart or fleet.resume). */
@@ -2234,7 +2215,9 @@ export class SessionEngine {
           if (this.disposed || this.sink.isClosed()) return;
           const liveAfterHook = this.sink.getSession(sessionId);
           if (controller.signal.aborted || !liveAfterHook || liveAfterHook.status === 'closed' || liveAfterHook.status === 'suspended' || liveAfterHook.activeTurnId !== turnId) {
-            if (liveAfterHook && liveAfterHook.status !== 'closed' && liveAfterHook.status !== 'suspended' && liveAfterHook.activeTurnId === turnId) {
+            if (liveAfterHook?.status === 'suspended') {
+              this.settleSuspendedTurnMessage(sessionId, turnId, assistantMessageId, false);
+            } else if (liveAfterHook && liveAfterHook.status !== 'closed' && liveAfterHook.activeTurnId === turnId) {
               this.settleTurnCancelled(sessionId, turnId, assistantMessageId, '');
             }
             this.sink.markOutboxDone(row.id);
@@ -2254,7 +2237,9 @@ export class SessionEngine {
         } catch (err) {
           if (this.disposed || this.sink.isClosed()) return;
           const liveAfterErr = this.sink.getSession(sessionId);
-          if (liveAfterErr && liveAfterErr.status !== 'closed' && liveAfterErr.status !== 'suspended' && liveAfterErr.activeTurnId === turnId) {
+          if (liveAfterErr?.status === 'suspended') {
+            this.settleSuspendedTurnMessage(sessionId, turnId, assistantMessageId, false);
+          } else if (liveAfterErr && liveAfterErr.status !== 'closed' && liveAfterErr.activeTurnId === turnId) {
             if (controller.signal.aborted) {
               this.settleTurnCancelled(sessionId, turnId, assistantMessageId, '');
             } else {
@@ -2277,7 +2262,13 @@ export class SessionEngine {
       });
       if (this.disposed || this.sink.isClosed()) return;
       const afterExec = this.sink.getSession(sessionId);
-      if (afterExec && afterExec.status !== 'closed' && afterExec.status !== 'suspended' && afterExec.activeTurnId === turnId) {
+      if (afterExec?.status === 'suspended') {
+        this.settleSuspendedTurnMessage(sessionId, turnId, assistantMessageId, false);
+        const existingFleet = this.sink.listFleetNodes().find((n) => n.id === `session:${sessionId}`);
+        if (existingFleet?.status === 'running') {
+          this.sink.commit([this.buildSessionFleetUpsertEvent(sessionId, 'waiting').entry]);
+        }
+      } else if (afterExec && afterExec.status !== 'closed' && afterExec.activeTurnId === turnId) {
         this.flushStreamScrubbers(sessionId, turnId, assistantMessageId, true);
         const accumulated = this.sink.getMessage(assistantMessageId)?.content ?? '';
         if (controller.signal.aborted) this.settleTurnCancelled(sessionId, turnId, assistantMessageId, accumulated);
@@ -2291,7 +2282,13 @@ export class SessionEngine {
       const current = this.sink.getSession(sessionId);
       // Aborted, closed, or superseded turns must NEVER be re-queued as pending
       if (controller.signal.aborted || !current || current.status === 'closed' || current.status === 'suspended' || current.activeTurnId !== turnId) {
-        if (controller.signal.aborted && current && current.status !== 'closed' && current.status !== 'suspended' && current.activeTurnId === turnId) {
+        if (current?.status === 'suspended') {
+          this.settleSuspendedTurnMessage(sessionId, turnId, assistantMessageId, false);
+          const existingFleet = this.sink.listFleetNodes().find((n) => n.id === `session:${sessionId}`);
+          if (existingFleet?.status === 'running') {
+            this.sink.commit([this.buildSessionFleetUpsertEvent(sessionId, 'waiting').entry]);
+          }
+        } else if (controller.signal.aborted && current && current.status !== 'closed' && current.activeTurnId === turnId) {
           this.flushStreamScrubbers(sessionId, turnId, assistantMessageId, true);
           const partial = this.sink.getMessage(assistantMessageId)?.content ?? '';
           this.settleTurnCancelled(sessionId, turnId, assistantMessageId, partial);

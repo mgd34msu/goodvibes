@@ -3,7 +3,6 @@ import type { ApprovalScope, PermissionMode, RiskClass } from '@goodvibes/contra
 import {
   extractCommandCandidatesFromRawInput,
   isModelNeverCapability,
-  normalizeCandidatePath,
   reachesProductPastGate,
   type PolicyDecision,
   type PolicyGate,
@@ -11,6 +10,7 @@ import {
   type TurnInputParty,
 } from '@goodvibes/policy';
 import { resolveEffectiveTurnInputParty } from './env.ts';
+import { collectCandidateCwds, evaluateReadOnlyWorkspaceRootDeny } from './read-only-guard.ts';
 
 /**
  * Unified Harness Approval Router lifted from `main@0793f5bee:harnesses/approval-router.ts`:
@@ -53,6 +53,7 @@ export interface CreateHarnessApprovalRouterOptions {
   readonly getPermissionMode: () => PermissionMode;
   readonly approvalMode: HarnessApprovalMode;
   readonly turnInputParty?: TurnInputParty | undefined;
+  readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   readonly goodvibesHomes?: readonly string[] | undefined;
   readonly askOwner?: ((
     req: HarnessApprovalInput & { readonly policyReason: string; readonly reachesProduct: boolean },
@@ -1496,6 +1497,7 @@ export function evaluateHostedHarnessPolicyDeny(input: {
   readonly workspaceRoot: string;
   readonly req: HarnessApprovalInput;
   readonly turnInputParty?: TurnInputParty | undefined;
+  readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
 }): { readonly denied: boolean; readonly reason?: string | undefined } {
   if (isModelNeverCapability(input.req.toolName, input.req.rawInput)) {
     return { denied: true, reason: `Blocked by MODEL_NEVER: "${input.req.toolName}" requires direct owner action.` };
@@ -1533,33 +1535,26 @@ export function evaluateHostedHarnessPolicyDeny(input: {
     const who = effectiveParty.who ? ` (${effectiveParty.who})` : '';
     return { denied: true, reason: `Non-owner turn${who} is strictly read-only; blocked ${input.req.toolName}.` };
   }
-  const homeDir = process.env['HOME']?.trim() || homedir();
-  const candidateCwds = new Set<string>([input.workspaceRoot]);
-  if (input.req.rawInput) {
-    const visitCwd = (node: unknown, depth: number): void => {
-      if (depth > 4 || node === null || node === undefined) return;
-      if (Array.isArray(node)) {
-        for (const item of node) {
-          visitCwd(item, depth + 1);
-        }
-        return;
-      }
-      if (!isPlainRecord(node)) return;
-      for (const k of ['cwd', 'working_dir', 'workingDirectory'] as const) {
-        const v = node[k];
-        if (typeof v === 'string' && v.trim()) {
-          const norm = normalizeCandidatePath(v, input.workspaceRoot, homeDir);
-          if (norm) candidateCwds.add(norm);
-        }
-      }
-      for (const val of Object.values(node)) {
-        if (isPlainRecord(val) || Array.isArray(val)) {
-          visitCwd(val, depth + 1);
-        }
-      }
-    };
-    visitCwd(input.req.rawInput, 0);
+  const mergedDenyTargets = [...new Set([
+    ...(input.req.targetPaths ?? []),
+    ...(extractedForDeny?.targetPaths ?? []),
+  ])];
+  const roDenyReason = evaluateReadOnlyWorkspaceRootDeny({
+    readOnlyWorkspaceRoots: input.readOnlyWorkspaceRoots,
+    workspaceRoot: input.workspaceRoot,
+    toolName: input.req.toolName,
+    riskClass: effectiveRisk,
+    kind: input.req.kind,
+    acpKind: input.req.acpKind,
+    targetPaths: mergedDenyTargets,
+    rawInput: normalizedRawInput,
+    carriesWritePayload,
+  });
+  if (roDenyReason) {
+    return { denied: true, reason: roDenyReason };
   }
+  const homeDir = process.env['HOME']?.trim() || homedir();
+  const candidateCwds = collectCandidateCwds(input.req.rawInput, input.workspaceRoot, homeDir);
   for (const cmd of allCmds) {
     for (const checkCwd of candidateCwds) {
       const neverRun = input.policy.checkNeverRun(cmd, checkCwd, normalizedRawInput);
@@ -1655,6 +1650,7 @@ export function createHarnessApprovalRouter(options: CreateHarnessApprovalRouter
           unverifiableReason: unverifiable,
         },
         turnInputParty: effectiveParty,
+        ...(options.readOnlyWorkspaceRoots ? { readOnlyWorkspaceRoots: options.readOnlyWorkspaceRoots } : {}),
       });
       if (hardDeny.denied) {
         return {

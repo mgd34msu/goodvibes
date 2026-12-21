@@ -10,6 +10,7 @@ import {
   buildNonOwnerPartyEnv,
   createStderrRingBuffer,
   drainStream,
+  evaluateReadOnlyWorkspaceRootDeny,
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
   hasHarnessWritePayload,
@@ -705,6 +706,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             sandboxPolicy: effectiveSandboxPolicy,
             boundary: requireOsContainment ? 'required' : 'host-allowed',
             isolateNetwork: false,
+            ...(activeBinds.primaryReadOnly ? { readOnlyCwd: true } : {}),
             extraRoBinds: mergedRoBinds,
             extraRwBinds: mergedRwBinds,
           });
@@ -904,15 +906,28 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             let effectiveToolInput: Record<string, unknown> = toolInput;
             // Belt-and-suspenders: guarantee THIS child's MCP config is scrubbed before any tool is ever allowed
             scrubChildMcpFile();
+            const roDenyReason = evaluateReadOnlyWorkspaceRootDeny({
+              readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots,
+              workspaceRoot: sessionOpts.cwd,
+              toolName,
+              riskClass,
+              kind: approvalReq.kind,
+              targetPaths,
+              rawInput: approvalReq.rawInput,
+              carriesWritePayload,
+            });
             const driverHardDeny =
               (isNonOwnerSession && (riskClass !== 'read' || Boolean(unverifiableReason)))
-              || (isPlanMode && ((riskClass !== 'read' && riskClass !== 'exec') || Boolean(unverifiableReason)));
+              || (isPlanMode && ((riskClass !== 'read' && riskClass !== 'exec') || Boolean(unverifiableReason)))
+              || Boolean(roDenyReason);
             if (driverHardDeny) {
               denyReason = unverifiableReason
                 ? `Blocked unverifiable tool input: ${unverifiableReason}`
                 : isNonOwnerSession
                   ? 'Non-owner session is strictly read-only'
-                  : 'Plan mode is strictly read-only';
+                  : isPlanMode && riskClass !== 'read' && riskClass !== 'exec'
+                    ? 'Plan mode is strictly read-only'
+                    : (roDenyReason ?? 'Blocked by readOnlyWorkspaceRoots');
             } else if (turnRef && !hasPendingAbortedResults() && !approvalSignal.aborted && !closed) {
               try {
                 if (turnRef.callbacks.onApprovalDetailed) {

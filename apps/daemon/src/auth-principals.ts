@@ -68,6 +68,7 @@ import {
   RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS,
   sanitizeDriverStatusesForPrincipal,
   sanitizeEventEnvelopeForPrincipal,
+  sanitizeGitRpcOutputForPrincipal,
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
   sanitizeSnapshotForPrincipal,
@@ -113,6 +114,7 @@ export {
   RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS,
   sanitizeDriverStatusesForPrincipal,
   sanitizeEventEnvelopeForPrincipal,
+  sanitizeGitRpcOutputForPrincipal,
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
   sanitizeSnapshotForPrincipal,
@@ -748,28 +750,98 @@ export function authorizePrincipalSessionScope(
     }
   }
 
-  if (principal?.kind === 'user' && principal.workspaceIds !== undefined && paramsObj) {
-    const requestedProjectId = typeof paramsObj['projectId'] === 'string' ? paramsObj['projectId'].trim() : '';
-    if (requestedProjectId && !principal.workspaceIds.includes(requestedProjectId)) {
-      return `Forbidden: user "${principal.userId}" cannot access workspace "${requestedProjectId}"`;
+  if (principal?.kind === 'user' && principal.workspaceIds !== undefined) {
+    const allowedWorkspaces = principal.workspaceIds;
+    const isSessionInAllowedWorkspace = (sid: string | undefined): boolean => {
+      if (!sid) return false;
+      if (!lookup?.resolveSessionProjectId) return false;
+      const projId = lookup.resolveSessionProjectId(sid);
+      return projId !== undefined && allowedWorkspaces.includes(projId);
+    };
+    if (method === 'fleet.register') {
+      const requestedSid = typeof paramsObj?.['sessionId'] === 'string' ? paramsObj['sessionId'].trim() : '';
+      if (!requestedSid) {
+        return `Forbidden: user "${principal.userId}" must bind registered fleet nodes to an allowed session`;
+      }
+      if (lookup?.resolveSessionProjectId && !isSessionInAllowedWorkspace(requestedSid)) {
+        return `Forbidden: user "${principal.userId}" cannot register fleet nodes for session "${requestedSid}" outside allowed workspaces`;
+      }
+      if (paramsObj && Object.prototype.hasOwnProperty.call(paramsObj, 'id') && paramsObj['id'] !== undefined) {
+        if (typeof paramsObj['id'] !== 'string') {
+          return `Forbidden: user "${principal.userId}" received an invalid fleet node id`;
+        }
+        const trimmedId = paramsObj['id'].trim();
+        if (trimmedId.length > 0) {
+          const lowerId = trimmedId.toLowerCase();
+          if (lowerId.startsWith('svc_') || lowerId.startsWith('external-harness') || lowerId.startsWith('obs_')) {
+            return `Forbidden: user "${principal.userId}" cannot register host fleet node "${trimmedId}"`;
+          }
+          const existingSid = resolveFleetNodeSessionIdWithFallback(trimmedId, lookup);
+          const alreadyExists = lookup?.hasFleetNode?.(trimmedId) === true;
+          if (alreadyExists) {
+            if (!existingSid) {
+              return `Forbidden: user "${principal.userId}" cannot overwrite unscoped fleet node "${trimmedId}"`;
+            }
+            if (lookup?.resolveSessionProjectId && !isSessionInAllowedWorkspace(existingSid)) {
+              return `Forbidden: user "${principal.userId}" cannot overwrite fleet node "${trimmedId}" outside allowed workspaces`;
+            }
+          }
+          if (existingSid !== undefined && lookup?.resolveSessionProjectId && !isSessionInAllowedWorkspace(existingSid)) {
+            return `Forbidden: user "${principal.userId}" cannot register fleet node "${trimmedId}" outside allowed workspaces`;
+          }
+          if (trimmedId.startsWith('session:')) {
+            const idSid = trimmedId.slice('session:'.length).trim();
+            if (!idSid || (lookup?.resolveSessionProjectId && !isSessionInAllowedWorkspace(idSid))) {
+              return `Forbidden: user "${principal.userId}" cannot register engine session fleet node "${trimmedId}"`;
+            }
+          }
+          if (trimmedId.startsWith('sub_')) {
+            const idSid = trimmedId.slice('sub_'.length).trim();
+            if (!idSid || (lookup?.resolveSessionProjectId && !isSessionInAllowedWorkspace(idSid))) {
+              return `Forbidden: user "${principal.userId}" cannot register delegated fleet node "${trimmedId}"`;
+            }
+          }
+          if (trimmedId.startsWith('turn_')) {
+            if (!existingSid || (lookup?.resolveSessionProjectId && !isSessionInAllowedWorkspace(existingSid))) {
+              return `Forbidden: user "${principal.userId}" cannot register turn fleet node "${trimmedId}"`;
+            }
+          }
+        }
+      }
+      if (paramsObj && Object.prototype.hasOwnProperty.call(paramsObj, 'parentId') && paramsObj['parentId'] !== undefined) {
+        const parentId = typeof paramsObj['parentId'] === 'string' ? paramsObj['parentId'].trim() : '';
+        if (!parentId) {
+          return `Forbidden: user "${principal.userId}" requires a valid parentId`;
+        }
+        const parentSid = resolveFleetNodeSessionIdWithFallback(parentId, lookup);
+        if (!parentSid || (lookup?.resolveSessionProjectId && !isSessionInAllowedWorkspace(parentSid))) {
+          return `Forbidden: user "${principal.userId}" cannot attach to parent fleet node "${parentId}" outside allowed workspaces`;
+        }
+      }
     }
-    if (lookup?.resolveSessionProjectId) {
-      const candidateSids = new Set<string>();
-      collectSessionIdsInParams(params, candidateSids);
-      const rawNodeId = typeof paramsObj['nodeId'] === 'string' ? paramsObj['nodeId'].trim() : '';
-      if (rawNodeId) {
-        const nodeSid = resolveFleetNodeSessionIdWithFallback(rawNodeId, lookup);
-        if (nodeSid) candidateSids.add(nodeSid);
+    if (paramsObj) {
+      const requestedProjectId = typeof paramsObj['projectId'] === 'string' ? paramsObj['projectId'].trim() : '';
+      if (requestedProjectId && !allowedWorkspaces.includes(requestedProjectId)) {
+        return `Forbidden: user "${principal.userId}" cannot access workspace "${requestedProjectId}"`;
       }
-      const rawApprovalId = typeof paramsObj['approvalId'] === 'string' ? paramsObj['approvalId'].trim() : '';
-      if (rawApprovalId && lookup.resolveApprovalSessionId) {
-        const appSid = lookup.resolveApprovalSessionId(rawApprovalId);
-        if (appSid) candidateSids.add(appSid);
-      }
-      for (const sid of candidateSids) {
-        const sessProjId = lookup.resolveSessionProjectId(sid);
-        if (sessProjId !== undefined && !principal.workspaceIds.includes(sessProjId)) {
-          return `Forbidden: user "${principal.userId}" cannot access session "${sid}" outside allowed workspaces`;
+      if (lookup?.resolveSessionProjectId) {
+        const candidateSids = new Set<string>();
+        collectSessionIdsInParams(params, candidateSids);
+        const rawNodeId = typeof paramsObj['nodeId'] === 'string' ? paramsObj['nodeId'].trim() : '';
+        if (rawNodeId) {
+          const nodeSid = resolveFleetNodeSessionIdWithFallback(rawNodeId, lookup);
+          if (nodeSid) candidateSids.add(nodeSid);
+        }
+        const rawApprovalId = typeof paramsObj['approvalId'] === 'string' ? paramsObj['approvalId'].trim() : '';
+        if (rawApprovalId && lookup.resolveApprovalSessionId) {
+          const appSid = lookup.resolveApprovalSessionId(rawApprovalId);
+          if (appSid) candidateSids.add(appSid);
+        }
+        for (const sid of candidateSids) {
+          const sessProjId = lookup.resolveSessionProjectId(sid);
+          if (sessProjId !== undefined && !allowedWorkspaces.includes(sessProjId)) {
+            return `Forbidden: user "${principal.userId}" cannot access session "${sid}" outside allowed workspaces`;
+          }
         }
       }
     }

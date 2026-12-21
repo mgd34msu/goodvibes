@@ -794,7 +794,7 @@ export class ClusterJobLeaseManager {
     }
     if (existing.expiresAt <= now) {
       this.db
-        .query("UPDATE mod_cluster_job_leases SET status = 'expired', updated_at = ? WHERE job_id = ? AND fencing_epoch = ?")
+        .query("UPDATE mod_cluster_job_leases SET status = 'expired', updated_at = ? WHERE job_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused')")
         .run(now, input.jobId, existing.fencingEpoch);
       return { ok: false, reason: `Job lease "${input.jobId}" already expired at ${existing.expiresAt}` };
     }
@@ -805,9 +805,9 @@ export class ClusterJobLeaseManager {
       .query(`
         UPDATE mod_cluster_job_leases
         SET lease_ttl_ms = ?, last_heartbeat_at = ?, expires_at = ?, updated_at = ?
-        WHERE job_id = ? AND worker_node_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused')
+        WHERE job_id = ? AND worker_node_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused') AND expires_at > ?
       `)
-      .run(ttlMs, now, expiresAt, now, input.jobId, input.workerNodeId, input.fencingEpoch).changes;
+      .run(ttlMs, now, expiresAt, now, input.jobId, input.workerNodeId, input.fencingEpoch, now).changes;
 
     if (changes === 0) {
       return { ok: false, reason: 'Concurrent lease modification rejected heartbeat renewal' };
@@ -997,11 +997,17 @@ export class ClusterJobLeaseManager {
     if (lease.status !== 'active' && lease.status !== 'paused') {
       throw new Error(`Cannot dispatch "${input.action}" to non-active job "${input.jobId}" (status=${lease.status})`);
     }
+    const now = this.nowFn();
+    const isCancellation = input.action === 'kill' || input.action === 'interrupt';
+    if (!isCancellation && lease.expiresAt <= now) {
+      throw new Error(
+        `Cannot dispatch "${input.action}" to expired job lease "${input.jobId}" (expired at ${lease.expiresAt})`,
+      );
+    }
     if (input.action === 'steer' && (!input.steerMessage || input.steerMessage.trim().length === 0)) {
       throw new Error('job.control action "steer" requires a non-empty steerMessage');
     }
 
-    const now = this.nowFn();
     const safeSteer =
       input.steerMessage !== undefined
         ? redactLocalText(input.steerMessage.trim(), this.getExtraSecrets?.())
@@ -1027,15 +1033,28 @@ export class ClusterJobLeaseManager {
     let nextStatus: JobLeaseStatus = lease.status;
     if (input.action === 'pause') nextStatus = 'paused';
     else if (input.action === 'resume') nextStatus = 'active';
-    else if (input.action === 'kill' || input.action === 'interrupt') nextStatus = 'cancelled';
+    else if (isCancellation) nextStatus = 'cancelled';
 
-    this.db
-      .query(`
-        UPDATE mod_cluster_job_leases
-        SET status = ?, control_state = ?, updated_at = ?
-        WHERE job_id = ? AND fencing_epoch = ?
-      `)
-      .run(nextStatus, input.action, now, lease.jobId, lease.fencingEpoch);
+    const updateRes = isCancellation
+      ? this.db
+          .query(`
+            UPDATE mod_cluster_job_leases
+            SET status = ?, control_state = ?, updated_at = ?
+            WHERE job_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused')
+          `)
+          .run(nextStatus, input.action, now, lease.jobId, lease.fencingEpoch)
+      : this.db
+          .query(`
+            UPDATE mod_cluster_job_leases
+            SET status = ?, control_state = ?, updated_at = ?
+            WHERE job_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused') AND expires_at > ?
+          `)
+          .run(nextStatus, input.action, now, lease.jobId, lease.fencingEpoch, now);
+    if (updateRes.changes !== 1) {
+      throw new Error(
+        `Cannot dispatch "${input.action}" to job "${input.jobId}": lease expired or state changed concurrently`,
+      );
+    }
 
     if (input.meshSender) {
       sendMeshExecutionFrame(input.meshSender, frame, lease.workerNodeId);
@@ -1096,16 +1115,28 @@ export class ClusterJobLeaseManager {
     }
 
     const now = this.nowFn();
+    const isCancellation = frame.action === 'kill' || frame.action === 'interrupt';
+    if (!isCancellation && lease.expiresAt <= now) {
+      return {
+        accepted: false,
+        reason: `Expired lease rejected for job.control "${frame.action}" on "${frame.jobId}"`,
+      };
+    }
+
     let nextStatus: JobLeaseStatus = lease.status;
     if (frame.action === 'pause') nextStatus = 'paused';
     else if (frame.action === 'resume') nextStatus = 'active';
-    else if (frame.action === 'kill' || frame.action === 'interrupt') nextStatus = 'cancelled';
+    else if (isCancellation) nextStatus = 'cancelled';
 
-    const res = this.db
-      .query("UPDATE mod_cluster_job_leases SET status = ?, control_state = ?, updated_at = ? WHERE job_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused')")
-      .run(nextStatus, frame.action, now, lease.jobId, lease.fencingEpoch);
+    const res = isCancellation
+      ? this.db
+          .query("UPDATE mod_cluster_job_leases SET status = ?, control_state = ?, updated_at = ? WHERE job_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused')")
+          .run(nextStatus, frame.action, now, lease.jobId, lease.fencingEpoch)
+      : this.db
+          .query("UPDATE mod_cluster_job_leases SET status = ?, control_state = ?, updated_at = ? WHERE job_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused') AND expires_at > ?")
+          .run(nextStatus, frame.action, now, lease.jobId, lease.fencingEpoch, now);
     if (res.changes !== 1) {
-      return { accepted: false, reason: `Job lease "${lease.jobId}" state changed concurrently` };
+      return { accepted: false, reason: `Job lease "${lease.jobId}" expired or state changed concurrently` };
     }
 
     for (const listener of [...this.controlListeners]) {

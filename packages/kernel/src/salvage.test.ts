@@ -246,6 +246,9 @@ describe('salvageGoodVibesHomeDatabase', () => {
       expect(
         salvaged.query<{ integrity_check: string }, []>('PRAGMA integrity_check').all(),
       ).toEqual([{ integrity_check: 'ok' }]);
+      expect(
+        salvaged.query<{ auto_vacuum: number }, []>('PRAGMA auto_vacuum').get()?.auto_vacuum,
+      ).toBe(2);
 
       // Core + daemon_* + mcp_servers + schema_migrations + mod_* preserved
       expect(salvaged.query<{ name: string }, []>('SELECT name FROM daemon_principals WHERE id = \'p1\'').get()?.name).toBe('Owner');
@@ -397,6 +400,7 @@ describe('salvageGoodVibesHomeDatabase', () => {
       expect(postDb.query<{ integrity_check: string }, []>('PRAGMA integrity_check').all()).toEqual([
         { integrity_check: 'ok' },
       ]);
+      expect(postDb.query<{ auto_vacuum: number }, []>('PRAGMA auto_vacuum').get()?.auto_vacuum).toBe(2);
       const count = postDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM decisions').get()?.c ?? 0;
       expect(count).toBeGreaterThan(0);
     } finally {

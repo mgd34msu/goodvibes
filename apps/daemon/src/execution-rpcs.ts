@@ -7,11 +7,12 @@ import type {
   SessionWorkspaceRoot,
 } from '@goodvibes/contracts';
 import type { NativePriorHistoryMessage } from '@goodvibes/driver-native';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
 import {
   assertPrincipalCanAccessSession,
   authorizePrincipalSessionScope,
+  buildDefaultExportRedactionContext,
   createSessionScopeLookup,
   getPrincipalRedactionContext,
   isAdminPrincipal,
@@ -21,13 +22,14 @@ import {
   isPrincipalAllowedProject,
   isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
+  redactRpcOutputForPrincipal,
   requestPrincipalStorage,
   shouldStripHostPathsForPrincipal,
   validateWorkspacePath,
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { applyNonOwnerSessionInputPosture } from './non-owner-posture.ts';
+import { applyNonOwnerPostureAndReclamp } from './non-owner-posture.ts';
 
 // ---------------------------------------------------------------------------
 // Daemon Execution RPCs (Multi-Repo Workspaces, Durable Signals, Session Trees,
@@ -36,6 +38,7 @@ import { applyNonOwnerSessionInputPosture } from './non-owner-posture.ts';
 
 const VALID_SERVER_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const VALID_VAULT_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const MAX_APP_HTML_BYTES = 2 * 1024 * 1024;
 
 function sanitizeWorkspaceRootForCaller(
   root: SessionWorkspaceRoot,
@@ -75,6 +78,10 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     secretValuesProvider,
   } = daemon;
   const sessionScopeLookup = createSessionScopeLookup(sink, daemon.fleet);
+  const buildExportRedactionContext = () => buildDefaultExportRedactionContext({
+    secretValues: secretValuesProvider(),
+    profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
+  });
 
   const requireExecution = () => {
     if (!daemon.execution) {
@@ -296,7 +303,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const rawSignalText = p.payload !== undefined
         ? (typeof p.payload === 'string' ? p.payload : JSON.stringify(p.payload))
         : p.signalName;
-      const isNonOwnerCaller = applyNonOwnerSessionInputPosture(daemon, p.sessionId, caller, 'session.signal', rawSignalText);
+      const isNonOwnerCaller = applyNonOwnerPostureAndReclamp(daemon, p.sessionId, caller, 'session.signal', rawSignalText);
 
       const safePayload = p.payload !== undefined
         ? redactValue(p.payload, 'local', { secretValues: secretValuesProvider() })
@@ -381,9 +388,13 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         throw new Error(`Cannot switch branch while session "${p.sessionId}" is ${sess.status}`);
       }
       const caller = requestPrincipalStorage.getStore();
-      if (caller && isPeerPrincipal(caller)) {
-        daemon.narrowSessionCeiling(p.sessionId);
-      }
+      const isNonOwner = applyNonOwnerPostureAndReclamp(
+        daemon,
+        p.sessionId,
+        caller,
+        'session.branch.switch',
+        `branch:${p.targetLeafId}`,
+      );
 
       // Non-destructive branch switch preserves monotonic exposure & taint (never clears exposure/taintLedger)
       const switched = sink.switchSessionBranch(p.sessionId, p.targetLeafId, secretValuesProvider());
@@ -392,37 +403,51 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       pendingContextEdits.delete(p.sessionId);
       await daemon.execution?.pythonPtc.teardownSession(p.sessionId).catch(() => {});
 
-      // Rebuild driver-native history (also invalidating CompactionManager & context edits)
-      const activeMessages = sink.listMessages(p.sessionId);
-      const rebuiltHistory: NativePriorHistoryMessage[] = activeMessages
-        .filter((m) => m.role === 'user' || m.role === 'assistant')
-        .map((m) => ({
-          id: m.id,
-          role: m.role === 'assistant' ? 'assistant' : 'user',
-          content: m.content,
-          ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
-          ...(m.tools && m.tools.length > 0
-            ? {
-                tools: m.tools.map((t) => ({
-                  callId: t.callId,
-                  toolName: t.toolName,
-                  label: t.label,
-                  ...(t.detail !== undefined ? { detail: t.detail } : {}),
-                  status: t.status,
-                  ...(t.error !== undefined ? { error: t.error } : {}),
-                })),
-              }
-            : {}),
-        }));
-      const nativeHistoryRebuilt = nativeDriver?.rebuildSessionHistory(p.sessionId, rebuiltHistory) ?? false;
-
-      // Evict external harness sessions cleanly so next turn starts fresh with the switched branch history
+      // Rebuild driver-native history (also invalidating CompactionManager & context edits).
+      // When switched by a non-owner, evict cached native driver sessions as well so the next turn
+      // launches fresh with non-owner system prompt and read-only session posture.
       const ds = activeDriverSessions.get(p.sessionId);
       let externalDriverEvicted = false;
-      if (ds && ds.session.driverId !== 'native') {
-        activeDriverSessions.delete(p.sessionId);
-        await ds.session.stop().catch(() => {});
-        externalDriverEvicted = true;
+      let nativeHistoryRebuilt = false;
+      if (isNonOwner) {
+        if (ds) {
+          activeDriverSessions.delete(p.sessionId);
+          await ds.session.stop().catch(() => {});
+          if (ds.session.driverId !== 'native') {
+            externalDriverEvicted = true;
+          }
+        }
+        await nativeDriver?.evictSession(p.sessionId).catch(() => {});
+      } else {
+        const activeMessages = sink.listMessages(p.sessionId);
+        const rebuiltHistory: NativePriorHistoryMessage[] = activeMessages
+          .filter((m) => m.role === 'user' || m.role === 'assistant')
+          .map((m) => ({
+            id: m.id,
+            role: m.role === 'assistant' ? 'assistant' : 'user',
+            content: m.content,
+            ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
+            ...(m.tools && m.tools.length > 0
+              ? {
+                  tools: m.tools.map((t) => ({
+                    callId: t.callId,
+                    toolName: t.toolName,
+                    label: t.label,
+                    ...(t.detail !== undefined ? { detail: t.detail } : {}),
+                    status: t.status,
+                    ...(t.error !== undefined ? { error: t.error } : {}),
+                  })),
+                }
+              : {}),
+          }));
+        nativeHistoryRebuilt = nativeDriver?.rebuildSessionHistory(p.sessionId, rebuiltHistory) ?? false;
+
+        // Evict external harness sessions cleanly so next turn starts fresh with the switched branch history
+        if (ds && ds.session.driverId !== 'native') {
+          activeDriverSessions.delete(p.sessionId);
+          await ds.session.stop().catch(() => {});
+          externalDriverEvicted = true;
+        }
       }
 
       return {
@@ -490,7 +515,11 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         },
         secrets,
       );
-      return { ok: true, summary: saved };
+      return redactRpcOutputForPrincipal(
+        { ok: true, summary: saved },
+        requestPrincipalStorage.getStore(),
+        buildExportRedactionContext(),
+      );
     }),
   });
 
@@ -768,11 +797,44 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         throw new Error(`Policy denied mcp.apps.readResource: ${decision.reason}`);
       }
       const res = await entry.client.readResource(p.uri.trim());
-      const secretVals = secretValuesProvider();
-      const contents = res.contents.map((c) => ({
-        ...c,
-        ...(typeof c.text === 'string' ? { text: redactLocalText(c.text, secretVals) } : {}),
-      }));
+      const caller = requestPrincipalStorage.getStore();
+      const redactionCtx = getPrincipalRedactionContext(caller, buildExportRedactionContext());
+      const isRestricted = isRestrictedDevicePrincipal(caller);
+      const redactAppText = (raw: string): string =>
+        isRestricted
+          ? redactExportText(raw, redactionCtx)
+          : redactLocalText(raw, redactionCtx.secretValues);
+      let totalBytes = 0;
+      const contents = res.contents.map((c) => {
+        let nextText = c.text;
+        let nextBlob = c.blob;
+        if (typeof c.text === 'string') {
+          const textBytes = Buffer.byteLength(c.text, 'utf8');
+          totalBytes += textBytes;
+          if (textBytes > MAX_APP_HTML_BYTES || totalBytes > MAX_APP_HTML_BYTES) {
+            throw new Error('MCP App resource exceeds 2 MiB limit');
+          }
+          nextText = redactAppText(c.text);
+        }
+        if (typeof c.blob === 'string') {
+          const compactBase64 = c.blob.replace(/\s+/g, '');
+          if (Math.floor((compactBase64.length * 3) / 4) > MAX_APP_HTML_BYTES + 4) {
+            throw new Error('MCP App resource exceeds 2 MiB limit');
+          }
+          const decodedBuf = Buffer.from(compactBase64, 'base64');
+          totalBytes += decodedBuf.byteLength;
+          if (decodedBuf.byteLength > MAX_APP_HTML_BYTES || totalBytes > MAX_APP_HTML_BYTES) {
+            throw new Error('MCP App resource exceeds 2 MiB limit');
+          }
+          const redactedDecoded = redactAppText(decodedBuf.toString('utf8'));
+          nextBlob = Buffer.from(redactedDecoded, 'utf8').toString('base64');
+        }
+        return {
+          ...c,
+          ...(nextText !== undefined ? { text: nextText } : {}),
+          ...(nextBlob !== undefined ? { blob: nextBlob } : {}),
+        };
+      });
       const query = new URLSearchParams({ uri: p.uri.trim(), ...(p.sessionId ? { sessionId: p.sessionId } : {}) });
       return {
         ok: true,

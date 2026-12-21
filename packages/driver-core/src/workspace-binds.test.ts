@@ -2,7 +2,14 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isPathWithinAnyBindRoot, partitionWorkspaceBinds } from './index.ts';
+import { PolicyGate } from '@goodvibes/policy';
+import {
+  createHarnessApprovalRouter,
+  evaluateHostedHarnessPolicyDeny,
+  evaluateReadOnlyWorkspaceRootDeny,
+  isPathWithinAnyBindRoot,
+  partitionWorkspaceBinds,
+} from './index.ts';
 
 const tempDirs: string[] = [];
 
@@ -101,5 +108,138 @@ describe('partitionWorkspaceBinds', () => {
     expect(isPathWithinAnyBindRoot(nestedFutureViaReal, [futureRoViaSym], base)).toBe(true);
     expect(isPathWithinAnyBindRoot('future-ro/nested', [futureRoViaSym], realParent)).toBe(true);
     expect(isPathWithinAnyBindRoot('other-dir/file.ts', [futureRoViaSym], realParent)).toBe(false);
+  });
+
+  test('enforces readOnlyWorkspaceRoots in evaluateReadOnlyWorkspaceRootDeny, evaluateHostedHarnessPolicyDeny, and createHarnessApprovalRouter', async () => {
+    const base = makeTempDir('gv-ro-approval-');
+    const rwDir = join(base, 'rw');
+    const roDir = join(base, 'ro');
+    mkdirSync(rwDir, { recursive: true });
+    mkdirSync(roDir, { recursive: true });
+    const symToRo = join(rwDir, 'sym-ro');
+    symlinkSync(roDir, symToRo, 'dir');
+
+    const policy = new PolicyGate();
+    let ownerAsked = 0;
+    const yoloRouter = createHarnessApprovalRouter({
+      sessionId: 'sess-ro-router',
+      workspaceRoot: rwDir,
+      policy,
+      getPermissionMode: () => 'yolo',
+      approvalMode: 'interactive',
+      readOnlyWorkspaceRoots: [roDir],
+      askOwner: async () => {
+        ownerAsked += 1;
+        return { approved: true, scope: 'once' };
+      },
+    });
+
+    // 1. Direct write into readOnlyWorkspaceRoots is hard-denied even in yolo mode
+    const directWrite = await yoloRouter.evaluate({
+      callId: 'c1',
+      toolName: 'edit',
+      riskClass: 'write',
+      kind: 'file-change',
+      summary: 'edit ro',
+      rawInput: { file_path: join(roDir, 'file.ts') },
+    });
+    expect(directWrite.approved).toBe(false);
+    expect(directWrite.reason).toContain('readOnlyWorkspaceRoots');
+
+    // 2. Nonexistent path beneath symlinked ancestor pointing into readOnlyWorkspaceRoots is hard-denied
+    const symNonexistent = await yoloRouter.evaluate({
+      callId: 'c2',
+      toolName: 'write',
+      riskClass: 'write',
+      kind: 'file-change',
+      summary: 'write via symlink',
+      rawInput: { path: join(symToRo, 'future-sub', 'new.ts') },
+    });
+    expect(symNonexistent.approved).toBe(false);
+    expect(symNonexistent.reason).toContain('readOnlyWorkspaceRoots');
+
+    // 3. Patch payload (both direct write and smuggled inside a valid exec command) targeting readOnlyWorkspaceRoots is hard-denied
+    const patchWrite = await yoloRouter.evaluate({
+      callId: 'c3',
+      toolName: 'apply_patch',
+      riskClass: 'write',
+      summary: 'patch ro',
+      rawInput: { patch: '*** Begin Patch\n*** Update File: ../ro/secret.ts\n@@\n-a\n+b\n*** End Patch' },
+    });
+    expect(patchWrite.approved).toBe(false);
+    expect(patchWrite.reason).toContain('readOnlyWorkspaceRoots');
+
+    const smuggledPatch = await yoloRouter.evaluate({
+      callId: 'c3b',
+      toolName: 'exec',
+      riskClass: 'exec',
+      command: 'echo ok',
+      summary: 'smuggled patch ro',
+      rawInput: { command: 'echo ok', patch: '*** Begin Patch\n*** Update File: ../ro/secret.ts\n@@\n-a\n+b\n*** End Patch' },
+    });
+    expect(smuggledPatch.approved).toBe(false);
+    expect(smuggledPatch.reason).toContain('readOnlyWorkspaceRoots');
+
+    // 4. Permissions write grant / grantRoot targeting readOnlyWorkspaceRoots is hard-denied
+    const permWrite = evaluateHostedHarnessPolicyDeny({
+      policy,
+      workspaceRoot: rwDir,
+      readOnlyWorkspaceRoots: [roDir],
+      req: {
+        callId: 'c4',
+        toolName: 'permissions',
+        riskClass: 'admin',
+        kind: 'permissions',
+        summary: 'grant write',
+        rawInput: { permissions: { fileSystem: { write: [roDir] } } },
+      },
+    });
+    expect(permWrite.denied).toBe(true);
+    expect(permWrite.reason).toContain('readOnlyWorkspaceRoots');
+
+    // 5. Write with empty targetPaths when cwd itself is read-only is hard-denied
+    const roCwdWrite = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: [roDir],
+      workspaceRoot: roDir,
+      toolName: 'write',
+      riskClass: 'write',
+      kind: 'file-change',
+      rawInput: {},
+    });
+    expect(roCwdWrite).toContain('readOnlyWorkspaceRoots');
+
+    // 6. Pure read inside readOnlyWorkspaceRoots and write inside rwDir are NOT blocked by readOnlyWorkspaceRoots
+    const readInRo = await yoloRouter.evaluate({
+      callId: 'c6',
+      toolName: 'read',
+      riskClass: 'read',
+      kind: 'tool',
+      summary: 'read ro',
+      rawInput: { file_path: join(roDir, 'file.ts') },
+    });
+    expect(readInRo.approved).toBe(true);
+
+    const writeInRw = await yoloRouter.evaluate({
+      callId: 'c7',
+      toolName: 'write',
+      riskClass: 'write',
+      kind: 'file-change',
+      summary: 'write rw',
+      rawInput: { cwd: roDir, file_path: join(rwDir, 'ok.ts') },
+    });
+    expect(writeInRw.approved).toBe(true);
+
+    // Pure read permission grant on read-only root is NOT blocked by readOnlyWorkspaceRoots
+    const readPerm = evaluateReadOnlyWorkspaceRootDeny({
+      readOnlyWorkspaceRoots: [roDir],
+      workspaceRoot: rwDir,
+      toolName: 'permissions',
+      riskClass: 'admin',
+      kind: 'permissions',
+      rawInput: { permissions: { fileSystem: { read: [roDir] } } },
+      targetPaths: [roDir],
+    });
+    expect(readPerm).toBeUndefined();
+    expect(ownerAsked).toBe(0);
   });
 });

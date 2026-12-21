@@ -1044,6 +1044,15 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
       params?: Record<string, unknown>,
     ): Promise<TResult> => {
       stepUpCalls.push({ method, params });
+      if (
+        method === 'plugins.status'
+        || method === 'plugins.bundles.list'
+        || method === 'plugins.trust.list'
+        || method === 'plugins.verify'
+        || method === 'plugins.catalog.browse'
+      ) {
+        return client.call<TResult>(method, params);
+      }
       return { ok: true, activeVmCount: 1, plugins: [] } as TResult;
     };
 
@@ -1060,13 +1069,17 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
       await flushMicrotasks();
     });
 
-    // Initial load called plugins.status, plugins.bundles.list, plugins.trust.list
+    // Initial load called plugins.status, plugins.bundles.list, plugins.trust.list via callWithStepUp
     const readMethods = client.calls.map((c) => c.method);
     expect(readMethods).toContain('plugins.status');
     expect(readMethods).toContain('plugins.bundles.list');
     expect(readMethods).toContain('plugins.trust.list');
+    const stepUpMethods = stepUpCalls.map((c) => c.method);
+    expect(stepUpMethods).toContain('plugins.status');
+    expect(stepUpMethods).toContain('plugins.bundles.list');
+    expect(stepUpMethods).toContain('plugins.trust.list');
 
-    // 1. Verify plugin -> calls plugins.verify
+    // 1. Verify plugin -> calls plugins.verify via callWithStepUp
     const verifyBtn = rootEl.querySelector('[data-plugin-verify="demo-plug"]');
     expect(verifyBtn).not.toBeNull();
     await act(async () => {
@@ -1074,6 +1087,7 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
       await flushMicrotasks();
     });
     expect(client.calls.some((c) => c.method === 'plugins.verify' && c.params?.['id'] === 'demo-plug')).toBe(true);
+    expect(stepUpCalls.some((c) => c.method === 'plugins.verify' && c.params?.['id'] === 'demo-plug')).toBe(true);
 
     // 2. Reload -> wrapped in callWithStepUp('plugins.reload')
     const reloadBtn = rootEl.querySelector('[data-plugins-reload="true"]');
@@ -1191,6 +1205,13 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
           c.method === 'plugins.catalog.browse'
           && c.params?.['url'] === 'https://catalog.example.test/index.v2.json'
           && c.params?.['requireSigned'] === true,
+      ),
+    ).toBe(true);
+    expect(
+      stepUpCalls.some(
+        (c) =>
+          c.method === 'plugins.catalog.browse'
+          && c.params?.['url'] === 'https://catalog.example.test/index.v2.json',
       ),
     ).toBe(true);
 

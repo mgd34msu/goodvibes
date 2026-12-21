@@ -457,9 +457,11 @@ export function wrapContainedCommand(
           const rel = relative(root, targetPath);
           return rel !== '' && !escapesRelative(rel);
         });
-      // Partition read-only binds so any RO bind strictly inside realCwd (or extraRwBinds) is emitted
-      // AFTER `--bind realCwd realCwd` / `extraRwBindsArgs` (and overlay mounts) and BEFORE `sensitiveCovers`,
-      // preventing the writable root bind from silently overmounting workspace-internal RO binds.
+      const cwdIsNestedReadOnly = cwdIsReadOnly && isStrictlyInsideAnyRoot(realCwd, writableBoundRoots);
+      // Partition read-only binds so any RO bind strictly inside realCwd (or extraRwBinds) —
+      // including a read-only cwd nested inside an extraRwBinds ancestor — is emitted AFTER
+      // `--bind realCwd realCwd` / `extraRwBindsArgs` (and overlay mounts) and BEFORE `sensitiveCovers`,
+      // preventing writable root binds or intermediate overlays from overmounting nested RO binds.
       const preRwRoBinds: string[] = [];
       const postRwRoBindPaths: string[] = [];
       for (const roPath of addedRoBinds) {
@@ -469,7 +471,43 @@ export function wrapContainedCommand(
           preRwRoBinds.push('--ro-bind', roPath, roPath);
         }
       }
+      if (cwdIsNestedReadOnly && !postRwRoBindPaths.some((p) => isPathEqual(p, realCwd))) {
+        postRwRoBindPaths.push(realCwd);
+      }
       postRwRoBindPaths.sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+      const postRwRoBindPathSet = new Set<string>(postRwRoBindPaths);
+      const existingNestedRoDirSet = new Set<string>();
+      for (const roPath of postRwRoBindPaths) {
+        const roSt = pathEntryLstat(roPath);
+        if (roSt && roSt.isDirectory()) {
+          existingNestedRoDirSet.add(roPath);
+        }
+      }
+      const isInsideExistingNestedRoDir = (candidate: string): boolean => {
+        for (const roDir of existingNestedRoDirSet) {
+          if (isPathAtOrInside(candidate, roDir)) return true;
+        }
+        return false;
+      };
+      const isStrictlyInsideExistingNestedRoDir = (candidate: string): boolean => {
+        for (const roDir of existingNestedRoDirSet) {
+          if (isPathStrictlyInside(candidate, roDir)) return true;
+        }
+        return false;
+      };
+      const nonexistentNestedRoPaths = [...new Set(
+        safeExtraRoPaths.filter((roPath) =>
+          isStrictlyInsideAnyRoot(roPath, writableBoundRoots)
+          && !postRwRoBindPathSet.has(roPath)
+          && !isInsideExistingNestedRoDir(roPath)
+          && pathEntryLstat(roPath) === null,
+        ),
+      )].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+      const effectiveNonexistentNestedRoPaths: string[] = [];
+      for (const roPath of nonexistentNestedRoPaths) {
+        if (effectiveNonexistentNestedRoPaths.some((anc) => isPathAtOrInside(roPath, anc))) continue;
+        effectiveNonexistentNestedRoPaths.push(roPath);
+      }
       const postRwRoBinds: string[] = [];
       for (const roPath of postRwRoBindPaths) {
         postRwRoBinds.push('--ro-bind', roPath, roPath);
@@ -652,16 +690,16 @@ export function wrapContainedCommand(
 
       const registerOverlayAncestorsForTarget = (targetPath: string, targetSt: ReturnType<typeof pathEntryLstat>): void => {
         if (!isStrictlyInsideAnyRoot(targetPath, writableBoundRoots)) return;
-        // If a non-symlink ancestor is already a sensitive directory cover (e.g. ~/.goodvibes covers ~/.goodvibes/v4),
-        // that entire subtree is already hidden under an empty --tmpfs; do not overlay inside it.
+        // If a non-symlink ancestor is already a sensitive directory cover (e.g. ~/.goodvibes covers ~/.goodvibes/v4)
+        // or an existing nested read-only directory, that subtree is already protected; do not overlay inside it.
         const parentOfTarget = dirname(targetPath);
-        if (isInsideSensitiveDirCover(parentOfTarget)) return;
+        if (isInsideSensitiveDirCover(parentOfTarget) || isInsideExistingNestedRoDir(parentOfTarget)) return;
 
         // Check whether any intermediate ancestor on host is a regular non-dir file (cannot hold children).
         const ancestors: string[] = [];
         let cur = parentOfTarget;
         while (isStrictlyInsideAnyRoot(cur, writableBoundRoots) && !isProtectedCoverRoot(cur)) {
-          if (isInsideSensitiveDirCover(cur)) {
+          if (isInsideSensitiveDirCover(cur) || isInsideExistingNestedRoDir(cur)) {
             return;
           }
           const curSt = pathEntryLstat(cur);
@@ -742,6 +780,17 @@ export function wrapContainedCommand(
           // Ignore cyclic/unreadable symlink target during overlay discovery
         }
       }
+      // Also register intermediate ancestors for nested RO binds, nested read-only cwd,
+      // and nonexistent nested safeExtraRoPaths strictly inside writableBoundRoots so Linux VFS
+      // blocks `mv <ancestor> <ancestor>.moved` with EBUSY and nonexistent RO targets cannot be
+      // created on the host filesystem.
+      for (const roPath of postRwRoBindPaths) {
+        if (isStrictlyInsideExistingNestedRoDir(roPath)) continue;
+        registerOverlayAncestorsForTarget(roPath, pathEntryLstat(roPath));
+      }
+      for (const roPath of effectiveNonexistentNestedRoPaths) {
+        registerOverlayAncestorsForTarget(roPath, null);
+      }
       const sortedParentOverlays = [...overlayDirs.keys()].sort(
         (a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b),
       );
@@ -775,7 +824,7 @@ export function wrapContainedCommand(
         for (const name of children) {
           const childMountPath = join(overlayDir, name);
           const childHostPath = join(sourceDir, name);
-          if (overlayDirs.has(childMountPath)) continue;
+          if (overlayDirs.has(childMountPath) || postRwRoBindPathSet.has(childMountPath)) continue;
           if (isSensitivePathOrTarget(childMountPath) || isSensitivePathOrTarget(childHostPath)) continue;
           const childSt = pathEntryLstat(childHostPath);
           if (!childSt) continue;
@@ -806,12 +855,19 @@ export function wrapContainedCommand(
         }
       }
 
+      for (const roPath of effectiveNonexistentNestedRoPaths) {
+        if (isProtectedCoverRoot(roPath) || isPathEqual(roPath, realCwd)) continue;
+        if (sensitiveTargetSet.has(roPath) || !isDirectChildOfOverlay(roPath)) continue;
+        postRwRoBinds.push('--ro-bind', '/dev/null', roPath);
+      }
+
       for (const spec of sensitiveSpecs) {
         const { target, alwaysCoverDir, alwaysCoverFile, readOnlyCover } = spec;
         if (!isStrictlyInsideAnyRoot(target, hostBoundRoots)) continue;
         const st = pathEntryLstat(target);
         if (!st) {
           if (!isStrictlyInsideAnyRoot(target, writableBoundRoots)) continue;
+          if (isInsideExistingNestedRoDir(target)) continue;
           if (hasUncoveredSymlinkAncestor(target)) continue;
           const parentSt = pathEntryLstat(dirname(target));
           const parentCanHoldChild =
@@ -918,7 +974,7 @@ export function wrapContainedCommand(
             '--tmpfs', '/tmp',
             ...preRwRoBinds,
             ...extraRwBindsArgs,
-            ...(cwdIsReadOnly ? ['--ro-bind', realCwd, realCwd] : ['--bind', realCwd, realCwd]),
+            ...(cwdIsNestedReadOnly ? [] : cwdIsReadOnly ? ['--ro-bind', realCwd, realCwd] : ['--bind', realCwd, realCwd]),
             ...overlayMounts,
             ...postRwRoBinds,
             ...sensitiveCovers,

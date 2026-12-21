@@ -1442,7 +1442,7 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Running ${clean.slice(0, 72)}`, detail: clean, command: input.command };
     },
     async execute(input, ctx) {
-      assertNoUnconsumedSecretRefs(input, 'repo_map tool input');
+      assertNoUnconsumedSecretRefs(input, 'exec tool input');
       const wsRoots = resolveWorkspaceRoots(ctx);
       const cwd = input.cwd
         ? assertWithinAnyWorkspace(wsRoots.allRoots, input.cwd).resolvedPath

@@ -98,6 +98,7 @@ const STRICT_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
     cardId: z.string().min(1),
     expectedVersion: z.number().int().min(1),
     status: z.string().min(1),
+    leaseToken: z.string().min(1).optional(),
   }).strict(),
   'kanban.cards.claim': z.object({
     cardId: z.string().min(1),

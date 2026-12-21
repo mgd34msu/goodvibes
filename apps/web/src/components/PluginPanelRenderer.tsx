@@ -1,5 +1,11 @@
 import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { isTauriDesktop } from '../lib/desktop-bridge.ts';
+import {
+  MAX_SANDBOXED_HTML_BYTES,
+  SandboxedHtmlTooLargeError,
+  hardenSandboxedSrcDocHtml,
+} from '../lib/sandbox-html-csp.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 
@@ -405,8 +411,24 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     ),
   );
   const activeBearerToken = client?.getAuthToken?.();
+  const panelFrameUrl = buildPluginPanelHtmlUrl(httpBaseUrl, panel.pluginId, panel.id);
+  const isCrossOriginPanel = (() => {
+    if (typeof window === 'undefined' || !window.location?.origin || window.location.origin === 'null') {
+      return false;
+    }
+    try {
+      return new URL(panelFrameUrl, window.location.href).origin !== window.location.origin;
+    } catch {
+      return true;
+    }
+  })();
   const needsAuthenticatedHtmlFetch = Boolean(
-    structured?.hasUiHtml && client && (isRelayTransport || Boolean(activeBearerToken)),
+    structured?.hasUiHtml && client && (
+      isRelayTransport
+      || Boolean(activeBearerToken)
+      || isTauriDesktop()
+      || isCrossOriginPanel
+    ),
   );
 
   const hostGuard = useHostEpoch(client, qualifiedPanelId, () => {
@@ -444,7 +466,11 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
           if (resp.status < 200 || resp.status >= 300) {
             throw new Error(`Plugin panel HTML returned HTTP ${resp.status}`);
           }
-          setAuthHtmlDoc(new TextDecoder('utf-8', { fatal: false }).decode(resp.body));
+          if (resp.body.byteLength > MAX_SANDBOXED_HTML_BYTES) {
+            throw new SandboxedHtmlTooLargeError(resp.body.byteLength, MAX_SANDBOXED_HTML_BYTES);
+          }
+          const rawHtml = new TextDecoder('utf-8', { fatal: false }).decode(resp.body);
+          setAuthHtmlDoc(hardenSandboxedSrcDocHtml(rawHtml));
           return;
         }
         const targetUrl = buildPluginPanelHtmlUrl(httpBaseUrl, panel.pluginId, panel.id);
@@ -457,7 +483,16 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
         if (!resp.ok) {
           throw new Error(`Plugin panel HTML returned HTTP ${resp.status}`);
         }
-        setAuthHtmlDoc(await resp.text());
+        const contentLenHeader = resp.headers?.get?.('content-length');
+        if (contentLenHeader) {
+          const declaredLen = Number.parseInt(contentLenHeader, 10);
+          if (Number.isFinite(declaredLen) && declaredLen > MAX_SANDBOXED_HTML_BYTES) {
+            throw new SandboxedHtmlTooLargeError(declaredLen, MAX_SANDBOXED_HTML_BYTES);
+          }
+        }
+        const rawHtml = await resp.text();
+        if (!hostGuard.isCurrent(req)) return;
+        setAuthHtmlDoc(hardenSandboxedSrcDocHtml(rawHtml));
       } catch (err) {
         if (!hostGuard.isCurrent(req) || abort?.signal.aborted) return;
         setAuthHtmlDoc(null);

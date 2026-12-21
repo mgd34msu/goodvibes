@@ -1,9 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import { AppWindow, RefreshCw, ShieldAlert } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { isTauriDesktop } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeAtob } from '../lib/safe-browser.ts';
+import {
+  MAX_SANDBOXED_HTML_BYTES,
+  SandboxedHtmlTooLargeError,
+  hardenSandboxedSrcDocHtml,
+} from '../lib/sandbox-html-csp.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
+import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { StepUpVerificationModal } from './Overlays.tsx';
 
 export interface McpAppFrameProps {
   readonly client: GoodVibesClient | null;
@@ -39,8 +48,10 @@ export function buildMcpAppFrameUrl(
   httpBaseUrl: string | undefined,
   serverId: string,
   resourceUri: string,
+  sessionId?: string | undefined,
 ): string {
-  const path = `/api/mcp/apps/${encodeURIComponent(serverId)}?uri=${encodeURIComponent(resourceUri)}`;
+  const cleanSessionId = sessionId?.trim();
+  const path = `/api/mcp/apps/${encodeURIComponent(serverId)}?uri=${encodeURIComponent(resourceUri)}${cleanSessionId ? `&sessionId=${encodeURIComponent(cleanSessionId)}` : ''}`;
   const rawBase = (httpBaseUrl ?? '').trim().replace(/\/+$/, '');
   if (!rawBase) return path;
   try {
@@ -116,8 +127,16 @@ function extractMcpAppHtmlFromResource(res: unknown): string | null {
   if (!preferred) return null;
   if (typeof preferred.text === 'string') return preferred.text;
   if (typeof preferred.blob === 'string') {
-    const decoded = safeAtob(preferred.blob.replace(/\s+/g, ''));
+    const cleanB64 = preferred.blob.replace(/\s+/g, '');
+    const estimatedBytes = Math.floor((cleanB64.length * 3) / 4);
+    if (estimatedBytes > MAX_SANDBOXED_HTML_BYTES + 4) {
+      throw new SandboxedHtmlTooLargeError(estimatedBytes, MAX_SANDBOXED_HTML_BYTES);
+    }
+    const decoded = safeAtob(cleanB64);
     if (decoded !== null) {
+      if (decoded.length > MAX_SANDBOXED_HTML_BYTES) {
+        throw new SandboxedHtmlTooLargeError(decoded.length, MAX_SANDBOXED_HTML_BYTES);
+      }
       const bytes = new Uint8Array(decoded.length);
       for (let i = 0; i < decoded.length; i += 1) bytes[i] = decoded.charCodeAt(i);
       return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
@@ -129,14 +148,18 @@ function extractMcpAppHtmlFromResource(res: unknown): string | null {
 /**
  * Sandboxed opaque-origin renderer for MCP Apps (`ui://` resources).
  * - Renders `<iframe sandbox="allow-scripts" />` (STRICTLY NO `allow-same-origin` or `allow-top-navigation`).
- * - Loads `ui://` HTML via authenticated `mcp.apps.readResource` into opaque-origin `srcDoc` so Tauri,
- *   cross-origin Bearer hosts, and E2EE Relay connections never fail with 401.
- * - Mediates `postMessage` JSON-RPC bridge calling `mcp.apps.readResource`, `mcp.apps.callTool`, and `mcp.apps.updateModelContext`.
+ * - Prefers direct opaque-origin `<iframe src="/api/mcp/apps/..." />` for same-origin cookie-authenticated
+ *   daemon sessions so the browser enforces the daemon's authoritative HTTP CSP header.
+ * - Falls back to authenticated `mcp.apps.readResource` into CSP-hardened `srcDoc` on Bearer, Tauri,
+ *   cross-origin, and E2EE Relay connections so they never fail with 401 or inherit the parent WebUI CSP.
+ * - Mediates `postMessage` JSON-RPC bridge calling `mcp.apps.readResource`, `mcp.apps.callTool`, and
+ *   `mcp.apps.updateModelContext` with step-up support.
  * - Requires explicit user confirmation (`approved: true`) before executing any tool call requested by the iframe.
- * - Records untrusted `ui/update-model-context` updates in daemon exposure/taint state and displays a notice.
+ * - Fails closed on `ui/update-model-context` when no active session is bound.
  */
 export function McpAppFrame(props: McpAppFrameProps) {
   const { client, serverId, resourceUri, sessionId, httpBaseUrl, onNotify } = props;
+  const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const pendingContextUpdateRef = useRef<unknown>(undefined);
   const pendingToolCallRef = useRef<PendingMcpAppToolCall | null>(null);
@@ -151,10 +174,39 @@ export function McpAppFrame(props: McpAppFrameProps) {
   const [errorText, setErrorText] = useState<string | null>(null);
 
   const normalizedUri = resourceUri.trim();
+  const normalizedSessionId = sessionId?.trim() || undefined;
   const isValidUiUri = normalizedUri.startsWith('ui://') && !normalizedUri.includes('..');
-  const frameSrc = isValidUiUri ? buildMcpAppFrameUrl(httpBaseUrl, serverId, normalizedUri) : '';
+  const frameSrc = isValidUiUri
+    ? buildMcpAppFrameUrl(httpBaseUrl, serverId, normalizedUri, normalizedSessionId)
+    : '';
 
-  const hostGuard = useHostEpoch(client, `${serverId}:${normalizedUri}:${sessionId ?? ''}`, () => {
+  const isRelayTransport = Boolean(
+    client && (
+      client.getActiveTransport?.() === 'relay'
+      || client.getActiveRoute?.()?.kind === 'relay'
+    ),
+  );
+  const activeBearerToken = client?.getAuthToken?.();
+  const isCrossOriginFrame = (() => {
+    if (!frameSrc || typeof window === 'undefined' || !window.location?.origin || window.location.origin === 'null') {
+      return false;
+    }
+    try {
+      return new URL(frameSrc, window.location.href).origin !== window.location.origin;
+    } catch {
+      return true;
+    }
+  })();
+  const needsSrcDocFallback = Boolean(
+    client && (
+      isRelayTransport
+      || Boolean(activeBearerToken)
+      || isTauriDesktop()
+      || isCrossOriginFrame
+    ),
+  );
+
+  const hostGuard = useHostEpoch(client, `${serverId}:${normalizedUri}:${normalizedSessionId ?? ''}`, () => {
     pendingContextUpdateRef.current = undefined;
     pendingToolCallRef.current = null;
     executingToolRef.current = false;
@@ -169,7 +221,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
   });
 
   useEffect(() => {
-    if (!client || !isValidUiUri) {
+    if (!needsSrcDocFallback || !client || !isValidUiUri) {
       setFrameSrcDoc(null);
       setLoadingFrameDoc(false);
       return;
@@ -177,28 +229,29 @@ export function McpAppFrame(props: McpAppFrameProps) {
     const req = hostGuard.capture();
     setLoadingFrameDoc(true);
     setErrorText(null);
-    void client.call<unknown>('mcp.apps.readResource', {
+    void callWithStepUp<unknown>('mcp.apps.readResource', {
       serverName: serverId,
       uri: normalizedUri,
-      ...(sessionId ? { sessionId } : {}),
+      ...(normalizedSessionId ? { sessionId: normalizedSessionId } : {}),
     }).then((res) => {
       if (!hostGuard.isCurrent(req)) return;
       const html = extractMcpAppHtmlFromResource(res);
-      if (html !== null) {
-        setFrameSrcDoc(html);
-      } else {
-        setFrameSrcDoc('<p>MCP App resource returned no renderable HTML content.</p>');
-      }
+      const hardened = hardenSandboxedSrcDocHtml(
+        html ?? '<p>MCP App resource returned no renderable HTML content.</p>',
+      );
+      setFrameSrcDoc(hardened);
     }).catch((err) => {
       if (!hostGuard.isCurrent(req)) return;
-      const msg = errMsg(err);
       setFrameSrcDoc(null);
-      setErrorText(msg);
-      onNotify?.(msg, 'error');
+      if (!isStepUpCancelledError(err)) {
+        const msg = errMsg(err);
+        setErrorText(msg);
+        onNotify?.(msg, 'error');
+      }
     }).finally(() => {
       if (hostGuard.isCurrent(req)) setLoadingFrameDoc(false);
     });
-  }, [client, hostGuard, isValidUiUri, normalizedUri, onNotify, serverId, sessionId]);
+  }, [callWithStepUp, client, hostGuard, isValidUiUri, needsSrcDocFallback, normalizedSessionId, normalizedUri, onNotify, serverId]);
 
   const postToFrame = (payload: Record<string, unknown>): void => {
     const win = iframeRef.current?.contentWindow;
@@ -229,7 +282,11 @@ export function McpAppFrame(props: McpAppFrameProps) {
             result: {
               protocolVersion: '2026-01-26',
               hostInfo: { name: 'goodvibes-web', version: '4.1' },
-              capabilities: { resources: true, tools: true, modelContext: true },
+              capabilities: {
+                resources: true,
+                tools: true,
+                ...(normalizedSessionId ? { modelContext: true } : {}),
+              },
             },
           });
         }
@@ -243,10 +300,10 @@ export function McpAppFrame(props: McpAppFrameProps) {
           return;
         }
         const req = hostGuard.capture();
-        void client.call('mcp.apps.readResource', {
+        void callWithStepUp('mcp.apps.readResource', {
           serverName: serverId,
           uri,
-          ...(sessionId ? { sessionId } : {}),
+          ...(normalizedSessionId ? { sessionId: normalizedSessionId } : {}),
         }).then((result) => {
           if (!hostGuard.isCurrent(req)) return;
           if (requestId !== null) postToFrame({ id: requestId, result });
@@ -286,6 +343,15 @@ export function McpAppFrame(props: McpAppFrameProps) {
       }
 
       if (method === 'ui/update-model-context') {
+        if (!normalizedSessionId) {
+          if (requestId !== null) {
+            postToFrame({
+              id: requestId,
+              error: { code: -32000, message: 'An active session is required for ui/update-model-context' },
+            });
+          }
+          return;
+        }
         const rawContext = params['content'] ?? params;
         const contentPreview = safeFormatJsonPreview(rawContext, 600);
         setUntrustedContextNotice(contentPreview);
@@ -297,10 +363,10 @@ export function McpAppFrame(props: McpAppFrameProps) {
           return;
         }
         const req = hostGuard.capture();
-        void client.call('mcp.apps.updateModelContext', {
+        void callWithStepUp('mcp.apps.updateModelContext', {
           serverName: serverId,
           uri: normalizedUri,
-          sessionId: sessionId || 'mcp-apps',
+          sessionId: normalizedSessionId,
           context: rawContext,
         }).then(() => {
           if (!hostGuard.isCurrent(req)) return;
@@ -310,7 +376,9 @@ export function McpAppFrame(props: McpAppFrameProps) {
         }).catch((err) => {
           if (!hostGuard.isCurrent(req)) return;
           const msg = errMsg(err);
-          setErrorText(msg);
+          if (!isStepUpCancelledError(err)) {
+            setErrorText(msg);
+          }
           if (requestId !== null) {
             postToFrame({ id: requestId, error: { code: -32000, message: msg } });
           }
@@ -327,7 +395,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
     return () => {
       window.removeEventListener('message', onMessage);
     };
-  }, [client, hostGuard, serverId, normalizedUri, sessionId, isValidUiUri]);
+  }, [callWithStepUp, client, hostGuard, serverId, normalizedUri, normalizedSessionId, isValidUiUri]);
 
   const loadResourceText = async (): Promise<void> => {
     if (!client || !isValidUiUri || loadingResource) return;
@@ -335,18 +403,20 @@ export function McpAppFrame(props: McpAppFrameProps) {
     setLoadingResource(true);
     setErrorText(null);
     try {
-      const res = await client.call<unknown>('mcp.apps.readResource', {
+      const res = await callWithStepUp<unknown>('mcp.apps.readResource', {
         serverName: serverId,
         uri: normalizedUri,
-        ...(sessionId ? { sessionId } : {}),
+        ...(normalizedSessionId ? { sessionId: normalizedSessionId } : {}),
       });
       if (!hostGuard.isCurrent(req)) return;
       setResourcePreview(safeFormatJsonPreview(res, 4000, 2));
     } catch (err) {
       if (!hostGuard.isCurrent(req)) return;
-      const msg = errMsg(err);
-      setErrorText(msg);
-      onNotify?.(msg, 'error');
+      if (!isStepUpCancelledError(err)) {
+        const msg = errMsg(err);
+        setErrorText(msg);
+        onNotify?.(msg, 'error');
+      }
     } finally {
       if (hostGuard.isCurrent(req)) setLoadingResource(false);
     }
@@ -361,13 +431,13 @@ export function McpAppFrame(props: McpAppFrameProps) {
     setErrorText(null);
     const contextToForward = pendingContextUpdateRef.current;
     try {
-      const result = await client.call<unknown>('mcp.apps.callTool', {
+      const result = await callWithStepUp<unknown>('mcp.apps.callTool', {
         serverName: serverId,
         toolName: pending.toolName,
         args: pending.toolArgs,
         approved: true,
         ...(contextToForward !== undefined ? { updateModelContext: contextToForward } : {}),
-        ...(sessionId ? { sessionId } : {}),
+        ...(normalizedSessionId ? { sessionId: normalizedSessionId } : {}),
       });
       if (!hostGuard.isCurrent(req)) return;
       pendingContextUpdateRef.current = undefined;
@@ -385,8 +455,10 @@ export function McpAppFrame(props: McpAppFrameProps) {
       }
       pendingToolCallRef.current = null;
       setPendingToolCall(null);
-      setErrorText(msg);
-      onNotify?.(msg, 'error');
+      if (!isStepUpCancelledError(err)) {
+        setErrorText(msg);
+        onNotify?.(msg, 'error');
+      }
     } finally {
       if (hostGuard.isCurrent(req)) {
         executingToolRef.current = false;
@@ -481,7 +553,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
         </div>
       )}
 
-      {client ? (
+      {needsSrcDocFallback ? (
         loadingFrameDoc ? (
           <div className="gv-card gv-muted" style={{ fontSize: 12 }}>
             Loading authenticated MCP App resource…
@@ -512,6 +584,14 @@ export function McpAppFrame(props: McpAppFrameProps) {
           {resourcePreview}
         </pre>
       )}
+
+      <StepUpVerificationModal
+        open={pendingPrompt !== null}
+        prompt={pendingPrompt}
+        client={client}
+        onCancel={handleCancel}
+        onVerified={handleVerified}
+      />
     </div>
   );
 }

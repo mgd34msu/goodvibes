@@ -4,6 +4,9 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { OneUseSecretPromptRecord } from '@goodvibes/contracts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { StepUpVerificationModal } from './Overlays.tsx';
 
 export interface SecretPromptModalProps {
   readonly prompt: OneUseSecretPromptRecord;
@@ -20,6 +23,13 @@ export interface SecretPromptModalProps {
  */
 export function SecretPromptModal(props: SecretPromptModalProps) {
   const { prompt, client, onNotify, onResolved } = props;
+  const {
+    callWithStepUp,
+    pendingPrompt,
+    handleVerified,
+    handleCancel: handleStepUpCancel,
+    cancelAll,
+  } = useStepUpRpc(client);
   const [secretValue, setSecretValue] = useState('');
   const [saveToVault, setSaveToVault] = useState(false);
   const [vaultKey, setVaultKey] = useState('');
@@ -38,8 +48,9 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
     setErrorText(null);
     return () => {
       setSecretValue('');
+      cancelAll('Secret prompt closed before passkey step-up completed.');
     };
-  }, [prompt.id]);
+  }, [prompt.id, cancelAll]);
 
   const handleCancel = async (): Promise<void> => {
     if (submitting) return;
@@ -48,16 +59,18 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
     setErrorText(null);
     try {
       if (client) {
-        await client.call('secretPrompt.cancel', {
+        await callWithStepUp('secretPrompt.cancel', {
           promptId: prompt.id,
         });
       }
       onNotify?.(`Cancelled secret prompt "${prompt.label}"`, 'info');
       onResolved?.('cancelled');
     } catch (err) {
-      const msg = errMsg(err);
-      setErrorText(msg);
-      onNotify?.(msg, 'error');
+      if (!isStepUpCancelledError(err)) {
+        const msg = errMsg(err);
+        setErrorText(msg);
+        onNotify?.(msg, 'error');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -68,7 +81,7 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
     backdropRef,
     dialogRef,
     portalTarget,
-    layer: 'stepup',
+    layer: 'confirm',
     onEscape: () => {
       void handleCancel();
     },
@@ -83,10 +96,11 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
     setSubmitting(true);
     setErrorText(null);
     const valueToSend = secretValue;
-    // Immediately clear local state before awaiting network round-trip
+    // Immediately clear local state before awaiting network round-trip;
+    // valueToSend remains strictly in closure memory for step-up retry if prompted.
     setSecretValue('');
     try {
-      await client.call('secretPrompt.submit', {
+      await callWithStepUp('secretPrompt.submit', {
         promptId: prompt.id,
         value: valueToSend,
         ...(saveToVault
@@ -99,21 +113,27 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
       onNotify?.(`Submitted one-use secret for "${prompt.label}"`, 'success');
       onResolved?.('submitted');
     } catch (err) {
-      const msg = errMsg(err);
-      setErrorText(msg);
-      onNotify?.(msg, 'error');
+      if (isStepUpCancelledError(err)) {
+        setErrorText('Passkey verification was cancelled. Re-enter the secret to try again.');
+      } else {
+        const msg = errMsg(err);
+        setErrorText(msg);
+        onNotify?.(msg, 'error');
+      }
     } finally {
       setSubmitting(false);
     }
   };
 
-  return renderInModalPortal(
-    <div
-      ref={backdropRef}
-      className="gv-modal-backdrop"
-      data-testid="secret-prompt-modal"
-      role="presentation"
-    >
+  return (
+    <>
+      {renderInModalPortal(
+        <div
+          ref={backdropRef}
+          className="gv-modal-backdrop"
+          data-testid="secret-prompt-modal"
+          role="presentation"
+        >
       <div
         ref={dialogRef}
         className="gv-modal"
@@ -227,6 +247,15 @@ export function SecretPromptModal(props: SecretPromptModalProps) {
         </div>
       </div>
     </div>,
-    portalTarget,
+        portalTarget,
+      )}
+      <StepUpVerificationModal
+        open={pendingPrompt !== null}
+        prompt={pendingPrompt}
+        client={client}
+        onCancel={handleStepUpCancel}
+        onVerified={handleVerified}
+      />
+    </>
   );
 }

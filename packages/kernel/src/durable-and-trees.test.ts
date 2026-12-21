@@ -766,4 +766,278 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       sink.close();
     }
   });
+
+  test('closed sessions reject attachSessionWorkspace, detachSessionWorkspace, saveBranchSummary, createCodemodeRun, and appendCodemodeJournalEntry while allowing close with existing workspaces', () => {
+    const sink = new EventSink(':memory:');
+    try {
+      createBaseSession(sink, 'sess_closed_guards');
+      sink.appendMessage({
+        id: 'cg_m1',
+        sessionId: 'sess_closed_guards',
+        role: 'user',
+        content: 'hello',
+        deliveryState: 'sent',
+      });
+      sink.attachSessionWorkspace('sess_closed_guards', {
+        path: '/repos/main',
+        projectId: 'proj_1',
+        role: 'primary',
+      });
+      const existingRun = sink.createCodemodeRun({
+        sessionId: 'sess_closed_guards',
+        scriptHash: 'hash_before_close',
+      });
+
+      // Closing a session that already has workspaceRoots MUST succeed cleanly
+      const current = sink.getSession('sess_closed_guards')!;
+      expect(current.workspaceRoots).toHaveLength(1);
+      sink.commit([{
+        sessionId: current.id,
+        event: {
+          type: 'session.updated',
+          session: { ...current, status: 'closed', activeTurnId: null, updatedAt: Date.now() },
+        },
+      }]);
+      expect(sink.getSession('sess_closed_guards')?.status).toBe('closed');
+
+      expect(() =>
+        sink.attachSessionWorkspace('sess_closed_guards', {
+          path: '/repos/extra',
+          role: 'attached',
+        }),
+      ).toThrow(/closed/i);
+
+      expect(() =>
+        sink.detachSessionWorkspace('sess_closed_guards', '/repos/main'),
+      ).toThrow(/closed/i);
+
+      expect(() =>
+        sink.saveBranchSummary({
+          sessionId: 'sess_closed_guards',
+          branchId: 'br_1',
+          leafMessageId: 'cg_m1',
+          summary: 'should reject',
+        }),
+      ).toThrow(/closed/i);
+
+      expect(() =>
+        sink.createCodemodeRun({
+          sessionId: 'sess_closed_guards',
+          scriptHash: 'hash_after_close',
+        }),
+      ).toThrow(/closed/i);
+
+      expect(() =>
+        sink.appendCodemodeJournalEntry({
+          runId: existingRun.id,
+          sessionId: 'sess_closed_guards',
+          seq: 0,
+          toolName: 'read_file',
+          argsHash: 'a0',
+          resultJson: '{}',
+        }),
+      ).toThrow(/closed/i);
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('end-to-end durable suspension via real turns settles streaming messages, scrubs secrets, denies pending approvals, updates fleet_nodes, and unblocks runEventRetentionPass on both cancelTurn and resumeSuspension', async () => {
+    const dynamicSecret = 'gv_dynamic_susp_secret_9876543210abcdef';
+    const secretHalf1 = dynamicSecret.slice(0, 18);
+    const secretHalf2 = dynamicSecret.slice(18);
+    const sink = new EventSink(':memory:', {
+      secretValuesProvider: () => [dynamicSecret],
+      retentionPolicy: { maxAgeDays: 1, archiveEnabled: false },
+    });
+    const engine = new SessionEngine(sink);
+    engine.setSecretValuesProvider(() => [dynamicSecret]);
+    engine.setPermissionMode('ask');
+
+    try {
+      const proj = engine.upsertProject({ name: 'DurableE2E', path: '/tmp/durable-e2e' });
+
+      // ---------------------------------------------------------------------
+      // Case 1: Real turn emits split secret deltas, requests approval, suspends while in-flight, then cancelTurn()
+      // ---------------------------------------------------------------------
+      const sessInFlight = engine.createSession({ projectId: proj.id, title: 'InFlight Suspend Cancel' });
+      let pendingGatePromise: Promise<{ readonly allowed: boolean; readonly reason: string }> | undefined;
+      let releaseTurnReady!: () => void;
+      const turnReady = new Promise<void>((resolve) => { releaseTurnReady = resolve; });
+
+      engine.setTurnExecutor(async (ctx) => {
+        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `aurora_inflight_prefix ${secretHalf1}`);
+        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `${secretHalf2} aurora_inflight_suffix`);
+        pendingGatePromise = engine.gateToolAction({
+          sessionId: ctx.session.id,
+          turnId: ctx.turnId,
+          callId: 'call_inflight_1',
+          workspaceRoot: '/tmp/durable-e2e',
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: 'Run risky command',
+          command: 'echo hi',
+          signal: ctx.signal,
+        });
+        // Yield until approval.requested is committed, then suspend the turn cleanly (NO raw SQL)
+        await Promise.resolve();
+        await Promise.resolve();
+        sink.suspendTurn({
+          sessionId: ctx.session.id,
+          turnId: ctx.turnId,
+          reason: 'wait_signal',
+          signalName: 'inflight_go',
+        });
+        releaseTurnReady();
+        await pendingGatePromise;
+      });
+
+      engine.sendMessage(sessInFlight.id, 'start inflight');
+      await turnReady;
+      expect(sink.getSession(sessInFlight.id)?.status).toBe('suspended');
+      expect(sink.getSession(sessInFlight.id)?.activeTurnId).toBeNull();
+      expect(sink.listApprovals(true).filter((a) => a.sessionId === sessInFlight.id)).toHaveLength(1);
+
+      expect(engine.cancelTurn(sessInFlight.id)).toBe(true);
+      const gateResult = await pendingGatePromise!;
+      expect(gateResult.allowed).toBe(false);
+      await engine.drainOutbox();
+
+      expect(sink.getSession(sessInFlight.id)?.status).toBe('idle');
+      expect(sink.getActiveSuspension(sessInFlight.id)).toBeUndefined();
+      expect(sink.listStreamingMessages(sessInFlight.id)).toHaveLength(0);
+      expect(sink.listApprovals(true).filter((a) => a.sessionId === sessInFlight.id)).toHaveLength(0);
+      expect(sink.listFleetNodes().find((n) => n.id === `session:${sessInFlight.id}`)?.status).toBe('idle');
+      const inFlightAsst = sink.listMessages(sessInFlight.id).find((m) => m.role === 'assistant');
+      expect(inFlightAsst).toBeDefined();
+      expect(inFlightAsst?.deliveryState).not.toBe('streaming');
+      expect(inFlightAsst?.content).not.toContain(dynamicSecret);
+      expect(inFlightAsst?.content).toContain('aurora_inflight_prefix');
+      expect(inFlightAsst?.content).toContain('aurora_inflight_suffix');
+
+      // ---------------------------------------------------------------------
+      // Case 2: Real turn emits secret deltas, suspends, returns, has pending approval, then cancelTurn()
+      // ---------------------------------------------------------------------
+      const sessPostCancel = engine.createSession({ projectId: proj.id, title: 'PostReturn Suspend Cancel' });
+      let suspendedTurnId = '';
+      engine.setTurnExecutor(async (ctx) => {
+        suspendedTurnId = ctx.turnId;
+        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `borealis_prefix ${secretHalf1}`);
+        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `${secretHalf2} borealis_suffix`);
+        sink.commit([{
+          sessionId: ctx.session.id,
+          event: {
+            type: 'approval.requested',
+            approval: {
+              id: 'appr_post_susp_1',
+              sessionId: ctx.session.id,
+              turnId: ctx.turnId,
+              callId: 'call_post_1',
+              toolName: 'exec',
+              riskClass: 'exec',
+              summary: 'Pending before suspend',
+              status: 'pending',
+              createdAt: Date.now(),
+            },
+          },
+        }]);
+        sink.suspendTurn({
+          sessionId: ctx.session.id,
+          turnId: ctx.turnId,
+          reason: 'wait_signal',
+          signalName: 'post_go',
+        });
+      });
+
+      engine.sendMessage(sessPostCancel.id, 'start post-return cancel');
+      // Wait for detached outbox effect to finish cleanly via event-driven completion check
+      for (let i = 0; i < 20 && sink.getSession(sessPostCancel.id)?.status !== 'suspended'; i += 1) {
+        await Promise.resolve();
+      }
+      await engine.drainOutbox();
+
+      expect(suspendedTurnId).toBeTruthy();
+      expect(sink.getSession(sessPostCancel.id)?.status).toBe('suspended');
+      expect(sink.getSession(sessPostCancel.id)?.activeTurnId).toBeNull();
+      expect(sink.listStreamingMessages(sessPostCancel.id)).toHaveLength(0);
+      expect(sink.listFleetNodes().find((n) => n.id === `session:${sessPostCancel.id}`)?.status).toBe('waiting');
+
+      expect(engine.cancelTurn(sessPostCancel.id)).toBe(true);
+      expect(sink.getSession(sessPostCancel.id)?.status).toBe('idle');
+      expect(sink.getActiveSuspension(sessPostCancel.id)).toBeUndefined();
+      expect(sink.listStreamingMessages(sessPostCancel.id)).toHaveLength(0);
+      expect(sink.listApprovals(true).filter((a) => a.sessionId === sessPostCancel.id)).toHaveLength(0);
+      expect(sink.getApproval('appr_post_susp_1')?.status).toBe('denied');
+      expect(sink.listFleetNodes().find((n) => n.id === `session:${sessPostCancel.id}`)?.status).toBe('idle');
+      const postCancelAsst = sink.listMessages(sessPostCancel.id).find((m) => m.role === 'assistant');
+      expect(postCancelAsst?.deliveryState).not.toBe('streaming');
+      expect(postCancelAsst?.content).not.toContain(dynamicSecret);
+      expect(postCancelAsst?.content).toContain('borealis_prefix');
+      expect(postCancelAsst?.content).toContain('borealis_suffix');
+
+      // ---------------------------------------------------------------------
+      // Case 3: Real turn emits split secret + FTS keyword, suspends, returns, then resumeSuspension()
+      // ---------------------------------------------------------------------
+      const sessResume = engine.createSession({ projectId: proj.id, title: 'Suspend Resume E2E' });
+      let resumeSuspId = '';
+      engine.setTurnExecutor(async (ctx) => {
+        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `celestial_resume_token ${secretHalf1}`);
+        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `${secretHalf2} nebula_tail`);
+        const s = sink.suspendTurn({
+          sessionId: ctx.session.id,
+          turnId: ctx.turnId,
+          reason: 'sleepUntil',
+          wakeAt: 10_000,
+        });
+        resumeSuspId = s.id;
+      });
+
+      engine.sendMessage(sessResume.id, 'start resume flow');
+      for (let i = 0; i < 20 && !resumeSuspId; i += 1) {
+        await Promise.resolve();
+      }
+      await engine.drainOutbox();
+
+      expect(resumeSuspId).toBeTruthy();
+      expect(sink.getSession(sessResume.id)?.status).toBe('suspended');
+      expect(sink.listStreamingMessages(sessResume.id)).toHaveLength(0);
+
+      const resumed = sink.resumeSuspension(resumeSuspId, { resumedBy: 'timer' });
+      expect(resumed?.status).toBe('resumed');
+      expect(sink.getSession(sessResume.id)?.status).toBe('idle');
+      expect(sink.listStreamingMessages(sessResume.id)).toHaveLength(0);
+      expect(sink.listFleetNodes().find((n) => n.id === `session:${sessResume.id}`)?.status).toBe('idle');
+
+      const resumeAsst = sink.listMessages(sessResume.id).find((m) => m.role === 'assistant');
+      expect(resumeAsst?.deliveryState).toBe('sent');
+      expect(resumeAsst?.content).not.toContain(dynamicSecret);
+      expect(resumeAsst?.content).toContain('celestial_resume_token');
+      expect(resumeAsst?.content).toContain('nebula_tail');
+
+      // FTS5 index MUST contain the settled assistant message (not missing due to stuck 'streaming'!)
+      const ftsHits = sink.db
+        .query<{ message_id: string }, [string]>('SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?')
+        .all('celestial_resume_token');
+      expect(ftsHits.map((r) => r.message_id)).toEqual([resumeAsst!.id]);
+
+      // Zero persisted WAL event rows may contain the dynamic secret
+      const leakedEvents = sink.db
+        .query<{ cnt: number }, [string]>('SELECT COUNT(*) AS cnt FROM events WHERE INSTR(payload_json, ?) > 0')
+        .get(dynamicSecret)?.cnt ?? -1;
+      expect(leakedEvents).toBe(0);
+
+      // Zero streaming rows across the entire DB -> runEventRetentionPass MUST be unblocked!
+      const totalStreaming = sink.db
+        .query<{ cnt: number }, []>("SELECT COUNT(*) AS cnt FROM messages WHERE delivery_state = 'streaming'")
+        .get()?.cnt ?? -1;
+      expect(totalStreaming).toBe(0);
+
+      const retention = sink.runEventRetentionPass({ nowMs: Date.now() + 2 * 24 * 60 * 60 * 1000 });
+      expect(retention.skippedActiveTurnCount).toBe(0);
+      expect(retention.prunedCount).toBeGreaterThan(0);
+    } finally {
+      engine.dispose();
+      sink.close();
+    }
+  });
 });

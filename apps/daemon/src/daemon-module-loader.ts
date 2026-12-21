@@ -56,6 +56,7 @@ import {
   requestPrincipalStorage,
   requestRelayedStorage,
   requestTransportStorage,
+  sanitizeGitRpcOutputForPrincipal,
   toPrincipalKey,
   withKeyedLock,
   type DaemonAuthManager,
@@ -1172,8 +1173,21 @@ export async function registerCoreAndBuiltinModules(deps: {
           rawVcsGitModule.setup({
             ...ctx,
             registerRpc: (reg) => {
+              const sanitizeGitResult = <T>(res: T): T =>
+                sanitizeGitRpcOutputForPrincipal(
+                  reg.method,
+                  res,
+                  requestPrincipalStorage.getStore(),
+                  buildDefaultExportRedactionContext({
+                    secretValues: secretValuesProvider(),
+                    profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+                  }),
+                );
               if (reg.method !== 'git.checkpoint.restore') {
-                ctx.registerRpc(reg);
+                ctx.registerRpc({
+                  ...reg,
+                  handler: async (input) => sanitizeGitResult(await reg.handler(input)),
+                });
                 return;
               }
               ctx.registerRpc({
@@ -1271,7 +1285,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                     if (!forceFsOnly && res?.driverRolledBack && rewindAnchorMessageId !== undefined) {
                       sink.rewindSessionMessages(sessionId, rewindAnchorMessageId, secretValuesProvider());
                     }
-                    return res;
+                    return sanitizeGitResult(res);
                   });
                 },
               });

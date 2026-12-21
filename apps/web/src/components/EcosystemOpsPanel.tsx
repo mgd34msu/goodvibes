@@ -40,6 +40,9 @@ export interface SkillProposalView {
   readonly status: string;
   readonly sourceSessionId?: string | undefined;
   readonly exposed?: boolean | undefined;
+  readonly sourceExposed?: boolean | undefined;
+  readonly sourceTainted?: boolean | undefined;
+  readonly requiresOwnerReview?: boolean | undefined;
   readonly createdAt?: number | undefined;
 }
 
@@ -220,7 +223,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
 
   const loadProposals = async (): Promise<void> => {
     const req = hostGuard.capture();
-    const res = await runRpc('skills.proposals.list', () => client!.call<{ proposals?: SkillProposalView[] }>('skills.proposals.list', {
+    const res = await runRpc('skills.proposals.list', () => callWithStepUp<{ proposals?: SkillProposalView[] }>('skills.proposals.list', {
       status: 'proposed',
     })) as { proposals?: SkillProposalView[] } | undefined;
     if (hostGuard.isCurrent(req) && res && Array.isArray(res.proposals)) {
@@ -355,20 +358,32 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                     disabled={disabled}
                     onClick={async () => {
                       const req = hostGuard.capture();
-                      const nextStatus = card.status === 'review' ? 'done' : 'review';
+                      const nextStatus: KanbanCardView['status'] = card.status === 'review' ? 'done' : 'review';
                       const res = await runRpc(
                         'kanban.cards.move',
                         () => callWithStepUp('kanban.cards.move', {
                           cardId: card.id,
                           expectedVersion: card.version,
                           status: nextStatus,
+                          ...(leaseTokensByCard[card.id] ? { leaseToken: leaseTokensByCard[card.id] } : {}),
                         }),
                         `Moved card "${card.title}"`,
                       );
                       if (hostGuard.isCurrent(req) && res !== undefined && extractRpcFailure(res) === null) {
+                        if (card.status === 'in_progress') {
+                          setLeaseTokensByCard((prev) => {
+                            if (!(card.id in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[card.id];
+                            return next;
+                          });
+                        }
                         applyCardUpdate(card.id, res, (prev) => ({
                           ...prev,
                           status: nextStatus,
+                          ...(prev.status === 'in_progress'
+                            ? { leaseOwner: null, hasActiveLease: false }
+                            : {}),
                           version: prev.version + 1,
                         }));
                       }
@@ -552,7 +567,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                 type="button"
                 className="gv-btn"
                 disabled={disabled || !bbWorkspace.trim() || !bbRepoSlug.trim()}
-                onClick={() => void runRpc('bitbucket.prs.list', () => client!.call('bitbucket.prs.list', {
+                onClick={() => void runRpc('bitbucket.prs.list', () => callWithStepUp('bitbucket.prs.list', {
                   workspace: bbWorkspace.trim(),
                   repoSlug: bbRepoSlug.trim(),
                   ...(activeSessionId ? { sessionId: activeSessionId } : {}),
@@ -564,7 +579,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                 type="button"
                 className="gv-btn"
                 disabled={disabled || !bbWorkspace.trim() || !bbRepoSlug.trim()}
-                onClick={() => void runRpc('bitbucket.issues.list', () => client!.call('bitbucket.issues.list', {
+                onClick={() => void runRpc('bitbucket.issues.list', () => callWithStepUp('bitbucket.issues.list', {
                   workspace: bbWorkspace.trim(),
                   repoSlug: bbRepoSlug.trim(),
                   ...(activeSessionId ? { sessionId: activeSessionId } : {}),
@@ -649,7 +664,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                 type="button"
                 className="gv-btn"
                 disabled={disabled || !azOrg.trim() || !azProject.trim() || !azRepo.trim()}
-                onClick={() => void runRpc('azdo.prs.list', () => client!.call('azdo.prs.list', {
+                onClick={() => void runRpc('azdo.prs.list', () => callWithStepUp('azdo.prs.list', {
                   organization: azOrg.trim(),
                   project: azProject.trim(),
                   repository: azRepo.trim(),
@@ -662,7 +677,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                 type="button"
                 className="gv-btn"
                 disabled={disabled || !azOrg.trim() || !azProject.trim()}
-                onClick={() => void runRpc('azdo.workItems.list', () => client!.call('azdo.workItems.list', {
+                onClick={() => void runRpc('azdo.workItems.list', () => callWithStepUp('azdo.workItems.list', {
                   organization: azOrg.trim(),
                   project: azProject.trim(),
                   ...(activeSessionId ? { sessionId: activeSessionId } : {}),
@@ -837,15 +852,28 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
               No quarantined skill proposals loaded. Auto-curated drafts never activate without explicit owner promotion.
             </div>
           ) : proposals.map((prop) => {
+            const isExposed = Boolean(prop.sourceExposed || prop.exposed);
+            const isTainted = Boolean(prop.sourceTainted);
+            const isExposedOrTainted = isExposed || isTainted;
             const ack = Boolean(ackExposedById[prop.id]);
             return (
               <div key={prop.id} className="gv-card" style={{ marginBottom: 6 }}>
                 <div className="gv-row-between">
                   <div>
                     <strong>{prop.name}</strong> <span className="gv-pill">{prop.status}</span>
-                    {prop.exposed && (
+                    {isExposed && (
                       <span className="gv-pill gv-pill-warn" style={{ marginLeft: 4 }}>
                         <ShieldAlert size={11} style={{ verticalAlign: 'middle' }} /> exposed session
+                      </span>
+                    )}
+                    {isTainted && (
+                      <span className="gv-pill gv-pill-warn" style={{ marginLeft: 4 }}>
+                        <ShieldAlert size={11} style={{ verticalAlign: 'middle' }} /> tainted source
+                      </span>
+                    )}
+                    {prop.requiresOwnerReview && (
+                      <span className="gv-pill" style={{ marginLeft: 4 }}>
+                        owner review required
                       </span>
                     )}
                     {prop.sourceSessionId && (
@@ -856,33 +884,39 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                     {prop.description && <div style={{ fontSize: 12, marginTop: 2 }}>{prop.description}</div>}
                   </div>
                 </div>
-                {prop.exposed && (
+                {isExposedOrTainted && (
                   <label className="gv-row" style={{ gap: 6, fontSize: 11, marginTop: 6 }}>
                     <input
                       type="checkbox"
                       checked={ack}
                       onChange={(e) => setAckExposedById((prev) => ({ ...prev, [prop.id]: e.target.checked }))}
                     />
-                    Acknowledge exposed-session provenance risk before promoting
+                    Acknowledge exposed/tainted session provenance risk before promoting
                   </label>
                 )}
                 <div className="gv-row" style={{ gap: 6, marginTop: 6 }}>
                   <button
                     type="button"
                     className="gv-btn gv-btn-accent"
-                    disabled={disabled || (prop.exposed === true && !ack)}
+                    disabled={disabled || (isExposedOrTainted && !ack)}
                     onClick={async () => {
                       const res = await runRpc(
                         'skills.promoteProposal',
                         () => callWithStepUp('skills.promoteProposal', {
                           proposalId: prop.id,
                           approveAndEnable: true,
-                          ...(prop.exposed ? { acknowledgeExposed: true } : {}),
+                          ...(isExposedOrTainted ? { acknowledgeExposed: true } : {}),
                         }),
                         `Promoted skill proposal "${prop.name}"`,
                       );
                       if (res !== undefined && extractRpcFailure(res) === null) {
                         setProposals((prev) => prev.filter((item) => item.id !== prop.id));
+                        setAckExposedById((prev) => {
+                          if (!(prop.id in prev)) return prev;
+                          const next = { ...prev };
+                          delete next[prop.id];
+                          return next;
+                        });
                       }
                     }}
                   >
@@ -903,6 +937,12 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                       );
                       if (res !== undefined && extractRpcFailure(res) === null) {
                         setProposals((prev) => prev.filter((item) => item.id !== prop.id));
+                        setAckExposedById((prev) => {
+                          if (!(prop.id in prev)) return prev;
+                          const next = { ...prev };
+                          delete next[prop.id];
+                          return next;
+                        });
                       }
                     }}
                   >

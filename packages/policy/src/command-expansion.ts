@@ -485,7 +485,7 @@ function hasUnsafeGitFlagInLine(cmd: string): boolean {
         }
         continue;
       }
-      if (tok === '-c' || tok.startsWith('-c') || /^-[A-Za-z]*O/.test(tok)) {
+      if (tok === '-c' || tok.startsWith('-c') || /^-[A-Za-z0-9]*O/.test(tok)) {
         return true;
       }
     }

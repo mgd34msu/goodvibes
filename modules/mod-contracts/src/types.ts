@@ -1,4 +1,5 @@
-import { redactValue } from '@goodvibes/redaction';
+import { homedir, userInfo } from 'node:os';
+import { redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
 import type {
   AcceptancePolicySnapshot,
   ContractStakes,
@@ -406,23 +407,47 @@ export interface ContractDetailBundle {
   readonly proofs: ContractProofRecord[];
 }
 
-export function sanitizeProofsForPeer(proofs: readonly ContractProofRecord[]): ContractProofRecord[] {
+export function buildHostExportRedactionContext(
+  secretValues?: readonly string[],
+): ExportRedactionContext {
+  let currentUser: string | undefined;
+  try {
+    currentUser = userInfo().username;
+  } catch {
+    // ignore
+  }
+  return {
+    homeDirectory: homedir(),
+    ...(currentUser ? { userName: currentUser } : {}),
+    ...(secretValues && secretValues.length > 0 ? { secretValues } : {}),
+  };
+}
+
+export function sanitizeProofsForPeer(
+  proofs: readonly ContractProofRecord[],
+  secretValues?: readonly string[],
+): ContractProofRecord[] {
+  const ctx = buildHostExportRedactionContext(secretValues);
   return proofs.map((prf) =>
-    redactValue({ ...prf, workspaceRoot: '[workspace]' }, 'export') as ContractProofRecord,
+    redactValue({ ...prf, workspaceRoot: '[workspace]' }, 'export', ctx) as ContractProofRecord,
   );
 }
 
-export function sanitizeContractDetailForPeer(detail: ContractDetailBundle): ContractDetailBundle {
+export function sanitizeContractDetailForPeer(
+  detail: ContractDetailBundle,
+  secretValues?: readonly string[],
+): ContractDetailBundle {
+  const ctx = buildHostExportRedactionContext(secretValues);
   const sanitizedAttempts: ContractAttemptRecord[] = detail.attempts.map((att) => {
     const { worktreePath: _wt, ...rest } = att;
-    return redactValue(rest, 'export') as ContractAttemptRecord;
+    return redactValue(rest, 'export', ctx) as ContractAttemptRecord;
   });
   return {
-    contract: redactValue(detail.contract, 'export') as WorkContractRecord,
-    tasks: redactValue(detail.tasks, 'export') as ContractTaskRecord[],
+    contract: redactValue(detail.contract, 'export', ctx) as WorkContractRecord,
+    tasks: redactValue(detail.tasks, 'export', ctx) as ContractTaskRecord[],
     attempts: sanitizedAttempts,
-    checks: redactValue(detail.checks, 'export') as ContractCheckReceipt[],
-    amendments: redactValue(detail.amendments, 'export') as ContractAmendmentRecord[],
-    proofs: sanitizeProofsForPeer(detail.proofs),
+    checks: redactValue(detail.checks, 'export', ctx) as ContractCheckReceipt[],
+    amendments: redactValue(detail.amendments, 'export', ctx) as ContractAmendmentRecord[],
+    proofs: sanitizeProofsForPeer(detail.proofs, secretValues),
   };
 }

@@ -65,8 +65,19 @@ export interface IngestReplicatedMemoryOptions {
    * non-owner/untrusted markers, `'owner'` is downgraded to `peer:<originNodeId>`.
    */
   readonly trustedOwnerNodeIds?: ReadonlySet<string> | undefined;
+  /**
+   * Authenticated mesh peer node ID from the transport envelope. When provided, binds
+   * origin authority and LWW tie-breaking strictly to this verified sender so peers cannot
+   * spoof `'owner'` authorship or forge lexicographically high `originNodeId` values.
+   */
+  readonly authenticatedSenderId?: string | undefined;
   readonly vec0Available?: boolean | undefined;
   readonly extraSecrets?: readonly string[] | undefined;
+}
+
+export interface IngestReplicatedTombstoneOptions {
+  readonly authenticatedSenderId?: string | undefined;
+  readonly vec0Available?: boolean | undefined;
 }
 
 export interface MemoryReplicationIngestResult {
@@ -269,13 +280,15 @@ export function recordMemoryTombstone(
 function resolveReplicatedProvenance(
   entry: ReplicatedMemoryEntry,
   trustedOwnerNodeIds?: ReadonlySet<string>,
+  authenticatedSenderId?: string,
 ): { readonly writtenBy: string; readonly provenance: readonly string[] } {
+  const effectiveOriginNodeId = authenticatedSenderId ?? entry.originNodeId;
   const cleanedProvenance = [...new Set(
     entry.provenance
       .map((p) => p.trim().slice(0, 256))
       .filter((p) => p.length > 0),
   )];
-  const replicatedMarker = `replicated:${entry.originNodeId}`;
+  const replicatedMarker = `replicated:${effectiveOriginNodeId}`;
   if (!cleanedProvenance.includes(replicatedMarker)) {
     cleanedProvenance.push(replicatedMarker);
   }
@@ -286,16 +299,18 @@ function resolveReplicatedProvenance(
 
   if (!rawWrittenBy) {
     return {
-      writtenBy: `peer:${entry.originNodeId}`,
+      writtenBy: `peer:${effectiveOriginNodeId}`,
       provenance: boundedProvenance,
     };
   }
 
   if (rawWrittenBy.toLowerCase() === 'owner') {
-    const originTrusted = Boolean(trustedOwnerNodeIds?.has(entry.originNodeId));
+    const originTrusted = authenticatedSenderId !== undefined
+      ? authenticatedSenderId === entry.originNodeId && Boolean(trustedOwnerNodeIds?.has(authenticatedSenderId))
+      : Boolean(trustedOwnerNodeIds?.has(entry.originNodeId));
     if (!originTrusted || hasUntrustedProvenance) {
       return {
-        writtenBy: `peer:${entry.originNodeId}`,
+        writtenBy: `peer:${effectiveOriginNodeId}`,
         provenance: boundedProvenance,
       };
     }
@@ -552,6 +567,10 @@ export function ingestReplicatedMemory(
   if (!isValidOriginNodeId(entry.originNodeId)) {
     throw new Error(`Invalid originNodeId for replicated memory "${id}"`);
   }
+  if (options?.authenticatedSenderId !== undefined && !isValidOriginNodeId(options.authenticatedSenderId)) {
+    throw new Error(`Invalid authenticatedSenderId for replicated memory "${id}"`);
+  }
+  const effectiveOriginNodeId = options?.authenticatedSenderId ?? entry.originNodeId;
   if (!Number.isSafeInteger(entry.lamportRev) || entry.lamportRev < 0) {
     throw new Error(`Invalid lamportRev ${String(entry.lamportRev)} for replicated memory "${id}"`);
   }
@@ -581,7 +600,11 @@ export function ingestReplicatedMemory(
   const confidence = Number.isFinite(entry.confidence)
     ? Math.max(0, Math.min(100, Math.round(entry.confidence)))
     : 80;
-  const { writtenBy, provenance } = resolveReplicatedProvenance(entry, options?.trustedOwnerNodeIds);
+  const { writtenBy, provenance } = resolveReplicatedProvenance(
+    entry,
+    options?.trustedOwnerNodeIds,
+    options?.authenticatedSenderId,
+  );
   const revision = computeContentRevision(safeTitle, safeContent, tags);
   const updatedAt = Number.isFinite(entry.updatedAt) ? entry.updatedAt : Date.now();
 
@@ -611,7 +634,7 @@ export function ingestReplicatedMemory(
       const existingOrigin = existing.origin_node_id ?? '';
       const incomingWins =
         entry.lamportRev > existing.lamport_rev
-        || (entry.lamportRev === existing.lamport_rev && entry.originNodeId > existingOrigin);
+        || (entry.lamportRev === existing.lamport_rev && effectiveOriginNodeId > existingOrigin);
       if (!incomingWins) {
         advanceMemoryLamportRev(db, entry.lamportRev);
         return { applied: false, needsReembed: false, memoryId: id, reason: 'stale-lamport-rev' };
@@ -663,7 +686,7 @@ export function ingestReplicatedMemory(
       entry.validFrom !== undefined && Number.isFinite(entry.validFrom) ? Math.floor(entry.validFrom) : null,
       entry.validUntil !== undefined && Number.isFinite(entry.validUntil) ? Math.floor(entry.validUntil) : null,
       revision,
-      entry.originNodeId,
+      effectiveOriginNodeId,
       entry.lamportRev,
       updatedAt,
     );
@@ -691,7 +714,7 @@ export function ingestReplicatedMemory(
 export function ingestReplicatedTombstone(
   db: Database,
   tombstone: ReplicatedMemoryTombstone,
-  options?: { readonly vec0Available?: boolean | undefined },
+  options?: IngestReplicatedTombstoneOptions,
 ): MemoryReplicationIngestResult {
   const memoryId = typeof tombstone.memoryId === 'string' ? tombstone.memoryId.trim().slice(0, 128) : '';
   if (!memoryId) {
@@ -700,6 +723,10 @@ export function ingestReplicatedTombstone(
   if (!isValidOriginNodeId(tombstone.originNodeId)) {
     throw new Error(`Invalid originNodeId for replicated tombstone "${memoryId}"`);
   }
+  if (options?.authenticatedSenderId !== undefined && !isValidOriginNodeId(options.authenticatedSenderId)) {
+    throw new Error(`Invalid authenticatedSenderId for replicated tombstone "${memoryId}"`);
+  }
+  const effectiveOriginNodeId = options?.authenticatedSenderId ?? tombstone.originNodeId;
   if (!Number.isSafeInteger(tombstone.lamportRev) || tombstone.lamportRev < 0) {
     throw new Error(`Invalid lamportRev ${String(tombstone.lamportRev)} for tombstone "${memoryId}"`);
   }
@@ -713,7 +740,7 @@ export function ingestReplicatedTombstone(
     if (existingTomb) {
       const incomingWins =
         tombstone.lamportRev > existingTomb.lamport_rev
-        || (tombstone.lamportRev === existingTomb.lamport_rev && tombstone.originNodeId > existingTomb.origin_node_id);
+        || (tombstone.lamportRev === existingTomb.lamport_rev && effectiveOriginNodeId > existingTomb.origin_node_id);
       if (!incomingWins) {
         advanceMemoryLamportRev(db, tombstone.lamportRev);
         return { applied: false, needsReembed: false, memoryId, reason: 'stale-tombstone' };
@@ -746,7 +773,7 @@ export function ingestReplicatedTombstone(
         deleted_at = excluded.deleted_at
     `).run(
       memoryId,
-      tombstone.originNodeId,
+      effectiveOriginNodeId,
       tombstone.lamportRev,
       Number.isFinite(tombstone.deletedAt) ? tombstone.deletedAt : Date.now(),
     );

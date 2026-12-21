@@ -1077,11 +1077,13 @@ describe('MCP workspace binding, Apps resource URI traversal, stdio setsid -w & 
     // Triple-encoded benign char that stabilizes after 3 passes still succeeds
     expect(validateMcpResourceUri('ui://app/a%25252Bb')).toBe('ui://app/a%25252Bb');
 
-    // repo_map tool reports "repo_map tool input" (not "exec tool input") on unconsumed secret ref
+    // repo_map tool reports "repo_map tool input" and exec tool reports "exec tool input" on unconsumed secret refs
     const ws = makeTempDir('gv-repomap-label-');
     const store = new OneUseSecretRefStore();
     const minted = store.mint({ sessionId: 'sess-rm', value: 'top-secret-value-123' });
-    const repoMap = createBuiltinCoreTools().find((t) => t.name === 'repo_map')!;
+    const builtinTools = createBuiltinCoreTools();
+    const repoMap = builtinTools.find((t) => t.name === 'repo_map')!;
+    const execTool = builtinTools.find((t) => t.name === 'exec')!;
     await expect(
       repoMap.execute(
         { dir: minted.ref },
@@ -1092,5 +1094,104 @@ describe('MCP workspace binding, Apps resource URI traversal, stdio setsid -w & 
         },
       ),
     ).rejects.toThrow(/repo_map tool input/);
+    await expect(
+      execTool.execute(
+        { command: `echo ${minted.ref}` },
+        {
+          sessionId: 'sess-rm',
+          workspaceRoot: ws,
+          signal: new AbortController().signal,
+        },
+      ),
+    ).rejects.toThrow(/exec tool input/);
+  });
+
+  test('PythonPtcKernelManager sanitizes NaN/Infinity floats with allow_nan=False in both local and remote modes without hanging or leaking resultMarker', async () => {
+    if (!Bun.which('python3')) return;
+    const ws = makeTempDir('gv-ptc-nan-');
+    const stateDir = makeTempDir('gv-ptc-nan-state-');
+
+    const seenToolArgs: unknown[] = [];
+    const registry = new ToolRegistry();
+    registry.register({
+      name: 'record_args',
+      riskClass: 'read',
+      description: 'Records tool arguments',
+      inputSchema: z.object({ val: z.unknown().optional() }),
+      describeActivity: () => ({ label: 'record_args' }),
+      execute: async (input) => {
+        seenToolArgs.push(input);
+        return { ok: true, output: 'recorded' };
+      },
+    });
+
+    // 1. Local persistent kernel: non-finite floats in return values & tool call args never hang JSON parsing
+    const localManager = new PythonPtcKernelManager({
+      registry,
+      defaultEvalTimeoutMs: 5_000,
+      policyCheck: () => ({ action: 'allow', reason: 'test', decidedBy: 'rule' }),
+      spawnProcess: (argv, opts) => spawnContainedProcess(argv, { ...opts, sandboxPolicy: 'host' }),
+    });
+    const localCtx: ToolExecutionContext = {
+      sessionId: 'ptc-local-nan',
+      workspaceRoot: ws,
+      signal: new AbortController().signal,
+      hasOsContainment: () => false,
+    };
+    try {
+      const rNan = await localManager.eval(
+        { code: 'call_tool("record_args", {"val": float("nan")})\n{"nan": float("nan"), "inf": float("inf"), "ninf": float("-inf"), "ok": 1.5}' },
+        localCtx,
+      );
+      expect(rNan.ok).toBe(true);
+      expect(rNan.result).toEqual({ nan: 'nan', inf: 'inf', ninf: '-inf', ok: 1.5 });
+      expect(seenToolArgs).toEqual([{ val: 'nan' }]);
+    } finally {
+      await localManager.teardownAll();
+    }
+
+    // 2. Remote sandbox: non-finite floats serialize as valid RFC-8259 JSON without leaking __GV_PTC_REMOTE_ marker
+    const remoteProvider: RemoteSandboxProvider = {
+      kind: 'modal',
+      createSession: async (opts): Promise<RemoteSandboxSessionHandle> => ({
+        id: 'rem_nan_1',
+        kind: 'modal',
+        isolateNetwork: Boolean(opts.isolateNetwork),
+        createdAt: Date.now(),
+      }),
+      exec: async (_sessionId, argv, opts): Promise<RemoteSandboxExecResult> => {
+        const rewritten = argv.map((arg) => arg.replaceAll('/tmp/gv-ptc-state-', `${stateDir}/gv-ptc-state-`));
+        const proc = Bun.spawn(rewritten, { ...(opts?.cwd ? { cwd: opts.cwd } : {}), stdout: 'pipe', stderr: 'pipe' });
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        return { exitCode, stdout, stderr, timedOut: false, aborted: false, durationMs: 1 };
+      },
+      destroySession: async () => {},
+      healthCheck: async () => ({ ok: true, kind: 'modal' }),
+    };
+    const remoteManager = new PythonPtcKernelManager({
+      registry: new ToolRegistry(),
+      remoteSandbox: remoteProvider,
+    });
+    const remoteCtx: ToolExecutionContext = {
+      sessionId: 'ptc-remote-nan',
+      workspaceRoot: ws,
+      signal: new AbortController().signal,
+      hasOsContainment: () => true,
+    };
+    try {
+      const rRemote = await remoteManager.eval(
+        { code: '[float("nan"), float("inf"), float("-inf"), 2.25]' },
+        remoteCtx,
+      );
+      expect(rRemote.ok).toBe(true);
+      expect(rRemote.result).toEqual(['nan', 'inf', '-inf', 2.25]);
+      expect(rRemote.stdout).not.toContain('__GV_PTC_REMOTE_');
+    } finally {
+      await remoteManager.teardownAll();
+    }
   });
 });

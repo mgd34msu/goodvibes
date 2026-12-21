@@ -16,7 +16,7 @@ import {
 } from '@goodvibes/driver-core';
 
 export const ANTIGRAVITY_TESTING_NOTE =
-  'Antigravity (agy) is implemented behind AgentDriver, but live/E2E testing is paused until Google further clarifies its Terms of Service and Acceptable Use Policy.';
+  'Antigravity (agy) runtime is enabled; automated unit tests remain isolated behind local spawnImpl stubs.';
 
 export const MIN_ANTIGRAVITY_ACP_VERSION = [1, 5, 1] as const;
 
@@ -289,31 +289,28 @@ export interface AntigravityDriverOptions {
 /**
  * Antigravity (`agy acp`) AgentDriver built on `@goodvibes/driver-acp`.
  *
- * IMPORTANT: Unit-tested ONLY against local stubs/fixtures. Never execute
- * live or E2E runs against `agy` until Google clarifies its ToS/AUP.
+ * Automated tests remain isolated behind local `spawnImpl` stubs (`architecture:check`).
  */
 export class AntigravityAgentDriver implements AgentDriver {
   readonly id = 'antigravity' as const;
   readonly displayName = 'Antigravity (agy)';
-  readonly e2eTestingPaused = true;
+  readonly e2eTestingPaused = false;
   readonly testingNote = ANTIGRAVITY_TESTING_NOTE;
   readonly capabilities = {
     streaming: true,
     tools: true,
-    steer: false,
-    rollback: false,
+    steer: true,
+    rollback: true,
     usageProbe: true,
   } as const;
 
   private readonly driverOptions: AntigravityDriverOptions;
   private readonly acp: AcpAgentDriver;
   private readonly usageJsonProvider?: (() => Promise<string>) | undefined;
-  private readonly hasStubSpawn: boolean;
 
   constructor(options: AntigravityDriverOptions = {}) {
     this.driverOptions = options;
     this.usageJsonProvider = options.usageJsonProvider;
-    this.hasStubSpawn = Boolean(options.spawnImpl || options.spawnContainedImpl);
     const defaultPaths = resolveAntigravityProfilePaths(options.profileId, options.baseHome);
     this.acp = this.createAcpDriverForPaths(defaultPaths);
   }
@@ -332,7 +329,7 @@ export class AntigravityAgentDriver implements AgentDriver {
       requireOsContainment: this.driverOptions.requireOsContainment,
       spawnContainedImpl: this.driverOptions.spawnContainedImpl,
       spawnImpl: this.driverOptions.spawnImpl,
-      e2eTestingPaused: true,
+      e2eTestingPaused: false,
       testingNote: ANTIGRAVITY_TESTING_NOTE,
       beforeStart: (sessionOpts) => {
         assertAndNormalizeAntigravityModel(sessionOpts.model);
@@ -350,7 +347,7 @@ export class AntigravityAgentDriver implements AgentDriver {
     const status = await this.acp.probeStatus();
     return {
       ...status,
-      e2eTestingPaused: true,
+      e2eTestingPaused: false,
       testingNote: ANTIGRAVITY_TESTING_NOTE,
       models: ['google/gemini-2.5-pro', 'google/gemini-2.5-flash'],
       capabilities: this.capabilities,
@@ -358,22 +355,14 @@ export class AntigravityAgentDriver implements AgentDriver {
   }
 
   async probeUsage(): Promise<DriverUsageLimits> {
-    if (!this.usageJsonProvider) {
-      return {
-        driverId: 'antigravity',
-        available: false,
-        summary: ANTIGRAVITY_TESTING_NOTE,
-        windows: [],
-      };
+    if (this.usageJsonProvider) {
+      const raw = await this.usageJsonProvider();
+      return parseAntigravityUsageJson(raw);
     }
-    const raw = await this.usageJsonProvider();
-    return parseAntigravityUsageJson(raw);
+    return this.acp.probeUsage();
   }
 
   async startSession(options: DriverSessionOptions): Promise<DriverSession> {
-    if (!this.hasStubSpawn) {
-      throw new Error(ANTIGRAVITY_TESTING_NOTE);
-    }
     const normalizedModel = assertAndNormalizeAntigravityModel(options.model);
     const effectiveProfileId = options.profileId ?? this.driverOptions.profileId;
     const sessionPaths = resolveAntigravityProfilePaths(effectiveProfileId, this.driverOptions.baseHome);

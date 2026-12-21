@@ -954,15 +954,43 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     });
     activeDaemons.push(daemon);
 
-    // AntigravityAgentDriver is registered in default daemon driver registry (never spawns agy)
-    const driversStatus = await rpc<{ readonly drivers: ReadonlyArray<{ readonly id: string; readonly e2eTestingPaused?: boolean }> }>(
+    // AntigravityAgentDriver is registered in default daemon driver registry with runtime enabled (never spawns agy during probe)
+    const driversStatus = await rpc<{
+      readonly drivers: ReadonlyArray<{
+        readonly id: string;
+        readonly e2eTestingPaused?: boolean;
+        readonly capabilities?: { readonly steer?: boolean; readonly rollback?: boolean };
+      }>;
+    }>(
       daemon.url,
       daemon.token,
       'drivers.status',
       {},
     );
     expect(driversStatus.ok).toBe(true);
-    expect(driversStatus.result!.drivers.some((d) => d.id === 'antigravity' && d.e2eTestingPaused === true)).toBe(true);
+    const agyStatus = driversStatus.result!.drivers.find((d) => d.id === 'antigravity');
+    expect(agyStatus).toBeDefined();
+    expect(agyStatus?.e2eTestingPaused).toBe(false);
+    expect(agyStatus?.capabilities?.steer).toBe(true);
+    expect(agyStatus?.capabilities?.rollback).toBe(true);
+
+    // acp.agents.list exposes built-in discovered ACP presets alongside registered agents
+    const acpList = await rpc<{
+      readonly agents: ReadonlyArray<{ readonly id: string }>;
+      readonly presets: ReadonlyArray<{ readonly id: string; readonly displayName: string; readonly binary: string; readonly args: readonly string[]; readonly installed: boolean }>;
+    }>(
+      daemon.url,
+      daemon.token,
+      'acp.agents.list',
+      {},
+    );
+    expect(acpList.ok).toBe(true);
+    expect(acpList.result!.presets.map((p) => p.id)).toEqual([
+      'claude-code-acp',
+      'cursor-agent',
+      'kiro-cli',
+      'pi-acp',
+    ]);
 
     // Enable mod-remote-access + mod-cluster, pair an early device, seed >205 newer rows, then revoke the early device
     expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);

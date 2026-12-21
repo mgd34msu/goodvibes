@@ -78,7 +78,6 @@ export function createDaemonAuthoritySync(deps: {
   readonly isPeerExposed: (sessionId: string) => boolean;
 }): DaemonAuthoritySync {
   const {
-    options,
     sink,
     engine,
     policy,
@@ -452,7 +451,6 @@ export function createDaemonAuthoritySync(deps: {
         }
       }
 
-      const allowStubAgy = Boolean(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'));
       const modulePerKeyRe = /^modules\.([A-Za-z0-9._-]+)\.enabled$/;
 
       for (const entry of Object.values(entries)) {
@@ -475,7 +473,7 @@ export function createDaemonAuthoritySync(deps: {
             }
           } else {
             const parsed = DriverIdSchema.safeParse(entry.value);
-            if (!parsed.success || (parsed.data === 'antigravity' && !allowStubAgy)) continue;
+            if (!parsed.success) continue;
             try {
               assertDriverAllowedByManagedPolicy(parsed.data);
             } catch {
@@ -502,7 +500,7 @@ export function createDaemonAuthoritySync(deps: {
             const canonicalMap: Record<string, DriverId> = {};
             for (const [prov, val] of Object.entries(entry.value as Record<string, unknown>)) {
               const parsed = DriverIdSchema.safeParse(val);
-              if (!parsed.success || (parsed.data === 'antigravity' && !allowStubAgy)) continue;
+              if (!parsed.success) continue;
               try {
                 assertDriverAllowedByManagedPolicy(parsed.data);
                 const canonical = assertProviderDriverCompatible(prov, parsed.data);

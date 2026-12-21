@@ -266,9 +266,13 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
       expect(failedMsg?.content).toContain('Partial answer before crash.');
       expect(failedMsg?.content).toContain('Upstream HTTP 500');
 
-      // 3. Antigravity routing refused via RPC
-      await expect(client.call('drivers.setDefault', { driverId: 'antigravity' })).rejects.toThrow(/paused|Terms of Service/i);
-      await expect(client.call('drivers.setProvider', { provider: 'google', driverId: 'antigravity' })).rejects.toThrow(/paused|Terms of Service/i);
+      // 3. Antigravity routing allowed for default & google provider, while incompatible provider families stay blocked
+      const setAgyDefault = await client.call<{ defaultDriver: string }>('drivers.setDefault', { driverId: 'antigravity' });
+      expect(setAgyDefault.defaultDriver).toBe('antigravity');
+      const setAgyGoogle = await client.call<{ providerDrivers: Record<string, string> }>('drivers.setProvider', { provider: 'google', driverId: 'antigravity' });
+      expect(setAgyGoogle.providerDrivers['google']).toBe('antigravity');
+      await expect(client.call('drivers.setProvider', { provider: 'anthropic', driverId: 'antigravity' })).rejects.toThrow(/Refused to map/i);
+      await client.call('drivers.setDefault', { driverId: 'native' });
 
       client.disconnect();
     } finally {

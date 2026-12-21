@@ -8,6 +8,7 @@ import type {
   SessionRecord,
   SessionWorkspaceRoot,
 } from '@goodvibes/contracts';
+import { discoverAcpPresets } from '@goodvibes/driver-core';
 import type { NativePriorHistoryMessage } from '@goodvibes/driver-native';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
@@ -574,14 +575,15 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
   ctx.registerRpc({
     method: 'acp.agents.list',
     riskClass: 'read',
-    description: 'List available first-party and installed dynamic ACP harness agents',
+    description: 'List available first-party, built-in preset, and installed dynamic ACP harness agents',
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const execution = requireExecution();
       execution.syncAcpRegistryFromSink();
       const agents = execution.acpRegistry.listAgents();
       const persisted = sink.listAcpAgents(false);
-      return { agents, persisted };
+      const presets = discoverAcpPresets();
+      return { agents, persisted, presets };
     },
   });
 

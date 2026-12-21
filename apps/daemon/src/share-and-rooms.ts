@@ -956,9 +956,6 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         if (!canPrincipalAccessRoom(caller, loaded.room)) {
           throw new Error(`Forbidden: principal cannot modify room "${p.roomId}"`);
         }
-        if (p.driverId === 'antigravity') {
-          throw new Error('Antigravity driver is paused for live execution pending ToS/AUP clarification');
-        }
         daemon.assertDriverAllowedByManagedPolicy(p.driverId);
 
         const defaultName = p.driverId === 'claude-code' ? 'claude' : p.driverId;
@@ -1197,7 +1194,6 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
 
           for (const agent of matchedAgents.values()) {
             const agentDriver: DriverId = agent.driverId ?? 'native';
-            if (agentDriver === 'antigravity') continue;
             daemon.assertDriverAllowedByManagedPolicy(agentDriver);
 
             let targetSessionId = agent.sessionId ?? loaded.room.sessionId;

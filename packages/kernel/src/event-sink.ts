@@ -2330,6 +2330,98 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     }
   }
 
+  upsertExternalProtocolRun(record: ExternalProtocolRunRecord): void {
+    if (this.closed) return;
+    this.db.query(`
+      INSERT INTO external_protocol_runs (
+        id, kind, session_id, principal_key, model, turn_id, status, output, error, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        kind = excluded.kind,
+        session_id = excluded.session_id,
+        principal_key = excluded.principal_key,
+        model = excluded.model,
+        turn_id = excluded.turn_id,
+        status = excluded.status,
+        output = excluded.output,
+        error = excluded.error,
+        updated_at = excluded.updated_at
+    `).run(
+      record.id,
+      record.kind,
+      record.sessionId,
+      record.principalKey,
+      record.model ?? null,
+      record.turnId ?? null,
+      record.status,
+      record.output ?? null,
+      record.error ?? null,
+      record.createdAt,
+      record.updatedAt,
+    );
+  }
+
+  getExternalProtocolRun(id: string): ExternalProtocolRunRecord | null {
+    if (this.closed) return null;
+    const row = this.db.query<RawExternalProtocolRunRow, [string]>(
+      'SELECT id, kind, session_id, principal_key, model, turn_id, status, output, error, created_at, updated_at FROM external_protocol_runs WHERE id = ?',
+    ).get(id);
+    return row ? rowToExternalProtocolRun(row) : null;
+  }
+
+  listExternalProtocolRuns(opts?: {
+    readonly statuses?: readonly ExternalProtocolRunStatus[] | undefined;
+    readonly limit?: number | undefined;
+  }): ExternalProtocolRunRecord[] {
+    if (this.closed) return [];
+    const limit = Math.max(1, Math.min(2_000, Math.floor(opts?.limit ?? 500)));
+    const statuses = opts?.statuses?.filter((s) => s.length > 0) ?? [];
+    if (statuses.length === 0) {
+      return this.db.query<RawExternalProtocolRunRow, [number]>(
+        'SELECT id, kind, session_id, principal_key, model, turn_id, status, output, error, created_at, updated_at FROM external_protocol_runs ORDER BY updated_at DESC, id DESC LIMIT ?',
+      ).all(limit).map(rowToExternalProtocolRun);
+    }
+    const placeholders = statuses.map(() => '?').join(', ');
+    return this.db.query<RawExternalProtocolRunRow, (string | number)[]>(
+      `SELECT id, kind, session_id, principal_key, model, turn_id, status, output, error, created_at, updated_at FROM external_protocol_runs WHERE status IN (${placeholders}) ORDER BY updated_at DESC, id DESC LIMIT ?`,
+    ).all(...statuses, limit).map(rowToExternalProtocolRun);
+  }
+
+  pruneExternalProtocolRuns(opts?: {
+    readonly maxRows?: number | undefined;
+    readonly maxAgeMs?: number | undefined;
+    readonly now?: number | undefined;
+  }): number {
+    if (this.closed) return 0;
+    const now = opts?.now ?? Date.now();
+    const maxRows = Math.max(1, Math.floor(opts?.maxRows ?? 2_000));
+    let removed = 0;
+    if (opts?.maxAgeMs !== undefined && opts.maxAgeMs > 0) {
+      const cutoff = now - Math.floor(opts.maxAgeMs);
+      const ageRes = this.db.query(
+        "DELETE FROM external_protocol_runs WHERE status IN ('completed', 'failed', 'canceled') AND updated_at < ?",
+      ).run(cutoff);
+      removed += ageRes.changes;
+    }
+    const countRow = this.db.query<{ cnt: number }, []>(
+      'SELECT COUNT(*) AS cnt FROM external_protocol_runs',
+    ).get();
+    const excess = (countRow?.cnt ?? 0) - maxRows;
+    if (excess > 0) {
+      const capRes = this.db.query(
+        `DELETE FROM external_protocol_runs WHERE id IN (
+          SELECT id FROM external_protocol_runs
+          WHERE status IN ('completed', 'failed', 'canceled')
+          ORDER BY updated_at ASC, id ASC
+          LIMIT ?
+        )`,
+      ).run(excess);
+      removed += capRes.changes;
+    }
+    return removed;
+  }
+
   /**
    * Off-main-thread WAL async session detail lookup (falls back cleanly to sync on `:memory:` or non-WAL mounts).
    * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
@@ -2348,6 +2440,70 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       return this.getSessionDetail(sessionId);
     }
   }
+}
+
+export type ExternalProtocolRunKind = 'run' | 'a2a';
+
+export type ExternalProtocolRunStatus =
+  | 'queued'
+  | 'running'
+  | 'suspended'
+  | 'completed'
+  | 'failed'
+  | 'canceled';
+
+export interface ExternalProtocolRunRecord {
+  readonly id: string;
+  readonly kind: ExternalProtocolRunKind;
+  readonly sessionId: string;
+  readonly principalKey: string;
+  readonly model?: string | undefined;
+  readonly turnId?: string | undefined;
+  readonly status: ExternalProtocolRunStatus;
+  readonly output?: string | undefined;
+  readonly error?: string | undefined;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+interface RawExternalProtocolRunRow {
+  id: string;
+  kind: string;
+  session_id: string;
+  principal_key: string;
+  model: string | null;
+  turn_id: string | null;
+  status: string;
+  output: string | null;
+  error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+function rowToExternalProtocolRun(row: RawExternalProtocolRunRow): ExternalProtocolRunRecord {
+  const kind: ExternalProtocolRunKind = row.kind === 'a2a' ? 'a2a' : 'run';
+  const status: ExternalProtocolRunStatus =
+    row.status === 'queued'
+    || row.status === 'running'
+    || row.status === 'suspended'
+    || row.status === 'completed'
+    || row.status === 'failed'
+    || row.status === 'canceled'
+      ? row.status
+      : 'failed';
+  return {
+    id: row.id,
+    kind,
+    sessionId: row.session_id,
+    principalKey: row.principal_key,
+    ...(row.model !== null ? { model: row.model } : {}),
+    ...(row.turn_id !== null ? { turnId: row.turn_id } : {}),
+    status,
+    ...(row.output !== null ? { output: row.output } : {}),
+    ...(row.error !== null ? { error: row.error } : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
 }
 
 interface RawSessionRow {

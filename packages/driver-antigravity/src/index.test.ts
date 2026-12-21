@@ -80,8 +80,13 @@ describe('driver-antigravity (local stub unit tests ONLY — never live agy)', (
       });
 
       const status = await driver.probeStatus();
-      expect(status.e2eTestingPaused).toBe(true);
+      expect(status.e2eTestingPaused).toBe(false);
       expect(status.testingNote).toBe(ANTIGRAVITY_TESTING_NOTE);
+      expect(status.capabilities.steer).toBe(true);
+      expect(status.capabilities.rollback).toBe(true);
+      expect(driver.e2eTestingPaused).toBe(false);
+      expect(driver.capabilities.steer).toBe(true);
+      expect(driver.capabilities.rollback).toBe(true);
 
       const usage = await driver.probeUsage();
       expect(usage.available).toBe(true);
@@ -339,5 +344,113 @@ describe('driver-antigravity (local stub unit tests ONLY — never live agy)', (
     });
     expect(cleaned['SSL_CERT_FILE']).toBe('/etc/ssl/certs/ca-certificates.crt');
     expect(cleaned['ssl_cert_file']).toBeUndefined();
+  });
+
+  test('delegates session.steer and session.rollback cleanly over ACP wire using local stub', async () => {
+    const baseHome = mkdtempSync(join(tmpdir(), 'gv-agy-steer-rb-'));
+    try {
+      const wireCalls: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [];
+      let releasePrompt!: () => void;
+      const promptHeld = new Promise<void>((r) => { releasePrompt = r; });
+      let resolvePromptStarted!: () => void;
+      const promptStarted = new Promise<void>((r) => { resolvePromptStarted = r; });
+
+      const driver = new AntigravityAgentDriver({
+        baseHome,
+        spawnImpl: () => {
+          let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+          const enc = new TextEncoder();
+          const stdout = new ReadableStream<Uint8Array>({ start(c) { ctrl = c; } });
+          const emit = (o: Record<string, unknown>): void => {
+            ctrl?.enqueue(enc.encode(`${JSON.stringify(o)}\n`));
+          };
+          return {
+            stdin: {
+              write(data: string | Uint8Array): number {
+                const txt = typeof data === 'string' ? data : new TextDecoder().decode(data);
+                for (const line of txt.split('\n')) {
+                  if (!line.trim()) continue;
+                  const m = JSON.parse(line) as Record<string, unknown>;
+                  const method = String(m['method'] ?? '');
+                  const params = (m['params'] && typeof m['params'] === 'object' && !Array.isArray(m['params']))
+                    ? (m['params'] as Record<string, unknown>)
+                    : {};
+                  wireCalls.push({ method, params });
+                  if (method === 'initialize') {
+                    emit({
+                      jsonrpc: '2.0',
+                      id: m['id'],
+                      result: { protocolVersion: 1, agentCapabilities: { steer: true, rollback: true } },
+                    });
+                  } else if (method === 'session/new') {
+                    emit({ jsonrpc: '2.0', id: m['id'], result: { sessionId: 'agy-steer-stub' } });
+                  } else if (method === 'session/set_config_option') {
+                    emit({ jsonrpc: '2.0', id: m['id'], result: {} });
+                  } else if (method === 'session/prompt') {
+                    resolvePromptStarted();
+                    void promptHeld.then(() => {
+                      emit({
+                        jsonrpc: '2.0',
+                        method: 'session/update',
+                        params: {
+                          sessionId: 'agy-steer-stub',
+                          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'steered-agy-reply' } },
+                        },
+                      });
+                      emit({ jsonrpc: '2.0', id: m['id'], result: { stopReason: 'end_turn' } });
+                    });
+                  } else if (method === 'session/steer') {
+                    emit({ jsonrpc: '2.0', id: m['id'], result: { ok: true } });
+                    releasePrompt();
+                  } else if (method === 'session/rollback') {
+                    emit({ jsonrpc: '2.0', id: m['id'], result: { ok: true } });
+                  } else if (method === 'session/close') {
+                    emit({ jsonrpc: '2.0', id: m['id'], result: { ok: true } });
+                  }
+                }
+                return txt.length;
+              },
+            },
+            stdout,
+            exited: Promise.resolve(0),
+            kill() { try { ctrl?.close(); } catch { /* closed */ } },
+          };
+        },
+      });
+
+      const session = await driver.startSession({
+        sessionId: 's-steer-rb',
+        cwd: baseHome,
+        model: 'google/gemini-2.5-pro',
+      });
+      expect(typeof session.steer).toBe('function');
+      expect(typeof session.rollback).toBe('function');
+
+      const turnPromise = session.sendTurn(
+        'initial prompt',
+        { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
+        new AbortController().signal,
+      );
+      await promptStarted;
+      await session.steer!('change direction');
+      const turnRes = await turnPromise;
+      expect(turnRes.content).toBe('steered-agy-reply');
+
+      const rolledBack = await session.rollback!(1);
+      expect(rolledBack).toBe(true);
+
+      expect(wireCalls).toContainEqual({
+        method: 'session/steer',
+        params: { sessionId: 'agy-steer-stub', prompt: [{ type: 'text', text: 'change direction' }] },
+      });
+      expect(wireCalls).toContainEqual({
+        method: 'session/rollback',
+        params: { sessionId: 'agy-steer-stub', turns: 1 },
+      });
+
+      await session.stop();
+    } finally {
+      rmSync(baseHome, { recursive: true, force: true });
+    }
   });
 });

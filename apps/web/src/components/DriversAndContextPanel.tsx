@@ -18,7 +18,7 @@ export interface DriversAndContextPanelProps {
   readonly onNotify?: ((msg: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
 }
 
-const SELECTABLE_DRIVERS = DRIVER_IDS.filter((id) => id !== 'antigravity');
+const SELECTABLE_DRIVERS = DRIVER_IDS;
 
 function previewJson(val: unknown): string {
   try {

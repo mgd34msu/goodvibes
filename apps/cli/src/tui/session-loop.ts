@@ -984,10 +984,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'cycle:driver',
           category: 'Models',
           label: 'Session Harness / Driver',
-          description: 'Switch active coding harness (GoodVibes Native, Claude Code, Codex, OpenCode, Muse, ACP).',
+          description: 'Switch active coding harness (GoodVibes Native, Claude Code, Codex, OpenCode, Muse, ACP, Antigravity).',
           kind: 'cycle',
           value: cur.driverId,
-          choices: DRIVER_IDS.filter((id) => id !== 'antigravity'),
+          choices: [...DRIVER_IDS],
         },
         {
           id: 'cycle:effort',

@@ -35,6 +35,8 @@ const MAX_PROTOCOL_BODY_BYTES = 1024 * 1024;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 60;
 const MAX_TRACKED_RUNS = 500;
+const MAX_PERSISTED_RUNS = 2_000;
+const RUN_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 interface TrackedExternalRun {
   readonly id: string;
@@ -119,6 +121,116 @@ export class ExternalProtocolsHandler {
 
   constructor(private readonly daemon: DaemonContext) {
     this.sessionScopeLookup = createSessionScopeLookup(daemon.sink, daemon.fleet);
+    this.reconcilePersistedRunsOnBoot();
+  }
+
+  private persistRun(run: TrackedExternalRun): void {
+    if (this.daemon.sink.isClosed()) return;
+    const secrets = this.daemon.secretValuesProvider();
+    this.daemon.sink.upsertExternalProtocolRun({
+      id: run.id,
+      kind: run.kind,
+      sessionId: run.sessionId,
+      principalKey: run.principalKey,
+      ...(run.model !== undefined ? { model: run.model } : {}),
+      ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
+      status: run.status,
+      ...(run.output !== undefined ? { output: redactLocalText(run.output, secrets) } : {}),
+      ...(run.error !== undefined ? { error: redactLocalText(run.error, secrets) } : {}),
+      createdAt: run.createdAt,
+      updatedAt: run.updatedAt,
+    });
+  }
+
+  private getRunById(id: string): TrackedExternalRun | undefined {
+    const cached = this.runsById.get(id);
+    if (cached) return cached;
+    const persisted = this.daemon.sink.getExternalProtocolRun(id);
+    if (!persisted) return undefined;
+    const hydrated: TrackedExternalRun = {
+      id: persisted.id,
+      kind: persisted.kind,
+      sessionId: persisted.sessionId,
+      principalKey: persisted.principalKey,
+      ...(persisted.model !== undefined ? { model: persisted.model } : {}),
+      ...(persisted.turnId !== undefined ? { turnId: persisted.turnId } : {}),
+      status: persisted.status,
+      ...(persisted.output !== undefined ? { output: persisted.output } : {}),
+      ...(persisted.error !== undefined ? { error: persisted.error } : {}),
+      createdAt: persisted.createdAt,
+      updatedAt: persisted.updatedAt,
+    };
+    this.runsById.set(hydrated.id, hydrated);
+    if (this.runsById.size > MAX_TRACKED_RUNS) {
+      for (const [candidateId, candidate] of this.runsById.entries()) {
+        if (candidateId === hydrated.id || candidate.unsub !== undefined) continue;
+        this.runsById.delete(candidateId);
+        if (this.runsById.size <= MAX_TRACKED_RUNS) break;
+      }
+    }
+    return hydrated;
+  }
+
+  private reconcilePersistedRunsOnBoot(): void {
+    if (this.daemon.sink.isClosed()) return;
+    const now = this.daemon.clockNow();
+    this.daemon.sink.pruneExternalProtocolRuns({
+      maxRows: MAX_PERSISTED_RUNS,
+      maxAgeMs: RUN_RETENTION_MS,
+      now,
+    });
+    const activeRows = this.daemon.sink.listExternalProtocolRuns({
+      statuses: ['queued', 'running', 'suspended'],
+      limit: MAX_TRACKED_RUNS,
+    });
+    for (const row of activeRows) {
+      const run: TrackedExternalRun = {
+        id: row.id,
+        kind: row.kind,
+        sessionId: row.sessionId,
+        principalKey: row.principalKey,
+        ...(row.model !== undefined ? { model: row.model } : {}),
+        ...(row.turnId !== undefined ? { turnId: row.turnId } : {}),
+        status: row.status,
+        ...(row.output !== undefined ? { output: row.output } : {}),
+        ...(row.error !== undefined ? { error: row.error } : {}),
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      };
+      const session = this.daemon.sink.getSession(run.sessionId);
+      if (!session || session.status === 'closed') {
+        run.status = 'canceled';
+        run.updatedAt = now;
+        this.persistRun(run);
+        continue;
+      }
+      const activeSusp = this.daemon.sink.getActiveSuspension(run.sessionId);
+      if (activeSusp?.status === 'suspended') {
+        run.status = 'suspended';
+        run.updatedAt = now;
+        this.runsById.set(run.id, run);
+        this.attachRunLifecycleTracker(run);
+        this.persistRun(run);
+        continue;
+      }
+      // A previously queued/running/suspended run without an active suspension was interrupted
+      // when the previous daemon process exited. If a matching assistant message already landed,
+      // recover its output; otherwise fail cleanly so callers don't poll "running" forever.
+      const detail = this.daemon.sink.getSessionDetail(run.sessionId);
+      const matchingAssistant = detail?.messages
+        .filter((m) => m.role === 'assistant' && m.createdAt >= run.createdAt)
+        .at(-1);
+      if (matchingAssistant) {
+        run.status = 'completed';
+        run.output = matchingAssistant.content;
+        run.updatedAt = now;
+      } else {
+        run.status = 'failed';
+        run.error = 'Interrupted by daemon restart';
+        run.updatedAt = now;
+      }
+      this.persistRun(run);
+    }
   }
 
   private checkRateLimit(principalKey: string): { readonly ok: true } | { readonly ok: false; readonly retryAfterSec: number } {
@@ -192,6 +304,12 @@ export class ExternalProtocolsHandler {
       this.detachRunTracker(prev);
     }
     this.runsById.set(run.id, run);
+    this.persistRun(run);
+    this.daemon.sink.pruneExternalProtocolRuns({
+      maxRows: MAX_PERSISTED_RUNS,
+      maxAgeMs: RUN_RETENTION_MS,
+      now: this.daemon.clockNow(),
+    });
     if (this.runsById.size > MAX_TRACKED_RUNS) {
       const oldest = this.runsById.keys().next().value;
       if (oldest !== undefined) {
@@ -755,6 +873,7 @@ export class ExternalProtocolsHandler {
         if (run.status === 'queued' || run.status === 'running' || run.status === 'suspended') {
           run.status = 'canceled';
           run.updatedAt = this.daemon.clockNow();
+          this.persistRun(run);
         }
         this.detachRunTracker(run);
         return;
@@ -764,26 +883,32 @@ export class ExternalProtocolsHandler {
         run.turnId = ev.turnId;
         run.status = 'running';
         run.updatedAt = this.daemon.clockNow();
+        this.persistRun(run);
       } else if (ev.type === 'turn.suspended') {
         run.status = 'suspended';
         run.updatedAt = this.daemon.clockNow();
+        this.persistRun(run);
       } else if (ev.type === 'turn.resumed') {
         run.status = 'running';
         run.updatedAt = this.daemon.clockNow();
+        this.persistRun(run);
       } else if (ev.type === 'turn.completed' && (!run.turnId || ev.turnId === run.turnId)) {
         run.status = 'completed';
         run.output = ev.content;
         run.updatedAt = this.daemon.clockNow();
+        this.persistRun(run);
         this.detachRunTracker(run);
       } else if (ev.type === 'turn.failed' && (!run.turnId || ev.turnId === run.turnId)) {
         run.status = 'failed';
         run.error = ev.error;
         run.updatedAt = this.daemon.clockNow();
+        this.persistRun(run);
         this.detachRunTracker(run);
       } else if (ev.type === 'turn.cancelled' && (!run.turnId || ev.turnId === run.turnId)) {
         run.status = 'canceled';
         run.output = ev.partialContent;
         run.updatedAt = this.daemon.clockNow();
+        this.persistRun(run);
         this.detachRunTracker(run);
       }
     });
@@ -1077,6 +1202,7 @@ export class ExternalProtocolsHandler {
         });
         run.status = 'suspended';
         run.updatedAt = this.daemon.clockNow();
+        this.persistRun(run);
         return helpers.withCors(
           Response.json(
             {
@@ -1098,6 +1224,7 @@ export class ExternalProtocolsHandler {
       run.turnId = sendRes.turnId;
       run.status = sendRes.queued ? 'queued' : 'running';
       run.updatedAt = this.daemon.clockNow();
+      this.persistRun(run);
       return helpers.withCors(
         Response.json(
           {
@@ -1122,7 +1249,7 @@ export class ExternalProtocolsHandler {
       } catch {
         return helpers.withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'Malformed run id' }, { status: 400 }));
       }
-      const run = this.runsById.get(runId);
+      const run = this.getRunById(runId);
       if (!run) {
         return helpers.withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `Run not found: ${runId}` }, { status: 404 }));
       }
@@ -1249,7 +1376,7 @@ export class ExternalProtocolsHandler {
     if (method === 'tasks/get') {
       const taskId = typeof params['id'] === 'string' ? params['id'].trim() : '';
       if (!taskId) return a2aError(-32602, 'tasks/get requires string params.id');
-      const task = this.runsById.get(taskId);
+      const task = this.getRunById(taskId);
       if (!task || task.kind !== 'a2a') return a2aError(-32004, `Task not found: ${taskId}`);
       if (!isOwnerPrincipal(livePrincipal) && task.principalKey !== livePrincipalKey) {
         return a2aError(-32003, 'Forbidden: task belongs to another principal', 403);
@@ -1286,7 +1413,7 @@ export class ExternalProtocolsHandler {
       }
       const taskId = typeof params['id'] === 'string' ? params['id'].trim() : '';
       if (!taskId) return a2aError(-32602, 'tasks/cancel requires string params.id');
-      const task = this.runsById.get(taskId);
+      const task = this.getRunById(taskId);
       if (!task || task.kind !== 'a2a') return a2aError(-32004, `Task not found: ${taskId}`);
       if (!isOwnerPrincipal(livePrincipal) && task.principalKey !== livePrincipalKey) {
         return a2aError(-32003, 'Forbidden: task belongs to another principal', 403);
@@ -1306,6 +1433,7 @@ export class ExternalProtocolsHandler {
       this.detachRunTracker(task);
       task.status = 'canceled';
       task.updatedAt = this.daemon.clockNow();
+      this.persistRun(task);
       return helpers.withCors(
         Response.json(
           {
@@ -1336,7 +1464,7 @@ export class ExternalProtocolsHandler {
       const taskId = typeof params['id'] === 'string' && params['id'].trim()
         ? params['id'].trim()
         : `a2a_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
-      const existingTask = this.runsById.get(taskId);
+      const existingTask = this.getRunById(taskId);
       if (existingTask && existingTask.principalKey !== livePrincipalKey) {
         return a2aError(-32003, `Task ID "${taskId}" already belongs to another principal`, 409);
       }
@@ -1419,12 +1547,14 @@ export class ExternalProtocolsHandler {
                 task.output = undefined;
                 task.error = undefined;
                 task.updatedAt = this.daemon.clockNow();
+                this.persistRun(task);
                 return;
               }
               task.status = outcome.status;
               task.output = outcome.content;
               task.error = outcome.error;
               task.updatedAt = this.daemon.clockNow();
+              this.persistRun(task);
               const safeFinal = this.redactForExternal(outcome.content, activePrincipal);
               sendJson({
                 jsonrpc: '2.0',
@@ -1459,6 +1589,7 @@ export class ExternalProtocolsHandler {
         task.output = undefined;
         task.error = undefined;
         task.updatedAt = this.daemon.clockNow();
+        this.persistRun(task);
         return managed.response;
       }
       const { outcome, principal: activePrincipal } = managed;
@@ -1466,6 +1597,7 @@ export class ExternalProtocolsHandler {
       task.output = outcome.content;
       task.error = outcome.error;
       task.updatedAt = this.daemon.clockNow();
+      this.persistRun(task);
       const safeOut = this.redactForExternal(outcome.content, activePrincipal);
       return helpers.withCors(
         Response.json(

@@ -773,6 +773,29 @@ function applyCoreV3ClusterPersistence(db: Database): void {
   ensureColumn(db, 'sessions', 'lease_fencing_token', 'INTEGER');
 }
 
+const CORE_V4_EXTERNAL_PROTOCOL_RUNS_DDL = `
+  CREATE TABLE IF NOT EXISTS external_protocol_runs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    principal_key TEXT NOT NULL,
+    model TEXT,
+    turn_id TEXT,
+    status TEXT NOT NULL,
+    output TEXT,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_external_protocol_runs_updated ON external_protocol_runs(updated_at);
+  CREATE INDEX IF NOT EXISTS idx_external_protocol_runs_session ON external_protocol_runs(session_id);
+  CREATE INDEX IF NOT EXISTS idx_external_protocol_runs_status ON external_protocol_runs(status);
+`;
+
+function applyCoreV4ExternalProtocolRuns(db: Database): void {
+  db.exec(CORE_V4_EXTERNAL_PROTOCOL_RUNS_DDL);
+}
+
 export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -791,5 +814,11 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'core_v4_cluster_persistence',
     checksumSource: '-- additive-v3:fleet_nodes(host_node_id,remote_session_id,fencing_token),sessions(origin_node_id,lease_fencing_token)',
     up: applyCoreV3ClusterPersistence,
+  },
+  {
+    version: 4,
+    name: 'core_v4_external_protocol_runs',
+    checksumSource: CORE_V4_EXTERNAL_PROTOCOL_RUNS_DDL,
+    up: applyCoreV4ExternalProtocolRuns,
   },
 ];

@@ -6,16 +6,48 @@ import type { DriverId } from '@goodvibes/contracts';
 /**
  * Read-only binary discovery across `$PATH` + 16 known toolchain/install directories
  * (zero execution, zero credential file reads), lifted from `main@0793f5bee:harnesses/discovery.ts`.
- * Enforces the Antigravity (`agy`) hard-pause boundary: skips `agy` in discovery and refuses resolution.
+ * Probes hosted harnesses including Antigravity (`agy`) and first-class ACP presets.
  */
 
-export const ANTIGRAVITY_HARNESS_PAUSED = true;
+export const ANTIGRAVITY_HARNESS_PAUSED = false;
 
-export const KNOWN_ACP_CANDIDATES: ReadonlyArray<{ readonly id: string; readonly binary: string; readonly args: readonly string[] }> = [
-  { id: 'claude-code-acp', binary: 'claude-code-acp', args: [] },
-  { id: 'cursor-agent', binary: 'cursor-agent', args: ['acp'] },
-  { id: 'kiro-cli', binary: 'kiro-cli', args: ['acp'] },
-  { id: 'pi-acp', binary: 'pi-acp', args: [] },
+export interface KnownAcpCandidate {
+  readonly id: string;
+  readonly displayName: string;
+  readonly description: string;
+  readonly binary: string;
+  readonly args: readonly string[];
+}
+
+export const KNOWN_ACP_CANDIDATES: readonly KnownAcpCandidate[] = [
+  {
+    id: 'claude-code-acp',
+    displayName: 'Claude Code (ACP)',
+    description: 'Anthropic Claude Code coding agent over ACP stdio',
+    binary: 'claude-code-acp',
+    args: [],
+  },
+  {
+    id: 'cursor-agent',
+    displayName: 'Cursor Agent (ACP)',
+    description: 'Cursor CLI coding agent running in ACP mode',
+    binary: 'cursor-agent',
+    args: ['acp'],
+  },
+  {
+    id: 'kiro-cli',
+    displayName: 'Kiro CLI (ACP)',
+    description: 'AWS Kiro CLI developer agent running in ACP mode',
+    binary: 'kiro-cli',
+    args: ['acp'],
+  },
+  {
+    id: 'pi-acp',
+    displayName: 'Pi Agent (ACP)',
+    description: 'Pi coding agent running over ACP stdio',
+    binary: 'pi-acp',
+    args: [],
+  },
 ];
 
 export function isHarnessPaused(driverId: DriverId): boolean {
@@ -162,14 +194,14 @@ export function resolveHarnessBinary(
 
 /**
  * Returns `true` if `binaryNameOrPath` directly names OR resolves via `$PATH`/symlinks
- * to a paused Antigravity (`agy`) binary.
+ * to an Antigravity (`agy`) binary (used to prevent generic ACP drivers from bypassing
+ * the dedicated Antigravity driver).
  */
 export function isPausedAntigravityCommand(
   binaryNameOrPath: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
   cwd?: string,
 ): boolean {
-  if (!ANTIGRAVITY_HARNESS_PAUSED) return false;
   const trimmed = binaryNameOrPath.trim();
   if (!trimmed) return false;
   if (isAntigravityBinaryPath(trimmed)) return true;
@@ -217,7 +249,7 @@ function splitSimpleShellWords(raw: string): string[] {
 
 /**
  * Returns `true` if a command argv directly invokes OR wraps (via `env`, `nohup`, `nice`,
- * `command`, `exec`, `stdbuf`, `timeout`, `time`, or `sh -c`) a paused Antigravity (`agy`) binary.
+ * `command`, `exec`, `stdbuf`, `timeout`, `time`, or `sh -c`) an Antigravity (`agy`) binary.
  */
 export function isPausedAntigravityArgv(
   argv: readonly string[],
@@ -225,7 +257,7 @@ export function isPausedAntigravityArgv(
   cwd?: string,
   depth = 0,
 ): boolean {
-  if (!ANTIGRAVITY_HARNESS_PAUSED || argv.length === 0) return false;
+  if (argv.length === 0) return false;
   if (depth > 8) return true;
   let idx = 0;
   let effectiveEnv: Readonly<Record<string, string | undefined>> = env;
@@ -587,7 +619,35 @@ export interface DiscoveredHarness {
   readonly args?: readonly string[] | undefined;
 }
 
-/** Discover installed external CLI harnesses purely via filesystem checks (zero spawns, skips paused Antigravity). */
+export interface DiscoveredAcpPreset {
+  readonly id: string;
+  readonly displayName: string;
+  readonly description: string;
+  readonly binary: string;
+  readonly args: readonly string[];
+  readonly binaryPath: string | null;
+  readonly installed: boolean;
+}
+
+/** Discover all built-in first-class ACP presets purely via filesystem checks (zero spawns). */
+export function discoverAcpPresets(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): DiscoveredAcpPreset[] {
+  return KNOWN_ACP_CANDIDATES.map((cand) => {
+    const binaryPath = resolveHarnessBinary(cand.binary, { env });
+    return {
+      id: cand.id,
+      displayName: cand.displayName,
+      description: cand.description,
+      binary: cand.binary,
+      args: cand.args,
+      binaryPath,
+      installed: Boolean(binaryPath),
+    };
+  });
+}
+
+/** Discover installed external CLI harnesses purely via filesystem checks (zero spawns). */
 export function discoverHostedHarnesses(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): DiscoveredHarness[] {
@@ -595,6 +655,7 @@ export function discoverHostedHarnesses(
   const codexPath = resolveHarnessBinary('codex', { env });
   const opencodePath = resolveHarnessBinary('opencode', { env });
   const musePath = resolveHarnessBinary('muse', { env });
+  const agyPath = resolveHarnessBinary('agy', { env });
 
   let acpHit: { binary: string; path: string; args: readonly string[] } | null = null;
   for (const cand of KNOWN_ACP_CANDIDATES) {
@@ -618,7 +679,6 @@ export function discoverHostedHarnesses(
       paused: false,
       ...(acpHit ? { args: acpHit.args } : {}),
     },
-    // Antigravity is deliberately never probed or resolved while paused
-    { driverId: 'antigravity', binary: 'agy', binaryPath: null, installed: false, paused: ANTIGRAVITY_HARNESS_PAUSED },
+    { driverId: 'antigravity', binary: 'agy', binaryPath: agyPath, installed: Boolean(agyPath), paused: false },
   ];
 }

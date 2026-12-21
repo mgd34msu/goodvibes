@@ -46,6 +46,7 @@ export {
 } from './env.ts';
 export {
   ANTIGRAVITY_HARNESS_PAUSED,
+  discoverAcpPresets,
   discoverHostedHarnesses,
   getKnownBinarySearchDirs,
   isAntigravityBinaryPath,
@@ -54,7 +55,9 @@ export {
   isPausedAntigravityCommand,
   KNOWN_ACP_CANDIDATES,
   resolveHarnessBinary,
+  type DiscoveredAcpPreset,
   type DiscoveredHarness,
+  type KnownAcpCandidate,
 } from './discovery.ts';
 export {
   createHarnessApprovalRouter,

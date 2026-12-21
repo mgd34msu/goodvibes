@@ -13,10 +13,12 @@ import {
   wrapContainedCommand,
 } from '@goodvibes/sandbox';
 import {
+  ANTIGRAVITY_HARNESS_PAUSED,
   buildAcpHarnessEnv,
   buildConciseHarnessAppendPrompt,
   createHarnessApprovalRouter,
   detectUnverifiableCommand,
+  discoverAcpPresets,
   discoverHostedHarnesses,
   evaluateHostedHarnessPolicyDeny,
   extractHarnessApprovalTargets,
@@ -361,12 +363,46 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
     expect(cached.windows[0]?.usedPct).toBe(12);
   });
 
-  test('Discovery pauses Antigravity, env helpers & spawnContainedProcess enforce sandbox & env scrubbing', async () => {
+  test('Discovery resolves Antigravity & ACP presets, env helpers & spawnContainedProcess enforce sandbox & env scrubbing', async () => {
+    expect(ANTIGRAVITY_HARNESS_PAUSED).toBe(false);
     expect(isAntigravityBinaryPath('/usr/local/bin/agy')).toBe(true);
-    expect(resolveHarnessBinary('agy')).toBeNull();
-    const discovered = discoverHostedHarnesses({});
-    const agyEntry = discovered.find((d) => d.driverId === 'antigravity');
-    expect(agyEntry).toMatchObject({ installed: false, paused: true, binaryPath: null });
+    const fakeBinDir = mkdtempSync(join(tmpdir(), 'gv-disc-bin-'));
+    try {
+      const fakeAgyPath = join(fakeBinDir, 'agy');
+      const fakeCursorPath = join(fakeBinDir, 'cursor-agent');
+      const { chmodSync } = await import('node:fs');
+      writeFileSync(fakeAgyPath, '#!/bin/sh\nexit 0\n');
+      chmodSync(fakeAgyPath, 0o755);
+      writeFileSync(fakeCursorPath, '#!/bin/sh\nexit 0\n');
+      chmodSync(fakeCursorPath, 0o755);
+
+      const isolatedEnv = { PATH: fakeBinDir, HOME: fakeBinDir };
+      expect(resolveHarnessBinary('agy', { env: isolatedEnv })).toBe(fakeAgyPath);
+      const discovered = discoverHostedHarnesses(isolatedEnv);
+      const agyEntry = discovered.find((d) => d.driverId === 'antigravity');
+      expect(agyEntry).toMatchObject({ installed: true, paused: false, binaryPath: fakeAgyPath });
+
+      const presets = discoverAcpPresets(isolatedEnv);
+      expect(presets.map((p) => p.id)).toEqual(['claude-code-acp', 'cursor-agent', 'kiro-cli', 'pi-acp']);
+      const cursorPreset = presets.find((p) => p.id === 'cursor-agent');
+      expect(cursorPreset).toMatchObject({
+        id: 'cursor-agent',
+        displayName: 'Cursor Agent (ACP)',
+        binary: 'cursor-agent',
+        args: ['acp'],
+        binaryPath: fakeCursorPath,
+        installed: true,
+      });
+      const kiroPreset = presets.find((p) => p.id === 'kiro-cli');
+      expect(kiroPreset).toMatchObject({
+        id: 'kiro-cli',
+        binary: 'kiro-cli',
+        args: ['acp'],
+      });
+      expect(kiroPreset?.description.length).toBeGreaterThan(0);
+    } finally {
+      rmSync(fakeBinDir, { recursive: true, force: true });
+    }
 
     expect(isRateLimitOrQuotaError(new Error('HTTP 429 Too Many Requests'))).toBe(true);
     expect(buildConciseHarnessAppendPrompt({ cwd: '/repo', mcpServerIds: ['fs', 'git'] })).toContain('Attached GoodVibes MCP servers: fs, git');
@@ -525,7 +561,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       writeFileSync(agyTarget, '#!/bin/sh\necho hi\n');
       chmodSync(agyTarget, 0o755);
       symlinkSync(agyTarget, aliasLink);
-      expect(resolveHarnessBinary('my-acp', { env: { PATH: symDir } })).toBeNull();
+      expect(resolveHarnessBinary('my-acp', { env: { PATH: symDir } })).toBe(aliasLink);
       expect(isPausedAntigravityCommand('my-acp', { PATH: symDir })).toBe(true);
       // Regression and security verification tests
       expect(isPausedAntigravityCommand('./my-acp', {}, symDir)).toBe(true);

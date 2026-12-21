@@ -875,6 +875,21 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     });
     expect(client.calls.some((c) => c.method === 'acp.agents.install' && c.params?.['registryUrl'] === 'https://registry.example/acp.json')).toBe(true);
 
+    const registerCursorBtn = rootEl.querySelector('[data-acp-preset-register="cursor-agent"]');
+    expect(registerCursorBtn).not.toBeNull();
+    await act(async () => {
+      clickElement(registerCursorBtn!);
+      await flushMicrotasks();
+    });
+    expect(client.calls.some((c) => (
+      c.method === 'acp.agents.install'
+      && c.params?.['id'] === 'cursor-agent'
+      && c.params?.['name'] === 'Cursor Agent (ACP)'
+      && c.params?.['command'] === 'cursor-agent'
+      && Array.isArray(c.params?.['args'])
+      && (c.params?.['args'] as unknown[])[0] === 'acp'
+    ))).toBe(true);
+
     const keyInput = rootEl.querySelector('input[aria-label="Provider credential API key"]')!;
     await act(async () => {
       changeInput(keyInput, 'gv-pool-test-credential-value');

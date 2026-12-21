@@ -901,7 +901,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           }
           const dPicked = await invokePicker({
             title: 'Switch Session Harness / Driver',
-            items: DRIVER_IDS.filter((id) => id !== 'antigravity').map((id) => ({
+            items: DRIVER_IDS.map((id) => ({
               id,
               label: id,
               category: 'Harness',

@@ -20,7 +20,6 @@ import {
   type PermissionMode,
   unrefTimer,
 } from '@goodvibes/contracts';
-import { ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
 import { assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
 import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import { validateRelayUrl } from '@goodvibes/mod-remote-access';
@@ -1198,9 +1197,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key === 'drivers.default') {
         const parsed = DriverIdSchema.safeParse(p.value);
         if (!parsed.success) throw new Error('Invalid drivers.default driver ID');
-        if (parsed.data === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
-          throw new Error(ANTIGRAVITY_TESTING_NOTE);
-        }
         assertDriverAllowedByManagedPolicy(parsed.data);
         engine.setDefaultDriver(parsed.data);
         notifySettingChanged(p.key, parsed.data);
@@ -1212,14 +1208,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         if (!p.value || typeof p.value !== 'object' || Array.isArray(p.value)) {
           throw new Error('drivers.providers must be a map of provider -> driverId');
         }
-        const allowStubAgy = Boolean(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'));
         const canonicalMap: Record<string, DriverId> = {};
         for (const [prov, val] of Object.entries(p.value as Record<string, unknown>)) {
           const parsed = DriverIdSchema.safeParse(val);
           if (!parsed.success) throw new Error(`Invalid driverId for provider "${prov}"`);
-          if (parsed.data === 'antigravity' && !allowStubAgy) {
-            throw new Error(ANTIGRAVITY_TESTING_NOTE);
-          }
           assertDriverAllowedByManagedPolicy(parsed.data);
           const canonical = assertProviderDriverCompatible(prov, parsed.data);
           canonicalMap[canonical] = parsed.data;

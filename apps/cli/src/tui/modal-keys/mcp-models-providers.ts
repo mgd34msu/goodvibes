@@ -940,8 +940,8 @@ export function handleDriversModalKey(
   } else if (nav === 'choose' || ev.name === 'return') {
     const picked = wm.drivers[wm.selectedIndex];
     if (!picked) return;
-    if (picked.e2eTestingPaused || picked.id === 'antigravity') {
-      wm.statusNotice = 'Antigravity driver is paused pending Terms of Service clarification.';
+    if (picked.e2eTestingPaused) {
+      wm.statusNotice = `${picked.displayName} driver is currently paused.`;
       actions.renderNow();
       return;
     }

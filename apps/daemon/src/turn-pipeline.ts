@@ -12,7 +12,6 @@ import {
   type ReasoningEffort,
   unrefTimer,
 } from '@goodvibes/contracts';
-import { ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
 import {
   detectUnverifiableCommand,
   extractHarnessApprovalTargets,
@@ -122,7 +121,6 @@ export interface DaemonTurnPipeline {
 
 export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipeline {
   const {
-    options,
     dataDir,
     dbPath,
     daemonShutdownAbort,
@@ -371,9 +369,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       const parsedDriver = req.driverId ? DriverIdSchema.safeParse(req.driverId) : undefined;
       if (parsedDriver && !parsedDriver.success) {
         throw new Error(`Invalid driverId for delegate: "${req.driverId}"`);
-      }
-      if (parsedDriver?.data === 'antigravity') {
-        throw new Error('Antigravity driver is paused for live execution pending ToS/AUP clarification');
       }
       const effectiveDelegateDriver = parsedDriver?.data ?? sink.getSetting<DriverId>('drivers.default', 'native');
       assertDriverAllowedByManagedPolicy(effectiveDelegateDriver);
@@ -1359,9 +1354,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         resolvedDriverId = driver.id;
         assertDriverAllowedByManagedPolicy(ctx.session.driverId);
         assertDriverAllowedByManagedPolicy(driver.id);
-        if (driver.id === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
-          throw new Error(ANTIGRAVITY_TESTING_NOTE);
-        }
         // Pre-resolve any virtual models configured in `model.fallbackChain` or `routing.tierModels` for this turn
         let turnVirtualFallbackModels: string[] | undefined;
         let turnVirtualTierModels: Partial<Record<DecisionRouterTier, string>> | undefined;

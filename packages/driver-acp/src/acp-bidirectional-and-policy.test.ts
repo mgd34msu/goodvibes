@@ -370,9 +370,9 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
     expect(unknownResp.error?.message).toContain('Unknown or closed');
     await strictHost.dispose();
 
-    // AcpAgentDriver rejects paused Antigravity binary when spawned live (no spawnImpl)
+    // Generic AcpAgentDriver rejects Antigravity binary when spawned live (must use dedicated Antigravity driver)
     const agyAcp = new AcpAgentDriver({ command: ['agy', 'acp'] });
-    await expect(agyAcp.startSession({ sessionId: 's_agy', cwd: '/tmp' })).rejects.toThrow(/paused Antigravity/i);
+    await expect(agyAcp.startSession({ sessionId: 's_agy', cwd: '/tmp' })).rejects.toThrow(/Antigravity/i);
 
     // AcpAgentDriver propagates non-owner turnInputParty into child env (`GOODVIBES_ACP_STARTED_FOR`)
     let capturedAcpEnv: Record<string, string> = {};

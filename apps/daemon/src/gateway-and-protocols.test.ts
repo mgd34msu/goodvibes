@@ -2605,4 +2605,199 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(JSON.stringify(taskGetJson)).not.toContain('ABORTED_BUT_MUST_NOT_LEAK_TO_TASK_OUTPUT');
     expect(JSON.stringify(taskGetJson)).not.toContain('COMPLETED_OUTPUT_AFTER_SCOPE_LOSS');
   });
+
+  test('External protocol /v1/runs and A2A tasks persist in SQLite across daemon restarts with bounded pruning', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'gv-persist-runs-data-'));
+    const wsDir = mkdtempSync(join(tmpdir(), 'gv-persist-runs-ws-'));
+    tempDirs.push(dataDir, wsDir);
+
+    const makeRestartDriver = (): AgentDriver => ({
+      id: 'native',
+      displayName: 'Restart Echo Driver',
+      capabilities: { streaming: true, tools: false, steer: false, rollback: false, usageProbe: false },
+      probeStatus: async () => ({
+        id: 'native',
+        displayName: 'Restart Echo Driver',
+        installed: true,
+        authenticated: true,
+        models: ['restart-echo'],
+        capabilities: { streaming: true, tools: false, steer: false, rollback: false, usageProbe: false },
+      }),
+      startSession: async () => ({
+        sessionId: 'restart-sess',
+        driverId: 'native',
+        sendTurn: async (prompt, callbacks) => {
+          const text = `persisted-reply:${prompt}`;
+          callbacks.onDelta(text);
+          return { content: text, cancelled: false };
+        },
+        interrupt: async () => {},
+        stop: async () => {},
+      }),
+    });
+
+    // Boot #1: create completed /v1/runs, suspended /v1/runs, and completed A2A task
+    const dbPath = join(dataDir, 'goodvibes.db');
+    const daemon1 = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      dbPath,
+      writeDiscoveryFile: false,
+      enforceSingleWriter: false,
+      customDrivers: [makeRestartDriver()],
+      managedPolicy: null,
+    });
+    let completedRunId = '';
+    let suspendedRunId = '';
+    let suspendedSessionId = '';
+    let a2aTaskId = '';
+    try {
+      daemon1.engine.upsertProject({ name: 'persist-ws', path: wsDir });
+
+      const runRes = await fetch(`${daemon1.url}/v1/runs`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${daemon1.token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ prompt: 'durable-run-1' }),
+      });
+      expect(runRes.status).toBe(202);
+      const runJson = (await runRes.json()) as { id: string; session_id: string };
+      completedRunId = runJson.id;
+      const runSess = daemon1.sink.getSession(runJson.session_id);
+      if (runSess?.status === 'running') {
+        await waitForEvent(daemon1, (e) => e.sessionId === runJson.session_id && e.event.type === 'turn.completed');
+      }
+
+      const suspRes = await fetch(`${daemon1.url}/v1/runs`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${daemon1.token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ wait_for_signal: 'deploy-ready', prompt: 'finish-after-signal' }),
+      });
+      expect(suspRes.status).toBe(202);
+      const suspJson = (await suspRes.json()) as { id: string; session_id: string; status: string };
+      expect(suspJson.status).toBe('suspended');
+      suspendedRunId = suspJson.id;
+      suspendedSessionId = suspJson.session_id;
+
+      const a2aSend = await fetch(`${daemon1.url}/a2a`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${daemon1.token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 'persist-a2a-1',
+          method: 'tasks/send',
+          params: {
+            id: 'a2a_survives_restart_1',
+            message: { role: 'user', parts: [{ type: 'text', text: 'durable-a2a-task' }] },
+          },
+        }),
+      });
+      expect(a2aSend.status).toBe(200);
+      const a2aJson = (await a2aSend.json()) as { result: { id: string; status: { state: string } } };
+      expect(a2aJson.result.status.state).toBe('completed');
+      a2aTaskId = a2aJson.result.id;
+    } finally {
+      await daemon1.stop();
+    }
+
+    // Boot #2 on the EXACT same SQLite dataDir
+    const daemon2 = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      dbPath,
+      writeDiscoveryFile: false,
+      enforceSingleWriter: false,
+      customDrivers: [makeRestartDriver()],
+      managedPolicy: null,
+    });
+    activeDaemons.push(daemon2);
+
+    // 1. Completed /v1/runs survives daemon restart
+    const getRun = await fetch(`${daemon2.url}/v1/runs/${encodeURIComponent(completedRunId)}`, {
+      headers: { authorization: `Bearer ${daemon2.token}` },
+    });
+    expect(getRun.status).toBe(200);
+    const getRunJson = (await getRun.json()) as { id: string; status: string; output?: string };
+    expect(getRunJson.id).toBe(completedRunId);
+    expect(getRunJson.status).toBe('completed');
+    expect(getRunJson.output).toContain('persisted-reply:durable-run-1');
+
+    // 2. Completed A2A task survives daemon restart & tasks/cancel persists update
+    const getTask = await fetch(`${daemon2.url}/a2a`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${daemon2.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'after-restart-get',
+        method: 'tasks/get',
+        params: { id: a2aTaskId },
+      }),
+    });
+    expect(getTask.status).toBe(200);
+    const getTaskJson = (await getTask.json()) as {
+      result: { id: string; status: { state: string; message?: { parts: Array<{ text: string }> } } };
+    };
+    expect(getTaskJson.result.id).toBe(a2aTaskId);
+    expect(getTaskJson.result.status.state).toBe('completed');
+    expect(getTaskJson.result.status.message?.parts[0]?.text).toContain('persisted-reply:durable-a2a-task');
+
+    // 3. Suspended /v1/runs survives daemon restart and stays suspended until signaled
+    const getSuspBefore = await fetch(`${daemon2.url}/v1/runs/${encodeURIComponent(suspendedRunId)}`, {
+      headers: { authorization: `Bearer ${daemon2.token}` },
+    });
+    expect(getSuspBefore.status).toBe(200);
+    const suspBeforeJson = (await getSuspBefore.json()) as { status: string };
+    expect(suspBeforeJson.status).toBe('suspended');
+
+    const completedAfterSignal = waitForEvent(
+      daemon2,
+      (e) => e.sessionId === suspendedSessionId && e.event.type === 'turn.completed',
+    );
+    const sigRes = await callRpc(daemon2.url, daemon2.token, 'session.signal', {
+      sessionId: suspendedSessionId,
+      signalName: 'deploy-ready',
+      payload: { ok: true },
+    });
+    expect(sigRes.body.ok).toBe(true);
+    await completedAfterSignal;
+
+    const getSuspAfter = await fetch(`${daemon2.url}/v1/runs/${encodeURIComponent(suspendedRunId)}`, {
+      headers: { authorization: `Bearer ${daemon2.token}` },
+    });
+    expect(getSuspAfter.status).toBe(200);
+    const suspAfterJson = (await getSuspAfter.json()) as { status: string; output?: string };
+    expect(suspAfterJson.status).toBe('completed');
+    expect(suspAfterJson.output).toContain('persisted-reply:');
+
+    // 4. Bounded pruning caps persisted terminal rows while preserving newer rows
+    const baseNow = Date.now();
+    for (let i = 0; i < 6; i += 1) {
+      daemon2.sink.upsertExternalProtocolRun({
+        id: `run_prune_${i}`,
+        kind: 'run',
+        sessionId: suspendedSessionId,
+        principalKey: 'owner',
+        status: 'completed',
+        output: `out-${i}`,
+        createdAt: baseNow - (10 - i) * 1_000,
+        updatedAt: baseNow - (10 - i) * 1_000,
+      });
+    }
+    const pruned = daemon2.sink.pruneExternalProtocolRuns({ maxRows: 5, now: baseNow });
+    expect(pruned).toBeGreaterThanOrEqual(4);
+    expect(daemon2.sink.listExternalProtocolRuns({ limit: 50 }).length).toBeLessThanOrEqual(5);
+  });
 });

@@ -540,7 +540,7 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
               value={roomAgentDriver}
               onChange={(e) => setRoomAgentDriver(e.target.value as DriverId)}
             >
-              {DRIVER_IDS.filter((id) => id !== 'antigravity').map((id) => (
+              {DRIVER_IDS.map((id) => (
                 <option key={id} value={id}>{id}</option>
               ))}
             </select>

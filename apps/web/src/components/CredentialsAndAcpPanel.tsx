@@ -17,6 +17,16 @@ export interface AcpAgentView {
   readonly enabled?: boolean | undefined;
 }
 
+export interface AcpPresetView {
+  readonly id: string;
+  readonly displayName: string;
+  readonly description: string;
+  readonly binary: string;
+  readonly args: readonly string[];
+  readonly binaryPath?: string | null | undefined;
+  readonly installed: boolean;
+}
+
 export interface CredentialSlotView {
   readonly providerId: string;
   readonly slotId: string;
@@ -35,6 +45,45 @@ export interface CredentialsAndAcpPanelProps {
 }
 
 const BUILTIN_ACP_ADAPTER_HINTS = ['gemini-cli', 'aider', 'goose'] as const;
+
+const DEFAULT_ACP_PRESETS: readonly AcpPresetView[] = [
+  {
+    id: 'claude-code-acp',
+    displayName: 'Claude Code (ACP)',
+    description: 'Anthropic Claude Code coding agent over ACP stdio',
+    binary: 'claude-code-acp',
+    args: [],
+    binaryPath: null,
+    installed: false,
+  },
+  {
+    id: 'cursor-agent',
+    displayName: 'Cursor Agent (ACP)',
+    description: 'Cursor CLI coding agent running in ACP mode',
+    binary: 'cursor-agent',
+    args: ['acp'],
+    binaryPath: null,
+    installed: false,
+  },
+  {
+    id: 'kiro-cli',
+    displayName: 'Kiro CLI (ACP)',
+    description: 'AWS Kiro CLI developer agent running in ACP mode',
+    binary: 'kiro-cli',
+    args: ['acp'],
+    binaryPath: null,
+    installed: false,
+  },
+  {
+    id: 'pi-acp',
+    displayName: 'Pi Agent (ACP)',
+    description: 'Pi coding agent running over ACP stdio',
+    binary: 'pi-acp',
+    args: [],
+    binaryPath: null,
+    installed: false,
+  },
+];
 
 function previewJson(val: unknown): string {
   try {
@@ -66,6 +115,30 @@ function normalizeAcpAgents(res: unknown): AcpAgentView[] {
       ...(typeof r['sourceUrl'] === 'string' ? { sourceUrl: r['sourceUrl'] } : {}),
       ...(typeof r['source'] === 'string' ? { source: r['source'] } : {}),
       ...(typeof r['enabled'] === 'boolean' ? { enabled: r['enabled'] } : {}),
+    });
+  }
+  return out;
+}
+
+function normalizeAcpPresets(res: unknown): AcpPresetView[] | null {
+  if (!res || typeof res !== 'object') return null;
+  const raw = (res as Record<string, unknown>)['presets'];
+  if (!Array.isArray(raw)) return null;
+  const out: AcpPresetView[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    const id = typeof r['id'] === 'string' ? r['id'] : '';
+    const binary = typeof r['binary'] === 'string' ? r['binary'] : '';
+    if (!id || !binary) continue;
+    out.push({
+      id,
+      displayName: typeof r['displayName'] === 'string' ? r['displayName'] : id,
+      description: typeof r['description'] === 'string' ? r['description'] : '',
+      binary,
+      args: Array.isArray(r['args']) ? r['args'].filter((a): a is string => typeof a === 'string') : [],
+      binaryPath: typeof r['binaryPath'] === 'string' ? r['binaryPath'] : null,
+      installed: r['installed'] === true,
     });
   }
   return out;
@@ -105,6 +178,7 @@ export function CredentialsAndAcpPanel(props: CredentialsAndAcpPanelProps) {
 
   // Dynamic ACP Agent Registry state
   const [acpAgents, setAcpAgents] = useState<AcpAgentView[]>([]);
+  const [acpPresets, setAcpPresets] = useState<readonly AcpPresetView[]>(DEFAULT_ACP_PRESETS);
   const [acpId, setAcpId] = useState('');
   const [acpName, setAcpName] = useState('');
   const [acpCommand, setAcpCommand] = useState('');
@@ -124,6 +198,7 @@ export function CredentialsAndAcpPanel(props: CredentialsAndAcpPanelProps) {
     setResultTitle('');
     setResultJson('');
     setAcpAgents([]);
+    setAcpPresets(DEFAULT_ACP_PRESETS);
     setSlots([]);
     setSlotSecret('');
   });
@@ -157,7 +232,11 @@ export function CredentialsAndAcpPanel(props: CredentialsAndAcpPanelProps) {
   const refreshAgents = async (): Promise<void> => {
     const req = hostGuard.capture();
     const res = await runRpc('acp.agents.list', () => client!.call('acp.agents.list', {}));
-    if (res !== undefined && hostGuard.isCurrent(req)) setAcpAgents(normalizeAcpAgents(res));
+    if (res !== undefined && hostGuard.isCurrent(req)) {
+      setAcpAgents(normalizeAcpAgents(res));
+      const presets = normalizeAcpPresets(res);
+      if (presets) setAcpPresets(presets);
+    }
   };
 
   const refreshSlots = async (targetProvider = poolProvider): Promise<void> => {
@@ -192,6 +271,69 @@ export function CredentialsAndAcpPanel(props: CredentialsAndAcpPanelProps) {
           {BUILTIN_ACP_ADAPTER_HINTS.map((hint) => (
             <span key={hint} className="gv-pill gv-mono">{hint}</span>
           ))}
+        </div>
+
+        <div className="gv-dest-stack" style={{ gap: 6, marginBottom: 10 }} data-testid="builtin-acp-presets">
+          <div className="gv-muted" style={{ fontSize: 11, fontWeight: 600 }}>Built-in ACP Presets</div>
+          {acpPresets.map((preset) => {
+            const isRegistered = acpAgents.some((a) => a.id === preset.id);
+            return (
+              <div key={preset.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
+                <div style={{ minWidth: 0 }}>
+                  <strong>{preset.displayName}</strong>{' '}
+                  <code className="gv-mono">({preset.id})</code>
+                  <span
+                    className={`gv-pill ${preset.installed ? '' : 'gv-pill-warn'}`}
+                    style={{ marginLeft: 6 }}
+                  >
+                    {preset.installed ? 'installed' : 'missing'}
+                  </span>
+                  {isRegistered && (
+                    <span className="gv-pill" style={{ marginLeft: 4 }}>registered</span>
+                  )}
+                  <div className="gv-muted" style={{ fontSize: 11 }}>
+                    {preset.description}{' '}
+                    <code className="gv-mono">
+                      {[preset.binary, ...preset.args].join(' ')}
+                    </code>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="gv-btn"
+                  data-acp-preset-register={preset.id}
+                  disabled={disabled}
+                  onClick={async () => {
+                    const req = hostGuard.capture();
+                    const res = await runRpc(
+                      'acp.agents.install',
+                      () => callWithStepUp('acp.agents.install', {
+                        id: preset.id,
+                        name: preset.displayName,
+                        command: preset.binary,
+                        args: [...preset.args],
+                      }),
+                      `Registered ACP preset "${preset.displayName}"`,
+                    );
+                    if (res !== undefined && hostGuard.isCurrent(req)) {
+                      setAcpAgents((prev) => {
+                        const next: AcpAgentView = {
+                          id: preset.id,
+                          name: preset.displayName,
+                          command: preset.binary,
+                          args: [...preset.args],
+                          source: 'custom',
+                        };
+                        return [...prev.filter((a) => a.id !== preset.id), next];
+                      });
+                    }
+                  }}
+                >
+                  <Plus size={12} /> {isRegistered ? 'Re-register Preset' : 'Register Preset'}
+                </button>
+              </div>
+            );
+          })}
         </div>
 
         {acpAgents.length > 0 && (

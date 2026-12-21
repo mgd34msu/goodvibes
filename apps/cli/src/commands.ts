@@ -16,6 +16,7 @@ import {
   type ReasoningEffort,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
 import { redactLocalText } from '@goodvibes/redaction';
 import { isDisallowedSshDriverSetting } from './cli-daemon-bootstrap.ts';
 import {
@@ -758,6 +759,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         for (const d of res.drivers) {
           const authTag = d.authenticated ? ' [auth]' : '';
           ctx.write(`  ${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName ?? d.id)}${authTag}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
+        }
+        const acpRes = await ctx.client.call<{ presets?: readonly DiscoveredAcpPreset[] }>('acp.agents.list', {}).catch(() => null);
+        const presets = Array.isArray(acpRes?.presets) ? acpRes.presets : discoverAcpPresets();
+        if (presets.length > 0) {
+          ctx.write('  ACP Presets:\n');
+          for (const preset of presets) {
+            const cmd = [preset.binary, ...preset.args].join(' ');
+            ctx.write(`  ${preset.installed ? '✓' : '·'} ${sanitizeDisplayText(preset.id).padEnd(16)} ${sanitizeDisplayText(preset.displayName)} (${sanitizeDisplayText(cmd)}) [${preset.installed ? 'installed' : 'missing'}]\n`);
+          }
         }
       },
     }),

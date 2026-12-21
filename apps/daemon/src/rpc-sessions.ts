@@ -21,7 +21,6 @@ import {
   type SessionEvent,
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
-import { ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
 import {
   applyContextEdits,
   CompactionManager,
@@ -74,7 +73,6 @@ import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './op
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const {
     dataDir,
-    options,
     secrets,
     sink,
     policy,
@@ -207,9 +205,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (p.turnInputParty !== undefined) {
           throw new Error('Forbidden: restricted principal cannot override turnInputParty');
         }
-      }
-      if (p.driverId === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
-        throw new Error(ANTIGRAVITY_TESTING_NOTE);
       }
       const requestedDriverId = p.driverId ?? sink.getSetting<DriverId>('drivers.default', 'native');
       assertDriverAllowedByManagedPolicy(requestedDriverId);
@@ -467,9 +462,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         throw new Error(
           `Cannot mutate worktreePath, driverId, or model while session "${p.sessionId}" has an active turn (status: "${existing.status}")`,
         );
-      }
-      if (p.driverId === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
-        throw new Error(ANTIGRAVITY_TESTING_NOTE);
       }
       if (p.driverId !== undefined) {
         assertDriverAllowedByManagedPolicy(p.driverId);
@@ -2158,7 +2150,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const caller = requestPrincipalStorage.getStore();
       const isPeerCaller = isPeerPrincipal(caller);
       const project = resolveTargetProject(p.targetProjectId, 'receive handed-off session');
-      const requestedDriver = p.driverId && p.driverId !== 'antigravity' ? p.driverId : undefined;
+      const requestedDriver = p.driverId;
       const effectiveDriver = requestedDriver ?? sink.getSetting<DriverId>('drivers.default', 'native');
       assertDriverAllowedByManagedPolicy(effectiveDriver);
       const secretVals = secretValuesProvider();

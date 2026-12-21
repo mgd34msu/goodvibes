@@ -1254,10 +1254,11 @@ export function ChatView(props: {
     }
   };
 
-  // Filter out paused Antigravity from quick-switch unless already active on the current session
-  const quickSwitchDrivers = DRIVER_IDS.filter(
-    (id) => id !== 'antigravity' || activeSession?.driverId === 'antigravity',
-  );
+  // Filter out paused drivers from quick-switch unless already active on the current session
+  const quickSwitchDrivers = DRIVER_IDS.filter((id) => {
+    const st = drivers.find((d) => d.id === id);
+    return !st?.e2eTestingPaused || activeSession?.driverId === id;
+  });
 
   const greeting = useMemo(() => {
     const hour = new Date().getHours();
@@ -2019,7 +2020,7 @@ export function ChatView(props: {
               >
                 {quickSwitchDrivers.map((id) => {
                   const st = drivers.find((d) => d.id === id);
-                  const badge = id === 'antigravity'
+                  const badge = st?.e2eTestingPaused
                     ? ' (paused)'
                     : st
                       ? ` (${st.installed ? (st.authenticated ? 'ready' : 'unauth') : 'missing'})`

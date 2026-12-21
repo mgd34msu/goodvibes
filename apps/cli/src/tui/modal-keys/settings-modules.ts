@@ -625,7 +625,7 @@ export function handleOnboardingModalKey(
       } else if (f.id === 'driver') {
         const allowed: readonly DriverId[] = tui.deps.sshActive
           ? ['native']
-          : DRIVER_IDS.filter((d) => d !== 'antigravity');
+          : DRIVER_IDS;
         const curIdx = allowed.indexOf(f.value as DriverId);
         fields[wm.selectedIndex] = { ...f, value: allowed[(curIdx + 1) % allowed.length]!, dirty: true, validationError: undefined };
       } else if (f.id === 'theme') {
@@ -661,7 +661,7 @@ export function handleOnboardingModalKey(
   } else if (ev.ctrl && ev.name === 's') {
     const allowedDrivers: readonly DriverId[] = tui.deps.sshActive
       ? ['native']
-      : DRIVER_IDS.filter((d) => d !== 'antigravity');
+      : DRIVER_IDS;
     const allowedThemes = ['auto', 'system', ...getAllTuiThemes(tui.dataDir).map((t) => t.id)];
     let firstInvalid: { readonly topicIdx: number; readonly fieldIdx: number; readonly label: string; readonly error: string } | null = null;
 

@@ -527,9 +527,6 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
     if (parsedDriver && !parsedDriver.success) {
       throw new Error(`Invalid driverId for remote delegate: "${req.driverId}"`);
     }
-    if (parsedDriver?.data === 'antigravity') {
-      throw new Error('Antigravity driver is paused for live execution pending ToS/AUP clarification');
-    }
     const effectiveDriver: DriverId = parsedDriver?.data ?? daemon.sink.getSetting<DriverId>('drivers.default', 'native');
     daemon.assertDriverAllowedByManagedPolicy(effectiveDriver);
 

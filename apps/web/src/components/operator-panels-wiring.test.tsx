@@ -182,13 +182,19 @@ describe('WebUI operator panels lazy loading & RPC wiring', () => {
     expect(src).not.toContain('dangerouslySetInnerHTML');
   });
 
-  test('CredentialsAndAcpPanel renders first-party ACP hints and wires ACP + credential pool RPCs', () => {
+  test('CredentialsAndAcpPanel renders first-party ACP hints, built-in ACP presets, and wires ACP + credential pool RPCs', () => {
     const html = renderToStaticMarkup(
       <CredentialsAndAcpPanel client={null} connected={false} onNotify={noop} />,
     );
     expect(html).toContain('gemini-cli');
     expect(html).toContain('aider');
     expect(html).toContain('goose');
+    expect(html).toContain('Built-in ACP Presets');
+    expect(html).toContain('cursor-agent');
+    expect(html).toContain('kiro-cli');
+    expect(html).toContain('pi-acp');
+    expect(html).toContain('claude-code-acp');
+    expect(html).toContain('Register Preset');
     expect(html).toContain('Provider Credential Rotation Pool');
     expect(html).toContain('type="password"');
 

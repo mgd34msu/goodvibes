@@ -1063,7 +1063,7 @@ export function InspectorPanels(props: {
                   value={delegateDriver}
                   onChange={(e) => setDelegateDriver(e.target.value as DriverId)}
                 >
-                  {DRIVER_IDS.filter((id) => id !== 'antigravity').map((id) => <option key={id} value={id}>{id}</option>)}
+                  {DRIVER_IDS.map((id) => <option key={id} value={id}>{id}</option>)}
                 </select>
                 <button
                   type="button"

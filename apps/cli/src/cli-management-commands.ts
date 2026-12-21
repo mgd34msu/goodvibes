@@ -25,7 +25,7 @@ import {
   type ShellSnapshot,
 } from '@goodvibes/contracts';
 import { acpConnectionParty, createAcpStdioHost } from '@goodvibes/driver-acp';
-import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
+import { discoverAcpPresets, resolveHarnessBinary, type DiscoveredAcpPreset, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
 import { detectContainmentCapabilities, stripDynamicLinkerEnv } from '@goodvibes/sandbox';
@@ -292,6 +292,8 @@ export async function handleDoctorCommand(input: {
   const dbDiagnostics = shouldCollectDbDiagnostics
     ? await collectDoctorDbDiagnostics(dataDir, discovery)
     : undefined;
+  const acpPresets = discoverAcpPresets();
+  const agyInstalled = Boolean(resolveHarnessBinary('agy'));
   const report = {
     version: CLI_VERSION,
     runtime: `bun ${Bun.version}`,
@@ -307,9 +309,18 @@ export async function handleDoctorCommand(input: {
       codex: Boolean(Bun.which('codex')),
       opencode: Boolean(Bun.which('opencode')),
       muse: Boolean(Bun.which('muse')),
-      acp: Boolean(Bun.which('acp')),
-      antigravity: 'paused (unit-tested locally only pending Google ToS/AUP clarification)',
+      acp: Boolean(Bun.which('acp')) || acpPresets.some((p) => p.installed),
+      antigravity: agyInstalled,
     },
+    acpPresets: acpPresets.map((p) => ({
+      id: p.id,
+      displayName: p.displayName,
+      description: p.description,
+      binary: p.binary,
+      args: p.args,
+      installed: p.installed,
+      binaryPath: p.binaryPath,
+    })),
     sandbox: {
       bwrap: Boolean(containmentCaps.bubblewrapPath),
       seatbelt: Boolean(containmentCaps.seatbeltPath),
@@ -324,12 +335,16 @@ export async function handleDoctorCommand(input: {
   if (parsed.output === 'json') {
     out(`${JSON.stringify(report, null, 2)}\n`);
   } else if (subView === 'routing') {
+    const presetSummary = acpPresets
+      .map((p) => `${p.id} (${p.installed ? 'installed' : 'missing'})`)
+      .join(', ');
     out([
       'Driver & Provider Routing:',
       '  Default unmapped providers: GoodVibes Native',
       `  Env-configured providers:   ${configuredProviders.length > 0 ? configuredProviders.join(', ') : '(none in process env; check encrypted store via `goodvibes auth`)'}`,
       `  CLI harnesses installed:    ${Object.entries(report.driversInstalled).filter(([, v]) => v === true).map(([k]) => k).join(', ')}`,
-      '  Antigravity (agy):          paused pending Google ToS/AUP clarification',
+      `  Antigravity (agy):          ${agyInstalled ? 'installed' : 'not installed'}`,
+      `  ACP presets:                ${presetSummary}`,
       '',
     ].join('\n'));
   } else if (subView === 'hooks') {
@@ -384,12 +399,16 @@ export async function handleDoctorCommand(input: {
       : dbDiagnostics.healthy
         ? `  Database:  ok (source=${dbDiagnostics.source}, journal=${sanitizeDisplayText(dbDiagnostics.journalMode ?? 'unknown')}${dbDiagnostics.synchronousMode ? `, sync=${sanitizeDisplayText(dbDiagnostics.synchronousMode)}` : ''}${dbDiagnostics.runtimeEpoch !== null && dbDiagnostics.runtimeEpoch !== undefined ? `, epoch=${dbDiagnostics.runtimeEpoch}` : ''})`
         : `  Database:  INTEGRITY ISSUE (${sanitizeDisplayText(dbDiagnostics.integrityWarning ?? dbDiagnostics.quickCheck ?? 'check failed')}; source=${dbDiagnostics.source}, journal=${sanitizeDisplayText(dbDiagnostics.journalMode ?? 'unknown')})`;
+    const acpPresetSummary = acpPresets
+      .map((p) => `${p.id}=${p.installed ? 'installed' : 'missing'}`)
+      .join(', ');
     const lines = [
       `GoodVibes Doctor (${report.version})`,
       `  Runtime:   ${report.runtime} (${report.platform})`,
       `  State dir: ${sanitizeDisplayText(report.stateDir)}`,
       `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : 'not running'}`,
       `  Providers: ${report.providersCount} built-in native providers (${configuredProviders.length} configured in env)`,
+      `  ACP presets: ${acpPresetSummary}`,
       `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}, landlock=${report.sandbox.landlock}, linuxCgroup=${report.sandbox.linuxCgroup} (preferred=${report.sandbox.preferredBackend})`,
       dbLine,
     ];
@@ -486,9 +505,18 @@ export async function handleDaemonManagementCommand(input: {
       return emitUsageError(`Unknown drivers subcommand "${sub}". Usage: goodvibes drivers [status|list]`, parsed.output, out, errOut);
     }
     const res = await client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
-    if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
+    const acpRes = await client.call<{ presets?: readonly DiscoveredAcpPreset[] }>('acp.agents.list', {}).catch(() => null);
+    const acpPresets = Array.isArray(acpRes?.presets) ? acpRes.presets : discoverAcpPresets();
+    if (parsed.output === 'json') { out(`${JSON.stringify({ ...res, acpPresets }, null, 2)}\n`); return 0; }
     for (const d of res.drivers) {
       out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName ?? d.id)}${d.authenticated ? ' [auth]' : ''}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
+    }
+    if (acpPresets.length > 0) {
+      out('\nACP Presets:\n');
+      for (const preset of acpPresets) {
+        const cmd = [preset.binary, ...preset.args].join(' ');
+        out(`${preset.installed ? '✓' : '·'} ${sanitizeDisplayText(preset.id).padEnd(16)} ${sanitizeDisplayText(preset.displayName)} (${sanitizeDisplayText(cmd)}) [${preset.installed ? 'installed' : 'missing'}]\n`);
+      }
     }
     return 0;
   }

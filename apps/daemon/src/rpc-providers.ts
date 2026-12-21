@@ -3,7 +3,6 @@ import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { DriverIdSchema, type DriverId, type ModuleContext, unrefTimer } from '@goodvibes/contracts';
-import { ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
 import { assertProviderDriverCompatible, type AgentDriver } from '@goodvibes/driver-core';
 import {
   BUILTIN_PROVIDERS,
@@ -211,7 +210,6 @@ export function registerProviderRpcs(
       forceRefresh: z.boolean().optional(),
     }),
     handler: async (p) => {
-      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
       assertDriverAllowedByManagedPolicy(p.driverId);
       const models = await harnessProviderService.getModels(p.driverId, {
         profileId: p.profileId,
@@ -230,7 +228,6 @@ export function registerProviderRpcs(
       profileId: z.string().min(1).optional(),
     }),
     handler: async (p) => {
-      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
       assertDriverAllowedByManagedPolicy(p.driverId);
       return harnessProviderService.authStatus(p.driverId, p.profileId);
     },
@@ -247,7 +244,6 @@ export function registerProviderRpcs(
       remote: z.boolean().optional(),
     }),
     handler: async (p) => {
-      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
       assertDriverAllowedByManagedPolicy(p.driverId);
       return harnessProviderService.startAuthLogin(p.driverId, {
         method: p.method,
@@ -266,7 +262,6 @@ export function registerProviderRpcs(
       flowId: z.string().min(1),
     }),
     handler: async (p) => {
-      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
       assertDriverAllowedByManagedPolicy(p.driverId);
       return { flow: harnessProviderService.getAuthFlow(p.driverId, p.flowId) ?? null };
     },
@@ -283,7 +278,6 @@ export function registerProviderRpcs(
       profileId: z.string().min(1).optional(),
     }),
     handler: async (p) => {
-      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
       assertDriverAllowedByManagedPolicy(p.driverId);
       return harnessProviderService.submitAuthCode(p.driverId, p.flowId, p.code, p.profileId);
     },
@@ -298,7 +292,6 @@ export function registerProviderRpcs(
       flowId: z.string().min(1),
     }),
     handler: async (p) => {
-      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
       assertDriverAllowedByManagedPolicy(p.driverId);
       return { cancelled: await harnessProviderService.cancelAuthLogin(p.driverId, p.flowId) };
     },
@@ -313,7 +306,6 @@ export function registerProviderRpcs(
       profileId: z.string().min(1).optional(),
     }),
     handler: async (p) => {
-      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
       assertDriverAllowedByManagedPolicy(p.driverId);
       return harnessProviderService.logoutAuth(p.driverId, p.profileId);
     },
@@ -2142,7 +2134,6 @@ export function registerProviderRpcs(
     description: 'Set the default driver for unmapped providers (recommended: native)',
     inputSchema: z.object({ driverId: DriverIdSchema }),
     handler: async (p) => {
-      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
       assertDriverAllowedByManagedPolicy(p.driverId);
       const next = engine.setDefaultDriver(p.driverId);
       notifySettingChanged('drivers.default', next);
@@ -2157,7 +2148,6 @@ export function registerProviderRpcs(
     description: 'Map a provider family (anthropic, openai, google, meta) to a concurrent CLI harness',
     inputSchema: z.object({ provider: z.string().min(1), driverId: DriverIdSchema }),
     handler: async (p) => {
-      if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
       assertDriverAllowedByManagedPolicy(p.driverId);
       const canonical = assertProviderDriverCompatible(p.provider, p.driverId);
       const next = engine.setProviderDriver(canonical, p.driverId);

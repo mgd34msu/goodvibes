@@ -623,9 +623,11 @@ export function SettingsModal(props: {
                       </select>
                     </div>
                   ))}
-                  <div className="gv-banner-warn">
-                    Antigravity (agy) is implemented behind AgentDriver, but live/E2E testing is paused until Google further clarifies its Terms of Service and Acceptable Use Policy.
-                  </div>
+                  {state.drivers.some((d) => d.e2eTestingPaused) && (
+                    <div className="gv-banner-warn">
+                      One or more CLI harnesses are currently paused by runtime policy.
+                    </div>
+                  )}
                 </div>
 
                 <div className="gv-card">

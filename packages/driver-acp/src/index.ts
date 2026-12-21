@@ -390,14 +390,15 @@ export class AcpAgentDriver implements AgentDriver {
       || acpConnectionParty(baseEnv).party === 'other';
     const isPlanMode = sessionOpts.permissionMode === 'plan';
     if (
-      !this.options.spawnImpl
+      this.id !== 'antigravity'
+      && !this.options.spawnImpl
       && !this.options.spawnContainedImpl
       && cmd.length > 0
       && isPausedAntigravityArgv(cmd, baseEnv, sessionOpts.cwd)
     ) {
       throw new AcpHostError(
         'spawn',
-        `Refusing to spawn paused Antigravity command "${cmd.join(' ').slice(0, 120)}" via ACP until Google clarifies its Terms of Service and Acceptable Use Policy.`,
+        `Refusing to spawn Antigravity command "${cmd.join(' ').slice(0, 120)}" via generic ACP driver; use the dedicated Antigravity driver instead.`,
       );
     }
 

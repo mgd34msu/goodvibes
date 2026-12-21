@@ -636,8 +636,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       }
 
       const parsedDriver = DriverIdSchema.safeParse(node.session.driverId);
-      const requestedDriver: DriverId | undefined =
-        parsedDriver.success && parsedDriver.data !== 'antigravity' ? parsedDriver.data : undefined;
+      const requestedDriver: DriverId | undefined = parsedDriver.success ? parsedDriver.data : undefined;
       const effectiveDriver: DriverId = requestedDriver ?? daemon.sink.getSetting<DriverId>('drivers.default', 'native');
       daemon.assertDriverAllowedByManagedPolicy(effectiveDriver);
 

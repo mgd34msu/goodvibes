@@ -19,6 +19,7 @@ import {
 import {
   BUN_DENO_BENIGN_SUB_BOOL_FLAGS,
   BUN_DENO_BENIGN_SUB_VALUE_FLAGS,
+  canDynamicWordBeFlag,
 } from './shell-ast/option-flag-specs.ts';
 
 export const AWK_POSIX_REGEX_PRECEDING_KEYWORDS: ReadonlySet<string> = new Set([
@@ -289,12 +290,12 @@ export function checkAwkArgs(
       positionalAt = at + 1;
       break;
     }
+    if (canDynamicWordBeFlag(word, built)) {
+      return { reachesProduct: true, reason: `awk uses dynamic option "${word}".` };
+    }
     if (!word.startsWith('-') || word === '-') {
       positionalAt = at;
       break;
-    }
-    if (built) {
-      return { reachesProduct: true, reason: `awk uses dynamic option "${word}".` };
     }
     if (word.startsWith('--')) {
       if (word === '--load' || word.startsWith('--load=')) {

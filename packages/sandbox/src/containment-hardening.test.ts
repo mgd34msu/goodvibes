@@ -2310,4 +2310,26 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     // Administrative `$` shares remain blocked even on remote servers
     expect(isDisallowedWindowsUncHostOrShare('fileserver.corp.example', 'C$')).toBe(true);
   });
+
+  test('matchesForbiddenSystemPath and assertSafeWorkspaceDir reject Windows trailing-dot, trailing-space, ADS, and .. traversal variants of system roots', () => {
+    for (const forbidden of [
+      'C:\\Windows.',
+      'C:\\Windows .',
+      'C:\\Windows.\\System32',
+      'C:\\Windows:stream',
+      'C:\\Program Files.',
+      'C:\\Program Files (x86).\\Foo',
+      'C:\\Users.',
+      'C:\\foo\\..\\Windows\\System32',
+      'C:\\Users\\alice\\..',
+      'C:\\foo\\..',
+    ]) {
+      expect(matchesForbiddenSystemPath(forbidden, true), `expected forbidden system path: ${forbidden}`).toBe(true);
+      expect(() => assertSafeWorkspaceDir(forbidden), `expected assertSafeWorkspaceDir to throw for: ${forbidden}`).toThrow(/system root/i);
+    }
+
+    // Benign Windows user project paths remain allowed
+    expect(matchesForbiddenSystemPath('C:\\Users\\alice\\project', true)).toBe(false);
+    expect(matchesForbiddenSystemPath('D:\\work\\repo', true)).toBe(false);
+  });
 });

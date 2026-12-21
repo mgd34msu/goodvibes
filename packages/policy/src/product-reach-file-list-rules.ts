@@ -1,9 +1,12 @@
 import {
+  inspectCurlWriteOutValue,
   inspectWgetExecuteDirective,
   matchesLongOpt,
   matchLongOpt,
 } from './shell-ast/fetch-write-flags.ts';
 import {
+  canDynamicWordBeAtList,
+  canDynamicWordBeFlag,
   CPIO_LONG_VALUE_FLAGS,
   CPIO_SAFE_BOOL_LONG_FLAGS,
   CPIO_SAFE_BOOL_SHORT_CHARS,
@@ -33,10 +36,10 @@ import {
   ZIP_SHORT_VALUE_CHARS,
 } from './shell-ast/option-flag-specs.ts';
 import { matchShortValueFlag } from './short-flag-paths.ts';
-import type { ProductReachResult } from './product-reach-paths.ts';
+import { shellPathCandidateReachesHomes, type ProductReachResult } from './product-reach-paths.ts';
 
-const CURL_SHORT_VALUE_FLAGS_OTHER_THAN_K: ReadonlySet<string> = new Set(
-  [...CURL_SHORT_VALUE_FLAGS].filter((ch) => ch !== 'K'),
+const CURL_SHORT_VALUE_FLAGS_OTHER_THAN_KW: ReadonlySet<string> = new Set(
+  [...CURL_SHORT_VALUE_FLAGS].filter((ch) => ch !== 'K' && ch !== 'w'),
 );
 const WGET_SHORT_VALUE_FLAGS_OTHER_THAN_I: ReadonlySet<string> = new Set(
   [...WGET_SHORT_VALUE_FLAGS].filter((ch) => ch !== 'i'),
@@ -59,6 +62,10 @@ export function checkFileListOrConfigReaderArgs(
   name: string,
   args: readonly string[],
   argBuiltFlags?: readonly boolean[],
+  cmdBase?: string,
+  homeDir?: string,
+  gvHomes?: readonly string[],
+  assignedValues?: ReadonlyMap<string, readonly string[]>,
 ): ProductReachResult | null {
   if (name === 'find') {
     for (let i = 0; i < args.length; i += 1) {
@@ -89,7 +96,7 @@ export function checkFileListOrConfigReaderArgs(
         break;
       }
       prevFlagCouldTakeValue = false;
-      if (argBuiltFlags?.[i] && a.startsWith('-')) {
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]))) {
         return { reachesProduct: true, reason: `Command "${name}" uses dynamic option "${a}".` };
       }
       if (!a.startsWith('-') || a === '-') continue;
@@ -125,6 +132,29 @@ export function checkFileListOrConfigReaderArgs(
   }
 
   if (name === 'curl') {
+    const checkCurlWriteOut = (val: string | undefined, valBuilt: boolean, flagLabel: string): ProductReachResult | null => {
+      if (val === undefined) {
+        return { reachesProduct: true, reason: `Command "curl" uses incomplete ${flagLabel} option.` };
+      }
+      const wo = inspectCurlWriteOutValue(val, valBuilt);
+      if (wo.failClosedReason) {
+        return {
+          reachesProduct: true,
+          reason: `Command "curl" writes via ${wo.failClosedReason}.`,
+        };
+      }
+      if (cmdBase && gvHomes && homeDir !== undefined) {
+        for (const t of wo.targets) {
+          if (shellPathCandidateReachesHomes(t.value, cmdBase, gvHomes, homeDir, false, t.built, assignedValues, true)) {
+            return {
+              reachesProduct: true,
+              reason: `Command "curl" ${flagLabel} target "${t.value}" reaches GoodVibes state.`,
+            };
+          }
+        }
+      }
+      return null;
+    };
     let prevFlagCouldTakeValue = false;
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
@@ -136,12 +166,24 @@ export function checkFileListOrConfigReaderArgs(
         break;
       }
       prevFlagCouldTakeValue = false;
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]))) {
+        return { reachesProduct: true, reason: `Command "curl" uses dynamic option "${a}".` };
+      }
       if (!a.startsWith('-') || a === '-') continue;
       if (a === '-K' || a === '--config' || a.startsWith('--config=') || a.startsWith('--expand-')) {
         return {
           reachesProduct: true,
           reason: `Command "curl" reads URLs/options dynamically via ${a}.`,
         };
+      }
+      if (a === '--write-out' || a.startsWith('--write-out=')) {
+        const isEq = a.startsWith('--write-out=');
+        const val = isEq ? a.slice('--write-out='.length) : args[i + 1];
+        const valBuilt = isEq ? Boolean(argBuiltFlags?.[i]) : Boolean(argBuiltFlags?.[i + 1]);
+        if (!isEq && i + 1 < args.length) i += 1;
+        const woHit = checkCurlWriteOut(val, valBuilt, a);
+        if (woHit) return woHit;
+        continue;
       }
       if (a.startsWith('--')) {
         if (!a.includes('=')) {
@@ -154,16 +196,25 @@ export function checkFileListOrConfigReaderArgs(
         continue;
       }
       if (a.length >= 2) {
-        if (matchShortValueFlag(a, args[i + 1], 'K', CURL_SHORT_VALUE_FLAGS_OTHER_THAN_K) !== undefined) {
-          return {
-            reachesProduct: true,
-            reason: `Command "curl" reads URLs/options dynamically via ${a}.`,
-          };
-        }
-        // Advance past separate value of other curl short value flags (e.g. `-H`, `-d`, `-u`, `-A`) so their value isn't misparsed.
+        // Advance past separate value of curl short value flags (e.g. `-H`, `-d`, `-u`, `-A`) while catching `-K` and `-w`.
         for (let pos = 1; pos < a.length; pos += 1) {
           const ch = a[pos]!;
-          if (CURL_SHORT_VALUE_FLAGS_OTHER_THAN_K.has(ch)) {
+          if (ch === 'K') {
+            return {
+              reachesProduct: true,
+              reason: `Command "curl" reads URLs/options dynamically via ${a}.`,
+            };
+          }
+          if (ch === 'w') {
+            const attached = a.slice(pos + 1);
+            const val = attached.length > 0 ? attached : args[i + 1];
+            const valBuilt = attached.length > 0 ? Boolean(argBuiltFlags?.[i]) : Boolean(argBuiltFlags?.[i + 1]);
+            if (attached.length === 0 && i + 1 < args.length) i += 1;
+            const woHit = checkCurlWriteOut(val, valBuilt, '-w');
+            if (woHit) return woHit;
+            break;
+          }
+          if (CURL_SHORT_VALUE_FLAGS_OTHER_THAN_KW.has(ch)) {
             if (pos === a.length - 1 && i + 1 < args.length) i += 1;
             break;
           }
@@ -189,7 +240,7 @@ export function checkFileListOrConfigReaderArgs(
         break;
       }
       prevFlagCouldTakeValue = false;
-      if (argBuiltFlags?.[i] && a.startsWith('-')) {
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]))) {
         return { reachesProduct: true, reason: `Command "wget" uses dynamic option "${a}".` };
       }
       if (!a.startsWith('-') || a === '-') continue;
@@ -288,7 +339,7 @@ export function checkFileListOrConfigReaderArgs(
         break;
       }
       prevFlagCouldTakeValue = false;
-      if (argBuiltFlags?.[i] && a.startsWith('-')) {
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]))) {
         return { reachesProduct: true, reason: `Command "cpio" uses dynamic option "${a}".` };
       }
       if (!a.startsWith('-') || a === '-') continue;
@@ -347,7 +398,7 @@ export function checkFileListOrConfigReaderArgs(
         break;
       }
       prevFlagCouldTakeValue = false;
-      if (argBuiltFlags?.[i] && a.startsWith('-')) {
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]))) {
         return { reachesProduct: true, reason: `Command "zip" uses dynamic option "${a}".` };
       }
       if (!a.startsWith('-') || a === '-') continue;
@@ -385,7 +436,26 @@ export function checkFileListOrConfigReaderArgs(
   }
 
   if (name === '7z' || name === '7za' || name === '7zz' || name === 'jar') {
-    for (const a of args) {
+    let afterDoubleDash = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i]!;
+      const built = Boolean(argBuiltFlags?.[i]);
+      if (!afterDoubleDash && a === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (canDynamicWordBeAtList(a, built)) {
+        return {
+          reachesProduct: true,
+          reason: `Command "${name}" uses dynamic list-file operand "${a}".`,
+        };
+      }
+      if (!afterDoubleDash && canDynamicWordBeFlag(a, built)) {
+        return {
+          reachesProduct: true,
+          reason: `Command "${name}" uses dynamic option "${a}".`,
+        };
+      }
       if (a.startsWith('@') && a.length > 1) {
         return {
           reachesProduct: true,

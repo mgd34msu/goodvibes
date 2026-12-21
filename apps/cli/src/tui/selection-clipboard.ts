@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
@@ -378,10 +378,33 @@ export class BookmarkStore {
   }
 
   private save(data: BookmarkFileShape): void {
-    mkdirSync(dirname(this.indexFilePath), { recursive: true, mode: 0o700 });
+    const parentDir = dirname(this.indexFilePath);
+    try {
+      const dirSt = lstatSync(parentDir);
+      if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+        throw new Error(`Refusing symlink or non-directory bookmarks dir at ${parentDir}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+    try {
+      const fileSt = lstatSync(this.indexFilePath);
+      if (fileSt.isSymbolicLink() || fileSt.isDirectory()) {
+        throw new Error(`Refusing to overwrite symlink or directory at ${this.indexFilePath}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
     const tmp = `${this.indexFilePath}.tmp.${process.pid}.${randomUUID()}`;
-    writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-    renameSync(tmp, this.indexFilePath);
+    try {
+      writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      try { chmodSync(tmp, 0o600); } catch { /* ignore on win32 */ }
+      renameSync(tmp, this.indexFilePath);
+    } catch (err) {
+      try { unlinkSync(tmp); } catch { /* ignore cleanup error */ }
+      throw err;
+    }
   }
 
   list(): readonly BookmarkRecord[] {
@@ -420,11 +443,33 @@ export class BookmarkStore {
     const safeExt = /^[a-z0-9]{1,8}$/i.test(ext) ? ext.toLowerCase() : 'txt';
     const sanitized = redactLocalText(rawContent);
     const slug = createHash('sha256').update(key ?? sanitized).digest('hex').slice(0, 12);
+    try {
+      const dirSt = lstatSync(this.savedDir);
+      if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+        throw new Error(`Refusing symlink or non-directory saved dir at ${this.savedDir}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
     mkdirSync(this.savedDir, { recursive: true, mode: 0o700 });
     const outPath = join(this.savedDir, `block-${slug}.${safeExt}`);
+    try {
+      const outSt = lstatSync(outPath);
+      if (outSt.isSymbolicLink() || outSt.isDirectory()) {
+        throw new Error(`Refusing to overwrite symlink or directory at ${outPath}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
     const tmpPath = `${outPath}.tmp.${process.pid}.${randomUUID()}`;
-    writeFileSync(tmpPath, sanitized, { mode: 0o600 });
-    renameSync(tmpPath, outPath);
+    try {
+      writeFileSync(tmpPath, sanitized, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      try { chmodSync(tmpPath, 0o600); } catch { /* ignore on win32 */ }
+      renameSync(tmpPath, outPath);
+    } catch (err) {
+      try { unlinkSync(tmpPath); } catch { /* ignore cleanup error */ }
+      throw err;
+    }
     if (key) {
       const data = this.load();
       const idx = data.items.findIndex((i) => i.key === key);

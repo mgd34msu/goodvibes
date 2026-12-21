@@ -593,6 +593,130 @@ describe('MobilePhoneNodeBridge & Live Activity state', () => {
     detachFailing();
   });
 
+  test('rejects untargeted phone.command/node.dispatch and blocks capability execution on post-confirmAsk expiry or bridge detach', async () => {
+    let now = 1_700_000_100_000;
+    let cameraCalls = 0;
+    let locationCalls = 0;
+    const rpcCalls: Array<{ method: string; params: unknown }> = [];
+    const listeners = new Set<(env: unknown) => void>();
+
+    // 1. Untargeted commands (missing deviceId) must return null and never invoke capabilities
+    const untargetedBridge = new MobilePhoneNodeBridge({
+      deviceId: 'dev_mobile_strict',
+      initialGrants: { camera: 'allow', location: 'allow' },
+      nowFn: () => now,
+      capabilities: {
+        captureCamera: async () => {
+          cameraCalls += 1;
+          return { photo: 'ok' };
+        },
+        getLocation: async () => {
+          locationCalls += 1;
+          return { latitude: 1, longitude: 2 };
+        },
+      },
+    });
+    expect(
+      await untargetedBridge.executeCommand({
+        eventType: 'phone.command',
+        commandId: 'phcmd_untargeted_1',
+        command: 'camera.capture',
+        capability: 'camera',
+      }),
+    ).toBeNull();
+    expect(
+      await untargetedBridge.executeCommand({
+        eventType: 'node.dispatch',
+        commandId: 'phcmd_untargeted_2',
+        command: 'location.get',
+        capability: 'location',
+      }),
+    ).toBeNull();
+    expect(cameraCalls).toBe(0);
+    expect(locationCalls).toBe(0);
+
+    // 2. Command expiring while confirmAsk is pending fails closed without invoking capability
+    let resolveConfirmExpiry: ((approved: boolean) => void) | undefined;
+    const expiryBridge = new MobilePhoneNodeBridge({
+      deviceId: 'dev_mobile_expiry',
+      initialGrants: { location: 'ask' },
+      nowFn: () => now,
+      confirmAsk: () => new Promise<boolean>((resolve) => {
+        resolveConfirmExpiry = resolve;
+      }),
+      capabilities: {
+        getLocation: async () => {
+          locationCalls += 1;
+          return { latitude: 10, longitude: 20 };
+        },
+      },
+    });
+    const expiryPromise = expiryBridge.executeCommand({
+      eventType: 'phone.command',
+      commandId: 'phcmd_expire_in_ask',
+      deviceId: 'dev_mobile_expiry',
+      command: 'location.get',
+      capability: 'location',
+      expiresAtMs: now + 5_000,
+    });
+    await Promise.resolve();
+    now += 10_000;
+    resolveConfirmExpiry?.(true);
+    const expiryResult = await expiryPromise;
+    expect(expiryResult?.ok).toBe(false);
+    expect(expiryResult?.error).toMatch(/expired/i);
+    expect(locationCalls).toBe(0);
+
+    // 3. Detaching bridge while confirmAsk is pending suppresses BOTH capability invocation AND phone.commandResult RPC
+    let resolveConfirmDetach: ((approved: boolean) => void) | undefined;
+    const client: MobilePhoneNodeClient = {
+      subscribeEvents(fn) {
+        listeners.add(fn);
+        return () => { listeners.delete(fn); };
+      },
+      async call<TResult = unknown>(method: string, params?: unknown): Promise<TResult> {
+        rpcCalls.push({ method, params });
+        return { ok: true } as TResult;
+      },
+    };
+    const detachBridge = new MobilePhoneNodeBridge({
+      deviceId: 'dev_mobile_detach',
+      initialGrants: { camera: 'ask' },
+      nowFn: () => now,
+      confirmAsk: () => new Promise<boolean>((resolve) => {
+        resolveConfirmDetach = resolve;
+      }),
+      capabilities: {
+        captureCamera: async () => {
+          cameraCalls += 1;
+          return { photo: 'should-not-run' };
+        },
+      },
+    });
+    const detach = detachBridge.attach(client, { drainOnAttach: false });
+    for (const fn of listeners) {
+      fn({
+        seq: 1,
+        ts: now,
+        event: {
+          type: 'phone.command',
+          commandId: 'phcmd_detach_in_ask',
+          deviceId: 'dev_mobile_detach',
+          command: 'camera.capture',
+          expiresAtMs: now + 60_000,
+        },
+      });
+    }
+    await Promise.resolve();
+    detach();
+    resolveConfirmDetach?.(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(cameraCalls).toBe(0);
+    expect(rpcCalls.filter((c) => c.method === 'phone.commandResult')).toHaveLength(0);
+  });
+
   test('formats Live Activity turn-progress state across turn and approval lifecycle events', () => {
     let clock = 1_700_000_000_000;
     let activity = formatLiveActivityState({

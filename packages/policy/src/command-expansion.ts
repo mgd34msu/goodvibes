@@ -29,6 +29,11 @@ import {
   walkShellCommand,
   type WalkedProgram,
 } from './shell-ast/index.ts';
+import {
+  canDynamicWordBeFlag,
+  GIT_READONLY_SAFE_BOOL_LONG_FLAGS,
+  GIT_READONLY_SAFE_BOOL_SHORT_CHARS,
+} from './shell-ast/option-flag-specs.ts';
 import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
 
@@ -449,6 +454,7 @@ const UNSAFE_RG_FLAG_TAIL_RE = /\s--pre(?:-glob)?(?:=|\s|$)/;
 const UNSAFE_GIT_LONG_FLAG_SPECS: ReadonlyArray<readonly [string, number]> = [
   ['--output', 5],
   ['--ext-diff', 6],
+  ['--textconv', 6],
   ['--open-files-in-pager', 6],
   ['--sendmail-cmd', 6],
   ['--to-cmd', 5],
@@ -475,18 +481,40 @@ function hasUnsafeGitFlagInLine(cmd: string): boolean {
     const tokens = line.trim().split(/\s+/).filter(Boolean);
     const gitIdx = tokens.findIndex((t) => basename(t) === 'git');
     if (gitIdx < 0) continue;
+    let prevFlagCouldTakeValue = false;
     for (let i = gitIdx + 1; i < tokens.length; i += 1) {
-      const tok = tokens[i]!;
-      if (tok === '--') break;
+      const rawTok = tokens[i]!;
+      const tok = rawTok.replace(/^["']|["']$/g, '');
+      if (tok === '--') {
+        if (prevFlagCouldTakeValue) {
+          prevFlagCouldTakeValue = false;
+          continue;
+        }
+        break;
+      }
+      prevFlagCouldTakeValue = false;
+      if (canDynamicWordBeFlag(rawTok, /[$`\\]/.test(rawTok))) {
+        return true;
+      }
       if (!tok.startsWith('-') || tok === '-') continue;
       if (tok.startsWith('--')) {
         if (UNSAFE_GIT_LONG_FLAG_SPECS.some(([full, min]) => matchesLongOpt(tok, full, min))) {
           return true;
         }
+        if (!tok.includes('=') && !GIT_READONLY_SAFE_BOOL_LONG_FLAGS.has(tok)) {
+          prevFlagCouldTakeValue = true;
+        }
         continue;
       }
       if (tok === '-c' || tok.startsWith('-c') || /^-[A-Za-z0-9]*O/.test(tok)) {
         return true;
+      }
+      for (let j = 1; j < tok.length; j += 1) {
+        const ch = tok[j]!;
+        if (!GIT_READONLY_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+          if (j === tok.length - 1) prevFlagCouldTakeValue = true;
+          break;
+        }
       }
     }
   }

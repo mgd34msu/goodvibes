@@ -24,6 +24,7 @@ import {
   REDIRECT_FD_PREFIX_RE,
   stripRedirectFdPrefix,
   walkShellCommand,
+  type ShellWord,
 } from './shell-ast/index.ts';
 import type { PolicyRequest } from './policy-types.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
@@ -36,29 +37,23 @@ import {
   expandCurlBlockTargets,
   extractSshLogWriteTargets,
   extractUrlBasename,
-  GIT_CONFIG_BOOL_LONG_FLAGS,
-  GIT_CONFIG_MUTATING_LONG_SPECS,
-  GIT_CONFIG_READONLY_LONG_SPECS,
-  GIT_CONFIG_VALUE_LONG_SPECS,
   inspectCurlWriteOutValue,
   inspectWgetExecuteDirective,
   matchCurlFailClosedFlag,
   matchCurlSideOutputLongOpt,
   matchWgetFailClosedFlag,
   matchWgetSideOutputLongOpt,
-  PATCH_LONG_VALUE_SPECS,
-  PATCH_SAFE_BOOL_LONG_FLAGS,
-  PATCH_SAFE_BOOL_SHORT_CHARS,
-  PATCH_SHORT_VALUE_FLAGS,
-  TAR_MUTATION_BOOL_LONG_FLAGS,
-  TAR_MUTATION_SHORT_VALUE_CHARS,
-  TAR_MUTATION_VAL_LONG_FLAGS,
   WGET_LONG_VALUE_FLAGS,
   WGET_SAFE_BOOL_LONG_FLAGS,
   WGET_SAFE_BOOL_SHORT_CHARS,
   WGET_SHORT_VALUE_FLAGS,
-} from './run-by-itself-fetch-flags.ts';
+} from './shell-ast/fetch-write-flags.ts';
 import {
+  canDynamicWordBeFlag,
+  PATCH_LONG_VALUE_SPECS,
+  PATCH_SAFE_BOOL_LONG_FLAGS,
+  PATCH_SAFE_BOOL_SHORT_CHARS,
+  PATCH_SHORT_VALUE_FLAGS,
   SORT_LONG_VALUE_FLAGS,
   SORT_SAFE_BOOL_LONG_FLAGS,
   SORT_SAFE_BOOL_SHORT_CHARS,
@@ -66,172 +61,72 @@ import {
 } from './shell-ast/option-flag-specs.ts';
 
 
+const TAR_MUTATION_SHORT_VALUE_CHARS: ReadonlySet<string> = new Set([
+  'f', 'T', 'X', 'b', 'V', 'L', 'F', 'K', 'N', 'H', 'g', 'I',
+]);
+const TAR_MUTATION_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--gzip', '--gunzip', '--ungzip', '--bzip2', '--xz', '--lzip', '--lzma', '--lzop', '--zstd',
+  '--auto-compress', '--no-auto-compress', '--compress', '--uncompress', '--verbose',
+  '--preserve-permissions', '--same-permissions', '--same-owner', '--no-same-owner',
+  '--no-same-permissions', '--numeric-owner', '--keep-old-files', '--skip-old-files',
+  '--overwrite', '--unlink-first', '--recursive-unlink', '--remove-files', '--dereference',
+  '--hard-dereference', '--one-file-system', '--sparse', '--to-stdout', '--force-local',
+  '--help', '--version',
+]);
+const TAR_MUTATION_VAL_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--exclude', '--exclude-from', '--files-from', '--strip-components', '--strip',
+  '--transform', '--xform', '--format', '--blocking-factor', '--record-size',
+  '--tape-length', '--label', '--newer', '--after-date', '--newer-mtime', '--mtime',
+  '--owner', '--group', '--mode', '--sort', '--quoting-style', '--add-file',
+  '--starting-file', '--listed-incremental', '--level', '--suffix', '--warning',
+]);
+
+const GIT_CONFIG_READONLY_LONG_SPECS: ReadonlyArray<readonly [string, number]> = [
+  ['--list', 4],
+  ['--get', 4],
+  ['--get-all', 4],
+  ['--get-regexp', 4],
+  ['--get-urlmatch', 4],
+  ['--get-color', 4],
+  ['--get-colorbool', 4],
+  ['--help', 3],
+];
+const GIT_CONFIG_MUTATING_LONG_SPECS: ReadonlyArray<readonly [string, number]> = [
+  ['--add', 4],
+  ['--replace-all', 5],
+  ['--unset', 4],
+  ['--unset-all', 8],
+  ['--rename-section', 5],
+  ['--remove-section', 5],
+  ['--edit', 3],
+];
+const GIT_CONFIG_VALUE_LONG_SPECS: ReadonlyArray<readonly [string, number]> = [
+  ['--file', 4],
+  ['--blob', 4],
+  ['--type', 3],
+  ['--default', 3],
+  ['--comment', 3],
+  ['--value', 3],
+  ['--url', 4],
+  ['--get-color', 10],
+  ['--get-colorbool', 10],
+  ['--get-urlmatch', 10],
+];
+const GIT_CONFIG_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--global', '--system', '--local', '--worktree', '--list', '--get', '--get-all',
+  '--get-regexp', '--null', '--includes', '--no-includes', '--show-origin',
+  '--show-scope', '--name-only', '--fixed-value', '--bool', '--int',
+  '--bool-or-int', '--path', '--expiry-date', '--help',
+]);
+
 const RUN_BY_ITSELF_WRITER_PROGS: ReadonlySet<string> = new Set([
   'tee', 'cp', 'mv', 'install', 'ln', 'touch', 'dd', 'sed', 'gsed', 'sort', 'sponge', 'curl', 'wget', 'rsync', 'patch', 'crontab',
   'tar', 'gtar', 'bsdtar', 'unzip', 'git', 'ssh', 'slogin', 'autossh',
 ]);
 
 
-function extractSedWriteTargets(script: string): string[] {
-  const targets: string[] = [];
-  const len = script.length;
-  let i = 0;
-
-  const skipWs = (): void => {
-    while (i < len && (script[i] === ' ' || script[i] === '\t')) i += 1;
-  };
-
-  const skipDelimited = (delim: string): void => {
-    while (i < len) {
-      const ch = script[i]!;
-      if (ch === '\\' && i + 1 < len) {
-        i += 2;
-        continue;
-      }
-      if (ch === '[') {
-        i += 1;
-        if (i < len && script[i] === '^') i += 1;
-        if (i < len && script[i] === ']') i += 1;
-        while (i < len && script[i] !== ']') {
-          if (script[i] === '\\' && i + 1 < len) i += 2;
-          else i += 1;
-        }
-        if (i < len) i += 1;
-        continue;
-      }
-      if (ch === delim) {
-        i += 1;
-        return;
-      }
-      i += 1;
-    }
-  };
-
-  const skipAddress = (): void => {
-    for (let addrPart = 0; addrPart < 2; addrPart += 1) {
-      skipWs();
-      if (i >= len) return;
-      const ch = script[i]!;
-      if (ch === '/' || (ch === '\\' && i + 1 < len)) {
-        const delim = ch === '\\' ? script[++i]! : '/';
-        i += 1;
-        skipDelimited(delim);
-      } else if (ch === '$') {
-        i += 1;
-      } else if (ch >= '0' && ch <= '9') {
-        while (i < len && script[i]! >= '0' && script[i]! <= '9') i += 1;
-        if (i < len && script[i] === '~') {
-          i += 1;
-          while (i < len && script[i]! >= '0' && script[i]! <= '9') i += 1;
-        }
-      } else if (addrPart === 1 && (ch === '+' || ch === '~')) {
-        i += 1;
-        while (i < len && script[i]! >= '0' && script[i]! <= '9') i += 1;
-      } else {
-        break;
-      }
-      skipWs();
-      if (addrPart === 0 && i < len && script[i] === ',') {
-        i += 1;
-        continue;
-      }
-      break;
-    }
-    skipWs();
-    while (i < len && script[i] === '!') {
-      i += 1;
-      skipWs();
-    }
-  };
-
-  while (i < len) {
-    skipWs();
-    if (i >= len) break;
-    const ch0 = script[i]!;
-    if (ch0 === ';' || ch0 === '\n' || ch0 === '\r' || ch0 === '{' || ch0 === '}') {
-      i += 1;
-      continue;
-    }
-    if (ch0 === '#') {
-      const nl = script.indexOf('\n', i);
-      i = nl >= 0 ? nl + 1 : len;
-      continue;
-    }
-
-    skipAddress();
-    if (i >= len) break;
-    const cmd = script[i]!;
-    if (cmd === '{' || cmd === '}' || cmd === ';' || cmd === '\n' || cmd === '\r') {
-      i += 1;
-      continue;
-    }
-    if (cmd === 'w' || cmd === 'W') {
-      i += 1;
-      skipWs();
-      const start = i;
-      while (i < len && script[i] !== '\n' && script[i] !== '\r' && script[i] !== ';' && script[i] !== '}') {
-        i += 1;
-      }
-      const target = script.slice(start, i).trim();
-      if (target) targets.push(target);
-      continue;
-    }
-    if (cmd === 's') {
-      i += 1;
-      if (i < len && script[i] !== '\n' && script[i] !== '\r') {
-        const delim = script[i]!;
-        i += 1;
-        skipDelimited(delim);
-        while (i < len) {
-          if (script[i] === '\\' && i + 1 < len) {
-            i += 2;
-            continue;
-          }
-          if (script[i] === delim) {
-            i += 1;
-            break;
-          }
-          i += 1;
-        }
-        while (i < len && script[i] !== '\n' && script[i] !== '\r' && script[i] !== ';' && script[i] !== '}') {
-          const f = script[i]!;
-          if (f === 'w' || f === 'W') {
-            i += 1;
-            skipWs();
-            const start = i;
-            while (i < len && script[i] !== '\n' && script[i] !== '\r' && script[i] !== ';' && script[i] !== '}') {
-              i += 1;
-            }
-            const target = script.slice(start, i).trim();
-            if (target) targets.push(target);
-            break;
-          }
-          i += 1;
-        }
-      }
-      continue;
-    }
-    if (cmd === 'y') {
-      i += 1;
-      if (i < len && script[i] !== '\n' && script[i] !== '\r') {
-        const delim = script[i]!;
-        i += 1;
-        for (let part = 0; part < 2; part += 1) {
-          while (i < len) {
-            if (script[i] === '\\' && i + 1 < len) { i += 2; continue; }
-            if (script[i] === delim) { i += 1; break; }
-            i += 1;
-          }
-        }
-      }
-      continue;
-    }
-    i += 1;
-    while (i < len && script[i] !== '\n' && script[i] !== '\r' && script[i] !== ';' && script[i] !== '}') {
-      i += 1;
-    }
-  }
-  return targets;
+function extractSedWriteTargets(script: string): readonly string[] {
+  return analyzeSedScript(script).writeFiles;
 }
 
 const CP_MV_LN_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set(['S']);
@@ -260,8 +155,11 @@ export function detectRunByItselfMutation(
     }
   }
 
-  if (allRawCommands.length > 0 && !allCommandsReadOnly) {
-    for (const rawCmd of allRawCommands) {
+  const cmdsToInspect = allCommandsReadOnly
+    ? allRawCommands.filter((c) => /\bgit\b/.test(c) && /--out/i.test(c))
+    : allRawCommands;
+  if (cmdsToInspect.length > 0) {
+    for (const rawCmd of cmdsToInspect) {
       for (const startCwd of candidateCwds) {
         const walked = walkShellCommand(rawCmd, { cwd: startCwd, readScripts: true });
         const assignedMap = buildShellAssignedVarMap(
@@ -309,6 +207,22 @@ export function detectRunByItselfMutation(
             continue;
           }
           const p = prog.program;
+          const isDynamicOption = (rawArg: string, word: ShellWord | undefined, built: boolean): boolean => {
+            if (!canDynamicWordBeFlag(rawArg, built)) return false;
+            const exp = expandShellAssignedVars(rawArg, assignedMap, homeDir, cwd);
+            if (
+              exp.truncated
+              || exp.hasOpaqueAssignedVar
+              || exp.hasUnresolvedVar
+              || exp.hasUnsupportedExpansion
+              || Boolean(word?.truncated)
+              || (word?.substitutions.length ?? 0) > 0
+              || exp.values.length === 0
+            ) {
+              return true;
+            }
+            return exp.values.some((v) => v.startsWith('-') && v !== '-');
+          };
           const writeTargets: Array<{ readonly value: string; readonly built: boolean }> = [];
           const pushTarget = (value: string, built = false): void => {
             writeTargets.push({ value, built });
@@ -365,6 +279,9 @@ export function detectRunByItselfMutation(
                 continue;
               }
               prevSedFlagCouldTakeValue = false;
+              if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
+                return `${p} uses dynamic option "${a}"`;
+              }
               if (afterDoubleDash || !a.startsWith('-') || a === '-') {
                 positionalArgs.push({ value: a, built });
                 continue;
@@ -515,9 +432,6 @@ export function detectRunByItselfMutation(
                 if (sedAnalysis.hasExec) {
                   return `${p} shell execution (e / s///e)`;
                 }
-                for (const target of sedAnalysis.writeFiles) {
-                  pushTarget(target, scriptEntry.built);
-                }
                 for (const target of extractSedWriteTargets(script)) {
                   pushTarget(target, scriptEntry.built);
                 }
@@ -538,6 +452,9 @@ export function detectRunByItselfMutation(
                 break;
               }
               prevSortFlagCouldTakeValue = false;
+              if (isDynamicOption(a, prog.words[i + 1], built)) {
+                return `sort uses dynamic option "${a}"`;
+              }
               const sortOutOpt = matchLongOpt(a, '--output', 3);
               if (a === '-o' || (sortOutOpt !== null && !sortOutOpt.hasEq)) {
                 if (prog.args[i + 1] !== undefined) {
@@ -585,6 +502,9 @@ export function detectRunByItselfMutation(
               const a = prog.args[i]!;
               const built = Boolean(prog.words[i + 1]?.built);
               if (!afterDoubleDash && a === '--') { afterDoubleDash = true; continue; }
+              if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
+                return `sponge uses dynamic option "${a}"`;
+              }
               if (!afterDoubleDash && a.startsWith('-') && a.length > 1) continue;
               pushTarget(a, built);
             }
@@ -594,8 +514,15 @@ export function detectRunByItselfMutation(
             let gitSub: string | undefined;
             let gitSubAction: string | undefined;
             let gitSubIdx = -1;
+            let gitDirPrefix: { readonly value: string; readonly built: boolean } | undefined;
             let afterDoubleDash = false;
             let prevGitFlagCouldTakeValue = false;
+            const pushGitTarget = (target: string, targetBuilt: boolean): void => {
+              pushTarget(target, targetBuilt);
+              if (gitDirPrefix !== undefined && !isAbsolute(target) && !target.startsWith('~') && !target.startsWith('$HOME') && !target.startsWith('${HOME}')) {
+                pushTarget(join(gitDirPrefix.value, target), gitDirPrefix.built || targetBuilt);
+              }
+            };
             for (let i = 0; i < prog.args.length; i += 1) {
               const a = prog.args[i]!;
               const built = Boolean(prog.words[i + 1]?.built);
@@ -608,8 +535,27 @@ export function detectRunByItselfMutation(
                 break;
               }
               prevGitFlagCouldTakeValue = false;
+              if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
+                return `git uses dynamic option "${a}"`;
+              }
               if (gitSub === undefined) {
-                if (a === '-C' || a === '-c' || a === '--git-dir' || a === '--work-tree' || a === '--namespace' || a === '--config-env' || a === '--attr-source') {
+                if (a === '-C' && prog.args[i + 1] !== undefined) {
+                  const nextIdx = ++i;
+                  const dirVal = prog.args[nextIdx]!;
+                  const dirBuilt = Boolean(prog.words[nextIdx + 1]?.built);
+                  gitDirPrefix = gitDirPrefix && !isAbsolute(dirVal) && !dirVal.startsWith('~')
+                    ? { value: join(gitDirPrefix.value, dirVal), built: gitDirPrefix.built || dirBuilt }
+                    : { value: dirVal, built: dirBuilt };
+                  continue;
+                }
+                if (!a.startsWith('--') && a.startsWith('-C') && a.length > 2) {
+                  const dirVal = a.slice(2);
+                  gitDirPrefix = gitDirPrefix && !isAbsolute(dirVal) && !dirVal.startsWith('~')
+                    ? { value: join(gitDirPrefix.value, dirVal), built: gitDirPrefix.built || built }
+                    : { value: dirVal, built };
+                  continue;
+                }
+                if (a === '-c' || a === '--git-dir' || a === '--work-tree' || a === '--namespace' || a === '--config-env' || a === '--attr-source') {
                   if (prog.args[i + 1] !== undefined) i += 1;
                   continue;
                 }
@@ -624,15 +570,27 @@ export function detectRunByItselfMutation(
               const gitOutOpt = matchLongOpt(a, '--output', 5);
               if (gitOutOpt !== null && !gitOutOpt.hasEq && prog.args[i + 1] !== undefined) {
                 const nextIdx = ++i;
-                pushTarget(prog.args[nextIdx]!, Boolean(prog.words[nextIdx + 1]?.built));
+                pushGitTarget(prog.args[nextIdx]!, Boolean(prog.words[nextIdx + 1]?.built));
               } else if (gitOutOpt !== null && gitOutOpt.hasEq) {
                 const target = gitOutOpt.eqValue ?? '';
-                if (target) pushTarget(target, built);
-              } else if (gitSub === 'archive' && !a.startsWith('--') && /^-[a-zA-Z0-9]*o$/.test(a) && prog.args[i + 1] !== undefined) {
+                if (target) pushGitTarget(target, built);
+              } else if (gitSub === 'bundle' && a === 'create' && prog.args[i + 1] !== undefined) {
                 const nextIdx = ++i;
-                pushTarget(prog.args[nextIdx]!, Boolean(prog.words[nextIdx + 1]?.built));
-              } else if (gitSub === 'archive' && !a.startsWith('--') && /^-[a-zA-Z0-9]*o(.+)$/.test(a)) {
-                pushTarget(/^-[a-zA-Z0-9]*o(.+)$/.exec(a)![1]!, built);
+                pushGitTarget(prog.args[nextIdx]!, Boolean(prog.words[nextIdx + 1]?.built));
+              } else if (gitSub === 'format-patch' && matchLongOpt(a, '--output-directory', 9) !== null) {
+                const fpDirOpt = matchLongOpt(a, '--output-directory', 9)!;
+                if (fpDirOpt.hasEq) {
+                  const target = fpDirOpt.eqValue ?? '';
+                  if (target) pushGitTarget(target, built);
+                } else if (prog.args[i + 1] !== undefined) {
+                  const nextIdx = ++i;
+                  pushGitTarget(prog.args[nextIdx]!, Boolean(prog.words[nextIdx + 1]?.built));
+                }
+              } else if ((gitSub === 'archive' || gitSub === 'format-patch') && !a.startsWith('--') && /^-[a-zA-Z0-9]*o$/.test(a) && prog.args[i + 1] !== undefined) {
+                const nextIdx = ++i;
+                pushGitTarget(prog.args[nextIdx]!, Boolean(prog.words[nextIdx + 1]?.built));
+              } else if ((gitSub === 'archive' || gitSub === 'format-patch') && !a.startsWith('--') && /^-[a-zA-Z0-9]*o(.+)$/.test(a)) {
+                pushGitTarget(/^-[a-zA-Z0-9]*o(.+)$/.exec(a)![1]!, built);
               } else if (a.startsWith('-') && a !== '-' && !a.includes('=')) {
                 if (gitSub === 'archive' && GIT_ARCHIVE_VAL_LONGS.has(a)) {
                   if (prog.args[i + 1] !== undefined) i += 1;
@@ -813,6 +771,9 @@ export function detectRunByItselfMutation(
                 flushCurlBlock();
                 continue;
               }
+              if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
+                return `curl uses dynamic option "${a}"`;
+              }
               if (afterDoubleDash || !a.startsWith('-') || a === '-') {
                 urls.push(a);
                 continue;
@@ -922,6 +883,9 @@ export function detectRunByItselfMutation(
                 continue;
               }
               prevWgetFlagCouldTakeValue = false;
+              if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
+                return `wget uses dynamic option "${a}"`;
+              }
               if (afterDoubleDash || !a.startsWith('-') || a === '-') {
                 urls.push(a);
                 continue;
@@ -933,6 +897,7 @@ export function detectRunByItselfMutation(
                 || matchesBoolLongOpt(a, '--trust-server-names', 4)
                 || matchesBoolLongOpt(a, '--recursive', 5)
                 || matchesBoolLongOpt(a, '--mirror', 4)
+                || matchesBoolLongOpt(a, '--page-requisites', 6)
               ) {
                 return `wget ${a} writes server-controlled or recursive filenames`;
               }
@@ -1024,7 +989,7 @@ export function detectRunByItselfMutation(
                     break;
                   }
                   if (ch === 'i') return 'wget -i (input file)';
-                  if (ch === 'r' || ch === 'm') return `wget -${ch} writes recursive server-controlled filenames`;
+                  if (ch === 'r' || ch === 'm' || ch === 'p') return `wget -${ch} writes recursive server-controlled filenames`;
                   if (ch === 'e') {
                     const attached = a.slice(j + 1);
                     const valBuilt = attached.length > 0 ? built : Boolean(prog.words[i + 2]?.built);
@@ -1079,6 +1044,9 @@ export function detectRunByItselfMutation(
                 continue;
               }
               prevPatchFlagCouldTakeValue = false;
+              if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
+                return `patch uses dynamic option "${a}"`;
+              }
               if (afterDoubleDash || !a.startsWith('-')) {
                 positionalFiles.push({ value: a, built });
                 pushTarget(a, built);
@@ -1172,6 +1140,9 @@ export function detectRunByItselfMutation(
             let startIdx = 0;
             // Support legacy un-dashed BSD option bundle as args[0] (e.g. `tar xf archive.tar`, `tar xCf dir archive.tar`, `tar cf ~/.bashrc /tmp/foo`).
             const firstArg = prog.args[0];
+            if (firstArg && isDynamicOption(firstArg, prog.words[1], Boolean(prog.words[1]?.built))) {
+              return `${p} uses dynamic option "${firstArg}"`;
+            }
             if (firstArg && !firstArg.startsWith('-') && /^[A-Za-z]+$/.test(firstArg)) {
               startIdx = 1;
               let cursor = 1;
@@ -1212,15 +1183,30 @@ export function detectRunByItselfMutation(
                 continue;
               }
               prevTarFlagCouldTakeValue = false;
+              if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
+                return `${p} uses dynamic option "${a}"`;
+              }
               if (afterDoubleDash || !a.startsWith('-') || a === '-') continue;
               const tarDirOpt = matchLongOpt(a, '--directory', 5);
               const tarFileOpt = matchLongOpt(a, '--file', 4);
+              const tarIndexOpt = matchLongOpt(a, '--index-file', 4);
               if (matchesBoolLongOpt(a, '--list', 4)) {
                 isList = true;
               } else if (matchesBoolLongOpt(a, '--create', 4) || matchesBoolLongOpt(a, '--append', 4) || matchesBoolLongOpt(a, '--update', 4)) {
                 isCreate = true;
               } else if (matchesBoolLongOpt(a, '--extract', 4) || matchesBoolLongOpt(a, '--get', 4)) {
                 isExtract = true;
+              } else if (tarIndexOpt !== null && !tarIndexOpt.hasEq) {
+                if (prog.args[i + 1] !== undefined) {
+                  const nextIdx = ++i;
+                  const target = prog.args[nextIdx]!;
+                  if (target && target !== '-') pushTarget(target, Boolean(prog.words[nextIdx + 1]?.built));
+                } else {
+                  return `${p} --index-file (missing target path)`;
+                }
+              } else if (tarIndexOpt !== null && tarIndexOpt.hasEq) {
+                const target = tarIndexOpt.eqValue ?? '';
+                if (target && target !== '-') pushTarget(target, built);
               } else if (tarDirOpt !== null && !tarDirOpt.hasEq && prog.args[i + 1] !== undefined) {
                 const nextIdx = ++i;
                 extractDirs.push({ value: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
@@ -1302,6 +1288,9 @@ export function detectRunByItselfMutation(
               const a = prog.args[i]!;
               const built = Boolean(prog.words[i + 1]?.built);
               if (!afterDoubleDash && a === '--') { afterDoubleDash = true; sawArchiveOrExclude = true; continue; }
+              if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
+                return `unzip uses dynamic option "${a}"`;
+              }
               if (afterDoubleDash || !a.startsWith('-') || a === '-') { sawArchiveOrExclude = true; continue; }
               if (a === '-x') { sawArchiveOrExclude = true; continue; }
               if (a === '-d' && prog.args[i + 1] !== undefined) {
@@ -1387,6 +1376,14 @@ export function detectRunByItselfMutation(
             }
             if (!sawListFlag || sawMutatingOrUnknown) return 'crontab';
           } else if (p === 'ssh' || p === 'slogin' || p === 'autossh') {
+            for (let i = 0; i < prog.args.length; i += 1) {
+              const a = prog.args[i]!;
+              if (a === '--') break;
+              if (isDynamicOption(a, prog.words[i + 1], Boolean(prog.words[i + 1]?.built))) {
+                return `${p} uses dynamic option "${a}"`;
+              }
+              if (!a.startsWith('-') || a === '-') break;
+            }
             for (const t of extractSshLogWriteTargets(p, prog.args, prog.words)) pushTarget(t.value, t.built);
           } else {
             const shortValueFlags = p === 'install' ? INSTALL_SHORT_VALUE_FLAGS : CP_MV_LN_SHORT_VALUE_FLAGS;
@@ -1405,6 +1402,9 @@ export function detectRunByItselfMutation(
                 continue;
               }
               prevCopyFlagCouldTakeValue = false;
+              if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
+                return `${p} uses dynamic option "${a}"`;
+              }
               if (afterDoubleDash || !a.startsWith('-')) {
                 positionals.push({ value: a, built });
                 pushTarget(a, built);

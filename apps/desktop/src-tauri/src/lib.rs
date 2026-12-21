@@ -206,22 +206,40 @@ pub fn load_desktop_hosts_from(data_dir: &Path) -> DesktopHostsStore {
     }
 }
 
-/// Atomically persist `<data_dir>/desktop-hosts.json` with strict `0600` permissions on Unix.
-pub fn save_desktop_hosts_to(data_dir: &Path, store: &DesktopHostsStore) -> Result<(), String> {
+fn ensure_safe_state_dir(data_dir: &Path, label: &str) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(data_dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(format!(
-                "Refusing symlink or non-directory desktop hosts state dir: {}",
+                "Refusing symlink or non-directory {label}: {}",
                 data_dir.display()
             ));
         }
     }
     fs::create_dir_all(data_dir)
-        .map_err(|e| format!("Failed creating desktop hosts state dir: {e}"))?;
+        .map_err(|e| format!("Failed creating {label} {}: {e}", data_dir.display()))?;
+    let post_meta = fs::symlink_metadata(data_dir)
+        .map_err(|e| format!("Failed inspecting {label} {}: {e}", data_dir.display()))?;
+    if post_meta.file_type().is_symlink() || !post_meta.is_dir() {
+        return Err(format!(
+            "Refusing symlink or non-directory {label}: {}",
+            data_dir.display()
+        ));
+    }
     #[cfg(unix)]
     {
-        let _ = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            format!(
+                "Failed enforcing 0700 permissions on {}: {e}",
+                data_dir.display()
+            )
+        })?;
     }
+    Ok(())
+}
+
+/// Atomically persist `<data_dir>/desktop-hosts.json` with strict `0600` permissions on Unix.
+pub fn save_desktop_hosts_to(data_dir: &Path, store: &DesktopHostsStore) -> Result<(), String> {
+    ensure_safe_state_dir(data_dir, "desktop hosts state dir")?;
     let path = data_dir.join("desktop-hosts.json");
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || meta.is_dir() {
@@ -1172,11 +1190,7 @@ pub fn load_window_state_from(data_dir: &Path) -> Option<WindowState> {
 }
 
 pub fn save_window_state_to(data_dir: &Path, state: WindowState) -> Result<(), String> {
-    fs::create_dir_all(data_dir).map_err(|e| format!("Failed creating state dir: {e}"))?;
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700));
-    }
+    ensure_safe_state_dir(data_dir, "window state dir")?;
     let clamped = clamp_window_state(state);
     let path = data_dir.join("window-state.json");
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -1818,29 +1832,9 @@ pub fn daemon_boot_log_path(data_dir: &Path) -> PathBuf {
 /// (`0700` dir / `0600` file on Unix), rotating to `.log.1` when the current file reaches 1 MiB.
 /// Refuses symlinks or non-regular files at `logs/`, `desktop-daemon-boot.log`, and `.log.1`.
 pub fn prepare_daemon_boot_log(data_dir: &Path) -> Result<(PathBuf, fs::File), String> {
+    ensure_safe_state_dir(data_dir, "daemon state dir")?;
     let logs_dir = data_dir.join("logs");
-    if let Ok(meta) = fs::symlink_metadata(&logs_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(format!(
-                "Refusing symlink or non-directory daemon logs dir: {}",
-                logs_dir.display()
-            ));
-        }
-    }
-    fs::create_dir_all(&logs_dir)
-        .map_err(|e| format!("Failed creating daemon logs dir {}: {e}", logs_dir.display()))?;
-    let logs_dir_meta = fs::symlink_metadata(&logs_dir)
-        .map_err(|e| format!("Failed inspecting daemon logs dir {}: {e}", logs_dir.display()))?;
-    if logs_dir_meta.file_type().is_symlink() || !logs_dir_meta.is_dir() {
-        return Err(format!(
-            "Refusing symlink or non-directory daemon logs dir: {}",
-            logs_dir.display()
-        ));
-    }
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(&logs_dir, fs::Permissions::from_mode(0o700));
-    }
+    ensure_safe_state_dir(&logs_dir, "daemon logs dir")?;
     let log_path = daemon_boot_log_path(data_dir);
     let existing_meta = match fs::symlink_metadata(&log_path) {
         Ok(meta) => {
@@ -1930,6 +1924,12 @@ fn append_daemon_boot_log_line(data_dir: &Path, line: &str) {
 /// (bounded to the trailing 16 KiB so large logs never allocate excessively).
 /// Refuses symlinks or non-regular files at `logs/` or `desktop-daemon-boot.log`.
 pub fn read_daemon_boot_log_tail(data_dir: &Path, max_lines: usize) -> Vec<String> {
+    let Ok(root_meta) = fs::symlink_metadata(data_dir) else {
+        return Vec::new();
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Vec::new();
+    }
     let logs_dir = data_dir.join("logs");
     let Ok(dir_meta) = fs::symlink_metadata(&logs_dir) else {
         return Vec::new();
@@ -2621,10 +2621,7 @@ pub fn try_acquire_single_instance_in(
     data_dir: &Path,
     message: &SingleInstanceMessage,
 ) -> Result<SingleInstanceAcquire, String> {
-    fs::create_dir_all(data_dir)
-        .map_err(|e| format!("Failed creating state dir for single-instance socket: {e}"))?;
-    fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("Failed enforcing 0700 permissions on {}: {e}", data_dir.display()))?;
+    ensure_safe_state_dir(data_dir, "single-instance state dir")?;
     let sock_path = data_dir.join("desktop-instance.sock");
 
     if let Ok(meta) = fs::symlink_metadata(&sock_path) {
@@ -3936,6 +3933,57 @@ mod tests {
             "unchanged"
         );
         let _ = fs::remove_dir_all(&hosts_dir);
+
+        // 4. Symlinked data_dir itself is refused by save_window_state_to, prepare_daemon_boot_log,
+        //    and try_acquire_single_instance_in without modifying the symlink target's permissions
+        let sym_root = temp_test_dir("state-dir-symlink-root");
+        let decoy_dir = sym_root.join("decoy-target-dir");
+        fs::create_dir_all(&decoy_dir).expect("mkdir decoy dir");
+        fs::set_permissions(&decoy_dir, fs::Permissions::from_mode(0o755))
+            .expect("chmod decoy dir 0755");
+        let link_data_dir = sym_root.join("symlinked-home");
+        std::os::unix::fs::symlink(&decoy_dir, &link_data_dir).expect("symlink data_dir");
+
+        assert!(
+            save_window_state_to(
+                &link_data_dir,
+                WindowState {
+                    width: 1200,
+                    height: 800,
+                    x: None,
+                    y: None,
+                    maximized: false,
+                },
+            )
+            .is_err(),
+            "save_window_state_to must refuse symlinked data_dir"
+        );
+        assert!(
+            prepare_daemon_boot_log(&link_data_dir).is_err(),
+            "prepare_daemon_boot_log must refuse symlinked data_dir"
+        );
+        assert!(
+            read_daemon_boot_log_tail(&link_data_dir, 10).is_empty(),
+            "read_daemon_boot_log_tail must refuse symlinked data_dir"
+        );
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+        {
+            assert!(
+                try_acquire_single_instance_in(&link_data_dir, &SingleInstanceMessage::Focus)
+                    .is_err(),
+                "try_acquire_single_instance_in must refuse symlinked data_dir"
+            );
+        }
+        let decoy_mode = fs::symlink_metadata(&decoy_dir)
+            .expect("decoy dir meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            decoy_mode, 0o755,
+            "symlinked data_dir refusal must not chmod symlink target directory"
+        );
+        let _ = fs::remove_dir_all(&sym_root);
     }
 
     #[cfg(unix)]

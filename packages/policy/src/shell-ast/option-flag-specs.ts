@@ -14,7 +14,7 @@ export const CURL_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set([
 
 export const CURL_SAFE_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
   'a', 'B', 'f', 'G', 'g', 'h', 'i', 'I', 'j', 'J', 'k', 'l', 'L', 'M', 'n', 'N', 'O', 'p', 'q', 'R', 's', 'S',
-  'v', 'V', 'Z', '0', '1', '2', '3', '4', '6', '#',
+  'v', 'V', 'Z', '0', '1', '2', '3', '4', '6', '#', ':',
 ]);
 
 export const CURL_SIDE_OUTPUT_LONG_FLAGS: ReadonlySet<string> = new Set([
@@ -52,7 +52,7 @@ export const CURL_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
   '--ftp-ssl-ccc', '--ftp-ssl-control', '--get', '--globoff', '--haproxy-protocol', '--head', '--help', '--http0.9', '--http1.0',
   '--http1.1', '--http2', '--http2-prior-knowledge', '--http3', '--http3-only', '--ignore-content-length', '--include', '--insecure',
   '--ipv4', '--ipv6', '--junk-session-cookies', '--list-only', '--location', '--location-trusted', '--mail-rcpt-allowfails', '--manual',
-  '--metalink', '--mptcp', '--negotiate', '--netrc', '--netrc-optional', '--ntlm', '--ntlm-wb', '--parallel', '--parallel-immediate',
+  '--metalink', '--mptcp', '--negotiate', '--netrc', '--netrc-optional', '--next', '--ntlm', '--ntlm-wb', '--parallel', '--parallel-immediate',
   '--path-as-is', '--post301', '--post302', '--post303', '--progress-bar', '--proxy-anyauth', '--proxy-basic', '--proxy-digest',
   '--proxy-http2', '--proxy-insecure', '--proxy-negotiate', '--proxy-ntlm', '--proxy-ssl-allow-beast', '--proxy-ssl-auto-client-cert',
   '--proxy-tlsv1', '--proxytunnel', '--raw', '--remote-header-name', '--remote-name', '--remote-name-all', '--remote-time',
@@ -68,7 +68,7 @@ export const WGET_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set([
 ]);
 
 export const WGET_SAFE_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
-  'V', 'h', 'b', 'd', 'q', 'v', 'F', 'c', 'S', 'N', '4', '6', 'E', 'k', 'K', 'm', 'n', 'p', 'r', 'H', 'L',
+  'V', 'h', 'b', 'd', 'q', 'v', 'F', 'c', 'S', 'N', '4', '6', 'E', 'k', 'K', 'm', 'n', 'r', 'H', 'L',
 ]);
 
 export const WGET_SAFE_NO_LONG_FLAGS: ReadonlySet<string> = new Set([
@@ -87,7 +87,7 @@ export const WGET_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
   '--version', '--help', '--background', '--debug', '--quiet', '--verbose', '--force-html', '--continue',
   '--server-response', '--spider', '--timestamping', '--retry-connrefused', '--inet4-only', '--inet6-only',
   '--force-directories', '--protocol-directories', '--keep-session-cookies', '--ignore-length', '--recursive',
-  '--delete-after', '--convert-links', '--convert-file-only', '--backup-converted', '--mirror', '--page-requisites',
+  '--delete-after', '--convert-links', '--convert-file-only', '--backup-converted', '--mirror',
   '--strict-comments', '--span-hosts', '--relative', '--trust-server-names', '--content-disposition',
   '--content-on-error', '--auth-no-challenge', '--adjust-extension', '--save-headers', '--show-progress',
   '--unlink', '--xattr', '--ask-password', '--ignore-case', '--follow-ftp', '--preserve-permissions',
@@ -232,3 +232,67 @@ export const BUN_DENO_BENIGN_SUB_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--chunk-naming', '--asset-naming', '--define', '--drop', '--env', '--conditions',
   '--tsconfig-override', '--registry', '--backend', '--cache-dir',
 ]);
+
+/**
+ * Strict allowlist of read-only boolean `git` flags that NEVER consume a following
+ * separate-word argument. Any `--flag` (without `=`) or short flag outside these sets
+ * may consume a following `--` as its option value rather than ending option parsing.
+ */
+export const GIT_READONLY_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--oneline', '--stat', '--graph', '--decorate', '--no-decorate', '--all', '--patch',
+  '--name-only', '--name-status', '--cached', '--staged', '--short', '--porcelain',
+  '--no-pager', '--paginate', '--no-color', '--color', '--reverse', '--first-parent',
+  '--merges', '--no-merges', '--abbrev-commit', '--no-abbrev-commit', '--follow',
+  '--numstat', '--shortstat', '--summary', '--raw', '--no-patch', '--quiet', '--verbose',
+  '--tags', '--branches', '--remotes', '--notes', '--no-notes', '--full-history',
+  '--simplify-by-decoration', '--left-right', '--cherry-pick', '--cherry-mark', '--boundary',
+  '--parents', '--children', '--dense', '--sparse', '--topo-order', '--date-order',
+  '--author-date-order', '--ignore-all-space', '--ignore-space-change',
+  '--ignore-space-at-eol', '--ignore-blank-lines', '--word-diff', '--check', '--exit-code',
+  '--no-index', '--no-renames', '--find-renames', '--find-copies', '--break-rewrites',
+  '--irreversible-delete', '--cc', '--show-current', '--list', '--branch',
+  '--no-ext-diff', '--no-textconv', '--full-diff', '--pickaxe-all', '--pickaxe-regex',
+  '--patch-with-stat', '--patch-with-raw', '--show-toplevel', '--is-inside-work-tree',
+  '--is-bare-repository', '--abbrev-ref', '--verify', '--symbolic', '--symbolic-full-name',
+]);
+
+export const GIT_READONLY_SAFE_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
+  'p', 's', 'q', 'v', 'w', 'b', 'M', 'B', 'D', 'a', 'r',
+]);
+
+function dynamicWordStaticPrefix(value: string): string | undefined {
+  const unquoted = value.replace(/^["']+/, '');
+  if (!unquoted) return '';
+  for (let i = 0; i < unquoted.length; i += 1) {
+    const ch = unquoted[i]!;
+    if (ch === '$' || ch === '`' || ch === '\\') {
+      return unquoted.slice(0, i);
+    }
+  }
+  // Synthetic `built: true` tokens with no shell expansion markers (e.g. `xargs -I{}`,
+  // `find -exec {}`, `<xargs-stdin>`) can expand to arbitrary option or list-file strings.
+  return undefined;
+}
+
+/**
+ * Return true when a dynamically built shell word (`built === true`) could expand to a CLI flag
+ * starting with `-` (e.g. `"$F"`, `"-$F"`, `$(echo -K)`, `<xargs-stdin>`, `{}`), while returning
+ * false for dynamic words with a fixed non-flag literal prefix (e.g. `"https://api.example.com/$ID"`,
+ * `"./data/$FILE"`, `"/tmp/$FILE"`).
+ */
+export function canDynamicWordBeFlag(value: string, built: boolean): boolean {
+  if (!built) return false;
+  const prefix = dynamicWordStaticPrefix(value);
+  return prefix === undefined || prefix === '' || prefix.startsWith('-');
+}
+
+/**
+ * Return true when a dynamically built shell word (`built === true`) could expand to an `@listfile`
+ * operand (e.g. `"$F"`, `"@$F"`, `$(echo @list)`, `<xargs-stdin>`, `{}`), while returning false for
+ * dynamic words with a fixed non-`@` literal prefix (e.g. `"./data/$FILE"`, `"out-$ID.7z"`).
+ */
+export function canDynamicWordBeAtList(value: string, built: boolean): boolean {
+  if (!built) return false;
+  const prefix = dynamicWordStaticPrefix(value);
+  return prefix === undefined || prefix === '' || prefix.startsWith('@');
+}

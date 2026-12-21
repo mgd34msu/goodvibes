@@ -227,8 +227,14 @@ export class MobilePhoneNodeBridge {
     }
   }
 
-  async executeCommand(command: MobilePhoneCommandEvent): Promise<PhoneCommandResultPayload | null> {
-    if (command.deviceId && command.deviceId !== this.deviceId) {
+  async executeCommand(
+    command: MobilePhoneCommandEvent,
+    options?: { readonly isCancelled?: (() => boolean) | undefined },
+  ): Promise<PhoneCommandResultPayload | null> {
+    if (options?.isCancelled?.()) {
+      return null;
+    }
+    if (!command.deviceId || command.deviceId !== this.deviceId) {
       return null;
     }
     if (!this.rememberCommand(command.commandId)) {
@@ -275,6 +281,9 @@ export class MobilePhoneNodeBridge {
       } catch {
         approved = false;
       }
+      if (options?.isCancelled?.()) {
+        return null;
+      }
       if (!approved) {
         const rejected: PhoneCommandResultPayload = {
           commandId: command.commandId,
@@ -285,6 +294,20 @@ export class MobilePhoneNodeBridge {
         this.onResult?.(rejected, command);
         return rejected;
       }
+      if (command.expiresAtMs !== undefined && this.nowFn() >= command.expiresAtMs) {
+        const expired: PhoneCommandResultPayload = {
+          commandId: command.commandId,
+          deviceId: this.deviceId,
+          ok: false,
+          error: `Phone command "${command.commandId}" expired before execution`,
+        };
+        this.onResult?.(expired, command);
+        return expired;
+      }
+    }
+
+    if (options?.isCancelled?.()) {
+      return null;
     }
 
     const handlerPromise = this.invokeCapability(command.capability, command.args);
@@ -329,7 +352,7 @@ export class MobilePhoneNodeBridge {
     if (isDetached()) return false;
     const command = parsePhoneCommandEnvelope(envelope);
     if (!command) return false;
-    const result = await this.executeCommand(command);
+    const result = await this.executeCommand(command, { isCancelled: isDetached });
     if (!result || isDetached()) return false;
     await client.call('phone.commandResult', result).catch(() => {});
     return true;

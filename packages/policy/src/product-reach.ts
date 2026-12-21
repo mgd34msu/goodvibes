@@ -1190,7 +1190,7 @@ function checkWalkedProgram(
       const tarHit = checkTarArgs(prog.args, localHostNames, argBuiltFlags);
       if (tarHit) return tarHit;
     }
-    const fileListHit = checkFileListOrConfigReaderArgs(name, prog.args, argBuiltFlags);
+    const fileListHit = checkFileListOrConfigReaderArgs(name, prog.args, argBuiltFlags, cmdBase, homeDir, gvHomes, assignedValues);
     if (fileListHit) return fileListHit;
     if (name === 'socat') {
       const socatHit = checkSocatArgs(prog.words, cmdBase, homeDir, gvHomes, assignedValues);

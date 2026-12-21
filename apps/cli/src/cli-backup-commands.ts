@@ -356,10 +356,18 @@ function writeArchiveAtomicPrivate(outFile: string, bytes: Uint8Array): void {
   } catch {
     existingSt = null;
   }
-  if (existingSt?.isSymbolicLink()) {
-    throw new Error(`Refusing to write backup through symlink: "${resolved}"`);
+  if (existingSt && (existingSt.isSymbolicLink() || existingSt.isDirectory())) {
+    throw new Error(`Refusing to write backup through symlink or directory: "${resolved}"`);
   }
   const parent = dirname(resolved);
+  try {
+    const parentSt = lstatSync(parent);
+    if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) {
+      throw new Error(`Refusing symlink or non-directory backup parent dir: "${parent}"`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
   if (!existsSync(parent)) {
     mkdirSync(parent, { recursive: true, mode: 0o700 });
   }
@@ -383,7 +391,6 @@ function writeArchiveAtomicPrivate(outFile: string, bytes: Uint8Array): void {
   }
   closeSync(fd);
   renameSync(tmpPath, resolved);
-  try { chmodSync(resolved, 0o600); } catch { /* ignore on win32 */ }
 }
 
 function assertGvBackupExtension(filePath: string, flagLabel: string): string | null {

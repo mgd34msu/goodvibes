@@ -356,6 +356,27 @@ export function isWindowsStylePath(candidate: string): boolean {
   );
 }
 
+function normalizeWindowsDrivePathForForbiddenCheck(rawPath: string): string {
+  const drive = rawPath.slice(0, 2);
+  const rest = rawPath.slice(2);
+  const segs: string[] = [];
+  for (const rawSeg of rest.split(/[\\/]+/)) {
+    if (!rawSeg || rawSeg === '.') continue;
+    if (rawSeg === '..') {
+      segs.pop();
+      continue;
+    }
+    const cleaned = rawSeg.replace(/:.*$/, '').replace(/[. ]+$/, '');
+    if (!cleaned || cleaned === '.') continue;
+    if (cleaned === '..') {
+      segs.pop();
+      continue;
+    }
+    segs.push(cleaned);
+  }
+  return segs.length === 0 ? `${drive}/` : `${drive}/${segs.join('/')}`;
+}
+
 export function matchesForbiddenSystemPath(candidate: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
   const trimmed = candidate.trim();
   if (isWindowsStylePath(trimmed)) {
@@ -371,6 +392,12 @@ export function matchesForbiddenSystemPath(candidate: string, caseInsensitive = 
       : stripTrailingSeparators(trimmed).replace(/\\/g, '/');
     if (WINDOWS_FORBIDDEN_ROOT_RE.test(winForward) || WINDOWS_FORBIDDEN_SUBTREE_RE.test(winForward)) {
       return true;
+    }
+    if (!isUncOrDevice && /^[a-zA-Z]:/.test(trimmed)) {
+      const normalizedDrive = normalizeWindowsDrivePathForForbiddenCheck(trimmed);
+      if (WINDOWS_FORBIDDEN_ROOT_RE.test(normalizedDrive) || WINDOWS_FORBIDDEN_SUBTREE_RE.test(normalizedDrive)) {
+        return true;
+      }
     }
   }
   const norm = normalizePathForCompare(trimmed, caseInsensitive);

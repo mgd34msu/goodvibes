@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
@@ -381,6 +381,23 @@ describe('Persistent Detached Remote SSH PTY Keeper', () => {
     }, 'dynamic timeout write echo');
 
     await keeper.close(opened.ptyId);
+    keeper.dispose();
+  });
+
+  test('refuses symlinked goodvibes-pty runtime dir before calling chmod on symlink target', async () => {
+    const workspaceDir = makeTmpDir('gv-pty-sym-ws-');
+    const runtimeRoot = makeTmpDir('gv-pty-sym-xdg-');
+    const decoyTargetDir = join(runtimeRoot, 'decoy-target');
+    mkdirSync(decoyTargetDir, { mode: 0o755 });
+    chmodSync(decoyTargetDir, 0o755);
+    symlinkSync(decoyTargetDir, join(runtimeRoot, 'goodvibes-pty'));
+
+    const client = createLocalPythonSshClient(workspaceDir, runtimeRoot);
+    await client.start();
+    const keeper = new SshPersistentPtyClient(client);
+
+    await expect(keeper.list()).rejects.toThrow(/symlink|non-directory/i);
+    expect(statSync(decoyTargetDir).mode & 0o777).toBe(0o755);
     keeper.dispose();
   });
 });

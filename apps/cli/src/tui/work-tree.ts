@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
@@ -828,10 +828,33 @@ export class WorkTreeFoldStore {
     const entries = Object.entries(folds).slice(-MAX_FOLD_KEYS);
     const bounded: Record<string, boolean> = {};
     for (const [k, v] of entries) bounded[k] = Boolean(v);
-    mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
+    const parentDir = dirname(this.filePath);
+    try {
+      const dirSt = lstatSync(parentDir);
+      if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+        throw new Error(`Refusing symlink or non-directory fold state dir at ${parentDir}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+    try {
+      const fileSt = lstatSync(this.filePath);
+      if (fileSt.isSymbolicLink() || fileSt.isDirectory()) {
+        throw new Error(`Refusing to overwrite symlink or directory at ${this.filePath}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
     const tmp = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
-    writeFileSync(tmp, `${JSON.stringify({ version: 1, folds: bounded }, null, 2)}\n`, { mode: 0o600 });
-    renameSync(tmp, this.filePath);
+    try {
+      writeFileSync(tmp, `${JSON.stringify({ version: 1, folds: bounded }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      try { chmodSync(tmp, 0o600); } catch { /* ignore on win32 */ }
+      renameSync(tmp, this.filePath);
+    } catch (err) {
+      try { unlinkSync(tmp); } catch { /* ignore cleanup error */ }
+      throw err;
+    }
   }
 
   /** Load only folds scoped to `sessionId`, preserving other sessions' persisted fold states. */

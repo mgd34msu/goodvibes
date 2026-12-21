@@ -424,11 +424,12 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
     expect(physicalRm?.cwd).toBe(join(root, 'safe'));
 
     // O(N) tokenizer / parseShellWord / decodeAnsiCBody DoS protection
+    // (quadratic O(N^2) on 40k chars takes >10s; 1000ms avoids contention flakes on 2-vCPU CI runners)
     const t0 = performance.now();
     tokenizeShell('{'.repeat(40_000));
     tokenizeShell('{'.repeat(20_000) + '}');
     tokenizeShell('['.repeat(40_000));
     decodeAnsiCBody('\\x41'.repeat(20_000));
-    expect(performance.now() - t0).toBeLessThan(250);
+    expect(performance.now() - t0).toBeLessThan(1000);
   });
 });

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GoodVibesClient } from '@goodvibes/client-runtime';
@@ -10,6 +10,7 @@ import {
   getSavedHostsFilePath,
   loadSavedHostProfiles,
   removeSavedHostProfile,
+  saveHostProfiles,
   upsertSavedHostProfile,
   validateSavedHostProfile,
   type CliHostSummary,
@@ -110,6 +111,38 @@ describe('CLI/TUI Multi-Host Chrome, hosts.json (0600), and Hosts Modal', () => 
     // 5. Remove profile
     const afterRemove = removeSavedHostProfile(dataDir, 'prod-gpu');
     expect(afterRemove.map((p) => p.id)).toEqual(['local']);
+
+    // 6. Refuse overwriting symlinked hosts.json or symlinked dataDir without modifying decoy targets
+    const symDir = makeTmpDir('gv-hosts-symlink-');
+    const decoyFile = join(symDir, 'decoy.txt');
+    writeFileSync(decoyFile, 'keep-untouched', 'utf8');
+    symlinkSync(decoyFile, getSavedHostsFilePath(symDir));
+    expect(() =>
+      saveHostProfiles(symDir, [
+        {
+          id: 'local',
+          label: 'Local',
+          url: 'http://127.0.0.1:4878',
+          routeTier: 'loopback',
+        },
+      ]),
+    ).toThrow(/symlink/i);
+    expect(readFileSync(decoyFile, 'utf8')).toBe('keep-untouched');
+
+    const symDataParent = makeTmpDir('gv-hosts-dir-sym-');
+    const decoyTargetDir = makeTmpDir('gv-hosts-decoy-dir-');
+    const symlinkedDataDir = join(symDataParent, 'linked-home');
+    symlinkSync(decoyTargetDir, symlinkedDataDir);
+    expect(() =>
+      saveHostProfiles(symlinkedDataDir, [
+        {
+          id: 'local',
+          label: 'Local',
+          url: 'http://127.0.0.1:4878',
+          routeTier: 'loopback',
+        },
+      ]),
+    ).toThrow(/symlink/i);
   });
 
   test('CliMultiHostController loads and saves 0600 host profiles and formats active host chrome badge', () => {

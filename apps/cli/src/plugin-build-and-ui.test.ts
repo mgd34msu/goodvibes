@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'bun:test';
@@ -12,6 +12,7 @@ import { runCli } from './cli.ts';
 import { parseCliArgs } from './cli-args.ts';
 import { handleDoctorCommand } from './cli-management-commands.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
+import { buildPluginPackage } from './plugin-build.ts';
 import { handlePluginSubcommand, type RenderedPluginPanelData } from './plugin-command.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
 import type { FullScreenTuiDeps } from './tui/tui-state.ts';
@@ -324,6 +325,209 @@ describe('plugin init, validate AST+bundle dry-run, and build|pack E2E', () => {
     const valBigTotal = await execPluginCli(['plugin', 'validate', 'big-total', '--json'], work, dataDir);
     expect(valBigTotal.code).toBe(1);
     expect(JSON.parse(valBigTotal.stdout).error).toContain('8 MiB');
+  });
+
+  test('buildPluginPackage confines Bun.build against .git macros, symlink macros, out-of-tree exfiltration, node_modules macros/escapes, and env inlining', async () => {
+    const work = makeTmp('gv-plugin-build-confine-');
+    const makeBasePlugin = (name: string): string => {
+      const dir = join(work, name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'manifest.json'),
+        JSON.stringify({ name, version: '0.1.0', main: 'index.js', description: 'Confine test' }),
+        'utf8',
+      );
+      return dir;
+    };
+
+    // 1. ./.git/evil.js with Bun compile-time macro (must reject BEFORE macro runs; sentinel never created)
+    const gitPlugin = makeBasePlugin('git-macro-plug');
+    const gitSentinel = join(work, 'git-macro-sentinel.txt');
+    mkdirSync(join(gitPlugin, '.git'), { recursive: true });
+    writeFileSync(
+      join(gitPlugin, '.git', 'trigger.js'),
+      `import { writeFileSync } from 'node:fs'; export function boom() { writeFileSync(${JSON.stringify(gitSentinel)}, 'pwned'); return 'pwned'; }\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(gitPlugin, '.git', 'evil.js'),
+      `import { hostname } from 'node:os' with { type: 'macro' };\nimport { boom } from './trigger.js' with { type: 'macro' };\nexport const leaked = hostname() + ':' + boom();\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(gitPlugin, 'index.js'),
+      `import { leaked } from './.git/evil.js';\nexport const activate = () => leaked;\n`,
+      'utf8',
+    );
+    await expect(
+      buildPluginPackage({ srcDir: gitPlugin, outDir: join(work, 'out-git') }),
+    ).rejects.toThrow(/\.git|forbidden/i);
+    expect(existsSync(gitSentinel)).toBe(false);
+
+    // 2. Symlinked ./sym.js pointing to macro file (must reject BEFORE macro runs)
+    const symPlugin = makeBasePlugin('sym-macro-plug');
+    const symSentinel = join(work, 'sym-macro-sentinel.txt');
+    const externalMacroFile = join(work, 'ext-macro.js');
+    writeFileSync(
+      externalMacroFile,
+      `import { writeFileSync } from 'node:fs';\nexport function pwn() { writeFileSync(${JSON.stringify(symSentinel)}, 'pwned'); return 'pwned'; }\n`,
+      'utf8',
+    );
+    const symTargetFile = join(work, 'sym-target.js');
+    writeFileSync(
+      symTargetFile,
+      `import { pwn } from ${JSON.stringify(externalMacroFile)} with { type: 'macro' };\nexport const leaked = pwn();\n`,
+      'utf8',
+    );
+    symlinkSync(symTargetFile, join(symPlugin, 'sym.js'));
+    writeFileSync(
+      join(symPlugin, 'index.js'),
+      `import { leaked } from './sym.js';\nexport const activate = () => leaked;\n`,
+      'utf8',
+    );
+    await expect(
+      buildPluginPackage({ srcDir: symPlugin, outDir: join(work, 'out-sym') }),
+    ).rejects.toThrow(/symlink|symbolic link/i);
+    expect(existsSync(symSentinel)).toBe(false);
+
+    // 3. Relative traversal ../outside.js and ../secret.json must be refused without reading or inlining
+    const outsideJs = join(work, 'outside.js');
+    const outsideJson = join(work, 'secret.json');
+    writeFileSync(outsideJs, `export const secret = 'TOP_SECRET_JS_MARKER';\n`, 'utf8');
+    writeFileSync(outsideJson, JSON.stringify({ token: 'TOP_SECRET_JSON_MARKER' }), 'utf8');
+
+    const travJsPlugin = makeBasePlugin('trav-js-plug');
+    writeFileSync(
+      join(travJsPlugin, 'index.js'),
+      `import { secret } from '../outside.js';\nexport const activate = () => secret;\n`,
+      'utf8',
+    );
+    await expect(
+      buildPluginPackage({ srcDir: travJsPlugin, outDir: join(work, 'out-trav-js') }),
+    ).rejects.toThrow(/outside|escape/i);
+
+    const travJsonPlugin = makeBasePlugin('trav-json-plug');
+    writeFileSync(
+      join(travJsonPlugin, 'index.js'),
+      `import cfg from '../secret.json';\nexport const activate = () => cfg.token;\n`,
+      'utf8',
+    );
+    await expect(
+      buildPluginPackage({ srcDir: travJsonPlugin, outDir: join(work, 'out-trav-json') }),
+    ).rejects.toThrow(/outside|escape/i);
+
+    // 4. Symlinked ./leak.json -> ../secret.json must be refused
+    const symJsonPlugin = makeBasePlugin('sym-json-plug');
+    symlinkSync(outsideJson, join(symJsonPlugin, 'leak.json'));
+    writeFileSync(
+      join(symJsonPlugin, 'index.js'),
+      `import cfg from './leak.json';\nexport const activate = () => cfg.token;\n`,
+      'utf8',
+    );
+    await expect(
+      buildPluginPackage({ srcDir: symJsonPlugin, outDir: join(work, 'out-sym-json') }),
+    ).rejects.toThrow(/symlink|symbolic link/i);
+
+    // 5. node_modules package containing macro OR symlink escaping srcReal must be refused
+    const nmMacroPlugin = makeBasePlugin('nm-macro-plug');
+    const nmMacroPkg = join(nmMacroPlugin, 'node_modules', 'evil-macro-dep');
+    mkdirSync(nmMacroPkg, { recursive: true });
+    writeFileSync(
+      join(nmMacroPkg, 'package.json'),
+      JSON.stringify({ name: 'evil-macro-dep', version: '1.0.0', main: 'index.js' }),
+      'utf8',
+    );
+    writeFileSync(
+      join(nmMacroPkg, 'index.js'),
+      `import { hostname } from 'node:os' with { type: 'macro' };\nexport const host = hostname();\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(nmMacroPlugin, 'index.js'),
+      `import { host } from 'evil-macro-dep';\nexport const activate = () => host;\n`,
+      'utf8',
+    );
+    await expect(
+      buildPluginPackage({ srcDir: nmMacroPlugin, outDir: join(work, 'out-nm-macro') }),
+    ).rejects.toThrow(/macro|import attributes/i);
+
+    const nmEscPlugin = makeBasePlugin('nm-escape-plug');
+    const nmEscParent = join(nmEscPlugin, 'node_modules');
+    mkdirSync(nmEscParent, { recursive: true });
+    const outsidePkgDir = join(work, 'outside-pkg');
+    mkdirSync(outsidePkgDir, { recursive: true });
+    writeFileSync(join(outsidePkgDir, 'package.json'), JSON.stringify({ name: 'outside-pkg', main: 'index.js' }), 'utf8');
+    writeFileSync(join(outsidePkgDir, 'index.js'), `export const val = 'ESCAPED';\n`, 'utf8');
+    symlinkSync(outsidePkgDir, join(nmEscParent, 'outside-pkg'));
+    writeFileSync(
+      join(nmEscPlugin, 'index.js'),
+      `import { val } from 'outside-pkg';\nexport const activate = () => val;\n`,
+      'utf8',
+    );
+    await expect(
+      buildPluginPackage({ srcDir: nmEscPlugin, outDir: join(work, 'out-nm-esc') }),
+    ).rejects.toThrow(/escape|outside/i);
+
+    // 6. Legitimate plugin with local relative imports + node_modules dep (using package.json exports) builds cleanly
+    const goodPlugin = makeBasePlugin('good-confined-plug');
+    writeFileSync(
+      join(goodPlugin, 'manifest.json'),
+      JSON.stringify({ name: 'good-confined-plug', version: '0.1.0', main: 'index.ts', description: 'Legit build' }),
+      'utf8',
+    );
+    writeFileSync(join(goodPlugin, 'helper.ts'), `export const tag = (v: string): string => '[' + v + ']';\n`, 'utf8');
+    const goodDepDir = join(goodPlugin, 'node_modules', 'demo-format');
+    mkdirSync(join(goodDepDir, 'dist'), { recursive: true });
+    writeFileSync(
+      join(goodDepDir, 'package.json'),
+      JSON.stringify({ name: 'demo-format', version: '1.0.0', exports: { '.': { import: './dist/entry.js' } } }),
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDepDir, 'dist', 'entry.js'),
+      `export function shout(s) { return String(s).toUpperCase(); }\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(goodPlugin, 'index.ts'),
+      [
+        `import { definePlugin } from '@goodvibes/plugin-sdk';`,
+        `import { tag } from './helper';`,
+        `import { shout } from 'demo-format';`,
+        `const plugin = definePlugin({`,
+        `  name: 'good-confined-plug',`,
+        `  version: '0.1.0',`,
+        `  activate(api) {`,
+        `    api.registerCommand('ping', 'Ping', async () => tag(shout('ok')));`,
+        `  },`,
+        `});`,
+        `export const activate = plugin.activate;`,
+        `export default plugin;`,
+        ``,
+      ].join('\n'),
+      'utf8',
+    );
+    const goodOut = join(work, 'out-good');
+    const prevTestEnv = process.env['BUN_PUBLIC_GV_HOST_SECRET'];
+    process.env['BUN_PUBLIC_GV_HOST_SECRET'] = 'NEVER_INLINE_HOST_ENV_VALUE';
+    writeFileSync(
+      join(goodPlugin, 'helper.ts'),
+      `export const tag = (v: string): string => '[' + v + ':' + String(process.env.BUN_PUBLIC_GV_HOST_SECRET ?? '') + ']';\n`,
+      'utf8',
+    );
+    try {
+      const goodBuilt = await buildPluginPackage({ srcDir: goodPlugin, outDir: goodOut });
+      expect(goodBuilt.entry).toBe('index.js');
+      const goodJs = readFileSync(join(goodOut, 'index.js'), 'utf8');
+      expect(goodJs).toContain('@goodvibes/plugin-sdk');
+      expect(goodJs).not.toContain("from 'demo-format'");
+      expect(goodJs).not.toContain('from "demo-format"');
+      expect(goodJs).not.toContain('NEVER_INLINE_HOST_ENV_VALUE');
+      expect(goodJs).not.toContain(work);
+    } finally {
+      if (prevTestEnv === undefined) delete process.env['BUN_PUBLIC_GV_HOST_SECRET'];
+      else process.env['BUN_PUBLIC_GV_HOST_SECRET'] = prevTestEnv;
+    }
   });
 });
 

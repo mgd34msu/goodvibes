@@ -1,5 +1,6 @@
 import { basename, isAbsolute, join } from 'node:path';
 import {
+  canDynamicWordBeFlag,
   CURL_LONG_VALUE_FLAGS,
   CURL_SAFE_BOOL_LONG_FLAGS,
   CURL_SAFE_BOOL_SHORT_CHARS,
@@ -415,11 +416,11 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) {
+        sink.markOpaque();
+        continue;
+      }
       if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-        if (w.built) {
-          sink.markOpaque();
-          continue;
-        }
         if (w.value.startsWith('--')) {
           const eq = w.value.indexOf('=');
           const flagName = eq > 0 ? w.value.slice(0, eq) : w.value;
@@ -572,11 +573,11 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) {
+        sink.markOpaque();
+        continue;
+      }
       if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-        if (w.built) {
-          sink.markOpaque();
-          continue;
-        }
         if (w.value.startsWith('--')) {
           const eq = w.value.indexOf('=');
           const flagName = eq > 0 ? w.value.slice(0, eq) : w.value;
@@ -647,6 +648,7 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
           if (
             matchesBoolLongOpt(w.value, '--recursive', 5)
             || matchesBoolLongOpt(w.value, '--mirror', 4)
+            || matchesBoolLongOpt(w.value, '--page-requisites', 6)
             || matchesBoolLongOpt(w.value, '--content-disposition', 10)
             || matchesBoolLongOpt(w.value, '--trust-server-names', 4)
           ) {
@@ -699,7 +701,7 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
             if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
             break;
           }
-          if (ch === 'r' || ch === 'm') {
+          if (ch === 'r' || ch === 'm' || ch === 'p') {
             sawRecursiveOrDynamicDest = true;
             continue;
           }
@@ -755,11 +757,12 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
     for (let i = 0; i < rest.length; i += 1) {
       const w = rest[i]!;
       const a = w.value;
-      if (a === '--' || !a.startsWith('-') || a === '-') break;
-      if (w.built) {
+      if (a === '--') break;
+      if (canDynamicWordBeFlag(a, Boolean(w.built))) {
         sink.markOpaque();
         continue;
       }
+      if (!a.startsWith('-') || a === '-') break;
       if (a.startsWith('--')) continue;
       for (let j = 1; j < a.length; j += 1) {
         const ch = a[j]!;
@@ -795,11 +798,11 @@ export function collectFetchSameCommandWrites<TWord extends FetchArgWordLike>(
       const w = rest[i]!;
       const a = w.value;
       if (!afterDash && a === '--') { afterDash = true; continue; }
+      if (!afterDash && canDynamicWordBeFlag(a, Boolean(w.built))) {
+        sink.markOpaque();
+        continue;
+      }
       if (!afterDash && a.startsWith('-') && a !== '-') {
-        if (w.built) {
-          sink.markOpaque();
-          continue;
-        }
         if (a.startsWith('--')) continue;
         for (let j = 1; j < a.length; j += 1) {
           const ch = a[j]!;

@@ -1,4 +1,5 @@
-import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   GoodVibesClient,
@@ -326,14 +327,38 @@ export function saveHostProfiles(
       validated.push(clean);
     }
   }
+  try {
+    const dirSt = lstatSync(dataDir);
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+      throw new Error(`Refusing symlink or non-directory hosts state dir at ${dataDir}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const postDirSt = lstatSync(dataDir);
+  if (postDirSt.isSymbolicLink() || !postDirSt.isDirectory()) {
+    throw new Error(`Refusing symlink or non-directory hosts state dir at ${dataDir}`);
+  }
   const filePath = getSavedHostsFilePath(dataDir);
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    const fileSt = lstatSync(filePath);
+    if (fileSt.isSymbolicLink() || fileSt.isDirectory()) {
+      throw new Error(`Refusing to overwrite symlink or directory at ${filePath}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   const serialized = `${JSON.stringify({ version: 1, hosts: validated }, null, 2)}\n`;
-  writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
-  try { chmodSync(tmpPath, 0o600); } catch { /* Windows */ }
-  renameSync(tmpPath, filePath);
-  try { chmodSync(filePath, 0o600); } catch { /* Windows */ }
+  try {
+    writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    try { chmodSync(tmpPath, 0o600); } catch { /* Windows */ }
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try { unlinkSync(tmpPath); } catch { /* ignore cleanup error */ }
+    throw err;
+  }
   return validated;
 }
 

@@ -236,7 +236,24 @@ export function repinMcpServerOffline(dataDir: string, serverName: string): Offl
         }
 
         if (cleared.length > 0) {
-          mkdirSync(dirname(pinFilePath), { recursive: true, mode: 0o700 });
+          const pinParent = dirname(pinFilePath);
+          try {
+            const parentSt = lstatSync(pinParent);
+            if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) {
+              throw new Error(`Refusing symlink or non-directory MCP pin dir at "${pinParent}".`);
+            }
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+          }
+          mkdirSync(pinParent, { recursive: true, mode: 0o700 });
+          try {
+            const targetSt = lstatSync(pinFilePath);
+            if (targetSt.isSymbolicLink() || targetSt.isDirectory()) {
+              throw new Error(`Refusing to overwrite symlink or directory at "${pinFilePath}".`);
+            }
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+          }
           const tmp = `${pinFilePath}.tmp.${process.pid}.${randomUUID()}`;
           try {
             writeFileSync(

@@ -217,6 +217,10 @@ def main():
       except Exception:
         pass
 
+  if os.path.islink(sock_path):
+    sys.stdout.write(json.dumps({"ok": False, "error": "Refusing symlinked PTY keeper socket path"}) + "\\n")
+    sys.stdout.flush()
+    return
   if os.path.exists(sock_path) and not os.path.isdir(sock_path):
     probe_live = False
     probe_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -660,15 +664,28 @@ def get_pty_runtime_dir():
     base = os.path.join(xdg, "goodvibes-pty")
   else:
     base = os.path.join(os.path.expanduser("~"), ".cache", "goodvibes", "pty")
-  os.makedirs(base, mode=0o700, exist_ok=True)
-  os.chmod(base, 0o700)
+  try:
+    pre_st = os.lstat(base)
+    if stat.S_ISLNK(pre_st.st_mode) or not stat.S_ISDIR(pre_st.st_mode):
+      raise PermissionError("Refusing non-directory or symlinked PTY runtime dir")
+    if pre_st.st_uid != os.getuid():
+      raise PermissionError("Refusing PTY runtime dir not owned by current user")
+  except FileNotFoundError:
+    os.makedirs(base, mode=0o700, exist_ok=True)
   st = os.lstat(base)
   if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
     raise PermissionError("Refusing non-directory or symlinked PTY runtime dir")
   if st.st_uid != os.getuid():
     raise PermissionError("Refusing PTY runtime dir not owned by current user")
   if (st.st_mode & 0o077) != 0:
-    raise PermissionError("Refusing PTY runtime dir with group/world permissions")
+    os.chmod(base, 0o700)
+    st = os.lstat(base)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+      raise PermissionError("Refusing non-directory or symlinked PTY runtime dir")
+    if st.st_uid != os.getuid():
+      raise PermissionError("Refusing PTY runtime dir not owned by current user")
+    if (st.st_mode & 0o077) != 0:
+      raise PermissionError("Refusing PTY runtime dir with group/world permissions")
   return base
 
 def validate_keeper_pty_id(raw):
@@ -828,6 +845,10 @@ def keeper_open(params):
   pty_id = validate_keeper_pty_id(raw_id) if raw_id else f"kpty-{_gv_secrets.token_hex(6)}"
   runtime_dir = get_pty_runtime_dir()
   sock_path = os.path.join(runtime_dir, f"{pty_id}.sock")
+  if os.path.islink(sock_path):
+    sys.stdout.write(json.dumps({"ok": False, "error": "Refusing symlinked PTY keeper socket path"}) + "\\n")
+    sys.stdout.flush()
+    return
   if os.path.exists(sock_path) and not os.path.isdir(sock_path):
     try:
       existing_info = keeper_rpc(pty_id, {"op": "info"}, timeout_s=0.5)

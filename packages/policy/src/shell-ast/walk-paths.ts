@@ -10,6 +10,9 @@ import {
   type FetchWriteSink,
 } from './fetch-write-flags.ts';
 import {
+  canDynamicWordBeFlag,
+  GIT_READONLY_SAFE_BOOL_LONG_FLAGS,
+  GIT_READONLY_SAFE_BOOL_SHORT_CHARS,
   PATCH_ALL_SHORT_VALUE_CHARS,
   PATCH_LONG_VALUE_SPECS,
   PATCH_SAFE_BOOL_LONG_FLAGS,
@@ -424,8 +427,8 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) { sink.markOpaque(); continue; }
       if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-        if (w.built) { sink.markOpaque(); continue; }
         if (prog === 'touch' || prog === 'truncate') {
           if (w.value.startsWith('--')) {
             if (!w.value.includes('=')) {
@@ -502,8 +505,8 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) { sink.markOpaque(); continue; }
       if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-        if (w.built) { sink.markOpaque(); continue; }
         if (prog === 'cp' && (w.value === '-r' || w.value === '-R' || w.value === '-a' || matchesBoolLongOpt(w.value, '--recursive', 4) || matchesBoolLongOpt(w.value, '--archive', 4) || matchesBoolLongOpt(w.value, '--parents', 4))) {
           isRecursiveCp = true;
           continue;
@@ -667,8 +670,8 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) { sink.markOpaque(); continue; }
       if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-        if (w.built) { sink.markOpaque(); continue; }
         if (w.value.startsWith('--')) {
           const eq = w.value.indexOf('=');
           const flagName = eq > 0 ? w.value.slice(0, eq) : w.value;
@@ -757,8 +760,8 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) { sink.markOpaque(); continue; }
       if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-        if (w.built) { sink.markOpaque(); continue; }
         if (w.value.startsWith('--')) {
           const eq = w.value.indexOf('=');
           const flag = eq > 0 ? w.value.slice(0, eq) : w.value;
@@ -859,8 +862,8 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) { sink.markOpaque(); continue; }
       if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-        if (w.built) { sink.markOpaque(); continue; }
         const sortOutOpt = matchLongOpt(w.value, '--output', 3);
         if (w.value === '-o' || (sortOutOpt !== null && !sortOutOpt.hasEq)) {
           sink.recordWord(rest[idx + 1]);
@@ -907,13 +910,130 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
   }
 
   if (prog === 'tar' || prog === 'gtar' || prog === 'bsdtar') {
+    const TAR_SHORT_VALUE_CHARS = new Set(['f', 'C', 'T', 'X', 'b', 'V', 'L', 'F', 'K', 'N', 'H', 'g', 'I']);
+    const TAR_BOOL_LONG_FLAGS = new Set([
+      '--list', '--create', '--append', '--update', '--extract', '--get',
+      '--gzip', '--gunzip', '--ungzip', '--bzip2', '--xz', '--lzip', '--lzma', '--lzop', '--zstd',
+      '--auto-compress', '--no-auto-compress', '--compress', '--uncompress', '--verbose',
+      '--preserve-permissions', '--same-permissions', '--same-owner', '--no-same-owner',
+      '--no-same-permissions', '--numeric-owner', '--keep-old-files', '--skip-old-files',
+      '--overwrite', '--unlink-first', '--recursive-unlink', '--remove-files', '--dereference',
+      '--hard-dereference', '--one-file-system', '--sparse', '--to-stdout', '--force-local',
+      '--help', '--version',
+    ]);
+    let isExtract = false;
+    let isCreate = false;
+    const archiveWords: TWord[] = [];
+    let startIdx = 0;
     const first = rest[0];
-    if (
-      rest.some((w) => w.built)
-      || (first && !first.value.startsWith('-') && first.value.includes('x'))
-      || rest.some((w) => matchesBoolLongOpt(w.value, '--extract', 4) || matchesBoolLongOpt(w.value, '--get', 4) || (w.value.startsWith('-') && !w.value.startsWith('--') && w.value.includes('x')))
-    ) {
+    if (first && first.built) {
       sink.markOpaque();
+    } else if (first && !first.value.startsWith('-') && /^[A-Za-z]+$/.test(first.value)) {
+      let cursor = 1;
+      for (let j = 0; j < first.value.length; j += 1) {
+        const ch = first.value[j]!;
+        if (ch === 'x') isExtract = true;
+        else if (ch === 'c' || ch === 'r' || ch === 'u') isCreate = true;
+        else if (ch === 'f') {
+          const arch = rest[cursor];
+          if (arch && arch.value !== '-') archiveWords.push(arch);
+          cursor += 1;
+        } else if (TAR_SHORT_VALUE_CHARS.has(ch)) {
+          cursor += 1;
+        }
+      }
+      startIdx = cursor;
+    }
+    let afterDash = false;
+    let prevFlagCouldTakeValue = false;
+    for (let idx = startIdx; idx < rest.length; idx += 1) {
+      const w = rest[idx]!;
+      if (!afterDash && w.value === '--') {
+        if (prevFlagCouldTakeValue) { prevFlagCouldTakeValue = false; continue; }
+        afterDash = true;
+        continue;
+      }
+      prevFlagCouldTakeValue = false;
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) {
+        sink.markOpaque();
+        continue;
+      }
+      if (afterDash || !w.value.startsWith('-') || w.value === '-') continue;
+      if (matchesBoolLongOpt(w.value, '--extract', 4) || matchesBoolLongOpt(w.value, '--get', 4)) {
+        isExtract = true;
+        continue;
+      }
+      if (matchesBoolLongOpt(w.value, '--create', 4) || matchesBoolLongOpt(w.value, '--append', 4) || matchesBoolLongOpt(w.value, '--update', 4)) {
+        isCreate = true;
+        continue;
+      }
+      const indexOpt = matchLongOpt(w.value, '--index-file', 4);
+      if (indexOpt !== null) {
+        if (indexOpt.hasEq) {
+          const rawEq = w.raw.indexOf('=');
+          const eqVal = indexOpt.eqValue ?? '';
+          if (eqVal && eqVal !== '-') sink.recordWord(makeSubWord(w, eqVal, rawEq >= 0 ? w.raw.slice(rawEq + 1) : eqVal));
+        } else {
+          const next = rest[idx + 1];
+          if (next) {
+            if (next.value !== '-') sink.recordWord(next);
+            idx += 1;
+          } else {
+            sink.markOpaque();
+          }
+        }
+        continue;
+      }
+      const fileOpt = matchLongOpt(w.value, '--file', 4);
+      if (fileOpt !== null) {
+        if (fileOpt.hasEq) {
+          const rawEq = w.raw.indexOf('=');
+          const eqVal = fileOpt.eqValue ?? '';
+          if (eqVal && eqVal !== '-') archiveWords.push(makeSubWord(w, eqVal, rawEq >= 0 ? w.raw.slice(rawEq + 1) : eqVal));
+        } else {
+          const next = rest[idx + 1];
+          if (next) {
+            if (next.value !== '-') archiveWords.push(next);
+            idx += 1;
+          } else {
+            sink.markOpaque();
+          }
+        }
+        continue;
+      }
+      if (w.value.startsWith('--')) {
+        if (!w.value.includes('=') && !TAR_BOOL_LONG_FLAGS.has(w.value)) {
+          prevFlagCouldTakeValue = true;
+        }
+        continue;
+      }
+      for (let j = 1; j < w.value.length; j += 1) {
+        const ch = w.value[j]!;
+        if (ch === 'x') isExtract = true;
+        else if (ch === 'c' || ch === 'r' || ch === 'u') isCreate = true;
+        else if (ch === 'f') {
+          const attached = w.value.slice(j + 1);
+          if (attached.length > 0) {
+            if (attached !== '-') archiveWords.push(makeSubWord(w, attached, w.raw.slice(j + 1)));
+          } else {
+            const next = rest[idx + 1];
+            if (next) {
+              if (next.value !== '-') archiveWords.push(next);
+              idx += 1;
+            } else {
+              sink.markOpaque();
+            }
+          }
+          break;
+        } else if (TAR_SHORT_VALUE_CHARS.has(ch)) {
+          if (j === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
+          break;
+        }
+      }
+    }
+    if (isExtract) sink.markOpaque();
+    if (isCreate) {
+      for (const aw of archiveWords) sink.recordWord(aw);
     }
     return;
   }
@@ -1063,7 +1183,82 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
       gi += 1;
     }
     const sub = rest[gi];
-    if (sub && (sub.built || GIT_WRITE_SUBCMDS.has(sub.value))) {
+    if (!sub) return;
+    if (sub.built || GIT_WRITE_SUBCMDS.has(sub.value)) {
+      sink.markOpaque();
+      return;
+    }
+    const subArgs = rest.slice(gi + 1);
+    if (sub.value === 'bundle' && subArgs[0]?.value === 'create') {
+      const target = subArgs[1];
+      if (target) sink.recordWord(target);
+      else sink.markOpaque();
+    }
+    let afterDash = false;
+    let prevFlagCouldTakeValue = false;
+    let formatPatchStdout = false;
+    for (let si = 0; si < subArgs.length; si += 1) {
+      const w = subArgs[si]!;
+      if (!afterDash && w.value === '--') {
+        if (prevFlagCouldTakeValue) { prevFlagCouldTakeValue = false; continue; }
+        afterDash = true;
+        continue;
+      }
+      prevFlagCouldTakeValue = false;
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) {
+        sink.markOpaque();
+        continue;
+      }
+      if (afterDash || !w.value.startsWith('-') || w.value === '-') continue;
+      if (sub.value === 'format-patch' && matchesBoolLongOpt(w.value, '--stdout', 5)) {
+        formatPatchStdout = true;
+        continue;
+      }
+      const outOpt = matchLongOpt(w.value, '--output', 5);
+      if (outOpt !== null) {
+        if (outOpt.hasEq) {
+          const rawEq = w.raw.indexOf('=');
+          const eqVal = outOpt.eqValue ?? '';
+          if (eqVal && eqVal !== '-') sink.recordWord(makeSubWord(w, eqVal, rawEq >= 0 ? w.raw.slice(rawEq + 1) : eqVal));
+        } else {
+          const next = subArgs[si + 1];
+          if (next) {
+            if (next.value !== '-') sink.recordWord(next);
+            si += 1;
+          } else {
+            sink.markOpaque();
+          }
+        }
+        continue;
+      }
+      if (sub.value === 'format-patch') {
+        const outDirOpt = matchLongOpt(w.value, '--output-directory', 9);
+        if (outDirOpt !== null) {
+          if (!outDirOpt.hasEq && si + 1 < subArgs.length) si += 1;
+          sink.markOpaque();
+          continue;
+        }
+        if (!w.value.startsWith('--') && w.value.includes('o')) {
+          if (w.value.endsWith('o') && si + 1 < subArgs.length) si += 1;
+          sink.markOpaque();
+          continue;
+        }
+      }
+      if (w.value.startsWith('--')) {
+        if (!w.value.includes('=') && !GIT_READONLY_SAFE_BOOL_LONG_FLAGS.has(w.value)) {
+          prevFlagCouldTakeValue = true;
+        }
+        continue;
+      }
+      for (let j = 1; j < w.value.length; j += 1) {
+        const ch = w.value[j]!;
+        if (!GIT_READONLY_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+          if (j === w.value.length - 1) prevFlagCouldTakeValue = true;
+          break;
+        }
+      }
+    }
+    if (sub.value === 'format-patch' && !formatPatchStdout) {
       sink.markOpaque();
     }
     return;

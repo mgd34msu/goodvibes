@@ -1,4 +1,5 @@
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ManagedPolicy } from '@goodvibes/policy';
 import { parseMarketplaceIndex, type GovernedMarketplaceIndex } from '@goodvibes/tools-core';
@@ -88,19 +89,37 @@ function readStoredCatalogSequencesCli(ecosystemDir: string): Record<string, num
 }
 
 function writeStoredCatalogSequencesCli(ecosystemDir: string, sequences: Record<string, number>): void {
+  try {
+    const dirSt = lstatSync(ecosystemDir);
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+      throw new Error(`Refusing symlink or non-directory catalog state dir at ${ecosystemDir}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
   mkdirSync(ecosystemDir, { recursive: true, mode: 0o700 });
+  const postDirSt = lstatSync(ecosystemDir);
+  if (postDirSt.isSymbolicLink() || !postDirSt.isDirectory()) {
+    throw new Error(`Refusing symlink or non-directory catalog state dir at ${ecosystemDir}`);
+  }
   const path = join(ecosystemDir, CATALOG_SEQUENCES_FILENAME);
-  if (existsSync(path)) {
+  try {
     const st = lstatSync(path);
     if (st.isSymbolicLink() || st.isDirectory()) {
       throw new Error(`Refusing to overwrite symlink or directory at ${path}`);
     }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
   }
-  const tmpPath = join(ecosystemDir, `${CATALOG_SEQUENCES_FILENAME}.${process.pid}.${Date.now()}.tmp`);
-  writeFileSync(tmpPath, `${JSON.stringify(sequences, null, 2)}\n`, { mode: 0o600 });
-  try { chmodSync(tmpPath, 0o600); } catch { /* ignore on win32 */ }
-  renameSync(tmpPath, path);
-  try { chmodSync(path, 0o600); } catch { /* ignore on win32 */ }
+  const tmpPath = join(ecosystemDir, `${CATALOG_SEQUENCES_FILENAME}.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(sequences, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    try { chmodSync(tmpPath, 0o600); } catch { /* ignore on win32 */ }
+    renameSync(tmpPath, path);
+  } catch (err) {
+    try { unlinkSync(tmpPath); } catch { /* ignore cleanup error */ }
+    throw err;
+  }
 }
 
 export type VerifyCliMarketplaceCatalogResult =

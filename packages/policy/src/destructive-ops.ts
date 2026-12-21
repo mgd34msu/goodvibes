@@ -14,10 +14,13 @@ import {
 import { normalizeCandidatePath } from './product-reach.ts';
 import {
   buildShellAssignedVarMap,
+  createSameCommandWriteState,
   expandShellAssignedVars,
   matchesBoolLongOpt,
   matchesLongOpt,
   matchLongOpt,
+  recordProgramWriteRedirects,
+  recordProgramWritesForScriptCheck,
 } from './product-reach-paths.ts';
 import {
   expandShellBraces,
@@ -1558,7 +1561,9 @@ export function detectUnrecoverableDeletion(
   const assignedMap = programs.length > 0 || assignments.length > 0
     ? buildShellAssignedVarMap(collectCombinedShellAssignments(assignments, programs), process.env)
     : undefined;
+  const writeState = createSameCommandWriteState();
   for (const prog of programs) {
+    recordProgramWriteRedirects(prog, writeState, homeDir);
     const p = prog.program;
     const args = prog.args;
     if (UNRECOVERABLE_REMOVERS.has(p)) {
@@ -1616,15 +1621,11 @@ export function detectUnrecoverableDeletion(
       }
     }
     if (UNRECOVERABLE_DB_CLIENTS.has(p)) {
-      const exp = expandProgramArgCandidates(
-        prog,
-        assignedMap ?? new Map<string, readonly string[]>(),
-        homeDir,
-        prog.cwd || process.cwd(),
-      );
-      const dbHit = checkDbClientUnrecoverableExpanded(p, exp);
+      const exp = expandProgramArgCandidates(prog, assignedMap ?? new Map<string, readonly string[]>(), homeDir, prog.cwd || process.cwd());
+      const dbHit = checkDbClientUnrecoverableExpanded(p, exp, { cwd: prog.cwd || process.cwd(), homeDir, writeState, cwdOpaque: prog.cwdOpaque });
       if (dbHit) return dbHit;
     }
+    recordProgramWritesForScriptCheck(prog, writeState, homeDir);
   }
   return undefined;
 }

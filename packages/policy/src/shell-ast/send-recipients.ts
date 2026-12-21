@@ -1,6 +1,6 @@
 import { walkShellCommand, type WalkedProgram } from './command-walk.ts';
 import { matchesBoolLongOpt, matchLongOpt } from './fetch-write-flags.ts';
-import { WGET_SAFE_NO_LONG_FLAGS } from './option-flag-specs.ts';
+import { canDynamicWordBeFlag, WGET_SAFE_NO_LONG_FLAGS } from './option-flag-specs.ts';
 import { expandShellBraces } from './tokenizer.ts';
 import { resolvePathFollowSymlinks } from './walk-paths.ts';
 import {
@@ -1922,13 +1922,22 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       '-v', '--visibility', '--app',
     ]);
     const positionals: string[] = [];
+    const positionalWordIndices: number[] = [];
     let repo = 'github.com';
     let isGhApiWrite = false;
+    let sawDynamicFlagBeforeDash = false;
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
+      const aBuilt = Boolean(prog.words[i + 1]?.built);
       if (a === '--') {
-        positionals.push(...args.slice(i + 1));
+        for (let k = i + 1; k < args.length; k += 1) {
+          positionals.push(args[k]!);
+          positionalWordIndices.push(k + 1);
+        }
         break;
+      }
+      if (canDynamicWordBeFlag(a, aBuilt)) {
+        sawDynamicFlagBeforeDash = true;
       }
       if ((a === '-R' || a === '--repo') && args[i + 1]) {
         repo = args[i + 1]!;
@@ -1961,14 +1970,14 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       ) {
         if (a === '-X' || a === '--method') {
           const mVal = (args[i + 1] ?? '').toUpperCase();
-          if (mVal !== 'GET' && mVal !== 'HEAD' && mVal !== 'OPTIONS') isGhApiWrite = true;
+          if (prog.words[i + 2]?.built || (mVal !== 'GET' && mVal !== 'HEAD' && mVal !== 'OPTIONS')) isGhApiWrite = true;
           i += 1;
         } else if (a.startsWith('--method=')) {
           const mVal = a.slice('--method='.length).toUpperCase();
-          if (mVal !== 'GET' && mVal !== 'HEAD' && mVal !== 'OPTIONS') isGhApiWrite = true;
+          if (aBuilt || (mVal !== 'GET' && mVal !== 'HEAD' && mVal !== 'OPTIONS')) isGhApiWrite = true;
         } else if (a.startsWith('-X') && a.length > 2) {
           const mVal = a.slice(2).toUpperCase();
-          if (mVal !== 'GET' && mVal !== 'HEAD' && mVal !== 'OPTIONS') isGhApiWrite = true;
+          if (aBuilt || (mVal !== 'GET' && mVal !== 'HEAD' && mVal !== 'OPTIONS')) isGhApiWrite = true;
         } else {
           isGhApiWrite = true;
           if (!a.includes('=') && (a === '-f' || a === '-F' || a === '--raw-field' || a === '--field' || a === '--input')) {
@@ -1990,9 +1999,10 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
             break;
           }
           if (ch === 'X') {
+            const mBuilt = rem.length > 0 ? aBuilt : Boolean(prog.words[i + 2]?.built);
             const mVal = (rem.length > 0 ? rem : (args[i + 1] ?? '')).toUpperCase();
             if (rem.length === 0 && i + 1 < args.length) i += 1;
-            if (mVal !== 'GET' && mVal !== 'HEAD' && mVal !== 'OPTIONS') isGhApiWrite = true;
+            if (mBuilt || (mVal !== 'GET' && mVal !== 'HEAD' && mVal !== 'OPTIONS')) isGhApiWrite = true;
             break;
           }
           if (ch === 'f' || ch === 'F') {
@@ -2014,9 +2024,12 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
         continue;
       }
       positionals.push(a);
+      positionalWordIndices.push(i + 1);
     }
     const sub = positionals[0] ?? '';
     const sub2 = positionals[1] ?? '';
+    const subWordIdx = positionalWordIndices[0];
+    const sub2WordIdx = positionalWordIndices[1];
     const isMutatingGh =
       ((sub === 'pr' || sub === 'issue' || sub === 'release' || sub === 'gist')
         && (sub2 === 'create' || sub2 === 'comment' || sub2 === 'edit' || sub2 === 'merge' || sub2 === 'close' || sub2 === 'review' || sub2 === 'upload'))
@@ -2030,8 +2043,13 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       if (hasDynamicArgWords(prog)) {
         unread.push('gh uses dynamic operand(s) from variable expansion or xargs stdin');
       }
-    } else if (prog.words[1]?.built) {
-      unread.push('gh uses dynamic subcommand');
+    } else if (sub === 'api' && sawDynamicFlagBeforeDash) {
+      out.push({ program: p, kind: 'remote', target: repo });
+      unread.push('gh api uses dynamic option(s) that may perform an outward write');
+    } else if ((subWordIdx !== undefined && prog.words[subWordIdx]?.built) || prog.words[1]?.built || sawDynamicFlagBeforeDash) {
+      unread.push('gh uses dynamic subcommand or option');
+    } else if (sub2WordIdx !== undefined && prog.words[sub2WordIdx]?.built) {
+      unread.push(`gh ${sub} uses dynamic subcommand`);
     }
     return { recipients: out, unreadReasons: unread };
   }
@@ -2039,13 +2057,18 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
   if (p === 'npm' || p === 'pnpm' || p === 'yarn' || p === 'bun') {
     let sub: string | undefined;
     let subIdx = -1;
+    let sawDynamicGlobalOrSub = false;
     let sawUnrecognizedGlobalFlag: string | undefined;
     for (let si = 0; si < args.length; si += 1) {
       const a = args[si]!;
       if (a === '--') {
         sub = args[si + 1];
         subIdx = si + 1;
+        if (prog.words[subIdx + 1]?.built) sawDynamicGlobalOrSub = true;
         break;
+      }
+      if (prog.words[si + 1]?.built) {
+        sawDynamicGlobalOrSub = true;
       }
       if (!a.startsWith('-')) {
         sub = a;
@@ -2081,8 +2104,13 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
           if (args[ni + 1] === 'publish') {
             isPublish = true;
             publishArgsStart = ni + 2;
+          } else if (prog.words[ni + 2]?.built) {
+            sawDynamicGlobalOrSub = true;
           }
           break;
+        }
+        if (prog.words[ni + 1]?.built) {
+          sawDynamicGlobalOrSub = true;
         }
         if (!na.startsWith('-')) {
           if (na === 'publish') {
@@ -2122,6 +2150,8 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       if (hasDynamicArgWords(prog, publishArgsStart)) {
         unread.push(`${p} publish uses dynamic operand(s) from variable expansion or xargs stdin`);
       }
+    } else if (sawDynamicGlobalOrSub || (subIdx >= 0 && prog.words[subIdx + 1]?.built)) {
+      unread.push(`${p} uses dynamic subcommand or global option`);
     }
     return { recipients: out, unreadReasons: unread };
   }

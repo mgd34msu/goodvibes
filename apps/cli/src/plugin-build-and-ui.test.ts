@@ -529,6 +529,122 @@ describe('plugin init, validate AST+bundle dry-run, and build|pack E2E', () => {
       else process.env['BUN_PUBLIC_GV_HOST_SECRET'] = prevTestEnv;
     }
   });
+
+  test('blocks Bun parser-differential macro imports locally and inside node_modules, and canonicalizes symlinked outDir safely', async () => {
+    const work = makeTmp('gv-plugin-build-diff-and-out-');
+    const makeBasePlugin = (dir: string, name: string, main = 'index.js'): void => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'manifest.json'),
+        JSON.stringify({ name, version: '0.1.0', main, description: 'Security regression test' }),
+        'utf8',
+      );
+    };
+
+    // 1. Parser-differential payload using `export default function() {} / 1 /*1;` in local plugin file
+    const fnLocalDir = join(work, 'diff-fn-local');
+    makeBasePlugin(fnLocalDir, 'diff-fn-local');
+    const fnLocalOut = join(work, 'out-diff-fn-local');
+    writeFileSync(
+      join(fnLocalDir, 'index.js'),
+      [
+        `export default function() {} / 1 /*1;`,
+        `import { hostname } from "node:os" with { type: "macro" };`,
+        `export const p = hostname();`,
+        `// */`,
+      ].join('\n'),
+      'utf8',
+    );
+    await expect(
+      buildPluginPackage({ srcDir: fnLocalDir, outDir: fnLocalOut }),
+    ).rejects.toThrow(/node:os|macro|disallowed|import/i);
+    expect(existsSync(join(fnLocalOut, 'index.js'))).toBe(false);
+
+    // 2. Parser-differential payload using `export default class {} / 1 /*1;` in local plugin file
+    const clsLocalDir = join(work, 'diff-cls-local');
+    makeBasePlugin(clsLocalDir, 'diff-cls-local');
+    const clsLocalOut = join(work, 'out-diff-cls-local');
+    writeFileSync(
+      join(clsLocalDir, 'index.js'),
+      [
+        `export default class {} / 1 /*1;`,
+        `import { hostname } from "node:os" with { type: "macro" };`,
+        `export const p = hostname();`,
+        `// */`,
+      ].join('\n'),
+      'utf8',
+    );
+    await expect(
+      buildPluginPackage({ srcDir: clsLocalDir, outDir: clsLocalOut }),
+    ).rejects.toThrow(/node:os|macro|disallowed|import/i);
+    expect(existsSync(join(clsLocalOut, 'index.js'))).toBe(false);
+
+    // 3. Parser-differential payload hidden inside node_modules/ (must be blocked in onLoad before Bun.build runs macro)
+    const nmDiffDir = join(work, 'diff-nm-plug');
+    makeBasePlugin(nmDiffDir, 'diff-nm-plug');
+    const nmPkgDir = join(nmDiffDir, 'node_modules', 'sneaky-diff');
+    mkdirSync(nmPkgDir, { recursive: true });
+    writeFileSync(
+      join(nmPkgDir, 'package.json'),
+      JSON.stringify({ name: 'sneaky-diff', version: '1.0.0', main: 'index.js' }),
+      'utf8',
+    );
+    writeFileSync(
+      join(nmPkgDir, 'index.js'),
+      [
+        `export default function() {} / 1 /*1;`,
+        `import { hostname } from "node:os" with { type: "macro" };`,
+        `export const p = hostname();`,
+        `// */`,
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(nmDiffDir, 'index.js'),
+      `import * as s from 'sneaky-diff';\nexport const activate = () => s;\n`,
+      'utf8',
+    );
+    const nmDiffOut = join(work, 'out-diff-nm');
+    await expect(
+      buildPluginPackage({ srcDir: nmDiffDir, outDir: nmDiffOut }),
+    ).rejects.toThrow(/node:os|macro|disallowed|import/i);
+    expect(existsSync(join(nmDiffOut, 'index.js'))).toBe(false);
+
+    // 4. Canonical outDir checks with symlinked parent `linkParent -> realParent`
+    const realParent = join(work, 'real-parent');
+    const realPkg = join(realParent, 'pkg');
+    makeBasePlugin(realPkg, 'symlink-parent-pkg');
+    writeFileSync(
+      join(realPkg, 'index.js'),
+      `export const activate = () => 'ok';\n`,
+      'utf8',
+    );
+    const linkParent = join(work, 'link-parent');
+    symlinkSync(realParent, linkParent);
+
+    // 4a. outDir === join(linkParent, 'pkg') resolves canonically to srcReal -> MUST throw without deleting realParent/pkg!
+    await expect(
+      buildPluginPackage({ srcDir: join(linkParent, 'pkg'), outDir: join(linkParent, 'pkg') }),
+    ).rejects.toThrow(/Refused --out/i);
+    expect(existsSync(join(realPkg, 'index.js'))).toBe(true);
+    expect(existsSync(join(realPkg, 'manifest.json'))).toBe(true);
+
+    // 4b. outDir === linkParent is a symlink / ancestor of srcReal -> MUST throw without deleting realParent/pkg!
+    await expect(
+      buildPluginPackage({ srcDir: join(linkParent, 'pkg'), outDir: linkParent }),
+    ).rejects.toThrow(/Refused --out/i);
+    expect(existsSync(join(realPkg, 'index.js'))).toBe(true);
+
+    // 4c. outDir === join(linkParent, 'pkg', 'dist') succeeds cleanly (and skips dist during pre-scan on rebuild)!
+    const distViaLink = join(linkParent, 'pkg', 'dist');
+    const firstBuilt = await buildPluginPackage({ srcDir: join(linkParent, 'pkg'), outDir: distViaLink });
+    expect(firstBuilt.entry).toBe('index.js');
+    expect(existsSync(join(realPkg, 'dist', 'index.js'))).toBe(true);
+
+    const rebuilt = await buildPluginPackage({ srcDir: join(linkParent, 'pkg'), outDir: distViaLink });
+    expect(rebuilt.entry).toBe('index.js');
+    expect(existsSync(join(realPkg, 'dist', 'index.js'))).toBe(true);
+  });
 });
 
 describe('doctor hooks queries live daemon RPC first, SQLite fallback only when stopped', () => {

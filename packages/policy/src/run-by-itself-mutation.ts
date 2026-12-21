@@ -208,6 +208,7 @@ export function detectRunByItselfMutation(
           }
           const p = prog.program;
           const isDynamicOption = (rawArg: string, word: ShellWord | undefined, built: boolean): boolean => {
+            if (word?.hasUnquotedGlob && canDynamicWordBeFlag(rawArg, false, true)) return true;
             if (!canDynamicWordBeFlag(rawArg, built)) return false;
             const exp = expandShellAssignedVars(rawArg, assignedMap, homeDir, cwd);
             if (

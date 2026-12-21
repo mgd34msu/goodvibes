@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, renameSync, rmSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { ensurePrivateStateDir, writePrivateJsonAtomic } from './private-state-file.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
 /**
@@ -415,9 +416,16 @@ export class NativeConversationIntakeJournal {
   constructor(readonly filePath: string) {}
 
   private load(): JournalFileShape {
-    if (!existsSync(this.filePath)) return { version: 1, records: [] };
-    const st = statSync(this.filePath);
-    if (!st.isFile()) {
+    let st;
+    try {
+      st = lstatSync(this.filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { version: 1, records: [] };
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
       throw new NativeIntakeJournalError('mismatch', 'Intake journal path is not a regular file.');
     }
     if (st.size > NATIVE_INTAKE_JOURNAL_MAX_BYTES) {
@@ -453,16 +461,7 @@ export class NativeConversationIntakeJournal {
     if (Buffer.byteLength(serialized, 'utf8') > NATIVE_INTAKE_JOURNAL_MAX_BYTES) {
       throw new NativeIntakeJournalError('oversize', `Intake journal exceeds ${NATIVE_INTAKE_JOURNAL_MAX_BYTES} byte limit.`);
     }
-    mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
-    try {
-      writeFileSync(tmp, serialized, { mode: 0o600, flag: 'wx' });
-      chmodSync(tmp, 0o600);
-      renameSync(tmp, this.filePath);
-    } catch (err) {
-      try { unlinkSync(tmp); } catch { /* ignore */ }
-      throw err;
-    }
+    writePrivateJsonAtomic(this.filePath, serialized, 'intake journal');
   }
 
   get(rawBinding: IntakeBinding): NativeIntakeJournalRecord | undefined {
@@ -472,7 +471,7 @@ export class NativeConversationIntakeJournal {
   }
 
   private withLock<T>(fn: () => T): T {
-    mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
+    ensurePrivateStateDir(dirname(this.filePath), 'intake journal');
     const lockPath = `${this.filePath}.lock`;
     const reclaimPath = `${this.filePath}.lock.reclaim`;
     const staleMs = 10_000;
@@ -775,7 +774,16 @@ export class NativeConversationIntakeJournal {
    */
   resetCorruptJournal(): boolean {
     return this.withLock(() => {
-      if (!existsSync(this.filePath)) return false;
+      let preSt;
+      try {
+        preSt = lstatSync(this.filePath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw err;
+      }
+      if (preSt.isSymbolicLink() || preSt.isDirectory()) {
+        throw new Error(`Refusing to reset symlink or directory intake journal at ${this.filePath}`);
+      }
       let corrupt = false;
       try {
         this.load();

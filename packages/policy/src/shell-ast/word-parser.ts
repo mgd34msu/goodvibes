@@ -66,6 +66,8 @@ export interface ShellWord {
   readonly fromBraceExpansion?: boolean | undefined;
   /** Raw unquoted here-document bodies attached to a `<<EOF` / `<<-EOF` delimiter token. */
   readonly heredocBodies?: readonly string[] | undefined;
+  /** Raw quoted here-document bodies attached to a `<<'EOF'` / `<<"EOF"` / `<<\EOF` delimiter token (no shell expansion). */
+  readonly quotedHeredocBodies?: readonly string[] | undefined;
 }
 
 export type ShellToken =
@@ -1007,30 +1009,40 @@ export function tokenizeShell(
         for (let hi = 0; hi < queued.length; hi += 1) {
           const hd = queued[hi]!;
           const body = consumed.bodies[hi] ?? '';
-          if (!hd.quoted && body.length > 0) {
+          if (body.length > 0) {
             const targetTok = tokens[hd.targetTokenIndex];
             if (targetTok?.kind === 'word') {
-              const extraSubs: string[] = [];
-              const extraCurrentShellSubs: string[] = [];
-              const overflow = { truncated: false };
-              extractUnquotedHeredocSubstitutions(body, extraSubs, overflow, extraCurrentShellSubs);
-              if (overflow.truncated) truncated = true;
-              const mergedCurrentShellSubs = extraCurrentShellSubs.length > 0
-                ? [...(targetTok.word.currentShellSubstitutions ?? []), ...extraCurrentShellSubs]
-                : targetTok.word.currentShellSubstitutions;
-              tokens[hd.targetTokenIndex] = {
-                kind: 'word',
-                word: {
-                  ...targetTok.word,
-                  substitutions: extraSubs.length > 0
-                    ? [...targetTok.word.substitutions, ...extraSubs]
-                    : targetTok.word.substitutions,
-                  ...(mergedCurrentShellSubs && mergedCurrentShellSubs.length > 0
-                    ? { currentShellSubstitutions: mergedCurrentShellSubs }
-                    : {}),
-                  heredocBodies: [...(targetTok.word.heredocBodies ?? []), body],
-                },
-              };
+              if (!hd.quoted) {
+                const extraSubs: string[] = [];
+                const extraCurrentShellSubs: string[] = [];
+                const overflow = { truncated: false };
+                extractUnquotedHeredocSubstitutions(body, extraSubs, overflow, extraCurrentShellSubs);
+                if (overflow.truncated) truncated = true;
+                const mergedCurrentShellSubs = extraCurrentShellSubs.length > 0
+                  ? [...(targetTok.word.currentShellSubstitutions ?? []), ...extraCurrentShellSubs]
+                  : targetTok.word.currentShellSubstitutions;
+                tokens[hd.targetTokenIndex] = {
+                  kind: 'word',
+                  word: {
+                    ...targetTok.word,
+                    substitutions: extraSubs.length > 0
+                      ? [...targetTok.word.substitutions, ...extraSubs]
+                      : targetTok.word.substitutions,
+                    ...(mergedCurrentShellSubs && mergedCurrentShellSubs.length > 0
+                      ? { currentShellSubstitutions: mergedCurrentShellSubs }
+                      : {}),
+                    heredocBodies: [...(targetTok.word.heredocBodies ?? []), body],
+                  },
+                };
+              } else {
+                tokens[hd.targetTokenIndex] = {
+                  kind: 'word',
+                  word: {
+                    ...targetTok.word,
+                    quotedHeredocBodies: [...(targetTok.word.quotedHeredocBodies ?? []), body],
+                  },
+                };
+              }
             }
           }
         }

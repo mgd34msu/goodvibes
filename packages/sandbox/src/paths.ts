@@ -319,11 +319,37 @@ export function isDisallowedWindowsUncHostOrShare(server: string, share: string)
   return false;
 }
 
+function normalizeWindowsUncSubpathSegments(rawSegments: readonly string[]): {
+  readonly segments: readonly string[];
+  readonly escapedShareRoot: boolean;
+} {
+  const segs: string[] = [];
+  let escapedShareRoot = false;
+  for (const rawSeg of rawSegments) {
+    if (!rawSeg || rawSeg === '.') continue;
+    if (rawSeg === '..') {
+      if (segs.length === 0) escapedShareRoot = true;
+      else segs.pop();
+      continue;
+    }
+    const cleaned = rawSeg.replace(/:.*$/, '').replace(/[. ]+$/, '');
+    if (!cleaned || cleaned === '.') continue;
+    if (cleaned === '..') {
+      if (segs.length === 0) escapedShareRoot = true;
+      else segs.pop();
+      continue;
+    }
+    segs.push(cleaned);
+  }
+  return { segments: segs, escapedShareRoot };
+}
+
 export function parseWindowsUncComponents(rawPath: string): {
   readonly isDeviceUnc: boolean;
   readonly server: string;
   readonly share: string;
   readonly subpathSegments: readonly string[];
+  readonly escapedShareRoot: boolean;
 } | null {
   const slashNorm = rawPath.trim().replaceAll('/', '\\');
   let rest: string;
@@ -339,11 +365,13 @@ export function parseWindowsUncComponents(rawPath: string): {
     return null;
   }
   const parts = rest.split('\\').filter(Boolean);
+  const normalized = normalizeWindowsUncSubpathSegments(parts.slice(2));
   return {
     isDeviceUnc,
     server: parts[0] ?? '',
     share: parts[1] ?? '',
-    subpathSegments: parts.slice(2),
+    subpathSegments: normalized.segments,
+    escapedShareRoot: normalized.escapedShareRoot,
   };
 }
 
@@ -382,7 +410,7 @@ export function matchesForbiddenSystemPath(candidate: string, caseInsensitive = 
   if (isWindowsStylePath(trimmed)) {
     const unc = parseWindowsUncComponents(trimmed);
     if (unc !== null) {
-      if (unc.subpathSegments.length === 0 || isDisallowedWindowsUncHostOrShare(unc.server, unc.share)) {
+      if (unc.escapedShareRoot || unc.subpathSegments.length === 0 || isDisallowedWindowsUncHostOrShare(unc.server, unc.share)) {
         return true;
       }
     }

@@ -1,24 +1,17 @@
-import { randomUUID } from 'node:crypto';
 import {
-  chmodSync,
   closeSync,
   constants,
-  existsSync,
   fstatSync,
   lstatSync,
-  mkdirSync,
   openSync,
   readdirSync,
-  readFileSync,
   readSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
 import { redactCommandLineForHistory, type SlashCommandDef } from './commands.ts';
+import { readRegularPrivateFile, writePrivateJsonAtomic } from './private-state-file.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { copyToClipboard as copyToClipboardUnified, type CopyOutcome } from './tui/selection-clipboard.ts';
 
@@ -194,9 +187,10 @@ export function expandAtFileMentions(
 /** Load persisted CLI input history (capped at 500 redacted entries). */
 export function loadCliHistory(dataDir: string): string[] {
   const histPath = join(dataDir, 'cli-history.json');
-  if (!existsSync(histPath)) return [];
+  const raw = readRegularPrivateFile(histPath, 2 * 1024 * 1024);
+  if (raw === null) return [];
   try {
-    const parsed = JSON.parse(readFileSync(histPath, 'utf8')) as unknown;
+    const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
     return parsed
       .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
@@ -213,20 +207,11 @@ export function saveCliHistory(
   slashMap: ReadonlyMap<string, SlashCommandDef>,
 ): void {
   const histPath = join(dataDir, 'cli-history.json');
-  mkdirSync(dirname(histPath), { recursive: true, mode: 0o700 });
   const sanitized = entries
     .map((line) => redactCommandLineForHistory(line, slashMap))
     .filter((line) => line.trim().length > 0)
     .slice(0, MAX_HISTORY_ENTRIES);
-  const tmpPath = `${histPath}.tmp.${process.pid}.${randomUUID()}`;
-  try {
-    writeFileSync(tmpPath, `${JSON.stringify(sanitized, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
-    chmodSync(tmpPath, 0o600);
-    renameSync(tmpPath, histPath);
-  } catch (err) {
-    try { unlinkSync(tmpPath); } catch { /* ignore */ }
-    throw err;
-  }
+  writePrivateJsonAtomic(histPath, `${JSON.stringify(sanitized, null, 2)}\n`, 'cli history');
 }
 
 /**

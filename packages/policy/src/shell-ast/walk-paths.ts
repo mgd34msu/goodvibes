@@ -427,7 +427,7 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
-      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) { sink.markOpaque(); continue; }
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built), Boolean(w.hasUnquotedGlob))) { sink.markOpaque(); continue; }
       if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
         if (prog === 'touch' || prog === 'truncate') {
           if (w.value.startsWith('--')) {
@@ -505,7 +505,7 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
-      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) { sink.markOpaque(); continue; }
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built), Boolean(w.hasUnquotedGlob))) { sink.markOpaque(); continue; }
       if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
         if (prog === 'cp' && (w.value === '-r' || w.value === '-R' || w.value === '-a' || matchesBoolLongOpt(w.value, '--recursive', 4) || matchesBoolLongOpt(w.value, '--archive', 4) || matchesBoolLongOpt(w.value, '--parents', 4))) {
           isRecursiveCp = true;
@@ -670,7 +670,7 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
-      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) { sink.markOpaque(); continue; }
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built), Boolean(w.hasUnquotedGlob))) { sink.markOpaque(); continue; }
       if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
         if (w.value.startsWith('--')) {
           const eq = w.value.indexOf('=');
@@ -760,7 +760,7 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
-      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) { sink.markOpaque(); continue; }
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built), Boolean(w.hasUnquotedGlob))) { sink.markOpaque(); continue; }
       if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
         if (w.value.startsWith('--')) {
           const eq = w.value.indexOf('=');
@@ -862,7 +862,7 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
-      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) { sink.markOpaque(); continue; }
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built), Boolean(w.hasUnquotedGlob))) { sink.markOpaque(); continue; }
       if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
         const sortOutOpt = matchLongOpt(w.value, '--output', 3);
         if (w.value === '-o' || (sortOutOpt !== null && !sortOutOpt.hasEq)) {
@@ -954,7 +954,7 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
-      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) {
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built), Boolean(w.hasUnquotedGlob))) {
         sink.markOpaque();
         continue;
       }
@@ -1205,7 +1205,7 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
         continue;
       }
       prevFlagCouldTakeValue = false;
-      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built))) {
+      if (!afterDash && canDynamicWordBeFlag(w.value, Boolean(w.built), Boolean(w.hasUnquotedGlob))) {
         sink.markOpaque();
         continue;
       }

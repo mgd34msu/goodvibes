@@ -25,6 +25,33 @@ const SETARCH_BOOL_LONG_FLAGS = flags(
 );
 const SETARCH_BOOL_SHORT_FLAGS = flags('-B', '-F', '-I', '-L', '-R', '-S', '-T', '-X', '-Z', '-3', '-v', '-h', '-V');
 
+const SETARCH_ALIAS_SPEC: WrapperSpec = {
+  valueFlags: flags('-p', '--pid'),
+  optionalLongFlags: flags('--show'),
+  boolLongFlags: SETARCH_BOOL_LONG_FLAGS,
+  boolShortFlags: SETARCH_BOOL_SHORT_FLAGS,
+};
+
+const GDB_WRAPPER_SPEC: WrapperSpec = {
+  commandFlags: flags('-ex', '--ex', '-eval-command', '--eval-command', '-iex', '--iex', '-init-eval-command', '--init-eval-command'),
+  valueFlags: flags(
+    '-x', '-command', '--command', '-ix', '-init-command', '--init-command',
+    '-d', '--directory', '-e', '--exec', '-s', '--symbols', '-se', '-c', '--core',
+    '-p', '--pid', '-b', '--baud', '-l', '--timeout', '-t', '--tty', '-i', '--interpreter',
+    '-data-directory', '--data-directory',
+  ),
+  boolLongFlags: flags(
+    '-batch', '--batch', '-batch-silent', '--batch-silent', '-args', '--args',
+    '-q', '-quiet', '--quiet', '-silent', '--silent', '-n', '-nh', '-nx', '--nh', '--nx',
+    '-nw', '--nw', '-tui', '--tui', '-w', '-f', '-fullname', '--fullname',
+    '-readnow', '--readnow', '-readnever', '--readnever', '-statistics', '--statistics',
+    '-return-child-result', '--return-child-result', '-write', '--write',
+    '-help', '--help', '-h', '-version', '--version', '-v', '-configuration', '--configuration',
+  ),
+  chdirFlags: flags('-cd', '--cd'),
+  runsRest: false,
+};
+
 export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
   sudo: {
     valueFlags: flags('-a', '--auth-type', '-u', '--user', '-g', '--group', '-C', '--close-from', '-h', '--host', '-p', '--prompt', '-r', '--role', '-t', '--type', '-T', '--command-timeout', '-U', '--other-user', '-R', '--chroot'),
@@ -241,24 +268,9 @@ export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
     positionals: 1,
     positionalPattern: SETARCH_ARCH_RE,
   },
-  linux64: {
-    valueFlags: flags('-p', '--pid'),
-    optionalLongFlags: flags('--show'),
-    boolLongFlags: SETARCH_BOOL_LONG_FLAGS,
-    boolShortFlags: SETARCH_BOOL_SHORT_FLAGS,
-  },
-  linux32: {
-    valueFlags: flags('-p', '--pid'),
-    optionalLongFlags: flags('--show'),
-    boolLongFlags: SETARCH_BOOL_LONG_FLAGS,
-    boolShortFlags: SETARCH_BOOL_SHORT_FLAGS,
-  },
-  uname26: {
-    valueFlags: flags('-p', '--pid'),
-    optionalLongFlags: flags('--show'),
-    boolLongFlags: SETARCH_BOOL_LONG_FLAGS,
-    boolShortFlags: SETARCH_BOOL_SHORT_FLAGS,
-  },
+  linux64: SETARCH_ALIAS_SPEC,
+  linux32: SETARCH_ALIAS_SPEC,
+  uname26: SETARCH_ALIAS_SPEC,
   unshare: {
     valueFlags: flags(
       '-S', '--setuid', '-G', '--setgid', '-R', '--root', '-l', '--load-interp', '--propagation',
@@ -386,82 +398,31 @@ export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
     boolShortFlags: flags('-0', '-l', '-h', '-V'),
     chdirFlags: flags('-w', '--pwd', '--cwd'),
   },
-  gdb: {
-    commandFlags: flags('-ex', '--ex', '-eval-command', '--eval-command', '-iex', '--iex', '-init-eval-command', '--init-eval-command'),
-    valueFlags: flags(
-      '-x', '-command', '--command', '-ix', '-init-command', '--init-command',
-      '-d', '--directory', '-e', '--exec', '-s', '--symbols', '-se', '-c', '--core',
-      '-p', '--pid', '-b', '--baud', '-l', '--timeout', '-t', '--tty', '-i', '--interpreter',
-      '-data-directory', '--data-directory',
-    ),
-    boolLongFlags: flags(
-      '-batch', '--batch', '-batch-silent', '--batch-silent', '-args', '--args',
-      '-q', '-quiet', '--quiet', '-silent', '--silent', '-n', '-nh', '-nx', '--nh', '--nx',
-      '-nw', '--nw', '-tui', '--tui', '-w', '-f', '-fullname', '--fullname',
-      '-readnow', '--readnow', '-readnever', '--readnever', '-statistics', '--statistics',
-      '-return-child-result', '--return-child-result', '-write', '--write',
-      '-help', '--help', '-h', '-version', '--version', '-v', '-configuration', '--configuration',
-    ),
-    chdirFlags: flags('-cd', '--cd'),
-    runsRest: false,
+  entr: {
+    boolShortFlags: flags('-a', '-c', '-d', '-n', '-p', '-r', '-s', '-z'),
   },
-  'gdb-multiarch': {
-    commandFlags: flags('-ex', '--ex', '-eval-command', '--eval-command', '-iex', '--iex', '-init-eval-command', '--init-eval-command'),
+  watchexec: {
     valueFlags: flags(
-      '-x', '-command', '--command', '-ix', '-init-command', '--init-command',
-      '-d', '--directory', '-e', '--exec', '-s', '--symbols', '-se', '-c', '--core',
-      '-p', '--pid', '-b', '--baud', '-l', '--timeout', '-t', '--tty', '-i', '--interpreter',
-      '-data-directory', '--data-directory',
+      '-w', '--watch', '-W', '--watch-file', '-e', '--exts', '-f', '--filter', '--filter-file',
+      '-i', '--ignore', '--ignore-file', '--fs-events', '-d', '--debounce', '-s', '--signal',
+      '--stop-signal', '--stop-timeout', '--map-signal', '-E', '--env', '--shell', '--wrap-process',
+      '--emit-events-to', '--log-file', '-o', '--on-busy-update', '--delay-run', '--project-origin',
+      '--socket', '--color', '--timings', '--bell',
     ),
+    optionalLongFlags: flags('--clear', '--poll'),
     boolLongFlags: flags(
-      '-batch', '--batch', '-batch-silent', '--batch-silent', '-args', '--args',
-      '-q', '-quiet', '--quiet', '-silent', '--silent', '-n', '-nh', '-nx', '--nh', '--nx',
-      '-nw', '--nw', '-tui', '--tui', '-w', '-f', '-fullname', '--fullname',
-      '-readnow', '--readnow', '-readnever', '--readnever', '-statistics', '--statistics',
-      '-return-child-result', '--return-child-result', '-write', '--write',
-      '-help', '--help', '-h', '-version', '--version', '-v', '-configuration', '--configuration',
+      '--restart', '--no-shell', '--postpone', '--quiet', '--verbose', '--no-vcs-ignore',
+      '--no-project-ignore', '--no-global-ignore', '--no-default-ignore', '--no-discover-ignore',
+      '--ignore-nothing', '--watch-non-recursive', '--stdin-quit', '--no-process-group',
+      '--only-emit-events', '--print-events', '--manual', '--help', '--version',
     ),
-    chdirFlags: flags('-cd', '--cd'),
-    runsRest: false,
+    boolShortFlags: flags('-r', '-p', '-n', '-N', '-q', '-v', '-h', '-V', '-c', '-1'),
+    chdirFlags: flags('--workdir'),
   },
-  'rust-gdb': {
-    commandFlags: flags('-ex', '--ex', '-eval-command', '--eval-command', '-iex', '--iex', '-init-eval-command', '--init-eval-command'),
-    valueFlags: flags(
-      '-x', '-command', '--command', '-ix', '-init-command', '--init-command',
-      '-d', '--directory', '-e', '--exec', '-s', '--symbols', '-se', '-c', '--core',
-      '-p', '--pid', '-b', '--baud', '-l', '--timeout', '-t', '--tty', '-i', '--interpreter',
-      '-data-directory', '--data-directory',
-    ),
-    boolLongFlags: flags(
-      '-batch', '--batch', '-batch-silent', '--batch-silent', '-args', '--args',
-      '-q', '-quiet', '--quiet', '-silent', '--silent', '-n', '-nh', '-nx', '--nh', '--nx',
-      '-nw', '--nw', '-tui', '--tui', '-w', '-f', '-fullname', '--fullname',
-      '-readnow', '--readnow', '-readnever', '--readnever', '-statistics', '--statistics',
-      '-return-child-result', '--return-child-result', '-write', '--write',
-      '-help', '--help', '-h', '-version', '--version', '-v', '-configuration', '--configuration',
-    ),
-    chdirFlags: flags('-cd', '--cd'),
-    runsRest: false,
-  },
-  cgdb: {
-    commandFlags: flags('-ex', '--ex', '-eval-command', '--eval-command', '-iex', '--iex', '-init-eval-command', '--init-eval-command'),
-    valueFlags: flags(
-      '-x', '-command', '--command', '-ix', '-init-command', '--init-command',
-      '-d', '--directory', '-e', '--exec', '-s', '--symbols', '-se', '-c', '--core',
-      '-p', '--pid', '-b', '--baud', '-l', '--timeout', '-t', '--tty', '-i', '--interpreter',
-      '-data-directory', '--data-directory',
-    ),
-    boolLongFlags: flags(
-      '-batch', '--batch', '-batch-silent', '--batch-silent', '-args', '--args',
-      '-q', '-quiet', '--quiet', '-silent', '--silent', '-n', '-nh', '-nx', '--nh', '--nx',
-      '-nw', '--nw', '-tui', '--tui', '-w', '-f', '-fullname', '--fullname',
-      '-readnow', '--readnow', '-readnever', '--readnever', '-statistics', '--statistics',
-      '-return-child-result', '--return-child-result', '-write', '--write',
-      '-help', '--help', '-h', '-version', '--version', '-v', '-configuration', '--configuration',
-    ),
-    chdirFlags: flags('-cd', '--cd'),
-    runsRest: false,
-  },
+  gdb: GDB_WRAPPER_SPEC,
+  'gdb-multiarch': GDB_WRAPPER_SPEC,
+  'rust-gdb': GDB_WRAPPER_SPEC,
+  cgdb: GDB_WRAPPER_SPEC,
   lldb: {
     commandFlags: flags('-o', '--one-line', '-O', '--one-line-before-file', '-k', '--one-line-on-crash'),
     valueFlags: flags(
@@ -1298,6 +1259,8 @@ export function handleWrapperSpec(
   let consumedPos = 0;
   let activePositionalPattern = spec.positionalPattern;
   let watchExecMode = false;
+  let entrShellMode = false;
+  let watchexecNoShell = false;
   let wrapperShellMode = false;
   let systemdOpaqueTarget = false;
   let systemdPreservesOrSetsCwd = false;
@@ -1530,6 +1493,35 @@ export function handleWrapperSpec(
     if (prog === 'watch' && (w.value === '-x' || w.value === '--exec')) {
       watchExecMode = true;
       i += 1;
+      continue;
+    }
+    if (prog === 'entr' && !w.built && w.value.startsWith('-') && !w.value.startsWith('--') && w.value.includes('s')) {
+      entrShellMode = true;
+    }
+    if (prog === 'watchexec' && (w.value === '-E' || w.value === '--env')) {
+      const envWord = workRest[i + 1];
+      if (envWord) recordWrapperEnvWord(envWord, childState);
+      i += envWord ? 2 : 1;
+      continue;
+    }
+    if (prog === 'watchexec' && w.value.startsWith('--env=')) {
+      const eq = w.raw.indexOf('=');
+      recordWrapperEnvWord({ ...w, raw: eq >= 0 ? w.raw.slice(eq + 1) : w.value.slice(6), value: w.value.slice(6) }, childState);
+      i += 1;
+      continue;
+    }
+    if (prog === 'watchexec' && !w.built && (w.value === '-n' || w.value === '--no-shell')) {
+      watchexecNoShell = true;
+      i += 1;
+      continue;
+    }
+    if (prog === 'watchexec' && (w.value === '--shell' || w.value.startsWith('--shell='))) {
+      const shVal = w.value.startsWith('--shell=') ? w.value.slice('--shell='.length) : (workRest[i + 1]?.value ?? '');
+      if (shVal === 'none') watchexecNoShell = true;
+      else if (shVal && shVal !== 'sh' && shVal !== 'bash' && shVal !== 'zsh') {
+        noteUnread(`watchexec overrides shell via --shell "${shVal}"`);
+      }
+      i += w.value.startsWith('--shell=') ? 1 : (workRest[i + 1] ? 2 : 1);
       continue;
     }
     if (prog === 'nsenter' && (w.value === '-r' || w.value === '-w' || w.value === '-m' || w.value === '-a')) {
@@ -2517,15 +2509,17 @@ export function handleWrapperSpec(
   }
   const effectiveRunsRest = spec.runsRest !== false || (prog === 'runuser' && runuserDirectUser);
   if (effectiveRunsRest && i < workRest.length) {
-    // `watch` executes its command string via `sh -c` unless `-x`/`--exec` is passed
-    if (prog === 'watch' && !watchExecMode) {
+    // `watch` (without `-x`), `entr -s`, and `watchexec` (without `-n`/`--no-shell`/`--shell=none`) run via `sh -c`.
+    if ((prog === 'watch' && !watchExecMode) || (prog === 'entr' && entrShellMode) || (prog === 'watchexec' && !watchexecNoShell)) {
       const restSlice = workRest.slice(i);
       if (restSlice.some((w) => w.built)) {
-        noteUnread('watch executes dynamic command string');
+        noteUnread(`${prog} executes dynamic command string`);
       }
       walkText(restSlice.map((w) => w.value).join(' '), childState, depth + 1);
     } else {
-      let forwardedWords: ShellWord[] = workRest.slice(i);
+      let forwardedWords: ShellWord[] = prog === 'entr'
+        ? workRest.slice(i).map((w) => (w.value === '/_' ? { ...w, built: true } : w))
+        : workRest.slice(i);
       let xargsForcedPiped = false;
       if (prog === 'xargs') {
         xargsForcedPiped = true;

@@ -1,4 +1,5 @@
 import { resolve } from 'node:path';
+import { canDynamicWordBeFlag } from './option-flag-specs.ts';
 import { stripRedirectFdPrefix, type ShellWord } from './tokenizer.ts';
 import {
   applyShellCaseAttr,
@@ -27,18 +28,7 @@ import {
   type WalkProgramCallContext,
   type WalkState,
 } from './walk-types.ts';
-import {
-  BUN_VALUE_FLAGS,
-  BUNX_BOOL_FLAGS,
-  BUNX_SHORT_BOOL_CHARS,
-  BUSYBOX_QUERY_FLAGS,
-  expandParallelInputGroups,
-  matchParallelOption,
-  NPX_BOOL_FLAGS,
-  NPX_SHORT_BOOL_CHARS,
-  NPX_VALUE_FLAGS,
-  SHELL_VALUE_FLAGS,
-} from './walk-wrappers.ts';
+import { BUN_VALUE_FLAGS, BUNX_BOOL_FLAGS, BUNX_SHORT_BOOL_CHARS, BUSYBOX_QUERY_FLAGS, expandParallelInputGroups, matchParallelOption, NPX_BOOL_FLAGS, NPX_SHORT_BOOL_CHARS, NPX_VALUE_FLAGS, SHELL_VALUE_FLAGS } from './walk-wrappers.ts';
 
 export function handleVarAndOptionBuiltins(
   ctx: WalkContext,
@@ -2101,7 +2091,7 @@ export function handleBusyboxAndRunners(
       const wFlag = rest[fi]!;
       const flag = wFlag.value;
       if (flag === '--') break;
-      if (wFlag.built) {
+      if (wFlag.built || canDynamicWordBeFlag(flag, false, Boolean(wFlag.hasUnquotedGlob))) {
         noteUnread(`${prog} uses dynamic argument/option "${flag}"`);
       }
       if (flag === '-x' || flag === '-X' || flag === '--exec' || flag === '--exec-batch') {
@@ -2288,7 +2278,7 @@ export function handleBusyboxAndRunners(
     for (let i = 0; i < rest.length; i += 1) {
       const wFlag = rest[i]!;
       const flag = wFlag.value;
-      if (wFlag.built) {
+      if (wFlag.built || canDynamicWordBeFlag(flag, false, Boolean(wFlag.hasUnquotedGlob))) {
         noteUnread(`find uses dynamic argument/predicate "${flag}"`);
       }
       if (flag === '-files0-from' || flag.startsWith('-files0-from=')) {

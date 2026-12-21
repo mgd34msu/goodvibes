@@ -1,5 +1,11 @@
 import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
+import {
+  canDynamicWordBeFlag,
+  RSYNC_BOOL_LONG_FLAGS,
+  RSYNC_BOOL_SHORT_CHARS,
+  RSYNC_VALUE_LONG_FLAGS,
+} from './shell-ast/option-flag-specs.ts';
 import { MOSH_SAFE_BOOL_OPTS, MOSH_SAFE_VALUE_OPTS } from './shell-ast/ssh-recipients.ts';
 import { extractTokenPathCandidates, matchShortValueFlag } from './short-flag-paths.ts';
 export { matchShortValueFlag };
@@ -1514,6 +1520,7 @@ export function checkRemoteShellArgs(
   args: readonly string[],
   localHostNames: readonly string[],
   argBuiltFlags?: readonly boolean[],
+  argGlobFlags?: readonly boolean[],
 ): ProductReachResult | null {
   let firstPosIdx = args.length;
   for (let at = 0; at < args.length; at += 1) {
@@ -1522,7 +1529,7 @@ export function checkRemoteShellArgs(
       firstPosIdx = at + 1;
       break;
     }
-    if (argBuiltFlags?.[at]) {
+    if (argBuiltFlags?.[at] || canDynamicWordBeFlag(word, false, Boolean(argGlobFlags?.[at]))) {
       return { reachesProduct: true, reason: `Remote shell "${name}" uses dynamic option or host "${word}".` };
     }
     if (!word.startsWith('-') || word === '-') {
@@ -1645,44 +1652,11 @@ export function extractRsyncRemoteHost(operand: string): string | null {
   return extractScpRemoteHost(clean);
 }
 
-const RSYNC_VALUE_LONG_FLAGS: ReadonlySet<string> = new Set([
-  '--exclude', '--include', '--filter', '--exclude-from', '--include-from',
-  '--compare-dest', '--copy-dest', '--link-dest', '--temp-dir', '--backup-dir', '--suffix',
-  '--bwlimit', '--timeout', '--contimeout', '--address', '--port', '--sockopts', '--outbuf',
-  '--iconv', '--chmod', '--chown', '--usermap', '--groupmap', '--out-format', '--log-file',
-  '--log-file-format', '--password-file', '--early-input', '--write-batch', '--only-write-batch',
-  '--read-batch', '--protocol', '--checksum-choice', '--compress-choice', '--compress-level',
-  '--skip-compress', '--max-size', '--min-size', '--max-delete', '--max-alloc', '--partial-dir',
-  '--info', '--debug', '--config', '--dparam', '--modify-window', '--block-size',
-  '--remote-option', '--copy-as', '--stop-after', '--stop-at', '--stderr',
-]);
-const RSYNC_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
-  '--archive', '--verbose', '--quiet', '--checksum', '--recursive', '--relative', '--no-relative',
-  '--no-implied-dirs', '--backup', '--update', '--inplace', '--append', '--append-verify',
-  '--dirs', '--links', '--copy-links', '--copy-unsafe-links', '--safe-links', '--munge-links',
-  '--copy-dirlinks', '--keep-dirlinks', '--hard-links', '--perms', '--executability', '--acls',
-  '--xattrs', '--owner', '--group', '--devices', '--specials', '--times', '--atimes', '--crtimes',
-  '--omit-dir-times', '--omit-link-times', '--super', '--fake-super', '--sparse', '--preallocate',
-  '--dry-run', '--whole-file', '--no-whole-file', '--one-file-system', '--existing',
-  '--ignore-existing', '--remove-source-files', '--del', '--delete', '--delete-before',
-  '--delete-during', '--delete-delay', '--delete-after', '--delete-excluded', '--ignore-missing-args',
-  '--delete-missing-args', '--ignore-errors', '--force', '--partial', '--delay-updates',
-  '--prune-empty-dirs', '--numeric-ids', '--ignore-times', '--size-only', '--compress',
-  '--cvs-exclude', '--from0', '--protect-args', '--secluded-args', '--no-secluded-args',
-  '--blocking-io', '--no-blocking-io', '--stats', '--8-bit-output', '--human-readable',
-  '--progress', '--itemize-changes', '--list-only', '--ipv4', '--ipv6', '--version', '--help',
-  '--fsync', '--open-noatime', '--fuzzy', '--mkpath', '--old-args',
-]);
-const RSYNC_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
-  'a', 'v', 'q', 'c', 'r', 'R', 'b', 'u', 'd', 'l', 'L', 'k', 'K', 'H', 'p', 'E', 'A', 'X',
-  'o', 'g', 't', 'O', 'J', 'D', 'S', 'n', 'W', 'x', 'z', 'C', 'F', 'i', 's', '0', '4', '6',
-  '8', 'h', 'P', 'I', 'm', 'U', 'y', 'V',
-]);
-
 export function checkRsyncArgs(
   args: readonly string[],
   localHostNames: readonly string[],
   argBuiltFlags?: readonly boolean[],
+  argGlobFlags?: readonly boolean[],
 ): ProductReachResult | null {
   let afterDoubleDash = false;
   let prevFlagCouldTakeValue = false;
@@ -1697,7 +1671,7 @@ export function checkRsyncArgs(
       continue;
     }
     prevFlagCouldTakeValue = false;
-    if (!afterDoubleDash && argBuiltFlags?.[i]) {
+    if (!afterDoubleDash && (argBuiltFlags?.[i] || canDynamicWordBeFlag(word, false, Boolean(argGlobFlags?.[i])))) {
       return { reachesProduct: true, reason: `Command "rsync" uses dynamic option or operand "${word}".` };
     }
     if (!afterDoubleDash && word.startsWith('-') && word !== '-') {
@@ -1800,6 +1774,7 @@ export function checkTarArgs(
   args: readonly string[],
   localHostNames: readonly string[],
   argBuiltFlags?: readonly boolean[],
+  argGlobFlags?: readonly boolean[],
 ): ProductReachResult | null {
   let forceLocal = false;
   let prevFlagCouldTakeValue = false;
@@ -1814,7 +1789,7 @@ export function checkTarArgs(
       break;
     }
     prevFlagCouldTakeValue = false;
-    if (argBuiltFlags?.[i]) {
+    if (argBuiltFlags?.[i] || canDynamicWordBeFlag(word, false, Boolean(argGlobFlags?.[i]))) {
       return {
         reachesProduct: true,
         reason: `Command "tar" uses dynamic option or operand "${word}".`,
@@ -2071,6 +2046,7 @@ export function checkGitExecArgs(
   gvHomes?: readonly string[],
   argBuiltFlags?: readonly boolean[],
   assignedValues?: ReadonlyMap<string, readonly string[]>,
+  argGlobFlags?: readonly boolean[],
 ): ProductReachResult | null {
   const gitConfigPairRuns = (pair: string | undefined, isBuilt?: boolean): boolean => {
     if (pair === undefined || isBuilt) return true;
@@ -2104,7 +2080,7 @@ export function checkGitExecArgs(
       return null;
     }
     prevGlobalFlagCouldTakeValue = false;
-    if (argBuiltFlags?.[at]) {
+    if (argBuiltFlags?.[at] || canDynamicWordBeFlag(word, false, Boolean(argGlobFlags?.[at]))) {
       return { reachesProduct: true, reason: `Command "git" uses dynamic option or subcommand "${word}".` };
     }
     const isSeparateConfig = word === '-c' || word === '--config-env';
@@ -2181,6 +2157,7 @@ export function checkGitExecArgs(
   }
   const subArgs = args.slice(at + 1);
   const subBuiltFlags = argBuiltFlags?.slice(at + 1);
+  const subGlobFlags = argGlobFlags?.slice(at + 1);
 
   if (sub === 'config') {
     const valuedLongSpecs: ReadonlyArray<readonly [string, number]> = [
@@ -2229,7 +2206,7 @@ export function checkGitExecArgs(
         continue;
       }
       prevCfgFlagCouldTakeValue = false;
-      if (subBuiltFlags?.[index]) {
+      if (subBuiltFlags?.[index] || canDynamicWordBeFlag(word, false, Boolean(subGlobFlags?.[index]))) {
         return { reachesProduct: true, reason: `Command "git config" uses dynamic option or key "${word}".` };
       }
       if (word === '-e' || matchesBoolLongOpt(word, '--edit', 3) || hasShortBoolFlag(word, 'e', shortValueFlags)) {
@@ -2301,7 +2278,7 @@ export function checkGitExecArgs(
   if (sub === 'submodule') {
     for (let index = 0; index < subArgs.length; index += 1) {
       const word = subArgs[index]!;
-      if (subBuiltFlags?.[index]) {
+      if (subBuiltFlags?.[index] || canDynamicWordBeFlag(word, false, Boolean(subGlobFlags?.[index]))) {
         return { reachesProduct: true, reason: `Command "git submodule" uses dynamic subcommand or option "${word}".` };
       }
       if (word === '--') {
@@ -2445,7 +2422,7 @@ export function checkGitExecArgs(
       break;
     }
     prevSubFlagCouldTakeValue = false;
-    if (subBuiltFlags?.[index]) {
+    if (subBuiltFlags?.[index] || canDynamicWordBeFlag(word, false, Boolean(subGlobFlags?.[index]))) {
       return { reachesProduct: true, reason: `Command "git ${sub}" uses dynamic option or argument "${word}".` };
     }
     if (

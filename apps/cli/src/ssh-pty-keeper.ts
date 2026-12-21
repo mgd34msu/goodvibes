@@ -221,6 +221,10 @@ def main():
     sys.stdout.write(json.dumps({"ok": False, "error": "Refusing symlinked PTY keeper socket path"}) + "\\n")
     sys.stdout.flush()
     return
+  if os.path.isdir(sock_path):
+    sys.stdout.write(json.dumps({"ok": False, "error": "Refusing directory at PTY keeper socket path"}) + "\\n")
+    sys.stdout.flush()
+    return
   if os.path.exists(sock_path) and not os.path.isdir(sock_path):
     probe_live = False
     probe_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -846,9 +850,9 @@ def keeper_open(params):
   runtime_dir = get_pty_runtime_dir()
   sock_path = os.path.join(runtime_dir, f"{pty_id}.sock")
   if os.path.islink(sock_path):
-    sys.stdout.write(json.dumps({"ok": False, "error": "Refusing symlinked PTY keeper socket path"}) + "\\n")
-    sys.stdout.flush()
-    return
+    raise PermissionError("Refusing symlinked PTY keeper socket path")
+  if os.path.isdir(sock_path):
+    raise PermissionError("Refusing directory at PTY keeper socket path")
   if os.path.exists(sock_path) and not os.path.isdir(sock_path):
     try:
       existing_info = keeper_rpc(pty_id, {"op": "info"}, timeout_s=0.5)

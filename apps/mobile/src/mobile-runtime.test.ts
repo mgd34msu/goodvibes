@@ -715,6 +715,38 @@ describe('MobilePhoneNodeBridge & Live Activity state', () => {
     await Promise.resolve();
     expect(cameraCalls).toBe(0);
     expect(rpcCalls.filter((c) => c.method === 'phone.commandResult')).toHaveLength(0);
+
+    // 4. Grant revoked to 'deny' while confirmAsk is pending fails closed without invoking capability
+    let resolveConfirmDeny: ((approved: boolean) => void) | undefined;
+    const revokeBridge = new MobilePhoneNodeBridge({
+      deviceId: 'dev_mobile_revoke',
+      initialGrants: { camera: 'ask' },
+      nowFn: () => now,
+      confirmAsk: () => new Promise<boolean>((resolve) => {
+        resolveConfirmDeny = resolve;
+      }),
+      capabilities: {
+        captureCamera: async () => {
+          cameraCalls += 1;
+          return { photo: 'should-not-run' };
+        },
+      },
+    });
+    const revokePromise = revokeBridge.executeCommand({
+      eventType: 'phone.command',
+      commandId: 'phcmd_revoke_in_ask',
+      deviceId: 'dev_mobile_revoke',
+      command: 'camera.capture',
+      capability: 'camera',
+      expiresAtMs: now + 60_000,
+    });
+    await Promise.resolve();
+    revokeBridge.setGrant('camera', 'deny');
+    resolveConfirmDeny?.(true);
+    const revokeResult = await revokePromise;
+    expect(revokeResult?.ok).toBe(false);
+    expect(revokeResult?.error).toMatch(/denied/i);
+    expect(cameraCalls).toBe(0);
   });
 
   test('formats Live Activity turn-progress state across turn and approval lifecycle events', () => {

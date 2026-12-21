@@ -1031,4 +1031,125 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
       reported.filter((r) => r.method === 'phone.commandResult' || r.method === 'device.commandResult'),
     ).toHaveLength(0);
   });
+
+  test('enforces expiresAtMs before and after confirmAsk and re-checks deny grant revocation after confirmAsk', async () => {
+    const scope = 'https://host-expiry-grant.example';
+    savePhoneNodeIdentity({ nodeId: 'dev_exp_1', label: 'Phone' }, scope);
+
+    let now = 1_700_000_000_000;
+    let cameraCalls = 0;
+    let clipboardCalls = 0;
+    const reported: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const handlers = new Set<(ev: Record<string, unknown>) => void>();
+
+    const executor = new PhoneNodeExecutor(
+      { camera: 'ask', clipboard: 'allow', screen: 'ask', location: 'ask', notify: 'ask' },
+      {
+        async captureCamera() {
+          cameraCalls += 1;
+          return { width: 640, height: 480, mimeType: 'image/jpeg', byteLength: 10 };
+        },
+        async readClipboard() {
+          clipboardCalls += 1;
+          return 'secret-clipboard';
+        },
+      },
+      () => {},
+      [],
+      scope,
+      { nowFn: () => now },
+    );
+
+    const fakeClient: PhoneNodeDispatchClient = {
+      subscribeEvents(handler: (ev: unknown) => void) {
+        handlers.add(handler);
+        return () => { handlers.delete(handler); };
+      },
+      async call<T>(method: string, params?: unknown): Promise<T> {
+        reported.push({ method, params: (params ?? {}) as Record<string, unknown> });
+        return {} as T;
+      },
+    };
+
+    // 1. Pre-dispatch expired command via daemon envelope fails closed without calling binding
+    const parsedExpired = parseDispatchEnvelope({
+      event: 'phone.command',
+      commandId: 'cmd_pre_expired',
+      deviceId: 'dev_exp_1',
+      command: 'clipboard',
+      expiresAtMs: now - 1_000,
+    });
+    expect(parsedExpired?.expiresAtMs).toBe(now - 1_000);
+
+    let confirmResolver: ((approved: boolean) => void) | undefined;
+    const detach = attachDaemonDispatch(fakeClient, {
+      executor,
+      hostScope: scope,
+      nodeId: 'dev_exp_1',
+      drainOnAttach: false,
+      confirmAsk: () => new Promise<boolean>((resolve) => {
+        confirmResolver = resolve;
+      }),
+    });
+
+    for (const h of handlers) {
+      h({
+        event: 'phone.command',
+        commandId: 'cmd_pre_expired',
+        deviceId: 'dev_exp_1',
+        command: 'clipboard',
+        expiresAtMs: now - 1_000,
+      });
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(clipboardCalls).toBe(0);
+    const preExpReport = reported.find((r) => r.params['commandId'] === 'cmd_pre_expired');
+    expect(preExpReport?.params['ok']).toBe(false);
+    expect(String(preExpReport?.params['error'] ?? '')).toMatch(/expired/i);
+
+    // 2. Command that expires WHILE confirmAsk is pending fails closed even if confirmAsk resolves true
+    for (const h of handlers) {
+      h({
+        event: 'phone.command',
+        commandId: 'cmd_mid_expired',
+        deviceId: 'dev_exp_1',
+        command: 'camera',
+        expiresAtMs: now + 5_000,
+      });
+    }
+    await Promise.resolve();
+    now += 10_000;
+    confirmResolver?.(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(cameraCalls).toBe(0);
+    const midExpReport = reported.find((r) => r.params['commandId'] === 'cmd_mid_expired');
+    expect(midExpReport?.params['ok']).toBe(false);
+    expect(String(midExpReport?.params['error'] ?? '')).toMatch(/expired/i);
+
+    // 3. Grant changed to 'deny' WHILE confirmAsk is pending fails closed even if confirmAsk resolves true
+    for (const h of handlers) {
+      h({
+        event: 'phone.command',
+        commandId: 'cmd_revoked_in_ask',
+        deviceId: 'dev_exp_1',
+        command: 'camera',
+        expiresAtMs: now + 60_000,
+      });
+    }
+    await Promise.resolve();
+    executor.setGrant('camera', 'deny');
+    confirmResolver?.(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(cameraCalls).toBe(0);
+    const revokedReport = reported.find((r) => r.params['commandId'] === 'cmd_revoked_in_ask');
+    expect(revokedReport?.params['ok']).toBe(false);
+    expect(String(revokedReport?.params['error'] ?? '')).toMatch(/denied/i);
+
+    detach();
+  });
 });

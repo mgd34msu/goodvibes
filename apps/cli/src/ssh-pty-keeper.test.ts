@@ -400,4 +400,57 @@ describe('Persistent Detached Remote SSH PTY Keeper', () => {
     expect(statSync(decoyTargetDir).mode & 0o777).toBe(0o755);
     keeper.dispose();
   });
+
+  test('keeper_open rejects symlinked or directory socket path via JSON-RPC error without corrupting subsequent RPC framing', async () => {
+    const workspaceDir = makeTmpDir('gv-pty-sock-sym-ws-');
+    const runtimeRoot = makeTmpDir('gv-pty-sock-sym-xdg-');
+    const ptyRuntimeDir = join(runtimeRoot, 'goodvibes-pty');
+    mkdirSync(ptyRuntimeDir, { mode: 0o700 });
+    chmodSync(ptyRuntimeDir, 0o700);
+
+    // Plant a symlink at <runtime_dir>/sym-sock.sock and a directory at <runtime_dir>/dir-sock.sock
+    symlinkSync(join(runtimeRoot, 'nonexistent-target.sock'), join(ptyRuntimeDir, 'sym-sock.sock'));
+    mkdirSync(join(ptyRuntimeDir, 'dir-sock.sock'), { mode: 0o700 });
+
+    const client = createLocalPythonSshClient(workspaceDir, runtimeRoot);
+    await client.start();
+    const keeper = new SshPersistentPtyClient(client);
+
+    await expect(
+      keeper.open({
+        ptyId: 'sym-sock',
+        argv: ['/bin/sh', '-c', 'echo should-not-run'],
+        idleTtlSec: 30,
+      }),
+    ).rejects.toThrow(/Refusing symlinked PTY keeper socket path/);
+
+    await expect(
+      keeper.open({
+        ptyId: 'dir-sock',
+        argv: ['/bin/sh', '-c', 'echo should-not-run'],
+        idleTtlSec: 30,
+      }),
+    ).rejects.toThrow(/Refusing directory at PTY keeper socket path/);
+
+    // Subsequent RPCs on the exact same SSH shim MUST remain cleanly framed and functional
+    const listed = await keeper.list();
+    expect(Array.isArray(listed.ptys)).toBe(true);
+
+    const healthy = await keeper.open({
+      ptyId: 'after-sym-ok',
+      argv: ['python3', '-c', 'import sys; sys.stdout.write("RPC_INTACT\\n"); sys.stdout.flush()'],
+      idleTtlSec: 30,
+    });
+    spawnedPtyIds.push({ runtimeDir: runtimeRoot, workspaceDir, ptyId: healthy.ptyId });
+    expect(healthy.ptyId).toBe('after-sym-ok');
+    expect(healthy.pid).toBeGreaterThan(0);
+
+    await waitUntil(async () => {
+      const att = await keeper.attach(healthy.ptyId, { fromSeq: 0, stream: false });
+      return att.replay.includes('RPC_INTACT');
+    }, 'post-symlink healthy PTY output');
+
+    await keeper.close(healthy.ptyId);
+    keeper.dispose();
+  });
 });

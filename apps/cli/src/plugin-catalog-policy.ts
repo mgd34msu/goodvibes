@@ -1,8 +1,8 @@
-import { randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ManagedPolicy } from '@goodvibes/policy';
 import { parseMarketplaceIndex, type GovernedMarketplaceIndex } from '@goodvibes/tools-core';
+import { readRegularPrivateFile, writePrivateJsonAtomic } from './private-state-file.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
 const CATALOG_SEQUENCES_FILENAME = 'catalog-sequences.json';
@@ -70,11 +70,10 @@ function readAllFlagValues(
 
 function readStoredCatalogSequencesCli(ecosystemDir: string): Record<string, number> {
   const path = join(ecosystemDir, CATALOG_SEQUENCES_FILENAME);
-  if (!existsSync(path)) return {};
+  const raw = readRegularPrivateFile(path, 64 * 1024);
+  if (raw === null) return {};
   try {
-    const st = lstatSync(path);
-    if (st.isSymbolicLink() || !st.isFile()) return {};
-    const parsed = JSON.parse(readRegularFileBounded(path, 64 * 1024)) as unknown;
+    const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     const out: Record<string, number> = {};
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
@@ -89,37 +88,8 @@ function readStoredCatalogSequencesCli(ecosystemDir: string): Record<string, num
 }
 
 function writeStoredCatalogSequencesCli(ecosystemDir: string, sequences: Record<string, number>): void {
-  try {
-    const dirSt = lstatSync(ecosystemDir);
-    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
-      throw new Error(`Refusing symlink or non-directory catalog state dir at ${ecosystemDir}`);
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
-  mkdirSync(ecosystemDir, { recursive: true, mode: 0o700 });
-  const postDirSt = lstatSync(ecosystemDir);
-  if (postDirSt.isSymbolicLink() || !postDirSt.isDirectory()) {
-    throw new Error(`Refusing symlink or non-directory catalog state dir at ${ecosystemDir}`);
-  }
   const path = join(ecosystemDir, CATALOG_SEQUENCES_FILENAME);
-  try {
-    const st = lstatSync(path);
-    if (st.isSymbolicLink() || st.isDirectory()) {
-      throw new Error(`Refusing to overwrite symlink or directory at ${path}`);
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
-  const tmpPath = join(ecosystemDir, `${CATALOG_SEQUENCES_FILENAME}.${process.pid}.${randomUUID()}.tmp`);
-  try {
-    writeFileSync(tmpPath, `${JSON.stringify(sequences, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-    try { chmodSync(tmpPath, 0o600); } catch { /* ignore on win32 */ }
-    renameSync(tmpPath, path);
-  } catch (err) {
-    try { unlinkSync(tmpPath); } catch { /* ignore cleanup error */ }
-    throw err;
-  }
+  writePrivateJsonAtomic(path, `${JSON.stringify(sequences, null, 2)}\n`, 'catalog state');
 }
 
 export type VerifyCliMarketplaceCatalogResult =

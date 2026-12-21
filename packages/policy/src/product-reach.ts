@@ -1,16 +1,10 @@
 import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
-import {
-  getWrapperValueFlags,
-  walkShellCommand,
-  type WalkedProgram,
-} from './shell-ast/command-walk.ts';
-import {
-  REDIRECT_FD_PREFIX_RE,
-  stripRedirectFdPrefix,
-  type ShellWord,
-} from './shell-ast/tokenizer.ts';
+import { canDynamicWordBeFlag } from './shell-ast/option-flag-specs.ts';
+import { getWrapperValueFlags, walkShellCommand, type WalkedProgram } from './shell-ast/command-walk.ts';
+import { REDIRECT_FD_PREFIX_RE, stripRedirectFdPrefix, type ShellWord } from './shell-ast/tokenizer.ts';
+import { checkCliExecToolArgs } from './product-reach-cli-exec-rules.ts';
 import {
   ANCESTOR_TARGET_CMD_NAMES,
   AWK_COMMANDS,
@@ -512,17 +506,19 @@ function checkWalkedProgram(
     ? [prog.program, resolvedProgName]
     : [prog.program];
   const argBuiltFlags = prog.args.map((_, idx) => prog.words[idx + 1]?.built ?? false);
+  const argGlobFlags = prog.args.map((_, idx) => prog.words[idx + 1]?.hasUnquotedGlob ?? false);
 
   for (const name of programNamesToCheck) {
     if (name === 'exec') {
       for (let ei = 0; ei < prog.args.length; ei += 1) {
         const a = prog.args[ei]!;
+        const w = prog.words[ei + 1];
         if (a === '--') break;
-        if (!a.startsWith('-') || a === '-') break;
-        if (a === '-a') {
-          ei += 1;
-          continue;
+        if (canDynamicWordBeFlag(a, Boolean(w?.built), Boolean(w?.hasUnquotedGlob))) {
+          return { reachesProduct: true, reason: `Command "exec" uses dynamic or globbed option "${a}".` };
         }
+        if (!a.startsWith('-') || a === '-') break;
+        if (a === '-a') { ei += 1; continue; }
         if (a === '-c' || (!a.startsWith('--') && /^-[A-Za-z]*c/.test(a))) {
           return { reachesProduct: true, reason: `Command "exec ${a}" clears environment variables.` };
         }
@@ -766,18 +762,12 @@ function checkWalkedProgram(
         const a = prog.args[ei]!;
         const w = prog.words[ei + 1];
         if (a === '--') break;
-        if (w?.built) {
-          return {
-            reachesProduct: true,
-            reason: `Shell builtin "enable" uses dynamic argument "${a}" which may load a native shared library (-f).`,
-          };
+        if (w?.built || canDynamicWordBeFlag(a, false, Boolean(w?.hasUnquotedGlob))) {
+          return { reachesProduct: true, reason: `Shell builtin "enable" uses dynamic or globbed argument "${a}" which may load a native shared library (-f).` };
         }
         if (!a.startsWith('-') || a === '-') break;
         if (a.includes('f')) {
-          return {
-            reachesProduct: true,
-            reason: `Shell builtin "enable ${a}" loads a native shared library into the shell process.`,
-          };
+          return { reachesProduct: true, reason: `Shell builtin "enable ${a}" loads a native shared library into the shell process.` };
         }
       }
     }
@@ -1179,19 +1169,21 @@ function checkWalkedProgram(
       if (sbHit) return sbHit;
     }
     if (REMOTE_SHELLS.has(name)) {
-      const remoteHit = checkRemoteShellArgs(name, prog.args, localHostNames, argBuiltFlags);
+      const remoteHit = checkRemoteShellArgs(name, prog.args, localHostNames, argBuiltFlags, argGlobFlags);
       if (remoteHit) return remoteHit;
     }
     if (name === 'rsync') {
-      const rsyncHit = checkRsyncArgs(prog.args, localHostNames, argBuiltFlags);
+      const rsyncHit = checkRsyncArgs(prog.args, localHostNames, argBuiltFlags, argGlobFlags);
       if (rsyncHit) return rsyncHit;
     }
     if (TAR_COMMANDS.has(name)) {
-      const tarHit = checkTarArgs(prog.args, localHostNames, argBuiltFlags);
+      const tarHit = checkTarArgs(prog.args, localHostNames, argBuiltFlags, argGlobFlags);
       if (tarHit) return tarHit;
     }
-    const fileListHit = checkFileListOrConfigReaderArgs(name, prog.args, argBuiltFlags, cmdBase, homeDir, gvHomes, assignedValues);
+    const fileListHit = checkFileListOrConfigReaderArgs(name, prog.args, argBuiltFlags, cmdBase, homeDir, gvHomes, assignedValues, argGlobFlags);
     if (fileListHit) return fileListHit;
+    const cliExecHit = checkCliExecToolArgs(name, prog.args, argBuiltFlags, argGlobFlags, cmdBase, homeDir, prog.redirects, prog.hasPipedStdin, writeState, gvHomes, assignedValues);
+    if (cliExecHit) return cliExecHit;
     if (name === 'socat') {
       const socatHit = checkSocatArgs(prog.words, cmdBase, homeDir, gvHomes, assignedValues);
       if (socatHit) return socatHit;
@@ -1205,18 +1197,18 @@ function checkWalkedProgram(
       if (pkgRunnerHit) return pkgRunnerHit;
     }
     if (name === 'git') {
-      const gitHit = checkGitExecArgs(prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, assignedValues);
+      const gitHit = checkGitExecArgs(prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, assignedValues, argGlobFlags);
       if (gitHit) return gitHit;
     }
     if (AWK_COMMANDS.has(name)) {
-      const awkHit = checkAwkArgs(prog.args, cmdBase, homeDir, argBuiltFlags, writeState);
+      const awkHit = checkAwkArgs(prog.args, cmdBase, homeDir, argBuiltFlags, writeState, argGlobFlags);
       if (awkHit) return awkHit;
     }
     if (SED_COMMANDS.has(name)) {
-      const sedHit = checkSedArgs(prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, writeState, assignedValues);
+      const sedHit = checkSedArgs(prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, writeState, assignedValues, argGlobFlags);
       if (sedHit) return sedHit;
     }
-    const buildRunHit = checkUnsandboxedBuildRun(name, prog.args, unsandboxed, argBuiltFlags);
+    const buildRunHit = checkUnsandboxedBuildRun(name, prog.args, unsandboxed, argBuiltFlags, argGlobFlags);
     if (buildRunHit) return buildRunHit;
     const inlineHit = checkInlineInterpreterArgs(name, prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, unsandboxed);
     if (inlineHit) return inlineHit;
@@ -1832,12 +1824,9 @@ export function reachesProductPastGate(
           );
           if (pkgRunnerHit) return pkgRunnerHit;
         }
-        const buildRunFallbackHit = checkUnsandboxedBuildRun(
-          unwrapped.headBase,
-          fallbackRawRest,
-          unsandboxed,
-          fallbackRestBuilt,
-        );
+        const cliExecFallbackHit = checkCliExecToolArgs(unwrapped.headBase, fallbackRawRest, fallbackRestBuilt, undefined, cmdBase, homeDir, undefined, undefined, fallbackWriteState, gvHomes, fallbackAssignedValues);
+        if (cliExecFallbackHit) return cliExecFallbackHit;
+        const buildRunFallbackHit = checkUnsandboxedBuildRun(unwrapped.headBase, fallbackRawRest, unsandboxed, fallbackRestBuilt);
         if (buildRunFallbackHit) return buildRunFallbackHit;
         if (isInlineInterpreterName(unwrapped.headBase)) {
           const inlineHit = checkInlineInterpreterArgs(

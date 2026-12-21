@@ -1482,9 +1482,8 @@ export function walkShellCommand(
       cwd: state.cwd,
       commandText,
       ...(state.cwdOpaque ? { cwdOpaque: true } : {}),
-      ...(optionsWalk?.prefixAssignments?.length
-        ? { assignments: optionsWalk.prefixAssignments.map((w) => w.value) }
-        : {}),
+      ...(optionsWalk?.pipedStdin || state.stdinRedirected ? { hasPipedStdin: true } : {}),
+      ...(optionsWalk?.prefixAssignments?.length ? { assignments: optionsWalk.prefixAssignments.map((w) => w.value) } : {}),
     };
     programs.push(walked);
     reconstructedCommands.push(commandText);

@@ -8,7 +8,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import {
   ALLOWED_PLUGIN_EXTENSIONS,
   assertNoPluginImportMacros,
@@ -154,7 +154,9 @@ export async function validatePluginDirectoryBundleAndLimits(
 
     const ext = posix.extname(relPosix).toLowerCase();
     if (AST_CHECK_EXTENSIONS.has(ext) && ALLOWED_PLUGIN_EXTENSIONS.has(ext)) {
-      assertNoPluginImportMacros(captured.toString('utf8'), ext, relPosix);
+      const sourceText = captured.toString('utf8');
+      assertNoPluginImportMacros(sourceText, ext, relPosix);
+      assertNoForbiddenBunScanImports(sourceText, ext, relPosix);
     }
   }
 
@@ -171,6 +173,113 @@ export async function validatePluginDirectoryBundleAndLimits(
 function astExtForMacroCheck(ext: string): string {
   if (ext === '.mts' || ext === '.cts') return '.ts';
   return ext;
+}
+
+function bunScanLoaderForExt(ext: string): 'ts' | 'tsx' | 'js' | 'jsx' {
+  switch (ext) {
+    case '.ts':
+    case '.mts':
+    case '.cts':
+      return 'ts';
+    case '.tsx':
+      return 'tsx';
+    case '.jsx':
+      return 'jsx';
+    case '.js':
+    case '.mjs':
+    case '.cjs':
+      return 'js';
+    default:
+      throw new Error(`Plugin build refused unsupported script extension "${ext}"`);
+  }
+}
+
+/**
+ * Defense-in-depth scan using Bun's native non-executing `Transpiler.scanImports` lexer/parser
+ * so any specifier visible to Bun's bundler (including parser-differential tricks) that targets
+ * `bun`, URL schemes (`node:*`, `bun:*`, `file:*`, `http:*`, ...), absolute paths, illegal chars,
+ * or forbidden `.git`/`.bundle-grant.json` segments is refused BEFORE `Bun.build` parses the file.
+ */
+function assertNoForbiddenBunScanImports(source: string, ext: string, relLabel: string): void {
+  const loader = bunScanLoaderForExt(ext);
+  let scanned: ReturnType<Bun.Transpiler['scanImports']>;
+  try {
+    const transpiler = new Bun.Transpiler({ loader, target: 'browser', macro: {} });
+    scanned = transpiler.scanImports(source);
+  } catch (err) {
+    throw new Error(
+      `Plugin build refused unparseable script "${relLabel}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  for (const imp of scanned) {
+    const spec = imp.path;
+    if (String(imp.kind) === 'macro') {
+      throw new Error(`Plugin build refused import macro "${spec}" in "${relLabel}"`);
+    }
+    if (spec.includes('\0') || spec.includes('?') || spec.includes('#')) {
+      throw new Error(`Plugin build refused import with illegal characters "${spec}" in "${relLabel}"`);
+    }
+    if (spec === 'bun' || URL_SCHEME_RE.test(spec)) {
+      throw new Error(`Plugin build refused disallowed import scheme or builtin "${spec}" in "${relLabel}"`);
+    }
+    if (isAbsolute(spec) || spec.startsWith('/') || spec.startsWith('\\')) {
+      throw new Error(`Plugin build refused absolute import path "${spec}" in "${relLabel}"`);
+    }
+    for (const seg of spec.split(/[\\/]/)) {
+      if (isForbiddenSegment(seg)) {
+        throw new Error(`Plugin build refused forbidden import segment "${seg}" in "${spec}" ("${relLabel}")`);
+      }
+    }
+  }
+}
+
+/**
+ * Canonicalize `--out` so ancestor/self checks against `srcReal` and `preScanSourceFilesForMacros`
+ * exclusion work accurately even through symlinked parent directories (e.g., macOS `/tmp -> /private/tmp`
+ * or symlinked workspaces), while always refusing a symlink at `--out` itself.
+ */
+function resolveCanonicalOutputDir(outDir: string): string {
+  const absOut = resolve(outDir);
+  try {
+    const outStat = lstatSync(absOut);
+    if (outStat.isSymbolicLink()) {
+      throw new Error(`Refused --out "${absOut}": output path must not be a symbolic link.`);
+    }
+    if (!outStat.isDirectory()) {
+      throw new Error(`Refused --out "${absOut}": output path exists and is not a directory.`);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      throw err;
+    }
+  }
+
+  const tailSegments: string[] = [];
+  let cur = absOut;
+  while (true) {
+    try {
+      const st = lstatSync(cur);
+      if (!st.isDirectory() && !st.isSymbolicLink()) {
+        throw new Error(`Refused --out "${absOut}": ancestor "${cur}" is not a directory.`);
+      }
+      const canonicalAncestor = realpathSync(cur);
+      return tailSegments.length > 0
+        ? join(canonicalAncestor, ...tailSegments.reverse())
+        : canonicalAncestor;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw err;
+      }
+      const parent = dirname(cur);
+      if (parent === cur) {
+        return absOut;
+      }
+      tailSegments.push(basename(cur));
+      cur = parent;
+    }
+  }
 }
 
 function buildLoaderForExt(ext: string): 'ts' | 'tsx' | 'js' | 'jsx' | 'json' | 'css' | 'text' {
@@ -480,6 +589,7 @@ function preScanSourceFilesForMacros(srcRoot: string, skipOutDir: string): void 
       const relPosix = relative(srcRoot, full).split(sep).join('/');
       const source = readRegularFileNoFollow(full, MAX_PLUGIN_SNAPSHOT_FILE_BYTES).toString('utf8');
       assertNoPluginImportMacros(source, astExtForMacroCheck(ext), relPosix);
+      assertNoForbiddenBunScanImports(source, ext, relPosix);
     }
   };
   walk(srcRoot);
@@ -499,9 +609,9 @@ export async function buildPluginPackage(input: {
     throw new Error(`Plugin source directory does not exist: ${absSrc}`);
   }
   const srcReal = realpathSync(absSrc);
-  const absOut = resolve(input.outDir);
-  if (isPathInsideOrSame(absOut, srcReal)) {
-    throw new Error(`Refused --out "${absOut}": output directory must not be the same as or an ancestor of source directory "${srcReal}".`);
+  const outCanonical = resolveCanonicalOutputDir(input.outDir);
+  if (isPathInsideOrSame(outCanonical, srcReal)) {
+    throw new Error(`Refused --out "${outCanonical}": output directory must not be the same as or an ancestor of source directory "${srcReal}".`);
   }
 
   const manifestPath = join(srcReal, 'manifest.json');
@@ -554,12 +664,16 @@ export async function buildPluginPackage(input: {
   const entryReal = assertConfinedPluginBuildPath(srcReal, entryAbs, false);
 
   // AST-check local plugin source files BEFORE Bun.build sees them (blocks compile-time macros & symlinks).
-  preScanSourceFilesForMacros(srcReal, absOut);
+  preScanSourceFilesForMacros(srcReal, outCanonical);
 
-  if (existsSync(absOut)) {
-    rmSync(absOut, { recursive: true, force: true });
+  if (existsSync(outCanonical)) {
+    const preRmStat = lstatSync(outCanonical);
+    if (preRmStat.isSymbolicLink() || !preRmStat.isDirectory()) {
+      throw new Error(`Refused --out "${outCanonical}": output path must be a real directory.`);
+    }
+    rmSync(outCanonical, { recursive: true, force: true });
   }
-  mkdirSync(absOut, { recursive: true });
+  mkdirSync(outCanonical, { recursive: true });
 
   let pluginRejection: Error | undefined;
   const rejectBuild = (message: string): never => {
@@ -585,7 +699,7 @@ export async function buildPluginPackage(input: {
   try {
     built = await Bun.build({
       entrypoints: [entryReal],
-      outdir: absOut,
+      outdir: outCanonical,
       target: 'browser',
       format: 'esm',
       packages: 'bundle',
@@ -661,6 +775,7 @@ export async function buildPluginPackage(input: {
                 if (AST_CHECK_EXTENSIONS.has(ext)) {
                   const relPosix = relative(srcReal, safeReal).split(sep).join('/');
                   assertNoPluginImportMacros(source, astExtForMacroCheck(ext), relPosix);
+                  assertNoForbiddenBunScanImports(source, ext, relPosix);
                 }
                 return { contents: source, loader };
               } catch (err) {
@@ -693,7 +808,7 @@ export async function buildPluginPackage(input: {
   }
 
   const builtEntry = 'index.js';
-  if (!existsSync(join(absOut, builtEntry))) {
+  if (!existsSync(join(outCanonical, builtEntry))) {
     throw new Error(`Plugin build did not produce expected entrypoint "${builtEntry}".`);
   }
 
@@ -701,21 +816,21 @@ export async function buildPluginPackage(input: {
     const cleanedManifest: Record<string, unknown> = { ...parsedManifestObj, main: builtEntry };
     delete cleanedManifest['codeDigests'];
     delete cleanedManifest['signature'];
-    writeFileSync(join(absOut, 'manifest.json'), `${JSON.stringify(cleanedManifest, null, 2)}\n`, 'utf8');
+    writeFileSync(join(outCanonical, 'manifest.json'), `${JSON.stringify(cleanedManifest, null, 2)}\n`, 'utf8');
   }
   if (parsedBundleObj) {
     const cleanedBundle: Record<string, unknown> = { ...parsedBundleObj };
     if ('main' in cleanedBundle) cleanedBundle['main'] = builtEntry;
     if ('entry' in cleanedBundle) cleanedBundle['entry'] = builtEntry;
-    writeFileSync(join(absOut, 'goodvibes-bundle.json'), `${JSON.stringify(cleanedBundle, null, 2)}\n`, 'utf8');
+    writeFileSync(join(outCanonical, 'goodvibes-bundle.json'), `${JSON.stringify(cleanedBundle, null, 2)}\n`, 'utf8');
   }
 
-  assertNoSymlinksOrNodeModules(absOut);
-  const validated = await validatePluginDirectoryBundleAndLimits(absOut, builtEntry);
+  assertNoSymlinksOrNodeModules(outCanonical);
+  const validated = await validatePluginDirectoryBundleAndLimits(outCanonical, builtEntry);
 
   return {
     srcDir: srcReal,
-    outDir: absOut,
+    outDir: outCanonical,
     entry: builtEntry,
     files: Object.keys(validated.snapshot.files).sort(),
     bundledBytes: validated.bundledBytes,

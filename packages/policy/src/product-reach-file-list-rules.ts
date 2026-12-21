@@ -35,6 +35,7 @@ import {
   ZIP_SAFE_BOOL_SHORT_CHARS,
   ZIP_SHORT_VALUE_CHARS,
 } from './shell-ast/option-flag-specs.ts';
+import { FIND_TWO_ARG_PREDICATES, isFindOneArgPredicate } from './shell-ast/walk-types.ts';
 import { matchShortValueFlag } from './short-flag-paths.ts';
 import { shellPathCandidateReachesHomes, type ProductReachResult } from './product-reach-paths.ts';
 
@@ -66,15 +67,27 @@ export function checkFileListOrConfigReaderArgs(
   homeDir?: string,
   gvHomes?: readonly string[],
   assignedValues?: ReadonlyMap<string, readonly string[]>,
+  argGlobFlags?: readonly boolean[],
 ): ProductReachResult | null {
   if (name === 'find') {
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), Boolean(argGlobFlags?.[i]))) {
+        return {
+          reachesProduct: true,
+          reason: `Command "find" uses dynamic or globbed predicate/option "${a}".`,
+        };
+      }
       if (a === '-files0-from' || a.startsWith('-files0-from=')) {
         return {
           reachesProduct: true,
           reason: `Command "find" reads starting paths dynamically via ${a}.`,
         };
+      }
+      if (FIND_TWO_ARG_PREDICATES.has(a)) {
+        i += 2;
+      } else if (isFindOneArgPredicate(a)) {
+        i += 1;
       }
     }
     return null;
@@ -96,7 +109,7 @@ export function checkFileListOrConfigReaderArgs(
         break;
       }
       prevFlagCouldTakeValue = false;
-      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]))) {
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), Boolean(argGlobFlags?.[i]))) {
         return { reachesProduct: true, reason: `Command "${name}" uses dynamic option "${a}".` };
       }
       if (!a.startsWith('-') || a === '-') continue;
@@ -104,6 +117,12 @@ export function checkFileListOrConfigReaderArgs(
         return {
           reachesProduct: true,
           reason: `Command "${name}" reads target file paths dynamically via ${a}.`,
+        };
+      }
+      if (name === 'sort' && matchesLongOpt(a, '--compress-program', 4)) {
+        return {
+          reachesProduct: true,
+          reason: `Command "sort" executes arbitrary compression program via ${a}.`,
         };
       }
       if (a.startsWith('--')) {
@@ -166,7 +185,7 @@ export function checkFileListOrConfigReaderArgs(
         break;
       }
       prevFlagCouldTakeValue = false;
-      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]))) {
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), Boolean(argGlobFlags?.[i]))) {
         return { reachesProduct: true, reason: `Command "curl" uses dynamic option "${a}".` };
       }
       if (!a.startsWith('-') || a === '-') continue;
@@ -240,7 +259,7 @@ export function checkFileListOrConfigReaderArgs(
         break;
       }
       prevFlagCouldTakeValue = false;
-      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]))) {
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), Boolean(argGlobFlags?.[i]))) {
         return { reachesProduct: true, reason: `Command "wget" uses dynamic option "${a}".` };
       }
       if (!a.startsWith('-') || a === '-') continue;
@@ -339,10 +358,16 @@ export function checkFileListOrConfigReaderArgs(
         break;
       }
       prevFlagCouldTakeValue = false;
-      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]))) {
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), Boolean(argGlobFlags?.[i]))) {
         return { reachesProduct: true, reason: `Command "cpio" uses dynamic option "${a}".` };
       }
       if (!a.startsWith('-') || a === '-') continue;
+      if (matchLongOpt(a, '--rsh-command', 5) !== null) {
+        return {
+          reachesProduct: true,
+          reason: `Command "cpio" executes arbitrary remote shell command via ${a}.`,
+        };
+      }
       if (
         matchLongOpt(a, '--create', 4) !== null
         || matchLongOpt(a, '--pass-through', 4) !== null
@@ -398,10 +423,34 @@ export function checkFileListOrConfigReaderArgs(
         break;
       }
       prevFlagCouldTakeValue = false;
-      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]))) {
+      if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), Boolean(argGlobFlags?.[i]))) {
         return { reachesProduct: true, reason: `Command "zip" uses dynamic option "${a}".` };
       }
       if (!a.startsWith('-') || a === '-') continue;
+      if (a === '-TT' || a.startsWith('-TT=') || matchLongOpt(a, '--unzip-command', 5) !== null) {
+        return {
+          reachesProduct: true,
+          reason: `Command "zip" executes arbitrary test command via ${a}.`,
+        };
+      }
+      if (a === '-lf' || a.startsWith('-lf=') || matchLongOpt(a, '--logfile-path', 6) !== null) {
+        const eq = a.indexOf('=');
+        const logTarget = eq > 0 ? a.slice(eq + 1) : args[i + 1];
+        const logBuilt = eq > 0 ? Boolean(argBuiltFlags?.[i]) : Boolean(argBuiltFlags?.[i + 1]);
+        if (eq < 0 && i + 1 < args.length) i += 1;
+        if (
+          logTarget === undefined
+          || logBuilt
+          || (cmdBase && gvHomes && homeDir !== undefined
+            && shellPathCandidateReachesHomes(logTarget, cmdBase, gvHomes, homeDir, false, logBuilt, assignedValues, true))
+        ) {
+          return {
+            reachesProduct: true,
+            reason: `Command "zip" logfile "${logTarget ?? ''}" reaches GoodVibes state or is dynamic.`,
+          };
+        }
+        continue;
+      }
       if (a === '-@' || matchLongOpt(a, '--names-stdin', 4) !== null) {
         return {
           reachesProduct: true,
@@ -422,6 +471,12 @@ export function checkFileListOrConfigReaderArgs(
             reason: `Command "zip" reads target file paths dynamically from stdin via ${a}.`,
           };
         }
+        if (ch === 'T' && a[pos + 1] === 'T') {
+          return {
+            reachesProduct: true,
+            reason: `Command "zip" executes arbitrary test command via ${a}.`,
+          };
+        }
         if (ZIP_SHORT_VALUE_CHARS.has(ch)) {
           if (pos === a.length - 1 && i + 1 < args.length) i += 1;
           break;
@@ -440,17 +495,18 @@ export function checkFileListOrConfigReaderArgs(
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
       const built = Boolean(argBuiltFlags?.[i]);
+      const glob = Boolean(argGlobFlags?.[i]);
       if (!afterDoubleDash && a === '--') {
         afterDoubleDash = true;
         continue;
       }
-      if (canDynamicWordBeAtList(a, built)) {
+      if (canDynamicWordBeAtList(a, built, glob)) {
         return {
           reachesProduct: true,
           reason: `Command "${name}" uses dynamic list-file operand "${a}".`,
         };
       }
-      if (!afterDoubleDash && canDynamicWordBeFlag(a, built)) {
+      if (!afterDoubleDash && canDynamicWordBeFlag(a, built, glob)) {
         return {
           reachesProduct: true,
           reason: `Command "${name}" uses dynamic option "${a}".`,

@@ -41,7 +41,7 @@ import { collectCombinedShellAssignments } from './destructive-ops.ts';
 const UNSAFE_REMEMBER_PREFIX_HEADS: ReadonlySet<string> = new Set([
   '!', 'coproc', 'if', 'while', 'until', 'for', 'select', 'case', 'function',
   'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'mksh', 'fish', 'eval', 'exec', 'source', '.',
-  'sudo', 'doas', 'su', 'runuser', 'env', 'xargs', 'parallel', 'find', 'rg', 'ripgrep', 'watch', 'script', 'flock', 'timeout', 'nohup', 'busybox',
+  'sudo', 'doas', 'su', 'runuser', 'env', 'xargs', 'parallel', 'find', 'rg', 'ripgrep', 'watch', 'entr', 'watchexec', 'script', 'flock', 'timeout', 'nohup', 'busybox',
   'systemd-run', 'setsid', 'nice', 'time', 'command', 'builtin', 'taskset', 'chrt', 'ionice', 'stdbuf', 'strace', 'ltrace', 'gdb', 'chronic', 'unbuffer', 'caffeinate',
   'bwrap', 'unshare', 'nsenter', 'chroot',
   'tmux', 'screen', 'byobu', 'zellij',
@@ -493,7 +493,8 @@ function hasUnsafeGitFlagInLine(cmd: string): boolean {
         break;
       }
       prevFlagCouldTakeValue = false;
-      if (canDynamicWordBeFlag(rawTok, /[$`\\]/.test(rawTok))) {
+      const rawHasUnquotedGlob = !(rawTok.startsWith("'") && rawTok.endsWith("'")) && !(rawTok.startsWith('"') && rawTok.endsWith('"')) && (/[*?[]/.test(rawTok) || /[@+!*?]\(/.test(rawTok));
+      if (canDynamicWordBeFlag(tok, /[$`\\]/.test(rawTok), rawHasUnquotedGlob)) {
         return true;
       }
       if (!tok.startsWith('-') || tok === '-') continue;

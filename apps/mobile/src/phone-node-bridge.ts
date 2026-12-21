@@ -304,6 +304,16 @@ export class MobilePhoneNodeBridge {
         this.onResult?.(expired, command);
         return expired;
       }
+      if (this.grants[command.capability] === 'deny') {
+        const denied: PhoneCommandResultPayload = {
+          commandId: command.commandId,
+          deviceId: this.deviceId,
+          ok: false,
+          error: `Capability "${command.capability}" is denied on device "${this.deviceId}"`,
+        };
+        this.onResult?.(denied, command);
+        return denied;
+      }
     }
 
     if (options?.isCancelled?.()) {

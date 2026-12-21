@@ -73,6 +73,7 @@ export interface PhoneNodeWorkItem {
   readonly workId: string;
   readonly capability: DeviceCapabilityId;
   readonly params?: Readonly<Record<string, unknown>> | undefined;
+  readonly expiresAtMs?: number | undefined;
 }
 
 export interface PhoneNodeWorkOutcome {
@@ -92,6 +93,7 @@ export interface PhoneNodeDispatchCommand {
   readonly capability: DeviceCapabilityId;
   readonly targetDeviceId?: string | undefined;
   readonly params?: Readonly<Record<string, unknown>> | undefined;
+  readonly expiresAtMs?: number | undefined;
 }
 
 export interface PhoneNodeDispatchClient {
@@ -776,6 +778,7 @@ export function parseDispatchEnvelope(rawEnvelope: unknown): {
   readonly targetDeviceId?: string | undefined;
   readonly hostScope?: string | undefined;
   readonly params?: Readonly<Record<string, unknown>> | undefined;
+  readonly expiresAtMs?: number | undefined;
 } | null {
   if (!rawEnvelope || typeof rawEnvelope !== 'object' || Array.isArray(rawEnvelope)) return null;
   const top = rawEnvelope as Record<string, unknown>;
@@ -822,6 +825,11 @@ export function parseDispatchEnvelope(rawEnvelope: unknown): {
     candidate['command'] ?? candidate['capability'] ?? payloadObj?.['command'] ?? payloadObj?.['capability'],
   );
 
+  const rawExpiresAt = candidate['expiresAtMs'] ?? payloadObj?.['expiresAtMs'];
+  const expiresAtMs = typeof rawExpiresAt === 'number' && Number.isFinite(rawExpiresAt)
+    ? rawExpiresAt
+    : undefined;
+
   return {
     eventType,
     workId: workIdRaw.trim(),
@@ -829,6 +837,7 @@ export function parseDispatchEnvelope(rawEnvelope: unknown): {
     ...(targetDeviceId !== undefined ? { targetDeviceId } : {}),
     ...(hostScope !== undefined ? { hostScope } : {}),
     ...(params !== undefined ? { params } : {}),
+    ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
   };
 }
 
@@ -843,6 +852,7 @@ export class PhoneNodeExecutor {
   private readonly listeners = new Set<() => void>();
   private readonly hostScope: string | null;
   private readonly persistMarkers: (entries: ReadonlyArray<readonly [string, ExecutedWorkStatus]>) => void;
+  private readonly nowFn: () => number;
   private grants: DeviceGrants;
 
   constructor(
@@ -851,9 +861,11 @@ export class PhoneNodeExecutor {
     persistMarkers?: (entries: ReadonlyArray<readonly [string, ExecutedWorkStatus]>) => void,
     seedMarkers?: ReadonlyArray<readonly [string, ExecutedWorkStatus]>,
     hostScope?: string | null,
+    options?: { readonly nowFn?: (() => number) | undefined },
   ) {
     this.hostScope = hostScope ? resolvePhoneNodeHostScope(hostScope) : null;
     this.persistMarkers = persistMarkers ?? ((entries) => saveExecutedWorkMarkers(entries, this.hostScope));
+    this.nowFn = options?.nowFn ?? (() => Date.now());
     this.grants = initialGrants
       ? { ...DEFAULT_DEVICE_GRANTS, ...initialGrants }
       : loadDeviceGrants(this.hostScope);
@@ -1004,11 +1016,18 @@ export class PhoneNodeExecutor {
       };
     }
 
+    if (item.expiresAtMs !== undefined && this.nowFn() >= item.expiresAtMs) {
+      const error = `Phone command "${item.workId}" expired before execution.`;
+      this.recordExecuted(item.workId, { status: 'failed', error });
+      this.recordActivity({ at: this.nowFn(), workId: item.workId, capability: item.capability, ok: false, detail: error });
+      return { workId: item.workId, status: 'failed', deduplicated: false, error };
+    }
+
     const grant = this.grants[item.capability];
     if (grant === 'deny') {
       const error = `Capability "${item.capability}" is denied by local device grants.`;
       this.recordExecuted(item.workId, { status: 'failed', error });
-      this.recordActivity({ at: Date.now(), workId: item.workId, capability: item.capability, ok: false, detail: error });
+      this.recordActivity({ at: this.nowFn(), workId: item.workId, capability: item.capability, ok: false, detail: error });
       return { workId: item.workId, status: 'failed', deduplicated: false, error };
     }
 
@@ -1025,7 +1044,19 @@ export class PhoneNodeExecutor {
       if (!approved) {
         const error = `Capability "${item.capability}" requires operator confirmation on this device.`;
         this.recordExecuted(item.workId, { status: 'failed', error });
-        this.recordActivity({ at: Date.now(), workId: item.workId, capability: item.capability, ok: false, detail: error });
+        this.recordActivity({ at: this.nowFn(), workId: item.workId, capability: item.capability, ok: false, detail: error });
+        return { workId: item.workId, status: 'failed', deduplicated: false, error };
+      }
+      if (item.expiresAtMs !== undefined && this.nowFn() >= item.expiresAtMs) {
+        const error = `Phone command "${item.workId}" expired before execution.`;
+        this.recordExecuted(item.workId, { status: 'failed', error });
+        this.recordActivity({ at: this.nowFn(), workId: item.workId, capability: item.capability, ok: false, detail: error });
+        return { workId: item.workId, status: 'failed', deduplicated: false, error };
+      }
+      if (this.grants[item.capability] === 'deny') {
+        const error = `Capability "${item.capability}" is denied by local device grants.`;
+        this.recordExecuted(item.workId, { status: 'failed', error });
+        this.recordActivity({ at: this.nowFn(), workId: item.workId, capability: item.capability, ok: false, detail: error });
         return { workId: item.workId, status: 'failed', deduplicated: false, error };
       }
     }
@@ -1061,7 +1092,7 @@ export class PhoneNodeExecutor {
       }
       this.recordExecuted(item.workId, { status: 'completed', result });
       this.recordActivity({
-        at: Date.now(),
+        at: this.nowFn(),
         workId: item.workId,
         capability: item.capability,
         ok: true,
@@ -1072,7 +1103,7 @@ export class PhoneNodeExecutor {
       const error = err instanceof Error ? err.message : String(err);
       this.recordExecuted(item.workId, { status: 'failed', error });
       this.recordActivity({
-        at: Date.now(),
+        at: this.nowFn(),
         workId: item.workId,
         capability: item.capability,
         ok: false,
@@ -1147,6 +1178,7 @@ export class PhoneNodeExecutor {
       capability: parsed.rawCapability,
       ...(parsed.targetDeviceId !== undefined ? { targetDeviceId: parsed.targetDeviceId } : {}),
       ...(parsed.params !== undefined ? { params: parsed.params } : {}),
+      ...(parsed.expiresAtMs !== undefined ? { expiresAtMs: parsed.expiresAtMs } : {}),
     };
 
     inFlight.add(command.workId);
@@ -1157,6 +1189,7 @@ export class PhoneNodeExecutor {
             workId: command.workId,
             capability: command.capability,
             ...(command.params ? { params: command.params } : {}),
+            ...(command.expiresAtMs !== undefined ? { expiresAtMs: command.expiresAtMs } : {}),
           },
           opts?.confirmAsk ? (cap) => opts.confirmAsk!(cap, command) : undefined,
           {

@@ -130,8 +130,9 @@ export function transpileCodemodeTypeScript(source: string): string {
     throw new Error(`Codemode script exceeds maximum size (${MAX_CODEMODE_SCRIPT_BYTES} bytes).`);
   }
   const wrapped = `async function __codemode_main__() {\n${source}\n}\n__codemode_main__();\n`;
-  // Tree-sitter AST validation MUST run before Bun.Transpiler.scan(), which otherwise evaluates
-  // Bun `with { type: "macro" }` / `assert { type: "macro" }` imports directly in the host process.
+  // Triple-parser validation (TypeScript ECMA-262 AST + Bun.Transpiler.scanImports + tree-sitter)
+  // MUST run before Bun.Transpiler.scan()/transformSync(), which otherwise evaluates Bun
+  // `with { type: "macro" }` / `assert { type: "macro" }` imports directly in the host process.
   assertNoPluginImportMacros(wrapped, '.ts', 'codemode.ts', { forbidAllImportsAndExports: true });
   const transpiler = new Bun.Transpiler({ loader: 'ts', target: 'browser', macro: {} });
   const scanned = transpiler.scan(wrapped);

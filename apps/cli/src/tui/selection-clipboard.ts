@@ -1,8 +1,8 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
+import { readRegularPrivateFile, writePrivateJsonAtomic, writePrivateTextAtomic } from '../private-state-file.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import type { Line, TerminalBuffer } from './cell-grid.ts';
 import { getDisplayWidth } from './width.ts';
@@ -369,42 +369,17 @@ export class BookmarkStore {
   ) {}
 
   private load(): BookmarkFileShape {
-    if (!existsSync(this.indexFilePath)) return { version: 1, items: [] };
+    const raw = readRegularPrivateFile(this.indexFilePath, 1024 * 1024);
+    if (raw === null) return { version: 1, items: [] };
     try {
-      const parsed = JSON.parse(readFileSync(this.indexFilePath, 'utf8')) as BookmarkFileShape;
+      const parsed = JSON.parse(raw) as BookmarkFileShape;
       if (parsed && parsed.version === 1 && Array.isArray(parsed.items)) return parsed;
     } catch { /* ignore corrupt bookmark file */ }
     return { version: 1, items: [] };
   }
 
   private save(data: BookmarkFileShape): void {
-    const parentDir = dirname(this.indexFilePath);
-    try {
-      const dirSt = lstatSync(parentDir);
-      if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
-        throw new Error(`Refusing symlink or non-directory bookmarks dir at ${parentDir}`);
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-    }
-    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
-    try {
-      const fileSt = lstatSync(this.indexFilePath);
-      if (fileSt.isSymbolicLink() || fileSt.isDirectory()) {
-        throw new Error(`Refusing to overwrite symlink or directory at ${this.indexFilePath}`);
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-    }
-    const tmp = `${this.indexFilePath}.tmp.${process.pid}.${randomUUID()}`;
-    try {
-      writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-      try { chmodSync(tmp, 0o600); } catch { /* ignore on win32 */ }
-      renameSync(tmp, this.indexFilePath);
-    } catch (err) {
-      try { unlinkSync(tmp); } catch { /* ignore cleanup error */ }
-      throw err;
-    }
+    writePrivateJsonAtomic(this.indexFilePath, `${JSON.stringify(data, null, 2)}\n`, 'bookmarks');
   }
 
   list(): readonly BookmarkRecord[] {
@@ -443,33 +418,8 @@ export class BookmarkStore {
     const safeExt = /^[a-z0-9]{1,8}$/i.test(ext) ? ext.toLowerCase() : 'txt';
     const sanitized = redactLocalText(rawContent);
     const slug = createHash('sha256').update(key ?? sanitized).digest('hex').slice(0, 12);
-    try {
-      const dirSt = lstatSync(this.savedDir);
-      if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
-        throw new Error(`Refusing symlink or non-directory saved dir at ${this.savedDir}`);
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-    }
-    mkdirSync(this.savedDir, { recursive: true, mode: 0o700 });
     const outPath = join(this.savedDir, `block-${slug}.${safeExt}`);
-    try {
-      const outSt = lstatSync(outPath);
-      if (outSt.isSymbolicLink() || outSt.isDirectory()) {
-        throw new Error(`Refusing to overwrite symlink or directory at ${outPath}`);
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-    }
-    const tmpPath = `${outPath}.tmp.${process.pid}.${randomUUID()}`;
-    try {
-      writeFileSync(tmpPath, sanitized, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-      try { chmodSync(tmpPath, 0o600); } catch { /* ignore on win32 */ }
-      renameSync(tmpPath, outPath);
-    } catch (err) {
-      try { unlinkSync(tmpPath); } catch { /* ignore cleanup error */ }
-      throw err;
-    }
+    writePrivateTextAtomic(outPath, sanitized, 'saved block');
     if (key) {
       const data = this.load();
       const idx = data.items.findIndex((i) => i.key === key);

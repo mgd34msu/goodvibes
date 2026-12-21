@@ -260,6 +260,147 @@ export const GIT_READONLY_SAFE_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
   'p', 's', 'q', 'v', 'w', 'b', 'M', 'B', 'D', 'a', 'r',
 ]);
 
+export const RSYNC_VALUE_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--exclude', '--include', '--filter', '--exclude-from', '--include-from',
+  '--compare-dest', '--copy-dest', '--link-dest', '--temp-dir', '--backup-dir', '--suffix',
+  '--bwlimit', '--timeout', '--contimeout', '--address', '--port', '--sockopts', '--outbuf',
+  '--iconv', '--chmod', '--chown', '--usermap', '--groupmap', '--out-format', '--log-file',
+  '--log-file-format', '--password-file', '--early-input', '--write-batch', '--only-write-batch',
+  '--read-batch', '--protocol', '--checksum-choice', '--compress-choice', '--compress-level',
+  '--skip-compress', '--max-size', '--min-size', '--max-delete', '--max-alloc', '--partial-dir',
+  '--info', '--debug', '--config', '--dparam', '--modify-window', '--block-size',
+  '--remote-option', '--copy-as', '--stop-after', '--stop-at', '--stderr',
+]);
+export const RSYNC_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--archive', '--verbose', '--quiet', '--checksum', '--recursive', '--relative', '--no-relative',
+  '--no-implied-dirs', '--backup', '--update', '--inplace', '--append', '--append-verify',
+  '--dirs', '--links', '--copy-links', '--copy-unsafe-links', '--safe-links', '--munge-links',
+  '--copy-dirlinks', '--keep-dirlinks', '--hard-links', '--perms', '--executability', '--acls',
+  '--xattrs', '--owner', '--group', '--devices', '--specials', '--times', '--atimes', '--crtimes',
+  '--omit-dir-times', '--omit-link-times', '--super', '--fake-super', '--sparse', '--preallocate',
+  '--dry-run', '--whole-file', '--no-whole-file', '--one-file-system', '--existing',
+  '--ignore-existing', '--remove-source-files', '--del', '--delete', '--delete-before',
+  '--delete-during', '--delete-delay', '--delete-after', '--delete-excluded', '--ignore-missing-args',
+  '--delete-missing-args', '--ignore-errors', '--force', '--partial', '--delay-updates',
+  '--prune-empty-dirs', '--numeric-ids', '--ignore-times', '--size-only', '--compress',
+  '--cvs-exclude', '--from0', '--protect-args', '--secluded-args', '--no-secluded-args',
+  '--blocking-io', '--no-blocking-io', '--stats', '--8-bit-output', '--human-readable',
+  '--progress', '--itemize-changes', '--list-only', '--ipv4', '--ipv6', '--version', '--help',
+  '--fsync', '--open-noatime', '--fuzzy', '--mkpath', '--old-args',
+]);
+export const RSYNC_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
+  'a', 'v', 'q', 'c', 'r', 'R', 'b', 'u', 'd', 'l', 'L', 'k', 'K', 'H', 'p', 'E', 'A', 'X',
+  'o', 'g', 't', 'O', 'J', 'D', 'S', 'n', 'W', 'x', 'z', 'C', 'F', 'i', 's', '0', '4', '6',
+  '8', 'h', 'P', 'I', 'm', 'U', 'y', 'V',
+]);
+
+const POSIX_CLASS_MATCHES_PUNCT: ReadonlySet<string> = new Set([
+  'punct', 'graph', 'print', 'ascii',
+]);
+const POSIX_CLASS_NO_PUNCT: ReadonlySet<string> = new Set([
+  'alnum', 'alpha', 'blank', 'cntrl', 'digit', 'lower', 'space', 'upper', 'xdigit', 'word',
+]);
+
+/**
+ * Return true when an unquoted POSIX shell glob pattern `raw` could expand to a pathname
+ * beginning with `targetChar` (`'-'` for CLI flags or `'@'` for `@listfile` operands).
+ *
+ * Inspects the first element of `raw`:
+ * - `*`, `?`, or Bash extglob `@(` / `+(` / `!(` / `*(` / `?(` -> conservatively returns `true`.
+ * - Bracket expression `[...]` (with `!`/`^` negation, leading `]`, POSIX classes like `[:punct:]`,
+ *   and ASCII ranges like `a-z`) -> returns `true` iff `targetChar` is matched by the bracket class.
+ * - Fixed literal character `c` -> returns `c === targetChar` (so `src/*.ts`, `./*.json`, `foo?.txt`,
+ *   `[a-z]*.ts`, `[0-9]*` return `false`, eliminating false positives on benign path globs).
+ */
+export function globCanMatchLeadingChar(raw: string, targetChar: '-' | '@'): boolean {
+  if (!raw) return false;
+  const first = raw[0]!;
+  if (first === targetChar) return true;
+  if (first === '*' || first === '?') return true;
+  if ((first === '@' || first === '+' || first === '!') && raw[1] === '(') return true;
+  if (first !== '[') return false;
+
+  let i = 1;
+  let negated = false;
+  if (raw[i] === '!' || raw[i] === '^') {
+    negated = true;
+    i += 1;
+  }
+  const bodyStart = i;
+  let closeIdx = -1;
+  while (i < raw.length) {
+    const ch = raw[i]!;
+    if (ch === ']' && i > bodyStart) {
+      closeIdx = i;
+      break;
+    }
+    if (ch === '\\' && i + 1 < raw.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === '[' && (raw[i + 1] === ':' || raw[i + 1] === '.' || raw[i + 1] === '=')) {
+      const marker = raw[i + 1]!;
+      const endPos = raw.indexOf(`${marker}]`, i + 2);
+      if (endPos >= 0) {
+        i = endPos + 2;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (closeIdx < 0) return false;
+
+  const targetCode = targetChar.charCodeAt(0);
+  let matched = false;
+  let k = bodyStart;
+  while (k < closeIdx) {
+    const ch = raw[k]!;
+    if (ch === '[' && (raw[k + 1] === ':' || raw[k + 1] === '.' || raw[k + 1] === '=')) {
+      const marker = raw[k + 1]!;
+      const endPos = raw.indexOf(`${marker}]`, k + 2);
+      if (endPos >= 0 && endPos < closeIdx) {
+        const inner = raw.slice(k + 2, endPos);
+        if (marker === ':') {
+          const lower = inner.toLowerCase();
+          if (POSIX_CLASS_MATCHES_PUNCT.has(lower) || !POSIX_CLASS_NO_PUNCT.has(lower)) {
+            matched = true;
+          }
+        } else if (inner.includes(targetChar)) {
+          matched = true;
+        }
+        k = endPos + 2;
+        continue;
+      }
+    }
+    let curChar = ch;
+    let nextIdx = k + 1;
+    if (ch === '\\' && k + 1 < closeIdx) {
+      curChar = raw[k + 1]!;
+      nextIdx = k + 2;
+    }
+    if (nextIdx + 1 < closeIdx && raw[nextIdx] === '-') {
+      let hiChar = raw[nextIdx + 1]!;
+      let afterRange = nextIdx + 2;
+      if (hiChar === '\\' && nextIdx + 2 < closeIdx) {
+        hiChar = raw[nextIdx + 2]!;
+        afterRange = nextIdx + 3;
+      }
+      const lo = curChar.charCodeAt(0);
+      const hi = hiChar.charCodeAt(0);
+      if (lo <= hi && targetCode >= lo && targetCode <= hi) {
+        matched = true;
+      }
+      k = afterRange;
+      continue;
+    }
+    if (curChar === targetChar) {
+      matched = true;
+    }
+    k = nextIdx;
+  }
+  return negated ? !matched : matched;
+}
+
 function dynamicWordStaticPrefix(value: string): string | undefined {
   const unquoted = value.replace(/^["']+/, '');
   if (!unquoted) return '';
@@ -275,24 +416,36 @@ function dynamicWordStaticPrefix(value: string): string | undefined {
 }
 
 /**
- * Return true when a dynamically built shell word (`built === true`) could expand to a CLI flag
- * starting with `-` (e.g. `"$F"`, `"-$F"`, `$(echo -K)`, `<xargs-stdin>`, `{}`), while returning
- * false for dynamic words with a fixed non-flag literal prefix (e.g. `"https://api.example.com/$ID"`,
- * `"./data/$FILE"`, `"/tmp/$FILE"`).
+ * Return true when a dynamically built shell word (`built === true`) OR an unquoted POSIX glob
+ * (`hasUnquotedGlob === true`) could expand to a CLI flag starting with `-` (e.g. `"$F"`, `"-$F"`,
+ * `$(echo -K)`, `<xargs-stdin>`, `{}`, `[-][K]`, `[-]-hard`, `[!a]K`, `[[:punct:]]K`, `?K`, `*`),
+ * while returning false for fixed non-flag prefixes (e.g. `"https://api.example.com/$ID"`,
+ * `"./data/$FILE"`, `"/tmp/$FILE"`, `src/*.ts`, `./*.json`, `[a-z]*.ts`, `[0-9]*`).
  */
-export function canDynamicWordBeFlag(value: string, built: boolean): boolean {
-  if (!built) return false;
-  const prefix = dynamicWordStaticPrefix(value);
-  return prefix === undefined || prefix === '' || prefix.startsWith('-');
+export function canDynamicWordBeFlag(value: string, built: boolean, hasUnquotedGlob = false): boolean {
+  if (built) {
+    const prefix = dynamicWordStaticPrefix(value);
+    if (prefix === undefined || prefix === '' || prefix.startsWith('-')) return true;
+  }
+  if (hasUnquotedGlob && globCanMatchLeadingChar(value, '-')) {
+    return true;
+  }
+  return false;
 }
 
 /**
- * Return true when a dynamically built shell word (`built === true`) could expand to an `@listfile`
- * operand (e.g. `"$F"`, `"@$F"`, `$(echo @list)`, `<xargs-stdin>`, `{}`), while returning false for
- * dynamic words with a fixed non-`@` literal prefix (e.g. `"./data/$FILE"`, `"out-$ID.7z"`).
+ * Return true when a dynamically built shell word (`built === true`) OR an unquoted POSIX glob
+ * (`hasUnquotedGlob === true`) could expand to an `@listfile` operand (e.g. `"$F"`, `"@$F"`,
+ * `$(echo @list)`, `<xargs-stdin>`, `{}`, `[@]list.txt`, `?list.txt`), while returning false for
+ * fixed non-`@` prefixes (e.g. `"./data/$FILE"`, `"out-$ID.7z"`, `src/*.txt`, `[a-z]*.txt`).
  */
-export function canDynamicWordBeAtList(value: string, built: boolean): boolean {
-  if (!built) return false;
-  const prefix = dynamicWordStaticPrefix(value);
-  return prefix === undefined || prefix === '' || prefix.startsWith('@');
+export function canDynamicWordBeAtList(value: string, built: boolean, hasUnquotedGlob = false): boolean {
+  if (built) {
+    const prefix = dynamicWordStaticPrefix(value);
+    if (prefix === undefined || prefix === '' || prefix.startsWith('@')) return true;
+  }
+  if (hasUnquotedGlob && globCanMatchLeadingChar(value, '@')) {
+    return true;
+  }
+  return false;
 }

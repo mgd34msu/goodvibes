@@ -1,6 +1,7 @@
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { Lang, parse as parseAstGrep, type SgNode } from '@ast-grep/napi';
+import ts from 'typescript';
 import {
   ALL_PLUGIN_CAPABILITIES,
   HIGH_RISK_PLUGIN_CAPABILITIES,
@@ -138,11 +139,37 @@ function resolveRelativeImport(rootReal: string, importerReal: string, specifier
   throw new Error(`Sandboxed plugin import "${specifier}" could not be resolved inside plugin directory.`);
 }
 
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+type SupportedMacroCheckExt = '.js' | '.mjs' | '.cjs' | '.jsx' | '.ts' | '.mts' | '.cts' | '.tsx';
+
+function normalizeMacroCheckExt(ext: string, displayPath: string): SupportedMacroCheckExt {
+  const lower = ext.trim().toLowerCase();
+  const withDot = lower.startsWith('.') ? lower : `.${lower}`;
+  switch (withDot) {
+    case '.js':
+    case '.mjs':
+    case '.cjs':
+    case '.jsx':
+    case '.ts':
+    case '.mts':
+    case '.cts':
+    case '.tsx':
+      return withDot;
+    default:
+      throw new Error(
+        `Sandboxed source "${displayPath}" refused: unsupported extension "${ext}" for import macro validation.`,
+      );
+  }
+}
+
 function loaderForExt(ext: string): 'js' | 'jsx' | 'ts' | 'tsx' {
-  switch (ext) {
+  switch (ext.toLowerCase()) {
     case '.tsx':
       return 'tsx';
     case '.ts':
+    case '.mts':
+    case '.cts':
       return 'ts';
     case '.jsx':
       return 'jsx';
@@ -151,22 +178,82 @@ function loaderForExt(ext: string): 'js' | 'jsx' | 'ts' | 'tsx' {
   }
 }
 
-function astGrepLangForExt(ext: string): Lang {
+function tsScriptKindForExt(ext: SupportedMacroCheckExt): ts.ScriptKind {
+  switch (ext) {
+    case '.tsx':
+      return ts.ScriptKind.TSX;
+    case '.jsx':
+      return ts.ScriptKind.JSX;
+    case '.ts':
+    case '.mts':
+    case '.cts':
+      return ts.ScriptKind.TS;
+    case '.js':
+    case '.mjs':
+    case '.cjs':
+      return ts.ScriptKind.JS;
+  }
+}
+
+function astGrepLangForExt(ext: SupportedMacroCheckExt): Lang {
   switch (ext) {
     case '.tsx':
     case '.jsx':
       return Lang.Tsx;
     case '.ts':
+    case '.mts':
+    case '.cts':
       return Lang.TypeScript;
-    default:
+    case '.js':
+    case '.mjs':
+    case '.cjs':
       return Lang.JavaScript;
   }
 }
 
+function incrementSpecifierCount(counts: Map<string, number>, specifier: string): void {
+  counts.set(specifier, (counts.get(specifier) ?? 0) + 1);
+}
+
+function assertMultisetCovered(
+  bunCounts: ReadonlyMap<string, number>,
+  tsCounts: ReadonlyMap<string, number>,
+  kindLabel: string,
+  displayPath: string,
+): void {
+  for (const [specifier, bunCount] of bunCounts.entries()) {
+    const tsCount = tsCounts.get(specifier) ?? 0;
+    if (bunCount > tsCount) {
+      throw new Error(
+        `Sandboxed source "${displayPath}" refused: parser differential detected for ${kindLabel} "${specifier}" (Bun saw ${bunCount}, TypeScript AST saw ${tsCount}).`,
+      );
+    }
+  }
+}
+
+function hasExportModifier(node: ts.Node): boolean {
+  if (!ts.canHaveModifiers(node)) return false;
+  const modifiers = ts.getModifiers(node);
+  return modifiers !== undefined && modifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+}
+
+function isStaticStringLike(expr: ts.Expression): expr is ts.StringLiteral | ts.NoSubstitutionTemplateLiteral {
+  return ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr);
+}
+
 /**
- * Inspect untrusted JS/TS/JSX/TSX source with tree-sitter (`@ast-grep/napi`) BEFORE passing it
- * to `Bun.Transpiler` or `Bun.build` so Bun compile-time import macros (`with { type: "macro" }` /
- * `assert { type: "macro" }`) can NEVER execute inside the host Bun process.
+ * Inspect untrusted JS/TS/JSX/TSX source with triple-parser agreement BEFORE passing it to
+ * `Bun.Transpiler.transformSync` or `Bun.build` so Bun compile-time import macros
+ * (`with { type: "macro" }` / `assert { type: "macro" }`) can NEVER execute inside the host Bun
+ * process — even when a lexer/grammar differential exists between parsers:
+ *
+ * 1. TypeScript ECMA-262 AST (`ts.createSourceFile`) + syntactic diagnostics (`ts.transpileModule`):
+ *    forbids all import attributes/assertions, non-literal or multi-arg dynamic `import()`, and
+ *    collects the exact multiset of clean static/dynamic/require specifiers.
+ * 2. Bun's native non-executing lexer (`new Bun.Transpiler({ loader, target: 'browser', macro: {} }).scanImports`):
+ *    fails closed on any Bun syntax error and verifies every specifier Bun sees is accounted for
+ *    by the TypeScript AST (eradicating parser-differential smuggling).
+ * 3. Tree-sitter (`@ast-grep/napi`) defense-in-depth scan.
  */
 export function assertNoPluginImportMacros(
   source: string,
@@ -174,7 +261,202 @@ export function assertNoPluginImportMacros(
   displayPath: string,
   options?: { readonly forbidAllImportsAndExports?: boolean | undefined },
 ): void {
-  const root = parseAstGrep(astGrepLangForExt(ext), source).root();
+  const normalizedExt = normalizeMacroCheckExt(ext, displayPath);
+  const loader = loaderForExt(normalizedExt);
+  const forbidAll = options?.forbidAllImportsAndExports === true;
+  const isJsx = normalizedExt === '.jsx' || normalizedExt === '.tsx';
+
+  // Layer 1: TypeScript ECMA-262 AST walk + syntactic diagnostics check
+  const virtualTsFileName = `source${normalizedExt}`;
+  const sf = ts.createSourceFile(
+    virtualTsFileName,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    tsScriptKindForExt(normalizedExt),
+  );
+
+  const tsStaticImportCounts = new Map<string, number>();
+  const tsDynamicImportCounts = new Map<string, number>();
+  const tsRequireCounts = new Map<string, number>();
+  let hasJsxSyntax = false;
+
+  const visitTs = (node: ts.Node): void => {
+    if (ts.isImportAttributes(node) || ts.isImportAttribute(node)) {
+      throw new Error(
+        `Sandboxed source "${displayPath}" refused: import attributes/macros ("${node.getText(sf).slice(0, 64)}") are not allowed.`,
+      );
+    }
+    if (ts.isImportDeclaration(node)) {
+      if (node.attributes) {
+        throw new Error(
+          `Sandboxed source "${displayPath}" refused: import attributes/macros ("${node.attributes.getText(sf).slice(0, 64)}") are not allowed.`,
+        );
+      }
+      if (forbidAll) {
+        throw new Error('Codemode scripts cannot contain import or export declarations.');
+      }
+      if (ts.isStringLiteral(node.moduleSpecifier)) {
+        incrementSpecifierCount(tsStaticImportCounts, node.moduleSpecifier.text);
+      }
+    } else if (ts.isExportDeclaration(node)) {
+      if (node.attributes) {
+        throw new Error(
+          `Sandboxed source "${displayPath}" refused: import attributes/macros ("${node.attributes.getText(sf).slice(0, 64)}") are not allowed.`,
+        );
+      }
+      if (forbidAll) {
+        throw new Error('Codemode scripts cannot contain import or export declarations.');
+      }
+      if (node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+        incrementSpecifierCount(tsStaticImportCounts, node.moduleSpecifier.text);
+      }
+    } else if (ts.isExportAssignment(node)) {
+      if (forbidAll) {
+        throw new Error('Codemode scripts cannot contain import or export declarations.');
+      }
+    } else if (ts.isImportEqualsDeclaration(node)) {
+      if (forbidAll) {
+        throw new Error('Codemode scripts cannot contain import or export declarations.');
+      }
+      if (
+        ts.isExternalModuleReference(node.moduleReference)
+        && isStaticStringLike(node.moduleReference.expression)
+      ) {
+        incrementSpecifierCount(tsRequireCounts, node.moduleReference.expression.text);
+      }
+    } else if (ts.isImportTypeNode(node)) {
+      if (node.attributes) {
+        throw new Error(
+          `Sandboxed source "${displayPath}" refused: import attributes/macros ("${node.attributes.getText(sf).slice(0, 64)}") are not allowed.`,
+        );
+      }
+      if (forbidAll) {
+        throw new Error('Codemode scripts cannot contain import or export declarations.');
+      }
+    } else if (forbidAll && hasExportModifier(node)) {
+      throw new Error('Codemode scripts cannot contain import or export declarations.');
+    }
+
+    if (ts.isCallExpression(node)) {
+      if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        if (forbidAll) {
+          throw new Error('Codemode scripts cannot contain import or export declarations.');
+        }
+        const firstArg = node.arguments[0];
+        if (node.arguments.length !== 1 || !firstArg || !ts.isStringLiteral(firstArg)) {
+          throw new Error(
+            `Sandboxed source "${displayPath}" refused: dynamic import() with attributes or non-literal specifier is not allowed.`,
+          );
+        }
+        incrementSpecifierCount(tsDynamicImportCounts, firstArg.text);
+      } else if (ts.isIdentifier(node.expression) && node.expression.text === 'require') {
+        const firstArg = node.arguments[0];
+        if (firstArg && isStaticStringLike(firstArg)) {
+          incrementSpecifierCount(tsRequireCounts, firstArg.text);
+        }
+      } else if (
+        ts.isPropertyAccessExpression(node.expression)
+        && ts.isIdentifier(node.expression.expression)
+        && node.expression.expression.text === 'require'
+        && node.expression.name.text === 'resolve'
+      ) {
+        const firstArg = node.arguments[0];
+        if (firstArg && isStaticStringLike(firstArg)) {
+          incrementSpecifierCount(tsRequireCounts, firstArg.text);
+        }
+      }
+    }
+
+    if (
+      ts.isJsxElement(node)
+      || ts.isJsxSelfClosingElement(node)
+      || ts.isJsxFragment(node)
+    ) {
+      hasJsxSyntax = true;
+    }
+
+    ts.forEachChild(node, visitTs);
+  };
+  visitTs(sf);
+
+  const transpiled = ts.transpileModule(source, {
+    fileName: virtualTsFileName,
+    reportDiagnostics: true,
+    compilerOptions: {
+      target: ts.ScriptTarget.ESNext,
+      module: ts.ModuleKind.ESNext,
+      allowJs: true,
+      ...(isJsx ? { jsx: ts.JsxEmit.Preserve } : {}),
+    },
+  });
+  const syntaxDiag = (transpiled.diagnostics ?? []).find(
+    (d) => d.category === ts.DiagnosticCategory.Error,
+  );
+  if (syntaxDiag) {
+    const msg = ts.flattenDiagnosticMessageText(syntaxDiag.messageText, ' ');
+    throw new Error(
+      `Sandboxed source "${displayPath}" refused: syntax error (TS${syntaxDiag.code}): ${msg.slice(0, 128)}`,
+    );
+  }
+
+  // Bun's automatic JSX runtime synthesizes require-call entries for react / react/jsx-(dev-)runtime
+  // (never import-statement or dynamic-import) when JSX elements are present in .jsx/.tsx files.
+  if (isJsx && hasJsxSyntax && !forbidAll) {
+    incrementSpecifierCount(tsRequireCounts, 'react');
+    incrementSpecifierCount(tsRequireCounts, 'react/jsx-runtime');
+    incrementSpecifierCount(tsRequireCounts, 'react/jsx-dev-runtime');
+  }
+
+  // Layer 2: Bun's native non-executing lexer (`scanImports` never executes macros)
+  let bunImports: ReturnType<InstanceType<typeof Bun.Transpiler>['scanImports']>;
+  try {
+    const transpiler = new Bun.Transpiler({
+      loader,
+      target: 'browser',
+      macro: {},
+    });
+    bunImports = transpiler.scanImports(source);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Sandboxed source "${displayPath}" refused: Bun parser error: ${msg.slice(0, 128)}`,
+    );
+  }
+
+  if (forbidAll && bunImports.length > 0) {
+    throw new Error('Codemode scripts cannot contain import or export declarations.');
+  }
+
+  const bunStaticCounts = new Map<string, number>();
+  const bunDynamicCounts = new Map<string, number>();
+  const bunRequireCounts = new Map<string, number>();
+
+  for (const imp of bunImports) {
+    switch (imp.kind) {
+      case 'import-statement':
+        incrementSpecifierCount(bunStaticCounts, imp.path);
+        break;
+      case 'dynamic-import':
+        incrementSpecifierCount(bunDynamicCounts, imp.path);
+        break;
+      case 'require-call':
+      case 'require-resolve':
+        incrementSpecifierCount(bunRequireCounts, imp.path);
+        break;
+      default:
+        throw new Error(
+          `Sandboxed source "${displayPath}" refused: unexpected Bun import kind "${String(imp.kind)}" for "${imp.path}".`,
+        );
+    }
+  }
+
+  assertMultisetCovered(bunStaticCounts, tsStaticImportCounts, 'import-statement', displayPath);
+  assertMultisetCovered(bunDynamicCounts, tsDynamicImportCounts, 'dynamic-import', displayPath);
+  assertMultisetCovered(bunRequireCounts, tsRequireCounts, 'require-call', displayPath);
+
+  // Layer 3: tree-sitter (`@ast-grep/napi`) defense-in-depth check
+  const root = parseAstGrep(astGrepLangForExt(normalizedExt), source).root();
   const stack: SgNode[] = [root];
   while (stack.length > 0) {
     const node = stack.pop()!;
@@ -189,13 +471,13 @@ export function assertNoPluginImportMacros(
         `Sandboxed source "${displayPath}" refused: syntax error or unsupported construct near "${node.text().slice(0, 64)}".`,
       );
     }
-    if (options?.forbidAllImportsAndExports && (kind === 'import_statement' || kind === 'export_statement')) {
+    if (forbidAll && (kind === 'import_statement' || kind === 'export_statement')) {
       throw new Error('Codemode scripts cannot contain import or export declarations.');
     }
     if (kind === 'call_expression') {
       const callee = node.child(0);
       if (callee && String(callee.kind()) === 'import') {
-        if (options?.forbidAllImportsAndExports) {
+        if (forbidAll) {
           throw new Error('Codemode scripts cannot contain import or export declarations.');
         }
         const argsNode = node.child(1);
@@ -431,6 +713,9 @@ export async function bundleLimitedPluginSource(
             if (args.path === virtualEntry) {
               return { path: virtualEntry, namespace: 'confined' };
             }
+            if (args.path === 'bun' || URL_SCHEME_RE.test(args.path)) {
+              throw new Error(`Sandboxed plugin import refused: disallowed scheme or builtin "${args.path}".`);
+            }
             const importer = args.importer || virtualEntry;
             const resolved = resolveVirtualImport(importer, args.path);
             return { path: resolved, namespace: 'confined' };
@@ -454,6 +739,9 @@ export async function bundleLimitedPluginSource(
               contents,
               loader: ext === '.json' ? 'json' : loaderForExt(ext),
             };
+          });
+          build.onLoad({ filter: /.*/ }, (args) => {
+            throw new Error(`Sandboxed plugin refused unconfined module load: "${args.path}"`);
           });
         },
       },

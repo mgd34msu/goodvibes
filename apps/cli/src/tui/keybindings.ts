@@ -1,6 +1,4 @@
-import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { readRegularPrivateFile, writePrivateJsonAtomic } from '../private-state-file.ts';
 import { segmentGraphemes } from './width.ts';
 import {
   buildTuiShortcutSections,
@@ -191,9 +189,11 @@ export class KeybindingsManager {
   }
 
   load(): void {
-    if (!this.filePath || !existsSync(this.filePath)) return;
+    if (!this.filePath) return;
+    const raw = readRegularPrivateFile(this.filePath, 256 * 1024);
+    if (raw === null) return;
     try {
-      const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as KeybindingsFileShape;
+      const parsed = JSON.parse(raw) as KeybindingsFileShape;
       if (parsed && parsed.version === 1 && parsed.overrides && typeof parsed.overrides === 'object') {
         this.overrides.clear();
         for (const [k, v] of Object.entries(parsed.overrides)) {
@@ -209,33 +209,7 @@ export class KeybindingsManager {
     if (!this.filePath) return;
     const obj: Record<string, readonly string[]> = {};
     for (const [k, v] of this.overrides.entries()) obj[k] = v;
-    const parentDir = dirname(this.filePath);
-    try {
-      const dirSt = lstatSync(parentDir);
-      if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
-        throw new Error(`Refusing symlink or non-directory keybindings dir at ${parentDir}`);
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-    }
-    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
-    try {
-      const fileSt = lstatSync(this.filePath);
-      if (fileSt.isSymbolicLink() || fileSt.isDirectory()) {
-        throw new Error(`Refusing to overwrite symlink or directory at ${this.filePath}`);
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-    }
-    const tmp = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
-    try {
-      writeFileSync(tmp, `${JSON.stringify({ version: 1, overrides: obj }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-      try { chmodSync(tmp, 0o600); } catch { /* ignore on win32 */ }
-      renameSync(tmp, this.filePath);
-    } catch (err) {
-      try { unlinkSync(tmp); } catch { /* ignore cleanup error */ }
-      throw err;
-    }
+    writePrivateJsonAtomic(this.filePath, `${JSON.stringify({ version: 1, overrides: obj }, null, 2)}\n`, 'keybindings');
   }
 
   /** Rebind an action (persists unrecognized context keys in `overrides` for lazy contexts). */

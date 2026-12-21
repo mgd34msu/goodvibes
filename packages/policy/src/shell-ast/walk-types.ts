@@ -34,6 +34,8 @@ export interface WalkedProgram {
   readonly cwdOpaque?: boolean | undefined;
   /** Prefix environment assignments (`VAR=val`) attached directly to this command invocation. */
   readonly assignments?: readonly string[] | undefined;
+  /** True when this program receives piped stdin (e.g. `cmd | prog`) or shell-wide `exec < ...` stdin. */
+  readonly hasPipedStdin?: boolean | undefined;
 }
 
 export interface CommandWalkVisitor {

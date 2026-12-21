@@ -1,5 +1,3 @@
-import { randomUUID } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   GoodVibesClient,
@@ -12,6 +10,7 @@ import {
   type RouteKind,
 } from '@goodvibes/client-runtime';
 import type { EventEnvelope, ShellSnapshot } from '@goodvibes/contracts';
+import { readRegularPrivateFile, writePrivateJsonAtomic } from './private-state-file.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
@@ -258,14 +257,8 @@ export function validateSavedHostProfile(raw: {
 /** Load persisted saved host profiles from `<dataDir>/hosts.json` (never loads raw plaintext secrets). */
 export function loadSavedHostProfiles(dataDir: string): SavedHostProfile[] {
   const filePath = getSavedHostsFilePath(dataDir);
-  let rawText: string;
-  try {
-    const st = lstatSync(filePath);
-    if (st.isSymbolicLink() || !st.isFile()) return [];
-    rawText = readFileSync(filePath, 'utf8');
-  } catch {
-    return [];
-  }
+  const rawText = readRegularPrivateFile(filePath, 1024 * 1024);
+  if (rawText === null) return [];
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
@@ -327,38 +320,9 @@ export function saveHostProfiles(
       validated.push(clean);
     }
   }
-  try {
-    const dirSt = lstatSync(dataDir);
-    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
-      throw new Error(`Refusing symlink or non-directory hosts state dir at ${dataDir}`);
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
-  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  const postDirSt = lstatSync(dataDir);
-  if (postDirSt.isSymbolicLink() || !postDirSt.isDirectory()) {
-    throw new Error(`Refusing symlink or non-directory hosts state dir at ${dataDir}`);
-  }
   const filePath = getSavedHostsFilePath(dataDir);
-  try {
-    const fileSt = lstatSync(filePath);
-    if (fileSt.isSymbolicLink() || fileSt.isDirectory()) {
-      throw new Error(`Refusing to overwrite symlink or directory at ${filePath}`);
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
-  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   const serialized = `${JSON.stringify({ version: 1, hosts: validated }, null, 2)}\n`;
-  try {
-    writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-    try { chmodSync(tmpPath, 0o600); } catch { /* Windows */ }
-    renameSync(tmpPath, filePath);
-  } catch (err) {
-    try { unlinkSync(tmpPath); } catch { /* ignore cleanup error */ }
-    throw err;
-  }
+  writePrivateJsonAtomic(filePath, serialized, 'hosts state');
   return validated;
 }
 

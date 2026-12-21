@@ -9,8 +9,11 @@ import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import {
   checkContainerUnrecoverableArgs,
   checkDbClientUnrecoverableExpanded,
+  checkFindUnrecoverableArgs,
+  splitGitSubcommandOptions,
   UNRECOVERABLE_DB_CLIENTS,
 } from './destructive-unrecoverable.ts';
+import { canDynamicWordBeFlag } from './shell-ast/option-flag-specs.ts';
 import { normalizeCandidatePath } from './product-reach.ts';
 import {
   buildShellAssignedVarMap,
@@ -302,6 +305,7 @@ interface ExpandedArgToken {
   readonly unresolved: boolean;
   readonly canSplit: boolean;
   readonly argIdx: number;
+  readonly hasUnquotedGlob?: boolean | undefined;
 }
 
 function isWordStrictlySingleTokenQuoted(word: ShellWord | undefined): boolean {
@@ -355,6 +359,7 @@ function expandProgramArgCandidates(
       unresolved: false,
       canSplit: false,
       argIdx: idx,
+      ...(prog.words[idx + 1]?.hasUnquotedGlob ? { hasUnquotedGlob: true } : {}),
     }));
     return { combos: [single], truncated: false };
   }
@@ -366,9 +371,10 @@ function expandProgramArgCandidates(
     const tok = prog.args[idx]!;
     const word = prog.words[idx + 1];
     const built = word?.built ?? false;
+    const globFlag = word?.hasUnquotedGlob ? { hasUnquotedGlob: true as const } : {};
     let choices: ExpandedArgToken[][];
     if (!built) {
-      choices = [[{ value: tok, built: false, unresolved: false, canSplit: false, argIdx: idx }]];
+      choices = [[{ value: tok, built: false, unresolved: false, canSplit: false, argIdx: idx, ...globFlag }]];
     } else {
       const exp = expandShellAssignedVars(tok, assignedMap, homeDir, cwd);
       const unresolved =
@@ -392,13 +398,13 @@ function expandProgramArgCandidates(
         if (v.includes('$') || v.includes('`')) continue;
         if (canSplit) {
           const parts = v.trim().split(/\s+/).filter(Boolean);
-          pushChoice(parts.map((p) => ({ value: p, built: false, unresolved: false, canSplit: false, argIdx: idx })));
+          pushChoice(parts.map((p) => ({ value: p, built: false, unresolved: false, canSplit: false, argIdx: idx, ...globFlag })));
         } else {
-          pushChoice([{ value: v, built: false, unresolved: false, canSplit: false, argIdx: idx }]);
+          pushChoice([{ value: v, built: false, unresolved: false, canSplit: false, argIdx: idx, ...globFlag }]);
         }
       }
       if (unresolved || choices.length === 0) {
-        pushChoice([{ value: tok, built: true, unresolved: true, canSplit, argIdx: idx }]);
+        pushChoice([{ value: tok, built: true, unresolved: true, canSplit, argIdx: idx, ...globFlag }]);
       }
     }
     if (choices.length === 1) {
@@ -455,6 +461,9 @@ export function hasCatastrophicRmInPrograms(
         if (!afterDoubleDash && !item.unresolved && tok === '--') {
           afterDoubleDash = true;
           continue;
+        }
+        if (!afterDoubleDash && canDynamicWordBeFlag(tok, false, Boolean(item.hasUnquotedGlob))) {
+          hasRecursive = true;
         }
         if (!afterDoubleDash && item.unresolved) {
           if (item.canSplit) hasUnresolvedSplittablePreDash = true;
@@ -545,6 +554,9 @@ export function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): 
       if (!afterDoubleDash && tok === '--') {
         afterDoubleDash = true;
         continue;
+      }
+      if (!afterDoubleDash && canDynamicWordBeFlag(tok, false, !(tok.startsWith("'") || tok.startsWith('"')) && /[*?[]|[@+!*?]\(/.test(tok))) {
+        hasRecursive = true;
       }
       if (!afterDoubleDash && tok.startsWith('--')) {
         if (matchesBoolLongOpt(tok, '--recursive', 3)) hasRecursive = true;
@@ -1319,99 +1331,18 @@ const GIT_GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = new Set([
   '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--attr-source', '--super-prefix',
 ]);
 
-function splitGitSubcommandOptions(
-  sub: string | undefined,
-  subArgs: readonly string[],
-): { readonly optionArgs: readonly string[]; readonly pathArgs: readonly string[]; readonly hasDoubleDash: boolean } {
-  const GIT_SUB_VAL_LONGS: Readonly<Record<string, ReadonlySet<string>>> = {
-    clean: new Set(['--exclude']),
-    reset: new Set(['--pathspec-from-file']),
-    checkout: new Set(['--conflict', '--pathspec-from-file', '--unified', '--inter-hunk-context', '--orphan']),
-    switch: new Set(['--create', '--force-create', '--conflict', '--orphan']),
-    restore: new Set(['--source', '--conflict', '--unified', '--inter-hunk-context', '--pathspec-from-file']),
-    branch: new Set(['--sort', '--format', '--points-at', '--contains', '--no-contains', '--merged', '--no-merged']),
-    push: new Set(['--repo', '--receive-pack', '--exec', '--push-option']),
-    worktree: new Set([]),
-  };
-  const GIT_SUB_VAL_SHORTS: Readonly<Record<string, ReadonlySet<string>>> = {
-    clean: new Set(['e']),
-    checkout: new Set(['b', 'B', 'U']),
-    switch: new Set(['c', 'C']),
-    restore: new Set(['s', 'U']),
-    push: new Set(['o']),
-  };
-  const GIT_SUB_BOOL_LONGS = new Set([
-    '--force', '--hard', '--merge', '--keep', '--soft', '--mixed', '--quiet', '--verbose',
-    '--dry-run', '--no-dry-run', '--staged', '--no-staged', '--worktree', '--no-worktree',
-    '--delete', '--all', '--mirror', '--prune', '--tags', '--atomic', '--set-upstream',
-    '--discard-changes', '--detach', '--guess', '--no-guess', '--ignore-other-worktrees',
-    '--track', '--no-track', '--progress', '--no-progress', '--help',
-  ]);
-  const GIT_SUB_BOOL_SHORTS: Readonly<Record<string, ReadonlySet<string>>> = {
-    clean: new Set(['d', 'f', 'i', 'n', 'q', 'x', 'X']),
-    reset: new Set(['q', 'p', 'N']),
-    checkout: new Set(['q', 'f', 'm', 'l', 't', 'd', 'p']),
-    switch: new Set(['f', 'm', 'q', 'd', 't']),
-    restore: new Set(['S', 'W', 'q', 'p', 'm', '2', '3']),
-    branch: new Set(['d', 'D', 'f', 'a', 'r', 'v', 'q', 'm', 'M', 'c', 'C', 'l', 't', 'u']),
-    push: new Set(['f', 'd', 'q', 'v', 'u', 'n', '4', '6']),
-    worktree: new Set(['f', 'q']),
-  };
-  const valLongs = sub ? GIT_SUB_VAL_LONGS[sub] : undefined;
-  const valShorts = sub ? GIT_SUB_VAL_SHORTS[sub] : undefined;
-  const boolShorts = sub ? GIT_SUB_BOOL_SHORTS[sub] : undefined;
-
-  let prevFlagCouldTakeValue = false;
-  for (let i = 0; i < subArgs.length; i += 1) {
-    const word = subArgs[i]!;
-    if (word === '--') {
-      if (prevFlagCouldTakeValue) {
-        prevFlagCouldTakeValue = false;
-        continue;
-      }
-      return {
-        optionArgs: subArgs.slice(0, i),
-        pathArgs: subArgs.slice(i + 1),
-        hasDoubleDash: true,
-      };
-    }
-    prevFlagCouldTakeValue = false;
-    if (!word.startsWith('-') || word === '-') continue;
-    if (word.startsWith('--')) {
-      if (!word.includes('=')) {
-        if (valLongs?.has(word)) {
-          if (i + 1 < subArgs.length) i += 1;
-        } else if (!GIT_SUB_BOOL_LONGS.has(word)) {
-          prevFlagCouldTakeValue = true;
-        }
-      }
-      continue;
-    }
-    for (let pos = 1; pos < word.length; pos += 1) {
-      const ch = word[pos]!;
-      if (valShorts?.has(ch)) {
-        if (pos === word.length - 1 && i + 1 < subArgs.length) i += 1;
-        break;
-      }
-      if (!boolShorts?.has(ch)) {
-        prevFlagCouldTakeValue = true;
-        break;
-      }
-    }
-  }
-  return { optionArgs: subArgs, pathArgs: [], hasDoubleDash: false };
-}
-
-function checkGitUnrecoverableArgs(args: readonly string[]): string | undefined {
+function checkGitUnrecoverableArgs(args: readonly string[], argGlobFlags?: readonly boolean[]): string | undefined {
   let gi = 0;
-  while (gi < args.length && args[gi]!.startsWith('-')) {
+  while (gi < args.length && (args[gi]!.startsWith('-') || canDynamicWordBeFlag(args[gi]!, false, Boolean(argGlobFlags?.[gi])))) {
     const f = args[gi]!;
     if (f === '--') { gi += 1; break; }
     gi += GIT_GLOBAL_VALUE_OPTIONS.has(f) ? 2 : 1;
   }
   const sub = args[gi];
   const subArgs = args.slice(gi + 1);
+  const subGlobFlags = argGlobFlags?.slice(gi + 1);
   const { optionArgs, pathArgs, hasDoubleDash } = splitGitSubcommandOptions(sub, subArgs);
+  const hasGlobOpt = () => optionArgs.some((word, idx) => canDynamicWordBeFlag(word, false, Boolean(subGlobFlags?.[idx])));
   const has = (...flags: string[]) => optionArgs.some((word) => flags.includes(word));
   const hasGitBoolOpt = (fullOpt: string, minPrefixLen: number): boolean =>
     optionArgs.some((word) => matchesBoolLongOpt(word, fullOpt, minPrefixLen));
@@ -1446,13 +1377,14 @@ function checkGitUnrecoverableArgs(args: readonly string[]): string | undefined 
       return 'unrecoverable untracked file deletion via "git clean"';
     }
   }
-  if (sub === 'reset' && (hasGitBoolOpt('--hard', 3) || hasGitBoolOpt('--merge', 4) || hasGitBoolOpt('--keep', 3))) {
+  if (sub === 'reset' && (hasGlobOpt() || hasGitBoolOpt('--hard', 3) || hasGitBoolOpt('--merge', 4) || hasGitBoolOpt('--keep', 3))) {
     return 'unrecoverable working-tree reset via "git reset"';
   }
   if (
     sub === 'checkout'
     && (
-      hasDoubleDash
+      hasGlobOpt()
+      || hasDoubleDash
       || optionArgs.includes('.')
       || pathArgs.includes('.')
       || has('-f', '-B')
@@ -1466,7 +1398,8 @@ function checkGitUnrecoverableArgs(args: readonly string[]): string | undefined 
   if (sub === 'switch') {
     const switchStopBefore = new Set(['c']);
     const hasForceOrDiscard =
-      has('-f', '-C', '--force')
+      hasGlobOpt()
+      || has('-f', '-C', '--force')
       || hasGitBoolOpt('--discard-changes', 4)
       || optionArgs.some((word) => matchesLongOpt(word, '--force-create', 8))
       || shortFlag('f', new Set(['c', 'C']))
@@ -1517,7 +1450,8 @@ function checkGitUnrecoverableArgs(args: readonly string[]): string | undefined 
   if (
     sub === 'branch'
     && (
-      shortFlag('D')
+      hasGlobOpt()
+      || shortFlag('D')
       || ((hasGitBoolOpt('--delete', 3) || shortFlag('d')) && (hasGitBoolOpt('--force', 6) || shortFlag('f')))
     )
   ) {
@@ -1526,13 +1460,14 @@ function checkGitUnrecoverableArgs(args: readonly string[]): string | undefined 
   if (sub === 'stash' && (optionArgs[0] === 'drop' || optionArgs[0] === 'clear')) {
     return `unrecoverable stash loss via "git stash ${optionArgs[0]}"`;
   }
-  if (sub === 'worktree' && optionArgs[0] === 'remove' && (hasGitBoolOpt('--force', 3) || shortFlag('f'))) {
+  if (sub === 'worktree' && optionArgs[0] === 'remove' && (hasGlobOpt() || hasGitBoolOpt('--force', 3) || shortFlag('f'))) {
     return 'unrecoverable worktree removal via "git worktree remove --force"';
   }
   if (
     sub === 'push'
     && (
-      has('-f', '-d')
+      hasGlobOpt()
+      || has('-f', '-d')
       || hasGitBoolOpt('--force', 5)
       || hasGitBoolOpt('--mirror', 3)
       || hasGitBoolOpt('--delete', 4)
@@ -1587,42 +1522,45 @@ export function detectUnrecoverableDeletion(
     if (p === 'truncate') {
       return 'in-place file truncation via "truncate"';
     }
+    const argGlobFlags = args.map((_, idx) => Boolean(prog.words[idx + 1]?.hasUnquotedGlob));
     if (p === 'find') {
-      if (args.includes('-delete')) {
-        return 'permanent bulk deletion via "find -delete"';
-      }
+      const findHit = checkFindUnrecoverableArgs(args, argGlobFlags);
+      if (findHit) return findHit;
       if (assignedMap) {
         const exp = expandProgramArgCandidates(prog, assignedMap, homeDir, prog.cwd || process.cwd());
-        if (exp.combos.some((combo) => combo.some((it) => it.value === '-delete'))) {
+        if (exp.combos.some((combo) => checkFindUnrecoverableArgs(combo.map((it) => it.value), combo.map((it) => Boolean(it.hasUnquotedGlob))) !== undefined)) {
           return 'permanent bulk deletion via "find -delete"';
         }
       }
     }
     if (p === 'git') {
-      const directHit = checkGitUnrecoverableArgs(args);
+      const directHit = checkGitUnrecoverableArgs(args, argGlobFlags);
       if (directHit) return directHit;
       if (assignedMap) {
         const exp = expandProgramArgCandidates(prog, assignedMap, homeDir, prog.cwd || process.cwd());
         for (const combo of exp.combos) {
-          const hit = checkGitUnrecoverableArgs(combo.map((it) => it.value));
+          const hit = checkGitUnrecoverableArgs(combo.map((it) => it.value), combo.map((it) => Boolean(it.hasUnquotedGlob)));
           if (hit) return hit;
         }
       }
     }
     if (p === 'docker' || p === 'podman') {
-      const directHit = checkContainerUnrecoverableArgs(p, args);
+      const directHit = checkContainerUnrecoverableArgs(p, args, argGlobFlags);
       if (directHit) return directHit;
       if (assignedMap) {
         const exp = expandProgramArgCandidates(prog, assignedMap, homeDir, prog.cwd || process.cwd());
         for (const combo of exp.combos) {
-          const hit = checkContainerUnrecoverableArgs(p, combo.map((it) => it.value));
+          const hit = checkContainerUnrecoverableArgs(p, combo.map((it) => it.value), combo.map((it) => Boolean(it.hasUnquotedGlob)));
           if (hit) return hit;
         }
       }
     }
     if (UNRECOVERABLE_DB_CLIENTS.has(p)) {
       const exp = expandProgramArgCandidates(prog, assignedMap ?? new Map<string, readonly string[]>(), homeDir, prog.cwd || process.cwd());
-      const dbHit = checkDbClientUnrecoverableExpanded(p, exp, { cwd: prog.cwd || process.cwd(), homeDir, writeState, cwdOpaque: prog.cwdOpaque });
+      const dbHit = checkDbClientUnrecoverableExpanded(p, exp, {
+        cwd: prog.cwd || process.cwd(), homeDir, writeState, cwdOpaque: prog.cwdOpaque,
+        redirects: prog.redirects, hasPipedStdin: prog.hasPipedStdin,
+      });
       if (dbHit) return dbHit;
     }
     recordProgramWritesForScriptCheck(prog, writeState, homeDir);

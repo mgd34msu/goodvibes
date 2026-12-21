@@ -2332,4 +2332,30 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     expect(matchesForbiddenSystemPath('C:\\Users\\alice\\project', true)).toBe(false);
     expect(matchesForbiddenSystemPath('D:\\work\\repo', true)).toBe(false);
   });
+
+  test('matchesForbiddenSystemPath and assertSafeWorkspaceDir normalize Windows UNC subpath dot/dotdot/ADS traversal', () => {
+    for (const forbiddenUnc of [
+      '\\\\fileserver\\share',
+      '\\\\fileserver\\share\\',
+      '\\\\fileserver\\share\\.',
+      '\\\\fileserver\\share\\..',
+      '\\\\fileserver\\share\\foo\\..',
+      '\\\\fileserver\\share\\foo\\..\\..',
+      '\\\\fileserver\\share\\foo\\..\\.',
+      '\\\\fileserver\\share\\.:stream',
+      '//fileserver/share/foo/..',
+      '//fileserver/share/.',
+      '//fileserver/share/..',
+      '\\\\?\\UNC\\fileserver\\share\\foo\\..',
+      '\\\\?\\UNC\\fileserver\\share\\.',
+    ]) {
+      expect(matchesForbiddenSystemPath(forbiddenUnc, true), `expected forbidden UNC path: ${forbiddenUnc}`).toBe(true);
+      expect(() => assertSafeWorkspaceDir(forbiddenUnc), `expected assertSafeWorkspaceDir to throw for: ${forbiddenUnc}`).toThrow(/system root/i);
+    }
+
+    // Legitimate nested remote UNC project paths remain allowed
+    expect(matchesForbiddenSystemPath('\\\\fileserver\\share\\projects\\app', true)).toBe(false);
+    expect(matchesForbiddenSystemPath('//fileserver/share/projects/app', true)).toBe(false);
+    expect(matchesForbiddenSystemPath('\\\\fileserver\\share\\foo\\..\\projects\\app', true)).toBe(false);
+  });
 });

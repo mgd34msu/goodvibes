@@ -1,7 +1,21 @@
 import { walkShellCommand, type WalkedProgram } from './command-walk.ts';
 import { matchesBoolLongOpt, matchLongOpt } from './fetch-write-flags.ts';
-import { canDynamicWordBeFlag, WGET_SAFE_NO_LONG_FLAGS } from './option-flag-specs.ts';
+import {
+  canDynamicWordBeFlag,
+  RSYNC_BOOL_LONG_FLAGS,
+  RSYNC_BOOL_SHORT_CHARS,
+  RSYNC_VALUE_LONG_FLAGS,
+  WGET_SAFE_NO_LONG_FLAGS,
+} from './option-flag-specs.ts';
 import { expandShellBraces } from './tokenizer.ts';
+import {
+  GIT_SEND_EMAIL_PERL_VAL_SPECS,
+  GIT_SEND_EMAIL_SAFE_BOOLS,
+  parsePerlGetoptLong,
+  SWAKS_PERL_VAL_SPECS,
+  SWAKS_SAFE_BOOLS,
+  SWAKS_SHORT_VAL_MAP,
+} from './perl-getopt.ts';
 import { resolvePathFollowSymlinks } from './walk-paths.ts';
 import {
   consumeSshClusteredFlag,
@@ -550,11 +564,6 @@ const SENDMAIL_VALUED = new Set([
   '--from', '--account', '--file', '--host', '--port',
 ]);
 const MUTT_VALUED = new Set(['-s', '-c', '-b', '-F', '-e', '-i', '-m', '-H', '-f', '-Q']);
-const SWAKS_VALUED = new Set([
-  '-t', '--to', '-f', '--from', '-s', '--server', '-p', '--port',
-  '--h-subject', '--h-to', '--h-cc', '--h-bcc', '--header', '--cc', '--bcc',
-  '--body', '--data', '-d', '-au', '--auth-user', '-ap', '--auth-password', '--attach', '--config',
-]);
 
 const CURL_BODY = new Set(['-d', '--data', '--data-raw', '--data-binary', '--data-ascii', '--json']);
 const CURL_FORM = new Set(['-F', '--form', '--form-string', '--data-urlencode', '--url-query']);
@@ -1427,9 +1436,8 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
   }
 
   if (p === 'swaks') {
-    const { values } = parseOperands(args, SWAKS_VALUED);
-    const serverHosts = [...(values.get('-s') ?? []), ...(values.get('--server') ?? [])];
-    for (const srv of serverHosts) {
+    const values = parsePerlGetoptLong(args, prog, 1, 'swaks', SWAKS_PERL_VAL_SPECS, SWAKS_SHORT_VAL_MAP, SWAKS_SAFE_BOOLS, unread);
+    for (const srv of values.get('--server') ?? []) {
       const cleanSrv = stripIpv6Brackets(srv.trim());
       if (cleanSrv) out.push({ program: p, kind: 'host', target: cleanSrv });
     }
@@ -1444,7 +1452,6 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       }
     }
     const found = splitCsv([
-      ...(values.get('-t') ?? []),
       ...(values.get('--to') ?? []),
       ...(values.get('--cc') ?? []),
       ...(values.get('--bcc') ?? []),
@@ -1491,35 +1498,65 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       inspectEmbeddedSshCommand('rsync', '-e/--rsh', rshCmd, rshBuilt, out, unread);
     };
     let afterDoubleDash = false;
+    let prevFlagCouldTakeValue = false;
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
+      const w = prog.words[i + 1];
       if (!afterDoubleDash && a === '--') {
+        if (prevFlagCouldTakeValue) {
+          prevFlagCouldTakeValue = false;
+          continue;
+        }
         afterDoubleDash = true;
+        continue;
+      }
+      prevFlagCouldTakeValue = false;
+      if (!afterDoubleDash && canDynamicWordBeFlag(a, Boolean(w?.built), Boolean(w?.hasUnquotedGlob))) {
+        unread.push(`${p} uses dynamic or globbed option "${a}"`);
         continue;
       }
       if (!afterDoubleDash && a.startsWith('-') && a !== '-') {
         if (p === 'rsync') {
-          if (a === '--rsh') {
-            const val = args[i + 1];
-            if (val !== undefined) inspectRsyncRsh(val, prog.words[i + 2]?.built);
-            i += 1;
-            continue;
-          }
-          if (a.startsWith('--rsh=')) {
-            inspectRsyncRsh(a.slice('--rsh='.length), prog.words[i + 1]?.built);
-            continue;
-          }
-          if (a === '--rsync-path') {
-            i += 1;
-            continue;
-          }
-          if (!a.startsWith('--')) {
-            const parsedRsync = consumeSshClusteredFlag(a, args[i + 1], valueChars);
-            if (parsedRsync.flagChar === 'e' && parsedRsync.value !== undefined) {
-              inspectRsyncRsh(parsedRsync.value, parsedRsync.consumedNext ? prog.words[i + 2]?.built : prog.words[i + 1]?.built);
+          const rshOpt = matchLongOpt(a, '--rsh', 4);
+          if (rshOpt !== null) {
+            if (rshOpt.hasEq) inspectRsyncRsh(rshOpt.eqValue ?? '', w?.built);
+            else {
+              const val = args[i + 1];
+              if (val !== undefined) inspectRsyncRsh(val, prog.words[i + 2]?.built);
+              i += 1;
             }
-            if (parsedRsync.consumedNext) i += 1;
             continue;
+          }
+          const rsyncPathOpt = matchLongOpt(a, '--rsync-path', 8);
+          if (rsyncPathOpt !== null) {
+            if (!rsyncPathOpt.hasEq) i += 1;
+            continue;
+          }
+          const filesFromOpt = matchLongOpt(a, '--files-from', 7);
+          if (filesFromOpt !== null) {
+            unread.push('rsync reads target paths dynamically via --files-from');
+            if (!filesFromOpt.hasEq) i += 1;
+            continue;
+          }
+          if (a.startsWith('--')) {
+            if (!a.includes('=')) {
+              if (RSYNC_VALUE_LONG_FLAGS.has(a)) {
+                if (i + 1 < args.length) i += 1;
+              } else if (!RSYNC_BOOL_LONG_FLAGS.has(a)) {
+                prevFlagCouldTakeValue = true;
+              }
+            }
+            continue;
+          }
+          const parsedRsync = consumeSshClusteredFlag(a, args[i + 1], valueChars);
+          if (parsedRsync.flagChar === 'e' && parsedRsync.value !== undefined) {
+            inspectRsyncRsh(parsedRsync.value, parsedRsync.consumedNext ? prog.words[i + 2]?.built : w?.built);
+          }
+          if (parsedRsync.consumedNext) {
+            i += 1;
+          } else if (!parsedRsync.flagChar) {
+            const lastCh = a[a.length - 1]!;
+            if (!RSYNC_BOOL_SHORT_CHARS.has(lastCh)) prevFlagCouldTakeValue = true;
           }
           continue;
         }
@@ -1883,11 +1920,9 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       }
     } else if (effectiveGitSub === 'send-email') {
       const rest = args.slice(gi + 1);
-      const GIT_SEND_EMAIL_VALUED = new Set([
-        '--to', '--cc', '--bcc', '--to-cmd', '--cc-cmd', '--from', '--subject',
-        '--smtp-server', '--smtp-server-port', '--smtp-user', '--smtp-pass', '--identity',
-      ]);
-      const { values } = parseOperands(rest, GIT_SEND_EMAIL_VALUED);
+      const values = parsePerlGetoptLong(
+        rest, prog, gi + 2, 'git send-email', GIT_SEND_EMAIL_PERL_VAL_SPECS, new Map(), GIT_SEND_EMAIL_SAFE_BOOLS, unread,
+      );
       const rawAddrs = [
         ...splitCsv(values.get('--to') ?? []),
         ...splitCsv(values.get('--cc') ?? []),
@@ -1900,7 +1935,12 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
           extractedCount += 1;
         }
       }
-      if ((values.get('--to-cmd')?.length ?? 0) > 0 || (values.get('--cc-cmd')?.length ?? 0) > 0) {
+      if (
+        (values.get('--to-cmd')?.length ?? 0) > 0
+        || (values.get('--cc-cmd')?.length ?? 0) > 0
+        || (values.get('--sendmail-cmd')?.length ?? 0) > 0
+        || (values.get('--header-cmd')?.length ?? 0) > 0
+      ) {
         unread.push('git send-email computes recipients dynamically via --to-cmd/--cc-cmd');
       }
       if (extractedCount === 0) {
@@ -1919,24 +1959,40 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       '-F', '--field', '--input', '-q', '--jq', '-t', '--template', '-b', '--body', '--body-file',
       '-B', '--base', '--head', '-l', '--label', '-a', '--assignee', '-m', '--milestone',
       '-p', '--project', '-r', '--reviewer', '--title', '-T', '-o', '--org', '-e', '--env',
-      '-v', '--visibility', '--app',
+      '-v', '--visibility', '--app', '--preview', '--cache',
     ]);
+    const GH_SAFE_BOOL_LONG_FLAGS = new Set([
+      '--include', '--paginate', '--silent', '--slurp', '--verbose', '--help', '--version',
+      '--web', '--draft', '--fill', '--fill-first', '--fill-verbose', '--no-maintainer-edits',
+      '--recover', '--auto', '--squash', '--rebase', '--merge', '--delete-branch', '--admin',
+      '--disable-auto', '--approve', '--request-changes', '--comment', '--prerelease', '--latest',
+      '--verify-tag', '--generate-notes', '--clobber', '--public', '--private', '--internal',
+      '--clone', '--fork', '--remote',
+    ]);
+    const GH_SAFE_BOOL_SHORT_CHARS = new Set(['i', 'w', 'd', 's', 'h', 'V']);
     const positionals: string[] = [];
     const positionalWordIndices: number[] = [];
     let repo = 'github.com';
     let isGhApiWrite = false;
     let sawDynamicFlagBeforeDash = false;
+    let prevFlagCouldTakeValue = false;
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
       const aBuilt = Boolean(prog.words[i + 1]?.built);
+      const aGlob = Boolean(prog.words[i + 1]?.hasUnquotedGlob);
       if (a === '--') {
+        if (prevFlagCouldTakeValue) {
+          prevFlagCouldTakeValue = false;
+          continue;
+        }
         for (let k = i + 1; k < args.length; k += 1) {
           positionals.push(args[k]!);
           positionalWordIndices.push(k + 1);
         }
         break;
       }
-      if (canDynamicWordBeFlag(a, aBuilt)) {
+      prevFlagCouldTakeValue = false;
+      if (canDynamicWordBeFlag(a, aBuilt, aGlob)) {
         sawDynamicFlagBeforeDash = true;
       }
       if ((a === '-R' || a === '--repo') && args[i + 1]) {
@@ -2014,12 +2070,20 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
             if (rem.length === 0 && i + 1 < args.length) i += 1;
             break;
           }
+          if (!GH_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+            if (rem.length === 0) prevFlagCouldTakeValue = true;
+            break;
+          }
         }
         continue;
       }
       if (a.startsWith('-')) {
-        if (!a.includes('=') && GH_VALUE_FLAGS.has(a) && i + 1 < args.length) {
-          i += 1;
+        if (!a.includes('=')) {
+          if (GH_VALUE_FLAGS.has(a)) {
+            if (i + 1 < args.length) i += 1;
+          } else if (a.startsWith('--') ? !GH_SAFE_BOOL_LONG_FLAGS.has(a) : (a.length === 2 && !GH_SAFE_BOOL_SHORT_CHARS.has(a[1]!))) {
+            prevFlagCouldTakeValue = true;
+          }
         }
         continue;
       }

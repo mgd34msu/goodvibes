@@ -12,15 +12,8 @@ import {
   type ProductReachResult,
   type SameCommandWriteState,
 } from './product-reach-paths.ts';
-import {
-  checkWholeCommandText,
-  matchShortValueFlag,
-} from './product-reach-rules.ts';
-import {
-  BUN_DENO_BENIGN_SUB_BOOL_FLAGS,
-  BUN_DENO_BENIGN_SUB_VALUE_FLAGS,
-  canDynamicWordBeFlag,
-} from './shell-ast/option-flag-specs.ts';
+import { checkWholeCommandText, matchShortValueFlag } from './product-reach-rules.ts';
+import { BUN_DENO_BENIGN_SUB_BOOL_FLAGS, BUN_DENO_BENIGN_SUB_VALUE_FLAGS, canDynamicWordBeFlag } from './shell-ast/option-flag-specs.ts';
 
 export const AWK_POSIX_REGEX_PRECEDING_KEYWORDS: ReadonlySet<string> = new Set([
   'print', 'printf', 'return', 'else', 'do', 'in',
@@ -277,6 +270,7 @@ export function checkAwkArgs(
   homeDir: string,
   argBuiltFlags?: readonly boolean[],
   writeState?: SameCommandWriteState,
+  argGlobFlags?: readonly boolean[],
 ): ProductReachResult | null {
   const programFiles: Array<{ readonly path: string; readonly built: boolean }> = [];
   const sourceSnippets: Array<{ readonly text: string; readonly built: boolean }> = [];
@@ -290,7 +284,7 @@ export function checkAwkArgs(
       positionalAt = at + 1;
       break;
     }
-    if (canDynamicWordBeFlag(word, built)) {
+    if (canDynamicWordBeFlag(word, built, Boolean(argGlobFlags?.[at]))) {
       return { reachesProduct: true, reason: `awk uses dynamic option "${word}".` };
     }
     if (!word.startsWith('-') || word === '-') {
@@ -734,6 +728,7 @@ export function checkSedArgs(
   argBuiltFlags?: readonly boolean[],
   writeState?: SameCommandWriteState,
   assignedValues?: ReadonlyMap<string, readonly string[]>,
+  argGlobFlags?: readonly boolean[],
 ): ProductReachResult | null {
   type SedFragment =
     | { readonly kind: 'expr'; readonly text: string; readonly built: boolean }
@@ -753,6 +748,9 @@ export function checkSedArgs(
     // GNU `sed` uses `getopt_long` permutation by default and parses `-e`, `-f`, `--expression`,
     // `--file`, and `-i` even AFTER positional filenames; keep scanning all args until `--`.
     if (afterDoubleDash || !word.startsWith('-') || word === '-') {
+      if (!afterDoubleDash && canDynamicWordBeFlag(word, false, Boolean(argGlobFlags?.[at]))) {
+        return { reachesProduct: true, reason: `sed uses globbed option "${word}".` };
+      }
       if (!afterDoubleDash && built && (positionals.length > 0 || sawScriptOpt)) {
         let couldBeOption = true;
         if (assignedValues && assignedValues.size > 0 && word.includes('$')) {
@@ -2065,6 +2063,7 @@ export function checkUnsandboxedBuildRun(
   args: readonly string[],
   unsandboxed: boolean,
   argBuiltFlags?: readonly boolean[],
+  argGlobFlags?: readonly boolean[],
 ): ProductReachResult | null {
   if (!unsandboxed) return null;
   if (name === 'make' || name === 'gmake' || name === 'bmake') {
@@ -2089,7 +2088,7 @@ export function checkUnsandboxedBuildRun(
         break;
       }
       prevMakeFlagCouldTakeValue = false;
-      if (argBuiltFlags?.[i]) {
+      if (argBuiltFlags?.[i] || canDynamicWordBeFlag(w, false, Boolean(argGlobFlags?.[i]))) {
         return {
           reachesProduct: true,
           reason: `Unsandboxed "${name}" uses dynamic option or target "${w}" that cannot be verified clear of GoodVibes state.`,

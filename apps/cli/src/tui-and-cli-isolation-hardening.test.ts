@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { PassThrough } from 'node:stream';
-import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
@@ -13,8 +13,10 @@ import { parseCliArgs } from './cli-args.ts';
 import { handleDaemonManagementCommand } from './cli-management-commands.ts';
 import { handleMcpSubcommand, repinMcpServerOffline } from './cli-mcp-commands.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands, type SlashCommandContext } from './commands.ts';
+import { NativeConversationIntakeJournal } from './intake-journal.ts';
 import { installSshToolOverrides, type SshToolShimClient } from './ssh-remote.ts';
 import { handleExtendedSubcommand, handleServiceSubcommand, readHiddenSecretFromTty } from './subcommands.ts';
+import { loadCliHistory, saveCliHistory } from './tui-helpers.ts';
 import { appendZeroWidthCluster, MAX_TERMINAL_DIMENSION } from './tui/cell-grid.ts';
 import { ComposerBuffer } from './tui/composer.ts';
 import { TerminalInputDecoder, TuiCompositor } from './tui/compositor.ts';
@@ -971,5 +973,58 @@ describe('CLI & TUI surface hardening and isolation', () => {
     const result = await secretPromise;
     expect(result).toBeNull();
     expect(rawModes).toEqual([true, false]);
+  });
+
+  test('saveCliHistory, loadCliHistory, and NativeConversationIntakeJournal refuse symlinked parent dirs and target files', () => {
+    const base = makeTmp('gv-private-state-sym-');
+    const slashMap = buildSlashCommandMap(createBuiltinSlashCommands());
+
+    // 1. saveCliHistory refuses symlinked parent dataDir without touching decoy target dir
+    const decoyHistDir = join(base, 'decoy-hist-dir');
+    mkdirSync(decoyHistDir, { recursive: true });
+    const linkedHistDir = join(base, 'linked-hist-dir');
+    symlinkSync(decoyHistDir, linkedHistDir);
+    expect(() => saveCliHistory(linkedHistDir, ['hello world'], slashMap)).toThrow(/symlink/i);
+    expect(existsSync(join(decoyHistDir, 'cli-history.json'))).toBe(false);
+
+    // 2. saveCliHistory refuses symlinked cli-history.json target & loadCliHistory ignores symlink
+    const realHistDir = join(base, 'real-hist-dir');
+    mkdirSync(realHistDir, { recursive: true });
+    const decoyHistFile = join(base, 'decoy-hist.json');
+    writeFileSync(decoyHistFile, JSON.stringify(['decoy-sentinel']), 'utf8');
+    symlinkSync(decoyHistFile, join(realHistDir, 'cli-history.json'));
+    expect(loadCliHistory(realHistDir)).toEqual([]);
+    expect(() => saveCliHistory(realHistDir, ['new entry'], slashMap)).toThrow(/symlink/i);
+    expect(readFileSync(decoyHistFile, 'utf8')).toBe(JSON.stringify(['decoy-sentinel']));
+
+    // 3. NativeConversationIntakeJournal refuses symlinked parent dir on save/persist
+    const decoyJournalDir = join(base, 'decoy-journal-dir');
+    mkdirSync(decoyJournalDir, { recursive: true });
+    const linkedJournalDir = join(base, 'linked-journal-dir');
+    symlinkSync(decoyJournalDir, linkedJournalDir);
+    const linkedJournal = new NativeConversationIntakeJournal(join(linkedJournalDir, 'intake-journal.json'));
+    const sampleBinding = {
+      endpoint: 'http://127.0.0.1:4878',
+      projectId: 'proj-sym',
+      workspace: base,
+      principalId: 'owner',
+    };
+    const sampleRecord = {
+      command: { requestId: 'req-sym-1', inputId: 'inp-sym-1', text: 'hello' },
+      state: 'captured' as const,
+    };
+    expect(() => linkedJournal.save(sampleBinding, sampleRecord, null)).toThrow(/symlink/i);
+    expect(existsSync(join(decoyJournalDir, 'intake-journal.json'))).toBe(false);
+
+    // 4. NativeConversationIntakeJournal refuses symlinked target intake-journal.json on load and save/persist
+    const realJournalDir = join(base, 'real-journal-dir');
+    mkdirSync(realJournalDir, { recursive: true });
+    const decoyJournalFile = join(base, 'decoy-journal.json');
+    writeFileSync(decoyJournalFile, JSON.stringify({ version: 1, records: [] }), 'utf8');
+    symlinkSync(decoyJournalFile, join(realJournalDir, 'intake-journal.json'));
+    const symTargetJournal = new NativeConversationIntakeJournal(join(realJournalDir, 'intake-journal.json'));
+    expect(() => symTargetJournal.get(sampleBinding)).toThrow(/not a regular file/i);
+    expect(() => symTargetJournal.save(sampleBinding, sampleRecord, null)).toThrow(/not a regular file|symlink/i);
+    expect(readFileSync(decoyJournalFile, 'utf8')).toBe(JSON.stringify({ version: 1, records: [] }));
   });
 });

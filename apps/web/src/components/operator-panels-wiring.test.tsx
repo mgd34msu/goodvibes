@@ -141,6 +141,9 @@ describe('WebUI operator panels lazy loading & RPC wiring', () => {
     expect(buildMcpAppFrameUrl('javascript:alert(1)', 'demo-srv', 'ui://demo/panel')).toBe(
       '/api/mcp/apps/demo-srv?uri=ui%3A%2F%2Fdemo%2Fpanel',
     );
+    expect(buildMcpAppFrameUrl('http://127.0.0.1:4878', 'demo-srv', 'ui://demo/panel', 'sess_1', 'a'.repeat(64))).toBe(
+      `http://127.0.0.1:4878/api/mcp/apps/demo-srv?uri=ui%3A%2F%2Fdemo%2Fpanel&sessionId=sess_1&navToken=${'a'.repeat(64)}`,
+    );
     expect(extractUiResourceUriFromText('Rendered ui://metrics/board for session')).toBe('ui://metrics/board');
     expect(extractUiResourceUriFromText('ui://bad/../escape')).toBeUndefined();
 
@@ -156,6 +159,7 @@ describe('WebUI operator panels lazy loading & RPC wiring', () => {
     expect(html).toContain('<iframe');
     expect(html).toContain('sandbox="allow-scripts"');
     expect(html).toContain('/api/mcp/apps/metrics-mcp?uri=ui%3A%2F%2Fmetrics%2Fboard');
+    expect(html).toContain('navToken=');
     expect(html).not.toContain('allow-same-origin');
     expect(html).not.toContain('allow-top-navigation');
 

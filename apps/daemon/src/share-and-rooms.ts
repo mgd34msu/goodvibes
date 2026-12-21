@@ -42,6 +42,7 @@ import {
   readBoundedRequestBytes,
   type HttpRequestHelpers,
 } from './http/shared.ts';
+import { applyNonOwnerPostureAndReclamp } from './non-owner-posture.ts';
 
 const SHARE_REDEEM_MAX_BODY_BYTES = 16 * 1024;
 const MAX_ROOM_MESSAGES_RETURNED = 500;
@@ -713,7 +714,14 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         const roomId = `room_${randomUUID().slice(0, 12)}`;
         const creator = callerToParticipantIdentity(caller);
         const safeTitle = redactLocalText(p.title, daemon.secretValuesProvider());
-        const ceiling: PermissionMode = p.permissionCeiling ?? 'ask';
+        const callerCeiling =
+          getPrincipalPermissionCeiling(caller)
+          ?? (caller?.kind === 'device' && !caller.scopes.includes('admin') ? 'jev-decides' : undefined);
+        const requestedCeiling: PermissionMode = p.permissionCeiling ?? 'ask';
+        const boundedCeiling = callerCeiling
+          ? intersectPermissionModes(requestedCeiling, callerCeiling)
+          : requestedCeiling;
+        const ceiling: PermissionMode = daemon.policy.clampPermissionMode(boundedCeiling);
 
         daemon.sink.db.query(`
           INSERT INTO rooms (id, project_id, session_id, title, created_by, status, guest_access_role, permission_ceiling, created_at, updated_at)
@@ -926,10 +934,14 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         const displayName = redactLocalText(p.displayName ?? defaultName, daemon.secretValuesProvider());
         const agentPrincipalId = `agent:${p.driverId}:${displayName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`;
         let backingSessionId = p.sessionId;
+        const attachedExisting = Boolean(backingSessionId);
         if (backingSessionId) {
           const existingSess = daemon.sink.getSession(backingSessionId);
           if (!existingSess) {
             throw new Error(`Session not found: ${backingSessionId}`);
+          }
+          if (existingSess.status === 'closed') {
+            throw new Error(`Session "${backingSessionId}" is closed and cannot be attached to a room agent`);
           }
           assertPrincipalCanAccessSession(caller, existingSess, 'attach session to room agent');
           if (loaded.room.projectId && existingSess.projectId !== loaded.room.projectId) {
@@ -949,6 +961,21 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         }
         if (loaded.permissionCeiling) {
           daemon.narrowSessionCeiling(backingSessionId, undefined, { permissionMode: loaded.permissionCeiling });
+        }
+        const isNonOwner = applyNonOwnerPostureAndReclamp(
+          daemon,
+          backingSessionId,
+          caller,
+          'rooms.addAgent',
+          [loaded.room.title, displayName, p.driverId, p.model].filter(Boolean).join(' ') || 'rooms.addAgent',
+        );
+        if (isNonOwner && attachedExisting) {
+          const active = daemon.activeDriverSessions.get(backingSessionId);
+          if (active) {
+            daemon.activeDriverSessions.delete(backingSessionId);
+            await active.session.stop().catch(() => {});
+          }
+          await daemon.nativeDriver?.evictSession(backingSessionId).catch(() => {});
         }
 
         const now = daemon.clockNow();
@@ -1143,7 +1170,8 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
             daemon.assertDriverAllowedByManagedPolicy(agentDriver);
 
             let targetSessionId = agent.sessionId ?? loaded.room.sessionId;
-            if (!targetSessionId || !daemon.sink.getSession(targetSessionId)) {
+            const targetSess = targetSessionId ? daemon.sink.getSession(targetSessionId) : undefined;
+            if (!targetSessionId || !targetSess || targetSess.status === 'closed') {
               const project = daemon.resolveTargetProject(loaded.room.projectId, 'room agent mention');
               const created = daemon.engine.createSession({
                 projectId: project.id,

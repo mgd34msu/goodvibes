@@ -282,9 +282,11 @@ describe('Exhaustive RPC Auth Policy Map & Fail-Closed authorizePrincipalRpc', (
       'remote.push.configureFcm',
       'secretPrompt.submit',
       'secretPrompt.cancel',
+      'session.setOverrides',
     ]) {
       expect(RPC_AUTH_POLICY_MAP[ownerOnlyRpc]?.access).toBe('owner-only');
     }
+    expect(RPC_AUTH_POLICY_MAP['session.setOverrides']?.sessionScoped).toBe('required');
 
     // Passkey registration offer bootstrap allows paired device with active offer, denies without offer or for peer
     expect(authorizePrincipalRpc(readDevice, 'stepup.registration.begin', undefined, () => true)).toEqual({ ok: true });

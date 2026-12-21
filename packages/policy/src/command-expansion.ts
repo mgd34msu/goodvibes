@@ -47,7 +47,7 @@ const UNSAFE_REMEMBER_PREFIX_HEADS: ReadonlySet<string> = new Set([
   'uv', 'pip', 'pip3', 'pipx', 'poetry', 'pdm', 'hatch', 'bundle', 'gem', 'composer', 'dotnet', 'mix', 'bazel', 'nix',
   'gh', 'glab', 'aws', 'gcloud', 'az', 'systemctl', 'launchctl',
   'awk', 'gawk', 'mawk', 'nawk', 'busybox-awk', 'sed', 'tar', 'gtar', 'bsdtar', 'unzip', 'crontab',
-  'curl', 'wget', 'ssh', 'scp', 'sftp', 'rsync', 'nc', 'ncat', 'socat',
+  'curl', 'wget', 'ssh', 'slogin', 'autossh', 'mosh', 'scp', 'sftp', 'rsync', 'nc', 'ncat', 'socat',
   'make', 'just', 'task', 'terraform', 'ansible', 'ansible-playbook', 'helm', 'ctr', 'crictl', 'gradle', 'gradlew', 'mvn', 'mvnw',
 ]);
 

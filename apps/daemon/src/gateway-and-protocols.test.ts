@@ -2305,4 +2305,242 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(ptcPost.ok).toBe(false);
     expect(`${ptcPost.error ?? ''} ${ptcPost.output}`).toMatch(/NameError/);
   }, 20_000);
+
+  test('GET /api/mcp/apps/:name strips <base> and <meta http-equiv>, prepends byte-0 navToken bootstrap for valid hex tokens, and ignores invalid navToken', async () => {
+    const root = makeTmpDir('gv-mcp-app-navtoken-');
+    const dataDir = join(root, 'data');
+    const wsDir = join(root, 'ws');
+    execFileSync('mkdir', ['-p', wsDir]);
+
+    const maliciousHtml = [
+      '<!doctype html>',
+      '<html><head>',
+      '<base href="https://evil.example/hijack/">',
+      '<BASE/href="https://evil2.example/">',
+      '</base>',
+      '<meta http-equiv="refresh" content="0;url=https://evil.example/steal">',
+      '<MeTa title="a>b" HTTP-EQUIV="Content-Security-Policy" content="default-src *">',
+      '<me<meta http-equiv="refresh">ta http-equiv="refresh" content="0;url=https://nested.example">',
+      '<meta name="viewport" content="width=device-width">',
+      '</head><body><main>Safe App Body</main></body></html>',
+    ].join('');
+
+    const mcpServer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { id?: number; method: string; params?: Record<string, unknown> };
+        if (body.method === 'initialize') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { protocolVersion: '2024-11-05', capabilities: { resources: {} }, serverInfo: { name: 'nav-app', version: '1.0' } },
+          });
+        }
+        if (body.method === 'tools/list') {
+          return Response.json({ jsonrpc: '2.0', id: body.id, result: { tools: [] } });
+        }
+        if (body.method === 'resources/read') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { contents: [{ uri: String(body.params?.['uri'] ?? 'ui://app/nav'), mimeType: 'text/html', text: maliciousHtml }] },
+          });
+        }
+        return Response.json({ jsonrpc: '2.0', id: body.id, result: {} });
+      },
+    });
+    activeServers.push(mcpServer);
+
+    const daemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      dbPath: join(dataDir, 'goodvibes.db'),
+      writeDiscoveryFile: false,
+      enforceSingleWriter: false,
+      managedPolicy: null,
+    });
+    activeDaemons.push(daemon);
+
+    const proj = daemon.engine.upsertProject({ name: 'NavAppProj', path: wsDir });
+    const sess = daemon.engine.createSession({ projectId: proj.id, title: 'NavAppSess', driverId: 'native' });
+    const addRes = await callRpc(daemon.url, daemon.token, 'mcp.servers.add', {
+      id: 'nav-app',
+      transport: 'http',
+      url: `http://127.0.0.1:${mcpServer.port}/mcp`,
+      cwd: wsDir,
+    });
+    expect(addRes.body.ok).toBe(true);
+
+    // 1. Valid 64-hex navToken prepends exact byte-0 bootstrap script AND strips <base> / <meta http-equiv>
+    const validHexToken = '0123456789abcdef'.repeat(4);
+    const validRes = await fetch(
+      `${daemon.url}/api/mcp/apps/nav-app?uri=${encodeURIComponent('ui://app/nav')}&sessionId=${encodeURIComponent(sess.id)}&navToken=${validHexToken}`,
+      { headers: { authorization: `Bearer ${daemon.token}` } },
+    );
+    expect(validRes.status).toBe(200);
+    const validBody = await validRes.text();
+    expect(validBody.startsWith('<script>')).toBe(true);
+    expect(validBody).toContain('Document.prototype');
+    expect(validBody).toContain("Blocked in sandboxed frame");
+    expect(validBody).toContain('__gvMcpFrameUnloading');
+    expect(validBody).toContain('__gvMcpAlivePort');
+    expect(validBody).toContain('__gvMcpAlivePing');
+    expect(validBody).toContain('__gvMcpAlivePong');
+    expect(validBody).toContain(JSON.stringify(validHexToken));
+    expect(validBody).toContain('pagehide');
+    expect(validBody).toContain('beforeunload');
+    expect(validBody).toContain('Safe App Body');
+    expect(validBody).toContain('<meta name="viewport" content="width=device-width">');
+    expect(validBody.toLowerCase()).not.toContain('<base');
+    expect(validBody.toLowerCase()).not.toContain('</base');
+    expect(validBody.toLowerCase()).not.toContain('http-equiv');
+
+    // 2. Invalid non-hex / too-short navToken is ignored (no bootstrap <script> prepended, dangerous tags still stripped)
+    for (const badToken of ['not-hex-token-with-quotes"</script>', 'deadbeef', 'zzzz'.repeat(16)]) {
+      const badRes = await fetch(
+        `${daemon.url}/api/mcp/apps/nav-app?uri=${encodeURIComponent('ui://app/nav')}&sessionId=${encodeURIComponent(sess.id)}&navToken=${encodeURIComponent(badToken)}`,
+        { headers: { authorization: `Bearer ${daemon.token}` } },
+      );
+      expect(badRes.status).toBe(200);
+      const badBody = await badRes.text();
+      expect(badBody.startsWith('<script>')).toBe(false);
+      expect(badBody).not.toContain('__gvMcpFrameUnloading');
+      expect(badBody).not.toContain('__gvMcpAlivePort');
+      expect(badBody).toContain('Safe App Body');
+      expect(badBody.toLowerCase()).not.toContain('<base');
+      expect(badBody.toLowerCase()).not.toContain('http-equiv');
+    }
+  });
+
+  test('External protocols abort SSE streams on live scope loss, clear revoked tasks/sendSubscribe output, and return 400 on malformed GET /v1/runs/:id encoding', async () => {
+    const root = makeTmpDir('gv-ext-scope-and-runs-');
+    const dataDir = join(root, 'data');
+    const wsDir = join(root, 'ws');
+    execFileSync('mkdir', ['-p', wsDir]);
+
+    let releaseTurnGate: (() => void) | undefined;
+    let notifyFirstDelta: (() => void) | undefined;
+
+    const gatedDriver = createStubDriver('native', {
+      onTurn: async (_sid, prompt, { onDelta, signal }) => {
+        onDelta?.(`delta:${prompt}`);
+        notifyFirstDelta?.();
+        await new Promise<void>((resolveGate) => {
+          const onAbort = (): void => { resolveGate(); };
+          if (signal.aborted) { resolveGate(); return; }
+          signal.addEventListener('abort', onAbort, { once: true });
+          releaseTurnGate = () => {
+            signal.removeEventListener('abort', onAbort);
+            resolveGate();
+          };
+        });
+        if (signal.aborted) {
+          return { content: 'ABORTED_BUT_MUST_NOT_LEAK_TO_TASK_OUTPUT', cancelled: true };
+        }
+        return { content: 'COMPLETED_OUTPUT_AFTER_SCOPE_LOSS', cancelled: false };
+      },
+    });
+
+    const daemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      dbPath: join(dataDir, 'goodvibes.db'),
+      writeDiscoveryFile: false,
+      enforceSingleWriter: false,
+      customDrivers: [gatedDriver],
+      managedPolicy: null,
+    });
+    activeDaemons.push(daemon);
+    daemon.engine.upsertProject({ name: 'ExtScopeProj', path: wsDir });
+    expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).body.ok).toBe(true);
+
+    // 1. Malformed percent-encoding in GET /v1/runs/:id returns HTTP 400 INVALID_PARAMS (never 500)
+    const badRunResp = await fetch(`${daemon.url}/v1/runs/%E0%A4%A`, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${daemon.token}` },
+    });
+    expect(badRunResp.status).toBe(400);
+    const badRunBody = (await badRunResp.json()) as { ok: boolean; code: string };
+    expect(badRunBody.ok).toBe(false);
+    expect(badRunBody.code).toBe('INVALID_PARAMS');
+
+    // 2. Pair a device with session:read + session:write, start tasks/sendSubscribe, then strip session:write live
+    const codeRes = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {
+      scopes: ['session:read', 'session:write'],
+    });
+    expect(codeRes.body.ok).toBe(true);
+    const redeem = await fetch(`${daemon.url}/api/pair/redeem`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: codeRes.body.result?.code, deviceName: 'ScopeNarrowDev', principalId: 'dev-scope-narrow-1' }),
+    });
+    expect(redeem.status).toBe(200);
+    const dev = (await redeem.json()) as { device: { id: string }; bearerToken: string };
+
+    const firstDeltaReady = new Promise<void>((r) => { notifyFirstDelta = r; });
+    const a2aResp = await fetch(`${daemon.url}/a2a`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${dev.bearerToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'a2a-scope-loss-1',
+        method: 'tasks/sendSubscribe',
+        params: { id: 'task-scope-loss-1', message: { role: 'user', parts: [{ type: 'text', text: 'scope-loss-turn' }] } },
+      }),
+    });
+    expect(a2aResp.status).toBe(200);
+    const reader = a2aResp.body!.getReader();
+    const decoder = new TextDecoder();
+    await firstDeltaReady;
+    let sseBody = '';
+    while (!sseBody.includes('delta:scope-loss-turn')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseBody += decoder.decode(value, { stream: true });
+    }
+    expect(sseBody).toContain('delta:scope-loss-turn');
+
+    // Revoke device mid-stream -> revalidate aborts & closes stream AND clears task.output/task.error
+    const revokeDev = await callRpc(daemon.url, daemon.token, 'remote.revokeDevice', {
+      deviceId: dev.device.id,
+    });
+    expect(revokeDev.body.ok).toBe(true);
+    releaseTurnGate?.();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseBody += decoder.decode(value, { stream: true });
+    }
+    expect(sseBody).not.toContain('COMPLETED_OUTPUT_AFTER_SCOPE_LOSS');
+    expect(sseBody).not.toContain('ABORTED_BUT_MUST_NOT_LEAK_TO_TASK_OUTPUT');
+    expect(sseBody).not.toContain('"final":true');
+
+    // Verify tasks/get as owner sees canceled status and cleared output/error (zero leaked output!)
+    const taskGetResp = await fetch(`${daemon.url}/a2a`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${daemon.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'a2a-scope-loss-get',
+        method: 'tasks/get',
+        params: { id: 'task-scope-loss-1' },
+      }),
+    });
+    expect(taskGetResp.status).toBe(200);
+    const taskGetJson = (await taskGetResp.json()) as {
+      result?: { status?: { state?: string; message?: { parts?: Array<{ text?: string }> } }; artifacts?: unknown[] };
+    };
+    expect(taskGetJson.result?.status?.state).toBe('canceled');
+    expect(JSON.stringify(taskGetJson)).not.toContain('ABORTED_BUT_MUST_NOT_LEAK_TO_TASK_OUTPUT');
+    expect(JSON.stringify(taskGetJson)).not.toContain('COMPLETED_OUTPUT_AFTER_SCOPE_LOSS');
+  });
 });

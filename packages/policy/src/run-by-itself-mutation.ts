@@ -30,7 +30,11 @@ import { collectCombinedShellAssignments } from './destructive-ops.ts';
 import { readTextFileBounded } from './command-expansion.ts';
 import {
   CURL_SHORT_VALUE_FLAGS,
+  expandCurlBlockTargets,
   extractSshLogWriteTargets,
+  extractUrlBasename,
+  inspectCurlWriteOutValue,
+  inspectWgetExecuteDirective,
   matchCurlSideOutputLongOpt,
   matchWgetSideOutputLongOpt,
   PATCH_LONG_VALUE_SPECS,
@@ -210,25 +214,6 @@ function extractSedWriteTargets(script: string): string[] {
 
 const CP_MV_LN_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set(['S']);
 const INSTALL_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set(['g', 'm', 'o', 'S', 'Z']);
-
-function extractUrlBasename(raw: string): string | undefined {
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  let candidate = trimmed;
-  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
-    if (!candidate.includes('/')) return undefined;
-    candidate = `https://${candidate}`;
-  }
-  try {
-    const parsed = new URL(candidate);
-    const trimmedPath = parsed.pathname.replace(/\/+$/, '');
-    if (!trimmedPath || trimmedPath === '/') return undefined;
-    const base = basename(trimmedPath);
-    return base && base !== '.' && base !== '..' ? base : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 export function detectRunByItselfMutation(
   req: PolicyRequest,
@@ -831,36 +816,8 @@ export function detectRunByItselfMutation(
             const allExplicitOutputs: Array<{ readonly value: string; readonly built: boolean }> = [];
             const allUrls: string[] = [];
             let afterDoubleDash = false;
-            const pushCurlTargets = (
-              blockOutputs: ReadonlyArray<{ readonly value: string; readonly built: boolean }>,
-              blockUrls: readonly string[],
-              blockRemoteName: boolean,
-              blockDir: { readonly value: string; readonly built: boolean } | undefined,
-            ): void => {
-              for (const target of blockOutputs) {
-                pushTarget(target.value, target.built);
-                if (
-                  blockDir !== undefined
-                  && !isAbsolute(target.value)
-                  && !target.value.startsWith('~')
-                  && !target.value.startsWith('$HOME')
-                  && !target.value.startsWith('${HOME}')
-                ) {
-                  pushTarget(join(blockDir.value, target.value), blockDir.built || target.built);
-                }
-              }
-              if (blockRemoteName) {
-                const targetDir = blockDir?.value ?? cwd;
-                const dirBuilt = blockDir?.built ?? false;
-                pushTarget(targetDir, dirBuilt);
-                for (const u of blockUrls) {
-                  const base = extractUrlBasename(u);
-                  if (base) pushTarget(join(targetDir, base), dirBuilt);
-                }
-              }
-            };
             const flushCurlBlock = (): void => {
-              pushCurlTargets(explicitOutputs, urls, remoteName, outputDir);
+              expandCurlBlockTargets(explicitOutputs, urls, remoteName, outputDir, cwd, pushTarget);
               allExplicitOutputs.push(...explicitOutputs);
               allUrls.push(...urls);
               if (remoteName) anyRemoteName = true;
@@ -900,6 +857,13 @@ export function detectRunByItselfMutation(
               } else if (curlSideOpt !== null && curlSideOpt.hasEq) {
                 const target = curlSideOpt.eqValue ?? '';
                 if (target && target !== '-') pushTarget(target, built);
+              } else if ((a === '--write-out' && prog.args[i + 1] !== undefined) || a.startsWith('--write-out=')) {
+                const isEq = a.startsWith('--write-out=');
+                const valBuilt = isEq ? built : Boolean(prog.words[i + 2]?.built);
+                const val = isEq ? a.slice('--write-out='.length) : prog.args[++i]!;
+                const wo = inspectCurlWriteOutValue(val, valBuilt);
+                if (wo.failClosedReason) return wo.failClosedReason;
+                for (const t of wo.targets) pushTarget(t.value, t.built);
               } else if (a === '--output-dir' && prog.args[i + 1] !== undefined) {
                 const nextIdx = ++i;
                 outputDir = { value: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) };
@@ -936,6 +900,17 @@ export function detectRunByItselfMutation(
                     if (target && target !== '-') pushTarget(target, targetBuilt);
                     break;
                   }
+                  if (ch === 'w') {
+                    const attached = a.slice(j + 1);
+                    const valBuilt = attached.length > 0 ? built : Boolean(prog.words[i + 2]?.built);
+                    const val = attached.length > 0 ? attached : prog.args[++i];
+                    if (val !== undefined) {
+                      const wo = inspectCurlWriteOutValue(val, valBuilt);
+                      if (wo.failClosedReason) return wo.failClosedReason;
+                      for (const t of wo.targets) pushTarget(t.value, t.built);
+                    }
+                    break;
+                  }
                   if (ch === 'O') {
                     remoteName = true;
                     continue;
@@ -949,7 +924,7 @@ export function detectRunByItselfMutation(
             }
             flushCurlBlock();
             for (const dir of outputDirs) {
-              pushCurlTargets(allExplicitOutputs, allUrls, anyRemoteName, dir);
+              expandCurlBlockTargets(allExplicitOutputs, allUrls, anyRemoteName, dir, cwd, pushTarget);
             }
           } else if (p === 'wget') {
             let isSpider = false;
@@ -972,6 +947,16 @@ export function detectRunByItselfMutation(
               const wgetOutOpt = matchLongOpt(a, '--output-document', 10);
               const wgetDirOpt = matchLongOpt(a, '--directory-prefix', 5);
               const wgetSideOpt = matchWgetSideOutputLongOpt(a);
+              const wgetExecOpt = matchLongOpt(a, '--execute', 4);
+              const applyWgetExec = (dirVal: string, dirBuilt: boolean): string | undefined => {
+                const ex = inspectWgetExecuteDirective(dirVal, dirBuilt);
+                if (ex.failClosedReason) return ex.failClosedReason;
+                if (ex.outputToStdout) outputToStdout = true;
+                if (ex.hasExplicitOutput) hasExplicitOutput = true;
+                for (const t of ex.targets) pushTarget(t.value, t.built);
+                for (const d of ex.outputDirs ?? []) outputDirs.push(d);
+                return undefined;
+              };
               if (matchesBoolLongOpt(a, '--spider', 4)) {
                 isSpider = true;
               } else if (matchesBoolLongOpt(a, '--no-spider', 7)) {
@@ -1005,6 +990,11 @@ export function detectRunByItselfMutation(
                 outputDirs.push({ value: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
               } else if (wgetDirOpt !== null && wgetDirOpt.hasEq) {
                 outputDirs.push({ value: wgetDirOpt.eqValue ?? '', built });
+              } else if (wgetExecOpt !== null && (!wgetExecOpt.hasEq ? prog.args[i + 1] !== undefined : true)) {
+                const valBuilt = wgetExecOpt.hasEq ? built : Boolean(prog.words[i + 2]?.built);
+                const val = wgetExecOpt.hasEq ? (wgetExecOpt.eqValue ?? '') : prog.args[++i]!;
+                const hit = applyWgetExec(val, valBuilt);
+                if (hit) return hit;
               } else if (WGET_LONG_VALUE_FLAGS.has(a) && prog.args[i + 1]) {
                 i += 1;
               } else if (!a.startsWith('--') && a.length > 1) {
@@ -1034,6 +1024,16 @@ export function detectRunByItselfMutation(
                     const targetBuilt = attached.length > 0 ? built : Boolean(prog.words[i + 2]?.built);
                     const target = attached.length > 0 ? attached : prog.args[++i];
                     if (target) outputDirs.push({ value: target, built: targetBuilt });
+                    break;
+                  }
+                  if (ch === 'e') {
+                    const attached = a.slice(j + 1);
+                    const valBuilt = attached.length > 0 ? built : Boolean(prog.words[i + 2]?.built);
+                    const val = attached.length > 0 ? attached : prog.args[++i];
+                    if (val !== undefined) {
+                      const hit = applyWgetExec(val, valBuilt);
+                      if (hit) return hit;
+                    }
                     break;
                   }
                   if (WGET_SHORT_VALUE_FLAGS.has(ch)) {

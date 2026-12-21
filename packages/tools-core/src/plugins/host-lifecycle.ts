@@ -17,6 +17,7 @@ import {
   defaultHostFsListDir,
   defaultHostFsRead,
   defaultHostFsWrite,
+  filterPluginListDirEntries,
   resolveConfinedInstallDir,
   resolvePluginWorkspacePath,
   type HostConfinementContext,
@@ -623,6 +624,7 @@ export async function performPluginReload(
             }
             guard.enforce('runtime', 'filesystem.read');
             if (ctx.callbacks.hostFsRead) {
+              resolvePluginWorkspacePath(ctx.getEffectiveWorkspaceRoot(), relPath, false);
               const raw = await ctx.callbacks.hostFsRead(pluginId, relPath);
               return redactLocalText(raw, ctx.callbacks.secretValuesProvider?.());
             }
@@ -641,6 +643,7 @@ export async function performPluginReload(
             }
             guard.enforce('runtime', 'filesystem.write');
             if (ctx.callbacks.hostFsWrite) {
+              resolvePluginWorkspacePath(ctx.getEffectiveWorkspaceRoot(), relPath, false, { rejectSymlinks: true });
               await ctx.callbacks.hostFsWrite(pluginId, relPath, content);
               return;
             }
@@ -652,7 +655,9 @@ export async function performPluginReload(
             }
             guard.enforce('runtime', 'filesystem.read');
             if (ctx.callbacks.hostFsListDir) {
-              return ctx.callbacks.hostFsListDir(pluginId, relPath);
+              const root = ctx.getEffectiveWorkspaceRoot();
+              const safeDir = resolvePluginWorkspacePath(root, relPath ?? '.', true);
+              return filterPluginListDirEntries(root, safeDir, await ctx.callbacks.hostFsListDir(pluginId, relPath));
             }
             return defaultHostFsListDir(ctx, relPath);
           },
@@ -662,6 +667,7 @@ export async function performPluginReload(
             }
             guard.enforce('runtime', 'filesystem.read');
             if (ctx.callbacks.hostFsExists) {
+              resolvePluginWorkspacePath(ctx.getEffectiveWorkspaceRoot(), relPath, false);
               return ctx.callbacks.hostFsExists(pluginId, relPath);
             }
             return defaultHostFsExists(ctx, relPath);
@@ -717,9 +723,9 @@ export async function performPluginReload(
               const normalizedOpts: PluginHostExecOptions = {
                 ...(opts ?? {}),
                 cwd: normalizedCwd,
-                readOnlyCwd: !guard.allows('runtime', 'filesystem.write'),
-                isolateNetwork: !guard.allows('runtime', 'network.outbound'),
-                requireOsContainment: ctx.isOsContainmentRequired(),
+                readOnlyCwd: !guard.allows('runtime', 'filesystem.write') || opts?.readOnlyCwd === true,
+                isolateNetwork: !guard.allows('runtime', 'network.outbound') || opts?.isolateNetwork === true,
+                requireOsContainment: ctx.isOsContainmentRequired() || opts?.requireOsContainment === true,
               };
               const res = await ctx.callbacks.hostExec(pluginId, command, args, normalizedOpts);
               const extraSecrets = ctx.callbacks.secretValuesProvider?.();

@@ -3,6 +3,7 @@ import {
   MAX_SANDBOXED_HTML_BYTES,
   SandboxedHtmlHardeningError,
   SandboxedHtmlTooLargeError,
+  buildNavigationRevokeBeaconTag,
   buildSandboxedSrcDocCsp,
   decodeHtmlEntities,
   hardenSandboxedSrcDocHtml,
@@ -216,6 +217,22 @@ describe('sandbox-html-csp', () => {
       '<textarea><meta http-equiv="refresh" content="0;url=https://evil.com"></textarea>',
       '<title><meta http-equiv="refresh" content="0;url=https://evil.com"></title>',
       '<iframe srcdoc="x"><base href="https://evil.com"></iframe>',
+      // Foreign breakout end tags (</br>, </p>), outer HTML element closure (<div><svg></div>),
+      // HTML5 <select>/<frameset> foreign-element suppression, and cross-boundary CDATA tails
+      '<svg></br><![CDATA[><meta http-equiv="refresh" content="0;url=https://evil.com">]]>',
+      '<svg></p><![CDATA[><meta http-equiv="refresh" content="0;url=https://evil.com">]]>',
+      '<div><p><svg></p><![CDATA[><base href="https://evil.com">]]>',
+      '<div><svg></div><![CDATA[><meta http-equiv="refresh" content="0;url=https://evil.com">]]>',
+      '<div><p><svg></div><![CDATA[><base href="https://evil.com">]]>',
+      '<select><svg></select><![CDATA[><meta http-equiv="refresh" content="0;url=https://evil.com">]]>',
+      '<select><option><svg></select><![CDATA[><base href="https://evil.com">]]>',
+      '</head><frameset><svg><![CDATA[><meta http-equiv="refresh" content="0;url=https://evil.com">]]></frameset>',
+      '</head><frameset><frame><svg><![CDATA[><base href="https://evil.com">]]></frameset>',
+      '<svg><![CDATA[<meta x="]]>" http-equiv="refresh" content="0;url=https://evil.com"></svg>',
+      '<svg><![CDATA[><meta x="]]>" http-equiv="refresh" content="0;url=https://evil.com"></svg>',
+      '<![CDATA[<base x="]]>" href="https://evil.com">',
+      '<svg><![CDATA[<meta http-equiv="refresh" content="0;url=https://evil.com">',
+      `${'<svg>'}${'<![CDATA['.repeat(12)}<meta http-equiv="refresh" content="0;url=https://evil.com">${']]>'.repeat(12)}</svg>`,
     ];
 
     for (const input of vectors) {
@@ -225,9 +242,19 @@ describe('sandbox-html-csp', () => {
       expect(out.toLowerCase()).not.toContain('<meta http-equiv="refresh"');
       expect(out.toLowerCase()).not.toContain('<base');
     }
+
+    // Clean <![CDATA[...]]> containing NO `<` and NO `>` is preserved verbatim
+    const cleanStyleCdata = '<style><![CDATA[ .a { color: red } ]]></style><p>Safe</p>';
+    const preservedStyle = hardenSandboxedSrcDocHtml(cleanStyleCdata);
+    expect(preservedStyle).toContain('<style><![CDATA[ .a { color: red } ]]></style>');
+    expect(preservedStyle).toContain('<p>Safe</p>');
+
+    const cleanSvgStyleCdata = '<svg><style><![CDATA[ .a { color: red } ]]></style></svg>';
+    const preservedSvgStyle = hardenSandboxedSrcDocHtml(cleanSvgStyleCdata);
+    expect(preservedSvgStyle).toContain('<style><![CDATA[ .a { color: red } ]]></style>');
   });
 
-  test('fails closed with SandboxedHtmlHardeningError on non-convergence, excessive nesting, or invalid revoke token, and injects capture-phase revocation beacon', () => {
+  test('fails closed with SandboxedHtmlHardeningError on non-convergence, excessive nesting, or invalid revoke token, and injects hardened byte-0 bootstrap', async () => {
     // Non-convergence throws SandboxedHtmlHardeningError instead of returning unstripped HTML
     expect(() =>
       hardenSandboxedSrcDocHtml('<base href="https://evil.com">', { maxStripPasses: 1 }),
@@ -236,23 +263,103 @@ describe('sandbox-html-csp', () => {
     // Pathological unclosed raw-text nesting throws SandboxedHtmlHardeningError without stack overflow
     expect(() => hardenSandboxedSrcDocHtml('<style>'.repeat(80))).toThrow(SandboxedHtmlHardeningError);
 
+    // Pathological open HTML element nesting throws SandboxedHtmlHardeningError
+    expect(() => hardenSandboxedSrcDocHtml('<div>'.repeat(2100))).toThrow(SandboxedHtmlHardeningError);
+
     // Invalid navigation revoke token fails closed
     expect(() =>
       hardenSandboxedSrcDocHtml('<p>ok</p>', { navigationRevokeToken: 'bad token!</script>' }),
     ).toThrow(SandboxedHtmlHardeningError);
 
-    // Valid navigation revoke token injects capture-phase pagehide/beforeunload beacon immediately after CSP meta
-    const token = 'a1b2c3d4e5f60718';
+    // Valid 64-hex navigation revoke token injects document.open lock + pagehide/beforeunload beacon + MessageChannel liveness port at byte 0
+    const token = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
     const withBeacon = hardenSandboxedSrcDocHtml('<!DOCTYPE html><script>window.evil=1;</script>', {
       navigationRevokeToken: token,
     });
     const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${buildSandboxedSrcDocCsp()}">`;
     expect(withBeacon.startsWith(`<!DOCTYPE html>${cspMeta}<script>`)).toBe(true);
     expect(withBeacon).toContain('__gvMcpFrameUnloading');
+    expect(withBeacon).toContain('__gvMcpAlivePort');
+    expect(withBeacon).toContain('__gvMcpAlivePing');
+    expect(withBeacon).toContain('__gvMcpAlivePong');
     expect(withBeacon).toContain(token);
     expect(withBeacon).toContain('addEventListener("pagehide"');
     expect(withBeacon).toContain('addEventListener("beforeunload"');
     expect(withBeacon.indexOf('__gvMcpFrameUnloading')).toBeLessThan(withBeacon.indexOf('window.evil=1'));
+
+    // Execute the exact emitted bootstrap script against a synthetic document/window harness
+    const scriptTag = buildNavigationRevokeBeaconTag(token);
+    const scriptBody = scriptTag.replace(/^<script>/, '').replace(/<\/script>$/, '');
+    const parentPosts: Array<{ readonly data: unknown; readonly targetOrigin: string; readonly transfer: readonly unknown[] }> = [];
+    const winListeners = new Map<string, Array<() => void>>();
+    class FakeDocument {
+      open(): void { winListeners.clear(); }
+      write(): void {}
+      writeln(): void {}
+    }
+    const fakeDoc = new FakeDocument();
+    const fakeWin = {
+      parent: {
+        postMessage(data: unknown, targetOrigin: string, transfer: readonly unknown[] = []): void {
+          parentPosts.push({ data, targetOrigin, transfer });
+        },
+      },
+      addEventListener(type: string, fn: () => void): void {
+        const list = winListeners.get(type) ?? [];
+        list.push(fn);
+        winListeners.set(type, list);
+      },
+    };
+    const runner = new Function('window', 'document', 'Document', 'HTMLDocument', scriptBody);
+    runner(fakeWin, fakeDoc, FakeDocument, FakeDocument);
+
+    // 1. document.open / write / writeln are locked non-writable & non-configurable and throw SecurityError
+    for (const fnName of ['open', 'write', 'writeln'] as const) {
+      let thrown: unknown = null;
+      try {
+        fakeDoc[fnName]();
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown).toBeInstanceOf(DOMException);
+      expect((thrown as DOMException).name).toBe('SecurityError');
+      const desc = Object.getOwnPropertyDescriptor(fakeDoc, fnName);
+      expect(desc?.writable).toBe(false);
+      expect(desc?.configurable).toBe(false);
+      const protoDesc = Object.getOwnPropertyDescriptor(FakeDocument.prototype, fnName);
+      expect(protoDesc?.writable).toBe(false);
+      expect(protoDesc?.configurable).toBe(false);
+    }
+
+    // 2. pagehide / beforeunload listeners survive failed document.open() and post unloading beacon
+    expect(winListeners.get('pagehide')?.length).toBe(1);
+    expect(winListeners.get('beforeunload')?.length).toBe(1);
+    for (const fn of winListeners.get('pagehide') ?? []) fn();
+    expect(parentPosts.some((p) => {
+      const d = p.data as Record<string, unknown>;
+      return d['__gvMcpFrameUnloading'] === token;
+    })).toBe(true);
+
+    // 3. MessageChannel liveness port was transferred with exact token and answers nonce ping with matching pong
+    const portPost = parentPosts.find((p) => {
+      const d = p.data as Record<string, unknown>;
+      return d['__gvMcpAlivePort'] === token;
+    });
+    expect(portPost).toBeDefined();
+    expect(portPost?.transfer).toHaveLength(1);
+    const transferredPort = portPost!.transfer[0] as MessagePort;
+    const pongNonce = await new Promise<string>((resolve) => {
+      transferredPort.onmessage = (ev: MessageEvent) => {
+        const d: unknown = ev.data;
+        if (d && typeof d === 'object' && '__gvMcpAlivePong' in d) {
+          resolve(String((d as { readonly __gvMcpAlivePong?: unknown }).__gvMcpAlivePong));
+        }
+      };
+      transferredPort.start();
+      transferredPort.postMessage({ __gvMcpAlivePing: 'nonce-check-99' });
+    });
+    expect(pongNonce).toBe('nonce-check-99');
+    transferredPort.close();
 
     // Omitted when allowInlineScripts is false
     const noScripts = hardenSandboxedSrcDocHtml('<p>Static</p>', {
@@ -260,6 +367,7 @@ describe('sandbox-html-csp', () => {
       navigationRevokeToken: token,
     });
     expect(noScripts).not.toContain('__gvMcpFrameUnloading');
+    expect(noScripts).not.toContain('__gvMcpAlivePort');
   });
 
   test('enforces byte cap and CSP option flags', () => {

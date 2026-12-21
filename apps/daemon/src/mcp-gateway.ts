@@ -24,6 +24,7 @@ import {
 import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
+import { hardenMcpAppServedHtml } from './mcp-app-html.ts';
 
 // ---------------------------------------------------------------------------
 // Upstream MCP Gateway (`/mcp/up/:name`) & Opaque-Origin MCP Apps Route
@@ -918,13 +919,21 @@ export class McpUpstreamGateway {
       );
     }
     const explicitSessionId = helpers.url.searchParams.get('sessionId')?.trim() || undefined;
+    const targetSess = explicitSessionId ? this.daemon.sink.getSession(explicitSessionId) : undefined;
     if (explicitSessionId) {
-      const targetSess = this.daemon.sink.getSession(explicitSessionId);
       if (!targetSess) {
         return helpers.withCors(
           Response.json(
             { ok: false, code: 'NOT_FOUND', message: `Session not found: ${explicitSessionId}` },
             { status: 404 },
+          ),
+        );
+      }
+      if (targetSess.status === 'closed' || targetSess.status === 'suspended') {
+        return helpers.withCors(
+          Response.json(
+            { ok: false, code: 'SESSION_UNAVAILABLE', message: `Session "${explicitSessionId}" is ${targetSess.status}` },
+            { status: 409 },
           ),
         );
       }
@@ -951,32 +960,73 @@ export class McpUpstreamGateway {
     }
     const wsRoot = this.daemon.resolveSessionCwd(sessionId) ?? this.daemon.dataDir;
     const ov = this.daemon.engine.getSessionOverrides(sessionId);
-    const effectiveMode = this.daemon.policy.clampPermissionMode(
-      ov?.permissionMode ?? this.daemon.sink.getSetting<PermissionMode>('permissions.mode', 'ask'),
-    );
     const isNonOwner = ov?.turnInputParty?.party === 'other' || this.daemon.isPeerExposed(sessionId);
-    const decision = await this.daemon.policy.evaluate({
-      sessionId,
-      workspaceRoot: wsRoot,
-      toolName: `mcp_${serverName}_apps_read`,
-      riskClass: 'read',
-      summary: `MCP Apps HTML resource ${serverName}: ${uri.slice(0, 120)}`,
-      mode: effectiveMode,
-      ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
-      goodvibesHomes: [this.daemon.dataDir],
-      sandboxed: this.daemon.hasOsContainment(),
-      signal: req.signal,
-    });
-    if (decision.action !== 'allow') {
+    let effectiveUri = uri;
+    if (explicitSessionId && targetSess) {
+      const gate = await this.daemon.engine.gateToolAction({
+        sessionId: explicitSessionId,
+        turnId: targetSess.activeTurnId ?? 'mcp_apps',
+        callId: `mcpapp_html_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
+        workspaceRoot: wsRoot,
+        toolName: `mcp_${serverName}_apps_read`,
+        riskClass: 'read',
+        summary: `MCP Apps HTML resource ${serverName}: ${uri.slice(0, 120)}`,
+        rawInput: { uri },
+        ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+        goodvibesHomes: [this.daemon.dataDir],
+        sandboxed: this.daemon.hasOsContainment(),
+        autonomous: true,
+        signal: req.signal,
+      });
+      if (!gate.allowed) {
+        const safeReason = redactLocalText(gate.reason, this.daemon.secretValuesProvider());
+        return helpers.withCors(
+          Response.json({ ok: false, code: 'FORBIDDEN', message: `Policy denied MCP App resource: ${safeReason}` }, { status: 403 }),
+        );
+      }
+      if (gate.updatedInput && Object.prototype.hasOwnProperty.call(gate.updatedInput, 'uri')) {
+        const rewrittenUri = gate.updatedInput['uri'];
+        if (typeof rewrittenUri !== 'string' || !rewrittenUri.trim().toLowerCase().startsWith('ui://')) {
+          return helpers.withCors(
+            Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'Invalid updatedInput uri for MCP App resource' }, { status: 400 }),
+          );
+        }
+        effectiveUri = rewrittenUri.trim();
+      }
+    } else {
+      const effectiveMode = this.daemon.policy.clampPermissionMode(
+        ov?.permissionMode ?? this.daemon.sink.getSetting<PermissionMode>('permissions.mode', 'ask'),
+      );
+      const decision = await this.daemon.policy.evaluate({
+        sessionId,
+        workspaceRoot: wsRoot,
+        toolName: `mcp_${serverName}_apps_read`,
+        riskClass: 'read',
+        summary: `MCP Apps HTML resource ${serverName}: ${uri.slice(0, 120)}`,
+        mode: effectiveMode,
+        ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+        goodvibesHomes: [this.daemon.dataDir],
+        sandboxed: this.daemon.hasOsContainment(),
+        signal: req.signal,
+      });
+      if (decision.action !== 'allow') {
+        return helpers.withCors(
+          Response.json({ ok: false, code: 'FORBIDDEN', message: `Policy denied MCP App resource: ${decision.reason}` }, { status: 403 }),
+        );
+      }
+    }
+    try {
+      assertNoUnconsumedSecretRefs({ uri: effectiveUri }, `MCP App HTML resource "${serverName}"`);
+    } catch (err) {
       return helpers.withCors(
-        Response.json({ ok: false, code: 'FORBIDDEN', message: `Policy denied MCP App resource: ${decision.reason}` }, { status: 403 }),
+        Response.json({ ok: false, code: 'INVALID_PARAMS', message: err instanceof Error ? err.message : String(err) }, { status: 400 }),
       );
     }
 
     const safeSecrets = this.daemon.secretValuesProvider();
     const readOut = await readBoundedRedactedMcpResource({
       client: entry.client,
-      uri,
+      uri: effectiveUri,
       redactText: (raw) => redactLocalText(raw, safeSecrets),
       secretValues: safeSecrets,
     });
@@ -996,7 +1046,8 @@ export class McpUpstreamGateway {
       : typeof first?.blob === 'string'
         ? Buffer.from(first.blob, 'base64').toString('utf8')
         : '';
-    return new Response(safeHtml, {
+    const hardenedHtml = hardenMcpAppServedHtml(safeHtml, helpers.url.searchParams.get('navToken'));
+    return new Response(hardenedHtml, {
       status: 200,
       headers: {
         'content-type': 'text/html; charset=utf-8',

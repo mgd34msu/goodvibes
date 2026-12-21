@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppWindow, RefreshCw, ShieldAlert } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { isTauriDesktop } from '../lib/desktop-bridge.ts';
@@ -40,18 +40,23 @@ export function extractUiResourceUriFromText(text: string | undefined): string |
   return candidate;
 }
 
+const ALIVE_PING_TIMEOUT_MS = 250;
+
 /**
  * Build the opaque-origin daemon route for an MCP App `ui://` iframe.
- * Always produces `/api/mcp/apps/<serverId>?uri=<encodedUri>` (or rooted on validated http(s) base).
+ * Always produces `/api/mcp/apps/<serverId>?uri=<encodedUri>` (or rooted on validated http(s) base),
+ * optionally attaching `sessionId` and a per-render 64-hex `navToken` for byte-0 revocation + liveness binding.
  */
 export function buildMcpAppFrameUrl(
   httpBaseUrl: string | undefined,
   serverId: string,
   resourceUri: string,
   sessionId?: string | undefined,
+  navToken?: string | undefined,
 ): string {
   const cleanSessionId = sessionId?.trim();
-  const path = `/api/mcp/apps/${encodeURIComponent(serverId)}?uri=${encodeURIComponent(resourceUri)}${cleanSessionId ? `&sessionId=${encodeURIComponent(cleanSessionId)}` : ''}`;
+  const cleanNavToken = navToken?.trim();
+  const path = `/api/mcp/apps/${encodeURIComponent(serverId)}?uri=${encodeURIComponent(resourceUri)}${cleanSessionId ? `&sessionId=${encodeURIComponent(cleanSessionId)}` : ''}${cleanNavToken ? `&navToken=${encodeURIComponent(cleanNavToken)}` : ''}`;
   const rawBase = (httpBaseUrl ?? '').trim().replace(/\/+$/, '');
   if (!rawBase) return path;
   try {
@@ -68,15 +73,19 @@ export function buildMcpAppFrameUrl(
 function createNavigationRevokeToken(): string {
   if (typeof crypto !== 'undefined') {
     if (typeof crypto.getRandomValues === 'function') {
-      const bytes = new Uint8Array(16);
+      const bytes = new Uint8Array(32);
       crypto.getRandomValues(bytes);
       return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
     }
     if (typeof crypto.randomUUID === 'function') {
-      return crypto.randomUUID().replace(/-/g, '');
+      return `${crypto.randomUUID()}${crypto.randomUUID()}`.replace(/-/g, '');
     }
   }
-  return `${Date.now().toString(16)}${Math.random().toString(16).slice(2, 18)}`.padEnd(16, '0');
+  let out = '';
+  while (out.length < 64) {
+    out += Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, '0');
+  }
+  return out.slice(0, 64);
 }
 
 function isPlainRecord(val: unknown): val is Record<string, unknown> {
@@ -183,7 +192,10 @@ export function McpAppFrame(props: McpAppFrameProps) {
   const frameLoadCountRef = useRef(0);
   const initializedRef = useRef(false);
   const navigationViolationRef = useRef(false);
-  const navigationRevokeTokenRef = useRef<string | null>(null);
+  const alivePortRef = useRef<MessagePort | null>(null);
+  const alivePortBoundRef = useRef(false);
+  const pendingAlivePingsRef = useRef<Map<string, (alive: boolean) => void>>(new Map());
+  const [directNavEpoch, setDirectNavEpoch] = useState(0);
   const [pendingToolCall, setPendingToolCall] = useState<PendingMcpAppToolCall | null>(null);
   const [untrustedContextNotice, setUntrustedContextNotice] = useState<string | null>(null);
   const [resourcePreview, setResourcePreview] = useState<string>('');
@@ -197,7 +209,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
   const normalizedUri = resourceUri.trim();
   const normalizedSessionId = sessionId?.trim() || undefined;
   const isValidUiUri = normalizedUri.startsWith('ui://') && !normalizedUri.includes('..');
-  const frameSrc = isValidUiUri
+  const baseFrameSrc = isValidUiUri
     ? buildMcpAppFrameUrl(httpBaseUrl, serverId, normalizedUri, normalizedSessionId)
     : '';
 
@@ -209,11 +221,11 @@ export function McpAppFrame(props: McpAppFrameProps) {
   );
   const activeBearerToken = client?.getAuthToken?.();
   const isCrossOriginFrame = (() => {
-    if (!frameSrc || typeof window === 'undefined' || !window.location?.origin || window.location.origin === 'null') {
+    if (!baseFrameSrc || typeof window === 'undefined' || !window.location?.origin || window.location.origin === 'null') {
       return false;
     }
     try {
-      return new URL(frameSrc, window.location.href).origin !== window.location.origin;
+      return new URL(baseFrameSrc, window.location.href).origin !== window.location.origin;
     } catch {
       return true;
     }
@@ -227,14 +239,54 @@ export function McpAppFrame(props: McpAppFrameProps) {
     ),
   );
 
+  const directFrameKey = `${serverId}\u0000${normalizedUri}\u0000${normalizedSessionId ?? ''}\u0000${httpBaseUrl ?? ''}`;
+  const directNavToken = useMemo(
+    () => (!needsSrcDocFallback && isValidUiUri ? createNavigationRevokeToken() : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- regenerates token strictly on frame identity or host reset
+    [needsSrcDocFallback, isValidUiUri, directFrameKey, directNavEpoch],
+  );
+  const frameSrc = isValidUiUri
+    ? buildMcpAppFrameUrl(httpBaseUrl, serverId, normalizedUri, normalizedSessionId, directNavToken ?? undefined)
+    : '';
+  const navigationRevokeTokenRef = useRef<string | null>(directNavToken);
+
+  const closeAlivePort = useCallback((): void => {
+    const pending = Array.from(pendingAlivePingsRef.current.values());
+    pendingAlivePingsRef.current.clear();
+    for (const settle of pending) {
+      settle(false);
+    }
+    const port = alivePortRef.current;
+    alivePortRef.current = null;
+    if (port) {
+      try {
+        port.onmessage = null;
+      } catch {
+        // ignore
+      }
+      try {
+        port.close();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  useEffect(() => () => {
+    closeAlivePort();
+  }, [closeAlivePort]);
+
   const hostGuard = useHostEpoch(client, `${serverId}:${normalizedUri}:${normalizedSessionId ?? ''}`, () => {
+    closeAlivePort();
     pendingContextUpdateRef.current = undefined;
     pendingToolCallRef.current = null;
     executingToolRef.current = false;
     frameLoadCountRef.current = 0;
     initializedRef.current = false;
     navigationViolationRef.current = false;
+    alivePortBoundRef.current = false;
     navigationRevokeTokenRef.current = null;
+    setDirectNavEpoch((n) => n + 1);
     setPendingToolCall(null);
     setUntrustedContextNotice(null);
     setResourcePreview('');
@@ -248,29 +300,37 @@ export function McpAppFrame(props: McpAppFrameProps) {
 
   useEffect(() => {
     if (!needsSrcDocFallback) {
+      closeAlivePort();
       frameLoadCountRef.current = 0;
       initializedRef.current = false;
       navigationViolationRef.current = false;
-      navigationRevokeTokenRef.current = null;
+      alivePortBoundRef.current = false;
+      navigationRevokeTokenRef.current = directNavToken;
       setNavigationViolation(false);
     }
-  }, [needsSrcDocFallback, frameSrc]);
+  }, [closeAlivePort, directNavToken, frameSrc, needsSrcDocFallback]);
 
   useEffect(() => {
     if (!needsSrcDocFallback || !client || !isValidUiUri) {
-      frameLoadCountRef.current = 0;
-      initializedRef.current = false;
-      navigationViolationRef.current = false;
-      navigationRevokeTokenRef.current = null;
+      if (needsSrcDocFallback) {
+        closeAlivePort();
+        frameLoadCountRef.current = 0;
+        initializedRef.current = false;
+        navigationViolationRef.current = false;
+        alivePortBoundRef.current = false;
+        navigationRevokeTokenRef.current = null;
+        setNavigationViolation(false);
+      }
       setFrameSrcDoc(null);
-      setNavigationViolation(false);
       setLoadingFrameDoc(false);
       return;
     }
     const req = hostGuard.capture();
+    closeAlivePort();
     frameLoadCountRef.current = 0;
     initializedRef.current = false;
     navigationViolationRef.current = false;
+    alivePortBoundRef.current = false;
     navigationRevokeTokenRef.current = null;
     setNavigationViolation(false);
     setLoadingFrameDoc(true);
@@ -287,9 +347,11 @@ export function McpAppFrame(props: McpAppFrameProps) {
         html ?? '<p>MCP App resource returned no renderable HTML content.</p>',
         { navigationRevokeToken: revokeToken },
       );
+      closeAlivePort();
       frameLoadCountRef.current = 0;
       initializedRef.current = false;
       navigationViolationRef.current = false;
+      alivePortBoundRef.current = false;
       navigationRevokeTokenRef.current = revokeToken;
       setNavigationViolation(false);
       setFrameSrcDoc(hardened);
@@ -304,12 +366,14 @@ export function McpAppFrame(props: McpAppFrameProps) {
     }).finally(() => {
       if (hostGuard.isCurrent(req)) setLoadingFrameDoc(false);
     });
-  }, [callWithStepUp, client, hostGuard, isValidUiUri, needsSrcDocFallback, normalizedSessionId, normalizedUri, serverId]);
+  }, [callWithStepUp, client, closeAlivePort, hostGuard, isValidUiUri, needsSrcDocFallback, normalizedSessionId, normalizedUri, serverId]);
 
   const triggerNavigationViolation = useCallback((): void => {
     if (navigationViolationRef.current) return;
+    closeAlivePort();
     navigationViolationRef.current = true;
     navigationRevokeTokenRef.current = null;
+    alivePortBoundRef.current = false;
     initializedRef.current = false;
     pendingContextUpdateRef.current = undefined;
     pendingToolCallRef.current = null;
@@ -318,7 +382,55 @@ export function McpAppFrame(props: McpAppFrameProps) {
     const msg = 'Blocked unexpected MCP App iframe navigation; postMessage bridge disconnected.';
     setErrorText(msg);
     onNotifyRef.current?.(msg, 'error');
-  }, []);
+  }, [closeAlivePort]);
+
+  const verifyFrameAlive = useCallback(async (): Promise<boolean> => {
+    if (navigationViolationRef.current || frameLoadCountRef.current !== 1) return false;
+    const port = alivePortRef.current;
+    const expectedToken = navigationRevokeTokenRef.current;
+    if (!port || expectedToken === null) {
+      triggerNavigationViolation();
+      return false;
+    }
+    const nonce = createNavigationRevokeToken();
+    const alive = await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        pendingAlivePingsRef.current.delete(nonce);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => {
+        finish(false);
+      }, ALIVE_PING_TIMEOUT_MS);
+      if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+        timer.unref();
+      }
+      pendingAlivePingsRef.current.set(nonce, finish);
+      try {
+        port.postMessage({ __gvMcpAlivePing: nonce });
+      } catch {
+        finish(false);
+      }
+    });
+    if (!alive) {
+      if (!navigationViolationRef.current && navigationRevokeTokenRef.current === expectedToken) {
+        triggerNavigationViolation();
+      }
+      return false;
+    }
+    if (
+      navigationViolationRef.current
+      || frameLoadCountRef.current !== 1
+      || navigationRevokeTokenRef.current !== expectedToken
+      || alivePortRef.current !== port
+    ) {
+      return false;
+    }
+    return true;
+  }, [triggerNavigationViolation]);
 
   const handleFrameLoad = (): void => {
     if (navigationViolationRef.current) return;
@@ -328,13 +440,13 @@ export function McpAppFrame(props: McpAppFrameProps) {
     }
   };
 
-  const postToFrame = (payload: Record<string, unknown>): void => {
+  const postToFrame = useCallback((payload: Record<string, unknown>): void => {
     if (navigationViolationRef.current) return;
     const win = iframeRef.current?.contentWindow;
     if (!win) return;
     // Sandboxed iframe without allow-same-origin has opaque origin 'null'
     win.postMessage({ jsonrpc: '2.0', ...payload }, '*');
-  };
+  }, []);
 
   useEffect(() => {
     if (!isValidUiUri) return undefined;
@@ -357,6 +469,53 @@ export function McpAppFrame(props: McpAppFrameProps) {
         triggerNavigationViolation();
         return;
       }
+      // Single-shot byte-0 MessageChannel liveness port binding (sent before initial onLoad #1).
+      if ('__gvMcpAlivePort' in msg) {
+        const presentedToken = msg['__gvMcpAlivePort'];
+        const transferredPort = ev.ports && ev.ports.length > 0 ? ev.ports[0] : undefined;
+        const isValidPort = Boolean(
+          transferredPort
+          && typeof transferredPort.postMessage === 'function'
+          && typeof transferredPort.close === 'function',
+        );
+        if (
+          activeRevokeToken === null
+          || typeof presentedToken !== 'string'
+          || presentedToken !== activeRevokeToken
+        ) {
+          if (isValidPort) {
+            try { transferredPort?.close(); } catch { /* ignore */ }
+          }
+          return;
+        }
+        if (alivePortBoundRef.current) {
+          if (isValidPort) {
+            try { transferredPort?.close(); } catch { /* ignore */ }
+          }
+          triggerNavigationViolation();
+          return;
+        }
+        if (!isValidPort || !transferredPort) return;
+        alivePortBoundRef.current = true;
+        alivePortRef.current = transferredPort;
+        transferredPort.onmessage = (pongEv: MessageEvent): void => {
+          const pongData = pongEv?.data;
+          if (!isPlainRecord(pongData)) return;
+          const pongNonce = pongData['__gvMcpAlivePong'];
+          if (typeof pongNonce !== 'string') return;
+          const resolvePending = pendingAlivePingsRef.current.get(pongNonce);
+          if (resolvePending) {
+            pendingAlivePingsRef.current.delete(pongNonce);
+            resolvePending(true);
+          }
+        };
+        try {
+          transferredPort.start?.();
+        } catch {
+          // ignore
+        }
+        return;
+      }
       // Reject all postMessage requests received before initial onLoad #1 or after navigation
       if (frameLoadCountRef.current !== 1) return;
       if (msg['jsonrpc'] !== '2.0' || typeof msg['method'] !== 'string') return;
@@ -364,133 +523,137 @@ export function McpAppFrame(props: McpAppFrameProps) {
       const idRaw = msg['id'];
       const requestId = typeof idRaw === 'string' || typeof idRaw === 'number' ? idRaw : null;
       const params = isPlainRecord(msg['params']) ? msg['params'] : {};
+      const req = hostGuard.capture();
 
-      if (method === 'ui/initialize') {
-        if (initializedRef.current) {
-          triggerNavigationViolation();
-          return;
-        }
-        initializedRef.current = true;
-        if (requestId !== null) {
-          postToFrame({
-            id: requestId,
-            result: {
-              protocolVersion: '2026-01-26',
-              hostInfo: { name: 'goodvibes-web', version: '4.1' },
-              capabilities: {
-                resources: true,
-                tools: true,
-                ...(normalizedSessionId ? { modelContext: true } : {}),
+      void (async () => {
+        const alive = await verifyFrameAlive();
+        if (!alive || !hostGuard.isCurrent(req)) return;
+
+        if (method === 'ui/initialize') {
+          if (initializedRef.current) {
+            triggerNavigationViolation();
+            return;
+          }
+          initializedRef.current = true;
+          if (requestId !== null) {
+            postToFrame({
+              id: requestId,
+              result: {
+                protocolVersion: '2026-01-26',
+                hostInfo: { name: 'goodvibes-web', version: '4.1' },
+                capabilities: {
+                  resources: true,
+                  tools: true,
+                  ...(normalizedSessionId ? { modelContext: true } : {}),
+                },
               },
-            },
+            });
+          }
+          return;
+        }
+
+        if (method === 'resources/read') {
+          const uri = typeof params['uri'] === 'string' ? params['uri'].trim() : normalizedUri;
+          if (!client) {
+            if (requestId !== null) postToFrame({ id: requestId, error: { code: -32000, message: 'Daemon client disconnected' } });
+            return;
+          }
+          void callWithStepUp('mcp.apps.readResource', {
+            serverName: serverId,
+            uri,
+            ...(normalizedSessionId ? { sessionId: normalizedSessionId } : {}),
+          }).then((result) => {
+            if (!hostGuard.isCurrent(req)) return;
+            if (requestId !== null) postToFrame({ id: requestId, result });
+          }).catch((err) => {
+            if (!hostGuard.isCurrent(req)) return;
+            if (requestId !== null) postToFrame({ id: requestId, error: { code: -32000, message: errMsg(err) } });
           });
+          return;
         }
-        return;
-      }
 
-      if (method === 'resources/read') {
-        const uri = typeof params['uri'] === 'string' ? params['uri'].trim() : normalizedUri;
-        if (!client) {
-          if (requestId !== null) postToFrame({ id: requestId, error: { code: -32000, message: 'Daemon client disconnected' } });
+        if (method === 'tools/call') {
+          const toolName = typeof params['name'] === 'string'
+            ? params['name'].trim()
+            : (typeof params['toolName'] === 'string' ? params['toolName'].trim() : '');
+          const toolArgs = isPlainRecord(params['arguments'])
+            ? params['arguments']
+            : (isPlainRecord(params['args']) ? params['args'] : {});
+          if (!toolName) {
+            if (requestId !== null) postToFrame({ id: requestId, error: { code: -32602, message: 'Missing tool name' } });
+            return;
+          }
+          // Prevent TOCTOU overwrite of an open confirmation modal or in-flight execution
+          if (pendingToolCallRef.current !== null || executingToolRef.current) {
+            if (requestId !== null) {
+              postToFrame({
+                id: requestId,
+                error: { code: -32002, message: 'Another MCP App tool call is already pending confirmation or running' },
+              });
+            }
+            return;
+          }
+          // Require explicit user confirmation before executing any MCP App tool call
+          const nextPending: PendingMcpAppToolCall = { requestId, toolName, toolArgs };
+          pendingToolCallRef.current = nextPending;
+          setPendingToolCall(nextPending);
           return;
         }
-        const req = hostGuard.capture();
-        void callWithStepUp('mcp.apps.readResource', {
-          serverName: serverId,
-          uri,
-          ...(normalizedSessionId ? { sessionId: normalizedSessionId } : {}),
-        }).then((result) => {
-          if (!hostGuard.isCurrent(req)) return;
-          if (requestId !== null) postToFrame({ id: requestId, result });
-        }).catch((err) => {
-          if (!hostGuard.isCurrent(req)) return;
-          if (requestId !== null) postToFrame({ id: requestId, error: { code: -32000, message: errMsg(err) } });
-        });
-        return;
-      }
 
-      if (method === 'tools/call') {
-        const toolName = typeof params['name'] === 'string'
-          ? params['name'].trim()
-          : (typeof params['toolName'] === 'string' ? params['toolName'].trim() : '');
-        const toolArgs = isPlainRecord(params['arguments'])
-          ? params['arguments']
-          : (isPlainRecord(params['args']) ? params['args'] : {});
-        if (!toolName) {
-          if (requestId !== null) postToFrame({ id: requestId, error: { code: -32602, message: 'Missing tool name' } });
-          return;
-        }
-        // Prevent TOCTOU overwrite of an open confirmation modal or in-flight execution
-        if (pendingToolCallRef.current !== null || executingToolRef.current) {
-          if (requestId !== null) {
-            postToFrame({
-              id: requestId,
-              error: { code: -32002, message: 'Another MCP App tool call is already pending confirmation or running' },
-            });
+        if (method === 'ui/update-model-context') {
+          if (!normalizedSessionId) {
+            if (requestId !== null) {
+              postToFrame({
+                id: requestId,
+                error: { code: -32000, message: 'An active session is required for ui/update-model-context' },
+              });
+            }
+            return;
           }
+          const rawContext = params['content'] ?? params;
+          const contentPreview = safeFormatJsonPreview(rawContext, 600);
+          setUntrustedContextNotice(contentPreview);
+          pendingContextUpdateRef.current = rawContext;
+          if (!client) {
+            if (requestId !== null) {
+              postToFrame({ id: requestId, error: { code: -32000, message: 'Daemon client disconnected' } });
+            }
+            return;
+          }
+          void callWithStepUp('mcp.apps.updateModelContext', {
+            serverName: serverId,
+            uri: normalizedUri,
+            sessionId: normalizedSessionId,
+            context: rawContext,
+          }).then(() => {
+            if (!hostGuard.isCurrent(req)) return;
+            if (requestId !== null) {
+              postToFrame({ id: requestId, result: { accepted: true, markedUntrusted: true } });
+            }
+          }).catch((err) => {
+            if (!hostGuard.isCurrent(req)) return;
+            const msg = errMsg(err);
+            if (!isStepUpCancelledError(err)) {
+              setErrorText(msg);
+            }
+            if (requestId !== null) {
+              postToFrame({ id: requestId, error: { code: -32000, message: msg } });
+            }
+          });
           return;
         }
-        // Require explicit user confirmation before executing any MCP App tool call
-        const nextPending: PendingMcpAppToolCall = { requestId, toolName, toolArgs };
-        pendingToolCallRef.current = nextPending;
-        setPendingToolCall(nextPending);
-        return;
-      }
 
-      if (method === 'ui/update-model-context') {
-        if (!normalizedSessionId) {
-          if (requestId !== null) {
-            postToFrame({
-              id: requestId,
-              error: { code: -32000, message: 'An active session is required for ui/update-model-context' },
-            });
-          }
-          return;
+        if (requestId !== null) {
+          postToFrame({ id: requestId, error: { code: -32601, message: `Unsupported MCP App bridge method: ${method}` } });
         }
-        const rawContext = params['content'] ?? params;
-        const contentPreview = safeFormatJsonPreview(rawContext, 600);
-        setUntrustedContextNotice(contentPreview);
-        pendingContextUpdateRef.current = rawContext;
-        if (!client) {
-          if (requestId !== null) {
-            postToFrame({ id: requestId, error: { code: -32000, message: 'Daemon client disconnected' } });
-          }
-          return;
-        }
-        const req = hostGuard.capture();
-        void callWithStepUp('mcp.apps.updateModelContext', {
-          serverName: serverId,
-          uri: normalizedUri,
-          sessionId: normalizedSessionId,
-          context: rawContext,
-        }).then(() => {
-          if (!hostGuard.isCurrent(req)) return;
-          if (requestId !== null) {
-            postToFrame({ id: requestId, result: { accepted: true, markedUntrusted: true } });
-          }
-        }).catch((err) => {
-          if (!hostGuard.isCurrent(req)) return;
-          const msg = errMsg(err);
-          if (!isStepUpCancelledError(err)) {
-            setErrorText(msg);
-          }
-          if (requestId !== null) {
-            postToFrame({ id: requestId, error: { code: -32000, message: msg } });
-          }
-        });
-        return;
-      }
-
-      if (requestId !== null) {
-        postToFrame({ id: requestId, error: { code: -32601, message: `Unsupported MCP App bridge method: ${method}` } });
-      }
+      })();
     };
 
     window.addEventListener('message', onMessage);
     return () => {
       window.removeEventListener('message', onMessage);
     };
-  }, [callWithStepUp, client, hostGuard, serverId, normalizedUri, normalizedSessionId, isValidUiUri, triggerNavigationViolation]);
+  }, [callWithStepUp, client, hostGuard, serverId, normalizedUri, normalizedSessionId, isValidUiUri, postToFrame, triggerNavigationViolation, verifyFrameAlive]);
 
   const loadResourceText = async (): Promise<void> => {
     if (!client || !isValidUiUri || loadingResource) return;
@@ -519,13 +682,15 @@ export function McpAppFrame(props: McpAppFrameProps) {
 
   const approvePendingToolCall = async (): Promise<void> => {
     const pending = pendingToolCallRef.current ?? pendingToolCall;
-    if (!pending || !client || executingToolRef.current || executingTool) return;
+    if (!pending || !client || executingToolRef.current || executingTool || navigationViolationRef.current) return;
     const req = hostGuard.capture();
     executingToolRef.current = true;
     setExecutingTool(true);
     setErrorText(null);
     const contextToForward = pendingContextUpdateRef.current;
     try {
+      const alive = await verifyFrameAlive();
+      if (!alive || !hostGuard.isCurrent(req)) return;
       const result = await callWithStepUp<unknown>('mcp.apps.callTool', {
         serverName: serverId,
         toolName: pending.toolName,

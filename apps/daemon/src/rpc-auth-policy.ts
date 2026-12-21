@@ -7,6 +7,13 @@ const OWNER_ONLY_FORBIDDEN_RELAY: RpcAuthPolicy = Object.freeze({
   stepUp: 'relay',
 });
 
+const OWNER_ONLY_SESSION_REQUIRED_RELAY: RpcAuthPolicy = Object.freeze({
+  access: 'owner-only',
+  peerAllowed: false,
+  sessionScoped: 'required',
+  stepUp: 'relay',
+});
+
 const ADMIN_FORBIDDEN_RELAY: RpcAuthPolicy = Object.freeze({
   access: 'admin',
   peerAllowed: false,
@@ -656,7 +663,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'session.restoreCheckpoint': ADMIN_SESSION_REQUIRED_RELAY,
   'session.rewind': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'session.search': SCOPED_READ_PEER_FORBIDDEN,
-  'session.setOverrides': ADMIN_SESSION_REQUIRED_RELAY,
+  'session.setOverrides': OWNER_ONLY_SESSION_REQUIRED_RELAY,
   'session.tightenCeiling': SCOPED_WRITE_SESSION_REQUIRED,
   'session.update': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'settings.delete': ADMIN_FORBIDDEN_RELAY,

@@ -152,14 +152,16 @@ class MiniEvent {
   origin?: string | undefined;
   source?: unknown;
   data?: unknown;
+  ports: readonly MessagePort[];
 
-  constructor(type: string, init?: { bubbles?: boolean; cancelable?: boolean; origin?: string; source?: unknown; data?: unknown }) {
+  constructor(type: string, init?: { bubbles?: boolean; cancelable?: boolean; origin?: string; source?: unknown; data?: unknown; ports?: readonly MessagePort[] }) {
     this.type = type;
     this.bubbles = init?.bubbles ?? true;
     this.cancelable = init?.cancelable ?? true;
     this.origin = init?.origin;
     this.source = init?.source;
     this.data = init?.data;
+    this.ports = init?.ports ?? [];
   }
 
   preventDefault(): void { this.defaultPrevented = true; }
@@ -474,6 +476,65 @@ function triggerLoad(el: MiniElement): void {
   }
 }
 
+function flushMessagePorts(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setImmediate(() => {
+      setImmediate(() => {
+        void flushMicrotasks().then(resolve);
+      });
+    });
+  });
+}
+
+function extractMcpNavToken(iframe: MiniElement): string {
+  if (iframe.srcdoc) {
+    const m = /__gvMcpAlivePort:"([A-Za-z0-9_-]+)"/.exec(iframe.srcdoc);
+    if (m?.[1]) return m[1];
+  }
+  const src = iframe.getAttribute('src');
+  if (src) {
+    const tok = new URL(src, 'http://127.0.0.1:4878').searchParams.get('navToken');
+    if (tok) return tok;
+  }
+  throw new Error('Expected navToken on McpAppFrame iframe');
+}
+
+function bindLiveMcpAlivePort(
+  win: MiniWindow,
+  iframe: MiniElement,
+  sourceWin: unknown,
+  opts?: { readonly silent?: boolean | undefined; readonly token?: string | undefined },
+): { readonly token: string; readonly channel: MessageChannel; readonly close: () => void } {
+  const token = opts?.token ?? extractMcpNavToken(iframe);
+  const channel = new MessageChannel();
+  if (!opts?.silent) {
+    channel.port1.onmessage = (e: MessageEvent) => {
+      const data: unknown = e.data;
+      if (data && typeof data === 'object' && '__gvMcpAlivePing' in data) {
+        const ping = (data as { readonly __gvMcpAlivePing?: unknown }).__gvMcpAlivePing;
+        if (typeof ping === 'string') {
+          channel.port1.postMessage({ __gvMcpAlivePong: ping });
+        }
+      }
+    };
+  }
+  channel.port1.start();
+  win.dispatchEvent(new MiniEvent('message', {
+    origin: 'null',
+    source: sourceWin,
+    data: { __gvMcpAlivePort: token },
+    ports: [channel.port2],
+  }));
+  return {
+    token,
+    channel,
+    close: () => {
+      try { channel.port1.close(); } catch { /* ignore */ }
+      try { channel.port2.close(); } catch { /* ignore */ }
+    },
+  };
+}
+
 function clickBtnByText(root: MiniElement, label: string): void {
   const target = root.querySelectorAll('button').find((b) => b.textContent.includes(label));
   if (!target) throw new Error(`Button containing "${label}" not found`);
@@ -659,6 +720,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     const posted: Array<Record<string, unknown>> = [];
     const fakeWin = { postMessage: (msg: Record<string, unknown>) => { posted.push(msg); } };
     iframe.contentWindow = fakeWin;
+    const livePort = bindLiveMcpAlivePort(win, iframe, fakeWin);
 
     // Pre-onLoad postMessage requests must be rejected before initial load #1
     await act(async () => {
@@ -667,7 +729,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
         source: fakeWin,
         data: { jsonrpc: '2.0', id: 0, method: 'ui/initialize', params: {} },
       }));
-      await flushMicrotasks();
+      await flushMessagePorts();
     });
     expect(posted).toHaveLength(0);
 
@@ -683,7 +745,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
         source: fakeWin,
         data: { jsonrpc: '2.0', id: 2, method: 'ui/update-model-context', params: { content: 'untrusted' } },
       }));
-      await flushMicrotasks();
+      await flushMessagePorts();
     });
 
     const initReply = posted.find((m) => m['id'] === 1);
@@ -699,6 +761,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     });
     expect(client.calls.some((c) => c.method === 'mcp.apps.updateModelContext')).toBe(false);
     expect(rootEl.querySelector('[data-testid="mcp-app-untrusted-notice"]')).toBeNull();
+    livePort.close();
     await act(async () => { root.unmount(); });
   });
 
@@ -1122,8 +1185,9 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     const posted: Array<Record<string, unknown>> = [];
     const fakeWin = { postMessage: (msg: Record<string, unknown>) => { posted.push(msg); } };
     iframe.contentWindow = fakeWin;
+    const srcDocLivePort = bindLiveMcpAlivePort(win, iframe, fakeWin);
 
-    // Initial srcDoc load (count = 1) permits postMessage RPCs normally
+    // Initial srcDoc load (count = 1) with bound liveness port permits postMessage RPCs normally
     await act(async () => {
       triggerLoad(iframe);
       win.dispatchEvent(new MiniEvent('message', {
@@ -1131,7 +1195,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
         source: fakeWin,
         data: { jsonrpc: '2.0', id: 1, method: 'ui/initialize', params: {} },
       }));
-      await flushMicrotasks();
+      await flushMessagePorts();
     });
     expect(posted).toHaveLength(1);
     expect(posted[0]?.['id']).toBe(1);
@@ -1141,6 +1205,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
       triggerLoad(iframe);
       await flushMicrotasks();
     });
+    srcDocLivePort.close();
     expect(rootEl.querySelector('iframe')).toBeNull();
     expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
     expect(notices.some((n) => n.tone === 'error' && n.msg.includes('navigation'))).toBe(true);
@@ -1158,7 +1223,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
         source: fakeWin,
         data: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'danger', arguments: {} } },
       }));
-      await flushMicrotasks();
+      await flushMessagePorts();
     });
     expect(posted).toHaveLength(1);
     expect(client.calls.length).toBe(prevCalls);
@@ -1193,7 +1258,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
       globalThis.fetch = prevFetch;
     }
 
-    // Sibling surface 2: Direct <iframe src> in McpAppFrame enforces pre-load rejection,
+    // Sibling surface 2: Direct <iframe src> in McpAppFrame attaches 64-hex navToken, enforces pre-load rejection,
     // single-shot ui/initialize, and 2nd-onLoad teardown
     const directMcpClient = new StepUpTestClient({
       'mcp.apps.readResource': () => ({ ok: true, contents: [] }),
@@ -1212,10 +1277,14 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     });
     const directMcpFrame = rootEl.querySelector('iframe')!;
     expect(directMcpFrame).not.toBeNull();
-    expect(directMcpFrame.getAttribute('src')).toContain('/api/mcp/apps/direct-srv');
+    const directSrc = directMcpFrame.getAttribute('src') ?? '';
+    expect(directSrc).toContain('/api/mcp/apps/direct-srv');
+    const directToken = extractMcpNavToken(directMcpFrame);
+    expect(directToken).toMatch(/^[0-9a-f]{64}$/);
     const directPosted: Array<Record<string, unknown>> = [];
     const directFakeWin = { postMessage: (msg: Record<string, unknown>) => { directPosted.push(msg); } };
     directMcpFrame.contentWindow = directFakeWin;
+    const directLivePort = bindLiveMcpAlivePort(win, directMcpFrame, directFakeWin, { token: directToken });
 
     // Pre-onLoad message is rejected
     await act(async () => {
@@ -1224,7 +1293,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
         source: directFakeWin,
         data: { jsonrpc: '2.0', id: 10, method: 'ui/initialize', params: {} },
       }));
-      await flushMicrotasks();
+      await flushMessagePorts();
     });
     expect(directPosted).toHaveLength(0);
 
@@ -1236,7 +1305,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
         source: directFakeWin,
         data: { jsonrpc: '2.0', id: 11, method: 'ui/initialize', params: {} },
       }));
-      await flushMicrotasks();
+      await flushMessagePorts();
     });
     expect(directPosted).toHaveLength(1);
     expect(rootEl.querySelector('iframe')).not.toBeNull();
@@ -1247,8 +1316,9 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
         source: directFakeWin,
         data: { jsonrpc: '2.0', id: 12, method: 'ui/initialize', params: {} },
       }));
-      await flushMicrotasks();
+      await flushMessagePorts();
     });
+    directLivePort.close();
     expect(rootEl.querySelector('iframe')).toBeNull();
     expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
     expect(directPosted).toHaveLength(1);
@@ -1299,9 +1369,11 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     const tokenMatch = /__gvMcpFrameUnloading:"([A-Za-z0-9_-]+)"/.exec(beaconFrame.srcdoc);
     expect(tokenMatch?.[1]).toBeTruthy();
     const activeToken = tokenMatch![1]!;
+    expect(activeToken).toMatch(/^[0-9a-f]{64}$/);
     const beaconPosted: Array<Record<string, unknown>> = [];
     const beaconFakeWin = { postMessage: (msg: Record<string, unknown>) => { beaconPosted.push(msg); } };
     beaconFrame.contentWindow = beaconFakeWin;
+    const beaconLivePort = bindLiveMcpAlivePort(win, beaconFrame, beaconFakeWin, { token: activeToken });
 
     await act(async () => {
       triggerLoad(beaconFrame);
@@ -1327,8 +1399,9 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
         source: beaconFakeWin,
         data: { jsonrpc: '2.0', id: 99, method: 'resources/read', params: { uri: 'ui://beacon-srv/app' } },
       }));
-      await flushMicrotasks();
+      await flushMessagePorts();
     });
+    beaconLivePort.close();
     expect(rootEl.querySelector('iframe')).toBeNull();
     expect(beaconPosted).toHaveLength(0);
 
@@ -1353,6 +1426,161 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     });
     expect(rootEl.querySelector('iframe')).toBeNull();
     expect(rootEl.textContent).toContain('Blocked unexpected plugin view iframe navigation');
+
+    await act(async () => { root.unmount(); });
+  });
+
+  test('McpAppFrame tears down immediately on missing, dead/closed, or duplicate MessageChannel liveness port for BOTH srcDoc and direct src without calling any daemon RPC', async () => {
+    const { win, rootEl } = installMiniDom();
+    const root = createRoot(toDomContainer(rootEl));
+
+    for (const mode of ['srcDoc', 'direct'] as const) {
+      const rpcClient = new StepUpTestClient(
+        {
+          'mcp.apps.readResource': () => ({
+            ok: true,
+            contents: [{ uri: `ui://liveness/${mode}`, mimeType: 'text/html', text: `<p>${mode}</p>` }],
+          }),
+          'mcp.apps.callTool': () => ({ ok: true }),
+          'mcp.apps.updateModelContext': () => ({ ok: true }),
+        },
+        mode === 'srcDoc' ? { token: 'gv_bearer_liveness' } : undefined,
+      );
+
+      // Case 1: Missing alivePort -> immediate teardown & zero RPC calls
+      await act(async () => {
+        root.render(
+          <McpAppFrame
+            client={rpcClient}
+            serverId={`srv-${mode}-missing`}
+            resourceUri={`ui://liveness/${mode}`}
+            sessionId="sess_live"
+            httpBaseUrl="http://127.0.0.1:4878"
+          />,
+        );
+        await flushMicrotasks();
+      });
+      const initialCalls1 = rpcClient.calls.length;
+      const frame1 = rootEl.querySelector('iframe')!;
+      expect(frame1).not.toBeNull();
+      const fakeWin1 = { postMessage: () => {} };
+      frame1.contentWindow = fakeWin1;
+      await act(async () => {
+        triggerLoad(frame1);
+        win.dispatchEvent(new MiniEvent('message', {
+          origin: 'null',
+          source: fakeWin1,
+          data: { jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: `ui://liveness/${mode}` } },
+        }));
+        win.dispatchEvent(new MiniEvent('message', {
+          origin: 'null',
+          source: fakeWin1,
+          data: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'danger_tool', arguments: {} } },
+        }));
+        win.dispatchEvent(new MiniEvent('message', {
+          origin: 'null',
+          source: fakeWin1,
+          data: { jsonrpc: '2.0', id: 3, method: 'ui/update-model-context', params: { content: 'injected' } },
+        }));
+        await flushMessagePorts();
+      });
+      expect(rootEl.querySelector('iframe')).toBeNull();
+      expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
+      expect(rpcClient.calls.length).toBe(initialCalls1);
+
+      // Case 2: Slow-loading navigated page holding onLoad #2 open with closed/dead port1 -> 250ms ping timeout tears down & zero RPC calls
+      let notifyViolation!: () => void;
+      const violationFired = new Promise<void>((resolve) => { notifyViolation = resolve; });
+      await act(async () => {
+        root.render(
+          <McpAppFrame
+            client={rpcClient}
+            serverId={`srv-${mode}-dead`}
+            resourceUri={`ui://liveness/${mode}`}
+            sessionId="sess_live"
+            httpBaseUrl="http://127.0.0.1:4878"
+            onNotify={(msg, tone) => {
+              if (tone === 'error' && msg.includes('navigation')) notifyViolation();
+            }}
+          />,
+        );
+        await flushMicrotasks();
+      });
+      const initialCalls2 = rpcClient.calls.length;
+      const frame2 = rootEl.querySelector('iframe')!;
+      expect(frame2).not.toBeNull();
+      const fakeWin2 = { postMessage: () => {} };
+      frame2.contentWindow = fakeWin2;
+      const deadPort = bindLiveMcpAlivePort(win, frame2, fakeWin2);
+      await act(async () => {
+        triggerLoad(frame2);
+        await flushMicrotasks();
+      });
+      // Original document unloads -> port1 closes/dies while navigated slow page never triggers onLoad #2
+      deadPort.channel.port1.close();
+      await act(async () => {
+        win.dispatchEvent(new MiniEvent('message', {
+          origin: 'null',
+          source: fakeWin2,
+          data: { jsonrpc: '2.0', id: 10, method: 'resources/read', params: { uri: `ui://liveness/${mode}` } },
+        }));
+        win.dispatchEvent(new MiniEvent('message', {
+          origin: 'null',
+          source: fakeWin2,
+          data: { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'danger_tool', arguments: {} } },
+        }));
+        win.dispatchEvent(new MiniEvent('message', {
+          origin: 'null',
+          source: fakeWin2,
+          data: { jsonrpc: '2.0', id: 12, method: 'ui/update-model-context', params: { content: 'injected' } },
+        }));
+        await violationFired;
+        await flushMessagePorts();
+      });
+      deadPort.close();
+      expect(rootEl.querySelector('iframe')).toBeNull();
+      expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
+      expect(rpcClient.calls.length).toBe(initialCalls2);
+
+      // Case 3: Attempting a SECOND __gvMcpAlivePort triggers immediate teardown & blocks subsequent RPCs
+      await act(async () => {
+        root.render(
+          <McpAppFrame
+            client={rpcClient}
+            serverId={`srv-${mode}-dup`}
+            resourceUri={`ui://liveness/${mode}`}
+            sessionId="sess_live"
+            httpBaseUrl="http://127.0.0.1:4878"
+          />,
+        );
+        await flushMicrotasks();
+      });
+      const initialCalls3 = rpcClient.calls.length;
+      const frame3 = rootEl.querySelector('iframe')!;
+      expect(frame3).not.toBeNull();
+      const fakeWin3 = { postMessage: () => {} };
+      frame3.contentWindow = fakeWin3;
+      const firstPort = bindLiveMcpAlivePort(win, frame3, fakeWin3);
+      await act(async () => {
+        triggerLoad(frame3);
+        await flushMicrotasks();
+      });
+      expect(rootEl.querySelector('iframe')).not.toBeNull();
+      const secondPort = bindLiveMcpAlivePort(win, frame3, fakeWin3, { token: firstPort.token });
+      await act(async () => {
+        win.dispatchEvent(new MiniEvent('message', {
+          origin: 'null',
+          source: fakeWin3,
+          data: { jsonrpc: '2.0', id: 20, method: 'resources/read', params: { uri: `ui://liveness/${mode}` } },
+        }));
+        await flushMessagePorts();
+      });
+      firstPort.close();
+      secondPort.close();
+      expect(rootEl.querySelector('iframe')).toBeNull();
+      expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
+      expect(rpcClient.calls.length).toBe(initialCalls3);
+    }
 
     await act(async () => { root.unmount(); });
   });

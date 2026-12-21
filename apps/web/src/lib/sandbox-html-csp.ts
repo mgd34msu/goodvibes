@@ -49,6 +49,7 @@ interface ParsedHtmlTag {
 const LEADING_DOCTYPE_RE = /^[ \t\n\f\r]*(<!doctype\b[^>]*>)/i;
 const MAX_STRIP_PASSES = 8;
 const MAX_RAWTEXT_NESTING_DEPTH = 64;
+const MAX_OPEN_ELEMENT_DEPTH = 2048;
 const SAFE_REVOKE_TOKEN_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
 interface OpenElementFrame {
@@ -116,8 +117,11 @@ const FOREIGN_BREAKOUT_TAGS = new Set([
 const SVG_HTML_INTEGRATION_POINTS = new Set(['desc', 'foreignobject', 'title']);
 const MATHML_TEXT_INTEGRATION_POINTS = new Set(['mi', 'mo', 'mn', 'ms', 'mtext']);
 const HTML_VOID_ELEMENTS = new Set([
-  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
-  'param', 'source', 'track', 'wbr',
+  'area', 'base', 'basefont', 'bgsound', 'br', 'col', 'embed', 'frame', 'hr',
+  'img', 'input', 'keygen', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+]);
+const HTML_SCOPE_BARRIERS = new Set([
+  'applet', 'caption', 'html', 'marquee', 'object', 'table', 'td', 'template', 'th',
 ]);
 // HTML5 §13.2.4.2 special elements (stop HTML "any other end tag" popping)
 const HTML_SPECIAL_ELEMENTS = new Set([
@@ -633,45 +637,80 @@ function shouldProcessStartTagInHtmlMode(stack: readonly OpenElementFrame[], tag
   return false;
 }
 
-function popForeignOnEndTag(stack: OpenElementFrame[], tagName: string): void {
-  if (stack.length === 0) return;
-  const top = stack[stack.length - 1]!;
-  if (top.ns === 'html') {
-    // HTML5 §13.2.6.4.7 "Any other end tag": walk upwards stopping at special elements
-    for (let idx = stack.length - 1; idx >= 0; idx -= 1) {
-      const frame = stack[idx]!;
-      if (frame.tagName === tagName) {
-        stack.length = idx;
-        return;
-      }
-      if (
-        (frame.ns === 'html' && HTML_SPECIAL_ELEMENTS.has(frame.tagName))
-        || frame.isHtmlIntegrationPoint
-        || frame.isMathMlTextIntegrationPoint
-      ) {
+function pushOpenElement(stack: OpenElementFrame[], frame: OpenElementFrame): void {
+  if (stack.length >= MAX_OPEN_ELEMENT_DEPTH) {
+    throw new SandboxedHtmlHardeningError('Sandboxed HTML exceeded maximum open element nesting depth');
+  }
+  stack.push(frame);
+}
+
+function isInsideSelect(stack: readonly OpenElementFrame[]): boolean {
+  for (let idx = stack.length - 1; idx >= 0; idx -= 1) {
+    const frame = stack[idx]!;
+    if (frame.ns !== 'html') continue;
+    if (frame.tagName === 'select') return true;
+    if (frame.tagName === 'template') return false;
+  }
+  return false;
+}
+
+function isInsideSelectOrFrameset(stack: readonly OpenElementFrame[]): boolean {
+  for (let idx = stack.length - 1; idx >= 0; idx -= 1) {
+    const frame = stack[idx]!;
+    if (frame.ns !== 'html') continue;
+    if (frame.tagName === 'select' || frame.tagName === 'frameset') return true;
+    if (frame.tagName === 'template') return false;
+  }
+  return false;
+}
+
+function popHtmlTagFromStack(stack: OpenElementFrame[], startIdx: number, tagName: string): void {
+  const isSpecial = HTML_SPECIAL_ELEMENTS.has(tagName);
+  for (let h = startIdx; h >= 0; h -= 1) {
+    const htmlFrame = stack[h]!;
+    if (htmlFrame.tagName === tagName && (!isSpecial || htmlFrame.ns === 'html')) {
+      stack.length = h;
+      return;
+    }
+    if (htmlFrame.isHtmlIntegrationPoint || htmlFrame.isMathMlTextIntegrationPoint) {
+      return;
+    }
+    if (htmlFrame.ns === 'html') {
+      if (isSpecial) {
+        if (HTML_SCOPE_BARRIERS.has(htmlFrame.tagName)) return;
+      } else if (HTML_SPECIAL_ELEMENTS.has(htmlFrame.tagName)) {
         return;
       }
     }
+  }
+}
+
+function popForeignOnEndTag(stack: OpenElementFrame[], tagName: string): void {
+  if (stack.length === 0) return;
+  const top = stack[stack.length - 1]!;
+  // HTML5 §13.2.6.5: `</br>` and `</p>` break out of foreign content back to HTML / integration point
+  if (top.ns !== 'html' && (tagName === 'br' || tagName === 'p')) {
+    while (stack.length > 0) {
+      const cur = stack[stack.length - 1]!;
+      if (cur.ns === 'html' || cur.isHtmlIntegrationPoint || cur.isMathMlTextIntegrationPoint) {
+        break;
+      }
+      stack.pop();
+    }
+    if (tagName === 'p' && stack.length > 0 && stack[stack.length - 1]!.ns === 'html') {
+      popHtmlTagFromStack(stack, stack.length - 1, 'p');
+    }
+    return;
+  }
+  if (top.ns === 'html') {
+    popHtmlTagFromStack(stack, stack.length - 1, tagName);
     return;
   }
   // HTML5 §13.2.6.5 foreign content "Any other end tag"
   for (let idx = stack.length - 1; idx >= 0; idx -= 1) {
     const frame = stack[idx]!;
     if (frame.ns === 'html') {
-      for (let h = idx; h >= 0; h -= 1) {
-        const htmlFrame = stack[h]!;
-        if (htmlFrame.tagName === tagName) {
-          stack.length = h;
-          return;
-        }
-        if (
-          (htmlFrame.ns === 'html' && HTML_SPECIAL_ELEMENTS.has(htmlFrame.tagName))
-          || htmlFrame.isHtmlIntegrationPoint
-          || htmlFrame.isMathMlTextIntegrationPoint
-        ) {
-          return;
-        }
-      }
+      popHtmlTagFromStack(stack, idx, tagName);
       return;
     }
     if (frame.tagName === tagName) {
@@ -735,12 +774,22 @@ function stripUnsafeTagsOnce(
         i = end;
         continue;
       }
-      const top = stack[stack.length - 1];
-      if (top && top.ns !== 'html' && html.startsWith('<![CDATA[', i)) {
+      if (html.startsWith('<![CDATA[', i)) {
         const cdataEnd = html.indexOf(']]>', i + 9);
-        const end = cdataEnd === -1 ? len : cdataEnd + 3;
-        out += html.slice(i, end);
-        i = end;
+        if (cdataEnd !== -1) {
+          const body = html.slice(i + 9, cdataEnd);
+          if (!body.includes('<') && !body.includes('>')) {
+            out += html.slice(i, cdataEnd + 3);
+            i = cdataEnd + 3;
+            continue;
+          }
+        }
+        // Unconditionally neutralize `<![CDATA[` whenever it is unterminated or contains `<` or `>`,
+        // eliminating all HTML bogus-comment vs foreign-CDATA parser differentials (including
+        // cross-boundary tails like `<meta x="]]>" http-equiv="refresh">`).
+        out += ' ';
+        changed = true;
+        i += 9;
         continue;
       }
       const gt = html.indexOf('>', i + 2);
@@ -816,7 +865,7 @@ function stripUnsafeTagsOnce(
         } else {
           const top = stack[stack.length - 1]!;
           if (!tag.selfClosing) {
-            stack.push({
+            pushOpenElement(stack, {
               ns: top.ns,
               tagName: tag.tagName,
               isHtmlIntegrationPoint:
@@ -832,8 +881,8 @@ function stripUnsafeTagsOnce(
 
       // HTML mode processing
       if (tag.tagName === 'svg' || tag.tagName === 'math') {
-        if (!tag.selfClosing) {
-          stack.push({
+        if (!tag.selfClosing && !isInsideSelectOrFrameset(stack)) {
+          pushOpenElement(stack, {
             ns: tag.tagName,
             tagName: tag.tagName,
             isHtmlIntegrationPoint: false,
@@ -841,6 +890,16 @@ function stripUnsafeTagsOnce(
           });
         }
         continue;
+      }
+
+      if (isInsideSelect(stack)) {
+        if (tag.tagName === 'select') {
+          popHtmlTagFromStack(stack, stack.length - 1, 'select');
+          continue;
+        }
+        if (tag.tagName === 'input' || tag.tagName === 'keygen' || tag.tagName === 'textarea') {
+          popHtmlTagFromStack(stack, stack.length - 1, 'select');
+        }
       }
 
       if (tag.tagName === 'script') {
@@ -877,8 +936,8 @@ function stripUnsafeTagsOnce(
         continue;
       }
 
-      if (hasOpenForeignAncestor(stack) && !HTML_VOID_ELEMENTS.has(tag.tagName)) {
-        stack.push({
+      if (!HTML_VOID_ELEMENTS.has(tag.tagName)) {
+        pushOpenElement(stack, {
           ns: 'html',
           tagName: tag.tagName,
           isHtmlIntegrationPoint: false,
@@ -907,11 +966,34 @@ function stripUnsafeSandboxedTags(html: string, maxPasses = MAX_STRIP_PASSES): s
   throw new SandboxedHtmlHardeningError();
 }
 
-function buildNavigationRevokeBeaconTag(token: string): string {
+export function buildNavigationRevokeBeaconTag(token: string): string {
   if (!SAFE_REVOKE_TOKEN_RE.test(token)) {
     throw new SandboxedHtmlHardeningError('Invalid navigation revocation token');
   }
-  return `<script>(function(){try{var p=window.parent,pm=p&&p.postMessage?p.postMessage.bind(p):null,m=Object.freeze({__gvMcpFrameUnloading:${JSON.stringify(token)}}),s=false;function r(){if(s||!pm)return;s=true;try{pm(m,"*");}catch(_e){}}window.addEventListener("pagehide",r,true);window.addEventListener("beforeunload",r,true);}catch(_e){}})();</script>`;
+  const tokJson = JSON.stringify(token);
+  return (
+    `<script>(function(){try{`
+    + `var blk=function(){throw new DOMException("Blocked in sandboxed frame","SecurityError");};`
+    + `var def={value:blk,writable:false,configurable:false};`
+    + `var ks=["open","write","writeln"];`
+    + `for(var i=0;i<ks.length;i++){`
+    + `try{if(typeof Document!=="undefined"&&Document.prototype)Object.defineProperty(Document.prototype,ks[i],def);}catch(_e){}`
+    + `try{if(typeof HTMLDocument!=="undefined"&&HTMLDocument.prototype&&HTMLDocument.prototype!==Document.prototype)Object.defineProperty(HTMLDocument.prototype,ks[i],def);}catch(_e){}`
+    + `try{if(typeof document!=="undefined"&&document)Object.defineProperty(document,ks[i],def);}catch(_e){}`
+    + `}`
+    + `var par=window.parent,p=par&&par.postMessage?par.postMessage.bind(par):null;`
+    + `var m=Object.freeze({__gvMcpFrameUnloading:${tokJson}}),s=false;`
+    + `function r(){if(s||!p)return;s=true;try{p(m,"*");}catch(_e){}}`
+    + `window.addEventListener("pagehide",r,true);`
+    + `window.addEventListener("beforeunload",r,true);`
+    + `if(p&&typeof MessageChannel==="function"){`
+    + `var c=new MessageChannel(),pp=c.port1.postMessage.bind(c.port1);`
+    + `c.port1.onmessage=function(e){try{if(e&&e.data&&typeof e.data.__gvMcpAlivePing==="string")pp({__gvMcpAlivePong:e.data.__gvMcpAlivePing});}catch(err){}};`
+    + `if(c.port1.start)c.port1.start();`
+    + `p({__gvMcpAlivePort:${tokJson}},"*",[c.port2]);`
+    + `}`
+    + `}catch(_e){}})();</script>`
+  );
 }
 
 export function buildSandboxedSrcDocCsp(options?: {

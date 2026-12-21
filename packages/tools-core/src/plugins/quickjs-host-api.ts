@@ -658,9 +658,15 @@ export function attachPluginHostApis(
         const timeoutMs = typeof rec['timeoutMs'] === 'number' && Number.isFinite(rec['timeoutMs']) && rec['timeoutMs'] > 0
           ? Math.min(MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS, Math.max(100, Math.floor(rec['timeoutMs'])))
           : undefined;
+        const readOnlyCwd = rec['readOnlyCwd'] === true ? true : undefined;
+        const isolateNetwork = rec['isolateNetwork'] === true ? true : undefined;
+        const requireOsContainment = rec['requireOsContainment'] === true ? true : undefined;
         execOpts = {
           ...(cwd !== undefined ? { cwd } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(readOnlyCwd ? { readOnlyCwd: true } : {}),
+          ...(isolateNetwork ? { isolateNetwork: true } : {}),
+          ...(requireOsContainment ? { requireOsContainment: true } : {}),
         };
       }
     }

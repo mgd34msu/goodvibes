@@ -993,6 +993,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           });
           const taintSpec = rawInputObj ? extractOutgoingTaintSpecForTool(tool.name, rawInputObj) : undefined;
           const ownerEmail = live.ownerProfileStore?.get()?.email?.trim();
+          reclampSessionCeilingForLiveGlobal(sink, engine, policy, ctx.sessionId, isPeerExposed(ctx.sessionId));
           const codemodeParty = effectiveGateTurnInputParty(ctx.sessionId);
           const gate = await engine.gateToolAction({
             sessionId: ctx.sessionId,
@@ -1023,21 +1024,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ? tool.inputSchema.parse(gate.updatedInput)
             : parsed;
           const requireOsContainment = ctx.requireOsContainment || policy.requiresOsContainment();
-          const effectiveIsolateNetwork =
-            ctx.isolateNetwork === true || gate.isolateNetwork === true
-              ? true
-              : gate.isolateNetwork !== undefined
-                ? gate.isolateNetwork
-                : ctx.isolateNetwork;
+          const mustIsolateNetwork = ctx.isolateNetwork === true || gate.isolateNetwork === true;
+          const { isolateNetwork: _ignoredIsolateNetwork, ...baseCtx } = ctx;
           const subToolStartedAt = Date.now();
           const extraSecrets = ctx.secretValuesProvider?.() ?? secretValuesProvider();
           const codemodeHookSignal = resolveHookSignal(sess?.activeTurnId ?? undefined, ctx.signal, ctx.sessionId);
           let out: Awaited<ReturnType<typeof tool.execute>>;
           try {
             out = await tool.execute(effectiveArgs, {
-              ...ctx,
+              ...baseCtx,
               ...(requireOsContainment ? { requireOsContainment: true } : {}),
-              ...(effectiveIsolateNetwork !== undefined ? { isolateNetwork: effectiveIsolateNetwork } : {}),
+              ...(mustIsolateNetwork ? { isolateNetwork: true } : {}),
             });
           } catch (execErr) {
             const toolEndMs = Date.now();

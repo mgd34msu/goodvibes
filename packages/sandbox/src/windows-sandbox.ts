@@ -90,6 +90,7 @@ const SENSITIVE_WINDOWS_SUBPATH_SEGMENTS = new Set([
   '.netrc',
   '.git-credentials',
   '.pypirc',
+  'appdata',
 ]);
 
 // ---------------------------------------------------------------------------
@@ -645,33 +646,103 @@ function normalizeWinAclCompare(rawPath: string): string {
   return stripped.toLowerCase();
 }
 
+const WIN32_SHORT_NAME_SEGMENT_RE = /~\d+/;
+const WIN_USER_PROFILE_ROOT_RE = /^[a-z]:\\users\\[^\\]+$/;
+const WIN_USER_APPDATA_RE = /^[a-z]:\\users\\[^\\]+\\appdata(?:\\|$)/;
+
 function isDisallowedWindowsGrantPath(rawPath: string): boolean {
   const slashNorm = rawPath.trim().replaceAll('/', '\\');
-  if (!slashNorm) return true;
+  if (!slashNorm || /[\x00-\x1f]/.test(slashNorm)) return true;
   if (/^\\\\[?.]\\/.test(slashNorm)) {
-    // Only allow Win32 extended drive-letter (`\\?\C:\...`) or UNC (`\\?\UNC\server\share...`) paths.
-    // Reject all NT device/object-manager paths (`\\?\GLOBALROOT\...`, `\\?\Volume{...}\...`, etc.).
-    const isDriveExtended = /^\\\\[?.]\\[a-zA-Z]:(?:\\|$)/.test(slashNorm);
-    const isUncExtended = /^\\\\[?.]\\unc\\[^\\]+\\[^\\]+(?:\\|$)/i.test(slashNorm);
+    // Only allow Win32 extended drive-letter (`\\?\C:\...`) or UNC (`\\?\UNC\server\share\...`) paths
+    // with at least one subpath segment. Reject all NT device/object-manager paths (`GLOBALROOT`, `Volume{...}`, etc.).
+    const isDriveExtended = /^\\\\[?.]\\[a-zA-Z]:\\.+/.test(slashNorm);
+    const isUncExtended = /^\\\\[?.]\\unc\\[^\\]+\\[^\\]+\\.+/i.test(slashNorm);
     if (!isDriveExtended && !isUncExtended) {
       return true;
     }
   }
   const cleaned = stripWinDevicePrefix(rawPath);
+  // Strict fail-closed allowlist: after optional `\\?\` / `\\.\` / `\\?\UNC\` unwrapping,
+  // `cleaned` MUST be either a drive-letter absolute path (`^[a-zA-Z]:\\.+`) or a UNC path
+  // with non-empty server, share, and subpath (`^\\\\[^\\]+\\[^\\]+\\.+`).
+  // Rejects `\`, `/`, `\Windows`, `\Users`, `.`, `..`, `C:Windows`, `\??\...`, `\Device\...`,
+  // bare drive roots (`C:`, `C:\`), and bare UNC server/share roots (`\\server\share`).
+  const isDriveAbsWithSubpath = /^[a-zA-Z]:\\.+$/.test(cleaned);
+  const isUncWithSubpath = /^\\\\[^\\]+\\[^\\]+\\.+$/.test(cleaned);
+  if (!isDriveAbsWithSubpath && !isUncWithSubpath) {
+    return true;
+  }
   // Reject any non-drive-letter `:` (NTFS Alternate Data Streams such as `:$DATA`, `::$INDEX_ALLOCATION`).
-  const hasNonDriveColon = /^[a-zA-Z]:/.test(cleaned)
+  const hasNonDriveColon = isDriveAbsWithSubpath
     ? cleaned.slice(2).includes(':')
     : cleaned.includes(':');
   if (hasNonDriveColon) {
     return true;
   }
+  // Reject any `..` traversal segment, invalid UNC server/share dots, or Win32 8.3 short-name (`~\d+`) segment.
+  let rawSubpathSegments: string[];
+  if (isDriveAbsWithSubpath) {
+    rawSubpathSegments = cleaned.slice(3).split('\\').filter(Boolean);
+  } else {
+    const uncParts = cleaned.slice(2).split('\\').filter(Boolean);
+    const serverSeg = uncParts[0] ?? '';
+    const shareSeg = uncParts[1] ?? '';
+    const serverNorm = stripWinSegmentAdsAndTrailingDotsSpaces(serverSeg);
+    const shareNorm = stripWinSegmentAdsAndTrailingDotsSpaces(shareSeg);
+    if (
+      !serverNorm || !shareNorm
+      || serverSeg === '.' || serverSeg === '..'
+      || shareSeg === '.' || shareSeg === '..'
+      || WIN32_SHORT_NAME_SEGMENT_RE.test(serverSeg)
+      || WIN32_SHORT_NAME_SEGMENT_RE.test(shareSeg)
+    ) {
+      return true;
+    }
+    rawSubpathSegments = uncParts.slice(2);
+  }
+  if (rawSubpathSegments.length === 0) {
+    return true;
+  }
+  for (const seg of rawSubpathSegments) {
+    const trimmedTrailingSpaces = seg.replace(/ +$/, '');
+    const strippedSeg = stripWinSegmentAdsAndTrailingDotsSpaces(seg);
+    if (seg === '..' || trimmedTrailingSpaces === '..' || strippedSeg === '') return true;
+    if (WIN32_SHORT_NAME_SEGMENT_RE.test(seg) || WIN32_SHORT_NAME_SEGMENT_RE.test(strippedSeg)) {
+      return true;
+    }
+  }
   if (isSensitiveWindowsGrantPath(rawPath)) {
     return true;
   }
   const normalizedCompare = normalizeWinAclCompare(rawPath);
+  if (!normalizedCompare) {
+    return true;
+  }
+  // Re-verify post-normalization allowlist so dot/space-only subpaths (e.g. `C:\.`, `C:\...`, `\\srv\sh\.`) are rejected.
+  if (!/^[a-z]:\\.+$/.test(normalizedCompare) && !/^\\\\[^\\]+\\[^\\]+\\.+$/.test(normalizedCompare)) {
+    return true;
+  }
+  // Reject user profile roots (`C:\Users\<user>`) and `AppData` subtrees.
+  if (WIN_USER_PROFILE_ROOT_RE.test(normalizedCompare) || WIN_USER_APPDATA_RE.test(normalizedCompare)) {
+    return true;
+  }
+  // Reject `$USERPROFILE` / `$HOME` (when configured as a Windows path) and any ancestor thereof.
+  for (const envKey of ['USERPROFILE', 'HOME'] as const) {
+    const rawEnvHome = process.env[envKey]?.trim();
+    if (!rawEnvHome) continue;
+    const envCleaned = stripWinDevicePrefix(rawEnvHome);
+    if (!/^[a-zA-Z]:\\.+$/.test(envCleaned) && !/^\\\\[^\\]+\\[^\\]+\\.+$/.test(envCleaned)) {
+      continue;
+    }
+    const envHomeNorm = normalizeWinAclCompare(rawEnvHome);
+    if (envHomeNorm && isWinPathAtOrInside(envHomeNorm, normalizedCompare)) {
+      return true;
+    }
+  }
   if (
     matchesForbiddenSystemPath(cleaned, true)
-    || (normalizedCompare !== '' && matchesForbiddenSystemPath(normalizedCompare, true))
+    || matchesForbiddenSystemPath(normalizedCompare, true)
   ) {
     return true;
   }

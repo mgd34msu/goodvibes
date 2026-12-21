@@ -944,13 +944,13 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         'A', 'b', 'c', 'C', 'd', 'D', 'e', 'E', 'F', 'H', 'K', 'm', 'o', 'P', 'Q', 'r', 't', 'T', 'u', 'U', 'w', 'x', 'X', 'Y', 'y', 'z',
       ]);
       const CURL_LONG_VALUE_FLAGS = new Set([
-        '--output', '--output-dir', '--config', '--dump-header', '--cookie-jar', '--trace', '--trace-ascii', '--stderr',
+        '--output', '--output-dir', '--config', '--dump-header', '--cookie-jar', '--trace', '--trace-ascii', '--stderr', '--libcurl', '--etag-save', '--alt-svc', '--hsts', '--ssl-sessions',
         '--url', '--request', '--header', '--data', '--data-raw', '--data-binary', '--data-urlencode', '--data-ascii',
         '--json', '--form', '--form-string', '--user', '--user-agent', '--referer', '--proxy', '--proxy-user',
         '--cookie', '--max-time', '--connect-timeout', '--retry', '--resolve', '--connect-to', '--interface',
         '--cacert', '--capath', '--cert', '--key', '--unix-socket', '--upload-file', '--write-out', '--range',
       ]);
-      const CURL_WRITE_LONG_FLAGS = new Set(['--output', '--dump-header', '--cookie-jar', '--trace', '--trace-ascii', '--stderr']);
+      const CURL_WRITE_LONG_FLAGS = new Set(['--output', '--dump-header', '--cookie-jar', '--trace', '--trace-ascii', '--stderr', '--libcurl', '--etag-save', '--alt-svc', '--hsts', '--ssl-sessions']);
       let afterDash = false;
       let outputDirWord: ShellWord | undefined;
       let sawRemoteName = false;

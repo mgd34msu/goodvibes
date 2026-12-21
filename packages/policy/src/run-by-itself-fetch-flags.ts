@@ -1,3 +1,4 @@
+import { basename, isAbsolute, join } from 'node:path';
 import { matchLongOpt, SSH_VALUE_FLAGS } from './product-reach-paths.ts';
 
 export const CURL_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set([
@@ -5,7 +6,7 @@ export const CURL_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set([
 ]);
 
 export const CURL_SIDE_OUTPUT_LONG_FLAGS: ReadonlySet<string> = new Set([
-  '--dump-header', '--cookie-jar', '--etag-save', '--trace', '--trace-ascii', '--stderr', '--alt-svc', '--hsts', '--ssl-sessions',
+  '--dump-header', '--cookie-jar', '--etag-save', '--trace', '--trace-ascii', '--stderr', '--alt-svc', '--hsts', '--ssl-sessions', '--libcurl',
 ]);
 
 export const WGET_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set([
@@ -73,7 +74,129 @@ export function matchWgetSideOutputLongOpt(arg: string): { readonly hasEq: boole
   return null;
 }
 
-const SSH_EXTRA_VALUE_FLAGS: ReadonlySet<string> = new Set(['F', 'J', 'o', 'P']);
+export interface FetchWriteDirectiveResult {
+  readonly targets: ReadonlyArray<{ readonly value: string; readonly built: boolean }>;
+  readonly outputDirs?: ReadonlyArray<{ readonly value: string; readonly built: boolean }>;
+  readonly outputToStdout?: boolean;
+  readonly hasExplicitOutput?: boolean;
+  readonly failClosedReason?: string;
+}
+
+const CURL_WRITE_OUT_OUTPUT_RE = /%output\{(?:>>)?([^}]+)\}/gi;
+const WGET_EXECUTE_FILE_KEYS: ReadonlySet<string> = new Set([
+  'outputdocument', 'logfile', 'appendoutput', 'savecookies', 'hstsfile', 'rejectedlog', 'warcfile',
+]);
+
+export function extractUrlBasename(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  let candidate = trimmed;
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+    if (!candidate.includes('/')) return undefined;
+    candidate = `https://${candidate}`;
+  }
+  try {
+    const parsed = new URL(candidate);
+    const trimmedPath = parsed.pathname.replace(/\/+$/, '');
+    if (!trimmedPath || trimmedPath === '/') return undefined;
+    const base = basename(trimmedPath);
+    return base && base !== '.' && base !== '..' ? base : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function expandCurlBlockTargets(
+  blockOutputs: ReadonlyArray<{ readonly value: string; readonly built: boolean }>,
+  blockUrls: readonly string[],
+  blockRemoteName: boolean,
+  blockDir: { readonly value: string; readonly built: boolean } | undefined,
+  cwd: string,
+  pushTarget: (value: string, built?: boolean) => void,
+): void {
+  for (const target of blockOutputs) {
+    pushTarget(target.value, target.built);
+    if (
+      blockDir !== undefined
+      && !isAbsolute(target.value)
+      && !target.value.startsWith('~')
+      && !target.value.startsWith('$HOME')
+      && !target.value.startsWith('${HOME}')
+    ) {
+      pushTarget(join(blockDir.value, target.value), blockDir.built || target.built);
+    }
+  }
+  if (blockRemoteName) {
+    const targetDir = blockDir?.value ?? cwd;
+    const dirBuilt = blockDir?.built ?? false;
+    pushTarget(targetDir, dirBuilt);
+    for (const u of blockUrls) {
+      const base = extractUrlBasename(u);
+      if (base) pushTarget(join(targetDir, base), dirBuilt);
+    }
+  }
+}
+
+/**
+ * Inspect a `curl -w` / `--write-out` format argument for `%output{...}` / `%output{>>...}`
+ * write targets, failing closed on `@<file>` format files or dynamic expansions (`built`).
+ */
+export function inspectCurlWriteOutValue(value: string, built: boolean): FetchWriteDirectiveResult {
+  if (built) {
+    return { targets: [], failClosedReason: `dynamic curl --write-out "${value}"` };
+  }
+  const trimmed = value.trim();
+  if (trimmed.startsWith('@')) {
+    return { targets: [], failClosedReason: `curl --write-out "${trimmed}"` };
+  }
+  const targets: Array<{ readonly value: string; readonly built: boolean }> = [];
+  for (const m of value.matchAll(CURL_WRITE_OUT_OUTPUT_RE)) {
+    const target = m[1]?.trim();
+    if (target && target !== '-') {
+      targets.push({ value: target, built: false });
+    }
+  }
+  return { targets };
+}
+
+/**
+ * Inspect a `wget -e` / `--execute` directive (`key = value`), normalizing the key
+ * (stripping `-`/`_` and lowercasing like GNU Wget's `init.c`) and extracting file
+ * write targets and directory prefixes. Fails closed on dynamic expansions (`built`).
+ */
+export function inspectWgetExecuteDirective(directive: string, built: boolean): FetchWriteDirectiveResult {
+  if (built) {
+    return { targets: [], failClosedReason: `dynamic wget --execute "${directive}"` };
+  }
+  const eqIdx = directive.indexOf('=');
+  if (eqIdx <= 0) {
+    return { targets: [] };
+  }
+  const normKey = directive.slice(0, eqIdx).trim().toLowerCase().replace(/[-_]/g, '');
+  const rawVal = directive.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '').trim();
+  if (!rawVal) {
+    return { targets: [] };
+  }
+  if (normKey === 'outputdocument') {
+    if (rawVal === '-') {
+      return { targets: [], outputToStdout: true };
+    }
+    return { targets: [{ value: rawVal, built: false }], hasExplicitOutput: true };
+  }
+  if (normKey === 'dirprefix' || normKey === 'directoryprefix') {
+    return {
+      targets: [{ value: rawVal, built: false }],
+      outputDirs: [{ value: rawVal, built: false }],
+    };
+  }
+  if (WGET_EXECUTE_FILE_KEYS.has(normKey)) {
+    if (rawVal === '-') {
+      return { targets: [] };
+    }
+    return { targets: [{ value: rawVal, built: false }] };
+  }
+  return { targets: [] };
+}
 
 /**
  * Extract file paths written by `ssh` / `slogin` / `autossh` `-E <log_file>` (both
@@ -110,7 +233,7 @@ export function extractSshLogWriteTargets(
         }
         break;
       }
-      if (SSH_VALUE_FLAGS.has(ch) || SSH_EXTRA_VALUE_FLAGS.has(ch) || (program === 'autossh' && ch === 'M')) {
+      if (SSH_VALUE_FLAGS.has(ch) || (program === 'autossh' && ch === 'M')) {
         if (j === a.length - 1 && args[i + 1] !== undefined) {
           i += 1;
         }

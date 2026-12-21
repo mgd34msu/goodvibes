@@ -265,8 +265,9 @@ class MiniEvent {
   origin?: string | undefined;
   source?: unknown;
   data?: unknown;
+  ports: readonly MessagePort[];
 
-  constructor(type: string, init?: { bubbles?: boolean; cancelable?: boolean; detail?: unknown; origin?: string; source?: unknown; data?: unknown }) {
+  constructor(type: string, init?: { bubbles?: boolean; cancelable?: boolean; detail?: unknown; origin?: string; source?: unknown; data?: unknown; ports?: readonly MessagePort[] }) {
     this.type = type;
     this.bubbles = init?.bubbles ?? true;
     this.cancelable = init?.cancelable ?? true;
@@ -274,6 +275,7 @@ class MiniEvent {
     this.origin = init?.origin;
     this.source = init?.source;
     this.data = init?.data;
+    this.ports = init?.ports ?? [];
   }
 
   preventDefault(): void { this.defaultPrevented = true; }
@@ -664,9 +666,9 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     const directIframe = rootEl.querySelector('iframe');
     expect(directIframe).not.toBeNull();
     expect(directIframe?.getAttribute('sandbox')).toBe('allow-scripts');
-    expect(directIframe?.getAttribute('src')).toBe(
-      'http://127.0.0.1:4878/api/mcp/apps/github?uri=ui%3A%2F%2Fgithub%2Fpr-viewer&sessionId=sess_1',
-    );
+    const directSrc = directIframe?.getAttribute('src') ?? '';
+    expect(directSrc.startsWith('http://127.0.0.1:4878/api/mcp/apps/github?uri=ui%3A%2F%2Fgithub%2Fpr-viewer&sessionId=sess_1&navToken=')).toBe(true);
+    expect(new URL(directSrc).searchParams.get('navToken')).toMatch(/^[0-9a-f]{64}$/);
     expect(directIframe?.srcdoc).toBe('');
 
     // 2. Bearer-token client falls back to mcp.apps.readResource -> CSP-hardened srcDoc
@@ -700,15 +702,42 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     const postedToIframe: unknown[] = [];
     const fakeFrameWin = { postMessage: (msg: unknown) => { postedToIframe.push(msg); } };
     iframe!.contentWindow = fakeFrameWin;
+    const srcDocToken = /__gvMcpAlivePort:"([0-9a-f]{64})"/.exec(iframe!.srcdoc)?.[1] ?? '';
+    expect(srcDocToken).toMatch(/^[0-9a-f]{64}$/);
+    const aliveChannel = new MessageChannel();
+    aliveChannel.port1.onmessage = (e: MessageEvent) => {
+      const data: unknown = e.data;
+      if (data && typeof data === 'object' && '__gvMcpAlivePing' in data) {
+        const ping = (data as { readonly __gvMcpAlivePing?: unknown }).__gvMcpAlivePing;
+        if (typeof ping === 'string') {
+          aliveChannel.port1.postMessage({ __gvMcpAlivePong: ping });
+        }
+      }
+    };
+    aliveChannel.port1.start();
+    const flushPorts = (): Promise<void> =>
+      new Promise<void>((resolve) => {
+        setImmediate(() => {
+          setImmediate(() => {
+            void flushMicrotasks().then(resolve);
+          });
+        });
+      });
 
     await act(async () => {
+      win.dispatchEvent(new MiniEvent('message', {
+        origin: 'null',
+        source: fakeFrameWin,
+        data: { __gvMcpAlivePort: srcDocToken },
+        ports: [aliveChannel.port2],
+      }));
       triggerLoad(iframe!);
       win.dispatchEvent(new MiniEvent('message', {
         origin: 'null',
         source: fakeFrameWin,
         data: { jsonrpc: '2.0', id: 1, method: 'ui/update-model-context', params: { content: 'untrusted PR body' } },
       }));
-      await flushMicrotasks();
+      await flushPorts();
     });
     expect(client.calls.some((c) => c.method === 'mcp.apps.updateModelContext' && c.params?.['serverName'] === 'github')).toBe(true);
 
@@ -718,11 +747,11 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
         source: fakeFrameWin,
         data: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'merge_pr', arguments: { pr: 42 } } },
       }));
-      await flushMicrotasks();
+      await flushPorts();
     });
     await act(async () => {
       clickBtnByText(rootEl, 'Approve & Run Tool');
-      await flushMicrotasks();
+      await flushPorts();
     });
     const callToolReq = client.calls.find((c) => c.method === 'mcp.apps.callTool');
     expect(callToolReq?.params).toEqual({
@@ -734,6 +763,8 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       sessionId: 'sess_1',
     });
 
+    aliveChannel.port1.close();
+    aliveChannel.port2.close();
     await act(async () => { root.unmount(); });
   });
 

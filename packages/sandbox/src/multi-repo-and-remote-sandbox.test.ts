@@ -875,4 +875,113 @@ describe('Remote sandbox providers', () => {
       expect(res, `workspacePath "${badWorkspace}" must be rejected`).toEqual([]);
     }
   });
+
+  test('Windows AppContainer ACL spec enforces strict fail-closed allowlisting, traversal/8.3 rejection, user profile roots, $USERPROFILE/$HOME ancestors, and AppData', () => {
+    const disallowedPaths = [
+      // Root-relative, relative, drive-relative, NT native object manager, bare drive & share roots
+      '\\',
+      '/',
+      '\\Windows',
+      '\\Users',
+      '.',
+      '..',
+      'relative\\path',
+      'C:Windows',
+      'C:repo',
+      '\\??\\C:\\Windows',
+      '\\Device\\HarddiskVolume3\\Work',
+      'C:',
+      'C:\\',
+      'C:\\.',
+      'C:\\...',
+      '\\\\server',
+      '\\\\server\\share',
+      '\\\\server\\share\\',
+      '\\\\server\\share\\.',
+      '\\\\?\\UNC\\server\\share',
+      '\\\\?\\UNC\\server\\share\\',
+      '\\\\?\\C:\\',
+      // Any `..` traversal (even resolving to non-system path or with trailing spaces)
+      'C:\\Work\\..\\other',
+      'C:\\Work\\..',
+      'C:\\Work\\.. \\Windows',
+      '\\\\server\\share\\a\\..\\b',
+      // User profile roots (`C:\Users\<user>`)
+      'C:\\Users\\alice',
+      'C:\\Users\\alice\\',
+      'C:\\Users\\alice. ',
+      '\\\\?\\C:\\Users\\alice',
+      'D:\\Users\\bob',
+      // AppData subtrees (standard and relocated)
+      'C:\\Users\\alice\\AppData',
+      'C:\\Users\\alice\\AppData\\Roaming',
+      'C:\\Users\\alice\\AppData. \\Local\\Temp',
+      'D:\\Work\\AppData\\nested',
+      '\\\\server\\share\\AppData\\roaming',
+      // Win32 8.3 short-name tilde segments (`~\d+`)
+      'C:\\PROGRA~1\\Vendor',
+      'C:\\PROGRA~2\\App',
+      'C:\\Users\\alice\\APPDAT~1\\Roaming',
+      'C:\\Users\\alice\\GOODVI~1\\v4',
+      'C:\\Users\\ALICE~1\\repo',
+      '\\\\server\\share\\PROGRA~1\\sub',
+    ];
+
+    const grants = buildAppContainerWorkspaceAclSpec({
+      workspacePath: 'C:\\Users\\alice\\repo',
+      appContainerSid: 'S-1-15-2-15',
+      extraRoBinds: [...disallowedPaths, '\\\\server\\share\\team\\ro'],
+      extraRwBinds: [...disallowedPaths, 'C:\\Work\\safe-rw'],
+    });
+    expect(grants.map((g) => `${g.access}:${g.path}`)).toEqual([
+      'read-write:C:\\Users\\alice\\repo',
+      'read-write:C:\\Work\\safe-rw',
+      'read-only:\\\\server\\share\\team\\ro',
+    ]);
+
+    for (const badWs of disallowedPaths) {
+      expect(
+        buildAppContainerWorkspaceAclSpec({
+          workspacePath: badWs,
+          appContainerSid: 'S-1-15-2-16',
+        }),
+        `workspacePath "${badWs}" must fail closed`,
+      ).toEqual([]);
+    }
+
+    // $USERPROFILE and $HOME (when Windows paths) and any ancestors thereof are rejected, while child project dirs stay allowed
+    const origUserProfile = process.env['USERPROFILE'];
+    const origHome = process.env['HOME'];
+    process.env['USERPROFILE'] = 'D:\\CustomProfiles\\alice';
+    process.env['HOME'] = 'E:\\AltHomes\\bob';
+    try {
+      const envGrants = buildAppContainerWorkspaceAclSpec({
+        workspacePath: 'D:\\CustomProfiles\\alice\\project',
+        appContainerSid: 'S-1-15-2-17',
+        extraRoBinds: [
+          'D:\\CustomProfiles\\alice',
+          'D:\\CustomProfiles',
+          'E:\\AltHomes\\bob',
+          'E:\\AltHomes',
+          'E:\\AltHomes\\bob\\docs',
+        ],
+        extraRwBinds: [
+          'D:\\CustomProfiles\\alice\\',
+          'D:\\CustomProfiles. ',
+          'E:\\AltHomes\\bob\\',
+          'D:\\CustomProfiles\\alice\\scratch',
+        ],
+      });
+      expect(envGrants.map((g) => `${g.access}:${g.path}`)).toEqual([
+        'read-write:D:\\CustomProfiles\\alice\\project',
+        'read-write:D:\\CustomProfiles\\alice\\scratch',
+        'read-only:E:\\AltHomes\\bob\\docs',
+      ]);
+    } finally {
+      if (origUserProfile === undefined) delete process.env['USERPROFILE'];
+      else process.env['USERPROFILE'] = origUserProfile;
+      if (origHome === undefined) delete process.env['HOME'];
+      else process.env['HOME'] = origHome;
+    }
+  });
 });

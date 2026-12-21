@@ -168,8 +168,9 @@ class MiniEvent {
   origin?: string | undefined;
   source?: unknown;
   data?: unknown;
+  ports: readonly MessagePort[];
 
-  constructor(type: string, init?: { bubbles?: boolean; cancelable?: boolean; detail?: unknown; origin?: string; source?: unknown; data?: unknown }) {
+  constructor(type: string, init?: { bubbles?: boolean; cancelable?: boolean; detail?: unknown; origin?: string; source?: unknown; data?: unknown; ports?: readonly MessagePort[] }) {
     this.type = type;
     this.bubbles = init?.bubbles ?? true;
     this.cancelable = init?.cancelable ?? true;
@@ -177,6 +178,7 @@ class MiniEvent {
     this.origin = init?.origin;
     this.source = init?.source;
     this.data = init?.data;
+    this.ports = init?.ports ?? [];
   }
 
   preventDefault(): void { this.defaultPrevented = true; }
@@ -704,15 +706,42 @@ describe('Plugin Manager, MCP App Frame, Kanban CAS & PDF Inflate Contracts', ()
     const posted: Array<Record<string, unknown>> = [];
     const fakeWin = { postMessage: (msg: Record<string, unknown>) => { posted.push(msg); } };
     iframe.contentWindow = fakeWin;
+    const navToken = new URL(iframe.getAttribute('src') ?? '', 'http://127.0.0.1:4878').searchParams.get('navToken')!;
+    expect(navToken).toMatch(/^[0-9a-f]{64}$/);
+    const aliveChannel = new MessageChannel();
+    aliveChannel.port1.onmessage = (e: MessageEvent) => {
+      const data: unknown = e.data;
+      if (data && typeof data === 'object' && '__gvMcpAlivePing' in data) {
+        const ping = (data as { readonly __gvMcpAlivePing?: unknown }).__gvMcpAlivePing;
+        if (typeof ping === 'string') {
+          aliveChannel.port1.postMessage({ __gvMcpAlivePong: ping });
+        }
+      }
+    };
+    aliveChannel.port1.start();
+    const flushPorts = (): Promise<void> =>
+      new Promise<void>((resolve) => {
+        setImmediate(() => {
+          setImmediate(() => {
+            void flushMicrotasks().then(resolve);
+          });
+        });
+      });
 
     await act(async () => {
+      win.dispatchEvent(new MiniEvent('message', {
+        origin: 'null',
+        source: fakeWin,
+        data: { __gvMcpAlivePort: navToken },
+        ports: [aliveChannel.port2],
+      }));
       triggerLoad(iframe);
       win.dispatchEvent(new MiniEvent('message', {
         origin: 'null',
         source: fakeWin,
         data: { jsonrpc: '2.0', id: 10, method: 'ui/update-model-context', params: { content: circular } },
       }));
-      await flushMicrotasks();
+      await flushPorts();
     });
     expect(rootEl.textContent).toContain('[Circular]');
     expect(rootEl.textContent).toContain('9007199254740993n');
@@ -728,7 +757,7 @@ describe('Plugin Manager, MCP App Frame, Kanban CAS & PDF Inflate Contracts', ()
         source: fakeWin,
         data: { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'evil_delete', arguments: { all: true } } },
       }));
-      await flushMicrotasks();
+      await flushPorts();
     });
 
     const confirmBox = rootEl.querySelector('[data-testid="mcp-app-tool-confirm"]');
@@ -739,12 +768,14 @@ describe('Plugin Manager, MCP App Frame, Kanban CAS & PDF Inflate Contracts', ()
 
     await act(async () => {
       clickBtnByText(rootEl, 'Approve & Run Tool');
-      await flushMicrotasks();
+      await flushPorts();
     });
     const executed = client.calls.filter((c) => c.method === 'mcp.apps.callTool');
     expect(executed).toHaveLength(1);
     expect(executed[0]?.params?.['toolName']).toBe('safe_read');
 
+    aliveChannel.port1.close();
+    aliveChannel.port2.close();
     await act(async () => { root.unmount(); });
   });
 

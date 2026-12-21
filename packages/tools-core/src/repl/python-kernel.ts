@@ -4,7 +4,6 @@ import { unrefTimer, type PermissionMode } from '@goodvibes/contracts';
 import type { PolicyDecision, PolicyGate, PolicyRequest } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
-  assertSafeWorkspaceDir,
   ContainmentUnavailableError,
   spawnContainedProcess,
   stopChildGracefully,
@@ -19,8 +18,17 @@ import {
   type ToolExecutionContext,
   type ToolRegistry,
 } from '../index.ts';
-import { resolveContainedWorkspaceBinds, resolveWorkspaceRoots } from '../multi-workspace.ts';
+import { resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
+import {
+  applyPythonPtcUpdatedInput,
+  buildRemotePythonPtcScript,
+  capTextBytes,
+  redactUnknownForKernel,
+  resolveDesiredPythonPtcPosture,
+  shouldRespawnForPosture,
+  type PythonPtcSecurityPosture,
+} from './python-kernel-helpers.ts';
 
 // ---------------------------------------------------------------------------
 // Persistent Python PTC Kernel
@@ -299,16 +307,6 @@ export interface PythonPtcSessionInfo {
   readonly alive: boolean;
 }
 
-interface PythonPtcSecurityPosture {
-  readonly backend: 'local-contained' | 'remote-sandbox';
-  readonly requireBoundary: boolean;
-  readonly isolateNetwork: boolean;
-  readonly workspaceRoot: string;
-  readonly extraRwBindsKey: string;
-  readonly extraRoBindsKey: string;
-  readonly primaryReadOnly: boolean;
-}
-
 interface PendingEvalWaiter {
   readonly id: number;
   readonly ctx: ToolExecutionContext;
@@ -359,46 +357,7 @@ interface RemoteKernelSession {
   tail: Promise<void>;
 }
 
-function shouldRespawnForPosture(
-  existing: PythonPtcSecurityPosture,
-  desired: PythonPtcSecurityPosture,
-): boolean {
-  if (existing.backend !== desired.backend) return true;
-  if (existing.workspaceRoot !== desired.workspaceRoot) return true;
-  if (existing.extraRwBindsKey !== desired.extraRwBindsKey) return true;
-  if (existing.extraRoBindsKey !== desired.extraRoBindsKey) return true;
-  if (existing.primaryReadOnly !== desired.primaryReadOnly) return true;
-  if (!existing.requireBoundary && desired.requireBoundary) return true;
-  if (!existing.isolateNetwork && desired.isolateNetwork) return true;
-  return false;
-}
-
 type KernelSession = LocalKernelSession | RemoteKernelSession;
-
-function capTextBytes(text: string, maxBytes: number): { readonly text: string; readonly truncated: boolean } {
-  const buf = Buffer.from(text, 'utf8');
-  if (buf.byteLength <= maxBytes) return { text, truncated: false };
-  return {
-    text: `${buf.subarray(0, maxBytes).toString('utf8')}\n[Output truncated at ${maxBytes} bytes]`,
-    truncated: true,
-  };
-}
-
-function redactUnknownForKernel(value: unknown, secretValues?: readonly string[], depth = 0): unknown {
-  if (depth > 16 || value === null || value === undefined) return value;
-  if (typeof value === 'string') return redactLocalText(value, secretValues);
-  if (typeof value === 'number' || typeof value === 'boolean') return value;
-  if (Array.isArray(value)) return value.map((v) => redactUnknownForKernel(v, secretValues, depth + 1));
-  if (typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      out[k] = redactUnknownForKernel(v, secretValues, depth + 1);
-    }
-    return out;
-  }
-  return redactLocalText(String(value), secretValues);
-}
 
 // ---------------------------------------------------------------------------
 // Manager Implementation
@@ -531,49 +490,114 @@ export class PythonPtcKernelManager {
       };
     }
 
-    await this.evictIdleSessions();
-    const session = await this.getOrCreateSession(ctx, input);
-    if (!session.ok) {
-      return {
-        ok: false,
-        stdout: '',
-        stderr: '',
-        error: redactLocalText(session.error, extraSecrets),
-        toolCalls: 0,
-        backend: this.remoteSandbox ? 'remote-sandbox' : 'local-contained',
-      };
-    }
-
-    const kernel = session.session;
-    this.touchSession(kernel);
-
-    // Serialize evaluations per session so persistent Python state never races
-    let releaseQueue!: () => void;
-    const prev = kernel.tail;
-    kernel.tail = new Promise<void>((resolve) => {
-      releaseQueue = resolve;
-    });
-
-    await prev;
-    try {
-      if (!kernel.alive) {
+    const backend = this.remoteSandbox ? 'remote-sandbox' : 'local-contained';
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (ctx.signal.aborted) {
         return {
           ok: false,
           stdout: '',
           stderr: '',
-          error: `Python PTC kernel for session "${ctx.sessionId}" is no longer running.`,
+          error: 'Python PTC execution aborted.',
           toolCalls: 0,
-          backend: kernel.kind,
+          backend,
+          aborted: true,
         };
       }
-      if (kernel.kind === 'remote-sandbox') {
-        return await this.evalInRemoteSandbox(kernel, input, ctx);
+
+      await this.evictIdleSessions();
+      const session = await this.getOrCreateSession(ctx, input);
+      if (!session.ok) {
+        return {
+          ok: false,
+          stdout: '',
+          stderr: '',
+          error: redactLocalText(session.error, extraSecrets),
+          toolCalls: 0,
+          backend,
+        };
       }
-      return await this.evalInLocalKernel(kernel, input, ctx);
-    } finally {
+
+      const kernel = session.session;
       this.touchSession(kernel);
-      releaseQueue();
+
+      // Serialize evaluations per session so persistent Python state never races
+      let releaseQueue!: () => void;
+      const prev = kernel.tail;
+      kernel.tail = new Promise<void>((resolve) => {
+        releaseQueue = resolve;
+      });
+
+      await prev;
+      let shouldReacquire = false;
+      try {
+        if (ctx.signal.aborted) {
+          return {
+            ok: false,
+            stdout: '',
+            stderr: '',
+            error: 'Python PTC execution aborted.',
+            toolCalls: 0,
+            backend: kernel.kind,
+            aborted: true,
+          };
+        }
+
+        const postQueue = resolveDesiredPythonPtcPosture(
+          this.withLiveContainment(ctx),
+          input,
+          Boolean(this.remoteSandbox),
+        );
+        if (!this.remoteSandbox && postQueue.containment.blockedError) {
+          if (this.sessions.get(ctx.sessionId) === kernel) {
+            await this.teardownSession(ctx.sessionId, postQueue.containment.blockedError);
+          }
+          return {
+            ok: false,
+            stdout: '',
+            stderr: '',
+            error: redactLocalText(postQueue.containment.blockedError, extraSecrets),
+            toolCalls: 0,
+            backend: kernel.kind,
+          };
+        }
+        if (shouldRespawnForPosture(kernel.posture, postQueue.desiredPosture)) {
+          if (this.sessions.get(ctx.sessionId) === kernel) {
+            await this.teardownSession(ctx.sessionId);
+          }
+          shouldReacquire = true;
+        } else {
+          if (!kernel.alive) {
+            return {
+              ok: false,
+              stdout: '',
+              stderr: '',
+              error: `Python PTC kernel for session "${ctx.sessionId}" is no longer running.`,
+              toolCalls: 0,
+              backend: kernel.kind,
+            };
+          }
+          if (kernel.kind === 'remote-sandbox') {
+            return await this.evalInRemoteSandbox(kernel, input, ctx);
+          }
+          return await this.evalInLocalKernel(kernel, input, ctx);
+        }
+      } finally {
+        if (kernel.alive && this.sessions.get(ctx.sessionId) === kernel) {
+          this.touchSession(kernel);
+        }
+        releaseQueue();
+      }
+      if (!shouldReacquire) break;
     }
+
+    return {
+      ok: false,
+      stdout: '',
+      stderr: '',
+      error: 'Python PTC kernel security posture changed repeatedly before evaluation could start.',
+      toolCalls: 0,
+      backend,
+    };
   }
 
   private touchSession(session: KernelSession): void {
@@ -621,27 +645,15 @@ export class PythonPtcKernelManager {
     ctx: ToolExecutionContext,
     input: PythonPtcEvalInput,
   ): Promise<{ readonly ok: true; readonly session: KernelSession } | { readonly ok: false; readonly error: string }> {
-    const wsRoots = resolveWorkspaceRoots(ctx);
-    const safeWorkspace = assertSafeWorkspaceDir(ctx.workspaceRoot, 'workspace root');
-    const containment = resolveToolContainment(this.withLiveContainment(ctx), {
-      requireSandbox: input.requireSandbox,
-      isolateNetwork: input.isolateNetwork,
-    });
+    const { safeWorkspace, containment, binds, desiredPosture } = resolveDesiredPythonPtcPosture(
+      this.withLiveContainment(ctx),
+      input,
+      Boolean(this.remoteSandbox),
+    );
     if (!this.remoteSandbox && containment.blockedError) {
       await this.teardownSession(ctx.sessionId);
       return { ok: false, error: containment.blockedError };
     }
-
-    const binds = resolveContainedWorkspaceBinds(ctx, safeWorkspace, wsRoots);
-    const desiredPosture: PythonPtcSecurityPosture = {
-      backend: this.remoteSandbox ? 'remote-sandbox' : 'local-contained',
-      requireBoundary: containment.requireBoundary,
-      isolateNetwork: containment.isolateNetwork,
-      workspaceRoot: safeWorkspace,
-      extraRwBindsKey: JSON.stringify([...binds.extraRwBinds].sort()),
-      extraRoBindsKey: JSON.stringify([...binds.extraRoBinds].sort()),
-      primaryReadOnly: binds.readOnlyCwd,
-    };
 
     const existing = this.sessions.get(ctx.sessionId);
     if (existing && existing.alive && !shouldRespawnForPosture(existing.posture, desiredPosture)) {
@@ -1152,89 +1164,12 @@ export class PythonPtcKernelManager {
     const extraSecrets = ctx.secretValuesProvider?.();
     const timeoutMs = Math.max(100, Math.floor(input.timeoutMs ?? this.defaultEvalTimeoutMs));
     const resultMarker = `__GV_PTC_REMOTE_${randomBytes(16).toString('hex')}__:`;
-    const remoteScript = [
-      'import ast, contextlib, io, json, math, os, sys, traceback',
-      `state_path = ${JSON.stringify(session.stateFilePath)}`,
-      `result_marker = ${JSON.stringify(resultMarker)}`,
-      'def _to_jsonable(val, depth=0):',
-      '  if depth > 16: return repr(val)',
-      '  if isinstance(val, float):',
-      '    f = float(val)',
-      '    return f if math.isfinite(f) else repr(f)',
-      '  if val is None or isinstance(val, (bool, int, str)): return val',
-      '  if isinstance(val, (list, tuple)): return [_to_jsonable(x, depth + 1) for x in val]',
-      '  if isinstance(val, dict): return {str(k): _to_jsonable(v, depth + 1) for k, v in val.items()}',
-      '  return repr(val)',
-      'def _remote_call_tool(*_args, **_kwargs):',
-      '  raise RuntimeError("call_tool is not supported in remoteSandbox mode")',
-      'class _RemoteToolsProxy:',
-      '  def __getattr__(self, name):',
-      '    if name.startswith("__"): raise AttributeError(name)',
-      '    return _remote_call_tool',
-      'ns = {"__builtins__": __builtins__, "call_tool": _remote_call_tool, "tools": _RemoteToolsProxy()}',
-      'if os.path.exists(state_path):',
-      '  try:',
-      '    with open(state_path, "r", encoding="utf-8") as _sf:',
-      '      loaded = json.load(_sf)',
-      '    if isinstance(loaded, dict):',
-      '      for k, v in loaded.items():',
-      '        if isinstance(k, str) and not (k.startswith("__") and k.endswith("__")) and k not in ("call_tool", "tools"):',
-      '          ns[k] = v',
-      '  except Exception:',
-      '    pass',
-      `bindings = json.loads(${JSON.stringify(JSON.stringify(input.bindings ?? {}))})`,
-      'for k, v in bindings.items():',
-      '  if isinstance(k, str) and not (k.startswith("__") and k.endswith("__")) and k not in ("call_tool", "tools"): ns[k] = v',
-      'stdout_buf = io.StringIO()',
-      'stderr_buf = io.StringIO()',
-      'ok = True',
-      'error_text = None',
-      'result_val = None',
-      'with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):',
-      '  try:',
-      `    tree = ast.parse(${JSON.stringify(input.code)}, filename="<python-ptc-remote>", mode="exec")`,
-      '    if tree.body and isinstance(tree.body[-1], ast.Expr):',
-      '      last_expr = tree.body.pop()',
-      '      if tree.body:',
-      '        exec(compile(tree, "<python-ptc-remote>", "exec"), ns, ns)',
-      '      expr_mod = ast.Expression(body=last_expr.value)',
-      '      ast.fix_missing_locations(expr_mod)',
-      '      result_val = eval(compile(expr_mod, "<python-ptc-remote>", "eval"), ns, ns)',
-      '    else:',
-      '      exec(compile(tree, "<python-ptc-remote>", "exec"), ns, ns)',
-      '  except Exception as exc:',
-      '    ok = False',
-      '    error_text = "".join(traceback.format_exception_only(type(exc), exc)).strip() or str(exc)',
-      'persisted = {}',
-      'for _pk, _pv in ns.items():',
-      '  if not isinstance(_pk, str) or _pk.startswith("__") or _pk in ("call_tool", "tools"):',
-      '    continue',
-      '  if not isinstance(_pv, (type(None), bool, int, float, str, list, dict)):',
-      '    continue',
-      '  try:',
-      '    json.dumps(_pv, allow_nan=False)',
-      '  except Exception:',
-      '    continue',
-      '  persisted[_pk] = _pv',
-      'tmp_path = state_path + ".tmp." + str(os.getpid())',
-      'try:',
-      '  with open(tmp_path, "w", encoding="utf-8") as _tf:',
-      '    json.dump(persisted, _tf, allow_nan=False)',
-      '  os.replace(tmp_path, state_path)',
-      'except Exception:',
-      '  pass',
-      'finally:',
-      '  try:',
-      '    if os.path.exists(tmp_path):',
-      '      os.unlink(tmp_path)',
-      '  except Exception:',
-      '    pass',
-      'payload = {"ok": ok, "stdout": stdout_buf.getvalue(), "stderr": stderr_buf.getvalue()}',
-      'if ok and result_val is not None: payload["result"] = _to_jsonable(result_val)',
-      'if not ok: payload["error"] = error_text or "Remote Python execution failed"',
-      'sys.stdout.write(result_marker + json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\\n")',
-      'sys.stdout.flush()',
-    ].join('\n');
+    const remoteScript = buildRemotePythonPtcScript({
+      stateFilePath: session.stateFilePath,
+      resultMarker,
+      code: input.code,
+      bindings: input.bindings,
+    });
 
     const res = await this.remoteSandbox.exec(
       session.remoteHandle.id,
@@ -1387,9 +1322,18 @@ export class PythonPtcKernelManager {
           error: redactLocalText(`Policy denied tool "${name}": ${decision.reason}`, extraSecrets),
         };
       }
+      let askRequest: PolicyRequest = policyRequest;
+      if (decision.updatedInput !== undefined) {
+        const applied = applyPythonPtcUpdatedInput(tool, policyRequest, decision.updatedInput, ctx, extraSecrets);
+        if (!applied.ok) {
+          return { ok: false, error: applied.error };
+        }
+        effectiveInput = applied.effectiveInput;
+        askRequest = applied.askRequest;
+      }
       if (decision.action === 'ask') {
         const approved = this.options.onPolicyAsk
-          ? await this.options.onPolicyAsk(policyRequest, decision)
+          ? await this.options.onPolicyAsk(askRequest, decision)
           : false;
         if (!approved) {
           return {
@@ -1400,16 +1344,6 @@ export class PythonPtcKernelManager {
       }
       if (decision.isolateNetwork !== undefined) {
         policyIsolateNetwork = decision.isolateNetwork;
-      }
-      if (decision.updatedInput !== undefined) {
-        const reParsed = tool.inputSchema.safeParse(decision.updatedInput);
-        if (!reParsed.success) {
-          return {
-            ok: false,
-            error: redactLocalText(`Invalid rewritten arguments for "${name}": ${reParsed.error.message}`, extraSecrets),
-          };
-        }
-        effectiveInput = reParsed.data;
       }
     }
 

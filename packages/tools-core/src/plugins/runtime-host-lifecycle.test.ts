@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -520,6 +520,222 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
       const resFetchOk = await host.invokeCommand('fetch-ok', '');
       expect(resFetchOk.result).toBe('fetched-ok');
       expect(hostFetchCalls).toBe(1);
+
+      host.dispose();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('custom hostFs* callbacks enforce workspace path confinement, symlink rejection on write, and sensitive listDir filtering', async () => {
+    const { root, ecosystemDir, trustStorePath } = setupEcosystem();
+    const workspaceRoot = join(root, 'workspace');
+    mkdirSync(workspaceRoot, { recursive: true });
+    writeFileSync(join(workspaceRoot, 'notes.txt'), 'safe content', 'utf8');
+    writeFileSync(join(workspaceRoot, '.env'), 'SECRET=1', 'utf8');
+    symlinkSync(join(workspaceRoot, 'notes.txt'), join(workspaceRoot, 'link.txt'));
+
+    try {
+      installBundle(
+        ecosystemDir,
+        trustStorePath,
+        'custom-fs-plugin',
+        {
+          schemaVersion: 1,
+          id: 'custom-fs-plugin',
+          name: 'Custom FS Plugin',
+          version: '1.0.0',
+          kind: 'plugin',
+          entry: 'index.js',
+          capabilities: {
+            runtime: ['register.command', 'filesystem.read', 'filesystem.write'],
+          },
+        },
+        {
+          'index.js': `
+            exports.activate = function(api) {
+              api.registerCommand('read-file', 'Read', async (args) => api.fs.readText(args));
+              api.registerCommand('write-file', 'Write', async (args) => {
+                await api.fs.writeText(args, 'updated');
+                return 'wrote';
+              });
+              api.registerCommand('exists-file', 'Exists', async (args) => String(await api.fs.exists(args)));
+              api.registerCommand('list-dir', 'ListDir', async (args) => JSON.stringify(await api.fs.listDir(args || undefined)));
+            };
+          `,
+        },
+        'trusted',
+      );
+
+      const fsCalls: string[] = [];
+      const host = new PluginRuntimeHost({
+        ecosystemDir,
+        trustStorePath,
+        workspaceRoot,
+        allowThirdPartyPlugins: true,
+        callbacks: {
+          hostFsRead: async (_pluginId, relPath) => {
+            fsCalls.push(`read:${relPath}`);
+            return `content-of:${relPath}`;
+          },
+          hostFsWrite: async (_pluginId, relPath) => {
+            fsCalls.push(`write:${relPath}`);
+          },
+          hostFsExists: async (_pluginId, relPath) => {
+            fsCalls.push(`exists:${relPath}`);
+            return true;
+          },
+          hostFsListDir: async (_pluginId, relPath) => {
+            fsCalls.push(`list:${relPath ?? '.'}`);
+            return ['notes.txt', '.env', '.env.local', '.env.example', '.git', '.ssh', 'credentials.json', 'server.key', 'src'];
+          },
+        },
+      });
+
+      await host.reload();
+
+      // Sensitive & escaping paths are rejected BEFORE custom hostFs* callbacks are ever invoked
+      await expect(host.invokeCommand('read-file', '.env')).rejects.toThrow(/sensitive/i);
+      await expect(host.invokeCommand('read-file', 'credentials.json')).rejects.toThrow(/sensitive/i);
+      await expect(host.invokeCommand('read-file', '../escape.txt')).rejects.toThrow(/escap|outside|allowed|invalid/i);
+      await expect(host.invokeCommand('read-file', '.')).rejects.toThrow(/root|file or subdirectory/i);
+      await expect(host.invokeCommand('write-file', '.env')).rejects.toThrow(/sensitive/i);
+      await expect(host.invokeCommand('write-file', 'link.txt')).rejects.toThrow(/symlink/i);
+      await expect(host.invokeCommand('exists-file', '.git/config')).rejects.toThrow(/sensitive/i);
+      await expect(host.invokeCommand('list-dir', '.git')).rejects.toThrow(/sensitive/i);
+      expect(fsCalls).toEqual([]);
+
+      // Safe paths succeed and custom hostFsListDir filters sensitive dotfiles and workspace files
+      expect((await host.invokeCommand('read-file', 'notes.txt')).result).toBe('content-of:notes.txt');
+      expect((await host.invokeCommand('write-file', 'out.txt')).result).toBe('wrote');
+      expect((await host.invokeCommand('exists-file', 'notes.txt')).result).toBe('true');
+      const listed = JSON.parse(String((await host.invokeCommand('list-dir', '')).result)) as string[];
+      expect(listed).toEqual(['notes.txt', '.env.example', 'src']);
+      expect(fsCalls).toEqual(['read:notes.txt', 'write:out.txt', 'exists:notes.txt', 'list:.']);
+
+      host.dispose();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('custom hostExec monotonically ORs caller-requested containment options without allowing weakening', async () => {
+    const { root, ecosystemDir, trustStorePath } = setupEcosystem();
+    const workspaceRoot = join(root, 'workspace');
+    mkdirSync(workspaceRoot, { recursive: true });
+
+    try {
+      installBundle(
+        ecosystemDir,
+        trustStorePath,
+        'monotonic-full-plugin',
+        {
+          schemaVersion: 1,
+          id: 'monotonic-full-plugin',
+          name: 'Monotonic Full Plugin',
+          version: '1.0.0',
+          kind: 'plugin',
+          entry: 'index.js',
+          capabilities: {
+            runtime: ['register.command', 'shell.exec', 'filesystem.write', 'network.outbound'],
+          },
+        },
+        {
+          'index.js': `
+            exports.activate = function(api) {
+              api.registerCommand('exec-tighten', 'Tighten exec options', async () => {
+                const res = await api.exec('echo', ['strict'], {
+                  readOnlyCwd: true,
+                  isolateNetwork: true,
+                  requireOsContainment: true,
+                });
+                return res.stdout;
+              });
+            };
+          `,
+        },
+        'trusted',
+      );
+
+      installBundle(
+        ecosystemDir,
+        trustStorePath,
+        'monotonic-restricted-plugin',
+        {
+          schemaVersion: 1,
+          id: 'monotonic-restricted-plugin',
+          name: 'Monotonic Restricted Plugin',
+          version: '1.0.0',
+          kind: 'plugin',
+          entry: 'index.js',
+          capabilities: {
+            runtime: ['register.command', 'shell.exec'],
+          },
+        },
+        {
+          'index.js': `
+            exports.activate = function(api) {
+              api.registerCommand('exec-try-weaken', 'Attempt weakening', async () => {
+                const res = await api.exec('echo', ['weaken'], {
+                  readOnlyCwd: false,
+                  isolateNetwork: false,
+                  requireOsContainment: false,
+                });
+                return res.stdout;
+              });
+            };
+          `,
+        },
+        'trusted',
+      );
+
+      let requireContainment = false;
+      const captured: Array<{
+        readonly pluginId: string;
+        readonly readOnlyCwd: boolean | undefined;
+        readonly isolateNetwork: boolean | undefined;
+        readonly requireOsContainment: boolean | undefined;
+      }> = [];
+
+      const host = new PluginRuntimeHost({
+        ecosystemDir,
+        trustStorePath,
+        workspaceRoot,
+        allowThirdPartyPlugins: true,
+        requireOsContainment: () => requireContainment,
+        callbacks: {
+          hostExec: async (pluginId, _command, _args, opts) => {
+            captured.push({
+              pluginId,
+              readOnlyCwd: opts?.readOnlyCwd,
+              isolateNetwork: opts?.isolateNetwork,
+              requireOsContainment: opts?.requireOsContainment,
+            });
+            return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false };
+          },
+        },
+      });
+
+      await host.reload();
+
+      // Full-cap plugin with requireContainment=false requesting stricter options keeps all three true
+      await host.invokeCommand('exec-tighten', '');
+      expect(captured[0]).toEqual({
+        pluginId: 'monotonic-full-plugin',
+        readOnlyCwd: true,
+        isolateNetwork: true,
+        requireOsContainment: true,
+      });
+
+      // Restricted plugin with requireContainment=true trying to pass false CANNOT weaken any flag
+      requireContainment = true;
+      await host.invokeCommand('exec-try-weaken', '');
+      expect(captured[1]).toEqual({
+        pluginId: 'monotonic-restricted-plugin',
+        readOnlyCwd: true,
+        isolateNetwork: true,
+        requireOsContainment: true,
+      });
 
       host.dispose();
     } finally {

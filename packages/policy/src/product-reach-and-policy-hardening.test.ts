@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { JudgmentPort } from '@goodvibes/judgment';
@@ -11,6 +11,7 @@ import {
   shellPathCandidateReachesHomes,
 } from './product-reach-paths.ts';
 import { extractArgPathCandidates } from './product-reach-rules.ts';
+import { inspectShellSendRecipients } from './shell-ast/index.ts';
 import {
   createClassicProtectedSourceOwner,
   createProtectedSourceOwner,
@@ -675,6 +676,181 @@ describe('product-reach, never-run, commandPrefix, non-owner, ReDoS & source-scr
           env: { HOME: homeDir },
         });
         expect(res.reachesProduct, `"${safeCmd}" must not false-positive`).toBe(false);
+      }
+    });
+  });
+
+  test('OpenSSH -P <tag> does not shadow remote host or dangerous flags across ssh/slogin/autossh and send-recipients covers ssh -P, slogin, autossh -M, and mosh', async () => {
+    await withTempWorkspace('gv-ssh-p-tag-', async (ws, homeDir) => {
+      const gvHome = join(homeDir, '.goodvibes');
+      const blockedSshPCmds = [
+        'ssh -P tag localhost',
+        'ssh -4P tag localhost',
+        'ssh -Ptag localhost',
+        'ssh -P tag 127.0.0.1',
+        'ssh -P tag -F /tmp/evil.conf user@example.com',
+        'ssh -P tag -J localhost user@example.com',
+        'ssh -P tag -I /tmp/pkcs11.so user@example.com',
+        'ssh -P tag -o ProxyCommand=id user@example.com',
+        'ssh -P tag -o HostName=127.0.0.1 alias',
+        'slogin -P tag localhost',
+        'autossh -M 0 -P tag localhost',
+      ];
+      for (const cmd of blockedSshPCmds) {
+        const res = reachesProductPastGate({
+          toolName: 'exec',
+          workspaceRoot: ws,
+          command: cmd,
+          goodvibesHomes: [gvHome],
+          env: { HOME: homeDir },
+        });
+        expect(res.reachesProduct, `"${cmd}" must be blocked by product-reach`).toBe(true);
+      }
+
+      const safeSshP = reachesProductPastGate({
+        toolName: 'exec',
+        workspaceRoot: ws,
+        command: 'ssh -P prod user@remote.example.com ls',
+        goodvibesHomes: [gvHome],
+        env: { HOME: homeDir },
+      });
+      expect(safeSshP.reachesProduct).toBe(false);
+
+      // send-recipients parity for ssh -P, slogin, autossh -M, and mosh
+      expect(inspectShellSendRecipients('ssh -P tag user@evil.example', ws).recipients).toEqual([
+        { program: 'ssh', kind: 'host', target: 'evil.example' },
+      ]);
+      expect(inspectShellSendRecipients('ssh -4P tag user@evil.example', ws).recipients).toEqual([
+        { program: 'ssh', kind: 'host', target: 'evil.example' },
+      ]);
+      expect(inspectShellSendRecipients('ssh -Ptag user@evil.example', ws).recipients).toEqual([
+        { program: 'ssh', kind: 'host', target: 'evil.example' },
+      ]);
+      expect(inspectShellSendRecipients('ssh -P tag -J jump.example user@evil.example', ws).recipients).toEqual([
+        { program: 'ssh', kind: 'host', target: 'jump.example' },
+        { program: 'ssh', kind: 'host', target: 'evil.example' },
+      ]);
+      expect(inspectShellSendRecipients('slogin -P tag user@evil.example', ws).recipients).toEqual([
+        { program: 'slogin', kind: 'host', target: 'evil.example' },
+      ]);
+      expect(inspectShellSendRecipients('autossh -M 0 user@evil.example', ws).recipients).toEqual([
+        { program: 'autossh', kind: 'host', target: 'evil.example' },
+      ]);
+      expect(inspectShellSendRecipients('autossh -M 0 -P tag -J jump.example user@evil.example', ws).recipients).toEqual([
+        { program: 'autossh', kind: 'host', target: 'jump.example' },
+        { program: 'autossh', kind: 'host', target: 'evil.example' },
+      ]);
+      expect(inspectShellSendRecipients('autossh -M0 user@evil.example', ws).recipients).toEqual([
+        { program: 'autossh', kind: 'host', target: 'evil.example' },
+      ]);
+      expect(inspectShellSendRecipients('mosh user@evil.example', ws).recipients).toEqual([
+        { program: 'mosh', kind: 'host', target: 'evil.example' },
+      ]);
+      expect(inspectShellSendRecipients('mosh -p 60001 --family=prefer-inet6 user@evil.example ls', ws).recipients).toEqual([
+        { program: 'mosh', kind: 'host', target: 'evil.example' },
+      ]);
+      const moshWithSsh = inspectShellSendRecipients('mosh --ssh="ssh -P tag -J jump.example" user@evil.example', ws);
+      expect(moshWithSsh.recipients).toEqual([
+        { program: 'mosh', kind: 'host', target: 'jump.example' },
+        { program: 'mosh', kind: 'host', target: 'evil.example' },
+      ]);
+      const moshExec = inspectShellSendRecipients('mosh --ssh="sh -c id" user@evil.example', ws);
+      expect(moshExec.recipients.some((r) => r.program === 'mosh' && r.target === 'evil.example')).toBe(true);
+      expect(moshExec.unreadReasons.length).toBeGreaterThan(0);
+      const moshClient = inspectShellSendRecipients('mosh --client=/tmp/evil user@evil.example', ws);
+      expect(moshClient.recipients.some((r) => r.program === 'mosh' && r.target === 'evil.example')).toBe(true);
+      expect(moshClient.unreadReasons.length).toBeGreaterThan(0);
+    });
+  });
+
+  test('run-by-itself detects curl --libcurl, curl -w/--write-out %output{} (including symlinks/@file/dynamic), and wget -e/--execute directives', async () => {
+    await withTempWorkspace('gv-fetch-write-out-exec-', async (ws, homeDir) => {
+      const origHome = process.env['HOME'];
+      process.env['HOME'] = homeDir;
+      try {
+        const gitHooksDir = join(ws, '.git', 'hooks');
+        mkdirSync(gitHooksDir, { recursive: true });
+        const preCommitHook = join(gitHooksDir, 'pre-commit');
+        writeFileSync(preCommitHook, '#!/bin/sh\n', 'utf8');
+        symlinkSync(preCommitHook, join(ws, 'hook_link'));
+        const bashrcTarget = join(homeDir, '.bashrc');
+
+        const gate = new PolicyGate();
+        const blockedCmds = [
+          // 1. curl --libcurl
+          `curl --libcurl ${bashrcTarget} https://example.com`,
+          `curl --libcurl=${bashrcTarget} https://example.com`,
+          'curl --libcurl hook_link https://example.com',
+          // 2. curl -w / --write-out (%output{}, %output{>>}, clustered -sw, symlinked .git/hooks/pre-commit, @file, dynamic)
+          `curl -w '%output{${bashrcTarget}}echo pwned' https://example.com`,
+          `curl -w '%output{>>${bashrcTarget}}echo pwned' https://example.com`,
+          `curl --write-out '%output{>>${bashrcTarget}}echo pwned' https://example.com`,
+          `curl --write-out='%output{>>${bashrcTarget}}echo pwned' https://example.com`,
+          `curl -sw '%output{>>${bashrcTarget}}echo pwned' https://example.com`,
+          `curl -sw'%output{>>${bashrcTarget}}echo pwned' https://example.com`,
+          "curl -w '%output{>>hook_link}#!/bin/sh' https://example.com",
+          "curl --write-out='%output{>>hook_link}#!/bin/sh' https://example.com",
+          "curl -sw'%output{>>hook_link}#!/bin/sh' https://example.com",
+          'curl -w @fmt.txt https://example.com',
+          'curl --write-out=@fmt.txt https://example.com',
+          'curl -w "$FMT" https://example.com',
+          'curl --write-out="$FMT" https://example.com',
+          // 3. wget -e / --execute (separate, =, abbreviated --ex..., clustered -qe..., all 8 directive keys, dynamic)
+          `wget -e output_document=${bashrcTarget} https://example.com`,
+          `wget -e 'output-document = ${bashrcTarget}' https://example.com`,
+          `wget --execute=logfile=${bashrcTarget} https://example.com`,
+          `wget --execute "log_file=${bashrcTarget}" https://example.com`,
+          `wget --ex append_output=${bashrcTarget} https://example.com`,
+          `wget --exe=save_cookies=${bashrcTarget} https://example.com`,
+          `wget -qe hsts_file=${bashrcTarget} https://example.com`,
+          `wget -qerejected_log=${bashrcTarget} https://example.com`,
+          `wget -e warc_file=${bashrcTarget} https://example.com`,
+          `wget -e dir_prefix=${homeDir} https://example.com/.bashrc`,
+          `wget -e dir_prefix=${gitHooksDir} https://example.com/pre-commit`,
+          'wget -e output_document=hook_link https://example.com',
+          'wget --spider -e logfile=hook_link https://example.com',
+          'wget -e "$WGET_CMD" https://example.com',
+          'wget --execute="$WGET_CMD" https://example.com',
+          'wget -qe"$WGET_CMD" https://example.com',
+          // 4. ssh -P tag -E write target
+          `ssh -P tag -E ${bashrcTarget} user@example.com`,
+          `autossh -M 0 -P tag -E ${bashrcTarget} user@example.com`,
+        ];
+
+        for (const cmd of blockedCmds) {
+          const res = await gate.evaluate({
+            sessionId: 'sess_fetch_write_directives',
+            workspaceRoot: ws,
+            toolName: 'exec',
+            riskClass: 'exec',
+            summary: cmd,
+            command: cmd,
+            mode: 'just-vibes',
+          });
+          expect(res.action, `fetch write command "${cmd}" must require approval`).toBe('ask');
+        }
+
+        // Benign curl -w and wget -e must remain allowed
+        for (const safeCmd of [
+          "curl -w '%{http_code}\\n' https://example.com",
+          'curl -sw "%{size_download}" https://example.com',
+          'wget -e robots=off -O - https://example.com',
+          'wget --execute=quiet=on -O - https://example.com',
+        ]) {
+          const res = await gate.evaluate({
+            sessionId: 'sess_fetch_write_directives_safe',
+            workspaceRoot: ws,
+            toolName: 'exec',
+            riskClass: 'exec',
+            summary: safeCmd,
+            command: safeCmd,
+            mode: 'just-vibes',
+          });
+          expect(res.action, `benign command "${safeCmd}" must remain allowed`).toBe('allow');
+        }
+      } finally {
+        if (origHome === undefined) delete process.env['HOME'];
+        else process.env['HOME'] = origHome;
       }
     });
   });

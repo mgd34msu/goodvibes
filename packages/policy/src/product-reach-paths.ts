@@ -9,6 +9,7 @@ import {
   shellGlobMatches,
   stripRedirectFdPrefix,
 } from './shell-ast/tokenizer.ts';
+import { SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-recipients.ts';
 import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
 
 export type TurnInputParty =
@@ -307,9 +308,7 @@ export const SYSTEM_PROGRAM_FOLDERS: readonly string[] = ['/usr/', '/bin/', '/sb
 export const MOSH_VALUE_LONG_OPTIONS = new Set([
   '--port', '--bind-server', '--family', '--predict', '--experimental-remote-ip',
 ]);
-export const SSH_VALUE_FLAGS = new Set([
-  'B', 'b', 'c', 'D', 'E', 'e', 'I', 'i', 'L', 'l', 'm', 'O', 'p', 'Q', 'R', 'S', 'W', 'w',
-]);
+export const SSH_VALUE_FLAGS: ReadonlySet<string> = SSH_VALUE_FLAG_CHARS;
 export const SCP_VALUE_FLAGS = new Set(['c', 'i', 'l', 'P', 'X']);
 export const SFTP_VALUE_FLAGS = new Set(['B', 'b', 'c', 'i', 'l', 'P', 'R', 's', 'X']);
 export const RSYNC_OTHER_SHORT_VALUE_FLAGS = new Set(['B', 'f', 'M', 'T']);

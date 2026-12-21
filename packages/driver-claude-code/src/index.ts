@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
+import type { DriverStatusRecord } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   buildClaudeHarnessEnv,
@@ -10,16 +10,12 @@ import {
   buildNonOwnerPartyEnv,
   createStderrRingBuffer,
   drainStream,
-  evaluateReadOnlyWorkspaceRootDeny,
-  extractHarnessApprovalTargets,
   formatHandoffPrefix,
-  hasHarnessWritePayload,
   isNonOwnerTurn,
   isRateLimitOrQuotaError,
   NdjsonLineBuffer,
   partitionWorkspaceBinds,
   redactLocalText,
-  resolveEffectiveHarnessRiskClass,
   resolveEffectiveTurnInputParty,
   resolveHarnessBinary,
   resolveHarnessSandboxBinds,
@@ -37,6 +33,11 @@ import {
   type DriverUsageWindow,
 } from '@goodvibes/driver-core';
 import { spawnContainedProcess, stopChildGracefully, type SpawnSandboxPolicy } from '@goodvibes/sandbox';
+import {
+  asPlainRecord,
+  evaluateClaudeCanUseToolRequest,
+  validateClaudeUpdatedToolInput,
+} from './approval-guard.ts';
 import {
   checkClaudeAuthStatus,
   ClaudeAuthFlowManager,
@@ -121,7 +122,7 @@ function sanitizeDriverErrorText(raw: unknown): string {
 }
 
 function asRecord(v: unknown): Record<string, unknown> | null {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  return asPlainRecord(v);
 }
 
 function getEnvCaseInsensitive(
@@ -245,16 +246,6 @@ export function buildClaudeCodeEnv(
     claudeConfigDir: configDir,
     ...(extraOverrides ? { extraOverrides } : {}),
   });
-}
-
-function extractTargetPathsFromToolInput(toolInput: Record<string, unknown>): string[] {
-  const out: string[] = [];
-  for (const key of ['file_path', 'filePath', 'path', 'target', 'old_path', 'new_path', 'notebook_path']) {
-    if (typeof toolInput[key] === 'string' && toolInput[key]!.trim()) {
-      out.push(toolInput[key]!.trim());
-    }
-  }
-  return out;
 }
 
 /**
@@ -841,58 +832,16 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         const subtype = String(req['subtype'] ?? '');
         if (subtype === 'can_use_tool') {
           const toolName = String(req['tool_name'] ?? 'tool');
-          const rawInputUnknown = req['input'];
-          const parsedInput = asRecord(rawInputUnknown);
-          const toolInput = parsedInput ?? {};
-          const lowerTool = toolName.toLowerCase();
-          const isMcpTool =
-            lowerTool.startsWith('mcp__')
-            || lowerTool.startsWith('mcp:')
-            || lowerTool.startsWith('mcp/');
-          const isReadOnly = /^(?:read|glob|grep|ls|find)$/.test(lowerTool);
-          const isNetwork = lowerTool === 'websearch' || lowerTool === 'webfetch';
-          const isBuiltinShellTool =
-            !isMcpTool
-            && /^(?:bash|sh|shell|exec|execute|command|terminal|run_command|execute_command|command[_-]?exec(?:ution)?|bash_tool)$/.test(lowerTool);
-          const baseRiskClass: 'exec' | 'read' | 'write' | 'network' =
-            isBuiltinShellTool
-              ? 'exec'
-              : isNetwork
-                ? 'network'
-                : isReadOnly
-                  ? 'read'
-                  : 'write';
-          const extracted = extractHarnessApprovalTargets({
+          const initialEval = evaluateClaudeCanUseToolRequest({
+            requestId,
             toolName,
-            riskClass: baseRiskClass,
-            rawInput: toolInput,
+            rawInputUnknown: req['input'],
+            isNonOwnerSession,
+            isPlanMode,
+            readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots,
+            workspaceRoot: sessionOpts.cwd,
           });
-          let unverifiableReason = extracted.unverifiableReason;
-          if (rawInputUnknown !== undefined && !parsedInput) {
-            unverifiableReason = 'Claude can_use_tool input is not a plain object';
-          }
-          const targetPaths = [...new Set([...extracted.targetPaths, ...extractTargetPathsFromToolInput(toolInput)])];
-          const cmd = extracted.primaryCommand;
-          // Never clobber 'write' or 'network' down to 'exec', and always elevate write-bearing payloads to 'write'.
-          const carriesWritePayload = hasHarnessWritePayload(rawInputUnknown);
-          const riskClass: RiskClass = resolveEffectiveHarnessRiskClass(
-            baseRiskClass,
-            extracted.commands.length > 0,
-            carriesWritePayload,
-          );
-          const approvalReq = {
-            callId: requestId,
-            toolName,
-            riskClass,
-            kind: (riskClass === 'exec' ? 'command' : (riskClass === 'write' && (targetPaths.length > 0 || carriesWritePayload)) ? 'file-change' : 'tool') as 'command' | 'file-change' | 'tool',
-            summary: cmd
-              ? `Claude ${redactLocalText(toolName).slice(0, 60)}: ${redactLocalText(cmd).slice(0, 80)}`
-              : `Claude ${redactLocalText(toolName).slice(0, 60)}${targetPaths[0] ? ` ${redactLocalText(targetPaths[0]).slice(0, 120)}` : ''}`,
-            command: cmd,
-            ...(targetPaths.length > 0 ? { targetPaths } : {}),
-            rawInput: extracted.normalizedRawInput ?? toolInput,
-            ...(unverifiableReason ? { unverifiableReason } : {}),
-          };
+          const { baseRiskClass, toolInput, approvalReq, driverHardDeny, hardDenyReason } = initialEval;
           const turnRef = proc === child && !hasPendingAbortedResults() && activeTurn?.child === child ? activeTurn : null;
           const approvalSignal = turnRef
             ? AbortSignal.any([turnRef.signal, turnRef.turnAbort.signal, childAbort.signal, sessionAbort.signal])
@@ -906,35 +855,29 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             let effectiveToolInput: Record<string, unknown> = toolInput;
             // Belt-and-suspenders: guarantee THIS child's MCP config is scrubbed before any tool is ever allowed
             scrubChildMcpFile();
-            const roDenyReason = evaluateReadOnlyWorkspaceRootDeny({
-              readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots,
-              workspaceRoot: sessionOpts.cwd,
-              toolName,
-              riskClass,
-              kind: approvalReq.kind,
-              targetPaths,
-              rawInput: approvalReq.rawInput,
-              carriesWritePayload,
-            });
-            const driverHardDeny =
-              (isNonOwnerSession && (riskClass !== 'read' || Boolean(unverifiableReason)))
-              || (isPlanMode && ((riskClass !== 'read' && riskClass !== 'exec') || Boolean(unverifiableReason)))
-              || Boolean(roDenyReason);
             if (driverHardDeny) {
-              denyReason = unverifiableReason
-                ? `Blocked unverifiable tool input: ${unverifiableReason}`
-                : isNonOwnerSession
-                  ? 'Non-owner session is strictly read-only'
-                  : isPlanMode && riskClass !== 'read' && riskClass !== 'exec'
-                    ? 'Plan mode is strictly read-only'
-                    : (roDenyReason ?? 'Blocked by readOnlyWorkspaceRoots');
+              denyReason = hardDenyReason;
             } else if (turnRef && !hasPendingAbortedResults() && !approvalSignal.aborted && !closed) {
               try {
                 if (turnRef.callbacks.onApprovalDetailed) {
                   const outcome = await turnRef.callbacks.onApprovalDetailed(approvalWithSignal, approvalSignal);
                   approved = outcome.approved;
-                  if (approved && outcome.updatedInput) {
-                    effectiveToolInput = outcome.updatedInput;
+                  if (approved && outcome.updatedInput !== undefined) {
+                    const postUpdate = validateClaudeUpdatedToolInput({
+                      toolName,
+                      baseRiskClass,
+                      updatedInput: outcome.updatedInput,
+                      isNonOwnerSession,
+                      isPlanMode,
+                      readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots,
+                      workspaceRoot: sessionOpts.cwd,
+                    });
+                    if (!postUpdate.ok) {
+                      approved = false;
+                      denyReason = postUpdate.denyReason;
+                    } else {
+                      effectiveToolInput = postUpdate.effectiveToolInput;
+                    }
                   } else if (!approved) {
                     if (typeof outcome.reason === 'string' && outcome.reason.trim()) {
                       denyReason = redactLocalText(outcome.reason.trim());

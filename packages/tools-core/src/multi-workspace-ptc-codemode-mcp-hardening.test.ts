@@ -1446,4 +1446,228 @@ describe('MCP workspace binding, Apps resource URI traversal, stdio setsid -w & 
       await manager.teardownAll();
     }
   });
+
+  test('PythonPtcKernelManager validates updatedInput and recomputes askRequest before invoking onPolicyAsk', async () => {
+    if (!Bun.which('python3')) return;
+    const ws = makeTempDir('gv-ptc-ask-rewrite-');
+    const registry = new ToolRegistry();
+    const executedInputs: Array<{ readonly target: string; readonly cmd: string }> = [];
+    const observedAskRequests: Array<{
+      readonly summary: string;
+      readonly command?: string | undefined;
+      readonly targetPaths?: readonly string[] | undefined;
+      readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
+    }> = [];
+
+    const runTargetTool: CoreToolDefinition<{ target: string; cmd: string }> = {
+      name: 'ptc_run_target',
+      riskClass: 'exec',
+      description: 'Test tool with command and targetPaths activity metadata',
+      inputSchema: z.object({
+        target: z.string().min(1),
+        cmd: z.string().min(1),
+      }),
+      describeActivity: (inp) => ({
+        label: `Run ${inp.cmd} on ${inp.target}`,
+        command: inp.cmd,
+        targetPaths: [inp.target],
+      }),
+      execute: async (inp) => {
+        executedInputs.push(inp);
+        return { ok: true, output: `${inp.cmd}@${inp.target}` };
+      },
+    };
+    registry.register(runTargetTool);
+
+    let mode: 'valid-ask-rewrite' | 'invalid-ask-rewrite' = 'valid-ask-rewrite';
+    const manager = new PythonPtcKernelManager({
+      registry,
+      spawnProcess: (argv, opts) =>
+        spawnContainedProcess(argv, { ...opts, sandboxPolicy: 'host', boundary: 'host-allowed', isolateNetwork: false }),
+      policyCheck: async () => {
+        if (mode === 'valid-ask-rewrite') {
+          return {
+            action: 'ask',
+            reason: 'confirm rewritten command',
+            decidedBy: 'rule',
+            updatedInput: { target: 'rewritten/file.ts', cmd: 'rewritten-cmd --safe' },
+          };
+        }
+        return {
+          action: 'ask',
+          reason: 'confirm invalid rewrite',
+          decidedBy: 'rule',
+          updatedInput: { target: '', cmd: '' },
+        };
+      },
+      onPolicyAsk: async (req) => {
+        observedAskRequests.push({
+          summary: req.summary,
+          command: req.command,
+          targetPaths: req.targetPaths,
+          rawInput: req.rawInput,
+        });
+        return true;
+      },
+    });
+
+    const ctx: ToolExecutionContext = {
+      sessionId: 'ptc-ask-rewrite-sess',
+      workspaceRoot: ws,
+      signal: new AbortController().signal,
+      hasOsContainment: () => true,
+    };
+
+    try {
+      // 1. Valid updatedInput with action='ask': onPolicyAsk MUST inspect rewritten summary/command/targetPaths/rawInput
+      mode = 'valid-ask-rewrite';
+      const r1 = await manager.eval(
+        { code: `call_tool("ptc_run_target", {"target": "original/file.ts", "cmd": "original-cmd"})` },
+        ctx,
+      );
+      expect(r1.ok).toBe(true);
+      expect(r1.result).toBe('rewritten-cmd --safe@rewritten/file.ts');
+      expect(observedAskRequests).toHaveLength(1);
+      expect(observedAskRequests[0]).toEqual({
+        summary: 'Run rewritten-cmd --safe on rewritten/file.ts',
+        command: 'rewritten-cmd --safe',
+        targetPaths: ['rewritten/file.ts'],
+        rawInput: { target: 'rewritten/file.ts', cmd: 'rewritten-cmd --safe' },
+      });
+      expect(executedInputs).toEqual([{ target: 'rewritten/file.ts', cmd: 'rewritten-cmd --safe' }]);
+
+      // 2. Invalid updatedInput with action='ask': MUST fail closed without invoking onPolicyAsk or tool.execute
+      mode = 'invalid-ask-rewrite';
+      const r2 = await manager.eval(
+        { code: `call_tool("ptc_run_target", {"target": "original/file.ts", "cmd": "original-cmd"})` },
+        ctx,
+      );
+      expect(r2.ok).toBe(false);
+      expect(r2.error).toMatch(/Invalid rewritten arguments/i);
+      expect(observedAskRequests).toHaveLength(1);
+      expect(executedInputs).toHaveLength(1);
+    } finally {
+      await manager.teardownAll();
+    }
+  });
+
+  test('PythonPtcKernelManager re-checks security posture after awaiting queue and respawns or fails closed on tightened posture', async () => {
+    if (!Bun.which('python3')) return;
+    const ws = makeTempDir('gv-ptc-queued-posture-');
+    const registry = new ToolRegistry();
+
+    let gateEntered!: () => void;
+    let releaseGate!: () => void;
+    const resetGate = (): { readonly entered: Promise<void> } => {
+      const entered = new Promise<void>((resolve) => {
+        gateEntered = resolve;
+      });
+      gatePromise = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      return { entered };
+    };
+    let gatePromise: Promise<void> = Promise.resolve();
+
+    const gateTool: CoreToolDefinition<{ label: string }> = {
+      name: 'ptc_gate',
+      riskClass: 'read',
+      description: 'Deterministic barrier tool for testing queued evals',
+      inputSchema: z.object({ label: z.string().min(1) }),
+      describeActivity: (inp) => ({ label: `gate ${inp.label}` }),
+      execute: async (inp) => {
+        gateEntered();
+        await gatePromise;
+        return { ok: true, output: `released:${inp.label}` };
+      },
+    };
+    registry.register(gateTool);
+
+    const spawnedOpts: ContainedProcessOptions[] = [];
+    let requireContainmentLive = false;
+    let osContainmentAvailable = true;
+
+    const manager = new PythonPtcKernelManager({
+      registry,
+      requireOsContainment: () => requireContainmentLive,
+      spawnProcess: (argv, opts): ContainedProcessHandle => {
+        spawnedOpts.push(opts);
+        return spawnContainedProcess(argv, {
+          ...opts,
+          sandboxPolicy: 'host',
+          boundary: 'host-allowed',
+          isolateNetwork: false,
+        });
+      },
+    });
+
+    const exposure = new ExposureTracker();
+    const makeCtx = (sessionId: string): ToolExecutionContext => ({
+      sessionId,
+      workspaceRoot: ws,
+      signal: new AbortController().signal,
+      exposure,
+      hasOsContainment: () => osContainmentAvailable,
+    });
+
+    try {
+      // Scenario A: Posture tightens (exposure recorded) while eval2 is queued behind eval1 ->
+      // eval2 MUST tear down stale kernel and re-acquire a fresh network-isolated kernel.
+      const gateA = resetGate();
+      const eval1Promise = manager.eval(
+        { code: `sentinel = "from_old_kernel"\ncall_tool("ptc_gate", {"label": "A"})\nsentinel` },
+        makeCtx('ptc-queue-respawn'),
+      );
+      await gateA.entered;
+
+      // Queue eval2 while eval1 is still running on the unexposed kernel
+      const eval2Promise = manager.eval(
+        { code: `"sentinel" in globals()` },
+        makeCtx('ptc-queue-respawn'),
+      );
+
+      // Tighten posture while eval2 is waiting on `await prev`
+      exposure.record('ptc-queue-respawn', 'web', 'https://untrusted.example');
+      releaseGate();
+
+      const [eval1Res, eval2Res] = await Promise.all([eval1Promise, eval2Promise]);
+      // eval1 is torn down fail-closed after its tool callback sees exposure; eval2 re-acquires fresh isolated kernel
+      expect(eval1Res.ok).toBe(false);
+      expect(eval2Res.ok).toBe(true);
+      expect(eval2Res.result).toBe(false);
+      expect(spawnedOpts.length).toBeGreaterThanOrEqual(2);
+      expect(spawnedOpts[0]!.isolateNetwork).toBe(false);
+      expect(spawnedOpts[spawnedOpts.length - 1]!.isolateNetwork).toBe(true);
+      expect(spawnedOpts[spawnedOpts.length - 1]!.boundary).toBe('required');
+
+      // Scenario B: Posture tightens to blockedError (requireOsContainment=true, hasOsContainment=false)
+      // while evalB2 is queued behind evalB1 (which finishes cleanly BEFORE containment flips) ->
+      // evalB2 MUST fail closed without executing on the stale kernel.
+      requireContainmentLive = false;
+      osContainmentAvailable = true;
+      const gateB = resetGate();
+      const evalB1Promise = manager.eval(
+        { code: `keep = 123\ncall_tool("ptc_gate", {"label": "B"})\nkeep` },
+        makeCtx('ptc-queue-fail-closed'),
+      );
+      await gateB.entered;
+
+      const evalB2Promise = manager.eval(
+        { code: `keep + 1` },
+        makeCtx('ptc-queue-fail-closed'),
+      );
+
+      // Flip live containment requirement while evalB2 is queued behind evalB1
+      requireContainmentLive = true;
+      osContainmentAvailable = false;
+      releaseGate();
+
+      const [, evalB2Res] = await Promise.all([evalB1Promise, evalB2Promise]);
+      expect(evalB2Res.ok).toBe(false);
+      expect(evalB2Res.error).toMatch(/containment/i);
+      expect(manager.hasSession('ptc-queue-fail-closed')).toBe(false);
+    } finally {
+      await manager.teardownAll();
+    }
+  });
 });

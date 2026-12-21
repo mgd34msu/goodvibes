@@ -409,11 +409,12 @@ export class ExternalProtocolsHandler {
     readonly liveAuth: ResolvedRequestAuth;
     readonly isInactive: () => boolean;
     readonly onRevoke: () => void;
+    readonly authorizePrincipal?: ((principal: AuthPrincipal) => boolean) | undefined;
   }): {
     readonly clientHandle: ActiveSseClient;
     readonly revalidate: () => AuthPrincipal | null;
   } {
-    const { req, liveAuth, isInactive, onRevoke } = input;
+    const { req, liveAuth, isInactive, onRevoke, authorizePrincipal } = input;
     const presentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
     let currentPrincipal: AuthPrincipal = liveAuth.principal;
 
@@ -433,6 +434,10 @@ export class ExternalProtocolsHandler {
         return null;
       }
       if (presentedRelayCode && !this.daemon.auth.isPresentedRelayCodeActive(presentedRelayCode)) {
+        onRevoke();
+        return null;
+      }
+      if (authorizePrincipal && !authorizePrincipal(liveNow)) {
         onRevoke();
         return null;
       }
@@ -462,6 +467,7 @@ export class ExternalProtocolsHandler {
     readonly req: Request;
     readonly helpers: HttpRequestHelpers;
     readonly liveAuth: ResolvedRequestAuth;
+    readonly authorizePrincipal?: ((principal: AuthPrincipal) => boolean) | undefined;
     readonly run: (ctx: {
       readonly signal: AbortSignal;
       readonly revalidate: () => AuthPrincipal | null;
@@ -469,7 +475,7 @@ export class ExternalProtocolsHandler {
       readonly closeNormal: (trailingLine?: string) => void;
     }) => void;
   }): Response {
-    const { req, helpers, liveAuth, run } = input;
+    const { req, helpers, liveAuth, authorizePrincipal, run } = input;
     const encoder = new TextEncoder();
     let abortAndClose: () => void = () => {};
 
@@ -506,6 +512,7 @@ export class ExternalProtocolsHandler {
           liveAuth,
           isInactive: () => closed || req.signal.aborted || streamAbort.signal.aborted,
           onRevoke: abortAndClose,
+          authorizePrincipal,
         });
 
         const sendJson = (payload: Record<string, unknown>): boolean => {
@@ -589,6 +596,7 @@ export class ExternalProtocolsHandler {
     const authAbort = new AbortController();
     const combinedSignal = AbortSignal.any([req.signal, authAbort.signal]);
     let revoked = false;
+    let scopeLost = false;
     let cleaned = false;
 
     const cleanup = (): void => {
@@ -611,6 +619,11 @@ export class ExternalProtocolsHandler {
       liveAuth,
       isInactive: () => revoked || authAbort.signal.aborted,
       onRevoke: revokeAndAbort,
+      authorizePrincipal: (p) => {
+        const ok = this.canStartTurns(p) && this.canReadSession(p, sessionId);
+        if (!ok) scopeLost = true;
+        return ok;
+      },
     });
 
     const unauthorizedResponse = (): Response =>
@@ -637,24 +650,18 @@ export class ExternalProtocolsHandler {
     let outcome: TurnCompletionOutcome;
     try {
       const prePrincipal = revalidate();
-      if (!prePrincipal) return { ok: false, response: unauthorizedResponse() };
-      if (!this.canStartTurns(prePrincipal) || !this.canReadSession(prePrincipal, sessionId)) {
-        return { ok: false, response: forbiddenResponse() };
-      }
+      if (!prePrincipal) return { ok: false, response: scopeLost ? forbiddenResponse() : unauthorizedResponse() };
       outcome = await this.executeTurnAndAwait(sessionId, prompt, isNonOwner, combinedSignal);
     } finally {
       cleanup();
     }
 
-    if (revoked) return { ok: false, response: unauthorizedResponse() };
+    if (revoked) return { ok: false, response: scopeLost ? forbiddenResponse() : unauthorizedResponse() };
     if (req.signal.aborted) {
       return { ok: false, response: helpers.withCors(new Response('Client Closed Request', { status: 499 })) };
     }
     const postPrincipal = revalidate();
-    if (!postPrincipal) return { ok: false, response: unauthorizedResponse() };
-    if (!this.canStartTurns(postPrincipal) || !this.canReadSession(postPrincipal, sessionId)) {
-      return { ok: false, response: forbiddenResponse() };
-    }
+    if (!postPrincipal) return { ok: false, response: scopeLost ? forbiddenResponse() : unauthorizedResponse() };
     return { ok: true, outcome, principal: postPrincipal };
   }
 
@@ -859,6 +866,7 @@ export class ExternalProtocolsHandler {
         req,
         helpers,
         liveAuth,
+        authorizePrincipal: (p) => this.canStartTurns(p) && this.canReadSession(p, session.id),
         run: ({ signal, revalidate, sendJson, closeNormal }) => {
           sendJson({
             id: completionId,
@@ -1101,7 +1109,12 @@ export class ExternalProtocolsHandler {
 
     return requestPrincipalStorage.run(auth.principal, async () => {
     if (pathname.startsWith('/v1/runs/') && req.method === 'GET') {
-      const runId = decodeURIComponent(pathname.slice('/v1/runs/'.length)).trim();
+      let runId: string;
+      try {
+        runId = decodeURIComponent(pathname.slice('/v1/runs/'.length)).trim();
+      } catch {
+        return helpers.withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'Malformed run id' }, { status: 400 }));
+      }
       const run = this.runsById.get(runId);
       if (!run) {
         return helpers.withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `Run not found: ${runId}` }, { status: 404 }));
@@ -1357,6 +1370,7 @@ export class ExternalProtocolsHandler {
           req,
           helpers,
           liveAuth,
+          authorizePrincipal: (p) => this.canStartTurns(p) && this.canReadSession(p, session.id),
           run: ({ signal, revalidate, sendJson, closeNormal }) => {
             sendJson({
               jsonrpc: '2.0',
@@ -1392,12 +1406,18 @@ export class ExternalProtocolsHandler {
                 });
               },
             ).then((outcome) => {
+              const activePrincipal = revalidate();
+              if (!activePrincipal) {
+                task.status = 'canceled';
+                task.output = undefined;
+                task.error = undefined;
+                task.updatedAt = this.daemon.clockNow();
+                return;
+              }
               task.status = outcome.status;
               task.output = outcome.content;
               task.error = outcome.error;
               task.updatedAt = this.daemon.clockNow();
-              const activePrincipal = revalidate();
-              if (!activePrincipal) return;
               const safeFinal = this.redactForExternal(outcome.content, activePrincipal);
               sendJson({
                 jsonrpc: '2.0',

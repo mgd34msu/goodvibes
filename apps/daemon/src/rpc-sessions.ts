@@ -9,7 +9,6 @@ import {
   AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
   DriverIdSchema,
-  getAutonomyLevelSpec,
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
@@ -48,14 +47,13 @@ import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
   deleteSessionCeiling,
-  intersectAutonomyLevels,
   intersectPermissionModes,
   isAdminPrincipal,
+  isNonOwnerTurnPrincipal,
   isPeerPrincipal,
   isPrincipalAllowedProject,
   isPrincipalAllowedSession,
   isRestrictedDevicePrincipal,
-  readSessionCeiling,
   reclampSessionCeilingForLiveGlobal,
   requestPrincipalStorage,
   sanitizeSessionDetailForPrincipal,
@@ -64,10 +62,13 @@ import {
   toPrincipalKey,
   validateWorkspacePath,
   withKeyedLock,
-  writeSessionCeiling,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { applyNonOwnerPostureAndReclamp, applyNonOwnerSessionInputPosture } from './non-owner-posture.ts';
+import {
+  applyNonOwnerPostureAndReclamp,
+  applyNonOwnerSessionInputPosture,
+  intersectAndWriteNonOwnerSessionCeiling,
+} from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
@@ -360,13 +361,24 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           );
         }
         const previous = engine.getSessionOverrides(p.sessionId);
+        const preservedOtherParty =
+          previous?.turnInputParty?.party === 'other' ? previous.turnInputParty : undefined;
+        const isNonOwnerSession = daemon.isPeerExposed(p.sessionId) || preservedOtherParty !== undefined;
         let deletedCeiling = false;
         if (p.clear) {
-          engine.setSessionOverrides(p.sessionId, undefined);
-          if (!daemon.isPeerExposed(p.sessionId)) {
+          if (isNonOwnerSession) {
+            intersectAndWriteNonOwnerSessionCeiling(sink, p.sessionId, {
+              previousMode: previous?.permissionMode,
+              previousAutonomy: previous?.autonomyLevel,
+            });
+          } else {
             deleteSessionCeiling(sink, p.sessionId);
             deletedCeiling = true;
           }
+          engine.setSessionOverrides(
+            p.sessionId,
+            preservedOtherParty ? { turnInputParty: preservedOtherParty } : undefined,
+          );
         } else {
           const base = p.replace ? {} : (previous ?? {});
           const effectiveMode = p.permissionMode !== undefined
@@ -381,55 +393,32 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
               : undefined;
           const next = {
             ...base,
+            ...(preservedOtherParty ? { turnInputParty: preservedOtherParty } : {}),
             ...(effectiveMode !== undefined ? { permissionMode: effectiveMode } : {}),
             ...(effectiveAutonomy !== undefined ? { autonomyLevel: effectiveAutonomy } : {}),
             ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
             ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
           };
           engine.setSessionOverrides(p.sessionId, Object.keys(next).length > 0 ? next : undefined);
-          // Admin explicit permissionMode/autonomyLevel overrides replace non-peer ceilings,
-          // and intersect preserved peer-exposed ceilings strictly downward (never widening above peer ceiling).
-          if (
-            (effectiveMode !== undefined || effectiveAutonomy !== undefined)
-            && !daemon.isPeerExposed(p.sessionId)
-          ) {
+          // Owner explicit permissionMode/autonomyLevel overrides replace non-tainted owner ceilings,
+          // and intersect non-owner/peer-exposed ceilings strictly downward (never deleting or widening).
+          if ((effectiveMode !== undefined || effectiveAutonomy !== undefined) && !isNonOwnerSession) {
             deleteSessionCeiling(sink, p.sessionId);
             deletedCeiling = true;
-          } else if (effectiveMode !== undefined || effectiveAutonomy !== undefined) {
-            const existingCeiling = readSessionCeiling(sink, p.sessionId);
-            const nextPermCeiling =
-              effectiveMode !== undefined
-                ? (existingCeiling?.permissionCeiling !== undefined
-                    ? intersectPermissionModes(existingCeiling.permissionCeiling, effectiveMode)
-                    : effectiveMode)
-                : existingCeiling?.permissionCeiling;
-            let nextAutonomyCeiling =
-              effectiveAutonomy !== undefined
-                ? (existingCeiling?.autonomyCeiling !== undefined
-                    ? intersectAutonomyLevels(existingCeiling.autonomyCeiling, effectiveAutonomy)
-                    : effectiveAutonomy)
-                : existingCeiling?.autonomyCeiling;
-            if (
-              nextPermCeiling !== undefined
-              && nextAutonomyCeiling !== undefined
-              && autonomyLevelToPermissionMode(nextAutonomyCeiling) !== nextPermCeiling
-            ) {
-              const modeAutonomy = permissionModeToAutonomyLevel(nextPermCeiling);
-              if (getAutonomyLevelSpec(modeAutonomy).index < getAutonomyLevelSpec(nextAutonomyCeiling).index) {
-                nextAutonomyCeiling = modeAutonomy;
-              }
-            }
-            writeSessionCeiling(sink, p.sessionId, {
-              ...(nextPermCeiling !== undefined ? { permissionCeiling: nextPermCeiling } : {}),
-              ...(nextAutonomyCeiling !== undefined ? { autonomyCeiling: nextAutonomyCeiling } : {}),
+          } else if (isNonOwnerSession) {
+            intersectAndWriteNonOwnerSessionCeiling(sink, p.sessionId, {
+              effectiveMode,
+              effectiveAutonomy,
+              previousMode: previous?.permissionMode,
+              previousAutonomy: previous?.autonomyLevel,
             });
           }
         }
         if (!deletedCeiling) {
-          reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
+          reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, isNonOwnerSession);
         }
-        // Evict any cached DriverSession synchronously inside the lock, then await slow stop() outside
-        // the lock so concurrent `turn.send` calls see the persisted overrides immediately without deadlocking.
+        // Evict any cached DriverSession synchronously inside the lock, then await slow stop() + nativeDriver
+        // eviction outside the lock so concurrent `turn.send` calls see persisted overrides immediately.
         const active = activeDriverSessions.get(p.sessionId);
         if (active) {
           activeDriverSessions.delete(p.sessionId);
@@ -440,6 +429,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (evictedDriver) {
         await evictedDriver.session.stop().catch(() => {});
       }
+      await nativeDriver?.evictSession(p.sessionId).catch(() => {});
       return result;
     },
   });
@@ -2258,25 +2248,41 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (batch.length > 0) {
         sink.commit(batch);
       }
-      const isUntrustedCaller = isPeerCaller || isRestrictedDevicePrincipal(caller);
-      if (isUntrustedCaller) {
-        const callerOriginId = caller?.kind === 'device' ? caller.deviceId : p.sourceSessionId;
-        const originPrefix = isPeerCaller ? 'peer-handoff' : 'device-handoff';
-        if (isPeerCaller) {
-          daemon.markPeerExposed(created.id);
-        }
-        exposure.record(created.id, 'mcp', `${originPrefix}:${callerOriginId}`);
-        // Pass unsliced combined handoff text (including diffSummary) so UntrustedContentLedger
-        // preserves `incomplete = true` when the payload exceeds 40 KB and tracks diff content too.
-        const combinedHandoffText = [
-          ...p.messages.map((m) => m.content),
-          ...(diffSummaryForTaint ? [diffSummaryForTaint] : []),
-        ].join('\n');
-        if (combinedHandoffText) {
-          policy.taintLedger.recordRead(created.id, 'mcp', `${originPrefix}:${callerOriginId}`, combinedHandoffText);
-        }
+      const isUntrustedCaller =
+        isPeerCaller || isRestrictedDevicePrincipal(caller) || isNonOwnerTurnPrincipal(caller);
+      const callerOriginId =
+        caller?.kind === 'device'
+          ? caller.deviceId
+          : caller?.kind === 'user'
+            ? caller.userId
+            : p.sourceSessionId;
+      const originPrefix = isPeerCaller ? 'peer-handoff' : isUntrustedCaller ? 'device-handoff' : 'handoff';
+      if (isPeerCaller) {
+        daemon.markPeerExposed(created.id);
       }
-      daemon.narrowSessionCeiling(created.id);
+      // Unconditionally record exposure, taint, and `jev-decides` ceiling on arrived handoff sessions.
+      exposure.record(created.id, 'mcp', `${originPrefix}:${callerOriginId}`);
+      const combinedHandoffText = [
+        ...p.messages.map((m) => m.content),
+        ...(diffSummaryForTaint ? [diffSummaryForTaint] : []),
+      ].join('\n');
+      if (combinedHandoffText) {
+        policy.taintLedger.recordRead(created.id, 'mcp', `${originPrefix}:${callerOriginId}`, combinedHandoffText);
+      }
+      const hostMode = policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'));
+      daemon.narrowSessionCeiling(created.id, undefined, {
+        permissionMode: intersectPermissionModes(hostMode, 'jev-decides'),
+        ...(isUntrustedCaller ? { turnInputParty: { party: 'other', who: `${originPrefix}:${callerOriginId}` } } : {}),
+      });
+      if (isUntrustedCaller) {
+        applyNonOwnerPostureAndReclamp(
+          daemon,
+          created.id,
+          caller,
+          'session.receiveHandoff',
+          combinedHandoffText || p.title,
+        );
+      }
       return {
         ok: true,
         sessionId: created.id,

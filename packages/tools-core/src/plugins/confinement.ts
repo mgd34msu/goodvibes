@@ -682,22 +682,35 @@ export function defaultHostFsWrite(ctx: HostConfinementContext, relPath: string,
   writeFileAtomic(safeFull, content, { mode: 0o644, ensurePrivateParent: false });
 }
 
+export function filterPluginListDirEntries(
+  workspaceRoot: string,
+  safeDirFull: string,
+  entries: readonly string[],
+): readonly string[] {
+  const canonicalRoot = realpathSync(assertSafeWorkspaceDir(workspaceRoot, 'plugin workspace root'));
+  return entries
+    .filter((entry) => {
+      if (typeof entry !== 'string' || !entry || entry.includes('\0')) return false;
+      const normEntry = entry.replaceAll('\\', '/');
+      const segments = normEntry.split('/').filter(Boolean);
+      if (segments.some((seg) => seg === '..' || isSensitivePluginDotSegment(seg))) return false;
+      if (isSensitiveWorkspaceFilePath(normEntry)) return false;
+      const entryRel = relative(canonicalRoot, join(safeDirFull, entry)).replaceAll('\\', '/');
+      if (entryRel === '..' || entryRel.startsWith('../')) return false;
+      return !isSensitiveWorkspaceFilePath(entryRel);
+    })
+    .slice(0, MAX_PLUGIN_LIST_DIR_ENTRIES);
+}
+
 export function defaultHostFsListDir(ctx: HostConfinementContext, relPath?: string): readonly string[] {
   const root = ctx.getEffectiveWorkspaceRoot();
   const safeFull = resolvePluginWorkspacePath(root, relPath ?? '.', true);
-  const canonicalRoot = realpathSync(assertSafeWorkspaceDir(root, 'plugin workspace root'));
   const st = lstatSync(safeFull);
   if (!st.isDirectory()) {
     throw new Error(`Path "${relPath ?? '.'}" is not a directory.`);
   }
-  return readdirSync(safeFull)
-    .filter((entry) => {
-      if (isSensitivePluginDotSegment(entry)) return false;
-      const entryRel = relative(canonicalRoot, join(safeFull, entry)).replaceAll('\\', '/');
-      return !isSensitiveWorkspaceFilePath(entryRel);
-    })
-    .sort((a, b) => a.localeCompare(b))
-    .slice(0, MAX_PLUGIN_LIST_DIR_ENTRIES);
+  return [...filterPluginListDirEntries(root, safeFull, readdirSync(safeFull))]
+    .sort((a, b) => a.localeCompare(b));
 }
 
 export function defaultHostFsExists(ctx: HostConfinementContext, relPath: string): boolean {

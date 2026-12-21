@@ -1,6 +1,15 @@
 import { walkShellCommand, type WalkedProgram } from './command-walk.ts';
-import { expandShellBraces, tokenizeShell } from './tokenizer.ts';
+import { expandShellBraces } from './tokenizer.ts';
 import { resolvePathFollowSymlinks } from './walk-paths.ts';
+import {
+  consumeSshClusteredFlag,
+  extractMoshRecipients,
+  extractSshFamilyRecipients,
+  extractUrlHost,
+  inspectEmbeddedSshCommand,
+  inspectSshOptionValue,
+  stripIpv6Brackets,
+} from './ssh-recipients.ts';
 import {
   parseSocatCliArgs,
   splitSocatAddressKeywordAndRest,
@@ -70,9 +79,6 @@ function hasDynamicArgWords(prog: WalkedProgram, startArgIdx = 0): boolean {
 }
 const SSH_HOST_RE = /^(?:[a-zA-Z0-9._-]+@)?([a-zA-Z0-9.-]+):/;
 const SSH_IPV6_HOST_RE = /^(?:[a-zA-Z0-9._-]+@)?\[([^\]]+)\]:/;
-const SSH_VALUE_FLAG_CHARS: ReadonlySet<string> = new Set([
-  'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'p', 'Q', 'R', 'S', 'W', 'w',
-]);
 const SFTP_VALUE_FLAG_CHARS: ReadonlySet<string> = new Set([
   'B', 'b', 'c', 'D', 'F', 'i', 'J', 'l', 'o', 'P', 'R', 'S', 's', 'X',
 ]);
@@ -122,25 +128,6 @@ const PKG_MGR_GLOBAL_BOOL_FLAGS: ReadonlySet<string> = new Set([
   '--if-present', '--recursive', '-r', '--parallel', '--stream', '--dry-run', '--parseable', '-p',
   '--watch', '--hot', '--smol', '--bun',
 ]);
-
-function stripIpv6Brackets(host: string): string {
-  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
-}
-
-function extractUrlHost(operand: string, schemesRe: RegExp): string | undefined {
-  if (!schemesRe.test(operand)) return undefined;
-  try {
-    const parsed = new URL(operand);
-    if (parsed.hostname) return stripIpv6Brackets(parsed.hostname);
-  } catch {
-    // Fall through to manual extraction
-  }
-  const authority = operand.replace(schemesRe, '').replace(/\/.*$/, '');
-  const withoutUser = authority.includes('@') ? authority.slice(authority.lastIndexOf('@') + 1) : authority;
-  const ipv6 = /^\[([^\]]+)\]/.exec(withoutUser);
-  if (ipv6?.[1]) return ipv6[1];
-  return withoutUser.replace(/:\d+$/, '') || undefined;
-}
 
 function extractColonOrIpv6RemoteHost(operand: string): string | undefined {
   if (/^[A-Za-z]:[\\/]/.test(operand)) return undefined;
@@ -293,77 +280,6 @@ function pushProxyOrHostTarget(program: string, raw: string, out: ShellSendRecip
   if (hostPart) {
     out.push({ program, kind: 'host', target: hostPart });
   }
-}
-
-/** Inspect SSH-family `-o`, `-J`, `-F` option values across `ssh`, `scp`, and `sftp`. */
-function inspectSshOptionValue(
-  program: string,
-  flagChar: string,
-  val: string,
-  out: ShellSendRecipient[],
-  unread: string[],
-): void {
-  const trimmed = val.trim();
-  if (!trimmed) return;
-  if (flagChar === 'F') {
-    if (trimmed !== '/dev/null' && trimmed.toLowerCase() !== 'none') {
-      unread.push(`${program} -F reads SSH host/proxy configuration from "${trimmed}"`);
-    }
-    return;
-  }
-  if (flagChar === 'J') {
-    for (const rawHop of trimmed.split(',')) {
-      const hop = rawHop.trim();
-      if (!hop) continue;
-      const withoutUser = hop.includes('@') ? hop.slice(hop.lastIndexOf('@') + 1) : hop;
-      const ipv6 = /^\[([^\]]+)\](?::\d+)?$/.exec(withoutUser);
-      const host = ipv6?.[1] ?? withoutUser.replace(/:\d+$/, '');
-      if (host) out.push({ program, kind: 'host', target: host });
-    }
-    return;
-  }
-  if (flagChar === 'o') {
-    const sepMatch = /^([A-Za-z0-9_-]+)\s*(?:=|\s)\s*(.+)$/.exec(trimmed);
-    if (!sepMatch) return;
-    const key = sepMatch[1]!.toLowerCase();
-    const optVal = sepMatch[2]!.trim().replace(/^["']|["']$/g, '');
-    if (!optVal) return;
-    if (key === 'hostname') {
-      const host = stripIpv6Brackets(optVal);
-      if (host) out.push({ program, kind: 'host', target: host });
-    } else if (key === 'proxyjump') {
-      if (optVal.toLowerCase() !== 'none') {
-        inspectSshOptionValue(program, 'J', optVal, out, unread);
-      }
-    } else if (key === 'proxycommand' || key === 'localcommand' || key === 'remotecommand') {
-      if (optVal.toLowerCase() !== 'none') {
-        unread.push(`${program} -o ${sepMatch[1]!} executes external command "${optVal}"`);
-      }
-    } else if (key === 'include') {
-      unread.push(`${program} -o Include reads SSH configuration from "${optVal}"`);
-    }
-  }
-}
-
-/** Parse clustered short flags for ssh/scp/sftp while returning any consumed option `(flagChar, value)` pair. */
-function consumeSshClusteredFlag(
-  arg: string,
-  nextArg: string | undefined,
-  valueChars: ReadonlySet<string>,
-): { readonly consumedNext: boolean; readonly flagChar?: string; readonly value?: string } {
-  if (!arg.startsWith('-') || arg.startsWith('--') || arg.length < 2) {
-    return { consumedNext: false };
-  }
-  for (let k = 1; k < arg.length; k += 1) {
-    const ch = arg[k]!;
-    if (valueChars.has(ch)) {
-      if (k === arg.length - 1) {
-        return { consumedNext: true, flagChar: ch, ...(nextArg !== undefined ? { value: nextArg } : {}) };
-      }
-      return { consumedNext: false, flagChar: ch, value: arg.slice(k + 1) };
-    }
-  }
-  return { consumedNext: false };
 }
 
 function consumeShortClusteredFlag(
@@ -1549,32 +1465,7 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
   if (p === 'scp' || p === 'rsync') {
     const valueChars = p === 'scp' ? SCP_VALUE_FLAG_CHARS : RSYNC_VALUE_FLAG_CHARS;
     const inspectRsyncRsh = (rshCmd: string, rshBuilt: boolean | undefined): void => {
-      if (rshBuilt) {
-        unread.push('rsync -e/--rsh uses dynamic remote shell command');
-      }
-      const trimmedRsh = rshCmd.trim();
-      if (!trimmedRsh) return;
-      const tokRes = tokenizeShell(trimmedRsh, 256);
-      if (tokRes.truncated) {
-        unread.push(`rsync -e/--rsh command "${trimmedRsh.slice(0, 64)}" could not be fully parsed`);
-      }
-      const rshWords = tokRes.tokens.filter((t): t is { readonly kind: 'word'; readonly word: typeof prog.words[number] } => t.kind === 'word').map((t) => t.word);
-      const rshProg = rshWords[0]?.value.split('/').pop()?.toLowerCase() ?? '';
-      if (rshProg === 'ssh') {
-        const sshArgs = rshWords.slice(1).map((w) => w.value);
-        for (let si = 0; si < sshArgs.length; si += 1) {
-          const sa = sshArgs[si]!;
-          if (sa === '--') break;
-          if (!sa.startsWith('-') || sa === '-') continue;
-          const parsedOpt = consumeSshClusteredFlag(sa, sshArgs[si + 1], SSH_VALUE_FLAG_CHARS);
-          if (parsedOpt.flagChar && parsedOpt.value !== undefined) {
-            inspectSshOptionValue('rsync', parsedOpt.flagChar, parsedOpt.value, out, unread);
-          }
-          if (parsedOpt.consumedNext) si += 1;
-        }
-      } else if (rshProg) {
-        unread.push(`rsync -e/--rsh invokes custom remote transport "${trimmedRsh.slice(0, 64)}"`);
-      }
+      inspectEmbeddedSshCommand('rsync', '-e/--rsh', rshCmd, rshBuilt, out, unread);
     };
     let afterDoubleDash = false;
     for (let i = 0; i < args.length; i += 1) {
@@ -1676,37 +1567,13 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
     return { recipients: out, unreadReasons: unread };
   }
 
-  if (p === 'ssh') {
-    let afterDoubleDash = false;
-    for (let i = 0; i < args.length; i += 1) {
-      const a = args[i]!;
-      if (!afterDoubleDash && a === '--') {
-        afterDoubleDash = true;
-        continue;
-      }
-      if (!afterDoubleDash && a.startsWith('-') && a !== '-') {
-        const parsedOpt = consumeSshClusteredFlag(a, args[i + 1], SSH_VALUE_FLAG_CHARS);
-        if (parsedOpt.flagChar && parsedOpt.value !== undefined) {
-          inspectSshOptionValue(p, parsedOpt.flagChar, parsedOpt.value, out, unread);
-        }
-        if (parsedOpt.consumedNext) {
-          i += 1;
-        }
-        continue;
-      }
-      const urlHost = extractUrlHost(a, /^ssh:\/\//i);
-      if (urlHost) {
-        out.push({ program: p, kind: 'host', target: urlHost });
-        break;
-      }
-      const withoutUser = a.includes('@') ? a.slice(a.lastIndexOf('@') + 1) : a;
-      const host = stripIpv6Brackets(withoutUser);
-      if (host) out.push({ program: p, kind: 'host', target: host });
-      break;
-    }
-    if (hasDynamicArgWords(prog)) {
-      unread.push('ssh uses dynamic operand(s) from variable expansion or xargs stdin');
-    }
+  if (p === 'ssh' || p === 'slogin' || p === 'autossh') {
+    extractSshFamilyRecipients(p, prog, out, unread, hasDynamicArgWords(prog));
+    return { recipients: out, unreadReasons: unread };
+  }
+
+  if (p === 'mosh') {
+    extractMoshRecipients(prog, out, unread, hasDynamicArgWords(prog));
     return { recipients: out, unreadReasons: unread };
   }
 

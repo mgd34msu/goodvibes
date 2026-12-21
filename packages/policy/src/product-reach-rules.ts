@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
+import { MOSH_SAFE_BOOL_OPTS, MOSH_SAFE_VALUE_OPTS } from './shell-ast/ssh-recipients.ts';
 import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import {
   getWrapperBoolLongFlags,
@@ -1506,13 +1507,6 @@ export function extractScpRemoteHost(operand: string): string | null {
   if (slashIdx >= 0 && slashIdx < colonIdx) return null;
   return clean.slice(0, colonIdx);
 }
-
-const MOSH_SAFE_BOOL_OPTS: ReadonlySet<string> = new Set([
-  'a', 'n', '4', '6', 'no-init', 'no-ssh-pty', 'help', 'version', 'local', 'predict-overwrite',
-]);
-const MOSH_SAFE_VALUE_OPTS: ReadonlySet<string> = new Set([
-  'p', 'port', 'bind-server', 'family', 'predict', 'experimental-remote-ip',
-]);
 
 export function checkRemoteShellArgs(
   name: string,

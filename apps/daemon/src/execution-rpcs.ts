@@ -1,14 +1,18 @@
+import { randomBytes } from 'node:crypto';
 import { basename, resolve } from 'node:path';
 import { z } from 'zod';
 import type {
   ModuleContext,
   PermissionMode,
   RiskClass,
+  SessionRecord,
   SessionWorkspaceRoot,
 } from '@goodvibes/contracts';
 import type { NativePriorHistoryMessage } from '@goodvibes/driver-native';
+import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
+import { assertNoUnconsumedSecretRefs } from '@goodvibes/tools-core';
 import {
   assertPrincipalCanAccessSession,
   authorizePrincipalSessionScope,
@@ -22,6 +26,7 @@ import {
   isPrincipalAllowedProject,
   isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
+  reclampSessionCeilingForLiveGlobal,
   redactRpcOutputForPrincipal,
   requestPrincipalStorage,
   shouldStripHostPathsForPrincipal,
@@ -383,7 +388,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const summaries = sink.listBranchSummaries(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
       const payload = { ...tree, summaries };
-      const redactionCtx = getPrincipalRedactionContext(caller);
+      const redactionCtx = getPrincipalRedactionContext(caller, buildExportRedactionContext());
       if (isRestrictedDevicePrincipal(caller)) {
         return redactValue(payload, 'export', redactionCtx);
       }
@@ -798,14 +803,20 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     }),
     handler: async (p) => {
       assertMcpAppsAuthorized('mcp.apps.readResource');
+      let targetSess: SessionRecord | undefined;
       if (p.sessionId) {
-        const targetSess = sink.getSession(p.sessionId);
+        targetSess = sink.getSession(p.sessionId);
         if (!targetSess) {
           throw new Error(`Session not found: ${p.sessionId}`);
         }
+        if (targetSess.status === 'closed' || targetSess.status === 'suspended') {
+          throw new Error(`Session "${p.sessionId}" is ${targetSess.status} and cannot read MCP App resources`);
+        }
         assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess, 'read MCP App resource for session');
+        reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
       }
-      if (!p.uri.trim().toLowerCase().startsWith('ui://')) {
+      const trimmedUri = p.uri.trim();
+      if (!trimmedUri.toLowerCase().startsWith('ui://')) {
         throw new Error('mcp.apps.readResource requires a ui:// resource URI');
       }
       const pendingLock = daemon.mcpServerLocks.get(p.serverName);
@@ -817,24 +828,56 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const sessionId = p.sessionId ?? 'mcp-apps';
       const wsRoot = daemon.resolveSessionCwd(sessionId) ?? daemon.dataDir;
       const ov = daemon.engine.getSessionOverrides(sessionId);
-      const effectiveMode = policy.clampPermissionMode(
-        ov?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'ask'),
-      );
       const isNonOwner = ov?.turnInputParty?.party === 'other' || daemon.isPeerExposed(sessionId);
-      const decision = await policy.evaluate({
-        sessionId,
-        workspaceRoot: wsRoot,
-        toolName: `mcp_${p.serverName}_apps_read`,
-        riskClass: 'read',
-        summary: `MCP Apps readResource ${p.serverName}: ${p.uri.slice(0, 120)}`,
-        mode: effectiveMode,
-        ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
-        goodvibesHomes: [daemon.dataDir],
-        sandboxed: daemon.hasOsContainment(),
-      });
-      if (decision.action !== 'allow') {
-        throw new Error(`Policy denied mcp.apps.readResource: ${decision.reason}`);
+      let effectiveUri = trimmedUri;
+      if (p.sessionId && targetSess) {
+        const gate = await daemon.engine.gateToolAction({
+          sessionId: p.sessionId,
+          turnId: targetSess.activeTurnId ?? 'mcp_apps',
+          callId: `mcpapp_res_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
+          workspaceRoot: wsRoot,
+          toolName: `mcp_${p.serverName}_apps_read`,
+          riskClass: 'read',
+          summary: `MCP Apps readResource ${p.serverName}: ${trimmedUri.slice(0, 120)}`,
+          rawInput: { uri: trimmedUri },
+          ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+          goodvibesHomes: [daemon.dataDir],
+          sandboxed: daemon.hasOsContainment(),
+          autonomous: true,
+          signal: daemon.daemonShutdownAbort.signal,
+        });
+        if (!gate.allowed) {
+          throw new Error(
+            redactLocalText(`Policy denied mcp.apps.readResource: ${gate.reason}`, secretValuesProvider()),
+          );
+        }
+        if (gate.updatedInput && Object.prototype.hasOwnProperty.call(gate.updatedInput, 'uri')) {
+          const rewrittenUri = gate.updatedInput['uri'];
+          if (typeof rewrittenUri !== 'string' || !rewrittenUri.trim().toLowerCase().startsWith('ui://')) {
+            throw new Error('Invalid updatedInput uri for mcp.apps.readResource');
+          }
+          effectiveUri = rewrittenUri.trim();
+        }
+      } else {
+        const effectiveMode = policy.clampPermissionMode(
+          ov?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'ask'),
+        );
+        const decision = await policy.evaluate({
+          sessionId,
+          workspaceRoot: wsRoot,
+          toolName: `mcp_${p.serverName}_apps_read`,
+          riskClass: 'read',
+          summary: `MCP Apps readResource ${p.serverName}: ${trimmedUri.slice(0, 120)}`,
+          mode: effectiveMode,
+          ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+          goodvibesHomes: [daemon.dataDir],
+          sandboxed: daemon.hasOsContainment(),
+        });
+        if (decision.action !== 'allow') {
+          throw new Error(`Policy denied mcp.apps.readResource: ${decision.reason}`);
+        }
       }
+      assertNoUnconsumedSecretRefs({ uri: effectiveUri }, `MCP App readResource "${p.serverName}"`);
       const caller = requestPrincipalStorage.getStore();
       const redactionCtx = getPrincipalRedactionContext(caller, buildExportRedactionContext());
       const isRestricted = isRestrictedDevicePrincipal(caller);
@@ -844,7 +887,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           : redactLocalText(raw, redactionCtx.secretValues);
       const readOut = await readBoundedRedactedMcpResource({
         client: entry.client,
-        uri: p.uri.trim(),
+        uri: effectiveUri,
         redactText: redactAppText,
         secretValues: redactionCtx.secretValues,
       });
@@ -855,11 +898,11 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         throw new Error(readOut.message);
       }
       const contents = readOut.contents;
-      const query = new URLSearchParams({ uri: p.uri.trim(), ...(p.sessionId ? { sessionId: p.sessionId } : {}) });
+      const query = new URLSearchParams({ uri: effectiveUri, ...(p.sessionId ? { sessionId: p.sessionId } : {}) });
       return {
         ok: true,
         serverName: p.serverName,
-        uri: p.uri.trim(),
+        uri: effectiveUri,
         contents,
         appUrl: `/api/mcp/apps/${encodeURIComponent(p.serverName)}?${query.toString()}`,
       };
@@ -880,12 +923,17 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     }),
     handler: async (p) => {
       assertMcpAppsAuthorized('mcp.apps.callTool');
+      let targetSess: SessionRecord | undefined;
       if (p.sessionId) {
-        const targetSess = sink.getSession(p.sessionId);
+        targetSess = sink.getSession(p.sessionId);
         if (!targetSess) {
           throw new Error(`Session not found: ${p.sessionId}`);
         }
+        if (targetSess.status === 'closed' || targetSess.status === 'suspended') {
+          throw new Error(`Session "${p.sessionId}" is ${targetSess.status} and cannot invoke MCP App tools`);
+        }
         assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess, 'call MCP App tool for session');
+        reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
       }
       const pendingLock = daemon.mcpServerLocks.get(p.serverName);
       if (pendingLock) await pendingLock.catch(() => {});
@@ -935,34 +983,95 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       }
 
       const argsObj = p.args ?? {};
+      const taintSpec = extractOutgoingTaintSpecForTool(tool.name, argsObj);
+      const ownerEmail = daemon.live.ownerProfileStore?.get()?.email?.trim();
       const ov = daemon.engine.getSessionOverrides(sessionId);
-      const effectiveMode = policy.clampPermissionMode(
-        ov?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'ask'),
-      );
       const isNonOwner = ov?.turnInputParty?.party === 'other' || daemon.isPeerExposed(sessionId);
-      const decision = await policy.evaluate({
-        sessionId,
-        workspaceRoot: wsRoot,
-        ...(wsCtx && wsCtx.additionalWorkspaceRoots.length > 0
-          ? { additionalWorkspaceRoots: wsCtx.additionalWorkspaceRoots }
-          : {}),
-        toolName: tool.name,
-        riskClass,
-        summary: `MCP App ${p.serverName}/${p.toolName}`,
-        mode: effectiveMode,
-        ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
-        rawInput: argsObj,
-        goodvibesHomes: [daemon.dataDir],
-        sandboxed: daemon.hasOsContainment(),
-      });
-      if (decision.action === 'deny') {
-        throw new Error(`Policy denied MCP App tool "${p.toolName}": ${decision.reason}`);
-      }
-      if (decision.action === 'ask' && p.approved !== true) {
-        throw new Error(`Policy requires explicit approval for MCP App tool "${p.toolName}": ${decision.reason}`);
+
+      let effectiveArgs: Record<string, unknown> = argsObj;
+      let isolateNetwork = false;
+      if (p.sessionId && targetSess) {
+        const callId = `mcpapp_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
+        let unsubApproval: (() => void) | undefined;
+        if (p.approved === true) {
+          unsubApproval = sink.subscribe((env) => {
+            if (
+              env.event.type === 'approval.requested'
+              && env.event.approval.callId === callId
+              && env.event.approval.sessionId === p.sessionId
+            ) {
+              daemon.engine.resolveApproval(env.event.approval.id, true, {
+                scope: 'once',
+                reason: 'Explicitly approved by owner in MCP App UI',
+              });
+            }
+          });
+        }
+        let gate: Awaited<ReturnType<typeof daemon.engine.gateToolAction>>;
+        try {
+          gate = await daemon.engine.gateToolAction({
+            sessionId: p.sessionId,
+            turnId: targetSess.activeTurnId ?? 'mcp_apps',
+            callId,
+            workspaceRoot: wsRoot,
+            toolName: tool.name,
+            riskClass,
+            summary: `MCP App ${p.serverName}/${p.toolName}`,
+            rawInput: argsObj,
+            ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
+            ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
+            ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
+            ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
+            ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+            goodvibesHomes: [daemon.dataDir],
+            sandboxed: daemon.hasOsContainment(),
+            autonomous: p.approved !== true,
+            signal: daemon.daemonShutdownAbort.signal,
+          });
+        } finally {
+          unsubApproval?.();
+        }
+        if (!gate.allowed) {
+          throw new Error(
+            redactLocalText(`Policy blocked MCP App tool "${p.toolName}": ${gate.reason}`, secretValuesProvider()),
+          );
+        }
+        effectiveArgs = gate.updatedInput ? { ...gate.updatedInput } : argsObj;
+        isolateNetwork = gate.isolateNetwork === true;
+      } else {
+        const effectiveMode = policy.clampPermissionMode(
+          ov?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'ask'),
+        );
+        const decision = await policy.evaluate({
+          sessionId,
+          workspaceRoot: wsRoot,
+          ...(wsCtx && wsCtx.additionalWorkspaceRoots.length > 0
+            ? { additionalWorkspaceRoots: wsCtx.additionalWorkspaceRoots }
+            : {}),
+          toolName: tool.name,
+          riskClass,
+          summary: `MCP App ${p.serverName}/${p.toolName}`,
+          mode: effectiveMode,
+          ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
+          ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
+          ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
+          ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
+          ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+          rawInput: argsObj,
+          goodvibesHomes: [daemon.dataDir],
+          sandboxed: daemon.hasOsContainment(),
+        });
+        if (decision.action === 'deny') {
+          throw new Error(`Policy denied MCP App tool "${p.toolName}": ${decision.reason}`);
+        }
+        if (decision.action === 'ask' && p.approved !== true) {
+          throw new Error(`Policy requires explicit approval for MCP App tool "${p.toolName}": ${decision.reason}`);
+        }
+        isolateNetwork = decision.isolateNetwork === true;
       }
 
-      const parsedArgs = tool.inputSchema.parse(argsObj);
+      assertNoUnconsumedSecretRefs(effectiveArgs, `MCP App tool "${p.serverName}/${p.toolName}"`);
+      const parsedArgs = tool.inputSchema.parse(effectiveArgs);
       const out = await tool.execute(parsedArgs, {
         sessionId,
         workspaceRoot: wsRoot,
@@ -977,7 +1086,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         taintLedger: policy.taintLedger,
         secretValuesProvider,
         requireOsContainment: policy.requiresOsContainment(),
-        ...(decision.isolateNetwork === true ? { isolateNetwork: true } : {}),
+        ...(isolateNetwork ? { isolateNetwork: true } : {}),
       });
       const secretVals = secretValuesProvider();
       return {
@@ -1005,6 +1114,9 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const sess = sink.getSession(p.sessionId);
       if (!sess) {
         throw new Error(`Session not found: ${p.sessionId}`);
+      }
+      if (sess.status === 'closed' || sess.status === 'suspended') {
+        throw new Error(`Session "${p.sessionId}" is ${sess.status} and cannot update MCP App model context`);
       }
       assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), sess, 'update MCP App model context for session');
       const sourceRef = `mcp-app:${p.serverName}:${p.uri?.trim() || 'context'}`;

@@ -67,9 +67,9 @@ const SPLIT_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
 const VIM_FAMILY_CMDS: ReadonlySet<string> = new Set([
   'vim', 'nvim', 'vi', 'view', 'vimdiff', 'gvim', 'ex', 'rview', 'rvim',
 ]);
-const VIM_VALUE_SHORT_CHARS: ReadonlySet<string> = new Set(['i', 'T', 'w', 'W', 't', 'q']);
+const VIM_VALUE_SHORT_CHARS: ReadonlySet<string> = new Set(['i', 'T', 'w', 'W', 't']);
 const VIM_SAFE_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
-  'R', 'M', 'm', 'b', 'C', 'N', 'V', 'v', 'n', 'Z', 'd', 'y', 'f', 'g', 'h', 'o', 'O', 'p', 'r', 'x', 'X', 'A', 'H', 'F', 'L',
+  'R', 'M', 'm', 'b', 'C', 'N', 'V', 'v', 'n', 'Z', 'd', 'y', 'f', 'g', 'h', 'o', 'O', 'p', 'q', 'r', 'x', 'X', 'A', 'H', 'F', 'L',
 ]);
 const VIM_VALUE_LONG_FLAGS: ReadonlySet<string> = new Set(['--startuptime', '--server', '--servername', '--log']);
 const VIM_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
@@ -78,9 +78,7 @@ const VIM_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
 
 const CMAKE_VALUE_SHORT_FLAGS: ReadonlySet<string> = new Set(['-S', '-B', '-G', '-T', '-A', '-D', '-U']);
 const CMAKE_VALUE_LONG_FLAGS: ReadonlySet<string> = new Set([
-  '--toolchain', '--install-prefix', '--preset', '--log-level', '--graphviz',
-  '--profiling-format', '--profiling-output', '--debug-find-pkg', '--debug-find-var',
-  '--trace-source', '--trace-redirect', '--trace-format',
+  '--toolchain', '--install-prefix', '--preset', '--trace-source', '--trace-redirect',
 ]);
 const CMAKE_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
   '--version', '--help', '--help-full', '--help-manual-list', '--help-command-list',
@@ -95,7 +93,7 @@ const CMAKE_SAFE_BOOL_SINGLE_DASH_FLAGS: ReadonlySet<string> = new Set([
 
 const ED_FAMILY_CMDS: ReadonlySet<string> = new Set(['ed', 'red']);
 const DB_SHELL_ESCAPE_CMDS: ReadonlySet<string> = new Set([
-  'sqlite3', 'duckdb', 'psql', 'mysql', 'mariadb',
+  'sqlite3', 'duckdb', 'psql', 'mysql', 'mariadb', 'mongosh', 'mongo',
 ]);
 
 function hasStdinRedirect(redirects: readonly ShellRedirect[] | undefined): boolean {
@@ -118,6 +116,7 @@ function inspectDbExecScriptFile(
   homeDir: string,
   gvHomes: readonly string[] | undefined,
   writeState?: SameCommandWriteState,
+  collectedPayloads?: string[],
 ): ProductReachResult | null {
   const cleaned = (rawPath ?? '').trim().replace(/^["']|["']$/g, '').trim();
   if (built || !cleaned || cleaned === '-' || cleaned.startsWith('|') || /[$`]/.test(cleaned)) {
@@ -161,6 +160,7 @@ function inspectDbExecScriptFile(
       reason: `Command "${name}" script "${cleaned}" contains shell/file execution or nested include meta-command.`,
     };
   }
+  collectedPayloads?.push(readRes.content);
   return null;
 }
 
@@ -178,6 +178,7 @@ function checkDbClientInlineText(
   homeDir: string,
   gvHomes: readonly string[] | undefined,
   writeState?: SameCommandWriteState,
+  collectedPayloads?: string[],
 ): ProductReachResult | null {
   if (dbClientTextHasDirectExec(name, text)) {
     return {
@@ -187,17 +188,17 @@ function checkDbClientInlineText(
   }
   if (name === 'sqlite3' || name === 'duckdb') {
     for (const m of text.matchAll(SQLITE_READ_DOT_RE)) {
-      const hit = inspectDbExecScriptFile(name, m[1]?.trim(), false, cmdBase, homeDir, gvHomes, writeState);
+      const hit = inspectDbExecScriptFile(name, m[1]?.trim(), false, cmdBase, homeDir, gvHomes, writeState, collectedPayloads);
       if (hit) return hit;
     }
   } else if (name === 'psql') {
     for (const m of text.matchAll(PSQL_INCLUDE_RE)) {
-      const hit = inspectDbExecScriptFile(name, m[1]?.trim(), false, cmdBase, homeDir, gvHomes, writeState);
+      const hit = inspectDbExecScriptFile(name, m[1]?.trim(), false, cmdBase, homeDir, gvHomes, writeState, collectedPayloads);
       if (hit) return hit;
     }
   } else if (name === 'mysql' || name === 'mariadb') {
     for (const m of text.matchAll(MYSQL_INCLUDE_RE)) {
-      const hit = inspectDbExecScriptFile(name, m[1]?.trim(), false, cmdBase, homeDir, gvHomes, writeState);
+      const hit = inspectDbExecScriptFile(name, m[1]?.trim(), false, cmdBase, homeDir, gvHomes, writeState, collectedPayloads);
       if (hit) return hit;
     }
   }
@@ -317,10 +318,24 @@ export function checkCliExecToolArgs(
   }
 
   if (DB_SHELL_ESCAPE_CMDS.has(name)) {
+    if (name === 'mongosh' || name === 'mongo') {
+      const MONGO_SAFE_QUERY_FLAGS = new Set(['--version', '--help', '-h', '--build-info']);
+      const isReadOnlyQuery =
+        !hasPipedStdin
+        && !hasStdinRedirect(redirects)
+        && args.length > 0
+        && args.every((a, idx) => !argBuiltFlags?.[idx] && !argGlobFlags?.[idx] && MONGO_SAFE_QUERY_FLAGS.has(a));
+      if (isReadOnlyQuery) return null;
+      return {
+        reachesProduct: true,
+        reason: `Command "${name}" embeds an arbitrary JavaScript/Node.js runtime capable of executing host commands or reading files.`,
+      };
+    }
     const PSQL_SET_VAR_CMD_RE = /\\(?:set|gset|getenv|prompt)\b/i;
     const PSQL_VAR_REF_RE = /(?<!:):(?!:)(?:'[A-Za-z_][A-Za-z0-9_]*'|"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)/;
     let psqlHasSetVar = false;
     const psqlPayloads: string[] = [];
+    const collectedForPsql = name === 'psql' ? psqlPayloads : undefined;
     if (hasPipedStdin) {
       return {
         reachesProduct: true,
@@ -339,7 +354,7 @@ export function checkCliExecToolArgs(
           };
         }
         if (name === 'psql') psqlPayloads.push(r.target.value);
-        const hit = checkDbClientInlineText(name, r.target.value, cmdBase, homeDir, gvHomes, writeState);
+        const hit = checkDbClientInlineText(name, r.target.value, cmdBase, homeDir, gvHomes, writeState, collectedForPsql);
         if (hit) return hit;
       } else if (op === '<<' || op === '<<-') {
         const unquotedBodies = r.target.heredocBodies ?? [];
@@ -358,12 +373,12 @@ export function checkCliExecToolArgs(
             };
           }
           if (name === 'psql') psqlPayloads.push(body);
-          const hit = checkDbClientInlineText(name, body, cmdBase, homeDir, gvHomes, writeState);
+          const hit = checkDbClientInlineText(name, body, cmdBase, homeDir, gvHomes, writeState, collectedForPsql);
           if (hit) return hit;
         }
         for (const body of quotedBodies) {
           if (name === 'psql') psqlPayloads.push(body);
-          const hit = checkDbClientInlineText(name, body, cmdBase, homeDir, gvHomes, writeState);
+          const hit = checkDbClientInlineText(name, body, cmdBase, homeDir, gvHomes, writeState, collectedForPsql);
           if (hit) return hit;
         }
       } else if (op === '<' || op === '<>') {
@@ -375,6 +390,7 @@ export function checkCliExecToolArgs(
           homeDir,
           gvHomes,
           writeState,
+          collectedForPsql,
         );
         if (hit) return hit;
       }
@@ -436,10 +452,19 @@ export function checkCliExecToolArgs(
             reason: `Command "${name}" performs archive file operations via ${flagName}.`,
           };
         }
-        if ((name === 'mysql' || name === 'mariadb') && (matchLongOpt(a, '--pager', 4) !== null || matchLongOpt(a, '--tee', 4) !== null)) {
+        if (
+          (name === 'mysql' || name === 'mariadb')
+          && (
+            matchLongOpt(a, '--pager', 4) !== null
+            || matchLongOpt(a, '--tee', 4) !== null
+            || matchLongOpt(a, '--defaults-file', 12) !== null
+            || matchLongOpt(a, '--defaults-extra-file', 12) !== null
+            || matchLongOpt(a, '--defaults-group-suffix', 12) !== null
+          )
+        ) {
           return {
             reachesProduct: true,
-            reason: `Command "${name}" invokes external pager or writes tee file via ${flagName}.`,
+            reason: `Command "${name}" loads external config or invokes pager/tee via ${flagName}.`,
           };
         }
         if (name === 'psql' && (flagName === '-o' || matchLongOpt(a, '--output', 4) !== null || flagName === '-L' || matchLongOpt(a, '--log-file', 4) !== null)) {
@@ -466,7 +491,7 @@ export function checkCliExecToolArgs(
           const val = eq > 0 ? a.slice(eq + 1) : args[i + 1];
           const valBuilt = eq > 0 ? built : Boolean(argBuiltFlags?.[i + 1] || argGlobFlags?.[i + 1]);
           if (eq < 0 && i + 1 < args.length) i += 1;
-          const hit = inspectDbExecScriptFile(name, val, valBuilt, cmdBase, homeDir, gvHomes, writeState);
+          const hit = inspectDbExecScriptFile(name, val, valBuilt, cmdBase, homeDir, gvHomes, writeState, collectedForPsql);
           if (hit) return hit;
           continue;
         }
@@ -476,7 +501,7 @@ export function checkCliExecToolArgs(
           || ((name === 'mysql' || name === 'mariadb') && (
             flagName === '-e'
             || matchLongOpt(a, '--execute', 4) !== null
-            || matchLongOpt(a, '--init-command', 7) !== null
+            || matchLongOpt(a, '--init-command', 6) !== null
           ))
         ) {
           const val = eq > 0 ? a.slice(eq + 1) : args[i + 1];
@@ -492,7 +517,7 @@ export function checkCliExecToolArgs(
             }
             for (const rv of resolved.values) {
               if (name === 'psql') psqlPayloads.push(rv);
-              const hit = checkDbClientInlineText(name, rv, cmdBase, homeDir, gvHomes, writeState);
+              const hit = checkDbClientInlineText(name, rv, cmdBase, homeDir, gvHomes, writeState, collectedForPsql);
               if (hit) return hit;
             }
           }
@@ -516,7 +541,7 @@ export function checkCliExecToolArgs(
               const val = rem.length > 0 ? rem : args[i + 1];
               const valBuilt = rem.length > 0 ? built : Boolean(argBuiltFlags?.[i + 1] || argGlobFlags?.[i + 1]);
               if (rem.length === 0 && i + 1 < args.length) i += 1;
-              const hit = inspectDbExecScriptFile(name, val, valBuilt, cmdBase, homeDir, gvHomes, writeState);
+              const hit = inspectDbExecScriptFile(name, val, valBuilt, cmdBase, homeDir, gvHomes, writeState, collectedForPsql);
               if (hit) return hit;
               break;
             }
@@ -551,7 +576,7 @@ export function checkCliExecToolArgs(
                 }
                 for (const rv of resolved.values) {
                   if (name === 'psql') psqlPayloads.push(rv);
-                  const hit = checkDbClientInlineText(name, rv, cmdBase, homeDir, gvHomes, writeState);
+                  const hit = checkDbClientInlineText(name, rv, cmdBase, homeDir, gvHomes, writeState, collectedForPsql);
                   if (hit) return hit;
                 }
               }
@@ -773,15 +798,16 @@ export function checkCliExecToolArgs(
     const MAN_SAFE_BOOL_LONG_FLAGS = new Set([
       '--apropos', '--whatis', '--where', '--path', '--location', '--where-cat', '--location-cat',
       '--all', '--global-apropos', '--ignore-case', '--match-case', '--names-only', '--regex',
-      '--wildcard', '--local-file', '--no-hyphenation', '--no-justification', '--ascii', '--catman',
-      '--debug', '--default', '--help', '--usage', '--version', '--warnings', '--no-subpages',
+      '--wildcard', '--local-file', '--no-hyphenation', '--nh', '--no-justification', '--nj',
+      '--ascii', '--catman', '--debug', '--default', '--help', '--usage', '--version',
+      '--warnings', '--no-subpages', '--troff', '--troff-device', '--gxditview', '--ditroff', '--update',
     ]);
     const MAN_VALUE_LONG_FLAGS = new Set([
       '--manpath', '--locale', '--systems', '--extension', '--encoding', '--prompt', '--recode',
-      '--troff-device', '--sections', '--subpages',
+      '--sections',
     ]);
     const MAN_VALUE_SHORT_CHARS = new Set(['M', 'L', 'm', 'e', 'E', 'r', 'R', 'S', 's']);
-    const MAN_SAFE_BOOL_SHORT_CHARS = new Set(['a', 'c', 'd', 'D', 'f', 'h', 'i', 'I', 'k', 'K', 'l', 't', 'T', 'u', 'V', 'w', 'W', 'Z', '7']);
+    const MAN_SAFE_BOOL_SHORT_CHARS = new Set(['a', 'c', 'd', 'D', 'f', 'h', 'i', 'I', 'k', 'K', 'l', 't', 'T', 'u', 'V', 'w', 'W', 'X', 'Z', '7']);
     let prevFlagCouldTakeValue = false;
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
@@ -825,6 +851,10 @@ export function checkCliExecToolArgs(
             reachesProduct: true,
             reason: `Command "man" executes arbitrary pager/browser/config via ${a}.`,
           };
+        }
+        // `-T[DEVICE]` and `-X[RESOLUTION]` take optional attached arguments only (never `argv[i+1]`).
+        if (ch === 'T' || ch === 'X') {
+          break;
         }
         if (MAN_VALUE_SHORT_CHARS.has(ch)) {
           if (pos === a.length - 1 && i + 1 < args.length) i += 1;

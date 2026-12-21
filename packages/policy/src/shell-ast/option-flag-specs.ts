@@ -230,9 +230,9 @@ export const BUN_DENO_BENIGN_SUB_BOOL_FLAGS: ReadonlySet<string> = new Set([
 
 export const BUN_DENO_BENIGN_SUB_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '-t', '--test-name-pattern', '--timeout', '--filter', '--reporter', '--reporter-outfile',
-  '--import-map', '--lock', '--seed', '--max-concurrency', '--concurrency', '--rerun-each',
+  '--import-map', '--seed', '--max-concurrency', '--concurrency', '--rerun-each',
   '--coverage-reporter', '--coverage-dir', '--outdir', '--outfile', '--target', '--format',
-  '--sourcemap', '--external', '--root', '--public-path', '--naming', '--entry-naming',
+  '--external', '--root', '--public-path', '--naming', '--entry-naming',
   '--chunk-naming', '--asset-naming', '--define', '--drop', '--env', '--conditions',
   '--tsconfig-override', '--registry', '--backend', '--cache-dir',
 ]);
@@ -303,13 +303,14 @@ export const CONTAINER_GLOBAL_SAFE_BOOL_SHORT_CHARS: ReadonlySet<string> = new S
 export const CONTAINER_GLOBAL_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
   '--debug', '--debug-full', '--tls', '--tlsverify', '--version', '--help',
   '--rootless-cni', '--remote', '--insecure-registry', '--experimental',
+  '--transient-store', '--noout',
 ]);
 export const CONTAINER_GLOBAL_VALUE_LONG_FLAGS: ReadonlySet<string> = new Set([
   '--config', '--context', '--host', '--log-level', '--tlscacert', '--tlscert', '--tlskey',
   '--cni-config-dir', '--conmon', '--connection', '--events-backend', '--hooks-dir',
   '--identity', '--module', '--network-cmd-path', '--network-config-dir', '--out',
   '--root', '--runroot', '--runtime', '--runtime-flag', '--secret', '--storage-driver',
-  '--storage-opt', '--tmpdir', '--transient-store', '--url', '--volumepath',
+  '--storage-opt', '--tmpdir', '--url', '--volumepath',
   '--namespace', '--address',
 ]);
 

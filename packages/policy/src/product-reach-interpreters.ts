@@ -2231,8 +2231,8 @@ export function checkUnsandboxedBuildRun(
   }
   if (name === 'cargo') {
     const CARGO_VALUE_FLAGS = new Set([
-      '-C', '--color', '-Z', '-F', '--features', '-p', '--package', '--exclude',
-      '--bin', '--example', '--test', '--bench', '--target', '--target-dir',
+      '-C', '--color', '-Z', '-F', '--features', '--exclude',
+      '--target', '--target-dir',
       '--profile', '-j', '--jobs', '--message-format', '--out-dir', '--artifact-dir',
       '--lockfile-path',
     ]);
@@ -2302,7 +2302,7 @@ export function checkUnsandboxedBuildRun(
           } else if (a.length >= 2) {
             for (let pos = 1; pos < a.length; pos += 1) {
               const ch = a[pos]!;
-              if (ch === 'F' || ch === 'p' || ch === 'j' || ch === 'Z') {
+              if (ch === 'F' || ch === 'j' || ch === 'Z') {
                 if (pos === a.length - 1 && ci + 1 < args.length) ci += 1;
                 break;
               }

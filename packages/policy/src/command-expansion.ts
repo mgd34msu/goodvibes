@@ -35,15 +35,16 @@ import {
   GIT_READONLY_SAFE_BOOL_SHORT_CHARS,
 } from './shell-ast/option-flag-specs.ts';
 import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
+import { WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
 
 
 const UNSAFE_REMEMBER_PREFIX_HEADS: ReadonlySet<string> = new Set([
+  ...Object.keys(WRAPPER_SPECS),
   '!', 'coproc', 'if', 'while', 'until', 'for', 'select', 'case', 'function',
-  'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'mksh', 'fish', 'eval', 'exec', 'source', '.',
-  'sudo', 'doas', 'su', 'runuser', 'env', 'xargs', 'parallel', 'find', 'rg', 'ripgrep', 'watch', 'entr', 'watchexec', 'script', 'flock', 'timeout', 'nohup', 'busybox',
-  'systemd-run', 'setsid', 'nice', 'time', 'command', 'builtin', 'taskset', 'chrt', 'ionice', 'stdbuf', 'strace', 'ltrace', 'gdb', 'chronic', 'unbuffer', 'caffeinate',
-  'bwrap', 'unshare', 'nsenter', 'chroot',
+  'sh', 'bash', 'bash5', 'zsh', 'zsh5', 'dash', 'ksh', 'ksh93', 'pdksh', 'oksh', 'ash', 'mksh', 'yash',
+  'fish', 'csh', 'tcsh', 'nu', 'nushell', 'elvish', 'xonsh', 'ion', 'eval', 'exec', 'source', '.',
+  'parallel', 'find', 'fd', 'fdfind', 'rg', 'ripgrep', 'busybox',
   'tmux', 'screen', 'byobu', 'zellij',
   'rm', 'unlink', 'shred', 'srm', 'wipe', 'wipefs', 'dd', 'mkfs', 'truncate', 'chmod', 'chown',
   'tee', 'cp', 'mv', 'ln', 'install', 'patch',
@@ -51,8 +52,12 @@ const UNSAFE_REMEMBER_PREFIX_HEADS: ReadonlySet<string> = new Set([
   'osascript', 'pwsh', 'powershell', 'swift', 'julia', 'rscript', 'elixir', 'erl', 'tclsh', 'wish', 'groovy', 'guile', 'racket',
   'uv', 'pip', 'pip3', 'pipx', 'poetry', 'pdm', 'hatch', 'bundle', 'gem', 'composer', 'dotnet', 'mix', 'bazel', 'nix',
   'gh', 'glab', 'aws', 'gcloud', 'az', 'systemctl', 'launchctl',
-  'awk', 'gawk', 'mawk', 'nawk', 'busybox-awk', 'sed', 'tar', 'gtar', 'bsdtar', 'unzip', 'crontab',
-  'curl', 'wget', 'ssh', 'slogin', 'autossh', 'mosh', 'scp', 'sftp', 'rsync', 'nc', 'ncat', 'socat',
+  'awk', 'gawk', 'mawk', 'nawk', 'busybox-awk', 'sed', 'gsed', 'tar', 'gtar', 'bsdtar', 'unzip', 'zip', 'cpio', '7z', '7za', '7zz', 'jar', 'crontab',
+  'vim', 'nvim', 'vi', 'view', 'vimdiff', 'gvim', 'ex', 'rview', 'rvim', 'ed', 'red',
+  'cmake', 'man', 'split', 'gsplit', 'sort',
+  'psql', 'mysql', 'mariadb', 'sqlite3', 'sqlcmd', 'clickhouse-client', 'cockroach', 'mongo', 'mongosh', 'redis-cli', 'valkey-cli', 'duckdb', 'cqlsh',
+  'docker-compose', 'podman-compose',
+  'curl', 'wget', 'ssh', 'slogin', 'autossh', 'mosh', 'scp', 'sftp', 'rsync', 'nc', 'ncat', 'netcat', 'socat', 'telnet',
   'make', 'just', 'task', 'terraform', 'ansible', 'ansible-playbook', 'helm', 'ctr', 'crictl', 'gradle', 'gradlew', 'mvn', 'mvnw',
 ]);
 
@@ -64,8 +69,10 @@ const UNSAFE_REMEMBER_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
 
 const UNSAFE_REMEMBER_CONTAINER_HEADS: ReadonlySet<string> = new Set(['docker', 'podman', 'nerdctl', 'finch']);
 const UNSAFE_REMEMBER_CONTAINER_SUBCOMMANDS: ReadonlySet<string> = new Set([
-  'run', 'exec', 'cp', 'compose', 'build', 'buildx', 'builder', 'play', 'kube', 'login', 'push',
-  'container', 'volume', 'system', 'swarm', 'plugin', 'context', 'trust', 'secret', 'config', 'stack', 'service',
+  'run', 'exec', 'create', 'cp', 'save', 'export', 'compose', 'build', 'buildx', 'builder',
+  'bake', 'f', 'b', 'dap', 'play', 'kube', 'login', 'push', 'pull', 'load', 'import', 'commit',
+  'start', 'restart', 'attach', 'rm', 'rmi', 'image', 'container', 'volume', 'system',
+  'swarm', 'plugin', 'context', 'trust', 'secret', 'config', 'stack', 'service',
 ]);
 
 const UNSAFE_REMEMBER_KUBE_HEADS: ReadonlySet<string> = new Set(['kubectl', 'oc']);

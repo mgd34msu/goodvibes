@@ -1258,7 +1258,7 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
 
   if (prog === 'gawk' || prog === 'awk' || prog === 'mawk' || prog === 'nawk') {
     const AWK_OTHER_VAL_SHORTS = new Set(['F', 'v', 'W']);
-    const AWK_OTHER_VAL_LONGS = new Set(['--field-separator', '--assign', '--debug', '--dump-variables', '--pretty-print', '--profile']);
+    const AWK_OTHER_VAL_LONGS = new Set(['--field-separator', '--assign']);
     let sawMainSourceFlag = false;
     const inlinePrograms: string[] = [];
     let afterDash = false;
@@ -1275,6 +1275,9 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
             || (flag.length >= 3 && '--file'.startsWith(flag))
             || (flag.length >= 3 && '--exec'.startsWith(flag))
             || (flag.length >= 3 && '--load'.startsWith(flag))
+            || (flag.length >= 3 && '--dump-variables'.startsWith(flag))
+            || (flag.length >= 3 && '--pretty-print'.startsWith(flag))
+            || (flag.length >= 3 && '--profile'.startsWith(flag))
           ) {
             sink.markOpaque();
             return;

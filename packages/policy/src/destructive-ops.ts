@@ -1590,7 +1590,7 @@ export function detectUnrecoverableDeletion(
         }
       }
     }
-    if (p === 'docker' || p === 'podman') {
+    if (p === 'docker' || p === 'podman' || p === 'nerdctl' || p === 'finch') {
       const directHit = checkContainerUnrecoverableArgs(p, args, argGlobFlags);
       if (directHit) return directHit;
       if (assignedMap) {

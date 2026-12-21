@@ -90,13 +90,121 @@ const FOLDERS: readonly (readonly string[])[] = [
 
 const FOLDERS_LOWER: readonly (readonly string[])[] = FOLDERS.map((run) => run.map((word) => word.toLowerCase()));
 
+/**
+ * Strict dot-anchored folder prefixes of multi-segment `FOLDERS` entries (e.g. `.git`, `.config`,
+ * `.config/git`, `.config/plasma-workspace`, `.local`, `.local/share`) where extracting an arbitrary
+ * directory tree directly populates an auto-execution folder (`hooks`, `autostart`, `systemd`, `fish`, etc.).
+ */
+const RELATIVE_AUTO_EXEC_ANCESTOR_SUFFIXES: readonly (readonly string[])[] = (() => {
+  const seen = new Set<string>();
+  const out: (readonly string[])[] = [];
+  for (const run of FOLDERS_LOWER) {
+    if (run.length < 2 || !run[0]!.startsWith('.')) continue;
+    for (let len = 1; len < run.length; len += 1) {
+      const prefix = run.slice(0, len);
+      const key = prefix.join('/');
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(prefix);
+      }
+    }
+  }
+  return out;
+})();
+
+/** System-rooted auto-execution directories whose ancestor directories enclose OS startup paths. */
+const SYSTEM_AUTO_EXEC_ANCESTOR_PATHS: ReadonlySet<string> = new Set([
+  '/',
+  '/etc',
+  '/var',
+  '/var/spool',
+  '/library',
+]);
+
 function segmentsOf(rawPath: string): string[] {
   return rawPath.replace(/\\/g, '/').split('/').filter((segment) => segment !== '' && segment !== '.');
+}
+
+function endsWithRun(segments: readonly string[], run: readonly string[]): boolean {
+  if (segments.length < run.length) return false;
+  const start = segments.length - run.length;
+  return run.every((word, offset) => segments[start + offset] === word);
 }
 
 function containsRun(segments: readonly string[], run: readonly string[]): boolean {
   for (let at = 0; at + run.length <= segments.length; at += 1) {
     if (run.every((word, offset) => segments[at + offset] === word)) return true;
+  }
+  return false;
+}
+
+function isNormalizedAncestorOrEqual(candidate: string, target: string): boolean {
+  if (candidate === target) return true;
+  if (candidate === '/') return target.startsWith('/');
+  return target.startsWith(`${candidate}/`);
+}
+
+/**
+ * Whether a directory-tree write targeting `targetPath` (from `tar -C`, `unzip -d`, `rsync -a`,
+ * `cp -r`, `7z x -o`, `cpio -D`, `docker build -o`, `docker cp`) encloses a known auto-execution
+ * folder or file (e.g. `~`, `~/.config`, `~/.config/git`, `~/.local`, `~/.local/share`,
+ * `~/Library`, `.git`, `/etc`, `/var/spool`, `/Library`, `/`) without false-positiving on normal
+ * project directories like `./dist`, `/tmp/extract`, or `~/Projects/foo/src`.
+ */
+export function pathEnclosesRunByItselfFolder(
+  targetPath: string,
+  homeDir?: string,
+): boolean {
+  const segments = segmentsOf(targetPath).map((segment) => segment.toLowerCase());
+  const normal = segments.length === 0 ? '/' : `/${segments.join('/')}`;
+  if (SYSTEM_AUTO_EXEC_ANCESTOR_PATHS.has(normal)) return true;
+  if (RELATIVE_AUTO_EXEC_ANCESTOR_SUFFIXES.some((suffix) => endsWithRun(segments, suffix))) {
+    return true;
+  }
+  if (homeDir) {
+    const homeSegs = segmentsOf(homeDir).map((segment) => segment.toLowerCase());
+    if (homeSegs.length > 0) {
+      const homeNorm = `/${homeSegs.join('/')}`;
+      // Target is $HOME itself or an ancestor of $HOME (e.g. `/home`, `/Users`), or `~/Library`.
+      if (isNormalizedAncestorOrEqual(normal, homeNorm)) return true;
+      if (normal === `${homeNorm}/library`) return true;
+    }
+  }
+  return false;
+}
+
+function globPathCanEncloseRunByItselfFolder(
+  targetPath: string,
+  homeDir?: string,
+): boolean {
+  const segments = segmentsOf(targetPath).map((segment) => segment.toLowerCase());
+  for (const suffix of RELATIVE_AUTO_EXEC_ANCESTOR_SUFFIXES) {
+    if (segments.length >= suffix.length) {
+      const start = segments.length - suffix.length;
+      if (suffix.every((word, offset) => posixGlobMatchesSegment(segments[start + offset]!, word))) {
+        return true;
+      }
+    }
+  }
+  const fixedTargets: string[][] = [
+    ['etc'],
+    ['var'],
+    ['var', 'spool'],
+    ['library'],
+  ];
+  if (homeDir) {
+    const homeSegs = segmentsOf(homeDir).map((segment) => segment.toLowerCase());
+    if (homeSegs.length > 0) {
+      fixedTargets.push(homeSegs, [...homeSegs, 'library']);
+    }
+  }
+  for (const targetSegs of fixedTargets) {
+    if (
+      segments.length === targetSegs.length
+      && targetSegs.every((word, idx) => posixGlobMatchesSegment(segments[idx]!, word))
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -178,6 +286,7 @@ export function writesRunByItself(
   directory: string | undefined,
   searchPath: readonly string[] = [],
   homeDir?: string,
+  isDirectoryTree = false,
 ): string | undefined {
   const baseFolders = searchPath.filter((folder) => isAbsolute(folder)).map((folder) => resolve(folder));
   const folders = [
@@ -191,6 +300,10 @@ export function writesRunByItself(
       }),
     ),
   ];
+
+  const matchesPath = (candidate: string): boolean =>
+    pathRunsByItself(candidate, folders)
+    || (isDirectoryTree && pathEnclosesRunByItselfFolder(candidate, homeDir));
 
   for (const rawInputPath of paths) {
     const raw = rawInputPath.trim().replace(/^["']|["']$/g, '');
@@ -237,13 +350,18 @@ export function writesRunByItself(
         given = directory ? resolve(directory, variant) : resolve(variant);
       }
 
-      if (pathRunsByItself(given, folders)) return raw;
-      if (/[*?[]/.test(variant) && globPathCanRunByItself(given, folders)) return raw;
+      if (matchesPath(given)) return raw;
+      if (
+        /[*?[]/.test(variant)
+        && (globPathCanRunByItself(given, folders) || (isDirectoryTree && globPathCanEncloseRunByItselfFolder(given, homeDir)))
+      ) {
+        return raw;
+      }
       try {
         const followed = resolvePathFollowSymlinks(rawBase, rawUnresolved);
-        if (followed !== given && pathRunsByItself(followed, folders)) return raw;
+        if (followed !== given && matchesPath(followed)) return raw;
         const real = resolvePathThroughSymlinks(given);
-        if (real !== given && real !== followed && pathRunsByItself(real, folders)) return raw;
+        if (real !== given && real !== followed && matchesPath(real)) return raw;
       } catch {
         // keep lexical check
       }

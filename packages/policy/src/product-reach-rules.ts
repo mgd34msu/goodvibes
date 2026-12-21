@@ -3,6 +3,7 @@ import { hostname } from 'node:os';
 import {
   BAKE_BOOL_FLAGS,
   BAKE_VALUE_FLAGS,
+  checkContainerBuildAllowValue,
   COMPOSE_READONLY_SUBS,
   CONTAINER_BUILD_BOOL_FLAGS,
   CONTAINER_BUILD_VALUE_FLAGS,
@@ -17,6 +18,7 @@ import {
 } from './shell-ast/container-build-flags.ts';
 import {
   canDynamicWordBeFlag,
+  CONTAINER_GLOBAL_SAFE_BOOL_LONG_FLAGS,
   CONTAINER_GLOBAL_VALUE_LONG_FLAGS,
   type GlobHint,
   NCAT_BOOL_LONG_FLAGS,
@@ -1210,6 +1212,13 @@ export function checkContainerBindMounts(
           }
           continue;
         }
+        if (tok === '--allow' || tok.startsWith('--allow=')) {
+          const isEq = tok.startsWith('--allow=');
+          const allowVal = isEq ? tok.slice('--allow='.length) : (bi + 1 < containerTokens.length ? stripOuterRawQuotes(containerTokens[++bi]!) : undefined);
+          const allowReason = checkContainerBuildAllowValue(allowVal, Boolean(isEq ? built : tokenBuiltFlags?.[bi]), isEq ? tokenGlobFlags?.[bi] : tokenGlobFlags?.[bi]);
+          if (allowReason) return { reachesProduct: true, reason: allowReason };
+          continue;
+        }
         if (!tok.includes('=') && CONTAINER_BUILD_VALUE_FLAGS.has(tok) && bi + 1 < containerTokens.length) {
           bi += 1;
         } else if (!tok.includes('=') && !CONTAINER_BUILD_BOOL_FLAGS.has(tok)) {
@@ -1275,10 +1284,10 @@ export function checkContainerBindMounts(
     '--tail',
   ]);
   const CONTAINER_RUN_BOOL_LONG_FLAGS = new Set([
+    ...CONTAINER_GLOBAL_SAFE_BOOL_LONG_FLAGS,
     '--rm', '--interactive', '--tty', '--detach', '--init', '--read-only', '--sig-proxy',
     '--publish-all', '--oom-kill-disable', '--disable-content-trust', '--help', '--no-healthcheck',
-    '--quiet', '--all', '--no-trunc', '--force', '--no-cache', '--debug', '--tls', '--tlsverify',
-    '--version',
+    '--quiet', '--all', '--no-trunc', '--force', '--no-cache',
   ]);
   const CONTAINER_RUN_BOOL_SHORT_CHARS = new Set(['d', 'i', 't', 'P', 'q', 'h', 'D', 'f']);
 
@@ -2754,7 +2763,7 @@ export function checkGitExecArgs(
     // following any non-`=` option outside the strict boolean-flag allowlist.
     if (word.startsWith('--')) {
       if (!word.includes('=')) {
-        if (GIT_SUB_VALUE_LONG_FLAGS.has(word)) {
+        if (GIT_SUB_VALUE_LONG_FLAGS.has(word) && (word !== '--remote' || sub === 'archive')) {
           if (index + 1 < subArgs.length) index += 1;
         } else if (!GIT_SUB_SAFE_BOOL_LONG_FLAGS.has(word)) {
           prevSubFlagCouldTakeValue = true;

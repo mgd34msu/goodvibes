@@ -31,7 +31,7 @@ export const PSQL_DIRECT_EXEC_RE =
 const PSQL_SQL_FILE_FUNC_NAME =
   '(?:pg_read_(?:file|binary_file)|pg_ls_(?:dir|logdir|waldir|tmpdir|archive_statusdir)|pg_stat_file|pg_file_(?:write|rename|unlink)|lo_(?:import|export))';
 export const PSQL_SQL_EXEC_OR_FILE_RE = new RegExp(
-  `\\bcopy\\b[\\s\\S]*\\b(?:to|from)\\s+program\\b`
+  `\\bcopy\\b[\\s\\S]*\\b(?:to|from)\\s+(?:program\\b|(?:e|u&)?'|\\$)`
   + `|(?:^|[\\s,(;=+\\-*/|&~<>!.])(?:"${PSQL_SQL_FILE_FUNC_NAME}"|${PSQL_SQL_FILE_FUNC_NAME}\\b)\\s*\\(`,
   'i',
 );
@@ -40,7 +40,8 @@ export const PSQL_INCLUDE_RE =
 
 export const MYSQL_DIRECT_EXEC_RE = /(?:\\!|(?:^|[\r\n;]|\\[gGc])\s*(?:system\b|tee\b|pager\b))/i;
 export const MYSQL_SHORT_EXEC_RE = /\\[PT]/;
-export const MYSQL_FILE_IO_RE = /\bload\s+data\b[\s\S]*\binfile\b|\binto\s+(?:outfile|dumpfile)\b/i;
+export const MYSQL_FILE_IO_RE =
+  /\bload\s+(?:data|xml)\b[\s\S]*\binfile\b|\binto\s+(?:outfile|dumpfile)\b|(?:^|[\s,(;=+\-*/|&~<>!.])(?:`load_file`|"load_file"|load_file\b)\s*\(/i;
 export const MYSQL_INCLUDE_RE = /(?:(?:^|[\r\n;]|\\[gGc])\s*source\s+|\\\.\s*)([^\r\n;]+)/gi;
 
 export const DB_NESTED_INCLUDE_RE =
@@ -53,7 +54,25 @@ interface SqlStripOptions {
   readonly unwrapMysqlConditional: boolean;
   readonly stripHashComments: boolean;
   readonly backslashEscapeQuotes: boolean;
+  readonly backtickIdentifiers?: boolean;
+  readonly bracketIdentifiers?: boolean;
   readonly stripQuotedContents?: boolean;
+}
+
+function isDollarQuoteStart(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return code >= 0x80 || (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x5f;
+}
+
+function isDollarQuoteCont(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    code >= 0x80
+    || (code >= 0x41 && code <= 0x5a)
+    || (code >= 0x61 && code <= 0x7a)
+    || (code >= 0x30 && code <= 0x39)
+    || code === 0x5f
+  );
 }
 
 function matchDollarQuoteTag(sql: string, start: number): string | undefined {
@@ -61,9 +80,9 @@ function matchDollarQuoteTag(sql: string, start: number): string | undefined {
   const n = sql.length;
   let j = start + 1;
   if (j < n && sql[j] === '$') return '$$';
-  if (j >= n || !/[A-Za-z_]/.test(sql[j]!)) return undefined;
+  if (j >= n || !isDollarQuoteStart(sql[j]!)) return undefined;
   j += 1;
-  while (j < n && /[A-Za-z0-9_]/.test(sql[j]!)) j += 1;
+  while (j < n && isDollarQuoteCont(sql[j]!)) j += 1;
   if (j < n && sql[j] === '$') return sql.slice(start, j + 1);
   return undefined;
 }
@@ -156,6 +175,50 @@ function scanSqlWithOptions(sql: string, opts: SqlStripOptions): string {
             continue;
           }
           out.push('"');
+          break;
+        }
+        if (!opts.stripQuotedContents) out.push(sc);
+        i += 1;
+      }
+      continue;
+    }
+
+    // Backtick-quoted SQL identifier `` `...` `` (MySQL / MariaDB / SQLite; escaped with `` `` ``).
+    if (opts.backtickIdentifiers && ch === '`') {
+      out.push('`');
+      i += 1;
+      while (i < n) {
+        const sc = sql[i]!;
+        if (sc === '`') {
+          i += 1;
+          if (i < n && sql[i] === '`') {
+            if (!opts.stripQuotedContents) out.push('``');
+            i += 1;
+            continue;
+          }
+          out.push('`');
+          break;
+        }
+        if (!opts.stripQuotedContents) out.push(sc);
+        i += 1;
+      }
+      continue;
+    }
+
+    // Bracket-quoted SQL identifier `[...]` (SQLite / SQL Server; escaped with `]]`).
+    if (opts.bracketIdentifiers && ch === '[') {
+      out.push('[');
+      i += 1;
+      while (i < n) {
+        const sc = sql[i]!;
+        if (sc === ']') {
+          i += 1;
+          if (i < n && sql[i] === ']') {
+            if (!opts.stripQuotedContents) out.push(']]');
+            i += 1;
+            continue;
+          }
+          out.push(']');
           break;
         }
         if (!opts.stripQuotedContents) out.push(sc);
@@ -278,14 +341,39 @@ export function stripSqlCommentsBothModes(sql: string): {
   };
 }
 
-/** Deduplicated SQL variants (raw + flat + flat-backslash + nested comment-stripped). */
+/** Deduplicated SQL variants (raw + flat + flat-backslash + backtick/bracket identifier modes + nested). */
 export function stripSqlCommentsVariants(sql: string): readonly string[] {
   const { flat, flatBackslash, nested } = stripSqlCommentsBothModes(sql);
-  const out: string[] = [sql];
-  if (flat !== sql) out.push(flat);
-  if (flatBackslash !== sql && flatBackslash !== flat) out.push(flatBackslash);
-  if (nested !== sql && nested !== flat && nested !== flatBackslash) out.push(nested);
-  return out;
+  const seen = new Set<string>([sql, flat, flatBackslash, nested]);
+  const hasBacktick = sql.includes('`');
+  const hasBracket = sql.includes('[');
+  if (hasBacktick) {
+    seen.add(scanSqlWithOptions(sql, {
+      nested: false,
+      unwrapMysqlConditional: true,
+      stripHashComments: true,
+      backslashEscapeQuotes: false,
+      backtickIdentifiers: true,
+    }));
+    seen.add(scanSqlWithOptions(sql, {
+      nested: false,
+      unwrapMysqlConditional: true,
+      stripHashComments: true,
+      backslashEscapeQuotes: true,
+      backtickIdentifiers: true,
+    }));
+  }
+  if (hasBracket) {
+    seen.add(scanSqlWithOptions(sql, {
+      nested: false,
+      unwrapMysqlConditional: true,
+      stripHashComments: true,
+      backslashEscapeQuotes: false,
+      backtickIdentifiers: hasBacktick,
+      bracketIdentifiers: true,
+    }));
+  }
+  return [...seen];
 }
 
 export function mysqlTextHasDirectExec(text: string): boolean {
@@ -294,23 +382,19 @@ export function mysqlTextHasDirectExec(text: string): boolean {
       return true;
     }
   }
-  // Check unquoted `\P` / `\T` outside SQL string literals under both backslash and non-backslash quote rules.
-  const noQuotesStd = scanSqlWithOptions(text, {
-    nested: false,
-    unwrapMysqlConditional: true,
-    stripHashComments: false,
-    backslashEscapeQuotes: false,
-    stripQuotedContents: true,
-  });
-  if (MYSQL_SHORT_EXEC_RE.test(noQuotesStd)) return true;
-  const noQuotesBs = scanSqlWithOptions(text, {
-    nested: false,
-    unwrapMysqlConditional: true,
-    stripHashComments: false,
-    backslashEscapeQuotes: true,
-    stripQuotedContents: true,
-  });
-  return MYSQL_SHORT_EXEC_RE.test(noQuotesBs);
+  // Check unquoted `\P` / `\T` outside SQL string literals under both backslash, non-backslash, and backtick quote rules.
+  const hasBacktick = text.includes('`');
+  const stripConfigs: readonly SqlStripOptions[] = [
+    { nested: false, unwrapMysqlConditional: true, stripHashComments: false, backslashEscapeQuotes: false, stripQuotedContents: true },
+    { nested: false, unwrapMysqlConditional: true, stripHashComments: false, backslashEscapeQuotes: true, stripQuotedContents: true },
+    ...(hasBacktick
+      ? [
+          { nested: false, unwrapMysqlConditional: true, stripHashComments: false, backslashEscapeQuotes: false, backtickIdentifiers: true, stripQuotedContents: true },
+          { nested: false, unwrapMysqlConditional: true, stripHashComments: false, backslashEscapeQuotes: true, backtickIdentifiers: true, stripQuotedContents: true },
+        ]
+      : []),
+  ];
+  return stripConfigs.some((cfg) => MYSQL_SHORT_EXEC_RE.test(scanSqlWithOptions(text, cfg)));
 }
 
 export function psqlTextHasDirectExec(text: string): boolean {
@@ -387,7 +471,6 @@ export const PSQL_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
 
 export const MYSQL_NON_SQL_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '-h', '--host', '-P', '--port', '-u', '--user', '-D', '--database', '-S', '--socket',
-  '--defaults-file', '--defaults-extra-file', '--defaults-group-suffix',
   '--ssl-mode', '--ssl-ca', '--ssl-cert', '--ssl-key', '--protocol',
   '--default-character-set', '--delimiter',
 ]);
@@ -414,7 +497,7 @@ export const GENERIC_DB_NON_SQL_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '-D', '--database', '-P', '--password', '--pset', '-S', '--socket', '-F', '--field-separator',
   '--format', '-t', '--timeout', '--url', '--uri', '-n', '-a', '-s', '--separator',
   '-o', '--output', '-L', '--log-file', '-v', '--variable', '--set',
-  '-R', '--record-separator', '-T', '--table-attr', '--defaults-file', '--defaults-extra-file',
+  '-R', '--record-separator', '-T', '--table-attr',
   '--ssl-mode', '--ssl-ca', '--ssl-cert', '--ssl-key', '--protocol', '--default-character-set',
   '-separator', '-nullvalue', '-newline', '-vfs', '-nonce', '-mmap', '-maxsize', '-pagesize',
 ]);

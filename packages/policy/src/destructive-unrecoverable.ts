@@ -46,7 +46,7 @@ export const UNRECOVERABLE_DB_CLIENTS: ReadonlySet<string> = new Set([
   'mongo', 'mongosh', 'redis-cli', 'valkey-cli', 'duckdb', 'cqlsh',
 ]);
 
-const UNRECOVERABLE_DB_RE = /\b(?:drop\s+(?:(?:global\s+|local\s+)?temporary\s+table|temp\s+table|materialized\s+view|table|database|schema|collection|index|view|keyspace)|truncate\s+(?:table\s+)?[`"\w]|delete\s+from\s+(?:only\s+)?[`"[\w]|flushall|flushdb|dropdatabase\s*\(|\.drop\s*\()/i;
+const UNRECOVERABLE_DB_RE = /\b(?:drop\s+(?:(?:global\s+|local\s+)?temporary\s+table|temp\s+table|materialized\s+view|table|database|schema|collection|index|view|keyspace)|truncate\s+(?:table\s+)?[`"\w]|delete\s+from\s+(?:only\s+)?[`"[\w]|flushall|flushdb|dropdatabase\s*(?:\(|:)|dropindexes\s*(?:\(|:)|dropallusersfromdatabase\s*(?:\(|:))|\.\s*(?:drop|dropindex|dropindexes|deletemany|deleteone|remove|bulkwrite|findoneanddelete|dropuser|dropallusers|droprole|dropallroles)\s*\(|\{\s*["']?drop["']?\s*:/i;
 
 const PSQL_SET_VAR_CMD_RE = /\\(?:set|gset|getenv|prompt)\b/i;
 
@@ -105,9 +105,12 @@ function normalizeDbArgTokenVariants(token: string): readonly string[] {
 
 export function normalizeSqlForUnrecoverableCheck(sql: string): string {
   // Unwrap MySQL/MariaDB executable conditional comments (`/*!50000 ... */`, `/*M!100000 ... */`)
-  // and strip both flat and nested SQL comments cleanly.
-  const { flat, nested } = stripSqlCommentsBothModes(sql);
-  return UNRECOVERABLE_DB_RE.test(nested) ? nested : flat;
+  // and strip flat, backtick/bracket, and nested SQL comments cleanly.
+  const variants = stripSqlCommentsVariants(sql);
+  for (const variant of variants) {
+    if (UNRECOVERABLE_DB_RE.test(variant)) return variant;
+  }
+  return stripSqlCommentsBothModes(sql).flat;
 }
 
 export function splitGitSubcommandOptions(
@@ -230,16 +233,46 @@ export function checkContainerUnrecoverableArgs(
   if (sub === 'volume' && (action === 'rm' || action === 'remove' || action === 'prune')) {
     return `unrecoverable container volume loss via "${p} volume ${action}"`;
   }
-  if (sub === 'system' && action === 'prune') {
+  if (sub === 'system' && action === 'reset') {
+    let isHelpOnly = false;
+    let sawOther = false;
     for (let ri = 0; ri < rest.length; ri += 1) {
       const w = rest[ri]!;
       if (w === '--') break;
+      if (canDynamicWordBeFlag(w, false, restGlobs?.[ri])) {
+        sawOther = true;
+        break;
+      }
+      if (w === '--help' || w === '-h') isHelpOnly = true;
+      else sawOther = true;
+    }
+    if (!isHelpOnly || sawOther) {
+      return `unrecoverable container state/volume reset via "${p} system reset"`;
+    }
+  }
+  if (sub === 'system' && action === 'prune') {
+    let prevFlagCouldTakeValue = false;
+    for (let ri = 0; ri < rest.length; ri += 1) {
+      const w = rest[ri]!;
+      if (w === '--') {
+        if (prevFlagCouldTakeValue) {
+          prevFlagCouldTakeValue = false;
+          continue;
+        }
+        break;
+      }
+      prevFlagCouldTakeValue = false;
       if (
         w === '--volumes'
         || (w.startsWith('--volumes=') && !/^--volumes=(?:0|f|false)$/i.test(w))
         || canDynamicWordBeFlag(w, false, restGlobs?.[ri])
       ) {
         return `unrecoverable container volume prune via "${p} system prune --volumes"`;
+      }
+      if (w === '--filter') {
+        if (ri + 1 < rest.length) ri += 1;
+      } else if (w.startsWith('--') && !w.includes('=') && w !== '--all' && w !== '--force' && w !== '--help') {
+        prevFlagCouldTakeValue = true;
       }
     }
   }
@@ -534,7 +567,9 @@ export function checkDbClientUnrecoverableExpanded(
         }
 
         // Check `--init-command` before `--init` so `--init-command` is matched as SQL exec, not script file.
-        const initCmdOpt = matchLongOpt(v, '--init-command', 7);
+        // For `mysql`/`mariadb`, `--init` (6 chars) is a unique prefix of `--init-command`, whereas
+        // for `sqlite3`/`duckdb`, `--init` is the script-file flag so require >= 7 chars (`--init-`).
+        const initCmdOpt = matchLongOpt(v, '--init-command', p === 'mysql' || p === 'mariadb' ? 6 : 7);
         if (initCmdOpt !== null) {
           if (initCmdOpt.hasEq) {
             if (item.unresolved) return `unrecoverable or dynamic database statement via "${p}"`;

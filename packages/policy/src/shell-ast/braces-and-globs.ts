@@ -434,15 +434,27 @@ function compilePosixGlobBracket(
       const endChar = pattern[k + 2]!;
       const startCode = startChar.charCodeAt(0);
       const endCode = endChar.charCodeAt(0);
+      const isUpper = (c: string): boolean => c >= 'A' && c <= 'Z';
+      const isLower = (c: string): boolean => c >= 'a' && c <= 'z';
       if (startCode <= endCode) {
         parts += `${escapeRegexCharClassLiteral(startChar)}-${escapeRegexCharClassLiteral(endChar)}`;
+        if (!negated) {
+          // Under locale collation (`LC_COLLATE` / Bash default `globasciiranges` off), ASCII letter
+          // ranges interleave uppercase and lowercase (`a A b B ...`), so `[R-T]` matches `s` and
+          // `[a-c]` matches `B`. Conservatively include the opposite-case span for non-negated letter ranges.
+          if (isUpper(startChar) && isUpper(endChar)) {
+            parts += `${startChar.toLowerCase()}-${endChar.toLowerCase()}`;
+          } else if (isLower(startChar) && isLower(endChar)) {
+            parts += `${startChar.toUpperCase()}-${endChar.toUpperCase()}`;
+          }
+        }
       } else if (!negated) {
         // Inverted range in positive class (e.g. `[z-av]` or UTF-8 collation `[a-Z]`):
         // In C locale `z-a` is empty (while following `v` still matches); in UTF-8 collation `a-Z`
         // spans `a-z` and `A-Z` when lowercase `startChar.toUpperCase() <= endChar`.
         const isLowerToUpperCollation =
-          startChar >= 'a' && startChar <= 'z'
-          && endChar >= 'A' && endChar <= 'Z'
+          isLower(startChar)
+          && isUpper(endChar)
           && startChar.toUpperCase() <= endChar;
         if (isLowerToUpperCollation) {
           parts += `${escapeRegexCharClassLiteral(startChar)}-zA-${escapeRegexCharClassLiteral(endChar)}`;

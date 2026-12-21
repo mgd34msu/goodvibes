@@ -206,7 +206,7 @@ export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
     boolShortFlags: flags('-c', '-C', '-d', '-D', '-f', '-h', '-i', '-k', '-n', '-q', '-r', '-t', '-T', '-v', '-V', '-w', '-x', '-y', '-z', '-Z'),
     optionalLongFlags: flags(
       '--timestamps', '--decode-fds', '--absolute-timestamps', '--always-show-pid',
-      '--daemonize', '--stack-traces', '--strings-in-hex', '--quiet', '--verbose',
+      '--daemonize', '--stack-traces', '--strings-in-hex',
     ),
   },
   ltrace: {

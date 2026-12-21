@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -20,7 +21,7 @@ import { salvageGoodVibesHomeDatabase } from './salvage.ts';
 const tempDirs: string[] = [];
 
 function makePrivateTempDir(prefix = 'gv-salvage-test-'): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   chmodSync(dir, 0o700);
   tempDirs.push(dir);
   return dir;
@@ -84,6 +85,7 @@ describe('salvageGoodVibesHomeDatabase', () => {
     sink2.close();
     const fakeWal = join(outsideDir, 'fake-wal');
     writeFileSync(fakeWal, 'wal-bytes');
+    rmSync(join(dir2, 'goodvibes.db-wal'), { force: true });
     symlinkSync(fakeWal, join(dir2, 'goodvibes.db-wal'));
     await expect(salvageGoodVibesHomeDatabase(dir2)).rejects.toThrow(/symlink/i);
   });

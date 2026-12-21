@@ -30,7 +30,7 @@ function buildLlmsFull(): string {
   for (const rel of DOC_PARTS) {
     const abs = resolve(rel);
     if (existsSync(abs)) {
-      sections.push(`<!-- source: ${rel} -->`, readFileSync(abs, 'utf8').trim(), '');
+      sections.push(`<!-- source: ${rel} -->`, readFileSync(abs, 'utf8').replace(/\r\n/g, '\n').trim(), '');
     }
   }
 
@@ -53,7 +53,7 @@ const generated = buildLlmsFull();
 const checkOnly = process.argv.includes('--check');
 
 if (checkOnly) {
-  const existing = existsSync(outPath) ? readFileSync(outPath, 'utf8') : '';
+  const existing = existsSync(outPath) ? readFileSync(outPath, 'utf8').replace(/\r\n/g, '\n') : '';
   if (existing !== generated) {
     console.error('llms:check FAILED: docs/llms-full.txt is out of date. Run `bun run llms:generate`.');
     process.exit(1);

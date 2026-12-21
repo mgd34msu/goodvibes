@@ -1,6 +1,6 @@
 # Terminal App (TUI) Guide
 
-GoodVibes v4.1.0 ships a single unified terminal application (`goodvibes`) backed by a 2D cell-grid ANSI compositor with frame coalescing, borderless workspace modals, **71 declarative slash commands**, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
+GoodVibes v4.2.0 ships a single unified terminal application (`goodvibes`) backed by a 2D cell-grid ANSI compositor with frame coalescing, borderless workspace modals, **71 declarative slash commands**, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
 
 ---
 

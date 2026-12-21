@@ -636,7 +636,7 @@ export function createPaymentsModule(
     manifest: {
       id: 'mod-payments',
       name: 'Payment Containment',
-      version: '4.1.1',
+      version: '4.2.0',
       kind: 'tool-pack',
       description: 'Tokenized payment profiles, isolated encrypted card autofill, zero-tolerance checkout extraction/repricing, purchase windows, and boot recovery',
       capabilities: [

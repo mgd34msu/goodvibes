@@ -8,6 +8,39 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [4.2.0] - 2026-12-21
+
+Minor feature and architecture release delivering Worker-isolated QuickJS-WASM plugins with persistent SQLite KV storage, opt-in npm bundling and live dev hot reload, Desktop Shell v2 native controls, Antigravity + ACP presets, SQLite-persisted external protocol runs, daemon opt-in module decoupling, and sandbox/crypto cleanup.
+
+### Added
+
+- **Worker-Isolated QuickJS-WASM Plugin Runtime (`@goodvibes/tools-core`, `apps/daemon`)**:
+  - Moved third-party QuickJS-WASM plugin execution off the main daemon event loop into dedicated Bun `Worker` threads (`worker-proxy.ts`, `plugin-worker-entry.ts`) backed by a `SharedArrayBuffer` Atomics interrupt channel and cross-thread `AsyncLocalStorage` context propagation (`eventDepthStore`), keeping daemon RPC/WS/UI handling responsive even if a plugin enters a tight synchronous loop.
+- **Plugin-Scoped Persistent SQLite KV Storage (`@goodvibes/plugin-sdk`, `@goodvibes/kernel`, `@goodvibes/tools-core`, `apps/daemon`)**:
+  - Added `api.storage.{get,set,delete,list}` backed by SQLite table `plugin_kv_storage` (`CORE_MIGRATIONS` v5) with strict per-plugin namespace isolation, per-plugin quotas (500 keys, 64 KiB per value, 2 MiB total), vault-secret redaction on write, and automatic cleanup on bundle uninstall.
+- **Opt-In `--bundle-npm` Plugin Bundler (`@goodvibes/tools-core`, `apps/cli`)**:
+  - Added opt-in `--bundle-npm` to `goodvibes plugin build` (off by default) with strict `<pluginDir>/node_modules/` confinement (zero upward walking), symlink-escape rejection, Node/Bun built-in & `.node`/`.wasm` blocking, triple-parser import-macro validation across every transitive dependency file, 250-file / 4 MiB output caps, and supply-chain safety warnings.
+- **Opt-In Live Dev Plugin Hot Reload (`@goodvibes/tools-core`, `apps/daemon`)**:
+  - Added opt-in `plugins.devHotReload` (default `false`, toggleable live via `settings.set`) watching local `limited` dev plugin directories with debounced `fs.watch`, ignoring `.git/`, `node_modules/`, swap files, and symlinks, never escalating `untrusted` or silently rebinding `trusted` plugins, and broadcasting `plugin.changed` (`reason: 'hot_reload'`) so WebUI and TUI refresh commands, tools, and panels live.
+- **Desktop Shell v2 (`apps/desktop`, `apps/web`)**:
+  - Removed unused `load_window_state` / `save_window_state` IPC commands and enforced 1:1 Rust/TypeScript IPC conformance (`desktop:bundle-check`, 19/19 IPC commands).
+  - Wired `startLocalDaemon`, `openNewWindow`, `openDeepLink`, and multi-host switching (`DesktopHostSwitcher`, `DesktopShellSettings`) into Desktop WebUI controls.
+  - Added dedicated loopback-only desktop preview window (`preview_window.rs`), native Linux (Wayland/Hyprland/KDE/GNOME/X11) and macOS screenshot capture with lazy-loaded canvas annotator (`media.rs`, `ScreenshotAnnotatorModal`), native OS speech dictation hook, and workspace-contained file reveal/open (`files.rs`).
+- **SQLite-Persisted External Protocol Runs & Antigravity / ACP Presets (`@goodvibes/kernel`, `@goodvibes/driver-core`, `@goodvibes/driver-antigravity`, `apps/daemon`, `apps/cli`, `apps/web`)**:
+  - Persisted `/v1/runs` and `/a2a` tasks in `external_protocol_runs` (`CORE_MIGRATIONS` v4) with bounded pruning and startup reconciliation across daemon restarts.
+  - Enabled Antigravity (`agy`) runtime with steer/rollback support via ACP (keeping unit tests strictly stubbed against `spawnImpl`) and added first-class ACP presets (`claude-code-acp`, `cursor-agent`, `kiro-cli`, `pi-acp`) across daemon, CLI, and WebUI.
+
+### Changed
+
+- **Decoupled Daemon Startup from Opt-In Modules (`apps/daemon`, `@goodvibes/redaction`, `scripts/architecture-check.ts`)**:
+  - Moved `CardMaterialRedactor` into spine `@goodvibes/redaction`, eliminated all static runtime imports from `modules/` across `apps/daemon/src/` via typed lazy runtime ports (`opt-in-ports.ts`), and added a permanent AST check in `scripts/architecture-check.ts`.
+- **Sandbox, Crypto & Codebase Simplification (`@goodvibes/sandbox`, `@goodvibes/relay-protocol`, `apps/desktop`, `scripts/`)**:
+  - Removed host `python3` dependency from Linux Landlock using native `bun:ffi` `libc` syscalls.
+  - Replaced BigInt Poly1305 with constant-time 10×13-bit fixed-limb Poly1305 in `@goodvibes/relay-protocol`.
+  - Removed unwired `remote-sandbox.ts` (1,275 LOC), removed dead code across `packages/` and `apps/`, dropped the arbitrary file-size check, and decomposed `apps/desktop/src-tauri/src/lib.rs` into focused Rust modules.
+
+---
+
 ## [4.1.1] - 2026-12-21
 
 Patch release focusing on PWA hardening and cleaning up unsupported scaffolded targets (removing the unused `apps/mobile` Expo scaffold and native Windows runtime/CI/release code; GoodVibes targets Linux, macOS, and Windows via WSL2).

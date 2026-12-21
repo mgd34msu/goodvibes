@@ -309,7 +309,7 @@ export function createGitLabForgeModule(
     manifest: {
       id: 'forge-gitlab',
       name: 'GitLab Forge',
-      version: '4.1.1',
+      version: '4.2.0',
       kind: 'forge',
       description: 'GitLab merge requests, pipeline status checks, and issues via GitLab REST API v4',
       capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list'],

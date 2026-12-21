@@ -307,7 +307,7 @@ export function createOnePasswordModule(
     manifest: {
       id: 'secrets-1password',
       name: '1Password Secrets',
-      version: '4.1.1',
+      version: '4.2.0',
       kind: 'tool-pack',
       description: '1Password CLI (op) vault metadata lookup, safe secret-reference verification, and op:// resolver integration (zero plaintext over RPC)',
       capabilities: ['onepassword.listItems', 'onepassword.verifyRef'],

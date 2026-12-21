@@ -1,6 +1,6 @@
 {
   "name": "@goodvibes/plugin-sdk",
-  "version": "4.1.1",
+  "version": "4.2.0",
   "description": "Typed SDK and authoring helpers for GoodVibes v4 sandboxed plugins",
   "type": "module",
   "exports": {

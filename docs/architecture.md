@@ -1,6 +1,6 @@
 # GoodVibes v4 Architecture
 
-GoodVibes v4.1.0 is a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` and zero production double-casts enforced via AST), **React**, and **Tauri v2 (Rust)**.
+GoodVibes v4.2.0 is a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` and zero production double-casts enforced via AST), **React**, and **Tauri v2 (Rust)**.
 
 ---
 
@@ -10,7 +10,7 @@ GoodVibes v4.1.0 is a strict layered workspace built on **Bun 1.3.14**, **strict
 packages/     25 core platform spine, unified driver, protocol, and shared service packages
 modules/      37 opt-in defineModule(...) extensions (lazily loaded, ModuleContext ABI, live-toggleable)
 apps/         4 unified surfaces (cli, daemon, web/PWA, desktop) sharing one daemon & wire protocol
-scripts/      20 automated CI validation checks, isolated test runner, perf benchmarks, docs generator, installers
+scripts/      19 automated CI validation checks, isolated test runner, perf benchmarks, docs generator, installers
 docs/         User, operator, security, and generated LLM reference docs
 ```
 

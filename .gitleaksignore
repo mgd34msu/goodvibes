@@ -143,3 +143,4 @@ a8887d68ea213c736ccb66beb6395a1f05e33e5b:apps/daemon/src/room-posture-git-and-mc
 825a405f67690c411a51ffcd4abb67f31847e449:packages/tools-core/src/multi-workspace-ptc-codemode-mcp-hardening.test.ts:generic-api-key:510
 55cbd344a409194cf3c968488d704e62f838ce2a:modules/mod-remote-access/src/native-push.test.ts:generic-api-key:68
 55cbd344a409194cf3c968488d704e62f838ce2a:modules/mod-remote-access/src/native-push.test.ts:generic-api-key:237
+a63ebb08900f3f0aae73f90644ce096d8ef76d8f:apps/daemon/src/plugin-kv-and-hot-reload.test.ts:generic-api-key:141

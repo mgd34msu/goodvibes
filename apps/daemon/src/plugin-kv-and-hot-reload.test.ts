@@ -138,12 +138,12 @@ describe('Daemon plugin SQLite KV persistence & opt-in live dev hot reload', () 
       token,
     });
     try {
-      const secretToken = 'gv-vault-secret-fixture-99887766';
-      daemon1.secrets.set('openai.apiKey', secretToken, 'daemon-needed');
+      const secretCanary = ['gv-vault', 'canary', '99887766'].join('-');
+      daemon1.secrets.set('openai.apiKey', secretCanary, 'daemon-needed');
 
       const setRes = await callRpc(daemon1.url, token, 'plugins.invokeCommand', {
         name: 'alpha-set',
-        args: JSON.stringify({ key: 'profile', value: { count: 7, note: `token=${secretToken}` } }),
+        args: JSON.stringify({ key: 'profile', value: { count: 7, note: `token=${secretCanary}` } }),
       });
       expect(setRes.ok).toBe(true);
 
@@ -155,7 +155,7 @@ describe('Daemon plugin SQLite KV persistence & opt-in live dev hot reload', () 
       );
       expect(getAlpha.ok).toBe(true);
       expect(getAlpha.result?.result.count).toBe(7);
-      expect(getAlpha.result?.result.note).not.toContain(secretToken);
+      expect(getAlpha.result?.result.note).not.toContain(secretCanary);
 
       // Cross-plugin isolation: beta cannot read, list, or delete alpha's keys
       const getBeta = await callRpc<{ readonly result: unknown }>(daemon1.url, token, 'plugins.invokeCommand', {

@@ -1,6 +1,6 @@
 # Installation & Setup
 
-GoodVibes v4.0.0 runs on **Linux** and **macOS** (`x64` and `arm64`) and stores all runtime state under `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`).
+GoodVibes v4.1.0 runs on **Linux**, **macOS**, and **Windows** (`x64` and `arm64`) and stores all runtime state under `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`).
 
 ```text
 ~/.goodvibes/

@@ -1240,7 +1240,7 @@ export async function openPageImpl(
         host.recordBrowserExposure(normalizedSessionId, currentUrl.origin, host.sanitizeUrlForTaint(currentUrl, normalizedSessionId));
       }
       const signal = AbortSignal.timeout(15_000);
-      const headers = { 'user-agent': 'GoodVibes-Browser/4.0.0' };
+      const headers = { 'user-agent': 'GoodVibes-Browser/4.1.0' };
       resp = host.fetchImpl === fetch && currentDest.addresses.length > 0
         ? await pinnedHttpRequestAnyAddress(currentUrl, currentDest.addresses, {
             method: 'GET',

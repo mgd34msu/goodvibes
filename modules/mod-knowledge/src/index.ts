@@ -1742,7 +1742,7 @@ export function createKnowledgeModule(
     manifest: {
       id: 'mod-knowledge',
       name: 'Knowledge Graph & Wiki',
-      version: '4.0.0',
+      version: '4.1.0',
       kind: 'tool-pack',
       description: 'Versioned knowledge nodes, vector retrieval, entity aliases, browser history ingestion, and work-plan rows',
       capabilities: [

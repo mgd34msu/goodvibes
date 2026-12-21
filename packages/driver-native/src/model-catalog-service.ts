@@ -1079,7 +1079,7 @@ export class ModelCatalogService {
       const dest = await resolveSafePublicDestination(targetUrl, this.options.dnsLookupFn, { requireHttps: true });
       const headers: Record<string, string> = {
         accept: 'application/json',
-        'user-agent': 'GoodVibes/4.0.0',
+        'user-agent': 'GoodVibes/4.1.0',
       };
       if (!force && this.modelsDevCache?.etag) {
         headers['if-none-match'] = this.modelsDevCache.etag;

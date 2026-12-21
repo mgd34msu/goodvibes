@@ -639,7 +639,7 @@ export class GitHubForgeService {
     const h: Record<string, string> = {
       accept: 'application/vnd.github+json',
       'content-type': 'application/json',
-      'user-agent': 'GoodVibes/4.0.0',
+      'user-agent': 'GoodVibes/4.1.0',
       'x-github-api-version': '2022-11-28',
     };
     if (token) h['authorization'] = `Bearer ${token}`;
@@ -1108,7 +1108,7 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
     manifest: {
       id: 'forge-github',
       name: 'GitHub Forge',
-      version: '4.0.0',
+      version: '4.1.0',
       kind: 'forge',
       description: 'Commit, push, open pull requests, comment, manage issues, and inspect CI checks on GitHub',
       capabilities: ['github.commit', 'github.push', 'github.pr', 'github.issues', 'github.checks'],

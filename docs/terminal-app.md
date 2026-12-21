@@ -1,6 +1,6 @@
 # Terminal App (TUI) Guide
 
-GoodVibes v4.0.0 ships a single unified terminal application (`goodvibes`) backed by a 2D cell-grid ANSI compositor, borderless workspace modals, **70 declarative slash commands**, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
+GoodVibes v4.1.0 ships a single unified terminal application (`goodvibes`) backed by a 2D cell-grid ANSI compositor with frame coalescing, borderless workspace modals, **71 declarative slash commands**, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
 
 ---
 
@@ -28,7 +28,7 @@ goodvibes --standalone       # Isolated ephemeral in-process daemon (no shared s
 
 ## Interactive Workspace Modals & Slash Commands
 
-Every management slash command opens a live, borderless two-column modal instead of dumping raw text walls. Press `Ctrl+K` (or `/menu`) to fuzzy-search all **70 declarative slash commands** or run `/help all` to list them.
+Every management slash command opens a live, borderless two-column modal instead of dumping raw text walls. Press `Ctrl+K` (or `/menu`) to fuzzy-search all **71 declarative slash commands** or run `/help all` to list them.
 
 ### Workspace Modals
 
@@ -43,7 +43,7 @@ Every management slash command opens a live, borderless two-column modal instead
 | `/diff`, `/changes` | **Changes & Diff Review** | Inspect working/staged/HEAD/session diffs, stage/unstage, revert hunks/files, add inline review comments, and commit |
 | `/context`, `/compact` | **Context & Compaction** | Inspect token usage breakdown, trigger compaction, or restore a saved compaction snapshot |
 | `/mcp` | **MCP Workspace** | Browse, add (`Ctrl+N`), edit (`Ctrl+E`), remove (`Ctrl+D`), import `.mcp.json` (`Ctrl+O`), and reload (`Ctrl+R`) MCP servers |
-| `/modules` | **Opt-In Modules** | Search and live-toggle all 35 opt-in modules |
+| `/modules` | **Opt-In Modules** | Search and live-toggle all 37 opt-in modules |
 | `/sessions` (`/ls`) | **Sessions** | Search, inspect branch/message metadata, switch sessions, or create a new session (`Ctrl+N`) |
 | `/theme` (`/themes`) | **Theme Picker** | Live-preview 14 bundled themes (`goodvibes-dark`, `goodvibes-neon`, `dracula`, `nord`, `catppuccin`, `tokyo-night`, `gruvbox`, `solarized-dark`, `solarized-light`, `one-dark`, `monokai`, `rosepine`, `github-dark`, `github-light`) plus `auto` / `system` terminal palette probing |
 | `/effort` | **Reasoning Effort** | Set persisted `model.reasoningEffort` (`none`, `low`, `medium`, `high`, `max`) |

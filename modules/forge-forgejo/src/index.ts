@@ -308,7 +308,7 @@ export function createForgejoModule(
     manifest: {
       id: 'forge-forgejo',
       name: 'Forgejo / Gitea Forge',
-      version: '4.0.0',
+      version: '4.1.0',
       kind: 'forge',
       description: 'Forgejo and Gitea pull requests, commit status checks, and issues via REST API v1',
       capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list'],

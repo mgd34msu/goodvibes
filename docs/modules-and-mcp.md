@@ -1,17 +1,19 @@
 # Opt-In Modules, MCP & Sandboxed Plugins
 
-GoodVibes v4.0.0 keeps its core spine small and fast by packaging **35 opt-in modules** under `modules/`, registered lazily via `defineModule(...)` and toggleable live (`modules.setEnabled`, `/modules`, or `goodvibes modules`), alongside full MCP client/server support and a capability-gated plugin system.
+GoodVibes v4.1.0 keeps its core spine small and fast by packaging **37 opt-in modules** under `modules/`, registered lazily via `defineModule(...)` on the canonical `ModuleContext` ABI and toggleable live (`modules.setEnabled`, `/modules`, or `goodvibes modules`), alongside full MCP client/server/gateway support and a capability-controlled plugin system.
 
 ---
 
-## All 35 Opt-In Modules
+## All 37 Opt-In Modules
 
-### Coding, Forges, Trackers & Operations (9)
+### Coding, Forges, Trackers & Operations (11)
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
 | `forge-gitlab` | `@goodvibes/forge-gitlab` | GitLab projects, issues, merge requests, pipelines |
 | `forge-forgejo` | `@goodvibes/forge-forgejo` | Forgejo / Gitea repositories, issues, pull requests |
+| `forge-azure-devops` | `@goodvibes/forge-azure-devops` | Azure DevOps repositories, work items, pull requests, pipelines |
+| `forge-bitbucket` | `@goodvibes/forge-bitbucket` | Bitbucket repositories, issues, pull requests, pipelines |
 | `tracker-linear` | `@goodvibes/tracker-linear` | Linear teams, cycles, issues, state updates |
 | `tracker-jira` | `@goodvibes/tracker-jira` | Jira projects, JQL search, issue transitions |
 | `mod-ci-watch` | `@goodvibes/mod-ci-watch` | Continuous CI workflow & check monitoring |
@@ -97,7 +99,7 @@ goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
 - **Hooks**: Configure lifecycle hooks (`pre-session`, pre/post tool execution) via `/hooks` or `goodvibes hooks`.
 - **Plugins & Capability Bundles (`@goodvibes/plugin-sdk`, `packages/tools-core/src/plugins/`)**:
   - **Deny-by-Default Capabilities & Content-Bound Trust Tiers**: Plugins declare capabilities across safe (`register.panel`, `filesystem.read`), limited (`register.command`, `register.tool`, `register.provider`, `register.hook`, `register.gateway`, `register.channel`), and high-risk (`filesystem.write`, `network.outbound`, `shell.exec`, `events:read`) sets. Trust grants (`untrusted`, `limited`, `trusted`) are bound to plugin content digests in `plugin-trust.json` so modifying code invalidates prior elevation.
-  - **QuickJS-WASM Isolation**: `untrusted` and `limited` plugins execute inside a QuickJS-WASM sandbox (`sandbox-worker.ts`) with **zero host `process`, `Bun`, `fs`, `child_process`, `fetch`, or `require` globals**, transitive relative-only import validation confined strictly inside the plugin directory, a **64 MiB** heap cap, **256 KiB** stack cap, **10 s** per-invocation interrupt deadline, and rate-limited host bridges.
+  - **QuickJS-WASM Isolation & Triple-Parser Macro Blocking**: `untrusted` and `limited` plugins execute inside a QuickJS-WASM sandbox (`sandbox-worker.ts`) with the virtual `@goodvibes/plugin-sdk`, **zero host `process`, `Bun`, `fs`, `child_process`, `fetch`, or `require` globals**, triple-parser import-macro blocking (`TypeScript` AST + `Bun.Transpiler.scanImports` + `@ast-grep/napi`), transitive relative-only import validation confined strictly inside the plugin directory, confined `goodvibes plugin build`, a **64 MiB** heap cap, **256 KiB** stack cap, **10 s** per-invocation interrupt deadline, and rate-limited host bridges.
   - **Signed & SHA-256 Pinned Bundles**: Package plugins, skills, hook packs, or policy packs as USTAR bundles with mandatory `--sha256` pinning (`MAX_BUNDLE_BYTES = 64 MiB`, symlink/path-traversal refusal) and Ed25519 manifest + code-digest signing and verification:
     ```sh
     goodvibes plugin init --id my-plugin --kind plugin

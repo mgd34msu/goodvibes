@@ -375,7 +375,7 @@ export async function discoverProviderModelsLive(
           method: 'GET',
           headers: {
             accept: 'application/json',
-            'Editor-Version': 'GoodVibes/4.0.0',
+            'Editor-Version': 'GoodVibes/4.1.0',
             'Editor-Plugin-Version': 'copilot-chat/0.26.0',
             authorization: `Bearer ${session.token}`,
           },
@@ -422,11 +422,11 @@ export async function discoverProviderModelsLive(
             authorization: `Bearer ${fresh.accessToken}`,
             originator: 'goodvibes',
             'OpenAI-Beta': 'responses=experimental',
-            'User-Agent': 'goodvibes/4.0.0',
+            'User-Agent': 'goodvibes/4.1.0',
             ...(accountId ? { 'chatgpt-account-id': accountId } : {}),
           },
           signal: AbortSignal.timeout(8_000),
-        }, new URL(`${safeBase}/models?client_version=4.0.0`));
+        }, new URL(`${safeBase}/models?client_version=4.1.0`));
         if (!resp.ok) {
           await resp.body?.cancel().catch(() => {});
           return [...spec.defaultModels];
@@ -731,7 +731,7 @@ export async function resolveLiveProviderEndpoint(
             ...ep.headers,
             originator: 'goodvibes',
             'OpenAI-Beta': 'responses=experimental',
-            'User-Agent': 'goodvibes/4.0.0',
+            'User-Agent': 'goodvibes/4.1.0',
             ...(accountId ? { 'chatgpt-account-id': accountId } : {}),
           },
         },
@@ -756,7 +756,7 @@ export async function resolveLiveProviderEndpoint(
           ...(dynamicDest.addresses.length > 0 ? { resolvedAddresses: dynamicDest.addresses } : {}),
           headers: {
             ...ep.headers,
-            'Editor-Version': 'GoodVibes/4.0.0',
+            'Editor-Version': 'GoodVibes/4.1.0',
             'Editor-Plugin-Version': 'copilot-chat/0.26.0',
             'Openai-Intent': 'conversation-edits',
             'X-Initiator': 'user',

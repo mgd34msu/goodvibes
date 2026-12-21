@@ -1,6 +1,6 @@
 # WebUI, Desktop App, Remote Access & Cluster Mesh
 
-GoodVibes v4.0.0 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, mobile PWA, and the thin Tauri v2 Desktop shell (`apps/desktop`).
+GoodVibes v4.1.0 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, mobile PWA, the thin Tauri v2 Desktop shell (`apps/desktop`), and the companion mobile app (`apps/mobile`).
 
 ---
 
@@ -32,7 +32,7 @@ Opening **`http://127.0.0.1:4878/`** from a browser on the same machine connects
 
 - **Chat**: Streaming markdown, syntax highlighting, attachments, queued follow-ups, mid-turn steering (`Ctrl+Enter`), approval cards, Provider-first `ModelPicker` (with persisted defaults & reasoning effort), `CompactionRestoreCard`, `AttemptComparison`, `ArtifactsPanel`, and `BranchCompareDrawer`.
 - **Developer Cockpit**: Active-only **Fleet** orchestration DAG, multi-file **Diff Multibuffer** with hunk staging/reversion, **Multi-tab xterm VT100 PTY**, and **Embedded Live Preview** with dev-server port scanning and scoped preview tunnels.
-- **Work & Automation**: Projects, Git worktrees, tasks, CI Watch, GitHub/GitLab/Forgejo/Linear/Jira integrations, plus **Automation** (schedules, workflows, watchers, triggers).
+- **Work & Automation**: Multi-repo workspaces, Git worktrees, tasks, CI Watch, GitHub/GitLab/Forgejo/Azure DevOps/Bitbucket/Linear/Jira integrations, plus **Automation** (schedules, workflows, watchers, triggers).
 - **Library**: Persistent Memory (with provenance chips & consolidation receipts), Knowledge Wiki/Map/Packet panels, Skills, Hooks, Prompt Templates, and Bookmarks.
 - **Personal**: Calendar, Email, Occasions, Check-ins, Voice, Home Assistant, and tokenized Payments.
 - **Places & Infra**: Remote Access, Paired Devices, Peer Links, Cloudflare Zero Trust, Tailscale, SSH Hosts, Cluster Mesh nodes, and Multi-Host status.

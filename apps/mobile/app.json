@@ -2,7 +2,7 @@
   "expo": {
     "name": "GoodVibes",
     "slug": "goodvibes-mobile",
-    "version": "4.0.0",
+    "version": "4.1.0",
     "scheme": "goodvibes",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",

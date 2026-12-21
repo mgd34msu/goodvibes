@@ -8,6 +8,54 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [4.1.0] - 2026-12-21
+
+GoodVibes v4.1.0 is a major platform parity, multi-surface architecture, and defense-in-depth hardening release across all **25** packages, **37** opt-in modules, and **5** applications (`cli`, `daemon`, `web`, `desktop`, `mobile`).
+
+### Added
+
+- **Multi-Repo Workspaces, Durable Turns, Session Trees & Unified MCP Gateway (`apps/daemon`, `@goodvibes/kernel`, `@goodvibes/tools-core`)**:
+  - Multi-repository workspace groups with coordinated Git status, diffs, and cross-repo tool boundaries.
+  - Durable turn checkpoints, interactive session tree branching/navigation, and resumable multi-turn execution across daemon restarts.
+  - Unified MCP Gateway exposing workspace-pinned MCP tools, MCP Apps HTML panels, and standardized `/v1` + A2A HTTP endpoints with strict per-principal authorization.
+  - Added `forge-azure-devops` and `forge-bitbucket` opt-in forge modules, expanding the catalog to **37** lazily loaded `defineModule(...)` extensions.
+- **Distributed Execution, Thread Handoff v2 & Multi-User SSO / Rooms (`apps/daemon`, `modules/mod-cluster`, `apps/web`, `apps/mobile`)**:
+  - Cross-daemon Thread Handoff v2 with arrival fencing, replay protection, and workspace-scoped permission ceiling preservation.
+  - Multi-user OIDC/SSO authentication, role-scoped collaborative rooms (`rooms.create`, `rooms.addAgent`, `rooms.postMessage`), and strict monotonic permission ceiling clamping for non-admin devices.
+  - Native companion mobile workspace (`apps/mobile`) with Expo/Nitro modules, biometric keychain custody, push/Live Activity support, QR pairing, and durable Phone Node command sync (`phone.pendingCommands`).
+- **Database Durability, Migrations, WAL Read Worker & Encrypted Backups (`@goodvibes/kernel`, `apps/cli`)**:
+  - Versioned SQLite schema migration runner, dedicated WAL read-worker offload for heavy queries, configurable event archival/retention, offline database salvage CLI (`goodvibes db salvage`), and encrypted portable `~/.goodvibes/v4/` backup & restore (`goodvibes backup`).
+- **Virtual QuickJS `@goodvibes/plugin-sdk`, ModuleContext ABI & Signed v2 Catalog (`@goodvibes/plugin-sdk`, `@goodvibes/tools-core`, `apps/cli`, `apps/web`)**:
+  - Virtual QuickJS `@goodvibes/plugin-sdk` runtime with full WebUI and TUI plugin panel parity, signed v2 plugin catalog verification, and `goodvibes plugin build` confined bundling.
+  - Migrated all **37** opt-in modules onto the canonical `ModuleContext` ABI with zero eager `mod_*` table creation at boot (`module-abi:check`) and zero duplicate DDL across 147 tables (`ddl:check`).
+  - Added sandboxed Python Programmatic Tool Calling (PTC) and Codemode execution with strict host-API capability validation.
+- **Daily-Driver Performance, Polish & Automated Static Ratchets (`apps/web`, `apps/cli`, `apps/desktop`, `scripts/`)**:
+  - Virtualized long transcripts and diff multibuffers, TUI frame coalescing, collision-free keyboard shortcut registry (`shortcuts:check`), Tauri desktop multi-monitor window-state clamping, single-instance handoff, and verified daemon PID lifecycle management.
+  - Expanded `bun run validate` from 12 to **20** automated verification checks, adding `ddl:check`, `file-size:check` (1,500 LOC ceiling), `module-abi:check`, `rpc-auth:check` (all **643** RPCs classified), `rpc-surface:check` (`ui-planned=0`, `uncovered=0`), `shortcuts:check`, `web:bundle-budget` (eager JS `<= 550 KB`), and `desktop:bundle-check`, plus Playwright E2E and performance benchmarks (`scripts/perf-bench.ts`).
+
+### Changed
+
+- Decomposed 19 large core files into focused modules, eliminated all production `as unknown as` double-casts (0 in production, strict AST ceiling on tests), and maintained **0** `any` types across 1,218+ TypeScript files.
+- Upgraded `goodvibes` multi-binary auto-updater (`goodvibes`, `goodvibes-daemon`, `goodvibes-agent`) with versioned sidecars and automatic boot rollback, plus cross-OS loopback auto-login (Linux peer-UID, macOS `lsof`/peer checks, Windows loopback checks) and binary plist (`bplist00`) support.
+- Updated `commands:check` to **71** declarative slash commands and `credential-scope:check` to **148** scope-classified credential keys with zero ghosts.
+
+### Security & Hardening
+
+- **Unified WHATWG HTML5 Sandbox Sanitizer (`@goodvibes/client-runtime/sandbox-html`)**: Replaced separate hand-rolled HTML scanners in `apps/daemon` and `apps/web` with one `parse5@8.0.1` WHATWG HTML5 §13.2 serializer (`scriptingEnabled: false`) plus post-emit dual-mode round-trip verification (`assertSafeFinalHtml`), defeating `<noscript>` and foreign-content mXSS differentials across MCP Apps and plugin panels while adding 0 bytes to eager WebUI JS; added `frame-ancestors` to `MCP_APPS_OPAQUE_CSP` and mandatory single-shot `MessageChannel` liveness handshakes on `McpAppFrame`.
+- **Triple-Parser Plugin Macro Blocking & Confined Builds (`@goodvibes/tools-core`, `apps/cli`)**: Upgraded `assertNoPluginImportMacros` to require agreement across TypeScript's ECMA-262 AST + `transpileModule` diagnostics, non-executing `Bun.Transpiler.scanImports` specifier cross-checks, and `@ast-grep/napi`, closing parser-differential macro RCE; confined `goodvibes plugin build` (`Bun.build`) with `env: 'disable'`, canonical `O_NOFOLLOW` source reads, and canonical output directory resolution.
+- **Comprehensive Shell AST & Policy Evaluator Hardening (`@goodvibes/policy`)**:
+  - Unified `canDynamicWordBeFlag`, `canDynamicWordBeAtList`, and strict allowlist-only same-class alphanumeric bracket-glob matching (`globCanMatchLeadingChar` + locale-collation case-inclusive letter ranges in `compilePosixGlobBracket`), plus `shopt -u globasciiranges` / `nocaseglob` detection.
+  - Audited and fixed flag-arity misclassifications across container runtimes (`podman --transient-store`), `man` (`--troff-device`, `-T`/`-X`), `gawk`, `vim`/`nvim`, `cmake`, `cargo`, `git`, `bun`/`deno`, and `strace`; added GNU `getopt_long` 3-char unique prefix unwrapping for wrapper commands (`env --s`, `script --c`, `su --c`, `runuser --c`) and bounded alternate-branch option parsing for `watchexec` and `gdb`/`lldb`.
+  - Added linear O(N) SQL comment stripping handling flat + nested `/* ... */` block comments, UTF-8 PostgreSQL/DuckDB dollar-quote tags, and SQLite/MySQL backtick/bracket identifiers; hardened DB CLI execution and file-I/O checks across `sqlite3`, `psql`, `mysql`/`mariadb`, `duckdb`, `mongosh`/`mongo`, `redis-cli`, `valkey-cli`, and `cqlsh` (including `-f`/`<` script payload propagation, `--defaults-file`, `LOAD_FILE`, `LOAD XML`, `COPY`, `read_*`, and stdin/heredoc inspection).
+  - Hardened container host-path, build-entitlement (`--allow security.insecure`/`device`/`network.host`), alias (`buildx`/`builder` `f`/`b`, `dap build`, `stack deploy`/`up`, `play kube`/`kube play`/`kube apply`), host file-writer (`build -o`, `cp`, `save -o`, `export -o`), and unrecoverable volume deletion (`docker`, `podman`, `nerdctl`, `finch`, `podman system reset`) rules.
+  - Added directory-tree ancestor checks (`pathEnclosesRunByItselfFolder`) so archive/sync/container writers targeting `~/.config`, `.git`, `/etc`, or `~/Library` cannot bypass auto-execution protection, unified same-command script overwrite tracking across all file writers, and synchronized `isSafeRememberedCommandPrefix` with all wrappers, DB CLIs, and exec tools.
+- **OS Containment, Windows UNC & Symlink Parity (`@goodvibes/sandbox`, `apps/desktop`, `apps/cli`, `apps/mobile`)**:
+  - Added Windows AppContainer/JobObject and Linux cgroup v2 containment support, hardened Windows UNC loopback/admin-share/WebDAV (`@SSL`/`@port`) and subpath/ADS normalization in `packages/sandbox/src/paths.ts`, and closed symlink TOCTOU edges in Tauri Rust boot logs/host stores (`O_NOFOLLOW` + `symlink_metadata`), CLI private JSON state files (`writePrivateJsonAtomic`), SSH PTY sockets (`keeper_open`), and Phone Node expiry/denial re-checks.
+- **Multi-Driver & Daemon Hardening (`packages/driver-*`, `apps/daemon`)**:
+  - Enforced monotonic `ClaudeCodeAgentDriver` `updatedInput` re-validation, Python PTC post-queue posture re-checks, canonical SSRF/header/size caps on QuickJS `hostFetch` and `hostFs*` callbacks, `OWNER_ONLY` `session.setOverrides` isolation, and post-parse `secretPrompt.*` `idempotencyKey` stripping.
+
+---
+
 ## [4.0.0] - 2026-12-20
 
 GoodVibes v4.0.0 is a ground-up architectural release built on **Bun 1.3.14**, **strict TypeScript** (zero `any`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`), **React**, and **Tauri v2 (Rust)**. It unifies the terminal app, Web UI, native Desktop shell, mobile PWA, background daemon, remote relay, and multi-machine Cluster Mesh on a single event-sourced SQLite kernel and layered platform spine.

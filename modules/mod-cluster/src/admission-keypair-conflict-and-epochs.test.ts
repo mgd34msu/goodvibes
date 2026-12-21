@@ -176,7 +176,7 @@ describe('admission keypair conflict and epochs', () => {
         joinKey: created.joinKey,
         candidateNodeId: 'node-c',
         candidateLabel: 'node-c',
-        candidateVersion: '4.0.0',
+        candidateVersion: '4.1.0',
         candidatePublicKeys: {
           identityPublicPem: keysC.identityPublicPem,
           agreementPublicPem: keysC.agreementPublicPem,
@@ -202,7 +202,7 @@ describe('admission keypair conflict and epochs', () => {
         joinKey: created.joinKey,
         candidateNodeId: 'node-b',
         candidateLabel: 'node-b-1',
-        candidateVersion: '4.0.0',
+        candidateVersion: '4.1.0',
         candidatePublicKeys: {
           identityPublicPem: keysB1.identityPublicPem,
           agreementPublicPem: keysB1.agreementPublicPem,
@@ -216,7 +216,7 @@ describe('admission keypair conflict and epochs', () => {
         joinKey: created.joinKey,
         candidateNodeId: 'node-b',
         candidateLabel: 'node-b-2',
-        candidateVersion: '4.0.0',
+        candidateVersion: '4.1.0',
         candidatePublicKeys: {
           identityPublicPem: keysB2.identityPublicPem,
           agreementPublicPem: keysB2.agreementPublicPem,
@@ -395,7 +395,7 @@ describe('admission keypair conflict and epochs', () => {
         joinKey: created.joinKey,
         candidateNodeId: 'node-c',
         candidateLabel: 'node-c',
-        candidateVersion: '4.0.0',
+        candidateVersion: '4.1.0',
         candidatePublicKeys: {
           identityPublicPem: keysC.identityPublicPem,
           agreementPublicPem: keysC.agreementPublicPem,
@@ -410,7 +410,7 @@ describe('admission keypair conflict and epochs', () => {
         joinKey: created.joinKey,
         candidateNodeId: 'node-b',
         candidateLabel: 'node-b-2',
-        candidateVersion: '4.0.0',
+        candidateVersion: '4.1.0',
         candidatePublicKeys: {
           identityPublicPem: keysB2.identityPublicPem,
           agreementPublicPem: keysB2.agreementPublicPem,
@@ -638,7 +638,7 @@ describe('admission keypair conflict and epochs', () => {
           joinKey: created.joinKey,
           candidateNodeId: 'bob',
           candidateLabel: 'bob',
-          candidateVersion: '4.0.0',
+          candidateVersion: '4.1.0',
           candidatePublicKeys: {
             identityPublicPem: keysB.identityPublicPem,
             agreementPublicPem: keysB.agreementPublicPem,
@@ -652,7 +652,7 @@ describe('admission keypair conflict and epochs', () => {
           joinKey: created.joinKey,
           candidateNodeId: 'node-c',
           candidateLabel: 'node-c',
-          candidateVersion: '4.0.0',
+          candidateVersion: '4.1.0',
           candidatePublicKeys: {
             identityPublicPem: keysC.identityPublicPem,
             agreementPublicPem: keysC.agreementPublicPem,

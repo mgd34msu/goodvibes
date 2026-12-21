@@ -963,7 +963,7 @@ export async function handlePluginSubcommand(input: {
         );
         writeFileSync(
           join(outDir, 'package.json'),
-          `${JSON.stringify({ name: `@goodvibes-plugin/${id}`, version: '0.1.0', private: true, type: 'module', main: 'index.ts', devDependencies: { '@goodvibes/plugin-sdk': '^4.0.0' } }, null, 2)}\n`,
+          `${JSON.stringify({ name: `@goodvibes-plugin/${id}`, version: '0.1.0', private: true, type: 'module', main: 'index.ts', devDependencies: { '@goodvibes/plugin-sdk': '^4.1.0' } }, null, 2)}\n`,
           'utf8',
         );
         writeFileSync(

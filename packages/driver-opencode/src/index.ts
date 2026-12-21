@@ -147,7 +147,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         const baseClean = assertLoopbackBaseUrl(this.options.baseUrl);
         const headers: Record<string, string> = {
           accept: 'application/json',
-          'user-agent': 'GoodVibes/4.0.0',
+          'user-agent': 'GoodVibes/4.1.0',
           'x-goodvibes-client': 'goodvibes',
         };
         if (this.options.password) {
@@ -294,7 +294,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       }
       const headers: Record<string, string> = {
         accept: 'application/json',
-        'user-agent': 'GoodVibes/4.0.0',
+        'user-agent': 'GoodVibes/4.1.0',
         'x-goodvibes-client': 'goodvibes',
       };
       if (password) {
@@ -407,7 +407,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       'content-type': 'application/json',
       authorization: authHeader,
       'x-opencode-directory': encodedDirectoryHeader,
-      'user-agent': 'GoodVibes/4.0.0',
+      'user-agent': 'GoodVibes/4.1.0',
       'x-goodvibes-client': 'goodvibes',
     };
 
@@ -493,7 +493,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             const unauthResp = await fetchImpl(`${baseClean}/global/health`, {
               method: 'GET',
               redirect: 'error',
-              headers: { accept: 'application/json', 'x-opencode-directory': encodedDirectoryHeader, 'user-agent': 'GoodVibes/4.0.0' },
+              headers: { accept: 'application/json', 'x-opencode-directory': encodedDirectoryHeader, 'user-agent': 'GoodVibes/4.1.0' },
               signal: AbortSignal.timeout(1_500),
             });
             await unauthResp.body?.cancel().catch(() => {});
@@ -508,7 +508,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             const hResp = await fetchImpl(`${baseClean}/global/health`, {
               method: 'GET',
               redirect: 'error',
-              headers: { authorization: authHeader, accept: 'application/json', 'x-opencode-directory': encodedDirectoryHeader, 'user-agent': 'GoodVibes/4.0.0' },
+              headers: { authorization: authHeader, accept: 'application/json', 'x-opencode-directory': encodedDirectoryHeader, 'user-agent': 'GoodVibes/4.1.0' },
               signal: AbortSignal.timeout(1_500),
             });
             if (await isValidOpenCodeHealthResponse(hResp)) {
@@ -1285,7 +1285,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
                     authorization: authHeader,
                     accept: 'text/event-stream',
                     'x-opencode-directory': encodedDirectoryHeader,
-                    'user-agent': 'GoodVibes/4.0.0',
+                    'user-agent': 'GoodVibes/4.1.0',
                     'x-goodvibes-client': 'goodvibes',
                   },
                   signal: eventStreamAbort.signal,

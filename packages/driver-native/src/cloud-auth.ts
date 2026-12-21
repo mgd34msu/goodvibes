@@ -1479,8 +1479,8 @@ export class GitHubCopilotSessionManager {
     const commonHeaders = {
       Authorization: `Bearer ${sourceToken}`,
       Accept: 'application/json',
-      'Editor-Version': 'GoodVibes/4.0.0',
-      'User-Agent': 'GoodVibes/4.0.0',
+      'Editor-Version': 'GoodVibes/4.1.0',
+      'User-Agent': 'GoodVibes/4.1.0',
       'X-Github-Api-Version': '2025-04-01',
     };
 

@@ -1776,7 +1776,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['check', 'status'] : []),
       async run(_args, ctx) {
         const st = ctx.client.getState();
-        ctx.write(`GoodVibes v4 (4.0.0) · Daemon: ${st.connection} · Update via \`git pull && ./scripts/install-from-checkout.sh\`.\n`);
+        ctx.write(`GoodVibes v4 (4.1.0) · Daemon: ${st.connection} · Update via \`git pull && ./scripts/install-from-checkout.sh\`.\n`);
       },
     }),
     defineCommand({

@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Website](https://img.shields.io/badge/goodvibes.sh-website-0a7ea4)](https://goodvibes.sh)
 
-GoodVibes v4.0.0 is an autonomous coding agent and personal assistant that runs on your own machine.
+GoodVibes v4.1.0 is an autonomous coding agent and personal assistant that runs on your own machine.
 
 Most AI coding tools live inside a single terminal tab: close the tab and work stops; try to let them run and you either drown in `Allow? [y/N]` prompts or turn safety off completely. GoodVibes is built around a persistent local daemon (`127.0.0.1:4878`), a single event-sourced WAL SQLite log, and a two-model architecture — your frontier model does the real work, while an optional fast decision model (**Jev** / System One) handles routine approvals and guardrails inside real OS sandboxing (`bubblewrap` / Landlock on Linux, Seatbelt on macOS).
 
@@ -13,7 +13,7 @@ Start a task in the terminal, spin up parallel agents in isolated git worktrees,
 
 Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), custom `~/.goodvibes/v4/providers.json` endpoints, automatic same-tier multi-provider failover (`multi/<slug>`), or sandboxed external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`).
 
-See [CHANGELOG.md](CHANGELOG.md) for the complete v4.0.0 release notes.
+See [CHANGELOG.md](CHANGELOG.md) for the complete v4.1.0 release notes.
 
 ---
 
@@ -48,7 +48,7 @@ goodvibes              # unified terminal app (coding, personal assistant, auton
 
 - **Background daemon service (`systemd --user` / `launchd`):** `goodvibes service install && goodvibes service start`
 - **Local Web UI:** `goodvibes web --port 4878` and open `http://127.0.0.1:4878/`
-- **Local development:** `bun run validate` (12 CI gates), `bun run dev:daemon`, `bun run dev:cli`, `bun run dev:web`
+- **Local development:** `bun run validate` (20 automated CI checks), `bun run dev:daemon`, `bun run dev:cli`, `bun run dev:web`
 - **Uninstall binaries/shims (keeps `~/.goodvibes/`):** `./scripts/uninstall.sh`
 
 Full options and Desktop build prerequisites: [docs/installation.md](docs/installation.md).
@@ -59,14 +59,14 @@ Full options and Desktop build prerequisites: [docs/installation.md](docs/instal
 
 ## What's in the Box
 
-One install ships four surfaces backed by the same local daemon, settings, memory, and control plane:
+One install ships unified surfaces backed by the same local daemon, settings, memory, and control plane:
 
 | Surface | Role |
 | --- | --- |
-| **`goodvibes`** | Unified borderless 2D cell-grid terminal app with 70 declarative slash commands, workspace modals, parallel worktree agents, checkpoints/rewind, MCP/ACP, `--ssh` remote mode, `/hosts` switching, and headless `goodvibes run`. ([guide](docs/terminal-app.md)) |
-| **`goodvibes-daemon`** | Always-on local control plane (`127.0.0.1:4878`) holding WAL SQLite sessions, OS-keychain-backed encrypted secrets, schedules, watchers, workflows, chat channels, QR remote pairing, E2EE Noise-NK relay, Cloudflare Zero Trust, and Cluster Mesh. ([guide](docs/architecture.md)) |
+| **`goodvibes`** | Unified borderless 2D cell-grid terminal app with 71 declarative slash commands, workspace modals, parallel worktree agents, checkpoints/rewind, MCP/ACP, `--ssh` remote mode, `/hosts` switching, and headless `goodvibes run`. ([guide](docs/terminal-app.md)) |
+| **`goodvibes-daemon`** | Always-on local control plane (`127.0.0.1:4878`) holding WAL SQLite sessions, versioned migrations, WAL read worker, OS-keychain-backed encrypted secrets, unified MCP Gateway, multi-user OIDC/SSO & shared rooms, Thread Handoff v2, schedules, watchers, workflows, chat channels, QR remote pairing, E2EE Noise-NK relay, Cloudflare Zero Trust, and Cluster Mesh. ([guide](docs/architecture.md)) |
 | **Web UI** | Shared React browser app served at `http://127.0.0.1:4878/` (`goodvibes web`) with local loopback auto-connect and installable as a mobile PWA (`goodvibes pair`) for live chat, approvals, Fleet DAG, Diff Multibuffer, xterm PTY, Phone Node, and multi-host switching. ([guide](docs/web-desktop-and-remote.md)) |
-| **Desktop App** | Native Tauri v2 desktop shell (`apps/desktop`) wrapping the shared Web UI with hardened CSP, deep-link validation, and daemon lifecycle integration. ([guide](docs/web-desktop-and-remote.md)) |
+| **Desktop & Mobile Apps** | Native Tauri v2 desktop shell (`apps/desktop`) wrapping the shared Web UI with hardened CSP, deep-link validation, and daemon lifecycle integration, plus the companion mobile app (`apps/mobile`) with biometric keychain custody and Phone Node execution. ([guide](docs/web-desktop-and-remote.md)) |
 
 Inside the TUI:
 - `/login` or `/providers` — sign in to OpenAI ChatGPT/Codex (PKCE OAuth), GitHub Copilot (Device Flow), Claude Code, or configure any of the 54 built-in providers
@@ -129,14 +129,14 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 | --- | --- | --- |
 | `off` | `plan` | Read-only planning & exploration; writes and mutating commands are refused. |
 | `low` | `ask` | Prompts before writes, shell execution, network egress, and admin actions. |
-| `medium` | `jev-decides` | Optional System One / Jev decision model settles routine calls across 22 security gate / 90 total batteries; uncertain or high-stakes calls ask you. Falls back safely to `ask` when no decision model is configured. |
+| `medium` | `jev-decides` | Optional System One / Jev decision model settles routine calls across 22 core security / 90 total decision batteries; uncertain or high-stakes calls ask you. Falls back safely to `ask` when no decision model is configured. |
 | `high` | `jev-decides` | Broader System One / Jev autonomy with elevated thresholds; high-risk and uncertain actions still ask. |
 | `max` | `just-vibes` | High-autonomy execution; keeps OS sandboxing, SSRF guards, and `never-run` hard-deny rails active. |
 | `yolo` | `yolo` | Skips interactive confirmations while keeping built-in and owner `never-run` hard-deny rails, OS sandboxing, and payment-card containment strictly enforced. |
 
 ### Runs Everywhere You Work
 
-- **35 opt-in modules, MCP & QuickJS plugins:** Lazily loaded extensions with live enable/disable toggles (`/modules`), out-of-process MCP servers over stdio/HTTP/SSE with OAuth 2.1, SHA-256 tool schema pinning, and elicitation, plus Ed25519-signed capability bundles running inside QuickJS-WASM (`goodvibes plugin`).
+- **37 opt-in modules, MCP & QuickJS plugins:** Lazily loaded `ModuleContext` extensions with live enable/disable toggles (`/modules`), out-of-process MCP servers and unified MCP Gateway over stdio/HTTP/SSE with OAuth 2.1, SHA-256 tool schema pinning, and elicitation, plus Ed25519-signed capability bundles and virtual `@goodvibes/plugin-sdk` running inside QuickJS-WASM (`goodvibes plugin`).
 - **Chat, mobile & remote access:** Pair your phone via QR (`goodvibes pair`) with WebAuthn passkey step-up and durable Phone Node commands, connect over LAN, Tailscale, Cloudflare Zero Trust, or zero-knowledge E2EE Noise-NK relay (`goodvibes relay serve`), or chat via Telegram, Slack, Discord, Signal, WhatsApp, and Matrix.
 - **Editors & scripts:** Run as an ACP agent in editors (`goodvibes acp`) or an MCP server (`goodvibes mcp serve`), or script headless runs with `goodvibes run "..." --output json` and deterministic [exit codes](docs/exit-codes.md).
 - **Multi-machine:** Attach over SSH (`goodvibes --ssh <target>`), manage multiple hosts concurrently (`MultiEnvironmentConnectionPool` / `/hosts`), or link daemons into a cryptographically authenticated Cluster Mesh.
@@ -150,7 +150,7 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 
 | Guide | What It Covers |
 | --- | --- |
-| [CHANGELOG.md](CHANGELOG.md) | GoodVibes v4.0.0 release notes and highlights |
+| [CHANGELOG.md](CHANGELOG.md) | GoodVibes v4.1.0 release notes and highlights |
 | [SECURITY.md](SECURITY.md) | Supported versions, vulnerability reporting SLA, and v4 security summary |
 | [docs/README.md](docs/README.md) | Complete documentation index |
 | [docs/installation.md](docs/installation.md) | Installing, upgrading, background service setup, Desktop builds, and uninstalling |
@@ -159,10 +159,10 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 | [docs/providers-and-models.md](docs/providers-and-models.md) | 54 built-in providers, custom `providers.json`, live `models.dev` refresh, subscription OAuth, synthetic `multi/` pools, and CLI harnesses |
 | [docs/autonomy-and-permissions.md](docs/autonomy-and-permissions.md) | 6-stop Autonomy Slider, System One / Jev decision batteries, bounded shell AST walker, `never-run` rails, and exposure taint |
 | [docs/web-desktop-and-remote.md](docs/web-desktop-and-remote.md) | Web UI loopback auto-connect, Tauri Desktop app, Multi-Host Pool, QR pairing, Noise-NK E2EE relay, WebAuthn step-up, Cloudflare Zero Trust, Tailscale, Peer Links, Cluster Mesh, and Phone Node |
-| [docs/modules-and-mcp.md](docs/modules-and-mcp.md) | All 35 opt-in modules, MCP pinning/OAuth 2.1/elicitation, skills, hooks, and QuickJS-isolated signed plugins |
+| [docs/modules-and-mcp.md](docs/modules-and-mcp.md) | All 37 opt-in modules, MCP pinning/OAuth 2.1/elicitation, skills, hooks, and QuickJS-isolated signed plugins |
 | [docs/cli-flags.md](docs/cli-flags.md) | Complete CLI subcommands, headless `goodvibes run`, and flag reference |
 | [docs/exit-codes.md](docs/exit-codes.md) | Standard process exit codes across all binaries |
-| [docs/architecture.md](docs/architecture.md) | Monorepo layout (25 packages, 35 modules, 4 apps), spine layering, event sourcing, wire protocol, and 12 CI validation gates |
+| [docs/architecture.md](docs/architecture.md) | Monorepo layout (25 packages, 37 modules, 5 apps), spine layering, event sourcing, wire protocol, and 20 automated CI checks |
 | [docs/security.md](docs/security.md) | Threat model, shell AST walker, OS sandboxing, SSRF containment, OS-keychain vault, streaming secret scrubbing, Git hardening, per-principal isolation, and Antigravity safety policy |
 | [docs/llms-full.txt](docs/llms-full.txt) | Generated single-file reference index for LLMs (`bun run llms:generate`) |
 

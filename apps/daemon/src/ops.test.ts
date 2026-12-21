@@ -113,12 +113,12 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       const bootDir = makeTempDir('gv-boot-daemon-');
       try {
         const daemonBin = join(bootDir, 'goodvibes-daemon');
-        writeFileSync(daemonBin, 'broken-4.0.0', 'utf8');
-        writeFileSync(`${daemonBin}.previous`, 'good-3.9.0', 'utf8');
-        writePreviousVersionSidecar(daemonBin, '3.9.0');
+        writeFileSync(daemonBin, 'broken-4.1.0', 'utf8');
+        writeFileSync(`${daemonBin}.previous`, 'good-4.0.0', 'utf8');
+        writePreviousVersionSidecar(daemonBin, '4.0.0');
         const preCoord = new BootRollbackCoordinator({
           dataDir: bootDir,
-          currentVersion: '4.0.0',
+          currentVersion: '4.1.0',
           targets: [{ label: 'goodvibes-daemon', path: daemonBin }],
         });
         preCoord.recordBootAttemptAndCheckRollback();
@@ -139,10 +139,10 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
           bootErr = err;
         }
         expect(bootErr).toBeInstanceOf(BootRollbackTriggeredError);
-        expect(readFileSync(daemonBin, 'utf8')).toBe('good-3.9.0');
-        expect(readFileSync(`${daemonBin}.previous`, 'utf8')).toBe('broken-4.0.0');
+        expect(readFileSync(daemonBin, 'utf8')).toBe('good-4.0.0');
+        expect(readFileSync(`${daemonBin}.previous`, 'utf8')).toBe('broken-4.1.0');
         expect(existsSync(join(bootDir, 'owner.json'))).toBe(false);
-        expect(preCoord.getRejectedVersion()).toBe('4.0.0');
+        expect(preCoord.getRejectedVersion()).toBe('4.1.0');
       } finally {
         rmSync(bootDir, { recursive: true, force: true });
       }
@@ -410,10 +410,10 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
 
       // Invoke Core ops RPCs over HTTP fallback via SSE client
       const bootStatus = await sseClient.call<{ lastStartedVersion?: string }>('daemon.boot.status');
-      expect(bootStatus.lastStartedVersion).toBe('4.0.0');
+      expect(bootStatus.lastStartedVersion).toBe('4.1.0');
 
       const updateStatus = await sseClient.call<{ currentVersion: string; enabled: boolean }>('daemon.update.status');
-      expect(updateStatus.currentVersion).toBe('4.0.0');
+      expect(updateStatus.currentVersion).toBe('4.1.0');
 
       const dlq = await sseClient.call<{ rows: unknown[] }>('daemon.outbox.deadLetters');
       expect(dlq.rows).toEqual([]);

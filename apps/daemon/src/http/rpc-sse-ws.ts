@@ -1065,7 +1065,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         rawText = await readBoundedRequestText(req, MAX_RPC_BODY_BYTES);
       } catch (err) {
         if (err instanceof BodyTooLargeError) {
-          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 }));
+          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413, headers: { connection: 'close' } }));
         }
         if (req.signal.aborted) {
           return withCors(new Response('Client Closed Request', { status: 499 }));
@@ -1086,7 +1086,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const postBodyBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
       if (postBodyBadRelay) return withCors(postBodyBadRelay);
       if (Buffer.byteLength(rawText, 'utf8') > MAX_RPC_BODY_BYTES) {
-        return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 }));
+        return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413, headers: { connection: 'close' } }));
       }
       let parsed: unknown;
       try {

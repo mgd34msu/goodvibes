@@ -774,10 +774,11 @@ describe('Daemon Security, Multi-User Isolation & Cross-Domain Wiring', () => {
       // 1. /api/rpc still rejects >2 MiB with 413
       const over2MibRpc = await fetch(`${baseUrl}/api/rpc`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: ownerAuth },
+        headers: { 'content-type': 'application/json', authorization: ownerAuth, connection: 'close' },
         body: JSON.stringify({ method: 'daemon.health', params: { pad: 'x'.repeat(2 * 1024 * 1024 + 1024) } }),
       });
       expect(over2MibRpc.status).toBe(413);
+      await over2MibRpc.text();
 
       // 2. /api/handoff/upload accepts >2 MiB payload cleanly (2.2 MiB envelope)
       const now = Date.now();

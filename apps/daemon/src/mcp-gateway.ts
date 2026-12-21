@@ -824,7 +824,7 @@ export class McpUpstreamGateway {
       rawBody = await readBoundedRequestText(req, MAX_GATEWAY_BODY_BYTES);
     } catch (err) {
       if (err instanceof BodyTooLargeError) {
-        return Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP gateway request too large' }, { status: 413 });
+        return Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP gateway request too large' }, { status: 413, headers: { connection: 'close' } });
       }
       return Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read request body' }, { status: 400 });
     }

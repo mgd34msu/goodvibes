@@ -1,5 +1,5 @@
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 
 export type RpcExposure = 'ui' | 'agent' | 'internal' | 'webhook' | 'admin' | 'ui-planned';
@@ -827,7 +827,7 @@ const allFiles = SCAN_ROOTS.flatMap((root) => collectTsFiles(resolve(repoRoot, r
 const prodFiles = allFiles.filter((file) => !isTestFile(file));
 const testFiles = allFiles.filter((file) => isTestFile(file));
 
-const resolvedClientRoots = CLIENT_ROOTS.map((dir) => resolve(repoRoot, dir) + '/');
+const resolvedClientRoots = CLIENT_ROOTS.map((dir) => resolve(repoRoot, dir) + sep);
 const clientFiles = prodFiles.filter((file) => resolvedClientRoots.some((prefix) => file.startsWith(prefix)));
 
 const registeredRpcs = extractRegisteredRpcs(prodFiles, repoRoot);

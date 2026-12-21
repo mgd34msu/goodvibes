@@ -21,7 +21,9 @@ const activeClients: SshToolShimClient[] = [];
 const spawnedPtyIds: Array<{ readonly runtimeDir: string; readonly workspaceDir: string; readonly ptyId: string }> = [];
 
 function makeTmpDir(prefix: string): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  // macOS tmpdir() (/var/folders/...) is ~50 chars, which can push Unix domain socket paths over macOS's 104-byte sun_path cap.
+  const baseTmp = process.platform === 'darwin' ? '/tmp' : tmpdir();
+  const dir = realpathSync(mkdtempSync(join(baseTmp, prefix)));
   tmpDirs.push(dir);
   return dir;
 }

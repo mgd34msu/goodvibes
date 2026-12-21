@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runContained } from '@goodvibes/sandbox';
@@ -144,7 +144,7 @@ describe('vcs-git handoff-bundle', () => {
       untrackedFiles: snapshot.untrackedFiles,
     });
     expect(mat.branchName).toBe('gv/handoff-handoff_42');
-    expect(mat.worktreePath).toBe(join(dataDir, 'worktrees', 'handoff-handoff_42'));
+    expect(realpathSync(mat.worktreePath)).toBe(realpathSync(join(dataDir, 'worktrees', 'handoff-handoff_42')));
     expect(mat.appliedPatches).toBe(2);
     expect(mat.writtenUntrackedFiles).toEqual(['notes.txt']);
     expect(isMarkedProductWorktree(mat.worktreePath)).toBe(true);

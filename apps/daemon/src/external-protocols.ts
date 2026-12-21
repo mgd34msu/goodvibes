@@ -376,7 +376,7 @@ export class ExternalProtocolsHandler {
       if (err instanceof BodyTooLargeError) {
         return {
           ok: false,
-          response: helpers.withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Body exceeds limit' }, { status: 413 })),
+          response: helpers.withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Body exceeds limit' }, { status: 413, headers: { connection: 'close' } })),
         };
       }
       if (req.signal.aborted) {

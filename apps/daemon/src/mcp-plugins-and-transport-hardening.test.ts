@@ -1000,13 +1000,14 @@ describe('Transport hardening: isLoopbackPeerSameUid fail-closed and /api/previe
     });
 
     try {
-      // 1. CRITICAL UX INVARIANT (F-18): Local same-UID loopback browser auto-connect works seamlessly on Linux
-      // (and fails closed on non-Linux hosts where /proc/net/tcp* peer-UID verification is unavailable)
+      // 1. CRITICAL UX INVARIANT (F-18): Local same-owner loopback browser auto-connect works seamlessly
+      // on Linux (/proc/net/tcp*), macOS (libSystem.B.dylib), and Windows (iphlpapi.dll + advapi32.dll),
+      // and fails closed on unsupported platforms where OS peer-owner verification is unavailable.
       const htmlResp = await fetch(`${daemon.url}/`);
       expect(htmlResp.status).toBe(200);
       const html = await htmlResp.text();
       const nonceMatch = /<meta\s+name="gv-local-bootstrap"\s+content="([^"]+)">/i.exec(html);
-      if (process.platform === 'linux') {
+      if (process.platform === 'linux' || process.platform === 'darwin' || process.platform === 'win32') {
         expect(nonceMatch).not.toBeNull();
         const localSessResp = await fetch(`${daemon.url}/api/local-session`, {
           method: 'POST',

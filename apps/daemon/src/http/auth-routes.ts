@@ -450,7 +450,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     const pairContentLength = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
     if (Number.isFinite(pairContentLength) && pairContentLength > 16 * 1024) {
       recordPairFailure(rateBucket, nowMs);
-      return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413 }));
+      return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413, headers: { connection: 'close' } }));
     }
     if (req.signal.aborted) {
       return withCors(new Response('Client Closed Request', { status: 499 }));
@@ -470,7 +470,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
         if (postBodyBadRelay) return withCors(postBodyBadRelay);
         if (Buffer.byteLength(rawText, 'utf8') > 16 * 1024) {
           recordPairFailure(rateBucket, clockNow());
-          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413 }));
+          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413, headers: { connection: 'close' } }));
         }
         let parsedJson: unknown;
         try {
@@ -502,7 +502,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
       (err) => {
         if (err instanceof BodyTooLargeError) {
           recordPairFailure(rateBucket, clockNow());
-          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413 }));
+          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413, headers: { connection: 'close' } }));
         }
         if (req.signal.aborted) {
           return withCors(new Response('Client Closed Request', { status: 499 }));

@@ -9,8 +9,17 @@ import {
   shellGlobMatches,
   stripRedirectFdPrefix,
 } from './shell-ast/tokenizer.ts';
+import {
+  collectFetchSameCommandWrites,
+  matchesBoolLongOpt,
+  matchesLongOpt,
+  matchLongOpt,
+  type FetchArgWordLike,
+} from './shell-ast/fetch-write-flags.ts';
 import { SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-recipients.ts';
 import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
+
+export { matchesBoolLongOpt, matchesLongOpt, matchLongOpt };
 
 export type TurnInputParty =
   | { readonly party: 'owner' }
@@ -158,36 +167,6 @@ export const RECURSIVE_SEARCH_CMD_NAMES = new Set([
 ]);
 export const FLAG_GATED_RECURSIVE_CMDS = new Set(['ls', 'dir', 'vdir', 'chmod', 'chown', 'chgrp']);
 export const ANCESTOR_TARGET_CMD_NAMES = new Set(['ln', 'mv', 'rm']);
-
-/**
- * Matches a GNU `getopt_long` or Git `parse-options` long option token (`--opt`, `--opt=val`,
- * or any unambiguous prefix `--op` / `--op=val` of at least `minPrefixLen` characters including `--`).
- */
-export function matchLongOpt(
-  tok: string,
-  fullOpt: string,
-  minPrefixLen = 3,
-): { readonly matched: true; readonly hasEq: boolean; readonly eqValue: string | undefined } | null {
-  if (!tok.startsWith('--') || tok === '--') return null;
-  const eq = tok.indexOf('=');
-  const name = eq > 0 ? tok.slice(0, eq) : tok;
-  if (name.length < minPrefixLen || name.length > fullOpt.length) return null;
-  if (!fullOpt.startsWith(name)) return null;
-  return {
-    matched: true,
-    hasEq: eq > 0,
-    eqValue: eq > 0 ? tok.slice(eq + 1) : undefined,
-  };
-}
-
-export function matchesLongOpt(tok: string, fullOpt: string, minPrefixLen = 3): boolean {
-  return matchLongOpt(tok, fullOpt, minPrefixLen) !== null;
-}
-
-export function matchesBoolLongOpt(tok: string, fullOpt: string, minPrefixLen = 3): boolean {
-  const m = matchLongOpt(tok, fullOpt, minPrefixLen);
-  return m !== null && !m.hasEq;
-}
 
 /**
  * Linear-time O(N) check for whether any single line contains a match of `headRe`
@@ -492,7 +471,7 @@ const RUNS_MORE_CODE_ENV_CORE =
   + '|DOTNET_STARTUP_HOOKS|CORECLR_PROFILER(?:_PATH)?'
   + '|BASH_ENV|ENV|ZDOTDIR|FPATH|SHELLOPTS|BASHOPTS|PS4|IFS|PROMPT_COMMAND'
   + '|TAR_OPTIONS|MAKEFLAGS|GNUMAKEFLAGS|MAKEFILES|GOFLAGS|GOENV'
-  + '|WGETRC|CURL_HOME|LESSOPEN|LESSCLOSE|PAGER|EDITOR|VISUAL|SSH_ASKPASS|SUDO_ASKPASS'
+  + '|WGETRC|CURL_HOME|LESSOPEN|LESSCLOSE|PAGER|EDITOR|VISUAL|SSH_ASKPASS|SUDO_ASKPASS|WGET_ASKPASS'
   + '|R_PROFILE|R_PROFILE_USER|R_ENVIRON|R_ENVIRON_USER'
   + '|OPENSSL_CONF|OPENSSL_ENGINES|OPENSSL_MODULES|SSL_CERT_FILE|SSL_CERT_DIR'
   + '|NPM_CONFIG_SCRIPT_SHELL|NPM_CONFIG_USERCONFIG|NPM_CONFIG_GLOBALCONFIG|NPM_CONFIG_ONLOAD_SCRIPT'
@@ -1980,101 +1959,41 @@ export function recordProgramWritesForScriptCheck(
     return;
   }
 
-  if (p === 'curl') {
-    let afterDash = false;
-    for (let i = 0; i < args.length; i += 1) {
-      const a = args[i]!;
-      const built = Boolean(prog.words[i + 1]?.built);
-      if (!afterDash && a === '--') { afterDash = true; continue; }
-      if (afterDash) continue;
-      if (built && a.startsWith('-')) {
-        state.opaqueWrite = true;
-        continue;
-      }
-      if (a === '-o' || a === '--output') {
-        const val = args[i + 1];
-        if (val !== undefined) {
-          recordSameCommandWriteTarget(val, Boolean(prog.words[i + 2]?.built), cwd, cwdOpaque, state, homeDir);
-          i += 1;
-        } else {
-          state.opaqueWrite = true;
-        }
-        continue;
-      }
-      if (a.startsWith('--output=')) {
-        recordSameCommandWriteTarget(a.slice('--output='.length), built, cwd, cwdOpaque, state, homeDir);
-        continue;
-      }
-      if (a === '-O' || a === '--remote-name' || a === '--remote-name-all' || a === '-J' || a === '--remote-header-name') {
-        state.opaqueWrite = true;
-        continue;
-      }
-      if (a.startsWith('-') && !a.startsWith('--') && a.length > 1) {
-        for (let j = 1; j < a.length; j += 1) {
-          const ch = a[j]!;
-          if (ch === 'o') {
-            const attached = a.slice(j + 1);
-            if (attached.length > 0) {
-              recordSameCommandWriteTarget(attached, built, cwd, cwdOpaque, state, homeDir);
-            } else if (i + 1 < args.length) {
-              recordSameCommandWriteTarget(args[i + 1], Boolean(prog.words[i + 2]?.built), cwd, cwdOpaque, state, homeDir);
-              i += 1;
-            }
-            break;
-          }
-          if (ch === 'O' || ch === 'J') {
-            state.opaqueWrite = true;
-          }
-        }
-      }
-    }
-    return;
-  }
-
-  if (p === 'wget') {
-    let sawOutputOpt = false;
-    let isSpider = false;
-    let afterDash = false;
-    for (let i = 0; i < args.length; i += 1) {
-      const a = args[i]!;
-      const built = Boolean(prog.words[i + 1]?.built);
-      if (!afterDash && a === '--') { afterDash = true; continue; }
-      if (afterDash) continue;
-      if (matchesBoolLongOpt(a, '--spider', 4)) { isSpider = true; continue; }
-      const wgetOutOpt = matchLongOpt(a, '--output-document', 10);
-      if (a === '-O' || (wgetOutOpt !== null && !wgetOutOpt.hasEq)) {
-        sawOutputOpt = true;
-        const val = args[i + 1];
-        if (val !== undefined && val !== '-') {
-          recordSameCommandWriteTarget(val, Boolean(prog.words[i + 2]?.built), cwd, cwdOpaque, state, homeDir);
-        }
-        if (val !== undefined) i += 1;
-        continue;
-      }
-      if (wgetOutOpt !== null && wgetOutOpt.hasEq) {
-        sawOutputOpt = true;
-        const val = wgetOutOpt.eqValue ?? '';
-        if (val !== '-') recordSameCommandWriteTarget(val, built, cwd, cwdOpaque, state, homeDir);
-        continue;
-      }
-      if (a.startsWith('-') && !a.startsWith('--') && a.length > 1) {
-        const oIdx = a.indexOf('O', 1);
-        if (oIdx > 0) {
-          sawOutputOpt = true;
-          const attached = a.slice(oIdx + 1);
-          if (attached.length > 0) {
-            if (attached !== '-') recordSameCommandWriteTarget(attached, built, cwd, cwdOpaque, state, homeDir);
-          } else if (i + 1 < args.length) {
-            const val = args[i + 1]!;
-            if (val !== '-') recordSameCommandWriteTarget(val, Boolean(prog.words[i + 2]?.built), cwd, cwdOpaque, state, homeDir);
-            i += 1;
-          }
-        }
-      }
-    }
-    if (!sawOutputOpt && !isSpider && args.length > 0) {
-      state.opaqueWrite = true;
-    }
+  if (p === 'curl' || p === 'wget' || p === 'ssh' || p === 'slogin' || p === 'autossh' || p === 'scp') {
+    const fetchWords: FetchArgWordLike[] = args.map((val, idx) => {
+      const w = prog.words[idx + 1];
+      return {
+        raw: w?.raw ?? val,
+        value: val,
+        built: w?.built,
+        hasUnquotedGlob: w?.hasUnquotedGlob,
+        hasUnquotedBrace: w?.hasUnquotedBrace,
+      };
+    });
+    const resolveDirPath = (rawDir: string): string | undefined => {
+      if (cwdOpaque || SHELL_GLOB_OR_VAR_RE.test(rawDir)) return undefined;
+      return normalizeCandidatePath(rawDir, cwd, homeDir) ?? undefined;
+    };
+    const resolveDirWord = (dirWord: FetchArgWordLike | undefined): string | undefined => {
+      if (!dirWord) return cwdOpaque ? undefined : cwd;
+      if (dirWord.built || dirWord.hasUnquotedGlob) return undefined;
+      return resolveDirPath(dirWord.value);
+    };
+    collectFetchSameCommandWrites(p, fetchWords, {
+      recordWord: (w) => {
+        if (!w) state.opaqueWrite = true;
+        else recordSameCommandWriteTarget(w.value, w.built, cwd, cwdOpaque, state, homeDir);
+      },
+      recordPath: (rawPath, built) => {
+        recordSameCommandWriteTarget(rawPath, built, cwd, cwdOpaque, state, homeDir);
+      },
+      markOpaque: () => { state.opaqueWrite = true; },
+      resolveDirWord,
+      resolveDirPath,
+      isExistingDir: (resolvedPath) => {
+        try { return statSync(resolvedPath).isDirectory(); } catch { return false; }
+      },
+    });
     return;
   }
 
@@ -2087,6 +2006,20 @@ export function recordProgramWritesForScriptCheck(
       if (!afterDash && a === '--') { afterDash = true; continue; }
       if (!afterDash && a.startsWith('-') && a.length > 1) {
         if (built) state.opaqueWrite = true;
+        if (a === '--write-batch' || a === '--only-write-batch' || a === '--log-file') {
+          const val = args[i + 1];
+          if (val !== undefined) {
+            recordSameCommandWriteTarget(val, Boolean(prog.words[i + 2]?.built), cwd, cwdOpaque, state, homeDir);
+            i += 1;
+          } else {
+            state.opaqueWrite = true;
+          }
+          continue;
+        }
+        if (a.startsWith('--write-batch=') || a.startsWith('--only-write-batch=') || a.startsWith('--log-file=')) {
+          recordSameCommandWriteTarget(a.slice(a.indexOf('=') + 1), built, cwd, cwdOpaque, state, homeDir);
+          continue;
+        }
         if (
           a === '-e' || a === '--rsh' || a === '-f' || a === '--filter'
           || a === '--exclude' || a === '--include' || a === '--exclude-from'

@@ -42,6 +42,7 @@ import {
   sanitizeHandoffSlug,
 } from '@goodvibes/vcs-git';
 import {
+  buildDefaultExportRedactionContext,
   deleteSessionCeiling,
   getPrincipalRedactionContext,
   intersectPermissionModes,
@@ -1388,7 +1389,16 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       const safeMsg = isRestrictedDevicePrincipal(liveAuth.principal)
-        ? redactExportText(rawMsg, getPrincipalRedactionContext(liveAuth.principal))
+        ? redactExportText(
+            rawMsg,
+            getPrincipalRedactionContext(
+              liveAuth.principal,
+              buildDefaultExportRedactionContext({
+                secretValues: daemon.secretValuesProvider(),
+                profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
+              }),
+            ),
+          )
         : redactLocalText(rawMsg, daemon.secretValuesProvider());
       return withCors(
         Response.json(

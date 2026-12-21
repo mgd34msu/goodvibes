@@ -468,6 +468,16 @@ export function createBunWebsocketHandler(
           if (scopedDeny) {
             return { code: 'FORBIDDEN', message: scopedDeny, status: 403 };
           }
+          if (
+            (frame.method === 'secretPrompt.submit' || frame.method === 'secretPrompt.cancel')
+            && frame.idempotencyKey !== undefined
+          ) {
+            return {
+              code: 'INVALID_PARAMS',
+              message: `${frame.method} does not support idempotencyKey`,
+              status: 400,
+            };
+          }
           if (ws.data.isRelayed !== true) {
             return null;
           }
@@ -687,32 +697,30 @@ export function createBunWebsocketHandler(
             ? (ws.data.transport === 'paired-channel' ? 'paired-channel' : 'remote-unpaired')
             : (ws.data.transport ?? 'remote-unpaired');
       let raw = typeof message === 'string' ? message : Buffer.from(message).toString('utf8');
-      if (raw.includes('secretPrompt.') && raw.includes('idempotencyKey')) {
+      let isSubscribeFrame = false;
+      // Inspect parsed JSON whenever idempotencyKey, subscribe, or JSON Unicode escapes (`\uXXXX`)
+      // appear so Unicode-escaped methods/keys (e.g. `secretPrompt\u002esubmit`, `idempotency\u004bey`)
+      // can NEVER bypass post-parse `idempotencyKey` stripping or subscribe frame ordering.
+      if (raw.includes('idempotencyKey') || raw.includes('subscribe') || raw.includes('\\u')) {
         try {
           const parsedFrame = JSON.parse(raw) as Record<string, unknown>;
-          if (
-            parsedFrame
-            && typeof parsedFrame === 'object'
-            && !Array.isArray(parsedFrame)
-            && parsedFrame['kind'] === 'rpc'
-            && (parsedFrame['method'] === 'secretPrompt.submit' || parsedFrame['method'] === 'secretPrompt.cancel')
-            && 'idempotencyKey' in parsedFrame
-          ) {
-            const { idempotencyKey: _strippedIdem, ...restFrame } = parsedFrame;
-            raw = JSON.stringify(restFrame);
+          if (parsedFrame && typeof parsedFrame === 'object' && !Array.isArray(parsedFrame)) {
+            if (parsedFrame['kind'] === 'subscribe') {
+              isSubscribeFrame = true;
+            }
+            if (
+              (parsedFrame['kind'] === 'rpc.request' || parsedFrame['kind'] === 'rpc')
+              && (parsedFrame['method'] === 'secretPrompt.submit' || parsedFrame['method'] === 'secretPrompt.cancel')
+              && 'idempotencyKey' in parsedFrame
+            ) {
+              const { idempotencyKey: _strippedIdem, ...restFrame } = parsedFrame;
+              raw = JSON.stringify(restFrame);
+            }
           }
         } catch {
           // Malformed JSON will be rejected downstream by KernelWsHub
         }
       }
-      const isSubscribeFrame = raw.includes('"subscribe"') && (() => {
-        try {
-          const parsed = JSON.parse(raw) as { kind?: unknown };
-          return parsed?.kind === 'subscribe';
-        } catch {
-          return false;
-        }
-      })();
       const runWithContext = (): Promise<void> =>
         requestPrincipalStorage.run(livePrincipal, () =>
           requestTransportStorage.run(transport, () =>

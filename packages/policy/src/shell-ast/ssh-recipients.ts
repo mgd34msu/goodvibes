@@ -22,7 +22,7 @@ export const AUTOSSH_VALUE_FLAG_CHARS: ReadonlySet<string> = new Set([
 ]);
 
 export const MOSH_SAFE_BOOL_OPTS: ReadonlySet<string> = new Set([
-  'a', 'n', '4', '6', 'no-init', 'no-ssh-pty', 'help', 'version', 'local', 'predict-overwrite',
+  'a', 'n', '4', '6', 'no-init', 'no-ssh-pty', 'help', 'version', 'predict-overwrite',
 ]);
 
 export const MOSH_SAFE_VALUE_OPTS: ReadonlySet<string> = new Set([
@@ -48,7 +48,7 @@ export function extractUrlHost(operand: string, schemesRe: RegExp): string | und
   return withoutUser.replace(/:\d+$/, '') || undefined;
 }
 
-/** Inspect SSH-family `-o`, `-J`, `-F` option values across `ssh`, `slogin`, `autossh`, `scp`, `sftp`, `rsync`, and `mosh`. */
+/** Inspect SSH-family `-o`, `-J`, `-F`, `-I`, and scp/sftp `-S`/`-D`/`-b` option values across `ssh`, `slogin`, `autossh`, `scp`, `sftp`, `rsync`, and `mosh`. */
 export function inspectSshOptionValue(
   program: string,
   flagChar: string,
@@ -62,6 +62,24 @@ export function inspectSshOptionValue(
     if (trimmed !== '/dev/null' && trimmed.toLowerCase() !== 'none') {
       unread.push(`${program} -F reads SSH host/proxy configuration from "${trimmed}"`);
     }
+    return;
+  }
+  if (flagChar === 'I') {
+    if (trimmed.toLowerCase() !== 'none') {
+      unread.push(`${program} -I loads PKCS#11 shared library "${trimmed}"`);
+    }
+    return;
+  }
+  if ((program === 'scp' || program === 'sftp') && flagChar === 'S') {
+    inspectEmbeddedSshCommand(program, '-S', trimmed, undefined, out, unread);
+    return;
+  }
+  if ((program === 'scp' || program === 'sftp') && flagChar === 'D') {
+    unread.push(`${program} -D invokes local SFTP server command "${trimmed}"`);
+    return;
+  }
+  if (program === 'sftp' && flagChar === 'b') {
+    unread.push(`sftp -b executes batch commands from "${trimmed}"`);
     return;
   }
   if (flagChar === 'J') {
@@ -81,19 +99,35 @@ export function inspectSshOptionValue(
     const key = sepMatch[1]!.toLowerCase();
     const optVal = sepMatch[2]!.trim().replace(/^["']|["']$/g, '');
     if (!optVal) return;
+    const lowerVal = optVal.toLowerCase();
     if (key === 'hostname') {
       const host = stripIpv6Brackets(optVal);
       if (host) out.push({ program, kind: 'host', target: host });
     } else if (key === 'proxyjump') {
-      if (optVal.toLowerCase() !== 'none') {
+      if (lowerVal !== 'none') {
         inspectSshOptionValue(program, 'J', optVal, out, unread);
       }
-    } else if (key === 'proxycommand' || key === 'localcommand' || key === 'remotecommand') {
-      if (optVal.toLowerCase() !== 'none') {
+    } else if (
+      key === 'proxycommand'
+      || key === 'localcommand'
+      || key === 'remotecommand'
+      || key === 'knownhostscommand'
+    ) {
+      if (lowerVal !== 'none') {
         unread.push(`${program} -o ${sepMatch[1]!} executes external command "${optVal}"`);
+      }
+    } else if (key === 'permitlocalcommand') {
+      if (lowerVal !== 'no' && lowerVal !== 'false') {
+        unread.push(`${program} -o PermitLocalCommand enables local command execution ("${optVal}")`);
+      }
+    } else if (key === 'pkcs11provider' || key === 'securitykeyprovider') {
+      if (lowerVal !== 'none') {
+        unread.push(`${program} -o ${sepMatch[1]!} loads external shared library "${optVal}"`);
       }
     } else if (key === 'include') {
       unread.push(`${program} -o Include reads SSH configuration from "${optVal}"`);
+    } else if (key === 'match') {
+      unread.push(`${program} -o Match evaluates conditional SSH directive "${optVal}"`);
     }
   }
 }
@@ -140,19 +174,36 @@ export function inspectEmbeddedSshCommand(
   const rshWords = tokRes.tokens
     .filter((t): t is { readonly kind: 'word'; readonly word: WalkedProgram['words'][number] } => t.kind === 'word')
     .map((t) => t.word);
+  if (
+    tokRes.tokens.some((t) => t.kind !== 'word')
+    || rshWords.some((w) => w.built || w.substitutions.length > 0)
+  ) {
+    unread.push(`${outerProgram} ${optLabel} command "${trimmedRsh.slice(0, 64)}" contains shell operators or expansions`);
+  }
   const rshProg = rshWords[0]?.value.split('/').pop()?.toLowerCase() ?? '';
   if (rshProg === 'ssh' || rshProg === 'slogin' || rshProg === 'autossh') {
     const valueChars = rshProg === 'autossh' ? AUTOSSH_VALUE_FLAG_CHARS : SSH_VALUE_FLAG_CHARS;
     const sshArgs = rshWords.slice(1).map((w) => w.value);
+    let afterDoubleDash = false;
     for (let si = 0; si < sshArgs.length; si += 1) {
       const sa = sshArgs[si]!;
-      if (sa === '--') break;
-      if (!sa.startsWith('-') || sa === '-') continue;
-      const parsedOpt = consumeSshClusteredFlag(sa, sshArgs[si + 1], valueChars);
-      if (parsedOpt.flagChar && parsedOpt.value !== undefined) {
-        inspectSshOptionValue(outerProgram, parsedOpt.flagChar, parsedOpt.value, out, unread);
+      if (!afterDoubleDash && sa === '--') {
+        afterDoubleDash = true;
+        continue;
       }
-      if (parsedOpt.consumedNext) si += 1;
+      if (!afterDoubleDash && sa.startsWith('-') && sa !== '-') {
+        const parsedOpt = consumeSshClusteredFlag(sa, sshArgs[si + 1], valueChars);
+        if (parsedOpt.consumedNext && parsedOpt.value === undefined) {
+          unread.push(`${outerProgram} ${optLabel} has trailing value flag "${sa}" that consumes the outer host operand`);
+        } else if (parsedOpt.flagChar && parsedOpt.value !== undefined) {
+          inspectSshOptionValue(outerProgram, parsedOpt.flagChar, parsedOpt.value, out, unread);
+        }
+        if (parsedOpt.consumedNext) si += 1;
+        continue;
+      }
+      pushRemoteShellHost(outerProgram, sa, out);
+      unread.push(`${outerProgram} ${optLabel} supplies overriding destination/command operand "${sa}"`);
+      break;
     }
   } else if (rshProg) {
     unread.push(`${outerProgram} ${optLabel} invokes custom remote transport "${trimmedRsh.slice(0, 64)}"`);
@@ -243,7 +294,7 @@ export function extractMoshRecipients(
         continue;
       }
       unread.push(`mosh uses executable override or unrecognized option "${a}"`);
-      if (eq < 0 && optName.length >= 2 && ('client'.startsWith(optName) || 'server'.startsWith(optName)) && i + 1 < args.length) {
+      if (eq < 0 && ((optName.length >= 1 && 'client'.startsWith(optName)) || (optName.length >= 2 && 'server'.startsWith(optName))) && i + 1 < args.length) {
         i += 1;
       }
       continue;

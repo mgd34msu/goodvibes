@@ -866,6 +866,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
                     const postUpdate = validateClaudeUpdatedToolInput({
                       toolName,
                       baseRiskClass,
+                      initialRiskClass: approvalReq.riskClass,
                       updatedInput: outcome.updatedInput,
                       isNonOwnerSession,
                       isPlanMode,

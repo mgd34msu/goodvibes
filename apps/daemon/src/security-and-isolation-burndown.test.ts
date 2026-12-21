@@ -851,6 +851,55 @@ describe('Daemon Security, Multi-User Isolation & Cross-Domain Wiring', () => {
         .get();
       expect(idemRows?.cnt).toBe(0);
 
+      // 4. WebSocket RPC frames with JSON Unicode escapes in method or idempotencyKey
+      // (`secretPrompt\u002esubmit`, `idempotency\u004bey`) MUST still strip idempotencyKey post-parse!
+      const wsTicketRes = await fetch(`${baseUrl}/api/ws-ticket`, {
+        method: 'POST',
+        headers: { authorization: ownerAuth },
+      });
+      expect(wsTicketRes.status).toBe(200);
+      const wsTicketBody = (await wsTicketRes.json()) as { readonly ok: boolean; readonly ticket: string };
+      expect(wsTicketBody.ok).toBe(true);
+
+      const wsUrl = `${baseUrl.replace(/^http/, 'ws')}/ws`;
+      const ws = new WebSocket(wsUrl, ['goodvibes-v4', `gv-ticket.${wsTicketBody.ticket}`]);
+      const rpcResults = new Map<string, Record<string, unknown>>();
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => {
+          // Plain secretPrompt.cancel with idempotencyKey over WS (must strip & succeed without caching)
+          ws.send(
+            '{"kind":"rpc.request","requestId":"ws-u0","method":"secretPrompt.cancel","idempotencyKey":"ws-idem-unicode-0","params":{"promptId":"missing-0"}}',
+          );
+          // Unicode-escaped method (`secretPrompt\u002esubmit`) with idempotencyKey
+          ws.send(
+            '{"kind":"rpc.request","requestId":"ws-u1","method":"secretPrompt\\u002esubmit","idempotencyKey":"ws-idem-unicode-1","params":{"promptId":"missing-1","value":"unicode-secret-val"}}',
+          );
+          // Unicode-escaped method AND Unicode-escaped key (`secretPrompt\u002ecancel`, `idempotency\u004bey`)
+          ws.send(
+            '{"kind":"rpc.request","requestId":"ws-u2","method":"secretPrompt\\u002ecancel","idempotency\\u004bey":"ws-idem-unicode-2","params":{"promptId":"missing-2"}}',
+          );
+        };
+        ws.onmessage = (evt) => {
+          const frame = JSON.parse(String(evt.data)) as Record<string, unknown>;
+          if (frame['kind'] === 'rpc.response' && typeof frame['requestId'] === 'string') {
+            rpcResults.set(frame['requestId'], frame);
+            if (rpcResults.has('ws-u0') && rpcResults.has('ws-u1') && rpcResults.has('ws-u2')) {
+              resolve();
+            }
+          }
+        };
+        ws.onerror = () => reject(new Error('WS error during secretPrompt Unicode escape test'));
+      });
+      ws.close();
+      expect(rpcResults.get('ws-u0')?.['ok']).toBe(true);
+      expect(rpcResults.has('ws-u1')).toBe(true);
+      expect(rpcResults.get('ws-u2')?.['ok']).toBe(true);
+
+      const wsUnicodeIdemRows = daemon.sink.db
+        .query<{ cnt: number }, []>("SELECT COUNT(*) AS cnt FROM idempotency WHERE key LIKE '%ws-idem-unicode-%'")
+        .get();
+      expect(wsUnicodeIdemRows?.cnt).toBe(0);
+
       // Verify sanitizeSnapshotForPrincipal redacts local secrets on owner snapshots too
       const ownerPrincipal: AuthPrincipal = { kind: 'owner' };
       registerPrincipalRedactionProvider(ownerPrincipal, () =>

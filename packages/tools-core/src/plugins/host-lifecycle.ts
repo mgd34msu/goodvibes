@@ -1,7 +1,6 @@
 import { posix } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
-import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { isBundlePrivilegeDowngraded } from './bundle-activation.ts';
 import {
   createBundleCapabilityGuard,
@@ -10,14 +9,17 @@ import {
   type InstalledBundleReceipt,
 } from './bundles.ts';
 import {
-  checkHostExecNeverRun,
   defaultHostExec,
   defaultHostFetch,
   defaultHostFsExists,
   defaultHostFsListDir,
   defaultHostFsRead,
   defaultHostFsWrite,
+  extractManifestAllowedDomains,
   filterPluginListDirEntries,
+  normalizeAndValidatePluginExecRequest,
+  normalizeAndValidatePluginFetchRequest,
+  redactPluginFetchResponse,
   resolveConfinedInstallDir,
   resolvePluginWorkspacePath,
   type HostConfinementContext,
@@ -33,6 +35,7 @@ import {
   isPluginEventSubscriptionAllowed,
   loadLimitedPluginInSandbox,
   MAX_LIMITED_PLUGIN_FILE_BYTES,
+  MAX_PLUGIN_HOST_FS_BYTES,
   normalizePluginCommandName,
   PLUGIN_COMMAND_NAME_RE,
   PLUGIN_TOOL_NAME_RE,
@@ -47,7 +50,7 @@ import {
   type BridgedPluginProvider,
   type BridgedPluginTool,
   type BridgedPluginVirtualModel,
-  type PluginHostExecOptions,
+  type PluginHostFetchInit,
   type SandboxedPluginInstance,
 } from './sandbox-worker.ts';
 import {
@@ -598,6 +601,7 @@ export async function performPluginReload(
         }
       };
 
+      const manifestAllowedDomains = extractManifestAllowedDomains(manifestRead.raw);
       newInstance = await loadLimitedPluginInSandbox({
         pluginId: manifest.id,
         pluginDir: installDir,
@@ -606,6 +610,7 @@ export async function performPluginReload(
         trustTier: effectiveTier,
         declaredCapabilities: plan.activeCapabilities.runtime,
         getWorkspaceRoot: () => ctx.resolveRawWorkspaceRoot(),
+        ...(manifestAllowedDomains !== undefined ? { allowedDomains: manifestAllowedDomains } : {}),
         ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
         ...(ctx.uiPromptWaitTimeoutMs !== undefined ? { uiPromptWaitTimeoutMs: ctx.uiPromptWaitTimeoutMs } : {}),
         ...(ctx.memoryBytes !== undefined ? { memoryBytes: ctx.memoryBytes } : {}),
@@ -643,6 +648,9 @@ export async function performPluginReload(
             }
             guard.enforce('runtime', 'filesystem.write');
             if (ctx.callbacks.hostFsWrite) {
+              if (Buffer.byteLength(content, 'utf8') > MAX_PLUGIN_HOST_FS_BYTES) {
+                throw new Error(`Write content for "${relPath}" exceeds ${MAX_PLUGIN_HOST_FS_BYTES} byte limit.`);
+              }
               resolvePluginWorkspacePath(ctx.getEffectiveWorkspaceRoot(), relPath, false, { rejectSymlinks: true });
               await ctx.callbacks.hostFsWrite(pluginId, relPath, content);
               return;
@@ -684,22 +692,23 @@ export async function performPluginReload(
               );
             }
             guard.enforce('runtime', 'network.outbound');
-            assertNoUnconsumedSecretRefs({ url, headers: init?.headers, body: init?.body }, `plugin "${pluginId}" fetch request`);
+            const effectiveInit: PluginHostFetchInit | undefined =
+              manifestAllowedDomains !== undefined
+                ? { ...(init ?? {}), allowedDomains: manifestAllowedDomains }
+                : init;
             if (ctx.callbacks.hostFetch) {
-              const resp = await ctx.callbacks.hostFetch(pluginId, url, init);
-              const extraSecrets = ctx.callbacks.secretValuesProvider?.();
-              const safeHeaders: Record<string, string> = {};
-              for (const [k, v] of Object.entries(resp.headers)) {
-                safeHeaders[k] = redactLocalText(v, extraSecrets);
-              }
-              return {
-                status: resp.status,
-                ok: resp.ok,
-                headers: safeHeaders,
-                text: redactLocalText(resp.text, extraSecrets),
+              const norm = normalizeAndValidatePluginFetchRequest(pluginId, url, effectiveInit);
+              const normalizedInit: PluginHostFetchInit = {
+                method: norm.method,
+                headers: norm.headers,
+                timeoutMs: norm.timeoutMs,
+                ...(norm.body !== undefined ? { body: norm.body } : {}),
+                ...(norm.allowedDomains !== undefined ? { allowedDomains: norm.allowedDomains } : {}),
               };
+              const resp = await ctx.callbacks.hostFetch(pluginId, norm.url, normalizedInit);
+              return redactPluginFetchResponse(ctx, resp);
             }
-            return defaultHostFetch(ctx, pluginId, url, init);
+            return defaultHostFetch(ctx, pluginId, url, effectiveInit);
           },
           hostExec: async (pluginId, command, args, opts) => {
             if (unloadState.unloaded) {
@@ -713,20 +722,8 @@ export async function performPluginReload(
               );
             }
             guard.enforce('runtime', 'shell.exec');
-            assertNoUnconsumedSecretRefs({ command, args, cwd: opts?.cwd }, `plugin "${pluginId}" exec request`);
             if (ctx.callbacks.hostExec) {
-              const root = ctx.getEffectiveWorkspaceRoot();
-              const normalizedCwd = opts?.cwd
-                ? resolvePluginWorkspacePath(root, opts.cwd, true)
-                : root;
-              checkHostExecNeverRun(ctx, pluginId, [command, ...(args ?? [])], normalizedCwd);
-              const normalizedOpts: PluginHostExecOptions = {
-                ...(opts ?? {}),
-                cwd: normalizedCwd,
-                readOnlyCwd: !guard.allows('runtime', 'filesystem.write') || opts?.readOnlyCwd === true,
-                isolateNetwork: !guard.allows('runtime', 'network.outbound') || opts?.isolateNetwork === true,
-                requireOsContainment: ctx.isOsContainmentRequired() || opts?.requireOsContainment === true,
-              };
+              const { normalizedOpts } = normalizeAndValidatePluginExecRequest(ctx, pluginId, guard, command, args, opts);
               const res = await ctx.callbacks.hostExec(pluginId, command, args, normalizedOpts);
               const extraSecrets = ctx.callbacks.secretValuesProvider?.();
               return {

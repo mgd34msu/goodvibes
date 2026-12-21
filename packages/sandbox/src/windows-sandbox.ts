@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { win32 } from 'node:path';
 import { dlopen, FFIType, ptr } from 'bun:ffi';
 import type { ContainmentResourceLimits } from './backends.ts';
-import { matchesForbiddenSystemPath } from './paths.ts';
+import { isDisallowedWindowsUncHostOrShare, matchesForbiddenSystemPath } from './paths.ts';
 
 // ---------------------------------------------------------------------------
 // Win32 Job Object Constants & Struct Layouts (64-bit Windows ABI)
@@ -694,6 +694,7 @@ function isDisallowedWindowsGrantPath(rawPath: string): boolean {
       !serverNorm || !shareNorm
       || serverSeg === '.' || serverSeg === '..'
       || shareSeg === '.' || shareSeg === '..'
+      || isDisallowedWindowsUncHostOrShare(serverSeg, shareSeg)
       || WIN32_SHORT_NAME_SEGMENT_RE.test(serverSeg)
       || WIN32_SHORT_NAME_SEGMENT_RE.test(shareSeg)
     ) {

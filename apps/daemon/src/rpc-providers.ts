@@ -39,7 +39,7 @@ import {
   type PinnableMcpTool,
 } from '@goodvibes/tools-core';
 import {
-  bindDualStackLoopbackCallbackServer,
+  bindDualStackLoopbackCallbackServer, buildDefaultExportRedactionContext,
   getPrincipalRedactionContext,
   isAdminPrincipal, isPeerPrincipal,
   isRestrictedDevicePrincipal,
@@ -1017,7 +1017,9 @@ export function registerProviderRpcs(
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const caller = assertPluginSurfaceCaller('list plugin panels');
-      const redactionCtx = isRestrictedDevicePrincipal(caller) ? getPrincipalRedactionContext(caller) : undefined;
+      const redactionCtx = isRestrictedDevicePrincipal(caller)
+        ? getPrincipalRedactionContext(caller, buildDefaultExportRedactionContext({ secretValues: daemon.secretValuesProvider(), profileValues: live.ownerProfileStore?.exportMaskValues() ?? [] }))
+        : undefined;
       const rawPanels = pluginHost.getSurfaces().panels;
       const panels = await Promise.all(
         rawPanels.map(async (panel) => {

@@ -12,6 +12,7 @@ import {
 } from '@goodvibes/driver-core';
 import { spawnContainedProcess, stopChildGracefully, type ContainedProcessHandle, type SpawnSandboxPolicy } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
+import { asPlainRecord } from './approval-guard.ts';
 
 /**
  * Claude Code CLI live capabilities, models & usage probe lifted from
@@ -43,7 +44,7 @@ export type ClaudeCapabilitiesSpawnFn = (
 ) => Pick<ContainedProcessHandle, 'stdin' | 'stdout' | 'stderr' | 'exited' | 'kill'>;
 
 function asRecord(v: unknown): Record<string, unknown> | null {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  return asPlainRecord(v);
 }
 
 /**

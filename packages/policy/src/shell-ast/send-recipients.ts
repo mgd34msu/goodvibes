@@ -1,4 +1,5 @@
 import { walkShellCommand, type WalkedProgram } from './command-walk.ts';
+import { matchLongOpt } from './fetch-write-flags.ts';
 import { expandShellBraces } from './tokenizer.ts';
 import { resolvePathFollowSymlinks } from './walk-paths.ts';
 import {
@@ -614,7 +615,7 @@ const WGET_VALUED: ReadonlySet<string> = new Set([
   '--ciphers', '--random-file', '--egd-file', '--compression', '--accept-regex', '--reject-regex',
   '--regex-type', '--cut-dirs', '--restrict-file-names', '--local-encoding', '--remote-encoding',
   '--retry-on-http-error', '--report-speed', '--backups', '--https-proxy', '--http-proxy',
-  '--ftp-proxy', '--use-askpass',
+  '--ftp-proxy',
 ]);
 const WGET_KNOWN_BOOLEAN: ReadonlySet<string> = new Set([
   '-V', '-h', '-b', '-d', '-q', '-v', '-F', '-c', '-S', '-N', '-4', '-6', '-E', '-k', '-K', '-m', '-p', '-r', '-H', '-L',
@@ -1012,6 +1013,12 @@ function analyzeWget(args: readonly string[], out: ShellSendRecipient[], unread:
       hasWriteFlag = true;
       readable = false;
       if (value === undefined) index += 1;
+      continue;
+    }
+    if (matchLongOpt(word, '--use-askpass', 5) !== null) {
+      readable = false;
+      hasConfig = true;
+      unread.push(`wget ${flag} executes external askpass helper`);
       continue;
     }
     if (flag === '--config' || flag === '-i' || flag === '--input-file' || flag === '-e' || flag === '--execute') {

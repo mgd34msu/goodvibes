@@ -1,5 +1,7 @@
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import type { QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten-core';
+import { assertSafePublicHttpUrl } from '@goodvibes/sandbox';
+import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import {
   assertPluginAllowedDomain,
   assertPluginAllowedPath,
@@ -16,6 +18,7 @@ import {
   type PluginTrustTier,
 } from './trust.ts';
 import {
+  ALLOWED_PLUGIN_FETCH_METHODS,
   FORBIDDEN_PLUGIN_FETCH_HEADERS,
   MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS,
   MAX_PLUGIN_HOST_FETCH_BYTES,
@@ -564,11 +567,14 @@ export function attachPluginHostApis(
   bridgeAsyncHost(apiObj, 'fetch', (urlH, initH) => {
     assertHostCap('network.outbound', 'trusted');
     const rawUrl = urlH ? vm.dumpVm(urlH) : undefined;
-    if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim() || /[\r\n\0]/.test(rawUrl)) {
       throw new Error('api.fetch requires a non-empty URL string');
     }
     const url = rawUrl.trim();
+    assertNoUnconsumedSecretRefs({ url }, `plugin "${options.pluginId}" fetch request`);
+    const safeUrl = assertSafePublicHttpUrl(url).toString();
     checkAllowedDomain(url);
+    checkAllowedDomain(safeUrl);
     let fetchInit: PluginHostFetchInit | undefined;
     if (vm.isNonNullObject(initH)) {
       const bodyPropH = ctx.getProp(initH, 'body');
@@ -582,6 +588,10 @@ export function attachPluginHostApis(
       const dumped = vm.dumpVm(initH);
       if (dumped && typeof dumped === 'object' && !Array.isArray(dumped)) {
         const rec = dumped as Record<string, unknown>;
+        assertNoUnconsumedSecretRefs(
+          { url: safeUrl, headers: rec['headers'], body: rec['body'] },
+          `plugin "${options.pluginId}" fetch request`,
+        );
         let safeHeaders: Record<string, string> | undefined;
         if (rec['headers'] && typeof rec['headers'] === 'object' && !Array.isArray(rec['headers'])) {
           safeHeaders = {};
@@ -597,7 +607,17 @@ export function attachPluginHostApis(
             }
           }
         }
-        const method = typeof rec['method'] === 'string' && rec['method'].trim() ? rec['method'].trim().toUpperCase() : undefined;
+        let method: string | undefined;
+        if (rec['method'] !== undefined) {
+          if (typeof rec['method'] !== 'string' || /[\r\n\0]/.test(rec['method'])) {
+            throw new Error('Unsupported api.fetch HTTP method.');
+          }
+          const normalizedMethod = rec['method'].trim().toUpperCase();
+          if (!normalizedMethod || !ALLOWED_PLUGIN_FETCH_METHODS.has(normalizedMethod)) {
+            throw new Error(`Unsupported api.fetch HTTP method "${normalizedMethod}".`);
+          }
+          method = normalizedMethod;
+        }
         const body = typeof rec['body'] === 'string' ? rec['body'] : undefined;
         if (body !== undefined && Buffer.byteLength(body, 'utf8') > MAX_PLUGIN_HOST_FETCH_BYTES) {
           throw new Error(`api.fetch request body exceeds ${MAX_PLUGIN_HOST_FETCH_BYTES} byte limit`);
@@ -623,7 +643,7 @@ export function attachPluginHostApis(
     if (!handler) {
       throw new Error('Host outbound fetch bridge is not configured');
     }
-    return async () => handler(options.pluginId, url, fetchInit);
+    return async () => handler(options.pluginId, safeUrl, fetchInit);
   });
 
   bridgeAsyncHost(apiObj, 'exec', (commandH, argsH, optsH) => {

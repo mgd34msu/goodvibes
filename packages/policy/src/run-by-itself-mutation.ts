@@ -35,7 +35,9 @@ import {
   extractUrlBasename,
   inspectCurlWriteOutValue,
   inspectWgetExecuteDirective,
+  matchCurlFailClosedFlag,
   matchCurlSideOutputLongOpt,
+  matchWgetFailClosedFlag,
   matchWgetSideOutputLongOpt,
   PATCH_LONG_VALUE_SPECS,
   PATCH_SHORT_VALUE_FLAGS,
@@ -842,21 +844,18 @@ export function detectRunByItselfMutation(
                 urls.push(a);
                 continue;
               }
+              const curlFailClosed = matchCurlFailClosedFlag(a);
+              if (curlFailClosed) return curlFailClosed;
               const curlSideOpt = matchCurlSideOutputLongOpt(a);
-              if (a === '--output' && prog.args[i + 1] !== undefined) {
-                const nextIdx = ++i;
-                const target = prog.args[nextIdx]!;
-                if (target !== '-') explicitOutputs.push({ value: target, built: Boolean(prog.words[nextIdx + 1]?.built) });
-              } else if (a.startsWith('--output=')) {
-                const target = a.slice('--output='.length);
-                if (target !== '-') explicitOutputs.push({ value: target, built });
-              } else if (curlSideOpt !== null && !curlSideOpt.hasEq && prog.args[i + 1] !== undefined) {
-                const nextIdx = ++i;
-                const target = prog.args[nextIdx]!;
-                if (target && target !== '-') pushTarget(target, Boolean(prog.words[nextIdx + 1]?.built));
-              } else if (curlSideOpt !== null && curlSideOpt.hasEq) {
-                const target = curlSideOpt.eqValue ?? '';
-                if (target && target !== '-') pushTarget(target, built);
+              if ((a === '--output' && prog.args[i + 1] !== undefined) || a.startsWith('--output=')) {
+                const isEq = a.startsWith('--output=');
+                const target = isEq ? a.slice('--output='.length) : prog.args[++i]!;
+                const targetBuilt = isEq ? built : Boolean(prog.words[i + 1]?.built);
+                if (target !== '-') explicitOutputs.push({ value: target, built: targetBuilt });
+              } else if (curlSideOpt !== null && (curlSideOpt.hasEq || prog.args[i + 1] !== undefined)) {
+                const target = curlSideOpt.hasEq ? (curlSideOpt.eqValue ?? '') : prog.args[++i]!;
+                const targetBuilt = curlSideOpt.hasEq ? built : Boolean(prog.words[i + 1]?.built);
+                if (target && target !== '-') pushTarget(target, targetBuilt);
               } else if ((a === '--write-out' && prog.args[i + 1] !== undefined) || a.startsWith('--write-out=')) {
                 const isEq = a.startsWith('--write-out=');
                 const valBuilt = isEq ? built : Boolean(prog.words[i + 2]?.built);
@@ -864,24 +863,20 @@ export function detectRunByItselfMutation(
                 const wo = inspectCurlWriteOutValue(val, valBuilt);
                 if (wo.failClosedReason) return wo.failClosedReason;
                 for (const t of wo.targets) pushTarget(t.value, t.built);
-              } else if (a === '--output-dir' && prog.args[i + 1] !== undefined) {
-                const nextIdx = ++i;
-                outputDir = { value: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) };
+              } else if ((a === '--output-dir' && prog.args[i + 1] !== undefined) || a.startsWith('--output-dir=')) {
+                const isEq = a.startsWith('--output-dir=');
+                const dirVal = isEq ? a.slice('--output-dir='.length) : prog.args[++i]!;
+                outputDir = { value: dirVal, built: isEq ? built : Boolean(prog.words[i + 1]?.built) };
                 outputDirs.push(outputDir);
                 pushTarget(outputDir.value, outputDir.built);
-              } else if (a.startsWith('--output-dir=')) {
-                outputDir = { value: a.slice('--output-dir='.length), built };
-                outputDirs.push(outputDir);
-                pushTarget(outputDir.value, outputDir.built);
-              } else if (a === '--url' && prog.args[i + 1] !== undefined) {
-                urls.push(prog.args[++i]!);
-              } else if (a.startsWith('--url=')) {
-                urls.push(a.slice('--url='.length));
+              } else if ((a === '--url' && prog.args[i + 1] !== undefined) || a.startsWith('--url=')) {
+                urls.push(a.startsWith('--url=') ? a.slice('--url='.length) : prog.args[++i]!);
               } else if (a === '--remote-name' || a === '--remote-name-all') {
                 remoteName = true;
               } else if (!a.startsWith('--') && a.length > 1) {
                 for (let j = 1; j < a.length; j += 1) {
                   const ch = a[j]!;
+                  if (ch === 'K') return 'curl -K (config file)';
                   if (ch === 'o') {
                     const attached = a.slice(j + 1);
                     if (attached.length > 0) {
@@ -944,6 +939,8 @@ export function detectRunByItselfMutation(
                 urls.push(a);
                 continue;
               }
+              const wgetFailClosed = matchWgetFailClosedFlag(a);
+              if (wgetFailClosed) return wgetFailClosed;
               const wgetOutOpt = matchLongOpt(a, '--output-document', 10);
               const wgetDirOpt = matchLongOpt(a, '--directory-prefix', 5);
               const wgetSideOpt = matchWgetSideOutputLongOpt(a);
@@ -951,6 +948,7 @@ export function detectRunByItselfMutation(
               const applyWgetExec = (dirVal: string, dirBuilt: boolean): string | undefined => {
                 const ex = inspectWgetExecuteDirective(dirVal, dirBuilt);
                 if (ex.failClosedReason) return ex.failClosedReason;
+                if (ex.spiderOverride !== undefined) isSpider = ex.spiderOverride;
                 if (ex.outputToStdout) outputToStdout = true;
                 if (ex.hasExplicitOutput) hasExplicitOutput = true;
                 for (const t of ex.targets) pushTarget(t.value, t.built);
@@ -1025,6 +1023,9 @@ export function detectRunByItselfMutation(
                     const target = attached.length > 0 ? attached : prog.args[++i];
                     if (target) outputDirs.push({ value: target, built: targetBuilt });
                     break;
+                  }
+                  if (ch === 'i') {
+                    return 'wget -i (input file)';
                   }
                   if (ch === 'e') {
                     const attached = a.slice(j + 1);

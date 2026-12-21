@@ -1,7 +1,14 @@
+import {
+  PLUGIN_PANEL_HTML_SANDBOX_CSP,
+  SandboxedHtmlHardeningError,
+  SandboxedHtmlTooLargeError,
+  stripDangerousSandboxedHtml,
+} from '@goodvibes/client-runtime/sandbox-html';
 import { unrefTimer } from '@goodvibes/contracts';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '@goodvibes/mod-remote-access';
 import { redactExportText, redactLocalText } from '@goodvibes/redaction';
 import {
+  buildDefaultExportRedactionContext,
   getPrincipalRedactionContext,
   isPeerPrincipal,
   isRelayedHttpRequest,
@@ -17,8 +24,7 @@ import {
 import type { HttpRequestContext } from './loopback-uid.ts';
 import type { HttpRequestHelpers, HttpRouterState } from './shared.ts';
 
-export const PLUGIN_PANEL_HTML_SANDBOX_CSP =
-  "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://tauri.localhost https://tauri.localhost tauri://localhost";
+export { PLUGIN_PANEL_HTML_SANDBOX_CSP };
 
 export interface PreviewRouteHandlers {
   readonly handlePreviewTunnelUpgrade: (
@@ -476,6 +482,12 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
       );
     }
 
+    const buildExportRedactionFallback = () =>
+      buildDefaultExportRedactionContext({
+        secretValues: daemon.secretValuesProvider(),
+        profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
+      });
+
     let rendered: Awaited<ReturnType<typeof daemon.pluginHost.renderPanel>>;
     try {
       rendered = await daemon.pluginHost.renderPanel(`${pluginId}:${panelId}`);
@@ -489,9 +501,12 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
           ),
         );
       }
+      const safeErrMsg = isRestrictedDevicePrincipal(principal)
+        ? redactExportText(msg, getPrincipalRedactionContext(principal, buildExportRedactionFallback()))
+        : redactLocalText(msg, daemon.secretValuesProvider());
       return withPanelHtmlSandbox(
         Response.json(
-          { ok: false, code: 'PANEL_RENDER_ERROR', message: msg },
+          { ok: false, code: 'PANEL_RENDER_ERROR', message: safeErrMsg },
           { status: 500 },
         ),
       );
@@ -508,10 +523,32 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     }
 
     const safeHtml = isRestrictedDevicePrincipal(principal)
-      ? redactExportText(rawUiHtml, getPrincipalRedactionContext(principal))
+      ? redactExportText(rawUiHtml, getPrincipalRedactionContext(principal, buildExportRedactionFallback()))
       : redactLocalText(rawUiHtml, daemon.secretValuesProvider());
+    let hardenedHtml: string;
+    try {
+      hardenedHtml = stripDangerousSandboxedHtml(safeHtml);
+    } catch (err) {
+      if (err instanceof SandboxedHtmlTooLargeError) {
+        return withPanelHtmlSandbox(
+          Response.json(
+            { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Plugin panel HTML exceeds 2 MiB limit.' },
+            { status: 413 },
+          ),
+        );
+      }
+      const message = err instanceof SandboxedHtmlHardeningError
+        ? 'Plugin panel HTML could not be safely sanitized.'
+        : 'Failed to harden plugin panel HTML.';
+      return withPanelHtmlSandbox(
+        Response.json(
+          { ok: false, code: 'HTML_HARDENING_FAILED', message },
+          { status: 422 },
+        ),
+      );
+    }
     return withPanelHtmlSandbox(
-      new Response(safeHtml, {
+      new Response(hardenedHtml, {
         status: 200,
         headers: {
           'content-type': 'text/html; charset=utf-8',

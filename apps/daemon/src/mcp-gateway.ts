@@ -24,16 +24,22 @@ import {
 import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
-import { hardenMcpAppServedHtml } from './mcp-app-html.ts';
+import {
+  hardenMcpAppServedHtml,
+  MAX_SANDBOXED_HTML_BYTES,
+  MCP_APPS_OPAQUE_CSP,
+  SandboxedHtmlHardeningError,
+  SandboxedHtmlTooLargeError,
+} from './mcp-app-html.ts';
 
 // ---------------------------------------------------------------------------
 // Upstream MCP Gateway (`/mcp/up/:name`) & Opaque-Origin MCP Apps Route
 // ---------------------------------------------------------------------------
 
 export const MCP_GATEWAY_TOKEN_PREFIX = 'gv_mcpgw_';
-export const MCP_APPS_OPAQUE_CSP = "sandbox allow-scripts; default-src 'none'; connect-src 'none'";
+export { MCP_APPS_OPAQUE_CSP };
 const MAX_GATEWAY_BODY_BYTES = 1024 * 1024;
-export const MAX_APP_HTML_BYTES = 2 * 1024 * 1024;
+export const MAX_APP_HTML_BYTES = MAX_SANDBOXED_HTML_BYTES;
 const VALID_SERVER_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 export interface ReadRedactedMcpResourceOk {
@@ -853,9 +859,9 @@ export class McpUpstreamGateway {
   }
 
   /**
-   * Serve an MCP App `ui://` resource inside a strictly opaque-origin sandboxed HTML document:
-   * `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; connect-src 'none'`
-   * (NO `allow-same-origin`, NO `allow-top-navigation`).
+   * Serve an MCP App `ui://` resource inside a strictly opaque-origin sandboxed HTML document
+   * using `MCP_APPS_OPAQUE_CSP` (NO `allow-same-origin`, NO `allow-top-navigation`, explicit
+   * `script-src 'unsafe-inline'`, `frame-src 'none'`, `form-action 'none'`, `base-uri 'none'`).
    */
   async handleMcpAppsHtmlRoute(
     req: Request,
@@ -1046,16 +1052,40 @@ export class McpUpstreamGateway {
       : typeof first?.blob === 'string'
         ? Buffer.from(first.blob, 'base64').toString('utf8')
         : '';
-    const hardenedHtml = hardenMcpAppServedHtml(safeHtml, helpers.url.searchParams.get('navToken'));
+    const opaqueHtmlHeaders = {
+      'content-security-policy': MCP_APPS_OPAQUE_CSP,
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+      'cache-control': 'no-store',
+      'cross-origin-opener-policy': 'same-origin',
+    };
+    let hardenedHtml: string;
+    try {
+      hardenedHtml = hardenMcpAppServedHtml(safeHtml, helpers.url.searchParams.get('navToken'));
+    } catch (err) {
+      if (err instanceof SandboxedHtmlTooLargeError) {
+        return helpers.withCors(
+          Response.json(
+            { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP App HTML exceeds 2 MiB limit' },
+            { status: 413, headers: opaqueHtmlHeaders },
+          ),
+        );
+      }
+      const message = err instanceof SandboxedHtmlHardeningError
+        ? 'MCP App HTML could not be safely sanitized'
+        : 'Failed to harden MCP App HTML';
+      return helpers.withCors(
+        Response.json(
+          { ok: false, code: 'HTML_HARDENING_FAILED', message },
+          { status: 422, headers: opaqueHtmlHeaders },
+        ),
+      );
+    }
     return new Response(hardenedHtml, {
       status: 200,
       headers: {
         'content-type': 'text/html; charset=utf-8',
-        'content-security-policy': MCP_APPS_OPAQUE_CSP,
-        'x-content-type-options': 'nosniff',
-        'referrer-policy': 'no-referrer',
-        'cache-control': 'no-store',
-        'cross-origin-opener-policy': 'same-origin',
+        ...opaqueHtmlHeaders,
       },
     });
   }

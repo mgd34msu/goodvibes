@@ -38,6 +38,19 @@ export interface NonOwnerPostureReclampDeps extends NonOwnerPostureDeps {
 }
 
 /**
+ * Compute the effective permission ceiling for a calling principal, including the
+ * mandatory `'jev-decides'` ceiling fallback for non-admin paired devices.
+ */
+export function getEffectivePrincipalPermissionCeiling(
+  caller: AuthPrincipal | undefined,
+): PermissionMode | undefined {
+  return (
+    getPrincipalPermissionCeiling(caller)
+    ?? (caller?.kind === 'device' && !caller.scopes.includes('admin') ? 'jev-decides' : undefined)
+  );
+}
+
+/**
  * Enforce monotonic non-owner prompt/input security posture on a session whenever a peer link,
  * guest share, OIDC/Cloudflare user, or non-admin paired device injects turn/queue/signal/context
  * input:
@@ -66,9 +79,7 @@ export function applyNonOwnerSessionInputPosture(
   deps.exposure.record(sessionId, surface, origin);
   const taintText = rawText.trim().length > 0 ? rawText : `[${surface}]`;
   deps.policy.taintLedger.recordRead(sessionId, 'other', origin, taintText);
-  const permissionMode =
-    getPrincipalPermissionCeiling(caller)
-    ?? (caller.kind === 'device' && !caller.scopes.includes('admin') ? 'jev-decides' : undefined);
+  const permissionMode = getEffectivePrincipalPermissionCeiling(caller);
   deps.narrowSessionCeiling(sessionId, undefined, {
     ...(permissionMode !== undefined ? { permissionMode } : {}),
     turnInputParty: { party: 'other', who },

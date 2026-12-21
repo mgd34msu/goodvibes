@@ -52,7 +52,6 @@ import {
 } from '@goodvibes/sandbox';
 import {
   buildDefaultExportRedactionContext,
-  getPrincipalPermissionCeiling,
   intersectPermissionModes,
   isPeerPrincipal,
   readSessionCeiling,
@@ -63,7 +62,10 @@ import type {
   SpawnDelegatedSessionRequest,
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
-import { applyNonOwnerPostureAndReclamp } from './non-owner-posture.ts';
+import {
+  applyNonOwnerPostureAndReclamp,
+  getEffectivePrincipalPermissionCeiling,
+} from './non-owner-posture.ts';
 
 export interface DaemonClusterBridges {
   readonly getJobLeaseManager: () => ClusterJobLeaseManager | null;
@@ -536,9 +538,7 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
     );
     const parentCeiling = req.parentSessionId ? readSessionCeiling(daemon.sink, req.parentSessionId)?.permissionCeiling : undefined;
     const caller = requestPrincipalStorage.getStore();
-    const callerCeiling =
-      getPrincipalPermissionCeiling(caller)
-      ?? (caller?.kind === 'device' && !caller.scopes.includes('admin') ? 'jev-decides' : undefined);
+    const callerCeiling = getEffectivePrincipalPermissionCeiling(caller);
     let jobCeiling: PermissionMode = hostMode;
     if (parentCeiling) {
       jobCeiling = intersectPermissionModes(jobCeiling, parentCeiling);

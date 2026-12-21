@@ -3,9 +3,18 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  normalizeAndValidatePluginFetchRequest,
+} from './confinement.ts';
+import {
   matchesHookPackPredicate,
   PluginRuntimeHost,
 } from './runtime-host.ts';
+import {
+  loadLimitedPluginInSandbox,
+  MAX_PLUGIN_HOST_FETCH_BYTES,
+  MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS,
+  type PluginHostFetchInit,
+} from './sandbox-worker.ts';
 import { PluginTrustStore } from './trust.ts';
 
 function setupEcosystem(): { readonly root: string; readonly ecosystemDir: string; readonly trustStorePath: string } {
@@ -740,6 +749,240 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
       host.dispose();
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('custom callbacks.hostFetch enforces SSRF, domain allowlist, HTTP method allowlist, header stripping, secret-ref rejection, and body/timeout caps', async () => {
+    const { root, ecosystemDir, trustStorePath } = setupEcosystem();
+    const workspaceRoot = join(root, 'workspace');
+    mkdirSync(workspaceRoot, { recursive: true });
+    try {
+      installBundle(
+        ecosystemDir,
+        trustStorePath,
+        'confined-fetch-plugin',
+        {
+          schemaVersion: 1,
+          id: 'confined-fetch-plugin',
+          name: 'Confined Fetch Plugin',
+          version: '1.0.0',
+          kind: 'plugin',
+          entry: 'index.js',
+          permissions: {
+            network: {
+              domains: ['api.example.com'],
+            },
+          },
+          capabilities: {
+            runtime: ['register.command', 'network.outbound'],
+          },
+        },
+        {
+          'index.js': `
+            exports.activate = function(api) {
+              api.registerCommand('fetch-url', 'Fetch URL', async (raw) => {
+                const payload = JSON.parse(raw);
+                const res = await api.fetch(payload.url, payload.init);
+                return res.text;
+              });
+            };
+          `,
+        },
+        'trusted',
+      );
+
+      const received: Array<{ readonly url: string; readonly init: PluginHostFetchInit | undefined }> = [];
+      const host = new PluginRuntimeHost({
+        ecosystemDir,
+        trustStorePath,
+        workspaceRoot,
+        allowThirdPartyPlugins: true,
+        callbacks: {
+          hostFetch: async (_pluginId, url, init) => {
+            received.push({ url, init });
+            return { status: 200, ok: true, headers: { 'x-resp': 'ok' }, text: 'allowed-ok' };
+          },
+        },
+      });
+
+      await host.reload();
+
+      // 1. SSRF / loopback / metadata / private IP / non-HTTP scheme / embedded credentials rejected BEFORE callbacks.hostFetch
+      for (const badUrl of [
+        'http://127.0.0.1:4242/rpc',
+        'http://169.254.169.254/latest/meta-data/',
+        'http://10.0.0.1/internal',
+        'file:///etc/passwd',
+        'https://user:pass@api.example.com/secret',
+      ]) {
+        await expect(
+          host.invokeCommand('fetch-url', JSON.stringify({ url: badUrl })),
+        ).rejects.toThrow();
+      }
+
+      // 2. Disallowed domain outside manifest permissions.network.domains rejected BEFORE callbacks.hostFetch
+      await expect(
+        host.invokeCommand('fetch-url', JSON.stringify({ url: 'https://evil.example.org/exfil' })),
+      ).rejects.toThrow(/allowedDomains/i);
+
+      // 3. Disallowed & CRLF-injected HTTP methods rejected BEFORE callbacks.hostFetch
+      for (const badMethod of ['TRACE', 'CONNECT', 'OPTIONS', 'GET /admin HTTP/1.1\r\nX-Injected: 1', '']) {
+        await expect(
+          host.invokeCommand('fetch-url', JSON.stringify({ url: 'https://api.example.com/x', init: { method: badMethod } })),
+        ).rejects.toThrow(/method/i);
+      }
+
+      // 4. Secret-ref in URL, forbidden Authorization header, or body rejected BEFORE callbacks.hostFetch
+      const ref = 'secret-ref:12345678-1234-1234-1234-123456789abc';
+      await expect(
+        host.invokeCommand('fetch-url', JSON.stringify({ url: `https://api.example.com/${ref}` })),
+      ).rejects.toThrow(/secret-ref/i);
+      await expect(
+        host.invokeCommand('fetch-url', JSON.stringify({
+          url: 'https://api.example.com/x',
+          init: { method: 'POST', headers: { Authorization: `Bearer ${ref}` }, body: 'ok' },
+        })),
+      ).rejects.toThrow(/secret-ref/i);
+      await expect(
+        host.invokeCommand('fetch-url', JSON.stringify({
+          url: 'https://api.example.com/x',
+          init: { method: 'POST', body: `leak=${ref}` },
+        })),
+      ).rejects.toThrow(/secret-ref/i);
+
+      expect(received).toHaveLength(0);
+
+      // 5. Safe public URL on allowed domain passes through with normalized method, stripped sensitive/hop-by-hop/CRLF headers, and clamped timeoutMs
+      const okRes = await host.invokeCommand(
+        'fetch-url',
+        JSON.stringify({
+          url: 'https://api.example.com/v1/items',
+          init: {
+            method: 'post',
+            timeoutMs: 999_999,
+            headers: {
+              Accept: 'application/json',
+              'X-Plugin-Trace': 'trace-1',
+              Host: 'spoofed.internal',
+              Connection: 'keep-alive',
+              'Transfer-Encoding': 'chunked',
+              Cookie: 'sid=stolen',
+              Authorization: 'Bearer raw-token',
+              'Proxy-Authorization': 'Basic abc',
+              'X-CRLF': 'bad\r\nX-Injected: 1',
+            },
+            body: '{"ok":true}',
+          },
+        }),
+      );
+      expect(okRes.result).toBe('allowed-ok');
+      expect(received).toHaveLength(1);
+      expect(received[0]?.url).toBe('https://api.example.com/v1/items');
+      expect(received[0]?.init?.method).toBe('POST');
+      expect(received[0]?.init?.timeoutMs).toBe(MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS);
+      expect(received[0]?.init?.body).toBe('{"ok":true}');
+      expect(received[0]?.init?.headers).toEqual({
+        'user-agent': 'GoodVibes-Plugin/4.0',
+        Accept: 'application/json',
+        'X-Plugin-Trace': 'trace-1',
+      });
+
+      host.dispose();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('normalizeAndValidatePluginFetchRequest and quickjs-host-api enforce fetch method allowlist, SSRF, body cap, and timeout clamping directly', async () => {
+    // Direct helper coverage (body cap, timeout clamping, header stripping, SSRF, domain allowlist, method allowlist)
+    expect(() =>
+      normalizeAndValidatePluginFetchRequest('plug-x', 'http://127.0.0.1:4242/rpc'),
+    ).toThrow(/private or metadata|Blocked/i);
+    expect(() =>
+      normalizeAndValidatePluginFetchRequest('plug-x', 'https://example.com/x', { method: 'TRACE' }),
+    ).toThrow(/method/i);
+    expect(() =>
+      normalizeAndValidatePluginFetchRequest('plug-x', 'https://example.com/x', {
+        method: 'POST',
+        body: 'a'.repeat(MAX_PLUGIN_HOST_FETCH_BYTES + 1),
+      }),
+    ).toThrow(/byte limit/i);
+    expect(() =>
+      normalizeAndValidatePluginFetchRequest('plug-x', 'https://other.example.org/x', {
+        allowedDomains: ['api.example.com'],
+      }),
+    ).toThrow(/allowedDomains/i);
+
+    const normalizedGet = normalizeAndValidatePluginFetchRequest('plug-x', 'https://api.example.com/ok', {
+      method: 'get',
+      timeoutMs: 10,
+      headers: {
+        Cookie: 'a=b',
+        Authorization: 'Bearer tok',
+        'Proxy-Authorization': 'Basic x',
+        Host: 'evil.local',
+        'X-Safe': 'yes',
+      },
+      body: 'ignored-for-get',
+      allowedDomains: ['api.example.com'],
+    });
+    expect(normalizedGet.method).toBe('GET');
+    expect(normalizedGet.timeoutMs).toBe(100);
+    expect(normalizedGet.body).toBeUndefined();
+    expect(normalizedGet.headers).toEqual({
+      'user-agent': 'GoodVibes-Plugin/4.0',
+      'X-Safe': 'yes',
+    });
+
+    // Direct QuickJS host API coverage without PluginRuntimeHost wrapper
+    const pluginDir = mkdtempSync(join(tmpdir(), 'gv-qjs-fetch-method-'));
+    try {
+      writeFileSync(
+        join(pluginDir, 'index.js'),
+        `
+          exports.activate = function(api) {
+            api.registerCommand('call-fetch', 'Call fetch', async (raw) => {
+              const p = JSON.parse(raw);
+              return await api.fetch(p.url, p.init);
+            });
+          };
+        `,
+        'utf8',
+      );
+      let directCalls = 0;
+      const inst = await loadLimitedPluginInSandbox({
+        pluginId: 'qjs-fetch-test',
+        pluginDir,
+        entry: 'index.js',
+        trustTier: 'trusted',
+        declaredCapabilities: ['register.command', 'network.outbound'],
+        host: {
+          hostFetch: async () => {
+            directCalls += 1;
+            return { status: 200, ok: true, headers: {}, text: 'ok' };
+          },
+        },
+      });
+      try {
+        const cmd = inst.commands[0]!;
+        await expect(
+          cmd.execute(JSON.stringify({ url: 'https://example.com/a', init: { method: 'TRACE' } }), () => {}),
+        ).rejects.toThrow(/method/i);
+        await expect(
+          cmd.execute(JSON.stringify({ url: 'https://example.com/a', init: { method: 'CONNECT' } }), () => {}),
+        ).rejects.toThrow(/method/i);
+        await expect(
+          cmd.execute(JSON.stringify({ url: 'https://example.com/a', init: { method: 'GET / HTTP/1.1\r\nX: 1' } }), () => {}),
+        ).rejects.toThrow(/method/i);
+        await expect(
+          cmd.execute(JSON.stringify({ url: 'http://169.254.169.254/latest/meta-data/' }), () => {}),
+        ).rejects.toThrow(/private or metadata|Blocked/i);
+        expect(directCalls).toBe(0);
+      } finally {
+        inst.dispose();
+      }
+    } finally {
+      rmSync(pluginDir, { recursive: true, force: true });
     }
   });
 });

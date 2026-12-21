@@ -258,18 +258,99 @@ const FORBIDDEN_SYSTEM_PREFIXES_LOWER: readonly string[] = FORBIDDEN_SYSTEM_PREF
 const WINDOWS_FORBIDDEN_ROOT_RE = /^(?:[a-z]:\/?|[a-z]:\/users|(?:\\\\|\/\/)[?.][\\/].*|(?:\\\\|\/\/)[^\\/]+(?:[\\/][^\\/]+)?[\\/]?)$/i;
 const WINDOWS_FORBIDDEN_SUBTREE_RE = /^[a-z]:\/(?:windows|program files(?: \(x86\))?|programdata|system volume information|recovery|\$recycle\.bin)(?:\/|$)/i;
 
+function isLoopbackIpv6String(rawHost: string): boolean {
+  const lower = rawHost.toLowerCase();
+  if (lower === '::1' || lower === '::') return true;
+  if (/^0*(?::0*){6}:0*[01]$/.test(lower)) return true;
+  if (/^::ffff:(?:127(?:\.\d{1,3}){1,3}|0\.0\.0\.0|0|7f[0-9a-f]{2}:[0-9a-f]{1,4}|0+:0+)$/i.test(lower)) return true;
+  return false;
+}
+
+/**
+ * Return true when a Windows UNC server is a local/loopback alias (`localhost`, `*.localhost`,
+ * `127.*`, octal/hex/integer 127.0.0.0/8, `0.0.0.0`, `::1`, `::`, `::ffff:127.*`, `.`, `..`,
+ * or Windows `*.ipv6-literal.net` loopback/unspecified) OR the share is a Windows hidden /
+ * administrative share ending in `$` (`C$`, `ADMIN$`, `IPC$`, `PRINT$`, etc.).
+ */
+export function isDisallowedWindowsUncHostOrShare(server: string, share: string): boolean {
+  const serverTrimmed = server.trim();
+  const shareTrimmed = share.trim();
+  const serverNoTrail = serverTrimmed.replace(/[. ]+$/, '').toLowerCase();
+  const host = serverNoTrail.startsWith('[') && serverNoTrail.endsWith(']')
+    ? serverNoTrail.slice(1, -1)
+    : serverNoTrail;
+  if (!host || host === '.' || host === '..') return true;
+  if (host.includes(':') && host.split(':').length < 3) return true;
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host === '0.0.0.0' || host === '0') return true;
+  if (/^127(?:\.\d{1,3}){1,3}$/.test(host)) return true;
+  if (/^0177(?:\.[0-7]+){1,3}$/.test(host)) return true;
+  if (/^0x7f(?:[0-9a-f]{0,6}|\.[0-9a-fx]+)+$/i.test(host)) return true;
+  if (/^\d{8,10}$/.test(host)) {
+    const n = Number(host);
+    if (Number.isInteger(n) && n >= 0 && n <= 0xffff_ffff && (((n >>> 24) & 0xff) === 127 || n === 0)) {
+      return true;
+    }
+  }
+  if (isLoopbackIpv6String(host)) return true;
+  if (host.endsWith('.ipv6-literal.net')) {
+    const prefix = host.slice(0, -'.ipv6-literal.net'.length).replace(/s[^.]+$/i, '');
+    const decodedIpv6 = prefix.replace(/-/g, ':');
+    if (isLoopbackIpv6String(decodedIpv6)) return true;
+  }
+
+  const shareNorm = shareTrimmed.replace(/:.*$/, '').replace(/[. ]+$/, '').toLowerCase();
+  if (!shareNorm || shareNorm === '.' || shareNorm === '..') return true;
+  if (shareNorm.endsWith('$')) return true;
+  return false;
+}
+
+export function parseWindowsUncComponents(rawPath: string): {
+  readonly isDeviceUnc: boolean;
+  readonly server: string;
+  readonly share: string;
+  readonly subpathSegments: readonly string[];
+} | null {
+  const slashNorm = rawPath.trim().replaceAll('/', '\\');
+  let rest: string;
+  let isDeviceUnc = false;
+  if (/^\\\\[?.]\\unc\\/i.test(slashNorm)) {
+    isDeviceUnc = true;
+    rest = slashNorm.slice(8);
+  } else if (/^\\\\[?.]\\/.test(slashNorm)) {
+    return null;
+  } else if (slashNorm.startsWith('\\\\')) {
+    rest = slashNorm.slice(2);
+  } else {
+    return null;
+  }
+  const parts = rest.split('\\').filter(Boolean);
+  return {
+    isDeviceUnc,
+    server: parts[0] ?? '',
+    share: parts[1] ?? '',
+    subpathSegments: parts.slice(2),
+  };
+}
+
 export function isWindowsStylePath(candidate: string): boolean {
   return (
     /^[a-zA-Z]:(?:[\\/]|$)/.test(candidate)
     || /^\\\\/.test(candidate)
-    || /^\/\/[?.]\//.test(candidate)
-    || /^\/\/[^/]+\/[^/]/.test(candidate)
+    || /^\/\/[?.][\\/]/.test(candidate)
+    || /^\/\/[^\\/]+[\\/][^\\/]/.test(candidate)
   );
 }
 
 export function matchesForbiddenSystemPath(candidate: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
   const trimmed = candidate.trim();
   if (isWindowsStylePath(trimmed)) {
+    const unc = parseWindowsUncComponents(trimmed);
+    if (unc !== null) {
+      if (unc.subpathSegments.length === 0 || isDisallowedWindowsUncHostOrShare(unc.server, unc.share)) {
+        return true;
+      }
+    }
     const isUncOrDevice = trimmed.startsWith('\\\\') || trimmed.startsWith('//');
     const winForward = isUncOrDevice
       ? trimmed.replace(/[\\/]+$/, '')

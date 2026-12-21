@@ -12,6 +12,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
+  assertSafePublicHttpUrl,
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
   pinnedHttpRequestAnyAddress,
@@ -24,10 +25,12 @@ import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
 import type { BundleCapabilityGuard } from './bundles.ts';
 import {
+  ALLOWED_PLUGIN_FETCH_METHODS,
   assertPluginAllowedDomain,
   assertPluginAllowedPath,
   DEFAULT_PLUGIN_HOST_EXEC_TIMEOUT_MS,
   DEFAULT_PLUGIN_HOST_FETCH_TIMEOUT_MS,
+  FORBIDDEN_PLUGIN_FETCH_HEADERS,
   MAX_PLUGIN_HOST_EXEC_BYTES,
   MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS,
   MAX_PLUGIN_HOST_FETCH_BYTES,
@@ -64,16 +67,6 @@ const PLUGIN_ALLOWED_ENV_TEMPLATES = new Set([
   '.env.template',
 ]);
 
-const ALLOWED_PLUGIN_FETCH_METHODS = new Set([
-  'GET',
-  'HEAD',
-  'POST',
-  'PUT',
-  'PATCH',
-  'DELETE',
-  'OPTIONS',
-]);
-
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 const CROSS_ORIGIN_SAFE_FETCH_HEADERS = new Set([
@@ -89,17 +82,28 @@ const CROSS_ORIGIN_SAFE_FETCH_HEADERS = new Set([
   'user-agent',
 ]);
 
-const FORBIDDEN_PLUGIN_FETCH_HEADERS = new Set([
-  'host',
-  'connection',
-  'keep-alive',
-  'proxy-connection',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
-  'content-length',
-]);
+export function extractManifestAllowedDomains(
+  rawBundleManifest: Readonly<Record<string, unknown>>,
+): readonly string[] | undefined {
+  const collected: string[] = [];
+  const pushList = (raw: unknown): void => {
+    if (!Array.isArray(raw)) return;
+    for (const item of raw) {
+      if (typeof item === 'string' && item.trim().length > 0) {
+        collected.push(item.trim());
+      }
+    }
+  };
+  pushList(rawBundleManifest['allowedDomains']);
+  const perms = rawBundleManifest['permissions'];
+  if (perms && typeof perms === 'object' && !Array.isArray(perms)) {
+    const net = (perms as Record<string, unknown>)['network'];
+    if (net && typeof net === 'object' && !Array.isArray(net)) {
+      pushList((net as Record<string, unknown>)['domains']);
+    }
+  }
+  return collected.length > 0 ? [...new Set(collected)] : undefined;
+}
 
 export function sanitizePluginFetchHeaders(headers?: Readonly<Record<string, string>>): Record<string, string> {
   const out: Record<string, string> = {
@@ -719,36 +723,104 @@ export function defaultHostFsExists(ctx: HostConfinementContext, relPath: string
   return existsSync(safeFull);
 }
 
+export interface NormalizedPluginFetchRequest {
+  readonly url: string;
+  readonly parsedUrl: URL;
+  readonly method: string;
+  readonly headers: Record<string, string>;
+  readonly body?: string | undefined;
+  readonly timeoutMs: number;
+  readonly allowedDomains?: readonly string[] | undefined;
+}
+
+export function normalizeAndValidatePluginFetchRequest(
+  pluginId: string,
+  url: string,
+  init?: PluginHostFetchInit,
+): NormalizedPluginFetchRequest {
+  assertNoUnconsumedSecretRefs(
+    { url, headers: init?.headers, body: init?.body },
+    `plugin "${pluginId}" fetch request`,
+  );
+  if (typeof url !== 'string' || !url.trim() || /[\r\n\0]/.test(url)) {
+    throw new Error('Plugin fetch requires a non-empty valid URL string.');
+  }
+  const rawMethod = init?.method ?? 'GET';
+  if (typeof rawMethod !== 'string' || /[\r\n\0]/.test(rawMethod)) {
+    throw new Error('Unsupported plugin fetch HTTP method.');
+  }
+  const method = rawMethod.trim().toUpperCase();
+  if (!ALLOWED_PLUGIN_FETCH_METHODS.has(method)) {
+    throw new Error(`Unsupported plugin fetch HTTP method "${method}".`);
+  }
+  const rawBody = init?.body;
+  if (rawBody !== undefined) {
+    if (typeof rawBody !== 'string') {
+      throw new Error('Plugin fetch request body must be a string.');
+    }
+    if (Buffer.byteLength(rawBody, 'utf8') > MAX_PLUGIN_HOST_FETCH_BYTES) {
+      throw new Error(`Plugin fetch request body exceeds ${MAX_PLUGIN_HOST_FETCH_BYTES} byte limit.`);
+    }
+  }
+  const rawTimeout = init?.timeoutMs;
+  const requestedTimeout =
+    typeof rawTimeout === 'number' && Number.isFinite(rawTimeout)
+      ? Math.floor(rawTimeout)
+      : DEFAULT_PLUGIN_HOST_FETCH_TIMEOUT_MS;
+  const timeoutMs = Math.max(100, Math.min(MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS, requestedTimeout));
+
+  const parsedUrl = assertSafePublicHttpUrl(url);
+  const safeUrl = parsedUrl.toString();
+  const allowedDomains = init?.allowedDomains && init.allowedDomains.length > 0 ? init.allowedDomains : undefined;
+  assertPluginAllowedDomain(pluginId, url, allowedDomains);
+  assertPluginAllowedDomain(pluginId, safeUrl, allowedDomains);
+  const headers = sanitizePluginFetchHeaders(init?.headers);
+  const body = rawBody !== undefined && method !== 'GET' && method !== 'HEAD' ? rawBody : undefined;
+
+  return {
+    url: safeUrl,
+    parsedUrl,
+    method,
+    headers,
+    ...(body !== undefined ? { body } : {}),
+    timeoutMs,
+    ...(allowedDomains !== undefined ? { allowedDomains } : {}),
+  };
+}
+
+export function redactPluginFetchResponse(
+  ctx: HostConfinementContext,
+  resp: PluginHostFetchResponse,
+): PluginHostFetchResponse {
+  const extraSecrets = ctx.callbacks.secretValuesProvider?.();
+  const safeHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(resp.headers)) {
+    safeHeaders[k] = redactLocalText(v, extraSecrets);
+  }
+  return {
+    status: resp.status,
+    ok: resp.ok,
+    headers: safeHeaders,
+    text: redactLocalText(resp.text, extraSecrets),
+  };
+}
+
 export async function defaultHostFetch(
   ctx: HostConfinementContext,
   pluginId: string,
   url: string,
   init?: PluginHostFetchInit,
 ): Promise<PluginHostFetchResponse> {
-  assertNoUnconsumedSecretRefs(
-    { url, headers: init?.headers, body: init?.body },
-    `plugin "${pluginId}" fetch request`,
-  );
-  let method = (init?.method ?? 'GET').trim().toUpperCase();
-  if (!ALLOWED_PLUGIN_FETCH_METHODS.has(method)) {
-    throw new Error(`Unsupported plugin fetch HTTP method "${method}".`);
-  }
-  let body = init?.body;
-  if (body !== undefined && Buffer.byteLength(body, 'utf8') > MAX_PLUGIN_HOST_FETCH_BYTES) {
-    throw new Error(`Plugin fetch request body exceeds ${MAX_PLUGIN_HOST_FETCH_BYTES} byte limit.`);
-  }
-  const timeoutMs = Math.max(
-    100,
-    Math.min(MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS, init?.timeoutMs ?? DEFAULT_PLUGIN_HOST_FETCH_TIMEOUT_MS),
-  );
-  const signal = AbortSignal.timeout(timeoutMs);
+  const normalized = normalizeAndValidatePluginFetchRequest(pluginId, url, init);
+  let method = normalized.method;
+  let body = normalized.body;
+  const signal = AbortSignal.timeout(normalized.timeoutMs);
 
-  assertPluginAllowedDomain(pluginId, url, init?.allowedDomains);
-  let current = await resolveSafePublicDestination(url);
-  assertPluginAllowedDomain(pluginId, current.url.toString(), init?.allowedDomains);
+  let current = await resolveSafePublicDestination(normalized.url);
+  assertPluginAllowedDomain(pluginId, current.url.toString(), normalized.allowedDomains);
   const initialOrigin = current.url.origin;
   const visited = new Set<string>([current.url.toString()]);
-  let activeHeaders: Record<string, string> = sanitizePluginFetchHeaders(init?.headers);
+  let activeHeaders: Record<string, string> = { ...normalized.headers };
 
   const extraSecrets = ctx.callbacks.secretValuesProvider?.();
 
@@ -771,9 +843,9 @@ export async function defaultHostFetch(
         return { status: resp.status, ok: false, headers: outHeaders, text: '' };
       }
       const nextUrl = new URL(location, current.url).toString();
-      assertPluginAllowedDomain(pluginId, nextUrl, init?.allowedDomains);
+      assertPluginAllowedDomain(pluginId, nextUrl, normalized.allowedDomains);
       const next = await resolveSafePublicDestination(nextUrl);
-      assertPluginAllowedDomain(pluginId, next.url.toString(), init?.allowedDomains);
+      assertPluginAllowedDomain(pluginId, next.url.toString(), normalized.allowedDomains);
       const nextKey = next.url.toString();
       if (visited.has(nextKey)) {
         throw new Error(`Plugin fetch redirect loop detected at ${nextKey}`);
@@ -811,14 +883,27 @@ export async function defaultHostFetch(
   throw new Error('Plugin fetch exceeded maximum redirect limit (5)');
 }
 
-export async function defaultHostExec(
+export interface NormalizedPluginExecRequest {
+  readonly root: string;
+  readonly cwd: string;
+  readonly argv: readonly string[];
+  readonly normalizedOpts: PluginHostExecOptions & {
+    readonly cwd: string;
+    readonly timeoutMs: number;
+    readonly readOnlyCwd: boolean;
+    readonly isolateNetwork: boolean;
+    readonly requireOsContainment: boolean;
+  };
+}
+
+export function normalizeAndValidatePluginExecRequest(
   ctx: HostConfinementContext,
   pluginId: string,
   guard: BundleCapabilityGuard,
   command: string,
   args?: readonly string[],
   opts?: PluginHostExecOptions,
-): Promise<PluginHostExecResult> {
+): NormalizedPluginExecRequest {
   assertNoUnconsumedSecretRefs(
     { command, args, cwd: opts?.cwd },
     `plugin "${pluginId}" exec request`,
@@ -829,22 +914,54 @@ export async function defaultHostExec(
     : root;
   const argv = [command, ...(args ?? [])];
   checkHostExecNeverRun(ctx, pluginId, argv, cwd);
-  const timeoutMs = Math.max(
-    100,
-    Math.min(MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS, opts?.timeoutMs ?? DEFAULT_PLUGIN_HOST_EXEC_TIMEOUT_MS),
-  );
+  const rawTimeout = opts?.timeoutMs;
+  const requestedTimeout =
+    typeof rawTimeout === 'number' && Number.isFinite(rawTimeout)
+      ? Math.floor(rawTimeout)
+      : DEFAULT_PLUGIN_HOST_EXEC_TIMEOUT_MS;
+  const timeoutMs = Math.max(100, Math.min(MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS, requestedTimeout));
   const isolateNetwork = !guard.allows('runtime', 'network.outbound') || opts?.isolateNetwork === true;
   const readOnlyCwd = !guard.allows('runtime', 'filesystem.write') || opts?.readOnlyCwd === true;
   const requireOsContainment = ctx.isOsContainmentRequired() || opts?.requireOsContainment === true;
+  return {
+    root,
+    cwd,
+    argv,
+    normalizedOpts: {
+      cwd,
+      timeoutMs,
+      readOnlyCwd,
+      isolateNetwork,
+      requireOsContainment,
+    },
+  };
+}
+
+export async function defaultHostExec(
+  ctx: HostConfinementContext,
+  pluginId: string,
+  guard: BundleCapabilityGuard,
+  command: string,
+  args?: readonly string[],
+  opts?: PluginHostExecOptions,
+): Promise<PluginHostExecResult> {
+  const { root, cwd, argv, normalizedOpts } = normalizeAndValidatePluginExecRequest(
+    ctx,
+    pluginId,
+    guard,
+    command,
+    args,
+    opts,
+  );
   const res = await runContained(argv, {
     cwd,
     workspaceRoot: root,
-    timeoutMs,
+    timeoutMs: normalizedOpts.timeoutMs,
     maxOutputBytes: MAX_PLUGIN_HOST_EXEC_BYTES,
     useBubblewrap: true,
-    boundary: requireOsContainment ? 'required' : 'host-allowed',
-    isolateNetwork,
-    ...(readOnlyCwd ? { readOnlyCwd: true } : {}),
+    boundary: normalizedOpts.requireOsContainment ? 'required' : 'host-allowed',
+    isolateNetwork: normalizedOpts.isolateNetwork,
+    ...(normalizedOpts.readOnlyCwd ? { readOnlyCwd: true } : {}),
   });
   const extraSecrets = ctx.callbacks.secretValuesProvider?.();
   return {

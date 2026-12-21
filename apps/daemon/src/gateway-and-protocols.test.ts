@@ -7,6 +7,13 @@ import { z } from 'zod';
 import type { EventEnvelope, SessionWorkspaceRoot } from '@goodvibes/contracts';
 import type { AgentDriver, DriverMcpServerSpec, DriverSession, DriverSessionOptions } from '@goodvibes/driver-core';
 import { startDaemon, type RunningDaemon } from './server.ts';
+import {
+  buildMcpAppNavBootstrapScript,
+  hardenMcpAppServedHtml,
+  MCP_APPS_OPAQUE_CSP,
+  stripDangerousMcpAppHtmlTags,
+} from './mcp-app-html.ts';
+import { MCP_APPS_OPAQUE_CSP as GATEWAY_MCP_APPS_OPAQUE_CSP } from './mcp-gateway.ts';
 
 interface RpcResponse<T = unknown> {
   readonly ok: boolean;
@@ -908,7 +915,17 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     );
     expect(appHtmlRes.status).toBe(200);
     const csp = appHtmlRes.headers.get('content-security-policy') ?? '';
-    expect(csp).toBe("sandbox allow-scripts; default-src 'none'; connect-src 'none'");
+    expect(GATEWAY_MCP_APPS_OPAQUE_CSP).toBe(MCP_APPS_OPAQUE_CSP);
+    expect(csp).toBe(MCP_APPS_OPAQUE_CSP);
+    expect(csp).toContain("sandbox allow-scripts");
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("script-src 'unsafe-inline'");
+    expect(csp).toContain("style-src 'unsafe-inline'");
+    expect(csp).toContain('img-src data:');
+    expect(csp).toContain("connect-src 'none'");
+    expect(csp).toContain("frame-src 'none'");
+    expect(csp).toContain("form-action 'none'");
+    expect(csp).toContain("base-uri 'none'");
     expect(csp).not.toContain('allow-same-origin');
     expect(csp).not.toContain('allow-top-navigation');
     const appHtml = await appHtmlRes.text();
@@ -2319,6 +2336,12 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
       '<BASE/href="https://evil2.example/">',
       '</base>',
       '<meta http-equiv="refresh" content="0;url=https://evil.example/steal">',
+      '<meta =" http-equiv="refresh" content="0;url=https://evil-eq-dq.example">',
+      "<meta =' http-equiv='refresh' content='0;url=https://evil-eq-sq.example'>",
+      '<meta /=" http-equiv="refresh" content="0;url=https://evil-slash-eq.example">',
+      '<meta a="b" =" http-equiv="refresh" content="0;url=https://evil-after-attr.example">',
+      '<meta x=a" y=">" http-equiv="refresh" content="0;url=https://evil-unquoted-q.example">',
+      '<select><style></select><meta http-equiv="refresh" content="0;url=https://evil-select-style.example"></style>',
       '<MeTa title="a>b" HTTP-EQUIV="Content-Security-Policy" content="default-src *">',
       '<me<meta http-equiv="refresh">ta http-equiv="refresh" content="0;url=https://nested.example">',
       '<meta name="viewport" content="width=device-width">',
@@ -2373,16 +2396,20 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     });
     expect(addRes.body.ok).toBe(true);
 
-    // 1. Valid 64-hex navToken prepends exact byte-0 bootstrap script AND strips <base> / <meta http-equiv>
+    // 1. Valid 64-hex navToken preserves <!DOCTYPE html>, inserts bootstrap <script> at head[0], AND strips all malformed <base>/<meta http-equiv>
     const validHexToken = '0123456789abcdef'.repeat(4);
     const validRes = await fetch(
       `${daemon.url}/api/mcp/apps/nav-app?uri=${encodeURIComponent('ui://app/nav')}&sessionId=${encodeURIComponent(sess.id)}&navToken=${validHexToken}`,
       { headers: { authorization: `Bearer ${daemon.token}` } },
     );
     expect(validRes.status).toBe(200);
+    expect(validRes.headers.get('content-security-policy')).toBe(MCP_APPS_OPAQUE_CSP);
     const validBody = await validRes.text();
-    expect(validBody.startsWith('<script>')).toBe(true);
+    expect(validBody.startsWith('<!DOCTYPE html>')).toBe(true);
+    expect(validBody).toContain('<head><script>');
     expect(validBody).toContain('Document.prototype');
+    expect(validBody).toContain('HTMLDocument.prototype');
+    expect(validBody).toContain('c.port1.postMessage.bind(c.port1)');
     expect(validBody).toContain("Blocked in sandboxed frame");
     expect(validBody).toContain('__gvMcpFrameUnloading');
     expect(validBody).toContain('__gvMcpAlivePort');
@@ -2395,7 +2422,41 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(validBody).toContain('<meta name="viewport" content="width=device-width">');
     expect(validBody.toLowerCase()).not.toContain('<base');
     expect(validBody.toLowerCase()).not.toContain('</base');
-    expect(validBody.toLowerCase()).not.toContain('http-equiv');
+    expect(validBody).not.toMatch(/(?:^|>|\s)<meta[\s/][^>]*http-equiv/i);
+    for (const blockedUrl of [
+      'evil.example',
+      'evil2.example',
+      'evil-eq-dq.example',
+      'evil-eq-sq.example',
+      'evil-slash-eq.example',
+      'evil-after-attr.example',
+      'evil-unquoted-q.example',
+      'evil-select-style.example',
+      'default-src *',
+    ]) {
+      expect(validBody.toLowerCase()).not.toContain(blockedUrl);
+    }
+
+    // Direct unit checks for delegated parse5 helpers and malformed HTML5 bypass payloads
+    expect(buildMcpAppNavBootstrapScript('invalid-token')).toBe('');
+    const bootstrapTag = buildMcpAppNavBootstrapScript(validHexToken);
+    expect(bootstrapTag).toContain('HTMLDocument.prototype');
+    expect(bootstrapTag).toContain('c.port1.postMessage.bind(c.port1)');
+    for (const bypassPayload of [
+      '<meta =" http-equiv="refresh" content="0;url=https://evil.example">',
+      "<meta =' http-equiv='refresh' content='0;url=https://evil.example'>",
+      '<meta /=" http-equiv="refresh" content="0;url=https://evil.example">',
+      '<meta a="b" =" http-equiv="refresh" content="0;url=https://evil.example">',
+      '<meta x=a" y=">" http-equiv="refresh" content="0;url=https://evil.example">',
+      '<select><style></select><meta http-equiv="refresh" content="0;url=https://evil.example"></style>',
+    ]) {
+      const stripped = stripDangerousMcpAppHtmlTags(bypassPayload);
+      expect(stripped.toLowerCase()).not.toContain('http-equiv');
+      expect(stripped.toLowerCase()).not.toContain('evil.example');
+    }
+    const doctypeHardened = hardenMcpAppServedHtml('<!DOCTYPE html><html><body>ok</body></html>', validHexToken);
+    expect(doctypeHardened.startsWith('<!DOCTYPE html>')).toBe(true);
+    expect(doctypeHardened).toContain('<head><script>');
 
     // 2. Invalid non-hex / too-short navToken is ignored (no bootstrap <script> prepended, dangerous tags still stripped)
     for (const badToken of ['not-hex-token-with-quotes"</script>', 'deadbeef', 'zzzz'.repeat(16)]) {
@@ -2405,12 +2466,13 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
       );
       expect(badRes.status).toBe(200);
       const badBody = await badRes.text();
-      expect(badBody.startsWith('<script>')).toBe(false);
+      expect(badBody).not.toContain('<script>');
       expect(badBody).not.toContain('__gvMcpFrameUnloading');
       expect(badBody).not.toContain('__gvMcpAlivePort');
       expect(badBody).toContain('Safe App Body');
       expect(badBody.toLowerCase()).not.toContain('<base');
-      expect(badBody.toLowerCase()).not.toContain('http-equiv');
+      expect(badBody).not.toMatch(/(?:^|>|\s)<meta[\s/][^>]*http-equiv/i);
+      expect(badBody.toLowerCase()).not.toContain('evil.example');
     }
   });
 

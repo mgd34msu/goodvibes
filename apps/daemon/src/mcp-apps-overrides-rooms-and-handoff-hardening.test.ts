@@ -780,6 +780,33 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     const closedWarm = daemon.sink.getSession(warmSess.id)!;
     daemon.sink.commit([{ sessionId: warmSess.id, event: { type: 'session.updated', session: { ...closedWarm, status: 'closed' } } }]);
 
+    // 3a. rooms.create MUST reject attaching a closed sessionId (matching rooms.addAgent)
+    const closedCreateRes = await callRpc(daemon.url, daemon.token, 'rooms.create', {
+      title: 'Closed Attach Room',
+      projectId: proj.id,
+      sessionId: warmSess.id,
+    });
+    expect(closedCreateRes.body.ok).toBe(false);
+    expect(closedCreateRes.body.message ?? '').toMatch(/closed/i);
+
+    // 3b. rooms.create by non-admin device attaching an existing warmed owner session MUST clamp ceiling & evict driver
+    const warmCreateSess = daemon.engine.createSession({ projectId: proj.id, title: 'Warm Create Sess', driverId: 'codex' });
+    const warmCreateDone = waitForEvent(daemon, (e) => e.sessionId === warmCreateSess.id && e.event.type === 'turn.completed');
+    expect((await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: warmCreateSess.id, content: 'warm create' })).body.ok).toBe(true);
+    await warmCreateDone;
+    const stopBeforeCreateAttach = driverStopCount;
+    const attachCreateRes = await callRpc<{ readonly room: { readonly id: string } }>(
+      daemon.url,
+      nonAdminDev.bearerToken,
+      'rooms.create',
+      { title: 'NonOwner Attach Room', projectId: proj.id, sessionId: warmCreateSess.id, permissionCeiling: 'yolo' },
+    );
+    expect(attachCreateRes.body.ok).toBe(true);
+    expect(daemon.engine.getSessionOverrides(warmCreateSess.id)?.permissionMode).toBe('jev-decides');
+    expect(daemon.engine.getSessionOverrides(warmCreateSess.id)?.turnInputParty?.party).toBe('other');
+    expect(readSessionCeiling(daemon.sink, warmCreateSess.id)?.permissionCeiling).toBe('jev-decides');
+    expect(driverStopCount).toBe(stopBeforeCreateAttach + 1);
+
     const postRes = await callRpc<{ readonly triggeredAgents: Array<{ readonly sessionId: string }> }>(
       daemon.url,
       daemon.token,
@@ -791,6 +818,51 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     expect(triggeredSid).toBeTruthy();
     expect(triggeredSid).not.toBe(warmSess.id);
     expect(daemon.sink.getSession(triggeredSid!)?.status).not.toBe('closed');
+
+    // 4. Owner creates a 'yolo' room under host 'yolo' mode and adds @codexbot; non-admin paired device
+    // posts '@codexbot hello' via rooms.postMessage -> backing session ceiling & override MUST clamp to 'jev-decides' (never 'yolo'!)
+    const ownerYoloRoomRes = await callRpc<{ readonly room: { readonly id: string }; readonly permissionCeiling: string }>(
+      daemon.url,
+      daemon.token,
+      'rooms.create',
+      { title: 'Owner Yolo Room', projectId: proj.id, permissionCeiling: 'yolo' },
+    );
+    expect(ownerYoloRoomRes.body.ok).toBe(true);
+    expect(ownerYoloRoomRes.body.result?.permissionCeiling).toBe('yolo');
+    const yoloRoomId = ownerYoloRoomRes.body.result!.room.id;
+
+    const addYoloAgentRes = await callRpc<{ readonly sessionId: string }>(daemon.url, daemon.token, 'rooms.addAgent', {
+      roomId: yoloRoomId,
+      driverId: 'codex',
+      displayName: 'codexbot',
+    });
+    expect(addYoloAgentRes.body.ok).toBe(true);
+    const yoloAgentSid = addYoloAgentRes.body.result!.sessionId;
+
+    const devMentionDone = waitForEvent(daemon, (e) => e.sessionId === yoloAgentSid && e.event.type === 'turn.completed');
+    const devMentionRes = await callRpc<{ readonly triggeredAgents: Array<{ readonly sessionId: string }> }>(
+      daemon.url,
+      nonAdminDev.bearerToken,
+      'rooms.postMessage',
+      { roomId: yoloRoomId, content: '@codexbot hello from non-admin device' },
+    );
+    expect(devMentionRes.body.ok).toBe(true);
+    expect(devMentionRes.body.result?.triggeredAgents[0]?.sessionId).toBe(yoloAgentSid);
+    await devMentionDone;
+
+    expect(readSessionCeiling(daemon.sink, yoloAgentSid)?.permissionCeiling).toBe('jev-decides');
+    expect(daemon.engine.getSessionOverrides(yoloAgentSid)?.permissionMode).toBe('jev-decides');
+    expect(daemon.engine.getSessionOverrides(yoloAgentSid)?.turnInputParty?.party).toBe('other');
+
+    // 5. Suspended backing agent session MUST reject cleanly on rooms.postMessage mention (never call sendMessage on suspended)
+    const suspSess = daemon.sink.getSession(yoloAgentSid)!;
+    daemon.sink.commit([{ sessionId: yoloAgentSid, event: { type: 'session.updated', session: { ...suspSess, status: 'suspended' } } }]);
+    const suspPostRes = await callRpc(daemon.url, daemon.token, 'rooms.postMessage', {
+      roomId: yoloRoomId,
+      content: '@codexbot while suspended',
+    });
+    expect(suspPostRes.body.ok).toBe(false);
+    expect(suspPostRes.body.message ?? '').toMatch(/suspended/i);
   });
 
   test('session.receiveHandoff fences OIDC admin and owner arrivals unconditionally, and session.tree redacts daemon secrets for owner', async () => {

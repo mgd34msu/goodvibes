@@ -4,6 +4,7 @@ import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '@goodvibes/mod-remo
 import { redactExportText, redactLocalText } from '@goodvibes/redaction';
 import {
   authorizePrincipalSessionScope,
+  buildDefaultExportRedactionContext,
   createSessionScopeLookup,
   isGuestPrincipal,
   isOwnerPrincipal,
@@ -149,7 +150,13 @@ export class ExternalProtocolsHandler {
   }
 
   private redactForExternal(text: string, principal: AuthPrincipal): string {
-    const ctx = getPrincipalRedactionContext(principal);
+    const ctx = getPrincipalRedactionContext(
+      principal,
+      buildDefaultExportRedactionContext({
+        secretValues: this.daemon.secretValuesProvider(),
+        profileValues: this.daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
+      }),
+    );
     return redactExportText(text, ctx);
   }
 

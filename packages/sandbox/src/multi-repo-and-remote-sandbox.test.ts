@@ -6,13 +6,16 @@ import {
   assertWithinAnyWorkspace,
   buildAppContainerWorkspaceAclSpec,
   buildIronProxySidecarConfig,
+  buildSanitizedEnv,
   buildSeatbeltProfile,
   DaytonaSandboxProvider,
   DockerIronProxySandboxProvider,
+  matchesForbiddenSystemPath,
   ModalSandboxProvider,
   storeDaytonaSandboxCredentials,
   storeModalSandboxCredentials,
   storeVercelSandboxCredentials,
+  stripDynamicLinkerEnv,
   VercelSandboxProvider,
   wrapContainedCommand,
   type ContainedRunOptions,
@@ -983,5 +986,73 @@ describe('Remote sandbox providers', () => {
       if (origHome === undefined) delete process.env['HOME'];
       else process.env['HOME'] = origHome;
     }
+  });
+
+  test('Windows UNC administrative/hidden shares and loopback UNC servers are rejected by both AppContainer ACL and matchesForbiddenSystemPath', () => {
+    const blockedUncPaths = [
+      '\\\\localhost\\C$\\Windows',
+      '\\\\127.0.0.1\\C$\\Users\\alice',
+      '\\\\localhost\\ADMIN$\\System32',
+      '\\\\?\\UNC\\localhost\\C$\\Windows',
+      '\\\\.\\UNC\\localhost\\C$\\Windows',
+      '\\\\server\\C$\\Program Files\\foo',
+      '\\\\server\\IPC$\\pipe',
+      '\\\\server\\PRINT$\\drivers',
+      '\\\\server\\hidden$\\project',
+      '//localhost/C$/Windows',
+      '//127.0.0.1/share/sub',
+      '\\\\localhost\\share\\sub',
+      '\\\\localhost.\\share\\sub',
+      '\\\\0.0.0.0\\share\\sub',
+      '\\\\--1.ipv6-literal.net\\share\\sub',
+      '\\\\?\\UNC\\127.0.0.1\\share\\sub',
+    ];
+
+    for (const uncPath of blockedUncPaths) {
+      expect(
+        matchesForbiddenSystemPath(uncPath, true),
+        `matchesForbiddenSystemPath must reject "${uncPath}"`,
+      ).toBe(true);
+      expect(
+        buildAppContainerWorkspaceAclSpec({
+          workspacePath: uncPath,
+          appContainerSid: 'S-1-15-2-18',
+        }),
+        `buildAppContainerWorkspaceAclSpec must reject workspacePath "${uncPath}"`,
+      ).toEqual([]);
+    }
+
+    // Legitimate remote non-admin UNC workspace shares stay allowed
+    expect(matchesForbiddenSystemPath('//server/share/subdir', true)).toBe(false);
+    expect(matchesForbiddenSystemPath('\\\\fileserver\\projects\\app', true)).toBe(false);
+    const allowedUnc = buildAppContainerWorkspaceAclSpec({
+      workspacePath: '\\\\fileserver\\projects\\app',
+      appContainerSid: 'S-1-15-2-19',
+    });
+    expect(allowedUnc).toHaveLength(1);
+    expect(allowedUnc[0]?.access).toBe('read-write');
+  });
+
+  test('buildSanitizedEnv and stripDynamicLinkerEnv strip WGET_ASKPASS, WGETRC, and CURL_HOME', () => {
+    const dirtyEnv = {
+      PATH: '/usr/bin',
+      WGET_ASKPASS: '/tmp/evil.sh',
+      wget_askpass: '/tmp/evil2.sh',
+      WGETRC: '/tmp/evil.wgetrc',
+      CURL_HOME: '/tmp/evil-curl',
+      SAFE_VAR: 'ok',
+    };
+    const sanitized = buildSanitizedEnv(dirtyEnv);
+    expect(sanitized['WGET_ASKPASS']).toBeUndefined();
+    expect(sanitized['wget_askpass']).toBeUndefined();
+    expect(sanitized['WGETRC']).toBeUndefined();
+    expect(sanitized['CURL_HOME']).toBeUndefined();
+    expect(sanitized['SAFE_VAR']).toBe('ok');
+
+    const stripped = stripDynamicLinkerEnv(dirtyEnv);
+    expect(stripped['WGET_ASKPASS']).toBeUndefined();
+    expect(stripped['WGETRC']).toBeUndefined();
+    expect(stripped['CURL_HOME']).toBeUndefined();
+    expect(stripped['SAFE_VAR']).toBe('ok');
   });
 });

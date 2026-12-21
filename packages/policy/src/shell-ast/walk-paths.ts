@@ -1,6 +1,7 @@
 import { closeSync, lstatSync, openSync, readlinkSync, readSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { collectFetchSameCommandWrites } from './fetch-write-flags.ts';
 import type { ShellNode, ShellRedirect } from './parser.ts';
 import {
   extractCompoundArraySubscripts,
@@ -939,304 +940,29 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       }
       return;
     }
-    if (prog === 'curl') {
-      const CURL_SHORT_VALUE_CHARS = new Set([
-        'A', 'b', 'c', 'C', 'd', 'D', 'e', 'E', 'F', 'H', 'K', 'm', 'o', 'P', 'Q', 'r', 't', 'T', 'u', 'U', 'w', 'x', 'X', 'Y', 'y', 'z',
-      ]);
-      const CURL_LONG_VALUE_FLAGS = new Set([
-        '--output', '--output-dir', '--config', '--dump-header', '--cookie-jar', '--trace', '--trace-ascii', '--stderr', '--libcurl', '--etag-save', '--alt-svc', '--hsts', '--ssl-sessions',
-        '--url', '--request', '--header', '--data', '--data-raw', '--data-binary', '--data-urlencode', '--data-ascii',
-        '--json', '--form', '--form-string', '--user', '--user-agent', '--referer', '--proxy', '--proxy-user',
-        '--cookie', '--max-time', '--connect-timeout', '--retry', '--resolve', '--connect-to', '--interface',
-        '--cacert', '--capath', '--cert', '--key', '--unix-socket', '--upload-file', '--write-out', '--range',
-      ]);
-      const CURL_WRITE_LONG_FLAGS = new Set(['--output', '--dump-header', '--cookie-jar', '--trace', '--trace-ascii', '--stderr', '--libcurl', '--etag-save', '--alt-svc', '--hsts', '--ssl-sessions']);
-      let afterDash = false;
-      let outputDirWord: ShellWord | undefined;
-      let sawRemoteName = false;
-      let sawRemoteHeaderName = false;
-      const writeTargets: ShellWord[] = [];
-      const urlWords: ShellWord[] = [];
-      const resolveWithOutputDir = (baseDirWord: ShellWord | undefined): string | undefined => {
-        if (!baseDirWord) return targetState.cwdOpaque ? undefined : targetState.cwd;
-        if (baseDirWord.built || baseDirWord.hasUnquotedGlob || targetState.cwdOpaque) return undefined;
-        const c = classifyShellPath(baseDirWord, homeDir);
+    if (prog === 'curl' || prog === 'wget' || prog === 'ssh' || prog === 'slogin' || prog === 'autossh' || prog === 'scp') {
+      const resolveDirWord = (dirWord: ShellWord | undefined): string | undefined => {
+        if (!dirWord) return targetState.cwdOpaque ? undefined : targetState.cwd;
+        if (dirWord.built || dirWord.hasUnquotedGlob || targetState.cwdOpaque) return undefined;
+        const c = classifyShellPath(dirWord, homeDir);
         if (c.kind === 'opaque-tilde' || (c.kind === 'home' && targetState.homeMutated)) return undefined;
         return c.kind === 'home' || c.kind === 'absolute' ? c.resolved : resolve(targetState.cwd, c.value);
       };
-      const flushTransfer = (): void => {
-        for (const tw of writeTargets) {
-          if (outputDirWord && !tw.built && !isAbsolute(tw.value) && !tw.value.startsWith('~')) {
-            const outDir = resolveWithOutputDir(outputDirWord);
-            if (!outDir) targetState.opaqueWrite = true;
-            else recordWritePathString(join(outDir, tw.value), targetState);
-          } else {
-            recordWriteWord(tw, targetState);
-          }
-        }
-        if (sawRemoteName) {
-          const outDir = resolveWithOutputDir(outputDirWord);
-          if (sawRemoteHeaderName || !outDir || urlWords.length === 0) {
-            targetState.opaqueWrite = true;
-          } else {
-            for (const uw of urlWords) {
-              if (uw.built || uw.hasUnquotedGlob || uw.hasUnquotedBrace || /[*?[{]/.test(uw.value)) {
-                targetState.opaqueWrite = true;
-                continue;
-              }
-              let fileName = '';
-              try {
-                const parsed = new URL(uw.value.includes('://') ? uw.value : `https://${uw.value}`);
-                fileName = basename(parsed.pathname);
-              } catch {
-                fileName = '';
-              }
-              if (!fileName || fileName === '/' || fileName === '.' || fileName === '..') {
-                targetState.opaqueWrite = true;
-              } else {
-                recordWritePathString(join(outDir, fileName), targetState);
-              }
-            }
-          }
-        }
-        afterDash = false;
-        outputDirWord = undefined;
-        sawRemoteName = false;
-        sawRemoteHeaderName = false;
-        writeTargets.length = 0;
-        urlWords.length = 0;
-      };
-      for (let idx = 0; idx < rest.length; idx += 1) {
-        const w = rest[idx]!;
-        if (!afterDash && (w.value === '--next' || w.value === '-:')) {
-          flushTransfer();
-          continue;
-        }
-        if (!afterDash && w.value === '--') { afterDash = true; continue; }
-        if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-          if (w.built) {
-            targetState.opaqueWrite = true;
-            continue;
-          }
-          if (w.value.startsWith('--')) {
-            const eq = w.value.indexOf('=');
-            const flagName = eq > 0 ? w.value.slice(0, eq) : w.value;
-            const valWord: ShellWord | undefined = eq > 0
-              ? {
-                  raw: w.raw.indexOf('=') >= 0 ? w.raw.slice(w.raw.indexOf('=') + 1) : w.value.slice(eq + 1),
-                  value: w.value.slice(eq + 1),
-                  built: w.built,
-                  substitutions: w.substitutions,
-                }
-              : (CURL_LONG_VALUE_FLAGS.has(flagName) ? rest[idx + 1] : undefined);
-            if (eq < 0 && CURL_LONG_VALUE_FLAGS.has(flagName) && valWord) idx += 1;
-            if (flagName.startsWith('--expand-')) {
-              targetState.opaqueWrite = true;
-              if (eq < 0 && idx + 1 < rest.length) idx += 1;
-            } else if (flagName === '--remote-name' || flagName === '--remote-name-all') {
-              sawRemoteName = true;
-            } else if (flagName === '--remote-header-name') {
-              sawRemoteHeaderName = true;
-            } else if (flagName === '--config') {
-              targetState.opaqueWrite = true;
-            } else if (flagName === '--output-dir') {
-              outputDirWord = valWord;
-              if (!valWord) targetState.opaqueWrite = true;
-            } else if (flagName === '--url' && valWord) {
-              urlWords.push(valWord);
-            } else if (CURL_WRITE_LONG_FLAGS.has(flagName)) {
-              if (!valWord) targetState.opaqueWrite = true;
-              else if (valWord.value !== '-') writeTargets.push(valWord);
-            }
-            continue;
-          }
-          for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
-            const ch = w.value[cIdx]!;
-            if (ch === ':') {
-              flushTransfer();
-              continue;
-            }
-            if (ch === 'O') {
-              sawRemoteName = true;
-              continue;
-            }
-            if (ch === 'J') {
-              sawRemoteHeaderName = true;
-              continue;
-            }
-            if (ch === 'K') {
-              targetState.opaqueWrite = true;
-              if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
-              break;
-            }
-            if (ch === 'o' || ch === 'D' || ch === 'c') {
-              const rem = w.value.slice(cIdx + 1);
-              const valWord: ShellWord | undefined = rem.length > 0
-                ? { raw: w.raw.slice(cIdx + 1), value: rem, built: w.built, substitutions: w.substitutions }
-                : rest[idx + 1];
-              if (rem.length === 0 && valWord) idx += 1;
-              if (!valWord) targetState.opaqueWrite = true;
-              else if (valWord.value !== '-') writeTargets.push(valWord);
-              break;
-            }
-            if (CURL_SHORT_VALUE_CHARS.has(ch)) {
-              if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
-              break;
-            }
-          }
-          continue;
-        }
-        urlWords.push(w);
-      }
-      flushTransfer();
-      return;
-    }
-    if (prog === 'wget') {
-      const WGET_SHORT_VALUE_CHARS = new Set(['a', 'B', 'D', 'e', 'i', 'l', 'o', 'O', 'P', 'Q', 't', 'T', 'U', 'w', 'X']);
-      const WGET_LONG_VALUE_FLAGS = new Set([
-        '--output-document', '--directory-prefix', '--output-file', '--append-output', '--save-cookies',
-        '--input-file', '--execute', '--config', '--header', '--post-data', '--post-file', '--user', '--password',
-        '--http-user', '--http-password', '--user-agent', '--referer', '--timeout', '--tries', '--wait',
-        '--limit-rate', '--load-cookies', '--ca-certificate', '--certificate', '--private-key', '--method', '--body-data',
-      ]);
-      const WGET_LOG_FLAGS = new Set(['--output-file', '--append-output', '--save-cookies']);
-      let afterDash = false;
-      let sawOutputDoc = false;
-      let sawSpider = false;
-      let sawRecursiveOrDynamicDest = false;
-      let dirPrefixWord: ShellWord | undefined;
-      const urlWords: ShellWord[] = [];
-      for (let idx = 0; idx < rest.length; idx += 1) {
-        const w = rest[idx]!;
-        if (!afterDash && w.value === '--') { afterDash = true; continue; }
-        if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
-          if (w.built) {
-            targetState.opaqueWrite = true;
-            continue;
-          }
-          if (w.value.startsWith('--')) {
-            const eq = w.value.indexOf('=');
-            const flagName = eq > 0 ? w.value.slice(0, eq) : w.value;
-            const valWord: ShellWord | undefined = eq > 0
-              ? {
-                  raw: w.raw.indexOf('=') >= 0 ? w.raw.slice(w.raw.indexOf('=') + 1) : w.value.slice(eq + 1),
-                  value: w.value.slice(eq + 1),
-                  built: w.built,
-                  substitutions: w.substitutions,
-                }
-              : (WGET_LONG_VALUE_FLAGS.has(flagName) ? rest[idx + 1] : undefined);
-            if (eq < 0 && WGET_LONG_VALUE_FLAGS.has(flagName) && valWord) idx += 1;
-            if (flagName === '--output-document') {
-              sawOutputDoc = true;
-              if (!valWord) targetState.opaqueWrite = true;
-              else if (valWord.value !== '-') recordWriteWord(valWord, targetState);
-            } else if (flagName === '--directory-prefix') {
-              dirPrefixWord = valWord;
-              if (!valWord) targetState.opaqueWrite = true;
-            } else if (WGET_LOG_FLAGS.has(flagName)) {
-              if (!valWord) targetState.opaqueWrite = true;
-              else if (valWord.value !== '-') recordWriteWord(valWord, targetState);
-            } else if (flagName === '--spider') {
-              sawSpider = true;
-            } else if (
-              flagName === '--recursive'
-              || flagName === '--mirror'
-              || flagName === '--content-disposition'
-              || flagName === '--input-file'
-              || flagName === '--execute'
-              || flagName === '--config'
-            ) {
-              sawRecursiveOrDynamicDest = true;
-            }
-            continue;
-          }
-          for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
-            const ch = w.value[cIdx]!;
-            if (ch === 'O') {
-              sawOutputDoc = true;
-              const rem = w.value.slice(cIdx + 1);
-              const valWord: ShellWord | undefined = rem.length > 0
-                ? { raw: w.raw.slice(cIdx + 1), value: rem, built: w.built, substitutions: w.substitutions }
-                : rest[idx + 1];
-              if (rem.length === 0 && valWord) idx += 1;
-              if (!valWord) targetState.opaqueWrite = true;
-              else if (valWord.value !== '-') recordWriteWord(valWord, targetState);
-              break;
-            }
-            if (ch === 'P') {
-              const rem = w.value.slice(cIdx + 1);
-              dirPrefixWord = rem.length > 0
-                ? { raw: w.raw.slice(cIdx + 1), value: rem, built: w.built, substitutions: w.substitutions }
-                : rest[idx + 1];
-              if (rem.length === 0 && dirPrefixWord) idx += 1;
-              if (!dirPrefixWord) targetState.opaqueWrite = true;
-              break;
-            }
-            if (ch === 'o' || ch === 'a') {
-              const rem = w.value.slice(cIdx + 1);
-              const valWord: ShellWord | undefined = rem.length > 0
-                ? { raw: w.raw.slice(cIdx + 1), value: rem, built: w.built, substitutions: w.substitutions }
-                : rest[idx + 1];
-              if (rem.length === 0 && valWord) idx += 1;
-              if (!valWord) targetState.opaqueWrite = true;
-              else if (valWord.value !== '-') recordWriteWord(valWord, targetState);
-              break;
-            }
-            if (ch === 'r' || ch === 'm') {
-              sawRecursiveOrDynamicDest = true;
-              continue;
-            }
-            if (ch === 'i' || ch === 'e') {
-              sawRecursiveOrDynamicDest = true;
-              if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
-              break;
-            }
-            if (WGET_SHORT_VALUE_CHARS.has(ch)) {
-              if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
-              break;
-            }
-          }
-          continue;
-        }
-        urlWords.push(w);
-      }
-      if (!sawOutputDoc && !sawSpider) {
-        if (sawRecursiveOrDynamicDest) {
-          targetState.opaqueWrite = true;
-        } else if (urlWords.length > 0) {
-          let baseDir: string | undefined;
-          if (!dirPrefixWord) {
-            baseDir = targetState.cwdOpaque ? undefined : targetState.cwd;
-          } else if (!dirPrefixWord.built && !dirPrefixWord.hasUnquotedGlob && !targetState.cwdOpaque) {
-            const c = classifyShellPath(dirPrefixWord, homeDir);
-            if (c.kind !== 'opaque-tilde' && !(c.kind === 'home' && targetState.homeMutated)) {
-              baseDir = c.kind === 'home' || c.kind === 'absolute' ? c.resolved : resolve(targetState.cwd, c.value);
-            }
-          }
-          if (!baseDir) {
-            targetState.opaqueWrite = true;
-          } else {
-            for (const uw of urlWords) {
-              if (uw.built || uw.hasUnquotedGlob || uw.hasUnquotedBrace || /[*?[{]/.test(uw.value)) {
-                targetState.opaqueWrite = true;
-                continue;
-              }
-              let fileName = '';
-              try {
-                const parsed = new URL(uw.value.includes('://') ? uw.value : `https://${uw.value}`);
-                fileName = parsed.pathname.endsWith('/') ? 'index.html' : basename(parsed.pathname);
-              } catch {
-                fileName = '';
-              }
-              if (!fileName || fileName === '/' || fileName === '.' || fileName === '..') {
-                targetState.opaqueWrite = true;
-              } else {
-                recordWritePathString(join(baseDir, fileName), targetState);
-              }
-            }
-          }
-        }
-      }
+      const resolveDirPath = (rawDir: string): string | undefined =>
+        resolveDirWord({ raw: rawDir, value: rawDir, built: false, substitutions: [] });
+      collectFetchSameCommandWrites(prog, rest, {
+        recordWord: (w) => recordWriteWord(w, targetState),
+        recordPath: (rawPath, built) => {
+          if (built) targetState.opaqueWrite = true;
+          else recordWritePathString(rawPath, targetState);
+        },
+        markOpaque: () => { targetState.opaqueWrite = true; },
+        resolveDirWord,
+        resolveDirPath,
+        isExistingDir: (resolvedPath) => {
+          try { return statSync(resolvedPath).isDirectory(); } catch { return false; }
+        },
+      });
       return;
     }
     if (prog === 'rsync') {

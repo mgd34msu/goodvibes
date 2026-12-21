@@ -16,9 +16,11 @@ import { fetchRelayedPreviewDocument } from '../lib/preview-tunnel-client.ts';
 import { readTerminalTheme, type TerminalBackend, type TerminalBackendSelection } from '../lib/terminal-backend.ts';
 import {
   MAX_SANDBOXED_HTML_BYTES,
+  SandboxedHtmlHardeningError,
   SandboxedHtmlTooLargeError,
   buildSandboxedSrcDocCsp,
   hardenSandboxedSrcDocHtml,
+  inspectSandboxedHtmlDocument,
 } from '../lib/sandbox-html-csp.ts';
 import { ChatView } from './ChatView.tsx';
 import { CredentialsAndAcpPanel } from './CredentialsAndAcpPanel.tsx';
@@ -643,16 +645,19 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     expect(hardened).not.toContain('https://evil.test');
     expect(hardened).not.toContain('https://attacker.test');
     expect(hardened.toLowerCase()).not.toContain('<base');
-    const headIdx = hardened.indexOf('<HEAD data-x="1">');
+    const headIdx = hardened.indexOf('<head data-x="1">');
     const metaIdx = hardened.indexOf('<meta http-equiv="Content-Security-Policy"');
     const titleIdx = hardened.indexOf('<title>Demo</title>');
     expect(headIdx).toBeGreaterThan(-1);
-    expect(metaIdx).toBe(0);
-    expect(metaIdx).toBeLessThan(headIdx);
+    expect(metaIdx).toBe(headIdx + '<head data-x="1">'.length);
     expect(metaIdx).toBeLessThan(titleIdx);
+    const inspectedHostile = inspectSandboxedHtmlDocument(hardened, { scriptingEnabled: true });
+    expect(inspectedHostile.firstHeadChildIsCspMeta).toBe(true);
+    expect(inspectedHostile.baseElementCount).toBe(0);
+    expect(inspectedHostile.nonCspHttpEquivMetaCount).toBe(0);
 
     const noHead = hardenSandboxedSrcDocHtml('<base href="https://x.test/"><p>Fragment</p>');
-    expect(noHead.startsWith('<meta http-equiv="Content-Security-Policy"')).toBe(true);
+    expect(noHead.startsWith('<html><head><meta http-equiv="Content-Security-Policy"')).toBe(true);
     expect(noHead).not.toContain('<base');
 
     // Enforce UTF-8 byte cap (3-byte char * 700_000 = 2.1 MB > 2 MiB even though length < 2M)
@@ -1599,9 +1604,9 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
       fetch: async (input: string | URL) => responder(String(input)),
     });
 
-    // 1. Hardens relayed HTML with allowForms: true and strips foreign-content / refresh / base vectors
+    // 1. Hardens relayed HTML with allowForms: true and strips HTML5 insertion-mode / refresh / base vectors
     const hostileHtml =
-      '<!DOCTYPE html><svg><desc><span></desc><style><meta http-equiv="refresh" content="0;url=https://evil.com"></style></svg><base href="https://evil.com/"><p>Preview OK</p>';
+      '<!DOCTYPE html><select><style></select><a title="</style><script>"><meta http-equiv="refresh" content="0;url=https://evil.com"></script><base href="https://evil.com/"><p>Preview OK</p>';
     const relayClient = new StepUpTestClient(
       {},
       {
@@ -1621,6 +1626,12 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     expect(hardenedDoc.html).toContain('<p>Preview OK</p>');
     expect(hardenedDoc.html).not.toContain('evil.com');
     expect(hardenedDoc.html?.toLowerCase()).not.toContain('<base');
+    for (const scriptingEnabled of [true, false]) {
+      const inspected = inspectSandboxedHtmlDocument(hardenedDoc.html ?? '', { scriptingEnabled });
+      expect(inspected.baseElementCount).toBe(0);
+      expect(inspected.nonCspHttpEquivMetaCount).toBe(0);
+      expect(inspected.firstHeadChildIsCspMeta).toBe(true);
+    }
 
     // 2. Rejects oversized HTML via Content-Length pre-read AND UTF-8 body length with 413
     const clOversizedClient = new StepUpTestClient(
@@ -1665,14 +1676,18 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
         route: { id: 'r4', kind: 'relay', url: 'wss://relay.example.test/ws' },
         transport: 'relay',
         relayTunnel: makeRelayTunnel(
-          () => new Response('<style>'.repeat(80), {
+          () => new Response('<p>unconverged</p>', {
             status: 200,
             headers: { 'content-type': 'text/html' },
           }),
         ),
       },
     );
-    const hardErrRes = await fetchRelayedPreviewDocument(unhardenedClient, '/api/preview/http?port=5173&host=127.0.0.1');
+    const hardErrRes = await fetchRelayedPreviewDocument(unhardenedClient, '/api/preview/http?port=5173&host=127.0.0.1', {
+      hardenHtml: () => {
+        throw new SandboxedHtmlHardeningError();
+      },
+    });
     expect(hardErrRes.ok).toBe(false);
     expect(hardErrRes.status).toBe(422);
 

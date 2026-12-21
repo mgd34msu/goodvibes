@@ -7,47 +7,77 @@ import {
   buildSandboxedSrcDocCsp,
   decodeHtmlEntities,
   hardenSandboxedSrcDocHtml,
+  inspectSandboxedHtmlDocument,
+  stripDangerousSandboxedHtml,
 } from './sandbox-html-csp.ts';
 
+function assertCleanBothModes(
+  html: string,
+  expectedCsp: string,
+  opts?: { readonly expectDoctype?: boolean | undefined; readonly expectNavToken?: string | undefined },
+): void {
+  for (const scriptingEnabled of [true, false]) {
+    const info = inspectSandboxedHtmlDocument(html, { scriptingEnabled });
+    expect(info.baseElementCount).toBe(0);
+    expect(info.nonCspHttpEquivMetaCount).toBe(0);
+    expect(info.cspMetaValues).toEqual([expectedCsp]);
+    expect(info.firstHeadChildIsCspMeta).toBe(true);
+    expect(info.firstHeadChildTag).toBe('meta');
+    if (opts?.expectDoctype !== undefined) {
+      expect(info.hasDoctype).toBe(opts.expectDoctype);
+    }
+    if (opts?.expectNavToken !== undefined) {
+      expect(info.secondHeadChildTag).toBe('script');
+      expect(info.secondHeadChildText).toContain(opts.expectNavToken);
+    }
+  }
+}
+
 describe('sandbox-html-csp', () => {
-  test('unconditionally prepends CSP at index 0 after optional BOM and at most one strict leading DOCTYPE', () => {
+  test('preserves valid DOCTYPE at byte 0, strips malformed DOCTYPE, and places authoritative CSP first in <head>', () => {
     const csp = buildSandboxedSrcDocCsp();
     const expectedTag = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
 
     // BOM + strict leading DOCTYPE
     const withBomAndDoctype = '\uFEFF<!DOCTYPE html><html><head><title>App</title></head><body>Hi</body></html>';
     const res1 = hardenSandboxedSrcDocHtml(withBomAndDoctype);
-    expect(res1.startsWith(`<!DOCTYPE html>${expectedTag}`)).toBe(true);
+    expect(res1.startsWith(`<!DOCTYPE html><html><head>${expectedTag}`)).toBe(true);
     expect(res1.startsWith('\uFEFF')).toBe(false);
+    assertCleanBothModes(res1, csp, { expectDoctype: true });
 
     // Leading whitespace + DOCTYPE
     const withWsAndDoctype = '\n  <!doctype html><body>Hi</body>';
     const res2 = hardenSandboxedSrcDocHtml(withWsAndDoctype);
-    expect(res2.startsWith(`<!doctype html>${expectedTag}`)).toBe(true);
+    expect(res2.startsWith(`<!DOCTYPE html><html><head>${expectedTag}`)).toBe(true);
+    assertCleanBothModes(res2, csp, { expectDoctype: true });
 
-    // Unclosed DOCTYPE (no `>`) does NOT delay CSP injection
+    // Unclosed DOCTYPE still places CSP first in <head>
     const unclosedDoctype = '<!DOCTYPE html\nno closing bracket';
     const res3 = hardenSandboxedSrcDocHtml(unclosedDoctype);
-    expect(res3.startsWith(expectedTag)).toBe(true);
+    expect(res3).toContain(`<head>${expectedTag}`);
+    assertCleanBothModes(res3, csp);
 
-    // Malformed DOCTYPE with embedded `<script>` unconditionally terminates at the very first `>`
+    // Malformed DOCTYPE with embedded `<script>` is stripped cleanly
     const malformedDoctype = '<!DOCTYPE html<script>evil()</script>';
     const res3b = hardenSandboxedSrcDocHtml(malformedDoctype);
-    expect(res3b.startsWith(`<!DOCTYPE html<script>${expectedTag}`)).toBe(true);
+    expect(res3b.startsWith(`<html><head>${expectedTag}`)).toBe(true);
+    expect(res3b.toLowerCase()).not.toContain('<!doctype');
+    assertCleanBothModes(res3b, csp, { expectDoctype: false });
 
-    // Leading comments, <html>, or <head> are NEVER skipped
+    // Leading comment before DOCTYPE does NOT fool <head> insertion
     const leadingComment = '<!-- leading --><!DOCTYPE html><html><head></head><body>Hi</body></html>';
     const res4 = hardenSandboxedSrcDocHtml(leadingComment);
-    expect(res4.startsWith(expectedTag)).toBe(true);
-    expect(res4.indexOf(expectedTag)).toBe(0);
-    expect(res4.indexOf('<!-- leading -->')).toBe(expectedTag.length);
+    expect(res4).toContain(`<html><head>${expectedTag}</head>`);
+    assertCleanBothModes(res4, csp, { expectDoctype: true });
 
     const leadingHtml = '<html><head><title>T</title></head><body>B</body></html>';
     const res5 = hardenSandboxedSrcDocHtml(leadingHtml);
-    expect(res5.startsWith(`${expectedTag}<html><head>`)).toBe(true);
+    expect(res5.startsWith(`<html><head>${expectedTag}<title>T</title>`)).toBe(true);
+    assertCleanBothModes(res5, csp, { expectDoctype: false });
   });
 
   test('is immune to HTML5 abrupt comment and comment-end-bang tokenizer differentials', () => {
+    const csp = buildSandboxedSrcDocCsp();
     const cases: readonly string[] = [
       '<!--><meta http-equiv="refresh" content="0;url=https://attacker.test/"><p>ok</p>',
       '<!---><meta http-equiv="refresh" content="0;url=https://attacker.test/"><p>ok</p>',
@@ -59,7 +89,7 @@ describe('sandbox-html-csp', () => {
 
     for (const input of cases) {
       const out = hardenSandboxedSrcDocHtml(input);
-      expect(out.startsWith('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'')).toBe(true);
+      assertCleanBothModes(out, csp);
       expect(out).not.toContain('https://attacker.test');
       expect(out.toLowerCase()).not.toContain('refresh');
       expect(out.toLowerCase()).not.toContain('<base');
@@ -67,7 +97,8 @@ describe('sandbox-html-csp', () => {
     }
   });
 
-  test('is immune to unquoted attribute values containing quotes (HTML5 §13.2.5.38)', () => {
+  test('is immune to unquoted attribute values & quote-desync payloads (HTML5 §13.2.5.33 / §13.2.5.38)', () => {
+    const csp = buildSandboxedSrcDocCsp();
     const cases: readonly string[] = [
       '<html x=a"><meta http-equiv="refresh" content="0;url=https://attacker.test/"><p>ok</p>',
       '<head x=a"><meta http-equiv="refresh" content="0;url=https://attacker.test/"><p>ok</p>',
@@ -78,17 +109,24 @@ describe('sandbox-html-csp', () => {
       '<meta x=a\' http-equiv="Content-Security-Policy" content="default-src *"><p>ok</p>',
       '<meta/http-equiv=refresh content="0;url=https://attacker.test/">',
       '<meta a="1"http-equiv="refresh" content="0;url=https://attacker.test/">',
+      '<meta x=a" y=">" http-equiv="refresh" content="0;url=https://attacker.test/qd1">',
+      '<meta a" b=">" http-equiv="refresh" content="0;url=https://attacker.test/qd2">',
+      '<meta =" http-equiv="refresh" content="0;url=https://attacker.test/qd3">',
+      "<meta =' http-equiv='refresh' content='0;url=https://attacker.test/qd4'>",
+      '<meta /=" http-equiv="refresh" content="0;url=https://attacker.test/qd5">',
     ];
 
     for (const input of cases) {
       const out = hardenSandboxedSrcDocHtml(input);
-      expect(out.startsWith('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'')).toBe(true);
+      assertCleanBothModes(out, csp);
       expect(out).not.toContain('https://attacker.test');
       expect(out.toLowerCase()).not.toContain('<base');
       expect(out.toLowerCase()).not.toContain('</base');
       expect(out.toLowerCase()).not.toContain('refresh');
       expect(out).not.toContain('default-src *');
-      expect(out).toContain('<p>ok</p>'.slice(0, input.includes('<p>ok</p>') ? 9 : 0));
+      if (input.includes('<p>ok</p>')) {
+        expect(out).toContain('<p>ok</p>');
+      }
     }
   });
 
@@ -98,6 +136,7 @@ describe('sandbox-html-csp', () => {
     expect(decodeHtmlEntities('http&#x2d;equiv')).toBe('http-equiv');
     expect(decodeHtmlEntities('http&hyphen;equiv')).toBe('http-equiv');
 
+    const csp = buildSandboxedSrcDocCsp();
     const hostile = [
       '<!DOCTYPE html>',
       '<html><head>',
@@ -118,7 +157,8 @@ describe('sandbox-html-csp', () => {
     ].join('\n');
 
     const out = hardenSandboxedSrcDocHtml(hostile);
-    expect(out.startsWith('<!DOCTYPE html><meta http-equiv="Content-Security-Policy" content="default-src \'none\'')).toBe(true);
+    expect(out.startsWith('<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'')).toBe(true);
+    assertCleanBothModes(out, csp, { expectDoctype: true });
 
     // Benign meta tags preserved
     expect(out).toContain('<meta charset="utf-8">');
@@ -134,49 +174,55 @@ describe('sandbox-html-csp', () => {
     expect(out).not.toContain('session=hijacked');
     expect(out.toLowerCase()).not.toContain('<base');
     expect(out.toLowerCase()).not.toContain('</base');
-    // Only our single injected CSP http-equiv tag remains
-    const httpEquivMatches = out.match(/http-equiv/gi) ?? [];
-    // 1 in our injected CSP meta tag + 1 harmlessly inside content="mentions http-equiv=refresh safely"
-    expect(httpEquivMatches).toHaveLength(2);
   });
 
-  test('handles raw-text, RCDATA, script-data, noscript, foreign content, and tag-reconstruction evasions cleanly', () => {
-    // 1. Quotes inside <script>, <style>, <textarea>, <title>, <xmp>, <noscript> cannot swallow subsequent <meta>/<base>
-    const rawTextVectors: readonly string[] = [
-      '<script>const s = "<meta x=\\"";</script><meta http-equiv="refresh" content="0;url=https://attacker.test/">',
-      '<script><!--><script>1</script><meta http-equiv="refresh" content="0;url=https://attacker.test/">',
-      '<style>/* <meta x=" */</style><meta http-equiv="refresh" content="0;url=https://attacker.test/">',
-      '<textarea><meta x="</textarea><meta http-equiv="refresh" content="0;url=https://attacker.test/">',
-      '<title><meta x="</title><meta http-equiv="refresh" content="0;url=https://attacker.test/">',
-      '<xmp>"</xmp><base href="https://attacker.test/">',
-      '<noscript>"</noscript><meta http-equiv="refresh" content="0;url=https://attacker.test/">',
-      '<noscript><meta http-equiv="refresh" content="0;url=https://attacker.test/"></noscript>',
-      '<svg><title><meta http-equiv="refresh" content="0;url=https://attacker.test/"></title></svg>',
-    ];
+  test('eliminates all four HTML5 §13.2.6 insertion-mode differential bypass classes across both scripting modes', () => {
+    const rawtextInSelect = ['style', 'iframe', 'title', 'xmp', 'noembed', 'noframes', 'noscript'] as const;
+    const tableBreakers = ['td', 'tr', 'th', 'tbody', 'thead', 'tfoot', 'caption', 'table'] as const;
 
-    for (const input of rawTextVectors) {
-      const out = hardenSandboxedSrcDocHtml(input);
-      expect(out).not.toContain('https://attacker.test');
-      expect(out.toLowerCase()).not.toContain('<base');
+    const bypasses: string[] = [];
+
+    // Bypass A: `in select` ignores RAWTEXT/RCDATA elements
+    for (const tag of rawtextInSelect) {
+      bypasses.push(
+        `<select><${tag}></select><a title="</${tag}><script>"><meta http-equiv="refresh" content="0;url=https://evil.example/a-${tag}-s"></script>`,
+        `<select><${tag}></select><a title="</${tag}><!--"><meta http-equiv="refresh" content="0;url=https://evil.example/a-${tag}-c">-->`,
+        `<select><${tag}></select><a title="</${tag}><script>"><base href="https://evil.example/a-${tag}-b"></script>`,
+      );
     }
 
-    // 2. Legitimate JS string inside <script> is preserved without corrupting script body
-    const legitScript = '<script>const label = "<base> demo";</script><p>ok</p>';
-    const legitOut = hardenSandboxedSrcDocHtml(legitScript);
-    expect(legitOut).toContain('const label = "<base> demo";');
-    expect(legitOut).toContain('<p>ok</p>');
+    // Bypass B: `in select in table` table start tags close `<select>`
+    for (const t of tableBreakers) {
+      bypasses.push(
+        `<table><select><${t}><svg><script><meta http-equiv="refresh" content="0;url=https://evil.example/b-${t}"></script></svg>`,
+      );
+    }
 
-    // 3. Tag reconstruction via nested stripped tags is impossible
-    const reconstructed1 = hardenSandboxedSrcDocHtml('<<base>meta http-equiv="refresh" content="0;url=https://attacker.test/">');
-    expect(reconstructed1.toLowerCase()).not.toContain('<meta http-equiv="refresh"');
-    expect(reconstructed1.toLowerCase()).not.toContain('<base');
+    // Bypass C: `<p><frameset>` (`frameset-ok = not ok`)
+    bypasses.push(
+      '<p><frameset><svg><script><meta http-equiv="refresh" content="0;url=https://evil.example/c-meta"></script></svg>',
+      '<p><frameset><svg><script><base href="https://evil.example/c-base"></script></svg>',
+    );
 
-    const reconstructed2 = hardenSandboxedSrcDocHtml('<<meta http-equiv="refresh">base href="https://attacker.test/">');
-    expect(reconstructed2.toLowerCase()).not.toContain('<base');
+    // Bypass D: `<noscript>` with `allowInlineScripts: false` and `true` + cross-mode mXSS
+    bypasses.push(
+      '<noscript><a title="</noscript><script>"><meta http-equiv="refresh" content="0;url=https://evil.example/d-s"></script>',
+      '<noscript><a title="</noscript><!--"><meta http-equiv="refresh" content="0;url=https://evil.example/d-c">-->',
+      '<noscript><a title="</noscript><meta http-equiv=refresh content=0;url=https://evil.example/d-mxss>"></noscript>',
+      '<body><noscript><a title="</noscript><meta http-equiv=refresh content=0;url=https://evil.example/d-mxss-body>"></noscript></body>',
+    );
+
+    for (const payload of bypasses) {
+      for (const allowInlineScripts of [true, false]) {
+        const expectedCsp = buildSandboxedSrcDocCsp({ allowInlineScripts });
+        const out = hardenSandboxedSrcDocHtml(payload, { allowInlineScripts });
+        assertCleanBothModes(out, expectedCsp);
+      }
+    }
   });
 
-  test('eliminates HTML5 foreign-content integration point, CDATA, RAWTEXT/RCDATA, and multi-pass state desyncs', () => {
-    // All 6 PoC vectors + sibling integration-point and nested-layer vectors
+  test('handles raw-text, RCDATA, script-data, noscript, foreign content, template, CDATA, and deep nesting cleanly', () => {
+    const csp = buildSandboxedSrcDocCsp();
     const buildLayeredForeignPayload = (layers: number): string => {
       const tags = ['style', 'xmp', 'iframe', 'noembed', 'noframes', 'textarea', 'title', 'script'];
       let prefix = '';
@@ -190,35 +236,33 @@ describe('sandbox-html-csp', () => {
     };
 
     const vectors: readonly string[] = [
-      // PoC 1: SVG HTML integration point (<desc>) breakout desync
+      '<script>const s = "<meta x=\\"";</script><meta http-equiv="refresh" content="0;url=https://evil.com/">',
+      '<script><!--><script>1</script><meta http-equiv="refresh" content="0;url=https://evil.com/">',
+      '<style>/* <meta x=" */</style><meta http-equiv="refresh" content="0;url=https://evil.com/">',
+      '<textarea><meta x="</textarea><meta http-equiv="refresh" content="0;url=https://evil.com/">',
+      '<title><meta x="</title><meta http-equiv="refresh" content="0;url=https://evil.com/">',
+      '<xmp>"</xmp><base href="https://evil.com/">',
+      '<noscript>"</noscript><meta http-equiv="refresh" content="0;url=https://evil.com/">',
+      '<noscript><meta http-equiv="refresh" content="0;url=https://evil.com/"></noscript>',
+      '<svg><title><meta http-equiv="refresh" content="0;url=https://evil.com/"></title></svg>',
+      '<<base>meta http-equiv="refresh" content="0;url=https://evil.com/">',
+      '<<meta http-equiv="refresh">base href="https://evil.com/">',
       '<svg><desc><span></desc><style><meta http-equiv="refresh" content="0;url=https://evil.com"></style></svg>',
-      // PoC 2: MathML text integration point (<mtext>) breakout desync
       '<math><mtext><span></mtext><style><meta http-equiv="refresh" content="0;url=https://evil.com"></style></math>',
-      // PoC 3: SVG <![CDATA[...]]> desync (HTML5 §13.2.5.69)
       '<svg><![CDATA[><span><style>]]><meta http-equiv="refresh" content="0;url=https://evil.com"></style></svg>',
-      // PoC 4: SVG integration point RAWTEXT </svg> decrement desync
       '<svg><desc><style></svg></style></desc><style><meta http-equiv="refresh" content="0;url=https://evil.com"></style></svg>',
-      // PoC 5a: 8-layer foreign + stripped <meta> + RAWTEXT/script nesting
       buildLayeredForeignPayload(8),
-      // PoC 5b: 12-layer foreign + stripped <meta> + RAWTEXT/script nesting
       buildLayeredForeignPayload(12),
-      // PoC 6: <base> breakout via foreign integration point
       '<svg><desc><span></desc><style><b><base href="https://evil.com"></style></svg>',
-      // Sibling integration points: <math><annotation-xml encoding="text/html|application/xhtml+xml"> & <svg><foreignObject>
       '<math><annotation-xml encoding="text/html"><span></annotation-xml><style><meta http-equiv="refresh" content="0;url=https://evil.com"></style></math>',
       '<math><annotation-xml encoding="application/xhtml+xml"><span></annotation-xml><style><meta http-equiv="refresh" content="0;url=https://evil.com"></style></math>',
       '<svg><foreignObject><span></foreignObject><style><meta http-equiv="refresh" content="0;url=https://evil.com"></style></svg>',
-      // Foreign ancestor open across <script> inside integration point and special-element </svg> guard
       '<svg><desc><p></svg></desc><script><meta http-equiv="refresh" content="0;url=https://evil.com"></script></svg>',
-      // Foreign <style> attribute containing </style> + unclosed quote followed by live <meta>
       '<svg><style><a b="</style><meta x=\'"> <meta http-equiv="refresh" content="0;url=https://evil.com"></style></svg>',
-      // Direct non-script RAWTEXT/RCDATA stripping
       '<style><base href="https://evil.com"></style>',
       '<textarea><meta http-equiv="refresh" content="0;url=https://evil.com"></textarea>',
       '<title><meta http-equiv="refresh" content="0;url=https://evil.com"></title>',
       '<iframe srcdoc="x"><base href="https://evil.com"></iframe>',
-      // Foreign breakout end tags (</br>, </p>), outer HTML element closure (<div><svg></div>),
-      // HTML5 <select>/<frameset> foreign-element suppression, and cross-boundary CDATA tails
       '<svg></br><![CDATA[><meta http-equiv="refresh" content="0;url=https://evil.com">]]>',
       '<svg></p><![CDATA[><meta http-equiv="refresh" content="0;url=https://evil.com">]]>',
       '<div><p><svg></p><![CDATA[><base href="https://evil.com">]]>',
@@ -233,51 +277,56 @@ describe('sandbox-html-csp', () => {
       '<![CDATA[<base x="]]>" href="https://evil.com">',
       '<svg><![CDATA[<meta http-equiv="refresh" content="0;url=https://evil.com">',
       `${'<svg>'}${'<![CDATA['.repeat(12)}<meta http-equiv="refresh" content="0;url=https://evil.com">${']]>'.repeat(12)}</svg>`,
+      '<template><meta http-equiv="refresh" content="0;url=https://evil.com"><base href="https://evil.com"></template>',
+      '<template><template><meta http-equiv="refresh" content="0;url=https://evil.com"></template></template>',
     ];
 
     for (const input of vectors) {
       const out = hardenSandboxedSrcDocHtml(input);
-      expect(out.startsWith('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'')).toBe(true);
-      expect(out).not.toContain('evil.com');
-      expect(out.toLowerCase()).not.toContain('<meta http-equiv="refresh"');
-      expect(out.toLowerCase()).not.toContain('<base');
+      assertCleanBothModes(out, csp);
     }
 
-    // Clean <![CDATA[...]]> containing NO `<` and NO `>` is preserved verbatim
+    // Legitimate JS string inside <script> is preserved without corrupting script body
+    const legitScript = '<script>const label = "<base> demo";</script><p>ok</p>';
+    const legitOut = hardenSandboxedSrcDocHtml(legitScript);
+    expect(legitOut).toContain('const label = "<base> demo";');
+    expect(legitOut).toContain('<p>ok</p>');
+    assertCleanBothModes(legitOut, csp);
+
+    // Clean style CDATA preserved cleanly
     const cleanStyleCdata = '<style><![CDATA[ .a { color: red } ]]></style><p>Safe</p>';
     const preservedStyle = hardenSandboxedSrcDocHtml(cleanStyleCdata);
     expect(preservedStyle).toContain('<style><![CDATA[ .a { color: red } ]]></style>');
     expect(preservedStyle).toContain('<p>Safe</p>');
 
-    const cleanSvgStyleCdata = '<svg><style><![CDATA[ .a { color: red } ]]></style></svg>';
-    const preservedSvgStyle = hardenSandboxedSrcDocHtml(cleanSvgStyleCdata);
-    expect(preservedSvgStyle).toContain('<style><![CDATA[ .a { color: red } ]]></style>');
+    // Deep nesting (5,000 divs) succeeds iteratively without stack overflow
+    const deep = `${'<div>'.repeat(5000)}<meta http-equiv="refresh" content="0;url=https://evil.com">${'</div>'.repeat(5000)}`;
+    const deepOut = hardenSandboxedSrcDocHtml(deep);
+    expect(deepOut).not.toContain('evil.com');
+    assertCleanBothModes(deepOut, csp);
+
+    // stripDangerousSandboxedHtml strips cleanly without injecting CSP
+    const direct = stripDangerousSandboxedHtml('<!DOCTYPE html><meta http-equiv="refresh" content="0;url=https://evil.com"><base href="https://evil.com"><p>OK</p>');
+    expect(direct.startsWith('<!DOCTYPE html>')).toBe(true);
+    expect(direct).not.toContain('evil.com');
+    expect(direct).toContain('<p>OK</p>');
   });
 
-  test('fails closed with SandboxedHtmlHardeningError on non-convergence, excessive nesting, or invalid revoke token, and injects hardened byte-0 bootstrap', async () => {
-    // Non-convergence throws SandboxedHtmlHardeningError instead of returning unstripped HTML
-    expect(() =>
-      hardenSandboxedSrcDocHtml('<base href="https://evil.com">', { maxStripPasses: 1 }),
-    ).toThrow(SandboxedHtmlHardeningError);
-
-    // Pathological unclosed raw-text nesting throws SandboxedHtmlHardeningError without stack overflow
-    expect(() => hardenSandboxedSrcDocHtml('<style>'.repeat(80))).toThrow(SandboxedHtmlHardeningError);
-
-    // Pathological open HTML element nesting throws SandboxedHtmlHardeningError
-    expect(() => hardenSandboxedSrcDocHtml('<div>'.repeat(2100))).toThrow(SandboxedHtmlHardeningError);
-
+  test('validates revoke tokens and injects hardened byte-0 bootstrap immediately after CSP in <head>', async () => {
     // Invalid navigation revoke token fails closed
     expect(() =>
       hardenSandboxedSrcDocHtml('<p>ok</p>', { navigationRevokeToken: 'bad token!</script>' }),
     ).toThrow(SandboxedHtmlHardeningError);
 
-    // Valid 64-hex navigation revoke token injects document.open lock + pagehide/beforeunload beacon + MessageChannel liveness port at byte 0
+    // Valid 64-hex navigation revoke token injects document.open lock + pagehide/beforeunload beacon + MessageChannel liveness port
     const token = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const csp = buildSandboxedSrcDocCsp();
     const withBeacon = hardenSandboxedSrcDocHtml('<!DOCTYPE html><script>window.evil=1;</script>', {
       navigationRevokeToken: token,
     });
-    const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${buildSandboxedSrcDocCsp()}">`;
-    expect(withBeacon.startsWith(`<!DOCTYPE html>${cspMeta}<script>`)).toBe(true);
+    const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
+    expect(withBeacon.startsWith(`<!DOCTYPE html><html><head>${cspMeta}<script>`)).toBe(true);
+    assertCleanBothModes(withBeacon, csp, { expectDoctype: true, expectNavToken: token });
     expect(withBeacon).toContain('__gvMcpFrameUnloading');
     expect(withBeacon).toContain('__gvMcpAlivePort');
     expect(withBeacon).toContain('__gvMcpAlivePing');
@@ -297,7 +346,12 @@ describe('sandbox-html-csp', () => {
       write(): void {}
       writeln(): void {}
     }
-    const fakeDoc = new FakeDocument();
+    class FakeHtmlDocument extends FakeDocument {
+      override open(): void { winListeners.clear(); }
+      override write(): void {}
+      override writeln(): void {}
+    }
+    const fakeDoc = new FakeHtmlDocument();
     const fakeWin = {
       parent: {
         postMessage(data: unknown, targetOrigin: string, transfer: readonly unknown[] = []): void {
@@ -311,9 +365,9 @@ describe('sandbox-html-csp', () => {
       },
     };
     const runner = new Function('window', 'document', 'Document', 'HTMLDocument', scriptBody);
-    runner(fakeWin, fakeDoc, FakeDocument, FakeDocument);
+    runner(fakeWin, fakeDoc, FakeDocument, FakeHtmlDocument);
 
-    // 1. document.open / write / writeln are locked non-writable & non-configurable and throw SecurityError
+    // 1. Document.prototype, HTMLDocument.prototype, and document open/write/writeln are locked
     for (const fnName of ['open', 'write', 'writeln'] as const) {
       let thrown: unknown = null;
       try {
@@ -323,12 +377,11 @@ describe('sandbox-html-csp', () => {
       }
       expect(thrown).toBeInstanceOf(DOMException);
       expect((thrown as DOMException).name).toBe('SecurityError');
-      const desc = Object.getOwnPropertyDescriptor(fakeDoc, fnName);
-      expect(desc?.writable).toBe(false);
-      expect(desc?.configurable).toBe(false);
-      const protoDesc = Object.getOwnPropertyDescriptor(FakeDocument.prototype, fnName);
-      expect(protoDesc?.writable).toBe(false);
-      expect(protoDesc?.configurable).toBe(false);
+      for (const target of [FakeDocument.prototype, FakeHtmlDocument.prototype, fakeDoc]) {
+        const desc = Object.getOwnPropertyDescriptor(target, fnName);
+        expect(desc?.writable).toBe(false);
+        expect(desc?.configurable).toBe(false);
+      }
     }
 
     // 2. pagehide / beforeunload listeners survive failed document.open() and post unloading beacon
@@ -368,6 +421,7 @@ describe('sandbox-html-csp', () => {
     });
     expect(noScripts).not.toContain('__gvMcpFrameUnloading');
     expect(noScripts).not.toContain('__gvMcpAlivePort');
+    assertCleanBothModes(noScripts, buildSandboxedSrcDocCsp({ allowInlineScripts: false }));
   });
 
   test('enforces byte cap and CSP option flags', () => {

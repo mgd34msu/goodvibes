@@ -75,7 +75,7 @@ export function extractTokenPathCandidates(rawTok: string): string[] {
     const atIdx = value.indexOf('@');
     if (atIdx > 0 && atIdx < value.length - 1) {
       const beforeAt = value.slice(0, atIdx);
-      if (!beforeAt.includes('=') && !value.includes('://')) {
+      if (!beforeAt.includes('=')) {
         const afterAt = value.slice(atIdx + 1).trim();
         if (afterAt) pushCandidate(afterAt);
       }
@@ -144,8 +144,8 @@ export function extractTokenPathCandidates(rawTok: string): string[] {
         }
       }
     }
-    // General `@`-split for any `prefix@file` form (no `=` before `@`, not a `://` URL),
-    // including special characters (`+`, `:`, spaces, `/`, `()`) and `--`-prefixed values (`--a@gv_link`).
+    // General `@`-split for any `prefix@file` form (no `=` before `@`, including `://@file` and `https://x@file`),
+    // special characters (`+`, `:`, spaces, `/`, `()`), and `--`-prefixed values (`--a@gv_link`).
     pushAtSplitTarget(clean);
     // Split nested `key=val` inside non-flag fragments (e.g. attached tail `file=@ssh_link`).
     if (!clean.startsWith('-')) {

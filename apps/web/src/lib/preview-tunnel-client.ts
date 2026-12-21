@@ -241,7 +241,11 @@ export function resolvePreviewTunnelUrl(
 export async function fetchRelayedPreviewDocument(
   client: (Pick<GoodVibesClient, 'getRelayTunnel'> & ClientWithOptionalAuthToken) | null,
   relayPath: string,
-  options?: { readonly token?: string | undefined; readonly signal?: AbortSignal | undefined },
+  options?: {
+    readonly token?: string | undefined;
+    readonly signal?: AbortSignal | undefined;
+    readonly hardenHtml?: ((rawHtml: string, opts?: { readonly allowForms?: boolean | undefined }) => string) | undefined;
+  },
 ): Promise<RelayedPreviewDocument> {
   const tunnel = typeof client?.getRelayTunnel === 'function' ? client.getRelayTunnel() : null;
   if (!tunnel || !tunnel.isConnected) {
@@ -290,7 +294,8 @@ export async function fetchRelayedPreviewDocument(
     const isHtml = /text\/html|application\/xhtml\+xml/i.test(contentType);
     if (isHtml) {
       try {
-        const hardenedHtml = hardenSandboxedSrcDocHtml(bodyText, { allowForms: true });
+        const harden = options?.hardenHtml ?? hardenSandboxedSrcDocHtml;
+        const hardenedHtml = harden(bodyText, { allowForms: true });
         return {
           ok: true,
           status: res.status,

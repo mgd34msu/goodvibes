@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
+import { inspectWgetExecuteDirective, WGET_LONG_VALUE_FLAGS } from './shell-ast/fetch-write-flags.ts';
 import { MOSH_SAFE_BOOL_OPTS, MOSH_SAFE_VALUE_OPTS } from './shell-ast/ssh-recipients.ts';
 import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import {
@@ -2059,18 +2060,48 @@ export function checkFileListOrConfigReaderArgs(
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
       if (a === '--') break;
+      if (argBuiltFlags?.[i] && a.startsWith('-')) {
+        return { reachesProduct: true, reason: `Command "wget" uses dynamic option "${a}".` };
+      }
       if (!a.startsWith('-') || a === '-') continue;
       if (
         a === '-i'
-        || a === '--input-file'
-        || a.startsWith('--input-file=')
-        || a === '--config'
-        || a.startsWith('--config=')
+        || matchLongOpt(a, '--input-file', 4) !== null
+        || matchLongOpt(a, '--config', 4) !== null
       ) {
         return {
           reachesProduct: true,
           reason: `Command "wget" reads URLs/options dynamically via ${a}.`,
         };
+      }
+      if (matchLongOpt(a, '--use-askpass', 5) !== null) {
+        return {
+          reachesProduct: true,
+          reason: `Command "wget" executes external askpass helper via ${a}.`,
+        };
+      }
+      const execOpt = matchLongOpt(a, '--execute', 4);
+      if (execOpt !== null) {
+        const dirVal = execOpt.hasEq ? (execOpt.eqValue ?? '') : args[i + 1];
+        const dirBuilt = execOpt.hasEq ? Boolean(argBuiltFlags?.[i]) : Boolean(argBuiltFlags?.[i + 1]);
+        if (!execOpt.hasEq && i + 1 < args.length) i += 1;
+        if (dirVal === undefined) {
+          return { reachesProduct: true, reason: `Command "wget" uses incomplete ${a} directive.` };
+        }
+        const ex = inspectWgetExecuteDirective(dirVal, dirBuilt);
+        if (ex.failClosedReason) {
+          return {
+            reachesProduct: true,
+            reason: `Command "wget" executes or loads dynamic config via ${a} (${ex.failClosedReason}).`,
+          };
+        }
+        continue;
+      }
+      if (a.startsWith('--')) {
+        if (!a.includes('=') && WGET_LONG_VALUE_FLAGS.has(a) && i + 1 < args.length) {
+          i += 1;
+        }
+        continue;
       }
       if (!a.startsWith('--') && a.length >= 2) {
         if (matchShortValueFlag(a, args[i + 1], 'i', WGET_SHORT_VALUE_FLAGS_OTHER_THAN_I) !== undefined) {
@@ -2081,6 +2112,23 @@ export function checkFileListOrConfigReaderArgs(
         }
         for (let pos = 1; pos < a.length; pos += 1) {
           const ch = a[pos]!;
+          if (ch === 'e') {
+            const attached = a.slice(pos + 1);
+            const dirVal = attached.length > 0 ? attached : args[i + 1];
+            const dirBuilt = attached.length > 0 ? Boolean(argBuiltFlags?.[i]) : Boolean(argBuiltFlags?.[i + 1]);
+            if (attached.length === 0 && i + 1 < args.length) i += 1;
+            if (dirVal === undefined) {
+              return { reachesProduct: true, reason: `Command "wget" uses incomplete -e directive.` };
+            }
+            const ex = inspectWgetExecuteDirective(dirVal, dirBuilt);
+            if (ex.failClosedReason) {
+              return {
+                reachesProduct: true,
+                reason: `Command "wget" executes or loads dynamic config via -e (${ex.failClosedReason}).`,
+              };
+            }
+            break;
+          }
           if (WGET_SHORT_VALUE_FLAGS_OTHER_THAN_I.has(ch)) {
             if (pos === a.length - 1 && i + 1 < args.length) i += 1;
             break;

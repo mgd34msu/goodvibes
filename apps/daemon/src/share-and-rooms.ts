@@ -18,7 +18,6 @@ import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
-  getPrincipalPermissionCeiling,
   intersectPermissionModes,
   isAdminPrincipal,
   isAllowedWsOrigin,
@@ -29,6 +28,7 @@ import {
   isRestrictedDevicePrincipal,
   isWorkspaceScopedAdminPrincipal,
   makeRoomForSessionEntry,
+  reclampSessionCeilingForLiveGlobal,
   registerPrincipalRedactionProvider,
   requestPrincipalStorage,
   securityHeaders,
@@ -42,7 +42,10 @@ import {
   readBoundedRequestBytes,
   type HttpRequestHelpers,
 } from './http/shared.ts';
-import { applyNonOwnerPostureAndReclamp } from './non-owner-posture.ts';
+import {
+  applyNonOwnerPostureAndReclamp,
+  getEffectivePrincipalPermissionCeiling,
+} from './non-owner-posture.ts';
 
 const SHARE_REDEEM_MAX_BODY_BYTES = 16 * 1024;
 const MAX_ROOM_MESSAGES_RETURNED = 500;
@@ -700,6 +703,9 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           if (!sess) {
             throw new Error(`Session not found: ${p.sessionId}`);
           }
+          if (sess.status === 'closed') {
+            throw new Error(`Session "${p.sessionId}" is closed and cannot be attached to a room`);
+          }
           assertPrincipalCanAccessSession(caller, sess, 'attach session to room');
           if (p.projectId && sess.projectId !== p.projectId) {
             throw new Error(`Session "${p.sessionId}" belongs to workspace "${sess.projectId}", not "${p.projectId}"`);
@@ -714,14 +720,39 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         const roomId = `room_${randomUUID().slice(0, 12)}`;
         const creator = callerToParticipantIdentity(caller);
         const safeTitle = redactLocalText(p.title, daemon.secretValuesProvider());
-        const callerCeiling =
-          getPrincipalPermissionCeiling(caller)
-          ?? (caller?.kind === 'device' && !caller.scopes.includes('admin') ? 'jev-decides' : undefined);
+        const callerCeiling = getEffectivePrincipalPermissionCeiling(caller);
         const requestedCeiling: PermissionMode = p.permissionCeiling ?? 'ask';
         const boundedCeiling = callerCeiling
           ? intersectPermissionModes(requestedCeiling, callerCeiling)
           : requestedCeiling;
         const ceiling: PermissionMode = daemon.policy.clampPermissionMode(boundedCeiling);
+
+        if (p.sessionId) {
+          daemon.narrowSessionCeiling(p.sessionId, undefined, { permissionMode: ceiling });
+          const isNonOwner = applyNonOwnerPostureAndReclamp(
+            daemon,
+            p.sessionId,
+            caller,
+            'rooms.create',
+            safeTitle || 'rooms.create',
+          );
+          if (!isNonOwner) {
+            reclampSessionCeilingForLiveGlobal(
+              daemon.sink,
+              daemon.engine,
+              daemon.policy,
+              p.sessionId,
+              daemon.isPeerExposed(p.sessionId),
+            );
+          } else {
+            const active = daemon.activeDriverSessions.get(p.sessionId);
+            if (active) {
+              daemon.activeDriverSessions.delete(p.sessionId);
+              await active.session.stop().catch(() => {});
+            }
+            await daemon.nativeDriver?.evictSession(p.sessionId).catch(() => {});
+          }
+        }
 
         daemon.sink.db.query(`
           INSERT INTO rooms (id, project_id, session_id, title, created_by, status, guest_access_role, permission_ceiling, created_at, updated_at)
@@ -1146,7 +1177,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
             daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
           );
           const roomCeiling = loaded.permissionCeiling ?? 'ask';
-          const callerCeiling = getPrincipalPermissionCeiling(caller);
+          const callerCeiling = getEffectivePrincipalPermissionCeiling(caller);
           let effectiveCeiling = intersectPermissionModes(hostMode, roomCeiling);
           if (callerCeiling) {
             effectiveCeiling = intersectPermissionModes(effectiveCeiling, callerCeiling);
@@ -1171,6 +1202,10 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
 
             let targetSessionId = agent.sessionId ?? loaded.room.sessionId;
             const targetSess = targetSessionId ? daemon.sink.getSession(targetSessionId) : undefined;
+            if (targetSess?.status === 'suspended') {
+              throw new Error(`Session "${targetSessionId}" is suspended and cannot accept room messages`);
+            }
+            const reusedExisting = Boolean(targetSessionId && targetSess && targetSess.status !== 'closed');
             if (!targetSessionId || !targetSess || targetSess.status === 'closed') {
               const project = daemon.resolveTargetProject(loaded.room.projectId, 'room agent mention');
               const created = daemon.engine.createSession({
@@ -1184,6 +1219,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
                 .run(targetSessionId, now, agent.id);
             }
 
+            const prevOv = reusedExisting ? daemon.engine.getSessionOverrides(targetSessionId) : undefined;
             if (forceNonOwnerPosture) {
               const taintOrigin = `room:${p.roomId}:${sender.principalId}`;
               daemon.exposure.record(targetSessionId, 'channel', taintOrigin);
@@ -1196,6 +1232,27 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
               daemon.narrowSessionCeiling(targetSessionId, undefined, {
                 permissionMode: effectiveCeiling,
               });
+            }
+            reclampSessionCeilingForLiveGlobal(
+              daemon.sink,
+              daemon.engine,
+              daemon.policy,
+              targetSessionId,
+              daemon.isPeerExposed(targetSessionId),
+            );
+            if (reusedExisting) {
+              const nextOv = daemon.engine.getSessionOverrides(targetSessionId);
+              const postureTightened =
+                (forceNonOwnerPosture && prevOv?.turnInputParty?.party !== 'other')
+                || prevOv?.permissionMode !== nextOv?.permissionMode;
+              if (postureTightened) {
+                const active = daemon.activeDriverSessions.get(targetSessionId);
+                if (active) {
+                  daemon.activeDriverSessions.delete(targetSessionId);
+                  await active.session.stop().catch(() => {});
+                }
+                await daemon.nativeDriver?.evictSession(targetSessionId).catch(() => {});
+              }
             }
 
             daemon.sink.commit([{

@@ -13,6 +13,7 @@ import {
   unpackBundleArchive,
 } from '@goodvibes/tools-core';
 import { PLUGIN_PANEL_HTML_SANDBOX_CSP } from './http/preview-proxy.ts';
+import { requestPrincipalStorage, type AuthPrincipal } from './auth-principals.ts';
 import { RPC_AUTH_POLICY_MAP } from './rpc-auth-policy.ts';
 import { startDaemon } from './server.ts';
 
@@ -723,6 +724,12 @@ exports.activate = function(api) {
       expect(execOnlyHtml.status).toBe(403);
 
       // Owner -> 200 with exact opaque-origin sandbox CSP, nosniff, no-store, and ONLY uiHtml
+      expect(PLUGIN_PANEL_HTML_SANDBOX_CSP).toContain("frame-src 'none'");
+      expect(PLUGIN_PANEL_HTML_SANDBOX_CSP).toContain("form-action 'none'");
+      expect(PLUGIN_PANEL_HTML_SANDBOX_CSP).toContain("base-uri 'none'");
+      expect(PLUGIN_PANEL_HTML_SANDBOX_CSP).toContain("connect-src 'none'");
+      expect(PLUGIN_PANEL_HTML_SANDBOX_CSP).not.toContain('allow-same-origin');
+      expect(PLUGIN_PANEL_HTML_SANDBOX_CSP).not.toContain('allow-top-navigation');
       const ownerHtmlResp = await fetch(panelHtmlUrl, { headers: { Authorization: `Bearer ${daemon.token}` } });
       expect(ownerHtmlResp.status).toBe(200);
       expect(ownerHtmlResp.headers.get('content-type')).toBe('text/html; charset=utf-8');
@@ -913,6 +920,148 @@ exports.activate = function(api) {
       expect(installBlocked.message ?? '').toMatch(/prohibits third-party plugins/i);
     } finally {
       await disabledDaemon.stop();
+    }
+  });
+
+  test('panel-html strips malformed HTML5 <base>/<meta http-equiv>, enforces strict CSP, and redacts PANEL_RENDER_ERROR and in-process plugins.listPanels', async () => {
+    const workDir = makeTmp('gv-panel-html-hardening-');
+    const dataDir = join(workDir, 'data');
+    const homeMarker = `${homedir()}/panel-err-private-dir`;
+    const secretMarker = 'GV_PANEL_TEST_SECRET_9f8e7d6c5b4a';
+
+    const panelCode = `
+exports.activate = function(api) {
+  api.registerPanel({
+    id: 'malicious',
+    title: 'Panel ${secretMarker}',
+    description: 'Located at ${homeMarker} with ${secretMarker}',
+    render: function() {
+      return {
+        title: 'Malicious',
+        uiHtml: '<!DOCTYPE html><html><head>'
+          + '<base href="https://evil.example/base/">'
+          + '<meta http-equiv="refresh" content="0;url=https://evil.example/meta">'
+          + '<meta =" http-equiv="refresh" content="0;url=https://evil.example/malformed1">'
+          + '<meta x=a" y=">" http-equiv="refresh" content="0;url=https://evil.example/malformed2">'
+          + '<select><style></select><meta http-equiv="refresh" content="0;url=https://evil.example/select-style"></style>'
+          + '<meta name="viewport" content="width=device-width">'
+          + '</head><body><div id="safe-panel">Hello ${homeMarker} ${secretMarker}</div></body></html>'
+      };
+    }
+  });
+
+  api.registerPanel({
+    id: 'exploding',
+    title: 'Exploding Panel',
+    render: function() {
+      throw new Error('Render boom at ${homeMarker} using ${secretMarker}');
+    }
+  });
+};
+`;
+
+    const bundle = buildSignedPluginTar({
+      workDir,
+      id: 'hardening-plug',
+      code: panelCode,
+      runtimeCapabilities: ['register.panel'],
+    });
+
+    const daemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      dbPath: join(dataDir, 'goodvibes.db'),
+      writeDiscoveryFile: false,
+      enforceSingleWriter: false,
+      managedPolicy: null,
+    });
+
+    try {
+      daemon.secrets.set('TEST_PANEL_SECRET', secretMarker, 'daemon-needed');
+      expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
+      const installRes = await callRpc(daemon.url, daemon.token, 'plugins.bundles.install', {
+        source: { kind: 'file', location: bundle.tarPath, sha256: bundle.sha256 },
+      });
+      expect(installRes.ok).toBe(true);
+      const trustRes = await callRpc(daemon.url, daemon.token, 'plugins.trust.set', {
+        id: 'hardening-plug',
+        tier: 'limited',
+      });
+      expect(trustRes.ok).toBe(true);
+
+      // Pair a restricted session:read device
+      const codeRes = await callRpc<{ readonly code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {
+        label: 'PanelReadDev',
+        scopes: ['session:read'],
+      });
+      expect(codeRes.ok).toBe(true);
+      const redeemRes = await callRpc<{ readonly bearerToken: string; readonly device: { readonly id: string } }>(
+        daemon.url,
+        daemon.token,
+        'remote.redeemPairingCode',
+        { code: codeRes.result!.code, deviceName: 'PanelReadDev', principalId: 'panel-read-dev-principal' },
+      );
+      expect(redeemRes.ok).toBe(true);
+      const readToken = redeemRes.result!.bearerToken;
+
+      // 1. Malformed HTML5 tags stripped + <!DOCTYPE html> preserved + strict CSP + secret redaction
+      const htmlResp = await fetch(`${daemon.url}/api/plugins/panel-html/hardening-plug/malicious`, {
+        headers: { Authorization: `Bearer ${readToken}` },
+      });
+      expect(htmlResp.status).toBe(200);
+      expect(htmlResp.headers.get('content-security-policy')).toBe(PLUGIN_PANEL_HTML_SANDBOX_CSP);
+      const htmlBody = await htmlResp.text();
+      expect(htmlBody.startsWith('<!DOCTYPE html>')).toBe(true);
+      expect(htmlBody).toContain('id="safe-panel"');
+      expect(htmlBody).toContain('<meta name="viewport" content="width=device-width">');
+      expect(htmlBody.toLowerCase()).not.toContain('<base');
+      expect(htmlBody.toLowerCase()).not.toContain('http-equiv');
+      expect(htmlBody.toLowerCase()).not.toContain('evil.example');
+      expect(htmlBody).not.toContain(secretMarker);
+      expect(htmlBody).not.toContain(homedir());
+
+      // 2. PANEL_RENDER_ERROR redacts secret for owner AND redacts secret + homedir for restricted device
+      const ownerErrResp = await fetch(`${daemon.url}/api/plugins/panel-html/hardening-plug/exploding`, {
+        headers: { Authorization: `Bearer ${daemon.token}` },
+      });
+      expect(ownerErrResp.status).toBe(500);
+      expect(ownerErrResp.headers.get('content-security-policy')).toBe(PLUGIN_PANEL_HTML_SANDBOX_CSP);
+      const ownerErrJson = (await ownerErrResp.json()) as { readonly code?: string; readonly message?: string };
+      expect(ownerErrJson.code).toBe('PANEL_RENDER_ERROR');
+      expect(ownerErrJson.message ?? '').not.toContain(secretMarker);
+
+      const devErrResp = await fetch(`${daemon.url}/api/plugins/panel-html/hardening-plug/exploding`, {
+        headers: { Authorization: `Bearer ${readToken}` },
+      });
+      expect(devErrResp.status).toBe(500);
+      expect(devErrResp.headers.get('content-security-policy')).toBe(PLUGIN_PANEL_HTML_SANDBOX_CSP);
+      const devErrJson = (await devErrResp.json()) as { readonly code?: string; readonly message?: string };
+      expect(devErrJson.code).toBe('PANEL_RENDER_ERROR');
+      expect(devErrJson.message ?? '').not.toContain(secretMarker);
+      expect(devErrJson.message ?? '').not.toContain(homedir());
+
+      // 3. Direct in-process plugins.listPanels with an unregistered restricted device principal
+      // MUST still redact daemon secrets and homedir via explicit fallback context!
+      const unregisteredDevice: AuthPrincipal = {
+        kind: 'device',
+        deviceId: 'unregistered-direct-rpc-device',
+        scopes: ['session:read'],
+      };
+      const directPanelsRes = await requestPrincipalStorage.run(unregisteredDevice, () =>
+        daemon.registry.invoke('plugins.listPanels', {}),
+      );
+      expect(directPanelsRes.ok).toBe(true);
+      const panelsPayload = directPanelsRes.ok
+        ? (directPanelsRes.result as { readonly panels: ReadonlyArray<{ readonly panelId: string; readonly title: string; readonly description?: string }> })
+        : undefined;
+      const malDesc = panelsPayload?.panels.find((p) => p.panelId === 'malicious');
+      expect(malDesc).toBeDefined();
+      expect(malDesc?.title ?? '').not.toContain(secretMarker);
+      expect(malDesc?.description ?? '').not.toContain(secretMarker);
+      expect(malDesc?.description ?? '').not.toContain(homedir());
+    } finally {
+      await daemon.stop();
     }
   });
 });

@@ -11,7 +11,90 @@ export type ClaudeBaseRiskClass = 'exec' | 'read' | 'write' | 'network';
 export type ClaudeApprovalKind = 'command' | 'file-change' | 'tool';
 
 export function asPlainRecord(v: unknown): Record<string, unknown> | null {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null ? (v as Record<string, unknown>) : null;
+}
+
+const MAX_STRICT_PLAIN_DEPTH = 64;
+const FORBIDDEN_PLAIN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function cloneStrictPlainValue(
+  value: unknown,
+  seen: WeakSet<object>,
+  depth: number,
+): { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly reason: string } {
+  if (depth > MAX_STRICT_PLAIN_DEPTH) {
+    return { ok: false, reason: 'exceeds maximum nesting depth' };
+  }
+  if (
+    value === null
+    || value === undefined
+    || typeof value === 'string'
+    || typeof value === 'boolean'
+    || typeof value === 'number'
+  ) {
+    return { ok: true, value };
+  }
+  if (typeof value !== 'object') {
+    return { ok: false, reason: `contains unsupported ${typeof value} value` };
+  }
+  if (seen.has(value)) {
+    return { ok: false, reason: 'contains circular reference' };
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      if (Object.getPrototypeOf(value) !== Array.prototype || Object.hasOwn(value, 'toJSON')) {
+        return { ok: false, reason: 'contains non-plain array' };
+      }
+      const out: unknown[] = [];
+      for (let i = 0; i < value.length; i += 1) {
+        const desc = Object.getOwnPropertyDescriptor(value, i);
+        if (desc && (desc.get || desc.set)) {
+          return { ok: false, reason: 'contains accessor property' };
+        }
+        const elem = cloneStrictPlainValue(value[i], seen, depth + 1);
+        if (!elem.ok) return elem;
+        out.push(elem.value);
+      }
+      return { ok: true, value: out };
+    }
+    const rec = asPlainRecord(value);
+    if (!rec) {
+      return { ok: false, reason: 'contains non-plain object instance' };
+    }
+    const toJsonDesc = Object.getOwnPropertyDescriptor(rec, 'toJSON');
+    if (toJsonDesc && (toJsonDesc.get || toJsonDesc.set || typeof toJsonDesc.value === 'function')) {
+      return { ok: false, reason: 'contains custom toJSON serializer' };
+    }
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(rec)) {
+      if (FORBIDDEN_PLAIN_KEYS.has(key)) {
+        return { ok: false, reason: `contains forbidden key "${key}"` };
+      }
+      const desc = Object.getOwnPropertyDescriptor(rec, key);
+      if (!desc || desc.get || desc.set) {
+        return { ok: false, reason: `contains accessor property "${key}"` };
+      }
+      const child = cloneStrictPlainValue(desc.value, seen, depth + 1);
+      if (!child.ok) return child;
+      out[key] = child.value;
+    }
+    return { ok: true, value: out };
+  } finally {
+    seen.delete(value);
+  }
+}
+
+export function isClaudeRiskEscalation(
+  initialRiskClass: RiskClass,
+  updatedRiskClass: RiskClass,
+): boolean {
+  if (updatedRiskClass === initialRiskClass) return false;
+  if (updatedRiskClass === 'read') return false;
+  if (initialRiskClass === 'admin') return false;
+  return true;
 }
 
 export function extractTargetPathsFromToolInput(toolInput: Record<string, unknown>): string[] {
@@ -156,6 +239,7 @@ export function evaluateClaudeCanUseToolRequest(params: {
 export function validateClaudeUpdatedToolInput(params: {
   readonly toolName: string;
   readonly baseRiskClass: ClaudeBaseRiskClass;
+  readonly initialRiskClass: RiskClass;
   readonly updatedInput: unknown;
   readonly isNonOwnerSession: boolean;
   readonly isPlanMode: boolean;
@@ -168,15 +252,20 @@ export function validateClaudeUpdatedToolInput(params: {
   if (!parsedUpdated) {
     return { ok: false, denyReason: 'Blocked invalid non-object updatedInput' };
   }
+  const clonedUpdated = cloneStrictPlainValue(parsedUpdated, new WeakSet<object>(), 0);
+  if (!clonedUpdated.ok) {
+    return { ok: false, denyReason: `Blocked invalid updatedInput: ${clonedUpdated.reason}` };
+  }
+  const safeUpdated = clonedUpdated.value as Record<string, unknown>;
   const updatedExtracted = extractHarnessApprovalTargets({
     toolName: params.toolName,
     riskClass: params.baseRiskClass,
-    rawInput: parsedUpdated,
+    rawInput: safeUpdated,
   });
   const updatedTargetPaths = [
-    ...new Set([...updatedExtracted.targetPaths, ...extractTargetPathsFromToolInput(parsedUpdated)]),
+    ...new Set([...updatedExtracted.targetPaths, ...extractTargetPathsFromToolInput(safeUpdated)]),
   ];
-  const updatedCarriesWritePayload = hasHarnessWritePayload(parsedUpdated);
+  const updatedCarriesWritePayload = hasHarnessWritePayload(safeUpdated);
   const updatedRiskClass: RiskClass = resolveEffectiveHarnessRiskClass(
     params.baseRiskClass,
     updatedExtracted.commands.length > 0,
@@ -194,13 +283,16 @@ export function validateClaudeUpdatedToolInput(params: {
     riskClass: updatedRiskClass,
     kind: updatedApprovalKind,
     targetPaths: updatedTargetPaths,
-    rawInput: updatedExtracted.normalizedRawInput ?? parsedUpdated,
+    rawInput: updatedExtracted.normalizedRawInput ?? safeUpdated,
     carriesWritePayload: updatedCarriesWritePayload,
   });
   const updatedUnverifiableReason = updatedExtracted.unverifiableReason;
+  const riskEscalated = isClaudeRiskEscalation(params.initialRiskClass, updatedRiskClass);
   const postUpdateHardDeny =
-    (params.isNonOwnerSession && (updatedRiskClass !== 'read' || Boolean(updatedUnverifiableReason)))
-    || (params.isPlanMode && ((updatedRiskClass !== 'read' && updatedRiskClass !== 'exec') || Boolean(updatedUnverifiableReason)))
+    Boolean(updatedUnverifiableReason)
+    || riskEscalated
+    || (params.isNonOwnerSession && updatedRiskClass !== 'read')
+    || (params.isPlanMode && updatedRiskClass !== 'read' && updatedRiskClass !== 'exec')
     || Boolean(updatedRoDenyReason);
 
   if (postUpdateHardDeny) {
@@ -210,9 +302,11 @@ export function validateClaudeUpdatedToolInput(params: {
         ? 'Blocked rewritten tool input: non-owner session is strictly read-only'
         : params.isPlanMode && updatedRiskClass !== 'read' && updatedRiskClass !== 'exec'
           ? 'Blocked rewritten tool input: plan mode is strictly read-only'
-          : (updatedRoDenyReason ?? 'Blocked rewritten tool input by readOnlyWorkspaceRoots');
+          : riskEscalated
+            ? `Blocked rewritten tool input: escalated risk class from "${params.initialRiskClass}" to "${updatedRiskClass}"`
+            : (updatedRoDenyReason ?? 'Blocked rewritten tool input by readOnlyWorkspaceRoots');
     return { ok: false, denyReason };
   }
 
-  return { ok: true, effectiveToolInput: parsedUpdated };
+  return { ok: true, effectiveToolInput: safeUpdated };
 }

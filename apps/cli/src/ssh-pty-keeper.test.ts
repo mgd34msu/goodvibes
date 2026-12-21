@@ -201,7 +201,10 @@ describe('Persistent Detached Remote SSH PTY Keeper', () => {
     );
 
     await waitUntil(
-      () => liveChunks.join('').includes('AFTER_RECONNECT_MARKER'),
+      () => {
+        const joined = liveChunks.join('');
+        return joined.includes('AFTER_RECONNECT_MARKER') && joined.includes('[REDACTED');
+      },
       'live streamed PTY output after reconnect',
     );
     const streamedText = liveChunks.join('');

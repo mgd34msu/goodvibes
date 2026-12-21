@@ -341,12 +341,14 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
           };
         },
       };
+      const budgetDataDir = join(dir, 'budget-check');
+      mkdirSync(budgetDataDir, { recursive: true });
       let budgetOkOut = '';
       expect(await runCli({
         argv: ['run', 'check budget', '--standalone', '--output=json', '--max-budget-usd=0.50'],
         cwd: dir,
         stdout: (s) => { budgetOkOut += s; },
-        standaloneDaemonOptions: { dataDir: dir, customDrivers: [multiUsageDriver] },
+        standaloneDaemonOptions: { dataDir: budgetDataDir, customDrivers: [multiUsageDriver] },
       })).toBe(0);
       expect(JSON.parse(budgetOkOut).stopReason).toBe('completed');
     } finally {

@@ -2423,6 +2423,112 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   /**
+   * Plugin-scoped persistent key-value storage (`plugin_kv_storage`) with strict
+   * per-plugin namespace isolation and key/byte quotas.
+   */
+  getPluginKv(pluginId: string, key: string): unknown {
+    if (this.closed) return undefined;
+    const pid = validatePluginKvId(pluginId);
+    const k = validatePluginKvKey(key);
+    const row = this.db.query<{ value_json: string }, [string, string]>(
+      'SELECT value_json FROM plugin_kv_storage WHERE plugin_id = ? AND key = ?',
+    ).get(pid, k);
+    if (!row) return undefined;
+    try {
+      return JSON.parse(row.value_json) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+
+  setPluginKv(pluginId: string, key: string, value: unknown, now = Date.now()): void {
+    if (this.closed) throw new Error('EventSink is closed');
+    const pid = validatePluginKvId(pluginId);
+    const k = validatePluginKvKey(key);
+    if (value === undefined) {
+      throw new Error('Plugin storage value cannot be undefined (use delete() to remove a key)');
+    }
+    let serialized: string;
+    try {
+      const json = JSON.stringify(value);
+      if (typeof json !== 'string') {
+        throw new Error('Plugin storage value must be JSON-serializable');
+      }
+      serialized = json;
+    } catch (err) {
+      throw new Error(`Plugin storage value must be JSON-serializable: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const sizeBytes = Buffer.byteLength(serialized, 'utf8');
+    if (sizeBytes > MAX_PLUGIN_KV_VALUE_BYTES) {
+      throw new Error(`Plugin storage value for "${k}" exceeds ${MAX_PLUGIN_KV_VALUE_BYTES} byte limit`);
+    }
+    this.db.transaction(() => {
+      const existing = this.db.query<{ size_bytes: number }, [string, string]>(
+        'SELECT size_bytes FROM plugin_kv_storage WHERE plugin_id = ? AND key = ?',
+      ).get(pid, k);
+      const stats = this.db.query<{ cnt: number; total_bytes: number | null }, [string]>(
+        'SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_bytes FROM plugin_kv_storage WHERE plugin_id = ?',
+      ).get(pid);
+      const currentCount = stats?.cnt ?? 0;
+      const currentTotal = stats?.total_bytes ?? 0;
+      const prevBytes = existing?.size_bytes ?? 0;
+      if (!existing && currentCount >= MAX_PLUGIN_KV_KEYS_PER_PLUGIN) {
+        throw new Error(
+          `Plugin "${pid}" exceeded maximum storage key limit (${MAX_PLUGIN_KV_KEYS_PER_PLUGIN} keys)`,
+        );
+      }
+      const nextTotal = currentTotal - prevBytes + sizeBytes;
+      if (nextTotal > MAX_PLUGIN_KV_TOTAL_BYTES_PER_PLUGIN) {
+        throw new Error(
+          `Plugin "${pid}" exceeded maximum total storage quota (${MAX_PLUGIN_KV_TOTAL_BYTES_PER_PLUGIN} bytes)`,
+        );
+      }
+      this.db.query(
+        `INSERT INTO plugin_kv_storage (plugin_id, key, value_json, size_bytes, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(plugin_id, key) DO UPDATE SET
+           value_json = excluded.value_json,
+           size_bytes = excluded.size_bytes,
+           updated_at = excluded.updated_at`,
+      ).run(pid, k, serialized, sizeBytes, Math.floor(now));
+    })();
+  }
+
+  deletePluginKv(pluginId: string, key: string): boolean {
+    if (this.closed) return false;
+    const pid = validatePluginKvId(pluginId);
+    const k = validatePluginKvKey(key);
+    const res = this.db.query(
+      'DELETE FROM plugin_kv_storage WHERE plugin_id = ? AND key = ?',
+    ).run(pid, k);
+    return res.changes > 0;
+  }
+
+  listPluginKvKeys(pluginId: string, prefix?: string): string[] {
+    if (this.closed) return [];
+    const pid = validatePluginKvId(pluginId);
+    if (prefix !== undefined) {
+      if (typeof prefix !== 'string' || prefix.includes('\0') || prefix.length > MAX_PLUGIN_KV_KEY_CHARS) {
+        throw new Error(`Plugin storage key prefix must be a string <= ${MAX_PLUGIN_KV_KEY_CHARS} chars without NUL bytes`);
+      }
+    }
+    const rows = this.db.query<{ key: string }, [string]>(
+      'SELECT key FROM plugin_kv_storage WHERE plugin_id = ? ORDER BY key ASC',
+    ).all(pid);
+    if (prefix && prefix.length > 0) {
+      return rows.map((r) => r.key).filter((k) => k.startsWith(prefix));
+    }
+    return rows.map((r) => r.key);
+  }
+
+  clearPluginKv(pluginId: string): number {
+    if (this.closed) return 0;
+    const pid = validatePluginKvId(pluginId);
+    const res = this.db.query('DELETE FROM plugin_kv_storage WHERE plugin_id = ?').run(pid);
+    return res.changes;
+  }
+
+  /**
    * Off-main-thread WAL async session detail lookup (falls back cleanly to sync on `:memory:` or non-WAL mounts).
    * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
    */
@@ -2440,6 +2546,34 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       return this.getSessionDetail(sessionId);
     }
   }
+}
+
+export const MAX_PLUGIN_KV_KEY_CHARS = 256;
+export const MAX_PLUGIN_KV_VALUE_BYTES = 64 * 1024;
+export const MAX_PLUGIN_KV_KEYS_PER_PLUGIN = 500;
+export const MAX_PLUGIN_KV_TOTAL_BYTES_PER_PLUGIN = 2 * 1024 * 1024;
+
+export interface PluginKvStore {
+  get(pluginId: string, key: string): unknown;
+  set(pluginId: string, key: string, value: unknown): void;
+  delete(pluginId: string, key: string): boolean;
+  list(pluginId: string, prefix?: string): string[];
+  clear(pluginId: string): number;
+}
+
+function validatePluginKvId(pluginId: string): string {
+  const trimmed = typeof pluginId === 'string' ? pluginId.trim() : '';
+  if (!trimmed || trimmed.length > 128 || /[\0\r\n]/.test(trimmed)) {
+    throw new Error('Plugin storage requires a valid non-empty pluginId (<= 128 chars)');
+  }
+  return trimmed;
+}
+
+function validatePluginKvKey(key: string): string {
+  if (typeof key !== 'string' || key.length === 0 || key.length > MAX_PLUGIN_KV_KEY_CHARS || key.includes('\0')) {
+    throw new Error(`Plugin storage key must be a non-empty string <= ${MAX_PLUGIN_KV_KEY_CHARS} chars without NUL bytes`);
+  }
+  return key;
 }
 
 export type ExternalProtocolRunKind = 'run' | 'a2a';

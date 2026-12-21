@@ -696,6 +696,9 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         ...(effectiveKind !== undefined ? { kind: effectiveKind } : {}),
         trustStore,
       });
+      if (removed && (effectiveKind === undefined || effectiveKind === 'plugin')) {
+        pluginHost.clearPluginStorage(targetId);
+      }
       const plugins = await pluginHost.reload();
       if (removed) {
         emitPluginChangedEvent(daemon, 'uninstall', targetId);

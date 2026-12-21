@@ -11,12 +11,7 @@ import {
 import { assertProviderDriverCompatible } from '@goodvibes/driver-core';
 import { HOSTED_BASE_URL } from '@goodvibes/judgment';
 import type { EventSink, ModuleRegistry, SessionEngine } from '@goodvibes/kernel';
-import {
-  assertNoRawSecretInReplica,
-  classifyConfigPath,
-  isEffectivelyRevoked,
-  type ClusterService,
-} from '@goodvibes/mod-cluster';
+import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { PolicyGate } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
@@ -131,11 +126,12 @@ export function createDaemonAuthoritySync(deps: {
   const syncClusterSetting = (key: string, value: unknown | undefined): void => {
     if (isApplyingClusterState) return;
     const cluster = live.clusterService;
-    if (!cluster || !cluster.group.getStatus().inGroup) return;
-    if (!classifyConfigPath(key).replicate) return;
+    const clusterRt = live.optInRuntimes.cluster;
+    if (!cluster || !clusterRt || !cluster.group.getStatus().inGroup) return;
+    if (!clusterRt.classifyConfigPath(key).replicate) return;
     if (value !== undefined) {
       try {
-        assertNoRawSecretInReplica(key, value);
+        clusterRt.assertNoRawSecretInReplica(key, value);
       } catch {
         return;
       }
@@ -462,7 +458,7 @@ export function createDaemonAuthoritySync(deps: {
         ) {
           continue;
         }
-        if (!classifyConfigPath(entry.path).replicate) continue;
+        if (!live.optInRuntimes.cluster?.classifyConfigPath(entry.path).replicate) continue;
 
         if (entry.path === 'drivers.default') {
           if (entry.deleted) {
@@ -786,14 +782,15 @@ export function createDaemonAuthoritySync(deps: {
 
       // 3. Apply replicated authority revocations for paired devices and SSO/OIDC users
       const doc = cluster.group.getAuthorityDocument();
-      if (doc) {
+      const clusterRt = live.optInRuntimes.cluster;
+      if (doc && clusterRt) {
         for (const entry of Object.values(doc.entries)) {
-          if (entry.kind === 'user' && isEffectivelyRevoked(doc, 'user', entry.id)) {
+          if (entry.kind === 'user' && clusterRt.isEffectivelyRevoked(doc, 'user', entry.id)) {
             auth.revokePrincipalSessions(`user:${entry.id}`);
             continue;
           }
           if (entry.kind !== 'device-token' || !live.remoteAccessService) continue;
-          if (isEffectivelyRevoked(doc, 'device-token', entry.id)) {
+          if (clusterRt.isEffectivelyRevoked(doc, 'device-token', entry.id)) {
             if (live.remoteAccessService.isDeviceActive(entry.id)) {
               try {
                 live.remoteAccessService.revokeDevice(entry.id);

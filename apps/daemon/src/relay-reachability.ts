@@ -1,17 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { RiskClass } from '@goodvibes/contracts';
 import type { EventSink, ModuleRegistry } from '@goodvibes/kernel';
-import {
-  connectRelayWebSocket,
-  DEFAULT_MAX_TUNNEL_MESSAGE_BYTES,
-  RELAY_VIA_HEADER,
+import type {
+  DaemonLocalResponse,
   RelayReachabilityController,
-  wrapDispatchWithStepUp,
-  type DaemonLocalResponse,
-  type RelaySocket,
-  type RemoteAccessService,
-  type StepUpMethodFacts,
+  RelaySocket,
+  RemoteAccessService,
+  StepUpMethodFacts,
 } from '@goodvibes/mod-remote-access';
+import { DEFAULT_MAX_TUNNEL_MESSAGE_BYTES, RELAY_VIA_HEADER } from './opt-in-ports.ts';
 import type { ManagedPolicy } from '@goodvibes/policy';
 import {
   authorizePrincipalSessionScope,
@@ -339,7 +336,12 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
       return auth.resolveStepUpWebAuthnExpectations(boundPort, validatedOrigin);
     };
 
-    const controller: RelayReachabilityController = new RelayReachabilityController({
+    const remoteAccessRt = live.optInRuntimes.remoteAccess;
+    if (!remoteAccessRt) {
+      throw new Error('mod-remote-access runtime port is not loaded');
+    }
+
+    const controller: RelayReachabilityController = new remoteAccessRt.RelayReachabilityController({
       config: () => {
         const lbl = sink.getSetting<unknown>('remote.relayLabel', null);
         return {
@@ -356,7 +358,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
         && live.remoteAccessService === svc,
       identityStore: svc.relayIdentity,
       openSocket: relayOpenSocket
-        ?? ((wsUrl, opts) => connectRelayWebSocket(wsUrl, {
+        ?? ((wsUrl, opts) => remoteAccessRt.connectRelayWebSocket(wsUrl, {
           allowLoopback: relayAllowLoopback,
           getExtraSecrets: () => secretValuesProvider(),
           ...(opts?.pinnedAddresses !== undefined ? { pinnedAddresses: opts.pinnedAddresses } : {}),
@@ -368,7 +370,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
         return svc.relayCodes.verify(code).valid;
       },
       dispatchLocalRequest: (() => {
-        const stepUpDispatched = wrapDispatchWithStepUp(
+        const stepUpDispatched = remoteAccessRt.wrapDispatchWithStepUp(
           rawLocalDispatch,
           {
             relayEnabled: () => controller.isEnabled(),

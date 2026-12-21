@@ -9,38 +9,27 @@ import type {
   FleetProcessNode,
   FleetRemoteControlPayload,
 } from '@goodvibes/fleet';
-import {
+import type {
   ClusterJobLeaseManager,
-  computeEffectiveSessionPermissionMode,
-  emptyExposureState,
-  emptyTaintState,
-  getWorkerAuthToken,
+  ClusterManagedPolicy,
+  ClusterNodePowerState,
+  ClusterNodeRecord,
+  ClusterService,
+  JobClaimFrame,
+  JobControlAction,
+  JobDeltaFrame,
+  JobResultFrame,
   MemoryReplicationBridge,
-  sendMeshExecutionFrame,
+  ReplicableMemoryStorePort,
   SessionReplicationManager,
-  type ClusterManagedPolicy,
-  type ClusterNodePowerState,
-  type ClusterNodeRecord,
-  type ClusterService,
-  type JobClaimFrame,
-  type JobControlAction,
-  type JobDeltaFrame,
-  type JobResultFrame,
-  type ReplicableMemoryStorePort,
 } from '@goodvibes/mod-cluster';
-import {
-  exportReplicableMemories,
-  ingestReplicatedMemory,
-  ingestReplicatedTombstone,
-  type MemoryModuleHandle,
-} from '@goodvibes/mod-memory';
+import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
 import type { PowerManager } from '@goodvibes/mod-power';
-import {
-  RemoteWorkerDisconnectedError,
-  type WorkflowEngine,
-  type WorkflowRemoteStepExecutor,
-  type WorkflowStepDef,
-  type WorkflowStepRunContext,
+import type {
+  WorkflowEngine,
+  WorkflowRemoteStepExecutor,
+  WorkflowStepDef,
+  WorkflowStepRunContext,
 } from '@goodvibes/mod-workflows';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -335,10 +324,13 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
     memoryBridge = null;
     if (!clusterService || !memoryHandle) return;
     const daemon = getDaemon();
+    const clusterRt = daemon.live.optInRuntimes.cluster;
+    const memoryRt = daemon.live.optInRuntimes.memory;
+    if (!clusterRt || !memoryRt) return;
     const localNodeId = clusterService.group.nodeId;
     const storePort: ReplicableMemoryStorePort = {
       exportReplicableMemories: (sinceLamportRev, opts) =>
-        exportReplicableMemories(daemon.sink.db, sinceLamportRev, {
+        memoryRt.exportReplicableMemories(daemon.sink.db, sinceLamportRev, {
           scopes: opts?.scopes ?? ['global', 'project'],
           defaultOriginNodeId: localNodeId,
           redactionContext: buildDefaultExportRedactionContext({
@@ -347,13 +339,13 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
           }),
         }),
       ingestReplicatedMemory: (entry) =>
-        ingestReplicatedMemory(daemon.sink.db, entry, {
+        memoryRt.ingestReplicatedMemory(daemon.sink.db, entry, {
           extraSecrets: daemon.secretValuesProvider(),
         }),
       ingestReplicatedTombstone: (tombstone) =>
-        ingestReplicatedTombstone(daemon.sink.db, tombstone),
+        memoryRt.ingestReplicatedTombstone(daemon.sink.db, tombstone),
     };
-    memoryBridge = new MemoryReplicationBridge({
+    memoryBridge = new clusterRt.MemoryReplicationBridge({
       store: storePort,
       localNodeId,
       allowedScopes: ['global', 'project'],
@@ -372,11 +364,13 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
     if (!svc) return;
 
     const daemon = getDaemon();
-    jobLeaseManager = new ClusterJobLeaseManager(daemon.sink.db, {
+    const clusterRt = daemon.live.optInRuntimes.cluster;
+    if (!clusterRt) return;
+    jobLeaseManager = new clusterRt.ClusterJobLeaseManager(daemon.sink.db, {
       nowFn: daemon.clockNow,
       getExtraSecrets: daemon.secretValuesProvider,
     });
-    sessionReplication = new SessionReplicationManager({
+    sessionReplication = new clusterRt.SessionReplicationManager({
       localNodeId: svc.group.nodeId,
       localManagedPolicy: toClusterManagedPolicy(daemon),
       nowFn: daemon.clockNow,
@@ -543,7 +537,9 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
     if (callerCeiling) {
       jobCeiling = intersectPermissionModes(jobCeiling, callerCeiling);
     }
-    const { effectiveMode } = computeEffectiveSessionPermissionMode({
+    const clusterRt = daemon.live.optInRuntimes.cluster;
+    if (!clusterRt) return null;
+    const { effectiveMode } = clusterRt.computeEffectiveSessionPermissionMode({
       workerMode: hostMode,
       jobCeiling,
       originPolicy: toClusterManagedPolicy(daemon),
@@ -624,7 +620,7 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
     };
     const inGroup = clusterService.group.getStatus().inGroup;
     if (inGroup) {
-      sendMeshExecutionFrame(clusterService.group, claimFrame, targetNode.id);
+      clusterRt.sendMeshExecutionFrame(clusterService.group, claimFrame, targetNode.id);
     }
 
     if (sessionReplication) {
@@ -642,7 +638,7 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
               entries: childExposures.map((e) => ({ surface: e.surface, origin: e.origin, at: e.at })),
               incomplete: childExposureIncomplete,
             }
-          : emptyExposureState(),
+          : clusterRt.emptyExposureState(),
         taintLedger: childTaintSources.length > 0 || daemon.policy.taintLedger.isIncomplete(child.id)
           ? {
               sources: childTaintSources.map((s) => ({
@@ -654,7 +650,7 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
               })),
               incomplete: daemon.policy.taintLedger.isIncomplete(child.id),
             }
-          : emptyTaintState(),
+          : clusterRt.emptyTaintState(),
         lastEventSeq: daemon.sink.getCurrentSeq(),
       });
       if (inGroup) {
@@ -721,10 +717,15 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
       };
     },
     executeRemoteStep: async ({ runId, step, nodeId, fencingToken, priorOutputs, signal }) => {
-      if (!clusterService || !jobLeaseManager) {
-        throw new RemoteWorkerDisconnectedError(nodeId, fencingToken, 'mod-cluster is unavailable');
-      }
       const daemon = getDaemon();
+      const makeDisconnectError = (nId: string, token: number, msg: string): Error => {
+        const Ctor = daemon.live.optInRuntimes.workflows?.RemoteWorkerDisconnectedError;
+        return Ctor ? new Ctor(nId, token, msg) : new Error(msg);
+      };
+      const clusterRt = daemon.live.optInRuntimes.cluster;
+      if (!clusterService || !jobLeaseManager || !clusterRt) {
+        throw makeDisconnectError(nodeId, fencingToken, 'mod-cluster is unavailable');
+      }
       const jobId = `wf_${runId}_${step.id}_${fencingToken}`;
       const ownerNodeId = clusterService.group.nodeId;
       const lease = jobLeaseManager.claimJob({
@@ -735,7 +736,7 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
         minFencingEpoch: fencingToken,
       });
 
-      const workerToken = getWorkerAuthToken(
+      const workerToken = clusterRt.getWorkerAuthToken(
         {
           get: (k) => daemon.secrets.get(k) ?? null,
           set: () => { throw new Error('Read-only worker secret adapter'); },
@@ -747,7 +748,7 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
       if (workerToken) {
         const claimedNode = clusterService.coordinator.listNodes().find((n) => n.id === nodeId);
         if (!claimedNode || !isClusterNodeAwake(claimedNode)) {
-          throw new RemoteWorkerDisconnectedError(
+          throw makeDisconnectError(
             nodeId,
             lease.fencingEpoch,
             `Claimed cluster worker node "${nodeId}" is offline or unavailable`,
@@ -813,12 +814,12 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
             : JSON.stringify(resultPayload ?? '');
         } catch (err) {
           const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), errorSecrets);
-          throw new RemoteWorkerDisconnectedError(nodeId, lease.fencingEpoch, safeMsg);
+          throw makeDisconnectError(nodeId, lease.fencingEpoch, safeMsg);
         }
       }
 
       if (!clusterService.group.getStatus().inGroup) {
-        throw new RemoteWorkerDisconnectedError(
+        throw makeDisconnectError(
           nodeId,
           lease.fencingEpoch,
           'Cluster node is not in an active mesh group',
@@ -837,7 +838,7 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
           if (frame.ok) {
             resolveStep(typeof frame.result === 'string' ? frame.result : JSON.stringify(frame.result ?? ''));
           } else {
-            rejectStep(new RemoteWorkerDisconnectedError(nodeId, lease.fencingEpoch, frame.error ?? 'remote step failed'));
+            rejectStep(makeDisconnectError(nodeId, lease.fencingEpoch, frame.error ?? 'remote step failed'));
           }
         });
         const onAbort = (): void => {
@@ -850,7 +851,7 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
         };
         signal?.addEventListener('abort', onAbort, { once: true });
 
-        sendMeshExecutionFrame(
+        clusterRt.sendMeshExecutionFrame(
           clusterService!.group,
           {
             kind: 'job.claim',

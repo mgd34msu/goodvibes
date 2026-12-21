@@ -2,11 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { compactWireIds } from '@goodvibes/client-runtime';
 import type { RiskClass } from '@goodvibes/contracts';
 import { WebSocketOutbox } from '@goodvibes/kernel';
+import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import {
   callNeedsStepUp,
   describeStepUpRefusal,
-  type RemoteAccessService,
-} from '@goodvibes/mod-remote-access';
+} from '../opt-in-ports.ts';
 import {
   authorizePrincipalSessionScope,
   isOwnerPrincipal,

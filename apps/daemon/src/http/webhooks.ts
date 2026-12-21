@@ -1,7 +1,7 @@
 import type { ModuleHttpRequest } from '@goodvibes/contracts';
 import { parseGitHubWebhookEvent } from '@goodvibes/forge-github';
 import type { CiCheckRun } from '@goodvibes/mod-ci-watch';
-import { isMutatingMethod, STEP_UP_ASSERTION_HEADER } from '@goodvibes/mod-remote-access';
+import { isMutatingMethod, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { PLUGIN_CHANNEL_WEBHOOK_PREFIX } from '@goodvibes/tools-core';
 import {

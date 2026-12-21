@@ -1,4 +1,5 @@
-import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { builtinModules } from 'node:module';
 import { dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { Lang, parse as parseAstGrep, type SgNode } from '@ast-grep/napi';
 import ts from 'typescript';
@@ -22,6 +23,70 @@ import {
 const VIRTUAL_PLUGIN_ROOT = '/plugin';
 export const VIRTUAL_PLUGIN_SDK_SPECIFIER = '@goodvibes/plugin-sdk';
 const VIRTUAL_PLUGIN_SDK_NAMESPACE = 'goodvibes-plugin-sdk';
+export const MAX_BUNDLED_NPM_FILES = 250;
+export const MAX_BUNDLED_NPM_BYTES = 4 * 1024 * 1024;
+
+export interface BundleLimitedPluginOptions {
+  readonly snapshot?: CapturedPluginDirectorySnapshot | undefined;
+  /**
+   * Opt-in (default `false`): resolve bare npm package specifiers strictly inside
+   * canonical `<pluginDir>/node_modules/` with zero upward directory walking,
+   * symlink-escape rejection, Node/Bun built-in & native addon blocking, triple-parser
+   * macro validation on every transitive file, and fail-closed file/byte caps.
+   */
+  readonly bundleNpm?: boolean | undefined;
+  /** Optional lower cap on bundled file count (clamped to `MAX_BUNDLED_NPM_FILES`). */
+  readonly maxBundledFiles?: number | undefined;
+  /** Optional lower cap on bundled output bytes (clamped to `MAX_BUNDLED_NPM_BYTES`). */
+  readonly maxBundledBytes?: number | undefined;
+}
+
+const NODE_AND_BUN_BUILTIN_MODULES: ReadonlySet<string> = new Set([
+  'bun',
+  ...builtinModules.flatMap((m) => (m.startsWith('node:') ? [m, m.slice(5)] : [m, `node:${m}`])),
+]);
+
+const NATIVE_ADDON_EXTENSIONS = new Set(['.node', '.wasm']);
+
+const NPM_PROBE_EXTENSION_ORDER = [
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.json',
+  '.ts',
+  '.mts',
+  '.cts',
+  '.jsx',
+  '.tsx',
+] as const;
+
+function isDisallowedBuiltinSpecifier(specifier: string): boolean {
+  if (specifier === 'bun' || specifier.startsWith('node:') || specifier.startsWith('bun:')) {
+    return true;
+  }
+  if (NODE_AND_BUN_BUILTIN_MODULES.has(specifier)) {
+    return true;
+  }
+  const slashIdx = specifier.indexOf('/');
+  if (slashIdx > 0 && !specifier.startsWith('@')) {
+    const root = specifier.slice(0, slashIdx);
+    if (NODE_AND_BUN_BUILTIN_MODULES.has(root)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function assertNotNativeAddonPath(specifierOrPath: string): void {
+  const lower = specifierOrPath.toLowerCase();
+  for (const ext of NATIVE_ADDON_EXTENSIONS) {
+    if (lower.endsWith(ext)) {
+      throw new Error(
+        `Sandboxed plugin import refused: native/WASM addon "${specifierOrPath}" is not allowed.`,
+      );
+    }
+  }
+}
 
 /**
  * Frozen, immutable, host-supplied virtual module injected into QuickJS-WASM plugin bundles
@@ -62,6 +127,17 @@ function isConfinedWithin(rootReal: string, candidateReal: string): boolean {
   return rel === '' || !escapesRelativePath(rel);
 }
 
+function isStrictlyInside(rootReal: string, candidateReal: string): boolean {
+  const rel = relative(rootReal, candidateReal);
+  return rel.length > 0 && !escapesRelativePath(rel);
+}
+
+function hasForbiddenSegment(relPath: string): boolean {
+  return relPath
+    .split(sep)
+    .some((seg) => seg.toLowerCase() === '.git' || seg.toLowerCase() === '.bundle-grant.json');
+}
+
 function assertNoSymlinksAlongPath(rootReal: string, targetPath: string): string {
   const rel = relative(rootReal, targetPath);
   if (escapesRelativePath(rel)) {
@@ -86,6 +162,7 @@ function assertNoSymlinksAlongPath(rootReal: string, targetPath: string): string
 }
 
 function resolveRelativeImport(rootReal: string, importerReal: string, specifier: string): string {
+  assertNotNativeAddonPath(specifier);
   if (!specifier.startsWith('./') && !specifier.startsWith('../')) {
     throw new Error(`Sandboxed plugin import refused: non-relative specifier "${specifier}" is not allowed.`);
   }
@@ -560,20 +637,506 @@ function resolveSnapshotRelativeImport(
   throw new Error(`Sandboxed plugin import "${specifier}" could not be resolved inside plugin directory.`);
 }
 
+type PackageExportResolution =
+  | { readonly matched: false }
+  | { readonly matched: true; readonly target: string | null };
+
+function resolveExportConditionNode(node: unknown, depth: number): string | null {
+  if (depth > 8 || node === null || node === undefined) return null;
+  if (typeof node === 'string') return node;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const hit = resolveExportConditionNode(item, depth + 1);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+  if (typeof node !== 'object') return null;
+  const rec = node as Record<string, unknown>;
+  for (const cond of ['browser', 'import', 'module', 'default', 'require']) {
+    if (Object.hasOwn(rec, cond)) {
+      const hit = resolveExportConditionNode(rec[cond], depth + 1);
+      if (hit !== null) return hit;
+    }
+  }
+  return null;
+}
+
+function resolvePackageJsonExport(exportsField: unknown, subpathKey: string): PackageExportResolution {
+  if (exportsField === undefined) return { matched: false };
+  if (exportsField === null) return { matched: true, target: null };
+  if (typeof exportsField === 'string') {
+    return subpathKey === '.'
+      ? { matched: true, target: exportsField }
+      : { matched: true, target: null };
+  }
+  if (Array.isArray(exportsField)) {
+    if (subpathKey !== '.') return { matched: true, target: null };
+    return { matched: true, target: resolveExportConditionNode(exportsField, 1) };
+  }
+  if (typeof exportsField !== 'object') return { matched: false };
+  const rec = exportsField as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  const hasSubpathKeys = keys.some((k) => k === '.' || k.startsWith('./'));
+
+  if (!hasSubpathKeys) {
+    if (subpathKey !== '.') return { matched: true, target: null };
+    return { matched: true, target: resolveExportConditionNode(rec, 1) };
+  }
+
+  if (Object.hasOwn(rec, subpathKey)) {
+    const val = rec[subpathKey];
+    if (val === null) return { matched: true, target: null };
+    return { matched: true, target: resolveExportConditionNode(val, 1) };
+  }
+
+  let bestPattern: { readonly key: string; readonly prefixLen: number; readonly matchedPart: string } | null = null;
+  for (const key of keys) {
+    const starIdx = key.indexOf('*');
+    if (starIdx === -1 || key.indexOf('*', starIdx + 1) !== -1) continue;
+    const prefix = key.slice(0, starIdx);
+    const suffix = key.slice(starIdx + 1);
+    if (
+      subpathKey.startsWith(prefix)
+      && subpathKey.endsWith(suffix)
+      && subpathKey.length >= prefix.length + suffix.length
+    ) {
+      const matchedPart = subpathKey.slice(prefix.length, subpathKey.length - suffix.length);
+      if (!bestPattern || prefix.length > bestPattern.prefixLen) {
+        bestPattern = { key, prefixLen: prefix.length, matchedPart };
+      }
+    }
+  }
+  if (bestPattern) {
+    const val = rec[bestPattern.key];
+    if (val === null) return { matched: true, target: null };
+    const template = resolveExportConditionNode(val, 1);
+    if (template === null) return { matched: true, target: null };
+    if (
+      bestPattern.matchedPart.includes('..')
+      || bestPattern.matchedPart.includes('\0')
+      || bestPattern.matchedPart.includes('\\')
+    ) {
+      return { matched: true, target: null };
+    }
+    return { matched: true, target: template.replaceAll('*', bestPattern.matchedPart) };
+  }
+
+  return { matched: true, target: null };
+}
+
+function resolvePluginNodeModulesReal(rootReal: string, specifier: string): string {
+  const nmPath = join(rootReal, 'node_modules');
+  let lst;
+  try {
+    lst = lstatSync(nmPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(
+        `Sandboxed plugin npm import "${specifier}" refused: plugin directory has no local "node_modules/" (upward directory resolution is forbidden).`,
+      );
+    }
+    throw err;
+  }
+  if (lst.isSymbolicLink()) {
+    throw new Error('Sandboxed plugin npm import refused: "node_modules" must not be a symbolic link.');
+  }
+  if (!lst.isDirectory()) {
+    throw new Error('Sandboxed plugin npm import refused: "node_modules" is not a directory.');
+  }
+  const nmReal = realpathSync(nmPath);
+  if (!isStrictlyInside(rootReal, nmReal)) {
+    throw new Error('Sandboxed plugin npm import refused: "node_modules" escapes plugin directory.');
+  }
+  return nmReal;
+}
+
+function verifyConfinedNpmFile(
+  rootReal: string,
+  nodeModulesReal: string,
+  allowedRootReal: string,
+  candidatePath: string,
+  specifierLabel: string,
+): string {
+  const logicalRel = relative(rootReal, candidatePath);
+  if (escapesRelativePath(logicalRel) || hasForbiddenSegment(logicalRel)) {
+    throw new Error(
+      `Sandboxed plugin npm import "${specifierLabel}" refused: forbidden path or escape outside plugin node_modules.`,
+    );
+  }
+  const resolved = realpathSync(candidatePath);
+  if (!isStrictlyInside(nodeModulesReal, resolved) || !isStrictlyInside(allowedRootReal, resolved)) {
+    throw new Error(
+      `Sandboxed plugin npm import "${specifierLabel}" refused: symlink or resolved path escapes plugin node_modules confinement.`,
+    );
+  }
+  const resolvedRel = relative(rootReal, resolved);
+  if (hasForbiddenSegment(resolvedRel)) {
+    throw new Error(
+      `Sandboxed plugin npm import "${specifierLabel}" refused: resolved path targets forbidden segment.`,
+    );
+  }
+  const st = lstatSync(resolved);
+  if (!st.isFile()) {
+    throw new Error(
+      `Sandboxed plugin npm import "${specifierLabel}" refused: resolved target is not a regular file.`,
+    );
+  }
+  assertNotNativeAddonPath(resolved);
+  const ext = extname(resolved).toLowerCase();
+  if (!ALLOWED_PLUGIN_EXTENSIONS.has(ext)) {
+    throw new Error(
+      `Sandboxed plugin npm import "${specifierLabel}" refused: unsupported extension "${ext}".`,
+    );
+  }
+  return resolved;
+}
+
+function probeConfinedNpmFile(
+  rootReal: string,
+  nodeModulesReal: string,
+  allowedRootReal: string,
+  basePath: string,
+  specifierLabel: string,
+): string | null {
+  const absBase = resolve(basePath);
+  if (!isConfinedWithin(allowedRootReal, absBase) || !isConfinedWithin(nodeModulesReal, absBase)) {
+    throw new Error(
+      `Sandboxed plugin npm import "${specifierLabel}" refused: target path escapes confined package directory.`,
+    );
+  }
+  assertNotNativeAddonPath(absBase);
+  const baseExt = extname(absBase).toLowerCase();
+  const candidates: string[] = [];
+  if (ALLOWED_PLUGIN_EXTENSIONS.has(baseExt)) {
+    candidates.push(absBase);
+  } else {
+    candidates.push(absBase);
+    for (const ext of NPM_PROBE_EXTENSION_ORDER) {
+      candidates.push(`${absBase}${ext}`);
+    }
+    for (const ext of NPM_PROBE_EXTENSION_ORDER) {
+      candidates.push(join(absBase, `index${ext}`));
+    }
+  }
+
+  for (const cand of candidates) {
+    let lst;
+    try {
+      lst = lstatSync(cand);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+      throw err;
+    }
+    if (lst.isSymbolicLink()) {
+      let targetReal: string;
+      try {
+        targetReal = realpathSync(cand);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          throw new Error(
+            `Sandboxed plugin npm import "${specifierLabel}" refused: broken symlink inside node_modules.`,
+          );
+        }
+        throw err;
+      }
+      if (!isStrictlyInside(nodeModulesReal, targetReal) || !isStrictlyInside(allowedRootReal, targetReal)) {
+        throw new Error(
+          `Sandboxed plugin npm import "${specifierLabel}" refused: symlink escapes plugin node_modules confinement.`,
+        );
+      }
+      const targetStat = lstatSync(targetReal);
+      if (targetStat.isDirectory()) {
+        continue;
+      }
+      return verifyConfinedNpmFile(rootReal, nodeModulesReal, allowedRootReal, cand, specifierLabel);
+    }
+    if (lst.isDirectory()) {
+      continue;
+    }
+    if (lst.isFile()) {
+      return verifyConfinedNpmFile(rootReal, nodeModulesReal, allowedRootReal, cand, specifierLabel);
+    }
+    throw new Error(
+      `Sandboxed plugin npm import "${specifierLabel}" refused: non-regular file encountered.`,
+    );
+  }
+  return null;
+}
+
+function resolvePackageDirEntry(
+  rootReal: string,
+  nodeModulesReal: string,
+  pkgDirReal: string,
+  subpath: string,
+  specifierLabel: string,
+): string | null {
+  const pkgJsonPath = join(pkgDirReal, 'package.json');
+  if (existsSync(pkgJsonPath)) {
+    const pkgJsonReal = verifyConfinedNpmFile(
+      rootReal,
+      nodeModulesReal,
+      pkgDirReal,
+      pkgJsonPath,
+      specifierLabel,
+    );
+    const rawPkg = JSON.parse(
+      readRegularFileNoFollow(pkgJsonReal, MAX_LIMITED_PLUGIN_FILE_BYTES).toString('utf8'),
+    ) as Record<string, unknown>;
+    const subpathKey = subpath ? `./${subpath}` : '.';
+    const exportRes = resolvePackageJsonExport(rawPkg['exports'], subpathKey);
+    if (exportRes.matched) {
+      if (exportRes.target === null) {
+        throw new Error(
+          `Sandboxed plugin npm import "${specifierLabel}" refused: subpath "${subpathKey}" is not exported by package.json.`,
+        );
+      }
+      assertNotNativeAddonPath(exportRes.target);
+      const found = probeConfinedNpmFile(
+        rootReal,
+        nodeModulesReal,
+        pkgDirReal,
+        resolve(pkgDirReal, exportRes.target),
+        specifierLabel,
+      );
+      if (found) return found;
+      throw new Error(
+        `Sandboxed plugin npm import "${specifierLabel}" could not resolve package.json export "${exportRes.target}".`,
+      );
+    }
+    if (!subpath) {
+      const directFields = [rawPkg['browser'], rawPkg['module'], rawPkg['main']];
+      for (const field of directFields) {
+        if (typeof field === 'string' && field.trim()) {
+          const trimmed = field.trim();
+          assertNotNativeAddonPath(trimmed);
+          const found = probeConfinedNpmFile(
+            rootReal,
+            nodeModulesReal,
+            pkgDirReal,
+            resolve(pkgDirReal, trimmed),
+            specifierLabel,
+          );
+          if (found) return found;
+        }
+      }
+    }
+  }
+  const fallbackBase = subpath ? resolve(pkgDirReal, subpath) : pkgDirReal;
+  return probeConfinedNpmFile(rootReal, nodeModulesReal, pkgDirReal, fallbackBase, specifierLabel);
+}
+
+function resolveRelativeImportInNodeModules(
+  rootReal: string,
+  nodeModulesReal: string,
+  importerReal: string,
+  specifier: string,
+): string {
+  if (
+    specifier !== '.'
+    && specifier !== '..'
+    && !specifier.startsWith('./')
+    && !specifier.startsWith('../')
+  ) {
+    throw new Error(`Sandboxed plugin npm relative import refused: "${specifier}"`);
+  }
+  if (specifier.includes('\0') || specifier.includes('?') || specifier.includes('#') || specifier.includes('\\')) {
+    throw new Error(`Sandboxed plugin npm import refused: illegal characters in "${specifier}".`);
+  }
+  assertNotNativeAddonPath(specifier);
+  const base = resolve(dirname(importerReal), specifier);
+  if (!isStrictlyInside(nodeModulesReal, base)) {
+    throw new Error(
+      `Sandboxed plugin npm import "${specifier}" refused: relative path escapes plugin node_modules confinement.`,
+    );
+  }
+  try {
+    const st = lstatSync(base);
+    const baseReal = st.isSymbolicLink() ? realpathSync(base) : base;
+    if (!isStrictlyInside(nodeModulesReal, baseReal)) {
+      throw new Error(
+        `Sandboxed plugin npm import "${specifier}" refused: symlink escapes plugin node_modules confinement.`,
+      );
+    }
+    if (lstatSync(baseReal).isDirectory() && existsSync(join(baseReal, 'package.json'))) {
+      const subResolved = resolvePackageDirEntry(rootReal, nodeModulesReal, baseReal, '', specifier);
+      if (subResolved) return subResolved;
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      throw err;
+    }
+  }
+  const found = probeConfinedNpmFile(rootReal, nodeModulesReal, nodeModulesReal, base, specifier);
+  if (!found) {
+    throw new Error(`Sandboxed plugin npm import "${specifier}" could not be resolved inside plugin node_modules.`);
+  }
+  return found;
+}
+
+function resolveBundledNpmImport(
+  rootReal: string,
+  nodeModulesReal: string,
+  importerReal: string,
+  specifier: string,
+): string {
+  if (specifier.includes('\0') || specifier.includes('?') || specifier.includes('#') || specifier.includes('\\')) {
+    throw new Error(`Sandboxed plugin npm import refused: illegal characters in "${specifier}".`);
+  }
+  if (isAbsolute(specifier) || specifier.startsWith('/')) {
+    throw new Error(`Sandboxed plugin npm import refused: absolute path "${specifier}" is not allowed.`);
+  }
+  if (URL_SCHEME_RE.test(specifier) || isDisallowedBuiltinSpecifier(specifier)) {
+    throw new Error(
+      `Sandboxed plugin npm import refused: Node/Bun built-in or URL scheme "${specifier}" is not allowed.`,
+    );
+  }
+  assertNotNativeAddonPath(specifier);
+
+  const parts = specifier.split('/');
+  if (
+    parts.length === 0
+    || parts.some((p) => !p || p === '.' || p === '..' || p.toLowerCase() === '.git' || p.toLowerCase() === '.bundle-grant.json')
+  ) {
+    throw new Error(`Sandboxed plugin npm import refused: unsafe specifier "${specifier}".`);
+  }
+
+  let pkgName: string;
+  let subpath: string;
+  if (specifier.startsWith('@')) {
+    if (parts.length < 2 || parts[0]!.length < 2) {
+      throw new Error(`Sandboxed plugin npm import refused: incomplete scoped package "${specifier}".`);
+    }
+    pkgName = `${parts[0]!}/${parts[1]!}`;
+    subpath = parts.slice(2).join('/');
+  } else {
+    pkgName = parts[0]!;
+    subpath = parts.slice(1).join('/');
+  }
+
+  // Only inspect node_modules strictly within `<pluginDirReal>/node_modules/` — NEVER walk above `pluginDir`.
+  const candidateNmDirs: string[] = [];
+  if (isStrictlyInside(nodeModulesReal, importerReal)) {
+    let curDir = dirname(importerReal);
+    while (isStrictlyInside(nodeModulesReal, curDir)) {
+      candidateNmDirs.push(join(curDir, 'node_modules'));
+      const parent = dirname(curDir);
+      if (parent === curDir) break;
+      curDir = parent;
+    }
+  }
+  candidateNmDirs.push(nodeModulesReal);
+
+  for (const nmDir of candidateNmDirs) {
+    let nmStat;
+    try {
+      nmStat = lstatSync(nmDir);
+    } catch {
+      continue;
+    }
+    if (nmStat.isSymbolicLink()) {
+      throw new Error(`Sandboxed plugin npm import "${specifier}" refused: nested node_modules symlink is not allowed.`);
+    }
+    if (!nmStat.isDirectory()) continue;
+    const nmDirReal = realpathSync(nmDir);
+    if (!isConfinedWithin(nodeModulesReal, nmDirReal)) {
+      throw new Error(`Sandboxed plugin npm import "${specifier}" refused: node_modules escapes confinement.`);
+    }
+
+    if (specifier.startsWith('@')) {
+      const scopeDir = join(nmDirReal, parts[0]!);
+      try {
+        const scopeStat = lstatSync(scopeDir);
+        const scopeReal = scopeStat.isSymbolicLink() ? realpathSync(scopeDir) : scopeDir;
+        if (!isStrictlyInside(nodeModulesReal, scopeReal)) {
+          throw new Error(
+            `Sandboxed plugin npm import "${specifier}" refused: scoped package symlink escapes plugin node_modules.`,
+          );
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw err;
+      }
+    }
+
+    const pkgDir = join(nmDirReal, ...pkgName.split('/'));
+    let pkgLst;
+    try {
+      pkgLst = lstatSync(pkgDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw err;
+    }
+    let pkgDirReal: string;
+    try {
+      pkgDirReal = realpathSync(pkgDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new Error(
+          `Sandboxed plugin npm import "${specifier}" refused: broken symlink for package "${pkgName}".`,
+        );
+      }
+      throw err;
+    }
+    if (!isStrictlyInside(nodeModulesReal, pkgDirReal)) {
+      throw new Error(
+        `Sandboxed plugin npm import "${specifier}" refused: package "${pkgName}" symlink escapes plugin node_modules confinement.`,
+      );
+    }
+    if (hasForbiddenSegment(relative(rootReal, pkgDirReal))) {
+      throw new Error(`Sandboxed plugin npm import "${specifier}" refused: forbidden target path.`);
+    }
+    if (!lstatSync(pkgDirReal).isDirectory()) {
+      if (pkgLst.isFile()) {
+        throw new Error(`Sandboxed plugin npm import "${specifier}" refused: "${pkgName}" is not a package directory.`);
+      }
+      continue;
+    }
+
+    const found = resolvePackageDirEntry(rootReal, nodeModulesReal, pkgDirReal, subpath, specifier);
+    if (found) return found;
+  }
+
+  throw new Error(
+    `Sandboxed plugin npm import "${specifier}" could not be resolved inside "${nodeModulesReal}" (upward node_modules lookup is forbidden).`,
+  );
+}
+
 /**
- * Pre-validate entry and all transitive relative imports inside `pluginDir`, then bundle in-memory
+ * Pre-validate entry and all transitive imports inside `pluginDir`, then bundle in-memory
  * to CommonJS (`target: 'browser'`, `env: 'disable'`) exclusively from the validated source cache
  * using synthetic virtual paths (`/plugin/...`) so host paths are never inlined into plugin bundles.
+ *
+ * By default (`bundleNpm: false`), only relative imports inside `pluginDir` and the virtual
+ * `@goodvibes/plugin-sdk` specifier are allowed. When `bundleNpm: true` is explicitly opted in,
+ * bare npm specifiers are resolved strictly inside canonical `<pluginDir>/node_modules/`.
  */
 export async function bundleLimitedPluginSource(
   pluginDir: string,
   entryRelativePath = 'index.js',
-  options?: { readonly snapshot?: CapturedPluginDirectorySnapshot | undefined },
+  options?: BundleLimitedPluginOptions,
 ): Promise<{ readonly code: string; readonly files: readonly string[] }> {
   const rootReal = realpathSync(resolve(pluginDir));
   const snapshot = options?.snapshot;
+  const bundleNpm = options?.bundleNpm === true;
+  const maxBundledFiles = Math.max(
+    1,
+    Math.min(Math.floor(options?.maxBundledFiles ?? MAX_BUNDLED_NPM_FILES), MAX_BUNDLED_NPM_FILES),
+  );
+  const maxBundledBytes = Math.max(
+    1,
+    Math.min(Math.floor(options?.maxBundledBytes ?? MAX_BUNDLED_NPM_BYTES), MAX_BUNDLED_NPM_BYTES),
+  );
+
   if (snapshot && resolve(snapshot.rootRealpath) !== resolve(rootReal)) {
     throw new Error('Captured plugin snapshot root does not match plugin directory.');
+  }
+  if (bundleNpm && snapshot) {
+    throw new Error(
+      'Sandboxed plugin bundler refused: bundleNpm cannot be combined with a verified directory snapshot.',
+    );
   }
 
   const normEntry = posix.normalize(entryRelativePath.replaceAll('\\', '/')).replace(/^\.\//, '');
@@ -599,6 +1162,41 @@ export async function bundleLimitedPluginSource(
   const toVirtualPath = (relPosix: string): string => `${VIRTUAL_PLUGIN_ROOT}/${relPosix}`;
   const fromVirtualPath = (vPath: string): string =>
     vPath.startsWith(`${VIRTUAL_PLUGIN_ROOT}/`) ? vPath.slice(VIRTUAL_PLUGIN_ROOT.length + 1) : vPath;
+
+  let cachedNodeModulesReal: string | undefined;
+  const getNodeModulesReal = (specifier: string): string => {
+    if (!cachedNodeModulesReal) {
+      cachedNodeModulesReal = resolvePluginNodeModulesReal(rootReal, specifier);
+    }
+    return cachedNodeModulesReal;
+  };
+
+  const resolveDiskImport = (importerReal: string, specifier: string): string => {
+    if (!bundleNpm) {
+      return resolveRelativeImport(rootReal, importerReal, specifier);
+    }
+    assertNotNativeAddonPath(specifier);
+    if (URL_SCHEME_RE.test(specifier) || isDisallowedBuiltinSpecifier(specifier)) {
+      throw new Error(
+        `Sandboxed plugin import refused: disallowed Node/Bun built-in or URL scheme "${specifier}".`,
+      );
+    }
+    const isRelative =
+      specifier.startsWith('./')
+      || specifier.startsWith('../')
+      || specifier === '.'
+      || specifier === '..';
+    const importerInNodeModules =
+      cachedNodeModulesReal !== undefined && isStrictlyInside(cachedNodeModulesReal, importerReal);
+    if (isRelative) {
+      if (importerInNodeModules) {
+        return resolveRelativeImportInNodeModules(rootReal, cachedNodeModulesReal!, importerReal, specifier);
+      }
+      return resolveRelativeImport(rootReal, importerReal, specifier);
+    }
+    const nmReal = getNodeModulesReal(specifier);
+    return resolveBundledNpmImport(rootReal, nmReal, importerReal, specifier);
+  };
 
   if (snapshot) {
     if (!Object.hasOwn(snapshot.files, normEntry)) {
@@ -649,11 +1247,16 @@ export async function bundleLimitedPluginSource(
       const relPosix = relative(rootReal, file).split(sep).join('/');
       const vPath = toVirtualPath(relPosix);
       if (virtualSourceCache.has(vPath)) continue;
+      if (bundleNpm && virtualSourceCache.size >= maxBundledFiles) {
+        throw new Error(
+          `Sandboxed plugin npm bundle refused: exceeded maximum bundled file count (${maxBundledFiles} files).`,
+        );
+      }
       const bytes = readRegularFileNoFollow(file, MAX_LIMITED_PLUGIN_FILE_BYTES);
       const source = bytes.toString('utf8');
       const ext = extname(file).toLowerCase();
       if (ext !== '.json') {
-        // AST-validate BEFORE Bun.Transpiler or Bun.build ever sees untrusted plugin source.
+        // Triple-parser macro guard BEFORE Bun.Transpiler or Bun.build ever sees untrusted source (including every node_modules file).
         assertNoPluginImportMacros(source, ext, relPosix);
       }
       virtualSourceCache.set(vPath, source);
@@ -669,7 +1272,7 @@ export async function bundleLimitedPluginSource(
       const imports = transpiler.scanImports(source);
       for (const imp of imports) {
         if (imp.path === VIRTUAL_PLUGIN_SDK_SPECIFIER) continue;
-        const target = resolveRelativeImport(rootReal, file, imp.path);
+        const target = resolveDiskImport(file, imp.path);
         const targetRel = relative(rootReal, target).split(sep).join('/');
         if (!virtualSourceCache.has(toVirtualPath(targetRel))) queue.push(target);
       }
@@ -688,70 +1291,97 @@ export async function bundleLimitedPluginSource(
       return toVirtualPath(resolveSnapshotRelativeImport(snapshot, importerRel, specifier));
     }
     const importerReal = resolve(rootReal, importerRel);
-    const resolvedReal = resolveRelativeImport(rootReal, importerReal, specifier);
+    const resolvedReal = resolveDiskImport(importerReal, specifier);
     const resolvedRel = relative(rootReal, resolvedReal).split(sep).join('/');
     return toVirtualPath(resolvedRel);
   };
 
-  const built = await Bun.build({
-    entrypoints: [virtualEntry],
-    files: virtualFilesMap,
-    format: 'cjs',
-    target: 'browser',
-    env: 'disable',
-    plugins: [
-      {
-        name: 'goodvibes-confined-plugin-cache',
-        setup(build) {
-          build.onResolve({ filter: /.*/ }, (args) => {
-            if ((args.kind as string) === 'macro') {
-              throw new Error(`Sandboxed plugin import macro refused: "${args.path}"`);
-            }
-            if (args.path === VIRTUAL_PLUGIN_SDK_SPECIFIER) {
-              return { path: VIRTUAL_PLUGIN_SDK_SPECIFIER, namespace: VIRTUAL_PLUGIN_SDK_NAMESPACE };
-            }
-            if (args.path === virtualEntry) {
-              return { path: virtualEntry, namespace: 'confined' };
-            }
-            if (args.path === 'bun' || URL_SCHEME_RE.test(args.path)) {
-              throw new Error(`Sandboxed plugin import refused: disallowed scheme or builtin "${args.path}".`);
-            }
-            const importer = args.importer || virtualEntry;
-            const resolved = resolveVirtualImport(importer, args.path);
-            return { path: resolved, namespace: 'confined' };
-          });
-          build.onLoad({ filter: /.*/, namespace: VIRTUAL_PLUGIN_SDK_NAMESPACE }, (args) => {
-            if (args.path !== VIRTUAL_PLUGIN_SDK_SPECIFIER) {
-              throw new Error(`Refused unexpected virtual plugin SDK path: "${args.path}"`);
-            }
-            return {
-              contents: VIRTUAL_PLUGIN_SDK_SOURCE,
-              loader: 'js',
-            };
-          });
-          build.onLoad({ filter: /.*/, namespace: 'confined' }, (args) => {
-            const contents = virtualSourceCache.get(args.path);
-            if (contents === undefined || !validatedVirtualFiles.has(args.path)) {
-              throw new Error(`Unvalidated plugin source requested: "${args.path}"`);
-            }
-            const ext = posix.extname(args.path).toLowerCase();
-            return {
-              contents,
-              loader: ext === '.json' ? 'json' : loaderForExt(ext),
-            };
-          });
-          build.onLoad({ filter: /.*/ }, (args) => {
-            throw new Error(`Sandboxed plugin refused unconfined module load: "${args.path}"`);
-          });
+  let pluginRejection: Error | undefined;
+  const captureReject = (err: unknown): never => {
+    const error = err instanceof Error ? err : new Error(String(err));
+    if (!pluginRejection) pluginRejection = error;
+    throw error;
+  };
+
+  let built: Awaited<ReturnType<typeof Bun.build>>;
+  try {
+    built = await Bun.build({
+      entrypoints: [virtualEntry],
+      files: virtualFilesMap,
+      format: 'cjs',
+      target: 'browser',
+      env: 'disable',
+      plugins: [
+        {
+          name: 'goodvibes-confined-plugin-cache',
+          setup(build) {
+            build.onResolve({ filter: /.*/ }, (args) => {
+              try {
+                if ((args.kind as string) === 'macro') {
+                  throw new Error(`Sandboxed plugin import macro refused: "${args.path}"`);
+                }
+                if (args.path === VIRTUAL_PLUGIN_SDK_SPECIFIER) {
+                  return { path: VIRTUAL_PLUGIN_SDK_SPECIFIER, namespace: VIRTUAL_PLUGIN_SDK_NAMESPACE };
+                }
+                if (args.path === virtualEntry) {
+                  return { path: virtualEntry, namespace: 'confined' };
+                }
+                assertNotNativeAddonPath(args.path);
+                if (args.path === 'bun' || URL_SCHEME_RE.test(args.path) || isDisallowedBuiltinSpecifier(args.path)) {
+                  throw new Error(`Sandboxed plugin import refused: disallowed scheme or builtin "${args.path}".`);
+                }
+                const importer = args.importer || virtualEntry;
+                const resolved = resolveVirtualImport(importer, args.path);
+                return { path: resolved, namespace: 'confined' };
+              } catch (err) {
+                return captureReject(err);
+              }
+            });
+            build.onLoad({ filter: /.*/, namespace: VIRTUAL_PLUGIN_SDK_NAMESPACE }, (args) => {
+              if (args.path !== VIRTUAL_PLUGIN_SDK_SPECIFIER) {
+                return captureReject(new Error(`Refused unexpected virtual plugin SDK path: "${args.path}"`));
+              }
+              return {
+                contents: VIRTUAL_PLUGIN_SDK_SOURCE,
+                loader: 'js',
+              };
+            });
+            build.onLoad({ filter: /.*/, namespace: 'confined' }, (args) => {
+              const contents = virtualSourceCache.get(args.path);
+              if (contents === undefined || !validatedVirtualFiles.has(args.path)) {
+                return captureReject(new Error(`Unvalidated plugin source requested: "${args.path}"`));
+              }
+              const ext = posix.extname(args.path).toLowerCase();
+              return {
+                contents,
+                loader: ext === '.json' ? 'json' : loaderForExt(ext),
+              };
+            });
+            build.onLoad({ filter: /.*/ }, (args) => {
+              return captureReject(new Error(`Sandboxed plugin refused unconfined module load: "${args.path}"`));
+            });
+          },
         },
-      },
-    ],
-  });
+      ],
+    });
+  } catch (err) {
+    if (pluginRejection) throw pluginRejection;
+    throw err;
+  }
 
   if (!built.success || built.outputs.length === 0) {
+    if (pluginRejection) throw pluginRejection;
     const msgs = built.logs.map((l) => l.message).join('; ');
     throw new Error(`Failed to bundle sandboxed plugin: ${msgs || 'unknown build error'}`);
   }
   const code = await built.outputs[0]!.text();
+  if (bundleNpm) {
+    const codeBytes = Buffer.byteLength(code, 'utf8');
+    if (codeBytes > maxBundledBytes) {
+      throw new Error(
+        `Sandboxed plugin npm bundle refused: bundled output (${codeBytes} bytes) exceeds maximum size (${maxBundledBytes} bytes).`,
+      );
+    }
+  }
   return { code, files: relPosixList };
 }

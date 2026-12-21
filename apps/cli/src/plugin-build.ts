@@ -8,6 +8,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { builtinModules } from 'node:module';
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import {
   ALLOWED_PLUGIN_EXTENSIONS,
@@ -30,6 +31,42 @@ import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
 export const MAX_PLUGIN_SNAPSHOT_FILE_BYTES = MAX_LIMITED_PLUGIN_FILE_BYTES; // 2 MiB
 export const MAX_PLUGIN_SNAPSHOT_TOTAL_BYTES = 8 * 1024 * 1024; // 8 MiB
+export const MAX_BUNDLED_NPM_FILES = 250;
+export const MAX_BUNDLED_NPM_BYTES = 4 * 1024 * 1024; // 4 MiB
+
+const NODE_AND_BUN_BUILTIN_MODULES: ReadonlySet<string> = new Set([
+  'bun',
+  ...builtinModules.flatMap((m) => (m.startsWith('node:') ? [m, m.slice(5)] : [m, `node:${m}`])),
+]);
+
+const NATIVE_ADDON_EXTENSIONS = new Set(['.node', '.wasm']);
+
+function isDisallowedBuiltinSpecifier(specifier: string): boolean {
+  if (specifier === 'bun' || specifier.startsWith('node:') || specifier.startsWith('bun:')) {
+    return true;
+  }
+  if (NODE_AND_BUN_BUILTIN_MODULES.has(specifier)) {
+    return true;
+  }
+  const slashIdx = specifier.indexOf('/');
+  if (slashIdx > 0 && !specifier.startsWith('@')) {
+    const root = specifier.slice(0, slashIdx);
+    if (NODE_AND_BUN_BUILTIN_MODULES.has(root)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function assertNotNativeAddonSpecifier(specifier: string, contextLabel?: string): void {
+  const lower = specifier.toLowerCase();
+  for (const ext of NATIVE_ADDON_EXTENSIONS) {
+    if (lower.endsWith(ext)) {
+      const suffix = contextLabel ? ` in "${contextLabel}"` : '';
+      throw new Error(`Plugin build refused native/WASM addon import "${specifier}"${suffix}`);
+    }
+  }
+}
 
 const AST_CHECK_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx']);
 const BUILD_SOURCE_EXTENSIONS = new Set([
@@ -77,11 +114,17 @@ export interface PluginBuildResult {
   readonly files: readonly string[];
   readonly bundledBytes: number;
   readonly totalCapturedBytes: number;
+  readonly bundleNpm: boolean;
 }
 
 function isPathInsideOrSame(parentAbs: string, candidateAbs: string): boolean {
   const rel = relative(parentAbs, candidateAbs);
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function isStrictlyInside(parentAbs: string, candidateAbs: string): boolean {
+  const rel = relative(parentAbs, candidateAbs);
+  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel);
 }
 
 function assertNoSymlinksOrNodeModules(rootDir: string): void {
@@ -219,9 +262,10 @@ function assertNoForbiddenBunScanImports(source: string, ext: string, relLabel: 
     if (spec.includes('\0') || spec.includes('?') || spec.includes('#')) {
       throw new Error(`Plugin build refused import with illegal characters "${spec}" in "${relLabel}"`);
     }
-    if (spec === 'bun' || URL_SCHEME_RE.test(spec)) {
+    if (spec === 'bun' || URL_SCHEME_RE.test(spec) || isDisallowedBuiltinSpecifier(spec)) {
       throw new Error(`Plugin build refused disallowed import scheme or builtin "${spec}" in "${relLabel}"`);
     }
+    assertNotNativeAddonSpecifier(spec, relLabel);
     if (isAbsolute(spec) || spec.startsWith('/') || spec.startsWith('\\')) {
       throw new Error(`Plugin build refused absolute import path "${spec}" in "${relLabel}"`);
     }
@@ -451,7 +495,14 @@ function probeConfinedCandidate(
 function resolveExportConditions(node: unknown, depth: number): string | null {
   if (depth > 8 || node === null || node === undefined) return null;
   if (typeof node === 'string') return node;
-  if (typeof node !== 'object' || Array.isArray(node)) return null;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const hit = resolveExportConditions(item, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (typeof node !== 'object') return null;
   const rec = node as Record<string, unknown>;
   for (const cond of ['browser', 'import', 'module', 'default', 'require']) {
     if (Object.hasOwn(rec, cond)) {
@@ -462,26 +513,103 @@ function resolveExportConditions(node: unknown, depth: number): string | null {
   return null;
 }
 
-function resolvePackageJsonExport(exportsField: unknown, subpathKey: string): string | null {
-  if (exportsField === null || exportsField === undefined) return null;
+type BuildPackageExportResolution =
+  | { readonly matched: false }
+  | { readonly matched: true; readonly target: string | null };
+
+function resolvePackageJsonExport(exportsField: unknown, subpathKey: string): BuildPackageExportResolution {
+  if (exportsField === undefined) return { matched: false };
+  if (exportsField === null) return { matched: true, target: null };
   if (typeof exportsField === 'string') {
-    return subpathKey === '.' ? exportsField : null;
+    return subpathKey === '.' ? { matched: true, target: exportsField } : { matched: true, target: null };
   }
-  if (typeof exportsField !== 'object' || Array.isArray(exportsField)) return null;
+  if (Array.isArray(exportsField)) {
+    return subpathKey === '.'
+      ? { matched: true, target: resolveExportConditions(exportsField, 1) }
+      : { matched: true, target: null };
+  }
+  if (typeof exportsField !== 'object') return { matched: false };
   const rec = exportsField as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  const hasSubpathKeys = keys.some((k) => k === '.' || k.startsWith('./'));
+  if (!hasSubpathKeys) {
+    return subpathKey === '.'
+      ? { matched: true, target: resolveExportConditions(rec, 1) }
+      : { matched: true, target: null };
+  }
   if (Object.hasOwn(rec, subpathKey)) {
-    return resolveExportConditions(rec[subpathKey], 1);
+    const val = rec[subpathKey];
+    if (val === null) return { matched: true, target: null };
+    return { matched: true, target: resolveExportConditions(val, 1) };
   }
-  if (subpathKey === '.') {
-    return resolveExportConditions(rec, 1);
+  let bestPattern: { readonly key: string; readonly prefixLen: number; readonly matchedPart: string } | null = null;
+  for (const key of keys) {
+    const starIdx = key.indexOf('*');
+    if (starIdx === -1 || key.indexOf('*', starIdx + 1) !== -1) continue;
+    const prefix = key.slice(0, starIdx);
+    const suffix = key.slice(starIdx + 1);
+    if (
+      subpathKey.startsWith(prefix)
+      && subpathKey.endsWith(suffix)
+      && subpathKey.length >= prefix.length + suffix.length
+    ) {
+      const matchedPart = subpathKey.slice(prefix.length, subpathKey.length - suffix.length);
+      if (!bestPattern || prefix.length > bestPattern.prefixLen) {
+        bestPattern = { key, prefixLen: prefix.length, matchedPart };
+      }
+    }
   }
-  return null;
+  if (bestPattern) {
+    const val = rec[bestPattern.key];
+    if (val === null) return { matched: true, target: null };
+    const template = resolveExportConditions(val, 1);
+    if (!template || bestPattern.matchedPart.includes('..') || bestPattern.matchedPart.includes('\0') || bestPattern.matchedPart.includes('\\')) {
+      return { matched: true, target: null };
+    }
+    return { matched: true, target: template.replaceAll('*', bestPattern.matchedPart) };
+  }
+  return { matched: true, target: null };
 }
 
-function resolveConfinedBareImport(srcReal: string, importerReal: string, specifier: string): string {
+function resolvePluginNodeModulesReal(srcReal: string, specifier: string): string {
+  const nmPath = join(srcReal, 'node_modules');
+  let lst;
+  try {
+    lst = lstatSync(nmPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(
+        `Plugin build could not resolve bare import "${specifier}": "${nmPath}" does not exist (upward node_modules lookup is forbidden).`,
+      );
+    }
+    throw err;
+  }
+  if (lst.isSymbolicLink()) {
+    throw new Error('Plugin build refused symbolic link at "node_modules".');
+  }
+  if (!lst.isDirectory()) {
+    throw new Error('Plugin build refused non-directory "node_modules".');
+  }
+  const nmReal = realpathSync(nmPath);
+  if (!isStrictlyInside(srcReal, nmReal)) {
+    throw new Error('Plugin build refused "node_modules" escaping source directory.');
+  }
+  return nmReal;
+}
+
+function resolveConfinedBareImport(
+  srcReal: string,
+  nodeModulesReal: string,
+  importerReal: string,
+  specifier: string,
+): string {
   if (specifier.includes('\\') || specifier.includes('\0')) {
     throw new Error(`Plugin build refused malformed bare import "${specifier}"`);
   }
+  if (URL_SCHEME_RE.test(specifier) || isDisallowedBuiltinSpecifier(specifier)) {
+    throw new Error(`Plugin build refused disallowed import scheme or builtin: "${specifier}"`);
+  }
+  assertNotNativeAddonSpecifier(specifier);
   const parts = specifier.split('/');
   if (parts.length === 0 || parts.some((p) => !p || p === '.' || p === '..' || isForbiddenSegment(p))) {
     throw new Error(`Plugin build refused unsafe bare import "${specifier}"`);
@@ -489,7 +617,7 @@ function resolveConfinedBareImport(srcReal: string, importerReal: string, specif
   let pkgName: string;
   let subpath: string;
   if (specifier.startsWith('@')) {
-    if (parts.length < 2) {
+    if (parts.length < 2 || parts[0]!.length < 2) {
       throw new Error(`Plugin build refused incomplete scoped import "${specifier}"`);
     }
     pkgName = `${parts[0]!}/${parts[1]!}`;
@@ -499,67 +627,108 @@ function resolveConfinedBareImport(srcReal: string, importerReal: string, specif
     subpath = parts.slice(1).join('/');
   }
 
-  let curDir = dirname(importerReal);
-  while (isPathInsideOrSame(srcReal, curDir)) {
-    const nmDir = join(curDir, 'node_modules');
+  // Strictly confined to `<srcReal>/node_modules/` (plus nested node_modules inside it) — NEVER walk above `srcReal`.
+  const candidateNmDirs: string[] = [];
+  if (isStrictlyInside(nodeModulesReal, importerReal)) {
+    let curDir = dirname(importerReal);
+    while (isStrictlyInside(nodeModulesReal, curDir)) {
+      candidateNmDirs.push(join(curDir, 'node_modules'));
+      const parent = dirname(curDir);
+      if (parent === curDir) break;
+      curDir = parent;
+    }
+  }
+  candidateNmDirs.push(nodeModulesReal);
+
+  for (const nmDir of candidateNmDirs) {
     let nmStat;
     try {
       nmStat = lstatSync(nmDir);
     } catch {
-      nmStat = null;
+      continue;
     }
-    if (nmStat) {
-      if (nmStat.isSymbolicLink()) {
-        throw new Error(`Plugin build refused symbolic link at "${relative(srcReal, nmDir).split(sep).join('/')}"`);
+    if (nmStat.isSymbolicLink()) {
+      throw new Error(`Plugin build refused symbolic link at "${relative(srcReal, nmDir).split(sep).join('/')}"`);
+    }
+    if (!nmStat.isDirectory()) continue;
+    const nmDirReal = realpathSync(nmDir);
+    if (!isPathInsideOrSame(nodeModulesReal, nmDirReal)) {
+      throw new Error(`Plugin build refused node_modules escaping "${nodeModulesReal}"`);
+    }
+
+    if (specifier.startsWith('@')) {
+      const scopeDir = join(nmDirReal, parts[0]!);
+      try {
+        const scopeStat = lstatSync(scopeDir);
+        const scopeReal = scopeStat.isSymbolicLink() ? realpathSync(scopeDir) : scopeDir;
+        if (!isStrictlyInside(nodeModulesReal, scopeReal)) {
+          throw new Error(`Plugin build refused scoped package "${pkgName}" escaping node_modules`);
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw err;
       }
-      if (nmStat.isDirectory()) {
-        const pkgDir = join(nmDir, ...pkgName.split('/'));
-        if (existsSync(pkgDir)) {
-          const pkgDirReal = realpathSync(pkgDir);
-          if (!isPathInsideOrSame(srcReal, pkgDirReal)) {
-            throw new Error(`Plugin build refused package "${pkgName}" escaping source directory`);
-          }
-          const pkgRelParts = relative(srcReal, pkgDirReal).split(sep).filter(Boolean);
-          if (pkgRelParts.some((p) => isForbiddenSegment(p))) {
-            throw new Error(`Plugin build refused forbidden package target for "${pkgName}"`);
-          }
+    }
 
-          const pkgJsonPath = join(pkgDirReal, 'package.json');
-          if (existsSync(pkgJsonPath)) {
-            const pkgJsonReal = assertConfinedPluginBuildPath(srcReal, pkgJsonPath, true);
-            const rawPkg = JSON.parse(
-              readRegularFileNoFollow(pkgJsonReal, MAX_PLUGIN_SNAPSHOT_FILE_BYTES).toString('utf8'),
-            ) as Record<string, unknown>;
-            const subpathKey = subpath ? `./${subpath}` : '.';
-            const exportTarget = resolvePackageJsonExport(rawPkg['exports'], subpathKey);
-            if (exportTarget) {
-              const found = probeConfinedCandidate(srcReal, resolve(pkgDirReal, exportTarget), true);
-              if (found) return found;
-            }
-            if (!subpath) {
-              const directFields = [rawPkg['browser'], rawPkg['module'], rawPkg['main']];
-              for (const field of directFields) {
-                if (typeof field === 'string' && field.trim()) {
-                  const found = probeConfinedCandidate(srcReal, resolve(pkgDirReal, field.trim()), true);
-                  if (found) return found;
-                }
-              }
-            }
-          }
+    const pkgDir = join(nmDirReal, ...pkgName.split('/'));
+    if (!existsSync(pkgDir)) continue;
+    const pkgDirReal = realpathSync(pkgDir);
+    if (!isStrictlyInside(nodeModulesReal, pkgDirReal)) {
+      throw new Error(`Plugin build refused package "${pkgName}" escaping node_modules directory`);
+    }
+    const pkgRelParts = relative(srcReal, pkgDirReal).split(sep).filter(Boolean);
+    if (pkgRelParts.some((p) => isForbiddenSegment(p))) {
+      throw new Error(`Plugin build refused forbidden package target for "${pkgName}"`);
+    }
 
-          const fallbackBase = subpath ? resolve(pkgDirReal, subpath) : pkgDirReal;
-          const fallbackFound = probeConfinedCandidate(srcReal, fallbackBase, true);
-          if (fallbackFound) return fallbackFound;
+    const verifyInsidePkg = (candidate: string | null): string | null => {
+      if (!candidate) return null;
+      if (!isStrictlyInside(pkgDirReal, candidate) || !isStrictlyInside(nodeModulesReal, candidate)) {
+        throw new Error(`Plugin build refused package "${pkgName}" entry escaping package or node_modules directory`);
+      }
+      assertNotNativeAddonSpecifier(candidate);
+      return candidate;
+    };
+
+    const pkgJsonPath = join(pkgDirReal, 'package.json');
+    if (existsSync(pkgJsonPath)) {
+      const pkgJsonReal = assertConfinedPluginBuildPath(srcReal, pkgJsonPath, true);
+      if (!isStrictlyInside(pkgDirReal, pkgJsonReal) || !isStrictlyInside(nodeModulesReal, pkgJsonReal)) {
+        throw new Error(`Plugin build refused package.json escaping package "${pkgName}"`);
+      }
+      const rawPkg = JSON.parse(
+        readRegularFileNoFollow(pkgJsonReal, MAX_PLUGIN_SNAPSHOT_FILE_BYTES).toString('utf8'),
+      ) as Record<string, unknown>;
+      const subpathKey = subpath ? `./${subpath}` : '.';
+      const exportRes = resolvePackageJsonExport(rawPkg['exports'], subpathKey);
+      if (exportRes.matched) {
+        if (!exportRes.target) {
+          throw new Error(`Plugin build refused unexported subpath "${subpathKey}" in package "${pkgName}"`);
+        }
+        assertNotNativeAddonSpecifier(exportRes.target);
+        const found = verifyInsidePkg(probeConfinedCandidate(srcReal, resolve(pkgDirReal, exportRes.target), true));
+        if (found) return found;
+        throw new Error(`Plugin build could not resolve package.json export "${exportRes.target}" for "${specifier}"`);
+      }
+      if (!subpath) {
+        const directFields = [rawPkg['browser'], rawPkg['module'], rawPkg['main']];
+        for (const field of directFields) {
+          if (typeof field === 'string' && field.trim()) {
+            const trimmed = field.trim();
+            assertNotNativeAddonSpecifier(trimmed);
+            const found = verifyInsidePkg(probeConfinedCandidate(srcReal, resolve(pkgDirReal, trimmed), true));
+            if (found) return found;
+          }
         }
       }
     }
-    if (curDir === srcReal) break;
-    const parent = dirname(curDir);
-    if (parent === curDir) break;
-    curDir = parent;
+
+    const fallbackBase = subpath ? resolve(pkgDirReal, subpath) : pkgDirReal;
+    const fallbackFound = verifyInsidePkg(probeConfinedCandidate(srcReal, fallbackBase, true));
+    if (fallbackFound) return fallbackFound;
   }
 
-  throw new Error(`Plugin build could not resolve bare import "${specifier}" inside "${srcReal}"`);
+  throw new Error(`Plugin build could not resolve bare import "${specifier}" inside "${nodeModulesReal}"`);
 }
 
 function preScanSourceFilesForMacros(srcRoot: string, skipOutDir: string): void {
@@ -599,11 +768,26 @@ function preScanSourceFilesForMacros(srcRoot: string, skipOutDir: string): void 
  * Bundle a plugin directory with confined `Bun.build({ target: 'browser', env: 'disable', external: ['@goodvibes/plugin-sdk'] })`
  * into a clean, self-contained output directory with `manifest.json` / `goodvibes-bundle.json`,
  * ZERO `node_modules/`, and ZERO symlinks.
+ *
+ * Bare npm package imports from `<srcDir>/node_modules/` are OFF by default and require explicit
+ * `bundleNpm: true` (`goodvibes plugin build --bundle-npm`).
  */
 export async function buildPluginPackage(input: {
   readonly srcDir: string;
   readonly outDir: string;
+  readonly bundleNpm?: boolean | undefined;
+  readonly maxBundledFiles?: number | undefined;
+  readonly maxBundledBytes?: number | undefined;
 }): Promise<PluginBuildResult> {
+  const bundleNpm = input.bundleNpm === true;
+  const maxBundledFiles = Math.max(
+    1,
+    Math.min(Math.floor(input.maxBundledFiles ?? MAX_BUNDLED_NPM_FILES), MAX_BUNDLED_NPM_FILES),
+  );
+  const maxBundledBytes = Math.max(
+    1,
+    Math.min(Math.floor(input.maxBundledBytes ?? MAX_BUNDLED_NPM_BYTES), MAX_BUNDLED_NPM_BYTES),
+  );
   const absSrc = resolve(input.srcDir);
   if (!existsSync(absSrc) || !statSync(absSrc).isDirectory()) {
     throw new Error(`Plugin source directory does not exist: ${absSrc}`);
@@ -695,6 +879,15 @@ export async function buildPluginPackage(input: {
     return resolve(srcReal, ...relPosix.split('/'));
   };
 
+  const loadedVirtualPaths = new Set<string>();
+  let cachedNodeModulesReal: string | undefined;
+  const getNodeModulesReal = (specifier: string): string => {
+    if (!cachedNodeModulesReal) {
+      cachedNodeModulesReal = resolvePluginNodeModulesReal(srcReal, specifier);
+    }
+    return cachedNodeModulesReal;
+  };
+
   let built: Awaited<ReturnType<typeof Bun.build>>;
   try {
     built = await Bun.build({
@@ -728,7 +921,8 @@ export async function buildPluginPackage(input: {
                 if (args.path.includes('\0') || args.path.includes('?') || args.path.includes('#')) {
                   rejectBuild(`Plugin build refused import with illegal characters: "${args.path}"`);
                 }
-                if (args.path === 'bun' || URL_SCHEME_RE.test(args.path)) {
+                assertNotNativeAddonSpecifier(args.path);
+                if (args.path === 'bun' || URL_SCHEME_RE.test(args.path) || isDisallowedBuiltinSpecifier(args.path)) {
                   rejectBuild(`Plugin build refused disallowed import scheme or builtin: "${args.path}"`);
                 }
                 if (isAbsolute(args.path) || args.path.startsWith('/') || args.path.startsWith('\\')) {
@@ -745,15 +939,38 @@ export async function buildPluginPackage(input: {
                   || args.path === '.'
                   || args.path === '..';
                 if (isRelative) {
-                  const importerInNodeModules = relative(srcReal, importer).split(sep).includes('node_modules');
+                  const importerInNodeModules =
+                    cachedNodeModulesReal !== undefined && isStrictlyInside(cachedNodeModulesReal, importer);
                   const base = resolve(dirname(importer), args.path);
+                  if (!importerInNodeModules && relative(srcReal, base).split(sep).includes('node_modules')) {
+                    rejectBuild(
+                      `Plugin build refused direct relative import into node_modules "${args.path}". Use bare package specifiers with --bundle-npm.`,
+                    );
+                  }
+                  if (importerInNodeModules && !isStrictlyInside(cachedNodeModulesReal!, base)) {
+                    rejectBuild(
+                      `Plugin build refused relative import "${args.path}" escaping node_modules confinement.`,
+                    );
+                  }
                   const found = probeConfinedCandidate(srcReal, base, importerInNodeModules);
                   if (!found) {
                     return rejectBuild(`Plugin build could not resolve relative import "${args.path}" inside "${srcReal}"`);
                   }
+                  if (importerInNodeModules && !isStrictlyInside(cachedNodeModulesReal!, found)) {
+                    rejectBuild(
+                      `Plugin build refused resolved relative import "${args.path}" escaping node_modules confinement.`,
+                    );
+                  }
+                  assertNotNativeAddonSpecifier(found);
                   return { path: toVirtualPath(found), namespace: CONFINED_PLUGIN_BUILD_NS };
                 }
-                const resolvedBare = resolveConfinedBareImport(srcReal, importer, args.path);
+                if (!bundleNpm) {
+                  return rejectBuild(
+                    `Plugin build refused bare npm import "${args.path}": bundling node_modules is disabled by default. Re-run with --bundle-npm to opt in (strictly confined to <pluginDir>/node_modules/).`,
+                  );
+                }
+                const nmReal = getNodeModulesReal(args.path);
+                const resolvedBare = resolveConfinedBareImport(srcReal, nmReal, importer, args.path);
                 return { path: toVirtualPath(resolvedBare), namespace: CONFINED_PLUGIN_BUILD_NS };
               } catch (err) {
                 if (!pluginRejection) {
@@ -765,10 +982,26 @@ export async function buildPluginPackage(input: {
 
             build.onLoad({ filter: /.*/, namespace: CONFINED_PLUGIN_BUILD_NS }, (args) => {
               try {
+                if (bundleNpm && !loadedVirtualPaths.has(args.path) && loadedVirtualPaths.size >= maxBundledFiles) {
+                  rejectBuild(
+                    `Plugin build refused: exceeded maximum bundled file count (${maxBundledFiles} files).`,
+                  );
+                }
+                loadedVirtualPaths.add(args.path);
                 const candidateAbs = fromVirtualPath(args.path);
                 const relFromRoot = relative(srcReal, candidateAbs);
                 const inNodeModules = relFromRoot.split(sep).includes('node_modules');
+                if (inNodeModules && !bundleNpm) {
+                  rejectBuild(`Plugin build refused loading from node_modules without --bundle-npm: "${relFromRoot}"`);
+                }
                 const safeReal = assertConfinedPluginBuildPath(srcReal, candidateAbs, inNodeModules);
+                if (inNodeModules) {
+                  const nmReal = getNodeModulesReal(args.path);
+                  if (!isStrictlyInside(nmReal, safeReal)) {
+                    rejectBuild(`Plugin build refused file escaping node_modules confinement: "${relFromRoot}"`);
+                  }
+                }
+                assertNotNativeAddonSpecifier(safeReal);
                 const ext = extname(safeReal).toLowerCase();
                 const loader = buildLoaderForExt(ext);
                 const source = readRegularFileNoFollow(safeReal, MAX_PLUGIN_SNAPSHOT_FILE_BYTES).toString('utf8');
@@ -808,8 +1041,16 @@ export async function buildPluginPackage(input: {
   }
 
   const builtEntry = 'index.js';
-  if (!existsSync(join(outCanonical, builtEntry))) {
+  const builtEntryPath = join(outCanonical, builtEntry);
+  if (!existsSync(builtEntryPath)) {
     throw new Error(`Plugin build did not produce expected entrypoint "${builtEntry}".`);
+  }
+  const builtEntrySize = lstatSync(builtEntryPath).size;
+  if (bundleNpm && builtEntrySize > maxBundledBytes) {
+    rmSync(outCanonical, { recursive: true, force: true });
+    throw new Error(
+      `Plugin build refused: bundled output (${builtEntrySize} bytes) exceeds maximum size (${maxBundledBytes} bytes).`,
+    );
   }
 
   if (parsedManifestObj) {
@@ -835,6 +1076,7 @@ export async function buildPluginPackage(input: {
     files: Object.keys(validated.snapshot.files).sort(),
     bundledBytes: validated.bundledBytes,
     totalCapturedBytes: validated.totalCapturedBytes,
+    bundleNpm,
   };
 }
 

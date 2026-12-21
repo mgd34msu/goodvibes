@@ -10,9 +10,9 @@ import type { ContextEditEntry, NativeAgentDriver } from '@goodvibes/driver-nati
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubCheckRun } from '@goodvibes/forge-github';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
-import { formatFailingCheckSummary, type CiWatchTarget } from '@goodvibes/mod-ci-watch';
+import type { CiWatchTarget } from '@goodvibes/mod-ci-watch';
 import type { TurnInjectionHistory } from '@goodvibes/mod-knowledge';
-import type { CardMaterialRedactor } from '@goodvibes/mod-payments';
+import type { CardMaterialRedactor } from '@goodvibes/redaction';
 import type { ScheduleRecord } from '@goodvibes/mod-schedules';
 import type { SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
 import type { TriggerRule } from '@goodvibes/mod-triggers';
@@ -268,7 +268,9 @@ export function createDaemonChannelBridge(deps: {
     } catch {
       project = undefined;
     }
-    const checkDetails = checks && checks.length > 0 ? formatFailingCheckSummary(checks, secretValuesProvider()) : '';
+    const checkDetails = checks && checks.length > 0
+      ? (live.optInRuntimes.ciWatch?.formatFailingCheckSummary(checks, secretValuesProvider()) ?? '')
+      : '';
     const rawSummary = checkDetails || (target.failingChecks.length > 0 ? target.failingChecks.join(', ') : 'CI check failed');
     void (async () => {
       if (live.daemonStopped || sink.isClosed()) return;

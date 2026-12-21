@@ -796,6 +796,22 @@ function applyCoreV4ExternalProtocolRuns(db: Database): void {
   db.exec(CORE_V4_EXTERNAL_PROTOCOL_RUNS_DDL);
 }
 
+const CORE_V5_PLUGIN_KV_STORAGE_DDL = `
+  CREATE TABLE IF NOT EXISTS plugin_kv_storage (
+    plugin_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (plugin_id, key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_plugin_kv_storage_plugin ON plugin_kv_storage(plugin_id, key);
+`;
+
+function applyCoreV5PluginKvStorage(db: Database): void {
+  db.exec(CORE_V5_PLUGIN_KV_STORAGE_DDL);
+}
+
 export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -820,5 +836,11 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'core_v4_external_protocol_runs',
     checksumSource: CORE_V4_EXTERNAL_PROTOCOL_RUNS_DDL,
     up: applyCoreV4ExternalProtocolRuns,
+  },
+  {
+    version: 5,
+    name: 'core_v4_plugin_kv_storage',
+    checksumSource: CORE_V5_PLUGIN_KV_STORAGE_DDL,
+    up: applyCoreV5PluginKvStorage,
   },
 ];

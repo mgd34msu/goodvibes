@@ -33,9 +33,13 @@ import {
 import {
   ALLOWED_PLUGIN_EXTENSIONS,
   isPluginEventSubscriptionAllowed,
-  loadLimitedPluginInSandbox,
+  loadLimitedPluginInWorker,
   MAX_LIMITED_PLUGIN_FILE_BYTES,
   MAX_PLUGIN_HOST_FS_BYTES,
+  MAX_PLUGIN_STORAGE_KEY_CHARS,
+  MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN,
+  MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN,
+  MAX_PLUGIN_STORAGE_VALUE_BYTES,
   normalizePluginCommandName,
   PLUGIN_COMMAND_NAME_RE,
   PLUGIN_TOOL_NAME_RE,
@@ -100,6 +104,8 @@ export interface PluginHostLifecycleContext extends PluginHostDispatchContext, H
   readonly allowedPluginsSet?: ReadonlySet<string> | undefined;
   readonly uiPromptWaitTimeoutMs?: number | undefined;
   readonly memoryBytes?: number | undefined;
+  readonly useWorker?: boolean | undefined;
+  readonly fallbackPluginKv: Map<string, Map<string, { readonly json: string; readonly bytes: number }>>;
   readonly statuses: Map<string, PluginRuntimeStatus>;
   resolveRawWorkspaceRoot(): string;
   getStatus(): readonly PluginRuntimeStatus[];
@@ -602,7 +608,7 @@ export async function performPluginReload(
       };
 
       const manifestAllowedDomains = extractManifestAllowedDomains(manifestRead.raw);
-      newInstance = await loadLimitedPluginInSandbox({
+      newInstance = await loadLimitedPluginInWorker({
         pluginId: manifest.id,
         pluginDir: installDir,
         entry: entryFile,
@@ -614,6 +620,7 @@ export async function performPluginReload(
         ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
         ...(ctx.uiPromptWaitTimeoutMs !== undefined ? { uiPromptWaitTimeoutMs: ctx.uiPromptWaitTimeoutMs } : {}),
         ...(ctx.memoryBytes !== undefined ? { memoryBytes: ctx.memoryBytes } : {}),
+        ...(ctx.useWorker !== undefined ? { useWorker: ctx.useWorker } : {}),
         host: {
           log: (level, msg) => ctx.callbacks.log?.(manifest.id, level, msg),
           getConfig: (key) => {
@@ -734,6 +741,74 @@ export async function performPluginReload(
               };
             }
             return defaultHostExec(ctx, pluginId, guard, command, args, opts);
+          },
+          hostStorageGet: async (_pluginId, key) => {
+            if (unloadState.unloaded) {
+              throw new Error(`Plugin "${manifest.id}" is unloaded.`);
+            }
+            if (ctx.callbacks.hostStorageGet) {
+              return ctx.callbacks.hostStorageGet(manifest.id, key);
+            }
+            const bucket = ctx.fallbackPluginKv.get(manifest.id);
+            const hit = bucket?.get(key);
+            return hit ? (JSON.parse(hit.json) as unknown) : undefined;
+          },
+          hostStorageSet: async (_pluginId, key, value) => {
+            if (unloadState.unloaded) {
+              throw new Error(`Plugin "${manifest.id}" is unloaded.`);
+            }
+            if (ctx.callbacks.hostStorageSet) {
+              await ctx.callbacks.hostStorageSet(manifest.id, key, value);
+              return;
+            }
+            if (typeof key !== 'string' || key.length === 0 || key.length > MAX_PLUGIN_STORAGE_KEY_CHARS || key.includes('\0')) {
+              throw new Error(`Invalid storage key for plugin "${manifest.id}".`);
+            }
+            const serialized = JSON.stringify(value);
+            if (typeof serialized !== 'string') {
+              throw new Error('Plugin storage value must be JSON-serializable.');
+            }
+            const bytes = Buffer.byteLength(serialized, 'utf8');
+            if (bytes > MAX_PLUGIN_STORAGE_VALUE_BYTES) {
+              throw new Error(`Plugin storage value for "${key}" exceeds ${MAX_PLUGIN_STORAGE_VALUE_BYTES} byte limit.`);
+            }
+            let bucket = ctx.fallbackPluginKv.get(manifest.id);
+            if (!bucket) {
+              bucket = new Map();
+              ctx.fallbackPluginKv.set(manifest.id, bucket);
+            }
+            const prev = bucket.get(key);
+            if (!prev && bucket.size >= MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN) {
+              throw new Error(`Plugin "${manifest.id}" exceeded maximum storage key limit (${MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN} keys).`);
+            }
+            let totalBytes = 0;
+            for (const entry of bucket.values()) totalBytes += entry.bytes;
+            const nextTotal = totalBytes - (prev?.bytes ?? 0) + bytes;
+            if (nextTotal > MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN) {
+              throw new Error(`Plugin "${manifest.id}" exceeded maximum total storage quota (${MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN} bytes).`);
+            }
+            bucket.set(key, { json: serialized, bytes });
+          },
+          hostStorageDelete: async (_pluginId, key) => {
+            if (unloadState.unloaded) {
+              throw new Error(`Plugin "${manifest.id}" is unloaded.`);
+            }
+            if (ctx.callbacks.hostStorageDelete) {
+              return Boolean(await ctx.callbacks.hostStorageDelete(manifest.id, key));
+            }
+            return ctx.fallbackPluginKv.get(manifest.id)?.delete(key) ?? false;
+          },
+          hostStorageList: async (_pluginId, prefix) => {
+            if (unloadState.unloaded) {
+              throw new Error(`Plugin "${manifest.id}" is unloaded.`);
+            }
+            if (ctx.callbacks.hostStorageList) {
+              return [...(await ctx.callbacks.hostStorageList(manifest.id, prefix))];
+            }
+            const bucket = ctx.fallbackPluginKv.get(manifest.id);
+            if (!bucket) return [];
+            const keys = [...bucket.keys()].sort();
+            return prefix ? keys.filter((k) => k.startsWith(prefix)) : keys;
           },
           onToolRegistered: (tool) => {
             if (unloadState.unloaded) {

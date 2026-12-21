@@ -5,7 +5,7 @@ import {
   stripDangerousSandboxedHtml,
 } from '@goodvibes/client-runtime/sandbox-html';
 import { unrefTimer } from '@goodvibes/contracts';
-import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '@goodvibes/mod-remote-access';
+import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
 import { redactExportText, redactLocalText } from '@goodvibes/redaction';
 import {
   buildDefaultExportRedactionContext,

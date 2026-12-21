@@ -9,6 +9,7 @@
     { "path": "../../packages/client-runtime" },
     { "path": "../../packages/contracts" },
     { "path": "../../packages/redaction" },
+    { "path": "../../packages/relay-protocol" },
     { "path": "../../packages/judgment" },
     { "path": "../../packages/policy" },
     { "path": "../../packages/sandbox" },

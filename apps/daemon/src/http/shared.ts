@@ -1,11 +1,11 @@
 import type { RiskClass } from '@goodvibes/contracts';
+import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import {
   callNeedsStepUp,
   describeStepUpRefusal,
   isMutatingMethod,
   RELAY_CODE_HEADER,
-  type RemoteAccessService,
-} from '@goodvibes/mod-remote-access';
+} from '../opt-in-ports.ts';
 import {
   FORWARDING_HEADERS,
   hasRelayedHeader,

@@ -22,7 +22,7 @@ import {
   type ThreadHandoffBundleV2,
 } from '@goodvibes/contracts';
 import type { ContextEditEntry } from '@goodvibes/driver-native';
-import { STEP_UP_ASSERTION_HEADER } from '@goodvibes/mod-remote-access';
+import { STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import { redactExportText, redactLocalText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
 import {
   buildSanitizedEnv,

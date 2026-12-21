@@ -39,6 +39,10 @@ export {
   MAX_PLUGIN_HOST_FETCH_BYTES,
   MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS,
   MAX_PLUGIN_HOST_FS_BYTES,
+  MAX_PLUGIN_STORAGE_KEY_CHARS,
+  MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN,
+  MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN,
+  MAX_PLUGIN_STORAGE_VALUE_BYTES,
   MAX_SANDBOX_CONCURRENT_HOST_CALLS,
   MAX_SANDBOX_CONCURRENT_UI_PROMPTS,
   MAX_SANDBOX_EVENT_DEPTH,
@@ -115,3 +119,10 @@ export {
 } from './bundler.ts';
 
 export { loadLimitedPluginInSandbox } from './quickjs-loader.ts';
+export { loadLimitedPluginInWorker } from './worker-proxy.ts';
+export {
+  DEFAULT_DEV_HOT_RELOAD_DEBOUNCE_MS,
+  DevPluginHotReloadWatcher,
+  isIgnoredDevWatchPath,
+  type DevPluginHotReloadWatcherOptions,
+} from './dev-hot-reload.ts';

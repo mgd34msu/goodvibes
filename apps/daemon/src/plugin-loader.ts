@@ -9,6 +9,7 @@ import {
   type NativeProviderEndpoint,
   type NativeProviderKind,
 } from '@goodvibes/driver-native';
+import type { PluginKvStore } from '@goodvibes/kernel';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
 import type { PolicyGate, PolicyPackRule } from '@goodvibes/policy';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
@@ -297,6 +298,14 @@ export interface DaemonPluginHostOptions {
   readonly onUiPrompt?: ((prompt: DaemonPluginUiPromptEvent) => void) | undefined;
   readonly uiPromptTimeoutMs?: number | undefined;
   readonly onPluginEvent?: ((eventName: string, payload: unknown, sourcePluginId: string) => void) | undefined;
+  /** Persistent SQLite-backed KV store for plugin `api.storage.*`. */
+  readonly storage?: PluginKvStore | undefined;
+  /** Opt-in live file-watch hot reload for local dev plugins (default `false`). */
+  readonly devHotReload?: boolean | undefined;
+  /** Debounce interval for opt-in dev plugin hot reload (default `250` ms). */
+  readonly devHotReloadDebounceMs?: number | undefined;
+  /** Invoked whenever opt-in dev hot reload finishes reloading plugins. */
+  readonly onHotReloaded?: ((changedPluginIds: readonly string[], statuses: readonly PluginRuntimeStatus[]) => void) | undefined;
 }
 
 const MAX_RETAINED_LOGS = 200;
@@ -595,6 +604,8 @@ export class DaemonPluginHost {
         : {}),
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       ...(options.memoryBytes !== undefined ? { memoryBytes: options.memoryBytes } : {}),
+      ...(options.devHotReload !== undefined ? { watchDevPlugins: options.devHotReload } : {}),
+      ...(options.devHotReloadDebounceMs !== undefined ? { devHotReloadDebounceMs: options.devHotReloadDebounceMs } : {}),
       uiPromptWaitTimeoutMs: Math.min(305_000, Math.max(MAX_UI_PROMPT_WAIT_MS, this.uiPromptTimeoutMs + 5_000)),
       callbacks: {
         registerTool: (tool) => this.handleRegisterTool(tool),
@@ -804,8 +815,50 @@ export class DaemonPluginHost {
           return reason ? { blocked: true, reason } : undefined;
         },
         secretValuesProvider: () => this.secretValuesProvider?.() ?? [],
+        ...(options.storage
+          ? {
+              hostStorageGet: (pluginId, key) => options.storage!.get(pluginId, key),
+              hostStorageSet: (pluginId, key, value) => {
+                const safeValue = redactValue(value, 'local', {
+                  secretValues: this.secretValuesProvider?.(),
+                });
+                options.storage!.set(pluginId, key, safeValue);
+              },
+              hostStorageDelete: (pluginId, key) => options.storage!.delete(pluginId, key),
+              hostStorageList: (pluginId, prefix) => options.storage!.list(pluginId, prefix),
+            }
+          : {}),
+        onHotReloaded: (changedPluginIds, statuses) => {
+          this.reconcileStaleSkillBundles();
+          for (const st of statuses) {
+            if (st.state === 'quarantined' || st.state === 'error') {
+              this.recordLog(st.id, 'warn', `Plugin "${st.id}" ${st.state}${st.reason ? `: ${st.reason}` : ''}`);
+            }
+          }
+          try {
+            options.onHotReloaded?.(changedPluginIds, statuses);
+          } catch {
+            // Never let hot-reload observer break plugin host
+          }
+        },
       },
     });
+  }
+
+  /** Enable or disable opt-in file-watch hot reload for locally installed dev plugins at runtime. */
+  setDevHotReload(enabled: boolean): void {
+    if (this.disposed) return;
+    this.host.setDevHotReload(enabled);
+  }
+
+  /** Whether opt-in dev plugin hot reload is currently active. */
+  get devHotReloadEnabled(): boolean {
+    return !this.disposed && this.host.devHotReloadEnabled;
+  }
+
+  /** Clear all persistent KV storage entries belonging to `pluginId`. */
+  clearPluginStorage(pluginId: string): number {
+    return this.hostOptions.storage ? this.hostOptions.storage.clear(pluginId) : 0;
   }
 
   private handleUiPrompt(request: PluginRuntimeUiPromptRequest): Promise<string | boolean | undefined> {

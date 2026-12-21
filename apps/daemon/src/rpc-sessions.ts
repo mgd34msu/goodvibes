@@ -1151,7 +1151,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
-      const all = getTurnInjectionHistory().list(p.sessionId);
+      const all = (await getTurnInjectionHistory()).list(p.sessionId);
       const cap = p.limit ?? 32;
       const payload = {
         sessionId: p.sessionId,
@@ -1175,7 +1175,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
-      const all = getTurnInjectionHistory().list(p.sessionId);
+      const all = (await getTurnInjectionHistory()).list(p.sessionId);
       const cap = p.limit ?? 32;
       const payload = {
         sessionId: p.sessionId,

@@ -353,6 +353,11 @@ export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks {
   readonly hostFsExists?: ((pluginId: string, relPath: string) => Promise<boolean> | boolean) | undefined;
   readonly hostFetch?: ((pluginId: string, url: string, init?: PluginHostFetchInit) => Promise<PluginHostFetchResponse>) | undefined;
   readonly hostExec?: ((pluginId: string, command: string, args?: readonly string[], opts?: PluginHostExecOptions) => Promise<PluginHostExecResult>) | undefined;
+  readonly hostStorageGet?: ((pluginId: string, key: string) => Promise<unknown> | unknown) | undefined;
+  readonly hostStorageSet?: ((pluginId: string, key: string, value: unknown) => Promise<void> | void) | undefined;
+  readonly hostStorageDelete?: ((pluginId: string, key: string) => Promise<boolean> | boolean) | undefined;
+  readonly hostStorageList?: ((pluginId: string, prefix?: string) => Promise<readonly string[]> | readonly string[]) | undefined;
+  readonly onHotReloaded?: ((changedPluginIds: readonly string[], statuses: readonly PluginRuntimeStatus[]) => void) | undefined;
 }
 
 export interface PluginRuntimeHostOptions {
@@ -371,6 +376,12 @@ export interface PluginRuntimeHostOptions {
   /** Outer idle-wait timeout ceiling for interactive `api.ui.select/confirm/input` prompts (default `MAX_UI_PROMPT_WAIT_MS` = 65_000ms). */
   readonly uiPromptWaitTimeoutMs?: number | undefined;
   readonly memoryBytes?: number | undefined;
+  /** Execute QuickJS-WASM plugins in dedicated Bun Worker threads (default `true`). */
+  readonly useWorker?: boolean | undefined;
+  /** Opt-in live file-watch hot reload for local dev plugins (default `false`). */
+  readonly watchDevPlugins?: boolean | undefined;
+  /** Debounce interval in milliseconds for opt-in dev plugin hot reload (default `250`). */
+  readonly devHotReloadDebounceMs?: number | undefined;
   readonly callbacks: PluginRuntimeHostCallbacks;
 }
 

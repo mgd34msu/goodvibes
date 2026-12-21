@@ -26,6 +26,7 @@ import {
 } from './auth-principals.ts';
 import { createDaemonDrivers, registerAcpRegistryForDriverRegistry } from './daemon-boot.ts';
 import { authorizeModuleHttpRouteDeviceScopes } from './http/shared.ts';
+import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
 import { hasPreviewTunnelScope } from './preview-tunnel.ts';
 import { startDaemon, type RunningDaemon } from './server.ts';
@@ -1242,6 +1243,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
       pluginHost,
       managedPolicy: null,
       live: {
+        optInRuntimes: createEmptyOptInRuntimes(),
         hooksEngine: null,
         contractsEngine: null,
         skillsRegistry: null,

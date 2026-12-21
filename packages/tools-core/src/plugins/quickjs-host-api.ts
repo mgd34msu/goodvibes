@@ -24,6 +24,10 @@ import {
   MAX_PLUGIN_HOST_FETCH_BYTES,
   MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS,
   MAX_PLUGIN_HOST_FS_BYTES,
+  MAX_PLUGIN_STORAGE_KEY_CHARS,
+  MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN,
+  MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN,
+  MAX_PLUGIN_STORAGE_VALUE_BYTES,
   MAX_SANDBOX_CONCURRENT_HOST_CALLS,
   MAX_SANDBOX_CONCURRENT_UI_PROMPTS,
   MAX_SANDBOX_EVENT_DEPTH,
@@ -482,6 +486,127 @@ export function attachPluginHostApis(
       );
     }
   };
+
+  // Plugin-scoped persistent KV storage (`api.storage.{get,set,delete,list}`)
+  const fallbackKv = new Map<string, { readonly json: string; readonly bytes: number }>();
+  let fallbackKvTotalBytes = 0;
+  const validateStorageKey = (keyH: QuickJSHandle | undefined, op: string): string => {
+    const rawKey = keyH ? vm.dumpVm(keyH) : undefined;
+    if (
+      typeof rawKey !== 'string'
+      || rawKey.length === 0
+      || rawKey.length > MAX_PLUGIN_STORAGE_KEY_CHARS
+      || rawKey.includes('\0')
+    ) {
+      throw new Error(
+        `api.storage.${op} requires a non-empty key string (<= ${MAX_PLUGIN_STORAGE_KEY_CHARS} chars, no NUL bytes)`,
+      );
+    }
+    return rawKey;
+  };
+
+  const storageObj = ctx.newObject();
+  try {
+    bridgeAsyncHost(storageObj, 'get', (keyH) => {
+      const key = validateStorageKey(keyH, 'get');
+      const handler = options.host?.hostStorageGet;
+      if (handler) {
+        return async () => handler(options.pluginId, key);
+      }
+      return async () => {
+        const hit = fallbackKv.get(key);
+        return hit ? (JSON.parse(hit.json) as unknown) : undefined;
+      };
+    });
+
+    bridgeAsyncHost(storageObj, 'set', (keyH, valH) => {
+      const key = validateStorageKey(keyH, 'set');
+      const dumped = valH ? vm.dumpVm(valH) : undefined;
+      if (dumped === undefined) {
+        throw new Error('api.storage.set value cannot be undefined (use delete() to remove a key)');
+      }
+      let serialized: string;
+      try {
+        const json = JSON.stringify(dumped);
+        if (typeof json !== 'string') {
+          throw new Error('value is not JSON-serializable');
+        }
+        serialized = json;
+      } catch (err) {
+        throw new Error(`api.storage.set value must be JSON-serializable: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      const valueBytes = Buffer.byteLength(serialized, 'utf8');
+      if (valueBytes > MAX_PLUGIN_STORAGE_VALUE_BYTES) {
+        throw new Error(`api.storage.set value for "${key}" exceeds ${MAX_PLUGIN_STORAGE_VALUE_BYTES} byte limit`);
+      }
+      const parsedValue = JSON.parse(serialized) as unknown;
+      const handler = options.host?.hostStorageSet;
+      if (handler) {
+        return async () => {
+          await handler(options.pluginId, key, parsedValue);
+        };
+      }
+      return async () => {
+        const prev = fallbackKv.get(key);
+        if (!prev && fallbackKv.size >= MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN) {
+          throw new Error(
+            `Plugin "${options.pluginId}" exceeded maximum storage key limit (${MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN} keys)`,
+          );
+        }
+        const nextTotal = fallbackKvTotalBytes - (prev?.bytes ?? 0) + valueBytes;
+        if (nextTotal > MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN) {
+          throw new Error(
+            `Plugin "${options.pluginId}" exceeded maximum total storage quota (${MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN} bytes)`,
+          );
+        }
+        fallbackKv.set(key, { json: serialized, bytes: valueBytes });
+        fallbackKvTotalBytes = nextTotal;
+      };
+    });
+
+    bridgeAsyncHost(storageObj, 'delete', (keyH) => {
+      const key = validateStorageKey(keyH, 'delete');
+      const handler = options.host?.hostStorageDelete;
+      if (handler) {
+        return async () => Boolean(await handler(options.pluginId, key));
+      }
+      return async () => {
+        const prev = fallbackKv.get(key);
+        if (!prev) return false;
+        fallbackKv.delete(key);
+        fallbackKvTotalBytes = Math.max(0, fallbackKvTotalBytes - prev.bytes);
+        return true;
+      };
+    });
+
+    bridgeAsyncHost(storageObj, 'list', (prefixH) => {
+      const rawPrefix = prefixH ? vm.dumpVm(prefixH) : undefined;
+      if (rawPrefix !== undefined && rawPrefix !== null) {
+        if (
+          typeof rawPrefix !== 'string'
+          || rawPrefix.length > MAX_PLUGIN_STORAGE_KEY_CHARS
+          || rawPrefix.includes('\0')
+        ) {
+          throw new Error(
+            `api.storage.list prefix must be a string (<= ${MAX_PLUGIN_STORAGE_KEY_CHARS} chars, no NUL bytes)`,
+          );
+        }
+      }
+      const prefix = typeof rawPrefix === 'string' && rawPrefix.length > 0 ? rawPrefix : undefined;
+      const handler = options.host?.hostStorageList;
+      if (handler) {
+        return async () => [...(await handler(options.pluginId, prefix))];
+      }
+      return async () => {
+        const keys = [...fallbackKv.keys()].sort();
+        return prefix ? keys.filter((k) => k.startsWith(prefix)) : keys;
+      };
+    });
+
+    ctx.setProp(apiObj, 'storage', storageObj);
+  } finally {
+    storageObj.dispose();
+  }
 
   const fsObj = ctx.newObject();
   try {

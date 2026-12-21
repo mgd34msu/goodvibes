@@ -5,13 +5,14 @@ import {
   type ModuleContext,
   type UserWorkspaceRole,
 } from '@goodvibes/contracts';
-import { isEffectivelyRevoked } from '@goodvibes/mod-cluster';
+import type {
+  OidcSsoConfig,
+  OidcSsoService,
+} from '@goodvibes/mod-remote-access';
 import {
   OIDC_CLIENT_SECRET_KEY,
   OIDC_TRANSACTION_TTL_MS,
-  OidcSsoService,
-  type OidcSsoConfig,
-} from '@goodvibes/mod-remote-access';
+} from './opt-in-ports.ts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   buildDefaultExportRedactionContext,
@@ -106,7 +107,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     return out;
   };
 
-  const getOidcService = (): { readonly service: OidcSsoService; readonly config: StoredOidcConfig } | null => {
+  const getOidcService = async (): Promise<{ readonly service: OidcSsoService; readonly config: StoredOidcConfig } | null> => {
     const cfg = readStoredConfig();
     if (!cfg || !cfg.enabled) {
       cachedService = null;
@@ -117,7 +118,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     if (cachedService && cachedConfigJson === serialized) {
       return { service: cachedService, config: cfg };
     }
-    const svc = new OidcSsoService(cfg, {
+    const { OidcSsoService: OidcSsoServiceCtor } = await import('@goodvibes/mod-remote-access');
+    const svc = new OidcSsoServiceCtor(cfg, {
       secrets: {
         get: (key) => daemon.secrets.get(key),
         set: (key, value) => {
@@ -157,10 +159,11 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       }
     }
     const cluster = daemon.live.clusterService;
-    if (cluster && cluster.group.getStatus().inGroup) {
+    const clusterRt = daemon.live.optInRuntimes.cluster;
+    if (cluster && clusterRt && cluster.group.getStatus().inGroup) {
       try {
         const doc = cluster.group.getAuthorityDocument();
-        if (doc && isEffectivelyRevoked(doc, 'user', trimmed)) {
+        if (doc && clusterRt.isEffectivelyRevoked(doc, 'user', trimmed)) {
           return false;
         }
       } catch {
@@ -229,7 +232,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     }
     const badRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelay) return withCors(badRelay);
-    const active = getOidcService();
+    const active = await getOidcService();
     if (!active) {
       return withCors(
         Response.json(
@@ -276,7 +279,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     }
     const badRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelay) return withCors(badRelay);
-    const active = getOidcService();
+    const active = await getOidcService();
     if (!active) {
       const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
       headers.append('set-cookie', clearTxCookie);
@@ -335,10 +338,11 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     // Re-authenticated user after a prior revocation receives a fresh epoch > revoked.epoch,
     // UNLESS the cluster authority document carries a permanent revocation tombstone for this user.
     const cluster = daemon.live.clusterService;
-    if (cluster && cluster.group.getStatus().inGroup) {
+    const clusterRt = daemon.live.optInRuntimes.cluster;
+    if (cluster && clusterRt && cluster.group.getStatus().inGroup) {
       try {
         const doc = cluster.group.getAuthorityDocument();
-        if (doc && isEffectivelyRevoked(doc, 'user', userId)) {
+        if (doc && clusterRt.isEffectivelyRevoked(doc, 'user', userId)) {
           const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
           headers.append('set-cookie', clearTxCookie);
           return withCors(
@@ -535,7 +539,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           ...(p.clockSkewSeconds !== undefined ? { clockSkewSeconds: p.clockSkewSeconds } : {}),
         };
         // Validate URLs & config immediately via constructor
-        new OidcSsoService(cfg, { nowFn: daemon.clockNow });
+        const { OidcSsoService: OidcSsoServiceCtor } = await import('@goodvibes/mod-remote-access');
+        new OidcSsoServiceCtor(cfg, { nowFn: daemon.clockNow });
 
         if (p.clearClientSecret) {
           daemon.secrets.delete(OIDC_CLIENT_SECRET_KEY);

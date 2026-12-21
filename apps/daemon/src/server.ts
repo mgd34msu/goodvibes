@@ -19,8 +19,7 @@ import {
   SessionEngine,
   sweepStaleWebSocketOutboxes,
 } from '@goodvibes/kernel';
-import { TurnInjectionHistory } from '@goodvibes/mod-knowledge';
-import { CardMaterialRedactor } from '@goodvibes/mod-payments';
+import type { TurnInjectionHistory } from '@goodvibes/mod-knowledge';
 import type { SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
 import {
   ExposureTracker,
@@ -35,7 +34,7 @@ import {
 } from '@goodvibes/policy';
 import { PreviewRegistry } from '@goodvibes/preview';
 import { PtyManager, type PtyAccessContext } from '@goodvibes/pty';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { CardMaterialRedactor, redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   chmodPrivateFile,
   createContainedKeychainRunner,
@@ -117,6 +116,7 @@ import {
   createEmptyCleanupRefs,
 } from './daemon-shutdown.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
+import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
@@ -221,6 +221,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     powerManager: null,
     activeBrowserHandle: null,
     activePaymentsHandle: null,
+    optInRuntimes: createEmptyOptInRuntimes(),
     currentJudgmentPort: undefined,
     currentDecisionTarget: undefined,
     hub: null,
@@ -477,17 +478,28 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       }
     };
     const ensurePersistentTurnInjectionHistory = (): void => {
-      if (!persistentTurnInjectionHistory) {
-        persistentTurnInjectionHistory = new TurnInjectionHistory(sink.db);
+      if (!persistentTurnInjectionHistory && live.optInRuntimes.knowledge) {
+        persistentTurnInjectionHistory = new live.optInRuntimes.knowledge.TurnInjectionHistory(sink.db);
       }
     };
-    const getTurnInjectionHistory = (): TurnInjectionHistory => {
+    const getTurnInjectionHistory = async (): Promise<TurnInjectionHistory> => {
+      let knowledgeRt = live.optInRuntimes.knowledge;
+      if (!knowledgeRt) {
+        const mod = await import('@goodvibes/mod-knowledge');
+        knowledgeRt = {
+          TurnInjectionHistory: mod.TurnInjectionHistory,
+          buildTurnKnowledgeInjection: mod.buildTurnKnowledgeInjection,
+        };
+        live.optInRuntimes.knowledge = knowledgeRt;
+      }
       if (live.knowledgeStore || live.memoryHandle || hasPersistedTurnInjectionsTable()) {
-        ensurePersistentTurnInjectionHistory();
-        return persistentTurnInjectionHistory!;
+        if (!persistentTurnInjectionHistory) {
+          persistentTurnInjectionHistory = new knowledgeRt.TurnInjectionHistory(sink.db);
+        }
+        return persistentTurnInjectionHistory;
       }
       if (!inMemoryTurnInjectionHistory) {
-        inMemoryTurnInjectionHistory = new TurnInjectionHistory(null);
+        inMemoryTurnInjectionHistory = new knowledgeRt.TurnInjectionHistory(null);
       }
       return inMemoryTurnInjectionHistory;
     };
@@ -683,6 +695,23 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       secretResolver: (k) => secrets.resolveRef(k),
       secretValuesProvider,
       readSetting: (key) => sink.getSetting<unknown>(key, undefined),
+      storage: {
+        get: (pluginId, key) => sink.getPluginKv(pluginId, key),
+        set: (pluginId, key, value) => sink.setPluginKv(pluginId, key, value, clockNow()),
+        delete: (pluginId, key) => sink.deletePluginKv(pluginId, key),
+        list: (pluginId, prefix) => sink.listPluginKvKeys(pluginId, prefix),
+        clear: (pluginId) => sink.clearPluginKv(pluginId),
+      },
+      devHotReload: sink.getSetting<boolean>('plugins.devHotReload', false) === true,
+      onHotReloaded: (changedPluginIds) => {
+        auth.broadcastCustomEvent({
+          type: 'plugin.changed',
+          reason: 'hot_reload',
+          ...(changedPluginIds.length === 1 ? { pluginId: changedPluginIds[0] } : {}),
+          pluginIds: [...changedPluginIds],
+          timestamp: clockNow(),
+        });
+      },
       onUiNotify: (notification) => {
         auth.broadcastCustomEvent({ type: 'plugin.notify', ...notification }, { adminOnly: true });
       },
@@ -827,6 +856,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         try { cb(newValue); } catch { /* observer never breaks setting update */ }
       }
     };
+    subscribeSetting('plugins.devHotReload', (newValue) => {
+      pluginHost.setDevHotReload(newValue === true);
+    });
 
     let fleetRef: FleetCoordinator | null = null;
     const sessionScopeLookup: SessionScopeLookup = {

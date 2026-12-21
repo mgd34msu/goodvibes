@@ -27,12 +27,11 @@ import {
 import type { EventSink, KernelWsHub, SessionEngine, WebSocketOutbox } from '@goodvibes/kernel';
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { PeerLinkStore } from '@goodvibes/mod-peer-links';
-import {
-  RELAY_CODE_HEADER,
-  RELAY_VIA_HEADER,
-  type RelayReachabilityController,
-  type RemoteAccessService,
+import type {
+  RelayReachabilityController,
+  RemoteAccessService,
 } from '@goodvibes/mod-remote-access';
+import { RELAY_CODE_HEADER, RELAY_VIA_HEADER } from './opt-in-ports.ts';
 import type { PolicyGate } from '@goodvibes/policy';
 import type { ExportRedactionContext } from '@goodvibes/redaction';
 import {

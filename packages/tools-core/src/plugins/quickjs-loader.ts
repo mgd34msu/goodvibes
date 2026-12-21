@@ -69,11 +69,16 @@ export async function loadLimitedPluginInSandbox(
     );
   }
   const grantedSet = new Set<PluginCapability>(capRes.granted);
-  const { code } = await bundleLimitedPluginSource(
-    options.pluginDir,
-    options.entry ?? 'index.js',
-    options.snapshot ? { snapshot: options.snapshot } : undefined,
-  );
+  const code =
+    options.prebundledCode !== undefined
+      ? options.prebundledCode
+      : (
+          await bundleLimitedPluginSource(
+            options.pluginDir,
+            options.entry ?? 'index.js',
+            options.snapshot ? { snapshot: options.snapshot } : undefined,
+          )
+        ).code;
 
   const eventListeners = new Map<string, Set<QuickJSHandle>>();
   let apiObj: QuickJSHandle | undefined;

@@ -12,7 +12,7 @@ import type { SqliteDecisionLog } from '@goodvibes/judgment';
 import type { EventSink, ModuleRegistry, SessionEngine } from '@goodvibes/kernel';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { ContractWorktreeProvisioner } from '@goodvibes/mod-contracts';
-import type { CardMaterialRedactor } from '@goodvibes/mod-payments';
+import type { CardMaterialRedactor } from '@goodvibes/redaction';
 import type { RelayReachabilityController, RemoteAccessService } from '@goodvibes/mod-remote-access';
 import {
   stripCalibratedBands,
@@ -545,6 +545,7 @@ export function populateOptInCatalog(deps: {
     },
     getExtraSecrets: () => secretValuesProvider(),
     sharedCardRedactor,
+    optInRuntimes: live.optInRuntimes,
     onBrowserReady: (ctrl) => { live.activeBrowserHandle = ctrl; },
     onPaymentsReady: (handle) => { live.activePaymentsHandle = handle; },
     onScheduleDue: channelBridge.handleScheduleDue,

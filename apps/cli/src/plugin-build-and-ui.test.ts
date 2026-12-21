@@ -218,17 +218,39 @@ describe('plugin init, validate AST+bundle dry-run, and build|pack E2E', () => {
     expect(rawSign.code).toBe(1);
     expect(JSON.parse(rawSign.stdout).error).toContain('tiny-banner');
 
-    // 3. `plugin build` (and `pack` alias) bundles third-party dep cleanly with ZERO node_modules/symlinks
+    // 3. `plugin build` WITHOUT --bundle-npm MUST reject bare third-party npm imports fail-closed
     const outDir = join(work, 'bundle-demo-dist');
-    const buildRes = await execPluginCli(
+    const buildNoFlag = await execPluginCli(
       ['plugin', 'build', 'bundle-demo', '--out', 'bundle-demo-dist', '--json'],
       work,
       dataDir,
     );
+    expect(buildNoFlag.code).toBe(1);
+    expect(JSON.parse(buildNoFlag.stdout).error).toMatch(/--bundle-npm|disabled by default/i);
+
+    // Passing a value to --bundle-npm (e.g. --bundle-npm=false) MUST fail with exit code 2
+    const buildBadFlag = await execPluginCli(
+      ['plugin', 'build', 'bundle-demo', '--out', 'bundle-demo-dist', '--bundle-npm=false', '--json'],
+      work,
+      dataDir,
+    );
+    expect(buildBadFlag.code).toBe(2);
+
+    // 3b. `plugin build --bundle-npm` (and `pack --bundle-npm`) emits supply-chain warning and bundles cleanly
+    const buildRes = await execPluginCli(
+      ['plugin', 'build', 'bundle-demo', '--out', 'bundle-demo-dist', '--bundle-npm', '--json'],
+      work,
+      dataDir,
+    );
     expect(buildRes.code).toBe(0);
+    expect(buildRes.stderr).toContain('--ignore-scripts');
+    expect(buildRes.stderr).toContain('inherits all capabilities');
     const builtPayload = JSON.parse(buildRes.stdout);
     expect(builtPayload.ok).toBe(true);
     expect(builtPayload.entry).toBe('index.js');
+    expect(builtPayload.bundleNpm).toBe(true);
+    expect(Array.isArray(builtPayload.warnings)).toBe(true);
+    expect(builtPayload.warnings[0]).toContain('--ignore-scripts');
 
     const tree = collectFilesRecursive(outDir);
     expect(tree.hasNodeModules).toBe(false);
@@ -239,14 +261,15 @@ describe('plugin init, validate AST+bundle dry-run, and build|pack E2E', () => {
     expect(bundledCode).not.toContain("from 'tiny-banner'");
     expect(bundledCode).not.toContain('from "tiny-banner"');
 
-    // Also verify `pack` alias works cleanly
+    // Also verify `pack --bundle-npm` alias works cleanly
     const packOut = join(work, 'bundle-demo-pack');
     const packRes = await execPluginCli(
-      ['plugin', 'pack', 'bundle-demo', '--out', 'bundle-demo-pack', '--json'],
+      ['plugin', 'pack', 'bundle-demo', '--out', 'bundle-demo-pack', '--bundle-npm', '--json'],
       work,
       dataDir,
     );
     expect(packRes.code).toBe(0);
+    expect(packRes.stderr).toContain('--ignore-scripts');
     expect(existsSync(join(packOut, 'index.js'))).toBe(true);
 
     // 4. `validate` -> `sign` -> `verify` on built output
@@ -448,7 +471,7 @@ describe('plugin init, validate AST+bundle dry-run, and build|pack E2E', () => {
       'utf8',
     );
     await expect(
-      buildPluginPackage({ srcDir: nmMacroPlugin, outDir: join(work, 'out-nm-macro') }),
+      buildPluginPackage({ srcDir: nmMacroPlugin, outDir: join(work, 'out-nm-macro'), bundleNpm: true }),
     ).rejects.toThrow(/macro|import attributes/i);
 
     const nmEscPlugin = makeBasePlugin('nm-escape-plug');
@@ -465,10 +488,38 @@ describe('plugin init, validate AST+bundle dry-run, and build|pack E2E', () => {
       'utf8',
     );
     await expect(
-      buildPluginPackage({ srcDir: nmEscPlugin, outDir: join(work, 'out-nm-esc') }),
+      buildPluginPackage({ srcDir: nmEscPlugin, outDir: join(work, 'out-nm-esc'), bundleNpm: true }),
     ).rejects.toThrow(/escape|outside/i);
 
-    // 6. Legitimate plugin with local relative imports + node_modules dep (using package.json exports) builds cleanly
+    // 5b. Bare Node built-in (`fs`), `bun:ffi`, and `.node` addon inside a node_modules dep MUST be refused
+    const nmBuiltinPlugin = makeBasePlugin('nm-builtin-plug');
+    const nmFsPkg = join(nmBuiltinPlugin, 'node_modules', 'uses-fs');
+    mkdirSync(nmFsPkg, { recursive: true });
+    writeFileSync(join(nmFsPkg, 'index.js'), `import fs from 'fs';\nexport const x = fs;\n`, 'utf8');
+    writeFileSync(
+      join(nmBuiltinPlugin, 'index.js'),
+      `import { x } from 'uses-fs';\nexport const activate = () => x;\n`,
+      'utf8',
+    );
+    await expect(
+      buildPluginPackage({ srcDir: nmBuiltinPlugin, outDir: join(work, 'out-nm-fs'), bundleNpm: true }),
+    ).rejects.toThrow(/builtin|disallowed/i);
+
+    const nmAddonPlugin = makeBasePlugin('nm-addon-plug');
+    const nmAddonPkg = join(nmAddonPlugin, 'node_modules', 'uses-addon');
+    mkdirSync(nmAddonPkg, { recursive: true });
+    writeFileSync(join(nmAddonPkg, 'binding.node'), 'fake-native', 'utf8');
+    writeFileSync(join(nmAddonPkg, 'index.js'), `import b from './binding.node';\nexport const x = b;\n`, 'utf8');
+    writeFileSync(
+      join(nmAddonPlugin, 'index.js'),
+      `import { x } from 'uses-addon';\nexport const activate = () => x;\n`,
+      'utf8',
+    );
+    await expect(
+      buildPluginPackage({ srcDir: nmAddonPlugin, outDir: join(work, 'out-nm-addon'), bundleNpm: true }),
+    ).rejects.toThrow(/native|addon/i);
+
+    // 6. Legitimate plugin with local relative imports + node_modules dep (using package.json exports) builds cleanly with bundleNpm: true
     const goodPlugin = makeBasePlugin('good-confined-plug');
     writeFileSync(
       join(goodPlugin, 'manifest.json'),
@@ -516,8 +567,13 @@ describe('plugin init, validate AST+bundle dry-run, and build|pack E2E', () => {
       'utf8',
     );
     try {
-      const goodBuilt = await buildPluginPackage({ srcDir: goodPlugin, outDir: goodOut });
+      await expect(
+        buildPluginPackage({ srcDir: goodPlugin, outDir: goodOut }),
+      ).rejects.toThrow(/--bundle-npm|disabled by default/i);
+
+      const goodBuilt = await buildPluginPackage({ srcDir: goodPlugin, outDir: goodOut, bundleNpm: true });
       expect(goodBuilt.entry).toBe('index.js');
+      expect(goodBuilt.bundleNpm).toBe(true);
       const goodJs = readFileSync(join(goodOut, 'index.js'), 'utf8');
       expect(goodJs).toContain('@goodvibes/plugin-sdk');
       expect(goodJs).not.toContain("from 'demo-format'");
@@ -606,7 +662,7 @@ describe('plugin init, validate AST+bundle dry-run, and build|pack E2E', () => {
     );
     const nmDiffOut = join(work, 'out-diff-nm');
     await expect(
-      buildPluginPackage({ srcDir: nmDiffDir, outDir: nmDiffOut }),
+      buildPluginPackage({ srcDir: nmDiffDir, outDir: nmDiffOut, bundleNpm: true }),
     ).rejects.toThrow(/node:os|macro|disallowed|import/i);
     expect(existsSync(join(nmDiffOut, 'index.js'))).toBe(false);
 

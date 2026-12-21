@@ -1478,3 +1478,9 @@ export function redactValue(
 }
 
 export { StreamingSecretScrubber, type StreamingSecretScrubberOptions } from './stream-scrubber.ts';
+export {
+  CardMaterialRedactor,
+  safeDecodePercent,
+  type CardFieldGuard,
+  type LiveCardFillBinding,
+} from './card-redaction.ts';

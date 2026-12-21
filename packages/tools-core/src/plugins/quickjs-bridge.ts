@@ -523,9 +523,14 @@ export async function createQuickJsVmSession(
 
   let hostOom = false;
   let wasmFault = false;
+  const externalInterruptView = options.interruptBuf ? new Int32Array(options.interruptBuf) : undefined;
 
   const isInterrupted = (): boolean => {
     if (disposed || cpuQuarantined || hostOom) return true;
+    if (externalInterruptView && Atomics.load(externalInterruptView, 0) !== 0) {
+      deadlineTripped = true;
+      return true;
+    }
     if (deadlineTripped) return true;
     if (activeDeadline > 0 && performance.now() >= activeDeadline) {
       deadlineTripped = true;

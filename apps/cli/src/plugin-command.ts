@@ -46,6 +46,12 @@ const MARKETPLACE_FETCH_TIMEOUT_MS = 30_000;
 const MAX_KEY_FILE_BYTES = 64 * 1024;
 const KNOWN_BUNDLE_TRUST_KINDS = new Set(['plugin', 'skill', 'hook-pack', 'policy-pack']);
 
+const BUNDLE_NPM_SUPPLY_CHAIN_WARNING = [
+  'Warning (--bundle-npm): Bundling third-party npm dependencies strictly from <pluginDir>/node_modules/.',
+  '  - Always install third-party packages with `npm install --ignore-scripts` or `bun install --ignore-scripts`.',
+  '  - Bundled npm code runs inside the plugin QuickJS sandbox and inherits all capabilities declared by the plugin manifest.',
+].join('\n');
+
 function splitQualifiedTrustId(rawId: string): { readonly kind?: string | undefined; readonly bareId: string } {
   const colonIdx = rawId.indexOf(':');
   if (colonIdx > 0) {
@@ -465,7 +471,7 @@ export async function handlePluginSubcommand(input: {
         '  goodvibes plugin bundles list',
         '  goodvibes plugin bundles uninstall|remove <id>',
         '  goodvibes plugin init --id <id> [--kind plugin|skill|hook-pack|policy-pack] [--out <dir>]',
-        '  goodvibes plugin build|pack <dir> [--out <outDir>]',
+        '  goodvibes plugin build|pack <dir> [--out <outDir>] [--bundle-npm]',
         '  goodvibes plugin validate [<dir>] | --manifest <path> | --index <path>',
         '  goodvibes plugin sign --dir <dir> --key <ed25519.pem>',
         '  goodvibes plugin verify --dir <dir> --pubkey <ed25519.pub.pem> [--require-code-digests]',
@@ -1049,20 +1055,28 @@ export async function handlePluginSubcommand(input: {
   }
 
   if (action === 'build' || action === 'pack') {
+    const bundleNpmFlag = readBooleanFlag(rest, ['--bundle-npm']);
+    if (bundleNpmFlag.error) {
+      return emitError(bundleNpmFlag.error, 2, 'usage_error');
+    }
+    const bundleNpm = bundleNpmFlag.value;
     const dirFlag = readFlag(rest, '--dir');
     const outFlag = readFlag(rest, '--out');
     const pos = positionalArgs(rest, VALUE_FLAGS);
     const rawSrcDir = dirFlag ?? pos[0];
     if (!rawSrcDir) {
-      return emitError('Usage: goodvibes plugin build <dir> [--out <outDir>]', 2, 'usage_error');
+      return emitError('Usage: goodvibes plugin build <dir> [--out <outDir>] [--bundle-npm]', 2, 'usage_error');
     }
     const srcDir = resolve(cwd, rawSrcDir);
     const outDir = outFlag ? resolve(cwd, outFlag) : join(srcDir, 'dist');
+    if (bundleNpm) {
+      errOut(`${BUNDLE_NPM_SUPPLY_CHAIN_WARNING}\n`);
+    }
     try {
-      const built = await buildPluginPackage({ srcDir, outDir });
+      const built = await buildPluginPackage({ srcDir, outDir, bundleNpm });
       emit(
-        { ok: true, ...built },
-        `Built plugin "${sanitizeDisplayText(built.srcDir)}" -> "${sanitizeDisplayText(built.outDir)}" (${built.files.length} files, ${built.bundledBytes} bytes bundled).\n`,
+        { ok: true, ...built, ...(bundleNpm ? { warnings: [BUNDLE_NPM_SUPPLY_CHAIN_WARNING] } : {}) },
+        `Built plugin "${sanitizeDisplayText(built.srcDir)}" -> "${sanitizeDisplayText(built.outDir)}" (${built.files.length} files, ${built.bundledBytes} bytes bundled${bundleNpm ? ', --bundle-npm' : ''}).\n`,
       );
       return 0;
     } catch (err) {

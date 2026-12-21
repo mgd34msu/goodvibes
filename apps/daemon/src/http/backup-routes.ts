@@ -12,11 +12,11 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
+import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import {
   describeStepUpRefusal,
   STEP_UP_ASSERTION_HEADER,
-  type RemoteAccessService,
-} from '@goodvibes/mod-remote-access';
+} from '../opt-in-ports.ts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { chmodPrivateFile, createContainedKeychainRunner } from '@goodvibes/sandbox';
 import { exportEncryptedHomeBackup } from '@goodvibes/secrets';

@@ -65,6 +65,10 @@ export const DEFAULT_PLUGIN_HOST_FETCH_TIMEOUT_MS = 10_000;
 export const MAX_PLUGIN_HOST_EXEC_BYTES = 512 * 1024;
 export const MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS = 30_000;
 export const DEFAULT_PLUGIN_HOST_EXEC_TIMEOUT_MS = 10_000;
+export const MAX_PLUGIN_STORAGE_KEY_CHARS = 256;
+export const MAX_PLUGIN_STORAGE_VALUE_BYTES = 64 * 1024;
+export const MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN = 500;
+export const MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN = 2 * 1024 * 1024;
 export const MAX_PANEL_SECTIONS = 64;
 export const MAX_PANEL_ACTIONS = 32;
 export const MAX_PANEL_METRICS = 32;
@@ -896,6 +900,10 @@ export interface BridgedPluginHostCallbacks {
   readonly hostFsExists?: ((pluginId: string, relPath: string) => Promise<boolean> | boolean) | undefined;
   readonly hostFetch?: ((pluginId: string, url: string, init?: PluginHostFetchInit) => Promise<PluginHostFetchResponse>) | undefined;
   readonly hostExec?: ((pluginId: string, command: string, args?: readonly string[], opts?: PluginHostExecOptions) => Promise<PluginHostExecResult>) | undefined;
+  readonly hostStorageGet?: ((pluginId: string, key: string) => Promise<unknown> | unknown) | undefined;
+  readonly hostStorageSet?: ((pluginId: string, key: string, value: unknown) => Promise<void> | void) | undefined;
+  readonly hostStorageDelete?: ((pluginId: string, key: string) => Promise<boolean> | boolean) | undefined;
+  readonly hostStorageList?: ((pluginId: string, prefix?: string) => Promise<readonly string[]> | readonly string[]) | undefined;
   readonly onCommandRegistered?: ((cmd: BridgedPluginCommand) => void) | undefined;
   readonly onCommandUnregistered?: ((cmd: BridgedPluginCommand) => void) | undefined;
   readonly onToolRegistered?: ((tool: BridgedPluginTool) => void) | undefined;
@@ -946,6 +954,12 @@ export interface LoadLimitedPluginOptions {
   /** Outer idle-wait timeout ceiling for interactive `api.ui.select/confirm/input` prompts (default `MAX_UI_PROMPT_WAIT_MS` = 65_000ms). */
   readonly uiPromptWaitTimeoutMs?: number | undefined;
   readonly memoryBytes?: number | undefined;
+  /** Optional pre-bundled CJS source string (used by the Worker entrypoint to avoid re-reading disk). */
+  readonly prebundledCode?: string | undefined;
+  /** Optional SharedArrayBuffer interrupt channel checked inside the QuickJS interrupt handler. */
+  readonly interruptBuf?: SharedArrayBuffer | undefined;
+  /** Execute QuickJS-WASM inside an isolated Bun Worker thread (defaults to `true` in `loadLimitedPluginInWorker`). */
+  readonly useWorker?: boolean | undefined;
   readonly host?: BridgedPluginHostCallbacks | undefined;
 }
 

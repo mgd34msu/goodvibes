@@ -15,7 +15,7 @@ import {
   isMutatingMethod,
   RELAY_CODE_HEADER,
   STEP_UP_ASSERTION_HEADER,
-} from '@goodvibes/mod-remote-access';
+} from '../opt-in-ports.ts';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import {

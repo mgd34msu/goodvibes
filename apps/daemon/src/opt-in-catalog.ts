@@ -25,7 +25,7 @@ import type { KnowledgeGraphStore } from '@goodvibes/mod-knowledge';
 import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
 import type { ObserveService } from '@goodvibes/mod-observe';
 import type { OwnerProfileStore } from '@goodvibes/mod-owner-profile';
-import type { CardMaterialRedactor, PaymentsRuntimeHandle } from '@goodvibes/mod-payments';
+import type { PaymentsRuntimeHandle } from '@goodvibes/mod-payments';
 import type { PeerLinkRecord, PeerLinkStore } from '@goodvibes/mod-peer-links';
 import type {
   PowerManager,
@@ -43,11 +43,12 @@ import type {
   WorkflowToolRunner,
 } from '@goodvibes/mod-workflows';
 import { classifyCredentialScope, type ExposureTracker, type UntrustedContentLedger } from '@goodvibes/policy';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { CardMaterialRedactor, redactLocalText, redactValue } from '@goodvibes/redaction';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
 import { isAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
+import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import { STATIC_MANIFESTS } from './opt-in-manifests.ts';
 
 const BROWSER_SECRET_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
@@ -495,6 +496,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onPaymentsReady?: ((handle: PaymentsRuntimeHandle | null) => void) | undefined;
   readonly onBrowserReady?: ((ctrl: BrowserController | null) => void) | undefined;
   readonly sharedCardRedactor?: CardMaterialRedactor | undefined;
+  readonly optInRuntimes?: DaemonOptInRuntimes | undefined;
   readonly getHostCeiling?: (() => PermissionMode) | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly onScheduleDue?: ((schedule: ScheduleRecord, ctx?: ScheduleRunContext) => Promise<void> | void) | undefined;
@@ -750,7 +752,6 @@ export function createDefaultOptInCatalog(deps: {
   let lazySharedCardRedactor: CardMaterialRedactor | undefined = deps.sharedCardRedactor;
   const getSharedCardRedactor = async (): Promise<CardMaterialRedactor> => {
     if (!lazySharedCardRedactor) {
-      const { CardMaterialRedactor } = await import('@goodvibes/mod-payments');
       lazySharedCardRedactor = new CardMaterialRedactor();
     }
     return lazySharedCardRedactor;
@@ -876,8 +877,22 @@ export function createDefaultOptInCatalog(deps: {
   return [
     // Intelligence, Browser & Automation
     entry('mod-memory', async () => {
-      const { createMemoryModule } = await import('@goodvibes/mod-memory');
-      return createMemoryModule(deps.db, {
+      const modMem = await import('@goodvibes/mod-memory');
+      if (deps.optInRuntimes) {
+        deps.optInRuntimes.memory = {
+          exportReplicableMemories: modMem.exportReplicableMemories,
+          ingestReplicatedMemory: modMem.ingestReplicatedMemory,
+          ingestReplicatedTombstone: modMem.ingestReplicatedTombstone,
+        };
+        if (!deps.optInRuntimes.knowledge) {
+          const modKnow = await import('@goodvibes/mod-knowledge');
+          deps.optInRuntimes.knowledge = {
+            TurnInjectionHistory: modKnow.TurnInjectionHistory,
+            buildTurnKnowledgeInjection: modKnow.buildTurnKnowledgeInjection,
+          };
+        }
+      }
+      return modMem.createMemoryModule(deps.db, {
         judgmentPort: deps.judgmentPort,
         isIdle: deps.isIdle,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
@@ -892,8 +907,14 @@ export function createDefaultOptInCatalog(deps: {
       });
     }),
     entry('mod-knowledge', async () => {
-      const { createKnowledgeModule } = await import('@goodvibes/mod-knowledge');
-      return createKnowledgeModule(deps.db, {
+      const modKnow = await import('@goodvibes/mod-knowledge');
+      if (deps.optInRuntimes) {
+        deps.optInRuntimes.knowledge = {
+          TurnInjectionHistory: modKnow.TurnInjectionHistory,
+          buildTurnKnowledgeInjection: modKnow.buildTurnKnowledgeInjection,
+        };
+      }
+      return modKnow.createKnowledgeModule(deps.db, {
         judgmentPort: deps.judgmentPort,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
@@ -940,9 +961,13 @@ export function createDefaultOptInCatalog(deps: {
       const {
         CiWatchService,
         createCiWatchModule,
+        formatFailingCheckSummary,
         mapForgejoStatusToCiCheck,
         mapGitLabStatusToCiCheck,
       } = await import('@goodvibes/mod-ci-watch');
+      if (deps.optInRuntimes) {
+        deps.optInRuntimes.ciWatch = { formatFailingCheckSummary };
+      }
       const githubForge = deps.githubForge ?? new GitHubForgeService({ secretResolver: deps.secretResolver });
       const multiForgeFetcher = async (target: CiWatchTarget): Promise<readonly CiCheckRun[]> => {
         await warmExternalSecrets();
@@ -1000,7 +1025,10 @@ export function createDefaultOptInCatalog(deps: {
       ));
     }),
     entry('mod-workflows', async () => {
-      const { createWorkflowsModule, WorkflowEngine } = await import('@goodvibes/mod-workflows');
+      const { createWorkflowsModule, RemoteWorkerDisconnectedError, WorkflowEngine } = await import('@goodvibes/mod-workflows');
+      if (deps.optInRuntimes) {
+        deps.optInRuntimes.workflows = { RemoteWorkerDisconnectedError };
+      }
       const engineOrDb = deps.workflowRemoteStepExecutor
         ? new WorkflowEngine(deps.db, {
             toolRunner: deps.workflowToolRunner,
@@ -1042,7 +1070,18 @@ export function createDefaultOptInCatalog(deps: {
       }));
     }),
     entry('mod-skills', async () => {
-      const { createSkillsModule, SkillRegistry } = await import('@goodvibes/mod-skills');
+      const {
+        buildAvailableSkillsIndex,
+        createSkillsModule,
+        SkillRegistry,
+        SkillsIndexDeltaTracker,
+      } = await import('@goodvibes/mod-skills');
+      if (deps.optInRuntimes) {
+        deps.optInRuntimes.skills = {
+          buildAvailableSkillsIndex,
+          SkillsIndexDeltaTracker,
+        };
+      }
       const getSortedProjectRoots = (): string[] => {
         const rawRoots = deps.getProjectRoots?.() ?? (() => {
           const single = deps.getProjectRoot?.();
@@ -1295,7 +1334,10 @@ export function createDefaultOptInCatalog(deps: {
       }));
     }),
     entry('mod-owner-profile', async () => {
-      const { createOwnerProfileModule } = await import('@goodvibes/mod-owner-profile');
+      const { createOwnerProfileModule, sanitizeLegacyProfileMarkdown } = await import('@goodvibes/mod-owner-profile');
+      if (deps.optInRuntimes) {
+        deps.optInRuntimes.ownerProfile = { sanitizeLegacyProfileMarkdown };
+      }
       return createOwnerProfileModule(
         deps.db,
         (store) => {
@@ -1558,8 +1600,23 @@ export function createDefaultOptInCatalog(deps: {
       };
     }),
     entry('mod-cluster', async () => {
-      const { createClusterModule } = await import('@goodvibes/mod-cluster');
-      const inner = createClusterModule(deps.db, {
+      const modCluster = await import('@goodvibes/mod-cluster');
+      if (deps.optInRuntimes) {
+        deps.optInRuntimes.cluster = {
+          assertNoRawSecretInReplica: modCluster.assertNoRawSecretInReplica,
+          classifyConfigPath: modCluster.classifyConfigPath,
+          isEffectivelyRevoked: modCluster.isEffectivelyRevoked,
+          ClusterJobLeaseManager: modCluster.ClusterJobLeaseManager,
+          computeEffectiveSessionPermissionMode: modCluster.computeEffectiveSessionPermissionMode,
+          emptyExposureState: modCluster.emptyExposureState,
+          emptyTaintState: modCluster.emptyTaintState,
+          getWorkerAuthToken: modCluster.getWorkerAuthToken,
+          MemoryReplicationBridge: modCluster.MemoryReplicationBridge,
+          sendMeshExecutionFrame: modCluster.sendMeshExecutionFrame,
+          SessionReplicationManager: modCluster.SessionReplicationManager,
+        };
+      }
+      const inner = modCluster.createClusterModule(deps.db, {
         secretStore: deps.secretPort
           ? {
               get: (k) => deps.secretPort!.get(k) ?? null,
@@ -1620,8 +1677,15 @@ export function createDefaultOptInCatalog(deps: {
       };
     }),
     entry('mod-remote-access', async () => {
-      const { createRemoteAccessModule } = await import('@goodvibes/mod-remote-access');
-      const inner = createRemoteAccessModule(
+      const modRemote = await import('@goodvibes/mod-remote-access');
+      if (deps.optInRuntimes) {
+        deps.optInRuntimes.remoteAccess = {
+          connectRelayWebSocket: modRemote.connectRelayWebSocket,
+          RelayReachabilityController: modRemote.RelayReachabilityController,
+          wrapDispatchWithStepUp: modRemote.wrapDispatchWithStepUp,
+        };
+      }
+      const inner = modRemote.createRemoteAccessModule(
         deps.db,
         undefined,
         deps.onRemoteAccessReady,

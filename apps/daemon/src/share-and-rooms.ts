@@ -13,7 +13,7 @@ import {
   type RoomParticipantRole,
   type RoomRecord,
 } from '@goodvibes/contracts';
-import { ShareLinkStore } from '@goodvibes/mod-remote-access';
+import type { ShareLinkStore } from '@goodvibes/mod-remote-access';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   assertPrincipalCanAccessSession,
@@ -209,10 +209,11 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
   const shareRedeemLimiter = createBoundedPerIpRateLimiter(15, 60_000, 1024);
 
   // Lazy ShareLinkStore creation keeps default daemon boot free of eager `mod_share_links` DDL
-  // (required by `module-abi:check` lazy-DDL boot proof).
-  const getShareStore = (): ShareLinkStore => {
+  // (required by `module-abi:check` lazy-DDL boot proof) and static `mod-remote-access` imports.
+  const getShareStore = async (): Promise<ShareLinkStore> => {
     if (!shareStore) {
-      shareStore = new ShareLinkStore(daemon.sink.db, daemon.clockNow, daemon.secretValuesProvider);
+      const { ShareLinkStore: ShareLinkStoreCtor } = await import('@goodvibes/mod-remote-access');
+      shareStore = new ShareLinkStoreCtor(daemon.sink.db, daemon.clockNow, daemon.secretValuesProvider);
     }
     return shareStore;
   };
@@ -409,7 +410,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     const mode = bodyObj['mode'] === 'ticket' ? 'ticket' : 'cookie';
     const includeTicket = bodyObj['includeTicket'] === true;
 
-    const redeemed = getShareStore().redeemShareLink({ token, passcode });
+    const redeemed = (await getShareStore()).redeemShareLink({ token, passcode });
     if (!redeemed.ok) {
       const status =
         redeemed.reason === 'passcode_required' || redeemed.reason === 'invalid_passcode'
@@ -596,7 +597,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           }
         }
         const createdBy = caller ? toPrincipalKey(caller) : 'owner';
-        const created = getShareStore().createShareLink({
+        const created = (await getShareStore()).createShareLink({
           sessionId: p.sessionId,
           ...(p.roomId ? { roomId: p.roomId } : {}),
           ...(p.role ? { role: p.role } : {}),
@@ -625,7 +626,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         if (caller && !isAdminPrincipal(caller) && !isWorkspaceScopedAdminPrincipal(caller)) {
           throw new Error('Forbidden: only owner or admin principals may list share links');
         }
-        const rawLinks = getShareStore().listShareLinks(p);
+        const rawLinks = (await getShareStore()).listShareLinks(p);
         const links = caller?.kind === 'user' && caller.workspaceIds !== undefined
           ? rawLinks.filter((l) => {
               const s = daemon.sink.getSession(l.sessionId);
@@ -665,7 +666,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
             throw new Error(`Forbidden: principal cannot revoke share link "${p.id}"`);
           }
         }
-        const revoked = getShareStore().revokeShareLink(p.id);
+        const revoked = (await getShareStore()).revokeShareLink(p.id);
         revokedShareIds.add(p.id);
         daemon.auth.revokePrincipalSessions(`guest:${p.id}`);
         return { ok: true, id: p.id, revoked };

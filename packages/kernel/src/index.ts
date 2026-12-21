@@ -2,6 +2,10 @@ export * from './salvage.ts';
 export {
   buildFts5MatchQuery,
   EventSink,
+  MAX_PLUGIN_KV_KEY_CHARS,
+  MAX_PLUGIN_KV_KEYS_PER_PLUGIN,
+  MAX_PLUGIN_KV_TOTAL_BYTES_PER_PLUGIN,
+  MAX_PLUGIN_KV_VALUE_BYTES,
   type EventSinkDiagnostics,
   type EventSinkOptions,
   type EventSubscriber,
@@ -11,6 +15,7 @@ export {
   type OutboxEffectInput,
   type OutboxReplayClass,
   type OutboxRow,
+  type PluginKvStore,
   type QueuedMessageWithAttachments,
   type ReadEventsSinceResult,
   type SearchSessionsAndMessagesResult,

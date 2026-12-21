@@ -196,8 +196,40 @@ for (const file of allTests) {
   visit(sf);
 }
 
+// 4. Daemon startup decoupling: `apps/daemon/src/` non-test files MUST NOT have static runtime
+//    value imports from opt-in modules under `modules/` (`import type` and lazy `await import()` only).
+const OPT_IN_MODULE_PKG_RE = /^@goodvibes\/(?:mod-|forge-(?:gitlab|forgejo|bitbucket|azure-devops)|tracker-|secrets-1password)/;
+const daemonRuntimeSources = collectTs(resolve('apps', 'daemon', 'src')).filter(
+  (f) => !f.endsWith('.test.ts') && !f.endsWith('.test.tsx'),
+);
+for (const file of daemonRuntimeSources) {
+  const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
+  for (const stmt of sf.statements) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    const spec = stmt.moduleSpecifier.text;
+    if (!OPT_IN_MODULE_PKG_RE.test(spec)) continue;
+    const clause = stmt.importClause;
+    if (!clause || clause.isTypeOnly) continue;
+    const valueNames: string[] = [];
+    if (clause.name) valueNames.push(clause.name.text);
+    if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+      for (const el of clause.namedBindings.elements) {
+        if (!el.isTypeOnly) valueNames.push(el.name.text);
+      }
+    } else if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
+      valueNames.push(`* as ${clause.namedBindings.name.text}`);
+    }
+    if (valueNames.length > 0) {
+      console.error(
+        `ARCHITECTURE VIOLATION ${relative(repoRoot, file)}: static runtime import [${valueNames.join(', ')}] from opt-in module "${spec}"; use \`import type\` + lazy \`await import()\` or opt-in runtime ports`,
+      );
+      violations += 1;
+    }
+  }
+}
+
 if (violations > 0) {
   console.error(`architecture:check FAILED (${violations} violation(s)).`);
   process.exit(1);
 }
-console.log('architecture:check OK (AST spine layering, contained-spawn allowlist, canonical SSRF boundary, and Antigravity safety boundary verified).');
+console.log('architecture:check OK (AST spine layering, daemon opt-in decoupling, contained-spawn allowlist, canonical SSRF boundary, and Antigravity safety boundary verified).');

@@ -22,6 +22,7 @@ import {
   unregisterActiveSynchronously,
   type PluginHostLifecycleContext,
 } from './host-lifecycle.ts';
+import { DevPluginHotReloadWatcher } from './dev-hot-reload.ts';
 import type {
   ActivePluginRecord,
   PluginCommandInvokeContext,
@@ -63,15 +64,19 @@ export class PluginRuntimeHost {
   private readonly timeoutMs?: number | undefined;
   private readonly uiPromptWaitTimeoutMs?: number | undefined;
   private readonly memoryBytes?: number | undefined;
+  private readonly useWorker?: boolean | undefined;
+  private readonly devHotReloadDebounceMs?: number | undefined;
   private readonly callbacks: PluginRuntimeHostCallbacks;
   private readonly bundleLoader: BundleActivationLoader;
 
   private readonly activePlugins = new Map<string, ActivePluginRecord>();
   private readonly statuses = new Map<string, PluginRuntimeStatus>();
+  private readonly fallbackPluginKv = new Map<string, Map<string, { readonly json: string; readonly bytes: number }>>();
   private readonly hostEventListeners = new Map<string, Set<PluginHostEventListener>>();
   private readonly pluginEventWindows = new Map<string, { count: number; windowStartMs: number }>();
   private readonly activeEventReservationsByPlugin = new Map<string, Set<() => void>>();
   private readonly eventDepthStore = new AsyncLocalStorage<number>();
+  private hotReloadWatcher: DevPluginHotReloadWatcher | null = null;
   private pendingEventCount = 0;
   private disposed = false;
   private pendingOp: Promise<void> = Promise.resolve();
@@ -90,6 +95,8 @@ export class PluginRuntimeHost {
     this.timeoutMs = options.timeoutMs;
     this.uiPromptWaitTimeoutMs = options.uiPromptWaitTimeoutMs;
     this.memoryBytes = options.memoryBytes;
+    this.useWorker = options.useWorker;
+    this.devHotReloadDebounceMs = options.devHotReloadDebounceMs;
     this.callbacks = options.callbacks;
     this.bundleLoader = new BundleActivationLoader({
       ecosystemDir: options.ecosystemDir,
@@ -111,6 +118,8 @@ export class PluginRuntimeHost {
       ...(this.timeoutMs !== undefined ? { timeoutMs: this.timeoutMs } : {}),
       ...(this.uiPromptWaitTimeoutMs !== undefined ? { uiPromptWaitTimeoutMs: this.uiPromptWaitTimeoutMs } : {}),
       ...(this.memoryBytes !== undefined ? { memoryBytes: this.memoryBytes } : {}),
+      ...(this.useWorker !== undefined ? { useWorker: this.useWorker } : {}),
+      fallbackPluginKv: this.fallbackPluginKv,
       callbacks: this.callbacks,
       bundleLoader: this.bundleLoader,
       activePlugins: this.activePlugins,
@@ -131,6 +140,48 @@ export class PluginRuntimeHost {
       handlePluginQuarantined: (pluginId, unloadState, reason) =>
         this.handlePluginQuarantined(pluginId, unloadState, reason),
     };
+
+    if (options.watchDevPlugins === true) {
+      this.setDevHotReload(true);
+    }
+  }
+
+  /** Enable or disable opt-in file-watch hot reload for locally installed dev plugins. */
+  setDevHotReload(enabled: boolean): void {
+    if (this.disposed) return;
+    if (!enabled) {
+      if (this.hotReloadWatcher) {
+        this.hotReloadWatcher.close();
+        this.hotReloadWatcher = null;
+      }
+      return;
+    }
+    if (!this.hotReloadWatcher) {
+      this.hotReloadWatcher = new DevPluginHotReloadWatcher({
+        ecosystemDir: this.ecosystemDir,
+        trustStorePath: this.trustStorePath,
+        ...(this.devHotReloadDebounceMs !== undefined ? { debounceMs: this.devHotReloadDebounceMs } : {}),
+        onTriggerReload: async (changedPluginIds) => {
+          if (this.disposed) return;
+          const statuses = await this.reload();
+          if (this.disposed) return;
+          try {
+            this.callbacks.onHotReloaded?.(changedPluginIds, statuses);
+          } catch {
+            // Never let hot-reload observer break the watcher loop
+          }
+        },
+        onLog: (pluginId, level, message) => {
+          this.callbacks.log?.(pluginId, level, message);
+        },
+      });
+    }
+    this.hotReloadWatcher.syncWatches();
+  }
+
+  /** Whether opt-in dev plugin hot reload is currently active. */
+  get devHotReloadEnabled(): boolean {
+    return this.hotReloadWatcher !== null && !this.disposed;
   }
 
   private isOsContainmentRequired(): boolean {
@@ -198,7 +249,11 @@ export class PluginRuntimeHost {
    * - Preserves prior working instances if a reloaded bundle fails to parse or evaluate.
    */
   async reload(): Promise<readonly PluginRuntimeStatus[]> {
-    const run = this.pendingOp.then(() => performPluginReload(this.internalCtx));
+    const run = this.pendingOp.then(async () => {
+      const statuses = await performPluginReload(this.internalCtx);
+      this.hotReloadWatcher?.syncWatches();
+      return statuses;
+    });
     this.pendingOp = run.then(
       () => undefined,
       () => undefined,
@@ -445,6 +500,10 @@ export class PluginRuntimeHost {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.hotReloadWatcher) {
+      this.hotReloadWatcher.close();
+      this.hotReloadWatcher = null;
+    }
     for (const [pluginId, active] of [...this.activePlugins.entries()]) {
       unregisterActiveSynchronously(this.internalCtx, active);
       try {

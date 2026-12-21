@@ -95,6 +95,17 @@ export interface BundleManifestV1 {
 // ---------------------------------------------------------------------------
 
 /**
+ * Plugin-scoped persistent key-value storage backed by the daemon's SQLite database.
+ * Each plugin is strictly isolated to its own namespace with per-plugin key & byte quotas.
+ */
+export interface PluginStorageAPI {
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  set(key: string, value: unknown): Promise<void>;
+  delete(key: string): Promise<boolean>;
+  list(prefix?: string): Promise<string[]>;
+}
+
+/**
  * Workspace-confined, capability-enforced filesystem bridge.
  * - `readText`, `listDir`, and `exists` require the `filesystem.read` capability.
  * - `writeText` requires `trusted` tier and the `filesystem.write` capability.
@@ -422,6 +433,9 @@ export type UnregisterFn = () => void;
 export interface PluginAPI {
   log(level: PluginUiLogLevel | string, message: string): void;
   getConfig(key: string): unknown;
+
+  /** Plugin-scoped persistent SQLite key-value storage. */
+  readonly storage: PluginStorageAPI;
 
   /** Workspace-confined, capability-enforced filesystem API. */
   readonly fs: PluginFsAPI;

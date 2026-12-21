@@ -29,10 +29,6 @@ import {
   type NativeDriverTurnCallbacks,
   type NativePriorHistoryMessage,
 } from '@goodvibes/driver-native';
-import { buildTurnKnowledgeInjection } from '@goodvibes/mod-knowledge';
-import { sanitizeLegacyProfileMarkdown } from '@goodvibes/mod-owner-profile';
-import { intersectModeCeiling } from '@goodvibes/mod-peer-links';
-import { buildAvailableSkillsIndex, SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
 import type { WorkflowStepDef, WorkflowStepRunContext, WorkflowToolRunner } from '@goodvibes/mod-workflows';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -53,6 +49,7 @@ import {
 import {
   getPrincipalPermissionCeiling,
   intersectAutonomyLevels,
+  intersectPermissionModes,
   isNonOwnerTurnPrincipal,
   isPeerPrincipal,
   readSessionCeiling,
@@ -233,7 +230,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     ].filter((m): m is PermissionMode => m !== undefined);
     let nextPermCeiling: PermissionMode | undefined;
     if (permCeilingCandidates.length > 0) {
-      nextPermCeiling = permCeilingCandidates.reduce((tightest, cur) => intersectModeCeiling(tightest, cur));
+      nextPermCeiling = permCeilingCandidates.reduce((tightest, cur) => intersectPermissionModes(tightest, cur));
     }
 
     const autonomyCeilingCandidates = [
@@ -269,7 +266,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
 
     const narrowedPermission: PermissionMode | undefined =
-      nextPermCeiling !== undefined ? intersectModeCeiling(hostMode, nextPermCeiling) : undefined;
+      nextPermCeiling !== undefined ? intersectPermissionModes(hostMode, nextPermCeiling) : undefined;
     let narrowedAutonomy: AutonomyLevel | undefined;
     if (nextAutonomyCeiling !== undefined) {
       narrowedAutonomy = intersectAutonomyLevels(hostAutonomy, nextAutonomyCeiling);
@@ -1176,7 +1173,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     daemon.execution?.registerExecutionTools();
   };
 
-  const buildSystemPromptForSession = (cwd: string, sessionId?: string): string => {
+  const buildSystemPromptForSession = async (cwd: string, sessionId?: string): Promise<string> => {
     const parts: string[] = [
       [
         `You are GoodVibes, an autonomous coding and operations assistant running on ${process.platform}/${process.arch}.`,
@@ -1204,15 +1201,24 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       const profileMd = sink.getSetting<string | null>('owner.profileMarkdown', null);
       if (profileMd && profileMd.trim()) {
         const disclosure = isExposed ? 'closed' : 'open';
-        const sanitizedProfileMd = live.ownerProfileStore
-          ? live.ownerProfileStore.sanitizeLegacyProfileMarkdownForSession(profileMd, sessionId, {
-              disclosure,
-              includeIdentity: false,
-            })
-          : sanitizeLegacyProfileMarkdown(profileMd, disclosure, {
-              includeIdentity: false,
-              secretValues: secretValuesProvider(),
-            });
+        let sanitizedProfileMd = '';
+        if (live.ownerProfileStore) {
+          sanitizedProfileMd = live.ownerProfileStore.sanitizeLegacyProfileMarkdownForSession(profileMd, sessionId, {
+            disclosure,
+            includeIdentity: false,
+          });
+        } else {
+          let ownerProfileRt = live.optInRuntimes.ownerProfile;
+          if (!ownerProfileRt) {
+            const mod = await import('@goodvibes/mod-owner-profile');
+            ownerProfileRt = { sanitizeLegacyProfileMarkdown: mod.sanitizeLegacyProfileMarkdown };
+            live.optInRuntimes.ownerProfile = ownerProfileRt;
+          }
+          sanitizedProfileMd = ownerProfileRt.sanitizeLegacyProfileMarkdown(profileMd, disclosure, {
+            includeIdentity: false,
+            secretValues: secretValuesProvider(),
+          });
+        }
         if (sanitizedProfileMd.trim()) {
           parts.push(sanitizedProfileMd.trim().slice(0, 2000));
         }
@@ -1226,9 +1232,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if (pinnedTurnOne) {
           parts.push(pinnedTurnOne);
         }
-      } else {
+      } else if (live.optInRuntimes.skills) {
         const activeSkills = live.skillsRegistry.list({ onlyEnabled: true });
-        const indexText = buildAvailableSkillsIndex(activeSkills);
+        const indexText = live.optInRuntimes.skills.buildAvailableSkillsIndex(activeSkills);
         if (indexText) parts.push(indexText);
       }
     }
@@ -1250,7 +1256,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     try {
       const isNonOwner = engine.getSessionOverrides(turnCtx.sessionId)?.turnInputParty?.party === 'other';
       const memHandle = live.memoryHandle;
-      const injected = await buildTurnKnowledgeInjection({
+      let knowledgeRt = live.optInRuntimes.knowledge;
+      if (!knowledgeRt) {
+        const mod = await import('@goodvibes/mod-knowledge');
+        knowledgeRt = {
+          TurnInjectionHistory: mod.TurnInjectionHistory,
+          buildTurnKnowledgeInjection: mod.buildTurnKnowledgeInjection,
+        };
+        live.optInRuntimes.knowledge = knowledgeRt;
+      }
+      const history = await getTurnInjectionHistory();
+      const injected = await knowledgeRt.buildTurnKnowledgeInjection({
         sessionId: turnCtx.sessionId,
         turnId: turnCtx.turnId,
         query: turnCtx.queryHint,
@@ -1269,7 +1285,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         knowledgeStore: live.knowledgeStore,
         judgmentPort: live.currentJudgmentPort,
         getExtraSecrets: secretValuesProvider,
-        history: getTurnInjectionHistory(),
+        history,
         ...(turnCtx.signal ? { signal: turnCtx.signal } : {}),
       });
       if (turnCtx.signal?.aborted || live.daemonStopped || sink.isClosed() || !sink.getSession(turnCtx.sessionId)) {
@@ -1406,7 +1422,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted || !sink.getSession(ctx.session.id)) {
           throw new Error(`Daemon stopped, session deleted, or turn aborted before driver start: ${ctx.session.id}`);
         }
-        const readLiveSessionSecurity = () => {
+        const readLiveSessionSecurity = async () => {
           reclampSessionCeilingForLiveGlobal(sink, engine, policy, ctx.session.id, isPeerExposed(ctx.session.id));
           const ov = engine.getSessionOverrides(ctx.session.id);
           const effPermMode = policy.clampPermissionMode(
@@ -1428,17 +1444,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ? mapProfile
               : undefined;
           const profileId = rawProfileCandidate?.trim() || undefined;
-          const baseSystemPrompt = buildSystemPromptForSession(cwd, ctx.session.id);
+          const baseSystemPrompt = await buildSystemPromptForSession(cwd, ctx.session.id);
           const systemPrompt = [baseSystemPrompt, ov?.systemPrompt]
             .filter((s): s is string => Boolean(s && s.trim()))
             .join('\n\n') || undefined;
           return { ov, effPermMode, nonOwner, exposed, reasoning, profileId, systemPrompt };
         };
-        let liveSec = readLiveSessionSecurity();
+        let liveSec = await readLiveSessionSecurity();
         let cached = activeDriverSessions.get(ctx.session.id);
         const canReuseCached = (
           entry: typeof cached,
-          sec: ReturnType<typeof readLiveSessionSecurity>,
+          sec: Awaited<ReturnType<typeof readLiveSessionSecurity>>,
         ): boolean => {
           if (!entry) return false;
           const needsReasoningRecreate = entry.reasoningEffort !== sec.reasoning && !entry.session.setReasoningEffort;
@@ -1480,7 +1496,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             if (!sink.getSession(ctx.session.id)) {
               throw new Error(`Session deleted during driver update: ${ctx.session.id}`);
             }
-            liveSec = readLiveSessionSecurity();
+            liveSec = await readLiveSessionSecurity();
           }
           const stillValidAfterModel =
             !updateFailedWhileEvicted
@@ -1507,7 +1523,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (!sink.getSession(ctx.session.id)) {
                 throw new Error(`Session deleted during driver update: ${ctx.session.id}`);
               }
-              liveSec = readLiveSessionSecurity();
+              liveSec = await readLiveSessionSecurity();
             }
             if (
               !updateFailedWhileEvicted
@@ -1579,7 +1595,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               throw new Error(`Session paused via fleet.pause before driver start: ${ctx.session.id}`);
             }
             const attemptMcpGen = live.mcpConfigGeneration;
-            liveSec = readLiveSessionSecurity();
+            liveSec = await readLiveSessionSecurity();
             const {
               ov: attemptOv,
               effPermMode: attemptPermMode,
@@ -1668,7 +1684,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ) {
                 throw new Error(`Session worktree, driver, or model changed during driver startup: ${ctx.session.id}`);
               }
-              const latest = readLiveSessionSecurity();
+              const latest = await readLiveSessionSecurity();
               const boundaryChanged =
                 latest.effPermMode !== attemptPermMode
                 || (!attemptNonOwner && latest.nonOwner)
@@ -1763,9 +1779,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             }
           }
           // Commit Turn-1 skills baseline ONLY once the system prompt is actually delivered to driver.startSession
-          if (live.skillsRegistry && !liveSec.nonOwner && !skillsTurnOneRendered.has(ctx.session.id)) {
+          if (live.skillsRegistry && live.optInRuntimes.skills && !liveSec.nonOwner && !skillsTurnOneRendered.has(ctx.session.id)) {
             const activeSkills = live.skillsRegistry.list({ onlyEnabled: true });
-            const tracker = new SkillsIndexDeltaTracker();
+            const tracker = new live.optInRuntimes.skills.SkillsIndexDeltaTracker();
             const snap = tracker.snapshot(activeSkills);
             skillsDeltaTrackers.set(ctx.session.id, tracker);
             skillsTurnOneIndex.set(ctx.session.id, snap.renderedIndex);

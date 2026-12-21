@@ -31,7 +31,8 @@ import type { KnowledgeGraphStore, TurnInjectionHistory } from '@goodvibes/mod-k
 import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
 import type { ObserveService } from '@goodvibes/mod-observe';
 import type { OwnerProfileStore } from '@goodvibes/mod-owner-profile';
-import type { CardMaterialRedactor, PaymentsRuntimeHandle } from '@goodvibes/mod-payments';
+import type { CardMaterialRedactor } from '@goodvibes/redaction';
+import type { PaymentsRuntimeHandle } from '@goodvibes/mod-payments';
 import type { PeerLinkStore } from '@goodvibes/mod-peer-links';
 import type { PowerManager, PowerManagerOptions } from '@goodvibes/mod-power';
 import type {
@@ -67,6 +68,7 @@ import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
+import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import type { DaemonHandoffV2Service } from './handoff-v2.ts';
 import type { ExternalProtocolsHandler } from './external-protocols.ts';
 import type { DaemonOidcAuthService } from './oidc-routes.ts';
@@ -297,6 +299,7 @@ export interface DaemonLiveServices {
   powerManager: PowerManager | null;
   activeBrowserHandle: BrowserController | null;
   activePaymentsHandle: PaymentsRuntimeHandle | null;
+  readonly optInRuntimes: DaemonOptInRuntimes;
   currentJudgmentPort: JudgmentPort | undefined;
   currentDecisionTarget: DecisionTargetInfo | undefined;
   hub: KernelWsHub | null;
@@ -401,7 +404,7 @@ export interface DaemonContext {
   readonly skillsDeltaTrackers: Map<string, SkillsIndexDeltaTracker>;
   readonly skillsTurnOneRendered: Set<string>;
   readonly skillsTurnOneIndex: Map<string, string>;
-  readonly getTurnInjectionHistory: () => TurnInjectionHistory;
+  readonly getTurnInjectionHistory: () => Promise<TurnInjectionHistory>;
   readonly sessionCwdCache: Map<string, string>;
   readonly pausedFleetSessions: Set<string>;
   readonly pendingContextEdits: Map<string, ContextEditEntry[]>;

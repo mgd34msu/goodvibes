@@ -399,6 +399,10 @@ export function handleVarAndOptionBuiltins(
       noteUnread('shopt -s extglob enables extended glob syntax');
       state.mutations += 1;
     }
+    if (hasSetFlag && rest.some((w) => w.built || w.value === 'nocaseglob')) {
+      noteUnread('shopt -s nocaseglob enables case-insensitive glob matching');
+      state.mutations += 1;
+    }
     if (hasSetFlag && rest.some((w) => w.built || w.value === 'cdable_vars')) {
       state.cdpathSet = true;
       state.cwdBuiltinsOpaque = true;
@@ -409,6 +413,10 @@ export function handleVarAndOptionBuiltins(
     );
     if (hasUnsetFlag && rest.some((w) => w.built || w.value === 'globskipdots')) {
       noteUnread('shopt -u globskipdots enables glob expansion of "." and ".." parent directories');
+      state.mutations += 1;
+    }
+    if (hasUnsetFlag && rest.some((w) => w.built || w.value === 'globasciiranges')) {
+      noteUnread('shopt -u globasciiranges enables locale-collation glob ranges');
       state.mutations += 1;
     }
   } else if (prog === 'set') {
@@ -1154,6 +1162,10 @@ export function handleShellInterpreter(
           noteUnread(`${prog} -O ${optWord.value} enables extended glob syntax`);
           subShellState.mutations += 1;
         }
+        if (optWord.built || optWord.value === 'nocaseglob') {
+          noteUnread(`${prog} -O ${optWord.value} enables case-insensitive glob matching`);
+          subShellState.mutations += 1;
+        }
         if (optWord.built || optWord.value === 'lastpipe') {
           subShellState.lastpipeEnabled = true;
           subShellState.mutations += 1;
@@ -1163,9 +1175,15 @@ export function handleShellInterpreter(
           subShellState.cwdBuiltinsOpaque = true;
           subShellState.mutations += 1;
         }
-      } else if (optFlag === 'O' && !enableFlag && (optWord.built || optWord.value === 'globskipdots')) {
-        noteUnread(`${prog} +O ${optWord.value} disables globskipdots`);
-        subShellState.mutations += 1;
+      } else if (optFlag === 'O' && !enableFlag) {
+        if (optWord.built || optWord.value === 'globskipdots') {
+          noteUnread(`${prog} +O ${optWord.value} disables globskipdots`);
+          subShellState.mutations += 1;
+        }
+        if (optWord.built || optWord.value === 'globasciiranges') {
+          noteUnread(`${prog} +O ${optWord.value} disables globasciiranges`);
+          subShellState.mutations += 1;
+        }
       }
     };
     const rcPipedStdin = optionsWalk?.pipedStdin === true || state.stdinRedirected || hasInputRedirect(redirects);

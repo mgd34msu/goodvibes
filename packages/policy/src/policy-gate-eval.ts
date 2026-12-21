@@ -314,17 +314,22 @@ export function checkNeverRunWithPatterns(
             if (!a.startsWith('--')) continue;
             const eq = a.indexOf('=');
             const flagName = eq > 0 ? a.slice(0, eq) : a;
-            if (flagName.length < 4) continue;
-            let matchesCmdLong = false;
+            if (flagName.length < 3) continue;
+            let matchedCmdLong: string | undefined;
             for (const cf of wrapperCmdFlags) {
               if (cf.startsWith('--') && cf.startsWith(flagName)) {
-                matchesCmdLong = true;
+                matchedCmdLong = cf;
                 break;
               }
             }
-            if (!matchesCmdLong) continue;
+            if (!matchedCmdLong) continue;
             const payload = eq > 0 ? a.slice(eq + 1) : prog.args[ci + 1];
             if (payload) {
+              if (pName === 'env' && matchedCmdLong === '--split-string') {
+                const remainingArgs = eq > 0 ? prog.args.slice(ci + 1) : prog.args.slice(ci + 2);
+                const hitEnv = checkRecoveredCommand(shellQuoteArgv(['env', '-S', payload, ...remainingArgs]), progCwd);
+                if (hitEnv) return hitEnv;
+              }
               const hit = checkRecoveredCommand(payload, progCwd);
               if (hit) return hit;
             }

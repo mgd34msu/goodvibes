@@ -64,7 +64,7 @@ const UNSAFE_REMEMBER_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
 
 const UNSAFE_REMEMBER_CONTAINER_HEADS: ReadonlySet<string> = new Set(['docker', 'podman', 'nerdctl', 'finch']);
 const UNSAFE_REMEMBER_CONTAINER_SUBCOMMANDS: ReadonlySet<string> = new Set([
-  'run', 'exec', 'cp', 'compose', 'build', 'buildx', 'login', 'push',
+  'run', 'exec', 'cp', 'compose', 'build', 'buildx', 'builder', 'play', 'kube', 'login', 'push',
   'container', 'volume', 'system', 'swarm', 'plugin', 'context', 'trust', 'secret', 'config', 'stack', 'service',
 ]);
 

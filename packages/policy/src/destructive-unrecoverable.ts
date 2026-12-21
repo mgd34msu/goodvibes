@@ -12,6 +12,8 @@ import {
   SQL_SCRIPT_INCLUDE_RE,
   SQLITE_READ_DOT_RE,
   SQLITE_TWO_ARG_VALUE_FLAGS,
+  stripSqlCommentsBothModes,
+  stripSqlCommentsVariants,
 } from './db-client-flags.ts';
 import { normalizeCandidatePath } from './product-reach.ts';
 import { type SameCommandWriteState, wasPathWrittenInCommand } from './product-reach-paths.ts';
@@ -44,7 +46,7 @@ export const UNRECOVERABLE_DB_CLIENTS: ReadonlySet<string> = new Set([
   'mongo', 'mongosh', 'redis-cli', 'valkey-cli', 'duckdb', 'cqlsh',
 ]);
 
-const UNRECOVERABLE_DB_RE = /\b(?:drop\s+(?:(?:global\s+|local\s+)?temporary\s+table|temp\s+table|materialized\s+view|table|database|schema|collection|index|view|keyspace)|truncate\s+(?:table\s+)?[`"\w]|flushall|flushdb|dropdatabase\s*\(|\.drop\s*\()/i;
+const UNRECOVERABLE_DB_RE = /\b(?:drop\s+(?:(?:global\s+|local\s+)?temporary\s+table|temp\s+table|materialized\s+view|table|database|schema|collection|index|view|keyspace)|truncate\s+(?:table\s+)?[`"\w]|delete\s+from\s+(?:only\s+)?[`"[\w]|flushall|flushdb|dropdatabase\s*\(|\.drop\s*\()/i;
 
 const PSQL_SET_VAR_CMD_RE = /\\(?:set|gset|getenv|prompt)\b/i;
 
@@ -59,7 +61,7 @@ const DB_SQL_OR_EXEC_VALUE_FLAGS: ReadonlySet<string> = new Set([
 
 function isDbScriptFileFlag(p: string, flagName: string): boolean {
   if (p === 'sqlite3') return flagName === '-init' || flagName === '--init';
-  if (p === 'duckdb') return flagName === '-init' || flagName === '--init' || flagName === '-f' || flagName === '--file';
+  if (p === 'duckdb') return flagName === '-init' || flagName === '--init' || flagName === '-f' || flagName === '--f' || flagName === '--file';
   if (p === 'psql') return flagName === '-f' || flagName === '--file';
   if (p === 'mysql' || p === 'mariadb') return false;
   return DB_SCRIPT_FILE_FLAGS.has(flagName);
@@ -67,30 +69,45 @@ function isDbScriptFileFlag(p: string, flagName: string): boolean {
 
 function isDbSqlExecFlag(p: string, flagName: string): boolean {
   if (p === 'sqlite3') return flagName === '-cmd' || flagName === '--cmd';
-  if (p === 'duckdb') return flagName === '-cmd' || flagName === '--cmd' || flagName === '-c' || flagName === '--command';
+  if (p === 'duckdb') {
+    return (
+      flagName === '-cmd'
+      || flagName === '--cmd'
+      || flagName === '-c'
+      || flagName === '--c'
+      || flagName === '--command'
+      || flagName === '-s'
+      || flagName === '--s'
+    );
+  }
   if (p === 'psql') return flagName === '-c' || flagName === '--command';
   if (p === 'mysql' || p === 'mariadb') return flagName === '-e' || flagName === '--execute' || flagName === '--init-command';
   return DB_SQL_OR_EXEC_VALUE_FLAGS.has(flagName);
 }
 
-function normalizeDbArgTokenForUnrecoverableCheck(token: string): string {
+function sqlHasUnrecoverableDdl(sql: string): boolean {
+  for (const variant of stripSqlCommentsVariants(sql)) {
+    if (UNRECOVERABLE_DB_RE.test(variant)) return true;
+  }
+  return false;
+}
+
+function normalizeDbArgTokenVariants(token: string): readonly string[] {
   if (token.startsWith('--')) {
     const eq = token.indexOf('=');
-    if (eq < 0) return token;
-    return `${token.slice(0, eq + 1)}${normalizeSqlForUnrecoverableCheck(token.slice(eq + 1))}`;
+    if (eq < 0) return [token];
+    const prefix = token.slice(0, eq + 1);
+    const val = token.slice(eq + 1);
+    return stripSqlCommentsVariants(val).map((v) => `${prefix}${v}`);
   }
-  return normalizeSqlForUnrecoverableCheck(token);
+  return stripSqlCommentsVariants(token);
 }
 
 export function normalizeSqlForUnrecoverableCheck(sql: string): string {
   // Unwrap MySQL/MariaDB executable conditional comments (`/*!50000 ... */`, `/*M!100000 ... */`)
-  // before stripping ordinary block comments (`/* ... */`) and line comments (`-- ...` / `# ...`),
-  // so obfuscated DDL like `/*!50000 DROP*/ /*!50000 TABLE users */` or `DROP/*x*/TABLE`
-  // normalizes cleanly to `DROP TABLE`.
-  return sql
-    .replace(/\/\*M?!\d*([\s\S]*?)(?:\*\/|$)/g, ' $1 ')
-    .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ')
-    .replace(/(?:--[^\r\n]*|#[^\r\n]*)/g, ' ');
+  // and strip both flat and nested SQL comments cleanly.
+  const { flat, nested } = stripSqlCommentsBothModes(sql);
+  return UNRECOVERABLE_DB_RE.test(nested) ? nested : flat;
 }
 
 export function splitGitSubcommandOptions(
@@ -253,8 +270,7 @@ function inspectDbScriptFile(
   if (!readRes.ok) {
     return `unreadable database script "${cleaned}" via "${p}"`;
   }
-  const normalized = normalizeSqlForUnrecoverableCheck(readRes.content);
-  if (UNRECOVERABLE_DB_RE.test(readRes.content) || UNRECOVERABLE_DB_RE.test(normalized)) {
+  if (sqlHasUnrecoverableDdl(readRes.content)) {
     return `unrecoverable database destruction in script "${cleaned}" via "${p}"`;
   }
   if (SQL_SCRIPT_INCLUDE_RE.test(readRes.content)) {
@@ -328,8 +344,7 @@ function inspectDbStdinPayload(
       if (r.target.built) {
         return `unrecoverable or dynamic database statement via here-string to "${p}"`;
       }
-      const norm = normalizeSqlForUnrecoverableCheck(r.target.value);
-      if (UNRECOVERABLE_DB_RE.test(r.target.value) || UNRECOVERABLE_DB_RE.test(norm)) {
+      if (sqlHasUnrecoverableDdl(r.target.value)) {
         return `unrecoverable database destruction via here-string to "${p}"`;
       }
       const incHit = inspectInlineSqlForIncludes(p, r.target.value, false, ctx, collectedSqls);
@@ -346,16 +361,14 @@ function inspectDbStdinPayload(
         if (/[$`]/.test(body)) {
           return `unrecoverable or dynamic database statement via here-document to "${p}"`;
         }
-        const norm = normalizeSqlForUnrecoverableCheck(body);
-        if (UNRECOVERABLE_DB_RE.test(body) || UNRECOVERABLE_DB_RE.test(norm)) {
+        if (sqlHasUnrecoverableDdl(body)) {
           return `unrecoverable database destruction via here-document to "${p}"`;
         }
         const incHit = inspectInlineSqlForIncludes(p, body, false, ctx, collectedSqls);
         if (incHit) return incHit;
       }
       for (const body of quotedBodies) {
-        const norm = normalizeSqlForUnrecoverableCheck(body);
-        if (UNRECOVERABLE_DB_RE.test(body) || UNRECOVERABLE_DB_RE.test(norm)) {
+        if (sqlHasUnrecoverableDdl(body)) {
           return `unrecoverable database destruction via here-document to "${p}"`;
         }
         const incHit = inspectInlineSqlForIncludes(p, body, false, ctx, collectedSqls);
@@ -387,7 +400,7 @@ function inspectDbStdinPayload(
  * `--eval-ldb`/`--ldb`/`--pipe`); and fails closed on dynamic/globbed flags, GNU long-option
  * prefixes, short-flag clusters, and `--` option-terminator desyncs.
  */
-const PSQL_VAR_REF_RE = /(?<!:):(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))(?!:)/g;
+const PSQL_VAR_REF_RE = /(?<!:):(?!:)(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))/g;
 
 function inspectPsqlVariableInterpolation(
   sqlText: string,
@@ -396,7 +409,7 @@ function inspectPsqlVariableInterpolation(
   ctx?: DbUnrecoverableInspectContext,
 ): string | undefined {
   const hasSetCmd = PSQL_SET_VAR_CMD_RE.test(sqlText);
-  const hasVarRef = /(?<!:):(?:'[A-Za-z_][A-Za-z0-9_]*'|"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)(?!:)/.test(sqlText);
+  const hasVarRef = /(?<!:):(?!:)(?:'[A-Za-z_][A-Za-z0-9_]*'|"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)/.test(sqlText);
   if (!hasVarRef) return undefined;
   if (hasSetCmd || hasUnresolvedPsqlVar) {
     return 'unrecoverable or dynamic psql variable interpolation via "psql"';
@@ -411,8 +424,7 @@ function inspectPsqlVariableInterpolation(
     return sq !== undefined ? `'${val}'` : dq !== undefined ? `"${val}"` : val;
   });
   if (!substitutedAny) return undefined;
-  const norm = normalizeSqlForUnrecoverableCheck(expanded);
-  if (UNRECOVERABLE_DB_RE.test(expanded) || UNRECOVERABLE_DB_RE.test(norm)) {
+  if (sqlHasUnrecoverableDdl(expanded)) {
     return 'unrecoverable database destruction via "psql"';
   }
   const incHit = inspectInlineSqlForIncludes('psql', expanded, false, ctx);
@@ -452,8 +464,10 @@ export function checkDbClientUnrecoverableExpanded(
   const psqlStdinTexts = p === 'psql' ? [...collectPsqlStdinTexts(ctx), ...stdinCollectedSqls] : [];
   for (const combo of expanded.combos) {
     const joined = combo.map((it) => it.value).join(' ');
-    const normalizedJoined = combo.map((it) => normalizeDbArgTokenForUnrecoverableCheck(it.value)).join(' ');
-    if (UNRECOVERABLE_DB_RE.test(joined) || UNRECOVERABLE_DB_RE.test(normalizedJoined)) {
+    if (
+      sqlHasUnrecoverableDdl(joined)
+      || combo.some((it) => normalizeDbArgTokenVariants(it.value).some((v) => UNRECOVERABLE_DB_RE.test(v)))
+    ) {
       return `unrecoverable database destruction via "${p}"`;
     }
     let afterDash = false;
@@ -462,9 +476,11 @@ export function checkDbClientUnrecoverableExpanded(
     const positionals: string[] = [];
     const psqlVars = new Map<string, string>();
     let hasUnresolvedPsqlVar = false;
+    let psqlHasSetVar = false;
     const psqlInlineSqls: string[] = [];
     const psqlFileSqls = p === 'psql' ? ([] as string[]) : undefined;
     const recordPsqlVarAssignment = (rawAssign: string | undefined, unresolved: boolean): void => {
+      psqlHasSetVar = true;
       if (unresolved || !rawAssign) {
         hasUnresolvedPsqlVar = true;
         return;
@@ -703,7 +719,7 @@ export function checkDbClientUnrecoverableExpanded(
         const varHit = inspectPsqlVariableInterpolation(
           sqlPayload,
           psqlVars,
-          hasUnresolvedPsqlVar || sawPsqlSetCmd,
+          hasUnresolvedPsqlVar || sawPsqlSetCmd || psqlHasSetVar,
           ctx,
         );
         if (varHit) return varHit;

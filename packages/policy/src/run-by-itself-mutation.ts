@@ -20,6 +20,7 @@ import {
 } from './product-reach-paths.ts';
 import { analyzeSedScript, classifyBsdInPlaceSecondPositional } from './product-reach-interpreters.ts';
 import { parseSearchPath, writesRunByItself } from './run-by-itself.ts';
+import { CONTAINER_BUILD_RUNTIMES, extractContainerBuildWriteTargets } from './shell-ast/container-build-flags.ts';
 import { extractNetworkExecWriteTargets } from './shell-ast/walk-network-exec.ts';
 import {
   REDIRECT_FD_PREFIX_RE,
@@ -122,7 +123,7 @@ const GIT_CONFIG_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
 
 const RUN_BY_ITSELF_WRITER_PROGS: ReadonlySet<string> = new Set([
   'tee', 'cp', 'mv', 'install', 'ln', 'touch', 'dd', 'sed', 'gsed', 'sort', 'sponge', 'curl', 'wget', 'rsync', 'patch', 'crontab',
-  'tar', 'gtar', 'bsdtar', 'unzip', 'git', 'ssh', 'slogin', 'autossh', 'socat', 'ncat', 'nc', 'netcat',
+  'tar', 'gtar', 'bsdtar', 'unzip', 'git', 'ssh', 'slogin', 'autossh', 'socat', 'ncat', 'nc', 'netcat', 'docker', 'podman', 'nerdctl', 'finch',
 ]);
 
 function extractSedWriteTargets(script: string): readonly string[] {
@@ -1356,18 +1357,9 @@ export function detectRunByItselfMutation(
               if (!a.startsWith('--') && /^-[a-zA-Z]+$/.test(a)) {
                 for (let j = 1; j < a.length; j += 1) {
                   const ch = a[j]!;
-                  if (ch === 'l') {
-                    sawListFlag = true;
-                  } else if (ch === 'u') {
-                    if (j === a.length - 1) {
-                      if (ci + 1 >= prog.args.length) sawMutatingOrUnknown = true;
-                      else ci += 1;
-                    }
-                    break;
-                  } else {
-                    sawMutatingOrUnknown = true;
-                    break;
-                  }
+                  if (ch === 'l') { sawListFlag = true; }
+                  else if (ch === 'u') { if (j === a.length - 1) { if (ci + 1 >= prog.args.length) sawMutatingOrUnknown = true; else ci += 1; } break; }
+                  else { sawMutatingOrUnknown = true; break; }
                 }
                 if (sawMutatingOrUnknown) break;
                 continue;
@@ -1388,6 +1380,10 @@ export function detectRunByItselfMutation(
             const netRes = extractNetworkExecWriteTargets(p, prog.words.slice(1));
             for (const t of netRes.targets) pushTarget(t.value, t.built);
             if (netRes.opaque) return `${p} uses dynamic or globbed option/target`;
+          } else if (CONTAINER_BUILD_RUNTIMES.has(p)) {
+            const buildRes = extractContainerBuildWriteTargets(prog.words.slice(1));
+            for (const t of buildRes.targets) pushTarget(t.value, t.built);
+            if (buildRes.opaque) return `${p} build uses dynamic or globbed option/target`;
           } else {
             const shortValueFlags = p === 'install' ? INSTALL_SHORT_VALUE_FLAGS : CP_MV_LN_SHORT_VALUE_FLAGS;
             const supportsTargetDirFlag = p === 'cp' || p === 'mv' || p === 'install' || p === 'ln';

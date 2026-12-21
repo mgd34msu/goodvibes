@@ -577,15 +577,26 @@ export function globCanMatchLeadingChar(raw: string, targetChar: '-' | '@' | '+'
     }
   }
 
-  const targetCode = targetChar.charCodeAt(0);
+  const isLower = (c: number): boolean => c >= 0x61 && c <= 0x7a;
+  const isUpper = (c: number): boolean => c >= 0x41 && c <= 0x5a;
+  const isDigit = (c: number): boolean => c >= 0x30 && c <= 0x39;
+  const isSameClassAlnumRange = (lo: number, hi: number): boolean =>
+    lo <= hi && (
+      (isLower(lo) && isLower(hi))
+      || (isUpper(lo) && isUpper(hi))
+      || (isDigit(lo) && isDigit(hi))
+    );
+
   let k = 0;
   while (k < body.length) {
     const cur = body[k]!;
     const lo = cur.charCodeAt(0);
     if (k + 2 < body.length && body[k + 1] === '-') {
       const hi = body.charCodeAt(k + 2);
-      if (lo > hi) return true;
-      if (targetCode >= lo && targetCode <= hi) return true;
+      // Restrict bracket ranges strictly to same-class ASCII alphanumeric ranges (`a-z`, `A-Z`, `0-9`)
+      // because locale collation (`LC_COLLATE` / `shopt -u globasciiranges`) interleaves punctuation
+      // such as `@`, `-`, `+` inside punctuation/cross-class ranges like `[.-0]` or `[A-z]`.
+      if (!isSameClassAlnumRange(lo, hi)) return true;
       k += 3;
       continue;
     }

@@ -9,46 +9,326 @@ export const SQLITE_SAFE_DISPLAY_DOT_CMDS: ReadonlySet<string> = new Set([
 ]);
 
 export const SQLITE_FILEIO_FUNC_RE =
-  /(?:^|[\s,(;=+\-*/|&~<>!])(?:"(?:readfile|writefile|edit|load_extension)"|\[(?:readfile|writefile|edit|load_extension)\]|`(?:readfile|writefile|edit|load_extension)`|(?:readfile|writefile|edit|load_extension)\b)\s*\(/i;
+  /(?:^|[\s,(;=+\-*/|&~<>!.])(?:"(?:readfile|writefile|edit|load_extension)"|\[(?:readfile|writefile|edit|load_extension)\]|`(?:readfile|writefile|edit|load_extension)`|(?:readfile|writefile|edit|load_extension)\b)\s*\(/i;
 export const SQLITE_FILE_STMT_RE =
   /(?:^|[\r\n;])\s*(?:vacuum\b(?:\s+\S+)?\s+into\b|attach\b)|\b(?:vacuum\s+into\b|attach\s+database\b)/i;
-export const DUCKDB_FILE_EXT_RE =
-  /\bcopy\b[\s\S]*\b(?:to|from)\b|(?:^|[\r\n;])\s*(?:(?:force\s+)?install|load)\s+\S|(?:^|[\s,(;=+\-*/|&~<>!])(?:"(?:read_(?:text|blob|csv(?:_auto)?|json(?:_auto)?|ndjson(?:_auto|_objects)?|parquet|xlsx)|(?:parquet|csv|json|sqlite|postgres)_scan)"|\[(?:read_(?:text|blob|csv(?:_auto)?|json(?:_auto)?|ndjson(?:_auto|_objects)?|parquet|xlsx)|(?:parquet|csv|json|sqlite|postgres)_scan)\]|`(?:read_(?:text|blob|csv(?:_auto)?|json(?:_auto)?|ndjson(?:_auto|_objects)?|parquet|xlsx)|(?:parquet|csv|json|sqlite|postgres)_scan)`|(?:read_(?:text|blob|csv(?:_auto)?|json(?:_auto)?|ndjson(?:_auto|_objects)?|parquet|xlsx)|(?:parquet|csv|json|sqlite|postgres)_scan)\b)\s*\(/i;
+const DUCKDB_FUNC_NAME =
+  '(?:read_(?:text|blob|csv(?:_auto)?|json(?:_auto|_objects(?:_auto)?)?|ndjson(?:_auto|_objects)?|parquet|xlsx|avro)|(?:parquet|csv|json|sqlite|postgres|mysql|iceberg|delta)_(?:scan|attach|metadata|schema|file_metadata|kv_metadata|snapshots)|glob|sniff_csv|duckdb_secrets|st_read)';
+export const DUCKDB_FILE_EXT_RE = new RegExp(
+  `\\bcopy\\b[\\s\\S]*\\b(?:to|from)\\b`
+  + `|(?:^|[\\r\\n;])\\s*(?:(?:force\\s+)?install|load)\\s+\\S`
+  + `|\\b(?:export|import)\\s+database\\b`
+  + `|\\bcreate\\s+(?:or\\s+replace\\s+)?(?:(?:persistent|temporary|temp)\\s+)?secret\\b`
+  + `|\\b(?:from|join)\\s+(?:'[^']*'|"[^"]*")`
+  + `|(?:^|[\\s,(;=+\\-*/|&~<>!.])(?:"${DUCKDB_FUNC_NAME}"|\\[${DUCKDB_FUNC_NAME}\\]|\`${DUCKDB_FUNC_NAME}\`|${DUCKDB_FUNC_NAME}\\b)\\s*\\(`,
+  'i',
+);
 export const SQLITE_READ_DOT_RE = /(?:^|[\r\n])\s*\.rea(?:d)?(?:\s+([^\r\n]+)|(?=$|[\r\n]))/gi;
 export const SQLITE_ANY_DOT_CMD_RE = /(?:^|[\r\n])\s*(\.[a-z][a-z0-9_-]*)/gi;
 
 export const PSQL_DIRECT_EXEC_RE =
   /\\(?:!|o(?:ut)?\b|w(?:rite)?\b|g(?:x)?(?:\s*\(|\s*\||\s+\S)|gexec\b|copy\b|cd\b|setenv\b|s\b|e(?:dit|f|v)?\b|lo_import\b|lo_export\b)|\\[a-zA-Z?!][^\r\n]*`[^`\r\n]*`/i;
+const PSQL_SQL_FILE_FUNC_NAME =
+  '(?:pg_read_(?:file|binary_file)|pg_ls_(?:dir|logdir|waldir|tmpdir|archive_statusdir)|pg_stat_file|pg_file_(?:write|rename|unlink)|lo_(?:import|export))';
+export const PSQL_SQL_EXEC_OR_FILE_RE = new RegExp(
+  `\\bcopy\\b[\\s\\S]*\\b(?:to|from)\\s+program\\b`
+  + `|(?:^|[\\s,(;=+\\-*/|&~<>!.])(?:"${PSQL_SQL_FILE_FUNC_NAME}"|${PSQL_SQL_FILE_FUNC_NAME}\\b)\\s*\\(`,
+  'i',
+);
 export const PSQL_INCLUDE_RE =
   /\\(?:include(?:_relative)?|i[r]?)(?:\s+([^\r\n;]+)|(?=$|[\r\n;]))/gi;
 
-export const MYSQL_DIRECT_EXEC_RE = /(?:\\!|(?:^|[\r\n;])\s*(?:system\b|tee\b|pager\b))/i;
-export const MYSQL_SHORT_EXEC_RE = /\\[PT](?=\s|$|\b)/;
-export const MYSQL_INCLUDE_RE = /(?:(?:^|[\r\n;])\s*source\s+|\\\.\s*)([^\r\n;]+)/gi;
+export const MYSQL_DIRECT_EXEC_RE = /(?:\\!|(?:^|[\r\n;]|\\[gGc])\s*(?:system\b|tee\b|pager\b))/i;
+export const MYSQL_SHORT_EXEC_RE = /\\[PT]/;
+export const MYSQL_FILE_IO_RE = /\bload\s+data\b[\s\S]*\binfile\b|\binto\s+(?:outfile|dumpfile)\b/i;
+export const MYSQL_INCLUDE_RE = /(?:(?:^|[\r\n;]|\\[gGc])\s*source\s+|\\\.\s*)([^\r\n;]+)/gi;
 
 export const DB_NESTED_INCLUDE_RE =
-  /\\(?:include(?:_relative)?|i[r]?)\s+|(?:^|[\s;])(?:\.rea(?:d)?\s+|source\s+)|\\\.\s*\S/i;
+  /\\(?:include(?:_relative)?|i[r]?)\s+|(?:^|[\s;]|\\[gGc])\s*(?:\.rea(?:d)?\s+|source\s+)|\\\.\s*\S/i;
 export const SQL_SCRIPT_INCLUDE_RE =
-  /\\(?:include(?:_relative)?|i[r]?)\s+|(?:^|[\s;])(?:\.rea(?:d)?\s+|source\s+)|\\\.\s*\S|\bload\s*\(/i;
+  /\\(?:include(?:_relative)?|i[r]?)\s+|(?:^|[\s;]|\\[gGc])\s*(?:\.rea(?:d)?\s+|source\s+)|\\\.\s*\S|\bload\s*\(/i;
+
+interface SqlStripOptions {
+  readonly nested: boolean;
+  readonly unwrapMysqlConditional: boolean;
+  readonly stripHashComments: boolean;
+  readonly backslashEscapeQuotes: boolean;
+  readonly stripQuotedContents?: boolean;
+}
+
+function matchDollarQuoteTag(sql: string, start: number): string | undefined {
+  if (sql[start] !== '$') return undefined;
+  const n = sql.length;
+  let j = start + 1;
+  if (j < n && sql[j] === '$') return '$$';
+  if (j >= n || !/[A-Za-z_]/.test(sql[j]!)) return undefined;
+  j += 1;
+  while (j < n && /[A-Za-z0-9_]/.test(sql[j]!)) j += 1;
+  if (j < n && sql[j] === '$') return sql.slice(start, j + 1);
+  return undefined;
+}
+
+function scanSqlWithOptions(sql: string, opts: SqlStripOptions): string {
+  const n = sql.length;
+  const out: string[] = [];
+  let i = 0;
+  let openMysqlCond = 0;
+
+  while (i < n) {
+    const ch = sql[i]!;
+
+    // PostgreSQL escape string `E'...'` / `e'...'` (uses backslash escapes even in nested/standard mode).
+    if (
+      opts.nested
+      && (ch === 'E' || ch === 'e')
+      && i + 1 < n
+      && sql[i + 1] === "'"
+      && (i === 0 || !/[A-Za-z0-9_$]/.test(sql[i - 1]!))
+    ) {
+      out.push(ch, "'");
+      i += 2;
+      while (i < n) {
+        const sc = sql[i]!;
+        if (sc === '\\' && i + 1 < n) {
+          if (!opts.stripQuotedContents) out.push(sc, sql[i + 1]!);
+          i += 2;
+          continue;
+        }
+        if (sc === "'") {
+          i += 1;
+          if (i < n && sql[i] === "'") {
+            if (!opts.stripQuotedContents) out.push("''");
+            i += 1;
+            continue;
+          }
+          out.push("'");
+          break;
+        }
+        if (!opts.stripQuotedContents) out.push(sc);
+        i += 1;
+      }
+      continue;
+    }
+
+    // Single-quoted SQL string literal `'...'`.
+    if (ch === "'") {
+      out.push("'");
+      i += 1;
+      while (i < n) {
+        const sc = sql[i]!;
+        if (opts.backslashEscapeQuotes && sc === '\\' && i + 1 < n) {
+          if (!opts.stripQuotedContents) out.push(sc, sql[i + 1]!);
+          i += 2;
+          continue;
+        }
+        if (sc === "'") {
+          i += 1;
+          if (i < n && sql[i] === "'") {
+            if (!opts.stripQuotedContents) out.push("''");
+            i += 1;
+            continue;
+          }
+          out.push("'");
+          break;
+        }
+        if (!opts.stripQuotedContents) out.push(sc);
+        i += 1;
+      }
+      continue;
+    }
+
+    // Double-quoted SQL identifier/string `"..."`.
+    if (ch === '"') {
+      out.push('"');
+      i += 1;
+      while (i < n) {
+        const sc = sql[i]!;
+        if (opts.backslashEscapeQuotes && sc === '\\' && i + 1 < n) {
+          if (!opts.stripQuotedContents) out.push(sc, sql[i + 1]!);
+          i += 2;
+          continue;
+        }
+        if (sc === '"') {
+          i += 1;
+          if (i < n && sql[i] === '"') {
+            if (!opts.stripQuotedContents) out.push('""');
+            i += 1;
+            continue;
+          }
+          out.push('"');
+          break;
+        }
+        if (!opts.stripQuotedContents) out.push(sc);
+        i += 1;
+      }
+      continue;
+    }
+
+    // PostgreSQL / DuckDB dollar-quoted string literal `$tag$...$tag$`.
+    if (opts.nested && ch === '$') {
+      const tag = matchDollarQuoteTag(sql, i);
+      if (tag) {
+        const closeIdx = sql.indexOf(tag, i + tag.length);
+        if (closeIdx >= 0) {
+          out.push(opts.stripQuotedContents ? `${tag}${tag}` : sql.slice(i, closeIdx + tag.length));
+          i = closeIdx + tag.length;
+        } else {
+          out.push(opts.stripQuotedContents ? tag : sql.slice(i));
+          i = n;
+        }
+        continue;
+      }
+    }
+
+    // Line comment `-- ...`.
+    if (ch === '-' && i + 1 < n && sql[i + 1] === '-') {
+      i += 2;
+      while (i < n && sql[i] !== '\n' && sql[i] !== '\r') i += 1;
+      out.push(' ');
+      continue;
+    }
+
+    // MySQL `# ...` line comment.
+    if (opts.stripHashComments && ch === '#') {
+      i += 1;
+      while (i < n && sql[i] !== '\n' && sql[i] !== '\r') i += 1;
+      out.push(' ');
+      continue;
+    }
+
+    // Block comment `/* ... */` or MySQL conditional comment `/*!\d* ... */` / `/*M!\d* ... */`.
+    if (ch === '/' && i + 1 < n && sql[i + 1] === '*') {
+      if (opts.unwrapMysqlConditional) {
+        let condPos = -1;
+        if (i + 2 < n && sql[i + 2] === '!') {
+          condPos = i + 3;
+        } else if (i + 3 < n && sql[i + 2] === 'M' && sql[i + 3] === '!') {
+          condPos = i + 4;
+        }
+        if (condPos >= 0) {
+          while (condPos < n && sql[condPos]! >= '0' && sql[condPos]! <= '9') condPos += 1;
+          openMysqlCond += 1;
+          out.push(' ');
+          i = condPos;
+          continue;
+        }
+      }
+      i += 2;
+      let depth = 1;
+      while (i < n && depth > 0) {
+        if (opts.nested && sql[i] === '/' && i + 1 < n && sql[i + 1] === '*') {
+          depth += 1;
+          i += 2;
+        } else if (sql[i] === '*' && i + 1 < n && sql[i + 1] === '/') {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      out.push(' ');
+      continue;
+    }
+
+    // Closing `*/` of an unwrapped MySQL conditional comment.
+    if (opts.unwrapMysqlConditional && openMysqlCond > 0 && ch === '*' && i + 1 < n && sql[i + 1] === '/') {
+      openMysqlCond -= 1;
+      out.push(' ');
+      i += 2;
+      continue;
+    }
+
+    out.push(ch);
+    i += 1;
+  }
+
+  return out.join('');
+}
+
+/**
+ * Linear O(N) SQL comment stripper producing BOTH flat-comment (SQLite / MySQL, with
+ * `/*!...*/` / `/*M!...* /` conditional unwrap and `#` line comments) and nested-comment
+ * (PostgreSQL / DuckDB, with `$tag$...$tag$` dollar-quotes and nested `/* /* * / * /` depth)
+ * normalizations while respecting SQL string literals.
+ */
+export function stripSqlCommentsBothModes(sql: string): {
+  readonly flat: string;
+  readonly flatBackslash: string;
+  readonly nested: string;
+} {
+  return {
+    flat: scanSqlWithOptions(sql, {
+      nested: false,
+      unwrapMysqlConditional: true,
+      stripHashComments: true,
+      backslashEscapeQuotes: false,
+    }),
+    flatBackslash: scanSqlWithOptions(sql, {
+      nested: false,
+      unwrapMysqlConditional: true,
+      stripHashComments: true,
+      backslashEscapeQuotes: true,
+    }),
+    nested: scanSqlWithOptions(sql, {
+      nested: true,
+      unwrapMysqlConditional: false,
+      stripHashComments: false,
+      backslashEscapeQuotes: false,
+    }),
+  };
+}
+
+/** Deduplicated SQL variants (raw + flat + flat-backslash + nested comment-stripped). */
+export function stripSqlCommentsVariants(sql: string): readonly string[] {
+  const { flat, flatBackslash, nested } = stripSqlCommentsBothModes(sql);
+  const out: string[] = [sql];
+  if (flat !== sql) out.push(flat);
+  if (flatBackslash !== sql && flatBackslash !== flat) out.push(flatBackslash);
+  if (nested !== sql && nested !== flat && nested !== flatBackslash) out.push(nested);
+  return out;
+}
 
 export function mysqlTextHasDirectExec(text: string): boolean {
-  return MYSQL_DIRECT_EXEC_RE.test(text) || MYSQL_SHORT_EXEC_RE.test(text);
+  for (const variant of stripSqlCommentsVariants(text)) {
+    if (MYSQL_DIRECT_EXEC_RE.test(variant) || MYSQL_FILE_IO_RE.test(variant)) {
+      return true;
+    }
+  }
+  // Check unquoted `\P` / `\T` outside SQL string literals under both backslash and non-backslash quote rules.
+  const noQuotesStd = scanSqlWithOptions(text, {
+    nested: false,
+    unwrapMysqlConditional: true,
+    stripHashComments: false,
+    backslashEscapeQuotes: false,
+    stripQuotedContents: true,
+  });
+  if (MYSQL_SHORT_EXEC_RE.test(noQuotesStd)) return true;
+  const noQuotesBs = scanSqlWithOptions(text, {
+    nested: false,
+    unwrapMysqlConditional: true,
+    stripHashComments: false,
+    backslashEscapeQuotes: true,
+    stripQuotedContents: true,
+  });
+  return MYSQL_SHORT_EXEC_RE.test(noQuotesBs);
+}
+
+export function psqlTextHasDirectExec(text: string): boolean {
+  if (PSQL_DIRECT_EXEC_RE.test(text)) return true;
+  for (const variant of stripSqlCommentsVariants(text)) {
+    if (PSQL_SQL_EXEC_OR_FILE_RE.test(variant)) return true;
+  }
+  return false;
 }
 
 export function sqliteTextHasDirectExecOrUnsafeDot(text: string, isDuckDb = false): boolean {
-  const commentStripped = text
-    .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ')
-    .replace(/--[^\r\n]*/g, ' ');
-  if (
-    SQLITE_FILEIO_FUNC_RE.test(text)
-    || SQLITE_FILEIO_FUNC_RE.test(commentStripped)
-    || SQLITE_FILE_STMT_RE.test(text)
-    || SQLITE_FILE_STMT_RE.test(commentStripped)
-  ) {
-    return true;
-  }
-  if (isDuckDb && (DUCKDB_FILE_EXT_RE.test(text) || DUCKDB_FILE_EXT_RE.test(commentStripped))) {
-    return true;
+  for (const variant of stripSqlCommentsVariants(text)) {
+    if (SQLITE_FILEIO_FUNC_RE.test(variant) || SQLITE_FILE_STMT_RE.test(variant)) {
+      return true;
+    }
+    if (isDuckDb && DUCKDB_FILE_EXT_RE.test(variant)) {
+      return true;
+    }
   }
   for (const m of text.matchAll(SQLITE_ANY_DOT_CMD_RE)) {
     const cmd = m[1]!.toLowerCase();

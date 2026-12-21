@@ -7,8 +7,8 @@ import {
   isDbClientSafeBoolFlag,
   MYSQL_INCLUDE_RE,
   mysqlTextHasDirectExec,
-  PSQL_DIRECT_EXEC_RE,
   PSQL_INCLUDE_RE,
+  psqlTextHasDirectExec,
   SQLITE_READ_DOT_RE,
   SQLITE_TWO_ARG_VALUE_FLAGS,
   sqliteTextHasDirectExecOrUnsafeDot,
@@ -166,7 +166,7 @@ function inspectDbExecScriptFile(
 
 function dbClientTextHasDirectExec(name: string, text: string): boolean {
   if (name === 'sqlite3' || name === 'duckdb') return sqliteTextHasDirectExecOrUnsafeDot(text, name === 'duckdb');
-  if (name === 'psql') return PSQL_DIRECT_EXEC_RE.test(text);
+  if (name === 'psql') return psqlTextHasDirectExec(text);
   if (name === 'mysql' || name === 'mariadb') return mysqlTextHasDirectExec(text);
   return false;
 }
@@ -317,6 +317,10 @@ export function checkCliExecToolArgs(
   }
 
   if (DB_SHELL_ESCAPE_CMDS.has(name)) {
+    const PSQL_SET_VAR_CMD_RE = /\\(?:set|gset|getenv|prompt)\b/i;
+    const PSQL_VAR_REF_RE = /(?<!:):(?!:)(?:'[A-Za-z_][A-Za-z0-9_]*'|"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)/;
+    let psqlHasSetVar = false;
+    const psqlPayloads: string[] = [];
     if (hasPipedStdin) {
       return {
         reachesProduct: true,
@@ -334,6 +338,7 @@ export function checkCliExecToolArgs(
             reason: `Command "${name}" executes dynamic SQL via here-string.`,
           };
         }
+        if (name === 'psql') psqlPayloads.push(r.target.value);
         const hit = checkDbClientInlineText(name, r.target.value, cmdBase, homeDir, gvHomes, writeState);
         if (hit) return hit;
       } else if (op === '<<' || op === '<<-') {
@@ -352,10 +357,12 @@ export function checkCliExecToolArgs(
               reason: `Command "${name}" executes dynamic SQL via here-document.`,
             };
           }
+          if (name === 'psql') psqlPayloads.push(body);
           const hit = checkDbClientInlineText(name, body, cmdBase, homeDir, gvHomes, writeState);
           if (hit) return hit;
         }
         for (const body of quotedBodies) {
+          if (name === 'psql') psqlPayloads.push(body);
           const hit = checkDbClientInlineText(name, body, cmdBase, homeDir, gvHomes, writeState);
           if (hit) return hit;
         }
@@ -453,7 +460,7 @@ export function checkCliExecToolArgs(
           continue;
         }
         if (
-          (isSqliteLike && (flagName === '-init' || flagName === '--init' || (name === 'duckdb' && (flagName === '-f' || matchLongOpt(a, '--file', 4) !== null))))
+          (isSqliteLike && (flagName === '-init' || flagName === '--init' || (name === 'duckdb' && (flagName === '-f' || flagName === '--f' || matchLongOpt(a, '--file', 4) !== null))))
           || (name === 'psql' && (flagName === '-f' || matchLongOpt(a, '--file', 4) !== null))
         ) {
           const val = eq > 0 ? a.slice(eq + 1) : args[i + 1];
@@ -464,7 +471,7 @@ export function checkCliExecToolArgs(
           continue;
         }
         if (
-          (isSqliteLike && (flagName === '-cmd' || flagName === '--cmd' || (name === 'duckdb' && (flagName === '-c' || matchLongOpt(a, '--command', 4) !== null))))
+          (isSqliteLike && (flagName === '-cmd' || flagName === '--cmd' || (name === 'duckdb' && (flagName === '-c' || flagName === '--c' || flagName === '-s' || flagName === '--s' || matchLongOpt(a, '--command', 4) !== null))))
           || (name === 'psql' && (flagName === '-c' || matchLongOpt(a, '--command', 4) !== null))
           || ((name === 'mysql' || name === 'mariadb') && (
             flagName === '-e'
@@ -484,10 +491,19 @@ export function checkCliExecToolArgs(
               };
             }
             for (const rv of resolved.values) {
+              if (name === 'psql') psqlPayloads.push(rv);
               const hit = checkDbClientInlineText(name, rv, cmdBase, homeDir, gvHomes, writeState);
               if (hit) return hit;
             }
           }
+          continue;
+        }
+        if (
+          name === 'psql'
+          && (flagName === '-v' || matchLongOpt(a, '--set', 4) !== null || matchLongOpt(a, '--variable', 4) !== null)
+        ) {
+          psqlHasSetVar = true;
+          if (eq < 0 && i + 1 < args.length) i += 1;
           continue;
         }
         if (!isSqliteLike && !a.startsWith('--') && a.length > 2) {
@@ -534,10 +550,16 @@ export function checkCliExecToolArgs(
                   };
                 }
                 for (const rv of resolved.values) {
+                  if (name === 'psql') psqlPayloads.push(rv);
                   const hit = checkDbClientInlineText(name, rv, cmdBase, homeDir, gvHomes, writeState);
                   if (hit) return hit;
                 }
               }
+              break;
+            }
+            if (name === 'psql' && ch === 'v') {
+              psqlHasSetVar = true;
+              if (rem.length === 0 && i + 1 < args.length) i += 1;
               break;
             }
             if (clientShortValChars.has(ch)) {
@@ -574,6 +596,16 @@ export function checkCliExecToolArgs(
         if (hit) return hit;
       }
       positionalIndex += 1;
+    }
+    if (
+      name === 'psql'
+      && (psqlHasSetVar || psqlPayloads.some((p) => PSQL_SET_VAR_CMD_RE.test(p)))
+      && psqlPayloads.some((p) => PSQL_VAR_REF_RE.test(p))
+    ) {
+      return {
+        reachesProduct: true,
+        reason: 'Command "psql" interpolates dynamic/CLI variable into SQL or meta-command.',
+      };
     }
     return null;
   }

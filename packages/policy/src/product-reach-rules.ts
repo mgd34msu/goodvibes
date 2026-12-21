@@ -1,6 +1,21 @@
 import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import {
+  BAKE_BOOL_FLAGS,
+  BAKE_VALUE_FLAGS,
+  COMPOSE_READONLY_SUBS,
+  CONTAINER_BUILD_BOOL_FLAGS,
+  CONTAINER_BUILD_VALUE_FLAGS,
+  extractContainerBuildHostPaths,
+  findComposeSubcommand,
+  isContainerSubcommandReadOnlyHelp,
+  KUBE_PLAY_BOOL_FLAGS,
+  KUBE_PLAY_VALUE_FLAGS,
+  resolveContainerSubcommand,
+  STACK_DEPLOY_BOOL_FLAGS,
+  STACK_DEPLOY_VALUE_FLAGS,
+} from './shell-ast/container-build-flags.ts';
+import {
   canDynamicWordBeFlag,
   CONTAINER_GLOBAL_VALUE_LONG_FLAGS,
   type GlobHint,
@@ -11,7 +26,6 @@ import {
   RSYNC_BOOL_LONG_FLAGS,
   RSYNC_BOOL_SHORT_CHARS,
   RSYNC_VALUE_LONG_FLAGS,
-  skipContainerGlobalFlags,
 } from './shell-ast/option-flag-specs.ts';
 import { MOSH_SAFE_BOOL_OPTS, MOSH_SAFE_VALUE_OPTS } from './shell-ast/ssh-recipients.ts';
 import { extractTokenPathCandidates, matchShortValueFlag } from './short-flag-paths.ts';
@@ -917,54 +931,12 @@ export function checkContainerBindMounts(
     'ALL', 'SYS_ADMIN', 'DAC_OVERRIDE', 'DAC_READ_SEARCH', 'SYS_PTRACE', 'SYS_MODULE', 'SYS_RAWIO', 'MKNOD', 'SYS_CHROOT',
   ]);
   const isComposeBinary = runtimeName === 'docker-compose' || runtimeName === 'podman-compose';
-  const COMPOSE_READONLY_SUBS = new Set(['version', 'ps', 'ls', 'images', 'logs', 'top', 'port', 'help']);
-  const COMPOSE_GLOBAL_VALUE_FLAGS = new Set([
-    '-f', '--file', '-p', '--project-name', '--project-directory',
-    '--env-file', '--profile', '--ansi', '--progress', '--parallel',
-  ]);
-  const COMPOSE_GLOBAL_SHORT_VALUE_CHARS = new Set(['f', 'p']);
-  const findComposeSubcommand = (
-    tokens: readonly string[],
-    builtFlags?: readonly boolean[],
-    globFlags?: readonly GlobHint[],
-  ): { readonly sub: string; readonly sawHelpOrVersion: boolean; readonly dynamicToken?: string } => {
-    let sawHelpOrVersion = false;
-    for (let ci = 0; ci < tokens.length; ci += 1) {
-      const tok = stripOuterRawQuotes(tokens[ci]!);
-      if (tok === '--') {
-        return { sub: stripOuterRawQuotes(tokens[ci + 1] ?? '').toLowerCase(), sawHelpOrVersion };
-      }
-      if (builtFlags?.[ci] || canDynamicWordBeFlag(tok, false, globFlags?.[ci])) {
-        return { sub: '', sawHelpOrVersion, dynamicToken: tokens[ci]! };
-      }
-      if (!tok.startsWith('-')) {
-        return { sub: tok.toLowerCase(), sawHelpOrVersion };
-      }
-      if (tok === '--version' || tok === '-v' || tok === '--help' || tok === '-h') {
-        sawHelpOrVersion = true;
-        continue;
-      }
-      if (!tok.includes('=') && COMPOSE_GLOBAL_VALUE_FLAGS.has(tok) && ci + 1 < tokens.length) {
-        ci += 1;
-        continue;
-      }
-      if (!tok.startsWith('--') && tok.length > 2) {
-        for (let j = 1; j < tok.length; j += 1) {
-          if (COMPOSE_GLOBAL_SHORT_VALUE_CHARS.has(tok[j]!)) {
-            if (j === tok.length - 1 && ci + 1 < tokens.length) ci += 1;
-            break;
-          }
-        }
-      }
-    }
-    return { sub: '', sawHelpOrVersion };
-  };
   if (isComposeBinary) {
-    const composeInfo = findComposeSubcommand(containerTokens, tokenBuiltFlags, tokenGlobFlags);
+    const composeInfo = findComposeSubcommand(containerTokens, tokenBuiltFlags, tokenGlobFlags, stripOuterRawQuotes);
     if (composeInfo.dynamicToken !== undefined) {
       return {
         reachesProduct: true,
-        reason: `Container compose command "${runtimeName}" uses dynamic or globbed option/subcommand "${composeInfo.dynamicToken}".`,
+        reason: `Container compose command "${runtimeName}" uses dynamic, unrecognized, or restricted option/subcommand "${composeInfo.dynamicToken}".`,
       };
     }
     const isSafeComposeBin =
@@ -978,52 +950,73 @@ export function checkContainerBindMounts(
     }
   }
 
-  // Locate container subcommand(s) using the canonical global-flag walker (handling clustered
-  // short value flags like `-Dl info`, `-Dc default`, `-DH unix://...` and unknown flags before `--`).
-  const skippedGlobal = skipContainerGlobalFlags(
+  // Locate container subcommand(s) using the canonical global-flag & compound-subcommand walker
+  // (handling clustered short value flags, `buildx`/`builder`/`stack`/`play`/`kube` unwrapping,
+  // and official aliases `buildx f` -> `bake`, `buildx b` -> `build`).
+  const resolvedSub = resolveContainerSubcommand(
     containerTokens,
     tokenBuiltFlags,
     tokenGlobFlags,
     stripOuterRawQuotes,
   );
-  if (skippedGlobal.dynamicToken !== undefined) {
+  if (resolvedSub.dynamicToken !== undefined) {
     return {
       reachesProduct: true,
-      reason: `Container command uses dynamic or globbed option/subcommand "${skippedGlobal.dynamicToken}".`,
+      reason: `Container command uses dynamic, unrecognized, or globbed option/subcommand "${resolvedSub.dynamicToken}".`,
     };
   }
-  const subIdx = skippedGlobal.subIdx;
-  const sub = subIdx < containerTokens.length ? stripOuterRawQuotes(containerTokens[subIdx]!).toLowerCase() : '';
-  let effectiveSub = sub;
-  let subArgsStart = subIdx + 1;
-  if (sub === 'buildx' || sub === 'image' || sub === 'container' || sub === 'volume') {
-    let nextIdx = subIdx + 1;
-    while (nextIdx < containerTokens.length) {
-      const f = stripOuterRawQuotes(containerTokens[nextIdx]!);
-      if (tokenBuiltFlags?.[nextIdx] || canDynamicWordBeFlag(f, false, tokenGlobFlags?.[nextIdx])) {
-        return {
-          reachesProduct: true,
-          reason: `Container "${sub}" uses dynamic or globbed option/subcommand "${containerTokens[nextIdx]}".`,
-        };
-      }
-      if (!f.startsWith('-')) break;
-      nextIdx += !f.includes('=') && (f === '--builder' || f === '-f') && nextIdx + 1 < containerTokens.length ? 2 : 1;
-    }
-    if (nextIdx < containerTokens.length) {
-      effectiveSub = stripOuterRawQuotes(containerTokens[nextIdx]!).toLowerCase();
-      subArgsStart = nextIdx + 1;
-    }
-  }
+  const { sub, effectiveSub, subArgsStart, isBake, isBuild, isStackDeploy, isKubePlay } = resolvedSub;
 
-  if (effectiveSub === 'bake') {
-    const isReadOnlyHelp = containerTokens.slice(subArgsStart).some((t) => {
-      const c = stripOuterRawQuotes(t);
-      return c === '--help' || c === '-h' || c === '--version';
-    });
+  if (isBake) {
+    const isReadOnlyHelp = isContainerSubcommandReadOnlyHelp(
+      containerTokens.slice(subArgsStart),
+      BAKE_VALUE_FLAGS,
+      BAKE_BOOL_FLAGS,
+      tokenBuiltFlags?.slice(subArgsStart),
+      tokenGlobFlags?.slice(subArgsStart),
+      stripOuterRawQuotes,
+      true,
+    );
     if (!isReadOnlyHelp) {
       return {
         reachesProduct: true,
         reason: 'Container "buildx bake" can mount arbitrary host contexts or secrets via bake definition files.',
+      };
+    }
+  }
+
+  if (isStackDeploy) {
+    const isReadOnlyHelp = isContainerSubcommandReadOnlyHelp(
+      containerTokens.slice(subArgsStart),
+      STACK_DEPLOY_VALUE_FLAGS,
+      STACK_DEPLOY_BOOL_FLAGS,
+      tokenBuiltFlags?.slice(subArgsStart),
+      tokenGlobFlags?.slice(subArgsStart),
+      stripOuterRawQuotes,
+      false,
+    );
+    if (!isReadOnlyHelp) {
+      return {
+        reachesProduct: true,
+        reason: 'Container "stack deploy" can mount host directories or GoodVibes state via compose/stack file.',
+      };
+    }
+  }
+
+  if (isKubePlay) {
+    const isReadOnlyHelp = isContainerSubcommandReadOnlyHelp(
+      containerTokens.slice(subArgsStart),
+      KUBE_PLAY_VALUE_FLAGS,
+      KUBE_PLAY_BOOL_FLAGS,
+      tokenBuiltFlags?.slice(subArgsStart),
+      tokenGlobFlags?.slice(subArgsStart),
+      stripOuterRawQuotes,
+      false,
+    );
+    if (!isReadOnlyHelp) {
+      return {
+        reachesProduct: true,
+        reason: 'Container "play kube" can mount arbitrary host directories or GoodVibes state via Kubernetes YAML.',
       };
     }
   }
@@ -1099,11 +1092,12 @@ export function checkContainerBindMounts(
       containerTokens.slice(subArgsStart),
       tokenBuiltFlags?.slice(subArgsStart),
       tokenGlobFlags?.slice(subArgsStart),
+      stripOuterRawQuotes,
     );
     if (composeInfo.dynamicToken !== undefined) {
       return {
         reachesProduct: true,
-        reason: `Container compose command uses dynamic or globbed option/subcommand "${composeInfo.dynamicToken}".`,
+        reason: `Container compose command uses dynamic, unrecognized, or restricted option/subcommand "${composeInfo.dynamicToken}".`,
       };
     }
     const isSafeCompose =
@@ -1117,17 +1111,33 @@ export function checkContainerBindMounts(
     }
   }
 
-  if (effectiveSub === 'build') {
-    const BUILD_VALUE_FLAGS = new Set([
-      '-t', '--tag', '-f', '--file', '--target', '--platform', '--build-arg', '--label', '--network',
-      '--output', '-o', '--cache-from', '--cache-to', '--secret', '--ssh', '--add-host', '--ulimit',
-      '--cgroup-parent', '--iidfile', '--metadata-file', '--progress', '--provenance', '--sbom',
-      '--build-context', '--shm-size', '--memory', '-m', '--cpu-shares', '--cpuset-cpus', '--authfile',
-    ]);
-    const BUILD_BOOL_FLAGS = new Set([
-      '--no-cache', '--pull', '--quiet', '-q', '--rm', '--force-rm', '--compress', '--squash',
-      '--load', '--push', '--help', '-h',
-    ]);
+  if (isBuild) {
+    const buildHostInfo = extractContainerBuildHostPaths(
+      containerTokens.slice(subArgsStart),
+      tokenBuiltFlags?.slice(subArgsStart),
+      tokenGlobFlags?.slice(subArgsStart),
+      stripOuterRawQuotes,
+    );
+    if (buildHostInfo.dynamicToken !== undefined) {
+      return {
+        reachesProduct: true,
+        reason: `Container "build" uses dynamic or globbed option/output "${buildHostInfo.dynamicToken}".`,
+      };
+    }
+    for (const bp of buildHostInfo.paths) {
+      if (bp.built || checkContainerHostSource(bp.value, bp.built)) {
+        return {
+          reachesProduct: true,
+          reason: `Container build ${bp.kind} path "${bp.value}" exposes GoodVibes state directory.`,
+        };
+      }
+    }
+    if (buildHostInfo.opaque) {
+      return {
+        reachesProduct: true,
+        reason: 'Container "build" uses dynamic or uninspectable output/cache host path.',
+      };
+    }
     let afterDash = false;
     let prevBuildFlagCouldTakeValue = false;
     for (let bi = subArgsStart; bi < containerTokens.length; bi += 1) {
@@ -1200,9 +1210,9 @@ export function checkContainerBindMounts(
           }
           continue;
         }
-        if (!tok.includes('=') && BUILD_VALUE_FLAGS.has(tok) && bi + 1 < containerTokens.length) {
+        if (!tok.includes('=') && CONTAINER_BUILD_VALUE_FLAGS.has(tok) && bi + 1 < containerTokens.length) {
           bi += 1;
-        } else if (!tok.includes('=') && !BUILD_BOOL_FLAGS.has(tok)) {
+        } else if (!tok.includes('=') && !CONTAINER_BUILD_BOOL_FLAGS.has(tok)) {
           prevBuildFlagCouldTakeValue = true;
         }
         continue;

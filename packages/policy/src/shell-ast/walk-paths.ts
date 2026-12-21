@@ -30,6 +30,7 @@ import {
   stripRedirectFdPrefix,
   type ShellWord,
 } from './tokenizer.ts';
+import { CONTAINER_BUILD_RUNTIMES, extractContainerBuildWriteTargets } from './container-build-flags.ts';
 import { extractNetworkExecWriteTargets } from './walk-network-exec.ts';
 import {
   applyShellCaseAttr,
@@ -1134,6 +1135,15 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
       sink.recordPath(t.value, t.built);
     }
     if (netRes.opaque) sink.markOpaque();
+    return;
+  }
+
+  if (CONTAINER_BUILD_RUNTIMES.has(prog)) {
+    const buildRes = extractContainerBuildWriteTargets(rest);
+    for (const t of buildRes.targets) {
+      sink.recordPath(t.value, t.built);
+    }
+    if (buildRes.opaque || buildRes.hasDirectoryTreeWrite) sink.markOpaque();
     return;
   }
 

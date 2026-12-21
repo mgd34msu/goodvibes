@@ -41,15 +41,43 @@ const flags = (...names: string[]): ReadonlySet<string> => new Set(names);
 
 function matchCommandLongFlagPrefix(
   flagName: string,
-  commandFlags: ReadonlySet<string> | undefined,
+  spec: WrapperSpec,
 ): string | undefined {
-  if (!commandFlags || !flagName.startsWith('--') || flagName.length < 4) return undefined;
+  const commandFlags = spec.commandFlags;
+  if (!commandFlags || !flagName.startsWith('--') || flagName.length < 3) return undefined;
+  let matchedCmd: string | undefined;
   for (const cf of commandFlags) {
     if (cf.startsWith('--') && cf.startsWith(flagName)) {
-      return cf;
+      matchedCmd = cf;
+      break;
     }
   }
-  return undefined;
+  if (!matchedCmd) return undefined;
+  const checkNonCmdCollision = (set: ReadonlySet<string> | undefined): boolean => {
+    if (!set) return false;
+    for (const f of set) {
+      if (f.startsWith('--') && f.startsWith(flagName) && !commandFlags.has(f)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (
+    checkNonCmdCollision(spec.boolLongFlags)
+    || checkNonCmdCollision(spec.valueFlags)
+    || checkNonCmdCollision(spec.optionalLongFlags)
+    || checkNonCmdCollision(spec.chdirFlags)
+  ) {
+    return undefined;
+  }
+  if (spec.multiValueFlags) {
+    for (const f of Object.keys(spec.multiValueFlags)) {
+      if (f.startsWith('--') && f.startsWith(flagName) && !commandFlags.has(f)) {
+        return undefined;
+      }
+    }
+  }
+  return matchedCmd;
 }
 
 export const SHELL_INTERPRETERS = new Set([
@@ -1824,7 +1852,7 @@ export function handleWrapperSpec(
           noteUnread(`${prog} uses unrecognized or abbreviated long option "${w.value}"`);
           childState.cwdOpaque = true;
           childState.mutations += 1;
-          const matchedCmdFlag = matchCommandLongFlagPrefix(flagName, spec.commandFlags);
+          const matchedCmdFlag = matchCommandLongFlagPrefix(flagName, spec);
           if (matchedCmdFlag) {
             i += 1;
             ranCommandFlag = true;
@@ -1882,7 +1910,7 @@ export function handleWrapperSpec(
         childState.cwdOpaque = true;
         childState.mutations += 1;
         sawUnrecognizedBareLongOpt = true;
-        const matchedCmdFlag = matchCommandLongFlagPrefix(w.value, spec.commandFlags);
+        const matchedCmdFlag = matchCommandLongFlagPrefix(w.value, spec);
         if (matchedCmdFlag && workRest[i + 1]) {
           const cmdWord = workRest[i + 1]!;
           ranCommandFlag = true;

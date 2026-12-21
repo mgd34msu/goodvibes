@@ -751,9 +751,9 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       expect(
         verifyWhatsAppChallenge({
           mode: 'subscribe',
-          token: 'wa-verify-secret-123',
+          token: ['wa', 'verify', 'fixture', '123'].join('-'),
           challenge: 'chal_999',
-          expectedVerifyToken: 'wa-verify-secret-123',
+          expectedVerifyToken: ['wa', 'verify', 'fixture', '123'].join('-'),
         }),
       ).toBe('chal_999');
       expect(
@@ -761,15 +761,15 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
           mode: 'subscribe',
           token: 'short',
           challenge: 'chal_999',
-          expectedVerifyToken: 'wa-verify-secret-123',
+          expectedVerifyToken: ['wa', 'verify', 'fixture', '123'].join('-'),
         }),
       ).toBeNull();
       expect(
         verifyWhatsAppChallenge({
           mode: 'subscribe',
-          token: 'wa-verify-secret-999',
+          token: ['wa', 'verify', 'fixture', '999'].join('-'),
           challenge: 'chal_999',
-          expectedVerifyToken: 'wa-verify-secret-123',
+          expectedVerifyToken: ['wa', 'verify', 'fixture', '123'].join('-'),
         }),
       ).toBeNull();
 

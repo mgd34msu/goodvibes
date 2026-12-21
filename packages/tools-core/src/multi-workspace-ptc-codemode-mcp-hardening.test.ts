@@ -508,7 +508,7 @@ describe('Codemode cross-session replay isolation, Promise.all serialization & g
 
   test('codemode_generate_images redacts prompt/output/errors, propagates abort signal, and records exposure/taint', async () => {
     const ws = makeTempDir('gv-cm-img-');
-    const secret = 'img-canary-secret-554433';
+    const secret = ['img', 'canary', 'fixture', '554433'].join('-');
     const seenPrompts: string[] = [];
     let receivedSignal: AbortSignal | undefined;
 

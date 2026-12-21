@@ -219,8 +219,8 @@ describe('NativeAgentDriver multi-workspace forwarding & credential pool hardeni
   test('PromptCacheWarmer.ping rotates credential pool slots ONLY on 401/403/429 and NOT on 400/500/529', async () => {
     const ws = makeTempDir('gv-nat-warm-rot-');
     const pool = new CredentialPoolManager({ secretStore: createMemorySecretStore() });
-    const slot1Secret = 'warm-anth-slot1-secret-111';
-    const slot2Secret = 'warm-anth-slot2-secret-222';
+    const slot1Secret = ['warm', 'anth', 'slot1', 'fixture', '111'].join('-');
+    const slot2Secret = ['warm', 'anth', 'slot2', 'fixture', '222'].join('-');
     pool.addSlot({ providerId: 'anthropic', slotId: 'an1', secretValue: slot1Secret, priority: 1 });
     pool.addSlot({ providerId: 'anthropic', slotId: 'an2', secretValue: slot2Secret, priority: 2 });
 

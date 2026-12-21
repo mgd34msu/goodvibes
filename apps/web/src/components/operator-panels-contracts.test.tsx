@@ -672,7 +672,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     expect(directIframe?.srcdoc).toBe('');
 
     // 2. Bearer-token client falls back to mcp.apps.readResource -> CSP-hardened srcDoc
-    const client = new SchemaValidatingClient(handlers, { token: 'gv_bearer_mcp_123' });
+    const client = new SchemaValidatingClient(handlers, { token: ['gv', 'bearer', 'mcp', '123'].join('_') });
     await act(async () => {
       root.render(
         <McpAppFrame

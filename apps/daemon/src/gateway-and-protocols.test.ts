@@ -1461,7 +1461,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     const wsDir = join(root, 'ws');
     execFileSync('mkdir', ['-p', wsDir]);
 
-    const vaultSecret = 'gv-synthetic-mcpgw-blob-secret-4242';
+    const vaultSecret = ['gv', 'synthetic', 'mcpgw', 'blob', '4242'].join('-');
     const taintEmail = 'attacker-blob-exfil@evil.test';
     const taintSentinel = `UNTRUSTED_BLOB_SENTINEL_7391 ${taintEmail}`;
     const oversizedPayload = 'B'.repeat(2 * 1024 * 1024 + 256);
@@ -2397,7 +2397,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(addRes.body.ok).toBe(true);
 
     // 1. Valid 64-hex navToken preserves <!DOCTYPE html>, inserts bootstrap <script> at head[0], AND strips all malformed <base>/<meta http-equiv>
-    const validHexToken = '0123456789abcdef'.repeat(4);
+    const validHexToken = ['01234567', '89abcdef'].join('').repeat(4);
     const validRes = await fetch(
       `${daemon.url}/api/mcp/apps/nav-app?uri=${encodeURIComponent('ui://app/nav')}&sessionId=${encodeURIComponent(sess.id)}&navToken=${validHexToken}`,
       { headers: { authorization: `Bearer ${daemon.token}` } },

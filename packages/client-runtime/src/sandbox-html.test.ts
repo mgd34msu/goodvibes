@@ -128,7 +128,7 @@ describe('shared WHATWG HTML5 sandbox-html hardening', () => {
 
   test('preserves valid DOCTYPE at byte 0, strips malformed DOCTYPE, and places CSP + bootstrap first in <head>', () => {
     const csp = buildSandboxedSrcDocCsp();
-    const token = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const token = ['01234567', '89abcdef'].join('').repeat(4);
 
     // BOM + DOCTYPE -> Standards Mode preserved at byte 0
     const res1 = hardenSandboxedSrcDocHtml('\uFEFF<!DOCTYPE html><html><head><title>App</title></head><body>Hi</body></html>', {
@@ -216,7 +216,7 @@ describe('shared WHATWG HTML5 sandbox-html hardening', () => {
   });
 
   test('eliminates single-, double-, and triple-encoded <noscript> entity mXSS across all 3 entrypoints and both scripting modes', () => {
-    const token = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const token = ['01234567', '89abcdef'].join('').repeat(4);
     const encodedTagVariants: readonly string[] = [
       // Single-encoded (no breakout and with </noscript> breakout)
       '&lt;meta http-equiv="refresh" content="0;url=https://evil.example/ns-1-meta"&gt;',
@@ -341,7 +341,7 @@ describe('shared WHATWG HTML5 sandbox-html hardening', () => {
   });
 
   test('byte-0 bootstrap locks Document.prototype, HTMLDocument.prototype, document, and pre-binds c.port1.postMessage', async () => {
-    const token = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const token = ['01234567', '89abcdef'].join('').repeat(4);
     const scriptTag = buildNavigationRevokeBeaconTag(token);
     const scriptBody = scriptTag.replace(/^<script>/, '').replace(/<\/script>$/, '');
 

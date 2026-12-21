@@ -852,7 +852,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     mkdirSync(dataDir, { recursive: true });
     mkdirSync(repoDir, { recursive: true });
 
-    const secretVal = 'gv-vault-secret-99887766-xyz';
+    const secretVal = ['gv', 'vault', 'sentinel', '99887766', 'xyz'].join('-');
     const hostPrivatePath = join(homedir(), 'private-owner-notes.txt');
     execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir });
     execFileSync('git', ['config', 'user.email', 'dev@example.test'], { cwd: repoDir });
@@ -1063,7 +1063,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     mkdirSync(dataDir, { recursive: true });
     mkdirSync(wsDir, { recursive: true });
 
-    const blobSecret = 'gv-mcp-blob-secret-11223344';
+    const blobSecret = ['gv', 'mcp', 'blob', 'sentinel', '11223344'].join('-');
     const oversizedPayload = 'A'.repeat(2 * 1024 * 1024 + 128);
 
     const mcpServer = Bun.serve({

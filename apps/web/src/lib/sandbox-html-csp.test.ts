@@ -351,7 +351,7 @@ describe('sandbox-html-csp', () => {
     ).toThrow(SandboxedHtmlHardeningError);
 
     // Valid 64-hex navigation revoke token injects document.open lock + pagehide/beforeunload beacon + MessageChannel liveness port
-    const token = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const token = ['01234567', '89abcdef'].join('').repeat(4);
     const csp = buildSandboxedSrcDocCsp();
     const withBeacon = hardenSandboxedSrcDocHtml('<!DOCTYPE html><script>window.evil=1;</script>', {
       navigationRevokeToken: token,

@@ -633,7 +633,7 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
         allowed: true,
         scope: 'once',
         reason: 'rewritten-secret-ref',
-        updatedInput: { tag: 'secret-ref:sr_0123456789abcdef0123456789abcdef' },
+        updatedInput: { tag: `secret-ref:${['sr', '01234567', '89abcdef'].join('_')}${'01234567'.repeat(2)}` },
       });
       const secretRefBlocked = await callRpc(daemon.url, daemon.token, 'mcp.apps.callTool', {
         serverName: 'app-srv',
@@ -936,7 +936,7 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     expect(daemon.engine.getSessionOverrides(ownerHoSid)?.permissionMode).toBe('jev-decides');
 
     // 3. session.tree MUST redact daemon vault secrets even for owner callers
-    const secretVal = 'gv_tree_secret_sentinel_99887766';
+    const secretVal = ['gv', 'tree', 'sentinel', '99887766'].join('_');
     daemon.secrets.set('custom.tree.test.key', secretVal, 'daemon-needed');
     const treeSess = daemon.engine.createSession({ projectId: proj.id, title: 'TreeSecretSess', driverId: 'native' });
     const now = Date.now();

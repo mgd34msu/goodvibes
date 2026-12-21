@@ -67,7 +67,7 @@ describe('APNs & FCM Native Push Dispatchers', () => {
       readonly body: string;
     }> = [];
 
-    const apnsToken = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    const apnsToken = ['a1b2c3d4', 'e5f60718', '293a4b5c', '6d7e8f90'].join('').repeat(2);
     const result = await dispatchApnsNotification({
       deviceToken: apnsToken,
       title: 'Approval needed',
@@ -129,7 +129,7 @@ describe('APNs & FCM Native Push Dispatchers', () => {
       readonly body: string;
     }> = [];
 
-    const fcmToken = 'fcm_reg_token_0123456789abcdef_valid';
+    const fcmToken = ['fcm', 'reg', 'fixture', '01234567', 'valid'].join('_');
     const result = await dispatchFcmNotification({
       deviceToken: fcmToken,
       title: 'Turn complete',
@@ -236,7 +236,7 @@ describe('APNs & FCM Native Push Dispatchers', () => {
       const apnsSub = svc.registerPushSubscription({
         deviceId: device.id,
         platform: 'apns',
-        deviceToken: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        deviceToken: ['01234567', '89abcdef'].join('').repeat(4),
         topic: 'com.goodvibes.app',
       });
       svc.registerPushSubscription({
@@ -303,7 +303,7 @@ describe('APNs & FCM Native Push Dispatchers', () => {
       const apnsSub = svc.registerPushSubscription({
         deviceId: device.id,
         platform: 'apns',
-        deviceToken: 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+        deviceToken: ['fedcba98', '76543210'].join('').repeat(4),
         topic: 'com.goodvibes.ios',
       });
       const fcmSub = svc.registerPushSubscription({

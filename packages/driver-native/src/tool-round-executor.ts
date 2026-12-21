@@ -99,6 +99,7 @@ export interface ExecuteToolCallRoundInput {
   readonly cwd: string;
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
+  readonly isReadOnlySession?: boolean | undefined;
   readonly maxParallelToolCalls: number;
   readonly activeRepairContext: string | undefined;
   readonly signal: AbortSignal;
@@ -145,6 +146,7 @@ export async function executeToolCallRound(
     cwd,
     additionalWorkspaceRoots,
     readOnlyWorkspaceRoots,
+    isReadOnlySession,
     maxParallelToolCalls,
     activeRepairContext,
     signal,
@@ -609,6 +611,7 @@ export async function executeToolCallRound(
                   workspaceRoot: cwd,
                   ...(additionalWorkspaceRoots && additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots } : {}),
                   ...(readOnlyWorkspaceRoots && readOnlyWorkspaceRoots.length > 0 ? { readOnlyWorkspaceRoots } : {}),
+                  ...(isReadOnlySession ? { isReadOnlySession: true } : {}),
                   signal,
                   exposure,
                   taintLedger,

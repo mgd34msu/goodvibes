@@ -20,12 +20,36 @@ export const HANDOFF_MAX_UNTRACKED_FILE_BYTES = 256 * 1024;
 export const HANDOFF_MAX_TOTAL_UNTRACKED_BYTES = 4 * 1024 * 1024;
 export const HANDOFF_MAX_UNTRACKED_BASE64_CHARS = Math.ceil((HANDOFF_MAX_UNTRACKED_FILE_BYTES * 4) / 3) + 4;
 
-function isSafeHandoffRelativePath(relPath: string): boolean {
-  if (!relPath || relPath.includes('\0') || relPath.includes('\\')) return false;
-  if (relPath.startsWith('/') || /^[A-Za-z]:/.test(relPath)) return false;
-  const parts = relPath.split('/');
+const HANDOFF_HFS_IGNORABLE_RE = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
+const HANDOFF_DOT_GIT_SHORTNAME_RE = /^git~\d+$/i;
+const HANDOFF_DOT_GOODVIBES_SHORTNAME_RE = /^goodvi~\d+$/i;
+
+export function isForbiddenHandoffRepoSegment(segment: string): boolean {
+  const stripped = segment.replace(HANDOFF_HFS_IGNORABLE_RE, '').split(':')[0] ?? '';
+  const trimmed = stripped.replace(/[. ]+$/, '').toLowerCase();
+  if (!trimmed) return true;
+  if (trimmed === '.git' || HANDOFF_DOT_GIT_SHORTNAME_RE.test(trimmed)) return true;
+  if (trimmed === '.goodvibes' || HANDOFF_DOT_GOODVIBES_SHORTNAME_RE.test(trimmed)) return true;
+  if (trimmed === '.gitmodules') return true;
+  return false;
+}
+
+export function isSafeHandoffRelativePath(relPath: string): boolean {
+  if (/[\x00-\x1f\x7f]/.test(relPath)) return false;
+  const clean = relPath.trim();
+  if (
+    !clean
+    || relPath !== clean
+    || clean.startsWith('/')
+    || /^[A-Za-z]:/.test(clean)
+    || clean.includes('\\')
+    || clean.includes('"')
+  ) {
+    return false;
+  }
+  const parts = clean.split('/');
   for (const part of parts) {
-    if (!part || part === '.' || part === '..' || part === '.git') return false;
+    if (!part || part === '.' || part === '..' || isForbiddenHandoffRepoSegment(part)) return false;
   }
   return true;
 }

@@ -390,8 +390,20 @@ export class MemoryReplicationBridge {
     readonly rejected: number;
     readonly errors: readonly string[];
   }> {
+    if (!frame || typeof frame !== 'object' || Array.isArray(frame)) {
+      const reason = 'Malformed memory.delta frame';
+      this.rejectedEntries += 1;
+      this.lastRejectionReason = reason;
+      return { acceptedEntries: 0, acceptedTombstones: 0, rejected: 1, errors: [reason] };
+    }
     if (frame.originNodeId !== authenticatedSenderId) {
       const reason = `Memory delta sender mismatch ("${frame.originNodeId}" !== "${authenticatedSenderId}")`;
+      this.rejectedEntries += 1;
+      this.lastRejectionReason = reason;
+      return { acceptedEntries: 0, acceptedTombstones: 0, rejected: 1, errors: [reason] };
+    }
+    if (!Array.isArray(frame.entries) || !Array.isArray(frame.tombstones)) {
+      const reason = 'Malformed memory.delta frame: entries and tombstones must be arrays';
       this.rejectedEntries += 1;
       this.lastRejectionReason = reason;
       return { acceptedEntries: 0, acceptedTombstones: 0, rejected: 1, errors: [reason] };
@@ -470,19 +482,33 @@ export class MemoryReplicationBridge {
         }
         const chunkRes = this.chunkAssembler.ingest(env.senderId, env.payload);
         if (chunkRes.status === 'complete' && chunkRes.frame.kind === 'memory.delta') {
-          void this.ingestDeltaFrame(env.senderId, chunkRes.frame).then((res) => {
-            onIngested?.({ senderId: env.senderId, ...res });
-          });
+          void this.ingestDeltaFrame(env.senderId, chunkRes.frame)
+            .then((res) => {
+              onIngested?.({ senderId: env.senderId, ...res });
+            })
+            .catch((err) => {
+              const reason = err instanceof Error ? err.message : String(err);
+              this.rejectedEntries += 1;
+              this.lastRejectionReason = reason;
+              onIngested?.({ senderId: env.senderId, acceptedEntries: 0, acceptedTombstones: 0, rejected: 1, errors: [reason] });
+            });
         } else if (chunkRes.status === 'rejected') {
           this.rejectedEntries += 1;
           this.lastRejectionReason = chunkRes.reason;
         }
         return;
       }
-      if (env.kind === 'memory.delta' && env.payload && typeof env.payload === 'object') {
-        void this.ingestDeltaFrame(env.senderId, env.payload as MemoryDeltaFrame).then((res) => {
-          onIngested?.({ senderId: env.senderId, ...res });
-        });
+      if (env.kind === 'memory.delta' && env.payload && typeof env.payload === 'object' && !Array.isArray(env.payload)) {
+        void this.ingestDeltaFrame(env.senderId, env.payload as MemoryDeltaFrame)
+          .then((res) => {
+            onIngested?.({ senderId: env.senderId, ...res });
+          })
+          .catch((err) => {
+            const reason = err instanceof Error ? err.message : String(err);
+            this.rejectedEntries += 1;
+            this.lastRejectionReason = reason;
+            onIngested?.({ senderId: env.senderId, acceptedEntries: 0, acceptedTombstones: 0, rejected: 1, errors: [reason] });
+          });
       }
     });
   }

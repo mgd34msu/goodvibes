@@ -106,6 +106,7 @@ import {
 import {
   bindEndpointPoolCredential,
   CredentialPoolManager,
+  ROTATABLE_CREDENTIAL_HTTP_STATUSES,
   rotateEndpointPoolSlot,
   type RotateEndpointPoolSlotResult,
 } from './credential-pool.ts';
@@ -343,6 +344,8 @@ export class NativeAgentDriver implements AgentDriver {
     this.activeWarmers.clear();
     void this.geminiCache.dispose().catch(() => {});
   }
+
+  getActiveCacheWarmers(): readonly PromptCacheWarmer[] { return [...this.activeWarmers]; }
 
   private getEffectiveSecretValues(): readonly string[] {
     const base = this.options.secretValuesProvider?.() ?? [];
@@ -731,7 +734,7 @@ export class NativeAgentDriver implements AgentDriver {
           }
           return { cacheHit: (warmRes.usage?.cacheReadTokens ?? 0) > 0 };
         } catch (warmErr) {
-          if (warmSlotId && warmErr instanceof ProviderHttpError) {
+          if (warmSlotId && warmErr instanceof ProviderHttpError && ROTATABLE_CREDENTIAL_HTTP_STATUSES.has(warmErr.statusCode)) {
             this.credentialPool?.rotateOnFailure({ sessionId: sessionOpts.sessionId, providerId: warmProvKey, failedSlotId: warmSlotId, statusCode: warmErr.statusCode, retryAfterMs: warmErr.retryAfterMs, errorMessage: warmErr.message });
           }
           return { cacheHit: false };
@@ -2355,11 +2358,13 @@ export class NativeAgentDriver implements AgentDriver {
             pendingRepairUserMessageId = undefined;
             toolsExecutedThisTurn = true;
 
+            const isReadOnlySession = sessionOpts.permissionMode === 'plan' || sessionOpts.turnInputParty?.party === 'other';
             const toolRoundOutcome = await executeToolCallRound({
               toolCalls: roundToolCalls, tools: this.options.tools, pinnedWireTools,
               sessionId: sessionOpts.sessionId, cwd: sessionOpts.cwd,
               additionalWorkspaceRoots: sessionOpts.additionalWorkspaceRoots,
               readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots,
+              ...(isReadOnlySession ? { isReadOnlySession: true } : {}),
               maxParallelToolCalls, activeRepairContext, signal: localAbort.signal, callbacks,
               exposure: this.options.exposure, taintLedger: this.options.taintLedger,
               judgmentPort: this.options.judgmentPort, secretValuesProvider: effectiveSecretsProvider,

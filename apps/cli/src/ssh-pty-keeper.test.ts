@@ -6,6 +6,7 @@ import { spawnContainedProcess } from '@goodvibes/sandbox';
 import {
   PTY_KEEPER_REPLAY_MAX_BYTES,
   PYTHON_PTY_KEEPER_DAEMON_SCRIPT,
+  PYTHON_SSH_PTY_KEEPER_DISPATCH,
   SshPersistentPtyClient,
   validateKeeperPtyId,
 } from './ssh-pty-keeper.ts';
@@ -353,6 +354,33 @@ describe('Persistent Detached Remote SSH PTY Keeper', () => {
     }
 
     await keeper.close('dup-guard-1');
+    keeper.dispose();
+  });
+
+  test('pty_write computes dynamic socket timeout from timeoutMs and SshPersistentPtyClient.write forwards timeoutMs', async () => {
+    expect(PYTHON_SSH_PTY_KEEPER_DISPATCH).toContain('rpc_timeout_s = max(5.0, (write_timeout_ms + 1000.0) / 1000.0)');
+    expect(PYTHON_SSH_PTY_KEEPER_DISPATCH).toContain('keeper_rpc(pty_id, req_obj, timeout_s=rpc_timeout_s)');
+
+    const workspaceDir = makeTmpDir('gv-pty-write-to-ws-');
+    const runtimeRoot = makeTmpDir('gv-pty-write-to-xdg-');
+    const client = createLocalPythonSshClient(workspaceDir, runtimeRoot);
+    await client.start();
+    const keeper = new SshPersistentPtyClient(client);
+
+    const opened = await keeper.open({
+      ptyId: 'write-timeout-1',
+      argv: ['python3', '-c', 'import sys; line = sys.stdin.readline(); sys.stdout.write("GOT:" + line); sys.stdout.flush()'],
+      idleTtlSec: 30,
+    });
+    spawnedPtyIds.push({ runtimeDir: runtimeRoot, workspaceDir, ptyId: opened.ptyId });
+
+    await keeper.write(opened.ptyId, 'hello-dynamic-timeout\n', { timeoutMs: 8000 });
+    await waitUntil(async () => {
+      const att = await keeper.attach(opened.ptyId, { fromSeq: 0, stream: false });
+      return att.replay.includes('GOT:hello-dynamic-timeout');
+    }, 'dynamic timeout write echo');
+
+    await keeper.close(opened.ptyId);
     keeper.dispose();
   });
 });

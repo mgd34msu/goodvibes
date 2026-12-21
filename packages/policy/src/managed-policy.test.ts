@@ -8,6 +8,7 @@ import {
   MACOS_MANAGED_JSON_PATH,
   MACOS_MANAGED_PLIST_PATH,
   ManagedPolicyError,
+  ManagedPolicySchema,
   PolicyGate,
   WINDOWS_MANAGED_POLICY_PATH,
   applyManagedPolicyToAutonomyLevel,
@@ -1067,6 +1068,38 @@ describe('isolateNetwork propagation from fusedExecGateBattery through evaluator
       }
     } finally {
       rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test('ManagedPolicySchema.supportUrl accepts only http:// and https:// schemes and rejects javascript:/file:/data:', () => {
+    expect(
+      ManagedPolicySchema.safeParse({
+        schemaVersion: 1,
+        organization: 'Acme Corp',
+        supportUrl: 'https://it.acme.example/help',
+      }).success,
+    ).toBe(true);
+    expect(
+      ManagedPolicySchema.safeParse({
+        schemaVersion: 1,
+        organization: 'Acme Corp',
+        supportUrl: 'http://intranet.acme.example/help',
+      }).success,
+    ).toBe(true);
+
+    for (const unsafeUrl of [
+      'javascript:alert(1)',
+      'JAVASCRIPT:alert(1)',
+      'file:///etc/passwd',
+      'data:text/html,<script>alert(1)</script>',
+      'vbscript:msgbox(1)',
+    ]) {
+      const parsed = ManagedPolicySchema.safeParse({
+        schemaVersion: 1,
+        organization: 'Acme Corp',
+        supportUrl: unsafeUrl,
+      });
+      expect(parsed.success, `supportUrl "${unsafeUrl}" must be rejected`).toBe(false);
     }
   });
 });

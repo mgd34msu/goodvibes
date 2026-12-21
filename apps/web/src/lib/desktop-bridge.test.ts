@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   consumePairingFragment,
   defaultSameOriginWsUrl,
@@ -8,6 +10,7 @@ import {
   parseSafeDaemonUrl,
   resolveDaemonConnection,
   restartLocalDaemon,
+  saveDesktopHost,
   subscribeDesktopDaemonEvents,
   subscribeDesktopMenuEvents,
   validateDaemonWsUrl,
@@ -439,5 +442,55 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     fake.dispatchEvent(new CustomEvent('goodvibes:toggle-inspector'));
     expect(settingsCount).toBe(1);
     expect(inspectorCount).toBe(1);
+  });
+
+  test('saveDesktopHost sends exact camelCase DesktopHostProfile fields matching Rust #[serde(rename_all = "camelCase")]', async () => {
+    const rustSrc = readFileSync(resolve(import.meta.dir, '../../../desktop/src-tauri/src/lib.rs'), 'utf8');
+    expect(rustSrc).toContain('#[serde(rename_all = "camelCase")]\npub struct DesktopHostProfile');
+
+    const invocations: Array<{ readonly cmd: string; readonly args?: Record<string, unknown> | undefined }> = [];
+    installFakeWindow('tauri://localhost/', {
+      tauriInvoke: async (cmd, args) => {
+        invocations.push({ cmd, args });
+        return {
+          activeHostId: 'prod-box',
+          hosts: [
+            {
+              id: 'prod-box',
+              label: 'Prod Box',
+              url: 'https://prod.example.ts.net',
+              relayUrl: 'https://relay.example.test',
+              routeTier: 'tailscale',
+              isDefault: true,
+            },
+          ],
+        };
+      },
+    });
+
+    const saved = await saveDesktopHost({
+      id: 'prod-box',
+      label: 'Prod Box',
+      url: 'https://prod.example.ts.net',
+      relayUrl: 'https://relay.example.test',
+      routeTier: 'tailscale',
+      isDefault: true,
+    });
+    expect(saved?.activeHostId).toBe('prod-box');
+    expect(invocations).toHaveLength(1);
+    expect(invocations[0]?.cmd).toBe('save_desktop_host');
+    const hostPayload = invocations[0]?.args?.['host'] as Record<string, unknown>;
+    expect(hostPayload).toEqual({
+      id: 'prod-box',
+      label: 'Prod Box',
+      url: 'https://prod.example.ts.net',
+      relayUrl: 'https://relay.example.test',
+      routeTier: 'tailscale',
+      isDefault: true,
+    });
+    // Zero snake_case keys that Rust serde(rename_all = "camelCase") would silently drop!
+    expect('relay_url' in hostPayload).toBe(false);
+    expect('route_tier' in hostPayload).toBe(false);
+    expect('is_default' in hostPayload).toBe(false);
   });
 });

@@ -4,6 +4,7 @@ import {
   assertSafeWorkspaceDir,
   assertWithinAnyWorkspace,
   assertWithinWorkspace,
+  resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
 import { isSensitiveWorkspaceFilePath, redactTextPreservingLines, sliceUtf16SafeStart } from './sensitive-files.ts';
 
@@ -13,6 +14,13 @@ export interface MultiWorkspaceContextLike {
   readonly workspaceRoot: string;
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
+  readonly isReadOnlySession?: boolean | undefined;
+}
+
+export interface ContainedWorkspaceBindOptions {
+  readonly readOnlyCwd: boolean;
+  readonly extraRwBinds: readonly string[];
+  readonly extraRoBinds: readonly string[];
 }
 
 export interface ResolvedWorkspaceRoots {
@@ -49,10 +57,22 @@ function normalizeComparePath(p: string): string {
   return isCaseInsensitiveFs() ? norm.toLowerCase() : norm;
 }
 
-function canonicalizeRootBestEffort(rawRoot: string): string {
-  const abs = resolve(rawRoot);
+function joinRawRootPath(baseDir: string, rawPath: string): string {
+  if (!rawPath) return baseDir;
+  if (isAbsolute(rawPath)) return rawPath;
+  if (baseDir.endsWith('/') || (process.platform === 'win32' && baseDir.endsWith('\\'))) {
+    return `${baseDir}${rawPath}`;
+  }
+  return `${baseDir}${sep}${rawPath}`;
+}
+
+function canonicalizeRootBestEffort(rawRoot: string, baseDir?: string): string {
+  const abs = baseDir ? resolve(baseDir, rawRoot) : resolve(rawRoot);
+  const uncollapsed = isAbsolute(rawRoot)
+    ? rawRoot
+    : (baseDir ? joinRawRootPath(resolve(baseDir), rawRoot) : abs);
   try {
-    return realpathSync(abs);
+    return resolvePathThroughSymlinks(uncollapsed);
   } catch {
     return abs;
   }
@@ -72,16 +92,19 @@ function isPathAtOrInside(rootPath: string, candidatePath: string): boolean {
 
 /**
  * Return `true` when `targetPath` equals OR falls inside any entry of `ctx.readOnlyWorkspaceRoots`.
- * Checks both lexical resolved paths and symlink-canonicalized paths (fail-closed if either matches).
+ * Resolves relative paths against `ctx.workspaceRoot` and checks both lexical resolved paths and
+ * symlink/nearest-ancestor canonicalized paths (fail-closed if either matches).
  */
 export function isPathInsideReadOnlyRoot(targetPath: string, ctx: MultiWorkspaceContextLike): boolean {
   if (!ctx.readOnlyWorkspaceRoots || ctx.readOnlyWorkspaceRoots.length === 0) return false;
-  const targetAbs = resolve(targetPath);
-  const targetCanon = canonicalizeRootBestEffort(targetPath);
+  const baseDir = resolve(ctx.workspaceRoot);
+  const targetAbs = resolve(baseDir, targetPath);
+  const targetCanon = canonicalizeRootBestEffort(targetPath, baseDir);
   for (const rawRo of ctx.readOnlyWorkspaceRoots) {
     if (!rawRo || !rawRo.trim()) continue;
-    const roAbs = resolve(rawRo);
-    const roCanon = canonicalizeRootBestEffort(rawRo);
+    const trimmedRo = rawRo.trim();
+    const roAbs = resolve(baseDir, trimmedRo);
+    const roCanon = canonicalizeRootBestEffort(trimmedRo, baseDir);
     if (
       isPathAtOrInside(roCanon, targetCanon)
       || isPathAtOrInside(roAbs, targetAbs)
@@ -97,23 +120,30 @@ export function isPathInsideReadOnlyRoot(targetPath: string, ctx: MultiWorkspace
 /**
  * Deduplicate and classify primary, additional writable, and read-only workspace roots.
  * Fail-closed: if a root appears in both `additionalWorkspaceRoots` and `readOnlyWorkspaceRoots`
- * (or lies inside a read-only root), it is treated as read-only (`extraRoBinds`, never `extraRwBinds`).
+ * (or lies inside a read-only root), or when `ctx.isReadOnlySession` is true, it is treated as
+ * read-only (`extraRoBinds`, never `extraRwBinds`).
  */
 export function resolveWorkspaceRoots(ctx: MultiWorkspaceContextLike): ResolvedWorkspaceRoots {
   const primaryRoot = ctx.workspaceRoot;
+  const baseDir = resolve(primaryRoot);
   const primaryCanonical = canonicalizeRootBestEffort(primaryRoot);
   const primaryKey = normalizeComparePath(primaryCanonical);
-  const primaryReadOnly = isPathInsideReadOnlyRoot(primaryRoot, ctx);
+  const isReadOnlySession = ctx.isReadOnlySession === true;
+  const primaryReadOnly = isReadOnlySession || isPathInsideReadOnlyRoot(primaryRoot, ctx);
+
+  const normalizeEntry = (raw: string): string => (isAbsolute(raw) ? raw : resolve(baseDir, raw));
 
   const readOnlyKeySet = new Set<string>();
   const readOnlyRoots: string[] = [];
   for (const rawRo of ctx.readOnlyWorkspaceRoots ?? []) {
     if (!rawRo || !rawRo.trim()) continue;
-    const canon = canonicalizeRootBestEffort(rawRo);
+    const trimmedRo = rawRo.trim();
+    const resolvedEntry = normalizeEntry(trimmedRo);
+    const canon = canonicalizeRootBestEffort(trimmedRo, baseDir);
     const key = normalizeComparePath(canon);
     if (!readOnlyKeySet.has(key)) {
       readOnlyKeySet.add(key);
-      readOnlyRoots.push(rawRo);
+      readOnlyRoots.push(resolvedEntry);
     }
   }
 
@@ -125,21 +155,23 @@ export function resolveWorkspaceRoots(ctx: MultiWorkspaceContextLike): ResolvedW
 
   for (const rawAdd of ctx.additionalWorkspaceRoots ?? []) {
     if (!rawAdd || !rawAdd.trim()) continue;
-    const canon = canonicalizeRootBestEffort(rawAdd);
+    const trimmedAdd = rawAdd.trim();
+    const resolvedEntry = normalizeEntry(trimmedAdd);
+    const canon = canonicalizeRootBestEffort(trimmedAdd, baseDir);
     const key = normalizeComparePath(canon);
     if (seenAll.has(key)) continue;
     seenAll.add(key);
-    allRoots.push(rawAdd);
-    additionalRoots.push(rawAdd);
-    if (readOnlyKeySet.has(key) || isPathInsideReadOnlyRoot(canon, ctx)) {
-      extraRoBinds.push(rawAdd);
+    allRoots.push(resolvedEntry);
+    additionalRoots.push(resolvedEntry);
+    if (isReadOnlySession || readOnlyKeySet.has(key) || isPathInsideReadOnlyRoot(trimmedAdd, ctx)) {
+      extraRoBinds.push(resolvedEntry);
     } else {
-      extraRwBinds.push(rawAdd);
+      extraRwBinds.push(resolvedEntry);
     }
   }
 
   for (const rawRo of readOnlyRoots) {
-    const canon = canonicalizeRootBestEffort(rawRo);
+    const canon = canonicalizeRootBestEffort(rawRo, baseDir);
     const key = normalizeComparePath(canon);
     if (seenAll.has(key)) continue;
     seenAll.add(key);
@@ -160,8 +192,70 @@ export function resolveWorkspaceRoots(ctx: MultiWorkspaceContextLike): ResolvedW
   };
 }
 
+/**
+ * Compute sandbox bind options (`readOnlyCwd`, `extraRwBinds`, `extraRoBinds`) for a
+ * contained command running at `effectiveCwd`.
+ * - Sets `readOnlyCwd: true` when `ctx.isReadOnlySession` is true OR `effectiveCwd` falls
+ *   inside any `readOnlyWorkspaceRoots`.
+ * - Guarantees `effectiveCwd` is present in `extraRoBinds` and excluded from `extraRwBinds`
+ *   whenever `readOnlyCwd` is true, and never allows any read-only root in `extraRwBinds`.
+ */
+export function resolveContainedWorkspaceBinds(
+  ctx: MultiWorkspaceContextLike,
+  effectiveCwd: string,
+  wsRoots: ResolvedWorkspaceRoots = resolveWorkspaceRoots(ctx),
+): ContainedWorkspaceBindOptions {
+  const baseDir = resolve(ctx.workspaceRoot);
+  const cwdAbs = isAbsolute(effectiveCwd) ? resolve(effectiveCwd) : resolve(baseDir, effectiveCwd);
+  const cwdCanon = canonicalizeRootBestEffort(effectiveCwd, baseDir);
+  const cwdKey = normalizeComparePath(cwdCanon);
+  const isReadOnlySession = ctx.isReadOnlySession === true;
+  const readOnlyCwd =
+    isReadOnlySession
+    || (wsRoots.primaryReadOnly && normalizeComparePath(wsRoots.primaryCanonical) === cwdKey)
+    || isPathInsideReadOnlyRoot(effectiveCwd, ctx);
+
+  const roList: string[] = [];
+  const seenRo = new Set<string>();
+  const addRo = (p: string): void => {
+    const k = normalizeComparePath(canonicalizeRootBestEffort(p, baseDir));
+    if (!seenRo.has(k)) {
+      seenRo.add(k);
+      roList.push(p);
+    }
+  };
+
+  if (isReadOnlySession) {
+    addRo(cwdAbs);
+    for (const p of wsRoots.extraRoBinds) addRo(p);
+    for (const p of wsRoots.extraRwBinds) addRo(p);
+    return { readOnlyCwd: true, extraRwBinds: [], extraRoBinds: roList };
+  }
+
+  for (const p of wsRoots.extraRoBinds) addRo(p);
+  if (readOnlyCwd) {
+    addRo(cwdAbs);
+  }
+
+  const rwList: string[] = [];
+  for (const p of wsRoots.extraRwBinds) {
+    const pCanon = canonicalizeRootBestEffort(p, baseDir);
+    const pKey = normalizeComparePath(pCanon);
+    if (
+      isPathInsideReadOnlyRoot(p, ctx)
+      || (readOnlyCwd && (pKey === cwdKey || isPathAtOrInside(cwdCanon, pCanon)))
+    ) {
+      addRo(p);
+    } else {
+      rwList.push(p);
+    }
+  }
+
+  return { readOnlyCwd, extraRwBinds: rwList, extraRoBinds: roList };
+}
+
 export function isWorkspaceRootReadOnly(matchedRoot: string, ctx: MultiWorkspaceContextLike): boolean {
-  return isPathInsideReadOnlyRoot(matchedRoot, ctx);
+  return ctx.isReadOnlySession === true || isPathInsideReadOnlyRoot(matchedRoot, ctx);
 }
 
 /**
@@ -179,7 +273,8 @@ export function resolveMultiWorkspaceTarget(
   const { allRoots } = resolveWorkspaceRoots(ctx);
   const matched = assertWithinAnyWorkspace(allRoots, targetPath);
   const readOnly =
-    isWorkspaceRootReadOnly(matched.root, ctx)
+    ctx.isReadOnlySession === true
+    || isWorkspaceRootReadOnly(matched.root, ctx)
     || isPathInsideReadOnlyRoot(matched.resolvedPath, ctx);
   if (opts?.requireWritable && readOnly) {
     const action = opts.actionLabel ?? 'write';

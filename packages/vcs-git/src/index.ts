@@ -250,7 +250,7 @@ function isWorktreeLockedInCommonDir(worktreePath: string, commonGitDir: string 
     try {
       const st = lstatSync(adminDir);
       if (st.isSymbolicLink() || !st.isDirectory()) continue;
-      if (!existsSync(join(adminDir, 'locked'))) continue;
+      try { lstatSync(join(adminDir, 'locked')); } catch { continue; }
       const gitdirPath = join(adminDir, 'gitdir');
       const content = readRegularSmallWorktreeFile(gitdirPath);
       if (content === null) continue;
@@ -900,7 +900,7 @@ export async function removeWorktree(
     const adminDir = worktreeAdminDir(target, expectedCommonGitDir);
     if (
       matched.locked === true
-      || (adminDir !== null && existsSync(join(adminDir, 'locked')))
+      || (adminDir !== null && (() => { try { lstatSync(join(adminDir, 'locked')); return true; } catch { return false; } })())
       || (adminDir === null && isWorktreeLockedInCommonDir(target, expectedCommonGitDir))
     ) {
       throw new Error(`git worktree remove failed: '${target}' is locked`);

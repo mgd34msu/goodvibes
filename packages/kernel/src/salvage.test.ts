@@ -516,4 +516,57 @@ describe('salvageGoodVibesHomeDatabase', () => {
       reopened.close();
     }
   });
+
+  test('copyTableResilient preserves valid uncommitted batch rows on corrupt TEXT PRIMARY KEY tables (>500 rows)', async () => {
+    const dir = makePrivateTempDir();
+    const decisionsPath = join(dir, 'decisions.db');
+    const ddb = new Database(decisionsPath);
+    // TEXT PRIMARY KEY (includeImplicitRowid === true) with 750 rows spanning multiple 4KB leaf pages
+    ddb.exec(`
+      PRAGMA page_size = 4096;
+      PRAGMA journal_mode = DELETE;
+      CREATE TABLE kv_items (
+        id TEXT PRIMARY KEY,
+        payload TEXT NOT NULL
+      );
+    `);
+    const ins = ddb.query('INSERT INTO kv_items (id, payload) VALUES (?, ?)');
+    for (let i = 1; i <= 750; i += 1) {
+      ins.run(`item_${String(i).padStart(4, '0')}`, `row-${i}-${'v'.repeat(280)}`);
+    }
+    ddb.close();
+
+    // Locate the 4KB page containing row 650 (strictly inside batch 2: rows 501..750) and corrupt ONLY that page!
+    // Before the fix, rows 501..649 were added to copiedRowids before flushBatch(500) ran and were permanently lost.
+    const raw = readFileSync(decisionsPath);
+    const marker = Buffer.from('row-650-vvvv', 'utf8');
+    const markerOffset = raw.indexOf(marker);
+    expect(markerOffset).toBeGreaterThan(4096);
+    const corruptPageStart = Math.floor(markerOffset / 4096) * 4096;
+    const corrupted = Buffer.from(raw);
+    corrupted.fill(0xff, corruptPageStart, corruptPageStart + 4096);
+    writeFileSync(decisionsPath, corrupted, { mode: 0o600 });
+
+    const report = await salvageGoodVibesHomeDatabase(dir, { dbName: 'decisions.db', now: 1_760_000_200_000 });
+    expect(report.integrityCheck).toBe('ok');
+    expect(report.warnings.some((w) => w.includes('kv_items') && w.includes('resilient salvage'))).toBe(true);
+
+    const postDb = new Database(decisionsPath, { readonly: true });
+    try {
+      const ids = new Set(
+        postDb.query<{ id: string }, []>('SELECT id FROM kv_items').all().map((r) => r.id),
+      );
+      // Every valid row in batch 2 strictly before the corrupted page (e.g. rows 501..620) MUST survive!
+      for (let i = 501; i <= 620; i += 1) {
+        expect(ids.has(`item_${String(i).padStart(4, '0')}`)).toBe(true);
+      }
+      // Tail rows after the corrupted page (e.g. rows 700..750) MUST also survive!
+      for (let i = 700; i <= 750; i += 1) {
+        expect(ids.has(`item_${String(i).padStart(4, '0')}`)).toBe(true);
+      }
+      expect(ids.size).toBeGreaterThan(700);
+    } finally {
+      postDb.close();
+    }
+  });
 });

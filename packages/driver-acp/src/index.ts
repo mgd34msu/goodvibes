@@ -9,6 +9,7 @@ import {
   drainStream,
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
+  isPathWithinAnyBindRoot,
   isPausedAntigravityArgv,
   NdjsonLineBuffer,
   partitionWorkspaceBinds,
@@ -147,6 +148,7 @@ export interface AcpDriverOptions {
   readonly addDirFlag?: string | false | undefined;
   readonly extraEnv?: Record<string, string> | undefined;
   readonly extraStripEnv?: readonly string[] | undefined;
+  readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
   /** Optional explicit dangerous-env allowlist forwarded to `spawnContainedProcess` (e.g. verified Linux system CA `SSL_CERT_FILE`). */
   readonly allowDangerousEnvKeys?: readonly string[] | undefined;
@@ -329,10 +331,14 @@ export class AcpAgentDriver implements AgentDriver {
       ...(sessionOpts.additionalWorkspaceRoots ?? []),
       ...(this.options.runnerCeiling?.workingDirectories ?? []),
     ];
+    const combinedReadOnlyRoots = [
+      ...(sessionOpts.readOnlyWorkspaceRoots ?? []),
+      ...(this.options.runnerCeiling?.readOnlyWorkspaceRoots ?? []),
+    ];
     const initialWorkspaceBinds = partitionWorkspaceBinds(
       sessionOpts.cwd,
       rawCombinedAdditional,
-      sessionOpts.readOnlyWorkspaceRoots,
+      combinedReadOnlyRoots.length > 0 ? combinedReadOnlyRoots : undefined,
       sessionOpts.permissionMode === 'plan',
     );
     const extraWorkspaceRoots = initialWorkspaceBinds.allAdditionalRoots;
@@ -411,14 +417,30 @@ export class AcpAgentDriver implements AgentDriver {
         const activeBinds = partitionWorkspaceBinds(
           sessionOpts.cwd,
           rawCombinedAdditional,
-          sessionOpts.readOnlyWorkspaceRoots,
+          combinedReadOnlyRoots.length > 0 ? combinedReadOnlyRoots : undefined,
           isReadOnlyLaunch,
         );
-        const mergedRoBinds = activeBinds.roRoots.length > 0
-          ? [...new Set([...binds.extraRoBinds, ...activeBinds.roRoots])]
-          : binds.extraRoBinds;
-        const baseRwBinds = this.options.extraRwBinds
-          ? [...new Set([...binds.extraRwBinds, ...this.options.extraRwBinds])]
+        const roGuardRoots = [...combinedReadOnlyRoots, ...activeBinds.roRoots];
+        const optionRwBinds: string[] = [];
+        const movedRoBinds: string[] = [];
+        for (const rwEntry of this.options.extraRwBinds ?? []) {
+          if (roGuardRoots.length > 0 && isPathWithinAnyBindRoot(rwEntry, roGuardRoots, sessionOpts.cwd)) {
+            movedRoBinds.push(rwEntry);
+          } else {
+            optionRwBinds.push(rwEntry);
+          }
+        }
+        const mergedRoBinds = [
+          ...new Set([
+            ...binds.extraRoBinds,
+            ...(this.options.extraRoBinds ?? []),
+            ...(this.options.runnerCeiling?.extraRoBinds ?? []),
+            ...activeBinds.roRoots,
+            ...movedRoBinds,
+          ]),
+        ];
+        const baseRwBinds = optionRwBinds.length > 0
+          ? [...new Set([...binds.extraRwBinds, ...optionRwBinds])]
           : binds.extraRwBinds;
         const mergedRwBinds = activeBinds.rwRoots.length > 0
           ? [...new Set([...baseRwBinds, ...activeBinds.rwRoots])]
@@ -455,6 +477,7 @@ export class AcpAgentDriver implements AgentDriver {
           sandboxPolicy: effectiveSandboxPolicy,
           boundary: requireOsContainment ? 'required' : 'host-allowed',
           isolateNetwork: false,
+          ...(activeBinds.primaryReadOnly ? { readOnlyCwd: true } : {}),
           extraRoBinds: mergedRoBinds,
           extraRwBinds: mergedRwBinds,
         });
@@ -634,11 +657,28 @@ export class AcpAgentDriver implements AgentDriver {
               { acpKind },
             );
 
-            // 1. Deterministic runner ceiling check (tools + canonicalized writeScope) BEFORE asking owner/Jev.
+            // 1. Deterministic runner ceiling check (tools + canonicalized writeScope + readOnlyWorkspaceRoots) BEFORE asking owner/Jev.
             //    Pass the original `acpKind` so `runnerCeilingRefusal` enforces the CAPABILITY UNION of
             //    `acpKind` AND any smuggled command/write payloads in `rawInputUnknown` (never kind replacement).
-            const ceilingRefusal = this.options.runnerCeiling
-              ? runnerCeilingRefusal(this.options.runnerCeiling, {
+            const effectiveRunnerCeiling: AcpRunnerCeilingTask | undefined =
+              this.options.runnerCeiling && combinedReadOnlyRoots.length === 0
+                ? this.options.runnerCeiling
+                : (this.options.runnerCeiling || combinedReadOnlyRoots.length > 0)
+                  ? {
+                      workingDirectory: this.options.runnerCeiling?.workingDirectory ?? sessionOpts.cwd,
+                      ...(this.options.runnerCeiling?.workingDirectories
+                        ? { workingDirectories: this.options.runnerCeiling.workingDirectories }
+                        : {}),
+                      ...(this.options.runnerCeiling?.tools ? { tools: this.options.runnerCeiling.tools } : {}),
+                      ...(this.options.runnerCeiling?.writeScope ? { writeScope: this.options.runnerCeiling.writeScope } : {}),
+                      ...(combinedReadOnlyRoots.length > 0 ? { readOnlyWorkspaceRoots: combinedReadOnlyRoots } : {}),
+                      ...(this.options.runnerCeiling?.extraRoBinds
+                        ? { extraRoBinds: this.options.runnerCeiling.extraRoBinds }
+                        : {}),
+                    }
+                  : undefined;
+            const ceilingRefusal = effectiveRunnerCeiling
+              ? runnerCeilingRefusal(effectiveRunnerCeiling, {
                 kind: acpKind,
                 title,
                 locations: locationsUnknown as readonly unknown[] | undefined,

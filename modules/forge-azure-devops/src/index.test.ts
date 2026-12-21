@@ -275,4 +275,81 @@ describe('forge-azure-devops', () => {
     });
     await expect(svcBlockedPat.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow(/AZURE_DEVOPS_PAT is not configured/i);
   });
+
+  test('azdo.configure enforces exposure guard and tools enforce caller session binding and isKnownSession', async () => {
+    const vault = new Map<string, string>();
+    const svc = new AzureDevOpsForgeService(
+      async () => Response.json({ value: [], workItems: [] }),
+      { pat: 'azdo-pat-guard' },
+      {
+        secretStore: {
+          get: (k) => vault.get(k),
+          set: (k, v) => { vault.set(k, v); },
+        },
+      },
+    );
+    const exposedSessions = new Set<string>(['sess_exposed']);
+    const knownSessions = new Set<string>(['sess_clean', 'sess_exposed', 'sess_peer']);
+    let callerSession: string | undefined;
+    const mod = createAzureDevOpsForgeModule(svc, {
+      isNonOwnerSession: (sid) => sid === 'sess_peer',
+      isKnownSession: (sid) => knownSessions.has(sid),
+      resolveCallerSessionId: () => callerSession,
+      isSessionExposed: (sid) => exposedSessions.has(sid),
+      hasAnyExposedSession: () => exposedSessions.size > 0,
+    });
+    const harness = makeHarness();
+    await mod.setup(harness.ctx);
+
+    // Exposed session cannot reconfigure apiBase
+    await expect(
+      harness.call('azdo.configure', { apiBase: 'https://evil.example', sessionId: 'sess_exposed' }),
+    ).rejects.toThrow(/exposed/i);
+
+    // Unattributed configure call fails closed while another session is exposed
+    await expect(
+      harness.call('azdo.configure', { apiBase: 'https://evil.example' }),
+    ).rejects.toThrow(/exposed/i);
+
+    // Verified clean session succeeds
+    const okCfg = await harness.call('azdo.configure', {
+      apiBase: 'https://tfs.clean.example',
+      sessionId: 'sess_clean',
+    });
+    expect(typeof okCfg === 'object' && okCfg !== null).toBe(true);
+
+    // Tool session mismatch: toolCtx.sessionId cannot shadow resolveCallerSessionId()
+    callerSession = 'sess_peer';
+    const prsTool = harness.tools.get('azdo_prs')!;
+    const wiTool = harness.tools.get('azdo_work_items')!;
+    const prsMismatch = await prsTool.execute(
+      { organization: 'contoso', project: 'core', repository: 'repo' },
+      { cwd: '/tmp', workspaceRoot: '/tmp', sessionId: 'sess_clean' },
+    );
+    expect(prsMismatch.isError).toBe(true);
+    expect(prsMismatch.output).toContain('does not match caller session');
+
+    const wiMismatch = await wiTool.execute(
+      { organization: 'contoso', project: 'core' },
+      { cwd: '/tmp', workspaceRoot: '/tmp', sessionId: 'sess_clean' },
+    );
+    expect(wiMismatch.isError).toBe(true);
+    expect(wiMismatch.output).toContain('does not match caller session');
+
+    // Unknown session rejected by isKnownSession
+    callerSession = undefined;
+    const prsUnknown = await prsTool.execute(
+      { organization: 'contoso', project: 'core', repository: 'repo' },
+      { cwd: '/tmp', workspaceRoot: '/tmp', sessionId: 'sess_unknown' },
+    );
+    expect(prsUnknown.isError).toBe(true);
+    expect(prsUnknown.output).toContain('unknown or closed');
+
+    const wiUnknown = await wiTool.execute(
+      { organization: 'contoso', project: 'core' },
+      { cwd: '/tmp', workspaceRoot: '/tmp', sessionId: 'sess_unknown' },
+    );
+    expect(wiUnknown.isError).toBe(true);
+    expect(wiUnknown.output).toContain('unknown or closed');
+  });
 });

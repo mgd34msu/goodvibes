@@ -262,44 +262,69 @@ function copyTableResilient(
   const insertStmt = targetDb.query(insertSql);
 
   const selectAllSql = `SELECT ${quotedSelectCols} FROM ${quotedTable}`;
+  const rowidColIdx = includeImplicitRowid ? 0 : (hasIntegerPkAlias ? colNames.indexOf(pkCols[0]!.name) : -1);
   let rowsCopied = 0;
   let rowsFailed = 0;
   const copiedRowids = new Set<number | bigint>();
 
+  const recordCopiedRowid = (vals: readonly SqliteBindValue[]): void => {
+    if (rowidColIdx < 0) return;
+    const rid = vals[rowidColIdx];
+    if (typeof rid === 'number' || typeof rid === 'bigint') {
+      copiedRowids.add(rid);
+    }
+  };
+
   // Fast streaming path: iterate rows in bounded transaction chunks
   let fastPathFailed = false;
+  let pendingBatch: SqliteBindValue[][] = [];
+  const flushBatch = targetDb.transaction((items: readonly (readonly SqliteBindValue[])[]) => {
+    for (const vals of items) {
+      insertStmt.run(...vals);
+    }
+  });
   try {
     const rows = srcDb.query<Record<string, unknown>, []>(selectAllSql);
     const BATCH_SIZE = 500;
-    let batch: SqliteBindValue[][] = [];
-    const flushBatch = targetDb.transaction((items: readonly (readonly SqliteBindValue[])[]) => {
-      for (const vals of items) {
-        insertStmt.run(...vals);
-      }
-    });
 
     for (const row of rows.iterate()) {
       const vals = selectCols.map((c) => toSqliteBindValue(row[c]));
-      batch.push(vals);
-      if (includeImplicitRowid) {
-        const rid = vals[0];
-        if (typeof rid === 'number' || typeof rid === 'bigint') {
-          copiedRowids.add(rid);
-        }
-      }
-      if (batch.length >= BATCH_SIZE) {
-        flushBatch(batch);
-        rowsCopied += batch.length;
-        batch = [];
+      pendingBatch.push(vals);
+      if (pendingBatch.length >= BATCH_SIZE) {
+        flushBatch(pendingBatch);
+        for (const item of pendingBatch) recordCopiedRowid(item);
+        rowsCopied += pendingBatch.length;
+        pendingBatch = [];
       }
     }
-    if (batch.length > 0) {
-      flushBatch(batch);
-      rowsCopied += batch.length;
-      batch = [];
+    if (pendingBatch.length > 0) {
+      flushBatch(pendingBatch);
+      for (const item of pendingBatch) recordCopiedRowid(item);
+      rowsCopied += pendingBatch.length;
+      pendingBatch = [];
     }
   } catch (err) {
     fastPathFailed = true;
+    // Best-effort commit of any already-read rows sitting in pendingBatch before the error,
+    // recording rowids into copiedRowids ONLY after each insert actually succeeds.
+    if (pendingBatch.length > 0) {
+      try {
+        flushBatch(pendingBatch);
+        for (const item of pendingBatch) recordCopiedRowid(item);
+        rowsCopied += pendingBatch.length;
+      } catch {
+        for (const vals of pendingBatch) {
+          try {
+            const res = insertStmt.run(...vals);
+            if (res.changes > 0) rowsCopied += 1;
+            recordCopiedRowid(vals);
+          } catch {
+            // Leave rowid unrecorded so the resilient salvage path can retry it
+          }
+        }
+      }
+      pendingBatch = [];
+    }
     warnings.push(
       `Table "${tableName}" encountered read error during linear scan (${err instanceof Error ? err.message : String(err)}); switching to resilient salvage.`,
     );

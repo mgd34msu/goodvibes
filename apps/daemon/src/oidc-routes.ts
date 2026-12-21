@@ -555,6 +555,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
               prevCfg.issuerUrl !== cfg.issuerUrl
               || prevCfg.clientId !== cfg.clientId
               || prevCfg.defaultRole !== cfg.defaultRole
+              || prevCfg.roleClaim !== cfg.roleClaim
+              || prevCfg.requireEmailVerified !== cfg.requireEmailVerified
               || JSON.stringify(prevCfg.workspaceIds ?? null) !== JSON.stringify(cfg.workspaceIds ?? null)
               || JSON.stringify(prevCfg.roleMapping ?? null) !== JSON.stringify(cfg.roleMapping ?? null)
             ),

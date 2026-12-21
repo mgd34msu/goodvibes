@@ -27,6 +27,7 @@ import {
   isPrincipalAllowedProject,
   isPrincipalAllowedSession,
   isRestrictedDevicePrincipal,
+  isWorkspaceScopedAdminPrincipal,
   makeRoomForSessionEntry,
   registerPrincipalRedactionProvider,
   requestPrincipalStorage,
@@ -576,7 +577,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       }),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        if (caller && !isAdminPrincipal(caller)) {
+        if (caller && !isAdminPrincipal(caller) && !isWorkspaceScopedAdminPrincipal(caller)) {
           throw new Error('Forbidden: only owner or admin principals may create share links');
         }
         const sess = daemon.sink.getSession(p.sessionId);
@@ -620,7 +621,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       }).optional(),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        if (caller && !isAdminPrincipal(caller)) {
+        if (caller && !isAdminPrincipal(caller) && !isWorkspaceScopedAdminPrincipal(caller)) {
           throw new Error('Forbidden: only owner or admin principals may list share links');
         }
         const rawLinks = getShareStore().listShareLinks(p);
@@ -643,16 +644,24 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       }),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        if (caller && !isAdminPrincipal(caller)) {
+        if (caller && !isAdminPrincipal(caller) && !isWorkspaceScopedAdminPrincipal(caller)) {
           throw new Error('Forbidden: only owner or admin principals may revoke share links');
         }
+        if (!hasShareLinksTable()) {
+          return { ok: true, id: p.id, revoked: false };
+        }
+        const existingRow = daemon.sink.db
+          .query<{ id: string; session_id: string }, [string]>(
+            'SELECT id, session_id FROM mod_share_links WHERE id = ? LIMIT 1',
+          )
+          .get(p.id);
+        if (!existingRow) {
+          return { ok: true, id: p.id, revoked: false };
+        }
         if (caller?.kind === 'user' && caller.workspaceIds !== undefined) {
-          const existingLink = getShareStore().listShareLinks({ includeRevoked: true, limit: 500 }).find((l) => l.id === p.id);
-          if (existingLink) {
-            const s = daemon.sink.getSession(existingLink.sessionId);
-            if (!s || !isPrincipalAllowedSession(caller, s)) {
-              throw new Error(`Forbidden: principal cannot revoke share link "${p.id}"`);
-            }
+          const s = daemon.sink.getSession(existingRow.session_id);
+          if (!s || !isPrincipalAllowedSession(caller, s)) {
+            throw new Error(`Forbidden: principal cannot revoke share link "${p.id}"`);
           }
         }
         const revoked = getShareStore().revokeShareLink(p.id);

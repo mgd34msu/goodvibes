@@ -929,11 +929,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const createContainedOptInModule = createContainedOptInModuleFactory(containment);
 
     const { fleet, syncObservedFleetProcesses } = createDaemonFleetCoordinator({
-      sink,
-      engine,
-      policy,
-      exposure,
-      live,
+      sink, engine, policy, exposure, live,
       pausedFleetSessions,
       activeDriverSessions,
       delegatedChildSessions: provenance.delegatedChildSessions,
@@ -941,6 +937,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       secretValuesProvider,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       isPeerExposed: (sid) => isPeerExposedRef(sid),
+      markPeerExposed: (sid) => daemonCtxRef?.markPeerExposed(sid),
+      narrowSessionCeiling: (sid, src, extra) => daemonCtxRef?.narrowSessionCeiling(sid, src, extra),
       resolveSessionCwd,
       assertSessionTurnDriverAllowed,
       runPreTurnHooksForSteer,

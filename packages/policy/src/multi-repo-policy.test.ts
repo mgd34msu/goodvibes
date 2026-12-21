@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathMatchesSensitivePattern } from './command-expansion.ts';
 import { PRODUCT_HOME_LITERAL_RE } from './product-reach-paths.ts';
-import { validateAllowPathPrefix } from './remembered-rules.ts';
+import { pathMatchesPrefix, validateAllowPathPrefix } from './remembered-rules.ts';
 import {
   classifyCredentialScope,
   CREDENTIAL_SCOPE_DECLARATIONS,
@@ -340,5 +340,157 @@ describe('ManagedPolicy allowedAcpAgents, Windows path guards & credential scope
     // Normal provider API keys are NOT blocked internal ref targets
     expect(isBlockedInternalSecretRefKey('OPENAI_API_KEY')).toBe(false);
     expect(isBlockedInternalSecretRefKey('CUSTOM_USER_SECRET')).toBe(false);
+  });
+
+  test('clustered & bare-relative short-flag paths and executable paths cannot bypass workspace ALLOW, DENY pathPrefix, or sensitive-path checks', async () => {
+    const base = makeTempDir('gv-short-flag-');
+    const repoA = join(base, 'repo-a');
+    const repoB = join(base, 'repo-b');
+    const fakeSsh = join(base, 'fake-home', '.ssh');
+    mkdirSync(join(repoA, 'src'), { recursive: true });
+    mkdirSync(repoB, { recursive: true });
+    mkdirSync(fakeSsh, { recursive: true });
+    writeFileSync(join(repoA, 'src', 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(repoB, 'secret.txt'), 'repo-b-secret\n');
+    writeFileSync(join(repoB, 'helper'), '#!/bin/sh\necho hi\n', { mode: 0o755 });
+    writeFileSync(join(fakeSsh, 'id_rsa'), 'PRIVATE KEY DATA\n');
+    symlinkSync(join(repoB, 'secret.txt'), join(repoA, 'secret_link'));
+    symlinkSync(join(fakeSsh, 'id_rsa'), join(repoA, 'ssh_link'));
+
+    // 1. Multi-repo workspace ALLOW rule on Repo A must NOT authorize clustered/bare-relative short flags or Repo B executable
+    const allowGate = new PolicyGate();
+    allowGate.remember({
+      scope: 'workspace',
+      workspaceRoot: repoA,
+      toolName: 'exec',
+      commandPrefix: 'grep',
+      action: 'allow',
+    });
+
+    // Legitimate Repo A grep with clustered boolean flags (-in) still succeeds
+    const legitRes = await allowGate.evaluate({
+      sessionId: 'sess_sf',
+      workspaceRoot: repoA,
+      additionalWorkspaceRoots: [repoB],
+      toolName: 'exec',
+      riskClass: 'exec',
+      summary: 'grep in A',
+      command: 'grep -in export src/a.ts',
+      mode: 'ask',
+    });
+    expect(legitRes.action).toBe('allow');
+    expect(legitRes.decidedBy).toBe('memory');
+
+    for (const bypassCmd of [
+      `grep -if${join(repoB, 'secret.txt')} .`,
+      'grep -if../repo-b/secret.txt .',
+      'grep -fsecret_link .',
+      'grep -ifsecret_link .',
+      '../repo-b/helper',
+    ]) {
+      const res = await allowGate.evaluate({
+        sessionId: 'sess_sf',
+        workspaceRoot: repoA,
+        additionalWorkspaceRoots: [repoB],
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: bypassCmd,
+        command: bypassCmd,
+        mode: 'ask',
+      });
+      expect(res.action, `Repo A allow rule must NOT authorize "${bypassCmd}"`).toBe('ask');
+    }
+
+    // 2. Explicit DENY pathPrefix on Repo B blocks clustered short flags, bare relative symlinks, and executable paths even in plan/just-vibes mode
+    const denyGate = new PolicyGate();
+    denyGate.remember({
+      scope: 'workspace',
+      workspaceRoot: repoA,
+      toolName: 'exec',
+      pathPrefix: repoB,
+      action: 'deny',
+    });
+
+    for (const deniedCmd of [
+      `grep -if${join(repoB, 'secret.txt')} .`,
+      'grep -fsecret_link .',
+      'grep -ifsecret_link .',
+      '../repo-b/helper',
+    ]) {
+      for (const mode of ['plan', 'just-vibes'] as const) {
+        const res = await denyGate.evaluate({
+          sessionId: 'sess_sf_deny',
+          workspaceRoot: repoA,
+          additionalWorkspaceRoots: [repoB],
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: deniedCmd,
+          command: deniedCmd,
+          mode,
+        });
+        expect(res.action, `DENY pathPrefix must block "${deniedCmd}" in ${mode} mode`).toBe('deny');
+      }
+    }
+
+    // 3. Sensitive-path symlink via clustered short flag must NOT be fast-path allowed in plan mode
+    const planGate = new PolicyGate();
+    for (const sshCmd of [
+      `grep -if${join(repoA, 'ssh_link')} .`,
+      'grep -ifssh_link .',
+    ]) {
+      const res = await planGate.evaluate({
+        sessionId: 'sess_sf_plan',
+        workspaceRoot: repoA,
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: sshCmd,
+        command: sshCmd,
+        mode: 'plan',
+      });
+      expect(res.action, `Sensitive symlink "${sshCmd}" must NOT be allowed in plan mode`).not.toBe('allow');
+    }
+  });
+
+  test('pathMatchesPrefix handles case-insensitive platforms and Windows paths, and validateAllowPathPrefix rejects forward-slash UNC/device paths', async () => {
+    // Explicit case-insensitive mode (simulating macOS APFS / Windows NTFS)
+    expect(pathMatchesPrefix('/Users/alice/repo/SECRETS/new.txt', '/Users/alice/repo/secrets', true)).toBe(true);
+    expect(pathMatchesPrefix('/Users/alice/repo/SECRETS/new.txt', '/Users/alice/repo/secrets', false)).toBe(false);
+
+    // Windows drive paths are always matched case-insensitively across all host platforms
+    expect(pathMatchesPrefix('C:\\repo\\SECRETS\\new.txt', 'c:\\repo\\secrets')).toBe(true);
+    expect(pathMatchesPrefix('c:/repo/src/a.ts', 'C:\\REPO\\SRC')).toBe(true);
+    expect(pathMatchesPrefix('C:\\repo\\other.txt', 'C:\\repo\\secrets')).toBe(false);
+    expect(pathMatchesPrefix('C:\\repo\\file.txt', 'C:\\')).toBe(true);
+
+    // Forward-slash Windows device/UNC paths and mismatched-case Windows roots rejected in validateAllowPathPrefix
+    for (const forbidden of [
+      '//./PhysicalDrive0',
+      '//?/C:/Windows',
+      '//server/share',
+      'c:\\windows',
+      'C:/USERS',
+    ]) {
+      expect(validateAllowPathPrefix(forbidden, undefined, 'always', '/home/alice').ok).toBe(false);
+    }
+
+    // PolicyGate DENY pathPrefix enforces case-insensitive matching on Windows drive paths in just-vibes mode
+    const ws = makeTempDir('gv-ci-deny-');
+    const gate = new PolicyGate();
+    gate.remember({
+      scope: 'always',
+      toolName: 'write_file',
+      pathPrefix: 'C:\\repo\\secrets',
+      action: 'deny',
+    });
+    const denyWin = await gate.evaluate({
+      sessionId: 'sess_ci_win',
+      workspaceRoot: ws,
+      toolName: 'write_file',
+      riskClass: 'write',
+      summary: 'write Windows secrets with mismatched case',
+      targetPaths: ['c:\\repo\\SECRETS\\new.txt'],
+      mode: 'just-vibes',
+    });
+    expect(denyWin.action).toBe('deny');
   });
 });

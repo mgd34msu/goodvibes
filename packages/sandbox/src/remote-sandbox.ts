@@ -1,14 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import type { ContainmentResourceLimits } from './backends.ts';
+import {
+  isDangerousEnvKey,
+  SANDBOX_TLS_OVERRIDE_ENV_KEYS,
+  SECRET_ENV_PATTERN,
+} from './env.ts';
 import { writeFileAtomic } from './fs-safety.ts';
 import {
   assertSafeWorkspaceDir,
+  collectRelocatedSensitiveEnvPaths,
+  collectRelocatedWriteDeniedEnvPaths,
+  escapesRelative,
   isPathAtOrInside,
+  isProtectedCoverRoot,
+  listGoodVibesProductHomes,
   resolvePathThroughSymlinks,
   SEATBELT_DENIED_HOME_SUBPATHS,
+  SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import { runContained, type ContainedRunOptions, type ContainedRunResult } from './spawn.ts';
 import {
@@ -178,7 +189,14 @@ export interface DockerIronProxyProviderOptions {
 const SAFE_CONTAINER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const SAFE_DOCKER_IMAGE_RE = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$/;
 const SAFE_DOCKER_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const SECRET_LIKE_ENV_RE = /(?:API_KEY|TOKEN|SECRET|PASSWORD|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL)/i;
+const SAFE_HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const SAFE_EGRESS_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
+const DOCKER_PROXY_ENV_KEYS: ReadonlySet<string> = new Set([
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+]);
 const DOCKER_SENSITIVE_BIND_SEGMENTS: ReadonlySet<string> = new Set([
   '.ssh',
   '.aws',
@@ -194,6 +212,24 @@ const DOCKER_SENSITIVE_BIND_SEGMENTS: ReadonlySet<string> = new Set([
   '.pypirc',
 ]);
 
+function isAllowedDockerEnvEntry(key: string, value: string): boolean {
+  if (!SAFE_DOCKER_ENV_KEY_RE.test(key)) return false;
+  if (value.includes('\0')) return false;
+  const upper = key.toUpperCase();
+  if (DOCKER_PROXY_ENV_KEYS.has(upper)) return false;
+  if (SECRET_ENV_PATTERN.test(key)) return false;
+  if (isDangerousEnvKey(key)) return false;
+  if (SANDBOX_TLS_OVERRIDE_ENV_KEYS.has(upper)) return false;
+  return true;
+}
+
+function assertSafeProxyPort(rawPort: number): number {
+  if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
+    throw new Error(`Invalid iron-proxy port "${String(rawPort)}": must be an integer between 1 and 65535`);
+  }
+  return rawPort;
+}
+
 function assertSafeDockerImage(rawImage: string, label: string): string {
   const image = rawImage.trim();
   if (
@@ -208,27 +244,87 @@ function assertSafeDockerImage(rawImage: string, label: string): string {
   return image;
 }
 
-function assertSafeDockerBindPath(rawPath: string, label: string): string {
+function assertSafeDockerBindPath(
+  rawPath: string,
+  label: string,
+  options?: { readonly isWritable?: boolean | undefined },
+): string {
+  const isWritable = options?.isWritable ?? true;
   if (!rawPath || !rawPath.trim()) {
     throw new Error(`Empty path for ${label}`);
   }
   if (/[:,\r\n\0]/.test(rawPath)) {
     throw new Error(`Refused unsafe delimiter character in ${label} "${rawPath}"`);
   }
+  const absPath = resolve(rawPath);
   const safePath = assertSafeWorkspaceDir(resolvePathThroughSymlinks(rawPath), label);
   if (/[:,\r\n\0]/.test(safePath)) {
     throw new Error(`Refused unsafe delimiter character in resolved ${label} "${safePath}"`);
   }
   const rawHome = process.env['HOME']?.trim() || homedir();
   const realHome = rawHome ? resolvePathThroughSymlinks(rawHome) : '';
-  if (realHome) {
-    for (const sub of SEATBELT_DENIED_HOME_SUBPATHS) {
-      const denied = join(realHome, sub);
-      if (isPathAtOrInside(safePath, denied) || isPathAtOrInside(denied, safePath)) {
-        throw new Error(`Refused sensitive home path "${safePath}" in ${label}`);
+  const candidates = [absPath, safePath].map((p) => (p.length > 1 ? p.replace(/[\\/]+$/, '') : p));
+
+  for (const norm of candidates) {
+    const lowerNorm = norm.toLowerCase();
+    // Reject foreign user homes (`/home/<other>` / `/Users/<other>`), matching wrap.ts/seatbelt.ts/landlock.ts.
+    if (lowerNorm.startsWith('/home/') || lowerNorm.startsWith('/users/')) {
+      if (!realHome || escapesRelative(relative(realHome, norm))) {
+        throw new Error(`Refused foreign home path "${norm}" in ${label}`);
+      }
+    }
+    // Reject $HOME itself or any ancestor of $HOME.
+    if (realHome && (norm === realHome || !escapesRelative(relative(norm, realHome)))) {
+      throw new Error(`Refused home root or ancestor "${norm}" in ${label}`);
+    }
+    // Reject /opt and /nix as writable binds, matching wrap.ts/seatbelt.ts/landlock.ts.
+    if (
+      isWritable
+      && (lowerNorm === '/opt' || lowerNorm.startsWith('/opt/') || lowerNorm === '/nix' || lowerNorm.startsWith('/nix/'))
+    ) {
+      throw new Error(`Refused writable system toolchain path "${norm}" in ${label}`);
+    }
+  }
+
+  const expandTargets = (targets: readonly string[]): string[] =>
+    targets.flatMap((d) => {
+      const list = [d];
+      try {
+        const resolved = resolvePathThroughSymlinks(d);
+        if (
+          resolved !== d
+          && !isProtectedCoverRoot(resolved)
+          && !(realHome && (resolved === realHome || !escapesRelative(relative(resolved, realHome))))
+        ) {
+          list.push(resolved);
+        }
+      } catch {
+        // Ignore cyclic/unreadable symlinks
+      }
+      return list;
+    });
+
+  const baseDeniedTargets = [
+    ...(realHome ? SEATBELT_DENIED_HOME_SUBPATHS.map((sub) => join(realHome, sub)) : []),
+    ...listGoodVibesProductHomes(realHome),
+    ...collectRelocatedSensitiveEnvPaths(realHome || rawHome).map((e) => e.path),
+  ];
+  const writeOnlyDeniedTargets = isWritable
+    ? [
+        ...(realHome ? SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS.map((sub) => join(realHome, sub)) : []),
+        ...collectRelocatedWriteDeniedEnvPaths(realHome || rawHome).map((e) => e.path),
+      ]
+    : [];
+  const blockedTargets = expandTargets([...baseDeniedTargets, ...writeOnlyDeniedTargets]);
+
+  for (const cand of candidates) {
+    for (const denied of blockedTargets) {
+      if (isPathAtOrInside(cand, denied) || isPathAtOrInside(denied, cand)) {
+        throw new Error(`Refused sensitive or write-protected path "${safePath}" in ${label}`);
       }
     }
   }
+
   const segments = safePath.replace(/\\/g, '/').split('/').filter(Boolean).map((s) => s.toLowerCase());
   if (segments.some((seg) => DOCKER_SENSITIVE_BIND_SEGMENTS.has(seg))) {
     throw new Error(`Refused sensitive credential/config path "${safePath}" in ${label}`);
@@ -238,7 +334,13 @@ function assertSafeDockerBindPath(rawPath: string, label: string): string {
 
 function assertSafeEgressHost(rawHost: string): string {
   const host = rawHost.trim().toLowerCase().replace(/\.+$/, '');
-  if (!host || host.includes('/') || host.includes(' ') || host.includes(':')) {
+  if (
+    !host
+    || host.length > 253
+    || /[\s\r\n\0*?#@/:\\[\]]/.test(host)
+    || host.includes('..')
+    || !SAFE_EGRESS_HOST_RE.test(host)
+  ) {
     throw new Error(`Invalid iron-proxy egress host "${rawHost}"`);
   }
   if (isCloudMetadataHost(host) || isRestrictedHost(host)) {
@@ -269,7 +371,7 @@ export function buildIronProxySidecarConfig(options: {
     options.proxyImage?.trim() || 'ghcr.io/goodvibes/iron-proxy:latest',
     'proxy image',
   );
-  const proxyPort = options.proxyPort ?? 8080;
+  const proxyPort = assertSafeProxyPort(options.proxyPort ?? 8080);
   const internalNetwork = `gv-iron-net-${safeId}`;
   const proxyHost = `gv-iron-proxy-${safeId}`;
 
@@ -297,10 +399,13 @@ export function buildIronProxySidecarConfig(options: {
       const secretVal = options.secrets?.get(rule.secretKey);
       if (secretVal) {
         const headerName = rule.headerName?.trim() || 'Authorization';
-        if (/[\r\n:]/.test(headerName)) {
+        if (!SAFE_HTTP_HEADER_NAME_RE.test(headerName)) {
           throw new Error(`Invalid iron-proxy header name "${headerName}"`);
         }
         const prefix = rule.headerPrefix ?? 'Bearer ';
+        if (/[\r\n\0]/.test(prefix) || /[\r\n\0]/.test(secretVal)) {
+          throw new Error(`Invalid control character in iron-proxy header value for host "${host}"`);
+        }
         headerInjections.push({
           host,
           headerName,
@@ -353,7 +458,7 @@ export class DockerIronProxySandboxProvider implements RemoteSandboxProvider {
       options?.proxyImage?.trim() || 'ghcr.io/goodvibes/iron-proxy:latest',
       'proxy image',
     );
-    this.proxyPort = options?.proxyPort ?? 8080;
+    this.proxyPort = assertSafeProxyPort(options?.proxyPort ?? 8080);
     const rawEgressNet = options?.egressNetwork?.trim() || 'bridge';
     if (!SAFE_CONTAINER_NAME_RE.test(rawEgressNet)) {
       throw new Error(`Invalid Docker egress network name "${rawEgressNet}"`);
@@ -371,7 +476,7 @@ export class DockerIronProxySandboxProvider implements RemoteSandboxProvider {
     sidecar: IronProxySidecarConfig,
   ): readonly string[] {
     const safeId = assertSafeContainerId(sessionId);
-    const safeCwd = assertSafeDockerBindPath(options.cwd, 'docker sandbox workspace');
+    const safeCwd = assertSafeDockerBindPath(options.cwd, 'docker sandbox workspace', { isWritable: true });
     const containerName = `gv-sb-${safeId}`;
     const image = assertSafeDockerImage(options.image ?? this.defaultImage, 'container image');
 
@@ -395,13 +500,13 @@ export class DockerIronProxySandboxProvider implements RemoteSandboxProvider {
 
     const seenBinds = new Set<string>([safeCwd]);
     for (const rawRw of options.extraRwBinds ?? []) {
-      const safeBind = assertSafeDockerBindPath(rawRw, 'docker extraRwBind');
+      const safeBind = assertSafeDockerBindPath(rawRw, 'docker extraRwBind', { isWritable: true });
       if (seenBinds.has(safeBind)) continue;
       seenBinds.add(safeBind);
       args.push('--mount', `type=bind,source=${safeBind},target=${safeBind}`);
     }
     for (const rawRo of options.extraRoBinds ?? []) {
-      const safeBind = assertSafeDockerBindPath(rawRo, 'docker extraRoBind');
+      const safeBind = assertSafeDockerBindPath(rawRo, 'docker extraRoBind', { isWritable: false });
       if (seenBinds.has(safeBind)) continue;
       seenBinds.add(safeBind);
       args.push('--mount', `type=bind,source=${safeBind},target=${safeBind},readonly`);
@@ -432,10 +537,10 @@ export class DockerIronProxySandboxProvider implements RemoteSandboxProvider {
       );
     }
 
-    // Never pass secret-bearing env vars into the untrusted workload container;
-    // upstream credentials are injected solely by the iron-proxy sidecar boundary.
+    // Never pass secret-bearing, proxy-routing, TLS-override, or injection env vars into the
+    // untrusted workload container; upstream credentials are injected solely by the iron-proxy sidecar.
     for (const [k, v] of Object.entries(options.env ?? {})) {
-      if (!SAFE_DOCKER_ENV_KEY_RE.test(k) || SECRET_LIKE_ENV_RE.test(k)) continue;
+      if (!isAllowedDockerEnvEntry(k, v)) continue;
       args.push('-e', `${k}=${v}`);
     }
 
@@ -574,7 +679,7 @@ export class DockerIronProxySandboxProvider implements RemoteSandboxProvider {
     argv: readonly string[],
     options?: RemoteSandboxExecOptions,
   ): Promise<RemoteSandboxExecResult> {
-    if (argv.length === 0) {
+    if (argv.length === 0 || !argv[0]?.trim()) {
       throw new Error('DockerIronProxySandboxProvider.exec requires non-empty argv');
     }
     const state = this.sessions.get(sessionId);
@@ -586,7 +691,7 @@ export class DockerIronProxySandboxProvider implements RemoteSandboxProvider {
       execArgs.push('-w', options.cwd);
     }
     for (const [k, v] of Object.entries(options?.env ?? {})) {
-      if (!SAFE_DOCKER_ENV_KEY_RE.test(k) || SECRET_LIKE_ENV_RE.test(k)) continue;
+      if (!isAllowedDockerEnvEntry(k, v)) continue;
       execArgs.push('-e', `${k}=${v}`);
     }
     execArgs.push(state.containerName, ...argv);
@@ -759,6 +864,9 @@ export class ModalSandboxProvider implements RemoteSandboxProvider {
     argv: readonly string[],
     options?: RemoteSandboxExecOptions,
   ): Promise<RemoteSandboxExecResult> {
+    if (argv.length === 0 || !argv[0]?.trim()) {
+      throw new Error('ModalSandboxProvider.exec requires non-empty argv');
+    }
     const startedAt = Date.now();
     const safeId = assertSafeContainerId(sessionId);
     const res = await cloudPinnedJsonRequest(`${this.baseUrl}/v1/sandboxes/${encodeURIComponent(safeId)}/exec`, {
@@ -852,6 +960,9 @@ export class DaytonaSandboxProvider implements RemoteSandboxProvider {
     argv: readonly string[],
     options?: RemoteSandboxExecOptions,
   ): Promise<RemoteSandboxExecResult> {
+    if (argv.length === 0 || !argv[0]?.trim()) {
+      throw new Error('DaytonaSandboxProvider.exec requires non-empty argv');
+    }
     const startedAt = Date.now();
     const safeId = assertSafeContainerId(sessionId);
     const res = await cloudPinnedJsonRequest(`${this.baseUrl}/sandbox/${encodeURIComponent(safeId)}/process/execute`, {
@@ -945,6 +1056,9 @@ export class VercelSandboxProvider implements RemoteSandboxProvider {
     argv: readonly string[],
     options?: RemoteSandboxExecOptions,
   ): Promise<RemoteSandboxExecResult> {
+    if (argv.length === 0 || !argv[0]?.trim()) {
+      throw new Error('VercelSandboxProvider.exec requires non-empty argv');
+    }
     const startedAt = Date.now();
     const safeId = assertSafeContainerId(sessionId);
     const res = await cloudPinnedJsonRequest(`${this.baseUrl}/v1/sandboxes/${encodeURIComponent(safeId)}/commands`, {

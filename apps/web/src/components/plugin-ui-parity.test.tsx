@@ -990,18 +990,28 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
       'plugins.trust.list': () => ({
         records: [
           {
-            id: 'demo-plug',
+            pluginName: 'demo-plug',
             kind: 'plugin',
             tier: 'limited',
+            effectiveTier: 'limited',
             contentDigest: `sha256:${'b'.repeat(64)}`,
             grantedBy: 'operator',
           },
         ],
       }),
       'plugins.verify': () => ({
+        ok: true,
         valid: true,
-        signatureFingerprint: 'f'.repeat(64),
-        codeVerified: true,
+        id: 'demo-plug',
+        kind: 'plugin',
+        digest: { aggregateDigest: 'a'.repeat(64), fileCount: 2 },
+        trust: { effectiveTier: 'limited', grantedBy: 'operator', codeVerified: true },
+        signature: {
+          valid: true,
+          codeVerified: true,
+          signatureFingerprint: 'f'.repeat(64),
+          aggregateDigest: 'a'.repeat(64),
+        },
       }),
       'plugins.catalog.browse': () => ({
         index: {
@@ -1191,12 +1201,20 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
       await flushMicrotasks();
     });
     expect(
-      stepUpCalls.some(
-        (c) =>
-          c.method === 'plugins.bundles.install'
-          && c.params?.['source'] === 'https://catalog.example.test/cat-bundle.tar'
-          && c.params?.['sha256'] === 'e'.repeat(64),
-      ),
+      stepUpCalls.some((c) => {
+        if (c.method !== 'plugins.bundles.install') return false;
+        const src = c.params?.['source'] as Record<string, unknown> | undefined;
+        const catIdx = c.params?.['catalogIndex'] as Record<string, unknown> | undefined;
+        return (
+          src?.['kind'] === 'url'
+          && src?.['location'] === 'https://catalog.example.test/cat-bundle.tar'
+          && src?.['sha256'] === 'e'.repeat(64)
+          && c.params?.['bundleId'] === 'cat-bundle'
+          && catIdx?.['catalogId'] === 'official-catalog'
+          && c.params?.['kind'] === undefined
+          && c.params?.['expectedPubkeyFingerprint'] === undefined
+        );
+      }),
     ).toBe(true);
 
     // Settings sections include 'plugins'

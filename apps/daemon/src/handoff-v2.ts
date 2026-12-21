@@ -43,16 +43,20 @@ import {
 } from '@goodvibes/vcs-git';
 import {
   deleteSessionCeiling,
+  getPrincipalRedactionContext,
   intersectPermissionModes,
   isPeerPrincipal,
   isPrincipalAllowedProject,
   isRelayedHttpRequest,
+  isRestrictedDevicePrincipal,
   readSessionCeiling,
   relayStepUpVerifiedStorage,
   requestPrincipalStorage,
   securityHeaders,
+  shouldStripHostPathsForPrincipal,
   toPrincipalKey,
   type AuthPrincipal,
+  type ResolvedRequestAuth,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
@@ -913,6 +917,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
 
     try {
       const rootSessionId = await importTreeNode(bundle, 0, undefined, validated.gitBundleBase64);
+      const stripHostPaths = shouldStripHostPathsForPrincipal(caller);
       return {
         ok: true,
         handoffId: bundle.handoffId,
@@ -922,7 +927,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         importedSubagents: subagentSessionIds.length,
         importedCheckpoints: totalImportedCheckpoints,
         ...(rootQuarantineBranch ? { quarantineBranch: rootQuarantineBranch } : {}),
-        ...(rootQuarantineWorktreePath ? { quarantineWorktreePath: rootQuarantineWorktreePath } : {}),
+        ...(!stripHostPaths && rootQuarantineWorktreePath ? { quarantineWorktreePath: rootQuarantineWorktreePath } : {}),
         subagentSessionIds,
       };
     } catch (err) {
@@ -1241,6 +1246,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       );
     }
 
+    let liveAuth: ResolvedRequestAuth = authRes;
     const recheckAuthContinuity = async (): Promise<Response | null> => {
       if (req.signal.aborted) {
         return withCors(new Response('Client Closed Request', { status: 499 }));
@@ -1249,22 +1255,33 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         return withCors(new Response('Service Unavailable', { status: 503 }));
       }
       const rechecked = needsAsyncCfAuth ? await daemon.auth.resolveRequestAuthAsync(req) : daemon.auth.resolveRequestAuth(req);
-      if (!daemon.auth.isSameAuthContinuity(authRes, rechecked)) {
+      if (!daemon.auth.isSameAuthContinuity(liveAuth, rechecked)) {
         return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
       }
       const postBadRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
       if (postBadRelay) return withCors(postBadRelay);
+      liveAuth = rechecked;
+      try {
+        assertCanReceiveHandoff(liveAuth.principal);
+      } catch (err) {
+        return withCors(
+          Response.json(
+            { ok: false, code: 'FORBIDDEN', message: err instanceof Error ? err.message : 'Forbidden' },
+            { status: 403 },
+          ),
+        );
+      }
       return null;
     };
 
-    const reqTransport = classifyRequestTransport(authRes);
+    const reqTransport = classifyRequestTransport(liveAuth);
     const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
     if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
       const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
         ?? req.headers.get('x-goodvibes-step-up-assertion')
         ?? undefined;
       const stepUpBlock = await evaluateHttpRouteStepUp({
-        principal: authRes.principal,
+        principal: liveAuth.principal,
         bindingMethod: 'POST',
         bindingPath: url.pathname,
         assertionHeader,
@@ -1312,7 +1329,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     }
 
     try {
-      assertPeerByteQuota(authRes.principal, rawBytes.byteLength, daemon.clockNow());
+      assertPeerByteQuota(liveAuth.principal, rawBytes.byteLength, daemon.clockNow());
     } catch (err) {
       return withCors(
         Response.json(
@@ -1359,8 +1376,8 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
 
     try {
       const normalized = 'bundle' in obj ? obj : { bundle: obj };
-      const committed = await requestPrincipalStorage.run(authRes.principal, () =>
-        commitHandoffV2Envelope(normalized as HandoffEnvelopeV2, authRes.principal),
+      const committed = await requestPrincipalStorage.run(liveAuth.principal, () =>
+        commitHandoffV2Envelope(normalized as HandoffEnvelopeV2, liveAuth.principal),
       );
       return withCors(
         Response.json(committed, {
@@ -1369,9 +1386,13 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         }),
       );
     } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const safeMsg = isRestrictedDevicePrincipal(liveAuth.principal)
+        ? redactExportText(rawMsg, getPrincipalRedactionContext(liveAuth.principal))
+        : redactLocalText(rawMsg, daemon.secretValuesProvider());
       return withCors(
         Response.json(
-          { ok: false, code: 'HANDOFF_IMPORT_FAILED', message: err instanceof Error ? err.message : String(err) },
+          { ok: false, code: 'HANDOFF_IMPORT_FAILED', message: safeMsg },
           { status: 400, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
         ),
       );

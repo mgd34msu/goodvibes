@@ -28,6 +28,8 @@ import {
   discoverOpenAiModels,
   ensurePrivateDir,
   hasNetworkIsolationBackend,
+  isWindowsStylePath,
+  matchesForbiddenSystemPath,
   JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
   JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
   JOB_OBJECT_INFO_CLASS_CPU_RATE_CONTROL,
@@ -1564,6 +1566,186 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       expect(sbpl).toContain('(literal "/tmp/portable-bun")');
     } finally {
       rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test('matchesForbiddenSystemPath & isWindowsStylePath reject forward-slash Windows device/UNC paths cross-platform', () => {
+    for (const forbidden of [
+      '//./PhysicalDrive0',
+      '//?/C:/Windows',
+      '//?/C:/Windows/System32',
+      '//server/share',
+      '//server/share/',
+    ]) {
+      expect(isWindowsStylePath(forbidden), `${forbidden} must be recognized as Windows-style`).toBe(true);
+      expect(matchesForbiddenSystemPath(forbidden, true), `${forbidden} must match forbidden system path`).toBe(true);
+      expect(() => assertSafeWorkspaceDir(forbidden)).toThrow(/system root/i);
+    }
+    expect(isWindowsStylePath('//server/share/subdir')).toBe(true);
+    expect(matchesForbiddenSystemPath('//server/share/subdir', true)).toBe(false);
+  });
+
+  test('readOnlyCwd and extraRoBinds enforce read-only cwd and nested RO subtrees across bwrap, Seatbelt, and Landlock', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'gv-ro-cwd-'));
+    const ws = join(base, 'ws');
+    const wsSrc = join(ws, 'src');
+    const wsSub = join(ws, 'sub');
+    const wsNestedRo = join(wsSub, 'vendor');
+    const roRoot = join(base, 'ro-root');
+    const roSub = join(roRoot, 'sub');
+    mkdirSync(wsSrc, { recursive: true });
+    mkdirSync(wsNestedRo, { recursive: true });
+    mkdirSync(roSub, { recursive: true });
+    writeFileSync(join(wsSrc, 'ok.ts'), 'export const ok = 1;\n');
+    writeFileSync(join(wsNestedRo, 'locked.ts'), 'export const locked = 1;\n');
+    writeFileSync(join(roSub, 'file.ts'), 'export const ro = 1;\n');
+
+    const realWs = realpathSync(ws);
+    const realWsSrc = realpathSync(wsSrc);
+    const realWsSub = realpathSync(wsSub);
+    const realWsNestedRo = realpathSync(wsNestedRo);
+    const realRoRoot = realpathSync(roRoot);
+    const realRoSub = realpathSync(roSub);
+
+    try {
+      // 1. macOS Seatbelt profile checks
+      const sbplExplicitRo = buildSeatbeltProfile(roRoot, true, base, undefined, { readOnlyCwd: true });
+      const writeLineExplicit = sbplExplicitRo.split('\n').find((l) => l.startsWith('(allow file-write* ')) ?? '';
+      expect(writeLineExplicit).not.toContain(realRoRoot);
+      expect(sbplExplicitRo).toContain(`(deny file-write* (subpath "${realRoRoot}") (literal "${realRoRoot}"))`);
+
+      const sbplRoSub = buildSeatbeltProfile(roSub, true, base, undefined, { extraRoBinds: [roRoot] });
+      const writeLineRoSub = sbplRoSub.split('\n').find((l) => l.startsWith('(allow file-write* ')) ?? '';
+      expect(writeLineRoSub).not.toContain(realRoSub);
+      expect(sbplRoSub).toContain(`(deny file-write* (subpath "${realRoRoot}") (literal "${realRoRoot}"))`);
+
+      const sbplNestedRo = buildSeatbeltProfile(ws, true, base, undefined, { extraRoBinds: [wsNestedRo] });
+      const allowWriteIdx = sbplNestedRo.indexOf('(allow file-write* ');
+      const denyNestedIdx = sbplNestedRo.indexOf(`(deny file-write* (subpath "${realWsNestedRo}") (literal "${realWsNestedRo}"))`);
+      expect(allowWriteIdx).toBeGreaterThan(-1);
+      expect(denyNestedIdx).toBeGreaterThan(allowWriteIdx);
+      expect(sbplNestedRo).toContain(`(deny file-write-unlink (literal "${realWsSub}"))`);
+
+      // 2. Linux Landlock config checks
+      const llExplicitRo = buildLandlockWrappedCommand(['/bin/echo', 'hi'], {
+        python3Path: '/usr/bin/python3',
+        abiVersion: 3,
+        cwd: roRoot,
+        readOnlyCwd: true,
+        homeDir: base,
+      });
+      const llExplicitCfg = JSON.parse(llExplicitRo[4] ?? '{}') as { ro?: string[]; rw?: string[] };
+      expect(llExplicitCfg.rw ?? []).not.toContain(realRoRoot);
+      expect(llExplicitCfg.ro ?? []).toContain(realRoRoot);
+
+      const llRoSub = buildLandlockWrappedCommand(['/bin/echo', 'hi'], {
+        python3Path: '/usr/bin/python3',
+        abiVersion: 3,
+        cwd: roSub,
+        extraRoBinds: [roRoot],
+        homeDir: base,
+      });
+      const llRoSubCfg = JSON.parse(llRoSub[4] ?? '{}') as { ro?: string[]; rw?: string[] };
+      expect(llRoSubCfg.rw ?? []).not.toContain(realRoSub);
+      expect(llRoSubCfg.rw ?? []).not.toContain(realRoRoot);
+      expect(llRoSubCfg.ro ?? []).toContain(realRoRoot);
+      expect(llRoSubCfg.ro ?? []).toContain(realRoSub);
+
+      const llNestedRo = buildLandlockWrappedCommand(['/bin/echo', 'hi'], {
+        python3Path: '/usr/bin/python3',
+        abiVersion: 3,
+        cwd: ws,
+        extraRoBinds: [wsNestedRo],
+        homeDir: base,
+      });
+      const llNestedCfg = JSON.parse(llNestedRo[4] ?? '{}') as { ro?: string[]; rw?: string[] };
+      expect(llNestedCfg.rw ?? []).not.toContain(realWs);
+      expect(llNestedCfg.rw ?? []).not.toContain(realWsSub);
+      expect(llNestedCfg.rw ?? []).not.toContain(realWsNestedRo);
+      expect(llNestedCfg.rw ?? []).toContain(realWsSrc);
+      expect(llNestedCfg.ro ?? []).toContain(realWsNestedRo);
+
+      // 3. Linux bwrap argv + live execution proof
+      if (detectBubblewrapPath()) {
+        const wExplicit = wrapContainedCommand(['/bin/sh', '-c', 'touch pwn'], {
+          cwd: roRoot,
+          useBubblewrap: true,
+          readOnlyCwd: true,
+        });
+        expect(wExplicit.cmd.join(' ')).toContain(`--ro-bind ${realRoRoot} ${realRoRoot}`);
+        expect(wExplicit.cmd.join(' ')).not.toContain(`--bind ${realRoRoot} ${realRoRoot}`);
+
+        const wRoPrimary = wrapContainedCommand(['/bin/sh', '-c', 'touch pwn'], {
+          cwd: roRoot,
+          useBubblewrap: true,
+          extraRoBinds: [roRoot],
+        });
+        expect(wRoPrimary.cmd.join(' ')).toContain(`--ro-bind ${realRoRoot} ${realRoRoot}`);
+        expect(wRoPrimary.cmd.join(' ')).not.toContain(`--bind ${realRoRoot} ${realRoRoot}`);
+
+        const wRoSub = wrapContainedCommand(['/bin/sh', '-c', 'touch pwn'], {
+          cwd: roSub,
+          useBubblewrap: true,
+          extraRoBinds: [roRoot],
+        });
+        expect(wRoSub.cmd.join(' ')).toContain(`--ro-bind ${realRoSub} ${realRoSub}`);
+        expect(wRoSub.cmd.join(' ')).not.toContain(`--bind ${realRoSub} ${realRoSub}`);
+
+        // Live bwrap EROFS verification for readOnlyCwd, primary RO root, RO ancestor cwd, and nested RO root
+        const liveRo1 = await runContained(['/bin/sh', '-c', 'touch pwn'], {
+          cwd: roRoot,
+          useBubblewrap: true,
+          readOnlyCwd: true,
+        });
+        expect(liveRo1.exitCode).not.toBe(0);
+        expect(existsSync(join(roRoot, 'pwn'))).toBe(false);
+
+        const liveRo2 = await runContained(['/bin/sh', '-c', 'touch pwn'], {
+          cwd: roSub,
+          useBubblewrap: true,
+          extraRoBinds: [roRoot],
+        });
+        expect(liveRo2.exitCode).not.toBe(0);
+        expect(existsSync(join(roSub, 'pwn'))).toBe(false);
+
+        const liveNestedRo = await runContained(['/bin/sh', '-c', `touch "${realWsNestedRo}/pwn"`], {
+          cwd: ws,
+          useBubblewrap: true,
+          extraRoBinds: [wsNestedRo],
+        });
+        expect(liveNestedRo.exitCode).not.toBe(0);
+        expect(existsSync(join(wsNestedRo, 'pwn'))).toBe(false);
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test('Linux setsid wrapper in runContained and spawnContainedProcess uses -w and waits for child exit code', async () => {
+    if (process.platform !== 'linux' || !Bun.which('setsid')) return;
+    const dir = mkdtempSync(join(tmpdir(), 'gv-setsid-wait-'));
+    try {
+      // Run inside a setsid session leader (so a nested setsid without -w MUST fork and would immediately exit 0!)
+      const res = await runContained(['/bin/sh', '-c', 'echo waited-ok; exit 42'], {
+        cwd: dir,
+        useBubblewrap: false,
+      });
+      expect(res.exitCode).toBe(42);
+      expect(res.stdout.trim()).toBe('waited-ok');
+
+      const child = spawnContainedProcess(['/bin/sh', '-c', 'echo proc-waited; exit 37'], {
+        cwd: dir,
+        sandboxPolicy: 'host',
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const out = await new Response(child.stdout).text();
+      const code = await child.exited;
+      expect(code).toBe(37);
+      expect(out.trim()).toBe('proc-waited');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

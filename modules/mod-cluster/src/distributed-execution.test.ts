@@ -996,4 +996,141 @@ describe('MemoryReplicationBridge & SessionReplicationManager', () => {
       coordDb.close();
     }
   });
+
+  test('malformed direct wire frames fail closed without throwing and job lease enforces ownerNodeId on dispatchControl and expiry on completeJob', async () => {
+    // 1. dispatchControl rejects non-owner senderNodeId without mutating DB, and completeJob rejects expired leases
+    const db = new Database(':memory:');
+    try {
+      let nowMs = 1_700_000_000_000;
+      const leases = new ClusterJobLeaseManager(db, { nowFn: () => nowMs });
+      const claimed = leases.claimJob({
+        jobId: 'job-ctrl-exp-1',
+        sessionId: 'sess-ctrl-exp-1',
+        ownerNodeId: 'node-owner',
+        workerNodeId: 'node-worker',
+        leaseTtlMs: 5_000,
+      });
+
+      // Unauthorized senderNodeId in dispatchControl MUST throw and leave DB status 'active'
+      await expect(
+        leases.dispatchControl({
+          jobId: 'job-ctrl-exp-1',
+          senderNodeId: 'node-intruder',
+          action: 'pause',
+        }),
+      ).rejects.toThrow(/Unauthorized job\.control sender/i);
+      expect(leases.getLease('job-ctrl-exp-1')?.status).toBe('active');
+
+      // Advance clock past lease expiry without calling reclaimExpiredLeases() -> completeJob MUST reject
+      nowMs = claimed.expiresAt + 1;
+      const expiredComplete = leases.completeJob({
+        kind: 'job.result',
+        jobId: 'job-ctrl-exp-1',
+        sessionId: 'sess-ctrl-exp-1',
+        workerNodeId: 'node-worker',
+        fencingEpoch: claimed.fencingEpoch,
+        ok: true,
+        result: { late: true },
+        finishedAt: nowMs,
+      });
+      expect(expiredComplete.accepted).toBe(false);
+      expect(expiredComplete.reason).toMatch(/expired/i);
+      expect(leases.getLease('job-ctrl-exp-1')?.status).toBe('expired');
+    } finally {
+      db.close();
+    }
+
+    // 2. Malformed direct wire frames through attachToGroup fail closed with zero thrown / unhandled rejections
+    const meshDb = new Database(':memory:');
+    const { nodeA, nodeB, dispose } = await createPairedClusterGroup(new FakeClusterClock(1_700_000_000_000));
+    try {
+      const leaseMgrB = new ClusterJobLeaseManager(meshDb);
+      const memStoreB: ReplicableMemoryStorePort = {
+        exportReplicableMemories: (since) => ({ entries: [], tombstones: [], maxLamportRev: since }),
+        ingestReplicatedMemory: () => ({ applied: true }),
+        ingestReplicatedTombstone: () => ({ applied: true }),
+      };
+      const memBridgeB = new MemoryReplicationBridge({ store: memStoreB, localNodeId: 'node-b' });
+      const sessMgrB = new SessionReplicationManager({ localNodeId: 'node-b' });
+
+      let memIngestedResult: { readonly rejected: number; readonly errors: readonly string[] } | undefined;
+      let memDoneResolve!: () => void;
+      const memDone = new Promise<void>((r) => { memDoneResolve = r; });
+
+      const unsubLease = leaseMgrB.attachToGroup(nodeB);
+      const unsubMem = memBridgeB.attachToGroup(nodeB, (res) => {
+        memIngestedResult = res;
+        memDoneResolve();
+      });
+      const unsubSess = sessMgrB.attachToGroup(nodeB);
+
+      try {
+        // Direct session.delta with payload: null MUST NOT throw
+        expect(() => {
+          nodeA.sendEnvelope(
+            'session.delta',
+            {
+              kind: 'session.delta',
+              sessionId: 'sess-malformed',
+              ownerNodeId: 'node-a',
+              fencingEpoch: 1,
+              seq: 1,
+              payload: null,
+            },
+            'node-b',
+          );
+        }).not.toThrow();
+        expect(sessMgrB.getSnapshot('sess-malformed')).toBeNull();
+
+        // Direct job.delta with non-string content and job.result with non-string error MUST NOT throw
+        expect(() => {
+          nodeA.sendEnvelope(
+            'job.delta',
+            {
+              kind: 'job.delta',
+              jobId: 'job-x',
+              workerNodeId: 'node-a',
+              fencingEpoch: 1,
+              content: null,
+            },
+            'node-b',
+          );
+          nodeA.sendEnvelope(
+            'job.result',
+            {
+              kind: 'job.result',
+              jobId: 'job-x',
+              workerNodeId: 'node-a',
+              fencingEpoch: 1,
+              ok: false,
+              error: 12345,
+            },
+            'node-b',
+          );
+        }).not.toThrow();
+
+        // Direct memory.delta with entries: null MUST reject cleanly via callback with zero unhandled rejection
+        nodeA.sendEnvelope(
+          'memory.delta',
+          {
+            kind: 'memory.delta',
+            originNodeId: 'node-a',
+            entries: null,
+            tombstones: null,
+          },
+          'node-b',
+        );
+        await memDone;
+        expect(memIngestedResult?.rejected).toBeGreaterThan(0);
+        expect(memBridgeB.getTelemetry().rejectedEntries).toBeGreaterThan(0);
+      } finally {
+        unsubLease();
+        unsubMem();
+        unsubSess();
+      }
+    } finally {
+      await dispose();
+      meshDb.close();
+    }
+  });
 });

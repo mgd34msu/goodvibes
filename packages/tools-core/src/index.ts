@@ -44,6 +44,7 @@ import {
   escapesWorkspaceRelative,
   inspectMultiWorkspacePathNoSymlinks,
   inspectWorkspacePathNoSymlinks,
+  resolveContainedWorkspaceBinds,
   resolveMultiWorkspaceTarget,
   resolveWorkspaceRoots,
   type MultiWorkspaceContextLike,
@@ -58,8 +59,10 @@ export {
   inspectWorkspacePathNoSymlinks,
   isPathInsideReadOnlyRoot,
   isWorkspaceRootReadOnly,
+  resolveContainedWorkspaceBinds,
   resolveMultiWorkspaceTarget,
   resolveWorkspaceRoots,
+  type ContainedWorkspaceBindOptions,
   type MultiWorkspaceContextLike,
   type ResolvedWorkspaceRoots,
   type WorkspacePathInspection,
@@ -176,6 +179,8 @@ export interface ToolExecutionContext {
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   /** Optional read-only workspace roots that may be read/searched but NEVER written. */
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
+  /** When true (e.g. plan mode or non-owner turn), all workspace roots including `cwd` are treated as read-only. */
+  readonly isReadOnlySession?: boolean | undefined;
   readonly signal: AbortSignal;
   readonly exposure?: ExposureTracker | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -1437,7 +1442,7 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Running ${clean.slice(0, 72)}`, detail: clean, command: input.command };
     },
     async execute(input, ctx) {
-      assertNoUnconsumedSecretRefs(input, 'exec tool input');
+      assertNoUnconsumedSecretRefs(input, 'repo_map tool input');
       const wsRoots = resolveWorkspaceRoots(ctx);
       const cwd = input.cwd
         ? assertWithinAnyWorkspace(wsRoots.allRoots, input.cwd).resolvedPath
@@ -1456,14 +1461,16 @@ export function createBuiltinCoreTools(options?: {
       }
       const timeoutMs = input.timeoutMs ?? 60_000;
       const startedAt = Date.now();
+      const binds = resolveContainedWorkspaceBinds(ctx, cwd, wsRoots);
       let res: Awaited<ReturnType<typeof runContained>>;
       try {
         res = await runContained(resolveShellCommandArgv(input.command), {
           cwd,
           workspaceRoot: ctx.workspaceRoot,
           ...(wsRoots.additionalRoots.length > 0 ? { additionalWorkspaceRoots: wsRoots.additionalRoots } : {}),
-          ...(wsRoots.extraRwBinds.length > 0 ? { extraRwBinds: wsRoots.extraRwBinds } : {}),
-          ...(wsRoots.extraRoBinds.length > 0 ? { extraRoBinds: wsRoots.extraRoBinds } : {}),
+          ...(binds.extraRwBinds.length > 0 ? { extraRwBinds: binds.extraRwBinds } : {}),
+          ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
+          ...(binds.readOnlyCwd ? { readOnlyCwd: true } : {}),
           useBubblewrap: true,
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
@@ -1712,12 +1719,14 @@ export function createBuiltinCoreTools(options?: {
             rgArgs.push('--glob', excl);
           }
           rgArgs.push('--', input.query, '.');
+          const grepBinds = resolveContainedWorkspaceBinds(ctx, target.dir, wsRoots);
           const res = await runContained(rgArgs, {
             cwd: target.dir,
             workspaceRoot: ctx.workspaceRoot,
             ...(wsRoots.additionalRoots.length > 0 ? { additionalWorkspaceRoots: wsRoots.additionalRoots } : {}),
-            ...(wsRoots.extraRwBinds.length > 0 ? { extraRwBinds: wsRoots.extraRwBinds } : {}),
-            ...(wsRoots.extraRoBinds.length > 0 ? { extraRoBinds: wsRoots.extraRoBinds } : {}),
+            ...(grepBinds.extraRwBinds.length > 0 ? { extraRwBinds: grepBinds.extraRwBinds } : {}),
+            ...(grepBinds.extraRoBinds.length > 0 ? { extraRoBinds: grepBinds.extraRoBinds } : {}),
+            ...(grepBinds.readOnlyCwd ? { readOnlyCwd: true } : {}),
             signal: ctx.signal,
             timeoutMs: 15_000,
           });
@@ -2130,7 +2139,7 @@ export function createBuiltinCoreTools(options?: {
       };
     },
     async execute(input, ctx) {
-      assertNoUnconsumedSecretRefs(input, 'exec tool input');
+      assertNoUnconsumedSecretRefs(input, 'repo_map tool input');
       const wsRoots = resolveWorkspaceRoots(ctx);
       const scanRoots: Array<{ readonly dir: string; readonly prefixFull: boolean }> = input.dir
         ? [{ dir: assertWithinAnyWorkspace(wsRoots.allRoots, input.dir).resolvedPath, prefixFull: false }]
@@ -2373,6 +2382,7 @@ export function createBuiltinCoreTools(options?: {
       const wsRoots = resolveWorkspaceRoots(ctx);
       const safeWorkspaceRoot = assertSafeWorkspaceDir(ctx.workspaceRoot, 'workspace root');
       const safeCwd = assertWithinWorkspace(safeWorkspaceRoot, '.');
+      const bgBinds = resolveContainedWorkspaceBinds(ctx, safeCwd, wsRoots);
       const id = `bg_${randomUUID().slice(0, 8)}`;
       const bgTmpDir = mkdtempSync(join(tmpdir(), 'gv-bg-'));
       let keepHostTmpDir = true;
@@ -2382,8 +2392,9 @@ export function createBuiltinCoreTools(options?: {
         wrapped = wrapContainedCommand(resolveShellCommandArgv(cmd), {
           cwd: safeCwd,
           useBubblewrap: true,
-          ...(wsRoots.extraRwBinds.length > 0 ? { extraRwBinds: wsRoots.extraRwBinds } : {}),
-          ...(wsRoots.extraRoBinds.length > 0 ? { extraRoBinds: wsRoots.extraRoBinds } : {}),
+          ...(bgBinds.extraRwBinds.length > 0 ? { extraRwBinds: bgBinds.extraRwBinds } : {}),
+          ...(bgBinds.extraRoBinds.length > 0 ? { extraRoBinds: bgBinds.extraRoBinds } : {}),
+          ...(bgBinds.readOnlyCwd ? { readOnlyCwd: true } : {}),
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
           privateTmpDir: bgTmpDir,

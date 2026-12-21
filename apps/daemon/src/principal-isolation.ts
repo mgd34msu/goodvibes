@@ -141,7 +141,9 @@ export const USER_NON_ADMIN_DENIED_PREFIXES = [
   'acp.',
   'providers.credentials.',
   'secretPrompt.',
-  'kanban.triage.',
+  'contracts.',
+  'kanban.',
+  'templates.',
   'bitbucket.',
   'azdo.',
   'gitlab.',
@@ -153,9 +155,23 @@ export const USER_NON_ADMIN_DENIED_PREFIXES = [
   'checkins.',
   'bookmarks.',
   'owner.',
-  'voice.capture.',
+  'voice.',
   'workspace.',
 ] as const;
+
+export const WORKSPACE_SCOPED_ADMIN_ALLOWED_METHODS = new Set<string>([
+  'share.create',
+  'share.list',
+  'share.revoke',
+  'approval.resolve',
+]);
+
+const WORKSPACE_SCOPED_ADMIN_SCOPES: ReadonlySet<string> = new Set([
+  'session:read',
+  'session:write',
+  'room:write',
+  'exec',
+]);
 
 export const USER_VIEWER_DENIED_PREFIXES = [
   ...USER_NON_ADMIN_DENIED_PREFIXES,
@@ -201,28 +217,45 @@ export function isUserPrincipal(principal: AuthPrincipal | undefined): principal
   return principal?.kind === 'user';
 }
 
-export function isAdminPrincipal(principal: AuthPrincipal | undefined): boolean {
+/**
+ * True only for host-global administrators: OS-local owner, admin-scoped paired devices
+ * (non-peer), or OIDC/SSO `admin` users with unrestricted host scope (`workspaceIds === undefined`).
+ */
+export function isHostAdminPrincipal(principal: AuthPrincipal | undefined): boolean {
   if (!principal) return false;
   if (principal.kind === 'owner') return true;
   if (principal.kind === 'device') {
     return principal.peerCeiling === undefined && principal.scopes.includes('admin');
   }
   if (principal.kind === 'user') {
-    return principal.role === 'admin';
+    return principal.role === 'admin' && principal.workspaceIds === undefined;
   }
   return false;
 }
 
 /**
+ * True for an OIDC/SSO `admin` user whose privileges are bounded to specific `workspaceIds`.
+ */
+export function isWorkspaceScopedAdminPrincipal(principal: AuthPrincipal | undefined): boolean {
+  return Boolean(principal?.kind === 'user' && principal.role === 'admin' && principal.workspaceIds !== undefined);
+}
+
+export function isAdminPrincipal(principal: AuthPrincipal | undefined): boolean {
+  return isHostAdminPrincipal(principal);
+}
+
+/**
  * Returns true for any principal that must receive export-tier redaction and cannot inspect
  * host-local settings, approvals, previews, or OS processes:
- * peer links, non-admin paired devices, ANY guest, and non-admin users.
+ * peer links, non-admin paired devices, ANY guest, non-admin users, and workspace-scoped admins.
  */
 export function isRestrictedDevicePrincipal(principal: AuthPrincipal | undefined): boolean {
   if (!principal) return false;
   if (principal.kind === 'owner') return false;
   if (principal.kind === 'guest') return true;
-  if (principal.kind === 'user') return principal.role !== 'admin';
+  if (principal.kind === 'user') {
+    return principal.role !== 'admin' || principal.workspaceIds !== undefined;
+  }
   return principal.peerCeiling !== undefined || !principal.scopes.includes('admin');
 }
 
@@ -233,7 +266,9 @@ export function isRestrictedDevicePrincipal(principal: AuthPrincipal | undefined
 export function shouldStripHostPathsForPrincipal(principal: AuthPrincipal | undefined): boolean {
   if (!principal) return false;
   if (principal.kind === 'guest') return true;
-  if (principal.kind === 'user') return principal.role !== 'admin';
+  if (principal.kind === 'user') {
+    return principal.role !== 'admin' || principal.workspaceIds !== undefined;
+  }
   return isPeerPrincipal(principal);
 }
 
@@ -249,12 +284,17 @@ export function isNonOwnerTurnPrincipal(principal: AuthPrincipal | undefined): b
   if (!principal) return false;
   if (principal.kind === 'guest') return true;
   if (principal.kind === 'user') return true;
-  return isPeerPrincipal(principal);
+  if (principal.kind === 'device') {
+    return principal.peerCeiling !== undefined || !principal.scopes.includes('admin');
+  }
+  return false;
 }
 
 export function getPrincipalPermissionCeiling(principal: AuthPrincipal | undefined): PermissionMode | undefined {
   if (!principal) return undefined;
-  if (principal.kind === 'device') return principal.peerCeiling;
+  if (principal.kind === 'device') {
+    return principal.peerCeiling;
+  }
   if (principal.kind === 'guest') {
     return principal.role === 'participate' ? 'ask' : 'plan';
   }
@@ -267,7 +307,7 @@ export function getPrincipalPermissionCeiling(principal: AuthPrincipal | undefin
       case 'editor':
         return 'jev-decides';
       case 'admin':
-        return undefined;
+        return principal.workspaceIds !== undefined ? 'jev-decides' : undefined;
     }
   }
   return undefined;
@@ -501,7 +541,37 @@ export function authorizePrincipalRpc(
         `Session-scoped user "${principal.userId}" cannot invoke "${method}"`,
       );
     }
-    if (principal.role === 'admin') {
+    if (principal.role === 'admin' && principal.workspaceIds === undefined) {
+      return { ok: true };
+    }
+    if (principal.role === 'admin' && principal.workspaceIds !== undefined) {
+      if (WORKSPACE_SCOPED_ADMIN_ALLOWED_METHODS.has(method)) {
+        return { ok: true };
+      }
+      if (policy.access === 'admin') {
+        return denyRpcAuth(
+          'FORBIDDEN_ADMIN_REQUIRED',
+          `Workspace-scoped admin user "${principal.userId}" cannot invoke host-global admin RPC "${method}"`,
+        );
+      }
+      if (USER_NON_ADMIN_DENIED_PREFIXES.some((prefix) => method.startsWith(prefix))) {
+        return denyRpcAuth(
+          'FORBIDDEN_MISSING_SCOPE',
+          `Workspace-scoped admin user "${principal.userId}" cannot invoke host/privileged RPC "${method}"`,
+        );
+      }
+      const requiredScopes = policy.requiredScopes ?? [];
+      if (requiredScopes.length === 0) {
+        return denyRpcAuth('FORBIDDEN_MISSING_SCOPE', `User "${principal.userId}" denied "${method}" (empty requiredScopes policy)`);
+      }
+      for (const required of requiredScopes) {
+        if (!WORKSPACE_SCOPED_ADMIN_SCOPES.has(required)) {
+          return denyRpcAuth(
+            'FORBIDDEN_MISSING_SCOPE',
+            `Workspace-scoped admin user "${principal.userId}" lacks host "${required}" scope required for "${method}"`,
+          );
+        }
+      }
       return { ok: true };
     }
     if (policy.access === 'admin') {
@@ -662,10 +732,10 @@ export function sanitizeSnapshotForPrincipal(
       projects: out.projects.filter((p) => allowedProjectIds.has(p.id)),
       sessions: scopedSessions,
       approvals: principal.role === 'admin'
-        ? out.approvals.filter((a) => allowedSessionIds.has(a.sessionId))
+        ? snap.approvals.filter((a) => allowedSessionIds.has(a.sessionId))
         : [],
       fleet: out.fleet.filter((f) => Boolean(f.sessionId && allowedSessionIds.has(f.sessionId))),
-      previews: principal.role === 'admin' ? out.previews : [],
+      previews: [],
     };
   } else if (principal?.sessionId) {
     const allowedSid = principal.sessionId;
@@ -717,6 +787,8 @@ export function sanitizeEventEnvelopeForPrincipal(
   } else if (principal?.kind === 'user' && principal.workspaceIds !== undefined) {
     if (envelope.event.type === 'project.upserted') {
       if (!principal.workspaceIds.includes(envelope.event.project.id)) return null;
+    } else if (envelope.event.type === 'project.deleted') {
+      if (!principal.workspaceIds.includes(envelope.event.projectId)) return null;
     } else if (envelope.event.type === 'session.created' || envelope.event.type === 'session.updated') {
       if (!principal.workspaceIds.includes(envelope.event.session.projectId)) return null;
     } else if (envelope.event.type === 'fleet.upserted') {
@@ -751,14 +823,28 @@ export function sanitizeEventEnvelopeForPrincipal(
         );
         if (!allowedViaRoom && !allowedViaSession) return null;
       }
-    } else if (envelope.sessionId && resolveSessionProjectId) {
-      const projId = resolveSessionProjectId(envelope.sessionId);
-      if (projId !== undefined && !principal.workspaceIds.includes(projId)) return null;
+    } else if (envelope.sessionId) {
+      const projId = resolveSessionProjectId?.(envelope.sessionId);
+      if (!projId || !principal.workspaceIds.includes(projId)) return null;
+    } else {
+      return null;
     }
   }
 
-  if (principal?.sessionId && domain !== 'room' && envelope.sessionId !== principal.sessionId) {
-    return null;
+  if (principal?.sessionId) {
+    if (principal.kind === 'guest') {
+      if (domain !== 'room' && envelope.sessionId !== principal.sessionId) {
+        return null;
+      }
+    } else if (domain === 'room') {
+      if (envelope.event.type === 'room.created') {
+        if (envelope.event.room.sessionId !== principal.sessionId) return null;
+      } else if (envelope.sessionId !== principal.sessionId) {
+        return null;
+      }
+    } else if (envelope.sessionId !== principal.sessionId) {
+      return null;
+    }
   }
 
   if (

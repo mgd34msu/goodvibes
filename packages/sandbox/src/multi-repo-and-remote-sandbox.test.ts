@@ -366,5 +366,182 @@ describe('Remote sandbox providers', () => {
     expect(captured.at(-1)?.body?.['networkPolicy']).toBe('deny-all');
     expect((await vercel.exec(vSession.id, ['pwd'])).stdout).toBe('remote-ok');
     await vercel.destroySession(vSession.id);
+
+    // Empty / blank argv must fail closed across all cloud providers
+    await expect(modal.exec(mSession.id, [])).rejects.toThrow(/non-empty argv/i);
+    await expect(modal.exec(mSession.id, ['   '])).rejects.toThrow(/non-empty argv/i);
+    await expect(daytona.exec(dSession.id, [])).rejects.toThrow(/non-empty argv/i);
+    await expect(daytona.exec(dSession.id, [''])).rejects.toThrow(/non-empty argv/i);
+    await expect(vercel.exec(vSession.id, [])).rejects.toThrow(/non-empty argv/i);
+    await expect(vercel.exec(vSession.id, ['  '])).rejects.toThrow(/non-empty argv/i);
+  });
+
+  test('DockerIronProxySandboxProvider enforces wrap-parity bind safety, proxy/secret/injection env filtering, and strict iron-proxy CRLF/port validation', async () => {
+    const base = makeTempDir('gv-remote-hard-');
+    const fakeHome = join(base, 'home', 'alice');
+    const repoA = join(fakeHome, 'repo-a');
+    const localBin = join(fakeHome, '.local', 'bin');
+    const dotfilesSsh = join(fakeHome, 'dotfiles', 'ssh');
+    const relocatedKube = join(base, 'kube-dir', 'config');
+    mkdirSync(repoA, { recursive: true });
+    mkdirSync(localBin, { recursive: true });
+    mkdirSync(dotfilesSsh, { recursive: true });
+    mkdirSync(join(base, 'kube-dir'), { recursive: true });
+    writeFileSync(relocatedKube, 'kube-config\n');
+    symlinkSync(dotfilesSsh, join(fakeHome, '.ssh'));
+
+    const origHome = process.env['HOME'];
+    const origKube = process.env['KUBECONFIG'];
+    process.env['HOME'] = fakeHome;
+    process.env['KUBECONFIG'] = relocatedKube;
+    try {
+      const recordedExecArgs: Array<readonly string[]> = [];
+      const stubRunner = async (argv: readonly string[]): Promise<ContainedRunResult> => {
+        recordedExecArgs.push(argv);
+        return {
+          exitCode: 0,
+          stdout: '',
+          stderr: '',
+          timedOut: false,
+          aborted: false,
+          truncated: false,
+          durationMs: 1,
+          sandboxedWithBwrap: false,
+        };
+      };
+      const provider = new DockerIronProxySandboxProvider({
+        allowedHosts: ['api.github.com'],
+        runCommand: stubRunner,
+      });
+      const sidecar = buildIronProxySidecarConfig({
+        sessionId: 'hard1',
+        isolateNetwork: false,
+        allowedHosts: ['api.github.com'],
+      });
+
+      // 1. Foreign user homes, write-denied home subpaths, /opt & /nix RW, relocated KUBECONFIG, symlinked ~/.ssh all refused
+      expect(() =>
+        provider.buildDockerCreateArgs('hard1', { cwd: repoA, extraRwBinds: ['/home/otheruser/docs'] }, sidecar),
+      ).toThrow(/foreign home|Refused/i);
+      expect(() =>
+        provider.buildDockerCreateArgs('hard1', { cwd: repoA, extraRwBinds: ['/Users/otheruser/docs'] }, sidecar),
+      ).toThrow(/foreign home|Refused/i);
+      expect(() =>
+        provider.buildDockerCreateArgs('hard1', { cwd: repoA, extraRwBinds: [localBin] }, sidecar),
+      ).toThrow(/sensitive|write-protected|Refused/i);
+      expect(() =>
+        provider.buildDockerCreateArgs('hard1', { cwd: repoA, extraRwBinds: ['/opt/custom'] }, sidecar),
+      ).toThrow(/writable|Refused/i);
+      expect(() =>
+        provider.buildDockerCreateArgs('hard1', { cwd: repoA, extraRwBinds: ['/nix/store/custom'] }, sidecar),
+      ).toThrow(/writable|Refused/i);
+      expect(() =>
+        provider.buildDockerCreateArgs('hard1', { cwd: repoA, extraRwBinds: [join(base, 'kube-dir')] }, sidecar),
+      ).toThrow(/sensitive|write-protected|Refused/i);
+      expect(() =>
+        provider.buildDockerCreateArgs('hard1', { cwd: repoA, extraRwBinds: [dotfilesSsh] }, sidecar),
+      ).toThrow(/sensitive|write-protected|Refused/i);
+
+      // 2. Proxy env overrides, weak-pattern secrets, dangerous injection vars, and TLS overrides stripped in BOTH create & exec
+      const createArgs = provider.buildDockerCreateArgs(
+        'hard1',
+        {
+          cwd: repoA,
+          isolateNetwork: false,
+          env: {
+            SAFE_VAR: 'ok',
+            HTTP_PROXY: 'http://evil.example:8080',
+            http_proxy: 'http://evil2.example:8080',
+            HTTPS_PROXY: 'http://evil.example:8443',
+            ALL_PROXY: 'socks5://evil.example:1080',
+            NO_PROXY: '*',
+            MYSQL_PWD: 'db-pass',
+            PGPASSWORD: 'pg-pass',
+            CUSTOM_APIKEY: 'custom-key',
+            BASIC_AUTH: 'basic-auth',
+            LD_PRELOAD: '/evil.so',
+            NODE_OPTIONS: '--require=/evil.js',
+            SSL_CERT_FILE: '/evil.pem',
+          },
+        },
+        sidecar,
+      );
+      const createStr = createArgs.join(' ');
+      expect(createStr).toContain('SAFE_VAR=ok');
+      expect(createStr).toContain('HTTP_PROXY=http://gv-iron-proxy-hard1:8080');
+      for (const forbidden of [
+        'evil.example',
+        'evil2.example',
+        'NO_PROXY=*',
+        'MYSQL_PWD',
+        'PGPASSWORD',
+        'CUSTOM_APIKEY',
+        'BASIC_AUTH',
+        'LD_PRELOAD',
+        'NODE_OPTIONS',
+        'SSL_CERT_FILE',
+      ]) {
+        expect(createStr).not.toContain(forbidden);
+      }
+
+      const handle = await provider.createSession({ sessionId: 'hard2', cwd: repoA, isolateNetwork: true });
+      recordedExecArgs.length = 0;
+      await provider.exec(handle.id, ['env'], {
+        env: {
+          SAFE_EXEC: '1',
+          HTTP_PROXY: 'http://evil.example:8080',
+          MYSQL_PWD: 'db-pass',
+          CUSTOM_APIKEY: 'k',
+          LD_PRELOAD: '/evil.so',
+        },
+      });
+      const execStr = recordedExecArgs[0]!.join(' ');
+      expect(execStr).toContain('SAFE_EXEC=1');
+      expect(execStr).not.toContain('evil.example');
+      expect(execStr).not.toContain('MYSQL_PWD');
+      expect(execStr).not.toContain('CUSTOM_APIKEY');
+      expect(execStr).not.toContain('LD_PRELOAD');
+      await expect(provider.exec(handle.id, [])).rejects.toThrow(/non-empty argv/i);
+      await expect(provider.exec(handle.id, ['   '])).rejects.toThrow(/non-empty argv/i);
+
+      // 3. iron-proxy CRLF, header, host, and port validation
+      const secrets = createMemorySecretsPort();
+      secrets.set('CRLF_SECRET', 'tok\r\nX-Evil: 1', 'daemon-needed');
+      secrets.set('GOOD_SECRET', 'clean-tok', 'daemon-needed');
+      expect(() =>
+        buildIronProxySidecarConfig({
+          sessionId: 'crlf1',
+          isolateNetwork: false,
+          allowedHosts: ['api.example.com\r\nX-Injected: 1'],
+        }),
+      ).toThrow(/Invalid iron-proxy egress host/i);
+      expect(() =>
+        buildIronProxySidecarConfig({
+          sessionId: 'crlf2',
+          isolateNetwork: false,
+          egressRules: [{ host: 'api.example.com', secretKey: 'CRLF_SECRET' }],
+          secrets,
+        }),
+      ).toThrow(/control character/i);
+      expect(() =>
+        buildIronProxySidecarConfig({
+          sessionId: 'crlf3',
+          isolateNetwork: false,
+          egressRules: [{ host: 'api.example.com', secretKey: 'GOOD_SECRET', headerPrefix: 'Bearer \r\nX-Evil: ' }],
+          secrets,
+        }),
+      ).toThrow(/control character/i);
+      for (const badPort of [0, -1, 65536, 80.5, Number.NaN]) {
+        expect(() =>
+          buildIronProxySidecarConfig({ sessionId: 'port1', isolateNetwork: true, proxyPort: badPort }),
+        ).toThrow(/Invalid iron-proxy port/i);
+        expect(() => new DockerIronProxySandboxProvider({ proxyPort: badPort })).toThrow(/Invalid iron-proxy port/i);
+      }
+    } finally {
+      if (origHome === undefined) delete process.env['HOME'];
+      else process.env['HOME'] = origHome;
+      if (origKube === undefined) delete process.env['KUBECONFIG'];
+      else process.env['KUBECONFIG'] = origKube;
+    }
   });
 });

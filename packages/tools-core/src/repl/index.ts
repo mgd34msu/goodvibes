@@ -16,7 +16,7 @@ import {
   runContained,
 } from '@goodvibes/sandbox';
 import { resolveToolContainment, type CoreToolDefinition } from '../index.ts';
-import { resolveWorkspaceRoots } from '../multi-workspace.ts';
+import { resolveContainedWorkspaceBinds, resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 
 export * from './python-kernel.ts';
@@ -792,6 +792,7 @@ export interface ReplEvalRequest {
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
   readonly extraRoBinds?: readonly string[] | undefined;
+  readonly readOnlyCwd?: boolean | undefined;
   readonly requireSandbox?: boolean | undefined;
   readonly isolateNetwork?: boolean | undefined;
   readonly hasOsContainment?: (() => boolean) | undefined;
@@ -876,6 +877,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
       ...(req.additionalWorkspaceRoots && req.additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots: req.additionalWorkspaceRoots } : {}),
       ...(req.extraRwBinds && req.extraRwBinds.length > 0 ? { extraRwBinds: req.extraRwBinds } : {}),
       ...(req.extraRoBinds && req.extraRoBinds.length > 0 ? { extraRoBinds: req.extraRoBinds } : {}),
+      ...(req.readOnlyCwd ? { readOnlyCwd: true } : {}),
       useBubblewrap: true,
       ...(req.requireSandbox ? { boundary: 'required' as const } : {}),
       ...(req.isolateNetwork ? { isolateNetwork: true } : {}),
@@ -996,6 +998,7 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
         };
       }
       const wsRoots = resolveWorkspaceRoots(ctx);
+      const binds = resolveContainedWorkspaceBinds(ctx, cwd, wsRoots);
       const res = await runReplEval({
         runtime,
         expression: input.expression,
@@ -1004,8 +1007,9 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
         cwd,
         workspaceRoot: ctx.workspaceRoot,
         ...(wsRoots.additionalRoots.length > 0 ? { additionalWorkspaceRoots: wsRoots.additionalRoots } : {}),
-        ...(wsRoots.extraRwBinds.length > 0 ? { extraRwBinds: wsRoots.extraRwBinds } : {}),
-        ...(wsRoots.extraRoBinds.length > 0 ? { extraRoBinds: wsRoots.extraRoBinds } : {}),
+        ...(binds.extraRwBinds.length > 0 ? { extraRwBinds: binds.extraRwBinds } : {}),
+        ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
+        ...(binds.readOnlyCwd ? { readOnlyCwd: true } : {}),
         requireSandbox: containment.requireBoundary,
         isolateNetwork: containment.isolateNetwork,
         hasOsContainment: ctx.hasOsContainment,

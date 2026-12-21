@@ -568,4 +568,171 @@ describe('mod-contracts Kanban CAS & quarantined forge triage', () => {
       db.close();
     }
   });
+
+  test('kanban.cards.move protects active leases, releaseCard enforces expiry and WIP cap, and non-admin contracts reads strip host paths', async () => {
+    const db = new Database(':memory:');
+    try {
+      let nowMs = 1_700_000_000_000;
+      const board = new KanbanBoardStore(db, { defaultWipCap: 1, now: () => nowMs });
+
+      // 1. releaseCard rejects expired leaseToken and enforces WIP cap when nextStatus === 'in_progress'
+      const cardA = board.createCard({ projectId: 'proj_rel', title: 'Card A', status: 'ready', wipGroup: 'g1' });
+      const cardB = board.createCard({ projectId: 'proj_rel', title: 'Card B', status: 'ready', wipGroup: 'g1' });
+      const claimA = board.claimCard({ cardId: cardA.id, workerId: 'worker-a', leaseTtlMs: 5_000 });
+      expect(claimA.ok).toBe(true);
+      if (!claimA.ok) throw new Error('expected claimA ok');
+
+      // Advance clock past lease expiry -> worker-a cannot release with expired token
+      nowMs += 10_000;
+      const expiredRelease = board.releaseCard({
+        cardId: cardA.id,
+        leaseToken: claimA.leaseToken,
+        nextStatus: 'in_progress',
+      });
+      expect(expiredRelease.ok).toBe(false);
+      if (!expiredRelease.ok) {
+        expect(expiredRelease.code).toBe('LEASE_MISMATCH');
+      }
+
+      // Now claim Card B (fills the 1/1 WIP slot) -> force-releasing Card A into 'in_progress' MUST fail WIP_CAP_EXCEEDED
+      const claimB = board.claimCard({ cardId: cardB.id, workerId: 'worker-b', leaseTtlMs: 60_000 });
+      expect(claimB.ok).toBe(true);
+      const wipExceededRelease = board.releaseCard({
+        cardId: cardA.id,
+        force: true,
+        nextStatus: 'in_progress',
+      });
+      expect(wipExceededRelease.ok).toBe(false);
+      if (!wipExceededRelease.ok) {
+        expect(wipExceededRelease.code).toBe('WIP_CAP_EXCEEDED');
+      }
+
+      // Force-releasing Card A to 'ready' succeeds cleanly
+      const readyRelease = board.releaseCard({ cardId: cardA.id, force: true, nextStatus: 'ready' });
+      expect(readyRelease.ok).toBe(true);
+
+      // 2. kanban.cards.move refuses stripping active leases or changing wipGroup without leaseToken or admin forceLeaseOverride
+      let callerIsAdmin = false;
+      let stripHostPaths = false;
+      const mod = createContractsModule(db, {
+        isAdminCaller: () => callerIsAdmin,
+        isPeerCaller: () => false,
+        shouldStripHostPaths: () => stripHostPaths,
+      });
+      const harness = makeRpcHarness();
+      await mod.setup(harness.ctx);
+
+      const leaseCard = await harness.call('kanban.cards.create', {
+        projectId: 'proj_move_lease',
+        title: 'Protected leased work',
+        status: 'ready',
+        wipGroup: 'alpha',
+      }) as KanbanCardRecord;
+      const claimed = await harness.call('kanban.cards.claim', {
+        cardId: leaseCard.id,
+        workerId: 'worker-1',
+      }) as { ok: true; card: KanbanCardRecord; leaseToken: string };
+      expect(claimed.ok).toBe(true);
+
+      // Non-admin moving leased card to 'ready' without leaseToken fails with ALREADY_LEASED
+      const hijackToReady = await harness.call('kanban.cards.move', {
+        cardId: leaseCard.id,
+        expectedVersion: claimed.card.version,
+        status: 'ready',
+      });
+      expect(isRecord(hijackToReady) && hijackToReady.ok === false && hijackToReady.code === 'ALREADY_LEASED').toBe(true);
+
+      // Non-admin clearing lease via clearLease: true with wrong token fails with LEASE_MISMATCH
+      const wrongTokenClear = await harness.call('kanban.cards.move', {
+        cardId: leaseCard.id,
+        expectedVersion: claimed.card.version,
+        status: 'in_progress',
+        clearLease: true,
+        leaseToken: 'wrong-token',
+      });
+      expect(isRecord(wrongTokenClear) && wrongTokenClear.ok === false && wrongTokenClear.code === 'LEASE_MISMATCH').toBe(true);
+
+      // Non-admin changing wipGroup on actively leased card without token fails with ALREADY_LEASED
+      const hijackGroup = await harness.call('kanban.cards.move', {
+        cardId: leaseCard.id,
+        expectedVersion: claimed.card.version,
+        status: 'in_progress',
+        wipGroup: 'beta',
+      });
+      expect(isRecord(hijackGroup) && hijackGroup.ok === false && hijackGroup.code === 'ALREADY_LEASED').toBe(true);
+
+      // Non-admin trying forceLeaseOverride: true throws Forbidden error
+      await expect(
+        harness.call('kanban.cards.move', {
+          cardId: leaseCard.id,
+          expectedVersion: claimed.card.version,
+          status: 'ready',
+          forceLeaseOverride: true,
+        }),
+      ).rejects.toThrow(/owner\/admin/i);
+
+      // Lease holder WITH matching leaseToken can move card to review (clearing lease)
+      const ownerMove = await harness.call('kanban.cards.move', {
+        cardId: leaseCard.id,
+        expectedVersion: claimed.card.version,
+        status: 'review',
+        leaseToken: claimed.leaseToken,
+      });
+      expect(isRecord(ownerMove) && ownerMove.ok === true).toBe(true);
+
+      // Re-claim and verify admin WITH forceLeaseOverride: true can override the active lease
+      const reclaimed = await harness.call('kanban.cards.claim', {
+        cardId: leaseCard.id,
+        workerId: 'worker-2',
+      }) as { ok: true; card: KanbanCardRecord; leaseToken: string };
+      expect(reclaimed.ok).toBe(true);
+      callerIsAdmin = true;
+      const adminOverride = await harness.call('kanban.cards.move', {
+        cardId: leaseCard.id,
+        expectedVersion: reclaimed.card.version,
+        status: 'ready',
+        forceLeaseOverride: true,
+      });
+      expect(isRecord(adminOverride) && adminOverride.ok === true).toBe(true);
+
+      // 3. Defense-in-depth path stripping on contracts.detail for non-admin & shouldStripHostPaths callers
+      const createdContract = await harness.call('contracts.create', {
+        projectId: 'proj_paths',
+        title: 'Mask Worktree',
+        goal: 'Ensure non-admin callers never see raw worktreePath',
+      }) as { id: string };
+      db.query(
+        `INSERT INTO mod_contract_attempts
+         (id, contract_id, label, driver_id, worktree_path, branch_name, summary, verification_status, winner, created_at)
+         VALUES ('att_mask_1', ?, 'A1', 'native', '/home/owner/secret-worktree', 'gv/a1', 'Done', 'pending', 0, ?)`,
+      ).run(createdContract.id, nowMs);
+
+      // Admin sees worktreePath
+      callerIsAdmin = true;
+      stripHostPaths = false;
+      const adminDetail = await harness.call('contracts.detail', { contractId: createdContract.id }) as {
+        attempts: Array<{ worktreePath?: string }>;
+      };
+      expect(adminDetail.attempts[0]?.worktreePath).toBe('/home/owner/secret-worktree');
+
+      // Non-admin (even with isPeerCaller: () => false) MUST NOT see worktreePath
+      callerIsAdmin = false;
+      const nonAdminDetail = await harness.call('contracts.detail', { contractId: createdContract.id }) as {
+        attempts: Array<{ worktreePath?: string }>;
+      };
+      expect(nonAdminDetail.attempts[0]?.worktreePath).toBeUndefined();
+
+      // Explicit shouldStripHostPaths: () => true also strips even when admin
+      callerIsAdmin = true;
+      stripHostPaths = true;
+      const strippedDetail = await harness.call('contracts.detail', { contractId: createdContract.id }) as {
+        attempts: Array<{ worktreePath?: string }>;
+      };
+      expect(strippedDetail.attempts[0]?.worktreePath).toBeUndefined();
+
+      await mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
 });

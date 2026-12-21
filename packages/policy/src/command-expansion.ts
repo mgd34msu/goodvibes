@@ -6,7 +6,8 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute } from 'node:path';
-import { assertWithinWorkspace, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, isWindowsStylePath, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { extractAttachedShortFlagPaths } from './short-flag-paths.ts';
 import { extractRawInputPaths, normalizeCandidatePath } from './product-reach.ts';
 import {
   buildShellAssignedVarMap,
@@ -694,6 +695,12 @@ export function expandCommandPathsForSensitiveCheck(
       }
       for (const prog of walked.programs) {
         const cwd = prog.cwd || startBase;
+        if (
+          prog.rawProgram
+          && (/[/\\~]/.test(prog.rawProgram) || prog.rawProgram.startsWith('.') || isWindowsStylePath(prog.rawProgram))
+        ) {
+          addPath(prog.rawProgram, cwd, assignedMap);
+        }
         for (const arg of prog.args) {
           if (!arg) continue;
           const argCands = arg.includes('$')
@@ -708,7 +715,14 @@ export function expandCommandPathsForSensitiveCheck(
             if (!cand.startsWith('-')) {
               addPath(cand, cwd, assignedMap);
             } else if (!cand.startsWith('--') && cand.length > 2) {
-              addPath(cand.slice(2), cwd, assignedMap);
+              const attachedCandidates = extractAttachedShortFlagPaths(cand);
+              if (attachedCandidates.length > 0) {
+                for (const attached of attachedCandidates) {
+                  addPath(attached, cwd, assignedMap);
+                }
+              } else {
+                addPath(cand.slice(2), cwd, assignedMap);
+              }
             }
           }
         }

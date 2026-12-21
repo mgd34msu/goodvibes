@@ -694,14 +694,18 @@ export function listMessagesTreeAwareInDb(db: Database, sessionId: string): Mess
   chain.reverse();
 
   // If a legacy linear session was later branched off an unbranched message (parent_id=null, branch_id=null),
-  // preserve earlier linear unbranched messages that preceded the chain root.
+  // preserve earlier linear unbranched messages that preceded the chain root (including prior assistant replies
+  // whose parent_id points to an earlier message in the same legacy linear prefix).
   const rootOfChain = chain[0]!;
   if (!rootOfChain.parent_id && !rootOfChain.branch_id) {
     const prefix: Array<RawMessageRowWithTree & { readonly rid: number }> = [];
+    const prefixIds = new Set<string>();
     for (const r of allRows) {
       if (r.id === rootOfChain.id) break;
-      if (!r.parent_id && !r.branch_id && !visited.has(r.id)) {
+      if (visited.has(r.id) || r.branch_id) continue;
+      if (!r.parent_id || prefixIds.has(r.parent_id)) {
         prefix.push(r);
+        prefixIds.add(r.id);
       }
     }
     if (prefix.length > 0) {
@@ -1108,6 +1112,10 @@ export function rewindSessionMessagesWithBridge(
   bridge.flushStreamingDeltas();
   let removedCount = 0;
   bridge.commitAtomic(() => {
+    const sess = bridge.getSession(sessionId);
+    if (!sess) throw new Error(`Session not found: ${sessionId}`);
+    if (sess.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
+    if (sess.status === 'suspended') throw new Error(`Session "${sessionId}" is suspended`);
     let deletedStreaming: Array<{ id: string; turn_id: string | null; content: string; thinking: string | null }>;
     if (upToMessageId !== null) {
       const target = computeRewindTargetIdsInDb(bridge.db, sessionId, upToMessageId);
@@ -1125,8 +1133,6 @@ export function rewindSessionMessagesWithBridge(
         deletedStreaming = [];
       }
     } else {
-      const sess = bridge.getSession(sessionId);
-      if (!sess) throw new Error(`Session not found: ${sessionId}`);
       deletedStreaming = bridge.db.query<
         { id: string; turn_id: string | null; content: string; thinking: string | null },
         [string]
@@ -1186,6 +1192,9 @@ export function rewindSessionMessagesWithBridge(
 export function suspendTurnWithBridge(bridge: SessionTreeAndDurableBridge, input: SuspendTurnInput): TurnSuspensionRecord {
   let rec: TurnSuspensionRecord | undefined;
   bridge.commitAtomic(() => {
+    const sess = bridge.getSession(input.sessionId);
+    if (!sess) throw new Error(`Session not found: ${input.sessionId}`);
+    if (sess.status === 'closed') throw new Error(`Session "${input.sessionId}" is closed`);
     rec = suspendTurnInDb(bridge.db, input);
     return {
       events: [{
@@ -1213,6 +1222,12 @@ export function resumeSuspensionWithBridge(
 ): TurnSuspensionRecord | undefined {
   let rec: TurnSuspensionRecord | undefined;
   bridge.commitAtomic(() => {
+    const row = bridge.db.query<{ session_id: string; status: string }, [string]>(
+      'SELECT session_id, status FROM turn_suspensions WHERE id = ?',
+    ).get(suspensionId);
+    if (!row || row.status !== 'suspended') return null;
+    const sess = bridge.getSession(row.session_id);
+    if (!sess || sess.status === 'closed') return null;
     rec = resumeSuspensionInDb(bridge.db, suspensionId, opts?.resumedAt);
     if (!rec) return null;
     return {
@@ -1239,6 +1254,8 @@ export function recordTurnSignalWithBridge(
 ): { readonly signal: TurnSignalRecord; readonly deduplicated: boolean } {
   let res: { readonly signal: TurnSignalRecord; readonly deduplicated: boolean } | undefined;
   bridge.commitAtomic(() => {
+    const sess = bridge.getSession(input.sessionId);
+    if (sess?.status === 'closed') throw new Error(`Session "${input.sessionId}" is closed`);
     res = recordTurnSignalInDb(bridge.db, input);
     if (res.deduplicated) return null;
     return {
@@ -1266,7 +1283,9 @@ export function appendMessageWithBridge(
   bridge.commitAtomic(() => {
     const now = Date.now();
     const sess = bridge.getSession(input.sessionId);
-    const parentId = input.parentId ?? sess?.activeLeafId;
+    if (sess?.status === 'closed') throw new Error(`Session "${input.sessionId}" is closed`);
+    const fallbackParentId = sess?.activeLeafId ?? listMessagesTreeAwareInDb(bridge.db, input.sessionId).at(-1)?.id;
+    const parentId = input.parentId ?? fallbackParentId;
     message = {
       ...input,
       ...(parentId ? { parentId } : {}),
@@ -1309,6 +1328,8 @@ export function switchSessionBranchWithBridge(
   bridge.commitAtomic(() => {
     const session = bridge.getSession(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
+    if (session.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
+    if (session.status === 'suspended') throw new Error(`Cannot switch branch while session "${sessionId}" is suspended`);
     const exists = bridge.db.query<{ id: string }, [string, string]>(
       'SELECT id FROM messages WHERE session_id = ? AND id = ?',
     ).get(sessionId, targetLeafId);

@@ -61,6 +61,40 @@ function previewJson(val: unknown): string {
   }
 }
 
+function asRecord(val: unknown): Record<string, unknown> | null {
+  return val !== null && typeof val === 'object' && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
+
+function extractRpcFailure(res: unknown): string | null {
+  const rec = asRecord(res);
+  if (!rec || rec['ok'] !== false) return null;
+  if (typeof rec['message'] === 'string' && rec['message'].trim()) return rec['message'].trim();
+  if (typeof rec['error'] === 'string' && rec['error'].trim()) return rec['error'].trim();
+  if (typeof rec['code'] === 'string' && rec['code'].trim()) return rec['code'].trim();
+  return 'Operation rejected by daemon';
+}
+
+function isKanbanCardView(val: unknown): val is KanbanCardView {
+  const rec = asRecord(val);
+  return (
+    rec !== null
+    && typeof rec['id'] === 'string'
+    && typeof rec['projectId'] === 'string'
+    && typeof rec['title'] === 'string'
+    && typeof rec['status'] === 'string'
+    && typeof rec['version'] === 'number'
+  );
+}
+
+function extractKanbanCard(res: unknown): KanbanCardView | null {
+  if (isKanbanCardView(res)) return res;
+  const rec = asRecord(res);
+  if (rec && isKanbanCardView(rec['card'])) return rec['card'];
+  return null;
+}
+
 export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
   const { client, activeProjectId, activeSessionId, initialSection, onNotify } = props;
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
@@ -137,6 +171,13 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
     try {
       const res = await fn();
       if (!hostGuard.isCurrent(req)) return undefined;
+      const failureMsg = extractRpcFailure(res);
+      if (failureMsg !== null) {
+        setResultTitle(`${label} (failed)`);
+        setResultJson(previewJson(res));
+        onNotify(failureMsg, 'error');
+        return res;
+      }
       setResultTitle(label);
       setResultJson(previewJson(res));
       if (okMsg) onNotify(okMsg, 'success');
@@ -152,6 +193,18 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
     } finally {
       if (hostGuard.isCurrent(req)) setBusy(false);
     }
+  };
+
+  const applyCardUpdate = (
+    cardId: string,
+    res: unknown,
+    fallbackPatch: (prev: KanbanCardView) => KanbanCardView,
+  ): void => {
+    const updated = extractKanbanCard(res);
+    setCards((prev) => prev.map((item) => {
+      if (item.id !== cardId) return item;
+      return updated ?? fallbackPatch(item);
+    }));
   };
 
   const loadCards = async (): Promise<void> => {
@@ -247,6 +300,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                 className="gv-btn gv-btn-accent"
                 disabled={disabled || !cardTitle.trim() || !kanbanProjectId.trim()}
                 onClick={async () => {
+                  const req = hostGuard.capture();
                   const res = await runRpc(
                     'kanban.cards.create',
                     () => callWithStepUp('kanban.cards.create', {
@@ -257,9 +311,15 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                     }),
                     'Created Kanban card',
                   );
-                  if (res !== undefined) {
+                  if (hostGuard.isCurrent(req) && res !== undefined && extractRpcFailure(res) === null) {
                     setCardTitle('');
                     setCardDesc('');
+                    const created = extractKanbanCard(res);
+                    if (created) {
+                      setCards((prev) => (prev.some((c) => c.id === created.id)
+                        ? prev.map((c) => (c.id === created.id ? created : c))
+                        : [...prev, created]));
+                    }
                   }
                 }}
               >
@@ -293,15 +353,26 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                     type="button"
                     className="gv-btn"
                     disabled={disabled}
-                    onClick={() => void runRpc(
-                      'kanban.cards.move',
-                      () => callWithStepUp('kanban.cards.move', {
-                        cardId: card.id,
-                        expectedVersion: card.version,
-                        status: card.status === 'review' ? 'done' : 'review',
-                      }),
-                      `Moved card "${card.title}"`,
-                    )}
+                    onClick={async () => {
+                      const req = hostGuard.capture();
+                      const nextStatus = card.status === 'review' ? 'done' : 'review';
+                      const res = await runRpc(
+                        'kanban.cards.move',
+                        () => callWithStepUp('kanban.cards.move', {
+                          cardId: card.id,
+                          expectedVersion: card.version,
+                          status: nextStatus,
+                        }),
+                        `Moved card "${card.title}"`,
+                      );
+                      if (hostGuard.isCurrent(req) && res !== undefined && extractRpcFailure(res) === null) {
+                        applyCardUpdate(card.id, res, (prev) => ({
+                          ...prev,
+                          status: nextStatus,
+                          version: prev.version + 1,
+                        }));
+                      }
+                    }}
                   >
                     Move → {card.status === 'review' ? 'done' : 'review'}
                   </button>
@@ -311,18 +382,28 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                     disabled={disabled}
                     onClick={async () => {
                       const req = hostGuard.capture();
+                      const effectiveWorker = workerId.trim() || 'worker-ui';
                       const res = await runRpc(
                         'kanban.cards.claim',
-                        () => callWithStepUp<{ leaseToken?: string }>('kanban.cards.claim', {
+                        () => callWithStepUp<{ readonly ok?: boolean | undefined; readonly leaseToken?: string | undefined; readonly card?: KanbanCardView | undefined }>('kanban.cards.claim', {
                           cardId: card.id,
-                          workerId: workerId.trim() || 'worker-ui',
+                          workerId: effectiveWorker,
                           expectedVersion: card.version,
                           ...(leaseTokensByCard[card.id] ? { leaseToken: leaseTokensByCard[card.id] } : {}),
                         }),
                         `Claimed lease on "${card.title}"`,
-                      ) as { leaseToken?: string } | undefined;
-                      if (hostGuard.isCurrent(req) && res?.leaseToken) {
-                        setLeaseTokensByCard((prev) => ({ ...prev, [card.id]: res.leaseToken! }));
+                      ) as { readonly ok?: boolean | undefined; readonly leaseToken?: string | undefined; readonly card?: KanbanCardView | undefined } | undefined;
+                      if (hostGuard.isCurrent(req) && res !== undefined && extractRpcFailure(res) === null) {
+                        if (res.leaseToken) {
+                          setLeaseTokensByCard((prev) => ({ ...prev, [card.id]: res.leaseToken! }));
+                        }
+                        applyCardUpdate(card.id, res, (prev) => ({
+                          ...prev,
+                          status: 'in_progress',
+                          leaseOwner: effectiveWorker,
+                          hasActiveLease: true,
+                          version: prev.version + 1,
+                        }));
                       }
                     }}
                   >
@@ -344,13 +425,20 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                         }),
                         `Released lease on "${card.title}"`,
                       );
-                      if (released !== undefined && hostGuard.isCurrent(req)) {
+                      if (released !== undefined && extractRpcFailure(released) === null && hostGuard.isCurrent(req)) {
                         setLeaseTokensByCard((prev) => {
                           if (!(card.id in prev)) return prev;
                           const next = { ...prev };
                           delete next[card.id];
                           return next;
                         });
+                        applyCardUpdate(card.id, released, (prev) => ({
+                          ...prev,
+                          status: 'ready',
+                          leaseOwner: null,
+                          hasActiveLease: false,
+                          version: prev.version + 1,
+                        }));
                       }
                     }}
                   >
@@ -793,7 +881,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                         }),
                         `Promoted skill proposal "${prop.name}"`,
                       );
-                      if (res !== undefined) {
+                      if (res !== undefined && extractRpcFailure(res) === null) {
                         setProposals((prev) => prev.filter((item) => item.id !== prop.id));
                       }
                     }}
@@ -813,7 +901,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                         }),
                         `Rejected skill proposal "${prop.name}"`,
                       );
-                      if (res !== undefined) {
+                      if (res !== undefined && extractRpcFailure(res) === null) {
                         setProposals((prev) => prev.filter((item) => item.id !== prop.id));
                       }
                     }}

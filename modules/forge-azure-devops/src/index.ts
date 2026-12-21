@@ -604,9 +604,11 @@ export function createAzureDevOpsForgeModule(
           pat: z.string().min(1).max(4_096).optional(),
           webhookSecret: z.string().min(1).max(4_096).optional(),
           apiBase: z.string().url().optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('azdo.configure');
+          const sid = assertOwnerSession('azdo.configure', p.sessionId);
+          assertNotExposed('azdo.configure', sid);
           return service.configure(p);
         },
       });
@@ -626,17 +628,31 @@ export function createAzureDevOpsForgeModule(
             `Listing Azure DevOps PRs (${(i as { organization?: string }).organization ?? ''}/${(i as { project?: string }).project ?? ''})`,
           ).slice(0, 120),
         execute: async (i, toolCtx) => {
-          const sid = toolCtx?.sessionId?.trim() || options?.resolveCallerSessionId?.()?.trim() || '';
-          if (options?.isNonOwnerSession?.(sid)) {
+          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
+          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
+          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused azdo_prs: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId || callerSessionId;
+          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
             return {
               output: 'Refused azdo_prs: non-owner / peer-exposed session cannot access owner Azure DevOps credentials.',
+              isError: true,
+            };
+          }
+          if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
+            return {
+              output: `Refused azdo_prs: unknown or closed sessionId "${effectiveSessionId}".`,
               isError: true,
             };
           }
           const p = i as { organization: string; project: string; repository: string; status?: 'active' | 'abandoned' | 'completed' | 'all' };
           const prs = await service.listPullRequests(p.organization, p.project, p.repository, p.status ?? 'active');
           const output = prs.map((x) => `- #${x.pullRequestId} [${x.status}] ${x.title}`).join('\n') || '(no PRs)';
-          if (sid) recordRead(sid, `azdo:${p.organization.trim()}/${p.project.trim()}/${p.repository.trim()}`, output);
+          if (effectiveSessionId) recordRead(effectiveSessionId, `azdo:${p.organization.trim()}/${p.project.trim()}/${p.repository.trim()}`, output);
           return { output, detail: `${prs.length} PRs` };
         },
       });
@@ -656,17 +672,31 @@ export function createAzureDevOpsForgeModule(
             `Listing Azure DevOps work items (${(i as { organization?: string }).organization ?? ''}/${(i as { project?: string }).project ?? ''})`,
           ).slice(0, 120),
         execute: async (i, toolCtx) => {
-          const sid = toolCtx?.sessionId?.trim() || options?.resolveCallerSessionId?.()?.trim() || '';
-          if (options?.isNonOwnerSession?.(sid)) {
+          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
+          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
+          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused azdo_work_items: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId || callerSessionId;
+          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
             return {
               output: 'Refused azdo_work_items: non-owner / peer-exposed session cannot access owner Azure DevOps credentials.',
+              isError: true,
+            };
+          }
+          if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
+            return {
+              output: `Refused azdo_work_items: unknown or closed sessionId "${effectiveSessionId}".`,
               isError: true,
             };
           }
           const p = i as { organization: string; project: string; top?: number; state?: string };
           const items = await service.listWorkItems(p.organization, p.project, { top: p.top, state: p.state });
           const output = items.map((w) => `- #${w.id} [${w.workItemType}/${w.state}] ${w.title}`).join('\n') || '(no work items)';
-          if (sid) recordRead(sid, `azdo:wit:${p.organization.trim()}/${p.project.trim()}`, output);
+          if (effectiveSessionId) recordRead(effectiveSessionId, `azdo:wit:${p.organization.trim()}/${p.project.trim()}`, output);
           return { output, detail: `${items.length} work items` };
         },
       });

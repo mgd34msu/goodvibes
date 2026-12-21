@@ -415,24 +415,16 @@ export async function handlePluginSubcommand(input: {
 
   const enforceThirdPartyPluginsAllowed = (operation: string, pluginId?: string): number | null => {
     if (managedPolicy?.limits?.allowThirdPartyPlugins === false) {
-      return emitError(
-        `Third-party plugin operation "${operation}" is disabled by enterprise managed policy (${managedPolicy.organization}: limits.allowThirdPartyPlugins = false).`,
-        1,
-        'managed_policy_refusal',
-      );
+      return emitError(`Third-party plugin operation "${operation}" is disabled by enterprise managed policy (${managedPolicy.organization}: limits.allowThirdPartyPlugins = false).`, 1, 'managed_policy_refusal');
     }
-    if (pluginId && managedPolicy?.lockedSettings) {
+    if (pluginId && managedPolicy?.lockedSettings && (Object.hasOwn(managedPolicy.lockedSettings, 'plugins.allowed') || Object.hasOwn(managedPolicy.lockedSettings, 'plugins.allowlist'))) {
       const rawAllowlist = managedPolicy.lockedSettings['plugins.allowed'] ?? managedPolicy.lockedSettings['plugins.allowlist'];
-      if (Array.isArray(rawAllowlist) && rawAllowlist.every((entry): entry is string => typeof entry === 'string')) {
-        const { bareId } = splitQualifiedTrustId(pluginId);
-        if (!rawAllowlist.includes(pluginId) && !rawAllowlist.includes(bareId)) {
-          return emitError(
-            `Plugin "${pluginId}" is not permitted by enterprise managed policy allowlist (${managedPolicy.organization}).`,
-            1,
-            'managed_policy_refusal',
-          );
-        }
-      }
+      const denyAllowlist = () => emitError(`Plugin "${pluginId}" is not permitted by enterprise managed policy allowlist (${managedPolicy.organization}).`, 1, 'managed_policy_refusal');
+      if (!Array.isArray(rawAllowlist) || !rawAllowlist.every((entry): entry is string => typeof entry === 'string')) return denyAllowlist();
+      const allowSet = new Set(rawAllowlist.map((entry) => entry.trim().toLowerCase()).filter((s) => s.length > 0));
+      const { kind, bareId } = splitQualifiedTrustId(pluginId);
+      const lowerBare = bareId.toLowerCase();
+      if (!allowSet.has(lowerBare) && !allowSet.has(`${(kind ?? 'plugin').toLowerCase()}:${lowerBare}`)) return denyAllowlist();
     }
     return null;
   };
@@ -878,7 +870,8 @@ export async function handlePluginSubcommand(input: {
       try {
         const verified = await fetchAndVerifyBundle(source, { allowLocalhostUrl: false, cwd });
         const unpacked = unpackBundleArchive(verified.bytes);
-        const allowlistRefusal = enforceThirdPartyPluginsAllowed('plugin bundles install', unpacked.manifest.id);
+        const qualifiedBundleId = `${unpacked.manifest.kind}:${unpacked.manifest.id}`;
+        const allowlistRefusal = enforceThirdPartyPluginsAllowed('plugin bundles install', qualifiedBundleId);
         if (allowlistRefusal !== null) return allowlistRefusal;
         const plan = planBundleActivation(unpacked.manifest, { trustTier });
 
@@ -1282,7 +1275,7 @@ export async function handlePluginSubcommand(input: {
       return emitError('Usage: goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>] [--pubkey <ed25519.pub.pem>] [--yes]', 2, 'usage_error');
     }
     if (tier !== 'untrusted') {
-      const policyRefusal = enforceThirdPartyPluginsAllowed(`plugin trust ${tier}`, id);
+      const policyRefusal = enforceThirdPartyPluginsAllowed(`plugin trust ${tier}`);
       if (policyRefusal !== null) return policyRefusal;
     }
     const dirFlag = readFlag(rest, '--dir');
@@ -1380,6 +1373,11 @@ export async function handlePluginSubcommand(input: {
         1,
         'manifest_name_mismatch',
       );
+    }
+
+    if (tier !== 'untrusted') {
+      const allowlistRefusal = enforceThirdPartyPluginsAllowed(`plugin trust ${tier}`, `${qualifiedKind ?? bundleManifestKind ?? 'plugin'}:${bareId}`);
+      if (allowlistRefusal !== null) return allowlistRefusal;
     }
 
     let grantedBy: 'operator' | 'signed-manifest' = 'operator';

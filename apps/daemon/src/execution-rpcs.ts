@@ -27,6 +27,7 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { applyNonOwnerSessionInputPosture } from './non-owner-posture.ts';
 
 // ---------------------------------------------------------------------------
 // Daemon Execution RPCs (Multi-Repo Workspaces, Durable Signals, Session Trees,
@@ -292,9 +293,10 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       if (sess.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
 
       const caller = requestPrincipalStorage.getStore();
-      if (caller && isPeerPrincipal(caller)) {
-        daemon.narrowSessionCeiling(p.sessionId);
-      }
+      const rawSignalText = p.payload !== undefined
+        ? (typeof p.payload === 'string' ? p.payload : JSON.stringify(p.payload))
+        : p.signalName;
+      const isNonOwnerCaller = applyNonOwnerSessionInputPosture(daemon, p.sessionId, caller, 'session.signal', rawSignalText);
 
       const safePayload = p.payload !== undefined
         ? redactValue(p.payload, 'local', { secretValues: secretValuesProvider() })
@@ -321,6 +323,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           resumedBy: 'signal',
           signalName: p.signalName,
           signalPayload: safePayload,
+          ...(isNonOwnerCaller ? { explicitOwnerTurn: false } : {}),
         });
         resumed = resumeRes.resumed;
         if (resumed) resumedSuspensionId = activeSusp.id;
@@ -373,6 +376,9 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
       if (sess.status === 'running' || sess.activeTurnId) {
         throw new Error(`Cannot switch branch while session "${p.sessionId}" is running an active turn`);
+      }
+      if (sess.status === 'suspended' || sess.status === 'closed') {
+        throw new Error(`Cannot switch branch while session "${p.sessionId}" is ${sess.status}`);
       }
       const caller = requestPrincipalStorage.getStore();
       if (caller && isPeerPrincipal(caller)) {
@@ -725,7 +731,11 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async (p) => {
       assertMcpAppsAuthorized('mcp.apps.readResource');
       if (p.sessionId) {
-        assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), sink.getSession(p.sessionId), 'read MCP App resource for session');
+        const targetSess = sink.getSession(p.sessionId);
+        if (!targetSess) {
+          throw new Error(`Session not found: ${p.sessionId}`);
+        }
+        assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess, 'read MCP App resource for session');
       }
       if (!p.uri.trim().toLowerCase().startsWith('ui://')) {
         throw new Error('mcp.apps.readResource requires a ui:// resource URI');
@@ -789,7 +799,11 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async (p) => {
       assertMcpAppsAuthorized('mcp.apps.callTool');
       if (p.sessionId) {
-        assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), sink.getSession(p.sessionId), 'call MCP App tool for session');
+        const targetSess = sink.getSession(p.sessionId);
+        if (!targetSess) {
+          throw new Error(`Session not found: ${p.sessionId}`);
+        }
+        assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess, 'call MCP App tool for session');
       }
       const pendingLock = daemon.mcpServerLocks.get(p.serverName);
       if (pendingLock) await pendingLock.catch(() => {});

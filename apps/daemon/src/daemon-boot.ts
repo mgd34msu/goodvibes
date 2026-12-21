@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
   unrefTimer,
@@ -45,8 +45,10 @@ import {
 import {
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
   LOCAL_EMBEDDINGS_REPLICATED_SETTING,
+  requestPrincipalStorage,
   withKeyedLock,
 } from './auth-principals.ts';
+import { applyNonOwnerSessionInputPosture } from './non-owner-posture.ts';
 import { DaemonAutoUpdater } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
 import { createDaemonClusterBridges } from './cluster-bridges.ts';
@@ -68,6 +70,13 @@ import { createDaemonShareAndRoomsService } from './share-and-rooms.ts';
 
 const credentialPoolByRegistry = new WeakMap<DriverRegistry, CredentialPoolManager>();
 const acpRegistryByDriverRegistry = new WeakMap<DriverRegistry, DynamicAcpRegistry>();
+
+export function registerAcpRegistryForDriverRegistry(
+  drivers: DriverRegistry,
+  acpRegistry: DynamicAcpRegistry,
+): void {
+  acpRegistryByDriverRegistry.set(drivers, acpRegistry);
+}
 export {
   createDaemonBootTimer,
   type DaemonBootPhase,
@@ -937,8 +946,33 @@ export function createDaemonDrivers(deps: {
             : isUntrustedParty
               ? { party: 'other' as const, who: 'peer' }
               : sessionOpts.turnInputParty;
-        const readOnlySet = new Set((sessionOpts.readOnlyWorkspaceRoots ?? []).map((r) => resolve(r)));
-        const writableExtraRoots = (sessionOpts.additionalWorkspaceRoots ?? []).filter((r) => !readOnlySet.has(resolve(r)));
+        const resolveRealOrParent = (rawPath: string): string => {
+          let cur = resolve(rawPath);
+          const tail: string[] = [];
+          for (;;) {
+            try {
+              const real = realpathSync(cur);
+              return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+            } catch {
+              const parent = dirname(cur);
+              if (parent === cur) return resolve(rawPath);
+              tail.push(basename(cur));
+              cur = parent;
+            }
+          }
+        };
+        const isPathAtOrInside = (candidate: string, root: string): boolean => {
+          if (candidate === root) return true;
+          const prefix = root.endsWith('/') || root.endsWith('\\') ? root : `${root}${sep}`;
+          return candidate.startsWith(prefix);
+        };
+        const canonicalReadOnlyRoots = (sessionOpts.readOnlyWorkspaceRoots ?? []).map(resolveRealOrParent);
+        const isCoveredByReadOnly = (rawPath: string): boolean => {
+          const canon = resolveRealOrParent(rawPath);
+          return canonicalReadOnlyRoots.some((ro) => isPathAtOrInside(canon, ro));
+        };
+        const cwdIsReadOnly = canonicalReadOnlyRoots.length > 0 && isCoveredByReadOnly(sessionOpts.cwd);
+        const writableExtraRoots = (sessionOpts.additionalWorkspaceRoots ?? []).filter((r) => !isCoveredByReadOnly(r));
         const dynamicCeiling: AcpRunnerCeilingTask = {
           tools: effMode === 'plan' || managedPolicy?.limits?.maxPermissionMode === 'plan' || isUntrustedParty
             ? ['read', 'find']
@@ -947,8 +981,8 @@ export function createDaemonDrivers(deps: {
           ...(sessionOpts.additionalWorkspaceRoots && sessionOpts.additionalWorkspaceRoots.length > 0
             ? { workingDirectories: [sessionOpts.cwd, ...sessionOpts.additionalWorkspaceRoots] }
             : {}),
-          ...(readOnlySet.size > 0
-            ? { writeScope: [sessionOpts.cwd, ...writableExtraRoots] }
+          ...(canonicalReadOnlyRoots.length > 0
+            ? { writeScope: [...(cwdIsReadOnly ? [] : [sessionOpts.cwd]), ...writableExtraRoots] }
             : {}),
         };
         const requireOsForSession = (): boolean =>
@@ -961,11 +995,14 @@ export function createDaemonDrivers(deps: {
             sessionOpts.acpAgentId,
             {
               ...sessionOpts,
+              ...(sessionOpts.readOnlyWorkspaceRoots ? { readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots } : {}),
               permissionMode: effMode,
               ...(effectiveTurnInputParty ? { turnInputParty: effectiveTurnInputParty } : {}),
             },
             {
               tools: dynamicCeiling.tools,
+              ...(dynamicCeiling.writeScope !== undefined ? { writeScope: dynamicCeiling.writeScope } : {}),
+              ...(sessionOpts.readOnlyWorkspaceRoots ? { readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots } : {}),
               requireOsContainment: requireOsForSession,
             },
           );
@@ -1054,6 +1091,8 @@ export function createDaemonFleetCoordinator(deps: {
   readonly secretValuesProvider: () => readonly string[];
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly isPeerExposed: (sessionId: string) => boolean;
+  readonly markPeerExposed: (sessionId: string) => void;
+  readonly narrowSessionCeiling: DaemonContext['narrowSessionCeiling'];
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
   readonly assertSessionTurnDriverAllowed: (session: { readonly driverId: DriverId; readonly model?: string | undefined }) => void;
   readonly runPreTurnHooksForSteer: (input: {
@@ -1079,6 +1118,8 @@ export function createDaemonFleetCoordinator(deps: {
     secretValuesProvider,
     releaseDelegatedChild,
     isPeerExposed,
+    markPeerExposed,
+    narrowSessionCeiling,
     resolveSessionCwd,
     assertSessionTurnDriverAllowed,
     runPreTurnHooksForSteer,
@@ -1162,10 +1203,19 @@ export function createDaemonFleetCoordinator(deps: {
           throw new Error(`Session "${targetSessionId}" is closed`);
         }
         assertSessionTurnDriverAllowed(sess);
+        const caller = requestPrincipalStorage.getStore();
+        const isNonOwnerCaller = applyNonOwnerSessionInputPosture(
+          { exposure, policy, markPeerExposed, narrowSessionCeiling },
+          targetSessionId,
+          caller,
+          'fleet.steer',
+          message,
+        );
+        const steerOpts = { explicitOwnerTurn: !isNonOwnerCaller };
         const safeMessage = redactLocalText(message, secretValuesProvider());
         if (pausedFleetSessions.has(targetSessionId)) {
           // Priority-enqueue at position 0 (rather than tail) while paused
-          engine.steerMessage(targetSessionId, safeMessage);
+          engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
           return true;
         }
         const ds = activeDriverSessions.get(targetSessionId);
@@ -1173,12 +1223,13 @@ export function createDaemonFleetCoordinator(deps: {
         const effectivePermMode = policy.clampPermissionMode(
           sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
         );
-        const nowNonOwner = sessionOv?.turnInputParty?.party === 'other' || isPeerExposed(targetSessionId);
+        const nowNonOwner = sessionOv?.turnInputParty?.party === 'other' || isPeerExposed(targetSessionId) || isNonOwnerCaller;
         const nowExposed = exposure.isExposed(targetSessionId) || nowNonOwner;
         const securityBoundaryDrifted = Boolean(
           ds
           && (
             ds.permissionMode !== effectivePermMode
+            || isNonOwnerCaller
             || (!ds.isNonOwner && nowNonOwner)
             || (!ds.exposed && nowExposed)
           ),
@@ -1190,13 +1241,13 @@ export function createDaemonFleetCoordinator(deps: {
             if (live.daemonStopped || sink.isClosed()) return false;
             const liveAfterStop = sink.getSession(targetSessionId);
             if (!liveAfterStop || liveAfterStop.status === 'closed') return false;
-            engine.steerMessage(targetSessionId, safeMessage);
+            engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
             return true;
           }
           // Mirror rpc-sessions.ts: commit steerMessage (priority enqueue + cancel) BEFORE awaiting slow stop()
           // so lower-priority queued turns cannot drain ahead of this steer while the drifted driver exits.
           try {
-            engine.steerMessage(targetSessionId, safeMessage);
+            engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
           } catch (err) {
             await ds.session.stop().catch(() => {});
             throw err;
@@ -1204,7 +1255,7 @@ export function createDaemonFleetCoordinator(deps: {
           await ds.session.stop().catch(() => {});
           return true;
         }
-        if (sess.status === 'running' && ds?.session.steer) {
+        if (sess.status === 'running' && ds?.session.steer && !isNonOwnerCaller) {
           const driverId = sess.driverId;
           const hookRes = await runPreTurnHooksForSteer({
             sessionId: targetSessionId,
@@ -1219,7 +1270,7 @@ export function createDaemonFleetCoordinator(deps: {
           const liveSess = sink.getSession(targetSessionId);
           if (!liveSess || liveSess.status === 'closed') return false;
           if (pausedFleetSessions.has(targetSessionId)) {
-            engine.steerMessage(targetSessionId, safeMessage);
+            engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
             return true;
           }
           const postHookOv = engine.getSessionOverrides(targetSessionId);
@@ -1233,6 +1284,7 @@ export function createDaemonFleetCoordinator(deps: {
             liveDs
             && (
               liveDs.permissionMode !== postHookPermMode
+              || isNonOwnerCaller
               || (!liveDs.isNonOwner && postHookNonOwner)
               || (!liveDs.exposed && postHookExposed)
             ),
@@ -1243,7 +1295,7 @@ export function createDaemonFleetCoordinator(deps: {
             }
             if (liveSess.status !== 'idle') {
               try {
-                engine.steerMessage(targetSessionId, safeMessage);
+                engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
               } catch (err) {
                 await liveDs.session.stop().catch(() => {});
                 throw err;
@@ -1284,13 +1336,13 @@ export function createDaemonFleetCoordinator(deps: {
           }
           if (!live.daemonStopped && !sink.isClosed() && sink.getSession(targetSessionId)) {
             // Pass unhooked `safeMessage` on fallback because SessionEngine runs `onPreTurn` hooks
-            engine.steerMessage(targetSessionId, safeMessage);
+            engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
             return true;
           }
           return false;
         }
         // Interrupt running/waiting_approval turns at priority position 0, or start turn if idle
-        engine.steerMessage(targetSessionId, safeMessage);
+        engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
         return true;
       });
     },

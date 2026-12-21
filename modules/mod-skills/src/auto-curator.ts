@@ -372,7 +372,10 @@ export class SkillAutoCurator {
           );
         }
 
-        const finalName = scrubSkillProposalText((input.name ?? existing.name).trim(), extraSecrets);
+        const finalName = scrubSkillProposalText((input.name ?? existing.name).trim(), extraSecrets).trim();
+        if (!finalName) {
+          throw new Error('Skill name cannot be empty or whitespace-only.');
+        }
         const finalDesc = scrubSkillProposalText((input.description ?? existing.description).trim(), extraSecrets);
         const finalBody = scrubSkillProposalText(existing.body, extraSecrets);
 
@@ -427,7 +430,10 @@ export class SkillAutoCurator {
       );
     }
 
-    const finalName = scrubSkillProposalText((input.name ?? existing.name).trim(), extraSecrets);
+    const finalName = scrubSkillProposalText((input.name ?? existing.name).trim(), extraSecrets).trim();
+    if (!finalName) {
+      throw new Error('Skill name cannot be empty or whitespace-only.');
+    }
     const finalDesc = scrubSkillProposalText((input.description ?? existing.description).trim(), extraSecrets);
     const finalBody = scrubSkillProposalText(existing.body, extraSecrets);
 
@@ -566,7 +572,7 @@ export function wireSkillAutoCurator(
     description: 'Owner-only explicit promotion of an auto-curated skill proposal into the skill registry',
     inputSchema: z.object({
       proposalId: z.string().min(1),
-      name: z.string().min(1).max(MAX_PROPOSAL_NAME_CHARS).optional(),
+      name: z.string().trim().min(1).max(MAX_PROPOSAL_NAME_CHARS).optional(),
       description: z.string().max(MAX_PROPOSAL_DESC_CHARS).optional(),
       approveAndEnable: z.boolean().optional(),
       acknowledgeExposed: z.boolean().optional(),

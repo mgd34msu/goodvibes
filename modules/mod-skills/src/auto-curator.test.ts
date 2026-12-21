@@ -330,6 +330,29 @@ describe('mod-skills quarantined background auto-curator', () => {
         }),
       ).rejects.toThrow(/already "promoted"/i);
 
+      // Whitespace-only and punctuation-only names are rejected on both skills.promoteProposal and skills.upsert
+      const wsCurator = new SkillAutoCurator(db);
+      const wsProp = wsCurator.curateFromTurn({
+        sessionId: 'sess_ws',
+        content: 'Step 1: verify inputs before promoting skills. Step 2: run strict validation checks.',
+        exposed: false,
+        tainted: false,
+      });
+      expect(wsProp).not.toBeNull();
+      await expect(
+        h2.call('skills.promoteProposal', { proposalId: wsProp!.id, name: '   ' }),
+      ).rejects.toThrow();
+      expect(() => wsCurator.promoteProposal(reg2, { proposalId: wsProp!.id, name: '   ' })).toThrow(/empty|whitespace/i);
+      expect(() => wsCurator.promoteProposal(reg2, { proposalId: wsProp!.id, name: '!!!' })).toThrow(/non-empty identifier/i);
+      expect(wsCurator.getProposal(wsProp!.id)?.status).toBe('proposed');
+
+      await expect(
+        h2.call('skills.upsert', { name: '   ', body: 'Valid body' }),
+      ).rejects.toThrow();
+      expect(() => reg2.upsertSkill({ name: '   ', body: 'Valid body' })).toThrow(/empty|whitespace/i);
+      expect(() => reg2.upsertSkill({ name: '///', body: 'Valid body' })).toThrow(/non-empty identifier/i);
+      expect(reg2.list().some((s) => s.id === '')).toBe(false);
+
       await mod2.dispose?.();
     } finally {
       db.close();

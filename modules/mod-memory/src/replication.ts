@@ -375,7 +375,7 @@ export function exportReplicableMemories(
     .all(...allowedScopes, safeSince, limit + 1);
 
   const entriesTruncated = rawRows.length > limit;
-  const rows = entriesTruncated ? rawRows.slice(0, limit) : rawRows;
+  let rows = entriesTruncated ? rawRows.slice(0, limit) : rawRows;
 
   const rawTombRows = db
     .query<
@@ -391,7 +391,7 @@ export function exportReplicableMemories(
     .all(safeSince, limit + 1);
 
   const tombstonesTruncated = rawTombRows.length > limit;
-  const tombRows = tombstonesTruncated ? rawTombRows.slice(0, limit) : rawTombRows;
+  let tombRows = tombstonesTruncated ? rawTombRows.slice(0, limit) : rawTombRows;
 
   let entriesMaxRev = safeSince;
   for (const row of rows) {
@@ -411,6 +411,50 @@ export function exportReplicableMemories(
     watermarkCap = entriesMaxRev;
   } else if (tombstonesTruncated) {
     watermarkCap = tombstonesMaxRev;
+  }
+
+  // Never split a lamport_rev tie-group across a single-scalar `lamport_rev > ?` page boundary.
+  // If unemitted rows share `watermarkCap`, defer the boundary tie-group when earlier revisions
+  // exist on this page; otherwise emit the full tie-group at `watermarkCap` atomically.
+  if (watermarkCap !== undefined) {
+    const entriesHasTieAtCap = entriesTruncated && rawRows[limit]?.lamport_rev === watermarkCap;
+    const tombstonesHasTieAtCap = tombstonesTruncated && rawTombRows[limit]?.lamport_rev === watermarkCap;
+    if (entriesHasTieAtCap || tombstonesHasTieAtCap) {
+      const hasEarlierRevision =
+        rows.some((r) => r.lamport_rev < watermarkCap!)
+        || tombRows.some((t) => t.lamport_rev < watermarkCap!);
+      if (hasEarlierRevision) {
+        watermarkCap -= 1;
+      } else {
+        if (entriesHasTieAtCap) {
+          rows = db
+            .query<RawReplicableMemoryRow, (string | number)[]>(`
+              SELECT
+                id, scope, scope_id, title, content, tags_json, cls, confidence,
+                review_state, stale_reason, provenance_json, written_by,
+                valid_from, valid_until, origin_node_id, lamport_rev, updated_at
+              FROM mod_memories
+              WHERE scope IN (${scopePlaceholders})
+                AND lamport_rev = ?
+              ORDER BY lamport_rev ASC, id ASC
+            `)
+            .all(...allowedScopes, watermarkCap);
+        }
+        if (tombstonesHasTieAtCap) {
+          tombRows = db
+            .query<
+              { memory_id: string; origin_node_id: string; lamport_rev: number; deleted_at: number },
+              [number]
+            >(`
+              SELECT memory_id, origin_node_id, lamport_rev, deleted_at
+              FROM mod_memory_tombstones
+              WHERE lamport_rev = ?
+              ORDER BY lamport_rev ASC, memory_id ASC
+            `)
+            .all(watermarkCap);
+        }
+      }
+    }
   }
 
   let maxLamportRev = safeSince;

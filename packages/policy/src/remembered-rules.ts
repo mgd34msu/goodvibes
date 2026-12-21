@@ -2,10 +2,18 @@
  * Remembered permission-rule validation, workspace-root canonicalization, and rule matching.
  */
 
+import { lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
 import type { ApprovalScope } from '@goodvibes/contracts';
-import { matchesForbiddenSystemPath, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import {
+  isCaseInsensitivePlatform,
+  isPathEqual,
+  isWindowsStylePath,
+  matchesForbiddenSystemPath,
+  resolvePathThroughSymlinks,
+} from '@goodvibes/sandbox';
+import { extractAttachedShortFlagPaths } from './short-flag-paths.ts';
 import {
   extractCommandCandidatesFromRawInput,
   extractRawInputPaths,
@@ -43,7 +51,7 @@ export function validateAllowPathPrefix(
   if (!trimmed || /[*?[$`]/.test(trimmed)) return { ok: false };
   // Fail closed on Windows drive/system roots and UNC/device paths across all host platforms.
   if (matchesForbiddenSystemPath(trimmed, true)) return { ok: false };
-  const isWindowsDriveOrUnc = /^[a-zA-Z]:(?:[\\/]|$)/.test(trimmed) || /^\\\\/.test(trimmed);
+  const isWindowsDriveOrUnc = isWindowsStylePath(trimmed);
   const isRelative =
     !isAbsolute(trimmed)
     && !isWindowsDriveOrUnc
@@ -120,10 +128,19 @@ export function validateAllowPathPrefix(
   return { ok: true, lexPrefix, realPrefix };
 }
 
-export function pathMatchesPrefix(candidate: string, prefix: string): boolean {
-  const c = stripTrailingSlashes(candidate).replace(/\\/g, '/');
-  const p = stripTrailingSlashes(prefix).replace(/\\/g, '/');
+export function pathMatchesPrefix(
+  candidate: string,
+  prefix: string,
+  caseInsensitive = isCaseInsensitivePlatform() || isWindowsStylePath(candidate) || isWindowsStylePath(prefix),
+): boolean {
+  let c = stripTrailingSlashes(candidate).replace(/\\/g, '/');
+  let p = stripTrailingSlashes(prefix).replace(/\\/g, '/');
+  if (caseInsensitive) {
+    c = c.toLowerCase();
+    p = p.toLowerCase();
+  }
   if (p === '/') return c.startsWith('/');
+  if (/^[a-zA-Z]:\/$/.test(p)) return c === p || c.startsWith(p);
   return c === p || c.startsWith(`${p}/`);
 }
 
@@ -205,7 +222,8 @@ export function workspaceRootsMatch(ruleWs: string | undefined, reqWs: string): 
   if (!ruleWs || !ruleWs.trim()) return false;
   const a = canonicalizeWorkspaceRoot(ruleWs);
   const b = canonicalizeWorkspaceRoot(reqWs);
-  return a.lex === b.lex || a.real === b.real;
+  const ci = isCaseInsensitivePlatform() || isWindowsStylePath(a.lex) || isWindowsStylePath(b.lex);
+  return isPathEqual(a.lex, b.lex, ci) || isPathEqual(a.real, b.real, ci);
 }
 
 function collectRequestWorkspaceRoots(req: PolicyRequest): readonly { readonly raw: string; readonly lex: string; readonly real: string }[] {
@@ -300,6 +318,12 @@ function extractCommandPathsForWorkspaceScope(
           opaque = true;
         }
       }
+      if (
+        prog.rawProgram
+        && (/[/\\~]/.test(prog.rawProgram) || prog.rawProgram.startsWith('.') || isWindowsStylePath(prog.rawProgram))
+      ) {
+        paths.push({ raw: prog.rawProgram, cwd: progCwd });
+      }
       for (const arg of prog.args) {
         if (!arg) continue;
         if (/[`$]/.test(arg)) {
@@ -313,9 +337,21 @@ function extractCommandPathsForWorkspaceScope(
         if (!arg.startsWith('-')) {
           paths.push({ raw: arg, cwd: progCwd });
         } else if (!arg.startsWith('--') && arg.length > 2) {
-          const attached = arg.slice(2);
-          if (/[/\\~]|^\.\.|^file:\/\//i.test(attached)) {
-            paths.push({ raw: attached, cwd: progCwd });
+          const attachedCandidates = extractAttachedShortFlagPaths(arg);
+          const candidates = attachedCandidates.length > 0 ? attachedCandidates : [arg.slice(2)];
+          for (const attached of candidates) {
+            if (/[/\\~]|^\.\.|^file:\/\//i.test(attached) || isWindowsStylePath(attached)) {
+              paths.push({ raw: attached, cwd: progCwd });
+            } else {
+              // Also inspect bare relative attached values (e.g. `grep -fsecret_link`, `grep -ifsecret_link`)
+              // when the entry exists on disk (including live or dangling symlinks).
+              try {
+                lstatSync(resolve(progCwd, attached));
+                paths.push({ raw: attached, cwd: progCwd });
+              } catch {
+                // Non-existent bare flag tail (e.g. `-la`, `-in`) is not an on-disk path/symlink
+              }
+            }
           }
         }
       }
@@ -662,23 +698,33 @@ export function matchRulesFromList<
         if (!allInside) continue;
       } else {
         const denyBaseDir = rule.workspaceRoot ?? req.workspaceRoot;
-        const lexPrefix = normalizeCandidatePath(rule.pathPrefix, denyBaseDir, homeDir) ?? resolve(denyBaseDir, rule.pathPrefix);
+        const trimmedRulePrefix = rule.pathPrefix.trim();
+        const ruleIsCrossPlatformWin = process.platform !== 'win32' && isWindowsStylePath(trimmedRulePrefix);
+        const lexPrefix = ruleIsCrossPlatformWin
+          ? trimmedRulePrefix
+          : (normalizeCandidatePath(rule.pathPrefix, denyBaseDir, homeDir) ?? resolve(denyBaseDir, rule.pathPrefix));
         let normPrefix = lexPrefix;
-        try {
-          normPrefix = resolvePathThroughSymlinks(lexPrefix);
-        } catch {
-          // keep lexical path for deny rules
+        if (!ruleIsCrossPlatformWin) {
+          try {
+            normPrefix = resolvePathThroughSymlinks(lexPrefix);
+          } catch {
+            // keep lexical path for deny rules
+          }
         }
         // For DENY rules, ANY touching path (from targetPaths OR rawInput, lexical OR realpath) triggers the deny
         const expandedPaths = getDenyTargetPaths();
         if (expandedPaths.length === 0) continue;
         const anyTouching = expandedPaths.some((p) => {
-          const abs = isAbsolute(p) ? p : resolve(req.workspaceRoot, p);
+          const trimmedP = p.trim();
+          const isWinCand = isWindowsStylePath(trimmedP);
+          const abs = isAbsolute(trimmedP) || isWinCand ? trimmedP : resolve(req.workspaceRoot, trimmedP);
           let real = abs;
-          try {
-            real = resolvePathThroughSymlinks(abs);
-          } catch {
-            // keep lexical path
+          if (process.platform === 'win32' || !isWinCand) {
+            try {
+              real = resolvePathThroughSymlinks(abs);
+            } catch {
+              // keep lexical path
+            }
           }
           return (
             pathMatchesPrefix(abs, lexPrefix)

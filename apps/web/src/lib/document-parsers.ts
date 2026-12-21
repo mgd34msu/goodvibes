@@ -14,8 +14,18 @@ const MAX_ZIP_ENTRY_BYTES = 8 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES = 24 * 1024 * 1024;
 const MAX_ZIP_RATIO = 100;
 const MAX_PDF_PAGES = 200;
+const MAX_PDF_TOTAL_INFLATED_BYTES = 24 * 1024 * 1024;
+const MAX_PDF_INFLATE_RATIO = 100;
+const MAX_PDF_CONTENT_REFS_PER_PAGE = 256;
 const MAX_TABLE_ROWS = 500;
 const MAX_TABLE_COLS = 64;
+
+class DocumentSafetyLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DocumentSafetyLimitError';
+  }
+}
 
 export interface ParsedPdfPage {
   readonly pageNumber: number;
@@ -144,7 +154,7 @@ async function inflateStreamBytes(
         total += value.byteLength;
         if (total > maxOutputBytes) {
           await reader.cancel().catch(() => {});
-          throw new Error(`Decompressed stream exceeds safety cap (${maxOutputBytes} bytes)`);
+          throw new DocumentSafetyLimitError(`Decompressed stream exceeds safety cap (${maxOutputBytes} bytes)`);
         }
         chunks.push(value);
       }
@@ -598,18 +608,53 @@ export async function parsePdfDocument(bytes: Uint8Array): Promise<ParsedPdfDocu
     objects.set(num, { dict: rawBody });
   }
 
+  const decodedStreamCache = new Map<number, string>();
+  let totalInflatedBytes = 0;
+
   const decodeStream = async (objNum: number): Promise<string> => {
+    const cached = decodedStreamCache.get(objNum);
+    if (cached !== undefined) return cached;
     const obj = objects.get(objNum);
-    if (!obj?.streamBytes) return '';
+    if (!obj?.streamBytes) {
+      decodedStreamCache.set(objNum, '');
+      return '';
+    }
     if (/\/Filter\s*(?:\[\s*)?\/FlateDecode\b/.test(obj.dict)) {
+      const remainingBudget = MAX_PDF_TOTAL_INFLATED_BYTES - totalInflatedBytes;
+      if (remainingBudget <= 0) {
+        throw new DocumentSafetyLimitError(
+          `PDF total decompressed size exceeds safety limit (${MAX_PDF_TOTAL_INFLATED_BYTES} bytes)`,
+        );
+      }
+      const entryCap = Math.min(MAX_ZIP_ENTRY_BYTES, remainingBudget);
+      let inflated: Uint8Array;
       try {
-        const inflated = await inflateStreamBytes(obj.streamBytes, 'deflate', MAX_ZIP_ENTRY_BYTES);
-        return new TextDecoder('latin1').decode(inflated);
-      } catch {
+        inflated = await inflateStreamBytes(obj.streamBytes, 'deflate', entryCap);
+      } catch (err) {
+        if (err instanceof DocumentSafetyLimitError) {
+          throw err;
+        }
+        decodedStreamCache.set(objNum, '');
         return '';
       }
+      if (inflated.byteLength / Math.max(1, obj.streamBytes.byteLength) > MAX_PDF_INFLATE_RATIO) {
+        throw new DocumentSafetyLimitError(
+          `PDF object ${objNum} stream rejected (suspicious compression ratio)`,
+        );
+      }
+      totalInflatedBytes += inflated.byteLength;
+      if (totalInflatedBytes > MAX_PDF_TOTAL_INFLATED_BYTES) {
+        throw new DocumentSafetyLimitError(
+          `PDF total decompressed size exceeds safety limit (${MAX_PDF_TOTAL_INFLATED_BYTES} bytes)`,
+        );
+      }
+      const decoded = new TextDecoder('latin1').decode(inflated);
+      decodedStreamCache.set(objNum, decoded);
+      return decoded;
     }
-    return new TextDecoder('latin1').decode(obj.streamBytes);
+    const plain = new TextDecoder('latin1').decode(obj.streamBytes);
+    decodedStreamCache.set(objNum, plain);
+    return plain;
   };
 
   const pages: ParsedPdfPage[] = [];
@@ -635,6 +680,7 @@ export async function parsePdfDocument(bytes: Uint8Array): Promise<ParsedPdfDocu
       const arrayRef = /\/Contents\s*\[([\s\S]*?)\]/.exec(obj.dict);
       if (arrayRef?.[1]) {
         for (const r of arrayRef[1].matchAll(/(\d+)\s+\d+\s+R/g)) {
+          if (contentRefs.length >= MAX_PDF_CONTENT_REFS_PER_PAGE) break;
           if (r[1]) contentRefs.push(Number.parseInt(r[1], 10));
         }
       }

@@ -51,6 +51,7 @@ import {
   getPrincipalRedactionContext,
   isAdminPrincipal,
   isGuestPrincipal,
+  isHostAdminPrincipal,
   isNonOwnerTurnPrincipal,
   isOwnerPrincipal,
   isPeerPrincipal,
@@ -59,6 +60,7 @@ import {
   isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
   isUserPrincipal,
+  isWorkspaceScopedAdminPrincipal,
   PASSKEY_OFFER_RPC_METHODS,
   PEER_DENIED_EVENT_DOMAINS,
   redactRpcOutputForPrincipal,
@@ -93,6 +95,7 @@ export {
   getPrincipalRedactionContext,
   isAdminPrincipal,
   isGuestPrincipal,
+  isHostAdminPrincipal,
   isNonOwnerTurnPrincipal,
   isOwnerPrincipal,
   isPeerPrincipal,
@@ -101,6 +104,7 @@ export {
   isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
   isUserPrincipal,
+  isWorkspaceScopedAdminPrincipal,
   isValidWildcardOriginPattern,
   PASSKEY_OFFER_RPC_METHODS,
   PEER_DENIED_EVENT_DOMAINS,
@@ -1949,6 +1953,10 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         return null;
       }
       const isOwnerEmail = Boolean(email && cfConfig.ownerEmails.includes(email));
+      const cfUserId = email || verified.identity.sub;
+      if (!isOwnerEmail && deps.isUserPrincipalActive && !deps.isUserPrincipalActive(cfUserId, undefined, { authSource: 'cloudflare-jwt' })) {
+        return null;
+      }
       const principal: AuthPrincipal = attachRedactionProvider(
         isOwnerEmail
           ? {
@@ -1961,7 +1969,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
             }
           : {
               kind: 'user',
-              userId: email || verified.identity.sub,
+              userId: cfUserId,
               ...(email ? { email } : {}),
               role: 'editor',
               authSource: 'cloudflare-jwt',
@@ -1977,15 +1985,46 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     }
   };
 
+  const equalStringSets = (
+    a: readonly string[] | undefined,
+    b: readonly string[] | undefined,
+  ): boolean => {
+    if (a === undefined && b === undefined) return true;
+    if (a === undefined || b === undefined) return false;
+    const setA = new Set(a);
+    const setB = new Set(b);
+    if (setA.size !== setB.size) return false;
+    for (const v of setA) {
+      if (!setB.has(v)) return false;
+    }
+    return true;
+  };
+
   const isSameAuthContinuity = (
     initial: ResolvedRequestAuth,
     rechecked: ResolvedRequestAuth | null,
-  ): rechecked is ResolvedRequestAuth =>
-    Boolean(
-      rechecked
-      && toPrincipalKey(rechecked.principal) === toPrincipalKey(initial.principal)
-      && rechecked.viaCookie === initial.viaCookie,
-    );
+  ): rechecked is ResolvedRequestAuth => {
+    if (!rechecked) return false;
+    if (rechecked.viaCookie !== initial.viaCookie) return false;
+    if (rechecked.cookieId !== initial.cookieId) return false;
+    if (rechecked.authSource !== initial.authSource) return false;
+    const a = initial.principal;
+    const b = rechecked.principal;
+    if (a.kind !== b.kind) return false;
+    if (toPrincipalKey(a) !== toPrincipalKey(b)) return false;
+    if (a.sessionId !== b.sessionId) return false;
+    if (a.authSource !== b.authSource) return false;
+    if (a.kind === 'user' && b.kind === 'user') {
+      return a.role === b.role && equalStringSets(a.workspaceIds, b.workspaceIds);
+    }
+    if (a.kind === 'guest' && b.kind === 'guest') {
+      return a.role === b.role && a.roomId === b.roomId && a.workspaceId === b.workspaceId;
+    }
+    if (a.kind === 'device' && b.kind === 'device') {
+      return a.peerCeiling === b.peerCeiling && equalStringSets(a.scopes, b.scopes);
+    }
+    return true;
+  };
 
   const resolveRequestAuth = (req: Request): ResolvedRequestAuth | null =>
     resolveAuthFromHeaders(req.headers);

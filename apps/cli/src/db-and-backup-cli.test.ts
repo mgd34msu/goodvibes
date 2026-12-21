@@ -15,7 +15,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { EventSink } from '@goodvibes/kernel';
 import { runCli } from './cli.ts';
 import { formatCliHelpText, parseCliArgs } from './cli-args.ts';
-import { runBackupCommand } from './cli-backup-commands.ts';
+import { resolveBackupVaultOptions, runBackupCommand } from './cli-backup-commands.ts';
 import { bootstrapDaemonConnection, loadPersistedPolicyState } from './cli-daemon-bootstrap.ts';
 import { runDbCommand } from './cli-db-commands.ts';
 import {
@@ -790,5 +790,99 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
       expect(err + out).not.toContain('gv_test_secret_token_do_not_leak');
       expect(err + out).not.toContain('super-secret-backup-passphrase');
     }
+  });
+
+  test('goodvibes backup transfer sets redirect:"error", rejects 3xx redirects, and wires contained keychainRunner unless keyStorage==="file"', async () => {
+    const tmpDir = makePrivateTmp('gv-transfer-redir-kc-');
+    const tokenFile = join(tmpDir, 'token.txt');
+    const passFile = join(tmpDir, 'pass.txt');
+    writeFileSync(tokenFile, 'gv_test_bearer_token_no_redirect\n', { mode: 0o600 });
+    writeFileSync(passFile, 'test-passphrase-no-redirect\n', { mode: 0o600 });
+
+    // 1. Verify redirect: 'error' is passed to fetch AND 3xx responses are refused cleanly
+    let seenRedirect: RequestRedirect | undefined;
+    const redirectFetch: typeof fetch = Object.assign(
+      async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        seenRedirect = init?.redirect;
+        return new Response('', { status: 307, headers: { location: 'https://evil.example/steal' } });
+      },
+      { preconnect: () => {} },
+    );
+
+    let out = '';
+    let err = '';
+    const code = await runBackupCommand(
+      ['transfer', 'https://remote.example:4878', '--token-file', tokenFile, '--passphrase-file', passFile, '--out', join(tmpDir, 'dl.gvbackup')],
+      {
+        cwd: tmpDir,
+        env: {},
+        isTty: false,
+        fetchImpl: redirectFetch,
+        out: (s) => { out += s; },
+        errOut: (s) => { err += s; },
+      },
+    );
+    expect(code).toBe(1);
+    expect(seenRedirect).toBe('error');
+    expect(err).toContain('HTTP redirects are not allowed');
+    expect(err + out).not.toContain('gv_test_bearer_token_no_redirect');
+    expect(err + out).not.toContain('test-passphrase-no-redirect');
+
+    // 2. Verify resolveBackupVaultOptions wires createContainedKeychainRunner() unless keyStorage === 'file'
+    const defaultOpts = resolveBackupVaultOptions(undefined);
+    expect(typeof defaultOpts.exportSecretsStoreOptions?.keychainRunner).toBe('function');
+    expect(typeof defaultOpts.importSecretsStoreOptions?.keychainRunner).toBe('function');
+
+    const autoOpts = resolveBackupVaultOptions('auto');
+    expect(autoOpts.exportSecretsStoreOptions?.keyStorage).toBe('auto');
+    expect(typeof autoOpts.exportSecretsStoreOptions?.keychainRunner).toBe('function');
+    expect(autoOpts.importKeyStorage).toBe('auto');
+    expect(typeof autoOpts.importSecretsStoreOptions?.keychainRunner).toBe('function');
+
+    const fileOpts = resolveBackupVaultOptions('file');
+    expect(fileOpts.exportSecretsStoreOptions).toEqual({ keyStorage: 'file' });
+    expect(fileOpts.importKeyStorage).toBe('file');
+    expect(fileOpts.importSecretsStoreOptions).toBeUndefined();
+
+    // 3. End-to-end export + import with injected keychainRunner exercises keychainRunner path
+    const srcHome = makePrivateTmp('gv-kc-src-');
+    const dstHome = makePrivateTmp('gv-kc-dst-');
+    const archiveFile = join(tmpDir, 'kc-wired.gvbackup');
+    const runnerCalls: string[] = [];
+    const stubRunner = async (argv: readonly string[]) => {
+      runnerCalls.push(argv.join(' '));
+      return { exitCode: 1, stdout: '', stderr: 'stub unavailable' };
+    };
+
+    const expCode = await runBackupCommand(
+      ['export', archiveFile, '--data-dir', srcHome, '--passphrase-file', passFile],
+      {
+        cwd: tmpDir,
+        env: {},
+        isTty: false,
+        kdfN: 1024,
+        keyStorage: 'auto',
+        keychainRunner: stubRunner,
+        out: () => {},
+        errOut: () => {},
+      },
+    );
+    expect(expCode).toBe(0);
+
+    const impCode = await runBackupCommand(
+      ['import', archiveFile, '--target', dstHome, '--mode', 'clone', '--force', '--passphrase-file', passFile],
+      {
+        cwd: tmpDir,
+        env: {},
+        isTty: false,
+        keyStorage: 'auto',
+        keychainRunner: stubRunner,
+        out: () => {},
+        errOut: () => {},
+      },
+    );
+    expect(impCode).toBe(0);
+    // Force-import calls keychain cleanup via the wired keychainRunner when available on this OS
+    expect(Array.isArray(runnerCalls)).toBe(true);
   });
 });

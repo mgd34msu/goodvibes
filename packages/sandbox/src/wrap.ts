@@ -113,6 +113,7 @@ export function wrapContainedCommand(
     readonly privateTmpDir?: string | undefined;
     readonly extraRoBinds?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
+    readonly readOnlyCwd?: boolean | undefined;
     readonly resourceLimits?: ContainmentResourceLimits | undefined;
   },
 ): {
@@ -241,7 +242,7 @@ export function wrapContainedCommand(
         return false;
       };
       const addedRoBinds: string[] = [];
-      const seenRoBinds = new Set<string>(['/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt', '/nix/store', '/etc', '/tmp', '/proc', '/dev', realCwd]);
+      const seenRoBinds = new Set<string>(['/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt', '/nix/store', '/etc', '/tmp', '/proc', '/dev']);
       const effectiveArgv = [...argv];
       const binArg = effectiveArgv[0];
       if (binArg === 'bun' && process.execPath && existsSync(process.execPath)) {
@@ -393,19 +394,32 @@ export function wrapContainedCommand(
         }
         return true;
       };
+      const safeExtraRoPaths: string[] = [];
       for (const rawRo of options.extraRoBinds ?? []) {
-        if (!rawRo || !existsSync(rawRo)) continue;
+        if (!rawRo || !rawRo.trim()) continue;
         const absRo = resolve(rawRo);
         const realRo = resolveRealOrParent(rawRo);
-        if (seenRoBinds.has(realRo) || !isSafeExtraBind(absRo, false) || !isSafeExtraBind(realRo, false)) continue;
+        if (!isSafeExtraBind(absRo, false) || !isSafeExtraBind(realRo, false)) continue;
+        safeExtraRoPaths.push(realRo);
+        if (!existsSync(rawRo) || seenRoBinds.has(realRo) || isPathEqual(realRo, realCwd)) continue;
         seenRoBinds.add(realRo);
         addedRoBinds.push(realRo);
       }
+      const cwdIsReadOnly =
+        Boolean(options.readOnlyCwd)
+        || safeExtraRoPaths.some((ro) => isPathAtOrInside(realCwd, ro));
       for (const rawRw of options.extraRwBinds ?? []) {
         if (!rawRw || !existsSync(rawRw)) continue;
         const absRw = resolve(rawRw);
         const realRw = resolveRealOrParent(rawRw);
         if (seenRwBinds.has(realRw) || !isSafeExtraBind(absRw, true) || !isSafeExtraBind(realRw, true)) continue;
+        // Read-only roots always dominate read-write binds (including read-only cwd).
+        if (
+          safeExtraRoPaths.some((ro) => isPathAtOrInside(realRw, ro))
+          || (cwdIsReadOnly && isPathAtOrInside(realRw, realCwd))
+        ) {
+          continue;
+        }
         seenRwBinds.add(realRw);
         addedRwBinds.push(realRw);
         extraRwBindsArgs.push('--bind', realRw, realRw);
@@ -435,7 +449,9 @@ export function wrapContainedCommand(
         '.config/git/config', '.config/git/credentials', '.config/hub',
       ]);
       const hostBoundRoots = [...new Set([realCwd, ...addedRoBinds, ...addedRwBinds])];
-      const writableBoundRoots = [...new Set([realCwd, ...addedRwBinds])];
+      const writableBoundRoots = cwdIsReadOnly
+        ? [...new Set(addedRwBinds)]
+        : [...new Set([realCwd, ...addedRwBinds])];
       const isStrictlyInsideAnyRoot = (targetPath: string, roots: readonly string[]): boolean =>
         roots.some((root) => {
           const rel = relative(root, targetPath);
@@ -902,7 +918,7 @@ export function wrapContainedCommand(
             '--tmpfs', '/tmp',
             ...preRwRoBinds,
             ...extraRwBindsArgs,
-            '--bind', realCwd, realCwd,
+            ...(cwdIsReadOnly ? ['--ro-bind', realCwd, realCwd] : ['--bind', realCwd, realCwd]),
             ...overlayMounts,
             ...postRwRoBinds,
             ...sensitiveCovers,
@@ -947,6 +963,7 @@ export function wrapContainedCommand(
               extraRoBinds: options.extraRoBinds,
               extraRwBinds: options.extraRwBinds,
               extraRoFiles: seatbeltRoFiles,
+              readOnlyCwd: options.readOnlyCwd,
             }),
             '--',
             ...argv,
@@ -972,6 +989,7 @@ export function wrapContainedCommand(
             privateTmpDir: effectivePrivateTmpDir,
             extraRoBinds: options.extraRoBinds,
             extraRwBinds: options.extraRwBinds,
+            readOnlyCwd: options.readOnlyCwd,
             homeDir: rawHome,
           }),
           sandboxedWithBwrap: false,

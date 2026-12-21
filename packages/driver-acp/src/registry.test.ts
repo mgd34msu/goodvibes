@@ -6,6 +6,7 @@ import { DriverIdSchema } from '@goodvibes/contracts';
 import { ManagedPolicySchema } from '@goodvibes/policy';
 import {
   AcpAgentDriver,
+  AcpManager,
   DynamicAcpRegistry,
   FIRST_PARTY_ACP_ADAPTERS,
   runnerCeilingRefusal,
@@ -444,5 +445,238 @@ describe('AcpAgentDriver capability-negotiated steer, rollback, and usageProbe',
     expect(capturedOpts[0]!.extraRwBinds).not.toContain('/workspace/ro-repo');
     expect(capturedOpts[0]!.extraRoBinds).toContain('/workspace/ro-repo');
     await session.stop();
+  });
+
+  test('enforces readOnlyWorkspaceRoots across runnerCeilingRefusal, DynamicAcpRegistry, AcpAgentDriver, and AcpManager', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'gv-acp-ro-'));
+    const rwDir = join(base, 'rw');
+    const roDir = join(base, 'ro');
+    const nestedRo = join(rwDir, 'vendor-ro');
+    mkdirSync(rwDir, { recursive: true });
+    mkdirSync(roDir, { recursive: true });
+    mkdirSync(nestedRo, { recursive: true });
+
+    try {
+      // 1. runnerCeilingRefusal blocks writes inside readOnlyWorkspaceRoots even when writeScope is a parent dir
+      const nestedTask = {
+        workingDirectory: rwDir,
+        writeScope: [rwDir],
+        readOnlyWorkspaceRoots: [nestedRo],
+      };
+      expect(runnerCeilingRefusal(nestedTask, { kind: 'edit', rawInput: { path: join(rwDir, 'ok.ts') } })).toBeNull();
+      expect(runnerCeilingRefusal(nestedTask, { kind: 'edit', rawInput: { path: join(nestedRo, 'blocked.ts') } })).toContain('readOnlyWorkspaceRoots');
+      expect(runnerCeilingRefusal(nestedTask, { kind: 'read', rawInput: { path: join(nestedRo, 'ok-read.ts') } })).toBeNull();
+
+      // When ALL writeScope entries are read-only, runnerCeilingRefusal stays fail-closed for writes AND execute
+      const allRoTask = {
+        workingDirectory: roDir,
+        writeScope: [roDir],
+        readOnlyWorkspaceRoots: [roDir],
+      };
+      expect(runnerCeilingRefusal(allRoTask, { kind: 'edit', rawInput: { path: join(roDir, 'a.ts') } })).toContain('readOnlyWorkspaceRoots');
+      expect(runnerCeilingRefusal(allRoTask, { kind: 'execute', rawInput: { command: 'echo hi' } })).toContain('writeScope');
+
+      // 2. DynamicAcpRegistry.buildDriverOptions filters readOnlyWorkspaceRoots out of writeScope & extraRwBinds
+      const capturedRegistrySpawns: Array<{
+        readonly cwd: string;
+        readonly extraRoBinds?: readonly string[] | undefined;
+        readonly extraRwBinds?: readonly string[] | undefined;
+        readonly readOnlyCwd?: boolean | undefined;
+      }> = [];
+      const stub = createStubAcpSpawn({ agentCapabilities: {} });
+      const registry = new DynamicAcpRegistry({
+        spawnContainedImpl: (argv, opts) => {
+          const readOnlyCwd = 'readOnlyCwd' in opts && typeof opts.readOnlyCwd === 'boolean' ? opts.readOnlyCwd : undefined;
+          capturedRegistrySpawns.push({
+            cwd: opts.cwd,
+            extraRoBinds: opts.extraRoBinds,
+            extraRwBinds: opts.extraRwBinds,
+            readOnlyCwd,
+          });
+          const proc = stub(argv, { cwd: opts.cwd, env: {} });
+          return {
+            pid: proc.pid ?? 56002,
+            stdin: proc.stdin,
+            stdout: proc.stdout,
+            stderr: proc.stderr,
+            exited: proc.exited,
+            kill: (sig) => proc.kill(sig),
+            wrappedCmd: [...argv],
+            containmentStatus: 'host',
+            sandboxedWithBwrap: false,
+            sandboxBackend: 'none',
+          };
+        },
+      });
+      const builtOpts = registry.buildDriverOptions('goose', {
+        cwd: rwDir,
+        additionalWorkspaceRoots: [roDir],
+        readOnlyWorkspaceRoots: [roDir],
+        writeScope: [rwDir, roDir],
+        extraRwBinds: [roDir],
+        extraRoBinds: [nestedRo],
+      });
+      expect(builtOpts.runnerCeiling?.writeScope).toEqual([rwDir]);
+      expect(builtOpts.runnerCeiling?.readOnlyWorkspaceRoots).toEqual([roDir]);
+      expect(builtOpts.extraRoBinds).toContain(roDir);
+      expect(builtOpts.extraRoBinds).toContain(nestedRo);
+      expect(builtOpts.extraRwBinds ?? []).not.toContain(roDir);
+
+      // 3. DynamicAcpRegistry.startSession passes readOnlyCwd=true when cwd is read-only or in plan mode
+      const roCwdSess = await registry.startSession(
+        'goose',
+        {
+          sessionId: 'acp_reg_ro_cwd',
+          cwd: roDir,
+          readOnlyWorkspaceRoots: [roDir],
+        },
+        {
+          tools: ['read', 'edit'],
+          writeScope: [roDir],
+        },
+      );
+      expect(capturedRegistrySpawns[0]!.readOnlyCwd).toBe(true);
+      expect(capturedRegistrySpawns[0]!.extraRoBinds).toContain(roDir);
+      expect(capturedRegistrySpawns[0]!.extraRwBinds ?? []).not.toContain(roDir);
+      await roCwdSess.stop();
+
+      const planSess = await registry.startSession(
+        'goose',
+        {
+          sessionId: 'acp_reg_plan_cwd',
+          cwd: rwDir,
+          permissionMode: 'plan',
+        },
+        {
+          tools: ['read'],
+        },
+      );
+      expect(capturedRegistrySpawns[1]!.readOnlyCwd).toBe(true);
+      expect(capturedRegistrySpawns[1]!.extraRoBinds).toContain(rwDir);
+      await planSess.stop();
+
+      // 4. AcpAgentDriver enforces sessionOpts.readOnlyWorkspaceRoots on permission requests even without explicit runnerCeiling
+      let approvalInvoked = false;
+      const permissionDecisions: string[] = [];
+      const permDriver = new AcpAgentDriver({
+        command: ['acp-ro-perm'],
+        spawnImpl: createStubAcpSpawn({
+          onRpc: (method, _params, id, emit) => {
+            if (method === 'session/prompt') {
+              emit({
+                jsonrpc: '2.0',
+                id: 901,
+                method: 'session/request_permission',
+                params: {
+                  sessionId: 'acp_stub_sess',
+                  toolCall: {
+                    toolCallId: 'tc_ro_edit',
+                    kind: 'edit',
+                    title: 'Edit read-only file',
+                    rawInput: { path: join(roDir, 'blocked.ts') },
+                  },
+                  options: [
+                    { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                    { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                  ],
+                },
+              });
+              // Respond immediately after permission response arrives via stdin
+              queueMicrotask(() => {
+                emit({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+              });
+              return true;
+            }
+            return false;
+          },
+        }),
+      });
+      const permSession = await permDriver.startSession({
+        sessionId: 'acp_direct_ro_perm',
+        cwd: rwDir,
+        additionalWorkspaceRoots: [roDir],
+        readOnlyWorkspaceRoots: [roDir],
+      });
+      await permSession.sendTurn(
+        'try editing roDir',
+        {
+          onDelta: () => {},
+          onToolCall: () => {},
+          onToolResult: () => {},
+          onApproval: async () => {
+            approvalInvoked = true;
+            permissionDecisions.push('approved');
+            return true;
+          },
+        },
+        new AbortController().signal,
+      );
+      expect(approvalInvoked).toBe(false);
+      expect(permissionDecisions).toEqual([]);
+      await permSession.stop();
+
+      // 5. AcpManager.runTask forwards readOnlyWorkspaceRoots & filters extraRwBinds
+      const mgrSpawns: Array<{
+        readonly extraRoBinds?: readonly string[] | undefined;
+        readonly extraRwBinds?: readonly string[] | undefined;
+        readonly readOnlyCwd?: boolean | undefined;
+      }> = [];
+      const mgrStub = createStubAcpSpawn({
+        onRpc: (method, _params, id, emit) => {
+          if (method === 'session/prompt') {
+            emit({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+            return true;
+          }
+          return false;
+        },
+      });
+      const mgr = new AcpManager({
+        extraRwBinds: [roDir],
+        spawnContainedImpl: (argv, opts) => {
+          const readOnlyCwd = 'readOnlyCwd' in opts && typeof opts.readOnlyCwd === 'boolean' ? opts.readOnlyCwd : undefined;
+          mgrSpawns.push({
+            extraRoBinds: opts.extraRoBinds,
+            extraRwBinds: opts.extraRwBinds,
+            readOnlyCwd,
+          });
+          const proc = mgrStub(argv, { cwd: opts.cwd, env: {} });
+          return {
+            pid: proc.pid ?? 56003,
+            stdin: proc.stdin,
+            stdout: proc.stdout,
+            stderr: proc.stderr,
+            exited: proc.exited,
+            kill: (sig) => proc.kill(sig),
+            wrappedCmd: [...argv],
+            containmentStatus: 'host',
+            sandboxedWithBwrap: false,
+            sandboxBackend: 'none',
+          };
+        },
+      });
+      await mgr.runTask({
+        sessionId: 'acp_mgr_ro_task',
+        prompt: 'inspect',
+        cwd: roDir,
+        additionalWorkspaceRoots: [rwDir],
+        readOnlyWorkspaceRoots: [roDir],
+        writeScope: [rwDir, roDir],
+        command: ['acp-mgr-test'],
+        callbacks: {
+          onDelta: () => {},
+          onToolCall: () => {},
+          onToolResult: () => {},
+          onApproval: async () => false,
+        },
+        signal: new AbortController().signal,
+      });
+      expect(mgrSpawns).toHaveLength(1);
+      expect(mgrSpawns[0]!.readOnlyCwd).toBe(true);
+      expect(mgrSpawns[0]!.extraRoBinds).toContain(roDir);
+      expect(mgrSpawns[0]!.extraRwBinds ?? []).not.toContain(roDir);
+      await mgr.stopAll();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });

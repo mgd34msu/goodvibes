@@ -7,6 +7,17 @@ import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 
 export type PluginTrustTierValue = 'untrusted' | 'limited' | 'trusted';
+export type BundleSourceKind = 'file' | 'url' | 'git';
+export type BundleKindValue = 'plugin' | 'skill' | 'hook-pack' | 'policy-pack';
+
+const VALID_BUNDLE_KINDS: ReadonlySet<string> = new Set<BundleKindValue>([
+  'plugin',
+  'skill',
+  'hook-pack',
+  'policy-pack',
+]);
+
+const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 
 export interface PluginRuntimeStatusEntry {
   readonly id: string;
@@ -37,6 +48,8 @@ export interface InstalledBundleEntry {
   readonly version: string;
   readonly sha256: string;
   readonly trustTier?: string | undefined;
+  readonly effectiveTrustTier?: string | undefined;
+  readonly unappliedTier?: string | undefined;
   readonly quarantined?: boolean | undefined;
   readonly grantedCapabilities?: readonly string[] | undefined;
   readonly revokedCapabilities?: readonly string[] | undefined;
@@ -45,9 +58,11 @@ export interface InstalledBundleEntry {
 }
 
 export interface PluginTrustRecordEntry {
-  readonly id: string;
+  readonly pluginName: string;
   readonly kind?: string | undefined;
   readonly tier: PluginTrustTierValue;
+  readonly effectiveTier?: PluginTrustTierValue | undefined;
+  readonly unappliedTier?: string | undefined;
   readonly contentDigest?: string | undefined;
   readonly grantedBy?: string | undefined;
   readonly codeVerified?: boolean | undefined;
@@ -81,6 +96,181 @@ export interface PluginVerifyResult {
   readonly signatureFingerprint?: string | undefined;
   readonly aggregateDigest?: string | undefined;
   readonly codeVerified?: boolean | undefined;
+  readonly effectiveTier?: string | undefined;
+  readonly manifestErrors?: readonly string[] | undefined;
+  readonly fileCount?: number | undefined;
+}
+
+export function inferBundleSourceKind(
+  location: string,
+  explicitSourceKind?: string,
+  ref?: string,
+): BundleSourceKind {
+  const normalized = (explicitSourceKind ?? '').trim().toLowerCase();
+  if (normalized === 'file' || normalized === 'local-path') return 'file';
+  if (normalized === 'url' || normalized === 'https-archive') return 'url';
+  if (normalized === 'git' || normalized === 'git-repo') return 'git';
+  if (ref && ref.trim().length > 0) return 'git';
+  if (/^https?:\/\//i.test(location.trim())) return 'url';
+  return 'file';
+}
+
+export function buildBundleInstallPayload(params: {
+  readonly location: string;
+  readonly sha256: string;
+  readonly sourceKind?: string | undefined;
+  readonly ref?: string | undefined;
+  readonly bundleId?: string | undefined;
+  readonly catalogIndex?: unknown;
+  readonly trustedPublisherFingerprints?: readonly string[] | undefined;
+  readonly publicKeyPem?: string | undefined;
+  readonly requireManifestSignature?: boolean | undefined;
+}): Record<string, unknown> {
+  const location = params.location.trim();
+  const sha256 = params.sha256.trim().toLowerCase();
+  const ref = params.ref?.trim();
+  const sourceKind = inferBundleSourceKind(location, params.sourceKind, ref);
+  const bundleId = params.bundleId?.trim();
+  const publicKeyPem = params.publicKeyPem?.trim();
+  const fingerprints = (params.trustedPublisherFingerprints ?? [])
+    .map((fp) => fp.trim())
+    .filter((fp) => fp.length > 0);
+
+  return {
+    source: {
+      kind: sourceKind,
+      location,
+      sha256,
+      ...(ref ? { ref } : {}),
+    },
+    ...(bundleId ? { bundleId } : {}),
+    ...(params.catalogIndex !== undefined ? { catalogIndex: params.catalogIndex } : {}),
+    ...(params.catalogIndex !== undefined && fingerprints.length > 0
+      ? { trustedPublisherFingerprints: fingerprints }
+      : {}),
+    ...(publicKeyPem ? { publicKeyPem } : {}),
+    ...(params.requireManifestSignature ? { requireManifestSignature: true } : {}),
+  };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function toTrustTier(value: unknown): PluginTrustTierValue | undefined {
+  return value === 'untrusted' || value === 'limited' || value === 'trusted' ? value : undefined;
+}
+
+export function normalizePluginTrustRecord(raw: unknown): PluginTrustRecordEntry | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const rawName = typeof rec['pluginName'] === 'string' && rec['pluginName'].trim().length > 0
+    ? rec['pluginName'].trim()
+    : typeof rec['id'] === 'string' && rec['id'].trim().length > 0
+      ? rec['id'].trim()
+      : '';
+  if (!rawName) return null;
+  const tier = toTrustTier(rec['tier']) ?? 'untrusted';
+  const effectiveTier = toTrustTier(rec['effectiveTier']);
+  return {
+    pluginName: rawName,
+    ...(typeof rec['kind'] === 'string' && rec['kind'].trim() ? { kind: rec['kind'].trim() } : {}),
+    tier,
+    ...(effectiveTier ? { effectiveTier } : {}),
+    ...(typeof rec['unappliedTier'] === 'string' && rec['unappliedTier'].trim()
+      ? { unappliedTier: rec['unappliedTier'].trim() }
+      : {}),
+    ...(typeof rec['contentDigest'] === 'string' && rec['contentDigest'].trim()
+      ? { contentDigest: rec['contentDigest'].trim() }
+      : {}),
+    ...(typeof rec['grantedBy'] === 'string' && rec['grantedBy'].trim()
+      ? { grantedBy: rec['grantedBy'].trim() }
+      : {}),
+    ...(typeof rec['codeVerified'] === 'boolean' ? { codeVerified: rec['codeVerified'] } : {}),
+    ...(typeof rec['signatureFingerprint'] === 'string' && rec['signatureFingerprint'].trim()
+      ? { signatureFingerprint: rec['signatureFingerprint'].trim() }
+      : {}),
+    ...(typeof rec['updatedAt'] === 'string' && rec['updatedAt'].trim()
+      ? { updatedAt: rec['updatedAt'].trim() }
+      : {}),
+  };
+}
+
+export function normalizePluginVerifyResult(id: string, raw: unknown): PluginVerifyResult {
+  const rec = asRecord(raw);
+  const sig = asRecord(rec?.['signature']);
+  const digest = asRecord(rec?.['digest']);
+  const trust = asRecord(rec?.['trust']);
+  const rawManifestErrors = Array.isArray(rec?.['manifestErrors'])
+    ? rec['manifestErrors'].filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : [];
+
+  const valid = typeof rec?.['valid'] === 'boolean'
+    ? rec['valid']
+    : typeof sig?.['valid'] === 'boolean'
+      ? sig['valid']
+      : Boolean(rec?.['ok']);
+
+  const reason =
+    (typeof sig?.['reason'] === 'string' && sig['reason'].trim() ? sig['reason'].trim() : undefined)
+    ?? (rawManifestErrors.length > 0 ? rawManifestErrors.join('; ') : undefined)
+    ?? (typeof rec?.['reason'] === 'string' && rec['reason'].trim() ? rec['reason'].trim() : undefined);
+
+  const signatureFingerprint =
+    (typeof sig?.['signatureFingerprint'] === 'string' && sig['signatureFingerprint'].trim()
+      ? sig['signatureFingerprint'].trim()
+      : undefined)
+    ?? (typeof trust?.['signatureFingerprint'] === 'string' && trust['signatureFingerprint'].trim()
+      ? trust['signatureFingerprint'].trim()
+      : undefined)
+    ?? (typeof rec?.['publicKeyFingerprint'] === 'string' && rec['publicKeyFingerprint'].trim()
+      ? rec['publicKeyFingerprint'].trim()
+      : undefined)
+    ?? (typeof rec?.['signatureFingerprint'] === 'string' && rec['signatureFingerprint'].trim()
+      ? rec['signatureFingerprint'].trim()
+      : undefined);
+
+  const aggregateDigest =
+    (typeof sig?.['aggregateDigest'] === 'string' && sig['aggregateDigest'].trim()
+      ? sig['aggregateDigest'].trim()
+      : undefined)
+    ?? (typeof digest?.['aggregateDigest'] === 'string' && digest['aggregateDigest'].trim()
+      ? digest['aggregateDigest'].trim()
+      : undefined)
+    ?? (typeof rec?.['aggregateDigest'] === 'string' && rec['aggregateDigest'].trim()
+      ? rec['aggregateDigest'].trim()
+      : undefined);
+
+  const codeVerified =
+    typeof sig?.['codeVerified'] === 'boolean'
+      ? sig['codeVerified']
+      : typeof trust?.['codeVerified'] === 'boolean'
+        ? trust['codeVerified']
+        : typeof rec?.['codeVerified'] === 'boolean'
+          ? rec['codeVerified']
+          : undefined;
+
+  const effectiveTier = typeof trust?.['effectiveTier'] === 'string' && trust['effectiveTier'].trim()
+    ? trust['effectiveTier'].trim()
+    : undefined;
+
+  const fileCount = typeof digest?.['fileCount'] === 'number' && Number.isFinite(digest['fileCount'])
+    ? digest['fileCount']
+    : undefined;
+
+  return {
+    id,
+    valid,
+    ...(reason ? { reason } : {}),
+    ...(signatureFingerprint ? { signatureFingerprint } : {}),
+    ...(aggregateDigest ? { aggregateDigest } : {}),
+    ...(codeVerified !== undefined ? { codeVerified } : {}),
+    ...(effectiveTier ? { effectiveTier } : {}),
+    ...(rawManifestErrors.length > 0 ? { manifestErrors: rawManifestErrors } : {}),
+    ...(fileCount !== undefined ? { fileCount } : {}),
+  };
 }
 
 export interface PluginsManagerTabProps {
@@ -110,6 +300,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   const [error, setError] = useState<string | null>(null);
 
   // Install bundle form
+  const [installSourceKind, setInstallSourceKind] = useState<'auto' | BundleSourceKind>('auto');
   const [installSource, setInstallSource] = useState('');
   const [installSha256, setInstallSha256] = useState('');
   const [installRef, setInstallRef] = useState('');
@@ -119,6 +310,8 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   const [catalogRequireSigned, setCatalogRequireSigned] = useState(true);
   const [catalogFingerprints, setCatalogFingerprints] = useState('');
   const [catalogBundles, setCatalogBundles] = useState<readonly CatalogBundleEntry[]>([]);
+  const [catalogRawIndex, setCatalogRawIndex] = useState<unknown>(undefined);
+  const [catalogBrowseFingerprints, setCatalogBrowseFingerprints] = useState<readonly string[]>([]);
   const [catalogMeta, setCatalogMeta] = useState<string | null>(null);
   const [browsingCatalog, setBrowsingCatalog] = useState(false);
 
@@ -151,6 +344,8 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     setBundles([]);
     setTrustRecords([]);
     setCatalogBundles([]);
+    setCatalogRawIndex(undefined);
+    setCatalogBrowseFingerprints([]);
     setCatalogMeta(null);
     setVerifyResults({});
     setVerifyPubkeyPem('');
@@ -197,7 +392,12 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
 
       if (trustRes.status === 'fulfilled' && trustRes.value && typeof trustRes.value === 'object') {
         const list = trustRes.value.records ?? [];
-        setTrustRecords(Array.isArray(list) ? list : []);
+        const normalized = Array.isArray(list)
+          ? list
+              .map((entry) => normalizePluginTrustRecord(entry))
+              .filter((entry): entry is PluginTrustRecordEntry => entry !== null)
+          : [];
+        setTrustRecords(normalized);
       }
     } finally {
       if (isCurrentHost(reqClient, reqHostGen)) {
@@ -272,28 +472,37 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   };
 
   const handleInstallBundle = async (params: {
-    readonly source: string;
+    readonly location: string;
     readonly sha256: string;
-    readonly kind?: string | undefined;
+    readonly sourceKind?: string | undefined;
     readonly ref?: string | undefined;
-    readonly expectedPubkeyFingerprint?: string | undefined;
+    readonly bundleId?: string | undefined;
+    readonly catalogIndex?: unknown;
+    readonly trustedPublisherFingerprints?: readonly string[] | undefined;
   }): Promise<void> => {
-    const src = params.source.trim();
+    const location = params.location.trim();
     const sha = params.sha256.trim().toLowerCase();
-    if (!src || !sha) {
+    if (!location || !sha) {
       onNotify('Bundle source and pinned SHA-256 digest are required.', 'error');
       return;
     }
-    await runMutating(`install:${src}`, async (reqClient, reqHostGen) => {
-      await invokeAdminRpc('plugins.bundles.install', {
-        source: src,
+    if (!SHA256_HEX_RE.test(sha)) {
+      onNotify('Pinned SHA-256 digest must be a 64-character hex string.', 'error');
+      return;
+    }
+    await runMutating(`install:${location}`, async (reqClient, reqHostGen) => {
+      const trimmedPem = verifyPubkeyPem.trim();
+      const payload = buildBundleInstallPayload({
+        location,
         sha256: sha,
-        ...(params.kind?.trim() ? { kind: params.kind.trim() } : {}),
-        ...(params.ref?.trim() ? { ref: params.ref.trim() } : {}),
-        ...(params.expectedPubkeyFingerprint?.trim()
-          ? { expectedPubkeyFingerprint: params.expectedPubkeyFingerprint.trim() }
-          : {}),
+        sourceKind: params.sourceKind,
+        ref: params.ref,
+        bundleId: params.bundleId,
+        catalogIndex: params.catalogIndex,
+        trustedPublisherFingerprints: params.trustedPublisherFingerprints,
+        ...(trimmedPem ? { publicKeyPem: trimmedPem } : {}),
       });
+      await invokeAdminRpc('plugins.bundles.install', payload);
       if (!isCurrentHost(reqClient, reqHostGen)) return;
       setInstallSource('');
       setInstallSha256('');
@@ -322,85 +531,86 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     tier: PluginTrustTierValue,
     kind?: string,
   ): Promise<void> => {
-    await runMutating(`trust:${id}:${tier}`, async (reqClient, reqHostGen) => {
+    const cleanId = id.trim();
+    if (!cleanId) return;
+    const validKind = kind && VALID_BUNDLE_KINDS.has(kind) ? kind : undefined;
+    await runMutating(`trust:${cleanId}:${tier}`, async (reqClient, reqHostGen) => {
       const trimmedPem = verifyPubkeyPem.trim();
       await invokeAdminRpc('plugins.trust.set', {
-        id,
+        id: cleanId,
         tier,
-        ...(kind ? { kind } : {}),
+        ...(validKind ? { kind: validKind } : {}),
         ...(tier === 'trusted' ? { confirmed: true } : {}),
         ...(trimmedPem ? { publicKeyPem: trimmedPem } : {}),
       });
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      onNotify(`Set trust for "${id}" to ${tier}`, 'success');
+      onNotify(`Set trust for "${cleanId}" to ${tier}`, 'success');
     });
   };
 
   const requestSetTrust = (id: string, tier: PluginTrustTierValue, kind?: string): void => {
+    const cleanId = id.trim();
+    if (!cleanId) return;
     if (tier === 'trusted') {
       setConfirmAction({
         title: 'Elevate Plugin to Trusted Tier?',
-        message: `Elevating "${id}" to "trusted" grants its declared high-risk capabilities (such as fs.write, network.outbound, and shell.exec) bound to its verified content digest. Continue?`,
+        message: `Elevating "${cleanId}" to "trusted" grants its declared high-risk capabilities (such as fs.write, network.outbound, and shell.exec) bound to its verified content digest. Continue?`,
         confirmLabel: 'Grant Trusted Tier',
         run: async () => {
-          await executeSetTrust(id, 'trusted', kind);
+          await executeSetTrust(cleanId, 'trusted', kind);
         },
       });
       return;
     }
-    void executeSetTrust(id, tier, kind);
+    void executeSetTrust(cleanId, tier, kind);
   };
 
   const handleRevokeTrust = (id: string, kind?: string): void => {
+    const cleanId = id.trim();
+    if (!cleanId) return;
+    const validKind = kind && VALID_BUNDLE_KINDS.has(kind) ? kind : undefined;
     setConfirmAction({
       title: 'Revoke Plugin Trust?',
-      message: `Revoke trust grant for "${id}"? It will be quarantined until re-approved.`,
+      message: `Revoke trust grant for "${cleanId}"? It will be quarantined until re-approved.`,
       confirmLabel: 'Revoke Trust',
       run: async () => {
-        await runMutating(`revoke:${id}`, async (reqClient, reqHostGen) => {
-          await invokeAdminRpc('plugins.trust.revoke', { id, ...(kind ? { kind } : {}) });
+        await runMutating(`revoke:${cleanId}`, async (reqClient, reqHostGen) => {
+          await invokeAdminRpc('plugins.trust.revoke', {
+            id: cleanId,
+            ...(validKind ? { kind: validKind } : {}),
+          });
           if (!isCurrentHost(reqClient, reqHostGen)) return;
-          onNotify(`Revoked trust for "${id}"`, 'info');
+          onNotify(`Revoked trust for "${cleanId}"`, 'info');
         });
       },
     });
   };
 
-  const handleVerifyPlugin = async (id: string): Promise<void> => {
+  const handleVerifyPlugin = async (id: string, kind?: string): Promise<void> => {
     const reqClient = activeClientRef.current;
     const reqHostGen = hostGenRef.current;
     if (!reqClient || !connected) return;
+    const validKind = kind && VALID_BUNDLE_KINDS.has(kind) ? kind : undefined;
     setBusyKey(`verify:${id}`);
     setError(null);
     try {
       const trimmedPem = verifyPubkeyPem.trim();
-      const res = await reqClient.call<{
-        readonly valid?: boolean | undefined;
-        readonly ok?: boolean | undefined;
-        readonly reason?: string | undefined;
-        readonly signatureFingerprint?: string | undefined;
-        readonly aggregateDigest?: string | undefined;
-        readonly codeVerified?: boolean | undefined;
-      }>('plugins.verify', {
+      const res = await reqClient.call<unknown>('plugins.verify', {
         id,
+        ...(validKind ? { kind: validKind } : {}),
         ...(trimmedPem ? { publicKeyPem: trimmedPem } : {}),
       });
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      const valid = Boolean(res?.valid ?? res?.ok);
+      const parsed = normalizePluginVerifyResult(id, res);
       setVerifyResults((prev) => ({
         ...prev,
-        [id]: {
-          id,
-          valid,
-          ...(res?.reason ? { reason: res.reason } : {}),
-          ...(res?.signatureFingerprint ? { signatureFingerprint: res.signatureFingerprint } : {}),
-          ...(res?.aggregateDigest ? { aggregateDigest: res.aggregateDigest } : {}),
-          ...(res?.codeVerified !== undefined ? { codeVerified: res.codeVerified } : {}),
-        },
+        [id]: parsed,
       }));
       onNotify(
-        valid ? `Verified "${id}" signature & code digests` : `Verification failed for "${id}": ${res?.reason ?? 'invalid'}`,
-        valid ? 'success' : 'error',
+        parsed.valid
+          ? `Verified "${id}" signature & code digests`
+          : `Verification failed for "${id}": ${parsed.reason ?? 'invalid'}`,
+        parsed.valid ? 'success' : 'error',
       );
     } catch (err) {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
@@ -423,7 +633,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         .split(/[\s,]+/)
         .map((s) => s.trim())
         .filter(Boolean);
+      const isHttp = /^https?:\/\//i.test(target);
       const res = await reqClient.call<{
+        readonly signed?: boolean | undefined;
         readonly index?: {
           readonly version?: number | undefined;
           readonly catalogId?: string | undefined;
@@ -434,7 +646,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         } | undefined;
         readonly bundles?: readonly CatalogBundleEntry[] | undefined;
       }>('plugins.catalog.browse', {
-        url: target,
+        ...(isHttp ? { url: target } : { path: target }),
         requireSigned: catalogRequireSigned,
         ...(fingerprints.length > 0 ? { trustedPublisherFingerprints: fingerprints } : {}),
       });
@@ -446,6 +658,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
           : [];
       setCatalogBundles(list);
       const idx = res?.index;
+      // Daemon enforces signed v2 verification whenever catalogIndex is supplied to plugins.bundles.install
+      setCatalogRawIndex(idx && (idx.version === 2 || res?.signed === true) ? idx : undefined);
+      setCatalogBrowseFingerprints(fingerprints);
       setCatalogMeta(
         idx?.catalogId
           ? `v${idx.version ?? 2} · ${idx.catalogId} · seq #${idx.sequence ?? 0}${idx.publisherKeyFingerprint ? ` · key ${idx.publisherKeyFingerprint.slice(0, 12)}` : ''}`
@@ -547,7 +762,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                         className="gv-btn"
                         data-plugin-verify={p.id}
                         disabled={!connected || busyKey !== null}
-                        onClick={() => void handleVerifyPlugin(p.id)}
+                        onClick={() => void handleVerifyPlugin(p.id, p.kind)}
                       >
                         <ShieldCheck size={12} /> Verify
                       </button>
@@ -572,7 +787,10 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                       {verification.valid ? (
                         <span className="gv-row" style={{ gap: 4 }}>
                           <CheckCircle2 size={12} />
-                          Verified{verification.signatureFingerprint ? ` (${verification.signatureFingerprint.slice(0, 12)})` : ''}
+                          Verified
+                          {verification.signatureFingerprint ? ` (sig:${verification.signatureFingerprint.slice(0, 12)})` : ''}
+                          {verification.aggregateDigest ? ` · digest:${verification.aggregateDigest.slice(0, 12)}` : ''}
+                          {verification.effectiveTier ? ` · tier:${verification.effectiveTier}` : ''}
                         </span>
                       ) : (
                         <span>Verification failed: {verification.reason ?? 'invalid signature'}</span>
@@ -655,14 +873,26 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
           onSubmit={(e) => {
             e.preventDefault();
             void handleInstallBundle({
-              source: installSource,
+              location: installSource,
               sha256: installSha256,
+              sourceKind: installSourceKind === 'auto' ? undefined : installSourceKind,
               ref: installRef || undefined,
             });
           }}
         >
           <strong style={{ fontSize: 12 }}>Install Pinned Bundle</strong>
           <div className="gv-row-wrap" style={{ gap: 6 }}>
+            <select
+              className="gv-select"
+              aria-label="Bundle source kind"
+              value={installSourceKind}
+              onChange={(e) => setInstallSourceKind(e.target.value as 'auto' | BundleSourceKind)}
+            >
+              <option value="auto">Auto source</option>
+              <option value="url">HTTPS archive</option>
+              <option value="file">Local file</option>
+              <option value="git">Git repo</option>
+            </select>
             <input
               className="gv-input"
               aria-label="Bundle source URL or archive path"
@@ -716,54 +946,59 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
           <div className="gv-muted" style={{ fontSize: 12 }}>No explicit trust grants recorded.</div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {trustRecords.map((rec) => (
-              <div
-                key={`${rec.kind ?? 'plugin'}:${rec.id}`}
-                data-trust-row={rec.id}
-                className="gv-row-between"
-                style={{ padding: 6, borderRadius: 6, border: '1px solid var(--line)', gap: 8, flexWrap: 'wrap' }}
-              >
-                <div className="gv-row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                  <strong>{rec.id}</strong>
-                  <span className={`gv-pill ${rec.tier === 'trusted' ? 'gv-pill-warn' : rec.tier === 'limited' ? 'gv-pill-ok' : ''}`}>
-                    {rec.tier}
-                  </span>
-                  {rec.grantedBy && <span className="gv-pill">{rec.grantedBy}</span>}
-                  {rec.contentDigest && <span className="gv-muted" style={{ fontSize: 11 }}>{rec.contentDigest.slice(0, 19)}</span>}
-                </div>
-                <div className="gv-row" style={{ gap: 6 }}>
-                  {rec.tier !== 'limited' && (
+            {trustRecords.map((rec) => {
+              const displayTier = rec.effectiveTier ?? rec.tier;
+              return (
+                <div
+                  key={`${rec.kind ?? 'plugin'}:${rec.pluginName}`}
+                  data-trust-row={rec.pluginName}
+                  className="gv-row-between"
+                  style={{ padding: 6, borderRadius: 6, border: '1px solid var(--line)', gap: 8, flexWrap: 'wrap' }}
+                >
+                  <div className="gv-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                    <strong>{rec.pluginName}</strong>
+                    {rec.kind && <span className="gv-pill">{rec.kind}</span>}
+                    <span className={`gv-pill ${displayTier === 'trusted' ? 'gv-pill-warn' : displayTier === 'limited' ? 'gv-pill-ok' : ''}`}>
+                      {displayTier}
+                    </span>
+                    {rec.unappliedTier && <span className="gv-pill gv-pill-warn">{rec.unappliedTier}</span>}
+                    {rec.grantedBy && <span className="gv-pill">{rec.grantedBy}</span>}
+                    {rec.contentDigest && <span className="gv-muted" style={{ fontSize: 11 }}>{rec.contentDigest.slice(0, 19)}</span>}
+                  </div>
+                  <div className="gv-row" style={{ gap: 6 }}>
+                    {displayTier !== 'limited' && (
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        disabled={!connected || busyKey !== null}
+                        onClick={() => requestSetTrust(rec.pluginName, 'limited', rec.kind)}
+                      >
+                        Limited
+                      </button>
+                    )}
+                    {displayTier !== 'trusted' && (
+                      <button
+                        type="button"
+                        className="gv-btn gv-btn-warn"
+                        disabled={!connected || busyKey !== null}
+                        onClick={() => requestSetTrust(rec.pluginName, 'trusted', rec.kind)}
+                      >
+                        Trusted
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className="gv-btn"
+                      className="gv-btn gv-btn-danger"
+                      data-trust-revoke={rec.pluginName}
                       disabled={!connected || busyKey !== null}
-                      onClick={() => requestSetTrust(rec.id, 'limited', rec.kind)}
+                      onClick={() => handleRevokeTrust(rec.pluginName, rec.kind)}
                     >
-                      Limited
+                      Revoke
                     </button>
-                  )}
-                  {rec.tier !== 'trusted' && (
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-warn"
-                      disabled={!connected || busyKey !== null}
-                      onClick={() => requestSetTrust(rec.id, 'trusted', rec.kind)}
-                    >
-                      Trusted
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="gv-btn gv-btn-danger"
-                    data-trust-revoke={rec.id}
-                    disabled={!connected || busyKey !== null}
-                    onClick={() => handleRevokeTrust(rec.id, rec.kind)}
-                  >
-                    Revoke
-                  </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -831,11 +1066,13 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                   disabled={!connected || busyKey !== null}
                   onClick={() =>
                     void handleInstallBundle({
-                      source: entry.source.location,
+                      location: entry.source.location,
                       sha256: entry.source.sha256,
-                      kind: entry.kind,
+                      sourceKind: entry.source.kind,
                       ref: entry.source.ref,
-                      expectedPubkeyFingerprint: entry.manifestPubkeyFingerprint,
+                      bundleId: entry.id,
+                      catalogIndex: catalogRawIndex,
+                      trustedPublisherFingerprints: catalogBrowseFingerprints,
                     })
                   }
                 >

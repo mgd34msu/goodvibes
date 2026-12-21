@@ -110,6 +110,8 @@ export interface MoveKanbanCardInput {
   readonly priority?: number | undefined;
   readonly wipGroup?: string | undefined;
   readonly clearLease?: boolean | undefined;
+  readonly leaseToken?: string | undefined;
+  readonly forceLeaseOverride?: boolean | undefined;
   readonly allowQuarantinedOverride?: boolean | undefined;
 }
 
@@ -117,7 +119,13 @@ export type MoveKanbanCardResult =
   | { readonly ok: true; readonly card: KanbanCardRecord }
   | {
       readonly ok: false;
-      readonly code: 'NOT_FOUND' | 'VERSION_CONFLICT' | 'WIP_CAP_EXCEEDED' | 'QUARANTINED';
+      readonly code:
+        | 'NOT_FOUND'
+        | 'VERSION_CONFLICT'
+        | 'WIP_CAP_EXCEEDED'
+        | 'QUARANTINED'
+        | 'ALREADY_LEASED'
+        | 'LEASE_MISMATCH';
       readonly message: string;
       readonly currentVersion?: number | undefined;
     };
@@ -151,6 +159,7 @@ export interface ReleaseKanbanCardInput {
   readonly leaseToken?: string | undefined;
   readonly expectedVersion?: number | undefined;
   readonly nextStatus?: KanbanCardStatus | undefined;
+  readonly wipCap?: number | undefined;
   readonly force?: boolean | undefined;
 }
 
@@ -158,7 +167,7 @@ export type ReleaseKanbanCardResult =
   | { readonly ok: true; readonly card: KanbanCardRecord }
   | {
       readonly ok: false;
-      readonly code: 'NOT_FOUND' | 'VERSION_CONFLICT' | 'LEASE_MISMATCH' | 'QUARANTINED';
+      readonly code: 'NOT_FOUND' | 'VERSION_CONFLICT' | 'LEASE_MISMATCH' | 'QUARANTINED' | 'WIP_CAP_EXCEEDED';
       readonly message: string;
       readonly currentVersion?: number | undefined;
     };
@@ -417,6 +426,30 @@ export class KanbanBoardStore {
         };
       }
       const nextWipGroup = input.wipGroup?.trim() ? input.wipGroup.trim().slice(0, 128) : existing.wip_group;
+      const hasActiveLease = Boolean(
+        existing.lease_owner
+        && existing.lease_expires_at !== null
+        && existing.lease_expires_at > now,
+      );
+      const shouldClearLease = Boolean(input.clearLease) || input.status !== 'in_progress';
+      const changesWipGroup = nextWipGroup !== existing.wip_group;
+      if (hasActiveLease && (shouldClearLease || changesWipGroup)) {
+        const hasValidToken = Boolean(
+          input.leaseToken
+          && existing.lease_token
+          && timingSafeTokenEqual(existing.lease_token, input.leaseToken),
+        );
+        if (!hasValidToken && !input.forceLeaseOverride) {
+          return {
+            ok: false,
+            code: input.leaseToken ? 'LEASE_MISMATCH' : 'ALREADY_LEASED',
+            message: input.leaseToken
+              ? `Lease token mismatch for actively leased card "${input.cardId}"`
+              : `Card "${input.cardId}" is actively leased by "${existing.lease_owner}" until ${existing.lease_expires_at}; provide matching leaseToken or forceLeaseOverride`,
+            currentVersion: existing.version,
+          };
+        }
+      }
       if (input.status === 'in_progress') {
         const cap = normalizeWipCap(input.wipCap, this.defaultWipCap);
         const activeCount = this.countActiveInProgress(existing.project_id, nextWipGroup, now, existing.id);
@@ -433,7 +466,6 @@ export class KanbanBoardStore {
       const nextPriority = input.priority !== undefined
         ? Math.max(-100, Math.min(100, Math.floor(input.priority)))
         : existing.priority;
-      const shouldClearLease = Boolean(input.clearLease) || input.status !== 'in_progress';
       const nextLeaseOwner = shouldClearLease ? null : existing.lease_owner;
       const nextLeaseToken = shouldClearLease ? null : existing.lease_token;
       const nextLeaseExpiresAt = shouldClearLease ? null : existing.lease_expires_at;
@@ -645,6 +677,14 @@ export class KanbanBoardStore {
             currentVersion: existing.version,
           };
         }
+        if (existing.lease_expires_at !== null && existing.lease_expires_at <= now) {
+          return {
+            ok: false,
+            code: 'LEASE_MISMATCH',
+            message: `Lease for card "${input.cardId}" has expired`,
+            currentVersion: existing.version,
+          };
+        }
       }
       const nextStatus: KanbanCardStatus = input.nextStatus ?? 'ready';
       if (existing.quarantined === 1 && nextStatus !== 'blocked') {
@@ -654,6 +694,18 @@ export class KanbanBoardStore {
           message: `Quarantined card "${input.cardId}" cannot transition to "${nextStatus}"`,
           currentVersion: existing.version,
         };
+      }
+      if (nextStatus === 'in_progress') {
+        const cap = normalizeWipCap(input.wipCap, this.defaultWipCap);
+        const activeCount = this.countActiveInProgress(existing.project_id, existing.wip_group, now, existing.id);
+        if (activeCount >= cap) {
+          return {
+            ok: false,
+            code: 'WIP_CAP_EXCEEDED',
+            message: `WIP cap (${cap}) exceeded for project "${existing.project_id}" group "${existing.wip_group}"`,
+            currentVersion: existing.version,
+          };
+        }
       }
 
       const targetVersion = input.expectedVersion ?? existing.version;
@@ -755,12 +807,17 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
       priority: z.number().int().min(-100).max(100).optional(),
       wipGroup: z.string().trim().min(1).max(128).optional(),
       clearLease: z.boolean().optional(),
+      leaseToken: z.string().min(1).max(256).optional(),
+      forceLeaseOverride: z.boolean().optional(),
       allowQuarantinedOverride: z.boolean().optional(),
     }),
     handler: async (p) => {
       if (deps.isPeer()) throw new Error('Peer callers cannot mutate Kanban cards.');
       if (p.allowQuarantinedOverride && deps.isAdmin && !deps.isAdmin()) {
         throw new Error('Only owner/admin callers can override quarantine on a Kanban card.');
+      }
+      if (p.forceLeaseOverride && !deps.isAdmin?.()) {
+        throw new Error('Only owner/admin callers can force-override an active Kanban lease.');
       }
       const board = deps.getBoard();
       const clampedWipCap = p.wipCap !== undefined && !deps.isAdmin?.()
@@ -801,6 +858,7 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
       leaseToken: z.string().min(1).optional(),
       expectedVersion: z.number().int().min(1).optional(),
       nextStatus: KanbanCardStatusSchema.optional(),
+      wipCap: z.number().int().min(1).max(1_000).optional(),
       force: z.boolean().optional(),
     }),
     handler: async (p) => {
@@ -808,7 +866,11 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
       if (p.force && deps.isAdmin && !deps.isAdmin()) {
         throw new Error('Only owner/admin callers can force-release a Kanban lease.');
       }
-      return deps.getBoard().releaseCard(p);
+      const board = deps.getBoard();
+      const clampedWipCap = p.wipCap !== undefined && !deps.isAdmin?.()
+        ? Math.min(p.wipCap, board.defaultWipCap)
+        : p.wipCap;
+      return board.releaseCard({ ...p, ...(clampedWipCap !== undefined ? { wipCap: clampedWipCap } : {}) });
     },
   });
 

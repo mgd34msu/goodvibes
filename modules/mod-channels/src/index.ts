@@ -5,32 +5,19 @@ import { defineModule, type GoodVibesModule, MOD_CHANNEL_PROFILES_DDL, unrefTime
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
-  assertSafePublicHttpUrl, assertSafePublicHttpsUrl, assertSafeServiceBaseUrl,
-  isCloudMetadataHost, isRestrictedHost, pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict, resolveSafePublicDestination, resolveSafeServiceDestination,
-  type DnsLookupFn,
+  assertSafePublicHttpUrl, assertSafePublicHttpsUrl, assertSafeServiceBaseUrl, isCloudMetadataHost, isRestrictedHost,
+  pinnedHttpRequestAnyAddress, readBoundedJsonStrict, resolveSafePublicDestination, resolveSafeServiceDestination, type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { registerChannelsAbiHandlers } from './abi-routes.ts';
 export { MOD_CHANNELS_OWNED_TABLES } from './abi-routes.ts';
 import { DiscordGatewayClient } from './discord-gateway.ts';
-import {
-  ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget,
-  type ChannelHealthAnnouncement,
-} from './dlq-health.ts';
+import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget, type ChannelHealthAnnouncement } from './dlq-health.ts';
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
-import {
-  containsSensitivePaymentMaterial, DelegatedTelegramReviewQueue, DurableChannelOffsetStore,
-  scrubLabeledPaymentMaterial, type DelegatedReviewRecord, type DelegatedReviewState,
-} from './telegram-delegated.ts';
-import {
-  normalizeWhatsAppPhone, NtfySubscriber, parseWhatsAppWebhookMessages, publishNtfy,
-  sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature,
-  WHATSAPP_WEBHOOK_MAX_AGE_MS,
-  WHATSAPP_WEBHOOK_MAX_FUTURE_SKEW_MS,
-} from './whatsapp-ntfy.ts';
+import { containsSensitivePaymentMaterial, DelegatedTelegramReviewQueue, DurableChannelOffsetStore, scrubLabeledPaymentMaterial, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
+import { normalizeWhatsAppPhone, NtfySubscriber, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature, WHATSAPP_WEBHOOK_MAX_AGE_MS, WHATSAPP_WEBHOOK_MAX_FUTURE_SKEW_MS } from './whatsapp-ntfy.ts';
 
-import { isExtendedChannelKind, registerExtendedChannelRpcs, sendExtendedChannelMessage, validateExtendedChannelTarget, type ExtendedChannelKind, type IrcTransportFn } from './extended-adapters.ts';
+import { createExtendedConfigExposureGuard, isExtendedChannelKind, registerExtendedChannelRpcs, sendExtendedChannelMessage, validateExtendedChannelTarget, type ExtendedChannelKind, type IrcTransportFn } from './extended-adapters.ts';
 export * from './discord-gateway.ts';
 export * from './dlq-health.ts';
 export * from './extended-adapters.ts';
@@ -1859,7 +1846,11 @@ export class ChannelManager {
         await resp.body?.cancel().catch(() => {});
         deliveryResult = recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
       } else if (isExtendedChannelKind(profile.kind)) {
-        const res = await sendExtendedChannelMessage({ kind: profile.kind, target: profile.target, text: safeText, lookupSecretAsync: (k) => this.lookupSecretAsync(k), lookupVaultSecretAsync: (k) => this.lookupVaultSecretAsync(k), lookupEnvSecretAsync: (k) => this.lookupEnvSecretAsync(k), addErrorSecret, fetchImpl, dnsLookupFn: this.options?.dnsLookupFn, ircTransport: this.options?.ircTransport });
+        const hasVault = Boolean(this.options?.vaultSecretResolverAsync || this.options?.secretResolver || this.options?.secretStore);
+        const lookupLegacySecretAsync = !this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync
+          ? async (k: string): Promise<string | undefined> => { const r = (await this.options!.secretResolverAsync!(k))?.trim(); return r ? this.resolveExternalRefOrThrow(k, r) : undefined; }
+          : undefined;
+        const res = await sendExtendedChannelMessage({ kind: profile.kind, target: profile.target, text: safeText, lookupSecretAsync: (k) => this.lookupSecretAsync(k), ...(hasVault ? { lookupVaultSecretAsync: (k) => this.lookupVaultSecretAsync(k) } : {}), ...(lookupLegacySecretAsync ? { lookupLegacySecretAsync } : {}), lookupEnvSecretAsync: (k) => this.lookupEnvSecretAsync(k), addErrorSecret, fetchImpl, dnsLookupFn: this.options?.dnsLookupFn, ircTransport: this.options?.ircTransport });
         deliveryResult = recordOk(res.delivered, res.error);
       } else {
         // Webhook / URL delivery with full SSRF + DNS rebinding guard (always validated synchronously even with injected fetchImpl)
@@ -1987,6 +1978,7 @@ export function createChannelsModule(
     readonly taintLedger?: UntrustedContentLedger | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+    readonly hasAnyExposedSession?: (() => boolean) | undefined;
     readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
     readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
   },
@@ -2056,6 +2048,7 @@ export function createChannelsModule(
         }
         return effectiveSessionId;
       };
+      const assertNotExposedForConfig = createExtendedConfigExposureGuard({ isSessionExposed: options?.isSessionExposed, hasAnyExposedSession: options?.hasAnyExposedSession, exposure, isVerifiedSession: (sid) => getManager().isVerifiedSession(sid) });
       ctx.registerRpc({
         method: 'channels.upsertProfile',
         riskClass: 'admin',
@@ -2390,7 +2383,7 @@ export function createChannelsModule(
           };
         },
       });
-      registerExtendedChannelRpcs(ctx, { assertOwnerSession, secretStore: options?.secretStore, lookupSecretAsync: (k) => getManager().lookupSecretAsync(k) });
+      registerExtendedChannelRpcs(ctx, { assertOwnerSession, assertNotExposed: assertNotExposedForConfig, secretStore: options?.secretStore, lookupSecretAsync: (k) => getManager().lookupSecretAsync(k) });
       ctx.registerTool?.({
         name: 'channel_send',
         description: 'Send a message through an enabled GoodVibes messaging channel (Slack, Discord, Telegram, WhatsApp, ntfy, Home Assistant, Webhook, Matrix, Teams, Mattermost, IRC).',

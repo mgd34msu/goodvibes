@@ -5,12 +5,14 @@ import { describe, expect, test } from 'bun:test';
 import type { EventEnvelope, ModuleContext } from '@goodvibes/contracts';
 import { ExposureTracker } from '@goodvibes/policy';
 import {
+  ChannelManager,
   createChannelsModule,
   defaultIrcTlsTransport,
   formatIrcPrivmsgFrame,
   parseIrcTarget,
   verifyMattermostWebhookSignature,
   verifyTeamsWebhookSignature,
+  verifyWhatsAppChallenge,
   type IrcSendFrameInput,
 } from './index.ts';
 
@@ -568,6 +570,206 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       // Premature close before 001 welcome MUST return { delivered: false }
       const premature = await runIrcTlsScenario('prematureClose', 'localhost');
       expect(premature.result.delivered).toBe(false);
+
+      await mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Teams allowlist rejects multi-tenant *.trafficmanager.net, configure enforces exposure guard, bracketed IPv6 omits SNI, secretResolverAsync-only works, and WhatsApp challenge hashes tokens', async () => {
+    const db = new Database(':memory:');
+    const vault = new Map<string, string>();
+    const sentAuthHeaders: Array<{ url: string; auth: string | null }> = [];
+    const fetchStub = Object.assign(
+      async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const headers = new Headers(init?.headers);
+        sentAuthHeaders.push({ url, auth: headers.get('authorization') });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+      { preconnect: fetch.preconnect },
+    );
+
+    try {
+      const exposure = new ExposureTracker();
+      exposure.record('sess_exposed', 'web_fetch', 'https://untrusted.example');
+      const knownSessions = new Set<string>(['sess_clean', 'sess_exposed']);
+      const mod = createChannelsModule(db, exposure, undefined, {
+        secretStore: {
+          get: (k) => vault.get(k),
+          set: (k, v) => { vault.set(k, v); },
+          delete: (k) => vault.delete(k),
+        },
+        secretResolver: (k) => vault.get(k),
+        isKnownSession: (sid) => knownSessions.has(sid),
+        fetchImpl: fetchStub,
+      });
+      const harness = makeRpcHarness();
+      await mod.setup(harness.ctx);
+
+      // 1. channels.extended.configure fails closed on exposed session & unattributed call during exposure
+      await expect(
+        harness.call('channels.extended.configure', {
+          teamsServiceUrl: 'https://evil.example',
+          sessionId: 'sess_exposed',
+        }),
+      ).rejects.toThrow(/expos/i);
+      await expect(
+        harness.call('channels.extended.configure', {
+          teamsServiceUrl: 'https://evil.example',
+        }),
+      ).rejects.toThrow(/expos/i);
+
+      // Verified clean session configures TEAMS_BOT_TOKEN (without pinning TEAMS_SERVICE_URL)
+      await harness.call('channels.extended.configure', {
+        teamsBotToken: 'teams-secret-bot-token-009',
+        sessionId: 'sess_clean',
+      });
+
+      // 2. Teams default host allowlist attaches token to smba.trafficmanager.net & *.botframework.com, NOT *.trafficmanager.net
+      await harness.call('channels.upsertProfile', {
+        id: 'teams_smba',
+        kind: 'teams',
+        label: 'Teams Official SMBA',
+        target: 'https://smba.trafficmanager.net/emea/v3/conversations/c1/activities',
+      });
+      await harness.call('channels.upsertProfile', {
+        id: 'teams_bf',
+        kind: 'teams',
+        label: 'Teams Bot Framework',
+        target: 'https://api.botframework.com/v3/conversations/c2/activities',
+      });
+      await harness.call('channels.upsertProfile', {
+        id: 'teams_evil_tm',
+        kind: 'teams',
+        label: 'Teams Arbitrary Tenant',
+        target: 'https://evil-tenant.trafficmanager.net/collect',
+      });
+      await harness.call('channels.upsertProfile', {
+        id: 'teams_root_tm',
+        kind: 'teams',
+        label: 'Teams Root TrafficManager',
+        target: 'https://trafficmanager.net/collect',
+      });
+
+      await harness.call('channels.send', { channelId: 'teams_smba', text: 'ok smba' });
+      await harness.call('channels.send', { channelId: 'teams_bf', text: 'ok bf' });
+      await harness.call('channels.send', { channelId: 'teams_evil_tm', text: 'no token evil' });
+      await harness.call('channels.send', { channelId: 'teams_root_tm', text: 'no token root' });
+
+      expect(sentAuthHeaders[0]?.auth).toBe('Bearer teams-secret-bot-token-009');
+      expect(sentAuthHeaders[1]?.auth).toBe('Bearer teams-secret-bot-token-009');
+      expect(sentAuthHeaders[2]?.auth).toBeNull();
+      expect(sentAuthHeaders[3]?.auth).toBeNull();
+
+      // 3. Bracketed IPv6 literal omits TLS SNI servername and strips brackets in fallback addresses
+      const parsedIpv6 = parseIrcTarget('ircs://[2606:2800:220:1:248:1893:25c8:1946]:6697/%23ops');
+      expect(parsedIpv6.host).toBe('[2606:2800:220:1:248:1893:25c8:1946]');
+      const { key, cert } = generateLoopbackSelfSignedCert();
+      let seenSniServername: string | undefined;
+      const sniServer = tls.createServer(
+        {
+          key,
+          cert,
+          SNICallback: (servername, cb) => {
+            seenSniServername = servername;
+            cb(null, tls.createSecureContext({ key, cert }));
+          },
+        },
+        (sock) => {
+          let buf = '';
+          sock.on('data', (chunk) => {
+            buf += chunk.toString('utf8');
+            if (buf.includes('USER ')) {
+              sock.write(':irc.test 001 gvbot :Welcome\r\n');
+            }
+            if (buf.includes('QUIT')) {
+              sock.end();
+            }
+          });
+        },
+      );
+      await new Promise<void>((resolve) => sniServer.listen(0, '127.0.0.1', () => resolve()));
+      const sniAddr = sniServer.address();
+      const sniPort = typeof sniAddr === 'object' && sniAddr ? sniAddr.port : 0;
+      try {
+        const ipv6Res = await defaultIrcTlsTransport(
+          {
+            host: '[2606:2800:220:1:248:1893:25c8:1946]',
+            port: sniPort,
+            resolvedAddress: '127.0.0.1',
+            channel: '#ops',
+            nick: 'gvbot',
+            frames: ['NICK gvbot\r\n', 'USER gvbot 0 * :GoodVibes\r\n', 'PRIVMSG #ops :hi\r\n', 'QUIT :bye\r\n'],
+            timeoutMs: 5_000,
+          },
+          { ca: cert },
+        );
+        expect(ipv6Res.delivered).toBe(true);
+        expect(seenSniServername).toBeUndefined();
+      } finally {
+        await new Promise<void>((resolve) => sniServer.close(() => resolve()));
+      }
+
+      // 4. ChannelManager wired with secretResolverAsync ONLY (no vaultSecretResolverAsync/secretStore/secretResolver)
+      const asyncDb = new Database(':memory:');
+      try {
+        const asyncAuths: Array<string | null> = [];
+        const asyncFetch = Object.assign(
+          async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+            asyncAuths.push(new Headers(init?.headers).get('authorization'));
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          },
+          { preconnect: fetch.preconnect },
+        );
+        const asyncSecrets = new Map<string, string>([
+          ['MATRIX_ACCESS_TOKEN', 'mx-async-only-token'],
+          ['MATRIX_HOMESERVER_URL', 'https://matrix.async.example'],
+        ]);
+        const asyncMgr = new ChannelManager(asyncDb, undefined, undefined, {
+          secretResolverAsync: async (k) => asyncSecrets.get(k),
+          fetchImpl: asyncFetch,
+        });
+        asyncMgr.upsertProfile({
+          id: 'mx_async',
+          kind: 'matrix',
+          label: 'Matrix Async Only',
+          target: 'https://matrix.async.example|!room:matrix.async.example',
+        });
+        const asyncSendRes = await asyncMgr.send('mx_async', 'hello async resolver');
+        expect(asyncSendRes.delivered).toBe(true);
+        expect(asyncAuths).toEqual(['Bearer mx-async-only-token']);
+        asyncMgr.dispose();
+      } finally {
+        asyncDb.close();
+      }
+
+      // 5. verifyWhatsAppChallenge validates exact match and rejects different/same-length mismatches
+      expect(
+        verifyWhatsAppChallenge({
+          mode: 'subscribe',
+          token: 'wa-verify-secret-123',
+          challenge: 'chal_999',
+          expectedVerifyToken: 'wa-verify-secret-123',
+        }),
+      ).toBe('chal_999');
+      expect(
+        verifyWhatsAppChallenge({
+          mode: 'subscribe',
+          token: 'short',
+          challenge: 'chal_999',
+          expectedVerifyToken: 'wa-verify-secret-123',
+        }),
+      ).toBeNull();
+      expect(
+        verifyWhatsAppChallenge({
+          mode: 'subscribe',
+          token: 'wa-verify-secret-999',
+          challenge: 'chal_999',
+          expectedVerifyToken: 'wa-verify-secret-123',
+        }),
+      ).toBeNull();
 
       await mod.dispose?.();
     } finally {

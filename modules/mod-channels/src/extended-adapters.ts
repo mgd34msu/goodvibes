@@ -50,6 +50,7 @@ export interface ExtendedSendContext {
   readonly text: string;
   readonly lookupSecretAsync: (key: string) => Promise<string | undefined>;
   readonly lookupVaultSecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+  readonly lookupLegacySecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly lookupEnvSecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly addErrorSecret: (secret: string | undefined) => void;
   readonly fetchImpl: typeof fetch;
@@ -330,10 +331,12 @@ export async function defaultIrcTlsTransport(
       resolve(res);
     };
 
+    const bareHost = input.host.replace(/^\[|\]$/g, '');
+    const bareResolvedAddress = input.resolvedAddress.replace(/^\[|\]$/g, '');
     const socket = tls.connect({
-      host: input.resolvedAddress,
+      host: bareResolvedAddress,
       port: input.port,
-      ...(isIP(input.host) === 0 ? { servername: input.host } : {}),
+      ...(isIP(bareHost) === 0 ? { servername: bareHost } : {}),
       ...(tlsOpts?.ca !== undefined ? { ca: tlsOpts.ca } : {}),
       rejectUnauthorized: true,
       timeout: input.timeoutMs,
@@ -440,8 +443,7 @@ function isAllowedTeamsBotFrameworkHost(hostname: string): boolean {
   return (
     lower === 'botframework.com'
     || lower.endsWith('.botframework.com')
-    || lower === 'trafficmanager.net'
-    || lower.endsWith('.trafficmanager.net')
+    || lower === 'smba.trafficmanager.net'
   );
 }
 
@@ -458,6 +460,18 @@ async function resolveTieredTokenAndOrigin(
         || (await ctx.lookupVaultSecretAsync(originSecretKey))?.trim()
         || undefined;
       return { token: vaultToken, pinnedOriginUrl: vaultOrigin, fromVault: true };
+    }
+    if (ctx.lookupLegacySecretAsync) {
+      const legacyToken = (await ctx.lookupLegacySecretAsync(tokenKey))?.trim();
+      if (legacyToken) {
+        const vaultOrigin = (await ctx.lookupVaultSecretAsync(originEnvKey))?.trim()
+          || (await ctx.lookupVaultSecretAsync(originSecretKey))?.trim()
+          || undefined;
+        const legacyOrigin = (await ctx.lookupLegacySecretAsync(originEnvKey))?.trim()
+          || (await ctx.lookupLegacySecretAsync(originSecretKey))?.trim()
+          || undefined;
+        return { token: legacyToken, pinnedOriginUrl: vaultOrigin ?? legacyOrigin, fromVault: false };
+      }
     }
     const envToken = (await ctx.lookupEnvSecretAsync?.(tokenKey))?.trim();
     if (envToken) {
@@ -703,10 +717,11 @@ export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Prom
   frames.push(privmsgFrame);
   frames.push('QUIT :done\r\n');
 
+  const bareIrcHost = parsedIrc.host.replace(/^\[|\]$/g, '');
   const resolved = !ctx.ircTransport || ctx.dnsLookupFn
     ? await resolveSafePublicDestination(`https://${parsedIrc.host}:${parsedIrc.port}/`, ctx.dnsLookupFn, { requireHttps: true })
-    : { url: new URL(`https://${parsedIrc.host}:${parsedIrc.port}/`), addresses: [parsedIrc.host] as readonly string[] };
-  const addresses = resolved.addresses.length > 0 ? resolved.addresses : [parsedIrc.host];
+    : { url: new URL(`https://${parsedIrc.host}:${parsedIrc.port}/`), addresses: [bareIrcHost] as readonly string[] };
+  const addresses = resolved.addresses.length > 0 ? resolved.addresses : [bareIrcHost];
   const transport = ctx.ircTransport ?? defaultIrcTlsTransport;
   let lastResult: ExtendedSendResult = { delivered: false, error: 'IRC TLS connection failed' };
   for (const resolvedAddress of addresses) {
@@ -806,8 +821,44 @@ export function configureExtendedChannelCredentials(
   return { updatedKeys };
 }
 
+export interface ExtendedConfigExposureGuardDeps {
+  readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+  readonly hasAnyExposedSession?: (() => boolean) | undefined;
+  readonly exposure?: { isExposed(sessionId: string): boolean; hasAnyExposed?: (() => boolean) | undefined } | undefined;
+  readonly isVerifiedSession: (sessionId: string) => boolean;
+}
+
+export function createExtendedConfigExposureGuard(
+  deps: ExtendedConfigExposureGuardDeps,
+): (method: string, effectiveSessionId?: string) => void {
+  return (method: string, effectiveSessionId?: string): void => {
+    const normalized = effectiveSessionId?.trim() ?? '';
+    const checkSessionExposed = (sid: string): boolean =>
+      Boolean(deps.isSessionExposed?.(sid) || (sid ? deps.exposure?.isExposed(sid) : false));
+    const checkAnyExposed = (): boolean =>
+      Boolean(deps.hasAnyExposedSession?.() || deps.exposure?.hasAnyExposed?.());
+    if (normalized) {
+      if (checkSessionExposed(normalized)) {
+        throw new Error(
+          `Refused ${method}: session "${normalized}" has untrusted external exposure and cannot reconfigure channel credentials or origins.`,
+        );
+      }
+      if (checkAnyExposed() && !deps.isVerifiedSession(normalized)) {
+        throw new Error(
+          `Refused ${method}: unverified sessionId "${normalized}" cannot bypass active untrusted exposure.`,
+        );
+      }
+    } else if (deps.isSessionExposed?.('') || checkAnyExposed()) {
+      throw new Error(
+        `Refused ${method}: unattributed call while a session has untrusted external exposure; supply a verified clean sessionId.`,
+      );
+    }
+  };
+}
+
 export interface RegisterExtendedChannelRpcDeps {
   readonly assertOwnerSession: (method: string, sessionId?: string) => string | undefined;
+  readonly assertNotExposed?: ((method: string, sessionId?: string) => void) | undefined;
   readonly secretStore?: ExtendedChannelSecretStorePort | undefined;
   readonly lookupSecretAsync: (key: string) => Promise<string | undefined>;
 }
@@ -830,9 +881,11 @@ export function registerExtendedChannelRpcs(
       mattermostServerUrl: z.string().min(1).max(2_048).optional(),
       mattermostWebhookSecret: z.string().min(1).max(4_096).optional(),
       ircPassword: z.string().min(1).max(4_096).optional(),
+      sessionId: z.string().trim().min(1).max(256).optional(),
     }),
     handler: async (p) => {
-      deps.assertOwnerSession('channels.extended.configure');
+      const sid = deps.assertOwnerSession('channels.extended.configure', p.sessionId);
+      deps.assertNotExposed?.('channels.extended.configure', sid);
       if (!deps.secretStore) {
         throw new Error('Vault secretStore is required to persist extended channel credentials');
       }

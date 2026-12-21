@@ -72,6 +72,8 @@ export interface AcpRunnerCeilingTask {
   readonly writeScope?: readonly string[] | undefined;
   readonly workingDirectory: string;
   readonly workingDirectories?: readonly string[] | undefined;
+  readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
+  readonly extraRoBinds?: readonly string[] | undefined;
 }
 
 export interface AcpToolCallCeilingInput {
@@ -251,8 +253,11 @@ function parseCeilingPath(raw: string, baseDir: string): { readonly ok: true; re
 }
 
 function withinAnyRoot(target: string, canonicalRoots: readonly string[]): boolean {
+  const caseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
+  const normTarget = caseInsensitive ? target.toLowerCase() : target;
   for (const root of canonicalRoots) {
-    const rel = relative(root, target);
+    const normRoot = caseInsensitive ? root.toLowerCase() : root;
+    const rel = relative(normRoot, normTarget);
     if (rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) {
       return true;
     }
@@ -291,9 +296,10 @@ export function runnerCeilingRefusal(
   toolCall: AcpToolCallCeilingInput,
 ): string | null {
   const hasToolsCeiling = Boolean(task.tools && task.tools.length > 0);
-  const hasWriteScopeCeiling = Boolean(task.writeScope && task.writeScope.length > 0);
+  const hasReadOnlyRoots = Boolean(task.readOnlyWorkspaceRoots && task.readOnlyWorkspaceRoots.length > 0);
+  const hasWriteScopeCeiling = Boolean(task.writeScope && (task.writeScope.length > 0 || hasReadOnlyRoots));
   const hasWorkingDirsCeiling = Boolean(task.workingDirectories && task.workingDirectories.length > 0);
-  const hasPathCeiling = hasWriteScopeCeiling || hasWorkingDirsCeiling;
+  const hasPathCeiling = hasWriteScopeCeiling || hasWorkingDirsCeiling || hasReadOnlyRoots;
   if ((hasToolsCeiling || hasPathCeiling) && toolCall.rawInput !== undefined && !isPlainObject(toolCall.rawInput)) {
     return 'ACP runner ceiling failed closed: toolCall.rawInput must be a plain object';
   }
@@ -356,6 +362,19 @@ export function runnerCeilingRefusal(
     }
   }
 
+  const canonicalReadOnlyRoots: string[] = [];
+  if (hasReadOnlyRoots) {
+    for (const roEntry of task.readOnlyWorkspaceRoots!) {
+      const parsedRo = parseCeilingPath(roEntry, task.workingDirectory);
+      if (!parsedRo.ok) {
+        return `ACP runner ceiling failed closed: invalid readOnlyWorkspaceRoots entry (${parsedRo.reason})`;
+      }
+      if (!canonicalReadOnlyRoots.includes(parsedRo.resolved)) {
+        canonicalReadOnlyRoots.push(parsedRo.resolved);
+      }
+    }
+  }
+
   const canonicalRoots: string[] = [];
   if (hasWriteScopeCeiling) {
     for (const scopeEntry of task.writeScope!) {
@@ -363,10 +382,18 @@ export function runnerCeilingRefusal(
       if (!parsedRoot.ok) {
         return `ACP runner ceiling failed closed: invalid writeScope root (${parsedRoot.reason})`;
       }
+      if (canonicalReadOnlyRoots.length > 0 && withinAnyRoot(parsedRoot.resolved, canonicalReadOnlyRoots)) {
+        continue;
+      }
       canonicalRoots.push(parsedRoot.resolved);
     }
-  } else {
-    canonicalRoots.push(...canonicalWorkingDirs);
+  } else if (hasWorkingDirsCeiling) {
+    for (const dirRoot of canonicalWorkingDirs) {
+      if (canonicalReadOnlyRoots.length > 0 && withinAnyRoot(dirRoot, canonicalReadOnlyRoots)) {
+        continue;
+      }
+      canonicalRoots.push(dirRoot);
+    }
   }
 
   // Arbitrary execution (declared or smuggled command) or unknown kinds can write anywhere -> unconditionally refused under writeScope
@@ -803,7 +830,11 @@ export function runnerCeilingRefusal(
     }
   }
 
-  const scopeLabel = hasWriteScopeCeiling ? 'writeScope' : 'workingDirectories';
+  const scopeLabel = hasWriteScopeCeiling
+    ? 'writeScope'
+    : hasWorkingDirsCeiling
+      ? 'workingDirectories'
+      : 'readOnlyWorkspaceRoots';
   if (extractedPaths.length === 0) {
     const writeKindLabel =
       rawKind === 'edit' || rawKind === 'delete' || rawKind === 'move'
@@ -817,7 +848,10 @@ export function runnerCeilingRefusal(
     if (!parsed.ok) {
       return `ACP runner ceiling failed closed: ${parsed.reason}`;
     }
-    if (!withinAnyRoot(parsed.resolved, canonicalRoots)) {
+    if (canonicalReadOnlyRoots.length > 0 && withinAnyRoot(parsed.resolved, canonicalReadOnlyRoots)) {
+      return `ACP runner ceiling refused "${entry.raw}" (resolved "${parsed.resolved}"): inside readOnlyWorkspaceRoots [${canonicalReadOnlyRoots.join(', ')}]`;
+    }
+    if ((hasWriteScopeCeiling || hasWorkingDirsCeiling) && !withinAnyRoot(parsed.resolved, canonicalRoots)) {
       return `ACP runner ceiling refused "${entry.raw}" (resolved "${parsed.resolved}"): outside ${scopeLabel} [${canonicalRoots.join(', ')}]`;
     }
   }

@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
+import { extractAttachedShortFlagPaths } from './short-flag-paths.ts';
 import {
   getWrapperBoolLongFlags,
   getWrapperOptionalLongFlags,
@@ -1367,26 +1368,8 @@ export function extractArgPathCandidates(rawTok: string): string[] {
       }
     }
   } else if (tok.startsWith('-') && !tok.startsWith('--') && tok.length > 2) {
-    // Inspect attached short-flag path arguments (`tar -Csub/link`, `grep -fsub/link`, `curl -Ksub/link`,
-    // `curl -fo/tmp/link`, `cp -t/tmp/link_dir`, `cp -ft/tmp/link_dir`, `wget -O/tmp/link`, `wget -P/tmp/link_dir`,
-    // `tar -xfsub/link`, `ssh -Fsub/link`, `unshare -fR/home/u`, `sudo -nR/home/u`, `nsenter -mr/home/u`).
-    const nonGreedyMatch = /^-[a-zA-Z]*?([CfKFoiTdIRrDwtOP])(.+)$/.exec(tok);
-    if (nonGreedyMatch?.[2]) {
-      pushCandidate(nonGreedyMatch[2]);
-    }
-    const greedyMatch = /^-[a-zA-Z]*([CfKFoiTdIRrDwtOP])(.+)$/.exec(tok);
-    if (greedyMatch?.[2]) {
-      pushCandidate(greedyMatch[2]);
-    }
-    // Extract attached path tails after any leading short-flag letters before path delimiters
-    // (catches `curl -fo/tmp/link`, `cp -ft/tmp/link_dir`, `curl -d@/tmp/link`, `wget -qO~/x`, `nsenter -mr..`).
-    const trailingPathMatch = /^-[a-zA-Z]+([/~$@<].*|\.\.?\/.*)$/.exec(tok);
-    if (trailingPathMatch?.[1]) {
-      pushCandidate(trailingPathMatch[1]);
-    }
-    const directAttached = tok.slice(2).replace(/^["']|["']$/g, '');
-    if (directAttached && /^-[CfKFoiTdIRrDwtOPabceE]/.test(tok)) {
-      pushCandidate(directAttached);
+    for (const attached of extractAttachedShortFlagPaths(tok)) {
+      pushCandidate(attached);
     }
   }
   return candidatesToCheck;

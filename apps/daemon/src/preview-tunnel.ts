@@ -26,6 +26,7 @@ export type PreviewTunnelPrincipal =
       readonly kind: 'user';
       readonly userId: string;
       readonly role: 'viewer' | 'participant' | 'editor' | 'admin';
+      readonly workspaceIds?: readonly string[] | undefined;
       readonly sessionId?: string | undefined;
     };
 
@@ -44,8 +45,8 @@ export function hasPreviewTunnelScope(principal: PreviewTunnelPrincipal | null |
   if (principal.kind === 'owner') return true;
   if (principal.kind === 'guest') return false;
   if (principal.kind === 'user') {
-    // Only admin users may open raw loopback TCP/HTTP preview tunnels.
-    return principal.role === 'admin';
+    // Only host-global admin users (workspaceIds === undefined) may open raw loopback TCP/HTTP preview tunnels.
+    return principal.role === 'admin' && principal.workspaceIds === undefined;
   }
   if (principal.peerCeiling !== undefined) return false;
   return principal.scopes.includes('admin') || principal.scopes.includes('terminal:operate');

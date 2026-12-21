@@ -113,6 +113,7 @@ export interface DaemonExecutionRuntime {
       readonly resumedBy?: 'timer' | 'signal' | 'manual' | undefined;
       readonly signalName?: string | undefined;
       readonly signalPayload?: unknown;
+      readonly explicitOwnerTurn?: boolean | undefined;
       readonly alreadyMarkedResumed?: boolean | undefined;
     },
   ) => Promise<{ readonly resumed: boolean; readonly turnTriggered: boolean }>;
@@ -614,7 +615,8 @@ export function createDaemonExecutionRuntime(
         const safePrompt = redactLocalText(resumePrompt, daemon.secretValuesProvider());
         const ov = daemon.engine.getSessionOverrides(sess.id);
         const isNonOwner = ov?.turnInputParty?.party === 'other' || daemon.isPeerExposed(sess.id);
-        daemon.engine.sendMessage(sess.id, safePrompt, { explicitOwnerTurn: !isNonOwner });
+        const explicitOwnerTurn = opts?.explicitOwnerTurn === false ? false : !isNonOwner;
+        daemon.engine.sendMessage(sess.id, safePrompt, { explicitOwnerTurn });
         turnTriggered = true;
       }
       return { resumed: true, turnTriggered };

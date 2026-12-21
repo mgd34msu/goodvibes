@@ -201,10 +201,21 @@ export function createBunWebsocketHandler(
           const deviceWsEntry = {
             deviceId: principal.deviceId,
             authKind: (peerTunnelWs ? 'peer' : 'device') as DeviceAuthKind,
+            principalKey: toPrincipalKey(principal),
             close: () => detachAndClose(4003, 'Device revoked'),
           };
           ws.data.deviceWsEntry = deviceWsEntry;
           auth.activeDeviceWsEntries.add(deviceWsEntry);
+        } else if (principal.kind === 'user') {
+          const key = toPrincipalKey(principal);
+          const userWsEntry = {
+            deviceId: key,
+            authKind: 'device' as DeviceAuthKind,
+            principalKey: key,
+            close: () => detachAndClose(4003, 'Session revoked'),
+          };
+          ws.data.deviceWsEntry = userWsEntry;
+          auth.activeDeviceWsEntries.add(userWsEntry);
         }
         const tunnel = createPreviewTunnelSession({
           ws: {

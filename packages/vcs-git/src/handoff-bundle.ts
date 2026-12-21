@@ -2,17 +2,18 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
   constants,
-  existsSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   realpathSync,
   rmSync,
+  type Stats,
   writeFileSync,
   writeSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { isForbiddenHandoffRepoSegment, isSafeHandoffRelativePath } from '@goodvibes/contracts';
 import { redactExportText, type ExportRedactionContext } from '@goodvibes/redaction';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
@@ -26,6 +27,7 @@ import {
 
 const DEFAULT_MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_SCAN_OUTPUT_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MAX_SCAN_OBJECTS = 10_000;
 const DEFAULT_MAX_PATCH_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_UNTRACKED_FILES = 64;
 const DEFAULT_MAX_UNTRACKED_FILE_BYTES = 256 * 1024;
@@ -34,9 +36,6 @@ const DEFAULT_MAX_TOTAL_UNTRACKED_BYTES = 4 * 1024 * 1024;
 const STRICT_SHA_RE = /^[0-9a-f]{40,64}$/i;
 const STRICT_SHA256_RE = /^[0-9a-f]{64}$/i;
 const SHORT_OR_FULL_SHA_RE = /^[0-9a-f]{7,64}$/i;
-const HFS_IGNORABLE_RE = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
-const DOT_GIT_SHORTNAME_RE = /^git~\d+$/i;
-const DOT_GOODVIBES_SHORTNAME_RE = /^goodvi~\d+$/i;
 const PATCH_ALLOWED_MODE_RE = /^(?:100644|100755)$/;
 const PATCH_MODE_HEADER_RE = /^(?:(?:new|deleted)\s+file\s+mode|old\s+mode|new\s+mode)\s+(\S+)$/;
 const PATCH_INDEX_HEADER_RE = /^index\s+[0-9a-f]+\.\.[0-9a-f]+(?:\s+(\S+))?$/i;
@@ -67,6 +66,7 @@ export interface CreateGitBundleOptions extends VcsContainmentOptions {
   readonly redactionContext?: ExportRedactionContext | undefined;
   readonly maxBundleBytes?: number | undefined;
   readonly maxScanBytes?: number | undefined;
+  readonly maxScanObjects?: number | undefined;
 }
 
 export interface CreateGitBundleResult {
@@ -169,14 +169,14 @@ function isPathInsideDir(candidate: string, ancestor: string): boolean {
   return rel !== '' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel);
 }
 
-function isForbiddenRepoSegment(segment: string): boolean {
-  const stripped = segment.replace(HFS_IGNORABLE_RE, '').split(':')[0] ?? '';
-  const trimmed = stripped.replace(/[. ]+$/, '').toLowerCase();
-  if (!trimmed) return true;
-  if (trimmed === '.git' || DOT_GIT_SHORTNAME_RE.test(trimmed)) return true;
-  if (trimmed === '.goodvibes' || DOT_GOODVIBES_SHORTNAME_RE.test(trimmed)) return true;
-  if (trimmed === '.gitmodules') return true;
-  return false;
+function lstatOrNull(filePath: string): Stats | null {
+  try {
+    return lstatSync(filePath);
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    if (code === 'ENOENT') return null;
+    throw err;
+  }
 }
 
 export function assertSafeHandoffRelativePath(rawPath: string, label = 'handoff path'): string {
@@ -188,6 +188,7 @@ export function assertSafeHandoffRelativePath(rawPath: string, label = 'handoff 
     !clean
     || rawPath !== clean
     || clean.startsWith('/')
+    || /^[A-Za-z]:/.test(clean)
     || clean.includes('\\')
     || clean.includes('"')
   ) {
@@ -195,9 +196,12 @@ export function assertSafeHandoffRelativePath(rawPath: string, label = 'handoff 
   }
   const segments = clean.split('/');
   for (const seg of segments) {
-    if (!seg || seg === '.' || seg === '..' || isForbiddenRepoSegment(seg)) {
+    if (!seg || seg === '.' || seg === '..' || isForbiddenHandoffRepoSegment(seg)) {
       throw new HandoffPatchRejectedError(`Forbidden ${label} segment "${seg}" in "${clean}"`);
     }
+  }
+  if (!isSafeHandoffRelativePath(clean)) {
+    throw new HandoffPatchRejectedError(`Unsafe ${label}: "${rawPath}"`);
   }
   return clean;
 }
@@ -331,6 +335,7 @@ export async function createGitBundle(
   const resolvedOut = assertSafeBundleFilePath(opts.outFile, 'outFile');
   const maxBundleBytes = opts.maxBundleBytes ?? DEFAULT_MAX_BUNDLE_BYTES;
   const maxScanBytes = opts.maxScanBytes ?? DEFAULT_MAX_SCAN_OUTPUT_BYTES;
+  const maxScanObjects = opts.maxScanObjects ?? DEFAULT_MAX_SCAN_OBJECTS;
 
   const revSpecs: string[] = Array.isArray(opts.revRange)
     ? opts.revRange.map((r) => assertSafeRevSpec(r))
@@ -368,10 +373,10 @@ export async function createGitBundle(
     }
   }
 
-  // Secret-scan all commit messages and diffs (including merge commits via -m --first-parent) BEFORE creating the bundle.
+  // Secret-scan ALL reachable commit messages and diffs across all parents (no --first-parent) BEFORE creating the bundle.
   const scanRes = await runHardenedBundleGit(
     safeCwd,
-    ['log', '-m', '--first-parent', '--format=%H%n%B%n---GV-COMMIT-SEP---', '-p', '--no-ext-diff', '--no-textconv', ...revSpecs],
+    ['log', '--root', '-m', '--format=%H%n%B%n---GV-COMMIT-SEP---', '-p', '--no-ext-diff', '--no-textconv', ...revSpecs],
     { ...opts, maxOutputBytes: maxScanBytes },
   );
   if (!scanRes.ok) {
@@ -389,59 +394,67 @@ export async function createGitBundle(
     secretDetectedInHistory = true;
   }
 
-  // Also scan every unique blob introduced in revSpecs (catches NUL-byte/binary files that `git log -p` elides as "Binary files differ" and merge-introduced blobs).
+  // Enumerate and scan ALL reachable objects (commits, annotated tags, trees, and blobs including merged side branches,
+  // deleted-before-merge blobs, symlink targets, and binary/NUL-byte files) that `git bundle create` will pack.
   if (!secretDetectedInHistory) {
-    const rawTreeRes = await runHardenedBundleGit(
+    const revListRes = await runHardenedBundleGit(
       safeCwd,
-      ['log', '--root', '-m', '--first-parent', '--raw', '--no-abbrev', '--format=', ...revSpecs],
+      ['rev-list', '--objects', ...revSpecs],
       { ...opts, maxOutputBytes: maxScanBytes },
     );
-    if (!rawTreeRes.ok) {
-      throw new Error(`Failed to enumerate blobs for secret scan: ${rawTreeRes.stderr || rawTreeRes.stdout}`);
+    if (!revListRes.ok) {
+      throw new Error(`Failed to enumerate reachable objects for secret scan: ${revListRes.stderr || revListRes.stdout}`);
     }
-    if (rawTreeRes.truncated) {
+    if (revListRes.truncated) {
       throw new HandoffSecretDetectedError(
-        'Refused to create git handoff bundle: blob manifest exceeded secret-scan output limit',
+        'Refused to create git handoff bundle: reachable object manifest exceeded secret-scan output limit',
       );
     }
-    const blobOids = new Set<string>();
-    for (const line of rawTreeRes.stdout.split(/\r?\n/)) {
-      if (!line.startsWith(':')) continue;
-      const meta = line.split('\t', 1)[0] ?? '';
-      const parts = meta.slice(1).trim().split(/\s+/);
-      // Format: <oldMode> <newMode> <oldOid> <newOid> <status>
-      const newMode = parts[1] ?? '';
-      const newOid = parts[3] ?? '';
-      if (!newOid || ZERO_OID_RE.test(newOid) || !STRICT_SHA_RE.test(newOid)) continue;
-      if (newMode === '160000') continue; // gitlink has no blob in this repo
-      blobOids.add(newOid.toLowerCase());
+    if (redactExportText(revListRes.stdout, opts.redactionContext) !== revListRes.stdout) {
+      secretDetectedInHistory = true;
     }
-    let totalScannedBlobBytes = 0;
-    for (const oid of blobOids) {
-      const remaining = maxScanBytes - totalScannedBlobBytes;
-      if (remaining <= 0) {
-        throw new HandoffSecretDetectedError(
-          'Refused to create git handoff bundle: blob contents exceeded secret-scan output limit',
+    const objectOids = new Set<string>();
+    if (!secretDetectedInHistory) {
+      for (const line of revListRes.stdout.split(/\r?\n/)) {
+        const spaceIdx = line.indexOf(' ');
+        const oid = (spaceIdx === -1 ? line : line.slice(0, spaceIdx)).trim();
+        if (!oid || ZERO_OID_RE.test(oid) || !STRICT_SHA_RE.test(oid)) continue;
+        objectOids.add(oid.toLowerCase());
+        if (objectOids.size > maxScanObjects) {
+          throw new HandoffSecretDetectedError(
+            `Refused to create git handoff bundle: reachable object count exceeded secret-scan limit (${maxScanObjects})`,
+          );
+        }
+      }
+    }
+    let totalScannedBytes = 0;
+    if (!secretDetectedInHistory) {
+      for (const oid of objectOids) {
+        const remaining = maxScanBytes - totalScannedBytes;
+        if (remaining <= 0) {
+          throw new HandoffSecretDetectedError(
+            'Refused to create git handoff bundle: reachable object contents exceeded secret-scan output limit',
+          );
+        }
+        const objRes = await runHardenedBundleGit(
+          safeCwd,
+          ['cat-file', '-p', oid],
+          { ...opts, maxOutputBytes: remaining },
         );
-      }
-      const blobRes = await runHardenedBundleGit(
-        safeCwd,
-        ['cat-file', 'blob', oid],
-        { ...opts, maxOutputBytes: remaining },
-      );
-      if (!blobRes.ok) {
-        throw new Error(`Failed to read blob ${oid} during secret scan: ${blobRes.stderr || blobRes.stdout}`);
-      }
-      if (blobRes.truncated) {
-        throw new HandoffSecretDetectedError(
-          `Refused to create git handoff bundle: blob ${oid} exceeded secret-scan output limit`,
-        );
-      }
-      totalScannedBlobBytes += Buffer.byteLength(blobRes.stdout, 'utf8');
-      const normalizedBlob = blobRes.stdout.replace(/\0/g, '\n');
-      if (redactExportText(normalizedBlob, opts.redactionContext) !== normalizedBlob) {
-        secretDetectedInHistory = true;
-        break;
+        if (!objRes.ok) {
+          throw new Error(`Failed to read object ${oid} during secret scan: ${objRes.stderr || objRes.stdout}`);
+        }
+        if (objRes.truncated) {
+          throw new HandoffSecretDetectedError(
+            `Refused to create git handoff bundle: object ${oid} exceeded secret-scan output limit`,
+          );
+        }
+        totalScannedBytes += Buffer.byteLength(objRes.stdout, 'utf8');
+        const normalizedObj = objRes.stdout.replace(/\0/g, '\n');
+        if (redactExportText(normalizedObj, opts.redactionContext) !== normalizedObj) {
+          secretDetectedInHistory = true;
+          break;
+        }
       }
     }
   }
@@ -449,7 +462,7 @@ export async function createGitBundle(
   if (secretDetectedInHistory) {
     if (!opts.scrubOnSecretFallback) {
       throw new HandoffSecretDetectedError(
-        'Refused to create git handoff bundle: secret material detected in commit diffs, blobs, or messages',
+        'Refused to create git handoff bundle: secret material detected in commit diffs, blobs, tags, or messages',
       );
     }
     return {
@@ -465,11 +478,9 @@ export async function createGitBundle(
   }
 
   mkdirSync(dirname(resolvedOut), { recursive: true });
-  if (existsSync(resolvedOut)) {
-    const st = lstatSync(resolvedOut);
-    if (st.isSymbolicLink() || !st.isFile()) {
-      throw new Error(`Refused to overwrite non-regular bundle output path: "${resolvedOut}"`);
-    }
+  const existingOutSt = lstatOrNull(resolvedOut);
+  if (existingOutSt !== null && (existingOutSt.isSymbolicLink() || !existingOutSt.isFile())) {
+    throw new Error(`Refused to overwrite non-regular bundle output path: "${resolvedOut}"`);
   }
 
   const createRes = await runHardenedBundleGit(
@@ -860,9 +871,9 @@ export async function captureWorkingTreeSnapshot(
       } else {
         try {
           const abs = resolve(realCwd, rel);
-          if (isPathInsideDir(abs, realCwd) && existsSync(abs)) {
-            const st = lstatSync(abs);
-            if (!st.isSymbolicLink() && st.isFile() && st.size <= maxPatchBytes) {
+          if (isPathInsideDir(abs, realCwd)) {
+            const st = lstatOrNull(abs);
+            if (st !== null && !st.isSymbolicLink() && st.isFile() && st.size <= maxPatchBytes) {
               rawBytes = readFileSync(abs);
             }
           }
@@ -1187,8 +1198,8 @@ function assertNoSymlinkAlongRelativePath(worktreeRoot: string, relPath: string)
   let cursor = worktreeRoot;
   for (const seg of relPath.split('/')) {
     cursor = join(cursor, seg);
-    if (!existsSync(cursor)) break;
-    const st = lstatSync(cursor);
+    const st = lstatOrNull(cursor);
+    if (st === null) break;
     if (st.isSymbolicLink()) {
       throw new HandoffPatchRejectedError(
         `Handoff worktree target traverses or targets a symlink: "${relPath}"`,
@@ -1390,7 +1401,7 @@ export async function materializeHandoffWorktree(
         if (!isPathInsideDir(destPath, realWt)) {
           throw new HandoffPatchRejectedError(`Untracked file escapes worktree: "${safeRel}"`);
         }
-        if (existsSync(destPath)) {
+        if (lstatOrNull(destPath) !== null) {
           throw new HandoffPatchRejectedError(
             `Refused to overwrite existing file via untrackedFiles: "${safeRel}"`,
           );

@@ -50,6 +50,7 @@ import {
   deleteSessionCeiling,
   getPrincipalAllowedSessionIds,
   isAdminPrincipal,
+  isPrincipalAllowedProject,
   isRestrictedDevicePrincipal,
   requestOriginStorage,
   requestPrincipalStorage,
@@ -600,7 +601,11 @@ export function populateOptInCatalog(deps: {
       });
     },
     contractWorktreeProvisioner,
-    resolveProjectPath: (projectId) => sink.listProjects().find((p) => p.id === projectId)?.path,
+    resolveProjectPath: (projectId) => {
+      const caller = requestPrincipalStorage.getStore();
+      if (!isPrincipalAllowedProject(caller, projectId)) return undefined;
+      return sink.listProjects().find((p) => p.id === projectId)?.path;
+    },
     defaultTriggerCwd: resolvePrimaryWorkspaceRoot,
     hasDecisionId: (id) => Boolean(decisionLog.get(id)),
     onContractsReady: (eng) => { live.contractsEngine = eng; },
@@ -624,10 +629,15 @@ export function populateOptInCatalog(deps: {
     autoResumeInterruptedWorkflows: true,
     getEmbeddingProvider: resolveEmbeddingProvider,
     getProjectRoot: () => {
-      const projects = sink.listProjects();
+      const caller = requestPrincipalStorage.getStore();
+      const projects = sink.listProjects().filter((p) => isPrincipalAllowedProject(caller, p.id));
       return projects.length === 1 ? projects[0]!.path : undefined;
     },
-    getProjectRoots: () => [...new Set(sink.listProjects().map((p) => resolve(p.path)))].sort((a, b) => a.localeCompare(b)),
+    getProjectRoots: () => {
+      const caller = requestPrincipalStorage.getStore();
+      const projects = sink.listProjects().filter((p) => isPrincipalAllowedProject(caller, p.id));
+      return [...new Set(projects.map((p) => resolve(p.path)))].sort((a, b) => a.localeCompare(b));
+    },
     onSkillsReady: (reg) => {
       live.skillsRegistry = reg;
       if (!reg) {
@@ -853,7 +863,7 @@ export function populateOptInCatalog(deps: {
       return {
         kind: 'device',
         deviceId: toPrincipalKey(p),
-        scopes: p.kind === 'user' && p.role === 'admin' ? ['admin'] : ['session:read'],
+        scopes: p.kind === 'user' && p.role === 'admin' && p.workspaceIds === undefined ? ['admin'] : ['session:read'],
         authSource,
         ...(p.credentialExpiresAt !== undefined ? { credentialExpiresAt: p.credentialExpiresAt } : {}),
       };

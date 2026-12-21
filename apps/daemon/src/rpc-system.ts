@@ -32,7 +32,7 @@ import {
   buildDefaultExportRedactionContext,
   buildFleetReadFilterForPrincipal,
   getPrincipalAllowedSessionIds,
-  isPeerPrincipal,
+  isAdminPrincipal, isPeerPrincipal,
   isRestrictedDevicePrincipal,
   isValidWildcardOriginPattern,
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
@@ -647,7 +647,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
-      if (caller?.kind === 'guest' || (caller?.kind === 'user' && caller.role !== 'admin') || (caller?.kind === 'device' && (isPeerPrincipal(caller) || !caller.scopes.includes('admin')))) {
+      if (caller && !isAdminPrincipal(caller)) {
         throw new Error('Forbidden: requires admin scope to dispatch phone commands');
       }
       const createdAt = clockNow();
@@ -743,7 +743,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   });
 
   const assertPhoneCommandCaller = (caller: ReturnType<typeof requestPrincipalStorage.getStore>, action: string): void => {
-    if (caller && (caller.kind === 'guest' || (caller.kind === 'user' && caller.role !== 'admin'))) {
+    if (caller && (caller.kind === 'guest' || (caller.kind === 'user' && !isAdminPrincipal(caller)))) {
       throw new Error(`Forbidden: principal cannot ${action}`);
     }
   };

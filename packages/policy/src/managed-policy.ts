@@ -61,7 +61,18 @@ export const ManagedPolicySchema = z
   .object({
     schemaVersion: z.literal(1),
     organization: z.string().trim().min(1),
-    supportUrl: z.string().url().optional(),
+    supportUrl: z
+      .string()
+      .url()
+      .refine((u) => {
+        try {
+          const protocol = new URL(u).protocol;
+          return protocol === 'https:' || protocol === 'http:';
+        } catch {
+          return false;
+        }
+      }, 'supportUrl must use https:// or http://')
+      .optional(),
     allowedAcpAgents: z.array(z.string().trim().min(1)).optional(),
     limits: ManagedPolicyLimitsSchema.optional(),
     lockedSettings: z.record(z.string(), z.unknown()).optional(),

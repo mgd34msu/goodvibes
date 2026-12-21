@@ -453,4 +453,147 @@ describe('vcs-git handoff-bundle', () => {
     expect(existsSync(mat.worktreePath)).toBe(true);
     await runGit(repo, ['worktree', 'unlock', mat.worktreePath]);
   });
+
+  test('createGitBundle scans merged side-branch deleted secrets, binary side-branch blobs, annotated tag secrets, symlink secrets, and rejects dangling symlinks', async () => {
+    const root = makeTempDir('gv-handoff-side-');
+    const syntheticGhToken = `${'ghp'}_${'Zy98Xw76Vu54'.repeat(3)}`;
+
+    // 1. Secret added on a side branch, deleted on that side branch, then merged --no-ff into main
+    //    (--first-parent would completely miss this secret even though git bundle packs the side branch!)
+    const sideRepo = join(root, 'side-repo');
+    mkdirSync(sideRepo, { recursive: true });
+    await initRepo(sideRepo);
+    await runGit(sideRepo, ['checkout', '-b', 'side-secret']);
+    writeFileSync(join(sideRepo, 'temp-secret.txt'), `token=${syntheticGhToken}\n`, 'utf8');
+    await runGit(sideRepo, ['add', 'temp-secret.txt']);
+    await runGit(sideRepo, ['commit', '-m', 'add secret on side branch']);
+    rmSync(join(sideRepo, 'temp-secret.txt'));
+    await runGit(sideRepo, ['add', '-A']);
+    await runGit(sideRepo, ['commit', '-m', 'remove secret before merge']);
+    await runGit(sideRepo, ['checkout', 'main']);
+    writeFileSync(join(sideRepo, 'main-clean.txt'), 'clean main change\n', 'utf8');
+    await runGit(sideRepo, ['add', 'main-clean.txt']);
+    await runGit(sideRepo, ['commit', '-m', 'main work']);
+    await runGit(sideRepo, ['merge', '--no-ff', 'side-secret', '-m', 'merge side-secret']);
+
+    const sideBundle = join(root, 'side.bundle');
+    await expect(
+      createGitBundle(sideRepo, { outFile: sideBundle, revRange: 'HEAD' }),
+    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
+    expect(existsSync(sideBundle)).toBe(false);
+
+    // 2. Binary/NUL-byte secret added and deleted on a merged side branch
+    const binSideRepo = join(root, 'bin-side-repo');
+    mkdirSync(binSideRepo, { recursive: true });
+    await initRepo(binSideRepo);
+    await runGit(binSideRepo, ['checkout', '-b', 'bin-side']);
+    writeFileSync(join(binSideRepo, 'blob.bin'), Buffer.concat([Buffer.from([0x00, 0x01, 0x00]), Buffer.from(syntheticGhToken, 'utf8'), Buffer.from([0x00])]));
+    await runGit(binSideRepo, ['add', 'blob.bin']);
+    await runGit(binSideRepo, ['commit', '-m', 'add binary secret']);
+    rmSync(join(binSideRepo, 'blob.bin'));
+    await runGit(binSideRepo, ['add', '-A']);
+    await runGit(binSideRepo, ['commit', '-m', 'delete binary secret']);
+    await runGit(binSideRepo, ['checkout', 'main']);
+    await runGit(binSideRepo, ['merge', '--no-ff', 'bin-side', '-m', 'merge bin-side']);
+    const binSideBundle = join(root, 'bin-side.bundle');
+    await expect(
+      createGitBundle(binSideRepo, { outFile: binSideBundle, revRange: 'HEAD' }),
+    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
+    expect(existsSync(binSideBundle)).toBe(false);
+
+    // 3. Annotated tag object containing a secret in tag message
+    const tagRepo = join(root, 'tag-repo');
+    mkdirSync(tagRepo, { recursive: true });
+    await initRepo(tagRepo);
+    await runGit(tagRepo, ['tag', '-a', 'v-secret-tag', '-m', `release tag ${syntheticGhToken}`, 'HEAD']);
+    const tagBundle = join(root, 'tag.bundle');
+    await expect(
+      createGitBundle(tagRepo, { outFile: tagBundle, revRange: 'v-secret-tag' }),
+    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
+    expect(existsSync(tagBundle)).toBe(false);
+
+    // 4. Symlink blob whose target embeds a secret
+    const symRepo = join(root, 'sym-repo');
+    mkdirSync(symRepo, { recursive: true });
+    await initRepo(symRepo);
+    symlinkSync(`/tmp/nonexistent/${syntheticGhToken}/target`, join(symRepo, 'secret-link'));
+    await runGit(symRepo, ['add', 'secret-link']);
+    await runGit(symRepo, ['commit', '-m', 'add symlink with secret target']);
+    const symBundle = join(root, 'sym.bundle');
+    await expect(
+      createGitBundle(symRepo, { outFile: symBundle, revRange: 'HEAD' }),
+    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
+    expect(existsSync(symBundle)).toBe(false);
+
+    // 5. Bounded maxScanObjects fails closed
+    const cleanRepo = join(root, 'clean-bound-repo');
+    mkdirSync(cleanRepo, { recursive: true });
+    await initRepo(cleanRepo);
+    await expect(
+      createGitBundle(cleanRepo, { outFile: join(root, 'bound.bundle'), revRange: 'HEAD', maxScanObjects: 1 }),
+    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
+
+    // 6. Dangling symlink at bundle outFile MUST be rejected without creating target
+    const danglingTarget = join(root, 'outside-dangling.bundle');
+    const danglingLink = join(root, 'dangling-out.bundle');
+    symlinkSync(danglingTarget, danglingLink);
+    await expect(
+      createGitBundle(cleanRepo, { outFile: danglingLink, revRange: 'HEAD' }),
+    ).rejects.toThrow(/non-regular bundle output path/i);
+    expect(existsSync(danglingTarget)).toBe(false);
+
+    // 7. Dangling symlink committed in repo worktree MUST be rejected by materializeHandoffWorktree
+    //    for both patches traversing a dangling symlink directory AND untrackedFiles targeting a dangling symlink!
+    const dangRepo = join(root, 'dangling-wt-repo');
+    const dataDir = join(root, 'dangling-data');
+    mkdirSync(dangRepo, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    await initRepo(dangRepo);
+    symlinkSync(join(root, 'nonexistent-outside-dir'), join(dangRepo, 'dangling-dir'));
+    symlinkSync(join(root, 'nonexistent-outside-file.txt'), join(dangRepo, 'dangling-file.txt'));
+    await runGit(dangRepo, ['add', 'dangling-dir', 'dangling-file.txt']);
+    await runGit(dangRepo, ['commit', '-m', 'add dangling symlinks']);
+
+    const { createHash } = await import('node:crypto');
+    const payload = Buffer.from('escape attempt\n', 'utf8');
+    const payloadSha = createHash('sha256').update(payload).digest('hex');
+
+    await expect(
+      materializeHandoffWorktree(dangRepo, dataDir, 'dangling-dir-untracked', {
+        untrackedFiles: [{
+          path: 'dangling-dir/pwn.txt',
+          sha256: payloadSha,
+          sizeBytes: payload.byteLength,
+          contentBase64: payload.toString('base64'),
+          mode: 0o644,
+        }],
+      }),
+    ).rejects.toBeInstanceOf(HandoffPatchRejectedError);
+
+    await expect(
+      materializeHandoffWorktree(dangRepo, dataDir, 'dangling-leaf-untracked', {
+        untrackedFiles: [{
+          path: 'dangling-file.txt',
+          sha256: payloadSha,
+          sizeBytes: payload.byteLength,
+          contentBase64: payload.toString('base64'),
+          mode: 0o644,
+        }],
+      }),
+    ).rejects.toBeInstanceOf(HandoffPatchRejectedError);
+
+    const danglingDirPatch = [
+      'diff --git a/dangling-dir/pwn.txt b/dangling-dir/pwn.txt',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/dangling-dir/pwn.txt',
+      '@@ -0,0 +1 @@',
+      '+pwned',
+    ].join('\n');
+    await expect(
+      materializeHandoffWorktree(dangRepo, dataDir, 'dangling-dir-patch', {
+        workingTreePatch: danglingDirPatch,
+      }),
+    ).rejects.toBeInstanceOf(HandoffPatchRejectedError);
+  });
 });

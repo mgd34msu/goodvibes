@@ -255,17 +255,23 @@ const FORBIDDEN_SYSTEM_ROOTS_LOWER: ReadonlySet<string> = new Set(
 
 const FORBIDDEN_SYSTEM_PREFIXES_LOWER: readonly string[] = FORBIDDEN_SYSTEM_PREFIXES.map((p) => p.toLowerCase());
 
-const WINDOWS_FORBIDDEN_ROOT_RE = /^(?:[a-z]:\/?|[a-z]:\/users|\\\\[?.]\\.*|\\\\[^\\/]+(?:\\[^\\/]+)?\\?)$/i;
+const WINDOWS_FORBIDDEN_ROOT_RE = /^(?:[a-z]:\/?|[a-z]:\/users|(?:\\\\|\/\/)[?.][\\/].*|(?:\\\\|\/\/)[^\\/]+(?:[\\/][^\\/]+)?[\\/]?)$/i;
 const WINDOWS_FORBIDDEN_SUBTREE_RE = /^[a-z]:\/(?:windows|program files(?: \(x86\))?|programdata|system volume information|recovery|\$recycle\.bin)(?:\/|$)/i;
 
 export function isWindowsStylePath(candidate: string): boolean {
-  return /^[a-zA-Z]:(?:[\\/]|$)/.test(candidate) || /^\\\\/.test(candidate);
+  return (
+    /^[a-zA-Z]:(?:[\\/]|$)/.test(candidate)
+    || /^\\\\/.test(candidate)
+    || /^\/\/[?.]\//.test(candidate)
+    || /^\/\/[^/]+\/[^/]/.test(candidate)
+  );
 }
 
 export function matchesForbiddenSystemPath(candidate: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
   const trimmed = candidate.trim();
   if (isWindowsStylePath(trimmed)) {
-    const winForward = trimmed.startsWith('\\\\')
+    const isUncOrDevice = trimmed.startsWith('\\\\') || trimmed.startsWith('//');
+    const winForward = isUncOrDevice
       ? trimmed.replace(/[\\/]+$/, '')
       : stripTrailingSeparators(trimmed).replace(/\\/g, '/');
     if (WINDOWS_FORBIDDEN_ROOT_RE.test(winForward) || WINDOWS_FORBIDDEN_SUBTREE_RE.test(winForward)) {

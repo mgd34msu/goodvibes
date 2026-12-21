@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import {
   assertSafePublicHttpUrl,
   assertSafePublicHttpsUrl,
@@ -64,9 +64,9 @@ export function verifyWhatsAppChallenge(params: {
   if (!expected || isUnresolvedSecretValue(expected)) return null;
   const token = params.token?.trim();
   if (params.mode !== 'subscribe' || !token || !params.challenge) return null;
-  const a = Buffer.from(token, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+  const a = createHash('sha256').update(token, 'utf8').digest();
+  const b = createHash('sha256').update(expected, 'utf8').digest();
+  if (!timingSafeEqual(a, b)) return null;
   return params.challenge;
 }
 

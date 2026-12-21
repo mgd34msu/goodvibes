@@ -1,6 +1,6 @@
 import { unrefTimer } from '@goodvibes/contracts';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '@goodvibes/mod-remote-access';
-import { redactExportText } from '@goodvibes/redaction';
+import { redactExportText, redactLocalText } from '@goodvibes/redaction';
 import {
   getPrincipalRedactionContext,
   isPeerPrincipal,
@@ -415,7 +415,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
         ),
       );
     }
-    if (principal.kind === 'user' && principal.role !== 'admin') {
+    if (principal.kind === 'user' && (principal.role !== 'admin' || principal.workspaceIds !== undefined)) {
       return withPanelHtmlSandbox(
         Response.json(
           { ok: false, code: 'FORBIDDEN', message: `User role "${principal.role}" cannot access plugin panel HTML.` },
@@ -509,7 +509,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
 
     const safeHtml = isRestrictedDevicePrincipal(principal)
       ? redactExportText(rawUiHtml, getPrincipalRedactionContext(principal))
-      : rawUiHtml;
+      : redactLocalText(rawUiHtml, daemon.secretValuesProvider());
     return withPanelHtmlSandbox(
       new Response(safeHtml, {
         status: 200,

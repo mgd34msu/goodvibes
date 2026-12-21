@@ -6,6 +6,8 @@ import { redactLocalText } from '@goodvibes/redaction';
 import { assertNoUnconsumedSecretRefs } from '@goodvibes/tools-core';
 import {
   assertPrincipalCanAccessSession,
+  FORWARDING_HEADERS,
+  hasRelayedHeader,
   isAdminPrincipal,
   isLoopbackAddress,
   isLoopbackHostName,
@@ -561,7 +563,7 @@ export class McpUpstreamGateway {
         { status: 403 },
       );
     }
-    if (helpers.isRelayedContext) {
+    if (helpers.isRelayedContext || hasRelayedHeader(req.headers) || FORWARDING_HEADERS.some((h) => req.headers.has(h))) {
       return Response.json(
         { ok: false, code: 'FORBIDDEN', message: 'Upstream MCP gateway is loopback-only and forbidden over relay' },
         { status: 403 },
@@ -763,17 +765,23 @@ export class McpUpstreamGateway {
     const explicitSessionId = helpers.url.searchParams.get('sessionId')?.trim() || undefined;
     if (explicitSessionId) {
       const targetSess = this.daemon.sink.getSession(explicitSessionId);
-      if (targetSess) {
-        try {
-          assertPrincipalCanAccessSession(principal, targetSess, 'open MCP App for session');
-        } catch (err) {
-          return helpers.withCors(
-            Response.json(
-              { ok: false, code: 'FORBIDDEN', message: err instanceof Error ? err.message : 'Forbidden' },
-              { status: 403 },
-            ),
-          );
-        }
+      if (!targetSess) {
+        return helpers.withCors(
+          Response.json(
+            { ok: false, code: 'NOT_FOUND', message: `Session not found: ${explicitSessionId}` },
+            { status: 404 },
+          ),
+        );
+      }
+      try {
+        assertPrincipalCanAccessSession(principal, targetSess, 'open MCP App for session');
+      } catch (err) {
+        return helpers.withCors(
+          Response.json(
+            { ok: false, code: 'FORBIDDEN', message: err instanceof Error ? err.message : 'Forbidden' },
+            { status: 403 },
+          ),
+        );
       }
     }
     const sessionId = explicitSessionId || 'mcp-apps';

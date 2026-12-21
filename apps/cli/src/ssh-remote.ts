@@ -1409,7 +1409,9 @@ export class SshToolShimClient {
         ? { ...params, env: sanitizeRemoteEnv(params['env'] as Record<string, string | undefined>) }
         : params;
     const callTimeout =
-      tool === 'exec' && typeof safeParams['timeoutMs'] === 'number' && Number.isFinite(safeParams['timeoutMs'])
+      (tool === 'exec' || tool === 'pty_write' || tool === 'pty_read')
+      && typeof safeParams['timeoutMs'] === 'number'
+      && Number.isFinite(safeParams['timeoutMs'])
         ? Math.min(610_000, Math.max(5_000, safeParams['timeoutMs'] + 5_000))
         : undefined;
     const result = await this.callRaw(tool, safeParams, callTimeout, signal);

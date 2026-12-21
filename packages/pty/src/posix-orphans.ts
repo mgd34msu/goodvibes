@@ -172,7 +172,7 @@ export function wrapPipeFallbackWithSetsid(
   const setsidBin = Bun.which('setsid');
   if (setsidBin) {
     return {
-      argv: process.platform === 'linux' ? [setsidBin, '--', ...spawnArgv] : [setsidBin, ...spawnArgv],
+      argv: process.platform === 'linux' ? [setsidBin, '-w', '--', ...spawnArgv] : [setsidBin, ...spawnArgv],
       isolatedSession: true,
     };
   }

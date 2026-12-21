@@ -19,7 +19,7 @@ import {
   type ToolExecutionContext,
   type ToolRegistry,
 } from '../index.ts';
-import { resolveWorkspaceRoots } from '../multi-workspace.ts';
+import { resolveContainedWorkspaceBinds, resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 
 // ---------------------------------------------------------------------------
@@ -612,14 +612,15 @@ export class PythonPtcKernelManager {
       return { ok: false, error: containment.blockedError };
     }
 
+    const binds = resolveContainedWorkspaceBinds(ctx, safeWorkspace, wsRoots);
     const desiredPosture: PythonPtcSecurityPosture = {
       backend: this.remoteSandbox ? 'remote-sandbox' : 'local-contained',
       requireBoundary: containment.requireBoundary,
       isolateNetwork: containment.isolateNetwork,
       workspaceRoot: safeWorkspace,
-      extraRwBindsKey: JSON.stringify([...wsRoots.extraRwBinds].sort()),
-      extraRoBindsKey: JSON.stringify([...wsRoots.extraRoBinds].sort()),
-      primaryReadOnly: wsRoots.primaryReadOnly,
+      extraRwBindsKey: JSON.stringify([...binds.extraRwBinds].sort()),
+      extraRoBindsKey: JSON.stringify([...binds.extraRoBinds].sort()),
+      primaryReadOnly: binds.readOnlyCwd,
     };
 
     const existing = this.sessions.get(ctx.sessionId);
@@ -636,8 +637,8 @@ export class PythonPtcKernelManager {
       const remoteHandle = await this.remoteSandbox.createSession({
         sessionId: ctx.sessionId,
         cwd: safeWorkspace,
-        ...(wsRoots.extraRwBinds.length > 0 ? { extraRwBinds: wsRoots.extraRwBinds } : {}),
-        ...(wsRoots.extraRoBinds.length > 0 ? { extraRoBinds: wsRoots.extraRoBinds } : {}),
+        ...(binds.extraRwBinds.length > 0 ? { extraRwBinds: binds.extraRwBinds } : {}),
+        ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
         isolateNetwork: containment.isolateNetwork,
         signal: ctx.signal,
       });
@@ -668,8 +669,9 @@ export class PythonPtcKernelManager {
     try {
       handle = this.spawnProcess([this.pythonBin, '-I', '-u', '-c', PYTHON_PTC_KERNEL_BOOTSTRAP], {
         cwd: safeWorkspace,
-        ...(wsRoots.extraRwBinds.length > 0 ? { extraRwBinds: wsRoots.extraRwBinds } : {}),
-        ...(wsRoots.extraRoBinds.length > 0 ? { extraRoBinds: wsRoots.extraRoBinds } : {}),
+        ...(binds.extraRwBinds.length > 0 ? { extraRwBinds: binds.extraRwBinds } : {}),
+        ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
+        ...(binds.readOnlyCwd ? { readOnlyCwd: true } : {}),
         sandboxPolicy: 'contain',
         boundary: containment.requireBoundary ? 'required' : 'host-allowed',
         isolateNetwork: containment.isolateNetwork,
@@ -1179,11 +1181,30 @@ export class PythonPtcKernelManager {
       '  except Exception as exc:',
       '    ok = False',
       '    error_text = "".join(traceback.format_exception_only(type(exc), exc)).strip() or str(exc)',
-      'persisted = {k: v for k, v in ns.items() if not k.startswith("__") and k not in ("call_tool", "tools") and isinstance(v, (type(None), bool, int, float, str, list, dict))}',
+      'persisted = {}',
+      'for _pk, _pv in ns.items():',
+      '  if not isinstance(_pk, str) or _pk.startswith("__") or _pk in ("call_tool", "tools"):',
+      '    continue',
+      '  if not isinstance(_pv, (type(None), bool, int, float, str, list, dict)):',
+      '    continue',
+      '  try:',
+      '    json.dumps(_pv, allow_nan=False)',
+      '  except Exception:',
+      '    continue',
+      '  persisted[_pk] = _pv',
       'tmp_path = state_path + ".tmp." + str(os.getpid())',
-      'with open(tmp_path, "w", encoding="utf-8") as _tf:',
-      '  json.dump(persisted, _tf)',
-      'os.replace(tmp_path, state_path)',
+      'try:',
+      '  with open(tmp_path, "w", encoding="utf-8") as _tf:',
+      '    json.dump(persisted, _tf, allow_nan=False)',
+      '  os.replace(tmp_path, state_path)',
+      'except Exception:',
+      '  pass',
+      'finally:',
+      '  try:',
+      '    if os.path.exists(tmp_path):',
+      '      os.unlink(tmp_path)',
+      '  except Exception:',
+      '    pass',
       'payload = {"ok": ok, "stdout": stdout_buf.getvalue(), "stderr": stderr_buf.getvalue()}',
       'if ok and result_val is not None: payload["result"] = _to_jsonable(result_val)',
       'if not ok: payload["error"] = error_text or "Remote Python execution failed"',
@@ -1299,6 +1320,7 @@ export class PythonPtcKernelManager {
     }
 
     const wsRoots = resolveWorkspaceRoots(ctx);
+    const containment = resolveToolContainment(ctx);
     const activity = tool.describeActivity(parsed.data, {
       sessionId: ctx.sessionId,
       workspaceRoot: ctx.workspaceRoot,
@@ -1318,7 +1340,7 @@ export class PythonPtcKernelManager {
       ...(activity.command !== undefined ? { command: activity.command } : {}),
       ...(activity.targetPaths !== undefined ? { targetPaths: activity.targetPaths } : {}),
       rawInput: args,
-      sandboxed: true,
+      sandboxed: containment.hasOsContainment,
       mode,
       signal: ctx.signal,
     };

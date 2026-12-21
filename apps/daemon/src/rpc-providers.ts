@@ -41,7 +41,7 @@ import {
 import {
   bindDualStackLoopbackCallbackServer,
   getPrincipalRedactionContext,
-  isPeerPrincipal,
+  isAdminPrincipal, isPeerPrincipal,
   isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
   redactRpcOutputForPrincipal,
@@ -973,7 +973,7 @@ export function registerProviderRpcs(
 
   const assertPluginSurfaceCaller = (action: string): ReturnType<typeof requestPrincipalStorage.getStore> => {
     const caller = requestPrincipalStorage.getStore();
-    if (isPeerPrincipal(caller) || isSessionScopedPrincipal(caller)) {
+    if (isPeerPrincipal(caller) || isSessionScopedPrincipal(caller) || (caller?.kind === 'user' && !isAdminPrincipal(caller))) {
       throw new Error(`Forbidden: peer-link and single-session principals cannot ${action}.`);
     }
     return caller;
@@ -1093,7 +1093,7 @@ export function registerProviderRpcs(
       const accessLevel: 'public' | 'authenticated' | 'operator' | 'internal' =
         rpcTransport === 'internal' && !caller
           ? 'internal'
-          : caller?.kind === 'owner' || (caller?.kind === 'device' && caller.scopes.includes('admin')) || (caller?.kind === 'user' && caller.role === 'admin')
+          : isAdminPrincipal(caller)
             ? 'operator'
             : caller
               ? 'authenticated'
@@ -1353,7 +1353,7 @@ export function registerProviderRpcs(
       const caller = requestPrincipalStorage.getStore();
       const isRestrictedDevice =
         caller?.kind === 'guest'
-        || (caller?.kind === 'user' && caller.role !== 'admin')
+        || (caller?.kind === 'user' && !isAdminPrincipal(caller))
         || (caller?.kind === 'device' && !caller.scopes.includes('admin') && !caller.scopes.includes('network'));
       if (Array.isArray(p?.extraEndpoints) && p.extraEndpoints.length > 0 && isRestrictedDevice) {
         throw new Error('Forbidden: providers.discoverLocal with extraEndpoints requires owner, admin, or network scope');

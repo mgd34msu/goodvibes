@@ -795,4 +795,173 @@ describe('Encrypted Home Backup & Import', () => {
       gdb.close();
     }
   });
+
+  test('force restore forwards platform/env to asyncKeychainRunner and fails closed when secrets.key.meta exists without a keychain runner', async () => {
+    const srcHome = makePrivateTempDir('gv-bk-kc-runner-src-');
+    const outDir = makePrivateTempDir('gv-bk-kc-runner-out-');
+    const dstHome = makePrivateTempDir('gv-bk-kc-runner-dst-');
+    const outFile = join(outDir, 'kc-runner.gvbackup');
+    const passphrase = 'kc-runner-passphrase';
+
+    const srcDb = new Database(join(srcHome, 'goodvibes.db'));
+    srcDb.exec('CREATE TABLE runtime_meta (key TEXT PRIMARY KEY, value_int INTEGER NOT NULL, updated_at INTEGER NOT NULL);');
+    srcDb.close();
+
+    await exportEncryptedHomeBackup({
+      dataDir: srcHome,
+      outFile,
+      passphrase,
+      secretsStoreOptions: { keyStorage: 'file' },
+      kdfN: TEST_KDF_N,
+    });
+
+    // Seed dstHome with a keychain-backed vault metadata file
+    writeFileSync(
+      join(dstHome, 'secrets.key.meta'),
+      JSON.stringify({ version: 1, storage: 'keychain', backend: 'macos-keychain', fingerprint: '0123456789abcdef', updatedAt: Date.now() }),
+    );
+
+    // 1. Without a keychain runner/backend and without explicit keyStorage:'file', force restore MUST fail closed!
+    await expect(
+      importEncryptedHomeBackup({
+        inFile: outFile,
+        targetDir: dstHome,
+        passphrase,
+        mode: 'migrate',
+        force: true,
+      }),
+    ).rejects.toThrow(/keychain-backed vault/i);
+    expect(existsSync(join(dstHome, 'secrets.key.meta'))).toBe(true);
+
+    // 2. With asyncKeychainRunner + custom platform:'darwin' + custom env, force restore invokes security delete-generic-password
+    const invokedArgvs: Array<{ argv: readonly string[]; env?: Readonly<Record<string, string | undefined>> | undefined }> = [];
+    const customEnv = { CUSTOM_KC_ENV: '1', HOME: dstHome };
+    await importEncryptedHomeBackup({
+      inFile: outFile,
+      targetDir: dstHome,
+      passphrase,
+      mode: 'migrate',
+      force: true,
+      secretsStoreOptions: {
+        platform: 'darwin',
+        env: customEnv,
+        asyncKeychainRunner: async (argv) => {
+          invokedArgvs.push({ argv, env: customEnv });
+          return { exitCode: 0, stdout: '/usr/bin/security\n', stderr: '' };
+        },
+      },
+    });
+    expect(
+      invokedArgvs.some((call) => call.argv[0] === 'security' && call.argv[1] === 'delete-generic-password'),
+    ).toBe(true);
+    expect(existsSync(join(dstHome, 'secrets.key.meta'))).toBe(false);
+  });
+
+  test('clone mode clears mod_peer_links, mod_share_links, daemon_phone_commands, mod_ci_continuations, mod_cloudflare_*, mod_cluster_* tables and all goodvibes_cloudflare_* vault tokens, while migrate mode preserves them', async () => {
+    const srcHome = makePrivateTempDir('gv-bk-clone-all-src-');
+    const outDir = makePrivateTempDir('gv-bk-clone-all-out-');
+    const dstClone = makePrivateTempDir('gv-bk-clone-all-dst-');
+    const dstMigrate = makePrivateTempDir('gv-bk-migrate-all-dst-');
+    const outFile = join(outDir, 'all-host-bound.gvbackup');
+    const passphrase = 'clone-all-host-bound-passphrase';
+
+    const hostTables = [
+      'mod_peer_links',
+      'mod_share_links',
+      'daemon_phone_commands',
+      'mod_ci_continuations',
+      'mod_cloudflare_tunnels',
+      'mod_cloudflare_state',
+      'mod_cluster_nodes',
+      'mod_cluster_meta',
+      'mod_cluster_authority',
+      'mod_cluster_job_leases',
+      'mod_cluster_fencing_tokens',
+      'mod_cluster_config_replica',
+      'mod_cluster_config_held',
+      'mod_cluster_secret_revisions',
+    ] as const;
+
+    const srcDb = new Database(join(srcHome, 'goodvibes.db'));
+    for (const tbl of hostTables) {
+      srcDb.exec(`CREATE TABLE ${tbl} (id TEXT PRIMARY KEY, token_hash TEXT);`);
+      srcDb.exec(`INSERT INTO ${tbl} (id, token_hash) VALUES ('row1', 'hash1');`);
+    }
+    srcDb.close();
+
+    const store = new EncryptedSecretsStore(srcHome, { keyStorage: 'file' });
+    const openaiVal = ['user', 'openai', 'val', '2'].join('_');
+    store.set('OPENAI_API_KEY', openaiVal, 'daemon-needed');
+    store.set('GOODVIBES_CLOUDFLARE_OPERATIONAL_TOKEN', 'cf-op-tok', 'daemon-needed');
+    store.set('GOODVIBES_CLOUDFLARE_ACCESS_SERVICE_TOKEN', 'cf-access-tok', 'daemon-needed');
+    store.set('GOODVIBES_CLOUDFLARE_WORKER_TOKEN', 'cf-worker-tok', 'daemon-needed');
+    store.set('GOODVIBES_CLOUDFLARE_OPERATOR_TOKEN', 'cf-operator-tok', 'daemon-needed');
+    store.dispose();
+
+    await exportEncryptedHomeBackup({
+      dataDir: srcHome,
+      outFile,
+      passphrase,
+      secretsStoreOptions: { keyStorage: 'file' },
+      kdfN: TEST_KDF_N,
+    });
+
+    // Clone mode clears ALL host-bound tables and strips ALL 4 Cloudflare tokens
+    const cloneRes = await importEncryptedHomeBackup({
+      inFile: outFile,
+      targetDir: dstClone,
+      passphrase,
+      mode: 'clone',
+      keyStorage: 'file',
+    });
+    expect(cloneRes.clearedHostBoundTables).toEqual(expect.arrayContaining([...hostTables]));
+    expect(cloneRes.secretsImported).toBe(1);
+    expect(cloneRes.strippedHostBoundVaultKeys).toEqual(
+      expect.arrayContaining([
+        'GOODVIBES_CLOUDFLARE_OPERATIONAL_TOKEN',
+        'GOODVIBES_CLOUDFLARE_ACCESS_SERVICE_TOKEN',
+        'GOODVIBES_CLOUDFLARE_WORKER_TOKEN',
+        'GOODVIBES_CLOUDFLARE_OPERATOR_TOKEN',
+      ]),
+    );
+    const cloneDb = new Database(join(dstClone, 'goodvibes.db'));
+    try {
+      for (const tbl of hostTables) {
+        const cnt = cloneDb.query<{ c: number }, []>(`SELECT COUNT(*) AS c FROM ${tbl}`).get()?.c;
+        expect(cnt, `clone mode must clear ${tbl}`).toBe(0);
+      }
+    } finally {
+      cloneDb.close();
+    }
+    const clonedStore = await EncryptedSecretsStore.open(dstClone, { keyStorage: 'file' });
+    try {
+      expect(clonedStore.get('OPENAI_API_KEY')).toBe(openaiVal);
+      expect(clonedStore.has('GOODVIBES_CLOUDFLARE_OPERATIONAL_TOKEN')).toBe(false);
+      expect(clonedStore.has('GOODVIBES_CLOUDFLARE_ACCESS_SERVICE_TOKEN')).toBe(false);
+      expect(clonedStore.has('GOODVIBES_CLOUDFLARE_WORKER_TOKEN')).toBe(false);
+      expect(clonedStore.has('GOODVIBES_CLOUDFLARE_OPERATOR_TOKEN')).toBe(false);
+    } finally {
+      clonedStore.dispose();
+    }
+
+    // Migrate mode preserves ALL host-bound tables and all 5 vault keys
+    const migrateRes = await importEncryptedHomeBackup({
+      inFile: outFile,
+      targetDir: dstMigrate,
+      passphrase,
+      mode: 'migrate',
+      keyStorage: 'file',
+    });
+    expect(migrateRes.clearedHostBoundTables).toEqual([]);
+    expect(migrateRes.secretsImported).toBe(5);
+    const migDb = new Database(join(dstMigrate, 'goodvibes.db'));
+    try {
+      for (const tbl of hostTables) {
+        const cnt = migDb.query<{ c: number }, []>(`SELECT COUNT(*) AS c FROM ${tbl}`).get()?.c;
+        expect(cnt, `migrate mode must preserve ${tbl}`).toBe(1);
+      }
+    } finally {
+      migDb.close();
+    }
+  });
 });

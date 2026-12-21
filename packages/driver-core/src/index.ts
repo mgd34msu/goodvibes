@@ -1,8 +1,7 @@
-import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { isAbsolute, resolve, sep } from 'node:path';
 import type { AttachmentRecord, DriverId, DriverStatusRecord, PermissionMode, ReasoningEffort, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
-import type { SpawnSandboxPolicy } from '@goodvibes/sandbox';
+import { resolvePathThroughSymlinks, type SpawnSandboxPolicy } from '@goodvibes/sandbox';
 import { redactLocalText } from '@goodvibes/redaction';
 import type { DriverMcpServerSpec } from './env.ts';
 export { redactLocalText };
@@ -652,10 +651,22 @@ export function normalizeAdditionalWorkspaceRoots(
   return out;
 }
 
-function canonicalizeBindRootBestEffort(rawPath: string): string {
-  const abs = resolve(rawPath);
+function joinRawBindPath(baseDir: string, rawPath: string): string {
+  if (!rawPath) return baseDir;
+  if (isAbsolute(rawPath)) return rawPath;
+  if (baseDir.endsWith('/') || (process.platform === 'win32' && baseDir.endsWith('\\'))) {
+    return `${baseDir}${rawPath}`;
+  }
+  return `${baseDir}${sep}${rawPath}`;
+}
+
+function canonicalizeBindRootBestEffort(rawPath: string, baseDir?: string): string {
+  const abs = baseDir ? resolve(baseDir, rawPath) : resolve(rawPath);
+  const uncollapsed = isAbsolute(rawPath)
+    ? rawPath
+    : (baseDir ? joinRawBindPath(resolve(baseDir), rawPath) : abs);
   try {
-    return realpathSync(abs);
+    return resolvePathThroughSymlinks(uncollapsed);
   } catch {
     return abs;
   }
@@ -676,10 +687,43 @@ function isBindPathAtOrInside(rootPath: string, candidatePath: string): boolean 
 }
 
 /**
+ * Return `true` when `candidatePath` equals or lies inside any entry of `roots`,
+ * comparing both lexical resolved paths and symlink/nearest-ancestor canonicalized paths
+ * (resolving relative paths against `baseDir` when provided).
+ */
+export function isPathWithinAnyBindRoot(
+  candidatePath: string,
+  roots: readonly string[] | undefined,
+  baseDir?: string,
+): boolean {
+  if (!roots || roots.length === 0) return false;
+  const trimmedCandidate = candidatePath.trim();
+  if (!trimmedCandidate) return false;
+  const candAbs = baseDir ? resolve(baseDir, trimmedCandidate) : resolve(trimmedCandidate);
+  const candCanon = canonicalizeBindRootBestEffort(trimmedCandidate, baseDir);
+  for (const rawRoot of roots) {
+    const trimmedRoot = typeof rawRoot === 'string' ? rawRoot.trim() : '';
+    if (!trimmedRoot) continue;
+    const rootAbs = baseDir ? resolve(baseDir, trimmedRoot) : resolve(trimmedRoot);
+    const rootCanon = canonicalizeBindRootBestEffort(trimmedRoot, baseDir);
+    if (
+      isBindPathAtOrInside(rootCanon, candCanon)
+      || isBindPathAtOrInside(rootAbs, candAbs)
+      || isBindPathAtOrInside(rootCanon, candAbs)
+      || isBindPathAtOrInside(rootAbs, candCanon)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Partition attached workspace roots into writable (`rwRoots`) vs read-only (`roRoots`)
  * sandbox binds for external CLI/ACP harnesses. Fail-closed:
  * - Rejects NUL bytes and leading-dash flag-injection paths across both lists.
- * - If `isReadOnlySession` is true (`plan` mode or non-owner turn), ALL attached roots go to `roRoots`.
+ * - If `isReadOnlySession` is true (`plan` mode or non-owner turn), primary `cwd` is marked
+ *   `primaryReadOnly: true` (and included in `roRoots`) and ALL attached roots go to `roRoots`.
  * - Any root equal to or nested inside any entry in `readOnlyWorkspaceRoots` goes to `roRoots` ONLY
  *   (never `rwRoots`), even if also present in `additionalWorkspaceRoots`.
  */
@@ -695,29 +739,29 @@ export function partitionWorkspaceBinds(
   readonly primaryReadOnly: boolean;
 } {
   const primary = resolve(cwd);
-  const primaryCanon = canonicalizeBindRootBestEffort(primary);
-  const validateRoot = (raw: string, label: string): string => {
+  const primaryCanon = canonicalizeBindRootBestEffort(cwd);
+  const validateRoot = (raw: string, label: string): { readonly trimmed: string; readonly abs: string } | null => {
     const trimmed = typeof raw === 'string' ? raw.trim() : '';
-    if (!trimmed) return '';
+    if (!trimmed) return null;
     if (trimmed.includes('\0')) {
       throw new Error(`Invalid ${label}: NUL byte not permitted`);
     }
     if (trimmed.startsWith('-')) {
       throw new Error(`Invalid ${label} "${trimmed}": path must not start with "-"`);
     }
-    return resolve(primary, trimmed);
+    return { trimmed, abs: resolve(primary, trimmed) };
   };
 
   const roList: Array<{ readonly abs: string; readonly canon: string }> = [];
   const seenRoKeys = new Set<string>();
   for (const rawRo of readOnlyWorkspaceRoots ?? []) {
-    const abs = validateRoot(rawRo, 'readOnlyWorkspaceRoot');
-    if (!abs) continue;
-    const canon = canonicalizeBindRootBestEffort(abs);
+    const validated = validateRoot(rawRo, 'readOnlyWorkspaceRoot');
+    if (!validated) continue;
+    const canon = canonicalizeBindRootBestEffort(validated.trimmed, primary);
     const key = normalizeBindCompare(canon);
     if (!seenRoKeys.has(key)) {
       seenRoKeys.add(key);
-      roList.push({ abs, canon });
+      roList.push({ abs: validated.abs, canon });
     }
   }
 
@@ -730,7 +774,7 @@ export function partitionWorkspaceBinds(
         || isBindPathAtOrInside(ro.abs, canon),
     );
 
-  const primaryReadOnly = isInsideRo(primary, primaryCanon);
+  const primaryReadOnly = isReadOnlySession || isInsideRo(primary, primaryCanon);
   const primaryKey = normalizeBindCompare(primaryCanon);
   const seenAdditional = new Set<string>([primaryKey]);
   const allAdditionalRoots: string[] = [];
@@ -738,17 +782,17 @@ export function partitionWorkspaceBinds(
   const roRoots: string[] = primaryReadOnly ? [primary] : [];
 
   for (const rawAdd of additionalWorkspaceRoots ?? []) {
-    const abs = validateRoot(rawAdd, 'additionalWorkspaceRoot');
-    if (!abs) continue;
-    const canon = canonicalizeBindRootBestEffort(abs);
+    const validated = validateRoot(rawAdd, 'additionalWorkspaceRoot');
+    if (!validated) continue;
+    const canon = canonicalizeBindRootBestEffort(validated.trimmed, primary);
     const key = normalizeBindCompare(canon);
     if (seenAdditional.has(key)) continue;
     seenAdditional.add(key);
-    allAdditionalRoots.push(abs);
-    if (isReadOnlySession || isInsideRo(abs, canon)) {
-      roRoots.push(abs);
+    allAdditionalRoots.push(validated.abs);
+    if (isReadOnlySession || isInsideRo(validated.abs, canon)) {
+      roRoots.push(validated.abs);
     } else {
-      rwRoots.push(abs);
+      rwRoots.push(validated.abs);
     }
   }
 

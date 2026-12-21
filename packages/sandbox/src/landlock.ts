@@ -10,6 +10,8 @@ import {
   escapesRelative,
   FORBIDDEN_SYSTEM_PREFIXES,
   FORBIDDEN_SYSTEM_ROOTS,
+  isPathAtOrInside,
+  isPathStrictlyInside,
   isProtectedCoverRoot,
   isV4GoodVibesWorktreePath,
   listGoodVibesProductHomes,
@@ -97,6 +99,7 @@ export function buildLandlockWrappedCommand(
     readonly privateTmpDir?: string | undefined;
     readonly extraRoBinds?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
+    readonly readOnlyCwd?: boolean | undefined;
     readonly homeDir?: string | undefined;
   },
 ): string[] {
@@ -284,14 +287,21 @@ export function buildLandlockWrappedCommand(
       }
     }
   }
+  const safeExtraRoPaths: string[] = [];
   for (const rawRo of options.extraRoBinds ?? []) {
-    if (!rawRo || !existsSync(rawRo)) continue;
+    if (!rawRo || !rawRo.trim()) continue;
     const absRo = resolve(rawRo);
     const realRo = resolveRealOrParent(rawRo);
     if (isSafeLandlockExtra(absRo, false) && isSafeLandlockExtra(realRo, false)) {
-      roSet.add(realRo);
+      safeExtraRoPaths.push(realRo);
+      if (existsSync(rawRo)) {
+        roSet.add(realRo);
+      }
     }
   }
+  const cwdIsReadOnly =
+    Boolean(options.readOnlyCwd)
+    || safeExtraRoPaths.some((ro) => isPathAtOrInside(realCwd, ro));
   // Keep existing write-only-denied toolchain/config paths readable in Landlock while strictly excluded from rwSet
   // and refusing forbidden system roots (`/proc`, `/sys`, `/run`, `/dev/shm`, `/tmp`, `/var/tmp`, foreign homes).
   for (const roToolchain of writeOnlyDeniedTargets) {
@@ -307,40 +317,121 @@ export function buildLandlockWrappedCommand(
   }
 
   const rwSet = new Set<string>();
-  const deniedInsideCwd = !isRealCwdGoodVibesWorktree
-    && expandedWriteDenied.some((d) => {
-      const rel = relative(realCwd, d);
-      return rel !== '' && !escapesRelative(rel);
-    });
-  if (deniedInsideCwd) {
-    // Landlock is strictly allowlist-only: if cwd is an ancestor of ~/.goodvibes or sensitive dotfiles
-    // (such as $HOME), grant RW only to immediate non-sensitive children strictly inside `realCwd`.
+  const rwExclusions = [...expandedWriteDenied, ...safeExtraRoPaths];
+  const isAtOrInsideAnyExclusion = (candidate: string, ignoreWorktreeDenied: boolean): boolean => {
+    if (safeExtraRoPaths.some((ro) => isPathAtOrInside(candidate, ro))) return true;
+    if (!ignoreWorktreeDenied && expandedWriteDenied.some((d) => isPathAtOrInside(candidate, d))) return true;
+    return false;
+  };
+  const hasStrictExclusionInside = (rootDir: string, ignoreWorktreeDenied: boolean): boolean => {
+    if (safeExtraRoPaths.some((ro) => isPathStrictlyInside(ro, rootDir))) return true;
+    if (
+      !ignoreWorktreeDenied
+      && expandedWriteDenied.some((d) => isPathStrictlyInside(d, rootDir))
+    ) {
+      return true;
+    }
+    return false;
+  };
+  const grantRwExcludingSubtrees = (
+    rootDir: string,
+    ignoreWorktreeDenied: boolean,
+    depthRemaining = 6,
+  ): void => {
+    if (isAtOrInsideAnyExclusion(rootDir, ignoreWorktreeDenied)) {
+      return;
+    }
+    if (!hasStrictExclusionInside(rootDir, ignoreWorktreeDenied)) {
+      rwSet.add(rootDir);
+      return;
+    }
+    if (depthRemaining <= 0) {
+      // Fail closed: never grant union-additive RW to a root that still contains excluded subtrees.
+      return;
+    }
+    // Landlock rules are strictly union-additive along the path hierarchy: when a writable root
+    // contains a sensitive path or nested read-only root, grant RW only to non-excluded sibling
+    // subtrees (recursing down intermediate directories containing excluded descendants).
     let entries: string[] = [];
     try {
-      entries = readdirSync(realCwd);
+      entries = readdirSync(rootDir);
     } catch {
-      // Fail closed if directory cannot be enumerated
+      return;
     }
     for (const entry of entries) {
-      const child = join(realCwd, entry);
+      const child = join(rootDir, entry);
+      let childLstat: ReturnType<typeof lstatSync>;
+      try {
+        childLstat = lstatSync(child);
+      } catch {
+        continue;
+      }
       let childReal: string;
       try {
         childReal = resolveRealOrParent(child);
       } catch {
-        // Skip cyclic (ELOOP) or unreadable (EACCES) symlinks without aborting remaining children
         continue;
       }
-      const relToCwd = relative(realCwd, childReal);
-      if (!relToCwd || escapesRelative(relToCwd)) {
-        // Never grant RW to symlink targets outside `realCwd` or pointing back to `realCwd` itself
+      const relToRoot = relative(rootDir, childReal);
+      if (!relToRoot || escapesRelative(relToRoot)) {
+        // Never grant RW to symlink targets outside `rootDir` or pointing back to `rootDir` itself.
         continue;
       }
-      if (!overlapsWriteDenied(child) && !overlapsWriteDenied(childReal)) {
+      if (
+        isAtOrInsideAnyExclusion(child, ignoreWorktreeDenied)
+        || isAtOrInsideAnyExclusion(childReal, ignoreWorktreeDenied)
+      ) {
+        continue;
+      }
+      if (
+        hasStrictExclusionInside(child, ignoreWorktreeDenied)
+        || hasStrictExclusionInside(childReal, ignoreWorktreeDenied)
+      ) {
+        if (childLstat.isSymbolicLink() || !childLstat.isDirectory()) {
+          continue;
+        }
+        grantRwExcludingSubtrees(childReal, ignoreWorktreeDenied, depthRemaining - 1);
+      } else {
         rwSet.add(childReal);
       }
     }
+  };
+
+  if (cwdIsReadOnly) {
+    // Never add a read-only cwd to rwSet; grant RO access to realCwd (or its non-sensitive children if cwd contains denied targets).
+    const deniedStrictlyInsideCwd = !isRealCwdGoodVibesWorktree
+      && expandedDenied.some((d) => isPathStrictlyInside(d, realCwd));
+    if (!deniedStrictlyInsideCwd) {
+      roSet.add(realCwd);
+    } else {
+      let entries: string[] = [];
+      try {
+        entries = readdirSync(realCwd);
+      } catch {
+        entries = [];
+      }
+      for (const entry of entries) {
+        const child = join(realCwd, entry);
+        let childReal: string;
+        try {
+          childReal = resolveRealOrParent(child);
+        } catch {
+          continue;
+        }
+        const relToCwd = relative(realCwd, childReal);
+        if (!relToCwd || escapesRelative(relToCwd)) continue;
+        if (!overlapsDenied(child) && !overlapsDenied(childReal)) {
+          roSet.add(childReal);
+        }
+      }
+    }
   } else {
-    rwSet.add(realCwd);
+    grantRwExcludingSubtrees(realCwd, isRealCwdGoodVibesWorktree);
+    // When realCwd had only nested extraRoBinds excluded (no sensitive read-denied subtrees),
+    // keep realCwd readable so directory listings and reads inside realCwd succeed.
+    if (!rwSet.has(realCwd) && (isRealCwdGoodVibesWorktree || !expandedDenied.some((d) => isPathStrictlyInside(d, realCwd)))) {
+      roSet.add(realCwd);
+    }
   }
   const effectiveTmp = options.privateTmpDir?.trim()
     ? options.privateTmpDir.trim()
@@ -355,8 +446,16 @@ export function buildLandlockWrappedCommand(
     if (!rawRw || !existsSync(rawRw)) continue;
     const absRw = resolve(rawRw);
     const realRw = resolveRealOrParent(rawRw);
-    if (isSafeLandlockExtra(absRw, true) && isSafeLandlockExtra(realRw, true)) {
-      rwSet.add(realRw);
+    if (!isSafeLandlockExtra(absRw, true) || !isSafeLandlockExtra(realRw, true)) continue;
+    if (
+      rwExclusions.some((ex) => isPathAtOrInside(realRw, ex))
+      || (cwdIsReadOnly && isPathAtOrInside(realRw, realCwd))
+    ) {
+      continue;
+    }
+    grantRwExcludingSubtrees(realRw, false);
+    if (!rwSet.has(realRw) && !expandedDenied.some((d) => isPathStrictlyInside(d, realRw))) {
+      roSet.add(realRw);
     }
   }
 

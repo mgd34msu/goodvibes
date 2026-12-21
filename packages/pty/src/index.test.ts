@@ -10,6 +10,7 @@ import {
   sanitizeTerminalOutput,
   selectBsdSessionOrphansFromRows,
 } from './index.ts';
+import { wrapPipeFallbackWithSetsid } from './posix-orphans.ts';
 
 describe('pty', () => {
   test('spawns interactive shell, captures output events, resizes, and terminates cleanly', async () => {
@@ -953,5 +954,18 @@ describe('pty', () => {
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
+  });
+
+  test('wrapPipeFallbackWithSetsid passes -w to Linux setsid so parent waits for child exit', () => {
+    if (process.platform !== 'linux') return;
+    const setsidBin = Bun.which('setsid');
+    if (!setsidBin) return;
+    const wrapped = wrapPipeFallbackWithSetsid(['/bin/sh', '-c', 'echo hi'], false);
+    expect(wrapped.isolatedSession).toBe(true);
+    expect(wrapped.argv).toEqual([setsidBin, '-w', '--', '/bin/sh', '-c', 'echo hi']);
+
+    const bwrapBypass = wrapPipeFallbackWithSetsid(['/bin/sh'], true);
+    expect(bwrapBypass.isolatedSession).toBe(false);
+    expect(bwrapBypass.argv).toEqual(['/bin/sh']);
   });
 });

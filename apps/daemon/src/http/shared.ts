@@ -93,7 +93,7 @@ export function authorizeModuleHttpRouteDeviceScopes(
     return `Forbidden: guest share "${principal.shareId}" cannot access module HTTP route ${route.method} ${route.path}`;
   }
   if (principal.kind === 'user') {
-    if (principal.role === 'admin') return null;
+    if (principal.role === 'admin' && principal.workspaceIds === undefined) return null;
     return `Forbidden: user "${principal.userId}" (role="${principal.role}") cannot access device module HTTP route ${route.method} ${route.path}`;
   }
   const required = route.requiredScopes;

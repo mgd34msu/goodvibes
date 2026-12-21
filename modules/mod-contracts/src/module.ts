@@ -60,6 +60,7 @@ export function createContractsModule(
     readonly isAdminCaller?: (() => boolean) | undefined;
     readonly isPeerCaller?: (() => boolean) | undefined;
     readonly allowWorktreeProvisioning?: (() => boolean) | undefined;
+    readonly shouldStripHostPaths?: (() => boolean) | undefined;
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     readonly hasDecisionId?: ((id: string) => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
@@ -80,6 +81,11 @@ export function createContractsModule(
     options?.isPeerCaller
       ? options.isPeerCaller()
       : (options?.allowWorktreeProvisioning !== undefined && !options.allowWorktreeProvisioning());
+  const shouldStripPaths = (): boolean =>
+    isPeer()
+    || Boolean(options?.shouldStripHostPaths?.())
+    || (options?.allowWorktreeProvisioning !== undefined && !options.allowWorktreeProvisioning())
+    || (options?.isAdminCaller !== undefined && !options.isAdminCaller());
   const getEngine = (): ContractEngine => {
     if (!engine) {
       engine = new ContractEngine(db, {
@@ -207,7 +213,7 @@ export function createContractsModule(
         handler: async (p) => {
           const contracts = assertActive().listContracts(p?.limit ?? 100);
           return {
-            contracts: isPeer()
+            contracts: shouldStripPaths()
               ? (redactValue(contracts, 'export') as WorkContractRecord[])
               : contracts,
           };
@@ -221,7 +227,7 @@ export function createContractsModule(
         handler: async (p) => {
           const d = assertActive().getContractDetail(p.contractId);
           if (!d) throw new Error(`Contract not found: ${p.contractId}`);
-          return isPeer() ? sanitizeContractDetailForPeer(d) : d;
+          return shouldStripPaths() ? sanitizeContractDetailForPeer(d) : d;
         },
       });
       ctx.registerRpc({
@@ -254,7 +260,7 @@ export function createContractsModule(
           const eng = assertActive();
           const checks = eng.listChecks(p.contractId, p.limit ?? 50);
           return {
-            checks: isPeer() ? (redactValue(checks, 'export') as ContractCheckReceipt[]) : checks,
+            checks: shouldStripPaths() ? (redactValue(checks, 'export') as ContractCheckReceipt[]) : checks,
             needsRecheckForPolicy: eng.needsRecheckForPolicy(p.contractId),
           };
         },
@@ -267,7 +273,7 @@ export function createContractsModule(
         handler: async (p) => {
           const proofs = assertActive().listProofs(p.contractId, p.limit ?? 50);
           return {
-            proofs: isPeer() ? sanitizeProofsForPeer(proofs) : proofs,
+            proofs: shouldStripPaths() ? sanitizeProofsForPeer(proofs) : proofs,
           };
         },
       });
@@ -642,7 +648,7 @@ export function createContractsModule(
                 attemptId: preAttempt.id,
                 sessionId: spawned.sessionId,
                 label: cand.label,
-                ...(provisionedWorktree && !isPeer()
+                ...(provisionedWorktree && !shouldStripPaths()
                   ? { worktreePath: provisionedWorktree.worktreePath, branchName: provisionedWorktree.branchName }
                   : {}),
               });

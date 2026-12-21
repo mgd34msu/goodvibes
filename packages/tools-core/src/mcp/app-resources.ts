@@ -140,6 +140,7 @@ export function validateMcpResourceUri(
   };
   let decoded = rest;
   checkDecodedLayer(decoded);
+  let stabilized = false;
   for (let pass = 0; pass < 3; pass += 1) {
     let next: string;
     try {
@@ -147,9 +148,23 @@ export function validateMcpResourceUri(
     } catch {
       throw new Error('MCP resource URI contains malformed percent-encoding.');
     }
-    if (next === decoded) break;
+    if (next === decoded) {
+      stabilized = true;
+      break;
+    }
     decoded = next;
     checkDecodedLayer(decoded);
+  }
+  if (!stabilized) {
+    let probe: string;
+    try {
+      probe = decodeURIComponent(decoded);
+    } catch {
+      throw new Error('MCP resource URI contains malformed percent-encoding.');
+    }
+    if (probe !== decoded || /%[0-9a-f]{2}/i.test(decoded)) {
+      throw new Error('MCP resource URI exceeds maximum percent-encoding depth.');
+    }
   }
   return uri;
 }

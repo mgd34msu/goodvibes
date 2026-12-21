@@ -41,6 +41,7 @@ export function buildSeatbeltProfile(
     readonly extraRoBinds?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
     readonly extraRoFiles?: readonly string[] | undefined;
+    readonly readOnlyCwd?: boolean | undefined;
     readonly ownExecPathOverride?: string | undefined;
   },
 ): string {
@@ -145,7 +146,15 @@ export function buildSeatbeltProfile(
     return [...new Set([...macPathVariants(abs), ...macPathVariants(real)])];
   };
   const extraRoVariants = (extra?.extraRoBinds ?? []).flatMap((p) => filterExtraBind(p, true));
-  const extraRwVariants = (extra?.extraRwBinds ?? []).flatMap((p) => filterExtraBind(p, false));
+  const cwdIsReadOnly =
+    Boolean(extra?.readOnlyCwd)
+    || extraRoVariants.some((ro) => cwdVariants.some((cv) => isPathAtOrInside(cv, ro, true)));
+  const extraRwVariants = (extra?.extraRwBinds ?? [])
+    .flatMap((p) => filterExtraBind(p, false))
+    .filter((rw) =>
+      !extraRoVariants.some((ro) => isPathAtOrInside(rw, ro, true))
+      && !(cwdIsReadOnly && cwdVariants.some((cv) => isPathAtOrInside(rw, cv, true))),
+    );
   const rawOwnExecPath = extra?.ownExecPathOverride !== undefined ? extra.ownExecPathOverride : process.execPath;
   const ownExecPath = rawOwnExecPath ? resolve(rawOwnExecPath) : '';
   const ownExecReal = ownExecPath ? resolveRealOrParent(ownExecPath) : '';
@@ -316,7 +325,7 @@ export function buildSeatbeltProfile(
     ...extraRoFileLiterals.map((p) => `(literal "${escapeSbplString(p)}")`),
   ].join(' ');
   const writeAllowExpr = [
-    ...cwdVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
+    ...(cwdIsReadOnly ? [] : cwdVariants.map((p) => `(subpath "${escapeSbplString(p)}")`)),
     ...tmpVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
     ...extraRwVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
     '(literal "/dev/null")',
@@ -326,18 +335,45 @@ export function buildSeatbeltProfile(
   ].join(' ');
   const worktreeAllowExpr = cwdVariants.map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ');
   const worktreeReadCarveOut = isGoodVibesWorktree ? [`(allow file-read* ${worktreeAllowExpr})`] : [];
-  const worktreeWriteCarveOut = isGoodVibesWorktree ? [`(allow file-write* ${worktreeAllowExpr})`] : [];
+  const worktreeWriteCarveOut = isGoodVibesWorktree && !cwdIsReadOnly ? [`(allow file-write* ${worktreeAllowExpr})`] : [];
+
+  // Explicitly deny writes to every read-only bind (and to cwd when cwdIsReadOnly) AFTER
+  // `(allow file-write* ...)` so nested read-only roots inside writable roots are never writable
+  // under Apple SBPL's last-matching-rule-wins semantics.
+  const roWriteDenyTargets = new Set<string>(extraRoVariants);
+  if (cwdIsReadOnly) {
+    for (const cv of cwdVariants) {
+      roWriteDenyTargets.add(cv);
+    }
+  }
+  const extraRoDenyWriteRules: string[] = [];
+  for (const target of roWriteDenyTargets) {
+    if (isProtectedCoverRoot(target, true)) continue;
+    const escaped = escapeSbplString(target);
+    extraRoDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
+  }
 
   // Prevent parent-directory rename bypasses (e.g. `mv ~/.config ~/.config.moved` or `mv ~/Library ~/Library.moved`):
   // macOS Sandbox.kext checks `file-write-unlink` only on the renamed directory itself, not on denied descendants.
   // Deny `file-write-unlink` on every intermediate ancestor strictly inside any writable allow root leading to
-  // any denied target (including resolved symlink/relocated targets and `/var`/`/private/var` aliases).
-  const writableAllowRoots = [...new Set([...cwdVariants, ...tmpVariants, ...extraRwVariants])];
+  // any denied target (including resolved symlink/relocated targets, nested RO binds, and `/var`/`/private/var` aliases).
+  const writableAllowRoots = [
+    ...new Set([
+      ...(cwdIsReadOnly ? [] : cwdVariants),
+      ...tmpVariants,
+      ...extraRwVariants,
+    ]),
+  ];
   const isStrictlyInsideWritableAllowRoot = (candidate: string): boolean =>
     writableAllowRoots.some((root) => isPathStrictlyInside(candidate, root, true));
   const ancestorUnlinkDenyRules: string[] = [];
   const emittedAncestorUnlinkTargets = new Set<string>();
-  const allDeniedWriteTargets = [...emittedProductTargets, ...emittedOtherTargets, ...emittedWriteOnlyTargets];
+  const allDeniedWriteTargets = [
+    ...emittedProductTargets,
+    ...emittedOtherTargets,
+    ...emittedWriteOnlyTargets,
+    ...roWriteDenyTargets,
+  ];
   for (const deniedTarget of allDeniedWriteTargets) {
     if (!isStrictlyInsideWritableAllowRoot(deniedTarget)) continue;
     let cur = dirname(deniedTarget);
@@ -418,6 +454,7 @@ export function buildSeatbeltProfile(
     `(allow file-write* ${writeAllowExpr})`,
     ...productHomeDenyWriteRules,
     ...worktreeWriteCarveOut,
+    ...extraRoDenyWriteRules,
     ...otherDenyWriteRules,
     ...ancestorUnlinkDenyRules,
     isolateNetwork ? '(deny network*)' : '(allow network*)',

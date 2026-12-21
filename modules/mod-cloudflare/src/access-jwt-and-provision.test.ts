@@ -850,8 +850,9 @@ describe('mod-cloudflare', () => {
 
     test('supports TUNNEL_TOKEN env delivery under OS containment without leaking daemon secrets or argv token', async () => {
       const workDir = mkdtempSync(join(tmpdir(), 'gv-cf-env-'));
+      const binDir = mkdtempSync(join(tmpdir(), 'gv-cf-bin-'));
       const reportFile = join(workDir, 'env-report.txt');
-      const stubBin = join(workDir, 'cloudflared-env-stub.sh');
+      const stubBin = join(binDir, 'cloudflared-env-stub.sh');
       const tunnelSecret = ['cf', 'env', 'tun', 'tok', '11223344'].join('_');
       const daemonSecret = ['daemon', 'anthropic', 'secret', '998877'].join('_');
 
@@ -893,6 +894,7 @@ describe('mod-cloudflare', () => {
       } finally {
         await connector.dispose();
         rmSync(workDir, { recursive: true, force: true });
+        rmSync(binDir, { recursive: true, force: true });
       }
     });
   });

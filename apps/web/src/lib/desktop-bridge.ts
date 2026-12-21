@@ -817,9 +817,9 @@ export async function saveDesktopHost(host: DesktopHostProfile): Promise<Desktop
         id: host.id,
         label: host.label,
         url: host.url,
-        relay_url: host.relayUrl ?? host.relay_url ?? null,
-        route_tier: host.routeTier ?? host.route_tier ?? 'local',
-        is_default: host.isDefault ?? host.is_default ?? false,
+        relayUrl: host.relayUrl ?? host.relay_url ?? null,
+        routeTier: host.routeTier ?? host.route_tier ?? 'local',
+        isDefault: host.isDefault ?? host.is_default ?? false,
       },
     });
   } catch {

@@ -475,4 +475,86 @@ describe('CLI `goodvibes plugin` & `goodvibes plugin bundles`', () => {
     const listAfter = await execPluginCli(['plugin', 'trust', 'list', '--json'], work, dataDir);
     expect(JSON.parse(listAfter.stdout).records).toEqual([]);
   });
+
+  test('bundle install and trust evaluate managed policy plugins.allowed with kind-qualified ${kind}:${id}', async () => {
+    const work = makeTmp('gv-cli-policy-kind-');
+    const dataDir = makeTmp('gv-cli-policy-kind-home-');
+
+    const tarBytes = buildUstarTar([
+      {
+        path: 'goodvibes-bundle.json',
+        content: JSON.stringify({
+          schemaVersion: 1,
+          id: 'qualified-skill',
+          name: 'Qualified Skill',
+          version: '1.0.0',
+          description: 'Skill bundle tested against kind-qualified enterprise allowlist',
+          kind: 'skill',
+          author: 'tester',
+          capabilities: { runtime: [], tools: [], hooks: [], configDomains: [], channels: [] },
+        }),
+      },
+      {
+        path: 'SKILL.md',
+        content: '# Qualified Skill\n',
+      },
+    ]);
+    const sha = createHash('sha256').update(tarBytes).digest('hex');
+    const tarFile = join(work, 'qualified-skill.tar');
+    writeFileSync(tarFile, tarBytes);
+
+    // 1. Allowlist with wrong kind ("plugin:qualified-skill") MUST reject installing the "skill" bundle
+    let wrongKindOut = '';
+    const wrongKindCode = await handlePluginSubcommand({
+      subArgs: ['bundles', 'install', tarFile, '--sha256', sha, '--yes', '--json'],
+      cwd: work,
+      dataDir,
+      output: 'json',
+      managedPolicy: {
+        schemaVersion: 1,
+        organization: 'Acme Corp',
+        lockedSettings: { 'plugins.allowed': ['plugin:qualified-skill'] },
+      },
+      out: (s) => { wrongKindOut += s; },
+      errOut: () => {},
+    });
+    expect(wrongKindCode).toBe(1);
+    expect(JSON.parse(wrongKindOut).code).toBe('managed_policy_refusal');
+
+    // 2. Allowlist with exact qualified "${kind}:${id}" ("skill:qualified-skill") MUST permit install and trust
+    let okInstallOut = '';
+    const okInstallCode = await handlePluginSubcommand({
+      subArgs: ['bundles', 'install', tarFile, '--sha256', sha, '--yes', '--json'],
+      cwd: work,
+      dataDir,
+      output: 'json',
+      managedPolicy: {
+        schemaVersion: 1,
+        organization: 'Acme Corp',
+        lockedSettings: { 'plugins.allowed': ['skill:qualified-skill'] },
+      },
+      out: (s) => { okInstallOut += s; },
+      errOut: () => {},
+    });
+    expect(okInstallCode).toBe(0);
+    expect(JSON.parse(okInstallOut).installed).toBe(true);
+
+    const bundleDir = join(dataDir, 'ecosystem', 'bundles', 'skill-qualified-skill');
+    let okTrustOut = '';
+    const okTrustCode = await handlePluginSubcommand({
+      subArgs: ['trust', 'qualified-skill', 'limited', '--dir', bundleDir, '--json'],
+      cwd: work,
+      dataDir,
+      output: 'json',
+      managedPolicy: {
+        schemaVersion: 1,
+        organization: 'Acme Corp',
+        lockedSettings: { 'plugins.allowed': ['skill:qualified-skill'] },
+      },
+      out: (s) => { okTrustOut += s; },
+      errOut: () => {},
+    });
+    expect(okTrustCode).toBe(0);
+    expect(JSON.parse(okTrustOut).ok).toBe(true);
+  });
 });

@@ -372,4 +372,108 @@ describe('Monotonic-security CRDT Memory Replication', () => {
       db2.close();
     }
   });
+
+  test('exportReplicableMemories never drops entries or tombstones sharing a boundary lamport_rev across pages', async () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new MemoryStore(db, { nodeId: 'node-c' });
+      // Ingest concurrent entries m1@5, m2@5 from two peers plus m3@6
+      await store.ingestReplicatedMemory({
+        id: 'm1',
+        scope: 'global',
+        title: 'Peer A memory',
+        content: 'Content from peer A at rev 5',
+        tags: [],
+        cls: 'fact',
+        confidence: 90,
+        reviewState: 'fresh',
+        provenance: ['device:a'],
+        writtenBy: 'owner',
+        originNodeId: 'node-a',
+        lamportRev: 5,
+        updatedAt: 5_000,
+      });
+      await store.ingestReplicatedMemory({
+        id: 'm2',
+        scope: 'global',
+        title: 'Peer B memory',
+        content: 'Content from peer B at rev 5',
+        tags: [],
+        cls: 'fact',
+        confidence: 90,
+        reviewState: 'fresh',
+        provenance: ['device:b'],
+        writtenBy: 'owner',
+        originNodeId: 'node-b',
+        lamportRev: 5,
+        updatedAt: 5_001,
+      });
+      await store.ingestReplicatedMemory({
+        id: 'm3',
+        scope: 'global',
+        title: 'Later memory',
+        content: 'Content at rev 6',
+        tags: [],
+        cls: 'fact',
+        confidence: 90,
+        reviewState: 'fresh',
+        provenance: ['device:a'],
+        writtenBy: 'owner',
+        originNodeId: 'node-a',
+        lamportRev: 6,
+        updatedAt: 6_000,
+      });
+
+      // Paginate with limit: 1 — page 1 MUST emit full tie-group [m1@5, m2@5], page 2 emits [m3@6]
+      const page1 = store.exportReplicableMemories(0, { scopes: ['global'], limit: 1 });
+      expect(page1.entries.map((e) => e.id)).toEqual(['m1', 'm2']);
+      expect(page1.maxLamportRev).toBe(5);
+
+      const page2 = store.exportReplicableMemories(page1.maxLamportRev, { scopes: ['global'], limit: 1 });
+      expect(page2.entries.map((e) => e.id)).toEqual(['m3']);
+      expect(page2.maxLamportRev).toBe(6);
+
+      // Also test mixed earlier revision (m0@4) + boundary tie (m1@5, m2@5) with limit: 2
+      await store.ingestReplicatedMemory({
+        id: 'm0',
+        scope: 'global',
+        title: 'Earlier memory',
+        content: 'Content at rev 4',
+        tags: [],
+        cls: 'fact',
+        confidence: 90,
+        reviewState: 'fresh',
+        provenance: ['device:a'],
+        writtenBy: 'owner',
+        originNodeId: 'node-a',
+        lamportRev: 4,
+        updatedAt: 4_000,
+      });
+      const seenMixed: string[] = [];
+      let cursor = 0;
+      for (let i = 0; i < 6; i += 1) {
+        const batch = store.exportReplicableMemories(cursor, { scopes: ['global'], limit: 2 });
+        if (batch.entries.length === 0) break;
+        seenMixed.push(...batch.entries.map((e) => e.id));
+        cursor = batch.maxLamportRev;
+      }
+      expect(seenMixed).toEqual(['m0', 'm1', 'm2', 'm3']);
+
+      // Also test tied tombstones at boundary lamport_rev 8 with limit: 1
+      await store.ingestReplicatedTombstone({ memoryId: 'dead-a', originNodeId: 'node-a', lamportRev: 8, deletedAt: 8_000 });
+      await store.ingestReplicatedTombstone({ memoryId: 'dead-b', originNodeId: 'node-b', lamportRev: 8, deletedAt: 8_001 });
+      await store.ingestReplicatedTombstone({ memoryId: 'dead-c', originNodeId: 'node-a', lamportRev: 9, deletedAt: 9_000 });
+      const seenTombs: string[] = [];
+      let tCursor = 6;
+      for (let i = 0; i < 6; i += 1) {
+        const batch = store.exportReplicableMemories(tCursor, { scopes: ['global'], limit: 1 });
+        if (batch.tombstones.length === 0) break;
+        seenTombs.push(...batch.tombstones.map((t) => t.memoryId));
+        tCursor = batch.maxLamportRev;
+      }
+      expect(seenTombs).toEqual(['dead-a', 'dead-b', 'dead-c']);
+    } finally {
+      db.close();
+    }
+  });
 });

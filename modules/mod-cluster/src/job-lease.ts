@@ -770,6 +770,9 @@ export class ClusterJobLeaseManager {
     readonly leaseTtlMs?: number | undefined;
   }): { readonly ok: boolean; readonly reason?: string | undefined; readonly lease?: JobLeaseRecord | undefined } {
     const now = this.nowFn();
+    if (typeof input.jobId !== 'string' || !input.jobId) {
+      return { ok: false, reason: 'Malformed jobId in job.heartbeat frame' };
+    }
     const existing = this.getLease(input.jobId);
     if (!existing) {
       return { ok: false, reason: `Unknown job lease "${input.jobId}"` };
@@ -871,6 +874,9 @@ export class ClusterJobLeaseManager {
    */
   recordDelta(frame: JobDeltaFrame): { readonly accepted: boolean; readonly reason?: string | undefined } {
     const now = this.nowFn();
+    if (typeof frame.jobId !== 'string' || !frame.jobId || typeof frame.content !== 'string') {
+      return { accepted: false, reason: 'Malformed job.delta frame' };
+    }
     const lease = this.getLease(frame.jobId);
     if (!lease) {
       return { accepted: false, reason: `Unknown job lease "${frame.jobId}"` };
@@ -910,6 +916,9 @@ export class ClusterJobLeaseManager {
     readonly lease?: JobLeaseRecord | undefined;
   } {
     const now = this.nowFn();
+    if (typeof frame.jobId !== 'string' || !frame.jobId || (frame.error !== undefined && typeof frame.error !== 'string')) {
+      return { accepted: false, reason: 'Malformed job.result frame' };
+    }
     const lease = this.getLease(frame.jobId);
     if (!lease) {
       return { accepted: false, reason: `Unknown job lease "${frame.jobId}"` };
@@ -926,6 +935,12 @@ export class ClusterJobLeaseManager {
         reason: `Stale fencing epoch ${frame.fencingEpoch} rejected for job.result (current=${lease.fencingEpoch})`,
       };
     }
+    if (lease.expiresAt <= now) {
+      this.db
+        .query("UPDATE mod_cluster_job_leases SET status = 'expired', updated_at = ? WHERE job_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused')")
+        .run(now, frame.jobId, lease.fencingEpoch);
+      return { accepted: false, reason: `Expired lease rejected for job.result on "${frame.jobId}"` };
+    }
 
     const nextStatus: JobLeaseStatus = frame.ok ? 'completed' : 'failed';
     const serializedResult =
@@ -939,9 +954,9 @@ export class ClusterJobLeaseManager {
       .query(`
         UPDATE mod_cluster_job_leases
         SET status = ?, result_json = ?, error = ?, updated_at = ?
-        WHERE job_id = ? AND worker_node_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused')
+        WHERE job_id = ? AND worker_node_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused') AND expires_at > ?
       `)
-      .run(nextStatus, serializedResult, safeError, now, frame.jobId, frame.workerNodeId, frame.fencingEpoch).changes;
+      .run(nextStatus, serializedResult, safeError, now, frame.jobId, frame.workerNodeId, frame.fencingEpoch, now).changes;
 
     if (changes === 0) {
       return { accepted: false, reason: 'Concurrent lease state transition rejected job.result' };
@@ -973,6 +988,11 @@ export class ClusterJobLeaseManager {
     const lease = this.getLease(input.jobId);
     if (!lease) {
       throw new Error(`Cannot control unknown job "${input.jobId}"`);
+    }
+    if (senderNodeId !== lease.ownerNodeId) {
+      throw new Error(
+        `Unauthorized job.control sender "${senderNodeId}" for job "${input.jobId}" (owner is "${lease.ownerNodeId}")`,
+      );
     }
     if (lease.status !== 'active' && lease.status !== 'paused') {
       throw new Error(`Cannot dispatch "${input.action}" to non-active job "${input.jobId}" (status=${lease.status})`);
@@ -1036,6 +1056,9 @@ export class ClusterJobLeaseManager {
   handleControlFrame(frame: JobControlFrame): { readonly accepted: boolean; readonly reason?: string | undefined } {
     if (!VALID_CONTROL_ACTION_SET.has(frame.action)) {
       return { accepted: false, reason: `Unknown job control action "${String(frame.action)}"` };
+    }
+    if (typeof frame.jobId !== 'string' || !frame.jobId) {
+      return { accepted: false, reason: 'Malformed jobId in job.control frame' };
     }
     const lease = this.getLease(frame.jobId);
     if (!lease) {
@@ -1108,7 +1131,7 @@ export class ClusterJobLeaseManager {
         }
         return;
       }
-      if (isMeshExecutionFrameKind(env.kind) && env.payload && typeof env.payload === 'object') {
+      if (isMeshExecutionFrameKind(env.kind) && env.payload && typeof env.payload === 'object' && !Array.isArray(env.payload)) {
         this.dispatchInboundFrame(env.senderId, env.payload as MeshExecutionFrame);
       }
     });

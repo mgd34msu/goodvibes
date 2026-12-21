@@ -1,6 +1,8 @@
 import { existsSync, statSync } from 'node:fs';
 import type { TurnInputParty } from '@goodvibes/policy';
 import {
+  isPathWithinAnyBindRoot,
+  partitionWorkspaceBinds,
   sanitizeDriverErrorText,
   type DriverSession,
   type DriverSessionOptions,
@@ -89,6 +91,7 @@ export interface AcpSubagentTaskRequest {
   readonly prompt: string;
   readonly cwd: string;
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+  readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   readonly command?: readonly string[] | undefined;
   readonly model?: string | undefined;
   readonly tools?: readonly string[] | undefined;
@@ -122,14 +125,6 @@ export class AcpManager {
     try {
       const gen = this.stopGeneration;
       const cmd = req.command && req.command.length > 0 ? req.command : getDefaultAcpAgentCommand();
-      const ceiling: AcpRunnerCeilingTask = {
-        workingDirectory: req.cwd,
-        ...(req.additionalWorkspaceRoots && req.additionalWorkspaceRoots.length > 0
-          ? { workingDirectories: [req.cwd, ...req.additionalWorkspaceRoots] }
-          : {}),
-        ...(req.tools ? { tools: req.tools } : {}),
-        ...(req.writeScope ? { writeScope: req.writeScope } : {}),
-      };
       const inheritedParty = acpConnectionParty(process.env);
       const defaultsEnvParty = this.driverDefaults?.extraEnv
         ? acpConnectionParty(this.driverDefaults.extraEnv)
@@ -146,6 +141,46 @@ export class AcpManager {
         ? acpChildEnvironment(effectiveTurnInputParty, this.driverDefaults?.extraEnv ?? {})
         : (this.driverDefaults?.extraEnv ?? {});
 
+      const workspaceBinds = partitionWorkspaceBinds(
+        req.cwd,
+        req.additionalWorkspaceRoots,
+        req.readOnlyWorkspaceRoots,
+        effectiveTurnInputParty?.party === 'other',
+      );
+      const roGuardRoots = [...(req.readOnlyWorkspaceRoots ?? []), ...workspaceBinds.roRoots];
+      const filteredWriteScope = req.writeScope !== undefined
+        ? req.writeScope.filter((entry) => !isPathWithinAnyBindRoot(entry, req.readOnlyWorkspaceRoots, req.cwd))
+        : undefined;
+      const defaultRwBinds: string[] = [];
+      const movedDefaultRoBinds: string[] = [];
+      for (const rwEntry of this.driverDefaults?.extraRwBinds ?? []) {
+        if (roGuardRoots.length > 0 && isPathWithinAnyBindRoot(rwEntry, roGuardRoots, req.cwd)) {
+          movedDefaultRoBinds.push(rwEntry);
+        } else {
+          defaultRwBinds.push(rwEntry);
+        }
+      }
+      const mergedRoBinds = [
+        ...new Set([
+          ...(this.driverDefaults?.extraRoBinds ?? []),
+          ...workspaceBinds.roRoots,
+          ...movedDefaultRoBinds,
+        ]),
+      ];
+
+      const ceiling: AcpRunnerCeilingTask = {
+        workingDirectory: req.cwd,
+        ...(workspaceBinds.allAdditionalRoots.length > 0
+          ? { workingDirectories: [req.cwd, ...workspaceBinds.allAdditionalRoots] }
+          : {}),
+        ...(req.tools ? { tools: req.tools } : {}),
+        ...(filteredWriteScope !== undefined ? { writeScope: filteredWriteScope } : {}),
+        ...(req.readOnlyWorkspaceRoots && req.readOnlyWorkspaceRoots.length > 0
+          ? { readOnlyWorkspaceRoots: req.readOnlyWorkspaceRoots }
+          : {}),
+        ...(mergedRoBinds.length > 0 ? { extraRoBinds: mergedRoBinds } : {}),
+      };
+
       // Containment monotonicity: a per-task `requireOsContainment: false` MUST NEVER downgrade
       // a manager-level / ManagedPolicy `requireOsContainment: true` (or `() => true`).
       const parentReq = this.driverDefaults?.requireOsContainment;
@@ -161,6 +196,8 @@ export class AcpManager {
         ...(effectiveRequireOsContainment !== undefined ? { requireOsContainment: effectiveRequireOsContainment } : {}),
         command: cmd,
         extraEnv: partyEnv,
+        ...(defaultRwBinds.length > 0 ? { extraRwBinds: defaultRwBinds } : { extraRwBinds: undefined }),
+        ...(mergedRoBinds.length > 0 ? { extraRoBinds: mergedRoBinds } : {}),
         runnerCeiling: ceiling,
       });
 
@@ -169,6 +206,9 @@ export class AcpManager {
         cwd: req.cwd,
         ...(req.additionalWorkspaceRoots && req.additionalWorkspaceRoots.length > 0
           ? { additionalWorkspaceRoots: req.additionalWorkspaceRoots }
+          : {}),
+        ...(req.readOnlyWorkspaceRoots && req.readOnlyWorkspaceRoots.length > 0
+          ? { readOnlyWorkspaceRoots: req.readOnlyWorkspaceRoots }
           : {}),
         model: req.model,
         turnInputParty: effectiveTurnInputParty,

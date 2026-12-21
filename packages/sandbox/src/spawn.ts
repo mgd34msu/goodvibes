@@ -59,6 +59,7 @@ export interface ContainedRunOptions {
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
+  readonly readOnlyCwd?: boolean | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
   /** When true, use `options.env` as the complete environment (after dynamic-linker stripping) instead of merging over `process.env`. */
   readonly replaceEnv?: boolean | undefined;
@@ -195,6 +196,7 @@ export async function runContained(
       privateTmpDir,
       extraRoBinds: options.extraRoBinds,
       extraRwBinds: options.extraRwBinds,
+      readOnlyCwd: options.readOnlyCwd,
       resourceLimits: options.resourceLimits,
     });
 
@@ -202,7 +204,7 @@ export async function runContained(
     let aborted = false;
 
     const setsidBin = !sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
-    const spawnCmd = setsidBin ? [setsidBin, '--', ...cmd] : cmd;
+    const spawnCmd = setsidBin ? [setsidBin, '-w', '--', ...cmd] : cmd;
     const proc = Bun.spawn(spawnCmd, {
       cwd,
       env,
@@ -364,6 +366,7 @@ export interface ContainedProcessOptions {
   readonly isolateNetwork?: boolean | undefined;
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
+  readonly readOnlyCwd?: boolean | undefined;
   readonly resourceLimits?: ContainmentResourceLimits | undefined;
   /** Optional observer invoked when `sandboxPolicy: 'contain'` cannot activate OS containment and falls back under `boundary: 'host-allowed'`. */
   readonly onContainmentFallback?: ((warning: string) => void) | undefined;
@@ -452,6 +455,7 @@ export function spawnContainedProcess(
           privateTmpDir,
           extraRoBinds: options.extraRoBinds,
           extraRwBinds: options.extraRwBinds,
+          readOnlyCwd: options.readOnlyCwd,
           resourceLimits: options.resourceLimits,
         })
       : wrapContainedCommand(argv, {
@@ -459,6 +463,7 @@ export function spawnContainedProcess(
           useBubblewrap: false,
           boundary: 'host-allowed',
           isolateNetwork: false,
+          readOnlyCwd: options.readOnlyCwd,
           resourceLimits: options.resourceLimits,
         });
     if (wrapped.containmentStatus === 'unavailable' && wrapped.containmentWarning) {
@@ -466,7 +471,7 @@ export function spawnContainedProcess(
     }
 
     const setsidBin = !wrapped.sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
-    const spawnCmd = setsidBin ? [setsidBin, '--', ...wrapped.cmd] : wrapped.cmd;
+    const spawnCmd = setsidBin ? [setsidBin, '-w', '--', ...wrapped.cmd] : wrapped.cmd;
     const proc = Bun.spawn(spawnCmd, {
       cwd: safeCwd,
       env: cleanEnv,

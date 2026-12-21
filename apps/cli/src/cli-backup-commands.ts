@@ -25,7 +25,11 @@ import {
   type HeldHomeLock,
 } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
-import { isCloudMetadataHost } from '@goodvibes/sandbox';
+import {
+  createContainedKeychainRunner,
+  isCloudMetadataHost,
+  type ContainedKeychainCommandRunner,
+} from '@goodvibes/sandbox';
 import { emitUsageError, resolveGoodVibesV4HomeFast } from './cli/args-parse.ts';
 import { readLiveDiscovery } from './cli-daemon-bootstrap.ts';
 import { readHiddenSecretFromTty } from './subcommands.ts';
@@ -39,7 +43,10 @@ export interface BackupExportOptionsLike {
   readonly passphrase: string;
   readonly includeCodeIndexes?: boolean | undefined;
   readonly allowWithoutLock?: boolean | undefined;
-  readonly secretsStoreOptions?: { readonly keyStorage?: 'auto' | 'keychain' | 'dpapi' | 'file' | undefined } | undefined;
+  readonly secretsStoreOptions?: {
+    readonly keyStorage?: 'auto' | 'keychain' | 'dpapi' | 'file' | undefined;
+    readonly keychainRunner?: ContainedKeychainCommandRunner | undefined;
+  } | undefined;
   readonly kdfN?: number | undefined;
 }
 
@@ -61,6 +68,9 @@ export interface BackupImportOptionsLike {
   readonly mode: BackupImportMode;
   readonly force?: boolean | undefined;
   readonly keyStorage?: 'auto' | 'keychain' | 'dpapi' | 'file' | undefined;
+  readonly secretsStoreOptions?: {
+    readonly keychainRunner?: ContainedKeychainCommandRunner | undefined;
+  } | undefined;
 }
 
 export interface BackupImportResultLike {
@@ -94,6 +104,32 @@ export interface BackupCommandOptions {
   readonly readPassphraseImpl?: ((promptLabel: string) => Promise<string | null>) | undefined;
   readonly kdfN?: number | undefined;
   readonly keyStorage?: 'auto' | 'keychain' | 'dpapi' | 'file' | undefined;
+  readonly keychainRunner?: ContainedKeychainCommandRunner | undefined;
+}
+
+export function resolveBackupVaultOptions(
+  keyStorage: BackupCommandOptions['keyStorage'],
+  keychainRunnerOverride?: ContainedKeychainCommandRunner,
+): {
+  readonly exportSecretsStoreOptions: BackupExportOptionsLike['secretsStoreOptions'];
+  readonly importKeyStorage?: 'auto' | 'keychain' | 'dpapi' | 'file' | undefined;
+  readonly importSecretsStoreOptions?: BackupImportOptionsLike['secretsStoreOptions'] | undefined;
+} {
+  if (keyStorage === 'file') {
+    return {
+      exportSecretsStoreOptions: { keyStorage: 'file' },
+      importKeyStorage: 'file',
+    };
+  }
+  const keychainRunner = keychainRunnerOverride ?? createContainedKeychainRunner();
+  return {
+    exportSecretsStoreOptions: {
+      ...(keyStorage !== undefined ? { keyStorage } : {}),
+      keychainRunner,
+    },
+    ...(keyStorage !== undefined ? { importKeyStorage: keyStorage } : {}),
+    importSecretsStoreOptions: { keychainRunner },
+  };
 }
 
 const MAX_SECRET_FILE_BYTES = 64 * 1024;
@@ -640,12 +676,13 @@ export async function runBackupCommand(
         readPassphraseImpl: opts?.readPassphraseImpl,
       });
 
+      const vaultOpts = resolveBackupVaultOptions(opts?.keyStorage, opts?.keychainRunner);
       const res = await exportEncryptedHomeBackup({
         dataDir: sourceDir,
         outFile: resolvedOut,
         passphrase: capturedPassphrase,
         includeCodeIndexes,
-        ...(opts?.keyStorage ? { secretsStoreOptions: { keyStorage: opts.keyStorage } } : {}),
+        secretsStoreOptions: vaultOpts.exportSecretsStoreOptions,
         ...(opts?.kdfN !== undefined ? { kdfN: opts.kdfN } : {}),
       });
 
@@ -697,13 +734,15 @@ export async function runBackupCommand(
       }
 
       try {
+        const vaultOpts = resolveBackupVaultOptions(opts?.keyStorage, opts?.keychainRunner);
         const res = await importEncryptedHomeBackup({
           inFile: resolvedIn,
           targetDir: resolvedTarget,
           passphrase: capturedPassphrase,
           mode: effectiveMode,
           force,
-          ...(opts?.keyStorage ? { keyStorage: opts.keyStorage } : {}),
+          ...(vaultOpts.importKeyStorage !== undefined ? { keyStorage: vaultOpts.importKeyStorage } : {}),
+          ...(vaultOpts.importSecretsStoreOptions !== undefined ? { secretsStoreOptions: vaultOpts.importSecretsStoreOptions } : {}),
         });
 
         if (output === 'json' || output === 'stream-json') {
@@ -751,12 +790,13 @@ export async function runBackupCommand(
         promptOut: errOut,
         readPassphraseImpl: opts?.readPassphraseImpl,
       });
+      const vaultOpts = resolveBackupVaultOptions(opts?.keyStorage, opts?.keychainRunner);
       const exported = await exportEncryptedHomeBackup({
         dataDir: sourceDir,
         outFile: resolvedOut,
         passphrase: capturedPassphrase,
         includeCodeIndexes,
-        ...(opts?.keyStorage ? { secretsStoreOptions: { keyStorage: opts.keyStorage } } : {}),
+        secretsStoreOptions: vaultOpts.exportSecretsStoreOptions,
         ...(opts?.kdfN !== undefined ? { kdfN: opts.kdfN } : {}),
       });
       if (output === 'json' || output === 'stream-json') {
@@ -802,6 +842,7 @@ export async function runBackupCommand(
     const fetchFn = opts?.fetchImpl ?? fetch;
     const response = await fetchFn(exportEndpoint, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Authorization: `Bearer ${capturedToken}`,
         'Content-Type': 'application/json',
@@ -812,6 +853,13 @@ export async function runBackupCommand(
         ...(includeCodeIndexes ? { includeCodeIndexes: true } : {}),
       }),
     });
+
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(
+        `HTTP redirects are not allowed for authenticated backup transfer (HTTP ${response.status} from ${parsedUrl.origin})`,
+      );
+    }
 
     if (!response.ok) {
       const errBody = (await response.text().catch(() => '')).slice(0, 512);
@@ -886,13 +934,15 @@ export async function runBackupCommand(
       }
 
       try {
+        const vaultOpts = resolveBackupVaultOptions(opts?.keyStorage, opts?.keychainRunner);
         const importRes = await importEncryptedHomeBackup({
           inFile: archivePath,
           targetDir: importTargetDir,
           passphrase: capturedPassphrase,
           mode: effectiveMode,
           force,
-          ...(opts?.keyStorage ? { keyStorage: opts.keyStorage } : {}),
+          ...(vaultOpts.importKeyStorage !== undefined ? { keyStorage: vaultOpts.importKeyStorage } : {}),
+          ...(vaultOpts.importSecretsStoreOptions !== undefined ? { secretsStoreOptions: vaultOpts.importSecretsStoreOptions } : {}),
         });
 
         if (output === 'json' || output === 'stream-json') {

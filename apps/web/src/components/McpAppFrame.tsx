@@ -59,6 +59,33 @@ function isPlainRecord(val: unknown): val is Record<string, unknown> {
 }
 
 /**
+ * Safely serialize arbitrary structured-clone `postMessage` payloads for display
+ * without throwing on circular references, `BigInt` values, or unserializable primitives.
+ */
+export function safeFormatJsonPreview(value: unknown, maxChars: number, indent?: number): string {
+  if (typeof value === 'string') return value.slice(0, maxChars);
+  try {
+    const seen = new WeakSet<object>();
+    const serialized = JSON.stringify(
+      value,
+      (_key, val: unknown) => {
+        if (typeof val === 'bigint') return `${val.toString()}n`;
+        if (typeof val === 'object' && val !== null) {
+          if (seen.has(val)) return '[Circular]';
+          seen.add(val);
+        }
+        return val;
+      },
+      indent,
+    );
+    if (typeof serialized === 'string') return serialized.slice(0, maxChars);
+    return String(value).slice(0, maxChars);
+  } catch {
+    return '[Unserializable payload]';
+  }
+}
+
+/**
  * Parse an MCP server name from a registered daemon tool name:
  * supports `mcp:<serverName>:<tool>`, `mcp__<serverName>__<tool>`, and `mcp_<serverName>_<tool>`.
  */
@@ -112,6 +139,8 @@ export function McpAppFrame(props: McpAppFrameProps) {
   const { client, serverId, resourceUri, sessionId, httpBaseUrl, onNotify } = props;
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const pendingContextUpdateRef = useRef<unknown>(undefined);
+  const pendingToolCallRef = useRef<PendingMcpAppToolCall | null>(null);
+  const executingToolRef = useRef(false);
   const [pendingToolCall, setPendingToolCall] = useState<PendingMcpAppToolCall | null>(null);
   const [untrustedContextNotice, setUntrustedContextNotice] = useState<string | null>(null);
   const [resourcePreview, setResourcePreview] = useState<string>('');
@@ -127,6 +156,8 @@ export function McpAppFrame(props: McpAppFrameProps) {
 
   const hostGuard = useHostEpoch(client, `${serverId}:${normalizedUri}:${sessionId ?? ''}`, () => {
     pendingContextUpdateRef.current = undefined;
+    pendingToolCallRef.current = null;
+    executingToolRef.current = false;
     setPendingToolCall(null);
     setUntrustedContextNotice(null);
     setResourcePreview('');
@@ -237,16 +268,26 @@ export function McpAppFrame(props: McpAppFrameProps) {
           if (requestId !== null) postToFrame({ id: requestId, error: { code: -32602, message: 'Missing tool name' } });
           return;
         }
+        // Prevent TOCTOU overwrite of an open confirmation modal or in-flight execution
+        if (pendingToolCallRef.current !== null || executingToolRef.current) {
+          if (requestId !== null) {
+            postToFrame({
+              id: requestId,
+              error: { code: -32002, message: 'Another MCP App tool call is already pending confirmation or running' },
+            });
+          }
+          return;
+        }
         // Require explicit user confirmation before executing any MCP App tool call
-        setPendingToolCall({ requestId, toolName, toolArgs });
+        const nextPending: PendingMcpAppToolCall = { requestId, toolName, toolArgs };
+        pendingToolCallRef.current = nextPending;
+        setPendingToolCall(nextPending);
         return;
       }
 
       if (method === 'ui/update-model-context') {
         const rawContext = params['content'] ?? params;
-        const contentPreview = typeof rawContext === 'string'
-          ? rawContext.slice(0, 600)
-          : JSON.stringify(rawContext).slice(0, 600);
+        const contentPreview = safeFormatJsonPreview(rawContext, 600);
         setUntrustedContextNotice(contentPreview);
         pendingContextUpdateRef.current = rawContext;
         if (!client) {
@@ -300,7 +341,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
         ...(sessionId ? { sessionId } : {}),
       });
       if (!hostGuard.isCurrent(req)) return;
-      setResourcePreview(JSON.stringify(res, null, 2).slice(0, 4000));
+      setResourcePreview(safeFormatJsonPreview(res, 4000, 2));
     } catch (err) {
       if (!hostGuard.isCurrent(req)) return;
       const msg = errMsg(err);
@@ -312,9 +353,10 @@ export function McpAppFrame(props: McpAppFrameProps) {
   };
 
   const approvePendingToolCall = async (): Promise<void> => {
-    const pending = pendingToolCall;
-    if (!pending || !client || executingTool) return;
+    const pending = pendingToolCallRef.current ?? pendingToolCall;
+    if (!pending || !client || executingToolRef.current || executingTool) return;
     const req = hostGuard.capture();
+    executingToolRef.current = true;
     setExecutingTool(true);
     setErrorText(null);
     const contextToForward = pendingContextUpdateRef.current;
@@ -332,6 +374,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
       if (pending.requestId !== null) {
         postToFrame({ id: pending.requestId, result });
       }
+      pendingToolCallRef.current = null;
       setPendingToolCall(null);
       onNotify?.(`Executed MCP App tool "${pending.toolName}"`, 'success');
     } catch (err) {
@@ -340,20 +383,25 @@ export function McpAppFrame(props: McpAppFrameProps) {
       if (pending.requestId !== null) {
         postToFrame({ id: pending.requestId, error: { code: -32000, message: msg } });
       }
+      pendingToolCallRef.current = null;
       setPendingToolCall(null);
       setErrorText(msg);
       onNotify?.(msg, 'error');
     } finally {
-      if (hostGuard.isCurrent(req)) setExecutingTool(false);
+      if (hostGuard.isCurrent(req)) {
+        executingToolRef.current = false;
+        setExecutingTool(false);
+      }
     }
   };
 
   const denyPendingToolCall = (): void => {
-    const pending = pendingToolCall;
-    if (!pending) return;
+    const pending = pendingToolCallRef.current ?? pendingToolCall;
+    if (!pending || executingToolRef.current) return;
     if (pending.requestId !== null) {
       postToFrame({ id: pending.requestId, error: { code: -32001, message: 'User denied MCP App tool call' } });
     }
+    pendingToolCallRef.current = null;
     setPendingToolCall(null);
     onNotify?.(`Denied MCP App tool "${pending.toolName}"`, 'info');
   };
@@ -404,7 +452,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
         <div className="gv-banner-warn" role="alert" data-testid="mcp-app-tool-confirm" style={{ fontSize: 12 }}>
           <strong>Confirm MCP App Tool Call: <code>{pendingToolCall.toolName}</code></strong>
           <pre className="gv-code" style={{ maxHeight: 120, overflow: 'auto', fontSize: 11, marginTop: 4 }}>
-            {JSON.stringify(pendingToolCall.toolArgs, null, 2).slice(0, 1200)}
+            {safeFormatJsonPreview(pendingToolCall.toolArgs, 1200, 2)}
           </pre>
           <div className="gv-row" style={{ gap: 6, marginTop: 6 }}>
             <button

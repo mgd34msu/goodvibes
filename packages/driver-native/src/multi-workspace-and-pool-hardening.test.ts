@@ -215,4 +215,112 @@ describe('NativeAgentDriver multi-workspace forwarding & credential pool hardeni
 
     await session.stop();
   });
+
+  test('PromptCacheWarmer.ping rotates credential pool slots ONLY on 401/403/429 and NOT on 400/500/529', async () => {
+    const ws = makeTempDir('gv-nat-warm-rot-');
+    const pool = new CredentialPoolManager({ secretStore: createMemorySecretStore() });
+    const slot1Secret = 'warm-anth-slot1-secret-111';
+    const slot2Secret = 'warm-anth-slot2-secret-222';
+    pool.addSlot({ providerId: 'anthropic', slotId: 'an1', secretValue: slot1Secret, priority: 1 });
+    pool.addSlot({ providerId: 'anthropic', slotId: 'an2', secretValue: slot2Secret, priority: 2 });
+
+    const tools = new ToolRegistry();
+    let callIdx = 0;
+    const warmStatuses = [400, 500, 529, 429];
+    const seenKeys: string[] = [];
+
+    const driver = new NativeAgentDriver({
+      tools,
+      credentialPool: pool,
+      maxRetries: 0,
+      promptCacheWarming: { enabled: true, intervalMinutes: 5, maxIdleWindowMinutes: 30 },
+      fetchImpl: async (_url, init) => {
+        const hdrs = new Headers(init?.headers);
+        seenKeys.push(hdrs.get('x-api-key') ?? '');
+        callIdx += 1;
+        if (callIdx === 1) {
+          return Response.json({
+            id: 'msg_init',
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'text', text: 'ready' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 4_000, output_tokens: 10 },
+          });
+        }
+        const status = warmStatuses[callIdx - 2] ?? 200;
+        if (status >= 400) {
+          return new Response(JSON.stringify({ error: { message: `HTTP ${status}` } }), { status });
+        }
+        return Response.json({
+          id: 'msg_warm_ok',
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'ok' }],
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 4_000, output_tokens: 1, cache_read_input_tokens: 3_500 },
+        });
+      },
+    });
+
+    const session = await driver.startSession({
+      sessionId: 'sess-warm-rot',
+      cwd: ws,
+      model: 'anthropic/claude-sonnet-4-6',
+      systemPrompt: 'x'.repeat(12_000),
+    });
+
+    try {
+      await session.sendTurn(
+        'seed conversation for warming',
+        {
+          onDelta: () => {},
+          onToolCall: () => {},
+          onToolResult: () => {},
+          onApproval: async () => true,
+        },
+        new AbortController().signal,
+      );
+
+      const warmers = driver.getActiveCacheWarmers();
+      expect(warmers.length).toBe(1);
+      const warmer = warmers[0]!;
+
+      // Non-rotatable errors (400, 500, 529) MUST NOT rotate or cool down slot an1
+      await warmer.tick(); // 400
+      expect(pool.listSlots('anthropic').find((s) => s.slotId === 'an1')?.health).toBe('healthy');
+      expect(pool.resolveSlotForSession('sess-warm-rot', 'anthropic')?.slotId).toBe('an1');
+
+      warmer.touch();
+      await warmer.tick(); // 500
+      expect(pool.listSlots('anthropic').find((s) => s.slotId === 'an1')?.health).toBe('healthy');
+      expect(pool.resolveSlotForSession('sess-warm-rot', 'anthropic')?.slotId).toBe('an1');
+
+      warmer.touch();
+      await warmer.tick(); // 529
+      expect(pool.listSlots('anthropic').find((s) => s.slotId === 'an1')?.health).toBe('healthy');
+      expect(pool.resolveSlotForSession('sess-warm-rot', 'anthropic')?.slotId).toBe('an1');
+
+      // Rotatable 429 MUST cool down an1 and rotate session affinity to an2
+      warmer.touch();
+      await warmer.tick(); // 429
+      expect(pool.listSlots('anthropic').find((s) => s.slotId === 'an1')?.health).toBe('cooldown');
+      expect(pool.resolveSlotForSession('sess-warm-rot', 'anthropic')?.slotId).toBe('an2');
+
+      // Next warm ping uses rotated slot an2
+      warmer.touch();
+      await warmer.tick(); // 200
+      expect(seenKeys).toEqual([
+        slot1Secret, // initial turn
+        slot1Secret, // 400
+        slot1Secret, // 500
+        slot1Secret, // 529
+        slot1Secret, // 429 -> rotates to an2
+        slot2Secret, // 200 on an2
+      ]);
+    } finally {
+      await session.stop();
+      driver.dispose();
+    }
+  });
 });

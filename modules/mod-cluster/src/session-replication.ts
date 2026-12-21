@@ -595,6 +595,12 @@ export class SessionReplicationManager {
     authenticatedSenderId: string,
     frame: SessionDeltaFrame,
   ): { readonly accepted: boolean; readonly reason?: string | undefined; readonly snapshot?: SessionReplicaSnapshot | undefined } {
+    if (!frame || typeof frame !== 'object' || Array.isArray(frame)) {
+      return { accepted: false, reason: 'Malformed session.delta frame' };
+    }
+    if (typeof frame.sessionId !== 'string' || !frame.sessionId.trim()) {
+      return { accepted: false, reason: 'Invalid sessionId in session.delta frame' };
+    }
     if (frame.ownerNodeId !== authenticatedSenderId) {
       return {
         accepted: false,
@@ -625,6 +631,9 @@ export class SessionReplicationManager {
     }
 
     const rawPayload = frame.payload;
+    if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+      return { accepted: false, reason: 'Malformed payload in session.delta frame' };
+    }
     const workerMode = rawPayload.workerMode as PermissionMode;
     const jobCeiling = rawPayload.jobCeiling as PermissionMode;
     if (!Object.hasOwn(SESSION_PERMISSION_MODE_RANK, workerMode) || !Object.hasOwn(SESSION_PERMISSION_MODE_RANK, jobCeiling)) {
@@ -809,7 +818,7 @@ export class SessionReplicationManager {
         }
         return;
       }
-      if (env.kind === 'session.delta' && env.payload && typeof env.payload === 'object') {
+      if (env.kind === 'session.delta' && env.payload && typeof env.payload === 'object' && !Array.isArray(env.payload)) {
         const applied = this.ingestSessionDelta(env.senderId, env.payload as SessionDeltaFrame);
         if (applied.accepted && applied.snapshot) {
           onApplied?.(applied.snapshot);

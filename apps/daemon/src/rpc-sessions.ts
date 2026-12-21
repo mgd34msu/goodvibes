@@ -51,7 +51,6 @@ import {
   intersectAutonomyLevels,
   intersectPermissionModes,
   isAdminPrincipal,
-  isNonOwnerTurnPrincipal,
   isPeerPrincipal,
   isPrincipalAllowedProject,
   isPrincipalAllowedSession,
@@ -68,6 +67,7 @@ import {
   writeSessionCeiling,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { applyNonOwnerSessionInputPosture } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
@@ -775,14 +775,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const isPeerCaller = isPeerPrincipal(caller);
       const isNonAdminCaller = isRestrictedDevicePrincipal(caller);
       const isContinuationCaller = caller?.sessionId !== undefined;
-      if (isPeerCaller || isNonOwnerTurnPrincipal(caller)) {
-        daemon.narrowSessionCeiling(p.sessionId);
-        if (caller && (caller.kind === 'guest' || caller.kind === 'user')) {
-          const origin = `principal:${toPrincipalKey(caller)}`;
-          exposure.record(p.sessionId, 'channel', origin);
-          policy.taintLedger.recordRead(p.sessionId, 'channel', origin, p.content);
-        }
-      }
+      const isNonOwnerCaller = applyNonOwnerSessionInputPosture(daemon, p.sessionId, caller, 'turn.send', p.content);
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
       let effectiveContent = p.content;
       const sessionOv = engine.getSessionOverrides(p.sessionId);
@@ -869,7 +862,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       fleet.clearSessionTerminated(p.sessionId);
       return engine.sendMessage(p.sessionId, safeEffectiveContent, {
         attachments: safeAttachments,
-        explicitOwnerTurn: !(isPeerCaller || isNonOwnerTurnPrincipal(caller)),
+        explicitOwnerTurn: !isNonOwnerCaller,
       });
     }),
   });
@@ -908,10 +901,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!p.content.trim()) throw new Error('Steer content cannot be empty');
       assertSessionTurnDriverAllowed(session);
       const caller = requestPrincipalStorage.getStore();
-      const isNonOwnerCaller = isPeerPrincipal(caller) || isNonOwnerTurnPrincipal(caller);
-      if (isNonOwnerCaller) {
-        daemon.narrowSessionCeiling(p.sessionId);
-      }
+      const isNonOwnerCaller = applyNonOwnerSessionInputPosture(daemon, p.sessionId, caller, 'turn.steer', p.content);
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
       const ds = activeDriverSessions.get(p.sessionId);
       const sessionOv = engine.getSessionOverrides(p.sessionId);
@@ -1077,9 +1067,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const queuedExists = sink.listQueued(p.sessionId).some((q) => q.id === p.itemId);
       if (!queuedExists) throw new Error(`Queued message not found: ${p.itemId}`);
       const caller = requestPrincipalStorage.getStore();
-      if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
-        daemon.narrowSessionCeiling(p.sessionId);
-      }
+      applyNonOwnerSessionInputPosture(daemon, p.sessionId, caller, 'queue.edit', p.content);
+      reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
       const safeQueuedContent = redactLocalText(p.content, secretValuesProvider());
       engine.editQueuedMessage(p.sessionId, p.itemId, safeQueuedContent);
       return { ok: true };
@@ -1126,6 +1115,17 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       if (!approval) {
         throw new Error(`Approval not found: ${p.approvalId}`);
+      }
+      if (caller?.kind === 'user' && caller.workspaceIds !== undefined) {
+        const approvalSess = sink.getSession(approval.sessionId);
+        if (!approvalSess || !isPrincipalAllowedSession(caller, approvalSess)) {
+          throw new Error(`Forbidden: principal "${toPrincipalKey(caller)}" cannot resolve approval "${p.approvalId}"`);
+        }
+        if (p.scope === 'always' || p.scope === 'workspace') {
+          throw new Error(
+            `Forbidden: workspace-scoped principal "${toPrincipalKey(caller)}" cannot widen approval scope to "${p.scope}" (only "once" or "session" is permitted)`,
+          );
+        }
       }
       if (p.sessionId !== undefined && p.sessionId.trim() !== approval.sessionId) {
         throw new Error(
@@ -1327,18 +1327,25 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
       const isNonAdminOrPeer = isRestrictedDevicePrincipal(caller);
+      const hideTopology = isNonAdminOrPeer || shouldStripHostPathsForPrincipal(caller);
       if (isNonAdminOrPeer && p.worktree === true) {
         throw new Error('Forbidden: non-admin paired devices and peer links cannot create host Git worktrees via delegate.spawn');
       }
-      const spawned = await daemon.spawnDelegatedSession(isNonAdminOrPeer ? { ...p, worktree: false } : p);
+      if (hideTopology && (p.targetNodeId !== undefined || p.placement !== undefined)) {
+        throw new Error('Forbidden: restricted or workspace-scoped principals cannot specify remote cluster placement in delegate.spawn');
+      }
+      const sanitizedReq = hideTopology
+        ? { ...p, worktree: false, targetNodeId: undefined, placement: undefined }
+        : p;
+      const spawned = await daemon.spawnDelegatedSession(sanitizedReq);
       return {
         sessionId: spawned.sessionId,
         turnId: spawned.turnId,
-        ...(spawned.worktreePath ? { worktreePath: spawned.worktreePath } : {}),
+        ...(!hideTopology && spawned.worktreePath ? { worktreePath: spawned.worktreePath } : {}),
         ...(spawned.branchName ? { branchName: spawned.branchName } : {}),
-        ...(spawned.hostNodeId ? { hostNodeId: spawned.hostNodeId } : {}),
-        ...(spawned.remoteSessionId ? { remoteSessionId: spawned.remoteSessionId } : {}),
-        ...(spawned.fencingToken !== undefined ? { fencingToken: spawned.fencingToken } : {}),
+        ...(!hideTopology && spawned.hostNodeId ? { hostNodeId: spawned.hostNodeId } : {}),
+        ...(!hideTopology && spawned.remoteSessionId ? { remoteSessionId: spawned.remoteSessionId } : {}),
+        ...(!hideTopology && spawned.fencingToken !== undefined ? { fencingToken: spawned.fencingToken } : {}),
       };
     },
   });
@@ -1809,6 +1816,16 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       if (p.operation === 'rewrite' && p.replacementContent === undefined) {
         throw new Error('session.contextEdit operation="rewrite" requires replacementContent');
+      }
+      const rawEditText = [p.operation, p.replacementContent ?? '', p.reason ?? ''].filter(Boolean).join(' ');
+      const isNonOwnerEdit = applyNonOwnerSessionInputPosture(daemon, p.sessionId, caller, 'session.contextEdit', rawEditText);
+      if (isNonOwnerEdit) {
+        reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
+        const cachedDs = activeDriverSessions.get(p.sessionId);
+        if (cachedDs && sess.status === 'idle' && (!cachedDs.isNonOwner || !cachedDs.exposed)) {
+          activeDriverSessions.delete(p.sessionId);
+          await cachedDs.session.stop().catch(() => {});
+        }
       }
       // Resolve 0-based non-system conversation `targetIndex` against the exact hydrated non-system
       // conversation list (matching `turn-pipeline.ts` cold hydration filter) to a stable `targetMessageId`

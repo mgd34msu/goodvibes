@@ -54,6 +54,7 @@ import {
   buildDefaultExportRedactionContext,
   getPrincipalPermissionCeiling,
   intersectPermissionModes,
+  isPeerPrincipal,
   readSessionCeiling,
   requestPrincipalStorage,
 } from './auth-principals.ts';
@@ -562,6 +563,15 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
     if (req.parentSessionId) {
       daemon.exposure.inherit(req.parentSessionId, child.id);
       daemon.policy.taintLedger.inherit(req.parentSessionId, child.id);
+      if (daemon.isPeerExposed(req.parentSessionId)) {
+        daemon.markPeerExposed(child.id);
+      }
+      if (daemon.isTriggerOrigin(req.parentSessionId)) {
+        daemon.markTriggerOrigin(child.id, req.parentSessionId);
+      }
+    }
+    if (isPeerPrincipal(caller)) {
+      daemon.markPeerExposed(child.id);
     }
     daemon.narrowSessionCeiling(child.id, req.parentSessionId, { permissionMode: effectiveMode });
     const parentDepth = req.parentSessionId ? (daemon.delegationDepth.get(req.parentSessionId) ?? 0) : 0;
@@ -618,6 +628,7 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
 
     if (sessionReplication) {
       const childExposures = daemon.exposure.get(child.id);
+      const childExposureIncomplete = daemon.exposure.isIncomplete(child.id);
       const childTaintSources = daemon.policy.taintLedger.getSources(child.id);
       sessionReplication.upsertOwnedSession({
         sessionId: child.id,
@@ -625,10 +636,10 @@ export function createDaemonClusterBridges(getDaemon: () => DaemonContext): Daem
         workerMode: hostMode,
         jobCeiling: effectiveMode,
         originPolicy: toClusterManagedPolicy(daemon),
-        exposure: childExposures.length > 0
+        exposure: childExposures.length > 0 || childExposureIncomplete
           ? {
               entries: childExposures.map((e) => ({ surface: e.surface, origin: e.origin, at: e.at })),
-              incomplete: false,
+              incomplete: childExposureIncomplete,
             }
           : emptyExposureState(),
         taintLedger: childTaintSources.length > 0 || daemon.policy.taintLedger.isIncomplete(child.id)

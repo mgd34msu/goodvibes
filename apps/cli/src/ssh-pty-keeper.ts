@@ -947,9 +947,12 @@ export const PYTHON_SSH_PTY_KEEPER_DISPATCH = `
     if method == "pty_write" and params.get("ptyId") not in PTYS:
       pty_id = validate_keeper_pty_id(params.get("ptyId"))
       req_obj = {"op": "write", "data": str(params.get("data", ""))}
+      rpc_timeout_s = 5.0
       if params.get("timeoutMs") is not None:
-        req_obj["timeoutMs"] = float(params.get("timeoutMs"))
-      keeper_rpc(pty_id, req_obj)
+        write_timeout_ms = max(0.0, float(params.get("timeoutMs")))
+        req_obj["timeoutMs"] = write_timeout_ms
+        rpc_timeout_s = max(5.0, (write_timeout_ms + 1000.0) / 1000.0)
+      keeper_rpc(pty_id, req_obj, timeout_s=rpc_timeout_s)
       send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})
       return
     if method == "pty_read" and params.get("ptyId") not in PTYS:
@@ -1152,9 +1155,27 @@ export class SshPersistentPtyClient {
     };
   }
 
-  async write(ptyId: string, data: string, signal?: AbortSignal): Promise<void> {
+  async write(
+    ptyId: string,
+    data: string,
+    optionsOrSignal?: AbortSignal | { readonly timeoutMs?: number | undefined },
+    signal?: AbortSignal,
+  ): Promise<void> {
     const safeId = validateKeeperPtyId(ptyId);
-    await this.sshClient.invokeTool('pty_write', { ptyId: safeId, data }, signal);
+    const isSignal = optionsOrSignal instanceof AbortSignal;
+    const effectiveSignal = isSignal ? optionsOrSignal : signal;
+    const timeoutMs = !isSignal && optionsOrSignal && typeof optionsOrSignal.timeoutMs === 'number' && Number.isFinite(optionsOrSignal.timeoutMs)
+      ? Math.max(0, optionsOrSignal.timeoutMs)
+      : undefined;
+    await this.sshClient.invokeTool(
+      'pty_write',
+      {
+        ptyId: safeId,
+        data,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      },
+      effectiveSignal,
+    );
   }
 
   async read(

@@ -34,7 +34,6 @@ import {
 import { EncryptedSecretsStore, type EncryptedSecretsStoreAsyncOptions, type MasterKeyStorageMode } from './index.ts';
 import {
   createPlatformAsyncOsKeychainBackend,
-  createPlatformOsKeychainBackend,
   zeroBuffer,
 } from './os-keychain.ts';
 
@@ -65,6 +64,11 @@ export const CLONE_MODE_HOST_BOUND_TABLES: readonly string[] = [
   'mod_paired_devices', 'mod_pairing_codes', 'mod_pairing_authority_meta', 'mod_pairing_revocations',
   'mod_companion_tokens', 'mod_native_continuations', 'mod_relay_codes', 'mod_stepup_credentials',
   'mod_stepup_reg_offers', 'mod_vapid_keys', 'mod_push_subscriptions',
+  'mod_peer_links', 'mod_share_links', 'daemon_phone_commands', 'mod_ci_continuations',
+  'mod_cloudflare_tunnels', 'mod_cloudflare_state',
+  'mod_cluster_nodes', 'mod_cluster_meta', 'mod_cluster_authority',
+  'mod_cluster_job_leases', 'mod_cluster_fencing_tokens',
+  'mod_cluster_config_replica', 'mod_cluster_config_held', 'mod_cluster_secret_revisions',
 ];
 
 /** Exact vault keys representing host-bound cryptographic identities or connector tokens excluded in `clone` mode. */
@@ -72,13 +76,20 @@ export const CLONE_MODE_EXCLUDED_VAULT_KEYS: ReadonlySet<string> = new Set([
   'goodvibes_relay_identity',
   'goodvibes_cluster_group_material',
   'goodvibes_cloudflare_tunnel_token',
+  'goodvibes_cloudflare_operational_token',
+  'goodvibes_cloudflare_access_service_token',
+  'goodvibes_cloudflare_worker_token',
+  'goodvibes_cloudflare_operator_token',
   'goodvibes_daemon_token',
   'goodvibes_control_token',
   'push.vapid.keypair',
 ]);
 
-/** Vault key prefixes representing host-bound push/cluster/peer/relay material excluded in `clone` mode. */
+/** Vault key prefixes representing host-bound push/cluster/peer/relay/cloudflare material excluded in `clone` mode. */
 export const CLONE_MODE_EXCLUDED_VAULT_PREFIXES: readonly string[] = [
+  'goodvibes_cloudflare_',
+  'goodvibes_relay_',
+  'goodvibes_cluster_',
   'push.apns.',
   'push.fcm.',
   'cluster.worker.',
@@ -838,24 +849,45 @@ export async function importEncryptedHomeBackup(
     if (opts.force === true) {
       // Clear any prior OS keychain master-key slot bound to targetDir before wiping secrets.key.meta
       // so force-restoring an empty vault never leaves an orphaned master key in the OS keychain.
+      const sOpts = opts.secretsStoreOptions;
+      const effectiveKeyStorage = opts.keyStorage;
+      const hasInjectedKeychainOrRunner = Boolean(
+        sOpts?.asyncKeychain
+        || sOpts?.keychain
+        || sOpts?.asyncKeychainRunner
+        || sOpts?.keychainRunner,
+      );
+      if (
+        !hasInjectedKeychainOrRunner
+        && effectiveKeyStorage !== 'file'
+        && existsSync(join(resolvedTargetDir, 'secrets.key.meta'))
+      ) {
+        throw new Error(
+          `Cannot force-overwrite keychain-backed vault in "${resolvedTargetDir}" without an OS keychain backend or runner (provide secretsStoreOptions.keychainRunner/asyncKeychainRunner, or set keyStorage: "file" explicitly).`,
+        );
+      }
       try {
-        const sOpts = opts.secretsStoreOptions;
         if (sOpts?.asyncKeychain) {
-          await sOpts.asyncKeychain.deleteMasterKey();
+          if (await sOpts.asyncKeychain.isAvailable()) {
+            await sOpts.asyncKeychain.deleteMasterKey();
+          }
         } else if (sOpts?.keychain) {
-          sOpts.keychain.deleteMasterKey();
-        } else if (sOpts?.asyncKeychainRunner) {
-          const kc = createPlatformAsyncOsKeychainBackend({ dataDir: resolvedTargetDir, runner: sOpts.asyncKeychainRunner });
-          if (kc?.isAvailable()) await kc.deleteMasterKey();
-        } else if (sOpts?.keychainRunner) {
-          const kc = createPlatformAsyncOsKeychainBackend({ dataDir: resolvedTargetDir, runner: sOpts.keychainRunner });
-          if (kc?.isAvailable()) await kc.deleteMasterKey();
-        } else if (existsSync(join(resolvedTargetDir, 'secrets.key.meta'))) {
-          const kc = createPlatformOsKeychainBackend({ dataDir: resolvedTargetDir });
-          if (kc?.isAvailable()) kc.deleteMasterKey();
+          if (sOpts.keychain.isAvailable()) {
+            sOpts.keychain.deleteMasterKey();
+          }
+        } else if (sOpts?.asyncKeychainRunner || sOpts?.keychainRunner) {
+          const kc = createPlatformAsyncOsKeychainBackend({
+            dataDir: resolvedTargetDir,
+            runner: sOpts.asyncKeychainRunner ?? sOpts.keychainRunner,
+            ...(sOpts.platform !== undefined ? { platform: sOpts.platform } : {}),
+            ...(sOpts.env !== undefined ? { env: sOpts.env } : {}),
+          });
+          if (kc && await kc.isAvailable()) {
+            await kc.deleteMasterKey();
+          }
         }
       } catch {
-        // Best-effort keychain cleanup; file-level wipe continues below
+        // Best-effort keychain cleanup when a backend/runner is configured; file-level wipe continues below
       }
       for (const name of [
         'goodvibes.db', 'goodvibes.db-wal', 'goodvibes.db-shm', 'goodvibes.db-journal',

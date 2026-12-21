@@ -1060,7 +1060,7 @@ function sanitizeBundleSourceUrl(rawUrl: string, extra?: readonly string[]): str
 
 function sanitizeSkillId(raw: string, fallback: string): string {
   const clean = raw.trim().replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^-+|-+$/g, '');
-  return clean.length > 0 ? clean : fallback;
+  return clean.length > 0 ? clean : fallback.trim().replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^-+|-+$/g, '');
 }
 
 function normalizeSkillDirPath(p: string): string {
@@ -1532,6 +1532,7 @@ export class SkillRegistry {
         continue;
       }
       const id = sanitizeSkillId(fm.name ?? fallbackName, fallbackName);
+      if (!id) continue;
       // Higher-precedence roots win within a multi-root discovery pass while allowing subsequent refreshes and re-discovery after delete
       if (seenIds?.has(id)) continue;
 
@@ -1808,18 +1809,18 @@ export class SkillRegistry {
     this.loadFromDb();
     const extra = this.getExtraSecrets?.();
     assertNoSecretLiteralsInSkill(input.name, extra);
-    if (input.description !== undefined) {
-      assertNoSecretLiteralsInSkill(input.description, extra);
-    }
+    if (input.description !== undefined) assertNoSecretLiteralsInSkill(input.description, extra);
     assertNoSecretLiteralsInSkill(input.body, extra);
     const fm = parseSkillFrontmatter(input.body);
-    const id = sanitizeSkillId(fm.name ?? input.name, input.name);
+    const trimmedInputName = input.name.trim();
+    const rawName = (fm.name ?? trimmedInputName).trim();
+    if (!rawName) throw new Error('Skill name cannot be empty or whitespace-only.');
+    const id = sanitizeSkillId(rawName, trimmedInputName);
+    if (!id) throw new Error('Skill name must produce a non-empty identifier.');
     const existing = this.skills.get(id);
     if (existing) {
       if (existing.sourceTier !== 'db') {
-        throw new SkillNotRewritableError(
-          `Refused overwriting non-DB skill "${id}" (sourceTier="${existing.sourceTier ?? 'unknown'}") via upsert.`,
-        );
+        throw new SkillNotRewritableError(`Refused overwriting non-DB skill "${id}" (sourceTier="${existing.sourceTier ?? 'unknown'}") via upsert.`);
       }
       if (reconcileOpts) {
         if (!reconcileOpts.ownedIds.has(id)) {
@@ -2399,7 +2400,7 @@ export function createSkillsModule(
         riskClass: 'admin',
         description: 'Create or update a DB-backed skill in draft review state (requires admin governance approval before reading)',
         inputSchema: z.object({
-          name: z.string().min(1),
+          name: z.string().trim().min(1),
           description: z.string().optional(),
           body: z.string().min(1),
           enabled: z.boolean().optional(),

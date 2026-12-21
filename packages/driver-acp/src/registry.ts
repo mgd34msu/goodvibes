@@ -1,7 +1,8 @@
 import {
+  isPathWithinAnyBindRoot,
   isPausedAntigravityArgv,
   isPausedAntigravityCommand,
-  normalizeAdditionalWorkspaceRoots,
+  partitionWorkspaceBinds,
   redactLocalText,
   type DriverSession,
   type DriverSessionOptions,
@@ -102,10 +103,12 @@ export interface DynamicAcpRegistryOptions {
 export interface DynamicAcpLaunchOptions {
   readonly cwd: string;
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+  readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   readonly tools?: readonly string[] | undefined;
   readonly writeScope?: readonly string[] | undefined;
   readonly extraEnv?: Record<string, string> | undefined;
   readonly extraStripEnv?: readonly string[] | undefined;
+  readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
   readonly handshakeTimeoutMs?: number | undefined;
   readonly spawnImpl?: AcpSpawnFn | undefined;
@@ -465,13 +468,41 @@ export class DynamicAcpRegistry {
     }
     assertNotPausedAntigravity(entry.id, entry.binary, entry.args, this.env, launchOpts.cwd);
 
-    const extraRoots = normalizeAdditionalWorkspaceRoots(launchOpts.cwd, launchOpts.additionalWorkspaceRoots);
-    const workingDirectories = [launchOpts.cwd, ...extraRoots];
+    const workspaceBinds = partitionWorkspaceBinds(
+      launchOpts.cwd,
+      launchOpts.additionalWorkspaceRoots,
+      launchOpts.readOnlyWorkspaceRoots,
+    );
+    const workingDirectories = [launchOpts.cwd, ...workspaceBinds.allAdditionalRoots];
+    const roGuardRoots = [...(launchOpts.readOnlyWorkspaceRoots ?? []), ...workspaceBinds.roRoots];
+    const filteredWriteScope = launchOpts.writeScope !== undefined
+      ? launchOpts.writeScope.filter((entry) => !isPathWithinAnyBindRoot(entry, launchOpts.readOnlyWorkspaceRoots, launchOpts.cwd))
+      : undefined;
+    const filteredRwBinds: string[] = [];
+    const movedRoBinds: string[] = [];
+    for (const rwEntry of launchOpts.extraRwBinds ?? []) {
+      if (roGuardRoots.length > 0 && isPathWithinAnyBindRoot(rwEntry, roGuardRoots, launchOpts.cwd)) {
+        movedRoBinds.push(rwEntry);
+      } else {
+        filteredRwBinds.push(rwEntry);
+      }
+    }
+    const mergedRoBinds = [
+      ...new Set([
+        ...(launchOpts.extraRoBinds ?? []),
+        ...workspaceBinds.roRoots,
+        ...movedRoBinds,
+      ]),
+    ];
     const runnerCeiling: AcpRunnerCeilingTask = {
       workingDirectory: launchOpts.cwd,
       workingDirectories,
       ...(launchOpts.tools ? { tools: launchOpts.tools } : {}),
-      ...(launchOpts.writeScope ? { writeScope: launchOpts.writeScope } : {}),
+      ...(filteredWriteScope !== undefined ? { writeScope: filteredWriteScope } : {}),
+      ...(launchOpts.readOnlyWorkspaceRoots && launchOpts.readOnlyWorkspaceRoots.length > 0
+        ? { readOnlyWorkspaceRoots: launchOpts.readOnlyWorkspaceRoots }
+        : {}),
+      ...(mergedRoBinds.length > 0 ? { extraRoBinds: mergedRoBinds } : {}),
     };
 
     const parentReq = this.options.requireOsContainment;
@@ -494,7 +525,8 @@ export class DynamicAcpRegistry {
       runnerCeiling,
       ...(launchOpts.extraEnv ? { extraEnv: launchOpts.extraEnv } : {}),
       ...(launchOpts.extraStripEnv ? { extraStripEnv: launchOpts.extraStripEnv } : {}),
-      ...(launchOpts.extraRwBinds ? { extraRwBinds: launchOpts.extraRwBinds } : {}),
+      ...(mergedRoBinds.length > 0 ? { extraRoBinds: mergedRoBinds } : {}),
+      ...(filteredRwBinds.length > 0 ? { extraRwBinds: filteredRwBinds } : {}),
       ...(launchOpts.handshakeTimeoutMs !== undefined ? { handshakeTimeoutMs: launchOpts.handshakeTimeoutMs } : {}),
       ...(launchOpts.spawnImpl ?? this.options.spawnImpl ? { spawnImpl: launchOpts.spawnImpl ?? this.options.spawnImpl } : {}),
       ...(launchOpts.spawnContainedImpl ?? this.options.spawnContainedImpl
@@ -514,13 +546,19 @@ export class DynamicAcpRegistry {
     sessionOpts: DriverSessionOptions,
     launchOpts?: Omit<DynamicAcpLaunchOptions, 'cwd' | 'additionalWorkspaceRoots'>,
   ): Promise<DriverSession> {
+    const mergedReadOnlyRoots = [
+      ...(sessionOpts.readOnlyWorkspaceRoots ?? []),
+      ...(launchOpts?.readOnlyWorkspaceRoots ?? []),
+    ];
     const driver = this.createDriver(agentId, {
       ...launchOpts,
       cwd: sessionOpts.cwd,
       additionalWorkspaceRoots: sessionOpts.additionalWorkspaceRoots,
+      ...(mergedReadOnlyRoots.length > 0 ? { readOnlyWorkspaceRoots: mergedReadOnlyRoots } : {}),
     });
     return driver.startSession({
       ...sessionOpts,
+      ...(mergedReadOnlyRoots.length > 0 ? { readOnlyWorkspaceRoots: mergedReadOnlyRoots } : {}),
       acpAgentId: agentId.trim().toLowerCase(),
       // Enforce mandatory containment even if caller passed sandboxPolicy: 'host'
       sandboxPolicy: 'contain',

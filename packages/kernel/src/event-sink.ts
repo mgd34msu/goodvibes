@@ -1264,38 +1264,26 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           .run(event.itemId, event.sessionId);
         break;
       case 'turn.started': {
+        const sessRow = this.db.query<{ status: string }, [string]>('SELECT status FROM sessions WHERE id = ?').get(event.sessionId);
+        if (sessRow?.status === 'closed' || sessRow?.status === 'suspended') break;
+        const userRow = event.userMessageId
+          ? this.db.query<{ id: string; branch_id: string | null }, [string, string]>(
+              'SELECT id, branch_id FROM messages WHERE session_id = ? AND id = ?',
+            ).get(event.sessionId, event.userMessageId)
+          : null;
+        const effectiveBranchId = event.branchId ?? userRow?.branch_id ?? null;
         this.db.query(
-          "UPDATE sessions SET status = ?, active_turn_id = ?, active_leaf_id = CASE WHEN active_leaf_id IS NOT NULL THEN ? ELSE active_leaf_id END, updated_at = ? WHERE id = ? AND status != 'closed'",
-        ).run('running', event.turnId, event.assistantMessageId, now, event.sessionId);
-        const parentExists = event.userMessageId
-          ? Boolean(this.db.query<{ id: string }, [string, string]>(
-              'SELECT id FROM messages WHERE session_id = ? AND id = ?',
-            ).get(event.sessionId, event.userMessageId))
-          : false;
+          "UPDATE sessions SET status = ?, active_turn_id = ?, active_leaf_id = CASE WHEN active_leaf_id IS NOT NULL OR ? IS NOT NULL THEN ? ELSE active_leaf_id END, updated_at = ? WHERE id = ? AND status NOT IN ('closed', 'suspended')",
+        ).run('running', event.turnId, effectiveBranchId, event.assistantMessageId, now, event.sessionId);
         this.db.query(`
           INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, driver_id, delivery_state, tools_json, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, 'assistant', '', ?, 'streaming', '[]', ?, ?)
           ON CONFLICT(id) DO UPDATE SET
-            session_id = excluded.session_id,
-            turn_id = excluded.turn_id,
-            parent_id = COALESCE(excluded.parent_id, messages.parent_id),
-            branch_id = COALESCE(excluded.branch_id, messages.branch_id),
-            role = excluded.role,
-            content = excluded.content,
-            driver_id = excluded.driver_id,
-            delivery_state = excluded.delivery_state,
-            tools_json = excluded.tools_json,
-            updated_at = excluded.updated_at
-        `).run(
-          event.assistantMessageId,
-          event.sessionId,
-          event.turnId,
-          parentExists ? event.userMessageId : null,
-          event.branchId ?? null,
-          event.driverId,
-          now,
-          now,
-        );
+            session_id = excluded.session_id, turn_id = excluded.turn_id,
+            parent_id = COALESCE(excluded.parent_id, messages.parent_id), branch_id = COALESCE(excluded.branch_id, messages.branch_id),
+            role = excluded.role, content = excluded.content, driver_id = excluded.driver_id,
+            delivery_state = excluded.delivery_state, tools_json = excluded.tools_json, updated_at = excluded.updated_at
+        `).run(event.assistantMessageId, event.sessionId, event.turnId, userRow ? event.userMessageId : null, effectiveBranchId, event.driverId, now, now);
         break;
       }
       case 'turn.delta':
@@ -1349,20 +1337,20 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'turn.completed':
         this.db.query('UPDATE messages SET content = ?, delivery_state = \'sent\', updated_at = ? WHERE id = ?')
           .run(event.content, now, event.assistantMessageId);
-        this.db.query('UPDATE sessions SET status = CASE WHEN status = \'closed\' THEN \'closed\' ELSE \'idle\' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?')
+        this.db.query("UPDATE sessions SET status = CASE WHEN status IN ('closed', 'suspended') THEN status ELSE 'idle' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?")
           .run(now, event.sessionId, event.turnId);
         break;
       case 'turn.cancelled':
         this.db.query('UPDATE messages SET content = ?, delivery_state = \'cancelled\', updated_at = ? WHERE id = ?')
           .run(event.partialContent, now, event.assistantMessageId);
-        this.db.query('UPDATE sessions SET status = CASE WHEN status = \'closed\' THEN \'closed\' ELSE \'idle\' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?')
+        this.db.query("UPDATE sessions SET status = CASE WHEN status IN ('closed', 'suspended') THEN status ELSE 'idle' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?")
           .run(now, event.sessionId, event.turnId);
         break;
       case 'turn.failed':
         this.db.query(
           'UPDATE messages SET content = CASE WHEN content = \'\' THEN \'Error: \' || ? WHEN INSTR(content, ?) > 0 THEN content ELSE content || CHAR(10) || CHAR(10) || \'> **Error:** \' || ? END, delivery_state = \'failed\', updated_at = ? WHERE id = ?',
         ).run(event.error, event.error, event.error, now, event.assistantMessageId);
-        this.db.query('UPDATE sessions SET status = CASE WHEN status = \'closed\' THEN \'closed\' ELSE \'idle\' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?')
+        this.db.query("UPDATE sessions SET status = CASE WHEN status IN ('closed', 'suspended') THEN status ELSE 'idle' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?")
           .run(now, event.sessionId, event.turnId);
         break;
       case 'approval.requested':
@@ -1380,13 +1368,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           a.detail ?? null, a.status, a.decisionReason ?? null, a.createdAt, a.resolvedAt ?? null,
         );
         if (event.type === 'approval.requested') {
-          this.db.query('UPDATE sessions SET status = \'waiting_approval\', updated_at = ? WHERE id = ? AND status != \'closed\'').run(now, a.sessionId);
+          this.db.query("UPDATE sessions SET status = 'waiting_approval', updated_at = ? WHERE id = ? AND status NOT IN ('closed', 'suspended')").run(now, a.sessionId);
         } else {
           const stillPending = this.db.query<{ cnt: number }, [string]>(
             "SELECT COUNT(*) AS cnt FROM approvals WHERE session_id = ? AND status = 'pending'",
           ).get(a.sessionId)?.cnt ?? 0;
           if (stillPending === 0) {
-            this.db.query('UPDATE sessions SET status = CASE WHEN active_turn_id IS NOT NULL THEN \'running\' ELSE \'idle\' END, updated_at = ? WHERE id = ? AND status != \'closed\'')
+            this.db.query("UPDATE sessions SET status = CASE WHEN active_turn_id IS NOT NULL THEN 'running' ELSE 'idle' END, updated_at = ? WHERE id = ? AND status NOT IN ('closed', 'suspended')")
               .run(now, a.sessionId);
           }
         }
@@ -1688,6 +1676,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     driverId: SessionRecord['driverId'],
   ): void {
     if (this.closed) return;
+    const sess = this.getSession(sessionId);
+    if (!sess || sess.status === 'closed' || sess.status === 'suspended') return;
     this.flushStreamingDeltas();
     this.deltaCoalescer.clearTurn(sessionId, turnId, assistantMessageId);
     this.commit([{
@@ -1727,8 +1717,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         const sess = this.db.query<{ status: string; active_turn_id: string | null; driver_id: string }, [string]>(
           'SELECT status, active_turn_id, driver_id FROM sessions WHERE id = ?',
         ).get(sessionId);
-        // Refuse requeue if session was deleted, closed, or is busy running a different turn
-        if (!sess || sess.status === 'closed' || (sess.active_turn_id !== null && sess.active_turn_id !== turnId)) {
+        // Refuse requeue if session was deleted, closed, suspended, or is busy running a different turn
+        if (!sess || sess.status === 'closed' || sess.status === 'suspended' || (sess.active_turn_id !== null && sess.active_turn_id !== turnId)) {
           return false;
         }
         const now = Date.now();

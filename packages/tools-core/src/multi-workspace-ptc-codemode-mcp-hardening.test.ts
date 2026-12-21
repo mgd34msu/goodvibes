@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -11,7 +11,7 @@ import type {
   RemoteSandboxProvider,
   RemoteSandboxSessionHandle,
 } from '@goodvibes/sandbox';
-import { spawnContainedProcess } from '@goodvibes/sandbox';
+import { detectBubblewrapPath, spawnContainedProcess } from '@goodvibes/sandbox';
 import {
   assertNoUnconsumedSecretRefs,
   CodemodeReplayDivergenceError,
@@ -31,6 +31,7 @@ import {
   parseMcpReadResourceResult,
   PTC_FRAME_PREFIX,
   PythonPtcKernelManager,
+  resolveContainedWorkspaceBinds,
   resolveMultiWorkspaceTarget,
   resolveWorkspaceRoots,
   runCodemodeSandbox,
@@ -858,5 +859,238 @@ describe('MCP workspace binding, Apps resource URI traversal, stdio setsid -w & 
     const tools = await client.listTools();
     expect(tools).toEqual([]);
     await client.stop();
+  });
+
+  test('canonicalizes non-existent read-only roots through symlinked ancestors, resolves relative paths against workspaceRoot, and computes readOnlyCwd binds', () => {
+    const base = makeTempDir('gv-mw-sym-ro-');
+    const realParent = join(base, 'real-parent');
+    const writableExtra = join(base, 'extra-rw');
+    mkdirSync(realParent, { recursive: true });
+    mkdirSync(writableExtra, { recursive: true });
+    const symParent = join(base, 'sym-parent');
+    symlinkSync(realParent, symParent, 'dir');
+
+    const futureRoViaSym = join(symParent, 'future-ro');
+    const futureRoViaReal = join(realParent, 'future-ro');
+    const futureFileViaReal = join(realParent, 'future-ro', 'nested.ts');
+
+    const ctx = {
+      workspaceRoot: realParent,
+      additionalWorkspaceRoots: [writableExtra, futureRoViaReal],
+      readOnlyWorkspaceRoots: [futureRoViaSym],
+    };
+
+    // Non-existent read-only root via symlink matches real-path target
+    expect(isPathInsideReadOnlyRoot(futureFileViaReal, ctx)).toBe(true);
+    // Relative path resolves against ctx.workspaceRoot (not process.cwd())
+    expect(isPathInsideReadOnlyRoot('future-ro/nested.ts', ctx)).toBe(true);
+    expect(isPathInsideReadOnlyRoot('future-ro/nested.ts', {
+      workspaceRoot: realParent,
+      readOnlyWorkspaceRoots: ['future-ro'],
+    })).toBe(true);
+    expect(isPathInsideReadOnlyRoot('writable.ts', ctx)).toBe(false);
+
+    // resolveContainedWorkspaceBinds sets readOnlyCwd when cwd is inside a read-only root
+    const bindsInRo = resolveContainedWorkspaceBinds(ctx, futureRoViaReal);
+    expect(bindsInRo.readOnlyCwd).toBe(true);
+    expect(bindsInRo.extraRoBinds).toContain(futureRoViaReal);
+    expect(bindsInRo.extraRwBinds).toContain(writableExtra);
+    expect(bindsInRo.extraRwBinds).not.toContain(futureRoViaReal);
+
+    // resolveContainedWorkspaceBinds treats all roots as read-only when isReadOnlySession=true
+    const bindsRoSession = resolveContainedWorkspaceBinds(
+      { ...ctx, isReadOnlySession: true },
+      realParent,
+    );
+    expect(bindsRoSession.readOnlyCwd).toBe(true);
+    expect(bindsRoSession.extraRwBinds).toEqual([]);
+    expect(bindsRoSession.extraRoBinds).toContain(realParent);
+    expect(bindsRoSession.extraRoBinds).toContain(writableExtra);
+
+    // End-to-end exec tool enforcement under bwrap when cwd is in readOnlyWorkspaceRoots or isReadOnlySession=true
+    if (detectBubblewrapPath()) {
+      const roSubdir = join(base, 'live-ro');
+      mkdirSync(roSubdir, { recursive: true });
+      const execTool = createBuiltinCoreTools().find((t) => t.name === 'exec')!;
+      return Promise.all([
+        execTool.execute(
+          { command: 'touch should-not-write.txt', cwd: roSubdir, requireSandbox: true },
+          {
+            sessionId: 'sess-exec-ro-cwd',
+            workspaceRoot: realParent,
+            additionalWorkspaceRoots: [roSubdir],
+            readOnlyWorkspaceRoots: [roSubdir],
+            signal: new AbortController().signal,
+          },
+        ),
+        execTool.execute(
+          { command: 'touch should-not-write-session.txt', requireSandbox: true },
+          {
+            sessionId: 'sess-exec-ro-session',
+            workspaceRoot: realParent,
+            isReadOnlySession: true,
+            signal: new AbortController().signal,
+          },
+        ),
+      ]).then(([roCwdRes, roSessRes]) => {
+        expect(roCwdRes.ok).toBe(false);
+        expect(roSessRes.ok).toBe(false);
+      });
+    }
+    return undefined;
+  });
+
+  test('PythonPtcKernelManager forwards actual hasOsContainment in handleToolCallback and readOnlyCwd on read-only workspace', async () => {
+    if (!Bun.which('python3')) return;
+    const ws = makeTempDir('gv-ptc-sandboxed-flag-');
+    const observedSanboxedFlags: boolean[] = [];
+    const observedReadOnlyCwd: Array<boolean | undefined> = [];
+
+    const registry = new ToolRegistry();
+    registry.register({
+      name: 'echo_ok',
+      riskClass: 'read',
+      description: 'Returns ok',
+      inputSchema: z.object({}),
+      describeActivity: () => ({ label: 'echo_ok' }),
+      execute: async () => ({ ok: true, output: 'ok' }),
+    });
+
+    const manager = new PythonPtcKernelManager({
+      registry,
+      policyCheck: (req) => {
+        observedSanboxedFlags.push(Boolean(req.sandboxed));
+        return { action: 'allow', reason: 'test', decidedBy: 'rule' };
+      },
+      spawnProcess: (argv, opts) => {
+        const roCwd = 'readOnlyCwd' in opts && typeof opts.readOnlyCwd === 'boolean' ? opts.readOnlyCwd : undefined;
+        observedReadOnlyCwd.push(roCwd);
+        return spawnContainedProcess(argv, { ...opts, sandboxPolicy: 'host' });
+      },
+    });
+
+    try {
+      const rNoOs = await manager.eval(
+        { code: 'call_tool("echo_ok", {})' },
+        {
+          sessionId: 'ptc-sbx-false',
+          workspaceRoot: ws,
+          readOnlyWorkspaceRoots: [ws],
+          signal: new AbortController().signal,
+          hasOsContainment: () => false,
+        },
+      );
+      expect(rNoOs.ok).toBe(true);
+      expect(observedSanboxedFlags[0]).toBe(false);
+      expect(observedReadOnlyCwd[0]).toBe(true);
+
+      const rWithOs = await manager.eval(
+        { code: 'call_tool("echo_ok", {})' },
+        {
+          sessionId: 'ptc-sbx-true',
+          workspaceRoot: ws,
+          signal: new AbortController().signal,
+          hasOsContainment: () => true,
+        },
+      );
+      expect(rWithOs.ok).toBe(true);
+      expect(observedSanboxedFlags[1]).toBe(true);
+      expect(observedReadOnlyCwd[1]).toBeUndefined();
+    } finally {
+      await manager.teardownAll();
+    }
+  });
+
+  test('evalInRemoteSandbox survives nested non-JSON values without crashing or leaking temp state files', async () => {
+    if (!Bun.which('python3')) return;
+    const ws = makeTempDir('gv-ptc-rem-nonjson-');
+    const stateDir = makeTempDir('gv-ptc-rem-statedir-');
+
+    const remoteProvider: RemoteSandboxProvider = {
+      kind: 'modal',
+      createSession: async (opts): Promise<RemoteSandboxSessionHandle> => ({
+        id: 'rem_nonjson_1',
+        kind: 'modal',
+        isolateNetwork: Boolean(opts.isolateNetwork),
+        createdAt: Date.now(),
+      }),
+      exec: async (_sessionId, argv, opts): Promise<RemoteSandboxExecResult> => {
+        // Redirect `/tmp/gv-ptc-state-` into our isolated temp dir so we can assert zero leaked `.tmp.*` files
+        const rewritten = argv.map((arg) => arg.replaceAll('/tmp/gv-ptc-state-', `${stateDir}/gv-ptc-state-`));
+        const proc = Bun.spawn(rewritten, { ...(opts?.cwd ? { cwd: opts.cwd } : {}), stdout: 'pipe', stderr: 'pipe' });
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        return { exitCode, stdout, stderr, timedOut: false, aborted: false, durationMs: 1 };
+      },
+      destroySession: async () => {},
+      healthCheck: async () => ({ ok: true, kind: 'modal' }),
+    };
+
+    const manager = new PythonPtcKernelManager({
+      registry: new ToolRegistry(),
+      remoteSandbox: remoteProvider,
+    });
+    const ctx: ToolExecutionContext = {
+      sessionId: 'ptc-rem-nonjson',
+      workspaceRoot: ws,
+      signal: new AbortController().signal,
+      hasOsContainment: () => true,
+    };
+
+    try {
+      const r1 = await manager.eval(
+        {
+          code: [
+            'keep_num = 42',
+            'keep_nested = {"a": [1, 2, "three"]}',
+            'bad_list = [object()]',
+            'bad_dict = {"s": {1, 2}}',
+            'bad_nan = float("nan")',
+            'cyc = []',
+            'cyc.append(cyc)',
+            'keep_num + 1',
+          ].join('\n'),
+        },
+        ctx,
+      );
+      expect(r1.ok).toBe(true);
+      expect(r1.result).toBe(43);
+
+      const r2 = await manager.eval({ code: '[keep_num, keep_nested["a"][2], "bad_list" in globals()]' }, ctx);
+      expect(r2.ok).toBe(true);
+      expect(r2.result).toEqual([42, 'three', false]);
+
+      const stateFiles = readdirSync(stateDir);
+      expect(stateFiles.some((f) => f.includes('.tmp.'))).toBe(false);
+    } finally {
+      await manager.teardownAll();
+    }
+  });
+
+  test('validateMcpResourceUri fails closed beyond max decode depth and repo_map reports accurate label on secret ref', async () => {
+    // 4x-encoded path traversal & deep percent-encoding MUST fail closed
+    expect(() => validateMcpResourceUri('ui://app/%2525252e%2525252e/secret')).toThrow(/depth|traversal|percent-encoding/i);
+    expect(() => validateMcpResourceUri('ui://app/a%2525252Bb')).toThrow(/depth/i);
+    // Triple-encoded benign char that stabilizes after 3 passes still succeeds
+    expect(validateMcpResourceUri('ui://app/a%25252Bb')).toBe('ui://app/a%25252Bb');
+
+    // repo_map tool reports "repo_map tool input" (not "exec tool input") on unconsumed secret ref
+    const ws = makeTempDir('gv-repomap-label-');
+    const store = new OneUseSecretRefStore();
+    const minted = store.mint({ sessionId: 'sess-rm', value: 'top-secret-value-123' });
+    const repoMap = createBuiltinCoreTools().find((t) => t.name === 'repo_map')!;
+    await expect(
+      repoMap.execute(
+        { dir: minted.ref },
+        {
+          sessionId: 'sess-rm',
+          workspaceRoot: ws,
+          signal: new AbortController().signal,
+        },
+      ),
+    ).rejects.toThrow(/repo_map tool input/);
   });
 });

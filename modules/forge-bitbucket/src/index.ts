@@ -551,9 +551,11 @@ export function createBitbucketForgeModule(
           token: z.string().min(1).max(4_096).optional(),
           webhookSecret: z.string().min(1).max(4_096).optional(),
           apiBase: z.string().url().optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('bitbucket.configure');
+          const sid = assertOwnerSession('bitbucket.configure', p.sessionId);
+          assertNotExposed('bitbucket.configure', sid);
           return service.configure(p);
         },
       });
@@ -572,17 +574,31 @@ export function createBitbucketForgeModule(
             `Listing Bitbucket PRs (${(i as { workspace?: string }).workspace ?? ''}/${(i as { repoSlug?: string }).repoSlug ?? ''})`,
           ).slice(0, 120),
         execute: async (i, toolCtx) => {
-          const sid = toolCtx?.sessionId?.trim() || options?.resolveCallerSessionId?.()?.trim() || '';
-          if (options?.isNonOwnerSession?.(sid)) {
+          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
+          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
+          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused bitbucket_prs: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId || callerSessionId;
+          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
             return {
               output: 'Refused bitbucket_prs: non-owner / peer-exposed session cannot access owner Bitbucket credentials.',
+              isError: true,
+            };
+          }
+          if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
+            return {
+              output: `Refused bitbucket_prs: unknown or closed sessionId "${effectiveSessionId}".`,
               isError: true,
             };
           }
           const p = i as { workspace: string; repoSlug: string; state?: 'OPEN' | 'MERGED' | 'DECLINED' | 'SUPERSEDED' | 'ALL' };
           const prs = await service.listPullRequests(p.workspace, p.repoSlug, p.state ?? 'OPEN');
           const output = prs.map((x) => `- #${x.id} [${x.state}] ${x.title}`).join('\n') || '(no PRs)';
-          if (sid) recordRead(sid, `bitbucket:${p.workspace.trim()}/${p.repoSlug.trim()}`, output);
+          if (effectiveSessionId) recordRead(effectiveSessionId, `bitbucket:${p.workspace.trim()}/${p.repoSlug.trim()}`, output);
           return { output, detail: `${prs.length} PRs` };
         },
       });
@@ -601,17 +617,31 @@ export function createBitbucketForgeModule(
             `Listing Bitbucket issues (${(i as { workspace?: string }).workspace ?? ''}/${(i as { repoSlug?: string }).repoSlug ?? ''})`,
           ).slice(0, 120),
         execute: async (i, toolCtx) => {
-          const sid = toolCtx?.sessionId?.trim() || options?.resolveCallerSessionId?.()?.trim() || '';
-          if (options?.isNonOwnerSession?.(sid)) {
+          const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
+          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
+          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
+            return {
+              output: `Refused bitbucket_issues: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
+              isError: true,
+            };
+          }
+          const effectiveSessionId = toolSessionId || callerSessionId;
+          if (options?.isNonOwnerSession?.(effectiveSessionId)) {
             return {
               output: 'Refused bitbucket_issues: non-owner / peer-exposed session cannot access owner Bitbucket credentials.',
+              isError: true,
+            };
+          }
+          if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
+            return {
+              output: `Refused bitbucket_issues: unknown or closed sessionId "${effectiveSessionId}".`,
               isError: true,
             };
           }
           const p = i as { workspace: string; repoSlug: string; state?: string };
           const issues = await service.listIssues(p.workspace, p.repoSlug, p.state ?? 'open');
           const output = issues.map((x) => `- #${x.id} [${x.state}] ${x.title}`).join('\n') || '(no issues)';
-          if (sid) recordRead(sid, `bitbucket:issues:${p.workspace.trim()}/${p.repoSlug.trim()}`, output);
+          if (effectiveSessionId) recordRead(effectiveSessionId, `bitbucket:issues:${p.workspace.trim()}/${p.repoSlug.trim()}`, output);
           return { output, detail: `${issues.length} issues` };
         },
       });

@@ -673,8 +673,8 @@ export function detectRunByItselfMutation(
               } else if (gitSub === 'archive' && a === '-o' && prog.args[i + 1] !== undefined) {
                 const nextIdx = ++i;
                 pushTarget(prog.args[nextIdx]!, Boolean(prog.words[nextIdx + 1]?.built));
-              } else if (gitSub === 'archive' && !a.startsWith('--') && a.startsWith('-o') && a.length > 2) {
-                pushTarget(a.slice(2), built);
+              } else if (gitSub === 'archive' && !a.startsWith('--') && /^-[a-zA-Z]*o(.+)$/.test(a)) {
+                pushTarget(/^-[a-zA-Z]*o(.+)$/.exec(a)![1]!, built);
               } else if (a.startsWith('-') && a !== '-' && !a.includes('=')) {
                 if (gitSub === 'archive' && GIT_ARCHIVE_VAL_LONGS.has(a)) {
                   if (prog.args[i + 1] !== undefined) i += 1;

@@ -1157,15 +1157,36 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
       const persistedRows = sink.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM idempotency').get()?.c ?? -1;
       expect(persistedRows).toBe(0);
 
-      // Reserved core HTTP routes for OpenAI/A2A/MCP gateways MUST be rejected
+      // Reserved core HTTP routes for OpenAI/A2A/MCP/OIDC/Share/Handoff/API gateways MUST be rejected
       for (const forbiddenPath of [
+        '/api',
+        '/v1',
         '/v1/chat/completions',
+        '/v1/runs',
         '/v1/:resource',
         '/a2a',
         '/a2a/tasks',
+        '/.well-known',
         '/.well-known/agent.json',
+        '/.well-known/openid-configuration',
+        '/mcp/up',
         '/mcp/up/github',
+        '/api/mcp/apps',
         '/api/mcp/apps/widget',
+        '/api/auth',
+        '/api/auth/oidc/status',
+        '/api/auth/:provider',
+        '/api/share',
+        '/api/share/redeem',
+        '/api/share/:token',
+        '/api/handoff',
+        '/api/handoff/upload',
+        '/api/handoff/:id',
+        '/api/backup',
+        '/api/preview',
+        '/api/preview/:target',
+        '/ws/stream',
+        '/events',
       ]) {
         await expect(
           registry.register(
@@ -1182,6 +1203,21 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
           ),
         ).rejects.toThrow(/reserved/i);
       }
+
+      // Legitimate non-reserved module routes under /api/webhooks/* and /api/mod/* still succeed
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('mod-allowed-webhook'),
+          setup(ctx) {
+            ctx.registerHttpRoute?.({
+              method: 'POST',
+              path: '/api/webhooks/slack',
+              handler: async () => ({ status: 200, body: { ok: true } }),
+            });
+          },
+        }),
+      );
+      expect(registry.matchHttpRoute('POST', '/api/webhooks/slack')?.moduleId).toBe('mod-allowed-webhook');
     } finally {
       sink.close();
     }

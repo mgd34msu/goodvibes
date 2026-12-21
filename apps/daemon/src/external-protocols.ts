@@ -246,6 +246,16 @@ export class ExternalProtocolsHandler {
       }
       return { ok: true, session: scoped };
     }
+    if (
+      principal.kind === 'guest'
+      || (principal.kind === 'user' && (principal.role === 'viewer' || principal.role === 'participant'))
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        message: 'Forbidden: caller role cannot create brand-new sessions; specify an existing allowed session_id',
+      };
+    }
     const projects = this.daemon.sink.listProjects();
     let project = opts.projectId ? projects.find((p) => p.id === opts.projectId) : projects[0];
     if (principal.kind === 'user' && principal.workspaceIds !== undefined) {
@@ -269,22 +279,22 @@ export class ExternalProtocolsHandler {
     req: Request,
     initialAuth: ResolvedRequestAuth,
     helpers: HttpRequestHelpers,
-  ): Promise<Response | null> {
+  ): Promise<{ readonly ok: true; readonly auth: ResolvedRequestAuth } | { readonly ok: false; readonly response: Response }> {
     if (req.signal.aborted) {
-      return helpers.withCors(new Response('Client Closed Request', { status: 499 }));
+      return { ok: false, response: helpers.withCors(new Response('Client Closed Request', { status: 499 })) };
     }
     if (this.daemon.live.daemonStopped || this.daemon.sink.isClosed()) {
-      return helpers.withCors(new Response('Service Unavailable', { status: 503 }));
+      return { ok: false, response: helpers.withCors(new Response('Service Unavailable', { status: 503 })) };
     }
     const rechecked = await this.daemon.auth.resolveRequestAuthAsync(req);
     if (!this.daemon.auth.isSameAuthContinuity(initialAuth, rechecked)) {
-      return helpers.withCors(new Response('Unauthorized', { status: 401 }));
+      return { ok: false, response: helpers.withCors(new Response('Unauthorized', { status: 401 })) };
     }
     const badRelay = this.daemon.auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
     if (badRelay) {
-      return helpers.withCors(badRelay);
+      return { ok: false, response: helpers.withCors(badRelay) };
     }
-    return null;
+    return { ok: true, auth: rechecked };
   }
 
   private async authenticateAndRateLimit(
@@ -296,11 +306,11 @@ export class ExternalProtocolsHandler {
     | { readonly ok: true; readonly authRes: ResolvedRequestAuth; readonly principal: AuthPrincipal; readonly principalKey: string }
     | { readonly ok: false; readonly response: Response }
   > {
-    const authRes = await this.daemon.auth.resolveRequestAuthAsync(req);
-    if (!authRes) {
+    let liveAuth = await this.daemon.auth.resolveRequestAuthAsync(req);
+    if (!liveAuth) {
       return { ok: false, response: helpers.withCors(new Response('Unauthorized', { status: 401 })) };
     }
-    if (!helpers.isAllowedForRequest(authRes.viaCookie, opts?.allowSameOriginGet === true)) {
+    if (!helpers.isAllowedForRequest(liveAuth.viaCookie, opts?.allowSameOriginGet === true)) {
       return {
         ok: false,
         response: helpers.withCors(
@@ -312,7 +322,7 @@ export class ExternalProtocolsHandler {
     if (badRelay) {
       return { ok: false, response: helpers.withCors(badRelay) };
     }
-    const principalKey = toPrincipalKey(authRes.principal);
+    const principalKey = toPrincipalKey(liveAuth.principal);
     const rl = this.checkRateLimit(principalKey);
     if (!rl.ok) {
       return {
@@ -326,14 +336,14 @@ export class ExternalProtocolsHandler {
       };
     }
     if (opts?.requireMutatingStepUp) {
-      const reqTransport = helpers.classifyRequestTransport(authRes);
+      const reqTransport = helpers.classifyRequestTransport(liveAuth);
       const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
       if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
         const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
           ?? req.headers.get('x-goodvibes-step-up-assertion')
           ?? undefined;
         const stepUpBlock = await helpers.evaluateHttpRouteStepUp({
-          principal: authRes.principal,
+          principal: liveAuth.principal,
           bindingMethod: req.method,
           bindingPath: helpers.url.pathname,
           assertionHeader,
@@ -343,20 +353,21 @@ export class ExternalProtocolsHandler {
         if (stepUpBlock) {
           return { ok: false, response: helpers.withCors(Response.json(stepUpBlock, { status: stepUpBlock.status })) };
         }
-        const postStepUpErr = await this.verifyPostAwaitContinuity(req, authRes, helpers);
-        if (postStepUpErr) {
-          return { ok: false, response: postStepUpErr };
+        const postStepUp = await this.verifyPostAwaitContinuity(req, liveAuth, helpers);
+        if (!postStepUp.ok) {
+          return { ok: false, response: postStepUp.response };
         }
+        liveAuth = postStepUp.auth;
       }
     }
-    return { ok: true, authRes, principal: authRes.principal, principalKey };
+    return { ok: true, authRes: liveAuth, principal: liveAuth.principal, principalKey: toPrincipalKey(liveAuth.principal) };
   }
 
   private async readJsonBody(
     req: Request,
     helpers: HttpRequestHelpers,
     initialAuth?: ResolvedRequestAuth | undefined,
-  ): Promise<{ readonly ok: true; readonly body: Record<string, unknown> } | { readonly ok: false; readonly response: Response }> {
+  ): Promise<{ readonly ok: true; readonly body: Record<string, unknown>; readonly authRes?: ResolvedRequestAuth | undefined } | { readonly ok: false; readonly response: Response }> {
     let raw: string;
     try {
       raw = await readBoundedRequestText(req, MAX_PROTOCOL_BODY_BYTES);
@@ -375,9 +386,11 @@ export class ExternalProtocolsHandler {
         response: helpers.withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read body' }, { status: 400 })),
       };
     }
+    let liveAuth = initialAuth;
     if (initialAuth) {
-      const postBodyErr = await this.verifyPostAwaitContinuity(req, initialAuth, helpers);
-      if (postBodyErr) return { ok: false, response: postBodyErr };
+      const postBody = await this.verifyPostAwaitContinuity(req, initialAuth, helpers);
+      if (!postBody.ok) return { ok: false, response: postBody.response };
+      liveAuth = postBody.auth;
     }
     let parsed: unknown;
     try {
@@ -394,7 +407,7 @@ export class ExternalProtocolsHandler {
         response: helpers.withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'Body must be a JSON object' }, { status: 400 })),
       };
     }
-    return { ok: true, body: parsed as Record<string, unknown> };
+    return { ok: true, body: parsed as Record<string, unknown>, ...(liveAuth ? { authRes: liveAuth } : {}) };
   }
 
   private executeTurnAndAwait(
@@ -429,8 +442,12 @@ export class ExternalProtocolsHandler {
       signal.addEventListener('abort', onAbort, { once: true });
 
       const onEvent = (env: EventEnvelope): void => {
-        if (env.sessionId !== sessionId) return;
         const ev = env.event;
+        if (ev.type === 'session.deleted' && (ev.sessionId === sessionId || env.sessionId === sessionId)) {
+          finish({ status: 'canceled', content: accumulated, error: 'Session deleted', turnId: targetTurnId });
+          return;
+        }
+        if (env.sessionId !== sessionId) return;
         if (ev.type === 'turn.delta') {
           if (!targetTurnId || ev.turnId === targetTurnId) {
             accumulated += ev.delta;
@@ -531,7 +548,13 @@ export class ExternalProtocolsHandler {
     }
     const parsed = await this.readJsonBody(req, helpers, auth.authRes);
     if (!parsed.ok) return parsed.response;
-    return requestPrincipalStorage.run(auth.principal, async () => {
+    const livePrincipal = parsed.authRes?.principal ?? auth.principal;
+    if (!this.canStartTurns(livePrincipal)) {
+      return helpers.withCors(
+        Response.json({ ok: false, code: 'FORBIDDEN', message: 'Caller lacks write scope for /v1/chat/completions' }, { status: 403 }),
+      );
+    }
+    return requestPrincipalStorage.run(livePrincipal, async () => {
     const body = parsed.body;
     const rawMessages = body['messages'];
     if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
@@ -564,7 +587,7 @@ export class ExternalProtocolsHandler {
       );
     }
 
-    const sessionRes = this.resolveOrCreateSession(auth.principal, {
+    const sessionRes = this.resolveOrCreateSession(livePrincipal, {
       sessionId: sessionIdParam,
       projectId: projectIdParam,
       model,
@@ -576,7 +599,7 @@ export class ExternalProtocolsHandler {
       );
     }
     const session = sessionRes.session;
-    const isNonOwner = this.enforceNonOwnerPosture(auth.principal, session.id, 'openai-compat', prompt);
+    const isNonOwner = this.enforceNonOwnerPosture(livePrincipal, session.id, 'openai-compat', prompt);
     const completionId = `chatcmpl_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
     const createdSec = Math.floor(this.daemon.clockNow() / 1000);
     const effectiveModel = model ?? session.model ?? 'goodvibes-default';
@@ -621,7 +644,7 @@ export class ExternalProtocolsHandler {
             req.signal,
             (delta) => {
               streamedAnyDelta = true;
-              const safeDelta = this.redactForExternal(delta, auth.principal);
+              const safeDelta = this.redactForExternal(delta, livePrincipal);
               if (safeDelta.length > 0) {
                 sendChunk({
                   id: completionId,
@@ -634,7 +657,7 @@ export class ExternalProtocolsHandler {
             },
           ).then((outcome) => {
             if (!streamedAnyDelta && outcome.content) {
-              const safeContent = this.redactForExternal(outcome.content, auth.principal);
+              const safeContent = this.redactForExternal(outcome.content, livePrincipal);
               sendChunk({
                 id: completionId,
                 object: 'chat.completion.chunk',
@@ -678,7 +701,7 @@ export class ExternalProtocolsHandler {
         Response.json(
           {
             error: {
-              message: this.redactForExternal(outcome.error ?? 'Turn execution failed', auth.principal),
+              message: this.redactForExternal(outcome.error ?? 'Turn execution failed', livePrincipal),
               type: 'server_error',
             },
           },
@@ -686,7 +709,7 @@ export class ExternalProtocolsHandler {
         ),
       );
     }
-    const safeContent = this.redactForExternal(outcome.content, auth.principal);
+    const safeContent = this.redactForExternal(outcome.content, livePrincipal);
     return helpers.withCors(
       Response.json(
         {
@@ -732,7 +755,6 @@ export class ExternalProtocolsHandler {
     });
     if (!auth.ok) return auth.response;
 
-    return requestPrincipalStorage.run(auth.principal, async () => {
     if (isMutatingRun) {
       if (!this.canStartTurns(auth.principal)) {
         return helpers.withCors(
@@ -741,6 +763,14 @@ export class ExternalProtocolsHandler {
       }
       const parsed = await this.readJsonBody(req, helpers, auth.authRes);
       if (!parsed.ok) return parsed.response;
+      const livePrincipal = parsed.authRes?.principal ?? auth.principal;
+      const livePrincipalKey = toPrincipalKey(livePrincipal);
+      if (!this.canStartTurns(livePrincipal)) {
+        return helpers.withCors(
+          Response.json({ ok: false, code: 'FORBIDDEN', message: 'Caller lacks write scope for /v1/runs' }, { status: 403 }),
+        );
+      }
+      return requestPrincipalStorage.run(livePrincipal, async () => {
       const body = parsed.body;
       const prompt = typeof body['prompt'] === 'string' ? body['prompt'].trim() : '';
       const model = typeof body['model'] === 'string' && body['model'].trim() ? body['model'].trim() : undefined;
@@ -759,7 +789,7 @@ export class ExternalProtocolsHandler {
         );
       }
 
-      const sessionRes = this.resolveOrCreateSession(auth.principal, {
+      const sessionRes = this.resolveOrCreateSession(livePrincipal, {
         sessionId: sessionIdParam,
         projectId: projectIdParam,
         model,
@@ -771,13 +801,13 @@ export class ExternalProtocolsHandler {
         );
       }
       const session = sessionRes.session;
-      const isNonOwner = this.enforceNonOwnerPosture(auth.principal, session.id, 'v1-runs', prompt || waitForSignal || '');
+      const isNonOwner = this.enforceNonOwnerPosture(livePrincipal, session.id, 'v1-runs', prompt || waitForSignal || '');
       const now = this.daemon.clockNow();
       const run: TrackedExternalRun = {
         id: `run_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
         kind: 'run',
         sessionId: session.id,
-        principalKey: auth.principalKey,
+        principalKey: livePrincipalKey,
         model: model ?? session.model,
         createdAt: now,
         status: 'queued',
@@ -830,8 +860,10 @@ export class ExternalProtocolsHandler {
           { status: 202, headers: { 'cache-control': 'no-store' } },
         ),
       );
+      });
     }
 
+    return requestPrincipalStorage.run(auth.principal, async () => {
     if (pathname.startsWith('/v1/runs/') && req.method === 'GET') {
       const runId = decodeURIComponent(pathname.slice('/v1/runs/'.length)).trim();
       const run = this.runsById.get(runId);
@@ -935,8 +967,10 @@ export class ExternalProtocolsHandler {
     if (!auth.ok) return auth.response;
     const parsed = await this.readJsonBody(req, helpers, auth.authRes);
     if (!parsed.ok) return parsed.response;
+    const livePrincipal = parsed.authRes?.principal ?? auth.principal;
+    const livePrincipalKey = toPrincipalKey(livePrincipal);
 
-    return requestPrincipalStorage.run(auth.principal, async () => {
+    return requestPrincipalStorage.run(livePrincipal, async () => {
 
     const rpcBody = parsed.body;
     const rpcId = (typeof rpcBody['id'] === 'string' || typeof rpcBody['id'] === 'number')
@@ -960,10 +994,13 @@ export class ExternalProtocolsHandler {
       if (!taskId) return a2aError(-32602, 'tasks/get requires string params.id');
       const task = this.runsById.get(taskId);
       if (!task || task.kind !== 'a2a') return a2aError(-32004, `Task not found: ${taskId}`);
-      if (!isOwnerPrincipal(auth.principal) && task.principalKey !== auth.principalKey) {
+      if (!isOwnerPrincipal(livePrincipal) && task.principalKey !== livePrincipalKey) {
         return a2aError(-32003, 'Forbidden: task belongs to another principal', 403);
       }
-      const safeOut = task.output !== undefined ? this.redactForExternal(task.output, auth.principal) : undefined;
+      if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
+        return a2aError(-32003, 'Forbidden: caller lacks scope for task session', 403);
+      }
+      const safeOut = task.output !== undefined ? this.redactForExternal(task.output, livePrincipal) : undefined;
       return helpers.withCors(
         Response.json(
           {
@@ -991,8 +1028,11 @@ export class ExternalProtocolsHandler {
       if (!taskId) return a2aError(-32602, 'tasks/cancel requires string params.id');
       const task = this.runsById.get(taskId);
       if (!task || task.kind !== 'a2a') return a2aError(-32004, `Task not found: ${taskId}`);
-      if (!isOwnerPrincipal(auth.principal) && task.principalKey !== auth.principalKey) {
+      if (!isOwnerPrincipal(livePrincipal) && task.principalKey !== livePrincipalKey) {
         return a2aError(-32003, 'Forbidden: task belongs to another principal', 403);
+      }
+      if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
+        return a2aError(-32003, 'Forbidden: caller lacks scope for task session', 403);
       }
       try {
         this.daemon.engine.cancelTurn(task.sessionId);
@@ -1026,7 +1066,7 @@ export class ExternalProtocolsHandler {
     }
 
     if (method === 'tasks/send' || method === 'tasks/sendSubscribe') {
-      if (!this.canStartTurns(auth.principal)) {
+      if (!this.canStartTurns(livePrincipal)) {
         return a2aError(-32003, 'Forbidden: caller lacks write scope for A2A tasks', 403);
       }
       const prompt = extractA2aMessageText(params['message']).trim();
@@ -1037,7 +1077,7 @@ export class ExternalProtocolsHandler {
         ? params['id'].trim()
         : `a2a_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
       const existingTask = this.runsById.get(taskId);
-      if (existingTask && existingTask.principalKey !== auth.principalKey) {
+      if (existingTask && existingTask.principalKey !== livePrincipalKey) {
         return a2aError(-32003, `Task ID "${taskId}" already belongs to another principal`, 409);
       }
       const sessionIdParam = typeof params['sessionId'] === 'string' && params['sessionId'].trim()
@@ -1049,7 +1089,7 @@ export class ExternalProtocolsHandler {
       const projectIdParam = typeof meta['projectId'] === 'string' ? meta['projectId'].trim() : undefined;
       const modelParam = typeof meta['model'] === 'string' ? meta['model'].trim() : undefined;
 
-      const sessionRes = this.resolveOrCreateSession(auth.principal, {
+      const sessionRes = this.resolveOrCreateSession(livePrincipal, {
         sessionId: sessionIdParam,
         projectId: projectIdParam,
         model: modelParam,
@@ -1059,13 +1099,13 @@ export class ExternalProtocolsHandler {
         return a2aError(-32000, sessionRes.message, sessionRes.status);
       }
       const session = sessionRes.session;
-      const isNonOwner = this.enforceNonOwnerPosture(auth.principal, session.id, 'a2a', prompt);
+      const isNonOwner = this.enforceNonOwnerPosture(livePrincipal, session.id, 'a2a', prompt);
       const now = this.daemon.clockNow();
       const task: TrackedExternalRun = {
         id: taskId,
         kind: 'a2a',
         sessionId: session.id,
-        principalKey: auth.principalKey,
+        principalKey: livePrincipalKey,
         createdAt: now,
         status: 'running',
         updatedAt: now,
@@ -1108,7 +1148,7 @@ export class ExternalProtocolsHandler {
               isNonOwner,
               req.signal,
               (delta) => {
-                const safeDelta = this.redactForExternal(delta, auth.principal);
+                const safeDelta = this.redactForExternal(delta, livePrincipal);
                 if (!safeDelta) return;
                 sendSse({
                   jsonrpc: '2.0',
@@ -1127,7 +1167,7 @@ export class ExternalProtocolsHandler {
               task.output = outcome.content;
               task.error = outcome.error;
               task.updatedAt = this.daemon.clockNow();
-              const safeFinal = this.redactForExternal(outcome.content, auth.principal);
+              const safeFinal = this.redactForExternal(outcome.content, livePrincipal);
               sendSse({
                 jsonrpc: '2.0',
                 id: rpcId,
@@ -1163,7 +1203,7 @@ export class ExternalProtocolsHandler {
       task.output = outcome.content;
       task.error = outcome.error;
       task.updatedAt = this.daemon.clockNow();
-      const safeOut = this.redactForExternal(outcome.content, auth.principal);
+      const safeOut = this.redactForExternal(outcome.content, livePrincipal);
       return helpers.withCors(
         Response.json(
           {

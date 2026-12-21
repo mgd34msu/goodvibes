@@ -591,4 +591,179 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       sink.close();
     }
   });
+
+  test('linear multi-turn parentId chaining and legacy tree prefix preservation never drop prior assistant messages', async () => {
+    const sink = new EventSink(':memory:');
+    const engine = new SessionEngine(sink);
+    engine.setTurnExecutor(async (ctx) => {
+      engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `Reply: ${ctx.prompt}`);
+    });
+    try {
+      const proj = engine.upsertProject({ name: 'LinearTree', path: '/tmp/linear-tree' });
+      const sess = engine.createSession({ projectId: proj.id, title: 'Multi-Turn Linear' });
+
+      // Turn 1 + Turn 2 on a fresh linear session MUST chain user2.parentId -> asst1.id
+      engine.sendMessage(sess.id, 'first prompt');
+      await engine.drainOutbox();
+      engine.sendMessage(sess.id, 'second prompt');
+      await engine.drainOutbox();
+
+      const linearMsgs = sink.listMessages(sess.id);
+      expect(linearMsgs).toHaveLength(4);
+      const [u1, a1, u2, a2] = linearMsgs as [typeof linearMsgs[0], typeof linearMsgs[0], typeof linearMsgs[0], typeof linearMsgs[0]];
+      expect(a1.parentId).toBe(u1.id);
+      expect(u2.parentId).toBe(a1.id);
+      expect(a2.parentId).toBe(u2.id);
+
+      // Switch to a1, run Turn 3 on an alternate branch, then switch back to a2: all 4 messages remain visible
+      sink.switchSessionBranch(sess.id, a1.id);
+      engine.sendMessage(sess.id, 'alt branch prompt');
+      await engine.drainOutbox();
+      expect(sink.listMessages(sess.id).map((m) => m.content)).toEqual([
+        'first prompt',
+        'Reply: first prompt',
+        'alt branch prompt',
+        'Reply: alt branch prompt',
+      ]);
+
+      sink.switchSessionBranch(sess.id, a2.id);
+      expect(sink.listMessages(sess.id).map((m) => m.id)).toEqual([u1.id, a1.id, u2.id, a2.id]);
+      expect(sink.getSessionDetail(sess.id)?.messages.map((m) => m.id)).toEqual([u1.id, a1.id, u2.id, a2.id]);
+
+      const forked = engine.forkSession(sess.id);
+      const forkedMsgs = sink.listMessages(forked.id);
+      expect(forkedMsgs.map((m) => m.content)).toEqual([
+        'first prompt',
+        'Reply: first prompt',
+        'second prompt',
+        'Reply: second prompt',
+      ]);
+      for (let i = 1; i < forkedMsgs.length; i += 1) {
+        expect(forkedMsgs[i]!.parentId).toBe(forkedMsgs[i - 1]!.id);
+      }
+
+      // Legacy DB compatibility: prior unbranched user2 has parent_id = NULL while asst1 has parent_id = u1
+      const leg = engine.createSession({ projectId: proj.id, title: 'Legacy Prefix' });
+      sink.commit([
+        { sessionId: leg.id, event: { type: 'message.upserted', message: { id: 'lu1', sessionId: leg.id, role: 'user', content: 'q1', deliveryState: 'sent', createdAt: 10, updatedAt: 10 } } },
+        { sessionId: leg.id, event: { type: 'message.upserted', message: { id: 'la1', sessionId: leg.id, parentId: 'lu1', role: 'assistant', content: 'a1', deliveryState: 'sent', createdAt: 20, updatedAt: 20 } } },
+        { sessionId: leg.id, event: { type: 'message.upserted', message: { id: 'lb1', sessionId: leg.id, parentId: 'lu1', branchId: 'side', role: 'assistant', content: 'side', deliveryState: 'sent', createdAt: 25, updatedAt: 25 } } },
+        { sessionId: leg.id, event: { type: 'message.upserted', message: { id: 'lu2', sessionId: leg.id, role: 'user', content: 'q2', deliveryState: 'sent', createdAt: 30, updatedAt: 30 } } },
+        { sessionId: leg.id, event: { type: 'message.upserted', message: { id: 'la2', sessionId: leg.id, parentId: 'lu2', role: 'assistant', content: 'a2', deliveryState: 'sent', createdAt: 40, updatedAt: 40 } } },
+      ]);
+      sink.switchSessionBranch(leg.id, 'la2');
+      // Must preserve la1 via prefixIds while still excluding branched sibling lb1!
+      expect(sink.listMessages(leg.id).map((m) => m.id)).toEqual(['lu1', 'la1', 'lu2', 'la2']);
+      expect(sink.getSessionDetail(leg.id)?.messages.map((m) => m.id)).toEqual(['lu1', 'la1', 'lu2', 'la2']);
+      const forkedLeg = engine.forkSession(leg.id);
+      const forkedLegMsgs = sink.listMessages(forkedLeg.id);
+      expect(forkedLegMsgs.map((m) => m.content)).toEqual(['q1', 'a1', 'q2', 'a2']);
+      for (let i = 1; i < forkedLegMsgs.length; i += 1) {
+        expect(forkedLegMsgs[i]!.parentId).toBe(forkedLegMsgs[i - 1]!.id);
+      }
+
+      // Sibling appendMessage on a linear session chains onto the latest message when parentId is omitted
+      const linAppend = engine.createSession({ projectId: proj.id, title: 'Linear Append' });
+      sink.commit([
+        { sessionId: linAppend.id, event: { type: 'message.upserted', message: { id: 'au1', sessionId: linAppend.id, role: 'user', content: 'hi', deliveryState: 'sent', createdAt: 1, updatedAt: 1 } } },
+        { sessionId: linAppend.id, event: { type: 'message.upserted', message: { id: 'aa1', sessionId: linAppend.id, parentId: 'au1', role: 'assistant', content: 'yo', deliveryState: 'sent', createdAt: 2, updatedAt: 2 } } },
+      ]);
+      const appended = sink.appendMessage({ id: 'au2', sessionId: linAppend.id, role: 'user', content: 'next', deliveryState: 'sent', createdAt: 3, updatedAt: 3 });
+      expect(appended.parentId).toBe('aa1');
+      expect(sink.listMessages(linAppend.id).map((m) => m.id)).toEqual(['au1', 'aa1', 'au2']);
+    } finally {
+      engine.dispose();
+      sink.close();
+    }
+  });
+
+  test('suspended and closed session guards hold across suspendTurn, resumeSuspension, approval.resolved, outbox requeue, cancelTurn, and switchSessionBranch', () => {
+    const sink = new EventSink(':memory:');
+    const engine = new SessionEngine(sink);
+    try {
+      const proj = engine.upsertProject({ name: 'Guards', path: '/tmp/guards' });
+      const closedSess = engine.createSession({ projectId: proj.id, title: 'Closed' });
+      const suspSess = engine.createSession({ projectId: proj.id, title: 'Suspended' });
+      sink.appendMessage({ id: 'cm1', sessionId: closedSess.id, role: 'user', content: 'c1', deliveryState: 'sent' });
+      sink.appendMessage({ id: 'sm1', sessionId: suspSess.id, role: 'user', content: 's1', deliveryState: 'sent' });
+      sink.appendMessage({ id: 'sm2', sessionId: suspSess.id, parentId: 'sm1', role: 'assistant', content: 's2', deliveryState: 'sent' });
+
+      // Close closedSess
+      sink.commit([{
+        sessionId: closedSess.id,
+        event: { type: 'session.updated', session: { ...sink.getSession(closedSess.id)!, status: 'closed', activeTurnId: null, updatedAt: Date.now() } },
+      }]);
+
+      // 1. suspendTurn & switchSessionBranch & rewindSessionMessages reject closed sessions
+      expect(() => sink.suspendTurn({ sessionId: closedSess.id, reason: 'nope', wakeAt: 99_999 })).toThrow(/closed/i);
+      expect(sink.getActiveSuspension(closedSess.id)).toBeUndefined();
+      expect(() => sink.switchSessionBranch(closedSess.id, 'cm1')).toThrow(/closed/i);
+      expect(() => sink.rewindSessionMessages(closedSess.id, 'cm1')).toThrow(/closed/i);
+
+      // Force a stale activeTurnId on closedSess; cancelTurn MUST still return false and leave it closed
+      sink.db.query("UPDATE sessions SET active_turn_id = 'stale_closed_turn' WHERE id = ?").run(closedSess.id);
+      expect(engine.cancelTurn(closedSess.id)).toBe(false);
+      expect(sink.getSession(closedSess.id)?.status).toBe('closed');
+
+      // 2. Suspend suspSess, then verify approval.requested / approval.resolved do NOT clobber 'suspended'
+      const susp = sink.suspendTurn({ sessionId: suspSess.id, reason: 'wait_signal', signalName: 'ready' });
+      expect(sink.getSession(suspSess.id)?.status).toBe('suspended');
+      const now = Date.now();
+      sink.commit([
+        {
+          sessionId: suspSess.id,
+          event: {
+            type: 'approval.requested',
+            approval: { id: 'appr_s1', sessionId: suspSess.id, turnId: 't_s', callId: 'c_s', toolName: 'exec', riskClass: 'exec', summary: 'late req', status: 'pending', createdAt: now },
+          },
+        },
+        {
+          sessionId: suspSess.id,
+          event: {
+            type: 'approval.resolved',
+            approval: { id: 'appr_s1', sessionId: suspSess.id, turnId: 't_s', callId: 'c_s', toolName: 'exec', riskClass: 'exec', summary: 'late req', status: 'denied', decisionReason: 'stale', createdAt: now, resolvedAt: now + 1 },
+          },
+        },
+      ]);
+      expect(sink.getSession(suspSess.id)?.status).toBe('suspended');
+
+      // 3. requeueDeadLetterOutbox & resolveUnknownOutboxRow('requeue') MUST refuse suspended sessions
+      const dlId = sink.enqueueOutboxEffect({
+        kind: 'run_turn',
+        sessionId: suspSess.id,
+        payload: { sessionId: suspSess.id, turnId: 't_dl', userMessageId: 'sm1', assistantMessageId: 'sm2', prompt: 'retry' },
+      });
+      sink.deadLetterOutbox(dlId, 'boom');
+      expect(sink.requeueDeadLetterOutbox(dlId)).toBe(false);
+      expect(sink.getSession(suspSess.id)?.status).toBe('suspended');
+
+      // 4. switchSessionBranch & rewindSessionMessages reject suspended sessions
+      expect(() => sink.switchSessionBranch(suspSess.id, 'sm1')).toThrow(/suspended/i);
+      expect(() => sink.rewindSessionMessages(suspSess.id, 'sm1')).toThrow(/suspended/i);
+
+      // 5. Closing a suspended session prevents resumeSuspension from resuming it
+      const closingSess = engine.createSession({ projectId: proj.id, title: 'CloseWhileSuspended' });
+      const closingSusp = sink.suspendTurn({ sessionId: closingSess.id, reason: 'wait', wakeAt: 100 });
+      sink.commit([{
+        sessionId: closingSess.id,
+        event: { type: 'session.updated', session: { ...sink.getSession(closingSess.id)!, status: 'closed', activeTurnId: null, updatedAt: Date.now() } },
+      }]);
+      expect(sink.resumeSuspension(closingSusp.id, { resumedBy: 'timer' })).toBeUndefined();
+      expect(sink.getSession(closingSess.id)?.status).toBe('closed');
+
+      // 6. cancelTurn on suspended session with a stale activeTurnId & streaming message settles cleanly to idle
+      sink.db.query("UPDATE sessions SET active_turn_id = 't_stale_susp' WHERE id = ?").run(suspSess.id);
+      sink.db.query(
+        "INSERT INTO messages (id, session_id, turn_id, role, content, delivery_state, created_at, updated_at) VALUES ('sm_stream', ?, 't_stale_susp', 'assistant', 'partial', 'streaming', ?, ?)",
+      ).run(suspSess.id, now, now);
+      expect(engine.cancelTurn(suspSess.id)).toBe(true);
+      expect(sink.getSession(suspSess.id)?.status).toBe('idle');
+      expect(sink.getActiveSuspension(suspSess.id)).toBeUndefined();
+      expect(sink.getMessage('sm_stream')?.deliveryState).toBe('cancelled');
+      expect(susp.id).toBeTruthy();
+    } finally {
+      engine.dispose();
+      sink.close();
+    }
+  });
 });

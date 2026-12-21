@@ -305,7 +305,11 @@ async function runLazyDdlBootProof(): Promise<string[]> {
     if (daemon) {
       await daemon.stop();
     }
-    rmSync(dataDir, { recursive: true, force: true });
+    try {
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      // Windows may keep SQLite WAL handles briefly open after stop
+    }
   }
 }
 

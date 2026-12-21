@@ -535,7 +535,11 @@ async function main(): Promise<void> {
     else process.env['GOODVIBES_HOME'] = prevGvHome;
     if (prevIsolated === undefined) delete process.env['GOODVIBES_TEST_ISOLATED'];
     else process.env['GOODVIBES_TEST_ISOLATED'] = prevIsolated;
-    rmSync(tempRoot, { recursive: true, force: true });
+    try {
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      // Windows may keep SQLite WAL handles briefly open after stop
+    }
   }
 }
 

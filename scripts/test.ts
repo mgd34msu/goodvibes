@@ -345,7 +345,11 @@ const runWorker = async (): Promise<void> => {
         if (killTimer) clearTimeout(killTimer);
       }
     } finally {
-      rmSync(sandboxHome, { recursive: true, force: true });
+      try {
+        rmSync(sandboxHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+        // Windows may hold temp SQLite/file handles briefly after child exit
+      }
     }
   }
 };

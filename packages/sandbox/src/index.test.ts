@@ -343,9 +343,9 @@ describe('@goodvibes/sandbox', () => {
               return false;
             }
           };
-          // `<&0` prevents POSIX non-interactive background job stdin redirect to /dev/null so `cat` stays alive until killed
+          // Save stdin onto fd 3 before backgrounding so both dash (/bin/sh on Debian/Ubuntu) and bash keep `cat` alive until killed
           const child = spawnContainedProcess(
-            ['sh', '-c', 'cat <&0 >/dev/null & echo "$!"; wait'],
+            ['sh', '-c', 'exec 3<&0; cat <&3 >/dev/null & echo "$!"; wait'],
             { cwd: dir, sandboxPolicy: 'host', stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
           );
           const keepStdinOpen = child.stdin;

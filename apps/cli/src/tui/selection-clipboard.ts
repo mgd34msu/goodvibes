@@ -230,7 +230,6 @@ export function clipboardWritePrograms(
   // Never fill a remote machine's clipboard over SSH — go straight to OSC 52
   if (env['SSH_CONNECTION'] || env['SSH_TTY']) return [];
   if (platform === 'darwin') return [['pbcopy']];
-  if (platform === 'win32') return [['clip.exe']];
   const progs: (readonly string[])[] = [];
   if (env['WAYLAND_DISPLAY']) progs.push(['wl-copy']);
   if (env['DISPLAY']) {

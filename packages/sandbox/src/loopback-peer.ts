@@ -25,12 +25,6 @@ export type DarwinLoopbackSocketProbe = (query: {
   readonly currentUid: number;
 }) => readonly LoopbackTcpSocketRecord[] | null;
 
-export type WindowsLoopbackSocketProbe = (query: {
-  readonly remoteAddress: string;
-  readonly remotePort: number;
-  readonly boundPort: number;
-}) => readonly LoopbackTcpSocketRecord[] | null;
-
 export interface LoopbackPeerOwnerOptions {
   readonly platform?: NodeJS.Platform | undefined;
   /** Override current process UID on Linux/macOS (primarily for deterministic tests). */
@@ -41,8 +35,6 @@ export interface LoopbackPeerOwnerOptions {
   readonly byteOrder?: 'LE' | 'BE' | undefined;
   /** Injectable macOS socket ownership probe for deterministic unit tests. */
   readonly darwinSocketProbe?: DarwinLoopbackSocketProbe | undefined;
-  /** Injectable Windows socket ownership probe for deterministic unit tests. */
-  readonly windowsSocketProbe?: WindowsLoopbackSocketProbe | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -552,305 +544,6 @@ function verifyDarwinLoopbackPeerOwner(
 }
 
 // ---------------------------------------------------------------------------
-// Windows `iphlpapi.dll` + `advapi32.dll` (`GetExtendedTcpTable` + `EqualSid`)
-// ---------------------------------------------------------------------------
-
-const WIN32_AF_INET = 2;
-const WIN32_AF_INET6 = 23;
-const WIN32_TCP_TABLE_OWNER_PID_ALL = 5;
-const WIN32_MIB_TCP_STATE_ESTAB = 5;
-const WIN32_ERROR_INSUFFICIENT_BUFFER = 122;
-const WIN32_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
-const WIN32_TOKEN_QUERY = 0x0008;
-const WIN32_TOKEN_USER_INFO_CLASS = 1;
-
-export const WIN32_MIB_TCPROW_OWNER_PID_SIZE = 24;
-export const WIN32_MIB_TCP6ROW_OWNER_PID_SIZE = 56;
-
-/**
- * Parse a Windows `MIB_TCPTABLE_OWNER_PID` buffer returned by
- * `GetExtendedTcpTable(..., AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)`.
- * Exported for cross-platform binary layout verification tests.
- */
-export function parseWindowsTcp4Table(buf: Uint8Array): readonly LoopbackTcpSocketRecord[] {
-  if (buf.byteLength < 4) return [];
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const count = view.getUint32(0, true);
-  const maxEntries = Math.floor((buf.byteLength - 4) / WIN32_MIB_TCPROW_OWNER_PID_SIZE);
-  const n = Math.min(count, maxEntries);
-  const out: LoopbackTcpSocketRecord[] = [];
-
-  for (let i = 0; i < n; i += 1) {
-    const off = 4 + i * WIN32_MIB_TCPROW_OWNER_PID_SIZE;
-    const state = view.getUint32(off, true);
-    if (state !== WIN32_MIB_TCP_STATE_ESTAB) continue;
-
-    const localIp = `${buf[off + 4]}.${buf[off + 5]}.${buf[off + 6]}.${buf[off + 7]}`;
-    const localPort = swapPort16(view.getUint32(off + 8, true));
-    const remoteIp = `${buf[off + 12]}.${buf[off + 13]}.${buf[off + 14]}.${buf[off + 15]}`;
-    const remotePort = swapPort16(view.getUint32(off + 16, true));
-    const owningPid = view.getUint32(off + 20, true);
-
-    if (!isValidPort(localPort) || !isValidPort(remotePort)) continue;
-    const localNorm = normalizeLoopbackAddress(localIp);
-    const remoteNorm = normalizeLoopbackAddress(remoteIp);
-    if (!localNorm || !remoteNorm) continue;
-
-    out.push({
-      family: 'ipv4',
-      localAddress: localNorm.canonical,
-      localPort,
-      remoteAddress: remoteNorm.canonical,
-      remotePort,
-      state: 'ESTABLISHED',
-      ownerPid: owningPid,
-    });
-  }
-  return out;
-}
-
-/**
- * Parse a Windows `MIB_TCP6TABLE_OWNER_PID` buffer returned by
- * `GetExtendedTcpTable(..., AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0)`.
- * Exported for cross-platform binary layout verification tests.
- */
-export function parseWindowsTcp6Table(buf: Uint8Array): readonly LoopbackTcpSocketRecord[] {
-  if (buf.byteLength < 4) return [];
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const count = view.getUint32(0, true);
-  const maxEntries = Math.floor((buf.byteLength - 4) / WIN32_MIB_TCP6ROW_OWNER_PID_SIZE);
-  const n = Math.min(count, maxEntries);
-  const out: LoopbackTcpSocketRecord[] = [];
-
-  for (let i = 0; i < n; i += 1) {
-    const off = 4 + i * WIN32_MIB_TCP6ROW_OWNER_PID_SIZE;
-    const state = view.getUint32(off + 48, true);
-    if (state !== WIN32_MIB_TCP_STATE_ESTAB) continue;
-
-    const localNorm = formatLoopbackFromIpv6Bytes(buf.subarray(off, off + 16));
-    const localPort = swapPort16(view.getUint32(off + 20, true));
-    const remoteNorm = formatLoopbackFromIpv6Bytes(buf.subarray(off + 24, off + 40));
-    const remotePort = swapPort16(view.getUint32(off + 44, true));
-    const owningPid = view.getUint32(off + 52, true);
-
-    if (!isValidPort(localPort) || !isValidPort(remotePort) || !localNorm || !remoteNorm) continue;
-
-    out.push({
-      family: localNorm.family,
-      localAddress: localNorm.canonical,
-      localPort,
-      remoteAddress: remoteNorm.canonical,
-      remotePort,
-      state: 'ESTABLISHED',
-      ownerPid: owningPid,
-    });
-  }
-  return out;
-}
-
-interface WindowsLoopbackFfi {
-  GetExtendedTcpTable(
-    pTcpTable: Uint8Array | null,
-    pdwSize: Uint32Array,
-    bOrder: number,
-    ulAf: number,
-    tableClass: number,
-    reserved: number,
-  ): number;
-  GetCurrentProcess(): bigint;
-  OpenProcess(dwDesiredAccess: number, bInheritHandle: number, dwProcessId: number): bigint;
-  CloseHandle(hObject: bigint): number;
-  OpenProcessToken(processHandle: bigint, desiredAccess: number, tokenHandle: BigUint64Array): number;
-  GetTokenInformation(
-    tokenHandle: bigint,
-    tokenInfoClass: number,
-    tokenInfo: Uint8Array | null,
-    tokenInfoLength: number,
-    returnLength: Uint32Array,
-  ): number;
-  EqualSid(pSid1: bigint, pSid2: bigint): number;
-}
-
-let cachedWindowsLoopbackFfi: WindowsLoopbackFfi | null | undefined;
-
-function loadWindowsLoopbackFfi(): WindowsLoopbackFfi | null {
-  if (cachedWindowsLoopbackFfi !== undefined) return cachedWindowsLoopbackFfi;
-  if (process.platform !== 'win32') {
-    cachedWindowsLoopbackFfi = null;
-    return null;
-  }
-  try {
-    const iphlpapi = dlopen('iphlpapi.dll', {
-      GetExtendedTcpTable: {
-        args: [FFIType.ptr, FFIType.ptr, FFIType.i32, FFIType.u32, FFIType.u32, FFIType.u32],
-        returns: FFIType.u32,
-      },
-    });
-    const kernel32 = dlopen('kernel32.dll', {
-      GetCurrentProcess: {
-        args: [],
-        returns: FFIType.u64,
-      },
-      OpenProcess: {
-        args: [FFIType.u32, FFIType.i32, FFIType.u32],
-        returns: FFIType.u64,
-      },
-      CloseHandle: {
-        args: [FFIType.u64],
-        returns: FFIType.i32,
-      },
-    });
-    const advapi32 = dlopen('advapi32.dll', {
-      OpenProcessToken: {
-        args: [FFIType.u64, FFIType.u32, FFIType.ptr],
-        returns: FFIType.i32,
-      },
-      GetTokenInformation: {
-        args: [FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr],
-        returns: FFIType.i32,
-      },
-      EqualSid: {
-        args: [FFIType.u64, FFIType.u64],
-        returns: FFIType.i32,
-      },
-    });
-    cachedWindowsLoopbackFfi = {
-      GetExtendedTcpTable: (tbl, sz, ord, af, cls, res) =>
-        iphlpapi.symbols.GetExtendedTcpTable(tbl, sz, ord, af, cls, res),
-      GetCurrentProcess: () => kernel32.symbols.GetCurrentProcess(),
-      OpenProcess: (access, inherit, pid) => kernel32.symbols.OpenProcess(access, inherit, pid),
-      CloseHandle: (h) => kernel32.symbols.CloseHandle(h),
-      OpenProcessToken: (hProc, access, outTok) => advapi32.symbols.OpenProcessToken(hProc, access, outTok),
-      GetTokenInformation: (hTok, cls, buf, len, retLen) =>
-        advapi32.symbols.GetTokenInformation(hTok, cls, buf, len, retLen),
-      EqualSid: (s1, s2) => advapi32.symbols.EqualSid(s1, s2),
-    };
-    return cachedWindowsLoopbackFfi;
-  } catch {
-    cachedWindowsLoopbackFfi = null;
-    return null;
-  }
-}
-
-function readTokenUserBuffer(
-  ffi: WindowsLoopbackFfi,
-  processHandle: bigint,
-): { readonly buf: Uint8Array; readonly sidPtr: bigint } | null {
-  const tokenOut = new BigUint64Array(1);
-  if (ffi.OpenProcessToken(processHandle, WIN32_TOKEN_QUERY, tokenOut) === 0) return null;
-  const hToken = tokenOut[0] ?? 0n;
-  if (hToken === 0n) return null;
-  try {
-    const needed = new Uint32Array(1);
-    ffi.GetTokenInformation(hToken, WIN32_TOKEN_USER_INFO_CLASS, null, 0, needed);
-    const size = needed[0] ?? 0;
-    if (size < 16 || size > 65_536) return null;
-    const buf = new Uint8Array(size);
-    const ok = ffi.GetTokenInformation(hToken, WIN32_TOKEN_USER_INFO_CLASS, buf, size, needed);
-    if (ok === 0) return null;
-    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-    // TOKEN_USER.User.Sid is the first pointer-sized field (offset 0)
-    const sidPtr = view.getBigUint64(0, true);
-    if (sidPtr === 0n) return null;
-    return { buf, sidPtr };
-  } finally {
-    try { ffi.CloseHandle(hToken); } catch { /* ignore */ }
-  }
-}
-
-function isWindowsPidSameTokenSid(ffi: WindowsLoopbackFfi, pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  const selfToken = readTokenUserBuffer(ffi, ffi.GetCurrentProcess());
-  if (!selfToken) return false;
-
-  const hPeer = ffi.OpenProcess(WIN32_PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-  if (hPeer === 0n) return false;
-  try {
-    const peerToken = readTokenUserBuffer(ffi, hPeer);
-    if (!peerToken) return false;
-    return ffi.EqualSid(selfToken.sidPtr, peerToken.sidPtr) !== 0;
-  } finally {
-    try { ffi.CloseHandle(hPeer); } catch { /* ignore */ }
-  }
-}
-
-function queryNativeWindowsLoopbackSockets(
-  targetFamily: 'ipv4' | 'ipv6',
-): readonly LoopbackTcpSocketRecord[] | null {
-  const ffi = loadWindowsLoopbackFfi();
-  if (!ffi) return null;
-
-  const families: readonly number[] =
-    targetFamily === 'ipv6' ? [WIN32_AF_INET6] : [WIN32_AF_INET, WIN32_AF_INET6];
-  const all: LoopbackTcpSocketRecord[] = [];
-
-  try {
-    for (const af of families) {
-      const sizeArr = new Uint32Array(1);
-      const firstStatus = ffi.GetExtendedTcpTable(
-        null,
-        sizeArr,
-        0,
-        af,
-        WIN32_TCP_TABLE_OWNER_PID_ALL,
-        0,
-      );
-      if (firstStatus !== WIN32_ERROR_INSUFFICIENT_BUFFER && firstStatus !== 0) {
-        return null;
-      }
-      const allocSize = Math.max((sizeArr[0] ?? 0) + 4096, 4096);
-      const tableBuf = new Uint8Array(allocSize);
-      sizeArr[0] = allocSize;
-      const status = ffi.GetExtendedTcpTable(
-        tableBuf,
-        sizeArr,
-        0,
-        af,
-        WIN32_TCP_TABLE_OWNER_PID_ALL,
-        0,
-      );
-      if (status !== 0) return null;
-      const parsed =
-        af === WIN32_AF_INET
-          ? parseWindowsTcp4Table(tableBuf)
-          : parseWindowsTcp6Table(tableBuf);
-      for (const rec of parsed) {
-        const sameOwner = rec.ownerPid !== undefined ? isWindowsPidSameTokenSid(ffi, rec.ownerPid) : false;
-        all.push({ ...rec, sameOwner });
-      }
-    }
-    return all;
-  } catch {
-    return null;
-  }
-}
-
-function verifyWindowsLoopbackPeerOwner(
-  targetRemote: NormalizedLoopbackAddress,
-  remotePort: number,
-  boundPort: number,
-  probe?: WindowsLoopbackSocketProbe,
-): boolean {
-  let records: readonly LoopbackTcpSocketRecord[] | null;
-  try {
-    records = probe
-      ? probe({ remoteAddress: targetRemote.canonical, remotePort, boundPort })
-      : queryNativeWindowsLoopbackSockets(targetRemote.family);
-  } catch {
-    return false;
-  }
-  if (!records) return false;
-
-  let foundMatch = false;
-  for (const rec of records) {
-    if (!matchesClientLoopbackSocket(rec, targetRemote, remotePort, boundPort)) continue;
-    if (rec.sameOwner !== true) return false;
-    foundMatch = true;
-  }
-  return foundMatch;
-}
-
-// ---------------------------------------------------------------------------
 // Cross-OS Entry Point
 // ---------------------------------------------------------------------------
 
@@ -858,13 +551,10 @@ function verifyWindowsLoopbackPeerOwner(
  * Synchronously verify that a loopback TCP peer `(remoteAddress, remotePort)` connected
  * to local server port `boundPort` belongs to the SAME OS user/owner as the current process.
  *
- * - **Linux**: parses `/proc/net/tcp` and `/proc/net/tcp6` matching `state=01` (ESTABLISHED)
- *   and `uid === process.getuid()`.
+ * - **Linux (including WSL2)**: parses `/proc/net/tcp` and `/proc/net/tcp6` matching
+ *   `state=01` (ESTABLISHED) and `uid === process.getuid()`.
  * - **macOS**: queries native `libSystem.B.dylib` (`proc_listpids` + `proc_pidfdinfo`) via
  *   `bun:ffi` with zero subprocesses.
- * - **Windows**: queries native `iphlpapi.dll` (`GetExtendedTcpTable`) + `advapi32.dll`
- *   (`OpenProcessToken` / `GetTokenInformation(TokenUser)` / `EqualSid`) via `bun:ffi`
- *   with zero subprocesses.
  *
  * Strictly fail-closed: non-loopback addresses, invalid ports, probe/FFI errors, and
  * unsupported platforms always return `false`.
@@ -905,15 +595,6 @@ export function isLoopbackPeerSameOwner(
       boundPort,
       uid,
       opts?.darwinSocketProbe,
-    );
-  }
-
-  if (platform === 'win32') {
-    return verifyWindowsLoopbackPeerOwner(
-      normalized,
-      remotePort,
-      boundPort,
-      opts?.windowsSocketProbe,
     );
   }
 

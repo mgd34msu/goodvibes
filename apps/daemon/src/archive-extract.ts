@@ -1,6 +1,6 @@
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
-import { gunzipSync, inflateRawSync } from 'node:zlib';
+import { gunzipSync } from 'node:zlib';
 import { syncDirectoryBestEffort, writeAllSync } from '@goodvibes/sandbox';
 
 export const DEFAULT_MAX_ARCHIVE_ENTRIES = 2_000;
@@ -15,14 +15,8 @@ export const ALLOWED_POSIX_BINARIES: ReadonlySet<string> = new Set([
   'goodvibes-daemon',
 ]);
 
-export const ALLOWED_WIN32_BINARIES: ReadonlySet<string> = new Set([
-  'goodvibes.exe',
-  'goodvibes-agent.exe',
-  'goodvibes-daemon.exe',
-]);
-
-export type ReleaseArchiveFormat = 'tar.gz' | 'zip';
-export type ArchiveTargetPlatform = 'posix' | 'win32';
+export type ReleaseArchiveFormat = 'tar.gz';
+export type ArchiveTargetPlatform = 'posix';
 
 export interface ExtractArchiveOptions {
   readonly format: ReleaseArchiveFormat;
@@ -46,13 +40,13 @@ export interface StagedArchiveResult {
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
 
-export function allowedBinariesForPlatform(platform: ArchiveTargetPlatform): ReadonlySet<string> {
-  return platform === 'win32' ? ALLOWED_WIN32_BINARIES : ALLOWED_POSIX_BINARIES;
+export function allowedBinariesForPlatform(_platform: ArchiveTargetPlatform = 'posix'): ReadonlySet<string> {
+  return ALLOWED_POSIX_BINARIES;
 }
 
 /**
  * Strictly validates and normalizes an archive member path against the GoodVibes release allowlist:
- * - Only `goodvibes`, `goodvibes-agent`, `goodvibes-daemon` (with `.exe` on win32) at archive root,
+ * - Only `goodvibes`, `goodvibes-agent`, `goodvibes-daemon` at archive root,
  *   and `web-dist/**` files/directories.
  * - Rejects absolute paths, `..` traversal, `.` interior segments, backslashes, drive letters,
  *   empty segments, control characters, and null bytes.
@@ -434,238 +428,14 @@ function extractTarGzArchive(
   };
 }
 
-function findZipEocdOffset(bytes: Uint8Array, view: DataView): number {
-  if (bytes.byteLength < 22) {
-    throw new Error('Invalid zip archive: file too short for EOCD record');
-  }
-  const minOffset = Math.max(0, bytes.byteLength - 65_557);
-  for (let pos = bytes.byteLength - 22; pos >= minOffset; pos -= 1) {
-    if (view.getUint32(pos, true) === 0x06054b50) {
-      const commentLen = view.getUint16(pos + 20, true);
-      if (pos + 22 + commentLen === bytes.byteLength) {
-        return pos;
-      }
-    }
-  }
-  throw new Error('Invalid zip archive: End of Central Directory record not found');
-}
-
-function extractZipArchive(
-  bytes: Uint8Array,
-  platform: ArchiveTargetPlatform,
-  maxEntries: number,
-  maxTotalBytes: number,
-): ExtractedReleaseArchive {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const eocdOffset = findZipEocdOffset(bytes, view);
-
-  const diskNumber = view.getUint16(eocdOffset + 4, true);
-  const cdStartDisk = view.getUint16(eocdOffset + 6, true);
-  const entriesOnDisk = view.getUint16(eocdOffset + 8, true);
-  const totalEntries = view.getUint16(eocdOffset + 10, true);
-  const cdSize = view.getUint32(eocdOffset + 12, true);
-  const cdOffset = view.getUint32(eocdOffset + 16, true);
-
-  if (diskNumber !== 0 || cdStartDisk !== 0 || entriesOnDisk !== totalEntries) {
-    throw new Error('Refused multi-disk zip archive');
-  }
-  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
-    throw new Error('Refused unsupported Zip64 archive');
-  }
-  if (cdOffset + cdSize > eocdOffset) {
-    throw new Error('Invalid zip archive: Central Directory extends past EOCD');
-  }
-  if (totalEntries > maxEntries) {
-    throw new Error(`Archive exceeded maximum entry limit (${maxEntries})`);
-  }
-
-  const binaries = new Map<string, Uint8Array>();
-  const webDistFiles = new Map<string, Uint8Array>();
-  const seenLowerPaths = new Set<string>();
-  const allowedBins = allowedBinariesForPlatform(platform);
-
-  let cdCursor = cdOffset;
-  const cdEnd = cdOffset + cdSize;
-  let totalBytes = 0;
-
-  for (let idx = 0; idx < totalEntries; idx += 1) {
-    if (cdCursor + 46 > cdEnd) {
-      throw new Error('Invalid zip archive: truncated Central Directory header');
-    }
-    if (view.getUint32(cdCursor, true) !== 0x02014b50) {
-      throw new Error('Invalid zip archive: bad Central Directory header signature');
-    }
-
-    const versionMadeBy = view.getUint16(cdCursor + 4, true);
-    const flags = view.getUint16(cdCursor + 8, true);
-    const method = view.getUint16(cdCursor + 10, true);
-    const expectedCrc32 = view.getUint32(cdCursor + 16, true);
-    const compressedSize = view.getUint32(cdCursor + 20, true);
-    const uncompressedSize = view.getUint32(cdCursor + 24, true);
-    const fileNameLen = view.getUint16(cdCursor + 28, true);
-    const extraLen = view.getUint16(cdCursor + 30, true);
-    const commentLen = view.getUint16(cdCursor + 32, true);
-    const externalAttrs = view.getUint32(cdCursor + 38, true);
-    const localHeaderOffset = view.getUint32(cdCursor + 42, true);
-
-    if ((flags & 0x0001) !== 0) {
-      throw new Error('Refused encrypted zip archive entry');
-    }
-    if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localHeaderOffset === 0xffffffff) {
-      throw new Error('Refused unsupported Zip64 entry');
-    }
-    if (cdCursor + 46 + fileNameLen + extraLen + commentLen > cdEnd) {
-      throw new Error('Invalid zip archive: Central Directory entry extends past directory bounds');
-    }
-
-    const cdNameBytes = bytes.subarray(cdCursor + 46, cdCursor + 46 + fileNameLen);
-    const rawName = utf8Decoder.decode(cdNameBytes);
-    cdCursor += 46 + fileNameLen + extraLen + commentLen;
-
-    // Inspect Unix file-type bits encoded in upper 16 bits of external attributes
-    const creatorHost = (versionMadeBy >> 8) & 0xff;
-    const unixMode = (externalAttrs >>> 16) & 0xffff;
-    const unixFileType = unixMode & 0o170000;
-    const dosAttrs = externalAttrs & 0xff;
-
-    if (unixFileType !== 0) {
-      if (unixFileType === 0o120000) {
-        throw new Error(`Refused unsafe zip entry (symlink): "${rawName}"`);
-      }
-      if (unixFileType !== 0o100000 && unixFileType !== 0o040000) {
-        throw new Error(`Refused unsafe zip entry (non-regular mode 0o${unixFileType.toString(8)}): "${rawName}"`);
-      }
-    }
-
-    const isDirectory =
-      rawName.endsWith('/')
-      || unixFileType === 0o040000
-      || (creatorHost === 0 && (dosAttrs & 0x10) !== 0);
-
-    if (unixFileType === 0o100000 && rawName.endsWith('/')) {
-      throw new Error(`Refused ambiguous zip entry marked as both regular file and directory: "${rawName}"`);
-    }
-
-    // Verify corresponding Local File Header matches Central Directory metadata
-    if (localHeaderOffset + 30 > cdOffset) {
-      throw new Error(`Invalid zip archive: local header out of bounds for "${rawName}"`);
-    }
-    if (view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
-      throw new Error(`Invalid zip archive: bad local file header signature for "${rawName}"`);
-    }
-    const localMethod = view.getUint16(localHeaderOffset + 8, true);
-    if (localMethod !== method) {
-      throw new Error(`Invalid zip archive: compression method mismatch for "${rawName}"`);
-    }
-    const localNameLen = view.getUint16(localHeaderOffset + 26, true);
-    const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
-    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
-    if (dataStart > cdOffset || dataStart + compressedSize > cdOffset) {
-      throw new Error(`Invalid zip archive: entry data out of bounds for "${rawName}"`);
-    }
-    if (localNameLen !== fileNameLen) {
-      throw new Error(`Invalid zip archive: local/central filename mismatch for "${rawName}"`);
-    }
-    const localNameStart = localHeaderOffset + 30;
-    for (let i = 0; i < fileNameLen; i += 1) {
-      if (bytes[localNameStart + i] !== cdNameBytes[i]) {
-        throw new Error(`Invalid zip archive: local/central filename mismatch for "${rawName}"`);
-      }
-    }
-
-    const normalized = normalizeAndValidateArchivePath(rawName, isDirectory, platform);
-    if (isDirectory) {
-      if (compressedSize !== 0 || uncompressedSize !== 0) {
-        throw new Error(`Refused zip directory entry with non-zero payload: "${rawName}"`);
-      }
-      continue;
-    }
-    if (normalized === null) continue;
-
-    const lower = normalized.toLowerCase();
-    if (seenLowerPaths.has(lower)) {
-      throw new Error(`Refused duplicate archive entry: "${normalized}"`);
-    }
-    seenLowerPaths.add(lower);
-
-    if (uncompressedSize > maxTotalBytes - totalBytes) {
-      throw new Error(`Archive decompressed size exceeded maximum limit (${maxTotalBytes} bytes)`);
-    }
-
-    const compressedSlice = bytes.subarray(dataStart, dataStart + compressedSize);
-    let fileBytes: Uint8Array;
-
-    if (method === 0) {
-      if (compressedSize !== uncompressedSize) {
-        throw new Error(`Invalid stored zip entry size mismatch for "${normalized}"`);
-      }
-      fileBytes = compressedSlice.slice();
-    } else if (method === 8) {
-      const remainingBudget = maxTotalBytes - totalBytes;
-      try {
-        const inflated = inflateRawSync(compressedSlice, { maxOutputLength: remainingBudget });
-        fileBytes = new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength);
-      } catch (err) {
-        if (isBombLimitError(err)) {
-          throw new Error(`Archive decompressed size exceeded maximum limit (${maxTotalBytes} bytes)`);
-        }
-        throw new Error(`Failed to inflate zip entry "${normalized}": ${err instanceof Error ? err.message : String(err)}`);
-      }
-      if (fileBytes.byteLength !== uncompressedSize) {
-        throw new Error(
-          `Invalid zip entry "${normalized}": inflated length ${fileBytes.byteLength} !== declared ${uncompressedSize}`,
-        );
-      }
-    } else {
-      throw new Error(`Refused unsupported zip compression method (${method}) for "${normalized}"`);
-    }
-
-    const actualCrc32 = Bun.hash.crc32(fileBytes) >>> 0;
-    if (actualCrc32 !== (expectedCrc32 >>> 0)) {
-      throw new Error(`CRC-32 mismatch for zip entry "${normalized}"`);
-    }
-
-    totalBytes += fileBytes.byteLength;
-    if (totalBytes > maxTotalBytes) {
-      throw new Error(`Archive decompressed size exceeded maximum limit (${maxTotalBytes} bytes)`);
-    }
-
-    if (allowedBins.has(normalized)) {
-      binaries.set(normalized, fileBytes);
-    } else {
-      webDistFiles.set(normalized, fileBytes);
-    }
-  }
-
-  if (cdCursor !== cdEnd) {
-    throw new Error('Invalid zip archive: trailing bytes in Central Directory');
-  }
-  if (binaries.size === 0) {
-    throw new Error('Release archive did not contain any allowed GoodVibes binaries');
-  }
-
-  return {
-    format: 'zip',
-    binaries,
-    webDistFiles,
-    entryCount: totalEntries,
-    totalBytes,
-  };
-}
-
 export function extractReleaseArchive(
   archiveBytes: Uint8Array,
   options: ExtractArchiveOptions,
 ): ExtractedReleaseArchive {
-  const platform: ArchiveTargetPlatform =
-    options.platform ?? (process.platform === 'win32' ? 'win32' : 'posix');
+  const platform: ArchiveTargetPlatform = options.platform ?? 'posix';
   const maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_MAX_ARCHIVE_ENTRIES);
   const maxTotalBytes = Math.max(1, options.maxTotalBytes ?? DEFAULT_MAX_DECOMPRESSED_BYTES);
-
-  if (options.format === 'tar.gz') {
-    return extractTarGzArchive(archiveBytes, platform, maxEntries, maxTotalBytes);
-  }
-  return extractZipArchive(archiveBytes, platform, maxEntries, maxTotalBytes);
+  return extractTarGzArchive(archiveBytes, platform, maxEntries, maxTotalBytes);
 }
 
 function assertPathContainedInStage(stageRoot: string, targetPath: string): void {

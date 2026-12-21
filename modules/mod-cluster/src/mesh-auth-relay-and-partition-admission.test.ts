@@ -439,6 +439,7 @@ describe('security & convergence regressions', () => {
     const nodeA = new ClusterGroupRuntime({
       db: dbA,
       nodeId: 'node-a',
+      version: '4.1.0',
       clock,
       secretStore: storeA,
       transport: spyWrap(transportA, deliverDirectToA),
@@ -446,6 +447,7 @@ describe('security & convergence regressions', () => {
     const nodeC = new ClusterGroupRuntime({
       db: dbC,
       nodeId: 'node-c',
+      version: '4.1.0',
       clock,
       secretStore: storeC,
       transport: spyWrap(transportC, deliverDirectToC),
@@ -453,6 +455,7 @@ describe('security & convergence regressions', () => {
     const nodeB1 = new ClusterGroupRuntime({
       db: dbB1,
       nodeId: 'node-b',
+      version: '4.1.0',
       clock,
       secretStore: storeB1,
       transport: transportB1,
@@ -460,6 +463,7 @@ describe('security & convergence regressions', () => {
     const nodeB2 = new ClusterGroupRuntime({
       db: dbB2,
       nodeId: 'node-b',
+      version: '4.1.0',
       clock,
       secretStore: storeB2,
       transport: spyWrap(transportB2, deliverDirectToB2),

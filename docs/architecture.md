@@ -9,7 +9,7 @@ GoodVibes v4.1.0 is a strict layered workspace built on **Bun 1.3.14**, **strict
 ```text
 packages/     25 core platform spine, unified driver, protocol, and shared service packages
 modules/      37 opt-in defineModule(...) extensions (lazily loaded, ModuleContext ABI, live-toggleable)
-apps/         5 unified surfaces (cli, daemon, web, desktop, mobile) sharing one daemon & wire protocol
+apps/         4 unified surfaces (cli, daemon, web/PWA, desktop) sharing one daemon & wire protocol
 scripts/      20 automated CI validation checks, isolated test runner, perf benchmarks, docs generator, installers
 docs/         User, operator, security, and generated LLM reference docs
 ```
@@ -56,9 +56,8 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 ### 4. Unified Applications (`apps/`)
 
 - `apps/daemon` — Single-process WAL SQLite daemon serving 643 classified HTTP/WS RPCs, cursor-resumable delta streams, SSE fallback, WAL read worker, versioned schema migrations, multi-user OIDC/SSO & rooms, Thread Handoff v2, unified MCP Gateway, `/v1` + A2A endpoints, per-principal auth isolation, seamless loopback same-origin browser bootstrap, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, durable `PhoneCommandStore`, multi-binary auto-updater with boot rollback, and live module/plugin lifecycles.
-- `apps/web` — Code-split React WebUI (Chat, Work, Library, Personal, Automation, Places, Infra, Phone Node, Fleet DAG, Diff Multibuffer, Multi-tab xterm PTY, Live Preview, Mobile PWA) enforced under a 550 KB eager JS bundle budget.
+- `apps/web` — Code-split React WebUI & installable mobile PWA (Chat, Work, Library, Personal, Automation, Places, Infra, Phone Node, Fleet DAG, Diff Multibuffer, Multi-tab xterm PTY, Live Preview, Service Worker offline/update lifecycle) enforced under a 550 KB eager JS bundle budget.
 - `apps/desktop` — Thin Tauri v2 (Rust) desktop shell wrapping `apps/web` with hardened CSP, single-instance handoff, multi-monitor window-state clamping, and deep-link validation.
-- `apps/mobile` — Companion mobile app (Expo/Nitro) with biometric keychain custody, QR pairing, Live Activities, and durable Phone Node execution.
 - `apps/cli` — Unified `goodvibes` CLI/TUI (with `--agent` and legacy `goodvibes-agent` alias), 2D cell-grid ANSI TUI compositor with frame coalescing, borderless modal kit, 71 declarative slash commands, `--inline`/`--accessible`/`--ssh`/`--standalone` modes, `/hosts` multi-host switching, `db salvage` / `backup` CLI, and headless `goodvibes run`.
 
 ---

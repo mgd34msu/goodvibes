@@ -142,6 +142,7 @@ describe('admission keypair conflict and epochs', () => {
     const nodeA = new ClusterGroupRuntime({
       db: dbA,
       nodeId: 'node-a',
+      version: '4.1.0',
       clock,
       secretStore: storeA,
       transport: transportA,
@@ -149,6 +150,7 @@ describe('admission keypair conflict and epochs', () => {
     const nodeC = new ClusterGroupRuntime({
       db: dbC,
       nodeId: 'node-c',
+      version: '4.1.0',
       clock,
       secretStore: storeC,
       transport: spyC,
@@ -156,6 +158,7 @@ describe('admission keypair conflict and epochs', () => {
     const nodeB1 = new ClusterGroupRuntime({
       db: dbB1,
       nodeId: 'node-b',
+      version: '4.1.0',
       clock,
       secretStore: storeB1,
       transport: transportB1,
@@ -163,6 +166,7 @@ describe('admission keypair conflict and epochs', () => {
     const nodeB2 = new ClusterGroupRuntime({
       db: dbB2,
       nodeId: 'node-b',
+      version: '4.1.0',
       clock,
       secretStore: storeB2,
       transport: spyB2,
@@ -369,6 +373,7 @@ describe('admission keypair conflict and epochs', () => {
     const nodeA = new ClusterGroupRuntime({
       db: dbA,
       nodeId: 'node-a',
+      version: '4.1.0',
       clock,
       secretStore: storeA,
       transport: mesh.attach('node-a'),
@@ -376,6 +381,7 @@ describe('admission keypair conflict and epochs', () => {
     const nodeC = new ClusterGroupRuntime({
       db: dbC,
       nodeId: 'node-c',
+      version: '4.1.0',
       clock,
       secretStore: storeC,
       transport: spyC,
@@ -383,6 +389,7 @@ describe('admission keypair conflict and epochs', () => {
     const nodeB2 = new ClusterGroupRuntime({
       db: dbB2,
       nodeId: 'node-b',
+      version: '4.1.0',
       clock,
       secretStore: storeB2,
       transport: mesh.attach('node-b'),
@@ -610,6 +617,7 @@ describe('admission keypair conflict and epochs', () => {
       const nodeA = new ClusterGroupRuntime({
         db: dbA,
         nodeId: 'node-a',
+        version: '4.1.0',
         clock,
         secretStore: storeA,
         transport: mesh.attach('node-a'),
@@ -617,6 +625,7 @@ describe('admission keypair conflict and epochs', () => {
       const nodeB = new ClusterGroupRuntime({
         db: dbB,
         nodeId: 'bob',
+        version: '4.1.0',
         clock,
         secretStore: storeB,
         transport: mesh.attach('bob'),
@@ -624,6 +633,7 @@ describe('admission keypair conflict and epochs', () => {
       const nodeC = new ClusterGroupRuntime({
         db: dbC,
         nodeId: 'node-c',
+        version: '4.1.0',
         clock,
         secretStore: storeC,
         transport: mesh.attach('node-c'),

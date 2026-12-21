@@ -299,10 +299,10 @@ export function discoverCloudflaredBinary(
   }
   const pathEnv =
     baseEnv !== undefined
-      ? (baseEnv['PATH'] ?? (process.platform === 'win32' ? baseEnv['Path'] : undefined) ?? '')
-      : (process.env['PATH'] ?? (process.platform === 'win32' ? process.env['Path'] : undefined) ?? '');
+      ? (baseEnv['PATH'] ?? '')
+      : (process.env['PATH'] ?? '');
   if (!pathEnv) return null;
-  const names = process.platform === 'win32' ? ['cloudflared.exe', 'cloudflared.cmd', 'cloudflared'] : ['cloudflared'];
+  const names = ['cloudflared'];
   for (const rawEntry of pathEnv.split(delimiter)) {
     const dir = rawEntry.trim();
     if (!dir) continue;

@@ -40,12 +40,9 @@ import {
 export {
   AsyncLinuxSecretServiceBackend,
   AsyncMacOsKeychainBackend,
-  AsyncWindowsDpapiKeychainBackend,
   computeMasterKeyFingerprint,
   createPlatformAsyncOsKeychainBackend,
   createPlatformOsKeychainBackend,
-  DEFAULT_DPAPI_BLOB_FILENAME,
-  DEFAULT_DPAPI_ENTROPY,
   DEFAULT_LINUX_KEYCHAIN_APPLICATION,
   DEFAULT_LINUX_KEYCHAIN_KIND,
   DEFAULT_MACOS_KEYCHAIN_ACCOUNT,
@@ -59,13 +56,11 @@ export {
   MemoryKeychainBackend,
   OsKeychainError,
   secureWipeAndUnlinkFile,
-  WindowsDpapiKeychainBackend,
   zeroBuffer,
   type AsyncKeychainCommandRunner,
   type AsyncLinuxSecretServiceOptions,
   type AsyncMacOsKeychainOptions,
   type AsyncOsKeychainBackend,
-  type AsyncWindowsDpapiKeychainOptions,
   type CreatePlatformAsyncOsKeychainOptions,
   type CreatePlatformOsKeychainOptions,
   type KeychainCommandOptions,
@@ -76,7 +71,6 @@ export {
   type MemoryKeychainOptions,
   type OsKeychainBackend,
   type OsKeychainErrorCode,
-  type WindowsDpapiKeychainOptions,
 } from './os-keychain.ts';
 
 export interface SecretMetadataRecord {
@@ -2608,7 +2602,7 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: { re
     manifest: {
       id: 'core-secrets',
       name: 'Encrypted Secrets Store',
-      version: '4.1.0',
+      version: '4.1.1',
       kind: 'core',
       description: 'AES-256-GCM encrypted at-rest credential store with scope-registry enforcement',
       capabilities: ['secrets.set', 'secrets.list', 'secrets.has', 'secrets.delete'],

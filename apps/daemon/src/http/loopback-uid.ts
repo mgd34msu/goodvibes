@@ -35,8 +35,8 @@ export function constantTimeEqualUtf8(a: string, b: string): boolean {
 }
 
 /**
- * Synchronously verify via `@goodvibes/sandbox`'s cross-OS native peer-owner check
- * (Linux `/proc/net/tcp*`, macOS `libSystem.B.dylib`, Windows `iphlpapi.dll` + `advapi32.dll`)
+ * Synchronously verify via `@goodvibes/sandbox`'s native peer-owner check
+ * (Linux/WSL2 `/proc/net/tcp*`, macOS `libSystem.B.dylib`)
  * that an incoming loopback TCP connection belongs to the same OS user/owner as the daemon
  * process, blocking cross-user local privilege escalation and different-owner port-forwarders.
  *
@@ -56,7 +56,6 @@ export function isLoopbackPeerSameUid(
     ...(opts?.readProcFile !== undefined ? { readProcFile: opts.readProcFile } : {}),
     ...(opts?.byteOrder !== undefined ? { byteOrder: opts.byteOrder } : {}),
     ...(opts?.darwinSocketProbe !== undefined ? { darwinSocketProbe: opts.darwinSocketProbe } : {}),
-    ...(opts?.windowsSocketProbe !== undefined ? { windowsSocketProbe: opts.windowsSocketProbe } : {}),
   });
 }
 

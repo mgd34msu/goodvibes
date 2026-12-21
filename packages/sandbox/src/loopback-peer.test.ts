@@ -13,10 +13,6 @@ import {
   isLoopbackPeerSameOwner,
   normalizeLoopbackAddress,
   parseDarwinSocketFdInfo,
-  parseWindowsTcp4Table,
-  parseWindowsTcp6Table,
-  WIN32_MIB_TCP6ROW_OWNER_PID_SIZE,
-  WIN32_MIB_TCPROW_OWNER_PID_SIZE,
 } from './index.ts';
 
 function toNetPort(port: number): number {
@@ -241,99 +237,12 @@ describe('Cross-OS loopback peer-owner verifier', () => {
     ).toBe(false);
   });
 
-  test('Windows windowsSocketProbe: same-owner match, foreign-owner deny, non-loopback deny, and fail-closed on probe error', () => {
-    // Same-owner SID match
+  test('unsupported platforms (including native win32 and freebsd) fail closed', () => {
     expect(
       isLoopbackPeerSameOwner('127.0.0.1', 61001, 7777, {
         platform: 'win32',
-        windowsSocketProbe: () => [
-          {
-            family: 'ipv4',
-            localAddress: '127.0.0.1',
-            localPort: 61001,
-            remoteAddress: '127.0.0.1',
-            remotePort: 7777,
-            state: 'ESTABLISHED',
-            ownerPid: 4040,
-            sameOwner: true,
-          },
-        ],
-      }),
-    ).toBe(true);
-
-    // IPv6 ::1 same-owner SID match
-    expect(
-      isLoopbackPeerSameOwner('::1', 61002, 7777, {
-        platform: 'win32',
-        windowsSocketProbe: () => [
-          {
-            family: 'ipv6',
-            localAddress: '::1',
-            localPort: 61002,
-            remoteAddress: '::1',
-            remotePort: 7777,
-            state: 'ESTABLISHED',
-            ownerPid: 4040,
-            sameOwner: true,
-          },
-        ],
-      }),
-    ).toBe(true);
-
-    // Foreign SID (`sameOwner: false`) -> DENY
-    expect(
-      isLoopbackPeerSameOwner('127.0.0.1', 61001, 7777, {
-        platform: 'win32',
-        windowsSocketProbe: () => [
-          {
-            family: 'ipv4',
-            localAddress: '127.0.0.1',
-            localPort: 61001,
-            remoteAddress: '127.0.0.1',
-            remotePort: 7777,
-            state: 'ESTABLISHED',
-            ownerPid: 9999,
-            sameOwner: false,
-          },
-        ],
       }),
     ).toBe(false);
-
-    // Non-loopback -> DENY
-    expect(
-      isLoopbackPeerSameOwner('172.16.0.2', 61001, 7777, {
-        platform: 'win32',
-        windowsSocketProbe: () => [
-          {
-            family: 'ipv4',
-            localAddress: '172.16.0.2',
-            localPort: 61001,
-            remoteAddress: '127.0.0.1',
-            remotePort: 7777,
-            state: 'ESTABLISHED',
-            sameOwner: true,
-          },
-        ],
-      }),
-    ).toBe(false);
-
-    // Probe returns null or throws -> fail-closed
-    expect(
-      isLoopbackPeerSameOwner('127.0.0.1', 61001, 7777, {
-        platform: 'win32',
-        windowsSocketProbe: () => null,
-      }),
-    ).toBe(false);
-    expect(
-      isLoopbackPeerSameOwner('127.0.0.1', 61001, 7777, {
-        platform: 'win32',
-        windowsSocketProbe: () => {
-          throw new Error('GetExtendedTcpTable error');
-        },
-      }),
-    ).toBe(false);
-
-    // Unsupported platform -> fail-closed
     expect(
       isLoopbackPeerSameOwner('127.0.0.1', 61001, 7777, {
         platform: 'freebsd',
@@ -341,7 +250,7 @@ describe('Cross-OS loopback peer-owner verifier', () => {
     ).toBe(false);
   });
 
-  test('binary struct parsers decode macOS socket_fdinfo and Windows MIB_TCPTABLE_OWNER_PID / MIB_TCP6TABLE_OWNER_PID accurately', () => {
+  test('binary struct parser decodes macOS socket_fdinfo accurately', () => {
     // Verify exported XNU <sys/proc_info.h> 64-bit struct socket_fdinfo offsets explicitly
     // against independent hardcoded ABI constants (never tautologically against themselves).
     expect(DARWIN_SOCKET_FDINFO_SIZE).toBe(792);
@@ -399,55 +308,9 @@ describe('Cross-OS loopback peer-owner verifier', () => {
       ownerUid: 501,
       ownerPid: 778,
     });
-
-    // 2. Windows MIB_TCPTABLE_OWNER_PID (IPv4)
-    const win4Buf = new Uint8Array(4 + WIN32_MIB_TCPROW_OWNER_PID_SIZE);
-    const w4View = new DataView(win4Buf.buffer);
-    w4View.setUint32(0, 1, true); // dwNumEntries = 1
-    w4View.setUint32(4, 5, true); // MIB_TCP_STATE_ESTAB
-    win4Buf.set([127, 0, 0, 1], 8);
-    w4View.setUint32(12, toNetPort(51111), true);
-    win4Buf.set([127, 0, 0, 1], 16);
-    w4View.setUint32(20, toNetPort(9090), true);
-    w4View.setUint32(24, 3210, true); // dwOwningPid
-
-    expect(parseWindowsTcp4Table(win4Buf)).toEqual([
-      {
-        family: 'ipv4',
-        localAddress: '127.0.0.1',
-        localPort: 51111,
-        remoteAddress: '127.0.0.1',
-        remotePort: 9090,
-        state: 'ESTABLISHED',
-        ownerPid: 3210,
-      },
-    ]);
-
-    // 3. Windows MIB_TCP6TABLE_OWNER_PID (IPv6 ::1)
-    const win6Buf = new Uint8Array(4 + WIN32_MIB_TCP6ROW_OWNER_PID_SIZE);
-    const w6View = new DataView(win6Buf.buffer);
-    w6View.setUint32(0, 1, true); // dwNumEntries = 1
-    win6Buf[4 + 15] = 1;          // ucLocalAddr = ::1
-    w6View.setUint32(4 + 20, toNetPort(52222), true);
-    win6Buf[4 + 24 + 15] = 1;     // ucRemoteAddr = ::1
-    w6View.setUint32(4 + 44, toNetPort(9091), true);
-    w6View.setUint32(4 + 48, 5, true); // MIB_TCP_STATE_ESTAB
-    w6View.setUint32(4 + 52, 4321, true);
-
-    expect(parseWindowsTcp6Table(win6Buf)).toEqual([
-      {
-        family: 'ipv6',
-        localAddress: '::1',
-        localPort: 52222,
-        remoteAddress: '::1',
-        remotePort: 9091,
-        state: 'ESTABLISHED',
-        ownerPid: 4321,
-      },
-    ]);
   });
 
-  test('live host loopback socket matches current process owner on Linux/macOS/Windows', async () => {
+  test('live host loopback socket matches current process owner on Linux/macOS', async () => {
     const server = createServer();
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);

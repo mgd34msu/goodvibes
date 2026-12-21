@@ -83,6 +83,7 @@ export function PlacesView(props: {
   const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
   const [tab, setTab] = useState<PlacesTab>(requestedTab ?? 'mcp');
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
+  const [loadedTabKey, setLoadedTabKey] = useState('');
   const [remoteDevicesRestricted, setRemoteDevicesRestricted] = useState(false);
   const [remoteDevicesError, setRemoteDevicesError] = useState<string | null>(null);
 
@@ -253,6 +254,7 @@ export function PlacesView(props: {
       clearPairingSecret();
       clearMintedRelaySecret();
       setDisabledMod(null);
+      setLoadedTabKey('');
       setConfirmAction(null);
       setRemoteDevicesRestricted(false);
       setRemoteDevicesError(null);
@@ -388,6 +390,10 @@ export function PlacesView(props: {
       };
       if (isRpcNotFound(err) && modMap[targetTab]) setDisabledMod(modMap[targetTab]!);
       else notifyRpcErr(err);
+    } finally {
+      if (reqGen === loadGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === targetTab) {
+        setLoadedTabKey(`${clientHostKey}:${targetTab}`);
+      }
     }
   };
 
@@ -474,6 +480,15 @@ export function PlacesView(props: {
           <button type="button" className="gv-btn gv-btn-accent" onClick={() => void enableMod(disabledMod)}>
             Enable {disabledMod}
           </button>
+        </div>
+      ) : Boolean(
+        client
+        && state.connection === 'connected'
+        && (tab === 'schedules' || tab === 'channels' || tab === 'remote' || tab === 'phone' || tab === 'power')
+        && loadedTabKey !== `${clientHostKey}:${tab}`
+      ) ? (
+        <div className="gv-card gv-muted" style={{ fontSize: 12 }}>
+          Loading…
         </div>
       ) : (
         <>

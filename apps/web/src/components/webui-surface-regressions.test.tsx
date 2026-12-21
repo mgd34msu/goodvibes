@@ -937,7 +937,7 @@ describe('H5: QR-paired non-admin phone degrades gracefully on 403 remote.listDe
 
       // Phone Node tab MUST render controls & saved device ID (never blank, zero error toasts)
       const phoneText = doc.body.textContent;
-      expect(phoneText).toContain('Mobile / Phone Node Capabilities');
+      expect(phoneText).toContain('Mobile PWA & Phone Node Capabilities');
       expect(phoneText).toContain('Local Phone-as-Node Runtime');
       expect(phoneText).toContain('dev-phone-99');
       expect(phoneText).toContain('owner/admin permissions');

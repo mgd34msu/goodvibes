@@ -119,14 +119,6 @@ jobs:
             archive_ext: tar.gz
             bin_ext: ''
             smoke_native: true
-          - target: windows-x64
-            os: windows
-            arch: x64
-            bun_target: bun-windows-x64
-            runner: windows-latest
-            archive_ext: zip
-            bin_ext: '.exe'
-            smoke_native: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -172,38 +164,6 @@ jobs:
               shasum -a 256 "${ASSET}" > SHA256SUMS.txt
             fi
           )
-
-      - name: Package Windows release archive (.zip)
-        if: matrix.archive_ext == 'zip'
-        shell: pwsh
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $Asset = "goodvibes-v4-${{ matrix.os }}-${{ matrix.arch }}.zip"
-          $ZipPath = Join-Path (Resolve-Path 'dist-release').Path $Asset
-          $StageRoot = (Resolve-Path 'stage').Path
-          if (Test-Path -LiteralPath $ZipPath) {
-            Remove-Item -LiteralPath $ZipPath -Force
-          }
-          Add-Type -AssemblyName System.IO.Compression
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $Archive = [System.IO.Compression.ZipFile]::Open($ZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
-          try {
-            $Files = Get-ChildItem -LiteralPath $StageRoot -Recurse -File | Sort-Object FullName
-            foreach ($File in $Files) {
-              $RelPath = [System.IO.Path]::GetRelativePath($StageRoot, $File.FullName) -replace '\\', '/'
-              [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                $Archive,
-                $File.FullName,
-                $RelPath,
-                [System.IO.Compression.CompressionLevel]::Optimal
-              ) | Out-Null
-            }
-          } finally {
-            $Archive.Dispose()
-          }
-          $Hash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$Hash  $Asset" | Set-Content -LiteralPath 'dist-release/SHA256SUMS.txt' -Encoding UTF8
 
       - name: Smoke test scripts/install.sh (native Unix)
         if: matrix.archive_ext == 'tar.gz' && matrix.smoke_native == true
@@ -253,33 +213,6 @@ jobs:
           fi
           echo "Cross-compiled archive ${ASSET} verified cleanly."
 
-      - name: Smoke test scripts/install.ps1 (native Windows)
-        if: matrix.archive_ext == 'zip' && matrix.smoke_native == true
-        shell: pwsh
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $SmokeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gv-smoke-" + [System.Guid]::NewGuid().ToString('N'))
-          try {
-            & pwsh -NoProfile -File scripts/install.ps1 -FromDir dist-release -InstallDir $SmokeDir -NoPathUpdate
-            foreach ($Bin in @('goodvibes.exe', 'goodvibes-agent.exe', 'goodvibes-daemon.exe')) {
-              $Path = Join-Path $SmokeDir $Bin
-              if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-                throw "Missing installed binary: $Path"
-              }
-            }
-            $WebIndex = Join-Path $SmokeDir 'web-dist\index.html'
-            if (-not (Test-Path -LiteralPath $WebIndex -PathType Leaf)) {
-              throw "Missing installed web-dist index: $WebIndex"
-            }
-            & (Join-Path $SmokeDir 'goodvibes.exe') --version
-            & (Join-Path $SmokeDir 'goodvibes-agent.exe') --version
-          } finally {
-            if (Test-Path -LiteralPath $SmokeDir) {
-              Remove-Item -LiteralPath $SmokeDir -Recurse -Force -ErrorAction SilentlyContinue
-            }
-          }
-
       - name: Upload target release archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -310,16 +243,14 @@ jobs:
             goodvibes-v4-linux-x64.tar.gz \
             goodvibes-v4-linux-arm64.tar.gz \
             goodvibes-v4-darwin-x64.tar.gz \
-            goodvibes-v4-darwin-arm64.tar.gz \
-            goodvibes-v4-windows-x64.zip; do
+            goodvibes-v4-darwin-arm64.tar.gz; do
             test -f "$expected"
           done
           LC_ALL=C sha256sum \
             goodvibes-v4-darwin-arm64.tar.gz \
             goodvibes-v4-darwin-x64.tar.gz \
             goodvibes-v4-linux-arm64.tar.gz \
-            goodvibes-v4-linux-x64.tar.gz \
-            goodvibes-v4-windows-x64.zip > SHA256SUMS.txt
+            goodvibes-v4-linux-x64.tar.gz > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -349,7 +280,6 @@ jobs:
               release-assets/goodvibes-v4-linux-arm64.tar.gz \
               release-assets/goodvibes-v4-darwin-x64.tar.gz \
               release-assets/goodvibes-v4-darwin-arm64.tar.gz \
-              release-assets/goodvibes-v4-windows-x64.zip \
               release-assets/SHA256SUMS.txt
           else
             gh release create \
@@ -361,6 +291,5 @@ jobs:
               release-assets/goodvibes-v4-linux-arm64.tar.gz \
               release-assets/goodvibes-v4-darwin-x64.tar.gz \
               release-assets/goodvibes-v4-darwin-arm64.tar.gz \
-              release-assets/goodvibes-v4-windows-x64.zip \
               release-assets/SHA256SUMS.txt
           fi

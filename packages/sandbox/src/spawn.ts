@@ -18,11 +18,6 @@ import {
   stripDynamicLinkerEnv,
 } from './env.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace } from './paths.ts';
-import {
-  createWindowsJobSandbox,
-  hasActiveResourceLimits,
-  type WindowsJobHandle,
-} from './windows-sandbox.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
 // Register the sole Bun.spawnSync probe runner used by backend detection (`backends.ts`)
@@ -170,7 +165,6 @@ export async function runContained(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
-  let winJob: WindowsJobHandle | null = null;
 
   try {
     const privateTmpOverrides = privateTmpDir
@@ -212,26 +206,6 @@ export async function runContained(
       stderr: 'pipe',
     });
 
-    if (
-      process.platform === 'win32'
-      && (
-        sandboxBackend === 'windows-job'
-        || sandboxBackend === 'windows-appcontainer'
-        || hasActiveResourceLimits(options.resourceLimits)
-      )
-    ) {
-      winJob = createWindowsJobSandbox(options.resourceLimits);
-      const assigned = winJob !== null && proc.pid > 0 && winJob.assignProcess(proc.pid);
-      if (!assigned && (options.resourceLimits?.requireResourceLimits || options.boundary === 'required')) {
-        try { proc.kill(); } catch { /* ignore */ }
-        throw new ContainmentUnavailableError(
-          options.boundary === 'required'
-            ? 'Refused to run with boundary="required" because Win32 Job Object assignment failed.'
-            : 'Refused to run with requireResourceLimits=true because Win32 Job Object assignment failed.',
-        );
-      }
-    }
-
     let procExited = false;
     const procExitedPromise = proc.exited.finally(() => {
       procExited = true;
@@ -240,10 +214,7 @@ export async function runContained(
     const readerKillController = new AbortController();
     const signalTree = (sig: NodeJS.Signals): void => {
       if (procExited || proc.exitCode !== null || proc.signalCode !== null) return;
-      if (process.platform === 'win32' && winJob?.active) {
-        winJob.terminate(1);
-      }
-      if (process.platform !== 'win32' && proc.pid > 0) {
+      if (proc.pid > 0) {
         try { process.kill(-proc.pid, sig); } catch { /* not a process group leader; fall back below */ }
       }
       try { proc.kill(sig); } catch { /* already exited */ }
@@ -297,7 +268,6 @@ export async function runContained(
     if (timer) clearTimeout(timer);
     if (killTimer) clearTimeout(killTimer);
     if (onAbort) options.signal?.removeEventListener('abort', onAbort);
-    if (winJob) winJob.close();
     if (privateTmpDir) {
       try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ }
     }
@@ -480,35 +450,12 @@ export function spawnContainedProcess(
       stderr: options.stderr ?? 'pipe',
     });
 
-    let winJob: WindowsJobHandle | null = null;
-    if (
-      process.platform === 'win32'
-      && (
-        wrapped.sandboxBackend === 'windows-job'
-        || wrapped.sandboxBackend === 'windows-appcontainer'
-        || hasActiveResourceLimits(options.resourceLimits)
-      )
-    ) {
-      winJob = createWindowsJobSandbox(options.resourceLimits);
-      const assigned = winJob !== null && proc.pid > 0 && winJob.assignProcess(proc.pid);
-      if (!assigned && (options.resourceLimits?.requireResourceLimits || options.boundary === 'required')) {
-        try { proc.kill(); } catch { /* ignore */ }
-        winJob?.close();
-        throw new ContainmentUnavailableError(
-          options.boundary === 'required'
-            ? 'Refused to spawn with boundary="required" because Win32 Job Object assignment failed.'
-            : 'Refused to spawn with requireResourceLimits=true because Win32 Job Object assignment failed.',
-        );
-      }
-    }
-
     let procExited = false;
     const isProcExited = (): boolean => procExited || proc.exitCode !== null || proc.signalCode !== null;
     let handle!: ContainedProcessHandle;
     const exited = proc.exited.finally(() => {
       procExited = true;
       exitedContainedProcesses.add(handle);
-      if (winJob) winJob.close();
       if (privateTmpDir) {
         try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
@@ -527,10 +474,7 @@ export function spawnContainedProcess(
       ...(wrapped.containmentWarning !== undefined ? { containmentWarning: wrapped.containmentWarning } : {}),
       kill: (sig?: number | NodeJS.Signals) => {
         if (isProcExited()) return;
-        if (process.platform === 'win32' && winJob?.active) {
-          winJob.terminate(1);
-        }
-        if (setsidBin && process.platform !== 'win32' && proc.pid > 0) {
+        if (setsidBin && proc.pid > 0) {
           try {
             process.kill(-proc.pid, sig ?? 'SIGTERM');
           } catch {

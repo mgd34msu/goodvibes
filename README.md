@@ -19,7 +19,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the complete v4.1.0 release notes.
 
 ## Install
 
-Requires [Bun](https://bun.sh) `>= 1.3.14` (and Rust/Cargo only if building the Tauri desktop shell). Supports Linux and macOS (`x64` / `arm64`).
+Requires [Bun](https://bun.sh) `>= 1.3.14` (and Rust/Cargo only if building the Tauri desktop shell). Supports Linux and macOS (`x64` / `arm64`), and Windows via WSL2.
 
 ### From a Release (SHA-256 Verified)
 
@@ -66,7 +66,7 @@ One install ships unified surfaces backed by the same local daemon, settings, me
 | **`goodvibes`** | Unified borderless 2D cell-grid terminal app with 71 declarative slash commands, workspace modals, parallel worktree agents, checkpoints/rewind, MCP/ACP, `--ssh` remote mode, `/hosts` switching, and headless `goodvibes run`. ([guide](docs/terminal-app.md)) |
 | **`goodvibes-daemon`** | Always-on local control plane (`127.0.0.1:4878`) holding WAL SQLite sessions, versioned migrations, WAL read worker, OS-keychain-backed encrypted secrets, unified MCP Gateway, multi-user OIDC/SSO & shared rooms, Thread Handoff v2, schedules, watchers, workflows, chat channels, QR remote pairing, E2EE Noise-NK relay, Cloudflare Zero Trust, and Cluster Mesh. ([guide](docs/architecture.md)) |
 | **Web UI** | Shared React browser app served at `http://127.0.0.1:4878/` (`goodvibes web`) with local loopback auto-connect and installable as a mobile PWA (`goodvibes pair`) for live chat, approvals, Fleet DAG, Diff Multibuffer, xterm PTY, Phone Node, and multi-host switching. ([guide](docs/web-desktop-and-remote.md)) |
-| **Desktop & Mobile Apps** | Native Tauri v2 desktop shell (`apps/desktop`) wrapping the shared Web UI with hardened CSP, deep-link validation, and daemon lifecycle integration, plus the companion mobile app (`apps/mobile`) with biometric keychain custody and Phone Node execution. ([guide](docs/web-desktop-and-remote.md)) |
+| **Desktop App** | Native Tauri v2 desktop shell (`apps/desktop`) wrapping the shared Web UI with hardened CSP, deep-link validation, and daemon lifecycle integration. ([guide](docs/web-desktop-and-remote.md)) |
 
 Inside the TUI:
 - `/login` or `/providers` — sign in to OpenAI ChatGPT/Codex (PKCE OAuth), GitHub Copilot (Device Flow), Claude Code, or configure any of the 54 built-in providers
@@ -162,7 +162,7 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 | [docs/modules-and-mcp.md](docs/modules-and-mcp.md) | All 37 opt-in modules, MCP pinning/OAuth 2.1/elicitation, skills, hooks, and QuickJS-isolated signed plugins |
 | [docs/cli-flags.md](docs/cli-flags.md) | Complete CLI subcommands, headless `goodvibes run`, and flag reference |
 | [docs/exit-codes.md](docs/exit-codes.md) | Standard process exit codes across all binaries |
-| [docs/architecture.md](docs/architecture.md) | Monorepo layout (25 packages, 37 modules, 5 apps), spine layering, event sourcing, wire protocol, and 20 automated CI checks |
+| [docs/architecture.md](docs/architecture.md) | Monorepo layout (25 packages, 37 modules, 4 apps), spine layering, event sourcing, wire protocol, and 20 automated CI checks |
 | [docs/security.md](docs/security.md) | Threat model, shell AST walker, OS sandboxing, SSRF containment, OS-keychain vault, streaming secret scrubbing, Git hardening, per-principal isolation, and Antigravity safety policy |
 | [docs/llms-full.txt](docs/llms-full.txt) | Generated single-file reference index for LLMs (`bun run llms:generate`) |
 

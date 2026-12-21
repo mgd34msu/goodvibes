@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { deflateRawSync, gzipSync } from 'node:zlib';
+import { gzipSync } from 'node:zlib';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { extractReleaseArchive } from './archive-extract.ts';
 import { DaemonAutoUpdater, defaultReleaseAssetName } from './auto-updater.ts';
@@ -753,113 +753,12 @@ function buildTarGz(entries: readonly TarEntrySpec[]): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(gz);
 }
 
-interface ZipEntrySpec {
-  readonly name: string;
-  readonly content?: string | Uint8Array | undefined;
-  readonly method?: 0 | 8 | undefined;
-  readonly unixMode?: number | undefined;
-  readonly versionMadeBy?: number | undefined;
-  readonly corruptCrc?: boolean | undefined;
-}
-
-function buildZip(entries: readonly ZipEntrySpec[]): Uint8Array {
-  const localParts: Uint8Array[] = [];
-  const cdParts: Uint8Array[] = [];
-  let offset = 0;
-
-  for (const entry of entries) {
-    const nameBytes = new TextEncoder().encode(entry.name);
-    const rawData =
-      entry.content === undefined
-        ? new Uint8Array(0)
-        : typeof entry.content === 'string'
-          ? new TextEncoder().encode(entry.content)
-          : entry.content;
-    const method = entry.method ?? 8;
-    const compData =
-      method === 0
-        ? rawData
-        : (() => {
-            const d = deflateRawSync(rawData);
-            return new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
-          })();
-    const crc = ((Bun.hash.crc32(rawData) >>> 0) ^ (entry.corruptCrc ? 0x1 : 0)) >>> 0;
-    const versionMadeBy = entry.versionMadeBy ?? (entry.unixMode !== undefined ? (3 << 8) | 20 : 20);
-    const externalAttrs = entry.unixMode !== undefined ? ((entry.unixMode & 0xffff) << 16) >>> 0 : 0;
-
-    // Local file header (30 + nameLen)
-    const lfh = new Uint8Array(30 + nameBytes.byteLength);
-    const lv = new DataView(lfh.buffer);
-    lv.setUint32(0, 0x04034b50, true);
-    lv.setUint16(4, 20, true);
-    lv.setUint16(6, 0, true);
-    lv.setUint16(8, method, true);
-    lv.setUint16(10, 0, true);
-    lv.setUint16(12, 0, true);
-    lv.setUint32(14, crc, true);
-    lv.setUint32(18, compData.byteLength, true);
-    lv.setUint32(22, rawData.byteLength, true);
-    lv.setUint16(26, nameBytes.byteLength, true);
-    lv.setUint16(28, 0, true);
-    lfh.set(nameBytes, 30);
-
-    // Central directory header (46 + nameLen)
-    const cdh = new Uint8Array(46 + nameBytes.byteLength);
-    const cv = new DataView(cdh.buffer);
-    cv.setUint32(0, 0x02014b50, true);
-    cv.setUint16(4, versionMadeBy, true);
-    cv.setUint16(6, 20, true);
-    cv.setUint16(8, 0, true);
-    cv.setUint16(10, method, true);
-    cv.setUint16(12, 0, true);
-    cv.setUint16(14, 0, true);
-    cv.setUint32(16, crc, true);
-    cv.setUint32(20, compData.byteLength, true);
-    cv.setUint32(24, rawData.byteLength, true);
-    cv.setUint16(28, nameBytes.byteLength, true);
-    cv.setUint16(30, 0, true);
-    cv.setUint16(32, 0, true);
-    cv.setUint16(34, 0, true);
-    cv.setUint16(36, 0, true);
-    cv.setUint32(38, externalAttrs, true);
-    cv.setUint32(42, offset, true);
-    cdh.set(nameBytes, 46);
-
-    localParts.push(lfh, compData);
-    cdParts.push(cdh);
-    offset += lfh.byteLength + compData.byteLength;
-  }
-
-  const cdOffset = offset;
-  const cdSize = cdParts.reduce((acc, p) => acc + p.byteLength, 0);
-  const eocd = new Uint8Array(22);
-  const ev = new DataView(eocd.buffer);
-  ev.setUint32(0, 0x06054b50, true);
-  ev.setUint16(4, 0, true);
-  ev.setUint16(6, 0, true);
-  ev.setUint16(8, entries.length, true);
-  ev.setUint16(10, entries.length, true);
-  ev.setUint32(12, cdSize, true);
-  ev.setUint32(16, cdOffset, true);
-  ev.setUint16(20, 0, true);
-
-  const totalLen = cdOffset + cdSize + eocd.byteLength;
-  const out = new Uint8Array(totalLen);
-  let pos = 0;
-  for (const p of [...localParts, ...cdParts, eocd]) {
-    out.set(p, pos);
-    pos += p.byteLength;
-  }
-  return out;
-}
-
 describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => {
-  test('defaultReleaseAssetName matches unified release archive naming across Linux, macOS, and Windows', () => {
+  test('defaultReleaseAssetName matches unified release archive naming across Linux and macOS', () => {
     expect(defaultReleaseAssetName('linux', 'x64')).toBe('goodvibes-v4-linux-x64.tar.gz');
     expect(defaultReleaseAssetName('linux', 'arm64')).toBe('goodvibes-v4-linux-arm64.tar.gz');
     expect(defaultReleaseAssetName('darwin', 'x64')).toBe('goodvibes-v4-darwin-x64.tar.gz');
     expect(defaultReleaseAssetName('darwin', 'arm64')).toBe('goodvibes-v4-darwin-arm64.tar.gz');
-    expect(defaultReleaseAssetName('win32', 'x64')).toBe('goodvibes-v4-windows-x64.zip');
   });
 
   test('downloads .tar.gz + SHA256SUMS.txt, verifies SHA-256, extracts, and atomically swaps all 3 binaries + web-dist', async () => {
@@ -961,57 +860,6 @@ describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => 
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  test('extractReleaseArchive supports safe Windows .zip (store + deflate) and rejects zip-slip, symlinks, bad CRC, and zip bombs', () => {
-    const validZip = buildZip([
-      { name: 'goodvibes.exe', content: 'win-cli-v4.1.0', method: 0 },
-      { name: 'goodvibes-agent.exe', content: 'win-agent-v4.1.0', method: 8 },
-      { name: 'goodvibes-daemon.exe', content: 'win-daemon-v4.1.0', method: 8 },
-      { name: 'web-dist/', method: 0, unixMode: 0o040755 },
-      { name: 'web-dist/index.html', content: '<html>win</html>', method: 8 },
-    ]);
-    const extracted = extractReleaseArchive(validZip, { format: 'zip', platform: 'win32' });
-    expect(new TextDecoder().decode(extracted.binaries.get('goodvibes.exe'))).toBe('win-cli-v4.1.0');
-    expect(new TextDecoder().decode(extracted.binaries.get('goodvibes-agent.exe'))).toBe('win-agent-v4.1.0');
-    expect(new TextDecoder().decode(extracted.binaries.get('goodvibes-daemon.exe'))).toBe('win-daemon-v4.1.0');
-    expect(new TextDecoder().decode(extracted.webDistFiles.get('web-dist/index.html'))).toBe('<html>win</html>');
-
-    // Reject zip-slip traversal
-    const slipZip = buildZip([
-      { name: 'goodvibes-daemon.exe', content: 'ok', method: 0 },
-      { name: '../escape.exe', content: 'evil', method: 0 },
-    ]);
-    expect(() => extractReleaseArchive(slipZip, { format: 'zip', platform: 'win32' })).toThrow(/unsafe archive entry path/i);
-
-    // Reject backslash paths
-    const backslashZip = buildZip([
-      { name: 'goodvibes-daemon.exe', content: 'ok', method: 0 },
-      { name: 'web-dist\\index.html', content: 'evil', method: 0 },
-    ]);
-    expect(() => extractReleaseArchive(backslashZip, { format: 'zip', platform: 'win32' })).toThrow(/backslashes/i);
-
-    // Reject Unix symlink entry inside zip
-    const symlinkZip = buildZip([
-      { name: 'goodvibes-daemon.exe', content: 'ok', method: 0 },
-      { name: 'web-dist/link', content: '/etc/passwd', method: 0, unixMode: 0o120777 },
-    ]);
-    expect(() => extractReleaseArchive(symlinkZip, { format: 'zip', platform: 'win32' })).toThrow(/symlink/i);
-
-    // Reject CRC-32 mismatch
-    const badCrcZip = buildZip([
-      { name: 'goodvibes-daemon.exe', content: 'tampered', method: 8, corruptCrc: true },
-    ]);
-    expect(() => extractReleaseArchive(badCrcZip, { format: 'zip', platform: 'win32' })).toThrow(/CRC-32 mismatch/i);
-
-    // Reject zip bomb exceeding maxTotalBytes
-    const bombPayload = new Uint8Array(256 * 1024);
-    const bombZip = buildZip([
-      { name: 'goodvibes-daemon.exe', content: bombPayload, method: 8 },
-    ]);
-    expect(() =>
-      extractReleaseArchive(bombZip, { format: 'zip', platform: 'win32', maxTotalBytes: 32 * 1024 }),
-    ).toThrow(/exceeded maximum limit/i);
   });
 
   test('rejects adversarial .tar.gz archives (tar-slip, PAX traversal, symlink, hardlink, FIFO, unexpected executable, gzip bomb) without touching live binaries', async () => {

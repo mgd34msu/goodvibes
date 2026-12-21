@@ -36,12 +36,9 @@ import {
 } from './paths.ts';
 import { buildSeatbeltProfile } from './seatbelt.ts';
 import {
-  detectWindowsAppContainerSupport,
-  detectWindowsJobSupport,
   hasActiveResourceLimits,
   normalizeContainmentResourceLimits,
-  type WindowsWorkspaceAclGrant,
-} from './windows-sandbox.ts';
+} from './resource-limits.ts';
 
 function applyPostWrapResourceLimits(
   result: {
@@ -50,7 +47,6 @@ function applyPostWrapResourceLimits(
     readonly sandboxBackend: SandboxBackend;
     readonly containmentStatus: 'active' | 'unavailable' | 'host';
     readonly containmentWarning?: string | undefined;
-    readonly windowsWorkspaceAclGrants?: readonly WindowsWorkspaceAclGrant[] | undefined;
   },
   resourceLimits?: ContainmentResourceLimits,
 ): {
@@ -60,7 +56,6 @@ function applyPostWrapResourceLimits(
   readonly containmentStatus: 'active' | 'unavailable' | 'host';
   readonly containmentWarning?: string | undefined;
   readonly resourceLimitsApplied?: boolean | undefined;
-  readonly windowsWorkspaceAclGrants?: readonly WindowsWorkspaceAclGrant[] | undefined;
 } {
   if (!resourceLimits || !hasActiveResourceLimits(resourceLimits)) {
     return result;
@@ -72,18 +67,6 @@ function applyPostWrapResourceLimits(
       ...result,
       cmd: cg.cmd,
       resourceLimitsApplied: cg.applied,
-    };
-  }
-  if (process.platform === 'win32') {
-    const jobSupported = detectWindowsJobSupport();
-    if (!jobSupported && normalized.requireResourceLimits) {
-      throw new ContainmentUnavailableError(
-        'Refused to run with requireResourceLimits=true because Win32 Job Object containment is unavailable on this Windows host.',
-      );
-    }
-    return {
-      ...result,
-      resourceLimitsApplied: jobSupported,
     };
   }
   if (normalized.requireResourceLimits) {
@@ -99,9 +82,9 @@ function applyPostWrapResourceLimits(
 
 /**
  * Wrap an argv array with the available OS containment backend (Linux `bwrap`,
- * macOS Seatbelt `sandbox-exec`, Linux Landlock fallback, or Windows AppContainer/Job)
- * and optional OS resource limits (Linux cgroup v2 `systemd-run --user --scope` or
- * Win32 Job Objects). Shared by `runContained` and long-running background commands.
+ * macOS Seatbelt `sandbox-exec`, or Linux Landlock fallback) and optional OS
+ * resource limits (Linux cgroup v2 `systemd-run --user --scope`).
+ * Shared by `runContained` and long-running background commands.
  */
 export function wrapContainedCommand(
   argv: readonly string[],
@@ -123,7 +106,6 @@ export function wrapContainedCommand(
   readonly containmentStatus: 'active' | 'unavailable' | 'host';
   readonly containmentWarning?: string | undefined;
   readonly resourceLimitsApplied?: boolean | undefined;
-  readonly windowsWorkspaceAclGrants?: readonly WindowsWorkspaceAclGrant[] | undefined;
 } {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
   const wantSandbox = Boolean(options.useBubblewrap || needsBoundary);
@@ -133,22 +115,12 @@ export function wrapContainedCommand(
   const bwrap = wantSandbox ? detectBubblewrapPath() : null;
   const seatbelt = !bwrap && wantSandbox ? detectSeatbeltPath() : null;
   const landlock = !bwrap && !seatbelt && wantSandbox ? detectLandlockBackend() : null;
-  const windowsAppContainer =
-    !bwrap && !seatbelt && !landlock && wantSandbox && process.platform === 'win32'
-      ? detectWindowsAppContainerSupport()
-      : false;
-  const windowsJob =
-    !bwrap && !seatbelt && !landlock && !windowsAppContainer && wantSandbox && process.platform === 'win32'
-      ? detectWindowsJobSupport()
-      : false;
 
-  if (needsBoundary && !bwrap && !seatbelt && !landlock && !windowsAppContainer) {
+  if (needsBoundary && !bwrap && !seatbelt && !landlock) {
     throw new ContainmentUnavailableError(
       options.isolateNetwork
         ? 'Refused to run with isolateNetwork=true without full OS network isolation (requires bwrap --unshare-net or macOS Seatbelt).'
-        : windowsJob
-          ? 'Refused to run with boundary="required" on Windows because AppContainer process isolation is not active and Win32 Job Objects do not isolate filesystem or network access.'
-          : 'Refused to run with boundary="required" because no OS sandbox backend (bwrap, seatbelt, or Landlock) is available.',
+        : 'Refused to run with boundary="required" because no OS sandbox backend (bwrap, seatbelt, or Landlock) is available.',
     );
   }
   if (options.isolateNetwork && bwrap && !detectBubblewrapNetworkIsolation()) {
@@ -159,20 +131,6 @@ export function wrapContainedCommand(
   if (options.isolateNetwork && !bwrap && !seatbelt && landlock) {
     throw new ContainmentUnavailableError(
       `Refused to run with isolateNetwork=true because bwrap --unshare-net is unavailable and Linux Landlock (ABI v${landlock.abiVersion}) cannot block UDP/DNS/QUIC egress.`,
-    );
-  }
-  if (windowsJob) {
-    assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
-    return applyPostWrapResourceLimits(
-      {
-        cmd: [...argv],
-        sandboxedWithBwrap: false,
-        sandboxBackend: 'windows-job',
-        containmentStatus: 'unavailable',
-        containmentWarning:
-          'Windows AppContainer process isolation is not active; running on host under Win32 Job Object process/resource limits only.',
-      },
-      options.resourceLimits,
     );
   }
   if (bwrap || seatbelt || landlock) {

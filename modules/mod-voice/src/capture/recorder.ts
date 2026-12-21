@@ -98,7 +98,7 @@ export function validateAudioCaptureDevice(
     }
     return dev;
   }
-  const usesAlsa = backend === 'arecord' || (platform !== 'darwin' && platform !== 'win32');
+  const usesAlsa = backend === 'arecord' || platform !== 'darwin';
   if (usesAlsa) {
     if (!ALSA_SAFE_DEVICE_RE.test(dev)) {
       throw new Error(`Invalid ALSA audio capture device identifier "${redactLocalText(dev)}": only safe hardware/default ALSA PCM names are allowed.`);
@@ -142,7 +142,7 @@ export function buildRecorderCommand(
     return { backend, command: args, sampleRate: rate, channels: 1 };
   }
   if (backend === 'ffmpeg') {
-    const inputFmt = platform === 'darwin' ? 'avfoundation' : platform === 'win32' ? 'dshow' : 'alsa';
+    const inputFmt = platform === 'darwin' ? 'avfoundation' : 'alsa';
     const inputDev = dev || (platform === 'darwin' ? ':0' : 'default');
     return {
       backend,
@@ -153,7 +153,7 @@ export function buildRecorderCommand(
   }
   // sox
   if (dev) {
-    const soxDriver = platform === 'darwin' ? 'coreaudio' : platform === 'win32' ? 'waveaudio' : 'alsa';
+    const soxDriver = platform === 'darwin' ? 'coreaudio' : 'alsa';
     return {
       backend: 'sox',
       command: ['sox', '-q', '-t', soxDriver, dev, '-r', String(rate), '-c', '1', '-b', '16', '-e', 'signed-integer', '-t', 'raw', '-'],

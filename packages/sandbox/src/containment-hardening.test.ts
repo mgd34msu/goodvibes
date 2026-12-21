@@ -6,60 +6,33 @@ import { ancestorChain } from './fs-safety.ts';
 import { isDisallowedWindowsUncHostOrShare } from './paths.ts';
 import {
   assertSafeWorkspaceDir,
-  buildAppContainerWorkspaceAclSpec,
-  buildJobCpuRateControlBuffer,
-  buildJobExtendedLimitInfoBuffer,
   buildLandlockWrappedCommand,
   buildSanitizedEnv,
   buildSeatbeltProfile,
-  buildSecurityCapabilitiesDescriptor,
   buildSystemdRunScopeArgv,
   chmodPrivateFile,
   ContainmentUnavailableError,
   createContainedKeychainRunner,
-  createWindowsJobSandbox,
   DANGEROUS_INJECTION_ENV_KEYS,
-  deriveAppContainerProfileName,
   detectBubblewrapPath,
   detectContainmentCapabilities,
   detectLandlockBackend,
   detectLinuxCgroupAvailability,
-  detectWindowsAppContainerSupport,
   discoverLocalOpenAiRuntimes,
   discoverOpenAiModels,
   ensurePrivateDir,
   hasNetworkIsolationBackend,
   isWindowsStylePath,
   matchesForbiddenSystemPath,
-  JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
-  JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
-  JOB_OBJECT_INFO_CLASS_CPU_RATE_CONTROL,
-  JOB_OBJECT_INFO_CLASS_EXTENDED_LIMIT,
-  JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-  JOB_OBJECT_LIMIT_JOB_MEMORY,
-  JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-  prepareWindowsAppContainerLaunch,
-  PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
   readFileNoFollowSync,
   resolveShellCommandArgv,
   runContained,
-  SE_GROUP_ENABLED,
   spawnContainedProcess,
   stripDynamicLinkerEnv,
-  WELL_KNOWN_CAPABILITY_INTERNET_CLIENT_SID,
-  WIN32_JOB_CPU_RATE_CONTROL_INFO_SIZE,
-  WIN64_JOB_ACTIVE_PROCESS_LIMIT_OFFSET,
-  WIN64_JOB_EXTENDED_LIMIT_INFO_SIZE,
-  WIN64_JOB_LIMIT_FLAGS_OFFSET,
-  WIN64_JOB_MEMORY_LIMIT_OFFSET,
-  WIN64_SECURITY_CAPABILITIES_SIZE,
-  WIN64_SID_AND_ATTRIBUTES_SIZE,
   wrapContainedCommand,
   wrapWithLinuxCgroup,
   writeFileAtomic,
   type ContainedProcessOptions,
-  type Win32AppContainerFfi,
-  type Win32JobFfi,
 } from './index.ts';
 
 describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop ALL, and tightened Seatbelt SBPL', () => {
@@ -244,11 +217,9 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     const live = detectContainmentCapabilities();
     expect(live.platform).toBe(process.platform);
     expect(typeof live.landlockSupported).toBe('boolean');
-    expect(typeof live.windowsAppContainerSupported).toBe('boolean');
-    expect(typeof live.windowsJobSupported).toBe('boolean');
     expect(typeof live.linuxCgroupSupported).toBe('boolean');
     expect(typeof live.available).toBe('boolean');
-    expect(['bwrap', 'seatbelt', 'landlock', 'windows-appcontainer', 'windows-job', 'none']).toContain(live.preferredBackend);
+    expect(['bwrap', 'seatbelt', 'landlock', 'none']).toContain(live.preferredBackend);
 
     // Simulated Linux host with bwrap + Landlock in /sys/kernel/security/lsm
     const linuxFull = detectContainmentCapabilities({
@@ -266,8 +237,6 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       bubblewrapPath: '/usr/bin/bwrap',
       seatbeltPath: null,
       landlockSupported: true,
-      windowsAppContainerSupported: false,
-      windowsJobSupported: false,
       linuxCgroupSupported: false,
       available: true,
       preferredBackend: 'bwrap',
@@ -323,37 +292,12 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     expect(macCaps.seatbeltPath).toBe('/usr/bin/sandbox-exec');
     expect(macCaps.preferredBackend).toBe('seatbelt');
     expect(macCaps.landlockSupported).toBe(false);
-    expect(macCaps.windowsAppContainerSupported).toBe(false);
-    expect(macCaps.windowsJobSupported).toBe(false);
 
-    // Simulated Windows host -> fails closed on AppContainer until native spawn is implemented,
-    // reporting windows-job only with available=false (no OS filesystem/network containment).
+    // Unsupported native Windows platform fails closed (WSL2 runs as linux)
     const winCaps = detectContainmentCapabilities({ platform: 'win32' });
     expect(winCaps.available).toBe(false);
-    expect(winCaps.windowsAppContainerSupported).toBe(false);
-    expect(winCaps.windowsJobSupported).toBe(true);
-    expect(winCaps.preferredBackend).toBe('windows-job');
-    expect(winCaps.unavailableReason).toContain('AppContainer');
-    expect(detectWindowsAppContainerSupport()).toBe(false);
-
-    const winJobOnlyCaps = detectContainmentCapabilities({
-      platform: 'win32',
-      windowsAppContainerProbe: () => false,
-      windowsJobProbe: () => true,
-    });
-    expect(winJobOnlyCaps.available).toBe(false);
-    expect(winJobOnlyCaps.windowsAppContainerSupported).toBe(false);
-    expect(winJobOnlyCaps.windowsJobSupported).toBe(true);
-    expect(winJobOnlyCaps.preferredBackend).toBe('windows-job');
-
-    const winNoneCaps = detectContainmentCapabilities({
-      platform: 'win32',
-      windowsAppContainerProbe: () => false,
-      windowsJobProbe: () => false,
-    });
-    expect(winNoneCaps.available).toBe(false);
-    expect(winNoneCaps.preferredBackend).toBe('none');
-    expect(winNoneCaps.unavailableReason).toContain('win32');
+    expect(winCaps.preferredBackend).toBe('none');
+    expect(winCaps.unavailableReason).toContain('win32');
 
     // spawnContainedProcess clearly surfaces containmentStatus ('host' vs 'active'/'unavailable') and enforces boundary: 'required'
     const work = mkdtempSync(join(tmpdir(), 'gv-sb-posture-'));
@@ -1142,13 +1086,12 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     expect(vllm?.displayName).toBe('Authenticated vLLM');
   });
 
-  test('hasNetworkIsolationBackend enforces security invariant: true ONLY for bwrap(+net) or seatbelt (false on Windows until native AppContainer spawn exists)', () => {
+  test('hasNetworkIsolationBackend enforces security invariant: true ONLY for bwrap(+net) or seatbelt', () => {
     expect(
       hasNetworkIsolationBackend({
         preferredBackend: 'bwrap',
         bubblewrapPath: '/usr/bin/bwrap',
         seatbeltPath: null,
-        windowsAppContainerSupported: false,
         bwrapNetworkIsolated: true,
       }),
     ).toBe(true);
@@ -1158,7 +1101,6 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         preferredBackend: 'bwrap',
         bubblewrapPath: '/usr/bin/bwrap',
         seatbeltPath: null,
-        windowsAppContainerSupported: false,
         bwrapNetworkIsolated: false,
       }),
     ).toBe(false);
@@ -1168,36 +1110,14 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         preferredBackend: 'seatbelt',
         bubblewrapPath: null,
         seatbeltPath: '/usr/bin/sandbox-exec',
-        windowsAppContainerSupported: false,
       }),
     ).toBe(true);
-
-    // Windows AppContainer MUST fail closed (false) until native CreateProcessW(EXTENDED_STARTUPINFO_PRESENT) runs at spawn time
-    expect(
-      hasNetworkIsolationBackend({
-        preferredBackend: 'windows-appcontainer',
-        bubblewrapPath: null,
-        seatbeltPath: null,
-        windowsAppContainerSupported: true,
-      }),
-    ).toBe(false);
-
-    // CRITICAL: windows-job alone MUST NEVER claim network isolation
-    expect(
-      hasNetworkIsolationBackend({
-        preferredBackend: 'windows-job',
-        bubblewrapPath: null,
-        seatbeltPath: null,
-        windowsAppContainerSupported: false,
-      }),
-    ).toBe(false);
 
     expect(
       hasNetworkIsolationBackend({
         preferredBackend: 'landlock',
         bubblewrapPath: null,
         seatbeltPath: null,
-        windowsAppContainerSupported: false,
       }),
     ).toBe(false);
 
@@ -1206,177 +1126,8 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         preferredBackend: 'none',
         bubblewrapPath: null,
         seatbeltPath: null,
-        windowsAppContainerSupported: false,
       }),
     ).toBe(false);
-  });
-
-  test('Win32 Job Object struct layout builders & FFI lifecycle enforce KILL_ON_JOB_CLOSE, memory, active processes, and CPU rate limits', () => {
-    const extBuf = buildJobExtendedLimitInfoBuffer({
-      maxMemoryBytes: 512 * 1024 * 1024,
-      maxProcesses: 16,
-    });
-    expect(extBuf.byteLength).toBe(WIN64_JOB_EXTENDED_LIMIT_INFO_SIZE);
-    const extView = new DataView(extBuf.buffer);
-    const flags = extView.getUint32(WIN64_JOB_LIMIT_FLAGS_OFFSET, true);
-    expect(flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).toBe(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
-    expect(flags & JOB_OBJECT_LIMIT_JOB_MEMORY).toBe(JOB_OBJECT_LIMIT_JOB_MEMORY);
-    expect(flags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS).toBe(JOB_OBJECT_LIMIT_ACTIVE_PROCESS);
-    expect(extView.getUint32(WIN64_JOB_ACTIVE_PROCESS_LIMIT_OFFSET, true)).toBe(16);
-    expect(extView.getBigUint64(WIN64_JOB_MEMORY_LIMIT_OFFSET, true)).toBe(BigInt(512 * 1024 * 1024));
-
-    const cpuBuf = buildJobCpuRateControlBuffer(37.5);
-    expect(cpuBuf.byteLength).toBe(WIN32_JOB_CPU_RATE_CONTROL_INFO_SIZE);
-    const cpuView = new DataView(cpuBuf.buffer);
-    expect(cpuView.getUint32(0, true)).toBe(JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP);
-    expect(cpuView.getUint32(4, true)).toBe(3750);
-
-    // Invalid limits reject fail-closed with RangeError
-    expect(() => buildJobExtendedLimitInfoBuffer({ maxMemoryBytes: 0 })).toThrow(RangeError);
-    expect(() => buildJobExtendedLimitInfoBuffer({ maxProcesses: 0 })).toThrow(RangeError);
-    expect(() => buildJobCpuRateControlBuffer(-5)).toThrow(RangeError);
-
-    // Full FFI lifecycle via injected Win32JobFfi stub
-    const calls: string[] = [];
-    const stubFfi: Win32JobFfi = {
-      CreateJobObjectW: () => {
-        calls.push('CreateJobObjectW');
-        return 0x100n;
-      },
-      SetInformationJobObject: (hJob, cls, info, len) => {
-        calls.push(`SetInformationJobObject:${hJob.toString(16)}:${cls}:${len}:${info.byteLength}`);
-        return 1;
-      },
-      OpenProcess: (_access, _inherit, pid) => {
-        calls.push(`OpenProcess:${pid}`);
-        return 0x200n;
-      },
-      AssignProcessToJobObject: (hJob, hProc) => {
-        calls.push(`Assign:${hJob.toString(16)}:${hProc.toString(16)}`);
-        return 1;
-      },
-      TerminateJobObject: (hJob, code) => {
-        calls.push(`Terminate:${hJob.toString(16)}:${code}`);
-        return 1;
-      },
-      CloseHandle: (hObj) => {
-        calls.push(`CloseHandle:${hObj.toString(16)}`);
-        return 1;
-      },
-    };
-
-    const job = createWindowsJobSandbox(
-      { maxMemoryBytes: 256 * 1024 * 1024, maxCpuPercent: 50, maxProcesses: 8 },
-      stubFfi,
-    );
-    expect(job).not.toBeNull();
-    expect(job!.active).toBe(true);
-    expect(job!.assignProcess(4242)).toBe(true);
-    expect(job!.terminate(9)).toBe(true);
-    job!.close();
-    expect(job!.active).toBe(false);
-    // Double close is a safe no-op
-    job!.close();
-
-    expect(calls).toEqual([
-      'CreateJobObjectW',
-      `SetInformationJobObject:100:${JOB_OBJECT_INFO_CLASS_EXTENDED_LIMIT}:${WIN64_JOB_EXTENDED_LIMIT_INFO_SIZE}:${WIN64_JOB_EXTENDED_LIMIT_INFO_SIZE}`,
-      `SetInformationJobObject:100:${JOB_OBJECT_INFO_CLASS_CPU_RATE_CONTROL}:${WIN32_JOB_CPU_RATE_CONTROL_INFO_SIZE}:${WIN32_JOB_CPU_RATE_CONTROL_INFO_SIZE}`,
-      'OpenProcess:4242',
-      'Assign:100:200',
-      'CloseHandle:200',
-      'Terminate:100:9',
-      'CloseHandle:100',
-    ]);
-  });
-
-  test('Windows AppContainer SECURITY_CAPABILITIES grants zero internetClient capabilities when isolateNetwork=true and filters sensitive ACL paths', () => {
-    const profileIso = deriveAppContainerProfileName('C:\\Users\\alice\\repo', true);
-    const profileNet = deriveAppContainerProfileName('C:\\Users\\alice\\repo', false);
-    expect(profileIso.length).toBeLessThanOrEqual(64);
-    expect(profileIso).not.toBe(profileNet);
-
-    // Network-isolated AppContainer MUST strip all capabilities including internetClient
-    const isoCaps = buildSecurityCapabilitiesDescriptor({
-      appContainerSidPtr: 0x1234_5678n,
-      isolateNetwork: true,
-      capabilitySids: [WELL_KNOWN_CAPABILITY_INTERNET_CLIENT_SID],
-      capabilitiesArrayPtr: 0x9999n,
-    });
-    expect(isoCaps.buffer.byteLength).toBe(WIN64_SECURITY_CAPABILITIES_SIZE);
-    expect(isoCaps.attributeType).toBe(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES);
-    expect(isoCaps.networkIsolated).toBe(true);
-    expect(isoCaps.capabilityCount).toBe(0);
-    expect(isoCaps.capabilitySids).toEqual([]);
-    const isoView = new DataView(isoCaps.buffer.buffer);
-    expect(isoView.getBigUint64(0, true)).toBe(0x1234_5678n);
-    expect(isoView.getBigUint64(8, true)).toBe(0n);
-    expect(isoView.getUint32(16, true)).toBe(0);
-    expect(isoView.getUint32(20, true)).toBe(0);
-
-    // Non-isolated AppContainer MUST allocate SID_AND_ATTRIBUTES buffer when capabilitySidPointers are provided
-    // and MUST throw RangeError if neither capabilitySidPointers nor capabilitiesArrayPtr is supplied.
-    expect(() =>
-      buildSecurityCapabilitiesDescriptor({
-        appContainerSidPtr: 0x1234_5678n,
-        isolateNetwork: false,
-      }),
-    ).toThrow(RangeError);
-
-    const netCaps = buildSecurityCapabilitiesDescriptor({
-      appContainerSidPtr: 0x1234_5678n,
-      isolateNetwork: false,
-      capabilitySidPointers: [0xfeed_face_0001n],
-    });
-    expect(netCaps.networkIsolated).toBe(false);
-    expect(netCaps.capabilityCount).toBe(1);
-    expect(netCaps.capabilitySids).toEqual([WELL_KNOWN_CAPABILITY_INTERNET_CLIENT_SID]);
-    expect(netCaps.capabilitiesArrayBuffer?.byteLength).toBe(WIN64_SID_AND_ATTRIBUTES_SIZE);
-    const capArrView = new DataView(netCaps.capabilitiesArrayBuffer!.buffer);
-    expect(capArrView.getBigUint64(0, true)).toBe(0xfeed_face_0001n);
-    expect(capArrView.getUint32(8, true)).toBe(SE_GROUP_ENABLED);
-    const netView = new DataView(netCaps.buffer.buffer);
-    expect(netView.getBigUint64(8, true)).not.toBe(0n);
-    expect(netView.getUint32(16, true)).toBe(1);
-
-    // Workspace ACL grant plan excludes sensitive credential/product-home paths
-    const aclGrants = buildAppContainerWorkspaceAclSpec({
-      workspacePath: 'C:\\Users\\alice\\repo',
-      appContainerSid: 'S-1-15-2-1-2-3',
-      extraRwBinds: ['C:\\Users\\alice\\.ssh', 'C:\\Users\\alice\\.goodvibes\\v4', 'C:\\Users\\alice\\cache'],
-      extraRoBinds: ['C:\\Users\\alice\\.aws', 'C:\\Tools\\sdk'],
-    });
-    expect(aclGrants.map((g) => `${g.access}:${g.path}`)).toEqual([
-      'read-write:C:\\Users\\alice\\repo',
-      'read-write:C:\\Users\\alice\\cache',
-      'read-only:C:\\Tools\\sdk',
-    ]);
-
-    // End-to-end prepareWindowsAppContainerLaunch via injected userenv/advapi32 FFI stub (including existing profile fallback)
-    let freedSid = 0n;
-    const acStub: Win32AppContainerFfi = {
-      CreateAppContainerProfile: () => -2147024713, // HRESULT_ERROR_ALREADY_EXISTS
-      DeriveAppContainerSidFromAppContainerName: (_name, outSid) => {
-        outSid[0] = 0xabcd_ef01n;
-        return 0;
-      },
-      FreeSid: (pSid) => {
-        freedSid = pSid;
-        return 0n;
-      },
-    };
-    const launch = prepareWindowsAppContainerLaunch({
-      cwd: 'C:\\Users\\alice\\repo',
-      isolateNetwork: true,
-      ffiOverride: acStub,
-    });
-    expect(launch).not.toBeNull();
-    expect(launch!.appContainerSidPtr).toBe(0xabcd_ef01n);
-    expect(launch!.securityCapabilities.networkIsolated).toBe(true);
-    expect(launch!.securityCapabilities.capabilityCount).toBe(0);
-    expect(launch!.workspaceAclGrants.length).toBe(1);
-    launch!.releaseSid();
-    expect(freedSid).toBe(0xabcd_ef01n);
   });
 
   test('Linux cgroup v2 systemd-run --user --scope wrapper builds limits, degrades gracefully without user bus, and fails closed when requireResourceLimits=true', () => {
@@ -1450,55 +1201,9 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     ).toThrow(ContainmentUnavailableError);
   });
 
-  test('resolveShellCommandArgv resolves POSIX sh and Windows Git-Bash / pwsh / powershell.exe cleanly', () => {
+  test('resolveShellCommandArgv resolves POSIX sh cleanly', () => {
     expect(resolveShellCommandArgv('echo hi', 'linux')).toEqual(['sh', '-c', 'echo hi']);
     expect(resolveShellCommandArgv('echo hi', 'darwin')).toEqual(['sh', '-c', 'echo hi']);
-
-    // Windows with Git-Bash installed
-    expect(
-      resolveShellCommandArgv('echo hi', 'win32', {
-        fileExists: (p) => p === 'C:\\Program Files\\Git\\bin\\bash.exe',
-        which: () => null,
-        env: { ProgramFiles: 'C:\\Program Files' },
-      }),
-    ).toEqual(['C:\\Program Files\\Git\\bin\\bash.exe', '-c', 'echo hi']);
-
-    // Windows skips WSL System32\bash.exe stub and prefers pwsh.exe
-    expect(
-      resolveShellCommandArgv('Write-Output hi', 'win32', {
-        fileExists: (p) => p === 'C:\\Windows\\System32\\bash.exe' || p === 'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
-        which: (bin) =>
-          bin === 'bash.exe'
-            ? 'C:\\Windows\\System32\\bash.exe'
-            : bin === 'pwsh.exe'
-              ? 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
-              : null,
-        env: {},
-      }),
-    ).toEqual([
-      'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
-      '-NoLogo',
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      'Write-Output hi',
-    ]);
-
-    // Windows without Git-Bash or pwsh falls back to powershell.exe
-    expect(
-      resolveShellCommandArgv('Write-Output hi', 'win32', {
-        fileExists: (p) => p === 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
-        which: () => null,
-        env: { SystemRoot: 'C:\\Windows' },
-      }),
-    ).toEqual([
-      'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
-      '-NoLogo',
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      'Write-Output hi',
-    ]);
   });
 
   test('assertSafeWorkspaceDir refuses Windows drive/system roots and UNC device paths', () => {

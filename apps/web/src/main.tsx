@@ -1,7 +1,8 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App.tsx';
-import { getAppBasePath, isTauriDesktop } from './lib/desktop-bridge.ts';
+import { getAppBasePath } from './lib/desktop-bridge.ts';
+import { initPwaLifecycle } from './lib/pwa.ts';
 import './styles.css';
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
@@ -20,12 +21,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   }
 }
 
-if (typeof window !== 'undefined' && !isTauriDesktop() && 'serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
-  window.addEventListener('load', () => {
-    const basePath = getAppBasePath();
-    void navigator.serviceWorker.register(`${basePath}/sw.js`, { scope: `${basePath}/` }).catch(() => {});
-  });
-}
+initPwaLifecycle();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

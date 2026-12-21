@@ -1,11 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { release } from 'node:os';
 import { detectLinuxCgroupStaticHint } from './linux-cgroup.ts';
-import {
-  detectWindowsAppContainerSupport,
-  detectWindowsJobSupport,
-  WINDOWS_APPCONTAINER_SPAWN_IMPLEMENTED,
-} from './windows-sandbox.ts';
 
 export class ContainmentUnavailableError extends Error {
   constructor(message: string) {
@@ -18,8 +13,6 @@ export type SandboxBackend =
   | 'bwrap'
   | 'seatbelt'
   | 'landlock'
-  | 'windows-appcontainer'
-  | 'windows-job'
   | 'none';
 
 export interface ContainmentResourceLimits {
@@ -39,8 +32,6 @@ export interface ContainmentCapabilities {
   readonly bubblewrapPath: string | null;
   readonly seatbeltPath: string | null;
   readonly landlockSupported: boolean;
-  readonly windowsAppContainerSupported: boolean;
-  readonly windowsJobSupported: boolean;
   readonly linuxCgroupSupported: boolean;
   readonly available: boolean;
   readonly preferredBackend: SandboxBackend;
@@ -53,8 +44,6 @@ export interface DetectContainmentCapabilitiesOptions {
   readonly fileExists?: ((path: string) => boolean) | undefined;
   readonly which?: ((bin: string) => string | null) | undefined;
   readonly kernelRelease?: string | undefined;
-  readonly windowsAppContainerProbe?: (() => boolean) | undefined;
-  readonly windowsJobProbe?: (() => boolean) | undefined;
   readonly linuxCgroupProbe?: (() => boolean) | undefined;
 }
 
@@ -206,8 +195,7 @@ export function detectSeatbeltPath(): string | null {
 
 /**
  * Inspect host OS containment capabilities (`bwrap`, macOS Seatbelt, Linux Landlock ABI,
- * Windows AppContainer, Win32 Job Objects, Linux cgroup v2) safely without spawning any
- * child processes.
+ * Linux cgroup v2) safely without spawning any child processes.
  */
 export function detectContainmentCapabilities(
   options?: DetectContainmentCapabilitiesOptions,
@@ -219,8 +207,6 @@ export function detectContainmentCapabilities(
     || options?.fileExists !== undefined
     || options?.which !== undefined
     || options?.kernelRelease !== undefined
-    || options?.windowsAppContainerProbe !== undefined
-    || options?.windowsJobProbe !== undefined
     || options?.linuxCgroupProbe !== undefined,
   );
   const readFile = options?.readFile ?? readTextFileSafe;
@@ -231,8 +217,6 @@ export function detectContainmentCapabilities(
   let seatbeltPath: string | null = null;
   let landlockSupported = false;
   let landlockLauncherAvailable = false;
-  let windowsAppContainerSupported = false;
-  let windowsJobSupported = false;
   let linuxCgroupSupported = false;
   let unavailableReason: string | undefined;
 
@@ -298,39 +282,8 @@ export function detectContainmentCapabilities(
     } else {
       unavailableReason = '/usr/bin/sandbox-exec not found on macOS host';
     }
-  } else if (platform === 'win32') {
-    if (WINDOWS_APPCONTAINER_SPAWN_IMPLEMENTED) {
-      if (options?.windowsAppContainerProbe !== undefined) {
-        windowsAppContainerSupported = Boolean(options.windowsAppContainerProbe());
-      } else if (process.platform === 'win32' && !hasCustomProbes) {
-        windowsAppContainerSupported = detectWindowsAppContainerSupport();
-      } else if (options?.fileExists !== undefined) {
-        windowsAppContainerSupported = fileExists('C:\\Windows\\System32\\userenv.dll');
-      } else {
-        windowsAppContainerSupported = true;
-      }
-    } else {
-      windowsAppContainerSupported = false;
-    }
-
-    if (options?.windowsJobProbe !== undefined) {
-      windowsJobSupported = Boolean(options.windowsJobProbe());
-    } else if (process.platform === 'win32' && !hasCustomProbes) {
-      windowsJobSupported = detectWindowsJobSupport();
-    } else if (options?.fileExists !== undefined) {
-      windowsJobSupported = fileExists('C:\\Windows\\System32\\kernel32.dll');
-    } else {
-      windowsJobSupported = true;
-    }
-
-    if (!windowsAppContainerSupported && !windowsJobSupported) {
-      unavailableReason = 'neither Windows AppContainer nor Win32 Job Object containment is available on win32 host';
-    } else if (!windowsAppContainerSupported) {
-      unavailableReason =
-        'Windows AppContainer process isolation is not yet active on win32; only Win32 Job Object process/resource limits are available';
-    }
   } else {
-    unavailableReason = `no OS containment backend (bwrap/seatbelt/landlock/windows-appcontainer/windows-job) is available on platform "${platform}"`;
+    unavailableReason = `no OS containment backend (bwrap/seatbelt/landlock) is available on platform "${platform}" (Linux, macOS, and Windows via WSL2 are supported)`;
   }
 
   const preferredBackend: SandboxBackend = bubblewrapPath
@@ -339,20 +292,14 @@ export function detectContainmentCapabilities(
       ? 'seatbelt'
       : landlockLauncherAvailable
         ? 'landlock'
-        : windowsAppContainerSupported
-          ? 'windows-appcontainer'
-          : windowsJobSupported
-            ? 'windows-job'
-            : 'none';
-  const available = preferredBackend !== 'none' && preferredBackend !== 'windows-job';
+        : 'none';
+  const available = preferredBackend !== 'none';
 
   return {
     platform,
     bubblewrapPath,
     seatbeltPath,
     landlockSupported,
-    windowsAppContainerSupported,
-    windowsJobSupported,
     linuxCgroupSupported,
     available,
     preferredBackend,
@@ -362,35 +309,28 @@ export function detectContainmentCapabilities(
 
 /**
  * Return true when an OS filesystem/sandbox containment backend (`bwrap`, macOS Seatbelt,
- * Linux Landlock, or an active Windows AppContainer spawner) is verified available on this host.
- * Win32 Job Objects alone enforce process/resource limits only and do NOT count as OS containment.
+ * or Linux Landlock) is verified available on this host.
  */
 export function hasOsContainmentBackend(): boolean {
   return Boolean(
     detectBubblewrapPath()
     || detectSeatbeltPath()
-    || detectLandlockBackend()
-    || detectWindowsAppContainerSupport(),
+    || detectLandlockBackend(),
   );
 }
 
 /**
  * Return true when an OS containment backend capable of full network isolation
- * (`bwrap --unshare-net`, macOS Seatbelt `(deny network*)`, or an active Windows AppContainer
- * spawner with zero `internetClient` capability) is available.
+ * (`bwrap --unshare-net` or macOS Seatbelt `(deny network*)`) is available.
  *
  * CRITICAL SECURITY INVARIANT:
  * - Linux Landlock ABI v4 restricts TCP bind/connect only (leaving UDP/DNS/QUIC and
  *   abstract AF_UNIX sockets open) and therefore does NOT qualify.
- * - Win32 Job Objects (`'windows-job'`) enforce process/memory/CPU limits only and
- *   NEVER isolate network traffic, so `'windows-job'` alone MUST NEVER return `true`.
- * - Windows AppContainer returns `false` until real `CreateProcessW(EXTENDED_STARTUPINFO_PRESENT)`
- *   process creation is wired into the spawn pipeline.
  */
 export function hasNetworkIsolationBackend(
   capabilities?: Pick<
     ContainmentCapabilities,
-    'preferredBackend' | 'bubblewrapPath' | 'seatbeltPath' | 'windowsAppContainerSupported'
+    'preferredBackend' | 'bubblewrapPath' | 'seatbeltPath'
   > & { readonly bwrapNetworkIsolated?: boolean | undefined },
 ): boolean {
   if (capabilities) {
@@ -400,14 +340,10 @@ export function hasNetworkIsolationBackend(
     if (capabilities.preferredBackend === 'seatbelt') {
       return Boolean(capabilities.seatbeltPath);
     }
-    if (capabilities.preferredBackend === 'windows-appcontainer') {
-      return WINDOWS_APPCONTAINER_SPAWN_IMPLEMENTED && capabilities.windowsAppContainerSupported;
-    }
     return false;
   }
   return Boolean(
     detectBubblewrapNetworkIsolation()
-    || detectSeatbeltPath() !== null
-    || (WINDOWS_APPCONTAINER_SPAWN_IMPLEMENTED && detectWindowsAppContainerSupport()),
+    || detectSeatbeltPath() !== null,
   );
 }

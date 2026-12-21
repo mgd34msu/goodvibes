@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { JudgmentPort, JudgmentResult, Questions } from '@goodvibes/judgment';
@@ -8,7 +8,6 @@ import { HASHED_EMBEDDING_PROVIDER, type EmbeddingProvider } from '@goodvibes/to
 import {
   buildTurnKnowledgeInjection,
   createKnowledgeModule,
-  discoverBrowserProfiles,
   KnowledgeGraphStore,
   readBrowserProfileEntries,
   sanitizeHistoryUrl,
@@ -568,18 +567,6 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
         profile: 'Default',
         bookmarksPath: safariPlist,
       }, { maxFileBytes: 16 })).toHaveLength(0);
-
-      // 4. Windows (win32) discovery paths
-      const winHome = join(dir, 'winhome');
-      const chromeDir = join(winHome, 'AppData', 'Local', 'Google', 'Chrome', 'User Data', 'Default');
-      const ffWinDir = join(winHome, 'AppData', 'Roaming', 'Mozilla', 'Firefox', 'Profiles', 'abc.default-release');
-      mkdirSync(chromeDir, { recursive: true });
-      mkdirSync(ffWinDir, { recursive: true });
-      writeFileSync(join(chromeDir, 'History'), '');
-      writeFileSync(join(ffWinDir, 'places.sqlite'), '');
-      const discovered = discoverBrowserProfiles(winHome, 'win32');
-      expect(discovered.some((p) => p.browser === 'Chrome' && p.family === 'chromium')).toBe(true);
-      expect(discovered.some((p) => p.browser === 'Firefox' && p.family === 'firefox')).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

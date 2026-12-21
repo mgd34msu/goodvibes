@@ -1431,16 +1431,6 @@ export function discoverLocalBrowserProfiles(homeDir = homedir(), platform = pro
         ...(hasSafariBookmarks ? { bookmarksPath: safariBookmarks } : {}),
       });
     }
-  } else if (platform === 'win32') {
-    const localAppData = join(homeDir, 'AppData', 'Local');
-    const roamingAppData = join(homeDir, 'AppData', 'Roaming');
-    scanChromiumDir(join(localAppData, 'Google', 'Chrome', 'User Data'), 'Chrome', out, homeDir);
-    scanChromiumDir(join(localAppData, 'Chromium', 'User Data'), 'Chromium', out, homeDir);
-    scanChromiumDir(join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data'), 'Brave', out, homeDir);
-    scanChromiumDir(join(localAppData, 'Microsoft', 'Edge', 'User Data'), 'Edge', out, homeDir);
-    scanChromiumDir(join(localAppData, 'Vivaldi', 'User Data'), 'Vivaldi', out, homeDir);
-    scanFirefoxDir(join(roamingAppData, 'Mozilla', 'Firefox', 'Profiles'), 'Firefox', out, homeDir);
-    scanFirefoxDir(join(roamingAppData, 'zen', 'Profiles'), 'Zen', out, homeDir);
   }
   return out;
 }

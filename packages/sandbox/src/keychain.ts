@@ -9,9 +9,6 @@ import {
 export const KEYCHAIN_ALLOWED_EXECUTABLES: ReadonlySet<string> = new Set([
   'security',
   'secret-tool',
-  'powershell',
-  'powershell.exe',
-  'pwsh',
 ]);
 
 export interface ContainedKeychainCommandOptions {
@@ -42,7 +39,7 @@ export interface CreateContainedKeychainRunnerOptions {
 /**
  * Create a production-ready async OS keychain command runner matching `@goodvibes/secrets`'s
  * `AsyncKeychainCommandRunner` contract:
- * - enforces a strict executable allowlist (`security`, `secret-tool`, `powershell`, `powershell.exe`, `pwsh`)
+ * - enforces a strict executable allowlist (`security`, `secret-tool`)
  * - spawns via `spawnContainedProcess` with `sandboxPolicy: 'host'`, `boundary: 'host-allowed'`,
  *   sanitized env (dynamic-linker & ambient secret stripping), and piped stdio
  * - writes secrets over `stdin` only (zeroing the UTF-8 buffer afterward) so key material never enters `argv`

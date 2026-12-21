@@ -1,14 +1,12 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   AsyncLinuxSecretServiceBackend,
   AsyncMacOsKeychainBackend,
-  AsyncWindowsDpapiKeychainBackend,
   computeMasterKeyFingerprint,
   createPlatformOsKeychainBackend,
-  DEFAULT_DPAPI_BLOB_FILENAME,
   DEFAULT_LINUX_KEYCHAIN_APPLICATION,
   DEFAULT_LINUX_KEYCHAIN_KIND,
   DEFAULT_MACOS_KEYCHAIN_ACCOUNT,
@@ -22,7 +20,6 @@ import {
   MemoryKeychainBackend,
   OsKeychainError,
   SecretStoreUnreadableError,
-  WindowsDpapiKeychainBackend,
   type KeychainCommandOptions,
   type KeychainCommandResult,
 } from './index.ts';
@@ -385,72 +382,12 @@ describe('@goodvibes/secrets OS keychain master-key wrapping', () => {
     expect((caught as OsKeychainError).code).toBe('unavailable');
   });
 
-  test('WindowsDpapiKeychainBackend wraps master key with PowerShell CurrentUser DPAPI via stdin and stores only encrypted blob', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-dpapi-'));
-    try {
-      const calls: Array<{ readonly argv: readonly string[]; readonly stdin?: string | undefined }> = [];
-      const runner = (argv: readonly string[], opts?: KeychainCommandOptions): KeychainCommandResult => {
-        calls.push({ argv, ...(opts?.stdin !== undefined ? { stdin: opts.stdin } : {}) });
-        const script = argv[argv.length - 1] ?? '';
-        if (script.includes('ProtectedData]::Protect')) {
-          expect(script).toContain('CurrentUser');
-          const wrapped = Buffer.from(`DPAPI:${opts?.stdin ?? ''}`, 'utf8').toString('base64');
-          return { exitCode: 0, stdout: wrapped, stderr: '' };
-        }
-        if (script.includes('ProtectedData]::Unprotect')) {
-          expect(script).toContain('CurrentUser');
-          const decoded = Buffer.from((opts?.stdin ?? '').trim(), 'base64').toString('utf8');
-          if (!decoded.startsWith('DPAPI:')) return { exitCode: 1, stdout: '', stderr: 'CryptographicException: bad blob' };
-          return { exitCode: 0, stdout: decoded.slice('DPAPI:'.length), stderr: '' };
-        }
-        return { exitCode: 1, stdout: '', stderr: 'unexpected' };
-      };
-
-      const backend = new WindowsDpapiKeychainBackend({
-        runner,
-        dataDir: dir,
-        platform: 'win32',
-        env: {},
-      });
-      expect(backend.isAvailable()).toBe(true);
-      expect(backend.getMasterKey()).toBeNull();
-
-      const key = Buffer.alloc(32, 0xef);
-      backend.setMasterKey(key);
-      for (const c of calls) {
-        expect(c.argv.join(' ')).not.toContain(key.toString('hex'));
-      }
-      const blobPath = join(dir, DEFAULT_DPAPI_BLOB_FILENAME);
-      expect(existsSync(blobPath)).toBe(true);
-      // On-disk blob is DPAPI-wrapped base64, never raw hex
-      expect(readFileSync(blobPath, 'utf8')).not.toContain(key.toString('hex'));
-
-      expect(backend.getMasterKey()?.equals(key)).toBe(true);
-      expect(backend.deleteMasterKey()).toBe(true);
-      expect(existsSync(blobPath)).toBe(false);
-
-      // Async Windows DPAPI variant
-      const asyncBackend = new AsyncWindowsDpapiKeychainBackend({
-        runner: async (argv, opts) => runner(argv, opts),
-        dataDir: dir,
-        platform: 'win32',
-        env: {},
-      });
-      await asyncBackend.setMasterKey(key);
-      expect((await asyncBackend.getMasterKey())?.equals(key)).toBe(true);
-      expect(await asyncBackend.deleteMasterKey()).toBe(true);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   test('detects headless/CI/isolated environments and builds platform backends via factory', () => {
     expect(isHeadlessOrIsolatedEnv('darwin', { GOODVIBES_TEST_ISOLATED: '1' })).toBe(true);
     expect(isHeadlessOrIsolatedEnv('darwin', { CI: 'true' })).toBe(true);
     expect(isHeadlessOrIsolatedEnv('darwin', {})).toBe(false);
     expect(isHeadlessOrIsolatedEnv('linux', {})).toBe(true);
     expect(isHeadlessOrIsolatedEnv('linux', { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' })).toBe(false);
-    expect(isHeadlessOrIsolatedEnv('win32', {})).toBe(false);
 
     const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-factory-'));
     try {
@@ -458,7 +395,7 @@ describe('@goodvibes/secrets OS keychain master-key wrapping', () => {
       expect(createPlatformOsKeychainBackend({ dataDir: dir })).toBeNull();
       expect(createPlatformOsKeychainBackend({ dataDir: dir, runner: noopRunner, platform: 'darwin', env: {} })?.name).toBe('macos-keychain');
       expect(createPlatformOsKeychainBackend({ dataDir: dir, runner: noopRunner, platform: 'linux', env: {} })?.name).toBe('linux-secret-service');
-      expect(createPlatformOsKeychainBackend({ dataDir: dir, runner: noopRunner, platform: 'win32', env: {} })?.name).toBe('windows-dpapi');
+      expect(createPlatformOsKeychainBackend({ dataDir: dir, runner: noopRunner, platform: 'win32', env: {} })).toBeNull();
 
       // Corrupt secrets.key.meta is rejected cleanly
       writeFileSync(join(dir, 'secrets.key.meta'), JSON.stringify({ version: 99 }), 'utf8');
@@ -696,44 +633,9 @@ describe('@goodvibes/secrets OS keychain master-key wrapping', () => {
     }
   });
 
-  test('deriveVaultKeychainSlotId normalizes trailing backslashes and case on win32/darwin, and DPAPI refuses symlink blobs', async () => {
-    // Windows case & trailing backslash normalization
-    const winSlotA = deriveVaultKeychainSlotId('C:\\Users\\Alice\\.goodvibes\\v4\\', 'win32');
-    const winSlotB = deriveVaultKeychainSlotId('c:\\users\\alice\\.goodvibes\\v4', 'win32');
-    const winSlotC = deriveVaultKeychainSlotId('C:/Users/Alice/.goodvibes/v4/', 'win32');
-    expect(winSlotA).toBe(winSlotB);
-    expect(winSlotA).toBe(winSlotC);
-
-    // macOS case-insensitive normalization
+  test('deriveVaultKeychainSlotId normalizes trailing slashes and case on darwin', () => {
     const macSlotA = deriveVaultKeychainSlotId('/Users/Alice/.goodvibes/v4/', 'darwin');
     const macSlotB = deriveVaultKeychainSlotId('/users/alice/.goodvibes/v4', 'darwin');
     expect(macSlotA).toBe(macSlotB);
-
-    // DPAPI backends refuse symlinked secrets.key.dpapi blob files
-    const dir = mkdtempSync(join(tmpdir(), 'gv-dpapi-sym-'));
-    try {
-      const targetBlob = join(dir, 'real.dpapi');
-      const linkBlob = join(dir, 'secrets.key.dpapi');
-      writeFileSync(targetBlob, Buffer.from('dGVzdA==', 'utf8'));
-      symlinkSync(targetBlob, linkBlob);
-
-      const syncDpapi = new WindowsDpapiKeychainBackend({
-        dataDir: dir,
-        platform: 'win32',
-        ignoreHeadlessCheck: true,
-        runner: () => ({ exitCode: 0, stdout: '00'.repeat(32), stderr: '' }),
-      });
-      expect(() => syncDpapi.getMasterKey()).toThrow(OsKeychainError);
-
-      const asyncDpapi = new AsyncWindowsDpapiKeychainBackend({
-        dataDir: dir,
-        platform: 'win32',
-        ignoreHeadlessCheck: true,
-        runner: async () => ({ exitCode: 0, stdout: '00'.repeat(32), stderr: '' }),
-      });
-      await expect(asyncDpapi.getMasterKey()).rejects.toThrow(OsKeychainError);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 });

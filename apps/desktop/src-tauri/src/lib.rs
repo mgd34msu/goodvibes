@@ -611,24 +611,6 @@ pub fn is_daemon_pid_alive(pid: u32) -> bool {
         let rest_lower = trimmed.to_ascii_lowercase();
         rest_lower.contains("goodvibes") || rest_lower.contains("bun") || rest_lower.contains("node")
     }
-    #[cfg(windows)]
-    {
-        if cfg!(test) && pid == std::process::id() {
-            return true;
-        }
-        let Ok(out) = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .output()
-        else {
-            return false;
-        };
-        if !out.status.success() {
-            return false;
-        }
-        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-        text.contains(&format!("\"{pid}\""))
-            && (text.contains("goodvibes") || text.contains("bun") || text.contains("node"))
-    }
 }
 
 /// Read daemon discovery metadata from `<data_dir>/daemon.json`, verifying loopback binding,
@@ -1284,12 +1266,6 @@ fn open_external_url(url: String) -> Result<(), String> {
         c.arg(&safe);
         c
     };
-    #[cfg(target_os = "windows")]
-    let cmd = {
-        let mut c = Command::new("rundll32");
-        c.args(["url.dll,FileProtocolHandler", &safe]);
-        c
-    };
     spawn_and_reap(cmd).map_err(|e| format!("Failed to open URL: {e}"))
 }
 
@@ -1330,34 +1306,6 @@ fn send_notification(title: String, body: String) -> Result<(), String> {
         );
         let mut cmd = Command::new("osascript");
         cmd.args(["-e", &script]);
-        let _ = spawn_and_reap(cmd);
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let title_val = if safe_title.is_empty() {
-            "GoodVibes"
-        } else {
-            &safe_title
-        };
-        // Never interpolate untrusted notification text into PowerShell -Command; pass via env vars + XML escape
-        let ps = "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
-             $t = [System.Security.SecurityElement]::Escape($env:GV_TOAST_TITLE); \
-             $b = [System.Security.SecurityElement]::Escape($env:GV_TOAST_BODY); \
-             $xml = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]::new(); \
-             $xml.LoadXml(\"<toast><visual><binding template='ToastText02'><text id='1'>$t</text><text id='2'>$b</text></binding></visual></toast>\"); \
-             $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('GoodVibes').Show($toast)";
-        let mut cmd = Command::new("powershell");
-        cmd.env("GV_TOAST_TITLE", title_val)
-            .env("GV_TOAST_BODY", &safe_body)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                ps,
-            ]);
         let _ = spawn_and_reap(cmd);
     }
     Ok(())
@@ -1769,11 +1717,9 @@ async fn open_new_window(app: tauri::AppHandle, route: Option<String>) -> Result
 }
 
 /// Build ordered candidate `(binary_path, needs_daemon_subcommand)` list for local daemon auto-start.
-/// Supports both Unix (`HOME`) and Windows (`USERPROFILE`, `.exe` binaries).
 pub fn daemon_binary_candidates(
     exe_dir: Option<&Path>,
     home_dir: Option<&Path>,
-    is_windows: bool,
 ) -> Vec<(PathBuf, bool)> {
     let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
     let mut search_dirs: Vec<PathBuf> = Vec::new();
@@ -1784,16 +1730,7 @@ pub fn daemon_binary_candidates(
         search_dirs.push(home.join(".goodvibes").join("bin"));
         search_dirs.push(home.join(".local").join("bin"));
     }
-    let bin_names: &[(&str, bool)] = if is_windows {
-        &[
-            ("goodvibes-daemon.exe", false),
-            ("goodvibes.exe", true),
-            ("goodvibes-daemon", false),
-            ("goodvibes", true),
-        ]
-    } else {
-        &[("goodvibes-daemon", false), ("goodvibes", true)]
-    };
+    let bin_names: &[(&str, bool)] = &[("goodvibes-daemon", false), ("goodvibes", true)];
 
     for dir in &search_dirs {
         for &(name, needs_arg) in bin_names {
@@ -2036,11 +1973,7 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<String, String> {
         .ok()
         .filter(|h| !h.trim().is_empty())
         .map(PathBuf::from);
-    let candidates = daemon_binary_candidates(
-        exe_dir.as_deref(),
-        home_dir.as_deref(),
-        cfg!(target_os = "windows"),
-    );
+    let candidates = daemon_binary_candidates(exe_dir.as_deref(), home_dir.as_deref());
 
     for (bin, needs_daemon_arg) in candidates {
         let mut cmd = Command::new(&bin);
@@ -2062,12 +1995,12 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<String, String> {
     if let Some(entry) = find_checkout_daemon_entry(exe_dir.as_deref()) {
         let mut bun_bins: Vec<PathBuf> = Vec::new();
         if let Some(home) = home_dir.as_deref() {
-            let local_bun = home.join(".bun").join("bin").join(if cfg!(target_os = "windows") { "bun.exe" } else { "bun" });
+            let local_bun = home.join(".bun").join("bin").join("bun");
             if local_bun.is_file() {
                 bun_bins.push(local_bun);
             }
         }
-        bun_bins.push(PathBuf::from(if cfg!(target_os = "windows") { "bun.exe" } else { "bun" }));
+        bun_bins.push(PathBuf::from("bun"));
         for bun in bun_bins {
             let mut cmd = Command::new(&bun);
             cmd.arg(&entry);
@@ -2251,12 +2184,6 @@ pub fn terminate_live_local_daemon_in(data_dir: &Path) -> Result<Option<u32>, St
     {
         let _ = send_posix_signal(pid, 15); // SIGTERM
     }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string()])
-            .output();
-    }
 
     for _ in 0..30 {
         if !is_daemon_pid_alive(pid) && !is_daemon_reachable(&disc) {
@@ -2272,12 +2199,6 @@ pub fn terminate_live_local_daemon_in(data_dir: &Path) -> Result<Option<u32>, St
     #[cfg(unix)]
     {
         let _ = send_posix_signal(pid, 9); // SIGKILL
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
-            .output();
     }
 
     for _ in 0..15 {
@@ -2675,253 +2596,6 @@ pub fn try_acquire_single_instance_in(
         Err(bind_err) => Err(format!(
             "Failed binding single-instance socket {}: {bind_err}",
             sock_path.display()
-        )),
-    }
-}
-
-#[cfg(windows)]
-mod win_named_pipe {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr;
-
-    pub type Handle = isize;
-    pub const INVALID_HANDLE_VALUE: Handle = -1;
-    pub const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
-    pub const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
-    pub const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
-    pub const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
-    pub const PIPE_WAIT: u32 = 0x0000_0000;
-    pub const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
-    pub const ERROR_PIPE_CONNECTED: u32 = 535;
-    pub const ERROR_ACCESS_DENIED: u32 = 5;
-
-    extern "system" {
-        pub fn CreateNamedPipeW(
-            lp_name: *const u16,
-            dw_open_mode: u32,
-            dw_pipe_mode: u32,
-            n_max_instances: u32,
-            n_out_buffer_size: u32,
-            n_in_buffer_size: u32,
-            n_default_time_out: u32,
-            lp_security_attributes: *mut core::ffi::c_void,
-        ) -> Handle;
-        pub fn ConnectNamedPipe(h_named_pipe: Handle, lp_overlapped: *mut core::ffi::c_void) -> i32;
-        pub fn ReadFile(
-            h_file: Handle,
-            lp_buffer: *mut u8,
-            n_number_of_bytes_to_read: u32,
-            lp_number_of_bytes_read: *mut u32,
-            lp_overlapped: *mut core::ffi::c_void,
-        ) -> i32;
-        pub fn WriteFile(
-            h_file: Handle,
-            lp_buffer: *const u8,
-            n_number_of_bytes_to_write: u32,
-            lp_number_of_bytes_written: *mut u32,
-            lp_overlapped: *mut core::ffi::c_void,
-        ) -> i32;
-        pub fn FlushFileBuffers(h_file: Handle) -> i32;
-        pub fn DisconnectNamedPipe(h_named_pipe: Handle) -> i32;
-        pub fn CloseHandle(h_object: Handle) -> i32;
-        pub fn GetLastError() -> u32;
-    }
-
-    pub fn wide_nul(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(Some(0)).collect()
-    }
-
-    pub fn create_instance_pipe(pipe_path: &str, first_only: bool) -> Result<Handle, u32> {
-        let name = wide_nul(pipe_path);
-        let open_mode = PIPE_ACCESS_DUPLEX
-            | if first_only {
-                FILE_FLAG_FIRST_PIPE_INSTANCE
-            } else {
-                0
-            };
-        let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-        // SAFETY: `name` is NUL-terminated UTF-16 and `lp_security_attributes` is null.
-        let handle = unsafe {
-            CreateNamedPipeW(
-                name.as_ptr(),
-                open_mode,
-                pipe_mode,
-                16,
-                1024,
-                1024,
-                500,
-                ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            Err(unsafe { GetLastError() })
-        } else {
-            Ok(handle)
-        }
-    }
-}
-
-#[cfg(windows)]
-fn windows_pipe_name_for(data_dir: &Path) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in data_dir.to_string_lossy().as_bytes() {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x1000_0000_01b3);
-    }
-    format!(r"\\.\pipe\goodvibes-v4-desktop-{hash:016x}")
-}
-
-#[cfg(windows)]
-pub struct SingleInstanceListener {
-    pipe_path: String,
-    initial_handle: win_named_pipe::Handle,
-}
-
-#[cfg(windows)]
-pub struct SingleInstanceHandle {
-    pipe_path: String,
-    stop: Arc<AtomicBool>,
-    join: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(windows)]
-impl SingleInstanceHandle {
-    pub fn stop(mut self) {
-        self.stop_inner();
-    }
-
-    fn stop_inner(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = OpenOptions::new().read(true).write(true).open(&self.pipe_path);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for SingleInstanceHandle {
-    fn drop(&mut self) {
-        self.stop_inner();
-    }
-}
-
-#[cfg(windows)]
-impl SingleInstanceListener {
-    pub fn spawn_dispatch<F>(self, mut on_message: F) -> SingleInstanceHandle
-    where
-        F: FnMut(SingleInstanceMessage) + Send + 'static,
-    {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop);
-        let pipe_path = self.pipe_path.clone();
-        let initial_handle = self.initial_handle;
-        let join = std::thread::spawn(move || {
-            let mut next_handle = Some(initial_handle);
-            loop {
-                if stop_clone.load(Ordering::Acquire) {
-                    if let Some(h) = next_handle.take() {
-                        unsafe {
-                            let _ = win_named_pipe::CloseHandle(h);
-                        }
-                    }
-                    break;
-                }
-                let handle = match next_handle.take() {
-                    Some(h) => h,
-                    None => match win_named_pipe::create_instance_pipe(&pipe_path, false) {
-                        Ok(h) => h,
-                        Err(_) => break,
-                    },
-                };
-                // SAFETY: `handle` is a valid named pipe handle owned exclusively by this thread.
-                let connected = unsafe {
-                    let ok = win_named_pipe::ConnectNamedPipe(handle, std::ptr::null_mut());
-                    ok != 0 || win_named_pipe::GetLastError() == win_named_pipe::ERROR_PIPE_CONNECTED
-                };
-                if connected && !stop_clone.load(Ordering::Acquire) {
-                    let mut buf = [0u8; 512];
-                    let mut read_len: u32 = 0;
-                    let ok = unsafe {
-                        win_named_pipe::ReadFile(
-                            handle,
-                            buf.as_mut_ptr(),
-                            buf.len() as u32,
-                            &mut read_len,
-                            std::ptr::null_mut(),
-                        )
-                    };
-                    if ok != 0 && read_len > 0 {
-                        let line = String::from_utf8_lossy(&buf[..read_len as usize]);
-                        let reply: &[u8] = if let Some(msg) = decode_single_instance_message(&line) {
-                            on_message(msg);
-                            b"OK\n"
-                        } else {
-                            b"ERR\n"
-                        };
-                        let mut written: u32 = 0;
-                        unsafe {
-                            let _ = win_named_pipe::WriteFile(
-                                handle,
-                                reply.as_ptr(),
-                                reply.len() as u32,
-                                &mut written,
-                                std::ptr::null_mut(),
-                            );
-                            let _ = win_named_pipe::FlushFileBuffers(handle);
-                        }
-                    }
-                }
-                unsafe {
-                    let _ = win_named_pipe::DisconnectNamedPipe(handle);
-                    let _ = win_named_pipe::CloseHandle(handle);
-                }
-            }
-        });
-        SingleInstanceHandle {
-            pipe_path: self.pipe_path,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-#[cfg(windows)]
-fn notify_existing_windows_instance(
-    pipe_path: &str,
-    message: &SingleInstanceMessage,
-) -> std::io::Result<()> {
-    let mut pipe = OpenOptions::new().read(true).write(true).open(pipe_path)?;
-    let encoded = encode_single_instance_message(message);
-    pipe.write_all(encoded.as_bytes())?;
-    pipe.flush()?;
-    let mut ack = [0u8; 16];
-    let _ = pipe.read(&mut ack);
-    Ok(())
-}
-
-#[cfg(windows)]
-pub fn try_acquire_single_instance_in(
-    data_dir: &Path,
-    message: &SingleInstanceMessage,
-) -> Result<SingleInstanceAcquire, String> {
-    let pipe_path = windows_pipe_name_for(data_dir);
-    if notify_existing_windows_instance(&pipe_path, message).is_ok() {
-        return Ok(SingleInstanceAcquire::SecondaryNotified);
-    }
-    match win_named_pipe::create_instance_pipe(&pipe_path, true) {
-        Ok(initial_handle) => Ok(SingleInstanceAcquire::Primary(SingleInstanceListener {
-            pipe_path,
-            initial_handle,
-        })),
-        Err(win_named_pipe::ERROR_ACCESS_DENIED) => {
-            notify_existing_windows_instance(&pipe_path, message)
-                .map(|()| SingleInstanceAcquire::SecondaryNotified)
-                .map_err(|e| format!("Failed notifying existing Windows primary instance: {e}"))
-        }
-        Err(code) => Err(format!(
-            "Failed creating Windows single-instance named pipe {pipe_path}: Win32 error {code}"
         )),
     }
 }
@@ -3566,24 +3240,16 @@ mod tests {
     }
 
     #[test]
-    fn resolves_unix_and_windows_daemon_binary_candidates() {
-        let dir = temp_test_dir("win-bins");
+    fn resolves_posix_daemon_binary_candidates() {
+        let dir = temp_test_dir("posix-bins");
         let exe_dir = dir.join("exe");
         let home_dir = dir.join("home");
         let gv_bin = home_dir.join(".goodvibes").join("bin");
         fs::create_dir_all(&exe_dir).expect("mkdir exe");
         fs::create_dir_all(&gv_bin).expect("mkdir bin");
-        fs::write(exe_dir.join("goodvibes-daemon.exe"), b"stub").expect("write exe");
-        fs::write(gv_bin.join("goodvibes.exe"), b"stub").expect("write cli exe");
         fs::write(gv_bin.join("goodvibes-daemon"), b"stub").expect("write unix daemon");
 
-        let win_cands = daemon_binary_candidates(Some(&exe_dir), Some(&home_dir), true);
-        assert_eq!(win_cands[0], (exe_dir.join("goodvibes-daemon.exe"), false));
-        assert!(win_cands.contains(&(gv_bin.join("goodvibes.exe"), true)));
-        assert!(win_cands.contains(&(PathBuf::from("goodvibes-daemon.exe"), false)));
-        assert!(win_cands.contains(&(PathBuf::from("goodvibes.exe"), true)));
-
-        let unix_cands = daemon_binary_candidates(Some(&exe_dir), Some(&home_dir), false);
+        let unix_cands = daemon_binary_candidates(Some(&exe_dir), Some(&home_dir));
         assert_eq!(unix_cands[0], (gv_bin.join("goodvibes-daemon"), false));
         assert!(!unix_cands.iter().any(|(p, _)| p.to_string_lossy().ends_with(".exe")));
 

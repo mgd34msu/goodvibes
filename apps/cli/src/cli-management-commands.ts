@@ -314,8 +314,6 @@ export async function handleDoctorCommand(input: {
       bwrap: Boolean(containmentCaps.bubblewrapPath),
       seatbelt: Boolean(containmentCaps.seatbeltPath),
       landlock: containmentCaps.landlockSupported,
-      windowsAppContainer: containmentCaps.windowsAppContainerSupported,
-      windowsJob: containmentCaps.windowsJobSupported,
       linuxCgroup: containmentCaps.linuxCgroupSupported,
       available: containmentCaps.available,
       preferredBackend: containmentCaps.preferredBackend,
@@ -392,7 +390,7 @@ export async function handleDoctorCommand(input: {
       `  State dir: ${sanitizeDisplayText(report.stateDir)}`,
       `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : 'not running'}`,
       `  Providers: ${report.providersCount} built-in native providers (${configuredProviders.length} configured in env)`,
-      `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}, landlock=${report.sandbox.landlock}, windowsAppContainer=${report.sandbox.windowsAppContainer}, windowsJob=${report.sandbox.windowsJob}, linuxCgroup=${report.sandbox.linuxCgroup} (preferred=${report.sandbox.preferredBackend})`,
+      `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}, landlock=${report.sandbox.landlock}, linuxCgroup=${report.sandbox.linuxCgroup} (preferred=${report.sandbox.preferredBackend})`,
       dbLine,
     ];
     if (dbDiagnostics && (!dbDiagnostics.healthy || dbDiagnostics.integrityWarning !== null)) {

@@ -17,10 +17,9 @@ GoodVibes v4.1.0 enforces defense in depth across its spine, drivers, tools, dae
 
 ### OS Process Containment (`@goodvibes/sandbox`)
 
-- **Linux `bubblewrap` (`bwrap`), Landlock / cgroup v2, macOS Seatbelt & Windows AppContainer/JobObject**:
-  - Primary Linux isolation runs under `bwrap` with isolated mount/PID/IPC/UTS namespaces, `--new-session` (TIOCSTI defense), `--die-with-parent`, read-only system trees (`/usr`, `/bin`, `/lib`, `/opt`, `/nix/store`, `/etc`), tmpfs overlays hiding `~/.goodvibes` and sensitive `$HOME` paths, private per-command temp directories, cgroup v2 resource limits when available, and optional `--unshare-net`.
+- **Linux `bubblewrap` (`bwrap`), Landlock / cgroup v2 & macOS Seatbelt**:
+  - Primary Linux isolation (including Windows via WSL2) runs under `bwrap` with isolated mount/PID/IPC/UTS namespaces, `--new-session` (TIOCSTI defense), `--die-with-parent`, read-only system trees (`/usr`, `/bin`, `/lib`, `/opt`, `/nix/store`, `/etc`), tmpfs overlays hiding `~/.goodvibes` and sensitive `$HOME` paths, private per-command temp directories, cgroup v2 resource limits when available, and optional `--unshare-net`.
   - On Linux kernels with Landlock LSM enabled where `bwrap` is unavailable, `@goodvibes/sandbox` detects and falls back to kernel **Landlock** (`landlock_create_ruleset`, `landlock_add_rule`, `PR_SET_NO_NEW_PRIVS`, `landlock_restrict_self`).
-  - On Windows, `@goodvibes/sandbox` provides AppContainer/JobObject containment and strict UNC loopback/admin-share/WebDAV/ADS path normalization (`packages/sandbox/src/paths.ts`).
 - **macOS Seatbelt (`sandbox-exec`)**: `(deny default)` allowlist profiles restricting writes to the workspace `cwd` + private temp directory + `/dev/null`, with explicit `file-read*` denials over sensitive `$HOME` credential/keychain/browser/`.goodvibes` paths plus `/etc/shadow` and `/etc/master.passwd`, and optional `(deny network*)`.
 - **Sanitized Child Environments**: Strips ambient secret environment variables and dynamic-linker / runtime injection variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV`, `NODE_OPTIONS`).
 - **Canonical Containment Enforcement**: Core shell tools, external CLI harnesses, and out-of-process stdio MCP servers route through `wrapContainedCommand` / `runContained`, enforced via AST checks in `scripts/architecture-check.ts`.

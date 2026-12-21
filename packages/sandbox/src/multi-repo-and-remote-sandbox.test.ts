@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   assertWithinAnyWorkspace,
-  buildAppContainerWorkspaceAclSpec,
   buildIronProxySidecarConfig,
   buildSanitizedEnv,
   buildSeatbeltProfile,
@@ -108,7 +107,7 @@ describe('Multi-repo workspace containment', () => {
     expect(() => assertWithinAnyWorkspace([repoA, repoB], 'smuggle-b/b-secret.txt')).toThrow();
   });
 
-  test('extraRwBinds and extraRoBinds are honored across bwrap/seatbelt/AppContainer ACL builders and filter forbidden paths', () => {
+  test('extraRwBinds and extraRoBinds are honored across bwrap/seatbelt builders and filter forbidden paths', () => {
     const base = makeTempDir('gv-p6-binds-');
     const repoA = join(base, 'repo-a');
     const repoB = join(base, 'repo-b');
@@ -140,16 +139,6 @@ describe('Multi-repo workspace containment', () => {
     });
     expect(sbpl).toContain(realB);
     expect(sbpl).toContain(realC);
-
-    const winGrants = buildAppContainerWorkspaceAclSpec({
-      workspacePath: 'C:\\Work\\repo-a',
-      appContainerSid: 'GoodVibes.AppContainer.Iso.test',
-      extraRwBinds: ['C:\\Work\\repo-b', 'C:\\Users\\alice\\.ssh'],
-      extraRoBinds: ['C:\\Work\\repo-c', 'C:\\Users\\alice\\.goodvibes\\v4'],
-    });
-    expect(winGrants.some((g) => g.path === 'C:\\Work\\repo-b' && g.access === 'read-write')).toBe(true);
-    expect(winGrants.some((g) => g.path === 'C:\\Work\\repo-c' && g.access === 'read-only')).toBe(true);
-    expect(winGrants.some((g) => g.path.includes('.ssh') || g.path.includes('.goodvibes'))).toBe(false);
   });
 });
 
@@ -548,7 +537,7 @@ describe('Remote sandbox providers', () => {
     }
   });
 
-  test('Docker buildDockerCreateArgs and Windows AppContainer ACL spec enforce RO-dominates-RW and readOnlyCwd', () => {
+  test('Docker buildDockerCreateArgs enforces RO-dominates-RW and readOnlyCwd', () => {
     const base = makeTempDir('gv-ro-dom-');
     const parent = join(base, 'parent');
     const repoA = join(parent, 'repo-a');
@@ -625,30 +614,6 @@ describe('Remote sandbox providers', () => {
     const roHostCwdIdx = ancestorArgs.indexOf(`type=bind,source=${realRepoA},target=${realRepoA},readonly`);
     expect(rwParentIdx).toBeGreaterThan(-1);
     expect(roHostCwdIdx).toBeGreaterThan(rwParentIdx);
-
-    // 5. Sibling Windows AppContainer buildAppContainerWorkspaceAclSpec enforces RO-dominates-RW & readOnlyCwd
-    const winRoCwd = buildAppContainerWorkspaceAclSpec({
-      workspacePath: 'C:\\Work\\parent\\repo-a',
-      appContainerSid: 'S-1-15-2-1',
-      readOnlyCwd: true,
-      extraRwBinds: ['C:\\Work\\parent', 'C:\\Work\\parent\\repo-a\\sub', 'C:\\Work\\repo-b', 'C:\\Work\\repo-c'],
-      extraRoBinds: ['c:/work/repo-b/', 'C:\\Work\\repo-b\\nested'],
-    });
-    expect(winRoCwd.map((g) => `${g.access}:${g.path}`)).toEqual([
-      'read-only:C:\\Work\\parent\\repo-a',
-      'read-write:C:\\Work\\repo-c',
-      'read-only:c:/work/repo-b/',
-      'read-only:C:\\Work\\repo-b\\nested',
-    ]);
-    // Workspace inside extraRoBinds becomes read-only even without explicit readOnlyCwd
-    const winCwdInRo = buildAppContainerWorkspaceAclSpec({
-      workspacePath: 'C:\\Work\\locked\\sub',
-      appContainerSid: 'S-1-15-2-2',
-      extraRoBinds: ['c:\\work\\LOCKED'],
-      extraRwBinds: ['C:\\Work\\locked\\sub\\deep'],
-    });
-    expect(winCwdInRo.every((g) => g.access === 'read-only')).toBe(true);
-    expect(winCwdInRo.some((g) => g.path === 'C:\\Work\\locked\\sub' && g.access === 'read-only')).toBe(true);
   });
 
   test('Docker buildDockerCreateArgs overlays intermediate ancestors >= 2 segments deep with tmpfs + safe siblings before nested RO binds', () => {
@@ -747,248 +712,7 @@ describe('Remote sandbox providers', () => {
     ).toThrow(/intermediate ancestor/i);
   });
 
-  test('Windows AppContainer ACL spec canonicalizes Win32 device/UNC prefixes and strips trailing dots/spaces per non-root segment', () => {
-    // Device prefixes (\\?\, \\.\, \\?\UNC\, \\.\UNC\) and trailing dots/spaces cannot bypass RO-dominates-RW
-    const grants = buildAppContainerWorkspaceAclSpec({
-      workspacePath: 'C:\\Work\\app',
-      appContainerSid: 'S-1-15-2-9',
-      extraRoBinds: ['C:\\Work\\locked', '\\\\server\\share\\ro-dir'],
-      extraRwBinds: [
-        '\\\\?\\C:\\Work\\locked',
-        '\\\\.\\C:\\Work\\locked\\sub',
-        '//?/C:/Work/locked/deep',
-        'C:\\Work\\locked. ',
-        'C:\\Work\\locked . \\sub...',
-        '\\\\?\\UNC\\server\\share\\ro-dir',
-        '\\\\.\\UNC\\server\\share\\ro-dir. \\sub',
-        'C:\\Work\\allowed-rw',
-      ],
-    });
-    expect(grants.map((g) => `${g.access}:${g.path}`)).toEqual([
-      'read-write:C:\\Work\\app',
-      'read-write:C:\\Work\\allowed-rw',
-      'read-only:C:\\Work\\locked',
-      'read-only:\\\\server\\share\\ro-dir',
-    ]);
-
-    // Trailing dots/spaces and device prefixes cannot bypass sensitive path filtering
-    const sensitiveGrants = buildAppContainerWorkspaceAclSpec({
-      workspacePath: 'C:\\Work\\app',
-      appContainerSid: 'S-1-15-2-10',
-      extraRoBinds: [
-        'C:\\Users\\alice\\.ssh. ',
-        '\\\\?\\C:\\Users\\alice\\.goodvibes...',
-        '\\\\?\\UNC\\srv\\share\\.aws . \\creds',
-      ],
-      extraRwBinds: [
-        '\\\\.\\C:\\Users\\alice\\.npmrc.',
-        'C:\\Users\\alice\\.gnupg  \\keys',
-      ],
-    });
-    expect(sensitiveGrants.map((g) => `${g.access}:${g.path}`)).toEqual([
-      'read-write:C:\\Work\\app',
-    ]);
-
-    // Workspace matching an RO bind via extended prefix or trailing dot becomes read-only
-    const wsBypass = buildAppContainerWorkspaceAclSpec({
-      workspacePath: '\\\\?\\C:\\Work\\locked. \\sub',
-      appContainerSid: 'S-1-15-2-11',
-      extraRoBinds: ['C:\\Work\\locked'],
-    });
-    expect(wsBypass.every((g) => g.access === 'read-only')).toBe(true);
-  });
-
-  test('Windows AppContainer ACL spec rejects NTFS ADS colons, NT device paths (GLOBALROOT/Volume), and forbidden Windows system paths', () => {
-    // 1. Reject NTFS ADS (:$DATA, ::$INDEX_ALLOCATION, :stream) and NT device paths (GLOBALROOT, Volume{...}, PhysicalDrive)
-    const adsAndDevice = buildAppContainerWorkspaceAclSpec({
-      workspacePath: 'C:\\Work\\app',
-      appContainerSid: 'S-1-15-2-12',
-      extraRoBinds: [
-        'C:\\Work\\locked',
-        'C:\\Work\\ok-ro:$DATA',
-        'C:\\Work\\ok-ro::$INDEX_ALLOCATION',
-        '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\Work',
-        '\\\\.\\GLOBALROOT\\Device\\HarddiskVolume3\\Users\\alice\\.ssh',
-        '//?/GLOBALROOT/Device/HarddiskVolume3/Work',
-        '\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\Work',
-        '\\\\.\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\Windows',
-        '\\\\.\\PhysicalDrive0',
-      ],
-      extraRwBinds: [
-        'C:\\Work\\locked:$DATA',
-        'C:\\Work\\locked::$INDEX_ALLOCATION',
-        '\\\\?\\C:\\Work\\locked::$INDEX_ALLOCATION',
-        '\\\\server\\share\\ro-dir:$DATA',
-        'C:\\Users\\alice\\.ssh:$DATA',
-        'C:\\Users\\alice\\.ssh. ::$INDEX_ALLOCATION',
-        'C:\\Work\\other:hidden',
-        '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\Work\\rw',
-        '\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\Work\\rw',
-        'C:\\Work\\safe-rw',
-      ],
-    });
-    expect(adsAndDevice.map((g) => `${g.access}:${g.path}`)).toEqual([
-      'read-write:C:\\Work\\app',
-      'read-write:C:\\Work\\safe-rw',
-      'read-only:C:\\Work\\locked',
-    ]);
-
-    // 2. Reject forbidden Windows system paths (C:\, C:\Windows, C:\Users, C:\Program Files, C:\ProgramData, and normalized/dotted variants)
-    const forbiddenSystemPaths = [
-      'C:\\',
-      'C:',
-      'C:\\Windows',
-      'C:\\Windows\\System32',
-      'C:\\Windows. ',
-      'C:\\Work\\..\\Windows',
-      'C:\\Work\\..\\..',
-      '\\\\?\\C:\\Windows\\System32',
-      'C:\\Users',
-      'C:\\Users. ',
-      'C:\\Program Files',
-      'C:\\Program Files (x86)\\Vendor',
-      'C:\\ProgramData',
-      'C:\\ProgramData\\ssh',
-    ];
-    const sysGrants = buildAppContainerWorkspaceAclSpec({
-      workspacePath: 'C:\\Users\\alice\\repo',
-      appContainerSid: 'S-1-15-2-13',
-      extraRoBinds: forbiddenSystemPaths,
-      extraRwBinds: forbiddenSystemPaths,
-    });
-    expect(sysGrants.map((g) => `${g.access}:${g.path}`)).toEqual([
-      'read-write:C:\\Users\\alice\\repo',
-    ]);
-
-    // 3. Forbidden system path or ADS or device path supplied as workspacePath itself yields zero grant for it
-    for (const badWorkspace of [
-      'C:\\',
-      'C:\\Windows',
-      'C:\\Users',
-      'C:\\Program Files',
-      'C:\\ProgramData',
-      'C:\\Work\\app::$INDEX_ALLOCATION',
-      '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\Work',
-      '\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\Work',
-    ]) {
-      const res = buildAppContainerWorkspaceAclSpec({
-        workspacePath: badWorkspace,
-        appContainerSid: 'S-1-15-2-14',
-      });
-      expect(res, `workspacePath "${badWorkspace}" must be rejected`).toEqual([]);
-    }
-  });
-
-  test('Windows AppContainer ACL spec enforces strict fail-closed allowlisting, traversal/8.3 rejection, user profile roots, $USERPROFILE/$HOME ancestors, and AppData', () => {
-    const disallowedPaths = [
-      // Root-relative, relative, drive-relative, NT native object manager, bare drive & share roots
-      '\\',
-      '/',
-      '\\Windows',
-      '\\Users',
-      '.',
-      '..',
-      'relative\\path',
-      'C:Windows',
-      'C:repo',
-      '\\??\\C:\\Windows',
-      '\\Device\\HarddiskVolume3\\Work',
-      'C:',
-      'C:\\',
-      'C:\\.',
-      'C:\\...',
-      '\\\\server',
-      '\\\\server\\share',
-      '\\\\server\\share\\',
-      '\\\\server\\share\\.',
-      '\\\\?\\UNC\\server\\share',
-      '\\\\?\\UNC\\server\\share\\',
-      '\\\\?\\C:\\',
-      // Any `..` traversal (even resolving to non-system path or with trailing spaces)
-      'C:\\Work\\..\\other',
-      'C:\\Work\\..',
-      'C:\\Work\\.. \\Windows',
-      '\\\\server\\share\\a\\..\\b',
-      // User profile roots (`C:\Users\<user>`)
-      'C:\\Users\\alice',
-      'C:\\Users\\alice\\',
-      'C:\\Users\\alice. ',
-      '\\\\?\\C:\\Users\\alice',
-      'D:\\Users\\bob',
-      // AppData subtrees (standard and relocated)
-      'C:\\Users\\alice\\AppData',
-      'C:\\Users\\alice\\AppData\\Roaming',
-      'C:\\Users\\alice\\AppData. \\Local\\Temp',
-      'D:\\Work\\AppData\\nested',
-      '\\\\server\\share\\AppData\\roaming',
-      // Win32 8.3 short-name tilde segments (`~\d+`)
-      'C:\\PROGRA~1\\Vendor',
-      'C:\\PROGRA~2\\App',
-      'C:\\Users\\alice\\APPDAT~1\\Roaming',
-      'C:\\Users\\alice\\GOODVI~1\\v4',
-      'C:\\Users\\ALICE~1\\repo',
-      '\\\\server\\share\\PROGRA~1\\sub',
-    ];
-
-    const grants = buildAppContainerWorkspaceAclSpec({
-      workspacePath: 'C:\\Users\\alice\\repo',
-      appContainerSid: 'S-1-15-2-15',
-      extraRoBinds: [...disallowedPaths, '\\\\server\\share\\team\\ro'],
-      extraRwBinds: [...disallowedPaths, 'C:\\Work\\safe-rw'],
-    });
-    expect(grants.map((g) => `${g.access}:${g.path}`)).toEqual([
-      'read-write:C:\\Users\\alice\\repo',
-      'read-write:C:\\Work\\safe-rw',
-      'read-only:\\\\server\\share\\team\\ro',
-    ]);
-
-    for (const badWs of disallowedPaths) {
-      expect(
-        buildAppContainerWorkspaceAclSpec({
-          workspacePath: badWs,
-          appContainerSid: 'S-1-15-2-16',
-        }),
-        `workspacePath "${badWs}" must fail closed`,
-      ).toEqual([]);
-    }
-
-    // $USERPROFILE and $HOME (when Windows paths) and any ancestors thereof are rejected, while child project dirs stay allowed
-    const origUserProfile = process.env['USERPROFILE'];
-    const origHome = process.env['HOME'];
-    process.env['USERPROFILE'] = 'D:\\CustomProfiles\\alice';
-    process.env['HOME'] = 'E:\\AltHomes\\bob';
-    try {
-      const envGrants = buildAppContainerWorkspaceAclSpec({
-        workspacePath: 'D:\\CustomProfiles\\alice\\project',
-        appContainerSid: 'S-1-15-2-17',
-        extraRoBinds: [
-          'D:\\CustomProfiles\\alice',
-          'D:\\CustomProfiles',
-          'E:\\AltHomes\\bob',
-          'E:\\AltHomes',
-          'E:\\AltHomes\\bob\\docs',
-        ],
-        extraRwBinds: [
-          'D:\\CustomProfiles\\alice\\',
-          'D:\\CustomProfiles. ',
-          'E:\\AltHomes\\bob\\',
-          'D:\\CustomProfiles\\alice\\scratch',
-        ],
-      });
-      expect(envGrants.map((g) => `${g.access}:${g.path}`)).toEqual([
-        'read-write:D:\\CustomProfiles\\alice\\project',
-        'read-write:D:\\CustomProfiles\\alice\\scratch',
-        'read-only:E:\\AltHomes\\bob\\docs',
-      ]);
-    } finally {
-      if (origUserProfile === undefined) delete process.env['USERPROFILE'];
-      else process.env['USERPROFILE'] = origUserProfile;
-      if (origHome === undefined) delete process.env['HOME'];
-      else process.env['HOME'] = origHome;
-    }
-  });
-
-  test('Windows UNC administrative/hidden shares and loopback UNC servers are rejected by both AppContainer ACL and matchesForbiddenSystemPath', () => {
+  test('Windows UNC administrative/hidden shares and loopback UNC servers are rejected by matchesForbiddenSystemPath', () => {
     const blockedUncPaths = [
       '\\\\localhost\\C$\\Windows',
       '\\\\127.0.0.1\\C$\\Users\\alice',
@@ -1013,24 +737,11 @@ describe('Remote sandbox providers', () => {
         matchesForbiddenSystemPath(uncPath, true),
         `matchesForbiddenSystemPath must reject "${uncPath}"`,
       ).toBe(true);
-      expect(
-        buildAppContainerWorkspaceAclSpec({
-          workspacePath: uncPath,
-          appContainerSid: 'S-1-15-2-18',
-        }),
-        `buildAppContainerWorkspaceAclSpec must reject workspacePath "${uncPath}"`,
-      ).toEqual([]);
     }
 
     // Legitimate remote non-admin UNC workspace shares stay allowed
     expect(matchesForbiddenSystemPath('//server/share/subdir', true)).toBe(false);
     expect(matchesForbiddenSystemPath('\\\\fileserver\\projects\\app', true)).toBe(false);
-    const allowedUnc = buildAppContainerWorkspaceAclSpec({
-      workspacePath: '\\\\fileserver\\projects\\app',
-      appContainerSid: 'S-1-15-2-19',
-    });
-    expect(allowedUnc).toHaveLength(1);
-    expect(allowedUnc[0]?.access).toBe('read-write');
   });
 
   test('buildSanitizedEnv and stripDynamicLinkerEnv strip WGET_ASKPASS, WGETRC, and CURL_HOME', () => {

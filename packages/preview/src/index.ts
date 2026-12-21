@@ -474,9 +474,7 @@ export class PreviewRegistry {
     const detected = new Map<number, '127.0.0.1' | '[::1]'>();
     const scanOpts: PreviewScanOptions = { ...options, excludePorts, projectId: normalizedProjectId };
     try {
-      const cmd = process.platform === 'win32'
-        ? ['netstat', '-ano']
-        : ['lsof', '-iTCP', '-sTCP:LISTEN', '-P', '-n'];
+      const cmd = ['lsof', '-iTCP', '-sTCP:LISTEN', '-P', '-n'];
       const res = await runContained(cmd, {
         cwd: ensurePrivateSafeTmpCwd('goodvibes-preview'),
         timeoutMs: 4_000,
@@ -500,7 +498,7 @@ export function createPreviewModule(registry: PreviewRegistry): GoodVibesModule 
     manifest: {
       id: 'preview',
       name: 'Embedded Live Preview',
-      version: '4.1.0',
+      version: '4.1.1',
       kind: 'core',
       description: 'Detect local dev server ports and manage embedded live preview targets',
       capabilities: ['preview.list', 'preview.scan', 'preview.register', 'preview.remove'],

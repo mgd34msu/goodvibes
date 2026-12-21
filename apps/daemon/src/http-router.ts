@@ -193,18 +193,31 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         if (classified !== 'enoent') return new Response('Bad Request', { status: 400 });
       }
       if (realCandidate && isCandidateFile) {
-        const noCacheShell = rel === 'sw.js' || rel === 'index.html';
+        const isServiceWorker = rel === 'sw.js';
+        const isManifest = rel === 'manifest.webmanifest';
+        const isImmutableAsset = /^assets\/.+-[A-Za-z0-9_-]{3,}\.(?:js|mjs|css|woff2|png|svg|webp|jpg|jpeg|wasm|map)$/i.test(rel);
+        const noCacheShell = isServiceWorker || rel === 'index.html' || isManifest;
         if (rel === 'index.html') {
           const bootstrapped = tryServeLocalBootstrapHtml(realCandidate);
           if (bootstrapped) return bootstrapped;
         }
         const file = Bun.file(realCandidate);
+        const contentType = isManifest
+          ? 'application/manifest+json; charset=utf-8'
+          : isServiceWorker
+            ? 'application/javascript; charset=utf-8'
+            : file.type || undefined;
         return new Response(req.method === 'HEAD' ? null : file, {
           headers: {
-            ...(file.type ? { 'content-type': file.type } : {}),
+            ...(contentType ? { 'content-type': contentType } : {}),
             'content-length': String(file.size),
             ...securityHeaders(),
-            ...(noCacheShell ? { 'cache-control': 'no-cache' } : {}),
+            ...(isServiceWorker ? { 'service-worker-allowed': '/' } : {}),
+            ...(noCacheShell
+              ? { 'cache-control': 'no-cache' }
+              : isImmutableAsset
+                ? { 'cache-control': 'public, max-age=31536000, immutable' }
+                : {}),
           },
         });
       }

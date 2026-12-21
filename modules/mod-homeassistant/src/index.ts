@@ -934,7 +934,7 @@ export function createHomeAssistantModule(
     manifest: {
       id: 'mod-homeassistant',
       name: 'Home Assistant',
-      version: '4.1.0',
+      version: '4.1.1',
       kind: 'tool-pack',
       description: 'Inspect smart-home entity states and call Home Assistant services',
       capabilities: ['ha.configure', 'ha.states', 'ha.getState', 'ha.listServices', 'ha.callService', 'ha.fireEvent'],

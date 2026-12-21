@@ -1,16 +1,20 @@
 import { Suspense, lazy } from 'react';
 import {
+  Download,
   FileCode2,
   PanelLeft,
   PanelRight,
+  RefreshCw,
   Search,
   SquarePlus,
+  WifiOff,
 } from 'lucide-react';
 import type { ConnectionState } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, ProjectRecord, SessionRecord } from '@goodvibes/contracts';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import { isTauriDesktop, openNewDesktopWindow } from '../lib/desktop-bridge.ts';
 import type { PluginStatusEntry } from '../lib/plugin-ui-state.ts';
+import { applyPwaUpdate, promptPwaInstall, usePwaState } from '../lib/pwa.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
 const AutonomySlider = lazy(() =>
@@ -53,6 +57,7 @@ export function AppTopbar(props: AppTopbarProps) {
     onOpenInspector,
     onToggleInspector,
   } = props;
+  const pwa = usePwaState();
 
   return (
     <header className="gv-topbar">
@@ -90,6 +95,33 @@ export function AppTopbar(props: AppTopbarProps) {
       </div>
 
       <div className="gv-topbar-group">
+        {!pwa.online && (
+          <span className="gv-pill gv-pill-warn" role="status" aria-label="Browser offline">
+            <WifiOff size={12} /> Offline
+          </span>
+        )}
+        {pwa.updateAvailable && !isTauriDesktop() && (
+          <button
+            type="button"
+            className="gv-btn gv-btn-primary"
+            style={{ padding: '4px 8px', fontSize: 12 }}
+            title="Reload to apply the updated GoodVibes PWA"
+            onClick={() => applyPwaUpdate()}
+          >
+            <RefreshCw size={12} /> Update
+          </button>
+        )}
+        {pwa.canInstall && !pwa.installed && !isTauriDesktop() && (
+          <button
+            type="button"
+            className="gv-btn gv-btn-ghost"
+            style={{ padding: '4px 8px', fontSize: 12 }}
+            title="Install GoodVibes as an app (PWA)"
+            onClick={() => void promptPwaInstall()}
+          >
+            <Download size={12} /> Install
+          </button>
+        )}
         <Suspense fallback={<span className="gv-autonomy-badge">{autonomyLevel === 'yolo' ? 'YOLO!' : `Auto: ${autonomyLevel}`}</span>}>
           <AutonomySlider
             key={hostMountKey}

@@ -9,7 +9,7 @@ import {
 import {
   hasActiveResourceLimits,
   normalizeContainmentResourceLimits,
-} from './windows-sandbox.ts';
+} from './resource-limits.ts';
 
 export interface LinuxCgroupCapability {
   readonly available: boolean;

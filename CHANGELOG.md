@@ -8,9 +8,27 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [4.1.1] - 2026-12-21
+
+Patch release focusing on PWA hardening and cleaning up unsupported scaffolded targets (removing the unused `apps/mobile` Expo scaffold and native Windows runtime/CI/release code; GoodVibes targets Linux, macOS, and Windows via WSL2).
+
+### Changed
+
+- **Hardened WebUI PWA & Phone Node (`apps/web`, `apps/daemon`)**:
+  - Updated `manifest.webmanifest` with subpath-safe `./` `id`, `start_url`, `scope`, shortcuts (`./#/chat`, `./#/work`, `./#/phone`), and separated `purpose: "any"` and `purpose: "maskable"` icon entries for `192x192` and `512x512`.
+  - Updated `apps/daemon/src/http-router.ts` to serve `manifest.webmanifest` with `application/manifest+json; charset=utf-8` + `Cache-Control: no-cache`, `sw.js` with `Service-Worker-Allowed: /` + `Cache-Control: no-cache`, and content-hashed `/assets/*` with `Cache-Control: public, max-age=31536000, immutable`.
+  - Added `apps/web/src/lib/pwa.ts` managing `beforeinstallprompt`, standalone install state, iOS Safari install guidance, Service Worker registration/update/`SKIP_WAITING` reload, and live `online`/`offline` state, wired into `AppTopbar` and `PhoneNodeView` with unit tests and Playwright E2E coverage (`apps/web/e2e/pwa-and-phone-node.e2e.ts`).
+- **Removed unused `apps/mobile` Expo scaffold**:
+  - Deleted `apps/mobile/` and updated `tsconfig.json`, `bun.lock`, and documentation to reflect WebUI PWA + Phone Node as the mobile surface.
+- **Removed native Windows runtime, CI, and release targets (WSL2 only)**:
+  - Removed `windows-latest` / `--windows-smoke` from `.github/workflows/ci.yml` and `scripts/validate.ts`, removed `windows-x64` archive packaging from `.github/workflows/release.yml`, and deleted `scripts/install.ps1`.
+  - Removed native Windows runtime code: `packages/sandbox/src/windows-sandbox.ts` (extracting shared resource limits to `packages/sandbox/src/resource-limits.ts`), Windows AppContainer/Job Object sandbox branches, Windows PowerShell shell/keychain fallbacks, Windows `iphlpapi.dll` loopback FFI, `WindowsDpapiKeychainBackend`, Windows `.zip`/`.exe` release extraction, native Windows branches in Tauri Rust (`apps/desktop/src-tauri/src/lib.rs`), and native `win32` branches in browser/knowledge/voice/cloudflare/preview modules (keeping full Linux, macOS, and WSL2 support including WSL2 `clip.exe` clipboard bridging).
+
+---
+
 ## [4.1.0] - 2026-12-21
 
-GoodVibes v4.1.0 is a major platform parity, multi-surface architecture, and defense-in-depth hardening release across all **25** packages, **37** opt-in modules, and **5** applications (`cli`, `daemon`, `web`, `desktop`, `mobile`).
+GoodVibes v4.1.0 is a major platform parity, multi-surface architecture, and defense-in-depth hardening release across all **25** packages, **37** opt-in modules, and **4** applications (`cli`, `daemon`, `web`, `desktop`).
 
 ### Added
 
@@ -19,10 +37,10 @@ GoodVibes v4.1.0 is a major platform parity, multi-surface architecture, and def
   - Durable turn checkpoints, interactive session tree branching/navigation, and resumable multi-turn execution across daemon restarts.
   - Unified MCP Gateway exposing workspace-pinned MCP tools, MCP Apps HTML panels, and standardized `/v1` + A2A HTTP endpoints with strict per-principal authorization.
   - Added `forge-azure-devops` and `forge-bitbucket` opt-in forge modules, expanding the catalog to **37** lazily loaded `defineModule(...)` extensions.
-- **Distributed Execution, Thread Handoff v2 & Multi-User SSO / Rooms (`apps/daemon`, `modules/mod-cluster`, `apps/web`, `apps/mobile`)**:
+- **Distributed Execution, Thread Handoff v2 & Multi-User SSO / Rooms (`apps/daemon`, `modules/mod-cluster`, `apps/web`)**:
   - Cross-daemon Thread Handoff v2 with arrival fencing, replay protection, and workspace-scoped permission ceiling preservation.
   - Multi-user OIDC/SSO authentication, role-scoped collaborative rooms (`rooms.create`, `rooms.addAgent`, `rooms.postMessage`), and strict monotonic permission ceiling clamping for non-admin devices.
-  - Native companion mobile workspace (`apps/mobile`) with Expo/Nitro modules, biometric keychain custody, push/Live Activity support, QR pairing, and durable Phone Node command sync (`phone.pendingCommands`).
+  - Hardened mobile PWA (`apps/web`) with install/update/offline lifecycle, QR pairing, Web Push alerts, and durable Phone Node command sync (`phone.pendingCommands`).
 - **Database Durability, Migrations, WAL Read Worker & Encrypted Backups (`@goodvibes/kernel`, `apps/cli`)**:
   - Versioned SQLite schema migration runner, dedicated WAL read-worker offload for heavy queries, configurable event archival/retention, offline database salvage CLI (`goodvibes db salvage`), and encrypted portable `~/.goodvibes/v4/` backup & restore (`goodvibes backup`).
 - **Virtual QuickJS `@goodvibes/plugin-sdk`, ModuleContext ABI & Signed v2 Catalog (`@goodvibes/plugin-sdk`, `@goodvibes/tools-core`, `apps/cli`, `apps/web`)**:
@@ -49,7 +67,7 @@ GoodVibes v4.1.0 is a major platform parity, multi-surface architecture, and def
   - Added linear O(N) SQL comment stripping handling flat + nested `/* ... */` block comments, UTF-8 PostgreSQL/DuckDB dollar-quote tags, and SQLite/MySQL backtick/bracket identifiers; hardened DB CLI execution and file-I/O checks across `sqlite3`, `psql`, `mysql`/`mariadb`, `duckdb`, `mongosh`/`mongo`, `redis-cli`, `valkey-cli`, and `cqlsh` (including `-f`/`<` script payload propagation, `--defaults-file`, `LOAD_FILE`, `LOAD XML`, `COPY`, `read_*`, and stdin/heredoc inspection).
   - Hardened container host-path, build-entitlement (`--allow security.insecure`/`device`/`network.host`), alias (`buildx`/`builder` `f`/`b`, `dap build`, `stack deploy`/`up`, `play kube`/`kube play`/`kube apply`), host file-writer (`build -o`, `cp`, `save -o`, `export -o`), and unrecoverable volume deletion (`docker`, `podman`, `nerdctl`, `finch`, `podman system reset`) rules.
   - Added directory-tree ancestor checks (`pathEnclosesRunByItselfFolder`) so archive/sync/container writers targeting `~/.config`, `.git`, `/etc`, or `~/Library` cannot bypass auto-execution protection, unified same-command script overwrite tracking across all file writers, and synchronized `isSafeRememberedCommandPrefix` with all wrappers, DB CLIs, and exec tools.
-- **OS Containment, Windows UNC & Symlink Parity (`@goodvibes/sandbox`, `apps/desktop`, `apps/cli`, `apps/mobile`)**:
+- **OS Containment, Windows UNC & Symlink Parity (`@goodvibes/sandbox`, `apps/desktop`, `apps/cli`, `apps/web`)**:
   - Added Windows AppContainer/JobObject and Linux cgroup v2 containment support, hardened Windows UNC loopback/admin-share/WebDAV (`@SSL`/`@port`) and subpath/ADS normalization in `packages/sandbox/src/paths.ts`, and closed symlink TOCTOU edges in Tauri Rust boot logs/host stores (`O_NOFOLLOW` + `symlink_metadata`), CLI private JSON state files (`writePrivateJsonAtomic`), SSH PTY sockets (`keeper_open`), and Phone Node expiry/denial re-checks.
 - **Multi-Driver & Daemon Hardening (`packages/driver-*`, `apps/daemon`)**:
   - Enforced monotonic `ClaudeCodeAgentDriver` `updatedInput` re-validation, Python PTC post-queue posture re-checks, canonical SSRF/header/size caps on QuickJS `hostFetch` and `hostFs*` callbacks, `OWNER_ONLY` `session.setOverrides` isolation, and post-parse `secretPrompt.*` `idempotencyKey` stripping.

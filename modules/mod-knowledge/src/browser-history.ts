@@ -1355,17 +1355,6 @@ export function discoverBrowserProfiles(homeDir = homedir(), platform: NodeJS.Pl
         ...(existsSync(safariBm) ? { bookmarksPath: safariBm } : {}),
       });
     }
-  } else if (platform === 'win32') {
-    const localAppData = join(homeDir, 'AppData', 'Local');
-    const roamingAppData = join(homeDir, 'AppData', 'Roaming');
-    scanChromiumRoot(join(localAppData, 'Google', 'Chrome', 'User Data'), 'Chrome', out);
-    scanChromiumRoot(join(localAppData, 'Chromium', 'User Data'), 'Chromium', out);
-    scanChromiumRoot(join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data'), 'Brave', out);
-    scanChromiumRoot(join(localAppData, 'Microsoft', 'Edge', 'User Data'), 'Edge', out);
-    scanChromiumRoot(join(localAppData, 'Vivaldi', 'User Data'), 'Vivaldi', out);
-    scanFirefoxRoot(join(roamingAppData, 'Mozilla', 'Firefox', 'Profiles'), 'Firefox', out);
-    scanFirefoxRoot(join(roamingAppData, 'zen', 'Profiles'), 'Zen', out);
-    scanFirefoxRoot(join(roamingAppData, 'LibreWolf', 'Profiles'), 'LibreWolf', out);
   }
   return out;
 }

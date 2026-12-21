@@ -229,10 +229,6 @@ const CANDIDATE_BINARIES: Readonly<Record<string, readonly string[]>> = {
     'chromium',
     'google-chrome',
   ],
-  win32: [
-    'chrome.exe',
-    'msedge.exe',
-  ],
 };
 
 export function discoverChromiumBinary(overridePath?: string): string | null {

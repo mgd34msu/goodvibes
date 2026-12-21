@@ -247,13 +247,6 @@ describe('mod-browser', () => {
       expect(ffBmk?.url).toBe('https://bookmarks.mozilla.test/docs');
       expect(ffBmk?.title).toBe('FF Saved Docs');
 
-      // P2-3: win32 discovery support
-      const winChrome = join(fakeHome, 'AppData', 'Local', 'Google', 'Chrome', 'User Data', 'Default');
-      mkdirSync(winChrome, { recursive: true });
-      writeFileSync(join(winChrome, 'Bookmarks'), JSON.stringify({ roots: {} }));
-      const winProfiles = discoverLocalBrowserProfiles(fakeHome, 'win32');
-      expect(winProfiles.some((p) => p.browser === 'Chrome')).toBe(true);
-
       const ff = items.find((i) => i.browser === 'Firefox');
       expect(ff?.url).toBe('https://mozilla.example.test/news?topic=rust');
 

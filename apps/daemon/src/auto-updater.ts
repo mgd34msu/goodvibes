@@ -43,11 +43,7 @@ export function defaultReleaseAssetName(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
 ): string {
-  const osName = platform === 'win32' ? 'windows' : platform;
-  if (osName === 'windows') {
-    return `goodvibes-v4-windows-${arch}.zip`;
-  }
-  return `goodvibes-v4-${osName}-${arch}.tar.gz`;
+  return `goodvibes-v4-${platform}-${arch}.tar.gz`;
 }
 
 function legacyRawAssetName(
@@ -62,7 +58,7 @@ function detectReleaseAssetFormat(
   assetName?: string,
   explicitFormat?: unknown,
 ): ReleaseAssetFormat {
-  if (explicitFormat === 'tar.gz' || explicitFormat === 'zip' || explicitFormat === 'raw') {
+  if (explicitFormat === 'tar.gz' || explicitFormat === 'raw') {
     return explicitFormat;
   }
   const candidates: string[] = [];
@@ -76,7 +72,6 @@ function detectReleaseAssetFormat(
   }
   for (const candidate of candidates) {
     if (candidate.endsWith('.tar.gz') || candidate.endsWith('.tgz')) return 'tar.gz';
-    if (candidate.endsWith('.zip')) return 'zip';
   }
   return 'raw';
 }
@@ -699,9 +694,6 @@ export class DaemonAutoUpdater {
         const previousPath = `${this.binaryPath}.previous`;
         const hadLive = existsSync(this.binaryPath);
         if (hadLive) {
-          if (process.platform === 'win32') {
-            rmSync(previousPath, { force: true });
-          }
           renameSync(this.binaryPath, previousPath);
         }
         try {
@@ -725,10 +717,7 @@ export class DaemonAutoUpdater {
         }
       } else {
         // Verified archive: strictly validate and extract in-memory before staging in binDir (same FS, avoids EXDEV)
-        const archivePlatform: ArchiveTargetPlatform =
-          basename(this.binaryPath).toLowerCase().endsWith('.exe') || process.platform === 'win32'
-            ? 'win32'
-            : 'posix';
+        const archivePlatform: ArchiveTargetPlatform = 'posix';
         const rawArchiveBytes = readFileSync(stagedPath);
         const extracted = extractReleaseArchive(
           new Uint8Array(rawArchiveBytes.buffer, rawArchiveBytes.byteOffset, rawArchiveBytes.byteLength),
@@ -742,9 +731,7 @@ export class DaemonAutoUpdater {
         const primaryBinName = basename(this.binaryPath);
         const requiredBinName = allowedBins.has(primaryBinName)
           ? primaryBinName
-          : archivePlatform === 'win32'
-            ? 'goodvibes-daemon.exe'
-            : 'goodvibes-daemon';
+          : 'goodvibes-daemon';
         if (!extracted.binaries.has(requiredBinName)) {
           throw new Error(`Release archive missing required binary "${requiredBinName}"`);
         }

@@ -4,6 +4,7 @@ import {
   Bell,
   BellOff,
   CheckCircle2,
+  Download,
   Play,
   QrCode,
   RefreshCw,
@@ -40,6 +41,12 @@ import {
   unsubscribeDevicePush,
   type BrowserPushState,
 } from '../lib/push-client.ts';
+import {
+  applyPwaUpdate,
+  checkForPwaUpdate,
+  promptPwaInstall,
+  usePwaState,
+} from '../lib/pwa.ts';
 import { errMsg, isRpcForbidden } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -181,6 +188,8 @@ export function PhoneNodeView(props: {
   }, []);
 
   const [caps, setCaps] = useState<BrowserCapabilities>(probeCapabilities);
+  const pwa = usePwaState();
+  const [checkingPwaUpdate, setCheckingPwaUpdate] = useState(false);
   const [devices, setDevices] = useState<PairedDeviceRow[]>(() => (initialDevices ? [...initialDevices] : []));
   const [localDevicesRestricted, setLocalDevicesRestricted] = useState(false);
   const [localDevicesError, setLocalDevicesError] = useState<string | null>(null);
@@ -544,22 +553,72 @@ export function PhoneNodeView(props: {
 
       <div className="gv-card">
         <div className="gv-row-between">
-          <strong><Smartphone size={14} /> Mobile / Phone Node Capabilities</strong>
-          <button
-            type="button"
-            className="gv-btn"
-            onClick={() => {
-              setCaps(probeCapabilities());
-              void refreshPushState();
-            }}
-          >
-            <RefreshCw size={12} /> Re-probe
-          </button>
+          <strong><Smartphone size={14} /> Mobile PWA &amp; Phone Node Capabilities</strong>
+          <div className="gv-row" style={{ gap: 6 }}>
+            {pwa.updateAvailable && (
+              <button
+                type="button"
+                className="gv-btn gv-btn-primary"
+                onClick={() => applyPwaUpdate()}
+              >
+                <RefreshCw size={12} /> Reload to Update PWA
+              </button>
+            )}
+            {pwa.canInstall && !pwa.installed && (
+              <button
+                type="button"
+                className="gv-btn gv-btn-primary"
+                onClick={async () => {
+                  const outcome = await promptPwaInstall();
+                  if (outcome === 'accepted') onNotify('GoodVibes PWA installed', 'success');
+                }}
+              >
+                <Download size={12} /> Install PWA
+              </button>
+            )}
+            {pwa.supported && (
+              <button
+                type="button"
+                className="gv-btn"
+                disabled={checkingPwaUpdate}
+                onClick={async () => {
+                  setCheckingPwaUpdate(true);
+                  try {
+                    const hasUpdate = await checkForPwaUpdate();
+                    onNotify(hasUpdate ? 'PWA update ready — click Reload to Update' : 'PWA is up to date', 'info');
+                  } catch (err) {
+                    onNotify(errMsg(err), 'error');
+                  } finally {
+                    setCheckingPwaUpdate(false);
+                  }
+                }}
+              >
+                <RefreshCw size={12} /> {checkingPwaUpdate ? 'Checking…' : 'Check Update'}
+              </button>
+            )}
+            <button
+              type="button"
+              className="gv-btn"
+              onClick={() => {
+                setCaps(probeCapabilities());
+                void refreshPushState();
+              }}
+            >
+              <RefreshCw size={12} /> Re-probe
+            </button>
+          </div>
         </div>
+        {pwa.iosSafari && !pwa.installed && (
+          <div className="gv-muted" style={{ fontSize: 12 }}>
+            On iOS Safari, tap <strong>Share</strong> → <strong>Add to Home Screen</strong> to install GoodVibes as a full-screen PWA and enable Web Push notifications.
+          </div>
+        )}
         <div className="gv-cap-grid">
           {([
+            ['PWA Mode', pwa.installed ? 'installed' : pwa.canInstall ? 'installable' : 'browser tab'],
+            ['Network', pwa.online ? 'online' : 'offline'],
             ['Secure Context (HTTPS)', caps.secureContext ? 'ok' : 'unavailable'],
-            ['Service Worker', caps.serviceWorker ? 'ready' : 'unavailable'],
+            ['Service Worker', pwa.swState === 'active' ? 'ready' : pwa.swState === 'update-ready' ? 'update ready' : caps.serviceWorker ? pwa.swState : 'unavailable'],
             ['Web Push Manager', caps.pushManager ? 'ready' : 'unavailable'],
             ['Notification Perm', caps.notifications],
             ['Camera QR Scan', caps.camera ? 'ready' : 'unavailable'],
@@ -569,7 +628,7 @@ export function PhoneNodeView(props: {
           ] as const).map(([label, status]) => (
             <div key={label} className="gv-cap-tile">
               <span className="gv-muted">{label}</span>
-              <strong className={status === 'ok' || status === 'ready' || status === 'granted' ? 'gv-text-success' : ''}>
+              <strong className={status === 'ok' || status === 'ready' || status === 'granted' || status === 'installed' || status === 'online' ? 'gv-text-success' : ''}>
                 {status}
               </strong>
             </div>

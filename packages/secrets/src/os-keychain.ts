@@ -1,30 +1,22 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
-  chmodSync,
   closeSync,
   constants as fsConstants,
-  existsSync,
-  fchmodSync,
   fstatSync,
   fsyncSync,
   lstatSync,
-  mkdirSync,
   openSync,
   realpathSync,
-  renameSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { readTextFileNoFollowSync } from './fs-nofollow.ts';
 
 export const DEFAULT_MACOS_KEYCHAIN_SERVICE = 'goodvibes.v4.vault';
 export const DEFAULT_MACOS_KEYCHAIN_ACCOUNT = 'master-key';
 export const DEFAULT_LINUX_KEYCHAIN_APPLICATION = 'goodvibes';
 export const DEFAULT_LINUX_KEYCHAIN_KIND = 'vault-master-key';
-export const DEFAULT_DPAPI_ENTROPY = 'goodvibes.v4.vault:master-key';
-export const DEFAULT_DPAPI_BLOB_FILENAME = 'secrets.key.dpapi';
 
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const SAFE_KEYCHAIN_IDENTIFIER_RE = /^[A-Za-z0-9_][A-Za-z0-9._:-]{0,127}$/;
@@ -217,17 +209,6 @@ function assertSafeIdentifier(value: string, label: string): string {
   return trimmed;
 }
 
-function writeAllSync(fd: number, buf: Uint8Array): void {
-  let offset = 0;
-  while (offset < buf.byteLength) {
-    const written = writeSync(fd, buf, offset, buf.byteLength - offset);
-    if (written <= 0) {
-      throw new Error(`Short write to fd ${fd}: wrote ${offset}/${buf.byteLength} bytes`);
-    }
-    offset += written;
-  }
-}
-
 function syncDirectoryBestEffort(dirPath: string): void {
   try {
     const fd = openSync(dirPath, 'r');
@@ -238,28 +219,6 @@ function syncDirectoryBestEffort(dirPath: string): void {
     }
   } catch {
     // Some filesystems do not support fsync on directory descriptors.
-  }
-}
-
-function writePrivateFileAtomic(filePath: string, data: Uint8Array): void {
-  const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try { chmodSync(dir, 0o700); } catch { /* ignore */ }
-  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
-  try {
-    const fd = openSync(tmpPath, 'wx', 0o600);
-    try {
-      writeAllSync(fd, data);
-      try { fchmodSync(fd, 0o600); } catch { /* ignore */ }
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmpPath, filePath);
-    syncDirectoryBestEffort(dir);
-  } catch (err) {
-    try { unlinkSync(tmpPath); } catch { /* ignore */ }
-    throw err;
   }
 }
 
@@ -805,208 +764,6 @@ export class AsyncLinuxSecretServiceBackend implements AsyncOsKeychainBackend {
 }
 
 // ---------------------------------------------------------------------------
-// Windows DPAPI (PowerShell `ProtectedData::Protect`/`Unprotect` - CurrentUser)
-// ---------------------------------------------------------------------------
-
-export interface WindowsDpapiKeychainOptions {
-  readonly runner: KeychainCommandRunner;
-  readonly dataDir: string;
-  readonly blobPath?: string | undefined;
-  readonly entropy?: string | undefined;
-  readonly platform?: NodeJS.Platform | undefined;
-  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
-  readonly ignoreHeadlessCheck?: boolean | undefined;
-}
-
-export interface AsyncWindowsDpapiKeychainOptions {
-  readonly runner: AsyncKeychainCommandRunner;
-  readonly dataDir: string;
-  readonly blobPath?: string | undefined;
-  readonly entropy?: string | undefined;
-  readonly platform?: NodeJS.Platform | undefined;
-  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
-  readonly ignoreHeadlessCheck?: boolean | undefined;
-}
-
-function buildDpapiProtectScript(entropyBase64: string): string {
-  return [
-    "$ErrorActionPreference = 'Stop'",
-    'Add-Type -AssemblyName System.Security',
-    '$raw = [Console]::In.ReadToEnd().Trim()',
-    '$bytes = [System.Text.Encoding]::UTF8.GetBytes($raw)',
-    `$entropy = [Convert]::FromBase64String('${entropyBase64}')`,
-    '$protected = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
-    '[Array]::Clear($bytes, 0, $bytes.Length)',
-    '[Console]::Out.Write([Convert]::ToBase64String($protected))',
-  ].join('; ');
-}
-
-function buildDpapiUnprotectScript(entropyBase64: string): string {
-  return [
-    "$ErrorActionPreference = 'Stop'",
-    'Add-Type -AssemblyName System.Security',
-    '$blob = [Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())',
-    `$entropy = [Convert]::FromBase64String('${entropyBase64}')`,
-    '$unprotected = [System.Security.Cryptography.ProtectedData]::Unprotect($blob, $entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
-    '$text = [System.Text.Encoding]::UTF8.GetString($unprotected)',
-    '[Array]::Clear($unprotected, 0, $unprotected.Length)',
-    '[Console]::Out.Write($text)',
-  ].join('; ');
-}
-
-function classifyDpapiFailure(res: KeychainCommandResult, backendName: string, action: string): OsKeychainError {
-  const stderr = res.stderr.trim();
-  const lower = stderr.toLowerCase();
-  if (res.exitCode === 127 || lower.includes('enoent') || lower.includes('not recognized')) {
-    return new OsKeychainError('unavailable', backendName, `Windows PowerShell DPAPI unavailable during ${action}: ${stderr}`);
-  }
-  if (lower.includes('cryptographicexception') || lower.includes('key not valid for use in specified state')) {
-    return new OsKeychainError('locked', backendName, `Windows DPAPI ${action} rejected for current user context: ${stderr}`);
-  }
-  return new OsKeychainError('error', backendName, `Windows DPAPI ${action} failed (exit ${res.exitCode}): ${stderr || 'unknown error'}`);
-}
-
-export class WindowsDpapiKeychainBackend implements OsKeychainBackend {
-  readonly name = 'windows-dpapi';
-  private readonly runner: KeychainCommandRunner;
-  private readonly blobPath: string;
-  private readonly entropyBase64: string;
-  private readonly platform: NodeJS.Platform;
-  private readonly env: Readonly<Record<string, string | undefined>>;
-  private readonly ignoreHeadlessCheck: boolean;
-
-  constructor(options: WindowsDpapiKeychainOptions) {
-    this.runner = options.runner;
-    this.blobPath = options.blobPath ?? join(options.dataDir, DEFAULT_DPAPI_BLOB_FILENAME);
-    this.entropyBase64 = Buffer.from(options.entropy ?? DEFAULT_DPAPI_ENTROPY, 'utf8').toString('base64');
-    this.platform = options.platform ?? process.platform;
-    this.env = options.env ?? process.env;
-    this.ignoreHeadlessCheck = options.ignoreHeadlessCheck ?? false;
-  }
-
-  isAvailable(): boolean {
-    if (this.platform !== 'win32') return false;
-    if (!this.ignoreHeadlessCheck && isHeadlessOrIsolatedEnv(this.platform, this.env)) return false;
-    return true;
-  }
-
-  getMasterKey(): Buffer | null {
-    if (!existsSync(this.blobPath)) return null;
-    let blobBase64: string;
-    try {
-      blobBase64 = readTextFileNoFollowSync(this.blobPath, { maxBytes: 1_048_576 }).trim();
-    } catch (err) {
-      throw new OsKeychainError(
-        'error',
-        this.name,
-        `Refused to read DPAPI master key blob: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-    if (!blobBase64) {
-      throw new OsKeychainError('corrupt', this.name, 'DPAPI master key blob file is empty');
-    }
-    const res = this.runner(
-      ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', buildDpapiUnprotectScript(this.entropyBase64)],
-      { stdin: blobBase64, env: this.env, timeoutMs: 15_000 },
-    );
-    if (res.exitCode !== 0) {
-      throw classifyDpapiFailure(res, this.name, 'Unprotect');
-    }
-    return parseMasterKeyHex(res.stdout, this.name);
-  }
-
-  setMasterKey(key: Buffer): void {
-    assertValidMasterKey(key, this.name);
-    const res = this.runner(
-      ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', buildDpapiProtectScript(this.entropyBase64)],
-      { stdin: key.toString('hex'), env: this.env, timeoutMs: 15_000 },
-    );
-    if (res.exitCode !== 0) {
-      throw classifyDpapiFailure(res, this.name, 'Protect');
-    }
-    const protectedBase64 = res.stdout.trim();
-    if (!protectedBase64) {
-      throw new OsKeychainError('error', this.name, 'Windows DPAPI Protect returned an empty blob');
-    }
-    writePrivateFileAtomic(this.blobPath, Buffer.from(protectedBase64, 'utf8'));
-  }
-
-  deleteMasterKey(): boolean {
-    return secureWipeAndUnlinkFile(this.blobPath);
-  }
-}
-
-export class AsyncWindowsDpapiKeychainBackend implements AsyncOsKeychainBackend {
-  readonly name = 'windows-dpapi';
-  private readonly runner: AsyncKeychainCommandRunner;
-  private readonly blobPath: string;
-  private readonly entropyBase64: string;
-  private readonly platform: NodeJS.Platform;
-  private readonly env: Readonly<Record<string, string | undefined>>;
-  private readonly ignoreHeadlessCheck: boolean;
-
-  constructor(options: AsyncWindowsDpapiKeychainOptions) {
-    this.runner = options.runner;
-    this.blobPath = options.blobPath ?? join(options.dataDir, DEFAULT_DPAPI_BLOB_FILENAME);
-    this.entropyBase64 = Buffer.from(options.entropy ?? DEFAULT_DPAPI_ENTROPY, 'utf8').toString('base64');
-    this.platform = options.platform ?? process.platform;
-    this.env = options.env ?? process.env;
-    this.ignoreHeadlessCheck = options.ignoreHeadlessCheck ?? false;
-  }
-
-  isAvailable(): boolean {
-    if (this.platform !== 'win32') return false;
-    if (!this.ignoreHeadlessCheck && isHeadlessOrIsolatedEnv(this.platform, this.env)) return false;
-    return true;
-  }
-
-  async getMasterKey(): Promise<Buffer | null> {
-    if (!existsSync(this.blobPath)) return null;
-    let blobBase64: string;
-    try {
-      blobBase64 = readTextFileNoFollowSync(this.blobPath, { maxBytes: 1_048_576 }).trim();
-    } catch (err) {
-      throw new OsKeychainError(
-        'error',
-        this.name,
-        `Refused to read DPAPI master key blob: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-    if (!blobBase64) {
-      throw new OsKeychainError('corrupt', this.name, 'DPAPI master key blob file is empty');
-    }
-    const res = await this.runner(
-      ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', buildDpapiUnprotectScript(this.entropyBase64)],
-      { stdin: blobBase64, env: this.env, timeoutMs: 15_000 },
-    );
-    if (res.exitCode !== 0) {
-      throw classifyDpapiFailure(res, this.name, 'Unprotect');
-    }
-    return parseMasterKeyHex(res.stdout, this.name);
-  }
-
-  async setMasterKey(key: Buffer): Promise<void> {
-    assertValidMasterKey(key, this.name);
-    const res = await this.runner(
-      ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', buildDpapiProtectScript(this.entropyBase64)],
-      { stdin: key.toString('hex'), env: this.env, timeoutMs: 15_000 },
-    );
-    if (res.exitCode !== 0) {
-      throw classifyDpapiFailure(res, this.name, 'Protect');
-    }
-    const protectedBase64 = res.stdout.trim();
-    if (!protectedBase64) {
-      throw new OsKeychainError('error', this.name, 'Windows DPAPI Protect returned an empty blob');
-    }
-    writePrivateFileAtomic(this.blobPath, Buffer.from(protectedBase64, 'utf8'));
-  }
-
-  async deleteMasterKey(): Promise<boolean> {
-    return secureWipeAndUnlinkFile(this.blobPath);
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Deterministic In-Memory Keychain Backends (for unit tests)
 // ---------------------------------------------------------------------------
 
@@ -1216,15 +973,6 @@ export function createPlatformOsKeychainBackend(
       ...(options.ignoreHeadlessCheck !== undefined ? { ignoreHeadlessCheck: options.ignoreHeadlessCheck } : {}),
     });
   }
-  if (platform === 'win32') {
-    return new WindowsDpapiKeychainBackend({
-      runner: options.runner,
-      dataDir: options.dataDir,
-      platform,
-      ...(options.env !== undefined ? { env: options.env } : {}),
-      ...(options.ignoreHeadlessCheck !== undefined ? { ignoreHeadlessCheck: options.ignoreHeadlessCheck } : {}),
-    });
-  }
   return null;
 }
 
@@ -1288,15 +1036,6 @@ export function createPlatformAsyncOsKeychainBackend(
             fallbackKind: DEFAULT_LINUX_KEYCHAIN_KIND,
           }
         : {}),
-      ...(options.env !== undefined ? { env: options.env } : {}),
-      ...(options.ignoreHeadlessCheck !== undefined ? { ignoreHeadlessCheck: options.ignoreHeadlessCheck } : {}),
-    });
-  }
-  if (platform === 'win32') {
-    return new AsyncWindowsDpapiKeychainBackend({
-      runner: asyncRunner,
-      dataDir: options.dataDir,
-      platform,
       ...(options.env !== undefined ? { env: options.env } : {}),
       ...(options.ignoreHeadlessCheck !== undefined ? { ignoreHeadlessCheck: options.ignoreHeadlessCheck } : {}),
     });

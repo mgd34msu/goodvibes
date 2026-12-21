@@ -444,7 +444,7 @@ export function createAzureDevOpsForgeModule(
     manifest: {
       id: 'forge-azure-devops',
       name: 'Azure DevOps Forge',
-      version: '4.1.0',
+      version: '4.1.1',
       kind: 'forge',
       description: 'Azure DevOps pull requests, work items, and webhook signature verification via REST API 7.1',
       capabilities: [

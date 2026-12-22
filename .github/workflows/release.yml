@@ -367,7 +367,8 @@ jobs:
           trap 'rm -rf "${CHECK_DIR}"' EXIT
           cp "${APPIMAGE_SRC}" "${CHECK_DIR}/check.AppImage"
           chmod 0755 "${CHECK_DIR}/check.AppImage"
-          (cd "${CHECK_DIR}" && APPIMAGE_EXTRACT_AND_RUN=1 ./check.AppImage --appimage-extract >/dev/null)
+          (cd "${CHECK_DIR}" && env -u APPIMAGE_EXTRACT_AND_RUN ./check.AppImage --appimage-extract >/dev/null)
+          ls -lh "${CHECK_DIR}/squashfs-root/usr/bin/"
           test -x "${CHECK_DIR}/squashfs-root/usr/bin/goodvibes-daemon"
           cp "${APPIMAGE_SRC}" "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.AppImage"
           chmod 0755 "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.AppImage"

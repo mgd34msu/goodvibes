@@ -33,6 +33,7 @@ import {
   type PluginHookRunResult,
   type PluginHostEventListener,
   type PluginPanelActionResult,
+  type PluginPanelInvokeContext,
   type PluginPanelRenderResult,
   type PluginRuntimeChannelRegistration,
   type PluginRuntimeCommandRegistration,
@@ -44,6 +45,11 @@ import {
   MAX_PLUGIN_EVENT_NAME_CHARS,
 } from './status-mappers.ts';
 import { PluginTierRefusalError, type PluginTrustTier } from './trust.ts';
+import {
+  getActivePluginWorkspaceRoot,
+  normalizePluginWorkspaceRoot,
+  runWithPluginWorkspaceRoot,
+} from './workspace-context.ts';
 
 export interface PluginHostDispatchContext {
   readonly activePlugins: Map<string, ActivePluginRecord>;
@@ -55,6 +61,7 @@ export interface PluginHostDispatchContext {
   readonly eventDepthStore: AsyncLocalStorage<number>;
   readonly workspaceRoot?: string | undefined;
   readonly getWorkspaceRootFn?: (() => string) | undefined;
+  readonly resolveSessionWorkspaceRootFn?: ((sessionId: string) => string | undefined) | undefined;
   readonly timeoutMs?: number | undefined;
   readonly isDisposed: () => boolean;
   readonly getPendingEventCount: () => number;
@@ -107,6 +114,7 @@ export async function renderPluginPanel(
   panelId: string,
   width = 80,
   height = 24,
+  invokeCtx?: PluginPanelInvokeContext,
 ): Promise<PluginPanelRenderResult> {
   if (ctx.isDisposed()) {
     throw new Error('PluginRuntimeHost has been disposed.');
@@ -118,9 +126,16 @@ export async function renderPluginPanel(
   const safeW = Math.max(10, Math.min(400, Math.floor(Number.isFinite(width) ? width : 80)));
   const safeH = Math.max(4, Math.min(200, Math.floor(Number.isFinite(height) ? height : 24)));
   const extraSecrets = ctx.callbacks.secretValuesProvider?.();
-  const rawRendered: PluginPanelRenderedOutput = found.renderStructured
-    ? await found.renderStructured(safeW, safeH)
-    : { content: await found.render(safeW, safeH) };
+  const scopedRoot =
+    normalizePluginWorkspaceRoot(invokeCtx?.workspaceRoot)
+    ?? (invokeCtx?.sessionId
+      ? normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(invokeCtx.sessionId))
+      : undefined);
+  const rawRendered: PluginPanelRenderedOutput = await runWithPluginWorkspaceRoot(scopedRoot, () =>
+    found.renderStructured
+      ? found.renderStructured(safeW, safeH)
+      : found.render(safeW, safeH).then((content) => ({ content })),
+  );
   const safeStructured = rawRendered.structured
     ? redactStructuredPanelContent(rawRendered.structured, extraSecrets)
     : undefined;
@@ -148,6 +163,7 @@ export async function invokePluginPanelAction(
   panelId: string,
   actionId: string,
   payload?: unknown,
+  invokeCtx?: PluginPanelInvokeContext,
 ): Promise<PluginPanelActionResult> {
   if (ctx.isDisposed()) {
     throw new Error('PluginRuntimeHost has been disposed.');
@@ -163,7 +179,12 @@ export async function invokePluginPanelAction(
   if (!found.onAction) {
     throw new Error(`Plugin panel "${found.id}" (plugin "${found.pluginId}") does not implement onAction(actionId, payload).`);
   }
-  const rawResult = await found.onAction(trimmedAction, payload);
+  const scopedRoot =
+    normalizePluginWorkspaceRoot(invokeCtx?.workspaceRoot)
+    ?? (invokeCtx?.sessionId
+      ? normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(invokeCtx.sessionId))
+      : undefined);
+  const rawResult = await runWithPluginWorkspaceRoot(scopedRoot, () => found.onAction!(trimmedAction, payload));
   const safeResult = redactValue(rawResult, 'local', {
     secretValues: ctx.callbacks.secretValuesProvider?.(),
   });
@@ -204,18 +225,25 @@ export async function invokePluginCommand(
     throw new Error(`Unknown plugin command "${name}".`);
   }
   const output: string[] = [];
+  const scopedRoot =
+    normalizePluginWorkspaceRoot(cmdInvokeCtx?.workspaceRoot)
+    ?? (cmdInvokeCtx?.sessionId
+      ? normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(cmdInvokeCtx.sessionId))
+      : undefined);
   const cmdCtx: Record<string, unknown> = {};
   if (cmdInvokeCtx?.sessionId !== undefined) cmdCtx['sessionId'] = cmdInvokeCtx.sessionId;
-  if (cmdInvokeCtx?.workspaceRoot !== undefined) cmdCtx['workspaceRoot'] = cmdInvokeCtx.workspaceRoot;
+  if (scopedRoot !== undefined) cmdCtx['workspaceRoot'] = scopedRoot;
   if (cmdInvokeCtx?.metadata !== undefined) cmdCtx['metadata'] = cmdInvokeCtx.metadata;
 
-  const result = await found.execute(
-    args,
-    (line) => {
-      output.push(line);
-      cmdInvokeCtx?.print?.(line);
-    },
-    Object.keys(cmdCtx).length > 0 ? cmdCtx : undefined,
+  const result = await runWithPluginWorkspaceRoot(scopedRoot, () =>
+    found.execute(
+      args,
+      (line) => {
+        output.push(line);
+        cmdInvokeCtx?.print?.(line);
+      },
+      Object.keys(cmdCtx).length > 0 ? cmdCtx : undefined,
+    ),
   );
   return {
     pluginId: found.pluginId,
@@ -297,6 +325,20 @@ export async function runPluginHooks(
   if (ctx.isDisposed()) {
     return { stage, allowed: true, invoked: 0, results: [] };
   }
+
+  const scopedHookWorkspaceRoot =
+    normalizePluginWorkspaceRoot(
+      typeof payload['cwd'] === 'string'
+        ? payload['cwd']
+        : typeof payload['workspaceRoot'] === 'string'
+          ? payload['workspaceRoot']
+          : undefined,
+    )
+    ?? (typeof payload['sessionId'] === 'string'
+      ? normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(payload['sessionId']))
+      : undefined);
+
+  return runWithPluginWorkspaceRoot(scopedHookWorkspaceRoot, async () => {
 
   const target =
     typeof payload['target'] === 'string' && payload['target'].trim().length > 0
@@ -432,7 +474,9 @@ export async function runPluginHooks(
         : params.fallbackCwd !== undefined
           ? assertSafeWorkspaceDir(params.fallbackCwd, 'hook working directory')
           : ctx.getEffectiveWorkspaceRoot();
-      const configuredRoot = ctx.getWorkspaceRootFn?.()?.trim() || ctx.workspaceRoot;
+      const configuredRoot =
+        getActivePluginWorkspaceRoot()
+        ?? (ctx.getWorkspaceRootFn?.()?.trim() || ctx.workspaceRoot);
       const rawWorkspaceRoot =
         typeof payload['workspaceRoot'] === 'string' && payload['workspaceRoot'].trim().length > 0
           ? payload['workspaceRoot'].trim()
@@ -815,6 +859,7 @@ export async function runPluginHooks(
   }
 
   return { stage, allowed: true, invoked, results, ...buildExtras() };
+  });
 }
 
 export function reservePluginEventEmit(
@@ -959,8 +1004,51 @@ export async function emitPluginEvent(
   let delivered = 0;
   const errors: string[] = [];
 
+  const resolveSystemEventWorkspaceRoot = (): string | undefined => {
+    if (!isSystemSource || getActivePluginWorkspaceRoot() !== undefined) {
+      return undefined;
+    }
+    const inspectObj = (raw: unknown): string | undefined => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+      const rec = raw as Record<string, unknown>;
+      const direct = normalizePluginWorkspaceRoot(
+        typeof rec['cwd'] === 'string'
+          ? rec['cwd']
+          : typeof rec['workspaceRoot'] === 'string'
+            ? rec['workspaceRoot']
+            : undefined,
+      );
+      if (direct !== undefined) return direct;
+      if (typeof rec['sessionId'] === 'string') {
+        const fromSession = normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(rec['sessionId']));
+        if (fromSession !== undefined) return fromSession;
+      }
+      const sess = rec['session'];
+      if (sess && typeof sess === 'object' && !Array.isArray(sess)) {
+        const sessRec = sess as Record<string, unknown>;
+        if (typeof sessRec['worktreePath'] === 'string') {
+          const wt = normalizePluginWorkspaceRoot(sessRec['worktreePath']);
+          if (wt !== undefined) return wt;
+        }
+        if (typeof sessRec['id'] === 'string') {
+          const fromSessId = normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(sessRec['id']));
+          if (fromSessId !== undefined) return fromSessId;
+        }
+      }
+      return undefined;
+    };
+    const direct = inspectObj(payload);
+    if (direct !== undefined) return direct;
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      return inspectObj((payload as Record<string, unknown>)['event']);
+    }
+    return undefined;
+  };
+  const scopedEventWorkspaceRoot = resolveSystemEventWorkspaceRoot();
+
   try {
-    await ctx.eventDepthStore.run(effectiveDepth, async () => {
+    await runWithPluginWorkspaceRoot(scopedEventWorkspaceRoot, () =>
+      ctx.eventDepthStore.run(effectiveDepth, async () => {
       if (ctx.callbacks.emitEvent) {
         try {
           await ctx.callbacks.emitEvent(trimmed, payload, sourcePluginId);
@@ -1010,7 +1098,8 @@ export async function emitPluginEvent(
           errors.push(msg);
         }
       }
-    });
+      }),
+    );
   } finally {
     if (!internalOpts?.preReservedPending) {
       ctx.setPendingEventCount(Math.max(0, ctx.getPendingEventCount() - 1));

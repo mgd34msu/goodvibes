@@ -1566,6 +1566,8 @@ describe('L14: Accessible aria-label coverage on icon-only buttons and toggle ch
 
 // Keep PhoneNodeView referenced directly in standalone restricted-list regression check
 describe('H5 standalone PhoneNodeView 403 fallback', () => {
+  const mountMiniRoot = (el: ReturnType<typeof installMiniDom>['rootEl']) => createRoot(el as unknown as HTMLElement);
+
   test('standalone PhoneNodeView degrades cleanly without error toast when remote.listDevices returns 403', async () => {
     const { doc, rootEl } = installMiniDom();
     const errors: string[] = [];
@@ -1577,7 +1579,7 @@ describe('H5 standalone PhoneNodeView 403 fallback', () => {
     });
     savePushDeviceId('dev-solo-1', client);
 
-    const root = createRoot(rootEl as unknown as HTMLElement);
+    const root = mountMiniRoot(rootEl);
     try {
       await act(async () => {
         root.render(
@@ -1594,6 +1596,123 @@ describe('H5 standalone PhoneNodeView 403 fallback', () => {
       expect(doc.body.textContent).toContain('dev-solo-1');
       expect(doc.body.textContent).toContain('owner/admin permissions');
       expect(errors).toEqual([]);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  test('LibraryView skills tab renders governance badges, previews with allowUnapproved, and invokes skills.governance', async () => {
+    const { doc, rootEl } = installMiniDom();
+    const rpcCalls: Array<{ readonly method: string; readonly params: Record<string, unknown> | undefined }> = [];
+    const notifications: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];
+    let skillsState = [
+      {
+        id: 'deploy-check',
+        name: 'Deploy Check',
+        description: 'Run release checks',
+        path: '/tmp/repo/.goodvibes/skills/deploy-check/SKILL.md',
+        enabled: true,
+        reviewState: 'approved' as 'draft' | 'approved' | 'rejected',
+        sourceTier: 'workspace',
+      },
+      {
+        id: 'draft-skill',
+        name: 'Draft Helper',
+        description: 'Needs review',
+        path: 'db://mod_skills/draft-skill',
+        enabled: false,
+        reviewState: 'draft' as 'draft' | 'approved' | 'rejected',
+        sourceTier: 'db',
+      },
+    ];
+
+    const client = makeMockClient(async (method, params) => {
+      rpcCalls.push({ method, params });
+      if (method === 'skills.list') {
+        return { skills: skillsState.map((s) => ({ ...s })) };
+      }
+      if (method === 'skills.read') {
+        return { skill: { name: 'Draft Helper' }, content: '# Draft Helper Body' };
+      }
+      if (method === 'skills.governance') {
+        const id = String(params?.['id'] ?? '');
+        skillsState = skillsState.map((s) => {
+          if (s.id !== id) return s;
+          return {
+            ...s,
+            ...(typeof params?.['enabled'] === 'boolean' ? { enabled: params['enabled'] } : {}),
+            ...(typeof params?.['reviewState'] === 'string'
+              ? { reviewState: params['reviewState'] as 'draft' | 'approved' | 'rejected' }
+              : {}),
+          };
+        });
+        return skillsState.find((s) => s.id === id) ?? {};
+      }
+      return {};
+    });
+
+    const root = mountMiniRoot(rootEl);
+    try {
+      await act(async () => {
+        root.render(
+          <LibraryView
+            client={client}
+            state={EMPTY_STATE}
+            activeCwd="/tmp/repo"
+            onInsertPrompt={noop}
+            onNotify={(msg, tone) => notifications.push({ msg, tone })}
+          />,
+        );
+        await flushMicrotasks();
+      });
+      await act(async () => {
+        findButton(doc.body, 'Skills').click();
+        await flushMicrotasks();
+      });
+
+      expect(doc.body.textContent).toContain('Approved');
+      expect(doc.body.textContent).toContain('Draft');
+      expect(doc.body.textContent).toContain('Disabled');
+      expect(doc.body.textContent).toContain('workspace');
+
+      // Preview passes allowUnapproved: true
+      const previewBtns = doc.body.querySelectorAll('button').filter((b) => b.textContent.includes('Preview'));
+      expect(previewBtns.length).toBe(2);
+      await act(async () => {
+        previewBtns[1]!.click();
+        await flushMicrotasks();
+      });
+      expect(rpcCalls.some((c) => c.method === 'skills.read' && c.params?.['id'] === 'draft-skill' && c.params?.['allowUnapproved'] === true)).toBe(true);
+      expect(doc.body.textContent).toContain('# Draft Helper Body');
+
+      // Enable disabled skill via skills.governance
+      const enableBtn = doc.body.querySelector('button[aria-label="Enable skill Draft Helper"]');
+      expect(enableBtn).not.toBeNull();
+      await act(async () => {
+        enableBtn!.click();
+        await flushMicrotasks();
+      });
+      expect(rpcCalls.some((c) => c.method === 'skills.governance' && c.params?.['id'] === 'draft-skill' && c.params?.['enabled'] === true)).toBe(true);
+
+      // Approve draft skill via skills.governance
+      const approveBtn = doc.body.querySelector('button[aria-label="Approve skill Draft Helper"]');
+      expect(approveBtn).not.toBeNull();
+      await act(async () => {
+        approveBtn!.click();
+        await flushMicrotasks();
+      });
+      expect(rpcCalls.some((c) => c.method === 'skills.governance' && c.params?.['id'] === 'draft-skill' && c.params?.['reviewState'] === 'approved')).toBe(true);
+
+      // Reject approved skill via skills.governance
+      const rejectBtn = doc.body.querySelector('button[aria-label="Reject skill Deploy Check"]');
+      expect(rejectBtn).not.toBeNull();
+      await act(async () => {
+        rejectBtn!.click();
+        await flushMicrotasks();
+      });
+      expect(rpcCalls.some((c) => c.method === 'skills.governance' && c.params?.['id'] === 'deploy-check' && c.params?.['reviewState'] === 'rejected')).toBe(true);
+      expect(doc.body.textContent).toContain('Rejected');
+      expect(notifications.some((n) => n.tone === 'success' && n.msg.includes('Rejected skill Deploy Check'))).toBe(true);
     } finally {
       act(() => root.unmount());
     }

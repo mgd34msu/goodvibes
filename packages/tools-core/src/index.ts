@@ -565,6 +565,7 @@ export function createBuiltinCoreTools(options?: {
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly runContainedImpl?: typeof runContained | undefined;
   readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
@@ -574,6 +575,7 @@ export function createBuiltinCoreTools(options?: {
   const secretResolver = options?.secretResolver;
   const fetchImpl = options?.fetchImpl ?? fetch;
   const dnsLookupFn = options?.dnsLookupFn;
+  const runContainedFn = options?.runContainedImpl ?? runContained;
   const unresolvedSecretRefRe = /^(?:(?:Bearer|Basic|Token)\s+)?(?:(?:op|secret|goodvibes):\/\/|secret-ref:)/i;
   const sanitizeSecretCandidate = (raw: string | undefined): string | undefined => {
     if (typeof raw !== 'string') return undefined;
@@ -1469,7 +1471,7 @@ export function createBuiltinCoreTools(options?: {
       const binds = resolveContainedWorkspaceBinds(ctx, cwd, wsRoots);
       let res: Awaited<ReturnType<typeof runContained>>;
       try {
-        res = await runContained(resolveShellCommandArgv(input.command), {
+        res = await runContainedFn(resolveShellCommandArgv(input.command), {
           cwd,
           workspaceRoot: ctx.workspaceRoot,
           ...(wsRoots.additionalRoots.length > 0 ? { additionalWorkspaceRoots: wsRoots.additionalRoots } : {}),
@@ -1504,6 +1506,14 @@ export function createBuiltinCoreTools(options?: {
       const cappedErr = shapeBeforeCap ? { text: rawErr, truncated: false, omittedChars: 0 } : truncateHeadTail(rawErr, MAX_EXEC_OUTPUT_CHARS);
       const stdoutTruncated = cappedOut.truncated || res.truncated;
       const stderrTruncated = cappedErr.truncated || res.truncated;
+      const sandboxBoundary = res.sandboxBackend ?? (res.sandboxedWithBwrap ? 'bwrap' : 'none');
+      const isSandboxed = res.sandboxedWithBwrap || sandboxBoundary !== 'none';
+      const containmentWarning =
+        res.containmentWarning?.trim()
+        || (!isSandboxed
+          ? 'OS containment is unavailable on this host (no bwrap, Seatbelt, or Landlock backend); command ran unconfined on the host with a sanitized environment.'
+          : undefined);
+      const safeContainmentWarning = containmentWarning ? redactLocalText(containmentWarning, extraSecrets) : undefined;
       const formatted = formatExecResult(
         {
           cmd: redactLocalText(input.command, extraSecrets),
@@ -1515,17 +1525,20 @@ export function createBuiltinCoreTools(options?: {
           ...(stderrTruncated ? { stderr_truncated: true } : {}),
           duration_ms: durationMs,
           cwd,
-          sandboxed: res.sandboxedWithBwrap || (res.sandboxBackend !== undefined && res.sandboxBackend !== 'none'),
-          sandbox_boundary: res.sandboxBackend ?? (res.sandboxedWithBwrap ? 'bwrap' : 'none'),
+          sandboxed: isSandboxed,
+          sandbox_boundary: sandboxBoundary,
+          ...(safeContainmentWarning ? { sandbox_note: safeContainmentWarning, warnings: [safeContainmentWarning] } : {}),
           ...(res.timedOut ? { timed_out: true } : {}),
           ...(res.aborted ? { cancelled: true } : {}),
         },
         verbosity,
       );
+      const warningBanner = safeContainmentWarning ? `[warning: unconfined host] ${safeContainmentWarning}` : '';
       const rawRendered =
         verbosity === 'verbose'
           ? JSON.stringify(formatted, null, 2)
           : [
+              warningBanner,
               formatted.stdout ?? '',
               formatted.stderr ? `[stderr]\n${formatted.stderr}` : '',
             ].filter(Boolean).join('\n');
@@ -1535,7 +1548,7 @@ export function createBuiltinCoreTools(options?: {
           ok: false,
           output: rendered,
           error: 'Command cancelled.',
-          summary: 'cancelled',
+          summary: safeContainmentWarning ? 'cancelled (unconfined host)' : 'cancelled',
         };
       }
       if (res.exitCode !== 0 || res.timedOut) {
@@ -1548,10 +1561,14 @@ export function createBuiltinCoreTools(options?: {
           error: res.timedOut
             ? `Command timed out after ${Math.round(timeoutMs / 1000)}s. Increase \`timeoutMs\` or use \`bg_exec\` for long-running processes.${netHint}`
             : `Exited with code ${res.exitCode}${netHint}`,
-          summary: `exit ${res.exitCode}${containment.isolateNetwork ? ' (network isolated)' : ''}`,
+          summary: `exit ${res.exitCode}${containment.isolateNetwork ? ' (network isolated)' : ''}${safeContainmentWarning ? ' (unconfined host)' : ''}`,
         };
       }
-      return { ok: true, output: rendered || '(no output)', summary: 'exit 0' };
+      return {
+        ok: true,
+        output: rendered || '(no output)',
+        summary: safeContainmentWarning ? 'exit 0 (unconfined host)' : 'exit 0',
+      };
     },
   };
 
@@ -2580,7 +2597,19 @@ export function createBuiltinCoreTools(options?: {
           evictExitedForSession(ctx.sessionId);
         }
       });
-      return { ok: true, output: `Started background process ${id} (${wrapped.sandboxBackend})`, summary: id };
+      const bgWarning =
+        wrapped.containmentWarning?.trim()
+        || (!wrapped.sandboxedWithBwrap && wrapped.sandboxBackend === 'none'
+          ? 'OS containment is unavailable on this host (no bwrap, Seatbelt, or Landlock backend); background process is running unconfined on the host with a sanitized environment.'
+          : undefined);
+      const safeBgWarning = bgWarning ? redactLocalText(bgWarning, ctx.secretValuesProvider?.()) : undefined;
+      return {
+        ok: true,
+        output: safeBgWarning
+          ? `[warning: unconfined host] ${safeBgWarning}\nStarted background process ${id} (${wrapped.sandboxBackend})`
+          : `Started background process ${id} (${wrapped.sandboxBackend})`,
+        summary: safeBgWarning ? `${id} (unconfined host)` : id,
+      };
     },
   };
 

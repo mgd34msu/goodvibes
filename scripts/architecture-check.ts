@@ -16,6 +16,9 @@ const ALLOWED_DIRECT_SPAWN_FILES = new Set([
   'packages/tools-core/src/index.ts',
   'packages/tools-core/src/mcp-clients.ts',
   'modules/mod-power/src/index.ts',
+  // Spawns the product-owned shared daemon in its own POSIX session (`setsid`) via
+  // `node:child_process` `spawn(..., { detached: true, stdio: 'ignore' })` + `unref()`.
+  'apps/cli/src/cli-daemon-bootstrap.ts',
 ]);
 
 /** Files allowed to call Bun.spawn ONLY because they wrap argv with `wrapContainedCommand` from `@goodvibes/sandbox`. */

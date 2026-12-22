@@ -310,7 +310,7 @@ function parseProductWorktreeMarker(raw: string, branchName?: string): ManagedWo
       return inferred === 'user' ? 'subagent' : inferred;
     }
     case '1\n':
-      // Legacy v4.2.3 marker: only treat managed ephemeral branch prefixes as auto-prunable;
+      // Legacy v4.2.4 marker: only treat managed ephemeral branch prefixes as auto-prunable;
       // preserve user branches (e.g. feat/x) created before ownership markers existed.
       return branchName && MANAGED_ORPHAN_BRANCH_RE.test(branchName)
         ? inferDefaultWorktreeOwnership(branchName)
@@ -2577,7 +2577,7 @@ export function createVcsGitModule(options?: {
     manifest: {
       id: 'vcs-git',
       name: 'Git & Worktrees',
-      version: '4.2.3',
+      version: '4.2.4',
       kind: 'vcs',
       description: 'Git status, unified diffs, per-thread worktrees, and hidden-ref checkpoints',
       capabilities: [

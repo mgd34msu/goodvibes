@@ -722,7 +722,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
         {
           candidateNodeId: 'worker-gpu-posture-1',
           candidateLabel: 'GPU Worker',
-          candidateVersion: '4.2.3',
+          candidateVersion: '4.2.4',
           candidatePublicKeys: {
             identityPublicPem: workerKeys.identityPublicPem,
             agreementPublicPem: workerKeys.agreementPublicPem,

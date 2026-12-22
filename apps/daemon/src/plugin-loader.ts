@@ -19,16 +19,19 @@ import {
   clampPluginToolRiskClass,
   containsSecretReference,
   DEFAULT_UI_PROMPT_TIMEOUT_MS,
+  getActivePluginWorkspaceRoot,
   isPluginEventSubscriptionAllowed,
   isPluginHookStage,
   MAX_UI_PROMPT_WAIT_MS,
   normalizePluginCommandName,
+  normalizePluginWorkspaceRoot,
   PLUGIN_CHANNEL_WEBHOOK_PREFIX,
   PLUGIN_PROVIDER_NAME_RE,
   PluginRuntimeHost,
   readRegularFileNoFollow,
   RESERVED_BUILTIN_MODEL_PREFIXES,
   RESERVED_BUILTIN_PROVIDER_IDS,
+  runWithPluginWorkspaceRoot,
   validatePluginVirtualModelRegistration,
   type ActivatedHookPackBundle,
   type ActivatedPolicyPackBundle,
@@ -285,6 +288,8 @@ export interface DaemonPluginHostOptions {
   readonly allowedPlugins?: readonly string[] | undefined;
   readonly workspaceRoot?: string | undefined;
   readonly getWorkspaceRoot?: (() => string | undefined) | undefined;
+  readonly resolveSessionWorkspaceRoot?: ((sessionId: string) => string | undefined) | undefined;
+  readonly resolveProjectWorkspaceRoot?: ((projectId: string) => string | undefined) | undefined;
   readonly allowUnverifiedTrusted?: boolean | undefined;
   readonly timeoutMs?: number | undefined;
   readonly memoryBytes?: number | undefined;
@@ -585,7 +590,119 @@ export class DaemonPluginHost {
     return this.disposed ? 0 : this.host.activeVmCount;
   }
 
+  private resolveWorkspaceRootForSession(sessionId?: string): string | undefined {
+    if (typeof sessionId !== 'string' || sessionId.trim().length === 0) return undefined;
+    try {
+      return normalizePluginWorkspaceRoot(this.hostOptions.resolveSessionWorkspaceRoot?.(sessionId.trim()));
+    } catch {
+      return undefined;
+    }
+  }
+
+  private resolveWorkspaceRootForProject(projectId?: string): string | undefined {
+    if (typeof projectId !== 'string' || projectId.trim().length === 0) return undefined;
+    try {
+      return normalizePluginWorkspaceRoot(this.hostOptions.resolveProjectWorkspaceRoot?.(projectId.trim()));
+    } catch {
+      return undefined;
+    }
+  }
+
+  private resolveWorkspaceRootFromTrustedHint(hint?: {
+    readonly workspaceRoot?: string | undefined;
+    readonly cwd?: string | undefined;
+    readonly sessionId?: string | undefined;
+    readonly projectId?: string | undefined;
+  }): string | undefined {
+    if (!hint) return undefined;
+    return (
+      normalizePluginWorkspaceRoot(hint.cwd ?? hint.workspaceRoot)
+      ?? this.resolveWorkspaceRootForSession(hint.sessionId)
+      ?? this.resolveWorkspaceRootForProject(hint.projectId)
+    );
+  }
+
+  /**
+   * Resolve a workspace root strictly from registered daemon `sessionId` / `projectId`
+   * identifiers inside untrusted RPC payloads (never trusts raw filesystem path strings).
+   */
+  private resolveWorkspaceRootFromIdentifiers(raw: unknown): string | undefined {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec['sessionId'] === 'string') {
+      const fromSess = this.resolveWorkspaceRootForSession(rec['sessionId']);
+      if (fromSess !== undefined) return fromSess;
+    }
+    if (typeof rec['projectId'] === 'string') {
+      const fromProj = this.resolveWorkspaceRootForProject(rec['projectId']);
+      if (fromProj !== undefined) return fromProj;
+    }
+    return undefined;
+  }
+
+  private resolveWorkspaceRootFromEventPayload(raw: unknown): string | undefined {
+    const inspectObj = (obj: unknown): string | undefined => {
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return undefined;
+      const rec = obj as Record<string, unknown>;
+      const direct = normalizePluginWorkspaceRoot(
+        typeof rec['cwd'] === 'string'
+          ? rec['cwd']
+          : typeof rec['workspaceRoot'] === 'string'
+            ? rec['workspaceRoot']
+            : undefined,
+      );
+      if (direct !== undefined) return direct;
+      if (typeof rec['sessionId'] === 'string') {
+        const fromSess = this.resolveWorkspaceRootForSession(rec['sessionId']);
+        if (fromSess !== undefined) return fromSess;
+      }
+      const sess = rec['session'];
+      if (sess && typeof sess === 'object' && !Array.isArray(sess)) {
+        const sessRec = sess as Record<string, unknown>;
+        if (typeof sessRec['worktreePath'] === 'string') {
+          const wt = normalizePluginWorkspaceRoot(sessRec['worktreePath']);
+          if (wt !== undefined) return wt;
+        }
+        if (typeof sessRec['id'] === 'string') {
+          const fromSessId = this.resolveWorkspaceRootForSession(sessRec['id']);
+          if (fromSessId !== undefined) return fromSessId;
+        }
+        if (typeof sessRec['projectId'] === 'string') {
+          const fromSessProj = this.resolveWorkspaceRootForProject(sessRec['projectId']);
+          if (fromSessProj !== undefined) return fromSessProj;
+        }
+      }
+      if (typeof rec['projectId'] === 'string') {
+        const fromProj = this.resolveWorkspaceRootForProject(rec['projectId']);
+        if (fromProj !== undefined) return fromProj;
+      }
+      const proj = rec['project'];
+      if (proj && typeof proj === 'object' && !Array.isArray(proj)) {
+        const projRec = proj as Record<string, unknown>;
+        if (typeof projRec['path'] === 'string') {
+          const p = normalizePluginWorkspaceRoot(projRec['path']);
+          if (p !== undefined) return p;
+        }
+        if (typeof projRec['id'] === 'string') {
+          const fromProjId = this.resolveWorkspaceRootForProject(projRec['id']);
+          if (fromProjId !== undefined) return fromProjId;
+        }
+      }
+      return undefined;
+    };
+    const direct = inspectObj(raw);
+    if (direct !== undefined) return direct;
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      return inspectObj((raw as Record<string, unknown>)['event']);
+    }
+    return undefined;
+  }
+
   private resolveActiveWorkspaceRoot(): string {
+    const scoped = getActivePluginWorkspaceRoot();
+    if (scoped !== undefined) {
+      return scoped;
+    }
     const dynamicRoot = this.hostOptions.getWorkspaceRoot?.();
     if (typeof dynamicRoot === 'string' && dynamicRoot.trim().length > 0) {
       return dynamicRoot.trim();
@@ -603,6 +720,9 @@ export class DaemonPluginHost {
       trustStorePath: join(options.dataDir, 'plugin-trust.json'),
       ...(options.workspaceRoot !== undefined ? { workspaceRoot: options.workspaceRoot } : {}),
       getWorkspaceRoot: () => this.resolveActiveWorkspaceRoot(),
+      ...(options.resolveSessionWorkspaceRoot !== undefined
+        ? { resolveSessionWorkspaceRoot: (sessionId: string) => this.resolveWorkspaceRootForSession(sessionId) }
+        : {}),
       allowThirdPartyPlugins: options.allowThirdPartyPlugins,
       ...(options.allowedPlugins !== undefined ? { allowedPlugins: options.allowedPlugins } : {}),
       requireOsContainment: () => this.isOsContainmentRequired(),
@@ -972,14 +1092,16 @@ export class DaemonPluginHost {
       ...(this.skillBundleSkillIds.get(bundle.id) ?? []),
       ...(inheritedOwnedIds ?? []),
     ]);
+    const autoApprove = bundle.trustTier !== 'untrusted';
     const desiredSkills = bundle.skills.map((skill) => ({
       name: skill.name,
       description: skill.description,
       body: skill.content,
-      reviewState: (bundle.trustTier === 'trusted' ? 'approved' : 'draft') as 'approved' | 'draft',
-      enabled: bundle.trustTier === 'trusted',
+      reviewState: (autoApprove ? 'approved' : 'draft') as 'approved' | 'draft',
+      enabled: autoApprove,
     }));
-    // Atomically reconcile owned DB skills: enforces trust downgrades (trusted -> limited),
+    // Atomically reconcile owned DB skills: user-installed enabled bundles ('trusted' and 'limited')
+    // are approved & enabled immediately while quarantined 'untrusted' bundles stay 'draft'/disabled,
     // updates bodies in place, deletes removed bundle skills, and never claims owner-authored DB skills.
     const { registeredIds, deletedIds } = skillsReg.reconcileOwnedSkills(previouslyOwnedIds, desiredSkills);
     for (const id of registeredIds) {
@@ -1283,12 +1405,22 @@ export class DaemonPluginHost {
         const pluginOrigin = `plugin:${tool.pluginId}`;
         // Record third-party plugin exposure BEFORE awaiting tool execution so errors also taint the session.
         ctx.exposure?.record(ctx.sessionId, 'plugin', pluginOrigin);
+        const scopedWorkspaceRoot =
+          normalizePluginWorkspaceRoot(ctx.workspaceRoot)
+          ?? this.resolveWorkspaceRootForSession(ctx.sessionId);
         try {
           const args =
             input && typeof input === 'object' && !Array.isArray(input)
               ? (input as Record<string, unknown>)
               : {};
-          const rawOut = await tool.execute(args);
+          const rawOut = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
+            tool.execute(args, {
+              sessionId: ctx.sessionId,
+              ...(scopedWorkspaceRoot !== undefined
+                ? { cwd: scopedWorkspaceRoot, workspaceRoot: scopedWorkspaceRoot }
+                : {}),
+            }),
+          );
           const secrets = ctx.secretValuesProvider?.() ?? this.secretValuesProvider?.();
           const safeOutput = formatPluginToolOutput(rawOut, secrets);
           ctx.taintLedger?.recordRead(ctx.sessionId, 'plugin', pluginOrigin, safeOutput);
@@ -1500,13 +1632,23 @@ export class DaemonPluginHost {
     const registered = this.commands.get(normalizedName.toLowerCase());
     const effectiveName = registered?.name ?? normalizedName;
     const secretVals = this.secretValuesProvider?.();
+    const metadataProjectId =
+      typeof ctx?.metadata?.['projectId'] === 'string' ? ctx.metadata['projectId'] : undefined;
+    const scopedWorkspaceRoot = this.resolveWorkspaceRootFromTrustedHint({
+      workspaceRoot: ctx?.workspaceRoot,
+      sessionId: ctx?.sessionId,
+      projectId: metadataProjectId,
+    });
     try {
-      const res = await this.host.invokeCommand(effectiveName, args, {
-        ...ctx,
-        ...(ctx?.print
-          ? { print: (line: string) => ctx.print!(redactLocalText(line, this.secretValuesProvider?.() ?? secretVals)) }
-          : {}),
-      });
+      const res = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
+        this.host.invokeCommand(effectiveName, args, {
+          ...ctx,
+          ...(scopedWorkspaceRoot !== undefined ? { workspaceRoot: scopedWorkspaceRoot } : {}),
+          ...(ctx?.print
+            ? { print: (line: string) => ctx.print!(redactLocalText(line, this.secretValuesProvider?.() ?? secretVals)) }
+            : {}),
+        }),
+      );
       const postSecrets = this.secretValuesProvider?.() ?? secretVals;
       return {
         ...res,
@@ -1867,9 +2009,15 @@ export class DaemonPluginHost {
       'local',
       { secretValues },
     ) as Record<string, unknown>;
+    const scopedWorkspaceRoot = this.resolveWorkspaceRootFromTrustedHint({
+      cwd: typeof ctx['cwd'] === 'string' ? ctx['cwd'] : undefined,
+      workspaceRoot: typeof ctx['workspaceRoot'] === 'string' ? ctx['workspaceRoot'] : undefined,
+      sessionId: typeof ctx['sessionId'] === 'string' ? ctx['sessionId'] : undefined,
+      projectId: typeof ctx['projectId'] === 'string' ? ctx['projectId'] : undefined,
+    });
     let raw: unknown;
     try {
-      raw = await found.route(safeCtx);
+      raw = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.route(safeCtx));
     } catch (err) {
       throw this.redactThrownError(err);
     }
@@ -1908,6 +2056,9 @@ export class DaemonPluginHost {
     caller?: {
       readonly transport?: 'internal' | 'http' | 'ws' | 'ipc' | undefined;
       readonly accessLevel?: 'public' | 'authenticated' | 'operator' | 'internal' | undefined;
+      readonly sessionId?: string | undefined;
+      readonly projectId?: string | undefined;
+      readonly workspaceRoot?: string | undefined;
     },
   ): Promise<{
     readonly pluginId: string;
@@ -2008,9 +2159,16 @@ export class DaemonPluginHost {
         `Forbidden: plugin gateway method "${found.method}" requires "${normalizedDeclaredAccess}" access (caller has "${effectiveAccess}").`,
       );
     }
+    const scopedWorkspaceRoot =
+      this.resolveWorkspaceRootFromTrustedHint({
+        workspaceRoot: caller?.workspaceRoot,
+        sessionId: caller?.sessionId,
+        projectId: caller?.projectId,
+      })
+      ?? this.resolveWorkspaceRootFromIdentifiers(args);
     let rawResult: unknown;
     try {
-      rawResult = await found.invoke(args ?? {});
+      rawResult = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.invoke(args ?? {}));
     } catch (err) {
       throw this.redactThrownError(err);
     }
@@ -2065,12 +2223,23 @@ export class DaemonPluginHost {
     panelId: string,
     width = 80,
     height = 24,
+    ctx?: {
+      readonly sessionId?: string | undefined;
+      readonly projectId?: string | undefined;
+      readonly workspaceRoot?: string | undefined;
+    },
   ): Promise<PluginPanelRenderResult> {
     if (this.disposed) {
       throw new Error('DaemonPluginHost has been disposed.');
     }
+    const scopedWorkspaceRoot = this.resolveWorkspaceRootFromTrustedHint(ctx);
     try {
-      const rendered = await this.host.renderPanel(panelId, width, height);
+      const rendered = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
+        this.host.renderPanel(panelId, width, height, {
+          ...(ctx?.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}),
+          ...(scopedWorkspaceRoot !== undefined ? { workspaceRoot: scopedWorkspaceRoot } : {}),
+        }),
+      );
       const hasHtml = Boolean(rendered.structured?.uiHtml && rendered.structured.uiHtml.trim().length > 0);
       this.panelHasUiHtml.set(`${rendered.pluginId}:${rendered.id.trim().toLowerCase()}`, hasHtml);
       return rendered;
@@ -2098,6 +2267,11 @@ export class DaemonPluginHost {
     panelId: string,
     actionId: string,
     payload?: unknown,
+    ctx?: {
+      readonly sessionId?: string | undefined;
+      readonly projectId?: string | undefined;
+      readonly workspaceRoot?: string | undefined;
+    },
   ): Promise<PluginPanelActionResult> {
     if (this.disposed) {
       throw new Error('DaemonPluginHost has been disposed.');
@@ -2113,9 +2287,14 @@ export class DaemonPluginHost {
     if (!found.onAction) {
       throw new Error(`Plugin panel "${found.id}" (plugin "${found.pluginId}") does not implement onAction(actionId, payload).`);
     }
+    const scopedWorkspaceRoot =
+      this.resolveWorkspaceRootFromTrustedHint(ctx)
+      ?? this.resolveWorkspaceRootFromIdentifiers(payload);
     let rawResult: unknown;
     try {
-      rawResult = await found.onAction(trimmedAction, payload);
+      rawResult = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
+        found.onAction!(trimmedAction, payload),
+      );
     } catch (err) {
       throw this.redactThrownError(err);
     }
@@ -2146,6 +2325,11 @@ export class DaemonPluginHost {
     channelIdOrPath: string,
     body: string,
     headers: Record<string, string> = {},
+    ctx?: {
+      readonly sessionId?: string | undefined;
+      readonly projectId?: string | undefined;
+      readonly workspaceRoot?: string | undefined;
+    },
   ): Promise<{
     readonly pluginId: string;
     readonly id: string;
@@ -2188,9 +2372,12 @@ export class DaemonPluginHost {
     }
     const secretValues = this.secretValuesProvider?.();
     const safeHeaders = sanitizePluginChannelWebhookHeaders(headers, secretValues);
+    const scopedWorkspaceRoot = this.resolveWorkspaceRootFromTrustedHint(ctx);
     let rawResult: unknown;
     try {
-      rawResult = await found.handleWebhook(body, safeHeaders);
+      rawResult = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
+        found.handleWebhook(body, safeHeaders),
+      );
     } catch (err) {
       throw this.redactThrownError(err);
     }
@@ -2254,14 +2441,17 @@ export class DaemonPluginHost {
     if (!found) {
       throw new Error(`Unknown plugin channel "${channelId}".`);
     }
+    const scopedWorkspaceRoot = this.resolveWorkspaceRootFromIdentifiers(payload);
     let rawResult: unknown;
     try {
-      rawResult = typeof found.send === 'function'
-        ? await found.send(payload)
-        : await found.handleWebhook(
-            JSON.stringify({ kind: 'outbound', ...payload }),
-            { 'content-type': 'application/json', 'x-goodvibes-channel-action': 'send' },
-          );
+      rawResult = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
+        typeof found.send === 'function'
+          ? found.send(payload)
+          : found.handleWebhook(
+              JSON.stringify({ kind: 'outbound', ...payload }),
+              { 'content-type': 'application/json', 'x-goodvibes-channel-action': 'send' },
+            ),
+      );
     } catch (err) {
       throw this.redactThrownError(err);
     }
@@ -2298,11 +2488,14 @@ export class DaemonPluginHost {
     }
     const secretVals = this.secretValuesProvider?.();
     const safePayload = redactValue(payload, 'local', { secretValues: secretVals });
+    const scopedWorkspaceRoot = this.resolveWorkspaceRootFromEventPayload(payload);
     try {
-      const res = await this.host.emitEvent(eventName, safePayload, DAEMON_SYSTEM_EVENT_SOURCE, {
-        isSystemSource: true,
-        sourceTrustTier: 'trusted',
-      });
+      const res = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
+        this.host.emitEvent(eventName, safePayload, DAEMON_SYSTEM_EVENT_SOURCE, {
+          isSystemSource: true,
+          sourceTrustTier: 'trusted',
+        }),
+      );
       const postSecrets = this.secretValuesProvider?.() ?? secretVals;
       return {
         ...res,
@@ -2420,10 +2613,17 @@ export class DaemonPluginHost {
     let res: PluginHookRunResult;
     const hasNonEmptyCwd = typeof payload['cwd'] === 'string' && payload['cwd'].trim().length > 0;
     const hasNonEmptyWorkspaceRoot = typeof payload['workspaceRoot'] === 'string' && payload['workspaceRoot'].trim().length > 0;
+    const resolvedHintRoot = this.resolveWorkspaceRootFromTrustedHint({
+      cwd: typeof payload['cwd'] === 'string' ? payload['cwd'] : undefined,
+      workspaceRoot: typeof payload['workspaceRoot'] === 'string' ? payload['workspaceRoot'] : undefined,
+      sessionId: typeof payload['sessionId'] === 'string' ? payload['sessionId'] : undefined,
+      projectId: typeof payload['projectId'] === 'string' ? payload['projectId'] : undefined,
+    });
+    const effectiveWorkspaceRoot = resolvedHintRoot ?? this.resolveActiveWorkspaceRoot();
     const effectivePayload: Readonly<Record<string, unknown>> =
       hasNonEmptyCwd || hasNonEmptyWorkspaceRoot
         ? payload
-        : { ...payload, workspaceRoot: this.resolveActiveWorkspaceRoot() };
+        : { ...payload, workspaceRoot: effectiveWorkspaceRoot };
     const preSecrets = this.secretValuesProvider?.();
     const rawCwd = typeof effectivePayload['cwd'] === 'string' ? effectivePayload['cwd'] : undefined;
     const rawWorkspaceRoot = typeof effectivePayload['workspaceRoot'] === 'string' ? effectivePayload['workspaceRoot'] : undefined;
@@ -2437,7 +2637,9 @@ export class DaemonPluginHost {
           }
         : effectivePayload;
     try {
-      res = await this.host.runHooks(stage, safePayload);
+      res = await runWithPluginWorkspaceRoot(effectiveWorkspaceRoot, () =>
+        this.host.runHooks(stage, safePayload),
+      );
     } catch (err) {
       throw this.redactThrownError(err);
     }

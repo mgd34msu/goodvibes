@@ -339,7 +339,7 @@ export function PlacesView(props: {
   const [createdGroupJoinKey, setCreatedGroupJoinKey] = useState('');
   const [admitNodeId, setAdmitNodeId] = useState('');
   const [admitLabel, setAdmitLabel] = useState('');
-  const [admitVersion, setAdmitVersion] = useState('4.2.3');
+  const [admitVersion, setAdmitVersion] = useState('4.2.4');
   const [admitPubKeysJson, setAdmitPubKeysJson] = useState('');
   const [admitJoinKey, setAdmitJoinKey] = useState('');
   const [admittedBundleJson, setAdmittedBundleJson] = useState('');
@@ -353,6 +353,9 @@ export function PlacesView(props: {
   const [meshWorkerLabel, setMeshWorkerLabel] = useState('');
   const [meshWorkerEndpoint, setMeshWorkerEndpoint] = useState('');
   const [meshWorkerCaps, setMeshWorkerCaps] = useState('linux');
+  const [forgetTargetNodeId, setForgetTargetNodeId] = useState('');
+  const [forgetReason, setForgetReason] = useState('');
+  const [rotateJoinKey, setRotateJoinKey] = useState(false);
 
   const [clusterRoutes, setClusterRoutes] = useState<readonly ClusterNodeRouteEntry[]>([]);
   const [clusterRoutesAvailable, setClusterRoutesAvailable] = useState(false);
@@ -522,6 +525,9 @@ export function PlacesView(props: {
       setAdmittedBundleJson('');
       setJoinNodeKeysJson('');
       setJoinBundleJson('');
+      setForgetTargetNodeId('');
+      setForgetReason('');
+      setRotateJoinKey(false);
       setClusterRoutes([]);
       setClusterRoutesAvailable(false);
       setClusterPower(undefined);
@@ -696,6 +702,9 @@ export function PlacesView(props: {
       setAdmitJoinKey('');
       setAdmittedBundleJson('');
       setJoinNodeKeysJson('');
+      setForgetTargetNodeId('');
+      setForgetReason('');
+      setRotateJoinKey(false);
     }
     if (state.connection === 'connected') void loadTab();
     return () => {
@@ -2231,21 +2240,65 @@ export function PlacesView(props: {
                             Create Mesh Group
                           </button>
                           {clusterStatus?.group.inGroup && (
-                            <button
-                              type="button"
-                              className="gv-btn gv-btn-danger"
-                              onClick={() => setConfirmAction({
-                                title: 'Leave Cluster Mesh Group?',
-                                message: `Leave cluster group "${clusterStatus.group.groupName ?? clusterStatus.group.groupId}" and clear local group keys?`,
-                                confirmLabel: 'Leave Group',
-                                danger: true,
-                                run: () => runStepUpAwareRemoteRpc('cluster.group.leave', {}, 'Left cluster mesh group'),
-                              })}
-                            >
-                              Leave Group
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                className="gv-btn"
+                                onClick={async () => {
+                                  const reqClient = client;
+                                  if (!reqClient) return;
+                                  const reqHostGen = hostGenRef.current;
+                                  const shouldRotateJoin = rotateJoinKey;
+                                  try {
+                                    const res = await callWithStepUp<{ keyGeneration?: number; newJoinKey?: string }>(
+                                      'cluster.group.rotateKeys',
+                                      { rotateJoinKey: shouldRotateJoin },
+                                    );
+                                    if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                    if (res.newJoinKey && activeTabRef.current === 'infra') {
+                                      setCreatedGroupJoinKey(res.newJoinKey);
+                                    }
+                                    await loadTab('infra');
+                                    if (isCurrentHost(reqClient, reqHostGen)) {
+                                      onNotify(
+                                        `Rotated cluster group keys${res.keyGeneration !== undefined ? ` (gen ${res.keyGeneration})` : ''}`,
+                                        'success',
+                                      );
+                                    }
+                                  } catch (err) {
+                                    if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                                  }
+                                }}
+                              >
+                                Rotate Keys
+                              </button>
+                              <button
+                                type="button"
+                                className="gv-btn gv-btn-danger"
+                                onClick={() => setConfirmAction({
+                                  title: 'Leave Cluster Mesh Group?',
+                                  message: `Leave cluster group "${clusterStatus.group.groupName ?? clusterStatus.group.groupId}" and clear local group keys?`,
+                                  confirmLabel: 'Leave Group',
+                                  danger: true,
+                                  run: () => runStepUpAwareRemoteRpc('cluster.group.leave', {}, 'Left cluster mesh group'),
+                                })}
+                              >
+                                Leave Group
+                              </button>
+                            </>
                           )}
                         </div>
+                        {clusterStatus?.group.inGroup && (
+                          <label className="gv-row" style={{ gap: 6, fontSize: 12 }}>
+                            <input
+                              type="checkbox"
+                              aria-label="Rotate join key"
+                              checked={rotateJoinKey}
+                              onChange={(e) => setRotateJoinKey(e.target.checked)}
+                            />
+                            Also rotate join key on key rotation
+                          </label>
+                        )}
                         {createdGroupJoinKey && (
                           <div className="gv-dest-stack">
                             <div className="gv-row-between">
@@ -2253,6 +2306,138 @@ export function PlacesView(props: {
                               <button type="button" className="gv-btn" onClick={() => setCreatedGroupJoinKey('')}>Dismiss</button>
                             </div>
                             <pre className="gv-code" style={{ fontSize: 11, wordBreak: 'break-all' }}>{createdGroupJoinKey}</pre>
+                          </div>
+                        )}
+                        {clusterStatus?.group.inGroup && (
+                          <div className="gv-dest-stack" style={{ gap: 6 }} data-testid="cluster-group-members-panel">
+                            <div className="gv-section-label">Group Members ({clusterStatus.group.members.length})</div>
+                            {clusterStatus.group.members.map((m) => {
+                              const isLocal = m.nodeId === clusterStatus.group.nodeId;
+                              return (
+                                <div key={m.nodeId} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
+                                  <span>
+                                    <strong>{m.label}</strong> <code className="gv-mono">{m.nodeId}</code>{' '}
+                                    <span className="gv-muted">v{m.version}</span>
+                                  </span>
+                                  <div className="gv-row" style={{ gap: 4 }}>
+                                    {isLocal && <span className="gv-pill">local</span>}
+                                    {m.revoked ? (
+                                      <span className="gv-pill gv-pill-danger">revoked</span>
+                                    ) : !isLocal ? (
+                                      <button
+                                        type="button"
+                                        className="gv-btn gv-btn-danger"
+                                        aria-label={`Forget cluster member ${m.nodeId}`}
+                                        onClick={() => setConfirmAction({
+                                          title: 'Forget Cluster Member?',
+                                          message: `Evict "${m.label}" (${m.nodeId}) from the cluster group and rotate group epoch keys?`,
+                                          confirmLabel: 'Forget Member',
+                                          danger: true,
+                                          run: async () => {
+                                            const reqClient = client;
+                                            if (!reqClient) return;
+                                            const reqHostGen = hostGenRef.current;
+                                            const reason = forgetReason.trim();
+                                            try {
+                                              const res = await callWithStepUp<{ ok?: boolean; keyGeneration?: number; reason?: string }>(
+                                                'cluster.group.forget',
+                                                {
+                                                  targetNodeId: m.nodeId,
+                                                  ...(reason ? { reason } : {}),
+                                                },
+                                              );
+                                              if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                              if (res.ok === false) {
+                                                onNotify(res.reason ?? `Failed to forget member ${m.nodeId}`, 'error');
+                                                return;
+                                              }
+                                              setForgetReason('');
+                                              await loadTab('infra');
+                                              if (isCurrentHost(reqClient, reqHostGen)) {
+                                                onNotify(
+                                                  `Forgot cluster member ${m.nodeId}${res.keyGeneration !== undefined ? ` (gen ${res.keyGeneration})` : ''}`,
+                                                  'info',
+                                                );
+                                              }
+                                            } catch (err) {
+                                              if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                                            }
+                                          },
+                                        })}
+                                      >
+                                        Forget Member
+                                      </button>
+                                    ) : null}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                            <div className="gv-row" style={{ gap: 6 }}>
+                              <input
+                                className="gv-input gv-mono"
+                                style={{ flex: 1 }}
+                                aria-label="Target member node ID to forget"
+                                placeholder="Target nodeId to forget"
+                                value={forgetTargetNodeId}
+                                onChange={(e) => setForgetTargetNodeId(e.target.value)}
+                              />
+                              <input
+                                className="gv-input"
+                                style={{ flex: 1 }}
+                                aria-label="Reason for forgetting member"
+                                placeholder="Reason (optional)"
+                                maxLength={200}
+                                value={forgetReason}
+                                onChange={(e) => setForgetReason(e.target.value)}
+                              />
+                              <button
+                                type="button"
+                                className="gv-btn gv-btn-danger"
+                                disabled={!forgetTargetNodeId.trim()}
+                                onClick={() => {
+                                  const targetNodeId = forgetTargetNodeId.trim();
+                                  const reason = forgetReason.trim();
+                                  setConfirmAction({
+                                    title: 'Forget Cluster Member?',
+                                    message: `Evict member "${targetNodeId}" from the cluster group and rotate group epoch keys?`,
+                                    confirmLabel: 'Forget Member',
+                                    danger: true,
+                                    run: async () => {
+                                      const reqClient = client;
+                                      if (!reqClient) return;
+                                      const reqHostGen = hostGenRef.current;
+                                      try {
+                                        const res = await callWithStepUp<{ ok?: boolean; keyGeneration?: number; reason?: string }>(
+                                          'cluster.group.forget',
+                                          {
+                                            targetNodeId,
+                                            ...(reason ? { reason } : {}),
+                                          },
+                                        );
+                                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                        if (res.ok === false) {
+                                          onNotify(res.reason ?? `Failed to forget member ${targetNodeId}`, 'error');
+                                          return;
+                                        }
+                                        setForgetTargetNodeId('');
+                                        setForgetReason('');
+                                        await loadTab('infra');
+                                        if (isCurrentHost(reqClient, reqHostGen)) {
+                                          onNotify(
+                                            `Forgot cluster member ${targetNodeId}${res.keyGeneration !== undefined ? ` (gen ${res.keyGeneration})` : ''}`,
+                                            'info',
+                                          );
+                                        }
+                                      } catch (err) {
+                                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                                      }
+                                    },
+                                  });
+                                }}
+                              >
+                                Forget
+                              </button>
+                            </div>
                           </div>
                         )}
 
@@ -2332,7 +2517,7 @@ export function PlacesView(props: {
                         <div className="gv-row">
                           <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Candidate mesh node ID" placeholder="Candidate nodeId" value={admitNodeId} onChange={(e) => setAdmitNodeId(e.target.value)} />
                           <input className="gv-input" style={{ flex: 1 }} aria-label="Candidate label" placeholder="Label (e.g. gpu-box)" value={admitLabel} onChange={(e) => setAdmitLabel(e.target.value)} />
-                          <input className="gv-input gv-mono" style={{ width: 76 }} aria-label="Candidate version" placeholder="4.2.3" value={admitVersion} onChange={(e) => setAdmitVersion(e.target.value)} />
+                          <input className="gv-input gv-mono" style={{ width: 76 }} aria-label="Candidate version" placeholder="4.2.4" value={admitVersion} onChange={(e) => setAdmitVersion(e.target.value)} />
                         </div>
                         <textarea
                           className="gv-input gv-mono"
@@ -2373,7 +2558,7 @@ export function PlacesView(props: {
                                 const res = await callWithStepUp<{ ok: boolean; bundle?: unknown; reason?: string }>('cluster.group.admit', {
                                   candidateNodeId: admitNodeId.trim(),
                                   candidateLabel: admitLabel.trim(),
-                                  candidateVersion: admitVersion.trim() || '4.2.3',
+                                  candidateVersion: admitVersion.trim() || '4.2.4',
                                   candidatePublicKeys: pubKeys,
                                   joinKey: jk,
                                 });

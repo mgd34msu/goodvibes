@@ -28,6 +28,12 @@ import {
 import { ExposureTracker } from '@goodvibes/policy';
 import { createDaemonClusterBridges, type ClusterBridgeDaemonPort } from './cluster-bridges.ts';
 import { startDaemon } from './server.ts';
+import {
+  createApprovalAwareStepTimeout,
+  createPausableStepTimeout,
+  DEFAULT_WORKFLOW_STEP_TIMEOUT_MS,
+  type PausableTimerClock,
+} from './turn-pipeline.ts';
 
 async function waitForCondition(predicate: () => boolean, maxTicks = 500): Promise<void> {
   for (let i = 0; i < maxTicks; i += 1) {
@@ -121,7 +127,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         joinKey: created.joinKey,
         candidateNodeId: 'worker-node-1',
         candidateLabel: 'Worker 1',
-        candidateVersion: '4.2.3',
+        candidateVersion: '4.2.4',
         candidatePublicKeys: {
           identityPublicPem: workerKeys.identityPublicPem,
           agreementPublicPem: workerKeys.agreementPublicPem,
@@ -405,7 +411,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         joinKey: created.joinKey,
         candidateNodeId: 'worker-node-life',
         candidateLabel: 'GPU Worker',
-        candidateVersion: '4.2.3',
+        candidateVersion: '4.2.4',
         candidatePublicKeys: {
           identityPublicPem: workerKeys.identityPublicPem,
           agreementPublicPem: workerKeys.agreementPublicPem,
@@ -471,6 +477,603 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       await workerCluster.dispose();
       await ownerCluster.dispose();
       workerDb.close();
+      await daemon.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent caps, and approval-pausable workflow timeouts', () => {
+  test('owner job.claim includes projectId/projectName/projectPath and multi-project worker resolves by id -> path -> name or fails closed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-cluster-proj-id-'));
+    const alphaDir = join(dir, 'alpha');
+    const betaDir = join(dir, 'beta');
+    mkdirSync(alphaDir, { recursive: true });
+    mkdirSync(betaDir, { recursive: true });
+
+    const ownerDaemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: join(dir, 'owner-data'),
+      writeDiscoveryFile: false,
+      customDrivers: [createStubDriver()],
+      managedPolicy: null,
+    });
+    const workerDaemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: join(dir, 'worker-data'),
+      writeDiscoveryFile: false,
+      customDrivers: [createStubDriver()],
+      managedPolicy: null,
+    });
+
+    const mesh = new MemoryClusterMesh();
+    const ownerCluster = new ClusterService(ownerDaemon.sink.db, {
+      nodeId: 'owner-proj-node',
+      secretStore: createEphemeralClusterSecretStore(),
+      transport: mesh.attach('owner-proj-node'),
+    });
+    const workerCluster = new ClusterService(workerDaemon.sink.db, {
+      nodeId: 'worker-proj-node',
+      secretStore: createEphemeralClusterSecretStore(),
+      transport: mesh.attach('worker-proj-node'),
+    });
+
+    const makePort = (
+      d: Awaited<ReturnType<typeof startDaemon>>,
+      fallbackProj: { id: string; name: string; path: string; createdAt: number; updatedAt: number },
+    ): ClusterBridgeDaemonPort => ({
+      sink: d.sink,
+      engine: d.engine,
+      policy: d.engine.policy,
+      exposure: new ExposureTracker(),
+      registry: d.registry,
+      fleet: d.fleet,
+      secrets: d.secrets,
+      managedPolicy: null,
+      clockNow: () => Date.now(),
+      secretValuesProvider: () => [],
+      assertDriverAllowedByManagedPolicy: () => {},
+      resolveTargetProject: (explicitId) => {
+        if (explicitId) {
+          const hit = d.sink.listProjects().find((p) => p.id === explicitId);
+          if (hit) return hit;
+        }
+        return fallbackProj;
+      },
+      markPeerExposed: () => {},
+      narrowSessionCeiling: () => {},
+      releaseDelegatedChild: () => {},
+      markDelegatedChild: () => {},
+      isPeerExposed: () => false,
+      isTriggerOrigin: () => false,
+      markTriggerOrigin: () => {},
+      delegationDepth: new Map<string, number>(),
+      live: {
+        daemonStopped: false,
+        ownerProfileStore: null,
+        optInRuntimes: {
+          remoteAccess: null,
+          memory: null,
+          workflows: null,
+          knowledge: null,
+          skills: null,
+          ciWatch: null,
+          ownerProfile: null,
+          cluster: {
+            assertNoRawSecretInReplica,
+            classifyConfigPath,
+            isEffectivelyRevoked,
+            ClusterJobLeaseManager,
+            computeEffectiveSessionPermissionMode,
+            emptyExposureState,
+            emptyTaintState,
+            getWorkerAuthToken,
+            MemoryReplicationBridge,
+            sendMeshExecutionFrame,
+            SessionReplicationManager,
+          },
+        },
+      },
+    });
+
+    try {
+      const ownerProj = ownerDaemon.engine.upsertProject({ name: 'Project Alpha', path: alphaDir });
+      const workerProjAlpha = workerDaemon.engine.upsertProject({ name: 'Project Alpha', path: alphaDir });
+      const workerProjBeta = workerDaemon.engine.upsertProject({ name: 'Project Beta', path: betaDir });
+      // Make Beta the most recently updated session on the worker so any silent fallback would pick Beta!
+      workerDaemon.engine.createSession({ projectId: workerProjBeta.id, title: 'Recent Beta Session' });
+
+      ownerCluster.coordinator.registerNode({
+        id: 'worker-proj-node',
+        label: 'Multi-Project Worker',
+        endpoint: 'https://worker-proj.example.test:4878',
+        capabilities: ['gpu'],
+      });
+      const created = await ownerCluster.group.createGroup({ name: 'proj-mesh' });
+      const workerKeys = generateNodeKeyBundle();
+      const admission = await ownerCluster.group.admitMember({
+        joinKey: created.joinKey,
+        candidateNodeId: 'worker-proj-node',
+        candidateLabel: 'Multi-Project Worker',
+        candidateVersion: '4.2.4',
+        candidatePublicKeys: {
+          identityPublicPem: workerKeys.identityPublicPem,
+          agreementPublicPem: workerKeys.agreementPublicPem,
+        },
+      });
+      expect(admission.ok).toBe(true);
+      if (!admission.ok) throw new Error(admission.reason);
+      expect(workerCluster.group.joinFromAdmissionBundle({ nodeKeys: workerKeys, bundle: admission.bundle }).ok).toBe(true);
+
+      const capturedClaims: JobClaimFrame[] = [];
+      const unsubClaimSpy = workerCluster.group.onEnvelope((env) => {
+        if (env.kind === 'job.claim' && env.payload && typeof env.payload === 'object') {
+          capturedClaims.push(env.payload as JobClaimFrame);
+        }
+      });
+      const receivedResults: JobResultFrame[] = [];
+      const unsubResultSpy = ownerCluster.group.onEnvelope((env) => {
+        if (env.kind === 'job.result' && env.payload && typeof env.payload === 'object') {
+          receivedResults.push(env.payload as JobResultFrame);
+        }
+      });
+
+      const ownerBridges = createDaemonClusterBridges(() => makePort(ownerDaemon, ownerProj));
+      const workerBridges = createDaemonClusterBridges(() => makePort(workerDaemon, workerProjBeta));
+      ownerBridges.onClusterReady(ownerCluster);
+      workerBridges.onClusterReady(workerCluster);
+
+      try {
+        // 1. Owner delegates to worker: job.claim MUST include projectId, projectName, and projectPath
+        const spawned = await ownerBridges.trySpawnRemoteDelegatedSession({
+          projectId: ownerProj.id,
+          title: 'Owner Delegate Task',
+          prompt: 'verify-project-identity',
+          targetNodeId: 'worker-proj-node',
+        });
+        expect(spawned).not.toBeNull();
+        await waitForCondition(() => capturedClaims.some((c) => c.method === 'delegate.spawn'));
+        const emittedClaim = capturedClaims.find((c) => c.method === 'delegate.spawn')!;
+        const emittedParams = emittedClaim.params as Record<string, unknown> | undefined;
+        expect(emittedParams?.['projectId']).toBe(ownerProj.id);
+        expect(emittedParams?.['projectName']).toBe('Project Alpha');
+        expect(emittedParams?.['projectPath']).toBe(alphaDir);
+
+        await waitForCondition(() => receivedResults.some((r) => r.jobId === emittedClaim.jobId));
+        const res1 = receivedResults.find((r) => r.jobId === emittedClaim.jobId)!;
+        expect(res1.ok).toBe(true);
+        // Matched Project Alpha on the worker (NOT recent Beta!)
+        const workerAlphaSess = workerDaemon.sink.listSessions().find((s) => s.title === 'Owner Delegate Task');
+        expect(workerAlphaSess?.projectId).toBe(workerProjAlpha.id);
+
+        // 2. Match by projectId when path/name differ
+        sendMeshExecutionFrame(ownerCluster.group, {
+          kind: 'job.claim',
+          jobId: 'cjob_by_id',
+          sessionId: 'os_1',
+          ownerNodeId: 'owner-proj-node',
+          workerNodeId: 'worker-proj-node',
+          fencingEpoch: 1,
+          leaseTtlMs: 30_000,
+          method: 'delegate.spawn',
+          params: {
+            projectId: workerProjAlpha.id,
+            projectPath: '/nonexistent/owner/path',
+            projectName: 'Nonexistent Name',
+            title: 'Matched By ID',
+            prompt: 'id-task',
+          },
+          issuedAt: Date.now(),
+        }, 'worker-proj-node');
+        await waitForCondition(() => receivedResults.some((r) => r.jobId === 'cjob_by_id'));
+        expect(receivedResults.find((r) => r.jobId === 'cjob_by_id')?.ok).toBe(true);
+        expect(workerDaemon.sink.listSessions().find((s) => s.title === 'Matched By ID')?.projectId).toBe(workerProjAlpha.id);
+
+        // 3. Match by projectName when id and path differ
+        sendMeshExecutionFrame(ownerCluster.group, {
+          kind: 'job.claim',
+          jobId: 'cjob_by_name',
+          sessionId: 'os_2',
+          ownerNodeId: 'owner-proj-node',
+          workerNodeId: 'worker-proj-node',
+          fencingEpoch: 1,
+          leaseTtlMs: 30_000,
+          method: 'delegate.spawn',
+          params: {
+            projectId: 'proj_other_machine',
+            projectPath: '/other/machine/alpha',
+            projectName: 'Project Alpha',
+            title: 'Matched By Name',
+            prompt: 'name-task',
+          },
+          issuedAt: Date.now(),
+        }, 'worker-proj-node');
+        await waitForCondition(() => receivedResults.some((r) => r.jobId === 'cjob_by_name'));
+        expect(receivedResults.find((r) => r.jobId === 'cjob_by_name')?.ok).toBe(true);
+        expect(workerDaemon.sink.listSessions().find((s) => s.title === 'Matched By Name')?.projectId).toBe(workerProjAlpha.id);
+
+        // 4. Multi-project worker with NO match MUST fail closed (never silently fall back to recent Beta!)
+        sendMeshExecutionFrame(ownerCluster.group, {
+          kind: 'job.claim',
+          jobId: 'cjob_unmatched',
+          sessionId: 'os_3',
+          ownerNodeId: 'owner-proj-node',
+          workerNodeId: 'worker-proj-node',
+          fencingEpoch: 1,
+          leaseTtlMs: 30_000,
+          method: 'delegate.spawn',
+          params: {
+            projectId: 'proj_unknown',
+            projectPath: '/unknown/repo',
+            projectName: 'Unknown Repo',
+            title: 'Should Fail Closed',
+            prompt: 'unmatched-task',
+          },
+          issuedAt: Date.now(),
+        }, 'worker-proj-node');
+        await waitForCondition(() => receivedResults.some((r) => r.jobId === 'cjob_unmatched'));
+        const unmatchedRes = receivedResults.find((r) => r.jobId === 'cjob_unmatched')!;
+        expect(unmatchedRes.ok).toBe(false);
+        expect(unmatchedRes.error).toContain('none of the worker\'s 2 registered projects match');
+        expect(workerDaemon.sink.listSessions().some((s) => s.title === 'Should Fail Closed')).toBe(false);
+
+        // 5. Multi-project worker with omitted project identity MUST also fail closed
+        sendMeshExecutionFrame(ownerCluster.group, {
+          kind: 'job.claim',
+          jobId: 'cjob_omitted_multi',
+          sessionId: 'os_4',
+          ownerNodeId: 'owner-proj-node',
+          workerNodeId: 'worker-proj-node',
+          fencingEpoch: 1,
+          leaseTtlMs: 30_000,
+          method: 'delegate.spawn',
+          params: {
+            title: 'Should Fail Omitted Multi',
+            prompt: 'omitted-task',
+          },
+          issuedAt: Date.now(),
+        }, 'worker-proj-node');
+        await waitForCondition(() => receivedResults.some((r) => r.jobId === 'cjob_omitted_multi'));
+        const omittedRes = receivedResults.find((r) => r.jobId === 'cjob_omitted_multi')!;
+        expect(omittedRes.ok).toBe(false);
+        expect(omittedRes.error).toContain('omitted project identity');
+      } finally {
+        unsubClaimSpy();
+        unsubResultSpy();
+        ownerBridges.dispose();
+        workerBridges.dispose();
+      }
+    } finally {
+      await workerCluster.dispose();
+      await ownerCluster.dispose();
+      await workerDaemon.stop();
+      await ownerDaemon.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('spawnDelegatedSession enforces depth (3) and concurrency (8) caps BEFORE attempting remote cluster placement', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-delegate-caps-before-remote-'));
+    const projDir = join(dir, 'repo');
+    mkdirSync(projDir, { recursive: true });
+
+    const releaseBlockers: Array<() => void> = [];
+    const capabilities = {
+      streaming: true,
+      tools: false,
+      steer: false,
+      rollback: false,
+      usageProbe: false,
+    };
+    const blockingDriver: AgentDriver = {
+      id: 'native',
+      displayName: 'Blocking Test Driver',
+      capabilities,
+      async probeStatus() {
+        return { id: 'native', displayName: 'Blocking Test Driver', installed: true, authenticated: true, models: ['stub'], capabilities };
+      },
+      async startSession(opts) {
+        return {
+          driverId: 'native',
+          sessionId: opts.sessionId,
+          async sendTurn(prompt, callbacks, signal) {
+            if (prompt.includes('HOLD_OPEN')) {
+              await new Promise<void>((resolve) => {
+                releaseBlockers.push(resolve);
+                signal?.addEventListener('abort', () => resolve(), { once: true });
+              });
+            }
+            const out = `done:${prompt}`;
+            callbacks.onDelta(out);
+            return { content: out, cancelled: false };
+          },
+          async interrupt() {},
+          async stop() {},
+        };
+      },
+    };
+
+    const daemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: dir,
+      writeDiscoveryFile: false,
+      customDrivers: [blockingDriver],
+      managedPolicy: null,
+    });
+
+    const callRpc = async <T = unknown>(
+      method: string,
+      params: Record<string, unknown>,
+    ): Promise<{ ok: boolean; result?: T; error?: string; message?: string }> => {
+      const res = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${daemon.token}` },
+        body: JSON.stringify({ method, params }),
+      });
+      return (await res.json()) as { ok: boolean; result?: T; error?: string; message?: string };
+    };
+
+    try {
+      const proj = daemon.engine.upsertProject({ name: 'Caps Repo', path: projDir });
+      const rootSess = daemon.engine.createSession({ projectId: proj.id, title: 'Root Session' });
+
+      // 1. Build a depth-3 chain: root (0) -> d1 (1) -> d2 (2) -> d3 (3)
+      const d1 = await callRpc<{ sessionId: string }>('delegate.spawn', {
+        projectId: proj.id,
+        parentSessionId: rootSess.id,
+        title: 'Depth 1',
+        prompt: 'quick-1',
+        worktree: false,
+      });
+      expect(d1.ok).toBe(true);
+      const d2 = await callRpc<{ sessionId: string }>('delegate.spawn', {
+        projectId: proj.id,
+        parentSessionId: d1.result!.sessionId,
+        title: 'Depth 2',
+        prompt: 'quick-2',
+        worktree: false,
+      });
+      expect(d2.ok).toBe(true);
+      const d3 = await callRpc<{ sessionId: string }>('delegate.spawn', {
+        projectId: proj.id,
+        parentSessionId: d2.result!.sessionId,
+        title: 'Depth 3',
+        prompt: 'quick-3',
+        worktree: false,
+      });
+      expect(d3.ok).toBe(true);
+
+      // Attempting a depth-4 remote placement MUST fail with depth limit (3), NOT "mod-cluster is not enabled"!
+      const d4Remote = await callRpc('delegate.spawn', {
+        projectId: proj.id,
+        parentSessionId: d3.result!.sessionId,
+        title: 'Depth 4 Remote Bypass Attempt',
+        prompt: 'should-fail-depth',
+        targetNodeId: 'remote-gpu-worker',
+      });
+      expect(d4Remote.ok).toBe(false);
+      expect(d4Remote.message ?? d4Remote.error ?? '').toMatch(/Delegation depth limit \(3\) reached/i);
+
+      // 2. Saturate all 8 concurrent active subagent slots (wait for earlier quick turns to settle first)
+      await waitForCondition(() => daemon.sink.listSessions().every((s) => s.status !== 'running'));
+      for (let i = 0; i < 8; i += 1) {
+        const spawned = await callRpc<{ sessionId: string }>('delegate.spawn', {
+          projectId: proj.id,
+          parentSessionId: rootSess.id,
+          title: `Concurrent ${i + 1}`,
+          prompt: `HOLD_OPEN_${i + 1}`,
+          worktree: false,
+        });
+        expect(spawned.ok).toBe(true);
+      }
+
+      // 9th concurrent subagent with remote targetNodeId MUST fail with concurrency cap (8), NOT remote cluster error!
+      const ninthRemote = await callRpc('delegate.spawn', {
+        projectId: proj.id,
+        parentSessionId: rootSess.id,
+        title: '9th Remote Bypass Attempt',
+        prompt: 'should-fail-concurrency',
+        targetNodeId: 'remote-gpu-worker',
+      });
+      expect(ninthRemote.ok).toBe(false);
+      expect(ninthRemote.message ?? ninthRemote.error ?? '').toMatch(/Maximum concurrent subagents \(8\) reached/i);
+    } finally {
+      for (const release of releaseBlockers) release();
+      await daemon.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('workflow step timeout defaults to 600s and pauses completely while session is parked in waiting_approval (fake clock, zero sleeps)', async () => {
+    interface FakeTimerEntry {
+      readonly id: number;
+      readonly fireAt: number;
+      readonly fn: () => void;
+      cleared: boolean;
+    }
+    let fakeNow = 1_000_000;
+    let nextTimerId = 1;
+    const timers = new Map<number, FakeTimerEntry>();
+    const fakeClock: PausableTimerClock<number> = {
+      now: () => fakeNow,
+      setTimeout: (fn, ms) => {
+        const id = nextTimerId++;
+        timers.set(id, { id, fireAt: fakeNow + Math.max(0, ms), fn, cleared: false });
+        return id;
+      },
+      clearTimeout: (handle) => {
+        const entry = timers.get(handle);
+        if (entry) {
+          entry.cleared = true;
+          timers.delete(handle);
+        }
+      },
+    };
+    const advanceClock = (deltaMs: number): void => {
+      const target = fakeNow + deltaMs;
+      while (true) {
+        let next: FakeTimerEntry | undefined;
+        for (const entry of timers.values()) {
+          if (!entry.cleared && entry.fireAt <= target) {
+            if (!next || entry.fireAt < next.fireAt) next = entry;
+          }
+        }
+        if (!next) break;
+        fakeNow = next.fireAt;
+        timers.delete(next.id);
+        next.fn();
+      }
+      fakeNow = target;
+    };
+
+    // 1. Direct pausable timer check + default 600_000 ms budget check
+    expect(DEFAULT_WORKFLOW_STEP_TIMEOUT_MS).toBe(600_000);
+    let directFired = 0;
+    const directTimer = createPausableStepTimeout(1_000, () => { directFired += 1; }, fakeClock);
+    advanceClock(400);
+    expect(directFired).toBe(0);
+    expect(directTimer.getRemainingMs()).toBe(600);
+    directTimer.pause();
+    expect(directTimer.isPaused()).toBe(true);
+    // Wait 10 hours paused — MUST NOT fire!
+    advanceClock(36_000_000);
+    expect(directFired).toBe(0);
+    expect(directTimer.getRemainingMs()).toBe(600);
+    directTimer.resume();
+    expect(directTimer.isPaused()).toBe(false);
+    advanceClock(599);
+    expect(directFired).toBe(0);
+    advanceClock(1);
+    expect(directFired).toBe(1);
+    directTimer.cancel();
+
+    // 2. Full EventSink-driven approval pause/resume including concurrent approvals
+    const dir = mkdtempSync(join(tmpdir(), 'gv-wf-step-timeout-'));
+    const projDir = join(dir, 'repo');
+    mkdirSync(projDir, { recursive: true });
+    const daemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: dir,
+      writeDiscoveryFile: false,
+      customDrivers: [createStubDriver()],
+      managedPolicy: null,
+    });
+    try {
+      const proj = daemon.engine.upsertProject({ name: 'Timeout Repo', path: projDir });
+      const sess = daemon.engine.createSession({ projectId: proj.id, title: 'Workflow Step Approval Test' });
+
+      let timedOut = 0;
+      const watcher = createApprovalAwareStepTimeout({
+        sink: daemon.sink,
+        sessionId: sess.id,
+        timeoutMs: 1_000,
+        clock: fakeClock,
+        onTimeout: () => { timedOut += 1; },
+      });
+
+      // Run 300 ms of active execution -> 700 ms left
+      advanceClock(300);
+      expect(timedOut).toBe(0);
+      expect(watcher.getRemainingMs()).toBe(700);
+
+      // Two concurrent approvals requested -> timer pauses immediately
+      daemon.sink.commit([
+        {
+          sessionId: sess.id,
+          event: {
+            type: 'approval.requested',
+            approval: {
+              id: 'apr_wf_1',
+              sessionId: sess.id,
+              turnId: 'turn_wf_1',
+              callId: 'call_wf_1',
+              toolName: 'exec',
+              riskClass: 'exec',
+              summary: 'First approval',
+              status: 'pending',
+              createdAt: fakeNow,
+            },
+          },
+        },
+        {
+          sessionId: sess.id,
+          event: {
+            type: 'approval.requested',
+            approval: {
+              id: 'apr_wf_2',
+              sessionId: sess.id,
+              turnId: 'turn_wf_1',
+              callId: 'call_wf_2',
+              toolName: 'write_file',
+              riskClass: 'write',
+              summary: 'Second approval',
+              status: 'pending',
+              createdAt: fakeNow,
+            },
+          },
+        },
+      ]);
+      expect(watcher.isPaused()).toBe(true);
+
+      // Human takes 20 minutes to respond to first approval -> STILL paused, ZERO budget consumed!
+      advanceClock(1_200_000);
+      expect(timedOut).toBe(0);
+      expect(watcher.getRemainingMs()).toBe(700);
+
+      // First approval resolves, second is still pending -> MUST remain paused!
+      daemon.sink.commit([{
+        sessionId: sess.id,
+        event: {
+          type: 'approval.resolved',
+          approval: {
+            id: 'apr_wf_1',
+            sessionId: sess.id,
+            turnId: 'turn_wf_1',
+            callId: 'call_wf_1',
+            toolName: 'exec',
+            riskClass: 'exec',
+            summary: 'First approval',
+            status: 'approved',
+            createdAt: fakeNow,
+            resolvedAt: fakeNow,
+          },
+        },
+      }]);
+      expect(watcher.isPaused()).toBe(true);
+      advanceClock(600_000);
+      expect(timedOut).toBe(0);
+      expect(watcher.getRemainingMs()).toBe(700);
+
+      // Second approval resolves -> timer resumes with full 700 ms remaining!
+      daemon.sink.commit([{
+        sessionId: sess.id,
+        event: {
+          type: 'approval.resolved',
+          approval: {
+            id: 'apr_wf_2',
+            sessionId: sess.id,
+            turnId: 'turn_wf_1',
+            callId: 'call_wf_2',
+            toolName: 'write_file',
+            riskClass: 'write',
+            summary: 'Second approval',
+            status: 'approved',
+            createdAt: fakeNow,
+            resolvedAt: fakeNow,
+          },
+        },
+      }]);
+      expect(watcher.isPaused()).toBe(false);
+      advanceClock(699);
+      expect(timedOut).toBe(0);
+      advanceClock(1);
+      expect(timedOut).toBe(1);
+      watcher.cancel();
+    } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });
     }

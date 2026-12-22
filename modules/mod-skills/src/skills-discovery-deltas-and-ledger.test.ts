@@ -88,7 +88,7 @@ describe('mod-skills discovery, deltas, and ledger', () => {
       // Precedence: .goodvibes/skills won over .agents/skills for release-check
       const release = found.find((s) => s.id === 'release-check');
       expect(release?.description).toBe('Project GoodVibes release checklist');
-      expect(release?.reviewState).toBe('draft');
+      expect(release?.reviewState).toBe('approved');
 
       // Even if a caller passes projectRoot directly to discoverInRoot, repo docs are still ignored
       const directRootScan = reg.discoverInRoot(projectRoot, 'workspace');
@@ -418,8 +418,8 @@ describe('mod-skills discovery, deltas, and ledger', () => {
         publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
 
-      const rpcSkill = (await rpcs.get('skills.upsert')!({ name: 'rpc-rb', body: 'RPC v1' })) as { id: string };
-      await rpcs.get('skills.upsert')!({ name: 'rpc-rb', body: 'RPC v2' });
+      const rpcSkill = (await rpcs.get('skills.upsert')!({ name: 'rpc-rb', body: 'RPC v1', reviewState: 'draft' })) as { id: string };
+      await rpcs.get('skills.upsert')!({ name: 'rpc-rb', body: 'RPC v2', reviewState: 'draft' });
       const ledgerRes = (await rpcs.get('skills.ledger')!({ skillId: rpcSkill.id, format: 'jsonl' })) as {
         entries: Array<{ entryId: string; action: string }>;
         jsonl: string;
@@ -566,10 +566,9 @@ describe('mod-skills discovery, deltas, and ledger', () => {
       expect(sharedSeen.has('deploy')).toBe(true);
       expect(reg.list().find((s) => s.id === 'deploy')?.description).toBe('Workspace v2');
       expect(reg.list().find((s) => s.id === 'deploy')?.sourceTier).toBe('workspace');
-      expect(reg.list().find((s) => s.id === 'deploy')?.reviewState).toBe('draft');
+      expect(reg.list().find((s) => s.id === 'deploy')?.reviewState).toBe('approved');
 
       // 3. skills.discoverRoots RPC with lower-tier before higher-tier also refreshes workspace skill
-      reg.setGovernance('deploy', { reviewState: 'approved', enabled: true });
       writeFileSync(
         join(wsSkills, 'deploy', 'SKILL.md'),
         '---\nname: deploy\ndescription: Workspace v3\n---\nWorkspace body v3',
@@ -588,7 +587,7 @@ describe('mod-skills discovery, deltas, and ledger', () => {
       });
       expect(reg.list().find((s) => s.id === 'deploy')?.description).toBe('Workspace v3');
       expect(reg.list().find((s) => s.id === 'deploy')?.sourceTier).toBe('workspace');
-      expect(reg.list().find((s) => s.id === 'deploy')?.reviewState).toBe('draft');
+      expect(reg.list().find((s) => s.id === 'deploy')?.reviewState).toBe('approved');
 
       // 4. Existing DB-backed skill skipped in discoverInRoot also does not poison seenIds
       reg.upsertSkill({ name: 'owner-db-skill', description: 'DB owned', body: 'DB body' });

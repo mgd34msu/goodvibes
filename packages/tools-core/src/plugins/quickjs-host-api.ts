@@ -6,6 +6,7 @@ import {
   assertPluginAllowedDomain,
   assertPluginAllowedPath,
 } from './path-domain-guard.ts';
+import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
 import {
   FORBIDDEN_DUMP_KEYS,
   readVmStringLength,
@@ -448,6 +449,8 @@ export function attachPluginHostApis(
   };
 
   const resolveAllowedWorkspaceRoot = (): string | undefined => {
+    const scoped = getActivePluginWorkspaceRoot();
+    if (scoped !== undefined) return scoped;
     const live = options.getWorkspaceRoot?.();
     if (typeof live === 'string' && live.trim().length > 0) return live.trim();
     return options.workspaceRoot;

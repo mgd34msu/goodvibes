@@ -36,6 +36,10 @@ export interface WorkflowRetryPolicy {
 
 export type WorkflowStepKind = 'prompt' | 'tool' | 'approval';
 
+export const MIN_WORKFLOW_STEP_TIMEOUT_MS = 1_000;
+export const MAX_WORKFLOW_STEP_TIMEOUT_MS = 86_400_000;
+export const DEFAULT_WORKFLOW_STEP_TIMEOUT_MS = 600_000;
+
 export interface WorkflowStepDef {
   readonly id: string;
   readonly name: string;
@@ -50,7 +54,10 @@ export interface WorkflowStepDef {
   readonly retry?: WorkflowRetryPolicy | undefined;
   readonly files?: readonly string[] | undefined;
   readonly placement?: WorkflowStepPlacement | undefined;
+  readonly timeoutMs?: number | undefined;
 }
+
+export type WorkflowStep = WorkflowStepDef;
 
 export interface WorkflowDefinition {
   readonly id: string;
@@ -253,6 +260,7 @@ export interface WorkflowStepRunContext {
   readonly priorOutputs: Readonly<Record<string, string>>;
   readonly inputs?: Readonly<Record<string, string>> | undefined;
   readonly signal?: AbortSignal | undefined;
+  readonly timeoutMs?: number | undefined;
 }
 
 export type WorkflowStepRunner = (
@@ -292,6 +300,32 @@ const MAX_RETAINED_RUNS = 500;
 const MAX_RETRY_ATTEMPTS = 5;
 const MAX_RETRY_BACKOFF_MS = 30_000;
 const MAX_WORKFLOW_PROMPT_CHARS = 262_144;
+
+export const WorkflowStepSchema = z.object({
+  id: z.string().trim().min(1),
+  name: z.string().trim().min(1),
+  kind: z.enum(['prompt', 'tool', 'approval']).optional(),
+  prompt: z.string().trim().min(1).max(MAX_WORKFLOW_PROMPT_CHARS),
+  toolName: z.string().trim().min(1).optional(),
+  toolInput: z.record(z.unknown()).optional(),
+  choices: z.array(z.string().trim().min(1)).optional(),
+  dependsOn: z.array(z.string()).optional(),
+  when: z.object({
+    stepId: z.string().min(1),
+    op: z.enum(['equals', 'contains', 'matches', 'truthy', 'failed']),
+    value: z.string().optional(),
+  }).optional(),
+  onDependencyFailure: z.enum(['skip', 'run', 'fail']).optional(),
+  retry: z.object({
+    maxAttempts: z.number().int().min(1).max(5),
+    backoffMs: z.number().int().min(0).max(30_000).optional(),
+    maxBackoffMs: z.number().int().min(0).max(30_000).optional(),
+    multiplier: z.number().min(1).max(5).optional(),
+  }).optional(),
+  files: z.array(z.string().min(1)).optional(),
+  placement: WorkflowStepPlacementSchema.optional(),
+  timeoutMs: z.number().int().min(MIN_WORKFLOW_STEP_TIMEOUT_MS).max(MAX_WORKFLOW_STEP_TIMEOUT_MS).optional(),
+});
 
 function normalizeWorkflowFilePath(raw: string): string {
   const trimmed = raw.trim();
@@ -562,6 +596,17 @@ export class WorkflowEngine {
     for (const step of def.steps) {
       if (step.prompt.length > MAX_WORKFLOW_PROMPT_CHARS) {
         throw new Error(`Workflow step "${step.id}" prompt exceeds maximum size (${MAX_WORKFLOW_PROMPT_CHARS} chars)`);
+      }
+      if (step.timeoutMs !== undefined) {
+        if (
+          !Number.isInteger(step.timeoutMs)
+          || step.timeoutMs < MIN_WORKFLOW_STEP_TIMEOUT_MS
+          || step.timeoutMs > MAX_WORKFLOW_STEP_TIMEOUT_MS
+        ) {
+          throw new Error(
+            `Workflow step "${step.id}" timeoutMs must be an integer between ${MIN_WORKFLOW_STEP_TIMEOUT_MS} and ${MAX_WORKFLOW_STEP_TIMEOUT_MS}`,
+          );
+        }
       }
       if (step.when?.op === 'matches') {
         compileSafeWorkflowRegex(step.when.value ?? '');
@@ -1522,6 +1567,7 @@ export class WorkflowEngine {
               priorOutputs: { ...outputs },
               ...(safeInputs ? { inputs: safeInputs } : {}),
               signal: controller.signal,
+              ...(effectiveStep.timeoutMs !== undefined ? { timeoutMs: effectiveStep.timeoutMs } : {}),
             };
             const localExecute = async (): Promise<string> => {
               if (kind === 'tool') {
@@ -2301,7 +2347,7 @@ export function createWorkflowsModule(
     manifest: {
       id: 'mod-workflows',
       name: 'DAG Workflows',
-      version: '4.2.3',
+      version: '4.2.4',
       kind: 'tool-pack',
       description: 'SQLite-persisted resumable parallel DAG workflows with prompt/tool/approval steps, step checkpoints, conditional branching, file-conflict serialization, and per-step retries',
       capabilities: [
@@ -2340,30 +2386,7 @@ export function createWorkflowsModule(
           id: z.string().trim().min(1),
           name: z.string().trim().min(1),
           maxConcurrency: z.number().int().min(1).max(16).optional(),
-          steps: z.array(z.object({
-            id: z.string().trim().min(1),
-            name: z.string().trim().min(1),
-            kind: z.enum(['prompt', 'tool', 'approval']).optional(),
-            prompt: z.string().trim().min(1).max(MAX_WORKFLOW_PROMPT_CHARS),
-            toolName: z.string().trim().min(1).optional(),
-            toolInput: z.record(z.unknown()).optional(),
-            choices: z.array(z.string().trim().min(1)).optional(),
-            dependsOn: z.array(z.string()).optional(),
-            when: z.object({
-              stepId: z.string().min(1),
-              op: z.enum(['equals', 'contains', 'matches', 'truthy', 'failed']),
-              value: z.string().optional(),
-            }).optional(),
-            onDependencyFailure: z.enum(['skip', 'run', 'fail']).optional(),
-            retry: z.object({
-              maxAttempts: z.number().int().min(1).max(5),
-              backoffMs: z.number().int().min(0).max(30_000).optional(),
-              maxBackoffMs: z.number().int().min(0).max(30_000).optional(),
-              multiplier: z.number().min(1).max(5).optional(),
-            }).optional(),
-            files: z.array(z.string().min(1)).optional(),
-            placement: WorkflowStepPlacementSchema.optional(),
-          })).min(1).max(MAX_WORKFLOW_STEPS),
+          steps: z.array(WorkflowStepSchema).min(1).max(MAX_WORKFLOW_STEPS),
         }),
         handler: async (p) => assertActive().define(p),
       });
@@ -2472,6 +2495,7 @@ export function createWorkflowsModule(
         inputSchema: z.object({
           runId: z.string().trim().min(1).max(128),
           workflowId: z.string().trim().min(1).max(128).optional(),
+          projectId: z.string().trim().min(1).max(128).optional(),
           stepId: z.string().trim().min(1).max(128),
           stepName: z.string().trim().min(1).max(256).optional(),
           kind: z.enum(['prompt', 'tool']).optional(),
@@ -2479,6 +2503,7 @@ export function createWorkflowsModule(
           toolName: z.string().trim().min(1).max(128).optional(),
           toolInput: z.record(z.unknown()).optional(),
           priorOutputs: z.record(z.string()).optional(),
+          timeoutMs: z.number().int().min(MIN_WORKFLOW_STEP_TIMEOUT_MS).max(MAX_WORKFLOW_STEP_TIMEOUT_MS).optional(),
           fencingEpoch: z.number().int().positive().optional(),
         }),
         handler: async (p) => {
@@ -2490,11 +2515,14 @@ export function createWorkflowsModule(
             prompt: p.prompt,
             ...(p.toolName ? { toolName: p.toolName } : {}),
             ...(p.toolInput ? { toolInput: p.toolInput } : {}),
+            ...(p.timeoutMs !== undefined ? { timeoutMs: p.timeoutMs } : {}),
           };
           const priorOutputs = p.priorOutputs ?? {};
           const stepCtx: WorkflowStepRunContext = {
             runId: p.runId,
             workflowId: p.workflowId ?? p.runId,
+            ...(p.projectId ? { projectId: p.projectId } : {}),
+            ...(p.timeoutMs !== undefined ? { timeoutMs: p.timeoutMs } : {}),
             priorOutputs,
           };
           if (stepDef.kind === 'tool') {

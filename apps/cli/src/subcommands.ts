@@ -1028,13 +1028,49 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1]) {
         return emitUsageError('Usage: goodvibes skills read <id>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.read', { id: subArgs[1] }, { autoEnable: false }));
+      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.read', { id: subArgs[1], allowUnapproved: true }, { autoEnable: false }));
+      return 0;
+    }
+    if (act === 'approve' || act === 'reject' || act === 'enable' || act === 'disable') {
+      if (!subArgs[1]) {
+        return emitUsageError(`Usage: goodvibes skills ${act} <id>`, output, out, errOut);
+      }
+      const patch =
+        act === 'approve'
+          ? { id: subArgs[1], reviewState: 'approved' }
+          : act === 'reject'
+            ? { id: subArgs[1], reviewState: 'rejected' }
+            : act === 'enable'
+              ? { id: subArgs[1], enabled: true }
+              : { id: subArgs[1], enabled: false };
+      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.governance', patch, { autoEnable: false }));
       return 0;
     }
     if (act !== undefined && act !== 'list') {
-      return emitUsageError(`Unknown skills subcommand "${act}". Usage: goodvibes skills [list|discover|read <id>]`, output, out, errOut);
+      return emitUsageError(
+        `Unknown skills subcommand "${act}". Usage: goodvibes skills [list|discover|read <id>|approve <id>|reject <id>|enable <id>|disable <id>]`,
+        output,
+        out,
+        errOut,
+      );
     }
-    printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.list', {}, { autoEnable: false }));
+    const res = await ensureModuleRpc<{
+      skills?: Array<{ id: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
+    }>(client, 'mod-skills', 'skills.list', {}, { autoEnable: false });
+    if (output === 'json' || output === 'stream-json') {
+      printVal(res);
+    } else {
+      const list = Array.isArray(res?.skills) ? res.skills : [];
+      if (list.length === 0) {
+        out('No skills discovered (run `goodvibes skills discover`).\n');
+      } else {
+        for (const s of list) {
+          const rev = sanitizeDisplayText(s.reviewState ?? 'approved');
+          const en = s.enabled === false ? 'disabled' : 'enabled';
+          out(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)}\n`);
+        }
+      }
+    }
     return 0;
   }
 

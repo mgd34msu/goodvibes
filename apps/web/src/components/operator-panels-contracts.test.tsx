@@ -129,7 +129,10 @@ const STRICT_DAEMON_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
     sessionId: z.string().min(1),
     peerId: z.string().min(1).optional(),
     targetUrl: z.string().min(1).optional(),
+    targetBearerToken: z.string().min(1).optional(),
     includeDiff: z.boolean().optional(),
+    includeGit: z.boolean().optional(),
+    scrubOnSecretFallback: z.boolean().optional(),
     version: z.union([z.literal(1), z.literal(2)]).optional(),
   }).strict(),
   'session.handoff.init': z.object({
@@ -986,7 +989,8 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     });
     const peerInput = rootEl.querySelector('input[placeholder*="Peer Link ID"]')!;
     const bundleArea = rootEl.querySelector('textarea')!;
-    const chunkCheckbox = rootEl.querySelector('input[type="checkbox"]')!;
+    const chunkLabel = rootEl.querySelectorAll('label').find((l) => (l.textContent ?? '').includes('Use chunked v2'))!;
+    const chunkCheckbox = chunkLabel.querySelector('input[type="checkbox"]')!;
     await act(async () => {
       changeInput(peerInput, 'peer-gpu-1');
       changeInput(bundleArea, '{"sourceSessionId":"sess_old","title":"T","messages":[]}');

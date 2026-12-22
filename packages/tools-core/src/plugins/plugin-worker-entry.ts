@@ -37,11 +37,26 @@ import {
   type SyncBridgeResponse,
   type WorkerToMainMessage,
 } from './plugin-worker-protocol.ts';
+import {
+  getActivePluginWorkspaceRoot,
+  normalizePluginWorkspaceRoot,
+  runWithPluginWorkspaceRoot,
+} from './workspace-context.ts';
 
 declare const self: Worker;
 
 const textDecoder = new TextDecoder();
 const activeVmCallIdStore = new AsyncLocalStorage<number>();
+const workspaceRootStack: string[] = [];
+
+function resolveWorkerWorkspaceRoot(): string | undefined {
+  const active = getActivePluginWorkspaceRoot();
+  if (active !== undefined) return active;
+  if (workspaceRootStack.length > 0) {
+    return normalizePluginWorkspaceRoot(workspaceRootStack[workspaceRootStack.length - 1]);
+  }
+  return undefined;
+}
 
 function post(msg: WorkerToMainMessage): void {
   self.postMessage(msg);
@@ -81,6 +96,8 @@ const pendingAsyncHostCalls = new Map<
   {
     readonly resolve: (value: unknown) => void;
     readonly reject: (err: Error) => void;
+    readonly parentCallId?: number | undefined;
+    readonly workspaceRoot?: string | undefined;
   }
 >();
 
@@ -107,12 +124,14 @@ function callMainSync(req: SyncBridgeOp): unknown {
   }
   const reqId = nextSyncReqId++;
   const parentCallId = activeVmCallIdStore.getStore();
+  const workspaceRoot = resolveWorkerWorkspaceRoot();
   Atomics.store(syncHeader, 0, 0);
   post({
     type: 'sync-req',
     reqId,
     req,
     ...(parentCallId !== undefined ? { parentCallId } : {}),
+    ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
   });
 
   const deadline = performance.now() + 10_000;
@@ -146,16 +165,20 @@ function callMainSync(req: SyncBridgeOp): unknown {
 function callMainAsync<T>(req: AsyncHostCallPayload): Promise<T> {
   const callId = nextAsyncCallId++;
   const parentCallId = activeVmCallIdStore.getStore();
+  const workspaceRoot = resolveWorkerWorkspaceRoot();
   return new Promise<T>((resolve, reject) => {
     pendingAsyncHostCalls.set(callId, {
       resolve: (val) => resolve(val as T),
       reject,
+      ...(parentCallId !== undefined ? { parentCallId } : {}),
+      ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
     });
     post({
       type: 'host-async-req',
       callId,
       req,
       ...(parentCallId !== undefined ? { parentCallId } : {}),
+      ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
     });
   });
 }
@@ -181,10 +204,18 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
     const pending = pendingAsyncHostCalls.get(msg.callId);
     if (!pending) return;
     pendingAsyncHostCalls.delete(msg.callId);
-    if (msg.ok) {
-      pending.resolve(msg.value);
+    const settle = (): void => {
+      if (msg.ok) {
+        pending.resolve(msg.value);
+      } else {
+        pending.reject(reconstructError(msg.error, msg.refusal));
+      }
+    };
+    const settleScoped = (): void => runWithPluginWorkspaceRoot(pending.workspaceRoot, settle);
+    if (pending.parentCallId !== undefined) {
+      activeVmCallIdStore.run(pending.parentCallId, settleScoped);
     } else {
-      pending.reject(reconstructError(msg.error, msg.refusal));
+      settleScoped();
     }
     return;
   }
@@ -599,6 +630,10 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
       ...(opts.allowedPaths !== undefined ? { allowedPaths: opts.allowedPaths } : {}),
       ...(opts.workspaceRoot !== undefined ? { workspaceRoot: opts.workspaceRoot } : {}),
       getWorkspaceRoot: () => {
+        const active = resolveWorkerWorkspaceRoot();
+        if (active !== undefined) {
+          return active;
+        }
         const res = callMainSync({ op: 'getWorkspaceRoot' });
         return typeof res === 'string' ? res : (opts.workspaceRoot ?? '');
       },
@@ -738,8 +773,22 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
     };
     // Defer execution to a clean macrotask so `self.onmessage` exits before any
     // `postMessage` or `Atomics.wait` runs inside the Worker.
+    const scopedWorkspaceRoot = normalizePluginWorkspaceRoot(call.workspaceRoot);
     setImmediate(() => {
-      void activeVmCallIdStore.run(callId, run);
+      if (scopedWorkspaceRoot !== undefined) {
+        workspaceRootStack.push(scopedWorkspaceRoot);
+      }
+      const p = activeVmCallIdStore.run(callId, () =>
+        runWithPluginWorkspaceRoot(scopedWorkspaceRoot, run),
+      );
+      if (scopedWorkspaceRoot !== undefined) {
+        void p.finally(() => {
+          const idx = workspaceRootStack.lastIndexOf(scopedWorkspaceRoot);
+          if (idx >= 0) {
+            workspaceRootStack.splice(idx, 1);
+          }
+        });
+      }
     });
   }
 };

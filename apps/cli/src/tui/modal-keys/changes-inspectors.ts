@@ -577,6 +577,48 @@ export function handleInspectorModalKey(
       });
     return;
   }
+  if (wm.resourceKind === 'skills' && focused && ev.ctrl && (ev.name === 't' || ev.name === 'a' || ev.name === 'x')) {
+    clearModalConfirm(wm);
+    const opKey = `insp:skill-gov:${focused.id}:${ev.name}`;
+    if (isModalInFlight(wm, opKey)) return;
+    const currentlyDisabled = focused.status === 'off';
+    const patch = ev.name === 't'
+      ? { id: focused.id, enabled: currentlyDisabled }
+      : ev.name === 'a'
+        ? { id: focused.id, reviewState: 'approved' as const }
+        : { id: focused.id, reviewState: 'rejected' as const };
+    const actionLabel = ev.name === 't'
+      ? (currentlyDisabled ? 'enabled' : 'disabled')
+      : ev.name === 'a'
+        ? 'approved'
+        : 'rejected';
+    const hostGen = tui.hostGen;
+    const ticket = (inspectorRefreshTicketMap.get(wm) ?? 0) + 1;
+    inspectorRefreshTicketMap.set(wm, ticket);
+    setModalInFlight(wm, opKey, true);
+    void callAutoEnableRpc(tui, 'mod-skills', 'skills.governance', patch)
+      .then(async () => {
+        if (tui.closed || tui.hostGen !== hostGen) return;
+        const fresh = await loadResourceInspector(tui, 'skills');
+        if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
+          wm.items = fresh.items;
+          const nextFiltered = filterInspectorItems(wm.items, wm.query);
+          wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
+          wm.statusNotice = `${focused.label}: ${actionLabel}`;
+          actions.renderNow();
+        }
+      })
+      .catch((err) => {
+        if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
+          wm.statusNotice = `Governance update failed: ${err instanceof Error ? err.message : String(err)}`;
+          actions.renderNow();
+        }
+      })
+      .finally(() => {
+        setModalInFlight(wm, opKey, false);
+      });
+    return;
+  }
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     clearModalConfirm(wm);
     const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
@@ -639,7 +681,7 @@ export function handleInspectorModalKey(
           setModalInFlight(wm, wfOpKey, false);
         });
     } else if (wm.resourceKind === 'skills') {
-      void callAutoEnableRpc<{ content: string }>(tui, 'mod-skills', 'skills.read', { id: focused.id })
+      void callAutoEnableRpc<{ content: string }>(tui, 'mod-skills', 'skills.read', { id: focused.id, allowUnapproved: true })
         .then((res) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
             const lines = stripAllAnsi(res.content).split(/\r?\n/).slice(0, 14);
@@ -680,7 +722,7 @@ export function handleInspectorModalKey(
         const activeProj = activeSess?.projectId
           ? st.projects.find((p) => p.id === activeSess.projectId)
           : undefined;
-        const restoreCwd = activeSess?.worktreePath ?? activeProj?.path ?? tui.cwd;
+        const restoreCwd = target.repoPath ?? activeSess?.worktreePath ?? activeProj?.path ?? tui.cwd;
         void tui.client.call('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target })
           .then(() => {
             if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(`Restored checkpoint ${target.id}`);

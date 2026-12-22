@@ -131,6 +131,17 @@ export function jsonSchemaToZod(schema: JsonSchemaObject, depth = 0): z.ZodTypeA
   }
 }
 
+export interface PluginToolInvokeContext {
+  readonly sessionId?: string | undefined;
+  readonly cwd?: string | undefined;
+  readonly workspaceRoot?: string | undefined;
+}
+
+export interface PluginPanelInvokeContext {
+  readonly sessionId?: string | undefined;
+  readonly workspaceRoot?: string | undefined;
+}
+
 export interface PluginRuntimeToolRegistration {
   readonly pluginId: string;
   readonly name: string;
@@ -140,7 +151,7 @@ export interface PluginRuntimeToolRegistration {
   readonly schema: Record<string, unknown>;
   readonly inputSchema: JsonSchemaObject;
   readonly zodSchema: z.ZodTypeAny;
-  execute(args: Record<string, unknown>): Promise<unknown>;
+  execute(args: Record<string, unknown>, toolCtx?: PluginToolInvokeContext): Promise<unknown>;
 }
 
 export interface PluginCommandInvokeContext {
@@ -367,6 +378,8 @@ export interface PluginRuntimeHostOptions {
   readonly workspaceRoot?: string | undefined;
   /** Optional live workspace root resolver (preferred over static `workspaceRoot` so project switches stay in sync). */
   readonly getWorkspaceRoot?: (() => string) | undefined;
+  /** Optional per-session workspace root resolver used when plugin tools, commands, hooks, or panels supply a `sessionId`. */
+  readonly resolveSessionWorkspaceRoot?: ((sessionId: string) => string | undefined) | undefined;
   readonly allowThirdPartyPlugins?: boolean | undefined;
   readonly allowUnverifiedTrusted?: boolean | undefined;
   /** Optional managed-policy allowlist of permitted plugin/bundle IDs (refuses all unlisted IDs when configured). */

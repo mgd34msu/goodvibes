@@ -13,7 +13,7 @@ export function createPtyModule(manager: PtyManager, options?: CreatePtyModuleOp
     manifest: {
       id: 'pty',
       name: 'Integrated Terminal (PTY)',
-      version: '4.2.3',
+      version: '4.2.4',
       kind: 'core',
       description: 'Real kernel pseudo-terminal sessions with live SIGWINCH resize embedded in WebUI, Desktop, and CLI',
       capabilities: ['pty.create', 'pty.write', 'pty.resize', 'pty.buffer', 'pty.list', 'pty.kill'],

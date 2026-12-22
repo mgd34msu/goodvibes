@@ -36,7 +36,16 @@ export interface StoredOidcConfig extends OidcSsoConfig {
   readonly workspaceIds?: readonly string[] | undefined;
 }
 
-interface RevokedUserEntry {
+export interface RevokedUserEntry {
+  readonly revokedAt: number;
+  readonly epoch: number;
+  readonly blocked?: boolean | undefined;
+  readonly unrevokedAt?: number | undefined;
+  readonly reason?: string | undefined;
+}
+
+export interface RevokedUserSummary {
+  readonly userId: string;
   readonly revokedAt: number;
   readonly epoch: number;
   readonly reason?: string | undefined;
@@ -54,6 +63,11 @@ export interface DaemonOidcAuthService {
     opts?: { readonly authSource?: 'oidc' | 'cloudflare-jwt' | undefined; readonly issuer?: string | undefined },
   ) => boolean;
   readonly revokeUserLocally: (userId: string, reason?: string) => { readonly epoch: number };
+  readonly unrevokeUserLocally: (userId: string) => {
+    readonly epoch: number;
+    readonly wasRevoked: boolean;
+    readonly unrevokedAt?: number | undefined;
+  };
 }
 
 const StoredOidcConfigSchema = z.object({
@@ -103,10 +117,41 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       const rec = v as Record<string, unknown>;
       const revokedAt = typeof rec['revokedAt'] === 'number' && Number.isFinite(rec['revokedAt']) ? rec['revokedAt'] : 0;
       const epoch = typeof rec['epoch'] === 'number' && Number.isInteger(rec['epoch']) ? rec['epoch'] : 1;
+      const blocked = typeof rec['blocked'] === 'boolean' ? rec['blocked'] : true;
+      const unrevokedAt = typeof rec['unrevokedAt'] === 'number' && Number.isFinite(rec['unrevokedAt'])
+        ? rec['unrevokedAt']
+        : undefined;
       const reason = typeof rec['reason'] === 'string' ? rec['reason'] : undefined;
-      out[k] = { revokedAt, epoch, ...(reason ? { reason } : {}) };
+      out[k] = {
+        revokedAt,
+        epoch,
+        blocked,
+        ...(unrevokedAt !== undefined ? { unrevokedAt } : {}),
+        ...(reason ? { reason } : {}),
+      };
     }
     return out;
+  };
+
+  const MAX_STATUS_REVOKED_USERS = 200;
+
+  const listBlockedRevokedUsers = (): {
+    readonly total: number;
+    readonly users: readonly RevokedUserSummary[];
+  } => {
+    const blocked = Object.entries(readRevokedUsers())
+      .filter(([, entry]) => entry.blocked !== false)
+      .map(([userId, entry]): RevokedUserSummary => ({
+        userId,
+        revokedAt: entry.revokedAt,
+        epoch: entry.epoch,
+        ...(entry.reason ? { reason: entry.reason } : {}),
+      }))
+      .sort((a, b) => (b.revokedAt - a.revokedAt) || a.userId.localeCompare(b.userId));
+    return {
+      total: blocked.length,
+      users: blocked.slice(0, MAX_STATUS_REVOKED_USERS),
+    };
   };
 
   const getOidcService = async (): Promise<{ readonly service: OidcSsoService; readonly config: StoredOidcConfig } | null> => {
@@ -155,8 +200,14 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     }
     const revoked = readRevokedUsers()[trimmed];
     if (revoked) {
-      const tokenEpoch = epoch ?? 0;
-      if (tokenEpoch <= revoked.epoch) {
+      if (revoked.blocked !== false) {
+        return false;
+      }
+      if (epoch !== undefined) {
+        if (epoch <= revoked.epoch) {
+          return false;
+        }
+      } else if (opts?.authSource !== 'cloudflare-jwt') {
         return false;
       }
     }
@@ -183,18 +234,53 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     const currentMap = readRevokedUsers();
     const prevEpoch = currentMap[trimmed]?.epoch ?? 0;
     const nextEpoch = prevEpoch + 1;
+    const nowMs = daemon.clockNow();
     const safeReason = reason ? redactLocalText(reason.trim(), daemon.secretValuesProvider()).slice(0, 256) : undefined;
     const updated: Record<string, RevokedUserEntry> = {
       ...currentMap,
       [trimmed]: {
-        revokedAt: daemon.clockNow(),
+        revokedAt: nowMs,
         epoch: nextEpoch,
+        blocked: true,
         ...(safeReason ? { reason: safeReason } : {}),
       },
     };
     daemon.sink.setSetting(OIDC_REVOKED_USERS_SETTING_KEY, updated);
     daemon.auth.revokePrincipalSessions(`user:${trimmed}`);
+    daemon.auth.invalidateAuthCache();
     return { epoch: nextEpoch };
+  };
+
+  const unrevokeUserLocally: DaemonOidcAuthService['unrevokeUserLocally'] = (userId) => {
+    const trimmed = userId.trim();
+    if (!trimmed) {
+      throw new Error('userId cannot be empty');
+    }
+    const currentMap = readRevokedUsers();
+    const existing = currentMap[trimmed];
+    if (!existing) {
+      return { epoch: 0, wasRevoked: false };
+    }
+    const wasBlocked = existing.blocked !== false;
+    const nowMs = daemon.clockNow();
+    const unrevokedAt = wasBlocked ? nowMs : (existing.unrevokedAt ?? nowMs);
+    const updated: Record<string, RevokedUserEntry> = {
+      ...currentMap,
+      [trimmed]: {
+        revokedAt: existing.revokedAt,
+        epoch: existing.epoch,
+        blocked: false,
+        unrevokedAt,
+        ...(existing.reason ? { reason: existing.reason } : {}),
+      },
+    };
+    daemon.sink.setSetting(OIDC_REVOKED_USERS_SETTING_KEY, updated);
+    daemon.auth.invalidateAuthCache();
+    return {
+      epoch: existing.epoch,
+      wasRevoked: wasBlocked,
+      unrevokedAt,
+    };
   };
 
   const propagateUserRevocationToCluster = (userId: string, reason: string): void => {
@@ -337,7 +423,21 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     const userId = verified.sub;
     const nowMs = daemon.clockNow();
     const revokedRecord = readRevokedUsers()[userId];
-    // Re-authenticated user after a prior revocation receives a fresh epoch > revoked.epoch,
+    if (revokedRecord && revokedRecord.blocked !== false) {
+      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
+      headers.append('set-cookie', clearTxCookie);
+      return withCors(
+        Response.json(
+          {
+            ok: false,
+            code: 'USER_REVOKED',
+            message: `User "${userId}" has been revoked by an administrator`,
+          },
+          { status: 403, headers },
+        ),
+      );
+    }
+    // Re-authenticated user after explicit unrevocation receives a fresh epoch > revoked.epoch,
     // UNLESS the cluster authority document carries a permanent revocation tombstone for this user.
     const cluster = daemon.live.clusterService;
     const clusterRt = daemon.live.optInRuntimes.cluster;
@@ -480,11 +580,16 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       handler: async () => {
         const cfg = readStoredConfig();
         const hasClientSecret = Boolean(daemon.secrets.get(OIDC_CLIENT_SECRET_KEY)?.trim());
+        const caller = requestPrincipalStorage.getStore();
+        const canReadRevokedList = !caller || isAdminPrincipal(caller);
+        const revoked = listBlockedRevokedUsers();
         if (!cfg) {
           return {
             configured: false,
             enabled: false,
             hasClientSecret,
+            revokedUsersCount: revoked.total,
+            ...(canReadRevokedList ? { revokedUsers: revoked.users } : {}),
           };
         }
         return {
@@ -502,7 +607,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           ...(cfg.allowedEmailDomains ? { allowedEmailDomains: cfg.allowedEmailDomains } : {}),
           ...(cfg.requireEmailVerified !== undefined ? { requireEmailVerified: cfg.requireEmailVerified } : {}),
           hasClientSecret,
-          revokedUsersCount: Object.keys(readRevokedUsers()).length,
+          revokedUsersCount: revoked.total,
+          ...(canReadRevokedList ? { revokedUsers: revoked.users } : {}),
         };
       },
     });
@@ -644,6 +750,50 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
         };
       },
     });
+
+    ctx.registerRpc({
+      method: 'auth.oidc.unrevokeUser',
+      riskClass: 'admin',
+      description: 'Restore a locally revoked OIDC/SSO user so they can sign in again while keeping prior session epochs permanently invalid',
+      inputSchema: z.object({
+        userId: z.string().trim().min(1).max(256),
+      }).strict(),
+      handler: async (p) => {
+        const caller = requestPrincipalStorage.getStore();
+        if (caller && !isAdminPrincipal(caller)) {
+          throw new Error('Forbidden: only owner or admin principals may unrevoke OIDC users');
+        }
+        const { epoch, wasRevoked, unrevokedAt } = unrevokeUserLocally(p.userId);
+        let clusterRevoked = false;
+        const cluster = daemon.live.clusterService;
+        const clusterRt = daemon.live.optInRuntimes.cluster;
+        if (cluster && clusterRt && cluster.group.getStatus().inGroup) {
+          try {
+            const doc = cluster.group.getAuthorityDocument();
+            if (doc && clusterRt.isEffectivelyRevoked(doc, 'user', p.userId)) {
+              clusterRevoked = true;
+            }
+          } catch {
+            // Non-fatal if cluster doc unavailable
+          }
+        }
+        return {
+          ok: true,
+          userId: p.userId,
+          epoch,
+          revoked: clusterRevoked,
+          localRevoked: false,
+          wasRevoked,
+          ...(unrevokedAt !== undefined ? { unrevokedAt } : {}),
+          ...(clusterRevoked
+            ? {
+                clusterRevoked: true,
+                warning: `Local revocation cleared for "${p.userId}", but cluster authority still carries an active revocation tombstone; this user remains blocked while in the cluster.`,
+              }
+            : {}),
+        };
+      },
+    });
   };
 
   const handleOidcStatus = async (req: Request, helpers: HttpRequestHelpers): Promise<Response> => {
@@ -676,5 +826,6 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     handleOidcLogout,
     isUserPrincipalActive,
     revokeUserLocally,
+    unrevokeUserLocally,
   };
 }

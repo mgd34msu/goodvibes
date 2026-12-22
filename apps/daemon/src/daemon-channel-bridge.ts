@@ -1284,11 +1284,32 @@ export function createDaemonChannelBridge(deps: {
             requiredAnyScopes: ['admin'],
           });
         } else if (ev.type === 'turn.completed') {
+          const exportCtx = buildDefaultExportRedactionContext({
+            secretValues: secretValuesProvider(),
+            profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+          });
+          const safeContent = redactExportText(ev.content, exportCtx).trim();
           dispatchScopedPush({
             title: 'GoodVibes turn completed',
-            body: ev.content.slice(0, 140) || 'Completed',
+            body: safeContent.slice(0, 140) || 'Completed',
             data: {
               kind: 'completion',
+              sessionId: ev.sessionId,
+              turnId: ev.turnId,
+            },
+            requiredAnyScopes: ['admin', 'session:read'],
+          });
+        } else if (ev.type === 'turn.failed') {
+          const exportCtx = buildDefaultExportRedactionContext({
+            secretValues: secretValuesProvider(),
+            profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+          });
+          const safeError = redactExportText(ev.error.trim(), exportCtx).trim();
+          dispatchScopedPush({
+            title: 'GoodVibes turn failed',
+            body: safeError.slice(0, 140) || 'Turn failed',
+            data: {
+              kind: 'failure',
               sessionId: ev.sessionId,
               turnId: ev.turnId,
             },

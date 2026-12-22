@@ -1,4 +1,5 @@
 import { Database } from 'bun:sqlite';
+import { spawn as spawnChildProcess } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -1249,6 +1250,65 @@ export function resolveDetachedDaemonCommand(
   return null;
 }
 
+export interface DetachedDaemonSpawnResult {
+  readonly pid?: number | undefined;
+  readonly isAlive?: (() => boolean) | undefined;
+}
+
+/** Check whether a spawned process PID is still alive (treating Linux zombies as exited). */
+export function isSpawnedPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  if (process.platform === 'linux') {
+    try {
+      const statusText = readFileSync(`/proc/${pid}/status`, 'utf8');
+      const stateMatch = /^State:\s*(\S)/m.exec(statusText);
+      if (stateMatch?.[1] === 'Z' || stateMatch?.[1] === 'X') return false;
+    } catch {
+      // If /proc is restricted/hidden, fall back to process.kill(pid, 0) liveness above
+    }
+  }
+  return true;
+}
+
+/**
+ * Spawn the shared GoodVibes daemon in its own POSIX session (`detached: true` -> `setsid`)
+ * with ignored stdio and `unref()` so terminal `SIGHUP` / `Ctrl+C` (`SIGINT`) in the launching
+ * CLI never kills the shared daemon or interrupts other attached clients.
+ */
+export function spawnDetachedSharedDaemon(
+  cmd: readonly string[],
+  options?: {
+    readonly cwd?: string | undefined;
+    readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  },
+): DetachedDaemonSpawnResult {
+  const executable = cmd[0]?.trim();
+  if (!executable) {
+    throw new Error('Detached daemon command is empty');
+  }
+  const args = cmd.slice(1);
+  let exited = false;
+  const child = spawnChildProcess(executable, args, {
+    cwd: options?.cwd ?? process.cwd(),
+    env: options?.env ? { ...options.env } : { ...process.env },
+    detached: true,
+    stdio: 'ignore',
+  });
+  child.once('exit', () => { exited = true; });
+  child.once('error', () => { exited = true; });
+  child.unref();
+  const pid = typeof child.pid === 'number' && child.pid > 0 ? child.pid : undefined;
+  return {
+    ...(pid !== undefined ? { pid } : {}),
+    isAlive: () => !exited && pid !== undefined && isSpawnedPidAlive(pid),
+  };
+}
+
 export interface BootstrappedDaemonConnection {
   readonly wsUrl: string;
   readonly token: string;
@@ -1264,11 +1324,16 @@ export async function bootstrapDaemonConnection(input: {
   readonly startDaemonImpl?: typeof startDaemon | undefined;
   readonly allowDetachedDaemonSpawn?: boolean | undefined;
   readonly detachedDaemonCommand?: readonly string[] | undefined;
+  /** Ready timeout (ms) when spawned daemon PID is unknown (default 4_000). */
   readonly detachedReadyTimeoutMs?: number | undefined;
+  /** Maximum boot wait ceiling (ms) while spawned daemon PID remains alive (default 30_000). */
+  readonly detachedBootCeilingMs?: number | undefined;
+  /** Discovery polling interval (ms) while waiting for spawned daemon readiness (default 50). */
+  readonly detachedPollIntervalMs?: number | undefined;
   readonly spawnDetachedDaemonImpl?: ((
     cmd: readonly string[],
     env: Readonly<Record<string, string | undefined>>,
-  ) => void | Promise<void>) | undefined;
+  ) => void | number | DetachedDaemonSpawnResult | Promise<void | number | DetachedDaemonSpawnResult>) | undefined;
 }): Promise<BootstrappedDaemonConnection> {
   const { standalone, sshTarget, dataDir, standaloneDaemonOptions } = input;
   const startDaemonFn = input.startDaemonImpl ?? startDaemon;
@@ -1366,22 +1431,51 @@ export async function bootstrapDaemonConnection(input: {
             GOODVIBES_HOME: effectiveDataDir,
           };
           let spawned = false;
+          let spawnedPid: number | undefined;
+          let isSpawnedAlive: (() => boolean) | null = null;
           try {
             if (input.spawnDetachedDaemonImpl) {
-              await input.spawnDetachedDaemonImpl(detachedCmd, spawnEnv);
+              const res = await input.spawnDetachedDaemonImpl(detachedCmd, spawnEnv);
+              if (typeof res === 'number' && Number.isInteger(res) && res > 0) {
+                spawnedPid = res;
+                isSpawnedAlive = () => isSpawnedPidAlive(res);
+              } else if (res && typeof res === 'object') {
+                if (typeof res.pid === 'number' && Number.isInteger(res.pid) && res.pid > 0) {
+                  spawnedPid = res.pid;
+                }
+                if (typeof res.isAlive === 'function') {
+                  isSpawnedAlive = res.isAlive;
+                } else if (spawnedPid !== undefined) {
+                  const capturedPid = spawnedPid;
+                  isSpawnedAlive = () => isSpawnedPidAlive(capturedPid);
+                }
+              }
             } else {
-              launchDetachedCommand(detachedCmd, { env: spawnEnv });
+              const launched = spawnDetachedSharedDaemon(detachedCmd, { env: spawnEnv });
+              spawnedPid = launched.pid;
+              isSpawnedAlive = launched.isAlive ?? (launched.pid !== undefined ? () => isSpawnedPidAlive(launched.pid!) : null);
             }
             spawned = true;
           } catch {
             spawned = false;
           }
           if (spawned) {
-            const readyTimeoutMs = input.detachedReadyTimeoutMs ?? 4_000;
-            const deadline = Date.now() + readyTimeoutMs;
+            const pollIntervalMs = Math.max(1, Math.floor(input.detachedPollIntervalMs ?? 50));
+            const unknownPidTimeoutMs = Math.max(0, Math.floor(input.detachedReadyTimeoutMs ?? 4_000));
+            const bootCeilingMs = Math.max(
+              0,
+              Math.floor(input.detachedBootCeilingMs ?? input.detachedReadyTimeoutMs ?? 30_000),
+            );
+            const maxWaitMs = isSpawnedAlive ? bootCeilingMs : unknownPidTimeoutMs;
+            const deadline = Date.now() + maxWaitMs;
             let discovered: DiscoveryFile | null = await readLiveDiscovery(effectiveDataDir);
             while (!discovered && Date.now() < deadline) {
-              await new Promise<void>((resolveWait) => setTimeout(resolveWait, 40));
+              if (isSpawnedAlive && !isSpawnedAlive()) {
+                // Child exited before discovery appeared; perform one final probe before falling back.
+                discovered = await readLiveDiscovery(effectiveDataDir);
+                break;
+              }
+              await new Promise<void>((resolveWait) => setTimeout(resolveWait, pollIntervalMs));
               discovered = await readLiveDiscovery(effectiveDataDir);
             }
             if (discovered) {

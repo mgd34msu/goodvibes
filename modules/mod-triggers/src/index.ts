@@ -1323,7 +1323,7 @@ export function createTriggersModule(
     manifest: {
       id: 'mod-triggers',
       name: 'Event Triggers',
-      version: '4.2.3',
+      version: '4.2.4',
       kind: 'tool-pack',
       description: 'Event-driven trigger rules with jsonpath/regex/jq extractors, stream watchers, and owner-confirmed action grants',
       capabilities: [

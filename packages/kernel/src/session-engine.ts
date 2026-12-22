@@ -228,6 +228,18 @@ export interface EnqueueOutboxEffectOptions {
 export interface SessionEngineOptions {
   readonly isSessionPaused?: ((sessionId: string) => boolean) | undefined;
   readonly isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
+  /**
+   * Hold outbox draining during startup until `startOutboxDrain()` is called (default `false`).
+   * Prevents pending turns and custom outbox effects from executing before hooks, opt-in modules,
+   * plugins, and MCP servers finish initializing.
+   */
+  readonly deferOutboxDrain?: boolean | undefined;
+  /**
+   * When `true`, skip claiming or dead-lettering pending outbox rows whose `kind` currently has no
+   * registered handler (defaults to `options?.deferOutboxDrain ?? false`). Prevents disabled opt-in
+   * modules' queued effects from burning retry attempts into the dead-letter queue.
+   */
+  readonly skipUnregisteredOutboxKinds?: boolean | undefined;
 }
 
 export class SessionEngine {
@@ -319,6 +331,8 @@ export class SessionEngine {
   private outboxRetryBaseMs = 250;
   private outboxRetryMaxMs = 15_000;
   private outboxRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private bootDrainDeferred: boolean;
+  private readonly skipUnregisteredOutboxKinds: boolean;
   private disposed = false;
 
   constructor(sink: EventSink, policy?: PolicyGate, options?: SessionEngineOptions) {
@@ -326,6 +340,8 @@ export class SessionEngine {
     this.policy = policy ?? new PolicyGate();
     this.isSessionPaused = options?.isSessionPaused;
     this.isSessionTerminated = options?.isSessionTerminated;
+    this.bootDrainDeferred = options?.deferOutboxDrain === true;
+    this.skipUnregisteredOutboxKinds = options?.skipUnregisteredOutboxKinds ?? this.bootDrainDeferred;
   }
 
   /** Dynamically wire or clear the predicate indicating whether a session is paused (e.g. via `fleet.pause`). */
@@ -2168,7 +2184,9 @@ export class SessionEngine {
       replayClass: opts?.replayClass ?? ('process_bound' as const),
     };
     this.outboxHandlers.set(normalized, entry);
-    void this.drainOutbox();
+    if (!this.bootDrainDeferred) {
+      void this.drainOutbox();
+    }
     return () => {
       if (this.outboxHandlers.get(normalized) === entry) {
         this.outboxHandlers.delete(normalized);
@@ -2179,6 +2197,28 @@ export class SessionEngine {
   /** Unregister a previously registered custom outbox effect handler. */
   unregisterOutboxHandler(kind: string): boolean {
     return this.outboxHandlers.delete(kind.trim());
+  }
+
+  /** Return true when a handler (or built-in `turnExecutor` for `run_turn`) is currently registered for `kind`. */
+  hasOutboxHandler(kind: string): boolean {
+    const normalized = kind.trim();
+    if (!normalized) return false;
+    if (normalized === 'run_turn') return Boolean(this.turnExecutor);
+    return this.outboxHandlers.has(normalized);
+  }
+
+  /** Return true while startup outbox draining is still held by `deferOutboxDrain`. */
+  isOutboxDrainDeferred(): boolean {
+    return this.bootDrainDeferred;
+  }
+
+  /**
+   * Lift the startup outbox drain hold (when constructed with `deferOutboxDrain: true`)
+   * and trigger an immediate drain of claimable pending outbox rows.
+   */
+  startOutboxDrain(): Promise<void> {
+    this.bootDrainDeferred = false;
+    return this.drainOutbox();
   }
 
   /** Enqueue a durable outbox side effect and wake the EffectWorker. */
@@ -2228,13 +2268,37 @@ export class SessionEngine {
     return ok;
   }
 
+  private computeOutboxExcludeKinds(): readonly string[] | undefined {
+    if (!this.skipUnregisteredOutboxKinds) {
+      return this.turnExecutor ? undefined : ['run_turn'];
+    }
+    const excluded = new Set<string>();
+    if (!this.turnExecutor) {
+      excluded.add('run_turn');
+    }
+    try {
+      const pendingKinds = this.sink.db
+        .query<{ kind: string }, []>("SELECT DISTINCT kind FROM outbox WHERE status = 'pending'")
+        .all();
+      for (const { kind } of pendingKinds) {
+        if (!this.hasOutboxHandler(kind)) {
+          excluded.add(kind);
+        }
+      }
+    } catch {
+      // Ignore if DB is closing; fall back to turnExecutor check above
+    }
+    return excluded.size > 0 ? [...excluded] : undefined;
+  }
+
   private scheduleNextOutboxWakeup(): void {
-    if (this.disposed || this.sink.isClosed()) return;
+    if (this.disposed || this.bootDrainDeferred || this.sink.isClosed()) return;
     // Never spin-poll when all concurrency slots are occupied; `.finally()` triggers drainOutbox() on completion
     if (this.activeRunningSlotCount() >= this.maxConcurrentEffects) return;
+    const excludeKinds = this.computeOutboxExcludeKinds();
     const delayMs = this.sink.getNextOutboxDelayMs(
       Date.now(),
-      this.turnExecutor ? undefined : { excludeKinds: ['run_turn'] },
+      excludeKinds ? { excludeKinds } : undefined,
     );
     if (delayMs === null) return;
     if (this.outboxRetryTimer) {
@@ -2255,17 +2319,19 @@ export class SessionEngine {
   }
 
   async drainOutbox(): Promise<void> {
+    if (this.bootDrainDeferred) return;
     return runDetachedFromAsyncContext(() => this.drainOutboxDetached());
   }
 
   private async drainOutboxDetached(): Promise<void> {
-    if (this.disposed || this.sink.isClosed() || this.drainingOutbox) return;
+    if (this.disposed || this.bootDrainDeferred || this.sink.isClosed() || this.drainingOutbox) return;
     this.drainingOutbox = true;
     try {
-      const claimOpts = this.turnExecutor ? undefined : { excludeKinds: ['run_turn'] as const };
-      while (!this.disposed && !this.sink.isClosed()) {
+      while (!this.disposed && !this.bootDrainDeferred && !this.sink.isClosed()) {
         const capacity = this.maxConcurrentEffects - this.activeRunningSlotCount();
         if (capacity <= 0) break;
+        const excludeKinds = this.computeOutboxExcludeKinds();
+        const claimOpts = excludeKinds ? { excludeKinds } : undefined;
         const rows = this.sink.claimPendingOutbox(capacity, Date.now(), claimOpts);
         if (rows.length === 0) break;
         for (const row of rows) {
@@ -2274,7 +2340,7 @@ export class SessionEngine {
             this.activeEffectIds.delete(row.id);
             this.approvalWaitingEffectIds.delete(row.id);
             this.approvalWaitCountsByEffectId.delete(row.id);
-            if (!this.disposed && !this.sink.isClosed()) {
+            if (!this.disposed && !this.bootDrainDeferred && !this.sink.isClosed()) {
               void this.drainOutbox();
             }
           });
@@ -2289,6 +2355,17 @@ export class SessionEngine {
   private async runCustomEffectRow(row: OutboxRow): Promise<void> {
     const registered = this.outboxHandlers.get(row.kind);
     if (!registered) {
+      if (this.skipUnregisteredOutboxKinds) {
+        // Handler was unregistered concurrently (e.g. opt-in module disabled); release claim without burning attempts or dead-lettering.
+        try {
+          this.sink.db
+            .query("UPDATE outbox SET status = 'pending', attempts = MAX(0, attempts - 1), owner_epoch = NULL WHERE id = ? AND status = 'running'")
+            .run(row.id);
+        } catch {
+          // Ignore if DB is closing
+        }
+        return;
+      }
       const errMsg = `No outbox handler registered for kind "${row.kind}"`;
       const outcome = this.sink.retryOrDeadLetterOutbox(
         row.id,

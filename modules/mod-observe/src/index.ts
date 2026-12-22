@@ -468,7 +468,7 @@ export class ObserveService {
     if (!this.disposed && this.otlp.getConfig().enabled) {
       this.otlp.enqueue(
         'traces',
-        buildOtlpTracesPayload([record], this.otlp.getConfig().serviceName, '4.2.3', redactionCtx),
+        buildOtlpTracesPayload([record], this.otlp.getConfig().serviceName, '4.2.4', redactionCtx),
       );
     }
     return record;
@@ -598,7 +598,7 @@ export class ObserveService {
   /** Export a secret-scrubbed, owner-anonymized diagnostic support bundle. */
   exportSupportBundle(note?: string): Record<string, unknown> {
     const raw = {
-      version: '4.2.3',
+      version: '4.2.4',
       generatedAt: new Date().toISOString(),
       platform: platform(),
       osRelease: release(),
@@ -614,7 +614,7 @@ export class ObserveService {
     return buildOtlpDeltaMetricsPayload(
       params,
       this.otlp.getConfig().serviceName,
-      '4.2.3',
+      '4.2.4',
       this.buildExportRedactionContext(),
     );
   }
@@ -784,7 +784,7 @@ export function createObserveModule(
     manifest: {
       id: 'mod-observe',
       name: 'Observability, OTLP & Judgment Monitors',
-      version: '4.2.3',
+      version: '4.2.4',
       kind: 'tool-pack',
       description: 'Usage/cost ledger, live OTLP metrics/traces exporter, diagnostic support bundles, and System One accuracy/drift/volume monitors',
       capabilities: [

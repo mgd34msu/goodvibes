@@ -37,6 +37,21 @@ const MOD_SKILLS_V2_PROPOSALS_DDL = `
     ON mod_skill_proposals(source_session_id, created_at DESC);
 `;
 
+const MOD_SKILLS_V3_PROMOTE_DISK_DRAFTS_SQL = `
+  UPDATE mod_skills
+  SET review_state = 'approved'
+  WHERE review_state = 'draft'
+    AND (
+      source_tier IN ('workspace', 'user', 'builtin')
+      OR (
+        source_tier IS NULL
+        AND root_dir IS NOT NULL
+        AND source_path IS NOT NULL
+        AND source_path NOT LIKE 'db://%'
+      )
+    );
+`;
+
 const SKILL_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['root_dir', 'TEXT'],
   ['source_tier', 'TEXT'],
@@ -67,6 +82,14 @@ export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_SKILLS_V2_PROPOSALS_DDL,
     up(db: Database): void {
       db.exec(MOD_SKILLS_V2_PROPOSALS_DDL);
+    },
+  },
+  {
+    version: 3,
+    name: 'mod_skills_v3_promote_disk_drafts',
+    checksumSource: MOD_SKILLS_V3_PROMOTE_DISK_DRAFTS_SQL,
+    up(db: Database): void {
+      db.exec(MOD_SKILLS_V3_PROMOTE_DISK_DRAFTS_SQL);
     },
   },
 ];

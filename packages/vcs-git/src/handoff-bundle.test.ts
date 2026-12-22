@@ -687,4 +687,77 @@ describe('vcs-git handoff-bundle', () => {
     const delSnap = await captureWorkingTreeSnapshot(numstatTruncRepo);
     expect(delSnap.secretsDetected).toBe(false);
   });
+
+  test('createGitBundle supports upstream branch-delta scoping, maxObjects cap, and hidden checkpoint refs not reachable from HEAD', async () => {
+    const root = makeTempDir('gv-handoff-scope-cp-');
+    const bareRemote = join(root, 'remote.git');
+    const srcRepo = join(root, 'src-repo');
+    const dstRepo = join(root, 'dst-repo');
+    mkdirSync(bareRemote, { recursive: true });
+    await runGit(bareRemote, ['init', '--bare', '-b', 'main']);
+
+    // Seed 6 base commits on origin/main (well over 18 git objects total)
+    mkdirSync(srcRepo, { recursive: true });
+    await initRepo(srcRepo);
+    await runGit(srcRepo, ['remote', 'add', 'origin', bareRemote]);
+    for (let i = 1; i <= 5; i += 1) {
+      writeFileSync(join(srcRepo, `base-${i}.txt`), `base file ${i}\n`, 'utf8');
+      await runGit(srcRepo, ['add', `base-${i}.txt`]);
+      await runGit(srcRepo, ['commit', '-m', `base commit ${i}`]);
+    }
+    await runGit(srcRepo, ['push', '-u', 'origin', 'main']);
+    const upstreamSha = await runGit(srcRepo, ['rev-parse', 'HEAD']);
+
+    // Clone origin into destination repo so dstRepo shares the upstream base
+    await runGit(root, ['clone', bareRemote, dstRepo]);
+
+    // Create 1 local feature commit ahead of origin/main
+    writeFileSync(join(srcRepo, 'delta.txt'), 'delta feature\n', 'utf8');
+    await runGit(srcRepo, ['add', 'delta.txt']);
+    await runGit(srcRepo, ['commit', '-m', 'feature ahead of upstream']);
+    const featureHead = await runGit(srcRepo, ['rev-parse', 'HEAD']);
+
+    // Without scoping, maxObjects=8 fails closed on full history (6+ commits -> ~20 objects)
+    await expect(
+      createGitBundle(srcRepo, {
+        outFile: join(root, 'unscoped.bundle'),
+        revRange: 'HEAD',
+        maxObjects: 8,
+      }),
+    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
+
+    // With scopeToUpstream: true, only the 1-commit delta (3 objects) is scanned and bundled!
+    const scopedPath = join(root, 'scoped.bundle');
+    const scopedRes = await createGitBundle(srcRepo, {
+      outFile: scopedPath,
+      revRange: 'HEAD',
+      scopeToUpstream: true,
+      maxObjects: 8,
+    });
+    expect(scopedRes.baseSha).toBe(upstreamSha);
+    expect(scopedRes.headSha).toBe(featureHead);
+    expect(scopedRes.scopedRevRange).toEqual([`${upstreamSha}..HEAD`]);
+    const importedDelta = await importGitBundle(dstRepo, scopedPath, 'scoped-delta', {
+      expectedSha256: scopedRes.bundleSha256,
+    });
+    expect(importedDelta.headSha).toBe(featureHead);
+
+    // Create a hidden checkpoint ref whose commit is NOT an ancestor of HEAD (snapshot commit off HEAD)
+    const cpTree = await runGit(srcRepo, ['rev-parse', 'HEAD^{tree}']);
+    const cpSha = await runGit(srcRepo, ['commit-tree', cpTree, '-p', featureHead, '-m', 'hidden checkpoint snapshot']);
+    const cpRef = 'refs/goodvibes/checkpoints/sess_test/cp_hidden_1';
+    await runGit(srcRepo, ['update-ref', cpRef, cpSha]);
+
+    const cpBundlePath = join(root, 'with-checkpoint.bundle');
+    const cpBundle = await createGitBundle(srcRepo, {
+      outFile: cpBundlePath,
+      revRange: ['HEAD', cpRef],
+    });
+    const importedWithCp = await importGitBundle(dstRepo, cpBundlePath, 'with-cp', {
+      expectedSha256: cpBundle.bundleSha256,
+    });
+    expect(importedWithCp.refs.some((r) => r.sha === cpSha)).toBe(true);
+    // Destination repo can now resolve the hidden checkpoint commit!
+    expect(await runGit(dstRepo, ['rev-parse', '--verify', `${cpSha}^{commit}`])).toBe(cpSha);
+  });
 });

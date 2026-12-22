@@ -154,7 +154,7 @@ describe('+ /fixes', () => {
       const admitB = await nodeA.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B',
-        candidateVersion: '4.2.3',
+        candidateVersion: '4.2.4',
         candidatePublicKeys: {
           identityPublicPem: keysB.identityPublicPem,
           agreementPublicPem: keysB.agreementPublicPem,
@@ -300,7 +300,7 @@ describe('+ /fixes', () => {
       const admitB = await nodeA.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B',
-        candidateVersion: '4.2.3',
+        candidateVersion: '4.2.4',
         candidatePublicKeys: {
           identityPublicPem: keysB.identityPublicPem,
           agreementPublicPem: keysB.agreementPublicPem,
@@ -445,7 +445,7 @@ describe('+ /fixes', () => {
       const admitB = await nodeA.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B',
-        candidateVersion: '4.2.3',
+        candidateVersion: '4.2.4',
         candidatePublicKeys: {
           identityPublicPem: keysB.identityPublicPem,
           agreementPublicPem: keysB.agreementPublicPem,
@@ -458,7 +458,7 @@ describe('+ /fixes', () => {
       const admitC = await nodeA.admitMember({
         candidateNodeId: 'node-c',
         candidateLabel: 'C',
-        candidateVersion: '4.2.3',
+        candidateVersion: '4.2.4',
         candidatePublicKeys: {
           identityPublicPem: keysC.identityPublicPem,
           agreementPublicPem: keysC.agreementPublicPem,
@@ -601,7 +601,7 @@ describe('+ /fixes', () => {
       const admitB = await nodeA.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B',
-        candidateVersion: '4.2.3',
+        candidateVersion: '4.2.4',
         candidatePublicKeys: {
           identityPublicPem: keysB.identityPublicPem,
           agreementPublicPem: keysB.agreementPublicPem,
@@ -741,7 +741,7 @@ describe('+ /fixes', () => {
         const admitB = await initialA.admitMember({
           candidateNodeId: 'node-b',
           candidateLabel: 'B',
-          candidateVersion: '4.2.3',
+          candidateVersion: '4.2.4',
           candidatePublicKeys: {
             identityPublicPem: keysB.identityPublicPem,
             agreementPublicPem: keysB.agreementPublicPem,
@@ -823,7 +823,7 @@ describe('+ /fixes', () => {
       const admitB = await nodeA.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B',
-        candidateVersion: '4.2.3',
+        candidateVersion: '4.2.4',
         candidatePublicKeys: {
           identityPublicPem: keysB.identityPublicPem,
           agreementPublicPem: keysB.agreementPublicPem,
@@ -1113,7 +1113,7 @@ describe('+ /fixes', () => {
         const admit = await host.admitMember({
           candidateNodeId: 'node-joiner',
           candidateLabel: 'Joiner',
-          candidateVersion: '4.2.3',
+          candidateVersion: '4.2.4',
           candidatePublicKeys: {
             identityPublicPem: keysJoiner.identityPublicPem,
             agreementPublicPem: keysJoiner.agreementPublicPem,

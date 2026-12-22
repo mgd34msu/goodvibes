@@ -48,6 +48,7 @@ export {
   type PluginHookRunResult,
   type PluginHostEventListener,
   type PluginPanelActionResult,
+  type PluginPanelInvokeContext,
   type PluginPanelRenderResult,
   type PluginRuntimeChannelRegistration,
   type PluginRuntimeCommandRegistration,
@@ -64,6 +65,12 @@ export {
   type PluginRuntimeUiNotification,
   type PluginRuntimeUiPromptRequest,
   type PluginRuntimeVirtualModelRegistration,
+  type PluginToolInvokeContext,
 } from './schema-zod.ts';
 
 export { PluginRuntimeHost } from './host.ts';
+export {
+  getActivePluginWorkspaceRoot,
+  normalizePluginWorkspaceRoot,
+  runWithPluginWorkspaceRoot,
+} from './workspace-context.ts';

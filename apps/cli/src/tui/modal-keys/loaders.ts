@@ -254,19 +254,44 @@ export async function loadResourceInspector(
       };
     }
     case 'skills': {
-      const res = await callAutoEnableRpc<{ skills?: Array<{ id: string; name: string; description: string }> }>(tui, 'mod-skills', 'skills.list', {}).catch(() => ({ skills: [] }));
+      const res = await callAutoEnableRpc<{
+        skills?: Array<{
+          id: string;
+          name: string;
+          description: string;
+          enabled?: boolean;
+          reviewState?: 'draft' | 'approved' | 'rejected';
+          sourceTier?: string;
+        }>;
+      }>(tui, 'mod-skills', 'skills.list', {}).catch(() => ({ skills: [] }));
       const list = Array.isArray(res?.skills) ? res.skills : [];
       return {
         title: 'Workspace Skills',
         emptyMessage: 'No SKILL.md packages discovered. Press Ctrl+R to discover or run /skills discover.',
         primaryHint: 'read skill',
-        items: list.map((s) => ({
-          id: s.id,
-          label: s.name,
-          desc: s.id,
-          status: 'ok' as const,
-          detailLines: [s.description || 'Workspace SKILL.md package', '', `ID: ${s.id}`, 'Press Enter to read full SKILL.md instructions.'],
-        })),
+        items: list.map((s) => {
+          const reviewState = s.reviewState ?? 'approved';
+          const enabled = s.enabled !== false;
+          const itemStatus: 'ok' | 'off' | 'warn' = !enabled
+            ? 'off'
+            : reviewState === 'approved'
+              ? 'ok'
+              : 'warn';
+          return {
+            id: s.id,
+            label: s.name,
+            desc: `${s.id} [${reviewState}, ${enabled ? 'enabled' : 'disabled'}]`,
+            right: enabled ? reviewState : `${reviewState}, off`,
+            status: itemStatus,
+            detailLines: [
+              s.description || 'Workspace SKILL.md package',
+              '',
+              `ID: ${s.id}`,
+              `Status: ${reviewState} · ${enabled ? 'enabled' : 'disabled'}${s.sourceTier ? ` · ${s.sourceTier}` : ''}`,
+              'Enter: read · Ctrl+T: toggle on/off · Ctrl+A: approve · Ctrl+X: reject',
+            ],
+          };
+        }),
       };
     }
     case 'hooks': {

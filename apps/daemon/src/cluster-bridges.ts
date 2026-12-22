@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
 import {
   DriverIdSchema,
   unrefTimer,
@@ -192,6 +193,64 @@ function toClusterManagedPolicy(daemon: Pick<DaemonContext, 'managedPolicy'>): C
 
 function isClusterNodeAwake(node: ClusterNodeRecord): boolean {
   return node.online && !node.draining && node.powerState === 'awake';
+}
+
+function resolveWorkerProjectForClusterJob(
+  daemon: ClusterBridgeDaemonPort,
+  identity: {
+    readonly projectId?: string | undefined;
+    readonly projectPath?: string | undefined;
+    readonly projectName?: string | undefined;
+  },
+  contextLabel: string,
+): { readonly id: string; readonly name: string; readonly path: string } {
+  const projects = daemon.sink.listProjects();
+  if (projects.length === 0) {
+    return daemon.resolveTargetProject(identity.projectId, contextLabel);
+  }
+  const wantId = identity.projectId?.trim() || undefined;
+  const wantPath = identity.projectPath?.trim() ? resolve(identity.projectPath.trim()) : undefined;
+  const wantName = identity.projectName?.trim() || undefined;
+  const hasIdentity = Boolean(wantId || wantPath || wantName);
+
+  // 1. Exact projectId match
+  if (wantId) {
+    const byId = projects.find((p) => p.id === wantId);
+    if (byId) return byId;
+  }
+  // 2. Normalized projectPath match
+  if (wantPath) {
+    const byPath = projects.find((p) => resolve(p.path) === wantPath);
+    if (byPath) return byPath;
+  }
+  // 3. Exact projectName match (fail closed if ambiguous across multiple local projects)
+  if (wantName) {
+    const byName = projects.filter((p) => p.name === wantName);
+    if (byName.length === 1) return byName[0]!;
+    if (byName.length > 1) {
+      throw new Error(
+        `Cannot ${contextLabel}: multiple worker projects match claimed projectName "${wantName}"; specify a matching projectId or projectPath`,
+      );
+    }
+  }
+  // 4. Single-project worker succeeds cleanly (including backward compatibility when an older owner omits project fields)
+  if (projects.length === 1) {
+    return projects[0]!;
+  }
+  // 5. Multi-project worker with no matching project -> fail closed (never fall back to most recently updated session's project)
+  if (hasIdentity) {
+    const described = [
+      wantId ? `projectId="${wantId}"` : null,
+      wantPath ? `projectPath="${wantPath}"` : null,
+      wantName ? `projectName="${wantName}"` : null,
+    ].filter(Boolean).join(', ');
+    throw new Error(
+      `Cannot ${contextLabel}: none of the worker's ${projects.length} registered projects match claimed project identity (${described})`,
+    );
+  }
+  throw new Error(
+    `Cannot ${contextLabel}: worker has ${projects.length} registered projects and claimed job omitted project identity (projectId/projectPath/projectName)`,
+  );
 }
 
 export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonPort): DaemonClusterBridges {
@@ -760,6 +819,12 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         const rawProjectId = typeof paramsRec['projectId'] === 'string' && paramsRec['projectId'].trim()
           ? paramsRec['projectId'].trim()
           : undefined;
+        const rawProjectPath = typeof paramsRec['projectPath'] === 'string' && paramsRec['projectPath'].trim()
+          ? paramsRec['projectPath'].trim()
+          : undefined;
+        const rawProjectName = typeof paramsRec['projectName'] === 'string' && paramsRec['projectName'].trim()
+          ? paramsRec['projectName'].trim()
+          : undefined;
         const rawDriver = typeof paramsRec['driverId'] === 'string' && paramsRec['driverId'].trim()
           ? paramsRec['driverId'].trim()
           : undefined;
@@ -792,7 +857,11 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
           workerPolicy: toClusterManagedPolicy(daemon),
         });
 
-        const project = daemon.resolveTargetProject(rawProjectId, `execute remote cluster job "${frame.jobId}"`);
+        const project = resolveWorkerProjectForClusterJob(
+          daemon,
+          { projectId: rawProjectId, projectPath: rawProjectPath, projectName: rawProjectName },
+          `execute remote cluster job "${frame.jobId}"`,
+        );
         const safeTitle = redactLocalText(rawTitle, daemon.secretValuesProvider());
         const localSess = daemon.engine.createSession({
           projectId: project.id,
@@ -849,8 +918,27 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       }
 
       if (frame.method === 'workflows.executeStep') {
+        const rawWfProjectId = typeof paramsRec['projectId'] === 'string' && paramsRec['projectId'].trim()
+          ? paramsRec['projectId'].trim()
+          : undefined;
+        const rawWfProjectPath = typeof paramsRec['projectPath'] === 'string' && paramsRec['projectPath'].trim()
+          ? paramsRec['projectPath'].trim()
+          : undefined;
+        const rawWfProjectName = typeof paramsRec['projectName'] === 'string' && paramsRec['projectName'].trim()
+          ? paramsRec['projectName'].trim()
+          : undefined;
+        const resolvedWfProject = resolveWorkerProjectForClusterJob(
+          daemon,
+          { projectId: rawWfProjectId, projectPath: rawWfProjectPath, projectName: rawWfProjectName },
+          `execute remote workflow step "${frame.jobId}"`,
+        );
+        const rawTimeoutMs =
+          typeof paramsRec['timeoutMs'] === 'number' && Number.isInteger(paramsRec['timeoutMs']) && paramsRec['timeoutMs'] > 0
+            ? paramsRec['timeoutMs']
+            : undefined;
         const invoked = await daemon.registry.invoke('workflows.executeStep', {
           runId: typeof paramsRec['runId'] === 'string' ? paramsRec['runId'] : frame.sessionId,
+          projectId: resolvedWfProject.id,
           stepId: typeof paramsRec['stepId'] === 'string' ? paramsRec['stepId'] : frame.jobId,
           ...(typeof paramsRec['stepName'] === 'string' ? { stepName: paramsRec['stepName'] } : {}),
           ...(paramsRec['kind'] === 'prompt' || paramsRec['kind'] === 'tool' ? { kind: paramsRec['kind'] } : {}),
@@ -862,6 +950,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
           ...(paramsRec['priorOutputs'] && typeof paramsRec['priorOutputs'] === 'object' && !Array.isArray(paramsRec['priorOutputs'])
             ? { priorOutputs: paramsRec['priorOutputs'] as Record<string, string> }
             : {}),
+          ...(rawTimeoutMs !== undefined ? { timeoutMs: rawTimeoutMs } : {}),
           fencingEpoch: frame.fencingEpoch,
         });
         if (!invoked.ok) {
@@ -1200,6 +1289,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       method: 'delegate.spawn',
       params: {
         remoteSessionId,
+        projectId: project.id,
+        projectName: project.name,
+        projectPath: project.path,
         title: safeTitle,
         prompt: safePrompt,
         driverId: effectiveDriver,
@@ -1316,7 +1408,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         fencingToken: Math.max(1, minFencingToken),
       };
     },
-    executeRemoteStep: async ({ runId, step, nodeId, fencingToken, priorOutputs, signal }) => {
+    executeRemoteStep: async ({ runId, step, nodeId, fencingToken, priorOutputs, signal, context }) => {
       const daemon = getDaemon();
       const makeDisconnectError = (nId: string, token: number, msg: string): Error => {
         const Ctor = daemon.live.optInRuntimes.workflows?.RemoteWorkerDisconnectedError;
@@ -1326,6 +1418,27 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       if (!clusterService || !jobLeaseManager || !clusterRt) {
         throw makeDisconnectError(nodeId, fencingToken, 'mod-cluster is unavailable');
       }
+      let wfProject: { readonly id: string; readonly name: string; readonly path: string } | undefined;
+      try {
+        const explicitProjId = context?.projectId?.trim();
+        if (explicitProjId) {
+          wfProject = daemon.sink.listProjects().find((p) => p.id === explicitProjId)
+            ?? daemon.resolveTargetProject(explicitProjId, `dispatch remote workflow step "${step.id}"`);
+        } else {
+          const allProjects = daemon.sink.listProjects();
+          if (allProjects.length === 1) {
+            wfProject = allProjects[0];
+          }
+        }
+      } catch {
+        // Best-effort project lookup; forward context.projectId below if present
+      }
+      const wfStepProjectAndTimeoutParams = {
+        ...(wfProject?.id ?? context?.projectId ? { projectId: wfProject?.id ?? context?.projectId } : {}),
+        ...(wfProject?.name ? { projectName: wfProject.name } : {}),
+        ...(wfProject?.path ? { projectPath: wfProject.path } : {}),
+        ...(step.timeoutMs !== undefined ? { timeoutMs: step.timeoutMs } : {}),
+      };
       const jobId = `wf_${runId}_${step.id}_${fencingToken}`;
       const ownerNodeId = clusterService.group.nodeId;
       const lease = jobLeaseManager.claimJob({
@@ -1388,6 +1501,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
                 prompt: step.prompt,
                 ...(step.toolName ? { toolName: step.toolName } : {}),
                 ...(step.toolInput ? { toolInput: step.toolInput } : {}),
+                ...wfStepProjectAndTimeoutParams,
                 priorOutputs,
                 fencingEpoch: lease.fencingEpoch,
               },
@@ -1473,6 +1587,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
               prompt: step.prompt,
               ...(step.toolName ? { toolName: step.toolName } : {}),
               ...(step.toolInput ? { toolInput: step.toolInput } : {}),
+              ...wfStepProjectAndTimeoutParams,
               priorOutputs,
             },
             issuedAt: daemon.clockNow(),

@@ -39,6 +39,11 @@ import {
   type VmCallPayload,
   type WorkerToMainMessage,
 } from './plugin-worker-protocol.ts';
+import {
+  getActivePluginWorkspaceRoot,
+  normalizePluginWorkspaceRoot,
+  runWithPluginWorkspaceRoot,
+} from './workspace-context.ts';
 
 const textEncoder = new TextEncoder();
 
@@ -165,6 +170,7 @@ export async function loadLimitedPluginInWorker(
   }
   const pendingVmCalls = new Map<number, PendingVmCall>();
   const activeCallAsyncSnapshots = new Map<number, <R>(fn: () => R) => R>();
+  const activeCallWorkspaceRoots = new Map<number, string>();
 
   const postToWorker = (msg: MainToWorkerMessage): void => {
     if (disposed) return;
@@ -189,10 +195,12 @@ export async function loadLimitedPluginInWorker(
     for (const [id, pending] of [...pendingVmCalls.entries()]) {
       pendingVmCalls.delete(id);
       activeCallAsyncSnapshots.delete(id);
+      activeCallWorkspaceRoots.delete(id);
       pending.clearTimers();
       pending.reject(err);
     }
     activeCallAsyncSnapshots.clear();
+    activeCallWorkspaceRoots.clear();
     if (!alreadyDisposed) {
       try {
         worker.terminate();
@@ -218,8 +226,16 @@ export async function loadLimitedPluginInWorker(
       return Promise.reject(new Error(`Plugin "${options.pluginId}" is disposed`));
     }
     const callId = nextVmCallId++;
+    const scopedWorkspaceRoot = normalizePluginWorkspaceRoot(call.workspaceRoot ?? getActivePluginWorkspaceRoot());
+    const effectiveCall: VmCallPayload =
+      scopedWorkspaceRoot !== undefined
+        ? { ...call, workspaceRoot: scopedWorkspaceRoot }
+        : call;
     const capturedSnapshot = AsyncLocalStorage.snapshot();
     activeCallAsyncSnapshots.set(callId, (fn) => capturedSnapshot(fn));
+    if (scopedWorkspaceRoot !== undefined) {
+      activeCallWorkspaceRoots.set(callId, scopedWorkspaceRoot);
+    }
     return new Promise<unknown>((resolve, reject) => {
       let settled = false;
       let hardTimer: ReturnType<typeof setTimeout> | undefined;
@@ -227,6 +243,7 @@ export async function loadLimitedPluginInWorker(
 
       const clearTimers = (): void => {
         activeCallAsyncSnapshots.delete(callId);
+        activeCallWorkspaceRoots.delete(callId);
         if (hardTimer !== undefined) {
           clearTimeout(hardTimer);
           hardTimer = undefined;
@@ -287,7 +304,7 @@ export async function loadLimitedPluginInWorker(
       });
 
       scheduleHardWatchdog();
-      postToWorker({ type: 'vm-call', callId, call });
+      postToWorker({ type: 'vm-call', callId, call: effectiveCall });
     });
   };
 
@@ -322,6 +339,11 @@ export async function loadLimitedPluginInWorker(
           return;
         }
         case 'getWorkspaceRoot': {
+          const scoped = getActivePluginWorkspaceRoot();
+          if (scoped !== undefined) {
+            writeSyncResponse(reqId, { ok: true, value: scoped });
+            return;
+          }
           const live = options.getWorkspaceRoot?.();
           const value = typeof live === 'string' && live.trim().length > 0 ? live.trim() : (options.workspaceRoot ?? '');
           writeSyncResponse(reqId, { ok: true, value });
@@ -925,19 +947,28 @@ export async function loadLimitedPluginInWorker(
         return;
       case 'sync-req': {
         const snap = msg.parentCallId !== undefined ? activeCallAsyncSnapshots.get(msg.parentCallId) : undefined;
+        const callWs =
+          normalizePluginWorkspaceRoot(msg.workspaceRoot)
+          ?? (msg.parentCallId !== undefined ? activeCallWorkspaceRoots.get(msg.parentCallId) : undefined);
+        const exec = (): void => runWithPluginWorkspaceRoot(callWs, () => handleSyncRequest(msg.reqId, msg.req));
         if (snap) {
-          snap(() => handleSyncRequest(msg.reqId, msg.req));
+          snap(exec);
         } else {
-          handleSyncRequest(msg.reqId, msg.req);
+          exec();
         }
         return;
       }
       case 'host-async-req': {
         const snap = msg.parentCallId !== undefined ? activeCallAsyncSnapshots.get(msg.parentCallId) : undefined;
+        const callWs =
+          normalizePluginWorkspaceRoot(msg.workspaceRoot)
+          ?? (msg.parentCallId !== undefined ? activeCallWorkspaceRoots.get(msg.parentCallId) : undefined);
+        const exec = (): Promise<void> =>
+          runWithPluginWorkspaceRoot(callWs, () => handleAsyncHostCall(msg.callId, msg.req));
         if (snap) {
-          void snap(() => handleAsyncHostCall(msg.callId, msg.req));
+          void snap(exec);
         } else {
-          void handleAsyncHostCall(msg.callId, msg.req);
+          void exec();
         }
         return;
       }

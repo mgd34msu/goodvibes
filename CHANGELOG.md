@@ -8,6 +8,33 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [4.2.4] - 2026-12-21
+
+Patch release making user-placed and user-installed skills work immediately without manual approval, fixing standalone OIDC user revocation, scoping plugin file/exec APIs to the calling session's project, hardening boot-order outbox draining and detached CLI daemon startup, fixing workflow timeouts and session handoff on real repositories, fixing subdirectory/attached-repo checkpoint restores and preserved worktree discard, and wiring remaining owner UI controls.
+
+### Fixed
+
+- **User-Placed & User-Installed Skills (`modules/mod-skills`, `apps/daemon`, `apps/web`, `apps/cli`)**:
+  - Auto-approved all user-placed disk skills (`.goodvibes/skills/`, `.agents/skills/`, `~/.goodvibes/v4/skills/`, `extraRoots`), owner `skills.upsert` skills, and user-installed enabled skill bundles (`trusted` and `limited`) immediately on discovery, edit, and install, while keeping agent auto-curated proposals (`skills.proposals.*`) strictly quarantined until promoted.
+  - Added schema migration v3 promoting legacy pre-v4.2.4 disk-backed `'draft'` rows to `'approved'`, served live on-disk edits without demoting back to draft (keeping secret-literal and symlink confinement checks enforced), and added `allowUnapproved` preview support on admin `skills.read`.
+  - Wired `skills.governance` (Approve/Reject/Enable/Disable) across WebUI (`LibraryView.tsx`), CLI (`/skills`, `goodvibes skills`), and TUI Skills Inspector, plus skill delete and ledger/rollback controls in WebUI.
+- **Standalone OIDC Revocation & Multi-Project Plugin Scoping (`apps/daemon`, `packages/tools-core`, `apps/web`)**:
+  - Persisted a durable local block on `auth.oidc.revokeUser` enforced in `/api/auth/oidc/callback` (`403 USER_REVOKED`) even outside a cluster, listed revoked users in `auth.oidc.status`, and added admin `auth.oidc.unrevokeUser` + WebUI **Restore** controls in `OidcSsoControls.tsx`.
+  - Added `AsyncLocalStorage` + Bun Worker invocation-scoped `workspaceRoot` propagation across plugin tools, commands, hooks/events, gateway methods, and panel actions so multi-project plugin `api.fs.*` and `api.exec(...)` always target the calling session's project/worktree instead of the most recently updated session.
+- **Boot Order, Detached CLI Daemon & Crash Rollback (`packages/kernel`, `apps/daemon`, `apps/cli`)**:
+  - Deferred `SessionEngine` outbox draining until opt-in modules, hooks, plugins, and MCP servers finish initializing at boot, and skipped claiming outbox rows whose handler belongs to a disabled opt-in module instead of burning retries into the DLQ.
+  - Spawned the CLI's shared daemon in its own POSIX session (`detached: true`, `stdio: 'ignore'`, `unref()`) so closing a terminal or pressing `Ctrl+C` cannot stop it, and extended startup polling while the spawned PID stays alive on slow boots.
+  - Added a 30-second stability window (`scheduleHealthyBootCommit`) before clearing boot crash counters so post-boot crash loops still trigger automatic rollback.
+- **Workflows, Remote Cluster Delegation, Push & Sandbox Warnings (`modules/mod-workflows`, `apps/daemon`, `packages/tools-core`, `apps/web`, `apps/cli`)**:
+  - Switched WebUI workflow **Run** and `/workflows run` to non-blocking `workflows.start` (avoiding the 30s RPC timeout), added configurable per-step `timeoutMs` (default 10 minutes), and paused the step timeout countdown whenever a step is parked in `waiting_approval`.
+  - Enforced subagent depth (3) and concurrency (8) caps before remote cluster placement, included project identity (`projectId`, `projectName`, `projectPath`) in remote `job.claim` with fail-closed multi-project resolution on workers, added redacted `turn.failed` push notifications, and surfaced unconfined-host fallback warnings from `exec` / `bg_exec`.
+- **Session Handoff, Checkpoint Restores, Discard Worktree & Owner Controls (`packages/vcs-git`, `apps/daemon`, `apps/web`, `apps/cli`)**:
+  - Scoped handoff git secret scanning to real credentials/vault secrets (stopping OS username false positives in commit authors), lifted/streamed scan limits (250k objects / 256 MiB with upstream delta scoping), resolved subdirectory Git roots with `resolveGitRepoRoot`, bundled hidden checkpoint refs, emitted explicit warnings when git state or checkpoints are omitted, and added masked Target Bearer Token + Git/Scrub controls in `SessionOpsPanel.tsx` (rejecting empty tokens on raw Target URLs).
+  - Normalized subdirectory and attached-repo checkpoint restores across daemon RPCs, WebUI Git panel, and TUI `/checkpoints`, and fixed **Discard Preserved Worktree** after `session.delete` to actually force-remove the preserved managed worktree and branch (throwing on failure instead of reporting a no-op success).
+  - Wired remaining owner WebUI controls for Calendar RSVP & ICS import, Occasions edit & gifts, Watchers pause/resume, Payments cancel purchase window, and Cluster forget member & rotate keys.
+
+---
+
 ## [4.2.3] - 2026-12-21
 
 Patch release fixing OIDC email/domain allowlist persistence and session revocation, non-destructive worktree deletion on session delete, non-blocking approval concurrency slots, interactive subagent/workflow approvals, detached shared daemon bootstrap in CLI, WebUI guest share-link redemption, turn-bound channel reply routing, cluster mesh liveness/failover/UI, plugin capability risk floors, desktop iframe CSP tightening, and GitHub HTTPS plugin clone fallback.

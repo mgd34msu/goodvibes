@@ -292,10 +292,19 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
         label: 'Before refactor',
         createdAt: 1,
       };
+      const attachedCp: CheckpointRecord = {
+        id: 'cp-attached',
+        sessionId: 'sess-cp',
+        refName: 'refs/goodvibes/checkpoints/cp-attached',
+        commitSha: '1234567890abcdef',
+        label: 'Attached repo checkpoint',
+        repoPath: '/tmp/attached-repo',
+        createdAt: 2,
+      };
       const state: ClientRuntimeState = {
         ...createInitialClientState(),
         sessions: [sess],
-        checkpointsBySession: { 'sess-cp': [cp] },
+        checkpointsBySession: { 'sess-cp': [cp, attachedCp] },
       };
 
       const restoreCalls: Array<Record<string, unknown>> = [];
@@ -310,7 +319,10 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
         resourceKind: 'checkpoints',
         title: 'Checkpoints',
         emptyMessage: 'No checkpoints',
-        items: [{ id: 'cp-1', label: 'Before refactor', detailLines: [] }],
+        items: [
+          { id: 'cp-1', label: 'Before refactor', detailLines: [] },
+          { id: 'cp-attached', label: 'Attached repo checkpoint', detailLines: [] },
+        ],
         selectedIndex: 0,
         query: '',
       };
@@ -330,6 +342,26 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
       expect(restoreCalls[0]!['cwd']).toBe('/tmp/wt-feature-branch');
       expect((restoreCalls[0]!['checkpoint'] as CheckpointRecord).id).toBe('cp-1');
       expect(calls).toContain('closeModal');
+
+      // 1b. Attached/subdirectory checkpoint uses checkpoint.repoPath instead of forcing main worktreePath!
+      tui.activeWorkspaceModal = {
+        kind: 'inspector',
+        resourceKind: 'checkpoints',
+        title: 'Checkpoints',
+        emptyMessage: 'No checkpoints',
+        items: [
+          { id: 'cp-1', label: 'Before refactor', detailLines: [] },
+          { id: 'cp-attached', label: 'Attached repo checkpoint', detailLines: [] },
+        ],
+        selectedIndex: 1,
+        query: '',
+      };
+      handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'return' }, 'choose');
+      handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'return' }, 'choose');
+      await flushMicrotasks();
+      expect(restoreCalls.length).toBe(2);
+      expect(restoreCalls[1]!['cwd']).toBe('/tmp/attached-repo');
+      expect((restoreCalls[1]!['checkpoint'] as CheckpointRecord).id).toBe('cp-attached');
 
       // 2. Sibling bug: compaction modal Esc cancels armed restore confirmation without closing modal
       const compActions = makeStubActions();

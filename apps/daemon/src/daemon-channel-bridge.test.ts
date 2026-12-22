@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { ChannelManager } from '@goodvibes/mod-channels';
+import { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import { startDaemon } from './server.ts';
 
 function createEchoDriver(replyPrefix: string): AgentDriver {
@@ -473,6 +474,101 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
         if (savedEnv[k] === undefined) delete process.env[k];
         else process.env[k] = savedEnv[k];
       }
+    }
+  });
+
+  test('dispatches redacted scoped push notifications on turn.failed to admin and session:read devices only', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-ch-bridge-fail-push-'));
+    const projDir = join(dir, 'repo');
+    mkdirSync(projDir, { recursive: true });
+
+    const daemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: dir,
+      writeDiscoveryFile: false,
+      customDrivers: [createEchoDriver('ok')],
+      managedPolicy: null,
+    });
+
+    const callRpc = async <T = unknown>(method: string, params: Record<string, unknown>): Promise<{ ok: boolean; result?: T }> => {
+      const res = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${daemon.token}` },
+        body: JSON.stringify({ method, params }),
+      });
+      return (await res.json()) as { ok: boolean; result?: T };
+    };
+
+    const waitUntil = async (pred: () => boolean, maxTicks = 500): Promise<void> => {
+      for (let i = 0; i < maxTicks; i += 1) {
+        if (pred()) return;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      throw new Error('Timed out waiting for turn.failed push notification');
+    };
+
+    const origProtoDispatch = RemoteAccessService.prototype.dispatchPush;
+    try {
+      const proj = daemon.engine.upsertProject({ name: 'Push Repo', path: projDir });
+      const vaultSecret = 'gv_turn_failed_push_secret_99112233';
+      daemon.secrets.set('TURN_FAIL_PUSH_SECRET', vaultSecret, 'daemon-needed');
+
+      expect((await callRpc('modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
+
+      const pairDevice = async (name: string, scopes: string[]): Promise<string> => {
+        const offer = await callRpc<{ code: string }>('remote.createPairingCode', { scopes });
+        expect(offer.ok).toBe(true);
+        const redeemed = await callRpc<{ device: { id: string } }>('remote.redeemPairingCode', {
+          code: offer.result!.code,
+          deviceName: name,
+          principalId: 'owner',
+        });
+        expect(redeemed.ok).toBe(true);
+        return redeemed.result!.device.id;
+      };
+
+      const adminDevId = await pairDevice('Admin Phone', ['session:read', 'session:write', 'admin']);
+      const readerDevId = await pairDevice('Reader Tablet', ['session:read']);
+      const writeOnlyDevId = await pairDevice('WriteOnly Kiosk', ['session:write']);
+
+      const pushed: Array<{ deviceId: string; title: string; body: string; data?: Readonly<Record<string, unknown>> | undefined }> = [];
+      RemoteAccessService.prototype.dispatchPush = async function (input) {
+        pushed.push({ deviceId: input.deviceId, title: input.title, body: input.body, data: input.data });
+        return { sent: 1 };
+      } as RemoteAccessService['dispatchPush'];
+
+      const sess = daemon.engine.createSession({ projectId: proj.id, title: 'Failed Push Session' });
+      daemon.sink.commit([{
+        sessionId: sess.id,
+        event: {
+          type: 'turn.failed',
+          sessionId: sess.id,
+          turnId: 'turn_fail_push_1',
+          assistantMessageId: 'msg_fail_push_1',
+          error: `Provider HTTP 500 while calling upstream with ${vaultSecret} and trailing detail`,
+        },
+      }]);
+
+      await waitUntil(() => pushed.filter((p) => p.data?.['kind'] === 'failure').length >= 2);
+
+      const failurePushes = pushed.filter((p) => p.data?.['kind'] === 'failure');
+      expect(failurePushes.map((p) => p.deviceId).sort()).toEqual([adminDevId, readerDevId].sort());
+      expect(failurePushes.some((p) => p.deviceId === writeOnlyDevId)).toBe(false);
+      for (const fp of failurePushes) {
+        expect(fp.title).toBe('GoodVibes turn failed');
+        expect(fp.body).toContain('Provider HTTP 500');
+        expect(fp.body).not.toContain(vaultSecret);
+        expect(fp.data).toEqual({
+          kind: 'failure',
+          sessionId: sess.id,
+          turnId: 'turn_fail_push_1',
+        });
+      }
+    } finally {
+      RemoteAccessService.prototype.dispatchPush = origProtoDispatch;
+      await daemon.stop();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

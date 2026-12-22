@@ -31,6 +31,7 @@ import type {
   PluginHookRunResult,
   PluginHostEventListener,
   PluginPanelActionResult,
+  PluginPanelInvokeContext,
   PluginPanelRenderResult,
   PluginRuntimeChannelRegistration,
   PluginRuntimeCommandRegistration,
@@ -51,12 +52,14 @@ import {
   normalizeAllowedPluginsSet,
 } from './status-mappers.ts';
 import type { PluginTrustTier } from './trust.ts';
+import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
 
 export class PluginRuntimeHost {
   private readonly ecosystemDir: string;
   private readonly trustStorePath: string;
   private readonly workspaceRoot?: string | undefined;
   private readonly getWorkspaceRootFn?: (() => string) | undefined;
+  private readonly resolveSessionWorkspaceRootFn?: ((sessionId: string) => string | undefined) | undefined;
   private readonly allowThirdPartyPlugins: boolean;
   private readonly allowUnverifiedTrusted: boolean;
   private readonly allowedPluginsSet: ReadonlySet<string> | undefined;
@@ -89,6 +92,7 @@ export class PluginRuntimeHost {
     this.trustStorePath = options.trustStorePath;
     this.workspaceRoot = options.workspaceRoot;
     this.getWorkspaceRootFn = options.getWorkspaceRoot;
+    this.resolveSessionWorkspaceRootFn = options.resolveSessionWorkspaceRoot;
     this.allowThirdPartyPlugins = options.allowThirdPartyPlugins !== false;
     this.allowUnverifiedTrusted = options.allowUnverifiedTrusted === true;
     this.allowedPluginsSet = normalizeAllowedPluginsSet(options.allowedPlugins);
@@ -118,6 +122,9 @@ export class PluginRuntimeHost {
       ...(this.allowedPluginsSet !== undefined ? { allowedPluginsSet: this.allowedPluginsSet } : {}),
       ...(this.workspaceRoot !== undefined ? { workspaceRoot: this.workspaceRoot } : {}),
       ...(this.getWorkspaceRootFn !== undefined ? { getWorkspaceRootFn: this.getWorkspaceRootFn } : {}),
+      ...(this.resolveSessionWorkspaceRootFn !== undefined
+        ? { resolveSessionWorkspaceRootFn: this.resolveSessionWorkspaceRootFn }
+        : {}),
       ...(this.timeoutMs !== undefined ? { timeoutMs: this.timeoutMs } : {}),
       ...(this.uiPromptWaitTimeoutMs !== undefined ? { uiPromptWaitTimeoutMs: this.uiPromptWaitTimeoutMs } : {}),
       ...(this.memoryBytes !== undefined ? { memoryBytes: this.memoryBytes } : {}),
@@ -196,6 +203,10 @@ export class PluginRuntimeHost {
   }
 
   private resolveRawWorkspaceRoot(): string {
+    const scoped = getActivePluginWorkspaceRoot();
+    if (scoped !== undefined) {
+      return scoped;
+    }
     const live = this.getWorkspaceRootFn?.();
     if (typeof live === 'string' && live.trim().length > 0) {
       return live.trim();
@@ -403,8 +414,9 @@ export class PluginRuntimeHost {
     panelId: string,
     width = 80,
     height = 24,
+    invokeCtx?: PluginPanelInvokeContext,
   ): Promise<PluginPanelRenderResult> {
-    return renderPluginPanel(this.internalCtx, panelId, width, height);
+    return renderPluginPanel(this.internalCtx, panelId, width, height, invokeCtx);
   }
 
   /**
@@ -416,8 +428,9 @@ export class PluginRuntimeHost {
     panelId: string,
     actionId: string,
     payload?: unknown,
+    invokeCtx?: PluginPanelInvokeContext,
   ): Promise<PluginPanelActionResult> {
-    return invokePluginPanelAction(this.internalCtx, panelId, actionId, payload);
+    return invokePluginPanelAction(this.internalCtx, panelId, actionId, payload, invokeCtx);
   }
 
   listSkillBundles(): readonly ActivatedSkillBundle[] {

@@ -52,10 +52,20 @@ export type ShareRedeemOutcome =
   | { readonly ok: false; readonly needsPasscode: true; readonly message: string }
   | { readonly ok: false; readonly needsPasscode?: false | undefined; readonly message: string; readonly code?: string | undefined };
 
+export interface PreservedWorktreeSummary {
+  readonly worktreePath: string;
+  readonly branchName?: string | undefined;
+  readonly reason?: string | undefined;
+}
+
 export interface SessionDeleteRpcResult {
   readonly ok?: boolean | undefined;
   readonly worktreePreserved?: boolean | undefined;
+  readonly worktreeRemoved?: boolean | undefined;
+  readonly removedWorktreePaths?: readonly string[] | undefined;
   readonly worktreePath?: string | undefined;
+  readonly branchName?: string | undefined;
+  readonly preservedWorktrees?: readonly PreservedWorktreeSummary[] | undefined;
   readonly warning?: string | undefined;
 }
 
@@ -187,7 +197,13 @@ export async function redeemShareToken(
  */
 export function formatSessionDeleteOutcome(
   res: SessionDeleteRpcResult | null | undefined,
-): { readonly preserved: boolean; readonly message: string; readonly worktreePath?: string | undefined } {
+): {
+  readonly preserved: boolean;
+  readonly message: string;
+  readonly worktreePath?: string | undefined;
+  readonly branchName?: string | undefined;
+  readonly preservedWorktrees?: readonly PreservedWorktreeSummary[] | undefined;
+} {
   if (res?.worktreePreserved) {
     const fallback = res.worktreePath
       ? `Deleted chat session, but preserved its managed worktree at ${res.worktreePath} because it has uncommitted changes or unmerged commits.`
@@ -196,6 +212,10 @@ export function formatSessionDeleteOutcome(
       preserved: true,
       message: res.warning?.trim() || fallback,
       ...(res.worktreePath ? { worktreePath: res.worktreePath } : {}),
+      ...(res.branchName ? { branchName: res.branchName } : {}),
+      ...(res.preservedWorktrees && res.preservedWorktrees.length > 0
+        ? { preservedWorktrees: res.preservedWorktrees }
+        : {}),
     };
   }
   return { preserved: false, message: 'Deleted chat session' };
@@ -316,6 +336,8 @@ export function App() {
     readonly sessionId: string;
     readonly warning: string;
     readonly worktreePath?: string | undefined;
+    readonly branchName?: string | undefined;
+    readonly preservedWorktrees?: readonly PreservedWorktreeSummary[] | undefined;
   } | null>(null);
   const [confirmYoloPending, setConfirmYoloPending] = useState<null | 'autonomy' | 'permission-mode'>(null);
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
@@ -1730,6 +1752,8 @@ export function App() {
                     sessionId: targetId,
                     warning: outcome.message,
                     ...(outcome.worktreePath ? { worktreePath: outcome.worktreePath } : {}),
+                    ...(outcome.branchName ? { branchName: outcome.branchName } : {}),
+                    ...(outcome.preservedWorktrees ? { preservedWorktrees: outcome.preservedWorktrees } : {}),
                   });
                 }
               } catch (err) {
@@ -1754,13 +1778,40 @@ export function App() {
               setPreservedWorktreeConfirm(null);
               if (!target) return;
               const reqEpoch = hostEpochRef.current;
+              const worktreesToDiscard: readonly PreservedWorktreeSummary[] =
+                target.preservedWorktrees && target.preservedWorktrees.length > 0
+                  ? target.preservedWorktrees
+                  : target.worktreePath
+                    ? [{ worktreePath: target.worktreePath, ...(target.branchName ? { branchName: target.branchName } : {}) }]
+                    : [];
               try {
-                await callWithStepUp('session.delete', {
-                  sessionId: target.sessionId,
-                  forceDeleteWorktree: true,
-                });
-                if (hostEpochRef.current !== reqEpoch) return;
-                notify('Discarded preserved worktree', 'info');
+                if (worktreesToDiscard.length === 0) {
+                  const res = await callWithStepUp<SessionDeleteRpcResult>('session.delete', {
+                    sessionId: target.sessionId,
+                    forceDeleteWorktree: true,
+                  });
+                  if (hostEpochRef.current !== reqEpoch) return;
+                  if (res?.worktreeRemoved === true) {
+                    notify('Worktree discarded', 'info');
+                  } else {
+                    notify('Failed to discard preserved worktree: daemon did not confirm removal', 'error');
+                  }
+                  return;
+                }
+                for (const wt of worktreesToDiscard) {
+                  const res = await callWithStepUp<SessionDeleteRpcResult>('session.delete', {
+                    sessionId: target.sessionId,
+                    forceDeleteWorktree: true,
+                    worktreePath: wt.worktreePath,
+                    ...(wt.branchName ? { branchName: wt.branchName } : {}),
+                  });
+                  if (hostEpochRef.current !== reqEpoch) return;
+                  if (res?.worktreeRemoved !== true) {
+                    notify(`Failed to discard preserved worktree at ${wt.worktreePath}`, 'error');
+                    return;
+                  }
+                }
+                notify('Worktree discarded', 'info');
               } catch (err) {
                 if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
               }

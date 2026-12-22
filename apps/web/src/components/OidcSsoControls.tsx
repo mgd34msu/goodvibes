@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { KeyRound, ShieldCheck, UserX } from 'lucide-react';
+import { KeyRound, RotateCcw, ShieldCheck, UserX } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { validateDaemonWsUrl } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -7,6 +7,13 @@ import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
+
+export interface OidcRevokedUserItem {
+  readonly userId: string;
+  readonly revokedAt: number;
+  readonly epoch: number;
+  readonly reason?: string | undefined;
+}
 
 export interface OidcStatusSnapshot {
   readonly enabled?: boolean | undefined;
@@ -25,6 +32,8 @@ export interface OidcStatusSnapshot {
   readonly requireEmailVerified?: boolean | undefined;
   readonly providerName?: string | undefined;
   readonly startPath?: string | undefined;
+  readonly revokedUsersCount?: number | undefined;
+  readonly revokedUsers?: readonly OidcRevokedUserItem[] | undefined;
 }
 
 type OidcRoleValue = 'viewer' | 'participant' | 'editor' | 'admin';
@@ -150,6 +159,7 @@ export function OidcAdminPanel(props: {
   const [scopesText, setScopesText] = useState('');
   const [requireEmailVerified, setRequireEmailVerified] = useState(true);
   const [revokeUserId, setRevokeUserId] = useState('');
+  const [revokedUsers, setRevokedUsers] = useState<readonly OidcRevokedUserItem[]>([]);
   const [statusJson, setStatusJson] = useState('');
 
   const hydrateFromStatus = (res: unknown): void => {
@@ -174,6 +184,20 @@ export function OidcAdminPanel(props: {
     else if (snap.configured === true) setAllowedEmailsText('');
     if (Array.isArray(snap.scopes)) setScopesText(snap.scopes.join(', '));
     if (typeof snap.requireEmailVerified === 'boolean') setRequireEmailVerified(snap.requireEmailVerified);
+    if (Array.isArray(snap.revokedUsers)) {
+      const parsedRevoked: OidcRevokedUserItem[] = [];
+      for (const item of snap.revokedUsers) {
+        if (!item || typeof item !== 'object') continue;
+        if (typeof item.userId !== 'string' || !item.userId.trim()) continue;
+        parsedRevoked.push({
+          userId: item.userId,
+          revokedAt: typeof item.revokedAt === 'number' && Number.isFinite(item.revokedAt) ? item.revokedAt : 0,
+          epoch: typeof item.epoch === 'number' && Number.isFinite(item.epoch) ? item.epoch : 1,
+          ...(typeof item.reason === 'string' && item.reason.trim() ? { reason: item.reason } : {}),
+        });
+      }
+      setRevokedUsers(parsedRevoked);
+    }
   };
 
   const hostGuard = useHostEpoch(client, undefined, () => {
@@ -189,6 +213,7 @@ export function OidcAdminPanel(props: {
     setAllowedEmailsText('');
     setScopesText('');
     setRevokeUserId('');
+    setRevokedUsers([]);
     setStatusJson('');
   });
 
@@ -203,7 +228,11 @@ export function OidcAdminPanel(props: {
 
   const disabled = !client || !connected || busy;
 
-  const run = async (fn: () => Promise<unknown>, okMsg?: string, opts?: { readonly hydrate?: boolean }): Promise<void> => {
+  const run = async (
+    fn: () => Promise<unknown>,
+    okMsg?: string,
+    opts?: { readonly hydrate?: boolean; readonly refreshStatus?: boolean },
+  ): Promise<void> => {
     if (!client || !connected || busy) return;
     const req = hostGuard.capture();
     setBusy(true);
@@ -211,8 +240,30 @@ export function OidcAdminPanel(props: {
       const res = await fn();
       if (!hostGuard.isCurrent(req)) return;
       if (opts?.hydrate) hydrateFromStatus(res);
+      if (opts?.refreshStatus) {
+        try {
+          const latestStatus = await client.call<OidcStatusSnapshot>('auth.oidc.status', {});
+          if (hostGuard.isCurrent(req)) {
+            hydrateFromStatus(latestStatus);
+          }
+        } catch {
+          // Non-fatal if status refresh fails after mutation succeeded
+        }
+      }
+      if (!hostGuard.isCurrent(req)) return;
       setStatusJson(JSON.stringify(res, null, 2).slice(0, 3000));
-      if (okMsg) onNotify?.(okMsg, 'success');
+      let warning: string | undefined;
+      if (res && typeof res === 'object' && !Array.isArray(res) && 'warning' in res) {
+        const rawWarning = (res as { readonly warning?: unknown }).warning;
+        if (typeof rawWarning === 'string' && rawWarning.trim().length > 0) {
+          warning = rawWarning;
+        }
+      }
+      if (warning) {
+        onNotify?.(warning, 'info');
+      } else if (okMsg) {
+        onNotify?.(okMsg, 'success');
+      }
     } catch (err) {
       if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {
         const msg = errMsg(err);
@@ -402,14 +453,70 @@ export function OidcAdminPanel(props: {
           type="button"
           className="gv-btn gv-btn-danger"
           disabled={disabled || !revokeUserId.trim()}
-          onClick={() => void run(
-            () => callWithStepUp('auth.oidc.revokeUser', { userId: revokeUserId.trim() }),
-            `Revoked OIDC user ${revokeUserId.trim()}`,
-          )}
+          onClick={() => {
+            const targetUserId = revokeUserId.trim();
+            if (!targetUserId) return;
+            setRevokeUserId('');
+            void run(
+              () => callWithStepUp('auth.oidc.revokeUser', { userId: targetUserId }),
+              `Revoked OIDC user ${targetUserId}`,
+              { refreshStatus: true },
+            );
+          }}
         >
           <UserX size={12} /> Revoke User
         </button>
       </div>
+      {revokedUsers.length > 0 && (
+        <div style={{ marginTop: 8 }} data-testid="oidc-revoked-users-list">
+          <div className="gv-muted" style={{ fontSize: 11, marginBottom: 4 }}>
+            Revoked OIDC Users ({revokedUsers.length})
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            {revokedUsers.map((entry) => (
+              <div
+                key={entry.userId}
+                className="gv-row-between"
+                style={{
+                  gap: 8,
+                  padding: '4px 6px',
+                  border: '1px solid var(--gv-border)',
+                  borderRadius: 4,
+                  fontSize: 12,
+                }}
+                data-testid={`oidc-revoked-user-${entry.userId}`}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <span className="gv-mono">{entry.userId}</span>
+                  {entry.reason && (
+                    <span className="gv-muted" style={{ marginLeft: 6 }}>
+                      ({entry.reason})
+                    </span>
+                  )}
+                  {entry.revokedAt > 0 && (
+                    <span className="gv-muted" style={{ marginLeft: 6, fontSize: 11 }}>
+                      revoked {new Date(entry.revokedAt).toLocaleString()}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="gv-btn"
+                  disabled={disabled}
+                  data-testid={`oidc-unrevoke-btn-${entry.userId}`}
+                  onClick={() => void run(
+                    () => callWithStepUp('auth.oidc.unrevokeUser', { userId: entry.userId }),
+                    `Restored OIDC user ${entry.userId}`,
+                    { refreshStatus: true },
+                  )}
+                >
+                  <RotateCcw size={12} /> Restore
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       {statusJson && (
         <pre className="gv-code" style={{ maxHeight: 160, overflow: 'auto', fontSize: 11, marginTop: 6 }}>{statusJson}</pre>
       )}

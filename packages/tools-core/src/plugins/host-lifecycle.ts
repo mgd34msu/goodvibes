@@ -99,6 +99,10 @@ import {
   type CapturedPluginDirectorySnapshot,
   type PluginTrustTier,
 } from './trust.ts';
+import {
+  normalizePluginWorkspaceRoot,
+  runWithPluginWorkspaceRoot,
+} from './workspace-context.ts';
 
 export interface PluginHostLifecycleContext extends PluginHostDispatchContext, HostConfinementContext {
   readonly ecosystemDir: string;
@@ -865,13 +869,18 @@ export async function performPluginReload(
               schema: tool.schema,
               inputSchema: tool.inputSchema,
               zodSchema,
-              execute: async (args) => {
+              execute: async (args, toolCtx) => {
                 if (unloadState.unloaded) {
                   throw new Error(`Plugin "${manifest.id}" is unloaded.`);
                 }
                 guard.enforce('runtime', 'register.tool');
                 guard.enforce('tools', tool.name);
-                return tool.execute(args);
+                const scopedRoot =
+                  normalizePluginWorkspaceRoot(toolCtx?.cwd ?? toolCtx?.workspaceRoot)
+                  ?? (toolCtx?.sessionId
+                    ? normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(toolCtx.sessionId))
+                    : undefined);
+                return runWithPluginWorkspaceRoot(scopedRoot, () => tool.execute(args));
               },
             };
             bridgedToolMap.set(tool, reg);
@@ -935,7 +944,15 @@ export async function performPluginReload(
                   throw new Error(`Plugin "${manifest.id}" is unloaded.`);
                 }
                 guard.enforce('runtime', 'register.command');
-                return cmd.execute(args, print, cmdCtx);
+                const rawRoot =
+                  cmdCtx && typeof cmdCtx['workspaceRoot'] === 'string'
+                    ? normalizePluginWorkspaceRoot(cmdCtx['workspaceRoot'])
+                    : cmdCtx && typeof cmdCtx['cwd'] === 'string'
+                      ? normalizePluginWorkspaceRoot(cmdCtx['cwd'])
+                      : cmdCtx && typeof cmdCtx['sessionId'] === 'string'
+                        ? normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(cmdCtx['sessionId']))
+                        : undefined;
+                return runWithPluginWorkspaceRoot(rawRoot, () => cmd.execute(args, print, cmdCtx));
               },
             };
             bridgedCommandMap.set(cmd, reg);
@@ -1008,7 +1025,22 @@ export async function performPluginReload(
                 }
                 const extraSecrets = ctx.callbacks.secretValuesProvider?.();
                 const safePayload = redactValue(payload, 'local', extraSecrets ? { secretValues: extraSecrets } : {});
-                return hook.invoke(safePayload);
+                const payloadRec =
+                  payload && typeof payload === 'object' && !Array.isArray(payload)
+                    ? (payload as Record<string, unknown>)
+                    : undefined;
+                const scopedRoot =
+                  normalizePluginWorkspaceRoot(
+                    typeof payloadRec?.['cwd'] === 'string'
+                      ? payloadRec['cwd']
+                      : typeof payloadRec?.['workspaceRoot'] === 'string'
+                        ? payloadRec['workspaceRoot']
+                        : undefined,
+                  )
+                  ?? (typeof payloadRec?.['sessionId'] === 'string'
+                    ? normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(payloadRec['sessionId']))
+                    : undefined);
+                return runWithPluginWorkspaceRoot(scopedRoot, () => hook.invoke(safePayload));
               },
             };
             bridgedHookMap.set(hook, reg);

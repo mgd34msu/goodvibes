@@ -725,10 +725,21 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({
       sessionId: z.string().min(1),
       forceDeleteWorktree: z.boolean().optional(),
+      worktreePath: z.string().trim().min(1).optional(),
+      branchName: z.string().trim().min(1).optional(),
     }),
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
+      const caller = requestPrincipalStorage.getStore();
+      if (p.worktreePath && caller && !isAdminPrincipal(caller)) {
+        throw new Error(`Forbidden: principal "${toPrincipalKey(caller)}" requires admin scope to force-discard a preserved worktree path`);
+      }
       const existingBeforeDelete = sink.getSession(p.sessionId);
+      if (p.forceDeleteWorktree === true && !existingBeforeDelete && !p.worktreePath) {
+        throw new Error(
+          `Cannot discard preserved worktree: session "${p.sessionId}" no longer exists and no worktreePath was provided`,
+        );
+      }
       const existingWorkspacesBeforeDelete = sink.listSessionWorkspaces(p.sessionId);
       const existingProject = existingBeforeDelete
         ? sink.listProjects().find((pr) => pr.id === existingBeforeDelete.projectId)
@@ -751,7 +762,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         p.sessionId,
         existingBeforeDelete,
         existingWorkspacesBeforeDelete,
-        { forceDeleteWorktree: p.forceDeleteWorktree },
+        {
+          forceDeleteWorktree: p.forceDeleteWorktree,
+          ...(p.worktreePath ? { worktreePath: p.worktreePath } : {}),
+          ...(p.branchName ? { branchName: p.branchName } : {}),
+        },
       );
       if (cleanup && cleanup.preservedWorktrees.length > 0) {
         const primary = cleanup.preservedWorktrees[0]!;
@@ -763,6 +778,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           ok: true,
           deleted: true,
           worktreePreserved: true,
+          worktreeRemoved: false,
           worktreePath: primary.worktreePath,
           ...(primary.branchName ? { branchName: primary.branchName } : {}),
           dirtyFilesCount: primary.dirtyFilesCount,
@@ -771,7 +787,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           warning,
         };
       }
-      return { ok: true, deleted: true };
+      const removedPaths = cleanup?.removedWorktreePaths ?? [];
+      return {
+        ok: true,
+        deleted: true,
+        ...(removedPaths.length > 0 ? { worktreeRemoved: true, removedWorktreePaths: removedPaths } : {}),
+      };
     }),
   });
 
@@ -1285,21 +1306,29 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         : [];
       const restoreFullGroup = groupCheckpoints.length > 1;
 
-      let cwd = primaryCwd;
+      const resolvedGroupEntries: Array<{ readonly cwd: string; readonly checkpoint: import('@goodvibes/contracts').CheckpointRecord }> = [];
+      let cwd = (await resolveGitRepoRoot(primaryCwd, { requireOsContainment: requireOs })) ?? primaryCwd;
       if (restoreFullGroup) {
         for (const gcp of groupCheckpoints) {
           const targetDir = gcp.repoPath ?? primaryCwd;
-          const canonRepo = canonicalizeWorktreePath(targetDir);
-          if (!allowedWritable.has(canonRepo)) {
+          const canonTarget = canonicalizeWorktreePath(targetDir);
+          const resolvedTargetRoot = await resolveGitRepoRoot(targetDir, { requireOsContainment: requireOs });
+          const effectiveTarget = resolvedTargetRoot ?? targetDir;
+          const canonEffective = canonicalizeWorktreePath(effectiveTarget);
+          if (!allowedWritable.has(canonTarget) && !allowedWritable.has(canonEffective)) {
             throw new Error(`Forbidden: checkpoint "${gcp.id}" repository is not a writable workspace of session "${p.sessionId}"`);
           }
+          resolvedGroupEntries.push({ cwd: effectiveTarget, checkpoint: gcp });
         }
       } else if (checkpoint.repoPath) {
         const canonRepo = canonicalizeWorktreePath(checkpoint.repoPath);
-        if (!allowedWritable.has(canonRepo)) {
+        const resolvedCpRoot = await resolveGitRepoRoot(checkpoint.repoPath, { requireOsContainment: requireOs });
+        const effectiveCp = resolvedCpRoot ?? checkpoint.repoPath;
+        const canonEffective = canonicalizeWorktreePath(effectiveCp);
+        if (!allowedWritable.has(canonRepo) && !allowedWritable.has(canonEffective)) {
           throw new Error(`Forbidden: checkpoint "${p.checkpointId}" repository is not a writable workspace of session "${p.sessionId}"`);
         }
-        cwd = checkpoint.repoPath;
+        cwd = effectiveCp;
       }
 
       const priorMsgs = sink.listMessages(p.sessionId);
@@ -1343,13 +1372,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       let responsePayload: Record<string, unknown>;
 
       if (restoreFullGroup && checkpoint.groupId) {
-        const entries = groupCheckpoints.map((gcp) => ({
-          cwd: gcp.repoPath ?? primaryCwd,
-          checkpoint: gcp,
-        }));
         const multiRes = await restoreMultiRepoCheckpointGroup({
           groupId: checkpoint.groupId,
-          entries,
+          entries: resolvedGroupEntries,
           rollbackDriver: rollbackDriverFn,
           forceFilesystemOnly: effectiveForceFsOnly,
           requireOsContainment: requireOs,
@@ -2064,9 +2089,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       peerId: z.string().trim().min(1).optional(),
       linkId: z.string().trim().min(1).optional(),
       targetUrl: z.string().trim().min(1).optional(),
-      bearerToken: z.string().min(1).optional(),
+      bearerToken: z.string().optional(),
+      targetBearerToken: z.string().optional(),
       targetProjectId: z.string().min(1).optional(),
       includeDiff: z.boolean().optional(),
+      includeGit: z.boolean().optional(),
+      scrubOnSecretFallback: z.boolean().optional(),
       markReadOnly: z.boolean().optional(),
       version: z.union([z.literal(1), z.literal(2)]).optional(),
     }).refine(
@@ -2092,6 +2120,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (resolvedPeerRef && !live.peerLinksStore) {
         throw new Error('mod-peer-links must be enabled to hand off a session via peerId/linkId');
       }
+      if (p.targetBearerToken !== undefined && !p.targetBearerToken.trim()) {
+        throw new Error('session.handoff targetBearerToken cannot be empty');
+      }
+      if (p.bearerToken !== undefined && !p.bearerToken.trim()) {
+        throw new Error('session.handoff bearerToken cannot be empty');
+      }
       const detail = sink.getSessionDetail(p.sessionId);
       if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
       if (detail.session.status !== 'idle' || detail.session.activeTurnId) {
@@ -2100,7 +2134,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
 
       // Resolve target peer link & outbound credential server-side BEFORE building/sending the bundle
       let resolvedLinkId: string | undefined;
-      let resolvedToken: string | undefined = p.bearerToken;
+      let resolvedToken: string | undefined = (p.targetBearerToken ?? p.bearerToken)?.trim() || undefined;
       if (resolvedPeerRef) {
         const directLink = live.peerLinksStore!.getLinkById(resolvedPeerRef);
         const activeLinks = live.peerLinksStore!.listLinks(500, { includeRevoked: false });
@@ -2159,13 +2193,20 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       };
 
       if (p.version === 2 && daemon.handoffV2) {
+        if (p.targetUrl && !resolvedLinkId && !resolvedToken) {
+          throw new Error(
+            'session.handoff with targetUrl requires a non-empty targetBearerToken (or bearerToken) to authenticate against the target daemon',
+          );
+        }
+        const effectiveIncludeGit = p.includeGit ?? p.includeDiff !== false;
         const v2Res = await daemon.handoffV2.sendChunkedHandoffV2({
           sessionId: detail.session.id,
           ...(resolvedLinkId ? { linkId: resolvedLinkId } : {}),
           ...(p.targetUrl ? { targetUrl: p.targetUrl } : {}),
-          bearerToken: resolvedToken ?? '',
+          bearerToken: resolvedToken!,
           ...(p.targetProjectId ? { targetProjectId: p.targetProjectId } : {}),
-          includeGit: p.includeDiff !== false,
+          includeGit: effectiveIncludeGit,
+          ...(p.scrubOnSecretFallback !== undefined ? { scrubOnSecretFallback: p.scrubOnSecretFallback } : {}),
         });
         await lockdownSourceSession();
         return { ok: true, version: 2, sourceSessionId: detail.session.id, ...(resolvedLinkId ? { peerId: resolvedLinkId } : {}), handedOff: true, readOnly: p.markReadOnly !== false, ...v2Res };

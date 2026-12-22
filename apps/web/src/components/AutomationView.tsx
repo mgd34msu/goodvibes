@@ -7,6 +7,7 @@ import {
   GitMerge,
   GitPullRequest,
   Layers,
+  Pause,
   Play,
   Plus,
   RefreshCw,
@@ -126,7 +127,13 @@ export function AutomationView(props: {
   const [grantConfirmedBy, setGrantConfirmedBy] = useState('owner');
 
   // Watchers
-  const [watchers, setWatchers] = useState<Array<{ id: string; path: string; label?: string }>>([]);
+  const [watchers, setWatchers] = useState<Array<{
+    id: string;
+    path: string;
+    label?: string;
+    state?: 'running' | 'paused' | 'degraded' | 'stopped' | 'failed';
+    lastError?: string;
+  }>>([]);
   const [watcherPath, setWatcherPath] = useState('');
   const [watcherLabel, setWatcherLabel] = useState('');
   const [watcherChanges, setWatcherChanges] = useState<string[]>([]);
@@ -647,15 +654,15 @@ export function AutomationView(props: {
                       className="gv-btn gv-btn-accent"
                       disabled={busyAction !== null}
                       onClick={() => void runGuardedMutation(
-                        (c) => c.call('workflows.run', { workflowId: w.id }),
-                        async () => {
-                          await loadTab();
-                          onNotify(`Ran workflow ${w.name}`, 'success');
+                        (c) => c.call<{ runId: string; status: string }>('workflows.start', { workflowId: w.id }),
+                        async (started) => {
+                          await loadTab('workflows');
+                          onNotify(`Started workflow run ${started.runId}`, 'success');
                         },
                         `workflow:${w.id}`,
                       )}
                     >
-                      <Play size={12} /> {busyAction === `workflow:${w.id}` ? 'Running…' : 'Run'}
+                      <Play size={12} /> {busyAction === `workflow:${w.id}` ? 'Starting…' : 'Run'}
                     </button>
                   </div>
                 ))}
@@ -1000,25 +1007,72 @@ export function AutomationView(props: {
               </div>
               <div className="gv-card">
                 <strong>Watched Paths ({watchers.length})</strong>
-                {watchers.map((w) => (
-                  <div key={w.id} className="gv-row-between">
-                    <span><code>{w.path}</code> {w.label ? `(${w.label})` : ''}</span>
-                    <button
-                      type="button"
-                      className="gv-icon-btn"
-                      aria-label={`Remove watcher ${w.path}`}
-                      onClick={() => setConfirmAction({
-                        title: 'Remove File Watcher?',
-                        message: `Stop watching "${w.path}"${w.label ? ` (${w.label})` : ''}?`,
-                        confirmLabel: 'Remove Watcher',
-                        danger: true,
-                        run: () => runGuardedMutation((c) => c.call('watchers.remove', { id: w.id }), () => loadTab()),
-                      })}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                ))}
+                {watchers.map((w) => {
+                  const isPaused = w.state === 'paused' || w.state === 'stopped';
+                  const statusLabel = w.state ?? 'running';
+                  return (
+                    <div key={w.id} className="gv-row-between" style={{ gap: 8 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <span><code>{w.path}</code> {w.label ? `(${w.label})` : ''}</span>{' '}
+                        <span className={`gv-pill ${statusLabel === 'paused' || statusLabel === 'degraded' || statusLabel === 'failed' ? 'gv-pill-warn' : ''}`}>
+                          {statusLabel}
+                        </span>
+                        {w.lastError && <div className="gv-muted" style={{ fontSize: 11 }}>{w.lastError}</div>}
+                      </div>
+                      <div className="gv-row" style={{ gap: 6 }}>
+                        {isPaused ? (
+                          <button
+                            type="button"
+                            className="gv-btn gv-btn-accent"
+                            aria-label={`Resume watcher ${w.path}`}
+                            disabled={busyAction !== null}
+                            onClick={() => void runGuardedMutation(
+                              (c) => c.call('watchers.resume', { id: w.id }),
+                              async () => {
+                                await loadTab('watchers');
+                                onNotify(`Resumed watcher ${w.path}`, 'success');
+                              },
+                              `watcher-resume:${w.id}`,
+                            )}
+                          >
+                            <Play size={12} /> {busyAction === `watcher-resume:${w.id}` ? 'Resuming…' : 'Resume'}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="gv-btn"
+                            aria-label={`Pause watcher ${w.path}`}
+                            disabled={busyAction !== null}
+                            onClick={() => void runGuardedMutation(
+                              (c) => c.call('watchers.pause', { id: w.id }),
+                              async () => {
+                                await loadTab('watchers');
+                                onNotify(`Paused watcher ${w.path}`, 'info');
+                              },
+                              `watcher-pause:${w.id}`,
+                            )}
+                          >
+                            <Pause size={12} /> {busyAction === `watcher-pause:${w.id}` ? 'Pausing…' : 'Pause'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          aria-label={`Remove watcher ${w.path}`}
+                          onClick={() => setConfirmAction({
+                            title: 'Remove File Watcher?',
+                            message: `Stop watching "${w.path}"${w.label ? ` (${w.label})` : ''}?`,
+                            confirmLabel: 'Remove Watcher',
+                            danger: true,
+                            run: () => runGuardedMutation((c) => c.call('watchers.remove', { id: w.id }), () => loadTab('watchers')),
+                          })}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
                 {watcherChanges.length > 0 && (
                   <div className="gv-pill gv-pill-warn">Changed: {watcherChanges.join(', ')}</div>
                 )}

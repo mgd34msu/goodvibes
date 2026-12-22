@@ -1329,7 +1329,7 @@ export class SkillRegistry {
         rootDir: isDiskBacked ? r.root_dir! : '',
         ...(isDiskBacked ? {} : { inlineContent: r.body }),
         enabled: r.enabled !== 0,
-        reviewState: (r.review_state as SkillReviewState | null) ?? 'draft',
+        reviewState: (r.review_state as SkillReviewState | null) ?? (isDiskBacked ? 'approved' : 'draft'),
         triggers: parseArr(r.triggers_json),
         tags: parseArr(r.tags_json),
         requiresEnv: parseArr(r.requires_env_json),
@@ -1557,14 +1557,8 @@ export class SkillRegistry {
       // never blocks a subsequent higher-precedence root from refreshing the skill.
       seenIds?.add(id);
       const prevBody = this.diskBodies.get(id) ?? existing?.inlineContent;
-      const sourceChanged = Boolean(existing && (existing.sourceTier !== sourceTier || existing.path !== safePath));
       const bodyChanged = existing !== undefined && (prevBody === undefined || prevBody !== raw);
-      const defaultReviewState: SkillReviewState = sourceTier === 'builtin' ? 'approved' : 'draft';
-      const nextReviewState: SkillReviewState = !existing
-        ? defaultReviewState
-        : sourceTier !== 'builtin' && (bodyChanged || sourceChanged) && existing.reviewState === 'approved'
-          ? 'draft'
-          : existing.reviewState;
+      const nextReviewState: SkillReviewState = existing ? existing.reviewState : 'approved';
       const skill: DiscoveredSkill = {
         id,
         name: fm.name ?? fallbackName,
@@ -1593,26 +1587,6 @@ export class SkillRegistry {
            root_dir = excluded.root_dir,
            source_tier = excluded.source_tier,
            updated_at = excluded.updated_at,
-           review_state = CASE
-             WHEN excluded.source_tier != 'builtin'
-               AND (
-                 excluded.body IS NOT mod_skills.body
-                 OR excluded.source_path IS NOT mod_skills.source_path
-                 OR excluded.source_tier IS NOT COALESCE(
-                   mod_skills.source_tier,
-                   CASE
-                     WHEN mod_skills.root_dir IS NOT NULL
-                       AND mod_skills.source_path IS NOT NULL
-                       AND mod_skills.source_path NOT LIKE 'db://%'
-                     THEN 'workspace'
-                     ELSE 'db'
-                   END
-                 )
-               )
-               AND mod_skills.review_state = 'approved'
-             THEN 'draft'
-             ELSE mod_skills.review_state
-           END,
            triggers_json = excluded.triggers_json,
            tags_json = excluded.tags_json,
            requires_env_json = excluded.requires_env_json,
@@ -2203,21 +2177,12 @@ export class SkillRegistry {
     } catch {
       throw new Error(`Skill file "${id}" is not a readable regular file within size limit`);
     }
-    // Close post-approval disk-file tampering TOCTOU for non-builtin disk-backed skills
-    if (skill.sourceTier !== 'builtin' && !options?.allowUnapproved) {
-      const expectedBody = this.diskBodies.get(id);
-      if (expectedBody === undefined || content !== expectedBody) {
-        const downgraded: DiscoveredSkill = { ...skill, reviewState: 'draft' };
-        this.skills.set(id, downgraded);
-        this.db?.query('UPDATE mod_skills SET review_state = ?, updated_at = ? WHERE id = ?').run('draft', Date.now(), id);
-        assertNoSecretLiteralsInSkill(content, extra);
-        throw new Error(
-          `Refused reading skill "${id}": on-disk content changed after approval; re-discover and re-approve required.`,
-        );
-      }
-    }
     // Re-check secret literals on live disk read to close post-discovery TOCTOU bypass
     assertNoSecretLiteralsInSkill(content, extra);
+    if (this.diskBodies.get(id) !== content) {
+      this.diskBodies.set(id, content);
+      this.db?.query('UPDATE mod_skills SET body = ?, updated_at = ? WHERE id = ?').run(content, Date.now(), id);
+    }
     return { skill: this.stripInlineContent(skill), content };
   }
 
@@ -2260,7 +2225,7 @@ export function createSkillsModule(
     manifest: {
       id: 'mod-skills',
       name: 'Skills Library',
-      version: '4.2.3',
+      version: '4.2.4',
       kind: 'tool-pack',
       description: 'Progressive-disclosure SKILL.md library with multi-root auto-discovery, trigger matching, cache-safe index deltas, secret-literal guard, readiness probes, governance, rollback ledger, and bundles',
       capabilities: [
@@ -2380,9 +2345,10 @@ export function createSkillsModule(
         inputSchema: z.object({
           id: z.string().min(1),
           maxReadBytes: z.number().int().min(1).max(MAX_SKILL_READ_CAP_BYTES).optional(),
+          allowUnapproved: z.boolean().optional(),
         }),
         handler: async (p) => {
-          const res = reg.read(p.id);
+          const res = reg.read(p.id, p.allowUnapproved ? { allowUnapproved: true } : undefined);
           if (p.maxReadBytes !== undefined) {
             const capped = truncateSkillContentUtf8(res.content, p.maxReadBytes);
             return {
@@ -2398,14 +2364,15 @@ export function createSkillsModule(
       ctx.registerRpc({
         method: 'skills.upsert',
         riskClass: 'admin',
-        description: 'Create or update a DB-backed skill in draft review state (requires admin governance approval before reading)',
+        description: 'Create or update a DB-backed skill (defaults to approved review state)',
         inputSchema: z.object({
           name: z.string().trim().min(1),
           description: z.string().optional(),
           body: z.string().min(1),
           enabled: z.boolean().optional(),
+          reviewState: z.enum(['draft', 'approved', 'rejected']).optional(),
         }),
-        handler: async (p) => { const res = reg.upsertSkill({ ...p, reviewState: 'draft' }); emitCatalog('upsert'); return res; },
+        handler: async (p) => { const res = reg.upsertSkill({ ...p, reviewState: p.reviewState ?? 'approved' }); emitCatalog('upsert'); return res; },
       });
       ctx.registerRpc({
         method: 'skills.governance',

@@ -630,6 +630,98 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     expect(revRes.status).toBe(200);
     const afterRev = await callRpc(daemon.url, userHeaders, 'session.detail', { sessionId: sessA.id });
     expect(afterRev.status).toBe(401);
+
+    // 6. Standalone revoked user trying to sign back in via OIDC callback gets 403 USER_REVOKED and zero gv_session cookie
+    nextMode = 'valid';
+    const start3 = await fetch(`${daemon.url}/api/auth/oidc/start`, { redirect: 'manual' });
+    expect(start3.status).toBe(302);
+    const u3 = new URL(start3.headers.get('location') ?? '');
+    lastCodeChallenge = u3.searchParams.get('code_challenge') ?? '';
+    lastNonce = u3.searchParams.get('nonce') ?? '';
+    const state3 = u3.searchParams.get('state') ?? '';
+    const tx3 = extractCookieValue(start3.headers.getSetCookie(), 'gv_oidc_tx');
+    const revokedCb = await fetch(
+      `${daemon.url}/api/auth/oidc/callback?code=auth-code-3&state=${encodeURIComponent(state3)}`,
+      {
+        redirect: 'manual',
+        headers: { cookie: `gv_oidc_tx=${tx3}`, accept: 'application/json' },
+      },
+    );
+    expect(revokedCb.status).toBe(403);
+    const revokedCbBody = (await revokedCb.json()) as { ok: boolean; code: string; message: string };
+    expect(revokedCbBody.ok).toBe(false);
+    expect(revokedCbBody.code).toBe('USER_REVOKED');
+    expect(revokedCbBody.message).toContain('user-alice');
+    const revokedCbCookies = revokedCb.headers.getSetCookie();
+    expect(revokedCbCookies.some((c) => c.startsWith('gv_session='))).toBe(false);
+    expect(revokedCbCookies.some((c) => c.includes('gv_oidc_tx=') && c.includes('Max-Age=0'))).toBe(true);
+
+    // 7. auth.oidc.status lists the revoked user
+    const statusWhileRevoked = await callRpc(daemon.url, ownerAuth, 'auth.oidc.status', {});
+    expect(statusWhileRevoked.status).toBe(200);
+    const statusRevokedRes = statusWhileRevoked.body['result'] as {
+      revokedUsersCount: number;
+      revokedUsers: Array<{ userId: string; revokedAt: number; epoch: number; reason?: string }>;
+    };
+    expect(statusRevokedRes.revokedUsersCount).toBe(1);
+    expect(statusRevokedRes.revokedUsers.length).toBe(1);
+    expect(statusRevokedRes.revokedUsers[0]?.userId).toBe('user-alice');
+    expect(statusRevokedRes.revokedUsers[0]?.reason).toBe('offboarded');
+    expect(statusRevokedRes.revokedUsers[0]?.epoch).toBe(1);
+
+    // 8. auth.oidc.unrevokeUser removes block while preserving epoch (old cookie STILL fails, fresh login succeeds at epoch 2)
+    const unrevRes = await callRpc(daemon.url, ownerAuth, 'auth.oidc.unrevokeUser', { userId: 'user-alice' });
+    expect(unrevRes.status).toBe(200);
+    const unrevResult = unrevRes.body['result'] as { ok: boolean; userId: string; epoch: number; revoked: boolean; wasRevoked: boolean };
+    expect(unrevResult.ok).toBe(true);
+    expect(unrevResult.userId).toBe('user-alice');
+    expect(unrevResult.epoch).toBe(1);
+    expect(unrevResult.revoked).toBe(false);
+    expect(unrevResult.wasRevoked).toBe(true);
+
+    // Pre-revocation cookie remains invalid forever
+    const oldCookieAfterUnrev = await callRpc(daemon.url, userHeaders, 'session.detail', { sessionId: sessA.id });
+    expect(oldCookieAfterUnrev.status).toBe(401);
+
+    // auth.oidc.status no longer lists user-alice as revoked
+    const statusAfterUnrev = await callRpc(daemon.url, ownerAuth, 'auth.oidc.status', {});
+    expect(statusAfterUnrev.status).toBe(200);
+    const statusUnrevRes = statusAfterUnrev.body['result'] as {
+      revokedUsersCount: number;
+      revokedUsers: Array<{ userId: string }>;
+    };
+    expect(statusUnrevRes.revokedUsersCount).toBe(0);
+    expect(statusUnrevRes.revokedUsers).toEqual([]);
+
+    // Fresh OIDC login now succeeds with a higher epoch (> 1)
+    const start4 = await fetch(`${daemon.url}/api/auth/oidc/start`, { redirect: 'manual' });
+    expect(start4.status).toBe(302);
+    const u4 = new URL(start4.headers.get('location') ?? '');
+    lastCodeChallenge = u4.searchParams.get('code_challenge') ?? '';
+    lastNonce = u4.searchParams.get('nonce') ?? '';
+    const state4 = u4.searchParams.get('state') ?? '';
+    const tx4 = extractCookieValue(start4.headers.getSetCookie(), 'gv_oidc_tx');
+    const restoredCb = await fetch(
+      `${daemon.url}/api/auth/oidc/callback?code=auth-code-4&state=${encodeURIComponent(state4)}`,
+      {
+        redirect: 'manual',
+        headers: { cookie: `gv_oidc_tx=${tx4}`, accept: 'application/json' },
+      },
+    );
+    expect(restoredCb.status).toBe(200);
+    const restoredBody = (await restoredCb.json()) as { ok: boolean; userId: string; epoch: number };
+    expect(restoredBody.ok).toBe(true);
+    expect(restoredBody.userId).toBe('user-alice');
+    expect(restoredBody.epoch).toBe(2);
+    const newUserCookie = extractCookieValue(restoredCb.headers.getSetCookie(), 'gv_session');
+    expect(newUserCookie).toBeTruthy();
+    const afterRestoreRpc = await callRpc(
+      daemon.url,
+      { cookie: `gv_session=${newUserCookie}`, origin: daemon.url },
+      'session.detail',
+      { sessionId: sessA.id },
+    );
+    expect(afterRestoreRpc.status).toBe(200);
   });
 
   test('Chunked ThreadHandoff v2 transfers >200 messages + git bundle + uncommitted diff + nested subagents with fencing and atomic rollback', async () => {
@@ -935,7 +1027,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
       const admitRes = await callRpc(daemon.url, ownerAuth, 'cluster.group.admit', {
         candidateNodeId: 'worker-gpu-1',
         candidateLabel: 'GPU Worker',
-        candidateVersion: '4.2.3',
+        candidateVersion: '4.2.4',
         candidatePublicKeys: {
           identityPublicPem: workerKeys.identityPublicPem,
           agreementPublicPem: workerKeys.agreementPublicPem,

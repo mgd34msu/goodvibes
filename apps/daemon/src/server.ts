@@ -449,6 +449,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const pausedFleetSessions = new Set<string>();
     const engine = new SessionEngine(sink, policy, {
       isSessionPaused: (sessionId) => pausedFleetSessions.has(sessionId),
+      deferOutboxDrain: true,
+      skipUnregisteredOutboxKinds: true,
     });
     cleanupRefs.engine = engine;
     engine.setSecretValuesProvider(secretValuesProvider);
@@ -727,6 +729,22 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       runtimeVersion: DAEMON_VERSION,
       ...(allowedPlugins !== undefined ? { allowedPlugins } : {}),
       getWorkspaceRoot: resolvePrimaryWorkspaceRoot,
+      resolveSessionWorkspaceRoot: (sessionId: string) => {
+        if (live.daemonStopped || sink.isClosed()) return undefined;
+        try {
+          return resolveSessionCwd(sessionId);
+        } catch {
+          return undefined;
+        }
+      },
+      resolveProjectWorkspaceRoot: (projectId: string) => {
+        if (live.daemonStopped || sink.isClosed()) return undefined;
+        try {
+          return sink.listProjects().find((p) => p.id === projectId)?.path;
+        } catch {
+          return undefined;
+        }
+      },
       getSkillsRegistry: () => live.skillsRegistry,
       getPolicyGate: () => policy,
       requireOsContainment: () => policy.requiresOsContainment(),
@@ -1477,8 +1495,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     }
     autoUpdater.start();
 
-    // Drain any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions on startup
-    void engine.drainOutbox();
+    // Lift boot outbox drain hold ONLY now that hooks, opt-in modules, plugins, MCP servers, and HTTP/WS
+    // listener are ready, then drain any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions.
+    void engine.startOutboxDrain();
     for (const s of sink.listSessions()) {
       if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && sink.listQueued(s.id).length > 0) {
         engine.drainSessionQueue(s.id);
@@ -1505,13 +1524,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       );
     }
 
-    // Mark boot healthy ONLY at the very end of startup after updater, queue drain, and discovery file succeed.
+    // Delay committing healthy boot until the daemon survives its post-boot stability window (default 30s)
+    // so an update that boots and crashes seconds later retains its failed-start record and triggers rollback.
     if (dbPath !== ':memory:') {
-      bootRollback.markBootHealthy();
+      bootRollback.scheduleHealthyBootCommit();
     }
     const bootTiming = bootTimer.finish();
 
-    const stopDaemon = createDaemonStopper({
+    const rawStopDaemon = createDaemonStopper({
       options,
       discoveryPath,
       clockNow,
@@ -1545,6 +1565,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       sink,
       secrets,
     });
+    const stopDaemon = (): Promise<void> => {
+      if (dbPath !== ':memory:') {
+        try {
+          bootRollback.handleGracefulShutdown();
+        } catch {
+          // Best-effort marker update during graceful shutdown
+        }
+      }
+      return rawStopDaemon();
+    };
     stopDaemonRef = stopDaemon;
 
     return {

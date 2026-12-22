@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
 import { accessSync, chmodSync, constants, existsSync, lstatSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { unrefTimer } from '@goodvibes/contracts';
 import { syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
 
 /** Consecutive failed starts within the crash-loop window that arm automatic rollback. */
@@ -9,6 +10,9 @@ export const CRASH_LOOP_FAILED_START_THRESHOLD = 3;
 
 /** Time window (ms) in which consecutive failed starts count as a crash loop. */
 export const CRASH_LOOP_WINDOW_MS = 10 * 60 * 1000;
+
+/** Default post-boot uptime window (ms) required before a newly started daemon clears its failed-start record. */
+export const DEFAULT_BOOT_STABILITY_WINDOW_MS = 30_000;
 
 export interface ParsedSemver {
   readonly major: number;
@@ -176,6 +180,8 @@ export interface BootRollbackCoordinatorOptions {
   readonly dbPath?: string | undefined;
   readonly threshold?: number | undefined;
   readonly windowMs?: number | undefined;
+  /** Post-boot uptime (ms) required before `scheduleHealthyBootCommit()` clears failed-start history (default 30s). */
+  readonly stabilityWindowMs?: number | undefined;
   readonly now?: (() => number) | undefined;
 }
 
@@ -332,7 +338,11 @@ export class BootRollbackCoordinator {
   private readonly dbPath: string | undefined;
   private readonly threshold: number;
   private readonly windowMs: number;
+  private readonly stabilityWindowMs: number;
   private readonly now: () => number;
+  private pendingHealthyTimer: ReturnType<typeof setTimeout> | null = null;
+  private bootHealthyCommitted = false;
+  private supersededByUpgradeInstall = false;
 
   constructor(options: BootRollbackCoordinatorOptions) {
     this.markerPath = join(options.dataDir, 'lifecycle.json');
@@ -341,7 +351,16 @@ export class BootRollbackCoordinator {
     this.dbPath = options.dbPath && options.dbPath !== ':memory:' ? resolve(options.dbPath) : undefined;
     this.threshold = Math.max(1, options.threshold ?? CRASH_LOOP_FAILED_START_THRESHOLD);
     this.windowMs = Math.max(1_000, options.windowMs ?? CRASH_LOOP_WINDOW_MS);
+    this.stabilityWindowMs = Math.max(0, Math.floor(options.stabilityWindowMs ?? DEFAULT_BOOT_STABILITY_WINDOW_MS));
     this.now = options.now ?? (() => Date.now());
+  }
+
+  getStabilityWindowMs(): number {
+    return this.stabilityWindowMs;
+  }
+
+  isBootHealthyCommitted(): boolean {
+    return this.bootHealthyCommitted;
   }
 
   getDbRollbackBackupPath(): string | undefined {
@@ -522,6 +541,13 @@ export class BootRollbackCoordinator {
 
   /** Record the version preserved in `.previous` right after an update swaps binaries, resetting crash-loop counters. */
   recordPreviousVersion(previousVersion: string, installedVersion?: string): void {
+    this.cancelPendingHealthyBootCommit();
+    if (
+      installedVersion !== undefined
+      && normalizeVersion(installedVersion) !== normalizeVersion(this.currentVersion)
+    ) {
+      this.supersededByUpgradeInstall = true;
+    }
     const prev = this.readMarker();
     const { autoRollbackAt: _clearedRollback, ...rest } = prev;
     this.writeMarker({
@@ -923,8 +949,81 @@ export class BootRollbackCoordinator {
     };
   }
 
-  /** Called once the daemon has cleanly bound its listener and completed initialization. */
+  /**
+   * Schedule committing healthy boot (`markBootHealthy()`) only after the daemon has stayed alive
+   * for `windowMs` (default: `this.stabilityWindowMs`, 30s). Returns an idempotent cancel handle.
+   *
+   * If the process crashes before the stability window elapses, the failed-start attempt recorded
+   * during startup remains in `lifecycle.json`, so repeated quick post-boot crashes trigger rollback.
+   */
+  scheduleHealthyBootCommit(windowMs?: number, onCommitted?: () => void): () => void {
+    this.cancelPendingHealthyBootCommit();
+    if (this.bootHealthyCommitted || this.supersededByUpgradeInstall) {
+      return () => {};
+    }
+    const delayMs = Math.max(0, Math.floor(windowMs ?? this.stabilityWindowMs));
+    if (delayMs === 0) {
+      this.markBootHealthy();
+      onCommitted?.();
+      return () => {};
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      if (this.pendingHealthyTimer === timer) {
+        this.pendingHealthyTimer = null;
+      }
+      if (this.bootHealthyCommitted || this.supersededByUpgradeInstall) return;
+      try {
+        this.markBootHealthy();
+        onCommitted?.();
+      } catch {
+        // Best-effort marker commit; never crash a live daemon from an unref'd timer
+      }
+    }, delayMs);
+    unrefTimer(timer);
+    this.pendingHealthyTimer = timer;
+    return () => {
+      if (cancelled) return;
+      cancelled = true;
+      if (this.pendingHealthyTimer === timer) {
+        this.pendingHealthyTimer = null;
+      }
+      clearTimeout(timer);
+    };
+  }
+
+  /** Cancel any pending stability-window healthy-boot timer without modifying `lifecycle.json`. */
+  cancelPendingHealthyBootCommit(): void {
+    if (this.pendingHealthyTimer !== null) {
+      clearTimeout(this.pendingHealthyTimer);
+      this.pendingHealthyTimer = null;
+    }
+  }
+
+  /**
+   * Handle an intentional graceful daemon shutdown (`daemon.stop()` / `SIGTERM` / `SIGINT`).
+   * Cancels any pending stability-window timer and commits healthy boot when this instance has
+   * not been superseded by an upgrade handover, so clean quick restarts never accumulate toward
+   * crash-loop rollback while actual crashes (which bypass graceful shutdown) retain their failed starts.
+   */
+  handleGracefulShutdown(): void {
+    const hadPending = this.pendingHealthyTimer !== null;
+    this.cancelPendingHealthyBootCommit();
+    if (!hadPending || this.bootHealthyCommitted || this.supersededByUpgradeInstall) {
+      return;
+    }
+    const currentMarker = this.readMarker();
+    if (normalizeVersion(currentMarker.version) !== normalizeVersion(this.currentVersion)) {
+      return;
+    }
+    this.markBootHealthy();
+  }
+
+  /** Called once the daemon has cleanly bound its listener and remained healthy through its stability window. */
   markBootHealthy(): void {
+    this.cancelPendingHealthyBootCommit();
+    this.bootHealthyCommitted = true;
     const prev = this.readMarker();
     this.writeMarker({
       version: this.currentVersion,

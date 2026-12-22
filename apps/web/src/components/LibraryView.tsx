@@ -18,7 +18,29 @@ type LibraryTab = 'memory' | 'knowledge' | 'skills' | 'templates' | 'bookmarks';
 
 interface MemoryItem { readonly id: string; readonly scope: string; readonly title: string; readonly content: string; readonly tags: readonly string[] }
 interface KnowledgeNode { readonly id: string; readonly title: string; readonly body: string; readonly revision: number }
-interface SkillItem { readonly id: string; readonly name: string; readonly description: string; readonly path: string }
+interface SkillItem {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly path: string;
+  readonly enabled?: boolean | undefined;
+  readonly reviewState?: 'draft' | 'approved' | 'rejected' | undefined;
+  readonly sourceTier?: string | undefined;
+}
+interface SkillLedgerItem {
+  readonly entryId: string;
+  readonly seq: number;
+  readonly skillId: string;
+  readonly action: string;
+  readonly prevSha256: string | null;
+  readonly nextSha256: string | null;
+  readonly sourceTier?: string | null | undefined;
+  readonly sourcePath?: string | null | undefined;
+  readonly actor: string;
+  readonly reason?: string | undefined;
+  readonly rollbackOfEntryId?: string | undefined;
+  readonly createdAt: number;
+}
 interface TemplateItem {
   readonly id: string;
   readonly name: string;
@@ -63,7 +85,10 @@ export function LibraryView(props: {
   const [linkRelation, setLinkRelation] = useState('relates_to');
 
   const [skills, setSkills] = useState<SkillItem[]>([]);
-  const [skillPreview, setSkillPreview] = useState<{ name: string; content: string } | null>(null);
+  const [skillPreview, setSkillPreview] = useState<{ id: string; name: string; content: string } | null>(null);
+  const [historySkillId, setHistorySkillId] = useState<string | null>(null);
+  const [skillLedgerEntries, setSkillLedgerEntries] = useState<SkillLedgerItem[]>([]);
+  const [skillLedgerLoading, setSkillLedgerLoading] = useState(false);
 
   const [templates, setTemplates] = useState<TemplateItem[]>([]);
   const [tplName, setTplName] = useState('');
@@ -101,6 +126,7 @@ export function LibraryView(props: {
   });
   const loadGenRef = useRef(0);
   const skillReadGenRef = useRef(0);
+  const skillLedgerGenRef = useRef(0);
   const renderModalGenRef = useRef(0);
   const renderingTplRef = useRef(false);
   const mountedRef = useRef(true);
@@ -123,6 +149,7 @@ export function LibraryView(props: {
       hostGenRef.current += 1;
       loadGenRef.current += 1;
       skillReadGenRef.current += 1;
+      skillLedgerGenRef.current += 1;
       renderModalGenRef.current += 1;
       renderingTplRef.current = false;
     };
@@ -150,6 +177,7 @@ export function LibraryView(props: {
       hostGenRef.current += 1;
       loadGenRef.current += 1;
       skillReadGenRef.current += 1;
+      skillLedgerGenRef.current += 1;
       renderModalGenRef.current += 1;
       renderingTplRef.current = false;
       setRenderingTpl(false);
@@ -160,6 +188,9 @@ export function LibraryView(props: {
       setNodes([]);
       setSkills([]);
       setSkillPreview(null);
+      setHistorySkillId(null);
+      setSkillLedgerEntries([]);
+      setSkillLedgerLoading(false);
       setTemplates([]);
       setRenderModalTpl(null);
       setRenderVars({});
@@ -222,11 +253,36 @@ export function LibraryView(props: {
   useEffect(() => {
     setConfirmAction(null);
     skillReadGenRef.current += 1;
+    skillLedgerGenRef.current += 1;
+    if (tab !== 'skills') {
+      setHistorySkillId(null);
+      setSkillLedgerEntries([]);
+      setSkillLedgerLoading(false);
+    }
     if (state.connection === 'connected') void loadActive();
     return () => {
       loadGenRef.current += 1;
     };
   }, [tab, state.connection, activeCwd, client]);
+
+  const loadSkillLedger = async (skillId: string): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
+    const reqGen = ++skillLedgerGenRef.current;
+    setSkillLedgerLoading(true);
+    try {
+      const res = await reqClient.call<{ entries?: SkillLedgerItem[] }>('skills.ledger', { skillId, limit: 20 });
+      if (reqGen !== skillLedgerGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'skills') return;
+      setSkillLedgerEntries(Array.isArray(res?.entries) ? res.entries : []);
+    } catch (err) {
+      if (reqGen === skillLedgerGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+    } finally {
+      if (reqGen === skillLedgerGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === 'skills') {
+        setSkillLedgerLoading(false);
+      }
+    }
+  };
 
   // Escape dismissal for render modal is routed centrally via `useModalFocusTrap({ onEscape: closeRenderModal })`
 
@@ -469,41 +525,213 @@ export function LibraryView(props: {
                 {skills.length === 0 ? (
                   <div className="gv-muted">No SKILL.md files found under the active workspace.</div>
                 ) : (
-                  skills.map((s) => (
-                    <div key={s.id} className="gv-card">
-                      <div className="gv-row-between">
-                        <div>
-                          <strong>{s.name}</strong>
-                          <div className="gv-muted" style={{ fontSize: 12 }}>{s.description}</div>
-                          <code style={{ fontSize: 11 }}>{s.path}</code>
+                  skills.map((s) => {
+                    const reviewState = s.reviewState ?? 'approved';
+                    const isEnabled = s.enabled !== false;
+                    const isDbBacked = s.sourceTier === 'db' || (typeof s.path === 'string' && s.path.startsWith('db://'));
+                    const isHistoryOpen = historySkillId === s.id;
+                    const reviewTone = reviewState === 'approved'
+                      ? 'gv-pill-ok'
+                      : reviewState === 'rejected'
+                        ? 'gv-pill-danger'
+                        : 'gv-pill-warn';
+                    const reviewLabel = reviewState === 'approved'
+                      ? 'Approved'
+                      : reviewState === 'rejected'
+                        ? 'Rejected'
+                        : 'Draft';
+                    return (
+                      <div key={s.id} className="gv-card">
+                        <div className="gv-row-between">
+                          <div>
+                            <div className="gv-row-wrap" style={{ gap: 6, alignItems: 'center' }}>
+                              <strong>{s.name}</strong>
+                              <span className={`gv-pill ${reviewTone}`}>{reviewLabel}</span>
+                              {!isEnabled && <span className="gv-pill gv-pill-warn">Disabled</span>}
+                              {s.sourceTier && <span className="gv-pill">{s.sourceTier}</span>}
+                            </div>
+                            <div className="gv-muted" style={{ fontSize: 12 }}>{s.description}</div>
+                            <code style={{ fontSize: 11 }}>{s.path}</code>
+                          </div>
+                          <div className="gv-row-wrap" style={{ gap: 6 }}>
+                            <button
+                              type="button"
+                              className="gv-btn"
+                              onClick={async () => {
+                                const reqClient = client;
+                                if (!reqClient) return;
+                                const reqHostGen = hostGenRef.current;
+                                const reqGen = ++skillReadGenRef.current;
+                                try {
+                                  const res = await reqClient.call<{ skill: { name: string }; content: string }>(
+                                    'skills.read',
+                                    { id: s.id, allowUnapproved: true },
+                                  );
+                                  if (
+                                    reqGen === skillReadGenRef.current
+                                    && isCurrentHost(reqClient, reqHostGen)
+                                    && activeTabRef.current === 'skills'
+                                  ) {
+                                    setSkillPreview({ id: s.id, name: res.skill?.name ?? s.name, content: res.content ?? '' });
+                                  }
+                                } catch (err) {
+                                  if (reqGen === skillReadGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                                }
+                              }}
+                            >
+                              <Eye size={13} /> Preview
+                            </button>
+                            <button
+                              type="button"
+                              className={`gv-btn ${isHistoryOpen ? 'gv-btn-accent' : ''}`}
+                              aria-label={`History for skill ${s.name}`}
+                              onClick={() => {
+                                if (isHistoryOpen) {
+                                  skillLedgerGenRef.current += 1;
+                                  setHistorySkillId(null);
+                                  setSkillLedgerEntries([]);
+                                  setSkillLedgerLoading(false);
+                                } else {
+                                  setHistorySkillId(s.id);
+                                  setSkillLedgerEntries([]);
+                                  void loadSkillLedger(s.id);
+                                }
+                              }}
+                            >
+                              History
+                            </button>
+                            <button
+                              type="button"
+                              className="gv-btn"
+                              aria-label={`${isEnabled ? 'Disable' : 'Enable'} skill ${s.name}`}
+                              onClick={() => void runGuardedMutation(
+                                (c) => c.call('skills.governance', { id: s.id, enabled: !isEnabled }),
+                                async () => {
+                                  await loadActive('skills');
+                                  onNotify(`${isEnabled ? 'Disabled' : 'Enabled'} skill ${s.name}`, 'success');
+                                },
+                              )}
+                            >
+                              {isEnabled ? 'Disable' : 'Enable'}
+                            </button>
+                            {reviewState !== 'approved' && (
+                              <button
+                                type="button"
+                                className="gv-btn gv-btn-accent"
+                                aria-label={`Approve skill ${s.name}`}
+                                onClick={() => void runGuardedMutation(
+                                  (c) => c.call('skills.governance', { id: s.id, reviewState: 'approved' }),
+                                  async () => {
+                                    await loadActive('skills');
+                                    onNotify(`Approved skill ${s.name}`, 'success');
+                                  },
+                                )}
+                              >
+                                Approve
+                              </button>
+                            )}
+                            {reviewState !== 'rejected' && (
+                              <button
+                                type="button"
+                                className="gv-btn"
+                                aria-label={`Reject skill ${s.name}`}
+                                onClick={() => void runGuardedMutation(
+                                  (c) => c.call('skills.governance', { id: s.id, reviewState: 'rejected' }),
+                                  async () => {
+                                    await loadActive('skills');
+                                    onNotify(`Rejected skill ${s.name}`, 'success');
+                                  },
+                                )}
+                              >
+                                Reject
+                              </button>
+                            )}
+                            {isDbBacked && (
+                              <button
+                                type="button"
+                                className="gv-btn gv-btn-danger"
+                                aria-label={`Delete skill ${s.name}`}
+                                onClick={() => setConfirmAction({
+                                  title: 'Delete Skill?',
+                                  message: `Permanently delete DB-backed skill "${s.name}" (${s.id})?`,
+                                  confirmLabel: 'Delete Skill',
+                                  danger: true,
+                                  run: () => runGuardedMutation(
+                                    (c) => c.call('skills.delete', { id: s.id }),
+                                    async () => {
+                                      setSkillPreview((prev) => (prev?.id === s.id ? null : prev));
+                                      if (historySkillId === s.id) {
+                                        skillLedgerGenRef.current += 1;
+                                        setHistorySkillId(null);
+                                        setSkillLedgerEntries([]);
+                                      }
+                                      await loadActive('skills');
+                                      onNotify(`Deleted skill ${s.name}`, 'info');
+                                    },
+                                  ),
+                                })}
+                              >
+                                <Trash2 size={12} /> Delete
+                              </button>
+                            )}
+                          </div>
                         </div>
-                        <button
-                          type="button"
-                          className="gv-btn"
-                          onClick={async () => {
-                            const reqClient = client;
-                            if (!reqClient) return;
-                            const reqHostGen = hostGenRef.current;
-                            const reqGen = ++skillReadGenRef.current;
-                            try {
-                              const res = await reqClient.call<{ skill: { name: string }; content: string }>('skills.read', { id: s.id });
-                              if (
-                                reqGen === skillReadGenRef.current
-                                && isCurrentHost(reqClient, reqHostGen)
-                                && activeTabRef.current === 'skills'
-                              ) {
-                                setSkillPreview({ name: res.skill?.name ?? s.name, content: res.content ?? '' });
-                              }
-                            } catch (err) {
-                              if (reqGen === skillReadGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                            }
-                          }}
-                        >
-                          <Eye size={13} /> Preview
-                        </button>
+                        {isHistoryOpen && (
+                          <div className="gv-dest-stack" style={{ gap: 6, marginTop: 8 }} data-testid={`skill-ledger-panel-${s.id}`}>
+                            <div className="gv-row-between">
+                              <span className="gv-section-label">Skill Audit Ledger ({skillLedgerEntries.length})</span>
+                              <button type="button" className="gv-btn" onClick={() => void loadSkillLedger(s.id)}>Refresh</button>
+                            </div>
+                            {skillLedgerLoading ? (
+                              <div className="gv-muted" style={{ fontSize: 12 }}>Loading ledger…</div>
+                            ) : skillLedgerEntries.length === 0 ? (
+                              <div className="gv-muted" style={{ fontSize: 12 }}>No ledger entries recorded for this skill.</div>
+                            ) : (
+                              skillLedgerEntries.map((entry) => {
+                                const canRollback = (isDbBacked || entry.sourceTier === 'db') && entry.action !== 'pre-rollback';
+                                return (
+                                  <div key={entry.entryId} className="gv-row-between" style={{ fontSize: 12, gap: 8 }}>
+                                    <div style={{ minWidth: 0 }}>
+                                      <span className="gv-pill">#{entry.seq}</span>{' '}
+                                      <strong>{entry.action}</strong>{' '}
+                                      <span className="gv-muted">by {entry.actor} · {new Date(entry.createdAt).toLocaleString()}</span>
+                                      {entry.reason ? <div className="gv-muted" style={{ fontSize: 11 }}>{entry.reason}</div> : null}
+                                      <div className="gv-muted gv-mono" style={{ fontSize: 10 }}>
+                                        {entry.entryId} · {entry.prevSha256 ? entry.prevSha256.slice(0, 8) : '∅'} → {entry.nextSha256 ? entry.nextSha256.slice(0, 8) : '∅'}
+                                      </div>
+                                    </div>
+                                    {canRollback && (
+                                      <button
+                                        type="button"
+                                        className="gv-btn"
+                                        aria-label={`Rollback skill ${s.name} to entry ${entry.entryId}`}
+                                        onClick={() => setConfirmAction({
+                                          title: 'Rollback Skill?',
+                                          message: `Rollback "${s.name}" to the state prior to ledger entry #${entry.seq} (${entry.action}, ${entry.entryId})? Restored skills return in draft review state.`,
+                                          confirmLabel: 'Rollback',
+                                          danger: true,
+                                          run: () => runGuardedMutation(
+                                            (c) => c.call('skills.rollback', { entryId: entry.entryId, actor: 'webui' }),
+                                            async () => {
+                                              await loadActive('skills');
+                                              await loadSkillLedger(s.id);
+                                              onNotify(`Rolled back skill ${s.name} (${entry.entryId})`, 'success');
+                                            },
+                                          ),
+                                        })}
+                                      >
+                                        Rollback
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
+                        )}
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
               {skillPreview && (

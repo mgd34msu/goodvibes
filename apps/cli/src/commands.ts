@@ -1464,27 +1464,61 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'skills',
       category: 'modules',
-      summary: 'Discover, list, or read workspace SKILL.md packages',
-      usage: '/skills [list|discover|read <id>]',
-      complete: (a) => (a.length <= 1 ? ['list', 'discover', 'read'] : []),
+      summary: 'Discover, list, read, or govern workspace SKILL.md packages',
+      usage: '/skills [list|discover|read <id>|approve <id>|reject <id>|enable <id>|disable <id>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'discover', 'read', 'approve', 'reject', 'enable', 'disable'] : []),
       async run(args, ctx) {
         if (args[0] === 'discover') {
           const res = await callWithAutoEnable<{ skills: Array<{ id: string; name: string }> }>(ctx, 'mod-skills', 'skills.discover', { projectRoot: ctx.cwd });
           ctx.write(`Discovered ${res.skills.length} skill(s).\n`);
           return;
         }
-        if (args[0] === 'read' && args[1]) {
-          const res = await callWithAutoEnable<{ content: string }>(ctx, 'mod-skills', 'skills.read', { id: args[1] });
+        if (args[0] === 'read') {
+          if (!args[1]) { ctx.write('Usage: /skills read <id>\n'); return; }
+          const res = await callWithAutoEnable<{ content: string }>(ctx, 'mod-skills', 'skills.read', { id: args[1], allowUnapproved: true });
           ctx.write(`${stripAllAnsi(res.content)}\n`);
+          return;
+        }
+        if (args[0] === 'approve' || args[0] === 'reject' || args[0] === 'enable' || args[0] === 'disable') {
+          const act = args[0];
+          const skillId = args[1];
+          if (!skillId) { ctx.write(`Usage: /skills ${act} <id>\n`); return; }
+          const patch =
+            act === 'approve'
+              ? { id: skillId, reviewState: 'approved' }
+              : act === 'reject'
+                ? { id: skillId, reviewState: 'rejected' }
+                : act === 'enable'
+                  ? { id: skillId, enabled: true }
+                  : { id: skillId, enabled: false };
+          const updated = await callWithAutoEnable<{ id?: string; reviewState?: string; enabled?: boolean }>(
+            ctx,
+            'mod-skills',
+            'skills.governance',
+            patch,
+          );
+          const rev = sanitizeDisplayText(updated.reviewState ?? (act === 'approve' ? 'approved' : act === 'reject' ? 'rejected' : 'approved'));
+          const en = updated.enabled === false ? 'disabled' : 'enabled';
+          ctx.write(`Updated skill ${sanitizeDisplayText(updated.id ?? skillId)} [${rev}, ${en}].\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('skills');
           return;
         }
-        const res = await callWithAutoEnable<{ skills: Array<{ id: string; name: string; description: string }> }>(ctx, 'mod-skills', 'skills.list', {});
+        if (args[0] && args[0] !== 'list') {
+          ctx.write('Usage: /skills [list|discover|read <id>|approve <id>|reject <id>|enable <id>|disable <id>]\n');
+          return;
+        }
+        const res = await callWithAutoEnable<{
+          skills: Array<{ id: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
+        }>(ctx, 'mod-skills', 'skills.list', {});
         if (res.skills.length === 0) { ctx.write('No skills discovered (run /skills discover).\n'); return; }
-        for (const s of res.skills) ctx.write(`  ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)}\n`);
+        for (const s of res.skills) {
+          const rev = sanitizeDisplayText(s.reviewState ?? 'approved');
+          const en = s.enabled === false ? 'disabled' : 'enabled';
+          ctx.write(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)}\n`);
+        }
       },
     }),
     defineCommand({
@@ -1578,12 +1612,24 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'workflows',
       category: 'modules',
       summary: 'List or run multi-step DAG workflows',
-      usage: '/workflows [list|run <id>|runs]',
-      complete: (a) => (a.length <= 1 ? ['list', 'run', 'runs'] : []),
+      usage: '/workflows [list|run <id> [--wait]|runs]',
+      complete: (a) => (a.length <= 1 ? ['list', 'run', 'runs'] : a[0] === 'run' && a.length === 3 ? ['--wait'] : []),
       async run(args, ctx) {
-        if (args[0] === 'run' && args[1]) {
-          const run = await callWithAutoEnable<{ runId: string; status: string }>(ctx, 'mod-workflows', 'workflows.run', { workflowId: args[1] });
-          ctx.write(`Workflow run ${sanitizeDisplayText(run.runId)}: ${sanitizeDisplayText(run.status)}\n`);
+        if (args[0] === 'run') {
+          const runArgs = args.slice(1);
+          const wait = runArgs.includes('--wait');
+          const workflowId = runArgs.find((tok) => tok !== '--wait');
+          if (!workflowId) {
+            ctx.write('Usage: /workflows run <id> [--wait]\n');
+            return;
+          }
+          const method = wait ? 'workflows.run' : 'workflows.start';
+          const run = await callWithAutoEnable<{ runId: string; status: string }>(ctx, 'mod-workflows', method, { workflowId });
+          ctx.write(
+            wait
+              ? `Workflow run ${sanitizeDisplayText(run.runId)}: ${sanitizeDisplayText(run.status)}\n`
+              : `Started workflow run ${sanitizeDisplayText(run.runId)} [${sanitizeDisplayText(run.status)}]\n`,
+          );
           return;
         }
         if (args[0] === 'runs') {

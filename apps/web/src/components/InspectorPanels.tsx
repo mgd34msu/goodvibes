@@ -209,7 +209,11 @@ export function InspectorPanels(props: {
   const [confirmRevertFilePath, setConfirmRevertFilePath] = useState<{ readonly filePath: string; readonly cwd: string } | null>(null);
   const [confirmRevertHunk, setConfirmRevertHunk] = useState<{ readonly filePath: string; readonly hunk: ParsedDiffHunk; readonly cwd: string } | null>(null);
   const [confirmRemoveWorktree, setConfirmRemoveWorktree] = useState<{ readonly path: string; readonly branch: string; readonly cwd: string } | null>(null);
-  const [confirmRestoreCheckpoint, setConfirmRestoreCheckpoint] = useState<{ readonly checkpoint: ClientRuntimeState['checkpointsBySession'][string][number]; readonly cwd: string } | null>(null);
+  const [confirmRestoreCheckpoint, setConfirmRestoreCheckpoint] = useState<{
+    readonly checkpoint: ClientRuntimeState['checkpointsBySession'][string][number];
+    readonly cwd: string;
+    readonly sessionCwd: string;
+  } | null>(null);
   const [savingCheckpoint, setSavingCheckpoint] = useState(false);
   const savingCheckpointRef = useRef(false);
   const [committingGit, setCommittingGit] = useState(false);
@@ -1370,7 +1374,9 @@ export function InspectorPanels(props: {
                       className="gv-btn"
                       onClick={() => {
                         const targetCwd = cp.repoPath ?? activeCwd;
-                        if (targetCwd) setConfirmRestoreCheckpoint({ checkpoint: cp, cwd: targetCwd });
+                        if (targetCwd) {
+                          setConfirmRestoreCheckpoint({ checkpoint: cp, cwd: targetCwd, sessionCwd: activeCwd });
+                        }
                       }}
                     >
                       Restore
@@ -2026,11 +2032,18 @@ export function InspectorPanels(props: {
         onConfirm={async () => {
           const pending = confirmRestoreCheckpoint;
           setConfirmRestoreCheckpoint(null);
-          if (!pending || pending.cwd !== activeCwdRef.current) return;
+          if (!pending || pending.sessionCwd !== activeCwdRef.current) return;
           const reqClient = client;
           const reqHostGen = panelHostGenRef.current;
           try {
-            await reqClient.call('git.checkpoint.restore', { cwd: pending.cwd, checkpoint: pending.checkpoint });
+            if (pending.checkpoint.sessionId) {
+              await reqClient.call('session.restoreCheckpoint', {
+                sessionId: pending.checkpoint.sessionId,
+                checkpointId: pending.checkpoint.id,
+              });
+            } else {
+              await reqClient.call('git.checkpoint.restore', { cwd: pending.cwd, checkpoint: pending.checkpoint });
+            }
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             await refreshGit();
             if (!isCurrentHost(reqClient, reqHostGen)) return;

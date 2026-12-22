@@ -183,18 +183,18 @@ export type AsyncHostCallPayload =
     };
 
 export type VmCallPayload =
-  | { readonly op: 'toolExecute'; readonly handleId: number; readonly args: Record<string, unknown> }
-  | { readonly op: 'commandExecute'; readonly handleId: number; readonly args: string; readonly cmdCtx?: Readonly<Record<string, unknown>> | undefined }
-  | { readonly op: 'virtualModelRoute'; readonly handleId: number; readonly ctx: unknown }
-  | { readonly op: 'gatewayInvoke'; readonly handleId: number; readonly args: unknown }
-  | { readonly op: 'channelWebhook'; readonly handleId: number; readonly body: string; readonly headers: Record<string, string> }
-  | { readonly op: 'channelSend'; readonly handleId: number; readonly message: unknown }
-  | { readonly op: 'hookInvoke'; readonly handleId: number; readonly payload: unknown }
-  | { readonly op: 'panelRender'; readonly handleId: number; readonly width: number; readonly height: number }
-  | { readonly op: 'panelRenderStructured'; readonly handleId: number; readonly width: number; readonly height: number }
-  | { readonly op: 'panelAction'; readonly handleId: number; readonly actionId: string; readonly payload?: unknown }
-  | { readonly op: 'emitEvent'; readonly eventName: string; readonly payload: unknown }
-  | { readonly op: 'deactivate' };
+  | { readonly op: 'toolExecute'; readonly handleId: number; readonly args: Record<string, unknown>; readonly workspaceRoot?: string | undefined }
+  | { readonly op: 'commandExecute'; readonly handleId: number; readonly args: string; readonly cmdCtx?: Readonly<Record<string, unknown>> | undefined; readonly workspaceRoot?: string | undefined }
+  | { readonly op: 'virtualModelRoute'; readonly handleId: number; readonly ctx: unknown; readonly workspaceRoot?: string | undefined }
+  | { readonly op: 'gatewayInvoke'; readonly handleId: number; readonly args: unknown; readonly workspaceRoot?: string | undefined }
+  | { readonly op: 'channelWebhook'; readonly handleId: number; readonly body: string; readonly headers: Record<string, string>; readonly workspaceRoot?: string | undefined }
+  | { readonly op: 'channelSend'; readonly handleId: number; readonly message: unknown; readonly workspaceRoot?: string | undefined }
+  | { readonly op: 'hookInvoke'; readonly handleId: number; readonly payload: unknown; readonly workspaceRoot?: string | undefined }
+  | { readonly op: 'panelRender'; readonly handleId: number; readonly width: number; readonly height: number; readonly workspaceRoot?: string | undefined }
+  | { readonly op: 'panelRenderStructured'; readonly handleId: number; readonly width: number; readonly height: number; readonly workspaceRoot?: string | undefined }
+  | { readonly op: 'panelAction'; readonly handleId: number; readonly actionId: string; readonly payload?: unknown; readonly workspaceRoot?: string | undefined }
+  | { readonly op: 'emitEvent'; readonly eventName: string; readonly payload: unknown; readonly workspaceRoot?: string | undefined }
+  | { readonly op: 'deactivate'; readonly workspaceRoot?: string | undefined };
 
 export type VmUnregisterTarget =
   | 'tool'
@@ -233,8 +233,8 @@ export type WorkerToMainMessage =
       readonly error?: string | undefined;
       readonly refusal?: SerializedTierRefusal | undefined;
     }
-  | { readonly type: 'sync-req'; readonly reqId: number; readonly req: SyncBridgeOp; readonly parentCallId?: number | undefined }
-  | { readonly type: 'host-async-req'; readonly callId: number; readonly req: AsyncHostCallPayload; readonly parentCallId?: number | undefined }
+  | { readonly type: 'sync-req'; readonly reqId: number; readonly req: SyncBridgeOp; readonly parentCallId?: number | undefined; readonly workspaceRoot?: string | undefined }
+  | { readonly type: 'host-async-req'; readonly callId: number; readonly req: AsyncHostCallPayload; readonly parentCallId?: number | undefined; readonly workspaceRoot?: string | undefined }
   | { readonly type: 'release-event-reservation'; readonly reservationId: number }
   | { readonly type: 'host-log'; readonly level: string; readonly msg: string }
   | { readonly type: 'host-ui-notify'; readonly message: string; readonly level?: string | undefined }

@@ -8,6 +8,7 @@ import {
   permissionModeToAutonomyLevel,
   type AutonomyLevel,
   type DriverId,
+  type EventEnvelope,
   type PermissionMode,
   type ReasoningEffort,
   unrefTimer,
@@ -70,6 +71,181 @@ import { applyNonOwnerPostureAndReclamp } from './non-owner-posture.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
 const MAX_CONCURRENT_SUBAGENTS = 8;
+export const DEFAULT_WORKFLOW_STEP_TIMEOUT_MS = 600_000;
+
+export interface PausableTimerClock<THandle = unknown> {
+  readonly now: () => number;
+  readonly setTimeout: (fn: () => void, ms: number) => THandle;
+  readonly clearTimeout: (handle: THandle) => void;
+}
+
+export interface PausableStepTimeout {
+  readonly pause: () => void;
+  readonly resume: () => void;
+  readonly cancel: () => void;
+  readonly isPaused: () => boolean;
+  readonly getRemainingMs: () => number;
+}
+
+export function createPausableStepTimeout<THandle = ReturnType<typeof setTimeout>>(
+  budgetMs: number,
+  onTimeout: () => void,
+  clock?: PausableTimerClock<THandle>,
+): PausableStepTimeout {
+  const effectiveClock: PausableTimerClock<unknown> = clock
+    ? {
+        now: clock.now,
+        setTimeout: (fn, ms) => clock.setTimeout(fn, ms),
+        clearTimeout: (handle) => clock.clearTimeout(handle as THandle),
+      }
+    : {
+        now: () => Date.now(),
+        setTimeout: (fn, ms) => setTimeout(fn, ms),
+        clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+      };
+  let remainingMs = Math.max(1, Math.floor(Number.isFinite(budgetMs) && budgetMs > 0 ? budgetMs : DEFAULT_WORKFLOW_STEP_TIMEOUT_MS));
+  let paused = false;
+  let disposed = false;
+  let startedAt = effectiveClock.now();
+  let timer: unknown = null;
+
+  const arm = (delayMs: number): void => {
+    if (disposed || paused) return;
+    startedAt = effectiveClock.now();
+    timer = effectiveClock.setTimeout(() => {
+      if (disposed || paused) return;
+      timer = null;
+      remainingMs = 0;
+      disposed = true;
+      onTimeout();
+    }, delayMs);
+    unrefTimer(timer);
+  };
+
+  arm(remainingMs);
+
+  return {
+    pause(): void {
+      if (disposed || paused) return;
+      const elapsed = Math.max(0, effectiveClock.now() - startedAt);
+      remainingMs = Math.max(1, remainingMs - elapsed);
+      if (timer !== null) {
+        effectiveClock.clearTimeout(timer);
+        timer = null;
+      }
+      paused = true;
+    },
+    resume(): void {
+      if (disposed || !paused) return;
+      paused = false;
+      arm(remainingMs);
+    },
+    cancel(): void {
+      if (disposed) return;
+      disposed = true;
+      if (timer !== null) {
+        effectiveClock.clearTimeout(timer);
+        timer = null;
+      }
+    },
+    isPaused(): boolean {
+      return paused;
+    },
+    getRemainingMs(): number {
+      if (disposed) return 0;
+      if (paused) return remainingMs;
+      return Math.max(0, remainingMs - Math.max(0, effectiveClock.now() - startedAt));
+    },
+  };
+}
+
+export interface ApprovalAwareStepTimeout {
+  readonly cancel: () => void;
+  readonly isPaused: () => boolean;
+  readonly getRemainingMs: () => number;
+  readonly onEnvelope: (envelope: EventEnvelope) => void;
+}
+
+export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTimeout>>(options: {
+  readonly sink: Pick<DaemonContext['sink'], 'subscribe' | 'getSession' | 'isClosed'>;
+  readonly sessionId: string;
+  readonly timeoutMs: number;
+  readonly onTimeout: () => void;
+  readonly isStopped?: (() => boolean) | undefined;
+  readonly clock?: PausableTimerClock<THandle> | undefined;
+  /** When true, caller forwards envelopes via `onEnvelope` instead of creating a separate `sink.subscribe`. */
+  readonly manualFeed?: boolean | undefined;
+}): ApprovalAwareStepTimeout {
+  const pendingApprovalIds = new Set<string>();
+  let sessionWaitingApproval = false;
+  let disposed = false;
+
+  const isClosedOrStopped = (): boolean =>
+    disposed || Boolean(options.isStopped?.()) || options.sink.isClosed();
+
+  const stepTimeout = createPausableStepTimeout(
+    options.timeoutMs,
+    () => {
+      if (disposed) return;
+      disposed = true;
+      unsub();
+      options.onTimeout();
+    },
+    options.clock,
+  );
+
+  const syncApprovalPause = (): void => {
+    if (disposed) return;
+    const liveStatus = !isClosedOrStopped()
+      ? options.sink.getSession(options.sessionId)?.status
+      : undefined;
+    if (pendingApprovalIds.size > 0 || sessionWaitingApproval || liveStatus === 'waiting_approval') {
+      stepTimeout.pause();
+    } else {
+      stepTimeout.resume();
+    }
+  };
+
+  const onEnvelope = (envelope: EventEnvelope): void => {
+    if (disposed) return;
+    const ev = envelope.event;
+    if (ev.type === 'approval.requested' && ev.approval.sessionId === options.sessionId) {
+      if (ev.approval.status === 'pending') {
+        pendingApprovalIds.add(ev.approval.id);
+      }
+      syncApprovalPause();
+    } else if (ev.type === 'approval.resolved' && ev.approval.sessionId === options.sessionId) {
+      pendingApprovalIds.delete(ev.approval.id);
+      const liveStatus = !isClosedOrStopped()
+        ? options.sink.getSession(options.sessionId)?.status
+        : undefined;
+      if (liveStatus !== 'waiting_approval') {
+        sessionWaitingApproval = false;
+      }
+      syncApprovalPause();
+    } else if (ev.type === 'session.updated' && ev.session.id === options.sessionId) {
+      sessionWaitingApproval = ev.session.status === 'waiting_approval';
+      syncApprovalPause();
+    }
+  };
+
+  const unsub = options.manualFeed ? () => {} : options.sink.subscribe(onEnvelope);
+
+  // Sync initial session status in case the session is already parked in waiting_approval
+  syncApprovalPause();
+
+  return {
+    cancel(): void {
+      if (disposed) return;
+      disposed = true;
+      stepTimeout.cancel();
+      unsub();
+    },
+    isPaused: () => stepTimeout.isPaused(),
+    getRemainingMs: () => stepTimeout.getRemainingMs(),
+    onEnvelope,
+  };
+}
 
 const BUILTIN_VIRTUAL_ROUTE_RESERVED_PROVIDERS: ReadonlySet<string> = new Set([
   ...RESERVED_BUILTIN_PROVIDER_IDS,
@@ -113,6 +289,8 @@ export interface DaemonTurnPipeline {
     priorOutputs: Readonly<Record<string, string>>,
     signal?: AbortSignal,
     context?: WorkflowStepRunContext,
+    timeoutMs?: number,
+    timerClock?: PausableTimerClock,
   ) => Promise<string>;
   readonly runWorkflowToolInDaemon: WorkflowToolRunner;
 }
@@ -346,10 +524,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   const spawnDelegatedSession = async (
     req: SpawnDelegatedSessionRequest & { readonly onSessionCreated?: ((sessionId: string) => void) | undefined },
   ): Promise<SpawnDelegatedSessionResult> => {
-    if ((req.targetNodeId || req.placement) && daemon.clusterBridges) {
-      const remoteSpawned = await daemon.clusterBridges.trySpawnRemoteDelegatedSession(req);
-      if (remoteSpawned) return remoteSpawned;
-    }
     const parentDepth = req.parentSessionId ? (delegationDepth.get(req.parentSessionId) ?? 0) : 0;
     if (parentDepth >= MAX_DELEGATE_DEPTH) {
       throw new Error(`Delegation depth limit (${MAX_DELEGATE_DEPTH}) reached; cannot spawn nested subagent`);
@@ -362,6 +536,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const reservationId = `pending_${randomUUID()}`;
     pendingDelegateReservations.add(reservationId);
     try {
+      if ((req.targetNodeId || req.placement) && daemon.clusterBridges) {
+        const remoteSpawned = await daemon.clusterBridges.trySpawnRemoteDelegatedSession(req);
+        if (remoteSpawned) return remoteSpawned;
+      }
       const parent = req.parentSessionId ? sink.getSession(req.parentSessionId) : undefined;
       const project = resolveTargetProject(req.projectId ?? parent?.projectId, 'spawn delegated subagent');
       const projectId = project.id;
@@ -2395,11 +2573,18 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     priorOutputs: Readonly<Record<string, string>>,
     signal?: AbortSignal,
     context?: WorkflowStepRunContext,
+    timeoutMs?: number,
+    timerClock?: PausableTimerClock,
   ): Promise<string> => {
     const effectiveCallerSignal = signal ?? context?.signal;
     if (effectiveCallerSignal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped || sink.isClosed()) {
       throw new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled');
     }
+    const rawStepTimeout = timeoutMs ?? step.timeoutMs ?? context?.timeoutMs ?? DEFAULT_WORKFLOW_STEP_TIMEOUT_MS;
+    const effectiveTimeoutMs =
+      typeof rawStepTimeout === 'number' && Number.isFinite(rawStepTimeout) && rawStepTimeout > 0
+        ? Math.floor(rawStepTimeout)
+        : DEFAULT_WORKFLOW_STEP_TIMEOUT_MS;
     const project = resolveTargetProject(context?.projectId, `run workflow step "${step.name}"`);
     const priorSummary = Object.entries(priorOutputs)
       .map(([k, v]) => `[${k}]: ${v.slice(0, 800)}`)
@@ -2426,10 +2611,15 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (!stepUnattendedCaller && !isPeerExposed(sess.id)) {
       engine.setSessionInteractiveOwner(sess.id, true);
     }
+    const stepClock: PausableTimerClock<unknown> = timerClock ?? {
+      now: daemon.clockNow,
+      setTimeout: (fn, ms) => setTimeout(fn, ms),
+      clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    };
     return new Promise<string>((resolveStep, rejectStep) => {
       let settled = false;
       const cleanup = (): void => {
-        clearTimeout(timer);
+        stepTimeout.cancel();
         unsub();
         effectiveCallerSignal?.removeEventListener('abort', onAbort);
         daemonShutdownAbort.signal.removeEventListener('abort', onAbort);
@@ -2447,32 +2637,41 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         safeCancelTurn();
         rejectStep(new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled'));
       };
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        safeCancelTurn();
-        rejectStep(new Error(`Workflow step "${step.name}" timed out`));
-      }, 120_000);
-      unrefTimer(timer);
+      const stepTimeout = createApprovalAwareStepTimeout({
+        sink,
+        sessionId: sess.id,
+        timeoutMs: effectiveTimeoutMs,
+        isStopped: () => live.daemonStopped,
+        clock: stepClock,
+        manualFeed: true,
+        onTimeout: () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          safeCancelTurn();
+          rejectStep(new Error(`Workflow step "${step.name}" timed out`));
+        },
+      });
       effectiveCallerSignal?.addEventListener('abort', onAbort, { once: true });
       daemonShutdownAbort.signal.addEventListener('abort', onAbort, { once: true });
       const unsub = sink.subscribe((envelope) => {
         if (settled) return;
-        if (envelope.sessionId !== sess.id && !(envelope.event.type === 'session.deleted' && envelope.event.sessionId === sess.id)) return;
-        if (envelope.event.type === 'turn.completed') {
+        stepTimeout.onEnvelope(envelope);
+        const ev = envelope.event;
+        if (envelope.sessionId !== sess.id && !(ev.type === 'session.deleted' && ev.sessionId === sess.id)) return;
+        if (ev.type === 'turn.completed') {
           settled = true;
           cleanup();
-          resolveStep(envelope.event.content);
-        } else if (envelope.event.type === 'turn.failed') {
+          resolveStep(ev.content);
+        } else if (ev.type === 'turn.failed') {
           settled = true;
           cleanup();
-          rejectStep(new Error(envelope.event.error));
-        } else if (envelope.event.type === 'turn.cancelled') {
+          rejectStep(new Error(ev.error));
+        } else if (ev.type === 'turn.cancelled') {
           settled = true;
           cleanup();
           rejectStep(new Error('Workflow step cancelled'));
-        } else if (envelope.event.type === 'session.deleted') {
+        } else if (ev.type === 'session.deleted') {
           settled = true;
           cleanup();
           rejectStep(new Error(`Workflow step "${step.name}" session deleted`));

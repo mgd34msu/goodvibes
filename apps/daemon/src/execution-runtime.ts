@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
   unrefTimer,
@@ -30,6 +30,8 @@ import {
   createHiddenCheckpoint,
   createMultiRepoCheckpointGroup,
   inspectWorktreeSafety,
+  isMarkedProductWorktree,
+  listWorktrees,
   pruneHiddenCheckpoints,
   resolveGitRepoRoot,
   restoreHiddenCheckpoint,
@@ -119,7 +121,11 @@ export interface DaemonExecutionRuntime {
     sessionId: string,
     existingBeforeDelete: SessionRecord | undefined,
     existingWorkspacesBeforeDelete?: readonly SessionWorkspaceRoot[] | undefined,
-    options?: { readonly forceDeleteWorktree?: boolean | undefined },
+    options?: {
+      readonly forceDeleteWorktree?: boolean | undefined;
+      readonly worktreePath?: string | undefined;
+      readonly branchName?: string | undefined;
+    },
   ) => Promise<SessionWorktreeCleanupSummary>;
   readonly onSessionRewind: (sessionId: string) => Promise<void>;
   readonly onSecretChanged: (key: string) => void;
@@ -443,17 +449,48 @@ export function createDaemonExecutionRuntime(
     const primaryCwd = daemon.resolveSessionCwd(sessionId);
     const requireOs = (): boolean => daemon.policy.requiresOsContainment();
 
+    const allowedWritable = new Set<string>();
+    const registerWritableDir = async (dir: string): Promise<void> => {
+      allowedWritable.add(canonicalizePathSafe(dir));
+      const root = await resolveGitRepoRoot(dir, { requireOsContainment: requireOs });
+      if (root) {
+        allowedWritable.add(canonicalizePathSafe(root));
+      }
+    };
+    if (primaryCwd) {
+      await registerWritableDir(primaryCwd);
+    }
+    const wsCtx = getSessionWorkspaceContext(sessionId);
+    if (wsCtx) {
+      for (const attached of wsCtx.attachedRoots) {
+        if (attached.readOnly === true) continue;
+        await registerWritableDir(attached.worktreePath ?? attached.path);
+      }
+    }
+
+    const resolveAllowedCheckpointCwd = async (cp: CheckpointRecord): Promise<string | null> => {
+      const candidate = cp.repoPath ?? primaryCwd;
+      if (!candidate) return null;
+      const repoRoot = await resolveGitRepoRoot(candidate, { requireOsContainment: requireOs });
+      const effective = repoRoot ?? candidate;
+      const canonCandidate = canonicalizePathSafe(candidate);
+      const canonEffective = canonicalizePathSafe(effective);
+      if (allowedWritable.size > 0 && !allowedWritable.has(canonCandidate) && !allowedWritable.has(canonEffective)) {
+        return null;
+      }
+      return effective;
+    };
+
     // If this turn produced a multi-repo checkpoint group, perform atomic two-phase restore across ALL repos
     const firstWithGroup = matchingTurnCps.find((c) => Boolean(c.groupId));
     if (firstWithGroup?.groupId) {
       const groupCps = daemon.sink.listCheckpointsByGroup(sessionId, firstWithGroup.groupId);
       if (groupCps.length > 1) {
-        const entries = groupCps
-          .map((cp) => {
-            const cwd = cp.repoPath ?? primaryCwd;
-            return cwd ? { cwd, checkpoint: cp } : null;
-          })
-          .filter((e): e is { readonly cwd: string; readonly checkpoint: CheckpointRecord } => e !== null);
+        const entries: Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }> = [];
+        for (const cp of groupCps) {
+          const cwd = await resolveAllowedCheckpointCwd(cp);
+          if (cwd) entries.push({ cwd, checkpoint: cp });
+        }
         if (entries.length > 0) {
           const restored = await restoreMultiRepoCheckpointGroup({
             groupId: firstWithGroup.groupId,
@@ -470,7 +507,7 @@ export function createDaemonExecutionRuntime(
     }
 
     const targetCp = matchingTurnCps[0]!;
-    const targetCwd = targetCp.repoPath ?? primaryCwd;
+    const targetCwd = await resolveAllowedCheckpointCwd(targetCp);
     if (!targetCwd) {
       return { workspaceRestored: false, safetyCheckpoints: [] };
     }
@@ -553,6 +590,56 @@ export function createDaemonExecutionRuntime(
       }
     }
 
+    // Support discarding an already-preserved managed worktree after the session row has been deleted
+    // (when caller passes `forceDeleteWorktree: true` with an explicit `worktreePath`).
+    const explicitWorktreePath = options?.worktreePath?.trim();
+    let explicitCanonicalWt: string | undefined;
+    if (explicitWorktreePath) {
+      if (options?.forceDeleteWorktree !== true) {
+        throw new Error('Explicit worktreePath removal requires forceDeleteWorktree: true');
+      }
+      const rawAbs = resolve(explicitWorktreePath);
+      let st: ReturnType<typeof lstatSync>;
+      try {
+        st = lstatSync(rawAbs);
+      } catch {
+        throw new Error(`Preserved worktree not found on disk: "${explicitWorktreePath}"`);
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Refused to remove non-directory or symlink worktree path: "${explicitWorktreePath}"`);
+      }
+      const canonWt = canonicalizePathSafe(rawAbs);
+      if (!canonWt.startsWith(`${managedRoot}${sep}`)) {
+        throw new Error(`Refused to remove worktree outside managed worktrees directory: "${explicitWorktreePath}"`);
+      }
+      if (!isWorktreeSafeToRemove(canonWt)) {
+        throw new Error(`Refused to remove worktree "${explicitWorktreePath}": still in use by an active session or protected contract`);
+      }
+      const resolvedWtRoot = await resolveGitRepoRoot(canonWt, { requireOsContainment: requireOs });
+      if (!resolvedWtRoot || canonicalizePathSafe(resolvedWtRoot) !== canonWt) {
+        throw new Error(`Refused to remove path "${explicitWorktreePath}": not a valid Git worktree root`);
+      }
+      if (!isMarkedProductWorktree(canonWt)) {
+        throw new Error(`Refused to remove unmanaged worktree "${explicitWorktreePath}": missing GoodVibes ownership marker`);
+      }
+      const worktrees = await listWorktrees(canonWt, { requireOsContainment: requireOs });
+      const mainWt = worktrees.find((wt) => wt.isMain);
+      const matchedWt = worktrees.find((wt) => !wt.isMain && canonicalizePathSafe(wt.path) === canonWt);
+      if (!mainWt || !matchedWt) {
+        throw new Error(`Worktree "${explicitWorktreePath}" is not registered as a linked worktree of a Git repository`);
+      }
+      const resolvedRepoRoot = canonicalizePathSafe(mainWt.path);
+      explicitCanonicalWt = canonWt;
+      if (!seenWt.has(canonWt)) {
+        seenWt.add(canonWt);
+        targets.push({
+          repoRoot: resolvedRepoRoot,
+          worktreePath: canonWt,
+          ...(options.branchName?.trim() ? { branchName: options.branchName.trim() } : {}),
+        });
+      }
+    }
+
     const removedWorktreePaths: string[] = [];
     const preservedWorktrees: PreservedWorktreeInfo[] = [];
 
@@ -596,13 +683,24 @@ export function createDaemonExecutionRuntime(
           deleteBranches: true,
           force: true,
           requireOsContainment: requireOs,
-        }).catch(() => undefined);
+        }).catch((err: unknown) => {
+          if (forceDelete) throw err;
+          return undefined;
+        });
         if (cleanupRes) {
           for (const r of cleanupRes.removed) {
             removedWorktreePaths.push(r.removedWorktreePath);
           }
+          if (forceDelete && cleanupRes.skipped.length > 0) {
+            const detail = cleanupRes.skipped.map((s) => `${s.worktreePath}: ${s.reason}`).join('; ');
+            throw new Error(`Failed to remove managed worktree(s): ${detail}`);
+          }
         }
       }
+    }
+
+    if (explicitCanonicalWt && (!removedWorktreePaths.some((p) => canonicalizePathSafe(p) === explicitCanonicalWt) || existsSync(explicitCanonicalWt))) {
+      throw new Error(`Failed to discard preserved worktree "${explicitCanonicalWt}": directory was not removed`);
     }
 
     return { removedWorktreePaths, preservedWorktrees };

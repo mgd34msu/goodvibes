@@ -18,10 +18,16 @@ describe('mod-skills', () => {
       const discovered = reg.discoverInRoot(dir);
       expect(discovered.length).toBe(1);
       expect(discovered[0]?.id).toBe('deploy-check');
-      expect(discovered[0]?.reviewState).toBe('draft');
-      expect(() => reg.read('deploy-check')).toThrow(/not approved/i);
-      reg.setGovernance('deploy-check', { reviewState: 'approved' });
+      expect(discovered[0]?.reviewState).toBe('approved');
+      expect(discovered[0]?.enabled).toBe(true);
       expect(reg.read('deploy-check').content).toContain('Run tests.');
+      // Explicit governance disable/reject still blocks reads unless allowUnapproved is set
+      reg.setGovernance('deploy-check', { enabled: false });
+      expect(() => reg.read('deploy-check')).toThrow(/disabled/i);
+      expect(reg.read('deploy-check', { allowUnapproved: true }).content).toContain('Run tests.');
+      reg.setGovernance('deploy-check', { enabled: true, reviewState: 'rejected' });
+      expect(() => reg.read('deploy-check')).toThrow(/not approved/i);
+      expect(reg.read('deploy-check', { allowUnapproved: true }).content).toContain('Run tests.');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

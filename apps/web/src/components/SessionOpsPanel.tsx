@@ -48,6 +48,9 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
   // Handoff (v1 + chunked v2)
   const [handoffPeerId, setHandoffPeerId] = useState('');
   const [handoffTargetUrl, setHandoffTargetUrl] = useState('');
+  const [handoffTargetBearerToken, setHandoffTargetBearerToken] = useState('');
+  const [handoffIncludeGit, setHandoffIncludeGit] = useState(true);
+  const [handoffScrubSecrets, setHandoffScrubSecrets] = useState(false);
   const [handoffPayloadJson, setHandoffPayloadJson] = useState('');
   const [useChunkedV2, setUseChunkedV2] = useState(false);
 
@@ -69,6 +72,7 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
     setResultTitle('');
     setResultJson('');
     setLastShareUrl('');
+    setHandoffTargetBearerToken('');
   });
 
   const disabled = !client || busy;
@@ -295,7 +299,10 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
         </Suspense>
       )}
 
-      {subTab === 'handoff' && (
+      {subTab === 'handoff' && (() => {
+        const usingTargetUrl = !handoffPeerId.trim() && handoffTargetUrl.trim().length > 0;
+        const missingTargetToken = usingTargetUrl && !handoffTargetBearerToken.trim();
+        return (
         <div className="gv-dest-stack">
           <div className="gv-card">
             <strong>Send Thread Handoff to Peer Daemon</strong>
@@ -315,20 +322,65 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
                 onChange={(e) => setHandoffTargetUrl(e.target.value)}
               />
             </div>
+            {usingTargetUrl && (
+              <div className="gv-row-wrap" style={{ gap: 6, marginTop: 6 }}>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  className="gv-input"
+                  style={{ flex: 1 }}
+                  aria-label="Target Bearer Token"
+                  placeholder="Target Bearer Token (required for Target URL)"
+                  value={handoffTargetBearerToken}
+                  onChange={(e) => setHandoffTargetBearerToken(e.target.value)}
+                />
+              </div>
+            )}
+            <div className="gv-row-wrap" style={{ gap: 12, marginTop: 6 }}>
+              <label className="gv-row" style={{ gap: 6, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={handoffIncludeGit}
+                  onChange={(e) => setHandoffIncludeGit(e.target.checked)}
+                />
+                Include Git state
+              </label>
+              <label className="gv-row" style={{ gap: 6, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={handoffScrubSecrets}
+                  onChange={(e) => setHandoffScrubSecrets(e.target.checked)}
+                />
+                Scrub secrets on fallback
+              </label>
+            </div>
             <button
               type="button"
               className="gv-btn gv-btn-accent"
-              disabled={disabled || !activeSessionId || (!handoffPeerId.trim() && !handoffTargetUrl.trim())}
-              onClick={() => void runRpc(
-                'session.handoff',
-                () => callWithStepUp('session.handoff', {
-                  sessionId: activeSessionId!,
-                  ...(handoffPeerId.trim() ? { peerId: handoffPeerId.trim() } : { targetUrl: handoffTargetUrl.trim() }),
-                  includeDiff: true,
-                  version: 2,
-                }),
-                'Completed thread handoff',
-              )}
+              disabled={disabled || !activeSessionId || (!handoffPeerId.trim() && !handoffTargetUrl.trim()) || missingTargetToken}
+              onClick={() => {
+                const tokenSnapshot = handoffTargetBearerToken.trim();
+                void runRpc(
+                  'session.handoff',
+                  async () => {
+                    try {
+                      return await callWithStepUp('session.handoff', {
+                        sessionId: activeSessionId!,
+                        ...(handoffPeerId.trim()
+                          ? { peerId: handoffPeerId.trim() }
+                          : { targetUrl: handoffTargetUrl.trim(), targetBearerToken: tokenSnapshot }),
+                        includeDiff: handoffIncludeGit,
+                        includeGit: handoffIncludeGit,
+                        scrubOnSecretFallback: handoffScrubSecrets,
+                        version: 2,
+                      });
+                    } finally {
+                      setHandoffTargetBearerToken('');
+                    }
+                  },
+                  'Completed thread handoff',
+                );
+              }}
             >
               <ArrowRightLeft size={12} /> Send Handoff
             </button>
@@ -365,7 +417,8 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
             </button>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {subTab === 'share' && (
         <div className="gv-card">

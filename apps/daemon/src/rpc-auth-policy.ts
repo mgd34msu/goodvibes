@@ -161,6 +161,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'auth.oidc.configure': ADMIN_FORBIDDEN_RELAY,
   'auth.oidc.revokeUser': ADMIN_FORBIDDEN_RELAY,
   'auth.oidc.status': SCOPED_READ_FORBIDDEN,
+  'auth.oidc.unrevokeUser': ADMIN_FORBIDDEN_RELAY,
   'auth.subscription.cancel': ADMIN_FORBIDDEN_RELAY,
   'auth.subscription.complete': ADMIN_FORBIDDEN_RELAY,
   'auth.subscription.logout': ADMIN_FORBIDDEN_RELAY,

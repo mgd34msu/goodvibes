@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
@@ -12,6 +13,11 @@ import {
   type NativeDriverSessionOptions,
 } from '@goodvibes/driver-native';
 import type { EventSink } from '@goodvibes/kernel';
+import {
+  ClusterService,
+  createEphemeralClusterSecretStore,
+  generateNodeKeyBundle,
+} from '@goodvibes/mod-cluster';
 import { ToolRegistry } from '@goodvibes/tools-core';
 import {
   authorizePrincipalSessionScope,
@@ -694,40 +700,85 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     assertClampedNonOwner(delRes.body.result!.sessionId);
 
     // 6. Remote cluster delegation (trySpawnRemoteDelegatedSession): non-owner OIDC admin user
-    //    spawns remote GPU worker and records non-owner exposure + turnInputParty before replication!
+    //    spawns remote GPU worker over a real encrypted loopback mesh and records non-owner
+    //    exposure + turnInputParty before replication!
     expect((await callRpc(daemon.url, ownerAuth, 'modules.setEnabled', { moduleId: 'mod-cluster', enabled: true })).body.ok).toBe(true);
-    expect((await callRpc(daemon.url, ownerAuth, 'cluster.registerNode', {
-      id: 'worker-gpu-posture-1',
-      label: 'GPU Worker',
-      endpoint: 'https://worker-gpu-posture-1.example.test:8443',
-      capabilities: ['gpu'],
-      loadScore: 0.1,
-    })).body.ok).toBe(true);
-    expect((await callRpc(daemon.url, ownerAuth, 'auth.oidc.configure', {
-      enabled: true,
-      issuerUrl: idp.issuerBase,
-      clientId: 'gv-cluster-admin',
-      clientSecret: 'test-oidc-cluster',
-      redirectUri: `${daemon.url}/api/auth/oidc/callback`,
-      roleMapping: { admins: 'admin' },
-      defaultRole: 'viewer',
-      allowInsecureLoopback: true,
-    })).body.ok).toBe(true);
-    idp.setNextUser({ sub: 'u-host-admin', email: 'admin@example.test', groups: ['admins'] });
-    const adminCookie = await idp.loginCookie(daemon.url);
-    const adminHeaders = { cookie: adminCookie, origin: daemon.url };
-
-    const remoteSpawnRes = await callRpc<{ sessionId: string; hostNodeId?: string }>(daemon.url, adminHeaders, 'delegate.spawn', {
-      projectId: proj.id,
-      title: 'RemoteAdminDelegate',
-      prompt: 'remote non-owner user task',
-      placement: { requiredCapabilities: ['gpu'], fallbackLocal: false },
+    const createdGroupRes = await callRpc<{ joinKey: string }>(daemon.url, ownerAuth, 'cluster.group.create', {
+      name: 'posture-mesh',
     });
-    expect(remoteSpawnRes.body.ok).toBe(true);
-    expect(remoteSpawnRes.body.result?.hostNodeId).toBe('worker-gpu-posture-1');
-    const remoteSid = remoteSpawnRes.body.result!.sessionId;
-    expect(daemon.engine.getSessionOverrides(remoteSid)?.turnInputParty?.party).toBe('other');
-    expect(daemon.sink.listExposures().some((e) => e.sessionId === remoteSid && e.surface === 'delegate.spawn')).toBe(true);
+    expect(createdGroupRes.body.ok).toBe(true);
+    const workerDb = new Database(':memory:');
+    const workerCluster = new ClusterService(workerDb, {
+      nodeId: 'worker-gpu-posture-1',
+      label: 'GPU Worker',
+      secretStore: createEphemeralClusterSecretStore(),
+    });
+    try {
+      const workerKeys = generateNodeKeyBundle();
+      const admitRes = await callRpc<{ ok: boolean; bundle?: Parameters<ClusterService['group']['joinFromAdmissionBundle']>[0]['bundle'] }>(
+        daemon.url,
+        ownerAuth,
+        'cluster.group.admit',
+        {
+          candidateNodeId: 'worker-gpu-posture-1',
+          candidateLabel: 'GPU Worker',
+          candidateVersion: '4.2.3',
+          candidatePublicKeys: {
+            identityPublicPem: workerKeys.identityPublicPem,
+            agreementPublicPem: workerKeys.agreementPublicPem,
+          },
+          joinKey: createdGroupRes.body.result!.joinKey,
+        },
+      );
+      expect(admitRes.body.ok).toBe(true);
+      expect(admitRes.body.result?.ok).toBe(true);
+      expect(
+        workerCluster.group.joinFromAdmissionBundle({
+          nodeKeys: workerKeys,
+          bundle: admitRes.body.result!.bundle!,
+        }).ok,
+      ).toBe(true);
+      const workerMeshInfo = workerCluster.listenMesh({ host: '127.0.0.1', port: 0 });
+      expect((await callRpc(daemon.url, ownerAuth, 'cluster.mesh.connectPeer', {
+        peerId: 'worker-gpu-posture-1',
+        url: workerMeshInfo.url,
+      })).body.ok).toBe(true);
+      expect((await callRpc(daemon.url, ownerAuth, 'cluster.registerNode', {
+        id: 'worker-gpu-posture-1',
+        label: 'GPU Worker',
+        endpoint: 'https://worker-gpu-posture-1.example.test:8443',
+        capabilities: ['gpu'],
+        loadScore: 0.1,
+      })).body.ok).toBe(true);
+      expect((await callRpc(daemon.url, ownerAuth, 'auth.oidc.configure', {
+        enabled: true,
+        issuerUrl: idp.issuerBase,
+        clientId: 'gv-cluster-admin',
+        clientSecret: 'test-oidc-cluster',
+        redirectUri: `${daemon.url}/api/auth/oidc/callback`,
+        roleMapping: { admins: 'admin' },
+        defaultRole: 'viewer',
+        allowInsecureLoopback: true,
+      })).body.ok).toBe(true);
+      idp.setNextUser({ sub: 'u-host-admin', email: 'admin@example.test', groups: ['admins'] });
+      const adminCookie = await idp.loginCookie(daemon.url);
+      const adminHeaders = { cookie: adminCookie, origin: daemon.url };
+
+      const remoteSpawnRes = await callRpc<{ sessionId: string; hostNodeId?: string }>(daemon.url, adminHeaders, 'delegate.spawn', {
+        projectId: proj.id,
+        title: 'RemoteAdminDelegate',
+        prompt: 'remote non-owner user task',
+        placement: { requiredCapabilities: ['gpu'], fallbackLocal: false },
+      });
+      expect(remoteSpawnRes.body.ok).toBe(true);
+      expect(remoteSpawnRes.body.result?.hostNodeId).toBe('worker-gpu-posture-1');
+      const remoteSid = remoteSpawnRes.body.result!.sessionId;
+      expect(daemon.engine.getSessionOverrides(remoteSid)?.turnInputParty?.party).toBe('other');
+      expect(daemon.sink.listExposures().some((e) => e.sessionId === remoteSid && e.surface === 'delegate.spawn')).toBe(true);
+    } finally {
+      await workerCluster.dispose();
+      workerDb.close();
+    }
   });
 
   test('session.contextEdit rejects add mutations while a turn is running and allows list and idle add', async () => {

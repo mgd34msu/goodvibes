@@ -732,13 +732,43 @@ export async function handleDaemonManagementCommand(input: {
       );
     }
   }
+  const parsePairOriginOverride = (args: readonly string[]): { readonly ok: true; readonly origin?: string } | { readonly ok: false; readonly error: string } => {
+    let origin: string | undefined;
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i]!;
+      let rawVal: string | undefined;
+      if (arg === '--origin') {
+        rawVal = args[++i]?.trim();
+        if (!rawVal) {
+          return { ok: false, error: 'Missing value for --origin. Usage: goodvibes pair [--origin https://...]' };
+        }
+      } else if (arg.startsWith('--origin=')) {
+        rawVal = arg.slice('--origin='.length).trim();
+        if (!rawVal) {
+          return { ok: false, error: 'Missing value for --origin. Usage: goodvibes pair [--origin https://...]' };
+        }
+      } else {
+        return { ok: false, error: `Unexpected argument "${arg}" for pair. Usage: goodvibes pair [--origin https://...]` };
+      }
+      try {
+        const u = new URL(rawVal);
+        if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password) {
+          return { ok: false, error: `Invalid --origin "${rawVal}" (expected http:// or https:// URL without credentials)` };
+        }
+        origin = `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
+      } catch {
+        return { ok: false, error: `Invalid --origin "${rawVal}" (expected http:// or https:// URL)` };
+      }
+    }
+    return { ok: true, ...(origin ? { origin } : {}) };
+  };
+  let pairOriginOverride: string | undefined;
   if (parsed.command === 'pair' && parsed.subArgs.length > 0) {
-    return emitUsageError(
-      `Unexpected argument "${parsed.subArgs[0]}" for pair. Usage: goodvibes pair`,
-      parsed.output,
-      out,
-      errOut,
-    );
+    const parsedOrigin = parsePairOriginOverride(parsed.subArgs);
+    if (!parsedOrigin.ok) {
+      return emitUsageError(parsedOrigin.error, parsed.output, out, errOut);
+    }
+    pairOriginOverride = parsedOrigin.origin;
   }
 
   if (parsed.command === 'remote' && parsed.subArgs[0] === 'discover') {
@@ -789,15 +819,38 @@ export async function handleDaemonManagementCommand(input: {
 
   if (parsed.command === 'pair' || parsed.command === 'remote') {
     await client.call('modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true }).catch(() => {});
-    const baseUrl = wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
+    const baseUrl = pairOriginOverride ?? wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
     const qr = await client.call<{ code: string; url: string; ascii: string; expiresAt: number }>('remote.pairingQr', {
       baseUrl,
       ttlMs: 300_000,
     });
+    const isLoopbackPairingUrl = (rawUrl: string): boolean => {
+      try {
+        const u = new URL(rawUrl);
+        const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        return (
+          h === '127.0.0.1'
+          || h === 'localhost'
+          || h === '::1'
+          || h === '0.0.0.0'
+          || h === '::'
+          || h.endsWith('.localhost')
+          || /^127\.\d+\.\d+\.\d+$/.test(h)
+        );
+      } catch {
+        return false;
+      }
+    };
+    const loopbackWarning = isLoopbackPairingUrl(qr.url) || isLoopbackPairingUrl(baseUrl)
+      ? `Warning: Pairing URL (${sanitizeDisplayText(baseUrl)}) points to a loopback address. Phones scanning a loopback QR code will try to reach their own localhost and cannot connect. Restart the daemon on a reachable interface (\`goodvibes daemon --hostname 0.0.0.0\`) or expose it via Tailscale / Cloudflare Tunnel and pass \`-- --origin https://...\` (or generate the QR from WebUI -> Places -> Remote Access).`
+      : undefined;
     if (parsed.output === 'json') {
-      out(`${JSON.stringify(qr, null, 2)}\n`);
+      out(`${JSON.stringify(loopbackWarning ? { ...qr, warning: loopbackWarning } : qr, null, 2)}\n`);
     } else {
-      out(`Single-use pairing code: ${sanitizeDisplayText(qr.code)} (expires ${new Date(qr.expiresAt).toISOString()})\nURL: ${sanitizeDisplayText(qr.url)}\n\n${stripAllAnsi(qr.ascii)}\n`);
+      if (loopbackWarning) {
+        errOut(`${loopbackWarning}\n`);
+      }
+      out(`Single-use pairing code: ${sanitizeDisplayText(qr.code)} (expires ${new Date(qr.expiresAt).toISOString()})\nURL: ${sanitizeDisplayText(qr.url)}\n${loopbackWarning ? `\n${loopbackWarning}\n` : ''}\n${stripAllAnsi(qr.ascii)}\n`);
     }
     return 0;
   }

@@ -10,7 +10,7 @@ import {
   useHasCursor, useLastError, usePendingApprovals, usePendingSecretPrompts, usePermissionState, useProjectList, useSessionList,
 } from './lib/client-store.ts';
 import {
-  consumePairingFragment, sendDesktopNotification, subscribeDesktopMenuEvents, type ResolvedDaemonConnection,
+  consumePairingFragment, defaultSameOriginWsUrl, sendDesktopNotification, subscribeDesktopMenuEvents, type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
@@ -32,6 +32,174 @@ import {
 import { useClientPool, type PendingPairInfo } from './app/useClientPool.ts';
 import { useDeepLinks, type ConfirmDenyApprovalState, type PendingApprovalActionState } from './app/useDeepLinks.ts';
 import { performWebAuthnStepUpAssertion, useStepUpQueue, type WebAuthnStepUpRequest } from './app/useStepUpQueue.ts';
+
+export interface ExtractedShareLocation {
+  readonly token: string;
+  readonly cleanedUrl: string;
+}
+
+export interface ShareRedeemSuccess {
+  readonly ok: true;
+  readonly shareId: string;
+  readonly role: string;
+  readonly sessionId: string;
+  readonly roomId?: string | undefined;
+  readonly expiresAt?: number | undefined;
+}
+
+export type ShareRedeemOutcome =
+  | ShareRedeemSuccess
+  | { readonly ok: false; readonly needsPasscode: true; readonly message: string }
+  | { readonly ok: false; readonly needsPasscode?: false | undefined; readonly message: string; readonly code?: string | undefined };
+
+export interface SessionDeleteRpcResult {
+  readonly ok?: boolean | undefined;
+  readonly worktreePreserved?: boolean | undefined;
+  readonly worktreePath?: string | undefined;
+  readonly warning?: string | undefined;
+}
+
+/**
+ * Extract a guest share token from `#/share/<token>`, `#share/<token>`, `?share=<token>`,
+ * or `/share/<token>` and compute a scrubbed URL free of the share secret.
+ */
+export function extractShareTokenFromLocation(loc: {
+  readonly pathname: string;
+  readonly search: string;
+  readonly hash: string;
+}): ExtractedShareLocation | null {
+  const safeDecode = (raw: string): string => {
+    try {
+      return decodeURIComponent(raw).trim();
+    } catch {
+      return raw.trim();
+    }
+  };
+  let token = '';
+  let nextPath = loc.pathname || '/';
+  const searchParams = new URLSearchParams(loc.search || '');
+  let nextHash = loc.hash || '';
+
+  const hashClean = (loc.hash || '').replace(/^#\/?/, '');
+  const hashPath = hashClean.split('?')[0] ?? '';
+  if (hashPath.startsWith('share/')) {
+    token = safeDecode(hashPath.slice('share/'.length).split('/')[0] ?? '');
+    nextHash = '#/chat';
+  }
+  if (!token && searchParams.has('share')) {
+    token = (searchParams.get('share') ?? '').trim();
+  }
+  if (searchParams.has('share')) {
+    searchParams.delete('share');
+  }
+  if (!token && nextPath.startsWith('/share/')) {
+    token = safeDecode(nextPath.slice('/share/'.length).split('/')[0] ?? '');
+    nextPath = '/';
+    if (!nextHash) nextHash = '#/chat';
+  } else if (nextPath.startsWith('/share/')) {
+    nextPath = '/';
+  }
+
+  if (!token) return null;
+  const qs = searchParams.toString();
+  const cleanedUrl = `${nextPath}${qs ? `?${qs}` : ''}${nextHash || '#/chat'}`;
+  return { token, cleanedUrl };
+}
+
+/**
+ * Redeem a guest share link token against same-origin `POST /api/share/redeem` (JSON body only,
+ * `credentials: 'include'` so the scoped `HttpOnly` `gv_session` guest cookie is persisted).
+ */
+export async function redeemShareToken(
+  token: string,
+  opts?: {
+    readonly passcode?: string | undefined;
+    readonly apiBaseUrl?: string | undefined;
+    readonly fetchImpl?: ((input: string | URL | Request, init?: RequestInit) => Promise<Response>) | undefined;
+  },
+): Promise<ShareRedeemOutcome> {
+  const fetcher = opts?.fetchImpl ?? fetch;
+  const base = opts?.apiBaseUrl ? opts.apiBaseUrl.replace(/\/+$/, '') : '';
+  const url = `${base}/api/share/redeem`;
+  let resp: Response;
+  try {
+    resp = await fetcher(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token,
+        ...(opts?.passcode !== undefined ? { passcode: opts.passcode } : {}),
+        includeTicket: true,
+      }),
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      message: `Unable to redeem share link: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  let body: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = await resp.json();
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      body = parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Non-JSON response
+  }
+  if (resp.ok && body['ok'] === true && typeof body['sessionId'] === 'string' && body['sessionId'].trim()) {
+    return {
+      ok: true,
+      shareId: typeof body['shareId'] === 'string' ? body['shareId'] : '',
+      role: typeof body['role'] === 'string' ? body['role'] : 'view',
+      sessionId: body['sessionId'].trim(),
+      ...(typeof body['roomId'] === 'string' && body['roomId'].trim() ? { roomId: body['roomId'].trim() } : {}),
+      ...(typeof body['expiresAt'] === 'number' && Number.isFinite(body['expiresAt']) ? { expiresAt: body['expiresAt'] } : {}),
+    };
+  }
+  const code = typeof body['code'] === 'string' ? body['code'] : undefined;
+  const reason = typeof body['reason'] === 'string' ? body['reason'] : undefined;
+  if (
+    resp.status === 403
+    && (code === 'SHARE_PASSCODE_REQUIRED' || code === 'SHARE_INVALID_PASSCODE' || reason === 'passcode_required' || reason === 'invalid_passcode')
+  ) {
+    return {
+      ok: false,
+      needsPasscode: true,
+      message: code === 'SHARE_INVALID_PASSCODE' || reason === 'invalid_passcode'
+        ? 'Incorrect passcode for this shared session. Please try again.'
+        : 'This shared session requires a passcode.',
+    };
+  }
+  const serverMessage = typeof body['message'] === 'string' && body['message'].trim()
+    ? body['message'].trim()
+    : `Share link could not be redeemed (HTTP ${resp.status}).`;
+  return {
+    ok: false,
+    message: serverMessage,
+    ...(code ? { code } : {}),
+  };
+}
+
+/**
+ * Format user-facing status for `session.delete`, surfacing any preserved managed worktree warning.
+ */
+export function formatSessionDeleteOutcome(
+  res: SessionDeleteRpcResult | null | undefined,
+): { readonly preserved: boolean; readonly message: string; readonly worktreePath?: string | undefined } {
+  if (res?.worktreePreserved) {
+    const fallback = res.worktreePath
+      ? `Deleted chat session, but preserved its managed worktree at ${res.worktreePath} because it has uncommitted changes or unmerged commits.`
+      : 'Deleted chat session, but preserved its managed worktree on disk because it has uncommitted changes or unmerged commits.';
+    return {
+      preserved: true,
+      message: res.warning?.trim() || fallback,
+      ...(res.worktreePath ? { worktreePath: res.worktreePath } : {}),
+    };
+  }
+  return { preserved: false, message: 'Deleted chat session' };
+}
 
 export {
   buildClientRoutes, buildClusterMembershipNodes, normalizeHttpBaseUrl, performSignOutReset,
@@ -66,6 +234,7 @@ export function App() {
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const deepLinkSeqRef = useRef<number>(1);
   const initialPairPendingRef = useRef<boolean>(false);
+  const pendingGuestSessionIdRef = useRef<string | null>(null);
   const recentlyCreatedSessionRef = useRef<{ readonly id: string; readonly hostEpoch: number } | null>(null);
   const accountFooterRef = useRef<HTMLDivElement | null>(null);
 
@@ -108,9 +277,29 @@ export function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [pendingPair, setPendingPair] = useState<PendingPairInfo | null>(() => {
     const parsed = consumePairingFragment();
-    initialPairPendingRef.current = Boolean(parsed);
+    if (parsed) initialPairPendingRef.current = true;
     return parsed;
   });
+  const [pendingShareToken, setPendingShareToken] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const extracted = extractShareTokenFromLocation(window.location);
+    if (!extracted) return null;
+    try {
+      window.history.replaceState(null, '', extracted.cleanedUrl);
+    } catch {
+      // Restricted history API
+    }
+    initialPairPendingRef.current = true;
+    return extracted.token;
+  });
+  const [sharePasscodePrompt, setSharePasscodePrompt] = useState<{
+    readonly token: string;
+    readonly message: string;
+  } | null>(null);
+  const [sharePasscodeInput, setSharePasscodeInput] = useState('');
+  const [shareRedeemBusy, setShareRedeemBusy] = useState(false);
+  const [shareRedeemError, setShareRedeemError] = useState<string | null>(null);
+  const [guestShareBanner, setGuestShareBanner] = useState<ShareRedeemSuccess | null>(null);
   const [blockedExternalNotice, setBlockedExternalNotice] = useState<ResolvedDaemonConnection['blockedExternalWs']>(undefined);
   const [newProjectPath, setNewProjectPath] = useState('');
   const [selectedProjectId, setSelectedProjectId] = useState<string>('all');
@@ -123,6 +312,11 @@ export function App() {
     try { return JSON.parse(safeGetLocalStorage('gv_archived_sessions') ?? '[]') as string[]; } catch { return []; }
   });
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [preservedWorktreeConfirm, setPreservedWorktreeConfirm] = useState<{
+    readonly sessionId: string;
+    readonly warning: string;
+    readonly worktreePath?: string | undefined;
+  } | null>(null);
   const [confirmYoloPending, setConfirmYoloPending] = useState<null | 'autonomy' | 'permission-mode'>(null);
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState('');
@@ -180,6 +374,7 @@ export function App() {
     readonly envId: string;
   }): void => {
     setConfirmDeleteId(null);
+    setPreservedWorktreeConfirm(null);
     setConfirmYoloPending(null);
     setConfirmDenyApproval((prev) => {
       if (opts.isInitialBootstrapConnect && prev?.preConnect) {
@@ -203,6 +398,7 @@ export function App() {
 
   const onReconnectResetUi = useCallback((): void => {
     setConfirmDeleteId(null);
+    setPreservedWorktreeConfirm(null);
     setConfirmYoloPending(null);
     setRenamingSessionId(null);
     setRenameText('');
@@ -215,6 +411,7 @@ export function App() {
 
   const onSwitchEnvironmentResetUi = useCallback((): void => {
     setConfirmDeleteId(null);
+    setPreservedWorktreeConfirm(null);
     setConfirmYoloPending(null);
     setConfirmDenyApproval(null);
     setReasoningEffort('medium');
@@ -234,6 +431,11 @@ export function App() {
     setPaletteOpen(false);
     setShortcutsOpen(false);
     setConfirmDeleteId(null);
+    setPreservedWorktreeConfirm(null);
+    setGuestShareBanner(null);
+    setSharePasscodePrompt(null);
+    setShareRedeemError(null);
+    pendingGuestSessionIdRef.current = null;
     setConfirmYoloPending(null);
     setConfirmDenyApproval(null);
     setReasoningEffort('medium');
@@ -520,6 +722,69 @@ export function App() {
     callWithStepUp,
     notify,
   });
+
+  // Redeem guest share links (`#/share/<token>`, `?share=<token>`, `/share/<token>`) via JSON POST
+  const submitShareRedeem = useCallback(async (token: string, passcode?: string): Promise<void> => {
+    setShareRedeemBusy(true);
+    setShareRedeemError(null);
+    try {
+      const outcome = await redeemShareToken(token, { passcode });
+      if (outcome.ok) {
+        setSharePasscodePrompt(null);
+        setSharePasscodeInput('');
+        setGuestShareBanner(outcome);
+        pendingGuestSessionIdRef.current = outcome.sessionId;
+        handleReconnect(defaultSameOriginWsUrl(), '');
+        setActiveSessionId(outcome.sessionId);
+        setDestination('chat');
+        notify(`Joined shared session (${outcome.role})`, 'success');
+      } else if (outcome.needsPasscode) {
+        setSharePasscodePrompt({ token, message: outcome.message });
+      } else {
+        initialPairPendingRef.current = false;
+        setSharePasscodePrompt(null);
+        setShareRedeemError(outcome.message);
+        notify(outcome.message, 'error');
+      }
+    } finally {
+      setShareRedeemBusy(false);
+    }
+  }, [handleReconnect, notify]);
+
+  useEffect(() => {
+    if (!pendingShareToken) return;
+    const token = pendingShareToken;
+    setPendingShareToken(null);
+    void submitShareRedeem(token);
+  }, [pendingShareToken, submitShareRedeem]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onShareHash = (): void => {
+      const extracted = extractShareTokenFromLocation(window.location);
+      if (!extracted) return;
+      try {
+        window.history.replaceState(null, '', extracted.cleanedUrl);
+      } catch {
+        // Restricted history API
+      }
+      setPendingShareToken(extracted.token);
+    };
+    window.addEventListener('hashchange', onShareHash);
+    return () => window.removeEventListener('hashchange', onShareHash);
+  }, []);
+
+  useEffect(() => {
+    const targetGuestSid = pendingGuestSessionIdRef.current;
+    if (!targetGuestSid || connection !== 'connected') return;
+    if (activeSessionId !== targetGuestSid) {
+      setActiveSessionId(targetGuestSid);
+      setDestination('chat');
+    }
+    if (sessions.some((s) => s.id === targetGuestSid)) {
+      pendingGuestSessionIdRef.current = null;
+    }
+  }, [activeSessionId, connection, sessions]);
 
   // Trigger desktop notification when a new approval arrives
   useEffect(() => {
@@ -821,6 +1086,8 @@ export function App() {
         // against the live modal stack; never dismiss background modals in a static order here.
         if (
           confirmDeleteId !== null
+          || preservedWorktreeConfirm !== null
+          || sharePasscodePrompt !== null
           || confirmYoloPending !== null
           || confirmDenyApproval !== null
           || paletteOpen
@@ -843,7 +1110,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, paletteOpen, pluginPromptQueue.length, renamingSessionId, settingsOpen, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
+  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, paletteOpen, pluginPromptQueue.length, preservedWorktreeConfirm, renamingSessionId, settingsOpen, sharePasscodePrompt, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
 
   const paletteContext: AppPaletteContext = useMemo(() => ({
     activeSessionId,
@@ -957,9 +1224,71 @@ export function App() {
   const recentSessions = useMemo(() => filteredSessions.slice(0, 5), [filteredSessions]);
   const activeFleetCount = fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length;
 
+  const shareBanners = (
+    <>
+      {guestShareBanner && (
+        <div className="gv-banner" role="status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '6px 12px', fontSize: 12 }}>
+          <span>
+            Guest share session ({guestShareBanner.role})
+            {guestShareBanner.expiresAt ? ` · expires ${new Date(guestShareBanner.expiresAt).toLocaleString()}` : ''}
+          </span>
+          <button type="button" className="gv-btn" onClick={() => setGuestShareBanner(null)}>Dismiss</button>
+        </div>
+      )}
+
+      {shareRedeemError && (
+        <div className="gv-banner gv-banner-error" role="alert" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '6px 12px', fontSize: 12 }}>
+          <span>{shareRedeemError}</span>
+          <button type="button" className="gv-btn" onClick={() => setShareRedeemError(null)}>Dismiss</button>
+        </div>
+      )}
+
+      {sharePasscodePrompt && (
+        <div className="gv-banner" role="dialog" aria-label="Shared session passcode" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 12 }}>{sharePasscodePrompt.message}</span>
+          <input
+            type="password"
+            className="gv-input"
+            aria-label="Share link passcode"
+            placeholder="Enter passcode"
+            value={sharePasscodeInput}
+            disabled={shareRedeemBusy}
+            onChange={(e) => setSharePasscodeInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && sharePasscodeInput.trim()) {
+                void submitShareRedeem(sharePasscodePrompt.token, sharePasscodeInput);
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="gv-btn gv-btn-accent"
+            disabled={shareRedeemBusy || !sharePasscodeInput.trim()}
+            onClick={() => void submitShareRedeem(sharePasscodePrompt.token, sharePasscodeInput)}
+          >
+            {shareRedeemBusy ? 'Joining…' : 'Join Session'}
+          </button>
+          <button
+            type="button"
+            className="gv-btn"
+            disabled={shareRedeemBusy}
+            onClick={() => {
+              initialPairPendingRef.current = false;
+              setSharePasscodePrompt(null);
+              setSharePasscodeInput('');
+            }}
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+    </>
+  );
+
   if (signedOut) {
     return (
       <ErrorBoundary>
+        {shareBanners}
         <Suspense fallback={null}>
           <LazySignedOutGate
             connection={connection}
@@ -1095,6 +1424,8 @@ export function App() {
             onOpenInspector={openInspector}
             onToggleInspector={toggleInspector}
           />
+
+          {shareBanners}
 
           {(connection !== 'connected' || pendingPair !== null || blockedExternalNotice !== undefined || activeStepUpPrompt !== null) && (
             <Suspense fallback={null}>
@@ -1379,7 +1710,7 @@ export function App() {
           <ConfirmDialog
             open
             title="Delete Chat Session"
-            message="This permanently removes the conversation transcript and checkpoints from local SQLite storage."
+            message="This permanently removes the conversation transcript and checkpoints from local SQLite storage. Any managed git worktree with uncommitted changes or unmerged commits will be preserved safely on disk unless you explicitly discard it."
             confirmLabel="Delete"
             danger
             onCancel={() => setConfirmDeleteId(null)}
@@ -1389,10 +1720,47 @@ export function App() {
               if (!targetId) return;
               const reqEpoch = hostEpochRef.current;
               try {
-                await callWithStepUp('session.delete', { sessionId: targetId });
+                const res = await callWithStepUp<SessionDeleteRpcResult>('session.delete', { sessionId: targetId });
                 if (hostEpochRef.current !== reqEpoch) return;
                 if (activeSessionId === targetId) setActiveSessionId(undefined);
-                notify('Deleted chat session', 'info');
+                const outcome = formatSessionDeleteOutcome(res);
+                notify(outcome.message, 'info');
+                if (outcome.preserved) {
+                  setPreservedWorktreeConfirm({
+                    sessionId: targetId,
+                    warning: outcome.message,
+                    ...(outcome.worktreePath ? { worktreePath: outcome.worktreePath } : {}),
+                  });
+                }
+              } catch (err) {
+                if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+              }
+            }}
+          />
+        </Suspense>
+      )}
+
+      {preservedWorktreeConfirm !== null && (
+        <Suspense fallback={null}>
+          <ConfirmDialog
+            open
+            title="Discard Preserved Worktree?"
+            message={`${preservedWorktreeConfirm.warning}\n\nCancel to keep the preserved worktree safely on disk, or confirm to permanently discard its uncommitted changes and unmerged commits.`}
+            confirmLabel="Discard Worktree"
+            danger
+            onCancel={() => setPreservedWorktreeConfirm(null)}
+            onConfirm={async () => {
+              const target = preservedWorktreeConfirm;
+              setPreservedWorktreeConfirm(null);
+              if (!target) return;
+              const reqEpoch = hostEpochRef.current;
+              try {
+                await callWithStepUp('session.delete', {
+                  sessionId: target.sessionId,
+                  forceDeleteWorktree: true,
+                });
+                if (hostEpochRef.current !== reqEpoch) return;
+                notify('Discarded preserved worktree', 'info');
               } catch (err) {
                 if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
               }

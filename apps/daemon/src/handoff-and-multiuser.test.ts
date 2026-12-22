@@ -1,9 +1,15 @@
+import { Database } from 'bun:sqlite';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createHash, generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentDriver, DriverSession, DriverSessionOptions } from '@goodvibes/driver-core';
+import {
+  ClusterService,
+  createEphemeralClusterSecretStore,
+  generateNodeKeyBundle,
+} from '@goodvibes/mod-cluster';
 import { runContained } from '@goodvibes/sandbox';
 import {
   authorizePrincipalRpc,
@@ -901,40 +907,99 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     // Mark sleeping worker as draining/sleeping so routeJob skips it
     await callRpc(daemon.url, ownerAuth, 'cluster.setDraining', { id: 'worker-sleep-2', draining: true });
 
-    // Spawn remote delegated subagent by capability
-    const spawnRes = await callRpc(daemon.url, ownerAuth, 'delegate.spawn', {
+    // Before joining an encrypted cluster mesh group, fallbackLocal: false must fail fast without creating a stuck session
+    const sessionsBeforeMesh = daemon.sink.listSessions().length;
+    const preMeshRes = await callRpc(daemon.url, ownerAuth, 'delegate.spawn', {
       projectId: proj.id,
-      title: 'Remote GPU Task',
+      title: 'Should Fail Outside Mesh',
       prompt: 'Run benchmark on GPU worker',
       placement: { requiredCapabilities: ['gpu'], fallbackLocal: false },
     });
-    expect(spawnRes.status).toBe(200);
-    const spawned = spawnRes.body['result'] as {
-      sessionId: string;
-      hostNodeId?: string;
-      remoteSessionId?: string;
-      fencingToken?: number;
-    };
-    expect(spawned.hostNodeId).toBe('worker-gpu-1');
-    expect(spawned.remoteSessionId).toBeTruthy();
-    expect(spawned.fencingToken).toBe(1);
+    expect(preMeshRes.body['ok']).toBe(false);
+    expect(JSON.stringify(preMeshRes.body)).toMatch(/not in an active cluster mesh group/i);
+    expect(daemon.sink.listSessions().length).toBe(sessionsBeforeMesh);
 
-    // Verify Fleet node carries remote cluster metadata and forwards control verbs via onRemoteControl -> job.control
-    const fleetNodeId = `sub_${spawned.sessionId}`;
-    const fleetNode = daemon.fleet.getProcessNode(fleetNodeId);
-    expect(fleetNode?.hostNodeId).toBe('worker-gpu-1');
-    expect(fleetNode?.fencingToken).toBe(1);
+    // Pair worker-gpu-1 into an active encrypted loopback mesh group and connect over WebSocket mesh
+    const groupCreate = await callRpc(daemon.url, ownerAuth, 'cluster.group.create', { name: 'handoff-mesh' });
+    expect(groupCreate.body['ok']).toBe(true);
+    const joinKey = (groupCreate.body['result'] as { joinKey: string }).joinKey;
 
-    const steerRes = await callRpc(daemon.url, ownerAuth, 'fleet.steer', {
-      nodeId: fleetNodeId,
-      message: 'Focus on p99 latency',
+    const workerDb = new Database(':memory:');
+    const workerCluster = new ClusterService(workerDb, {
+      nodeId: 'worker-gpu-1',
+      label: 'GPU Worker',
+      secretStore: createEphemeralClusterSecretStore(),
     });
-    expect(steerRes.status).toBe(200);
+    try {
+      const workerKeys = generateNodeKeyBundle();
+      const admitRes = await callRpc(daemon.url, ownerAuth, 'cluster.group.admit', {
+        candidateNodeId: 'worker-gpu-1',
+        candidateLabel: 'GPU Worker',
+        candidateVersion: '4.2.3',
+        candidatePublicKeys: {
+          identityPublicPem: workerKeys.identityPublicPem,
+          agreementPublicPem: workerKeys.agreementPublicPem,
+        },
+        joinKey,
+      });
+      expect(admitRes.body['ok']).toBe(true);
+      const admitPayload = admitRes.body['result'] as {
+        ok: boolean;
+        bundle?: Parameters<ClusterService['group']['joinFromAdmissionBundle']>[0]['bundle'];
+      };
+      expect(admitPayload.ok).toBe(true);
+      expect(
+        workerCluster.group.joinFromAdmissionBundle({
+          nodeKeys: workerKeys,
+          bundle: admitPayload.bundle!,
+        }).ok,
+      ).toBe(true);
+      const workerMesh = workerCluster.listenMesh({ host: '127.0.0.1', port: 0 });
+      const connectRes = await callRpc(daemon.url, ownerAuth, 'cluster.mesh.connectPeer', {
+        peerId: 'worker-gpu-1',
+        url: workerMesh.url,
+      });
+      expect(connectRes.body['ok']).toBe(true);
 
-    const pauseRes = await callRpc(daemon.url, ownerAuth, 'fleet.pause', { nodeId: fleetNodeId });
-    expect(pauseRes.status).toBe(200);
+      // Spawn remote delegated subagent by capability
+      const spawnRes = await callRpc(daemon.url, ownerAuth, 'delegate.spawn', {
+        projectId: proj.id,
+        title: 'Remote GPU Task',
+        prompt: 'Run benchmark on GPU worker',
+        placement: { requiredCapabilities: ['gpu'], fallbackLocal: false },
+      });
+      expect(spawnRes.status).toBe(200);
+      expect(spawnRes.body['ok']).toBe(true);
+      const spawned = spawnRes.body['result'] as {
+        sessionId: string;
+        hostNodeId?: string;
+        remoteSessionId?: string;
+        fencingToken?: number;
+      };
+      expect(spawned.hostNodeId).toBe('worker-gpu-1');
+      expect(spawned.remoteSessionId).toBeTruthy();
+      expect(spawned.fencingToken).toBe(1);
 
-    const killRes = await callRpc(daemon.url, ownerAuth, 'fleet.kill', { nodeId: fleetNodeId });
-    expect(killRes.status).toBe(200);
+      // Verify Fleet node carries remote cluster metadata and forwards control verbs via onRemoteControl -> job.control
+      const fleetNodeId = `sub_${spawned.sessionId}`;
+      const fleetNode = daemon.fleet.getProcessNode(fleetNodeId);
+      expect(fleetNode?.hostNodeId).toBe('worker-gpu-1');
+      expect(fleetNode?.fencingToken).toBe(1);
+
+      const steerRes = await callRpc(daemon.url, ownerAuth, 'fleet.steer', {
+        nodeId: fleetNodeId,
+        message: 'Focus on p99 latency',
+      });
+      expect(steerRes.status).toBe(200);
+
+      const pauseRes = await callRpc(daemon.url, ownerAuth, 'fleet.pause', { nodeId: fleetNodeId });
+      expect(pauseRes.status).toBe(200);
+
+      const killRes = await callRpc(daemon.url, ownerAuth, 'fleet.kill', { nodeId: fleetNodeId });
+      expect(killRes.status).toBe(200);
+    } finally {
+      await workerCluster.dispose();
+      workerDb.close();
+    }
   });
 });

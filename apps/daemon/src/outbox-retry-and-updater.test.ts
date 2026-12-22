@@ -104,7 +104,7 @@ describe('regressions', () => {
               }
               // On retry attempt 2, delegatedChildSessions MUST still be intact:
               // 1) Fleet node `sub_<sessionId>` is still `running` (not finished prematurely in attempt 1 finally)
-              // 2) `onApprovalDetailed` takes the fail-closed autonomous path instead of blocking for interactive owner approval
+              // 2) `onApprovalDetailed` emits a real interactive owner approval prompt on the child session
               delegatedRetryFleetStatus = daemonRef?.sink
                 .listFleetNodes()
                 .find((n) => n.id === `sub_${opts.sessionId}`)?.status;
@@ -180,9 +180,13 @@ describe('regressions', () => {
         resolveDelegatedDone = r;
       });
       let childSessionId = '';
+      let delegatedApprovalsRequested = 0;
       const unsubDelegated = daemon.sink.subscribe((env) => {
         if (childSessionId && env.sessionId === childSessionId) {
-          if (env.event.type === 'turn.completed') {
+          if (env.event.type === 'approval.requested') {
+            delegatedApprovalsRequested += 1;
+            daemon.engine.resolveApproval(env.event.approval.id, true);
+          } else if (env.event.type === 'turn.completed') {
             resolveDelegatedDone({ type: 'turn.completed', content: env.event.content });
           } else if (env.event.type === 'turn.failed' || env.event.type === 'turn.cancelled') {
             resolveDelegatedDone({ type: env.event.type });
@@ -206,10 +210,10 @@ describe('regressions', () => {
           content: 'delegated-recovered-on-attempt-2',
         });
         expect(attemptsByPrompt.get('TRANSIENT_DELEGATED')).toBe(2);
-        // Delegated child remained tracked as running & autonomous on retry attempt 2
+        // Delegated child remained tracked as running on retry attempt 2 and prompted owner interactively
         expect(delegatedRetryFleetStatus).toBe('running');
-        expect(delegatedRetryApprovalReason ?? '').toMatch(/Autonomous session deferred to owner approval/i);
-        expect(daemon.sink.listApprovals().filter((a) => a.sessionId === childSessionId)).toHaveLength(0);
+        expect(delegatedRetryApprovalReason ?? '').toMatch(/Approved by owner/i);
+        expect(delegatedApprovalsRequested).toBe(1);
         // Once settled via turn.completed, unsubRuntimeEvents finished the subagent fleet node
         expect(
           daemon.sink.listFleetNodes().find((n) => n.id === `sub_${childSessionId}`)?.status,
@@ -943,7 +947,7 @@ describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => 
             const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
             if (url.endsWith('/latest')) {
               return Response.json({
-                version: '4.2.2',
+                version: '4.2.3',
                 assetUrl: 'https://releases.example.test/goodvibes-v4-linux-x64.tar.gz',
                 sha256: sha,
               });

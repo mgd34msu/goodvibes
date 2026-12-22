@@ -968,8 +968,19 @@ fn verifies_desktop_bridge_and_tauri_csp_conformance() {
     assert!(csp.contains("base-uri 'self'"), "CSP must lock base-uri to 'self'");
     assert!(csp.contains("form-action 'self'"), "CSP must lock form-action to 'self'");
     assert!(
-        csp.contains("frame-src 'self' https: http://127.0.0.1:* http://localhost:* http://[::1]:*;"),
-        "CSP frame-src must allow remote https: previews and IPv4/IPv6 loopback previews"
+        csp.contains("frame-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*;"),
+        "CSP frame-src must lock frames strictly to 'self' and IPv4/IPv6 loopback origins (no external https:)"
+    );
+    let frame_src_directive = csp
+        .split(';')
+        .map(str::trim)
+        .find(|d| d.starts_with("frame-src "))
+        .expect("frame-src directive");
+    assert!(
+        !frame_src_directive
+            .split_whitespace()
+            .any(|tok| tok == "https:" || tok == "http:" || tok == "*"),
+        "CSP frame-src must never permit arbitrary external schemes (https:, http:, or *)"
     );
     assert!(
         !csp.split(|c: char| c.is_whitespace() || c == ';')

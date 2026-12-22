@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  BundlePinRefusal,
   buildUstarTar,
   computeEd25519SpkiFingerprint,
+  fetchAndVerifyBundle,
   installVerifiedBundle,
   MAX_PANEL_FORM_FIELDS,
   MAX_PANEL_MARKDOWN_BYTES,
@@ -549,5 +552,195 @@ describe('Ed25519 Signed Plugin Catalog v2', () => {
         bundles: [{ ...sampleBundle(), manifestPubkeyFingerprint: 'not-64-hex' }],
       }),
     ).toThrow(/manifestPubkeyFingerprint/i);
+  });
+});
+
+describe('Git plugin bundle shallow-fetch fallback & security invariants', () => {
+  function encodePktLine(payload: string): Uint8Array {
+    const bytes = new TextEncoder().encode(payload);
+    const lenHex = (bytes.byteLength + 4).toString(16).padStart(4, '0');
+    const out = new Uint8Array(bytes.byteLength + 4);
+    out.set(new TextEncoder().encode(lenHex), 0);
+    out.set(bytes, 4);
+    return out;
+  }
+
+  function concatUint8(parts: readonly Uint8Array[]): Uint8Array {
+    const total = parts.reduce((acc, p) => acc + p.byteLength, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.byteLength;
+    }
+    return out;
+  }
+
+  test('falls back cleanly to shallow bare fetch + local git archive when git archive --remote is unavailable over HTTP(S), enforcing SHA-256, SSRF, protocol, refspec, and redirect rules', async () => {
+    const work = makeTmpDir('gv-git-bundle-fallback-');
+    const repoDir = join(work, 'src-repo');
+    mkdirSync(repoDir, { recursive: true });
+
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'GoodVibes Test',
+      GIT_AUTHOR_EMAIL: 'test@goodvibes.invalid',
+      GIT_COMMITTER_NAME: 'GoodVibes Test',
+      GIT_COMMITTER_EMAIL: 'test@goodvibes.invalid',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+    };
+
+    const runGit = (args: readonly string[], cwd = repoDir): Buffer =>
+      execFileSync('git', [...args], { cwd, env: gitEnv });
+
+    runGit(['init', '-b', 'main']);
+    const manifest = {
+      schemaVersion: 1,
+      id: 'git-fallback-plugin',
+      name: 'Git Fallback Plugin',
+      version: '1.0.0',
+      description: 'Plugin fetched via HTTPS shallow git fallback',
+      kind: 'plugin',
+      author: 'tester',
+      entry: 'index.js',
+      capabilities: {
+        runtime: ['register.tool'],
+        tools: ['git_fallback_ping'],
+        hooks: [],
+        configDomains: [],
+        channels: [],
+      },
+    };
+    writeFileSync(join(repoDir, 'goodvibes-bundle.json'), JSON.stringify(manifest, null, 2), 'utf8');
+    writeFileSync(
+      join(repoDir, 'index.js'),
+      `exports.activate = function(api) { api.registerTool('git_fallback_ping', { type: 'object', properties: {} }, () => 'pong'); };\n`,
+      'utf8',
+    );
+    runGit(['add', 'goodvibes-bundle.json', 'index.js']);
+    runGit(['commit', '-m', 'Initial plugin bundle']);
+    runGit(['tag', 'v1.0.0']);
+
+    const expectedTar = runGit(['archive', '--format=tar', 'main']);
+    const expectedSha256 = createHash('sha256').update(expectedTar).digest('hex');
+
+    // Local smart-HTTP git server mimicking GitHub HTTPS: supports git-upload-pack, rejects git-upload-archive
+    let uploadPackHits = 0;
+    let redirectTargetHit = false;
+    const srv = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: async (req) => {
+        const u = new URL(req.url);
+        if (u.pathname.startsWith('/redirected')) {
+          redirectTargetHit = true;
+          return new Response('should never be reached', { status: 200 });
+        }
+        if (u.pathname.startsWith('/redir.git')) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: `${u.origin}/redirected/repo.git` },
+          });
+        }
+        if (u.pathname === '/repo.git/info/refs' && u.searchParams.get('service') === 'git-upload-pack') {
+          const advertise = execFileSync(
+            'git',
+            ['upload-pack', '--stateless-rpc', '--advertise-refs', repoDir],
+            { env: gitEnv },
+          );
+          const body = concatUint8([
+            encodePktLine('# service=git-upload-pack\n'),
+            new TextEncoder().encode('0000'),
+            new Uint8Array(advertise),
+          ]);
+          return new Response(Buffer.from(body), {
+            status: 200,
+            headers: { 'content-type': 'application/x-git-upload-pack-advertisement' },
+          });
+        }
+        if (u.pathname === '/repo.git/git-upload-pack' && req.method === 'POST') {
+          uploadPackHits += 1;
+          const reqBuf = Buffer.from(await req.arrayBuffer());
+          const out = execFileSync(
+            'git',
+            ['upload-pack', '--stateless-rpc', repoDir],
+            { input: reqBuf, env: gitEnv },
+          );
+          return new Response(out, {
+            status: 200,
+            headers: { 'content-type': 'application/x-git-upload-pack-result' },
+          });
+        }
+        return new Response('git-upload-archive not supported', { status: 403 });
+      },
+    });
+
+    try {
+      const repoUrl = `http://127.0.0.1:${srv.port}/repo.git`;
+
+      // 1. Branch ref falls back from `git archive --remote` to bare shallow fetch + local `git archive`
+      const verifiedBranch = await fetchAndVerifyBundle(
+        { kind: 'git', location: repoUrl, ref: 'main', sha256: expectedSha256 },
+        { allowLocalhostUrl: true },
+      );
+      expect(uploadPackHits).toBeGreaterThanOrEqual(1);
+      expect(verifiedBranch.sha256).toBe(expectedSha256);
+      const unpacked = unpackBundleArchive(verifiedBranch.bytes);
+      expect(unpacked.manifest.id).toBe('git-fallback-plugin');
+      expect(unpacked.files.has('index.js')).toBe(true);
+
+      // 2. Tag ref works identically
+      const verifiedTag = await fetchAndVerifyBundle(
+        { kind: 'git', location: repoUrl, ref: 'v1.0.0', sha256: expectedSha256 },
+        { allowLocalhostUrl: true },
+      );
+      expect(verifiedTag.sha256).toBe(expectedSha256);
+
+      // 3. Mandatory SHA-256 mismatch is refused before unpacking
+      await expect(
+        fetchAndVerifyBundle(
+          { kind: 'git', location: repoUrl, ref: 'main', sha256: '0'.repeat(64) },
+          { allowLocalhostUrl: true },
+        ),
+      ).rejects.toThrow(/SHA-256 pin mismatch/i);
+
+      // 4. Local file:// protocol is strictly refused
+      await expect(
+        fetchAndVerifyBundle(
+          { kind: 'git', location: `file://${repoDir}`, ref: 'main', sha256: expectedSha256 },
+          { allowLocalhostUrl: true },
+        ),
+      ).rejects.toThrow();
+
+      // 5. SSRF / DNS-rebinding public HTTPS git destination is refused before spawning git
+      await expect(
+        fetchAndVerifyBundle(
+          { kind: 'git', location: 'https://rebind-git.example.test/org/plugin.git', ref: 'main', sha256: expectedSha256 },
+          { dnsLookupFn: async () => [{ address: '127.0.0.1' }] },
+        ),
+      ).rejects.toThrow(/restricted IP/i);
+
+      // 6. Refspec & option injection payloads are refused
+      for (const badRef of ['main:refs/heads/pwn', '+main', '--upload-pack=id', 'main..HEAD', 'HEAD@{0}']) {
+        await expect(
+          fetchAndVerifyBundle(
+            { kind: 'git', location: repoUrl, ref: badRef, sha256: expectedSha256 },
+            { allowLocalhostUrl: true },
+          ),
+        ).rejects.toThrow(BundlePinRefusal);
+      }
+
+      // 7. HTTP 302 redirect is STILL refused without following in both fast path and fallback
+      await expect(
+        fetchAndVerifyBundle(
+          { kind: 'git', location: `http://127.0.0.1:${srv.port}/redir.git`, ref: 'main', sha256: expectedSha256 },
+          { allowLocalhostUrl: true },
+        ),
+      ).rejects.toThrow(BundlePinRefusal);
+      expect(redirectTargetHit).toBe(false);
+    } finally {
+      srv.stop(true);
+    }
   });
 });

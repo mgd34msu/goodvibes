@@ -16,7 +16,7 @@ import {
 } from '@goodvibes/driver-native';
 import { endpointKind } from '@goodvibes/judgment';
 import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
-import { assertWithinWorkspace, discoverLocalOpenAiRuntimes, ensurePrivateSafeTmpCwd } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, discoverLocalOpenAiRuntimes, ensurePrivateSafeTmpCwd, isCloudMetadataHost } from '@goodvibes/sandbox';
 import {
   buildMcpOAuthPkceAuthorization,
   canonicalizeMcpPinEndpoint,
@@ -65,7 +65,12 @@ import {
 
 const mcpOAuthFlowMeta = new WeakMap<
   PendingMcpOAuthFlow,
-  { readonly existedAtStart: boolean; readonly expectedServerUrl: string }
+  {
+    readonly existedAtStart: boolean;
+    readonly expectedServerUrl: string;
+    readonly allowHttp?: boolean | undefined;
+    readonly approvedPrivateHosts?: ReadonlySet<string> | undefined;
+  }
 >();
 
 const MAX_SUBSCRIPTION_FLOWS = 64;
@@ -771,6 +776,7 @@ export function registerProviderRpcs(
       clientId: z.string().min(1).optional(),
       clientName: z.string().min(1).optional(),
       allowHttp: z.boolean().optional(),
+      allowPrivateHost: z.boolean().optional(),
     }),
     handler: async (p) => {
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
@@ -799,7 +805,19 @@ export function registerProviderRpcs(
         }
       }
       const expectedServerUrl = normalizeMcpUrlForComparison(existingUrlRaw ?? p.serverUrl);
-      const fetchOpts = { ...(p.allowHttp ? { allowHttp: true } : {}) };
+      let approvedPrivateHosts: ReadonlySet<string> | undefined;
+      if (p.allowPrivateHost) {
+        const parsedServer = new URL(p.serverUrl);
+        const serverHostLower = parsedServer.hostname.toLowerCase();
+        if (isCloudMetadataHost(serverHostLower)) {
+          throw new Error(`Refused cloud metadata OAuth URL "${p.serverUrl}"`);
+        }
+        approvedPrivateHosts = new Set<string>([serverHostLower]);
+      }
+      const fetchOpts = {
+        ...(p.allowHttp ? { allowHttp: true } : {}),
+        ...(approvedPrivateHosts ? { approvedPrivateHosts } : {}),
+      };
       const prm = await discoverProtectedResourceMetadata(p.serverUrl, fetchOpts);
       if (existingUrlRaw && !oauthTokenMatchesServerUrl(prm.resource, existingUrlRaw)) {
         throw new Error(
@@ -864,7 +882,12 @@ export function registerProviderRpcs(
         registration,
         createdAt: now,
       };
-      mcpOAuthFlowMeta.set(flowRecord, { existedAtStart, expectedServerUrl });
+      mcpOAuthFlowMeta.set(flowRecord, {
+        existedAtStart,
+        expectedServerUrl,
+        ...(p.allowHttp ? { allowHttp: true } : {}),
+        ...(approvedPrivateHosts ? { approvedPrivateHosts } : {}),
+      });
       pendingMcpOAuthFlows.set(auth.state, flowRecord);
       return {
         state: auth.state,
@@ -885,6 +908,7 @@ export function registerProviderRpcs(
       code: z.string().min(1),
       iss: z.string().optional(),
       allowHttp: z.boolean().optional(),
+      allowPrivateHost: z.boolean().optional(),
     }),
     handler: async (p) => {
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
@@ -904,12 +928,12 @@ export function registerProviderRpcs(
         if (!pending || pending !== initialPending || Date.now() - pending.createdAt > 10 * 60_000) {
           throw new Error('Invalid or expired MCP OAuth state');
         }
+        const meta = mcpOAuthFlowMeta.get(pending);
         const assertServerStillMatches = (): void => {
           const liveEntry = mcpClients.get(pending.serverId);
           const persistedRow = sink.db
             .query<{ transport: string; url: string | null }, [string]>('SELECT transport, url FROM mcp_servers WHERE id = ?')
             .get(pending.serverId);
-          const meta = mcpOAuthFlowMeta.get(pending);
           if (meta?.existedAtStart && !liveEntry && !persistedRow) {
             throw new Error(`MCP server "${pending.serverId}" was removed before OAuth completed`);
           }
@@ -931,6 +955,16 @@ export function registerProviderRpcs(
           }
         };
         assertServerStillMatches();
+        const effectiveAllowHttp = Boolean(p.allowHttp || meta?.allowHttp);
+        let effectiveApprovedPrivateHosts: ReadonlySet<string> | undefined = meta?.approvedPrivateHosts;
+        if (!effectiveApprovedPrivateHosts && p.allowPrivateHost) {
+          const parsedResource = new URL(pending.serverUrl);
+          const resourceHost = parsedResource.hostname.toLowerCase();
+          if (isCloudMetadataHost(resourceHost)) {
+            throw new Error(`Refused cloud metadata OAuth URL "${pending.serverUrl}"`);
+          }
+          effectiveApprovedPrivateHosts = new Set<string>([resourceHost]);
+        }
         const token = await exchangeMcpOAuthCode(
           {
             asMetadata: pending.asMetadata,
@@ -941,7 +975,10 @@ export function registerProviderRpcs(
             resourceUrl: pending.serverUrl,
             ...(p.iss !== undefined ? { callbackIss: p.iss } : {}),
           },
-          { ...(p.allowHttp ? { allowHttp: true } : {}) },
+          {
+            ...(effectiveAllowHttp ? { allowHttp: true } : {}),
+            ...(effectiveApprovedPrivateHosts ? { approvedPrivateHosts: effectiveApprovedPrivateHosts } : {}),
+          },
         );
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
           throw new Error('Daemon shutting down');

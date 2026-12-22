@@ -31,6 +31,9 @@ export function PersonalView(props: {
   const [selectedEmail, setSelectedEmail] = useState<{ id: string; fromAddr: string; toAddr?: string; subject: string; body: string; createdAt?: number } | null>(null);
   const [events, setEvents] = useState<Array<{ id: string; title: string; startIso: string; endIso: string; location?: string }>>([]);
   const [calendarAccounts, setCalendarAccounts] = useState<Array<{ id: string; label: string; provider: 'google-oauth' | 'msgraph-oauth' | 'caldav'; emailOrUser: string; caldavUrl?: string }>>([]);
+  const [calendarSubs, setCalendarSubs] = useState<Array<{ id: string; label: string; maskedUrl: string; calendarId: string; lastSyncedAt?: number }>>([]);
+  const [calSubLabel, setCalSubLabel] = useState('');
+  const [calSubUrl, setCalSubUrl] = useState('');
   const [occasions, setOccasions] = useState<Array<{ id: string; title: string; month: number; day: number }>>([]);
   const [checkins, setCheckins] = useState<Array<{ id: string; mood?: string; note: string; createdAt: number }>>([]);
   const [cards, setCards] = useState<Array<{ id: string; label: string; last4: string; expMonth?: number; expYear?: number; spendLimitUsd: number }>>([]);
@@ -184,6 +187,9 @@ export function PersonalView(props: {
       setSelectedEmail(null);
       setEvents([]);
       setCalendarAccounts([]);
+      setCalendarSubs([]);
+      setCalSubLabel('');
+      setCalSubUrl('');
       setOccasions([]);
       setCheckins([]);
       setCards([]);
@@ -231,13 +237,15 @@ export function PersonalView(props: {
       } else if (targetTab === 'calendar') {
         const fromIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
         const toIso = new Date(Date.now() + 365 * 86_400_000).toISOString();
-        const [res, accRes] = await Promise.all([
+        const [res, accRes, subsRes] = await Promise.all([
           reqClient.call<{ events: typeof events }>('calendar.range', { fromIso, toIso }),
           reqClient.call<{ accounts: typeof calendarAccounts }>('calendar.accounts.list', {}).catch(() => ({ accounts: [] })),
+          reqClient.call<{ subscriptions?: typeof calendarSubs }>('calendar.subscriptions.list', {}).catch(() => ({ subscriptions: [] })),
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setEvents(res.events ?? []);
         setCalendarAccounts(accRes.accounts ?? []);
+        setCalendarSubs(subsRes.subscriptions ?? []);
       } else if (targetTab === 'occasions') {
         const res = await reqClient.call<{ occasions: typeof occasions }>('occasions.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
@@ -299,6 +307,7 @@ export function PersonalView(props: {
     }
     if (tab !== 'calendar') {
       setCalAccSecret('');
+      setCalSubUrl('');
     }
     emailReadGenRef.current += 1;
     payCheckGenRef.current += 1;
@@ -493,6 +502,95 @@ export function PersonalView(props: {
                             onNotify(`Removed calendar account ${acc.label}`, 'info');
                           },
                         )}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+
+                <div className="gv-section-label" data-testid="calendar-subscriptions-panel">ICS Calendar Subscriptions ({calendarSubs.length})</div>
+                <input
+                  className="gv-input"
+                  aria-label="ICS subscription label"
+                  placeholder="Subscription label (e.g. Team Holidays)"
+                  value={calSubLabel}
+                  onChange={(e) => setCalSubLabel(e.target.value)}
+                />
+                <input
+                  className="gv-input"
+                  type="url"
+                  aria-label="ICS subscription URL"
+                  placeholder="HTTPS ICS feed URL (stored encrypted)"
+                  value={calSubUrl}
+                  onChange={(e) => setCalSubUrl(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="gv-btn"
+                  disabled={!calSubLabel.trim() || !calSubUrl.trim()}
+                  onClick={() => {
+                    const urlToSubmit = calSubUrl.trim();
+                    setCalSubUrl('');
+                    void runGuardedMutation(
+                      (c) => c.call('calendar.subscriptions.add', {
+                        label: calSubLabel.trim(),
+                        url: urlToSubmit,
+                      }),
+                      async () => {
+                        setCalSubLabel('');
+                        await loadTab('calendar');
+                        onNotify('Subscribed to ICS calendar feed', 'success');
+                      },
+                    );
+                  }}
+                >
+                  Subscribe ICS Feed
+                </button>
+                {calendarSubs.map((sub) => (
+                  <div key={sub.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <strong>{sub.label}</strong>
+                      <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>
+                        {sub.maskedUrl}{sub.lastSyncedAt ? ` · synced ${new Date(sub.lastSyncedAt).toLocaleString()}` : ''}
+                      </div>
+                    </div>
+                    <div className="gv-row" style={{ gap: 4, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        onClick={() => void runGuardedMutation(
+                          (c) => c.call<{ imported?: number; skipped?: boolean }>('calendar.subscriptions.sync', { subscriptionId: sub.id }),
+                          async (res) => {
+                            await loadTab('calendar');
+                            onNotify(
+                              res.skipped
+                                ? `${sub.label} unchanged (304 Not Modified)`
+                                : `Synced ${sub.label} (${res.imported ?? 0} event(s))`,
+                              'success',
+                            );
+                          },
+                        )}
+                      >
+                        Sync
+                      </button>
+                      <button
+                        type="button"
+                        className="gv-icon-btn"
+                        aria-label={`Remove ICS subscription ${sub.label}`}
+                        onClick={() => setConfirmAction({
+                          title: 'Remove ICS Subscription?',
+                          message: `Unsubscribe from "${sub.label}" (${sub.maskedUrl}) and delete its stored feed URL secret?`,
+                          confirmLabel: 'Remove Subscription',
+                          danger: true,
+                          run: () => runGuardedMutation(
+                            (c) => c.call('calendar.subscriptions.remove', { id: sub.id }),
+                            async () => {
+                              await loadTab('calendar');
+                              onNotify(`Removed ICS subscription ${sub.label}`, 'info');
+                            },
+                          ),
+                        })}
                       >
                         <Trash2 size={12} />
                       </button>

@@ -136,6 +136,7 @@ export interface PluginRuntimeToolRegistration {
   readonly name: string;
   readonly description: string;
   readonly riskClass: RiskClass;
+  readonly grantedCapabilities?: readonly string[] | undefined;
   readonly schema: Record<string, unknown>;
   readonly inputSchema: JsonSchemaObject;
   readonly zodSchema: z.ZodTypeAny;

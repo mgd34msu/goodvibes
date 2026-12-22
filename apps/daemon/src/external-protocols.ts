@@ -37,6 +37,8 @@ const RATE_LIMIT_MAX_REQUESTS = 60;
 const MAX_TRACKED_RUNS = 500;
 const MAX_PERSISTED_RUNS = 2_000;
 const RUN_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export const MAX_OPENAI_SSE_PENDING_BYTES = 4 * 1024 * 1024;
+export const MAX_OPENAI_SSE_PENDING_EVENTS = 512;
 
 interface TrackedExternalRun {
   readonly id: string;
@@ -593,6 +595,8 @@ export class ExternalProtocolsHandler {
     readonly helpers: HttpRequestHelpers;
     readonly liveAuth: ResolvedRequestAuth;
     readonly authorizePrincipal?: ((principal: AuthPrincipal) => boolean) | undefined;
+    readonly maxPendingBytes?: number | undefined;
+    readonly maxPendingEvents?: number | undefined;
     readonly run: (ctx: {
       readonly signal: AbortSignal;
       readonly revalidate: () => AuthPrincipal | null;
@@ -601,95 +605,152 @@ export class ExternalProtocolsHandler {
     }) => void;
   }): Response {
     const { req, helpers, liveAuth, authorizePrincipal, run } = input;
+    const maxPendingBytes = input.maxPendingBytes ?? MAX_OPENAI_SSE_PENDING_BYTES;
+    const maxPendingEvents = input.maxPendingEvents ?? MAX_OPENAI_SSE_PENDING_EVENTS;
     const encoder = new TextEncoder();
     let abortAndClose: () => void = () => {};
+    let flushPending: () => void = () => {};
 
-    const stream = new ReadableStream<Uint8Array>({
-      start: (controller) => {
-        let closed = false;
-        const streamAbort = new AbortController();
-        const combinedSignal = AbortSignal.any([req.signal, streamAbort.signal]);
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        start: (controller) => {
+          let closed = false;
+          let normalClosing = false;
+          const pendingChunks: Uint8Array[] = [];
+          let pendingBytes = 0;
+          const streamAbort = new AbortController();
+          const combinedSignal = AbortSignal.any([req.signal, streamAbort.signal]);
 
-        const cleanup = (): void => {
-          if (closed) return;
-          closed = true;
-          this.daemon.auth.activeSseClients.delete(clientHandle);
-          req.signal.removeEventListener('abort', onReqAbort);
-        };
+          const cleanup = (): void => {
+            if (closed) return;
+            closed = true;
+            pendingChunks.length = 0;
+            pendingBytes = 0;
+            this.daemon.auth.activeSseClients.delete(clientHandle);
+            req.signal.removeEventListener('abort', onReqAbort);
+          };
 
-        abortAndClose = (): void => {
-          const wasClosed = closed;
-          cleanup();
-          if (!streamAbort.signal.aborted) {
-            streamAbort.abort();
-          }
-          if (!wasClosed) {
-            try { controller.close(); } catch { /* already closed */ }
-          }
-        };
-
-        const onReqAbort = (): void => {
-          abortAndClose();
-        };
-
-        const { clientHandle, revalidate } = this.createManagedAuthHandle({
-          req,
-          liveAuth,
-          isInactive: () => closed || req.signal.aborted || streamAbort.signal.aborted,
-          onRevoke: abortAndClose,
-          authorizePrincipal,
-        });
-
-        const sendJson = (payload: Record<string, unknown>): boolean => {
-          if (closed) return false;
-          try {
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
-            return true;
-          } catch {
-            abortAndClose();
-            return false;
-          }
-        };
-
-        const closeNormal = (trailingLine?: string): void => {
-          if (closed) return;
-          if (trailingLine !== undefined) {
-            if (!revalidate()) return;
-            try {
-              controller.enqueue(encoder.encode(trailingLine));
-            } catch {
-              abortAndClose();
-              return;
+          abortAndClose = (): void => {
+            const wasClosed = closed;
+            cleanup();
+            if (!streamAbort.signal.aborted) {
+              streamAbort.abort();
             }
+            if (!wasClosed) {
+              try { controller.close(); } catch { /* already closed */ }
+            }
+          };
+
+          const onReqAbort = (): void => {
+            abortAndClose();
+          };
+
+          flushPending = (): void => {
+            if (closed) return;
+            while (
+              pendingChunks.length > 0
+              && (controller.desiredSize === null || controller.desiredSize > 0)
+            ) {
+              const next = pendingChunks.shift()!;
+              pendingBytes = Math.max(0, pendingBytes - next.byteLength);
+              try {
+                controller.enqueue(next);
+              } catch {
+                abortAndClose();
+                return;
+              }
+            }
+            if (normalClosing && pendingChunks.length === 0) {
+              cleanup();
+              try { controller.close(); } catch { /* already closed */ }
+            }
+          };
+
+          const enqueueChunk = (chunk: Uint8Array): boolean => {
+            if (closed) return false;
+            flushPending();
+            if (closed) return false;
+            if (chunk.byteLength > maxPendingBytes) {
+              abortAndClose();
+              return false;
+            }
+            if (pendingChunks.length === 0 && (controller.desiredSize === null || controller.desiredSize > 0)) {
+              try {
+                controller.enqueue(chunk);
+                return true;
+              } catch {
+                abortAndClose();
+                return false;
+              }
+            }
+            // Enforce strict per-stream pending event count and byte caps; close and abort
+            // stalled readers on overflow so slow SSE consumers cannot exhaust daemon memory.
+            if (
+              pendingChunks.length >= maxPendingEvents
+              || pendingBytes + chunk.byteLength > maxPendingBytes
+            ) {
+              abortAndClose();
+              return false;
+            }
+            pendingChunks.push(chunk);
+            pendingBytes += chunk.byteLength;
+            return true;
+          };
+
+          const { clientHandle, revalidate } = this.createManagedAuthHandle({
+            req,
+            liveAuth,
+            isInactive: () => closed || req.signal.aborted || streamAbort.signal.aborted,
+            onRevoke: abortAndClose,
+            authorizePrincipal,
+          });
+
+          const sendJson = (payload: Record<string, unknown>): boolean => {
+            if (closed || normalClosing) return false;
+            return enqueueChunk(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+          };
+
+          const closeNormal = (trailingLine?: string): void => {
+            if (closed || normalClosing) return;
+            if (trailingLine !== undefined) {
+              if (!revalidate()) return;
+              if (!enqueueChunk(encoder.encode(trailingLine))) {
+                return;
+              }
+            }
+            normalClosing = true;
+            flushPending();
+          };
+
+          if (req.signal.aborted) {
+            cleanup();
+            try { controller.close(); } catch { /* already closed */ }
+            return;
           }
-          cleanup();
-          try { controller.close(); } catch { /* already closed */ }
-        };
 
-        if (req.signal.aborted) {
-          cleanup();
-          try { controller.close(); } catch { /* already closed */ }
-          return;
-        }
+          this.daemon.auth.activeSseClients.add(clientHandle);
+          req.signal.addEventListener('abort', onReqAbort, { once: true });
 
-        this.daemon.auth.activeSseClients.add(clientHandle);
-        req.signal.addEventListener('abort', onReqAbort, { once: true });
+          if (!revalidate()) {
+            return;
+          }
 
-        if (!revalidate()) {
-          return;
-        }
-
-        run({
-          signal: combinedSignal,
-          revalidate,
-          sendJson,
-          closeNormal,
-        });
+          run({
+            signal: combinedSignal,
+            revalidate,
+            sendJson,
+            closeNormal,
+          });
+        },
+        pull: () => {
+          flushPending();
+        },
+        cancel: () => {
+          abortAndClose();
+        },
       },
-      cancel: () => {
-        abortAndClose();
-      },
-    });
+      new ByteLengthQueuingStrategy({ highWaterMark: 1 }),
+    );
 
     return helpers.withCors(
       new Response(stream, {

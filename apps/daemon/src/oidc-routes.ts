@@ -66,6 +66,8 @@ const StoredOidcConfigSchema = z.object({
   roleMapping: z.record(z.string().trim().min(1).max(256), UserWorkspaceRoleSchema).optional(),
   defaultRole: UserWorkspaceRoleSchema.optional(),
   workspaceIds: z.array(z.string().trim().min(1).max(256)).max(128).optional(),
+  allowedEmails: z.array(z.string().trim().min(1).max(320)).max(256).optional(),
+  allowedEmailDomains: z.array(z.string().trim().min(1).max(255)).max(128).optional(),
   requireEmailVerified: z.boolean().optional(),
   allowInsecureLoopback: z.boolean().optional(),
   clockSkewSeconds: z.number().int().min(0).max(300).optional(),
@@ -492,7 +494,13 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           clientId: cfg.clientId,
           redirectUri: cfg.redirectUri,
           defaultRole: cfg.defaultRole ?? 'viewer',
+          ...(cfg.roleClaim ? { roleClaim: cfg.roleClaim } : {}),
+          ...(cfg.roleMapping ? { roleMapping: cfg.roleMapping } : {}),
           ...(cfg.workspaceIds ? { workspaceIds: cfg.workspaceIds } : {}),
+          ...(cfg.scopes ? { scopes: cfg.scopes } : {}),
+          ...(cfg.allowedEmails ? { allowedEmails: cfg.allowedEmails } : {}),
+          ...(cfg.allowedEmailDomains ? { allowedEmailDomains: cfg.allowedEmailDomains } : {}),
+          ...(cfg.requireEmailVerified !== undefined ? { requireEmailVerified: cfg.requireEmailVerified } : {}),
           hasClientSecret,
           revokedUsersCount: Object.keys(readRevokedUsers()).length,
         };
@@ -515,10 +523,12 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
         roleMapping: z.record(z.string().trim().min(1).max(256), UserWorkspaceRoleSchema).optional(),
         defaultRole: UserWorkspaceRoleSchema.optional(),
         workspaceIds: z.array(z.string().trim().min(1).max(256)).max(128).optional(),
+        allowedEmails: z.array(z.string().trim().min(1).max(320)).max(256).optional(),
+        allowedEmailDomains: z.array(z.string().trim().min(1).max(255)).max(128).optional(),
         requireEmailVerified: z.boolean().optional(),
         allowInsecureLoopback: z.boolean().optional(),
         clockSkewSeconds: z.number().int().min(0).max(300).optional(),
-      }),
+      }).strict(),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
         if (caller && !isAdminPrincipal(caller)) {
@@ -534,6 +544,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           ...(p.roleMapping ? { roleMapping: p.roleMapping } : {}),
           ...(p.defaultRole ? { defaultRole: p.defaultRole } : {}),
           ...(p.workspaceIds !== undefined ? { workspaceIds: p.workspaceIds } : {}),
+          ...(p.allowedEmails !== undefined ? { allowedEmails: p.allowedEmails } : {}),
+          ...(p.allowedEmailDomains !== undefined ? { allowedEmailDomains: p.allowedEmailDomains } : {}),
           ...(p.requireEmailVerified !== undefined ? { requireEmailVerified: p.requireEmailVerified } : {}),
           ...(p.allowInsecureLoopback !== undefined ? { allowInsecureLoopback: p.allowInsecureLoopback } : {}),
           ...(p.clockSkewSeconds !== undefined ? { clockSkewSeconds: p.clockSkewSeconds } : {}),
@@ -552,6 +564,10 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
         daemon.sink.setSetting(OIDC_CONFIG_SETTING_KEY, cfg);
         cachedService = null;
         cachedConfigJson = '';
+        const normalizeList = (items?: readonly string[]): readonly string[] | null =>
+          items && items.length > 0
+            ? items.map((s) => s.trim().toLowerCase().replace(/^@/, '')).filter(Boolean)
+            : null;
         const shouldRevokeOidcSessions =
           !cfg.enabled
           || Boolean(
@@ -564,6 +580,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
               || prevCfg.requireEmailVerified !== cfg.requireEmailVerified
               || JSON.stringify(prevCfg.workspaceIds ?? null) !== JSON.stringify(cfg.workspaceIds ?? null)
               || JSON.stringify(prevCfg.roleMapping ?? null) !== JSON.stringify(cfg.roleMapping ?? null)
+              || JSON.stringify(normalizeList(prevCfg.allowedEmails)) !== JSON.stringify(normalizeList(cfg.allowedEmails))
+              || JSON.stringify(normalizeList(prevCfg.allowedEmailDomains)) !== JSON.stringify(normalizeList(cfg.allowedEmailDomains))
             ),
           );
         if (shouldRevokeOidcSessions) {
@@ -596,6 +614,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           issuerUrl: cfg.issuerUrl,
           clientId: cfg.clientId,
           redirectUri: cfg.redirectUri,
+          ...(cfg.allowedEmails ? { allowedEmails: cfg.allowedEmails } : {}),
+          ...(cfg.allowedEmailDomains ? { allowedEmailDomains: cfg.allowedEmailDomains } : {}),
           hasClientSecret: Boolean(daemon.secrets.get(OIDC_CLIENT_SECRET_KEY)?.trim()),
         };
       },

@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { join } from 'node:path';
 import { z } from 'zod';
 import {
   ApprovalScopeSchema,
@@ -41,7 +40,13 @@ import {
   resolveSafeServiceDestination,
 } from '@goodvibes/sandbox';
 import { expandWorkspaceAtFileMentions } from '@goodvibes/tools-core';
-import { diffWorktree, getGitStatus, restoreHiddenCheckpoint } from '@goodvibes/vcs-git';
+import {
+  diffWorktree,
+  inspectWorktreeSafety,
+  resolveGitRepoRoot,
+  restoreHiddenCheckpoint,
+  restoreMultiRepoCheckpointGroup,
+} from '@goodvibes/vcs-git';
 import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
@@ -716,8 +721,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.delete',
     riskClass: 'write',
-    description: 'Delete a session',
-    inputSchema: z.object({ sessionId: z.string().min(1) }),
+    description: 'Delete a session (preserving managed worktrees with uncommitted changes or unmerged commits unless forceDeleteWorktree is true)',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      forceDeleteWorktree: z.boolean().optional(),
+    }),
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const existingBeforeDelete = sink.getSession(p.sessionId);
@@ -739,8 +747,31 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       pausedFleetSessions.delete(p.sessionId);
       pendingContextEdits.delete(p.sessionId);
       await evictCachedDriver(p.sessionId, true);
-      await daemon.execution?.cleanupSessionResources(p.sessionId, existingBeforeDelete, existingWorkspacesBeforeDelete);
-      return { ok: true };
+      const cleanup = await daemon.execution?.cleanupSessionResources(
+        p.sessionId,
+        existingBeforeDelete,
+        existingWorkspacesBeforeDelete,
+        { forceDeleteWorktree: p.forceDeleteWorktree },
+      );
+      if (cleanup && cleanup.preservedWorktrees.length > 0) {
+        const primary = cleanup.preservedWorktrees[0]!;
+        const extraCount = cleanup.preservedWorktrees.length - 1;
+        const extraNote = extraCount > 0 ? ` (and ${extraCount} additional managed worktree(s))` : '';
+        const branchNote = primary.branchName ? ` on branch "${primary.branchName}"` : '';
+        const warning = `Preserved managed worktree "${primary.worktreePath}"${branchNote}${extraNote} because it has ${primary.reason}. Merge or remove it manually, or pass forceDeleteWorktree: true to force deletion.`;
+        return {
+          ok: true,
+          deleted: true,
+          worktreePreserved: true,
+          worktreePath: primary.worktreePath,
+          ...(primary.branchName ? { branchName: primary.branchName } : {}),
+          dirtyFilesCount: primary.dirtyFilesCount,
+          unmergedCommitsCount: primary.unmergedCommitsCount,
+          preservedWorktrees: cleanup.preservedWorktrees,
+          warning,
+        };
+      }
+      return { ok: true, deleted: true };
     }),
   });
 
@@ -1209,12 +1240,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.restoreCheckpoint',
     riskClass: 'admin',
-    description: 'Restore a session hidden-ref Git checkpoint coordinated with provider conversation rollback',
+    description: 'Restore a session hidden-ref Git checkpoint (or full multi-repo checkpoint group) coordinated with provider conversation rollback',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       checkpointId: z.string().min(1),
       rollbackTurns: z.number().int().positive().max(100).optional(),
       forceFilesystemOnly: z.boolean().optional(),
+      singleRepoOnly: z.boolean().optional(),
     }),
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
@@ -1229,22 +1261,47 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const cpIdx = checkpoints.findIndex((c) => c.id === p.checkpointId);
       if (cpIdx < 0) throw new Error(`Checkpoint not found: ${p.checkpointId}`);
       const checkpoint = checkpoints[cpIdx]!;
+      const requireOs = (): boolean => policy.requiresOsContainment();
+
+      const allowedWritable = new Set<string>();
+      const registerWritableRoot = async (dir: string): Promise<void> => {
+        allowedWritable.add(canonicalizeWorktreePath(dir));
+        const repoRoot = await resolveGitRepoRoot(dir, { requireOsContainment: requireOs });
+        if (repoRoot) {
+          allowedWritable.add(canonicalizeWorktreePath(repoRoot));
+        }
+      };
+      await registerWritableRoot(primaryCwd);
+      const wsCtx = daemon.execution?.getSessionWorkspaceContext(p.sessionId);
+      if (wsCtx) {
+        for (const attached of wsCtx.attachedRoots) {
+          if (attached.readOnly === true) continue;
+          await registerWritableRoot(attached.worktreePath ?? attached.path);
+        }
+      }
+
+      const groupCheckpoints = checkpoint.groupId && p.singleRepoOnly !== true
+        ? sink.listCheckpointsByGroup(p.sessionId, checkpoint.groupId)
+        : [];
+      const restoreFullGroup = groupCheckpoints.length > 1;
+
       let cwd = primaryCwd;
-      if (checkpoint.repoPath) {
-        const canonRepo = canonicalizeWorktreePath(checkpoint.repoPath);
-        const allowedWritable = new Set<string>([canonicalizeWorktreePath(primaryCwd)]);
-        const wsCtx = daemon.execution?.getSessionWorkspaceContext(p.sessionId);
-        if (wsCtx) {
-          for (const attached of wsCtx.attachedRoots) {
-            if (attached.readOnly === true) continue;
-            allowedWritable.add(canonicalizeWorktreePath(attached.worktreePath ?? attached.path));
+      if (restoreFullGroup) {
+        for (const gcp of groupCheckpoints) {
+          const targetDir = gcp.repoPath ?? primaryCwd;
+          const canonRepo = canonicalizeWorktreePath(targetDir);
+          if (!allowedWritable.has(canonRepo)) {
+            throw new Error(`Forbidden: checkpoint "${gcp.id}" repository is not a writable workspace of session "${p.sessionId}"`);
           }
         }
+      } else if (checkpoint.repoPath) {
+        const canonRepo = canonicalizeWorktreePath(checkpoint.repoPath);
         if (!allowedWritable.has(canonRepo)) {
           throw new Error(`Forbidden: checkpoint "${p.checkpointId}" repository is not a writable workspace of session "${p.sessionId}"`);
         }
         cwd = checkpoint.repoPath;
       }
+
       const priorMsgs = sink.listMessages(p.sessionId);
       const inferredTurns = Math.max(1, checkpoints.length - cpIdx);
       let turns = p.rollbackTurns ?? inferredTurns;
@@ -1274,16 +1331,62 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           }
         }
       }
+
       const ds = activeDriverSessions.get(p.sessionId);
-      const result = await restoreHiddenCheckpoint({
-        cwd,
-        checkpoint,
-        rollbackDriver: p.forceFilesystemOnly !== true && ds?.session.rollback
-          ? () => ds.session.rollback!(turns)
-          : undefined,
-        forceFilesystemOnly: p.forceFilesystemOnly ?? !ds?.session.rollback,
-        requireOsContainment: () => policy.requiresOsContainment(),
-      });
+      const rollbackDriverFn = p.forceFilesystemOnly !== true && ds?.session.rollback
+        ? () => ds.session.rollback!(turns)
+        : undefined;
+      const effectiveForceFsOnly = p.forceFilesystemOnly ?? !ds?.session.rollback;
+
+      let driverRolledBack = false;
+      let safetyCheckpointsToCommit: readonly import('@goodvibes/contracts').CheckpointRecord[] = [];
+      let responsePayload: Record<string, unknown>;
+
+      if (restoreFullGroup && checkpoint.groupId) {
+        const entries = groupCheckpoints.map((gcp) => ({
+          cwd: gcp.repoPath ?? primaryCwd,
+          checkpoint: gcp,
+        }));
+        const multiRes = await restoreMultiRepoCheckpointGroup({
+          groupId: checkpoint.groupId,
+          entries,
+          rollbackDriver: rollbackDriverFn,
+          forceFilesystemOnly: effectiveForceFsOnly,
+          requireOsContainment: requireOs,
+        });
+        driverRolledBack = multiRes.driverRolledBack;
+        safetyCheckpointsToCommit = multiRes.safetyCheckpoints;
+        const primaryEntry = multiRes.restored.find((r) => r.checkpoint.id === checkpoint.id) ?? multiRes.restored[0]!;
+        const primarySafety = multiRes.safetyCheckpoints[0];
+        responsePayload = {
+          ok: true,
+          ...primaryEntry.result,
+          driverRolledBack: multiRes.driverRolledBack,
+          ...(primarySafety ? { safetyCheckpointId: primarySafety.id, safetyCheckpoint: primarySafety } : {}),
+          groupId: multiRes.groupId,
+          restoredRepos: multiRes.restored.map((r) => r.cwd),
+          restoredCheckpoints: multiRes.restored.map((r) => ({
+            checkpointId: r.checkpoint.id,
+            repoPath: r.cwd,
+            restoredCommitSha: r.result.restoredCommitSha,
+          })),
+          safetyCheckpoints: multiRes.safetyCheckpoints,
+        };
+      } else {
+        const result = await restoreHiddenCheckpoint({
+          cwd,
+          checkpoint,
+          rollbackDriver: rollbackDriverFn,
+          forceFilesystemOnly: effectiveForceFsOnly,
+          requireOsContainment: requireOs,
+        });
+        driverRolledBack = result.driverRolledBack;
+        if (result.safetyCheckpoint) {
+          safetyCheckpointsToCommit = [result.safetyCheckpoint];
+        }
+        responsePayload = { ok: true, ...result };
+      }
+
       if (live.daemonStopped || sink.isClosed()) {
         throw new Error('Daemon is shutting down');
       }
@@ -1291,13 +1394,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!liveSess) {
         throw new Error(`Session "${p.sessionId}" was deleted during checkpoint restore`);
       }
-      if (result.safetyCheckpoint) {
-        sink.commit([{ event: { type: 'checkpoint.created', checkpoint: result.safetyCheckpoint }, sessionId: p.sessionId }]);
+      if (safetyCheckpointsToCommit.length > 0) {
+        sink.commit(
+          safetyCheckpointsToCommit.map((safetyCp) => ({
+            event: { type: 'checkpoint.created' as const, checkpoint: safetyCp },
+            sessionId: p.sessionId,
+          })),
+        );
       }
       if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
         throw new Error(`Cannot commit checkpoint restore for session "${p.sessionId}": status changed to "${liveSess.status}"`);
       }
-      const shouldEvictDriverSession = p.forceFilesystemOnly !== true && !result.driverRolledBack;
+      const shouldEvictDriverSession = p.forceFilesystemOnly !== true && !driverRolledBack;
       const liveDs = activeDriverSessions.get(p.sessionId);
       if (shouldEvictDriverSession && liveDs) {
         activeDriverSessions.delete(p.sessionId);
@@ -1329,7 +1437,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
         await nativeDriver?.evictSession(p.sessionId).catch(() => {});
       }
-      return { ok: true, ...result };
+      return responsePayload;
     }),
   });
 
@@ -1366,11 +1474,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ? { ...p, worktree: false, targetNodeId: undefined, placement: undefined }
         : p;
       const spawned = await daemon.spawnDelegatedSession(sanitizedReq);
+      const rawWarning = Object.getOwnPropertyDescriptor(spawned, 'warning')?.value;
+      const spawnedWarning = typeof rawWarning === 'string' && rawWarning.trim().length > 0
+        ? (hideTopology
+          ? 'Worktree isolation was requested, but the project is not inside a git repository; subagent is sharing the workspace folder.'
+          : rawWarning)
+        : undefined;
       return {
         sessionId: spawned.sessionId,
         turnId: spawned.turnId,
         ...(!hideTopology && spawned.worktreePath ? { worktreePath: spawned.worktreePath } : {}),
         ...(spawned.branchName ? { branchName: spawned.branchName } : {}),
+        ...(spawnedWarning ? { warning: spawnedWarning } : {}),
         ...(!hideTopology && spawned.hostNodeId ? { hostNodeId: spawned.hostNodeId } : {}),
         ...(!hideTopology && spawned.remoteSessionId ? { remoteSessionId: spawned.remoteSessionId } : {}),
         ...(!hideTopology && spawned.fencingToken !== undefined ? { fencingToken: spawned.fencingToken } : {}),
@@ -2066,12 +2181,16 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         homeDirectory: homedir(),
         ...(currentUser ? { userName: currentUser } : {}),
       };
+      const requireOs = (): boolean => policy.requiresOsContainment();
+      const handoffRepoRoot = proj
+        ? await resolveGitRepoRoot(proj.path, { requireOsContainment: requireOs })
+        : null;
       let gitDiff: { readonly diffStat: string; readonly unifiedDiff: string; readonly changedFiles: readonly string[] } | undefined;
-      if (p.includeDiff !== false && proj && existsSync(join(proj.path, '.git'))) {
-        const targetPath = detail.session.worktreePath ?? proj.path;
+      if (p.includeDiff !== false && handoffRepoRoot) {
+        const targetPath = detail.session.worktreePath ?? handoffRepoRoot;
         try {
-          const d = await diffWorktree(proj.path, targetPath, {
-            requireOsContainment: () => policy.requiresOsContainment(),
+          const d = await diffWorktree(handoffRepoRoot, targetPath, {
+            requireOsContainment: requireOs,
           });
           gitDiff = {
             diffStat: redactExportText(d.diffStat, handoffExportCtx),
@@ -2139,16 +2258,25 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const remoteResult = redactValue(rawRemoteResult, 'local', { secretValues: handoffSecrets });
       let preserveManagedWorktree = false;
+      let preservedDirtyFilesCount: number | undefined;
+      let preservedUnmergedCommitsCount: number | undefined;
       if (detail.session.worktreePath && existsSync(detail.session.worktreePath)) {
         try {
-          const wtStatus = await getGitStatus(detail.session.worktreePath, {
-            requireOsContainment: () => policy.requiresOsContainment(),
-          });
-          if (wtStatus.dirty) {
+          const wtRoot = (await resolveGitRepoRoot(detail.session.worktreePath, { requireOsContainment: requireOs }))
+            ?? detail.session.worktreePath;
+          const safety = await inspectWorktreeSafety(
+            handoffRepoRoot ?? proj?.path ?? wtRoot,
+            wtRoot,
+            detail.session.branchName,
+            { requireOsContainment: requireOs },
+          );
+          if (!safety.safeToDelete) {
             preserveManagedWorktree = true;
+            preservedDirtyFilesCount = safety.dirtyFilesCount;
+            preservedUnmergedCommitsCount = safety.unmergedCommitsCount;
           }
         } catch {
-          // Fail safe: if we cannot prove a managed worktree is clean on v1 handoff, preserve it
+          // Fail safe: if we cannot prove a managed worktree is clean and merged on v1 handoff, preserve it
           preserveManagedWorktree = true;
         }
       }
@@ -2160,6 +2288,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         handedOff: true,
         readOnly: p.markReadOnly !== false,
         ...(preserveManagedWorktree ? { worktreePreserved: true } : {}),
+        ...(preservedDirtyFilesCount !== undefined ? { dirtyFilesCount: preservedDirtyFilesCount } : {}),
+        ...(preservedUnmergedCommitsCount !== undefined ? { unmergedCommitsCount: preservedUnmergedCommitsCount } : {}),
         messageCount: bundle.messages.length,
         checkpointCount: bundle.checkpoints.length,
         hasDiff: Boolean(gitDiff),

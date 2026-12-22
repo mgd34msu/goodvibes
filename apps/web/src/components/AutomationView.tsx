@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
+  Clock,
   Eye,
   GitMerge,
   GitPullRequest,
@@ -22,6 +23,7 @@ import { ConfirmDialog } from './Overlays.tsx';
 
 export type AutomationSubTab =
   | 'workflows'
+  | 'schedules'
   | 'triggers'
   | 'watchers'
   | 'ci'
@@ -33,6 +35,7 @@ export type AutomationSubTab =
 
 const AUTO_MOD: Record<AutomationSubTab, string> = {
   workflows: 'mod-workflows',
+  schedules: 'mod-schedules',
   triggers: 'mod-triggers',
   watchers: 'mod-watchers',
   ci: 'mod-ci-watch',
@@ -87,10 +90,11 @@ export function AutomationView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
   readonly activeCwd: string;
+  readonly initialTab?: AutomationSubTab | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, state, activeCwd, onNotify } = props;
-  const [tab, setTab] = useState<AutomationSubTab>('workflows');
+  const { client, state, activeCwd, initialTab, onNotify } = props;
+  const [tab, setTab] = useState<AutomationSubTab>(initialTab ?? 'workflows');
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
 
   // Workflows
@@ -102,12 +106,24 @@ export function AutomationView(props: {
   const [wfSteps, setWfSteps] = useState<WorkflowDraftStep[]>(() => [createDraftStep(1)]);
   const [wfApprovalChoices, setWfApprovalChoices] = useState<Record<string, string>>({});
 
-  // Triggers
+  // Schedules & Run History
+  const [schedules, setSchedules] = useState<Array<{ id: string; name: string; cron: string; prompt: string; enabled: boolean }>>([]);
+  const [scheduleRuns, setScheduleRuns] = useState<Array<{ id: string; scheduleId: string; ranAt: number; status: string; note?: string }>>([]);
+  const [scheduleRunFilterId, setScheduleRunFilterId] = useState('');
+
+  // Triggers & Action Grants
   const [triggers, setTriggers] = useState<Array<{ id: string; name: string; eventType: string; contains?: string; actionPrompt: string }>>([]);
+  const [triggerGrants, setTriggerGrants] = useState<Array<{ id: string; description: string; command: string; args?: readonly string[]; cwd?: string; confirmedBy: string; revokedAt?: number }>>([]);
   const [trName, setTrName] = useState('');
   const [trEvent, setTrEvent] = useState('turn.failed');
   const [trContains, setTrContains] = useState('');
   const [trPrompt, setTrPrompt] = useState('');
+  const [grantId, setGrantId] = useState('');
+  const [grantDesc, setGrantDesc] = useState('');
+  const [grantCmd, setGrantCmd] = useState('');
+  const [grantArgs, setGrantArgs] = useState('');
+  const [grantCwd, setGrantCwd] = useState('');
+  const [grantConfirmedBy, setGrantConfirmedBy] = useState('owner');
 
   // Watchers
   const [watchers, setWatchers] = useState<Array<{ id: string; path: string; label?: string }>>([]);
@@ -122,11 +138,14 @@ export function AutomationView(props: {
   const [ciRef, setCiRef] = useState('main');
 
   // Hooks
-  const [hooks, setHooks] = useState<Array<{ id: string; name: string; stage: string; toolPattern: string; action: string; message: string }>>([]);
+  const [hooks, setHooks] = useState<Array<{ id: string; name: string; stage: string; toolPattern: string; action: string; message: string; runner?: string; command?: string; url?: string }>>([]);
   const [hkName, setHkName] = useState('');
   const [hkStage, setHkStage] = useState<'pre-tool' | 'post-tool' | 'pre-turn' | 'post-turn'>('pre-tool');
   const [hkPattern, setHkPattern] = useState('*');
-  const [hkAction, setHkAction] = useState<'allow' | 'deny' | 'warn'>('warn');
+  const [hkAction, setHkAction] = useState<'allow' | 'deny' | 'warn' | 'ask'>('warn');
+  const [hkRunner, setHkRunner] = useState<'pattern' | 'command' | 'http'>('pattern');
+  const [hkCommand, setHkCommand] = useState('');
+  const [hkUrl, setHkUrl] = useState('');
   const [hkMsg, setHkMsg] = useState('');
 
   // GitLab
@@ -223,7 +242,11 @@ export function AutomationView(props: {
       setDisabledMod(null);
       setWorkflows([]);
       setRuns([]);
+      setSchedules([]);
+      setScheduleRuns([]);
+      setScheduleRunFilterId('');
       setTriggers([]);
+      setTriggerGrants([]);
       setWatchers([]);
       setWatcherChanges([]);
       setCiTargets([]);
@@ -252,10 +275,25 @@ export function AutomationView(props: {
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setWorkflows(w.workflows ?? []);
         setRuns(r.runs ?? []);
+      } else if (targetTab === 'schedules') {
+        const [schRes, runsRes] = await Promise.all([
+          reqClient.call<{ schedules?: typeof schedules }>('schedules.list', {}),
+          reqClient.call<{ runs?: typeof scheduleRuns }>(
+            'schedules.runs',
+            scheduleRunFilterId ? { scheduleId: scheduleRunFilterId, limit: 50 } : { limit: 50 },
+          ).catch(() => ({ runs: [] })),
+        ]);
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        setSchedules(schRes.schedules ?? []);
+        setScheduleRuns(runsRes.runs ?? []);
       } else if (targetTab === 'triggers') {
-        const res = await reqClient.call<{ triggers: typeof triggers }>('triggers.list', {});
+        const [res, grantsRes] = await Promise.all([
+          reqClient.call<{ triggers: typeof triggers }>('triggers.list', {}),
+          reqClient.call<{ grants?: typeof triggerGrants }>('triggers.grants.list', {}).catch(() => ({ grants: [] })),
+        ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setTriggers(res.triggers ?? []);
+        setTriggerGrants(grantsRes.grants ?? []);
       } else if (targetTab === 'watchers') {
         const res = await reqClient.call<{ watchers: typeof watchers }>('watchers.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
@@ -358,6 +396,7 @@ export function AutomationView(props: {
       <div className="gv-row-wrap">
         {([
           ['workflows', 'Workflows', Workflow],
+          ['schedules', 'Schedule Runs', Clock],
           ['triggers', 'Triggers', Zap],
           ['watchers', 'Watchers', Eye],
           ['ci', 'CI Watch', Activity],
@@ -718,7 +757,58 @@ export function AutomationView(props: {
             </div>
           )}
 
+          {tab === 'schedules' && (
+            <div className="gv-card" data-testid="automation-schedule-runs-panel">
+              <div className="gv-row-between">
+                <strong>Schedule Run History ({scheduleRuns.length})</strong>
+                <div className="gv-row" style={{ gap: 6 }}>
+                  <select
+                    aria-label="Filter schedule runs by schedule"
+                    className="gv-select"
+                    value={scheduleRunFilterId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setScheduleRunFilterId(nextId);
+                      void runGuardedMutation(
+                        (c) => c.call<{ runs?: typeof scheduleRuns }>(
+                          'schedules.runs',
+                          nextId ? { scheduleId: nextId, limit: 50 } : { limit: 50 },
+                        ),
+                        (res) => setScheduleRuns(res.runs ?? []),
+                      );
+                    }}
+                  >
+                    <option value="">All schedules ({schedules.length})</option>
+                    {schedules.map((s) => (
+                      <option key={s.id} value={s.id}>{s.name} ({s.cron})</option>
+                    ))}
+                  </select>
+                  <button type="button" className="gv-btn" onClick={() => void loadTab('schedules')}>
+                    <RefreshCw size={12} /> Refresh
+                  </button>
+                </div>
+              </div>
+              {scheduleRuns.length === 0 ? (
+                <div className="gv-muted" style={{ fontSize: 12 }}>No schedule runs recorded yet.</div>
+              ) : (
+                scheduleRuns.slice(0, 30).map((run) => {
+                  const schedName = schedules.find((s) => s.id === run.scheduleId)?.name ?? run.scheduleId;
+                  return (
+                    <div key={run.id} className="gv-row-between" style={{ fontSize: 12, gap: 8 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <strong>{schedName}</strong> · <span className="gv-muted">{new Date(run.ranAt).toLocaleString()}</span>
+                        {run.note && <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{run.note}</div>}
+                      </div>
+                      <span className={`gv-pill ${run.status === 'failed' ? 'gv-pill-warn' : ''}`}>{run.status}</span>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          )}
+
           {tab === 'triggers' && (
+            <div className="gv-dest-stack">
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Create Event Trigger Rule</strong>
@@ -777,6 +867,93 @@ export function AutomationView(props: {
                   </div>
                 ))}
               </div>
+            </div>
+            <div className="gv-dest-grid" data-testid="trigger-grants-panel">
+              <div className="gv-card">
+                <strong>Register Trigger Action Grant</strong>
+                <div className="gv-muted" style={{ fontSize: 11 }}>
+                  Owner-confirmed immutable command grants allow event triggers to execute pinned commands without model improvisation.
+                </div>
+                <div className="gv-row">
+                  <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Trigger grant ID" placeholder="Grant ID (e.g. lint-check)" value={grantId} onChange={(e) => setGrantId(e.target.value)} />
+                  <input className="gv-input" style={{ flex: 1 }} aria-label="Trigger grant confirmed by" placeholder="Confirmed by (owner)" value={grantConfirmedBy} onChange={(e) => setGrantConfirmedBy(e.target.value)} />
+                </div>
+                <input className="gv-input" aria-label="Trigger grant description" placeholder="Description (e.g. Run repository linter)" value={grantDesc} onChange={(e) => setGrantDesc(e.target.value)} />
+                <div className="gv-row">
+                  <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Trigger grant command" placeholder="Command binary (e.g. bun)" value={grantCmd} onChange={(e) => setGrantCmd(e.target.value)} />
+                  <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Trigger grant args" placeholder="Args (space-separated, optional)" value={grantArgs} onChange={(e) => setGrantArgs(e.target.value)} />
+                </div>
+                <input className="gv-input gv-mono" aria-label="Trigger grant working directory" placeholder="Working directory (optional, defaults to active cwd)" value={grantCwd} onChange={(e) => setGrantCwd(e.target.value)} />
+                <button
+                  type="button"
+                  className="gv-btn gv-btn-accent"
+                  disabled={!grantId.trim() || !grantDesc.trim() || !grantCmd.trim() || !grantConfirmedBy.trim()}
+                  onClick={() => {
+                    const parsedArgs = grantArgs.trim() ? grantArgs.trim().split(/\s+/) : [];
+                    void runGuardedMutation(
+                      (c) => c.call('triggers.grants.register', {
+                        id: grantId.trim(),
+                        description: grantDesc.trim(),
+                        command: grantCmd.trim(),
+                        ...(parsedArgs.length > 0 ? { args: parsedArgs } : {}),
+                        ...(grantCwd.trim() ? { cwd: grantCwd.trim() } : {}),
+                        confirmedBy: grantConfirmedBy.trim(),
+                      }),
+                      async () => {
+                        setGrantId(''); setGrantDesc(''); setGrantCmd(''); setGrantArgs(''); setGrantCwd('');
+                        await loadTab('triggers');
+                        onNotify('Registered trigger action grant', 'success');
+                      },
+                    );
+                  }}
+                >
+                  Register Grant
+                </button>
+              </div>
+              <div className="gv-card">
+                <div className="gv-row-between">
+                  <strong>Action Grants ({triggerGrants.length})</strong>
+                  <button type="button" className="gv-btn" onClick={() => void loadTab('triggers')}>
+                    <RefreshCw size={12} /> Refresh
+                  </button>
+                </div>
+                {triggerGrants.length === 0 ? (
+                  <div className="gv-muted" style={{ fontSize: 12 }}>No trigger action grants registered yet.</div>
+                ) : (
+                  triggerGrants.map((g) => (
+                    <div key={g.id} className="gv-row-between" style={{ fontSize: 12, gap: 8 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <strong><code>{g.id}</code></strong> · <code>{g.command}{g.args?.length ? ` ${g.args.join(' ')}` : ''}</code>
+                        <div className="gv-muted">{g.description} (confirmed by {g.confirmedBy})</div>
+                      </div>
+                      {g.revokedAt ? (
+                        <span className="gv-pill">revoked</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="gv-btn gv-btn-danger"
+                          onClick={() => setConfirmAction({
+                            title: 'Revoke Trigger Action Grant?',
+                            message: `Revoke action grant "${g.id}" (${g.command})? Triggers bound to this grant will no longer execute it.`,
+                            confirmLabel: 'Revoke Grant',
+                            danger: true,
+                            run: () => runGuardedMutation(
+                              (c) => c.call('triggers.grants.revoke', { id: g.id }),
+                              async () => {
+                                await loadTab('triggers');
+                                onNotify(`Revoked trigger grant ${g.id}`, 'info');
+                              },
+                            ),
+                          })}
+                        >
+                          Revoke
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
             </div>
           )}
 
@@ -908,24 +1085,54 @@ export function AutomationView(props: {
                 <strong>Register Lifecycle Hook</strong>
                 <input className="gv-input" placeholder="Hook name" value={hkName} onChange={(e) => setHkName(e.target.value)} />
                 <div className="gv-row">
-                  <select className="gv-select" value={hkStage} onChange={(e) => setHkStage(e.target.value as typeof hkStage)}>
+                  <select aria-label="Hook stage" className="gv-select" value={hkStage} onChange={(e) => setHkStage(e.target.value as typeof hkStage)}>
                     <option value="pre-tool">pre-tool</option>
                     <option value="post-tool">post-tool</option>
                     <option value="pre-turn">pre-turn</option>
                     <option value="post-turn">post-turn</option>
                   </select>
-                  <select className="gv-select" value={hkAction} onChange={(e) => setHkAction(e.target.value as typeof hkAction)}>
+                  <select aria-label="Hook action" className="gv-select" value={hkAction} onChange={(e) => setHkAction(e.target.value as typeof hkAction)}>
                     <option value="warn">warn</option>
                     <option value="deny">deny</option>
                     <option value="allow">allow</option>
+                    <option value="ask">ask</option>
+                  </select>
+                  <select aria-label="Hook runner type" className="gv-select" value={hkRunner} onChange={(e) => setHkRunner(e.target.value as typeof hkRunner)}>
+                    <option value="pattern">Rule (pattern)</option>
+                    <option value="command">Command</option>
+                    <option value="http">HTTP</option>
                   </select>
                 </div>
                 <input className="gv-input" placeholder="Tool pattern (* or exec)" value={hkPattern} onChange={(e) => setHkPattern(e.target.value)} />
+                {hkRunner === 'command' && (
+                  <input
+                    className="gv-input gv-mono"
+                    aria-label="Hook runner command"
+                    placeholder="Shell command to execute (e.g. ./scripts/check-hook.sh)"
+                    value={hkCommand}
+                    onChange={(e) => setHkCommand(e.target.value)}
+                  />
+                )}
+                {hkRunner === 'http' && (
+                  <input
+                    className="gv-input gv-mono"
+                    aria-label="Hook runner HTTP URL"
+                    placeholder="Webhook URL (https://hooks.example.com/policy)"
+                    value={hkUrl}
+                    onChange={(e) => setHkUrl(e.target.value)}
+                  />
+                )}
                 <input className="gv-input" placeholder="Hook message" value={hkMsg} onChange={(e) => setHkMsg(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!hkName.trim() || !hkPattern.trim() || !hkMsg.trim()}
+                  disabled={
+                    !hkName.trim()
+                    || !hkPattern.trim()
+                    || !hkMsg.trim()
+                    || (hkRunner === 'command' && !hkCommand.trim())
+                    || (hkRunner === 'http' && !hkUrl.trim())
+                  }
                   onClick={() => void runGuardedMutation(
                     (c) => c.call('hooks.register', {
                       name: hkName.trim(),
@@ -933,9 +1140,12 @@ export function AutomationView(props: {
                       toolPattern: hkPattern.trim(),
                       action: hkAction,
                       message: hkMsg.trim(),
+                      runner: hkRunner,
+                      ...(hkRunner === 'command' ? { command: hkCommand.trim() } : {}),
+                      ...(hkRunner === 'http' ? { url: hkUrl.trim() } : {}),
                     }),
                     async () => {
-                      setHkName(''); setHkMsg('');
+                      setHkName(''); setHkMsg(''); setHkCommand(''); setHkUrl('');
                       await loadTab();
                       onNotify('Registered lifecycle hook', 'success');
                     },
@@ -950,6 +1160,7 @@ export function AutomationView(props: {
                   <div key={h.id} className="gv-row-between">
                     <div>
                       <strong>{h.name}</strong> · <code>{h.stage}</code> · <code>{h.toolPattern}</code> → <span className="gv-pill">{h.action}</span>
+                      {h.runner && <span className="gv-pill" style={{ marginLeft: 4 }}>{h.runner}</span>}
                       <div className="gv-muted" style={{ fontSize: 12 }}>{h.message}</div>
                     </div>
                     <button

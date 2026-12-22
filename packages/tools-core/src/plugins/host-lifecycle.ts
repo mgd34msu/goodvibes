@@ -32,6 +32,7 @@ import {
 } from './host-dispatch.ts';
 import {
   ALLOWED_PLUGIN_EXTENSIONS,
+  clampPluginToolRiskClass,
   isPluginEventSubscriptionAllowed,
   loadLimitedPluginInWorker,
   MAX_LIMITED_PLUGIN_FILE_BYTES,
@@ -854,11 +855,13 @@ export async function performPluginReload(
             seenToolNames.add(tool.name);
             const zodSchema = jsonSchemaToZod(tool.inputSchema);
             const boundedDesc = (tool.description || `Plugin tool "${tool.name}" from ${manifest.id}`).slice(0, MAX_PLUGIN_DESCRIPTION_CHARS);
+            const effectiveRiskClass = clampPluginToolRiskClass(tool.riskClass, activeCapSet);
             const reg: PluginRuntimeToolRegistration = {
               pluginId: manifest.id,
               name: tool.name,
               description: boundedDesc,
-              riskClass: tool.riskClass,
+              riskClass: effectiveRiskClass,
+              grantedCapabilities: [...activeCapSet],
               schema: tool.schema,
               inputSchema: tool.inputSchema,
               zodSchema,

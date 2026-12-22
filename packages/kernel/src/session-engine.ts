@@ -311,6 +311,10 @@ export class SessionEngine {
   }>();
   private drainingOutbox = false;
   private readonly activeEffectIds = new Set<number>();
+  private readonly activeTurnEffectIds = new Map<string, number>();
+  private readonly approvalWaitingEffectIds = new Set<number>();
+  private readonly approvalWaitCountsByEffectId = new Map<number, number>();
+  private readonly interactiveOwnerSessions = new Set<string>();
   private maxConcurrentEffects = 8;
   private outboxRetryBaseMs = 250;
   private outboxRetryMaxMs = 15_000;
@@ -364,11 +368,69 @@ export class SessionEngine {
     }
   }
 
-  getOutboxWorkerStats(): { readonly activeEffects: number; readonly maxConcurrentEffects: number } {
+  getOutboxWorkerStats(): {
+    readonly activeEffects: number;
+    readonly runningEffects: number;
+    readonly waitingApprovalEffects: number;
+    readonly maxConcurrentEffects: number;
+  } {
     return {
       activeEffects: this.activeEffectIds.size,
+      runningEffects: this.activeRunningSlotCount(),
+      waitingApprovalEffects: this.approvalWaitingEffectIds.size,
       maxConcurrentEffects: this.maxConcurrentEffects,
     };
+  }
+
+  /**
+   * Mark or clear whether a session (such as an interactively invoked workflow or subagent)
+   * has an interactive owner present to answer `approval.requested` prompts rather than
+   * failing closed as an unattended background trigger.
+   */
+  setSessionInteractiveOwner(sessionId: string, interactive: boolean): void {
+    if (interactive) {
+      this.interactiveOwnerSessions.add(sessionId);
+    } else {
+      this.interactiveOwnerSessions.delete(sessionId);
+    }
+  }
+
+  /** True when the session was explicitly marked as having an interactive owner present. */
+  isSessionInteractiveOwner(sessionId: string): boolean {
+    return this.interactiveOwnerSessions.has(sessionId);
+  }
+
+  private activeRunningSlotCount(): number {
+    let running = 0;
+    for (const id of this.activeEffectIds) {
+      if (!this.approvalWaitingEffectIds.has(id)) running += 1;
+    }
+    return running;
+  }
+
+  private releaseConcurrencySlotForApprovalWait(sessionId: string, turnId: string): number | undefined {
+    const effectId = this.activeTurnEffectIds.get(SessionEngine.turnKey(sessionId, turnId));
+    if (effectId === undefined || !this.activeEffectIds.has(effectId)) return undefined;
+    const prev = this.approvalWaitCountsByEffectId.get(effectId) ?? 0;
+    this.approvalWaitCountsByEffectId.set(effectId, prev + 1);
+    if (prev === 0) {
+      this.approvalWaitingEffectIds.add(effectId);
+      if (!this.disposed && !this.sink.isClosed()) {
+        void this.drainOutbox();
+      }
+    }
+    return effectId;
+  }
+
+  private restoreConcurrencySlotAfterApprovalWait(effectId: number | undefined): void {
+    if (effectId === undefined) return;
+    const prev = this.approvalWaitCountsByEffectId.get(effectId) ?? 0;
+    if (prev <= 1) {
+      this.approvalWaitCountsByEffectId.delete(effectId);
+      this.approvalWaitingEffectIds.delete(effectId);
+    } else {
+      this.approvalWaitCountsByEffectId.set(effectId, prev - 1);
+    }
   }
 
   dispose(): void {
@@ -386,6 +448,10 @@ export class SessionEngine {
       try { entry.controller.abort(); } catch { /* ignore */ }
     }
     this.activeAbortControllers.clear();
+    this.activeTurnEffectIds.clear();
+    this.approvalWaitingEffectIds.clear();
+    this.approvalWaitCountsByEffectId.clear();
+    this.interactiveOwnerSessions.clear();
     this.activeStreamScrubbers.clear();
     this.activeToolMeta.clear();
     this.turnsWithExecutedTools.clear();
@@ -654,6 +720,7 @@ export class SessionEngine {
       }
     }
     this.clearToolMetaForSession(sessionId);
+    this.interactiveOwnerSessions.delete(sessionId);
     this.sessionOverrides.delete(sessionId);
     this.sink.deleteSetting(`session.overrides.${sessionId}`);
     this.policy.exposure.clear(sessionId);
@@ -1413,6 +1480,7 @@ export class SessionEngine {
     readonly goodvibesHomes?: readonly string[] | undefined;
     readonly sandboxed?: boolean | undefined;
     readonly autonomous?: boolean | undefined;
+    readonly interactiveOwnerPresent?: boolean | undefined;
     readonly outgoingFields?: Readonly<Record<string, string | undefined>> | undefined;
     readonly exactMatchFields?: readonly string[] | undefined;
     readonly replyToEnvelopeSenders?: readonly string[] | undefined;
@@ -1682,7 +1750,7 @@ export class SessionEngine {
       if (resolved.kind === 'reject') {
         return { allowed: false, scope: 'once', reason: resolved.reason, ...hookExtras };
       }
-      if (input.autonomous) {
+      if (input.autonomous && !input.interactiveOwnerPresent) {
         return {
           allowed: false,
           scope: 'once',
@@ -1690,7 +1758,8 @@ export class SessionEngine {
           ...hookExtras,
         };
       }
-      // For interactive `autonomy.level === 'high'` with `defer` or `ask`, fall through to owner approval prompt below.
+      // For interactive `autonomy.level === 'high'` (or interactive subagent/workflow sessions with an owner present),
+      // `defer` / `ask` falls through to the owner approval prompt below.
     }
 
     if (this.disposed || this.sink.isClosed()) {
@@ -1738,7 +1807,15 @@ export class SessionEngine {
       }
       return count > 0 ? out : undefined;
     })();
-    const outcome = await new Promise<{
+    let parkedEffectId: number | undefined;
+    let outcome: {
+      readonly approved: boolean;
+      readonly scope: ApprovalScope;
+      readonly ownerApproval?: OwnerApproval | undefined;
+      readonly allowNetworkOnce?: boolean | undefined;
+    };
+    try {
+      outcome = await new Promise<{
       readonly approved: boolean;
       readonly scope: ApprovalScope;
       readonly ownerApproval?: OwnerApproval | undefined;
@@ -1849,7 +1926,13 @@ export class SessionEngine {
         return;
       }
       input.signal?.addEventListener('abort', onAbort, { once: true });
+      // Release this turn's outbox concurrency slot while suspended waiting for human approval
+      // so other sessions are never stalled behind turns awaiting owner input.
+      parkedEffectId = this.releaseConcurrencySlotForApprovalWait(input.sessionId, input.turnId);
     });
+    } finally {
+      this.restoreConcurrencySlotAfterApprovalWait(parkedEffectId);
+    }
 
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
@@ -2148,7 +2231,7 @@ export class SessionEngine {
   private scheduleNextOutboxWakeup(): void {
     if (this.disposed || this.sink.isClosed()) return;
     // Never spin-poll when all concurrency slots are occupied; `.finally()` triggers drainOutbox() on completion
-    if (this.activeEffectIds.size >= this.maxConcurrentEffects) return;
+    if (this.activeRunningSlotCount() >= this.maxConcurrentEffects) return;
     const delayMs = this.sink.getNextOutboxDelayMs(
       Date.now(),
       this.turnExecutor ? undefined : { excludeKinds: ['run_turn'] },
@@ -2181,7 +2264,7 @@ export class SessionEngine {
     try {
       const claimOpts = this.turnExecutor ? undefined : { excludeKinds: ['run_turn'] as const };
       while (!this.disposed && !this.sink.isClosed()) {
-        const capacity = this.maxConcurrentEffects - this.activeEffectIds.size;
+        const capacity = this.maxConcurrentEffects - this.activeRunningSlotCount();
         if (capacity <= 0) break;
         const rows = this.sink.claimPendingOutbox(capacity, Date.now(), claimOpts);
         if (rows.length === 0) break;
@@ -2189,6 +2272,8 @@ export class SessionEngine {
           this.activeEffectIds.add(row.id);
           void runDetachedFromAsyncContext(() => this.runEffectRow(row)).finally(() => {
             this.activeEffectIds.delete(row.id);
+            this.approvalWaitingEffectIds.delete(row.id);
+            this.approvalWaitCountsByEffectId.delete(row.id);
             if (!this.disposed && !this.sink.isClosed()) {
               void this.drainOutbox();
             }
@@ -2262,7 +2347,9 @@ export class SessionEngine {
     }
     // Register AbortController BEFORE awaiting async onPreTurn so cancelTurn/deleteSession always signals cleanly
     const controller = new AbortController();
+    const turnKey = SessionEngine.turnKey(sessionId, turnId);
     this.activeAbortControllers.set(sessionId, { turnId, controller });
+    this.activeTurnEffectIds.set(turnKey, row.id);
     try {
       let effectivePrompt = prompt;
       if (this.lifecycleHooks?.onPreTurn) {
@@ -2386,6 +2473,11 @@ export class SessionEngine {
         this.settleTurnFailed(sessionId, turnId, assistantMessageId, errMsg);
       }
     } finally {
+      if (this.activeTurnEffectIds.get(turnKey) === row.id) {
+        this.activeTurnEffectIds.delete(turnKey);
+      }
+      this.approvalWaitingEffectIds.delete(row.id);
+      this.approvalWaitCountsByEffectId.delete(row.id);
       this.clearStreamScrubbersForTurn(sessionId, turnId);
       this.clearToolMetaForTurn(sessionId, turnId);
       if (this.activeAbortControllers.get(sessionId)?.controller === controller) this.activeAbortControllers.delete(sessionId);

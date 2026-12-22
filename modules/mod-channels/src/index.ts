@@ -2170,7 +2170,7 @@ export function createChannelsModule(
 ): GoodVibesModule {
   let manager: ChannelManager | null = null;
   let disposed = true;
-  let enqueueChannelOutbound: ((channelId: string, text: string) => Promise<void>) | null = null;
+  let enqueueChannelOutbound: ((channelId: string, text: string, idempotencyKey?: string) => Promise<void>) | null = null;
   const getManager = (): ChannelManager => {
     if (disposed) throw new Error('mod-channels module has been disposed');
     if (!manager) {
@@ -2178,7 +2178,11 @@ export function createChannelsModule(
         ...options,
         onHealthAlert: options?.onHealthAlert ?? (async (alert) => {
           if (disposed || alert.notifyChannelId === alert.failedChannelId) return;
-          if (enqueueChannelOutbound) { await enqueueChannelOutbound(alert.notifyChannelId, alert.message); return; }
+          if (enqueueChannelOutbound) {
+            const alertKey = `ch-health:${alert.failedChannelId}:${alert.notifyChannelId}:${alert.kind}:${Math.floor(Date.now() / 60_000)}`;
+            await enqueueChannelOutbound(alert.notifyChannelId, alert.message, alertKey);
+            return;
+          }
           await manager?.send(alert.notifyChannelId, alert.message, { skipDlq: true }).catch(() => {});
         }),
       });
@@ -2189,7 +2193,7 @@ export function createChannelsModule(
     manifest: {
       id: 'mod-channels',
       name: 'Messaging Channels',
-      version: '4.2.2',
+      version: '4.2.3',
       kind: 'channel',
       description: 'Telegram (durable offsets + delegated review + payment replies), Slack Socket Mode, Discord Gateway WS, WhatsApp, ntfy, Home Assistant chat, DLQ, and cross-channel health watcher',
       capabilities: [

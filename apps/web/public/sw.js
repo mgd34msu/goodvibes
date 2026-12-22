@@ -630,6 +630,120 @@ self.addEventListener('push', (event) => {
   );
 });
 
+const PUSH_META_DB_NAME = 'goodvibes-push-meta-v1';
+const PUSH_META_STORE_NAME = 'meta';
+const PUSH_META_KEY = 'current';
+let cachedPushMeta = null;
+
+function sanitizePushMeta(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const deviceId = typeof raw.deviceId === 'string' ? raw.deviceId.trim() : '';
+  if (!deviceId || deviceId.length > 256) return null;
+  const hostScope = typeof raw.hostScope === 'string' && raw.hostScope.trim()
+    ? raw.hostScope.trim()
+    : self.location.origin;
+  if (hostScope !== self.location.origin) return null;
+  const endpoint = typeof raw.endpoint === 'string' && raw.endpoint.trim()
+    ? raw.endpoint.trim()
+    : undefined;
+  return {
+    deviceId,
+    hostScope,
+    ...(endpoint ? { endpoint } : {}),
+  };
+}
+
+function openPushMetaDb() {
+  if (typeof self.indexedDB === 'undefined' || !self.indexedDB || typeof self.indexedDB.open !== 'function') {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = self.indexedDB.open(PUSH_META_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(PUSH_META_STORE_NAME)) {
+          db.createObjectStore(PUSH_META_STORE_NAME);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function writePushMeta(meta) {
+  const sanitized = sanitizePushMeta(meta);
+  cachedPushMeta = sanitized;
+  const db = await openPushMetaDb();
+  if (!db) return;
+  await new Promise((resolve) => {
+    try {
+      const tx = db.transaction(PUSH_META_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(PUSH_META_STORE_NAME);
+      if (sanitized) store.put(sanitized, PUSH_META_KEY);
+      else store.delete(PUSH_META_KEY);
+      tx.oncomplete = () => {
+        try { db.close(); } catch { /* ignore */ }
+        resolve();
+      };
+      tx.onerror = () => {
+        try { db.close(); } catch { /* ignore */ }
+        resolve();
+      };
+      tx.onabort = () => {
+        try { db.close(); } catch { /* ignore */ }
+        resolve();
+      };
+    } catch {
+      try { db.close(); } catch { /* ignore */ }
+      resolve();
+    }
+  });
+}
+
+async function readPushMeta() {
+  if (cachedPushMeta) return cachedPushMeta;
+  const db = await openPushMetaDb();
+  if (!db) return null;
+  const loaded = await new Promise((resolve) => {
+    try {
+      const tx = db.transaction(PUSH_META_STORE_NAME, 'readonly');
+      const req = tx.objectStore(PUSH_META_STORE_NAME).get(PUSH_META_KEY);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+      tx.oncomplete = () => { try { db.close(); } catch { /* ignore */ } };
+      tx.onerror = () => { try { db.close(); } catch { /* ignore */ } };
+    } catch {
+      try { db.close(); } catch { /* ignore */ }
+      resolve(null);
+    }
+  });
+  const sanitized = sanitizePushMeta(loaded);
+  cachedPushMeta = sanitized;
+  return sanitized;
+}
+
+self.addEventListener('message', (event) => {
+  const data = event && event.data;
+  if (!data || typeof data !== 'object') return;
+  if (data.type === 'goodvibes-push-meta-sync') {
+    const work = writePushMeta({
+      deviceId: data.deviceId,
+      endpoint: data.endpoint,
+      hostScope: data.hostScope,
+    });
+    if (typeof event.waitUntil === 'function') event.waitUntil(work);
+    else void work;
+  } else if (data.type === 'goodvibes-push-meta-clear') {
+    const work = writePushMeta(null);
+    if (typeof event.waitUntil === 'function') event.waitUntil(work);
+    else void work;
+  }
+});
+
 async function handlePushSubscriptionChange(event) {
   let sub = event.newSubscription || null;
   if (!sub && self.registration && self.registration.pushManager) {
@@ -655,6 +769,64 @@ async function handlePushSubscriptionChange(event) {
         keys: serialized ? serialized.keys : undefined,
         swScope: `${basePath}/`,
       });
+    }
+  }
+  // When no in-scope window is open, re-register the rotated push subscription directly against
+  // the same-origin daemon via `POST /api/rpc` using the browser's HttpOnly `gv_session` cookie
+  // (never persisting or transmitting raw bearer tokens from IndexedDB/Cache).
+  if (clients.length === 0 && serialized && typeof serialized.endpoint === 'string' && serialized.endpoint) {
+    const meta = await readPushMeta();
+    if (!meta || !meta.deviceId || meta.hostScope !== self.location.origin) {
+      return;
+    }
+    const rpcUrl = `${self.location.origin}${basePath}/api/rpc`;
+    const p256dh = serialized.keys && typeof serialized.keys.p256dh === 'string' && serialized.keys.p256dh.length >= 16
+      ? serialized.keys.p256dh
+      : undefined;
+    const auth = serialized.keys && typeof serialized.keys.auth === 'string' && serialized.keys.auth.length >= 8
+      ? serialized.keys.auth
+      : undefined;
+    try {
+      const resp = await fetch(rpcUrl, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          method: 'remote.registerPush',
+          params: {
+            deviceId: meta.deviceId,
+            endpoint: serialized.endpoint,
+            ...(p256dh ? { p256dh } : {}),
+            ...(auth ? { auth } : {}),
+          },
+        }),
+      });
+      if (resp && resp.ok) {
+        const oldEndpoint =
+          (event.oldSubscription && typeof event.oldSubscription.endpoint === 'string' && event.oldSubscription.endpoint)
+          || meta.endpoint;
+        if (oldEndpoint && oldEndpoint !== serialized.endpoint) {
+          await fetch(rpcUrl, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              method: 'remote.unregisterPush',
+              params: {
+                deviceId: meta.deviceId,
+                endpoint: oldEndpoint,
+              },
+            }),
+          }).catch(() => undefined);
+        }
+        await writePushMeta({
+          deviceId: meta.deviceId,
+          hostScope: meta.hostScope,
+          endpoint: serialized.endpoint,
+        });
+      }
+    } catch {
+      // Offline or unauthenticated; app open will reconcile via `reconcilePushSubscriptionOnOpen`.
     }
   }
 }

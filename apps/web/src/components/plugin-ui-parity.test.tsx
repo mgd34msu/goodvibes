@@ -62,16 +62,25 @@ class MiniEvent {
   readonly type: string;
   readonly bubbles: boolean;
   readonly cancelable: boolean;
+  readonly origin: string;
+  readonly source: unknown;
+  readonly data: unknown;
   defaultPrevented = false;
   propagationStopped = false;
   immediatePropagationStopped = false;
   target: unknown = null;
   currentTarget: unknown = null;
 
-  constructor(type: string, init?: { bubbles?: boolean; cancelable?: boolean }) {
+  constructor(
+    type: string,
+    init?: { bubbles?: boolean; cancelable?: boolean; origin?: string; source?: unknown; data?: unknown },
+  ) {
     this.type = type;
     this.bubbles = init?.bubbles ?? true;
     this.cancelable = init?.cancelable ?? true;
+    this.origin = init?.origin ?? '';
+    this.source = init?.source ?? null;
+    this.data = init?.data;
   }
 
   preventDefault(): void { this.defaultPrevented = true; }
@@ -208,6 +217,8 @@ class MiniElement extends MiniNode {
   selected = false;
   defaultSelected = false;
   tabIndex = -1;
+  referrerPolicy = '';
+  contentWindow: unknown = null;
 
   constructor(tag: string, doc: MiniDocument, ns = 'http://www.w3.org/1999/xhtml') {
     super(1, tag.toUpperCase(), doc);
@@ -226,6 +237,8 @@ class MiniElement extends MiniNode {
   set type(v: string) { this.attrs.set('type', v); }
   get name(): string { return this.attrs.get('name') ?? ''; }
   set name(v: string) { this.attrs.set('name', v); }
+  get srcdoc(): string { return this.attrs.get('srcdoc') ?? ''; }
+  set srcdoc(v: string) { this.attrs.set('srcdoc', String(v)); }
 
   setAttribute(k: string, v: string): void {
     const lk = k.toLowerCase();
@@ -274,9 +287,7 @@ class MiniElement extends MiniNode {
   }
 }
 
-class MiniIFrameElement extends MiniElement {
-  readonly contentWindow = null;
-}
+class MiniIFrameElement extends MiniElement {}
 
 class MiniDocument extends MiniNode {
   readonly documentElement: MiniElement;
@@ -565,10 +576,13 @@ describe('PluginPanelRenderer declarative widgets, opaque-origin iframe & XSS sa
     expect(html).toContain('Apply Config');
     expect(html).toContain('data-plugin-panel-actions="2"');
 
-    // Opaque-origin sandboxed iframe: strictly `allow-scripts allow-forms`, NEVER `allow-same-origin` or raw `uiHtml`!
+    // Opaque-origin sandboxed iframe: strictly `allow-scripts`, NEVER `allow-forms`, `allow-same-origin`, `allow-top-navigation`, `allow-popups`, or raw `uiHtml`!
     expect(html).toContain('data-plugin-panel-iframe="ops-suite:dashboard"');
-    expect(html).toContain('sandbox="allow-scripts allow-forms"');
+    expect(html).toContain('sandbox="allow-scripts"');
+    expect(html).not.toContain('allow-forms');
     expect(html).not.toContain('allow-same-origin');
+    expect(html).not.toContain('allow-top-navigation');
+    expect(html).not.toContain('allow-popups');
     expect(html).toContain('src="http://127.0.0.1:4878/api/plugins/panel-html/ops-suite/dashboard"');
     expect(html).not.toContain('srcdoc=');
     expect(html).not.toContain('window.pwned');
@@ -577,6 +591,82 @@ describe('PluginPanelRenderer declarative widgets, opaque-origin iframe & XSS sa
     // Static source check: ZERO dangerouslySetInnerHTML in PluginPanelRenderer.tsx
     const rendererSrc = readFileSync(resolve(import.meta.dir, 'PluginPanelRenderer.tsx'), 'utf8');
     expect(rendererSrc).not.toContain('dangerouslySetInnerHTML');
+  });
+
+  test('srcDoc plugin view locks sandbox strictly to allow-scripts, injects strict meta CSP, and immediately revokes frame on pagehide/beforeunload beacon', async () => {
+    const { rootEl, win } = installMiniDom();
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = Object.assign(
+      async (): Promise<Response> => new Response('<div>Plugin HTML</div>', { status: 200 }),
+      { preconnect: () => {} },
+    );
+
+    const client = new GoodVibesClient({
+      wsUrl: 'ws://127.0.0.1:4878/ws',
+      token: 'gv_test_panel_token',
+    });
+    try {
+      const panel: RenderedPluginPanel = {
+        pluginId: 'limited-plug',
+        id: 'view',
+        title: 'Limited View',
+        hasUiHtml: true,
+      };
+      const root = createRoot(toDomContainer(rootEl));
+      await act(async () => {
+        root.render(
+          <PluginPanelRenderer
+            panel={panel}
+            client={client}
+            httpBaseUrl="http://127.0.0.1:4878"
+          />,
+        );
+        await flushMicrotasks();
+      });
+
+      const iframe = rootEl.querySelector('iframe');
+      expect(iframe).not.toBeNull();
+      expect(iframe?.getAttribute('sandbox')).toBe('allow-scripts');
+      expect(iframe?.srcdoc).toContain('<meta http-equiv="Content-Security-Policy"');
+      expect(iframe?.srcdoc).toContain("form-action 'none'");
+      expect(iframe?.srcdoc).toContain("connect-src 'none'");
+      expect(iframe?.srcdoc).toContain("frame-src 'none'");
+      expect(iframe?.srcdoc).toContain("base-uri 'none'");
+      expect(iframe?.srcdoc).toContain('img-src data:');
+
+      const tokenMatch = /__gvMcpFrameUnloading:"([0-9a-f]{64})"/.exec(iframe?.srcdoc ?? '');
+      expect(tokenMatch?.[1]).toBeTruthy();
+      const activeToken = tokenMatch![1]!;
+      const fakeFrameWin = { postMessage: () => {} };
+      iframe!.contentWindow = fakeFrameWin;
+
+      // Spoofed token does not tear down the frame
+      await act(async () => {
+        win.dispatchEvent(new MiniEvent('message', {
+          origin: 'null',
+          source: fakeFrameWin,
+          data: { __gvMcpFrameUnloading: 'wrong-token' },
+        }));
+        await flushMicrotasks();
+      });
+      expect(rootEl.querySelector('iframe')).not.toBeNull();
+
+      // Authentic capture-phase unload beacon immediately tears down iframe before navigation completes
+      await act(async () => {
+        win.dispatchEvent(new MiniEvent('message', {
+          origin: 'null',
+          source: fakeFrameWin,
+          data: { __gvMcpFrameUnloading: activeToken },
+        }));
+        await flushMicrotasks();
+      });
+      expect(rootEl.querySelector('iframe')).toBeNull();
+      expect(rootEl.textContent).toContain('Blocked unexpected plugin view iframe navigation');
+
+      await act(async () => { root.unmount(); });
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
   });
 
   test('escapes XSS payloads safely across all declarative fields and rejects non-HTTP iframe base URLs', () => {
@@ -1299,9 +1389,11 @@ describe('Tauri CSP frame-src allows loopback plugin panel-html without weakenin
     const csp = conf.app?.security?.csp ?? '';
     expect(csp).toContain("script-src 'self'");
     expect(csp).toContain("object-src 'none'");
-    expect(csp).toContain("frame-src 'self'");
-    expect(csp).toContain('http://127.0.0.1:*');
-    expect(csp).toContain('http://localhost:*');
-    expect(csp).toContain('http://[::1]:*');
+    expect(csp).toContain("frame-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*;");
+    const frameSrcDirective = csp.split(';').map((d) => d.trim()).find((d) => d.startsWith('frame-src ')) ?? '';
+    const frameSrcTokens = frameSrcDirective.split(/\s+/);
+    expect(frameSrcTokens).not.toContain('https:');
+    expect(frameSrcTokens).not.toContain('http:');
+    expect(frameSrcTokens).not.toContain('*');
   });
 });

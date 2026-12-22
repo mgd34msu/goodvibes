@@ -208,6 +208,10 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     }
     const tryServeLocalBootstrapHtml = (filePath: string): Response | null => {
       if (req.method !== 'GET') return null;
+      // Never inject owner loopback auto-login metadata on explicit guest share-link navigations.
+      if (url.searchParams.has('share') || url.pathname === '/share' || url.pathname.startsWith('/share/')) {
+        return null;
+      }
       const hostHeader = req.headers.get('host');
       const hostIsLoopback = hostHeader !== null && isLoopbackHostName(parseHostHeaderHostname(hostHeader));
       const secFetchDest = req.headers.get('sec-fetch-dest');

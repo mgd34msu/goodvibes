@@ -164,9 +164,19 @@ describe('vcs-git handoff-bundle', () => {
     expect(gcDirty.skippedDirtyPaths).toContain(realpathSync(mat.worktreePath));
     expect(existsSync(mat.worktreePath)).toBe(true);
 
-    // Clean the worktree (commit staged/unstaged/untracked changes), then orphan GC removes it cleanly
+    // Clean the working tree by committing changes: orphan GC MUST STILL spare it while commits are unmerged
     await runGit(mat.worktreePath, ['add', '-A']);
     await runGit(mat.worktreePath, ['commit', '-m', 'clean handoff state']);
+    const gcUnmerged = await pruneOrphanManagedWorktrees(dstRepo, new Set(), {
+      minAgeMs: 0,
+      deleteBranches: true,
+    });
+    expect(gcUnmerged.removedWorktreePaths).not.toContain(mat.worktreePath);
+    expect(gcUnmerged.skippedDirtyPaths).toContain(realpathSync(mat.worktreePath));
+    expect(existsSync(mat.worktreePath)).toBe(true);
+
+    // Once merged into dstRepo, orphan GC removes both the clean merged worktree and its gv/handoff-* branch
+    await runGit(dstRepo, ['merge', '--no-edit', 'gv/handoff-handoff_42']);
     const gc = await pruneOrphanManagedWorktrees(dstRepo, new Set(), {
       minAgeMs: 0,
       deleteBranches: true,

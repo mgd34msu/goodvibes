@@ -144,3 +144,7 @@ a8887d68ea213c736ccb66beb6395a1f05e33e5b:apps/daemon/src/room-posture-git-and-mc
 55cbd344a409194cf3c968488d704e62f838ce2a:modules/mod-remote-access/src/native-push.test.ts:generic-api-key:68
 55cbd344a409194cf3c968488d704e62f838ce2a:modules/mod-remote-access/src/native-push.test.ts:generic-api-key:237
 a63ebb08900f3f0aae73f90644ce096d8ef76d8f:apps/daemon/src/plugin-kv-and-hot-reload.test.ts:generic-api-key:141
+
+# Placeholder Discord channel ID example in PlacesView.tsx (not a credential).
+# Current placeholder uses <channel-id>; exempt only this exact historical finding.
+d28cf5e9124fa04f0a32b12ec7229881c870a11a:apps/web/src/components/PlacesView.tsx:discord-client-id:894

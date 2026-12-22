@@ -15,10 +15,16 @@ import {
   bootstrapDaemonConnection,
   handleDaemonOrWebCommand,
   resolveCliWebDistDir,
+  resolveDetachedDaemonCommand,
 } from './cli-daemon-bootstrap.ts';
+import { handleDaemonManagementCommand } from './cli-management-commands.ts';
 import { handleMcpSubcommand } from './cli-mcp-commands.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
-import { generateServiceConfig, resolvePreferredServiceBinary } from './subcommands.ts';
+import {
+  generateServiceConfig,
+  handleServiceSubcommand,
+  resolvePreferredServiceBinary,
+} from './subcommands.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
 
@@ -379,7 +385,7 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
         client,
         cwd: dataDir,
         dataDir,
-        cliVersion: '4.2.2-test',
+        cliVersion: '4.2.3-test',
         initialSession: sess,
         initialAgentPaneOpen: false,
         initialThemeId: 'goodvibes-dark',
@@ -437,5 +443,289 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+
+  test('R423-W2 #1: resolveDetachedDaemonCommand and detached bootstrap keep shared daemon alive across first CLI exit', async () => {
+    // Precedence: sibling goodvibes-daemon -> compiled goodvibes daemon -> repo daemon entry -> PATH fallback
+    const existing = new Set<string>([
+      '/opt/gv/goodvibes-daemon',
+      '/repo/apps/daemon/src/index.ts',
+    ]);
+    expect(
+      resolveDetachedDaemonCommand({
+        execPath: '/opt/gv/goodvibes',
+        moduleDir: '/repo/apps/cli/src',
+        env: {},
+        exists: (p) => existing.has(p),
+        realpath: (p) => p,
+        which: () => null,
+      }),
+    ).toEqual(['/opt/gv/goodvibes-daemon']);
+
+    existing.delete('/opt/gv/goodvibes-daemon');
+    expect(
+      resolveDetachedDaemonCommand({
+        execPath: '/opt/gv/goodvibes',
+        moduleDir: '/repo/apps/cli/src',
+        env: { GOODVIBES_PORT: '5123' },
+        exists: (p) => existing.has(p),
+        realpath: (p) => p,
+        which: () => null,
+      }),
+    ).toEqual(['/opt/gv/goodvibes', 'daemon', '--port', '5123']);
+
+    expect(
+      resolveDetachedDaemonCommand({
+        execPath: '/usr/bin/bun',
+        moduleDir: '/repo/apps/cli/src',
+        env: {},
+        exists: (p) => existing.has(p),
+        realpath: (p) => p,
+        which: () => null,
+      }),
+    ).toEqual(['/usr/bin/bun', '/repo/apps/daemon/src/index.ts']);
+
+    // When detached spawn publishes daemon.json, CLI A gets embeddedDaemon=null so exiting CLI A
+    // never stops the shared daemon that CLI B attached to.
+    const dir = mkdtempSync(join(tmpdir(), 'gv-cli-detached-shared-'));
+    let detachedDaemon: RunningDaemon | null = null;
+    try {
+      const spawnedCmds: Array<readonly string[]> = [];
+      let spawnedHome: string | undefined;
+      const connA = await bootstrapDaemonConnection({
+        standalone: false,
+        dataDir: dir,
+        detachedDaemonCommand: ['/opt/gv/goodvibes-daemon'],
+        spawnDetachedDaemonImpl: async (cmd, env) => {
+          spawnedCmds.push(cmd);
+          spawnedHome = env['GOODVIBES_HOME'];
+          detachedDaemon = await startDaemon({
+            port: 0,
+            dataDir: dir,
+            writeDiscoveryFile: true,
+          });
+        },
+      });
+      expect(spawnedCmds).toEqual([['/opt/gv/goodvibes-daemon']]);
+      expect(spawnedHome).toBe(dir);
+      expect(connA.embeddedDaemon).toBeNull();
+      expect(connA.wsUrl).toBe(detachedDaemon!.wsUrl);
+
+      // Second CLI attaches to the same detached daemon
+      const connB = await bootstrapDaemonConnection({
+        standalone: false,
+        dataDir: dir,
+      });
+      expect(connB.embeddedDaemon).toBeNull();
+      expect(connB.wsUrl).toBe(connA.wsUrl);
+      expect(connB.token).toBe(connA.token);
+
+      // CLI A exits (`if (connA.embeddedDaemon) await connA.embeddedDaemon.stop()`) -> daemon stays healthy for CLI B!
+      if (connA.embeddedDaemon) await connA.embeddedDaemon.stop();
+      const healthResp = await fetch(`${detachedDaemon!.url}/health`);
+      expect(healthResp.status).toBe(200);
+    } finally {
+      await (detachedDaemon as RunningDaemon | null)?.stop().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('R423-W2 #4: systemd service install runs daemon-reload and enables goodvibes-daemon.service', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-cli-systemd-enable-'));
+    try {
+      const unitPath = join(dir, 'goodvibes-daemon.service');
+      const invoked: Array<readonly string[]> = [];
+      let stdout = '';
+      let stderr = '';
+      const rc = await handleServiceSubcommand(
+        ['install', 'systemd'],
+        dir,
+        (s) => { stdout += s; },
+        (s) => { stderr += s; },
+        {
+          unitPathOverride: unitPath,
+          resolveBinaryImpl: () => '/usr/local/bin/goodvibes-daemon',
+          whichImpl: (cmd) => (cmd === 'systemctl' ? '/usr/bin/systemctl' : null),
+          runContainedImpl: async (cmd) => {
+            invoked.push(cmd);
+            return {
+              exitCode: 0,
+              stdout: '',
+              stderr: '',
+              timedOut: false,
+              aborted: false,
+              truncated: false,
+              sandboxedWithBwrap: false,
+              durationMs: 1,
+            };
+          },
+        },
+      );
+      expect(rc).toBe(0);
+      expect(existsSync(unitPath)).toBe(true);
+      expect(invoked).toEqual([
+        ['systemctl', '--user', 'daemon-reload'],
+        ['systemctl', '--user', 'enable', 'goodvibes-daemon.service'],
+      ]);
+      expect(stdout).toContain('Installed systemd service');
+      expect(stdout).toContain('enabled goodvibes-daemon.service');
+      expect(stderr).toBe('');
+
+      // If `systemctl --user enable` fails (e.g. headless container without user bus), emit warning and still return 0
+      let warnErr = '';
+      const rcWarn = await handleServiceSubcommand(
+        ['install', 'systemd'],
+        dir,
+        () => {},
+        (s) => { warnErr += s; },
+        {
+          unitPathOverride: unitPath,
+          resolveBinaryImpl: () => '/usr/local/bin/goodvibes-daemon',
+          whichImpl: (cmd) => (cmd === 'systemctl' ? '/usr/bin/systemctl' : null),
+          runContainedImpl: async (cmd) => ({
+            exitCode: cmd.includes('enable') ? 1 : 0,
+            stdout: '',
+            stderr: cmd.includes('enable') ? 'Failed to connect to bus' : '',
+            timedOut: false,
+            aborted: false,
+            truncated: false,
+            sandboxedWithBwrap: false,
+            durationMs: 1,
+          }),
+        },
+      );
+      expect(rcWarn).toBe(0);
+      expect(warnErr).toContain('systemctl --user enable goodvibes-daemon.service');
+      expect(warnErr).toContain('Failed to connect to bus');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('R423-W2 #5: goodvibes pair warns on loopback URLs and omits warning for reachable origins', async () => {
+    const makePairClient = () => new StubRpcClient(createInitialClientState(), async (method, params) => {
+      if (method === 'remote.pairingQr') {
+        const base = typeof params['baseUrl'] === 'string' ? params['baseUrl'] : 'http://127.0.0.1:4878';
+        return {
+          code: 'PAIR-1234',
+          url: `${base}/#pair=PAIR-1234`,
+          ascii: '####',
+          expiresAt: Date.now() + 300_000,
+        };
+      }
+      return { ok: true };
+    });
+
+    // 1. Default loopback daemon emits clear warning on stdout + stderr
+    let loopOut = '';
+    let loopErr = '';
+    const resLoop = await handleDaemonManagementCommand({
+      parsed: parseCliArgs(['pair']),
+      cwd: tmpdir(),
+      wsUrl: 'ws://127.0.0.1:4878/ws',
+      client: makePairClient(),
+      snapshot: { projects: [], sessions: [], approvals: [], fleet: [], previews: [], drivers: [], defaultDriver: 'native', providerDrivers: {}, cursor: 0, permissionMode: 'jev-decides', autonomyLevel: 'medium' },
+      out: (s) => { loopOut += s; },
+      errOut: (s) => { loopErr += s; },
+    });
+    expect(resLoop).toEqual({ kind: 'handled', exitCode: 0 });
+    expect(loopOut).toContain('Warning:');
+    expect(loopOut).toContain('loopback');
+    expect(loopOut).toContain('goodvibes daemon --hostname 0.0.0.0');
+    expect(loopErr).toContain('loopback');
+
+    // 2. JSON output includes `warning` field when loopback
+    let jsonOut = '';
+    const resJson = await handleDaemonManagementCommand({
+      parsed: parseCliArgs(['pair', '--json']),
+      cwd: tmpdir(),
+      wsUrl: 'ws://localhost:4878/ws',
+      client: makePairClient(),
+      snapshot: { projects: [], sessions: [], approvals: [], fleet: [], previews: [], drivers: [], defaultDriver: 'native', providerDrivers: {}, cursor: 0, permissionMode: 'jev-decides', autonomyLevel: 'medium' },
+      out: (s) => { jsonOut += s; },
+      errOut: () => {},
+    });
+    expect(resJson).toEqual({ kind: 'handled', exitCode: 0 });
+    const parsedJson = JSON.parse(jsonOut) as { readonly warning?: string };
+    expect(parsedJson.warning).toContain('loopback');
+
+    // 3. Reachable remote origin (via --origin or remote wsUrl) emits no loopback warning
+    let remoteOut = '';
+    let remoteErr = '';
+    const resRemote = await handleDaemonManagementCommand({
+      parsed: { ...parseCliArgs(['pair']), subArgs: ['--origin', 'https://my-box.tailnet.ts.net'] },
+      cwd: tmpdir(),
+      wsUrl: 'ws://127.0.0.1:4878/ws',
+      client: makePairClient(),
+      snapshot: { projects: [], sessions: [], approvals: [], fleet: [], previews: [], drivers: [], defaultDriver: 'native', providerDrivers: {}, cursor: 0, permissionMode: 'jev-decides', autonomyLevel: 'medium' },
+      out: (s) => { remoteOut += s; },
+      errOut: (s) => { remoteErr += s; },
+    });
+    expect(resRemote).toEqual({ kind: 'handled', exitCode: 0 });
+    expect(remoteOut).toContain('https://my-box.tailnet.ts.net/#pair=PAIR-1234');
+    expect(remoteOut).not.toContain('Warning:');
+    expect(remoteErr).toBe('');
+  });
+
+  test('R423-W2 #6 (CLI): goodvibes mcp oauth forwards --allow-http and --allow-private-host to mcp.oauthStart and mcp.oauthComplete', async () => {
+    const client = new StubRpcClient(createInitialClientState(), async (method) => {
+      if (method === 'mcp.oauthStart') {
+        return {
+          state: 'st-local-1',
+          authorizationUrl: 'http://127.0.0.1:9100/authorize',
+          issuer: 'http://127.0.0.1:9100',
+        };
+      }
+      return { ok: true, serverId: 'local-mcp', issuer: 'http://127.0.0.1:9100' };
+    });
+
+    let startOut = '';
+    const rcStart = await handleMcpSubcommand({
+      parsed: {
+        ...parseCliArgs(['mcp']),
+        subArgs: ['oauth', 'local-mcp', 'http://127.0.0.1:9100/mcp', '--allow-http', '--allow-private-host'],
+      },
+      cwd: process.cwd(),
+      dataDir: tmpdir(),
+      wsUrl: 'ws://127.0.0.1:4878/ws',
+      client,
+      out: (s) => { startOut += s; },
+      errOut: () => {},
+    });
+    expect(rcStart).toBe(0);
+    expect(client.calls[0]).toEqual({
+      method: 'mcp.oauthStart',
+      params: {
+        id: 'local-mcp',
+        serverUrl: 'http://127.0.0.1:9100/mcp',
+        redirectUri: 'http://127.0.0.1:1/api/mcp/oauth/callback',
+        allowHttp: true,
+        allowPrivateHost: true,
+      },
+    });
+    expect(startOut).toContain('--allow-http');
+    expect(startOut).toContain('--allow-private-host');
+
+    const rcComplete = await handleMcpSubcommand({
+      parsed: {
+        ...parseCliArgs(['mcp']),
+        subArgs: ['oauth', 'complete', 'st-local-1', 'code-1', '--allow-http', '--allow-private-host'],
+      },
+      cwd: process.cwd(),
+      dataDir: tmpdir(),
+      client,
+      out: () => {},
+      errOut: () => {},
+    });
+    expect(rcComplete).toBe(0);
+    expect(client.calls[1]).toEqual({
+      method: 'mcp.oauthComplete',
+      params: {
+        state: 'st-local-1',
+        code: 'code-1',
+        allowHttp: true,
+        allowPrivateHost: true,
+      },
+    });
   });
 });

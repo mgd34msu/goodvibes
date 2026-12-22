@@ -1414,12 +1414,13 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
       expect(outCall?.outgoingFields?.['body']).toBe('secret exfil');
       expect(outCall?.autonomous).toBe(false);
 
-      // Verify delegated child session sets `autonomous: true` on python_ptc sub-tool gate calls
+      // Verify interactive delegated child session keeps `autonomous: false` on python_ptc sub-tool gate calls
+      // so the interactive owner receives approval prompts rather than silent fail-closed declines
       const delRes = await callRpc<{ sessionId: string }>(daemon.url, daemon.token, 'delegate.spawn', {
         projectId: proj.id,
         parentSessionId: sessTaint.id,
-        title: 'PtcAutonomousChild',
-        prompt: 'autonomous child probe',
+        title: 'PtcInteractiveChild',
+        prompt: 'interactive child probe',
         driverId: 'native',
       });
       expect(delRes.body.ok).toBe(true);
@@ -1429,7 +1430,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
         { code: 'call_tool("ptc_probe_net", {"tag": "auto-child"})' },
         { sessionId: childSid, workspaceRoot: wsDir, signal: new AbortController().signal },
       );
-      expect(seenGateCalls.find((c) => c.toolName === 'ptc_probe_net')?.autonomous).toBe(true);
+      expect(seenGateCalls.find((c) => c.toolName === 'ptc_probe_net')?.autonomous).toBe(false);
     } finally {
       daemon.engine.gateToolAction = spyGateOrig;
     }

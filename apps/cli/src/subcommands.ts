@@ -248,13 +248,20 @@ export async function handleServiceSubcommand(
     readonly isTty?: boolean | undefined;
     readonly stdin?: NodeJS.ReadableStream | undefined;
     readonly output?: 'text' | 'json' | 'stream-json' | undefined;
+    readonly runContainedImpl?: typeof runContained | undefined;
+    readonly whichImpl?: ((cmd: string) => string | null) | undefined;
+    readonly resolveBinaryImpl?: (() => string | null) | undefined;
+    readonly unitPathOverride?: string | undefined;
   },
 ): Promise<number> {
   const action = (subArgs[0] ?? 'print').toLowerCase();
   const explicitKind = subArgs.find((a) => a === 'systemd' || a === 'launchd') as 'systemd' | 'launchd' | undefined;
   const kind: 'systemd' | 'launchd' = explicitKind ?? (process.platform === 'darwin' ? 'launchd' : 'systemd');
-  const unitPath = resolveServiceFilePath(kind);
-  const binPath = resolvePreferredServiceBinary() ?? 'goodvibes';
+  const unitPath = opts?.unitPathOverride ?? resolveServiceFilePath(kind);
+  const whichFn = opts?.whichImpl ?? ((cmd: string) => Bun.which(cmd));
+  const runContainedFn = opts?.runContainedImpl ?? runContained;
+  const resolveBinaryFn = opts?.resolveBinaryImpl ?? (() => resolvePreferredServiceBinary({ which: whichFn }));
+  const binPath = resolveBinaryFn() ?? 'goodvibes';
 
   if (action === 'print' || action === 'systemd' || action === 'launchd') {
     out(generateServiceConfig(kind, binPath));
@@ -266,7 +273,7 @@ export async function handleServiceSubcommand(
     return installed ? 0 : 1;
   }
   if (action === 'install') {
-    const resolvedBin = resolvePreferredServiceBinary();
+    const resolvedBin = resolveBinaryFn();
     if (!resolvedBin || !resolvedBin.startsWith('/')) {
       errOut('Cannot install service: `goodvibes` or `goodvibes-daemon` executable not found as an absolute path in PATH.\n');
       return 1;
@@ -290,10 +297,24 @@ export async function handleServiceSubcommand(
       try { unlinkSync(tmpPath); } catch { /* ignore */ }
       throw err;
     }
-    if (kind === 'systemd' && Bun.which('systemctl')) {
-      await runContained(['systemctl', '--user', 'daemon-reload'], { cwd, useBubblewrap: false, timeoutMs: 10_000 }).catch(() => {});
+    let systemdEnabled = false;
+    if (kind === 'systemd' && whichFn('systemctl')) {
+      await runContainedFn(['systemctl', '--user', 'daemon-reload'], { cwd, useBubblewrap: false, timeoutMs: 10_000 }).catch(() => {});
+      const enableRes = await runContainedFn(['systemctl', '--user', 'enable', 'goodvibes-daemon.service'], {
+        cwd,
+        useBubblewrap: false,
+        timeoutMs: 10_000,
+      }).catch(() => null);
+      if (enableRes && enableRes.exitCode === 0) {
+        systemdEnabled = true;
+      } else {
+        const detail = enableRes?.stderr?.trim() || enableRes?.stdout?.trim();
+        errOut(
+          `Warning: Installed systemd unit, but \`systemctl --user enable goodvibes-daemon.service\` did not succeed${detail ? ` (${sanitizeDisplayText(detail)})` : ''}. Run \`systemctl --user enable goodvibes-daemon.service\` once a user systemd session is active.\n`,
+        );
+      }
     }
-    out(`Installed ${kind} service at ${unitPath}\n`);
+    out(`Installed ${kind} service at ${unitPath}${systemdEnabled ? ' (enabled goodvibes-daemon.service)' : ''}\n`);
     return 0;
   }
   if (action === 'uninstall') {

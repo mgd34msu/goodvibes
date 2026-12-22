@@ -1224,7 +1224,7 @@ export function createBookmarksModule(
     manifest: {
       id: 'mod-bookmarks',
       name: 'Bookmarks',
-      version: '4.2.2',
+      version: '4.2.3',
       kind: 'tool-pack',
       description: 'Tagged research & reference bookmarks with credential-stripped URLs',
       capabilities: ['bookmarks.save', 'bookmarks.list', 'bookmarks.search', 'bookmarks.delete'],

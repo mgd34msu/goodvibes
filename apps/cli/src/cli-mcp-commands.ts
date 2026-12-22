@@ -777,11 +777,12 @@ export async function handleMcpSubcommand(input: {
     if (oauthAction?.toLowerCase() === 'complete') {
       const rest = parsed.subArgs.slice(2);
       const completeUsage =
-        'Usage: goodvibes mcp oauth complete <state> <code> [iss] | <callbackUrl> | [serverId] --code <code> --state <state> [--iss <iss>]';
+        'Usage: goodvibes mcp oauth complete <state> <code> [iss] [--allow-http] [--allow-private-host] | <callbackUrl> [--allow-http] [--allow-private-host] | [serverId] --code <code> --state <state> [--iss <iss>] [--allow-http] [--allow-private-host]';
       let code: string | undefined;
       let state: string | undefined;
       let iss: string | undefined;
       let allowHttp = false;
+      let allowPrivateHost = false;
       const positionals: string[] = [];
 
       for (let i = 0; i < rest.length; i += 1) {
@@ -812,6 +813,8 @@ export async function handleMcpSubcommand(input: {
           iss = val;
         } else if (arg === '--allow-http') {
           allowHttp = true;
+        } else if (arg === '--allow-private-host') {
+          allowPrivateHost = true;
         } else if (arg.startsWith('-')) {
           return emitUsageError(`Unknown option "${arg}". ${completeUsage}`, parsed.output, out, errOut);
         } else {
@@ -851,6 +854,7 @@ export async function handleMcpSubcommand(input: {
         code,
         ...(iss ? { iss } : {}),
         ...(allowHttp ? { allowHttp: true } : {}),
+        ...(allowPrivateHost ? { allowPrivateHost: true } : {}),
       });
       if (parsed.output === 'json' || parsed.output === 'stream-json') {
         out(`${JSON.stringify({ ok: true, ...res }, null, 2)}\n`);
@@ -864,19 +868,40 @@ export async function handleMcpSubcommand(input: {
       return 0;
     }
 
+    const startUsage =
+      'Usage: goodvibes mcp oauth <serverId> [serverUrl] [redirectUri] [--allow-http] [--allow-private-host] | goodvibes mcp oauth complete <state> <code> [iss]';
     const serverName = oauthAction;
     if (!serverName) {
-      return emitUsageError(
-        'Usage: goodvibes mcp oauth <serverId> [serverUrl] [redirectUri] | goodvibes mcp oauth complete <state> <code> [iss]',
-        parsed.output,
-        out,
-        errOut,
-      );
+      return emitUsageError(startUsage, parsed.output, out, errOut);
     }
     const DAEMON_MCP_SERVER_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
     if (!DAEMON_MCP_SERVER_ID_RE.test(serverName) || serverName.includes('..')) {
       return emitUsageError(
         `Invalid MCP server ID "${serverName}" (expected 1-64 characters matching [A-Za-z0-9._-])`,
+        parsed.output,
+        out,
+        errOut,
+      );
+    }
+    let allowHttp = false;
+    let allowPrivateHost = false;
+    const startPositionals: string[] = [];
+    for (const rawArg of parsed.subArgs.slice(2)) {
+      const arg = rawArg.trim();
+      if (!arg) continue;
+      if (arg === '--allow-http') {
+        allowHttp = true;
+      } else if (arg === '--allow-private-host') {
+        allowPrivateHost = true;
+      } else if (arg.startsWith('-')) {
+        return emitUsageError(`Unknown option "${arg}". ${startUsage}`, parsed.output, out, errOut);
+      } else {
+        startPositionals.push(arg);
+      }
+    }
+    if (startPositionals.length > 2) {
+      return emitUsageError(
+        `Unexpected extra argument "${startPositionals[2]}". ${startUsage}`,
         parsed.output,
         out,
         errOut,
@@ -891,10 +916,11 @@ export async function handleMcpSubcommand(input: {
         return null;
       }
     };
-    let serverUrl = parsed.subArgs[2]?.trim() ? parseHttpUrl(parsed.subArgs[2].trim()) : null;
-    if (parsed.subArgs[2]?.trim() && !serverUrl) {
+    const rawServerUrl = startPositionals[0];
+    let serverUrl = rawServerUrl ? parseHttpUrl(rawServerUrl) : null;
+    if (rawServerUrl && !serverUrl) {
       return emitUsageError(
-        `Invalid MCP server URL "${parsed.subArgs[2]}" (expected http:// or https:// URL)`,
+        `Invalid MCP server URL "${rawServerUrl}" (expected http:// or https:// URL)`,
         parsed.output,
         out,
         errOut,
@@ -917,7 +943,7 @@ export async function handleMcpSubcommand(input: {
         errOut,
       );
     }
-    const rawRedirect = parsed.subArgs[3]?.trim();
+    const rawRedirect = startPositionals[1];
     let redirectUri: string | null = null;
     if (rawRedirect) {
       redirectUri = parseHttpUrl(rawRedirect);
@@ -942,6 +968,8 @@ export async function handleMcpSubcommand(input: {
       id: serverName,
       serverUrl,
       redirectUri,
+      ...(allowHttp ? { allowHttp: true } : {}),
+      ...(allowPrivateHost ? { allowPrivateHost: true } : {}),
     });
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
       out(`${JSON.stringify({ ok: true, id: serverName, serverName, serverUrl, redirectUri, ...res }, null, 2)}\n`);
@@ -959,7 +987,11 @@ export async function handleMcpSubcommand(input: {
       if (state) lines.push(`  State:         ${sanitizeDisplayText(state)}`);
       if (issuer) lines.push(`  Issuer:        ${sanitizeDisplayText(issuer)}`);
       if (state) {
-        lines.push(`  Manual finish: goodvibes mcp oauth complete ${sanitizeDisplayText(state)} <code>`);
+        const extraFlags = [
+          ...(allowHttp ? ['--allow-http'] : []),
+          ...(allowPrivateHost ? ['--allow-private-host'] : []),
+        ];
+        lines.push(`  Manual finish: goodvibes mcp oauth complete ${sanitizeDisplayText(state)} <code>${extraFlags.length > 0 ? ` ${extraFlags.join(' ')}` : ''}`);
       }
       out(`${lines.join('\n')}\n`);
     }

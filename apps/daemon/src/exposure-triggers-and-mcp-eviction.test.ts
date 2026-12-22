@@ -680,7 +680,7 @@ describe('regressions', () => {
       {
         const binPath = join(dir, 'daemon-a');
         writeFileSync(binPath, 'OLD_V1_BINARY', 'utf8');
-        let feedVer = { version: '4.2.2', bytes: v2Bytes };
+        let feedVer = { version: '4.2.3', bytes: v2Bytes };
         let downloads = 0;
         let restartCalls = 0;
         const updater = new DaemonAutoUpdater({
@@ -719,7 +719,7 @@ describe('regressions', () => {
       {
         const binPath = join(dir, 'daemon-b');
         writeFileSync(binPath, 'OLD_V1_BINARY', 'utf8');
-        let feedVer = { version: '4.2.2', bytes: v2Bytes };
+        let feedVer = { version: '4.2.3', bytes: v2Bytes };
         let downloads = 0;
         let restartCalls = 0;
         const updater = new DaemonAutoUpdater({
@@ -756,7 +756,7 @@ describe('regressions', () => {
       {
         const binPath = join(dir, 'daemon-c');
         writeFileSync(binPath, 'OLD_V1_BINARY', 'utf8');
-        let feedVer = { version: '4.2.2', bytes: v2Bytes };
+        let feedVer = { version: '4.2.3', bytes: v2Bytes };
         let downloads = 0;
         const updater = new DaemonAutoUpdater({
           enabled: true,

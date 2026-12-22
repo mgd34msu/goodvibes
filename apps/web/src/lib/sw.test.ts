@@ -110,7 +110,8 @@ interface SwHarness {
   dispatchFetch(url: string, opts?: { readonly method?: string; readonly mode?: RequestMode; readonly headers?: Record<string, string> }): Promise<{ readonly intercepted: boolean; readonly response?: Response | undefined }>;
   dispatchPush(rawData: string): Promise<void>;
   dispatchNotificationClick(data: Record<string, unknown>, action?: string): Promise<void>;
-  dispatchPushSubscriptionChange(newEndpoint: string): Promise<void>;
+  dispatchPushSubscriptionChange(newEndpoint: string, oldEndpoint?: string): Promise<void>;
+  dispatchMessage(data: Record<string, unknown>): Promise<void>;
 }
 
 function makeBasicResponse(body: string, init: { readonly status?: number; readonly headers?: Record<string, string> } = {}): Response {
@@ -194,9 +195,12 @@ function createSwHarness(origin = 'https://gv.example'): SwHarness {
   const factory = new Function('self', 'caches', 'fetch', SW_SOURCE) as (
     selfArg: typeof selfObj,
     cachesArg: InMemoryCacheStorage,
-    fetchArg: (req: Request) => Promise<Response>,
+    fetchArg: (input: Request | string, init?: RequestInit) => Promise<Response>,
   ) => void;
-  factory(selfObj, caches, (req: Request) => fetchHandler(req));
+  factory(selfObj, caches, (input: Request | string, init?: RequestInit) => {
+    const req = input instanceof Request ? input : new Request(input, init);
+    return fetchHandler(req);
+  });
 
   const runWaitables = async (type: string, eventBase: Record<string, unknown>): Promise<void> => {
     const promises: Promise<unknown>[] = [];
@@ -282,8 +286,9 @@ function createSwHarness(origin = 'https://gv.example'): SwHarness {
       });
       expect(closed).toBe(true);
     },
-    async dispatchPushSubscriptionChange(newEndpoint: string) {
+    async dispatchPushSubscriptionChange(newEndpoint: string, oldEndpoint?: string) {
       await runWaitables('pushsubscriptionchange', {
+        ...(oldEndpoint ? { oldSubscription: { endpoint: oldEndpoint } } : {}),
         newSubscription: {
           toJSON: () => ({
             endpoint: newEndpoint,
@@ -291,6 +296,9 @@ function createSwHarness(origin = 'https://gv.example'): SwHarness {
           }),
         },
       });
+    },
+    async dispatchMessage(data: Record<string, unknown>) {
+      await runWaitables('message', { data });
     },
   };
 }
@@ -643,5 +651,73 @@ describe('apps/web/public/sw.js service line & push parity', () => {
     // Genuine approval notification with explicit 'deny' action button still works
     await sw.dispatchNotificationClick({ kind: 'approval', approvalId: 'apr_real' }, 'deny');
     expect(sw.openedWindows[1]).toBe('/#/work?approvalAction=deny&approvalId=apr_real&originatingPush=1');
+  });
+
+  test('R423-W2 #8: pushsubscriptionchange re-registers via same-origin cookie-authenticated POST /api/rpc when no window is open', async () => {
+    const sw = createSwHarness('https://gv.example');
+    const rpcCalls: Array<{
+      readonly url: string;
+      readonly method: string;
+      readonly authHeader: string | null;
+      readonly body: Record<string, unknown>;
+    }> = [];
+    sw.setFetchHandler(async (req) => {
+      const parsed = JSON.parse(await req.text()) as Record<string, unknown>;
+      rpcCalls.push({
+        url: req.url,
+        method: req.method,
+        authHeader: req.headers.get('authorization'),
+        body: parsed,
+      });
+      return makeBasicResponse(JSON.stringify({ ok: true }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    // Cross-origin hostScope metadata is ignored
+    await sw.dispatchMessage({
+      type: 'goodvibes-push-meta-sync',
+      deviceId: 'dev-evil',
+      endpoint: 'https://push.example/old',
+      hostScope: 'https://other.example',
+    });
+    await sw.dispatchPushSubscriptionChange('https://push.example/new-ignored');
+    expect(rpcCalls).toHaveLength(0);
+
+    // Same-origin non-secret metadata sync enables background re-registration when no window is open
+    await sw.dispatchMessage({
+      type: 'goodvibes-push-meta-sync',
+      deviceId: 'dev-phone-1',
+      endpoint: 'https://push.example/v1/old',
+      hostScope: 'https://gv.example',
+    });
+    await sw.dispatchPushSubscriptionChange('https://push.example/v2/rotated', 'https://push.example/v1/old');
+
+    expect(rpcCalls).toHaveLength(2);
+    expect(rpcCalls[0]!.url).toBe('https://gv.example/api/rpc');
+    expect(rpcCalls[0]!.method).toBe('POST');
+    expect(rpcCalls[0]!.authHeader).toBeNull();
+    expect(rpcCalls[0]!.body).toEqual({
+      method: 'remote.registerPush',
+      params: {
+        deviceId: 'dev-phone-1',
+        endpoint: 'https://push.example/v2/rotated',
+        p256dh: 'p256dh_new_key_123456',
+        auth: 'auth_new_12',
+      },
+    });
+    expect(rpcCalls[1]!.body).toEqual({
+      method: 'remote.unregisterPush',
+      params: {
+        deviceId: 'dev-phone-1',
+        endpoint: 'https://push.example/v1/old',
+      },
+    });
+
+    // Clearing metadata prevents further background re-registration after unsubscribe
+    rpcCalls.length = 0;
+    await sw.dispatchMessage({ type: 'goodvibes-push-meta-clear' });
+    await sw.dispatchPushSubscriptionChange('https://push.example/v3/after-clear');
+    expect(rpcCalls).toHaveLength(0);
   });
 });

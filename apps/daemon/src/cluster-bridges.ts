@@ -69,6 +69,7 @@ export interface DaemonClusterBridges {
   readonly onPowerReady: (mgr: PowerManager | null) => void;
   readonly syncLocalPowerState: (overrideState?: ClusterNodePowerState) => void;
   readonly handleWorkerDisconnect: (nodeId: string) => void;
+  readonly reconcileStaleWorkers: () => readonly string[];
   readonly handleRemoteFleetControl: (
     node: FleetProcessNode,
     verb: FleetControlVerb,
@@ -283,6 +284,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const trimmed = nodeId.trim();
     if (!trimmed) return;
     const daemon = getDaemon();
+    const now = daemon.clockNow();
     if (workflowsEngine) {
       try {
         workflowsEngine.handleWorkerDisconnect(trimmed);
@@ -299,12 +301,117 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     }
     for (const binding of [...jobBindingsByJobId.values()]) {
       if (binding.workerNodeId !== trimmed) continue;
+      jobBindingsByJobId.delete(binding.jobId);
+      jobIdByLocalSessionId.delete(binding.localSessionId);
+      jobIdByRemoteSessionId.delete(binding.remoteSessionId);
+
+      if (jobLeaseManager) {
+        try {
+          jobLeaseManager.completeJob({
+            kind: 'job.result',
+            jobId: binding.jobId,
+            sessionId: binding.localSessionId,
+            workerNodeId: trimmed,
+            fencingEpoch: binding.fencingEpoch,
+            ok: false,
+            error: `Cluster worker "${trimmed}" disconnected`,
+            finishedAt: now,
+          });
+        } catch {
+          // Lease may already be expired/completed
+        }
+      }
+
+      if (!daemon.live.daemonStopped && !daemon.sink.isClosed()) {
+        const disconnectNotice = `[Remote worker "${trimmed}" disconnected before completing the delegated task]`;
+        const finalText = binding.accumulatedContent
+          ? `${binding.accumulatedContent}\n\n${disconnectNotice}`
+          : disconnectNotice;
+        try {
+          daemon.sink.commit([{
+            sessionId: binding.localSessionId,
+            event: {
+              type: 'message.upserted',
+              message: {
+                id: binding.assistantMessageId,
+                sessionId: binding.localSessionId,
+                role: 'assistant',
+                content: finalText,
+                deliveryState: 'failed',
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+          }]);
+        } catch {
+          // ignore if session deleted concurrently
+        }
+        try {
+          const sess = daemon.sink.getSession(binding.localSessionId);
+          if (sess && sess.status !== 'closed') {
+            daemon.sink.commit([{
+              sessionId: binding.localSessionId,
+              event: {
+                type: 'session.updated',
+                session: {
+                  ...sess,
+                  activeTurnId: null,
+                  status: 'idle',
+                  updatedAt: now,
+                },
+              },
+            }]);
+          }
+        } catch {
+          // ignore if session deleted concurrently
+        }
+      }
+
       try {
         daemon.fleet.finishNode(`sub_${binding.localSessionId}`, 'error', { allowOverwritePaused: true });
       } catch {
         // ignore
       }
+      try {
+        daemon.releaseDelegatedChild(binding.localSessionId);
+      } catch {
+        // ignore
+      }
     }
+  };
+
+  const reconcileStaleWorkers = (): readonly string[] => {
+    if (!clusterService) return [];
+    const disconnectedWorkers = new Set<string>();
+    if (jobLeaseManager) {
+      try {
+        const expired = jobLeaseManager.reclaimExpiredLeases();
+        for (const lease of expired) {
+          disconnectedWorkers.add(lease.workerNodeId);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (jobBindingsByJobId.size > 0) {
+      try {
+        const nodeStatusById = new Map(
+          clusterService.coordinator.listNodes().map((n) => [n.id, n.online]),
+        );
+        for (const binding of jobBindingsByJobId.values()) {
+          const online = nodeStatusById.get(binding.workerNodeId);
+          if (online === false) {
+            disconnectedWorkers.add(binding.workerNodeId);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    for (const workerId of disconnectedWorkers) {
+      handleWorkerDisconnect(workerId);
+    }
+    return [...disconnectedWorkers];
   };
 
   const applyJobDeltaToLocalSession = (frame: JobDeltaFrame): void => {
@@ -793,7 +900,25 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     });
 
     detachFns.push(jobLeaseManager.attachToGroup(svc.group));
+    detachFns.push(svc.group.onPeerDisconnected((peerId) => {
+      handleWorkerDisconnect(peerId);
+    }));
+    const staleWorkerSweepTimer = setInterval(() => {
+      if (daemon.live.daemonStopped || daemon.sink.isClosed() || clusterService !== svc) return;
+      reconcileStaleWorkers();
+    }, 10_000);
+    unrefTimer(staleWorkerSweepTimer);
+    detachFns.push(() => {
+      clearInterval(staleWorkerSweepTimer);
+    });
     detachFns.push(svc.group.onEnvelope((env) => {
+      if (env.senderId) {
+        try {
+          svc.coordinator.heartbeat(env.senderId);
+        } catch {
+          // ignore if sender is not registered as a worker node
+        }
+      }
       if (env.kind === 'job.claim') {
         if (
           isValidJobClaimFrame(env.payload)
@@ -830,8 +955,22 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         daemon.policy.taintLedger.recordRead(snap.sessionId, 'mcp', `cluster-replica:${src.origin}`, src.text);
       }
     }));
-    detachFns.push(jobLeaseManager.onDelta(applyJobDeltaToLocalSession));
-    detachFns.push(jobLeaseManager.onResult(applyJobResultToLocalSession));
+    detachFns.push(jobLeaseManager.onDelta((frame) => {
+      try {
+        svc.coordinator.heartbeat(frame.workerNodeId);
+      } catch {
+        // ignore
+      }
+      applyJobDeltaToLocalSession(frame);
+    }));
+    detachFns.push(jobLeaseManager.onResult((frame) => {
+      try {
+        svc.coordinator.heartbeat(frame.workerNodeId);
+      } catch {
+        // ignore
+      }
+      applyJobResultToLocalSession(frame);
+    }));
 
     rebindMemoryBridge();
     syncLocalPowerState();
@@ -920,7 +1059,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       requiredCapabilities: placement.requiredCapabilities,
       isNodeAwake: (nid) => {
         const rec = clusterService?.coordinator.listNodes().find((n) => n.id === nid);
-        return rec ? isClusterNodeAwake(rec) : true;
+        if (!rec || !isClusterNodeAwake(rec)) return false;
+        return clusterService ? clusterService.isPeerReachableOnMesh(nid) : false;
       },
     });
   };
@@ -943,6 +1083,11 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       throw new Error('Remote subagent placement requested, but mod-cluster is not enabled');
     }
 
+    if (!clusterService.group.getStatus().inGroup) {
+      if (fallbackLocal) return null;
+      throw new Error('Cannot delegate to remote cluster worker: daemon is not in an active cluster mesh group');
+    }
+
     const targetNode = selectTargetNode(effectivePlacement, targetNodeId);
     if (!targetNode) {
       if (fallbackLocal) return null;
@@ -950,6 +1095,13 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         targetNodeId
           ? `Target cluster worker node "${targetNodeId}" is offline, draining, or not awake`
           : 'No online awake cluster worker satisfies requiredCapabilities for delegate.spawn',
+      );
+    }
+
+    if (!clusterService.isPeerReachableOnMesh(targetNode.id)) {
+      if (fallbackLocal) return null;
+      throw new Error(
+        `Cannot delegate to cluster worker "${targetNode.id}": worker is not connected on the cluster mesh`,
       );
     }
 
@@ -1058,8 +1210,17 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       issuedAt: daemon.clockNow(),
     };
     const inGroup = clusterService.group.getStatus().inGroup;
-    if (inGroup) {
+    if (!inGroup || !clusterService.isPeerReachableOnMesh(targetNode.id)) {
+      handleWorkerDisconnect(targetNode.id);
+      throw new Error(
+        `Cannot dispatch delegated job "${jobId}" to cluster worker "${targetNode.id}": mesh group or peer connection unavailable`,
+      );
+    }
+    try {
       clusterRt.sendMeshExecutionFrame(clusterService.group, claimFrame, targetNode.id);
+    } catch (err) {
+      handleWorkerDisconnect(targetNode.id);
+      throw err;
     }
 
     if (sessionReplication) {
@@ -1372,6 +1533,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     onPowerReady,
     syncLocalPowerState,
     handleWorkerDisconnect,
+    reconcileStaleWorkers,
     handleRemoteFleetControl,
     trySpawnRemoteDelegatedSession,
     createWorkflowRemoteStepExecutor,

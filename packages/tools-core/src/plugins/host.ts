@@ -239,6 +239,12 @@ export class PluginRuntimeHost {
     return count;
   }
 
+  /** Return the granted runtime capability set for an active plugin (empty if inactive). */
+  getPluginGrantedCapabilities(pluginId: string): readonly string[] {
+    const active = this.activePlugins.get(pluginId);
+    return active ? [...active.guard.granted.runtime] : [];
+  }
+
   /**
    * Load all eligible installed plugin and non-plugin bundles.
    */

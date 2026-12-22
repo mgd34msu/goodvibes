@@ -150,6 +150,7 @@ export abstract class ClusterGroupStateBase {
   protected detachCurrentElection: (() => void) | null = null;
   protected readonly extraGates: ClusterConsumerGate[] = [];
   protected readonly envelopeListeners = new Set<(env: ClusterEnvelope) => void>();
+  protected readonly peerDisconnectListeners = new Set<(peerId: string) => void>();
   protected readonly pendingPeerChallenges = new Map<string, string>();
   protected readonly pendingOutboundClientChallenges = new Map<
     string,
@@ -165,7 +166,7 @@ export abstract class ClusterGroupStateBase {
     this.clock = opts.clock ?? createSystemClusterClock();
     this.secretStore = opts.secretStore ?? createEphemeralClusterSecretStore();
     this.graceWindowMs = opts.graceWindowMs;
-    this.version = opts.version ?? '4.2.2';
+    this.version = opts.version ?? '4.2.3';
     this.snapshotTransfers = new ConfigSnapshotTransfers(() => this.clock.now());
     this.ensureSchema();
     this.keyring = this.createPersistedKeyring();
@@ -1201,6 +1202,13 @@ export abstract class ClusterGroupStateBase {
         this.pendingOutboundClientChallenges.delete(peerId);
         this.pendingConfigSnapshotPeers.delete(peerId);
         this.fencingSyncEligiblePeers.delete(peerId);
+        for (const fn of [...this.peerDisconnectListeners]) {
+          try {
+            fn(peerId);
+          } catch {
+            // isolate peer disconnect listener errors
+          }
+        }
       }) ?? null;
     this.unsubscribeTransport = transport.onMessage((fromPeerId, raw) => {
       this.handleIncomingRaw(fromPeerId, raw);
@@ -1368,11 +1376,24 @@ export abstract class ClusterGroupStateBase {
     return env;
   }
 
+  /** Returns true when a mesh transport is currently attached to this runtime. */
+  hasTransport(): boolean {
+    return this.transport !== null;
+  }
+
   /** Subscribe to verified & decrypted inbound cluster envelopes. */
   onEnvelope(handler: (env: ClusterEnvelope) => void): () => void {
     this.envelopeListeners.add(handler);
     return () => {
       this.envelopeListeners.delete(handler);
+    };
+  }
+
+  /** Subscribe to authenticated mesh peer disconnect events. */
+  onPeerDisconnected(handler: (peerId: string) => void): () => void {
+    this.peerDisconnectListeners.add(handler);
+    return () => {
+      this.peerDisconnectListeners.delete(handler);
     };
   }
 
@@ -1931,6 +1952,7 @@ export abstract class ClusterGroupStateBase {
     this.globalAdmissionFailures = [];
     this.globalAdmissionInFlight = 0;
     this.envelopeListeners.clear();
+    this.peerDisconnectListeners.clear();
     const currentElection = this.election;
     const currentDetach = this.detachCurrentElection;
     this.election = null;

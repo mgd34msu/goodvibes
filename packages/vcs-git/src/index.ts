@@ -91,6 +91,18 @@ export type MergeWorktreeBranchResult =
   | { readonly ok: true; readonly mergedCommit: string }
   | { readonly ok: false; readonly conflictFiles: readonly string[]; readonly error: string };
 
+export interface WorktreeSafetyReport {
+  readonly worktreePath: string;
+  readonly branchName?: string | undefined;
+  readonly exists: boolean;
+  readonly dirty: boolean;
+  readonly dirtyFilesCount: number;
+  readonly unmergedCommitsCount: number;
+  readonly hasUnmergedWork: boolean;
+  readonly safeToDelete: boolean;
+  readonly error?: string | undefined;
+}
+
 export interface RemoveManagedWorktreeOptions extends VcsContainmentOptions {
   readonly deleteBranch?: boolean | undefined;
   readonly branchName?: string | undefined;
@@ -298,7 +310,7 @@ function parseProductWorktreeMarker(raw: string, branchName?: string): ManagedWo
       return inferred === 'user' ? 'subagent' : inferred;
     }
     case '1\n':
-      // Legacy v4.2.2 marker: only treat managed ephemeral branch prefixes as auto-prunable;
+      // Legacy v4.2.3 marker: only treat managed ephemeral branch prefixes as auto-prunable;
       // preserve user branches (e.g. feat/x) created before ownership markers existed.
       return branchName && MANAGED_ORPHAN_BRANCH_RE.test(branchName)
         ? inferDefaultWorktreeOwnership(branchName)
@@ -745,6 +757,263 @@ export async function getGitStatus(cwd: string, containment?: VcsContainmentOpti
     files,
     totalAdditions,
     totalDeletions,
+  };
+}
+
+/**
+ * Resolve the enclosing git repository root (`--show-toplevel`) for `dir`, or `null` if `dir`
+ * is not inside a valid, safe git working tree.
+ */
+export async function resolveGitRepoRoot(
+  dir: string,
+  containment?: VcsContainmentOptions,
+): Promise<string | null> {
+  if (!dir.trim() || !existsSync(dir)) return null;
+  let safeDir: string;
+  try {
+    safeDir = assertSafeWorkspaceDir(dir, 'git working directory');
+  } catch {
+    return null;
+  }
+  let layout: ReturnType<typeof discoverRepoLayout>;
+  try {
+    layout = discoverRepoLayout(safeDir);
+  } catch {
+    return null;
+  }
+  if (!layout.worktreeRoot) return null;
+  try {
+    const res = await git(safeDir, ['rev-parse', '--show-toplevel'], {
+      ...pickContainment(containment),
+      timeoutMs: 10_000,
+      maxOutputBytes: 64 * 1024,
+    });
+    if (!res.ok || res.truncated) return null;
+    const rawTop = res.stdout.trim();
+    if (!rawTop) return null;
+    return assertSafeWorkspaceDir(rawTop, 'git repository root');
+  } catch {
+    return null;
+  }
+}
+
+function countPorcelainZEntries(stdout: string): number {
+  let count = 0;
+  const entries = stdout.split('\0');
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (!entry || entry.length < 4) continue;
+    count += 1;
+    const indexStatus = entry[0] ?? ' ';
+    const worktreeStatus = entry[1] ?? ' ';
+    if (indexStatus === 'R' || indexStatus === 'C' || worktreeStatus === 'R' || worktreeStatus === 'C') {
+      i += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Inspect a worktree for BOTH uncommitted/untracked changes and unmerged commits on its branch/HEAD.
+ * Fails closed (`safeToDelete: false`) whenever git state cannot be verified cleanly.
+ */
+export async function inspectWorktreeSafety(
+  repoRoot: string,
+  worktreePath: string,
+  branchName?: string,
+  containment?: VcsContainmentOptions,
+): Promise<WorktreeSafetyReport> {
+  const c = pickContainment(containment);
+  const resolvedRepoRoot = (await resolveGitRepoRoot(repoRoot, c)) ?? repoRoot;
+  let safeRepoRoot: string;
+  try {
+    safeRepoRoot = assertSafeWorkspaceDir(resolvedRepoRoot, 'repoRoot');
+  } catch (err) {
+    return {
+      worktreePath,
+      ...(branchName ? { branchName } : {}),
+      exists: existsSync(worktreePath),
+      dirty: true,
+      dirtyFilesCount: 0,
+      unmergedCommitsCount: 0,
+      hasUnmergedWork: true,
+      safeToDelete: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  const wtExists = existsSync(worktreePath);
+  let safeWorktreePath = worktreePath;
+  if (wtExists) {
+    try {
+      safeWorktreePath = assertSafeWorkspaceDir(worktreePath, 'worktreePath');
+    } catch (err) {
+      return {
+        worktreePath,
+        ...(branchName ? { branchName } : {}),
+        exists: true,
+        dirty: true,
+        dirtyFilesCount: 0,
+        unmergedCommitsCount: 0,
+        hasUnmergedWork: true,
+        safeToDelete: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  let dirtyFilesCount = 0;
+  let effectiveBranch = branchName?.trim() || undefined;
+  let targetCommitSpec: string | undefined;
+
+  if (wtExists) {
+    const [statusRes, symBranchRes, wtHeadRes] = await Promise.all([
+      git(
+        safeWorktreePath,
+        ['-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '-z'],
+        { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES },
+      ),
+      git(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], c),
+      git(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], c),
+    ]);
+    if (!statusRes.ok || statusRes.truncated) {
+      return {
+        worktreePath: safeWorktreePath,
+        ...(effectiveBranch ? { branchName: effectiveBranch } : {}),
+        exists: true,
+        dirty: true,
+        dirtyFilesCount: 0,
+        unmergedCommitsCount: 0,
+        hasUnmergedWork: true,
+        safeToDelete: false,
+        error: statusRes.truncated
+          ? 'git status output exceeded maximum buffer limit'
+          : `git status failed: ${(statusRes.stderr || statusRes.stdout).trim() || `exit ${statusRes.exitCode}`}`,
+      };
+    }
+    dirtyFilesCount = countPorcelainZEntries(statusRes.stdout);
+    if (symBranchRes.ok && symBranchRes.stdout.trim()) {
+      effectiveBranch = symBranchRes.stdout.trim();
+    }
+    if (!wtHeadRes.ok || !wtHeadRes.stdout.trim()) {
+      return {
+        worktreePath: safeWorktreePath,
+        ...(effectiveBranch ? { branchName: effectiveBranch } : {}),
+        exists: true,
+        dirty: dirtyFilesCount > 0,
+        dirtyFilesCount,
+        unmergedCommitsCount: 0,
+        hasUnmergedWork: true,
+        safeToDelete: false,
+        error: `Unable to resolve worktree HEAD: ${(wtHeadRes.stderr || wtHeadRes.stdout).trim() || `exit ${wtHeadRes.exitCode}`}`,
+      };
+    }
+    targetCommitSpec = wtHeadRes.stdout.trim();
+  } else if (effectiveBranch && effectiveBranch !== 'detached') {
+    let safeBranch: string;
+    try {
+      safeBranch = assertSafeGitRef(effectiveBranch, 'branchName');
+    } catch {
+      return {
+        worktreePath: safeWorktreePath,
+        branchName: effectiveBranch,
+        exists: false,
+        dirty: false,
+        dirtyFilesCount: 0,
+        unmergedCommitsCount: 0,
+        hasUnmergedWork: false,
+        safeToDelete: true,
+      };
+    }
+    const branchHeadRes = await git(safeRepoRoot, ['rev-parse', '--verify', `refs/heads/${safeBranch}^{commit}`], c);
+    if (!branchHeadRes.ok || !branchHeadRes.stdout.trim()) {
+      return {
+        worktreePath: safeWorktreePath,
+        branchName: effectiveBranch,
+        exists: false,
+        dirty: false,
+        dirtyFilesCount: 0,
+        unmergedCommitsCount: 0,
+        hasUnmergedWork: false,
+        safeToDelete: true,
+      };
+    }
+    targetCommitSpec = branchHeadRes.stdout.trim();
+  } else {
+    return {
+      worktreePath: safeWorktreePath,
+      ...(effectiveBranch ? { branchName: effectiveBranch } : {}),
+      exists: false,
+      dirty: false,
+      dirtyFilesCount: 0,
+      unmergedCommitsCount: 0,
+      hasUnmergedWork: false,
+      safeToDelete: true,
+    };
+  }
+
+  let unmergedCommitsCount = 0;
+  const repoHeadRes = await git(safeRepoRoot, ['rev-parse', '--verify', 'HEAD'], c);
+  const revListArgs = ['rev-list', '--count', targetCommitSpec, '--not'];
+  let safeExcludeBranch: string | undefined;
+  if (effectiveBranch && effectiveBranch !== 'detached') {
+    try {
+      safeExcludeBranch = assertSafeGitRef(effectiveBranch, 'branchName');
+    } catch {
+      safeExcludeBranch = undefined;
+    }
+  }
+  if (safeExcludeBranch) {
+    // `--exclude=<short-branch>` applies to the immediately following `--branches`
+    // (`git rev-list` matches `--branches` against ref names with `refs/heads/` stripped).
+    revListArgs.push(`--exclude=${safeExcludeBranch}`, '--branches', '--remotes');
+  } else {
+    revListArgs.push('--branches', '--remotes');
+  }
+  if (repoHeadRes.ok && repoHeadRes.stdout.trim()) {
+    revListArgs.push(repoHeadRes.stdout.trim());
+  }
+  const revRes = await git(safeRepoRoot, revListArgs, c);
+  if (!revRes.ok) {
+    return {
+      worktreePath: safeWorktreePath,
+      ...(effectiveBranch ? { branchName: effectiveBranch } : {}),
+      exists: wtExists,
+      dirty: dirtyFilesCount > 0,
+      dirtyFilesCount,
+      unmergedCommitsCount: 0,
+      hasUnmergedWork: true,
+      safeToDelete: false,
+      error: `Unable to verify unmerged commits: ${(revRes.stderr || revRes.stdout).trim() || `exit ${revRes.exitCode}`}`,
+    };
+  }
+  const parsedCount = Number.parseInt(revRes.stdout.trim(), 10);
+  if (!Number.isFinite(parsedCount) || parsedCount < 0) {
+    return {
+      worktreePath: safeWorktreePath,
+      ...(effectiveBranch ? { branchName: effectiveBranch } : {}),
+      exists: wtExists,
+      dirty: dirtyFilesCount > 0,
+      dirtyFilesCount,
+      unmergedCommitsCount: 0,
+      hasUnmergedWork: true,
+      safeToDelete: false,
+      error: `Invalid git rev-list output: "${revRes.stdout.trim()}"`,
+    };
+  }
+  unmergedCommitsCount = parsedCount;
+
+  const dirty = dirtyFilesCount > 0;
+  const hasUnmergedWork = dirty || unmergedCommitsCount > 0;
+  return {
+    worktreePath: safeWorktreePath,
+    ...(effectiveBranch ? { branchName: effectiveBranch } : {}),
+    exists: wtExists,
+    dirty,
+    dirtyFilesCount,
+    unmergedCommitsCount,
+    hasUnmergedWork,
+    safeToDelete: !hasUnmergedWork,
   };
 }
 
@@ -1536,14 +1805,11 @@ export async function pruneOrphanManagedWorktrees(
       if (activityMs > 0 && nowMs - activityMs < minAgeMs) { skippedTooNewPaths.push(wtPath); continue; }
     }
 
-    // Fail-closed dirty guard: NEVER delete ANY worktree with uncommitted or untracked changes.
+    // Fail-closed safety guard: NEVER delete ANY worktree with uncommitted/untracked changes
+    // OR unmerged commits on its branch.
     if (existsSync(wtPath)) {
-      const statusRes = await git(
-        wtPath,
-        ['-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '-z'],
-        { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES },
-      );
-      if (!statusRes.ok || statusRes.truncated || statusRes.stdout.length > 0) {
+      const safety = await inspectWorktreeSafety(safeRepoRoot, wtPath, wt.branch !== 'detached' ? wt.branch : undefined, c);
+      if (!safety.safeToDelete) {
         skippedDirtyPaths.push(wtPath);
         continue;
       }
@@ -2311,7 +2577,7 @@ export function createVcsGitModule(options?: {
     manifest: {
       id: 'vcs-git',
       name: 'Git & Worktrees',
-      version: '4.2.2',
+      version: '4.2.3',
       kind: 'vcs',
       description: 'Git status, unified diffs, per-thread worktrees, and hidden-ref checkpoints',
       capabilities: [

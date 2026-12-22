@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
@@ -1160,6 +1160,95 @@ function enforceSshNativeOnlyDrivers(daemon: RunningDaemon): void {
   daemon.sink.setSetting('drivers.providers', {});
 }
 
+export interface ResolveDetachedDaemonCommandOptions {
+  readonly execPath?: string | undefined;
+  readonly moduleDir?: string | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly exists?: ((candidate: string) => boolean) | undefined;
+  readonly realpath?: ((path: string) => string) | undefined;
+  readonly which?: ((cmd: string) => string | null) | undefined;
+}
+
+/**
+ * Resolve the command vector used to spawn a detached shared daemon process when a non-standalone
+ * CLI starts and no daemon is currently running on the target `dataDir`.
+ *
+ * Precedence:
+ * 1. Sibling `goodvibes-daemon` next to `process.execPath` (or its symlink realpath)
+ * 2. Compiled `goodvibes` / `goodvibes-agent` binary invoked as `<execPath> daemon`
+ * 3. Repo checkout `apps/daemon/src/index.ts` executed by the current Bun runtime
+ * 4. `goodvibes-daemon` or `goodvibes` discovered in `PATH`
+ */
+export function resolveDetachedDaemonCommand(
+  opts?: ResolveDetachedDaemonCommandOptions,
+): readonly string[] | null {
+  const env = opts?.env ?? process.env;
+  const execPath = opts?.execPath ?? process.execPath;
+  const moduleDir = opts?.moduleDir ?? import.meta.dir;
+  const exists = opts?.exists ?? existsSync;
+  const realpath = opts?.realpath ?? realpathSync;
+  const which = opts?.which ?? ((cmd: string) => Bun.which(cmd));
+
+  const rawPort = env['GOODVIBES_PORT']?.trim();
+  const portArgs = rawPort && /^\d+$/.test(rawPort) ? ['--port', rawPort] : [];
+
+  const isDaemonLauncherBinary = (p: string): boolean => {
+    const b = basename(p).toLowerCase();
+    return b === 'goodvibes' || b === 'goodvibes.exe' || b === 'goodvibes-agent' || b === 'goodvibes-agent.exe';
+  };
+  const isDedicatedDaemonBin = (p: string): boolean => {
+    const b = basename(p).toLowerCase();
+    return b === 'goodvibes-daemon' || b === 'goodvibes-daemon.exe';
+  };
+
+  if (execPath && execPath.trim().length > 0) {
+    const resolvedExec = resolve(execPath);
+    if (isDedicatedDaemonBin(resolvedExec) && exists(resolvedExec)) {
+      return [resolvedExec];
+    }
+    const execDir = dirname(resolvedExec);
+    const siblingDaemon = join(execDir, 'goodvibes-daemon');
+    if (exists(siblingDaemon)) {
+      return [siblingDaemon];
+    }
+    let realExec: string | null = null;
+    try {
+      const candidate = realpath(resolvedExec);
+      if (candidate && candidate !== resolvedExec) {
+        realExec = candidate;
+      }
+    } catch {
+      // Ignore realpath failures on synthetic/virtual paths
+    }
+    if (realExec) {
+      if (isDedicatedDaemonBin(realExec) && exists(realExec)) {
+        return [realExec];
+      }
+      const realSiblingDaemon = join(dirname(realExec), 'goodvibes-daemon');
+      if (exists(realSiblingDaemon)) {
+        return [realSiblingDaemon];
+      }
+    }
+    if (isDaemonLauncherBinary(resolvedExec) || (realExec !== null && isDaemonLauncherBinary(realExec))) {
+      return [resolvedExec, 'daemon', ...portArgs];
+    }
+    const repoDaemonEntry = resolve(moduleDir, '../../daemon/src/index.ts');
+    if (exists(repoDaemonEntry)) {
+      return [resolvedExec, repoDaemonEntry];
+    }
+  }
+
+  const pathDaemon = which('goodvibes-daemon');
+  if (pathDaemon && pathDaemon.trim().length > 0) {
+    return [pathDaemon];
+  }
+  const pathCli = which('goodvibes');
+  if (pathCli && pathCli.trim().length > 0) {
+    return [pathCli, 'daemon', ...portArgs];
+  }
+  return null;
+}
+
 export interface BootstrappedDaemonConnection {
   readonly wsUrl: string;
   readonly token: string;
@@ -1173,6 +1262,13 @@ export async function bootstrapDaemonConnection(input: {
   readonly dataDir: string;
   readonly standaloneDaemonOptions?: DaemonOptions | undefined;
   readonly startDaemonImpl?: typeof startDaemon | undefined;
+  readonly allowDetachedDaemonSpawn?: boolean | undefined;
+  readonly detachedDaemonCommand?: readonly string[] | undefined;
+  readonly detachedReadyTimeoutMs?: number | undefined;
+  readonly spawnDetachedDaemonImpl?: ((
+    cmd: readonly string[],
+    env: Readonly<Record<string, string | undefined>>,
+  ) => void | Promise<void>) | undefined;
 }): Promise<BootstrappedDaemonConnection> {
   const { standalone, sshTarget, dataDir, standaloneDaemonOptions } = input;
   const startDaemonFn = input.startDaemonImpl ?? startDaemon;
@@ -1250,6 +1346,55 @@ export async function bootstrapDaemonConnection(input: {
       wsUrl = existing.wsUrl;
       token = existing.token;
     } else {
+      // Spawn a detached shared daemon process by default for non-standalone CLI invocations so
+      // quitting the first terminal never tears down the daemon that other CLIs or WebUI clients
+      // attached to. Keep isolated test runs (`GOODVIBES_TEST_ISOLATED=1`) and explicit embedded
+      // overrides (`standaloneDaemonOptions` / `startDaemonImpl`) in-process unless detached spawn
+      // is explicitly requested.
+      const shouldTryDetached =
+        input.spawnDetachedDaemonImpl !== undefined
+        || (
+          input.allowDetachedDaemonSpawn !== undefined
+            ? input.allowDetachedDaemonSpawn
+            : (!standaloneDaemonOptions && !input.startDaemonImpl && process.env['GOODVIBES_TEST_ISOLATED'] !== '1')
+        );
+      if (shouldTryDetached) {
+        const detachedCmd = input.detachedDaemonCommand ?? resolveDetachedDaemonCommand();
+        if (detachedCmd && detachedCmd.length > 0) {
+          const spawnEnv: Record<string, string | undefined> = {
+            ...process.env,
+            GOODVIBES_HOME: effectiveDataDir,
+          };
+          let spawned = false;
+          try {
+            if (input.spawnDetachedDaemonImpl) {
+              await input.spawnDetachedDaemonImpl(detachedCmd, spawnEnv);
+            } else {
+              launchDetachedCommand(detachedCmd, { env: spawnEnv });
+            }
+            spawned = true;
+          } catch {
+            spawned = false;
+          }
+          if (spawned) {
+            const readyTimeoutMs = input.detachedReadyTimeoutMs ?? 4_000;
+            const deadline = Date.now() + readyTimeoutMs;
+            let discovered: DiscoveryFile | null = await readLiveDiscovery(effectiveDataDir);
+            while (!discovered && Date.now() < deadline) {
+              await new Promise<void>((resolveWait) => setTimeout(resolveWait, 40));
+              discovered = await readLiveDiscovery(effectiveDataDir);
+            }
+            if (discovered) {
+              return {
+                wsUrl: discovered.wsUrl,
+                token: discovered.token,
+                embeddedDaemon: null,
+                ephemeralStandaloneDir: null,
+              };
+            }
+          }
+        }
+      }
       try {
         embeddedDaemon = await startDaemonFn({
           port: 0,

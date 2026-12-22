@@ -341,10 +341,30 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'delete',
       category: 'session',
       summary: 'Delete a session by ID (defaults to active session and opens a fresh one)',
-      usage: '/delete [sessionId]',
+      usage: '/delete [sessionId] [--force-worktree]',
       async run(args, ctx) {
-        const targetId = args[0] ?? ctx.sessionId;
-        await ctx.client.call('session.delete', { sessionId: targetId });
+        let forceDeleteWorktree = false;
+        let targetIdArg: string | undefined;
+        for (const arg of args) {
+          if (arg === '--force-worktree') {
+            forceDeleteWorktree = true;
+          } else if (!targetIdArg) {
+            targetIdArg = arg;
+          }
+        }
+        const targetId = targetIdArg ?? ctx.sessionId;
+        const delRes = await ctx.client.call<{
+          ok?: boolean;
+          worktreePreserved?: boolean;
+          worktreePath?: string;
+          branchName?: string;
+          dirtyFilesCount?: number;
+          unmergedCommitsCount?: number;
+          warning?: string;
+        }>('session.delete', {
+          sessionId: targetId,
+          ...(forceDeleteWorktree ? { forceDeleteWorktree: true } : {}),
+        });
         if (targetId === ctx.sessionId) {
           const fresh = await ctx.client.call<SessionRecord>('session.create', {
             projectId: ctx.projectId,
@@ -356,6 +376,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Deleted session ${sanitizeDisplayText(targetId)} and switched to ${sanitizeDisplayText(fresh.id)}.\n`);
         } else {
           ctx.write(`Deleted session ${sanitizeDisplayText(targetId)}.\n`);
+        }
+        if (delRes?.worktreePreserved) {
+          const detail = delRes.warning
+            ? sanitizeDisplayText(delRes.warning)
+            : `Preserved managed worktree ${sanitizeDisplayText(delRes.worktreePath ?? '')}${delRes.branchName ? ` (${sanitizeDisplayText(delRes.branchName)})` : ''} with unmerged work.`;
+          ctx.write(`Warning: ${detail}\n`);
         }
       },
     }),
@@ -486,7 +512,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         });
         ctx.pushUndoPrompt?.(undonePrompt);
         await ctx.client.loadSessionDetail(ctx.sessionId);
-        ctx.write(formatUndoSummary(res, Boolean(ctx.sshActive)));
+        if (!ctx.sshActive && !res.workspaceRestored) {
+          ctx.write(`Undid last turn (${res.removedMessages} messages removed; files were not restored because no git checkpoint exists for that turn). Use /redo to resend.\n`);
+        } else {
+          ctx.write(formatUndoSummary(res, Boolean(ctx.sshActive)));
+        }
       },
     }),
     defineCommand({
@@ -1461,7 +1491,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'hooks',
       category: 'modules',
       summary: 'List, register, or remove lifecycle hooks',
-      usage: '/hooks [list|add <stage> <pattern> <action> <msg...>|remove <id>]',
+      usage: '/hooks [list|add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--allow-internal] [--async] <msg...>|remove <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'add', 'remove'] : []),
       async run(args, ctx) {
         if (args[0] === 'remove' && args[1]) {
@@ -1469,16 +1499,63 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Removed hook ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
-        if (args[0] === 'add' && args.length >= 5) {
-          const [, stage, toolPattern, action, ...msgParts] = args;
+        if (args[0] === 'add') {
+          const [, stage, toolPattern, action, ...rest] = args;
+          if (!stage || !toolPattern || !action) {
+            ctx.write('Usage: /hooks add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--allow-internal] [--async] [msg...]\n');
+            return;
+          }
+          let command: string | undefined;
+          let httpUrl: string | undefined;
+          let allowInternal = false;
+          let asyncBackground = false;
+          const msgParts: string[] = [];
+          for (let i = 0; i < rest.length; i += 1) {
+            const tok = rest[i]!;
+            if (tok === '--command' && rest[i + 1]) {
+              command = rest[i + 1]!;
+              i += 1;
+            } else if (tok.startsWith('--command=')) {
+              command = tok.slice('--command='.length);
+            } else if ((tok === '--http' || tok === '--url') && rest[i + 1]) {
+              httpUrl = rest[i + 1]!;
+              i += 1;
+            } else if (tok.startsWith('--http=')) {
+              httpUrl = tok.slice('--http='.length);
+            } else if (tok.startsWith('--url=')) {
+              httpUrl = tok.slice('--url='.length);
+            } else if (tok === '--allow-internal') {
+              allowInternal = true;
+            } else if (tok === '--async') {
+              asyncBackground = true;
+            } else {
+              msgParts.push(tok);
+            }
+          }
+          if (command && httpUrl) {
+            ctx.write('Error: specify either --command or --http, not both.\n');
+            return;
+          }
+          const runner: 'command' | 'http' | undefined = command ? 'command' : httpUrl ? 'http' : undefined;
+          const message = msgParts.join(' ').trim()
+            || (command ? `Command hook: ${command}` : httpUrl ? `HTTP hook: ${httpUrl}` : '');
+          if (!message) {
+            ctx.write('Usage: /hooks add <stage> <pattern> <action> [--command <cmd>|--http <url>] <msg...>\n');
+            return;
+          }
           const h = await callWithAutoEnable<{ id: string }>(ctx, 'mod-hooks', 'hooks.register', {
             name: `${stage}-${toolPattern}`,
             stage,
             toolPattern,
             action,
-            message: msgParts.join(' '),
+            message,
+            ...(runner ? { runner } : {}),
+            ...(command ? { command } : {}),
+            ...(httpUrl ? { url: httpUrl } : {}),
+            ...(allowInternal ? { allowInternal: true } : {}),
+            ...(asyncBackground ? { asyncBackground: true } : {}),
           });
-          ctx.write(`Registered hook ${sanitizeDisplayText(h.id)}.\n`);
+          ctx.write(`Registered ${runner ?? 'pattern'} hook ${sanitizeDisplayText(h.id)}.\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
@@ -1486,12 +1563,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await callWithAutoEnable<{
-          rules?: Array<{ id: string; stage: string; toolPattern: string; action: string }>;
-          hooks?: Array<{ id: string; stage: string; toolPattern: string; action: string }>;
+          rules?: Array<{ id: string; stage: string; toolPattern: string; action: string; runner?: string }>;
+          hooks?: Array<{ id: string; stage: string; toolPattern: string; action: string; runner?: string }>;
         }>(ctx, 'mod-hooks', 'hooks.list', {});
         const rules = res.rules ?? res.hooks ?? [];
         if (rules.length === 0) { ctx.write('No lifecycle hooks registered.\n'); return; }
-        for (const h of rules) ctx.write(`  ${sanitizeDisplayText(h.id)}  [${sanitizeDisplayText(h.stage)}] ${sanitizeDisplayText(h.toolPattern)} -> ${sanitizeDisplayText(h.action)}\n`);
+        for (const h of rules) {
+          const runnerTag = h.runner && h.runner !== 'pattern' ? ` (${sanitizeDisplayText(h.runner)})` : '';
+          ctx.write(`  ${sanitizeDisplayText(h.id)}  [${sanitizeDisplayText(h.stage)}]${runnerTag} ${sanitizeDisplayText(h.toolPattern)} -> ${sanitizeDisplayText(h.action)}\n`);
+        }
       },
     }),
     defineCommand({

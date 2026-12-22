@@ -41,7 +41,7 @@ export interface ChannelsAbiHandlerOptions {
 export function registerChannelsAbiHandlers(
   ctx: ModuleContext,
   opts: ChannelsAbiHandlerOptions,
-): (channelId: string, text: string) => Promise<void> {
+): (channelId: string, text: string, idempotencyKey?: string) => Promise<void> {
   ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_CHANNELS_OWNED_TABLES);
 
   ctx.registerOutboxHandler?.('channels.outbound', async (payload) => {
@@ -52,11 +52,18 @@ export function registerChannelsAbiHandlers(
     if (!channelId || !text) return;
     await opts.warmSecrets?.();
     await activeChannels.send(channelId, text, { skipDlq: true, throwOnUndelivered: true });
-  }, { replayClass: 'replay_safe' });
+  }, { replayClass: 'process_bound' });
 
-  const enqueueOutbound = async (channelId: string, text: string): Promise<void> => {
+  const enqueueOutbound = async (channelId: string, text: string, idempotencyKey?: string): Promise<void> => {
     if (ctx.enqueueOutbox) {
-      ctx.enqueueOutbox('channels.outbound', { channelId, text }, { replayClass: 'replay_safe' });
+      ctx.enqueueOutbox(
+        'channels.outbound',
+        { channelId, text },
+        {
+          replayClass: 'process_bound',
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+        },
+      );
       return;
     }
     const activeChannels = opts.getActiveManager();

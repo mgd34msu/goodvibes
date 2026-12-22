@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import {
   autonomyLevelToPermissionMode,
   DriverIdSchema,
@@ -45,6 +45,7 @@ import {
 import {
   createWorktree,
   removeManagedWorktree,
+  resolveGitRepoRoot,
 } from '@goodvibes/vcs-git';
 import {
   getPrincipalPermissionCeiling,
@@ -190,7 +191,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     || exposure.isIncomplete(sid);
 
   const isAutonomousSession = (sid: string): boolean =>
-    delegatedChildSessions.has(sid) || (delegationDepth.get(sid) ?? 0) > 0 || isTriggerOrigin(sid);
+    isTriggerOrigin(sid) && !engine.isSessionInteractiveOwner(sid);
 
   const effectiveGateTurnInputParty = (sid: string) => {
     const ovParty = engine.getSessionOverrides(sid)?.turnInputParty;
@@ -379,31 +380,55 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       let effectiveWorktreePath = req.worktreePath;
       let effectiveBranchName = req.branchName;
       let provisionedWorktree = false;
-      const shouldProvisionWorktree =
+      let provisionedRepoRoot: string | undefined;
+      let provisionedWorktreeRoot: string | undefined;
+      let worktreeWarning: string | undefined;
+      const wantsWorktree =
         !callerIsPeer
         && !effectiveWorktreePath
-        && (req.worktree === true || (req.worktree !== false && hasConcurrentSubagent))
-        && existsSync(join(project.path, '.git'));
-      if (shouldProvisionWorktree) {
-        const slug = `${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
-        const branch = `gv/subagent-${slug}`;
-        const targetPath = join(dataDir, 'worktrees', `subagent-${slug}`);
-        try {
-          const wt = await createWorktree({
-            repoRoot: project.path,
-            branchName: branch,
-            worktreePath: targetPath,
-            ownership: 'subagent',
-            requireOsContainment: () => policy.requiresOsContainment(),
-          });
-          effectiveWorktreePath = wt.path;
-          effectiveBranchName = wt.branch;
-          provisionedWorktree = true;
-        } catch (err) {
-          if (req.worktree === true) {
-            throw err;
+        && (req.worktree === true || (req.worktree !== false && hasConcurrentSubagent));
+      if (wantsWorktree) {
+        const resolvedRepoRoot = await resolveGitRepoRoot(project.path, {
+          requireOsContainment: () => policy.requiresOsContainment(),
+        });
+        if (resolvedRepoRoot) {
+          let canonProjectPath = resolve(project.path);
+          try { canonProjectPath = realpathSync(canonProjectPath); } catch { /* ignore */ }
+          let canonRepoRoot = resolve(resolvedRepoRoot);
+          try { canonRepoRoot = realpathSync(canonRepoRoot); } catch { /* ignore */ }
+          const relSubdir = relative(canonRepoRoot, canonProjectPath);
+          const hasSubdir =
+            relSubdir.length > 0
+            && relSubdir !== '.'
+            && !relSubdir.startsWith('..')
+            && !isAbsolute(relSubdir);
+          const slug = `${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
+          const branch = `gv/subagent-${slug}`;
+          const targetPath = join(dataDir, 'worktrees', `subagent-${slug}`);
+          try {
+            const wt = await createWorktree({
+              repoRoot: resolvedRepoRoot,
+              branchName: branch,
+              worktreePath: targetPath,
+              ownership: 'subagent',
+              requireOsContainment: () => policy.requiresOsContainment(),
+            });
+            provisionedRepoRoot = resolvedRepoRoot;
+            provisionedWorktreeRoot = wt.path;
+            const candidateSubdirPath = hasSubdir ? join(wt.path, relSubdir) : wt.path;
+            effectiveWorktreePath = hasSubdir && existsSync(candidateSubdirPath)
+              ? candidateSubdirPath
+              : wt.path;
+            effectiveBranchName = wt.branch;
+            provisionedWorktree = true;
+          } catch (err) {
+            if (req.worktree === true) {
+              throw err;
+            }
+            // Best-effort isolation for implicit concurrent subagents if repo has no commits yet
           }
-          // Best-effort isolation for implicit concurrent subagents if repo has no commits yet
+        } else if (req.worktree === true) {
+          worktreeWarning = `Worktree isolation was requested, but "${project.path}" is not inside a git repository; subagent is sharing the workspace folder.`;
         }
       }
 
@@ -438,6 +463,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (isTriggerOrigin(req.parentSessionId)) {
             markTriggerOrigin(child.id, req.parentSessionId);
           }
+          if (engine.isSessionInteractiveOwner(req.parentSessionId)) {
+            engine.setSessionInteractiveOwner(child.id, true);
+          }
         }
         narrowSessionCeiling(child.id, req.parentSessionId);
         applyNonOwnerPostureAndReclamp(
@@ -460,14 +488,19 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         });
         const safeDelegatedPrompt = redactLocalText(req.prompt, secretValuesProvider());
         const sent = engine.sendMessage(child.id, safeDelegatedPrompt, { explicitOwnerTurn: false });
-        return {
+        const resultSummary = worktreeWarning
+          ? `${safeChildTitle} — Warning: ${worktreeWarning}`
+          : safeChildTitle;
+        const delegateResult: SpawnDelegatedSessionResult & { readonly warning?: string | undefined } = {
           sessionId: child.id,
           turnId: sent.turnId,
           status: 'running',
-          summary: safeChildTitle,
+          summary: resultSummary,
           ...(effectiveWorktreePath ? { worktreePath: effectiveWorktreePath } : {}),
           ...(effectiveBranchName ? { branchName: effectiveBranchName } : {}),
+          ...(worktreeWarning ? { warning: worktreeWarning } : {}),
         };
+        return delegateResult;
       } catch (err) {
         if (createdChildId) {
           delegatedChildSessions.delete(createdChildId);
@@ -483,13 +516,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             }
           } catch { /* ignore */ }
         }
-        if (provisionedWorktree && effectiveWorktreePath) {
-          await removeManagedWorktree(project.path, effectiveWorktreePath, {
-            deleteBranch: true,
-            ...(effectiveBranchName ? { branchName: effectiveBranchName } : {}),
-            force: true,
-            requireOsContainment: () => policy.requiresOsContainment(),
-          }).catch(() => {});
+        if (provisionedWorktree && (provisionedWorktreeRoot ?? effectiveWorktreePath)) {
+          await removeManagedWorktree(
+            provisionedRepoRoot ?? project.path,
+            provisionedWorktreeRoot ?? effectiveWorktreePath!,
+            {
+              deleteBranch: true,
+              ...(effectiveBranchName ? { branchName: effectiveBranchName } : {}),
+              force: true,
+              requireOsContainment: () => policy.requiresOsContainment(),
+            },
+          ).catch(() => {});
         }
         throw err;
       }
@@ -2385,6 +2422,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(context?.inputs ? { inputs: context.inputs } : {}),
     };
     registerAndInheritWorkflowSession(context?.runId, sess.id, priorOutputs, stepLineage);
+    const stepUnattendedCaller = Boolean(context?.callerSessionId && isAutonomousSession(context.callerSessionId));
+    if (!stepUnattendedCaller && !isPeerExposed(sess.id)) {
+      engine.setSessionInteractiveOwner(sess.id, true);
+    }
     return new Promise<string>((resolveStep, rejectStep) => {
       let settled = false;
       const cleanup = (): void => {
@@ -2490,6 +2531,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(context.inputs ? { inputs: context.inputs } : {}),
     };
     registerAndInheritWorkflowSession(context.runId, sess.id, context.priorOutputs, toolLineage);
+    const toolUnattendedCaller = Boolean(context.callerSessionId && isAutonomousSession(context.callerSessionId));
+    if (!toolUnattendedCaller && !isPeerExposed(sess.id)) {
+      engine.setSessionInteractiveOwner(sess.id, true);
+    }
     const desc = tool.describeActivity(parsed, { sessionId: sess.id, workspaceRoot: project.path });
     const parsedInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
@@ -2533,7 +2578,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(wfOwnerEmail ? { ownerAddresses: [wfOwnerEmail] } : {}),
       goodvibesHomes: [dataDir],
       sandboxed: hasOsContainment(),
-      autonomous: true,
+      autonomous: isAutonomousSession(sess.id),
       signal: combinedSignal,
     });
     if (!gate.allowed) {

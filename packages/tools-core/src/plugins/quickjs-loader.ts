@@ -239,7 +239,7 @@ export async function loadLimitedPluginInSandbox(
     }
     let meta: { readonly riskClass: RiskClass; readonly description: string; readonly inputSchema: JsonSchemaObject };
     try {
-      meta = extractPluginToolMetadata(schema, toolOpts);
+      meta = extractPluginToolMetadata(schema, toolOpts, grantedSet);
     } catch (err) {
       return vm.returnSafeError(err instanceof Error ? err.message : String(err));
     }

@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
   unrefTimer,
@@ -29,7 +29,9 @@ import {
   cleanupSessionManagedWorktrees,
   createHiddenCheckpoint,
   createMultiRepoCheckpointGroup,
+  inspectWorktreeSafety,
   pruneHiddenCheckpoints,
+  resolveGitRepoRoot,
   restoreHiddenCheckpoint,
   restoreMultiRepoCheckpointGroup,
   type SessionManagedWorktreeTarget,
@@ -74,6 +76,19 @@ function canonicalizePathSafe(p: string): string {
   }
 }
 
+export interface PreservedWorktreeInfo {
+  readonly worktreePath: string;
+  readonly branchName?: string | undefined;
+  readonly dirtyFilesCount: number;
+  readonly unmergedCommitsCount: number;
+  readonly reason: string;
+}
+
+export interface SessionWorktreeCleanupSummary {
+  readonly removedWorktreePaths: readonly string[];
+  readonly preservedWorktrees: readonly PreservedWorktreeInfo[];
+}
+
 export interface SessionWorkspaceResolution {
   readonly primaryCwd: string;
   readonly additionalWorkspaceRoots: readonly string[];
@@ -104,7 +119,8 @@ export interface DaemonExecutionRuntime {
     sessionId: string,
     existingBeforeDelete: SessionRecord | undefined,
     existingWorkspacesBeforeDelete?: readonly SessionWorkspaceRoot[] | undefined,
-  ) => Promise<void>;
+    options?: { readonly forceDeleteWorktree?: boolean | undefined },
+  ) => Promise<SessionWorktreeCleanupSummary>;
   readonly onSessionRewind: (sessionId: string) => Promise<void>;
   readonly onSecretChanged: (key: string) => void;
   readonly suspendSessionTurn: (input: {
@@ -206,10 +222,8 @@ export function createDaemonExecutionRuntime(
   });
 
   const isAutonomousSession = (sid: string): boolean =>
-    daemon.delegatedChildSessions.has(sid)
-    || (daemon.delegationDepth.get(sid) ?? 0) > 0
-    || daemon.triggerOriginSessions.has(sid)
-    || daemon.isTriggerOrigin(sid);
+    (daemon.triggerOriginSessions.has(sid) || daemon.isTriggerOrigin(sid))
+    && !daemon.engine.isSessionInteractiveOwner(sid);
 
   const effectiveGateTurnInputParty = (sid: string) => {
     const ovParty = daemon.engine.getSessionOverrides(sid)?.turnInputParty;
@@ -358,23 +372,24 @@ export function createDaemonExecutionRuntime(
 
     const gitRepos: Array<{ readonly cwd: string; readonly projectId?: string | undefined }> = [];
     const seenCanon = new Set<string>();
-    const addCandidate = (dir: string, projectId?: string): void => {
-      if (!existsSync(join(dir, '.git'))) return;
-      const canon = canonicalizePathSafe(dir);
+    const requireOs = (): boolean => daemon.policy.requiresOsContainment();
+    const addCandidate = async (dir: string, projectId?: string): Promise<void> => {
+      const repoRoot = await resolveGitRepoRoot(dir, { requireOsContainment: requireOs });
+      if (!repoRoot) return;
+      const canon = canonicalizePathSafe(repoRoot);
       if (seenCanon.has(canon)) return;
       seenCanon.add(canon);
-      gitRepos.push({ cwd: dir, ...(projectId ? { projectId } : {}) });
+      gitRepos.push({ cwd: repoRoot, ...(projectId ? { projectId } : {}) });
     };
 
-    addCandidate(wsCtx.primaryCwd, sess.projectId);
+    await addCandidate(wsCtx.primaryCwd, sess.projectId);
     for (const r of wsCtx.attachedRoots) {
       if (r.readOnly === true) continue;
-      addCandidate(r.worktreePath ?? r.path, r.projectId);
+      await addCandidate(r.worktreePath ?? r.path, r.projectId);
     }
 
     if (gitRepos.length === 0) return [];
     const turnNumber = daemon.sink.listCheckpoints(sessionId).length + 1;
-    const requireOs = (): boolean => daemon.policy.requiresOsContainment();
 
     if (gitRepos.length === 1) {
       const single = gitRepos[0]!;
@@ -475,6 +490,7 @@ export function createDaemonExecutionRuntime(
     sessionId,
     existingBeforeDelete,
     existingWorkspacesBeforeDelete,
+    options,
   ) => {
     mcpGateway.revokeBySession(sessionId);
     secretRefStore.clearSession(sessionId);
@@ -486,16 +502,20 @@ export function createDaemonExecutionRuntime(
     const protectedContractWorktrees = daemon.getProtectedContractWorktreePaths();
     const activeSessions = daemon.sink.isClosed() ? [] : daemon.sink.listSessions();
     const projectsById = new Map((daemon.sink.isClosed() ? [] : daemon.sink.listProjects()).map((p) => [p.id, p]));
+    const requireOs = (): boolean => daemon.policy.requiresOsContainment();
 
-    const isWorktreeSafeToRemove = (wtPath: string): boolean => {
-      const resolvedWt = canonicalizePathSafe(wtPath);
+    const isPathWithinOrEqual = (candidate: string, root: string): boolean =>
+      candidate === root || candidate.startsWith(`${root}${sep}`);
+
+    const isWorktreeSafeToRemove = (wtRoot: string): boolean => {
+      const resolvedWt = canonicalizePathSafe(wtRoot);
       if (!resolvedWt.startsWith(`${managedRoot}${sep}`)) return false;
       if (protectedContractWorktrees.has(resolvedWt)) return false;
       for (const s of activeSessions) {
         if (s.id === sessionId || s.status === 'closed') continue;
-        if (s.worktreePath && canonicalizePathSafe(s.worktreePath) === resolvedWt) return false;
+        if (s.worktreePath && isPathWithinOrEqual(canonicalizePathSafe(s.worktreePath), resolvedWt)) return false;
         const otherRoots = daemon.sink.listSessionWorkspaces(s.id);
-        if (otherRoots.some((r) => r.worktreePath && canonicalizePathSafe(r.worktreePath) === resolvedWt)) {
+        if (otherRoots.some((r) => r.worktreePath && isPathWithinOrEqual(canonicalizePathSafe(r.worktreePath), resolvedWt))) {
           return false;
         }
       }
@@ -504,37 +524,88 @@ export function createDaemonExecutionRuntime(
 
     const targets: SessionManagedWorktreeTarget[] = [];
     const seenWt = new Set<string>();
-    const addTarget = (repoRoot: string | undefined, wtPath: string | undefined, branchName?: string): void => {
-      if (!repoRoot || !wtPath) return;
-      const canon = canonicalizePathSafe(wtPath);
-      if (seenWt.has(canon) || !isWorktreeSafeToRemove(wtPath)) return;
-      seenWt.add(canon);
+    const addTarget = async (repoRootCandidate: string | undefined, wtPath: string | undefined, branchName?: string): Promise<void> => {
+      if (!repoRootCandidate || !wtPath) return;
+      const canonRawWt = canonicalizePathSafe(wtPath);
+      if (!canonRawWt.startsWith(`${managedRoot}${sep}`)) return;
+      // Resolve the worktree's top-level root (handles subdirectory projects inside managed worktrees)
+      // and the enclosing git repository root of the project.
+      const resolvedWtRoot = (await resolveGitRepoRoot(wtPath, { requireOsContainment: requireOs })) ?? canonRawWt;
+      const resolvedRepoRoot = (await resolveGitRepoRoot(repoRootCandidate, { requireOsContainment: requireOs })) ?? repoRootCandidate;
+      const canonWt = canonicalizePathSafe(resolvedWtRoot);
+      if (seenWt.has(canonWt) || !isWorktreeSafeToRemove(canonWt)) return;
+      seenWt.add(canonWt);
       targets.push({
-        repoRoot,
-        worktreePath: canon,
+        repoRoot: resolvedRepoRoot,
+        worktreePath: canonWt,
         ...(branchName ? { branchName } : {}),
       });
     };
 
     if (existingBeforeDelete?.worktreePath) {
       const proj = projectsById.get(existingBeforeDelete.projectId);
-      addTarget(proj?.path, existingBeforeDelete.worktreePath, existingBeforeDelete.branchName);
+      await addTarget(proj?.path, existingBeforeDelete.worktreePath, existingBeforeDelete.branchName);
     }
     for (const root of existingWorkspacesBeforeDelete ?? []) {
       if (root.worktreePath) {
         const repoRoot = root.projectId ? projectsById.get(root.projectId)?.path ?? root.path : root.path;
-        addTarget(repoRoot, root.worktreePath, root.branchName);
+        await addTarget(repoRoot, root.worktreePath, root.branchName);
       }
     }
 
+    const removedWorktreePaths: string[] = [];
+    const preservedWorktrees: PreservedWorktreeInfo[] = [];
+
     if (targets.length > 0) {
-      await cleanupSessionManagedWorktrees({
-        worktrees: targets,
-        deleteBranches: true,
-        force: true,
-        requireOsContainment: () => daemon.policy.requiresOsContainment(),
-      }).catch(() => {});
+      const forceDelete = options?.forceDeleteWorktree === true;
+      const removableTargets: SessionManagedWorktreeTarget[] = [];
+      if (forceDelete) {
+        removableTargets.push(...targets);
+      } else {
+        for (const target of targets) {
+          const safety = await inspectWorktreeSafety(
+            target.repoRoot,
+            target.worktreePath,
+            target.branchName,
+            { requireOsContainment: requireOs },
+          );
+          if (!safety.safeToDelete) {
+            const parts: string[] = [];
+            if (safety.dirtyFilesCount > 0) parts.push(`${safety.dirtyFilesCount} uncommitted/untracked file(s)`);
+            if (safety.unmergedCommitsCount > 0) parts.push(`${safety.unmergedCommitsCount} unmerged commit(s)`);
+            const reason = safety.error
+              ? `unable to verify worktree is clean (${safety.error})`
+              : (parts.join(' and ') || 'unmerged work detected');
+            const effectiveBranch = safety.branchName ?? target.branchName;
+            preservedWorktrees.push({
+              worktreePath: target.worktreePath,
+              ...(effectiveBranch ? { branchName: effectiveBranch } : {}),
+              dirtyFilesCount: safety.dirtyFilesCount,
+              unmergedCommitsCount: safety.unmergedCommitsCount,
+              reason,
+            });
+            continue;
+          }
+          removableTargets.push(target);
+        }
+      }
+
+      if (removableTargets.length > 0) {
+        const cleanupRes = await cleanupSessionManagedWorktrees({
+          worktrees: removableTargets,
+          deleteBranches: true,
+          force: true,
+          requireOsContainment: requireOs,
+        }).catch(() => undefined);
+        if (cleanupRes) {
+          for (const r of cleanupRes.removed) {
+            removedWorktreePaths.push(r.removedWorktreePath);
+          }
+        }
+      }
     }
+
+    return { removedWorktreePaths, preservedWorktrees };
   };
 
   const onSessionRewind: DaemonExecutionRuntime['onSessionRewind'] = async (sessionId) => {

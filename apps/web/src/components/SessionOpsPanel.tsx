@@ -55,6 +55,7 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
   const [shareAccess, setShareAccess] = useState<'view' | 'comment' | 'participate'>('view');
   const [shareTtlMinutes, setShareTtlMinutes] = useState('60');
   const [shareRevokeId, setShareRevokeId] = useState('');
+  const [lastShareUrl, setLastShareUrl] = useState('');
 
   // Hosted Multi-Agent Rooms
   const [roomName, setRoomName] = useState('');
@@ -67,6 +68,7 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
     setBusy(false);
     setResultTitle('');
     setResultJson('');
+    setLastShareUrl('');
   });
 
   const disabled = !client || busy;
@@ -392,15 +394,35 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
               type="button"
               className="gv-btn gv-btn-accent"
               disabled={disabled || !activeSessionId}
-              onClick={() => void runRpc(
-                'share.create',
-                () => callWithStepUp('share.create', {
-                  sessionId: activeSessionId!,
-                  role: shareAccess,
-                  ttlMs: Math.max(5, Number.parseInt(shareTtlMinutes, 10) || 60) * 60_000,
-                }),
-                'Created guest share link',
-              )}
+              onClick={async () => {
+                const req = hostGuard.capture();
+                const res = await runRpc(
+                  'share.create',
+                  async () => {
+                    const created = await callWithStepUp<{
+                      readonly ok?: boolean;
+                      readonly link?: { readonly id?: string };
+                      readonly token?: string;
+                    }>('share.create', {
+                      sessionId: activeSessionId!,
+                      role: shareAccess,
+                      ttlMs: Math.max(5, Number.parseInt(shareTtlMinutes, 10) || 60) * 60_000,
+                    });
+                    const token = typeof created?.token === 'string' ? created.token.trim() : '';
+                    const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+                    const shareUrl = token ? `${origin}/#/share/${encodeURIComponent(token)}` : '';
+                    if (shareUrl && hostGuard.isCurrent(req)) {
+                      setLastShareUrl(shareUrl);
+                      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                        void navigator.clipboard.writeText(shareUrl).catch(() => {});
+                      }
+                    }
+                    return shareUrl ? { ...created, shareUrl } : created;
+                  },
+                  'Created guest share link (copied URL to clipboard)',
+                );
+                void res;
+              }}
             >
               <Plus size={12} /> Create Share Link
             </button>
@@ -415,6 +437,39 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
               List Shares
             </button>
           </div>
+          {lastShareUrl && (
+            <div className="gv-row-wrap" style={{ gap: 6, marginTop: 6 }} data-testid="share-link-url-row">
+              <input
+                className="gv-input gv-mono"
+                style={{ flex: 1 }}
+                readOnly
+                aria-label="Guest share link URL"
+                value={lastShareUrl}
+              />
+              <button
+                type="button"
+                className="gv-btn"
+                onClick={() => {
+                  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                    void navigator.clipboard.writeText(lastShareUrl).then(
+                      () => onNotify('Copied guest share URL to clipboard', 'success'),
+                      () => onNotify('Unable to copy share URL automatically', 'error'),
+                    );
+                  }
+                }}
+              >
+                Copy URL
+              </button>
+              <a
+                className="gv-btn gv-btn-accent"
+                href={lastShareUrl}
+                target="_blank"
+                rel="noreferrer"
+              >
+                Open
+              </a>
+            </div>
+          )}
           <div className="gv-row-wrap" style={{ gap: 6, marginTop: 6 }}>
             <input
               className="gv-input gv-mono"

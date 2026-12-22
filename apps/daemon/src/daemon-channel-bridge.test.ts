@@ -190,4 +190,289 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
       }
     }
   });
+
+  test('matches chat replies by exact turn/message ID (owner turn never steals reply), routes plugin channel replies, and notifies chat on failure/cancellation', async () => {
+    const isolatedEnvKeys = ['TYPESAFE_API_KEY', 'GOODVIBES_DECISION_API_KEY', 'TYPESAFE_BASE_URL'] as const;
+    const savedEnv: Partial<Record<(typeof isolatedEnvKeys)[number], string | undefined>> = {};
+    for (const k of isolatedEnvKeys) {
+      savedEnv[k] = process.env[k];
+      delete process.env[k];
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'gv-ch-bridge-r423-'));
+    const projDir = join(dir, 'repo');
+    mkdirSync(projDir, { recursive: true });
+
+    const ownerGate: { release: (() => void) | null } = { release: null };
+    let notifyOwnerTurnStarted: (() => void) | null = null;
+    const ownerTurnStarted = new Promise<void>((resolve) => {
+      notifyOwnerTurnStarted = resolve;
+    });
+
+    const cancelGate: { release: (() => void) | null } = { release: null };
+    let notifyCancelTurnStarted: (() => void) | null = null;
+    const cancelTurnStarted = new Promise<void>((resolve) => {
+      notifyCancelTurnStarted = resolve;
+    });
+
+    const failureSecret = 'gv_fail_notice_secret_987654';
+    const capabilities = {
+      streaming: true,
+      tools: false,
+      steer: false,
+      rollback: false,
+      usageProbe: false,
+    };
+    const controlledDriver: AgentDriver = {
+      id: 'native',
+      displayName: 'Controlled Bridge Driver',
+      capabilities,
+      async probeStatus() {
+        return {
+          id: 'native',
+          displayName: 'Controlled Bridge Driver',
+          installed: true,
+          authenticated: true,
+          models: ['stub'],
+          capabilities,
+        };
+      },
+      async startSession(opts) {
+        return {
+          driverId: 'native',
+          sessionId: opts.sessionId,
+          async sendTurn(prompt, callbacks, signal) {
+            if (prompt.includes('OWNER_BLOCKED_TURN')) {
+              notifyOwnerTurnStarted?.();
+              await new Promise<void>((resolve) => {
+                ownerGate.release = resolve;
+                signal?.addEventListener('abort', () => { resolve(); }, { once: true });
+              });
+              const out = 'PRIVATE_OWNER_ANSWER';
+              callbacks.onDelta(out);
+              return { content: out, cancelled: false };
+            }
+            if (prompt.includes('FAIL_THIS_TURN')) {
+              throw new Error(`Provider outage with secret ${failureSecret}`);
+            }
+            if (prompt.includes('CANCEL_THIS_TURN')) {
+              notifyCancelTurnStarted?.();
+              await new Promise<void>((resolve) => {
+                cancelGate.release = resolve;
+                if (signal?.aborted) {
+                  resolve();
+                  return;
+                }
+                signal?.addEventListener('abort', () => { resolve(); }, { once: true });
+              });
+              return { content: '', cancelled: true };
+            }
+            const out = `REPLY_FOR:${prompt}`;
+            callbacks.onDelta(out);
+            return { content: out, cancelled: false };
+          },
+          async interrupt() {
+            cancelGate.release?.();
+          },
+          async stop() {
+            ownerGate.release?.();
+            cancelGate.release?.();
+          },
+        };
+      },
+    };
+
+    const daemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: dir,
+      writeDiscoveryFile: false,
+      customDrivers: [controlledDriver],
+      managedPolicy: null,
+    });
+
+    const sentChannelReplies: Array<{ channelId: string; text: string }> = [];
+    const sentPluginReplies: Array<{ channelId: string; payload: Readonly<Record<string, unknown>> }> = [];
+    const waiters: Array<() => void> = [];
+    const wakeWaiters = (): void => {
+      while (waiters.length > 0) waiters.shift()?.();
+    };
+    const waitUntil = (pred: () => boolean): Promise<void> => {
+      if (pred()) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const check = (): void => {
+          if (pred()) resolve();
+          else waiters.push(check);
+        };
+        waiters.push(check);
+      });
+    };
+
+    const origSend = ChannelManager.prototype.send;
+    ChannelManager.prototype.send = async function (channelId: string, text: string) {
+      sentChannelReplies.push({ channelId, text });
+      wakeWaiters();
+      return { delivered: true };
+    } as ChannelManager['send'];
+
+    const origPluginSend = daemon.pluginHost.sendChannelMessage.bind(daemon.pluginHost);
+    const origFindWebhook = daemon.pluginHost.findChannelByWebhookPath.bind(daemon.pluginHost);
+    const origInvokeWebhook = daemon.pluginHost.invokeChannelWebhook.bind(daemon.pluginHost);
+    daemon.pluginHost.sendChannelMessage = async (
+      channelId: string,
+      payload: Readonly<Record<string, unknown>>,
+    ) => {
+      sentPluginReplies.push({ channelId, payload });
+      wakeWaiters();
+      return { pluginId: 'acme', id: 'room-1', surface: 'acme', result: { delivered: true } };
+    };
+    daemon.pluginHost.findChannelByWebhookPath = (pathname: string) => {
+      if (pathname === '/api/plugins/channels/acme-chat') {
+        return {
+          pluginId: 'acme',
+          id: 'room-1',
+          surface: 'acme',
+          webhookPath: '/api/plugins/channels/acme-chat',
+          handleWebhook: async () => ({}),
+        };
+      }
+      return origFindWebhook(pathname);
+    };
+    daemon.pluginHost.invokeChannelWebhook = async (webhookPath: string, rawBody: string, headers: Readonly<Record<string, string>>) => {
+      if (webhookPath === '/api/plugins/channels/acme-chat') {
+        const parsed = JSON.parse(rawBody) as { sender?: string; content?: string };
+        return {
+          pluginId: 'acme',
+          id: 'room-1',
+          surface: 'acme',
+          webhookPath,
+          result: {
+            inbound: [{ sender: parsed.sender ?? 'plugin-user', content: parsed.content ?? '' }],
+          },
+        };
+      }
+      return origInvokeWebhook(webhookPath, rawBody, headers);
+    };
+
+    try {
+      daemon.engine.configureOutboxWorker({ retryBaseMs: 0, retryMaxMs: 0 });
+      const proj = daemon.engine.upsertProject({ name: 'Bridge Repo', path: projDir });
+      daemon.secrets.set('FAIL_NOTICE_TEST_SECRET', failureSecret);
+      daemon.secrets.set('SLACK_SIGNING_SECRET', 'slack-r423-signing-key', 'daemon-needed');
+
+      const enableRes = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${daemon.token}` },
+        body: JSON.stringify({ method: 'modules.setEnabled', params: { moduleId: 'mod-channels', enabled: true } }),
+      });
+      expect(enableRes.ok).toBe(true);
+
+      const upsertRes = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${daemon.token}` },
+        body: JSON.stringify({
+          method: 'channels.upsertProfile',
+          params: {
+            kind: 'slack',
+            label: 'Slack Ops',
+            target: 'C_SLACK_OPS',
+            enabled: true,
+            projectId: proj.id,
+          },
+        }),
+      });
+      const upsertJson = (await upsertRes.json()) as { ok: boolean; result?: { id: string } };
+      expect(upsertJson.ok).toBe(true);
+      const slackChId = upsertJson.result!.id;
+
+      const sendSlackWebhook = async (ts: string, text: string): Promise<void> => {
+        const rawBody = JSON.stringify({
+          type: 'event_callback',
+          event_id: `ev_r423_${ts}`,
+          event: { type: 'message', channel: 'C_SLACK_OPS', user: 'U_ALICE', text, ts },
+        });
+        const reqTs = String(Math.floor(Date.now() / 1000));
+        const sig = `v0=${createHmac('sha256', 'slack-r423-signing-key').update(`v0:${reqTs}:${rawBody}`).digest('hex')}`;
+        const r = await fetch(`${daemon.url}/api/webhooks/slack`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-slack-request-timestamp': reqTs,
+            'x-slack-signature': sig,
+          },
+          body: rawBody,
+        });
+        expect(r.status).toBe(200);
+      };
+
+      // 1. Seed a bound session via initial Slack message so U_ALICE has an existing channel-bound session
+      const initDone = waitUntil(() => sentChannelReplies.some((r) => r.channelId === slackChId && r.text.includes('INIT_HELLO')));
+      await sendSlackWebhook('1700001000.0001', 'INIT_HELLO');
+      await initDone;
+      const boundSession = daemon.sink.listSessions().find((s) => s.title.includes('U_ALICE'))!;
+      expect(boundSession).toBeDefined();
+
+      // 2. Owner starts a turn directly on that same bound session (blocks until released)
+      daemon.engine.sendMessage(boundSession.id, 'OWNER_BLOCKED_TURN', { explicitOwnerTurn: true });
+      await ownerTurnStarted;
+
+      // 3. While owner turn is running, Slack message arrives and gets queued
+      await sendSlackWebhook('1700001001.0002', 'QUEUED_CHAT_QUESTION');
+      expect(daemon.sink.listQueued(boundSession.id).length).toBe(1);
+
+      // 4. Owner turn finishes first — its PRIVATE_OWNER_ANSWER MUST NOT be sent to Slack!
+      const queuedReplyDone = waitUntil(() =>
+        sentChannelReplies.some((r) => r.channelId === slackChId && r.text.includes('QUEUED_CHAT_QUESTION')),
+      );
+      ownerGate.release?.();
+      await queuedReplyDone;
+
+      expect(sentChannelReplies.some((r) => r.text.includes('PRIVATE_OWNER_ANSWER'))).toBe(false);
+      expect(sentChannelReplies.some((r) => r.channelId === slackChId && r.text.includes('QUEUED_CHAT_QUESTION'))).toBe(true);
+
+      // 5. Failed channel turn sends sanitized failure notice (with vault secret redacted) back to chat
+      const failReplyDone = waitUntil(() =>
+        sentChannelReplies.some((r) => r.channelId === slackChId && r.text.includes('Turn failed')),
+      );
+      await sendSlackWebhook('1700001002.0003', 'FAIL_THIS_TURN');
+      await failReplyDone;
+      const failReply = sentChannelReplies.find((r) => r.channelId === slackChId && r.text.includes('Turn failed'))!;
+      expect(failReply.text).not.toContain(failureSecret);
+
+      // 6. Cancelled channel turn sends cancellation notice back to chat
+      const cancelReplyDone = waitUntil(() =>
+        sentChannelReplies.some((r) => r.channelId === slackChId && r.text.includes('cancelled')),
+      );
+      await sendSlackWebhook('1700001003.0004', 'CANCEL_THIS_TURN');
+      await cancelTurnStarted;
+      expect(daemon.engine.cancelTurn(boundSession.id)).toBe(true);
+      await cancelReplyDone;
+
+      // 7. Plugin channel inbound via /api/webhooks/plugin/... (`plugin:<pluginId>:<registeredChannelId>`) routes reply via pluginHost.sendChannelMessage
+      const pluginReplyDone = waitUntil(() => sentPluginReplies.some((r) => r.channelId === 'acme:room-1'));
+      const pluginWhRes = await fetch(`${daemon.url}/api/plugins/channels/acme-chat`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sender: 'plugin-user', content: 'HELLO_PLUGIN_CHANNEL' }),
+      });
+      expect(pluginWhRes.status).toBe(200);
+      await pluginReplyDone;
+      const pluginReply = sentPluginReplies.find((r) => r.channelId === 'acme:room-1')!;
+      expect(String(pluginReply.payload['text'])).toContain('HELLO_PLUGIN_CHANNEL');
+      expect(String(pluginReply.payload['content'])).toContain('HELLO_PLUGIN_CHANNEL');
+      expect(typeof pluginReply.payload['sessionId']).toBe('string');
+      expect(typeof pluginReply.payload['turnId']).toBe('string');
+    } finally {
+      ChannelManager.prototype.send = origSend;
+      daemon.pluginHost.sendChannelMessage = origPluginSend;
+      daemon.pluginHost.findChannelByWebhookPath = origFindWebhook;
+      daemon.pluginHost.invokeChannelWebhook = origInvokeWebhook;
+      await daemon.stop();
+      rmSync(dir, { recursive: true, force: true });
+      for (const k of isolatedEnvKeys) {
+        if (savedEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = savedEnv[k];
+      }
+    }
+  });
 });

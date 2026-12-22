@@ -78,13 +78,21 @@ describe('WebUI workstream 3 controls & helpers', () => {
     expect(calls[1]?.params?.['expectedOrigin']).toBe('https://gv.example.com');
   });
 
-  test('PlacesView renders fixed channel formats, DLQ section, passkey registration, and QR admin scope toggle', () => {
+  test('PlacesView renders fixed channel formats, Telegram quarantine queue, schedule run history, companion tokens, native push creds, and cluster mesh group controls', () => {
     const state = createInitialClientState();
     const channelsHtml = renderToStaticMarkup(
       <PlacesView client={null} state={state} initialTab="channels" onNotify={noop} />,
     );
     expect(channelsHtml).toContain('Target project: Auto');
     expect(channelsHtml).toContain('Failed Channel Deliveries');
+    expect(channelsHtml).toContain('Telegram Unknown-Sender Quarantine');
+    expect(channelsHtml).toContain('Quarantine unknown senders on Telegram Start Polling');
+    expect(channelsHtml).not.toMatch(/\b\d{18}\b/);
+
+    const schedulesHtml = renderToStaticMarkup(
+      <PlacesView client={null} state={state} initialTab="schedules" onNotify={noop} />,
+    );
+    expect(schedulesHtml).toContain('Schedule Run History');
 
     const remoteHtml = renderToStaticMarkup(
       <PlacesView client={null} state={state} initialTab="remote" onNotify={noop} />,
@@ -92,9 +100,25 @@ describe('WebUI workstream 3 controls & helpers', () => {
     expect(remoteHtml).toContain('Allow approvals');
     expect(remoteHtml).toContain('Register Passkey');
     expect(remoteHtml).toContain('Step-Up Passkeys');
+    expect(remoteHtml).toContain('Companion Operator Tokens');
+    expect(remoteHtml).toContain('Mint Companion Token');
+    expect(remoteHtml).toContain('Native Mobile Push Credentials (APNs / FCM)');
+    expect(remoteHtml).toContain('Save APNs Credentials');
+    expect(remoteHtml).toContain('Save FCM Credentials');
+
+    const infraHtml = renderToStaticMarkup(
+      <PlacesView client={null} state={state} initialTab="infra" onNotify={noop} />,
+    );
+    expect(infraHtml).toContain('Cluster Mesh Group');
+    expect(infraHtml).toContain('Local Mesh Node ID');
+    expect(infraHtml).toContain('Create Mesh Group');
+    expect(infraHtml).toContain('Admit Peer');
+    expect(infraHtml).toContain('Join Mesh Group');
+    expect(infraHtml).toContain('Connect Peer');
+    expect(infraHtml).toContain('Register Worker with Exact Mesh Node ID');
   });
 
-  test('AutomationView renders multi-step DAG workflow builder with kind selector and Add Step', () => {
+  test('AutomationView renders multi-step DAG workflow builder, hooks runner selector, trigger grants, and schedule run history', () => {
     const state = createInitialClientState();
     const html = renderToStaticMarkup(
       <AutomationView client={null} state={state} activeCwd="." onNotify={noop} />,
@@ -103,9 +127,29 @@ describe('WebUI workstream 3 controls & helpers', () => {
     expect(html).toContain('Add Step');
     expect(html).toContain('approval');
     expect(html).toContain('Step 1');
+    expect(html).toContain('Schedule Runs');
+
+    const hooksHtml = renderToStaticMarkup(
+      <AutomationView client={null} state={state} activeCwd="." initialTab="hooks" onNotify={noop} />,
+    );
+    expect(hooksHtml).toContain('Hook runner type');
+    expect(hooksHtml).toContain('Rule (pattern)');
+    expect(hooksHtml).toContain('Command');
+    expect(hooksHtml).toContain('HTTP');
+
+    const triggersHtml = renderToStaticMarkup(
+      <AutomationView client={null} state={state} activeCwd="." initialTab="triggers" onNotify={noop} />,
+    );
+    expect(triggersHtml).toContain('Register Trigger Action Grant');
+    expect(triggersHtml).toContain('Action Grants');
+
+    const schedHtml = renderToStaticMarkup(
+      <AutomationView client={null} state={state} activeCwd="." initialTab="schedules" onNotify={noop} />,
+    );
+    expect(schedHtml).toContain('Schedule Run History');
   });
 
-  test('OidcAdminPanel renders role, roleMapping, workspaceIds, and email/domain allowlist fields', () => {
+  test('OidcAdminPanel renders role, roleMapping, workspaceIds, email/domain allowlist fields, and sign-out warning', () => {
     const html = renderToStaticMarkup(
       <OidcAdminPanel client={null} connected={false} onNotify={noop} />,
     );
@@ -114,9 +158,10 @@ describe('WebUI workstream 3 controls & helpers', () => {
     expect(html).toContain('Allowed email domains');
     expect(html).toContain('Allowed emails');
     expect(html).toContain('OIDC role mapping');
+    expect(html).toContain('signs out existing OIDC sessions');
   });
 
-  test('WorkView approvals tab renders Interrupted Side-Effect Recovery panel and PersonalView renders Payments shell', () => {
+  test('WorkView approvals tab renders Interrupted Side-Effect Recovery panel and PersonalView renders Calendar ICS Subscriptions', () => {
     const state = createInitialClientState();
     const workHtml = renderToStaticMarkup(
       <WorkView client={null} state={state} initialTab="approvals" onSelectSession={noop} onNotify={noop} />,
@@ -127,5 +172,7 @@ describe('WebUI workstream 3 controls & helpers', () => {
       <PersonalView client={null} state={state} onNotify={noop} />,
     );
     expect(personalHtml).toContain('Personal Operations');
+    expect(personalHtml).toContain('ICS Calendar Subscriptions');
+    expect(personalHtml).toContain('Subscribe ICS Feed');
   });
 });

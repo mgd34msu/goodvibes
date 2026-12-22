@@ -7,6 +7,7 @@ import type { AgentDriver } from '@goodvibes/driver-core';
 import {
   ClusterJobLeaseManager,
   ClusterService,
+  FakeClusterClock,
   MemoryClusterMesh,
   MemoryReplicationBridge,
   SessionReplicationManager,
@@ -20,6 +21,7 @@ import {
   getWorkerAuthToken,
   isEffectivelyRevoked,
   sendMeshExecutionFrame,
+  type ClusterTransport,
   type JobClaimFrame,
   type JobResultFrame,
 } from '@goodvibes/mod-cluster';
@@ -119,7 +121,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         joinKey: created.joinKey,
         candidateNodeId: 'worker-node-1',
         candidateLabel: 'Worker 1',
-        candidateVersion: '4.2.2',
+        candidateVersion: '4.2.3',
         candidatePublicKeys: {
           identityPublicPem: workerKeys.identityPublicPem,
           agreementPublicPem: workerKeys.agreementPublicPem,
@@ -251,6 +253,224 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       await workerCluster.dispose();
       await ownerCluster.dispose();
       ownerDb.close();
+      await daemon.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('fails fast outside a mesh group, refreshes liveness on heartbeats/mesh traffic, and cleans up delegated sessions on peer disconnect or heartbeat timeout', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-cluster-lifecycle-'));
+    const projDir = join(dir, 'repo');
+    mkdirSync(projDir, { recursive: true });
+
+    const clock = new FakeClusterClock(1_767_120_000_000);
+    const daemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: dir,
+      writeDiscoveryFile: false,
+      customDrivers: [createStubDriver()],
+      managedPolicy: null,
+    });
+
+    const mesh = new MemoryClusterMesh();
+    const baseOwnerTransport = mesh.attach('owner-node-life');
+    const disconnectHandlers = new Set<(peerId: string) => void>();
+    const ownerTransport: ClusterTransport = {
+      send: (peerId, raw) => baseOwnerTransport.send(peerId, raw),
+      onMessage: (handler) => baseOwnerTransport.onMessage(handler),
+      close: () => {
+        disconnectHandlers.clear();
+        baseOwnerTransport.close();
+      },
+      onPeerDisconnected: (handler) => {
+        disconnectHandlers.add(handler);
+        return () => {
+          disconnectHandlers.delete(handler);
+        };
+      },
+    };
+    const triggerPeerDisconnect = (peerId: string): void => {
+      for (const fn of [...disconnectHandlers]) fn(peerId);
+    };
+
+    const ownerCluster = new ClusterService(daemon.sink.db, {
+      nodeId: 'owner-node-life',
+      clock,
+      heartbeatIntervalMs: 0,
+      secretStore: createEphemeralClusterSecretStore(),
+      transport: ownerTransport,
+    });
+    const workerDb = new Database(':memory:');
+    const workerCluster = new ClusterService(workerDb, {
+      nodeId: 'worker-node-life',
+      clock,
+      heartbeatIntervalMs: 0,
+      secretStore: createEphemeralClusterSecretStore(),
+      transport: mesh.attach('worker-node-life'),
+    });
+
+    const releasedChildren: string[] = [];
+    const markedChildren: string[] = [];
+    const proj = daemon.engine.upsertProject({ name: 'Lifecycle Repo', path: projDir });
+
+    const daemonPort: ClusterBridgeDaemonPort = {
+      sink: daemon.sink,
+      engine: daemon.engine,
+      policy: daemon.engine.policy,
+      exposure: new ExposureTracker(),
+      registry: daemon.registry,
+      fleet: daemon.fleet,
+      secrets: daemon.secrets,
+      managedPolicy: null,
+      clockNow: () => clock.now(),
+      secretValuesProvider: () => [],
+      assertDriverAllowedByManagedPolicy: () => {},
+      resolveTargetProject: () => proj,
+      markPeerExposed: () => {},
+      narrowSessionCeiling: () => {},
+      releaseDelegatedChild: (sid) => { releasedChildren.push(sid); },
+      markDelegatedChild: (sid) => { markedChildren.push(sid); },
+      isPeerExposed: () => false,
+      isTriggerOrigin: () => false,
+      markTriggerOrigin: () => {},
+      delegationDepth: new Map<string, number>(),
+      live: {
+        daemonStopped: false,
+        ownerProfileStore: null,
+        optInRuntimes: {
+          remoteAccess: null,
+          memory: null,
+          workflows: null,
+          knowledge: null,
+          skills: null,
+          ciWatch: null,
+          ownerProfile: null,
+          cluster: {
+            assertNoRawSecretInReplica,
+            classifyConfigPath,
+            isEffectivelyRevoked,
+            ClusterJobLeaseManager,
+            computeEffectiveSessionPermissionMode,
+            emptyExposureState,
+            emptyTaintState,
+            getWorkerAuthToken,
+            MemoryReplicationBridge,
+            sendMeshExecutionFrame,
+            SessionReplicationManager,
+          },
+        },
+      },
+    };
+
+    const bridges = createDaemonClusterBridges(() => daemonPort);
+    bridges.onClusterReady(ownerCluster);
+
+    try {
+      // Register worker BEFORE joining any mesh group
+      ownerCluster.coordinator.registerNode({
+        id: 'worker-node-life',
+        label: 'GPU Worker',
+        endpoint: 'https://worker-life.example.test:4878',
+        capabilities: ['gpu'],
+      });
+
+      const sessionsBefore = daemon.sink.listSessions().length;
+
+      // 1. Delegating outside a mesh group with fallbackLocal: false MUST fail fast without creating a stuck session
+      await expect(
+        bridges.trySpawnRemoteDelegatedSession({
+          projectId: proj.id,
+          title: 'Should Fail Outside Group',
+          prompt: 'do remote work',
+          placement: { requiredCapabilities: ['gpu'], fallbackLocal: false },
+        }),
+      ).rejects.toThrow(/not in an active cluster mesh group/i);
+      expect(daemon.sink.listSessions().length).toBe(sessionsBefore);
+      expect(markedChildren.length).toBe(0);
+
+      // With fallbackLocal: true, returns null cleanly
+      const fallbackRes = await bridges.trySpawnRemoteDelegatedSession({
+        projectId: proj.id,
+        title: 'Fallback Local',
+        prompt: 'fallback',
+        placement: { requiredCapabilities: ['gpu'], fallbackLocal: true },
+      });
+      expect(fallbackRes).toBeNull();
+
+      // 2. Pair owner & worker into an active mesh group
+      const created = await ownerCluster.group.createGroup({ name: 'life-mesh' });
+      const workerKeys = generateNodeKeyBundle();
+      const admission = await ownerCluster.group.admitMember({
+        joinKey: created.joinKey,
+        candidateNodeId: 'worker-node-life',
+        candidateLabel: 'GPU Worker',
+        candidateVersion: '4.2.3',
+        candidatePublicKeys: {
+          identityPublicPem: workerKeys.identityPublicPem,
+          agreementPublicPem: workerKeys.agreementPublicPem,
+        },
+      });
+      expect(admission.ok).toBe(true);
+      if (!admission.ok) throw new Error(admission.reason);
+      expect(workerCluster.group.joinFromAdmissionBundle({ nodeKeys: workerKeys, bundle: admission.bundle }).ok).toBe(true);
+
+      // 3. Partition network & advance clock past 60s -> worker becomes stale; heal & emit mesh heartbeat -> owner refreshes liveness!
+      mesh.setPartition('owner-node-life', 'worker-node-life', true);
+      clock.advance(75_000);
+      expect(ownerCluster.coordinator.listNodes().find((n) => n.id === 'worker-node-life')?.online).toBe(false);
+
+      mesh.setPartition('owner-node-life', 'worker-node-life', false);
+      expect(workerCluster.emitHeartbeatNow()).toBe(true);
+      const refreshed = ownerCluster.coordinator.listNodes().find((n) => n.id === 'worker-node-life');
+      expect(refreshed?.online).toBe(true);
+      expect(refreshed?.lastHeartbeatAt).toBe(clock.now());
+
+      // 4. Spawn remote delegated child session -> mesh peer disconnect cleans up session & frees subagent slot!
+      const spawned1 = await bridges.trySpawnRemoteDelegatedSession({
+        projectId: proj.id,
+        title: 'Remote Task 1',
+        prompt: 'run task 1',
+        targetNodeId: 'worker-node-life',
+      });
+      expect(spawned1).not.toBeNull();
+      const child1Id = spawned1!.sessionId;
+      expect(daemon.sink.getSession(child1Id)?.status).toBe('running');
+      expect(markedChildren).toContain(child1Id);
+
+      triggerPeerDisconnect('worker-node-life');
+
+      expect(daemon.sink.getSession(child1Id)?.status).toBe('idle');
+      expect(daemon.sink.getSession(child1Id)?.activeTurnId).toBeNull();
+      expect(releasedChildren).toContain(child1Id);
+      expect(daemon.fleet.getProcessNode(`sub_${child1Id}`)?.status).toBe('error');
+      const child1Msgs = daemon.sink.listMessages(child1Id);
+      expect(child1Msgs.some((m) => m.role === 'assistant' && m.content.includes('disconnected'))).toBe(true);
+
+      // 5. Spawn second remote delegated session -> partition & advance clock past heartbeat/lease timeout -> reconcileStaleWorkers cleans up!
+      expect(workerCluster.emitHeartbeatNow()).toBe(true);
+      const spawned2 = await bridges.trySpawnRemoteDelegatedSession({
+        projectId: proj.id,
+        title: 'Remote Task 2',
+        prompt: 'run task 2',
+        targetNodeId: 'worker-node-life',
+      });
+      expect(spawned2).not.toBeNull();
+      const child2Id = spawned2!.sessionId;
+      expect(daemon.sink.getSession(child2Id)?.status).toBe('running');
+
+      mesh.setPartition('owner-node-life', 'worker-node-life', true);
+      clock.advance(70_000);
+      const cleanedWorkers = bridges.reconcileStaleWorkers();
+      expect(cleanedWorkers).toContain('worker-node-life');
+      expect(daemon.sink.getSession(child2Id)?.status).toBe('idle');
+      expect(releasedChildren).toContain(child2Id);
+      expect(daemon.fleet.getProcessNode(`sub_${child2Id}`)?.status).toBe('error');
+    } finally {
+      bridges.dispose();
+      await workerCluster.dispose();
+      await ownerCluster.dispose();
+      workerDb.close();
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });
     }

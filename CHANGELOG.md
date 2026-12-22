@@ -8,6 +8,32 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [4.2.3] - 2026-12-21
+
+Patch release fixing OIDC email/domain allowlist persistence and session revocation, non-destructive worktree deletion on session delete, non-blocking approval concurrency slots, interactive subagent/workflow approvals, detached shared daemon bootstrap in CLI, WebUI guest share-link redemption, turn-bound channel reply routing, cluster mesh liveness/failover/UI, plugin capability risk floors, desktop iframe CSP tightening, and GitHub HTTPS plugin clone fallback.
+
+### Fixed
+
+- **OIDC Allowlists, Worktree Safety, Approvals & Git (`apps/daemon`, `packages/vcs-git`, `packages/kernel`, `apps/cli`, `apps/web`)**:
+  - Persisted `allowedEmails` and `allowedEmailDomains` in `auth.oidc.configure` / `auth.oidc.status` and revoked existing OIDC sessions when allowlists or role mappings change.
+  - Made `session.delete` preserve dirty or unmerged managed worktrees by default (returning worktree metadata and a warning unless `forceDeleteWorktree: true` is explicitly confirmed in WebUI/RPC) and updated orphan worktree GC and v1 `session.handoff` to preserve clean worktrees with unmerged commits.
+  - Released active outbox concurrency slots while turns are parked in `waiting_approval` so concurrent `yolo`/`jev-decides` sessions never stall behind pending approval prompts, and routed interactive subagent and workflow runs through real approval prompts instead of auto-declining.
+  - Fixed multi-repo checkpoint restores (`groupId`), subdirectory Git repository root resolution (`resolveGitRepoRoot`), `/undo` clarity, `/hooks add --command` / `--http` flags, and clickable `#/share/<token>` WebUI copy/open links.
+- **CLI Shared Daemon Detach, Guest Links, MCP OAuth, SSE & Service Worker Push (`apps/cli`, `apps/daemon`, `apps/web`, `modules/mod-cloudflare`)**:
+  - Launched detached `goodvibes-daemon` in non-standalone CLI mode so exiting one terminal does not terminate the daemon used by other sessions or the WebUI, and enabled `goodvibes-daemon.service` on Linux `goodvibes service install`.
+  - Wired `#/share/<token>` / `?share=<token>` / `/share/<token>` redemption via `POST /api/share/redeem` with immediate URL scrubbing, scoped `HttpOnly` cookie auth, and a guest banner.
+  - Added `--origin` and loopback QR warning on `goodvibes pair`, `--allow-http` / `--allow-private-host` flags on `goodvibes mcp oauth` (metadata hosts remain blocked), bounded SSE backpressure queues on `/v1/runs` and `/a2a`, cookie-authenticated Service Worker `pushsubscriptionchange` updates, and deterministic signal registration in the `mod-cloudflare` probe lifecycle test.
+- **Channels, Cluster Mesh Liveness/Failover & Owner UI (`apps/daemon`, `modules/mod-channels`, `modules/mod-cluster`, `apps/web`)**:
+  - Replaced FIFO channel reply routing with message/turn-bound reply tracking, routed `plugin:<pluginId>:<channelId>` replies through `pluginHost.sendChannelMessage(...)`, sent redacted failure/cancellation notices on `turn.failed`/`turn.cancelled`, and made channel health alerts `process_bound` with deterministic idempotency keys.
+  - Added periodic `node.heartbeat` emission and inbound mesh-traffic liveness refresh, wired peer disconnect and stale-worker reconciliation into `handleWorkerDisconnect` to fail orphaned leases and release subagent slots, failed fast before creating child sessions when delegating outside an active mesh group or to an unreachable worker, and exposed Cluster Mesh Group controls in `PlacesView.tsx`.
+  - Wired owner UI controls for command/HTTP hooks, trigger grants, schedule run history, ICS calendar subscriptions, Telegram unknown-sender quarantine/review, companion operator tokens, native APNs/FCM push credentials, and OIDC allowlists; cleaned up a Discord channel placeholder in `PlacesView.tsx` that triggered Gitleaks.
+- **Plugin Risk Floor, Desktop CSP & GitHub HTTPS Plugin Clones (`packages/tools-core`, `apps/daemon`, `apps/desktop`, `apps/web`)**:
+  - Enforced capability-derived minimum `riskClass` floors (`shell.exec` -> `exec`, `network.outbound` -> `network`, `filesystem.write` -> `write`) on all plugin-registered tools.
+  - Restricted desktop Tauri `frame-src` to loopback origins and locked plugin panel iframes to `sandbox="allow-scripts"` with strict CSP (`form-action 'none'; connect-src 'none'; frame-src 'none'; base-uri 'none'`).
+  - Added a contained, DNS-pinned shallow `git fetch` fallback (symlinks/hooks/redirects disabled, SHA-256 verified) when `git archive --remote` is unsupported by remote Git hosts such as GitHub HTTPS.
+
+---
+
 ## [4.2.2] - 2026-12-21
 
 Patch release fixing worktree and checkpoint data-safety bugs, installed CLI web/service/MCP OAuth workflows, end-to-end chat-app channels, WebAuthn passkey registration, multi-step DAG workflow and payment approval UIs, remote cluster delegation, `python_ptc` never-run/product-reach enforcement, and one-shot network approval on exposed sessions.

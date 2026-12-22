@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -365,7 +365,10 @@ export interface ClusterServiceOptions {
   readonly transport?: ClusterTransport | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly graceWindowMs?: number | undefined;
+  readonly heartbeatIntervalMs?: number | undefined;
 }
+
+const DEFAULT_CLUSTER_HEARTBEAT_INTERVAL_MS = 20_000;
 
 /**
  * Unified Cluster Service coordinating:
@@ -382,6 +385,8 @@ export class ClusterService {
   private disposePromise: Promise<void> | null = null;
   private readonly dnsLookupFn: DnsLookupFn | undefined;
   private readonly clock: ClusterClock | undefined;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private unsubEnvelopeLiveness: (() => void) | null = null;
 
   constructor(
     db: Database,
@@ -405,6 +410,87 @@ export class ClusterService {
       transport: options?.transport,
       graceWindowMs: options?.graceWindowMs,
     });
+
+    // Refresh worker node liveness whenever verified encrypted mesh traffic arrives from a peer.
+    this.unsubEnvelopeLiveness = this.group.onEnvelope((env) => {
+      if (this.disposed || !env.senderId) return;
+      try {
+        if (env.kind === 'node.heartbeat' && env.payload && typeof env.payload === 'object' && !Array.isArray(env.payload)) {
+          const rec = env.payload as Record<string, unknown>;
+          const rawLoad = rec['loadScore'];
+          const loadScore =
+            typeof rawLoad === 'number' && Number.isFinite(rawLoad) && rawLoad >= 0 && rawLoad <= 100
+              ? rawLoad
+              : undefined;
+          const rawPower = rec['powerState'];
+          const powerState =
+            typeof rawPower === 'string' && VALID_CLUSTER_POWER_STATES.has(rawPower)
+              ? (rawPower as ClusterNodePowerState)
+              : undefined;
+          this.coordinator.heartbeat(env.senderId, loadScore, powerState);
+        } else {
+          this.coordinator.heartbeat(env.senderId);
+        }
+      } catch {
+        // Non-fatal if DB is closing or sender is not registered in mod_cluster_nodes
+      }
+    });
+
+    const intervalMs = options?.heartbeatIntervalMs ?? DEFAULT_CLUSTER_HEARTBEAT_INTERVAL_MS;
+    if (Number.isFinite(intervalMs) && intervalMs > 0) {
+      this.heartbeatTimer = setInterval(() => {
+        this.emitHeartbeatNow();
+      }, Math.max(100, Math.floor(intervalMs)));
+      unrefTimer(this.heartbeatTimer);
+    }
+  }
+
+  /**
+   * Refresh the local worker's heartbeat record (if registered) and broadcast an encrypted
+   * `node.heartbeat` frame across the mesh while joined to an active cluster group.
+   */
+  emitHeartbeatNow(): boolean {
+    if (this.disposed) return false;
+    const localNodeId = this.group.nodeId;
+    try {
+      this.coordinator.heartbeat(localNodeId);
+    } catch {
+      // ignore if local node is not registered in coordinator table
+    }
+    if (!this.group.getStatus().inGroup || !this.group.hasTransport()) {
+      return false;
+    }
+    try {
+      const localRec = this.coordinator.listNodes().find((n) => n.id === localNodeId);
+      this.group.sendEnvelope(
+        'node.heartbeat',
+        {
+          nodeId: localNodeId,
+          ...(localRec ? { loadScore: localRec.loadScore, powerState: localRec.powerState } : {}),
+          sentAt: this.clock ? this.clock.now() : Date.now(),
+        },
+        '*',
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * True when this node is in an active mesh group with an attached transport and `peerId`
+   * is reachable over the mesh (for live WebSocket meshes, requires an active peer socket).
+   */
+  isPeerReachableOnMesh(peerId: string): boolean {
+    if (this.disposed) return false;
+    const trimmed = peerId.trim();
+    if (!trimmed) return false;
+    if (!this.group.getStatus().inGroup || !this.group.hasTransport()) return false;
+    if (this.group.isMemberRevoked(trimmed)) return false;
+    if (this.wsMesh !== null) {
+      return this.wsMesh.connectedPeerIds().includes(trimmed);
+    }
+    return true;
   }
 
   private ensureWsMesh(): WsMeshTransport {
@@ -487,6 +573,18 @@ export class ClusterService {
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
     this.disposed = true;
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.unsubEnvelopeLiveness) {
+      try {
+        this.unsubEnvelopeLiveness();
+      } catch {
+        // ignore
+      }
+      this.unsubEnvelopeLiveness = null;
+    }
     const run = async (): Promise<void> => {
       try {
         await this.group.dispose();
@@ -740,7 +838,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
     manifest: {
       id: 'mod-cluster',
       name: 'Multi-Node Cluster',
-      version: '4.2.2',
+      version: '4.2.3',
       kind: 'tool-pack',
       description: 'Encrypted multi-node cluster mesh, group key rotation, CRDT authority sync, fail-closed config replication, per-surface elections, and worker job routing',
       capabilities: CLUSTER_CAPABILITIES,

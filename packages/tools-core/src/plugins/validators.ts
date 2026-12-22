@@ -442,9 +442,61 @@ export function isPluginEventEmissionAllowed(
 
 const RISK_CLASS_SET = new Set<string>(RISK_CLASSES);
 
+const RISK_CLASS_SEVERITY: Readonly<Record<RiskClass, number>> = {
+  read: 0,
+  write: 1,
+  network: 2,
+  exec: 3,
+  admin: 4,
+};
+
+/**
+ * Derive the minimum tool `RiskClass` floor implied by a plugin's granted runtime capabilities:
+ * - `shell.exec` -> `'exec'`
+ * - `network.outbound` -> `'network'`
+ * - `filesystem.write` -> `'write'`
+ * - otherwise -> `'read'`
+ */
+export function derivePluginToolRiskClassFloor(
+  grantedCapabilities: Iterable<string> | undefined,
+): RiskClass {
+  if (!grantedCapabilities) return 'read';
+  let floor: RiskClass = 'read';
+  for (const cap of grantedCapabilities) {
+    let capRisk: RiskClass = 'read';
+    if (cap === 'shell.exec') {
+      capRisk = 'exec';
+    } else if (cap === 'network.outbound') {
+      capRisk = 'network';
+    } else if (cap === 'filesystem.write') {
+      capRisk = 'write';
+    }
+    if (RISK_CLASS_SEVERITY[capRisk] > RISK_CLASS_SEVERITY[floor]) {
+      floor = capRisk;
+    }
+  }
+  return floor;
+}
+
+/**
+ * Clamp a plugin tool's effective `RiskClass` to `max(declaredRiskClass, capabilityFloor)` so a
+ * plugin granted `filesystem.write`, `network.outbound`, or `shell.exec` cannot bypass `plan`
+ * or `ask` policy gates by declaring a lower `riskClass` such as `'read'`.
+ */
+export function clampPluginToolRiskClass(
+  declaredRiskClass: RiskClass,
+  grantedCapabilities: Iterable<string> | undefined,
+): RiskClass {
+  const floor = derivePluginToolRiskClassFloor(grantedCapabilities);
+  return RISK_CLASS_SEVERITY[floor] > RISK_CLASS_SEVERITY[declaredRiskClass]
+    ? floor
+    : declaredRiskClass;
+}
+
 export function extractPluginToolMetadata(
   schema: Readonly<Record<string, unknown>>,
   opts?: Readonly<Record<string, unknown>>,
+  grantedCapabilities?: Iterable<string>,
 ): {
   readonly riskClass: RiskClass;
   readonly description: string;
@@ -460,6 +512,7 @@ export function extractPluginToolMetadata(
     }
     riskClass = rawRisk as RiskClass;
   }
+  riskClass = clampPluginToolRiskClass(riskClass, grantedCapabilities);
 
   const rawDesc =
     typeof opts?.['description'] === 'string' && opts['description'].trim()

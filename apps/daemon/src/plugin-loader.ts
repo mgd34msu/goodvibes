@@ -16,6 +16,7 @@ import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { writeFileAtomic } from '@goodvibes/sandbox';
 import {
   BARE_BEDROCK_MODEL_ID_RE,
+  clampPluginToolRiskClass,
   containsSecretReference,
   DEFAULT_UI_PROMPT_TIMEOUT_MS,
   isPluginEventSubscriptionAllowed,
@@ -1256,7 +1257,11 @@ export class DaemonPluginHost {
         ? tool.schema['description'].trim()
         : `Plugin tool "${tool.name}" from ${tool.pluginId}`);
     const rawJsonSchema = tool.inputSchema ?? normalizePluginToolSchema(tool.schema);
-    const riskClass: RiskClass = tool.riskClass;
+    const grantedCaps = new Set<string>([
+      ...(tool.grantedCapabilities ?? []),
+      ...this.host.getPluginGrantedCapabilities(tool.pluginId),
+    ]);
+    const riskClass: RiskClass = clampPluginToolRiskClass(tool.riskClass, grantedCaps);
 
     const def: CoreToolDefinition = {
       name: tool.name,

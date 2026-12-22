@@ -165,16 +165,29 @@ export function OidcAdminPanel(props: {
     }
     if (typeof snap.roleClaim === 'string') setRoleClaim(snap.roleClaim);
     if (snap.roleMapping) setRoleMappingText(formatRoleMappingLines(snap.roleMapping));
+    else if (snap.configured === true) setRoleMappingText('');
     if (Array.isArray(snap.workspaceIds)) setWorkspaceIdsText(snap.workspaceIds.join(', '));
+    else if (snap.configured === true) setWorkspaceIdsText('');
     if (Array.isArray(snap.allowedEmailDomains)) setAllowedDomainsText(snap.allowedEmailDomains.join(', '));
+    else if (snap.configured === true) setAllowedDomainsText('');
     if (Array.isArray(snap.allowedEmails)) setAllowedEmailsText(snap.allowedEmails.join(', '));
+    else if (snap.configured === true) setAllowedEmailsText('');
     if (Array.isArray(snap.scopes)) setScopesText(snap.scopes.join(', '));
     if (typeof snap.requireEmailVerified === 'boolean') setRequireEmailVerified(snap.requireEmailVerified);
   };
 
   const hostGuard = useHostEpoch(client, undefined, () => {
     setBusy(false);
+    setIssuer('');
+    setClientId('');
     setClientSecret('');
+    setRedirectUri('');
+    setRoleClaim('');
+    setRoleMappingText('');
+    setWorkspaceIdsText('');
+    setAllowedDomainsText('');
+    setAllowedEmailsText('');
+    setScopesText('');
     setRevokeUserId('');
     setStatusJson('');
   });
@@ -330,6 +343,9 @@ export function OidcAdminPanel(props: {
           onChange={(e) => setScopesText(e.target.value)}
         />
       </div>
+      <div className="gv-muted" style={{ fontSize: 11, marginTop: 4 }} data-testid="oidc-allowlist-signout-note">
+        Changing email/domain allowlists or OIDC provider settings signs out existing OIDC sessions.
+      </div>
       <div className="gv-row-between" style={{ gap: 6, marginTop: 6 }}>
         <label className="gv-row" style={{ gap: 4, fontSize: 12 }}>
           <input
@@ -363,8 +379,8 @@ export function OidcAdminPanel(props: {
                 ...(roleClaim.trim() ? { roleClaim: roleClaim.trim() } : {}),
                 ...(parsedRoleMapping ? { roleMapping: parsedRoleMapping } : {}),
                 ...(parsedWorkspaceIds.length > 0 ? { workspaceIds: parsedWorkspaceIds } : {}),
-                ...(parsedDomains.length > 0 ? { allowedEmailDomains: parsedDomains } : {}),
-                ...(parsedEmails.length > 0 ? { allowedEmails: parsedEmails } : {}),
+                allowedEmailDomains: parsedDomains,
+                allowedEmails: parsedEmails,
                 ...(parsedScopes.length > 0 ? { scopes: parsedScopes } : {}),
               }),
               'Saved OIDC SSO configuration',

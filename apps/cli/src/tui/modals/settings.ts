@@ -760,7 +760,7 @@ export function buildThemePickerModal(input: {
     const p = inset(frame.canvas, listX1 + 3, frame.top, frame.r - (listX1 + 3) + 1, Math.max(8, frame.bottom - frame.top + 1), pt.backgroundPanel);
     let y = p.top;
     frame.canvas.gradFg(p.l, y, 'GoodVibes', pt.brand, pt.brandEnd, { bold: true, bg: pt.backgroundPanel });
-    frame.canvas.put(p.l + 10, y, '4.2.2', { fg: pt.textFaint, bg: pt.backgroundPanel });
+    frame.canvas.put(p.l + 10, y, '4.2.3', { fg: pt.textFaint, bg: pt.backgroundPanel });
     y += 2;
     if (y <= p.bottom) {
       const cardW = Math.max(8, p.r - p.l);

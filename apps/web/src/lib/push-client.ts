@@ -75,6 +75,46 @@ export function savePushDeviceId(
   else safeRemoveLocalStorage(key);
 }
 
+/**
+ * Persist non-secret push resubscription metadata (`deviceId`, `endpoint`, same-origin `hostScope`)
+ * to the active Service Worker so background `pushsubscriptionchange` events can re-register with
+ * the same-origin daemon using the browser's HttpOnly session cookie even when no window is open.
+ * Never transmits or persists bearer tokens or secrets.
+ */
+export async function syncPushMetadataToServiceWorker(
+  meta: {
+    readonly deviceId: string;
+    readonly endpoint: string;
+    readonly hostScope: string | null;
+  } | null,
+): Promise<void> {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+    return;
+  }
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const worker = reg.active ?? navigator.serviceWorker.controller;
+    if (!worker || typeof worker.postMessage !== 'function') return;
+    if (!meta) {
+      worker.postMessage({ type: 'goodvibes-push-meta-clear' });
+      return;
+    }
+    const pageOrigin = window.location?.origin;
+    const effectiveScope = meta.hostScope ?? pageOrigin ?? null;
+    if (!pageOrigin || !effectiveScope || effectiveScope !== pageOrigin) {
+      return;
+    }
+    worker.postMessage({
+      type: 'goodvibes-push-meta-sync',
+      deviceId: meta.deviceId,
+      endpoint: meta.endpoint,
+      hostScope: effectiveScope,
+    });
+  } catch {
+    // Best-effort SW metadata sync
+  }
+}
+
 async function unregisterStalePushEndpoints(
   client: GoodVibesClient,
   deviceId: string,
@@ -244,6 +284,7 @@ export async function subscribeDevicePush(
   if (scope) {
     safeSetLocalStorage(PUSH_OWNER_SCOPE_KEY, scope);
   }
+  await syncPushMetadataToServiceWorker({ deviceId, endpoint: sub.endpoint, hostScope: scope });
   await unregisterStalePushEndpoints(client, deviceId, sub.endpoint, [
     priorSubEndpoint,
     !savedDeviceId || savedDeviceId === deviceId ? savedEndpoint : null,
@@ -283,6 +324,7 @@ export async function unsubscribeDevicePush(
     safeRemoveLocalStorage(endpointKey);
     if (ownsBrowserSub) {
       safeRemoveLocalStorage(PUSH_OWNER_SCOPE_KEY);
+      await syncPushMetadataToServiceWorker(null);
     }
     return unsubbed;
   } catch {
@@ -364,6 +406,7 @@ export async function reconcilePushSubscriptionOnOpen(
       if (scope && !safeGetLocalStorage(endpointKey)) {
         safeSetLocalStorage(endpointKey, sub.endpoint);
       }
+      await syncPushMetadataToServiceWorker({ deviceId, endpoint: sub.endpoint, hostScope: scope });
       return 'noop';
     }
 
@@ -377,6 +420,7 @@ export async function reconcilePushSubscriptionOnOpen(
       ...(auth && auth.length >= 8 ? { auth } : {}),
     });
     safeSetLocalStorage(endpointKey, sub.endpoint);
+    await syncPushMetadataToServiceWorker({ deviceId, endpoint: sub.endpoint, hostScope: scope });
     await unregisterStalePushEndpoints(client, deviceId, sub.endpoint, [
       lastEndpoint,
       priorSubEndpoint,
@@ -433,6 +477,7 @@ export async function syncPushSubscriptionChange(
     safeSetLocalStorage(PUSH_OWNER_SCOPE_KEY, scope);
   }
   safeSetLocalStorage(endpointKey, newEndpoint);
+  await syncPushMetadataToServiceWorker({ deviceId, endpoint: newEndpoint, hostScope: scope });
   await unregisterStalePushEndpoints(client, deviceId, newEndpoint, [previousEndpoint]);
   return true;
 }

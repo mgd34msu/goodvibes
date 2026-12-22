@@ -6,7 +6,10 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
   BundleActivationLoader,
+  clampPluginToolRiskClass,
   createBundleCapabilityGuard,
+  derivePluginToolRiskClassFloor,
+  extractPluginToolMetadata,
   installVerifiedBundle,
   PluginRuntimeHost,
   PluginTrustStore,
@@ -289,5 +292,42 @@ describe('Plugin trust confirmation & read-only exec confinement', () => {
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
+  });
+
+  test('derivePluginToolRiskClassFloor and clampPluginToolRiskClass enforce capability-derived risk floors', () => {
+    expect(derivePluginToolRiskClassFloor(undefined)).toBe('read');
+    expect(derivePluginToolRiskClassFloor(['register.tool', 'filesystem.read', 'register.panel'])).toBe('read');
+    expect(derivePluginToolRiskClassFloor(['register.tool', 'filesystem.write'])).toBe('write');
+    expect(derivePluginToolRiskClassFloor(['register.tool', 'network.outbound'])).toBe('network');
+    expect(derivePluginToolRiskClassFloor(['register.tool', 'filesystem.write', 'network.outbound'])).toBe('network');
+    expect(derivePluginToolRiskClassFloor(['register.tool', 'shell.exec'])).toBe('exec');
+    expect(derivePluginToolRiskClassFloor(['register.tool', 'filesystem.write', 'network.outbound', 'shell.exec'])).toBe('exec');
+
+    // Lower declared riskClass is elevated to the capability floor
+    expect(clampPluginToolRiskClass('read', ['filesystem.write'])).toBe('write');
+    expect(clampPluginToolRiskClass('read', ['network.outbound'])).toBe('network');
+    expect(clampPluginToolRiskClass('write', ['network.outbound'])).toBe('network');
+    expect(clampPluginToolRiskClass('read', ['shell.exec'])).toBe('exec');
+    expect(clampPluginToolRiskClass('write', ['shell.exec'])).toBe('exec');
+    expect(clampPluginToolRiskClass('network', ['shell.exec'])).toBe('exec');
+
+    // Equal or higher declared riskClass is preserved
+    expect(clampPluginToolRiskClass('read', ['register.tool', 'filesystem.read'])).toBe('read');
+    expect(clampPluginToolRiskClass('write', ['register.tool'])).toBe('write');
+    expect(clampPluginToolRiskClass('admin', ['shell.exec'])).toBe('admin');
+
+    // extractPluginToolMetadata enforces capability floor when grantedCapabilities are supplied
+    expect(
+      extractPluginToolMetadata({ riskClass: 'read', type: 'object' }, undefined, ['filesystem.write']).riskClass,
+    ).toBe('write');
+    expect(
+      extractPluginToolMetadata({ riskClass: 'read', type: 'object' }, undefined, ['shell.exec']).riskClass,
+    ).toBe('exec');
+    expect(
+      extractPluginToolMetadata({ type: 'object' }, undefined, ['network.outbound']).riskClass,
+    ).toBe('network');
+    expect(
+      extractPluginToolMetadata({ riskClass: 'admin', type: 'object' }, undefined, ['shell.exec']).riskClass,
+    ).toBe('admin');
   });
 });

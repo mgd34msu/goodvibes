@@ -388,6 +388,25 @@ function waitWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<boo
   });
 }
 
+async function waitForProcessesToExit(
+  procs: readonly TrackedProcess[],
+  timeoutMs: number,
+): Promise<void> {
+  if (procs.length === 0 || !procs.some((p) => isSameProcessAlive(p))) {
+    return;
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise<void>((resolveTick) => {
+      const t = setTimeout(resolveTick, 10);
+      unrefTimer(t);
+    });
+    if (!procs.some((p) => isSameProcessAlive(p))) {
+      return;
+    }
+  }
+}
+
 export class PtyManager {
   private readonly sessions = new Map<string, ActivePty>();
   private readonly killing = new Map<string, KillingPtyEntry>();
@@ -966,6 +985,7 @@ export class PtyManager {
               const finalOrphans = [...orphanMap.values()];
               if (finalOrphans.some((o) => isSameProcessAlive(o))) {
                 signalTrackedProcesses(finalOrphans, 'SIGKILL');
+                await waitForProcessesToExit(finalOrphans, 250);
               }
             })().catch(() => {});
             this.exitingCleanups.add(orphanCleanup);
@@ -1204,6 +1224,9 @@ export class PtyManager {
         if (rootAliveAfter) {
           await waitWithTimeout(entry.proc.exited.catch(() => 0), KILL_HARD_WAIT_MS);
         }
+        if (allTracked.length > 0) {
+          await waitForProcessesToExit(allTracked, 250);
+        }
         // Final straggler sweep in case a child forked during SIGKILL dispatch
         if (
           !isLinuxRootPidRecycled(rootPid, entry.rootStartTime)
@@ -1215,6 +1238,7 @@ export class PtyManager {
             .filter((p) => isSameProcessAlive(p));
           if (stragglers.length > 0) {
             signalTrackedProcesses(stragglers, 'SIGKILL');
+            await waitForProcessesToExit(stragglers, 250);
           }
         }
       }

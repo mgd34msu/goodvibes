@@ -357,11 +357,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist-desktop
-          APPIMAGE_SRC="$(find apps/desktop/src-tauri/target/release/bundle/appimage -maxdepth 2 -type f -name '*.AppImage' | head -n 1)"
-          DEB_SRC="$(find apps/desktop/src-tauri/target/release/bundle/deb -maxdepth 2 -type f -name '*.deb' | head -n 1)"
+          APPIMAGE_SRC="$(find apps/desktop/src-tauri/target/release/bundle/appimage -maxdepth 1 -type f -name 'GoodVibes_*.AppImage' | head -n 1)"
+          DEB_SRC="$(find apps/desktop/src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name 'GoodVibes_*.deb' | head -n 1)"
           test -n "${APPIMAGE_SRC}" && test -s "${APPIMAGE_SRC}"
           test -n "${DEB_SRC}" && test -s "${DEB_SRC}"
-          # Verify goodvibes-daemon sidecar is bundled inside both .deb and .AppImage
+          # Verify both goodvibes-desktop and goodvibes-daemon sidecar are bundled inside .deb and .AppImage
+          dpkg-deb -c "${DEB_SRC}" | grep -E '/goodvibes-desktop$'
           dpkg-deb -c "${DEB_SRC}" | grep -E '/goodvibes-daemon$'
           CHECK_DIR="$(mktemp -d)"
           trap 'rm -rf "${CHECK_DIR}"' EXIT
@@ -369,6 +370,7 @@ jobs:
           chmod 0755 "${CHECK_DIR}/check.AppImage"
           (cd "${CHECK_DIR}" && env -u APPIMAGE_EXTRACT_AND_RUN ./check.AppImage --appimage-extract >/dev/null)
           ls -lh "${CHECK_DIR}/squashfs-root/usr/bin/"
+          test -x "${CHECK_DIR}/squashfs-root/usr/bin/goodvibes-desktop"
           test -x "${CHECK_DIR}/squashfs-root/usr/bin/goodvibes-daemon"
           cp "${APPIMAGE_SRC}" "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.AppImage"
           chmod 0755 "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.AppImage"
@@ -381,14 +383,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist-desktop
-          DMG_SRC="$(find apps/desktop/src-tauri/target/release/bundle/dmg -maxdepth 2 -type f -name '*.dmg' | head -n 1)"
+          DMG_SRC="$(find apps/desktop/src-tauri/target/release/bundle/dmg -maxdepth 1 -type f -name 'GoodVibes_*.dmg' | head -n 1)"
           test -n "${DMG_SRC}" && test -s "${DMG_SRC}"
-          # Verify goodvibes-daemon sidecar is bundled inside the macOS .app inside the .dmg
+          # Verify both goodvibes-desktop and goodvibes-daemon sidecar are bundled inside the macOS .app inside the .dmg
           MOUNT_DIR="$(mktemp -d)"
           trap 'hdiutil detach "${MOUNT_DIR}" -force >/dev/null 2>&1 || true; rm -rf "${MOUNT_DIR}"' EXIT
           hdiutil attach "${DMG_SRC}" -nobrowse -readonly -mountpoint "${MOUNT_DIR}" >/dev/null
-          APP_BUNDLE="$(find "${MOUNT_DIR}" -maxdepth 2 -type d -name '*.app' | head -n 1)"
-          test -n "${APP_BUNDLE}" && test -x "${APP_BUNDLE}/Contents/MacOS/goodvibes-daemon"
+          APP_BUNDLE="$(find "${MOUNT_DIR}" -maxdepth 2 -type d -name 'GoodVibes*.app' | head -n 1)"
+          test -n "${APP_BUNDLE}" && test -x "${APP_BUNDLE}/Contents/MacOS/goodvibes-desktop" && test -x "${APP_BUNDLE}/Contents/MacOS/goodvibes-daemon"
           hdiutil detach "${MOUNT_DIR}" -force >/dev/null
           cp "${DMG_SRC}" "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.dmg"
           ls -lh dist-desktop/

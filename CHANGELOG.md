@@ -8,6 +8,35 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [4.2.6] - 2026-12-22
+
+Patch release raising and surfacing the built-in agent's tool-call round limit, wiring CLI `/compact` to in-place structured compaction, making external-agent network-isolation approvals honest across all surfaces, preserving and auto-reconnecting offline MCP servers across daemon restarts, bundling `goodvibes-daemon` inside desktop installers, swapping `@goodvibes/plugin-sdk` during auto-updates, fixing supervisor detection and workflow `--wait` timeouts, and eliminating git SHA false positives in card redaction.
+
+### Added
+
+- **Configurable Built-In Agent Max Tool Rounds (`packages/driver-core`, `packages/driver-native`, `apps/daemon`, `apps/web`, `apps/cli`)**:
+  - Raised the default native driver `maxToolRounds` from `24` to `200`, added a live `agent.maxToolRounds` setting (`0` = unlimited, `1–1000`) editable in WebUI Settings and the CLI/TUI Settings modal without restarting the daemon, and surfaced an explicit limit-reached notice (`hitToolRoundLimit`) instead of silently reporting a truncated run as completed.
+- **Offline MCP Server Visibility & Automatic Background Reconnection (`apps/daemon`, `apps/web`, `apps/cli`)**:
+  - Persisted MCP servers that fail to connect at daemon startup are no longer silently dropped: the daemon logs a warning, tracks `reconnecting`/`offline` status and `lastError`, surfaces them in `mcp.servers.list` across WebUI (`PlacesView`), CLI (`goodvibes mcp list`, `/mcp`), and TUI, schedules bounded exponential-backoff background retries (`5s -> 60s`), and exposes `mcp.servers.reconnect` (`goodvibes mcp reconnect <id>`, `/mcp reconnect <id>`, WebUI Reconnect button, TUI Enter).
+- **Bundled Daemon Sidecar Inside Desktop Installers (`.github/workflows/release.yml`, `apps/desktop`)**:
+  - Packaged `goodvibes-daemon` as a Tauri `externalBin` sidecar inside Linux (`.AppImage`, `.deb`) and macOS (`.dmg`) desktop install images so standalone desktop installs can start and connect to a local daemon out of the box, with CI bundle verification checks and `~/.goodvibes/v4/runtime` candidate discovery in `daemon.rs`.
+
+### Fixed
+
+- **CLI `/compact` In-Place Structured Compaction (`apps/cli`, `apps/daemon`)**:
+  - Replaced `/compact`'s ad-hoc new-session 12-message/180-char truncation with the daemon's real `session.compact` RPC (saving a restorable pre-compaction snapshot) and added optional `focus` instruction support to `session.compact`.
+- **Honest External-Agent Network Approval UI (`packages/contracts`, `packages/kernel`, `apps/daemon`, `apps/web`, `apps/cli`)**:
+  - Restricted `networkIsolated: true` and the **"Approve Once (Offline)" / "Approve Once (With Network)"** controls strictly to sessions where GoodVibes actually enforces per-command network isolation (`native` driver with OS containment active), and added `networkIsolationUnavailable: true` with an explicit warning and honest **Approve Once / Deny** controls across WebUI (`ChatView`, `WorkView`) and TUI for external agents and unconfined host execution.
+- **Accurate Supervisor Detection, `goodvibes daemon` Self-Relaunch & Auto-Updater `sdk/` Swap (`apps/daemon`, `apps/cli`)**:
+  - Stopped trusting inherited `INVOCATION_ID` / `NOTIFY_SOCKET` / GUI terminal `XPC_SERVICE_NAME`; `isDaemonSupervised` now verifies `GOODVIBES_SUPERVISED=1`, `SYSTEMD_EXEC_PID === String(pid)` on Linux, or `XPC_SERVICE_NAME === 'dev.goodvibes.daemon'` on macOS, strips inherited supervisor env vars on detached spawns, and updates `goodvibes daemon` to cleanly self-relaunch when unsupervised.
+  - Updated `archive-extract.ts` and `DaemonAutoUpdater` to extract and atomically swap `sdk/` (preserving `sdk.previous`) alongside `web-dist/` during self-updates.
+- **Long-Running Workflow CLI/TUI Execution (`apps/cli`, `scripts/`)**:
+  - Updated `goodvibes workflows run --wait`, `/workflows run --wait`, and the TUI Workflows Inspector to start via `workflows.start` and poll `workflows.runDetail` without hitting the 30-second default RPC timeout.
+- **Git SHA-1/SHA-256 False-Positive Card Redaction (`packages/redaction`)**:
+  - Excluded canonical mixed-hex SHA-1/SHA-256/SHA-512 digests from payment-card Luhn matching so clean git commits and handoff bundles never randomly fail closed with `HandoffSecretDetectedError`.
+
+---
+
 ## [4.2.5] - 2026-12-22
 
 Patch release adding governed payment agent tools, 3-way passkey step-up scoping, persistent channel listener settings, one-time workspace folder trust, non-breaking `protocolVersion: 1`, unsupervised auto-update self-relaunch, packaged Tauri v2 desktop install images (`.AppImage`/`.deb`/`.dmg`), distributable `@goodvibes/plugin-sdk` release packaging, full owner UI wiring, and bidirectional RPC checks in CI.

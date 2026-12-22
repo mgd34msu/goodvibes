@@ -462,9 +462,17 @@ describe('regressions', () => {
       observedCustomHeaders.length = 0;
       const d2 = await startDaemon({ host: '127.0.0.1', port: 0, dataDir, dbPath });
       try {
-        const listedBefore = await callRpc<{ servers: Array<{ id: string }> }>(d2.url, d2.token, 'mcp.servers.list');
-        expect(listedBefore.result?.servers.map((s) => s.id)).not.toContain('offline-http');
-        expect(listedBefore.result?.servers.map((s) => s.id)).not.toContain('offline-stdio');
+        const listedBefore = await callRpc<{
+          servers: Array<{ id: string; status: string; toolCount: number; lastError?: string }>;
+        }>(d2.url, d2.token, 'mcp.servers.list');
+        const offlineHttpBefore = listedBefore.result?.servers.find((s) => s.id === 'offline-http');
+        const offlineStdioBefore = listedBefore.result?.servers.find((s) => s.id === 'offline-stdio');
+        expect(offlineHttpBefore?.status).toBe('reconnecting');
+        expect(offlineHttpBefore?.toolCount).toBe(0);
+        expect(offlineHttpBefore?.lastError).toBeTruthy();
+        expect(offlineStdioBefore?.status).toBe('reconnecting');
+        expect(offlineStdioBefore?.toolCount).toBe(0);
+        expect(offlineStdioBefore?.lastError).toBeTruthy();
 
         // Bring both endpoints back online before calling replace:true
         mcpHttpOnline = true;

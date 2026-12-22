@@ -38,15 +38,15 @@ function makeCtx(client: GoodVibesClient, output: string[]): SlashCommandContext
 }
 
 describe('/workflows slash command non-blocking start and --wait flag', () => {
-  test('/workflows run defaults to non-blocking workflows.start and supports optional --wait for blocking workflows.run', async () => {
+  test('/workflows run defaults to non-blocking workflows.start and --wait polls workflows.runDetail without blocking RPC timeout', async () => {
     const calls: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [];
     const client = new StubCliClient(async (method, params) => {
       calls.push({ method, params });
       if (method === 'workflows.start') {
         return { runId: 'wfrun_start_1', workflowId: params['workflowId'], status: 'running' };
       }
-      if (method === 'workflows.run') {
-        return { runId: 'wfrun_wait_2', workflowId: params['workflowId'], status: 'completed' };
+      if (method === 'workflows.runDetail') {
+        return { runId: String(params['runId']), workflowId: 'release-check', status: 'completed' };
       }
       return {};
     });
@@ -60,21 +60,23 @@ describe('/workflows slash command non-blocking start and --wait flag', () => {
     expect(calls[0]).toEqual({ method: 'workflows.start', params: { workflowId: 'release-check' } });
     expect(out1.join('')).toContain('Started workflow run wfrun_start_1 [running]');
 
-    // 2. `/workflows run <id> --wait` uses blocking workflows.run
+    // 2. `/workflows run <id> --wait` calls workflows.start + workflows.runDetail (never blocking workflows.run)
     const out2: string[] = [];
     await wfCmd.run(['run', 'release-check', '--wait'], makeCtx(client, out2));
-    expect(calls[1]).toEqual({ method: 'workflows.run', params: { workflowId: 'release-check' } });
-    expect(out2.join('')).toContain('Workflow run wfrun_wait_2: completed');
+    expect(calls.some((c) => c.method === 'workflows.run')).toBe(false);
+    expect(calls.some((c) => c.method === 'workflows.runDetail' && c.params['runId'] === 'wfrun_start_1')).toBe(true);
+    expect(out2.join('')).toContain('Workflow run wfrun_start_1: completed');
 
     // 3. `/workflows run --wait <id>` also works
     const out3: string[] = [];
     await wfCmd.run(['run', '--wait', 'release-check'], makeCtx(client, out3));
-    expect(calls[2]).toEqual({ method: 'workflows.run', params: { workflowId: 'release-check' } });
+    expect(out3.join('')).toContain('Workflow run wfrun_start_1: completed');
 
     // 4. `/workflows run` with no workflow ID prints usage and makes no RPC call
+    const callsBeforeUsage = calls.length;
     const out4: string[] = [];
     await wfCmd.run(['run'], makeCtx(client, out4));
-    expect(calls.length).toBe(3);
+    expect(calls.length).toBe(callsBeforeUsage);
     expect(out4.join('')).toContain('Usage: /workflows run <id> [--wait]');
   });
 });

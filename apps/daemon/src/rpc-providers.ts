@@ -338,33 +338,116 @@ export function registerProviderRpcs(
   ctx.registerRpc({
     method: 'mcp.servers.list',
     riskClass: 'read',
-    description: 'List connected out-of-process MCP servers and their pinned tool digests',
+    description: 'List connected and persisted offline/reconnecting out-of-process MCP servers and their pinned tool digests',
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const secretValues = daemon.secretValuesProvider();
-      return {
-        servers: [...mcpClients.entries()].map(([id, entry]) => {
-          let target = '';
-          if (entry.client.config.url) {
-            try {
-              const u = new URL(entry.client.config.url);
-              target = redactLocalText(`${u.origin}${u.pathname}`, secretValues);
-            } catch {
-              target = redactLocalText(entry.client.config.url, secretValues);
-            }
-          } else if (entry.client.config.command && entry.client.config.command.length > 0) {
-            target = redactLocalText(entry.client.config.command.join(' '), secretValues);
+      const formatRedactedTarget = (
+        url: string | null | undefined,
+        command: readonly string[] | null | undefined,
+      ): string => {
+        if (url) {
+          try {
+            const u = new URL(url);
+            return redactLocalText(`${u.origin}${u.pathname}`, secretValues);
+          } catch {
+            return redactLocalText(url, secretValues);
           }
-          return {
-            id,
-            transport: entry.client.config.transport ?? (entry.client.config.url ? 'http' : 'stdio'),
-            target,
-            toolCount: entry.toolNames.length,
-            tools: entry.toolNames,
-            digest: entry.client.getToolsDigest(),
-          };
-        }),
+        }
+        if (command && command.length > 0) {
+          return redactLocalText(command.join(' '), secretValues);
+        }
+        return '';
       };
+
+      const servers: Array<{
+        readonly id: string;
+        readonly transport: 'stdio' | 'http' | 'sse';
+        readonly target: string;
+        readonly status: 'connected' | 'reconnecting' | 'offline';
+        readonly lastError?: string | undefined;
+        readonly lastAttemptAt?: number | undefined;
+        readonly nextRetryAt?: number | undefined;
+        readonly attemptCount: number;
+        readonly toolCount: number;
+        readonly tools: readonly string[];
+        readonly digest: string;
+      }> = [];
+
+      for (const [id, entry] of mcpClients.entries()) {
+        const connState = daemon.mcpServerStates?.get(id);
+        servers.push({
+          id,
+          transport: entry.client.config.transport ?? (entry.client.config.url ? 'http' : 'stdio'),
+          target: formatRedactedTarget(entry.client.config.url, entry.client.config.command),
+          status: 'connected',
+          ...(connState?.lastAttemptAt !== undefined ? { lastAttemptAt: connState.lastAttemptAt } : {}),
+          attemptCount: 0,
+          toolCount: entry.toolNames.length,
+          tools: entry.toolNames,
+          digest: entry.client.getToolsDigest() ?? '',
+        });
+      }
+
+      if (sink.db && !sink.isClosed()) {
+        let persistedRows: Array<{
+          readonly id: string;
+          readonly transport: string;
+          readonly command_json: string | null;
+          readonly url: string | null;
+          readonly expected_digest: string | null;
+        }> = [];
+        try {
+          persistedRows = sink.db
+            .query<
+              {
+                id: string;
+                transport: string;
+                command_json: string | null;
+                url: string | null;
+                expected_digest: string | null;
+              },
+              []
+            >('SELECT id, transport, command_json, url, expected_digest FROM mcp_servers')
+            .all();
+        } catch {
+          persistedRows = [];
+        }
+        for (const row of persistedRows) {
+          if (mcpClients.has(row.id)) continue;
+          let cmd: string[] | undefined;
+          if (row.command_json) {
+            try {
+              const parsedCmd = JSON.parse(row.command_json) as unknown;
+              if (Array.isArray(parsedCmd)) {
+                cmd = parsedCmd.filter((item): item is string => typeof item === 'string');
+              }
+            } catch {
+              // ignore malformed stored command JSON
+            }
+          }
+          const connState = daemon.mcpServerStates?.get(row.id);
+          const status: 'reconnecting' | 'offline' =
+            connState?.status === 'reconnecting' ? 'reconnecting' : 'offline';
+          const transport: 'stdio' | 'http' | 'sse' =
+            row.transport === 'sse' ? 'sse' : row.transport === 'http' ? 'http' : 'stdio';
+          servers.push({
+            id: row.id,
+            transport,
+            target: formatRedactedTarget(row.url, cmd),
+            status,
+            ...(connState?.lastError !== undefined ? { lastError: connState.lastError } : {}),
+            ...(connState?.lastAttemptAt !== undefined ? { lastAttemptAt: connState.lastAttemptAt } : {}),
+            ...(connState?.nextRetryAt !== undefined ? { nextRetryAt: connState.nextRetryAt } : {}),
+            attemptCount: connState?.attemptCount ?? 0,
+            toolCount: 0,
+            tools: [],
+            digest: row.expected_digest ?? '',
+          });
+        }
+      }
+
+      return { servers };
     },
   });
 
@@ -483,6 +566,14 @@ export function registerProviderRpcs(
   });
 
   ctx.registerRpc({
+    method: 'mcp.servers.reconnect',
+    riskClass: 'admin',
+    description: 'Reconnect a persisted or offline out-of-process MCP server on demand',
+    inputSchema: z.object({ id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/) }),
+    handler: async (p) => daemon.reconnectMcpServer(p.id),
+  });
+
+  ctx.registerRpc({
     method: 'mcp.servers.remove',
     riskClass: 'admin',
     description: 'Disconnect an MCP server, remove persisted config & secrets, and unregister its tools',
@@ -491,6 +582,8 @@ export function registerProviderRpcs(
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
         throw new Error('Daemon shutting down');
       }
+      daemon.cancelMcpReconnect?.(p.id);
+      daemon.mcpServerStates?.delete(p.id);
       for (const [st, flow] of [...pendingMcpOAuthFlows.entries()]) {
         if (flow.serverId === p.id) pendingMcpOAuthFlows.delete(st);
       }

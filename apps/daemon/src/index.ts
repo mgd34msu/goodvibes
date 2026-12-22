@@ -12,20 +12,55 @@ export interface ResolveDaemonWebDistDirOptions {
 }
 
 /**
- * Determine whether the current daemon process is running under an OS service supervisor
+ * Environment variables set by OS service managers (`systemd` / `launchd`) that must be
+ * stripped when spawning an unsupervised child daemon from a CLI or relaunching detached.
+ */
+export const INHERITED_SUPERVISOR_ENV_KEYS = [
+  'GOODVIBES_SUPERVISED',
+  'INVOCATION_ID',
+  'NOTIFY_SOCKET',
+  'SYSTEMD_EXEC_PID',
+  'XPC_SERVICE_NAME',
+] as const;
+
+/**
+ * Return a copy of `env` with inherited service-supervisor markers stripped so a CLI-spawned
+ * or self-relaunched daemon is never misclassified as supervised.
+ */
+export function stripInheritedSupervisorEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): NodeJS.ProcessEnv {
+  const blocked = new Set<string>(INHERITED_SUPERVISOR_ENV_KEYS);
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined && !blocked.has(k)) {
+      clean[k] = v;
+    }
+  }
+  return clean;
+}
+
+/**
+ * Determine whether THIS exact daemon process is running under an OS service supervisor
  * (`systemd`, `launchd`, or explicit `GOODVIBES_SUPERVISED=1`) that will automatically
  * relaunch it on `EX_TEMPFAIL` (75).
+ *
+ * Never trusts inherited `INVOCATION_ID` or `NOTIFY_SOCKET` alone (which leak from
+ * systemd-managed terminals/desktop sessions into CLI-started daemons); requires either
+ * `GOODVIBES_SUPERVISED=1`, `SYSTEMD_EXEC_PID === String(pid)`, or macOS launchd's exact
+ * `dev.goodvibes.daemon` `XPC_SERVICE_NAME`.
  */
 export function isDaemonSupervised(
   env: Readonly<Record<string, string | undefined>> = process.env,
   platform: NodeJS.Platform = process.platform,
+  pid: number = process.pid,
 ): boolean {
   if (env['GOODVIBES_SUPERVISED'] === '1') return true;
-  if (Boolean(env['INVOCATION_ID']?.trim())) return true;
-  if (Boolean(env['NOTIFY_SOCKET']?.trim())) return true;
+  const systemdExecPid = env['SYSTEMD_EXEC_PID']?.trim();
+  if (systemdExecPid && systemdExecPid === String(pid)) return true;
   if (platform === 'darwin') {
     const xpcName = env['XPC_SERVICE_NAME']?.trim();
-    if (Boolean(xpcName) && xpcName !== '0') return true;
+    if (xpcName === 'dev.goodvibes.daemon') return true;
   }
   return false;
 }
@@ -64,10 +99,7 @@ export function relaunchDaemonDetached(opts?: RelaunchDaemonDetachedOptions): Re
   if (!executable || !executable.trim()) {
     return { ok: false, reason: 'Daemon executable path is empty' };
   }
-  const cleanEnv: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(envSource)) {
-    if (v !== undefined) cleanEnv[k] = v;
-  }
+  const cleanEnv = stripInheritedSupervisorEnv(envSource);
   try {
     const child = spawnFn(executable, args, {
       detached: true,

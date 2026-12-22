@@ -1239,6 +1239,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
             goodvibesHomes: [dataDir],
             sandboxed: hasOsContainment(),
+            canIsolateNetwork: hasOsContainment(),
             autonomous: isAutonomousSession(ctx.sessionId),
             signal: ctx.signal,
           });
@@ -2190,6 +2191,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
               goodvibesHomes: [dataDir],
               sandboxed: hasOsContainment(),
+              canIsolateNetwork: driver.id === 'native' && hasOsContainment(),
               autonomous: isTurnAutonomous,
               signal: effectiveSignal,
             });
@@ -2777,6 +2779,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(wfOwnerEmail ? { ownerAddresses: [wfOwnerEmail] } : {}),
       goodvibesHomes: [dataDir],
       sandboxed: hasOsContainment(),
+      canIsolateNetwork: hasOsContainment(),
       autonomous: isAutonomousSession(sess.id),
       signal: combinedSignal,
     });

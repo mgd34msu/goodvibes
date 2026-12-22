@@ -781,6 +781,16 @@ export class DaemonAutoUpdater {
             oldPreviousBackupPath: join(binDir, `.web-dist.prev-bak.${txNonce}`),
           });
         }
+        if (staged.sdkDir) {
+          const liveSdk = join(binDir, 'sdk');
+          swapPlan.push({
+            kind: 'dir',
+            stagedPath: staged.sdkDir,
+            livePath: liveSdk,
+            previousPath: `${liveSdk}.previous`,
+            oldPreviousBackupPath: join(binDir, `.sdk.prev-bak.${txNonce}`),
+          });
+        }
 
         // Pre-flight check: refuse symlinks (including dangling symlinks) or mismatched types before mutating disk
         const lstatOrNull = (targetPath: string): ReturnType<typeof lstatSync> | null => {

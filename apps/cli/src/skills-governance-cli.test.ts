@@ -232,7 +232,7 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
         client,
         cwd: dir,
         dataDir: dir,
-        cliVersion: '4.2.5-test',
+        cliVersion: '4.2.6-test',
         initialSession: sess,
         initialAgentPaneOpen: false,
         initialThemeId: 'goodvibes-dark',

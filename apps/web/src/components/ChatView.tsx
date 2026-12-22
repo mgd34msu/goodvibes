@@ -1736,6 +1736,14 @@ export function ChatView(props: {
                     </div>
                   </div>
                 )}
+                {!app.networkIsolated && app.networkIsolationUnavailable && (
+                  <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>
+                    <strong>External agent / unconfined host — GoodVibes cannot isolate network for this command</strong>
+                    {app.detectedDestinations && app.detectedDestinations.length > 0 && (
+                      <span> · Destinations: {app.detectedDestinations.join(', ')}</span>
+                    )}
+                  </div>
+                )}
                 <div className="gv-row-wrap">
                   {app.networkIsolated && (
                     <button

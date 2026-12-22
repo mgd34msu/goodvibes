@@ -13,6 +13,46 @@ import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
+const TERMINAL_WORKFLOW_RUN_STATUSES: ReadonlySet<string> = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+]);
+
+export interface WorkflowRunWaitResult {
+  readonly runId: string;
+  readonly status: string;
+  readonly [key: string]: unknown;
+}
+
+/**
+ * Wait for a workflow run started via `workflows.start` to reach a terminal state
+ * (`completed`, `failed`, or `cancelled`) by polling `workflows.runDetail` without
+ * hitting the 30-second single-RPC timeout on long-running agent workflows.
+ */
+export async function waitForWorkflowRunCompletion(
+  client: GoodVibesClient,
+  runId: string,
+  initial?: Partial<WorkflowRunWaitResult>,
+  options?: { readonly pollIntervalMs?: number | undefined },
+): Promise<WorkflowRunWaitResult> {
+  const initialStatus = typeof initial?.status === 'string' ? initial.status : '';
+  if (TERMINAL_WORKFLOW_RUN_STATUSES.has(initialStatus)) {
+    return { ...(initial ?? {}), runId, status: initialStatus };
+  }
+  const pollIntervalMs = Math.max(10, Math.floor(options?.pollIntervalMs ?? 250));
+  while (true) {
+    const detail = await client.call<WorkflowRunWaitResult>('workflows.runDetail', { runId });
+    const status = typeof detail?.status === 'string' ? detail.status : '';
+    if (TERMINAL_WORKFLOW_RUN_STATUSES.has(status)) {
+      return { ...detail, runId: typeof detail.runId === 'string' ? detail.runId : runId, status };
+    }
+    await new Promise<void>((resolveWait) => {
+      unrefTimer(setTimeout(resolveWait, pollIntervalMs));
+    });
+  }
+}
+
 function escapeXml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -1178,8 +1218,18 @@ export async function handleExtendedSubcommand(input: {
       if (!workflowId) {
         return emitUsageError('Usage: goodvibes workflows run <workflowId> [--wait]', output, out, errOut);
       }
-      const rpcMethod = waitMode ? 'workflows.run' : 'workflows.start';
-      printVal(await ensureModuleRpc(client, 'mod-workflows', rpcMethod, { workflowId }));
+      const started = await ensureModuleRpc<{ readonly runId?: string; readonly status?: string; readonly [k: string]: unknown }>(
+        client,
+        'mod-workflows',
+        'workflows.start',
+        { workflowId },
+      );
+      if (!waitMode || !started?.runId) {
+        printVal(started);
+        return 0;
+      }
+      const finalRun = await waitForWorkflowRunCompletion(client, started.runId, started);
+      printVal(finalRun);
       return 0;
     }
     if (act === 'runs') {

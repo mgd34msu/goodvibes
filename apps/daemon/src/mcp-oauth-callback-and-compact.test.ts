@@ -172,4 +172,219 @@ describe('MCP OAuth callback route (/api/mcp/oauth/callback) & context.autoCompa
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('session.compact preserves structured compaction + snapshot restore, incorporates optional focus instructions, and reports already-compact sessions cleanly', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-daemon-compact-focus-'));
+    const daemon = await startDaemon({
+      port: 0,
+      dataDir: dir,
+      dbPath: ':memory:',
+      writeDiscoveryFile: false,
+      managedPolicy: null,
+    });
+
+    try {
+      const proj = daemon.engine.upsertProject({ name: 'CompactFocusProj', path: dir });
+      const sess = daemon.engine.createSession({ projectId: proj.id, title: 'Compact Focus Session' });
+      const now = Date.now();
+
+      // Seed 6 turns (12 messages) with substantive text so structured compaction compresses older turns
+      for (let i = 0; i < 6; i += 1) {
+        daemon.sink.commit([
+          {
+            sessionId: sess.id,
+            event: {
+              type: 'message.upserted',
+              message: {
+                id: `cf_u_${i}`,
+                sessionId: sess.id,
+                role: 'user',
+                content: `Turn ${i}: investigate database migration step ${i} ${'alpha '.repeat(120)}`,
+                deliveryState: 'sent',
+                createdAt: now + i * 2,
+                updatedAt: now + i * 2,
+              },
+            },
+          },
+          {
+            sessionId: sess.id,
+            event: {
+              type: 'message.upserted',
+              message: {
+                id: `cf_a_${i}`,
+                sessionId: sess.id,
+                role: 'assistant',
+                content: `Completed analysis for step ${i} in src/migrate_${i}.ts ${'beta '.repeat(120)}`,
+                deliveryState: 'sent',
+                createdAt: now + i * 2 + 1,
+                updatedAt: now + i * 2 + 1,
+              },
+            },
+          },
+        ]);
+      }
+
+      // Reject overly long focus (> 4000 chars)
+      const tooLongRes = await callRpc(daemon.url, daemon.token, 'session.compact', {
+        sessionId: sess.id,
+        focus: 'f'.repeat(4001),
+      });
+      expect(tooLongRes.ok).toBe(false);
+
+      // Compact with focus instructions
+      const focusPrompt = 'Keep PostgreSQL rollback instructions and API auth header invariants';
+      const cmpRes = await callRpc<{
+        readonly ok: boolean;
+        readonly messagesBefore: number;
+        readonly messagesAfter: number;
+        readonly compacted: boolean;
+        readonly strategy: string;
+        readonly snapshotId?: string | undefined;
+      }>(daemon.url, daemon.token, 'session.compact', {
+        sessionId: sess.id,
+        maxChars: 3500,
+        focus: `  ${focusPrompt}  `,
+      });
+      expect(cmpRes.ok).toBe(true);
+      expect(cmpRes.result?.compacted).toBe(true);
+      expect(cmpRes.result?.messagesBefore).toBe(12);
+      expect(cmpRes.result?.messagesAfter).toBeLessThan(12);
+      expect(typeof cmpRes.result?.snapshotId).toBe('string');
+      expect(cmpRes.result!.snapshotId!.length).toBeGreaterThan(0);
+
+      // Persisted compacted transcript includes structured handoff and [Compaction Focus]
+      const compactedMsgs = daemon.sink.listMessages(sess.id);
+      expect(compactedMsgs.length).toBeLessThan(12);
+      expect(compactedMsgs.some((m) => m.content.includes(`[Compaction Focus]: ${focusPrompt}`))).toBe(true);
+
+      // Snapshot is listed and restores the full original 12-message transcript
+      const snapsRes = await callRpc<{
+        readonly snapshots: readonly { readonly snapshotId: string; readonly messagesBefore: number }[];
+      }>(daemon.url, daemon.token, 'compaction.snapshots', { sessionId: sess.id });
+      expect(snapsRes.ok).toBe(true);
+      expect(snapsRes.result?.snapshots.some((s) => s.snapshotId === cmpRes.result?.snapshotId)).toBe(true);
+
+      const restoreRes = await callRpc<{ readonly ok: boolean; readonly restoredMessages: number }>(
+        daemon.url,
+        daemon.token,
+        'compaction.restore',
+        { sessionId: sess.id, snapshotRef: cmpRes.result!.snapshotId! },
+      );
+      expect(restoreRes.ok).toBe(true);
+      expect(daemon.sink.listMessages(sess.id).length).toBe(12);
+
+      // Non-native fallback path also preserves [Compaction Focus] when compacting
+      const fallbackSess = daemon.engine.createSession({
+        projectId: proj.id,
+        title: 'Fallback Compact Session',
+        driverId: 'codex',
+      });
+      for (let i = 0; i < 6; i += 1) {
+        daemon.sink.commit([
+          {
+            sessionId: fallbackSess.id,
+            event: {
+              type: 'message.upserted',
+              message: {
+                id: `fb_u_${i}`,
+                sessionId: fallbackSess.id,
+                role: 'user',
+                content: `Fallback user turn ${i} ${'gamma '.repeat(120)}`,
+                deliveryState: 'sent',
+                createdAt: now + 100 + i * 2,
+                updatedAt: now + 100 + i * 2,
+              },
+            },
+          },
+          {
+            sessionId: fallbackSess.id,
+            event: {
+              type: 'message.upserted',
+              message: {
+                id: `fb_a_${i}`,
+                sessionId: fallbackSess.id,
+                role: 'assistant',
+                content: `Fallback assistant turn ${i} ${'delta '.repeat(120)}`,
+                deliveryState: 'sent',
+                createdAt: now + 100 + i * 2 + 1,
+                updatedAt: now + 100 + i * 2 + 1,
+              },
+            },
+          },
+        ]);
+      }
+      const fbCompact = await callRpc<{
+        readonly ok: boolean;
+        readonly messagesBefore: number;
+        readonly messagesAfter: number;
+        readonly compacted: boolean;
+        readonly snapshotId?: string | undefined;
+      }>(daemon.url, daemon.token, 'session.compact', {
+        sessionId: fallbackSess.id,
+        maxChars: 2000,
+        focus: 'Track fallback driver state',
+      });
+      expect(fbCompact.ok).toBe(true);
+      expect(fbCompact.result?.compacted).toBe(true);
+      expect(fbCompact.result?.messagesBefore).toBe(12);
+      expect(fbCompact.result?.messagesAfter).toBeLessThan(12);
+      expect(typeof fbCompact.result?.snapshotId).toBe('string');
+      expect(
+        daemon.sink.listMessages(fallbackSess.id).some((m) => m.content.includes('[Compaction Focus]: Track fallback driver state')),
+      ).toBe(true);
+
+      // Already-compact session returns compacted: false without mutating transcript
+      const smallSess = daemon.engine.createSession({ projectId: proj.id, title: 'Already Compact' });
+      daemon.sink.commit([
+        {
+          sessionId: smallSess.id,
+          event: {
+            type: 'message.upserted',
+            message: {
+              id: 'sm_u_0',
+              sessionId: smallSess.id,
+              role: 'user',
+              content: 'hello',
+              deliveryState: 'sent',
+              createdAt: now + 200,
+              updatedAt: now + 200,
+            },
+          },
+        },
+        {
+          sessionId: smallSess.id,
+          event: {
+            type: 'message.upserted',
+            message: {
+              id: 'sm_a_0',
+              sessionId: smallSess.id,
+              role: 'assistant',
+              content: 'hi there',
+              deliveryState: 'sent',
+              createdAt: now + 201,
+              updatedAt: now + 201,
+            },
+          },
+        },
+      ]);
+      const noopRes = await callRpc<{
+        readonly ok: boolean;
+        readonly messagesBefore: number;
+        readonly messagesAfter: number;
+        readonly compacted: boolean;
+        readonly snapshotId?: string | undefined;
+      }>(daemon.url, daemon.token, 'session.compact', {
+        sessionId: smallSess.id,
+        focus: 'preserve greeting',
+      });
+      expect(noopRes.ok).toBe(true);
+      expect(noopRes.result?.compacted).toBe(false);
+      expect(noopRes.result?.messagesBefore).toBe(2);
+      expect(noopRes.result?.messagesAfter).toBe(2);
+      expect(noopRes.result?.snapshotId).toBeUndefined();
+    } finally {
+      await daemon.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

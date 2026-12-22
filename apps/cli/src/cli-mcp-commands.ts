@@ -738,6 +738,38 @@ export async function handleMcpSubcommand(input: {
     out(`${JSON.stringify(res, null, 2)}\n`);
     return 0;
   }
+  if (sub === 'reconnect') {
+    const serverId = parsed.subArgs[1]?.trim();
+    if (!serverId) {
+      return emitUsageError(
+        'Usage: goodvibes mcp reconnect <serverId>',
+        parsed.output,
+        out,
+        errOut,
+      );
+    }
+    const DAEMON_MCP_SERVER_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+    if (!DAEMON_MCP_SERVER_ID_RE.test(serverId) || serverId.includes('..')) {
+      return emitUsageError(
+        `Invalid MCP server ID "${serverId}" (expected 1-64 characters matching [A-Za-z0-9._-])`,
+        parsed.output,
+        out,
+        errOut,
+      );
+    }
+    const res = await client.call<{
+      readonly id: string;
+      readonly toolNames: readonly string[];
+      readonly digest: string;
+    }>('mcp.servers.reconnect', { id: serverId });
+    if (parsed.output === 'json' || parsed.output === 'stream-json') {
+      out(`${JSON.stringify({ ok: true, ...res }, null, 2)}\n`);
+    } else {
+      const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
+      out(`Reconnected MCP server "${sanitizeDisplayText(res?.id ?? serverId)}" (${count} tool${count === 1 ? '' : 's'}).\n`);
+    }
+    return 0;
+  }
   if (sub === 'remove') {
     const serverId = parsed.subArgs[1]?.trim();
     if (!serverId) {
@@ -1000,14 +1032,42 @@ export async function handleMcpSubcommand(input: {
 
   if (sub !== undefined && sub !== 'list') {
     return emitUsageError(
-      `Unknown mcp subcommand "${sub}". Usage: goodvibes mcp [list|import|remove <serverId>|repin <serverName>|oauth <serverId> [serverUrl] [redirectUri]|serve]`,
+      `Unknown mcp subcommand "${sub}". Usage: goodvibes mcp [list|import|reconnect <serverId>|remove <serverId>|repin <serverName>|oauth <serverId> [serverUrl] [redirectUri]|serve]`,
       parsed.output,
       out,
       errOut,
     );
   }
 
-  const res = await client.call<{ servers: Array<{ id: string; transport: string; toolCount: number }> }>('mcp.servers.list', {});
-  out(`${JSON.stringify(res, null, 2)}\n`);
+  const res = await client.call<{
+    servers: Array<{
+      readonly id: string;
+      readonly transport: string;
+      readonly status?: string | undefined;
+      readonly lastError?: string | undefined;
+      readonly lastAttemptAt?: number | undefined;
+      readonly nextRetryAt?: number | undefined;
+      readonly attemptCount?: number | undefined;
+      readonly toolCount: number;
+    }>;
+  }>('mcp.servers.list', {});
+  if (parsed.output === 'json' || parsed.output === 'stream-json') {
+    out(`${JSON.stringify(res, null, 2)}\n`);
+    return 0;
+  }
+  const servers = Array.isArray(res?.servers) ? res.servers : [];
+  if (servers.length === 0) {
+    out('No MCP servers configured.\n');
+    return 0;
+  }
+  const lines = servers.map((s) => {
+    const status = s.status ?? 'connected';
+    const base = `  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}) [${sanitizeDisplayText(status)}] · ${s.toolCount} tool${s.toolCount === 1 ? '' : 's'}`;
+    if (status !== 'connected' && s.lastError) {
+      return `${base}\n    error: ${sanitizeDisplayText(s.lastError)}`;
+    }
+    return base;
+  });
+  out(`MCP servers (${servers.length}):\n${lines.join('\n')}\n`);
   return 0;
 }

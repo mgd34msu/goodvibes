@@ -91,6 +91,71 @@ describe('CLI detached shared daemon session isolation & slow-boot polling', () 
     }
   });
 
+  test('spawnDetachedSharedDaemon strips inherited supervisor env vars so detached daemons never misdetect systemd/launchd', async () => {
+    let resolveEnv!: (env: Record<string, string | null>) => void;
+    const reported = new Promise<Record<string, string | null>>((r) => {
+      resolveEnv = r;
+    });
+
+    const reportServer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req) {
+        const body = await req.json() as Record<string, string | null>;
+        resolveEnv(body);
+        return new Response('ok', { status: 200 });
+      },
+    });
+
+    const saved: Record<string, string | undefined> = {
+      INVOCATION_ID: process.env['INVOCATION_ID'],
+      NOTIFY_SOCKET: process.env['NOTIFY_SOCKET'],
+      SYSTEMD_EXEC_PID: process.env['SYSTEMD_EXEC_PID'],
+      GOODVIBES_SUPERVISED: process.env['GOODVIBES_SUPERVISED'],
+      XPC_SERVICE_NAME: process.env['XPC_SERVICE_NAME'],
+    };
+    process.env['INVOCATION_ID'] = 'inherited-terminal-scope';
+    process.env['NOTIFY_SOCKET'] = '/run/systemd/notify';
+    process.env['SYSTEMD_EXEC_PID'] = String(process.pid);
+    process.env['GOODVIBES_SUPERVISED'] = '1';
+    process.env['XPC_SERVICE_NAME'] = 'dev.goodvibes.daemon';
+
+    let spawnedPid: number | undefined;
+    try {
+      const childScript = [
+        `fetch("http://127.0.0.1:${reportServer.port}/env", {`,
+        '  method: "POST",',
+        '  headers: { "content-type": "application/json" },',
+        '  body: JSON.stringify({',
+        '    INVOCATION_ID: process.env.INVOCATION_ID ?? null,',
+        '    NOTIFY_SOCKET: process.env.NOTIFY_SOCKET ?? null,',
+        '    SYSTEMD_EXEC_PID: process.env.SYSTEMD_EXEC_PID ?? null,',
+        '    GOODVIBES_SUPERVISED: process.env.GOODVIBES_SUPERVISED ?? null,',
+        '    XPC_SERVICE_NAME: process.env.XPC_SERVICE_NAME ?? null,',
+        '  }),',
+        '}).then(() => process.exit(0));',
+      ].join('\n');
+
+      const launched = spawnDetachedSharedDaemon([process.execPath, '-e', childScript]);
+      spawnedPid = launched.pid;
+      const childEnv = await reported;
+      expect(childEnv['INVOCATION_ID']).toBeNull();
+      expect(childEnv['NOTIFY_SOCKET']).toBeNull();
+      expect(childEnv['SYSTEMD_EXEC_PID']).toBeNull();
+      expect(childEnv['GOODVIBES_SUPERVISED']).toBeNull();
+      expect(childEnv['XPC_SERVICE_NAME']).toBeNull();
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      reportServer.stop(true);
+      if (spawnedPid !== undefined) {
+        try { process.kill(spawnedPid, 'SIGKILL'); } catch { /* already exited */ }
+      }
+    }
+  });
+
   test('bootstrapDaemonConnection keeps waiting while spawned PID is alive past short initial timeout and attaches without HomeLockBusyError fallback', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-cli-slow-boot-'));
     let slowDaemon: RunningDaemon | null = null;

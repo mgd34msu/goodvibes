@@ -68,6 +68,7 @@ pub fn daemon_binary_candidates(
         search_dirs.push(dir.to_path_buf());
     }
     if let Some(home) = home_dir {
+        search_dirs.push(home.join(".goodvibes").join("v4").join("runtime"));
         search_dirs.push(home.join(".goodvibes").join("bin"));
         search_dirs.push(home.join(".local").join("bin"));
     }

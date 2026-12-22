@@ -1200,13 +1200,13 @@ describe('TUI Plugins & Panels modals, plugin.changed, and setStatus/setWidget s
     const srcDir = join(work, 'rt-prop-demo');
     const manifestPath = join(srcDir, 'manifest.json');
     const manifestObj = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
-    manifestObj['minRuntimeVersion'] = '4.2.5';
+    manifestObj['minRuntimeVersion'] = '4.2.6';
     writeFileSync(manifestPath, `${JSON.stringify(manifestObj, null, 2)}\n`, 'utf8');
 
     const outDir = join(work, 'rt-prop-dist');
     const built = await buildPluginPackage({ srcDir, outDir });
     expect(built.entry).toBe('index.js');
     const outBundle = JSON.parse(readFileSync(join(outDir, 'goodvibes-bundle.json'), 'utf8')) as Record<string, unknown>;
-    expect(outBundle['minRuntimeVersion']).toBe('4.2.5');
+    expect(outBundle['minRuntimeVersion']).toBe('4.2.6');
   });
 });

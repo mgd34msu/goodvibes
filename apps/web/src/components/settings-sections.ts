@@ -58,7 +58,7 @@ export const SETTINGS_SEARCH_INDEX: ReadonlyArray<{
   readonly title: string;
   readonly keywords: string;
 }> = [
-  { section: 'harnesses', title: 'Default Harness & Per-Provider CLI Routing', keywords: 'harness driver claude codex opencode muse acp antigravity subscription routing quota usage' },
+  { section: 'harnesses', title: 'Default Harness & Per-Provider CLI Routing', keywords: 'harness driver claude codex opencode muse acp antigravity subscription routing quota usage tool rounds maxToolRounds unlimited' },
   { section: 'providers', title: 'Native Providers & Reasoning Effort', keywords: 'provider api key openai anthropic gemini ollama groq deepseek reasoning effort' },
   { section: 'permissions', title: 'Permission Mode, Decisions System (Jev) & Fallbacks', keywords: 'permission mode jev system one decision model fallback endpoint keyless local never-run rules' },
   { section: 'voice', title: 'Voice TTS & STT Settings', keywords: 'voice speech audio tts stt microphone whisper elevenlabs synthesize transcribe' },

@@ -845,6 +845,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
           goodvibesHomes: [daemon.dataDir],
           sandboxed: daemon.hasOsContainment(),
+          canIsolateNetwork: false,
           autonomous: true,
           signal: daemon.daemonShutdownAbort.signal,
         });
@@ -1027,6 +1028,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
             ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
             goodvibesHomes: [daemon.dataDir],
             sandboxed: daemon.hasOsContainment(),
+            canIsolateNetwork: false,
             autonomous: p.approved !== true,
             signal: daemon.daemonShutdownAbort.signal,
           });

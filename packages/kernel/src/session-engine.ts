@@ -1495,6 +1495,7 @@ export class SessionEngine {
     readonly turnInputParty?: TurnInputParty | undefined;
     readonly goodvibesHomes?: readonly string[] | undefined;
     readonly sandboxed?: boolean | undefined;
+    readonly canIsolateNetwork?: boolean | undefined;
     readonly autonomous?: boolean | undefined;
     readonly interactiveOwnerPresent?: boolean | undefined;
     readonly outgoingFields?: Readonly<Record<string, string | undefined>> | undefined;
@@ -1789,9 +1790,13 @@ export class SessionEngine {
       return { allowed: false, scope: 'once', reason: 'Approval request cancelled before prompting owner' };
     }
     const extraSecrets = this.secretValuesProvider?.();
-    const isNetworkIsolatedCommand =
+    const needsNetworkReview =
       (input.riskClass === 'exec' || input.riskClass === 'network' || Boolean(effectiveCommand))
       && (decision.isolateNetwork === true || decision.networkIsolatedByExposure === true || this.policy.exposure.isExposed(input.sessionId));
+    const sess = this.sink.getSession(input.sessionId);
+    const canIsolate = input.canIsolateNetwork ?? (sess?.driverId === 'native' && input.sandboxed === true);
+    const isNetworkIsolatedCommand = needsNetworkReview && canIsolate;
+    const isNetworkIsolationUnavailable = needsNetworkReview && !canIsolate;
     const redactedDestinations = decision.detectedDestinations && decision.detectedDestinations.length > 0
       ? decision.detectedDestinations.map((d) => redactLocalText(d, extraSecrets))
       : undefined;
@@ -1805,6 +1810,7 @@ export class SessionEngine {
       summary: redactLocalText(effectiveSummary, extraSecrets),
       ...(effectiveCommand ? { detail: redactLocalText(effectiveCommand, extraSecrets) } : {}),
       ...(isNetworkIsolatedCommand ? { networkIsolated: true } : {}),
+      ...(isNetworkIsolationUnavailable ? { networkIsolationUnavailable: true } : {}),
       ...(redactedDestinations ? { detectedDestinations: redactedDestinations } : {}),
       status: 'pending',
       createdAt: Date.now(),

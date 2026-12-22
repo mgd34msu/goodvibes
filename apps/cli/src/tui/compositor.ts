@@ -1222,7 +1222,7 @@ export function buildScreenFrame(
 
   // 1. Build 1-Row Gradient Header + 1 Blank Gap Row (NO horizontal rule — matches main-tui-cockpit.png)
   const brandWord = paintGradientText('GoodVibes', tokens.brand, tokens.brandEnd, { bold: true, noColor });
-  const versionStr = sanitizeDisplayText(state.header.version ?? state.splash.version ?? '4.2.5');
+  const versionStr = sanitizeDisplayText(state.header.version ?? state.splash.version ?? '4.2.6');
   const safeTitle = state.header.sessionTitle ? sanitizeDisplayText(state.header.sessionTitle) : '';
   const whereText = state.header.failoverNote
     ? sanitizeDisplayText(state.header.failoverNote)
@@ -1317,21 +1317,46 @@ export function buildScreenFrame(
     const summaryWrapped = wrapApprovalText(a.summary, availW);
     const hasDetail = Boolean(a.detail && a.detail.trim().length > 0);
     const detailWrapped = hasDetail ? wrapApprovalText(`Command: ${a.detail!}`, availW) : [];
+    const destSuffix = a.detectedDestinations && a.detectedDestinations.length > 0
+      ? ` · Destinations: ${a.detectedDestinations.join(', ')}`
+      : '';
+    const networkKind: 'network-isolated' | 'network-unavailable' | null = a.networkIsolated
+      ? 'network-isolated'
+      : a.networkIsolationUnavailable
+        ? 'network-unavailable'
+        : null;
+    const networkNoticeText = networkKind === 'network-isolated'
+      ? `Network isolated by default${destSuffix}`
+      : networkKind === 'network-unavailable'
+        ? `External agent / unconfined host — GoodVibes cannot isolate network for this command${destSuffix}`
+        : undefined;
+    const networkWrapped = networkNoticeText ? wrapApprovalText(networkNoticeText, availW) : [];
+    const hasNetwork = networkWrapped.length > 0;
 
+    const reservedForNetwork = hasNetwork
+      ? Math.min(networkWrapped.length, maxBodyLines <= 2 ? 1 : Math.min(2, Math.max(1, maxBodyLines - (hasDetail ? 2 : 1))))
+      : 0;
+    const remainingAfterNetwork = Math.max(1, maxBodyLines - reservedForNetwork);
     const summaryBudget = hasDetail
-      ? Math.min(summaryWrapped.length, Math.max(1, Math.min(2, maxBodyLines - 1)))
-      : Math.min(summaryWrapped.length, maxBodyLines);
-    const detailBudget = Math.max(0, maxBodyLines - summaryBudget);
+      ? Math.min(summaryWrapped.length, Math.max(1, Math.min(2, remainingAfterNetwork - 1)))
+      : Math.min(summaryWrapped.length, remainingAfterNetwork);
+    const detailBudget = Math.max(0, remainingAfterNetwork - summaryBudget);
 
     const shownSummary = summaryWrapped.slice(0, summaryBudget);
     const shownDetail = detailWrapped.slice(0, detailBudget);
+    const shownNetwork = networkWrapped.slice(0, reservedForNetwork);
     const truncatedAny =
       summaryWrapped.length > shownSummary.length
-      || detailWrapped.length > shownDetail.length;
+      || detailWrapped.length > shownDetail.length
+      || networkWrapped.length > shownNetwork.length;
 
-    const bodyEntries: Array<{ readonly text: string; readonly isDetail: boolean }> = [
-      ...shownSummary.map((text) => ({ text, isDetail: false })),
-      ...shownDetail.map((text) => ({ text, isDetail: true })),
+    const bodyEntries: Array<{
+      readonly text: string;
+      readonly kind: 'summary' | 'detail' | 'network-isolated' | 'network-unavailable';
+    }> = [
+      ...shownSummary.map((text) => ({ text, kind: 'summary' as const })),
+      ...shownDetail.map((text) => ({ text, kind: 'detail' as const })),
+      ...(networkKind ? shownNetwork.map((text) => ({ text, kind: networkKind })) : []),
     ];
     let approvalTruncationVisible = true;
     if (truncatedAny && bodyEntries.length > 0) {
@@ -1342,7 +1367,7 @@ export function buildScreenFrame(
       const avail = Math.max(0, availW - suffixW);
       bodyEntries[bodyEntries.length - 1] = {
         text: `${avail > 0 ? truncateDisplay(last.text, avail) : ''}${moreSuffix}`,
-        isDetail: last.isDetail,
+        kind: last.kind,
       };
     }
 
@@ -1362,7 +1387,13 @@ export function buildScreenFrame(
       approvalBarRows.push(fitDisplayWidth(`  ${barFg}╻${'▄'.repeat(fillW)}${rst}`, cols));
       approvalBarRows.push(fitDisplayWidth(`  ${barFg}┃${rst}${elemBg}  ${row1Inner}  ${rst}`, cols));
       for (const entry of bodyEntries) {
-        const lineColor = entry.isDetail ? fg(tokens.text) : fg(tokens.textMuted);
+        const lineColor = entry.kind === 'detail'
+          ? fg(tokens.text)
+          : entry.kind === 'network-isolated'
+            ? fg(tokens.primary)
+            : entry.kind === 'network-unavailable'
+              ? fg(tokens.warning, { bold: true })
+              : fg(tokens.textMuted);
         const bodyInner = fitDisplayWidth(`${lineColor}${entry.text}${rst}`, innerW);
         approvalBarRows.push(fitDisplayWidth(`  ${barFg}┃${rst}${elemBg}  ${bodyInner}  ${rst}`, cols));
       }

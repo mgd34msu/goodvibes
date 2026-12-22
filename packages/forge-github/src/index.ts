@@ -1108,7 +1108,7 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
     manifest: {
       id: 'forge-github',
       name: 'GitHub Forge',
-      version: '4.2.5',
+      version: '4.2.6',
       kind: 'forge',
       description: 'Commit, push, open pull requests, comment, manage issues, and inspect CI checks on GitHub',
       capabilities: ['github.commit', 'github.push', 'github.pr', 'github.issues', 'github.checks'],

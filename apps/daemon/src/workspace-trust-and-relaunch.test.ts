@@ -7,18 +7,35 @@ import {
   isDaemonSupervised,
   relaunchDaemonDetached,
   resolveDaemonRelaunchArgs,
+  stripInheritedSupervisorEnv,
 } from './index.ts';
 import { startDaemon } from './server.ts';
 
 describe('daemon protocolVersion /health, workspace trust RPCs, and unsupervised self-relaunch', () => {
-  test('isDaemonSupervised detects systemd, launchd, and GOODVIBES_SUPERVISED=1 accurately', () => {
-    expect(isDaemonSupervised({}, 'linux')).toBe(false);
-    expect(isDaemonSupervised({ GOODVIBES_SUPERVISED: '1' }, 'linux')).toBe(true);
-    expect(isDaemonSupervised({ INVOCATION_ID: 'abc123' }, 'linux')).toBe(true);
-    expect(isDaemonSupervised({ NOTIFY_SOCKET: '/run/systemd/notify' }, 'linux')).toBe(true);
-    expect(isDaemonSupervised({ XPC_SERVICE_NAME: 'dev.goodvibes.daemon' }, 'darwin')).toBe(true);
-    expect(isDaemonSupervised({ XPC_SERVICE_NAME: '0' }, 'darwin')).toBe(false);
-    expect(isDaemonSupervised({ XPC_SERVICE_NAME: 'dev.goodvibes.daemon' }, 'linux')).toBe(false);
+  test('isDaemonSupervised detects exact supervisor ownership without false positives from inherited terminal env', () => {
+    expect(isDaemonSupervised({}, 'linux', 1234)).toBe(false);
+    expect(isDaemonSupervised({ GOODVIBES_SUPERVISED: '1' }, 'linux', 1234)).toBe(true);
+    // Inherited terminal/desktop-session systemd env vars must NEVER fool the daemon into exiting 75
+    expect(isDaemonSupervised({ INVOCATION_ID: 'abc123' }, 'linux', 1234)).toBe(false);
+    expect(isDaemonSupervised({ NOTIFY_SOCKET: '/run/systemd/notify' }, 'linux', 1234)).toBe(false);
+    expect(isDaemonSupervised({ SYSTEMD_EXEC_PID: '9999' }, 'linux', 1234)).toBe(false);
+    // Exact PID match proves systemd launched THIS daemon process directly
+    expect(isDaemonSupervised({ SYSTEMD_EXEC_PID: '1234' }, 'linux', 1234)).toBe(true);
+    // macOS launchd matches only our exact service label, not inherited GUI terminal XPC_SERVICE_NAME
+    expect(isDaemonSupervised({ XPC_SERVICE_NAME: 'dev.goodvibes.daemon' }, 'darwin', 1234)).toBe(true);
+    expect(isDaemonSupervised({ XPC_SERVICE_NAME: 'application.com.apple.Terminal.12345' }, 'darwin', 1234)).toBe(false);
+    expect(isDaemonSupervised({ XPC_SERVICE_NAME: '0' }, 'darwin', 1234)).toBe(false);
+    expect(isDaemonSupervised({ XPC_SERVICE_NAME: 'dev.goodvibes.daemon' }, 'linux', 1234)).toBe(false);
+
+    const stripped = stripInheritedSupervisorEnv({
+      PATH: '/usr/bin',
+      GOODVIBES_SUPERVISED: '1',
+      INVOCATION_ID: 'abc',
+      NOTIFY_SOCKET: '/run/notify',
+      SYSTEMD_EXEC_PID: '1234',
+      XPC_SERVICE_NAME: 'dev.goodvibes.daemon',
+    });
+    expect(stripped).toEqual({ PATH: '/usr/bin' });
   });
 
   test('resolveDaemonRelaunchArgs strips virtual BunFS entrypoints while preserving script/CLI args', () => {

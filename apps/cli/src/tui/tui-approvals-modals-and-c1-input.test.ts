@@ -408,6 +408,121 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
     expect(rendered).toContain('… (summary truncated)');
   });
 
+  test('M3b: TUI compositor and renderApprovalCard honestly distinguish networkIsolated vs networkIsolationUnavailable', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-tui-net-honest-'));
+    try {
+      const theme = resolveTuiTheme('goodvibes-dark', { NO_COLOR: '1' });
+      const unavailableApproval: ApprovalRecord = {
+        id: 'apr-net-unavail',
+        sessionId: 's1',
+        turnId: 't1',
+        callId: 'c1',
+        toolName: 'Bash',
+        riskClass: 'exec',
+        summary: 'Run curl https://api.github.com',
+        detail: 'curl https://api.github.com',
+        networkIsolationUnavailable: true,
+        detectedDestinations: ['api.github.com'],
+        status: 'pending',
+        createdAt: 1,
+      };
+      const isolatedApproval: ApprovalRecord = {
+        id: 'apr-net-iso',
+        sessionId: 's1',
+        turnId: 't2',
+        callId: 'c2',
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: 'Run curl https://registry.npmjs.org',
+        detail: 'curl https://registry.npmjs.org',
+        networkIsolated: true,
+        detectedDestinations: ['registry.npmjs.org'],
+        status: 'pending',
+        createdAt: 2,
+      };
+
+      const inlineUnavail = renderApprovalCard(unavailableApproval, theme);
+      const unwrappedUnavail = inlineUnavail.replace(/\n│ /g, '');
+      expect(unwrappedUnavail).toContain('External agent / unconfined host — GoodVibes cannot isolate network for this command');
+      expect(inlineUnavail).toContain('api.github.com');
+      expect(inlineUnavail).toContain('[y] once');
+      expect(inlineUnavail).not.toContain('(offline)');
+      expect(inlineUnavail).not.toContain('Network isolated by default');
+
+      const inlineIso = renderApprovalCard(isolatedApproval, theme);
+      expect(inlineIso).toContain('Network isolated by default');
+      expect(inlineIso).toContain('registry.npmjs.org');
+      expect(inlineIso).toContain('[y] once (offline)');
+
+      const sess: SessionRecord = {
+        id: 's1',
+        projectId: 'p1',
+        title: 'Net Honest TUI',
+        driverId: 'claude-code',
+        status: 'waiting_approval',
+        activeTurnId: 't1',
+        createdAt: 1,
+        updatedAt: 1,
+      };
+      const tui = makeTestTuiState(
+        { ...createInitialClientState(), sessions: [sess], approvals: [unavailableApproval] },
+        sess,
+        async () => ({}),
+        dir,
+      );
+      const frameUnavail = tui.compositor.render({
+        header: {
+          driverId: 'claude-code',
+          permissionMode: 'ask',
+          activeFleetCount: 0,
+          pendingApprovals: 1,
+          queuedCount: 0,
+          turnRunning: false,
+        },
+        splash: { workingDir: dir, model: 'default', provider: 'claude-code', toolCount: 1 },
+        transcriptLines: [],
+        composer: tui.composer,
+        pendingApproval: unavailableApproval,
+        queued: [],
+        fleetPaneOpen: false,
+        fleetNodes: [],
+        theme,
+        noColor: true,
+      });
+      const screenUnavail = frameUnavail.rows.join('\n');
+      expect(screenUnavail).toContain('GoodVibes cannot isolate network');
+      expect(screenUnavail).toContain('api.github.com');
+      expect(screenUnavail).not.toContain('Network isolated by default');
+      expect(frameUnavail.visibleApprovalId).toBe('apr-net-unavail');
+
+      const frameIso = tui.compositor.render({
+        header: {
+          driverId: 'native',
+          permissionMode: 'ask',
+          activeFleetCount: 0,
+          pendingApprovals: 1,
+          queuedCount: 0,
+          turnRunning: false,
+        },
+        splash: { workingDir: dir, model: 'default', provider: 'native', toolCount: 1 },
+        transcriptLines: [],
+        composer: tui.composer,
+        pendingApproval: isolatedApproval,
+        queued: [],
+        fleetPaneOpen: false,
+        fleetNodes: [],
+        theme,
+        noColor: true,
+      });
+      const screenIso = frameIso.rows.join('\n');
+      expect(screenIso).toContain('Network isolated by default');
+      expect(screenIso).toContain('registry.npmjs.org');
+      expect(frameIso.visibleApprovalId).toBe('apr-net-iso');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('M4: inline/accessible mode renders pre-existing pending approvals on startup and allows resolving via n/y', async () => {
     const workDir = mkdtempSync(join(tmpdir(), 'gv-m4-work-'));
     const daemonDir = mkdtempSync(join(tmpdir(), 'gv-m4-daemon-'));

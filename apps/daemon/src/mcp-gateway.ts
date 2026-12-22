@@ -584,6 +584,7 @@ export class McpUpstreamGateway {
         ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
         goodvibesHomes: [this.daemon.dataDir],
         sandboxed: this.daemon.hasOsContainment(),
+        canIsolateNetwork: false,
         autonomous: true,
         signal,
       });
@@ -660,6 +661,7 @@ export class McpUpstreamGateway {
         ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
         goodvibesHomes: [this.daemon.dataDir],
         sandboxed: this.daemon.hasOsContainment(),
+        canIsolateNetwork: false,
         autonomous: true,
         signal,
       });
@@ -1048,6 +1050,7 @@ export class McpUpstreamGateway {
         ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
         goodvibesHomes: [this.daemon.dataDir],
         sandboxed: this.daemon.hasOsContainment(),
+        canIsolateNetwork: false,
         autonomous: true,
         signal: req.signal,
       });

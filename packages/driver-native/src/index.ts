@@ -202,7 +202,8 @@ export interface NativeDriverOptions {
   /** Optional DNS lookup override (for offline unit tests; never inferred from custom fetchImpl). */
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly promptCacheWarmingBudgetAlertUsd?: number | undefined;
-  readonly maxToolRounds?: number | undefined;
+  /** Maximum tool-call rounds per turn (`0` = unlimited, `1..1000`, default `200`), or live getter. */
+  readonly maxToolRounds?: number | (() => number | undefined) | undefined;
   readonly maxParallelToolCalls?: number | undefined;
   readonly maxContextChars?: number | undefined;
   readonly maxRetries?: number | undefined;
@@ -248,6 +249,33 @@ export interface NativeDriverOptions {
     readonly snapshotId?: string | undefined;
     readonly signal?: AbortSignal | undefined;
   }) => Promise<void> | void) | undefined;
+}
+
+export const DEFAULT_MAX_TOOL_ROUNDS = 200;
+export const MAX_CONFIGURABLE_TOOL_ROUNDS = 1000;
+
+/**
+ * Normalize a configured `maxToolRounds` value:
+ * - `0` => `Number.POSITIVE_INFINITY` (unlimited; stopped only by completion, user cancel, or circuit breakers)
+ * - positive finite number => integer clamped to `[1, MAX_CONFIGURABLE_TOOL_ROUNDS]` (`1..1000`)
+ * - unset / negative / non-numeric => `DEFAULT_MAX_TOOL_ROUNDS` (`200`)
+ */
+export function normalizeMaxToolRounds(raw: unknown): number {
+  let num: number;
+  if (typeof raw === 'number') {
+    num = raw;
+  } else if (typeof raw === 'string' && raw.trim().length > 0) {
+    num = Number(raw.trim());
+  } else {
+    return DEFAULT_MAX_TOOL_ROUNDS;
+  }
+  if (!Number.isFinite(num) || num < 0) {
+    return DEFAULT_MAX_TOOL_ROUNDS;
+  }
+  if (num === 0) {
+    return Number.POSITIVE_INFINITY;
+  }
+  return Math.max(1, Math.min(MAX_CONFIGURABLE_TOOL_ROUNDS, Math.floor(num)));
 }
 
 export function normalizeAutoCompactThresholdPercent(raw: unknown): number | undefined {
@@ -587,10 +615,6 @@ export class NativeAgentDriver implements AgentDriver {
   async startSession(sessionOpts: NativeDriverSessionOptions): Promise<NativeDriverSession> {
     const env = this.options.env ?? process.env;
     const fetchImpl = this.options.fetchImpl ?? fetch;
-    const rawMaxRounds = this.options.maxToolRounds;
-    const maxRounds = rawMaxRounds !== undefined && Number.isFinite(rawMaxRounds)
-      ? Math.max(1, Math.min(256, Math.floor(rawMaxRounds)))
-      : 24;
     const rawMaxParallel = this.options.maxParallelToolCalls;
     const maxParallelToolCalls = rawMaxParallel !== undefined && Number.isFinite(rawMaxParallel)
       ? Math.max(1, Math.min(64, Math.floor(rawMaxParallel)))
@@ -1114,6 +1138,12 @@ export class NativeAgentDriver implements AgentDriver {
         let pendingRepairContext: string | undefined;
         let needsSemanticRepairSeparator = false;
         let toolsExecutedThisTurn = false;
+        let toolRoundsExecuted = 0;
+        let hitToolRoundLimit = false;
+        const rawMaxRounds = typeof this.options.maxToolRounds === 'function'
+          ? this.options.maxToolRounds()
+          : this.options.maxToolRounds;
+        const maxRounds = normalizeMaxToolRounds(rawMaxRounds);
         const failedModelsThisTurn = new Set<string>();
         const toolErrorBreaker = new ConsecutiveErrorBreaker();
 
@@ -2164,6 +2194,7 @@ export class NativeAgentDriver implements AgentDriver {
             // Never execute any tool call from a length/max_tokens-truncated assistant response (avoid salvaged partial JSON args).
             // Record explicit `isError: true` error tool results for every truncated call and let the turn loop continue cleanly.
             if (truncated && roundToolCalls.length > 0) {
+              toolRoundsExecuted += 1;
               appendFullText(res.text);
               history.push({
                 id: nextMessageId(),
@@ -2212,6 +2243,9 @@ export class NativeAgentDriver implements AgentDriver {
                   callbacks.onThinkingDelta?.(`[Tool warning: ${toolErrorBreaker.consecutiveErrors} consecutive all-failed tool rounds; ${rem} more will stop the turn]`);
                 } else if (toolBreakerState === 'break') {
                   throw new Error(`${CIRCUIT_BREAKER_TRIPPED}: ${toolErrorBreaker.consecutiveErrors} consecutive tool rounds failed`);
+                }
+                if (round + 1 >= maxRounds) {
+                  hitToolRoundLimit = true;
                 }
               }
               continue;
@@ -2388,6 +2422,7 @@ export class NativeAgentDriver implements AgentDriver {
             assistantCommitted = true;
             pendingRepairUserMessageId = undefined;
             toolsExecutedThisTurn = true;
+            toolRoundsExecuted += 1;
 
             const isReadOnlySession = sessionOpts.permissionMode === 'plan' || isNonOwnerTurn(sessionOpts.turnInputParty, this.options.env) || isNonOwnerTurn(sessionOpts.turnInputParty, process.env);
             const toolRoundOutcome = await executeToolCallRound({
@@ -2417,6 +2452,25 @@ export class NativeAgentDriver implements AgentDriver {
                 }
               }
             }
+            if (!localAbort.signal.aborted && round + 1 >= maxRounds) {
+              hitToolRoundLimit = true;
+            }
+          }
+          if (hitToolRoundLimit && !localAbort.signal.aborted) {
+            const limitNotice = `[Reached the tool-call round limit (${maxRounds} rounds) before completing the task. Reply "continue" to keep going, or adjust \`agent.maxToolRounds\` in Settings (0 = unlimited).]`;
+            needsSemanticRepairSeparator = false;
+            const noticeChunk = fullText.length > 0 && !fullText.endsWith('\n\n')
+              ? (fullText.endsWith('\n') ? `\n${limitNotice}` : `\n\n${limitNotice}`)
+              : limitNotice;
+            appendFullText(noticeChunk);
+            callbacks.onDelta(noticeChunk);
+            history.push({
+              id: turnAssistantMessageId,
+              turnMessageId: turnAssistantMessageId,
+              role: 'assistant',
+              content: limitNotice,
+            });
+            assistantCommitted = true;
           }
           if (preservePrefixCache && !turnOneCompleted && assistantCommitted && !localAbort.signal.aborted) {
             turnOneCompleted = true;
@@ -2433,6 +2487,8 @@ export class NativeAgentDriver implements AgentDriver {
               cacheReadTokens: totalCacheRead,
               ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
             },
+            hitToolRoundLimit,
+            toolRoundsExecuted,
           };
         } catch (turnErr) {
           rollbackPendingUserTurn();

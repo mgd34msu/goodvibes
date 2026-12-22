@@ -206,7 +206,19 @@ export function handleMcpModalKey(
             if (tui.closed || tui.hostGen !== hostGen) return;
             const [listedRes, savedScopes] = await Promise.all([
               tui.client.call<{
-                servers?: Array<{ id: string; scope?: string; transport?: string; toolCount?: number; status?: string; target?: string; oauthConnected?: boolean }>;
+                servers?: Array<{
+                  id: string;
+                  scope?: string;
+                  transport?: string;
+                  toolCount?: number;
+                  status?: string;
+                  target?: string;
+                  oauthConnected?: boolean;
+                  lastError?: string;
+                  lastAttemptAt?: number;
+                  nextRetryAt?: number;
+                  attemptCount?: number;
+                }>;
               }>('mcp.servers.list', {}).catch(() => null),
               readSavedMcpScopes(),
             ]);
@@ -291,6 +303,91 @@ export function handleMcpModalKey(
     wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + step);
     wm.statusNotice = undefined;
     actions.renderNow();
+  } else if (ev.name === 'return') {
+    clearModalConfirm(wm);
+    if (tui.deps.sshActive) {
+      const msg = 'Local MCP servers cannot be reconnected while --ssh remote-only isolation is active.';
+      wm.statusNotice = msg;
+      actions.setTransientStatus(msg);
+      actions.renderNow();
+      return;
+    }
+    const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+    if (!cur) return;
+    const opKey = `mcp:reconnect:${cur.id}`;
+    if (isModalInFlight(wm, opKey)) return;
+    const hostGen = tui.hostGen;
+    const ticket = ++tui.mcpLoadSeq;
+    setModalInFlight(wm, opKey, true);
+    wm.statusNotice = `Reconnecting MCP server "${cur.id}"…`;
+    actions.renderNow();
+    void tui.client.call<{ id: string; toolNames?: readonly string[] }>('mcp.servers.reconnect', { id: cur.id })
+      .then(async (res) => {
+        if (tui.closed || tui.hostGen !== hostGen) return;
+        const [mcpRes, savedScopes] = await Promise.all([
+          tui.client.call<{
+            servers: Array<{
+              id: string;
+              scope?: string;
+              transport?: string;
+              toolCount?: number;
+              status?: string;
+              target?: string;
+              oauthConnected?: boolean;
+              lastError?: string;
+              lastAttemptAt?: number;
+              nextRetryAt?: number;
+              attemptCount?: number;
+            }>;
+          }>('mcp.servers.list', {}).catch(() => ({ servers: [] })),
+          readSavedMcpScopes(),
+        ]);
+        if (tui.closed || tui.hostGen !== hostGen) return;
+        const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
+        const msg = `Reconnected MCP server "${cur.id}" (${count} tool${count === 1 ? '' : 's'})`;
+        if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
+          wm.servers = (mcpRes.servers ?? []).map((s) => mapRpcMcpServerEntry(s, savedScopes));
+          const nextFiltered = filterMcpServers(wm.servers, wm.query);
+          wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
+          wm.statusNotice = msg;
+        }
+        actions.setTransientStatus(msg);
+        actions.renderNow();
+      })
+      .catch(async (err) => {
+        if (tui.closed || tui.hostGen !== hostGen) return;
+        const [mcpRes, savedScopes] = await Promise.all([
+          tui.client.call<{
+            servers: Array<{
+              id: string;
+              scope?: string;
+              transport?: string;
+              toolCount?: number;
+              status?: string;
+              target?: string;
+              oauthConnected?: boolean;
+              lastError?: string;
+              lastAttemptAt?: number;
+              nextRetryAt?: number;
+              attemptCount?: number;
+            }>;
+          }>('mcp.servers.list', {}).catch(() => null),
+          readSavedMcpScopes(),
+        ]);
+        if (tui.closed || tui.hostGen !== hostGen) return;
+        const msg = `MCP reconnect failed: ${err instanceof Error ? err.message : String(err)}`;
+        if (tui.activeWorkspaceModal === wm) {
+          if (Array.isArray(mcpRes?.servers) && tui.mcpLoadSeq === ticket) {
+            wm.servers = mcpRes.servers.map((s) => mapRpcMcpServerEntry(s, savedScopes));
+          }
+          wm.statusNotice = msg;
+        }
+        actions.setTransientStatus(msg);
+        actions.renderNow();
+      })
+      .finally(() => {
+        setModalInFlight(wm, opKey, false);
+      });
   } else if (ev.ctrl && ev.name === 'n') {
     clearModalConfirm(wm);
     if (tui.deps.sshActive) {
@@ -364,7 +461,19 @@ export function handleMcpModalKey(
         if (tui.closed || tui.hostGen !== hostGen) return;
         const [mcpRes, savedScopes] = await Promise.all([
           tui.client.call<{
-            servers: Array<{ id: string; scope?: string; transport?: string; toolCount?: number; status?: string; target?: string; oauthConnected?: boolean }>;
+            servers: Array<{
+              id: string;
+              scope?: string;
+              transport?: string;
+              toolCount?: number;
+              status?: string;
+              target?: string;
+              oauthConnected?: boolean;
+              lastError?: string;
+              lastAttemptAt?: number;
+              nextRetryAt?: number;
+              attemptCount?: number;
+            }>;
           }>('mcp.servers.list', {}).catch(() => ({ servers: [] })),
           readSavedMcpScopes(),
         ]);
@@ -399,7 +508,19 @@ export function handleMcpModalKey(
     const ticket = ++tui.mcpLoadSeq;
     void Promise.all([
       tui.client.call<{
-        servers: Array<{ id: string; scope?: string; transport?: string; toolCount?: number; status?: string; target?: string; oauthConnected?: boolean }>;
+        servers: Array<{
+          id: string;
+          scope?: string;
+          transport?: string;
+          toolCount?: number;
+          status?: string;
+          target?: string;
+          oauthConnected?: boolean;
+          lastError?: string;
+          lastAttemptAt?: number;
+          nextRetryAt?: number;
+          attemptCount?: number;
+        }>;
       }>('mcp.servers.list', {}),
       readSavedMcpScopes(),
     ])

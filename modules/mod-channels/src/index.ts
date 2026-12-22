@@ -2339,7 +2339,7 @@ export function createChannelsModule(
     manifest: {
       id: 'mod-channels',
       name: 'Messaging Channels',
-      version: '4.2.5',
+      version: '4.2.6',
       kind: 'channel',
       description: 'Telegram (durable offsets + delegated review + payment replies), Slack Socket Mode, Discord Gateway WS, WhatsApp, ntfy, Home Assistant chat, DLQ, and cross-channel health watcher',
       capabilities: [

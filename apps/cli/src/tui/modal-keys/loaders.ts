@@ -152,6 +152,10 @@ export function mapRpcMcpServerEntry(
     readonly status?: string | undefined;
     readonly target?: string | undefined;
     readonly oauthConnected?: boolean | undefined;
+    readonly lastError?: string | undefined;
+    readonly lastAttemptAt?: number | undefined;
+    readonly nextRetryAt?: number | undefined;
+    readonly attemptCount?: number | undefined;
   },
   savedScopes: Readonly<Record<string, unknown>>,
 ): McpWorkspaceServerEntry {
@@ -170,12 +174,16 @@ export function mapRpcMcpServerEntry(
       : srv.transport === 'sse' || srv.transport === 'http-sse'
         ? 'sse'
         : 'stdio';
-  const status: 'connected' | 'disconnected' | 'error' =
-    srv.status === 'error'
-      ? 'error'
-      : srv.status === 'disconnected'
-        ? 'disconnected'
-        : 'connected';
+  const status: McpWorkspaceServerEntry['status'] =
+    srv.status === 'reconnecting'
+      ? 'reconnecting'
+      : srv.status === 'offline'
+        ? 'offline'
+        : srv.status === 'error'
+          ? 'error'
+          : srv.status === 'disconnected'
+            ? 'disconnected'
+            : 'connected';
   return {
     id: srv.id,
     scope,
@@ -184,6 +192,12 @@ export function mapRpcMcpServerEntry(
     toolCount: srv.toolCount ?? 0,
     target: redactLocalText(srv.target ?? ''),
     ...(srv.oauthConnected ? { oauthConnected: true } : {}),
+    ...(typeof srv.lastError === 'string' && srv.lastError.length > 0
+      ? { lastError: redactLocalText(srv.lastError) }
+      : {}),
+    ...(typeof srv.lastAttemptAt === 'number' ? { lastAttemptAt: srv.lastAttemptAt } : {}),
+    ...(typeof srv.nextRetryAt === 'number' ? { nextRetryAt: srv.nextRetryAt } : {}),
+    ...(typeof srv.attemptCount === 'number' ? { attemptCount: srv.attemptCount } : {}),
   };
 }
 

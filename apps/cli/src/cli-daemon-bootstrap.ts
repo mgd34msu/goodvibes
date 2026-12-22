@@ -11,7 +11,14 @@ import {
   type PermissionMode,
   type RiskClass,
 } from '@goodvibes/contracts';
-import { startDaemon, type DaemonOptions, type RunningDaemon } from '@goodvibes/daemon';
+import {
+  isDaemonSupervised,
+  relaunchDaemonDetached,
+  startDaemon,
+  stripInheritedSupervisorEnv,
+  type DaemonOptions,
+  type RunningDaemon,
+} from '@goodvibes/daemon';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { EventSink, HomeLockBusyError } from '@goodvibes/kernel';
 import {
@@ -680,10 +687,14 @@ export async function handleDaemonOrWebCommand(input: {
   readonly out: (s: string) => void;
   readonly webDistDirResolver?: ((opts?: ResolveCliWebDistDirOptions) => string | undefined) | undefined;
   readonly startDaemonImpl?: typeof startDaemon | undefined;
+  readonly isSupervisedImpl?: (() => boolean) | undefined;
+  readonly relaunchDaemonImpl?: typeof relaunchDaemonDetached | undefined;
   readonly onStarted?: ((running: RunningDaemon) => void) | undefined;
 }): Promise<number> {
   const { parsed, cwd, dataDir, standaloneDaemonOptions, out } = input;
   const startDaemonFn = input.startDaemonImpl ?? startDaemon;
+  const isSupervisedFn = input.isSupervisedImpl ?? isDaemonSupervised;
+  const relaunchDaemonFn = input.relaunchDaemonImpl ?? relaunchDaemonDetached;
   const openCleanWebUrl = (baseUrl: string): void => {
     const cleanUrl = `${baseUrl.replace(/\/$/, '')}/`;
     const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
@@ -724,9 +735,23 @@ export async function handleDaemonOrWebCommand(input: {
   try {
     const mergedAutoUpdate: NonNullable<DaemonOptions['autoUpdate']> = {
       requestRestart: async () => {
-        // Exit with EX_TEMPFAIL (75) so systemd (`Restart=on-failure`) / launchd relaunches the swapped binary.
+        if (isSupervisedFn()) {
+          // Exit with EX_TEMPFAIL (75) so systemd (`Restart=on-failure`) / launchd relaunches the swapped binary.
+          restartHandoverRequested = true;
+          exitCode = 75;
+          resolveRunWait?.();
+          return { ok: true };
+        }
+        // Unsupervised `goodvibes daemon`: release port & SQLite lock first, then spawn the swapped binary detached.
+        if (running) {
+          await running.stop();
+        }
+        const relaunched = relaunchDaemonFn();
+        if (!relaunched.ok) {
+          return { ok: false, reason: relaunched.reason ?? 'Failed to relaunch updated daemon binary' };
+        }
         restartHandoverRequested = true;
-        exitCode = 75;
+        exitCode = 0;
         resolveRunWait?.();
         return { ok: true };
       },
@@ -1295,7 +1320,7 @@ export function spawnDetachedSharedDaemon(
   let exited = false;
   const child = spawnChildProcess(executable, args, {
     cwd: options?.cwd ?? process.cwd(),
-    env: options?.env ? { ...options.env } : { ...process.env },
+    env: stripInheritedSupervisorEnv(options?.env ?? process.env),
     detached: true,
     stdio: 'ignore',
   });

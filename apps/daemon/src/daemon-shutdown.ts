@@ -45,6 +45,7 @@ export interface DaemonCleanupRefs {
   calibrationWatcher: FSWatcher | null;
   server: ReturnType<typeof Bun.serve<WsData>> | null;
   mcpClients: Map<string, McpClientEntry> | null;
+  disposeMcpReconnectTimers: (() => void) | null;
   universalHttpMcp: ReturnType<typeof createUniversalHttpMcpHandler> | null;
   drivers: DriverRegistry | null;
   auth: DaemonAuthManager | null;
@@ -77,6 +78,7 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     calibrationWatcher: null,
     server: null,
     mcpClients: null,
+    disposeMcpReconnectTimers: null,
     universalHttpMcp: null,
     drivers: null,
     auth: null,
@@ -117,6 +119,7 @@ export function createDaemonStopper(deps: {
   readonly claudeDriver: ClaudeCodeAgentDriver | undefined;
   readonly drivers: DriverRegistry;
   readonly mcpClients: Map<string, McpClientEntry>;
+  readonly disposeMcpReconnectTimers: () => void;
   readonly codeIndexSchedulers: Map<string, CodeIndexReindexScheduler>;
   readonly codeIndexStores: Map<string, CodeIndexStore>;
   readonly universalHttpMcp: ReturnType<typeof createUniversalHttpMcpHandler>;
@@ -151,6 +154,7 @@ export function createDaemonStopper(deps: {
     claudeDriver,
     drivers,
     mcpClients,
+    disposeMcpReconnectTimers,
     codeIndexSchedulers,
     codeIndexStores,
     universalHttpMcp,
@@ -275,6 +279,7 @@ export function createDaemonStopper(deps: {
         if (d === nativeDriver || d === claudeDriver) continue;
         try { d.dispose?.(); } catch { /* ignore */ }
       }
+      try { disposeMcpReconnectTimers(); } catch { /* ignore */ }
       const mcpClientEntries = [...mcpClients.values()];
       mcpClients.clear();
       await runBoundedPhase(
@@ -414,6 +419,10 @@ export async function cleanupFailedStartup(deps: {
       try { d.dispose?.(); } catch { /* ignore */ }
     }
   }
+  try {
+    cleanupRefs.disposeMcpReconnectTimers?.();
+    cleanupRefs.disposeMcpReconnectTimers = null;
+  } catch { /* ignore */ }
   if (cleanupRefs.mcpClients) {
     for (const entry of [...cleanupRefs.mcpClients.values()]) {
       try { await entry.client.stop(); } catch { /* ignore */ }

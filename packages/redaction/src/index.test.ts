@@ -1000,4 +1000,15 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     const redRaw = redactExportText(rawLine, { homeDirectory: 'C:\\Users\\alice' });
     expect(redRaw).toBe('Error at C:\\Users\\[REDACTED]\\repo\\app.ts and C:/Users/[REDACTED]/repo/lib.ts');
   });
+
+  test('redactLocalText never falsely flags canonical git SHA-1/SHA-256 hex digests as payment cards', () => {
+    const sha1WithLuhnRun = ['2149ac8cb94383fb5dc', '4207057', '465418', 'b6bfb3c9'].join('');
+    const sha256WithLuhnRun = ['deadbeef001122334455', '4207057', '465418', 'aabbccddeeff0011223344556677889'].join('');
+    const commitObj = `tree ${sha1WithLuhnRun}\nparent ${sha256WithLuhnRun}\n\nnormal commit\n`;
+    expect(redactLocalText(commitObj)).toBe(commitObj);
+
+    // Genuine standalone payment card numbers are still redacted
+    const realCard = ['4111', '1111', '1111', '1111'].join('');
+    expect(redactLocalText(`card=${realCard}`)).toBe('card=[REDACTED_CARD]');
+  });
 });

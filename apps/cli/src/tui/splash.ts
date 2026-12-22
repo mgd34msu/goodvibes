@@ -93,7 +93,7 @@ export function buildSplashLines(
   opts: SplashOptions = {},
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): SplashLineSpec[] {
-  const version = opts.version ?? '4.2.5';
+  const version = opts.version ?? '4.2.6';
   const useCompact = columns < ART_WIDTH;
   const compactBorder = '━'.repeat(Math.max(16, Math.min(columns - 2, 48)));
   const rows: SplashLineSpec[] = useCompact

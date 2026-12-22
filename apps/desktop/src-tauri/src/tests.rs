@@ -409,14 +409,26 @@ fn resolves_posix_daemon_binary_candidates() {
     let dir = temp_test_dir("posix-bins");
     let exe_dir = dir.join("exe");
     let home_dir = dir.join("home");
+    let gv_runtime = home_dir.join(".goodvibes").join("v4").join("runtime");
     let gv_bin = home_dir.join(".goodvibes").join("bin");
     fs::create_dir_all(&exe_dir).expect("mkdir exe");
+    fs::create_dir_all(&gv_runtime).expect("mkdir runtime");
     fs::create_dir_all(&gv_bin).expect("mkdir bin");
     fs::write(gv_bin.join("goodvibes-daemon"), b"stub").expect("write unix daemon");
 
     let unix_cands = daemon_binary_candidates(Some(&exe_dir), Some(&home_dir));
     assert_eq!(unix_cands[0], (gv_bin.join("goodvibes-daemon"), false));
     assert!(!unix_cands.iter().any(|(p, _)| p.to_string_lossy().ends_with(".exe")));
+
+    // ~/.goodvibes/v4/runtime/goodvibes-daemon takes precedence over ~/.goodvibes/bin
+    fs::write(gv_runtime.join("goodvibes-daemon"), b"runtime-stub").expect("write runtime daemon");
+    let with_runtime = daemon_binary_candidates(Some(&exe_dir), Some(&home_dir));
+    assert_eq!(with_runtime[0], (gv_runtime.join("goodvibes-daemon"), false));
+
+    // Sidecar goodvibes-daemon in exe_dir takes highest precedence over user directories
+    fs::write(exe_dir.join("goodvibes-daemon"), b"sidecar-stub").expect("write sidecar daemon");
+    let with_sidecar = daemon_binary_candidates(Some(&exe_dir), Some(&home_dir));
+    assert_eq!(with_sidecar[0], (exe_dir.join("goodvibes-daemon"), false));
 
     let _ = fs::remove_dir_all(&dir);
 }

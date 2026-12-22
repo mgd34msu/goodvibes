@@ -134,18 +134,19 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
     ).toBeUndefined();
   });
 
-  test('handleDaemonOrWebCommand serves packaged web-dist, warns when missing, and returns EX_TEMPFAIL (75) on auto-update restart', async () => {
+  test('handleDaemonOrWebCommand serves packaged web-dist, warns when missing, exits 75 when supervised, and self-relaunches when unsupervised', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-cli-web-dist-'));
     const webDist = join(dir, 'web-dist');
     mkdirSync(webDist, { recursive: true });
     writeFileSync(join(webDist, 'index.html'), '<!doctype html><html><body>Packaged WebUI</body></html>', 'utf8');
 
     try {
-      // 1. Serves web-dist/index.html and announces WebUI availability, then exits 75 on auto-update restart handover
+      // 1. Serves web-dist/index.html and announces WebUI availability, then exits 75 on supervised auto-update restart handover
       let webOut = '';
       let servedHtml = '';
       let servedStatus = 0;
       let capturedAutoUpdate: DaemonOptions['autoUpdate'];
+      let relaunchCalls = 0;
       const webDataDir = join(dir, 'data-with-ui');
       const codeWithUi = await handleDaemonOrWebCommand({
         parsed: parseCliArgs(['web', '--port', '0', '--standalone']),
@@ -153,6 +154,11 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
         dataDir: webDataDir,
         standaloneDaemonOptions: { dataDir: webDataDir, dbPath: ':memory:' },
         webDistDirResolver: () => webDist,
+        isSupervisedImpl: () => true,
+        relaunchDaemonImpl: () => {
+          relaunchCalls += 1;
+          return { ok: true, pid: 12345 };
+        },
         startDaemonImpl: (opts) => {
           capturedAutoUpdate = opts?.autoUpdate;
           return startDaemon(opts);
@@ -174,8 +180,9 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
       expect(servedHtml).toContain('Packaged WebUI');
       expect(webOut).toContain('WebUI available at ');
       expect(codeWithUi).toBe(75);
+      expect(relaunchCalls).toBe(0);
 
-      // 2. When web-dist is absent, `goodvibes web` prints an actionable warning instead of claiming WebUI is available
+      // 2. When web-dist is absent and daemon is unsupervised, warns and self-relaunches cleanly (exit 0) instead of exiting dead with 75
       let noUiOut = '';
       let capturedNoUiAutoUpdate: DaemonOptions['autoUpdate'];
       const noUiDataDir = join(dir, 'data-no-ui');
@@ -185,6 +192,11 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
         dataDir: noUiDataDir,
         standaloneDaemonOptions: { dataDir: noUiDataDir, dbPath: ':memory:' },
         webDistDirResolver: () => undefined,
+        isSupervisedImpl: () => false,
+        relaunchDaemonImpl: () => {
+          relaunchCalls += 1;
+          return { ok: true, pid: 12345 };
+        },
         startDaemonImpl: (opts) => {
           capturedNoUiAutoUpdate = opts?.autoUpdate;
           return startDaemon(opts);
@@ -199,7 +211,8 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
       });
       expect(noUiOut).not.toContain('WebUI available at ');
       expect(noUiOut).toContain('Warning: WebUI bundle (web-dist/index.html) not found');
-      expect(codeNoUi).toBe(75);
+      expect(codeNoUi).toBe(0);
+      expect(relaunchCalls).toBe(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -385,7 +398,7 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
         client,
         cwd: dataDir,
         dataDir,
-        cliVersion: '4.2.5-test',
+        cliVersion: '4.2.6-test',
         initialSession: sess,
         initialAgentPaneOpen: false,
         initialThemeId: 'goodvibes-dark',

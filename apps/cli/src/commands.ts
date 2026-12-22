@@ -30,6 +30,7 @@ import {
   summarizePluginsReloadResponse,
 } from './plugin-command.ts';
 import { runPanelsSlashCommand } from './plugin-ui-events.ts';
+import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
@@ -404,66 +405,30 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'compact',
       category: 'session',
-      summary: 'Compact conversation context into a fresh summary branch session',
+      summary: 'Compact conversation context in place (saving a restorable snapshot)',
       usage: '/compact [focus instructions]',
       async run(args, ctx) {
-        await ctx.client.loadSessionDetail(ctx.sessionId);
-        const st = ctx.client.getState();
-        const currentSess = st.sessions.find((s) => s.id === ctx.sessionId);
-        const msgs = st.messagesBySession[ctx.sessionId] ?? [];
         const focus = args.join(' ').trim();
-        const summaryLines = msgs.slice(-12).map((m) => `- [${m.role}]: ${m.content.replace(/\s+/g, ' ').slice(0, 180)}`);
-        // Preserve per-session overrides (permissionMode, reasoningEffort, acpAgentId, systemPrompt) best-effort
-        let savedOverrides: {
-          readonly permissionMode?: PermissionMode | undefined;
-          readonly reasoningEffort?: ReasoningEffort | undefined;
-          readonly acpAgentId?: string | undefined;
-          readonly systemPrompt?: string | undefined;
-        } | undefined;
-        try {
-          const res = await ctx.client.call<{ readonly value?: unknown }>('settings.get', {
-            key: `session.overrides.${ctx.sessionId}`,
-          });
-          if (res?.value && typeof res.value === 'object' && !Array.isArray(res.value)) {
-            const ov = res.value as Record<string, unknown>;
-            const rawMode = typeof ov['permissionMode'] === 'string' && (PERMISSION_MODES as readonly string[]).includes(ov['permissionMode'])
-              ? (ov['permissionMode'] as PermissionMode)
-              : undefined;
-            const rawEffort = typeof ov['reasoningEffort'] === 'string' && (REASONING_EFFORTS as readonly string[]).includes(ov['reasoningEffort'])
-              ? (ov['reasoningEffort'] as ReasoningEffort)
-              : undefined;
-            const rawAcp = typeof ov['acpAgentId'] === 'string' && ov['acpAgentId'].trim() ? ov['acpAgentId'].trim() : undefined;
-            const rawPrompt = typeof ov['systemPrompt'] === 'string' && ov['systemPrompt'].trim() ? ov['systemPrompt'] : undefined;
-            savedOverrides = {
-              ...(rawMode ? { permissionMode: rawMode } : {}),
-              ...(rawEffort ? { reasoningEffort: rawEffort } : {}),
-              ...(rawAcp ? { acpAgentId: rawAcp } : {}),
-              ...(rawPrompt ? { systemPrompt: rawPrompt } : {}),
-            };
-          }
-        } catch {
-          // Best-effort: continue with session & runtime state fields
-        }
-        const effectiveDriverId = ctx.sshActive ? 'native' : currentSess?.driverId;
-        const effectivePermissionMode = savedOverrides?.permissionMode ?? st.permissionMode;
-        const effectiveReasoningEffort = savedOverrides?.reasoningEffort;
-        const compacted = await ctx.client.call<SessionRecord>('session.create', {
-          projectId: currentSess?.projectId ?? ctx.projectId,
-          title: `Compacted (${msgs.length} msgs)`,
-          ...(effectiveDriverId ? { driverId: effectiveDriverId } : {}),
-          ...(currentSess?.model ? { model: currentSess.model } : {}),
-          ...(currentSess?.worktreePath ? { worktreePath: currentSess.worktreePath } : {}),
-          ...(currentSess?.branchName ? { branchName: currentSess.branchName } : {}),
-          ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
-          ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
-          ...(savedOverrides?.acpAgentId ? { acpAgentId: savedOverrides.acpAgentId } : {}),
-          ...(savedOverrides?.systemPrompt ? { systemPrompt: savedOverrides.systemPrompt } : {}),
+        const res = await ctx.client.call<{
+          readonly ok?: boolean | undefined;
+          readonly messagesBefore: number;
+          readonly messagesAfter: number;
+          readonly compacted: boolean;
+          readonly strategy?: string | undefined;
+          readonly snapshotId?: string | undefined;
+        }>('session.compact', {
+          sessionId: ctx.sessionId,
+          ...(focus ? { focus } : {}),
         });
-        ctx.setSessionId(compacted.id);
+        await ctx.client.loadSessionDetail(ctx.sessionId);
         ctx.refreshStatus?.();
-        const seedPrompt = `Continuing compacted conversation (${msgs.length} prior messages).${focus ? ` Focus: ${focus}` : ''}\nRecent context:\n${summaryLines.join('\n')}\nAcknowledge briefly and stand by.`;
-        await ctx.client.call('turn.send', { sessionId: compacted.id, content: seedPrompt });
-        ctx.write(`Compacted ${msgs.length} messages into session ${sanitizeDisplayText(compacted.id)}.\n`);
+        if (res.compacted) {
+          ctx.write(
+            `Compacted conversation (${res.messagesBefore} -> ${res.messagesAfter} messages${res.snapshotId ? `, snapshot ${sanitizeDisplayText(res.snapshotId)}` : ''}).\n`,
+          );
+        } else {
+          ctx.write(`Conversation is already compact (${res.messagesAfter} messages).\n`);
+        }
       },
     }),
     defineCommand({
@@ -1389,9 +1354,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'mcp',
       category: 'system',
-      summary: 'List, add, remove, or import out-of-process MCP servers',
-      usage: '/mcp [list|add <id> <url|cmd...>|remove <id>|import]',
-      complete: (a) => (a.length <= 1 ? ['list', 'add', 'remove', 'import'] : []),
+      summary: 'List, add, reconnect, remove, or import out-of-process MCP servers',
+      usage: '/mcp [list|add <id> <url|cmd...>|reconnect <id>|remove <id>|import]',
+      complete: (a) => (a.length <= 1 ? ['list', 'add', 'reconnect', 'remove', 'import'] : []),
       async run(args, ctx) {
         if (args[0] === 'import') {
           if (ctx.sshActive) {
@@ -1400,6 +1365,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           }
           const res = await ctx.client.call<{ imported: string[]; warnings: string[] }>('mcp.servers.importProjectConfig', { workspaceRoot: ctx.cwd });
           ctx.write(`Imported ${res.imported.length} MCP server(s) from .mcp.json.${res.warnings.length ? ` Warnings: ${res.warnings.map(sanitizeDisplayText).join('; ')}` : ''}\n`);
+          return;
+        }
+        if (args[0] === 'reconnect' && args[1]) {
+          if (ctx.sshActive) {
+            ctx.write('Refused /mcp reconnect while --ssh is active: local MCP server management is disabled under remote-only SSH isolation.\n');
+            return;
+          }
+          const res = await ctx.client.call<{ id: string; toolNames: string[] }>('mcp.servers.reconnect', { id: args[1] });
+          ctx.write(`Reconnected MCP server "${sanitizeDisplayText(res.id)}" (${res.toolNames.length} tools).\n`);
           return;
         }
         if (args[0] === 'remove' && args[1]) {
@@ -1431,9 +1405,23 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('mcp');
           return;
         }
-        const res = await ctx.client.call<{ servers: Array<{ id: string; transport: string; toolCount: number }> }>('mcp.servers.list', {});
-        if (res.servers.length === 0) { ctx.write('No MCP servers connected.\n'); return; }
-        for (const s of res.servers) ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}) — ${s.toolCount} tools\n`);
+        const res = await ctx.client.call<{
+          servers: Array<{
+            id: string;
+            transport: string;
+            toolCount: number;
+            status?: string;
+            lastError?: string;
+          }>;
+        }>('mcp.servers.list', {});
+        if (res.servers.length === 0) { ctx.write('No MCP servers configured.\n'); return; }
+        for (const s of res.servers) {
+          const status = s.status ?? 'connected';
+          const detail = status === 'connected'
+            ? `${s.toolCount} tools`
+            : `${sanitizeDisplayText(status)}${s.lastError ? `: ${sanitizeDisplayText(s.lastError)}` : ''}`;
+          ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}) — ${detail}\n`);
+        }
       },
     }),
     defineCommand({
@@ -1722,13 +1710,18 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write('Usage: /workflows run <id> [--wait]\n');
             return;
           }
-          const method = wait ? 'workflows.run' : 'workflows.start';
-          const run = await callWithAutoEnable<{ runId: string; status: string }>(ctx, 'mod-workflows', method, { workflowId });
-          ctx.write(
-            wait
-              ? `Workflow run ${sanitizeDisplayText(run.runId)}: ${sanitizeDisplayText(run.status)}\n`
-              : `Started workflow run ${sanitizeDisplayText(run.runId)} [${sanitizeDisplayText(run.status)}]\n`,
+          const started = await callWithAutoEnable<{ readonly runId: string; readonly status: string }>(
+            ctx,
+            'mod-workflows',
+            'workflows.start',
+            { workflowId },
           );
+          if (!wait) {
+            ctx.write(`Started workflow run ${sanitizeDisplayText(started.runId)} [${sanitizeDisplayText(started.status)}]\n`);
+            return;
+          }
+          const finalRun = await waitForWorkflowRunCompletion(ctx.client, started.runId, started);
+          ctx.write(`Workflow run ${sanitizeDisplayText(finalRun.runId)}: ${sanitizeDisplayText(finalRun.status)}\n`);
           return;
         }
         if (args[0] === 'runs') {

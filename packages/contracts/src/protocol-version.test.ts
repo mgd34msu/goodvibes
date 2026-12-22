@@ -32,7 +32,7 @@ describe('wire protocol version & non-breaking handshake', () => {
       checkProtocolCompatibility({
         protocolVersion: 1,
         minClientProtocolVersion: 1,
-        version: '4.2.5',
+        version: '4.2.6',
       }),
     ).toEqual({
       compatible: true,
@@ -63,7 +63,7 @@ describe('wire protocol version & non-breaking handshake', () => {
         kind: 'hello',
         protocolVersion: 1,
         minClientProtocolVersion: 1,
-        version: '4.2.5',
+        version: '4.2.6',
       }).success,
     ).toBe(true);
 

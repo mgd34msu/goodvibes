@@ -12,11 +12,8 @@ import {
   type ContractAttemptView,
 } from './AttemptComparison.tsx';
 import { AutonomySlider } from './AutonomySlider.tsx';
-import {
-  BranchCompareDrawer,
-  DEFAULT_VISIBLE_DIFF_ROWS,
-  collectBranchLineage,
-} from './BranchCompareDrawer.tsx';
+import { BranchCompareDrawer, DEFAULT_VISIBLE_DIFF_ROWS, collectBranchLineage } from './BranchCompareDrawer.tsx';
+import { ChatView } from './ChatView.tsx';
 import {
   CompactionRestoreCard,
   computeCompactionSavings,
@@ -543,5 +540,113 @@ describe('component parity & defect regression proofs', () => {
     );
     expect(authGateHtml).toContain('Disconnected from local daemon');
     expect(authGateHtml).not.toContain('SSE connection failed (401)');
+  });
+
+  test('ChatView and WorkView render honest network isolation warnings and never show Offline when networkIsolationUnavailable is true', () => {
+    const activeSess: SessionRecord = {
+      id: 'sess_ext',
+      projectId: 'proj_1',
+      title: 'Claude Session',
+      driverId: 'claude-code',
+      status: 'waiting_approval',
+      activeTurnId: 'turn_1',
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const unavailableState = {
+      ...createInitialClientState(),
+      sessions: [activeSess],
+      approvals: [
+        {
+          id: 'apr_unavail',
+          sessionId: activeSess.id,
+          turnId: 'turn_1',
+          callId: 'call_1',
+          toolName: 'Bash',
+          riskClass: 'exec' as const,
+          status: 'pending' as const,
+          summary: 'Run curl https://api.github.com',
+          detail: 'curl https://api.github.com',
+          networkIsolationUnavailable: true,
+          detectedDestinations: ['api.github.com'],
+          createdAt: 1,
+        },
+      ],
+    };
+
+    const chatUnavailableHtml = renderToStaticMarkup(
+      <ChatView
+        client={null}
+        state={unavailableState}
+        activeSession={activeSess}
+        activeCwd="."
+        reasoningEffort="medium"
+        onChangeReasoningEffort={noop}
+        onSlashCommand={async () => false}
+        onNotify={noop}
+        onSelectSession={noop}
+        onEnsureSession={async () => activeSess.id}
+        onOpenSettings={noop}
+        onOpenInspectorTab={noop}
+      />,
+    );
+    expect(chatUnavailableHtml).toContain('External agent / unconfined host — GoodVibes cannot isolate network for this command');
+    expect(chatUnavailableHtml).toContain('api.github.com');
+    expect(chatUnavailableHtml).toContain('Approve Once');
+    expect(chatUnavailableHtml).not.toContain('Approve Once (Offline)');
+    expect(chatUnavailableHtml).not.toContain('Approve Once Offline');
+    expect(chatUnavailableHtml).not.toContain('Approve Once (With Network)');
+    expect(chatUnavailableHtml).not.toContain('Network isolated by default');
+
+    const workUnavailableHtml = renderToStaticMarkup(
+      <WorkView
+        client={null}
+        state={unavailableState}
+        initialTab="approvals"
+        onSelectSession={noop}
+        onNotify={noop}
+      />,
+    );
+    expect(workUnavailableHtml).toContain('External agent / unconfined host — GoodVibes cannot isolate network for this command');
+    expect(workUnavailableHtml).toContain('api.github.com');
+    expect(workUnavailableHtml).toContain('Approve Once');
+    expect(workUnavailableHtml).not.toContain('Approve Once (Offline)');
+    expect(workUnavailableHtml).not.toContain('Approve Once (With Network)');
+    expect(workUnavailableHtml).not.toContain('Network isolated by default');
+
+    const isolatedState = {
+      ...createInitialClientState(),
+      sessions: [{ ...activeSess, id: 'sess_native', driverId: 'native' as const }],
+      approvals: [
+        {
+          id: 'apr_iso',
+          sessionId: 'sess_native',
+          turnId: 'turn_2',
+          callId: 'call_2',
+          toolName: 'exec',
+          riskClass: 'exec' as const,
+          status: 'pending' as const,
+          summary: 'Run curl https://registry.npmjs.org',
+          detail: 'curl https://registry.npmjs.org',
+          networkIsolated: true,
+          detectedDestinations: ['registry.npmjs.org'],
+          createdAt: 2,
+        },
+      ],
+    };
+
+    const workIsolatedHtml = renderToStaticMarkup(
+      <WorkView
+        client={null}
+        state={isolatedState}
+        initialTab="approvals"
+        onSelectSession={noop}
+        onNotify={noop}
+      />,
+    );
+    expect(workIsolatedHtml).toContain('Network isolated by default');
+    expect(workIsolatedHtml).toContain('registry.npmjs.org');
+    expect(workIsolatedHtml).toContain('Approve Once (With Network)');
+    expect(workIsolatedHtml).toContain('Approve Once (Offline)');
   });
 });

@@ -196,8 +196,24 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
     }
     detailBlock = `${detailLines.join('\n')}\n`;
   }
-  const keys = `│ [${ansiWrap(theme.success, 'y')}] once  [${ansiWrap(theme.accent, 'a')}] session  [${ansiWrap(theme.accent, 'w')}] workspace  [${ansiWrap(theme.danger, 'n')}] deny  (instant keypress)`;
-  return `\n${border}\n${headerLine}\n${summaryBlock ? `${summaryBlock}\n` : ''}${detailBlock}${keys}\n${footer}\n`;
+  let networkBlock = '';
+  const destSuffix = approval.detectedDestinations && approval.detectedDestinations.length > 0
+    ? ` · Destinations: ${approval.detectedDestinations.join(', ')}`
+    : '';
+  if (approval.networkIsolated) {
+    const netWrapped = wrapApprovalTextLines(`Network isolated by default${destSuffix}`, innerW, 4);
+    networkBlock = `${netWrapped.lines.map((line) => `│ ${ansiWrap(theme.accent, line)}`).join('\n')}\n`;
+  } else if (approval.networkIsolationUnavailable) {
+    const netWrapped = wrapApprovalTextLines(
+      `External agent / unconfined host — GoodVibes cannot isolate network for this command${destSuffix}`,
+      innerW,
+      4,
+    );
+    networkBlock = `${netWrapped.lines.map((line) => `│ ${ansiWrap(theme.warning, line)}`).join('\n')}\n`;
+  }
+  const onceLabel = approval.networkIsolated ? 'once (offline)' : 'once';
+  const keys = `│ [${ansiWrap(theme.success, 'y')}] ${onceLabel}  [${ansiWrap(theme.accent, 'a')}] session  [${ansiWrap(theme.accent, 'w')}] workspace  [${ansiWrap(theme.danger, 'n')}] deny  (instant keypress)`;
+  return `\n${border}\n${headerLine}\n${summaryBlock ? `${summaryBlock}\n` : ''}${detailBlock}${networkBlock}${keys}\n${footer}\n`;
 }
 
 /** Render live queued follow-up messages visibly below the stream. */

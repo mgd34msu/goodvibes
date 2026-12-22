@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
-import type { DriverId, PermissionMode } from '@goodvibes/contracts';
+import { unrefTimer, type DriverId, type PermissionMode } from '@goodvibes/contracts';
 import type { DriverMcpServerSpec, DriverSession } from '@goodvibes/driver-core';
+import { redactLocalText } from '@goodvibes/redaction';
 import { ensurePrivateSafeTmpCwd } from '@goodvibes/sandbox';
 import { isUnresolvedSecretRefValue, type EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
@@ -18,7 +19,12 @@ import {
   type McpOAuthTokenRecord,
 } from '@goodvibes/tools-core';
 import { validateWorkspacePath, withKeyedLock } from './auth-principals.ts';
-import type { ActiveMcpToolCallContext, DaemonContext, McpConnectConfig } from './daemon-context.ts';
+import type {
+  ActiveMcpToolCallContext,
+  DaemonContext,
+  McpConnectConfig,
+  McpServerConnectionState,
+} from './daemon-context.ts';
 import { ensureMcpServersSchema } from './daemon-migrations.ts';
 
 const heldMcpServerLocksStorage = new AsyncLocalStorage<ReadonlySet<string>>();
@@ -190,9 +196,30 @@ export interface DaemonMcpManager {
   readonly connectAndPersistMcpServer: (
     cfg: McpConnectConfig,
   ) => Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }>;
+  readonly reconnectMcpServer: (
+    id: string,
+  ) => Promise<{ readonly id: string; readonly toolNames: readonly string[]; readonly digest: string }>;
+  readonly cancelMcpReconnect: (id: string) => void;
+  readonly disposeMcpReconnectTimers: () => void;
   readonly collectDriverMcpSpecs: (driverId?: DriverId, sessionId?: string) => DriverMcpServerSpec[];
   readonly restoreSavedMcpServers: () => Promise<void>;
 }
+
+interface SavedMcpServerRow {
+  readonly id: string;
+  readonly transport: string;
+  readonly command_json: string | null;
+  readonly url: string | null;
+  readonly cwd: string;
+  readonly use_bubblewrap: number;
+  readonly boundary: string | null;
+  readonly isolate_network: number;
+  readonly expected_digest: string | null;
+  readonly explicit_tools_pin: number;
+}
+
+const DEFAULT_MCP_RECONNECT_BASE_DELAY_MS = 5_000;
+const DEFAULT_MCP_RECONNECT_MAX_DELAY_MS = 60_000;
 
 export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager {
   const {
@@ -212,6 +239,80 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     mcpPinStore,
     hasOsContainment,
   } = daemon;
+  const mcpServerStates: Map<string, McpServerConnectionState> =
+    daemon.mcpServerStates ?? new Map<string, McpServerConnectionState>();
+  const getSecretValues = (): readonly string[] =>
+    typeof daemon.secretValuesProvider === 'function' ? daemon.secretValuesProvider() : [];
+  const rawBaseDelay = daemon.options?.mcpReconnectBaseDelayMs;
+  const rawMaxDelay = daemon.options?.mcpReconnectMaxDelayMs;
+  const reconnectBaseDelayMs =
+    typeof rawBaseDelay === 'number' && Number.isFinite(rawBaseDelay) && rawBaseDelay > 0
+      ? Math.max(1, Math.floor(rawBaseDelay))
+      : DEFAULT_MCP_RECONNECT_BASE_DELAY_MS;
+  const reconnectMaxDelayMs =
+    typeof rawMaxDelay === 'number' && Number.isFinite(rawMaxDelay) && rawMaxDelay > 0
+      ? Math.max(reconnectBaseDelayMs, Math.floor(rawMaxDelay))
+      : Math.max(reconnectBaseDelayMs, DEFAULT_MCP_RECONNECT_MAX_DELAY_MS);
+  const computeReconnectDelayMs = (attemptCount: number): number =>
+    Math.min(reconnectMaxDelayMs, reconnectBaseDelayMs * (2 ** Math.min(Math.max(attemptCount - 1, 0), 6)));
+
+  const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const reconnectGeneration = new Map<string, number>();
+
+  const clearReconnectTimerOnly = (id: string): void => {
+    const existing = reconnectTimers.get(id);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      reconnectTimers.delete(id);
+    }
+    reconnectGeneration.set(id, (reconnectGeneration.get(id) ?? 0) + 1);
+  };
+
+  const cancelMcpReconnect = (id: string): void => {
+    clearReconnectTimerOnly(id);
+    mcpServerStates.delete(id);
+  };
+
+  const disposeMcpReconnectTimers = (): void => {
+    for (const [id, timer] of [...reconnectTimers.entries()]) {
+      clearTimeout(timer);
+      reconnectTimers.delete(id);
+      reconnectGeneration.set(id, (reconnectGeneration.get(id) ?? 0) + 1);
+    }
+  };
+
+  const loadSavedMcpServerRow = (id: string): SavedMcpServerRow | null => {
+    if (sink.isClosed()) return null;
+    return sink.db
+      .query<SavedMcpServerRow, [string]>(
+        'SELECT id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, explicit_tools_pin FROM mcp_servers WHERE id = ?',
+      )
+      .get(id);
+  };
+
+  const buildConnectConfigFromSavedRow = (row: SavedMcpServerRow): McpConnectConfig => {
+    const encHeaders = secrets.get(`mcp.${row.id}.headers`);
+    const encEnv = secrets.get(`mcp.${row.id}.env`);
+    const boundary: 'host-allowed' | 'required' | undefined =
+      row.boundary === 'required' || row.boundary === 'host-allowed' ? row.boundary : undefined;
+    return {
+      id: row.id,
+      transport: row.transport === 'sse' ? 'sse' : row.transport === 'http' ? 'http' : 'stdio',
+      command: row.command_json ? (JSON.parse(row.command_json) as string[]) : undefined,
+      url: row.url ?? undefined,
+      headers: encHeaders ? (JSON.parse(encHeaders) as Record<string, string>) : undefined,
+      env: encEnv ? (JSON.parse(encEnv) as Record<string, string>) : undefined,
+      cwd: row.cwd,
+      useBubblewrap: row.use_bubblewrap !== 0,
+      boundary,
+      isolateNetwork: row.isolate_network === 1,
+      expectedToolsDigest: row.expected_digest ?? undefined,
+      hasExplicitToolsPin: row.explicit_tools_pin === 1,
+      persist: false,
+      isPersistedServer: true,
+      replace: true,
+    };
+  };
 
   // Live MCP client manager + SQLite persistence (`mcp_servers`; headers/env stored encrypted in EncryptedSecretsStore)
   ensureMcpServersSchema(sink.db);
@@ -686,6 +787,13 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           ...(referencedSecretKeys.size > 0 ? { referencedSecretKeys } : {}),
         });
         clientCommitted = true;
+        clearReconnectTimerOnly(cfg.id);
+        mcpServerStates.set(cfg.id, {
+          id: cfg.id,
+          status: 'connected',
+          lastAttemptAt: Date.now(),
+          attemptCount: 0,
+        });
         if (allowOAuthTokenPersistence && pendingRefreshedOAuthToken && mcpClients.get(cfg.id)?.client === client) {
           secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, JSON.stringify(pendingRefreshedOAuthToken), 'daemon-needed');
           pendingRefreshedOAuthToken = undefined;
@@ -758,46 +866,136 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     return out;
   };
 
-  const restoreSavedMcpServers = async (): Promise<void> => {
-    const savedMcpRows = sink.db.query<
-      {
-        id: string;
-        transport: string;
-        command_json: string | null;
-        url: string | null;
-        cwd: string;
-        use_bubblewrap: number;
-        boundary: string | null;
-        isolate_network: number;
-        expected_digest: string | null;
-        explicit_tools_pin: number;
-      },
-      []
-    >('SELECT id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, explicit_tools_pin FROM mcp_servers').all();
-    for (const row of savedMcpRows) {
+  const scheduleReconnect = (id: string, attemptCount: number, delayMs: number): void => {
+    if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+    const prevTimer = reconnectTimers.get(id);
+    if (prevTimer !== undefined) {
+      clearTimeout(prevTimer);
+      reconnectTimers.delete(id);
+    }
+    const gen = (reconnectGeneration.get(id) ?? 0) + 1;
+    reconnectGeneration.set(id, gen);
+    const timer = setTimeout(() => {
+      if (reconnectTimers.get(id) === timer) {
+        reconnectTimers.delete(id);
+      }
+      if (reconnectGeneration.get(id) !== gen) return;
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+      void runWithMcpServerLock(mcpServerLocks, id, async () => {
+        if (reconnectGeneration.get(id) !== gen) return;
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+        const row = loadSavedMcpServerRow(id);
+        if (!row) {
+          mcpServerStates.delete(id);
+          return;
+        }
+        if (mcpClients.has(id)) {
+          return;
+        }
+        try {
+          await connectAndPersistMcpServer(buildConnectConfigFromSavedRow(row));
+          console.info(`[goodvibes-daemon] Persisted MCP server "${row.id}" reconnected`);
+        } catch (err) {
+          if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+          if (reconnectGeneration.get(id) !== gen || mcpClients.has(id)) return;
+          if (!loadSavedMcpServerRow(id)) {
+            mcpServerStates.delete(id);
+            return;
+          }
+          const errMsg = redactLocalText(err instanceof Error ? err.message : String(err), getSecretValues());
+          const nextAttemptCount = attemptCount + 1;
+          const now = Date.now();
+          const nextDelayMs = computeReconnectDelayMs(nextAttemptCount);
+          mcpServerStates.set(id, {
+            id,
+            status: 'reconnecting',
+            lastError: errMsg,
+            lastAttemptAt: now,
+            nextRetryAt: now + nextDelayMs,
+            attemptCount: nextAttemptCount,
+          });
+          scheduleReconnect(id, nextAttemptCount, nextDelayMs);
+        }
+      }).catch(() => {
+        // Guard against unhandled rejection during shutdown
+      });
+    }, delayMs);
+    unrefTimer(timer);
+    reconnectTimers.set(id, timer);
+  };
+
+  const reconnectMcpServer = async (
+    id: string,
+  ): Promise<{ readonly id: string; readonly toolNames: readonly string[]; readonly digest: string }> =>
+    runWithMcpServerLock(mcpServerLocks, id, async () => {
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+        throw new Error('Daemon shutting down');
+      }
+      clearReconnectTimerOnly(id);
+      const gen = reconnectGeneration.get(id) ?? 0;
+      const row = loadSavedMcpServerRow(id);
+      if (!row) {
+        throw new Error(`Persisted MCP server not found: ${id}`);
+      }
       try {
-        const encHeaders = secrets.get(`mcp.${row.id}.headers`);
-        const encEnv = secrets.get(`mcp.${row.id}.env`);
-        const boundary: 'host-allowed' | 'required' | undefined =
-          row.boundary === 'required' || row.boundary === 'host-allowed' ? row.boundary : undefined;
-        await connectAndPersistMcpServer({
+        const res = await connectAndPersistMcpServer(buildConnectConfigFromSavedRow(row));
+        return {
+          id: res.id,
+          toolNames: res.toolNames,
+          digest: res.digest ?? row.expected_digest ?? '',
+        };
+      } catch (err) {
+        if (
+          !live.daemonStopped
+          && !daemonShutdownAbort.signal.aborted
+          && !sink.isClosed()
+          && reconnectGeneration.get(id) === gen
+          && !mcpClients.has(id)
+          && loadSavedMcpServerRow(id)
+        ) {
+          const errMsg = redactLocalText(err instanceof Error ? err.message : String(err), getSecretValues());
+          const nextAttemptCount = (mcpServerStates.get(id)?.attemptCount ?? 0) + 1;
+          const now = Date.now();
+          const nextDelayMs = computeReconnectDelayMs(nextAttemptCount);
+          mcpServerStates.set(id, {
+            id,
+            status: 'reconnecting',
+            lastError: errMsg,
+            lastAttemptAt: now,
+            nextRetryAt: now + nextDelayMs,
+            attemptCount: nextAttemptCount,
+          });
+          scheduleReconnect(id, nextAttemptCount, nextDelayMs);
+        }
+        throw err;
+      }
+    });
+
+  const restoreSavedMcpServers = async (): Promise<void> => {
+    const savedMcpRows = sink.db.query<SavedMcpServerRow, []>(
+      'SELECT id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, explicit_tools_pin FROM mcp_servers',
+    ).all();
+    for (const row of savedMcpRows) {
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) break;
+      try {
+        await connectAndPersistMcpServer(buildConnectConfigFromSavedRow(row));
+      } catch (err) {
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) break;
+        const errMsg = redactLocalText(err instanceof Error ? err.message : String(err), getSecretValues());
+        console.warn(
+          `[goodvibes-daemon] Persisted MCP server "${row.id}" failed to connect at boot (${errMsg}); scheduling background reconnect`,
+        );
+        const now = Date.now();
+        const delayMs = computeReconnectDelayMs(1);
+        mcpServerStates.set(row.id, {
           id: row.id,
-          transport: row.transport === 'sse' ? 'sse' : row.transport === 'http' ? 'http' : 'stdio',
-          command: row.command_json ? (JSON.parse(row.command_json) as string[]) : undefined,
-          url: row.url ?? undefined,
-          headers: encHeaders ? (JSON.parse(encHeaders) as Record<string, string>) : undefined,
-          env: encEnv ? (JSON.parse(encEnv) as Record<string, string>) : undefined,
-          cwd: row.cwd,
-          useBubblewrap: row.use_bubblewrap !== 0,
-          boundary,
-          isolateNetwork: row.isolate_network === 1,
-          expectedToolsDigest: row.expected_digest ?? undefined,
-          hasExplicitToolsPin: row.explicit_tools_pin === 1,
-          persist: false,
-          isPersistedServer: true,
+          status: 'reconnecting',
+          lastError: errMsg,
+          lastAttemptAt: now,
+          nextRetryAt: now + delayMs,
+          attemptCount: 1,
         });
-      } catch {
-        // Leave persisted row intact if external MCP server is temporarily offline
+        scheduleReconnect(row.id, 1, delayMs);
       }
     }
   };
@@ -805,6 +1003,9 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   return {
     evictExternalDriverSessionsForMcpChange,
     connectAndPersistMcpServer,
+    reconnectMcpServer,
+    cancelMcpReconnect,
+    disposeMcpReconnectTimers,
     collectDriverMcpSpecs,
     restoreSavedMcpServers,
   };

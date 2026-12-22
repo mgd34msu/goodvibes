@@ -199,7 +199,7 @@ describe('+ fixes', () => {
       const admitC = await nodeA.admitMember({
         candidateNodeId: 'node-c',
         candidateLabel: 'C',
-        candidateVersion: '4.2.5',
+        candidateVersion: '4.2.6',
         candidatePublicKeys: { identityPublicPem: keysC.identityPublicPem, agreementPublicPem: keysC.agreementPublicPem },
         joinKey: created.joinKey,
       });
@@ -210,7 +210,7 @@ describe('+ fixes', () => {
       const admitD = await nodeA.admitMember({
         candidateNodeId: 'node-d',
         candidateLabel: 'D',
-        candidateVersion: '4.2.5',
+        candidateVersion: '4.2.6',
         candidatePublicKeys: { identityPublicPem: keysD.identityPublicPem, agreementPublicPem: keysD.agreementPublicPem },
         joinKey: created.joinKey,
       });
@@ -226,7 +226,7 @@ describe('+ fixes', () => {
       const admitB1 = await nodeA.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B-Losing',
-        candidateVersion: '4.2.5',
+        candidateVersion: '4.2.6',
         candidatePublicKeys: { identityPublicPem: keysB1.identityPublicPem, agreementPublicPem: keysB1.agreementPublicPem },
         joinKey: created.joinKey,
       });
@@ -241,7 +241,7 @@ describe('+ fixes', () => {
       const admitB2 = await nodeC.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B-Winning',
-        candidateVersion: '4.2.5',
+        candidateVersion: '4.2.6',
         candidatePublicKeys: { identityPublicPem: keysB2.identityPublicPem, agreementPublicPem: keysB2.agreementPublicPem },
         joinKey: created.joinKey,
       });
@@ -478,7 +478,7 @@ describe('+ fixes', () => {
       const admit = await nodeA.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B',
-        candidateVersion: '4.2.5',
+        candidateVersion: '4.2.6',
         candidatePublicKeys: { identityPublicPem: keysBrt.identityPublicPem, agreementPublicPem: keysBrt.agreementPublicPem },
         joinKey: created.joinKey,
       });
@@ -709,7 +709,7 @@ describe('+ fixes', () => {
       const admitC = await nodeA.admitMember({
         candidateNodeId: 'node-c',
         candidateLabel: 'C',
-        candidateVersion: '4.2.5',
+        candidateVersion: '4.2.6',
         candidatePublicKeys: { identityPublicPem: keysC.identityPublicPem, agreementPublicPem: keysC.agreementPublicPem },
         joinKey: created.joinKey,
       });
@@ -724,7 +724,7 @@ describe('+ fixes', () => {
       const admitB1 = await nodeA.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B1',
-        candidateVersion: '4.2.5',
+        candidateVersion: '4.2.6',
         candidatePublicKeys: { identityPublicPem: keysB1.identityPublicPem, agreementPublicPem: keysB1.agreementPublicPem },
         joinKey: created.joinKey,
       });
@@ -735,7 +735,7 @@ describe('+ fixes', () => {
       const admitB2 = await nodeC.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B2',
-        candidateVersion: '4.2.5',
+        candidateVersion: '4.2.6',
         candidatePublicKeys: { identityPublicPem: keysB2.identityPublicPem, agreementPublicPem: keysB2.agreementPublicPem },
         joinKey: created.joinKey,
       });
@@ -1033,7 +1033,7 @@ describe('+ fixes', () => {
         const admitB = await nodeA.admitMember({
           candidateNodeId: 'node-b',
           candidateLabel: 'B',
-          candidateVersion: '4.2.5',
+          candidateVersion: '4.2.6',
           candidatePublicKeys: { identityPublicPem: keysB.identityPublicPem, agreementPublicPem: keysB.agreementPublicPem },
           joinKey: created.joinKey,
         });
@@ -1044,7 +1044,7 @@ describe('+ fixes', () => {
         const admitC = await nodeA.admitMember({
           candidateNodeId: 'node-c',
           candidateLabel: 'C',
-          candidateVersion: '4.2.5',
+          candidateVersion: '4.2.6',
           candidatePublicKeys: { identityPublicPem: keysC.identityPublicPem, agreementPublicPem: keysC.agreementPublicPem },
           joinKey: created.joinKey,
         });
@@ -1164,7 +1164,7 @@ describe('+ fixes', () => {
           state: {
             nodeId: 'node-b',
             label: 'B',
-            version: '4.2.5',
+            version: '4.2.6',
             identityPublicPem: keysB.identityPublicPem,
             agreementPublicPem: keysB.agreementPublicPem,
             updatedAt: clock.now(),

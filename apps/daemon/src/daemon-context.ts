@@ -122,6 +122,10 @@ export interface DaemonOptions {
   readonly managedPolicyPath?: string | undefined;
   /** Optional vault master-key storage mode override (`auto` | `keychain` | `file`). */
   readonly keyStorage?: MasterKeyStorageMode | undefined;
+  /** Optional base delay in ms for background persisted MCP reconnect backoff (defaults to 5_000). */
+  readonly mcpReconnectBaseDelayMs?: number | undefined;
+  /** Optional maximum delay in ms for background persisted MCP reconnect backoff (defaults to 60_000). */
+  readonly mcpReconnectMaxDelayMs?: number | undefined;
 }
 
 export interface RunningDaemon {
@@ -226,6 +230,15 @@ export interface ActiveDriverSessionEntry {
   permissionMode: PermissionMode;
   isNonOwner: boolean;
   mcpGeneration: number;
+}
+
+export interface McpServerConnectionState {
+  readonly id: string;
+  readonly status: 'connected' | 'reconnecting' | 'offline';
+  readonly lastError?: string | undefined;
+  readonly lastAttemptAt: number;
+  readonly nextRetryAt?: number | undefined;
+  readonly attemptCount: number;
 }
 
 export interface McpClientEntry {
@@ -391,6 +404,7 @@ export interface DaemonContext {
   }>;
   readonly pendingMcpOAuthFlows: Map<string, PendingMcpOAuthFlow>;
   readonly mcpClients: Map<string, McpClientEntry>;
+  readonly mcpServerStates: Map<string, McpServerConnectionState>;
   readonly mcpServerLocks: Map<string, Promise<void>>;
   readonly mcpPinStore: McpToolPinStore;
   readonly phoneCommandStore: PhoneCommandStore;
@@ -494,6 +508,11 @@ export interface DaemonContext {
   connectAndPersistMcpServer: (
     cfg: McpConnectConfig,
   ) => Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }>;
+  reconnectMcpServer: (
+    id: string,
+  ) => Promise<{ readonly id: string; readonly toolNames: readonly string[]; readonly digest: string }>;
+  cancelMcpReconnect: (id: string) => void;
+  disposeMcpReconnectTimers: () => void;
   evictExternalDriverSessionsForMcpChange: () => Promise<void>;
   collectDriverMcpSpecs: (driverId?: DriverId, sessionId?: string) => DriverMcpServerSpec[];
   markPeerExposed: (sessionId: string) => void;

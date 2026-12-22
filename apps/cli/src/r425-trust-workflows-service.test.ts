@@ -65,18 +65,24 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
     expect(launchd).toContain('<string>1</string>');
   });
 
-  test('goodvibes workflows run defaults to non-blocking workflows.start and supports --wait for blocking workflows.run', async () => {
+  test('goodvibes workflows run defaults to non-blocking workflows.start and --wait polls workflows.runDetail without 30s RPC timeout', async () => {
+    let detailPolls = 0;
     const client = new StubCliClient((method, params) => {
       if (method === 'workflows.start') {
         return { runId: 'run_async_1', workflowId: params['workflowId'], status: 'running' };
       }
-      if (method === 'workflows.run') {
-        return { runId: 'run_sync_2', workflowId: params['workflowId'], status: 'completed' };
+      if (method === 'workflows.runDetail') {
+        detailPolls += 1;
+        return {
+          runId: String(params['runId']),
+          workflowId: 'nightly',
+          status: detailPolls >= 2 ? 'completed' : 'running',
+        };
       }
       return {};
     });
 
-    // Default: `goodvibes workflows run nightly` -> workflows.start
+    // Default: `goodvibes workflows run nightly` -> workflows.start (returns immediately)
     const parsedAsync = parseCliArgs(['workflows', 'run', 'nightly']);
     expect(parsedAsync.parseError).toBeUndefined();
     expect(parsedAsync.command).toBe('workflows');
@@ -94,7 +100,7 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
     expect(client.calls[0]).toEqual({ method: 'workflows.start', params: { workflowId: 'nightly' } });
     expect(out1).toContain('run_async_1');
 
-    // Explicit `--wait`: `goodvibes workflows run nightly --wait` -> workflows.run
+    // Explicit `--wait`: `goodvibes workflows run nightly --wait` -> workflows.start + workflows.runDetail polling (never blocking workflows.run!)
     const parsedWait = parseCliArgs(['workflows', 'run', 'nightly', '--wait']);
     expect(parsedWait.parseError).toBeUndefined();
     let out2 = '';
@@ -108,10 +114,12 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
       errOut: () => {},
     });
     expect(code2).toBe(0);
-    expect(client.calls[1]).toEqual({ method: 'workflows.run', params: { workflowId: 'nightly' } });
-    expect(out2).toContain('run_sync_2');
+    expect(client.calls.some((c) => c.method === 'workflows.run')).toBe(false);
+    expect(client.calls.some((c) => c.method === 'workflows.runDetail' && c.params['runId'] === 'run_async_1')).toBe(true);
+    expect(out2).toContain('completed');
 
     // `--wait` before workflowId also works
+    detailPolls = 1;
     const parsedWaitFirst = parseCliArgs(['workflows', 'run', '--wait', 'nightly']);
     expect(parsedWaitFirst.parseError).toBeUndefined();
     const code3 = await handleExtendedSubcommand({
@@ -124,7 +132,6 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
       errOut: () => {},
     });
     expect(code3).toBe(0);
-    expect(client.calls[2]).toEqual({ method: 'workflows.run', params: { workflowId: 'nightly' } });
 
     // `--wait` on a non-workflows command is rejected cleanly
     const invalidWait = parseCliArgs(['status', '--wait']);

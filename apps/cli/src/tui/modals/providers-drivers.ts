@@ -31,10 +31,14 @@ export interface McpWorkspaceServerEntry {
   readonly id: string;
   readonly transport: 'stdio' | 'http' | 'sse';
   readonly scope: 'project' | 'global';
-  readonly status: 'connected' | 'disconnected' | 'error';
+  readonly status: 'connected' | 'reconnecting' | 'offline' | 'disconnected' | 'error';
   readonly toolCount: number;
   readonly target: string;
   readonly oauthConnected?: boolean | undefined;
+  readonly lastError?: string | undefined;
+  readonly lastAttemptAt?: number | undefined;
+  readonly nextRetryAt?: number | undefined;
+  readonly attemptCount?: number | undefined;
 }
 
 export function filterMcpServers(
@@ -147,7 +151,7 @@ export function buildMcpWorkspaceModal(input: {
   const filtered = filterMcpServers(input.servers, input.query);
   const frame = beginModal(input.cols, input.rows, {
     title: 'MCP Workspace',
-    hints: [['ctrl+n', 'add'], ['ctrl+e', 'edit'], ['ctrl+d', 'del'], ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close']],
+    hints: [['⏎', 'reconnect'], ['ctrl+n', 'add'], ['ctrl+e', 'edit'], ['ctrl+d', 'del'], ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close']],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
@@ -161,11 +165,23 @@ export function buildMcpWorkspaceModal(input: {
   const rows: KitRow[] = filtered.length === 0
     ? [{ label: 'No MCP servers configured. Press Ctrl+N to add or Ctrl+O to import .mcp.json.', muted: true }]
     : filtered.map((s, idx) => ({
-        mark: s.status === 'connected' ? '●' : s.status === 'error' ? '✕' : '○',
-        markFg: s.status === 'connected' ? tokens.success : s.status === 'error' ? tokens.error : tokens.textFaint,
+        mark: s.status === 'connected'
+          ? '●'
+          : s.status === 'reconnecting'
+            ? '◐'
+            : s.status === 'offline' || s.status === 'error'
+              ? '✕'
+              : '○',
+        markFg: s.status === 'connected'
+          ? tokens.success
+          : s.status === 'reconnecting'
+            ? tokens.warning
+            : s.status === 'offline' || s.status === 'error'
+              ? tokens.error
+              : tokens.textFaint,
         label: s.id,
         desc: `${s.transport} · ${s.scope}`,
-        right: `${s.toolCount} tools`,
+        right: s.status === 'connected' ? `${s.toolCount} tools` : s.status,
         selected: idx === clamped,
         danger: input.confirmRemoveId === s.id,
         hitId: `mcp:${idx}`,
@@ -183,17 +199,45 @@ export function buildMcpWorkspaceModal(input: {
     const confirmLines: InsetLine[] = focused && input.confirmRemoveId === focused.id
       ? [{ text: `⚠ Remove "${focused.id}"? Press y or Enter to confirm, or n / Esc to cancel.`, style: { fg: tokens.error, bold: true } }, { text: '' }]
       : [];
+    const focusedStatusFg = focused
+      ? focused.status === 'connected'
+        ? tokens.success
+        : focused.status === 'reconnecting'
+          ? tokens.warning
+          : focused.status === 'offline' || focused.status === 'error'
+            ? tokens.error
+            : tokens.brand
+      : tokens.brand;
     const lines: InsetLine[] = [
       ...confirmLines,
       ...noticeLines,
       ...(focused
         ? [
             { text: focused.id, style: { fg: tokens.text, bold: true } },
-            { text: `${focused.transport} · ${focused.scope} · ${focused.status}`, style: { fg: tokens.brand } },
+            { text: `${focused.transport} · ${focused.scope} · ${focused.status}`, style: { fg: focusedStatusFg } },
             { text: '' },
             { text: `Target: ${redactLocalText(focused.target)}`, style: { fg: tokens.textMuted } },
             { text: `Tools discovered: ${focused.toolCount}`, style: { fg: tokens.textMuted } },
             ...(focused.oauthConnected ? [{ text: 'OAuth: connected', style: { fg: tokens.success } }] : []),
+            ...(focused.status !== 'connected' && focused.lastError
+              ? [
+                  { text: '' },
+                  { text: `Error: ${redactLocalText(focused.lastError)}`, style: { fg: tokens.error } },
+                ]
+              : []),
+            ...(focused.status !== 'connected' && focused.attemptCount !== undefined && focused.attemptCount > 0
+              ? [
+                  {
+                    text: focused.nextRetryAt
+                      ? `Retry attempt #${focused.attemptCount} · next ${safeIsoTime(focused.nextRetryAt)}`
+                      : `Retry attempts: ${focused.attemptCount}`,
+                    style: { fg: tokens.textMuted },
+                  },
+                ]
+              : []),
+            ...(focused.status !== 'connected'
+              ? [{ text: 'Press Enter to reconnect now.', style: { fg: tokens.textFaint } }]
+              : []),
           ]
         : [{ text: 'MCP servers run out-of-process and expose tools gated by PolicyGate.', style: { fg: tokens.textFaint } }]),
     ];
@@ -208,6 +252,11 @@ export function buildMcpWorkspaceModal(input: {
     }
     if (input.statusNotice && curTop <= frame.bottom) {
       frame.canvas.put(frame.l, curTop, clipText(`✓ ${sanitizeModalInput(input.statusNotice)}`, innerW), { fg: tokens.success, bold: true });
+      curTop += 1;
+    }
+    if (focused && focused.status !== 'connected' && focused.lastError && curTop <= frame.bottom) {
+      const errBanner = `✕ ${focused.id} (${focused.status}): ${redactLocalText(focused.lastError)}`;
+      frame.canvas.put(frame.l, curTop, clipText(errBanner, innerW), { fg: tokens.error });
       curTop += 1;
     }
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });

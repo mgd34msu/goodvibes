@@ -162,6 +162,8 @@ export function SettingsModal(props: {
   const [fbModel, setFbModel] = useState('');
 
   // Voice & Remote Pairing state
+  const [maxToolRoundsInput, setMaxToolRoundsInput] = useState('200');
+  const [savingMaxToolRounds, setSavingMaxToolRounds] = useState(false);
   const [voiceProviders, setVoiceProviders] = useState<Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }>>([]);
   const [voicePrefProvider, setVoicePrefProvider] = useState('');
   const [voicePrefName, setVoicePrefName] = useState('alloy');
@@ -258,6 +260,8 @@ export function SettingsModal(props: {
       setJevFallbacks([]);
       setFbBaseUrl('');
       setFbModel('');
+      setMaxToolRoundsInput('200');
+      setSavingMaxToolRounds(false);
       setVoiceProviders([]);
       setVoicePrefProvider('');
       setVoicePrefName('alloy');
@@ -399,6 +403,14 @@ export function SettingsModal(props: {
     }).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).then((r) => {
       if (!cancelled) setVoicePrefName(typeof r.value === 'string' && r.value.trim() ? r.value : 'alloy');
+    }).catch(() => {});
+    void client.call<{ value: unknown }>('settings.get', { key: 'agent.maxToolRounds' }).then((r) => {
+      if (cancelled) return;
+      const raw = r.value;
+      const parsed = typeof raw === 'number'
+        ? raw
+        : (typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN);
+      setMaxToolRoundsInput(Number.isInteger(parsed) && parsed >= 0 && parsed <= 1000 ? String(parsed) : '200');
     }).catch(() => {});
     void refreshUsage();
     return () => {
@@ -632,6 +644,62 @@ export function SettingsModal(props: {
                       One or more CLI harnesses are currently paused by runtime policy.
                     </div>
                   )}
+                </div>
+
+                <div className="gv-card">
+                  <strong>Max Tool Rounds</strong>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>
+                    Maximum sequential tool-call rounds per turn for GoodVibes Native (default <code>200</code>, <code>0</code> = unlimited, <code>1–1000</code>).
+                  </div>
+                  <div className="gv-row">
+                    <input
+                      aria-label="Max Tool Rounds"
+                      className="gv-input"
+                      type="number"
+                      min={0}
+                      max={1000}
+                      step={1}
+                      style={{ width: 120 }}
+                      value={maxToolRoundsInput}
+                      disabled={!client || state.connection !== 'connected' || savingMaxToolRounds}
+                      onChange={(e) => setMaxToolRoundsInput(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="gv-btn gv-btn-accent"
+                      disabled={!client || state.connection !== 'connected' || savingMaxToolRounds}
+                      onClick={async () => {
+                        const reqClient = client;
+                        if (!reqClient || state.connection !== 'connected' || savingMaxToolRounds) return;
+                        const trimmed = maxToolRoundsInput.trim();
+                        const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+                        if (!Number.isInteger(parsed) || parsed < 0 || parsed > 1000) {
+                          onNotify('Max Tool Rounds must be an integer between 0 and 1000 (0 = unlimited).', 'error');
+                          return;
+                        }
+                        const reqHostGen = hostGenRef.current;
+                        setSavingMaxToolRounds(true);
+                        try {
+                          await callWithStepUp('settings.set', { key: 'agent.maxToolRounds', value: parsed });
+                          if (isCurrentHost(reqClient, reqHostGen)) {
+                            setMaxToolRoundsInput(String(parsed));
+                            onNotify(
+                              parsed === 0
+                                ? 'Saved Max Tool Rounds: unlimited (0)'
+                                : `Saved Max Tool Rounds: ${parsed}`,
+                              'success',
+                            );
+                          }
+                        } catch (err) {
+                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                        } finally {
+                          if (isCurrentHost(reqClient, reqHostGen)) setSavingMaxToolRounds(false);
+                        }
+                      }}
+                    >
+                      {savingMaxToolRounds ? 'Saving…' : 'Save'}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="gv-card">

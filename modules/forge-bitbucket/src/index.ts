@@ -395,7 +395,7 @@ export function createBitbucketForgeModule(
     manifest: {
       id: 'forge-bitbucket',
       name: 'Bitbucket Forge',
-      version: '4.2.5',
+      version: '4.2.6',
       kind: 'forge',
       description: 'Bitbucket Cloud/Server pull requests, issues, and HMAC-SHA256 webhook verification via REST API 2.0',
       capabilities: [

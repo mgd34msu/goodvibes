@@ -198,4 +198,90 @@ describe('CLI slash commands audit fixes (/delete, /undo, /hooks)', () => {
       },
     });
   });
+
+  test('/compact uses in-place session.compact RPC (never session.create or turn.send), forwards focus, refreshes state, and formats outcomes', async () => {
+    const calls: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [];
+    const loadedSessions: string[] = [];
+    let refreshCount = 0;
+    let switchedSessionTo: string | null = null;
+
+    let nextCompactResponse: {
+      readonly ok: boolean;
+      readonly messagesBefore: number;
+      readonly messagesAfter: number;
+      readonly compacted: boolean;
+      readonly snapshotId?: string | undefined;
+    } = {
+      ok: true,
+      messagesBefore: 14,
+      messagesAfter: 4,
+      compacted: true,
+      snapshotId: 'cmp_snap_001',
+    };
+
+    class TrackingClient extends StubGoodVibesClient {
+      override async loadSessionDetail(sessionId: string) {
+        loadedSessions.push(sessionId);
+        return super.loadSessionDetail(sessionId);
+      }
+    }
+
+    const client = new TrackingClient(async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'session.compact') {
+        return nextCompactResponse;
+      }
+      throw new Error(`Unexpected RPC called by /compact: ${method}`);
+    });
+
+    const cmds = new Map(createBuiltinSlashCommands().map((c) => [c.name, c]));
+    const compactCmd = cmds.get('compact')!;
+    expect(compactCmd.summary).toBe('Compact conversation context in place (saving a restorable snapshot)');
+
+    const makeCompactCtx = (output: string[]): SlashCommandContext => ({
+      ...makeCtx(client, output),
+      setSessionId: (id) => { switchedSessionTo = id; },
+      refreshStatus: () => { refreshCount += 1; },
+    });
+
+    // 1. Argumentless /compact compacts in place and prints snapshot id
+    const out1: string[] = [];
+    await compactCmd.run([], makeCompactCtx(out1));
+    expect(calls).toEqual([{ method: 'session.compact', params: { sessionId: 'sess_1' } }]);
+    expect(loadedSessions).toEqual(['sess_1']);
+    expect(refreshCount).toBe(1);
+    expect(switchedSessionTo).toBeNull();
+    expect(out1.join('')).toBe('Compacted conversation (14 -> 4 messages, snapshot cmp_snap_001).\n');
+
+    // 2. /compact with focus instructions forwards trimmed focus and omits snapshot suffix when absent
+    nextCompactResponse = {
+      ok: true,
+      messagesBefore: 10,
+      messagesAfter: 3,
+      compacted: true,
+    };
+    const out2: string[] = [];
+    await compactCmd.run(['  preserve', 'auth', 'migration  '], makeCompactCtx(out2));
+    expect(calls[1]).toEqual({
+      method: 'session.compact',
+      params: { sessionId: 'sess_1', focus: 'preserve auth migration' },
+    });
+    expect(loadedSessions).toEqual(['sess_1', 'sess_1']);
+    expect(refreshCount).toBe(2);
+    expect(switchedSessionTo).toBeNull();
+    expect(out2.join('')).toBe('Compacted conversation (10 -> 3 messages).\n');
+
+    // 3. Already-compact response prints clean no-op message
+    nextCompactResponse = {
+      ok: true,
+      messagesBefore: 4,
+      messagesAfter: 4,
+      compacted: false,
+    };
+    const out3: string[] = [];
+    await compactCmd.run(['   '], makeCompactCtx(out3));
+    expect(calls[2]).toEqual({ method: 'session.compact', params: { sessionId: 'sess_1' } });
+    expect(out3.join('')).toBe('Conversation is already compact (4 messages).\n');
+    expect(calls.some((c) => c.method === 'session.create' || c.method === 'turn.send')).toBe(false);
+  });
 });

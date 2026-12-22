@@ -29,6 +29,7 @@ export interface ExtractedReleaseArchive {
   readonly format: ReleaseArchiveFormat;
   readonly binaries: ReadonlyMap<string, Uint8Array>;
   readonly webDistFiles: ReadonlyMap<string, Uint8Array>;
+  readonly sdkFiles: ReadonlyMap<string, Uint8Array>;
   readonly entryCount: number;
   readonly totalBytes: number;
 }
@@ -36,6 +37,7 @@ export interface ExtractedReleaseArchive {
 export interface StagedArchiveResult {
   readonly binaries: ReadonlyArray<{ readonly name: string; readonly stagedPath: string }>;
   readonly webDistDir?: string | undefined;
+  readonly sdkDir?: string | undefined;
 }
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
@@ -102,7 +104,12 @@ export function normalizeAndValidateArchivePath(
   const allowedBins = allowedBinariesForPlatform(platform);
 
   if (isDirectory) {
-    if (normalized === 'web-dist' || normalized.startsWith('web-dist/')) {
+    if (
+      normalized === 'web-dist'
+      || normalized.startsWith('web-dist/')
+      || normalized === 'sdk'
+      || normalized.startsWith('sdk/')
+    ) {
       return normalized;
     }
     throw new Error(`Refused unexpected directory entry in release archive: "${rawPath}"`);
@@ -112,6 +119,9 @@ export function normalizeAndValidateArchivePath(
     return normalized;
   }
   if (normalized.startsWith('web-dist/') && normalized.length > 'web-dist/'.length) {
+    return normalized;
+  }
+  if (normalized.startsWith('sdk/') && normalized.length > 'sdk/'.length) {
     return normalized;
   }
   throw new Error(`Refused unexpected file entry in release archive: "${rawPath}"`);
@@ -268,6 +278,7 @@ function extractTarGzArchive(
 
   const binaries = new Map<string, Uint8Array>();
   const webDistFiles = new Map<string, Uint8Array>();
+  const sdkFiles = new Map<string, Uint8Array>();
   const seenLowerPaths = new Set<string>();
   const allowedBins = allowedBinariesForPlatform(platform);
 
@@ -404,6 +415,8 @@ function extractTarGzArchive(
       const fileData = tarBuf.slice(dataStart, dataStart + effectiveSize);
       if (allowedBins.has(normalized)) {
         binaries.set(normalized, fileData);
+      } else if (normalized.startsWith('sdk/')) {
+        sdkFiles.set(normalized, fileData);
       } else {
         webDistFiles.set(normalized, fileData);
       }
@@ -423,6 +436,7 @@ function extractTarGzArchive(
     format: 'tar.gz',
     binaries,
     webDistFiles,
+    sdkFiles,
     entryCount,
     totalBytes,
   };
@@ -493,9 +507,24 @@ export function writeExtractedArchiveToStagingDir(
     syncDirectoryBestEffort(webDistDir);
   }
 
+  let sdkDir: string | undefined;
+  if (extracted.sdkFiles.size > 0) {
+    sdkDir = join(stagingDir, 'sdk');
+    assertPathContainedInStage(stagingDir, sdkDir);
+    mkdirSync(sdkDir, { recursive: true, mode: 0o755 });
+    for (const [relPath, bytes] of extracted.sdkFiles) {
+      const targetPath = join(stagingDir, ...relPath.split('/'));
+      assertPathContainedInStage(stagingDir, targetPath);
+      mkdirSync(dirname(targetPath), { recursive: true, mode: 0o755 });
+      writeNewFileStrict(targetPath, bytes, 0o644);
+    }
+    syncDirectoryBestEffort(sdkDir);
+  }
+
   syncDirectoryBestEffort(stagingDir);
   return {
     binaries,
     ...(webDistDir !== undefined ? { webDistDir } : {}),
+    ...(sdkDir !== undefined ? { sdkDir } : {}),
   };
 }

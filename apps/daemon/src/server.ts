@@ -97,6 +97,7 @@ import type {
   DaemonOptions,
   ManagedPolicySummary,
   McpClientEntry,
+  McpServerConnectionState,
   OptInModuleEntry,
   PendingMcpOAuthFlow,
   PendingPhoneCommandRecord,
@@ -572,6 +573,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     cleanupRefs.codeIndexSchedulers = codeIndexSchedulers;
     const mcpClients = new Map<string, McpClientEntry>();
     cleanupRefs.mcpClients = mcpClients;
+    const mcpServerStates = new Map<string, McpServerConnectionState>();
     const mcpServerLocks = new Map<string, Promise<void>>();
     const mcpPinStore = new McpToolPinStore(join(dataDir, 'mcp-tool-pins.json'));
 
@@ -1200,6 +1202,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       turnVirtualModelOverridesStorage,
       pendingMcpOAuthFlows,
       mcpClients,
+      mcpServerStates,
       mcpServerLocks,
       mcpPinStore,
       phoneCommandStore,
@@ -1270,6 +1273,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       handleCiFailure: channelBridge.handleCiFailure,
       handleChannelInbound: (msg) => channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: false }),
       connectAndPersistMcpServer: async () => { throw new Error('MCP manager not initialized'); },
+      reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
+      cancelMcpReconnect: () => {},
+      disposeMcpReconnectTimers: () => {},
       evictExternalDriverSessionsForMcpChange: async () => {},
       collectDriverMcpSpecs: () => [],
       markPeerExposed: () => {},
@@ -1283,8 +1289,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
     const mcpManager = createDaemonMcpManager(daemonCtx);
     daemonCtx.connectAndPersistMcpServer = mcpManager.connectAndPersistMcpServer;
+    daemonCtx.reconnectMcpServer = mcpManager.reconnectMcpServer;
+    daemonCtx.cancelMcpReconnect = mcpManager.cancelMcpReconnect;
+    daemonCtx.disposeMcpReconnectTimers = mcpManager.disposeMcpReconnectTimers;
     daemonCtx.evictExternalDriverSessionsForMcpChange = mcpManager.evictExternalDriverSessionsForMcpChange;
     daemonCtx.collectDriverMcpSpecs = mcpManager.collectDriverMcpSpecs;
+    cleanupRefs.disposeMcpReconnectTimers = mcpManager.disposeMcpReconnectTimers;
 
     const turnPipeline = createDaemonTurnPipeline(daemonCtx);
     isPeerExposedRef = turnPipeline.isPeerExposed;
@@ -1556,6 +1566,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       claudeDriver,
       drivers,
       mcpClients,
+      disposeMcpReconnectTimers: mcpManager.disposeMcpReconnectTimers,
       codeIndexSchedulers,
       codeIndexStores,
       universalHttpMcp: httpRouter.universalHttpMcp,
@@ -1623,3 +1634,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     throw startupErr;
   }
 }
+
+export {
+  INHERITED_SUPERVISOR_ENV_KEYS,
+  isDaemonSupervised,
+  relaunchDaemonDetached,
+  resolveDaemonRelaunchArgs,
+  stripInheritedSupervisorEnv,
+  type RelaunchDaemonDetachedOptions,
+  type RelaunchDaemonDetachedResult,
+} from './index.ts';

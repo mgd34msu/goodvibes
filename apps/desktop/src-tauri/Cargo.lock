@@ -1112,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "goodvibes-desktop"
-version = "4.2.5"
+version = "4.2.6"
 dependencies = [
  "serde",
  "serde_json",

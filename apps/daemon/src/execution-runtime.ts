@@ -304,6 +304,7 @@ export function createDaemonExecutionRuntime(
         ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
         goodvibesHomes: [daemon.dataDir],
         sandboxed: daemon.hasOsContainment(),
+        canIsolateNetwork: daemon.hasOsContainment(),
         autonomous: isAutonomousSession(req.sessionId),
         signal: req.signal,
       });

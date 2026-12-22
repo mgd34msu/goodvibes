@@ -205,7 +205,10 @@ export function activateSettingsEntry(
           actions.renderNow();
         });
     } else if (entry.settingKey) {
-      const parsedVal = entry.settingKey === 'context.autoCompactThreshold' ? Number(nextChoice) : nextChoice;
+      const parsedVal =
+        entry.settingKey === 'context.autoCompactThreshold' || entry.settingKey === 'agent.maxToolRounds'
+          ? Number(nextChoice)
+          : nextChoice;
       void tui.client.call('settings.set', { key: entry.settingKey, value: parsedVal })
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
@@ -709,6 +712,12 @@ export function handleOnboardingModalKey(
           if (!/^\d+$/.test(val) || !Number.isInteger(num) || num < 1 || num > 100) {
             validationError = `Invalid auto-compact threshold "${val}". Enter an integer percentage from 1 to 100.`;
           }
+        } else if (f.id === 'agent.maxToolRounds') {
+          const val = typeof f.value === 'string' ? f.value.trim() : '';
+          const num = Number(val);
+          if (!/^\d+$/.test(val) || !Number.isInteger(num) || num < 0 || num > 1000) {
+            validationError = `Invalid max tool rounds "${val}". Enter 0 for unlimited or an integer from 1 to 1000.`;
+          }
         } else if (f.id === 'theme') {
           const val = typeof f.value === 'string' ? f.value.trim() : '';
           if (!allowedThemes.includes(val)) {
@@ -862,7 +871,10 @@ export function handleOnboardingModalKey(
           });
         } else {
           const rawVal = typeof f.value === 'string' ? f.value.trim() : f.value;
-          const settingVal = f.id === 'context.autoCompactThreshold' ? Number(rawVal) : rawVal;
+          const settingVal =
+            f.id === 'context.autoCompactThreshold' || f.id === 'agent.maxToolRounds'
+              ? Number(rawVal)
+              : rawVal;
           saveTasks.push({
             topicIdx: tIdx,
             fieldIdx: fIdx,

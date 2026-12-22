@@ -260,7 +260,19 @@ export function PlacesView(props: {
   const [remoteDevicesRestricted, setRemoteDevicesRestricted] = useState(false);
   const [remoteDevicesError, setRemoteDevicesError] = useState<string | null>(null);
 
-  const [mcpServers, setMcpServers] = useState<Array<{ id: string; transport: string; toolCount: number; digest?: string }>>([]);
+  const [mcpServers, setMcpServers] = useState<Array<{
+    readonly id: string;
+    readonly transport: string;
+    readonly target?: string | undefined;
+    readonly status?: 'connected' | 'reconnecting' | 'offline' | undefined;
+    readonly lastError?: string | undefined;
+    readonly lastAttemptAt?: number | undefined;
+    readonly nextRetryAt?: number | undefined;
+    readonly attemptCount?: number | undefined;
+    readonly toolCount: number;
+    readonly digest?: string | undefined;
+  }>>([]);
+  const [reconnectingMcpId, setReconnectingMcpId] = useState<string | null>(null);
   const [mcpId, setMcpId] = useState('');
   const [mcpCmd, setMcpCmd] = useState('');
   const [mcpUrl, setMcpUrl] = useState('');
@@ -344,7 +356,7 @@ export function PlacesView(props: {
   const [createdGroupJoinKey, setCreatedGroupJoinKey] = useState('');
   const [admitNodeId, setAdmitNodeId] = useState('');
   const [admitLabel, setAdmitLabel] = useState('');
-  const [admitVersion, setAdmitVersion] = useState('4.2.5');
+  const [admitVersion, setAdmitVersion] = useState('4.2.6');
   const [admitPubKeysJson, setAdmitPubKeysJson] = useState('');
   const [admitJoinKey, setAdmitJoinKey] = useState('');
   const [admittedBundleJson, setAdmittedBundleJson] = useState('');
@@ -495,6 +507,7 @@ export function PlacesView(props: {
       setRemoteDevicesRestricted(false);
       setRemoteDevicesError(null);
       setMcpServers([]);
+      setReconnectingMcpId(null);
       setSecretKeys([]);
       setSecKey('');
       setSecVal('');
@@ -907,38 +920,90 @@ export function PlacesView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Connected MCP Servers ({mcpServers.length})</strong>
-                {mcpServers.map((s) => (
-                  <div key={s.id} className="gv-row-between">
-                    <div>
-                      <strong>{s.id}</strong> ({s.transport}) · {s.toolCount} tools
-                      {s.digest && <div className="gv-muted" style={{ fontSize: 11 }}>SHA-256: {s.digest.slice(0, 16)}…</div>}
+                <strong>MCP Servers ({mcpServers.length})</strong>
+                {mcpServers.map((s) => {
+                  const status = s.status ?? 'connected';
+                  const pillClass =
+                    status === 'connected'
+                      ? 'gv-pill gv-pill-ok'
+                      : status === 'reconnecting'
+                        ? 'gv-pill gv-pill-warn'
+                        : 'gv-pill gv-pill-danger';
+                  const isReconnectingThis = reconnectingMcpId === s.id;
+                  return (
+                    <div key={s.id} className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start' }}>
+                      <div style={{ minWidth: 0 }}>
+                        <strong>{s.id}</strong> ({s.transport}){' '}
+                        <span className={pillClass}>{status}</span> · {s.toolCount} tools
+                        {s.digest && <div className="gv-muted" style={{ fontSize: 11 }}>SHA-256: {s.digest.slice(0, 16)}…</div>}
+                        {status !== 'connected' && s.lastError && (
+                          <div className="gv-muted" style={{ fontSize: 11, color: 'var(--gv-danger, #f87171)' }}>
+                            {s.lastError}
+                          </div>
+                        )}
+                      </div>
+                      <div className="gv-row-wrap" style={{ flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="gv-btn"
+                          disabled={isReconnectingThis}
+                          onClick={async () => {
+                            const reqClient = client;
+                            if (!reqClient) return;
+                            const reqHostGen = hostGenRef.current;
+                            setReconnectingMcpId(s.id);
+                            try {
+                              const res = await callWithStepUp<{ id: string; toolNames?: readonly string[] }>(
+                                'mcp.servers.reconnect',
+                                { id: s.id },
+                              );
+                              if (!isCurrentHost(reqClient, reqHostGen)) return;
+                              await loadTab('mcp');
+                              if (isCurrentHost(reqClient, reqHostGen)) {
+                                const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
+                                onNotify(`Reconnected MCP server "${s.id}" (${count} tools)`, 'success');
+                              }
+                            } catch (err) {
+                              if (isCurrentHost(reqClient, reqHostGen)) {
+                                notifyRpcErr(err);
+                                void loadTab('mcp');
+                              }
+                            } finally {
+                              if (isCurrentHost(reqClient, reqHostGen)) {
+                                setReconnectingMcpId((cur) => (cur === s.id ? null : cur));
+                              }
+                            }
+                          }}
+                        >
+                          {isReconnectingThis ? 'Reconnecting…' : 'Reconnect'}
+                        </button>
+                        <button
+                          type="button"
+                          className="gv-btn gv-btn-danger"
+                          onClick={() => setConfirmAction({
+                            title: 'Disconnect MCP Server?',
+                            message: `Remove MCP server "${s.id}" (${s.transport}) and revoke its pinned tool digest?`,
+                            confirmLabel: 'Disconnect',
+                            danger: true,
+                            run: async () => {
+                              const reqClient = client;
+                              if (!reqClient) return;
+                              const reqHostGen = hostGenRef.current;
+                              try {
+                                await callWithStepUp('mcp.servers.remove', { id: s.id });
+                                if (isCurrentHost(reqClient, reqHostGen)) await loadTab();
+                              } catch (err) {
+                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                              }
+                            },
+                          })}
+                        >
+                          Disconnect
+                        </button>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-danger"
-                      onClick={() => setConfirmAction({
-                        title: 'Disconnect MCP Server?',
-                        message: `Remove MCP server "${s.id}" (${s.transport}) and revoke its pinned tool digest?`,
-                        confirmLabel: 'Disconnect',
-                        danger: true,
-                        run: async () => {
-                          const reqClient = client;
-                          if (!reqClient) return;
-                          const reqHostGen = hostGenRef.current;
-                          try {
-                            await callWithStepUp('mcp.servers.remove', { id: s.id });
-                            if (isCurrentHost(reqClient, reqHostGen)) await loadTab();
-                          } catch (err) {
-                            if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                          }
-                        },
-                      })}
-                    >
-                      Disconnect
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -2632,7 +2697,7 @@ export function PlacesView(props: {
                         <div className="gv-row">
                           <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Candidate mesh node ID" placeholder="Candidate nodeId" value={admitNodeId} onChange={(e) => setAdmitNodeId(e.target.value)} />
                           <input className="gv-input" style={{ flex: 1 }} aria-label="Candidate label" placeholder="Label (e.g. gpu-box)" value={admitLabel} onChange={(e) => setAdmitLabel(e.target.value)} />
-                          <input className="gv-input gv-mono" style={{ width: 76 }} aria-label="Candidate version" placeholder="4.2.5" value={admitVersion} onChange={(e) => setAdmitVersion(e.target.value)} />
+                          <input className="gv-input gv-mono" style={{ width: 76 }} aria-label="Candidate version" placeholder="4.2.6" value={admitVersion} onChange={(e) => setAdmitVersion(e.target.value)} />
                         </div>
                         <textarea
                           className="gv-input gv-mono"
@@ -2673,7 +2738,7 @@ export function PlacesView(props: {
                                 const res = await callWithStepUp<{ ok: boolean; bundle?: unknown; reason?: string }>('cluster.group.admit', {
                                   candidateNodeId: admitNodeId.trim(),
                                   candidateLabel: admitLabel.trim(),
-                                  candidateVersion: admitVersion.trim() || '4.2.5',
+                                  candidateVersion: admitVersion.trim() || '4.2.6',
                                   candidatePublicKeys: pubKeys,
                                   joinKey: jk,
                                 });

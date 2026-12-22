@@ -21,6 +21,7 @@ import {
   unrefTimer,
 } from '@goodvibes/contracts';
 import { assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
+import { MAX_CONFIGURABLE_TOOL_ROUNDS } from '@goodvibes/driver-native';
 import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import { validateRelayUrl } from './opt-in-ports.ts';
 import { findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry } from '@goodvibes/policy';
@@ -1305,6 +1306,21 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key === 'model.reasoningEffort') {
         const parsed = ReasoningEffortSchema.safeParse(p.value);
         if (!parsed.success) throw new Error('model.reasoningEffort must be one of none, low, medium, high, max');
+      }
+      if (p.key === 'agent.maxToolRounds') {
+        if (p.value === null) {
+          valueToStore = null;
+        } else {
+          const parsed = typeof p.value === 'number'
+            ? p.value
+            : (typeof p.value === 'string' && /^\d+$/.test(p.value.trim()) ? Number(p.value.trim()) : Number.NaN);
+          if (!Number.isInteger(parsed) || parsed < 0 || parsed > MAX_CONFIGURABLE_TOOL_ROUNDS) {
+            throw new Error(
+              `agent.maxToolRounds must be an integer between 0 and ${MAX_CONFIGURABLE_TOOL_ROUNDS} (0 = unlimited)`,
+            );
+          }
+          valueToStore = parsed;
+        }
       }
       if (p.key === 'decision.baseUrl' || p.key === 'decision.lowStakesBaseUrl' || p.key === 'embeddings.baseUrl') {
         if (p.value !== null && typeof p.value !== 'string') {

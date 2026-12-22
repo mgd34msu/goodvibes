@@ -1549,6 +1549,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({
       sessionId: z.string().min(1),
       maxChars: z.number().int().min(200).max(500_000).optional(),
+      focus: z.string().max(4000).optional(),
     }),
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
@@ -1701,9 +1702,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const projected = resolvedEdits.length > 0
         ? applyContextEdits(sourceMsgs, resolvedEdits)
         : sourceMsgs;
+      const focusText = p.focus?.trim() || undefined;
+      const focusNote = focusText ? `[Compaction Focus]: ${focusText}` : undefined;
       let compacted: CompactableMessage[] = projected;
       let snapshotId: string | undefined;
       let strategyUsed = 'manual';
+      let focusApplied = false;
       if (nativeDriver && sess.driverId === 'native') {
         const targetWindow = p.maxChars !== undefined
           ? Math.max(2_048, Math.floor(p.maxChars / 4))
@@ -1712,6 +1716,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           sessionId: p.sessionId,
           contextWindow: targetWindow,
           snapshotStore: nativeDriver.compactionSnapshots,
+          secretValuesProvider,
         });
         for (const edit of resolvedEdits) {
           cm.recordContextEdit(edit);
@@ -1729,6 +1734,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             strategy: 'autocompact',
             preferDistiller: true,
             judgmentPort: live.currentJudgmentPort,
+            ...(focusNote ? { reinjectedInstructions: focusNote } : {}),
             ...(canRunLiveDistiller && effectiveModel
               ? {
                   callDistiller: async (distillReq) => {
@@ -1737,7 +1743,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
                       cwd: cwd ?? process.cwd(),
                       model: effectiveModel,
                       permissionMode: 'plan',
-                      systemPrompt: distillReq.systemPrompt,
+                      systemPrompt: focusNote
+                        ? `${distillReq.systemPrompt}\n\nPrioritize preserving details relevant to the following compaction focus:\n${focusNote}`
+                        : distillReq.systemPrompt,
                     });
                     try {
                       const res = await tempSession.sendTurn(
@@ -1761,6 +1769,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           compacted = outcome.messages;
           snapshotId = outcome.snapshot?.snapshotId;
           strategyUsed = outcome.strategy;
+          if (focusNote) {
+            focusApplied = true;
+          }
         } catch (err) {
           if (err instanceof CompactionQualityError) {
             throw err;
@@ -1779,8 +1790,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         compacted = compactConversationHistory(projected, maxChars);
       }
       const projectedTokens = estimateConversationTokens(projected);
-      const compactedTokens = estimateConversationTokens(compacted);
+      let compactedTokens = estimateConversationTokens(compacted);
       const didCompact = compactedTokens < projectedTokens || compacted.length < projected.length;
+      if (didCompact && focusNote && !focusApplied) {
+        const summaryIdx = compacted.findIndex((m) => m.role !== 'system');
+        if (summaryIdx >= 0) {
+          const targetMsg = compacted[summaryIdx]!;
+          compacted = compacted.map((m, idx) =>
+            idx === summaryIdx ? { ...m, content: `${targetMsg.content}\n\n${focusNote}` } : m,
+          );
+          compactedTokens = estimateConversationTokens(compacted);
+        }
+      }
       if (didCompact) {
         if (nativeDriver && !snapshotId) {
           const snap = nativeDriver.compactionSnapshots.save({

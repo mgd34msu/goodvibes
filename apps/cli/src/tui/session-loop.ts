@@ -277,6 +277,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       `Tool:        ${sanitizeDisplayText(approval.toolName)}`,
       `Risk class:  ${sanitizeDisplayText(approval.riskClass)}`,
       `Approval ID: ${sanitizeDisplayText(approval.id)}`,
+      ...(approval.networkIsolated
+        ? ['Network:     Network isolated by default']
+        : approval.networkIsolationUnavailable
+          ? ['Network:     External agent / unconfined host — GoodVibes cannot isolate network for this command']
+          : []),
+      ...(approval.detectedDestinations && approval.detectedDestinations.length > 0
+        ? [`Destinations: ${approval.detectedDestinations.map((d) => sanitizeDisplayText(d)).join(', ')}`]
+        : []),
       '',
     ];
     pushSection(bodyLines, 'Summary:', approval.summary);
@@ -886,6 +894,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const [
         effortRes,
         compactRes,
+        maxToolRoundsRes,
         sandboxRes,
         memoryRes,
         telemetryRes,
@@ -903,6 +912,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       ] = await Promise.all([
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'model.reasoningEffort' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'context.autoCompactThreshold' }).catch(() => null),
+        tui.client.call<{ value?: unknown }>('settings.get', { key: 'agent.maxToolRounds' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'safety.sandbox' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'memory.enabled' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'telemetry.enabled' }).catch(() => null),
@@ -929,6 +939,17 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const compactVal = typeof compactRes?.value === 'number' || typeof compactRes?.value === 'string'
         ? String(compactRes.value)
         : '80';
+      const rawMaxToolRounds = maxToolRoundsRes?.value;
+      const parsedMaxToolRounds = typeof rawMaxToolRounds === 'number'
+        ? rawMaxToolRounds
+        : (typeof rawMaxToolRounds === 'string' && /^\d+$/.test(rawMaxToolRounds.trim()) ? Number(rawMaxToolRounds.trim()) : Number.NaN);
+      const maxToolRoundsVal = Number.isInteger(parsedMaxToolRounds) && parsedMaxToolRounds >= 0 && parsedMaxToolRounds <= 1000
+        ? String(parsedMaxToolRounds)
+        : '200';
+      const baseMaxToolRoundsChoices = ['50', '100', '200', '500', '1000', '0'];
+      const maxToolRoundsChoices = baseMaxToolRoundsChoices.includes(maxToolRoundsVal)
+        ? baseMaxToolRoundsChoices
+        : [maxToolRoundsVal, ...baseMaxToolRoundsChoices];
       const sandboxOn = sandboxRes?.value !== undefined && sandboxRes?.value !== null ? Boolean(sandboxRes.value) : true;
       const memoryOn = memoryRes?.value !== undefined && memoryRes?.value !== null ? Boolean(memoryRes.value) : true;
       const telemetryOn = telemetryRes?.value === true;
@@ -1049,6 +1070,16 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           settingKey: 'context.autoCompactThreshold',
           value: compactVal,
           choices: ['65', '75', '80', '85', '90'],
+        },
+        {
+          id: 'cycle:maxToolRounds',
+          category: 'Context',
+          label: 'Max Tool Rounds (0 = unlimited)',
+          description: 'Maximum sequential tool-call rounds per turn for GoodVibes Native (default 200; 0 = unlimited; 1..1000).',
+          kind: 'cycle',
+          settingKey: 'agent.maxToolRounds',
+          value: maxToolRoundsVal,
+          choices: maxToolRoundsChoices,
         },
         {
           id: 'toggle:memory',
@@ -1488,6 +1519,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       setupModulesRes,
       signInProvider,
       advancedCompactPct,
+      advancedMaxToolRounds,
     ] = await Promise.all([
       readBoolSetting('safety.sandbox', true),
       readStringSetting('model.reasoningEffort', 'medium'),
@@ -1502,6 +1534,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         .catch(() => null),
       readStringSetting('auth.defaultProvider', 'openai'),
       readStringSetting('context.autoCompactThreshold', '80'),
+      readStringSetting('agent.maxToolRounds', '200'),
     ]);
     const setupChannelsMod = setupModulesRes?.modules?.find((m) => m.id === 'mod-channels');
     const chatAppsEnabled = setupChannelsMod !== undefined ? Boolean(setupChannelsMod.enabled) : channelsSettingEnabled;
@@ -1543,6 +1576,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       ],
       advanced: [
         { id: 'context.autoCompactThreshold', label: 'Auto-Compact Threshold (%)', kind: 'text', description: 'Context usage percentage before automatic compaction', value: advancedCompactPct },
+        { id: 'agent.maxToolRounds', label: 'Max Tool Rounds (0 = unlimited)', kind: 'text', description: 'Max sequential tool-call rounds per turn (0 = unlimited, 1..1000)', value: advancedMaxToolRounds },
       ],
     };
     tui.activeWorkspaceModal = {

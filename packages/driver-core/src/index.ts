@@ -140,6 +140,8 @@ export interface DriverTurnResult {
   readonly content: string;
   readonly cancelled: boolean;
   readonly usage?: DriverTurnUsage | undefined;
+  readonly hitToolRoundLimit?: boolean | undefined;
+  readonly toolRoundsExecuted?: number | undefined;
 }
 
 export interface DriverHistoryMessage {

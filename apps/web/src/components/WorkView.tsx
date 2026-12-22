@@ -107,7 +107,8 @@ export function WorkView(props: {
     approvalId: string,
     sessionId: string,
     approved: boolean,
-    scope?: 'once' | 'session' | 'workspace',
+    scope?: 'once' | 'session' | 'workspace' | 'always',
+    allowNetworkOnce?: boolean,
   ): Promise<void> => {
     const reqClient = client;
     if (!reqClient || inFlightApprovalIdsRef.current.has(approvalId)) return;
@@ -120,6 +121,7 @@ export function WorkView(props: {
         approved,
         ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
         ...(scope ? { scope } : {}),
+        ...(allowNetworkOnce === true ? { allowNetworkOnce: true } : {}),
       });
     } catch (err) {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
@@ -702,8 +704,42 @@ export function WorkView(props: {
                   </div>
                   <div>{app.summary}</div>
                   {app.detail && <pre className="gv-code">{app.detail}</pre>}
+                  {app.networkIsolated && (
+                    <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>
+                      <strong>Network isolated by default</strong>
+                      {app.detectedDestinations && app.detectedDestinations.length > 0 && (
+                        <span> · Destinations: {app.detectedDestinations.join(', ')}</span>
+                      )}
+                      <div>
+                        <code>Approve Once (With Network)</code> applies only to this run and is never remembered.
+                      </div>
+                    </div>
+                  )}
+                  {!app.networkIsolated && app.networkIsolationUnavailable && (
+                    <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>
+                      <strong>External agent / unconfined host — GoodVibes cannot isolate network for this command</strong>
+                      {app.detectedDestinations && app.detectedDestinations.length > 0 && (
+                        <span> · Destinations: {app.detectedDestinations.join(', ')}</span>
+                      )}
+                    </div>
+                  )}
                   <div className="gv-row-wrap">
-                    <button type="button" className="gv-btn gv-btn-accent" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'once')}>Approve Once</button>
+                    {app.networkIsolated && (
+                      <button
+                        type="button"
+                        className="gv-btn gv-btn-accent"
+                        onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'once', true)}
+                      >
+                        Approve Once (With Network)
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`gv-btn ${app.networkIsolated ? '' : 'gv-btn-accent'}`}
+                      onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'once')}
+                    >
+                      {app.networkIsolated ? 'Approve Once (Offline)' : 'Approve Once'}
+                    </button>
                     <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'session')}>Approve Session</button>
                     <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'workspace')}>Approve Workspace</button>
                     <button type="button" className="gv-btn gv-btn-danger" onClick={() => void resolveWorkApproval(app.id, app.sessionId, false)}>Deny</button>

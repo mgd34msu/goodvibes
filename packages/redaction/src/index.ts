@@ -622,8 +622,12 @@ function collectPaymentCardSpans(text: string, outSpans: RedactionSpan[]): void 
       }
     }
     const uuidRanges = collectCanonicalUuidRanges(text);
+    const hexDigestRanges = collectCanonicalHexDigestRanges(text);
     for (const iv of merged) {
-      if (uuidRanges.some((u) => iv.start >= u.start && iv.end <= u.end)) {
+      if (
+        uuidRanges.some((u) => iv.start >= u.start && iv.end <= u.end)
+        || hexDigestRanges.some((h) => iv.start >= h.start && iv.end <= h.end)
+      ) {
         continue;
       }
       outSpans.push({
@@ -637,6 +641,7 @@ function collectPaymentCardSpans(text: string, outSpans: RedactionSpan[]): void 
 }
 
 const CANONICAL_UUID_RE = /(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])/g;
+const CANONICAL_HEX_DIGEST_RE = /(?<![0-9a-fA-F])(?:[0-9a-f]{40}|[0-9A-F]{40}|[0-9a-f]{64}|[0-9A-F]{64}|[0-9a-f]{128}|[0-9A-F]{128})(?![0-9a-fA-F])/g;
 
 function collectCanonicalUuidRanges(text: string): Array<{ readonly start: number; readonly end: number }> {
   const ranges: Array<{ readonly start: number; readonly end: number }> = [];
@@ -644,6 +649,19 @@ function collectCanonicalUuidRanges(text: string): Array<{ readonly start: numbe
   let m: RegExpExecArray | null;
   while ((m = CANONICAL_UUID_RE.exec(text)) !== null) {
     ranges.push({ start: m.index, end: m.index + m[0].length });
+  }
+  return ranges;
+}
+
+function collectCanonicalHexDigestRanges(text: string): Array<{ readonly start: number; readonly end: number }> {
+  const ranges: Array<{ readonly start: number; readonly end: number }> = [];
+  CANONICAL_HEX_DIGEST_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = CANONICAL_HEX_DIGEST_RE.exec(text)) !== null) {
+    // Require at least one hex letter (a-f / A-F) so purely numeric strings are never skipped.
+    if (/[a-fA-F]/.test(m[0])) {
+      ranges.push({ start: m.index, end: m.index + m[0].length });
+    }
   }
   return ranges;
 }

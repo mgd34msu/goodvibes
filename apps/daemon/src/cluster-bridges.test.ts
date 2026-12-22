@@ -127,7 +127,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         joinKey: created.joinKey,
         candidateNodeId: 'worker-node-1',
         candidateLabel: 'Worker 1',
-        candidateVersion: '4.2.5',
+        candidateVersion: '4.2.6',
         candidatePublicKeys: {
           identityPublicPem: workerKeys.identityPublicPem,
           agreementPublicPem: workerKeys.agreementPublicPem,
@@ -411,7 +411,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         joinKey: created.joinKey,
         candidateNodeId: 'worker-node-life',
         candidateLabel: 'GPU Worker',
-        candidateVersion: '4.2.5',
+        candidateVersion: '4.2.6',
         candidatePublicKeys: {
           identityPublicPem: workerKeys.identityPublicPem,
           agreementPublicPem: workerKeys.agreementPublicPem,
@@ -597,7 +597,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
         joinKey: created.joinKey,
         candidateNodeId: 'worker-proj-node',
         candidateLabel: 'Multi-Project Worker',
-        candidateVersion: '4.2.5',
+        candidateVersion: '4.2.6',
         candidatePublicKeys: {
           identityPublicPem: workerKeys.identityPublicPem,
           agreementPublicPem: workerKeys.agreementPublicPem,

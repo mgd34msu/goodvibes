@@ -565,11 +565,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           writeInline('Local MCP servers are disabled while --ssh remote-only isolation is active.\n');
           return;
         }
-        const mcpRes = await activeClient.call<{ servers?: Array<{ id: string; transport?: string; toolCount?: number }> }>('mcp.servers.list', {}).catch(() => ({ servers: [] }));
+        const mcpRes = await activeClient.call<{
+          servers?: Array<{ id: string; transport?: string; status?: string; lastError?: string; toolCount?: number }>;
+        }>('mcp.servers.list', {}).catch(() => ({ servers: [] }));
         const list = mcpRes.servers ?? [];
         writeInline(list.length === 0
           ? 'MCP Workspace: no servers configured.\n'
-          : `MCP Workspace (${list.length}):\n${list.map((s) => `  - ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport ?? 'stdio')}) · ${s.toolCount ?? 0} tools`).join('\n')}\n`);
+          : `MCP Workspace (${list.length}):\n${list.map((s) => {
+              const status = s.status ?? 'connected';
+              const errSuffix = status !== 'connected' && s.lastError ? ` — ${sanitizeDisplayText(s.lastError)}` : '';
+              return `  - ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport ?? 'stdio')}) [${sanitizeDisplayText(status)}] · ${s.toolCount ?? 0} tools${errSuffix}`;
+            }).join('\n')}\n`);
       } else if (kind === 'model') {
         await runWithModalPaused(async () => {
           const catRes = await activeClient.call<{

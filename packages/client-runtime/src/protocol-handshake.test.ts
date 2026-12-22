@@ -6,7 +6,7 @@ describe('GoodVibesClient protocolVersion handshake', () => {
     const warnings: string[] = [];
     let healthBody: Record<string, unknown> = {
       ok: true,
-      version: '4.2.5',
+      version: '4.2.6',
       cursor: 4,
       protocolVersion: 1,
       minClientProtocolVersion: 1,

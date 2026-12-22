@@ -1267,7 +1267,7 @@ function inferWorkspaceProjectRoot(rootDir: string, explicitProjectRoot?: string
   if (explicitProjectRoot?.trim()) {
     const resolved = normalizeSkillDirPath(explicitProjectRoot);
     try {
-      return normalizeSkillDirPath(realpathSync(resolved));
+      return normalizeSkillDirPath(resolvePathThroughSymlinks(resolved));
     } catch {
       return resolved;
     }
@@ -1277,7 +1277,12 @@ function inferWorkspaceProjectRoot(rootDir: string, explicitProjectRoot?: string
     const parent = dirname(norm);
     const parentName = basename(parent);
     if (parentName === '.goodvibes' || parentName === '.agents') {
-      return normalizeSkillDirPath(dirname(parent));
+      const candidate = normalizeSkillDirPath(dirname(parent));
+      try {
+        return normalizeSkillDirPath(resolvePathThroughSymlinks(candidate));
+      } catch {
+        return candidate;
+      }
     }
   }
   return norm;

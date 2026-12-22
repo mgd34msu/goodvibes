@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SkillRegistry } from './index.ts';
@@ -43,12 +43,12 @@ describe('SkillRegistry one-time workspace folder trust', () => {
     writeSkill(join(untrustedRepo, '.agents', 'skills'), 'repo-draft-2');
     writeSkill(join(trustedRepo, '.goodvibes', 'skills'), 'repo-trusted-skill');
 
-    const trustedRoots = new Set<string>([trustedRepo]);
+    const trustedRoots = new Set<string>([realpathSync(trustedRepo)]);
     const db = new Database(':memory:');
     try {
       const reg = new SkillRegistry(db, {
         dataDir,
-        isWorkspaceTrusted: (rootPath) => trustedRoots.has(rootPath),
+        isWorkspaceTrusted: (rootPath) => trustedRoots.has(realpathSync(rootPath)),
       });
 
       reg.autoDiscover({
@@ -73,7 +73,7 @@ describe('SkillRegistry one-time workspace folder trust', () => {
       reg.setGovernance('repo-draft-2', { reviewState: 'rejected' });
 
       // User clicks Trust on untrustedRepo -> promotes only non-rejected draft skills immediately
-      trustedRoots.add(untrustedRepo);
+      trustedRoots.add(realpathSync(untrustedRepo));
       const promoted = reg.approveWorkspaceRoot(untrustedRepo);
       expect(promoted).toBe(1);
 

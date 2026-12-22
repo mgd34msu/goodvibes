@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { chmodPrivateFile, ensurePrivateDir } from '@goodvibes/sandbox';
 import { detectFilesystemTypeForPath, isWalUnsafeFilesystem } from './home-lock.ts';
@@ -2790,7 +2790,26 @@ function normalizeWorkspaceTrustPath(rawPath: string): string {
   try {
     canonical = realpathSync(resolved);
   } catch {
-    canonical = resolved;
+    // Walk up until an existing ancestor resolves through symlinks (e.g. macOS `/var` -> `/private/var`)
+    // so non-existent subdirectories under a symlinked parent match their canonical trusted root.
+    const tail: string[] = [];
+    let cursor = resolved;
+    while (true) {
+      const parent = dirname(cursor);
+      if (parent === cursor) {
+        canonical = resolved;
+        break;
+      }
+      tail.unshift(basename(cursor));
+      cursor = parent;
+      try {
+        const realAncestor = realpathSync(cursor);
+        canonical = join(realAncestor, ...tail);
+        break;
+      } catch {
+        // Keep walking up
+      }
+    }
   }
   return canonical.length > 1 ? canonical.replace(/[\\/]+$/, '') : canonical;
 }

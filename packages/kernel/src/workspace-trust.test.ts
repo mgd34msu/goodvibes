@@ -58,10 +58,11 @@ describe('one-time workspace folder trust persistence & migration', () => {
       expect(saved.path).toBe(realpathSync(realRepo));
       expect(saved.trusted).toBe(true);
 
-      // Both canonical path, symlink path, and nested subdirectory are trusted
+      // Both canonical path, symlink path, nested subdirectory, and non-existent subdirs under symlinked parents are trusted
       expect(sink.getWorkspaceTrust(realRepo)).toBe('trusted');
       expect(sink.getWorkspaceTrust(symlinkRepo)).toBe('trusted');
       expect(sink.getWorkspaceTrust(nestedDir)).toBe('trusted');
+      expect(sink.getWorkspaceTrust(join(symlinkRepo, 'not-yet-created', 'sub'))).toBe('trusted');
       expect(sink.isWorkspaceTrusted(nestedDir)).toBe(true);
 
       // Sibling folder sharing a string prefix is NOT trusted

@@ -108,11 +108,13 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
     // Validate JSON syntax before initiating chunked transfer
     JSON.parse(rawJson);
     const bytes = new TextEncoder().encode(rawJson);
-    let sha256Hex = '0'.repeat(64);
-    if (typeof crypto !== 'undefined' && crypto.subtle) {
-      const digest = await crypto.subtle.digest('SHA-256', bytes);
-      sha256Hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    if (typeof crypto === 'undefined' || !crypto.subtle) {
+      throw new Error(
+        'Chunked handoff requires a secure context (HTTPS or localhost) to compute SHA-256 checksums; use standard non-chunked receive or connect over HTTPS.',
+      );
     }
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    const sha256Hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
     const CHUNK_SIZE = 192 * 1024;
     const totalChunks = Math.max(1, Math.ceil(bytes.byteLength / CHUNK_SIZE));
     const initRes = await callWithStepUp<{ transferId?: string }>('session.handoff.init', {

@@ -19,6 +19,9 @@ const ALLOWED_DIRECT_SPAWN_FILES = new Set([
   // Spawns the product-owned shared daemon in its own POSIX session (`setsid`) via
   // `node:child_process` `spawn(..., { detached: true, stdio: 'ignore' })` + `unref()`.
   'apps/cli/src/cli-daemon-bootstrap.ts',
+  // Unsupervised auto-update self-relaunch: spawns the swapped product-owned daemon binary
+  // detached (`detached: true, stdio: 'ignore'`) + `unref()` after releasing port & SQLite lock.
+  'apps/daemon/src/index.ts',
 ]);
 
 /** Files allowed to call Bun.spawn ONLY because they wrap argv with `wrapContainedCommand` from `@goodvibes/sandbox`. */

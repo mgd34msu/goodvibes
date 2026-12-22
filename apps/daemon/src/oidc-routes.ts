@@ -94,6 +94,28 @@ function constantTimeEqualUtf8(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
+function computeOidcOpenAllowlistStatus(cfg: {
+  readonly enabled: boolean;
+  readonly allowedEmails?: readonly string[] | undefined;
+  readonly allowedEmailDomains?: readonly string[] | undefined;
+  readonly defaultRole?: UserWorkspaceRole | undefined;
+}): {
+  readonly openToAllVerifiedAccounts: boolean;
+  readonly warning?: string | undefined;
+} {
+  const emails = (cfg.allowedEmails ?? []).map((s) => s.trim()).filter(Boolean);
+  const domains = (cfg.allowedEmailDomains ?? []).map((s) => s.trim()).filter(Boolean);
+  const openToAllVerifiedAccounts = cfg.enabled && emails.length === 0 && domains.length === 0;
+  if (!openToAllVerifiedAccounts) {
+    return { openToAllVerifiedAccounts: false };
+  }
+  const effectiveDefaultRole = cfg.defaultRole ?? 'viewer';
+  return {
+    openToAllVerifiedAccounts: true,
+    warning: `OIDC SSO is enabled with no allowed emails or email domains configured: any verified account at this identity provider can sign in with defaultRole "${effectiveDefaultRole}". Configure allowedEmails or allowedEmailDomains to restrict access.`,
+  };
+}
+
 export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAuthService {
   let cachedConfigJson = '';
   let cachedService: OidcSsoService | null = null;
@@ -587,11 +609,13 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           return {
             configured: false,
             enabled: false,
+            openToAllVerifiedAccounts: false,
             hasClientSecret,
             revokedUsersCount: revoked.total,
             ...(canReadRevokedList ? { revokedUsers: revoked.users } : {}),
           };
         }
+        const openStatus = computeOidcOpenAllowlistStatus(cfg);
         return {
           configured: true,
           enabled: cfg.enabled,
@@ -606,6 +630,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           ...(cfg.allowedEmails ? { allowedEmails: cfg.allowedEmails } : {}),
           ...(cfg.allowedEmailDomains ? { allowedEmailDomains: cfg.allowedEmailDomains } : {}),
           ...(cfg.requireEmailVerified !== undefined ? { requireEmailVerified: cfg.requireEmailVerified } : {}),
+          openToAllVerifiedAccounts: openStatus.openToAllVerifiedAccounts,
+          ...(openStatus.warning ? { warning: openStatus.warning } : {}),
           hasClientSecret,
           revokedUsersCount: revoked.total,
           ...(canReadRevokedList ? { revokedUsers: revoked.users } : {}),
@@ -714,6 +740,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           }
           daemon.auth.invalidateAuthCache();
         }
+        const openStatus = computeOidcOpenAllowlistStatus(cfg);
         return {
           ok: true,
           enabled: cfg.enabled,
@@ -722,6 +749,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           redirectUri: cfg.redirectUri,
           ...(cfg.allowedEmails ? { allowedEmails: cfg.allowedEmails } : {}),
           ...(cfg.allowedEmailDomains ? { allowedEmailDomains: cfg.allowedEmailDomains } : {}),
+          openToAllVerifiedAccounts: openStatus.openToAllVerifiedAccounts,
+          ...(openStatus.warning ? { warning: openStatus.warning } : {}),
           hasClientSecret: Boolean(daemon.secrets.get(OIDC_CLIENT_SECRET_KEY)?.trim()),
         };
       },

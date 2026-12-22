@@ -64,6 +64,42 @@ export interface RollbackSyncResult {
   readonly removedFiles?: readonly string[] | undefined;
 }
 
+export class SingleRepoRestoreRollbackError extends Error {
+  readonly checkpointId: string;
+  readonly repoPath: string;
+  readonly causeMessage: string;
+  readonly rolledBack: boolean;
+  readonly rollbackError?: string | undefined;
+  readonly safetyCheckpoint?: CheckpointRecord | undefined;
+
+  constructor(input: {
+    readonly checkpointId: string;
+    readonly repoPath: string;
+    readonly causeMessage: string;
+    readonly rolledBack: boolean;
+    readonly rollbackError?: string | undefined;
+    readonly safetyCheckpoint?: CheckpointRecord | undefined;
+  }) {
+    const recoveryDetail = input.rolledBack
+      ? `Working tree was atomically rolled back to pre-restore safety checkpoint ${input.safetyCheckpoint?.id ?? 'unknown'}.`
+      : `Automatic rollback to pre-restore safety checkpoint ${input.safetyCheckpoint?.id ?? 'unknown'} (${input.safetyCheckpoint?.refName ?? 'no-ref'} @ ${input.safetyCheckpoint?.commitSha ?? 'unknown'}) ALSO failed: ${input.rollbackError ?? 'unknown error'}.`;
+    super(
+      `Checkpoint restore "${input.checkpointId}" failed in "${input.repoPath}": ${input.causeMessage}. ${recoveryDetail}`,
+    );
+    this.name = 'SingleRepoRestoreRollbackError';
+    this.checkpointId = input.checkpointId;
+    this.repoPath = input.repoPath;
+    this.causeMessage = input.causeMessage;
+    this.rolledBack = input.rolledBack;
+    if (input.rollbackError !== undefined) {
+      this.rollbackError = input.rollbackError;
+    }
+    if (input.safetyCheckpoint !== undefined) {
+      this.safetyCheckpoint = input.safetyCheckpoint;
+    }
+  }
+}
+
 export interface VcsContainmentOptions {
   /** Require OS-level containment (`boundary: 'required'`, `useBubblewrap: true`) for spawned `git` processes. */
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
@@ -310,7 +346,7 @@ function parseProductWorktreeMarker(raw: string, branchName?: string): ManagedWo
       return inferred === 'user' ? 'subagent' : inferred;
     }
     case '1\n':
-      // Legacy v4.2.4 marker: only treat managed ephemeral branch prefixes as auto-prunable;
+      // Legacy v4.2.5 marker: only treat managed ephemeral branch prefixes as auto-prunable;
       // preserve user branches (e.g. feat/x) created before ownership markers existed.
       return branchName && MANAGED_ORPHAN_BRANCH_RE.test(branchName)
         ? inferDefaultWorktreeOwnership(branchName)
@@ -2290,77 +2326,114 @@ export async function restoreHiddenCheckpoint(input: {
           label: `Pre-restore safety checkpoint before ${input.checkpoint.id}`,
         });
 
-    // 3. Remove post-checkpoint files NOT in targetFiles BEFORE checkout-index so directory-vs-file
-    //    replacements never fail mid-checkout with EISDIR/ENOTDIR.
+    // 3-5. Mutate the working tree atomically: if deleting post-checkpoint files, clearing
+    //      collisions, or checking out target files throws partway through, immediately restore
+    //      the pre-restore safety checkpoint taken above so files are never left half-restored.
     const removedFiles: string[] = [];
-    for (const relPath of beforeFiles) {
-      if (targetFileSet.has(relPath)) continue;
-      const relCheck = isSafeRepoRelativePath(absRoot, relPath);
-      if (!relCheck) continue;
-      if (!hasSafeRealAncestors(absRoot, relCheck)) continue;
-      const full = resolve(absRoot, relCheck);
-      let leafStat: ReturnType<typeof lstatSync> | undefined;
-      try {
-        leafStat = lstatSync(full);
-      } catch {
-        leafStat = undefined;
-      }
-      if (leafStat) {
-        // Never recursively delete Git submodule working trees (mode 160000 gitlinks):
-        // checkpoints only capture the gitlink SHA, not submodule contents or inline `.git/`.
-        if (trackedGitlinkSet.has(relPath) && !leafStat.isSymbolicLink() && leafStat.isDirectory()) {
-          continue;
-        }
-        rmSync(full, { recursive: leafStat.isDirectory(), force: true });
-        removedFiles.push(relPath);
-        removeEmptyParentDirs(safeCwd, relCheck);
-      }
-    }
-
-    // 4. Clear any remaining file-vs-directory collisions on target paths (e.g. gitignored files inside a
-    //    directory where target expects a regular file, or a file/symlink where target expects a directory).
-    for (const relTarget of targetFiles) {
-      const relCheck = isSafeRepoRelativePath(absRoot, relTarget);
-      if (!relCheck) continue;
-      const parts = relCheck.split('/').filter(Boolean);
-      let cur = absRoot;
-      for (let i = 0; i < parts.length - 1; i += 1) {
-        cur = join(cur, parts[i]!);
+    try {
+      // 3. Remove post-checkpoint files NOT in targetFiles BEFORE checkout-index so directory-vs-file
+      //    replacements never fail mid-checkout with EISDIR/ENOTDIR.
+      for (const relPath of beforeFiles) {
+        if (targetFileSet.has(relPath)) continue;
+        const relCheck = isSafeRepoRelativePath(absRoot, relPath);
+        if (!relCheck) continue;
+        if (!hasSafeRealAncestors(absRoot, relCheck)) continue;
+        const full = resolve(absRoot, relCheck);
+        let leafStat: ReturnType<typeof lstatSync> | undefined;
         try {
-          const ancStat = lstatSync(cur);
-          if (ancStat.isSymbolicLink() || !ancStat.isDirectory()) {
-            rmSync(cur, { force: true });
+          leafStat = lstatSync(full);
+        } catch {
+          leafStat = undefined;
+        }
+        if (leafStat) {
+          // Never recursively delete Git submodule working trees (mode 160000 gitlinks):
+          // checkpoints only capture the gitlink SHA, not submodule contents or inline `.git/`.
+          if (trackedGitlinkSet.has(relPath) && !leafStat.isSymbolicLink() && leafStat.isDirectory()) {
+            continue;
+          }
+          rmSync(full, { recursive: leafStat.isDirectory(), force: true });
+          removedFiles.push(relPath);
+          removeEmptyParentDirs(safeCwd, relCheck);
+        }
+      }
+
+      // 4. Clear any remaining file-vs-directory collisions on target paths (e.g. gitignored files inside a
+      //    directory where target expects a regular file, or a file/symlink where target expects a directory).
+      for (const relTarget of targetFiles) {
+        const relCheck = isSafeRepoRelativePath(absRoot, relTarget);
+        if (!relCheck) continue;
+        const parts = relCheck.split('/').filter(Boolean);
+        let cur = absRoot;
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          cur = join(cur, parts[i]!);
+          try {
+            const ancStat = lstatSync(cur);
+            if (ancStat.isSymbolicLink() || !ancStat.isDirectory()) {
+              rmSync(cur, { force: true });
+              break;
+            }
+          } catch {
             break;
           }
-        } catch {
-          break;
         }
-      }
-      const fullTarget = resolve(absRoot, relCheck);
-      const isGitlink = targetGitlinkSet.has(relTarget);
-      try {
-        const targetStat = lstatSync(fullTarget);
-        if (isGitlink) {
-          // Preserve initialized submodule working trees; only clear non-directory/symlink collisions.
-          if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
-            rmSync(fullTarget, { force: true });
+        const fullTarget = resolve(absRoot, relCheck);
+        const isGitlink = targetGitlinkSet.has(relTarget);
+        try {
+          const targetStat = lstatSync(fullTarget);
+          if (isGitlink) {
+            // Preserve initialized submodule working trees; only clear non-directory/symlink collisions.
+            if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
+              rmSync(fullTarget, { force: true });
+            }
+          } else if (!targetStat.isSymbolicLink() && targetStat.isDirectory()) {
+            rmSync(fullTarget, { recursive: true, force: true });
           }
-        } else if (!targetStat.isSymbolicLink() && targetStat.isDirectory()) {
-          rmSync(fullTarget, { recursive: true, force: true });
+        } catch {
+          // Target path does not exist yet
         }
-      } catch {
-        // Target path does not exist yet
       }
-    }
 
-    // 5. Checkout target tree into working directory using the isolated temporary GIT_INDEX_FILE
-    //    so the user's real `.git/index` (staged hunks/files) is NEVER clobbered and subdirectory
-    //    restores NEVER touch files outside `safeCwd`.
-    if (hasTargetSubtree && targetFiles.length > 0) {
-      const checkoutIdxRes = await git(safeCwd, ['checkout-index', '-a', '-f'], indexExecOpts);
-      if (!checkoutIdxRes.ok) {
-        throw new Error(`Checkpoint restore checkout-index failed: ${checkoutIdxRes.stderr || checkoutIdxRes.stdout}`);
+      // 5. Checkout target tree into working directory using the isolated temporary GIT_INDEX_FILE
+      //    so the user's real `.git/index` (staged hunks/files) is NEVER clobbered and subdirectory
+      //    restores NEVER touch files outside `safeCwd`.
+      if (hasTargetSubtree && targetFiles.length > 0) {
+        const checkoutIdxRes = await git(safeCwd, ['checkout-index', '-a', '-f'], indexExecOpts);
+        if (!checkoutIdxRes.ok) {
+          throw new Error(`Checkpoint restore checkout-index failed: ${checkoutIdxRes.stderr || checkoutIdxRes.stdout}`);
+        }
       }
+    } catch (restoreErr) {
+      if (!safetyCheckpoint) {
+        throw restoreErr;
+      }
+      const causeMessage = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+      try {
+        await restoreHiddenCheckpoint({
+          ...c,
+          cwd: safeCwd,
+          checkpoint: safetyCheckpoint,
+          cleanUntracked: input.cleanUntracked,
+          skipSafetyCheckpoint: true,
+          forceFilesystemOnly: true,
+        });
+      } catch (rbErr) {
+        const rollbackError = rbErr instanceof Error ? rbErr.message : String(rbErr);
+        throw new SingleRepoRestoreRollbackError({
+          checkpointId: input.checkpoint.id,
+          repoPath: safeCwd,
+          causeMessage,
+          rolledBack: false,
+          rollbackError,
+          safetyCheckpoint,
+        });
+      }
+      throw new SingleRepoRestoreRollbackError({
+        checkpointId: input.checkpoint.id,
+        repoPath: safeCwd,
+        causeMessage,
+        rolledBack: true,
+        safetyCheckpoint,
+      });
     }
 
     // 6. Invoke irreversible driver conversation rollback ONLY AFTER filesystem restoration succeeded.
@@ -2577,7 +2650,7 @@ export function createVcsGitModule(options?: {
     manifest: {
       id: 'vcs-git',
       name: 'Git & Worktrees',
-      version: '4.2.4',
+      version: '4.2.5',
       kind: 'vcs',
       description: 'Git status, unified diffs, per-thread worktrees, and hidden-ref checkpoints',
       capabilities: [

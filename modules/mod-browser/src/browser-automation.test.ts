@@ -7287,6 +7287,10 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
   });
 
   test('1 regression: ORDER_SUBMIT_REFUSAL_FIX and order-placement refusal name v4 checkout RPC sequence without stale payments.checkout.begin', async () => {
+    expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments_checkout_verify');
+    expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments_window_open');
+    expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments_window_fill_card');
+    expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments_window_submit_order');
     expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments.verifyCheckout');
     expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments.windows.open');
     expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments.checkout.fillCard');
@@ -7355,6 +7359,10 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
         errMsg = err instanceof Error ? err.message : String(err);
       }
       expect(errMsg).toMatch(/order placement/i);
+      expect(errMsg).toContain('payments_checkout_verify');
+      expect(errMsg).toContain('payments_window_open');
+      expect(errMsg).toContain('payments_window_fill_card');
+      expect(errMsg).toContain('payments_window_submit_order');
       expect(errMsg).toContain('payments.verifyCheckout');
       expect(errMsg).toContain('payments.windows.open');
       expect(errMsg).toContain('payments.checkout.fillCard');

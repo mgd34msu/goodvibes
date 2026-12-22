@@ -529,12 +529,20 @@ function extractDuckDuckGoResultsLinear(
   return results;
 }
 
+export interface DelegateToolPlacement {
+  readonly nodeId?: string | undefined;
+  readonly requiredCapabilities?: readonly string[] | undefined;
+  readonly fallbackLocal?: boolean | undefined;
+}
+
 export interface DelegateToolRequest {
   readonly parentSessionId: string;
   readonly title: string;
   readonly prompt: string;
   readonly driverId?: string | undefined;
   readonly model?: string | undefined;
+  readonly targetNodeId?: string | undefined;
+  readonly placement?: DelegateToolPlacement | undefined;
 }
 
 export interface DelegateToolResponse {
@@ -543,6 +551,7 @@ export interface DelegateToolResponse {
   readonly summary?: string | undefined;
   readonly worktreePath?: string | undefined;
   readonly branchName?: string | undefined;
+  readonly hostNodeId?: string | undefined;
 }
 
 export interface DelegateWaitRequest {
@@ -2613,32 +2622,61 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
-  const delegateTool: CoreToolDefinition<{ title: string; prompt: string; driverId?: string | undefined; model?: string | undefined }> = {
+  const delegateTool: CoreToolDefinition<{
+    title: string;
+    prompt: string;
+    driverId?: string | undefined;
+    model?: string | undefined;
+    targetNodeId?: string | undefined;
+    requiredCapabilities?: readonly string[] | undefined;
+    fallbackLocal?: boolean | undefined;
+  }> = {
     name: 'delegate',
     riskClass: 'exec',
-    description: 'Spawn an isolated child subagent session in the Fleet tree to run a parallel or specialized task.',
+    description: 'Spawn an isolated child subagent session in the Fleet tree to run a parallel or specialized task (with optional remote cluster placement).',
     inputSchema: z.object({
       title: z.string().trim().min(1).max(120).describe('Short descriptive role or task title for the subagent'),
       prompt: z.string().trim().min(1).describe('Full instructions for the child subagent'),
       driverId: z.string().optional().describe('Optional driver override (native, claude-code, codex, opencode, muse, acp)'),
       model: z.string().optional().describe('Optional model override for the child subagent'),
+      targetNodeId: z.string().trim().min(1).max(128).optional().describe('Optional target cluster node ID for remote execution'),
+      requiredCapabilities: z.array(z.string().trim().min(1).max(64)).max(32).optional().describe('Optional required cluster worker capabilities'),
+      fallbackLocal: z.boolean().optional().describe('Whether to fall back to local execution when no matching remote node is available'),
     }),
     describeActivity(input) {
-      return { label: `Delegating subagent: ${redactLocalText(input.title).slice(0, 64)}`, detail: input.driverId ?? 'native' };
+      return {
+        label: `Delegating subagent: ${redactLocalText(input.title).slice(0, 64)}`,
+        detail: input.targetNodeId ? `${input.driverId ?? 'native'} @ ${input.targetNodeId}` : (input.driverId ?? 'native'),
+      };
     },
     async execute(input, ctx) {
       if (!options?.onDelegate) {
         return { ok: false, output: '', error: 'Subagent delegation is not wired in this runtime.' };
       }
+      const trimmedCaps = (input.requiredCapabilities ?? []).map((c) => c.trim()).filter((c) => c.length > 0);
+      const hasPlacement =
+        input.targetNodeId !== undefined
+        || trimmedCaps.length > 0
+        || input.fallbackLocal !== undefined;
+      const placement: DelegateToolPlacement | undefined = hasPlacement
+        ? {
+            ...(input.targetNodeId ? { nodeId: input.targetNodeId } : {}),
+            ...(trimmedCaps.length > 0 ? { requiredCapabilities: trimmedCaps } : {}),
+            ...(input.fallbackLocal !== undefined ? { fallbackLocal: input.fallbackLocal } : {}),
+          }
+        : undefined;
       const res = await options.onDelegate({
         parentSessionId: ctx.sessionId,
         title: input.title,
         prompt: input.prompt,
         ...(input.driverId ? { driverId: input.driverId } : {}),
         ...(input.model ? { model: input.model } : {}),
+        ...(input.targetNodeId ? { targetNodeId: input.targetNodeId } : {}),
+        ...(placement ? { placement } : {}),
       });
       const secretVals = ctx.secretValuesProvider?.();
       const wtParts: string[] = [];
+      if (res.hostNodeId) wtParts.push(`node=${redactLocalText(res.hostNodeId, secretVals)}`);
       if (res.worktreePath) wtParts.push(`worktree=${redactLocalText(res.worktreePath, secretVals)}`);
       if (res.branchName) wtParts.push(`branch=${redactLocalText(res.branchName, secretVals)}`);
       const wtSuffix = wtParts.length > 0 ? ` [${wtParts.join(', ')}]` : '';

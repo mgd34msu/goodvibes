@@ -751,10 +751,10 @@ describe('mod-skills', () => {
     }
   });
 
-  test('migration v3 promotes legacy pre-v4.2.4 disk-backed draft rows to approved while preserving rejected, disabled, and DB drafts', () => {
+  test('migration v3 promotes legacy pre-v4.2.5 disk-backed draft rows to approved while preserving rejected, disabled, and DB drafts', () => {
     const db = new Database(':memory:');
     try {
-      // Simulate a pre-v4.2.4 DB migrated only up to v2 with legacy disk-backed draft rows
+      // Simulate a pre-v4.2.5 DB migrated only up to v2 with legacy disk-backed draft rows
       const regInit = new SkillRegistry(db);
       regInit.clear();
       // Roll back migration tracking for v3 so we can simulate upgrading from v2 -> v3

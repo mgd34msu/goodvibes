@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { compactWireIds } from '@goodvibes/client-runtime';
-import type { RiskClass } from '@goodvibes/contracts';
+import {
+  MIN_COMPATIBLE_PROTOCOL_VERSION,
+  PROTOCOL_VERSION,
+  type RiskClass,
+} from '@goodvibes/contracts';
 import { WebSocketOutbox } from '@goodvibes/kernel';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import {
@@ -37,6 +41,12 @@ import {
   hasPreviewTunnelScope,
 } from '../preview-tunnel.ts';
 import { createWsRevalidationCache } from '../ws-auth-cache.ts';
+import {
+  isWsDataRemoteNonLoopback,
+  resolveEffectiveStepUpScope,
+  shouldRequireStepUpForTransport,
+  type StepUpScope,
+} from './shared.ts';
 
 export function createBunWebsocketHandler(
   daemon: DaemonContext,
@@ -406,6 +416,8 @@ export function createBunWebsocketHandler(
           } else if (frame.kind === 'snapshot') {
             outFrame = {
               ...frame,
+              protocolVersion: PROTOCOL_VERSION,
+              minClientProtocolVersion: MIN_COMPATIBLE_PROTOCOL_VERSION,
               snapshot: sanitizeSnapshotForPrincipal(frame.snapshot, liveWsPrincipal),
             };
           }
@@ -478,24 +490,23 @@ export function createBunWebsocketHandler(
               status: 400,
             };
           }
-          if (ws.data.isRelayed !== true) {
-            return null;
-          }
-          let stepUpRequired = false;
+          const wsIsRelayed = ws.data.isRelayed === true;
+          const wsIsRemoteNonLoopback = isWsDataRemoteNonLoopback(ws.data);
+          let stepUpScope: StepUpScope = 'off';
           try {
             if (live.daemonStopped || sink.isClosed()) {
               detachAndClose(1001, 'Daemon shutting down');
               return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
             }
-            stepUpRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+            stepUpScope = resolveEffectiveStepUpScope(sink);
           } catch {
             if (live.daemonStopped || sink.isClosed()) {
               detachAndClose(1001, 'Daemon shutting down');
               return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
             }
-            stepUpRequired = true;
+            stepUpScope = 'all-remote';
           }
-          if (!stepUpRequired) {
+          if (!shouldRequireStepUpForTransport(stepUpScope, { isRelayed: wsIsRelayed, isRemoteNonLoopback: wsIsRemoteNonLoopback })) {
             return null;
           }
           const livePrincipal = ws.data.principal;
@@ -515,6 +526,7 @@ export function createBunWebsocketHandler(
           if (authzDenied) {
             return { code: 'FORBIDDEN', message: authzDenied, status: 403 };
           }
+          const transportLabel = wsIsRelayed ? 'relayed mutations' : 'remote mutations';
           if (!live.remoteAccessService) {
             const guidance = describeStepUpRefusal('no-credentials-registered');
             return {
@@ -522,7 +534,7 @@ export function createBunWebsocketHandler(
               refusalCode: 'no-credentials-registered',
               nextAction: guidance.nextAction,
               next: guidance.next,
-              message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
+              message: `Step-up is required for ${transportLabel}, but mod-remote-access is disabled.`,
               status: 428,
             };
           }
@@ -544,11 +556,12 @@ export function createBunWebsocketHandler(
               : livePrincipal.kind === 'device'
                 ? livePrincipal.deviceId
                 : toPrincipalKey(livePrincipal);
-          const activeRid = live.relayReachabilityController?.rendezvousId ?? undefined;
+          const activeRid = wsIsRelayed ? (live.relayReachabilityController?.rendezvousId ?? undefined) : undefined;
           let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
           try {
             decision = await live.remoteAccessService.stepUp.evaluateStepUp({
-              viaRelay: true,
+              viaRelay: wsIsRelayed,
+              remoteTransport: !wsIsRelayed && wsIsRemoteNonLoopback,
               methodFacts: { riskClass },
               requireStepUp: true,
               binding: {
@@ -590,7 +603,10 @@ export function createBunWebsocketHandler(
               detachAndClose(1001, 'Daemon shutting down');
               return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
             }
-            stillRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+            stillRequired = shouldRequireStepUpForTransport(resolveEffectiveStepUpScope(sink), {
+              isRelayed: wsIsRelayed,
+              isRemoteNonLoopback: wsIsRemoteNonLoopback,
+            });
           } catch {
             if (live.daemonStopped || sink.isClosed()) {
               detachAndClose(1001, 'Daemon shutting down');
@@ -603,19 +619,21 @@ export function createBunWebsocketHandler(
               code: 'STEP_UP_REQUIRED',
               refusalCode: 'no-credentials-registered',
               ...describeStepUpRefusal('no-credentials-registered'),
-              message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
+              message: `Step-up is required for ${transportLabel}, but mod-remote-access is disabled.`,
               status: 428,
             };
           }
-          const postRid = live.relayReachabilityController?.rendezvousId ?? undefined;
-          if (postRid !== activeRid) {
-            return {
-              code: 'STEP_UP_REQUIRED',
-              refusalCode: 'binding-mismatch',
-              ...describeStepUpRefusal('binding-mismatch'),
-              message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
-              status: 428,
-            };
+          if (wsIsRelayed) {
+            const postRid = live.relayReachabilityController?.rendezvousId ?? undefined;
+            if (postRid !== activeRid) {
+              return {
+                code: 'STEP_UP_REQUIRED',
+                refusalCode: 'binding-mismatch',
+                ...describeStepUpRefusal('binding-mismatch'),
+                message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
+                status: 428,
+              };
+            }
           }
           return null;
         },

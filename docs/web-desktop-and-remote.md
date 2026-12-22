@@ -1,6 +1,6 @@
 # WebUI, Desktop App, Remote Access & Cluster Mesh
 
-GoodVibes v4.2.4 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, installable mobile PWA (with Service Worker install/update lifecycle, Web Push, and Phone Node), and the thin Tauri v2 Desktop shell (`apps/desktop`).
+GoodVibes v4.2.5 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, installable mobile PWA (with Service Worker install/update lifecycle, Web Push, and Phone Node), and the thin Tauri v2 Desktop shell (`apps/desktop`).
 
 ---
 
@@ -41,6 +41,17 @@ Opening **`http://127.0.0.1:4878/`** from a browser on the same machine connects
 
 The Tauri v2 Desktop shell (`apps/desktop/src-tauri`) wraps `apps/web` with strict loopback discovery, hardened CSP (`tauri.conf.json`), validated `goodvibes://` deep links, and zero duplicated UI logic.
 
+### Packaged Desktop Install Images
+
+GitHub Releases ship signed-checksum packaged Tauri v2 desktop install images alongside the CLI/daemon `.tar.gz` archives:
+
+| Platform | Release Asset(s) |
+| --- | --- |
+| Linux (`x64`) | `goodvibes-desktop-v4-linux-x64.AppImage`, `goodvibes-desktop-v4-linux-x64.deb` |
+| macOS (`arm64`) | `goodvibes-desktop-v4-darwin-arm64.dmg` |
+
+Every desktop installer is hashed in the unified `SHA256SUMS.txt` release manifest and embeds the prebuilt `apps/web/dist` bundle with hardened CSP, native app icons, and scoped Tauri v2 IPC capabilities (`bun run desktop:bundle-check`). To build installers locally from a checkout after `bun run build:web`, run `bun run --cwd apps/desktop build:bundle`.
+
 ---
 
 ## Multi-Host Connection Pool (`@goodvibes/client-runtime`)
@@ -58,7 +69,11 @@ The Tauri v2 Desktop shell (`apps/desktop/src-tauri`) wraps `apps/web` with stri
 - **Local Owner Auth**: Daemon writes a `0600` bearer token to `~/.goodvibes/v4/daemon.json` and verifies tokens in constant time.
 - **Scoped QR Device Pairing**: Generate short-lived, single-use, rate-limited pairing codes (`goodvibes pair` or WebUI **Settings → Remote / Devices**) and scan with the built-in mobile QR scanner (`PairingQrScanner`).
 - **Phone Node (`PhoneNodeView` + `PhoneCommandStore`)**: Dispatches typed commands to paired mobile devices and persists pending commands, expirations, and execution results in SQLite (`daemon_phone_commands`) across daemon restarts.
-- **WebAuthn Passkey Step-Up (`modules/mod-remote-access/src/step-up-webauthn.ts`)**: High-privilege remote RPCs require hardware/platform passkey step-up verification supporting **EC2 `ES256` (P-256)**, **OKP `EdDSA` (Ed25519)**, and **RSA `RS256`**, backed by bounded CBOR decoding, `rpIdHash` / `UP` / `UV` flag checks, and monotonic `signCount` clone detection.
+- **WebAuthn Passkey Step-Up (`modules/mod-remote-access/src/step-up-webauthn.ts`)**: High-privilege remote RPCs support hardware/platform passkey step-up verification covering **EC2 `ES256` (P-256)**, **OKP `EdDSA` (Ed25519)**, and **RSA `RS256`**, backed by bounded CBOR decoding, `rpIdHash` / `UP` / `UV` flag checks, and monotonic `signCount` clone detection. Scope is controlled via the 3-way **`remote.stepUpScope`** setting:
+  - `off` — disables WebAuthn passkey step-up enforcement for remote mutations.
+  - `relay` — requires fresh WebAuthn passkey step-up verification on state-mutating RPC/HTTP calls arriving over the E2EE Noise-NK relay tunnel while trusting direct local/Tailscale/Zero Trust owner sessions.
+  - `all-remote` — enforces fresh WebAuthn passkey step-up verification on state-mutating RPC/HTTP calls across **all** non-loopback remote transports (relay, Tailscale, Cloudflare Zero Trust, and direct LAN/HTTPS).
+  - Enabling `relay` or `all-remote` fails closed until at least one owner passkey is registered locally, preventing accidental remote lockout.
 - **Per-Principal Isolation & Origin Validation**: Owner, paired device, restricted device, peer-link, and session-scoped principals are strictly isolated across HTTP, WebSocket, SSE, and RPC streams, with strict `Origin` checks on WebSocket upgrades and cookie logouts.
 
 ---

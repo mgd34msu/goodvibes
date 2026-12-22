@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { KeyRound, RotateCcw, ShieldCheck, UserX } from 'lucide-react';
+import { AlertTriangle, KeyRound, RotateCcw, ShieldCheck, UserX } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { validateDaemonWsUrl } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -30,6 +30,8 @@ export interface OidcStatusSnapshot {
   readonly allowedEmails?: readonly string[] | undefined;
   readonly allowedEmailDomains?: readonly string[] | undefined;
   readonly requireEmailVerified?: boolean | undefined;
+  readonly openToAllVerifiedAccounts?: boolean | undefined;
+  readonly warning?: string | undefined;
   readonly providerName?: string | undefined;
   readonly startPath?: string | undefined;
   readonly revokedUsersCount?: number | undefined;
@@ -158,6 +160,8 @@ export function OidcAdminPanel(props: {
   const [allowedEmailsText, setAllowedEmailsText] = useState('');
   const [scopesText, setScopesText] = useState('');
   const [requireEmailVerified, setRequireEmailVerified] = useState(true);
+  const [confirmOpenToAll, setConfirmOpenToAll] = useState(false);
+  const [activeOpenWarning, setActiveOpenWarning] = useState<string | null>(null);
   const [revokeUserId, setRevokeUserId] = useState('');
   const [revokedUsers, setRevokedUsers] = useState<readonly OidcRevokedUserItem[]>([]);
   const [statusJson, setStatusJson] = useState('');
@@ -184,6 +188,25 @@ export function OidcAdminPanel(props: {
     else if (snap.configured === true) setAllowedEmailsText('');
     if (Array.isArray(snap.scopes)) setScopesText(snap.scopes.join(', '));
     if (typeof snap.requireEmailVerified === 'boolean') setRequireEmailVerified(snap.requireEmailVerified);
+    const snapEmails = Array.isArray(snap.allowedEmails)
+      ? snap.allowedEmails.map((s) => s.trim()).filter(Boolean)
+      : [];
+    const snapDomains = Array.isArray(snap.allowedEmailDomains)
+      ? snap.allowedEmailDomains.map((s) => s.trim()).filter(Boolean)
+      : [];
+    const snapOpenToAll =
+      snap.openToAllVerifiedAccounts === true
+      || (snap.configured === true && snap.enabled === true && snapEmails.length === 0 && snapDomains.length === 0);
+    if (snapOpenToAll) {
+      const roleLabel = snap.defaultRole ?? 'viewer';
+      setActiveOpenWarning(
+        typeof snap.warning === 'string' && snap.warning.trim().length > 0
+          ? snap.warning.trim()
+          : `OIDC SSO is currently enabled with no email or domain allowlist: any verified account at this identity provider can sign in with defaultRole "${roleLabel}".`,
+      );
+    } else if (snap.configured !== undefined || snap.enabled !== undefined || snap.openToAllVerifiedAccounts === false) {
+      setActiveOpenWarning(null);
+    }
     if (Array.isArray(snap.revokedUsers)) {
       const parsedRevoked: OidcRevokedUserItem[] = [];
       for (const item of snap.revokedUsers) {
@@ -212,6 +235,8 @@ export function OidcAdminPanel(props: {
     setAllowedDomainsText('');
     setAllowedEmailsText('');
     setScopesText('');
+    setConfirmOpenToAll(false);
+    setActiveOpenWarning(null);
     setRevokeUserId('');
     setRevokedUsers([]);
     setStatusJson('');
@@ -227,6 +252,9 @@ export function OidcAdminPanel(props: {
   }, [client, connected]);
 
   const disabled = !client || !connected || busy;
+  const draftAllowedDomains = parseCsvList(allowedDomainsText);
+  const draftAllowedEmails = parseCsvList(allowedEmailsText);
+  const isDraftOpenToAll = enabled && draftAllowedDomains.length === 0 && draftAllowedEmails.length === 0;
 
   const run = async (
     fn: () => Promise<unknown>,
@@ -290,7 +318,14 @@ export function OidcAdminPanel(props: {
       </div>
       <div className="gv-row-wrap" style={{ gap: 6 }}>
         <label className="gv-row" style={{ gap: 4, fontSize: 12 }}>
-          <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+          <input
+            type="checkbox"
+            checked={enabled}
+            onChange={(e) => {
+              setEnabled(e.target.checked);
+              if (!e.target.checked) setConfirmOpenToAll(false);
+            }}
+          />
           Enable OIDC SSO
         </label>
         <input
@@ -364,7 +399,10 @@ export function OidcAdminPanel(props: {
           aria-label="Allowed email domains"
           placeholder="Allowed email domains (e.g. company.com, eng.example.org)"
           value={allowedDomainsText}
-          onChange={(e) => setAllowedDomainsText(e.target.value)}
+          onChange={(e) => {
+            setAllowedDomainsText(e.target.value);
+            if (parseCsvList(e.target.value).length > 0) setConfirmOpenToAll(false);
+          }}
         />
         <input
           className="gv-input"
@@ -372,7 +410,10 @@ export function OidcAdminPanel(props: {
           aria-label="Allowed emails"
           placeholder="Allowed emails (comma-separated, optional)"
           value={allowedEmailsText}
-          onChange={(e) => setAllowedEmailsText(e.target.value)}
+          onChange={(e) => {
+            setAllowedEmailsText(e.target.value);
+            if (parseCsvList(e.target.value).length > 0) setConfirmOpenToAll(false);
+          }}
         />
       </div>
       <div className="gv-row-wrap" style={{ gap: 6, marginTop: 6 }}>
@@ -397,6 +438,34 @@ export function OidcAdminPanel(props: {
       <div className="gv-muted" style={{ fontSize: 11, marginTop: 4 }} data-testid="oidc-allowlist-signout-note">
         Changing email/domain allowlists or OIDC provider settings signs out existing OIDC sessions.
       </div>
+      {(isDraftOpenToAll || activeOpenWarning) && (
+        <div
+          className="gv-banner-warn"
+          style={{ marginTop: 6, fontSize: 12 }}
+          data-testid="oidc-open-allowlist-warning"
+        >
+          <div>
+            <AlertTriangle size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+            <strong>Unrestricted OIDC Allowlist Warning:</strong>{' '}
+            {activeOpenWarning && isDraftOpenToAll
+              ? activeOpenWarning
+              : isDraftOpenToAll
+                ? `Both allowed email domains and allowed emails are blank. Any verified account at this identity provider will be able to sign in with defaultRole "${defaultRole}".`
+                : activeOpenWarning}
+          </div>
+          {isDraftOpenToAll && (
+            <label className="gv-row" style={{ gap: 6, fontSize: 12, marginTop: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                data-testid="oidc-confirm-open-allowlist"
+                checked={confirmOpenToAll}
+                onChange={(e) => setConfirmOpenToAll(e.target.checked)}
+              />
+              Allow any verified account from this identity provider
+            </label>
+          )}
+        </div>
+      )}
       <div className="gv-row-between" style={{ gap: 6, marginTop: 6 }}>
         <label className="gv-row" style={{ gap: 4, fontSize: 12 }}>
           <input
@@ -409,7 +478,13 @@ export function OidcAdminPanel(props: {
         <button
           type="button"
           className="gv-btn gv-btn-accent"
-          disabled={disabled || !issuer.trim() || !clientId.trim() || !redirectUri.trim()}
+          disabled={
+            disabled
+            || !issuer.trim()
+            || !clientId.trim()
+            || !redirectUri.trim()
+            || (isDraftOpenToAll && !confirmOpenToAll)
+          }
           onClick={() => {
             const secretToSend = clientSecret.trim();
             setClientSecret('');
@@ -435,6 +510,7 @@ export function OidcAdminPanel(props: {
                 ...(parsedScopes.length > 0 ? { scopes: parsedScopes } : {}),
               }),
               'Saved OIDC SSO configuration',
+              { hydrate: true },
             );
           }}
         >

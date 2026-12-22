@@ -195,4 +195,92 @@ describe('Embedded QuickJS WASM asset & minRuntimeVersion enforcement', () => {
       await loader.dispose();
     }
   });
+
+  test('PluginRuntimeHost enforces minRuntimeVersion declared in manifest.json even when omitted or looser in goodvibes-bundle.json', async () => {
+    const root = makeTmp('gv-min-rt-manifest-');
+    const ecosystemDir = join(root, 'ecosystem');
+    const trustStorePath = join(root, 'plugin-trust.json');
+    mkdirSync(join(ecosystemDir, 'installed'), { recursive: true });
+
+    const installWithManifest = (
+      id: string,
+      opts: { readonly bundleMin?: string; readonly manifestMin: string },
+    ): void => {
+      const dir = join(ecosystemDir, 'bundles', 'plugin', id);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'goodvibes-bundle.json'),
+        JSON.stringify({
+          schemaVersion: 1,
+          id,
+          name: `Plugin ${id}`,
+          version: '1.0.0',
+          description: 'Manifest minRuntimeVersion enforcement plugin',
+          kind: 'plugin',
+          author: 'test',
+          entry: 'index.js',
+          ...(opts.bundleMin ? { minRuntimeVersion: opts.bundleMin } : {}),
+          capabilities: { runtime: ['register.command'], tools: [], hooks: [], configDomains: [], channels: [] },
+        }),
+        'utf8',
+      );
+      writeFileSync(
+        join(dir, 'manifest.json'),
+        JSON.stringify({
+          name: id,
+          version: '1.0.0',
+          description: 'Manifest minRuntimeVersion enforcement plugin',
+          main: 'index.js',
+          minRuntimeVersion: opts.manifestMin,
+          capabilities: ['register.command'],
+        }),
+        'utf8',
+      );
+      writeFileSync(
+        join(dir, 'index.js'),
+        `exports.activate = function(api) { api.registerCommand('${id}-cmd', 'test', () => 'ok'); };`,
+        'utf8',
+      );
+      writeFileSync(
+        join(ecosystemDir, 'installed', `plugin-${id}.json`),
+        JSON.stringify({
+          id,
+          kind: 'plugin',
+          version: '1.0.0',
+          installDir: dir,
+          installedAt: Date.now(),
+          source: { kind: 'file', location: dir, sha256: '0'.repeat(64) },
+        }),
+        'utf8',
+      );
+      const trustStore = new PluginTrustStore(trustStorePath);
+      trustStore.setTrust(id, 'limited', { kind: 'plugin', pluginDir: dir, mainFile: 'index.js' });
+    };
+
+    installWithManifest('manifest-only-future', { manifestMin: '9.0.0' });
+    installWithManifest('manifest-stricter', { bundleMin: '4.0.0', manifestMin: '5.0.0' });
+    installWithManifest('manifest-compat', { manifestMin: '4.1.0' });
+    installWithManifest('manifest-badver', { manifestMin: 'not-semver' });
+
+    const host = new PluginRuntimeHost({
+      ecosystemDir,
+      trustStorePath,
+      runtimeVersion: '4.2.4',
+      allowThirdPartyPlugins: true,
+      callbacks: {},
+    });
+    try {
+      const statuses = await host.reload();
+      const byId = new Map(statuses.map((s) => [s.id, s]));
+      expect(byId.get('manifest-only-future')?.state).toBe('quarantined');
+      expect(byId.get('manifest-only-future')?.reason).toContain('min_runtime_version_not_met');
+      expect(byId.get('manifest-stricter')?.state).toBe('quarantined');
+      expect(byId.get('manifest-stricter')?.reason).toContain('min_runtime_version_not_met');
+      expect(byId.get('manifest-compat')?.state).toBe('active');
+      expect(byId.get('manifest-badver')?.state).toBe('quarantined');
+      expect(byId.get('manifest-badver')?.reason).toContain('invalid_min_runtime_version');
+    } finally {
+      host.dispose();
+    }
+  });
 });

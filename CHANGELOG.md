@@ -8,6 +8,41 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [4.2.5] - 2026-12-22
+
+Patch release adding governed payment agent tools, 3-way passkey step-up scoping, persistent channel listener settings, one-time workspace folder trust, non-breaking `protocolVersion: 1`, unsupervised auto-update self-relaunch, packaged Tauri v2 desktop install images (`.AppImage`/`.deb`/`.dmg`), distributable `@goodvibes/plugin-sdk` release packaging, full owner UI wiring, and bidirectional RPC checks in CI.
+
+### Added
+
+- **Governed Payment Agent Tools (`modules/mod-payments`, `modules/mod-browser`, `apps/daemon`)**:
+  - Registered 8 owner-session-bound agent tools (`payments_profiles_list`, `payments_addresses_list`, `payments_checkout_verify`, `payments_checkout_reprice`, `payments_window_open`, `payments_window_status`, `payments_window_fill_card`, `payments_window_submit_order`) backed by the existing fail-closed taint, spend-cap, approval-window, and live card-redaction handlers, and updated `mod-browser`'s "Place order" refusal message to name those exact tools.
+- **One-Time Workspace Folder Trust (`packages/kernel`, `modules/mod-skills`, `apps/daemon`, `apps/web`, `apps/cli`)**:
+  - Added core migration v6 (`trusted_workspaces`, grandfathering all existing registered projects on upgrade) and `workspace.trust.{status,set,list}` RPCs.
+  - Kept `~/.goodvibes/v4/skills/`, installed skill bundles, owner DB skills, and built-ins always auto-approved, while prompting once per unseen workspace directory across WebUI, interactive CLI/TUI, `/trust`/`/untrust`, `goodvibes trust`/`untrust`, and `--trust` for headless `goodvibes run`.
+- **Packaged Desktop Install Images & Distributable `@goodvibes/plugin-sdk` (`apps/desktop`, `scripts/`, `.github/workflows/release.yml`, `apps/cli`)**:
+  - Configured Tauri v2 bundling with GoodVibes app icons and added Linux (`.AppImage` / `.deb`) and macOS (`.dmg`) desktop install image builds to `.github/workflows/release.yml` and `SHA256SUMS.txt`.
+  - Built and packaged `@goodvibes/plugin-sdk` (`dist/index.js`, `dist/index.d.ts`, `package.json`) into every release archive (`~/.goodvibes/v4/runtime/sdk/` via `scripts/install.sh`) and as a standalone `goodvibes-plugin-sdk-v4.tgz` GitHub Release asset, with `goodvibes plugin init` automatically copying/referencing local SDK types offline.
+- **Non-Breaking `protocolVersion: 1` Handshake & Bidirectional RPC CI Check (`packages/contracts`, `packages/client-runtime`, `apps/daemon`, `scripts/`)**:
+  - Added `PROTOCOL_VERSION = 1` / `MIN_COMPATIBLE_PROTOCOL_VERSION = 1` on `/health` and WebSocket `snapshot` frames without blocking backward-compatible minor/patch differences.
+  - Extended `scripts/rpc-surface-check.ts` with a bidirectional AST check that fails CI if any literal client RPC call targets an unregistered method.
+
+### Fixed
+
+- **3-Way Passkey Step-Up Scope & OIDC Blank-Allowlist Guard (`apps/daemon`, `modules/mod-remote-access`, `apps/web`)**:
+  - Added 3-way `remote.stepUpScope` (`off` default / `relay` / `all-remote`) across HTTP, WebSocket, MCP, preview, and auth routes plus WebUI selector in `PlacesView.tsx`.
+  - Added explicit `openToAllVerifiedAccounts` warning in `auth.oidc.configure` / `auth.oidc.status` and required explicit confirmation in `OidcSsoControls.tsx` before saving OIDC with blank email and domain allowlists.
+- **Persistent Channel Listener Settings (`modules/mod-channels`, `apps/web`)**:
+  - Persisted `allowedSenderIds` and `quarantineNonOwner` in SQLite (`mod_channel_profiles` migration v2), hydrated them on restart in `restoreEnabledListeners()` across Telegram, Slack, and Discord, and reflected them in `PlacesView.tsx`.
+- **Unsupervised Auto-Update Self-Relaunch, Workflows CLI & Checkpoint Restore (`apps/daemon`, `apps/cli`, `packages/vcs-git`)**:
+  - Stamped `GOODVIBES_SUPERVISED=1` on generated `systemd`/`launchd` units; unsupervised daemons now stop cleanly and detached-relaunch the swapped binary instead of exiting dead on `EX_TEMPFAIL`.
+  - Switched `goodvibes workflows run` to non-blocking `workflows.start` by default (with `--wait` opt-in).
+  - Added atomic rollback to the pre-restore safety snapshot if single-repo checkpoint checkout fails mid-restore.
+- **Remaining Owner UI Controls, Plugin Packs, Push Deep-Link & macOS CI Stability (`apps/web`, `apps/cli`, `packages/tools-core`, `docs/`)**:
+  - Wired Owner Notes & Undo, Occasion Plans/Travel, Email Reply Expectations, GitHub PR Review, Fleet Pause/Resume, and Cluster Placement controls across WebUI, `/delegate`, and the `delegate` agent tool.
+  - Fixed `goodvibes plugin init --kind skill|hook-pack|policy-pack` and `plugin pack` for non-code bundles, enforced `manifest.json` `minRuntimeVersion` at load time, deep-linked failed-turn push notifications in `sw.js`, removed the unserved `/api/artifacts/` branch in `MarkdownMessage.tsx`, rejected plain-HTTP chunked handoff cleanly in `SessionOpsPanel.tsx`, eliminated the macOS FSEvents double-event race in `worker-storage-and-hot-reload.test.ts`, and documented single-daemon native sessions + auto-update/protocol versioning in `docs/architecture.md`.
+
+---
+
 ## [4.2.4] - 2026-12-21
 
 Patch release making user-placed and user-installed skills work immediately without manual approval, fixing standalone OIDC user revocation, scoping plugin file/exec APIs to the calling session's project, hardening boot-order outbox draining and detached CLI daemon startup, fixing workflow timeouts and session handoff on real repositories, fixing subdirectory/attached-repo checkpoint restores and preserved worktree discard, and wiring remaining owner UI controls.

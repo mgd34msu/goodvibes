@@ -1222,7 +1222,7 @@ export function buildScreenFrame(
 
   // 1. Build 1-Row Gradient Header + 1 Blank Gap Row (NO horizontal rule — matches main-tui-cockpit.png)
   const brandWord = paintGradientText('GoodVibes', tokens.brand, tokens.brandEnd, { bold: true, noColor });
-  const versionStr = sanitizeDisplayText(state.header.version ?? state.splash.version ?? '4.2.4');
+  const versionStr = sanitizeDisplayText(state.header.version ?? state.splash.version ?? '4.2.5');
   const safeTitle = state.header.sessionTitle ? sanitizeDisplayText(state.header.sessionTitle) : '';
   const whereText = state.header.failoverNote
     ? sanitizeDisplayText(state.header.failoverNote)

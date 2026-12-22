@@ -1109,4 +1109,104 @@ describe('TUI Plugins & Panels modals, plugin.changed, and setStatus/setWidget s
     expect(rollbackValidate.code).toBe(1);
     expect(rollbackValidate.out + rollbackValidate.err).toMatch(/sequence|rollback/i);
   });
+
+  test('non-code plugin init (--kind skill|hook-pack|policy-pack) scaffolds valid starter files and packs cleanly without JS entrypoint', async () => {
+    const work = makeTmp('gv-noncode-init-pack-');
+    const dataDir = makeTmp('gv-noncode-home-');
+
+    // 1. skill bundle
+    const skillInit = await execPluginCli(
+      ['plugin', 'init', '--id', 'my-skill', '--kind', 'skill', '--out', 'my-skill', '--json'],
+      work,
+      dataDir,
+    );
+    expect(skillInit.code).toBe(0);
+    const skillSrc = join(work, 'my-skill');
+    expect(existsSync(join(skillSrc, 'skills', 'my-skill', 'SKILL.md'))).toBe(true);
+    const skillBundleJson = JSON.parse(readFileSync(join(skillSrc, 'goodvibes-bundle.json'), 'utf8')) as Record<string, unknown>;
+    expect(skillBundleJson['kind']).toBe('skill');
+    expect(skillBundleJson['files']).toEqual(['skills/my-skill/SKILL.md']);
+
+    const skillPack = await execPluginCli(
+      ['plugin', 'pack', 'my-skill', '--out', 'my-skill-dist', '--json'],
+      work,
+      dataDir,
+    );
+    expect(skillPack.code).toBe(0);
+    const skillPackJson = JSON.parse(skillPack.stdout) as { ok: boolean; entry: string; files: string[] };
+    expect(skillPackJson.ok).toBe(true);
+    expect(skillPackJson.entry).toBe('skills/my-skill/SKILL.md');
+    expect(existsSync(join(work, 'my-skill-dist', 'skills', 'my-skill', 'SKILL.md'))).toBe(true);
+
+    // 2. hook-pack bundle
+    const hookInit = await execPluginCli(
+      ['plugin', 'init', '--id', 'my-hooks', '--kind', 'hook-pack', '--out', 'my-hooks', '--json'],
+      work,
+      dataDir,
+    );
+    expect(hookInit.code).toBe(0);
+    const hookSrc = join(work, 'my-hooks');
+    expect(existsSync(join(hookSrc, 'hooks.json'))).toBe(true);
+    const hookBundleJson = JSON.parse(readFileSync(join(hookSrc, 'goodvibes-bundle.json'), 'utf8')) as Record<string, unknown>;
+    expect(hookBundleJson['kind']).toBe('hook-pack');
+    expect(hookBundleJson['files']).toEqual(['hooks.json']);
+
+    const hookPack = await execPluginCli(
+      ['plugin', 'pack', 'my-hooks', '--out', 'my-hooks-dist', '--json'],
+      work,
+      dataDir,
+    );
+    expect(hookPack.code).toBe(0);
+    const hookPackJson = JSON.parse(hookPack.stdout) as { ok: boolean; entry: string };
+    expect(hookPackJson.ok).toBe(true);
+    expect(hookPackJson.entry).toBe('hooks.json');
+    expect(existsSync(join(work, 'my-hooks-dist', 'hooks.json'))).toBe(true);
+
+    // 3. policy-pack bundle
+    const policyInit = await execPluginCli(
+      ['plugin', 'init', '--id', 'my-policy', '--kind', 'policy-pack', '--out', 'my-policy', '--json'],
+      work,
+      dataDir,
+    );
+    expect(policyInit.code).toBe(0);
+    const policySrc = join(work, 'my-policy');
+    expect(existsSync(join(policySrc, 'policy.json'))).toBe(true);
+    const policyBundleJson = JSON.parse(readFileSync(join(policySrc, 'goodvibes-bundle.json'), 'utf8')) as Record<string, unknown>;
+    expect(policyBundleJson['kind']).toBe('policy-pack');
+    expect(policyBundleJson['files']).toEqual(['policy.json']);
+
+    const policyPack = await execPluginCli(
+      ['plugin', 'pack', 'my-policy', '--out', 'my-policy-dist', '--json'],
+      work,
+      dataDir,
+    );
+    expect(policyPack.code).toBe(0);
+    const policyPackJson = JSON.parse(policyPack.stdout) as { ok: boolean; entry: string };
+    expect(policyPackJson.ok).toBe(true);
+    expect(policyPackJson.entry).toBe('policy.json');
+    expect(existsSync(join(work, 'my-policy-dist', 'policy.json'))).toBe(true);
+  });
+
+  test('plugin build propagates minRuntimeVersion from manifest.json into goodvibes-bundle.json', async () => {
+    const work = makeTmp('gv-minrt-prop-');
+    const dataDir = makeTmp('gv-minrt-prop-home-');
+
+    const initRes = await execPluginCli(
+      ['plugin', 'init', '--id', 'rt-prop-demo', '--kind', 'plugin', '--out', 'rt-prop-demo', '--json'],
+      work,
+      dataDir,
+    );
+    expect(initRes.code).toBe(0);
+    const srcDir = join(work, 'rt-prop-demo');
+    const manifestPath = join(srcDir, 'manifest.json');
+    const manifestObj = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+    manifestObj['minRuntimeVersion'] = '4.2.5';
+    writeFileSync(manifestPath, `${JSON.stringify(manifestObj, null, 2)}\n`, 'utf8');
+
+    const outDir = join(work, 'rt-prop-dist');
+    const built = await buildPluginPackage({ srcDir, outDir });
+    expect(built.entry).toBe('index.js');
+    const outBundle = JSON.parse(readFileSync(join(outDir, 'goodvibes-bundle.json'), 'utf8')) as Record<string, unknown>;
+    expect(outBundle['minRuntimeVersion']).toBe('4.2.5');
+  });
 });

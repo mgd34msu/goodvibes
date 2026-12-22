@@ -70,7 +70,7 @@ export const DEFAULT_PLUGIN_RUNTIME_VERSION: string = (() => {
   } catch {
     // fallback if bundled standalone
   }
-  return '4.2.4';
+  return '4.2.5';
 })();
 
 /** Parse a `major.minor.patch` semver tuple (optionally prefixed with `v` or `>=`). */
@@ -88,6 +88,32 @@ export function parseRuntimeSemver(raw: string): readonly [number, number, numbe
 export interface MinRuntimeVersionCheckResult {
   readonly ok: boolean;
   readonly reason?: string | undefined;
+}
+
+/**
+ * Resolve the stricter (higher) `minRuntimeVersion` across two sources (e.g.
+ * `goodvibes-bundle.json` and `manifest.json`). Fail-closed: if either non-empty
+ * constraint is malformed semver, return that invalid string so downstream
+ * `checkMinRuntimeVersion` quarantines the plugin cleanly.
+ */
+export function pickStricterMinRuntimeVersion(
+  first: string | undefined,
+  second: string | undefined,
+): string | undefined {
+  const a = typeof first === 'string' && first.trim() ? first.trim() : undefined;
+  const b = typeof second === 'string' && second.trim() ? second.trim() : undefined;
+  if (!a) return b;
+  if (!b) return a;
+  const parsedA = parseRuntimeSemver(a);
+  if (!parsedA) return a;
+  const parsedB = parseRuntimeSemver(b);
+  if (!parsedB) return b;
+  const [aMaj, aMin, aPat] = parsedA;
+  const [bMaj, bMin, bPat] = parsedB;
+  if (bMaj > aMaj || (bMaj === aMaj && bMin > aMin) || (bMaj === aMaj && bMin === aMin && bPat > aPat)) {
+    return b;
+  }
+  return a;
 }
 
 /**
@@ -333,6 +359,15 @@ export function validatePluginManifest(
     }
   }
 
+  let minRuntimeVersion: string | undefined;
+  if (rec['minRuntimeVersion'] !== undefined) {
+    if (typeof rec['minRuntimeVersion'] !== 'string' || !rec['minRuntimeVersion'].trim()) {
+      errors.push('Manifest "minRuntimeVersion" must be a non-empty string when specified.');
+    } else {
+      minRuntimeVersion = rec['minRuntimeVersion'].trim();
+    }
+  }
+
   let signature: string | undefined;
   if (rec['signature'] !== undefined) {
     if (typeof rec['signature'] !== 'string' || !/^[A-Za-z0-9+/=]+$/.test(rec['signature'].trim())) {
@@ -353,7 +388,7 @@ export function validatePluginManifest(
       ...(typeof rec['author'] === 'string' ? { author: rec['author'] } : {}),
       ...(main !== undefined ? { main } : {}),
       ...(capabilities !== undefined ? { capabilities } : {}),
-      ...(typeof rec['minRuntimeVersion'] === 'string' ? { minRuntimeVersion: rec['minRuntimeVersion'] } : {}),
+      ...(minRuntimeVersion !== undefined ? { minRuntimeVersion } : {}),
       ...(codeDigests !== undefined ? { codeDigests } : {}),
       ...(signature !== undefined ? { signature } : {}),
     },

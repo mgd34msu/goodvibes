@@ -311,6 +311,78 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     },
   });
 
+  ctx.registerRpc({
+    method: 'workspace.trust.status',
+    riskClass: 'read',
+    description: 'Check one-time workspace folder trust status (trusted, untrusted, or unknown)',
+    inputSchema: z.object({
+      path: z.string().min(1),
+    }),
+    handler: async (p) => {
+      const resolvedPath = validateWorkspacePath(p.path);
+      const status = sink.getWorkspaceTrust(resolvedPath);
+      return {
+        path: resolvedPath,
+        status,
+        trusted: status === 'trusted',
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'workspace.trust.set',
+    riskClass: 'admin',
+    description: 'Persist one-time workspace folder trust decision and activate or restrict repo-local skills',
+    inputSchema: z.object({
+      path: z.string().min(1),
+      trusted: z.boolean(),
+    }),
+    handler: async (p) => {
+      const resolvedPath = validateWorkspacePath(p.path);
+      const record = sink.setWorkspaceTrust(resolvedPath, p.trusted);
+      if (p.trusted) {
+        const promotedSkills = live.skillsRegistry?.approveWorkspaceRoot(record.path) ?? 0;
+        if (live.skillsRegistry) {
+          try {
+            const sortedRoots = [
+              ...new Set([
+                ...sink.listProjects().map((pr) => resolve(pr.path)),
+                record.path,
+              ]),
+            ].sort((a, b) => a.localeCompare(b));
+            live.skillsRegistry.autoDiscover({
+              projectRoots: sortedRoots,
+              dataDir,
+            });
+          } catch {
+            // Auto-discovery is fail-safe and must not block trust confirmation
+          }
+        }
+        return {
+          ...record,
+          status: 'trusted' as const,
+          promotedSkills,
+        };
+      }
+      const demotedSkills = live.skillsRegistry?.demoteWorkspaceRoot(record.path) ?? 0;
+      return {
+        ...record,
+        status: 'untrusted' as const,
+        demotedSkills,
+      };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'workspace.trust.list',
+    riskClass: 'read',
+    description: 'List all workspace folders with recorded trust decisions',
+    inputSchema: z.object({}).optional(),
+    handler: async () => ({
+      workspaces: sink.listTrustedWorkspaces(),
+    }),
+  });
+
   const reclampAndEvictForGlobalPermissionChange = async (): Promise<void> => {
     const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy, daemon.isPeerExposed);
     const toStop: Array<{ readonly session: DriverSession }> = [];

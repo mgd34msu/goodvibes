@@ -192,9 +192,14 @@ export function InspectorPanels(props: {
   const [fleetSteerById, setFleetSteerById] = useState<Record<string, string>>({});
   const [steeringNodeIds, setSteeringNodeIds] = useState<Record<string, boolean>>({});
   const steeringNodeIdsRef = useRef<Set<string>>(new Set());
+  const [fleetControlBusyById, setFleetControlBusyById] = useState<Record<string, 'pause' | 'resume'>>({});
+  const fleetControlBusyRef = useRef<Set<string>>(new Set());
   const [delegateTitle, setDelegateTitle] = useState('');
   const [delegatePrompt, setDelegatePrompt] = useState('');
   const [delegateDriver, setDelegateDriver] = useState<DriverId>('native');
+  const [delegateTargetNodeId, setDelegateTargetNodeId] = useState('');
+  const [delegateRequiredCaps, setDelegateRequiredCaps] = useState('');
+  const [delegateFallbackLocal, setDelegateFallbackLocal] = useState(true);
   const [spawningDelegate, setSpawningDelegate] = useState(false);
   const spawningDelegateRef = useRef(false);
   const [confirmStopFleetNode, setConfirmStopFleetNode] = useState<{ readonly nodeId: string; readonly label: string } | null>(null);
@@ -229,6 +234,11 @@ export function InspectorPanels(props: {
   const [prTitle, setPrTitle] = useState('');
   const [prHead, setPrHead] = useState('');
   const [prBase, setPrBase] = useState('main');
+  const [prReviewNumber, setPrReviewNumber] = useState('');
+  const [prReviewEvent, setPrReviewEvent] = useState<'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'>('COMMENT');
+  const [prReviewBody, setPrReviewBody] = useState('');
+  const [submittingPrReview, setSubmittingPrReview] = useState(false);
+  const submittingPrReviewRef = useRef(false);
   const [ghChecks, setGhChecks] = useState<Array<{ name: string; status: string; conclusion?: string }>>([]);
   const [branchCompareOpen, setBranchCompareOpen] = useState(false);
 
@@ -358,6 +368,11 @@ export function InspectorPanels(props: {
       setConfirmKillPty(null);
       steeringNodeIdsRef.current.clear();
       setSteeringNodeIds({});
+      fleetControlBusyRef.current.clear();
+      setFleetControlBusyById({});
+      setDelegateTargetNodeId('');
+      setDelegateRequiredCaps('');
+      setDelegateFallbackLocal(true);
       spawningDelegateRef.current = false;
       setSpawningDelegate(false);
       setConfirmStopFleetNode(null);
@@ -369,6 +384,10 @@ export function InspectorPanels(props: {
       setCreatingWorktree(false);
       creatingPrRef.current = false;
       setCreatingPr(false);
+      submittingPrReviewRef.current = false;
+      setSubmittingPrReview(false);
+      setPrReviewNumber('');
+      setPrReviewBody('');
       gitReqGenRef.current += 1;
       ghPrReqGenRef.current += 1;
       createPrGenRef.current += 1;
@@ -400,6 +419,10 @@ export function InspectorPanels(props: {
       ghChecksReqGenRef.current += 1;
       creatingPrRef.current = false;
       setCreatingPr(false);
+      submittingPrReviewRef.current = false;
+      setSubmittingPrReview(false);
+      setPrReviewNumber('');
+      setPrReviewBody('');
       setConfirmRevertFilePath(null);
       setConfirmRevertHunk(null);
       setConfirmRemoveWorktree(null);
@@ -994,12 +1017,86 @@ export function InspectorPanels(props: {
                         </button>
                       )}
                       {node.status === 'running' && (
+                        <>
+                          <button
+                            type="button"
+                            className="gv-btn"
+                            disabled={Boolean(fleetControlBusyById[node.id])}
+                            onClick={() => {
+                              if (fleetControlBusyRef.current.has(node.id)) return;
+                              const reqClient = client;
+                              const reqHostGen = panelHostGenRef.current;
+                              const targetId = node.id;
+                              const targetLabel = node.label;
+                              fleetControlBusyRef.current.add(targetId);
+                              setFleetControlBusyById((p) => ({ ...p, [targetId]: 'pause' }));
+                              void reqClient.call('fleet.pause', { nodeId: targetId })
+                                .then(() => {
+                                  if (isCurrentHost(reqClient, reqHostGen)) {
+                                    onNotify(`Paused ${targetLabel}`, 'info');
+                                  }
+                                })
+                                .catch((err) => {
+                                  if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                                })
+                                .finally(() => {
+                                  if (isCurrentHost(reqClient, reqHostGen)) {
+                                    fleetControlBusyRef.current.delete(targetId);
+                                    setFleetControlBusyById((p) => {
+                                      const next = { ...p };
+                                      delete next[targetId];
+                                      return next;
+                                    });
+                                  }
+                                });
+                            }}
+                          >
+                            {fleetControlBusyById[node.id] === 'pause' ? 'Pausing…' : 'Pause'}
+                          </button>
+                          <button
+                            type="button"
+                            className="gv-btn gv-btn-danger"
+                            onClick={() => setConfirmStopFleetNode({ nodeId: node.id, label: node.label })}
+                          >
+                            Stop
+                          </button>
+                        </>
+                      )}
+                      {node.status === 'waiting' && (
                         <button
                           type="button"
-                          className="gv-btn gv-btn-danger"
-                          onClick={() => setConfirmStopFleetNode({ nodeId: node.id, label: node.label })}
+                          className="gv-btn gv-btn-accent"
+                          disabled={Boolean(fleetControlBusyById[node.id])}
+                          onClick={() => {
+                            if (fleetControlBusyRef.current.has(node.id)) return;
+                            const reqClient = client;
+                            const reqHostGen = panelHostGenRef.current;
+                            const targetId = node.id;
+                            const targetLabel = node.label;
+                            fleetControlBusyRef.current.add(targetId);
+                            setFleetControlBusyById((p) => ({ ...p, [targetId]: 'resume' }));
+                            void reqClient.call('fleet.resume', { nodeId: targetId })
+                              .then(() => {
+                                if (isCurrentHost(reqClient, reqHostGen)) {
+                                  onNotify(`Resumed ${targetLabel}`, 'success');
+                                }
+                              })
+                              .catch((err) => {
+                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                              })
+                              .finally(() => {
+                                if (isCurrentHost(reqClient, reqHostGen)) {
+                                  fleetControlBusyRef.current.delete(targetId);
+                                  setFleetControlBusyById((p) => {
+                                    const next = { ...p };
+                                    delete next[targetId];
+                                    return next;
+                                  });
+                                }
+                              });
+                          }}
                         >
-                          Stop
+                          {fleetControlBusyById[node.id] === 'resume' ? 'Resuming…' : 'Resume'}
                         </button>
                       )}
                     </div>
@@ -1072,6 +1169,33 @@ export function InspectorPanels(props: {
                 value={delegatePrompt}
                 onChange={(e) => setDelegatePrompt(e.target.value)}
               />
+              <div className="gv-row-wrap" style={{ gap: 6 }} data-testid="delegate-cluster-placement">
+                <input
+                  className="gv-input gv-mono"
+                  style={{ flex: 1, minWidth: 120 }}
+                  aria-label="Target cluster node ID"
+                  placeholder="Target Node ID (optional)"
+                  value={delegateTargetNodeId}
+                  onChange={(e) => setDelegateTargetNodeId(e.target.value)}
+                />
+                <input
+                  className="gv-input"
+                  style={{ flex: 1, minWidth: 140 }}
+                  aria-label="Required cluster capabilities"
+                  placeholder="Capabilities (comma-separated)"
+                  value={delegateRequiredCaps}
+                  onChange={(e) => setDelegateRequiredCaps(e.target.value)}
+                />
+                <label className="gv-check-label" style={{ fontSize: 11 }}>
+                  <input
+                    type="checkbox"
+                    aria-label="Fallback local if remote node unavailable"
+                    checked={delegateFallbackLocal}
+                    onChange={(e) => setDelegateFallbackLocal(e.target.checked)}
+                  />
+                  Fallback local
+                </label>
+              </div>
               <div className="gv-row-between">
                 <select
                   className="gv-select"
@@ -1088,6 +1212,19 @@ export function InspectorPanels(props: {
                     if (!activeProjectId || spawningDelegateRef.current) return;
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
+                    const trimmedNodeId = delegateTargetNodeId.trim();
+                    const parsedCaps = delegateRequiredCaps
+                      .split(',')
+                      .map((c) => c.trim())
+                      .filter((c) => c.length > 0);
+                    const hasPlacement = trimmedNodeId.length > 0 || parsedCaps.length > 0 || !delegateFallbackLocal;
+                    const placement = hasPlacement
+                      ? {
+                          ...(trimmedNodeId ? { nodeId: trimmedNodeId } : {}),
+                          ...(parsedCaps.length > 0 ? { requiredCapabilities: parsedCaps } : {}),
+                          fallbackLocal: delegateFallbackLocal,
+                        }
+                      : undefined;
                     spawningDelegateRef.current = true;
                     setSpawningDelegate(true);
                     try {
@@ -1097,10 +1234,15 @@ export function InspectorPanels(props: {
                         title: delegateTitle.trim(),
                         prompt: delegatePrompt.trim(),
                         driverId: delegateDriver,
+                        ...(trimmedNodeId ? { targetNodeId: trimmedNodeId } : {}),
+                        ...(placement ? { placement } : {}),
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setDelegateTitle('');
                       setDelegatePrompt('');
+                      setDelegateTargetNodeId('');
+                      setDelegateRequiredCaps('');
+                      setDelegateFallbackLocal(true);
                       onNotify('Subagent spawned in Fleet', 'success');
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
@@ -1513,17 +1655,104 @@ export function InspectorPanels(props: {
               {pullRequests.map((pr) => (
                 <div key={pr.number} className="gv-row-between" style={{ fontSize: 12 }}>
                   <span>#{pr.number} {pr.title}</span>
-                  <button
-                    type="button"
-                    className="gv-icon-btn"
-                    aria-label={`Open pull request #${pr.number}`}
-                    title={`Open pull request #${pr.number}`}
-                    onClick={() => void openExternalUrl(pr.url)}
-                  >
-                    <ExternalLink size={12} />
-                  </button>
+                  <div className="gv-row" style={{ gap: 4 }}>
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      style={{ fontSize: 11, padding: '2px 6px' }}
+                      aria-label={`Select PR #${pr.number} for review`}
+                      onClick={() => setPrReviewNumber(String(pr.number))}
+                    >
+                      Review
+                    </button>
+                    <button
+                      type="button"
+                      className="gv-icon-btn"
+                      aria-label={`Open pull request #${pr.number}`}
+                      title={`Open pull request #${pr.number}`}
+                      onClick={() => void openExternalUrl(pr.url)}
+                    >
+                      <ExternalLink size={12} />
+                    </button>
+                  </div>
                 </div>
               ))}
+              <div className="gv-dest-stack" style={{ gap: 6, marginTop: 6 }} data-testid="github-pr-review-form">
+                <div className="gv-section-label">Submit PR Review</div>
+                <div className="gv-row-wrap" style={{ gap: 6 }}>
+                  <input
+                    className="gv-input"
+                    type="number"
+                    min={1}
+                    style={{ width: 84 }}
+                    aria-label="PR number for review"
+                    placeholder="PR #"
+                    value={prReviewNumber}
+                    onChange={(e) => setPrReviewNumber(e.target.value)}
+                  />
+                  <select
+                    className="gv-select"
+                    aria-label="PR review verdict"
+                    value={prReviewEvent}
+                    onChange={(e) => setPrReviewEvent(e.target.value as 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT')}
+                  >
+                    <option value="APPROVE">APPROVE</option>
+                    <option value="REQUEST_CHANGES">REQUEST_CHANGES</option>
+                    <option value="COMMENT">COMMENT</option>
+                  </select>
+                </div>
+                <textarea
+                  className="gv-input"
+                  rows={2}
+                  aria-label="PR review body"
+                  placeholder="Review summary / feedback..."
+                  value={prReviewBody}
+                  onChange={(e) => setPrReviewBody(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="gv-btn gv-btn-accent"
+                  disabled={
+                    submittingPrReview
+                    || !ghRepo.includes('/')
+                    || !Number.isInteger(Number(prReviewNumber))
+                    || Number(prReviewNumber) <= 0
+                  }
+                  onClick={async () => {
+                    if (submittingPrReviewRef.current) return;
+                    const [owner, repo] = ghRepo.trim().split('/');
+                    const prNum = Number(prReviewNumber);
+                    if (!owner || !repo || !Number.isInteger(prNum) || prNum <= 0) return;
+                    const reqClient = client;
+                    const reqHostGen = panelHostGenRef.current;
+                    const reqCwd = activeCwd;
+                    submittingPrReviewRef.current = true;
+                    setSubmittingPrReview(true);
+                    try {
+                      await reqClient.call('github.pr.review', {
+                        owner,
+                        repo,
+                        number: prNum,
+                        event: prReviewEvent,
+                        body: prReviewBody,
+                      });
+                      if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd) return;
+                      setPrReviewBody('');
+                      onNotify(`Submitted ${prReviewEvent} review on PR #${prNum}`, 'success');
+                    } catch (err) {
+                      if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd) return;
+                      notifyRpcErr(err);
+                    } finally {
+                      if (isCurrentHost(reqClient, reqHostGen) && activeCwdRef.current === reqCwd) {
+                        submittingPrReviewRef.current = false;
+                        setSubmittingPrReview(false);
+                      }
+                    }
+                  }}
+                >
+                  {submittingPrReview ? 'Submitting…' : 'Submit PR Review'}
+                </button>
+              </div>
             </div>
           </>
         )}

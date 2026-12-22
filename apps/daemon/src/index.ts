@@ -1,13 +1,91 @@
+import { spawn as spawnChildProcess, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
-import { startDaemon } from './server.ts';
+import { startDaemon, type RunningDaemon } from './server.ts';
 
 export interface ResolveDaemonWebDistDirOptions {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly execPath?: string | undefined;
   readonly moduleDir?: string | undefined;
   readonly exists?: ((candidate: string) => boolean) | undefined;
+}
+
+/**
+ * Determine whether the current daemon process is running under an OS service supervisor
+ * (`systemd`, `launchd`, or explicit `GOODVIBES_SUPERVISED=1`) that will automatically
+ * relaunch it on `EX_TEMPFAIL` (75).
+ */
+export function isDaemonSupervised(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (env['GOODVIBES_SUPERVISED'] === '1') return true;
+  if (Boolean(env['INVOCATION_ID']?.trim())) return true;
+  if (Boolean(env['NOTIFY_SOCKET']?.trim())) return true;
+  if (platform === 'darwin') {
+    const xpcName = env['XPC_SERVICE_NAME']?.trim();
+    if (Boolean(xpcName) && xpcName !== '0') return true;
+  }
+  return false;
+}
+
+/**
+ * Filter virtual BunFS embedded entrypoints out of `process.argv.slice(1)` so
+ * compiled standalone binaries relaunch cleanly without passing `/$bunfs/...` as an arg.
+ */
+export function resolveDaemonRelaunchArgs(argv: readonly string[] = process.argv): string[] {
+  return argv.slice(1).filter((arg) => !arg.startsWith('/$bunfs/') && !arg.startsWith('B:/~BUN/'));
+}
+
+export interface RelaunchDaemonDetachedOptions {
+  readonly executable?: string | undefined;
+  readonly args?: readonly string[] | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly cwd?: string | undefined;
+  readonly spawnImpl?: ((command: string, args: readonly string[], options: SpawnOptions) => Pick<ChildProcess, 'pid' | 'unref'>) | undefined;
+}
+
+export interface RelaunchDaemonDetachedResult {
+  readonly ok: boolean;
+  readonly pid?: number | undefined;
+  readonly reason?: string | undefined;
+}
+
+/**
+ * Spawn the swapped daemon binary detached in its own session (`setsid`) and `unref()` it
+ * so an unsupervised daemon can hand over cleanly after releasing its port and SQLite lock.
+ */
+export function relaunchDaemonDetached(opts?: RelaunchDaemonDetachedOptions): RelaunchDaemonDetachedResult {
+  const executable = opts?.executable ?? process.execPath;
+  const args = opts?.args !== undefined ? [...opts.args] : resolveDaemonRelaunchArgs(process.argv);
+  const envSource = opts?.env ?? process.env;
+  const spawnFn = opts?.spawnImpl ?? spawnChildProcess;
+  if (!executable || !executable.trim()) {
+    return { ok: false, reason: 'Daemon executable path is empty' };
+  }
+  const cleanEnv: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(envSource)) {
+    if (v !== undefined) cleanEnv[k] = v;
+  }
+  try {
+    const child = spawnFn(executable, args, {
+      detached: true,
+      stdio: 'ignore',
+      env: cleanEnv,
+      ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+    });
+    child.unref();
+    return {
+      ok: true,
+      ...(typeof child.pid === 'number' ? { pid: child.pid } : {}),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 /**
@@ -67,7 +145,7 @@ async function runDaemonCli(): Promise<void> {
   const host = process.env['GOODVIBES_HOST'] ?? '127.0.0.1';
   const webDistDir = resolveDaemonWebDistDir();
 
-  let daemon;
+  let daemon: RunningDaemon | undefined;
   try {
     daemon = await startDaemon({
       host,
@@ -75,10 +153,23 @@ async function runDaemonCli(): Promise<void> {
       ...(webDistDir ? { webDistDir } : {}),
       autoUpdate: {
         requestRestart: async () => {
-          // Exit with EX_TEMPFAIL (75) so systemd (`Restart=on-failure`) / launchd relaunches the swapped binary.
-          // Set process.exitCode immediately AND keep the timer ref'd so the process never exits 0 after stopDaemon() closes handles.
-          process.exitCode = 75;
-          setTimeout(() => process.exit(75), 50);
+          if (isDaemonSupervised()) {
+            // Exit with EX_TEMPFAIL (75) so systemd (`Restart=on-failure`) / launchd relaunches the swapped binary.
+            // Set process.exitCode immediately AND keep the timer ref'd so the process never exits 0 after stopDaemon() closes handles.
+            process.exitCode = 75;
+            setTimeout(() => process.exit(75), 50);
+            return { ok: true };
+          }
+          // Unsupervised daemon: release bound port & SQLite homeLock first, then spawn the swapped binary detached and exit 0.
+          if (daemon) {
+            await daemon.stop();
+          }
+          const relaunched = relaunchDaemonDetached();
+          if (!relaunched.ok) {
+            return { ok: false, reason: relaunched.reason ?? 'Failed to relaunch updated daemon binary' };
+          }
+          process.exitCode = 0;
+          setTimeout(() => process.exit(0), 50);
           return { ok: true };
         },
         onIncompleteHandover: (reason, stopStarted) => {
@@ -108,7 +199,7 @@ async function runDaemonCli(): Promise<void> {
   const shutdown = (): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
     shutdownPromise = (async () => {
-      await daemon.stop();
+      await daemon?.stop();
       if (process.exitCode === undefined || process.exitCode === 0) {
         process.exit(0);
       }

@@ -1,10 +1,16 @@
 import type {
+  DaemonProtocolInfo,
   EventEnvelope,
+  ProtocolCompatibilityResult,
   SessionDetailSnapshot,
   WsClientFrame,
   WsServerFrame,
 } from '@goodvibes/contracts';
-import { unrefTimer } from './runtime-helpers.ts';
+import {
+  checkProtocolCompatibility,
+  PROTOCOL_VERSION,
+  unrefTimer,
+} from './runtime-helpers.ts';
 import {
   WS_READY_STATE_OPEN,
   hasBrowserWindow,
@@ -206,6 +212,71 @@ export class GoodVibesClient {
 
   getState(): ClientRuntimeState {
     return this.transport.state;
+  }
+
+  /**
+   * Evaluate daemon protocol compatibility from `/health` or WS `hello`/`subscribed` metadata.
+   * Never blocks or disconnects v1 clients/daemons; records a non-blocking warning only when
+   * an incompatible future major protocol version is detected.
+   */
+  inspectDaemonProtocol(info: DaemonProtocolInfo | null | undefined): ProtocolCompatibilityResult {
+    const result = checkProtocolCompatibility(info, PROTOCOL_VERSION);
+    const t = this.transport;
+    const nextWarning = result.compatible ? undefined : result.reason;
+    if (
+      t.state.daemonProtocolVersion !== result.daemonProtocolVersion
+      || t.state.protocolWarning !== nextWarning
+    ) {
+      this.setState({
+        ...t.state,
+        daemonProtocolVersion: result.daemonProtocolVersion,
+        ...(nextWarning !== undefined ? { protocolWarning: nextWarning } : { protocolWarning: undefined }),
+      });
+    }
+    if (!result.compatible) {
+      try {
+        this.options.onProtocolWarning?.(result.reason, {
+          daemonProtocolVersion: result.daemonProtocolVersion,
+          clientProtocolVersion: result.clientProtocolVersion,
+        });
+      } catch {
+        // Isolate observer errors
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Non-blocking `/health` protocol check against the active direct HTTP base URL.
+   * Returns `null` if on a relay route, unconfigured, or unreachable.
+   */
+  async checkHealthProtocol(signal?: AbortSignal): Promise<ProtocolCompatibilityResult | null> {
+    const base = this.resolveCurrentHttpBaseUrl();
+    if (!base) return null;
+    const fetchFn = resolveFetchImpl(this.options.fetchImpl);
+    try {
+      const res = await fetchFn(`${base}/health`, {
+        method: 'GET',
+        ...(hasBrowserWindow() ? { credentials: 'include' as RequestCredentials } : {}),
+        ...(signal ? { signal } : {}),
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      const parsed: unknown = await res.json().catch(() => null);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return this.inspectDaemonProtocol(undefined);
+      }
+      const rec = parsed as Record<string, unknown>;
+      return this.inspectDaemonProtocol({
+        protocolVersion: typeof rec['protocolVersion'] === 'number' ? rec['protocolVersion'] : undefined,
+        minClientProtocolVersion: typeof rec['minClientProtocolVersion'] === 'number' ? rec['minClientProtocolVersion'] : undefined,
+        version: typeof rec['version'] === 'string' ? rec['version'] : undefined,
+      });
+    } catch {
+      return null;
+    }
   }
 
   /** Return the bounded 64 KiB ring-buffered output for `ptyId` without subscribing to React state updates. */
@@ -629,7 +700,22 @@ export class GoodVibesClient {
   private handleFrame(frame: WsServerFrame, rawByteLength?: number): void {
     const t = this.transport;
     switch (frame.kind) {
+      case 'hello':
+      case 'subscribed': {
+        this.inspectDaemonProtocol({
+          protocolVersion: frame.protocolVersion,
+          minClientProtocolVersion: frame.minClientProtocolVersion,
+          version: frame.version,
+        });
+        break;
+      }
       case 'snapshot': {
+        if (frame.protocolVersion !== undefined || frame.minClientProtocolVersion !== undefined) {
+          this.inspectDaemonProtocol({
+            protocolVersion: frame.protocolVersion,
+            minClientProtocolVersion: frame.minClientProtocolVersion,
+          });
+        }
         const clearCaches = this.pendingGapReset;
         this.pendingGapReset = false;
         t.snapshotResyncInFlight = false;
@@ -1054,7 +1140,6 @@ export class GoodVibesClient {
           signal,
         }).then(
           async (res) => {
-            await res.body?.cancel().catch(() => {});
             if (
               signal.aborted
               || t.closed
@@ -1063,9 +1148,23 @@ export class GoodVibesClient {
               || t.sseAbort !== activeSseAbort
               || activeSseAbort.signal.aborted
             ) {
+              await res.body?.cancel().catch(() => {});
               return { ok: false };
             }
-            return res.ok ? { ok: true, connection: { kind: 'existing' as const } } : { ok: false };
+            if (!res.ok) {
+              await res.body?.cancel().catch(() => {});
+              return { ok: false };
+            }
+            const parsed: unknown = await res.json().catch(() => null);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              const rec = parsed as Record<string, unknown>;
+              this.inspectDaemonProtocol({
+                protocolVersion: typeof rec['protocolVersion'] === 'number' ? rec['protocolVersion'] : undefined,
+                minClientProtocolVersion: typeof rec['minClientProtocolVersion'] === 'number' ? rec['minClientProtocolVersion'] : undefined,
+                version: typeof rec['version'] === 'string' ? rec['version'] : undefined,
+              });
+            }
+            return { ok: true, connection: { kind: 'existing' as const } };
           },
           () => ({ ok: false }),
         );

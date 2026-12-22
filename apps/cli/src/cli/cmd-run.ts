@@ -199,6 +199,13 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     path: projectPathForUpsert,
   });
 
+  if (parsed.trust && !parsed.sshTarget) {
+    await activeClient.call('workspace.trust.set', {
+      path: cwd,
+      trusted: true,
+    });
+  }
+
   // Resolve or create session (explicit error on --continue when no prior session exists)
   const effectiveDriverForCreate: DriverId | undefined = parsed.sshTarget ? 'native' : parsed.driver;
   const redactedTitle = resolvedRunPrompt

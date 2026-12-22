@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { DriverId, FleetNodeRecord, PermissionMode } from '@goodvibes/contracts';
@@ -90,6 +90,11 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
       '  <array>',
       ...programArgs,
       '  </array>',
+      '  <key>EnvironmentVariables</key>',
+      '  <dict>',
+      '    <key>GOODVIBES_SUPERVISED</key>',
+      '    <string>1</string>',
+      '  </dict>',
       '  <key>RunAtLoad</key><true/>',
       '  <key>KeepAlive</key><true/>',
       '</dict>',
@@ -107,6 +112,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
     '',
     '[Service]',
     'Type=simple',
+    'Environment=GOODVIBES_SUPERVISED=1',
     `ExecStart=${execStart}`,
     'Restart=on-failure',
     'RestartSec=3',
@@ -1133,13 +1139,47 @@ export async function handleExtendedSubcommand(input: {
     return 0;
   }
 
+  if (command === 'trust' || command === 'untrust') {
+    if (subArgs.length > 1) {
+      return emitUsageError(`Usage: goodvibes ${command} [path]`, output, out, errOut);
+    }
+    const targetPath = subArgs[0]?.trim() ? resolve(cwd, subArgs[0].trim()) : cwd;
+    const trusted = command === 'trust';
+    const res = await client.call<{
+      path: string;
+      trusted: boolean;
+      status: 'trusted' | 'untrusted';
+      decidedAt: number;
+      promotedSkills?: number;
+      demotedSkills?: number;
+    }>('workspace.trust.set', { path: targetPath, trusted });
+    if (output === 'json' || output === 'stream-json') {
+      printVal(res);
+    } else if (trusted) {
+      const promotedNote = typeof res.promotedSkills === 'number' && res.promotedSkills > 0
+        ? ` (${res.promotedSkills} repo-local skill(s) activated)`
+        : '';
+      out(`Trusted workspace ${sanitizeDisplayText(res.path)}${promotedNote}.\n`);
+    } else {
+      const demotedNote = typeof res.demotedSkills === 'number' && res.demotedSkills > 0
+        ? ` (${res.demotedSkills} repo-local skill(s) deactivated)`
+        : '';
+      out(`Marked workspace ${sanitizeDisplayText(res.path)} as untrusted${demotedNote}.\n`);
+    }
+    return 0;
+  }
+
   if (command === 'workflows') {
     const act = subArgs[0];
     if (act === 'run') {
-      if (!subArgs[1]) {
-        return emitUsageError('Usage: goodvibes workflows run <workflowId>', output, out, errOut);
+      const waitMode = subArgs.includes('--wait');
+      const wfArgs = subArgs.slice(1).filter((a) => a !== '--wait');
+      const workflowId = wfArgs[0];
+      if (!workflowId) {
+        return emitUsageError('Usage: goodvibes workflows run <workflowId> [--wait]', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.run', { workflowId: subArgs[1] }));
+      const rpcMethod = waitMode ? 'workflows.run' : 'workflows.start';
+      printVal(await ensureModuleRpc(client, 'mod-workflows', rpcMethod, { workflowId }));
       return 0;
     }
     if (act === 'runs') {
@@ -1147,7 +1187,7 @@ export async function handleExtendedSubcommand(input: {
       return 0;
     }
     if (act !== undefined && act !== 'list') {
-      return emitUsageError(`Unknown workflows subcommand "${act}". Usage: goodvibes workflows [list|run <workflowId>|runs]`, output, out, errOut);
+      return emitUsageError(`Unknown workflows subcommand "${act}". Usage: goodvibes workflows [list|run <workflowId> [--wait]|runs]`, output, out, errOut);
     }
     printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.list', {}, { autoEnable: false }));
     return 0;

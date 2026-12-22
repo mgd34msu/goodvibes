@@ -266,8 +266,8 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'email.drafts.delete': 'agent',
   'email.drafts.save': 'agent',
   'email.drafts.sync': 'agent',
-  'email.expectations.add': 'agent',
-  'email.expectations.list': 'agent',
+  'email.expectations.add': 'ui',
+  'email.expectations.list': 'ui',
   'email.ingest': 'webhook',
   'email.list': 'ui',
   'email.read': 'ui',
@@ -283,9 +283,9 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'fleet.interrupt': 'agent',
   'fleet.kill': 'agent',
   'fleet.list': 'ui',
-  'fleet.pause': 'agent',
+  'fleet.pause': 'ui',
   'fleet.register': 'agent',
-  'fleet.resume': 'agent',
+  'fleet.resume': 'ui',
   'fleet.status': 'agent',
   'fleet.steer': 'agent',
   'fleet.stop': 'ui',
@@ -315,7 +315,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'github.pr.comment': 'agent',
   'github.pr.create': 'ui',
   'github.pr.list': 'ui',
-  'github.pr.review': 'agent',
+  'github.pr.review': 'ui',
   'github.push': 'agent',
   'gitlab.issues.list': 'agent',
   'gitlab.mrs.create': 'ui',
@@ -408,9 +408,9 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'occasions.gifts.add': 'ui',
   'occasions.gifts.list': 'ui',
   'occasions.list': 'ui',
-  'occasions.plans.delete': 'agent',
-  'occasions.plans.list': 'agent',
-  'occasions.plans.save': 'agent',
+  'occasions.plans.delete': 'ui',
+  'occasions.plans.list': 'ui',
+  'occasions.plans.save': 'ui',
   'occasions.save': 'ui',
   'occasions.sweepDue': 'agent',
   'occasions.upcoming': 'agent',
@@ -421,10 +421,10 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'owner.anonymize': 'agent',
   'owner.contextBlock': 'agent',
   'owner.get': 'ui',
-  'owner.notes.add': 'agent',
+  'owner.notes.add': 'ui',
   'owner.notes.classify': 'agent',
-  'owner.notes.list': 'agent',
-  'owner.undo': 'agent',
+  'owner.notes.list': 'ui',
+  'owner.undo': 'ui',
   'owner.update': 'ui',
   'pairing.authority.snapshot': 'internal',
   'pairing.authority.sync': 'internal',
@@ -693,6 +693,9 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'workflows.runs': 'ui',
   'workflows.start': 'ui',
   'workspace.files': 'ui',
+  'workspace.trust.list': 'admin',
+  'workspace.trust.set': 'ui',
+  'workspace.trust.status': 'ui',
 };
 
 interface RegisteredRpc {
@@ -967,7 +970,83 @@ for (const method of FROZEN_UI_PLANNED_METHODS) {
   }
 }
 
-// 4. Report (and optionally fail under --strict-tests) RPCs with 0 client callers and 0 test references.
+interface ClientRpcCallSite {
+  readonly method: string;
+  readonly file: string;
+  readonly line: number;
+}
+
+const CLIENT_RPC_HELPER_METHOD_ARG_INDEX: Readonly<Record<string, number>> = {
+  callWithStepUp: 0,
+  runStepUpAwareRemoteRpc: 0,
+  ensureModuleRpc: 2,
+  callWithAutoEnable: 2,
+  callAutoEnableRpc: 2,
+};
+
+function isRpcClientReceiver(expr: ts.Expression): boolean {
+  const text = expr.getText();
+  if (/(?:^|\.)(?:client|reqClient|rpcClient|activeClient|daemonClient|gvClient)$/.test(text)) {
+    return true;
+  }
+  return text === 'this' || text.endsWith('.client') || text.includes('Client');
+}
+
+function collectClientRpcCallSites(files: readonly string[], repoRoot: string): ClientRpcCallSite[] {
+  const sites: ClientRpcCallSite[] = [];
+  for (const file of files) {
+    const sourceText = readFileSync(file, 'utf8');
+    const sf = parseSourceFile(file, sourceText);
+    const rel = relative(repoRoot, file).replace(/\\/g, '/');
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node)) {
+        let methodArg: ts.Expression | undefined;
+        if (ts.isPropertyAccessExpression(node.expression)) {
+          const propName = node.expression.name.text;
+          if (propName === 'call' && node.arguments.length >= 1 && isRpcClientReceiver(node.expression.expression)) {
+            methodArg = node.arguments[0];
+          } else if (propName === 'callRpc' && node.arguments.length >= 1) {
+            methodArg = node.arguments[0];
+          }
+        } else if (ts.isIdentifier(node.expression)) {
+          const fnName = node.expression.text;
+          const idx = CLIENT_RPC_HELPER_METHOD_ARG_INDEX[fnName];
+          if (idx !== undefined && node.arguments.length > idx) {
+            methodArg = node.arguments[idx];
+          } else if (fnName === 'callRpc' && node.arguments.length >= 1) {
+            const first = node.arguments[0];
+            if (first && (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first)) && /^[a-z][a-zA-Z0-9]*\.[a-zA-Z0-9.]+$/.test(first.text)) {
+              methodArg = first;
+            }
+          }
+        }
+        if (methodArg && (ts.isStringLiteral(methodArg) || ts.isNoSubstitutionTemplateLiteral(methodArg))) {
+          const text = methodArg.text.trim();
+          if (text.length > 0) {
+            const pos = sf.getLineAndCharacterOfPosition(methodArg.getStart(sf));
+            sites.push({ method: text, file: rel, line: pos.line + 1 });
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return sites;
+}
+
+// 4. Bidirectional check: every literal client RPC call site MUST target a registered RPC method.
+const clientRpcCallSites = collectClientRpcCallSites(clientFiles, repoRoot);
+for (const site of clientRpcCallSites) {
+  if (!registeredByMethod.has(site.method)) {
+    console.error(
+      `RPC UNKNOWN CLIENT CALL "${site.method}" (${site.file}:${site.line}): client invokes an unregistered RPC method`,
+    );
+    violations += 1;
+  }
+}
+
+// 5. Report (and optionally fail under --strict-tests) RPCs with 0 client callers and 0 test references.
 if (uncoveredRpcs.length > 0) {
   const header = strictTests
     ? `RPC COVERAGE FAILURE (${uncoveredRpcs.length} RPC(s) with 0 client callers and 0 test references):`

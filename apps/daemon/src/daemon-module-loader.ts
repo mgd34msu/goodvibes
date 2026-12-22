@@ -656,6 +656,7 @@ export function populateOptInCatalog(deps: {
         skillsTurnOneRendered.clear();
         skillsTurnOneIndex.clear();
       } else {
+        reg.setWorkspaceTrustChecker((rootPath) => sink.isWorkspaceTrusted(rootPath));
         pluginHost.syncActivatedSkillBundles();
       }
     },
@@ -1130,7 +1131,7 @@ export async function registerCoreAndBuiltinModules(deps: {
     manifest: {
       id: 'core',
       name: 'GoodVibes Kernel Core',
-      version: '4.2.4',
+      version: '4.2.5',
       kind: 'core',
       description: 'Projects, sessions, turns, queues, approvals, drivers, settings, and module control',
       capabilities: ['sessions', 'turns', 'queues', 'approvals', 'drivers', 'modules'],

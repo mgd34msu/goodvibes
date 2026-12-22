@@ -51,6 +51,7 @@ import type { DaemonContext } from '../daemon-context.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 import {
   BodyTooLargeError,
+  markWsDataRemoteNonLoopback,
   MAX_RPC_BODY_BYTES,
   readBoundedRequestText,
   type HttpRequestHelpers,
@@ -515,20 +516,24 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       if (!httpCtx.upgradeWs) {
         return new Response('WebSocket upgrade not supported on this transport', { status: 400 });
       }
+      const wsData: WsData = {
+        principal: authRes.principal,
+        rawToken: authRes.rawToken,
+        ...(authRes.authSource ? { authSource: authRes.authSource } : {}),
+        ...(authRes.cookieId ? { cookieId: authRes.cookieId } : {}),
+        ...(presentedRelayCode ? { presentedRelayCode } : {}),
+        transport: wsTransport,
+        isRelayed: wsIsRelayed,
+        ...(compactWire ? { compactWire: true } : {}),
+        ...(allowedCorsOrigin ? { allowedOrigin: allowedCorsOrigin } : {}),
+        boundPort: httpCtx.boundPort,
+      };
+      if (helpers.isRemoteNonLoopback) {
+        markWsDataRemoteNonLoopback(wsData);
+      }
       const upgraded = httpCtx.upgradeWs(req, {
         ...(negotiatedSubprotocol ? { headers: { 'Sec-WebSocket-Protocol': negotiatedSubprotocol } } : {}),
-        data: {
-          principal: authRes.principal,
-          rawToken: authRes.rawToken,
-          ...(authRes.authSource ? { authSource: authRes.authSource } : {}),
-          ...(authRes.cookieId ? { cookieId: authRes.cookieId } : {}),
-          ...(presentedRelayCode ? { presentedRelayCode } : {}),
-          transport: wsTransport,
-          isRelayed: wsIsRelayed,
-          ...(compactWire ? { compactWire: true } : {}),
-          ...(allowedCorsOrigin ? { allowedOrigin: allowedCorsOrigin } : {}),
-          boundPort: httpCtx.boundPort,
-        },
+        data: wsData,
       });
       return upgraded ? undefined : new Response('WebSocket upgrade failed', { status: 400 });
     };
@@ -945,7 +950,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       return withCors(new Response('Client Closed Request', { status: 499 }));
     }
     let liveAuth = authRes;
-    if (reqIsRelayed && isMutatingMethod(req.method) && relayStepUpVerifiedStorage.getStore() !== true) {
+    if (helpers.shouldRequireStepUp(reqIsRelayed) && isMutatingMethod(req.method) && relayStepUpVerifiedStorage.getStore() !== true) {
       const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
         ?? req.headers.get('x-goodvibes-step-up-assertion')
         ?? undefined;
@@ -956,6 +961,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         assertionHeader,
         validatedOrigin: allowedCorsOrigin,
         boundPort: httpCtx.boundPort,
+        isRelayed: reqIsRelayed,
       });
       if (req.signal.aborted) {
         return withCors(new Response('Client Closed Request', { status: 499 }));
@@ -1142,7 +1148,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       }
       let reqTransport = classifyRequestTransport(liveAuth);
       let reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
-      if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
+      if (helpers.shouldRequireStepUp(reqIsRelayed) && relayStepUpVerifiedStorage.getStore() !== true) {
         const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
           ?? req.headers.get('x-goodvibes-step-up-assertion')
           ?? (typeof rec['stepUpAssertion'] === 'string' ? rec['stepUpAssertion'] : legacyParamAssertion);
@@ -1155,6 +1161,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           assertionHeader,
           validatedOrigin: allowedCorsOrigin,
           boundPort: httpCtx.boundPort,
+          isRelayed: reqIsRelayed,
         });
         if (req.signal.aborted) {
           return withCors(new Response('Client Closed Request', { status: 499 }));

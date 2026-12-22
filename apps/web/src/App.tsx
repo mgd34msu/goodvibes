@@ -344,6 +344,19 @@ export function App() {
   const [renameText, setRenameText] = useState('');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [pluginPromptQueue, setPluginPromptQueue] = useState<readonly PluginPromptItem[]>([]);
+  const [workspaceTrustPrompt, setWorkspaceTrustPrompt] = useState<{
+    readonly path: string;
+    readonly status: 'unknown' | 'untrusted';
+  } | null>(null);
+  const [workspaceTrustBusy, setWorkspaceTrustBusy] = useState(false);
+  const [dismissedUntrustedPaths, setDismissedUntrustedPaths] = useState<readonly string[]>(() => {
+    try {
+      const raw = JSON.parse(safeGetLocalStorage('gv_dismissed_untrusted_workspaces') ?? '[]') as unknown;
+      return Array.isArray(raw) ? raw.filter((p): p is string => typeof p === 'string' && p.length > 0) : [];
+    } catch {
+      return [];
+    }
+  });
 
   // Persisted UI preferences
   const [theme, setTheme] = useState<UiTheme>(() => (safeGetLocalStorage('gv_theme') as UiTheme) || 'dark');
@@ -428,6 +441,7 @@ export function App() {
     setSelectedProjectId('all');
     setFocusApprovalId(undefined);
     setPendingApprovalAction(null);
+    setWorkspaceTrustPrompt(null);
     resetPluginUiState();
   }, [resetPluginUiState]);
 
@@ -443,6 +457,7 @@ export function App() {
     setSelectedProjectId('all');
     setFocusApprovalId(undefined);
     setPendingApprovalAction(null);
+    setWorkspaceTrustPrompt(null);
     resetPluginUiState();
   }, [resetPluginUiState]);
 
@@ -469,6 +484,7 @@ export function App() {
     setWorkInitialTab(undefined);
     setFocusApprovalId(undefined);
     setPendingApprovalAction(null);
+    setWorkspaceTrustPrompt(null);
     resetPluginUiState();
   }, [resetPluginUiState]);
 
@@ -908,6 +924,77 @@ export function App() {
     [projects, activeSession],
   );
   const activeCwd = activeSession?.worktreePath ?? activeProject?.path ?? '.';
+
+  useEffect(() => {
+    const activeClient = activeClientState ?? clientRef.current;
+    const projectPath = activeProject?.path?.trim();
+    if (connection !== 'connected' || !activeClient || !projectPath) {
+      setWorkspaceTrustPrompt(null);
+      return undefined;
+    }
+    let cancelled = false;
+    const reqEpoch = hostEpochRef.current;
+    void activeClient
+      .call<{ path?: string; status?: 'trusted' | 'untrusted' | 'unknown'; trusted?: boolean }>(
+        'workspace.trust.status',
+        { path: projectPath },
+      )
+      .then((res) => {
+        if (cancelled || hostEpochRef.current !== reqEpoch) return;
+        const resolvedPath = res?.path?.trim() || projectPath;
+        if (res?.status === 'unknown') {
+          setWorkspaceTrustPrompt({ path: resolvedPath, status: 'unknown' });
+        } else if (res?.status === 'untrusted' && !dismissedUntrustedPaths.includes(resolvedPath)) {
+          setWorkspaceTrustPrompt({ path: resolvedPath, status: 'untrusted' });
+        } else {
+          setWorkspaceTrustPrompt(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled && hostEpochRef.current === reqEpoch) {
+          setWorkspaceTrustPrompt(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeClientState, activeEnvId, activeProject?.path, connection, dismissedUntrustedPaths]);
+
+  const handleWorkspaceTrustDecision = useCallback(async (trusted: boolean): Promise<void> => {
+    const currentPrompt = workspaceTrustPrompt;
+    if (!currentPrompt || !clientRef.current) return;
+    const reqEpoch = hostEpochRef.current;
+    setWorkspaceTrustBusy(true);
+    try {
+      await callWithStepUp('workspace.trust.set', {
+        path: currentPrompt.path,
+        trusted,
+      });
+      if (hostEpochRef.current !== reqEpoch) return;
+      if (!trusted) {
+        setDismissedUntrustedPaths((prev) => {
+          const next = prev.includes(currentPrompt.path) ? prev : [...prev.slice(-63), currentPrompt.path];
+          safeSetLocalStorage('gv_dismissed_untrusted_workspaces', JSON.stringify(next));
+          return next;
+        });
+      }
+      setWorkspaceTrustPrompt(null);
+      notify(
+        trusted
+          ? `Trusted workspace ${currentPrompt.path} — repo-local skills activated`
+          : `Kept workspace ${currentPrompt.path} restricted — repo-local skills remain inactive`,
+        trusted ? 'success' : 'info',
+      );
+    } catch (err) {
+      if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) {
+        notify(errMsg(err), 'error');
+      }
+    } finally {
+      if (hostEpochRef.current === reqEpoch) {
+        setWorkspaceTrustBusy(false);
+      }
+    }
+  }, [callWithStepUp, notify, workspaceTrustPrompt]);
 
   const ensureSession = useCallback(async (): Promise<string | undefined> => {
     const client = clientRef.current;
@@ -1448,6 +1535,38 @@ export function App() {
           />
 
           {shareBanners}
+
+          {workspaceTrustPrompt && connection === 'connected' && (
+            <div
+              className="gv-banner"
+              role="region"
+              aria-label="Workspace trust prompt"
+              style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '8px 12px', fontSize: 12, flexWrap: 'wrap' }}
+            >
+              <span>
+                <strong>Trust workspace {workspaceTrustPrompt.path}?</strong>{' '}
+                Repo-local skills stay inactive until you trust this folder once.
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <button
+                  type="button"
+                  className="gv-btn gv-btn-accent"
+                  disabled={workspaceTrustBusy}
+                  onClick={() => void handleWorkspaceTrustDecision(true)}
+                >
+                  {workspaceTrustBusy ? 'Saving…' : 'Trust Folder'}
+                </button>
+                <button
+                  type="button"
+                  className="gv-btn"
+                  disabled={workspaceTrustBusy}
+                  onClick={() => void handleWorkspaceTrustDecision(false)}
+                >
+                  Keep Restricted
+                </button>
+              </span>
+            </div>
+          )}
 
           {(connection !== 'connected' || pendingPair !== null || blockedExternalNotice !== undefined || activeStepUpPrompt !== null) && (
             <Suspense fallback={null}>

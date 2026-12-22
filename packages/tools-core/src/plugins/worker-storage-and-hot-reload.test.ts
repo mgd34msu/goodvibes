@@ -346,6 +346,8 @@ describe('Opt-in live dev plugin hot reload (#5.3)', () => {
 
     const kv = createFileBackedKv(kvPath);
     let resolveReload!: (ids: readonly string[]) => void;
+    let reloadSettled = false;
+    let editedDevLive = false;
     const reloadPromise = new Promise<readonly string[]>((resolve) => {
       resolveReload = resolve;
     });
@@ -361,8 +363,13 @@ describe('Opt-in live dev plugin hot reload (#5.3)', () => {
         hostStorageSet: (pid, key, value) => kv.set(pid, key, value),
         hostStorageDelete: (pid, key) => kv.delete(pid, key),
         hostStorageList: (pid, prefix) => kv.list(pid, prefix),
-        onHotReloaded: (changedIds) => {
-          resolveReload(changedIds);
+        onHotReloaded: (changedIds, statuses) => {
+          if (!editedDevLive || reloadSettled || !changedIds.includes('dev-live')) return;
+          const devStatus = statuses.find((s) => s.id === 'dev-live');
+          if (devStatus?.state === 'active' && devStatus.tools.includes('dev_ver') && !devStatus.tools.includes('dev_save')) {
+            reloadSettled = true;
+            resolveReload(changedIds);
+          }
         },
       },
     });
@@ -386,6 +393,7 @@ describe('Opt-in live dev plugin hot reload (#5.3)', () => {
         join(untrustedDir, 'index.js'),
         `module.exports = { activate(api) { api.registerTool('still_nope', { type: 'object', properties: {} }, () => 'nope'); } };`,
       );
+      editedDevLive = true;
       writeFileSync(
         join(devDir, 'index.js'),
         `
@@ -401,7 +409,7 @@ describe('Opt-in live dev plugin hot reload (#5.3)', () => {
       );
 
       const changedIds = await reloadPromise;
-      expect(changedIds.length).toBeGreaterThanOrEqual(1);
+      expect(changedIds).toContain('dev-live');
 
       const verToolV2 = host.listTools().find((t) => t.name === 'dev_ver');
       expect(verToolV2).toBeDefined();

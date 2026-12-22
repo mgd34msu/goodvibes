@@ -12,7 +12,7 @@ import {
   realpathSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
@@ -1263,13 +1263,42 @@ function assertWithinTrustedUserSkillsRoot(canonicalRoot: string, targetPath: st
   return realFull;
 }
 
+function inferWorkspaceProjectRoot(rootDir: string, explicitProjectRoot?: string | undefined): string {
+  if (explicitProjectRoot?.trim()) {
+    const resolved = normalizeSkillDirPath(explicitProjectRoot);
+    try {
+      return normalizeSkillDirPath(realpathSync(resolved));
+    } catch {
+      return resolved;
+    }
+  }
+  const norm = normalizeSkillDirPath(rootDir);
+  if (basename(norm) === 'skills') {
+    const parent = dirname(norm);
+    const parentName = basename(parent);
+    if (parentName === '.goodvibes' || parentName === '.agents') {
+      return normalizeSkillDirPath(dirname(parent));
+    }
+  }
+  return norm;
+}
+
+function isSkillPathEqualOrInside(ancestor: string, target: string): boolean {
+  if (ancestor === target) return true;
+  const rel = relative(ancestor, target);
+  return rel === '' || (!escapesSkillRelativePath(rel));
+}
+
 export class SkillRegistry {
   private readonly skills = new Map<string, DiscoveredSkill>();
   private readonly diskBodies = new Map<string, string>();
   private readonly trustedUserDataDirs = new Set<string>();
+  private readonly workspaceProjectRootBySkillId = new Map<string, string>();
+  private readonly preCheckerWorkspaceSkillIds = new Set<string>();
   private readonly db?: Database | undefined;
   private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+  private isWorkspaceTrusted?: ((rootPath: string) => boolean) | undefined;
   readonly ledger: SkillLedger;
   get database(): Database | undefined { return this.db; }
 
@@ -1279,11 +1308,13 @@ export class SkillRegistry {
       readonly secretResolver?: ((key: string) => string | undefined) | undefined;
       readonly getExtraSecrets?: (() => readonly string[]) | undefined;
       readonly dataDir?: string | undefined;
+      readonly isWorkspaceTrusted?: ((rootPath: string) => boolean) | undefined;
     },
   ) {
     this.db = db;
     this.secretResolver = options?.secretResolver;
     this.getExtraSecrets = options?.getExtraSecrets;
+    this.isWorkspaceTrusted = options?.isWorkspaceTrusted;
     this.registerTrustedUserDataDir(options?.dataDir);
     this.ledger = new SkillLedger(db);
     if (db) {
@@ -1292,6 +1323,110 @@ export class SkillRegistry {
       });
       this.loadFromDb();
     }
+  }
+
+  /**
+   * Attach or replace the workspace trust checker (used by the daemon after module setup)
+   * and reconcile any newly discovered workspace skills from boot prior to checker attachment.
+   */
+  setWorkspaceTrustChecker(checker: ((rootPath: string) => boolean) | undefined): void {
+    this.isWorkspaceTrusted = checker;
+    if (!checker || this.preCheckerWorkspaceSkillIds.size === 0) {
+      return;
+    }
+    const now = Date.now();
+    for (const skillId of this.preCheckerWorkspaceSkillIds) {
+      const skill = this.skills.get(skillId);
+      if (!skill || skill.sourceTier !== 'workspace' || skill.reviewState !== 'approved') continue;
+      const rootForCheck = this.workspaceProjectRootBySkillId.get(skillId) ?? inferWorkspaceProjectRoot(skill.rootDir);
+      if (!checker(rootForCheck)) {
+        const demoted: DiscoveredSkill = { ...skill, reviewState: 'draft' };
+        this.skills.set(skillId, demoted);
+        this.db?.query('UPDATE mod_skills SET review_state = ?, updated_at = ? WHERE id = ?')
+          .run('draft', now, skillId);
+      }
+    }
+    this.preCheckerWorkspaceSkillIds.clear();
+  }
+
+  /**
+   * Promote all non-rejected `'draft'` workspace skills under `projectRoot` to `'approved'`
+   * immediately when the user trusts a workspace folder.
+   */
+  approveWorkspaceRoot(projectRoot: string): number {
+    this.loadFromDb();
+    const resolvedRoot = normalizeSkillDirPath(projectRoot);
+    let canonicalRoot = resolvedRoot;
+    try {
+      canonicalRoot = normalizeSkillDirPath(realpathSync(resolvedRoot));
+    } catch {
+      canonicalRoot = resolvedRoot;
+    }
+    const now = Date.now();
+    let promoted = 0;
+    for (const [id, skill] of this.skills.entries()) {
+      if (skill.sourceTier !== 'workspace' || skill.reviewState !== 'draft') continue;
+      const skillProjectRoot = this.workspaceProjectRootBySkillId.get(id) ?? inferWorkspaceProjectRoot(skill.rootDir);
+      const normSkillDir = skill.rootDir ? normalizeSkillDirPath(skill.rootDir) : '';
+      let canonicalSkillRoot = skillProjectRoot;
+      try {
+        canonicalSkillRoot = normalizeSkillDirPath(realpathSync(skillProjectRoot));
+      } catch {
+        canonicalSkillRoot = skillProjectRoot;
+      }
+      const matches =
+        isSkillPathEqualOrInside(canonicalRoot, canonicalSkillRoot)
+        || isSkillPathEqualOrInside(resolvedRoot, skillProjectRoot)
+        || (normSkillDir.length > 0 && isSkillPathEqualOrInside(canonicalRoot, normSkillDir))
+        || (normSkillDir.length > 0 && isSkillPathEqualOrInside(resolvedRoot, normSkillDir));
+      if (!matches) continue;
+      const updated: DiscoveredSkill = { ...skill, reviewState: 'approved' };
+      this.skills.set(id, updated);
+      this.db?.query('UPDATE mod_skills SET review_state = ?, updated_at = ? WHERE id = ?')
+        .run('approved', now, id);
+      promoted += 1;
+    }
+    return promoted;
+  }
+
+  /**
+   * Demote `'approved'` workspace skills under `projectRoot` back to `'draft'` when
+   * workspace trust is explicitly revoked.
+   */
+  demoteWorkspaceRoot(projectRoot: string): number {
+    this.loadFromDb();
+    const resolvedRoot = normalizeSkillDirPath(projectRoot);
+    let canonicalRoot = resolvedRoot;
+    try {
+      canonicalRoot = normalizeSkillDirPath(realpathSync(resolvedRoot));
+    } catch {
+      canonicalRoot = resolvedRoot;
+    }
+    const now = Date.now();
+    let demoted = 0;
+    for (const [id, skill] of this.skills.entries()) {
+      if (skill.sourceTier !== 'workspace' || skill.reviewState !== 'approved') continue;
+      const skillProjectRoot = this.workspaceProjectRootBySkillId.get(id) ?? inferWorkspaceProjectRoot(skill.rootDir);
+      const normSkillDir = skill.rootDir ? normalizeSkillDirPath(skill.rootDir) : '';
+      let canonicalSkillRoot = skillProjectRoot;
+      try {
+        canonicalSkillRoot = normalizeSkillDirPath(realpathSync(skillProjectRoot));
+      } catch {
+        canonicalSkillRoot = skillProjectRoot;
+      }
+      const matches =
+        isSkillPathEqualOrInside(canonicalRoot, canonicalSkillRoot)
+        || isSkillPathEqualOrInside(resolvedRoot, skillProjectRoot)
+        || (normSkillDir.length > 0 && isSkillPathEqualOrInside(canonicalRoot, normSkillDir))
+        || (normSkillDir.length > 0 && isSkillPathEqualOrInside(resolvedRoot, normSkillDir));
+      if (!matches) continue;
+      const updated: DiscoveredSkill = { ...skill, reviewState: 'draft' };
+      this.skills.set(id, updated);
+      this.db?.query('UPDATE mod_skills SET review_state = ?, updated_at = ? WHERE id = ?')
+        .run('draft', now, id);
+      demoted += 1;
+    }
+    return demoted;
   }
 
   private loadFromDb(): void {
@@ -1558,7 +1693,27 @@ export class SkillRegistry {
       seenIds?.add(id);
       const prevBody = this.diskBodies.get(id) ?? existing?.inlineContent;
       const bodyChanged = existing !== undefined && (prevBody === undefined || prevBody !== raw);
-      const nextReviewState: SkillReviewState = existing ? existing.reviewState : 'approved';
+      let nextReviewState: SkillReviewState;
+      if (sourceTier === 'workspace') {
+        const trustRoot = inferWorkspaceProjectRoot(canonicalRoot, options?.projectRoot);
+        this.workspaceProjectRootBySkillId.set(id, trustRoot);
+        if (this.isWorkspaceTrusted === undefined) {
+          nextReviewState = existing ? existing.reviewState : 'approved';
+          if (!existing) {
+            this.preCheckerWorkspaceSkillIds.add(id);
+          }
+        } else {
+          const trusted = this.isWorkspaceTrusted(trustRoot);
+          if (trusted) {
+            nextReviewState = existing?.reviewState === 'rejected' ? 'rejected' : 'approved';
+          } else {
+            nextReviewState = existing ? existing.reviewState : 'draft';
+          }
+        }
+      } else {
+        // 'user', 'builtin', and 'db' skills are always auto-approved when newly discovered.
+        nextReviewState = existing ? existing.reviewState : 'approved';
+      }
       const skill: DiscoveredSkill = {
         id,
         name: fm.name ?? fallbackName,
@@ -1587,6 +1742,7 @@ export class SkillRegistry {
            root_dir = excluded.root_dir,
            source_tier = excluded.source_tier,
            updated_at = excluded.updated_at,
+           review_state = excluded.review_state,
            triggers_json = excluded.triggers_json,
            tags_json = excluded.tags_json,
            requires_env_json = excluded.requires_env_json,
@@ -2207,6 +2363,7 @@ export function createSkillsModule(
     readonly getProjectRoots?: (() => readonly string[]) | undefined;
     readonly dataDir?: string | undefined;
     readonly maxReadBytes?: number | undefined;
+    readonly isWorkspaceTrusted?: ((rootPath: string) => boolean) | undefined;
   },
 ): GoodVibesModule {
   let registry: SkillRegistry | undefined = registryOrDb instanceof SkillRegistry ? registryOrDb : undefined;
@@ -2225,7 +2382,7 @@ export function createSkillsModule(
     manifest: {
       id: 'mod-skills',
       name: 'Skills Library',
-      version: '4.2.4',
+      version: '4.2.5',
       kind: 'tool-pack',
       description: 'Progressive-disclosure SKILL.md library with multi-root auto-discovery, trigger matching, cache-safe index deltas, secret-literal guard, readiness probes, governance, rollback ledger, and bundles',
       capabilities: [

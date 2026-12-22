@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { chmodPrivateFile, ensurePrivateDir } from '@goodvibes/sandbox';
 import { detectFilesystemTypeForPath, isWalUnsafeFilesystem } from './home-lock.ts';
@@ -2532,6 +2532,75 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return res.changes;
   }
 
+  getWorkspaceTrust(rawPath: string): 'trusted' | 'untrusted' | 'unknown' {
+    if (this.closed) return 'unknown';
+    const target = normalizeWorkspaceTrustPath(rawPath);
+    if (!target) return 'unknown';
+    const rows = this.db.query<{ path: string; trusted: number }, []>(
+      'SELECT path, trusted FROM trusted_workspaces',
+    ).all();
+    let bestMatchLen = -1;
+    let bestTrusted: number | null = null;
+    for (const row of rows) {
+      const normalizedRowPath = normalizeWorkspaceTrustPath(row.path);
+      if (!normalizedRowPath) continue;
+      if (normalizedRowPath === target) {
+        return row.trusted === 1 ? 'trusted' : 'untrusted';
+      }
+      if (isWorkspacePathEqualOrInside(normalizedRowPath, target) && normalizedRowPath.length > bestMatchLen) {
+        bestMatchLen = normalizedRowPath.length;
+        bestTrusted = row.trusted;
+      }
+    }
+    if (bestTrusted === null) return 'unknown';
+    return bestTrusted === 1 ? 'trusted' : 'untrusted';
+  }
+
+  isWorkspaceTrusted(rawPath: string): boolean {
+    return this.getWorkspaceTrust(rawPath) === 'trusted';
+  }
+
+  setWorkspaceTrust(rawPath: string, trusted: boolean): { readonly path: string; readonly trusted: boolean; readonly decidedAt: number } {
+    if (this.closed) {
+      throw new Error('EventSink is closed');
+    }
+    const canonical = normalizeWorkspaceTrustPath(rawPath);
+    if (!canonical) {
+      throw new Error('Workspace path cannot be empty');
+    }
+    const decidedAt = Date.now();
+    const trustedInt = trusted ? 1 : 0;
+    this.db.transaction(() => {
+      // Collapse any grandfathered alias path (e.g. symlink or trailing slash) that resolves to the same canonical path
+      const existingRows = this.db.query<{ path: string }, []>('SELECT path FROM trusted_workspaces').all();
+      for (const row of existingRows) {
+        if (row.path !== canonical && normalizeWorkspaceTrustPath(row.path) === canonical) {
+          this.db.query('DELETE FROM trusted_workspaces WHERE path = ?').run(row.path);
+        }
+      }
+      this.db.query(
+        `INSERT INTO trusted_workspaces (path, trusted, decided_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(path) DO UPDATE SET
+           trusted = excluded.trusted,
+           decided_at = excluded.decided_at`,
+      ).run(canonical, trustedInt, decidedAt);
+    })();
+    return { path: canonical, trusted, decidedAt };
+  }
+
+  listTrustedWorkspaces(): Array<{ readonly path: string; readonly trusted: boolean; readonly decidedAt: number }> {
+    if (this.closed) return [];
+    const rows = this.db.query<{ path: string; trusted: number; decided_at: number }, []>(
+      'SELECT path, trusted, decided_at FROM trusted_workspaces ORDER BY decided_at DESC, path ASC',
+    ).all();
+    return rows.map((r) => ({
+      path: r.path,
+      trusted: r.trusted === 1,
+      decidedAt: r.decided_at,
+    }));
+  }
+
   /**
    * Off-main-thread WAL async session detail lookup (falls back cleanly to sync on `:memory:` or non-WAL mounts).
    * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
@@ -2711,4 +2780,23 @@ function inferOutboxSessionId(payload: Record<string, unknown>): string | undefi
 
 function normalizeReplayClass(raw: string | null | undefined): OutboxReplayClass {
   return raw === 'replay_safe' ? 'replay_safe' : 'process_bound';
+}
+
+function normalizeWorkspaceTrustPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\0')) return '';
+  const resolved = resolve(trimmed);
+  let canonical = resolved;
+  try {
+    canonical = realpathSync(resolved);
+  } catch {
+    canonical = resolved;
+  }
+  return canonical.length > 1 ? canonical.replace(/[\\/]+$/, '') : canonical;
+}
+
+function isWorkspacePathEqualOrInside(ancestor: string, target: string): boolean {
+  if (ancestor === target) return true;
+  const rel = relative(ancestor, target);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }

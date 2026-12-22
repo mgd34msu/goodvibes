@@ -76,6 +76,10 @@ export interface ClientRuntimeState {
   readonly resyncSessionIds?: readonly string[] | undefined;
   /** Monotonic counter incremented whenever a snapshot replaces state after a gap or stream-budget burst resync. */
   readonly resyncEpoch?: number | undefined;
+  /** Wire protocol major version advertised by the connected daemon (defaults to 1 for older v4 daemons). */
+  readonly daemonProtocolVersion?: number | undefined;
+  /** Non-blocking warning emitted if the daemon advertises an incompatible future major protocol version. */
+  readonly protocolWarning?: string | undefined;
   readonly lastError?: string | undefined;
 }
 

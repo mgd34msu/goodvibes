@@ -1,7 +1,8 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, MOD_CHANNEL_PROFILES_DDL, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { runSchemaMigrations } from '@goodvibes/kernel';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -10,6 +11,7 @@ import {
 } from '@goodvibes/sandbox';
 import { registerChannelsAbiHandlers } from './abi-routes.ts';
 export { MOD_CHANNELS_OWNED_TABLES } from './abi-routes.ts';
+import { MOD_CHANNELS_PROFILES_MIGRATIONS } from './migrations.ts';
 import { DiscordGatewayClient } from './discord-gateway.ts';
 import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget, type ChannelHealthAnnouncement } from './dlq-health.ts';
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
@@ -42,6 +44,8 @@ export interface ChannelProfile {
   readonly enabled: boolean;
   readonly projectId?: string | undefined;
   readonly listenerActive?: boolean | undefined;
+  readonly allowedSenderIds?: readonly string[] | undefined;
+  readonly quarantineNonOwner?: boolean | undefined;
   readonly createdAt: number;
 }
 
@@ -72,6 +76,32 @@ class TelegramPollHttpError extends Error {
     this.name = 'TelegramPollHttpError';
     this.status = status;
     this.retryAfterMs = retryAfterMs;
+  }
+}
+
+function normalizeAllowedSenderIds(raw?: readonly string[] | null): string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const trimmed = item.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function parseAllowedSenderIdsJson(raw: string | null | undefined): string[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return undefined;
+    const clean = normalizeAllowedSenderIds(parsed.filter((item): item is string => typeof item === 'string'));
+    return clean && clean.length > 0 ? clean : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -319,27 +349,9 @@ export class ChannelManager {
       readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
     },
   ) {
-    this.db.exec(`
-      ${MOD_CHANNEL_PROFILES_DDL}
-      CREATE TABLE IF NOT EXISTS mod_channel_messages (
-        id TEXT PRIMARY KEY,
-        channel_id TEXT NOT NULL,
-        sender TEXT NOT NULL,
-        content TEXT NOT NULL,
-        session_id TEXT,
-        received_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_channel_messages_received ON mod_channel_messages(received_at);
-    `);
-    const profileCols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_channel_profiles)').all().map((c) => c.name),
-    );
-    if (!profileCols.has('project_id')) {
-      this.db.exec('ALTER TABLE mod_channel_profiles ADD COLUMN project_id TEXT');
-    }
-    if (!profileCols.has('listener_enabled')) {
-      this.db.exec('ALTER TABLE mod_channel_profiles ADD COLUMN listener_enabled INTEGER');
-    }
+    runSchemaMigrations(this.db, 'mod-channels-profiles', MOD_CHANNELS_PROFILES_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
     this.offsets = new DurableChannelOffsetStore(this.db);
     this.delegatedReviews = new DelegatedTelegramReviewQueue(this.db, this.options?.getExtraSecrets);
     this.dlq = new ChannelDeadLetterStore(this.db, this.options?.getExtraSecrets);
@@ -525,6 +537,8 @@ export class ChannelManager {
     readonly target?: string | undefined;
     readonly enabled?: boolean | undefined;
     readonly projectId?: string | null | undefined;
+    readonly allowedSenderIds?: readonly string[] | null | undefined;
+    readonly quarantineNonOwner?: boolean | undefined;
   }): ChannelProfile {
     const extra = this.extraSecrets();
     const id = input.id !== undefined ? validateChannelId(input.id) : `ch_${randomUUID().slice(0, 10)}`;
@@ -568,6 +582,18 @@ export class ChannelManager {
         : (input.projectId === null || input.projectId.trim().length === 0
             ? null
             : redactLocalText(input.projectId.trim(), extra).slice(0, 128));
+    const nextAllowedSenderIds =
+      input.allowedSenderIds === undefined
+        ? (existing?.allowedSenderIds ? [...existing.allowedSenderIds] : undefined)
+        : (input.allowedSenderIds === null
+            ? undefined
+            : normalizeAllowedSenderIds(input.allowedSenderIds));
+    const normalizedAllowed = nextAllowedSenderIds && nextAllowedSenderIds.length > 0 ? nextAllowedSenderIds : undefined;
+    const nextAllowedSenderIdsJson = normalizedAllowed ? JSON.stringify(normalizedAllowed) : null;
+    const nextQuarantineNonOwner =
+      input.quarantineNonOwner === undefined
+        ? (existing?.quarantineNonOwner === true)
+        : input.quarantineNonOwner;
 
     if (
       !enabled
@@ -590,17 +616,32 @@ export class ChannelManager {
       }
     }
     const now = Date.now();
-    const row = this.db.query<{ created_at: number }, [string, string, string, string, number, string | null, number]>(`
-      INSERT INTO mod_channel_profiles (id, kind, label, target, enabled, project_id, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+    const row = this.db.query<
+      { created_at: number },
+      [string, string, string, string, number, string | null, string | null, number, number]
+    >(`
+      INSERT INTO mod_channel_profiles (id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         kind = excluded.kind,
         label = excluded.label,
         target = excluded.target,
         enabled = excluded.enabled,
-        project_id = excluded.project_id
+        project_id = excluded.project_id,
+        allowed_sender_ids_json = excluded.allowed_sender_ids_json,
+        quarantine_non_owner = excluded.quarantine_non_owner
       RETURNING created_at
-    `).get(id, input.kind, label, persistedTarget, enabled ? 1 : 0, nextProjectId, now)!;
+    `).get(
+      id,
+      input.kind,
+      label,
+      persistedTarget,
+      enabled ? 1 : 0,
+      nextProjectId,
+      nextAllowedSenderIdsJson,
+      nextQuarantineNonOwner ? 1 : 0,
+      now,
+    )!;
     return {
       id,
       kind: input.kind,
@@ -609,6 +650,8 @@ export class ChannelManager {
       enabled,
       ...(nextProjectId ? { projectId: nextProjectId } : {}),
       listenerActive: this.isListenerActive(id),
+      ...(normalizedAllowed ? { allowedSenderIds: normalizedAllowed } : {}),
+      quarantineNonOwner: nextQuarantineNonOwner,
       createdAt: row.created_at,
     };
   }
@@ -632,15 +675,26 @@ export class ChannelManager {
 
   private getRawProfile(id: string): ChannelProfile | undefined {
     const r = this.db.query<
-      { id: string; kind: string; label: string; target: string; enabled: number; project_id: string | null; created_at: number },
+      {
+        id: string;
+        kind: string;
+        label: string;
+        target: string;
+        enabled: number;
+        project_id: string | null;
+        allowed_sender_ids_json: string | null;
+        quarantine_non_owner: number | null;
+        created_at: number;
+      },
       [string]
-    >('SELECT id, kind, label, target, enabled, project_id, created_at FROM mod_channel_profiles WHERE id = ?').get(id);
+    >('SELECT id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, created_at FROM mod_channel_profiles WHERE id = ?').get(id);
     if (!r) return undefined;
     const secretStore = this.options?.secretStore;
     const secretTarget = secretStore?.get(`channels.target.${r.id}`);
     if (secretTarget === undefined && /\[REDACTED(?:_WEBHOOK)?\]/.test(r.target)) {
       throw new Error(`Encrypted target secret missing for channel "${r.id}"; re-register the channel profile.`);
     }
+    const allowedSenderIds = parseAllowedSenderIdsJson(r.allowed_sender_ids_json);
     return {
       id: r.id,
       kind: r.kind as ChannelKind,
@@ -649,6 +703,8 @@ export class ChannelManager {
       enabled: r.enabled === 1,
       ...(r.project_id ? { projectId: r.project_id } : {}),
       listenerActive: this.isListenerActive(r.id),
+      ...(allowedSenderIds ? { allowedSenderIds } : {}),
+      quarantineNonOwner: r.quarantine_non_owner === 1,
       createdAt: r.created_at,
     };
   }
@@ -666,10 +722,21 @@ export class ChannelManager {
   getProfile(id: string): ChannelProfile | undefined {
     const extra = this.extraSecrets();
     const r = this.db.query<
-      { id: string; kind: string; label: string; target: string; enabled: number; project_id: string | null; created_at: number },
+      {
+        id: string;
+        kind: string;
+        label: string;
+        target: string;
+        enabled: number;
+        project_id: string | null;
+        allowed_sender_ids_json: string | null;
+        quarantine_non_owner: number | null;
+        created_at: number;
+      },
       [string]
-    >('SELECT id, kind, label, target, enabled, project_id, created_at FROM mod_channel_profiles WHERE id = ?').get(id);
+    >('SELECT id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, created_at FROM mod_channel_profiles WHERE id = ?').get(id);
     if (!r) return undefined;
+    const allowedSenderIds = parseAllowedSenderIdsJson(r.allowed_sender_ids_json);
     return {
       id: r.id,
       kind: r.kind as ChannelKind,
@@ -678,6 +745,8 @@ export class ChannelManager {
       enabled: r.enabled === 1,
       ...(r.project_id ? { projectId: r.project_id } : {}),
       listenerActive: this.isListenerActive(r.id),
+      ...(allowedSenderIds ? { allowedSenderIds } : {}),
+      quarantineNonOwner: r.quarantine_non_owner === 1,
       createdAt: r.created_at,
     };
   }
@@ -685,23 +754,63 @@ export class ChannelManager {
   listProfiles(): ChannelProfile[] {
     const extra = this.extraSecrets();
     return this.db.query<
-      { id: string; kind: string; label: string; target: string; enabled: number; project_id: string | null; created_at: number },
+      {
+        id: string;
+        kind: string;
+        label: string;
+        target: string;
+        enabled: number;
+        project_id: string | null;
+        allowed_sender_ids_json: string | null;
+        quarantine_non_owner: number | null;
+        created_at: number;
+      },
       []
-    >('SELECT id, kind, label, target, enabled, project_id, created_at FROM mod_channel_profiles ORDER BY created_at DESC').all().map((r) => ({
-      id: r.id,
-      kind: r.kind as ChannelKind,
-      label: r.label,
-      target: maskChannelTarget(r.target, extra),
-      enabled: r.enabled === 1,
-      ...(r.project_id ? { projectId: r.project_id } : {}),
-      listenerActive: this.isListenerActive(r.id),
-      createdAt: r.created_at,
-    }));
+    >('SELECT id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, created_at FROM mod_channel_profiles ORDER BY created_at DESC').all().map((r) => {
+      const allowedSenderIds = parseAllowedSenderIdsJson(r.allowed_sender_ids_json);
+      return {
+        id: r.id,
+        kind: r.kind as ChannelKind,
+        label: r.label,
+        target: maskChannelTarget(r.target, extra),
+        enabled: r.enabled === 1,
+        ...(r.project_id ? { projectId: r.project_id } : {}),
+        listenerActive: this.isListenerActive(r.id),
+        ...(allowedSenderIds ? { allowedSenderIds } : {}),
+        quarantineNonOwner: r.quarantine_non_owner === 1,
+        createdAt: r.created_at,
+      };
+    });
   }
 
   private setListenerEnabledFlag(channelId: string, enabled: boolean): void {
     try {
       this.db.query('UPDATE mod_channel_profiles SET listener_enabled = ? WHERE id = ?').run(enabled ? 1 : 0, channelId);
+    } catch {
+      // Ignore if profile was deleted or db is closing
+    }
+  }
+
+  private persistListenerSettings(
+    channelId: string,
+    opts?: {
+      readonly allowedSenderIds?: readonly string[] | null | undefined;
+      readonly quarantineNonOwner?: boolean | undefined;
+    },
+  ): void {
+    if (!opts) return;
+    try {
+      if (opts.allowedSenderIds !== undefined) {
+        const normalized = opts.allowedSenderIds === null ? undefined : normalizeAllowedSenderIds(opts.allowedSenderIds);
+        const json = normalized && normalized.length > 0 ? JSON.stringify(normalized) : null;
+        this.db.query('UPDATE mod_channel_profiles SET allowed_sender_ids_json = ? WHERE id = ?').run(json, channelId);
+      }
+      if (opts.quarantineNonOwner !== undefined) {
+        this.db.query('UPDATE mod_channel_profiles SET quarantine_non_owner = ? WHERE id = ?').run(
+          opts.quarantineNonOwner ? 1 : 0,
+          channelId,
+        );
+      }
     } catch {
       // Ignore if profile was deleted or db is closing
     }
@@ -747,7 +856,10 @@ export class ChannelManager {
           const tok = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN').catch(() => undefined);
           if (this.disposed) break;
           if (tok && TELEGRAM_TOKEN_RE.test(tok.trim())) {
-            this.startTelegramPolling(raw.id);
+            this.startTelegramPolling(raw.id, {
+              ...(raw.allowedSenderIds !== undefined ? { allowedSenderIds: raw.allowedSenderIds } : {}),
+              ...(raw.quarantineNonOwner !== undefined ? { quarantineNonOwner: raw.quarantineNonOwner } : {}),
+            });
             started.push(raw.id);
           } else {
             skipped.push(raw.id);
@@ -756,7 +868,9 @@ export class ChannelManager {
           const tok = await this.lookupSecretAsync('SLACK_APP_TOKEN').catch(() => undefined);
           if (this.disposed) break;
           if (tok) {
-            await this.startSlackSocketMode(raw.id);
+            await this.startSlackSocketMode(raw.id, undefined, {
+              ...(raw.allowedSenderIds !== undefined ? { allowedSenderIds: raw.allowedSenderIds } : {}),
+            });
             started.push(raw.id);
           } else {
             skipped.push(raw.id);
@@ -765,7 +879,9 @@ export class ChannelManager {
           const tok = await this.lookupSecretAsync('DISCORD_BOT_TOKEN').catch(() => undefined);
           if (this.disposed) break;
           if (tok) {
-            await this.startDiscordGateway(raw.id);
+            await this.startDiscordGateway(raw.id, undefined, {
+              ...(raw.allowedSenderIds !== undefined ? { allowedSenderIds: raw.allowedSenderIds } : {}),
+            });
             started.push(raw.id);
           } else {
             skipped.push(raw.id);
@@ -933,9 +1049,17 @@ export class ChannelManager {
     const parsedTarget = profile.target && !profile.target.startsWith('http')
       ? parseTelegramTarget(profile.target)
       : undefined;
+    const effectiveAllowedSenderIds =
+      options?.allowedSenderIds !== undefined
+        ? normalizeAllowedSenderIds(options.allowedSenderIds)
+        : profile.allowedSenderIds;
+    const effectiveQuarantineNonOwner =
+      options?.quarantineNonOwner !== undefined
+        ? options.quarantineNonOwner
+        : profile.quarantineNonOwner === true;
     const explicitAllowedSenders = new Set<string>([
       ...(parsedTarget?.allowedSenderIds ?? []),
-      ...(options?.allowedSenderIds?.map((s) => s.trim()).filter(Boolean) ?? []),
+      ...(effectiveAllowedSenderIds ?? []),
     ]);
     for (const updRaw of updates) {
       if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) break;
@@ -975,7 +1099,7 @@ export class ChannelManager {
         let containsSensitivePaymentCode = containsSensitivePaymentMaterial(msg.text);
 
         if (!isConfiguredTargetChat || !isSenderAllowed) {
-          if (options?.quarantineNonOwner && !containsSensitivePaymentCode) {
+          if (effectiveQuarantineNonOwner && !containsSensitivePaymentCode) {
             this.delegatedReviews.enqueue({ channelId, sender, content: msg.text });
           }
         } else {
@@ -1165,6 +1289,18 @@ export class ChannelManager {
     if (!profile || profile.kind !== 'telegram') throw new Error(`Unknown telegram channel profile: ${channelId}`);
     if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
     this.stopTelegramPolling(channelId, { persistStopped: false });
+    this.persistListenerSettings(channelId, {
+      allowedSenderIds: opts?.allowedSenderIds,
+      quarantineNonOwner: opts?.quarantineNonOwner,
+    });
+    const effectiveAllowedSenderIds =
+      opts?.allowedSenderIds !== undefined
+        ? normalizeAllowedSenderIds(opts.allowedSenderIds)
+        : profile.allowedSenderIds;
+    const effectiveQuarantineNonOwner =
+      opts?.quarantineNonOwner !== undefined
+        ? opts.quarantineNonOwner
+        : profile.quarantineNonOwner === true;
     this.setListenerEnabledFlag(channelId, true);
     const gen = this.bumpStartGen(this.telegramPollGen, channelId);
     const rawInterval = opts?.intervalMs ?? 5_000;
@@ -1186,8 +1322,8 @@ export class ChannelManager {
           return;
         }
         void this.pollTelegramUpdates(channelId, opts?.sessionId, {
-          quarantineNonOwner: opts?.quarantineNonOwner,
-          allowedSenderIds: opts?.allowedSenderIds,
+          quarantineNonOwner: effectiveQuarantineNonOwner,
+          allowedSenderIds: effectiveAllowedSenderIds,
         }).then(
           () => {
             if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return;
@@ -1410,8 +1546,12 @@ export class ChannelManager {
       gen = this.bumpStartGen(this.slackStartGen, channelId);
     }
     if (!appToken) throw new Error('SLACK_APP_TOKEN is not configured');
-    const allowedSenders = opts?.allowedSenderIds && opts.allowedSenderIds.length > 0
-      ? new Set(opts.allowedSenderIds.map((s) => s.trim()).filter(Boolean))
+    const effectiveAllowedSenderIds =
+      opts?.allowedSenderIds !== undefined
+        ? normalizeAllowedSenderIds(opts.allowedSenderIds)
+        : profile.allowedSenderIds;
+    const allowedSenders = effectiveAllowedSenderIds && effectiveAllowedSenderIds.length > 0
+      ? new Set(effectiveAllowedSenderIds)
       : undefined;
     const client = new SlackSocketModeClient({
       appToken,
@@ -1474,6 +1614,7 @@ export class ChannelManager {
       await Promise.resolve(client.stop()).catch(() => {});
       return;
     }
+    this.persistListenerSettings(channelId, { allowedSenderIds: opts?.allowedSenderIds });
     this.setListenerEnabledFlag(channelId, true);
   }
 
@@ -1516,8 +1657,12 @@ export class ChannelManager {
       gen = this.bumpStartGen(this.discordStartGen, channelId);
     }
     if (!botToken) throw new Error('DISCORD_BOT_TOKEN is not configured');
-    const allowedSenders = opts?.allowedSenderIds && opts.allowedSenderIds.length > 0
-      ? new Set(opts.allowedSenderIds.map((s) => s.trim()).filter(Boolean))
+    const effectiveAllowedSenderIds =
+      opts?.allowedSenderIds !== undefined
+        ? normalizeAllowedSenderIds(opts.allowedSenderIds)
+        : profile.allowedSenderIds;
+    const allowedSenders = effectiveAllowedSenderIds && effectiveAllowedSenderIds.length > 0
+      ? new Set(effectiveAllowedSenderIds)
       : undefined;
     const gw = new DiscordGatewayClient({
       botToken,
@@ -1562,6 +1707,7 @@ export class ChannelManager {
       await Promise.resolve(gw.stop()).catch(() => {});
       return;
     }
+    this.persistListenerSettings(channelId, { allowedSenderIds: opts?.allowedSenderIds });
     this.setListenerEnabledFlag(channelId, true);
   }
 
@@ -2193,7 +2339,7 @@ export function createChannelsModule(
     manifest: {
       id: 'mod-channels',
       name: 'Messaging Channels',
-      version: '4.2.4',
+      version: '4.2.5',
       kind: 'channel',
       description: 'Telegram (durable offsets + delegated review + payment replies), Slack Socket Mode, Discord Gateway WS, WhatsApp, ntfy, Home Assistant chat, DLQ, and cross-channel health watcher',
       capabilities: [
@@ -2253,6 +2399,8 @@ export function createChannelsModule(
           target: z.string().trim().min(1).max(2_048).optional(),
           enabled: z.boolean().optional(),
           projectId: z.string().trim().max(128).nullable().optional(),
+          allowedSenderIds: z.array(z.string().trim().min(1)).max(200).nullable().optional(),
+          quarantineNonOwner: z.boolean().optional(),
         }),
         handler: async (p) => {
           assertOwnerSession('channels.upsertProfile');

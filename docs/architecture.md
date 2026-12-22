@@ -1,6 +1,6 @@
 # GoodVibes v4 Architecture
 
-GoodVibes v4.2.4 is a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` and zero production double-casts enforced via AST), **React**, and **Tauri v2 (Rust)**.
+GoodVibes v4.2.5 is a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` and zero production double-casts enforced via AST), **React**, and **Tauri v2 (Rust)**.
 
 ---
 
@@ -78,6 +78,24 @@ flowchart LR
 - Every state mutation commits atomically in SQLite (`events`, materialized projections, idempotency receipts, outbox effects).
 - Clients reconnect with their last seen `cursor` and receive exact missed deltas without full-state polling.
 - New sessions inherit persisted defaults (`model.default`, `drivers.default`, `autonomy.level`, `model.reasoningEffort`) directly inside `SessionEngine.createSession`.
+
+---
+
+## Single-Daemon In-Process Execution Model
+
+GoodVibes intentionally executes the **native driver (`@goodvibes/driver-native`) in-process inside the single `apps/daemon` runtime**, while running external agent harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`, `antigravity`) in per-session OS child processes:
+
+- **Low RAM footprint**: Running native turns in the shared Bun daemon avoids duplicating a full JS runtime, provider catalog, and HTTP/SQLite connection state per open session or worktree.
+- **Direct shared platform access**: Native turns read and write the shared WAL `bun:sqlite` store (`SessionEngine`, `EventSink`, memory, knowledge, receipts) and invoke `@goodvibes/policy`, `@goodvibes/tools-core`, and QuickJS-WASM worker-isolated plugins directly without IPC serialization overhead. Shell commands and tool subprocesses still execute inside `@goodvibes/sandbox` OS containment (`bwrap`/Landlock on Linux, Seatbelt on macOS).
+- **Transactional outbox & crash recovery**: Every turn transition, tool call, approval request, and outbox effect is durably journaled in SQLite before dispatch. If the daemon restarts or crashes mid-turn, restart recovery reconciles interrupted runs from the WAL journal and replays uncommitted outbox effects cleanly.
+- **Process isolation for external drivers**: Third-party CLI/ACP harnesses spawn as separate OS child processes wrapped by `@goodvibes/sandbox`, preserving clean signal/cancellation boundaries and environment isolation per session.
+
+---
+
+## Auto-Update & Wire Compatibility (`protocolVersion: 1`)
+
+- **Safe multi-binary auto-updater (`apps/daemon/src/auto-updater.ts`, `boot-rollback.ts`)**: Downloads verified release archives (`SHA256SUMS.txt`), defers upgrades while turns or fleet runs are active (`deferred-busy`), stages `goodvibes`, `goodvibes-agent`, `goodvibes-daemon`, and `web-dist` atomically, and automatically rolls back to the previous binary version if a newly upgraded daemon fails startup health verification.
+- **Non-breaking `protocolVersion: 1` wire contract**: The daemon HTTP/WebSocket RPC, cursor-resumable delta stream, and E2EE relay transport maintain backward-compatible `protocolVersion: 1` semantics across non-breaking releases. New RPC methods and event fields are additive and optional, allowing CLI/TUI, WebUI, mobile PWA, and packaged Tauri Desktop clients to upgrade independently across minor and patch versions without forced lockstep restarts or dropped cursors.
 
 ---
 

@@ -449,7 +449,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       if (req.signal.aborted) {
         return withCors(new Response('Client Closed Request', { status: 499 }));
       }
-      if (routeAuthRes && routeIsRelayed && isMutatingMethod(req.method) && relayStepUpVerifiedStorage.getStore() !== true) {
+      if (routeAuthRes && helpers.shouldRequireStepUp(routeIsRelayed) && isMutatingMethod(req.method) && relayStepUpVerifiedStorage.getStore() !== true) {
         const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
           ?? req.headers.get('x-goodvibes-step-up-assertion')
           ?? undefined;
@@ -460,6 +460,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           assertionHeader,
           validatedOrigin: allowedCorsOrigin,
           boundPort: httpCtx.boundPort,
+          isRelayed: routeIsRelayed,
         });
         if (req.signal.aborted) {
           return withCors(new Response('Client Closed Request', { status: 499 }));

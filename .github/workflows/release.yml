@@ -69,6 +69,17 @@ jobs:
       - name: Build apps/web/dist
         run: bun run build:web
 
+      - name: Build @goodvibes/plugin-sdk distributable package & tarball
+        run: |
+          set -euo pipefail
+          bun scripts/build-plugin-sdk.ts \
+            --out-dir dist-sdk \
+            --tarball dist-sdk-tar/goodvibes-plugin-sdk-v4.tgz
+          test -f dist-sdk/package.json
+          test -f dist-sdk/dist/index.js
+          test -f dist-sdk/dist/index.d.ts
+          test -f dist-sdk-tar/goodvibes-plugin-sdk-v4.tgz
+
       - name: Verify web-dist index.html
         run: test -f apps/web/dist/index.html
 
@@ -77,6 +88,20 @@ jobs:
         with:
           name: web-dist
           path: apps/web/dist
+          if-no-files-found: error
+
+      - name: Upload plugin-sdk artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: plugin-sdk
+          path: dist-sdk
+          if-no-files-found: error
+
+      - name: Upload release plugin-sdk tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-plugin-sdk
+          path: dist-sdk-tar/goodvibes-plugin-sdk-v4.tgz
           if-no-files-found: error
 
   build-target:
@@ -137,6 +162,12 @@ jobs:
           name: web-dist
           path: stage/web-dist
 
+      - name: Download plugin-sdk artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: plugin-sdk
+          path: stage/sdk
+
       - name: Compile GoodVibes v4 binaries (${{ matrix.bun_target }})
         shell: bash
         run: |
@@ -156,7 +187,7 @@ jobs:
           set -euo pipefail
           ASSET="goodvibes-v4-${{ matrix.os }}-${{ matrix.arch }}.tar.gz"
           chmod 0755 stage/goodvibes stage/goodvibes-agent stage/goodvibes-daemon
-          tar -czf "dist-release/${ASSET}" -C stage goodvibes goodvibes-agent goodvibes-daemon web-dist
+          tar -czf "dist-release/${ASSET}" -C stage goodvibes goodvibes-agent goodvibes-daemon web-dist sdk
           (
             cd dist-release
             if command -v sha256sum >/dev/null 2>&1; then
@@ -182,6 +213,8 @@ jobs:
           test -x "${SMOKE_ROOT}/bin/goodvibes-agent"
           test -x "${SMOKE_ROOT}/bin/goodvibes-daemon"
           test -f "${SMOKE_ROOT}/runtime/web-dist/index.html"
+          test -f "${SMOKE_ROOT}/runtime/sdk/dist/index.d.ts"
+          test -f "${SMOKE_ROOT}/runtime/sdk/dist/index.js"
           bun scripts/release-smoke.ts \
             --bin-dir "${SMOKE_ROOT}/bin" \
             --runtime-dir "${SMOKE_ROOT}/runtime"
@@ -205,6 +238,8 @@ jobs:
           printf '%s\n' "$LIST" | grep -qx 'goodvibes-agent'
           printf '%s\n' "$LIST" | grep -qx 'goodvibes-daemon'
           printf '%s\n' "$LIST" | grep -qx 'web-dist/index.html'
+          printf '%s\n' "$LIST" | grep -qx 'sdk/dist/index.d.ts'
+          printf '%s\n' "$LIST" | grep -qx 'sdk/dist/index.js'
           if ! printf '%s\n' "$LIST" | awk '/^\// || /(^|\/)\.\.(\/|$)/ || /\\/ { exit 1 }'; then
             echo "Unsafe archive entry path detected in ${ASSET}" >&2
             exit 1
@@ -222,14 +257,119 @@ jobs:
           path: dist-release/goodvibes-v4-${{ matrix.os }}-${{ matrix.arch }}.${{ matrix.archive_ext }}
           if-no-files-found: error
 
+  build-desktop:
+    name: Build Desktop Installers (${{ matrix.target }})
+    needs: [validate, build-web]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            os: linux
+            arch: x64
+            runner: ubuntu-latest
+            bundles: deb,appimage
+          - target: darwin-arm64
+            os: darwin
+            arch: arm64
+            runner: macos-latest
+            bundles: dmg
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Install Linux Tauri v2 packaging dependencies
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            pkg-config \
+            file
+          sudo apt-get install -y libappindicator3-dev || true
+
+      - name: Download web-dist artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: web-dist
+          path: apps/web/dist
+
+      - name: Verify WebUI bundle & Tauri config
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f apps/web/dist/index.html
+          bun run desktop:bundle-check
+
+      - name: Build Tauri v2 desktop install images (${{ matrix.target }})
+        shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          NO_STRIP: 'true'
+        run: |
+          set -euo pipefail
+          cd apps/desktop
+          bunx --bun @tauri-apps/cli@2 build --bundles "${{ matrix.bundles }}"
+
+      - name: Stage normalized Linux desktop install images
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-desktop
+          APPIMAGE_SRC="$(find apps/desktop/src-tauri/target/release/bundle/appimage -maxdepth 2 -type f -name '*.AppImage' | head -n 1)"
+          DEB_SRC="$(find apps/desktop/src-tauri/target/release/bundle/deb -maxdepth 2 -type f -name '*.deb' | head -n 1)"
+          test -n "${APPIMAGE_SRC}" && test -s "${APPIMAGE_SRC}"
+          test -n "${DEB_SRC}" && test -s "${DEB_SRC}"
+          cp "${APPIMAGE_SRC}" "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.AppImage"
+          chmod 0755 "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.AppImage"
+          cp "${DEB_SRC}" "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.deb"
+          ls -lh dist-desktop/
+
+      - name: Stage normalized macOS desktop install image
+        if: matrix.os == 'darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-desktop
+          DMG_SRC="$(find apps/desktop/src-tauri/target/release/bundle/dmg -maxdepth 2 -type f -name '*.dmg' | head -n 1)"
+          test -n "${DMG_SRC}" && test -s "${DMG_SRC}"
+          cp "${DMG_SRC}" "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.dmg"
+          ls -lh dist-desktop/
+
+      - name: Upload desktop install image artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-desktop-${{ matrix.target }}
+          path: dist-desktop/
+          if-no-files-found: error
+
   publish-release:
     name: Generate SHA256SUMS & Publish GitHub Release
-    needs: [validate, build-target]
+    needs: [validate, build-target, build-desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download all target release archives
+      - name: Download all target & desktop release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*
@@ -245,10 +385,18 @@ jobs:
             goodvibes-v4-linux-x64.tar.gz \
             goodvibes-v4-linux-arm64.tar.gz \
             goodvibes-v4-darwin-x64.tar.gz \
-            goodvibes-v4-darwin-arm64.tar.gz; do
+            goodvibes-v4-darwin-arm64.tar.gz \
+            goodvibes-plugin-sdk-v4.tgz \
+            goodvibes-desktop-v4-linux-x64.AppImage \
+            goodvibes-desktop-v4-linux-x64.deb \
+            goodvibes-desktop-v4-darwin-arm64.dmg; do
             test -f "$expected"
           done
           LC_ALL=C sha256sum \
+            goodvibes-desktop-v4-darwin-arm64.dmg \
+            goodvibes-desktop-v4-linux-x64.AppImage \
+            goodvibes-desktop-v4-linux-x64.deb \
+            goodvibes-plugin-sdk-v4.tgz \
             goodvibes-v4-darwin-arm64.tar.gz \
             goodvibes-v4-darwin-x64.tar.gz \
             goodvibes-v4-linux-arm64.tar.gz \
@@ -282,6 +430,10 @@ jobs:
               release-assets/goodvibes-v4-linux-arm64.tar.gz \
               release-assets/goodvibes-v4-darwin-x64.tar.gz \
               release-assets/goodvibes-v4-darwin-arm64.tar.gz \
+              release-assets/goodvibes-plugin-sdk-v4.tgz \
+              release-assets/goodvibes-desktop-v4-linux-x64.AppImage \
+              release-assets/goodvibes-desktop-v4-linux-x64.deb \
+              release-assets/goodvibes-desktop-v4-darwin-arm64.dmg \
               release-assets/SHA256SUMS.txt
           else
             gh release create \
@@ -293,5 +445,9 @@ jobs:
               release-assets/goodvibes-v4-linux-arm64.tar.gz \
               release-assets/goodvibes-v4-darwin-x64.tar.gz \
               release-assets/goodvibes-v4-darwin-arm64.tar.gz \
+              release-assets/goodvibes-plugin-sdk-v4.tgz \
+              release-assets/goodvibes-desktop-v4-linux-x64.AppImage \
+              release-assets/goodvibes-desktop-v4-linux-x64.deb \
+              release-assets/goodvibes-desktop-v4-darwin-arm64.dmg \
               release-assets/SHA256SUMS.txt
           fi

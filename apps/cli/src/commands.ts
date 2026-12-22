@@ -730,25 +730,100 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'delegate',
       category: 'fleet',
-      summary: 'Spawn a parallel subagent task in Fleet',
-      usage: '/delegate <title> :: <prompt>',
+      summary: 'Spawn a parallel subagent task in Fleet (supports optional cluster placement flags)',
+      usage: '/delegate [--node <nodeId>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>',
       async run(args, ctx) {
         if (ctx.sshActive) {
           ctx.write('Refused /delegate while --ssh is active: local subagent delegation and worktrees are disabled to preserve SSH remote-only execution isolation.\n');
           return;
         }
-        const raw = args.join(' ');
-        const sepIdx = raw.indexOf('::');
-        const title = sepIdx >= 0 ? raw.slice(0, sepIdx).trim() : '';
-        const prompt = sepIdx >= 0 ? raw.slice(sepIdx + 2).trim() : '';
-        if (!title || !prompt) { ctx.write('Usage: /delegate <title> :: <prompt>\n'); return; }
-        const res = await ctx.client.call<{ sessionId: string }>('delegate.spawn', {
+        let targetNodeId: string | undefined;
+        const requiredCapabilities: string[] = [];
+        let fallbackLocal: boolean | undefined;
+        const titleTokens: string[] = [];
+        const promptTokens: string[] = [];
+        let afterSep = false;
+        for (let i = 0; i < args.length; i += 1) {
+          const tok = args[i]!;
+          if (afterSep) {
+            promptTokens.push(tok);
+            continue;
+          }
+          if (tok === '::') {
+            afterSep = true;
+            continue;
+          }
+          const inlineSep = tok.indexOf('::');
+          if (inlineSep >= 0) {
+            const before = tok.slice(0, inlineSep);
+            const after = tok.slice(inlineSep + 2);
+            if (before) titleTokens.push(before);
+            if (after) promptTokens.push(after);
+            afterSep = true;
+            continue;
+          }
+          if (tok === '--node' && i + 1 < args.length) {
+            targetNodeId = args[i + 1]!.trim() || undefined;
+            i += 1;
+            continue;
+          }
+          if (tok.startsWith('--node=')) {
+            targetNodeId = tok.slice('--node='.length).trim() || undefined;
+            continue;
+          }
+          if ((tok === '--capability' || tok === '--cap') && i + 1 < args.length) {
+            for (const cap of args[i + 1]!.split(',')) {
+              const clean = cap.trim();
+              if (clean && !requiredCapabilities.includes(clean)) requiredCapabilities.push(clean);
+            }
+            i += 1;
+            continue;
+          }
+          if (tok.startsWith('--capability=') || tok.startsWith('--cap=')) {
+            const rawCaps = tok.slice(tok.indexOf('=') + 1);
+            for (const cap of rawCaps.split(',')) {
+              const clean = cap.trim();
+              if (clean && !requiredCapabilities.includes(clean)) requiredCapabilities.push(clean);
+            }
+            continue;
+          }
+          if (tok === '--no-fallback-local') {
+            fallbackLocal = false;
+            continue;
+          }
+          if (tok === '--fallback-local') {
+            fallbackLocal = true;
+            continue;
+          }
+          titleTokens.push(tok);
+        }
+        const title = titleTokens.join(' ').trim();
+        const prompt = promptTokens.join(' ').trim();
+        if (!title || !prompt) {
+          ctx.write('Usage: /delegate [--node <nodeId>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>\n');
+          return;
+        }
+        const hasPlacement =
+          targetNodeId !== undefined
+          || requiredCapabilities.length > 0
+          || fallbackLocal !== undefined;
+        const placement = hasPlacement
+          ? {
+              ...(targetNodeId ? { nodeId: targetNodeId } : {}),
+              ...(requiredCapabilities.length > 0 ? { requiredCapabilities } : {}),
+              ...(fallbackLocal !== undefined ? { fallbackLocal } : {}),
+            }
+          : undefined;
+        const res = await ctx.client.call<{ sessionId: string; hostNodeId?: string }>('delegate.spawn', {
           projectId: ctx.projectId,
           parentSessionId: ctx.sessionId,
           title,
           prompt,
+          ...(targetNodeId ? { targetNodeId } : {}),
+          ...(placement ? { placement } : {}),
         });
-        ctx.write(`Spawned subagent session ${sanitizeDisplayText(res.sessionId)} ("${sanitizeDisplayText(title)}").\n`);
+        const nodeSuffix = res.hostNodeId ? ` on node ${sanitizeDisplayText(res.hostNodeId)}` : '';
+        ctx.write(`Spawned subagent session ${sanitizeDisplayText(res.sessionId)}${nodeSuffix} ("${sanitizeDisplayText(title)}").\n`);
       },
     }),
     defineCommand({
@@ -1108,6 +1183,30 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (!id) { ctx.write('Usage: /deny <id>\n'); return; }
         await ctx.client.call('approval.resolve', { approvalId: id, approved: false });
         ctx.write(`Denied ${sanitizeDisplayText(id)}.\n`);
+      },
+    }),
+    defineCommand({
+      name: 'trust',
+      category: 'permissions',
+      summary: 'Mark a workspace path as trusted (defaults to current workspace)',
+      usage: '/trust [path]',
+      async run(args, ctx) {
+        const rawPath = args.join(' ').trim();
+        const targetPath = rawPath ? resolve(ctx.cwd, rawPath) : ctx.cwd;
+        await ctx.client.call('workspace.trust.set', { path: targetPath, trusted: true });
+        ctx.write(`Trusted workspace: ${sanitizeDisplayText(targetPath)}\n`);
+      },
+    }),
+    defineCommand({
+      name: 'untrust',
+      category: 'permissions',
+      summary: 'Revoke workspace trust for a path (defaults to current workspace)',
+      usage: '/untrust [path]',
+      async run(args, ctx) {
+        const rawPath = args.join(' ').trim();
+        const targetPath = rawPath ? resolve(ctx.cwd, rawPath) : ctx.cwd;
+        await ctx.client.call('workspace.trust.set', { path: targetPath, trusted: false });
+        ctx.write(`Untrusted workspace: ${sanitizeDisplayText(targetPath)}\n`);
       },
     }),
 

@@ -42,21 +42,13 @@ import { WorkView, parseContractCriteria, parseWorkApprovalParams } from './Work
 const noop = (): void => {};
 
 describe('MarkdownMessage security guards & highlight auto-detect', () => {
-  test('classifyMarkdownImageSource blocks non-artifact same-origin paths and unsafe schemes', () => {
+  test('classifyMarkdownImageSource blocks all same-origin paths and unsafe schemes', () => {
     const base = 'https://gv.example/chat';
-    // Non-artifact same-origin endpoints MUST be blocked (no auto-fetch leak)
+    // All same-origin paths (including unserved /api/artifacts/ routes) MUST be blocked
     expect(classifyMarkdownImageSource('/api/events', base).kind).toBe('blocked');
     expect(classifyMarkdownImageSource('/health', base).kind).toBe('blocked');
-    // Explicit daemon artifact URL IS auto-inlined (both at root SPA route and reverse-proxy subpath)
-    expect(classifyMarkdownImageSource('/api/artifacts/chart.png', base)).toEqual({
-      kind: 'inline',
-      url: 'https://gv.example/api/artifacts/chart.png',
-    });
-    expect(classifyMarkdownImageSource('/goodvibes/api/artifacts/chart.png', 'https://proxy.example/goodvibes/chat')).toEqual({
-      kind: 'inline',
-      url: 'https://proxy.example/goodvibes/api/artifacts/chart.png',
-    });
-    // Cross-subpath artifact path on a shared reverse-proxy origin MUST remain blocked
+    expect(classifyMarkdownImageSource('/api/artifacts/chart.png', base).kind).toBe('blocked');
+    expect(classifyMarkdownImageSource('/goodvibes/api/artifacts/chart.png', 'https://proxy.example/goodvibes/chat').kind).toBe('blocked');
     expect(classifyMarkdownImageSource('/api/artifacts/chart.png', 'https://proxy.example/goodvibes/').kind).toBe('blocked');
     // Safe raster data URI IS auto-inlined
     const pngData = 'data:image/png;base64,iVBORw0KGgo=';

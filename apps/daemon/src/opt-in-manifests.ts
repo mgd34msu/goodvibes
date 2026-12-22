@@ -10,7 +10,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-memory': {
     id: 'mod-memory',
     name: 'Persistent Memory',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Cross-session operator & project memory store with hybrid vector search, temporal validity, usage tracking, and scheduled consolidation',
     capabilities: [
@@ -22,7 +22,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-knowledge': {
     id: 'mod-knowledge',
     name: 'Knowledge Graph & Wiki',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Versioned knowledge nodes, vector retrieval, entity aliases, browser history ingestion, and work-plan rows',
     capabilities: [
@@ -35,7 +35,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-schedules': {
     id: 'mod-schedules',
     name: 'Scheduled Automation',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Cron, one-shot (at), and interval (every) scheduled agent tasks with per-schedule timezones, overlap policies, DST-safe tracking, and dynamic sub-30s ticker dispatch',
     capabilities: ['schedules.create', 'schedules.list', 'schedules.toggle', 'schedules.delete', 'schedules.due', 'schedules.runs', 'schedules.markRun'],
@@ -43,7 +43,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-watchers': {
     id: 'mod-watchers',
     name: 'Workspace Watchers',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Native fs.watch file, directory, and glob workspace watchers with async chunked hashing, debouncing, own-write suppression, and standalone event bus emission',
     capabilities: ['watchers.register', 'watchers.list', 'watchers.poll', 'watchers.pause', 'watchers.resume', 'watchers.remove'],
@@ -51,7 +51,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-triggers': {
     id: 'mod-triggers',
     name: 'Event Triggers',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Event-driven trigger rules with jsonpath/regex/jq extractors, stream watchers, and owner-confirmed action grants',
     capabilities: [
@@ -63,7 +63,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-ci-watch': {
     id: 'mod-ci-watch',
     name: 'CI Watch',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Persistent multi-forge (GitHub/GitLab/Forgejo) pull request and branch CI monitoring with webhook ingestion, job log excerpts, push auto-minting, hardened repair prompts, and bounded continuation ledgers',
     capabilities: [
@@ -74,7 +74,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-workflows': {
     id: 'mod-workflows',
     name: 'DAG Workflows',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'SQLite-persisted resumable parallel DAG workflows with prompt/tool/approval steps, step checkpoints, conditional branching, file-conflict serialization, and per-step retries',
     capabilities: [
@@ -86,7 +86,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-browser': {
     id: 'mod-browser',
     name: 'Browser Automation',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Managed Chromium, CDP/ref DOM control engine, CardFieldGuard secret containment, failure remediation, and browser history readers',
     capabilities: [
@@ -99,7 +99,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-skills': {
     id: 'mod-skills',
     name: 'Skills Library',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Progressive-disclosure SKILL.md library with multi-root auto-discovery, trigger matching, cache-safe index deltas, secret-literal guard, readiness probes, governance, rollback ledger, and bundles',
     capabilities: [
@@ -112,7 +112,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-templates': {
     id: 'mod-templates',
     name: 'Prompt Templates',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Scoped prompt & workflow templates with YAML frontmatter, recursive inline composition, and safe variable/positional interpolation',
     capabilities: ['templates.save', 'templates.list', 'templates.render', 'templates.delete'],
@@ -120,7 +120,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-hooks': {
     id: 'mod-hooks',
     name: 'Lifecycle Hooks',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Pre/post tool and turn hook rules supporting effect/event-path matchers, rich JSON decisions, bounded trace logs, and async post-hooks',
     capabilities: ['hooks.register', 'hooks.list', 'hooks.remove', 'hooks.dispatch', 'hooks.traces'],
@@ -128,7 +128,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-email': {
     id: 'mod-email',
     name: 'Email (IMAP/SMTP/Gmail)',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'channel',
     description: 'Read, sync (IMAP/Gmail), and send (SMTP TLS/STARTTLS/Gmail) email with inbound exposure tainting and redaction',
     capabilities: [
@@ -141,7 +141,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-calendar': {
     id: 'mod-calendar',
     name: 'Calendar (CalDAV / Google / ICS)',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Multi-account calendar (Google OAuth / Graph / CalDAV), DST-accurate TZID RRULE recurrences, attendee RSVP, ICS subscriptions, and read-time exposure tainting',
     capabilities: [
@@ -155,7 +155,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-voice': {
     id: 'mod-voice',
     name: 'Voice (STT / TTS / Capture)',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Local microphone push-to-talk with SpeexDSP WASM noise suppression, streaming spoken turns, and OpenAI / ElevenLabs / Deepgram / Google / Azure / Whisper / Piper providers',
     capabilities: [
@@ -168,7 +168,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-payments': {
     id: 'mod-payments',
     name: 'Payment Containment',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Tokenized payment profiles, isolated encrypted card autofill, zero-tolerance checkout extraction/repricing, purchase windows, and boot recovery',
     capabilities: [
@@ -184,7 +184,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-homeassistant': {
     id: 'mod-homeassistant',
     name: 'Home Assistant',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Inspect smart-home entity states and call Home Assistant services',
     capabilities: ['ha.configure', 'ha.states', 'ha.getState', 'ha.listServices', 'ha.callService', 'ha.fireEvent'],
@@ -192,7 +192,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-bookmarks': {
     id: 'mod-bookmarks',
     name: 'Bookmarks',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Tagged research & reference bookmarks with credential-stripped URLs',
     capabilities: ['bookmarks.save', 'bookmarks.list', 'bookmarks.search', 'bookmarks.delete'],
@@ -200,7 +200,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-checkins': {
     id: 'mod-checkins',
     name: 'Personal Check-Ins',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Daily operator check-ins, energy tracking, and journal entries',
     capabilities: ['checkins.record', 'checkins.list', 'checkins.delete'],
@@ -208,7 +208,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-occasions': {
     id: 'mod-occasions',
     name: 'Important Dates & Occasions',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Track birthdays, anniversaries, gift history, ambient travel plans, owner-subject attribution, and per-year acks',
     capabilities: [
@@ -220,7 +220,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-channels': {
     id: 'mod-channels',
     name: 'Messaging Channels',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'channel',
     description: 'Telegram (durable offsets + delegated review + payment replies), Slack Socket Mode, Discord Gateway WS, WhatsApp, ntfy, Home Assistant chat, DLQ, and cross-channel health watcher',
     capabilities: [
@@ -237,7 +237,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-owner-profile': {
     id: 'mod-owner-profile',
     name: 'Owner Profile & Export Masking',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Store operator identity, sectioned notes with undo & open/closed disclosure, untrusted-turn write guard, and export masking',
     capabilities: [
@@ -248,7 +248,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-tailscale': {
     id: 'mod-tailscale',
     name: 'Tailscale',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Inspect Tailscale tailnet peers and manage guided HTTPS tailscale serve endpoints',
     capabilities: ['tailscale.status', 'tailscale.peers', 'tailscale.serveEnable', 'tailscale.serveDisable'],
@@ -256,7 +256,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-cloudflare': {
     id: 'mod-cloudflare',
     name: 'Cloudflare',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Manage Cloudflare Tunnels, Zero Trust Access (with cryptographic JWT verification), DNS, operational tokens, and contained cloudflared connectors via Cloudflare API v4',
     capabilities: [
@@ -275,7 +275,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-ssh': {
     id: 'mod-ssh',
     name: 'SSH Remote Hosts',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Registry and contained command runner for remote SSH hosts with strict option-injection protection',
     capabilities: ['ssh.hosts.upsert', 'ssh.hosts.list', 'ssh.hosts.delete', 'ssh.exec'],
@@ -283,7 +283,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-peer-links': {
     id: 'mod-peer-links',
     name: 'Peer Daemon Links',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Authenticated peer daemon links with linkOrigin tracking, narrowed permission ceilings, and outbound RPC forwarding',
     capabilities: ['peers.createLink', 'peers.listLinks', 'peers.verifyToken', 'peers.rpc', 'peers.revokeLink', 'peers.setOutboundToken'],
@@ -291,7 +291,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-cluster': {
     id: 'mod-cluster',
     name: 'Multi-Node Cluster',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Encrypted multi-node cluster mesh, group key rotation, CRDT authority sync, fail-closed config replication, per-surface elections, and worker job routing',
     capabilities: [
@@ -307,7 +307,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-remote-access': {
     id: 'mod-remote-access',
     name: 'Remote Access, E2EE Relay & WebAuthn Step-Up',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Zero-knowledge E2EE relay, Noise-NK secure channel, WebAuthn passkey step-up, multi-offer pairing handoffs, guided HTTPS, and RFC 8291 Web Push',
     capabilities: [
@@ -328,7 +328,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'forge-gitlab': {
     id: 'forge-gitlab',
     name: 'GitLab Forge',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'forge',
     description: 'GitLab merge requests, pipeline status checks, and issues via GitLab REST API v4',
     capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list'],
@@ -336,7 +336,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'forge-forgejo': {
     id: 'forge-forgejo',
     name: 'Forgejo / Gitea Forge',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'forge',
     description: 'Forgejo and Gitea pull requests, commit status checks, and issues via REST API v1',
     capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list'],
@@ -344,7 +344,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'forge-bitbucket': {
     id: 'forge-bitbucket',
     name: 'Bitbucket Forge',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'forge',
     description: 'Bitbucket Cloud/Server pull requests, issues, and HMAC-SHA256 webhook verification via REST API 2.0',
     capabilities: ['bitbucket.prs.list', 'bitbucket.prs.create', 'bitbucket.issues.list', 'bitbucket.webhooks.verify', 'bitbucket.configure'],
@@ -352,7 +352,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'forge-azure-devops': {
     id: 'forge-azure-devops',
     name: 'Azure DevOps Forge',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'forge',
     description: 'Azure DevOps pull requests, work items, and webhook signature verification via REST API 7.1',
     capabilities: ['azdo.prs.list', 'azdo.prs.create', 'azdo.workItems.list', 'azdo.webhooks.verify', 'azdo.configure'],
@@ -360,7 +360,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'tracker-linear': {
     id: 'tracker-linear',
     name: 'Linear Issue Tracker',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'List, create, and update Linear issues via the Linear GraphQL API',
     capabilities: ['linear.issues.list', 'linear.issues.create', 'linear.issues.update'],
@@ -368,7 +368,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'tracker-jira': {
     id: 'tracker-jira',
     name: 'Jira Issue Tracker',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Search, create, and transition Jira issues via Jira REST API v3',
     capabilities: ['jira.issues.search', 'jira.issues.create', 'jira.issues.transition'],
@@ -376,7 +376,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'secrets-1password': {
     id: 'secrets-1password',
     name: '1Password Secrets',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: '1Password CLI (op) vault metadata lookup, safe secret-reference verification, and op:// resolver integration (zero plaintext over RPC)',
     capabilities: ['onepassword.listItems', 'onepassword.verifyRef'],
@@ -384,7 +384,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-contracts': {
     id: 'mod-contracts',
     name: 'Work Contracts & Best-of-N',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Durable goal contracts, stakes-tiered autonomous acceptance, Best-of-N selector judging, citation verification, amendments, and execution-proof attestation',
     capabilities: [
@@ -400,7 +400,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-power': {
     id: 'mod-power',
     name: 'Power & Keep-Awake',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'OS sleep inhibition via Linux logind (systemd-inhibit/D-Bus) or macOS caffeinate, sleep-edge monitoring, work-signal refcounting, and remote keep-awake policy',
     capabilities: [
@@ -411,7 +411,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-observe': {
     id: 'mod-observe',
     name: 'Observability, OTLP & Judgment Monitors',
-    version: '4.2.4',
+    version: '4.2.5',
     kind: 'tool-pack',
     description: 'Usage/cost ledger, live OTLP metrics/traces exporter, diagnostic support bundles, and System One accuracy/drift/volume monitors',
     capabilities: [

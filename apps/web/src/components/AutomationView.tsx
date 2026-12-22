@@ -56,6 +56,10 @@ interface WorkflowDraftStep {
   readonly toolInputJson: string;
   readonly choicesText: string;
   readonly dependsOn: readonly string[];
+  readonly placementNodeId: string;
+  readonly placementCapabilitiesText: string;
+  readonly placementAffinity: '' | 'prefer-remote' | 'require-remote' | 'local';
+  readonly placementFallbackLocal: boolean;
 }
 
 interface WorkflowPendingApprovalView {
@@ -84,6 +88,10 @@ function createDraftStep(index: number): WorkflowDraftStep {
     toolInputJson: '',
     choicesText: '',
     dependsOn: [],
+    placementNodeId: '',
+    placementCapabilitiesText: '',
+    placementAffinity: '',
+    placementFallbackLocal: true,
   };
 }
 
@@ -570,6 +578,44 @@ export function AutomationView(props: {
                           })}
                         </div>
                       )}
+                      <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }} data-testid={`workflow-step-placement-${idx + 1}`}>
+                        <input
+                          className="gv-input gv-mono"
+                          style={{ flex: 1, minWidth: 120 }}
+                          aria-label={`Step ${idx + 1} target node ID`}
+                          placeholder="Cluster node ID (optional)"
+                          value={step.placementNodeId}
+                          onChange={(e) => updateStep({ placementNodeId: e.target.value })}
+                        />
+                        <input
+                          className="gv-input"
+                          style={{ flex: 1, minWidth: 150 }}
+                          aria-label={`Step ${idx + 1} required capabilities`}
+                          placeholder="Capabilities (comma-separated)"
+                          value={step.placementCapabilitiesText}
+                          onChange={(e) => updateStep({ placementCapabilitiesText: e.target.value })}
+                        />
+                        <select
+                          aria-label={`Step ${idx + 1} placement affinity`}
+                          className="gv-select"
+                          value={step.placementAffinity}
+                          onChange={(e) => updateStep({ placementAffinity: e.target.value as WorkflowDraftStep['placementAffinity'] })}
+                        >
+                          <option value="">Affinity (auto)</option>
+                          <option value="prefer-remote">prefer-remote</option>
+                          <option value="require-remote">require-remote</option>
+                          <option value="local">local</option>
+                        </select>
+                        <label className="gv-row" style={{ gap: 4, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            aria-label={`Step ${idx + 1} fallback local`}
+                            checked={step.placementFallbackLocal}
+                            onChange={(e) => updateStep({ placementFallbackLocal: e.target.checked })}
+                          />
+                          <span>Fallback local</span>
+                        </label>
+                      </div>
                     </div>
                   );
                 })}
@@ -603,6 +649,24 @@ export function AutomationView(props: {
                         ? s.choicesText.split(',').map((c) => c.trim()).filter((c) => c.length > 0)
                         : [];
                       const validDeps = s.dependsOn.filter((d) => d.trim().length > 0 && d !== s.id.trim());
+                      const placementNodeId = s.placementNodeId.trim();
+                      const placementCaps = s.placementCapabilitiesText
+                        .split(',')
+                        .map((cap) => cap.trim())
+                        .filter((cap) => cap.length > 0);
+                      const hasPlacement =
+                        placementNodeId.length > 0
+                        || placementCaps.length > 0
+                        || s.placementAffinity !== ''
+                        || !s.placementFallbackLocal;
+                      const placement = hasPlacement
+                        ? {
+                            ...(placementNodeId ? { nodeId: placementNodeId } : {}),
+                            ...(placementCaps.length > 0 ? { requiredCapabilities: placementCaps } : {}),
+                            ...(s.placementAffinity ? { affinity: s.placementAffinity } : {}),
+                            ...(!s.placementFallbackLocal ? { fallbackLocal: false } : {}),
+                          }
+                        : undefined;
                       builtSteps.push({
                         id: s.id.trim(),
                         name: s.name.trim(),
@@ -612,6 +676,7 @@ export function AutomationView(props: {
                         ...(parsedToolInput ? { toolInput: parsedToolInput } : {}),
                         ...(parsedChoices.length > 0 ? { choices: parsedChoices } : {}),
                         ...(validDeps.length > 0 ? { dependsOn: validDeps } : {}),
+                        ...(placement ? { placement } : {}),
                       });
                     }
                     const parsedMaxConc = Number(wfMaxConcurrency);

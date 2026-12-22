@@ -756,6 +756,9 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'workflows.runs': SCOPED_READ_FORBIDDEN,
   'workflows.start': SCOPED_EXEC_FORBIDDEN,
   'workspace.files': SCOPED_READ_FORBIDDEN,
+  'workspace.trust.list': SCOPED_READ_FORBIDDEN,
+  'workspace.trust.set': ADMIN_FORBIDDEN_RELAY,
+  'workspace.trust.status': SCOPED_READ_FORBIDDEN,
   // Multi-Repo Workspaces, Durable Signals, Non-Linear Trees, ACP Registry, Credential Pools, MCP Apps & Secret Prompts
   'session.workspace.attach': SCOPED_WRITE_FORBIDDEN,
   'session.workspace.detach': SCOPED_WRITE_FORBIDDEN,

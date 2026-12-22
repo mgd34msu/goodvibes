@@ -617,6 +617,52 @@ async function run(): Promise<void> {
       }
     }
 
+    // 7. Verify packaged `@goodvibes/plugin-sdk` + compiled `goodvibes plugin init` local SDK wiring
+    if (args.runtimeDir) {
+      const installedSdkDir = join(args.runtimeDir, 'sdk');
+      if (existsSync(join(installedSdkDir, 'package.json'))) {
+        assert(
+          existsSync(join(installedSdkDir, 'dist', 'index.d.ts')),
+          `Expected packaged plugin SDK types at ${join(installedSdkDir, 'dist', 'index.d.ts')}`,
+        );
+        assert(
+          existsSync(join(installedSdkDir, 'dist', 'index.js')),
+          `Expected packaged plugin SDK runtime at ${join(installedSdkDir, 'dist', 'index.js')}`,
+        );
+        const initOutDir = join(smokeRoot, 'sdk-smoke-plugin');
+        const initProc = Bun.spawnSync(
+          [goodvibesBin, 'plugin', 'init', '--id', 'sdk-smoke', '--kind', 'plugin', '--out', initOutDir],
+          {
+            cwd: smokeRoot,
+            env: {
+              ...process.env,
+              HOME: homeDir,
+              GOODVIBES_HOME: dataDir,
+              GOODVIBES_RUNTIME_DIR: args.runtimeDir,
+            },
+            stdout: 'pipe',
+            stderr: 'pipe',
+          },
+        );
+        assert(
+          initProc.exitCode === 0,
+          `Compiled goodvibes plugin init failed (${initProc.exitCode}): ${new TextDecoder().decode(initProc.stderr)}`,
+        );
+        assert(
+          existsSync(join(initOutDir, 'types', 'goodvibes-plugin-sdk.d.ts')),
+          'Expected compiled `goodvibes plugin init` to copy packaged SDK declarations into ./types/goodvibes-plugin-sdk.d.ts',
+        );
+        const initPkg = JSON.parse(readFileSync(join(initOutDir, 'package.json'), 'utf8')) as {
+          readonly devDependencies?: Readonly<Record<string, string>>;
+        };
+        assert(
+          (initPkg.devDependencies?.['@goodvibes/plugin-sdk'] ?? '').startsWith('file:'),
+          `Expected scaffolded plugin package.json to reference local installed SDK, got: ${JSON.stringify(initPkg.devDependencies)}`,
+        );
+        console.log('[release-smoke] OK packaged @goodvibes/plugin-sdk installed & wired by `goodvibes plugin init`');
+      }
+    }
+
     console.log('[release-smoke] ALL COMPILED-BINARY RELEASE CHECKS PASSED.');
   } catch (err) {
     if (daemonStderr.trim()) {

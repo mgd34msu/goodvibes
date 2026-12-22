@@ -493,13 +493,31 @@ describe('apps/web/public/sw.js service line & push parity', () => {
     await sw.dispatchNotificationClick({ kind: 'completion', sessionId: 'sess_42', turnId: 't_1' });
     expect(sw.openedWindows[1]).toBe('/#/chat?sessionId=sess_42');
 
+    // turn.failed push (`kind: 'failure'`) deep-links to the failed session (and fleetNode when present) and coalesces tag
+    await sw.dispatchPush(JSON.stringify({
+      title: 'Turn failed',
+      body: 'Provider error',
+      data: { kind: 'failure', sessionId: 'sess_fail_9', turnId: 't_fail' },
+    }));
+    expect(sw.notifications.at(-1)?.options['tag']).toBe('failure-sess_fail_9');
+    await sw.dispatchNotificationClick({ kind: 'failure', sessionId: 'sess_fail_9', turnId: 't_fail' });
+    expect(sw.openedWindows[2]).toBe('/#/chat?sessionId=sess_fail_9');
+    await sw.dispatchPush(JSON.stringify({
+      title: 'Subagent failed',
+      body: 'Worker crashed',
+      data: { kind: 'failure', nodeId: 'node_err_3', sessionId: 'sess_fail_10' },
+    }));
+    expect(sw.notifications.at(-1)?.options['tag']).toBe('failure-node_err_3');
+    await sw.dispatchNotificationClick({ kind: 'failure', nodeId: 'node_err_3', sessionId: 'sess_fail_10' });
+    expect(sw.openedWindows[3]).toBe('/#/chat?fleetNode=node_err_3&sessionId=sess_fail_10');
+
     // Protocol-relative evil URL and injected query/pair URLs are rejected back to #/chat
     await sw.dispatchNotificationClick({ url: '//evil.example/phish' });
-    expect(sw.openedWindows[2]).toBe('/#/chat');
-    await sw.dispatchNotificationClick({ url: '/#pair=ATTACKER_CODE&url=https://attacker.tld' });
-    expect(sw.openedWindows[3]).toBe('/#/chat');
-    await sw.dispatchNotificationClick({ url: '/?ws=wss://attacker.tld/ws' });
     expect(sw.openedWindows[4]).toBe('/#/chat');
+    await sw.dispatchNotificationClick({ url: '/#pair=ATTACKER_CODE&url=https://attacker.tld' });
+    expect(sw.openedWindows[5]).toBe('/#/chat');
+    await sw.dispatchNotificationClick({ url: '/?ws=wss://attacker.tld/ws' });
+    expect(sw.openedWindows[6]).toBe('/#/chat');
   });
 
   test('pushsubscriptionchange notifies in-scope window clients with rotated endpoint, keys, and swScope', async () => {

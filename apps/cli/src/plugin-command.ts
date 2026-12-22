@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { loadManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import {
   assertSafePublicHttpUrl,
@@ -934,7 +935,16 @@ export async function handlePluginSubcommand(input: {
       mkdirSync(outDir, { recursive: true });
       const toolName = `${id.replace(/-/g, '_')}_status`.slice(0, 64);
       const defaultPluginCaps = ['register.panel', 'register.command', 'register.tool', 'filesystem.read'] as const;
-      const bundleManifest: BundleManifestV1 = {
+      const skillRelPath = `skills/${id}/SKILL.md`;
+      const bundleFiles: readonly string[] | undefined =
+        kindRaw === 'skill'
+          ? [skillRelPath]
+          : kindRaw === 'hook-pack'
+            ? ['hooks.json']
+            : kindRaw === 'policy-pack'
+              ? ['policy.json']
+              : undefined;
+      const bundleManifest: BundleManifestV1 & { readonly files?: readonly string[] } = {
         schemaVersion: 1,
         id,
         name: id,
@@ -942,16 +952,125 @@ export async function handlePluginSubcommand(input: {
         description: `GoodVibes ${kindRaw} bundle ${id}`,
         kind: kindRaw as BundleKind,
         author: 'local',
+        ...(bundleFiles ? { files: bundleFiles } : {}),
         capabilities: {
-          runtime: kindRaw === 'plugin' ? [...defaultPluginCaps] : [],
+          runtime:
+            kindRaw === 'plugin'
+              ? [...defaultPluginCaps]
+              : kindRaw === 'hook-pack'
+                ? ['register.hook']
+                : [],
           tools: kindRaw === 'plugin' ? [toolName] : [],
-          hooks: [],
+          hooks: kindRaw === 'hook-pack' ? ['pre-tool:*'] : [],
           configDomains: [],
           channels: [],
         },
       };
       writeFileSync(join(outDir, 'goodvibes-bundle.json'), `${JSON.stringify(bundleManifest, null, 2)}\n`, 'utf8');
+      if (kindRaw === 'skill') {
+        const skillDir = join(outDir, 'skills', id);
+        mkdirSync(skillDir, { recursive: true });
+        writeFileSync(
+          join(skillDir, 'SKILL.md'),
+          [
+            '---',
+            `name: ${id}`,
+            `description: ${bundleManifest.description}`,
+            '---',
+            '',
+            `# ${id}`,
+            '',
+            `Describe when and how the assistant should apply the ${id} skill.`,
+            '',
+          ].join('\n'),
+          'utf8',
+        );
+      } else if (kindRaw === 'hook-pack') {
+        writeFileSync(
+          join(outDir, 'hooks.json'),
+          `${JSON.stringify(
+            {
+              hooks: [
+                {
+                  id: `${id}-pre-tool-warn`,
+                  stage: 'pre-tool',
+                  pattern: 'pre-tool:*',
+                  type: 'warn',
+                  action: 'warn',
+                  message: `Starter hook-pack rule from ${id}`,
+                },
+              ],
+            },
+            null,
+            2,
+          )}\n`,
+          'utf8',
+        );
+      } else if (kindRaw === 'policy-pack') {
+        writeFileSync(
+          join(outDir, 'policy.json'),
+          `${JSON.stringify(
+            {
+              version: 1,
+              name: id,
+              rules: [
+                {
+                  id: `${id}-default-rule`,
+                  action: 'warn',
+                  toolPattern: '*',
+                  message: `Starter policy-pack rule from ${id}`,
+                },
+              ],
+            },
+            null,
+            2,
+          )}\n`,
+          'utf8',
+        );
+      }
       if (kindRaw === 'plugin') {
+        const sdkCandidates: string[] = [];
+        const envRuntimeDir = process.env['GOODVIBES_RUNTIME_DIR']?.trim() || process.env['GOODVIBES_INSTALL_DIR']?.trim();
+        if (envRuntimeDir) sdkCandidates.push(join(envRuntimeDir, 'sdk'));
+        const execDir = dirname(resolve(process.execPath));
+        sdkCandidates.push(join(execDir, 'sdk'), join(execDir, '..', 'sdk'));
+        const goodvibesHome = process.env['GOODVIBES_HOME']?.trim() || join(homedir(), '.goodvibes', 'v4');
+        sdkCandidates.push(join(goodvibesHome, 'runtime', 'sdk'));
+        // Monorepo source checkout fallback
+        sdkCandidates.push(resolve(import.meta.dir, '..', '..', '..', 'packages', 'plugin-sdk'));
+
+        let resolvedSdkDir: string | undefined;
+        let resolvedSdkDts: string | undefined;
+        for (const candidate of sdkCandidates) {
+          const pkgJson = join(candidate, 'package.json');
+          if (!existsSync(pkgJson)) continue;
+          const dtsDist = join(candidate, 'dist', 'index.d.ts');
+          const tsSrc = join(candidate, 'src', 'index.ts');
+          if (existsSync(dtsDist)) {
+            resolvedSdkDir = candidate;
+            resolvedSdkDts = dtsDist;
+            break;
+          }
+          if (existsSync(tsSrc)) {
+            resolvedSdkDir = candidate;
+            resolvedSdkDts = tsSrc;
+            break;
+          }
+        }
+
+        let localSdkTypesRelPath: string | undefined;
+        if (resolvedSdkDts) {
+          const typesDir = join(outDir, 'types');
+          mkdirSync(typesDir, { recursive: true });
+          const targetName = resolvedSdkDts.endsWith('.d.ts') ? 'goodvibes-plugin-sdk.d.ts' : 'goodvibes-plugin-sdk.ts';
+          copyFileSync(resolvedSdkDts, join(typesDir, targetName));
+          localSdkTypesRelPath = `./types/${targetName}`;
+        }
+
+        const sdkDepSpec = resolvedSdkDir
+          ? `file:${resolvedSdkDir}`
+          : 'https://github.com/mgd34msu/goodvibes/releases/latest/download/goodvibes-plugin-sdk-v4.tgz';
+
         writeFileSync(
           join(outDir, 'manifest.json'),
           `${JSON.stringify(
@@ -969,12 +1088,29 @@ export async function handlePluginSubcommand(input: {
         );
         writeFileSync(
           join(outDir, 'package.json'),
-          `${JSON.stringify({ name: `@goodvibes-plugin/${id}`, version: '0.1.0', private: true, type: 'module', main: 'index.ts', devDependencies: { '@goodvibes/plugin-sdk': '^4.1.0' } }, null, 2)}\n`,
+          `${JSON.stringify({ name: `@goodvibes-plugin/${id}`, version: '0.1.0', private: true, type: 'module', main: 'index.ts', devDependencies: { '@goodvibes/plugin-sdk': sdkDepSpec } }, null, 2)}\n`,
           'utf8',
         );
         writeFileSync(
           join(outDir, 'tsconfig.json'),
-          `${JSON.stringify({ compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', strict: true, noEmit: true, skipLibCheck: true }, include: ['index.ts'] }, null, 2)}\n`,
+          `${JSON.stringify(
+            {
+              compilerOptions: {
+                target: 'ES2022',
+                module: 'ESNext',
+                moduleResolution: 'bundler',
+                strict: true,
+                noEmit: true,
+                skipLibCheck: true,
+                ...(localSdkTypesRelPath
+                  ? { baseUrl: '.', paths: { '@goodvibes/plugin-sdk': [localSdkTypesRelPath] } }
+                  : {}),
+              },
+              include: localSdkTypesRelPath ? ['index.ts', localSdkTypesRelPath] : ['index.ts'],
+            },
+            null,
+            2,
+          )}\n`,
           'utf8',
         );
         const pluginSource = [

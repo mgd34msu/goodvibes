@@ -1,6 +1,6 @@
 [package]
 name = "goodvibes-desktop"
-version = "4.2.4"
+version = "4.2.5"
 edition = "2021"
 description = "Thin Tauri v2 native desktop shell wrapping GoodVibes WebUI"
 

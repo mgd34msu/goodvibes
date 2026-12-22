@@ -2054,7 +2054,7 @@ export function createMemoryModule(
     manifest: {
       id: 'mod-memory',
       name: 'Persistent Memory',
-      version: '4.2.4',
+      version: '4.2.5',
       kind: 'tool-pack',
       description: 'Cross-session operator & project memory store with hybrid vector search, temporal validity, usage tracking, and scheduled consolidation',
       capabilities: [

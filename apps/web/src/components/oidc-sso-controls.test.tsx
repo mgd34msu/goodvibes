@@ -500,4 +500,85 @@ describe('OidcAdminPanel revoked user management', () => {
       });
     }
   });
+
+  test('shows amber warning banner and requires explicit checkbox confirmation before saving OIDC with blank allowlists', async () => {
+    const { rootEl } = installMiniDom();
+    const client = new MockOidcClient({
+      'auth.oidc.status': (): OidcStatusSnapshot => ({
+        configured: true,
+        enabled: true,
+        issuerUrl: 'https://idp.example.test',
+        clientId: 'gv-client',
+        redirectUri: 'https://gv.example.test/api/auth/oidc/callback',
+        defaultRole: 'viewer',
+        allowedEmails: [],
+        allowedEmailDomains: [],
+        openToAllVerifiedAccounts: true,
+        warning: 'OIDC SSO is enabled with no allowed emails or email domains configured: any verified account at this identity provider can sign in with defaultRole "viewer".',
+      }),
+      'auth.oidc.configure': (params) => ({
+        ok: true,
+        enabled: params?.['enabled'] ?? true,
+        issuerUrl: params?.['issuerUrl'],
+        clientId: params?.['clientId'],
+        redirectUri: params?.['redirectUri'],
+        allowedEmails: params?.['allowedEmails'] ?? [],
+        allowedEmailDomains: params?.['allowedEmailDomains'] ?? [],
+        openToAllVerifiedAccounts:
+          (params?.['enabled'] ?? true) === true
+          && ((params?.['allowedEmails'] as string[] | undefined)?.length ?? 0) === 0
+          && ((params?.['allowedEmailDomains'] as string[] | undefined)?.length ?? 0) === 0,
+      }),
+    });
+
+    const root = createRoot(toDomContainer(rootEl));
+    try {
+      await act(async () => {
+        root.render(<OidcAdminPanel client={client} connected />);
+        await flushMicrotasks();
+      });
+
+      // Hydrated unrestricted config immediately displays amber warning banner and confirmation checkbox
+      const banner = rootEl.findByTestId('oidc-open-allowlist-warning');
+      expect(banner).not.toBeNull();
+      expect(banner?.textContent).toContain('any verified account');
+
+      const confirmBox = rootEl.findByTestId('oidc-confirm-open-allowlist');
+      expect(confirmBox).not.toBeNull();
+      expect(confirmBox?.checked).toBe(false);
+
+      const saveBtn = rootEl.querySelectorAll('button').find((b) => b.textContent.includes('Save OIDC Config'));
+      expect(saveBtn).toBeDefined();
+      expect(saveBtn?.disabled).toBe(true);
+
+      // Checking the confirmation box enables Save and allows saving
+      await act(async () => {
+        confirmBox!.checked = true;
+        const onChange = getReactProps(confirmBox!)['onChange'];
+        if (typeof onChange === 'function') onChange({ target: confirmBox, currentTarget: confirmBox });
+        await flushMicrotasks();
+      });
+      expect(saveBtn?.disabled).toBe(false);
+
+      await act(async () => {
+        saveBtn!.click();
+        await flushMicrotasks();
+      });
+      expect(client.calls.some((c) => c.method === 'auth.oidc.configure')).toBe(true);
+
+      // Providing an allowed domain hides the confirmation checkbox and keeps Save enabled
+      const domainInput = rootEl.querySelectorAll('input').find((i) => i.getAttribute('aria-label') === 'Allowed email domains');
+      expect(domainInput).toBeDefined();
+      await act(async () => {
+        fireInputChange(domainInput!, 'company.test');
+        await flushMicrotasks();
+      });
+      expect(rootEl.findByTestId('oidc-confirm-open-allowlist')).toBeNull();
+      expect(saveBtn?.disabled).toBe(false);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+  });
 });

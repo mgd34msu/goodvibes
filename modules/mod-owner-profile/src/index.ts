@@ -915,7 +915,7 @@ export function createOwnerProfileModule(
     manifest: {
       id: 'mod-owner-profile',
       name: 'Owner Profile & Export Masking',
-      version: '4.2.4',
+      version: '4.2.5',
       kind: 'tool-pack',
       description: 'Store operator identity, sectioned notes with undo & open/closed disclosure, untrusted-turn write guard, and export masking',
       capabilities: ['owner.get', 'owner.update', 'owner.notes.add', 'owner.notes.list', 'owner.notes.classify', 'owner.undo', 'owner.contextBlock', 'owner.anonymize'],

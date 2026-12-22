@@ -7,6 +7,15 @@ interface TauriWindowConfig {
   readonly visible?: boolean;
 }
 
+interface TauriBundleConfig {
+  readonly active?: boolean;
+  readonly targets?: string | readonly string[];
+  readonly icon?: readonly string[];
+  readonly category?: string;
+  readonly shortDescription?: string;
+  readonly longDescription?: string;
+}
+
 interface TauriConfig {
   readonly build?: {
     readonly frontendDist?: string;
@@ -17,6 +26,7 @@ interface TauriConfig {
       readonly csp?: string | null;
     };
   };
+  readonly bundle?: TauriBundleConfig;
 }
 
 interface TauriCapability {
@@ -129,17 +139,21 @@ function main(): void {
   }
 
   // 2. Parse apps/desktop/src-tauri/tauri.conf.json
+  let verifiedIconCount = 0;
+  let verifiedBundleTargets = '';
   if (!existsSync(tauriConfPath)) {
     violations.push(`Missing Tauri config: ${tauriConfPath}`);
   } else {
     const tauriConf = JSON.parse(readFileSync(tauriConfPath, 'utf8')) as TauriConfig;
+    const tauriRoot = dirname(tauriConfPath);
+    const normalizedTauriRoot = `${tauriRoot}${sep}`;
 
     // Confirm frontendDist resolves to apps/web/dist
     const configuredDist = tauriConf.build?.frontendDist;
     if (!configuredDist) {
       violations.push('tauri.conf.json missing build.frontendDist');
     } else {
-      const resolvedConfiguredDist = resolve(dirname(tauriConfPath), configuredDist);
+      const resolvedConfiguredDist = resolve(tauriRoot, configuredDist);
       if (resolvedConfiguredDist !== distRoot) {
         violations.push(
           `tauri.conf.json build.frontendDist resolves to ${resolvedConfiguredDist}, expected ${distRoot}`,
@@ -193,6 +207,89 @@ function main(): void {
         violations.push(
           `tauri.conf.json CSP must forbid object-src with "'none'" (got: ${objectSrc.join(' ') || '<missing>'})`,
         );
+      }
+    }
+
+    // Verify Tauri v2 bundle metadata, targets, and icon assets
+    const bundle = tauriConf.bundle;
+    if (!bundle) {
+      violations.push('tauri.conf.json missing "bundle" section');
+    } else {
+      if (bundle.active !== true) {
+        violations.push(
+          `tauri.conf.json bundle.active must be true for packaged desktop install images (got ${String(bundle.active)})`,
+        );
+      }
+
+      const targets = bundle.targets;
+      if (targets === 'all') {
+        verifiedBundleTargets = 'all';
+      } else if (Array.isArray(targets) && targets.length > 0) {
+        const lowerTargets = new Set(targets.map((t) => t.toLowerCase()));
+        const requiredTargets = ['appimage', 'deb', 'dmg'] as const;
+        for (const reqTarget of requiredTargets) {
+          if (!lowerTargets.has(reqTarget)) {
+            violations.push(
+              `tauri.conf.json bundle.targets must include "${reqTarget}" for Linux/macOS packaging`,
+            );
+          }
+        }
+        verifiedBundleTargets = targets.join(',');
+      } else {
+        violations.push(
+          'tauri.conf.json bundle.targets must be "all" or an array including Linux (appimage, deb) and macOS (dmg) targets',
+        );
+      }
+
+      const icons = bundle.icon ?? [];
+      if (icons.length === 0) {
+        violations.push('tauri.conf.json bundle.icon must list desktop icon assets');
+      } else {
+        const hasPng = icons.some((p) => p.toLowerCase().endsWith('.png'));
+        const hasIcns = icons.some((p) => p.toLowerCase().endsWith('.icns'));
+        const hasIco = icons.some((p) => p.toLowerCase().endsWith('.ico'));
+        if (!hasPng || !hasIcns || !hasIco) {
+          violations.push(
+            'tauri.conf.json bundle.icon must include PNG, .icns (macOS), and .ico icon assets',
+          );
+        }
+
+        for (const iconRel of icons) {
+          const iconPath = resolve(tauriRoot, iconRel);
+          if (iconPath !== tauriRoot && !iconPath.startsWith(normalizedTauriRoot)) {
+            violations.push(`tauri.conf.json bundle.icon entry "${iconRel}" escapes ${tauriRoot}`);
+            continue;
+          }
+          if (!existsSync(iconPath)) {
+            violations.push(`tauri.conf.json bundle.icon references missing file "${iconRel}" (expected at ${iconPath})`);
+            continue;
+          }
+          const st = statSync(iconPath);
+          if (!st.isFile() || st.size <= 0) {
+            violations.push(`tauri.conf.json bundle.icon file "${iconRel}" is empty or not a regular file`);
+            continue;
+          }
+          const header = readFileSync(iconPath).subarray(0, 8);
+          const lower = iconRel.toLowerCase();
+          if (lower.endsWith('.png')) {
+            const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+            if (header.length < 8 || !header.equals(pngMagic)) {
+              violations.push(`tauri.conf.json bundle.icon "${iconRel}" does not have a valid PNG header`);
+              continue;
+            }
+          } else if (lower.endsWith('.icns')) {
+            if (header.subarray(0, 4).toString('ascii') !== 'icns') {
+              violations.push(`tauri.conf.json bundle.icon "${iconRel}" does not have a valid ICNS header`);
+              continue;
+            }
+          } else if (lower.endsWith('.ico')) {
+            if (header.length < 4 || header[0] !== 0 || header[1] !== 0 || header[2] !== 1 || header[3] !== 0) {
+              violations.push(`tauri.conf.json bundle.icon "${iconRel}" does not have a valid ICO header`);
+              continue;
+            }
+          }
+          verifiedIconCount += 1;
+        }
       }
     }
   }
@@ -259,7 +356,7 @@ function main(): void {
   }
 
   console.log(
-    `desktop-bundle:check OK (${verifiedAssetCount} index.html assets verified non-empty; main window visible=false; CSP hardened; ${ipcCommandCount}/${ipcCommandCount} build.rs IPC commands permitted in capabilities/default.json).`,
+    `desktop-bundle:check OK (${verifiedAssetCount} index.html assets verified non-empty; bundle active [${verifiedBundleTargets}] with ${verifiedIconCount} valid icons; main window visible=false; CSP hardened; ${ipcCommandCount}/${ipcCommandCount} build.rs IPC commands permitted in capabilities/default.json).`,
   );
 }
 

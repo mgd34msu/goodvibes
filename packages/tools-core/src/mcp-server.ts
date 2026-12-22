@@ -122,7 +122,7 @@ export class OperatorMcpServer {
 
   constructor(private readonly options: OperatorMcpServerOptions) {
     this.serverName = options.serverName ?? 'goodvibes-mcp-server';
-    this.serverVersion = options.serverVersion ?? '4.2.4';
+    this.serverVersion = options.serverVersion ?? '4.2.5';
     this.defaultSessionId = options.sessionId ?? 'mcp-server';
     for (const p of options.prompts ?? []) this.promptsByName.set(p.name, p);
     for (const r of options.resources ?? []) this.resourcesByUri.set(r.uri, r);

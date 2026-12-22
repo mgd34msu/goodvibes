@@ -166,7 +166,7 @@ export abstract class ClusterGroupStateBase {
     this.clock = opts.clock ?? createSystemClusterClock();
     this.secretStore = opts.secretStore ?? createEphemeralClusterSecretStore();
     this.graceWindowMs = opts.graceWindowMs;
-    this.version = opts.version ?? '4.2.4';
+    this.version = opts.version ?? '4.2.5';
     this.snapshotTransfers = new ConfigSnapshotTransfers(() => this.clock.now());
     this.ensureSchema();
     this.keyring = this.createPersistedKeyring();

@@ -51,6 +51,8 @@ export type CliCommand =
   | 'memory'
   | 'knowledge'
   | 'skills'
+  | 'trust'
+  | 'untrust'
   | 'hooks'
   | 'schedules'
   | 'workflows'
@@ -101,6 +103,8 @@ export const SUBCOMMAND_ALIASES: Readonly<Record<string, CliCommand>> = {
   memory: 'memory',
   knowledge: 'knowledge',
   skills: 'skills',
+  trust: 'trust',
+  untrust: 'untrust',
   hooks: 'hooks',
   schedules: 'schedules',
   workflows: 'workflows',
@@ -189,6 +193,7 @@ export interface ParsedCliArgs {
   readonly strict?: boolean | undefined;
   readonly readStdin?: boolean | undefined;
   readonly yes?: boolean | undefined;
+  readonly trust?: boolean | undefined;
   readonly helpTarget?: CliCommand | undefined;
   readonly parseError?: string | undefined;
 }
@@ -226,10 +231,22 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
     'goodvibes run|exec|-p "<prompt>" — Headless non-interactive turn execution',
     'Flags: --output text|json|stream-json|--json, --omit-accumulated, --timeout <dur>, --max-turns <n>, --max-budget-usd <usd>,',
     '       --schema <json|file>, --mode <mode>|--autonomy <level>|--just-vibes|--yolo, --answer-permissions[=allow|deny|stdin],',
-    '       --prompt-file <path|->, --continue|-r|--resume <id>|--fork, --driver <id>, --model <id>, --effort <lvl>,',
+    '       --prompt-file <path|->, --continue|-r|--resume <id>|--fork, --driver <id>, --model <id>, --effort <lvl>, --trust,',
     '       --intake-status|--intake-retry|--intake-resume|--intake-cancel,',
     '       --system-prompt <text>, --allowed-tools <csv>, --disallowed-tools <csv>, -c|--config k=v, --standalone',
     'Example: goodvibes run "Summarize git status" --output json --max-turns 5',
+  ].join('\n'),
+  trust: [
+    'goodvibes trust [path] — Trust a workspace folder once to activate its repo-local skills',
+    'Example: goodvibes trust .',
+  ].join('\n'),
+  untrust: [
+    'goodvibes untrust [path] — Mark a workspace folder as untrusted (keeps repo-local skills inactive)',
+    'Example: goodvibes untrust .',
+  ].join('\n'),
+  workflows: [
+    'goodvibes workflows [list|run <workflowId> [--wait]|runs] — Manage and execute multi-step workflows',
+    '  `workflows run <id>` starts asynchronously by default (`workflows.start`); pass `--wait` to block until completion.',
   ].join('\n'),
   fleet: [
     'goodvibes ps|fleet [list|inspect <id>|stop <id>|clean|wait <id>] — Inspect and manage active agents & harnesses',
@@ -359,6 +376,8 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
   let strict = false;
   let readStdin = false;
   let yes = false;
+  let trust = false;
+  let waitFlag = false;
   let modeFlagSource: string | undefined;
   const positional: string[] = [];
 
@@ -491,6 +510,14 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
         case '-y':
           assertNoValue();
           yes = true;
+          break;
+        case '--trust':
+          assertNoValue();
+          trust = true;
+          break;
+        case '--wait':
+          assertNoValue();
+          waitFlag = true;
           break;
         case '--json': assertNoValue(); output = 'json'; break;
         case '--print': assertNoValue(); printMode = true; break;
@@ -824,6 +851,14 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
   if (sshTarget && command !== 'tui') {
     return fail('--ssh is only valid for interactive TUI sessions');
   }
+  if (waitFlag) {
+    if (command !== 'workflows') {
+      return fail('Flag "--wait" is only valid with `goodvibes workflows run`');
+    }
+    if (!positional.includes('--wait')) {
+      positional.push('--wait');
+    }
+  }
   if (command !== 'run') {
     const runOnlyUsed = [
       maxTurns !== undefined ? '--max-turns' : null,
@@ -892,12 +927,13 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
     strict,
     readStdin,
     yes,
+    ...(trust ? { trust: true } : {}),
   };
 }
 
 export function generateShellCompletion(shell: string): string {
   const cmds = Object.keys(SUBCOMMAND_ALIASES).join(' ');
-  const flags = '--output --json --omit-accumulated --standalone --driver --model --effort --mode --autonomy --just-vibes --yolo --prompt --prompt-file --continue --resume --fork --max-turns --max-budget-usd --system-prompt --allowed-tools --disallowed-tools --schema --intake-status --intake-retry --intake-resume --intake-cancel --ssh --accessible --timeout --theme --no-color --no-alt-screen --inline --port --hostname --open --watch --wide --flat --sort --strict --stdin --all --quiet --verbose --help --version';
+  const flags = '--output --json --omit-accumulated --standalone --driver --model --effort --mode --autonomy --just-vibes --yolo --trust --wait --prompt --prompt-file --continue --resume --fork --max-turns --max-budget-usd --system-prompt --allowed-tools --disallowed-tools --schema --intake-status --intake-retry --intake-resume --intake-cancel --ssh --accessible --timeout --theme --no-color --no-alt-screen --inline --port --hostname --open --watch --wide --flat --sort --strict --stdin --all --quiet --verbose --help --version';
   if (shell === 'zsh') {
     return `#compdef goodvibes\n_goodvibes() {\n  local -a subcmds=(${cmds})\n  local -a opts=(${flags})\n  _arguments "1:command:(\${subcmds})" "*:arg:(\${opts})"\n}\ncompdef _goodvibes goodvibes\n`;
   }
@@ -960,7 +996,7 @@ export function formatCliHelpText(parsed: Pick<ParsedCliArgs, 'helpTarget' | 'su
     '  goodvibes remote [discover|pair] | pair | relay serve [--port 4880] | support-bundle [export [path]|inspect <path>] | open goodvibes://...',
     '  goodvibes db salvage [--db goodvibes|decisions] [--data-dir <dir>] Offline SQLite recovery (daemon stopped)',
     '  goodvibes backup <export|import|transfer> ...                      Encrypted portable home backups (.gvbackup)',
-    '  goodvibes memory | knowledge | skills | hooks | schedules | workflows | channels | tailscale | ssh | cluster | browser | ci',
+    '  goodvibes memory | knowledge | skills | trust [path] | untrust [path] | hooks | schedules | workflows | channels | tailscale | ssh | cluster | browser | ci',
     '  goodvibes import-v3 [--source <dir>] [--archive-v3] One-way read-only migration from v3 (optional archive to ~/.goodvibes/v3)',
     '  goodvibes completion <bash|zsh|fish>       Print shell completions',
     '',

@@ -74,4 +74,4 @@ export function placesOrder(element: { readonly name: string; readonly role?: st
 }
 
 export const ORDER_SUBMIT_REFUSAL_FIX =
-  'Read the checkout and run the governed payment flow (payments.verifyCheckout -> payments.windows.open -> payments.checkout.fillCard -> payments.checkout.submit); the daemon applies your spending limits, notifies you, and submits the order once.';
+  'Read the checkout and run the governed payment flow using the payment tools (payments_checkout_verify -> payments_window_open -> payments_window_fill_card -> payments_window_submit_order; daemon RPCs: payments.verifyCheckout -> payments.windows.open -> payments.checkout.fillCard -> payments.checkout.submit); the daemon applies your spending limits, notifies you, and submits the order once.';

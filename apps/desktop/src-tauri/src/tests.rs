@@ -989,6 +989,32 @@ fn verifies_desktop_bridge_and_tauri_csp_conformance() {
     );
     assert!(!csp.contains("img-src 'self' data: blob: https: http:;"), "CSP must not permit broad remote http: images");
 
+    // 1a. Bundle section enables packaged Linux & macOS install images with valid icon files
+    assert_eq!(
+        conf_json["bundle"]["active"],
+        serde_json::Value::Bool(true),
+        "tauri.conf.json bundle.active must be true"
+    );
+    let bundle_targets = conf_json["bundle"]["targets"]
+        .as_array()
+        .expect("bundle.targets array");
+    for required_target in ["appimage", "deb", "dmg"] {
+        assert!(
+            bundle_targets.iter().any(|t| t.as_str() == Some(required_target)),
+            "tauri.conf.json bundle.targets missing {required_target}"
+        );
+    }
+    let bundle_icons = conf_json["bundle"]["icon"]
+        .as_array()
+        .expect("bundle.icon array");
+    assert!(!bundle_icons.is_empty(), "bundle.icon must not be empty");
+    for icon in bundle_icons {
+        let rel = icon.as_str().expect("icon path string");
+        let meta = fs::metadata(manifest_dir.join(rel))
+            .unwrap_or_else(|e| panic!("bundle.icon {rel} must exist: {e}"));
+        assert!(meta.is_file() && meta.len() > 0, "bundle.icon {rel} must be a non-empty file");
+    }
+
     // 1b. Explicit Tauri v2 capability ACL manifest exists, scopes windows, and grants new daemon diagnostic commands
     let cap_raw = fs::read_to_string(manifest_dir.join("capabilities/default.json"))
         .expect("read capabilities/default.json");

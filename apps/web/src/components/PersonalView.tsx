@@ -28,6 +28,20 @@ export function PersonalView(props: {
 
   const [emails, setEmails] = useState<Array<{ id: string; fromAddr: string; subject: string; body: string }>>([]);
   const [emailAccounts, setEmailAccounts] = useState<Array<{ id: string; label: string; provider: string; emailAddress: string }>>([]);
+  const [emailExpectations, setEmailExpectations] = useState<Array<{
+    readonly id: string;
+    readonly label: string;
+    readonly fromPattern?: string | undefined;
+    readonly subjectPattern?: string | undefined;
+    readonly expiresAt: number;
+    readonly matchedEmailId?: string | undefined;
+    readonly matchedAt?: number | undefined;
+    readonly createdAt: number;
+  }>>([]);
+  const [expLabel, setExpLabel] = useState('');
+  const [expFromPattern, setExpFromPattern] = useState('');
+  const [expSubjectPattern, setExpSubjectPattern] = useState('');
+  const [expTtlHours, setExpTtlHours] = useState('72');
   const [selectedEmail, setSelectedEmail] = useState<{ id: string; fromAddr: string; toAddr?: string; subject: string; body: string; createdAt?: number } | null>(null);
   const [events, setEvents] = useState<Array<{
     readonly id: string;
@@ -82,6 +96,20 @@ export function PersonalView(props: {
   const [giftItem, setGiftItem] = useState('');
   const [giftPrice, setGiftPrice] = useState('');
   const [giftNotes, setGiftNotes] = useState('');
+  const [occasionPlans, setOccasionPlans] = useState<Array<{
+    readonly id: string;
+    readonly title: string;
+    readonly startIso: string;
+    readonly endIso?: string | undefined;
+    readonly destination?: string | undefined;
+    readonly notes?: string | undefined;
+    readonly createdAt: number;
+  }>>([]);
+  const [planTitle, setPlanTitle] = useState('');
+  const [planStartIso, setPlanStartIso] = useState('');
+  const [planEndIso, setPlanEndIso] = useState('');
+  const [planDestination, setPlanDestination] = useState('');
+  const [planNotes, setPlanNotes] = useState('');
   const [checkins, setCheckins] = useState<Array<{ id: string; mood?: string; note: string; createdAt: number }>>([]);
   const [cards, setCards] = useState<Array<{ id: string; label: string; last4: string; expMonth?: number; expYear?: number; spendLimitUsd: number }>>([]);
   const [cardVaultProfileId, setCardVaultProfileId] = useState('');
@@ -130,6 +158,17 @@ export function PersonalView(props: {
   const [ownerName, setOwnerName] = useState('');
   const [ownerEmail, setOwnerEmail] = useState('');
   const [ownerTz, setOwnerTz] = useState('');
+  const [ownerNotes, setOwnerNotes] = useState<Array<{
+    readonly id: string;
+    readonly section: 'preferences' | 'relationships' | 'routines' | 'work' | 'addresses' | 'general';
+    readonly text: string;
+    readonly disclosure: 'open' | 'closed';
+    readonly provenance?: string | undefined;
+    readonly createdAt: number;
+  }>>([]);
+  const [ownerNoteSection, setOwnerNoteSection] = useState<'preferences' | 'relationships' | 'routines' | 'work' | 'addresses' | 'general'>('preferences');
+  const [ownerNoteText, setOwnerNoteText] = useState('');
+  const [ownerNoteDisclosure, setOwnerNoteDisclosure] = useState<'auto' | 'open' | 'closed'>('auto');
   const [mailTo, setMailTo] = useState('');
   const [mailSubject, setMailSubject] = useState('');
   const [mailBody, setMailBody] = useState('');
@@ -234,6 +273,10 @@ export function PersonalView(props: {
       setConfirmAction(null);
       setEmails([]);
       setEmailAccounts([]);
+      setEmailExpectations([]);
+      setExpLabel('');
+      setExpFromPattern('');
+      setExpSubjectPattern('');
       setSelectedEmail(null);
       setEvents([]);
       setCalendarAccounts([]);
@@ -244,6 +287,12 @@ export function PersonalView(props: {
       setCalImportCalendarId('');
       setCalRsvpEmail('');
       setOccasions([]);
+      setOccasionPlans([]);
+      setPlanTitle('');
+      setPlanStartIso('');
+      setPlanEndIso('');
+      setPlanDestination('');
+      setPlanNotes('');
       setEditingOccId(null);
       setEditOccTitle('');
       setEditOccNotes('');
@@ -274,6 +323,8 @@ export function PersonalView(props: {
       setOwnerName('');
       setOwnerEmail('');
       setOwnerTz('');
+      setOwnerNotes([]);
+      setOwnerNoteText('');
       setPayCheckResult('');
     }
   }, [client]);
@@ -288,13 +339,15 @@ export function PersonalView(props: {
     setDisabledMod(null);
     try {
       if (targetTab === 'mail') {
-        const [res, accRes] = await Promise.all([
+        const [res, accRes, expRes] = await Promise.all([
           reqClient.call<{ messages: typeof emails }>('email.list', {}),
           reqClient.call<{ accounts: typeof emailAccounts }>('email.accounts.list', {}).catch(() => ({ accounts: [] })),
+          reqClient.call<{ expectations?: typeof emailExpectations }>('email.expectations.list', {}).catch(() => ({ expectations: [] })),
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setEmails(res.messages ?? []);
         setEmailAccounts(accRes.accounts ?? []);
+        setEmailExpectations(expRes.expectations ?? []);
       } else if (targetTab === 'calendar') {
         const fromIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
         const toIso = new Date(Date.now() + 365 * 86_400_000).toISOString();
@@ -308,9 +361,13 @@ export function PersonalView(props: {
         setCalendarAccounts(accRes.accounts ?? []);
         setCalendarSubs(subsRes.subscriptions ?? []);
       } else if (targetTab === 'occasions') {
-        const res = await reqClient.call<{ occasions: typeof occasions }>('occasions.list', {});
+        const [res, plansRes] = await Promise.all([
+          reqClient.call<{ occasions: typeof occasions }>('occasions.list', {}),
+          reqClient.call<{ plans?: typeof occasionPlans }>('occasions.plans.list', {}).catch(() => ({ plans: [] })),
+        ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setOccasions(res.occasions ?? []);
+        setOccasionPlans(plansRes.plans ?? []);
       } else if (targetTab === 'checkins') {
         const res = await reqClient.call<{ checkins: typeof checkins }>('checkins.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
@@ -330,11 +387,15 @@ export function PersonalView(props: {
         setPurchaseWindows(winRes.windows ?? []);
         setRuleProfileId((prev) => (prev && profiles.some((p) => p.id === prev) ? prev : (profiles[0]?.id ?? '')));
       } else if (targetTab === 'profile') {
-        const res = await reqClient.call<{ profile: { displayName?: string; email?: string; timezone?: string } | null }>('owner.get', {});
+        const [res, notesRes] = await Promise.all([
+          reqClient.call<{ profile: { displayName?: string; email?: string; timezone?: string } | null }>('owner.get', {}),
+          reqClient.call<{ notes?: typeof ownerNotes }>('owner.notes.list', {}).catch(() => ({ notes: [] })),
+        ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setOwnerName(res.profile?.displayName ?? '');
         setOwnerEmail(res.profile?.email ?? '');
         setOwnerTz(res.profile?.timezone ?? '');
+        setOwnerNotes(notesRes.notes ?? []);
       } else if (targetTab === 'home') {
         try {
           const res = await reqClient.call<{ states: typeof haStates }>('ha.states', {});
@@ -1015,6 +1076,80 @@ export function PersonalView(props: {
                     </button>
                   </div>
                 ))}
+                <div className="gv-section-label" data-testid="email-expectations-panel">Reply Expectations ({emailExpectations.length})</div>
+                <input
+                  className="gv-input"
+                  aria-label="Email expectation label"
+                  placeholder="Expectation label (e.g. Acme Order Receipt)"
+                  value={expLabel}
+                  onChange={(e) => setExpLabel(e.target.value)}
+                />
+                <div className="gv-row">
+                  <input
+                    className="gv-input"
+                    aria-label="Email expectation from pattern"
+                    placeholder="From pattern (e.g. acme.com)"
+                    value={expFromPattern}
+                    onChange={(e) => setExpFromPattern(e.target.value)}
+                  />
+                  <input
+                    className="gv-input"
+                    aria-label="Email expectation subject pattern"
+                    placeholder="Subject pattern (e.g. confirmation)"
+                    value={expSubjectPattern}
+                    onChange={(e) => setExpSubjectPattern(e.target.value)}
+                  />
+                </div>
+                <div className="gv-row">
+                  <input
+                    className="gv-input"
+                    type="number"
+                    min={1}
+                    style={{ width: 110 }}
+                    aria-label="Email expectation TTL hours"
+                    placeholder="TTL hours"
+                    value={expTtlHours}
+                    onChange={(e) => setExpTtlHours(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    disabled={!expLabel.trim() || (!expFromPattern.trim() && !expSubjectPattern.trim())}
+                    onClick={() => {
+                      const ttlHoursNum = Number(expTtlHours);
+                      const ttlMs = Number.isFinite(ttlHoursNum) && ttlHoursNum > 0
+                        ? Math.round(ttlHoursNum * 3_600_000)
+                        : undefined;
+                      void runGuardedMutation(
+                        (c) => c.call('email.expectations.add', {
+                          label: expLabel.trim(),
+                          ...(expFromPattern.trim() ? { fromPattern: expFromPattern.trim() } : {}),
+                          ...(expSubjectPattern.trim() ? { subjectPattern: expSubjectPattern.trim() } : {}),
+                          ...(ttlMs !== undefined ? { ttlMs } : {}),
+                        }),
+                        async () => {
+                          setExpLabel('');
+                          setExpFromPattern('');
+                          setExpSubjectPattern('');
+                          await loadTab('mail');
+                          onNotify('Added email reply expectation', 'success');
+                        },
+                      );
+                    }}
+                  >
+                    Add Expectation
+                  </button>
+                </div>
+                {emailExpectations.map((exp) => (
+                  <div key={exp.id} className="gv-row-between" style={{ fontSize: 12 }}>
+                    <span>
+                      <strong>{exp.label}</strong>
+                      {exp.fromPattern ? <span className="gv-muted"> · from: {exp.fromPattern}</span> : null}
+                      {exp.subjectPattern ? <span className="gv-muted"> · subject: {exp.subjectPattern}</span> : null}
+                    </span>
+                    <span className="gv-pill">{exp.matchedEmailId ? 'matched' : 'watching'}</span>
+                  </div>
+                ))}
               </div>
               <div className="gv-card">
                 <strong>Inbox ({emails.length})</strong>
@@ -1118,6 +1253,102 @@ export function PersonalView(props: {
                 >
                   Save Occasion
                 </button>
+
+                <div className="gv-section-label" data-testid="occasion-plans-panel">Plans / Travel ({occasionPlans.length})</div>
+                <input
+                  className="gv-input"
+                  aria-label="Plan title"
+                  placeholder="Trip / plan title (e.g. Kyoto Autumn Trip)"
+                  value={planTitle}
+                  onChange={(e) => setPlanTitle(e.target.value)}
+                />
+                <div className="gv-row">
+                  <input
+                    className="gv-input"
+                    type="date"
+                    aria-label="Plan start date"
+                    value={planStartIso}
+                    onChange={(e) => setPlanStartIso(e.target.value)}
+                  />
+                  <input
+                    className="gv-input"
+                    type="date"
+                    aria-label="Plan end date"
+                    value={planEndIso}
+                    onChange={(e) => setPlanEndIso(e.target.value)}
+                  />
+                </div>
+                <input
+                  className="gv-input"
+                  aria-label="Plan destination"
+                  placeholder="Destination (optional)"
+                  value={planDestination}
+                  onChange={(e) => setPlanDestination(e.target.value)}
+                />
+                <input
+                  className="gv-input"
+                  aria-label="Plan notes"
+                  placeholder="Travel notes (optional)"
+                  value={planNotes}
+                  onChange={(e) => setPlanNotes(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="gv-btn"
+                  disabled={!planTitle.trim() || !planStartIso.trim()}
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('occasions.plans.save', {
+                      title: planTitle.trim(),
+                      startIso: planStartIso.trim(),
+                      ...(planEndIso.trim() ? { endIso: planEndIso.trim() } : {}),
+                      ...(planDestination.trim() ? { destination: planDestination.trim() } : {}),
+                      ...(planNotes.trim() ? { notes: planNotes.trim() } : {}),
+                    }),
+                    async () => {
+                      setPlanTitle('');
+                      setPlanStartIso('');
+                      setPlanEndIso('');
+                      setPlanDestination('');
+                      setPlanNotes('');
+                      await loadTab('occasions');
+                      onNotify('Saved travel plan', 'success');
+                    },
+                  )}
+                >
+                  Save Plan
+                </button>
+                {occasionPlans.map((pl) => (
+                  <div key={pl.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <strong>{pl.title}</strong>
+                      <div className="gv-muted" style={{ fontSize: 11 }}>
+                        {pl.startIso.slice(0, 10)}{pl.endIso ? ` → ${pl.endIso.slice(0, 10)}` : ''}
+                        {pl.destination ? ` · ${pl.destination}` : ''}
+                        {pl.notes ? ` · ${pl.notes}` : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="gv-icon-btn"
+                      aria-label={`Delete plan ${pl.title}`}
+                      onClick={() => setConfirmAction({
+                        title: 'Delete Plan?',
+                        message: `Delete saved travel/event plan "${pl.title}"?`,
+                        confirmLabel: 'Delete Plan',
+                        danger: true,
+                        run: () => runGuardedMutation(
+                          (c) => c.call('occasions.plans.delete', { id: pl.id }),
+                          async () => {
+                            await loadTab('occasions');
+                            onNotify(`Deleted plan "${pl.title}"`, 'info');
+                          },
+                        ),
+                      })}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ))}
               </div>
               <div className="gv-card">
                 <strong>Dates ({occasions.length})</strong>
@@ -1901,26 +2132,130 @@ export function PersonalView(props: {
           )}
 
           {tab === 'profile' && (
-            <div className="gv-card" style={{ maxWidth: 520 }}>
-              <strong>Owner Profile (Local Only — Anonymized on Export)</strong>
-              <input className="gv-input" placeholder="Display Name (required)" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} />
-              <input className="gv-input" placeholder="Email" value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} />
-              <input className="gv-input" placeholder="Timezone (e.g. America/Chicago)" value={ownerTz} onChange={(e) => setOwnerTz(e.target.value)} />
-              <button
-                type="button"
-                className="gv-btn gv-btn-accent"
-                disabled={!ownerName.trim()}
-                onClick={() => void runGuardedMutation(
-                  (c) => c.call('owner.update', {
-                    displayName: ownerName.trim(),
-                    ...(ownerEmail.trim() ? { email: ownerEmail.trim() } : {}),
-                    ...(ownerTz.trim() ? { timezone: ownerTz.trim() } : {}),
-                  }),
-                  () => onNotify('Saved owner profile', 'success'),
+            <div className="gv-dest-grid">
+              <div className="gv-card">
+                <strong>Owner Profile (Local Only — Anonymized on Export)</strong>
+                <input className="gv-input" placeholder="Display Name (required)" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} />
+                <input className="gv-input" placeholder="Email" value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} />
+                <input className="gv-input" placeholder="Timezone (e.g. America/Chicago)" value={ownerTz} onChange={(e) => setOwnerTz(e.target.value)} />
+                <button
+                  type="button"
+                  className="gv-btn gv-btn-accent"
+                  disabled={!ownerName.trim()}
+                  onClick={() => void runGuardedMutation(
+                    (c) => c.call('owner.update', {
+                      displayName: ownerName.trim(),
+                      ...(ownerEmail.trim() ? { email: ownerEmail.trim() } : {}),
+                      ...(ownerTz.trim() ? { timezone: ownerTz.trim() } : {}),
+                    }),
+                    () => onNotify('Saved owner profile', 'success'),
+                  )}
+                >
+                  Save Owner Profile
+                </button>
+              </div>
+              <div className="gv-card" data-testid="owner-notes-panel">
+                <div className="gv-row-between">
+                  <strong>Owner Notes ({ownerNotes.length})</strong>
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    onClick={() => void runGuardedMutation(
+                      (c) => c.call<{ undoneId?: string | null }>('owner.undo', {}),
+                      async (res) => {
+                        await loadTab('profile');
+                        onNotify(
+                          res?.undoneId ? `Undid owner note ${res.undoneId}` : 'No owner notes to undo',
+                          res?.undoneId ? 'info' : 'info',
+                        );
+                      },
+                    )}
+                  >
+                    Undo Last Change
+                  </button>
+                </div>
+                <div className="gv-row" style={{ gap: 6 }}>
+                  <select
+                    className="gv-select"
+                    aria-label="Owner note section"
+                    value={ownerNoteSection}
+                    onChange={(e) => setOwnerNoteSection(e.target.value as typeof ownerNoteSection)}
+                  >
+                    <option value="preferences">preferences</option>
+                    <option value="work">work</option>
+                    <option value="routines">routines</option>
+                    <option value="relationships">relationships</option>
+                    <option value="addresses">addresses</option>
+                    <option value="general">general</option>
+                  </select>
+                  <select
+                    className="gv-select"
+                    aria-label="Owner note disclosure"
+                    value={ownerNoteDisclosure}
+                    onChange={(e) => setOwnerNoteDisclosure(e.target.value as typeof ownerNoteDisclosure)}
+                  >
+                    <option value="auto">disclosure: auto</option>
+                    <option value="open">open</option>
+                    <option value="closed">closed</option>
+                  </select>
+                </div>
+                <div className="gv-row" style={{ gap: 6 }}>
+                  <input
+                    className="gv-input"
+                    style={{ flex: 1 }}
+                    aria-label="Owner note text"
+                    placeholder="Add preference, routine, or private note..."
+                    value={ownerNoteText}
+                    onChange={(e) => setOwnerNoteText(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-accent"
+                    disabled={!ownerNoteText.trim()}
+                    onClick={() => void runGuardedMutation(
+                      (c) => c.call('owner.notes.add', {
+                        section: ownerNoteSection,
+                        text: ownerNoteText.trim(),
+                        ...(ownerNoteDisclosure !== 'auto' ? { disclosure: ownerNoteDisclosure } : {}),
+                      }),
+                      async () => {
+                        setOwnerNoteText('');
+                        await loadTab('profile');
+                        onNotify('Added owner note', 'success');
+                      },
+                    )}
+                  >
+                    Add Note
+                  </button>
+                </div>
+                {ownerNotes.length === 0 ? (
+                  <div className="gv-muted" style={{ fontSize: 12 }}>No owner notes saved yet.</div>
+                ) : (
+                  ownerNotes.map((n) => (
+                    <div key={n.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <span className="gv-pill">{n.section}</span>{' '}
+                        <span className="gv-pill">{n.disclosure}</span>{' '}
+                        <span>{n.text}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        aria-label={`Undo owner note ${n.id}`}
+                        onClick={() => void runGuardedMutation(
+                          (c) => c.call('owner.undo', { noteId: n.id }),
+                          async () => {
+                            await loadTab('profile');
+                            onNotify('Removed owner note', 'info');
+                          },
+                        )}
+                      >
+                        Undo
+                      </button>
+                    </div>
+                  ))
                 )}
-              >
-                Save Owner Profile
-              </button>
+              </div>
             </div>
           )}
         </>

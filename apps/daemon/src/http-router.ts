@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import { MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import type { createUniversalHttpMcpHandler } from '@goodvibes/tools-core';
@@ -489,7 +490,13 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       })();
     }
     if (url.pathname === '/health') {
-      return withCors(Response.json({ ok: true, version: DAEMON_VERSION, cursor: sink.getCurrentSeq() }));
+      return withCors(Response.json({
+        ok: true,
+        version: DAEMON_VERSION,
+        cursor: sink.getCurrentSeq(),
+        protocolVersion: PROTOCOL_VERSION,
+        minClientProtocolVersion: MIN_COMPATIBLE_PROTOCOL_VERSION,
+      }));
     }
     if (url.pathname === '/api/ws-ticket' && req.method === 'POST') {
       return authRoutes.handleWsTicket(req, httpCtx, helpers);

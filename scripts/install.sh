@@ -195,8 +195,35 @@ if [ -d "${STAGE_DIR}/web-dist" ] && [ ! -L "${STAGE_DIR}/web-dist" ]; then
   fi
 fi
 
+SDK_INSTALLED=0
+if [ -d "${STAGE_DIR}/sdk" ] && [ ! -L "${STAGE_DIR}/sdk" ]; then
+  SDK_DEST="${INSTALL_DIR}/sdk"
+  SDK_NEW="${INSTALL_DIR}/sdk.new.$$"
+  SDK_OLD="${INSTALL_DIR}/sdk.old.$$"
+  rm -rf "$SDK_NEW" "$SDK_OLD"
+  cp -R "${STAGE_DIR}/sdk" "$SDK_NEW"
+  if [ -e "$SDK_DEST" ] || [ -L "$SDK_DEST" ]; then
+    mv "$SDK_DEST" "$SDK_OLD"
+  fi
+  if mv "$SDK_NEW" "$SDK_DEST"; then
+    SDK_NEW=""
+    rm -rf "$SDK_OLD"
+    SDK_INSTALLED=1
+  else
+    if [ -e "$SDK_OLD" ] || [ -L "$SDK_OLD" ]; then
+      mv "$SDK_OLD" "$SDK_DEST" || true
+    fi
+    rm -rf "$SDK_NEW"
+    SDK_NEW=""
+    echo "Failed to install plugin SDK into ${SDK_DEST}" >&2
+    exit 1
+  fi
+fi
+
 SHORT_SHA="$(printf '%.16s' "$ACTUAL_SHA")"
-if [ "$WEB_DIST_INSTALLED" -eq 1 ]; then
+if [ "$WEB_DIST_INSTALLED" -eq 1 ] && [ "$SDK_INSTALLED" -eq 1 ]; then
+  echo "Installed ${INSTALLED_COUNT} GoodVibes v4 executable(s) into ${BIN_DIR}, web-dist into ${INSTALL_DIR}/web-dist, and plugin SDK into ${INSTALL_DIR}/sdk (verified SHA-256: ${SHORT_SHA}...)."
+elif [ "$WEB_DIST_INSTALLED" -eq 1 ]; then
   echo "Installed ${INSTALLED_COUNT} GoodVibes v4 executable(s) into ${BIN_DIR} and web-dist into ${INSTALL_DIR}/web-dist (verified SHA-256: ${SHORT_SHA}...)."
 else
   echo "Installed ${INSTALLED_COUNT} GoodVibes v4 executable(s) into ${BIN_DIR} (verified SHA-256: ${SHORT_SHA}...)."

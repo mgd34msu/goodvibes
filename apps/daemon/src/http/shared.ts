@@ -111,6 +111,62 @@ export function authorizeModuleHttpRouteDeviceScopes(
   return null;
 }
 
+export type StepUpScope = 'off' | 'relay' | 'all-remote';
+
+/**
+ * Resolve the effective 3-way passkey step-up scope (`off` | `relay` | `all-remote`).
+ * - If `remote.stepUpScope` is explicitly configured to one of the 3 valid values, it wins
+ *   (including `'off'`, even if legacy `remote.requireStepUpForMutations` was previously `true`).
+ * - Backward compatibility: if `remote.stepUpScope` is unset and `remote.requireStepUpForMutations === true`,
+ *   treats the effective scope as `'relay'`; otherwise defaults to `'off'`.
+ */
+export function resolveEffectiveStepUpScope(sink: {
+  getSetting<T>(key: string, fallback: T): T;
+}): StepUpScope {
+  const rawScope = sink.getSetting<unknown>('remote.stepUpScope', undefined);
+  if (rawScope === 'off' || rawScope === 'relay' || rawScope === 'all-remote') {
+    return rawScope;
+  }
+  const legacyRequire = sink.getSetting<unknown>('remote.requireStepUpForMutations', false);
+  return legacyRequire === true ? 'relay' : 'off';
+}
+
+export function shouldRequireStepUpForTransport(
+  scope: StepUpScope,
+  transport: { readonly isRelayed: boolean; readonly isRemoteNonLoopback: boolean },
+): boolean {
+  if (scope === 'off') return false;
+  if (scope === 'relay') return transport.isRelayed;
+  return transport.isRelayed || transport.isRemoteNonLoopback;
+}
+
+const remoteNonLoopbackWsData = new WeakSet<object>();
+
+export function markWsDataRemoteNonLoopback(wsData: object): void {
+  remoteNonLoopbackWsData.add(wsData);
+}
+
+export function isWsDataRemoteNonLoopback(wsData: {
+  readonly isRelayed?: boolean | undefined;
+  readonly transport?: RequestTransportKind | undefined;
+  readonly allowedOrigin?: string | undefined;
+}): boolean {
+  if (wsData.isRelayed === true) return true;
+  if (remoteNonLoopbackWsData.has(wsData)) return true;
+  if (wsData.transport === 'remote-unpaired') return true;
+  if (wsData.allowedOrigin) {
+    try {
+      const hostName = new URL(wsData.allowedOrigin).hostname;
+      if (hostName && !isLoopbackHostName(hostName) && hostName !== 'tauri.localhost') {
+        return true;
+      }
+    } catch {
+      // ignore unparseable origin
+    }
+  }
+  return false;
+}
+
 export interface StepUpDenial {
   readonly ok: false;
   readonly code: string;
@@ -138,12 +194,14 @@ export interface HttpRequestHelpers {
   readonly reqOrigin: string | null;
   readonly allowedCorsOrigin: string | null;
   readonly isRelayedContext: boolean;
+  readonly isRemoteNonLoopback: boolean;
   readonly isHttpsRequest: boolean;
   readonly originCheckOpts: OriginCheckOptions;
   readonly withCors: (resp: Response) => Response;
   readonly resolveClientIp: () => string;
   readonly isAllowedForRequest: (authViaCookie: boolean, allowSameOriginGet?: boolean) => boolean;
   readonly classifyRequestTransport: (authRes: { readonly principal: AuthPrincipal; readonly viaCookie: boolean }) => RequestTransportKind;
+  readonly shouldRequireStepUp: (isRelayed: boolean) => boolean;
   readonly evaluateHttpRouteStepUp: (input: {
     readonly principal: AuthPrincipal;
     readonly bindingMethod: string;
@@ -151,6 +209,7 @@ export interface HttpRequestHelpers {
     readonly assertionHeader: string | undefined;
     readonly validatedOrigin: string | null;
     readonly boundPort: number;
+    readonly isRelayed?: boolean | undefined;
   }) => Promise<StepUpDenial | null>;
   readonly evaluateDaemonStepUp: (input: {
     readonly principal: AuthPrincipal;
@@ -161,6 +220,7 @@ export interface HttpRequestHelpers {
     readonly assertionHeader: string | undefined;
     readonly validatedOrigin: string | null;
     readonly boundPort: number;
+    readonly isRelayed?: boolean | undefined;
   }) => Promise<StepUpDenial | null>;
 }
 
@@ -218,6 +278,21 @@ export function createHttpRequestHelpers(
     : [];
   const trustProxy = sink.getSetting<unknown>('remote.trustProxy', false) === true;
   const isRelayedContext = requestRelayedStorage.getStore() === true;
+  const hasRemoteProxyHeader =
+    FORWARDING_HEADERS.some((h) => req.headers.has(h))
+    || req.headers.has('cf-connecting-ip')
+    || req.headers.has('cf-access-jwt-assertion')
+    || req.headers.has('cf-ray')
+    || req.headers.has('tailscale-user-login');
+  const reqHostHeader = req.headers.get('host');
+  const reqIsLoopbackHost = reqHostHeader === null ? true : isLoopbackHostName(parseHostHeaderHostname(reqHostHeader));
+  const isDirectLoopback =
+    !isRelayedContext
+    && !hasRelayedHeader(req.headers)
+    && isLoopbackAddress(httpCtx.remoteAddress)
+    && !hasRemoteProxyHeader
+    && reqIsLoopbackHost;
+  const isRemoteNonLoopback = !isDirectLoopback;
   const isHttpsRequest =
     url.protocol === 'https:'
     || (trustProxy && !isRelayedContext && req.headers.get('x-forwarded-proto')?.trim().toLowerCase() === 'https');
@@ -305,25 +380,40 @@ export function createHttpRequestHelpers(
     return authRes.viaCookie || Boolean(req.headers.get('origin')) ? 'local-webui' : 'local-cli';
   };
 
+  const shouldRequireStepUp = (isRelayed: boolean): boolean => {
+    let scope: StepUpScope = 'off';
+    try {
+      scope = resolveEffectiveStepUpScope(sink);
+    } catch {
+      if (live.daemonStopped || sink.isClosed()) {
+        return false;
+      }
+      scope = 'all-remote';
+    }
+    return shouldRequireStepUpForTransport(scope, { isRelayed, isRemoteNonLoopback });
+  };
+
   const evaluateHttpRouteStepUp: HttpRequestHelpers['evaluateHttpRouteStepUp'] = async (input) => {
     if (live.daemonStopped || sink.isClosed()) {
       return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
     }
-    let stepUpRequired = false;
+    const effectiveIsRelayed = input.isRelayed ?? (isRelayedContext || hasRelayedHeader(req.headers));
+    let scope: StepUpScope = 'off';
     try {
-      stepUpRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+      scope = resolveEffectiveStepUpScope(sink);
     } catch {
       if (live.daemonStopped || sink.isClosed()) {
         return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
       }
-      stepUpRequired = true;
+      scope = 'all-remote';
     }
-    if (!stepUpRequired) {
+    if (!shouldRequireStepUpForTransport(scope, { isRelayed: effectiveIsRelayed, isRemoteNonLoopback })) {
       return null;
     }
     if (!isMutatingMethod(input.bindingMethod)) {
       return null;
     }
+    const transportLabel = effectiveIsRelayed ? 'relayed mutations' : 'remote mutations';
     if (!live.remoteAccessService) {
       const guidance = describeStepUpRefusal('no-credentials-registered');
       return {
@@ -332,7 +422,7 @@ export function createHttpRequestHelpers(
         refusalCode: 'no-credentials-registered',
         nextAction: guidance.nextAction,
         next: guidance.next,
-        message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
+        message: `Step-up is required for ${transportLabel}, but mod-remote-access is disabled.`,
         status: 428,
       };
     }
@@ -343,11 +433,12 @@ export function createHttpRequestHelpers(
         : input.principal.kind === 'device'
           ? input.principal.deviceId
           : toPrincipalKey(input.principal);
-    const activeRid = live.relayReachabilityController?.rendezvousId ?? undefined;
+    const activeRid = effectiveIsRelayed ? (live.relayReachabilityController?.rendezvousId ?? undefined) : undefined;
     let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
     try {
       decision = await live.remoteAccessService.stepUp.evaluateStepUp({
-        viaRelay: true,
+        viaRelay: effectiveIsRelayed,
+        remoteTransport: !effectiveIsRelayed && isRemoteNonLoopback,
         mutating: true,
         requireStepUp: true,
         binding: {
@@ -391,7 +482,10 @@ export function createHttpRequestHelpers(
       if (live.daemonStopped || sink.isClosed()) {
         return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
       }
-      stillRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+      stillRequired = shouldRequireStepUpForTransport(resolveEffectiveStepUpScope(sink), {
+        isRelayed: effectiveIsRelayed,
+        isRemoteNonLoopback,
+      });
     } catch {
       if (live.daemonStopped || sink.isClosed()) {
         return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
@@ -404,20 +498,22 @@ export function createHttpRequestHelpers(
         code: 'STEP_UP_REQUIRED',
         refusalCode: 'no-credentials-registered',
         ...describeStepUpRefusal('no-credentials-registered'),
-        message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
+        message: `Step-up is required for ${transportLabel}, but mod-remote-access is disabled.`,
         status: 428,
       };
     }
-    const postRid = live.relayReachabilityController?.rendezvousId ?? undefined;
-    if (postRid !== activeRid) {
-      return {
-        ok: false,
-        code: 'STEP_UP_REQUIRED',
-        refusalCode: 'binding-mismatch',
-        ...describeStepUpRefusal('binding-mismatch'),
-        message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
-        status: 428,
-      };
+    if (effectiveIsRelayed) {
+      const postRid = live.relayReachabilityController?.rendezvousId ?? undefined;
+      if (postRid !== activeRid) {
+        return {
+          ok: false,
+          code: 'STEP_UP_REQUIRED',
+          refusalCode: 'binding-mismatch',
+          ...describeStepUpRefusal('binding-mismatch'),
+          message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
+          status: 428,
+        };
+      }
     }
     return null;
   };
@@ -426,19 +522,20 @@ export function createHttpRequestHelpers(
     if (live.daemonStopped || sink.isClosed()) {
       return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
     }
-    let stepUpRequired = false;
+    const effectiveIsRelayed = input.isRelayed ?? (isRelayedContext || hasRelayedHeader(req.headers));
+    let scope: StepUpScope = 'off';
     try {
-      stepUpRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+      scope = resolveEffectiveStepUpScope(sink);
     } catch {
       if (live.daemonStopped || sink.isClosed()) {
         return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
       }
-      stepUpRequired = true;
+      scope = 'all-remote';
     }
-    if (!stepUpRequired) {
+    if (!shouldRequireStepUpForTransport(scope, { isRelayed: effectiveIsRelayed, isRemoteNonLoopback })) {
       return null;
     }
-    // Bootstrap exemption: allow relayed callers to mint a step-up challenge without deadlock
+    // Bootstrap exemption: allow remote callers to mint a step-up challenge without deadlock
     if (input.methodName === 'stepup.challenge.mint') {
       return null;
     }
@@ -453,6 +550,7 @@ export function createHttpRequestHelpers(
     if (authzDenied) {
       return { ok: false, code: 'FORBIDDEN', message: authzDenied, status: 403 };
     }
+    const transportLabel = effectiveIsRelayed ? 'relayed mutations' : 'remote mutations';
     if (!live.remoteAccessService) {
       const guidance = describeStepUpRefusal('no-credentials-registered');
       return {
@@ -461,7 +559,7 @@ export function createHttpRequestHelpers(
         refusalCode: 'no-credentials-registered',
         nextAction: guidance.nextAction,
         next: guidance.next,
-        message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
+        message: `Step-up is required for ${transportLabel}, but mod-remote-access is disabled.`,
         status: 428,
       };
     }
@@ -478,11 +576,12 @@ export function createHttpRequestHelpers(
         : input.principal.kind === 'device'
           ? input.principal.deviceId
           : toPrincipalKey(input.principal);
-    const activeRid = live.relayReachabilityController?.rendezvousId ?? undefined;
+    const activeRid = effectiveIsRelayed ? (live.relayReachabilityController?.rendezvousId ?? undefined) : undefined;
     let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
     try {
       decision = await live.remoteAccessService.stepUp.evaluateStepUp({
-        viaRelay: true,
+        viaRelay: effectiveIsRelayed,
+        remoteTransport: !effectiveIsRelayed && isRemoteNonLoopback,
         methodFacts: { riskClass },
         requireStepUp: true,
         binding: {
@@ -527,7 +626,10 @@ export function createHttpRequestHelpers(
       if (live.daemonStopped || sink.isClosed()) {
         return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
       }
-      stillRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+      stillRequired = shouldRequireStepUpForTransport(resolveEffectiveStepUpScope(sink), {
+        isRelayed: effectiveIsRelayed,
+        isRemoteNonLoopback,
+      });
     } catch {
       if (live.daemonStopped || sink.isClosed()) {
         return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
@@ -540,20 +642,22 @@ export function createHttpRequestHelpers(
         code: 'STEP_UP_REQUIRED',
         refusalCode: 'no-credentials-registered',
         ...describeStepUpRefusal('no-credentials-registered'),
-        message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
+        message: `Step-up is required for ${transportLabel}, but mod-remote-access is disabled.`,
         status: 428,
       };
     }
-    const postRid = live.relayReachabilityController?.rendezvousId ?? undefined;
-    if (postRid !== activeRid) {
-      return {
-        ok: false,
-        code: 'STEP_UP_REQUIRED',
-        refusalCode: 'binding-mismatch',
-        ...describeStepUpRefusal('binding-mismatch'),
-        message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
-        status: 428,
-      };
+    if (effectiveIsRelayed) {
+      const postRid = live.relayReachabilityController?.rendezvousId ?? undefined;
+      if (postRid !== activeRid) {
+        return {
+          ok: false,
+          code: 'STEP_UP_REQUIRED',
+          refusalCode: 'binding-mismatch',
+          ...describeStepUpRefusal('binding-mismatch'),
+          message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
+          status: 428,
+        };
+      }
     }
     return null;
   };
@@ -563,12 +667,14 @@ export function createHttpRequestHelpers(
     reqOrigin,
     allowedCorsOrigin,
     isRelayedContext,
+    isRemoteNonLoopback,
     isHttpsRequest,
     originCheckOpts,
     withCors,
     resolveClientIp,
     isAllowedForRequest,
     classifyRequestTransport,
+    shouldRequireStepUp,
     evaluateHttpRouteStepUp,
     evaluateDaemonStepUp,
   };

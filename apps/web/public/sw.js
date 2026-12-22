@@ -472,7 +472,7 @@ function linkForNotification(data, action) {
   }
   if (safeData.kind === 'approval') return '#/work';
 
-  if (safeData.kind === 'needs-input' || safeData.kind === 'completion') {
+  if (safeData.kind === 'needs-input' || safeData.kind === 'completion' || safeData.kind === 'failure') {
     if (typeof safeData.nodeId === 'string' && safeData.nodeId.length > 0) {
       const nodePart = 'fleetNode=' + encodeURIComponent(safeData.nodeId);
       const sessionPart =
@@ -548,11 +548,15 @@ self.addEventListener('push', (event) => {
       ? `needs-input-${data.nodeId}`
       : hasNode && data.kind === 'completion'
         ? `completion-${data.nodeId}`
-        : hasSession && data.kind === 'completion'
-          ? `completion-${data.sessionId}`
-          : hasSession && data.kind === 'needs-input'
-            ? `needs-input-${data.sessionId}`
-            : undefined;
+        : hasNode && data.kind === 'failure'
+          ? `failure-${data.nodeId}`
+          : hasSession && data.kind === 'completion'
+            ? `completion-${data.sessionId}`
+            : hasSession && data.kind === 'failure'
+              ? `failure-${data.sessionId}`
+              : hasSession && data.kind === 'needs-input'
+                ? `needs-input-${data.sessionId}`
+                : undefined;
   const escalated = data.escalated === true && tag !== undefined;
 
   const basePath = getScopeBasePath();

@@ -283,11 +283,14 @@ export function PlacesView(props: {
     enabled: boolean;
     projectId?: string | undefined;
     listenerActive?: boolean | undefined;
+    allowedSenderIds?: readonly string[] | undefined;
+    quarantineNonOwner?: boolean | undefined;
   }>>([]);
   const [channelDlq, setChannelDlq] = useState<ChannelDlqItemView[]>([]);
   const [telegramReviews, setTelegramReviews] = useState<TelegramQuarantineReviewView[]>([]);
   const [tgQuarantineUnknown, setTgQuarantineUnknown] = useState(true);
   const [tgAllowedSenders, setTgAllowedSenders] = useState('');
+  const [channelAllowedSendersById, setChannelAllowedSendersById] = useState<Record<string, string>>({});
   const [channelListenerBusyId, setChannelListenerBusyId] = useState<string | null>(null);
   const [chKind, setChKind] = useState<'webhook' | 'slack' | 'discord' | 'telegram' | 'whatsapp' | 'ntfy' | 'homeassistant' | 'matrix' | 'teams' | 'mattermost' | 'irc'>('webhook');
   const [chLabel, setChLabel] = useState('');
@@ -320,6 +323,8 @@ export function PlacesView(props: {
   const [passkeyCount, setPasskeyCount] = useState<number | null>(null);
   const [passkeyLabel, setPasskeyLabel] = useState('');
   const [registeringPasskey, setRegisteringPasskey] = useState(false);
+  const [stepUpScope, setStepUpScope] = useState<'off' | 'relay' | 'all-remote'>('off');
+  const [stepUpScopeBusy, setStepUpScopeBusy] = useState(false);
   const [companionTokens, setCompanionTokens] = useState<CompanionTokenView[]>([]);
   const [companionSurface, setCompanionSurface] = useState('cli');
   const [companionPeerId, setCompanionPeerId] = useState('');
@@ -339,7 +344,7 @@ export function PlacesView(props: {
   const [createdGroupJoinKey, setCreatedGroupJoinKey] = useState('');
   const [admitNodeId, setAdmitNodeId] = useState('');
   const [admitLabel, setAdmitLabel] = useState('');
-  const [admitVersion, setAdmitVersion] = useState('4.2.4');
+  const [admitVersion, setAdmitVersion] = useState('4.2.5');
   const [admitPubKeysJson, setAdmitPubKeysJson] = useState('');
   const [admitJoinKey, setAdmitJoinKey] = useState('');
   const [admittedBundleJson, setAdmittedBundleJson] = useState('');
@@ -498,6 +503,7 @@ export function PlacesView(props: {
       setChannels([]);
       setChannelDlq([]);
       setTelegramReviews([]);
+      setChannelAllowedSendersById({});
       setChannelListenerBusyId(null);
       setChProjectId('');
       setPairingBaseOrigin(getDefaultPairingOrigin(client));
@@ -513,6 +519,8 @@ export function PlacesView(props: {
       setPasskeyCount(null);
       setPasskeyLabel('');
       setRegisteringPasskey(false);
+      setStepUpScope('off');
+      setStepUpScopeBusy(false);
       setCompanionTokens([]);
       setMintedCompanionToken('');
       setApnsPrivateKeyPem('');
@@ -572,7 +580,27 @@ export function PlacesView(props: {
           reqClient.call<{ reviews?: TelegramQuarantineReviewView[] }>('channels.delegated.list', { state: 'pending' }).catch(() => ({ reviews: [] })),
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setChannels(res.profiles ?? []);
+        const profiles = res.profiles ?? [];
+        setChannels(profiles);
+        const nextAllowedById: Record<string, string> = {};
+        let firstTelegram: (typeof profiles)[number] | undefined;
+        for (const p of profiles) {
+          if (Array.isArray(p.allowedSenderIds) && p.allowedSenderIds.length > 0) {
+            nextAllowedById[p.id] = p.allowedSenderIds.join(', ');
+          }
+          if (!firstTelegram && p.kind === 'telegram') {
+            firstTelegram = p;
+          }
+        }
+        setChannelAllowedSendersById(nextAllowedById);
+        if (firstTelegram) {
+          if (typeof firstTelegram.quarantineNonOwner === 'boolean') {
+            setTgQuarantineUnknown(firstTelegram.quarantineNonOwner);
+          }
+          if (Array.isArray(firstTelegram.allowedSenderIds)) {
+            setTgAllowedSenders(firstTelegram.allowedSenderIds.join(', '));
+          }
+        }
         setChannelDlq(Array.isArray(dlqRes?.items) ? dlqRes.items : []);
         setTelegramReviews(Array.isArray(reviewsRes?.reviews) ? reviewsRes.reviews : []);
       } else if (targetTab === 'infra') {
@@ -637,12 +665,14 @@ export function PlacesView(props: {
         }
 
         if (targetTab === 'remote') {
-          const [relayRes, codesRes, credsRes, routesRes, companionRes] = await Promise.all([
+          const [relayRes, codesRes, credsRes, routesRes, companionRes, scopeRes, legacyStepUpRes] = await Promise.all([
             reqClient.call<NonNullable<typeof relayStatus>>('relay.reachability.status', {}).catch(() => null),
             reqClient.call<{ codes?: typeof relayCodes }>('relay.codes.list', {}).catch(() => null),
             reqClient.call<{ credentials?: readonly PasskeyCredentialView[] }>('stepup.credentials.list', {}).catch(() => null),
             fetchClusterNodeRoutes(reqClient).catch(() => ({ available: false, source: 'disabled' as const, routes: [] })),
             reqClient.call<{ tokens?: readonly CompanionTokenView[] }>('pairing.companion.list', {}).catch(() => null),
+            reqClient.call<{ value?: unknown }>('settings.get', { key: 'remote.stepUpScope' }).catch(() => ({ value: undefined })),
+            reqClient.call<{ value?: unknown }>('settings.get', { key: 'remote.requireStepUpForMutations' }).catch(() => ({ value: undefined })),
           ]);
           if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
           setRelayStatus(relayRes);
@@ -653,6 +683,14 @@ export function PlacesView(props: {
           const nextCreds = Array.isArray(credsRes?.credentials) ? [...credsRes.credentials] : [];
           setPasskeys(nextCreds);
           setPasskeyCount(Array.isArray(credsRes?.credentials) ? nextCreds.length : null);
+          const rawScope = scopeRes?.value;
+          if (rawScope === 'off' || rawScope === 'relay' || rawScope === 'all-remote') {
+            setStepUpScope(rawScope);
+          } else if (legacyStepUpRes?.value === true) {
+            setStepUpScope('relay');
+          } else {
+            setStepUpScope('off');
+          }
           setCompanionTokens(Array.isArray(companionRes?.tokens) ? [...companionRes.tokens] : []);
           setClusterRoutes(routesRes.routes);
           setClusterRoutesAvailable(routesRes.available);
@@ -1156,13 +1194,34 @@ export function PlacesView(props: {
                     <div className="gv-muted" style={{ fontSize: 12 }}>No channels configured yet.</div>
                   ) : channels.map((c) => {
                     const listenerMethods = getListenerMethods(c);
+                    const supportsSenderAllowlist =
+                      Boolean(listenerMethods) && (c.kind === 'telegram' || c.kind === 'slack' || c.kind === 'discord');
+                    const channelAllowedDraft = channelAllowedSendersById[c.id] ?? (c.allowedSenderIds ?? []).join(', ');
                     return (
-                    <div key={c.id} className="gv-row-between" style={{ gap: 8 }}>
-                      <div style={{ minWidth: 0 }}>
+                    <div key={c.id} className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start' }}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
                         <strong>{c.label}</strong> ({c.kind})
                         {c.projectId && <span className="gv-pill" style={{ marginLeft: 6 }}>project: {c.projectId}</span>}
                         {c.listenerActive && <span className="gv-pill gv-pill-ok" style={{ marginLeft: 6 }}>listening</span>}
+                        {c.kind === 'telegram' && c.quarantineNonOwner && (
+                          <span className="gv-pill gv-pill-warn" style={{ marginLeft: 6 }}>quarantine non-owner</span>
+                        )}
                         <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{c.target}</div>
+                        {supportsSenderAllowlist && (
+                          <input
+                            className="gv-input gv-mono"
+                            style={{ marginTop: 4, fontSize: 11, width: '100%' }}
+                            aria-label={`Allowed sender IDs for ${c.label}`}
+                            data-testid={`channel-allowed-senders-${c.id}`}
+                            placeholder="Allowed sender IDs (comma-separated, persisted across restarts)"
+                            value={channelAllowedDraft}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setChannelAllowedSendersById((prev) => ({ ...prev, [c.id]: nextVal }));
+                              if (c.kind === 'telegram') setTgAllowedSenders(nextVal);
+                            }}
+                          />
+                        )}
                       </div>
                       <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
                         {listenerMethods && c.enabled && (
@@ -1177,7 +1236,10 @@ export function PlacesView(props: {
                               const stopping = c.listenerActive === true;
                               setChannelListenerBusyId(c.id);
                               try {
-                                const parsedAllowed = tgAllowedSenders
+                                const rawAllowedText = supportsSenderAllowlist
+                                  ? (channelAllowedSendersById[c.id] ?? (c.kind === 'telegram' ? tgAllowedSenders : (c.allowedSenderIds ?? []).join(', ')))
+                                  : '';
+                                const parsedAllowed = rawAllowedText
                                   .split(/[,\s]+/)
                                   .map((s) => s.trim())
                                   .filter((s) => s.length > 0);
@@ -1186,7 +1248,12 @@ export function PlacesView(props: {
                                   ...(!stopping && c.kind === 'telegram'
                                     ? {
                                         quarantineNonOwner: tgQuarantineUnknown,
-                                        ...(parsedAllowed.length > 0 ? { allowedSenderIds: parsedAllowed } : {}),
+                                        allowedSenderIds: parsedAllowed,
+                                      }
+                                    : {}),
+                                  ...(!stopping && (c.kind === 'slack' || c.kind === 'discord')
+                                    ? {
+                                        allowedSenderIds: parsedAllowed,
                                       }
                                     : {}),
                                 };
@@ -1290,7 +1357,17 @@ export function PlacesView(props: {
                     aria-label="Allowed Telegram sender IDs"
                     placeholder="Optional allowed Telegram sender IDs (comma-separated)"
                     value={tgAllowedSenders}
-                    onChange={(e) => setTgAllowedSenders(e.target.value)}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      setTgAllowedSenders(nextVal);
+                      setChannelAllowedSendersById((prev) => {
+                        const updated = { ...prev };
+                        for (const ch of channels) {
+                          if (ch.kind === 'telegram') updated[ch.id] = nextVal;
+                        }
+                        return updated;
+                      });
+                    }}
                   />
                 </div>
                 {telegramReviews.length === 0 ? (
@@ -1753,8 +1830,46 @@ export function PlacesView(props: {
 
                 <div className="gv-section-label">Step-Up Passkeys (WebAuthn)</div>
                 <div className="gv-muted" style={{ fontSize: 11 }}>
-                  Register a local passkey before enabling <code>remote.requireStepUpForMutations</code>.
+                  Register a local passkey before enabling passkey step-up (<code>remote.stepUpScope</code> / <code>remote.requireStepUpForMutations</code>).
                 </div>
+                <label className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
+                  <span>Passkey Step-Up Scope</span>
+                  <select
+                    aria-label="Passkey step-up scope"
+                    data-testid="stepup-scope-select"
+                    className="gv-select"
+                    disabled={!client || stepUpScopeBusy}
+                    value={stepUpScope}
+                    onChange={async (e) => {
+                      const nextScope = e.target.value as 'off' | 'relay' | 'all-remote';
+                      const reqClient = client;
+                      if (!reqClient || stepUpScopeBusy) return;
+                      const reqHostGen = hostGenRef.current;
+                      setStepUpScopeBusy(true);
+                      try {
+                        if (nextScope === 'off') {
+                          await callWithStepUp('settings.set', { key: 'remote.stepUpScope', value: 'off' });
+                          await callWithStepUp('settings.set', { key: 'remote.requireStepUpForMutations', value: false });
+                        } else {
+                          // Enforce daemon lockout guard (requires at least 1 active passkey) BEFORE writing scope
+                          await callWithStepUp('settings.set', { key: 'remote.requireStepUpForMutations', value: true });
+                          await callWithStepUp('settings.set', { key: 'remote.stepUpScope', value: nextScope });
+                        }
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        setStepUpScope(nextScope);
+                        onNotify(`Passkey step-up scope set to "${nextScope}"`, 'success');
+                      } catch (err) {
+                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                      } finally {
+                        if (isCurrentHost(reqClient, reqHostGen)) setStepUpScopeBusy(false);
+                      }
+                    }}
+                  >
+                    <option value="off">Off (no passkey required)</option>
+                    <option value="relay">Relay only</option>
+                    <option value="all-remote">All remote transports</option>
+                  </select>
+                </label>
                 <div className="gv-row" style={{ gap: 6 }}>
                   <input
                     className="gv-input"
@@ -2517,7 +2632,7 @@ export function PlacesView(props: {
                         <div className="gv-row">
                           <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Candidate mesh node ID" placeholder="Candidate nodeId" value={admitNodeId} onChange={(e) => setAdmitNodeId(e.target.value)} />
                           <input className="gv-input" style={{ flex: 1 }} aria-label="Candidate label" placeholder="Label (e.g. gpu-box)" value={admitLabel} onChange={(e) => setAdmitLabel(e.target.value)} />
-                          <input className="gv-input gv-mono" style={{ width: 76 }} aria-label="Candidate version" placeholder="4.2.4" value={admitVersion} onChange={(e) => setAdmitVersion(e.target.value)} />
+                          <input className="gv-input gv-mono" style={{ width: 76 }} aria-label="Candidate version" placeholder="4.2.5" value={admitVersion} onChange={(e) => setAdmitVersion(e.target.value)} />
                         </div>
                         <textarea
                           className="gv-input gv-mono"
@@ -2558,7 +2673,7 @@ export function PlacesView(props: {
                                 const res = await callWithStepUp<{ ok: boolean; bundle?: unknown; reason?: string }>('cluster.group.admit', {
                                   candidateNodeId: admitNodeId.trim(),
                                   candidateLabel: admitLabel.trim(),
-                                  candidateVersion: admitVersion.trim() || '4.2.4',
+                                  candidateVersion: admitVersion.trim() || '4.2.5',
                                   candidatePublicKeys: pubKeys,
                                   joinKey: jk,
                                 });

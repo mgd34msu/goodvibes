@@ -661,12 +661,13 @@ export class StepUpService {
 
   /**
    * Evaluate WebAuthn step-up policy for a request:
-   * - Only bites when `viaRelay && isMutating && requireStepUp` (where `mutating` can be provided directly
+   * - Bites when `(viaRelay || remoteTransport) && isMutating && requireStepUp` (where `mutating` can be provided directly
    *   or derived from `methodFacts` + `binding.method` via `callNeedsStepUp`).
    * - Single-use consumes the bound challenge and persists the updated `signCount` on success.
    */
   async evaluateStepUp(params: {
     readonly viaRelay: boolean;
+    readonly remoteTransport?: boolean | undefined;
     readonly mutating?: boolean | undefined;
     readonly methodFacts?: StepUpMethodFacts | null | undefined;
     readonly requireStepUp: boolean;
@@ -680,7 +681,8 @@ export class StepUpService {
       ? params.mutating
       : callNeedsStepUp(params.methodFacts, params.binding.method);
 
-    if (!params.viaRelay || !needsStepUp || !params.requireStepUp) {
+    const transportRequiresStepUp = params.viaRelay || params.remoteTransport === true;
+    if (!transportRequiresStepUp || !needsStepUp || !params.requireStepUp) {
       return { allowed: true, required: false, reason: 'Step-up not required for this request.' };
     }
 
@@ -703,7 +705,9 @@ export class StepUpService {
         required: true,
         refusalCode: 'missing-assertion',
         ...describeStepUpRefusal('missing-assertion'),
-        reason: `Missing ${STEP_UP_ASSERTION_HEADER} header for relayed mutation.`,
+        reason: params.viaRelay
+          ? `Missing ${STEP_UP_ASSERTION_HEADER} header for relayed mutation.`
+          : `Missing ${STEP_UP_ASSERTION_HEADER} header for remote mutation.`,
       };
     }
 

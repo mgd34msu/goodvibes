@@ -5,6 +5,7 @@ import { DEFAULT_ENTRY_CANDIDATES, isSafeRelativeEntry } from './confinement.ts'
 import type { ActivePluginRecord, PluginRuntimeState, PluginRuntimeStatus } from './schema-zod.ts';
 import {
   MAX_MANIFEST_BYTES,
+  pickStricterMinRuntimeVersion,
   validatePluginManifest,
   type CapturedPluginDirectorySnapshot,
   type PluginTrustTier,
@@ -78,7 +79,37 @@ export function readBundleManifestFromSnapshot(
     if (!validated.ok) {
       return { ok: false, reason: `Invalid bundle manifest: ${validated.errors.join('; ')}` };
     }
-    return { ok: true, manifest: validated.manifest, raw: parsed as Record<string, unknown> };
+    let effectiveManifest = validated.manifest;
+    const manifestBytes = snapshot.fileContents['manifest.json'];
+    if (manifestBytes !== undefined || snapshot.manifestDigest !== undefined) {
+      if (!manifestBytes || manifestBytes.byteLength > MAX_MANIFEST_BYTES) {
+        return { ok: false, reason: `manifest.json exceeds ${MAX_MANIFEST_BYTES} byte limit.` };
+      }
+      let parsedPluginManifest: unknown;
+      try {
+        parsedPluginManifest = JSON.parse(manifestBytes.toString('utf8')) as unknown;
+      } catch (err) {
+        return {
+          ok: false,
+          reason: `Failed to parse manifest.json: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      const validatedPlugin = validatePluginManifest(parsedPluginManifest);
+      if (!validatedPlugin.ok) {
+        return { ok: false, reason: `Invalid plugin manifest.json: ${validatedPlugin.errors.join('; ')}` };
+      }
+      const stricterMinRuntimeVersion = pickStricterMinRuntimeVersion(
+        effectiveManifest.minRuntimeVersion,
+        validatedPlugin.manifest.minRuntimeVersion,
+      );
+      if (stricterMinRuntimeVersion !== undefined && stricterMinRuntimeVersion !== effectiveManifest.minRuntimeVersion) {
+        effectiveManifest = {
+          ...effectiveManifest,
+          minRuntimeVersion: stricterMinRuntimeVersion,
+        };
+      }
+    }
+    return { ok: true, manifest: effectiveManifest, raw: parsed as Record<string, unknown> };
   } catch (err) {
     return { ok: false, reason: `Failed to parse goodvibes-bundle.json: ${err instanceof Error ? err.message : String(err)}` };
   }

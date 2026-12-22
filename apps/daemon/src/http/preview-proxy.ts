@@ -22,7 +22,13 @@ import {
   validatePreviewTunnelRequest,
 } from '../preview-tunnel.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
-import type { HttpRequestHelpers, HttpRouterState } from './shared.ts';
+import {
+  markWsDataRemoteNonLoopback,
+  resolveEffectiveStepUpScope,
+  shouldRequireStepUpForTransport,
+  type HttpRequestHelpers,
+  type HttpRouterState,
+} from './shared.ts';
 
 export { PLUGIN_PANEL_HTML_SANDBOX_CSP };
 
@@ -113,24 +119,27 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
           ),
         );
       }
-      const activeRid = live.relayReachabilityController?.rendezvousId ?? undefined;
+      const activeRid = wsIsRelayed ? (live.relayReachabilityController?.rendezvousId ?? undefined) : undefined;
       const stepUpAlreadyVerified =
         relayStepUpVerifiedStorage.getStore() === true
         || (usedTicketAuth && ticketWasStepUpVerified && ticketStepUpRid === activeRid);
-      let requireStepUpForMutations = false;
+      let stepUpRequiredForTunnel = false;
       try {
-        requireStepUpForMutations = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+        stepUpRequiredForTunnel = shouldRequireStepUpForTransport(resolveEffectiveStepUpScope(sink), {
+          isRelayed: wsIsRelayed,
+          isRemoteNonLoopback: helpers.isRemoteNonLoopback,
+        });
       } catch {
         if (live.daemonStopped || sink.isClosed()) {
           return withCors(new Response('Service Unavailable', { status: 503 }));
         }
-        requireStepUpForMutations = true;
+        stepUpRequiredForTunnel = wsIsRelayed || helpers.isRemoteNonLoopback;
       }
       let liveAuth = authRes;
       if (
         previewTunnelRequiresStepUp({
-          isRelayed: wsIsRelayed,
-          requireStepUpForMutations,
+          isRelayed: stepUpRequiredForTunnel,
+          requireStepUpForMutations: stepUpRequiredForTunnel,
           stepUpAlreadyVerified,
         })
       ) {
@@ -147,6 +156,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
           assertionHeader,
           validatedOrigin: allowedCorsOrigin,
           boundPort: httpCtx.boundPort,
+          isRelayed: wsIsRelayed,
         });
         if (req.signal.aborted) {
           return withCors(new Response('Client Closed Request', { status: 499 }));
@@ -203,21 +213,25 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
         return withCors(new Response('WebSocket upgrade not supported on this transport', { status: 400 }));
       }
       const negotiatedSubprotocol = protos.includes('goodvibes-v4') ? 'goodvibes-v4' : undefined;
+      const tunnelWsData = {
+        kind: 'preview-tunnel' as const,
+        tunnelTarget: validation.target,
+        principal: liveAuth.principal,
+        rawToken: liveAuth.rawToken,
+        ...(liveAuth.authSource ? { authSource: liveAuth.authSource } : {}),
+        ...(liveAuth.cookieId ? { cookieId: liveAuth.cookieId } : {}),
+        ...(presentedRelayCode ? { presentedRelayCode } : {}),
+        transport: wsTransport,
+        isRelayed: wsIsRelayed,
+        ...(allowedCorsOrigin ? { allowedOrigin: allowedCorsOrigin } : {}),
+        boundPort: httpCtx.boundPort,
+      };
+      if (helpers.isRemoteNonLoopback) {
+        markWsDataRemoteNonLoopback(tunnelWsData);
+      }
       const upgraded = httpCtx.upgradeWs(req, {
         ...(negotiatedSubprotocol ? { headers: { 'Sec-WebSocket-Protocol': negotiatedSubprotocol } } : {}),
-        data: {
-          kind: 'preview-tunnel',
-          tunnelTarget: validation.target,
-          principal: liveAuth.principal,
-          rawToken: liveAuth.rawToken,
-          ...(liveAuth.authSource ? { authSource: liveAuth.authSource } : {}),
-          ...(liveAuth.cookieId ? { cookieId: liveAuth.cookieId } : {}),
-          ...(presentedRelayCode ? { presentedRelayCode } : {}),
-          transport: wsTransport,
-          isRelayed: wsIsRelayed,
-          ...(allowedCorsOrigin ? { allowedOrigin: allowedCorsOrigin } : {}),
-          boundPort: httpCtx.boundPort,
-        },
+        data: tunnelWsData,
       });
       return upgraded ? undefined : new Response('WebSocket upgrade failed', { status: 400 });
     };

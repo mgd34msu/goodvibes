@@ -51,6 +51,10 @@ export interface GoodVibesClientOptions {
   readonly routeRaceTimer?: ResumeRaceTimer | undefined;
   readonly onStreamOverflow?: ((snapshot: StreamBudgetSnapshot) => void) | undefined;
   readonly onEvent?: ((envelope: EventEnvelope) => void) | undefined;
+  readonly onProtocolWarning?: ((
+    warning: string,
+    info: { readonly daemonProtocolVersion: number; readonly clientProtocolVersion: number },
+  ) => void) | undefined;
   readonly token?: string | undefined;
   readonly transport?: ClientTransportMode | undefined;
   readonly compact?: boolean | undefined;

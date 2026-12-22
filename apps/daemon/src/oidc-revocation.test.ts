@@ -448,4 +448,70 @@ describe('OIDC durable user revocation & unrevocation', () => {
     expect(cbBody.code).toBe('USER_REVOKED');
     expect(cbBody.message).toContain('cluster authority');
   });
+
+  test('auth.oidc.configure and auth.oidc.status report openToAllVerifiedAccounts and warning when allowlists are blank', async () => {
+    const dataDir = makeTempDir('gv-oidc-open-warn-');
+    const idp = startMockOidcIdp();
+
+    const daemon = await startDaemon({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      dbPath: join(dataDir, 'goodvibes.db'),
+      writeDiscoveryFile: false,
+      managedPolicy: null,
+      customDrivers: [createStubDriver()],
+    });
+    daemons.push(daemon);
+
+    const ownerAuth = { authorization: `Bearer ${daemon.token}` };
+
+    // Unconfigured status is not open
+    const initialStatus = await callRpc(daemon.url, ownerAuth, 'auth.oidc.status', {});
+    expect(initialStatus.status).toBe(200);
+    expect((initialStatus.body['result'] as { openToAllVerifiedAccounts: boolean; warning?: string }).openToAllVerifiedAccounts).toBe(false);
+    expect((initialStatus.body['result'] as { warning?: string }).warning).toBeUndefined();
+
+    // Enabled with blank allowlists -> openToAllVerifiedAccounts: true + warning mentioning defaultRole
+    const openCfg = await callRpc(daemon.url, ownerAuth, 'auth.oidc.configure', {
+      enabled: true,
+      issuerUrl: idp.issuerBase,
+      clientId: 'gv-open-client',
+      redirectUri: `${daemon.url}/api/auth/oidc/callback`,
+      defaultRole: 'editor',
+      allowedEmails: [],
+      allowedEmailDomains: [],
+      allowInsecureLoopback: true,
+    });
+    expect(openCfg.status).toBe(200);
+    const openCfgRes = openCfg.body['result'] as { openToAllVerifiedAccounts: boolean; warning?: string };
+    expect(openCfgRes.openToAllVerifiedAccounts).toBe(true);
+    expect(openCfgRes.warning).toContain('editor');
+
+    const openStatus = await callRpc(daemon.url, ownerAuth, 'auth.oidc.status', {});
+    expect(openStatus.status).toBe(200);
+    const openStatusRes = openStatus.body['result'] as { openToAllVerifiedAccounts: boolean; warning?: string };
+    expect(openStatusRes.openToAllVerifiedAccounts).toBe(true);
+    expect(openStatusRes.warning).toContain('editor');
+
+    // Adding an allowedEmailDomain clears openToAllVerifiedAccounts and warning
+    const restrictedCfg = await callRpc(daemon.url, ownerAuth, 'auth.oidc.configure', {
+      enabled: true,
+      issuerUrl: idp.issuerBase,
+      clientId: 'gv-open-client',
+      redirectUri: `${daemon.url}/api/auth/oidc/callback`,
+      defaultRole: 'editor',
+      allowedEmailDomains: ['example.test'],
+      allowInsecureLoopback: true,
+    });
+    expect(restrictedCfg.status).toBe(200);
+    const restrictedRes = restrictedCfg.body['result'] as { openToAllVerifiedAccounts: boolean; warning?: string };
+    expect(restrictedRes.openToAllVerifiedAccounts).toBe(false);
+    expect(restrictedRes.warning).toBeUndefined();
+
+    const restrictedStatus = await callRpc(daemon.url, ownerAuth, 'auth.oidc.status', {});
+    const restrictedStatusRes = restrictedStatus.body['result'] as { openToAllVerifiedAccounts: boolean; warning?: string };
+    expect(restrictedStatusRes.openToAllVerifiedAccounts).toBe(false);
+    expect(restrictedStatusRes.warning).toBeUndefined();
+  });
 });

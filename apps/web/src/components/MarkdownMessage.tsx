@@ -2,7 +2,7 @@ import { createContext, memo, useContext, useMemo, useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Image as ImageIcon } from 'lucide-react';
-import { getAppBasePath, openExternalUrl, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
+import { openExternalUrl, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
 
 const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
@@ -20,9 +20,8 @@ export type MarkdownImageDecision =
 
 /**
  * Strict Markdown image source classifier:
- * - Auto-inlines ONLY safe raster `data:image/(png|jpeg|gif|webp|avif|bmp);base64,...`
- *   OR same-origin daemon artifact URLs strictly under `/api/artifacts/`.
- * - Blocks arbitrary same-origin paths (e.g. `/api/events`, `/health`) from auto-fetching.
+ * - Auto-inlines ONLY safe raster `data:image/(png|jpeg|gif|webp|avif|bmp);base64,...`.
+ * - Blocks ALL same-origin paths (e.g. `/api/events`, `/health`) from auto-fetching.
  * - Allows explicit click-to-load ONLY for `https:` / `http:` URLs (never `data:image/svg+xml`, `file:`, `blob:`, or `javascript:`).
  */
 export function classifyMarkdownImageSource(
@@ -66,16 +65,8 @@ export function classifyMarkdownImageSource(
 
   try {
     const pageUrl = new URL(baseHref);
-    const pageBasePath = getAppBasePath(pageUrl.pathname);
-    const artifactPrefix = `${pageBasePath}/api/artifacts/`;
-    if (
-      resolved.origin === pageUrl.origin &&
-      resolved.pathname.startsWith(artifactPrefix)
-    ) {
-      return { kind: 'inline', url: resolved.toString() };
-    }
     if (resolved.origin === pageUrl.origin) {
-      return { kind: 'blocked', reason: 'non-artifact same-origin path' };
+      return { kind: 'blocked', reason: 'same-origin path' };
     }
   } catch {
     // Non-standard base href; fall through to remote click-to-load

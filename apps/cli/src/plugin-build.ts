@@ -15,10 +15,17 @@ import {
   assertNoPluginImportMacros,
   bundleLimitedPluginSource,
   capturePluginDirectorySnapshot,
+  createBundleCapabilityGuard,
   MAX_LIMITED_PLUGIN_FILE_BYTES,
+  parseHookPackBundleFromDir,
+  parsePolicyPackBundleFromDir,
+  parseSkillBundleFromDir,
+  pickStricterMinRuntimeVersion,
+  planBundleActivation,
   readRegularFileNoFollow,
   validateBundleManifest,
   validatePluginManifest,
+  type BundleManifestV1,
   type CapturedPluginDirectorySnapshot,
   type PluginPanelForm,
   type PluginPanelMetric,
@@ -808,6 +815,7 @@ export async function buildPluginPackage(input: {
 
   let parsedManifestObj: Record<string, unknown> | undefined;
   let parsedBundleObj: Record<string, unknown> | undefined;
+  let validatedBundleManifest: BundleManifestV1 | undefined;
   let entryRel = 'index.js';
 
   if (hasBundle) {
@@ -819,6 +827,7 @@ export async function buildPluginPackage(input: {
     if (!bRes.ok) {
       throw new Error(`Invalid goodvibes-bundle.json: ${bRes.errors.join('; ')}`);
     }
+    validatedBundleManifest = bRes.manifest;
     parsedBundleObj = { ...raw };
     if (typeof bRes.manifest.main === 'string' && bRes.manifest.main.trim()) {
       entryRel = bRes.manifest.main.trim();
@@ -839,6 +848,108 @@ export async function buildPluginPackage(input: {
     if (typeof pRes.manifest.main === 'string' && pRes.manifest.main.trim()) {
       entryRel = pRes.manifest.main.trim();
     }
+  }
+
+  const effectiveMinRuntimeVersion = pickStricterMinRuntimeVersion(
+    typeof parsedBundleObj?.['minRuntimeVersion'] === 'string' ? parsedBundleObj['minRuntimeVersion'] : undefined,
+    typeof parsedManifestObj?.['minRuntimeVersion'] === 'string' ? parsedManifestObj['minRuntimeVersion'] : undefined,
+  );
+
+  // Non-code capability bundles (`skill`, `hook-pack`, `policy-pack`) pack directly without demanding a JS/TS entrypoint.
+  if (validatedBundleManifest && validatedBundleManifest.kind !== 'plugin') {
+    if (existsSync(outCanonical)) {
+      const preRmStat = lstatSync(outCanonical);
+      if (preRmStat.isSymbolicLink() || !preRmStat.isDirectory()) {
+        throw new Error(`Refused --out "${outCanonical}": output path must be a real directory.`);
+      }
+      rmSync(outCanonical, { recursive: true, force: true });
+    }
+    mkdirSync(outCanonical, { recursive: true });
+
+    let totalCopiedBytes = 0;
+    const copyNonCodeDir = (dirAbs: string): void => {
+      const entries = readdirSync(dirAbs).sort((a, b) => a.localeCompare(b));
+      for (const entry of entries) {
+        const full = join(dirAbs, entry);
+        if (isPathInsideOrSame(outCanonical, full)) continue;
+        if (entry === 'node_modules' || entry.toLowerCase() === '.git' || entry === '.bundle-grant.json') {
+          continue;
+        }
+        const lst = lstatSync(full);
+        if (lst.isSymbolicLink()) {
+          throw new Error(`Refused symlink inside bundle source directory: "${relative(srcReal, full)}"`);
+        }
+        const rel = relative(srcReal, full);
+        const destAbs = join(outCanonical, rel);
+        if (lst.isDirectory()) {
+          mkdirSync(destAbs, { recursive: true });
+          copyNonCodeDir(full);
+          continue;
+        }
+        if (!lst.isFile()) {
+          throw new Error(`Refused non-regular file inside bundle source directory: "${rel}"`);
+        }
+        if (rel === 'goodvibes-bundle.json' || rel === 'manifest.json') {
+          continue;
+        }
+        const buf = readRegularFileNoFollow(full, MAX_PLUGIN_SNAPSHOT_FILE_BYTES);
+        totalCopiedBytes += buf.byteLength;
+        if (totalCopiedBytes > MAX_PLUGIN_SNAPSHOT_TOTAL_BYTES) {
+          throw new Error(`Non-code bundle exceeded ${MAX_PLUGIN_SNAPSHOT_TOTAL_BYTES} byte total limit.`);
+        }
+        mkdirSync(dirname(destAbs), { recursive: true });
+        writeFileSync(destAbs, buf);
+      }
+    };
+    copyNonCodeDir(srcReal);
+
+    const cleanedBundle: Record<string, unknown> = { ...(parsedBundleObj ?? {}) };
+    if (effectiveMinRuntimeVersion !== undefined) {
+      cleanedBundle['minRuntimeVersion'] = effectiveMinRuntimeVersion;
+    }
+    writeFileSync(join(outCanonical, 'goodvibes-bundle.json'), `${JSON.stringify(cleanedBundle, null, 2)}\n`, 'utf8');
+    if (parsedManifestObj) {
+      const cleanedManifest: Record<string, unknown> = { ...parsedManifestObj };
+      delete cleanedManifest['codeDigests'];
+      delete cleanedManifest['signature'];
+      writeFileSync(join(outCanonical, 'manifest.json'), `${JSON.stringify(cleanedManifest, null, 2)}\n`, 'utf8');
+    }
+
+    assertNoSymlinksOrNodeModules(outCanonical);
+    const effectiveManifest: BundleManifestV1 = effectiveMinRuntimeVersion !== undefined
+      ? { ...validatedBundleManifest, minRuntimeVersion: effectiveMinRuntimeVersion }
+      : validatedBundleManifest;
+    let primaryEntry = 'goodvibes-bundle.json';
+    if (effectiveManifest.kind === 'skill') {
+      const skills = parseSkillBundleFromDir(outCanonical, effectiveManifest, cleanedBundle);
+      primaryEntry = skills[0]?.path ?? 'SKILL.md';
+    } else if (effectiveManifest.kind === 'hook-pack') {
+      const plan = planBundleActivation(effectiveManifest, { trustTier: 'trusted' });
+      const guard = createBundleCapabilityGuard(effectiveManifest.id, plan.activeCapabilities);
+      parseHookPackBundleFromDir(outCanonical, effectiveManifest, cleanedBundle, guard, 'trusted');
+      primaryEntry = existsSync(join(outCanonical, 'hooks.json')) ? 'hooks.json' : 'goodvibes-bundle.json';
+    } else if (effectiveManifest.kind === 'policy-pack') {
+      parsePolicyPackBundleFromDir(outCanonical, effectiveManifest, cleanedBundle);
+      primaryEntry = existsSync(join(outCanonical, 'policy.json'))
+        ? 'policy.json'
+        : existsSync(join(outCanonical, 'rules.json'))
+          ? 'rules.json'
+          : 'goodvibes-bundle.json';
+    }
+    const snapshot = capturePluginDirectorySnapshot(outCanonical, primaryEntry, {
+      maxFileBytes: MAX_PLUGIN_SNAPSHOT_FILE_BYTES,
+      maxTotalBytes: MAX_PLUGIN_SNAPSHOT_TOTAL_BYTES,
+    });
+    const totalCapturedBytes = Object.values(snapshot.fileContents).reduce((acc, b) => acc + b.byteLength, 0);
+    return {
+      srcDir: srcReal,
+      outDir: outCanonical,
+      entry: primaryEntry,
+      files: Object.keys(snapshot.files).sort(),
+      bundledBytes: totalCopiedBytes,
+      totalCapturedBytes,
+      bundleNpm: false,
+    };
   }
 
   const entryAbs = resolve(srcReal, entryRel);
@@ -1063,6 +1174,9 @@ export async function buildPluginPackage(input: {
     const cleanedBundle: Record<string, unknown> = { ...parsedBundleObj };
     if ('main' in cleanedBundle) cleanedBundle['main'] = builtEntry;
     if ('entry' in cleanedBundle) cleanedBundle['entry'] = builtEntry;
+    if (effectiveMinRuntimeVersion !== undefined) {
+      cleanedBundle['minRuntimeVersion'] = effectiveMinRuntimeVersion;
+    }
     writeFileSync(join(outCanonical, 'goodvibes-bundle.json'), `${JSON.stringify(cleanedBundle, null, 2)}\n`, 'utf8');
   }
 

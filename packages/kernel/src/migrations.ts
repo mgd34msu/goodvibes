@@ -812,6 +812,20 @@ function applyCoreV5PluginKvStorage(db: Database): void {
   db.exec(CORE_V5_PLUGIN_KV_STORAGE_DDL);
 }
 
+const CORE_V6_TRUSTED_WORKSPACES_DDL = `
+  CREATE TABLE IF NOT EXISTS trusted_workspaces (
+    path TEXT PRIMARY KEY,
+    trusted INTEGER NOT NULL DEFAULT 1,
+    decided_at INTEGER NOT NULL
+  );
+  INSERT OR IGNORE INTO trusted_workspaces (path, trusted, decided_at)
+  SELECT path, 1, updated_at FROM projects;
+`;
+
+function applyCoreV6TrustedWorkspaces(db: Database): void {
+  db.exec(CORE_V6_TRUSTED_WORKSPACES_DDL);
+}
+
 export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -842,5 +856,11 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'core_v4_plugin_kv_storage',
     checksumSource: CORE_V5_PLUGIN_KV_STORAGE_DDL,
     up: applyCoreV5PluginKvStorage,
+  },
+  {
+    version: 6,
+    name: 'core_v4_trusted_workspaces',
+    checksumSource: CORE_V6_TRUSTED_WORKSPACES_DDL,
+    up: applyCoreV6TrustedWorkspaces,
   },
 ];

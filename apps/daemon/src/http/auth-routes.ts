@@ -129,7 +129,8 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     }
     let liveAuth = authRes;
     let stepUpVerifiedOnTicketMint = false;
-    if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
+    const ticketNeedsStepUp = helpers.shouldRequireStepUp(reqIsRelayed);
+    if (ticketNeedsStepUp && relayStepUpVerifiedStorage.getStore() !== true) {
       const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
         ?? req.headers.get('x-goodvibes-step-up-assertion')
         ?? undefined;
@@ -140,6 +141,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
         assertionHeader,
         validatedOrigin: allowedCorsOrigin,
         boundPort: httpCtx.boundPort,
+        isRelayed: reqIsRelayed,
       });
       if (req.signal.aborted) {
         return withCors(new Response('Client Closed Request', { status: 499 }));
@@ -157,9 +159,9 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
       const postStepUpBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
       if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
       liveAuth = postStepUpAuth;
-      stepUpVerifiedOnTicketMint = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
-    } else if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() === true) {
-      stepUpVerifiedOnTicketMint = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+      stepUpVerifiedOnTicketMint = helpers.shouldRequireStepUp(reqIsRelayed);
+    } else if (ticketNeedsStepUp && relayStepUpVerifiedStorage.getStore() === true) {
+      stepUpVerifiedOnTicketMint = true;
     }
     const nowMs = clockNow();
     const principalKey = toPrincipalKey(liveAuth.principal);
@@ -194,7 +196,10 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
       }
     }
     if (stepUpVerifiedOnTicketMint) {
-      state.stepUpVerifiedWsTickets.set(ticket, live.relayReachabilityController?.rendezvousId ?? undefined);
+      state.stepUpVerifiedWsTickets.set(
+        ticket,
+        reqIsRelayed ? (live.relayReachabilityController?.rendezvousId ?? undefined) : undefined,
+      );
     }
     return withCors(
       Response.json(
@@ -339,7 +344,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
       return withCors(new Response('Client Closed Request', { status: 499 }));
     }
     let liveAuth = authRes;
-    if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
+    if (helpers.shouldRequireStepUp(reqIsRelayed) && relayStepUpVerifiedStorage.getStore() !== true) {
       const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
         ?? req.headers.get('x-goodvibes-step-up-assertion')
         ?? undefined;
@@ -350,6 +355,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
         assertionHeader,
         validatedOrigin: allowedCorsOrigin,
         boundPort: httpCtx.boundPort,
+        isRelayed: reqIsRelayed,
       });
       if (req.signal.aborted) {
         return withCors(new Response('Client Closed Request', { status: 499 }));

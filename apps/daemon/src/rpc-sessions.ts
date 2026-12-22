@@ -46,6 +46,7 @@ import {
   resolveGitRepoRoot,
   restoreHiddenCheckpoint,
   restoreMultiRepoCheckpointGroup,
+  SingleRepoRestoreRollbackError,
 } from '@goodvibes/vcs-git';
 import {
   assertPrincipalCanAccessSession,
@@ -1398,13 +1399,36 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           safetyCheckpoints: multiRes.safetyCheckpoints,
         };
       } else {
-        const result = await restoreHiddenCheckpoint({
-          cwd,
-          checkpoint,
-          rollbackDriver: rollbackDriverFn,
-          forceFilesystemOnly: effectiveForceFsOnly,
-          requireOsContainment: requireOs,
-        });
+        let result: Awaited<ReturnType<typeof restoreHiddenCheckpoint>>;
+        try {
+          result = await restoreHiddenCheckpoint({
+            cwd,
+            checkpoint,
+            rollbackDriver: rollbackDriverFn,
+            forceFilesystemOnly: effectiveForceFsOnly,
+            requireOsContainment: requireOs,
+          });
+        } catch (err) {
+          if (
+            err instanceof SingleRepoRestoreRollbackError
+            && !err.rolledBack
+            && err.safetyCheckpoint
+            && !live.daemonStopped
+            && !sink.isClosed()
+          ) {
+            try {
+              sink.commit([
+                {
+                  event: { type: 'checkpoint.created' as const, checkpoint: err.safetyCheckpoint },
+                  sessionId: p.sessionId,
+                },
+              ]);
+            } catch {
+              // Best-effort safety checkpoint recording so manual recovery remains possible
+            }
+          }
+          throw err;
+        }
         driverRolledBack = result.driverRolledBack;
         if (result.safetyCheckpoint) {
           safetyCheckpointsToCommit = [result.safetyCheckpoint];

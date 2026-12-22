@@ -260,6 +260,8 @@ export const ApprovalRecordSchema = z.object({
   riskClass: RiskClassSchema,
   summary: z.string().min(1),
   detail: z.string().optional(),
+  networkIsolated: z.boolean().optional(),
+  detectedDestinations: z.array(z.string()).optional(),
   status: z.enum(['pending', 'approved', 'denied']),
   decisionReason: z.string().optional(),
   createdAt: z.number().int(),

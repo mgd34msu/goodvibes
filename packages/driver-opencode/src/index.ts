@@ -81,6 +81,7 @@ export interface OpenCodeDriverOptions {
   readonly fetchImpl?: OpenCodeFetchLike | undefined;
   readonly acpSpawnImpl?: AcpSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
+  readonly onContainmentFallback?: ((warning: string) => void) | undefined;
   /** Optional upper-bound timeout for a single OpenCode HTTP message turn (default: 15 minutes). */
   readonly turnTimeoutMs?: number | undefined;
 }
@@ -230,6 +231,16 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const effectiveSandboxPolicy: SpawnSandboxPolicy =
             requireOsContainment && requestedSandboxPolicy === 'host' ? 'contain' : requestedSandboxPolicy;
           const spawnContained = this.options.spawnContainedImpl ?? spawnContainedProcess;
+          let probeFallbackNotified = false;
+          const notifyProbeFallback = (warning: string): void => {
+            if (probeFallbackNotified) return;
+            probeFallbackNotified = true;
+            if (this.options.onContainmentFallback) {
+              this.options.onContainmentFallback(warning);
+            } else {
+              console.warn(`[goodvibes:opencode] ${warning}`);
+            }
+          };
           ephemeralProc = spawnContained([bin, 'serve', '--hostname', '127.0.0.1', '--port', String(port)], {
             cwd: resolveSafeProbeCwd(),
             env,
@@ -239,7 +250,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
             isolateNetwork: false,
             extraRoBinds: binds.extraRoBinds,
             extraRwBinds: binds.extraRwBinds,
+            onContainmentFallback: notifyProbeFallback,
           });
+          if (ephemeralProc.containmentStatus === 'unavailable' && ephemeralProc.containmentWarning) {
+            notifyProbeFallback(ephemeralProc.containmentWarning);
+          }
         } catch {
           return [];
         }
@@ -385,6 +400,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         sandboxPolicy: sessionOpts.sandboxPolicy ?? this.options.sandboxPolicy,
         requireOsContainment: this.options.requireOsContainment,
         spawnContainedImpl: this.options.spawnContainedImpl,
+        onContainmentFallback: this.options.onContainmentFallback,
       });
       return acp.startSession(effectiveSessionOpts);
     }
@@ -396,6 +412,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     }
     const authHeader = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
     let proc: ContainedProcessHandle | null = null;
+    let pendingContainmentWarning: string | undefined;
     let childExitedCode: number | null = null;
     const childExitAbort = new AbortController();
     const procStreamAbort = new AbortController();
@@ -452,6 +469,17 @@ export class OpenCodeAgentDriver implements AgentDriver {
         const effectiveSandboxPolicy: SpawnSandboxPolicy =
           requireOsContainment && requestedSandboxPolicy === 'host' ? 'contain' : requestedSandboxPolicy;
         const spawnContained = this.options.spawnContainedImpl ?? spawnContainedProcess;
+        let fallbackNotified = false;
+        const notifyFallback = (warning: string): void => {
+          if (fallbackNotified) return;
+          fallbackNotified = true;
+          pendingContainmentWarning = warning;
+          if (this.options.onContainmentFallback) {
+            this.options.onContainmentFallback(warning);
+          } else {
+            console.warn(`[goodvibes:opencode] ${warning}`);
+          }
+        };
         proc = spawnContained([bin, 'serve', '--hostname', '127.0.0.1', '--port', String(port)], {
           cwd: sessionOpts.cwd,
           env,
@@ -465,7 +493,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
           ...(workspaceBinds.primaryReadOnly ? { readOnlyCwd: true } : {}),
           extraRoBinds: mergedRoBinds,
           extraRwBinds: mergedRwBinds,
+          onContainmentFallback: notifyFallback,
         });
+        if (proc.containmentStatus === 'unavailable' && proc.containmentWarning) {
+          notifyFallback(proc.containmentWarning);
+        }
         void proc.exited.then(
           (code) => {
             childExitedCode = code;
@@ -1166,6 +1198,22 @@ export class OpenCodeAgentDriver implements AgentDriver {
         }
         if (typeof sessionOpts.maxTurns === 'number' && sessionOpts.maxTurns > 0 && completedTurns >= sessionOpts.maxTurns) {
           throw new Error(`OpenCode session reached maxTurns limit (${sessionOpts.maxTurns})`);
+        }
+        if (pendingContainmentWarning) {
+          const warnText = pendingContainmentWarning;
+          pendingContainmentWarning = undefined;
+          const warnCallId = `sandbox-warning-opencode-${Date.now()}`;
+          const warnTs = Date.now();
+          callbacks.onToolCall({
+            callId: warnCallId,
+            toolName: 'sandbox_warning',
+            status: 'done',
+            label: 'Unconfined launch (opencode): running without OS sandbox',
+            detail: warnText,
+            startedAt: warnTs,
+            finishedAt: warnTs,
+          });
+          callbacks.onToolResult(warnCallId, 'done', warnText);
         }
         turnInFlight = true;
         if (pendingAbort) {

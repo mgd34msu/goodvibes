@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
@@ -12,7 +12,7 @@ import {
 } from '@goodvibes/contracts';
 import { startDaemon, type DaemonOptions, type RunningDaemon } from '@goodvibes/daemon';
 import type { AgentDriver } from '@goodvibes/driver-core';
-import { EventSink } from '@goodvibes/kernel';
+import { EventSink, HomeLockBusyError } from '@goodvibes/kernel';
 import {
   loadManagedPolicy,
   parseManagedPolicyObject,
@@ -604,14 +604,85 @@ export function createLiveSshPolicyEvaluator(
   };
 }
 
+export interface ResolveCliWebDistDirOptions {
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly execPath?: string | undefined;
+  readonly moduleDir?: string | undefined;
+  readonly exists?: ((candidate: string) => boolean) | undefined;
+  readonly realpath?: ((path: string) => string) | undefined;
+}
+
+/**
+ * Resolve the static WebUI bundle directory containing `index.html` in strict precedence order:
+ * 1. `GOODVIBES_WEB_DIST_DIR`
+ * 2. `<dirname(process.execPath)>/web-dist`
+ * 3. `<dirname(process.execPath)>/../web-dist`
+ * 4. Realpath equivalents when `process.execPath` is a symlink (e.g. `~/.local/bin/goodvibes` -> `~/.goodvibes/v4/runtime/goodvibes`)
+ * 5. Repo checkout `../../web/dist` relative to `apps/cli/src`
+ */
+export function resolveCliWebDistDir(opts?: ResolveCliWebDistDirOptions): string | undefined {
+  const env = opts?.env ?? process.env;
+  const execPath = opts?.execPath ?? process.execPath;
+  const moduleDir = opts?.moduleDir ?? import.meta.dir;
+  const exists = opts?.exists ?? existsSync;
+  const realpath = opts?.realpath ?? realpathSync;
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (dir: string): void => {
+    const resolved = resolve(dir);
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      candidates.push(resolved);
+    }
+  };
+
+  const envDir = env['GOODVIBES_WEB_DIST_DIR']?.trim();
+  if (envDir) {
+    addCandidate(envDir);
+  }
+  if (execPath && execPath.trim().length > 0) {
+    const resolvedExecPath = resolve(execPath);
+    const execDir = dirname(resolvedExecPath);
+    addCandidate(resolve(execDir, 'web-dist'));
+    addCandidate(resolve(execDir, '..', 'web-dist'));
+    try {
+      const realExecPath = realpath(resolvedExecPath);
+      if (realExecPath && realExecPath !== resolvedExecPath) {
+        const realExecDir = dirname(realExecPath);
+        addCandidate(resolve(realExecDir, 'web-dist'));
+        addCandidate(resolve(realExecDir, '..', 'web-dist'));
+      }
+    } catch {
+      // Ignore realpath failures (e.g. synthetic test paths or virtual filesystems)
+    }
+  }
+  addCandidate(resolve(moduleDir, '../../web/dist'));
+
+  for (const candidate of candidates) {
+    if (exists(join(candidate, 'index.html'))) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function isHomeLockBusyError(err: unknown): boolean {
+  return err instanceof HomeLockBusyError || (err instanceof Error && err.name === 'HomeLockBusyError');
+}
+
 export async function handleDaemonOrWebCommand(input: {
   readonly parsed: ParsedCliArgs;
   readonly cwd: string;
   readonly dataDir: string;
   readonly standaloneDaemonOptions?: DaemonOptions | undefined;
   readonly out: (s: string) => void;
+  readonly webDistDirResolver?: ((opts?: ResolveCliWebDistDirOptions) => string | undefined) | undefined;
+  readonly startDaemonImpl?: typeof startDaemon | undefined;
+  readonly onStarted?: ((running: RunningDaemon) => void) | undefined;
 }): Promise<number> {
   const { parsed, cwd, dataDir, standaloneDaemonOptions, out } = input;
+  const startDaemonFn = input.startDaemonImpl ?? startDaemon;
   const openCleanWebUrl = (baseUrl: string): void => {
     const cleanUrl = `${baseUrl.replace(/\/$/, '')}/`;
     const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
@@ -634,9 +705,10 @@ export async function handleDaemonOrWebCommand(input: {
       return 0;
     }
   }
-  const defaultWebDist = resolve(import.meta.dir, '../../web/dist');
-  const webDistDir = standaloneDaemonOptions?.webDistDir
-    ?? (parsed.command === 'web' || existsSync(defaultWebDist) ? defaultWebDist : undefined);
+  const explicitWebDist = standaloneDaemonOptions?.webDistDir;
+  const resolvedWebDistDir = explicitWebDist !== undefined
+    ? (existsSync(join(explicitWebDist, 'index.html')) ? explicitWebDist : undefined)
+    : (input.webDistDirResolver ?? resolveCliWebDistDir)();
   let ephemeralDaemonDir: string | null = null;
   let effectiveDataDir = dataDir;
   if (parsed.standalone && !standaloneDaemonOptions?.dataDir) {
@@ -645,19 +717,50 @@ export async function handleDaemonOrWebCommand(input: {
     effectiveDataDir = ephemeralDaemonDir;
   }
   let running: RunningDaemon | null = null;
+  let exitCode = 0;
+  let resolveRunWait: (() => void) | null = null;
+  let restartHandoverRequested = false;
   try {
-    running = await startDaemon({
-      host: parsed.hostname ?? '127.0.0.1',
-      port: parsed.port ?? (parsed.standalone ? 0 : 4878),
-      dataDir: effectiveDataDir,
-      ...(parsed.standalone ? { writeDiscoveryFile: false } : {}),
-      ...(webDistDir ? { webDistDir } : {}),
-      ...standaloneDaemonOptions,
-    });
+    const mergedAutoUpdate: NonNullable<DaemonOptions['autoUpdate']> = {
+      requestRestart: async () => {
+        // Exit with EX_TEMPFAIL (75) so systemd (`Restart=on-failure`) / launchd relaunches the swapped binary.
+        restartHandoverRequested = true;
+        exitCode = 75;
+        resolveRunWait?.();
+        return { ok: true };
+      },
+      onIncompleteHandover: (reason, stopStarted) => {
+        console.error(`[goodvibes-daemon] Auto-update handover incomplete: ${reason}`);
+        if (stopStarted) {
+          restartHandoverRequested = true;
+          exitCode = 75;
+          resolveRunWait?.();
+        }
+      },
+      ...standaloneDaemonOptions?.autoUpdate,
+    };
+    const { webDistDir: _ignoredExplicitWebDist, autoUpdate: _ignoredAutoUpdate, ...restStandaloneOpts } = standaloneDaemonOptions ?? {};
+    try {
+      running = await startDaemonFn({
+        host: parsed.hostname ?? '127.0.0.1',
+        port: parsed.port ?? (parsed.standalone ? 0 : 4878),
+        dataDir: effectiveDataDir,
+        ...(parsed.standalone ? { writeDiscoveryFile: false } : {}),
+        ...(resolvedWebDistDir ? { webDistDir: resolvedWebDistDir } : {}),
+        ...restStandaloneOpts,
+        autoUpdate: mergedAutoUpdate,
+      });
+    } catch (startErr) {
+      if (startErr instanceof Error && startErr.name === 'BootRollbackTriggeredError') {
+        console.error(`[goodvibes-daemon] ${startErr.message}`);
+        return 75;
+      }
+      throw startErr;
+    }
     const activeRunning = running;
     const cleanRunningUrl = activeRunning.url.replace(/\/$/, '');
     out(`GoodVibes v4 daemon listening on ${cleanRunningUrl}${parsed.hostname && parsed.hostname !== activeRunning.host ? ` (bound ${parsed.hostname})` : ''}\n`);
-    if (parsed.command === 'web' || webDistDir) {
+    if (resolvedWebDistDir) {
       // Never emit the raw owner bearer token on stdout (persisted to systemd/launchd logs)
       // or pass `?token=...` in browser launcher argv (`/proc/<pid>/cmdline`).
       // Local loopback browsers bootstrap an HttpOnly session automatically via POST /api/local-session.
@@ -668,22 +771,44 @@ export async function handleDaemonOrWebCommand(input: {
       if (parsed.command === 'web' && parsed.openBrowser) {
         openCleanWebUrl(cleanRunningUrl);
       }
+    } else if (parsed.command === 'web') {
+      out(
+        `Warning: WebUI bundle (web-dist/index.html) not found. Daemon API is listening on ${cleanRunningUrl}, `
+        + `but WebUI static files cannot be served. Set GOODVIBES_WEB_DIST_DIR, place web-dist next to the GoodVibes binary, `
+        + `or run \`bun run build:web\` in a source checkout.\n`,
+      );
     }
-    await new Promise<void>((resolveStop) => {
-      let stopping = false;
-      const stop = (): void => {
-        if (stopping) return;
-        stopping = true;
-        process.off('SIGINT', stop);
-        process.off('SIGTERM', stop);
-        process.off('SIGHUP', stop);
-        void activeRunning.stop().catch(() => {}).finally(resolveStop);
-      };
-      process.on('SIGINT', stop);
-      process.on('SIGTERM', stop);
-      process.on('SIGHUP', stop);
-    });
-    return 0;
+    if (!restartHandoverRequested) {
+      await new Promise<void>((resolveStop) => {
+        let stopping = false;
+        const finish = (): void => {
+          if (stopping) return;
+          stopping = true;
+          resolveRunWait = null;
+          process.off('SIGINT', stop);
+          process.off('SIGTERM', stop);
+          process.off('SIGHUP', stop);
+          resolveStop();
+        };
+        const stop = (): void => {
+          if (stopping) return;
+          stopping = true;
+          resolveRunWait = null;
+          process.off('SIGINT', stop);
+          process.off('SIGTERM', stop);
+          process.off('SIGHUP', stop);
+          void activeRunning.stop().catch(() => {}).finally(resolveStop);
+        };
+        resolveRunWait = finish;
+        process.on('SIGINT', stop);
+        process.on('SIGTERM', stop);
+        process.on('SIGHUP', stop);
+        input.onStarted?.(activeRunning);
+      });
+    } else {
+      input.onStarted?.(activeRunning);
+    }
+    return exitCode;
   } finally {
     if (ephemeralDaemonDir) {
       rmSync(ephemeralDaemonDir, { recursive: true, force: true });
@@ -1047,8 +1172,10 @@ export async function bootstrapDaemonConnection(input: {
   readonly sshTarget?: string | undefined;
   readonly dataDir: string;
   readonly standaloneDaemonOptions?: DaemonOptions | undefined;
+  readonly startDaemonImpl?: typeof startDaemon | undefined;
 }): Promise<BootstrappedDaemonConnection> {
   const { standalone, sshTarget, dataDir, standaloneDaemonOptions } = input;
+  const startDaemonFn = input.startDaemonImpl ?? startDaemon;
   let embeddedDaemon: RunningDaemon | null = null;
   let ephemeralStandaloneDir: string | null = null;
   let wsUrl: string;
@@ -1117,19 +1244,48 @@ export async function bootstrapDaemonConnection(input: {
     wsUrl = embeddedDaemon.wsUrl;
     token = embeddedDaemon.token;
   } else {
-    const existing = await readLiveDiscovery(dataDir);
+    const effectiveDataDir = standaloneDaemonOptions?.dataDir ?? dataDir;
+    const existing = await readLiveDiscovery(effectiveDataDir);
     if (existing) {
       wsUrl = existing.wsUrl;
       token = existing.token;
     } else {
-      embeddedDaemon = await startDaemon({
-        port: 0,
-        dataDir,
-        writeDiscoveryFile: false,
-        ...standaloneDaemonOptions,
-      });
-      wsUrl = embeddedDaemon.wsUrl;
-      token = embeddedDaemon.token;
+      try {
+        embeddedDaemon = await startDaemonFn({
+          port: 0,
+          dataDir: effectiveDataDir,
+          writeDiscoveryFile: true,
+          ...standaloneDaemonOptions,
+        });
+        wsUrl = embeddedDaemon.wsUrl;
+        token = embeddedDaemon.token;
+      } catch (startErr) {
+        if (!isHomeLockBusyError(startErr)) {
+          throw startErr;
+        }
+        // Race recovery: another CLI/daemon holds the single-writer home lock on this dataDir.
+        // Re-probe `daemon.json` briefly so we attach seamlessly once the holder finishes booting.
+        const deadline = Date.now() + 3_000;
+        let discovered: DiscoveryFile | null = await readLiveDiscovery(effectiveDataDir);
+        while (!discovered && Date.now() < deadline) {
+          await new Promise<void>((resolveWait) => setTimeout(resolveWait, 40));
+          discovered = await readLiveDiscovery(effectiveDataDir);
+        }
+        if (discovered) {
+          wsUrl = discovered.wsUrl;
+          token = discovered.token;
+        } else {
+          // The holder may have been a short-lived CLI that released the lock; retry once before failing.
+          embeddedDaemon = await startDaemonFn({
+            port: 0,
+            dataDir: effectiveDataDir,
+            writeDiscoveryFile: true,
+            ...standaloneDaemonOptions,
+          });
+          wsUrl = embeddedDaemon.wsUrl;
+          token = embeddedDaemon.token;
+        }
+      }
     }
   }
 

@@ -91,7 +91,7 @@ export const DAEMON_VERSION: string = (() => {
   } catch {
     // fallback if bundled standalone
   }
-  return '4.2.1';
+  return '4.2.2';
 })();
 
 const POSIX_RUNTIME_SIBLINGS = ['goodvibes-daemon', 'goodvibes', 'goodvibes-agent'] as const;
@@ -852,6 +852,15 @@ export function createDaemonDrivers(deps: {
       ...(promptCacheWarmingBudgetAlertUsd !== undefined ? { promptCacheWarmingBudgetAlertUsd } : {}),
       tierModels: effectiveTierModelsProxy,
       preferDistillerCompaction: true,
+      autoCompactThresholdPercent: () => {
+        const raw = sink.getSetting<unknown>('context.autoCompactThreshold', undefined);
+        if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+        if (typeof raw === 'string' && raw.trim().length > 0) {
+          const parsed = Number(raw.trim());
+          if (Number.isFinite(parsed)) return parsed;
+        }
+        return undefined;
+      },
       fallbackModels: () => {
         const override = turnVirtualModelOverridesStorage.getStore()?.fallbackModels;
         if (override !== undefined) return override;

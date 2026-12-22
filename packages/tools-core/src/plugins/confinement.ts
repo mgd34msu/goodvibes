@@ -922,7 +922,13 @@ export function normalizeAndValidatePluginExecRequest(
   const timeoutMs = Math.max(100, Math.min(MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS, requestedTimeout));
   const isolateNetwork = !guard.allows('runtime', 'network.outbound') || opts?.isolateNetwork === true;
   const readOnlyCwd = !guard.allows('runtime', 'filesystem.write') || opts?.readOnlyCwd === true;
-  const requireOsContainment = ctx.isOsContainmentRequired() || opts?.requireOsContainment === true;
+  // Fail closed when read-only workspace or network isolation is required to honor declared plugin
+  // capabilities — never run unconfined on the host with undeclared filesystem write or network access.
+  const requireOsContainment =
+    ctx.isOsContainmentRequired()
+    || opts?.requireOsContainment === true
+    || readOnlyCwd
+    || isolateNetwork;
   return {
     root,
     cwd,
@@ -959,7 +965,7 @@ export async function defaultHostExec(
     timeoutMs: normalizedOpts.timeoutMs,
     maxOutputBytes: MAX_PLUGIN_HOST_EXEC_BYTES,
     useBubblewrap: true,
-    boundary: normalizedOpts.requireOsContainment ? 'required' : 'host-allowed',
+    boundary: normalizedOpts.requireOsContainment || normalizedOpts.readOnlyCwd ? 'required' : 'host-allowed',
     isolateNetwork: normalizedOpts.isolateNetwork,
     ...(normalizedOpts.readOnlyCwd ? { readOnlyCwd: true } : {}),
   });

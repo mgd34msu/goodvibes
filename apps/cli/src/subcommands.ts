@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { DriverId, FleetNodeRecord, PermissionMode } from '@goodvibes/contracts';
@@ -34,12 +34,52 @@ function escapeSystemdExecArg(value: string): string {
   return /[\s'"]/.test(value) ? `"${escaped}"` : escaped;
 }
 
-/** Generate a user-level systemd unit or macOS launchd plist for `goodvibes daemon`. */
+function isDedicatedDaemonBinary(binPath: string): boolean {
+  const base = basename(binPath).toLowerCase();
+  return base === 'goodvibes-daemon' || base === 'goodvibes-daemon.exe';
+}
+
+/**
+ * Prefer the sibling `goodvibes-daemon` executable when installed alongside `goodvibes`,
+ * falling back to `goodvibes` (`goodvibes daemon`) when only the unified CLI is present.
+ */
+export function resolvePreferredServiceBinary(opts?: {
+  readonly which?: ((cmd: string) => string | null) | undefined;
+  readonly isFile?: ((path: string) => boolean) | undefined;
+}): string | null {
+  const whichFn = opts?.which ?? ((cmd: string) => Bun.which(cmd));
+  const isFileFn = opts?.isFile ?? ((p: string) => {
+    try {
+      return statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  });
+  const goodvibesBin = whichFn('goodvibes');
+  if (goodvibesBin && goodvibesBin.startsWith('/')) {
+    const siblingDaemon = join(dirname(goodvibesBin), 'goodvibes-daemon');
+    if (isFileFn(siblingDaemon)) {
+      return siblingDaemon;
+    }
+    return goodvibesBin;
+  }
+  const daemonBin = whichFn('goodvibes-daemon');
+  if (daemonBin && daemonBin.startsWith('/')) {
+    return daemonBin;
+  }
+  return goodvibesBin ?? daemonBin ?? null;
+}
+
+/** Generate a user-level systemd unit or macOS launchd plist for the GoodVibes daemon. */
 export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'goodvibes'): string {
   if (/[\x00-\x1f\x7f]/.test(binPath) || !binPath.trim()) {
     throw new Error('Invalid service binary path');
   }
+  const dedicatedDaemon = isDedicatedDaemonBinary(binPath);
   if (kind === 'launchd') {
+    const programArgs = dedicatedDaemon
+      ? [`    <string>${escapeXml(binPath)}</string>`]
+      : [`    <string>${escapeXml(binPath)}</string>`, '    <string>daemon</string>'];
     return [
       '<?xml version="1.0" encoding="UTF-8"?>',
       '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -48,8 +88,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
       '  <key>Label</key><string>dev.goodvibes.daemon</string>',
       '  <key>ProgramArguments</key>',
       '  <array>',
-      `    <string>${escapeXml(binPath)}</string>`,
-      '    <string>daemon</string>',
+      ...programArgs,
       '  </array>',
       '  <key>RunAtLoad</key><true/>',
       '  <key>KeepAlive</key><true/>',
@@ -58,6 +97,9 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
       '',
     ].join('\n');
   }
+  const execStart = dedicatedDaemon
+    ? escapeSystemdExecArg(binPath)
+    : `${escapeSystemdExecArg(binPath)} daemon`;
   return [
     '[Unit]',
     'Description=GoodVibes v4 Local Daemon',
@@ -65,7 +107,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
     '',
     '[Service]',
     'Type=simple',
-    `ExecStart=${escapeSystemdExecArg(binPath)} daemon`,
+    `ExecStart=${execStart}`,
     'Restart=on-failure',
     'RestartSec=3',
     '',
@@ -212,7 +254,7 @@ export async function handleServiceSubcommand(
   const explicitKind = subArgs.find((a) => a === 'systemd' || a === 'launchd') as 'systemd' | 'launchd' | undefined;
   const kind: 'systemd' | 'launchd' = explicitKind ?? (process.platform === 'darwin' ? 'launchd' : 'systemd');
   const unitPath = resolveServiceFilePath(kind);
-  const binPath = Bun.which('goodvibes') ?? 'goodvibes';
+  const binPath = resolvePreferredServiceBinary() ?? 'goodvibes';
 
   if (action === 'print' || action === 'systemd' || action === 'launchd') {
     out(generateServiceConfig(kind, binPath));
@@ -224,9 +266,9 @@ export async function handleServiceSubcommand(
     return installed ? 0 : 1;
   }
   if (action === 'install') {
-    const resolvedBin = Bun.which('goodvibes');
+    const resolvedBin = resolvePreferredServiceBinary();
     if (!resolvedBin || !resolvedBin.startsWith('/')) {
-      errOut('Cannot install service: `goodvibes` executable not found as an absolute path in PATH.\n');
+      errOut('Cannot install service: `goodvibes` or `goodvibes-daemon` executable not found as an absolute path in PATH.\n');
       return 1;
     }
     mkdirSync(dirname(unitPath), { recursive: true, mode: 0o700 });

@@ -262,10 +262,16 @@ export class SessionEngine {
       readonly startedAt: number;
     }
   >();
+  private readonly turnsWithExecutedTools = new Set<string>();
   private readonly pendingApprovals = new Map<
     string,
     {
-      resolve: (res: { readonly approved: boolean; readonly scope: ApprovalScope; readonly ownerApproval?: OwnerApproval | undefined }) => void;
+      resolve: (res: {
+        readonly approved: boolean;
+        readonly scope: ApprovalScope;
+        readonly ownerApproval?: OwnerApproval | undefined;
+        readonly allowNetworkOnce?: boolean | undefined;
+      }) => void;
       detachAbort: () => void;
       sessionId: string;
       turnId: string;
@@ -301,6 +307,7 @@ export class SessionEngine {
     readonly reasoningEffort?: string | undefined;
     readonly systemPrompt?: string | undefined;
     readonly turnInputParty?: TurnInputParty | undefined;
+    readonly acpAgentId?: string | undefined;
   }>();
   private drainingOutbox = false;
   private readonly activeEffectIds = new Set<number>();
@@ -381,6 +388,7 @@ export class SessionEngine {
     this.activeAbortControllers.clear();
     this.activeStreamScrubbers.clear();
     this.activeToolMeta.clear();
+    this.turnsWithExecutedTools.clear();
   }
 
   setTurnExecutor(executor: TurnExecutor): void {
@@ -422,6 +430,7 @@ export class SessionEngine {
       readonly reasoningEffort?: string | undefined;
       readonly systemPrompt?: string | undefined;
       readonly turnInputParty?: TurnInputParty | undefined;
+      readonly acpAgentId?: string | undefined;
     } | undefined,
   ): void {
     const key = `session.overrides.${sessionId}`;
@@ -456,6 +465,7 @@ export class SessionEngine {
     readonly reasoningEffort?: string | undefined;
     readonly systemPrompt?: string | undefined;
     readonly turnInputParty?: TurnInputParty | undefined;
+    readonly acpAgentId?: string | undefined;
   } | undefined {
     const cached = this.sessionOverrides.get(sessionId);
     if (cached) return cached;
@@ -465,6 +475,7 @@ export class SessionEngine {
       readonly reasoningEffort?: string | undefined;
       readonly systemPrompt?: string | undefined;
       readonly turnInputParty?: TurnInputParty | undefined;
+      readonly acpAgentId?: string | undefined;
     } | null>(`session.overrides.${sessionId}`, null);
     if (stored) {
       this.sessionOverrides.set(sessionId, stored);
@@ -1019,6 +1030,19 @@ export class SessionEngine {
     ]);
   }
 
+  private static turnKey(sessionId: string, turnId: string): string {
+    return `${sessionId}\0${turnId}`;
+  }
+
+  private markTurnExecutedTool(sessionId: string, turnId: string): void {
+    if (!sessionId || !turnId) return;
+    this.turnsWithExecutedTools.add(SessionEngine.turnKey(sessionId, turnId));
+    if (this.turnsWithExecutedTools.size > 1_000) {
+      const oldest = this.turnsWithExecutedTools.values().next().value;
+      if (oldest !== undefined) this.turnsWithExecutedTools.delete(oldest);
+    }
+  }
+
   private static toolMetaKey(sessionId: string, turnId: string, callId: string): string {
     return `${sessionId}\0${turnId}\0${callId}`;
   }
@@ -1028,6 +1052,9 @@ export class SessionEngine {
     for (const key of [...this.activeToolMeta.keys()]) {
       if (key.startsWith(prefix)) this.activeToolMeta.delete(key);
     }
+    for (const key of [...this.turnsWithExecutedTools]) {
+      if (key.startsWith(prefix)) this.turnsWithExecutedTools.delete(key);
+    }
   }
 
   private clearToolMetaForTurn(sessionId: string, turnId: string): void {
@@ -1035,9 +1062,11 @@ export class SessionEngine {
     for (const key of [...this.activeToolMeta.keys()]) {
       if (key.startsWith(prefix)) this.activeToolMeta.delete(key);
     }
+    this.turnsWithExecutedTools.delete(SessionEngine.turnKey(sessionId, turnId));
   }
 
   emitToolCall(sessionId: string, turnId: string, tool: ToolActivitySummary): void {
+    this.markTurnExecutedTool(sessionId, turnId);
     const metaKey = SessionEngine.toolMetaKey(sessionId, turnId, tool.callId);
     const prev = this.activeToolMeta.get(metaKey);
     this.activeToolMeta.set(metaKey, {
@@ -1081,6 +1110,7 @@ export class SessionEngine {
     detail?: string,
     error?: string,
   ): Promise<string | undefined> {
+    this.markTurnExecutedTool(sessionId, turnId);
     const metaKey = SessionEngine.toolMetaKey(sessionId, turnId, callId);
     const meta = this.activeToolMeta.get(metaKey);
     const toolName = meta?.toolName ?? 'unknown';
@@ -1397,6 +1427,7 @@ export class SessionEngine {
     readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
     readonly additionalContext?: string | undefined;
     readonly isolateNetwork?: boolean | undefined;
+    readonly allowNetworkOnce?: boolean | undefined;
     readonly ownerApproval?: OwnerApproval | undefined;
   }> {
     if (this.disposed || this.sink.isClosed()) {
@@ -1579,6 +1610,7 @@ export class SessionEngine {
       };
     }
     if (decision.action === 'allow') {
+      this.markTurnExecutedTool(input.sessionId, input.turnId);
       return {
         allowed: true,
         scope: 'once',
@@ -1634,6 +1666,7 @@ export class SessionEngine {
         return { allowed: false, scope: 'once', reason: 'Approval request cancelled during autonomous resolution' };
       }
       if (resolved.kind === 'act') {
+        this.markTurnExecutedTool(input.sessionId, input.turnId);
         const effectiveIsolate = resolved.isolateNetwork ?? decision.isolateNetwork;
         return {
           allowed: true,
@@ -1671,6 +1704,12 @@ export class SessionEngine {
       return { allowed: false, scope: 'once', reason: 'Approval request cancelled before prompting owner' };
     }
     const extraSecrets = this.secretValuesProvider?.();
+    const isNetworkIsolatedCommand =
+      (input.riskClass === 'exec' || input.riskClass === 'network' || Boolean(effectiveCommand))
+      && (decision.isolateNetwork === true || decision.networkIsolatedByExposure === true || this.policy.exposure.isExposed(input.sessionId));
+    const redactedDestinations = decision.detectedDestinations && decision.detectedDestinations.length > 0
+      ? decision.detectedDestinations.map((d) => redactLocalText(d, extraSecrets))
+      : undefined;
     const approval: ApprovalRecord = {
       id: randomUUID(),
       sessionId: input.sessionId,
@@ -1680,6 +1719,8 @@ export class SessionEngine {
       riskClass: input.riskClass,
       summary: redactLocalText(effectiveSummary, extraSecrets),
       ...(effectiveCommand ? { detail: redactLocalText(effectiveCommand, extraSecrets) } : {}),
+      ...(isNetworkIsolatedCommand ? { networkIsolated: true } : {}),
+      ...(redactedDestinations ? { detectedDestinations: redactedDestinations } : {}),
       status: 'pending',
       createdAt: Date.now(),
     };
@@ -1701,6 +1742,7 @@ export class SessionEngine {
       readonly approved: boolean;
       readonly scope: ApprovalScope;
       readonly ownerApproval?: OwnerApproval | undefined;
+      readonly allowNetworkOnce?: boolean | undefined;
     }>((resolve) => {
       const onAbort = (): void => {
         if (!this.pendingApprovals.has(approval.id)) return;
@@ -1817,12 +1859,23 @@ export class SessionEngine {
       return { allowed: false, scope: 'once', reason: unavailableAfterOutcome };
     }
 
+    if (outcome.approved) {
+      this.markTurnExecutedTool(input.sessionId, input.turnId);
+    }
+
+    const grantedNetworkOnce = outcome.approved && outcome.allowNetworkOnce === true;
     return {
       allowed: outcome.approved,
-      scope: reachesProduct || hasTaintFindings ? 'once' : outcome.scope,
-      reason: outcome.approved ? 'Approved by owner.' : 'Denied by owner.',
+      scope: reachesProduct || hasTaintFindings || grantedNetworkOnce ? 'once' : outcome.scope,
+      reason: outcome.approved
+        ? (grantedNetworkOnce ? 'Approved once with network by owner.' : 'Approved by owner.')
+        : 'Denied by owner.',
       ...hookExtras,
-      ...(decision.isolateNetwork !== undefined ? { isolateNetwork: decision.isolateNetwork } : {}),
+      ...(grantedNetworkOnce
+        ? { isolateNetwork: false, allowNetworkOnce: true }
+        : decision.isolateNetwork !== undefined
+          ? { isolateNetwork: decision.isolateNetwork }
+          : {}),
       ...(outcome.ownerApproval !== undefined ? { ownerApproval: outcome.ownerApproval } : {}),
     };
   }
@@ -1830,7 +1883,11 @@ export class SessionEngine {
   resolveApproval(
     approvalId: string,
     approved: boolean,
-    options?: { readonly scope?: ApprovalScope; readonly reason?: string },
+    options?: {
+      readonly scope?: ApprovalScope | undefined;
+      readonly reason?: string | undefined;
+      readonly allowNetworkOnce?: boolean | undefined;
+    },
   ): ApprovalRecord | undefined {
     const existing = this.sink.getApproval(approvalId);
     if (!existing || existing.status !== 'pending') return undefined;
@@ -1845,15 +1902,19 @@ export class SessionEngine {
     const sessionUnavailableReason = this.getSessionUnavailableReason(existing.sessionId);
     const sessionClosed = sessionUnavailableReason !== undefined;
     const effectiveApproved = approved && !sessionClosed;
-    const requestedScope: ApprovalScope = sessionClosed ? 'once' : (options?.scope ?? 'once');
-    // Actions reaching GoodVibes product state / CLI / secrets or flagged by content taint are strictly
-    // one-shot and NEVER cached across turns/sessions.
+    const allowNetworkOnce = effectiveApproved && options?.allowNetworkOnce === true;
+    const requestedScope: ApprovalScope = sessionClosed || allowNetworkOnce ? 'once' : (options?.scope ?? 'once');
+    // Actions reaching GoodVibes product state / CLI / secrets, flagged by content taint, or granted
+    // one-shot network access are strictly one-shot and NEVER cached across turns/sessions.
     // Never store wildcard `allow` rules for `exec`/command-bearing tools without a single safe commandPrefix,
     // or for `write`/`delete` tools without a concrete pathPrefix.
     const safePathPrefix = pending
       ? normalizeRememberedPathPrefix(pending.pathPrefix, pending.workspaceRoot)
       : undefined;
-    let effectiveScope: ApprovalScope = pending?.reachesProduct || pending?.hasTaintFindings || sessionClosed ? 'once' : requestedScope;
+    let effectiveScope: ApprovalScope =
+      pending?.reachesProduct || pending?.hasTaintFindings || allowNetworkOnce || sessionClosed
+        ? 'once'
+        : requestedScope;
     if (pending && effectiveApproved && effectiveScope !== 'once') {
       const requiresCommandPrefix = pending.riskClass === 'exec' || pending.hasCommands;
       if (
@@ -1919,6 +1980,7 @@ export class SessionEngine {
       approved: effectiveApproved,
       scope: effectiveScope,
       ...(ownerApproval !== undefined ? { ownerApproval } : {}),
+      ...(allowNetworkOnce ? { allowNetworkOnce: true } : {}),
     });
     return resolved;
   }
@@ -2296,7 +2358,12 @@ export class SessionEngine {
         this.sink.markOutboxDone(row.id);
         return;
       }
-      const isRetryable = isTransientEffectError(error);
+      // Never automatically rerun an entire turn after any tool has already been gated/emitted/executed,
+      // because repeating the turn would duplicate non-idempotent tool side effects.
+      const hasExecutedTools =
+        this.turnsWithExecutedTools.has(SessionEngine.turnKey(sessionId, turnId))
+        || ((this.sink.getMessage(assistantMessageId)?.tools?.length ?? 0) > 0);
+      const isRetryable = isTransientEffectError(error) && !hasExecutedTools;
       if (isRetryable) {
         const outcome = this.sink.retryOrDeadLetterOutbox(
           row.id,

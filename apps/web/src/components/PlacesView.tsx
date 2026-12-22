@@ -1,6 +1,7 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, ShieldAlert, Smartphone, Trash2, Upload } from 'lucide-react';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient } from '@goodvibes/client-runtime';
+import { relayBase64UrlDecode, relayBase64UrlEncode } from '@goodvibes/client-runtime';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import { getSavedPushDeviceId, inspectBrowserPushState, sendTestPush, subscribeDevicePush, unsubscribeDevicePush } from '../lib/push-client.ts';
@@ -25,6 +26,128 @@ const EcosystemOpsPanel = lazy(() =>
 );
 
 export type PlacesTab = 'mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
+
+export interface PasskeyCredentialView {
+  readonly credentialId: string;
+  readonly label: string;
+  readonly algorithm?: string | undefined;
+  readonly principalId?: string | undefined;
+  readonly deviceId?: string | undefined;
+  readonly createdAt?: number | undefined;
+  readonly revokedAt?: number | undefined;
+}
+
+interface ChannelDlqItemView {
+  readonly id: string;
+  readonly channelId: string;
+  readonly maskedTarget: string;
+  readonly text: string;
+  readonly errorReason: string;
+  readonly status: string;
+  readonly attempts?: number | undefined;
+  readonly createdAt: number;
+}
+
+/**
+ * Execute the full WebAuthn passkey registration ceremony (`stepup.registration.begin` ->
+ * `navigator.credentials.create({ publicKey })` -> `stepup.registration.complete`).
+ */
+export async function registerBrowserPasskey(input: {
+  readonly callRpc: <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>;
+  readonly label: string;
+  readonly principalId?: string | undefined;
+  readonly credentialsCreate?: ((options: CredentialCreationOptions) => Promise<Credential | null>) | undefined;
+  readonly origin?: string | undefined;
+  readonly hostname?: string | undefined;
+}): Promise<PasskeyCredentialView> {
+  const credentialsCreate = input.credentialsCreate
+    ?? (typeof navigator !== 'undefined' && navigator.credentials?.create
+      ? (opts: CredentialCreationOptions) => navigator.credentials.create(opts)
+      : undefined);
+  if (!credentialsCreate) {
+    throw new Error('WebAuthn passkey registration is unavailable in this browser.');
+  }
+
+  const label = input.label.trim() || 'Local Passkey';
+  const principalId = input.principalId?.trim() || 'owner';
+  const fallbackHost = input.hostname ?? (typeof window !== 'undefined' ? window.location.hostname : undefined) ?? 'localhost';
+  const browserOrigin = input.origin ?? (typeof window !== 'undefined' ? window.location.origin : undefined);
+
+  let beginRes: {
+    readonly challenge: string;
+    readonly principalId: string;
+    readonly rpId: string;
+    readonly label: string;
+    readonly issuedAt: number;
+    readonly expiresAt: number;
+  };
+  try {
+    beginRes = await input.callRpc('stepup.registration.begin', { principalId, label });
+  } catch (err) {
+    if (err instanceof Error && /rpId is required/i.test(err.message)) {
+      beginRes = await input.callRpc('stepup.registration.begin', { principalId, label, rpId: fallbackHost });
+    } else {
+      throw err;
+    }
+  }
+
+  const challengeBytes = relayBase64UrlDecode(beginRes.challenge);
+  const challengeBuf = new ArrayBuffer(challengeBytes.byteLength);
+  new Uint8Array(challengeBuf).set(challengeBytes);
+
+  const userIdBytes = new TextEncoder().encode(beginRes.principalId);
+  const userIdBuf = new ArrayBuffer(userIdBytes.byteLength);
+  new Uint8Array(userIdBuf).set(userIdBytes);
+
+  const timeout = Math.max(15_000, Math.min(300_000, beginRes.expiresAt - beginRes.issuedAt));
+  const created = await credentialsCreate({
+    publicKey: {
+      challenge: challengeBuf,
+      rp: { id: beginRes.rpId, name: 'GoodVibes' },
+      user: {
+        id: userIdBuf,
+        name: beginRes.principalId,
+        displayName: beginRes.label,
+      },
+      pubKeyCredParams: [
+        { type: 'public-key', alg: -7 },
+        { type: 'public-key', alg: -8 },
+        { type: 'public-key', alg: -257 },
+      ],
+      authenticatorSelection: {
+        userVerification: 'required',
+      },
+      attestation: 'none',
+      timeout,
+    },
+  });
+  if (!created || created.type !== 'public-key') {
+    throw new Error('Passkey registration was cancelled.');
+  }
+
+  const pk = created as PublicKeyCredential;
+  const attResp = pk.response as AuthenticatorAttestationResponse;
+  const clientDataJSONBase64Url = relayBase64UrlEncode(new Uint8Array(attResp.clientDataJSON));
+  const attestationObjectBase64Url = attResp.attestationObject
+    ? relayBase64UrlEncode(new Uint8Array(attResp.attestationObject))
+    : undefined;
+  const authDataBuf = !attestationObjectBase64Url && typeof attResp.getAuthenticatorData === 'function'
+    ? attResp.getAuthenticatorData()
+    : null;
+  const authenticatorDataBase64Url = authDataBuf
+    ? relayBase64UrlEncode(new Uint8Array(authDataBuf))
+    : undefined;
+  const validHttpOrigin = browserOrigin && /^https?:\/\//i.test(browserOrigin) ? browserOrigin : undefined;
+
+  return input.callRpc<PasskeyCredentialView>('stepup.registration.complete', {
+    challenge: beginRes.challenge,
+    clientDataJSONBase64Url,
+    ...(attestationObjectBase64Url ? { attestationObjectBase64Url } : {}),
+    ...(authenticatorDataBase64Url ? { authenticatorDataBase64Url } : {}),
+    ...(validHttpOrigin ? { expectedOrigin: validHttpOrigin } : {}),
+    requireUserVerification: true,
+  });
+}
 
 interface PowerStatusView {
   readonly active: boolean;
@@ -101,16 +224,30 @@ export function PlacesView(props: {
   const [schCron, setSchCron] = useState('0 9 * * *');
   const [schPrompt, setSchPrompt] = useState('');
 
-  const [channels, setChannels] = useState<Array<{ id: string; kind: string; label: string; target: string; enabled: boolean }>>([]);
+  const [channels, setChannels] = useState<Array<{
+    id: string;
+    kind: string;
+    label: string;
+    target: string;
+    enabled: boolean;
+    projectId?: string | undefined;
+    listenerActive?: boolean | undefined;
+  }>>([]);
+  const [channelDlq, setChannelDlq] = useState<ChannelDlqItemView[]>([]);
+  const [channelListenerBusyId, setChannelListenerBusyId] = useState<string | null>(null);
   const [chKind, setChKind] = useState<'webhook' | 'slack' | 'discord' | 'telegram' | 'whatsapp' | 'ntfy' | 'homeassistant' | 'matrix' | 'teams' | 'mattermost' | 'irc'>('webhook');
   const [chLabel, setChLabel] = useState('');
   const [chTarget, setChTarget] = useState('');
+  const [chProjectId, setChProjectId] = useState('');
 
   const [pairingBaseOrigin, setPairingBaseOrigin] = useState<string>(() => getDefaultPairingOrigin(client));
+  const [pairingGrantAdmin, setPairingGrantAdmin] = useState(true);
   const [pairingCode, setPairingCode] = useState<string | null>(null);
   const [pairingQrSvg, setPairingQrSvg] = useState('');
   const [pairingUrl, setPairingUrl] = useState('');
   const [pairedDevices, setPairedDevices] = useState<Array<{ id: string; name: string; principalId: string; scopes: readonly string[]; revokedAt?: number }>>([]);
+  const [renamingDeviceId, setRenamingDeviceId] = useState<string | null>(null);
+  const [renameDeviceDraft, setRenameDeviceDraft] = useState('');
   const [relayStatus, setRelayStatus] = useState<{
     readonly enabled: boolean;
     readonly status: string;
@@ -125,7 +262,10 @@ export function PlacesView(props: {
   const [relayUrlInput, setRelayUrlInput] = useState('');
   const [mintedRelayPayload, setMintedRelayPayload] = useState('');
   const [mintedRelayQrSvg, setMintedRelayQrSvg] = useState('');
+  const [passkeys, setPasskeys] = useState<PasskeyCredentialView[]>([]);
   const [passkeyCount, setPasskeyCount] = useState<number | null>(null);
+  const [passkeyLabel, setPasskeyLabel] = useState('');
+  const [registeringPasskey, setRegisteringPasskey] = useState(false);
   const [clusterRoutes, setClusterRoutes] = useState<readonly ClusterNodeRouteEntry[]>([]);
   const [clusterRoutesAvailable, setClusterRoutesAvailable] = useState(false);
   const [clusterPower, setClusterPower] = useState<ClusterPowerSummary | undefined>(undefined);
@@ -264,14 +404,22 @@ export function PlacesView(props: {
       setSecVal('');
       setSchedules([]);
       setChannels([]);
+      setChannelDlq([]);
+      setChannelListenerBusyId(null);
+      setChProjectId('');
       setPairingBaseOrigin(getDefaultPairingOrigin(client));
       setPairedDevices([]);
+      setRenamingDeviceId(null);
+      setRenameDeviceDraft('');
       setRelayStatus(null);
       setRelayCodes([]);
       setRelayDeviceId('');
       setRelayLabel('');
       setRelayUrlInput('');
+      setPasskeys([]);
       setPasskeyCount(null);
+      setPasskeyLabel('');
+      setRegisteringPasskey(false);
       setClusterRoutes([]);
       setClusterRoutesAvailable(false);
       setClusterPower(undefined);
@@ -306,9 +454,13 @@ export function PlacesView(props: {
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setSchedules(res.schedules ?? []);
       } else if (targetTab === 'channels') {
-        const res = await reqClient.call<{ profiles: typeof channels }>('channels.listProfiles', {});
+        const [res, dlqRes] = await Promise.all([
+          reqClient.call<{ profiles: typeof channels }>('channels.listProfiles', {}),
+          reqClient.call<{ items?: ChannelDlqItemView[] }>('channels.dlq.list', { status: 'queued' }).catch(() => ({ items: [] })),
+        ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setChannels(res.profiles ?? []);
+        setChannelDlq(Array.isArray(dlqRes?.items) ? dlqRes.items : []);
       } else if (targetTab === 'power') {
         setPowerBusy(true);
         try {
@@ -361,7 +513,7 @@ export function PlacesView(props: {
           const [relayRes, codesRes, credsRes, routesRes] = await Promise.all([
             reqClient.call<NonNullable<typeof relayStatus>>('relay.reachability.status', {}).catch(() => null),
             reqClient.call<{ codes?: typeof relayCodes }>('relay.codes.list', {}).catch(() => null),
-            reqClient.call<{ credentials?: readonly unknown[] }>('stepup.credentials.list', {}).catch(() => null),
+            reqClient.call<{ credentials?: readonly PasskeyCredentialView[] }>('stepup.credentials.list', {}).catch(() => null),
             fetchClusterNodeRoutes(reqClient).catch(() => ({ available: false, source: 'disabled' as const, routes: [] })),
           ]);
           if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
@@ -370,7 +522,9 @@ export function PlacesView(props: {
             setRelayUrlInput(relayRes.relayUrl);
           }
           setRelayCodes(codesRes?.codes ?? []);
-          setPasskeyCount(Array.isArray(credsRes?.credentials) ? credsRes.credentials.length : null);
+          const nextCreds = Array.isArray(credsRes?.credentials) ? [...credsRes.credentials] : [];
+          setPasskeys(nextCreds);
+          setPasskeyCount(Array.isArray(credsRes?.credentials) ? nextCreds.length : null);
           setClusterRoutes(routesRes.routes);
           setClusterRoutesAvailable(routesRes.available);
           setClusterPower('power' in routesRes ? routesRes.power : undefined);
@@ -736,16 +890,37 @@ export function PlacesView(props: {
           {tab === 'channels' && (() => {
             const targetPlaceholders: Readonly<Record<typeof chKind, string>> = {
               webhook: 'https://hooks.example.com/goodvibes',
-              slack: 'https://hooks.slack.com/services/...',
-              discord: 'https://discord.com/api/webhooks/...',
-              telegram: '<botToken>:<chatId>',
-              whatsapp: '<phoneNumberId>:<accessToken>:<recipientPhone>',
+              slack: 'C0123456789 (inbound + replies) or https://hooks.slack.com/services/... (outbound only)',
+              discord: '123456789012345678 (channel ID) or https://discord.com/api/webhooks/... (outbound only)',
+              telegram: '<chatId> or <chatId>:<allowedSenderId1,id2>',
+              whatsapp: '<phoneNumberId>:<recipientPhone or *>',
               ntfy: 'https://ntfy.sh/<topic>',
-              homeassistant: 'https://homeassistant.local:8123|<notify_service>',
-              matrix: 'https://matrix.example.org|<roomId>',
+              homeassistant: 'persistent_notification or notify.mobile_app_phone',
+              matrix: 'https://matrix.example.org|!roomId:matrix.example.org',
               teams: 'https://outlook.office.com/webhook/...',
-              mattermost: 'https://mattermost.example.org|<channelId>',
+              mattermost: 'https://mattermost.example.org|<channelId> or webhook URL',
               irc: 'ircs://irc.libera.chat:6697/#channel',
+            };
+            const targetHelpers: Readonly<Record<typeof chKind, string>> = {
+              webhook: 'HTTPS webhook endpoint for outbound notifications.',
+              slack: 'Use a Slack channel ID (e.g. C0123456789) with SLACK_BOT_TOKEN / SLACK_APP_TOKEN / SLACK_SIGNING_SECRET in Encrypted Secrets for inbound messages & replies, or a webhook URL for outbound-only.',
+              discord: 'Use a numeric Discord channel ID with DISCORD_BOT_TOKEN in Encrypted Secrets for Gateway listening & replies, or a webhook URL for outbound-only.',
+              telegram: 'Enter the numeric Telegram chat ID (optionally :<allowedSenderIds>). Store TELEGRAM_BOT_TOKEN in Encrypted Secrets.',
+              whatsapp: 'Format: <phoneNumberId>:<recipientPhone> (or "*" for inbound-only). Store WHATSAPP_ACCESS_TOKEN, WHATSAPP_APP_SECRET & WHATSAPP_VERIFY_TOKEN in Encrypted Secrets.',
+              ntfy: 'Public ntfy topic URL. For private topics, also store NTFY_ACCESS_TOKEN and NTFY_SERVER_URL in Encrypted Secrets.',
+              homeassistant: 'Notify service slug (not a URL), e.g. persistent_notification or notify.mobile_app_phone.',
+              matrix: 'Format: <homeserverUrl>|!<roomId>:<server>. Store MATRIX_ACCESS_TOKEN in Encrypted Secrets.',
+              teams: 'HTTPS Incoming Webhook URL for Microsoft Teams.',
+              mattermost: 'Format: <serverUrl>|<channelId> (with MATTERMOST_TOKEN in Secrets) or an HTTPS webhook URL.',
+              irc: 'TLS-only ircs://<host>[:6697]/#<channel>.',
+            };
+            const getListenerMethods = (c: { kind: string; target: string }): { readonly start: string; readonly stop: string; readonly label: string } | null => {
+              const isUrl = /^https?:\/\//i.test(c.target.trim());
+              if (c.kind === 'telegram' && !isUrl) return { start: 'channels.telegram.startPolling', stop: 'channels.telegram.stopPolling', label: 'Polling' };
+              if (c.kind === 'slack' && !isUrl) return { start: 'channels.slack.startSocket', stop: 'channels.slack.stopSocket', label: 'Socket' };
+              if (c.kind === 'discord' && !isUrl) return { start: 'channels.discord.startGateway', stop: 'channels.discord.stopGateway', label: 'Gateway' };
+              if (c.kind === 'ntfy') return { start: 'channels.ntfy.startSubscriber', stop: 'channels.ntfy.stopSubscriber', label: 'Stream' };
+              return null;
             };
             return (
               <div className="gv-dest-stack">
@@ -767,6 +942,18 @@ export function PlacesView(props: {
                   </select>
                   <input className="gv-input" placeholder="Channel label" value={chLabel} onChange={(e) => setChLabel(e.target.value)} />
                   <input className="gv-input" placeholder={targetPlaceholders[chKind]} value={chTarget} onChange={(e) => setChTarget(e.target.value)} />
+                  <div className="gv-muted" style={{ fontSize: 11 }}>{targetHelpers[chKind]}</div>
+                  <select
+                    aria-label="Channel target project"
+                    className="gv-select"
+                    value={chProjectId}
+                    onChange={(e) => setChProjectId(e.target.value)}
+                  >
+                    <option value="">Target project: Auto (active project)</option>
+                    {state.projects.map((p) => (
+                      <option key={p.id} value={p.id}>{p.name} ({p.id})</option>
+                    ))}
+                  </select>
                   <button
                     type="button"
                     className="gv-btn gv-btn-accent"
@@ -776,10 +963,17 @@ export function PlacesView(props: {
                       if (!reqClient) return;
                       const reqHostGen = hostGenRef.current;
                       try {
-                        await callWithStepUp('channels.upsertProfile', { kind: chKind, label: chLabel.trim(), target: chTarget.trim(), enabled: true });
+                        await callWithStepUp('channels.upsertProfile', {
+                          kind: chKind,
+                          label: chLabel.trim(),
+                          target: chTarget.trim(),
+                          enabled: true,
+                          ...(chProjectId.trim() ? { projectId: chProjectId.trim() } : {}),
+                        });
                         if (!isCurrentHost(reqClient, reqHostGen)) return;
                         setChLabel('');
                         setChTarget('');
+                        setChProjectId('');
                         await loadTab();
                         if (isCurrentHost(reqClient, reqHostGen)) onNotify('Saved channel profile', 'success');
                       } catch (err) {
@@ -794,13 +988,48 @@ export function PlacesView(props: {
                   <strong>Configured Channels ({channels.length})</strong>
                   {channels.length === 0 ? (
                     <div className="gv-muted" style={{ fontSize: 12 }}>No channels configured yet.</div>
-                  ) : channels.map((c) => (
+                  ) : channels.map((c) => {
+                    const listenerMethods = getListenerMethods(c);
+                    return (
                     <div key={c.id} className="gv-row-between" style={{ gap: 8 }}>
                       <div style={{ minWidth: 0 }}>
                         <strong>{c.label}</strong> ({c.kind})
+                        {c.projectId && <span className="gv-pill" style={{ marginLeft: 6 }}>project: {c.projectId}</span>}
+                        {c.listenerActive && <span className="gv-pill gv-pill-ok" style={{ marginLeft: 6 }}>listening</span>}
                         <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{c.target}</div>
                       </div>
                       <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
+                        {listenerMethods && c.enabled && (
+                          <button
+                            type="button"
+                            className="gv-btn"
+                            disabled={channelListenerBusyId !== null}
+                            onClick={async () => {
+                              const reqClient = client;
+                              if (!reqClient) return;
+                              const reqHostGen = hostGenRef.current;
+                              const stopping = c.listenerActive === true;
+                              setChannelListenerBusyId(c.id);
+                              try {
+                                await callWithStepUp(
+                                  stopping ? listenerMethods.stop : listenerMethods.start,
+                                  { channelId: c.id },
+                                );
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                await loadTab('channels');
+                                if (isCurrentHost(reqClient, reqHostGen)) {
+                                  onNotify(`${stopping ? 'Stopped' : 'Started'} ${c.label} ${listenerMethods.label} listener`, 'success');
+                                }
+                              } catch (err) {
+                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                              } finally {
+                                if (isCurrentHost(reqClient, reqHostGen)) setChannelListenerBusyId(null);
+                              }
+                            }}
+                          >
+                            {c.listenerActive ? `Stop ${listenerMethods.label}` : `Start ${listenerMethods.label}`}
+                          </button>
+                        )}
                         <label className="gv-row" style={{ gap: 4, fontSize: 11, cursor: 'pointer' }}>
                           <input
                             type="checkbox"
@@ -816,7 +1045,6 @@ export function PlacesView(props: {
                                   id: c.id,
                                   kind: c.kind,
                                   label: c.label,
-                                  target: c.target,
                                   enabled: nextEnabled,
                                 });
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
@@ -858,8 +1086,68 @@ export function PlacesView(props: {
                         </button>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
+              </div>
+              <div className="gv-card" data-testid="channel-dlq-panel">
+                <div className="gv-row-between">
+                  <strong>Failed Channel Deliveries (DLQ: {channelDlq.length})</strong>
+                  <button type="button" className="gv-btn" onClick={() => void loadTab('channels')}>Refresh</button>
+                </div>
+                {channelDlq.length === 0 ? (
+                  <div className="gv-muted" style={{ fontSize: 12 }}>No failed channel deliveries queued for replay.</div>
+                ) : (
+                  channelDlq.slice(0, 10).map((item) => (
+                    <div key={item.id} className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <strong><code>{item.channelId}</code></strong> · <span className="gv-muted">{item.maskedTarget}</span>
+                        <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>
+                          {item.errorReason} — {item.text.slice(0, 120)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="gv-btn gv-btn-accent"
+                        onClick={async () => {
+                          const reqClient = client;
+                          if (!reqClient) return;
+                          const reqHostGen = hostGenRef.current;
+                          try {
+                            await callWithStepUp('channels.dlq.replay', { id: item.id });
+                            if (!isCurrentHost(reqClient, reqHostGen)) return;
+                            await loadTab('channels');
+                            if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Replayed dead-letter message ${item.id}`, 'success');
+                          } catch (err) {
+                            if (!isCurrentHost(reqClient, reqHostGen)) return;
+                            if (err instanceof Error && /toCurrent:\s*true/i.test(err.message)) {
+                              setConfirmAction({
+                                title: 'Channel Destination Changed',
+                                message: `Channel "${item.channelId}" target changed since this delivery failed. Replay to the current channel target instead?`,
+                                confirmLabel: 'Replay to Current Target',
+                                danger: true,
+                                run: async () => {
+                                  try {
+                                    await callWithStepUp('channels.dlq.replay', { id: item.id, toCurrent: true });
+                                    if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                    await loadTab('channels');
+                                    if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Replayed ${item.id} to current target`, 'success');
+                                  } catch (replayErr) {
+                                    if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(replayErr);
+                                  }
+                                },
+                              });
+                            } else {
+                              notifyRpcErr(err);
+                            }
+                          }
+                        }}
+                      >
+                        Replay
+                      </button>
+                    </div>
+                  ))
+                )}
               </div>
               <Suspense fallback={<div className="gv-card gv-muted">Loading Extended Channel Vault Config…</div>}>
                 <EcosystemOpsPanel client={client} initialSection="channels" onNotify={onNotify} />
@@ -890,6 +1178,17 @@ export function PlacesView(props: {
                     {pairingAssessment.warning}
                   </div>
                 )}
+                {!remoteDevicesRestricted && (
+                  <label className="gv-row" style={{ gap: 6, fontSize: 12, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      aria-label="Grant approvals and admin scope to paired device"
+                      checked={pairingGrantAdmin}
+                      onChange={(e) => setPairingGrantAdmin(e.target.checked)}
+                    />
+                    Allow approvals &amp; admin actions (required for approval push notifications)
+                  </label>
+                )}
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -904,6 +1203,9 @@ export function PlacesView(props: {
                       return;
                     }
                     const effectiveOrigin = savePairingOrigin(assessment.origin, reqClient) ?? assessment.origin;
+                    const requestedScopes = (!remoteDevicesRestricted && pairingGrantAdmin)
+                      ? ['session:read', 'session:write', 'admin']
+                      : ['session:read', 'session:write'];
                     mintingPairingRef.current = true;
                     setMintingPairing(true);
                     try {
@@ -911,6 +1213,7 @@ export function PlacesView(props: {
                         const qr = await callWithStepUp<{ code: string; url: string; svg: string }>('remote.pairingQr', {
                           baseUrl: effectiveOrigin,
                           ttlMs: 300_000,
+                          scopes: requestedScopes,
                         });
                         if (!isCurrentHost(reqClient, reqHostGen)) return;
                         if (activeTabRef.current === 'remote') {
@@ -919,7 +1222,10 @@ export function PlacesView(props: {
                       } catch (qrErr) {
                         if (!isCurrentHost(reqClient, reqHostGen)) return;
                         if (isStepUpCancelledError(qrErr)) throw qrErr;
-                        const res = await callWithStepUp<{ code: string }>('remote.createPairingCode', { ttlMs: 300_000 });
+                        const res = await callWithStepUp<{ code: string }>('remote.createPairingCode', {
+                          ttlMs: 300_000,
+                          scopes: requestedScopes,
+                        });
                         if (!isCurrentHost(reqClient, reqHostGen)) return;
                         if (activeTabRef.current === 'remote') {
                           showPairingSecret(res.code, '', '', 300_000);
@@ -1129,31 +1435,151 @@ export function PlacesView(props: {
                   <div className="gv-muted" style={{ fontSize: 12 }}>No paired remote devices yet.</div>
                 ) : (
                   pairedDevices.map((d) => (
-                    <div key={d.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                      <div>
-                        <strong>{d.name}</strong> <code>({d.id})</code>
-                        <div className="gv-muted" style={{ fontSize: 11 }}>Scopes: {d.scopes.join(', ')}</div>
+                    <div key={d.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        {renamingDeviceId === d.id ? (
+                          <div className="gv-row" style={{ gap: 4 }}>
+                            <input
+                              className="gv-input"
+                              aria-label={`New name for ${d.name}`}
+                              value={renameDeviceDraft}
+                              onChange={(e) => setRenameDeviceDraft(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="gv-btn gv-btn-accent"
+                              disabled={!renameDeviceDraft.trim()}
+                              onClick={async () => {
+                                const nextName = renameDeviceDraft.trim();
+                                if (!nextName) return;
+                                setRenamingDeviceId(null);
+                                await runStepUpAwareRemoteRpc('remote.renameDevice', { deviceId: d.id, name: nextName }, `Renamed device to ${nextName}`);
+                              }}
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              className="gv-btn"
+                              onClick={() => {
+                                setRenamingDeviceId(null);
+                                setRenameDeviceDraft('');
+                              }}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <strong>{d.name}</strong> <code>({d.id})</code>
+                            <div className="gv-muted" style={{ fontSize: 11 }}>Scopes: {d.scopes.join(', ')}</div>
+                          </>
+                        )}
                       </div>
                       {d.revokedAt ? (
                         <span className="gv-pill">revoked</span>
                       ) : (
-                        <button
-                          type="button"
-                          className="gv-btn gv-btn-danger"
-                          onClick={() => setConfirmAction({
-                            title: 'Revoke Paired Device?',
-                            message: `Revoke access for paired device "${d.name}" (${d.id})? Any active sessions from this device will be disconnected.`,
-                            confirmLabel: 'Revoke Device',
-                            danger: true,
-                            run: () => runStepUpAwareRemoteRpc('remote.revokeDevice', { deviceId: d.id }, `Revoked ${d.name}`),
-                          })}
-                        >
-                          Revoke
-                        </button>
+                        <div className="gv-row" style={{ gap: 4, flexShrink: 0 }}>
+                          {renamingDeviceId !== d.id && (
+                            <button
+                              type="button"
+                              className="gv-btn"
+                              onClick={() => {
+                                setRenamingDeviceId(d.id);
+                                setRenameDeviceDraft(d.name);
+                              }}
+                            >
+                              Rename
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="gv-btn gv-btn-danger"
+                            onClick={() => setConfirmAction({
+                              title: 'Revoke Paired Device?',
+                              message: `Revoke access for paired device "${d.name}" (${d.id})? Any active sessions from this device will be disconnected.`,
+                              confirmLabel: 'Revoke Device',
+                              danger: true,
+                              run: () => runStepUpAwareRemoteRpc('remote.revokeDevice', { deviceId: d.id }, `Revoked ${d.name}`),
+                            })}
+                          >
+                            Revoke
+                          </button>
+                        </div>
                       )}
                     </div>
                   ))
                 )}
+
+                <div className="gv-section-label">Step-Up Passkeys (WebAuthn)</div>
+                <div className="gv-muted" style={{ fontSize: 11 }}>
+                  Register a local passkey before enabling <code>remote.requireStepUpForMutations</code>.
+                </div>
+                <div className="gv-row" style={{ gap: 6 }}>
+                  <input
+                    className="gv-input"
+                    style={{ flex: 1 }}
+                    aria-label="Passkey label"
+                    placeholder="Passkey label (e.g. Laptop Touch ID)"
+                    value={passkeyLabel}
+                    onChange={(e) => setPasskeyLabel(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-accent"
+                    disabled={registeringPasskey || !client}
+                    onClick={async () => {
+                      const reqClient = client;
+                      if (!reqClient || registeringPasskey) return;
+                      const reqHostGen = hostGenRef.current;
+                      setRegisteringPasskey(true);
+                      try {
+                        const created = await registerBrowserPasskey({
+                          callRpc: (method, params) => callWithStepUp(method, params),
+                          label: passkeyLabel.trim() || 'Local Passkey',
+                        });
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        setPasskeyLabel('');
+                        await loadTab('remote');
+                        if (isCurrentHost(reqClient, reqHostGen)) {
+                          onNotify(`Registered passkey "${created.label}"`, 'success');
+                        }
+                      } catch (err) {
+                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                      } finally {
+                        if (isCurrentHost(reqClient, reqHostGen)) setRegisteringPasskey(false);
+                      }
+                    }}
+                  >
+                    {registeringPasskey ? 'Registering…' : 'Register Passkey'}
+                  </button>
+                </div>
+                {passkeys.map((pk) => (
+                  <div key={pk.credentialId} className="gv-row-between" style={{ fontSize: 12 }}>
+                    <span>
+                      <strong>{pk.label}</strong>
+                      {pk.algorithm && <span className="gv-pill" style={{ marginLeft: 6 }}>{pk.algorithm}</span>}
+                      <span className="gv-muted" style={{ marginLeft: 6 }}><code>{pk.credentialId.slice(0, 12)}…</code></span>
+                    </span>
+                    {pk.revokedAt ? (
+                      <span className="gv-pill">revoked</span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="gv-btn gv-btn-danger"
+                        onClick={() => setConfirmAction({
+                          title: 'Remove Passkey?',
+                          message: `Revoke passkey "${pk.label}" (${pk.credentialId.slice(0, 12)}…)?`,
+                          confirmLabel: 'Remove Passkey',
+                          danger: true,
+                          run: () => runStepUpAwareRemoteRpc('stepup.credentials.remove', { credentialId: pk.credentialId }, `Removed passkey ${pk.label}`),
+                        })}
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                ))}
               </div>
 
               <div className="gv-card" data-relay-pairing-panel="true">

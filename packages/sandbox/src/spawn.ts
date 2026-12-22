@@ -442,7 +442,11 @@ export function spawnContainedProcess(
           resourceLimits: options.resourceLimits,
         });
     if (wrapped.containmentStatus === 'unavailable' && wrapped.containmentWarning) {
-      options.onContainmentFallback?.(wrapped.containmentWarning);
+      if (options.onContainmentFallback) {
+        options.onContainmentFallback(wrapped.containmentWarning);
+      } else {
+        console.warn(`[goodvibes:sandbox] ${wrapped.containmentWarning}`);
+      }
     }
     if (wrapped.sandboxBackend === 'landlock') {
       cleanEnv['BUN_BE_BUN'] = '1';

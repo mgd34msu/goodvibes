@@ -50,6 +50,8 @@ export interface OidcSsoConfig {
   readonly roleClaim?: string | undefined;
   readonly roleMapping?: Readonly<Record<string, OidcMappedRole>> | undefined;
   readonly defaultRole?: OidcMappedRole | undefined;
+  readonly allowedEmails?: readonly string[] | undefined;
+  readonly allowedEmailDomains?: readonly string[] | undefined;
   readonly requireEmailVerified?: boolean | undefined;
   readonly allowInsecureLoopback?: boolean | undefined;
   readonly clockSkewSeconds?: number | undefined;
@@ -660,6 +662,25 @@ export class OidcSsoService {
     }
 
     const email = asOptionalString(claims['email']);
+    const allowedEmails = (this.config.allowedEmails ?? [])
+      .map((e) => e.trim().toLowerCase())
+      .filter((e) => e.length > 0);
+    const allowedEmailDomains = (this.config.allowedEmailDomains ?? [])
+      .map((d) => d.trim().toLowerCase().replace(/^@+/, ''))
+      .filter((d) => d.length > 0);
+    if (allowedEmails.length > 0 || allowedEmailDomains.length > 0) {
+      if (!email) {
+        throw new Error('OIDC ID token rejected: email claim is required when email or domain allowlists are configured');
+      }
+      const normalizedEmail = email.toLowerCase();
+      const atIdx = normalizedEmail.lastIndexOf('@');
+      const emailDomain = atIdx > 0 ? normalizedEmail.slice(atIdx + 1) : '';
+      const emailMatched = allowedEmails.includes(normalizedEmail);
+      const domainMatched = emailDomain.length > 0 && allowedEmailDomains.includes(emailDomain);
+      if (!emailMatched && !domainMatched) {
+        throw new Error('OIDC ID token rejected: email is not permitted by configured allowlist');
+      }
+    }
     const name = asOptionalString(claims['name']);
     const { groups, role } = this.mapRoleFromClaims(claims);
 

@@ -7,6 +7,7 @@ import {
   type WorkspaceArtifactProof,
 } from './evidence.ts';
 import {
+  autoCommitContractWorktree,
   canonicalizeExistingDir,
   filterNonDeletedWorktreePaths,
   inspectGitWorktreeState,
@@ -634,6 +635,36 @@ export async function onPostTurnImpl(
             attempt.contractId,
             attempt.id,
             { summary: `${summaryText}\n[worktree verification failed: worktree provisioner unavailable]`.slice(0, 600) },
+            guardOpts,
+          );
+        }
+        // Auto-stage and commit clean non-ignored edits left in the attempt's isolated worktree
+        // so valid agent work is not rejected merely because the agent did not run `git commit`.
+        let canonWtPathForCommit: string;
+        try {
+          canonWtPathForCommit = canonicalizeExistingDir(attempt.worktreePath, 'Contract attempt worktree');
+        } catch (err) {
+          const safeReason = redactLocalText(err instanceof Error ? err.message : String(err));
+          return host.failAttemptAndConsumeFixRound(
+            attempt.contractId,
+            attempt.id,
+            { summary: `${summaryText}\n[worktree verification failed: ${safeReason}]`.slice(0, 600) },
+            guardOpts,
+          );
+        }
+        const autoCommitRes = await autoCommitContractWorktree(
+          canonWtPathForCommit,
+          attempt.branchName,
+          `Contract attempt ${attempt.id}: ${attempt.label}`,
+          host.isOsContainmentRequired(),
+        );
+        if (!isStillCurrent()) return null;
+        if (!autoCommitRes.ok) {
+          const safeReason = redactLocalText(autoCommitRes.reason);
+          return host.failAttemptAndConsumeFixRound(
+            attempt.contractId,
+            attempt.id,
+            { summary: `${summaryText}\n[worktree auto-commit failed: ${safeReason}]`.slice(0, 600) },
             guardOpts,
           );
         }

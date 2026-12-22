@@ -56,6 +56,13 @@ export function activateSettingsEntry(
   const hostGen = tui.hostGen;
   const rawIdx = wm.entries.findIndex((e) => e.id === entry.id);
   if (entry.kind === 'toggle' && entry.settingKey) {
+    if (entry.settingKey === 'channels.enabled' && tui.deps.sshActive) {
+      const msg = 'Chat App Bridges (mod-channels) cannot be enabled or disabled while --ssh remote-only isolation is active.';
+      wm.statusNotice = msg;
+      actions.setTransientStatus(msg);
+      actions.renderNow();
+      return;
+    }
     const seq = nextModalEntrySeq(wm, entry.id);
     const prevShowThinking = tui.showThinking;
     const prevShowUsage = tui.showUsage;
@@ -65,7 +72,13 @@ export function activateSettingsEntry(
     if (entry.id === 'toggle:showThinking') tui.showThinking = nextBool;
     if (entry.id === 'toggle:showUsage') tui.showUsage = nextBool;
     wm.statusNotice = `${entry.label}: ${nextVal}`;
-    void tui.client.call('settings.set', { key: entry.settingKey, value: nextBool })
+    const applyToggle = entry.settingKey === 'channels.enabled'
+      ? (async () => {
+          await tui.client.call('modules.setEnabled', { moduleId: 'mod-channels', enabled: nextBool });
+          await tui.client.call('settings.set', { key: 'channels.enabled', value: nextBool }).catch(() => {});
+        })()
+      : tui.client.call('settings.set', { key: entry.settingKey, value: nextBool });
+    void applyToggle
       .then(() => {
         if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
         actions.setTransientStatus(`${entry.label}: ${nextVal}`);
@@ -832,6 +845,21 @@ export function handleOnboardingModalKey(
               },
             });
           }
+        } else if (f.id === 'channels.enabled') {
+          const nextEnabled = Boolean(f.value);
+          saveTasks.push({
+            topicIdx: tIdx,
+            fieldIdx: fIdx,
+            label: f.label,
+            submittedValue: f.value,
+            run: async () => {
+              if (tui.deps.sshActive) {
+                throw new Error('Chat App Bridges (mod-channels) cannot be changed while --ssh remote-only isolation is active.');
+              }
+              await tui.client.call('modules.setEnabled', { moduleId: 'mod-channels', enabled: nextEnabled });
+              await tui.client.call('settings.set', { key: 'channels.enabled', value: nextEnabled }).catch(() => {});
+            },
+          });
         } else {
           const rawVal = typeof f.value === 'string' ? f.value.trim() : f.value;
           const settingVal = f.id === 'context.autoCompactThreshold' ? Number(rawVal) : rawVal;

@@ -74,6 +74,8 @@ export interface ClientRuntimeState {
   readonly messageCursorById?: Readonly<Record<string, number>> | undefined;
   readonly needsResync?: boolean | undefined;
   readonly resyncSessionIds?: readonly string[] | undefined;
+  /** Monotonic counter incremented whenever a snapshot replaces state after a gap or stream-budget burst resync. */
+  readonly resyncEpoch?: number | undefined;
   readonly lastError?: string | undefined;
 }
 
@@ -235,6 +237,7 @@ export function createInitialClientState(): ClientRuntimeState {
     ptyTotalLenById: {},
     thinkingByMessage: {},
     lastUsageBySession: {},
+    resyncEpoch: 0,
   };
 }
 
@@ -330,6 +333,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   if (deletedAtCursorBySession && Object.keys(deletedAtCursorBySession).length === 0) {
     deletedAtCursorBySession = undefined;
   }
+  const nextResyncEpoch = clearDetailCaches ? (state.resyncEpoch ?? 0) + 1 : (state.resyncEpoch ?? 0);
   const {
     suspendedBySession: _prevSuspended,
     lastSignalBySession: _prevSignal,
@@ -343,6 +347,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   return {
     ...baseState,
     cursor: nextCursor,
+    resyncEpoch: nextResyncEpoch,
     permissionMode: snap.permissionMode,
     autonomyLevel: snap.autonomyLevel ?? permissionModeToAutonomyLevel(snap.permissionMode),
     defaultDriver: snap.defaultDriver,

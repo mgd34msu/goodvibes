@@ -1,4 +1,5 @@
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { Database } from 'bun:sqlite';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
@@ -301,6 +302,102 @@ describe('BootRollbackCoordinator hardening', () => {
       expect(readFileSync(daemonPath, 'utf8')).toBe('daemon-4.1.0');
       expect(readFileSync(cliPath, 'utf8')).toBe('cli-4.1.0');
       expect(readFileSync(agentPath, 'utf8')).toBe('agent-4.1.0');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('captures pre-migration SQLite snapshot on upgrade and restores matching DB alongside binaries on crash-loop rollback', () => {
+    const dir = makeTempDir('gv-br-db-rollback-');
+    try {
+      const binDir = join(dir, 'bin');
+      const dataDir = join(dir, 'data');
+      mkdirSync(binDir, { mode: 0o700 });
+      mkdirSync(dataDir, { mode: 0o700 });
+
+      const binPath = join(binDir, 'goodvibes-daemon');
+      const dbPath = join(dataDir, 'goodvibes.db');
+
+      // Seed a v4.2.0 SQLite DB at schema version 1
+      const initDb = new Database(dbPath);
+      initDb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE schema_migrations (namespace TEXT, version INTEGER, name TEXT, checksum TEXT, applied_at INTEGER);
+        INSERT INTO schema_migrations VALUES ('core', 1, 'v1', 'abc', 1000);
+        CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+        INSERT INTO notes VALUES (1, 'pre-upgrade-data');
+      `);
+      initDb.close();
+
+      // v4.2.0 booted healthy previously
+      let now = 1_700_000_000_000;
+      const oldCoord = new BootRollbackCoordinator({
+        dataDir,
+        currentVersion: '4.2.0',
+        targets: [{ label: 'goodvibes-daemon', path: binPath }],
+        dbPath,
+        now: () => { now += 5_000; return now; },
+      });
+      oldCoord.markBootHealthy();
+
+      // Upgrade to 4.3.0 with kept 4.2.0 .previous binary
+      writeFileSync(binPath, 'daemon-bad-4.3.0', 'utf8');
+      writeFileSync(`${binPath}.previous`, 'daemon-good-4.2.0', 'utf8');
+      writePreviousVersionSidecar(binPath, '4.2.0');
+
+      const newCoord = new BootRollbackCoordinator({
+        dataDir,
+        currentVersion: '4.3.0',
+        targets: [{ label: 'goodvibes-daemon', path: binPath }],
+        dbPath,
+        now: () => { now += 5_000; return now; },
+      });
+      newCoord.recordPreviousVersion('4.2.0', '4.3.0');
+
+      // Attempt 1: checkRollbackOnly does not rollback; ensurePreMigrationDbBackup snapshots pre-upgrade v4.2.0 DB
+      expect(newCoord.checkAndApplyRollbackOnly().rolledBack).toBe(false);
+      expect(newCoord.ensurePreMigrationDbBackup({ coreLatestVersion: 2, daemonLatestVersion: 1 })).toBe(true);
+      expect(existsSync(newCoord.getDbRollbackBackupPath()!)).toBe(true);
+
+      // Simulate v4.3.0 applying a forward schema migration v2 and writing new rows
+      const migDb = new Database(dbPath);
+      migDb.exec(`
+        INSERT INTO schema_migrations VALUES ('core', 2, 'v2_breaking', 'def', 2000);
+        INSERT INTO notes VALUES (2, 'post-upgrade-row');
+      `);
+      migDb.close();
+      // Record failed start #1
+      newCoord.recordBootAttempt();
+
+      // Attempt 2: ensurePreMigrationDbBackup MUST NOT overwrite the pre-upgrade v4.2.0 backup with migrated v2 DB!
+      expect(newCoord.checkAndApplyRollbackOnly().rolledBack).toBe(false);
+      expect(newCoord.ensurePreMigrationDbBackup({ coreLatestVersion: 2, daemonLatestVersion: 1 })).toBe(false);
+      newCoord.recordBootAttempt();
+
+      // Attempt 3: fails again
+      expect(newCoord.checkAndApplyRollbackOnly().rolledBack).toBe(false);
+      newCoord.recordBootAttempt();
+
+      // Attempt 4: checkAndApplyRollbackOnly triggers atomic rollback of BOTH binary AND DB snapshot!
+      const rolled = newCoord.checkAndApplyRollbackOnly();
+      expect(rolled.rolledBack).toBe(true);
+      if (rolled.rolledBack) {
+        expect(rolled.restored).toEqual(['goodvibes-daemon', 'goodvibes.db']);
+      }
+      expect(readFileSync(binPath, 'utf8')).toBe('daemon-good-4.2.0');
+
+      // Restored DB must be back at schema v1 with pre-upgrade data and no stale v2 migration row
+      const restoredDb = new Database(dbPath);
+      try {
+        const maxVer = restoredDb
+          .query<{ v: number }, []>("SELECT MAX(version) AS v FROM schema_migrations WHERE namespace = 'core'")
+          .get()?.v;
+        const rows = restoredDb.query<{ body: string }, []>('SELECT body FROM notes ORDER BY id ASC').all();
+        expect(maxVer).toBe(1);
+        expect(rows.map((r) => r.body)).toEqual(['pre-upgrade-data']);
+      } finally {
+        restoredDb.close();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -538,7 +538,13 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     const validKind = kind && VALID_BUNDLE_KINDS.has(kind) ? kind : undefined;
     await runMutating(`trust:${cleanId}:${tier}`, async (reqClient, reqHostGen) => {
       const trimmedPem = verifyPubkeyPem.trim();
-      await invokeAdminRpc('plugins.trust.set', {
+      const res = await invokeAdminRpc<{
+        readonly plugins?: ReadonlyArray<{
+          readonly id?: string;
+          readonly state?: string;
+          readonly reason?: string;
+        }>;
+      }>('plugins.trust.set', {
         id: cleanId,
         tier,
         ...(validKind ? { kind: validKind } : {}),
@@ -546,7 +552,22 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         ...(trimmedPem ? { publicKeyPem: trimmedPem } : {}),
       });
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      onNotify(`Set trust for "${cleanId}" to ${tier}`, 'success');
+      const updated = Array.isArray(res?.plugins)
+        ? res.plugins.find((entry) => entry?.id === cleanId)
+        : undefined;
+      if (updated?.state === 'quarantined') {
+        onNotify(
+          `Trust saved for "${cleanId}", but plugin remains quarantined (${updated.reason ?? 'quarantined'}).`,
+          'error',
+        );
+        return;
+      }
+      onNotify(
+        tier === 'trusted' && !trimmedPem
+          ? `Granted operator-confirmed unsigned "trusted" tier to "${cleanId}" (bound to current SHA-256 digest)`
+          : `Set trust for "${cleanId}" to ${tier}`,
+        'success',
+      );
     });
   };
 
@@ -554,9 +575,12 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     const cleanId = id.trim();
     if (!cleanId) return;
     if (tier === 'trusted') {
+      const hasPubkey = verifyPubkeyPem.trim().length > 0;
       setConfirmAction({
         title: 'Elevate Plugin to Trusted Tier?',
-        message: `Elevating "${cleanId}" to "trusted" grants its declared high-risk capabilities (such as fs.write, network.outbound, and shell.exec) bound to its verified content digest. Continue?`,
+        message: hasPubkey
+          ? `Elevating "${cleanId}" to "trusted" will verify its Ed25519 signature against the provided public key and grant its declared high-risk capabilities (such as fs.write, network.outbound, and shell.exec) bound to its verified content digest. Continue?`
+          : `No Ed25519 public key is set — confirming will grant operator-confirmed unsigned "trusted" tier to "${cleanId}" (enabling its declared high-risk capabilities such as fs.write, network.outbound, and shell.exec), bound to its current SHA-256 content digest (any file change will automatically revoke trust). To verify a publisher signature instead, paste the Ed25519 public key PEM above first. Continue?`,
         confirmLabel: 'Grant Trusted Tier',
         run: async () => {
           await executeSetTrust(cleanId, 'trusted', kind);

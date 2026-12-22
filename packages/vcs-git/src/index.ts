@@ -42,12 +42,15 @@ export interface GitStatusSummary {
   readonly totalDeletions: number;
 }
 
+export type ManagedWorktreeKind = 'user' | 'subagent' | 'contract' | 'handoff';
+
 export interface GitWorktreeInfo {
   readonly path: string;
   readonly branch: string;
   readonly headSha: string;
   readonly isMain: boolean;
   readonly markedByProduct?: boolean | undefined;
+  readonly ownership?: ManagedWorktreeKind | undefined;
   readonly locked?: boolean | undefined;
 }
 
@@ -92,6 +95,7 @@ export interface RemoveManagedWorktreeOptions extends VcsContainmentOptions {
   readonly deleteBranch?: boolean | undefined;
   readonly branchName?: string | undefined;
   readonly force?: boolean | undefined;
+  readonly forceDeleteBranch?: boolean | undefined;
 }
 
 export interface RemoveManagedWorktreeResult {
@@ -110,6 +114,8 @@ export interface PruneOrphanManagedWorktreesResult {
   readonly deletedBranches: readonly string[];
   readonly skippedActivePaths: readonly string[];
   readonly skippedUnmarkedPaths: readonly string[];
+  readonly skippedUserWorktreePaths: readonly string[];
+  readonly skippedDirtyPaths: readonly string[];
   readonly skippedTooNewPaths: readonly string[];
   readonly errors: readonly { readonly worktreePath: string; readonly error: string }[];
 }
@@ -269,20 +275,58 @@ function isWorktreeLockedInCommonDir(worktreePath: string, commonGitDir: string 
   return false;
 }
 
+function inferDefaultWorktreeOwnership(branchName?: string): ManagedWorktreeKind {
+  if (!branchName) return 'user';
+  if (branchName.startsWith('gv/subagent-')) return 'subagent';
+  if (branchName.startsWith('gv/contract-')) return 'contract';
+  if (branchName.startsWith('gv/handoff-')) return 'handoff';
+  return 'user';
+}
+
+function parseProductWorktreeMarker(raw: string, branchName?: string): ManagedWorktreeKind | null {
+  switch (raw) {
+    case 'user\n':
+      return 'user';
+    case 'ephemeral:subagent\n':
+      return 'subagent';
+    case 'ephemeral:contract\n':
+      return 'contract';
+    case 'ephemeral:handoff\n':
+      return 'handoff';
+    case 'ephemeral\n': {
+      const inferred = inferDefaultWorktreeOwnership(branchName);
+      return inferred === 'user' ? 'subagent' : inferred;
+    }
+    case '1\n':
+      // Legacy v4.2.2 marker: only treat managed ephemeral branch prefixes as auto-prunable;
+      // preserve user branches (e.g. feat/x) created before ownership markers existed.
+      return branchName && MANAGED_ORPHAN_BRANCH_RE.test(branchName)
+        ? inferDefaultWorktreeOwnership(branchName)
+        : 'user';
+    default:
+      return null;
+  }
+}
+
 /** Record durable product-ownership marker inside the worktree's git administrative directory. */
-export function markProductWorktree(worktreePath: string, expectedCommonGitDir?: string): boolean {
+export function markProductWorktree(
+  worktreePath: string,
+  expectedCommonGitDir?: string,
+  ownership: ManagedWorktreeKind = 'user',
+): boolean {
   const adminDir = worktreeAdminDir(worktreePath, expectedCommonGitDir);
   if (!adminDir) return false;
   const markerPath = join(adminDir, PRODUCT_WORKTREE_MARKER_FILE);
+  const payload = ownership === 'user' ? 'user\n' : `ephemeral:${ownership}\n`;
   try {
-    writeFileSync(markerPath, '1\n', { mode: 0o600, flag: 'wx' });
+    writeFileSync(markerPath, payload, { mode: 0o600, flag: 'wx' });
     return true;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
       try {
         const st = lstatSync(markerPath);
-        if (!st.isSymbolicLink() && st.isFile() && st.size <= 16) {
-          return readFileSync(markerPath, 'utf8') === '1\n';
+        if (!st.isSymbolicLink() && st.isFile() && st.size <= 32) {
+          return parseProductWorktreeMarker(readFileSync(markerPath, 'utf8')) !== null;
         }
       } catch {
         return false;
@@ -292,16 +336,29 @@ export function markProductWorktree(worktreePath: string, expectedCommonGitDir?:
   }
 }
 
+/** Return the GoodVibes worktree ownership kind (`user` vs ephemeral `subagent`/`contract`/`handoff`), or `null` if unmarked. */
+export function getProductWorktreeOwnership(
+  worktreePath: string,
+  expectedCommonGitDir?: string,
+  branchName?: string,
+): ManagedWorktreeKind | null {
+  const adminDir = worktreeAdminDir(worktreePath, expectedCommonGitDir);
+  if (!adminDir) return null;
+  try {
+    const markerPath = join(adminDir, PRODUCT_WORKTREE_MARKER_FILE);
+    const st = lstatSync(markerPath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size === 0 || st.size > 32) {
+      return null;
+    }
+    return parseProductWorktreeMarker(readFileSync(markerPath, 'utf8'), branchName);
+  } catch {
+    return null;
+  }
+}
+
 /** True when `worktreePath` carries GoodVibes's durable worktree ownership marker. */
 export function isMarkedProductWorktree(worktreePath: string, expectedCommonGitDir?: string): boolean {
-  const adminDir = worktreeAdminDir(worktreePath, expectedCommonGitDir);
-  if (!adminDir) return false;
-  try {
-    const st = lstatSync(join(adminDir, PRODUCT_WORKTREE_MARKER_FILE));
-    return !st.isSymbolicLink() && st.isFile();
-  } catch {
-    return false;
-  }
+  return getProductWorktreeOwnership(worktreePath, expectedCommonGitDir) !== null;
 }
 
 export interface GitExecOptions extends VcsContainmentOptions {
@@ -769,15 +826,18 @@ export async function listWorktrees(cwd: string, containment?: VcsContainmentOpt
   const flush = (): void => {
     if (current.path !== undefined && current.path.length > 0) {
       const isMain = entries.length === 0;
+      const branch = current.branch ?? 'detached';
+      const ownership =
+        isMain || expectedCommonGitDir === undefined
+          ? null
+          : getProductWorktreeOwnership(current.path, expectedCommonGitDir, branch);
       entries.push({
         path: current.path,
         headSha: current.head ?? '',
-        branch: current.branch ?? 'detached',
+        branch,
         isMain,
-        markedByProduct:
-          isMain || expectedCommonGitDir === undefined
-            ? false
-            : isMarkedProductWorktree(current.path, expectedCommonGitDir),
+        markedByProduct: ownership !== null,
+        ...(ownership !== null ? { ownership } : {}),
         ...(current.locked ? { locked: true } : {}),
       });
     }
@@ -810,6 +870,7 @@ export async function createWorktree(input: {
   readonly branchName: string;
   readonly worktreePath: string;
   readonly baseRef?: string | undefined;
+  readonly ownership?: ManagedWorktreeKind | undefined;
 } & VcsContainmentOptions): Promise<GitWorktreeInfo> {
   const c = pickContainment(input);
   const safeRepoRoot = assertSafeWorkspaceDir(input.repoRoot, 'repoRoot');
@@ -858,8 +919,9 @@ export async function createWorktree(input: {
     throw new Error(`git worktree add failed: ${res.stderr || res.stdout}`);
   }
   const expectedCommonGitDir = resolveRepoCommonGitDir(safeRepoRoot);
+  const effectiveOwnership = input.ownership ?? inferDefaultWorktreeOwnership(branchName);
   const markedByProduct = expectedCommonGitDir !== undefined
-    ? markProductWorktree(target, expectedCommonGitDir)
+    ? markProductWorktree(target, expectedCommonGitDir, effectiveOwnership)
     : false;
   const head = await git(target, ['rev-parse', 'HEAD'], c);
   return {
@@ -868,6 +930,7 @@ export async function createWorktree(input: {
     headSha: head.stdout.trim(),
     isMain: false,
     markedByProduct,
+    ...(markedByProduct ? { ownership: effectiveOwnership } : {}),
   };
 }
 
@@ -1323,7 +1386,8 @@ export async function removeManagedWorktree(
   await removeWorktree(safeRepoRoot, safeWorktreePath, opts?.force ?? false, c);
 
   if (opts?.deleteBranch && branchToDelete) {
-    const delRes = await git(safeRepoRoot, ['branch', opts.force ? '-D' : '-d', branchToDelete], c);
+    const branchDeleteFlag = (opts.force || opts.forceDeleteBranch) ? '-D' : '-d';
+    const delRes = await git(safeRepoRoot, ['branch', branchDeleteFlag, branchToDelete], c);
     if (!delRes.ok) {
       throw new Error(
         `Removed worktree "${safeWorktreePath}", but failed to delete branch "${branchToDelete}": ${delRes.stderr.trim() || delRes.stdout.trim()}`,
@@ -1438,6 +1502,8 @@ export async function pruneOrphanManagedWorktrees(
   const deletedBranches: string[] = [];
   const skippedActivePaths: string[] = [];
   const skippedUnmarkedPaths: string[] = [];
+  const skippedUserWorktreePaths: string[] = [];
+  const skippedDirtyPaths: string[] = [];
   const skippedTooNewPaths: string[] = [];
   const errors: Array<{ readonly worktreePath: string; readonly error: string }> = [];
 
@@ -1446,8 +1512,17 @@ export async function pruneOrphanManagedWorktrees(
     const wtPath = normalizeWorktreePathForComparison(wt.path);
     if (wtPath === safeRepoRoot) continue;
 
-    if (expectedCommonGitDir === undefined || !isMarkedProductWorktree(wtPath, expectedCommonGitDir)) {
+    const ownership = expectedCommonGitDir === undefined
+      ? null
+      : getProductWorktreeOwnership(wtPath, expectedCommonGitDir, wt.branch);
+    if (ownership === null) {
       skippedUnmarkedPaths.push(wtPath);
+      continue;
+    }
+
+    // NEVER auto-prune user-created worktrees (created via WebUI Add / CLI /worktrees create / git.worktree.create).
+    if (ownership === 'user') {
+      skippedUserWorktreePaths.push(wtPath);
       continue;
     }
 
@@ -1461,6 +1536,19 @@ export async function pruneOrphanManagedWorktrees(
       if (activityMs > 0 && nowMs - activityMs < minAgeMs) { skippedTooNewPaths.push(wtPath); continue; }
     }
 
+    // Fail-closed dirty guard: NEVER delete ANY worktree with uncommitted or untracked changes.
+    if (existsSync(wtPath)) {
+      const statusRes = await git(
+        wtPath,
+        ['-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '-z'],
+        { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES },
+      );
+      if (!statusRes.ok || statusRes.truncated || statusRes.stdout.length > 0) {
+        skippedDirtyPaths.push(wtPath);
+        continue;
+      }
+    }
+
     const canDeleteBranch = deleteBranches
       && Boolean(wt.branch)
       && wt.branch !== 'detached'
@@ -1469,8 +1557,8 @@ export async function pruneOrphanManagedWorktrees(
     try {
       const res = await removeManagedWorktree(safeRepoRoot, wtPath, {
         ...c,
-        force: true,
-        ...(canDeleteBranch ? { deleteBranch: true, branchName: wt.branch } : {}),
+        force: false,
+        ...(canDeleteBranch ? { deleteBranch: true, branchName: wt.branch, forceDeleteBranch: true } : {}),
       });
       removedWorktreePaths.push(res.removedWorktreePath);
       if (res.deletedBranch) {
@@ -1489,6 +1577,8 @@ export async function pruneOrphanManagedWorktrees(
     deletedBranches,
     skippedActivePaths,
     skippedUnmarkedPaths,
+    skippedUserWorktreePaths,
+    skippedDirtyPaths,
     skippedTooNewPaths,
     errors,
   };
@@ -1922,16 +2012,8 @@ export async function restoreHiddenCheckpoint(input: {
       }
     }
 
-    // 2. Invoke driver conversation rollback only after checkpoint validation & read-tree succeeded.
-    let driverRolledBack = false;
-    if (input.rollbackDriver) {
-      driverRolledBack = await input.rollbackDriver();
-      if (!driverRolledBack && !input.forceFilesystemOnly) {
-        throw new Error('Driver refused conversation rollback; pass forceFilesystemOnly to revert files alone.');
-      }
-    }
-
-    // 3. Capture pre-restore safety checkpoint so every rewind is reversible ("restore-the-restore")
+    // 2. Capture pre-restore safety checkpoint FIRST so every rewind is reversible ("restore-the-restore")
+    //    and file restoration can be rolled back if driver conversation rollback later refuses or fails.
     const safetyCheckpoint = input.skipSafetyCheckpoint
       ? undefined
       : await createHiddenCheckpoint({
@@ -1942,7 +2024,7 @@ export async function restoreHiddenCheckpoint(input: {
           label: `Pre-restore safety checkpoint before ${input.checkpoint.id}`,
         });
 
-    // 4. Remove post-checkpoint files NOT in targetFiles BEFORE checkout-index so directory-vs-file
+    // 3. Remove post-checkpoint files NOT in targetFiles BEFORE checkout-index so directory-vs-file
     //    replacements never fail mid-checkout with EISDIR/ENOTDIR.
     const removedFiles: string[] = [];
     for (const relPath of beforeFiles) {
@@ -1969,7 +2051,7 @@ export async function restoreHiddenCheckpoint(input: {
       }
     }
 
-    // 5. Clear any remaining file-vs-directory collisions on target paths (e.g. gitignored files inside a
+    // 4. Clear any remaining file-vs-directory collisions on target paths (e.g. gitignored files inside a
     //    directory where target expects a regular file, or a file/symlink where target expects a directory).
     for (const relTarget of targetFiles) {
       const relCheck = isSafeRepoRelativePath(absRoot, relTarget);
@@ -2005,13 +2087,42 @@ export async function restoreHiddenCheckpoint(input: {
       }
     }
 
-    // 6. Checkout target tree into working directory using the isolated temporary GIT_INDEX_FILE
+    // 5. Checkout target tree into working directory using the isolated temporary GIT_INDEX_FILE
     //    so the user's real `.git/index` (staged hunks/files) is NEVER clobbered and subdirectory
     //    restores NEVER touch files outside `safeCwd`.
     if (hasTargetSubtree && targetFiles.length > 0) {
       const checkoutIdxRes = await git(safeCwd, ['checkout-index', '-a', '-f'], indexExecOpts);
       if (!checkoutIdxRes.ok) {
         throw new Error(`Checkpoint restore checkout-index failed: ${checkoutIdxRes.stderr || checkoutIdxRes.stdout}`);
+      }
+    }
+
+    // 6. Invoke irreversible driver conversation rollback ONLY AFTER filesystem restoration succeeded.
+    //    If the driver refuses or throws, restore the pre-restore safety checkpoint so files and
+    //    conversation history never desynchronize.
+    let driverRolledBack = false;
+    if (input.rollbackDriver) {
+      try {
+        driverRolledBack = await input.rollbackDriver();
+        if (!driverRolledBack && !input.forceFilesystemOnly) {
+          throw new Error('Driver refused conversation rollback; pass forceFilesystemOnly to revert files alone.');
+        }
+      } catch (driverErr) {
+        if (safetyCheckpoint) {
+          try {
+            await restoreHiddenCheckpoint({
+              ...c,
+              cwd: safeCwd,
+              checkpoint: safetyCheckpoint,
+              cleanUntracked: input.cleanUntracked,
+              skipSafetyCheckpoint: true,
+              forceFilesystemOnly: true,
+            });
+          } catch {
+            // Best-effort filesystem rollback to pre-restore safety checkpoint
+          }
+        }
+        throw driverErr;
       }
     }
 
@@ -2200,7 +2311,7 @@ export function createVcsGitModule(options?: {
     manifest: {
       id: 'vcs-git',
       name: 'Git & Worktrees',
-      version: '4.2.1',
+      version: '4.2.2',
       kind: 'vcs',
       description: 'Git status, unified diffs, per-thread worktrees, and hidden-ref checkpoints',
       capabilities: [
@@ -2272,7 +2383,7 @@ export function createVcsGitModule(options?: {
           worktreePath: z.string().min(1),
           baseRef: z.string().optional(),
         }),
-        handler: async (input) => createWorktree({ ...containment, ...input }),
+        handler: async (input) => createWorktree({ ...containment, ...input, ownership: 'user' }),
       });
       ctx.registerRpc({
         method: 'git.worktree.remove',

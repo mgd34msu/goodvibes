@@ -70,7 +70,7 @@ export const DEFAULT_PLUGIN_RUNTIME_VERSION: string = (() => {
   } catch {
     // fallback if bundled standalone
   }
-  return '4.2.1';
+  return '4.2.2';
 })();
 
 /** Parse a `major.minor.patch` semver tuple (optionally prefixed with `v` or `>=`). */
@@ -867,6 +867,7 @@ export interface PluginTrustRecord {
   readonly signatureFingerprint?: string | undefined;
   readonly signatureAlgorithm?: 'ed25519-v1' | undefined;
   readonly codeVerified?: boolean | undefined;
+  readonly operatorConfirmed?: boolean | undefined;
   readonly boundDir?: string | undefined;
   readonly contentDigest?: string | undefined;
 }
@@ -875,6 +876,28 @@ export interface ResolvedPluginTrust {
   readonly effectiveTier: PluginTrustTier;
   readonly record?: PluginTrustRecord | undefined;
   readonly unappliedTier?: 'files-changed' | 'moved' | 'unbound' | undefined;
+}
+
+/**
+ * Resolve the runtime-effective trust tier for a content-bound trust resolution:
+ * - Preserves `'trusted'` when `codeVerified === true` (Ed25519 signature + code digests verified),
+ *   when `allowUnverifiedTrusted === true` (explicit host override), OR when an operator explicitly
+ *   confirmed an unsigned grant (`grantedBy === 'operator'`, `operatorConfirmed === true`, and
+ *   content-bound via `contentDigest`).
+ * - Otherwise downgrades unverified `'trusted'` grants to `'limited'`.
+ */
+export function resolveEffectiveRuntimeTrustTier(
+  resolved: ResolvedPluginTrust,
+  allowUnverifiedTrusted: boolean,
+): PluginTrustTier {
+  if (resolved.effectiveTier !== 'trusted') return resolved.effectiveTier;
+  if (allowUnverifiedTrusted) return 'trusted';
+  const rec = resolved.record;
+  if (rec?.codeVerified === true) return 'trusted';
+  if (rec?.grantedBy === 'operator' && rec.operatorConfirmed === true && Boolean(rec.contentDigest)) {
+    return 'trusted';
+  }
+  return 'limited';
 }
 
 interface TrustFileShape {
@@ -918,6 +941,8 @@ export class PluginTrustStore {
             }
             const codeVerified = rec['codeVerified'];
             if (codeVerified !== undefined && typeof codeVerified !== 'boolean') continue;
+            const operatorConfirmed = rec['operatorConfirmed'];
+            if (operatorConfirmed !== undefined && typeof operatorConfirmed !== 'boolean') continue;
             const grantedByRaw = rec['grantedBy'];
             if (grantedByRaw !== undefined && grantedByRaw !== 'operator' && grantedByRaw !== 'signed-manifest') {
               continue;
@@ -938,6 +963,7 @@ export class PluginTrustStore {
               ...(sigFp !== undefined ? { signatureFingerprint: sigFp } : {}),
               ...(sigAlg !== undefined ? { signatureAlgorithm: sigAlg } : {}),
               ...(codeVerified !== undefined ? { codeVerified } : {}),
+              ...(operatorConfirmed !== undefined ? { operatorConfirmed } : {}),
               ...(boundDir !== undefined ? { boundDir } : {}),
               ...(contentDigest !== undefined ? { contentDigest } : {}),
             };
@@ -968,6 +994,7 @@ export class PluginTrustStore {
       readonly grantedBy?: 'operator' | 'signed-manifest' | undefined;
       readonly signatureFingerprint?: string | undefined;
       readonly codeVerified?: boolean | undefined;
+      readonly operatorConfirmed?: boolean | undefined;
     },
   ): PluginTrustRecord {
     if (!pluginName || FORBIDDEN_PROTO_KEYS.has(pluginName)) {
@@ -1087,6 +1114,7 @@ export class PluginTrustStore {
       grantedBy: opts?.grantedBy ?? 'operator',
       ...(opts?.signatureFingerprint ? { signatureFingerprint: opts.signatureFingerprint, signatureAlgorithm: 'ed25519-v1' as const } : {}),
       ...(opts?.codeVerified !== undefined ? { codeVerified: opts.codeVerified } : {}),
+      ...(opts?.operatorConfirmed !== undefined ? { operatorConfirmed: opts.operatorConfirmed } : {}),
       ...(boundDir !== undefined ? { boundDir } : {}),
       ...(contentDigest !== undefined ? { contentDigest } : {}),
     };

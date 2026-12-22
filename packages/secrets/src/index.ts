@@ -2602,7 +2602,7 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: { re
     manifest: {
       id: 'core-secrets',
       name: 'Encrypted Secrets Store',
-      version: '4.2.1',
+      version: '4.2.2',
       kind: 'core',
       description: 'AES-256-GCM encrypted at-rest credential store with scope-registry enforcement',
       capabilities: ['secrets.set', 'secrets.list', 'secrets.has', 'secrets.delete'],

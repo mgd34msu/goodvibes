@@ -20,9 +20,9 @@
  *   bun scripts/release-smoke.ts --bin-dir <dir> [--runtime-dir <dir>]
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 interface CliArgs {
   readonly binDir: string;
@@ -540,6 +540,83 @@ async function run(): Promise<void> {
       new Promise<number>((r) => setTimeout(() => r(-1), 10_000)),
     ]);
     assert(exitCode === 0, `goodvibes-daemon did not exit cleanly on SIGTERM (exitCode=${exitCode})`);
+
+    // 8. Verify compiled `goodvibes web --port 0` serves packaged web-dist/index.html without needing a repo checkout
+    if (args.runtimeDir) {
+      const cliWebDataDir = join(smokeRoot, 'gv-cli-web-data');
+      mkdirSync(cliWebDataDir, { recursive: true, mode: 0o700 });
+      const siblingWebDistExists = (() => {
+        try {
+          const realBinDir = dirname(realpathSync(goodvibesBin));
+          return existsSync(join(realBinDir, 'web-dist', 'index.html'));
+        } catch {
+          return false;
+        }
+      })();
+      const cliWebEnv: Record<string, string> = {
+        PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+        HOME: homeDir,
+        TMPDIR: smokeRoot,
+        GOODVIBES_HOME: cliWebDataDir,
+        ...(siblingWebDistExists ? {} : { GOODVIBES_WEB_DIST_DIR: join(args.runtimeDir, 'web-dist') }),
+      };
+      let cliWebProc: ReturnType<typeof Bun.spawn> | undefined;
+      let cliWebStdout = '';
+      let cliWebStderr = '';
+      try {
+        cliWebProc = Bun.spawn([goodvibesBin, 'web', '--port', '0'], {
+          cwd: workspaceDir,
+          env: cliWebEnv,
+          stdout: 'pipe',
+          stderr: 'pipe',
+        });
+        void drainStream(cliWebProc.stdout, (s) => { cliWebStdout += s; });
+        void drainStream(cliWebProc.stderr, (s) => { cliWebStderr += s; });
+        const cliDiscoveryPath = join(cliWebDataDir, 'daemon.json');
+        const cliDiscovery = await waitFor<{ readonly url: string }>(
+          'compiled goodvibes web startup & daemon.json',
+          async () => {
+            if (cliWebProc && cliWebProc.exitCode !== null) {
+              throw new Error(`goodvibes web exited prematurely (${cliWebProc.exitCode}): ${cliWebStderr || cliWebStdout}`);
+            }
+            if (!existsSync(cliDiscoveryPath)) return undefined;
+            const parsed = JSON.parse(readFileSync(cliDiscoveryPath, 'utf8')) as {
+              readonly url?: string | undefined;
+            };
+            if (!parsed.url) return undefined;
+            const healthResp = await fetch(`${parsed.url}/health`);
+            if (!healthResp.ok) return undefined;
+            return { url: parsed.url };
+          },
+          25_000,
+          75,
+        );
+        const cliWebIndexResp = await fetch(`${cliDiscovery.url}/`);
+        assert(
+          cliWebIndexResp.ok,
+          `Expected compiled \`goodvibes web\` to serve web-dist/index.html at ${cliDiscovery.url}/, got HTTP ${cliWebIndexResp.status}`,
+        );
+        const cliWebHtml = await cliWebIndexResp.text();
+        assert(cliWebHtml.toLowerCase().includes('<html'), 'Served `goodvibes web` root did not contain <html');
+        assert(
+          cliWebStdout.includes('WebUI available at '),
+          `Expected \`goodvibes web\` stdout to announce WebUI availability, got: ${cliWebStdout}`,
+        );
+        console.log('[release-smoke] OK compiled `goodvibes web --port 0` serves packaged web-dist/index.html');
+
+        cliWebProc.kill('SIGTERM');
+        const cliWebExitCode = await Promise.race([
+          cliWebProc.exited,
+          new Promise<number>((r) => setTimeout(() => r(-1), 10_000)),
+        ]);
+        assert(cliWebExitCode === 0, `goodvibes web did not exit cleanly on SIGTERM (exitCode=${cliWebExitCode})`);
+      } finally {
+        if (cliWebProc && cliWebProc.exitCode === null) {
+          try { cliWebProc.kill('SIGKILL'); } catch { /* ignore */ }
+        }
+      }
+    }
+
     console.log('[release-smoke] ALL COMPILED-BINARY RELEASE CHECKS PASSED.');
   } catch (err) {
     if (daemonStderr.trim()) {

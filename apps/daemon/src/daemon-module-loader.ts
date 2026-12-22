@@ -185,6 +185,7 @@ export function createContractWorktreeTools(deps: {
         repoRoot: input.projectPath,
         branchName,
         worktreePath,
+        ownership: 'contract',
         requireOsContainment: requireGitOsContainment,
       });
       return {
@@ -1121,7 +1122,7 @@ export async function registerCoreAndBuiltinModules(deps: {
     manifest: {
       id: 'core',
       name: 'GoodVibes Kernel Core',
-      version: '4.2.1',
+      version: '4.2.2',
       kind: 'core',
       description: 'Projects, sessions, turns, queues, approvals, drivers, settings, and module control',
       capabilities: ['sessions', 'turns', 'queues', 'approvals', 'drivers', 'modules'],
@@ -1219,14 +1220,29 @@ export async function registerCoreAndBuiltinModules(deps: {
                       throw new Error(`Cannot restore checkpoint while session "${sessionId}" is ${sess.status}`);
                     }
                     const expectedCwd = resolveSessionCwd(sessionId);
-                    if (!rawCwd || !expectedCwd || canonicalizeWorktreePath(rawCwd) !== canonicalizeWorktreePath(expectedCwd)) {
-                      throw new Error(`Forbidden: git.checkpoint.restore cwd must match session "${sessionId}" workspace`);
+                    const allowedWritableRoots = new Set<string>();
+                    if (expectedCwd) {
+                      allowedWritableRoots.add(canonicalizeWorktreePath(expectedCwd));
+                    }
+                    const sessionWsCtx = daemonCtx.execution?.getSessionWorkspaceContext(sessionId);
+                    if (sessionWsCtx) {
+                      for (const attached of sessionWsCtx.attachedRoots) {
+                        if (attached.readOnly === true) continue;
+                        allowedWritableRoots.add(canonicalizeWorktreePath(attached.worktreePath ?? attached.path));
+                      }
+                    }
+                    const canonicalRawCwd = rawCwd ? canonicalizeWorktreePath(rawCwd) : '';
+                    if (!canonicalRawCwd || !allowedWritableRoots.has(canonicalRawCwd)) {
+                      throw new Error(`Forbidden: git.checkpoint.restore cwd must match session "${sessionId}" workspace or an attached writable repository`);
                     }
                     const trackedCp = sink.listCheckpoints(sessionId).find(
                       (c) => c.id === checkpointId && c.sessionId === sessionId && c.commitSha.toLowerCase() === commitSha,
                     );
                     if (!trackedCp) {
                       throw new Error(`Checkpoint "${checkpointId}" is not a verified checkpoint for session "${sessionId}"`);
+                    }
+                    if (trackedCp.repoPath && canonicalizeWorktreePath(trackedCp.repoPath) !== canonicalRawCwd) {
+                      throw new Error(`Forbidden: git.checkpoint.restore cwd does not match checkpoint "${checkpointId}" repository`);
                     }
                     const forceFsOnly = rec?.['forceFilesystemOnly'] === true;
                     const explicitRollbackTurns =
@@ -1264,8 +1280,16 @@ export async function registerCoreAndBuiltinModules(deps: {
                         }
                       }
                     }
-                    const forwardedInput = !forceFsOnly && rec
-                      ? { ...rec, rollbackTurns: effectiveRollbackTurns }
+                    // When no live driver session (or rollback-capable driver) is attached—such as after a
+                    // daemon restart or rewind—complete file + stored-timeline restore cleanly instead of failing.
+                    const dsBeforeRestore = activeDriverSessions.get(sessionId);
+                    const hasLiveDriverRollback = Boolean(dsBeforeRestore?.session.rollback);
+                    const forwardedInput = rec
+                      ? {
+                          ...rec,
+                          ...(forceFsOnly || !hasLiveDriverRollback ? { forceFilesystemOnly: true } : {}),
+                          ...(!forceFsOnly ? { rollbackTurns: effectiveRollbackTurns } : {}),
+                        }
                       : input;
                     const innerHandler = reg.handler as (args: unknown) => Promise<RollbackSyncResult>;
                     const res = await innerHandler(forwardedInput);
@@ -1279,12 +1303,30 @@ export async function registerCoreAndBuiltinModules(deps: {
                     if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
                       throw new Error(`Cannot commit checkpoint restore for session "${sessionId}": status changed to "${liveSess.status}"`);
                     }
-                    pendingContextEdits.delete(sessionId);
-                    nativeDriver?.clearContextEdits(sessionId);
-                    const ds = activeDriverSessions.get(sessionId);
-                    (ds?.session as NativeDriverSession | undefined)?.clearContextEdits?.();
-                    if (!forceFsOnly && res?.driverRolledBack && rewindAnchorMessageId !== undefined) {
+                    const shouldEvictDriverSession = !forceFsOnly && !res?.driverRolledBack;
+                    const liveDs = activeDriverSessions.get(sessionId);
+                    if (shouldEvictDriverSession && liveDs) {
+                      activeDriverSessions.delete(sessionId);
+                    }
+                    if (!forceFsOnly && rewindAnchorMessageId !== undefined) {
                       sink.rewindSessionMessages(sessionId, rewindAnchorMessageId, secretValuesProvider());
+                    }
+                    pendingContextEdits.delete(sessionId);
+                    try {
+                      nativeDriver?.clearContextEdits(sessionId);
+                    } catch {
+                      // Best-effort in-memory cleanup; SQLite rewind already succeeded
+                    }
+                    try {
+                      (liveDs?.session as NativeDriverSession | undefined)?.clearContextEdits?.();
+                    } catch {
+                      // Ignore concurrently stopped native driver session
+                    }
+                    if (shouldEvictDriverSession) {
+                      if (liveDs) {
+                        await liveDs.session.stop().catch(() => {});
+                      }
+                      await nativeDriver?.evictSession(sessionId).catch(() => {});
                     }
                     return sanitizeGitResult(res);
                   });

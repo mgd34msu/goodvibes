@@ -62,6 +62,7 @@ export interface CodexDriverOptions {
   readonly handshakeTimeoutMs?: number | undefined;
   readonly spawnImpl?: CodexSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
+  readonly onContainmentFallback?: ((warning: string) => void) | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
 }
 
@@ -148,6 +149,7 @@ export class CodexAgentDriver implements AgentDriver {
       readonly rwRoots: readonly string[];
       readonly primaryReadOnly?: boolean | undefined;
     },
+    onFallbackWarning?: (warning: string) => void,
   ): CodexSubprocessLike {
     const bin = this.options.binaryPath ?? resolveHarnessBinary('codex', { env: this.options.env }) ?? 'codex';
     const sourceEnv = this.options.env ?? process.env;
@@ -172,6 +174,17 @@ export class CodexAgentDriver implements AgentDriver {
       ? [...new Set([...binds.extraRwBinds, ...workspaceBinds.rwRoots])]
       : binds.extraRwBinds;
     const spawnContained = this.options.spawnContainedImpl ?? spawnContainedProcess;
+    let fallbackNotified = false;
+    const notifyFallback = (warning: string): void => {
+      if (fallbackNotified) return;
+      fallbackNotified = true;
+      onFallbackWarning?.(warning);
+      if (this.options.onContainmentFallback) {
+        this.options.onContainmentFallback(warning);
+      } else {
+        console.warn(`[goodvibes:codex] ${warning}`);
+      }
+    };
     const handle = spawnContained([bin, 'app-server'], {
       cwd,
       env,
@@ -181,7 +194,11 @@ export class CodexAgentDriver implements AgentDriver {
       ...(workspaceBinds?.primaryReadOnly ? { readOnlyCwd: true } : {}),
       extraRoBinds: mergedRoBinds,
       extraRwBinds: mergedRwBinds,
+      onContainmentFallback: notifyFallback,
     });
+    if (handle.containmentStatus === 'unavailable' && handle.containmentWarning) {
+      notifyFallback(handle.containmentWarning);
+    }
     if (!handle.stdin || !handle.stdout) {
       try { handle.kill(); } catch { /* ignore */ }
       throw new Error('Codex CLI failed to open stdio pipes');
@@ -312,7 +329,7 @@ export class CodexAgentDriver implements AgentDriver {
       void drainStream(proc.stderr, undefined, probeAbort.signal);
       readOutPromise = readOut();
       await req('initialize', {
-        clientInfo: { name: 'GoodVibes', version: '4.2.1' },
+        clientInfo: { name: 'GoodVibes', version: '4.2.2' },
         capabilities: { experimentalApi: true },
       });
       writeMsg({ jsonrpc: '2.0', method: 'initialized', params: {} });
@@ -439,7 +456,14 @@ export class CodexAgentDriver implements AgentDriver {
       sessionOpts.readOnlyWorkspaceRoots,
       isReadOnlySession,
     );
-    const proc = this.spawnAppServer(sessionOpts.cwd, sessionOpts.sandboxPolicy, effectiveParty, workspaceBinds);
+    let pendingContainmentWarning: string | undefined;
+    const proc = this.spawnAppServer(
+      sessionOpts.cwd,
+      sessionOpts.sandboxPolicy,
+      effectiveParty,
+      workspaceBinds,
+      (warning) => { pendingContainmentWarning = warning; },
+    );
     const handshakeTimeoutMs = Math.max(500, this.options.handshakeTimeoutMs ?? CODEX_HANDSHAKE_TIMEOUT_MS);
 
     let nextId = 1;
@@ -1071,7 +1095,7 @@ export class CodexAgentDriver implements AgentDriver {
 
     try {
       await request('initialize', {
-        clientInfo: { name: 'GoodVibes', version: '4.2.1' },
+        clientInfo: { name: 'GoodVibes', version: '4.2.2' },
         capabilities: { experimentalApi: true },
       }, handshakeTimeoutMs);
       writeMsg({ jsonrpc: '2.0', method: 'initialized', params: {} });
@@ -1141,6 +1165,22 @@ export class CodexAgentDriver implements AgentDriver {
         }
         if (typeof sessionOpts.maxTurns === 'number' && sessionOpts.maxTurns > 0 && completedTurns >= sessionOpts.maxTurns) {
           throw new Error(`Codex session reached maxTurns limit (${sessionOpts.maxTurns})`);
+        }
+        if (pendingContainmentWarning) {
+          const warnText = pendingContainmentWarning;
+          pendingContainmentWarning = undefined;
+          const warnCallId = `sandbox-warning-codex-${Date.now()}`;
+          const warnTs = Date.now();
+          callbacks.onToolCall({
+            callId: warnCallId,
+            toolName: 'sandbox_warning',
+            status: 'done',
+            label: 'Unconfined launch (codex): running without OS sandbox',
+            detail: warnText,
+            startedAt: warnTs,
+            finishedAt: warnTs,
+          });
+          callbacks.onToolResult(warnCallId, 'done', warnText);
         }
         const promptParts: string[] = [];
         if (handoffPrefix) {

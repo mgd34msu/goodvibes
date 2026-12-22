@@ -117,7 +117,7 @@ describe('readmit slot reuse and tombstone restore', () => {
       const admit1 = await nodeA.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B',
-        candidateVersion: '4.2.1',
+        candidateVersion: '4.2.2',
         candidatePublicKeys: {
           identityPublicPem: keysB.identityPublicPem,
           agreementPublicPem: keysB.agreementPublicPem,
@@ -140,7 +140,7 @@ describe('readmit slot reuse and tombstone restore', () => {
       const admit2 = await nodeA.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B',
-        candidateVersion: '4.2.1',
+        candidateVersion: '4.2.2',
         candidatePublicKeys: {
           identityPublicPem: keysB.identityPublicPem,
           agreementPublicPem: keysB.agreementPublicPem,
@@ -168,7 +168,7 @@ describe('readmit slot reuse and tombstone restore', () => {
       const admit3 = await nodeA.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B-refreshed',
-        candidateVersion: '4.2.1',
+        candidateVersion: '4.2.2',
         candidatePublicKeys: {
           identityPublicPem: keysB.identityPublicPem,
           agreementPublicPem: keysB.agreementPublicPem,
@@ -263,7 +263,7 @@ describe('readmit slot reuse and tombstone restore', () => {
       const admitC = await nodeA.admitMember({
         candidateNodeId: 'node-c',
         candidateLabel: 'C',
-        candidateVersion: '4.2.1',
+        candidateVersion: '4.2.2',
         candidatePublicKeys: {
           identityPublicPem: keysC.identityPublicPem,
           agreementPublicPem: keysC.agreementPublicPem,
@@ -278,7 +278,7 @@ describe('readmit slot reuse and tombstone restore', () => {
       const admitB1 = await nodeA.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B',
-        candidateVersion: '4.2.1',
+        candidateVersion: '4.2.2',
         candidatePublicKeys: {
           identityPublicPem: keysB.identityPublicPem,
           agreementPublicPem: keysB.agreementPublicPem,
@@ -304,7 +304,7 @@ describe('readmit slot reuse and tombstone restore', () => {
       const admitA_fp2 = await nodeA.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B-from-A',
-        candidateVersion: '4.2.1',
+        candidateVersion: '4.2.2',
         candidatePublicKeys: {
           identityPublicPem: keysB.identityPublicPem,
           agreementPublicPem: keysB.agreementPublicPem,
@@ -325,7 +325,7 @@ describe('readmit slot reuse and tombstone restore', () => {
       const admitC_fp3 = await nodeC.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B-from-C',
-        candidateVersion: '4.2.1',
+        candidateVersion: '4.2.2',
         candidatePublicKeys: {
           identityPublicPem: keysB.identityPublicPem,
           agreementPublicPem: keysB.agreementPublicPem,
@@ -570,7 +570,7 @@ describe('readmit slot reuse and tombstone restore', () => {
       const admitB = await node.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B',
-        candidateVersion: '4.2.1',
+        candidateVersion: '4.2.2',
         candidatePublicKeys: {
           identityPublicPem: keysB.identityPublicPem,
           agreementPublicPem: keysB.agreementPublicPem,
@@ -673,7 +673,7 @@ describe('readmit slot reuse and tombstone restore', () => {
       const admitB = await nodeA.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B',
-        candidateVersion: '4.2.1',
+        candidateVersion: '4.2.2',
         candidatePublicKeys: {
           identityPublicPem: keysB.identityPublicPem,
           agreementPublicPem: keysB.agreementPublicPem,
@@ -687,7 +687,7 @@ describe('readmit slot reuse and tombstone restore', () => {
       const admitC = await nodeA.admitMember({
         candidateNodeId: 'node-c',
         candidateLabel: 'C',
-        candidateVersion: '4.2.1',
+        candidateVersion: '4.2.2',
         candidatePublicKeys: {
           identityPublicPem: keysC.identityPublicPem,
           agreementPublicPem: keysC.agreementPublicPem,

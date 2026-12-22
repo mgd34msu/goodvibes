@@ -498,7 +498,7 @@ export function createPreviewModule(registry: PreviewRegistry): GoodVibesModule 
     manifest: {
       id: 'preview',
       name: 'Embedded Live Preview',
-      version: '4.2.1',
+      version: '4.2.2',
       kind: 'core',
       description: 'Detect local dev server ports and manage embedded live preview targets',
       capabilities: ['preview.list', 'preview.scan', 'preview.register', 'preview.remove'],

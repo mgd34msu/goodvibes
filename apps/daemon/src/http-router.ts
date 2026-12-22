@@ -1,6 +1,7 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import { redactLocalText } from '@goodvibes/redaction';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import type { createUniversalHttpMcpHandler } from '@goodvibes/tools-core';
 import {
@@ -46,6 +47,56 @@ export interface DaemonHttpRouter {
     httpCtx: HttpRequestContext,
   ) => Response | Promise<Response | undefined> | undefined;
   readonly createBunServer: () => ReturnType<typeof Bun.serve<WsData>>;
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function constantTimeEqualUtf8(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+const MCP_OAUTH_PENDING_TTL_MS = 10 * 60_000;
+
+function renderMcpOAuthCallbackHtml(input: {
+  readonly status: number;
+  readonly heading: string;
+  readonly body: string;
+}): Response {
+  const safeHeading = escapeHtml(input.heading);
+  const safeBody = escapeHtml(input.body);
+  const html = [
+    '<!DOCTYPE html>',
+    '<html lang="en">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    `<title>${safeHeading} - GoodVibes</title>`,
+    '</head>',
+    '<body style="font-family:system-ui,-apple-system,sans-serif;max-width:560px;margin:48px auto;padding:0 20px;line-height:1.5;color:#111;background:#fafafa;">',
+    `<h1>${safeHeading}</h1>`,
+    `<p>${safeBody}</p>`,
+    '</body>',
+    '</html>',
+  ].join('');
+  return new Response(html, {
+    status: input.status,
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'referrer-policy': 'no-referrer',
+      ...securityHeaders(),
+    },
+  });
 }
 
 function classifyStaticPathError(err: unknown): 400 | 403 | 'enoent' | null {
@@ -324,6 +375,114 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       return daemon.execution
         ? daemon.execution.mcpGateway.handleMcpAppsHtmlRoute(req, httpCtx, helpers)
         : withCors(Response.json({ ok: false, code: 'UNAVAILABLE', message: 'MCP Apps route unavailable' }, { status: 503 }));
+    }
+    if (url.pathname === '/api/mcp/oauth/callback') {
+      if (req.method !== 'GET') {
+        return withCors(
+          new Response('Method Not Allowed', {
+            status: 405,
+            headers: {
+              ...securityHeaders(),
+              allow: 'GET, OPTIONS',
+              'cache-control': 'no-store',
+              'x-content-type-options': 'nosniff',
+            },
+          }),
+        );
+      }
+      const badRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
+      if (badRelay) return withCors(badRelay);
+      return (async (): Promise<Response> => {
+        const findPendingByState = (rawState: string): { readonly key: string; readonly flow: NonNullable<ReturnType<typeof daemon.pendingMcpOAuthFlows.get>> } | null => {
+          if (!rawState || rawState.length > 512) return null;
+          let matchedKey: string | null = null;
+          for (const key of daemon.pendingMcpOAuthFlows.keys()) {
+            if (constantTimeEqualUtf8(key, rawState)) {
+              matchedKey = key;
+            }
+          }
+          if (matchedKey === null) return null;
+          const flow = daemon.pendingMcpOAuthFlows.get(matchedKey);
+          return flow ? { key: matchedKey, flow } : null;
+        };
+
+        const rawError = url.searchParams.get('error')?.trim();
+        const rawState = url.searchParams.get('state')?.trim() ?? '';
+        if (rawError) {
+          const matchedForCleanup = findPendingByState(rawState);
+          if (matchedForCleanup) {
+            daemon.pendingMcpOAuthFlows.delete(matchedForCleanup.key);
+          }
+          const rawDesc = url.searchParams.get('error_description')?.trim();
+          const detail = redactLocalText(
+            rawDesc ? `${rawError}: ${rawDesc}` : rawError,
+            daemon.secretValuesProvider(),
+          );
+          return renderMcpOAuthCallbackHtml({
+            status: 400,
+            heading: 'MCP authorization failed',
+            body: `The authorization server returned an error (${detail}). Close this tab and retry sign-in in GoodVibes.`,
+          });
+        }
+
+        const rawCode = url.searchParams.get('code')?.trim() ?? '';
+        const rawIss = url.searchParams.get('iss')?.trim() || undefined;
+        if (!rawCode || !rawState) {
+          return renderMcpOAuthCallbackHtml({
+            status: 400,
+            heading: 'Incomplete MCP OAuth callback',
+            body: 'Missing required authorization code or state parameter. Close this tab and restart sign-in from GoodVibes.',
+          });
+        }
+
+        const matched = findPendingByState(rawState);
+        if (!matched || Date.now() - matched.flow.createdAt > MCP_OAUTH_PENDING_TTL_MS) {
+          if (matched) daemon.pendingMcpOAuthFlows.delete(matched.key);
+          return renderMcpOAuthCallbackHtml({
+            status: 400,
+            heading: 'Invalid or expired MCP OAuth state',
+            body: 'This MCP sign-in request is unknown, already used, or expired. Close this tab and start a new sign-in from GoodVibes.',
+          });
+        }
+
+        let allowHttpLoopback = false;
+        try {
+          const tokenUrl = new URL(matched.flow.asMetadata.token_endpoint);
+          if (tokenUrl.protocol === 'http:' && isLoopbackHostName(tokenUrl.hostname)) {
+            allowHttpLoopback = true;
+          }
+        } catch {
+          // Leave allowHttpLoopback false
+        }
+
+        const rpcRes = await registry.invoke('mcp.oauthComplete', {
+          state: matched.key,
+          code: rawCode,
+          ...(rawIss ? { iss: rawIss } : {}),
+          ...(allowHttpLoopback ? { allowHttp: true } : {}),
+        });
+        if (!rpcRes.ok) {
+          const safeErr = redactLocalText(rpcRes.message, daemon.secretValuesProvider());
+          const status = rpcRes.status >= 400 && rpcRes.status < 600 ? rpcRes.status : 502;
+          return renderMcpOAuthCallbackHtml({
+            status,
+            heading: 'MCP authorization could not be completed',
+            body: `Token exchange failed: ${safeErr}. Close this tab and retry sign-in from GoodVibes.`,
+          });
+        }
+
+        const resultRec = rpcRes.result && typeof rpcRes.result === 'object'
+          ? (rpcRes.result as Record<string, unknown>)
+          : undefined;
+        const serverId = typeof resultRec?.['serverId'] === 'string' && resultRec['serverId'].trim()
+          ? resultRec['serverId'].trim()
+          : matched.flow.serverId;
+        return renderMcpOAuthCallbackHtml({
+          status: 200,
+          heading: 'MCP server authorized',
+          body: `Successfully authorized MCP server "${serverId}". You can close this window and return to GoodVibes.`,
+        });
+      })();
     }
     if (url.pathname === '/health') {
       return withCors(Response.json({ ok: true, version: DAEMON_VERSION, cursor: sink.getCurrentSeq() }));

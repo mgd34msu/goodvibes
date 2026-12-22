@@ -108,7 +108,7 @@ export function createContractsModule(
     manifest: {
       id: 'mod-contracts',
       name: 'Work Contracts & Best-of-N',
-      version: '4.2.1',
+      version: '4.2.2',
       kind: 'tool-pack',
       description: 'Durable goal contracts, stakes-tiered autonomous acceptance, Best-of-N selector judging, citation verification, amendments, execution-proof attestation, and CAS Kanban triage',
       capabilities: [
@@ -611,10 +611,13 @@ export function createContractsModule(
                   );
                 }
               }
+              const candidatePrompt = provisionedWorktree
+                ? `${prompt}\n\nIsolated Git Worktree: You are running in branch "${provisionedWorktree.branchName}" (${provisionedWorktree.worktreePath}). Commit your changes cleanly on this branch before finishing (any remaining clean uncommitted edits will also be auto-committed before verification).`
+                : prompt;
               const spawned = await options.launchAttempt({
                 projectId: detail.contract.projectId,
                 title: `${detail.contract.title} — ${cand.label}`,
-                prompt,
+                prompt: candidatePrompt,
                 driverId: cand.driverId,
                 model: cand.model,
                 // Always disable implicit subagent worktree auto-provisioning in the launcher:

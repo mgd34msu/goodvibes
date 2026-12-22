@@ -6,6 +6,10 @@ import { getWrapperValueFlags, walkShellCommand, type WalkedProgram } from './sh
 import { REDIRECT_FD_PREFIX_RE, stripRedirectFdPrefix, type ShellWord } from './shell-ast/tokenizer.ts';
 import { checkCliExecToolArgs } from './product-reach-cli-exec-rules.ts';
 import {
+  extractBindingStringsForTool,
+  extractInlineCodeForTool,
+} from './inline-code-inspection.ts';
+import {
   ANCESTOR_TARGET_CMD_NAMES,
   AWK_COMMANDS,
   buildShellAssignedVarMap,
@@ -1515,6 +1519,44 @@ export function reachesProductPastGate(
               ? `Search path "${p}" includes GoodVibes state directory.`
               : `Target path "${p}" resolves inside or cannot be verified clear of GoodVibes state directory.`,
         };
+      }
+    }
+  }
+
+  // 1b. Inspect inline code payloads (`python_ptc.code`, `repl.expression`) and JSON `bindings`
+  //     against GoodVibes state homes and dynamic host-escape APIs so `python_ptc`/`repl` cannot
+  //     bypass ProductReachProbe even in YOLO mode.
+  const inlineCodeSnippets = extractInlineCodeForTool(input.toolName, input.rawInput);
+  for (const code of inlineCodeSnippets) {
+    if (codeReachesProduct(code, gvHomes)) {
+      return {
+        reachesProduct: true,
+        reason: `Inline code in "${input.toolName}" accesses GoodVibes state or dynamically resolves home/process/subprocess targets.`,
+      };
+    }
+  }
+  const bindingStrings = extractBindingStringsForTool(input.toolName, input.rawInput);
+  for (const bindingVal of bindingStrings) {
+    if (PRODUCT_HOME_LITERAL_RE.test(bindingVal) || gvHomes.some((h) => bindingVal.includes(h))) {
+      return {
+        reachesProduct: true,
+        reason: `Binding value "${bindingVal}" in "${input.toolName}" reaches GoodVibes state directory.`,
+      };
+    }
+    const looksLikePath =
+      bindingVal.startsWith('/')
+      || bindingVal.startsWith('~')
+      || bindingVal.startsWith('./')
+      || bindingVal.startsWith('../')
+      || bindingVal.startsWith('file://');
+    if (looksLikePath) {
+      for (const baseDir of allBaseDirs) {
+        if (harnessPathReachesHomes(bindingVal, baseDir, gvHomes, homeDir, false)) {
+          return {
+            reachesProduct: true,
+            reason: `Binding value "${bindingVal}" in "${input.toolName}" resolves inside GoodVibes state directory.`,
+          };
+        }
       }
     }
   }

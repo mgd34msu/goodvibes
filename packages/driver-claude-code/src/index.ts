@@ -96,6 +96,7 @@ export interface ClaudeCodeDriverOptions {
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly spawnImpl?: ClaudeSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
+  readonly onContainmentFallback?: ((warning: string) => void) | undefined;
   readonly authRunImpl?: ClaudeCommandRunner | undefined;
   readonly onAuthChanged?: ((profileId?: string) => void) | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
@@ -521,6 +522,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
 
     let activeTurn: ActiveTurn | null = null;
     let activeTurnInterruptFn: (() => void) | null = null;
+    let pendingContainmentWarning: string | undefined;
     const abortedDrainSlots: AbortedDrainSlot[] = [];
     let pendingTurnWrite: (() => void) | null = null;
     let childAbort = new AbortController();
@@ -691,6 +693,17 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             ? [...new Set([...binds.extraRwBinds, ...activeBinds.rwRoots])]
             : binds.extraRwBinds;
           const spawnContained = this.options.spawnContainedImpl ?? spawnContainedProcess;
+          let fallbackNotified = false;
+          const notifyFallback = (warning: string): void => {
+            if (fallbackNotified) return;
+            fallbackNotified = true;
+            pendingContainmentWarning = warning;
+            if (this.options.onContainmentFallback) {
+              this.options.onContainmentFallback(warning);
+            } else {
+              console.warn(`[goodvibes:claude-code] ${warning}`);
+            }
+          };
           const handle = spawnContained([bin, ...args], {
             cwd: sessionOpts.cwd,
             env,
@@ -700,7 +713,11 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             ...(activeBinds.primaryReadOnly ? { readOnlyCwd: true } : {}),
             extraRoBinds: mergedRoBinds,
             extraRwBinds: mergedRwBinds,
+            onContainmentFallback: notifyFallback,
           });
+          if (handle.containmentStatus === 'unavailable' && handle.containmentWarning) {
+            notifyFallback(handle.containmentWarning);
+          }
           if (!handle.stdin || !handle.stdout) {
             try { handle.kill(); } catch { /* ignore */ }
             throw new Error('Claude Code CLI failed to open stdio pipes');
@@ -1218,6 +1235,22 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           return { content: '', cancelled: true };
         }
         ensureProcess();
+        if (pendingContainmentWarning) {
+          const warnText = pendingContainmentWarning;
+          pendingContainmentWarning = undefined;
+          const warnCallId = `sandbox-warning-claude-code-${Date.now()}`;
+          const warnTs = Date.now();
+          callbacks.onToolCall({
+            callId: warnCallId,
+            toolName: 'sandbox_warning',
+            status: 'done',
+            label: 'Unconfined launch (claude-code): running without OS sandbox',
+            detail: warnText,
+            startedAt: warnTs,
+            finishedAt: warnTs,
+          });
+          callbacks.onToolResult(warnCallId, 'done', warnText);
+        }
         return new Promise<DriverTurnResult>((resolve, reject) => {
           const turnAbort = new AbortController();
           let abortHandled = false;

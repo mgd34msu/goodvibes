@@ -2301,7 +2301,7 @@ export function createWorkflowsModule(
     manifest: {
       id: 'mod-workflows',
       name: 'DAG Workflows',
-      version: '4.2.1',
+      version: '4.2.2',
       kind: 'tool-pack',
       description: 'SQLite-persisted resumable parallel DAG workflows with prompt/tool/approval steps, step checkpoints, conditional branching, file-conflict serialization, and per-step retries',
       capabilities: [
@@ -2313,6 +2313,7 @@ export function createWorkflowsModule(
         'workflows.runs',
         'workflows.runDetail',
         'workflows.cancel',
+        'workflows.executeStep',
       ],
     },
     setup(ctx) {
@@ -2455,6 +2456,59 @@ export function createWorkflowsModule(
           const cancelled = assertActive().cancelRun(p.runId);
           if (cancelled) publishWorkflowRunEvent(ctx, { runId: p.runId, workflowId: p.runId, status: 'cancelled' });
           return { cancelled };
+        },
+      });
+      ctx.registerRpc({
+        method: 'workflows.executeStep',
+        riskClass: 'exec',
+        exposure: 'internal',
+        authPolicy: {
+          access: 'admin',
+          peerAllowed: false,
+          sessionScoped: 'forbidden',
+          stepUp: 'never',
+        },
+        description: 'Execute a single delegated workflow step on a cluster worker node',
+        inputSchema: z.object({
+          runId: z.string().trim().min(1).max(128),
+          workflowId: z.string().trim().min(1).max(128).optional(),
+          stepId: z.string().trim().min(1).max(128),
+          stepName: z.string().trim().min(1).max(256).optional(),
+          kind: z.enum(['prompt', 'tool']).optional(),
+          prompt: z.string().trim().min(1).max(MAX_WORKFLOW_PROMPT_CHARS),
+          toolName: z.string().trim().min(1).max(128).optional(),
+          toolInput: z.record(z.unknown()).optional(),
+          priorOutputs: z.record(z.string()).optional(),
+          fencingEpoch: z.number().int().positive().optional(),
+        }),
+        handler: async (p) => {
+          assertActive();
+          const stepDef: WorkflowStepDef = {
+            id: p.stepId,
+            name: p.stepName ?? p.stepId,
+            kind: p.kind ?? 'prompt',
+            prompt: p.prompt,
+            ...(p.toolName ? { toolName: p.toolName } : {}),
+            ...(p.toolInput ? { toolInput: p.toolInput } : {}),
+          };
+          const priorOutputs = p.priorOutputs ?? {};
+          const stepCtx: WorkflowStepRunContext = {
+            runId: p.runId,
+            workflowId: p.workflowId ?? p.runId,
+            priorOutputs,
+          };
+          if (stepDef.kind === 'tool') {
+            if (!options?.toolRunner) {
+              throw new Error(`Workflow tool step "${p.stepId}" requires a configured toolRunner on this worker`);
+            }
+            if (!stepDef.toolName) {
+              throw new Error(`Workflow tool step "${p.stepId}" is missing toolName`);
+            }
+            const out = await options.toolRunner(stepDef, stepCtx);
+            return redactLocalText(out, options?.getExtraSecrets?.());
+          }
+          const out = await defaultRunner(stepDef, priorOutputs, undefined, stepCtx);
+          return redactLocalText(out, options?.getExtraSecrets?.());
         },
       });
       ctx.registerTool?.({

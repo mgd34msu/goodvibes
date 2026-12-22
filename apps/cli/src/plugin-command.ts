@@ -1300,9 +1300,27 @@ export async function handlePluginSubcommand(input: {
     }
     const confirmYes = confirmFlag.value || Boolean(input.yes);
     const { kind: qualifiedKind, bareId } = splitQualifiedTrustId(id);
-    const pluginDir = dirFlag ? resolve(cwd, dirFlag) : undefined;
+    let pluginDir = dirFlag ? resolve(cwd, dirFlag) : undefined;
     if (pluginDir && !existsSync(pluginDir)) {
       return emitError(`Plugin directory does not exist: ${pluginDir}`, 1, 'not_found');
+    }
+    // Auto-resolve installed bundle directory when `--dir` is omitted so CLI `plugin trust <id> <tier>`
+    // produces a content-bound grant (matching daemon `plugins.trust.set`) that activates cleanly on load.
+    if (!pluginDir && tier !== 'untrusted') {
+      const installedMatches = listInstalledBundles(ecosystemDir).filter(
+        (b) => b.id === bareId && (qualifiedKind === undefined || b.kind === qualifiedKind),
+      );
+      if (installedMatches.length > 1) {
+        const kinds = installedMatches.map((b) => b.kind).join(', ');
+        return emitError(
+          `Multiple installed bundles match "${id}" (${kinds}); specify a qualified id (e.g. "${installedMatches[0]!.kind}:${bareId}") or pass --dir.`,
+          2,
+          'ambiguous_bundle_id',
+        );
+      }
+      if (installedMatches.length === 1 && existsSync(installedMatches[0]!.installDir)) {
+        pluginDir = installedMatches[0]!.installDir;
+      }
     }
 
     let mainFile: string | undefined;
@@ -1397,6 +1415,7 @@ export async function handlePluginSubcommand(input: {
     let grantedBy: 'operator' | 'signed-manifest' = 'operator';
     let signatureFingerprint: string | undefined;
     let codeVerified: boolean | undefined;
+    let operatorConfirmed: boolean | undefined;
     let verifiedSnapshot: ReturnType<typeof validatePluginSignature>['snapshot'];
     let verifiedAggregateDigest: string | undefined;
 
@@ -1444,6 +1463,10 @@ export async function handlePluginSubcommand(input: {
           'trust_confirmation_required',
         );
       }
+      if (!signatureVerified && confirmYes) {
+        codeVerified = false;
+        operatorConfirmed = true;
+      }
     }
 
     try {
@@ -1455,6 +1478,7 @@ export async function handlePluginSubcommand(input: {
         grantedBy,
         ...(signatureFingerprint ? { signatureFingerprint } : {}),
         ...(codeVerified !== undefined ? { codeVerified } : {}),
+        ...(operatorConfirmed !== undefined ? { operatorConfirmed } : {}),
       });
       emit(
         { ok: true, record },

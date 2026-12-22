@@ -422,7 +422,7 @@ export function createAcpStdioHost(
               id,
               result: {
                 protocolVersion: negotiatedVer,
-                agentInfo: { name: 'GoodVibes', version: '4.2.1' },
+                agentInfo: { name: 'GoodVibes', version: '4.2.2' },
                 agentCapabilities: {
                   loadSession: Boolean(handler.loadSession),
                   promptCapabilities: {

@@ -773,10 +773,101 @@ export async function handleMcpSubcommand(input: {
     });
   }
   if (sub === 'oauth') {
-    const serverName = parsed.subArgs[1]?.trim();
+    const oauthAction = parsed.subArgs[1]?.trim();
+    if (oauthAction?.toLowerCase() === 'complete') {
+      const rest = parsed.subArgs.slice(2);
+      const completeUsage =
+        'Usage: goodvibes mcp oauth complete <state> <code> [iss] | <callbackUrl> | [serverId] --code <code> --state <state> [--iss <iss>]';
+      let code: string | undefined;
+      let state: string | undefined;
+      let iss: string | undefined;
+      let allowHttp = false;
+      const positionals: string[] = [];
+
+      for (let i = 0; i < rest.length; i += 1) {
+        const arg = rest[i]!;
+        if (arg === '--code') {
+          const val = rest[++i]?.trim();
+          if (!val) return emitUsageError(`Missing value for --code. ${completeUsage}`, parsed.output, out, errOut);
+          code = val;
+        } else if (arg.startsWith('--code=')) {
+          const val = arg.slice('--code='.length).trim();
+          if (!val) return emitUsageError(`Missing value for --code. ${completeUsage}`, parsed.output, out, errOut);
+          code = val;
+        } else if (arg === '--state') {
+          const val = rest[++i]?.trim();
+          if (!val) return emitUsageError(`Missing value for --state. ${completeUsage}`, parsed.output, out, errOut);
+          state = val;
+        } else if (arg.startsWith('--state=')) {
+          const val = arg.slice('--state='.length).trim();
+          if (!val) return emitUsageError(`Missing value for --state. ${completeUsage}`, parsed.output, out, errOut);
+          state = val;
+        } else if (arg === '--iss') {
+          const val = rest[++i]?.trim();
+          if (!val) return emitUsageError(`Missing value for --iss. ${completeUsage}`, parsed.output, out, errOut);
+          iss = val;
+        } else if (arg.startsWith('--iss=')) {
+          const val = arg.slice('--iss='.length).trim();
+          if (!val) return emitUsageError(`Missing value for --iss. ${completeUsage}`, parsed.output, out, errOut);
+          iss = val;
+        } else if (arg === '--allow-http') {
+          allowHttp = true;
+        } else if (arg.startsWith('-')) {
+          return emitUsageError(`Unknown option "${arg}". ${completeUsage}`, parsed.output, out, errOut);
+        } else {
+          positionals.push(arg.trim());
+        }
+      }
+
+      if (!code && !state && positionals.length === 1) {
+        const maybeUrl = positionals[0]!;
+        try {
+          const u = new URL(maybeUrl);
+          if (u.protocol === 'http:' || u.protocol === 'https:') {
+            const urlCode = u.searchParams.get('code')?.trim();
+            const urlState = u.searchParams.get('state')?.trim();
+            const urlIss = u.searchParams.get('iss')?.trim();
+            if (urlCode) code = urlCode;
+            if (urlState) state = urlState;
+            if (urlIss && !iss) iss = urlIss;
+          }
+        } catch {
+          // Not a callback URL
+        }
+      } else if (!code && !state && positionals.length >= 2) {
+        state = positionals[0];
+        code = positionals[1];
+        if (!iss && positionals[2]) {
+          iss = positionals[2];
+        }
+      }
+
+      if (!state || !code) {
+        return emitUsageError(completeUsage, parsed.output, out, errOut);
+      }
+
+      const res = await client.call<Record<string, unknown>>('mcp.oauthComplete', {
+        state,
+        code,
+        ...(iss ? { iss } : {}),
+        ...(allowHttp ? { allowHttp: true } : {}),
+      });
+      if (parsed.output === 'json' || parsed.output === 'stream-json') {
+        out(`${JSON.stringify({ ok: true, ...res }, null, 2)}\n`);
+      } else {
+        const completedServerId = typeof res['serverId'] === 'string' ? res['serverId'] : 'MCP server';
+        const issuer = typeof res['issuer'] === 'string' ? res['issuer'] : undefined;
+        const lines = [`Completed MCP OAuth sign-in for "${sanitizeDisplayText(completedServerId)}".`];
+        if (issuer) lines.push(`  Issuer: ${sanitizeDisplayText(issuer)}`);
+        out(`${lines.join('\n')}\n`);
+      }
+      return 0;
+    }
+
+    const serverName = oauthAction;
     if (!serverName) {
       return emitUsageError(
-        'Usage: goodvibes mcp oauth <serverId> [serverUrl] [redirectUri]',
+        'Usage: goodvibes mcp oauth <serverId> [serverUrl] [redirectUri] | goodvibes mcp oauth complete <state> <code> [iss]',
         parsed.output,
         out,
         errOut,
@@ -864,8 +955,12 @@ export async function handleMcpSubcommand(input: {
       const issuer = typeof res['issuer'] === 'string' ? res['issuer'] : undefined;
       const lines = [`Started MCP OAuth flow for "${sanitizeDisplayText(serverName)}".`];
       if (authUrl) lines.push(`  Authorize URL: ${sanitizeDisplayText(authUrl)}`);
+      lines.push(`  Callback URL:  ${sanitizeDisplayText(redirectUri)}`);
       if (state) lines.push(`  State:         ${sanitizeDisplayText(state)}`);
       if (issuer) lines.push(`  Issuer:        ${sanitizeDisplayText(issuer)}`);
+      if (state) {
+        lines.push(`  Manual finish: goodvibes mcp oauth complete ${sanitizeDisplayText(state)} <code>`);
+      }
       out(`${lines.join('\n')}\n`);
     }
     return 0;

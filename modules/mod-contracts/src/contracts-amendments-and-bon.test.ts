@@ -3238,7 +3238,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         summary: 'Candidate',
       })) as { id: string };
 
-      // 1. Dirty worktree (split-brain) MUST be rejected by verifyAttempt, verifyExecutionProof, AND onPostTurn!
+      // 1. Dirty worktree (split-brain) MUST still be rejected by manual verifyAttempt & verifyExecutionProof!
       await expect(
         rpcs.get('contracts.verifyAttempt')!({ attemptId: attempt.id, touchedPaths: ['deliverable.txt'] }),
       ).rejects.toThrow(/uncommitted or untracked/i);
@@ -3249,17 +3249,20 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
           touchedPaths: ['deliverable.txt'],
         }),
       ).rejects.toThrow(/uncommitted or untracked/i);
-      const dirtyPost = await activeEng!.onPostTurn({
+
+      // 2. onPostTurn auto-stages & commits clean uncommitted edits in the attempt's isolated worktree
+      //    BEFORE verifying committed HEAD blobs (so valid agent edits pass without requiring manual `git commit`,
+      //    and committed HEAD matches the verified working tree with zero split-brain!).
+      const autoCommittedPost = await activeEng!.onPostTurn({
         sessionId: 'sess_git_1',
         status: 'completed',
         content: 'Done',
       });
-      expect(dirtyPost?.verificationStatus).toBe('failed');
-
-      // 2. Commit the benign content cleanly -> verifyAttempt succeeds and pins verifiedHeadSha!
-      await gitExec(wtDir, ['add', 'deliverable.txt']);
-      await gitExec(wtDir, ['commit', '-m', 'benign verified commit']);
+      expect(autoCommittedPost?.verificationStatus).toBe('passed');
       const verifiedSha = await gitExec(wtDir, ['rev-parse', '--verify', 'HEAD']);
+      expect(autoCommittedPost?.verifiedHeadSha).toBe(verifiedSha);
+      expect(await gitExec(wtDir, ['show', 'HEAD:deliverable.txt'])).toBe('benign uncommitted working tree');
+      expect(await gitExec(wtDir, ['status', '--porcelain'])).toBe('');
 
       const okVerify = (await rpcs.get('contracts.verifyAttempt')!({
         attemptId: attempt.id,

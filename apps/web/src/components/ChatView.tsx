@@ -262,6 +262,7 @@ export function ChatView(props: {
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [acpAgents, setAcpAgents] = useState<readonly { readonly id: string; readonly displayName: string }[]>([]);
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
@@ -624,7 +625,8 @@ export function ChatView(props: {
     approvalId: string,
     sessionId: string,
     approved: boolean,
-    scope?: 'once' | 'session' | 'workspace',
+    scope?: 'once' | 'session' | 'workspace' | 'always',
+    allowNetworkOnce?: boolean,
   ): Promise<void> => {
     const reqClient = client;
     if (!reqClient || inFlightApprovalIdsRef.current.has(approvalId)) return;
@@ -636,7 +638,7 @@ export function ChatView(props: {
         approvalId,
         approved,
         ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
-        ...(scope ? { scope } : {}),
+        ...(allowNetworkOnce ? { scope: 'once', allowNetworkOnce: true } : scope ? { scope } : {}),
       });
     } catch (err) {
       if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
@@ -1271,6 +1273,46 @@ export function ChatView(props: {
     return !st?.e2eTestingPaused || activeSession?.driverId === id;
   });
 
+  const activeDriverId: DriverId = activeSession?.driverId ?? defaultDriver;
+  const selectedAcpAgentId = useMemo(() => {
+    if (activeDriverId !== 'acp') return '';
+    const raw = activeSession?.model?.trim();
+    if (!raw) return '';
+    const m = /^acp[:/]([^:/\s]+)/i.exec(raw);
+    return m?.[1]?.trim() ?? '';
+  }, [activeDriverId, activeSession?.model]);
+
+  useEffect(() => {
+    if (!client || activeDriverId !== 'acp') {
+      return;
+    }
+    let cancelled = false;
+    void client
+      .call<{
+        readonly agents?: readonly { readonly id: string; readonly displayName?: string | undefined }[] | undefined;
+        readonly persisted?: readonly { readonly id: string; readonly name?: string | undefined; readonly enabled?: boolean | undefined }[] | undefined;
+      }>('acp.agents.list', {})
+      .then((res) => {
+        if (cancelled) return;
+        const byId = new Map<string, string>();
+        for (const a of res?.agents ?? []) {
+          if (a?.id) byId.set(a.id, a.displayName?.trim() || a.id);
+        }
+        for (const p of res?.persisted ?? []) {
+          if (p?.id && p.enabled !== false && !byId.has(p.id)) {
+            byId.set(p.id, p.name?.trim() || p.id);
+          }
+        }
+        setAcpAgents([...byId.entries()].map(([id, displayName]) => ({ id, displayName })));
+      })
+      .catch(() => {
+        // Non-fatal: ACP agent list may be unavailable on restricted/disconnected clients
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, activeDriverId, activeSessionId]);
+
   const greeting = useMemo(() => {
     const hour = new Date().getHours();
     if (hour < 12) return 'Good morning';
@@ -1683,13 +1725,35 @@ export function ChatView(props: {
                 </div>
                 <div>{app.summary}</div>
                 {app.detail && <pre className="gv-code">{app.detail}</pre>}
+                {app.networkIsolated && (
+                  <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>
+                    <strong>Network isolated by default</strong>
+                    {app.detectedDestinations && app.detectedDestinations.length > 0 && (
+                      <span> · Destinations: {app.detectedDestinations.join(', ')}</span>
+                    )}
+                    <div>
+                      <code>Approve Once (With Network)</code> applies only to this run and is never remembered. To allow network persistently, approve forever (<code>Approve Always</code> on clean sessions) or widen the session security posture (Autonomy Slider / clear exposure).
+                    </div>
+                  </div>
+                )}
                 <div className="gv-row-wrap">
+                  {app.networkIsolated && (
+                    <button
+                      type="button"
+                      className="gv-btn gv-btn-accent"
+                      onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'once', true)}
+                    >
+                      Approve Once (With Network)
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="gv-btn gv-btn-accent"
+                    className={`gv-btn ${app.networkIsolated ? '' : 'gv-btn-accent'}`}
                     onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'once')}
                   >
-                    {isHotkeyTarget ? 'Approve Once (y)' : 'Approve Once'}
+                    {isHotkeyTarget
+                      ? (app.networkIsolated ? 'Approve Once Offline (y)' : 'Approve Once (y)')
+                      : (app.networkIsolated ? 'Approve Once (Offline)' : 'Approve Once')}
                   </button>
                   <button
                     type="button"
@@ -1704,6 +1768,14 @@ export function ChatView(props: {
                     onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'workspace')}
                   >
                     {isHotkeyTarget ? 'Approve Workspace (w)' : 'Approve Workspace'}
+                  </button>
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    title="Remember this approval persistently (widen security posture for matching commands)"
+                    onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'always')}
+                  >
+                    Approve Always
                   </button>
                   <button
                     type="button"
@@ -2044,14 +2116,20 @@ export function ChatView(props: {
               <select
                 aria-label="Session harness"
                 className="gv-composer-harness-select"
-                value={activeSession?.driverId ?? defaultDriver}
+                value={activeDriverId}
                 onChange={(e) => {
                   const nextDriver = e.target.value as DriverId;
                   void (async () => {
                     const sid = activeSessionId ?? await onEnsureSession();
                     if (!sid || !client) return;
                     try {
-                      await callWithStepUp('session.update', { sessionId: sid, driverId: nextDriver });
+                      const clearStaleAcp =
+                        nextDriver !== 'acp' && Boolean(activeSession?.model && /^acp[:/]/i.test(activeSession.model.trim()));
+                      await callWithStepUp('session.update', {
+                        sessionId: sid,
+                        driverId: nextDriver,
+                        ...(clearStaleAcp ? { model: null, acpAgentId: null } : {}),
+                      });
                       await callWithStepUp('settings.set', { key: 'drivers.default', value: nextDriver }).catch(() => {});
                     } catch (err) {
                       notifyRpcErr(err);
@@ -2071,6 +2149,43 @@ export function ChatView(props: {
                   );
                 })}
               </select>
+              {activeDriverId === 'acp' && (
+                <select
+                  aria-label="ACP agent"
+                  className="gv-composer-harness-select"
+                  value={selectedAcpAgentId}
+                  onChange={(e) => {
+                    const nextAgentId = e.target.value.trim();
+                    void (async () => {
+                      const sid = activeSessionId ?? await onEnsureSession();
+                      if (!sid || !client) return;
+                      try {
+                        await callWithStepUp('session.update', {
+                          sessionId: sid,
+                          acpAgentId: nextAgentId || null,
+                          model: nextAgentId ? `acp:${nextAgentId}` : null,
+                        });
+                        onNotify(
+                          nextAgentId ? `ACP agent set to ${nextAgentId}` : 'ACP agent reset to default command',
+                          'success',
+                        );
+                      } catch (err) {
+                        notifyRpcErr(err);
+                      }
+                    })();
+                  }}
+                >
+                  <option value="">Default ACP</option>
+                  {selectedAcpAgentId && !acpAgents.some((a) => a.id === selectedAcpAgentId) && (
+                    <option value={selectedAcpAgentId}>{selectedAcpAgentId}</option>
+                  )}
+                  {acpAgents.map((agent) => (
+                    <option key={agent.id} value={agent.id}>
+                      {agent.displayName === agent.id ? agent.id : `${agent.displayName} (${agent.id})`}
+                    </option>
+                  ))}
+                </select>
+              )}
               <button
                 type="button"
                 className="gv-composer-model-btn"

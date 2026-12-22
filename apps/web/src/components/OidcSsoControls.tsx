@@ -13,8 +13,51 @@ export interface OidcStatusSnapshot {
   readonly configured?: boolean | undefined;
   readonly issuer?: string | undefined;
   readonly issuerUrl?: string | undefined;
+  readonly clientId?: string | undefined;
+  readonly redirectUri?: string | undefined;
+  readonly defaultRole?: 'viewer' | 'participant' | 'editor' | 'admin' | undefined;
+  readonly roleClaim?: string | undefined;
+  readonly roleMapping?: Readonly<Record<string, 'viewer' | 'participant' | 'editor' | 'admin'>> | undefined;
+  readonly workspaceIds?: readonly string[] | undefined;
+  readonly scopes?: readonly string[] | undefined;
+  readonly allowedEmails?: readonly string[] | undefined;
+  readonly allowedEmailDomains?: readonly string[] | undefined;
+  readonly requireEmailVerified?: boolean | undefined;
   readonly providerName?: string | undefined;
   readonly startPath?: string | undefined;
+}
+
+type OidcRoleValue = 'viewer' | 'participant' | 'editor' | 'admin';
+
+function parseCsvList(raw: string): string[] {
+  return raw
+    .split(/[,\n]/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+function parseRoleMappingLines(raw: string): Record<string, OidcRoleValue> | undefined {
+  const out: Record<string, OidcRoleValue> = {};
+  const validRoles = new Set<OidcRoleValue>(['viewer', 'participant', 'editor', 'admin']);
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    const val = trimmed.slice(eqIdx + 1).trim() as OidcRoleValue;
+    if (key && validRoles.has(val)) {
+      out[key] = val;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function formatRoleMappingLines(mapping?: Readonly<Record<string, OidcRoleValue>>): string {
+  if (!mapping) return '';
+  return Object.entries(mapping)
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n');
 }
 
 export function buildOidcStartUrl(daemonUrl: string, startPath = '/api/auth/oidc/start'): string | null {
@@ -98,8 +141,36 @@ export function OidcAdminPanel(props: {
   const [clientId, setClientId] = useState('');
   const [clientSecret, setClientSecret] = useState('');
   const [redirectUri, setRedirectUri] = useState('');
+  const [defaultRole, setDefaultRole] = useState<OidcRoleValue>('viewer');
+  const [roleClaim, setRoleClaim] = useState('');
+  const [roleMappingText, setRoleMappingText] = useState('');
+  const [workspaceIdsText, setWorkspaceIdsText] = useState('');
+  const [allowedDomainsText, setAllowedDomainsText] = useState('');
+  const [allowedEmailsText, setAllowedEmailsText] = useState('');
+  const [scopesText, setScopesText] = useState('');
+  const [requireEmailVerified, setRequireEmailVerified] = useState(true);
   const [revokeUserId, setRevokeUserId] = useState('');
   const [statusJson, setStatusJson] = useState('');
+
+  const hydrateFromStatus = (res: unknown): void => {
+    if (!res || typeof res !== 'object' || Array.isArray(res)) return;
+    const snap = res as OidcStatusSnapshot;
+    if (typeof snap.enabled === 'boolean') setEnabled(snap.enabled);
+    if (typeof snap.issuerUrl === 'string') setIssuer(snap.issuerUrl);
+    else if (typeof snap.issuer === 'string') setIssuer(snap.issuer);
+    if (typeof snap.clientId === 'string') setClientId(snap.clientId);
+    if (typeof snap.redirectUri === 'string') setRedirectUri(snap.redirectUri);
+    if (snap.defaultRole === 'viewer' || snap.defaultRole === 'participant' || snap.defaultRole === 'editor' || snap.defaultRole === 'admin') {
+      setDefaultRole(snap.defaultRole);
+    }
+    if (typeof snap.roleClaim === 'string') setRoleClaim(snap.roleClaim);
+    if (snap.roleMapping) setRoleMappingText(formatRoleMappingLines(snap.roleMapping));
+    if (Array.isArray(snap.workspaceIds)) setWorkspaceIdsText(snap.workspaceIds.join(', '));
+    if (Array.isArray(snap.allowedEmailDomains)) setAllowedDomainsText(snap.allowedEmailDomains.join(', '));
+    if (Array.isArray(snap.allowedEmails)) setAllowedEmailsText(snap.allowedEmails.join(', '));
+    if (Array.isArray(snap.scopes)) setScopesText(snap.scopes.join(', '));
+    if (typeof snap.requireEmailVerified === 'boolean') setRequireEmailVerified(snap.requireEmailVerified);
+  };
 
   const hostGuard = useHostEpoch(client, undefined, () => {
     setBusy(false);
@@ -108,15 +179,25 @@ export function OidcAdminPanel(props: {
     setStatusJson('');
   });
 
+  useEffect(() => {
+    if (!client || !connected) return;
+    const req = hostGuard.capture();
+    void client.call<OidcStatusSnapshot>('auth.oidc.status', {}).then((res) => {
+      if (!hostGuard.isCurrent(req)) return;
+      hydrateFromStatus(res);
+    }).catch(() => {});
+  }, [client, connected]);
+
   const disabled = !client || !connected || busy;
 
-  const run = async (fn: () => Promise<unknown>, okMsg?: string): Promise<void> => {
+  const run = async (fn: () => Promise<unknown>, okMsg?: string, opts?: { readonly hydrate?: boolean }): Promise<void> => {
     if (!client || !connected || busy) return;
     const req = hostGuard.capture();
     setBusy(true);
     try {
       const res = await fn();
       if (!hostGuard.isCurrent(req)) return;
+      if (opts?.hydrate) hydrateFromStatus(res);
       setStatusJson(JSON.stringify(res, null, 2).slice(0, 3000));
       if (okMsg) onNotify?.(okMsg, 'success');
     } catch (err) {
@@ -138,7 +219,7 @@ export function OidcAdminPanel(props: {
           type="button"
           className="gv-btn"
           disabled={disabled}
-          onClick={() => void run(() => client!.call('auth.oidc.status', {}))}
+          onClick={() => void run(() => client!.call('auth.oidc.status', {}), undefined, { hydrate: true })}
         >
           Check Status
         </button>
@@ -179,6 +260,85 @@ export function OidcAdminPanel(props: {
           value={redirectUri}
           onChange={(e) => setRedirectUri(e.target.value)}
         />
+      </div>
+      <div className="gv-row-wrap" style={{ gap: 6, marginTop: 6 }}>
+        <label className="gv-row" style={{ gap: 4, fontSize: 12 }}>
+          Default Role
+          <select
+            aria-label="OIDC default role"
+            className="gv-select"
+            value={defaultRole}
+            onChange={(e) => setDefaultRole(e.target.value as OidcRoleValue)}
+          >
+            <option value="viewer">viewer</option>
+            <option value="participant">participant</option>
+            <option value="editor">editor</option>
+            <option value="admin">admin</option>
+          </select>
+        </label>
+        <input
+          className="gv-input"
+          style={{ flex: 1 }}
+          aria-label="OIDC role claim"
+          placeholder="Role claim (e.g. groups or roles)"
+          value={roleClaim}
+          onChange={(e) => setRoleClaim(e.target.value)}
+        />
+        <input
+          className="gv-input"
+          style={{ flex: 1 }}
+          aria-label="Allowed workspace IDs"
+          placeholder="Workspace IDs allowlist (comma-separated, blank = all)"
+          value={workspaceIdsText}
+          onChange={(e) => setWorkspaceIdsText(e.target.value)}
+        />
+      </div>
+      <div className="gv-row-wrap" style={{ gap: 6, marginTop: 6 }}>
+        <input
+          className="gv-input"
+          style={{ flex: 1 }}
+          aria-label="Allowed email domains"
+          placeholder="Allowed email domains (e.g. company.com, eng.example.org)"
+          value={allowedDomainsText}
+          onChange={(e) => setAllowedDomainsText(e.target.value)}
+        />
+        <input
+          className="gv-input"
+          style={{ flex: 1 }}
+          aria-label="Allowed emails"
+          placeholder="Allowed emails (comma-separated, optional)"
+          value={allowedEmailsText}
+          onChange={(e) => setAllowedEmailsText(e.target.value)}
+        />
+      </div>
+      <div className="gv-row-wrap" style={{ gap: 6, marginTop: 6 }}>
+        <textarea
+          className="gv-input gv-mono"
+          rows={2}
+          style={{ flex: 1 }}
+          aria-label="OIDC role mapping"
+          placeholder="Role mapping (one per line: group=role, e.g. engineering=editor)"
+          value={roleMappingText}
+          onChange={(e) => setRoleMappingText(e.target.value)}
+        />
+        <input
+          className="gv-input"
+          style={{ flex: 1 }}
+          aria-label="OIDC scopes"
+          placeholder="Scopes (comma-separated, default: openid, profile, email)"
+          value={scopesText}
+          onChange={(e) => setScopesText(e.target.value)}
+        />
+      </div>
+      <div className="gv-row-between" style={{ gap: 6, marginTop: 6 }}>
+        <label className="gv-row" style={{ gap: 4, fontSize: 12 }}>
+          <input
+            type="checkbox"
+            checked={requireEmailVerified}
+            onChange={(e) => setRequireEmailVerified(e.target.checked)}
+          />
+          Require verified email claim
+        </label>
         <button
           type="button"
           className="gv-btn gv-btn-accent"
@@ -186,13 +346,26 @@ export function OidcAdminPanel(props: {
           onClick={() => {
             const secretToSend = clientSecret.trim();
             setClientSecret('');
+            const parsedWorkspaceIds = parseCsvList(workspaceIdsText);
+            const parsedDomains = parseCsvList(allowedDomainsText);
+            const parsedEmails = parseCsvList(allowedEmailsText);
+            const parsedScopes = parseCsvList(scopesText);
+            const parsedRoleMapping = parseRoleMappingLines(roleMappingText);
             void run(
               () => callWithStepUp('auth.oidc.configure', {
                 enabled,
                 issuerUrl: issuer.trim(),
                 clientId: clientId.trim(),
                 redirectUri: redirectUri.trim(),
+                defaultRole,
+                requireEmailVerified,
                 ...(secretToSend ? { clientSecret: secretToSend } : {}),
+                ...(roleClaim.trim() ? { roleClaim: roleClaim.trim() } : {}),
+                ...(parsedRoleMapping ? { roleMapping: parsedRoleMapping } : {}),
+                ...(parsedWorkspaceIds.length > 0 ? { workspaceIds: parsedWorkspaceIds } : {}),
+                ...(parsedDomains.length > 0 ? { allowedEmailDomains: parsedDomains } : {}),
+                ...(parsedEmails.length > 0 ? { allowedEmails: parsedEmails } : {}),
+                ...(parsedScopes.length > 0 ? { scopes: parsedScopes } : {}),
               }),
               'Saved OIDC SSO configuration',
             );

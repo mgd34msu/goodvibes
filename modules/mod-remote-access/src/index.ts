@@ -1280,7 +1280,7 @@ export class RemoteAccessService {
               headers: {
                 'content-type': 'application/octet-stream',
                 'content-encoding': 'aes128gcm',
-                ttl: '300',
+                ttl: '86400',
                 urgency: 'normal',
                 authorization: `vapid t=${signed.jwt}, k=${vapid.publicKeyBase64Url}`,
               },
@@ -1290,7 +1290,7 @@ export class RemoteAccessService {
           } else {
             resp = await requester(dest.url, dest.addresses, {
               method: 'POST',
-              headers: { 'content-type': 'application/json', ttl: '300' },
+              headers: { 'content-type': 'application/json', ttl: '86400' },
               signal: AbortSignal.timeout(15_000),
               body: payloadJson,
             });
@@ -1761,7 +1761,7 @@ export function createRemoteAccessModule(
     manifest: {
       id: 'mod-remote-access',
       name: 'Remote Access, E2EE Relay & WebAuthn Step-Up',
-      version: '4.2.1',
+      version: '4.2.2',
       kind: 'tool-pack',
       description: 'Zero-knowledge E2EE relay, Noise-NK secure channel, WebAuthn passkey step-up, multi-offer pairing handoffs, guided HTTPS, and RFC 8291 Web Push',
       capabilities: [
@@ -1825,11 +1825,15 @@ export function createRemoteAccessModule(
         method: 'remote.pairingQr',
         riskClass: 'admin',
         description: 'Mint a single-use pairing code with SVG and terminal ASCII QR matrix for `#pair=` handoff',
-        inputSchema: z.object({ baseUrl: HttpBaseUrlSchema.optional(), ttlMs: z.number().int().positive().max(3_600_000).optional() }).optional(),
+        inputSchema: z.object({
+          baseUrl: HttpBaseUrlSchema.optional(),
+          ttlMs: z.number().int().positive().max(3_600_000).optional(),
+          scopes: z.array(z.string().min(1)).optional(),
+        }).optional(),
         handler: async (p) => {
           assertNonContinuationCaller('mint pairing QR codes');
           const mintedBy = resolvePairingMintedBy();
-          const effectiveScopes = resolvePairingScopesForCaller(undefined, ['session:read', 'session:write']);
+          const effectiveScopes = resolvePairingScopesForCaller(p?.scopes, ['session:read', 'session:write']);
           return getService().createPairingQr({
             ...(p?.baseUrl !== undefined ? { baseUrl: p.baseUrl } : {}),
             ...(p?.ttlMs !== undefined ? { ttlMs: p.ttlMs } : {}),

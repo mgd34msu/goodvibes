@@ -58,6 +58,11 @@ import {
   unquoteShellRuleWord,
 } from './command-expansion.ts';
 import { detectRunByItselfMutation } from './run-by-itself-mutation.ts';
+import {
+  checkInlineCodeAgainstCustomNeverRun,
+  extractInlineCodeForTool,
+  inspectInlineCode,
+} from './inline-code-inspection.ts';
 
 export interface SemanticAllowCacheEntry {
   readonly decision: Extract<PolicyDecision, { action: 'allow' }>;
@@ -453,6 +458,23 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
     };
   }
 
+  // Inspect inline code payloads (`python_ptc.code`, `repl.expression`) for MODEL_NEVER calls,
+  // embedded shell commands, catastrophic Python/JS file/device ops, and owner never-run rules.
+  const inlineCodeSnippets = extractInlineCodeForTool(req.toolName, req.rawInput);
+  const inlineCodeInspections = inlineCodeSnippets.map((code) => ({
+    code,
+    result: inspectInlineCode(code),
+  }));
+  for (const { result } of inlineCodeInspections) {
+    if (result.modelNeverCalls.length > 0) {
+      return {
+        action: 'deny',
+        reason: `Blocked by MODEL_NEVER policy: "${req.toolName}" inline code invokes "${result.modelNeverCalls[0]}" which requires direct owner action.`,
+        decidedBy: 'rule',
+      };
+    }
+  }
+
   // 0b. Unverifiable command input: fail closed unconditionally
   if (req.rawCommandUnverifiable) {
     return {
@@ -502,8 +524,9 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
   }
 
   // 0d. Owner & built-in NEVER-RUN hard-deny rail: enforced unconditionally EVEN IN YOLO MODE.
-  // Inspect BOTH `req.command` AND all command-bearing fields in `req.rawInput` (`command`, `cmd`, `script`, `commands`)
-  // across BOTH `req.workspaceRoot` AND every candidate working directory from `req.rawInput`.
+  // Inspect BOTH `req.command`, all command-bearing fields in `req.rawInput` (`command`, `cmd`, `script`, `commands`),
+  // AND inline code fields (`python_ptc.code`, `repl.expression`) across BOTH `req.workspaceRoot` AND every
+  // candidate working directory from `req.rawInput`.
   const { dirs: candidateCwds } = resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput);
   const cmdCandidates: string[] = [];
   for (const rawCmd of allRawCommands) {
@@ -513,6 +536,46 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
     }
     for (const expanded of expandShellCommandCandidates(rawCmd, req.workspaceRoot, req.rawInput)) {
       if (!cmdCandidates.includes(expanded)) cmdCandidates.push(expanded);
+    }
+  }
+
+  if (inlineCodeInspections.length > 0) {
+    const activeCustomNeverRun: CompiledNeverRunPattern[] = [...ctx.customNeverRun];
+    for (const list of ctx.policyPackNeverRun.values()) {
+      for (const item of list) activeCustomNeverRun.push(item);
+    }
+    for (const { code, result } of inlineCodeInspections) {
+      if (result.directNeverRunReasons.length > 0) {
+        return { action: 'deny', reason: result.directNeverRunReasons[0]!, decidedBy: 'rule' };
+      }
+      for (const extractedCmd of result.commands) {
+        const neverRunReason = checkNeverRunWithPatterns(
+          ctx.customNeverRun,
+          ctx.policyPackNeverRun,
+          extractedCmd,
+          req.workspaceRoot,
+          req.rawInput,
+        );
+        if (neverRunReason) {
+          return { action: 'deny', reason: neverRunReason, decidedBy: 'rule' };
+        }
+        for (const expanded of expandShellCommandCandidates(extractedCmd, req.workspaceRoot, req.rawInput)) {
+          if (!cmdCandidates.includes(expanded)) cmdCandidates.push(expanded);
+        }
+      }
+      if (activeCustomNeverRun.length > 0) {
+        const customHit = checkInlineCodeAgainstCustomNeverRun(code, activeCustomNeverRun);
+        if (customHit) {
+          return { action: 'deny', reason: customHit, decidedBy: 'rule' };
+        }
+        if (result.hasDynamicShellExec) {
+          return {
+            action: 'deny',
+            reason: `Blocked by never-run safety rail: opaque dynamic shell execution inside "${req.toolName}" cannot be verified against owner never-run rules.`,
+            decidedBy: 'rule',
+          };
+        }
+      }
     }
   }
 
@@ -774,6 +837,7 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
     } else {
       const origins = exposures.map((e) => `${e.surface}:${e.origin}`).join(', ');
       let recipientDetail = '';
+      let detectedDestinations: string[] = [];
       if (allRawCommands.length > 0) {
         const targets: string[] = [];
         for (const rawCmd of allRawCommands) {
@@ -781,8 +845,9 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
           for (const r of inspected.recipients) targets.push(`${r.kind}:${r.target}`);
           if (inspected.unreadReasons.length > 0) targets.push(`unread:${inspected.unreadReasons[0]}`);
         }
-        if (targets.length > 0) {
-          recipientDetail = ` [outward targets: ${[...new Set(targets)].slice(0, 4).join(', ')}]`;
+        detectedDestinations = [...new Set(targets)].slice(0, 8);
+        if (detectedDestinations.length > 0) {
+          recipientDetail = ` [outward targets: ${detectedDestinations.slice(0, 4).join(', ')}]`;
         }
       }
       return {
@@ -790,6 +855,8 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
         reason: `This conversation read untrusted external content (${origins}); confirm ${req.toolName}${recipientDetail}.`,
         decidedBy: 'rule',
         hardBoundary: true,
+        networkIsolatedByExposure: true,
+        ...(detectedDestinations.length > 0 ? { detectedDestinations } : {}),
       };
     }
   }

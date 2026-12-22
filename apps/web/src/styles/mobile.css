@@ -228,7 +228,11 @@
     height: 44px;
   }
 
-  .gv-autonomy-range::-webkit-slider-thumb,
+  .gv-autonomy-range::-webkit-slider-thumb {
+    width: 24px;
+    height: 24px;
+  }
+
   .gv-autonomy-range::-moz-range-thumb {
     width: 24px;
     height: 24px;

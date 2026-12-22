@@ -156,6 +156,7 @@ export interface AcpDriverOptions {
   readonly buildEnv?: ((baseEnv: NodeJS.ProcessEnv, partyEnv: Record<string, string>) => Record<string, string>) | undefined;
   readonly spawnImpl?: AcpSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
+  readonly onContainmentFallback?: ((warning: string) => void) | undefined;
   readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
   /** Require OS sandbox containment fail-closed on ACP child process launch (e.g. from ManagedPolicy or exposed sessions). */
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
@@ -403,6 +404,7 @@ export class AcpAgentDriver implements AgentDriver {
     }
 
     let proc: AcpSubprocessLike;
+    let pendingContainmentWarning: string | undefined;
     try {
       if (this.options.spawnImpl) {
         proc = this.options.spawnImpl(cmd, { cwd: sessionOpts.cwd, env: baseEnv });
@@ -471,6 +473,17 @@ export class AcpAgentDriver implements AgentDriver {
           return true;
         });
         const spawnContained = this.options.spawnContainedImpl ?? spawnContainedProcess;
+        let fallbackNotified = false;
+        const notifyFallback = (warning: string): void => {
+          if (fallbackNotified) return;
+          fallbackNotified = true;
+          pendingContainmentWarning = warning;
+          if (this.options.onContainmentFallback) {
+            this.options.onContainmentFallback(warning);
+          } else {
+            console.warn(`[goodvibes:${this.id}] ${warning}`);
+          }
+        };
         const handle = spawnContained(cmd, {
           cwd: sessionOpts.cwd,
           env: baseEnv,
@@ -482,7 +495,11 @@ export class AcpAgentDriver implements AgentDriver {
           ...(activeBinds.primaryReadOnly ? { readOnlyCwd: true } : {}),
           extraRoBinds: mergedRoBinds,
           extraRwBinds: mergedRwBinds,
+          onContainmentFallback: notifyFallback,
         });
+        if (handle.containmentStatus === 'unavailable' && handle.containmentWarning) {
+          notifyFallback(handle.containmentWarning);
+        }
         if (!handle.stdin || !handle.stdout) {
           try { handle.kill(); } catch { /* ignore */ }
           throw new Error(`ACP driver "${this.id}" failed to open stdio pipes`);
@@ -983,7 +1000,7 @@ export class AcpAgentDriver implements AgentDriver {
     try {
       initResult = asRecord(await request('initialize', {
         protocolVersion: ACP_PROTOCOL_VERSION,
-        clientInfo: { name: 'GoodVibes', version: '4.2.1' },
+        clientInfo: { name: 'GoodVibes', version: '4.2.2' },
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       }, handshakeTimeoutMs));
 
@@ -1174,6 +1191,22 @@ export class AcpAgentDriver implements AgentDriver {
         }
         if (signal.aborted) {
           return { content: '', cancelled: true };
+        }
+        if (pendingContainmentWarning) {
+          const warnText = pendingContainmentWarning;
+          pendingContainmentWarning = undefined;
+          const warnCallId = `sandbox-warning-${this.id}-${Date.now()}`;
+          const warnTs = Date.now();
+          callbacks.onToolCall({
+            callId: warnCallId,
+            toolName: 'sandbox_warning',
+            status: 'done',
+            label: `Unconfined launch (${this.id}): running without OS sandbox`,
+            detail: warnText,
+            startedAt: warnTs,
+            finishedAt: warnTs,
+          });
+          callbacks.onToolResult(warnCallId, 'done', warnText);
         }
         // Block new turns until any previously cancelled `session/prompt` settles (or is force-killed),
         // preventing single-flight rejection ("A prompt is already active") and dropped updates/permissions.

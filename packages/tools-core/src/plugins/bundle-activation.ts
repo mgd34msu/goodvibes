@@ -22,6 +22,7 @@ import {
   PluginTierRefusalError,
   PluginTrustStore,
   readRegularFileNoFollow,
+  resolveEffectiveRuntimeTrustTier,
   type CapturedPluginDirectorySnapshot,
   type PluginTrustTier,
 } from './trust.ts';
@@ -1343,10 +1344,10 @@ export class BundleActivationLoader {
         continue;
       }
 
-      let effectiveTier: PluginTrustTier = resolvedTrust.effectiveTier;
-      if (effectiveTier === 'trusted' && !this.allowUnverifiedTrusted && resolvedTrust.record?.codeVerified !== true) {
-        effectiveTier = 'limited';
-      }
+      const effectiveTier: PluginTrustTier = resolveEffectiveRuntimeTrustTier(
+        resolvedTrust,
+        this.allowUnverifiedTrusted,
+      );
 
       const plan = planBundleActivation(manifest, { trustTier: effectiveTier });
       if (plan.quarantine.required) {

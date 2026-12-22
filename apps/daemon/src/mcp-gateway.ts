@@ -40,6 +40,9 @@ export const MCP_GATEWAY_TOKEN_PREFIX = 'gv_mcpgw_';
 export { MCP_APPS_OPAQUE_CSP };
 const MAX_GATEWAY_BODY_BYTES = 1024 * 1024;
 export const MAX_APP_HTML_BYTES = MAX_SANDBOXED_HTML_BYTES;
+export const MAX_MCP_SSE_PENDING_EVENTS = 256;
+export const MAX_MCP_SSE_PENDING_BYTES = 4 * 1024 * 1024;
+export const MAX_MCP_SSE_STREAMS_PER_SESSION = 16;
 const VALID_SERVER_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 export interface ReadRedactedMcpResourceOk {
@@ -761,51 +764,115 @@ export class McpUpstreamGateway {
       if (req.method !== 'GET') {
         return new Response('Method Not Allowed', { status: 405, headers: { allow: 'GET' } });
       }
+      // Cap concurrent SSE streams per session so an authenticated client cannot exhaust memory
+      // by opening unbounded idle streams; evict the oldest stream(s) for this session first.
+      const sessionStreams: GatewaySseStream[] = [];
+      for (const existing of this.activeSseStreams.values()) {
+        if (existing.sessionId === validated.record.sessionId) {
+          sessionStreams.push(existing);
+        }
+      }
+      while (sessionStreams.length >= MAX_MCP_SSE_STREAMS_PER_SESSION) {
+        const oldest = sessionStreams.shift();
+        if (!oldest) break;
+        oldest.close();
+      }
+
       const streamId = randomBytes(12).toString('hex');
       const encoder = new TextEncoder();
       let closed = false;
+      const pendingChunks: Uint8Array[] = [];
+      let pendingBytes = 0;
+      let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
       let closeStream: () => void = () => {
         closed = true;
+        pendingChunks.length = 0;
+        pendingBytes = 0;
         this.activeSseStreams.delete(streamId);
       };
-      const stream = new ReadableStream<Uint8Array>({
-        start: (controller) => {
-          const close = (): void => {
-            if (closed) return;
-            closed = true;
-            this.activeSseStreams.delete(streamId);
-            req.signal.removeEventListener('abort', close);
-            try { controller.close(); } catch { /* already closed */ }
-          };
-          closeStream = close;
-          if (req.signal.aborted) {
-            close();
+      const flushPending = (): void => {
+        if (closed || !streamController) return;
+        while (
+          pendingChunks.length > 0
+          && (streamController.desiredSize === null || streamController.desiredSize > 0)
+        ) {
+          const next = pendingChunks.shift()!;
+          pendingBytes = Math.max(0, pendingBytes - next.byteLength);
+          try {
+            streamController.enqueue(next);
+          } catch {
+            closeStream();
             return;
           }
-          const enqueue = (event: string, data: string): void => {
-            if (closed) return;
-            try {
-              controller.enqueue(encoder.encode(`event: ${event}\ndata: ${data}\n\n`));
-            } catch {
+        }
+      };
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          start: (controller) => {
+            streamController = controller;
+            const close = (): void => {
+              if (closed) return;
+              closed = true;
+              pendingChunks.length = 0;
+              pendingBytes = 0;
+              this.activeSseStreams.delete(streamId);
+              req.signal.removeEventListener('abort', close);
+              try { controller.close(); } catch { /* already closed */ }
+            };
+            closeStream = close;
+            if (req.signal.aborted) {
               close();
+              return;
             }
-          };
-          this.activeSseStreams.set(streamId, {
-            streamId,
-            sessionId: validated.record.sessionId,
-            serverName: parsed.serverName,
-            tokenDigest: validated.record.tokenDigest,
-            enqueue,
-            close,
-          });
-          req.signal.addEventListener('abort', close, { once: true });
-          const endpointPath = `/mcp/up/${encodeURIComponent(parsed.serverName)}/messages?sessionId=${encodeURIComponent(streamId)}`;
-          enqueue('endpoint', endpointPath);
+            const enqueue = (event: string, data: string): void => {
+              if (closed) return;
+              const chunk = encoder.encode(`event: ${event}\ndata: ${data}\n\n`);
+              // Enforce strict per-stream pending event count and byte caps; close & evict slow/dead
+              // subscribers on overflow so an authenticated client cannot exhaust daemon memory.
+              if (chunk.byteLength > MAX_MCP_SSE_PENDING_BYTES) {
+                close();
+                return;
+              }
+              if (pendingChunks.length === 0 && (controller.desiredSize === null || controller.desiredSize > 0)) {
+                try {
+                  controller.enqueue(chunk);
+                  return;
+                } catch {
+                  close();
+                  return;
+                }
+              }
+              if (
+                pendingChunks.length >= MAX_MCP_SSE_PENDING_EVENTS
+                || pendingBytes + chunk.byteLength > MAX_MCP_SSE_PENDING_BYTES
+              ) {
+                close();
+                return;
+              }
+              pendingChunks.push(chunk);
+              pendingBytes += chunk.byteLength;
+            };
+            this.activeSseStreams.set(streamId, {
+              streamId,
+              sessionId: validated.record.sessionId,
+              serverName: parsed.serverName,
+              tokenDigest: validated.record.tokenDigest,
+              enqueue,
+              close,
+            });
+            req.signal.addEventListener('abort', close, { once: true });
+            const endpointPath = `/mcp/up/${encodeURIComponent(parsed.serverName)}/messages?sessionId=${encodeURIComponent(streamId)}`;
+            enqueue('endpoint', endpointPath);
+          },
+          pull: () => {
+            flushPending();
+          },
+          cancel: () => {
+            closeStream();
+          },
         },
-        cancel: () => {
-          closeStream();
-        },
-      });
+        new ByteLengthQueuingStrategy({ highWaterMark: 1 }),
+      );
       return new Response(stream, {
         status: 200,
         headers: {

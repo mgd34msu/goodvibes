@@ -86,6 +86,7 @@ export interface MuseDriverOptions {
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly spawnImpl?: MuseSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
+  readonly onContainmentFallback?: ((warning: string) => void) | undefined;
   readonly statusRunImpl?: MuseCommandRunner | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
 }
@@ -222,6 +223,7 @@ export class MuseAgentDriver implements AgentDriver {
     const museServeArgs = buildMuseServeArgs(bin, isReadOnlySession, extraWorkspaceRoots);
 
     let proc: MuseSubprocessLike;
+    let pendingContainmentWarning: string | undefined;
     if (this.options.spawnImpl) {
       proc = this.options.spawnImpl(museServeArgs, { cwd: sessionOpts.cwd, env });
     } else {
@@ -240,6 +242,17 @@ export class MuseAgentDriver implements AgentDriver {
         ? [...new Set([...binds.extraRwBinds, ...workspaceBinds.rwRoots])]
         : binds.extraRwBinds;
       const spawnContained = this.options.spawnContainedImpl ?? spawnContainedProcess;
+      let fallbackNotified = false;
+      const notifyFallback = (warning: string): void => {
+        if (fallbackNotified) return;
+        fallbackNotified = true;
+        pendingContainmentWarning = warning;
+        if (this.options.onContainmentFallback) {
+          this.options.onContainmentFallback(warning);
+        } else {
+          console.warn(`[goodvibes:muse] ${warning}`);
+        }
+      };
       const handle = spawnContained(museServeArgs, {
         cwd: sessionOpts.cwd,
         env,
@@ -249,7 +262,11 @@ export class MuseAgentDriver implements AgentDriver {
         ...(workspaceBinds.primaryReadOnly ? { readOnlyCwd: true } : {}),
         extraRoBinds: mergedRoBinds,
         extraRwBinds: mergedRwBinds,
+        onContainmentFallback: notifyFallback,
       });
+      if (handle.containmentStatus === 'unavailable' && handle.containmentWarning) {
+        notifyFallback(handle.containmentWarning);
+      }
       if (!handle.stdin || !handle.stdout) {
         try { handle.kill(); } catch { /* ignore */ }
         throw new Error('Muse Code CLI failed to open stdio pipes');
@@ -1181,7 +1198,7 @@ export class MuseAgentDriver implements AgentDriver {
       const mcpServersConfig = isReadOnlySession ? undefined : buildMuseMcpServersConfig(sessionOpts.mcpServers);
       // Mandatory MSP initialize handshake before session/resume or session/start
       const initResult = asRecord(await request('initialize', {
-        clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: '4.2.1' },
+        clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: '4.2.2' },
         capabilities: {
           requestedCapabilities: mcpServersConfig ? ['sessionMcp'] : [],
         },
@@ -1300,6 +1317,22 @@ export class MuseAgentDriver implements AgentDriver {
         }
         if (signal.aborted) {
           return { content: '', cancelled: true };
+        }
+        if (pendingContainmentWarning) {
+          const warnText = pendingContainmentWarning;
+          pendingContainmentWarning = undefined;
+          const warnCallId = `sandbox-warning-muse-${Date.now()}`;
+          const warnTs = Date.now();
+          callbacks.onToolCall({
+            callId: warnCallId,
+            toolName: 'sandbox_warning',
+            status: 'done',
+            label: 'Unconfined launch (muse): running without OS sandbox',
+            detail: warnText,
+            startedAt: warnTs,
+            finishedAt: warnTs,
+          });
+          callbacks.onToolResult(warnCallId, 'done', warnText);
         }
         return new Promise<DriverTurnResult>((resolve, reject) => {
           let abortRequested = false;

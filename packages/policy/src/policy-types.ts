@@ -78,6 +78,8 @@ export type PolicyDecision =
       readonly fallbackAutonomyLevel?: 'low' | undefined;
       readonly modelUnavailableReason?: string | undefined;
       readonly isolateNetwork?: boolean | undefined;
+      readonly networkIsolatedByExposure?: boolean | undefined;
+      readonly detectedDestinations?: readonly string[] | undefined;
     };
 
 /** Pluggable semantic Jev decision model port (used only when mode === 'jev-decides'). */

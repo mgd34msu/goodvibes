@@ -204,7 +204,7 @@ describe('cluster rolling upgrades, split-brain fencing, compact key-epoch admis
     const nodeB = new ClusterGroupRuntime({
       db: dbB,
       nodeId: 'node-b',
-      version: '4.2.1',
+      version: '4.2.2',
       clock,
       secretStore: storeB,
       transport: mesh.attach('node-b'),
@@ -213,7 +213,7 @@ describe('cluster rolling upgrades, split-brain fencing, compact key-epoch admis
     try {
       const created = await nodeA.createGroup({ name: 'Stale Candidate Version Group' });
       const keysB = generateNodeKeyBundle();
-      // Admit node-b with stale candidateVersion '4.0.0' while node-b is actually running '4.2.1'
+      // Admit node-b with stale candidateVersion '4.0.0' while node-b is actually running '4.2.2'
       const admitB = await nodeA.admitMember({
         candidateNodeId: 'node-b',
         candidateLabel: 'B',
@@ -228,9 +228,9 @@ describe('cluster rolling upgrades, split-brain fencing, compact key-epoch admis
       if (!admitB.ok) throw new Error(admitB.reason);
 
       expect(nodeB.joinFromAdmissionBundle({ nodeKeys: keysB, bundle: admitB.bundle }).ok).toBe(true);
-      // node-b must immediately self-publish 4.2.1 and propagate it to node-a
-      expect(nodeB.listMembers().find((m) => m.nodeId === 'node-b')?.version).toBe('4.2.1');
-      expect(nodeA.listMembers().find((m) => m.nodeId === 'node-b')?.version).toBe('4.2.1');
+      // node-b must immediately self-publish 4.2.2 and propagate it to node-a
+      expect(nodeB.listMembers().find((m) => m.nodeId === 'node-b')?.version).toBe('4.2.2');
+      expect(nodeA.listMembers().find((m) => m.nodeId === 'node-b')?.version).toBe('4.2.2');
 
       // Also test clamping directly when a peer announces a higher unattested version while holding:
       // receiver in standby must NOT drop the announce and promote to dual-master.

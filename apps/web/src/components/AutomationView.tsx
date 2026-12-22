@@ -43,6 +43,46 @@ const AUTO_MOD: Record<AutomationSubTab, string> = {
   jira: 'tracker-jira',
 };
 
+interface WorkflowDraftStep {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: 'prompt' | 'tool' | 'approval';
+  readonly prompt: string;
+  readonly toolName: string;
+  readonly toolInputJson: string;
+  readonly choicesText: string;
+  readonly dependsOn: readonly string[];
+}
+
+interface WorkflowPendingApprovalView {
+  readonly stepId: string;
+  readonly stepName: string;
+  readonly prompt: string;
+  readonly choices?: readonly string[] | undefined;
+  readonly requestedAt: number;
+}
+
+interface WorkflowRunView {
+  readonly runId: string;
+  readonly workflowId: string;
+  readonly status: string;
+  readonly startedAt: number;
+  readonly pendingApprovals?: readonly WorkflowPendingApprovalView[] | undefined;
+}
+
+function createDraftStep(index: number): WorkflowDraftStep {
+  return {
+    id: `step-${index}`,
+    name: '',
+    kind: 'prompt',
+    prompt: '',
+    toolName: '',
+    toolInputJson: '',
+    choicesText: '',
+    dependsOn: [],
+  };
+}
+
 export function AutomationView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
@@ -54,12 +94,13 @@ export function AutomationView(props: {
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
 
   // Workflows
-  const [workflows, setWorkflows] = useState<Array<{ id: string; name: string; steps: ReadonlyArray<{ id: string; name: string; prompt: string }> }>>([]);
-  const [runs, setRuns] = useState<Array<{ runId: string; workflowId: string; status: string; startedAt: number }>>([]);
+  const [workflows, setWorkflows] = useState<Array<{ id: string; name: string; steps: ReadonlyArray<{ id: string; name: string; kind?: string; prompt: string; dependsOn?: readonly string[] }> }>>([]);
+  const [runs, setRuns] = useState<WorkflowRunView[]>([]);
   const [wfId, setWfId] = useState('');
   const [wfName, setWfName] = useState('');
-  const [wfStepName, setWfStepName] = useState('');
-  const [wfStepPrompt, setWfStepPrompt] = useState('');
+  const [wfMaxConcurrency, setWfMaxConcurrency] = useState('4');
+  const [wfSteps, setWfSteps] = useState<WorkflowDraftStep[]>(() => [createDraftStep(1)]);
+  const [wfApprovalChoices, setWfApprovalChoices] = useState<Record<string, string>>({});
 
   // Triggers
   const [triggers, setTriggers] = useState<Array<{ id: string; name: string; eventType: string; contains?: string; actionPrompt: string }>>([]);
@@ -345,36 +386,223 @@ export function AutomationView(props: {
           {tab === 'workflows' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Define DAG Workflow</strong>
-                <input className="gv-input" placeholder="Workflow ID (e.g. release-check)" value={wfId} onChange={(e) => setWfId(e.target.value)} />
+                <div className="gv-row-between">
+                  <strong>Define DAG Workflow</strong>
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    onClick={() => setWfSteps((prev) => [...prev, createDraftStep(prev.length + 1)])}
+                  >
+                    <Plus size={12} /> Add Step
+                  </button>
+                </div>
+                <div className="gv-row">
+                  <input className="gv-input" style={{ flex: 1 }} placeholder="Workflow ID (e.g. release-check)" value={wfId} onChange={(e) => setWfId(e.target.value)} />
+                  <input className="gv-input" style={{ width: 96 }} type="number" min={1} max={16} aria-label="Max concurrency" placeholder="Conc." value={wfMaxConcurrency} onChange={(e) => setWfMaxConcurrency(e.target.value)} />
+                </div>
                 <input className="gv-input" placeholder="Display name" value={wfName} onChange={(e) => setWfName(e.target.value)} />
-                <input className="gv-input" placeholder="Step 1 name" value={wfStepName} onChange={(e) => setWfStepName(e.target.value)} />
-                <textarea className="gv-input" rows={3} placeholder="Step 1 prompt..." value={wfStepPrompt} onChange={(e) => setWfStepPrompt(e.target.value)} />
+                {wfSteps.map((step, idx) => {
+                  const otherStepIds = wfSteps
+                    .filter((_, i) => i !== idx)
+                    .map((s) => s.id.trim())
+                    .filter((id) => id.length > 0);
+                  const updateStep = (patch: Partial<WorkflowDraftStep>): void => {
+                    setWfSteps((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
+                  };
+                  return (
+                    <div key={idx} className="gv-card" style={{ padding: 10, gap: 6 }}>
+                      <div className="gv-row-between">
+                        <strong style={{ fontSize: 12 }}>Step {idx + 1}</strong>
+                        {wfSteps.length > 1 && (
+                          <button
+                            type="button"
+                            className="gv-icon-btn"
+                            aria-label={`Remove step ${step.id || idx + 1}`}
+                            onClick={() => {
+                              const removedId = step.id.trim();
+                              setWfSteps((prev) => prev
+                                .filter((_, i) => i !== idx)
+                                .map((s) => ({ ...s, dependsOn: s.dependsOn.filter((d) => d !== removedId) })));
+                            }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        )}
+                      </div>
+                      <div className="gv-row">
+                        <input
+                          className="gv-input gv-mono"
+                          style={{ width: 120 }}
+                          aria-label={`Step ${idx + 1} ID`}
+                          placeholder={`step-${idx + 1}`}
+                          value={step.id}
+                          onChange={(e) => updateStep({ id: e.target.value })}
+                        />
+                        <input
+                          className="gv-input"
+                          style={{ flex: 1 }}
+                          aria-label={`Step ${idx + 1} name`}
+                          placeholder={`Step ${idx + 1} name`}
+                          value={step.name}
+                          onChange={(e) => updateStep({ name: e.target.value })}
+                        />
+                        <select
+                          aria-label={`Step ${idx + 1} kind`}
+                          className="gv-select"
+                          value={step.kind}
+                          onChange={(e) => updateStep({ kind: e.target.value as WorkflowDraftStep['kind'] })}
+                        >
+                          <option value="prompt">prompt</option>
+                          <option value="tool">tool</option>
+                          <option value="approval">approval</option>
+                        </select>
+                      </div>
+                      <textarea
+                        className="gv-input"
+                        rows={2}
+                        aria-label={`Step ${idx + 1} prompt`}
+                        placeholder={
+                          step.kind === 'approval'
+                            ? 'Approval gate message shown to reviewer...'
+                            : step.kind === 'tool'
+                              ? 'Step description / prompt...'
+                              : `Step ${idx + 1} prompt...`
+                        }
+                        value={step.prompt}
+                        onChange={(e) => updateStep({ prompt: e.target.value })}
+                      />
+                      {step.kind === 'tool' && (
+                        <div className="gv-row">
+                          <input
+                            className="gv-input gv-mono"
+                            style={{ flex: 1 }}
+                            aria-label={`Step ${idx + 1} tool name`}
+                            placeholder="Tool name (e.g. exec or read_file)"
+                            value={step.toolName}
+                            onChange={(e) => updateStep({ toolName: e.target.value })}
+                          />
+                          <input
+                            className="gv-input gv-mono"
+                            style={{ flex: 1 }}
+                            aria-label={`Step ${idx + 1} tool input JSON`}
+                            placeholder='Tool input JSON (e.g. {"cmd":"bun test"})'
+                            value={step.toolInputJson}
+                            onChange={(e) => updateStep({ toolInputJson: e.target.value })}
+                          />
+                        </div>
+                      )}
+                      {step.kind === 'approval' && (
+                        <input
+                          className="gv-input"
+                          aria-label={`Step ${idx + 1} approval choices`}
+                          placeholder="Optional choices (comma-separated, e.g. deploy, hold)"
+                          value={step.choicesText}
+                          onChange={(e) => updateStep({ choicesText: e.target.value })}
+                        />
+                      )}
+                      {otherStepIds.length > 0 && (
+                        <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }}>
+                          <span className="gv-muted">Depends on:</span>
+                          {otherStepIds.map((depId) => {
+                            const checked = step.dependsOn.includes(depId);
+                            return (
+                              <label key={depId} className="gv-row" style={{ gap: 3, cursor: 'pointer' }}>
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Step ${idx + 1} depends on ${depId}`}
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    const nextDeps = e.target.checked
+                                      ? [...step.dependsOn, depId]
+                                      : step.dependsOn.filter((d) => d !== depId);
+                                    updateStep({ dependsOn: nextDeps });
+                                  }}
+                                />
+                                <code>{depId}</code>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!wfId.trim() || !wfName.trim() || !wfStepName.trim() || !wfStepPrompt.trim()}
-                  onClick={() => void runGuardedMutation(
-                    (c) => c.call('workflows.define', {
-                      id: wfId.trim(),
-                      name: wfName.trim(),
-                      steps: [{ id: 'step-1', name: wfStepName.trim(), prompt: wfStepPrompt.trim() }],
-                    }),
-                    async () => {
-                      setWfId(''); setWfName(''); setWfStepName(''); setWfStepPrompt('');
-                      await loadTab();
-                      onNotify('Saved DAG workflow', 'success');
-                    },
-                  )}
+                  disabled={
+                    !wfId.trim()
+                    || !wfName.trim()
+                    || wfSteps.length === 0
+                    || wfSteps.some((s) => !s.id.trim() || !s.name.trim() || !s.prompt.trim() || (s.kind === 'tool' && !s.toolName.trim()))
+                  }
+                  onClick={() => {
+                    const builtSteps: Array<Record<string, unknown>> = [];
+                    for (const s of wfSteps) {
+                      let parsedToolInput: Record<string, unknown> | undefined;
+                      if (s.kind === 'tool' && s.toolInputJson.trim()) {
+                        try {
+                          const raw: unknown = JSON.parse(s.toolInputJson.trim());
+                          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+                            onNotify(`Step "${s.id}" tool input must be a JSON object`, 'error');
+                            return;
+                          }
+                          parsedToolInput = raw as Record<string, unknown>;
+                        } catch {
+                          onNotify(`Step "${s.id}" tool input is not valid JSON`, 'error');
+                          return;
+                        }
+                      }
+                      const parsedChoices = s.kind === 'approval'
+                        ? s.choicesText.split(',').map((c) => c.trim()).filter((c) => c.length > 0)
+                        : [];
+                      const validDeps = s.dependsOn.filter((d) => d.trim().length > 0 && d !== s.id.trim());
+                      builtSteps.push({
+                        id: s.id.trim(),
+                        name: s.name.trim(),
+                        kind: s.kind,
+                        prompt: s.prompt.trim(),
+                        ...(s.kind === 'tool' && s.toolName.trim() ? { toolName: s.toolName.trim() } : {}),
+                        ...(parsedToolInput ? { toolInput: parsedToolInput } : {}),
+                        ...(parsedChoices.length > 0 ? { choices: parsedChoices } : {}),
+                        ...(validDeps.length > 0 ? { dependsOn: validDeps } : {}),
+                      });
+                    }
+                    const parsedMaxConc = Number(wfMaxConcurrency);
+                    void runGuardedMutation(
+                      (c) => c.call('workflows.define', {
+                        id: wfId.trim(),
+                        name: wfName.trim(),
+                        ...(Number.isInteger(parsedMaxConc) && parsedMaxConc >= 1 && parsedMaxConc <= 16
+                          ? { maxConcurrency: parsedMaxConc }
+                          : {}),
+                        steps: builtSteps,
+                      }),
+                      async () => {
+                        setWfId('');
+                        setWfName('');
+                        setWfSteps([createDraftStep(1)]);
+                        await loadTab();
+                        onNotify(`Saved DAG workflow (${builtSteps.length} step${builtSteps.length === 1 ? '' : 's'})`, 'success');
+                      },
+                    );
+                  }}
                 >
                   <Plus size={13} /> Save Workflow
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Workflows ({workflows.length}) &amp; Recent Runs ({runs.length})</strong>
+                <div className="gv-row-between">
+                  <strong>Workflows ({workflows.length}) &amp; Recent Runs ({runs.length})</strong>
+                  <button type="button" className="gv-btn" onClick={() => void loadTab('workflows')}>
+                    <RefreshCw size={12} /> Refresh
+                  </button>
+                </div>
                 {workflows.map((w) => (
                   <div key={w.id} className="gv-row-between">
-                    <div><strong>{w.name}</strong> <code>({w.id})</code> · {w.steps.length} steps</div>
+                    <div>
+                      <strong>{w.name}</strong> <code>({w.id})</code> · {w.steps.length} step{w.steps.length === 1 ? '' : 's'}
+                    </div>
                     <button
                       type="button"
                       className="gv-btn gv-btn-accent"
@@ -392,12 +620,100 @@ export function AutomationView(props: {
                     </button>
                   </div>
                 ))}
-                {runs.slice(0, 8).map((r) => (
-                  <div key={r.runId} className="gv-row-between" style={{ fontSize: 12 }}>
-                    <code>{r.workflowId}</code>
-                    <span className="gv-pill">{r.status}</span>
-                  </div>
-                ))}
+                {runs.slice(0, 10).map((r) => {
+                  const canCancel = r.status === 'running' || r.status === 'waiting_approval' || r.status === 'interrupted';
+                  const pending = r.pendingApprovals ?? [];
+                  return (
+                    <div key={r.runId} className="gv-card" style={{ padding: 8, gap: 6, fontSize: 12 }}>
+                      <div className="gv-row-between">
+                        <span><code>{r.workflowId}</code> <span className="gv-muted">({r.runId.slice(0, 12)})</span></span>
+                        <div className="gv-row" style={{ gap: 6 }}>
+                          <span className={`gv-pill ${r.status === 'waiting_approval' ? 'gv-pill-warn' : ''}`}>{r.status}</span>
+                          {canCancel && (
+                            <button
+                              type="button"
+                              className="gv-btn gv-btn-danger"
+                              disabled={busyAction !== null}
+                              onClick={() => void runGuardedMutation(
+                                (c) => c.call('workflows.cancel', { runId: r.runId }),
+                                async () => {
+                                  await loadTab();
+                                  onNotify(`Cancelled workflow run ${r.runId}`, 'info');
+                                },
+                                `wf-cancel:${r.runId}`,
+                              )}
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {pending.map((pa) => {
+                        const choiceKey = `${r.runId}:${pa.stepId}`;
+                        const selectedChoice = wfApprovalChoices[choiceKey] ?? pa.choices?.[0] ?? '';
+                        return (
+                          <div key={pa.stepId} className="gv-banner-warn" style={{ padding: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                            <div>
+                              <strong>Approval required: {pa.stepName}</strong> (<code>{pa.stepId}</code>)
+                            </div>
+                            <div className="gv-muted">{pa.prompt}</div>
+                            {pa.choices && pa.choices.length > 0 && (
+                              <select
+                                aria-label={`Approval choice for ${pa.stepName}`}
+                                className="gv-select"
+                                value={selectedChoice}
+                                onChange={(e) => setWfApprovalChoices((prev) => ({ ...prev, [choiceKey]: e.target.value }))}
+                              >
+                                {pa.choices.map((ch) => <option key={ch} value={ch}>{ch}</option>)}
+                              </select>
+                            )}
+                            <div className="gv-row" style={{ gap: 6 }}>
+                              <button
+                                type="button"
+                                className="gv-btn gv-btn-accent"
+                                disabled={busyAction !== null}
+                                onClick={() => void runGuardedMutation(
+                                  (c) => c.call('workflows.approveStep', {
+                                    runId: r.runId,
+                                    stepId: pa.stepId,
+                                    decision: 'approve',
+                                    ...(selectedChoice ? { choice: selectedChoice } : {}),
+                                  }),
+                                  async () => {
+                                    await loadTab();
+                                    onNotify(`Approved workflow step "${pa.stepName}"`, 'success');
+                                  },
+                                  `wf-approve:${r.runId}:${pa.stepId}`,
+                                )}
+                              >
+                                Approve Step
+                              </button>
+                              <button
+                                type="button"
+                                className="gv-btn gv-btn-danger"
+                                disabled={busyAction !== null}
+                                onClick={() => void runGuardedMutation(
+                                  (c) => c.call('workflows.approveStep', {
+                                    runId: r.runId,
+                                    stepId: pa.stepId,
+                                    decision: 'reject',
+                                  }),
+                                  async () => {
+                                    await loadTab();
+                                    onNotify(`Rejected workflow step "${pa.stepName}"`, 'info');
+                                  },
+                                  `wf-reject:${r.runId}:${pa.stepId}`,
+                                )}
+                              >
+                                Reject Step
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}

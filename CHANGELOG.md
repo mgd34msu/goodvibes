@@ -8,6 +8,33 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [4.2.2] - 2026-12-21
+
+Patch release fixing worktree and checkpoint data-safety bugs, installed CLI web/service/MCP OAuth workflows, end-to-end chat-app channels, WebAuthn passkey registration, multi-step DAG workflow and payment approval UIs, remote cluster delegation, `python_ptc` never-run/product-reach enforcement, and one-shot network approval on exposed sessions.
+
+### Fixed
+
+- **Worktree, Handoff, Checkpoint & Turn Reliability (`@goodvibes/vcs-git`, `@goodvibes/kernel`, `@goodvibes/mod-contracts`, `apps/daemon`, `apps/cli`, `apps/web`)**:
+  - Distinguished user-created worktrees (`user`) from ephemeral managed worktrees (`subagent`, `contract`, `handoff`) and hardened orphan worktree cleanup to skip all user-created and dirty worktrees (`git status --porcelain` non-empty) without force-removal.
+  - Defaulted WebUI `session.handoff` to protocol `version: 2` and prevented v1 handoff from closing dirty managed-worktree sessions.
+  - Stopped auto-retrying turns on transient provider errors after any tool has already executed.
+  - Reordered checkpoint restore to take a safety checkpoint and restore files before rolling back the driver conversation, allowed restoring when no live driver process is attached, and enabled individual attached-repository checkpoint restores.
+  - Added pre-migration SQLite `VACUUM INTO` snapshots restored alongside binary crash-rollback, and moved crash-rollback boot attempt recording after port bind so `EADDRINUSE` conflicts do not trigger rollback.
+  - Preserved worktree, driver, model, and session overrides in CLI `/compact`, auto-committed clean contract attempt edits before verification, and reported automatic subagent worktree/branch metadata back to parent agents.
+- **Installed CLI, Service Auto-Update, MCP OAuth & Client Runtime (`apps/cli`, `apps/daemon`, `@goodvibes/client-runtime`, `@goodvibes/driver-native`, `apps/web`, `scripts/`)**:
+  - Updated installed `goodvibes web` and `goodvibes daemon` to resolve packaged `web-dist` (`resolveCliWebDistDir`), wire `autoUpdate` restart handovers (`EX_TEMPFAIL`), write discovery files for non-standalone embedded daemons, recover from `HomeLockBusyError` by attaching, and prefer sibling `goodvibes-daemon` in systemd/launchd service units; extended `scripts/release-smoke.ts` to verify compiled `goodvibes web --port 0`.
+  - Added `GET /api/mcp/oauth/callback` in `apps/daemon/src/http-router.ts` and `goodvibes mcp oauth complete` in the CLI to finish MCP OAuth flows end-to-end.
+  - Fixed WebUI chat blanking after event bursts (`resyncEpoch` auto-reload), wired TUI `context.autoCompactThreshold` and `channels.enabled` toggles, and split mobile CSS slider thumb selectors.
+- **ACP Selection, Channels End-to-End, Passkeys, Workflows, Payments & Cluster (`@goodvibes/mod-channels`, `@goodvibes/mod-remote-access`, `@goodvibes/mod-workflows`, `@goodvibes/mod-payments`, `apps/daemon`, `apps/web`)**:
+  - Wired persisted `acpAgentId` selection across daemon RPCs, `turn-pipeline.ts`, and `ChatView.tsx`.
+  - Wired WebAuthn passkey registration/removal, admin-scoped QR pairing for approval pushes, 24h Web Push TTL (`86400s`), inline device rename, OIDC email/domain allowlists & role/workspace UI, channel listener boot restore + UI Start/Stop controls, channel placeholders & `[REDACTED]` target protection, per-channel `projectId`, persistent per-sender session bindings, reply-back on `turn.completed`, channel DLQ replay, outbox unknown-effect recovery, multi-step DAG workflow creation + run approval/cancel UI, purchase window approve/deny UI, and remote cluster `job.claim` / `workflows.executeStep`.
+- **Policy, One-Shot Network Approval, Plugin Confinement & MCP Gateway (`@goodvibes/policy`, `@goodvibes/sandbox`, `@goodvibes/tools-core`, `packages/driver-*`, `apps/daemon`, `apps/cli`, `apps/web`)**:
+  - Inspected `python_ptc` and `repl` code against never-run rules and `ProductReachProbe` even in `yolo` mode.
+  - Added strictly one-shot `allowNetworkOnce` approval on exposed sessions showing exact commands, detected destinations, `Approve Always` + posture-widening guidance, and network-isolation diagnostic hints on failed `exec` tool calls.
+  - Made operator-confirmed unsigned `trusted` plugin grants consistent between grant and reload, failed closed on read-only plugin `api.exec` without an OS sandbox, emitted unconfined fallback warnings across all 6 external drivers, bounded MCP gateway SSE queues, and cleaned up the public-suffix snapshot header.
+
+---
+
 ## [4.2.1] - 2026-12-21
 
 Patch release fixing compiled release binaries so QuickJS-WASM plugins, QuickJS-WASM codemode, all three OS Worker threads, and cross-target `@ast-grep/napi` native bindings work out of the box in standalone release archives, along with live agent `codemode` policy gating and audit hardening.

@@ -955,7 +955,7 @@ export function createOccasionsModule(
     manifest: {
       id: 'mod-occasions',
       name: 'Important Dates & Occasions',
-      version: '4.2.1',
+      version: '4.2.2',
       kind: 'tool-pack',
       description: 'Track birthdays, anniversaries, gift history, ambient travel plans, owner-subject attribution, and per-year acks',
       capabilities: [

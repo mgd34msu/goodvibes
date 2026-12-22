@@ -1354,10 +1354,11 @@ export async function materializeHandoffWorktree(
     repoRoot: safeRepoRoot,
     branchName,
     worktreePath,
+    ownership: 'handoff',
     ...(opts?.baseRef !== undefined ? { baseRef: opts.baseRef } : {}),
   });
 
-  if (!worktree.markedByProduct && !markProductWorktree(worktree.path)) {
+  if (!worktree.markedByProduct && !markProductWorktree(worktree.path, undefined, 'handoff')) {
     try {
       await removeManagedWorktree(safeRepoRoot, worktree.path, {
         ...containment,

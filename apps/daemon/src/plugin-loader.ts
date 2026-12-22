@@ -514,6 +514,10 @@ export class DaemonPluginHost {
     return st?.trustTier ?? 'limited';
   }
 
+  get allowUnverifiedTrusted(): boolean {
+    return this.hostOptions.allowUnverifiedTrusted === true;
+  }
+
   private isOsContainmentRequired(): boolean {
     const opt = this.hostOptions.requireOsContainment;
     if (typeof opt === 'function') {

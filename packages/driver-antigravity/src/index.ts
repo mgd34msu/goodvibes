@@ -281,6 +281,7 @@ export interface AntigravityDriverOptions {
   /** Enforce fail-closed OS containment (`boundary: 'required'` and upgrading `'host'` -> `'contain'`). */
   readonly requireOsContainment?: AcpDriverOptions['requireOsContainment'];
   readonly spawnContainedImpl?: AcpDriverOptions['spawnContainedImpl'];
+  readonly onContainmentFallback?: AcpDriverOptions['onContainmentFallback'];
   readonly spawnImpl?: AcpSpawnFn | undefined;
   /** Injectable usage JSON probe for unit testing without spawning real `agy`. */
   readonly usageJsonProvider?: (() => Promise<string>) | undefined;
@@ -328,6 +329,7 @@ export class AntigravityAgentDriver implements AgentDriver {
       sandboxPolicy: this.driverOptions.sandboxPolicy,
       requireOsContainment: this.driverOptions.requireOsContainment,
       spawnContainedImpl: this.driverOptions.spawnContainedImpl,
+      onContainmentFallback: this.driverOptions.onContainmentFallback,
       spawnImpl: this.driverOptions.spawnImpl,
       e2eTestingPaused: false,
       testingNote: ANTIGRAVITY_TESTING_NOTE,

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { runContained } from '@goodvibes/sandbox';
 import {
   createHiddenCheckpoint,
+  createVcsGitModule,
   createWorktree,
   diffWorktree,
   getGitDiff,
@@ -708,6 +709,104 @@ describe('vcs-git', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
       rmSync(lockedV4Wt, { recursive: true, force: true });
+    }
+  });
+
+  test('restoreHiddenCheckpoint restores files BEFORE invoking rollbackDriver and rolls files back if driver refuses', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-restore-order-'));
+    try {
+      await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: dir, workspaceRoot: dir });
+      writeFileSync(join(dir, 'file.txt'), 'v1\n', 'utf8');
+      await runContained(['git', 'add', '-A'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'commit', '-m', 'init'], { cwd: dir, workspaceRoot: dir });
+
+      writeFileSync(join(dir, 'file.txt'), 'v2\n', 'utf8');
+      const cp = await createHiddenCheckpoint({ cwd: dir, sessionId: 'sess-order', turnNumber: 1 });
+
+      // 1. Observe file content INSIDE rollbackDriver: files MUST ALREADY be restored to v2 before driver rollback runs!
+      writeFileSync(join(dir, 'file.txt'), 'v3\n', 'utf8');
+      let observedContentInsideRollback = '';
+      const okRes = await restoreHiddenCheckpoint({
+        cwd: dir,
+        checkpoint: cp,
+        rollbackDriver: async () => {
+          observedContentInsideRollback = readFileSync(join(dir, 'file.txt'), 'utf8');
+          return true;
+        },
+      });
+      expect(observedContentInsideRollback).toBe('v2\n');
+      expect(okRes.driverRolledBack).toBe(true);
+      expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('v2\n');
+
+      // 2. If rollbackDriver throws AFTER files were restored, safety checkpoint rolls files back to v3 cleanly
+      writeFileSync(join(dir, 'file.txt'), 'v3\n', 'utf8');
+      await expect(
+        restoreHiddenCheckpoint({
+          cwd: dir,
+          checkpoint: cp,
+          rollbackDriver: async () => {
+            expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('v2\n');
+            throw new Error('driver crashed');
+          },
+        }),
+      ).rejects.toThrow(/driver crashed/);
+      expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('v3\n');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('git.worktree.create RPC marks worktrees as user-owned so pruneOrphanManagedWorktrees never prunes them', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-user-wt-rpc-'));
+    const wtRoot = mkdtempSync(join(tmpdir(), 'gv-git-user-wt-out-'));
+    try {
+      await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: dir, workspaceRoot: dir });
+      writeFileSync(join(dir, 'README.md'), 'hi\n', 'utf8');
+      await runContained(['git', 'add', '-A'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'commit', '-m', 'init'], { cwd: dir, workspaceRoot: dir });
+
+      const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+      const mod = createVcsGitModule();
+      mod.setup({
+        registerRpc: (spec) => {
+          rpcs.set(spec.method, async (input) => spec.handler(spec.inputSchema.parse(input)));
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const userWtPath = join(wtRoot, 'wt-user-feat');
+      const userSubagentNamedPath = join(wtRoot, 'wt-user-subagent-name');
+      const created1 = (await rpcs.get('git.worktree.create')!({
+        repoRoot: dir,
+        branchName: 'feat/my-work',
+        worktreePath: userWtPath,
+      })) as { ownership?: string; markedByProduct?: boolean };
+      const created2 = (await rpcs.get('git.worktree.create')!({
+        repoRoot: dir,
+        branchName: 'gv/subagent-custom-user',
+        worktreePath: userSubagentNamedPath,
+      })) as { ownership?: string; markedByProduct?: boolean };
+
+      expect(created1.markedByProduct).toBe(true);
+      expect(created1.ownership).toBe('user');
+      expect(created2.ownership).toBe('user');
+
+      // Even with minAgeMs: 0 and empty active set, neither user-created worktree is pruned
+      const pruned = await pruneOrphanManagedWorktrees(dir, new Set<string>(), {
+        minAgeMs: 0,
+        deleteBranches: true,
+      });
+      expect(pruned.removedWorktreePaths).toEqual([]);
+      expect(pruned.skippedUserWorktreePaths.length).toBe(2);
+      expect(existsSync(userWtPath)).toBe(true);
+      expect(existsSync(userSubagentNamedPath)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(wtRoot, { recursive: true, force: true });
     }
   });
 });

@@ -41,7 +41,7 @@ import {
   resolveSafeServiceDestination,
 } from '@goodvibes/sandbox';
 import { expandWorkspaceAtFileMentions } from '@goodvibes/tools-core';
-import { diffWorktree, restoreHiddenCheckpoint } from '@goodvibes/vcs-git';
+import { diffWorktree, getGitStatus, restoreHiddenCheckpoint } from '@goodvibes/vcs-git';
 import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
@@ -63,6 +63,7 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { canonicalizeWorktreePath } from './daemon-boot.ts';
 import {
   applyNonOwnerPostureAndReclamp,
   applyNonOwnerSessionInputPosture,
@@ -180,6 +181,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       title: z.string().optional(),
       driverId: DriverIdSchema.optional(),
       model: z.string().optional(),
+      acpAgentId: z.string().trim().min(1).max(64).optional(),
       worktreePath: z.string().optional(),
       branchName: z.string().optional(),
       permissionMode: PermissionModeSchema.optional(),
@@ -251,6 +253,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
         ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
       });
+      if (p.acpAgentId !== undefined) {
+        const curOv = engine.getSessionOverrides(created.id) ?? {};
+        engine.setSessionOverrides(created.id, { ...curOv, acpAgentId: p.acpAgentId });
+      }
       applyNonOwnerPostureAndReclamp(
         daemon,
         created.id,
@@ -333,6 +339,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       autonomyLevel: AutonomyLevelSchema.optional(),
       reasoningEffort: ReasoningEffortSchema.optional(),
       systemPrompt: z.string().optional(),
+      acpAgentId: z.string().trim().min(1).max(64).nullable().optional(),
       replace: z.boolean().optional(),
       clear: z.boolean().optional(),
     }),
@@ -375,7 +382,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             preservedOtherParty ? { turnInputParty: preservedOtherParty } : undefined,
           );
         } else {
-          const base = p.replace ? {} : (previous ?? {});
+          const baseObj = p.replace ? {} : (previous ?? {});
+          const { acpAgentId: _droppedAcp, ...baseWithoutAcp } = baseObj;
+          const base = p.acpAgentId === null ? baseWithoutAcp : baseObj;
           const effectiveMode = p.permissionMode !== undefined
             ? policy.clampPermissionMode(p.permissionMode)
             : p.autonomyLevel !== undefined
@@ -393,6 +402,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             ...(effectiveAutonomy !== undefined ? { autonomyLevel: effectiveAutonomy } : {}),
             ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
             ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
+            ...(typeof p.acpAgentId === 'string' ? { acpAgentId: p.acpAgentId } : {}),
           };
           engine.setSessionOverrides(p.sessionId, Object.keys(next).length > 0 ? next : undefined);
           // Owner explicit permissionMode/autonomyLevel overrides replace non-tainted owner ceilings,
@@ -438,6 +448,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       title: z.string().optional(),
       driverId: DriverIdSchema.optional(),
       model: z.string().nullable().optional(),
+      acpAgentId: z.string().trim().min(1).max(64).nullable().optional(),
       worktreePath: z.string().optional(),
       branchName: z.string().optional(),
     }),
@@ -456,11 +467,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         throw new Error('Forbidden: restricted principal cannot set a custom worktreePath');
       }
       if (
-        (p.worktreePath !== undefined || p.driverId !== undefined || p.model !== undefined)
+        (p.worktreePath !== undefined || p.driverId !== undefined || p.model !== undefined || p.acpAgentId !== undefined)
         && (existing.status !== 'idle' || Boolean(existing.activeTurnId))
       ) {
         throw new Error(
-          `Cannot mutate worktreePath, driverId, or model while session "${p.sessionId}" has an active turn (status: "${existing.status}")`,
+          `Cannot mutate worktreePath, driverId, model, or acpAgentId while session "${p.sessionId}" has an active turn (status: "${existing.status}")`,
         );
       }
       if (p.driverId !== undefined) {
@@ -478,14 +489,20 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(safeTitle !== undefined ? { title: safeTitle } : {}),
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
       });
+      if (p.acpAgentId !== undefined) {
+        const prevOv = engine.getSessionOverrides(p.sessionId) ?? {};
+        const { acpAgentId: _prevAcp, ...restOv } = prevOv;
+        const nextOv = p.acpAgentId === null ? restOv : { ...restOv, acpAgentId: p.acpAgentId };
+        engine.setSessionOverrides(p.sessionId, Object.keys(nextOv).length > 0 ? nextOv : undefined);
+      }
       const isNonOwner = applyNonOwnerPostureAndReclamp(
         daemon,
         p.sessionId,
         caller,
         'session.update',
-        [p.title, p.model ?? undefined, p.branchName, p.driverId].filter(Boolean).join(' ') || 'session.update',
+        [p.title, p.model ?? undefined, p.acpAgentId ?? undefined, p.branchName, p.driverId].filter(Boolean).join(' ') || 'session.update',
       );
-      if (isNonOwner || p.worktreePath !== undefined || p.driverId !== undefined || p.model === null) {
+      if (isNonOwner || p.worktreePath !== undefined || p.driverId !== undefined || p.model === null || p.acpAgentId !== undefined) {
         await evictCachedDriver(p.sessionId, isNonOwner);
       }
       return sanitizeSessionRecordForPrincipal(updated, caller, buildExportRedactionContext());
@@ -1090,6 +1107,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       sessionId: z.string().min(1).optional(),
       approved: z.boolean(),
       scope: ApprovalScopeSchema.optional(),
+      allowNetworkOnce: z.boolean().optional(),
       reason: z.string().optional(),
     }),
     handler: async (p) => {
@@ -1130,7 +1148,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         throw new Error(`Approval "${p.approvalId}" is not pending (status: ${approval.status})`);
       }
       const resolved = engine.resolveApproval(p.approvalId, p.approved, {
-        ...(p.scope !== undefined ? { scope: p.scope } : {}),
+        ...(p.allowNetworkOnce ? { scope: 'once' as const, allowNetworkOnce: true } : p.scope !== undefined ? { scope: p.scope } : {}),
         ...(p.reason !== undefined ? { reason: p.reason } : {}),
       });
       if (!resolved) {
@@ -1205,12 +1223,28 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (sess.status !== 'idle' || sess.activeTurnId) {
         throw new Error(`Cannot restore checkpoint while session "${p.sessionId}" is ${sess.status}`);
       }
-      const cwd = resolveSessionCwd(p.sessionId);
-      if (!cwd) throw new Error(`Session "${p.sessionId}" has no workspace directory`);
+      const primaryCwd = resolveSessionCwd(p.sessionId);
+      if (!primaryCwd) throw new Error(`Session "${p.sessionId}" has no workspace directory`);
       const checkpoints = sink.listCheckpoints(p.sessionId);
       const cpIdx = checkpoints.findIndex((c) => c.id === p.checkpointId);
       if (cpIdx < 0) throw new Error(`Checkpoint not found: ${p.checkpointId}`);
       const checkpoint = checkpoints[cpIdx]!;
+      let cwd = primaryCwd;
+      if (checkpoint.repoPath) {
+        const canonRepo = canonicalizeWorktreePath(checkpoint.repoPath);
+        const allowedWritable = new Set<string>([canonicalizeWorktreePath(primaryCwd)]);
+        const wsCtx = daemon.execution?.getSessionWorkspaceContext(p.sessionId);
+        if (wsCtx) {
+          for (const attached of wsCtx.attachedRoots) {
+            if (attached.readOnly === true) continue;
+            allowedWritable.add(canonicalizeWorktreePath(attached.worktreePath ?? attached.path));
+          }
+        }
+        if (!allowedWritable.has(canonRepo)) {
+          throw new Error(`Forbidden: checkpoint "${p.checkpointId}" repository is not a writable workspace of session "${p.sessionId}"`);
+        }
+        cwd = checkpoint.repoPath;
+      }
       const priorMsgs = sink.listMessages(p.sessionId);
       const inferredTurns = Math.max(1, checkpoints.length - cpIdx);
       let turns = p.rollbackTurns ?? inferredTurns;
@@ -1985,7 +2019,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
       }
 
-      const lockdownSourceSession = async (): Promise<void> => {
+      const lockdownSourceSession = async (opts?: { readonly preserveManagedWorktree?: boolean | undefined }): Promise<void> => {
         if (p.markReadOnly === false || live.daemonStopped || sink.isClosed()) return;
         const latestSession = sink.getSession(detail.session.id);
         if (latestSession) {
@@ -1993,7 +2027,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             engine.cancelTurn(detail.session.id);
           }
           const afterCancel = sink.getSession(detail.session.id);
-          if (afterCancel && afterCancel.status !== 'closed') {
+          // When a v1 (truncated-diff) handoff runs on a session with uncommitted changes in a
+          // managed worktree, do NOT mark the session 'closed' (which would expose its worktree
+          // to orphan GC) — lock it down to read-only 'plan' mode while preserving the worktree.
+          if (afterCancel && afterCancel.status !== 'closed' && !opts?.preserveManagedWorktree) {
             sink.commit([{
               sessionId: detail.session.id,
               event: { type: 'session.updated', session: { ...afterCancel, activeTurnId: null, status: 'closed', updatedAt: Date.now() } },
@@ -2101,13 +2138,28 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         throw new Error(safeErrMsg);
       }
       const remoteResult = redactValue(rawRemoteResult, 'local', { secretValues: handoffSecrets });
-      await lockdownSourceSession();
+      let preserveManagedWorktree = false;
+      if (detail.session.worktreePath && existsSync(detail.session.worktreePath)) {
+        try {
+          const wtStatus = await getGitStatus(detail.session.worktreePath, {
+            requireOsContainment: () => policy.requiresOsContainment(),
+          });
+          if (wtStatus.dirty) {
+            preserveManagedWorktree = true;
+          }
+        } catch {
+          // Fail safe: if we cannot prove a managed worktree is clean on v1 handoff, preserve it
+          preserveManagedWorktree = true;
+        }
+      }
+      await lockdownSourceSession({ preserveManagedWorktree });
       return {
         ok: true,
         sourceSessionId: detail.session.id,
         ...(resolvedLinkId ? { peerId: resolvedLinkId } : {}),
         handedOff: true,
         readOnly: p.markReadOnly !== false,
+        ...(preserveManagedWorktree ? { worktreePreserved: true } : {}),
         messageCount: bundle.messages.length,
         checkpointCount: bundle.checkpoints.length,
         hasDiff: Boolean(gitDiff),

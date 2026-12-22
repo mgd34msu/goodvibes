@@ -40,6 +40,8 @@ export interface ChannelProfile {
   readonly label: string;
   readonly target: string;
   readonly enabled: boolean;
+  readonly projectId?: string | undefined;
+  readonly listenerActive?: boolean | undefined;
   readonly createdAt: number;
 }
 
@@ -195,6 +197,10 @@ function maskChannelTarget(target: string, extraSecrets?: readonly string[]): st
     .replace(/(?<![A-Za-z0-9])\d{6,}(?::|%3A)[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/gi, '[REDACTED_BOT_TOKEN]');
 }
 
+function isMaskedChannelTarget(raw: string): boolean {
+  return /\[REDACTED(?:_WEBHOOK|_BOT_TOKEN)?\]/.test(raw);
+}
+
 function isSecretUrlChannelTarget(kind: ChannelKind, validatedTarget: string): boolean {
   return kind === 'ntfy' || kind === 'webhook' || kind === 'teams' || kind === 'mattermost' || /^https?:\/\//i.test(validatedTarget);
 }
@@ -325,6 +331,15 @@ export class ChannelManager {
       );
       CREATE INDEX IF NOT EXISTS idx_channel_messages_received ON mod_channel_messages(received_at);
     `);
+    const profileCols = new Set(
+      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_channel_profiles)').all().map((c) => c.name),
+    );
+    if (!profileCols.has('project_id')) {
+      this.db.exec('ALTER TABLE mod_channel_profiles ADD COLUMN project_id TEXT');
+    }
+    if (!profileCols.has('listener_enabled')) {
+      this.db.exec('ALTER TABLE mod_channel_profiles ADD COLUMN listener_enabled INTEGER');
+    }
     this.offsets = new DurableChannelOffsetStore(this.db);
     this.delegatedReviews = new DelegatedTelegramReviewQueue(this.db, this.options?.getExtraSecrets);
     this.dlq = new ChannelDeadLetterStore(this.db, this.options?.getExtraSecrets);
@@ -507,15 +522,14 @@ export class ChannelManager {
     readonly id?: string | undefined;
     readonly kind: ChannelKind;
     readonly label: string;
-    readonly target: string;
+    readonly target?: string | undefined;
     readonly enabled?: boolean | undefined;
+    readonly projectId?: string | null | undefined;
   }): ChannelProfile {
     const extra = this.extraSecrets();
     const id = input.id !== undefined ? validateChannelId(input.id) : `ch_${randomUUID().slice(0, 10)}`;
     const label = redactLocalText(input.label.trim(), extra);
     if (!label) throw new Error('Channel label cannot be empty');
-    const validatedTarget = validateChannelTarget(input.kind, input.target, extra);
-    const maskedTarget = maskChannelTarget(validatedTarget, extra);
     const enabled = input.enabled ?? true;
     let existing: ChannelProfile | undefined;
     let existingTargetUnreadable = false;
@@ -524,15 +538,46 @@ export class ChannelManager {
     } catch {
       existingTargetUnreadable = true;
     }
+
+    const rawInputTarget = input.target?.trim();
+    const preserveExistingTarget =
+      rawInputTarget === undefined
+      || rawInputTarget.length === 0
+      || isMaskedChannelTarget(rawInputTarget);
+
+    let validatedTarget: string;
+    if (preserveExistingTarget) {
+      if (!existing || existingTargetUnreadable) {
+        throw new Error(
+          rawInputTarget && isMaskedChannelTarget(rawInputTarget)
+            ? 'Refused masked [REDACTED] channel target; provide the full channel target URL or identifier.'
+            : 'Channel target cannot be empty',
+        );
+      }
+      validatedTarget = existing.kind === input.kind
+        ? existing.target
+        : validateChannelTarget(input.kind, existing.target, extra);
+    } else {
+      validatedTarget = validateChannelTarget(input.kind, rawInputTarget, extra);
+    }
+
+    const maskedTarget = maskChannelTarget(validatedTarget, extra);
+    const nextProjectId: string | null =
+      input.projectId === undefined
+        ? (existing?.projectId ?? null)
+        : (input.projectId === null || input.projectId.trim().length === 0
+            ? null
+            : redactLocalText(input.projectId.trim(), extra).slice(0, 128));
+
     if (
       !enabled
       || existingTargetUnreadable
       || (existing !== undefined && (existing.kind !== input.kind || existing.target !== validatedTarget))
     ) {
-      this.stopSlackSocketMode(id);
-      this.stopDiscordGateway(id);
-      this.stopNtfySubscriber(id);
-      this.stopTelegramPolling(id);
+      this.stopSlackSocketMode(id, { persistStopped: false });
+      this.stopDiscordGateway(id, { persistStopped: false });
+      this.stopNtfySubscriber(id, { persistStopped: false });
+      this.stopTelegramPolling(id, { persistStopped: false });
     }
     const secretStore = this.options?.secretStore;
     let persistedTarget = validatedTarget;
@@ -545,27 +590,34 @@ export class ChannelManager {
       }
     }
     const now = Date.now();
-    const row = this.db.query<{ created_at: number }, [string, string, string, string, number, number]>(`
-      INSERT INTO mod_channel_profiles (id, kind, label, target, enabled, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, label = excluded.label, target = excluded.target, enabled = excluded.enabled
+    const row = this.db.query<{ created_at: number }, [string, string, string, string, number, string | null, number]>(`
+      INSERT INTO mod_channel_profiles (id, kind, label, target, enabled, project_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        kind = excluded.kind,
+        label = excluded.label,
+        target = excluded.target,
+        enabled = excluded.enabled,
+        project_id = excluded.project_id
       RETURNING created_at
-    `).get(id, input.kind, label, persistedTarget, enabled ? 1 : 0, now)!;
+    `).get(id, input.kind, label, persistedTarget, enabled ? 1 : 0, nextProjectId, now)!;
     return {
       id,
       kind: input.kind,
       label,
       target: maskedTarget,
       enabled,
+      ...(nextProjectId ? { projectId: nextProjectId } : {}),
+      listenerActive: this.isListenerActive(id),
       createdAt: row.created_at,
     };
   }
 
   removeProfile(id: string): boolean {
-    this.stopSlackSocketMode(id);
-    this.stopDiscordGateway(id);
-    this.stopNtfySubscriber(id);
-    this.stopTelegramPolling(id);
+    this.stopSlackSocketMode(id, { persistStopped: false });
+    this.stopDiscordGateway(id, { persistStopped: false });
+    this.stopNtfySubscriber(id, { persistStopped: false });
+    this.stopTelegramPolling(id, { persistStopped: false });
     const secretStore = this.options?.secretStore;
     const deletedSecret = secretStore ? secretStore.delete(`channels.target.${id}`) : false;
     const deletedRow = this.db.query('DELETE FROM mod_channel_profiles WHERE id = ?').run(id).changes > 0;
@@ -580,9 +632,9 @@ export class ChannelManager {
 
   private getRawProfile(id: string): ChannelProfile | undefined {
     const r = this.db.query<
-      { id: string; kind: string; label: string; target: string; enabled: number; created_at: number },
+      { id: string; kind: string; label: string; target: string; enabled: number; project_id: string | null; created_at: number },
       [string]
-    >('SELECT * FROM mod_channel_profiles WHERE id = ?').get(id);
+    >('SELECT id, kind, label, target, enabled, project_id, created_at FROM mod_channel_profiles WHERE id = ?').get(id);
     if (!r) return undefined;
     const secretStore = this.options?.secretStore;
     const secretTarget = secretStore?.get(`channels.target.${r.id}`);
@@ -595,6 +647,37 @@ export class ChannelManager {
       label: r.label,
       target: secretTarget ?? r.target,
       enabled: r.enabled === 1,
+      ...(r.project_id ? { projectId: r.project_id } : {}),
+      listenerActive: this.isListenerActive(r.id),
+      createdAt: r.created_at,
+    };
+  }
+
+  isListenerActive(channelId: string): boolean {
+    return (
+      this.telegramPollTimers.has(channelId)
+      || this.telegramPollInFlight.has(channelId)
+      || this.slackSockets.has(channelId)
+      || this.discordGateways.has(channelId)
+      || this.ntfySubscribers.has(channelId)
+    );
+  }
+
+  getProfile(id: string): ChannelProfile | undefined {
+    const extra = this.extraSecrets();
+    const r = this.db.query<
+      { id: string; kind: string; label: string; target: string; enabled: number; project_id: string | null; created_at: number },
+      [string]
+    >('SELECT id, kind, label, target, enabled, project_id, created_at FROM mod_channel_profiles WHERE id = ?').get(id);
+    if (!r) return undefined;
+    return {
+      id: r.id,
+      kind: r.kind as ChannelKind,
+      label: r.label,
+      target: maskChannelTarget(r.target, extra),
+      enabled: r.enabled === 1,
+      ...(r.project_id ? { projectId: r.project_id } : {}),
+      listenerActive: this.isListenerActive(r.id),
       createdAt: r.created_at,
     };
   }
@@ -602,16 +685,102 @@ export class ChannelManager {
   listProfiles(): ChannelProfile[] {
     const extra = this.extraSecrets();
     return this.db.query<
-      { id: string; kind: string; label: string; target: string; enabled: number; created_at: number },
+      { id: string; kind: string; label: string; target: string; enabled: number; project_id: string | null; created_at: number },
       []
-    >('SELECT * FROM mod_channel_profiles ORDER BY created_at DESC').all().map((r) => ({
+    >('SELECT id, kind, label, target, enabled, project_id, created_at FROM mod_channel_profiles ORDER BY created_at DESC').all().map((r) => ({
       id: r.id,
       kind: r.kind as ChannelKind,
       label: r.label,
       target: maskChannelTarget(r.target, extra),
       enabled: r.enabled === 1,
+      ...(r.project_id ? { projectId: r.project_id } : {}),
+      listenerActive: this.isListenerActive(r.id),
       createdAt: r.created_at,
     }));
+  }
+
+  private setListenerEnabledFlag(channelId: string, enabled: boolean): void {
+    try {
+      this.db.query('UPDATE mod_channel_profiles SET listener_enabled = ? WHERE id = ?').run(enabled ? 1 : 0, channelId);
+    } catch {
+      // Ignore if profile was deleted or db is closing
+    }
+  }
+
+  /**
+   * Restore enabled polling/socket/stream listeners cleanly at module startup without blocking boot.
+   * Profiles explicitly stopped by the operator (`listener_enabled = 0`) remain stopped across restarts.
+   */
+  async restoreEnabledListeners(): Promise<{ readonly started: readonly string[]; readonly skipped: readonly string[] }> {
+    const started: string[] = [];
+    const skipped: string[] = [];
+    if (this.disposed) return { started, skipped };
+    const rows = this.db.query<
+      { id: string; kind: string; listener_enabled: number | null },
+      []
+    >('SELECT id, kind, listener_enabled FROM mod_channel_profiles WHERE enabled = 1 ORDER BY created_at ASC').all();
+
+    for (const row of rows) {
+      if (this.disposed) break;
+      if (row.listener_enabled === 0) {
+        skipped.push(row.id);
+        continue;
+      }
+      if (this.isListenerActive(row.id)) {
+        started.push(row.id);
+        continue;
+      }
+      let raw: ChannelProfile | undefined;
+      try {
+        raw = this.getRawProfile(row.id);
+      } catch {
+        skipped.push(row.id);
+        continue;
+      }
+      if (!raw || !raw.enabled) {
+        skipped.push(row.id);
+        continue;
+      }
+      const isUrl = /^https?:\/\//i.test(raw.target);
+      try {
+        if (raw.kind === 'telegram' && !isUrl) {
+          const tok = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN').catch(() => undefined);
+          if (this.disposed) break;
+          if (tok && TELEGRAM_TOKEN_RE.test(tok.trim())) {
+            this.startTelegramPolling(raw.id);
+            started.push(raw.id);
+          } else {
+            skipped.push(raw.id);
+          }
+        } else if (raw.kind === 'slack' && !isUrl) {
+          const tok = await this.lookupSecretAsync('SLACK_APP_TOKEN').catch(() => undefined);
+          if (this.disposed) break;
+          if (tok) {
+            await this.startSlackSocketMode(raw.id);
+            started.push(raw.id);
+          } else {
+            skipped.push(raw.id);
+          }
+        } else if (raw.kind === 'discord' && !isUrl && /^\d{1,32}$/.test(raw.target.trim())) {
+          const tok = await this.lookupSecretAsync('DISCORD_BOT_TOKEN').catch(() => undefined);
+          if (this.disposed) break;
+          if (tok) {
+            await this.startDiscordGateway(raw.id);
+            started.push(raw.id);
+          } else {
+            skipped.push(raw.id);
+          }
+        } else if (raw.kind === 'ntfy' && isUrl && row.listener_enabled === 1) {
+          await this.startNtfySubscriber(raw.id);
+          started.push(raw.id);
+        } else {
+          skipped.push(raw.id);
+        }
+      } catch {
+        skipped.push(raw.id);
+      }
+    }
+    return { started, skipped };
   }
 
   /**
@@ -995,7 +1164,8 @@ export class ChannelManager {
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'telegram') throw new Error(`Unknown telegram channel profile: ${channelId}`);
     if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
-    this.stopTelegramPolling(channelId);
+    this.stopTelegramPolling(channelId, { persistStopped: false });
+    this.setListenerEnabledFlag(channelId, true);
     const gen = this.bumpStartGen(this.telegramPollGen, channelId);
     const rawInterval = opts?.intervalMs ?? 5_000;
     const baseIntervalMs = Number.isFinite(rawInterval)
@@ -1058,7 +1228,10 @@ export class ChannelManager {
     scheduleNext(baseIntervalMs);
   }
 
-  stopTelegramPolling(channelId: string): boolean {
+  stopTelegramPolling(channelId: string, opts?: { readonly persistStopped?: boolean | undefined }): boolean {
+    if (opts?.persistStopped !== false) {
+      this.setListenerEnabledFlag(channelId, false);
+    }
     this.bumpStartGen(this.telegramPollGen, channelId);
     const ac = this.telegramPollControllers.get(channelId);
     if (ac) {
@@ -1226,14 +1399,14 @@ export class ChannelManager {
     let appToken: string | undefined;
     let gen: number;
     if (maybeToken instanceof Promise) {
-      this.stopSlackSocketMode(channelId);
+      this.stopSlackSocketMode(channelId, { persistStopped: false });
       gen = this.bumpStartGen(this.slackStartGen, channelId);
       appToken = await maybeToken;
       if (this.disposed || this.slackStartGen.get(channelId) !== gen) return;
     } else {
       appToken = maybeToken;
       if (!appToken) throw new Error('SLACK_APP_TOKEN is not configured');
-      this.stopSlackSocketMode(channelId);
+      this.stopSlackSocketMode(channelId, { persistStopped: false });
       gen = this.bumpStartGen(this.slackStartGen, channelId);
     }
     if (!appToken) throw new Error('SLACK_APP_TOKEN is not configured');
@@ -1301,9 +1474,13 @@ export class ChannelManager {
       await Promise.resolve(client.stop()).catch(() => {});
       return;
     }
+    this.setListenerEnabledFlag(channelId, true);
   }
 
-  stopSlackSocketMode(channelId: string): boolean {
+  stopSlackSocketMode(channelId: string, opts?: { readonly persistStopped?: boolean | undefined }): boolean {
+    if (opts?.persistStopped !== false) {
+      this.setListenerEnabledFlag(channelId, false);
+    }
     this.bumpStartGen(this.slackStartGen, channelId);
     const existing = this.slackSockets.get(channelId);
     if (!existing) return false;
@@ -1328,14 +1505,14 @@ export class ChannelManager {
     let botToken: string | undefined;
     let gen: number;
     if (maybeToken instanceof Promise) {
-      this.stopDiscordGateway(channelId);
+      this.stopDiscordGateway(channelId, { persistStopped: false });
       gen = this.bumpStartGen(this.discordStartGen, channelId);
       botToken = await maybeToken;
       if (this.disposed || this.discordStartGen.get(channelId) !== gen) return;
     } else {
       botToken = maybeToken;
       if (!botToken) throw new Error('DISCORD_BOT_TOKEN is not configured');
-      this.stopDiscordGateway(channelId);
+      this.stopDiscordGateway(channelId, { persistStopped: false });
       gen = this.bumpStartGen(this.discordStartGen, channelId);
     }
     if (!botToken) throw new Error('DISCORD_BOT_TOKEN is not configured');
@@ -1385,9 +1562,13 @@ export class ChannelManager {
       await Promise.resolve(gw.stop()).catch(() => {});
       return;
     }
+    this.setListenerEnabledFlag(channelId, true);
   }
 
-  stopDiscordGateway(channelId: string): boolean {
+  stopDiscordGateway(channelId: string, opts?: { readonly persistStopped?: boolean | undefined }): boolean {
+    if (opts?.persistStopped !== false) {
+      this.setListenerEnabledFlag(channelId, false);
+    }
     this.bumpStartGen(this.discordStartGen, channelId);
     const existing = this.discordGateways.get(channelId);
     if (!existing) return false;
@@ -1462,7 +1643,7 @@ export class ChannelManager {
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'ntfy') throw new Error(`Unknown ntfy channel profile: ${channelId}`);
     if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
-    this.stopNtfySubscriber(channelId);
+    this.stopNtfySubscriber(channelId, { persistStopped: false });
     const gen = this.bumpStartGen(this.ntfyStartGen, channelId);
     const accessToken = (this.options?.vaultSecretResolverAsync || this.options?.secretResolverAsync)
       ? await this.resolvePinnedNtfyAccessTokenAsync(profile.target)
@@ -1509,9 +1690,13 @@ export class ChannelManager {
       await Promise.resolve(sub.stop()).catch(() => {});
       return;
     }
+    this.setListenerEnabledFlag(channelId, true);
   }
 
-  stopNtfySubscriber(channelId: string): boolean {
+  stopNtfySubscriber(channelId: string, opts?: { readonly persistStopped?: boolean | undefined }): boolean {
+    if (opts?.persistStopped !== false) {
+      this.setListenerEnabledFlag(channelId, false);
+    }
     this.bumpStartGen(this.ntfyStartGen, channelId);
     const existing = this.ntfySubscribers.get(channelId);
     if (!existing) return false;
@@ -2004,7 +2189,7 @@ export function createChannelsModule(
     manifest: {
       id: 'mod-channels',
       name: 'Messaging Channels',
-      version: '4.2.1',
+      version: '4.2.2',
       kind: 'channel',
       description: 'Telegram (durable offsets + delegated review + payment replies), Slack Socket Mode, Discord Gateway WS, WhatsApp, ntfy, Home Assistant chat, DLQ, and cross-channel health watcher',
       capabilities: [
@@ -2025,6 +2210,7 @@ export function createChannelsModule(
         warmSecrets: options?.warmSecrets,
       });
       options?.onReady?.(getManager());
+      void getManager().restoreEnabledListeners().catch(() => {});
       const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
         const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
         if (sessionId !== undefined && !normalized) {
@@ -2060,8 +2246,9 @@ export function createChannelsModule(
           ).optional(),
           kind: z.enum(['telegram', 'slack', 'discord', 'whatsapp', 'ntfy', 'homeassistant', 'webhook', 'matrix', 'teams', 'mattermost', 'irc']),
           label: z.string().trim().min(1).max(256),
-          target: z.string().trim().min(1).max(2_048),
+          target: z.string().trim().min(1).max(2_048).optional(),
           enabled: z.boolean().optional(),
+          projectId: z.string().trim().max(128).nullable().optional(),
         }),
         handler: async (p) => {
           assertOwnerSession('channels.upsertProfile');

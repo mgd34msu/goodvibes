@@ -95,6 +95,7 @@ export interface DynamicAcpRegistryOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly spawnImpl?: AcpSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
+  readonly onContainmentFallback?: ((warning: string) => void) | undefined;
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly includeFirstPartyAdapters?: boolean | undefined;
   readonly initialEntries?: readonly AcpRegistryEntryInput[] | undefined;
@@ -113,6 +114,7 @@ export interface DynamicAcpLaunchOptions {
   readonly handshakeTimeoutMs?: number | undefined;
   readonly spawnImpl?: AcpSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
+  readonly onContainmentFallback?: ((warning: string) => void) | undefined;
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
 }
 
@@ -531,6 +533,9 @@ export class DynamicAcpRegistry {
       ...(launchOpts.spawnImpl ?? this.options.spawnImpl ? { spawnImpl: launchOpts.spawnImpl ?? this.options.spawnImpl } : {}),
       ...(launchOpts.spawnContainedImpl ?? this.options.spawnContainedImpl
         ? { spawnContainedImpl: launchOpts.spawnContainedImpl ?? this.options.spawnContainedImpl }
+        : {}),
+      ...(launchOpts.onContainmentFallback ?? this.options.onContainmentFallback
+        ? { onContainmentFallback: launchOpts.onContainmentFallback ?? this.options.onContainmentFallback }
         : {}),
     };
   }

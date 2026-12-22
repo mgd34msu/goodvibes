@@ -913,7 +913,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'auth.defaultProvider' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'display.showThinking' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'display.showUsage' }).catch(() => null),
-        tui.client.call<{ modules?: Array<{ enabled: boolean; builtIn?: boolean }> }>('modules.list', {}).catch(() => null),
+        tui.client.call<{ modules?: Array<{ id?: string; enabled: boolean; builtIn?: boolean }> }>('modules.list', {}).catch(() => null),
         tui.client.call<{ fallbackActive?: boolean; decisionModelAvailable?: boolean }>('autonomy.get', {}).catch(() => null),
         tui.client.call<{ providers?: Array<{ id: string; configured: boolean }> }>('providers.list', {}).catch(() => null),
         tui.client.call<{ servers?: Array<unknown> }>('mcp.servers.list', {}).catch(() => null),
@@ -934,7 +934,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const telemetryOn = telemetryRes?.value === true;
       const voiceOn = voiceRes?.value === true;
       const automationOn = automationRes?.value === true;
-      const channelsOn = channelsRes?.value === true;
+      const channelsMod = (modRes?.modules ?? []).find((m) => m.id === 'mod-channels');
+      const channelsOn = channelsMod !== undefined ? Boolean(channelsMod.enabled) : channelsRes?.value === true;
       const thinkingOn = showThinkingRes?.value !== undefined && showThinkingRes?.value !== null
         ? Boolean(showThinkingRes.value)
         : tui.showThinking;
@@ -1483,7 +1484,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       cloudflareDomain,
       automationEnabled,
       voiceEnabled,
-      chatAppsEnabled,
+      channelsSettingEnabled,
+      setupModulesRes,
       signInProvider,
       advancedCompactPct,
     ] = await Promise.all([
@@ -1495,9 +1497,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       readBoolSetting('automation.enabled', false),
       readBoolSetting('voice.enabled', false),
       readBoolSetting('channels.enabled', false),
+      tui.client
+        .call<{ modules?: Array<{ id?: string; enabled: boolean }> }>('modules.list', {})
+        .catch(() => null),
       readStringSetting('auth.defaultProvider', 'openai'),
       readStringSetting('context.autoCompactThreshold', '80'),
     ]);
+    const setupChannelsMod = setupModulesRes?.modules?.find((m) => m.id === 'mod-channels');
+    const chatAppsEnabled = setupChannelsMod !== undefined ? Boolean(setupChannelsMod.enabled) : channelsSettingEnabled;
     if (isStaleOpen()) return;
 
     const fieldsByTopic: Record<OnboardingTopic, OnboardingField[]> = {

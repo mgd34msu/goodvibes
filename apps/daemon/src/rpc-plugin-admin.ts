@@ -24,6 +24,7 @@ import {
   planBundleActivation,
   PluginTrustStore,
   readRegularFileNoFollow,
+  resolveEffectiveRuntimeTrustTier,
   SHA256_HEX_RE,
   uninstallBundle,
   unpackBundleArchive,
@@ -726,25 +727,29 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       const trustStore = getTrustStore();
       const records = trustStore.list();
       const installed = listInstalledBundles(ecosystemDir);
+      const allowUnverifiedTrusted = pluginHost.allowUnverifiedTrusted;
       return {
         records: records.map((rec) => {
           const resolved = trustStore.tierFor(rec.pluginName, rec.boundDir, undefined, rec.kind);
+          const effectiveTier = resolveEffectiveRuntimeTrustTier(resolved, allowUnverifiedTrusted);
           return {
             ...rec,
-            effectiveTier: resolved.effectiveTier,
+            effectiveTier,
             ...(resolved.unappliedTier !== undefined ? { unappliedTier: resolved.unappliedTier } : {}),
           };
         }),
         bundles: installed.map((bundle) => {
           const resolved = trustStore.tierFor(bundle.id, bundle.installDir, undefined, bundle.kind);
+          const effectiveTier = resolveEffectiveRuntimeTrustTier(resolved, allowUnverifiedTrusted);
           return {
             id: bundle.id,
             kind: bundle.kind,
             version: bundle.version,
-            effectiveTier: resolved.effectiveTier,
+            effectiveTier,
             ...(resolved.unappliedTier !== undefined ? { unappliedTier: resolved.unappliedTier } : {}),
             ...(resolved.record?.grantedBy !== undefined ? { grantedBy: resolved.record.grantedBy } : {}),
             ...(resolved.record?.codeVerified !== undefined ? { codeVerified: resolved.record.codeVerified } : {}),
+            ...(resolved.record?.operatorConfirmed !== undefined ? { operatorConfirmed: resolved.record.operatorConfirmed } : {}),
           };
         }),
       };
@@ -816,6 +821,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       let grantedBy: 'operator' | 'signed-manifest' = 'operator';
       let signatureFingerprint: string | undefined;
       let codeVerified: boolean | undefined;
+      let operatorConfirmed: boolean | undefined;
       let verifiedSnapshot: ReturnType<typeof validatePluginSignature>['snapshot'];
       let verifiedAggregateDigest: string | undefined;
 
@@ -850,6 +856,10 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
             `Refused escalating "${split.bareId}" to "trusted" tier without Ed25519 signature verification (publicKeyPem) or explicit confirmed: true acknowledgement.`,
           );
         }
+        if (!signatureVerified && p.confirmed === true) {
+          codeVerified = false;
+          operatorConfirmed = true;
+        }
       }
 
       const trustKey = effectiveKind ? `${effectiveKind}:${split.bareId}` : split.bareId;
@@ -862,6 +872,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         grantedBy,
         ...(signatureFingerprint !== undefined ? { signatureFingerprint } : {}),
         ...(codeVerified !== undefined ? { codeVerified } : {}),
+        ...(operatorConfirmed !== undefined ? { operatorConfirmed } : {}),
       });
 
       const plugins = await pluginHost.reload();

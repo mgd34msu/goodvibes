@@ -323,6 +323,7 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
                   sessionId: activeSessionId!,
                   ...(handoffPeerId.trim() ? { peerId: handoffPeerId.trim() } : { targetUrl: handoffTargetUrl.trim() }),
                   includeDiff: true,
+                  version: 2,
                 }),
                 'Completed thread handoff',
               )}

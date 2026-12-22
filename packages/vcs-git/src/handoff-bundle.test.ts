@@ -154,7 +154,19 @@ describe('vcs-git handoff-bundle', () => {
     // Hostile hook must NEVER have executed
     expect(existsSync(hookSentinel)).toBe(false);
 
-    // 6. Orphan handoff worktree GC removes worktree AND deletes gv/handoff-* branch
+    // 6. Orphan handoff worktree GC MUST spare dirty worktree with uncommitted/untracked changes first,
+    //    and only remove it (plus gv/handoff-* branch) once clean
+    const gcDirty = await pruneOrphanManagedWorktrees(dstRepo, new Set(), {
+      minAgeMs: 0,
+      deleteBranches: true,
+    });
+    expect(gcDirty.removedWorktreePaths).not.toContain(mat.worktreePath);
+    expect(gcDirty.skippedDirtyPaths).toContain(realpathSync(mat.worktreePath));
+    expect(existsSync(mat.worktreePath)).toBe(true);
+
+    // Clean the worktree (commit staged/unstaged/untracked changes), then orphan GC removes it cleanly
+    await runGit(mat.worktreePath, ['add', '-A']);
+    await runGit(mat.worktreePath, ['commit', '-m', 'clean handoff state']);
     const gc = await pruneOrphanManagedWorktrees(dstRepo, new Set(), {
       minAgeMs: 0,
       deleteBranches: true,

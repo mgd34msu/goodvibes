@@ -581,7 +581,7 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
     }
   });
 
-  test('pruneOrphanManagedWorktrees removes only aged goodvibes-created orphans and spares active, fresh, and unmanaged user worktrees', async () => {
+  test('pruneOrphanManagedWorktrees removes only clean aged ephemeral orphans and spares user-created, dirty, active, fresh, and unmanaged worktrees', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-git-orphan-repo-'));
     const wtRoot = mkdtempSync(join(tmpdir(), 'gv-git-orphan-wts-'));
     try {
@@ -589,16 +589,18 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
 
       const activeWt = join(wtRoot, 'wt-active');
       const orphanSubagentWt = join(wtRoot, 'wt-orphan-subagent');
+      const dirtySubagentWt = join(wtRoot, 'wt-dirty-subagent');
       const orphanContractWt = join(wtRoot, 'wt-orphan-contract');
-      const orphanUserBranchWt = join(wtRoot, 'wt-orphan-user-branch');
+      const userCreatedWt = join(wtRoot, 'wt-user-created');
       const freshOrphanWt = join(wtRoot, 'wt-fresh-orphan');
       const unmanagedUserWt = join(wtRoot, 'wt-unmanaged-user');
 
-      await createWorktree({ repoRoot: dir, branchName: 'gv/subagent-active', worktreePath: activeWt });
-      await createWorktree({ repoRoot: dir, branchName: 'gv/subagent-orphan-1', worktreePath: orphanSubagentWt });
-      await createWorktree({ repoRoot: dir, branchName: 'gv/contract-orphan-2', worktreePath: orphanContractWt });
-      await createWorktree({ repoRoot: dir, branchName: 'feat/keep-user-branch', worktreePath: orphanUserBranchWt });
-      await createWorktree({ repoRoot: dir, branchName: 'gv/subagent-fresh', worktreePath: freshOrphanWt });
+      await createWorktree({ repoRoot: dir, branchName: 'gv/subagent-active', worktreePath: activeWt, ownership: 'subagent' });
+      await createWorktree({ repoRoot: dir, branchName: 'gv/subagent-orphan-1', worktreePath: orphanSubagentWt, ownership: 'subagent' });
+      await createWorktree({ repoRoot: dir, branchName: 'gv/subagent-dirty', worktreePath: dirtySubagentWt, ownership: 'subagent' });
+      await createWorktree({ repoRoot: dir, branchName: 'gv/contract-orphan-2', worktreePath: orphanContractWt, ownership: 'contract' });
+      await createWorktree({ repoRoot: dir, branchName: 'feat/keep-user-branch', worktreePath: userCreatedWt, ownership: 'user' });
+      await createWorktree({ repoRoot: dir, branchName: 'gv/subagent-fresh', worktreePath: freshOrphanWt, ownership: 'subagent' });
 
       // Unmanaged user worktree (raw git worktree add -> NO goodvibes-created marker)
       const userRes = await runContained(
@@ -607,10 +609,10 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       );
       expect(userRes.exitCode).toBe(0);
 
-      // Leave an untracked dirty file in orphanSubagentWt to verify forced orphan cleanup
-      writeFileSync(join(orphanSubagentWt, 'dirty-leftover.tmp'), 'leftover\n', 'utf8');
+      // Leave an untracked dirty file in dirtySubagentWt -> MUST NEVER be deleted by orphan GC
+      writeFileSync(join(dirtySubagentWt, 'dirty-leftover.tmp'), 'leftover\n', 'utf8');
 
-      // 1. With default minAgeMs (5 min) and current nowMs, fresh managed orphans are spared
+      // 1. With default minAgeMs (5 min) and current nowMs, fresh ephemeral orphans are spared and user-created worktrees are always skipped
       const tooNewRes = await pruneOrphanManagedWorktrees(dir, new Set([activeWt]), {
         minAgeMs: 5 * 60_000,
         nowMs: Date.now(),
@@ -619,33 +621,40 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       expect(tooNewRes.removedWorktreePaths).toEqual([]);
       expect(tooNewRes.skippedActivePaths.length).toBe(1);
       expect(tooNewRes.skippedUnmarkedPaths.length).toBe(1);
+      expect(tooNewRes.skippedUserWorktreePaths.length).toBe(1);
       expect(tooNewRes.skippedTooNewPaths.length).toBe(4);
 
-      // 2. With nowMs 10 minutes in the future and freshOrphanWt active, only the 3 aged orphans are pruned
+      // 2. With nowMs 10 minutes in the future and freshOrphanWt active, only the 2 clean aged ephemeral orphans are pruned;
+      //    user-created worktree AND dirty ephemeral worktree MUST both be preserved!
       const agedRes = await pruneOrphanManagedWorktrees(dir, new Set([activeWt, freshOrphanWt]), {
         minAgeMs: 5 * 60_000,
         nowMs: Date.now() + 10 * 60_000,
         deleteBranches: true,
       });
       expect(agedRes.errors).toEqual([]);
-      expect(agedRes.removedWorktreePaths.length).toBe(3);
+      expect(agedRes.removedWorktreePaths.length).toBe(2);
       expect(existsSync(orphanSubagentWt)).toBe(false);
       expect(existsSync(orphanContractWt)).toBe(false);
-      expect(existsSync(orphanUserBranchWt)).toBe(false);
-      // Active, fresh, and unmanaged user worktrees MUST remain intact
+      // User-created, dirty, active, fresh, and unmanaged user worktrees MUST remain intact
+      expect(existsSync(userCreatedWt)).toBe(true);
+      expect(existsSync(dirtySubagentWt)).toBe(true);
+      expect(readFileSync(join(dirtySubagentWt, 'dirty-leftover.tmp'), 'utf8')).toBe('leftover\n');
+      expect(agedRes.skippedUserWorktreePaths.length).toBe(1);
+      expect(agedRes.skippedDirtyPaths.length).toBe(1);
       expect(existsSync(activeWt)).toBe(true);
       expect(existsSync(freshOrphanWt)).toBe(true);
       expect(existsSync(unmanagedUserWt)).toBe(true);
-      // Only gv/subagent-* and gv/contract-* branches are deleted; user branch is preserved
+      // Only clean gv/subagent-* and gv/contract-* branches are deleted; user & dirty branches are preserved
       expect(new Set(agedRes.deletedBranches)).toEqual(new Set(['gv/subagent-orphan-1', 'gv/contract-orphan-2']));
       const branchesAfterAged = (await listGitBranches(dir)).branches;
       expect(branchesAfterAged).not.toContain('gv/subagent-orphan-1');
       expect(branchesAfterAged).not.toContain('gv/contract-orphan-2');
       expect(branchesAfterAged).toContain('feat/keep-user-branch');
+      expect(branchesAfterAged).toContain('gv/subagent-dirty');
       expect(branchesAfterAged).toContain('gv/subagent-active');
       expect(branchesAfterAged).toContain('user/manual-wt');
 
-      // 3. Explicit minAgeMs: 0 cleans up freshOrphanWt immediately while still sparing active & unmanaged user worktrees
+      // 3. Explicit minAgeMs: 0 cleans up clean freshOrphanWt immediately while still sparing user-created, dirty, active & unmanaged worktrees
       const immediateRes = await pruneOrphanManagedWorktrees(dir, new Set([activeWt]), {
         minAgeMs: 0,
         deleteBranches: true,
@@ -653,7 +662,11 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       expect(immediateRes.errors).toEqual([]);
       expect(immediateRes.removedWorktreePaths.length).toBe(1);
       expect(immediateRes.deletedBranches).toEqual(['gv/subagent-fresh']);
+      expect(immediateRes.skippedUserWorktreePaths.length).toBe(1);
+      expect(immediateRes.skippedDirtyPaths.length).toBe(1);
       expect(existsSync(freshOrphanWt)).toBe(false);
+      expect(existsSync(userCreatedWt)).toBe(true);
+      expect(existsSync(dirtySubagentWt)).toBe(true);
       expect(existsSync(activeWt)).toBe(true);
       expect(existsSync(unmanagedUserWt)).toBe(true);
     } finally {

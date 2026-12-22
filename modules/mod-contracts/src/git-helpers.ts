@@ -176,17 +176,21 @@ async function runHardenedGit(
     readonly timeoutMs?: number | undefined;
     readonly maxOutputBytes?: number | undefined;
     readonly requireOsContainment?: boolean | undefined;
+    readonly writableGitDirs?: boolean | undefined;
+    readonly extraEnv?: Readonly<Record<string, string>> | undefined;
   },
 ): Promise<{ readonly ok: boolean; readonly stdout: string; readonly stderr: string; readonly exitCode: number; readonly truncated: boolean }> {
   const hardenedArgs = buildHardenedGitArgs(safeWorktreePath, args);
   const gitArgv = ['git', '--no-optional-locks', ...hardenedArgs];
-  const hardenedEnv = buildHardenedContractGitEnv();
+  const hardenedEnv: Record<string, string | undefined> = opts?.extraEnv
+    ? { ...buildHardenedContractGitEnv(), ...opts.extraEnv }
+    : buildHardenedContractGitEnv();
   const timeoutMs = opts?.timeoutMs ?? 10_000;
   const maxOutputBytes = opts?.maxOutputBytes ?? 256 * 1024;
   const requireContainment = Boolean(opts?.requireOsContainment);
 
   if (requireContainment) {
-    const extraRoBinds = resolveWorktreeGitRoBinds(safeWorktreePath);
+    const gitDirBinds = resolveWorktreeGitRoBinds(safeWorktreePath);
     const proc = spawnContainedProcess(gitArgv, {
       cwd: safeWorktreePath,
       env: hardenedEnv,
@@ -195,7 +199,9 @@ async function runHardenedGit(
       stderr: 'pipe',
       sandboxPolicy: 'contain',
       boundary: 'required',
-      ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
+      ...(gitDirBinds.length > 0
+        ? (opts?.writableGitDirs ? { extraRwBinds: gitDirBinds } : { extraRoBinds: gitDirBinds })
+        : {}),
     });
     const readerKill = new AbortController();
     let timedOut = false;
@@ -729,6 +735,147 @@ export async function inspectGitWorktreeState(
     headSha,
     ...(branch ? { branch } : {}),
   };
+}
+
+/**
+ * Auto-stage and commit clean non-ignored edits left in a contract attempt's isolated worktree
+ * when an agent turn completes without running `git commit`. Fails closed on detached HEAD,
+ * branch mismatch, unmerged conflict markers, skip-worktree/assume-unchanged index flags, or
+ * git commit errors so verification always inspects genuine committed HEAD blobs.
+ */
+export async function autoCommitContractWorktree(
+  safeWorktreePath: string,
+  expectedBranch: string,
+  commitMessage: string,
+  requireOsContainment?: boolean,
+): Promise<
+  | { readonly ok: true; readonly committed: boolean; readonly headSha: string }
+  | { readonly ok: false; readonly reason: string }
+> {
+  if (!existsSync(join(safeWorktreePath, '.git'))) {
+    return { ok: false, reason: 'Worktree is missing .git metadata' };
+  }
+  let headRes;
+  let statusRes;
+  let branchRes;
+  let lsFilesRes;
+  let unmergedRes;
+  try {
+    [headRes, statusRes, branchRes, lsFilesRes, unmergedRes] = await Promise.all([
+      runHardenedGit(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], { requireOsContainment }),
+      runHardenedGit(
+        safeWorktreePath,
+        ['-c', 'core.quotepath=false', 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=all', '-z'],
+        { requireOsContainment },
+      ),
+      runHardenedGit(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { requireOsContainment }),
+      runHardenedGit(safeWorktreePath, ['-c', 'core.quotepath=false', 'ls-files', '-v', '-z'], {
+        maxOutputBytes: 4 * 1024 * 1024,
+        requireOsContainment,
+      }),
+      runHardenedGit(
+        safeWorktreePath,
+        ['-c', 'core.quotepath=false', 'diff', '--name-only', '--diff-filter=U', '-z'],
+        { requireOsContainment },
+      ),
+    ]);
+  } catch (err) {
+    const detail = err instanceof GitHardeningError
+      ? err.message
+      : (err instanceof Error ? err.message : String(err));
+    return { ok: false, reason: `Hardened git worktree inspection rejected: ${redactLocalText(detail)}` };
+  }
+  const headSha = headRes.stdout.trim();
+  if (!headRes.ok || !isValidGitCommitSha(headSha)) {
+    return {
+      ok: false,
+      reason: `Failed to resolve committed HEAD SHA in worktree: ${redactLocalText((headRes.stderr || headRes.stdout || 'no HEAD commit').trim())}`,
+    };
+  }
+  if (!statusRes.ok || statusRes.truncated) {
+    return {
+      ok: false,
+      reason: `Failed to inspect worktree status before auto-commit${statusRes.truncated ? ' (status output truncated)' : ''}`,
+    };
+  }
+  if (!lsFilesRes.ok || lsFilesRes.truncated) {
+    return {
+      ok: false,
+      reason: `Failed to inspect git index flags before auto-commit${lsFilesRes.truncated ? ' (index listing truncated)' : ''}`,
+    };
+  }
+  for (const entry of lsFilesRes.stdout.split('\0')) {
+    if (!entry) continue;
+    const tag = entry[0]!;
+    if (tag === 'S' || (tag >= 'a' && tag <= 'z')) {
+      return {
+        ok: false,
+        reason: 'Worktree git index contains skip-worktree or assume-unchanged entries; clear index flags and commit cleanly',
+      };
+    }
+  }
+  const branch = branchRes.ok ? branchRes.stdout.trim() || undefined : undefined;
+  if (!branch) {
+    return { ok: false, reason: `Worktree HEAD is detached (expected branch ${expectedBranch})` };
+  }
+  if (branch !== expectedBranch) {
+    return { ok: false, reason: `Worktree branch mismatch (expected ${expectedBranch}, got ${branch})` };
+  }
+  if (!unmergedRes.ok || unmergedRes.stdout.length > 0) {
+    return { ok: false, reason: 'Worktree has unmerged conflict entries; resolve conflicts before verification' };
+  }
+  if (statusRes.stdout.length === 0) {
+    return { ok: true, committed: false, headSha };
+  }
+
+  try {
+    const addRes = await runHardenedGit(safeWorktreePath, ['add', '-A'], {
+      requireOsContainment,
+      writableGitDirs: true,
+    });
+    if (!addRes.ok) {
+      return {
+        ok: false,
+        reason: `Failed to stage contract attempt changes: ${redactLocalText((addRes.stderr || addRes.stdout).trim() || 'git add failed')}`,
+      };
+    }
+    const [nameRes, emailRes] = await Promise.all([
+      runHardenedGit(safeWorktreePath, ['config', '--get', 'user.name'], { requireOsContainment }),
+      runHardenedGit(safeWorktreePath, ['config', '--get', 'user.email'], { requireOsContainment }),
+    ]);
+    const identityEnv: Record<string, string> = {};
+    if (!nameRes.ok || !nameRes.stdout.trim()) {
+      identityEnv['GIT_AUTHOR_NAME'] = 'GoodVibes Contract';
+      identityEnv['GIT_COMMITTER_NAME'] = 'GoodVibes Contract';
+    }
+    if (!emailRes.ok || !emailRes.stdout.trim()) {
+      identityEnv['GIT_AUTHOR_EMAIL'] = 'goodvibes@goodvibes.local';
+      identityEnv['GIT_COMMITTER_EMAIL'] = 'goodvibes@goodvibes.local';
+    }
+    const cleanMsg = commitMessage.trim().replace(/[\r\n\0]+/g, ' ').slice(0, 200) || 'Auto-commit contract attempt changes';
+    const commitRes = await runHardenedGit(safeWorktreePath, ['commit', '--no-gpg-sign', '-m', cleanMsg], {
+      requireOsContainment,
+      writableGitDirs: true,
+      ...(Object.keys(identityEnv).length > 0 ? { extraEnv: identityEnv } : {}),
+    });
+    if (!commitRes.ok) {
+      return {
+        ok: false,
+        reason: `Failed to auto-commit contract attempt changes: ${redactLocalText((commitRes.stderr || commitRes.stdout).trim() || 'git commit failed')}`,
+      };
+    }
+    const newHeadRes = await runHardenedGit(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], { requireOsContainment });
+    const newHeadSha = newHeadRes.stdout.trim();
+    if (!newHeadRes.ok || !isValidGitCommitSha(newHeadSha)) {
+      return { ok: false, reason: 'Auto-commit succeeded but failed to resolve new HEAD commit SHA' };
+    }
+    return { ok: true, committed: true, headSha: newHeadSha };
+  } catch (err) {
+    const detail = err instanceof GitHardeningError
+      ? err.message
+      : (err instanceof Error ? err.message : String(err));
+    return { ok: false, reason: `Auto-commit failed: ${redactLocalText(detail)}` };
+  }
 }
 
 export function filterNonDeletedWorktreePaths(

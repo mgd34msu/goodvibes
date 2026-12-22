@@ -382,13 +382,56 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/compact [focus instructions]',
       async run(args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
-        const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
+        const st = ctx.client.getState();
+        const currentSess = st.sessions.find((s) => s.id === ctx.sessionId);
+        const msgs = st.messagesBySession[ctx.sessionId] ?? [];
         const focus = args.join(' ').trim();
         const summaryLines = msgs.slice(-12).map((m) => `- [${m.role}]: ${m.content.replace(/\s+/g, ' ').slice(0, 180)}`);
+        // Preserve per-session overrides (permissionMode, reasoningEffort, acpAgentId, systemPrompt) best-effort
+        let savedOverrides: {
+          readonly permissionMode?: PermissionMode | undefined;
+          readonly reasoningEffort?: ReasoningEffort | undefined;
+          readonly acpAgentId?: string | undefined;
+          readonly systemPrompt?: string | undefined;
+        } | undefined;
+        try {
+          const res = await ctx.client.call<{ readonly value?: unknown }>('settings.get', {
+            key: `session.overrides.${ctx.sessionId}`,
+          });
+          if (res?.value && typeof res.value === 'object' && !Array.isArray(res.value)) {
+            const ov = res.value as Record<string, unknown>;
+            const rawMode = typeof ov['permissionMode'] === 'string' && (PERMISSION_MODES as readonly string[]).includes(ov['permissionMode'])
+              ? (ov['permissionMode'] as PermissionMode)
+              : undefined;
+            const rawEffort = typeof ov['reasoningEffort'] === 'string' && (REASONING_EFFORTS as readonly string[]).includes(ov['reasoningEffort'])
+              ? (ov['reasoningEffort'] as ReasoningEffort)
+              : undefined;
+            const rawAcp = typeof ov['acpAgentId'] === 'string' && ov['acpAgentId'].trim() ? ov['acpAgentId'].trim() : undefined;
+            const rawPrompt = typeof ov['systemPrompt'] === 'string' && ov['systemPrompt'].trim() ? ov['systemPrompt'] : undefined;
+            savedOverrides = {
+              ...(rawMode ? { permissionMode: rawMode } : {}),
+              ...(rawEffort ? { reasoningEffort: rawEffort } : {}),
+              ...(rawAcp ? { acpAgentId: rawAcp } : {}),
+              ...(rawPrompt ? { systemPrompt: rawPrompt } : {}),
+            };
+          }
+        } catch {
+          // Best-effort: continue with session & runtime state fields
+        }
+        const effectiveDriverId = ctx.sshActive ? 'native' : currentSess?.driverId;
+        const effectivePermissionMode = savedOverrides?.permissionMode ?? st.permissionMode;
+        const effectiveReasoningEffort = savedOverrides?.reasoningEffort;
         const compacted = await ctx.client.call<SessionRecord>('session.create', {
-          projectId: ctx.projectId,
+          projectId: currentSess?.projectId ?? ctx.projectId,
           title: `Compacted (${msgs.length} msgs)`,
-          ...(ctx.sshActive ? { driverId: 'native' } : {}),
+          ...(effectiveDriverId ? { driverId: effectiveDriverId } : {}),
+          ...(currentSess?.model ? { model: currentSess.model } : {}),
+          ...(currentSess?.worktreePath ? { worktreePath: currentSess.worktreePath } : {}),
+          ...(currentSess?.branchName ? { branchName: currentSess.branchName } : {}),
+          ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
+          ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
+          ...(savedOverrides?.acpAgentId ? { acpAgentId: savedOverrides.acpAgentId } : {}),
+          ...(savedOverrides?.systemPrompt ? { systemPrompt: savedOverrides.systemPrompt } : {}),
         });
         ctx.setSessionId(compacted.id);
         ctx.refreshStatus?.();

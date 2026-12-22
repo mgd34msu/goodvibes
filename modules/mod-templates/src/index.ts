@@ -663,7 +663,7 @@ export function createTemplatesModule(
     manifest: {
       id: 'mod-templates',
       name: 'Prompt Templates',
-      version: '4.2.1',
+      version: '4.2.2',
       kind: 'tool-pack',
       description: 'Scoped prompt & workflow templates with YAML frontmatter, recursive inline composition, and safe variable/positional interpolation',
       capabilities: ['templates.save', 'templates.list', 'templates.render', 'templates.delete'],

@@ -184,6 +184,52 @@ export function createDaemonChannelBridge(deps: {
   } = deps;
 
   let sourceScreeningSeq = 0;
+  const pendingChannelReplies = new Map<string, string[]>();
+
+  const ensureChannelBindingSenderColumn = (): void => {
+    ensureChannelSessionBindingsSchema(sink.db);
+    const cols = new Set(
+      sink.db.query<{ name: string }, []>('PRAGMA table_info(channel_session_bindings)').all().map((c) => c.name),
+    );
+    if (!cols.has('sender_key')) {
+      sink.db.exec('ALTER TABLE channel_session_bindings ADD COLUMN sender_key TEXT');
+    }
+  };
+
+  const resolveChannelProjectId = (channelId: string): string | undefined => {
+    const fromManager = live.channelManager?.getProfile(channelId)?.projectId?.trim();
+    if (fromManager) return fromManager;
+    try {
+      const row = sink.db.query<{ project_id: string | null }, [string]>(
+        'SELECT project_id FROM mod_channel_profiles WHERE id = ?',
+      ).get(channelId);
+      const pid = row?.project_id?.trim();
+      return pid || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const findBoundSessionForChannel = (
+    channelId: string,
+    senderKey: string,
+    expectedProjectId?: string,
+  ): string | undefined => {
+    const rows = sink.db.query<{ session_id: string }, [string, string, string]>(
+      `SELECT session_id
+       FROM channel_session_bindings
+       WHERE channel_id = ? AND (sender_key = ? OR sender_key IS NULL)
+       ORDER BY CASE WHEN sender_key = ? THEN 0 ELSE 1 END, created_at DESC
+       LIMIT 10`,
+    ).all(channelId, senderKey, senderKey);
+    for (const row of rows) {
+      const sess = sink.getSession(row.session_id);
+      if (!sess || sess.status === 'closed') continue;
+      if (expectedProjectId && sess.projectId !== expectedProjectId) continue;
+      return sess.id;
+    }
+    return undefined;
+  };
 
   const screenUntrustedContent: DaemonChannelBridge['screenUntrustedContent'] = async (origin, rawText) => {
     const trimmed = rawText.slice(0, 39_000);
@@ -368,7 +414,8 @@ export function createDaemonChannelBridge(deps: {
     let targetSessionId: string | undefined;
     let isNewlyBoundSession = false;
     let wasAlreadyChannelBound = false;
-    ensureChannelSessionBindingsSchema(sink.db);
+    ensureChannelBindingSenderColumn();
+    const channelProjectId = resolveChannelProjectId(msg.channelId);
     const inboundCaller = requestPrincipalStorage.getStore();
     const canImplicitBindExistingSession =
       opts?.allowAdminImplicitBind === true && !isRestrictedDevicePrincipal(inboundCaller);
@@ -385,17 +432,23 @@ export function createDaemonChannelBridge(deps: {
           return;
         }
         sink.db.query(
-          'INSERT OR IGNORE INTO channel_session_bindings (channel_id, session_id, created_at) VALUES (?, ?, ?)',
-        ).run(msg.channelId, existingTarget.id, Date.now());
+          'INSERT OR IGNORE INTO channel_session_bindings (channel_id, session_id, created_at, sender_key) VALUES (?, ?, ?, ?)',
+        ).run(msg.channelId, existingTarget.id, Date.now(), safeSender);
       } else {
         wasAlreadyChannelBound = true;
       }
       targetSessionId = existingTarget.id;
+    } else {
+      const reusedSessionId = findBoundSessionForChannel(msg.channelId, safeSender, channelProjectId);
+      if (reusedSessionId) {
+        targetSessionId = reusedSessionId;
+        wasAlreadyChannelBound = true;
+      }
     }
     if (!targetSessionId) {
       let project: ProjectRecord | undefined;
       try {
-        project = resolveTargetProject(undefined, `route inbound channel "${msg.channelId}"`);
+        project = resolveTargetProject(channelProjectId, `route inbound channel "${msg.channelId}"`);
       } catch {
         project = undefined;
       }
@@ -414,8 +467,8 @@ export function createDaemonChannelBridge(deps: {
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
         const created = engine.createSession({ projectId: project.id, title: channelTitle });
         sink.db.query(
-          'INSERT OR IGNORE INTO channel_session_bindings (channel_id, session_id, created_at) VALUES (?, ?, ?)',
-        ).run(msg.channelId, created.id, Date.now());
+          'INSERT OR IGNORE INTO channel_session_bindings (channel_id, session_id, created_at, sender_key) VALUES (?, ?, ?, ?)',
+        ).run(msg.channelId, created.id, Date.now(), safeSender);
         targetSessionId = created.id;
         isNewlyBoundSession = true;
       }
@@ -477,7 +530,21 @@ export function createDaemonChannelBridge(deps: {
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
         const postStopSess = sink.getSession(lockedTargetSessionId);
         if (!postStopSess || postStopSess.status === 'closed') return;
-        engine.sendMessage(lockedTargetSessionId, `[Channel ${msg.channelId} from ${safeSender}]: ${screened.text}`, { explicitOwnerTurn: false });
+        const replyQueue = pendingChannelReplies.get(lockedTargetSessionId) ?? [];
+        if (replyQueue.length < 16) {
+          replyQueue.push(msg.channelId);
+          pendingChannelReplies.set(lockedTargetSessionId, replyQueue);
+        }
+        try {
+          engine.sendMessage(lockedTargetSessionId, `[Channel ${msg.channelId} from ${safeSender}]: ${screened.text}`, { explicitOwnerTurn: false });
+        } catch (err) {
+          const q = pendingChannelReplies.get(lockedTargetSessionId);
+          if (q) {
+            q.pop();
+            if (q.length === 0) pendingChannelReplies.delete(lockedTargetSessionId);
+          }
+          throw err;
+        }
       });
     }
   };
@@ -1043,6 +1110,7 @@ export function createDaemonChannelBridge(deps: {
         }
         fleet.pruneBySessionId(ev.sessionId);
         fleet.syncFromEvent(ev);
+        pendingChannelReplies.delete(ev.sessionId);
         try { sink.db.query('DELETE FROM channel_session_bindings WHERE session_id = ?').run(ev.sessionId); } catch { /* ignore */ }
         try { sink.db.query('DELETE FROM daemon_workflow_run_sessions WHERE session_id = ?').run(ev.sessionId); } catch { /* ignore */ }
         try { sink.db.query('UPDATE rooms SET session_id = NULL WHERE session_id = ?').run(ev.sessionId); } catch { /* ignore */ }
@@ -1098,6 +1166,31 @@ export function createDaemonChannelBridge(deps: {
       ) {
         fleet.finishNode(`sub_${ev.sessionId}`, ev.type === 'turn.failed' ? 'error' : 'done');
         releaseDelegatedChild(ev.sessionId);
+      }
+      if (ev.type === 'turn.failed' || ev.type === 'turn.cancelled') {
+        const replyQueue = pendingChannelReplies.get(ev.sessionId);
+        if (replyQueue && replyQueue.length > 0) {
+          replyQueue.shift();
+          if (replyQueue.length === 0) pendingChannelReplies.delete(ev.sessionId);
+        }
+      }
+      if (ev.type === 'turn.completed') {
+        const replyQueue = pendingChannelReplies.get(ev.sessionId);
+        const replyChannelId = replyQueue?.shift();
+        if (replyQueue && replyQueue.length === 0) {
+          pendingChannelReplies.delete(ev.sessionId);
+        }
+        if (replyChannelId && live.channelManager && !live.daemonStopped && !sink.isClosed()) {
+          const exportCtx = buildDefaultExportRedactionContext({
+            secretValues: secretValuesProvider(),
+            profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+          });
+          const safeReply = redactExportText(ev.content, exportCtx).trim();
+          if (safeReply.length > 0) {
+            const boundedReply = safeReply.length > 3_800 ? `${safeReply.slice(0, 3_797)}...` : safeReply;
+            void live.channelManager.send(replyChannelId, boundedReply).catch(() => {});
+          }
+        }
       }
       if (live.remoteAccessService) {
         if (ev.type === 'approval.requested') {

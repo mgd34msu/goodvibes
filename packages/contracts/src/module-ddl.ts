@@ -145,7 +145,9 @@ CREATE TABLE IF NOT EXISTS mod_channel_profiles (
   label TEXT NOT NULL,
   target TEXT NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  project_id TEXT,
+  listener_enabled INTEGER
 );
 `;
 

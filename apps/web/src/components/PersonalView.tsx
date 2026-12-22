@@ -42,6 +42,20 @@ export function PersonalView(props: {
   const [cardVaultStatus, setCardVaultStatus] = useState('');
   const [addresses, setAddresses] = useState<Array<{ id: string; label: string; recipient: string; street: string; city: string; region: string; postalCode: string; country: string }>>([]);
   const [standingRules, setStandingRules] = useState<Array<{ id: string; merchantPattern: string; maxAmountUsd: number; profileId: string }>>([]);
+  const [purchaseWindows, setPurchaseWindows] = useState<Array<{
+    readonly id: string;
+    readonly sessionId: string;
+    readonly profileId: string;
+    readonly merchantName: string;
+    readonly merchantDomain: string;
+    readonly summary: string;
+    readonly currency: string;
+    readonly amountUsd: number;
+    readonly state: string;
+    readonly exposedSession?: boolean | undefined;
+    readonly createdAt: number;
+    readonly expiresAt: number;
+  }>>([]);
   const [budgetView, setBudgetView] = useState<{ profileLabel: string; dailySpentUsd: number; monthlySpentUsd: number; recent: Array<{ id: string; merchant: string; amountUsd: number; createdAt: number }> } | null>(null);
   const [addrLabel, setAddrLabel] = useState('');
   const [addrRecipient, setAddrRecipient] = useState('');
@@ -183,6 +197,7 @@ export function PersonalView(props: {
       setCalAccSecret('');
       setAddresses([]);
       setStandingRules([]);
+      setPurchaseWindows([]);
       setBudgetView(null);
       setRuleProfileId('');
       setHaStates([]);
@@ -232,16 +247,18 @@ export function PersonalView(props: {
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setCheckins(res.checkins ?? []);
       } else if (targetTab === 'payments') {
-        const [profRes, addrRes, ruleRes] = await Promise.all([
+        const [profRes, addrRes, ruleRes, winRes] = await Promise.all([
           reqClient.call<{ profiles: typeof cards }>('payments.listProfiles', {}),
           reqClient.call<{ addresses: typeof addresses }>('payments.addresses.list', {}).catch(() => ({ addresses: [] })),
           reqClient.call<{ rules: typeof standingRules }>('payments.standing.list', {}).catch(() => ({ rules: [] })),
+          reqClient.call<{ windows: typeof purchaseWindows }>('payments.windows.list', {}).catch(() => ({ windows: [] })),
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         const profiles = profRes.profiles ?? [];
         setCards(profiles);
         setAddresses(addrRes.addresses ?? []);
         setStandingRules(ruleRes.rules ?? []);
+        setPurchaseWindows(winRes.windows ?? []);
         setRuleProfileId((prev) => (prev && profiles.some((p) => p.id === prev) ? prev : (profiles[0]?.id ?? '')));
       } else if (targetTab === 'profile') {
         const res = await reqClient.call<{ profile: { displayName?: string; email?: string; timezone?: string } | null }>('owner.get', {});
@@ -1007,7 +1024,60 @@ export function PersonalView(props: {
                 )}
               </div>
               <div className="gv-card">
-                <strong>Tokenized Payment Profiles ({cards.length})</strong>
+                <div className="gv-row-between">
+                  <strong>Purchase Approval Windows ({purchaseWindows.filter((w) => w.state === 'pending_approval').length} pending)</strong>
+                  <button type="button" className="gv-btn" onClick={() => void loadTab('payments')}>Refresh</button>
+                </div>
+                {purchaseWindows.length === 0 ? (
+                  <div className="gv-muted" style={{ fontSize: 12 }}>No active or recent purchase approval windows.</div>
+                ) : (
+                  purchaseWindows.slice(0, 10).map((w) => (
+                    <div key={w.id} className="gv-card" style={{ padding: 8, gap: 6, fontSize: 12 }}>
+                      <div className="gv-row-between">
+                        <span>
+                          <strong>{w.merchantName}</strong> <span className="gv-muted">({w.merchantDomain})</span> · <strong>${w.amountUsd.toFixed(2)} {w.currency}</strong>
+                        </span>
+                        <div className="gv-row" style={{ gap: 4 }}>
+                          {w.exposedSession && <span className="gv-pill gv-pill-warn">exposed session</span>}
+                          <span className={`gv-pill ${w.state === 'pending_approval' ? 'gv-pill-warn' : ''}`}>{w.state}</span>
+                        </div>
+                      </div>
+                      <div className="gv-muted">{w.summary}</div>
+                      {w.state === 'pending_approval' && (
+                        <div className="gv-row" style={{ gap: 6 }}>
+                          <button
+                            type="button"
+                            className="gv-btn gv-btn-accent"
+                            onClick={() => void runGuardedMutation(
+                              (c) => c.call('payments.windows.approve', { windowId: w.id }),
+                              async () => {
+                                await loadTab('payments');
+                                onNotify(`Approved purchase window for ${w.merchantName}`, 'success');
+                              },
+                            )}
+                          >
+                            Approve Purchase
+                          </button>
+                          <button
+                            type="button"
+                            className="gv-btn gv-btn-danger"
+                            onClick={() => void runGuardedMutation(
+                              (c) => c.call('payments.windows.deny', { windowId: w.id }),
+                              async () => {
+                                await loadTab('payments');
+                                onNotify(`Denied purchase window for ${w.merchantName}`, 'info');
+                              },
+                            )}
+                          >
+                            Deny Purchase
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+
+                <div className="gv-section-label">Tokenized Payment Profiles ({cards.length})</div>
                 <div className="gv-row">
                   <input className="gv-input" type="number" min={1} style={{ width: 100 }} value={payCheckAmt} onChange={(e) => setPayCheckAmt(e.target.value)} placeholder="USD" />
                   <span className="gv-muted" style={{ fontSize: 12 }}>Test spend-cap amount</span>

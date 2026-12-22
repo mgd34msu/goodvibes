@@ -1368,7 +1368,10 @@ export function InspectorPanels(props: {
                     <button
                       type="button"
                       className="gv-btn"
-                      onClick={() => activeCwd && setConfirmRestoreCheckpoint({ checkpoint: cp, cwd: activeCwd })}
+                      onClick={() => {
+                        const targetCwd = cp.repoPath ?? activeCwd;
+                        if (targetCwd) setConfirmRestoreCheckpoint({ checkpoint: cp, cwd: targetCwd });
+                      }}
                     >
                       Restore
                     </button>

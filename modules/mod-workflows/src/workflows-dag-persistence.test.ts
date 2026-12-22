@@ -836,8 +836,8 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       runnerGate = null;
       await expect(inFlight).rejects.toThrow(/disposed/i);
 
-      // 2. Post-dispose: all 8 RPCs + workflows_run tool reject with /disposed/i
-      expect(gen1.rpcs.size).toBe(8);
+      // 2. Post-dispose: all 9 RPCs + workflows_run tool reject with /disposed/i
+      expect(gen1.rpcs.size).toBe(9);
       const rpcCalls: Array<[string, unknown]> = [
         ['workflows.define', { id: 'wf_post', name: 'Post', steps: [{ id: 's1', name: 'S', prompt: 'p' }] }],
         ['workflows.list', {}],
@@ -847,6 +847,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
         ['workflows.runs', {}],
         ['workflows.runDetail', { runId: initialRun.runId }],
         ['workflows.cancel', { runId: initialRun.runId }],
+        ['workflows.executeStep', { runId: initialRun.runId, stepId: 's1', prompt: 'p' }],
       ];
       for (const [method, input] of rpcCalls) {
         await expect(gen1.rpcs.get(method)!(input)).rejects.toThrow(/disposed/i);

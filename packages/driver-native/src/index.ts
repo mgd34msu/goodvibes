@@ -229,6 +229,8 @@ export interface NativeDriverOptions {
   /** Optional tier-to-model mapping used by `decisionRouterBattery` when `judgmentPort` is configured. */
   readonly tierModels?: Partial<Readonly<Record<DecisionRouterTier, string>>> | undefined;
   readonly preferDistillerCompaction?: boolean | undefined;
+  /** Optional proactive auto-compaction threshold percentage (`10..95`, or fraction `0.10..0.95`), or live getter. */
+  readonly autoCompactThresholdPercent?: number | (() => number | undefined) | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly onPreCompact?: ((ctx: {
     readonly sessionId: string;
@@ -246,6 +248,23 @@ export interface NativeDriverOptions {
     readonly snapshotId?: string | undefined;
     readonly signal?: AbortSignal | undefined;
   }) => Promise<void> | void) | undefined;
+}
+
+export function normalizeAutoCompactThresholdPercent(raw: unknown): number | undefined {
+  let num: number;
+  if (typeof raw === 'number') {
+    num = raw;
+  } else if (typeof raw === 'string' && raw.trim().length > 0) {
+    num = Number(raw.trim());
+  } else {
+    return undefined;
+  }
+  if (!Number.isFinite(num) || num <= 0) {
+    return undefined;
+  }
+  // Accept fractional settings (e.g. 0.75 -> 75%) as well as percentage settings (e.g. 75 -> 75%).
+  const pct = num < 1 ? num * 100 : num;
+  return Math.min(95, Math.max(10, Math.round(pct)));
 }
 
 export class NativeAgentDriver implements AgentDriver {
@@ -1337,9 +1356,14 @@ export class NativeAgentDriver implements AgentDriver {
             // Proactive CompactionManager check against learned/catalog context window
             const resolvedWindow = this.contextWindows.resolve(resolvedModel).tokens;
             const currentEstimatedTokens = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]).tokens;
+            const rawAutoCompactThreshold = typeof this.options.autoCompactThresholdPercent === 'function'
+              ? this.options.autoCompactThresholdPercent()
+              : this.options.autoCompactThresholdPercent;
+            const autoCompactThresholdPercent = normalizeAutoCompactThresholdPercent(rawAutoCompactThreshold);
             const autoDecision = shouldAutoCompact({
               currentTokens: currentEstimatedTokens,
               contextWindow: resolvedWindow,
+              ...(autoCompactThresholdPercent !== undefined ? { thresholdPercent: autoCompactThresholdPercent } : {}),
             });
             const projectedForCharCheck = compactionManager.projectMessages(history);
             const charBudgetExceeded = explicitMaxChars !== undefined
@@ -1486,7 +1510,13 @@ export class NativeAgentDriver implements AgentDriver {
                     // If post-compaction tokens STILL exceed the proactive threshold, suppress further
                     // proactive compaction this turn so tool rounds don't thrash the handoff repeatedly.
                     const postCompactTokens = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]).tokens;
-                    if (shouldAutoCompact({ currentTokens: postCompactTokens, contextWindow: resolvedWindow }).shouldCompact) {
+                    if (
+                      shouldAutoCompact({
+                        currentTokens: postCompactTokens,
+                        contextWindow: resolvedWindow,
+                        ...(autoCompactThresholdPercent !== undefined ? { thresholdPercent: autoCompactThresholdPercent } : {}),
+                      }).shouldCompact
+                    ) {
                       proactiveCompactionSuppressedThisTurn = true;
                     }
                     if (this.options.onPostCompact) {

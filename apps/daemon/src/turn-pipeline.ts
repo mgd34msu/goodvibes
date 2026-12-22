@@ -160,6 +160,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   } = daemon;
 
   ensureTurnPipelineSchema(sink.db);
+  const activeDriverAcpAgentIds = new Map<string, string | undefined>();
   const peerExposedSessions = new Set<string>(
     sink.db.query<{ session_id: string }, []>('SELECT session_id FROM daemon_peer_sessions').all().map((r) => r.session_id),
   );
@@ -392,6 +393,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             repoRoot: project.path,
             branchName: branch,
             worktreePath: targetPath,
+            ownership: 'subagent',
             requireOsContainment: () => policy.requiresOsContainment(),
           });
           effectiveWorktreePath = wt.path;
@@ -829,16 +831,32 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             return { content: '', status: 'cancelled' };
           }
         };
+        const resolveChildWorktreeMeta = (): {
+          readonly worktreePath?: string | undefined;
+          readonly branchName?: string | undefined;
+        } => {
+          const currentChild = (!live.daemonStopped && !sink.isClosed() ? sink.getSession(child.id) : undefined) ?? child;
+          return {
+            ...(currentChild.worktreePath ? { worktreePath: currentChild.worktreePath } : {}),
+            ...(currentChild.branchName ? { branchName: currentChild.branchName } : {}),
+          };
+        };
         if ((child.status === 'idle' || child.status === 'closed') && !child.activeTurnId) {
           const last = readLastAssistant();
           return {
             sessionId: child.id,
             status: child.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status,
             content: last.content,
+            ...resolveChildWorktreeMeta(),
           };
         }
         if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped) {
-          return { sessionId: child.id, status: 'cancelled', content: readLastAssistant().content };
+          return {
+            sessionId: child.id,
+            status: 'cancelled',
+            content: readLastAssistant().content,
+            ...resolveChildWorktreeMeta(),
+          };
         }
         const timeoutMs = Math.max(1_000, Math.min(600_000, req.timeoutMs ?? 120_000));
         return new Promise((resolveWait) => {
@@ -860,7 +878,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 narrowSessionCeiling(req.parentSessionId, child.id);
               } catch { /* ignore if sink closed during shutdown */ }
             }
-            resolveWait({ ...res, content: capDelegateOutput(res.content) });
+            resolveWait({ ...res, content: capDelegateOutput(res.content), ...resolveChildWorktreeMeta() });
           };
           const onAbort = (): void => {
             finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant().content });
@@ -1016,7 +1034,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ? tool.inputSchema.parse(gate.updatedInput)
             : parsed;
           const requireOsContainment = ctx.requireOsContainment || policy.requiresOsContainment();
-          const mustIsolateNetwork = ctx.isolateNetwork === true || gate.isolateNetwork === true;
+          const allowSubToolNetworkOnce = gate.allowNetworkOnce === true && gate.isolateNetwork === false && ctx.isolateNetwork !== true;
+          const mustIsolateNetwork = !allowSubToolNetworkOnce && (ctx.isolateNetwork === true || gate.isolateNetwork === true);
           const { isolateNetwork: _ignoredIsolateNetwork, ...baseCtx } = ctx;
           const subToolStartedAt = Date.now();
           const extraSecrets = ctx.secretValuesProvider?.() ?? secretValuesProvider();
@@ -1026,7 +1045,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             out = await tool.execute(effectiveArgs, {
               ...baseCtx,
               ...(requireOsContainment ? { requireOsContainment: true } : {}),
-              ...(mustIsolateNetwork ? { isolateNetwork: true } : {}),
+              ...(allowSubToolNetworkOnce ? { isolateNetwork: false } : mustIsolateNetwork ? { isolateNetwork: true } : {}),
             });
           } catch (execErr) {
             const toolEndMs = Date.now();
@@ -1422,6 +1441,30 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted || !sink.getSession(ctx.session.id)) {
           throw new Error(`Daemon stopped, session deleted, or turn aborted before driver start: ${ctx.session.id}`);
         }
+        const resolveAcpSelection = (
+          overrideAcpAgentId: string | undefined,
+          rawModel: string | undefined,
+        ): { readonly acpAgentId?: string | undefined; readonly driverModel?: string | undefined } => {
+          if (driver.id !== 'acp') {
+            return { ...(rawModel !== undefined ? { driverModel: rawModel } : {}) };
+          }
+          const explicitId = overrideAcpAgentId?.trim() || undefined;
+          const trimmedModel = rawModel?.trim();
+          const modelMatch = trimmedModel ? /^acp[:/]([^:/\s]+)(?:[:/](.+))?$/i.exec(trimmedModel) : null;
+          if (modelMatch) {
+            const parsedAgentId = modelMatch[1]?.trim() || undefined;
+            const innerModel = modelMatch[2]?.trim() || undefined;
+            const resolvedId = explicitId ?? parsedAgentId;
+            return {
+              ...(resolvedId ? { acpAgentId: resolvedId } : {}),
+              ...(innerModel ? { driverModel: innerModel } : {}),
+            };
+          }
+          return {
+            ...(explicitId ? { acpAgentId: explicitId } : {}),
+            ...(rawModel !== undefined ? { driverModel: rawModel } : {}),
+          };
+        };
         const readLiveSessionSecurity = async () => {
           reclampSessionCeilingForLiveGlobal(sink, engine, policy, ctx.session.id, isPeerExposed(ctx.session.id));
           const ov = engine.getSessionOverrides(ctx.session.id);
@@ -1444,11 +1487,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ? mapProfile
               : undefined;
           const profileId = rawProfileCandidate?.trim() || undefined;
+          const acpSel = resolveAcpSelection(ov?.acpAgentId, effectiveModel);
           const baseSystemPrompt = await buildSystemPromptForSession(cwd, ctx.session.id);
           const systemPrompt = [baseSystemPrompt, ov?.systemPrompt]
             .filter((s): s is string => Boolean(s && s.trim()))
             .join('\n\n') || undefined;
-          return { ov, effPermMode, nonOwner, exposed, reasoning, profileId, systemPrompt };
+          return { ov, effPermMode, nonOwner, exposed, reasoning, profileId, systemPrompt, acpAgentId: acpSel.acpAgentId, driverModel: acpSel.driverModel };
         };
         let liveSec = await readLiveSessionSecurity();
         let cached = activeDriverSessions.get(ctx.session.id);
@@ -1457,10 +1501,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           sec: Awaited<ReturnType<typeof readLiveSessionSecurity>>,
         ): boolean => {
           if (!entry) return false;
+          const cachedAcpAgentId = activeDriverAcpAgentIds.get(ctx.session.id);
           const needsReasoningRecreate = entry.reasoningEffort !== sec.reasoning && !entry.session.setReasoningEffort;
-          const needsModelRecreate = entry.model !== effectiveModel && (!effectiveModel || !entry.session.setModel);
+          const needsModelRecreate = entry.model !== effectiveModel && (!sec.driverModel || !entry.session.setModel);
           return (
             entry.session.driverId === driver.id
+            && (driver.id !== 'acp' || cachedAcpAgentId === sec.acpAgentId)
             && (driver.id === 'native' || entry.mcpGeneration === live.mcpConfigGeneration)
             && entry.cwd === cwd
             && entry.profileId === sec.profileId
@@ -1604,7 +1650,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               reasoning: attemptReasoning,
               profileId: attemptProfileId,
               systemPrompt: attemptSystemPrompt,
+              acpAgentId: attemptAcpAgentId,
+              driverModel: attemptDriverModel,
             } = liveSec;
+            if (driver.id === 'acp' && attemptAcpAgentId) {
+              daemon.execution?.syncAcpRegistryFromSink();
+            }
             const mcpServers =
               attemptNonOwner || attemptPermMode === 'plan'
                 ? []
@@ -1625,7 +1676,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(sessionWsCtx && sessionWsCtx.readOnlyWorkspaceRoots.length > 0
                 ? { readOnlyWorkspaceRoots: sessionWsCtx.readOnlyWorkspaceRoots }
                 : {}),
-              model: effectiveModel,
+              ...(attemptAcpAgentId ? { acpAgentId: attemptAcpAgentId } : {}),
+              model: attemptDriverModel,
               permissionMode: attemptPermMode,
               ...(attemptProfileId ? { profileId: attemptProfileId } : {}),
               ...(effectiveTurnInputParty ? { turnInputParty: effectiveTurnInputParty } : {}),
@@ -1692,6 +1744,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 || latest.profileId !== attemptProfileId
                 || latest.systemPrompt !== attemptSystemPrompt
                 || latest.reasoning !== attemptReasoning
+                || latest.acpAgentId !== attemptAcpAgentId
                 || (driver.id !== 'native' && live.mcpConfigGeneration !== attemptMcpGen);
               if (boundaryChanged) {
                 if (attempt >= MAX_STARTUP_SECURITY_RETRIES) {
@@ -1711,6 +1764,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 reasoning: attemptReasoning,
                 profileId: attemptProfileId,
                 systemPrompt: attemptSystemPrompt,
+                acpAgentId: attemptAcpAgentId,
+                driverModel: attemptDriverModel,
               };
             } catch (err) {
               if (!keepStarted) {
@@ -1736,6 +1791,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             mcpGeneration: startedMcpGeneration,
           };
           activeDriverSessions.set(ctx.session.id, cached);
+          if (driver.id === 'acp') {
+            activeDriverAcpAgentIds.set(ctx.session.id, liveSec.acpAgentId);
+          } else {
+            activeDriverAcpAgentIds.delete(ctx.session.id);
+          }
           // Replay any pending context edits recorded before this native driver session started,
           // resolving any remaining `targetIndex` against full hydrated non-system history or mapping
           // future indices accurately past the expanded hydrated conversation slot count.
@@ -1930,7 +1990,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(decision.reason ? { reason: decision.reason } : {}),
               ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}),
               ...(decision.additionalContext ? { additionalContext: decision.additionalContext } : {}),
-              ...(decision.isolateNetwork === true ? { isolateNetwork: true } : {}),
+              ...(decision.allowNetworkOnce === true && decision.isolateNetwork === false
+                ? { isolateNetwork: false }
+                : decision.isolateNetwork === true
+                  ? { isolateNetwork: true }
+                  : {}),
             };
           };
           let skillsDeltaBlock = '';
@@ -2612,8 +2676,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     narrowSessionCeiling,
     spawnDelegatedSession,
     getActiveTurnSignal: (sessionId: string) => activeTurnSignalsBySessionId.get(sessionId)?.signal,
-    clearCoreToolSession: (sessionId: string) => coreToolState.clearSession(sessionId),
-    clearAllCoreToolState: () => coreToolState.clearAll(),
+    clearCoreToolSession: (sessionId: string) => {
+      activeDriverAcpAgentIds.delete(sessionId);
+      coreToolState.clearSession(sessionId);
+    },
+    clearAllCoreToolState: () => {
+      activeDriverAcpAgentIds.clear();
+      coreToolState.clearAll();
+    },
     wireLifecycleHooks,
     registerCoreTools,
     wireTurnExecutor,

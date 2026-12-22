@@ -541,6 +541,8 @@ export interface DelegateToolResponse {
   readonly sessionId: string;
   readonly status: string;
   readonly summary?: string | undefined;
+  readonly worktreePath?: string | undefined;
+  readonly branchName?: string | undefined;
 }
 
 export interface DelegateWaitRequest {
@@ -554,6 +556,8 @@ export interface DelegateWaitResponse {
   readonly sessionId: string;
   readonly status: string;
   readonly content: string;
+  readonly worktreePath?: string | undefined;
+  readonly branchName?: string | undefined;
 }
 
 export function createBuiltinCoreTools(options?: {
@@ -1535,13 +1539,16 @@ export function createBuiltinCoreTools(options?: {
         };
       }
       if (res.exitCode !== 0 || res.timedOut) {
+        const netHint = containment.isolateNetwork
+          ? ` [Network isolated: this command ran offline because ${containment.isExposed ? 'this session read untrusted external content' : 'network isolation is active'}. Ask the owner to approve once with network, or widen the session security posture / clear exposure to allow network persistently.]`
+          : '';
         return {
           ok: false,
           output: rendered,
           error: res.timedOut
-            ? `Command timed out after ${Math.round(timeoutMs / 1000)}s. Increase \`timeoutMs\` or use \`bg_exec\` for long-running processes.`
-            : `Exited with code ${res.exitCode}`,
-          summary: `exit ${res.exitCode}`,
+            ? `Command timed out after ${Math.round(timeoutMs / 1000)}s. Increase \`timeoutMs\` or use \`bg_exec\` for long-running processes.${netHint}`
+            : `Exited with code ${res.exitCode}${netHint}`,
+          summary: `exit ${res.exitCode}${containment.isolateNetwork ? ' (network isolated)' : ''}`,
         };
       }
       return { ok: true, output: rendered || '(no output)', summary: 'exit 0' };
@@ -2601,9 +2608,14 @@ export function createBuiltinCoreTools(options?: {
         ...(input.driverId ? { driverId: input.driverId } : {}),
         ...(input.model ? { model: input.model } : {}),
       });
+      const secretVals = ctx.secretValuesProvider?.();
+      const wtParts: string[] = [];
+      if (res.worktreePath) wtParts.push(`worktree=${redactLocalText(res.worktreePath, secretVals)}`);
+      if (res.branchName) wtParts.push(`branch=${redactLocalText(res.branchName, secretVals)}`);
+      const wtSuffix = wtParts.length > 0 ? ` [${wtParts.join(', ')}]` : '';
       return {
         ok: true,
-        output: `Spawned child session ${res.sessionId} (${res.status})${res.summary ? `: ${redactLocalText(res.summary, ctx.secretValuesProvider?.())}` : ''}`,
+        output: `Spawned child session ${res.sessionId} (${res.status})${wtSuffix}${res.summary ? `: ${redactLocalText(res.summary, secretVals)}` : ''}`,
         summary: res.sessionId,
       };
     },
@@ -2630,10 +2642,15 @@ export function createBuiltinCoreTools(options?: {
         timeoutMs: input.timeoutMs ?? 120_000,
         signal: ctx.signal,
       });
-      const safeContent = redactLocalText(res.content || '(empty subagent output)', ctx.secretValuesProvider?.());
+      const secretVals = ctx.secretValuesProvider?.();
+      const safeContent = redactLocalText(res.content || '(empty subagent output)', secretVals);
+      const wtParts: string[] = [];
+      if (res.worktreePath) wtParts.push(`worktree=${redactLocalText(res.worktreePath, secretVals)}`);
+      if (res.branchName) wtParts.push(`branch=${redactLocalText(res.branchName, secretVals)}`);
+      const wtMeta = wtParts.length > 0 ? ` ${wtParts.join(' ')}` : '';
       return {
         ok: res.status !== 'failed' && res.status !== 'timeout',
-        output: `[subagent ${res.sessionId} status=${res.status}]\n${safeContent}`,
+        output: `[subagent ${res.sessionId} status=${res.status}${wtMeta}]\n${safeContent}`,
         summary: `${res.status} (${safeContent.length} chars)`,
         ...(res.status === 'failed' || res.status === 'timeout' ? { error: `Subagent ${res.status}` } : {}),
       };

@@ -1,8 +1,6 @@
-// GENERATED FILE — do not edit by hand.
+// Vendored Mozilla Public Suffix List snapshot — do not edit entries by hand.
 //
-// Regenerate with:  bun scripts/generate-public-suffix-data.ts
-// Drift is caught by the weekly Public Suffix Drift workflow, which FAILS
-// rather than warns. See security/public-suffix.ts for what the data is for
+// See packages/sandbox/src/public-suffix.ts for how this snapshot is used
 // and why it is bundled rather than fetched at runtime.
 //
 // Source: https://publicsuffix.org/list/public_suffix_list.dat, both sections: ICANN (suffixes delegated by

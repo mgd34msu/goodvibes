@@ -94,6 +94,7 @@ import {
   MAX_MANIFEST_BYTES,
   PluginTierRefusalError,
   PluginTrustStore,
+  resolveEffectiveRuntimeTrustTier,
   type CapturedPluginDirectorySnapshot,
   type PluginTrustTier,
 } from './trust.ts';
@@ -522,12 +523,12 @@ export async function performPluginReload(
       continue;
     }
 
-    // Preserve verified 'trusted' tier when codeVerified === true (or allowUnverifiedTrusted === true);
-    // downgrade unverified 'trusted' grants to 'limited'.
-    let effectiveTier: PluginTrustTier = resolvedTrust.effectiveTier;
-    if (effectiveTier === 'trusted' && !ctx.allowUnverifiedTrusted && resolvedTrust.record?.codeVerified !== true) {
-      effectiveTier = 'limited';
-    }
+    // Preserve verified 'trusted' tier when codeVerified === true, allowUnverifiedTrusted === true,
+    // or explicitly operator-confirmed content-bound trust; downgrade unverified 'trusted' grants to 'limited'.
+    const effectiveTier: PluginTrustTier = resolveEffectiveRuntimeTrustTier(
+      resolvedTrust,
+      ctx.allowUnverifiedTrusted,
+    );
 
     // Plan activation using actual `effectiveTier` so Ed25519-verified 'trusted' plugins
     // with approved high-risk capabilities activate cleanly while 'limited' stays restricted.

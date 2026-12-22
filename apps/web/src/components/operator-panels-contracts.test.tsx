@@ -130,6 +130,7 @@ const STRICT_DAEMON_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
     peerId: z.string().min(1).optional(),
     targetUrl: z.string().min(1).optional(),
     includeDiff: z.boolean().optional(),
+    version: z.union([z.literal(1), z.literal(2)]).optional(),
   }).strict(),
   'session.handoff.init': z.object({
     handoffId: z.string().min(1),

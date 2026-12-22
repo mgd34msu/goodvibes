@@ -13,6 +13,7 @@ import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-
 import { SqliteDecisionLog } from '@goodvibes/judgment';
 import {
   acquireHomeSingleWriterLock,
+  CORE_MIGRATIONS,
   EventSink,
   KernelWsHub,
   ModuleRegistry,
@@ -85,7 +86,7 @@ import {
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
-import { runDaemonMigrations } from './daemon-migrations.ts';
+import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
 import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
 import { createDaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type {
@@ -230,16 +231,41 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     mcpConfigGeneration: 0,
   };
 
+  let bootRollbackRef: BootRollbackCoordinator | undefined;
+  let bootAttemptRecorded = false;
+  const isNonRollbackStartupError = (err: unknown): boolean => {
+    if (err instanceof BootRollbackTriggeredError) return true;
+    if (!err || typeof err !== 'object') return false;
+    const rec = err as { code?: unknown; name?: unknown; message?: unknown };
+    const code = typeof rec.code === 'string' ? rec.code : '';
+    const name = typeof rec.name === 'string' ? rec.name : '';
+    const msg = typeof rec.message === 'string' ? rec.message : '';
+    if (
+      code === 'EADDRINUSE'
+      || code === 'EADDRNOTAVAIL'
+      || code === 'EACCES'
+      || code === 'HOME_LOCK_BUSY'
+      || name === 'HomeLockBusyError'
+    ) {
+      return true;
+    }
+    return /EADDRINUSE|address already in use|Failed to start server\. Is port \d+ in use/i.test(msg);
+  };
+
   try {
     const bootRollback = new BootRollbackCoordinator({
       dataDir,
       currentVersion: DAEMON_VERSION,
       targets: resolveDefaultRollbackTargets(options),
+      ...(dbPath !== ':memory:' ? { dbPath } : {}),
     });
+    bootRollbackRef = bootRollback;
     if (dbPath !== ':memory:') {
-      let bootAttempt: ReturnType<BootRollbackCoordinator['recordBootAttemptAndCheckRollback']> | undefined;
+      // Check BEFORE opening SQLite whether prior rapid crashes already require rollback (restoring
+      // binaries AND matching pre-migration DB snapshot) without yet counting this start attempt.
+      let bootAttempt: ReturnType<BootRollbackCoordinator['checkAndApplyRollbackOnly']> | undefined;
       try {
-        bootAttempt = bootRollback.recordBootAttemptAndCheckRollback();
+        bootAttempt = bootRollback.checkAndApplyRollbackOnly();
       } catch (rollbackErr) {
         if (rollbackErr instanceof BootRollbackTriggeredError) throw rollbackErr;
         // Handle unexpected rollback filesystem errors (e.g. EACCES/EROFS) gracefully so boot is never persistently denied
@@ -249,6 +275,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       }
       if (bootAttempt?.rolledBack) {
         throw new BootRollbackTriggeredError(bootAttempt);
+      }
+      // Capture a consistent pre-migration SQLite snapshot when upgrading versions or when pending
+      // migrations will run, so binary rollback after a DB migration restores a matching DB schema.
+      try {
+        const coreLatestVersion = CORE_MIGRATIONS.length > 0 ? CORE_MIGRATIONS[CORE_MIGRATIONS.length - 1]!.version : 0;
+        const daemonLatestVersion = DAEMON_MIGRATIONS.length > 0 ? DAEMON_MIGRATIONS[DAEMON_MIGRATIONS.length - 1]!.version : 0;
+        bootRollback.ensurePreMigrationDbBackup({ coreLatestVersion, daemonLatestVersion });
+      } catch (backupErr) {
+        console.warn(
+          `[goodvibes-daemon] Pre-migration DB rollback backup skipped: ${backupErr instanceof Error ? backupErr.message : String(backupErr)}`,
+        );
       }
     }
 
@@ -1387,6 +1424,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     cleanupRefs.server = server;
     preview.setDaemonServedPort(server.port ?? requestedPort);
 
+    // Record the crash-rollback start attempt ONLY AFTER the HTTP/WS listener binds successfully so
+    // unrelated startup failures such as port conflicts (EADDRINUSE) never trigger binary rollback.
+    if (dbPath !== ':memory:') {
+      try {
+        bootRollback.recordBootAttempt();
+        bootAttemptRecorded = true;
+      } catch (attemptErr) {
+        console.warn(
+          `[goodvibes-daemon] Failed to record boot attempt marker: ${attemptErr instanceof Error ? attemptErr.message : String(attemptErr)}`,
+        );
+      }
+    }
+
     if (
       managedPolicy?.limits?.allowRemoteAccess !== false
       && live.remoteAccessService
@@ -1413,7 +1463,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           void pruneOrphanManagedWorktrees(proj.path, activeWorktrees, {
             deleteBranches: true,
             requireOsContainment: requireGitOsContainment,
-          }).catch(() => {});
+          })
+            .then((gcRes) => {
+              if (gcRes.skippedDirtyPaths.length > 0) {
+                console.warn(
+                  `[goodvibes-daemon] Skipped ${gcRes.skippedDirtyPaths.length} dirty orphan worktree(s) with uncommitted/untracked changes in ${proj.path}`,
+                );
+              }
+            })
+            .catch(() => {});
         }
       }
     }
@@ -1525,6 +1583,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       subscriptionFlows,
       clockNow,
     });
+    if (dbPath !== ':memory:' && bootRollbackRef && !bootAttemptRecorded && !isNonRollbackStartupError(startupErr)) {
+      try {
+        bootRollbackRef.recordBootAttempt();
+      } catch {
+        // Best-effort failure tracking
+      }
+    }
     throw startupErr;
   }
 }

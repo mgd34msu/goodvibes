@@ -121,7 +121,7 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
 
     let verOut = '';
     expect(await runCli({ argv: ['version'], stdout: (s) => { verOut += s; } })).toBe(0);
-    expect(verOut).toContain('goodvibes 4.2.1');
+    expect(verOut).toContain('goodvibes 4.2.2');
 
     let docOut = '';
     expect(await runCli({ argv: ['doctor', '--output=json'], stdout: (s) => { docOut += s; } })).toBe(0);
@@ -195,7 +195,7 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
       expect(generateServiceConfig('launchd')).toContain('dev.goodvibes.daemon');
       let svcOut = '';
       expect(await runCli({ argv: ['service', 'print', 'systemd'], stdout: (s) => { svcOut += s; } })).toBe(0);
-      expect(svcOut).toMatch(/ExecStart=.*goodvibes daemon/);
+      expect(svcOut).toMatch(/ExecStart=.*goodvibes(?:-daemon| daemon)/);
 
       // Extended subcommands: setup & auth
       let setupOut = '';

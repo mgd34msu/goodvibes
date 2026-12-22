@@ -1,0 +1,98 @@
+import { describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { ApprovalRecord } from '@goodvibes/contracts';
+import { PolicyGate } from '@goodvibes/policy';
+import { EventSink, SessionEngine } from './index.ts';
+
+describe('One-shot network approval on exposed sessions', () => {
+  test('exposes command + detected destinations on ApprovalRecord, grants one-shot network without remembering, and defaults subsequent runs back to offline', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-net-once-'));
+    const sink = new EventSink(':memory:');
+    const policy = new PolicyGate();
+    const engine = new SessionEngine(sink, policy);
+    try {
+      const proj = engine.upsertProject({ name: 'demo', path: dir });
+      const sess = engine.createSession({ projectId: proj.id, title: 'Exposed net test' });
+
+      // Mark session exposed to untrusted web content
+      policy.exposure.record(sess.id, 'web', 'https://example.com/docs');
+
+      const requested: ApprovalRecord[] = [];
+      let waitResolve: ((a: ApprovalRecord) => void) | undefined;
+      const nextApproval = (): Promise<ApprovalRecord> =>
+        new Promise((resolve) => {
+          waitResolve = resolve;
+        });
+      const unsub = sink.subscribe((env) => {
+        if (env.event.type === 'approval.requested') {
+          requested.push(env.event.approval);
+          const r = waitResolve;
+          waitResolve = undefined;
+          r?.(env.event.approval);
+        }
+      });
+
+      // 1. Approve once WITH network — even if caller attempts scope:'always', it MUST clamp to 'once' and NEVER persist a rule
+      const firstPromise = nextApproval();
+      const gate1Promise = engine.gateToolAction({
+        sessionId: sess.id,
+        turnId: 'turn-1',
+        callId: 'call-1',
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: 'Run curl https://registry.npmjs.org/goodvibes',
+        workspaceRoot: dir,
+        command: 'curl https://registry.npmjs.org/goodvibes',
+      });
+
+      const firstApproval = await firstPromise;
+      expect(requested.length).toBe(1);
+      expect(firstApproval.networkIsolated).toBe(true);
+      expect(firstApproval.detail).toBe('curl https://registry.npmjs.org/goodvibes');
+      expect(firstApproval.detectedDestinations?.some((d) => d.includes('registry.npmjs.org'))).toBe(true);
+
+      engine.resolveApproval(firstApproval.id, true, {
+        scope: 'always',
+        allowNetworkOnce: true,
+      });
+
+      const outcome1 = await gate1Promise;
+      expect(outcome1.allowed).toBe(true);
+      expect(outcome1.scope).toBe('once');
+      expect(outcome1.allowNetworkOnce).toBe(true);
+      expect(outcome1.isolateNetwork).toBe(false);
+      expect(policy.listRules().length).toBe(0);
+
+      // 2. Second identical command STILL prompts (never remembered) and approving offline does NOT grant isolateNetwork: false
+      const secondPromise = nextApproval();
+      const gate2Promise = engine.gateToolAction({
+        sessionId: sess.id,
+        turnId: 'turn-2',
+        callId: 'call-2',
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: 'Run curl https://registry.npmjs.org/goodvibes',
+        workspaceRoot: dir,
+        command: 'curl https://registry.npmjs.org/goodvibes',
+      });
+
+      const secondApproval = await secondPromise;
+      expect(requested.length).toBe(2);
+      expect(secondApproval.networkIsolated).toBe(true);
+
+      engine.resolveApproval(secondApproval.id, true, { scope: 'once' });
+      const outcome2 = await gate2Promise;
+      expect(outcome2.allowed).toBe(true);
+      expect(outcome2.allowNetworkOnce).toBeUndefined();
+      expect(outcome2.isolateNetwork).not.toBe(false);
+
+      unsub();
+    } finally {
+      engine.dispose();
+      sink.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

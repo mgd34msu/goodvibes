@@ -107,6 +107,8 @@ export interface WorkflowRunRecord {
   readonly finishedAt: number;
   readonly results: readonly WorkflowStepResult[];
   readonly inputs?: Readonly<Record<string, string>> | undefined;
+  /** Set in a list of runs while a step of this one waits for an answer on another machine. */
+  readonly waitsOn?: string | undefined;
   readonly pendingApprovals?: readonly WorkflowPendingApproval[] | undefined;
 }
 
@@ -263,6 +265,8 @@ export interface WorkflowStepRunContext {
   readonly timeoutMs?: number | undefined;
   /** Tell which session the step's work happens in, before it starts. */
   readonly onSession?: ((sessionId: string) => void) | undefined;
+  /** A step on another machine waits for an answer there (the notice to show), or no longer does. */
+  readonly onWaiting?: ((waitsOn: string | undefined) => void) | undefined;
 }
 
 export type WorkflowStepRunner = (
@@ -460,6 +464,8 @@ export class WorkflowEngine {
   private disposed = false;
   /** The sessions the steps of each unfinished run work in. */
   private readonly stepSessions = new Map<string, Map<string, string>>();
+  /** The steps of a run that wait for an answer on another machine, with the notice for each. */
+  private readonly stepWaits = new Map<string, Map<string, string>>();
   private readonly unreported = new Map<string, () => WorkflowRunRecord>();
   /** Called with a run a session started whenever it moves on. */
   onRunChanged: ((callerSessionId: string, run: WorkflowRunView) => void) | undefined;
@@ -893,6 +899,10 @@ export class WorkflowEngine {
   listRuns(workflowId?: string, limit = 50): WorkflowRunRecord[] {
     if (this.disposed) return [];
     const clamped = Math.max(1, Math.min(MAX_RETAINED_RUNS, Math.floor(limit)));
+    const withWaits = (run: WorkflowRunRecord): WorkflowRunRecord => {
+      const [waitsOn] = this.stepWaits.get(run.runId)?.values() ?? [];
+      return waitsOn && run.status === 'running' ? { ...run, waitsOn } : run;
+    };
     if (this.db) {
       const rows = workflowId
         ? this.db.query<RawWorkflowRunRow, [string, number]>(
@@ -901,10 +911,10 @@ export class WorkflowEngine {
         : this.db.query<RawWorkflowRunRow, [number]>(
             'SELECT * FROM mod_workflow_runs ORDER BY started_at DESC, rowid DESC LIMIT ?',
           ).all(clamped);
-      return rows.map((r) => this.hydrateRunRow(r));
+      return rows.map((r) => withWaits(this.hydrateRunRow(r)));
     }
     const filtered = workflowId ? this.runs.filter((r) => r.workflowId === workflowId) : this.runs;
-    return filtered.slice(0, clamped).map((r) => this.redactObj(r));
+    return filtered.slice(0, clamped).map((r) => withWaits(this.redactObj(r)));
   }
 
   getRunDetail(runId: string): WorkflowRunRecord | null {
@@ -1057,6 +1067,8 @@ export class WorkflowEngine {
     const sessions = this.stepSessions.get(record.runId);
     const over = isTerminalWorkflowRunStatus(record.status);
     if (over) this.stepSessions.delete(record.runId);
+    const waits = this.stepWaits.get(record.runId);
+    if (over) this.stepWaits.delete(record.runId);
     if (this.disposed || !this.onRunChanged || !record.callerSessionId) return;
     const def = this.runDefinitions.get(record.runId) ?? this.resolveRunDefinitionBestEffort(record.runId, record.workflowId);
     if (!def) return;
@@ -1072,6 +1084,7 @@ export class WorkflowEngine {
       steps: ordered.map((step) => {
         const result = results.get(step.id);
         const sessionId = sessions?.get(step.id);
+        const waitsOn = waits?.get(step.id);
         const { approval } = result ?? {};
         return {
           id: step.id,
@@ -1085,6 +1098,7 @@ export class WorkflowEngine {
           ...(result?.error ? { error: result.error.slice(0, MAX_REPORTED_ERROR_CHARS) } : {}),
           ...(approval ? { answer: approval.choice ?? (approval.decision === 'approve' ? 'approved' : 'rejected') } : {}),
           ...(sessionId ? { sessionId } : {}),
+          ...(waitsOn ? { waitsOn } : {}),
         };
       }),
     };
@@ -1649,6 +1663,14 @@ export class WorkflowEngine {
               onSession: (sessionId) => {
                 const sessions = this.stepSessions.get(runId) ?? new Map<string, string>();
                 this.stepSessions.set(runId, sessions.set(step.id, sessionId));
+                this.report(progress());
+              },
+              onWaiting: (waitsOn) => {
+                const waits = this.stepWaits.get(runId) ?? new Map<string, string>();
+                if (waits.get(step.id) === waitsOn) return;
+                if (waitsOn) waits.set(step.id, waitsOn);
+                else waits.delete(step.id);
+                this.stepWaits.set(runId, waits);
                 this.report(progress());
               },
             };

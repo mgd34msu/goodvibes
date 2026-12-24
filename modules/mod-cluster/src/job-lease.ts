@@ -79,6 +79,8 @@ export interface JobHeartbeatFrame {
   readonly fencingEpoch: number;
   readonly leaseTtlMs?: number | undefined;
   readonly progress?: string | undefined;
+  /** Set while the job waits for an answer that only the worker's machine can be given. */
+  readonly waitingForUser?: true | undefined;
   readonly sentAt: number;
 }
 
@@ -603,6 +605,7 @@ export class ClusterJobLeaseManager {
   private readonly deltaListeners = new Set<(frame: JobDeltaFrame) => void>();
   private readonly controlListeners = new Set<(frame: JobControlFrame) => void>();
   private readonly resultListeners = new Set<(frame: JobResultFrame, lease: JobLeaseRecord) => void>();
+  private readonly heartbeatListeners = new Set<(frame: JobHeartbeatFrame) => void>();
   private readonly chunkAssembler: MeshFrameChunkAssembler;
 
   constructor(
@@ -638,6 +641,14 @@ export class ClusterJobLeaseManager {
     this.resultListeners.add(listener);
     return () => {
       this.resultListeners.delete(listener);
+    };
+  }
+
+  /** Every heartbeat a worker sends over the mesh that renewed its lease. */
+  onHeartbeat(listener: (frame: JobHeartbeatFrame) => void): () => void {
+    this.heartbeatListeners.add(listener);
+    return () => {
+      this.heartbeatListeners.delete(listener);
     };
   }
 
@@ -1171,8 +1182,8 @@ export class ClusterJobLeaseManager {
   private dispatchInboundFrame(senderId: string, frame: MeshExecutionFrame): void {
     switch (frame.kind) {
       case 'job.heartbeat':
-        if (frame.workerNodeId === senderId) {
-          this.renewHeartbeat(frame);
+        if (frame.workerNodeId === senderId && this.renewHeartbeat(frame).ok) {
+          for (const listener of [...this.heartbeatListeners]) listener(frame);
         }
         break;
       case 'job.delta':

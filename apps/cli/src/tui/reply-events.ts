@@ -406,8 +406,10 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
     const inner: LaneEvent[] = [];
     const steps = new Map(run.steps.map((s) => [s.id, s]));
     const isOver = (s: WorkflowStepView): boolean => !isLive || s.status === 'done' || s.status === 'failed' || s.status === 'skipped';
+    /** A running step that waits for an answer on another machine, where its work and the card are. */
+    const waitsElsewhere = (s: WorkflowStepView): boolean => s.waitsOn !== undefined && !isOver(s);
     const hasLane = (s: WorkflowStepView): boolean =>
-      s.kind !== 'approval' && (s.startedAt !== undefined || s.status === 'done' || s.status === 'running');
+      s.kind !== 'approval' && !waitsElsewhere(s) && (s.startedAt !== undefined || s.status === 'done' || s.status === 'running');
 
     /** What a step that has not begun is waiting for, or why it never did. */
     const waitsFor = (step: WorkflowStepView): string => {
@@ -423,8 +425,10 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
     /** A step with no work of its own to show takes one row. */
     const writeStepRow = (step: WorkflowStepView, on: string): void => {
       const row = { kind: 'bead', id: `step:${run.runId}:${step.id}`, lane: on, tool: step.name } as const;
-      if (step.kind !== 'approval' || step.status === 'pending' || step.status === 'skipped' || (step.status === 'failed' && !step.answer)) {
-        inner.push({ ...row, status: 'waiting', result: [{ text: waitsFor(step), tone: 'plain' }] });
+      if (step.waitsOn && waitsElsewhere(step)) {
+        inner.push({ ...row, status: 'running', result: [{ text: step.waitsOn, tone: 'live' }], ...timesOf(step.startedAt, undefined) });
+      } else if (step.kind !== 'approval' || step.status === 'pending' || step.status === 'skipped' || (step.status === 'failed' && !step.answer)) {
+        inner.push({ ...row, status: 'waiting',result: [{ text: waitsFor(step), tone: 'plain' }] });
       } else if (!isOver(step)) {
         inner.push({ ...row, status: 'running', result: [{ text: 'waiting for you', tone: 'live' }], ...timesOf(step.startedAt, undefined) });
       } else {

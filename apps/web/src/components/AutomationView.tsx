@@ -75,6 +75,7 @@ interface WorkflowRunView {
   readonly workflowId: string;
   readonly status: string;
   readonly startedAt: number;
+  readonly waitsOn?: string | undefined;
   readonly pendingApprovals?: readonly WorkflowPendingApprovalView[] | undefined;
 }
 
@@ -739,7 +740,7 @@ export function AutomationView(props: {
                       <div className="gv-row-between">
                         <span><code>{r.workflowId}</code> <span className="gv-muted">({r.runId.slice(0, 12)})</span></span>
                         <div className="gv-row" style={{ gap: 6 }}>
-                          <span className={`gv-pill ${r.status === 'waiting_approval' ? 'gv-pill-warn' : ''}`}>{r.status}</span>
+                          <span className={`gv-pill ${r.status === 'waiting_approval' || r.waitsOn ? 'gv-pill-warn' : ''}`}>{r.waitsOn ?? r.status}</span>
                           {canCancel && (
                             <button
                               type="button"

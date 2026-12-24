@@ -55,6 +55,7 @@ import {
   readSessionCeiling,
   reclampSessionCeilingForLiveGlobal,
   requestPrincipalStorage,
+  stepSessionStorage,
   writeSessionCeiling,
 } from './auth-principals.ts';
 import type {
@@ -2496,6 +2497,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     });
     const sess = engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}` });
     context?.onSession?.(sess.id);
+    stepSessionStorage.getStore()?.(sess.id);
     // Prevent workflow-generated turns from re-triggering `mod-triggers` in a loop
     markTriggerOrigin(sess.id);
     const stepLineage = {
@@ -2621,6 +2623,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     });
     const sess = engine.createSession({ projectId: project.id, title: `Workflow tool: ${step.name}` });
     context.onSession?.(sess.id);
+    stepSessionStorage.getStore()?.(sess.id);
     markTriggerOrigin(sess.id);
     const toolLineage = {
       ...(context.callerSessionId ? { callerSessionId: context.callerSessionId } : {}),

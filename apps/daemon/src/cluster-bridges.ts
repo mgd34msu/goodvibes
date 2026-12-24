@@ -46,7 +46,7 @@ import {
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
 } from '@goodvibes/sandbox';
-import { buildDefaultExportRedactionContext } from './auth-principals.ts';
+import { buildDefaultExportRedactionContext, stepSessionStorage } from './auth-principals.ts';
 import type {
   DaemonContext,
   SpawnDelegatedSessionRequest,
@@ -90,6 +90,8 @@ interface RemoteDelegatedJobBinding {
   readonly assistantMessageId: string;
   readonly effectiveMode: PermissionMode;
   accumulatedContent: string;
+  /** Set while the job waits for an answer on its machine. */
+  isWaiting?: boolean | undefined;
 }
 
 interface ActiveWorkerJob {
@@ -102,6 +104,7 @@ interface ActiveWorkerJob {
   localSessionId?: string | undefined;
   heartbeatTimer?: ReturnType<typeof setInterval> | undefined;
   unsubSink?: (() => void) | undefined;
+  unsubQuestions?: (() => void) | undefined;
   finished: boolean;
 }
 
@@ -275,6 +278,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       }
       job.unsubSink = undefined;
     }
+    job.unsubQuestions?.();
+    job.unsubQuestions = undefined;
     activeWorkerJobsByKey.delete(job.key);
     if (activeWorkerJobsByJobId.get(job.jobId) === job) {
       activeWorkerJobsByJobId.delete(job.jobId);
@@ -330,6 +335,45 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     }
   };
 
+  const waitNotice = (nodeId: string): string => {
+    const label = clusterService?.coordinator.listNodes().find((n) => n.id === nodeId)?.label ?? nodeId;
+    return `Waits for your answer on ${label}`;
+  };
+
+  /** A job that waits for an answer on its machine is shown as waiting here; the card stays there. */
+  const showJobWaiting = (binding: RemoteDelegatedJobBinding, isWaiting: boolean): void => {
+    if (isWaiting === (binding.isWaiting === true)) return;
+    const daemon = getDaemon();
+    if (daemon.live.daemonStopped || daemon.sink.isClosed()) return;
+    binding.isWaiting = isWaiting;
+    const notice = waitNotice(binding.workerNodeId);
+    const now = daemon.clockNow();
+    try {
+      const session = daemon.sink.getSession(binding.localSessionId);
+      if (!session || session.status === 'closed') return;
+      daemon.sink.commit([{
+        sessionId: session.id,
+        event: {
+          type: 'session.updated',
+          session: { ...session, status: isWaiting ? 'waiting_approval' : 'running', updatedAt: now },
+        },
+      }]);
+      if (isWaiting) {
+        daemon.engine.addNote({ sessionId: session.id, id: `rwait_${binding.jobId}_${now}`, text: `${notice}.`, tone: 'plain' });
+        daemon.fleet.setAttention(`sub_${session.id}`, { reason: 'approval', detail: notice });
+      } else {
+        daemon.fleet.clearAttention(`sub_${session.id}`);
+      }
+    } catch {
+      // ignore if session deleted concurrently
+    }
+  };
+
+  const applyJobHeartbeat = (beat: JobHeartbeatFrame): void => {
+    const binding = jobBindingsByJobId.get(beat.jobId);
+    if (binding?.fencingEpoch === beat.fencingEpoch) showJobWaiting(binding, beat.waitingForUser === true);
+  };
+
   const handleWorkerDisconnect = (nodeId: string): void => {
     const trimmed = nodeId.trim();
     if (!trimmed) return;
@@ -351,6 +395,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     }
     for (const binding of [...jobBindingsByJobId.values()]) {
       if (binding.workerNodeId !== trimmed) continue;
+      showJobWaiting(binding, false);
       jobBindingsByJobId.delete(binding.jobId);
       jobIdByLocalSessionId.delete(binding.localSessionId);
       jobIdByRemoteSessionId.delete(binding.remoteSessionId);
@@ -510,6 +555,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const binding = jobBindingsByJobId.get(frame.jobId);
     if (!binding || binding.fencingEpoch !== frame.fencingEpoch) return;
 
+    showJobWaiting(binding, false);
     const now = daemon.clockNow();
     const secretVals = daemon.secretValuesProvider();
     let finalText = binding.accumulatedContent;
@@ -776,22 +822,52 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       });
     };
 
-    const heartbeatIntervalMs = Math.max(1_000, Math.min(30_000, Math.floor(frame.leaseTtlMs / 3)));
-    job.heartbeatTimer = setInterval(() => {
-      if (job.finished || daemon.live.daemonStopped || daemon.sink.isClosed()) {
-        cleanupWorkerJob(job);
-        return;
-      }
+    /** The cards and secret requests of the job that wait here for an answer. */
+    const openQuestions = new Set<string>();
+    const sendHeartbeat = (): void => {
       sendFrameToOwner({
         kind: 'job.heartbeat',
         jobId: frame.jobId,
         workerNodeId: svc.group.nodeId,
         fencingEpoch: frame.fencingEpoch,
         leaseTtlMs: frame.leaseTtlMs,
+        ...(openQuestions.size > 0 ? { waitingForUser: true as const } : {}),
         sentAt: daemon.clockNow(),
       });
+    };
+    const heartbeatIntervalMs = Math.max(1_000, Math.min(30_000, Math.floor(frame.leaseTtlMs / 3)));
+    job.heartbeatTimer = setInterval(() => {
+      if (job.finished || daemon.live.daemonStopped || daemon.sink.isClosed()) {
+        cleanupWorkerJob(job);
+        return;
+      }
+      sendHeartbeat();
     }, heartbeatIntervalMs);
     unrefTimer(job.heartbeatTimer);
+
+    const jobSessionIds = new Set<string>();
+    const isOfJob = (sessionId: string): boolean => {
+      for (let id: string | undefined = sessionId; id; id = daemon.sink.getSession(id)?.parentSessionId) {
+        if (jobSessionIds.has(id)) return true;
+      }
+      return false;
+    };
+    /** Follow what a session of the job, or an agent it started, asks here. */
+    const watchQuestions = (sessionId: string): void => {
+      if (job.finished) return;
+      jobSessionIds.add(sessionId);
+      job.unsubQuestions ??= daemon.sink.subscribe(({ event }) => {
+        const asked = event.type === 'approval.requested' ? event.approval
+          : event.type === 'secret_prompt.requested' ? event.prompt : undefined;
+        const answered = event.type === 'approval.resolved' ? event.approval.id
+          : event.type === 'secret_prompt.resolved' ? event.promptId : undefined;
+        const wasWaiting = openQuestions.size > 0;
+        if (asked && isOfJob(asked.sessionId)) openQuestions.add(asked.id);
+        else if (answered) openQuestions.delete(answered);
+        // The machine that sent the job hears at once; the next heartbeat repeats it.
+        if (wasWaiting !== openQuestions.size > 0) sendHeartbeat();
+      });
+    };
 
     const paramsRec = frame.params && typeof frame.params === 'object' && !Array.isArray(frame.params)
       ? (frame.params as Record<string, unknown>)
@@ -848,6 +924,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
           ...(rawModel ? { model: rawModel } : {}),
         });
         job.localSessionId = localSess.id;
+        watchQuestions(localSess.id);
         // The job runs at the level it has on the machine that sent it, or at this machine's when that is lower
         daemon.narrowSessionCeiling(localSess.id, undefined, {
           ...(permissionCeiling ? { permissionMode: permissionCeiling } : {}),
@@ -917,7 +994,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
           typeof paramsRec['timeoutMs'] === 'number' && Number.isInteger(paramsRec['timeoutMs']) && paramsRec['timeoutMs'] > 0
             ? paramsRec['timeoutMs']
             : undefined;
-        const invoked = await daemon.registry.invoke('workflows.executeStep', {
+        const invoked = await stepSessionStorage.run(watchQuestions, () => daemon.registry.invoke('workflows.executeStep', {
           runId: typeof paramsRec['runId'] === 'string' ? paramsRec['runId'] : frame.sessionId,
           projectId: resolvedWfProject.id,
           stepId: typeof paramsRec['stepId'] === 'string' ? paramsRec['stepId'] : frame.jobId,
@@ -933,7 +1010,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
             : {}),
           ...(rawTimeoutMs !== undefined ? { timeoutMs: rawTimeoutMs } : {}),
           fencingEpoch: frame.fencingEpoch,
-        });
+        }));
         if (!invoked.ok) {
           finishWorkerJob(false, undefined, invoked.message || 'Remote workflow step execution failed');
           return;
@@ -1011,6 +1088,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       }
     }));
     detachFns.push(jobLeaseManager.onControl(handleInboundWorkerJobControl));
+    detachFns.push(jobLeaseManager.onHeartbeat(applyJobHeartbeat));
     detachFns.push(sessionReplication.attachToGroup(svc.group, (snap) => {
       // Propagate monotonic untrusted exposure + taint from replicated session deltas into local trackers
       if (snap.exposure.entries.length > 0 || snap.exposure.incomplete) {
@@ -1536,8 +1614,13 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
           cleanup();
           rejectStep(new Error('Workflow cancelled'));
         };
+        const unsubHeartbeat = jobLeaseManager!.onHeartbeat((beat) => {
+          if (beat.jobId === jobId) context?.onWaiting?.(beat.waitingForUser ? waitNotice(nodeId) : undefined);
+        });
         const cleanup = (): void => {
           unsubResult();
+          unsubHeartbeat();
+          context?.onWaiting?.(undefined);
           signal?.removeEventListener('abort', onAbort);
         };
         signal?.addEventListener('abort', onAbort, { once: true });

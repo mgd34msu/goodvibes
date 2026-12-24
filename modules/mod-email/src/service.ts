@@ -50,6 +50,7 @@ import {
   extractGmailBody,
   runSingleFlight,
   type EmailAccountProvider,
+  type EmailAccountRecord,
   type GmailMessagePart,
   type SingleFlightEntry,
 } from './accounts.ts';
@@ -106,6 +107,14 @@ function externalMailId(externalId: string): string {
 /** The id of a mail sent from here through Gmail, by the id Gmail gave it, so that its copy there is recognized. */
 function sentMailId(externalId: string): string {
   return `sent_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
+}
+
+function canSendMail(account: EmailAccountRecord): boolean {
+  return account.provider !== 'imap-smtp' || Boolean(account.smtpHost);
+}
+
+function describeAccount(account: EmailAccountRecord): string {
+  return `${account.label} (${account.emailAddress})`;
 }
 
 export class EmailService {
@@ -1498,6 +1507,59 @@ export class EmailService {
     return this.mapEmailRow(r);
   }
 
+  private async configuredFromAddress(): Promise<string | undefined> {
+    return (await this.lookupAsync('SMTP_FROM')) ?? (await this.lookupAsync('SMTP_USER'));
+  }
+
+  /** The mailbox set up in the settings of this service instead of as an account; it is used where no account is named. */
+  async configuredSender(): Promise<{ readonly address?: string | undefined } | null> {
+    try {
+      if (!(await this.lookupAsync('GMAIL_ACCESS_TOKEN')) && !(await this.resolveDefaultSmtpConfigAsync())) return null;
+      const address = await this.configuredFromAddress();
+      return address ? { address } : {};
+    } catch {
+      return null;
+    }
+  }
+
+  /** The connected account a mail goes out from when none is named: the only one that can send. */
+  private accountToSendFrom(fromAddr?: string): EmailAccountRecord {
+    const accounts = this.accounts.listAccounts();
+    const able = accounts.filter(canSendMail);
+    const named = able.filter((a) => a.emailAddress.toLowerCase() === fromAddr?.toLowerCase());
+    if (named[0]) return named[0];
+    if (able.length === 1) return able[0]!;
+    if (able.length > 1) {
+      throw new Error(`Several email accounts are connected. Name the one to send from: ${able.map(describeAccount).join(', ')}.`);
+    }
+    if (accounts.length > 0) {
+      throw new Error(`No connected email account can send mail. An SMTP host is missing for: ${accounts.map(describeAccount).join(', ')}.`);
+    }
+    throw new Error('No outbound email transport configured (connect an email account, or configure GMAIL_ACCESS_TOKEN / SMTP_HOST + SMTP_USER + SMTP_PASSWORD).');
+  }
+
+  /** The id of the account meant by its address or label; undefined for the mailbox set up in the settings. */
+  async senderNamed(name: string): Promise<string | undefined> {
+    const wanted = name.trim().toLowerCase();
+    const accounts = this.accounts.listAccounts();
+    const byAddress = accounts.filter((a) => a.emailAddress.toLowerCase() === wanted);
+    const matches = byAddress.length > 0 ? byAddress : accounts.filter((a) => a.label.toLowerCase() === wanted || a.id === name.trim());
+    const match = matches.find(canSendMail) ?? matches[0];
+    if (match && (byAddress.length > 0 || matches.length === 1)) return match.id;
+    const configured = await this.configuredSender();
+    if (!match && configured?.address?.toLowerCase() === wanted) return undefined;
+    const known = [...(configured?.address ? [configured.address] : []), ...accounts.map(describeAccount)];
+    throw new Error(
+      `${match ? 'Several email accounts are' : 'No email account is'} named "${name}". ${known.length > 0 ? `Use one of these addresses: ${known.join(', ')}.` : 'None is connected.'}`,
+    );
+  }
+
+  /** The connected account a mail belongs to, in words; undefined for the mailbox set up in the settings. */
+  accountOf(mail: EmailMessageRecord): string | undefined {
+    const account = mail.accountId && mail.accountId !== 'default' ? this.accounts.getAccount(mail.accountId) : null;
+    return account ? describeAccount(account) : undefined;
+  }
+
   async send(input: {
     readonly to: string;
     readonly subject: string;
@@ -1514,14 +1576,13 @@ export class EmailService {
     if (!recipient) {
       throw new Error(`Invalid recipient email: "${redactLocalText(rawTo, extra)}"`);
     }
-    const targetAccount = input.accountId ? this.accounts.getAccount(input.accountId) : null;
+    let targetAccount = input.accountId ? this.accounts.getAccount(input.accountId) : null;
     if (input.accountId && !targetAccount) {
       throw new Error(`Unknown email account: ${input.accountId}`);
     }
-    const configuredFrom = targetAccount?.emailAddress ?? (await this.lookupAsync('SMTP_FROM')) ?? (await this.lookupAsync('SMTP_USER'));
-    const rawFrom = input.fromAddr !== undefined ? assertNoHeaderInjection(input.fromAddr, 'fromAddr') : (configuredFrom || 'operator@local.invalid');
-    if (input.fromAddr !== undefined && !SINGLE_EMAIL_RE.test(rawFrom)) {
-      throw new Error(`Invalid sender email: "${redactLocalText(rawFrom, extra)}"`);
+    const explicitFrom = input.fromAddr !== undefined ? assertNoHeaderInjection(input.fromAddr, 'fromAddr') : undefined;
+    if (explicitFrom !== undefined && !SINGLE_EMAIL_RE.test(explicitFrom)) {
+      throw new Error(`Invalid sender email: "${redactLocalText(explicitFrom, extra)}"`);
     }
     const rawSubject = assertNoHeaderInjection(input.subject, 'subject');
     if (!rawSubject) throw new Error('Email subject cannot be empty');
@@ -1532,11 +1593,19 @@ export class EmailService {
           contentBase64: v.cleanB64,
         }))
       : undefined;
+    let gmailToken: string | undefined;
+    let defaultSmtp: Awaited<ReturnType<EmailService['resolveDefaultSmtpConfigAsync']>> = null;
+    if (!this.sender && !targetAccount) {
+      gmailToken = await this.lookupAsync('GMAIL_ACCESS_TOKEN');
+      defaultSmtp = gmailToken ? null : await this.resolveDefaultSmtpConfigAsync();
+      if (!gmailToken && !defaultSmtp) targetAccount = this.accountToSendFrom(explicitFrom);
+    }
+    const rawFrom = explicitFrom ?? targetAccount?.emailAddress ?? (await this.configuredFromAddress()) ?? 'operator@local.invalid';
 
     // The header and the stored mail keep the name; the mail servers are given the address alone.
     const safeTo = redactLocalText(recipient.header, extra);
     const toAddress = redactLocalText(recipient.address, extra);
-    const safeFrom = redactLocalText(rawFrom || 'operator@local', extra);
+    const safeFrom = redactLocalText(rawFrom, extra);
     const safeSubject = redactLocalText(rawSubject, extra);
     const safeBody = redactLocalText(input.body, extra);
     const safeInReplyTo = input.inReplyTo !== undefined
@@ -1622,7 +1691,6 @@ export class EmailService {
         });
       }
     } else {
-      const gmailToken = await this.lookupAsync('GMAIL_ACCESS_TOKEN');
       if (gmailToken) {
         const fetchImpl = this.transport?.fetchImpl ?? fetch;
         const raw = Buffer.from(composed.raw, 'utf8').toString('base64url');
@@ -1644,27 +1712,22 @@ export class EmailService {
         const sentData = (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail send')) as { id?: string };
         result = { messageId: sentData.id ?? composed.messageId };
         if (sentData.id) gmailExternalId = `gmail_${sentData.id}`;
-      } else {
-        const defaultSmtp = await this.resolveDefaultSmtpConfigAsync();
-        if (defaultSmtp) {
-          result = await sendViaSmtp({
-            host: defaultSmtp.host,
-            port: defaultSmtp.port,
-            user: defaultSmtp.user,
-            pass: defaultSmtp.pass,
-            from: safeFrom,
-            to: toAddress,
-            subject: safeSubject,
-            body: safeBody,
-            rawRfc5322: composed.raw,
-            messageId: composed.messageId,
-            dnsLookupFn: this.transport?.dnsLookupFn,
-            socketFactory: this.transport?.smtpSocketFactory,
-            signal: this.disposeController.signal,
-          });
-        } else {
-          throw new Error('No outbound email transport configured (pass accountId for a registered email account, or configure GMAIL_ACCESS_TOKEN / SMTP_HOST + SMTP_USER + SMTP_PASSWORD).');
-        }
+      } else if (defaultSmtp) {
+        result = await sendViaSmtp({
+          host: defaultSmtp.host,
+          port: defaultSmtp.port,
+          user: defaultSmtp.user,
+          pass: defaultSmtp.pass,
+          from: safeFrom,
+          to: toAddress,
+          subject: safeSubject,
+          body: safeBody,
+          rawRfc5322: composed.raw,
+          messageId: composed.messageId,
+          dnsLookupFn: this.transport?.dnsLookupFn,
+          socketFactory: this.transport?.smtpSocketFactory,
+          signal: this.disposeController.signal,
+        });
       }
     }
 
@@ -1685,7 +1748,7 @@ export class EmailService {
     this.db.query(
       `INSERT INTO mod_emails (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr)
        VALUES (?, 'sent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(rowId, safeFrom, safeTo, safeSubject, safeBody, receivedAt, targetAccount?.id ?? 'default', threadId, composed.messageId, safeInReplyTo ?? null, refsStr);
+    ).run(rowId, safeFrom, safeTo, safeSubject, safeBody, receivedAt, acctScope, threadId, composed.messageId, safeInReplyTo ?? null, refsStr);
     if (safeAttachments) {
       for (const att of safeAttachments) this.storeAttachment(rowId, att);
     }
@@ -1697,6 +1760,7 @@ export class EmailService {
       subject: safeSubject,
       body: safeBody,
       receivedAt,
+      accountId: acctScope,
       threadId,
       messageId: composed.messageId,
       ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),

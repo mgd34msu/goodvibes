@@ -223,15 +223,28 @@ export function createEmailModule(
           }
           const p = input as { id: string };
           const m = svc.read(p.id, effectiveSessionId);
-          return { output: `From: ${m.fromAddr}\nTo: ${m.toAddr}\nSubject: ${m.subject}\n\n${m.body}`, detail: m.subject };
+          const account = svc.accountOf(m);
+          return {
+            output: `From: ${m.fromAddr}\nTo: ${m.toAddr}\n${account ? `Account: ${account}\n` : ''}Subject: ${m.subject}\n\n${m.body}`,
+            detail: m.subject,
+          };
         },
       });
       ctx.registerTool?.({
         name: 'email_send',
-        description: 'Send an outbound email message via configured SMTP/Gmail.',
+        description: 'Send an outbound email message through a connected email account.',
         riskClass: 'network',
-        inputSchema: z.object({ to: z.string().min(1), subject: z.string().min(1), body: z.string() }),
-        activityLabel: (input) => `Sending email to ${redactLocalText((input as { to?: string }).to ?? '', transport?.getExtraSecrets?.())}`,
+        inputSchema: z.object({
+          to: z.string().min(1),
+          subject: z.string().min(1),
+          body: z.string(),
+          from: z.string().min(1).optional()
+            .describe('Address or label of the connected account to send from. Needed when several are connected; answer a mail from the account it came to.'),
+        }),
+        activityLabel: (input) => {
+          const { to = '', from } = input as { to?: string; from?: string };
+          return redactLocalText(`Sending email to ${to}${from ? ` from ${from}` : ''}`, transport?.getExtraSecrets?.());
+        },
         execute: async (input, toolCtx) => {
           const svc = getService();
           const toolSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
@@ -256,9 +269,10 @@ export function createEmailModule(
               isError: true,
             };
           }
-          const p = input as { to: string; subject: string; body: string };
-          const sent = await svc.send(p);
-          return { output: `Sent email ${sent.id} to ${sent.toAddr} (subject: ${sent.subject})`, detail: sent.toAddr };
+          const { from, ...mail } = input as { to: string; subject: string; body: string; from?: string };
+          const accountId = from ? await svc.senderNamed(from) : undefined;
+          const sent = await svc.send({ ...mail, ...(accountId ? { accountId } : {}) });
+          return { output: `Sent email ${sent.id} from ${sent.fromAddr} to ${sent.toAddr} (subject: ${sent.subject})`, detail: sent.toAddr };
         },
       });
       ctx.registerRpc({
@@ -375,7 +389,8 @@ export function createEmailModule(
         inputSchema: z.object({}).optional(),
         handler: async () => {
           assertOwnerSession('email.accounts.list');
-          return { accounts: getService().accounts.listAccounts() };
+          const configuredSender = await getService().configuredSender();
+          return { accounts: getService().accounts.listAccounts(), ...(configuredSender ? { configuredSender } : {}) };
         },
       });
       ctx.registerRpc({

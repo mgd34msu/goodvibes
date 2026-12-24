@@ -27,7 +27,9 @@ export function PersonalView(props: {
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
 
   const [emails, setEmails] = useState<Array<{ id: string; fromAddr: string; subject: string; body: string }>>([]);
-  const [emailAccounts, setEmailAccounts] = useState<Array<{ id: string; label: string; provider: string; emailAddress: string }>>([]);
+  const [emailAccounts, setEmailAccounts] = useState<Array<{ id: string; label: string; provider: string; emailAddress: string; smtpHost?: string }>>([]);
+  /** A mailbox set up in the settings of the service, next to the connected accounts. */
+  const [configuredMailSender, setConfiguredMailSender] = useState<{ address?: string } | null>(null);
   const [emailExpectations, setEmailExpectations] = useState<Array<{
     readonly id: string;
     readonly label: string;
@@ -42,7 +44,7 @@ export function PersonalView(props: {
   const [expFromPattern, setExpFromPattern] = useState('');
   const [expSubjectPattern, setExpSubjectPattern] = useState('');
   const [expTtlHours, setExpTtlHours] = useState('72');
-  const [selectedEmail, setSelectedEmail] = useState<{ id: string; fromAddr: string; toAddr?: string; subject: string; body: string; createdAt?: number } | null>(null);
+  const [selectedEmail, setSelectedEmail] = useState<{ id: string; fromAddr: string; toAddr?: string; subject: string; body: string; accountId?: string; createdAt?: number } | null>(null);
   const [events, setEvents] = useState<Array<{
     readonly id: string;
     readonly title: string;
@@ -172,6 +174,13 @@ export function PersonalView(props: {
   const [mailTo, setMailTo] = useState('');
   const [mailSubject, setMailSubject] = useState('');
   const [mailBody, setMailBody] = useState('');
+  /** The account chosen to send from; '' is the mailbox from the settings, null the first in the list. */
+  const [mailFrom, setMailFrom] = useState<string | null>(null);
+  const mailSenders = [
+    ...(configuredMailSender ? [{ id: '', name: configuredMailSender.address ?? 'The mailbox set up in the settings' }] : []),
+    ...emailAccounts.filter((a) => a.provider !== 'imap-smtp' || a.smtpHost).map((a) => ({ id: a.id, name: `${a.label} (${a.emailAddress})` })),
+  ];
+  const mailSender = mailSenders.find((s) => s.id === mailFrom) ?? mailSenders[0];
   const [mailAccLabel, setMailAccLabel] = useState('');
   const [mailAccProvider, setMailAccProvider] = useState<'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth'>('imap-smtp');
   const [mailAccAddr, setMailAccAddr] = useState('');
@@ -273,6 +282,8 @@ export function PersonalView(props: {
       setConfirmAction(null);
       setEmails([]);
       setEmailAccounts([]);
+      setConfiguredMailSender(null);
+      setMailFrom(null);
       setEmailExpectations([]);
       setExpLabel('');
       setExpFromPattern('');
@@ -341,12 +352,14 @@ export function PersonalView(props: {
       if (targetTab === 'mail') {
         const [res, accRes, expRes] = await Promise.all([
           reqClient.call<{ messages: typeof emails }>('email.list', {}),
-          reqClient.call<{ accounts: typeof emailAccounts }>('email.accounts.list', {}).catch(() => ({ accounts: [] })),
+          reqClient.call<{ accounts: typeof emailAccounts; configuredSender?: { address?: string } }>('email.accounts.list', {})
+            .catch(() => ({ accounts: [], configuredSender: undefined })),
           reqClient.call<{ expectations?: typeof emailExpectations }>('email.expectations.list', {}).catch(() => ({ expectations: [] })),
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setEmails(res.messages ?? []);
         setEmailAccounts(accRes.accounts ?? []);
+        setConfiguredMailSender(accRes.configuredSender ?? null);
         setEmailExpectations(expRes.expectations ?? []);
       } else if (targetTab === 'calendar') {
         const fromIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
@@ -977,6 +990,13 @@ export function PersonalView(props: {
                     Sync Inbox
                   </button>
                 </div>
+                {mailSender && (mailSenders.length > 1 ? (
+                  <select className="gv-input" aria-label="Send from" value={mailSender.id} onChange={(e) => setMailFrom(e.target.value)}>
+                    {mailSenders.map((s) => <option key={s.id} value={s.id}>From: {s.name}</option>)}
+                  </select>
+                ) : (
+                  <div className="gv-muted" style={{ fontSize: 12 }}>From: {mailSender.name}</div>
+                ))}
                 <input className="gv-input" placeholder="To (recipient@example.com)" value={mailTo} onChange={(e) => setMailTo(e.target.value)} />
                 <input className="gv-input" placeholder="Subject" value={mailSubject} onChange={(e) => setMailSubject(e.target.value)} />
                 <textarea className="gv-input" rows={4} placeholder="Message body..." value={mailBody} onChange={(e) => setMailBody(e.target.value)} />
@@ -991,9 +1011,14 @@ export function PersonalView(props: {
                     sendingEmailRef.current = true;
                     setSendingEmail(true);
                     try {
-                      await reqClient.call('email.send', { to: mailTo.trim(), subject: mailSubject.trim(), body: mailBody });
+                      await reqClient.call('email.send', {
+                        to: mailTo.trim(),
+                        subject: mailSubject.trim(),
+                        body: mailBody,
+                        ...(mailSender?.id ? { accountId: mailSender.id } : {}),
+                      });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setMailTo(''); setMailSubject(''); setMailBody('');
+                      setMailTo(''); setMailSubject(''); setMailBody(''); setMailFrom(null);
                       await loadTab();
                       if (isCurrentHost(reqClient, reqHostGen)) onNotify('Sent email', 'success');
                     } catch (err) {
@@ -1169,7 +1194,7 @@ export function PersonalView(props: {
                             const reqHostGen = hostGenRef.current;
                             const reqGen = ++emailReadGenRef.current;
                             try {
-                              const full = await reqClient.call<{ id: string; fromAddr: string; toAddr?: string; subject: string; body: string; createdAt?: number } | null>(
+                              const full = await reqClient.call<typeof selectedEmail>(
                                 'email.read',
                                 { id: em.id },
                               );
@@ -1205,7 +1230,14 @@ export function PersonalView(props: {
                           onClick={() => {
                             setMailTo(selectedEmail.fromAddr);
                             setMailSubject(selectedEmail.subject.startsWith('Re:') ? selectedEmail.subject : `Re: ${selectedEmail.subject}`);
-                            onNotify('Prefilled reply composer', 'info');
+                            const cameTo = mailSenders.find((s) => s.id === (selectedEmail.accountId === 'default' ? '' : selectedEmail.accountId ?? ''));
+                            setMailFrom(cameTo?.id ?? null);
+                            onNotify(
+                              cameTo || !mailSenders[0]
+                                ? 'Prefilled reply composer'
+                                : `The account this mail came to cannot send. Your reply goes out from ${mailSenders[0].name}.`,
+                              'info',
+                            );
                           }}
                         >
                           Reply

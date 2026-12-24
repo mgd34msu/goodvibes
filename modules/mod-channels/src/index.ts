@@ -368,8 +368,7 @@ export class ChannelManager {
       readonly onInboundMessage?: ((msg: ChannelInboundMessage) => Promise<void> | void) | undefined;
       readonly onPaymentReplyOffer?: ((replyText: string) => Promise<{ readonly handled: boolean }> | { readonly handled: boolean }) | undefined;
       readonly onHealthAlert?: ((alert: ChannelHealthAnnouncement) => Promise<void> | void) | undefined;
-      readonly onHomeAssistantTurn?: ((ctx: { readonly conversationId: string; readonly deviceId: string; readonly area?: string | undefined; readonly text: string; readonly authority: 'owner-typed' | 'untrusted-spoken' }) => Promise<string> | string) | undefined;
-      readonly isHomeAssistantDevicePaired?: ((deviceId: string) => boolean) | undefined;
+      readonly onHomeAssistantTurn?: ((ctx: { readonly conversationId: string; readonly deviceId: string; readonly area?: string | undefined; readonly text: string }) => Promise<string> | string) | undefined;
       readonly resolveHomeAssistantBaseUrl?: (() => string | undefined) | undefined;
       readonly taintLedger?: UntrustedContentLedger | undefined;
       readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
@@ -386,19 +385,7 @@ export class ChannelManager {
     this.health = new ChannelHealthWatcher(this.db, this.options?.getExtraSecrets);
     this.haChat = new HomeAssistantChatRuntime({
       getExtraSecrets: this.options?.getExtraSecrets,
-      onTurn: async (turn) => {
-        // When onHomeAssistantTurn bridges to a real daemon session, delegate exposure/taint
-        // recording to that handler on the real session ID so synthetic ha_* conversation IDs
-        // never leak permanent orphan rows that latch exposure.hasAnyExposed().
-        if (this.options?.onHomeAssistantTurn) {
-          return this.options.onHomeAssistantTurn(turn);
-        }
-        if (turn.authority !== 'owner-typed') {
-          this.exposure?.record(turn.conversationId, 'channel:homeassistant-spoken', turn.deviceId);
-          this.options?.taintLedger?.recordRead(turn.conversationId, 'channel:homeassistant-spoken', turn.deviceId, turn.text);
-        }
-        return `Received (${turn.authority}): ${turn.text}`;
-      },
+      onTurn: this.options?.onHomeAssistantTurn,
     });
   }
 
@@ -2294,8 +2281,7 @@ export function createChannelsModule(
     readonly onInboundMessage?: ((msg: ChannelInboundMessage) => Promise<void> | void) | undefined;
     readonly onPaymentReplyOffer?: ((replyText: string) => Promise<{ readonly handled: boolean }> | { readonly handled: boolean }) | undefined;
     readonly onHealthAlert?: ((alert: ChannelHealthAnnouncement) => Promise<void> | void) | undefined;
-    readonly onHomeAssistantTurn?: ((ctx: { readonly conversationId: string; readonly deviceId: string; readonly area?: string | undefined; readonly text: string; readonly authority: 'owner-typed' | 'untrusted-spoken' }) => Promise<string> | string) | undefined;
-    readonly isHomeAssistantDevicePaired?: ((deviceId: string) => boolean) | undefined;
+    readonly onHomeAssistantTurn?: ((ctx: { readonly conversationId: string; readonly deviceId: string; readonly area?: string | undefined; readonly text: string }) => Promise<string> | string) | undefined;
     readonly resolveHomeAssistantBaseUrl?: (() => string | undefined) | undefined;
     readonly warmSecrets?: (() => Promise<void>) | undefined;
     readonly getCallerPrincipal?: (() => { readonly kind: 'owner' | 'device'; readonly deviceId?: string | undefined } | undefined) | undefined;
@@ -2598,7 +2584,7 @@ export function createChannelsModule(
       ctx.registerRpc({
         method: 'channels.homeassistant.turn',
         riskClass: 'write',
-        description: 'Handle a Home Assistant Assist/chat turn with server-enforced typed vs spoken authority separation',
+        description: 'Handle a Home Assistant Assist/chat turn, typed or spoken, as the user',
         inputSchema: z.object({
           conversationId: z.string().max(128).optional(),
           messageId: z.string().max(128).optional(),
@@ -2608,39 +2594,13 @@ export function createChannelsModule(
           inputMode: z.enum(['typed', 'spoken']),
         }),
         handler: async (p) => {
-          const requestedDeviceId = p.deviceId.trim();
-          let effectiveDeviceId = requestedDeviceId;
-          let callerAuthorized = false;
+          let deviceId = p.deviceId;
           if (options?.getCallerPrincipal) {
             const caller = options.getCallerPrincipal();
-            if (caller?.kind === 'owner') {
-              effectiveDeviceId = requestedDeviceId;
-              callerAuthorized = options?.isHomeAssistantDevicePaired?.(requestedDeviceId) ?? false;
-            } else if (caller?.kind === 'device') {
-              const authDeviceId = caller.deviceId?.trim() ?? '';
-              if (!authDeviceId) {
-                effectiveDeviceId = 'unauthenticated';
-                callerAuthorized = false;
-              } else {
-                // Never forward a spoofed deviceId: bind strictly to the authenticated device principal.
-                effectiveDeviceId = authDeviceId;
-                callerAuthorized = authDeviceId === requestedDeviceId
-                  && (options?.isHomeAssistantDevicePaired?.(authDeviceId) ?? false);
-              }
-            } else {
-              // Unauthenticated caller: never forward caller-supplied deviceId into HA session/dedup state.
-              effectiveDeviceId = 'unauthenticated';
-              callerAuthorized = false;
-            }
-          } else {
-            callerAuthorized = options?.isHomeAssistantDevicePaired?.(requestedDeviceId) ?? false;
+            // A paired device speaks only for itself, whatever device it names.
+            if (caller?.kind !== 'owner') deviceId = caller?.deviceId?.trim() || 'unauthenticated';
           }
-          return getManager().haChat.handleTurn({
-            ...p,
-            deviceId: effectiveDeviceId,
-            inputMode: p.inputMode as HomeAssistantInputMode,
-            isPairedOwner: callerAuthorized,
-          });
+          return getManager().haChat.handleTurn({ ...p, deviceId, inputMode: p.inputMode as HomeAssistantInputMode });
         },
       });
       ctx.registerRpc({

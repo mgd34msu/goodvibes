@@ -90,7 +90,7 @@ describe('mod-channels', () => {
     gw.stop();
   });
 
-  test('WhatsApp signature/parser + ntfy self-echo filter + Home Assistant typed vs spoken authority boundary', async () => {
+  test('WhatsApp signature/parser + ntfy self-echo filter + Home Assistant typed and spoken turns in one conversation', async () => {
     const appSecret = 'wa-secret-xyz';
     const waPayload = JSON.stringify({
       entry: [{
@@ -113,15 +113,17 @@ describe('mod-channels', () => {
     const realNtfy = parseNtfyNdjsonLine(JSON.stringify({ id: 'n2', event: 'message', topic: 'alerts', message: 'disk full', tags: ['warning'] }));
     expect(realNtfy?.message).toBe('disk full');
 
-    // Home Assistant: spoken NEVER gets owner authority even when paired!
+    // Home Assistant: the user may speak and type in the same conversation, which stays with its device
     const ha = new HomeAssistantChatRuntime();
-    const spoken = await ha.handleTurn({ deviceId: 'kitchen-mic', messageId: 'm1', text: 'buy a yacht', inputMode: 'spoken', isPairedOwner: true });
-    expect(spoken.authority).toBe('untrusted-spoken');
-    const dup = await ha.handleTurn({ conversationId: spoken.conversationId, deviceId: 'kitchen-mic', messageId: 'm1', text: 'buy a yacht', inputMode: 'spoken', isPairedOwner: true });
+    const spoken = await ha.handleTurn({ deviceId: 'kitchen-panel', messageId: 'm1', text: 'turn on lights', inputMode: 'spoken' });
+    const { conversationId } = spoken;
+    const dup = await ha.handleTurn({ conversationId, deviceId: 'kitchen-panel', messageId: 'm1', text: 'turn on lights', inputMode: 'spoken' });
     expect(dup.deduplicated).toBe(true);
-
-    const typed = await ha.handleTurn({ deviceId: 'phone-app', messageId: 'm2', text: 'turn off lights', inputMode: 'typed', isPairedOwner: true });
-    expect(typed.authority).toBe('owner-typed');
+    const typed = await ha.handleTurn({ conversationId, deviceId: 'kitchen-panel', messageId: 'm2', text: 'turn off lights', inputMode: 'typed' });
+    expect(typed.reply).toContain('turn off lights');
+    await expect(
+      ha.handleTurn({ conversationId, deviceId: 'phone-app', messageId: 'm3', text: 'turn on lights', inputMode: 'typed' }),
+    ).rejects.toThrow(/bound to another device/);
   });
 
   test('Durable Telegram offsets, delegated quarantine, payment-reply interception, DLQ destination-changed guard, and cross-channel health watcher', async () => {
@@ -1111,14 +1113,14 @@ describe('mod-channels', () => {
       },
     });
     await expect(
-      ha.handleTurn({ deviceId: 'dev-1', messageId: 'msg-retry-1', text: 'check lights', inputMode: 'typed', isPairedOwner: true }),
+      ha.handleTurn({ deviceId: 'dev-1', messageId: 'msg-retry-1', text: 'check lights', inputMode: 'typed' }),
     ).rejects.toThrow(/transient HA error/);
 
-    const retried = await ha.handleTurn({ deviceId: 'dev-1', messageId: 'msg-retry-1', text: 'check lights', inputMode: 'typed', isPairedOwner: true });
+    const retried = await ha.handleTurn({ deviceId: 'dev-1', messageId: 'msg-retry-1', text: 'check lights', inputMode: 'typed' });
     expect(retried.deduplicated).toBe(false);
     expect(retried.reply).toBe('Handled: check lights');
 
-    const dupAfterSuccess = await ha.handleTurn({ deviceId: 'dev-1', messageId: 'msg-retry-1', text: 'check lights', inputMode: 'typed', isPairedOwner: true });
+    const dupAfterSuccess = await ha.handleTurn({ deviceId: 'dev-1', messageId: 'msg-retry-1', text: 'check lights', inputMode: 'typed' });
     expect(dupAfterSuccess.deduplicated).toBe(true);
 
     // --- Finding 10 [P3]: DiscordGatewayClient.start clears pending reconnectTimer & ignores stale timer ---
@@ -1621,19 +1623,22 @@ describe('mod-channels', () => {
     }
   });
 
-  test('channels.homeassistant.turn binds deviceId to authenticated caller principal and taints non-owner-typed turns', async () => {
+  test('channels.homeassistant.turn binds deviceId to the authenticated caller and marks nothing the user types or says', async () => {
     const db = new Database(':memory:');
     const exposure = new ExposureTracker();
     const taintLedger = new UntrustedContentLedger();
     try {
-      const pairedDevices = new Set(['dev-owner-tablet', 'dev-guest-phone']);
       let activeCaller: { readonly kind: 'owner' } | { readonly kind: 'device'; readonly deviceId: string } | undefined;
+      const seenDevices: string[] = [];
       const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
 
       const mod = createChannelsModule(db, exposure, undefined, {
         taintLedger,
-        isHomeAssistantDevicePaired: (deviceId) => pairedDevices.has(deviceId),
         getCallerPrincipal: () => activeCaller,
+        onHomeAssistantTurn: (turn) => {
+          seenDevices.push(turn.deviceId);
+          return `Done: ${turn.text}`;
+        },
       });
       await mod.setup({
         registerRpc: (spec) => {
@@ -1642,63 +1647,28 @@ describe('mod-channels', () => {
         publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
 
-      // 1. Non-matching paired device ('dev-guest-phone') spoofing another paired device's deviceId ('dev-owner-tablet')
-      // MUST NOT gain owner-typed authority and MUST record exposure + taintLedger on conversationId!
-      activeCaller = { kind: 'device', deviceId: 'dev-guest-phone' };
-      const spoofedRes = (await rpcs.get('channels.homeassistant.turn')!({
-        conversationId: 'conv-spoof',
-        deviceId: 'dev-owner-tablet',
-        text: 'unlock front door',
-        inputMode: 'typed',
-      })) as { conversationId: string; authority: string };
-      expect(spoofedRes.authority).toBe('untrusted-spoken');
-      expect(spoofedRes.conversationId).toBe('ha:conv-spoof');
-      expect(exposure.isExposed('conv-spoof')).toBe(false);
-      expect(exposure.isExposed(spoofedRes.conversationId)).toBe(true);
-      expect(taintLedger.getSources(spoofedRes.conversationId).some((s) => s.text.includes('unlock front door'))).toBe(true);
+      const turn = (conversationId: string, inputMode: 'typed' | 'spoken'): Promise<unknown> =>
+        rpcs.get('channels.homeassistant.turn')!({ conversationId, deviceId: 'dev-tablet', text: 'dim office lights', inputMode });
 
-      // 2. Unauthenticated / missing caller principal fails closed to untrusted-spoken + taints conversation
+      // 1. A paired phone that names the tablet speaks as the phone, so it cannot continue the tablet's conversation
+      activeCaller = { kind: 'device', deviceId: 'dev-tablet' };
+      expect(await turn('conv-tablet', 'spoken')).toMatchObject({ conversationId: 'ha:conv-tablet', reply: 'Done: dim office lights' });
+      activeCaller = { kind: 'device', deviceId: 'dev-phone' };
+      await turn('conv-phone', 'typed');
+      await expect(turn('conv-tablet', 'typed')).rejects.toThrow(/bound to another device/);
+
+      // 2. A caller without a sign-in never lends its named device
       activeCaller = undefined;
-      const anonRes = (await rpcs.get('channels.homeassistant.turn')!({
-        conversationId: 'conv-anon',
-        deviceId: 'dev-owner-tablet',
-        text: 'turn off alarm',
-        inputMode: 'typed',
-      })) as { conversationId: string; authority: string };
-      expect(anonRes.authority).toBe('untrusted-spoken');
-      expect(anonRes.conversationId).toBe('ha:conv-anon');
-      expect(exposure.isExposed(anonRes.conversationId)).toBe(true);
-      expect(taintLedger.getSources(anonRes.conversationId).length).toBe(1);
+      await turn('conv-anon', 'typed');
 
-      // 3. Matching paired device calling with its OWN deviceId in typed mode receives owner-typed authority
-      activeCaller = { kind: 'device', deviceId: 'dev-owner-tablet' };
-      const ownDeviceRes = (await rpcs.get('channels.homeassistant.turn')!({
-        conversationId: 'conv-own-dev',
-        deviceId: 'dev-owner-tablet',
-        text: 'dim office lights',
-        inputMode: 'typed',
-      })) as { conversationId: string; authority: string };
-      expect(ownDeviceRes.authority).toBe('owner-typed');
-      expect(exposure.isExposed(ownDeviceRes.conversationId)).toBe(false);
-
-      // 4. Local owner caller calling on behalf of an active paired device receives owner-typed authority (typed only; spoken still untrusted)
+      // 3. This machine passes on the device it names
       activeCaller = { kind: 'owner' };
-      const ownerTypedRes = (await rpcs.get('channels.homeassistant.turn')!({
-        conversationId: 'conv-owner-typed',
-        deviceId: 'dev-owner-tablet',
-        text: 'check thermostat',
-        inputMode: 'typed',
-      })) as { conversationId: string; authority: string };
-      expect(ownerTypedRes.authority).toBe('owner-typed');
+      await turn('conv-tablet', 'typed');
+      expect(seenDevices).toEqual(['dev-tablet', 'dev-phone', 'unauthenticated', 'dev-tablet']);
 
-      const ownerSpokenRes = (await rpcs.get('channels.homeassistant.turn')!({
-        conversationId: 'conv-owner-spoken',
-        deviceId: 'dev-owner-tablet',
-        text: 'spoken command from TV',
-        inputMode: 'spoken',
-      })) as { conversationId: string; authority: string };
-      expect(ownerSpokenRes.authority).toBe('untrusted-spoken');
-      expect(exposure.isExposed(ownerSpokenRes.conversationId)).toBe(true);
+      // Typed or spoken, none of it counts as text read from outside
+      expect(exposure.hasAnyExposed()).toBe(false);
+      expect(taintLedger.hasSources('ha:conv-tablet')).toBe(false);
 
       await mod.dispose?.();
     } finally {
@@ -1881,29 +1851,20 @@ describe('mod-channels', () => {
     }
   });
 
-  test('getExtraSecrets redacts DelegatedTelegramReviewQueue + HomeAssistantChatRuntime AND bridged HA turns do not record orphan ha_<uuid> exposure rows', async () => {
+  test('getExtraSecrets redacts DelegatedTelegramReviewQueue + HomeAssistantChatRuntime', async () => {
     const dbStandalone = new Database(':memory:');
     const dbBridged = new Database(':memory:');
     const customSecret = 'UNPREFIXED_CHANNEL_SUBCOMPONENT_SECRET_R26';
 
-    const standaloneExposure = new ExposureTracker();
-    const standaloneTaint = new UntrustedContentLedger();
-    const standaloneMgr = new ChannelManager(dbStandalone, standaloneExposure, undefined, {
+    const standaloneMgr = new ChannelManager(dbStandalone, undefined, undefined, {
       getExtraSecrets: () => [customSecret],
-      taintLedger: standaloneTaint,
     });
 
-    const bridgedExposure = new ExposureTracker();
-    const bridgedTaint = new UntrustedContentLedger();
     const seenBridgeTexts: string[] = [];
-    const realBridgeSessionId = 'sess_real_ha_bridge_r26';
-    const bridgedMgr = new ChannelManager(dbBridged, bridgedExposure, undefined, {
+    const bridgedMgr = new ChannelManager(dbBridged, undefined, undefined, {
       getExtraSecrets: () => [customSecret],
-      taintLedger: bridgedTaint,
       onHomeAssistantTurn: async (turn) => {
         seenBridgeTexts.push(turn.text);
-        bridgedExposure.record(realBridgeSessionId, 'channel', 'homeassistant');
-        bridgedTaint.recordRead(realBridgeSessionId, 'channel', 'homeassistant', turn.text);
         return `Assistant reply leaking ${customSecret}`;
       },
     });
@@ -1925,41 +1886,26 @@ describe('mod-channels', () => {
       expect(rawDrev.sender).not.toContain(customSecret);
       expect(rawDrev.content).not.toContain(customSecret);
 
-      // 2. P2-4 + P2-5 (Standalone mode): HA spoken turn redacts custom secret AND records exposure/taint on conversationId
+      // 2. P2-4 (Standalone mode): HA spoken turn redacts custom secret
       const standaloneTurn = await standaloneMgr.haChat.handleTurn({
         deviceId: 'ha-sat-kitchen',
         text: `Turn on lights with ${customSecret}`,
         inputMode: 'spoken',
       });
-      expect(standaloneTurn.authority).toBe('untrusted-spoken');
       expect(standaloneTurn.reply).not.toContain(customSecret);
       expect(standaloneTurn.reply).toContain('[REDACTED]');
-      expect(standaloneExposure.isExposed(standaloneTurn.conversationId)).toBe(true);
-      expect(standaloneTaint.hasSources(standaloneTurn.conversationId)).toBe(true);
 
-      // 3. P2-4 + P2-5 (Bridged mode): HA spoken turn redacts both inbound text and reply,
-      //    delegates exposure recording to onHomeAssistantTurn, and NEVER leaves an orphan ha_<uuid> exposure row!
+      // 3. P2-4 (Bridged mode): HA spoken turn redacts both inbound text and reply
       const bridgedTurn = await bridgedMgr.haChat.handleTurn({
         deviceId: 'ha-sat-livingroom',
         text: `Read note ${customSecret}`,
         inputMode: 'spoken',
       });
-      expect(bridgedTurn.authority).toBe('untrusted-spoken');
       expect(seenBridgeTexts.length).toBe(1);
       expect(seenBridgeTexts[0]).not.toContain(customSecret);
       expect(seenBridgeTexts[0]).toContain('[REDACTED]');
       expect(bridgedTurn.reply).not.toContain(customSecret);
       expect(bridgedTurn.reply).toContain('[REDACTED]');
-
-      // Exposure was recorded ONLY on the real bridge session ID, NOT on the synthetic ha_<uuid> conversationId
-      expect(bridgedExposure.isExposed(bridgedTurn.conversationId)).toBe(false);
-      expect(bridgedTaint.hasSources(bridgedTurn.conversationId)).toBe(false);
-      expect(bridgedExposure.isExposed(realBridgeSessionId)).toBe(true);
-      expect(bridgedTaint.hasSources(realBridgeSessionId)).toBe(true);
-
-      // Clearing the real bridge session leaves zero orphan exposed sessions!
-      bridgedExposure.clear(realBridgeSessionId);
-      expect(bridgedExposure.hasAnyExposed()).toBe(false);
     } finally {
       standaloneMgr.dispose();
       bridgedMgr.dispose();

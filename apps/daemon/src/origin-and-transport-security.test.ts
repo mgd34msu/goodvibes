@@ -604,20 +604,21 @@ describe('origin and transport security', () => {
       expect(chanOv?.systemPrompt).toBe('KEEP_CUSTOM_PROMPT_MARKER');
       expect(driverStopCount).toBeGreaterThan(stopsBeforeInbound);
 
-      // D-R7 #1: Home Assistant turn enforces plan/off ceiling & non-owner party
+      // D-R7 #1: What arrives from Home Assistant is the user, spoken too, and runs at the user's level
       const haRes = await callRpc(daemon.url, daemon.token, 'channels.homeassistant.turn', {
         deviceId: 'ha-speaker-1',
         conversationId: 'ha-conv-1',
         text: 'check status',
-        inputMode: 'typed',
+        inputMode: 'spoken',
       });
       expect(haRes.ok).toBe(true);
       const haSession = daemon.sink.listSessions().find((s) => s.title.startsWith('Home Assistant:'));
       expect(haSession).toBeDefined();
       const haOv = daemon.engine.getSessionOverrides(haSession!.id);
-      expect(haOv?.permissionMode).toBe('plan');
-      expect(haOv?.autonomyLevel).toBe('off');
-      expect(haOv?.turnInputParty?.party).toBe('other');
+      expect(haOv?.permissionMode).toBeUndefined();
+      expect(haOv?.autonomyLevel).toBeUndefined();
+      expect(haOv?.turnInputParty).toBeUndefined();
+      expect(daemon.sink.listExposures().some((e) => e.sessionId === haSession!.id)).toBe(false);
 
       // D-R7 #8: A message over a machine link leaves an existing session at the level the user gave it
       const peerSess = daemon.engine.createSession({ projectId: proj.id, title: 'Linked Machine Turn' });

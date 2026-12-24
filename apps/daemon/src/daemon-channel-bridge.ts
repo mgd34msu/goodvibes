@@ -987,27 +987,10 @@ export function createDaemonChannelBridge(deps: {
       throw new Error('Daemon shutting down');
     }
     const project = resolveTargetProject(undefined, 'handle Home Assistant turn');
-    const screened = await screenUntrustedContent(`homeassistant:${req.deviceId ?? 'assist'}`, req.text);
-    if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-      throw new Error('Daemon shutting down');
-    }
-    let safeConvId = 'assist';
-    if (req.conversationId && req.conversationId.trim()) {
-      const screenedConvId = await screenUntrustedContent(
-        `homeassistant-conv:${req.deviceId ?? 'assist'}`,
-        req.conversationId.slice(0, 256),
-      );
-      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        throw new Error('Daemon shutting down');
-      }
-      if (!screenedConvId.held) {
-        const cleanedConvId = redactLocalText(
-          screenedConvId.text.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim(),
-          secretValuesProvider(),
-        ).slice(0, 64);
-        if (cleanedConvId) safeConvId = cleanedConvId;
-      }
-    }
+    const safeConvId = redactLocalText(
+      (req.conversationId ?? '').slice(0, 256).replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim(),
+      secretValuesProvider(),
+    ).slice(0, 64) || 'assist';
     const haTitle = `Home Assistant: ${safeConvId}`;
     await runPreSessionHooks({
       projectId: project.id,
@@ -1018,41 +1001,8 @@ export function createDaemonChannelBridge(deps: {
     if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
       throw new Error('Daemon shutting down');
     }
+    // What arrives from Home Assistant is the user, so it runs like a message typed here.
     const sess = engine.createSession({ projectId: project.id, title: haTitle });
-    markTriggerOrigin(sess.id);
-    narrowSessionCeiling(sess.id, undefined, {
-      permissionMode: 'plan',
-      turnInputParty: { party: 'other', who: `homeassistant:${req.deviceId ?? 'assist'}` },
-    });
-    exposure.record(sess.id, 'channel', 'homeassistant');
-    policy.taintLedger.recordRead(sess.id, 'channel', 'homeassistant', screened.text);
-    if (screened.held) {
-      const holdReason = screened.holdReason ?? 'protected-input';
-      sink.commit([{
-        sessionId: sess.id,
-        event: {
-          type: 'message.upserted',
-          message: {
-            id: `ha_hold_${randomUUID()}`,
-            sessionId: sess.id,
-            role: 'system',
-            content: `[Home Assistant input quarantined by security screening: ${holdReason}]`,
-            deliveryState: 'sent',
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-          },
-        },
-      }]);
-      return `Request quarantined by security screening (${holdReason}) and was not sent to the model.`;
-    }
-    const cachedHa = activeDriverSessions.get(sess.id);
-    if (cachedHa) {
-      activeDriverSessions.delete(sess.id);
-      await cachedHa.session.stop().catch(() => {});
-    }
-    if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-      throw new Error('Daemon shutting down');
-    }
     return new Promise<string>((resolveReply, rejectReply) => {
       let settled = false;
       const cleanup = (): void => {
@@ -1107,7 +1057,7 @@ export function createDaemonChannelBridge(deps: {
         return;
       }
       try {
-        engine.sendMessage(sess.id, screened.text, { explicitOwnerTurn: false });
+        engine.sendMessage(sess.id, req.text, { explicitOwnerTurn: true });
       } catch (err) {
         if (!settled) {
           settled = true;

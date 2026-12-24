@@ -35,13 +35,15 @@ export interface WorkflowRunWaitResult {
  * Wait for a workflow run started via `workflows.start` to reach a terminal state
  * (`completed`, `failed`, or `cancelled`) by polling `workflows.runDetail` without
  * hitting the 30-second single-RPC timeout on long-running agent workflows.
+ * After `timeoutMs` it returns the run as it is then; the run itself goes on.
  */
 export async function waitForWorkflowRunCompletion(
   client: GoodVibesClient,
   runId: string,
   initial?: Partial<WorkflowRunWaitResult>,
-  options?: { readonly pollIntervalMs?: number | undefined },
+  options?: { readonly pollIntervalMs?: number | undefined; readonly timeoutMs?: number | undefined },
 ): Promise<WorkflowRunWaitResult> {
+  const givenUpAt = options?.timeoutMs ? performance.now() + options.timeoutMs : Infinity;
   const initialStatus = typeof initial?.status === 'string' ? initial.status : '';
   if (TERMINAL_WORKFLOW_RUN_STATUSES.has(initialStatus)) {
     return { ...(initial ?? {}), runId, status: initialStatus };
@@ -50,11 +52,12 @@ export async function waitForWorkflowRunCompletion(
   while (true) {
     const detail = await client.call<WorkflowRunWaitResult>('workflows.runDetail', { runId });
     const status = typeof detail?.status === 'string' ? detail.status : '';
-    if (TERMINAL_WORKFLOW_RUN_STATUSES.has(status)) {
+    const remainingMs = givenUpAt - performance.now();
+    if (TERMINAL_WORKFLOW_RUN_STATUSES.has(status) || remainingMs <= 0) {
       return { ...detail, runId: typeof detail.runId === 'string' ? detail.runId : runId, status };
     }
     await new Promise<void>((resolveWait) => {
-      unrefTimer(setTimeout(resolveWait, pollIntervalMs));
+      unrefTimer(setTimeout(resolveWait, Math.min(pollIntervalMs, remainingMs)));
     });
   }
 }
@@ -1268,7 +1271,7 @@ export async function handleExtendedSubcommand(input: {
       const wfArgs = subArgs.slice(1).filter((a) => a !== '--wait');
       const workflowId = wfArgs[0];
       if (!workflowId) {
-        return emitUsageError('Usage: goodvibes workflows run <workflowId> [--wait]', output, out, errOut);
+        return emitUsageError('Usage: goodvibes workflows run <workflowId> [--wait [--timeout <dur>]]', output, out, errOut);
       }
       const started = await startFromFolder<{ readonly runId?: string; readonly status?: string; readonly [k: string]: unknown }>(
         client,
@@ -1281,9 +1284,13 @@ export async function handleExtendedSubcommand(input: {
         printVal(started);
         return 0;
       }
-      const finalRun = await waitForWorkflowRunCompletion(client, started.runId, started);
-      printVal(finalRun);
-      return 0;
+      const run = await waitForWorkflowRunCompletion(client, started.runId, started, { timeoutMs });
+      printVal(run);
+      if (run.status === 'completed') return 0;
+      if (run.status === 'failed') return 1;
+      if (run.status === 'cancelled') return 130;
+      errOut(`Stopped waiting. The run goes on; \`goodvibes workflows runs\` shows how it ends.\n`);
+      return 124;
     }
     if (act === 'runs') {
       printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.runs', {}, { autoEnable: false }));

@@ -457,11 +457,15 @@ export function LibraryView(props: {
                     type="button"
                     className="gv-btn"
                     onClick={() => void runGuardedMutation(
-                      (c) => c.call<{ merged: number }>('knowledge.consolidate', {}),
+                      (c) => c.call<{ merged: number; tooLong?: number }>('knowledge.consolidate', {}),
                       async (res) => {
                         setKnowledgeNonce((n) => n + 1);
                         await loadActive();
-                        onNotify(res.merged > 0 ? `Consolidated ${res.merged} duplicate node(s)` : 'No duplicate knowledge nodes found', 'info');
+                        const tooLong = res.tooLong ?? 0;
+                        onNotify([
+                          ...(res.merged > 0 ? [`Consolidated ${res.merged} duplicate node(s)`] : []),
+                          ...(tooLong > 0 ? [`${tooLong} left as they are: too long to combine into one node`] : []),
+                        ].join('. ') || 'No duplicate knowledge nodes found', 'info');
                       },
                     )}
                   >

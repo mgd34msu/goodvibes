@@ -1641,10 +1641,11 @@ export class KnowledgeGraphStore {
     tx();
   }
 
+  /** Combine notes with the same title. `tooLong` counts those left as they are because one note cannot hold all their text. */
   consolidate(
     space?: string,
     opts?: { readonly excludeBrowserHistory?: boolean | undefined },
-  ): { readonly merged: number } {
+  ): { readonly merged: number; readonly tooLong: number } {
     const normalizedSpace = space?.trim() || undefined;
     const excludeBrowserHistory = Boolean(opts?.excludeBrowserHistory);
     const isBrowserHistoryName = (sp: string): boolean => {
@@ -1669,8 +1670,10 @@ export class KnowledgeGraphStore {
             ).all();
 
       const all: KnowledgeNode[] = rows.map(rowToKnowledgeNode);
-      const byKey = new Map<string, KnowledgeNode>();
-      let count = 0;
+      const byKey = new Map<string, KnowledgeNode[]>();
+      const extraSecrets = this.getExtraSecrets?.();
+      let merged = 0;
+      let tooLong = 0;
       for (const n of all) {
         // Never merge nodes across trust tiers (trusted owner vs non-owner/untrusted), so an
         // untrusted or paired-device node can never overtake, delete, overwrite, or taint a trusted owner node.
@@ -1678,11 +1681,27 @@ export class KnowledgeGraphStore {
           ? 'untrusted'
           : 'owner';
         const key = `${n.space}::${trustTier}::${n.title.trim().toLowerCase()}`;
-        const prev = byKey.get(key);
-        if (!prev) {
-          byKey.set(key, n);
+        const kept = byKey.get(key);
+        if (!kept) {
+          byKey.set(key, [n]);
+          continue;
+        }
+        // Combine only where all of both texts fits into one note; otherwise the note stays as it is.
+        let into = -1;
+        let combinedBody = '';
+        for (let i = 0; i < kept.length && into < 0; i += 1) {
+          const { body } = kept[i]!;
+          combinedBody = body.includes(n.body) ? body : `${body}\n\n---\n${n.body}`;
+          if (combinedBody.length > MAX_KNOWLEDGE_BODY_CHARS) continue;
+          // What is stored is the text with secrets hidden, and that can be longer
+          combinedBody = redactLocalText(combinedBody, extraSecrets);
+          if (combinedBody.length <= MAX_KNOWLEDGE_BODY_CHARS) into = i;
+        }
+        if (into < 0) {
+          kept.push(n);
+          tooLong += 1;
         } else {
-          const combinedBody = prev.body.includes(n.body) ? prev.body : `${prev.body}\n\n---\n${n.body}`;
+          const prev = kept[into]!;
           const mergedWrittenBy = (prev.writtenBy && prev.writtenBy !== 'owner')
             ? prev.writtenBy
             : (n.writtenBy && n.writtenBy !== 'owner')
@@ -1696,26 +1715,26 @@ export class KnowledgeGraphStore {
             sourceUri: prev.sourceUri,
             ...(mergedWrittenBy !== undefined ? { writtenBy: mergedWrittenBy } : {}),
           });
-          byKey.set(key, updated);
+          kept[into] = updated;
           this.repointEdgesInTx(n.id, updated.id);
           this.db.query('UPDATE mod_knowledge_aliases SET canonical_node_id = ? WHERE canonical_node_id = ?').run(updated.id, n.id);
           this.db.query('DELETE FROM mod_knowledge_vectors WHERE node_id = ?').run(n.id);
           this.db.query('DELETE FROM mod_knowledge_edges WHERE from_id = ? OR to_id = ?').run(n.id, n.id);
           this.db.query('DELETE FROM mod_knowledge_nodes WHERE id = ?').run(n.id);
           deletedIds.push(n.id);
-          count += 1;
+          merged += 1;
         }
       }
-      return count;
+      return { merged, tooLong };
     });
-    const merged = runTx.immediate();
+    const result = runTx.immediate();
 
     if (this.vec0Available && deletedIds.length > 0) {
       for (const id of deletedIds) {
         try { this.db.query('DELETE FROM mod_knowledge_vec0 WHERE node_id = ?').run(id); } catch { /* ignore */ }
       }
     }
-    return { merged };
+    return result;
   }
 
   deleteNode(id: string): boolean {
@@ -2087,7 +2106,7 @@ export function createKnowledgeModule(
       ctx.registerRpc({
         method: 'knowledge.consolidate',
         riskClass: 'write',
-        description: 'Deduplicate/consolidate duplicate titles within a knowledge space',
+        description: 'Combine notes with the same title; notes whose text would not fit into one stay as they are',
         inputSchema: z.object({ space: z.string().optional() }).optional(),
         handler: async (p) => {
           assertNotDeviceBrowserHistorySpace('knowledge.consolidate', p?.space);

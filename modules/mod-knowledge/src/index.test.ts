@@ -44,6 +44,14 @@ describe('mod-knowledge', () => {
       // Each title still finds its own note again
       expect(titles.map((title) => store.upsertNode({ title, body: `more about ${title}` }).id)).toEqual(ids);
       expect(ids.map((id) => store.getNode(id)?.node.body)).toEqual(titles.map((title) => `more about ${title}`));
+
+      // Two notes with one title that don't fit into one note both stay whole; the short one is still combined
+      const long = (letter: string) => `${letter.repeat(39_000)} end of ${letter}`;
+      const [a, b, c] = ['a', 'b', 'c'].map((slug) =>
+        store.upsertNode({ space: 'trips', slug, title: 'Trip', body: slug === 'c' ? 'short' : long(slug) }).id);
+      expect(store.consolidate('trips')).toEqual({ merged: 1, tooLong: 1 });
+      const bodies = [a, b, c].map((id) => store.getNode(id!)?.node.body ?? '').join('\n');
+      for (const text of ['end of a', 'end of b', 'short']) expect(bodies).toContain(text);
     } finally {
       db.close();
     }

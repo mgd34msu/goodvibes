@@ -37,6 +37,7 @@ import {
   resolveContainedCaldavResourceUrl,
   type RsvpStatus,
 } from './caldav.ts';
+import { createIcsTimeReader } from './ics-times.ts';
 import {
   isValidCalendarDate,
   isValidIanaTimeZone,
@@ -45,6 +46,7 @@ import {
   utcToZonedWallClock,
   zonedWallClockToUtcMs,
 } from './timezone.ts';
+import { systemTimeZone } from './zone-names.ts';
 
 export * from './accounts.ts';
 export * from './caldav.ts';
@@ -281,8 +283,16 @@ export function msgraphEventId(calendarId: string, remoteEventId: string, accoun
   return `msgraph_${scope}_${remoteEventId}`;
 }
 
-export function parseIcsEvents(icsText: string, calendarId = 'imported', accountId?: string): Array<{
+/** A date or time as it stands in the file, before its zone is worked out. */
+interface RawIcsTime {
+  readonly value: string;
+  readonly tzid: string | undefined;
+}
+
+export interface ParsedIcsEvent {
   readonly id?: string | undefined;
+  /** The id 4.3.0 gave a moved date when it read the file's times as UTC. */
+  readonly formerId?: string | undefined;
   readonly calendarId: string;
   readonly title: string;
   readonly startIso: string;
@@ -297,26 +307,19 @@ export function parseIcsEvents(icsText: string, calendarId = 'imported', account
   readonly organizer?: string | undefined;
   readonly attendees?: readonly CalendarAttendee[] | undefined;
   readonly remoteUid?: string | undefined;
-}> {
+}
+
+/** `localTimeZone` is the clock for times the file gives without a zone (default: this computer's). */
+export function parseIcsEvents(
+  icsText: string,
+  calendarId = 'imported',
+  accountId?: string,
+  localTimeZone?: string,
+): ParsedIcsEvent[] {
   const unfolded = icsText.replace(/\r?\n[ \t]/g, '');
   const lines = unfolded.split(/\r?\n/);
-  const events: Array<{
-    readonly id?: string | undefined;
-    readonly calendarId: string;
-    readonly title: string;
-    readonly startIso: string;
-    readonly endIso: string;
-    readonly timeZone?: string | undefined;
-    readonly location?: string | undefined;
-    readonly notes?: string | undefined;
-    readonly rrule?: string | undefined;
-    readonly exdates?: readonly string[] | undefined;
-    readonly rdates?: readonly string[] | undefined;
-    readonly recurrenceId?: string | undefined;
-    readonly organizer?: string | undefined;
-    readonly attendees?: readonly CalendarAttendee[] | undefined;
-    readonly remoteUid?: string | undefined;
-  }> = [];
+  const times = createIcsTimeReader(lines, localTimeZone);
+  const events: ParsedIcsEvent[] = [];
 
   let inEvent = false;
   let childDepth = 0;
@@ -330,9 +333,9 @@ export function parseIcsEvents(icsText: string, calendarId = 'imported', account
   let location = '';
   let description = '';
   let rrule = '';
-  let exdates: string[] = [];
-  let rdates: string[] = [];
-  let recurrenceId: string | undefined;
+  let exdatesRaw: RawIcsTime[] = [];
+  let rdatesRaw: RawIcsTime[] = [];
+  let recurrenceRaw: RawIcsTime | undefined;
   let organizer: string | undefined;
   let attendees: CalendarAttendee[] = [];
 
@@ -345,19 +348,26 @@ export function parseIcsEvents(icsText: string, calendarId = 'imported', account
       inEvent = true;
       childDepth = 0;
       uid = ''; summary = ''; dtStartRaw = ''; dtStartTzid = undefined; dtEndRaw = ''; dtEndTzid = undefined; durationRaw = '';
-      location = ''; description = ''; rrule = ''; exdates = []; rdates = [];
-      recurrenceId = undefined; organizer = undefined; attendees = [];
+      location = ''; description = ''; rrule = ''; exdatesRaw = []; rdatesRaw = [];
+      recurrenceRaw = undefined; organizer = undefined; attendees = [];
       continue;
     }
     if (/^END:VEVENT$/i.test(line)) {
       inEvent = false;
       childDepth = 0;
-      const startParsed = parseIcsZonedDateTime(dtStartRaw, dtStartTzid);
+      const startParsed = times.read(dtStartRaw, dtStartTzid);
       const trimmedSummary = unescapeIcs(summary).trim();
       if (trimmedSummary && startParsed) {
         const startMs = Date.parse(startParsed.iso);
         if (Number.isNaN(startMs)) continue;
-        const endParsed = parseIcsZonedDateTime(dtEndRaw, dtEndTzid ?? dtStartTzid);
+        const endParsed = times.read(dtEndRaw, dtEndTzid ?? dtStartTzid);
+        const listed = (raw: readonly RawIcsTime[]): string[] =>
+          raw.map((r) => times.readListedDate(r.value, r.tzid, startParsed)?.iso).filter((iso): iso is string => iso !== undefined);
+        const exdates = listed(exdatesRaw);
+        const rdates = listed(rdatesRaw);
+        const recurrenceId = recurrenceRaw
+          ? times.readRecurrenceId(recurrenceRaw.value, recurrenceRaw.tzid, startParsed)?.iso
+          : undefined;
         let durationMs: number | undefined;
         if (!endParsed && durationRaw) {
           try {
@@ -391,9 +401,12 @@ export function parseIcsEvents(icsText: string, calendarId = 'imported', account
         const safeRrule = rrule && rrule.length <= MAX_RRULE_LENGTH && !/[\r\n\0]/.test(rrule) && hasValidRruleInterval(rrule) ? rrule : '';
         const baseId = uid ? icsEventId(calendarId, uid, accountId) : undefined;
         const id = baseId && recurrenceId ? `${baseId}@${Date.parse(recurrenceId)}` : baseId;
+        const recurrenceAsUtc = recurrenceRaw ? parseIcsZonedDateTime(recurrenceRaw.value, recurrenceRaw.tzid)?.iso : undefined;
+        const formerId = baseId && recurrenceAsUtc ? `${baseId}@${Date.parse(recurrenceAsUtc)}` : undefined;
         if (events.length >= MAX_IMPORT_ICS_EVENTS) break;
         events.push({
           ...(id ? { id } : {}),
+          ...(formerId && formerId !== id ? { formerId } : {}),
           calendarId,
           title: trimmedSummary,
           startIso: startParsed.iso,
@@ -434,20 +447,11 @@ export function parseIcsEvents(icsText: string, calendarId = 'imported', account
     else if (name === 'LOCATION') location = val;
     else if (name === 'DESCRIPTION') description = val;
     else if (name === 'RRULE') rrule = val;
-    else if (name === 'EXDATE') {
-      for (const item of val.split(',')) {
-        const p = parseIcsZonedDateTime(item, params['TZID']);
-        if (p) exdates.push(p.iso);
-      }
-    } else if (name === 'RDATE') {
-      for (const item of val.split(',')) {
-        const p = parseIcsZonedDateTime(item, params['TZID']);
-        if (p) rdates.push(p.iso);
-      }
-    } else if (name === 'RECURRENCE-ID') {
-      const p = parseIcsZonedDateTime(val, params['TZID']);
-      if (p) recurrenceId = p.iso;
-    } else if (name === 'ORGANIZER') {
+    // These are read at the end of the event: what they mean depends on its DTSTART, which may come after them.
+    else if (name === 'EXDATE') exdatesRaw.push(...val.split(',').map((value) => ({ value, tzid: params['TZID'] })));
+    else if (name === 'RDATE') rdatesRaw.push(...val.split(',').map((value) => ({ value, tzid: params['TZID'] })));
+    else if (name === 'RECURRENCE-ID') recurrenceRaw = { value: val, tzid: params['TZID'] };
+    else if (name === 'ORGANIZER') {
       organizer = val.replace(/^mailto:/i, '').trim();
     } else if (name === 'ATTENDEE') {
       const email = val.replace(/^mailto:/i, '').trim();
@@ -976,10 +980,12 @@ export function removeRecurrenceOverrideFromIcs(
   icsData: string,
   targetRecurrenceIso: string,
   remoteUid?: string,
+  localTimeZone?: string,
 ): { readonly kind: 'put'; readonly icsData: string } | { readonly kind: 'delete_standalone' } | { readonly kind: 'refuse' } {
   const targetMs = Date.parse(targetRecurrenceIso);
   if (!Number.isFinite(targetMs)) return { kind: 'refuse' };
   const unfoldedLines = icsData.replace(/\r?\n[ \t]/g, '').split(/\r?\n/);
+  const times = createIcsTimeReader(unfoldedLines, localTimeZone);
 
   interface VeventBlock {
     readonly startIdx: number;
@@ -995,9 +1001,10 @@ export function removeRecurrenceOverrideFromIcs(
   let blockStart = -1;
   let childDepth = 0;
   let uid = '';
-  let recurrenceMs: number | null = null;
+  let start: RawIcsTime | undefined;
+  let recurrence: RawIcsTime | undefined;
+  let exdates: RawIcsTime[] = [];
   let hasRecurrence = false;
-  let existingExdateMs = new Set<number>();
 
   for (let i = 0; i < unfoldedLines.length; i += 1) {
     const trimmed = unfoldedLines[i]!.trim();
@@ -1007,14 +1014,24 @@ export function removeRecurrenceOverrideFromIcs(
         blockStart = i;
         childDepth = 0;
         uid = '';
-        recurrenceMs = null;
+        start = undefined;
+        recurrence = undefined;
+        exdates = [];
         hasRecurrence = false;
-        existingExdateMs = new Set<number>();
       }
       continue;
     }
     if (/^END:VEVENT$/i.test(trimmed)) {
-      blocks.push({ startIdx: blockStart, endIdx: i, uid, recurrenceMs, hasRecurrence, existingExdateMs });
+      const startTime = start ? times.read(start.value, start.tzid) : null;
+      const recurrenceTime = recurrence ? times.readRecurrenceId(recurrence.value, recurrence.tzid, startTime) : null;
+      blocks.push({
+        startIdx: blockStart,
+        endIdx: i,
+        uid,
+        recurrenceMs: recurrenceTime ? Date.parse(recurrenceTime.iso) : null,
+        hasRecurrence,
+        existingExdateMs: new Set(exdates.map((ex) => Date.parse(times.readListedDate(ex.value, ex.tzid, startTime)?.iso ?? ''))),
+      });
       inEvent = false;
       blockStart = -1;
       childDepth = 0;
@@ -1035,21 +1052,9 @@ export function removeRecurrenceOverrideFromIcs(
     const val = unfoldedLines[i]!.slice(colon + 1);
     if (name === 'UID') uid = val.trim();
     else if (name === 'RRULE' || name === 'RDATE') hasRecurrence = true;
-    else if (name === 'RECURRENCE-ID') {
-      const p = parseIcsZonedDateTime(val, params['TZID']);
-      if (p) {
-        const ms = Date.parse(p.iso);
-        if (Number.isFinite(ms)) recurrenceMs = ms;
-      }
-    } else if (name === 'EXDATE') {
-      for (const item of val.split(',')) {
-        const p = parseIcsZonedDateTime(item, params['TZID']);
-        if (p) {
-          const ms = Date.parse(p.iso);
-          if (Number.isFinite(ms)) existingExdateMs.add(ms);
-        }
-      }
-    }
+    else if (name === 'DTSTART') start = { value: val, tzid: params['TZID'] };
+    else if (name === 'RECURRENCE-ID') recurrence = { value: val, tzid: params['TZID'] };
+    else if (name === 'EXDATE') exdates.push(...val.split(',').map((value) => ({ value, tzid: params['TZID'] })));
   }
 
   if (blocks.length === 0) return { kind: 'refuse' };
@@ -1126,6 +1131,7 @@ export class CalendarStore {
       readonly taintLedger?: UntrustedContentLedger | undefined;
       readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
       readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
+      readonly getTimeZone?: (() => string | undefined) | undefined;
     },
   ) {
     runSchemaMigrations(this.db, 'mod-calendar', MOD_CALENDAR_MIGRATIONS, {
@@ -1287,6 +1293,12 @@ export class CalendarStore {
 
   private extraSecrets(): readonly string[] | undefined {
     return this.options?.getExtraSecrets?.();
+  }
+
+  /** The owner's time zone: the one in their profile, else that of this computer. */
+  localTimeZone(): string {
+    const zone = this.options?.getTimeZone?.()?.trim();
+    return zone && isValidIanaTimeZone(zone) ? zone : systemTimeZone();
   }
 
   private mapRow(r: {
@@ -1752,6 +1764,7 @@ export class CalendarStore {
         const ics = patchAttendeePartstatInIcs(baseIcs, safeEmail, status, {
           ...(existing.recurrenceId !== undefined ? { recurrenceId: existing.recurrenceId } : {}),
           ...(existing.remoteUid !== undefined ? { remoteUid: existing.remoteUid } : {}),
+          localTimeZone: this.localTimeZone(),
           fold: true,
         });
         const putRes = await putCaldavEvent(
@@ -1794,15 +1807,18 @@ export class CalendarStore {
     return finalRecord;
   }
 
-  importIcs(icsText: string, calendarId = 'imported', untrustedExternal = false): { readonly imported: number } {
+  /** `timeZone` is the clock for times the file gives without a zone (default: the owner's). */
+  importIcs(icsText: string, calendarId = 'imported', untrustedExternal = false, timeZone?: string): { readonly imported: number } {
     if (Buffer.byteLength(icsText, 'utf8') > MAX_ICS_BYTES) {
       throw new Error(`ICS payload exceeds maximum allowed size (${MAX_ICS_BYTES} bytes)`);
     }
-    const parsed = parseIcsEvents(icsText, calendarId).slice(0, MAX_IMPORT_ICS_EVENTS);
+    const parsed = parseIcsEvents(icsText, calendarId, undefined, timeZone ?? this.localTimeZone());
     let imported = 0;
     for (const ev of parsed) {
       try {
         this.upsert({ ...ev, untrustedExternal });
+        // The same moved date as 4.3.0 stored it, for a time it did not work out: without this it would show twice.
+        if (ev.formerId) this.db.query('DELETE FROM mod_calendar_events WHERE id = ? AND untrusted_external = 1').run(ev.formerId);
         imported += 1;
       } catch {
         // Isolate malformed VEVENT (e.g. invalid RRULE/control characters/ownership collision)
@@ -2165,7 +2181,7 @@ export class CalendarStore {
       } catch {
         continue;
       }
-      const parsed = parseIcsEvents(res.icsData, input.calendarId ?? 'caldav', acc?.id);
+      const parsed = parseIcsEvents(res.icsData, input.calendarId ?? 'caldav', acc?.id, this.localTimeZone());
       for (const ev of parsed) {
         try {
           this.upsert({
@@ -2396,7 +2412,7 @@ export class CalendarStore {
           }
           this.assertNotDisposed();
           if (remote !== null) {
-            const patch = removeRecurrenceOverrideFromIcs(remote.icsData, existing.recurrenceId, existing.remoteUid);
+            const patch = removeRecurrenceOverrideFromIcs(remote.icsData, existing.recurrenceId, existing.remoteUid, this.localTimeZone());
             if (patch.kind === 'put') {
               const putRes = await putCaldavEvent(
                 caldavCfg,
@@ -2528,6 +2544,8 @@ export function createCalendarModule(
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
     readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
+    /** The owner's time zone, when their profile names one. */
+    readonly getTimeZone?: (() => string | undefined) | undefined;
   },
 ): GoodVibesModule {
   let store: CalendarStore | null = null;
@@ -2660,10 +2678,14 @@ export function createCalendarModule(
         method: 'calendar.importIcs',
         riskClass: 'admin',
         description: 'Import RFC 5545 iCalendar (.ics) events into the local store (always marks untrustedExternal=true for prompt-injection defense)',
-        inputSchema: z.object({ ics: z.string().min(1).max(MAX_ICS_BYTES), calendarId: z.string().optional() }),
+        inputSchema: z.object({
+          ics: z.string().min(1).max(MAX_ICS_BYTES),
+          calendarId: z.string().optional(),
+          timeZone: z.string().optional(),
+        }),
         handler: async (p) => {
           assertOwnerSession('calendar.importIcs');
-          return requireStore().importIcs(p.ics, p.calendarId ?? 'imported', true);
+          return requireStore().importIcs(p.ics, p.calendarId ?? 'imported', true, p.timeZone);
         },
       });
       ctx.registerRpc({

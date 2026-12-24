@@ -786,6 +786,8 @@ export function PersonalView(props: {
                       (c) => c.call<{ imported?: number }>('calendar.importIcs', {
                         ics: icsPayload,
                         ...(calendarId ? { calendarId } : {}),
+                        // The file may give times without a zone: they are on the clock of the person reading this page.
+                        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
                       }),
                       async (res) => {
                         setCalImportIcs('');

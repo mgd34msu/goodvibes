@@ -724,6 +724,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
       expect(importCall?.params).toEqual({
         ics: icsSample,
         calendarId: 'team-cal',
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       });
       expect(rangeFetches).toBe(4);
       expect(doc.body.textContent).toContain('Imported Summit');

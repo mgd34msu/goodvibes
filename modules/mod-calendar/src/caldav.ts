@@ -9,7 +9,7 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
-import { parseIcsZonedDateTime } from './timezone.ts';
+import { createIcsTimeReader } from './ics-times.ts';
 
 /**
  * Full CalDAV gateway (RFC 4791 / WebDAV RFC 4918) lifted from v3 `platform/calendar/caldav.ts`:
@@ -771,6 +771,7 @@ export function patchAttendeePartstatInIcs(
   options?: {
     readonly recurrenceId?: string | undefined;
     readonly remoteUid?: string | undefined;
+    readonly localTimeZone?: string | undefined;
     readonly fold?: boolean | undefined;
   },
 ): string {
@@ -778,6 +779,7 @@ export function patchAttendeePartstatInIcs(
   const escapedTarget = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const exactMailtoRe = new RegExp(`^:mailto:${escapedTarget}(?:$|\\s)`, 'i');
   const lines = icsData.replace(/\r?\n[ \t]/g, '').split(/\r?\n/);
+  const times = createIcsTimeReader(lines, options?.localTimeZone);
 
   interface VeventBlock {
     readonly startIdx: number;
@@ -791,7 +793,8 @@ export function patchAttendeePartstatInIcs(
   let blockStart = -1;
   let childDepth = 0;
   let blockUid = '';
-  let blockRecurrenceMs: number | null = null;
+  let blockDtStart: { readonly value: string; readonly tzid: string | undefined } | undefined;
+  let blockRecurrence: { readonly value: string; readonly tzid: string | undefined } | undefined;
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
@@ -802,12 +805,25 @@ export function patchAttendeePartstatInIcs(
         blockStart = i;
         childDepth = 0;
         blockUid = '';
-        blockRecurrenceMs = null;
+        blockDtStart = undefined;
+        blockRecurrence = undefined;
       }
       continue;
     }
     if (/^END:VEVENT$/i.test(trimmed)) {
-      blocks.push({ startIdx: blockStart, endIdx: i, uid: blockUid, recurrenceMs: blockRecurrenceMs });
+      const recurrence = blockRecurrence
+        ? times.readRecurrenceId(
+            blockRecurrence.value,
+            blockRecurrence.tzid,
+            blockDtStart ? times.read(blockDtStart.value, blockDtStart.tzid) : null,
+          )
+        : null;
+      blocks.push({
+        startIdx: blockStart,
+        endIdx: i,
+        uid: blockUid,
+        recurrenceMs: recurrence ? Date.parse(recurrence.iso) : null,
+      });
       inEvent = false;
       blockStart = -1;
       childDepth = 0;
@@ -828,12 +844,10 @@ export function patchAttendeePartstatInIcs(
     const val = line.slice(colon + 1);
     if (name === 'UID') {
       blockUid = val.trim();
+    } else if (name === 'DTSTART') {
+      blockDtStart = { value: val, tzid };
     } else if (name === 'RECURRENCE-ID') {
-      const parsed = parseIcsZonedDateTime(val, tzid);
-      if (parsed) {
-        const ms = Date.parse(parsed.iso);
-        if (Number.isFinite(ms)) blockRecurrenceMs = ms;
-      }
+      blockRecurrence = { value: val, tzid };
     }
   }
 

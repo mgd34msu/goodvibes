@@ -1184,6 +1184,7 @@ export function createDefaultOptInCatalog(deps: {
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
+        getTimeZone: deps.getTimeZone,
       }));
     }),
     entry('mod-voice', async () => {

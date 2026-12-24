@@ -11,6 +11,7 @@ import {
   inspectWorktreeSafety,
   mergeWorktreeBranch,
   pruneOrphanManagedWorktrees,
+  removeManagedWorktree,
   resolveCheckpointFolders,
   resolveGitRepoRoot,
   resolveSessionGitFolders,
@@ -111,8 +112,11 @@ describe('resolveGitRepoRoot & inspectWorktreeSafety', () => {
       expect(cleanReport.dirtyFilesCount).toBe(0);
       expect(cleanReport.unmergedCommitsCount).toBe(0);
 
-      // 2. Untracked file makes it unsafe
+      // 2. Untracked file makes it unsafe, also when Git is set to leave untracked files out of its status
+      await runContained(['git', 'config', 'status.showUntrackedFiles', 'no'], { cwd: repo, workspaceRoot: repo });
       writeFileSync(join(wtPath, 'draft.txt'), 'uncommitted work\n', 'utf8');
+      await expect(removeManagedWorktree(repo, wtPath)).rejects.toThrow('untracked files');
+      expect(existsSync(join(wtPath, 'draft.txt'))).toBe(true);
       const dirtyReport = await inspectWorktreeSafety(repo, wtPath, 'gv/subagent-safety-1');
       expect(dirtyReport.safeToDelete).toBe(false);
       expect(dirtyReport.dirty).toBe(true);

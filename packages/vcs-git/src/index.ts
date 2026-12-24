@@ -857,6 +857,9 @@ export async function resolveGitRepoRoot(
   }
 }
 
+/** Before a worktree is deleted its new files count, also when the user's Git is set to leave them out of `git status`. */
+const COUNT_NEW_FILES = ['-c', 'status.showUntrackedFiles=normal'] as const;
+
 function countPorcelainZEntries(stdout: string): number {
   let count = 0;
   const entries = stdout.split('\0');
@@ -930,7 +933,7 @@ export async function inspectWorktreeSafety(
     const [statusRes, symBranchRes, wtHeadRes] = await Promise.all([
       git(
         safeWorktreePath,
-        ['-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '-z'],
+        [...COUNT_NEW_FILES, '-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '-z'],
         { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES },
       ),
       git(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], c),
@@ -1301,7 +1304,7 @@ export async function removeWorktree(
     if (!force && existsSync(target)) {
       const statusRes = await git(
         target,
-        ['-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '-z'],
+        [...COUNT_NEW_FILES, '-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '-z'],
         { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES },
       );
       if (!statusRes.ok || statusRes.truncated) {
@@ -1318,7 +1321,7 @@ export async function removeWorktree(
     }
     return;
   }
-  const args = ['worktree', 'remove'];
+  const args = [...COUNT_NEW_FILES, 'worktree', 'remove'];
   if (force) args.push('--force');
   args.push('--', target);
   const res = await git(

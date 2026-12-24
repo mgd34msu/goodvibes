@@ -108,15 +108,18 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.list',
         riskClass: 'admin',
-        description: 'List email messages by folder (taints session on exposure to received mail)',
+        description: 'List email messages by folder (taints session on exposure to received mail); previewChars gives only the start of each text',
         inputSchema: z.object({
           folder: z.enum(EMAIL_FOLDERS).optional(),
           limit: z.number().int().positive().max(200).optional(),
+          previewChars: z.number().int().nonnegative().optional(),
           sessionId: z.string().trim().min(1).optional(),
         }).optional(),
         handler: async (p) => {
           const sessionId = assertOwnerSession('email.list', p?.sessionId);
-          return { messages: getService().list(p?.folder, p?.limit ?? 50, sessionId) };
+          const messages = getService().list(p?.folder, p?.limit ?? 50, sessionId);
+          const chars = p?.previewChars;
+          return { messages: chars === undefined ? messages : messages.map((m) => ({ ...m, body: m.body.slice(0, chars) })) };
         },
       });
       ctx.registerRpc({

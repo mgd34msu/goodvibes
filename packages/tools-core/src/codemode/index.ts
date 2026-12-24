@@ -611,7 +611,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports)'),
       timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms (clamped to [1000, settings.timeoutMs])'),
       max_output_tokens: z.number().int().positive().optional().describe('Output token budget (clamped to [500, settings.maxOutputTokens])'),
-      replay_run_id: z.string().min(1).optional().describe('Optional prior codemode run ID to deterministically replay from journal'),
+      replay_run_id: z.string().optional().describe('Only to replay an earlier run: its run ID (cm_...). Omit for a new run.'),
     }),
     describeActivity(input) {
       const firstLine = redactLocalText(input.code.trim().split('\n', 1)[0] ?? 'script').slice(0, 60);
@@ -622,6 +622,8 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       if (host.settings?.enabled === false) {
         return { ok: false, output: '', error: 'codemode is disabled by settings.' };
       }
+      // Some models fill optional fields with "" or "new"; only a journal run ID asks for a replay.
+      const replayRunId = input.replay_run_id?.trim().startsWith('cm_') ? input.replay_run_id.trim() : undefined;
       const effectiveTimeout = Math.max(1_000, Math.min(maxTimeoutMs, input.timeout_ms ?? maxTimeoutMs));
       const effectiveMaxTokens = Math.max(500, Math.min(maxOutputTokensDefault, input.max_output_tokens ?? maxOutputTokensDefault));
       const maxChars = Math.max(2_000, effectiveMaxTokens * 4);
@@ -698,7 +700,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
           ...(host.journal ? {
             journal: host.journal,
             sessionId: ctx.sessionId,
-            ...(input.replay_run_id ? { replayRunId: input.replay_run_id } : {}),
+            ...(replayRunId ? { replayRunId } : {}),
             ...(ctx.exposure ? { exposure: ctx.exposure } : {}),
             ...(ctx.taintLedger ? { taintLedger: ctx.taintLedger } : {}),
             ...(ctx.secretValuesProvider ? { secretValuesProvider: ctx.secretValuesProvider } : {}),

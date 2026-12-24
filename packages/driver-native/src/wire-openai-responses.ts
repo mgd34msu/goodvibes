@@ -127,6 +127,8 @@ export async function callOpenAiResponses(
             name: t.name,
             description: t.description,
             parameters: getToolJsonSchema(t),
+            // Left out, this API makes every optional field required and the model invents values for them.
+            strict: false,
           })),
         }
       : {}),

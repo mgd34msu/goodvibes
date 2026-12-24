@@ -47,6 +47,8 @@ export interface CheckoutBrowserEngine {
       readonly cardField?: boolean | undefined;
       readonly role?: string | undefined;
       readonly inputType?: string | undefined;
+      /** Set when the control is in a frame from another site. */
+      readonly frame?: string | undefined;
     }>;
   }>;
   /**
@@ -431,7 +433,8 @@ export async function fillCard(params: {
     pinnedUrl = snap.url;
     resolvedEntries = [];
     for (const entry of entries) {
-      const matched = snap.controls.find((c) => c.selector === entry.selector || c.ref === entry.selector);
+      // The card only goes into the shop's own page: a field in a frame from another site is never a target.
+      const matched = snap.controls.find((c) => c.frame === undefined && (c.selector === entry.selector || c.ref === entry.selector));
       if (SENSITIVE_CARD_FIELDS.has(entry.fieldName)) {
         if (!matched) {
           return {

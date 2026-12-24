@@ -445,7 +445,7 @@ export function createBrowserModule(
           const p = input as { pageId: string };
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
           const snap = await resolved.ctrl.snapshotControls(p.pageId, resolved.sessionId);
-          const lines = snap.controls.map((c) => `${c.ref} [${c.role}${c.submits ? ',submit' : ''}${c.sensitive ? ',sensitive' : ''}] ${c.name || c.selector}`);
+          const lines = snap.controls.map((c) => `${c.ref} [${c.role}${c.submits ? ',submit' : ''}${c.sensitive ? ',sensitive' : ''}] ${c.name || c.selector}${c.frame ? ` (in the frame from ${c.frame})` : ''}`);
           const text = resolved.ctrl.isSecretContained(p.pageId) ? '[REDACTED_LIVE_SECRET_PAGE]' : snap.textExcerpt.trim();
           return {
             output: `# ${snap.title}\nURL: ${snap.url}\n\nControls (${snap.controls.length}):\n${lines.join('\n') || '(none)'}\n\nText:\n${text || '(none)'}`,

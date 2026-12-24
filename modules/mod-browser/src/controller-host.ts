@@ -2,14 +2,31 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import type { DnsLookupFn, ResolvedDestination } from '@goodvibes/sandbox';
 import type { CdpSessionClient } from './cdp-client.ts';
 import type { ManagedChromiumManager } from './chromium-launcher.ts';
+import type { FrameTreeNode } from './frames.ts';
 import type { CardFieldGuard, SecretFillBatchResult, SecretFillTarget } from './secret-fill.ts';
 import type { BrowserControlSnapshot, BrowserPageControlSnapshot } from './snapshot.ts';
 import type { BrowserFetchLike, BrowserPageSession } from './url-guard.ts';
+
+/** Where a control or a text sits: in a frame of the page's own process, in a frame with its own session, or both. */
+export interface FrameAddress {
+  readonly cdpSessionId?: string | undefined;
+  readonly frameId?: string | undefined;
+}
+
+/** A frame, worker or tab that Chromium attached to a page's session. */
+export interface AttachedChildTarget {
+  readonly targetId?: string | undefined;
+  readonly type?: string | undefined;
+  readonly url?: string | undefined;
+  /** Its guards are in place and it runs. */
+  readonly ready?: boolean | undefined;
+}
 
 export interface CdpTargetEntry {
   readonly targetId?: string | undefined;
   readonly cdpBaseUrl: string;
   readonly childTargetIds?: Set<string> | undefined;
+  readonly childSessions?: ReadonlyMap<string, AttachedChildTarget> | undefined;
   readonly isBrowserSession?: boolean | undefined;
   readonly ownerToken: string;
 }
@@ -26,6 +43,8 @@ export interface BrowserControllerHost {
   readonly pageCleanupCallbacks: Map<string, () => Promise<void>>;
   readonly pendingCloseCleanups: Set<Promise<void>>;
   readonly internalControlSelectors: Map<string, Map<string, string>>;
+  /** For each page, the frame of every control that is not in the page's own documents. */
+  readonly controlFrames: Map<string, Map<string, FrameAddress>>;
   readonly inFlightCdpOpens: Set<CdpSessionClient>;
   readonly rebindingBlockedHosts: Set<string>;
   readonly controlSnapshots: Map<string, BrowserPageControlSnapshot>;
@@ -69,11 +88,12 @@ export interface BrowserControllerHost {
   evaluateInIsolatedWorld(
     cdp: CdpSessionClient,
     expression: string,
-    options?: { readonly cdpSessionId?: string | undefined; readonly knownFrameId?: string | undefined },
+    options?: FrameAddress & { readonly knownFrameId?: string | undefined },
   ): Promise<{
     readonly evalRes: Record<string, unknown>;
     readonly frameUrl?: string | undefined;
     readonly frameId?: string | undefined;
+    readonly frameTree?: FrameTreeNode | undefined;
     readonly isolated: boolean;
   }>;
   getLivePageUrl(pageId: string): Promise<string | undefined>;

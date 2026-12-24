@@ -24,7 +24,8 @@ import {
   snapshotControlsInternalImpl,
   typeImpl,
 } from './controller-actions.ts';
-import type { BrowserControllerHost, CdpTargetEntry } from './controller-host.ts';
+import type { BrowserControllerHost, CdpTargetEntry, FrameAddress } from './controller-host.ts';
+import { findFrameNode, type FrameTreeNode } from './frames.ts';
 import {
   clearPagesImpl,
   closePageImpl,
@@ -76,6 +77,7 @@ export class BrowserController {
   private readonly pageCleanupCallbacks = new Map<string, () => Promise<void>>();
   private readonly pendingCloseCleanups = new Set<Promise<void>>();
   private readonly internalControlSelectors = new Map<string, Map<string, string>>();
+  private readonly controlFrames = new Map<string, Map<string, FrameAddress>>();
   private readonly inFlightCdpOpens = new Set<CdpSessionClient>();
   private readonly rebindingBlockedHosts = new Set<string>();
   private clearGen = 0;
@@ -216,7 +218,7 @@ export class BrowserController {
     const snap = this.controlSnapshots.get(pageId);
     const rawMap = this.internalControlSelectors.get(pageId);
     if (!snap || !rawMap) return selector;
-    const match = snap.controls.find((c) => c.selector === selector);
+    const match = snap.controls.find((c) => c.selector === selector && c.frame === undefined);
     if (!match) return selector;
     return rawMap.get(match.ref) ?? selector;
   }
@@ -238,17 +240,22 @@ export class BrowserController {
   private async getAuthoritativeFrameInfo(
     cdp: CdpSessionClient,
     cdpSessionId?: string,
+    childFrameId?: string,
   ): Promise<{
     readonly frameId?: string | undefined;
     readonly url?: string | undefined;
     readonly securityOrigin?: string | undefined;
+    readonly frameTree?: FrameTreeNode | undefined;
     readonly hasFrameTree: boolean;
   }> {
     let frameTreeSupported = this.cdpSupportsFrameTree.has(cdp);
     try {
       const treeRes = await cdp.send('Page.getFrameTree', {}, cdpSessionId);
-      const frameTree = treeRes['frameTree'] as { frame?: { id?: unknown; url?: unknown; securityOrigin?: unknown } } | undefined;
-      const frame = frameTree?.frame;
+      const frameTree = treeRes['frameTree'] as FrameTreeNode | undefined;
+      const frame = (childFrameId === undefined ? frameTree : findFrameNode(frameTree, childFrameId))?.frame;
+      if (childFrameId !== undefined && frameTree && !frame) {
+        throw new Error('this frame is no longer on the page; refresh snapshot.');
+      }
       if (frame && typeof frame === 'object') {
         this.cdpSupportsFrameTree.add(cdp);
         const frameId = typeof frame.id === 'string' && frame.id ? frame.id : undefined;
@@ -258,6 +265,7 @@ export class BrowserController {
           ...(frameId ? { frameId } : {}),
           ...(url !== undefined ? { url } : {}),
           ...(securityOrigin ? { securityOrigin } : {}),
+          frameTree,
           hasFrameTree: true,
         };
       }
@@ -289,14 +297,15 @@ export class BrowserController {
   private async evaluateInIsolatedWorld(
     cdp: CdpSessionClient,
     expression: string,
-    options?: { readonly cdpSessionId?: string | undefined; readonly knownFrameId?: string | undefined },
+    options?: FrameAddress & { readonly knownFrameId?: string | undefined },
   ): Promise<{
     readonly evalRes: Record<string, unknown>;
     readonly frameUrl?: string | undefined;
     readonly frameId?: string | undefined;
+    readonly frameTree?: FrameTreeNode | undefined;
     readonly isolated: boolean;
   }> {
-    const frameInfo = await this.getAuthoritativeFrameInfo(cdp, options?.cdpSessionId);
+    const frameInfo = await this.getAuthoritativeFrameInfo(cdp, options?.cdpSessionId, options?.frameId);
     const frameId = frameInfo.frameId ?? options?.knownFrameId;
     const requireIsolation = frameInfo.hasFrameTree || this.cdpSupportsFrameTree.has(cdp);
     let contextId: number | undefined;
@@ -338,6 +347,7 @@ export class BrowserController {
       evalRes,
       ...(frameInfo.url !== undefined ? { frameUrl: frameInfo.url } : {}),
       ...(frameId ? { frameId } : {}),
+      ...(frameInfo.frameTree ? { frameTree: frameInfo.frameTree } : {}),
       isolated: contextId !== undefined,
     };
   }
@@ -623,6 +633,7 @@ export class BrowserController {
       pageCleanupCallbacks: this.pageCleanupCallbacks,
       pendingCloseCleanups: this.pendingCloseCleanups,
       internalControlSelectors: this.internalControlSelectors,
+      controlFrames: this.controlFrames,
       inFlightCdpOpens: this.inFlightCdpOpens,
       rebindingBlockedHosts: this.rebindingBlockedHosts,
       controlSnapshots: this.controlSnapshots,

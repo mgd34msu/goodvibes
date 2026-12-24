@@ -7,7 +7,7 @@ import {
   readBoundedTextStream,
 } from '@goodvibes/sandbox';
 import { CdpSessionClient } from './cdp-client.ts';
-import type { BrowserControllerHost } from './controller-host.ts';
+import type { AttachedChildTarget, BrowserControllerHost } from './controller-host.ts';
 import {
   buildPageNetworkGuardScript,
   evaluateCdpInterceptedRequest,
@@ -36,10 +36,7 @@ export async function tryOpenViaCdpImpl(
     let unregisterPrimaryClaimCb: (() => void) | null = null;
     const preExistingTargetIds = new Set<string>();
     const childTargetIds = new Set<string>();
-    const childTargetsBySessionId = new Map<
-      string,
-      { readonly targetId?: string | undefined; readonly type?: string | undefined; readonly url?: string | undefined }
-    >();
+    const childTargetsBySessionId = new Map<string, AttachedChildTarget>();
     const guardTag = host.controllerGuardTag;
     const networkGuardScript = buildPageNetworkGuardScript({
       blockWebSockets: !host.allowPageWebSockets,
@@ -459,7 +456,15 @@ export async function tryOpenViaCdpImpl(
         childUrl?: string,
       ): Promise<void> => {
         if (activeCdp.isClosed()) return;
-        const isDocTarget = !childType || childType === 'page' || childType === 'iframe';
+        if (childType === 'iframe') {
+          // Closing a frame's target closes the whole page around it. Empty the frame instead; one that was still
+          // waiting to start is never resumed.
+          if (childTargetId) {
+            await activeCdp.send('Page.navigate', { url: 'about:blank', frameId: childTargetId }, primarySessionId).catch(() => {});
+          }
+          return;
+        }
+        const isDocTarget = !childType || childType === 'page';
         if (childTargetId) {
           await activeCdp.sendRoot('Target.closeTarget', { targetId: childTargetId }).catch(() => {});
         }
@@ -694,7 +699,12 @@ export async function tryOpenViaCdpImpl(
           });
       });
 
-      const attachGuardToTargetSession = async (targetSessionId?: string, targetType?: string, isPrimary = false): Promise<void> => {
+      const attachGuardToTargetSession = async (
+        targetSessionId?: string,
+        targetType?: string,
+        isPrimary = false,
+        waitingToStart = false,
+      ): Promise<void> => {
         if (activeCdp.isClosed()) return;
         const isDocTarget = !targetType || targetType === 'page' || targetType === 'iframe';
         await activeCdp.send('Network.enable', {}, targetSessionId);
@@ -725,7 +735,12 @@ export async function tryOpenViaCdpImpl(
               'Runtime.evaluate',
               { expression: networkGuardScript, awaitPromise: false, returnByValue: true },
               targetSessionId,
-            );
+            ).catch((err: unknown) => {
+              // A frame from another site waits to start before it has a document: there is nothing to guard yet, and
+              // the script added above runs in its first document before anything of the site's own.
+              if (waitingToStart && err instanceof Error && /default execution context/i.test(err.message)) return {};
+              throw err;
+            });
             if (evalRes['exceptionDetails']) {
               throw new Error(`Failed to install network guard on child ${targetType ?? 'document'} target`);
             }
@@ -985,10 +1000,12 @@ export async function tryOpenViaCdpImpl(
               releaseUnownedTarget();
               return;
             }
-            await attachGuardToTargetSession(childSessionId, childType, false);
+            await attachGuardToTargetSession(childSessionId, childType, false, waitingForDebugger);
             if (!activeCdp.isClosed()) {
               await activeCdp.send('Runtime.runIfWaitingForDebugger', {}, childSessionId).catch(() => {});
             }
+            const attachedChild = childTargetsBySessionId.get(childSessionId);
+            if (attachedChild) childTargetsBySessionId.set(childSessionId, { ...attachedChild, ready: true });
           } catch {
             if (childTargetId && host.ownPrimaryTargetIds.has(childTargetId)) {
               releaseUnownedTarget();
@@ -1172,7 +1189,14 @@ export async function tryOpenViaCdpImpl(
       assignedPageId = pageId;
       host.inFlightCdpOpens.delete(cdp);
       host.cdpClients.set(pageId, cdp);
-      host.cdpTargetIds.set(pageId, { targetId, cdpBaseUrl: resolvedCdpBase!, childTargetIds, isBrowserSession, ownerToken });
+      host.cdpTargetIds.set(pageId, {
+        targetId,
+        cdpBaseUrl: resolvedCdpBase!,
+        childTargetIds,
+        childSessions: childTargetsBySessionId,
+        isBrowserSession,
+        ownerToken,
+      });
       host.pageCleanupCallbacks.set(pageId, async () => {
         unregisterPrimaryClaimCb?.();
         unregisterPrimaryClaimCb = null;
@@ -1360,6 +1384,7 @@ export function closePageImpl(
     }
     host.controlSnapshots.delete(pageId);
     host.internalControlSelectors.delete(pageId);
+    host.controlFrames.delete(pageId);
     const cleanupCb = host.pageCleanupCallbacks.get(pageId);
     host.pageCleanupCallbacks.delete(pageId);
     const cdp = host.cdpClients.get(pageId);
@@ -1484,6 +1509,7 @@ export async function clearPagesImpl(
     host.rebindingBlockedHosts.clear();
     host.pageCleanupCallbacks.clear();
     host.internalControlSelectors.clear();
+    host.controlFrames.clear();
     host.secretFilledPages.clear();
     host.secretFilledSelectorsByPage.clear();
     host.incrementSecretContainmentEpochSeq();

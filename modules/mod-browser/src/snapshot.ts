@@ -16,6 +16,8 @@ export interface BrowserControlSnapshot {
   readonly sensitive: boolean;
   readonly cardField: boolean;
   readonly inForm: boolean;
+  /** The site of the frame this control is in, when that frame comes from another origin than the page. */
+  readonly frame?: string | undefined;
 }
 
 export interface BrowserPageControlSnapshot {
@@ -39,6 +41,7 @@ export interface RawDomControl {
   readonly checked?: boolean;
   readonly submits?: boolean;
   readonly inForm?: boolean;
+  readonly frame?: string;
 }
 
 const SENSITIVE_AUTOCOMPLETE = /cc-number|cc-csc|cc-exp|current-password|new-password|one-time-code|card_number|card_expiry|card_cvv|card_holder|password_or_otp/i;
@@ -205,6 +208,7 @@ function findEl(sel) {
 export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
   const MAX_CONTROLS = 160;
   const results = [];
+  const frameTexts = [];
   const visited = new Set();
 
   function cssEscapeIdent(val) {
@@ -399,6 +403,8 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
             && el.contentWindow.location.origin === location.origin
           ) {
             visited.add(el.contentDocument);
+            const frameText = el.contentDocument.body ? el.contentDocument.body.innerText : '';
+            if (frameText) frameTexts.push(frameText.slice(0, 8192));
             walk(el.contentDocument, hostSelectors.concat([uniqueSelectorInRoot(el)]), frameDepth + 1);
           }
         } catch { /* cross-origin iframe skipped */ }
@@ -437,6 +443,7 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
     title: document.title || '',
     href: location.href || '',
     text: (document.body ? document.body.innerText : '').slice(0, 17408),
+    frameTexts: frameTexts.slice(0, 12),
     controls: results,
   });
 })()`;
@@ -492,6 +499,7 @@ export function buildControlSnapshot(params: {
       sensitive,
       cardField,
       inForm: Boolean(raw.inForm),
+      ...(raw.frame !== undefined ? { frame: scrub(raw.frame) } : {}),
     };
   });
 

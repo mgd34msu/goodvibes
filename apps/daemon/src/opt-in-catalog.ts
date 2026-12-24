@@ -964,7 +964,7 @@ export function createDefaultOptInCatalog(deps: {
       const multiForgeFetcher = async (target: CiWatchTarget): Promise<readonly CiCheckRun[]> => {
         await warmExternalSecrets();
         if (target.forge === 'github') {
-          return githubForge.getChecks(target.owner, target.repo, target.ref);
+          return githubForge.getChecks(target.owner, target.repo, target.ref, { sparing: true });
         }
         if (target.forge === 'gitlab') {
           const { GitLabForgeService } = await import('@goodvibes/forge-gitlab');

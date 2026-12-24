@@ -404,6 +404,9 @@ function extractNextPagePath(linkHeader: string | null, apiBaseUrl: string): str
   return null;
 }
 
+/** GitHub hides or refuses this; asking less often would not help. */
+class GitHubForbiddenError extends Error {}
+
 function assertPositiveInt(value: number, label: string): number {
   if (!Number.isInteger(value) || value <= 0) {
     throw new Error(`Invalid ${label}: ${String(value)}`);
@@ -692,7 +695,10 @@ export class GitHubForgeService {
     }
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`${label} failed: HTTP ${resp.status}`);
+      const message = `${label} failed: HTTP ${resp.status}`;
+      const overLimit = resp.headers.get('x-ratelimit-remaining') === '0' || resp.headers.has('retry-after');
+      if ((resp.status === 403 || resp.status === 404) && !overLimit) throw new GitHubForbiddenError(message);
+      throw new Error(message);
     }
     const data = (await readBoundedJsonStrict(resp, MAX_GITHUB_RESPONSE_BYTES, label)) as T;
     return { data, headers: resp.headers };
@@ -966,28 +972,73 @@ export class GitHubForgeService {
     }));
   }
 
-  async getChecks(owner: string, repo: string, ref: string): Promise<GitHubCheckRun[]> {
+  /** Everything that checks a commit: check runs, commit statuses, and suites with jobs still to come. */
+  async getChecks(
+    owner: string,
+    repo: string,
+    ref: string,
+    options?: { readonly sparing?: boolean | undefined },
+  ): Promise<GitHubCheckRun[]> {
     const trimmedRef = ref.trim();
     if (!trimmedRef || trimmedRef === '.' || trimmedRef === '..' || trimmedRef.split('/').some((seg) => seg === '.' || seg === '..')) {
       throw new Error(`Invalid git ref: "${ref}"`);
     }
-    const out: GitHubCheckRun[] = [];
-    let nextPath: string | null = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/commits/${encodeURIComponent(trimmedRef)}/check-runs?per_page=100`;
-    for (let page = 0; page < MAX_CHECKS_PAGINATION_PAGES && nextPath !== null; page += 1) {
-      const { data: body, headers } = await this.requestJsonWithHeaders<{
-        check_runs?: Array<{ name: string; status: string; conclusion: string | null; details_url?: string }>;
-      }>(nextPath, {}, 'GitHub check-runs');
-      for (const c of body.check_runs ?? []) {
-        out.push({
-          name: c.name,
-          status: c.status,
-          conclusion: c.conclusion,
-          detailsUrl: c.details_url,
-        });
-      }
-      nextPath = extractNextPagePath(headers.get('link'), this.apiBaseUrl);
+    const commit = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/commits/${encodeURIComponent(trimmedRef)}`;
+    const out: GitHubCheckRun[] = await this.everyPage<
+      { check_runs?: Array<{ name: string; status: string; conclusion: string | null; details_url?: string }> },
+      GitHubCheckRun
+    >(`${commit}/check-runs?per_page=100`, 'GitHub check-runs', (body) => (body.check_runs ?? []).map((c) => ({
+      name: c.name,
+      status: c.status,
+      conclusion: c.conclusion,
+      detailsUrl: c.details_url,
+    })));
+    const isOver = (c: GitHubCheckRun): boolean => c.status === 'completed';
+    // Without a token GitHub answers 60 times an hour: what still runs is enough to know.
+    if (options?.sparing && !this.getToken() && !out.every(isOver)) return out;
+    const statuses = await this.unlessForbidden(() => this.everyPage<
+      { statuses?: Array<{ context: string; state: string; target_url?: string | null }> },
+      GitHubCheckRun
+    >(`${commit}/status?per_page=100`, 'GitHub commit statuses', (body) => (body.statuses ?? []).map((s) => ({
+      name: s.context,
+      status: s.state === 'pending' ? 'in_progress' : 'completed',
+      conclusion: s.state === 'pending' ? null : s.state === 'success' ? 'success' : 'failure',
+      detailsUrl: s.target_url ?? undefined,
+    }))));
+    out.push(...(statuses ?? [{ name: 'commit statuses (this token may not read them)', status: 'completed', conclusion: 'neutral' }]));
+    // A job that waits for another one is not listed until that one is over; its suite is not over then.
+    if (out.length > 0 && out.every((c) => isOver(c) && c.conclusion !== 'failure')) {
+      const suites = await this.unlessForbidden(() => this.everyPage<
+        { check_suites?: Array<{ status: string | null; latest_check_runs_count?: number; app?: { slug?: string; name?: string } | null }> },
+        GitHubCheckRun
+      >(`${commit}/check-suites?per_page=100`, 'GitHub check-suites', (body) => (body.check_suites ?? [])
+        // GitHub opens a suite for every installed app, also for one that never checks anything.
+        .filter((s) => s.status !== 'completed' && ((s.latest_check_runs_count ?? 0) > 0 || s.app?.slug === 'github-actions'))
+        .map((s) => ({ name: s.app?.name ?? 'check suite', status: 'in_progress', conclusion: null }))));
+      out.push(...(suites ?? []));
     }
     return out;
+  }
+
+  private async everyPage<TBody, TItem>(firstPath: string, label: string, items: (body: TBody) => readonly TItem[]): Promise<TItem[]> {
+    const out: TItem[] = [];
+    let nextPath: string | null = firstPath;
+    for (let page = 0; page < MAX_CHECKS_PAGINATION_PAGES && nextPath !== null; page += 1) {
+      const res: { readonly data: TBody; readonly headers: Headers } = await this.requestJsonWithHeaders<TBody>(nextPath, {}, label);
+      out.push(...items(res.data));
+      nextPath = extractNextPagePath(res.headers.get('link'), this.apiBaseUrl);
+    }
+    return out;
+  }
+
+  /** Nothing when the token has no right to what is asked. */
+  private async unlessForbidden<T>(read: () => Promise<T>): Promise<T | undefined> {
+    try {
+      return await read();
+    } catch (err) {
+      if (err instanceof GitHubForbiddenError) return undefined;
+      throw err;
+    }
   }
 
   async listIssues(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<Array<{ readonly number: number; readonly title: string; readonly state: string; readonly url: string }>> {

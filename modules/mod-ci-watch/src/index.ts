@@ -84,7 +84,7 @@ export interface CiWebhookCheckEvent {
   readonly strictProjectScope?: boolean | undefined;
   /**
    * Set to `true` only when `checks` represents a complete snapshot of all checks for the ref
-   * (e.g. full pipeline or check-suite completion). Partial/single-check webhooks leave this
+   * (one suite or pipeline is not: others may still run). Partial/single-check webhooks leave this
    * false/omitted so a single fast passing job cannot prematurely auto-retire the watch.
    */
   readonly complete?: boolean | undefined;
@@ -205,6 +205,10 @@ function parseForgeKind(raw: string | null | undefined): CiForgeKind {
   return 'github';
 }
 
+function isPassedCheck(c: CiCheckRun): boolean {
+  return c.status === 'completed' && c.conclusion !== null && PASSING_CONCLUSIONS.has(c.conclusion);
+}
+
 function isFailingCheck(c: CiCheckRun): boolean {
   if (c.conclusion === null) return false;
   if (c.status === 'completed') {
@@ -313,6 +317,12 @@ export function selectLatestGitLabPipelineChecks(checks: readonly CiCheckRun[]):
   return best ? [best] : [];
 }
 
+/** Whether the event is about a pipeline that has taken the place of this one. */
+function isEarlierPipeline(name: string, event: readonly CiCheckRun[]): boolean {
+  const id = Number(GITLAB_PIPELINE_CHECK_NAME_RE.exec(name)?.[1]);
+  return event.some((c) => Number(GITLAB_PIPELINE_CHECK_NAME_RE.exec(c.name)?.[1]) > id);
+}
+
 export function formatFailingCheckSummary(
   checks: readonly CiCheckRun[],
   extraSecrets?: readonly string[],
@@ -336,7 +346,11 @@ function sanitizeCheckRuns(
   rawChecks: readonly CiCheckRun[],
   extraSecrets?: readonly string[],
 ): CiCheckRun[] {
-  return rawChecks.slice(0, MAX_CHECKS_PER_EVENT).map((c) => {
+  // With more than fit, those that failed or still run stay in.
+  const kept = rawChecks.length > MAX_CHECKS_PER_EVENT
+    ? [...rawChecks].sort((a, b) => Number(isPassedCheck(a)) - Number(isPassedCheck(b)))
+    : rawChecks;
+  return kept.slice(0, MAX_CHECKS_PER_EVENT).map((c) => {
     const boundedName = c.name.length > MAX_CHECK_NAME_CHARS * 4 ? c.name.slice(0, MAX_CHECK_NAME_CHARS * 4) : c.name;
     const boundedUrl = c.detailsUrl !== undefined && c.detailsUrl.length > MAX_CHECK_URL_CHARS * 2
       ? c.detailsUrl.slice(0, MAX_CHECK_URL_CHARS * 2)
@@ -398,6 +412,8 @@ export class CiWatchService {
   private readonly targets = new Map<string, CiWatchTarget>();
   private readonly continuations = new Map<string, CiContinuationRecord>();
   private readonly targetMutationRevs = new Map<string, number>();
+  /** The checks of a watch that webhooks have announced and that are not over yet. */
+  private readonly stillRunning = new Map<string, ReadonlySet<string>>();
   private readonly targetCheckSeqs = new Map<string, number>();
   private readonly targetAppliedCheckSeqs = new Map<string, number>();
   private readonly targetRowOrders = new Map<string, number>();
@@ -493,6 +509,7 @@ export class CiWatchService {
       this.targets.delete(removedId);
       this.targetRowOrders.delete(removedId);
       this.targetMutationRevs.delete(removedId);
+      this.stillRunning.delete(removedId);
       this.targetCheckSeqs.delete(removedId);
       this.targetAppliedCheckSeqs.delete(removedId);
       this.policyRevokedAtByTarget.delete(removedId);
@@ -840,6 +857,7 @@ export class CiWatchService {
     if (this.disposed) return false;
     const delMem = this.targets.delete(id);
     this.targetMutationRevs.delete(id);
+    this.stillRunning.delete(id);
     this.targetCheckSeqs.delete(id);
     this.targetAppliedCheckSeqs.delete(id);
     this.targetRowOrders.delete(id);
@@ -857,6 +875,7 @@ export class CiWatchService {
     this.targets.clear();
     this.continuations.clear();
     this.targetMutationRevs.clear();
+    this.stillRunning.clear();
     this.targetCheckSeqs.clear();
     this.targetAppliedCheckSeqs.clear();
     this.targetRowOrders.clear();
@@ -1056,25 +1075,30 @@ export class CiWatchService {
     let failing: string[];
     if (isCompleteSnapshot) {
       failing = [...new Set(eventFailing)].slice(0, MAX_FAILING_CHECKS_PER_TARGET);
+      this.stillRunning.delete(id);
     } else {
       const passedInEvent = new Set(
         checks
-          .filter((c) => c.status === 'completed' && c.conclusion !== null && PASSING_CONCLUSIONS.has(c.conclusion))
+          .filter(isPassedCheck)
           .map((c) => sanitizeAndRedactLogText(c.name, extraSecrets).slice(0, MAX_CHECK_NAME_CHARS)),
       );
       const merged = new Set<string>();
       for (const existingName of latest.failingChecks) {
         const redactedExisting = sanitizeAndRedactLogText(existingName, extraSecrets).slice(0, MAX_CHECK_NAME_CHARS);
-        if (!passedInEvent.has(redactedExisting)) merged.add(redactedExisting);
+        if (!passedInEvent.has(redactedExisting) && !isEarlierPipeline(redactedExisting, checks)) merged.add(redactedExisting);
       }
       for (const failedName of eventFailing) {
         merged.add(failedName);
       }
       failing = [...merged].slice(0, MAX_FAILING_CHECKS_PER_TARGET);
+      const running = new Set([...this.stillRunning.get(id) ?? []].filter((name) => !isEarlierPipeline(name, checks)));
+      for (const check of checks) {
+        if (check.status === 'completed') running.delete(check.name);
+        else if (running.size < MAX_CHECKS_PER_EVENT) running.add(check.name);
+      }
+      this.stillRunning.set(id, running);
     }
-    const allPassing = isCompleteSnapshot && checks.length > 0 && checks.every(
-      (c) => c.status === 'completed' && c.conclusion !== null && PASSING_CONCLUSIONS.has(c.conclusion),
-    );
+    const allPassing = isCompleteSnapshot && checks.length > 0 && checks.every(isPassedCheck);
     const lastStatus: CiWatchTarget['lastStatus'] = failing.length > 0
       ? 'failing'
       : allPassing
@@ -1167,6 +1191,29 @@ export class CiWatchService {
     }
 
     return { matched, newlyFailing, checks: normalizedChecks };
+  }
+
+  /**
+   * A webhook said that one suite or pipeline is over. That says nothing about the others, so the forge is asked
+   * for all of them; where it can't be asked, what the webhooks have told so far decides.
+   */
+  async checkAfterWebhook(
+    watches: readonly CiWatchTarget[],
+    finished: readonly CiCheckRun[],
+    report: (target: CiWatchTarget, checks: readonly CiCheckRun[], newlyFailing: boolean) => void,
+  ): Promise<void> {
+    await Promise.all(watches.map(async ({ id }) => {
+      try {
+        const { target, checks, newlyFailing } = await this.check(id);
+        report(target, checks, newlyFailing);
+      } catch {
+        const latest = this.targets.get(id);
+        if (this.disposed || !latest || latest.failingChecks.length > 0 || this.stillRunning.get(id)?.size) return;
+        this.bumpTargetMutationRev(id);
+        const { target, checks } = this.applyCheckResults(id, finished, { complete: true });
+        report(target, checks, false);
+      }
+    }));
   }
 
   async check(id: string): Promise<{

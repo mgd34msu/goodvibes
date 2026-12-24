@@ -95,7 +95,7 @@ describe('forge-github', () => {
     expect(await svc.hasReplyWithMarker({ owner: 'org', repo: 'repo', number: 42, kind: 'pr-review', marker: '<!-- goodvibes:op=missing -->' })).toBe(false);
 
     // Every single call enforces redirect:'error', AbortSignal timeout, and secretResolver token
-    expect(seenInits.length).toBe(9);
+    expect(seenInits.length).toBe(11);
     for (const init of seenInits) {
       expect(init?.redirect).toBe('error');
       expect(init?.signal).toBeInstanceOf(AbortSignal);
@@ -642,11 +642,14 @@ describe('forge-github', () => {
     }
   });
 
-  test('getChecks requests per_page=100 and follows Link rel="next" pagination beyond 30 checks', async () => {
+  test('getChecks requests per_page=100, follows Link rel="next" pagination beyond 30 checks, and adds the commit statuses', async () => {
     const requestedUrls: string[] = [];
     const fakeFetch: GitHubFetchLike = async (input) => {
       const url = String(input);
       requestedUrls.push(url);
+      if (url.includes('/status?')) {
+        return new Response(JSON.stringify({ statuses: [{ context: 'ci/other', state: 'pending', target_url: null }] }), { status: 200 });
+      }
       if (!url.includes('page=2')) {
         const page1Runs = Array.from({ length: 100 }, (_, i) => ({
           name: `job-${i + 1}`,
@@ -673,10 +676,11 @@ describe('forge-github', () => {
     const svc = new GitHubForgeService({ token: 'test-token', fetchImpl: fakeFetch });
     const checks = await svc.getChecks('org', 'repo', 'abc123');
     expect(requestedUrls[0]).toContain('/commits/abc123/check-runs?per_page=100');
-    expect(requestedUrls.length).toBe(2);
-    expect(checks.length).toBe(135);
+    expect(requestedUrls.length).toBe(3);
+    expect(checks.length).toBe(136);
     expect(checks[134]?.name).toBe('job-135');
     expect(checks[134]?.conclusion).toBe('failure');
+    expect(checks[135]).toMatchObject({ name: 'ci/other', status: 'in_progress', conclusion: null });
   });
 
   test('forge git-hardening syncs HTTP delegation/TLS key-type blocks, submodule core.worktree, commonDir, and Git 2.55+ submodulePathConfig/gitdir', async () => {

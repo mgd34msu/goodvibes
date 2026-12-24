@@ -595,9 +595,32 @@ export async function actRefInternalImpl(
         return { ok: true, ref: input.ref, action: 'type', control: ctrl };
       case 'select': {
         const val = input.value ?? input.text ?? '';
-        const expr = `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (!el) return 'missing'; if ((el.tagName || '').toLowerCase() !== 'select') return 'not_select'; el.value = ${JSON.stringify(val)}; el.dispatchEvent(new Event('change', { bubbles: true })); return 'ok'; })()`;
+        const expr = `(() => {
+          ${FIND_ELEMENT_DEEP_HELPER};
+          const el = findEl(${JSON.stringify(rawTargetSelector)});
+          if (!el) return 'missing';
+          if ((el.tagName || '').toLowerCase() !== 'select') return 'not_select';
+          const wanted = ${JSON.stringify(val)};
+          const plain = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+          const same = (o) => plain(o.text).toLowerCase() === plain(wanted).toLowerCase() || plain(o.label).toLowerCase() === plain(wanted).toLowerCase();
+          const free = Array.from(el.options).filter((o) => !o.disabled && !(o.parentElement && o.parentElement !== el && o.parentElement.disabled));
+          const pick = free.find((o) => o.value === wanted) || free.find((o) => plain(o.text) === plain(wanted)) || free.find(same);
+          if (!pick) return 'no_option' + JSON.stringify(free.slice(0, 40).map((o) => plain(o.text || o.label || o.value).slice(0, 60)));
+          el.selectedIndex = pick.index;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return 'ok';
+        })()`;
         const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, frame);
         const status = (res['result'] as { value?: unknown } | undefined)?.value;
+        if (typeof status === 'string' && status.startsWith('no_option')) {
+          const choices = (JSON.parse(status.slice('no_option'.length)) as string[]).map((c) => `"${c}"`).join(', ');
+          throw new Error(host.scrubForPage(
+            `Nothing was chosen on "${input.ref}": it has no choice "${val}". The choices are: ${choices || 'none'}.`,
+            pageId,
+            page.sessionId,
+          ));
+        }
         if (status === 'not_select') {
           throw new Error(`Refused select on non-<select> control "${input.ref}"`);
         }

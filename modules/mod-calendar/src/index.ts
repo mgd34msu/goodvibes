@@ -83,6 +83,8 @@ export interface CalendarEventRecord {
   readonly accountId?: string | undefined;
   /** The provider's id of the series this is one date of: Google and Microsoft give a series as single events. */
   readonly seriesUid?: string | undefined;
+  /** The feed this event came with. */
+  readonly subscriptionId?: string | undefined;
   readonly untrustedExternal?: boolean | undefined;
 }
 
@@ -110,6 +112,7 @@ interface CalendarEventRow {
   readonly all_day: number | null;
   readonly cancelled: number | null;
   readonly series_uid: string | null;
+  readonly subscription_id: string | null;
 }
 
 const DAY_MS = 86_400_000;
@@ -298,6 +301,7 @@ const MAX_RRULE_INTERVAL = 10_000;
 const MAX_RRULE_LENGTH = 1_024;
 const MAX_ICS_BYTES = 2 * 1024 * 1024;
 const MAX_IMPORT_ICS_EVENTS = 2_000;
+const MAX_GOOGLE_PAGES = 100;
 /** A year of a busy calendar, with every date of its series. */
 const MAX_RANGE_EVENTS = 5_000;
 const MAX_RRULE_BYDAY_SPECS = 64;
@@ -360,6 +364,29 @@ export function gcalEventId(calendarId: string, remoteEventId: string, accountId
 export function msgraphEventId(calendarId: string, remoteEventId: string, accountId?: string): string {
   const scope = createHash('sha256').update(`${accountId ?? ''}::${calendarId}`).digest('hex').slice(0, 10);
   return `msgraph_${scope}_${remoteEventId}`;
+}
+
+/** What tells a synced event in the store from the others of its source. */
+interface SyncedRow {
+  readonly id: string;
+  readonly remote_uid: string | null;
+  readonly remote_href: string | null;
+  readonly recurrence_id: string | null;
+  readonly series_uid: string | null;
+  readonly start_ms: number;
+  readonly end_ms: number;
+}
+
+const SYNCED_ROW_COLUMNS = 'id, remote_uid, remote_href, recurrence_id, series_uid, start_ms, end_ms';
+
+/** The UIDs in a calendar file, also of events that could not be read. */
+function icsUids(icsText: string): ReadonlySet<string> {
+  return new Set([...icsText.replace(/\r?\n[ \t]/g, '').matchAll(/^UID[^:\r\n]*:(.*)$/gim)].map((m) => m[1]!.trim()));
+}
+
+/** An event the source still has, in a form that could not be read this time (without a title, for example). A date that was moved back is not. */
+function isUnreadEvent(row: SyncedRow, uids: ReadonlySet<string>): boolean {
+  return row.recurrence_id === null && row.remote_uid !== null && uids.has(row.remote_uid);
 }
 
 /** A date or time as it stands in the file, before its zone is worked out. */
@@ -1440,6 +1467,7 @@ export class CalendarStore {
       ...(r.remote_uid ? { remoteUid: r.remote_uid } : {}),
       ...(r.account_id ? { accountId: r.account_id } : {}),
       ...(r.series_uid ? { seriesUid: r.series_uid } : {}),
+      ...(r.subscription_id ? { subscriptionId: r.subscription_id } : {}),
       ...(r.untrusted_external ? { untrustedExternal: true } : {}),
     };
   }
@@ -1459,6 +1487,10 @@ export class CalendarStore {
       ].filter(Boolean).join('\n');
       this.options?.taintLedger?.recordRead(cleanSessionId, 'calendar', origin, taintText);
     }
+  }
+
+  private storedCalendarId(calendarId: string | undefined): string {
+    return redactLocalText(calendarId?.trim() || 'primary', this.extraSecrets());
   }
 
   upsert(input: {
@@ -1483,6 +1515,7 @@ export class CalendarStore {
     readonly remoteUid?: string | undefined;
     readonly accountId?: string | undefined;
     readonly seriesUid?: string | undefined;
+    readonly subscriptionId?: string | undefined;
     readonly untrustedExternal?: boolean | undefined;
   }): CalendarEventRecord {
     let start = parseStrictIso(input.startIso, 'startIso');
@@ -1496,7 +1529,7 @@ export class CalendarStore {
     const extra = this.extraSecrets();
     const id = input.id?.trim() || `cal_${randomUUID().slice(0, 10)}`;
     if (/[\r\n\0]/.test(id)) throw new Error('Calendar event id cannot contain control characters');
-    const calendarId = redactLocalText(input.calendarId?.trim() || 'primary', extra);
+    const calendarId = this.storedCalendarId(input.calendarId);
     const title = redactLocalText(input.title.trim(), extra);
     if (!title) throw new Error('Calendar event title cannot be empty');
     const location = input.location !== undefined ? redactLocalText(input.location.trim(), extra) : undefined;
@@ -1551,8 +1584,8 @@ export class CalendarStore {
 
     this.db.query(`
       INSERT INTO mod_calendar_events
-        (id, calendar_id, title, start_ms, end_ms, start_iso, end_iso, location, notes, rrule, time_zone, exdates_json, rdates_json, recurrence_id, organizer, attendees_json, etag, remote_href, remote_uid, account_id, untrusted_external, all_day, cancelled, series_uid)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, calendar_id, title, start_ms, end_ms, start_iso, end_iso, location, notes, rrule, time_zone, exdates_json, rdates_json, recurrence_id, organizer, attendees_json, etag, remote_href, remote_uid, account_id, untrusted_external, all_day, cancelled, series_uid, subscription_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         calendar_id = excluded.calendar_id,
         title = excluded.title,
@@ -1576,7 +1609,8 @@ export class CalendarStore {
         untrusted_external = CASE WHEN mod_calendar_events.untrusted_external = 1 THEN 1 ELSE excluded.untrusted_external END,
         all_day = excluded.all_day,
         cancelled = excluded.cancelled,
-        series_uid = excluded.series_uid
+        series_uid = excluded.series_uid,
+        subscription_id = excluded.subscription_id
     `).run(
       id,
       calendarId,
@@ -1602,6 +1636,7 @@ export class CalendarStore {
       input.allDay ? 1 : 0,
       input.cancelled ? 1 : 0,
       input.seriesUid ?? null,
+      input.subscriptionId ?? null,
     );
     return this.get(id)!;
   }
@@ -1938,20 +1973,66 @@ export class CalendarStore {
     if (Buffer.byteLength(icsText, 'utf8') > MAX_ICS_BYTES) {
       throw new Error(`ICS payload exceeds maximum allowed size (${MAX_ICS_BYTES} bytes)`);
     }
+    return { imported: this.storeIcs(icsText, calendarId, untrustedExternal, timeZone).imported };
+  }
+
+  /** Store the events of a file or a feed. `complete` says whether all of it was there and read. */
+  private storeIcs(
+    icsText: string,
+    calendarId: string,
+    untrustedExternal: boolean,
+    timeZone?: string,
+    subscriptionId?: string,
+  ): { readonly imported: number; readonly storedIds: ReadonlySet<string>; readonly complete: boolean } {
     const parsed = parseIcsEvents(icsText, calendarId, undefined, timeZone ?? this.localTimeZone());
+    const storedIds = new Set<string>();
     let imported = 0;
-    for (const ev of parsed) {
-      try {
-        this.upsert({ ...ev, untrustedExternal });
-        // The same moved date as 4.3.0 stored it, for a time it did not work out: without this it would show twice.
-        if (ev.formerId) this.db.query('DELETE FROM mod_calendar_events WHERE id = ? AND untrusted_external = 1').run(ev.formerId);
-        imported += 1;
-      } catch {
-        // Isolate malformed VEVENT (e.g. invalid RRULE/control characters/ownership collision)
-        // so a single poison VEVENT never aborts importing the rest of the ICS feed.
+    this.db.transaction(() => {
+      for (const ev of parsed) {
+        if (ev.id) storedIds.add(ev.id);
+        try {
+          storedIds.add(this.upsert({ ...ev, untrustedExternal, ...(subscriptionId ? { subscriptionId } : {}) }).id);
+          // The same moved date as 4.3.0 stored it, for a time it did not work out: without this it would show twice.
+          if (ev.formerId) this.db.query('DELETE FROM mod_calendar_events WHERE id = ? AND untrusted_external = 1').run(ev.formerId);
+          imported += 1;
+        } catch {
+          // Isolate malformed VEVENT (e.g. invalid RRULE/control characters/ownership collision)
+          // so a single poison VEVENT never aborts importing the rest of the ICS feed.
+        }
       }
-    }
-    return { imported };
+    })();
+    const complete = parsed.length < MAX_IMPORT_ICS_EVENTS && /^\uFEFF?\s*BEGIN:VCALENDAR\b[\s\S]*\nEND:VCALENDAR\s*$/i.test(icsText);
+    return { imported, storedIds, complete };
+  }
+
+  /**
+   * After a sync that got the whole list: delete the synced events their source no longer has. `rows` are the events from that
+   * source in the time the list covered. An event made here is never among them: only synced ones are marked as external.
+   */
+  private removeGone(rows: readonly SyncedRow[], isStillThere: (row: SyncedRow) => boolean): number {
+    const gone = rows.filter((row) => !isStillThere(row));
+    const remove = this.db.query('DELETE FROM mod_calendar_events WHERE id = ? AND untrusted_external = 1');
+    for (const row of gone) remove.run(row.id);
+    return gone.length;
+  }
+
+  private assertAccountStillThere(accountId: string): void {
+    if (!this.accounts.getAccount(accountId)) throw new Error(`Calendar account "${accountId}" was removed while it was syncing`);
+  }
+
+  /** The synced events of one calendar of an account, between two times. */
+  private syncedRows(accountId: string | undefined, calendarId: string, idPrefix: string, fromMs: number, toMs: number): SyncedRow[] {
+    return this.db.query<SyncedRow, [string | null, string, number, string, number, number]>(
+      `SELECT ${SYNCED_ROW_COLUMNS} FROM mod_calendar_events
+        WHERE untrusted_external = 1 AND account_id IS ? AND calendar_id = ? AND substr(id, 1, ?) = ? AND end_ms > ? AND start_ms < ?`,
+    ).all(
+      accountId ?? null,
+      this.storedCalendarId(calendarId),
+      idPrefix.length,
+      idPrefix,
+      Math.max(fromMs, -MAX_SAFE_DATE_MS),
+      Math.min(toMs, MAX_SAFE_DATE_MS),
+    );
   }
 
   exportIcs(fromIso: string, toIso: string, calendarId?: string, sessionId?: string): string {
@@ -2008,10 +2089,25 @@ export class CalendarStore {
     const res = await this.accounts.fetchSubscriptionIcs(subscriptionId, { deferCommit: true });
     this.assertNotDisposed();
     if (res.notModified || !res.icsText) return { notModified: true, imported: 0 };
-    const imp = this.importIcs(res.icsText, res.calendarId, true);
-    this.assertNotDisposed();
-    this.accounts.commitSubscriptionSync(subscriptionId, res.etag);
-    return { notModified: false, imported: imp.imported };
+    const { icsText, calendarId, etag } = res;
+    if (!this.accounts.listSubscriptions().some((sub) => sub.id === subscriptionId)) {
+      throw new Error(`Calendar subscription "${subscriptionId}" was removed while it was syncing`);
+    }
+    return this.db.transaction(() => {
+      const { imported, storedIds, complete } = this.storeIcs(icsText, calendarId, true, undefined, subscriptionId);
+      if (complete) {
+        const uids = icsUids(icsText);
+        const rows = this.db.query<SyncedRow, [string]>(
+          `SELECT ${SYNCED_ROW_COLUMNS} FROM mod_calendar_events WHERE subscription_id = ?`,
+        ).all(subscriptionId);
+        if (this.removeGone(rows, (row) => storedIds.has(row.id) || isUnreadEvent(row, uids)) > 0) {
+          this.accounts.readSharedFeedsAgain(subscriptionId);
+        }
+      }
+      // Without its etag, a feed that broke off is read again at the next sync.
+      this.accounts.commitSubscriptionSync(subscriptionId, complete ? etag : undefined);
+      return { notModified: false, imported };
+    })();
   }
 
   async discoverCalDav(input: {
@@ -2275,7 +2371,7 @@ export class CalendarStore {
     }
 
     this.assertNotDisposed();
-    const { resources } = await reportCaldavEvents(
+    const { resources, listedHrefs, complete } = await reportCaldavEvents(
       {
         baseUrl: safeUrl,
         username: user,
@@ -2288,34 +2384,55 @@ export class CalendarStore {
       { ...(input.fromIso ? { fromIso: input.fromIso } : {}), ...(input.toIso ? { toIso: input.toIso } : {}) },
     );
     this.assertNotDisposed();
+    if (acc) this.assertAccountStillThere(acc.id);
     const localZone = this.localTimeZone();
+    const calendarId = input.calendarId ?? 'caldav';
+    // M-18: One malformed/uncontained resource href never aborts syncing the rest of the batch.
+    const resolveHref = (href: string): string | null => {
+      try {
+        return resolveContainedCaldavResourceUrl(safeUrl, href).toString();
+      } catch {
+        return null;
+      }
+    };
+    const storedIds = new Set<string>();
+    const uidsByHref = new Map<string, ReadonlySet<string>>();
     let synced = 0;
     this.db.transaction(() => {
       for (const res of resources) {
-        // M-18: Resolve & validate CalDAV resource href INSIDE per-resource try/catch so one
-        // malformed/uncontained resource href never aborts syncing the rest of the batch.
-        let resolvedHref: string;
-        try {
-          resolvedHref = resolveContainedCaldavResourceUrl(safeUrl, res.href).toString();
-        } catch {
-          continue;
-        }
-        const parsed = parseIcsEvents(res.icsData, input.calendarId ?? 'caldav', acc?.id, localZone);
+        const resolvedHref = resolveHref(res.href);
+        if (resolvedHref === null) continue;
+        uidsByHref.set(resolvedHref, icsUids(res.icsData));
+        const parsed = parseIcsEvents(res.icsData, calendarId, acc?.id, localZone);
         for (const ev of parsed) {
+          if (ev.id) storedIds.add(ev.id);
           try {
-            this.upsert({
+            storedIds.add(this.upsert({
               ...ev,
               ...(res.etag ? { etag: res.etag } : {}),
               remoteHref: resolvedHref,
               ...(acc ? { accountId: acc.id } : {}),
               untrustedExternal: true,
-            });
+            }).id);
             synced += 1;
           } catch {
             // Isolate malformed VEVENT so remaining events in the CalDAV batch still sync cleanly
           }
         }
       }
+      if (!complete || input.fromIso || input.toIso) return;
+      const listed = new Set(listedHrefs.map(resolveHref));
+      const folderOf = (href: string): string => href.slice(0, href.lastIndexOf('/') + 1);
+      // The server listed the calendar's own folder. Events in a folder below it can belong to another calendar.
+      const folders = new Set([safeUrl.endsWith('/') ? safeUrl : `${safeUrl}/`, ...[...listed].flatMap((href) => (href ? [folderOf(href)] : []))]);
+      const rows = this.syncedRows(acc?.id, calendarId, '', Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY)
+        .filter((row) => row.remote_href !== null && folders.has(folderOf(row.remote_href)));
+      this.removeGone(rows, (row) => {
+        if (storedIds.has(row.id)) return true;
+        if (!listed.has(row.remote_href)) return false;
+        const uids = uidsByHref.get(row.remote_href!);
+        return uids === undefined || isUnreadEvent(row, uids);
+      });
     })();
     return { synced };
   }
@@ -2338,8 +2455,25 @@ export class CalendarStore {
       const dateMs = ms % DAY_MS !== 0 && localMs % DAY_MS === 0 ? localMs : Math.round(ms / DAY_MS) * DAY_MS;
       return new Date(dateMs).toISOString();
     };
+    this.assertAccountStillThere(accountId);
     let synced = 0;
     this.db.transaction(() => {
+      if (listing.completeBetween) {
+        // A day less on both sides: Microsoft counts an all-day event by its own calendar's clock, here it is stored by its date.
+        const fromMs = listing.completeBetween.fromMs + DAY_MS;
+        const toMs = listing.completeBetween.toMs - DAY_MS;
+        const everything = listing.completeOtherwise;
+        const rows = this.syncedRows(
+          accountId, calendarId, msgraphEventId(calendarId, '', accountId),
+          everything ? Number.NEGATIVE_INFINITY : fromMs, everything ? Number.POSITIVE_INFINITY : toMs,
+        );
+        this.removeGone(rows, (row) => {
+          if (row.remote_uid !== null && listing.listedIds.has(row.remote_uid)) return true;
+          // Before and after that time a series is listed without its dates: they stay for as long as the series does.
+          const isListedByDate = row.end_ms > fromMs && row.start_ms < toMs;
+          return !isListedByDate && row.series_uid !== null && listing.seriesIds.has(row.series_uid);
+        });
+      }
       // 4.3.0 stored a series once, as an event on its first date. Its dates are stored one by one now.
       const removeSeries = this.db.query('DELETE FROM mod_calendar_events WHERE id = ? AND account_id = ?');
       for (const seriesId of listing.seriesIds) removeSeries.run(msgraphEventId(calendarId, seriesId, accountId), accountId);
@@ -2394,9 +2528,19 @@ export class CalendarStore {
     const expectedListPathname = `/calendar/v3/calendars/${encCal}/events`;
     let pageToken: string | undefined;
     let synced = 0;
-    for (let page = 0; page < 5; page++) {
+    const nowMs = Date.now();
+    // Google lists by start, and a series without an end goes on for years: a year ahead is enough, and 500 events at least.
+    // The last 30 days are read to bring events that were synced before up to date. Past events are not added.
+    const listFromMs = nowMs - 30 * DAY_MS;
+    const listToMs = nowMs + 400 * DAY_MS;
+    const listedIds = new Set<string>();
+    let lastStartMs = Number.NEGATIVE_INFINITY;
+    let upcoming = 0;
+    let ended = false;
+    for (let page = 0; page < MAX_GOOGLE_PAGES && !ended; page++) {
+      if (upcoming >= 500 && lastStartMs > listToMs) break;
       this.assertNotDisposed();
-      const url = `https://www.googleapis.com/calendar/v3/calendars/${encCal}/events?maxResults=100&singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(new Date().toISOString())}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+      const url = `https://www.googleapis.com/calendar/v3/calendars/${encCal}/events?maxResults=250&singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(new Date(listFromMs).toISOString())}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
       if (new URL(url).pathname !== expectedListPathname) {
         throw new Error('Invalid Google Calendar calendarId: resolved URL pathname escaped events endpoint');
       }
@@ -2436,7 +2580,7 @@ export class CalendarStore {
         await resp.body?.cancel().catch(() => {});
         throw new Error(`Google Calendar sync failed: HTTP ${resp.status}`);
       }
-      const data = (await readBoundedJsonStrict(resp, 1024 * 1024, 'Google Calendar')) as {
+      const data = (await readBoundedJsonStrict(resp, 8 * 1024 * 1024, 'Google Calendar')) as {
         nextPageToken?: string;
         items?: Array<{
           id?: string;
@@ -2452,6 +2596,10 @@ export class CalendarStore {
         }>;
       };
       this.assertNotDisposed();
+      // Not a list of events: what it does not name is not gone.
+      if (!Array.isArray(data.items)) return { synced };
+      if (accountId) this.assertAccountStillThere(accountId);
+      const items = data.items;
       const parseGoogleDateOnlyStart = (dateStr?: string): string | null => {
         if (!dateStr) return null;
         const m = DATE_ONLY_ISO_RE.exec(dateStr.trim());
@@ -2462,14 +2610,18 @@ export class CalendarStore {
         if (!isValidCalendarDate(y, mo, d)) return null;
         return new Date(safeUtcDateMs(y, mo - 1, d, 0, 0, 0)).toISOString();
       };
-      for (const item of data.items ?? []) {
+      const storeItem = (item: (typeof items)[number]): void => {
         // M-18: Per-event error isolation + strict RFC 3339 timestamp normalization (>3 fractional digits, no rollover dates)
         try {
-          if (item.id !== undefined && !isSafeCalendarPathSegment(item.id)) continue;
+          if (item.id !== undefined && !isSafeCalendarPathSegment(item.id)) return;
+          const cleanItemId = item.id?.trim();
+          if (cleanItemId) listedIds.add(cleanItemId);
           const startIso = item.start?.dateTime
             ? normalizeRemoteIsoTimestamp(item.start.dateTime)
             : parseGoogleDateOnlyStart(item.start?.date);
           const startMs = startIso ? Date.parse(startIso) : Number.NaN;
+          if (startMs > lastStartMs) lastStartMs = startMs;
+          if (startMs >= nowMs) upcoming += 1;
           let endIso: string | null = null;
           if (item.end?.dateTime) {
             endIso = normalizeRemoteIsoTimestamp(item.end.dateTime);
@@ -2482,7 +2634,7 @@ export class CalendarStore {
             }
           }
           const endMs = endIso ? Date.parse(endIso) : Number.NaN;
-          if (!item.summary?.trim() || !startIso || !endIso || Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) continue;
+          if (!item.summary?.trim() || !startIso || !endIso || Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) return;
           const mapGcalStatus = (s?: string): RsvpStatus =>
             s === 'accepted' ? 'ACCEPTED' : s === 'declined' ? 'DECLINED' : s === 'tentative' ? 'TENTATIVE' : 'NEEDS-ACTION';
           const attendees: CalendarAttendee[] = (item.attendees ?? [])
@@ -2492,9 +2644,11 @@ export class CalendarStore {
               ...(a.displayName ? { name: a.displayName } : {}),
               status: mapGcalStatus(a.responseStatus),
             }));
-          const cleanItemId = item.id?.trim();
+          const id = cleanItemId ? gcalEventId(safeCalendarId, cleanItemId, accountId) : undefined;
+          const isOver = endMs + (item.start?.dateTime ? 0 : DAY_MS) <= nowMs;
+          if (isOver && !(id && this.get(id))) return;
           this.upsert({
-            ...(cleanItemId ? { id: gcalEventId(safeCalendarId, cleanItemId, accountId), remoteUid: cleanItemId } : {}),
+            ...(id && cleanItemId ? { id, remoteUid: cleanItemId } : {}),
             calendarId: safeCalendarId,
             title: item.summary,
             startIso,
@@ -2514,10 +2668,18 @@ export class CalendarStore {
         } catch {
           // Isolate malformed remote Google Calendar event so remaining events still sync cleanly
         }
-      }
-      if (!data.nextPageToken) break;
+      };
+      this.db.transaction(() => items.forEach(storeItem))();
       pageToken = data.nextPageToken;
+      ended = !pageToken;
     }
+    // Where Google was not asked further, only the time up to the last event it listed is known. An all-day event is stored by
+    // its date, which can be up to a day off the time Google counts with, so the first and the last day are left alone.
+    const rows = this.syncedRows(
+      accountId, safeCalendarId, gcalEventId(safeCalendarId, '', accountId),
+      listFromMs + DAY_MS, ended ? Number.POSITIVE_INFINITY : lastStartMs - DAY_MS,
+    );
+    this.removeGone(rows, (row) => row.remote_uid !== null && listedIds.has(row.remote_uid));
     return { synced };
   }
 

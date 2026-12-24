@@ -62,8 +62,8 @@ describe('mod-calendar RPC coverage', () => {
             {
               id: 'gcal_ev_1',
               summary: 'Google Synced Standup',
-              start: { dateTime: '2026-12-21T10:00:00Z' },
-              end: { dateTime: '2026-12-21T10:30:00Z' },
+              start: { dateTime: '2099-12-21T10:00:00Z' },
+              end: { dateTime: '2099-12-21T10:30:00Z' },
             },
           ],
         });

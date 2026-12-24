@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS mod_calendar_events (
   untrusted_external INTEGER DEFAULT 0,
   all_day INTEGER DEFAULT 0,
   cancelled INTEGER DEFAULT 0,
-  series_uid TEXT
+  series_uid TEXT,
+  subscription_id TEXT
 );
 `;
 

@@ -68,4 +68,80 @@ describe('calendar dates', () => {
     expect(dates()).toEqual([]);
     expect(store.range('2027-02-01T00:00:00Z', '2027-05-01T00:00:00Z').map((ev) => ev.title)).toEqual(['Another']);
   });
+
+  test('a whole sync removes what its source no longer has, one that broke off removes nothing, and your own events always stay', async () => {
+    const inDays = (n: number): Date => new Date(Date.now() + n * 86_400_000);
+    let source: readonly string[] = ['Kept', 'Deleted'];
+    let brokenOff = false;
+    const icsFile = (title: string): string => icsOf([`UID:${title}`, `SUMMARY:${title}`, `DTSTART:${inDays(3).toISOString().replace(/[-:]|\.\d{3}/g, '')}`]);
+    const fetchImpl = (async (input: string | URL | Request) => {
+      const { host, pathname } = new URL(String(input));
+      const listed = brokenOff ? source.slice(0, 1) : source;
+      const start = inDays(3).toISOString();
+      const end = inDays(4).toISOString();
+      if (host === 'www.googleapis.com') {
+        if (String(input).includes('pageToken')) return new Response('', { status: 503 });
+        return Response.json({
+          items: listed.map((id) => ({ id, summary: id, start: { dateTime: start }, end: { dateTime: end } })),
+          ...(brokenOff ? { nextPageToken: 'more' } : {}),
+        });
+      }
+      if (host === 'graph.microsoft.com') {
+        if (String(input).includes('skip')) return new Response('', { status: 503 });
+        const value = listed.map((id) => ({ id, type: 'singleInstance', subject: id, start: { dateTime: start }, end: { dateTime: end } }));
+        return Response.json({ value, ...(brokenOff ? { '@odata.nextLink': `https://graph.microsoft.com${pathname}?$skip=1` } : {}) });
+      }
+      if (host === 'feed.example.test') {
+        const feed = icsOf(...listed.map((title) => [`UID:${title}`, `SUMMARY:${title}`, 'DTSTART:20270301T120000Z']));
+        return new Response(brokenOff ? feed.slice(0, feed.lastIndexOf('END:VEVENT')) : feed);
+      }
+      const responses = listed.map((title) => `<d:response><d:href>/cal/${title}.ics</d:href><d:propstat><d:prop><c:calendar-data>${icsFile(title)}</c:calendar-data></d:prop></d:propstat></d:response>`);
+      if (brokenOff) responses.push('<d:response><d:href>/cal/</d:href><d:status>HTTP/1.1 507 Insufficient Storage</d:status></d:response>');
+      return new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${responses.join('')}</d:multistatus>`, { status: 207 });
+    }) as unknown as typeof fetch;
+    const secrets = new Map<string, string>();
+    const secretStore = {
+      get: (key: string) => secrets.get(key),
+      set: (key: string, value: string) => { secrets.set(key, value); },
+      delete: (key: string) => secrets.delete(key),
+    };
+    const connect = {
+      google: (store: CalendarStore) => {
+        store.accounts.registerAccount({ id: 'g', label: 'G', provider: 'google-oauth', emailOrUser: 'me@example.test', credentials: { accessToken: 'unit' } });
+        return { sync: () => store.syncGoogleCalendar('primary', 'g'), remove: () => store.accounts.removeAccount('g') };
+      },
+      outlook: (store: CalendarStore) => {
+        store.accounts.registerAccount({ id: 'm', label: 'M', provider: 'msgraph-oauth', emailOrUser: 'me@example.test', credentials: { accessToken: 'unit' } });
+        return { sync: () => store.syncMicrosoftGraphCalendar('m'), remove: () => store.accounts.removeAccount('m') };
+      },
+      caldav: (store: CalendarStore) => {
+        store.accounts.registerAccount({ id: 'c', label: 'C', provider: 'caldav', emailOrUser: 'me', caldavUrl: 'https://dav.example.test/cal/', credentials: { username: 'me', password: 'unit' } });
+        return { sync: () => store.syncCalDav({ accountId: 'c' }), remove: () => store.accounts.removeAccount('c') };
+      },
+      feed: (store: CalendarStore) => {
+        const { id } = store.accounts.addSubscription({ label: 'F', url: 'https://feed.example.test/a.ics' });
+        return { sync: () => store.syncSubscription(id), remove: () => store.accounts.removeSubscription(id) };
+      },
+    };
+    for (const [name, connectTo] of Object.entries(connect)) {
+      const db = new Database(':memory:');
+      const store = new CalendarStore(db, { secretStore, fetchImpl });
+      store.upsert({ title: 'Own', calendarId: 'primary', startIso: inDays(3).toISOString(), endIso: inDays(4).toISOString() });
+      store.importIcs(icsFile('File'), 'imported', true);
+      const titles = (): string[] => db.query<{ title: string }, []>('SELECT title FROM mod_calendar_events ORDER BY title').all().map((row) => row.title);
+      const account = connectTo(store);
+      source = ['Kept', 'Deleted'];
+      await account.sync();
+      expect([name, ...titles()]).toEqual([name, 'Deleted', 'File', 'Kept', 'Own']);
+      brokenOff = true;
+      await account.sync().catch(() => undefined);
+      expect([name, ...titles()]).toEqual([name, 'Deleted', 'File', 'Kept', 'Own']);
+      brokenOff = false;
+      source = ['Kept'];
+      await account.sync();
+      expect([name, ...titles()]).toEqual([name, 'File', 'Kept', 'Own']);
+      expect(account.remove()).toBe(true);
+      expect([name, ...titles()]).toEqual([name, 'File', 'Own']);
+    }
+  });
 });

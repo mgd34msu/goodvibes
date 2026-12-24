@@ -11,6 +11,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { assertSafeAttendeeEmail, assertSafeCaldavBaseUrl, isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
+import { hasTable } from './migrations.ts';
 import { isValidCalendarDate, zonedWallClockToUtcMs } from './timezone.ts';
 import { resolveTimeZoneName } from './zone-names.ts';
 
@@ -96,8 +97,10 @@ export interface MicrosoftGraphListing {
   readonly listedIds: ReadonlySet<string>;
   /** The ids of the series themselves; their dates are events of their own. */
   readonly seriesIds: ReadonlySet<string>;
-  /** The time in which every event was listed. Missing when the list broke off. */
+  /** The time in which every event and every date of a series was listed. Missing when that list broke off. */
   readonly completeBetween?: { readonly fromMs: number; readonly toMs: number } | undefined;
+  /** Whether every single event and every series was listed, of any time. */
+  readonly completeOtherwise: boolean;
 }
 
 const GRAPH_PAGE_SIZE = 250;
@@ -392,7 +395,10 @@ export class CalendarAccountRegistry {
     this.accountGen.set(id, (this.accountGen.get(id) ?? 0) + 1);
     this.inflightRefresh.delete(id);
     this.secretStore?.delete(`calendar.account.${id}`);
-    return this.db.query('DELETE FROM mod_calendar_accounts WHERE id = ?').run(id).changes > 0;
+    return this.db.transaction(() => {
+      if (hasTable(this.db, 'mod_calendar_events')) this.db.query('DELETE FROM mod_calendar_events WHERE account_id = ?').run(id);
+      return this.db.query('DELETE FROM mod_calendar_accounts WHERE id = ?').run(id).changes > 0;
+    })();
   }
 
   private static readonly EXTERNAL_SECRET_REF_RE = /^(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -1074,7 +1080,8 @@ export class CalendarAccountRegistry {
       events,
       listedIds,
       seriesIds,
-      ...(view.complete ? { completeBetween: rest.complete ? { fromMs: -Infinity, toMs: Infinity } : { fromMs, toMs } } : {}),
+      ...(view.complete ? { completeBetween: { fromMs, toMs } } : {}),
+      completeOtherwise: rest.complete,
     };
   }
 
@@ -1173,11 +1180,23 @@ export class CalendarAccountRegistry {
   }
 
   removeSubscription(id: string): boolean {
-    const res = this.db.query('DELETE FROM mod_calendar_subscriptions WHERE id = ?').run(id);
-    if (res.changes > 0) {
+    const removed = this.db.transaction(() => {
+      if (hasTable(this.db, 'mod_calendar_events')) this.db.query('DELETE FROM mod_calendar_events WHERE subscription_id = ?').run(id);
+      this.readSharedFeedsAgain(id);
+      return this.db.query('DELETE FROM mod_calendar_subscriptions WHERE id = ?').run(id).changes > 0;
+    })();
+    if (removed) {
       this.secretStore?.delete(`calendar.subscription.${id}`);
     }
-    return res.changes > 0;
+    return removed;
+  }
+
+  /** Two feeds in one calendar can hold the same event. After one of them loses it, the other is read in full, not "not modified". */
+  readSharedFeedsAgain(id: string): void {
+    this.db.query(
+      `UPDATE mod_calendar_subscriptions SET etag = NULL
+        WHERE id <> ? AND calendar_id = (SELECT calendar_id FROM mod_calendar_subscriptions WHERE id = ?)`,
+    ).run(id, id);
   }
 
   listSubscriptions(): CalendarSubscriptionRecord[] {

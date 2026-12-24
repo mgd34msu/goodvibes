@@ -226,8 +226,8 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
             id: 'gev1',
             etag: '"g1"',
             summary: 'Google Sync',
-            start: { dateTime: '2026-05-01T10:00:00Z' },
-            end: { dateTime: '2026-05-01T11:00:00Z' },
+            start: { dateTime: '2099-05-01T10:00:00Z' },
+            end: { dateTime: '2099-05-01T11:00:00Z' },
             attendees: [
               { email: 'other@example.test', responseStatus: 'accepted' },
               { email: 'me@example.test', responseStatus: 'needsAction' },
@@ -529,8 +529,8 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
           items: [{
             id: 'ev_team_1',
             summary: 'Team Planning',
-            start: { dateTime: '2026-07-01T15:00:00Z' },
-            end: { dateTime: '2026-07-01T16:00:00Z' },
+            start: { dateTime: '2099-07-01T15:00:00Z' },
+            end: { dateTime: '2099-07-01T16:00:00Z' },
             attendees: [{ email: 'me@example.test', responseStatus: 'needsAction' }],
           }],
         });
@@ -1471,8 +1471,8 @@ END:VCALENDAR</c:calendar-data>
                 {
                   id: 'g-1',
                   summary: 'GCal Valid With Non-Email Attendee',
-                  start: { dateTime: '2026-06-10T10:00:00Z' },
-                  end: { dateTime: '2026-06-10T11:00:00Z' },
+                  start: { dateTime: '2099-06-10T10:00:00Z' },
+                  end: { dateTime: '2099-06-10T11:00:00Z' },
                   attendees: [
                     { email: 'urn:uuid:room-99', displayName: 'Room 99', responseStatus: 'accepted' },
                     { email: 'bob@example.test', displayName: 'Bob', responseStatus: 'accepted' },

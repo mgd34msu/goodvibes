@@ -11,6 +11,9 @@ import {
 } from './inline-code-inspection.ts';
 import {
   ANCESTOR_TARGET_CMD_NAMES,
+  maskOwnWorktree,
+  stateHomesFor,
+  type StateHomes,
   AWK_COMMANDS,
   buildShellAssignedVarMap,
   CONTAINER_RUNTIMES,
@@ -446,13 +449,13 @@ function checkSandboxWrapperArgs(
 function checkWalkedProgram(
   prog: WalkedProgram,
   homeDir: string,
-  gvHomes: readonly string[],
+  gvHomes: StateHomes,
   localHostNames: readonly string[],
   unsandboxed = true,
   writeState?: SameCommandWriteState,
   assignedValues?: ReadonlyMap<string, readonly string[]>,
 ): ProductReachResult | null {
-  const literalHit = checkLiteralResourceText(prog.commandText);
+  const literalHit = checkLiteralResourceText(prog.commandText, gvHomes);
   if (literalHit) return literalHit;
 
   if (prog.assignments) {
@@ -1215,7 +1218,7 @@ function checkWalkedProgram(
       if (gitHit) return gitHit;
     }
     if (AWK_COMMANDS.has(name)) {
-      const awkHit = checkAwkArgs(prog.args, cmdBase, homeDir, argBuiltFlags, writeState, argGlobFlags);
+      const awkHit = checkAwkArgs(prog.args, cmdBase, homeDir, argBuiltFlags, writeState, argGlobFlags, gvHomes);
       if (awkHit) return awkHit;
     }
     if (SED_COMMANDS.has(name)) {
@@ -1288,7 +1291,7 @@ function checkWalkedProgram(
   for (const r of prog.redirects) {
     const target = r.target.value;
     if (!target) continue;
-    if (PRODUCT_HOME_LITERAL_RE.test(target)) {
+    if (PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(target, gvHomes))) {
       return { reachesProduct: true, reason: `Command redirection "${target}" reaches GoodVibes state directory.` };
     }
     if (shellPathCandidateReachesHomes(target, cmdBase, gvHomes, homeDir, isAncestorTargetCmd, r.target.built, assignedValues, true)) {
@@ -1305,7 +1308,10 @@ function checkWalkedProgram(
   const NON_PATH_XARGS_TARGETS: ReadonlySet<string> = new Set([
     'echo', 'printf', 'true', 'false', ':', 'basename', 'dirname',
   ]);
-  for (let argIdx = 0; argIdx < prog.args.length; argIdx += 1) {
+  // The folder a followed `cd` arrives in is `cmdBase`, judged above; in the agent's own worktree its operand
+  // must not be read a second time from there, where `..` would name the folder around the worktree.
+  const arrived = gvHomes.ownWorktree !== undefined && !prog.cwdOpaque && (prog.program === 'cd' || prog.program === 'pushd');
+  for (let argIdx = 0; !arrived && argIdx < prog.args.length; argIdx += 1) {
     const arg = prog.args[argIdx]!;
     const argWord = prog.words[argIdx + 1];
     const argBuilt = argWord?.built;
@@ -1390,16 +1396,21 @@ export function reachesProductPastGate(
       ? { ...trustedEnv, ...rawInputEnv, HOME: trustedEnv['HOME'] }
       : trustedEnv;
   const unsandboxed = input.sandboxed !== true;
-  const gvHomes = input.goodvibesHomes && input.goodvibesHomes.length > 0
-    ? [...new Set([
-        ...resolveDefaultGoodVibesHomes(trustedEnv),
-        ...input.goodvibesHomes.flatMap((h) => {
-          const list = [resolve(h)];
-          try { list.push(resolvePathThroughSymlinks(h)); } catch { /* ignore */ }
-          return list;
-        }),
-      ])]
-    : resolveDefaultGoodVibesHomes(trustedEnv);
+  const gvHomes = stateHomesFor(
+    input.workspaceRoot,
+    input.goodvibesHomes && input.goodvibesHomes.length > 0
+      ? [...new Set([
+          ...resolveDefaultGoodVibesHomes(trustedEnv),
+          ...input.goodvibesHomes.flatMap((h) => {
+            const list = [resolve(h)];
+            try { list.push(resolvePathThroughSymlinks(h)); } catch { /* ignore */ }
+            return list;
+          }),
+        ])]
+      : resolveDefaultGoodVibesHomes(trustedEnv),
+    input.goodvibesHomes ?? [],
+    homeDir,
+  );
 
   const normalizedToolName = input.toolName.trim().toLowerCase();
   const baseToolName = normalizedToolName.includes(':')
@@ -1504,7 +1515,7 @@ export function reachesProductPastGate(
   }
 
   for (const p of allPaths) {
-    if (PRODUCT_HOME_LITERAL_RE.test(p)) {
+    if (PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(p, gvHomes))) {
       return { reachesProduct: true, reason: `Target path "${p}" reaches GoodVibes state directory.` };
     }
     const isDirectoryGrantPath = isDirectoryGrantTool || directoryGrantSet.has(p);
@@ -1537,7 +1548,8 @@ export function reachesProductPastGate(
   }
   const bindingStrings = extractBindingStringsForTool(input.toolName, input.rawInput);
   for (const bindingVal of bindingStrings) {
-    if (PRODUCT_HOME_LITERAL_RE.test(bindingVal) || gvHomes.some((h) => bindingVal.includes(h))) {
+    const named = maskOwnWorktree(bindingVal, gvHomes);
+    if (PRODUCT_HOME_LITERAL_RE.test(named) || gvHomes.some((h) => named.includes(h))) {
       return {
         reachesProduct: true,
         reason: `Binding value "${bindingVal}" in "${input.toolName}" reaches GoodVibes state directory.`,
@@ -1580,7 +1592,7 @@ export function reachesProductPastGate(
     // Whole-command literal checks for GoodVibes state/env/proc references;
     // structured command/option checks (ssh/git/docker/env assignments) run on AST-walked programs
     // so quoted arguments like `echo 'hello | ssh localhost'` are not falsely flagged.
-    const literalHit = checkLiteralResourceText(trimmed);
+    const literalHit = checkLiteralResourceText(trimmed, gvHomes);
     if (literalHit) return literalHit;
 
     for (const startBase of cmdBaseDirs) {
@@ -1677,7 +1689,7 @@ export function reachesProductPastGate(
       }
 
       // Linear fallback when shell syntax is unparseable by the AST walker
-      const wholeFallbackHit = checkWholeCommandText(trimmed);
+      const wholeFallbackHit = checkWholeCommandText(trimmed, gvHomes);
       if (wholeFallbackHit) return wholeFallbackHit;
       let cmdBase = startBase;
       const dirStack: string[] = [];
@@ -1775,7 +1787,7 @@ export function reachesProductPastGate(
           const rawAwkArgs = unwrapped.restAfterHead.split(/\s+/).filter(Boolean);
           const awkArgs = rawAwkArgs.map((t) => t.replace(/^["']|["']$/g, ''));
           const awkBuiltFlags = rawAwkArgs.map((t) => !(t.startsWith("'") && t.endsWith("'")) && /[$`]/.test(t));
-          const awkHit = checkAwkArgs(awkArgs, cmdBase, homeDir, awkBuiltFlags, fallbackWriteState);
+          const awkHit = checkAwkArgs(awkArgs, cmdBase, homeDir, awkBuiltFlags, fallbackWriteState, undefined, gvHomes);
           if (awkHit) return awkHit;
         }
         if (SED_COMMANDS.has(unwrapped.headBase)) {

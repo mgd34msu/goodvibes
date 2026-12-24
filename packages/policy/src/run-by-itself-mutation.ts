@@ -16,6 +16,7 @@ import {
   matchLongOpt,
   recordProgramWriteRedirects,
   recordProgramWritesForScriptCheck,
+  stateHomesFor,
   wasPathWrittenInCommand,
 } from './product-reach-paths.ts';
 import { analyzeSedScript, classifyBsdInPlaceSecondPositional } from './product-reach-interpreters.ts';
@@ -143,6 +144,7 @@ export function detectRunByItselfMutation(
 ): string | undefined {
   const homeDir = process.env['HOME']?.trim() || homedir();
   const searchPath = parseSearchPath(process.env['PATH']);
+  const ownWorktree = stateHomesFor(req.workspaceRoot, [], req.goodvibesHomes ?? [], homeDir).ownWorktree;
   const rawExtracted = extractRawInputPaths(req.rawInput);
   const workingDirSet = new Set(rawExtracted.workingDirs);
   const nonWorkingDirRawPaths = rawExtracted.paths.filter((p) => !workingDirSet.has(p));
@@ -151,7 +153,7 @@ export function detectRunByItselfMutation(
     const directPaths = [...(req.targetPaths ?? []), ...nonWorkingDirRawPaths];
     if (directPaths.length > 0) {
       for (const cwd of candidateCwds) {
-        const hit = writesRunByItself(directPaths, cwd, searchPath, homeDir);
+        const hit = writesRunByItself(directPaths, cwd, searchPath, homeDir, false, ownWorktree);
         if (hit) return hit;
       }
     }
@@ -173,7 +175,7 @@ export function detectRunByItselfMutation(
           if (!trimmed) return undefined;
           const exp = expandShellAssignedVars(trimmed, assignedMap, homeDir, cwd);
           const candidates = [...new Set([trimmed, ...exp.values])];
-          const hit = writesRunByItself(candidates, cwd, searchPath, homeDir, isDirTree);
+          const hit = writesRunByItself(candidates, cwd, searchPath, homeDir, isDirTree, ownWorktree);
           if (hit) return hit;
           if (
             built

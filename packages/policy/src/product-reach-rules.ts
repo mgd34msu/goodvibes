@@ -79,6 +79,7 @@ import {
   TAR_OTHER_SHORT_VALUE_FLAGS,
   TAR_OTHER_SHORT_VALUE_FLAGS_FOR_F,
   type ProductReachResult,
+  maskOwnWorktree,
 } from './product-reach-paths.ts';
 
 export function isDynamicAssignmentLhs(word: ShellWord | undefined, token: string): boolean {
@@ -504,7 +505,7 @@ export function checkSystemdWorkingDirArg(
 ): ProductReachResult | null {
   const cleaned = rawVal.startsWith('-') ? rawVal.slice(1) : rawVal;
   if (!cleaned) return null;
-  if (PRODUCT_HOME_LITERAL_RE.test(cleaned)) {
+  if (PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(cleaned, gvHomes))) {
     return { reachesProduct: true, reason: `systemd-run ${label} references GoodVibes state directory.` };
   }
   const norm = normalizeCandidatePath(cleaned, cmdBase, homeDir);
@@ -554,7 +555,7 @@ export function checkSystemdPropertyArg(
     }
     for (const entry of splitSystemdEnvironmentTokens(propVal)) {
       if (!entry) continue;
-      if (PRODUCT_HOME_LITERAL_RE.test(entry)) {
+      if (PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(entry, gvHomes))) {
         return { reachesProduct: true, reason: `systemd-run property "${propName}" references GoodVibes state directory.` };
       }
       const parts = entry.split(':');
@@ -563,7 +564,7 @@ export function checkSystemdPropertyArg(
         if (idx >= 2 && (rawPart === 'rbind' || rawPart === 'norbind')) continue;
         const cleaned = rawPart.replace(/^[-+]+/, '').trim();
         if (!cleaned) continue;
-        if (PRODUCT_HOME_LITERAL_RE.test(cleaned)) {
+        if (PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(cleaned, gvHomes))) {
           return { reachesProduct: true, reason: `systemd-run property "${propName}" references GoodVibes state directory.` };
         }
         const norm = normalizeCandidatePath(cleaned, cmdBase, homeDir);
@@ -760,12 +761,13 @@ export function checkRawInputEnvObject(
     if (typeof value !== 'string') {
       return { reachesProduct: true, reason: `Non-string environment value for "${label}.${key}" in tool payload.` };
     }
+    const named = maskOwnWorktree(value, gvHomes);
     if (
-      PRODUCT_HOME_LITERAL_RE.test(value)
+      PRODUCT_HOME_LITERAL_RE.test(named)
       || PRODUCT_ENV_MARK_RE.test(value)
       || GOODVIBES_HOME_VAR_RE.test(value)
       || HOME_VAR_RE.test(value)
-      || gvHomes.some((home) => value.includes(home))
+      || gvHomes.some((home) => named.includes(home))
     ) {
       return { reachesProduct: true, reason: `Environment value "${label}.${key}" references home or GoodVibes state.` };
     }
@@ -830,8 +832,8 @@ export function checkRawInputEnv(
   return null;
 }
 
-export function checkLiteralResourceText(text: string): ProductReachResult | null {
-  if (PRODUCT_HOME_LITERAL_RE.test(text)) {
+export function checkLiteralResourceText(text: string, gvHomes: readonly string[] = []): ProductReachResult | null {
+  if (PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(text, gvHomes))) {
     return { reachesProduct: true, reason: 'Command references GoodVibes state home (~/.goodvibes).' };
   }
   if (PRODUCT_ENV_MARK_RE.test(text)) {
@@ -843,8 +845,8 @@ export function checkLiteralResourceText(text: string): ProductReachResult | nul
   return null;
 }
 
-export function checkWholeCommandText(text: string): ProductReachResult | null {
-  const literalHit = checkLiteralResourceText(text);
+export function checkWholeCommandText(text: string, gvHomes: readonly string[] = []): ProductReachResult | null {
+  const literalHit = checkLiteralResourceText(text, gvHomes);
   if (literalHit) return literalHit;
   if (RUNS_MORE_CODE_ASSIGN_RE.test(text)) {
     return { reachesProduct: true, reason: 'Command sets a code-injection or execution-hook environment variable.' };

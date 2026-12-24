@@ -48,6 +48,7 @@ import {
   type AcpPermissionResponseResult,
 } from './protocol.ts';
 import { hasRawInputCommandPayload, hasRawInputWritePayload, runnerCeilingRefusal, type AcpRunnerCeilingTask } from './runner-ceiling.ts';
+import { acpToolOutput, mergeAcpToolCall, type AcpToolCallState } from './tool-display.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
 export {
@@ -528,6 +529,7 @@ export class AcpAgentDriver implements AgentDriver {
     let acpSessionId = '';
     const pending = new Map<number, PendingReq>();
     let activeCallbacks: DriverTurnCallbacks | null = null;
+    const activeToolCalls = new Map<string, AcpToolCallState>();
     let activeTurnSignal: AbortSignal | null = null;
     let activeOutput = '';
     let outputTruncated = false;
@@ -866,30 +868,31 @@ export class AcpAgentDriver implements AgentDriver {
         }
       } else if (kind === 'tool_call' || kind === 'tool_call_update') {
         const callId = String(update['toolCallId'] ?? randomUUID());
-        const rawTitle = typeof update['title'] === 'string' && update['title'].trim()
-          ? update['title'].trim()
-          : 'Tool activity';
-        const title = redactLocalText(rawTitle).slice(0, 200);
+        const call = mergeAcpToolCall(activeToolCalls.get(callId), update);
+        const { title } = call;
         const status = String(update['status'] ?? 'in_progress').trim().toLowerCase();
         const extractedDetail = extractAcpPlainText(update['error'])
-          || extractAcpPlainText(update['content'])
-          || extractAcpPlainText(update['rawOutput']);
+          || extractAcpPlainText(call.content)
+          || extractAcpPlainText(call.rawOutput);
         const detailText = extractedDetail ? redactLocalText(extractedDetail).slice(0, 200) : undefined;
         if (status === 'completed') {
-          activeCallbacks.onToolResult(callId, 'done', detailText ?? title);
+          activeCallbacks.onToolResult(callId, 'done', detailText ?? title, undefined, acpToolOutput(call, sessionOpts.cwd));
         } else if (status === 'failed' || status === 'error') {
-          activeCallbacks.onToolResult(callId, 'error', detailText ?? title, detailText ?? 'Tool failed');
+          activeCallbacks.onToolResult(callId, 'error', detailText ?? title, detailText ?? 'Tool failed', acpToolOutput(call, sessionOpts.cwd));
         } else if (status === 'cancelled' || status === 'canceled' || status === 'declined' || status === 'aborted') {
           activeCallbacks.onToolResult(callId, 'cancelled', detailText ?? title);
         } else {
+          activeToolCalls.set(callId, call);
           activeCallbacks.onToolCall({
             callId,
-            toolName: String(update['kind'] ?? 'tool'),
+            toolName: call.kind,
             label: title,
             status: 'running',
-            startedAt: Date.now(),
+            startedAt: call.startedAt,
           });
+          return;
         }
+        activeToolCalls.delete(callId);
       }
     };
 
@@ -1231,6 +1234,7 @@ export class AcpAgentDriver implements AgentDriver {
         const turnInterruptAbort = new AbortController();
         const effectiveTurnSignal = AbortSignal.any([signal, turnInterruptAbort.signal]);
         activeCallbacks = callbacks;
+        activeToolCalls.clear();
         activeTurnSignal = effectiveTurnSignal;
         activeOutput = '';
         outputTruncated = false;

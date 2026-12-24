@@ -969,6 +969,7 @@ export function applySessionEvent(
                 status: ev.status,
                 ...(ev.detail !== undefined ? { detail: ev.detail } : {}),
                 ...(ev.error !== undefined ? { error: ev.error } : {}),
+                ...(ev.output !== undefined ? { output: ev.output } : {}),
                 finishedAt: ev.finishedAt,
               }
             : t,

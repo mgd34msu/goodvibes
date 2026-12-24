@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import type { CopySource, FullTable } from './cell-grid.ts';
+import type { ReplyCodeRow } from './code-rows.ts';
 import { ansiBold, ansiItalic, ansiWrap, hexToFgSgr, type TuiThemePalette } from './themes.ts';
 import { getDisplayWidth, wrapAnsiLine } from './width.ts';
 
@@ -21,6 +22,8 @@ export interface MarkdownRow {
   } | undefined;
   /** This row is the link that opens the whole table. */
   readonly opens?: FullTable | undefined;
+  /** A row of code, already finished cells without the transcript's margins. */
+  readonly code?: ReplyCodeRow | undefined;
 }
 
 /** A column is never squeezed below this while others can be left out instead. */

@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { appendZeroWidthCluster, createEmptyCell, sanitizeCellChar, type Line } from './cell-grid.ts';
+import type { TuiThemeTokens } from './themes.ts';
 import { graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
 
 /**
@@ -82,7 +83,9 @@ export const FENCE_TO_LANG_ID: Readonly<Record<string, string>> = {
   scss: 'css',
 };
 
-const MAX_HIGHLIGHT_CACHE = 200;
+/** More pieces of code than one transcript holds: one that is dropped while still shown would be parsed again on every redraw. */
+const MAX_HIGHLIGHT_CACHE = 2_000;
+const MAX_HIGHLIGHT_CACHE_CHARS = 4 * 1024 * 1024;
 
 const LEAF_LIKE_TYPES = new Set([
   'string',
@@ -548,14 +551,42 @@ export function highlightCodeLinesRegex(code: string, lang = ''): RoleLine[] {
   });
 }
 
+const themeRoleStyles = new WeakMap<TuiThemeTokens, Readonly<Record<SyntaxRole, RoleStyle>>>();
+
+/** Code in the theme's own colours. */
+export function codeRoleStyles(tokens: TuiThemeTokens): Readonly<Record<SyntaxRole, RoleStyle>> {
+  let styles = themeRoleStyles.get(tokens);
+  if (!styles) {
+    styles = {
+      keyword: { fg: tokens.secondary },
+      string: { fg: tokens.success },
+      number: { fg: tokens.warning },
+      comment: { fg: tokens.textFaint, italic: true },
+      function: { fg: tokens.info },
+      type: { fg: tokens.primary },
+      operator: { fg: tokens.textMuted },
+      property: { fg: tokens.text },
+      builtin: { fg: tokens.primary },
+      plain: { fg: tokens.text },
+    };
+    themeRoleStyles.set(tokens, styles);
+  }
+  return styles;
+}
+
 /** Convert theme-independent `RoleLine` tokens into typed `Cell[]` lines for the 2D compositor. */
-export function roleLinesToCells(roleLines: readonly RoleLine[], isLight = false, width?: number): Line[] {
+export function roleLinesToCells(
+  roleLines: readonly RoleLine[],
+  isLight = false,
+  width?: number,
+  styles: Readonly<Record<SyntaxRole, RoleStyle>> = isLight ? LIGHT_ROLE_STYLES : DARK_ROLE_STYLES,
+): Line[] {
   return roleLines.map((tokens) => {
     const cells: Line = [];
     let lineOverflow = false;
     for (const tok of tokens) {
       if (lineOverflow) break;
-      const style = syntaxRoleStyle(tok.role, isLight);
+      const style = styles[tok.role];
       for (const cluster of segmentGraphemes(tok.text)) {
         const cp = cluster.codePointAt(0);
         if (cp === undefined) continue;
@@ -660,13 +691,14 @@ export function roleLinesToCells(roleLines: readonly RoleLine[], isLight = false
 }
 
 /**
- * Synchronous-read / async-WASM-fill syntax highlighter with bounded FIFO cache (200 entries),
+ * Synchronous-read / async-WASM-fill syntax highlighter with a bounded FIFO cache,
  * theme-independent cached `RoleLine[]`, repaint callbacks, and deterministic `settle()`.
  */
 export const MAX_HIGHLIGHT_INPUT_CHARS = 512 * 1024;
 
 export class SyntaxHighlighter {
-  private readonly cache = new Map<string, RoleLine[]>();
+  private readonly cache = new Map<string, { readonly lines: RoleLine[]; readonly chars: number }>();
+  private cachedChars = 0;
   private readonly failed = new Set<string>();
   private readonly pending = new Map<string, Promise<void>>();
   private readonly listeners = new Set<() => void>();
@@ -689,7 +721,7 @@ export class SyntaxHighlighter {
     if (!langId) return null;
     const key = `${langId}:${createHash('sha256').update(code).digest('hex').slice(0, 16)}`;
     const hit = this.cache.get(key);
-    if (hit) return hit;
+    if (hit) return hit.lines;
 
     if (!isStreaming && !this.failed.has(key) && !this.pending.has(key)) {
       const p = this.service
@@ -700,11 +732,13 @@ export class SyntaxHighlighter {
             return;
           }
           const lines = spansToRoleLines(code, spans);
-          if (this.cache.size >= MAX_HIGHLIGHT_CACHE) {
-            const oldest = this.cache.keys().next().value;
-            if (oldest !== undefined) this.cache.delete(oldest);
+          for (const [oldest, { chars }] of this.cache) {
+            if (this.cache.size < MAX_HIGHLIGHT_CACHE && this.cachedChars + code.length <= MAX_HIGHLIGHT_CACHE_CHARS) break;
+            this.cache.delete(oldest);
+            this.cachedChars -= chars;
           }
-          this.cache.set(key, lines);
+          this.cache.set(key, { lines, chars: code.length });
+          this.cachedChars += code.length;
           this._generation += 1;
           for (const fn of [...this.listeners]) fn();
         })

@@ -598,6 +598,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'session.setOverrides': 'ui',
   'session.signal': 'ui',
   'session.tightenCeiling': 'ui',
+  'session.toolOutputs': 'ui',
   'session.tree': 'ui',
   'session.update': 'ui',
   'session.workspace.attach': 'ui',

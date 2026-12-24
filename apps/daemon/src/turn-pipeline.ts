@@ -2270,9 +2270,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 fleet.recordUsage(activeFleetNodeId, { toolCallCount: 1 });
               }
             },
-            onToolResult: (callId, status, detail, error) => {
+            onToolResult: (callId, status, detail, error, output) => {
               if (!isCurrentTurnActive()) return undefined;
-              const p = engine.emitToolResultWithHooks(ctx.session.id, ctx.turnId, callId, status, detail, error);
+              const p = engine.emitToolResultWithHooks(ctx.session.id, ctx.turnId, callId, status, detail, error, output);
               if (p) {
                 pendingToolResultHooks.add(p);
                 void p.finally(() => {

@@ -1161,7 +1161,7 @@ export async function executeHeadlessRun(
         if (env.event.tool.status === 'running') {
           // If a prior wave already received at least one result and another call missed its `turn.tool_result`,
           // close out the stale wave so `--max-turns` can never be permanently disabled.
-          if (sawResultSinceLastToolCall && activeToolWave.size > 0) {
+          if (sawResultSinceLastToolCall && activeToolWave.size > 0 && !activeToolWave.has(callId)) {
             activeToolWave.clear();
             modelTurnsObserved += 1;
             sawResultSinceLastToolCall = false;

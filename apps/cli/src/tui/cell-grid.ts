@@ -24,6 +24,15 @@ export interface Cell {
   verbatim?: boolean | undefined; // on row[0]: preserve leading indentation on copy (code/diff blocks)
   copyAs?: CopySource | undefined; // on row[0]: one table row drawn over several screen rows copies as this, once
   opens?: FullTable | undefined; // on row[0]: the link under a table with columns left out opens this
+  folds?: FoldedCode | undefined; // on row[0]: the last row of long code in a reply, where the rest is shown or put away
+}
+
+/** Long code in a reply. */
+export interface FoldedCode {
+  /** The same for the same code. */
+  readonly id: string;
+  readonly code: string;
+  readonly open: boolean;
 }
 
 /** A whole table, for when only some of its columns are shown. */
@@ -108,6 +117,7 @@ export function cloneCell(c: Cell): Cell {
     ...(c.verbatim !== undefined ? { verbatim: c.verbatim } : {}),
     ...(c.copyAs !== undefined ? { copyAs: c.copyAs } : {}),
     ...(c.opens !== undefined ? { opens: c.opens } : {}),
+    ...(c.folds !== undefined ? { folds: c.folds } : {}),
   };
 }
 

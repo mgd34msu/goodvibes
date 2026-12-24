@@ -667,6 +667,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'session.search': SCOPED_READ_PEER_FORBIDDEN,
   'session.setOverrides': OWNER_ONLY_SESSION_REQUIRED_RELAY,
   'session.tightenCeiling': SCOPED_WRITE_SESSION_REQUIRED,
+  'session.toolOutputs': SCOPED_READ_SESSION_REQUIRED,
   'session.update': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'settings.delete': ADMIN_FORBIDDEN_RELAY,
   'settings.get': SCOPED_READ_FORBIDDEN,

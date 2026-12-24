@@ -1,4 +1,4 @@
-import { stringToLine, type Line } from './cell-grid.ts';
+import { createEmptyCell, stringToLine, type Cell, type Line } from './cell-grid.ts';
 import type { MarkdownRow } from './markdown-table.ts';
 import { fitDisplayWidth, getDisplayWidth, stripAnsi, wrapAnsiLineDetailed } from './width.ts';
 
@@ -179,20 +179,29 @@ export class TranscriptWrapCache {
 const TEXT_INDENT = 3;
 
 /**
- * A rendered Markdown row as a transcript row. A table is already as wide as it will be, so its
- * rows become finished cells here: the box never copies, and each table row copies once, whole.
+ * A rendered Markdown row as a transcript row. Tables and code are already as wide as they will be,
+ * so their rows become finished cells here: a box never copies, and each table row copies once, whole.
  */
 export function markdownToTranscriptRow(row: MarkdownRow, cols: number): TranscriptRow {
-  if (!row.table && !row.opens) return row.text;
+  if (!row.table && !row.opens && !row.code) return row.text;
   const known = tableLines.get(row);
   if (known?.length === cols) return known;
-  const line = paintTableRow(row.text, row.table ?? { bars: [] }, cols);
+  const line = row.code ? placeCodeRow(row.code.line, cols) : paintTableRow(row.text, row.table ?? { bars: [] }, cols);
   if (row.opens && line[0]) line[0].opens = row.opens;
+  if (row.code?.folds && line[0]) line[0].folds = row.code.folds;
   tableLines.set(row, line);
   return line;
 }
 
-/** Cells already made for a table row, kept while the row itself is. */
+function placeCodeRow(code: Line, cols: number): Line {
+  const margin = (): Cell => ({ ...createEmptyCell(), chrome: true });
+  const line = [...Array.from({ length: TEXT_INDENT }, margin), ...code];
+  while (line.length < cols) line.push(margin());
+  line.length = cols;
+  return line;
+}
+
+/** Cells already made for a table or code row, kept while the row itself is. */
 const tableLines = new WeakMap<MarkdownRow, Line>();
 
 function paintTableRow(text: string, table: NonNullable<MarkdownRow['table']>, cols: number): Line {
@@ -211,11 +220,18 @@ function paintTableRow(text: string, table: NonNullable<MarkdownRow['table']>, c
 /** What later rows of a wrapped line stay lined up under: a bullet or number's text, a quote bar, a code frame, an indent. */
 const HANGING_INDENT_RE = /^(?:[│▎] |\s*(?:(?:•|\d{1,3}[.)])\s+)?)/;
 
+/** Painted rows that were read before; a turn that grows keeps most of its rows. */
+const finishedRows = new WeakMap<Line, { readonly cols: number; readonly rows: readonly WrappedTranscriptRow[] }>();
+
 export function computeWrappedTranscriptRows(rawLine: TranscriptRow, cols: number): readonly WrappedTranscriptRow[] {
   if (typeof rawLine !== 'string') {
+    const known = finishedRows.get(rawLine);
+    if (known?.cols === cols) return known.rows;
     const plain = rawLine.map((c) => c.char).join('').trimEnd();
     const fitted = fitDisplayWidth(plain, cols);
-    return [{ text: fitted, fittedText: fitted, plainLower: plain.toLowerCase(), line: rawLine }];
+    const rows = [{ text: fitted, fittedText: fitted, plainLower: plain.toLowerCase(), line: rawLine }];
+    finishedRows.set(rawLine, { cols, rows });
+    return rows;
   }
   const innerCols = Math.max(4, cols - 4);
   const plainRaw = stripAnsi(rawLine);

@@ -104,6 +104,7 @@ import {
   type RpcModelCatalogResponse,
   type TuiSessionActions,
 } from './tui-state.ts';
+import { loadWantedOutputs } from './tool-outputs.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
 
 export type { FullScreenTuiController, FullScreenTuiDeps, WorkspaceModalKind };
@@ -113,16 +114,30 @@ export { readSafeSavedBookmarkFile, sanitizeTranscriptAnsi };
 export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<void> {
   const tui = createInitialTuiState(deps);
   const syncRender = deps.syncRender ?? Boolean(deps.onReadyController || deps.subscribeStdin || deps.writeStdout);
-  const frameScheduler = createFrameScheduler(() => renderTuiFrame(tui), { syncRender, ...deps.frameSchedulerOptions });
+  const frameScheduler = createFrameScheduler(() => {
+    renderTuiFrame(tui);
+    loadWantedOutputs(tui, renderNow);
+  }, { syncRender, ...deps.frameSchedulerOptions });
   const scheduleRender = (priority: RenderPriority = 'immediate'): void => frameScheduler.scheduleRender(priority);
   const renderNow = (): void => scheduleRender('immediate');
 
   // Re-render markdown blocks whenever async `web-tree-sitter` WASM finishes parsing!
-  const unsubSyntax = tui.syntaxHighlighter.onReady(() => {
+  // A session opened with many pieces of code finishes them one by one, so those that come together are drawn together.
+  let recolorTimer: ReturnType<typeof setTimeout> | undefined;
+  const recolor = (): void => {
+    recolorTimer = undefined;
     rebuildTranscriptLines(tui);
     invalidateTreeProse(transcriptTrees(tui));
     renderNow();
+  };
+  const stopHighlighterEvents = tui.syntaxHighlighter.onReady(() => {
+    if (syncRender) recolor();
+    else recolorTimer ??= setTimeout(recolor, 30);
   });
+  const unsubSyntax = (): void => {
+    stopHighlighterEvents();
+    clearTimeout(recolorTimer);
+  };
 
   const refreshGitDirty = (): void => {
     if (tui.deps.sshActive) {

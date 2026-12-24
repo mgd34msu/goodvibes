@@ -1007,7 +1007,13 @@ export class MuseAgentDriver implements AgentDriver {
           const detail = typeof detailRaw === 'string' ? redactLocalText(detailRaw).slice(0, 200) : undefined;
           const turnRef = activeTurn;
           safeInvokeCallback(() => {
-            turnRef.callbacks.onToolResult(callId, failed ? 'error' : 'done', detail, failed ? (detail ?? 'Tool error') : undefined);
+            turnRef.callbacks.onToolResult(
+              callId,
+              failed ? 'error' : 'done',
+              detail,
+              failed ? (detail ?? 'Tool error') : undefined,
+              typeof detailRaw === 'string' ? { kind: 'text', text: detailRaw } : undefined,
+            );
           });
         }
       } else if (method === 'item/toolCall') {
@@ -1033,7 +1039,13 @@ export class MuseAgentDriver implements AgentDriver {
             : undefined;
           const turnRef = activeTurn;
           safeInvokeCallback(() => {
-            turnRef.callbacks.onToolResult(callId, isErr ? 'error' : 'done', detail, errText);
+            turnRef.callbacks.onToolResult(
+              callId,
+              isErr ? 'error' : 'done',
+              detail,
+              errText,
+              typeof params['detail'] === 'string' ? { kind: 'text', text: params['detail'] } : undefined,
+            );
           });
         }
       } else if (method === 'turn/completed') {

@@ -1,0 +1,75 @@
+import { diffOutput, diffText, type ToolOutput } from '@goodvibes/contracts';
+import { displayPath } from '@goodvibes/driver-core';
+
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
+}
+
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined);
+
+/** What a Claude Code tool call does, in the words GoodVibes' own tools use, or undefined for tools it doesn't know. */
+export function claudeToolLabel(name: string, input: unknown, cwd: string): string | undefined {
+  const args = asRecord(input);
+  if (!args) return undefined;
+  const file = str(args['file_path']) ?? str(args['notebook_path']);
+  const path = file && displayPath(file, cwd);
+  const oneLine = (v: unknown, max = 200): string | undefined => str(v)?.replace(/\s+/g, ' ').trim().slice(0, max);
+  const say = (verb: string, arg: string | undefined): string | undefined => arg && `${verb} ${arg}`;
+  switch (name) {
+    case 'Bash':
+      return say('Running', oneLine(args['command']));
+    case 'Read':
+      return say('Reading', path);
+    case 'Write':
+      return say('Writing', path);
+    case 'Edit':
+    case 'MultiEdit':
+    case 'NotebookEdit':
+      return say('Editing', path);
+    case 'Grep':
+      return say('Searching', oneLine(args['pattern']));
+    case 'Glob':
+      return say('Finding', oneLine(args['pattern']));
+    case 'WebFetch':
+      return say('Fetching', oneLine(args['url']));
+    case 'WebSearch':
+      return say('Searching web:', oneLine(args['query']));
+    case 'Task':
+    case 'Agent':
+      return oneLine(args['description']);
+    default:
+      return undefined;
+  }
+}
+
+/** What a finished call gave back: the lines an edit changed, the part of a file it read, or its text. */
+export function claudeToolOutput(result: unknown, text: string | undefined, cwd: string): ToolOutput | undefined {
+  const rec = asRecord(result);
+  const file = asRecord(rec?.['file']);
+  const patch = Array.isArray(rec?.['structuredPatch']) ? rec['structuredPatch'] : [];
+  const path = displayPath(str(rec?.['filePath']) ?? str(file?.['filePath']) ?? '', cwd);
+  if (patch.length > 0) {
+    const hunks = patch.flatMap((entry): string[] => {
+      const h = asRecord(entry);
+      const lines = Array.isArray(h?.['lines']) ? h['lines'].filter((l) => typeof l === 'string') : [];
+      if (!h || lines.length === 0) return [];
+      const at = (key: string): number => (typeof h[key] === 'number' ? h[key] : 0);
+      return [`@@ -${at('oldStart')},${at('oldLines')} +${at('newStart')},${at('newLines')} @@`, ...lines];
+    }).join('\n');
+    const diff = diffOutput([{ path, hunks }]);
+    if (diff) return diff;
+  }
+  if (rec?.['type'] === 'create' && typeof rec['content'] === 'string') {
+    const created = diffOutput([{ path, hunks: diffText('', rec['content']) }]);
+    if (created) return created;
+  }
+  if (typeof file?.['content'] === 'string') {
+    return {
+      kind: 'code',
+      text: file['content'],
+      ...(path ? { path } : {}),
+      firstLine: typeof file['startLine'] === 'number' && file['startLine'] > 0 ? Math.floor(file['startLine']) : 1,
+    };
+  }
+  return text ? { kind: 'text', text } : undefined;
+}

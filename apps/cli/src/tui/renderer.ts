@@ -23,8 +23,9 @@ import {
 import { formatMarkdownInline, isTableRow, isTableSeparator, renderMarkdownTable, type MarkdownRow } from './markdown-table.ts';
 import { renderMermaidBlock } from './mermaid.ts';
 import { type Line } from './cell-grid.ts';
+import { paintReplyCode, paintReplyCodeLine, paintReplyCodeWaiting, paintReplyDrawing, type CodeLook, type ReplyCodeRow } from './code-rows.ts';
 import { highlightCodeLinesRegex, SyntaxHighlighter, syntaxRoleStyle, type RoleLine } from './syntax-highlighter.ts';
-import { ansiBold, ansiDim, ansiWrap, isLightTuiTheme, resolveTuiTheme, type TuiThemePalette } from './themes.ts';
+import { ansiBold, ansiDim, ansiWrap, getThemeTokens, isLightTuiTheme, resolveTuiTheme, type TuiThemePalette } from './themes.ts';
 import { truncateDisplay, wrapAnsiLine } from './width.ts';
 
 function lineCellsToAnsi(line: Line, colorOn: boolean): string {
@@ -53,6 +54,13 @@ export interface RenderMarkdownOptions {
   readonly accessible?: boolean | undefined;
   /** When `true`, emit raw inline image escapes (only for linear/non-compositor output). */
   readonly inlineImages?: boolean | undefined;
+  /**
+   * For the full-screen transcript, where code is drawn as numbered rows and long code can be
+   * folded: whether the code with this id was unfolded. Printed output keeps its frames.
+   */
+  readonly isCodeOpen?: ((id: string) => boolean) | undefined;
+  /** The terminal's own background, once it has said what that is. */
+  readonly terminalBg?: (() => string | undefined) | undefined;
   /** Out-of-band callback invoked for image payloads so full-screen compositors never shred APC/OSC 1337 into cells. */
   readonly onInlineImage?: ((payload: InlineImagePayload) => void) | undefined;
 }
@@ -251,6 +259,51 @@ function renderTableLines(rows: readonly string[], theme: TuiThemePalette, width
     : rows.map((r) => lineRow(formatMarkdownProseLine(r, theme, width)));
 }
 
+const codeRow = (row: ReplyCodeRow): MarkdownRow => ({ text: row.line.map((c) => c.char).join('').trimEnd(), code: row });
+
+/** Where code ends, in line with the times of tool calls. */
+const getCodeWidth = (columns?: number): number => getTableWidth(columns) - 1;
+
+function codeLook(theme: TuiThemePalette, options?: RenderMarkdownOptions): CodeLook {
+  return {
+    tokens: getThemeTokens(theme),
+    isLight: isLightTuiTheme(theme),
+    terminalBg: options?.terminalBg?.(),
+    highlighter: options?.syntaxHighlighter ?? DEFAULT_SYNTAX_HIGHLIGHTER,
+  };
+}
+
+/** A whole block of code. `unfinished` code is about to change, so its colours are worked out the quick way. */
+function renderCodeBlock(
+  lines: readonly string[],
+  lang: string,
+  theme: TuiThemePalette,
+  columns: number | undefined,
+  options: RenderMarkdownOptions | undefined,
+  unfinished = false,
+): MarkdownRow[] {
+  const width = getTerminalWidth(columns);
+  const diagram = lang === 'mermaid' ? renderMermaidBlock(lines, Math.max(20, width - 2)) : null;
+  if (options?.isCodeOpen) {
+    const look = codeLook(theme, options);
+    const codeWidth = getCodeWidth(columns);
+    const rows = diagram
+      ? paintReplyDrawing(diagram, lang, codeWidth, look)
+      : paintReplyCode(lines.join('\n'), lang, codeWidth, unfinished ? { ...look, highlighter: undefined } : look, options.isCodeOpen);
+    return rows.map(codeRow);
+  }
+  const bar = ansiWrap(theme.border, '│');
+  const highlighter = options?.syntaxHighlighter ?? DEFAULT_SYNTAX_HIGHLIGHTER;
+  const body = diagram
+    ? diagram.map((line) => lineCellsToAnsi(line, Boolean(theme.accent)))
+    : highlighter.highlightOrFallback(lines.join('\n'), lang, unfinished).map((line) => roleLineToAnsi(line, theme));
+  return [
+    lineRow(ansiWrap(theme.border, `┌─ ${lang} ${'─'.repeat(Math.max(4, width - lang.length - 5))}`)),
+    ...body.map((text) => lineRow(`${bar} ${text}`)),
+    lineRow(ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`)),
+  ];
+}
+
 function formatMarkdownProseLine(raw: string, theme: TuiThemePalette, width: number): string {
   const safeRaw = stripAllAnsi(raw);
   const colorOn = Boolean(theme.accent);
@@ -284,7 +337,6 @@ export function renderMarkdownRows(
   options?: RenderMarkdownOptions,
 ): MarkdownRow[] {
   const width = getTerminalWidth(columns);
-  const highlighter = options?.syntaxHighlighter ?? DEFAULT_SYNTAX_HIGHLIGHTER;
   const lines = markdown.split('\n');
   const rows: MarkdownRow[] = [];
   const out = { push: (text: string): void => { rows.push(lineRow(text)); } };
@@ -302,29 +354,11 @@ export function renderMarkdownRows(
     tableBufChars = 0;
   };
 
-  const flushCodeFence = (): void => {
-    const rawLines = codeBuf;
-    const source = rawLines.join('\n');
+  const flushCodeFence = (unfinished: boolean): void => {
+    const source = codeBuf;
     codeBuf = [];
     codeBufChars = 0;
-    if (codeLang === 'mermaid') {
-      const renderedDiagram = renderMermaidBlock(rawLines, Math.max(20, width - 2));
-      if (renderedDiagram) {
-        const colorOn = Boolean(theme.accent);
-        out.push(ansiWrap(theme.border, `┌─ mermaid ${'─'.repeat(Math.max(4, width - 12))}`));
-        for (const diagLine of renderedDiagram) {
-          out.push(`${ansiWrap(theme.border, '│')} ${lineCellsToAnsi(diagLine, colorOn)}`);
-        }
-        out.push(ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`));
-        return;
-      }
-    }
-    out.push(ansiWrap(theme.border, `┌─ ${codeLang} ${'─'.repeat(Math.max(4, width - codeLang.length - 5))}`));
-    const roleLines = highlighter.highlightOrFallback(source, codeLang, false);
-    for (const roleLine of roleLines) {
-      out.push(`${ansiWrap(theme.border, '│')} ${roleLineToAnsi(roleLine, theme)}`);
-    }
-    out.push(ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`));
+    for (const row of renderCodeBlock(source, codeLang, theme, columns, options, unfinished)) rows.push(row);
   };
 
   let inlineImageCount = 0;
@@ -340,7 +374,7 @@ export function renderMarkdownRows(
         codeBufChars = 0;
       } else {
         inCodeFence = false;
-        flushCodeFence();
+        flushCodeFence(false);
       }
       continue;
     }
@@ -400,7 +434,7 @@ export function renderMarkdownRows(
   }
   if (inCodeFence) {
     inCodeFence = false;
-    flushCodeFence();
+    flushCodeFence(true);
   }
   flushTable();
   return rows;
@@ -417,6 +451,7 @@ export class StreamingMarkdownRenderer {
   private codeLang = 'code';
   private codeBuf: string[] = [];
   private codeBufChars = 0;
+  private codeRowsDrawn = 0;
   private mermaidBuf: string[] = [];
   private mermaidBufChars = 0;
   private tableBuf: string[] = [];
@@ -457,39 +492,21 @@ export class StreamingMarkdownRenderer {
     const fenceMatch = /^```(.*)$/.exec(raw.trimStart());
     if (fenceMatch) {
       const prefix = this.flushTable(theme, width);
-      const codeBar = ansiWrap(theme.border, '│');
-      const codeEnd = lineRow(ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`));
       if (!this.inCodeFence) {
         this.inCodeFence = true;
         this.codeLang = sanitizeDisplayText(fenceMatch[1] ?? '').toLowerCase().split(/\s+/)[0] || 'code';
         this.codeBuf = [];
         this.codeBufChars = 0;
+        this.codeRowsDrawn = 0;
         if (this.codeLang === 'mermaid') {
           this.mermaidBuf = [];
           this.mermaidBufChars = 0;
           return prefix;
         }
+        if (this.options?.isCodeOpen) return prefix;
         return [...prefix, lineRow(ansiWrap(theme.border, `┌─ ${this.codeLang} ${'─'.repeat(Math.max(4, width - this.codeLang.length - 5))}`))];
       }
-      this.inCodeFence = false;
-      if (this.codeLang === 'mermaid') {
-        const lines = this.mermaidBuf;
-        this.mermaidBuf = [];
-        this.mermaidBufChars = 0;
-        const rendered = renderMermaidBlock(lines, Math.max(20, width - 2));
-        const colorOn = Boolean(theme.accent);
-        const body = rendered
-          ? rendered.map((l) => lineRow(`${codeBar} ${lineCellsToAnsi(l, colorOn)}`))
-          : lines.map((l) => lineRow(`${codeBar} ${highlightCodeLine(l, 'mermaid', theme)}`));
-        return [...prefix, lineRow(ansiWrap(theme.border, `┌─ mermaid ${'─'.repeat(Math.max(4, width - 12))}`)), ...body, codeEnd];
-      }
-      if (this.codeBuf.length > 0) {
-        const highlighter = this.options?.syntaxHighlighter ?? DEFAULT_SYNTAX_HIGHLIGHTER;
-        highlighter.highlight(this.codeBuf.join('\n'), this.codeLang, false);
-        this.codeBuf = [];
-        this.codeBufChars = 0;
-      }
-      return [...prefix, codeEnd];
+      return [...prefix, ...this.endCode(theme, width)];
     }
     if (this.inCodeFence) {
       if (this.codeLang === 'mermaid') {
@@ -502,6 +519,11 @@ export class StreamingMarkdownRenderer {
       if (this.codeBuf.length < MAX_STREAM_BLOCK_LINES && this.codeBufChars + raw.length <= MAX_STREAM_BLOCK_CHARS) {
         this.codeBuf.push(raw);
         this.codeBufChars += raw.length;
+      }
+      if (this.options?.isCodeOpen) {
+        const rows = paintReplyCodeLine(raw, this.codeBuf.length, this.codeLang, getCodeWidth(this.columns), codeLook(theme, this.options));
+        this.codeRowsDrawn += rows.length;
+        return rows.map(codeRow);
       }
       const highlighter = this.options?.syntaxHighlighter ?? DEFAULT_SYNTAX_HIGHLIGHTER;
       const roleLine = highlighter.highlightOrFallback(raw, this.codeLang, true)[0];
@@ -551,6 +573,24 @@ export class StreamingMarkdownRenderer {
     return [...prefix, lineRow(formatMarkdownProseLine(raw, theme, width))];
   }
 
+  /** What is left to draw once a block of code is whole, or its reply has ended. */
+  private endCode(theme: TuiThemePalette, width: number): MarkdownRow[] {
+    this.inCodeFence = false;
+    const code = this.codeBuf;
+    const mermaid = this.mermaidBuf;
+    this.codeBuf = [];
+    this.codeBufChars = 0;
+    this.mermaidBuf = [];
+    this.mermaidBufChars = 0;
+    if (this.codeLang === 'mermaid') return renderCodeBlock(mermaid, 'mermaid', theme, this.columns, this.options);
+    if (this.options?.isCodeOpen) {
+      return code.length > 0 ? renderCodeBlock(code, this.codeLang, theme, this.columns, this.options).slice(this.codeRowsDrawn) : [];
+    }
+    // Its colours are ready by the time the whole reply is drawn again.
+    if (code.length > 0) (this.options?.syntaxHighlighter ?? DEFAULT_SYNTAX_HIGHLIGHTER).highlight(code.join('\n'), this.codeLang, false);
+    return [lineRow(ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`))];
+  }
+
   private flushTable(theme: TuiThemePalette, width: number): MarkdownRow[] {
     if (this.tableBuf.length === 0) return [];
     const rows = this.tableBuf;
@@ -582,6 +622,21 @@ export class StreamingMarkdownRenderer {
     return output;
   }
 
+  private drawsPendingCode(): boolean {
+    return this.inCodeFence && this.codeLang !== 'mermaid' && this.options?.isCodeOpen !== undefined;
+  }
+
+  /** The line of code still arriving, or how much more has arrived than is shown. */
+  peekPendingCode(): readonly MarkdownRow[] {
+    if (!this.drawsPendingCode()) return [];
+    const look = codeLook(this.getTheme(), this.options);
+    const width = getCodeWidth(this.columns);
+    const line = this.buffer.replace(/\r/g, '');
+    // It may be the end of the code.
+    const next = !line || line.trimStart().startsWith('`') ? [] : paintReplyCodeLine(line, this.codeBuf.length + 1, this.codeLang, width, look);
+    return [...next, ...paintReplyCodeWaiting(this.codeBuf.length, width, look)].map(codeRow);
+  }
+
   /** The table still arriving, drawn as far as it has come. */
   peekPendingTable(): readonly MarkdownRow[] {
     if (this.tableBuf.length === 0) return [];
@@ -603,7 +658,7 @@ export class StreamingMarkdownRenderer {
     for (const row of this.mermaidBuf) {
       for (const part of row.replace(/\r/g, '').split('\n')) out.push(part);
     }
-    if (this.buffer.length > 0) {
+    if (this.buffer.length > 0 && !this.drawsPendingCode()) {
       for (const part of this.buffer.replace(/\r/g, '').split('\n')) out.push(part);
     }
     return out;
@@ -619,28 +674,8 @@ export class StreamingMarkdownRenderer {
       for (const row of this.renderCompleteLine(tail)) output.push(row);
     }
     for (const row of this.flushTable(theme, width)) output.push(row);
-    const codeBar = ansiWrap(theme.border, '│');
-    const codeEnd = lineRow(ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`));
-    if (this.inCodeFence) {
-      this.inCodeFence = false;
-      if (this.codeLang === 'mermaid') {
-        if (this.mermaidBuf.length > 0) {
-          const lines = this.mermaidBuf;
-          this.mermaidBuf = [];
-          this.mermaidBufChars = 0;
-          const rendered = renderMermaidBlock(lines, Math.max(20, width - 2));
-          const colorOn = Boolean(theme.accent);
-          const body = rendered
-            ? rendered.map((l) => lineRow(`${codeBar} ${lineCellsToAnsi(l, colorOn)}`))
-            : lines.map((l) => lineRow(`${codeBar} ${highlightCodeLine(l, 'mermaid', theme)}`));
-          output.push(lineRow(ansiWrap(theme.border, `┌─ mermaid ${'─'.repeat(Math.max(4, width - 12))}`)), ...body, codeEnd);
-        }
-      } else {
-        this.codeBuf = [];
-        this.codeBufChars = 0;
-        output.push(codeEnd);
-      }
-    }
+    if (this.inCodeFence && (this.codeLang !== 'mermaid' || this.mermaidBuf.length > 0)) output.push(...this.endCode(theme, width));
+    this.inCodeFence = false;
     this.codeBuf = [];
     this.codeBufChars = 0;
     this.mermaidBuf = [];

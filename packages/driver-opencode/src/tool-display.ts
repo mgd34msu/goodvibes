@@ -1,0 +1,51 @@
+import { diffOutput, diffText, type ToolOutput } from '@goodvibes/contracts';
+import { displayPath } from '@goodvibes/driver-core';
+
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
+}
+
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
+
+/** A file's lines out of OpenCode's read result, which numbers each one: `<content>`, then `12: text`. */
+function readLines(text: string, path: string): ToolOutput | undefined {
+  const [, body] = /<type>file<\/type>\s*<content>\n([\s\S]*)/.exec(text) ?? [];
+  if (body === undefined) return undefined;
+  const lines: string[] = [];
+  let firstLine = 0;
+  for (const line of body.split('\n')) {
+    const m = /^(\d+): ?(.*)$/s.exec(line);
+    if (!m || (firstLine > 0 && Number(m[1]) !== firstLine + lines.length)) break;
+    if (firstLine === 0) firstLine = Number(m[1]);
+    lines.push(m[2]!);
+  }
+  return firstLine > 0 ? { kind: 'code', text: lines.join('\n'), firstLine, ...(path ? { path } : {}) } : undefined;
+}
+
+/** What a finished OpenCode call gave back: the lines an edit changed, the part of a file it read, or its text. */
+export function openCodeToolOutput(
+  tool: string,
+  state: Record<string, unknown> | null | undefined,
+  text: string | undefined,
+  cwd: string,
+): ToolOutput | undefined {
+  const input = asRecord(state?.['input']);
+  const meta = asRecord(state?.['metadata']);
+  const file = str(input?.['filePath']) ?? str(meta?.['filepath']);
+  const path = file ? displayPath(file, cwd) : '';
+  const files = Array.isArray(meta?.['files']) ? meta['files'].flatMap((entry) => {
+    const f = asRecord(entry);
+    const hunks = str(f?.['diff']) ?? str(f?.['patch']);
+    const at = str(f?.['relativePath']) ?? str(f?.['filePath']) ?? str(f?.['file']);
+    return hunks && at ? [{ path: displayPath(at, cwd), hunks }] : [];
+  }) : [];
+  const hunks = str(meta?.['diff']) ?? str(asRecord(meta?.['filediff'])?.['patch']);
+  const changed = diffOutput(files.length > 0 ? files : hunks ? [{ path, hunks }] : []);
+  if (changed) return changed;
+  if (tool === 'write' && meta?.['exists'] === false && typeof input?.['content'] === 'string') {
+    const created = diffOutput([{ path, hunks: diffText('', input['content']) }]);
+    if (created) return created;
+  }
+  if (!text) return undefined;
+  return (tool === 'read' ? readLines(text, path) : undefined) ?? { kind: 'text', text };
+}

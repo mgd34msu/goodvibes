@@ -3,7 +3,7 @@ import { createEmptyCell, mixHex, stringToLine, type Cell, type Line } from './c
 import type { TuiThemeTokens } from './themes.ts';
 import { countOf, formatElapsed, type ResultPart, type ToolGroup } from './tool-words.ts';
 import { getDisplayWidth, truncateDisplay } from './width.ts';
-import type { LaneEvent } from './work-tree.ts';
+import type { LaneEvent, PaintedWorkTreeBlock } from './work-tree.ts';
 
 /** One piece of a row's text in one colour. */
 export interface TextPart {
@@ -76,7 +76,7 @@ function keycaps(keys: readonly (readonly [key: string, does: string])[], tokens
 }
 
 /** The link under a cut-off table when it is the selected row: marked at the left, with its keys after it. */
-export function selectTableLink(line: Line, focusBar: string, tokens: TuiThemeTokens): Line {
+function selectTableLink(line: Line, focusBar: string, tokens: TuiThemeTokens): Line {
   const end = line.findLastIndex((c) => c.char.trim() !== '') + 1;
   const cells: Line = line.slice(0, end).map((c) => ({
     ...c,
@@ -88,6 +88,37 @@ export function selectTableLink(line: Line, focusBar: string, tokens: TuiThemeTo
   if (end + 3 + caps.length <= line.length) cells.push(...gap(3), ...caps);
   while (cells.length < line.length) cells.push(createEmptyCell());
   return cells;
+}
+
+/** The end of long code in a reply when it is the selected row: marked at the left and filled like other selected rows. */
+function selectCodeEnd(line: Line, focusBar: string, tokens: TuiThemeTokens): Line {
+  const start = line.findIndex((c) => c.bg !== '');
+  const end = line.findLastIndex((c) => c.bg !== '') + 1;
+  const tint = line[start]?.bg;
+  return line.map((c, i) => {
+    if (i === 0) return { ...c, char: focusBar, fg: tokens.brand, bold: true };
+    if (i < start || i >= end) return c;
+    return {
+      ...c,
+      fg: c.fg === tokens.textFaint || c.fg === tokens.textMuted ? tokens.text : c.fg,
+      bg: c.bg === tint ? selectionFill(tokens, (i - start) / (end - start)) : c.bg,
+    };
+  });
+}
+
+/** A row of a reply as the selected one. */
+export function selectTextRow(line: Line, focusBar: string, tokens: TuiThemeTokens): Line {
+  return line[0]?.folds ? selectCodeEnd(line, focusBar, tokens) : selectTableLink(line, focusBar, tokens);
+}
+
+/** The block of a reply's row that can be selected: the link under a cut-off table, or the end of long code. */
+export function textRowBlock(line: Line, name: string, row: number): PaintedWorkTreeBlock | undefined {
+  const table = line[0]?.opens;
+  const code = line[0]?.folds;
+  const at = { startRow: row, endRow: row };
+  if (table) return { id: `table:${name}`, kind: 'table', ...at, rawContent: table.markdown, table };
+  if (code) return { id: `code:${name}`, kind: 'code', ...at, rawContent: code.code, code };
+  return undefined;
 }
 
 /**

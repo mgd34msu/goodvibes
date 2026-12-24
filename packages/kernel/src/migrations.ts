@@ -826,6 +826,21 @@ function applyCoreV6TrustedWorkspaces(db: Database): void {
   db.exec(CORE_V6_TRUSTED_WORKSPACES_DDL);
 }
 
+/** What tool calls gave back (zstd-compressed text), apart from the messages so those stay small. */
+const CORE_V7_TOOL_OUTPUTS_DDL = `
+  CREATE TABLE IF NOT EXISTS tool_outputs (
+    session_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    call_id TEXT NOT NULL,
+    body BLOB NOT NULL,
+    PRIMARY KEY (session_id, turn_id, call_id)
+  );
+`;
+
+function applyCoreV7ToolOutputs(db: Database): void {
+  db.exec(CORE_V7_TOOL_OUTPUTS_DDL);
+}
+
 export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -862,5 +877,11 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'core_v4_trusted_workspaces',
     checksumSource: CORE_V6_TRUSTED_WORKSPACES_DDL,
     up: applyCoreV6TrustedWorkspaces,
+  },
+  {
+    version: 7,
+    name: 'core_v4_tool_outputs',
+    checksumSource: CORE_V7_TOOL_OUTPUTS_DDL,
+    up: applyCoreV7ToolOutputs,
   },
 ];

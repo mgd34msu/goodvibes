@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import {
+  boundToolOutput,
+  describeToolOutput,
   permissionModeToAutonomyLevel,
   type ApprovalRecord,
   type ApprovalScope,
@@ -18,6 +20,7 @@ import {
   type RiskClass,
   type SessionRecord,
   type ToolActivitySummary,
+  type ToolOutput,
   type TurnUsage,
   unrefTimer,
 } from '@goodvibes/contracts';
@@ -36,7 +39,7 @@ import {
   type OwnerApproval,
   type TurnInputParty,
 } from '@goodvibes/policy';
-import { redactLocalText, StreamingSecretScrubber } from '@goodvibes/redaction';
+import { redactLocalText, redactTextPreservingLines, StreamingSecretScrubber } from '@goodvibes/redaction';
 import {
   assertNotGoodVibesProductHome,
   FORBIDDEN_SYSTEM_PREFIXES,
@@ -240,6 +243,14 @@ export interface SessionEngineOptions {
    * modules' queued effects from burning retry attempts into the dead-letter queue.
    */
   readonly skipUnregisteredOutboxKinds?: boolean | undefined;
+}
+
+/** Take secrets out of a tool's output, line for line. A diff's marks are set aside so a secret spread over its lines is still found. */
+function redactToolOutput(output: ToolOutput, secrets: readonly string[] | undefined): ToolOutput {
+  if (output.kind !== 'diff') return { ...output, text: redactTextPreservingLines(output.text, secrets) };
+  const lines = output.text.split('\n');
+  const clean = redactTextPreservingLines(lines.map((line) => line.slice(1)).join('\n'), secrets).split('\n');
+  return { ...output, text: lines.map((line, i) => line.slice(0, 1) + (clean[i] ?? '')).join('\n') };
 }
 
 export class SessionEngine {
@@ -1181,8 +1192,9 @@ export class SessionEngine {
     status: 'done' | 'error' | 'cancelled',
     detail?: string,
     error?: string,
+    output?: ToolOutput,
   ): void {
-    void this.emitToolResultWithHooks(sessionId, turnId, callId, status, detail, error).catch(() => {});
+    void this.emitToolResultWithHooks(sessionId, turnId, callId, status, detail, error, output).catch(() => {});
   }
 
   async emitToolResultWithHooks(
@@ -1192,6 +1204,7 @@ export class SessionEngine {
     status: 'done' | 'error' | 'cancelled',
     detail?: string,
     error?: string,
+    output?: ToolOutput,
   ): Promise<string | undefined> {
     this.markTurnExecutedTool(sessionId, turnId);
     const metaKey = SessionEngine.toolMetaKey(sessionId, turnId, callId);
@@ -1203,6 +1216,7 @@ export class SessionEngine {
     const safeError = error !== undefined ? redactLocalText(error, extraSecrets) : undefined;
     const safeCallDetail = meta?.callDetail !== undefined ? redactLocalText(meta.callDetail, extraSecrets) : undefined;
     const safeRawCommand = meta?.rawCommand !== undefined ? redactLocalText(meta.rawCommand, extraSecrets) : undefined;
+    const kept = output?.text ? boundToolOutput(redactToolOutput(output, extraSecrets)) : undefined;
     this.sink.commit([
       {
         event: {
@@ -1214,8 +1228,10 @@ export class SessionEngine {
           ...(safeDetail !== undefined ? { detail: safeDetail } : {}),
           ...(safeError !== undefined ? { error: safeError } : {}),
           finishedAt: Date.now(),
+          ...(kept ? { output: describeToolOutput(kept) } : {}),
         },
         sessionId,
+        ...(kept ? { toolOutput: kept.text } : {}),
       },
     ]);
     if (!this.lifecycleHooks?.onPostTool) return undefined;
@@ -2147,6 +2163,7 @@ export class SessionEngine {
         copied.map((message) => ({ event: { type: 'message.upserted' as const, message }, sessionId: forked.id }));
       if (forkedResult.activeLeafId) forkEvents.push({ event: { type: 'session.updated', session: forkedResult }, sessionId: forked.id });
       this.sink.commit(forkEvents);
+      this.sink.copyToolOutputs(sourceSessionId, forked.id);
     }
     // Propagate untrusted-content exposure, retained taint ledger, AND security sessionOverrides (including monotonic turnInputParty pin & permissionMode)
     const srcOverrides = this.getSessionOverrides(sourceSessionId);

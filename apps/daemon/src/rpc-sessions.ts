@@ -60,6 +60,7 @@ import {
   isPrincipalAllowedSession,
   isRestrictedDevicePrincipal,
   reclampSessionCeilingForLiveGlobal,
+  redactRpcOutputForPrincipal,
   requestPrincipalStorage,
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
@@ -808,6 +809,25 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const detail = await sink.getSessionDetailAsync(p.sessionId);
       if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
       return sanitizeSessionDetailForPrincipal(detail, caller, buildExportRedactionContext());
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.toolOutputs',
+    riskClass: 'read',
+    description: 'Fetch what the tool calls of one turn gave back, such as command output, file text and diffs',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      turnId: z.string().min(1),
+      callIds: z.array(z.string().min(1)).min(1).max(64),
+    }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      return redactRpcOutputForPrincipal(
+        { outputs: sink.getToolOutputs(p.sessionId, p.turnId, p.callIds) },
+        requestPrincipalStorage.getStore(),
+        buildExportRedactionContext(),
+      );
     },
   });
 

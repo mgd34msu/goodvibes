@@ -904,7 +904,7 @@ describe('CLI & TUI surface hardening and isolation', () => {
     // MED-13: paintWorkTree with fractional, NaN, Infinity, huge, and narrow widths
     const events = [
       { kind: 'turn' as const, id: 't1', lane: 'main', label: 'Turn 1' },
-      { kind: 'bead' as const, id: 'b1', lane: 'main', tool: 'exec', status: 'ok' as const, body: ['line 1'] },
+      { kind: 'bead' as const, id: 'b1', lane: 'main', tool: 'exec', status: 'ok' as const, body: { kind: 'text' as const, text: 'line 1' }, opensItself: true },
     ];
     for (const [inputW, expectedW] of [
       [45.7, 45],

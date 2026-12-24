@@ -597,7 +597,8 @@ export function renderTuiFrame(s: TuiSessionState): void {
 
   const transcriptRows = layoutTranscript(s, {
     theme,
-    themeKey: Object.values(theme).join(' '),
+    themeKey: [...Object.values(theme), s.probedPalette?.background].join(' '),
+    terminalBg: s.probedPalette?.background,
     cols,
     focus: s.workTreeFocus,
     syntaxHighlighter: s.syntaxHighlighter,
@@ -611,7 +612,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
       pendingPreview.push(ansiWrap(theme.muted, seg));
     }
   }
-  for (const row of s.mdStream.peekPendingTable()) pendingPreview.push(markdownToTranscriptRow(row, cols));
+  for (const row of [...s.mdStream.peekPendingTable(), ...s.mdStream.peekPendingCode()]) pendingPreview.push(markdownToTranscriptRow(row, cols));
   for (const pending of s.mdStream.peekPendingLines()) {
     for (const seg of stripAllAnsi(pending).replace(/\r\n?/g, '\n').split('\n')) {
       pendingPreview.push(seg);

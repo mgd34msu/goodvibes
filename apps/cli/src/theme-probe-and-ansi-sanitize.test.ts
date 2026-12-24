@@ -879,23 +879,24 @@ describe('theme probe and ansi sanitize', () => {
     });
     await ready;
 
-    const findCodeBorderWidth = (): number => {
+    // The language stands at the right edge of the code's first row.
+    const findCodeEdge = (): number => {
       const lines = ctrl!.getLastFrame()!.historyLines.map((line) => line.map((c) => c.char).join('').trimEnd());
-      const border = lines.find((l) => l.includes('┌─ ts '));
-      expect(border).toBeDefined();
-      return getDisplayWidth(border!);
+      const first = lines.find((l) => /^ {3} +1 .* ts$/.test(l));
+      expect(first).toBeDefined();
+      return getDisplayWidth(first!);
     };
 
-    const wideBorderWidth = findCodeBorderWidth();
-    expect(wideBorderWidth).toBeGreaterThan(80);
+    const wideEdge = findCodeEdge();
+    expect(wideEdge).toBeGreaterThan(80);
 
     // Shrink terminal width and trigger stdout `resize`
     cols = 54;
     process.stdout.emit('resize');
 
-    const narrowBorderWidth = findCodeBorderWidth();
-    expect(narrowBorderWidth).toBeLessThanOrEqual(52);
-    expect(narrowBorderWidth).toBeLessThan(wideBorderWidth);
+    const narrowEdge = findCodeEdge();
+    expect(narrowEdge).toBeLessThanOrEqual(52);
+    expect(narrowEdge).toBeLessThan(wideEdge);
 
     ctrl!.exit();
     await loop;

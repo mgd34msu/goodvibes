@@ -344,7 +344,11 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
     const sink = new EventSink(':memory:', { secretValuesProvider: () => [secretVal] });
     const engine = new SessionEngine(sink);
     engine.setSecretValuesProvider(() => [secretVal]);
+    let turnId = '';
     engine.setTurnExecutor(async (ctx) => {
+      turnId = ctx.turnId;
+      engine.emitToolCall(ctx.session.id, ctx.turnId, { callId: 'call_1', toolName: 'exec', label: 'Running env', status: 'running', startedAt: 1 });
+      await engine.emitToolResultWithHooks(ctx.session.id, ctx.turnId, 'call_1', 'done', 'exit 0', undefined, { kind: 'text', text: `first\nkey=${secretVal}\nlast` });
       engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `Reply to ${ctx.prompt}`);
     });
     try {
@@ -386,11 +390,20 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       }
       expect(forked.activeLeafId).toBe(forkedMsgs[forkedMsgs.length - 1]!.id);
 
+      // What a call gave back is kept whole but for secrets, and goes with a copy of the session
+      const kept = sink.getToolOutputs(sess.id, turnId, ['call_1']);
+      expect(kept[0]?.text).toMatch(/^first\nkey=.*\nlast$/);
+      expect(kept[0]?.text).not.toContain(secretVal);
+      expect(asstMsg.tools?.[0]?.output).toMatchObject({ kind: 'text', lines: 3 });
+      const forkedTurnId = forkedMsgs.at(-1)!.turnId!;
+      expect(sink.getToolOutputs(forked.id, forkedTurnId, ['call_1'])).toEqual(kept);
+
       // Rewind branch_a back to m2a: MUST update activeLeafId, prune branch_a summary for deleted leaf, and preserve sibling branch_b!
       sink.saveBranchSummary({ sessionId: sess.id, branchId: 'branch_a', leafMessageId: asstMsg.id, summary: 'deleted leaf summary' });
       sink.saveBranchSummary({ sessionId: sess.id, branchId: 'branch_b', leafMessageId: 'm2b', summary: 'sibling summary' });
       const removed = sink.rewindSessionMessages(sess.id, 'm2a');
       expect(removed).toBe(2);
+      expect(sink.getToolOutputs(sess.id, turnId, ['call_1'])).toEqual([]);
       expect(sink.getSession(sess.id)?.activeLeafId).toBe('m2a');
       expect(sink.getMessage('m2b')?.content).toBe('ans B');
       expect(sink.listBranchSummaries(sess.id).map((s) => s.leafMessageId)).toEqual(['m2b']);

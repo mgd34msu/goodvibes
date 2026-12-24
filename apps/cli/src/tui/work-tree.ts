@@ -1,19 +1,33 @@
+import type { ToolOutputInfo } from '@goodvibes/contracts';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from '../private-state-file.ts';
-import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
+import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import {
   clampTerminalDimension,
   createEmptyCell,
   MAX_TERMINAL_DIMENSION,
   mixHex,
-  stringToLine,
   type Cell,
+  type FoldedCode,
   type FullTable,
   type Line,
 } from './cell-grid.ts';
+import { paintToolBody, type PaintedBody, type ToolBody } from './code-rows.ts';
+import type { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS, type TuiThemeTokens } from './themes.ts';
 import type { ResultPart, ToolGroup } from './tool-words.ts';
-import { drawRowText, groupBeads, isGroupOpen, resultParts, selectionFill, selectTableLink, timePart, type TextPart, type TreeRowText } from './tree-row.ts';
-import { getDisplayWidth, truncateDisplay } from './width.ts';
+import {
+  drawRowText,
+  groupBeads,
+  isGroupOpen,
+  resultParts,
+  selectionFill,
+  selectTextRow,
+  textRowBlock,
+  timePart,
+  type TextPart,
+  type TreeRowText,
+} from './tree-row.ts';
+import { getDisplayWidth } from './width.ts';
 
 /**
  * Git-graph multi-lane Work Tree layout, Unicode/ASCII glyph sets, foldable bead rows,
@@ -75,7 +89,17 @@ export const LANE_PALETTE: readonly string[] = [
   '#58a6ff', '#d2a8ff', '#7ee787', '#ffa657', '#ff7b72', '#79c0ff', '#e3b341', '#f778ba',
 ];
 
-export type BeadStatus = 'running' | 'ok' | 'warn' | 'error' | 'cancelled' | 'bg';
+/** A tool call's kept output, by the call it belongs to. */
+export interface ToolOutputSource {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly callId: string;
+  readonly info: ToolOutputInfo;
+  /** Why the call failed, when it did. */
+  readonly error: string;
+}
+
+export type BeadStatus ='running' | 'ok' | 'warn' | 'error' | 'cancelled' | 'bg';
 
 export type LaneEvent =
   /** `startedAt` while the turn works: its row then shows the time so far. */
@@ -99,9 +123,12 @@ export type LaneEvent =
       readonly count?: number | undefined;
       /** The calls a shared row stands for. */
       readonly members?: readonly string[] | undefined;
-      readonly bodyLines?: readonly string[] | undefined;
-      readonly diffSummary?: string | undefined;
-      readonly isDiff?: boolean | undefined;
+      /** What it shows when opened. */
+      readonly body?: ToolBody | undefined;
+      /** Where to fetch that from, when only the start of it is known here. */
+      readonly output?: ToolOutputSource | undefined;
+      /** It opens without being asked: a change to a file, or a failure. */
+      readonly opensItself?: boolean | undefined;
       readonly processId?: string | undefined;
     }
   | { readonly kind: 'spawn'; readonly id: string; readonly parent: string; readonly lane: string; readonly label: string; readonly agentId?: string | undefined; readonly hostNodeId?: string | undefined }
@@ -320,15 +347,14 @@ export function layoutLaneGraph(events: readonly LaneEvent[], palette: readonly 
   };
 }
 
-export const BODY_CAP = 12;
-export const DIFF_CAP = 40;
 export const GUTTER_X = 3;
 
 export interface PaintedWorkTreeBlock {
   readonly id: string;
-  readonly kind: 'turn' | 'lane' | 'bead' | 'table';
+  readonly kind: 'turn' | 'lane' | 'bead' | 'table' | 'code';
   readonly startRow: number;
   readonly endRow: number;
+  /** What copying it gives. A tool call only has its name here; what it gave back may have to be fetched. */
   readonly rawContent: string;
   readonly folded?: boolean | undefined;
   readonly agentId?: string | undefined;
@@ -342,6 +368,11 @@ export interface PaintedWorkTreeBlock {
   readonly problem?: boolean | undefined;
   /** What the link under a cut-off table opens. */
   readonly table?: FullTable | undefined;
+  /** The long code in a reply that this row ends. */
+  readonly code?: FoldedCode | undefined;
+  readonly opensItself?: boolean | undefined;
+  /** The row that says how much of an opened call is not shown. */
+  readonly moreRow?: number | undefined;
 }
 
 /** A row that changes while nothing new arrives: a running call's mark and time. */
@@ -361,6 +392,11 @@ export interface PaintWorkTreeOptions {
   readonly glyphMode?: LaneGlyphMode | undefined;
   readonly isLight?: boolean | undefined;
   readonly tokens?: TuiThemeTokens | undefined;
+  readonly themeKey?: string | undefined;
+  readonly terminalBg?: string | undefined;
+  readonly highlighter?: SyntaxHighlighter | undefined;
+  /** What an opened call shows, or undefined while that is still being fetched. */
+  readonly bodyOf?: ((bead: Extract<LaneEvent, { kind: 'bead' }>) => ToolBody | undefined) | undefined;
   readonly now?: number | undefined;
   /** Transcript rows (`GUTTER_X` chrome columns, then text) for a prose event, wrapped to `width`. */
   readonly renderProse?: ((ev: ProseEvent, width: number) => readonly Line[]) | undefined;
@@ -458,17 +494,18 @@ function buildGutterCells(
   return out;
 }
 
+/** Opened calls beside the lanes they were last drawn next to, so a turn that grows reuses their rows. */
+const placedBodies = new WeakMap<PaintedBody, { readonly key: string; readonly lines: readonly Line[] }>();
+
 /**
  * Paint a multi-lane Work Tree into typed 2D `Line[]` (`Cell[]`) with chrome-tagged gutters,
- * foldable bead bodies (capped at `BODY_CAP=12` or `DIFF_CAP=40`, expandable with `moreKeys`),
- * semantic diff header chips, and navigable `blocks` index.
+ * tool calls that open to show what they gave back, and the `blocks` that can be selected.
  */
 export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
   const expandedIds = options.expandedIds ?? new Set<string>();
   const foldedIds = options.foldedIds ?? new Set<string>();
   const glyphs = LANE_GLYPHS[options.glyphMode ?? detectLaneGlyphMode()];
   const width = clampTerminalDimension(options.width, 80, MAX_TERMINAL_DIMENSION, 1);
-  const bodyBg = options.isLight ? '#f6f8fa' : '#161b22';
 
   // Filter out child rows belonging to folded turns or folded spawned lanes BEFORE laying out the graph
   const tokens = options.tokens ?? (options.isLight ? DEFAULT_LIGHT_TOKENS : DEFAULT_DARK_TOKENS);
@@ -539,7 +576,6 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
 
   const layout = layoutLaneGraph(visibleEvents, [tokens.primary, tokens.secondary, tokens.info, ...LANE_PALETTE.slice(3)]);
   const textCol = GUTTER_X + layout.gutterWidth;
-  const textWidth = Math.max(8, width - textCol - 2);
   const lines: Line[] = [];
   const blocks: PaintedWorkTreeBlock[] = [];
   const live: LiveTreeRow[] = [];
@@ -589,18 +625,17 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       const rows = options.renderProse(ev, width - layout.gutterWidth);
       if (rows.every((row) => row.every((cell) => cell.char.trim() === ''))) continue;
       if (!spaced) pushSpacer(layout.cont[i - 1]!);
-      let links = 0;
+      let nth = 0;
       rows.forEach((drawn, r) => {
         let row = drawn;
         let focused = false;
-        const table = row[0]!.opens;
-        if (table) {
-          links += 1;
-          const id = `table:${ev.id}:${links}`;
+        const block = textRowBlock(row, `${ev.id}:${nth + 1}`, lines.length);
+        if (block) {
+          nth += 1;
           const ownerId = (ev.kind === 'row' ? spawns.get(ev.lane)?.id : undefined) ?? headId;
-          focused = options.focusedId === id;
-          if (focused) row = selectTableLink(row, glyphs.focusBar, tokens);
-          blocks.push({ id, kind: 'table', startRow: lines.length, endRow: lines.length, rawContent: table.markdown, table, ...(ownerId ? { ownerId } : {}) });
+          focused = options.focusedId === block.id;
+          if (focused) row = selectTextRow(row, glyphs.focusBar, tokens);
+          blocks.push({ ...block, ...(ownerId ? { ownerId } : {}) });
         }
         const cells = [...buildGutterCells(r === 0 ? gRow : cRow, look, focused), ...row.slice(GUTTER_X)];
         // Copying joins wrapped rows by what the first cell says.
@@ -619,8 +654,10 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
     }
     spaced = false;
     const isFocused = isSelected(ev);
-    const isExpanded = ev.kind === 'bead' ? isGroupOpen(ev, expandedIds) : expandedIds.has(ev.id);
-    const isFolded = foldedIds.has(ev.id) || (ev.kind === 'turn' && Boolean(ev.folded) && !options.unfoldedIds?.has(ev.id));
+    const isExpanded = ev.kind === 'bead'
+      ? isGroupOpen(ev, expandedIds) || (Boolean(ev.opensItself) && !foldedIds.has(ev.id))
+      : expandedIds.has(ev.id);
+    const isFolded = (ev.kind !== 'bead' && foldedIds.has(ev.id)) || (ev.kind === 'turn' && Boolean(ev.folded) && !options.unfoldedIds?.has(ev.id));
     const hiddenCount = hiddenCountsByHeader.get(ev.id) ?? 0;
     const startRow = lines.length;
 
@@ -669,7 +706,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
     } else if (ev.kind === 'bead') {
       blockKind = 'bead';
       processId = ev.processId;
-      const opens = (ev.bodyLines?.length ?? 0) > 0 || ev.members !== undefined;
+      const opens = ev.body !== undefined || ev.output !== undefined || ev.members !== undefined;
       const running = ev.status === 'running';
       const name = sanitizeDisplayText(running ? ev.doing ?? ev.tool : ev.tool);
       const arg = ev.arg ? sanitizeDisplayText(ev.arg) : '';
@@ -687,7 +724,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
         time = (now) => timePart(now - startedAt, layout.laneColors.get(ev.lane) ?? tokens.text);
       }
       enter = processId ? 'open' : opens ? (isExpanded ? 'close' : 'open') : undefined;
-      rawContent = [`${name}${arg ? ` ${arg}` : ''}`, ...(ev.bodyLines ?? []).map((l) => stripAllAnsi(l))].join('\n');
+      rawContent = arg ? `${name} ${arg}` : name;
     } else if (ev.kind === 'merge') {
       left = [{ text: ev.label ?? `merged ${ev.lane}`, fg: tokens.textFaint }];
     } else if (ev.kind === 'answer') {
@@ -705,37 +742,25 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
     if (beadStatus === 'running' || (ev.kind === 'head' && ev.startedAt !== undefined)) live.push({ row: lines.length, draw });
     lines.push(draw(options.now ?? 0));
 
-    // Opened bead body inset panel
-    if (ev.kind === 'bead' && isExpanded && ev.bodyLines && ev.bodyLines.length > 0) {
-      const cap = options.uncappedIds?.has(ev.id) ? ev.bodyLines.length : (ev.isDiff ? DIFF_CAP : BODY_CAP);
-      if (ev.diffSummary) {
-        const contPrefix = buildGutterCells(cRow, look, isFocused);
-        const chip = stringToLine(`  \x1b[38;5;44m${truncateDisplay(sanitizeDisplayText(ev.diffSummary), Math.max(4, textWidth - 4))}\x1b[0m`, { width: textWidth, chrome: true });
-        lines.push(finalizeRow([...contPrefix, ...chip]));
+    let moreRow: number | undefined;
+    const body = ev.kind === 'bead' && isExpanded ? (options.bodyOf ? options.bodyOf(ev) : ev.body) : undefined;
+    if (body) {
+      const painted = paintToolBody(body, Math.max(1, width - textCol), options.uncappedIds?.has(ev.id) ?? false, {
+        tokens,
+        isLight: options.isLight ?? false,
+        themeKey: options.themeKey,
+        terminalBg: options.terminalBg,
+        highlighter: options.highlighter,
+      });
+      if (painted.moreRow !== undefined) moreRow = lines.length + painted.moreRow;
+      const gutter = buildGutterCells(cRow, look, isFocused);
+      const key = `${width}:${gutter.map((c) => `${c.char}${c.fg}${c.bold}`).join()}`;
+      let placed = placedBodies.get(painted);
+      if (placed?.key !== key) {
+        placed = { key, lines: painted.rows.map((row) => finalizeRow([...gutter, ...row])) };
+        placedBodies.set(painted, placed);
       }
-      const visible = ev.bodyLines.slice(0, cap);
-      for (const bLine of visible) {
-        const contPrefix = buildGutterCells(cRow, look, isFocused);
-        const insetCells = stringToLine('  ', { width: 2, chrome: true });
-        const safeBody = stripAllAnsi(bLine).replace(/[\r\n]+/g, ' ');
-        const bodyCells = stringToLine(
-          truncateDisplay(safeBody, Math.max(4, textWidth - 4)),
-          { width: Math.max(1, textWidth - 2), verbatim: true },
-        );
-        for (const c of insetCells) {
-          if (!c.bg) c.bg = bodyBg;
-        }
-        for (const c of bodyCells) {
-          if (!c.bg) c.bg = bodyBg;
-        }
-        lines.push(finalizeRow([...contPrefix, ...insetCells, ...bodyCells]));
-      }
-      if (ev.bodyLines.length > visible.length) {
-        const remaining = ev.bodyLines.length - visible.length;
-        const contPrefix = buildGutterCells(cRow, look, isFocused);
-        const moreCells = stringToLine(`  \x1b[38;5;244m… ${remaining} more (press → to expand all)\x1b[0m`, { width: textWidth, chrome: true });
-        lines.push(finalizeRow([...contPrefix, ...moreCells]));
-      }
+      for (const row of placed.lines) lines.push(row);
     }
 
     if (blockKind) {
@@ -753,8 +778,14 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
         ...(ownerId ? { ownerId } : {}),
         ...(ev.kind === 'bead' && ev.members ? { members: ev.members } : {}),
         ...(ev.kind === 'bead' && isExpanded && enter ? { open: true } : {}),
+        ...(ev.kind === 'bead' && ev.opensItself ? { opensItself: true } : {}),
+        ...(moreRow !== undefined ? { moreRow } : {}),
         ...(beadStatus === 'error' || beadStatus === 'warn' ? { problem: true } : {}),
       });
+    }
+    if (body && i + 1 < visibleEvents.length) {
+      pushSpacer(cRow);
+      spaced = true;
     }
   }
 
@@ -770,6 +801,8 @@ export interface WorkTreeKeyAction {
   readonly openAgentId?: string | undefined;
   readonly openProcessId?: string | undefined;
   readonly openTable?: FullTable | undefined;
+  /** Code in a reply was folded or unfolded, so replies outside a turn's tree have to be drawn again. */
+  readonly redrawReplies?: boolean | undefined;
   readonly scrollToRow?: number | undefined;
   readonly statusNotice?: string | undefined;
 }
@@ -865,8 +898,31 @@ export class WorkTreeFocusController {
       this.expanded.delete(id);
       this.uncapped.delete(id);
     }
+    if (block.opensItself) this.folded.add(block.id);
     this.focusedId = block.id;
     this.revision += 1;
+  }
+
+  /** Open a call, or show the rest of one that is open. */
+  private open(block: PaintedWorkTreeBlock): void {
+    if (block.open) {
+      this.uncapped.add(block.id);
+    } else {
+      this.folded.delete(block.id);
+      this.expanded.add(block.id);
+    }
+    this.revision += 1;
+  }
+
+  /** Show all of an opened call or of long code, or put long code away again. */
+  toggleRest(block: PaintedWorkTreeBlock): WorkTreeKeyAction {
+    this.select(block.id);
+    if (block.code) {
+      this.setExpanded(block.code.id, !block.code.open);
+      return { handled: true, redrawReplies: true };
+    }
+    this.open(block);
+    return { handled: true };
   }
 
   leaveFocus(): void {
@@ -922,6 +978,9 @@ export class WorkTreeFocusController {
       this.revision += 1;
       return { handled: true, scrollToRow: next.startRow };
     }
+    if (current?.code && (key.name === 'return' || (key.name === 'right' && !current.code.open) || (key.name === 'left' && current.code.open))) {
+      return this.toggleRest(current);
+    }
     if (key.name === 'left' && current) {
       if ((current.kind === 'turn' || current.kind === 'lane') && !current.folded) {
         this.setFolded(current.id, true);
@@ -951,12 +1010,8 @@ export class WorkTreeFocusController {
     if (key.name === 'right' && current) {
       if (current.kind === 'turn' || current.kind === 'lane') {
         this.setFolded(current.id, false);
-      } else if (!this.expanded.has(current.id)) {
-        this.expanded.add(current.id);
-        this.revision += 1;
-      } else {
-        this.uncapped.add(current.id);
-        this.revision += 1;
+      } else if (!current.code) {
+        this.open(current);
       }
       return { handled: true };
     }
@@ -969,8 +1024,7 @@ export class WorkTreeFocusController {
       } else if (current.open || this.expanded.has(current.id)) {
         this.close(current);
       } else {
-        this.expanded.add(current.id);
-        this.revision += 1;
+        this.open(current);
       }
       return { handled: true };
     }

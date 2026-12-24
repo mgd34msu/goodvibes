@@ -43,6 +43,7 @@ import {
   type ContainedProcessHandle,
   type SpawnSandboxPolicy,
 } from '@goodvibes/sandbox';
+import { openCodeToolOutput } from './tool-display.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
   allocateLoopbackPort,
@@ -788,13 +789,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
               const rawOutput = stringifySafeText(stateRec?.['output']);
               const detail = rawOutput !== undefined ? redactLocalText(rawOutput).slice(0, 200) : undefined;
               safeInvokeCallback(() => {
-                callbacks.onToolResult(callId, 'done', detail);
+                callbacks.onToolResult(callId, 'done', detail, undefined, openCodeToolOutput(toolName, stateRec, rawOutput, sessionOpts.cwd));
               });
             } else if (st === 'error' || st === 'failed') {
               const rawErr = stringifySafeText(stateRec?.['error']) ?? stringifySafeText(stateRec?.['output']) ?? 'Tool error';
               const errText = redactLocalText(rawErr).slice(0, 200);
               safeInvokeCallback(() => {
-                callbacks.onToolResult(callId, 'error', errText, errText);
+                callbacks.onToolResult(callId, 'error', errText, errText, { kind: 'text', text: rawErr });
               });
             } else {
               const rawTitle = firstNonEmptyString(stateRec?.['title']) ?? `OpenCode ${toolName}`;

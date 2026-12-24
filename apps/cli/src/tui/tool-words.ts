@@ -4,6 +4,8 @@
  * plain words for the common ones.
  */
 
+import type { ToolOutputInfo } from '@goodvibes/contracts';
+
 export type ToolGroup = 'read' | 'search';
 
 export interface ToolWords {
@@ -124,12 +126,19 @@ export function resultCount(group: ToolGroup, detail: string): number | undefine
 
 /** `exit 3` from a command that ran and reported a failure of its own, unlike a call that could not run. */
 export function failedExit(detail: string): string | undefined {
-  return /^exit (?!0\b)-?\d+/.exec(detail)?.[0];
+  const code = /^(?:exit|Exit code) (?!0\b)(-?\d+)/.exec(detail)?.[1];
+  return code && `exit ${code}`;
 }
+
+/** Whether a row has room for all of this. */
+export const fitsOnRow = (text: string): boolean => text.length <= MAX_RESULT_CHARS && !text.includes('\n');
 
 function shorten(text: string): string {
   return text.length <= MAX_RESULT_CHARS ? text : `${text.slice(0, MAX_RESULT_CHARS - 1).trimEnd()}…`;
 }
+
+/** Some agents send the start of an output as its summary, cut at this length. */
+const CUT_DETAIL_CHARS = 200;
 
 /** The few words at the right of a finished call. */
 export function describeResult(
@@ -138,6 +147,7 @@ export function describeResult(
   status: 'done' | 'error' | 'cancelled',
   detail: string,
   error: string,
+  output?: ToolOutputInfo,
 ): readonly ResultPart[] {
   if (status === 'cancelled') return [{ text: 'cancelled', tone: 'plain' }];
   if (status === 'error') {
@@ -147,8 +157,11 @@ export function describeResult(
     return [{ text: shorten(why), tone: 'error' }];
   }
   const lines = detail.split('\n').filter((l) => l.trim());
+  const isFileText = output?.kind === 'code' && output.lines > 0;
+  if (isFileText || lines.length > 1 || (output && output.lines > 1 && detail.length >= CUT_DETAIL_CHARS)) {
+    return [{ text: countOf(output?.lines || lines.length, 'line'), tone: 'plain' }];
+  }
   if (lines.length === 0) return [];
-  if (lines.length > 1) return [{ text: countOf(lines.length, 'line'), tone: 'plain' }];
   const read = toolGroup(toolName) === 'read' ? resultCount('read', detail) : undefined;
   if (read !== undefined) return [{ text: countOf(read, 'line'), tone: 'plain' }];
   let text = lines[0]!.trim();

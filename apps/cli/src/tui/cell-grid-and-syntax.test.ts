@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import type { AttachmentRecord, EventEnvelope, SessionRecord } from '@goodvibes/contracts';
+import { diffText, type AttachmentRecord, type EventEnvelope, type SessionRecord } from '@goodvibes/contracts';
 import {
   composeLayers,
   createEmptyCell,
@@ -273,7 +273,7 @@ describe('Work Tree, Focus Controller, Fold Store, and Semantic Diffs', () => {
         tool: 'read',
         arg: 'src/auth.ts',
         status: 'ok',
-        bodyLines: Array.from({ length: 20 }, (_, i) => `line ${i + 1}`),
+        body: { kind: 'code', path: 'src/auth.ts', firstLine: 40, text: Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join('\n') },
       },
       { kind: 'bead', id: 'b2', lane: 'sub1', tool: 'grep', arg: 'token', status: 'ok' },
       { kind: 'merge', id: 'm1', lane: 'sub1', label: 'done' },
@@ -292,7 +292,7 @@ describe('Work Tree, Focus Controller, Fold Store, and Semantic Diffs', () => {
     expect(enterAct.handled).toBe(true);
     expect(ctrl.isFocused()).toBe(true);
 
-    // Right expands, second Right uncaps long body (> BODY_CAP=12)
+    // Right opens a long read at its first lines, second Right shows the rest
     ctrl.handleKey({ name: 'up' }, paintedCollapsed.blocks); // move to b1
     ctrl.handleKey({ name: 'right' }, paintedCollapsed.blocks);
     expect(ctrl.getExpandedIds().size).toBe(1);
@@ -302,7 +302,13 @@ describe('Work Tree, Focus Controller, Fold Store, and Semantic Diffs', () => {
       expandedIds: ctrl.getExpandedIds(),
       focusedId: ctrl.getFocusedId(),
     });
-    expect(paintedExpanded.lines.length).toBeGreaterThan(paintedCollapsed.lines.length);
+    const shown = (lines: typeof paintedExpanded.lines): string => lines.map((row) => row.map((c) => c.char).join('')).join('\n');
+    expect(shown(paintedExpanded.lines)).toContain('51   line 12');
+    expect(shown(paintedExpanded.lines)).toContain('8 more lines');
+    ctrl.handleKey({ name: 'right' }, paintedExpanded.blocks);
+    const paintedWhole = paintWorkTree({ events, width: 80, expandedIds: ctrl.getExpandedIds(), uncappedIds: ctrl.getUncappedIds() });
+    expect(shown(paintedWhole.lines)).toContain('59   line 20');
+    expect(shown(paintedWhole.lines)).not.toContain('more lines');
 
     // `y` copies focused block; typing regular char exits focus with passThrough
     const copyAct = ctrl.handleKey({ name: 'y' }, paintedExpanded.blocks);
@@ -644,6 +650,7 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
+      const fetched: unknown[] = [];
       const fakeClient = {
         getState: () => ({
           connection: 'connected' as const,
@@ -664,7 +671,12 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
           stateListeners.add(fn);
           return () => stateListeners.delete(fn);
         },
-        call: async (method: string) => {
+        call: async (method: string, params?: Record<string, unknown>) => {
+          if (method === 'session.toolOutputs') {
+            fetched.push(params);
+            const text = diffText('one\nconst limit = 100;\nthree\n', 'one\nconst limit = 250;\nthree\n', 41);
+            return { outputs: [{ callId: 'c2', text }] };
+          }
           if (method === 'providers.list') {
             return { providers: [{ id: 'anthropic', configured: true, defaultModels: ['claude-sonnet-4'] }] };
           }
@@ -845,13 +857,28 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
       const emit = (seq: number, event: EventEnvelope['event']): void => {
         for (const fn of listeners) fn({ seq, eventId: `ev-tree-${seq}`, ts: Date.now(), sessionId: 'sess-1', event });
       };
+      // An edit fetches what it changed and shows it unasked; dragging over it copies only the code
+      emit(8, { type: 'turn.tool_call', sessionId: 'sess-1', turnId: 't1', tool: { callId: 'c2', toolName: 'edit', label: 'Editing src/a.ts', status: 'running', startedAt: 160 } });
+      emit(9, {
+        type: 'turn.tool_result', sessionId: 'sess-1', turnId: 't1', callId: 'c2', status: 'done', finishedAt: 170,
+        output: { kind: 'diff', lines: 5, path: 'src/a.ts', added: 1, removed: 1 },
+      });
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+      expect(fetched).toEqual([{ sessionId: 'sess-1', turnId: 't1', callIds: ['c2'] }]);
+      const history = controller!.getLastFrame()!.historyLines;
+      const removedRow = history.findIndex((l) => l.map((c) => c.char).join('').includes('42 − const limit = 100;'));
+      expect(history[removedRow + 1]!.map((c) => c.char).join('')).toContain('42 + const limit = 250;');
+      const drag = new SelectionManager();
+      drag.startDrag(0, removedRow - 1);
+      drag.endDrag(100, removedRow + 2);
+      expect(drag.getSelectedText(history)).toBe('one\nconst limit = 100;\nconst limit = 250;\nthree');
       emit(10, { type: 'turn.delta', sessionId: 'sess-1', turnId: 't1', assistantMessageId: 'am-2', delta: 'The file is fine.' });
       emit(11, { type: 'turn.completed', sessionId: 'sess-1', turnId: 't1', assistantMessageId: 'am-2', content: 'The file is fine.' });
       emit(12, { type: 'turn.completed', sessionId: 'sess-1', turnId: 't2', assistantMessageId: 'am-3', content: 'A later reply' });
       const rows = controller!.getLastFrame()!.historyLines.map((l) => l.map((c) => c.char).join('').trimEnd());
       const rowOf = (text: string): number => rows.findIndex((r) => r.includes(text));
-      expect(rows[rowOf('claude-sonnet-4 · 1 tool')]).toMatch(/^ {3}╭─/);
-      expect(rowOf('Read src/a.ts')).toBeGreaterThan(rowOf('claude-sonnet-4 · 1 tool'));
+      expect(rows[rowOf('claude-sonnet-4 · 2 tools')]).toMatch(/^ {3}╭─/);
+      expect(rowOf('Read src/a.ts')).toBeGreaterThan(rowOf('claude-sonnet-4 · 2 tools'));
       expect(rows[rowOf('The file is fine.')]).toMatch(/^ {3}╰─/);
       expect(rowOf('A later reply')).toBeGreaterThan(rowOf('The file is fine.'));
       expect(rows.findLastIndex((r) => r.includes('Read src/a.ts'))).toBeLessThan(rowOf('The file is fine.'));

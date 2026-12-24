@@ -1,4 +1,4 @@
-import { redactLocalText } from '@goodvibes/redaction';
+export { redactTextPreservingLines } from '@goodvibes/redaction';
 
 const ALLOWED_ENV_TEMPLATE_NAMES = new Set([
   '.env.example',
@@ -121,52 +121,6 @@ export function isSensitiveWorkspaceFilePath(relPath: string): boolean {
     if (SENSITIVE_EXTENSIONS.has(ext)) return true;
   }
   return false;
-}
-
-const MULTILINE_PEM_PRIVATE_KEY_RE =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[\s\S]*$)/g;
-
-/**
- * Redact multi-line PEM private keys, multi-line vault secrets, and all `redactLocalText`
- * patterns while strictly preserving newline counts so line-indexed slicing (`read`, `grep`)
- * keeps accurate line numbers and can never leak inner lines of multi-line secrets.
- */
-export function redactTextPreservingLines(
-  raw: string,
-  secretValues?: readonly string[],
-): string {
-  if (!raw) return raw;
-  // 1. Replace multi-line PEM private key blocks line-for-line so line indices remain intact.
-  let out = raw.replace(MULTILINE_PEM_PRIVATE_KEY_RE, (match) =>
-    match
-      .split('\n')
-      .map(() => '[REDACTED_PRIVATE_KEY]')
-      .join('\n'),
-  );
-
-  // 2. Replace any multi-line exact vault secret literals line-for-line before single-line redaction.
-  if (secretValues && secretValues.length > 0) {
-    const multilineSecrets = secretValues
-      .filter((s) => typeof s === 'string' && s.length >= 6 && (s.includes('\n') || s.includes('\r')))
-      .sort((a, b) => b.length - a.length);
-    for (const secret of multilineSecrets) {
-      if (!out.includes(secret)) continue;
-      const replacement = secret
-        .split('\n')
-        .map(() => '[REDACTED_SECRET]')
-        .join('\n');
-      out = out.split(secret).join(replacement);
-    }
-  }
-
-  // 3. Apply standard local redaction line-by-line (safe because all multi-line patterns were handled above).
-  if (!out.includes('\n')) {
-    return redactLocalText(out, secretValues);
-  }
-  return out
-    .split('\n')
-    .map((line) => redactLocalText(line, secretValues))
-    .join('\n');
 }
 
 function isHighSurrogate(code: number): boolean {

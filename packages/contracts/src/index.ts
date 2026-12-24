@@ -29,8 +29,10 @@ import {
   TurnResumedEventSchema,
   TurnSuspendedEventSchema,
 } from './execution-schemas.ts';
+import { ToolOutputInfoSchema } from './tool-output.ts';
 
 export * from './core-records.ts';
+export * from './tool-output.ts';
 export * from './handoff-and-rooms.ts';
 export * from './execution-schemas.ts';
 
@@ -231,6 +233,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     detail: z.string().optional(),
     error: z.string().optional(),
     finishedAt: z.number().int(),
+    output: ToolOutputInfoSchema.optional(),
   }),
   z.object({
     type: z.literal('turn.completed'),

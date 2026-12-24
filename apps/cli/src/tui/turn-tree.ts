@@ -1,18 +1,19 @@
-import type { ToolActivitySummary } from '@goodvibes/contracts';
+import { describeToolOutput, diffOutput, type ToolActivitySummary, type ToolOutput } from '@goodvibes/contracts';
 import type { Line } from './cell-grid.ts';
 import { stripAllAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
+import { toolBodyText, type ToolBody } from './code-rows.ts';
 import { renderThinkingLine } from './compositor.ts';
 import type { MarkdownRow } from './markdown-table.ts';
 import { renderMarkdownRows } from './renderer.ts';
-import { computeSemanticDiff, formatSemanticDiffChip } from './semantic-diff.ts';
 import type { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { getThemeTokens, isLightTuiTheme, type TuiThemePalette } from './themes.ts';
-import { describeResult, describeTool, failedExit, formatElapsed, resultCount, toolGroup, type ResultPart } from './tool-words.ts';
+import { describeResult, describeTool, failedExit, fitsOnRow, formatElapsed, resultCount, toolGroup, type ResultPart } from './tool-words.ts';
 import {
   paintWorkTree,
   type BeadStatus,
   type LaneEvent,
   type PaintedWorkTree,
+  type PaintedWorkTreeBlock,
   type ProseEvent,
   type WorkTreeFocusController,
 } from './work-tree.ts';
@@ -35,6 +36,10 @@ export interface TurnTree {
   version: number;
   painted: PaintedWorkTree;
   paintKey: string;
+  /** What calls gave back, by row, once it was fetched to be shown. */
+  readonly bodies: Map<string, ToolBody>;
+  /** Opened rows whose text is still to be fetched. */
+  readonly wanted: Map<string, Bead>;
   /** When the rows that change by themselves were last drawn. */
   liveStep: number;
 }
@@ -44,7 +49,6 @@ export type TurnOutcome = 'completed' | 'failed' | 'cancelled';
 const SPINE = 'spine';
 /** Events one turn keeps; past it the oldest rows after the header go first. */
 const MAX_TURN_EVENTS = 500;
-const MAX_BODY_LINES = 80;
 const MAX_PROSE_CHARS = 2 * 1024 * 1024;
 
 export function createTurnTree(id: string, startedAt: number, model?: string): TurnTree {
@@ -59,6 +63,8 @@ export function createTurnTree(id: string, startedAt: number, model?: string): T
     version: 0,
     painted: { lines: [], blocks: [] },
     paintKey: '',
+    bodies: new Map(),
+    wanted: new Map(),
     liveStep: 0,
   };
   writeHead(tree, 'working');
@@ -150,40 +156,41 @@ const BEAD_STATUS: Readonly<Record<ToolActivitySummary['status'], BeadStatus>> =
   cancelled: 'cancelled',
 };
 
-/** The symbols and lines a diff-shaped result changed, or undefined when the result is not a diff. */
-function readDiff(toolName: string, body: string): { readonly summary: string; readonly added: number; readonly removed: number } | undefined {
-  const isDiff = ['edit', 'write', 'multi_edit'].includes(toolName)
-    || body.startsWith('@@')
-    || body.includes('\n@@')
-    || (body.includes('\n+') && body.includes('\n-'));
-  if (!isDiff) return undefined;
-  const before: string[] = [];
-  const after: string[] = [];
-  for (const line of body.split('\n')) {
-    if (line.startsWith('-') && !line.startsWith('---')) before.push(line.slice(1));
-    else if (line.startsWith('+') && !line.startsWith('+++')) after.push(line.slice(1));
-  }
-  const counts = { added: after.length, removed: before.length };
-  if (before.length === 0 && after.length === 0) return { summary: '', ...counts };
-  return { summary: formatSemanticDiffChip(computeSemanticDiff(before.join('\n'), after.join('\n'))), ...counts };
+type Bead = Extract<LaneEvent, { kind: 'bead' }>;
+
+/** What an opened call shows, given the text it gave back. */
+function toolBody(output: ToolOutput, tool: Pick<ToolActivitySummary, 'status'>, error: string): ToolBody {
+  const failed = tool.status === 'error';
+  // The row says the exit code already.
+  const text = failed ? output.text.replace(/^Exit code \d+(?:\n|$)/, '') : output.text;
+  const why = failed ? error.trim() : '';
+  const isSaid = !why || /^(?:Exited with|Exit) code \d+$/.test(why) || output.text.includes(why);
+  return { ...output, text, ...(failed ? { failed } : {}), ...(isSaid ? {} : { error: why }) };
 }
 
-/** One tool call as a mark on its lane; its result, once there is one, opens beneath it. */
-export function toolBead(tool: ToolActivitySummary, lane: string): Extract<LaneEvent, { kind: 'bead' }> {
+/** One tool call as a mark on its lane; what it gave back, once it ended, opens beneath it. */
+export function toolBead(tool: ToolActivitySummary, lane: string, from?: { readonly sessionId: string; readonly turnId: string }): Bead {
   const detail = tool.detail ?? '';
   const error = tool.error ?? '';
-  // Why a call failed comes before what it was asked to do.
-  const body = tool.status === 'running' ? '' : [tool.status === 'error' ? error : '', detail].filter(Boolean).join('\n') || error;
-  const diff = readDiff(tool.toolName, body);
+  const ended = tool.status !== 'running';
+  // Sessions from before outputs were kept only have the summary; it may be a short diff.
+  const kept: ToolOutput = tool.output ? { kind: 'text', text: '' } : diffOutput([{ path: '', hunks: detail }]) ?? { kind: 'text', text: detail };
+  const info = tool.output ?? describeToolOutput(kept);
+  const body = toolBody(kept, tool, error);
+  const output = ended && from && tool.output && tool.output.lines > 0 ? { ...from, callId: tool.callId, info: tool.output, error } : undefined;
+  const opens = ended && (output !== undefined || body.text.trim() !== '' || body.error !== undefined);
+  // Edits show what they changed, and failures why, unless the row has said all of it.
+  const opensItself = opens && (info.kind === 'diff'
+    || (tool.status === 'error' && (output !== undefined || body.text.trim() !== '' || !fitsOnRow(error))));
   const words = describeTool(tool.toolName, tool.label);
   const group = toolGroup(tool.toolName);
-  const count = group && tool.status === 'done' ? resultCount(group, detail) : undefined;
-  const changed: ResultPart[] = diff
-    ? [
-        ...(diff.added > 0 ? [{ text: `+${diff.added}`, tone: 'added' } as const] : []),
-        ...(diff.removed > 0 ? [{ text: `${diff.added > 0 ? ' ' : ''}−${diff.removed}`, tone: 'removed' } as const] : []),
-      ]
-    : [];
+  const count = !group || tool.status !== 'done' ? undefined
+    : group === 'read' && info.kind === 'code' ? info.lines : resultCount(group, detail);
+  const { added = 0, removed = 0 } = info;
+  const changed: ResultPart[] = [
+    ...(added > 0 ? [{ text: `+${added}`, tone: 'added' } as const] : []),
+    ...(removed > 0 ? [{ text: `${added > 0 ? ' ' : ''}−${removed}`, tone: 'removed' } as const] : []),
+  ];
   return {
     kind: 'bead',
     id: `tool:${tool.callId}`,
@@ -195,21 +202,51 @@ export function toolBead(tool: ToolActivitySummary, lane: string): Extract<LaneE
     status: tool.status === 'error' && failedExit(detail) ? 'warn' : BEAD_STATUS[tool.status],
     startedAt: tool.startedAt,
     ...(tool.status !== 'running'
-      ? { result: tool.status === 'done' && changed.length > 0 ? changed : describeResult(tool.toolName, words.arg, tool.status, detail, error) }
+      ? { result: tool.status === 'done' && changed.length > 0 ? changed : describeResult(tool.toolName, words.arg, tool.status, detail, error, tool.output) }
       : {}),
     ...(group ? { group } : {}),
     ...(count !== undefined ? { count } : {}),
     ...(tool.finishedAt !== undefined ? { elapsedMs: Math.max(0, tool.finishedAt - tool.startedAt) } : {}),
-    ...(diff ? { isDiff: true } : {}),
-    ...(diff?.summary ? { diffSummary: diff.summary } : {}),
-    ...(body ? { bodyLines: body.split('\n').filter(Boolean).slice(0, MAX_BODY_LINES) } : {}),
+    ...(output ? { output } : {}),
+    ...(opens && !output ? { body } : {}),
+    ...(opensItself ? { opensItself } : {}),
   };
+}
+
+/** Keep the text of a call's output, or without one what its row knew of it. */
+export function keepToolText(tree: TurnTree, bead: Bead, text: string | undefined): void {
+  if (!bead.output) return;
+  const { info, error } = bead.output;
+  const status = bead.status === 'error' || bead.status === 'warn' ? 'error' : 'done';
+  const output: ToolOutput = text === undefined
+    ? { kind: 'text', text: 'The output of this call could not be loaded.' }
+    : { kind: info.kind, text, path: info.path, firstLine: info.firstLine };
+  tree.bodies.set(bead.id, toolBody(output, { status }, error));
+  tree.version += 1;
+}
+
+/** The calls a selected row stands for. */
+export function beadsOfBlock(trees: readonly TurnTree[], block: PaintedWorkTreeBlock): ReadonlyArray<{ readonly tree: TurnTree; readonly bead: Bead }> {
+  const ids = new Set([block.id, ...(block.members ?? [])]);
+  return trees.flatMap((tree) => tree.events.flatMap((bead) => (bead.kind === 'bead' && ids.has(bead.id) ? [{ tree, bead }] : [])));
+}
+
+/** What copying a call gives: a file's text or the changed code alone, and for anything else what was asked and what came back. */
+export function copyableText(calls: ReadonlyArray<{ readonly tree: TurnTree; readonly bead: Bead }>): string {
+  return calls.map(({ tree, bead }) => {
+    const body = tree.bodies.get(bead.id) ?? bead.body;
+    const text = body ? toolBodyText(body) : '';
+    const title = bead.tool === 'Ran' && bead.arg ? bead.arg : [bead.tool, bead.arg].filter(Boolean).join(' ');
+    if (body && body.kind !== 'text' && calls.length === 1) return text;
+    return [title, text].filter(Boolean).join('\n');
+  }).join('\n\n');
 }
 
 export interface TurnTreePaintContext {
   readonly theme: TuiThemePalette;
-  /** The theme's colors as text: some themes are a new object on every read. */
+  /** The theme's and terminal's colors as text: some themes are a new object on every read. */
   readonly themeKey: string;
+  readonly terminalBg?: string | undefined;
   readonly cols: number;
   readonly focus: WorkTreeFocusController;
   readonly syntaxHighlighter: SyntaxHighlighter;
@@ -225,6 +262,8 @@ interface ProseRows {
   readonly width: number;
   readonly themeKey: string;
   readonly rows: readonly Line[];
+  /** Long code in it, and whether that was unfolded. */
+  readonly folds: ReadonlyMap<string, boolean>;
 }
 
 /** Rendered prose by event, so a streaming reply re-renders only the row that is growing. */
@@ -238,16 +277,25 @@ export function invalidateTreeProse(trees: Iterable<TurnTree>): void {
 
 function renderProse(ev: ProseEvent, width: number, ctx: TurnTreePaintContext): readonly Line[] {
   const cached = proseRows.get(ev);
-  if (cached && cached.width === width && cached.themeKey === ctx.themeKey) return cached.rows;
+  const expanded = ctx.focus.getExpandedIds();
+  if (cached && cached.width === width && cached.themeKey === ctx.themeKey
+    && [...cached.folds].every(([id, open]) => expanded.has(id) === open)) return cached.rows;
+  const folds = new Map<string, boolean>();
+  const isCodeOpen = (id: string): boolean => {
+    folds.set(id, expanded.has(id));
+    return expanded.has(id);
+  };
   const text: MarkdownRow[] = ev.thinking !== undefined
     ? stripAllAnsi(ev.thinking).trim().split('\n').map((line) => ({ text: renderThinkingLine(line, ctx.theme, ctx.noColor).trimStart() }))
     : renderMarkdownRows((ev.markdown ?? '').replace(/\r\n?/g, '\n').trim(), ctx.theme, Math.max(20, width - 4), {
         syntaxHighlighter: ctx.syntaxHighlighter,
         inlineImages: false,
+        isCodeOpen,
+        terminalBg: () => ctx.terminalBg,
       });
   while (text.length > 1 && !stripDangerousAnsi(text.at(-1)!.text).trim()) text.pop();
   const rows = text.flatMap((line) => computeWrappedTranscriptRows(markdownToTranscriptRow(line, width), width).map((row) => row.line));
-  proseRows.set(ev, { width, themeKey: ctx.themeKey, rows });
+  proseRows.set(ev, { width, themeKey: ctx.themeKey, rows, folds });
   return rows;
 }
 
@@ -268,8 +316,17 @@ export function paintTurnTree(tree: TurnTree, ctx: TurnTreePaintContext): Painte
     return tree.painted;
   }
   tree.liveStep = step;
+  tree.wanted.clear();
   tree.painted = paintWorkTree({
     tokens: getThemeTokens(ctx.theme),
+    themeKey: ctx.themeKey,
+    terminalBg: ctx.terminalBg,
+    highlighter: ctx.syntaxHighlighter,
+    bodyOf: (bead) => {
+      const body = tree.bodies.get(bead.id) ?? bead.body;
+      if (!body && bead.output) tree.wanted.set(bead.id, bead);
+      return body;
+    },
     now: ctx.now,
     events: tree.events,
     width: ctx.cols,

@@ -631,6 +631,7 @@ const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'session.restoreCheckpoint',
   'session.setOverrides',
   'session.tightenCeiling',
+  'session.toolOutputs',
   'turn.send',
   'turn.cancel',
   'turn.steer',

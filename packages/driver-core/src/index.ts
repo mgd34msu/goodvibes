@@ -1,10 +1,11 @@
 import { resolve } from 'node:path';
-import type { AttachmentRecord, DriverId, DriverStatusRecord, PermissionMode, ReasoningEffort, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
+import type { AttachmentRecord, DriverId, DriverStatusRecord, PermissionMode, ReasoningEffort, RiskClass, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import type { SpawnSandboxPolicy } from '@goodvibes/sandbox';
 import { redactLocalText } from '@goodvibes/redaction';
 import type { DriverMcpServerSpec } from './env.ts';
 export { redactLocalText };
+export { displayPath } from './tool-display.ts';
 export {
   collectCandidateCwds,
   evaluateReadOnlyWorkspaceRootDeny,
@@ -122,12 +123,14 @@ export interface DriverTurnCallbacks {
         status: 'done' | 'error' | 'cancelled',
         detail?: string,
         error?: string,
+        output?: ToolOutput,
       ) => void)
     | ((
         callId: string,
         status: 'done' | 'error' | 'cancelled',
         detail?: string,
         error?: string,
+        output?: ToolOutput,
       ) => string | undefined | Promise<string | undefined | void>);
   readonly onApproval: (req: DriverApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
   readonly onApprovalDetailed?: ((req: DriverApprovalRequest, signal?: AbortSignal) => Promise<DriverApprovalOutcome>) | undefined;

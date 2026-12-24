@@ -73,6 +73,13 @@ export type { PendingStreamingDelta, ReadEventsSinceResult, SearchSessionsAndMes
 
 export type OutboxReplayClass = 'replay_safe' | 'process_bound';
 
+export interface CommitEntry {
+  readonly event: SessionEvent;
+  readonly sessionId?: string | undefined;
+  /** The text a tool gave back, saved with its `turn.tool_result` and left out of the event. */
+  readonly toolOutput?: string | undefined;
+}
+
 export interface OutboxEffectInput {
   readonly kind: string;
   readonly payload: Record<string, unknown>;
@@ -942,7 +949,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
    * and enqueue outbox side effects in a single SQLite transaction.
    */
   commit(
-    entries: ReadonlyArray<{ readonly event: SessionEvent; readonly sessionId?: string | undefined }>,
+    entries: ReadonlyArray<CommitEntry>,
     effects: ReadonlyArray<OutboxEffectInput> = [],
   ): EventEnvelope[] {
     if (this.closed) {
@@ -1060,7 +1067,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   private commitRaw(
-    entries: ReadonlyArray<{ readonly event: SessionEvent; readonly sessionId?: string | undefined }>,
+    entries: ReadonlyArray<CommitEntry>,
     effects: ReadonlyArray<OutboxEffectInput>,
     onAfterTx?: () => void,
     inTxAfterProjections?: () => void,
@@ -1087,6 +1094,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         const seq = Number(res.lastInsertRowid);
         lastSeq = seq;
         this.applyProjection(entry.event, now);
+        if (entry.toolOutput !== undefined && entry.event.type === 'turn.tool_result') {
+          this.db.query('INSERT OR REPLACE INTO tool_outputs (session_id, turn_id, call_id, body) VALUES (?, ?, ?, ?)')
+            .run(entry.event.sessionId, entry.event.turnId, entry.event.callId, Bun.zstdCompressSync(entry.toolOutput));
+        }
         committed.push({
           seq,
           eventId,
@@ -1331,6 +1342,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
               finishedAt: event.finishedAt,
               ...(event.detail !== undefined ? { detail: event.detail } : {}),
               ...(event.error !== undefined ? { error: event.error } : {}),
+              ...(event.output !== undefined ? { output: event.output } : {}),
             };
             this.db.query('UPDATE messages SET tools_json = ?, updated_at = ? WHERE id = ?')
               .run(JSON.stringify(tools), now, msgRow.id);
@@ -2039,6 +2051,26 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   listMessages(sessionId: string): MessageRecord[] {
     this.flushStreamingDeltas();
     return treeDurable.listMessagesTreeAwareInDb(this.db, sessionId);
+  }
+
+  /** What a turn's tool calls gave back, for those whose output was kept. */
+  getToolOutputs(sessionId: string, turnId: string, callIds: readonly string[]): { readonly callId: string; readonly text: string }[] {
+    const select = this.db.query<{ body: Uint8Array }, [string, string, string]>(
+      'SELECT body FROM tool_outputs WHERE session_id = ? AND turn_id = ? AND call_id = ?',
+    );
+    return callIds.flatMap((callId) => {
+      const row = select.get(sessionId, turnId, callId);
+      return row ? [{ callId, text: Bun.zstdDecompressSync(new Uint8Array(row.body)).toString('utf8') }] : [];
+    });
+  }
+
+  /** Give a session's copy the tool outputs of the turns it was copied with. */
+  copyToolOutputs(fromSessionId: string, toSessionId: string): void {
+    this.db.query(`
+      INSERT OR IGNORE INTO tool_outputs (session_id, turn_id, call_id, body)
+      SELECT ?, turn_id, call_id, body FROM tool_outputs
+      WHERE session_id = ? AND turn_id IN (SELECT turn_id FROM messages WHERE session_id = ?)
+    `).run(toSessionId, fromSessionId, toSessionId);
   }
 
   /** Direct message lookup by ID across all branches (never filtered by `active_leaf_id`). */

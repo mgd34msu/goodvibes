@@ -38,6 +38,7 @@ import {
   type DriverUsageWindow,
 } from '@goodvibes/driver-core';
 import { spawnContainedProcess, stopChildGracefully, type SpawnSandboxPolicy } from '@goodvibes/sandbox';
+import { codexItemLabel, codexItemOutcome, codexItemOutput } from './tool-display.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
 export interface CodexSubprocessLike {
@@ -924,7 +925,7 @@ export class CodexAgentDriver implements AgentDriver {
             turnRef.callbacks.onToolCall({
               callId,
               toolName: type,
-              label: redactLocalText(String(item['command'] ?? item['title'] ?? `Codex ${type}`)),
+              label: redactLocalText(codexItemLabel(item, sessionOpts.cwd)),
               status: 'running',
               startedAt: Date.now(),
             });
@@ -937,8 +938,9 @@ export class CodexAgentDriver implements AgentDriver {
         if (callId && type !== 'agentMessage') {
           const turnRef = activeTurn;
           const status = item['status'] === 'failed' || item['status'] === 'declined' ? 'error' : 'done';
+          const { detail, error } = codexItemOutcome(item);
           safeInvokeCallback(() => {
-            turnRef.callbacks.onToolResult(callId, status);
+            turnRef.callbacks.onToolResult(callId, status, detail, error && redactLocalText(error), codexItemOutput(item, sessionOpts.cwd));
           });
         }
       } else if (method === 'thread/tokenUsage/updated') {

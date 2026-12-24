@@ -81,7 +81,7 @@ import { renderMarkdownRows, StreamingMarkdownRenderer } from './renderer.ts';
 import { BookmarkStore, SelectionManager, type ClipboardContent, type CopyOutcome } from './selection-clipboard.ts';
 import { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { ansiWrap, getThemeTokens, type TuiThemePalette } from './themes.ts';
-import { selectTableLink } from './tree-row.ts';
+import { selectTextRow, textRowBlock } from './tree-row.ts';
 import {
   appendTreeProse,
   createTurnTree,
@@ -533,6 +533,8 @@ export interface TuiSessionState {
   streamSegmentSeq: number;
   streamedRawMarkdown: string;
   readonly activeTools: Map<string, ActiveToolInfo>;
+  /** Tool outputs being fetched, by row. */
+  readonly loadingOutputs: Map<string, Promise<void>>;
   readonly mdStream: StreamingMarkdownRenderer;
 
   modal: CompositorModalState | null;
@@ -784,6 +786,8 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
   const mdStream = new StreamingMarkdownRenderer(() => getTuiTheme(state), undefined, {
     syntaxHighlighter,
     inlineImages: false,
+    isCodeOpen: () => false,
+    terminalBg: () => state.probedPalette?.background,
   });
 
   state = {
@@ -841,6 +845,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     streamSegmentSeq: 0,
     streamedRawMarkdown: '',
     activeTools: new Map(),
+    loadingOutputs: new Map(),
     mdStream,
     modal: null,
     activeWorkspaceModal: null,
@@ -963,16 +968,16 @@ export function finishActiveTree(s: TuiSessionState, outcome: TurnOutcome, conte
   return true;
 }
 
-/** The selected look of table links, kept so an unchanged screen is made of unchanged rows. */
-const selectedLinks = new WeakMap<Line, { readonly themeKey: string; readonly line: Line }>();
+/** The selected look of reply rows, kept so an unchanged screen is made of unchanged rows. */
+const selectedRows = new WeakMap<Line, { readonly themeKey: string; readonly line: Line }>();
 
 /**
  * The transcript in order: its text lines, with each turn's painted rows where the turn happened.
  * `cachedWorkTree` gets the rows of it that can be selected.
  */
 export function layoutTranscript(s: TuiSessionState, ctx: TurnTreePaintContext): readonly TranscriptRow[] {
-  const isLink = (row: TranscriptRow): row is Line => typeof row !== 'string' && row[0]?.opens !== undefined;
-  if (!s.transcriptBlocks.some((b) => b.kind === 'tree') && !s.transcriptLines.some(isLink)) {
+  const canSelect = (row: TranscriptRow): row is Line => typeof row !== 'string' && (row[0]?.opens ?? row[0]?.folds) !== undefined;
+  if (!s.transcriptBlocks.some((b) => b.kind === 'tree') && !s.transcriptLines.some(canSelect)) {
     s.cachedWorkTree = { lines: [], blocks: [] };
     return s.transcriptLines;
   }
@@ -981,27 +986,27 @@ export function layoutTranscript(s: TuiSessionState, ctx: TurnTreePaintContext):
   const treeBlocks: PaintedWorkTreeBlock[] = [];
   let textRow = 0;
   const timesSeen = new Map<string, number>();
-  const pushLink = (line: Line): void => {
-    const table = line[0]!.opens!;
-    const nth = (timesSeen.get(table.id) ?? 0) + 1;
-    timesSeen.set(table.id, nth);
-    const id = `table:${table.id}:${nth}`;
+  const pushSelectable = (line: Line): void => {
+    const source = (line[0]!.opens ?? line[0]!.folds)!.id;
+    const nth = (timesSeen.get(source) ?? 0) + 1;
+    timesSeen.set(source, nth);
+    const block = textRowBlock(line, `${source}:${nth}`, treeLines.length)!;
     let shown = line;
-    if (ctx.focus.getFocusedId() === id) {
-      const known = selectedLinks.get(line);
+    if (ctx.focus.getFocusedId() === block.id) {
+      const known = selectedRows.get(line);
       shown = known?.themeKey === ctx.themeKey
         ? known.line
-        : selectTableLink(line, LANE_GLYPHS[detectLaneGlyphMode()].focusBar, getThemeTokens(ctx.theme));
-      selectedLinks.set(line, { themeKey: ctx.themeKey, line: shown });
+        : selectTextRow(line, LANE_GLYPHS[detectLaneGlyphMode()].focusBar, getThemeTokens(ctx.theme));
+      selectedRows.set(line, { themeKey: ctx.themeKey, line: shown });
     }
-    treeBlocks.push({ id, kind: 'table', startRow: treeLines.length, endRow: treeLines.length, rawContent: table.markdown, table });
+    treeBlocks.push(block);
     treeLines.push(shown);
     rows.push(shown);
   };
   const pushText = (count: number): void => {
     for (const end = Math.min(s.transcriptLines.length, textRow + count); textRow < end; textRow += 1) {
       const row = s.transcriptLines[textRow]!;
-      if (isLink(row)) pushLink(row);
+      if (canSelect(row)) pushSelectable(row);
       else rows.push(row);
     }
   };
@@ -1048,20 +1053,29 @@ export function lastVisibleTreeRow(s: TuiSessionState): number | undefined {
   return undefined;
 }
 
+/** Which row of `cachedWorkTree` is at a transcript row, or -1. */
+export function treeRowAt(s: TuiSessionState, historyRow: number): number {
+  const line = s.compositor.getLastFrame()?.historyLines[historyRow];
+  return line ? s.cachedWorkTree.lines.indexOf(line) : -1;
+}
+
 /** The row of a turn's work under a transcript row, if there is one there. */
 export function treeBlockAt(s: TuiSessionState, historyRow: number): PaintedWorkTreeBlock | undefined {
-  const line = s.compositor.getLastFrame()?.historyLines[historyRow];
-  const row = line ? s.cachedWorkTree.lines.indexOf(line) : -1;
+  const row = treeRowAt(s, historyRow);
   return row < 0 ? undefined : s.cachedWorkTree.blocks.find((b) => row >= b.startRow && row <= b.endRow);
 }
 
 /** A tool call's row, with images in what it returned named instead of printed. */
-export function readableBead(tool: ToolActivitySummary, lane: string): ReturnType<typeof toolBead> {
+export function readableBead(
+  tool: ToolActivitySummary,
+  lane: string,
+  from?: { readonly sessionId: string; readonly turnId: string },
+): ReturnType<typeof toolBead> {
   return toolBead({
     ...tool,
     detail: replaceInlineDataImages(tool.detail ?? '', tool.label),
     error: replaceInlineDataImages(tool.error ?? '', tool.label),
-  }, lane);
+  }, lane, from);
 }
 
 /** What is going on right now, for the line above the composer. */
@@ -1095,13 +1109,15 @@ export function pushRenderedLines(s: TuiSessionState, raw: string, isError = fal
 
 function markdownTranscriptRows(s: TuiSessionState, rows: readonly MarkdownRow[]): TranscriptRow[] {
   const cols = s.getSize().cols;
-  return rows.flatMap((row) => (row.table || row.opens ? [markdownToTranscriptRow(row, cols)] : pushRenderedLines(s, row.text, false, true)));
+  return rows.flatMap((row) => (row.table || row.opens || row.code ? [markdownToTranscriptRow(row, cols)] : pushRenderedLines(s, row.text, false, true)));
 }
 
 function renderMarkdownBlock(s: TuiSessionState, source: string): TranscriptRow[] {
   const rows = renderMarkdownRows(source, getTuiTheme(s), Math.max(40, s.getSize().cols - 4), {
     syntaxHighlighter: s.syntaxHighlighter,
     inlineImages: false,
+    isCodeOpen: (id) => s.workTreeFocus.getExpandedIds().has(id),
+    terminalBg: () => s.probedPalette?.background,
   });
   if (rows.length > 1 && rows.at(-1)!.text === '') rows.pop();
   return markdownTranscriptRows(s, rows);
@@ -1260,7 +1276,7 @@ export function hydrateSessionTranscript(s: TuiSessionState, sessionId: string):
       const tree = createTurnTree(m.turnId ?? m.id, m.createdAt);
       s.transcriptBlocks.push({ kind: 'tree', tree, renderedCount: 0 });
       for (const tool of m.tools) {
-        putTreeEvent(tree, readableBead(tool, 'spine'));
+        putTreeEvent(tree, readableBead(tool, 'spine', m.turnId ? { sessionId, turnId: m.turnId } : undefined));
       }
       if (m.deliveryState === 'streaming') {
         // Still running: later events carry on in this tree.

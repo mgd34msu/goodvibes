@@ -1010,6 +1010,7 @@ export function deleteDurableSessionRowsInDb(db: Database, sessionId: string): v
   ).run(sessionId);
   db.query('DELETE FROM codemode_runs WHERE session_id = ?').run(sessionId);
   db.query('DELETE FROM branch_summaries WHERE session_id = ?').run(sessionId);
+  db.query('DELETE FROM tool_outputs WHERE session_id = ?').run(sessionId);
 }
 
 // ---------------------------------------------------------------------------
@@ -1093,6 +1094,7 @@ export function applySessionRewoundInDb(
   if (opts.clearAll) {
     db.query('DELETE FROM messages WHERE session_id = ?').run(sessionId);
     db.query('DELETE FROM branch_summaries WHERE session_id = ?').run(sessionId);
+    db.query('DELETE FROM tool_outputs WHERE session_id = ?').run(sessionId);
     db.query('UPDATE sessions SET active_leaf_id = NULL, updated_at = ? WHERE id = ?').run(now, sessionId);
     return;
   }
@@ -1103,6 +1105,9 @@ export function applySessionRewoundInDb(
       for (const id of idsToDelete) {
         delStmt.run(sessionId, id);
       }
+      db.query(
+        'DELETE FROM tool_outputs WHERE session_id = ? AND turn_id NOT IN (SELECT turn_id FROM messages WHERE session_id = ? AND turn_id IS NOT NULL)',
+      ).run(sessionId, sessionId);
       db.query(
         'DELETE FROM branch_summaries WHERE session_id = ? AND leaf_message_id NOT IN (SELECT id FROM messages WHERE session_id = ?)',
       ).run(sessionId, sessionId);

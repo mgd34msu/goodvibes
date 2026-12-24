@@ -1,3 +1,4 @@
+import type { ToolOutput } from '@goodvibes/contracts';
 import type { DriverTurnCallbacks } from '@goodvibes/driver-core';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -178,9 +179,10 @@ export async function executeToolCallRound(
     status: 'done' | 'error' | 'cancelled',
     detail?: string,
     error?: string,
+    output?: ToolOutput,
   ): void => {
     try {
-      const maybePromise = callbacks.onToolResult(callId, status, detail, error);
+      const maybePromise = callbacks.onToolResult(callId, status, detail, error, output);
       if (maybePromise && typeof (maybePromise as PromiseLike<unknown>).then === 'function') {
         void Promise.resolve(maybePromise).catch(() => {});
       }
@@ -213,10 +215,11 @@ export async function executeToolCallRound(
     status: 'done' | 'error' | 'cancelled',
     detail?: string,
     error?: string,
+    output?: ToolOutput,
   ): Promise<string | undefined> => {
     try {
       const raced = await raceWithAbort(
-        Promise.resolve(callbacks.onToolResult(callId, status, detail, error)),
+        Promise.resolve(callbacks.onToolResult(callId, status, detail, error, output)),
       );
       if (raced.aborted) return undefined;
       const raw = raced.value;
@@ -635,8 +638,9 @@ export async function executeToolCallRound(
                 const imageDropNotice = boundedImages.droppedCount > 0
                   ? `\n[Omitted ${boundedImages.droppedCount} tool image(s) exceeding image count/size cap]`
                   : '';
+                const shown: ToolOutput = toolOut.shown ?? { kind: 'text', text: toolOut.output };
                 if (signal.aborted) {
-                  safeOnToolResult(item.callId, 'cancelled', safeDetail, 'Turn aborted');
+                  safeOnToolResult(item.callId, 'cancelled', safeDetail, 'Turn aborted', shown);
                   const boundedAbortedOutput = toolOut.ok
                     ? `${boundAndRedactText(toolOut.output, MAX_TOOL_OUTPUT_CHARS, 'tool output', extraSecrets)}${imageDropNotice}`
                     : 'Tool execution cancelled: turn aborted.';
@@ -658,6 +662,7 @@ export async function executeToolCallRound(
                   toolOut.ok ? 'done' : 'error',
                   safeDetail,
                   safeError,
+                  shown,
                 );
                 const boundedOutput = boundAndRedactText(
                   toolOut.output,

@@ -52,6 +52,7 @@ import {
   probeClaudeCapabilities,
   toClaudeFractionPct,
 } from './capabilities.ts';
+import { claudeToolLabel, claudeToolOutput } from './tool-display.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
 export {
@@ -507,7 +508,8 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       cacheReadTokens?: number | undefined;
       costUsd?: number | undefined;
       lastAssistantError?: string | undefined;
-      seenToolCallIds: Set<string>;
+      /** When each tool call started, by its id. */
+      toolCallStarts: Map<string, number>;
       resolve: (res: DriverTurnResult) => void;
       reject: (err: Error) => void;
     }
@@ -982,8 +984,9 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           const block = asRecord(ev?.['content_block']);
           if (block?.['type'] === 'tool_use') {
             const callId = String(block['id'] ?? randomUUID());
-            if (!activeTurn.seenToolCallIds.has(callId)) {
-              activeTurn.seenToolCallIds.add(callId);
+            if (!activeTurn.toolCallStarts.has(callId)) {
+              const startedAt = Date.now();
+              activeTurn.toolCallStarts.set(callId, startedAt);
               const name = String(block['name'] ?? 'tool');
               const turnRef = activeTurn;
               safeInvokeCallback(() => {
@@ -992,7 +995,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
                   toolName: name,
                   label: `Claude running ${name}`,
                   status: 'running',
-                  startedAt: Date.now(),
+                  startedAt,
                 });
               });
             }
@@ -1038,6 +1041,8 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             }
             const rawDetail = rawText !== undefined ? redactLocalText(rawText).slice(0, 200) : undefined;
             const toolUseId = b['tool_use_id'];
+            // The structured result belongs to the whole message, so it only speaks for a call that came alone.
+            const output = claudeToolOutput(blocks.length === 1 ? msg['tool_use_result'] : undefined, rawText, sessionOpts.cwd);
             const turnRef = activeTurn;
             safeInvokeCallback(() => {
               turnRef.callbacks.onToolResult(
@@ -1045,6 +1050,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
                 isErr ? 'error' : 'done',
                 rawDetail,
                 isErr ? rawDetail ?? 'Tool error' : undefined,
+                output,
               );
             });
           }
@@ -1062,17 +1068,21 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           const b = asRecord(block);
           if (b?.['type'] === 'tool_use') {
             const callId = String(b['id'] ?? randomUUID());
-            if (!activeTurn.seenToolCallIds.has(callId)) {
-              activeTurn.seenToolCallIds.add(callId);
-              const name = String(b['name'] ?? 'tool');
+            const name = String(b['name'] ?? 'tool');
+            const label = claudeToolLabel(name, b['input'], sessionOpts.cwd);
+            const known = activeTurn.toolCallStarts.get(callId);
+            // The stream only names a call as it starts; what it was asked to do comes with this message.
+            if (known === undefined || label) {
+              const startedAt = known ?? Date.now();
+              activeTurn.toolCallStarts.set(callId, startedAt);
               const turnRef = activeTurn;
               safeInvokeCallback(() => {
                 turnRef.callbacks.onToolCall({
                   callId,
                   toolName: name,
-                  label: `Claude running ${name}`,
+                  label: redactLocalText(label ?? `Claude running ${name}`),
                   status: 'running',
-                  startedAt: Date.now(),
+                  startedAt,
                 });
               });
             }
@@ -1272,7 +1282,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             sawStreamDelta: false,
             inputTokens: 0,
             outputTokens: 0,
-            seenToolCallIds: new Set<string>(),
+            toolCallStarts: new Map(),
             resolve: (r) => {
               cleanup();
               if (!r.cancelled) {

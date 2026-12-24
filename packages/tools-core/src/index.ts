@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { ModuleToolRegistration, RiskClass } from '@goodvibes/contracts';
+import type { ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -50,7 +50,7 @@ import {
   type MultiWorkspaceContextLike,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { diffOutput, diffText, unrefTimer } from '@goodvibes/contracts';
 
 export {
   assertSafeWorkspaceRoots,
@@ -254,6 +254,8 @@ export interface ToolRunOutput {
   readonly images?: readonly ReadImage[] | undefined;
   readonly error?: string | undefined;
   readonly summary?: string | undefined;
+  /** What people see when they open the call, when that isn't `output` itself: a file's text or the lines an edit changed. */
+  readonly shown?: ToolOutput | undefined;
 }
 
 export type ToolExposure = 'direct' | 'codemode';
@@ -284,6 +286,9 @@ export interface ToolActivityContext {
   readonly sessionId?: string | undefined;
   readonly workspaceRoot?: string | undefined;
 }
+
+const shownChange = (path: string, before: string, after: string): ToolOutput | undefined =>
+  diffOutput([{ path, hunks: diffText(before, after) }]);
 
 const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'target', '.next', '.turbo', '.goodvibes']);
 const MAX_UNDO_PER_SESSION = 50;
@@ -949,6 +954,7 @@ export function createBuiltinCoreTools(options?: {
         ok: true,
         output,
         summary: `${input.path} (${end - start + 1}/${lines.length} lines)`,
+        shown: { kind: 'code', text: lines.slice(start - 1, end).join('\n'), path: input.path, firstLine: start },
       };
     },
   };
@@ -995,7 +1001,12 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: written.error };
       }
       pushUndo(ctx.sessionId, written.fullPath, existingPrev);
-      return { ok: true, output: `Wrote ${Buffer.byteLength(input.content, 'utf8')} bytes to ${input.path}`, summary: input.path };
+      return {
+        ok: true,
+        output: `Wrote ${Buffer.byteLength(input.content, 'utf8')} bytes to ${input.path}`,
+        summary: input.path,
+        shown: shownChange(input.path, existingPrev ?? '', input.content),
+      };
     },
   };
 
@@ -1136,14 +1147,20 @@ export function createBuiltinCoreTools(options?: {
               nextSrc = replacementText;
             }
             cell.source = nextSrc.split(/(?<=\n)/);
-            const written = writeRegularFileSafely(ctx, input.path, `${JSON.stringify(nb, null, 1)}\n`, {
+            const nextNotebook = `${JSON.stringify(nb, null, 1)}\n`;
+            const written = writeRegularFileSafely(ctx, input.path, nextNotebook, {
               actionLabel: 'edit',
               expectedIdentity: originalIdentity,
               existingMode: originalIdentity.mode,
             });
             if (!written.ok) return { ok: false, output: '', error: written.error };
             pushUndo(ctx.sessionId, written.fullPath, original);
-            return { ok: true, output: `Updated notebook ${input.path} cell ${input.cellIndex}`, summary: `${input.path}[${input.cellIndex}]` };
+            return {
+              ok: true,
+              output: `Updated notebook ${input.path} cell ${input.cellIndex}`,
+              summary: `${input.path}[${input.cellIndex}]`,
+              shown: shownChange(input.path, original, nextNotebook),
+            };
           }
           if (!input.target && !input.find_base64) {
             return { ok: false, output: '', error: 'target, find_base64, or cellIndex is required for notebook edits' };
@@ -1187,7 +1204,8 @@ export function createBuiltinCoreTools(options?: {
             const updatedSrc = replaceSelectedPositions(src, positions, nbFind.length, nbReplace);
             c.source = updatedSrc.split(/(?<=\n)/);
           }
-          const written = writeRegularFileSafely(ctx, input.path, `${JSON.stringify(nb, null, 1)}\n`, {
+          const nextNotebook = `${JSON.stringify(nb, null, 1)}\n`;
+          const written = writeRegularFileSafely(ctx, input.path, nextNotebook, {
             actionLabel: 'edit',
             expectedIdentity: originalIdentity,
             existingMode: originalIdentity.mode,
@@ -1200,6 +1218,7 @@ export function createBuiltinCoreTools(options?: {
             ok: true,
             output: `Updated notebook ${input.path} (cell ${firstCell}, ${replCount} replacement${replCount === 1 ? '' : 's'})`,
             summary: input.path,
+            shown: shownChange(input.path, original, nextNotebook),
           };
         }
       }
@@ -1246,6 +1265,7 @@ export function createBuiltinCoreTools(options?: {
         ok: true,
         output: `Updated ${input.path} (${computed.replacements} replacement${computed.replacements === 1 ? '' : 's'})${warnSuffix}`,
         summary: input.path,
+        shown: shownChange(input.path, original, computed.updatedContent),
       };
     },
   };
@@ -1306,7 +1326,12 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: written.error };
       }
       pushUndo(ctx.sessionId, written.fullPath, original);
-      return { ok: true, output: `Applied ${input.edits.length} edits to ${input.path}`, summary: `${input.path} (${input.edits.length} edits)` };
+      return {
+        ok: true,
+        output: `Applied ${input.edits.length} edits to ${input.path}`,
+        summary: `${input.path} (${input.edits.length} edits)`,
+        shown: shownChange(input.path, original, working),
+      };
     },
   };
 
@@ -1421,6 +1446,7 @@ export function createBuiltinCoreTools(options?: {
         if (stack.length === 0) undoStacks.delete(ctx.sessionId);
         return { ok: false, output: '', error: `File ${rel} did not exist before write; delete manually if desired.` };
       }
+      const current = readRegularFileNoFollowBounded(entry.path, MAX_TEXT_READ_BYTES, rel, 'restore');
       const written = writeRegularFileSafely(ctx, entry.path, entry.previousContent, {
         displayPath: rel,
         actionLabel: 'restore',
@@ -1430,7 +1456,12 @@ export function createBuiltinCoreTools(options?: {
       }
       stack.splice(idx, 1);
       if (stack.length === 0) undoStacks.delete(ctx.sessionId);
-      return { ok: true, output: `Restored previous content of ${rel}`, summary: rel };
+      return {
+        ok: true,
+        output: `Restored previous content of ${rel}`,
+        summary: rel,
+        ...(current.ok ? { shown: shownChange(rel, current.bytes.toString('utf8'), entry.previousContent) } : {}),
+      };
     },
   };
 

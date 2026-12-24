@@ -67,13 +67,16 @@ import {
   lastVisibleTreeRow,
   persistSessionFolds,
   readableBead,
+  rebuildTranscriptLines,
   resetMidStreamBuffers,
   scrollToTreeRow,
   transcriptTrees,
   treeBlockAt,
+  treeRowAt,
   type TuiSessionActions,
   type TuiSessionState,
 } from './tui-state.ts';
+import { withBlockText } from './tool-outputs.ts';
 import { appendTreeProse, cancelRunningBeads, putTreeEvent, type TurnTree } from './turn-tree.ts';
 import type { PaintedWorkTreeBlock, WorkTreeKeyAction } from './work-tree.ts';
 
@@ -138,20 +141,26 @@ function openFullTable(tui: TuiSessionState, actions: TuiSessionActions, table: 
 
 /** Carry out what a key or click on the selected row asks for. False when it is not for the row at all. */
 function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action: WorkTreeKeyAction): boolean {
-  const named = (blk: PaintedWorkTreeBlock): string => (blk.table ? 'the whole table' : `"${blk.rawContent.split('\n')[0] ?? ''}"`);
+  const named = (blk: PaintedWorkTreeBlock): string =>
+    (blk.table ? 'the whole table' : blk.code ? 'all of the code' : `"${blk.rawContent.split('\n')[0] ?? ''}"`);
   if (action.bookmarkBlock) {
     const blk = action.bookmarkBlock;
     const res = tui.bookmarks.toggle(blk.id, blk.rawContent.split('\n')[0] ?? blk.id);
-    if (res.bookmarked) tui.bookmarks.saveToFile(blk.rawContent, 'txt', blk.id);
+    if (res.bookmarked) withBlockText(tui, blk, (text) => { tui.bookmarks.saveToFile(text, 'txt', blk.id); });
     actions.setTransientStatus(res.bookmarked ? `Bookmarked ${named(blk)}` : `Removed bookmark ${named(blk)}`);
   } else if (action.saveBlock) {
-    const outPath = tui.bookmarks.saveToFile(action.saveBlock.rawContent, action.saveBlock.table ? 'md' : 'txt');
-    actions.setTransientStatus(`Saved ${named(action.saveBlock)} to ${outPath}`);
+    const blk = action.saveBlock;
+    withBlockText(tui, blk, (text) => {
+      const outPath = tui.bookmarks.saveToFile(text, blk.table ? 'md' : 'txt');
+      actions.setTransientStatus(`Saved ${named(blk)} to ${outPath}`);
+    });
   } else if (action.copyBlock) {
     const blk = action.copyBlock;
-    void copyToClipboard(blk.rawContent, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
-      .then((outcome) => actions.setTransientStatus(formatCopyReceipt(outcome, named(blk))))
-      .catch(() => actions.setTransientStatus(`Could not copy ${named(blk)}`));
+    withBlockText(tui, blk, (text) => {
+      void copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
+        .then((outcome) => actions.setTransientStatus(formatCopyReceipt(outcome, named(blk))))
+        .catch(() => actions.setTransientStatus(`Could not copy ${named(blk)}`));
+    });
   } else if (action.openAgentId) {
     tui.fleetPaneOpen = true;
     actions.setTransientStatus(`Opened Fleet cockpit for agent "${action.openAgentId}"`);
@@ -162,6 +171,13 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
   } else {
     if (action.scrollToRow !== undefined) scrollToTreeRow(tui, action.scrollToRow);
     if (!action.handled) return false;
+    if (action.redrawReplies) {
+      rebuildTranscriptLines(tui);
+      // The row that folds code moves with the end of it, so follow it once that is drawn.
+      actions.renderNow();
+      const block = tui.workTreeFocus.findFocused(tui.cachedWorkTree.blocks);
+      if (block?.code && !block.code.open) scrollToTreeRow(tui, block.startRow);
+    }
     persistSessionFolds(tui, tui.activeSessionId);
     if (action.statusNotice) actions.setTransientStatus(action.statusNotice);
     else if (tui.workTreeFocus.isFocused()) actions.setTransientStatus(TREE_KEYS_HINT);
@@ -183,6 +199,9 @@ function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyR
   } else if (block.table && tui.cachedWorkTree.lines[block.startRow]?.[col]?.underline) {
     // The link itself opens at the first click, as links do.
     runTreeAction(tui, actions, { handled: true, openTable: block.table });
+  } else if (block.code || (block.moreRow !== undefined && treeRowAt(tui, historyRow) === block.moreRow)) {
+    // These rows say what they do, so the first click does it.
+    runTreeAction(tui, actions, tui.workTreeFocus.toggleRest(block));
   } else if (tui.workTreeFocus.findFocused(blocks)?.id === block.id) {
     // What an opened row shows can be clicked without closing it.
     const line = tui.compositor.getLastFrame()?.historyLines[historyRow];
@@ -1465,7 +1484,8 @@ function recordToolResult(
     error: result.error,
     startedAt: call?.startedAt ?? result.finishedAt,
     ...(call ? { finishedAt: result.finishedAt } : {}),
-  }, call?.lane ?? lane));
+    ...(result.output ? { output: result.output } : {}),
+  }, call?.lane ?? lane, result));
 }
 
 export function handleDaemonEvent(
@@ -1506,6 +1526,7 @@ export function handleDaemonEvent(
         label: env.event.session.title,
         agentId: childId,
       });
+      actions.syncSpinner();
       actions.renderNow();
       return;
     }

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { SessionWorkspaceRootSchema } from './execution-schemas.ts';
+import { ToolOutputInfoSchema } from './tool-output.ts';
 
 // ---------------------------------------------------------------------------
 // Core Enumerations
@@ -220,8 +221,10 @@ export const ToolActivitySummarySchema = z.object({
   error: z.string().optional(),
   startedAt: z.number().int(),
   finishedAt: z.number().int().optional(),
+  /** What it gave back, when that was kept; `session.toolOutputs` has the text. */
+  output: ToolOutputInfoSchema.optional(),
 });
-export type ToolActivitySummary = z.infer<typeof ToolActivitySummarySchema>;
+export type ToolActivitySummary= z.infer<typeof ToolActivitySummarySchema>;
 
 export const MessageRecordSchema = z.object({
   id: z.string().min(1),

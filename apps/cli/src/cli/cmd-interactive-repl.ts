@@ -326,8 +326,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       inlineTurnActive = true;
       const flushed = mdStream.flush();
       if (flushed) writeInline(flushed);
+      // Some agents name a call first and say what it does a moment later; it is printed once, and its result has the better words.
+      const started = activeTools.has(env.event.tool.callId);
       activeTools.set(env.event.tool.callId, { label: env.event.tool.label, startedAt: env.event.tool.startedAt });
-      writeInline(`\n${renderToolCard(env.event.tool, theme)}`);
+      if (!started) writeInline(`\n${renderToolCard(env.event.tool, theme)}`);
     } else if (env.event.type === 'turn.tool_result') {
       const prev = activeTools.get(env.event.callId);
       activeTools.delete(env.event.callId);

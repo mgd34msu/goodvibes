@@ -761,16 +761,14 @@ describe('P2 & P3 Parity & Edge Cases', () => {
       { kind: 'head', id: 'h1', label: 'Session' },
       { kind: 'turn', id: 't1', label: 'Fix auth' },
       { kind: 'spawn', id: 's1', parent: 'spine', lane: 'sub1', label: 'research', agentId: 'ag-1' },
-      { kind: 'bead', id: 'b1', lane: 'sub1', tool: 'grep', arg: 'token', status: 'ok', bodyLines: ['line 1', 'line 2'] },
+      { kind: 'bead', id: 'b1', lane: 'sub1', tool: 'grep', arg: 'token', status: 'ok', body: { kind: 'text', text: 'line 1\nline 2' } },
       { kind: 'merge', id: 'm1', lane: 'sub1', label: 'merged' },
     ];
 
-    // Light theme bead body uses `#f6f8fa` (not hardcoded `#161b22`), and rows never exceed width
+    // Rows never exceed the width, opened or not
     const lightPainted = paintWorkTree({ events, width: 40, expandedIds: new Set(['b1']), isLight: true });
     expect(lightPainted.lines.every((row) => row.length === 40)).toBe(true);
-    const bodyRow = lightPainted.lines.find((row) => row.map((c) => c.char).join('').includes('line 1'))!;
-    expect(bodyRow.some((c) => c.bg === '#f6f8fa')).toBe(true);
-    expect(bodyRow.some((c) => c.bg === '#161b22')).toBe(false);
+    expect(lightPainted.lines.map((row) => row.map((c) => c.char).join('')).join('\n')).toContain('line 2');
 
     // Folding a spawned lane hides its child bead & merge rows; folding a turn hides everything under it
     const foldedLane = paintWorkTree({ events, width: 60, foldedIds: new Set(['s1']) });

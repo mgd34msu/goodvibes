@@ -44,6 +44,19 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     }
     db.exec('CREATE INDEX IF NOT EXISTS idx_emails_thread ON mod_emails(thread_id, received_at ASC)');
   },
+}, {
+  // Only mails from IMAP servers have a uid. Those stored so far may be cut and carry a wrong date; see imap-reread.ts.
+  version: 2,
+  name: 'mod_email_v2_reread_imap_mails',
+  checksumSource: '-- additive-v2:reread_tries',
+  up(db: Database): void {
+    const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_emails)').all().map((c) => c.name));
+    if (!cols.has('reread_tries')) db.exec('ALTER TABLE mod_emails ADD COLUMN reread_tries INTEGER');
+    db.query('UPDATE mod_emails SET reread_tries = ? WHERE uid IS NOT NULL').run(REREAD_TRIES);
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_emails_reread ON mod_emails(account_id, reread_tries DESC, uid DESC) WHERE reread_tries > 0',
+    );
+  },
 }];
 import {
   EmailAccountRegistry,
@@ -87,7 +100,8 @@ import {
   type MailAuthor,
   type StoredEmailAttachment,
 } from './headers-and-attachments.ts';
-import { appendDraftViaImap, fetchRecentViaImap } from './imap.ts';
+import { rereadOldImapMails, REREAD_TRIES } from './imap-reread.ts';
+import { appendDraftViaImap, fetchRecentViaImap, type ImapMailbox } from './imap.ts';
 import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-supervisor.ts';
 import {
   composeRfc5322Message,
@@ -129,6 +143,8 @@ export class EmailService {
   private readonly gmailFoldersChecked = new Set<string>();
   /** Accounts for which Gmail could not say what changed since the last sync. */
   private readonly gmailChangesMissed = new Set<string>();
+  /** Accounts whose IMAP mails from before this version are being read again. */
+  private readonly rereading = new Set<string>();
   private autoSyncCursor = 0;
   private disposed = false;
 
@@ -1045,8 +1061,9 @@ export class EmailService {
     const account = this.accounts.getAccount(accountId);
     if (!account) throw new Error(`Unknown email account: ${accountId}`);
     const startGen = this.accounts.getAccountGeneration(accountId);
-    const isAccountStale = (): boolean => {
-      if (this.disposed || effectiveSignal.aborted) return true;
+    const isAccountStale = (): boolean => effectiveSignal.aborted || isAccountChanged();
+    const isAccountChanged = (): boolean => {
+      if (this.disposed) return true;
       if (this.accounts.getAccountGeneration(accountId) !== startGen) return true;
       const current = this.accounts.getAccount(accountId);
       if (
@@ -1139,16 +1156,19 @@ export class EmailService {
       throw new Error(`IMAP credentials incomplete for account "${accountId}"`);
     }
     const cursor = this.supervisor.getCursor(accountId, 'INBOX');
-    const fetched = await fetchRecentViaImap({
+    const mailbox: ImapMailbox = {
       host: account.imapHost,
       port: account.imapPort ?? 993,
       user: creds.username,
       pass: creds.password,
+      dnsLookupFn: this.transport?.dnsLookupFn,
+      socketFactory: this.transport?.imapSocketFactory,
+    };
+    const fetched = await fetchRecentViaImap({
+      ...mailbox,
       limit,
       ...(cursor?.lastUid !== undefined ? { sinceUid: cursor.lastUid } : {}),
       ...(cursor?.uidValidity !== undefined ? { expectedUidValidity: cursor.uidValidity } : {}),
-      dnsLookupFn: this.transport?.dnsLookupFn,
-      socketFactory: this.transport?.imapSocketFactory,
       signal: effectiveSignal,
     });
     if (isAccountStale()) return { synced: 0, provider: 'imap-smtp' };
@@ -1198,7 +1218,33 @@ export class EmailService {
         ...(maxUid > 0 || uidValidityReset ? { lastUid: maxUid } : {}),
       });
     }
+    this.startReread({ accountId, mailbox, uidValidity: uidValidity ?? 0, externalScope: accountId, isStopped: isAccountChanged });
     return { synced, provider: 'imap-smtp' };
+  }
+
+  /** Put the mails right that 4.3.0 stored from an IMAP mailbox, without making the sync wait for it. */
+  private startReread(input: {
+    readonly accountId: string;
+    readonly mailbox: ImapMailbox;
+    readonly uidValidity: number;
+    /** What stands for the mailbox in the ids of its mails. */
+    readonly externalScope: string;
+    readonly isStopped: () => boolean;
+  }): void {
+    const { accountId, uidValidity } = input;
+    if (this.rereading.has(accountId)) return;
+    this.rereading.add(accountId);
+    void rereadOldImapMails({
+      db: this.db,
+      accountId,
+      mailbox: { ...input.mailbox, signal: this.disposeController.signal },
+      uidValidity,
+      storedId: (uid) => externalMailId(`imap:${input.externalScope}:${uidValidity}:${uid}`),
+      hide: (text) => redactLocalText(text, this.extraSecrets()),
+      isStopped: input.isStopped,
+    })
+      .catch(() => { /* the next sync goes on with it */ })
+      .finally(() => this.rereading.delete(accountId));
   }
 
   /** Classify the owner's preferred reply register from recent sent emails using `emailStyleProfileBattery`. */
@@ -1454,16 +1500,19 @@ export class EmailService {
       const { host: imapHost, port: imapPort, user: imapUser, pass: imapPass } = defaultImap;
       const defaultAccountId = `default-imap:${imapHost}:${imapUser}`;
       const cursor = this.supervisor.getCursor(defaultAccountId, 'INBOX');
-      const fetched = await fetchRecentViaImap({
+      const mailbox: ImapMailbox = {
         host: imapHost,
         port: imapPort,
         user: imapUser,
         pass: imapPass,
+        dnsLookupFn: this.transport?.dnsLookupFn,
+        socketFactory: this.transport?.imapSocketFactory,
+      };
+      const fetched = await fetchRecentViaImap({
+        ...mailbox,
         limit,
         ...(cursor?.lastUid !== undefined ? { sinceUid: cursor.lastUid } : {}),
         ...(cursor?.uidValidity !== undefined ? { expectedUidValidity: cursor.uidValidity } : {}),
-        dnsLookupFn: this.transport?.dnsLookupFn,
-        socketFactory: this.transport?.imapSocketFactory,
         signal: this.disposeController.signal,
       });
       if (this.disposed) return { synced: 0, provider: 'imap' };
@@ -1513,6 +1562,7 @@ export class EmailService {
           ...(maxUid > 0 || uidValidityReset ? { lastUid: maxUid } : {}),
         });
       }
+      this.startReread({ accountId: 'default', mailbox, uidValidity: uidValidity ?? 0, externalScope: imapHost, isStopped: () => this.disposed });
       return { synced, provider: 'imap' };
     }
 

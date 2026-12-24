@@ -809,6 +809,23 @@ export class BrowserController {
     return this.actRefInternal(pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin);
   }
 
+  /**
+   * The box a shop shows in answer to the order button. For `mod-payments` only, like `observeCheckoutSnapshot`:
+   * the wording is scrubbed, and shown although the page holds card data.
+   */
+  checkoutBox(pageId: string, sessionId: string): PageBox | undefined {
+    this.assertPageOwnedBySession(pageId, sessionId);
+    return openPageBoxImpl(this.getHost(), pageId, sessionId, { forCheckout: true });
+  }
+
+  /** Answers that box as part of the purchase the user approved. */
+  async answerCheckoutBox(pageId: string, sessionId: string, accept: boolean): Promise<void> {
+    this.assertPageOwnedBySession(pageId, sessionId);
+    const paymentActionToken = {};
+    markPaymentCheckoutAction(paymentActionToken);
+    await answerPageBoxImpl(this.getHost(), pageId, { accept, confirmed: true }, paymentActionToken);
+  }
+
   /** Execute a ref-addressed DOM action with identity re-verification and form-submission safety checks. */
   async actRef(
     pageId: string,

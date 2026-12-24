@@ -173,7 +173,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     description: 'Tokenized payment profiles, isolated encrypted card autofill, zero-tolerance checkout extraction/repricing, purchase windows, and boot recovery',
     capabilities: [
       'payments.registerProfile', 'payments.listProfiles', 'payments.checkSpendCap', 'payments.recordPurchase',
-      'payments.budgetStatus', 'payments.addresses.add', 'payments.addresses.list', 'payments.standing.add',
+      'payments.budgetStatus', 'payments.removePurchase', 'payments.addresses.add', 'payments.addresses.list', 'payments.standing.add',
       'payments.standing.list', 'payments.deleteProfile', 'payments.verifyCheckout', 'payments.card.set',
       'payments.card.status', 'payments.card.delete', 'payments.card.setSecurityCode', 'payments.checkout.extract',
       'payments.checkout.reprice', 'payments.checkout.fillCard', 'payments.checkout.submit',

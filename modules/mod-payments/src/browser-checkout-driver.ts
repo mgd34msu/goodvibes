@@ -21,6 +21,7 @@ import {
   MAX_PARSEABLE_MINOR_UNITS,
   stripInvisibleFormatChars,
 } from './money.ts';
+import { waitForOrderAnswer, type OrderAnswerTiming } from './order-answer.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
 export interface SubmitOrderResult {
@@ -36,7 +37,8 @@ export interface SubmitOrderResult {
  * Couples to `mod-browser` ONLY through the structural `CheckoutBrowserEngine` port and enforces:
  * - Dual guard identity + armed check (`engine.cardFieldGuard() === redactor && redactor.hasLiveMaterial(sid, pid)`).
  * - Visible approved-terms verification (`pageShowsApprovedTerms`) before final submission.
- * - Post-submit outcome classification via `confirmationBattery` (with deterministic fallback).
+ * - Post-submit outcome classification of what the shop shows in answer, on a new page or in the same one,
+ *   via `confirmationBattery` (with deterministic fallback).
  * - Guaranteed ephemeral CVV cleanup in `CardMaterialStore` after submit attempts while keeping
  *   `CardMaterialRedactor` armed on the open checkout tab until the tab closes or the session ends.
  */
@@ -47,6 +49,7 @@ export class BrowserCheckoutDriver {
     private readonly cardStore: CardMaterialStore,
     private readonly judgmentPort?: () => JudgmentPort | undefined,
     private readonly getExtraSecrets?: () => readonly string[],
+    private readonly answerTiming?: OrderAnswerTiming,
   ) {}
 
   async fillPaymentForm(params: {
@@ -79,6 +82,8 @@ export class BrowserCheckoutDriver {
     readonly reason: string;
     readonly textExcerpt?: string | undefined;
     readonly origin?: string | undefined;
+    readonly url?: string | undefined;
+    readonly title?: string | undefined;
   }> {
     if (this.engine.assertPageOwnedBySession) {
       try {
@@ -434,6 +439,8 @@ export class BrowserCheckoutDriver {
         reason: `Checkout page displays approved total ${expectedFormatted} on ${approvedReg}`,
         textExcerpt: snap.textExcerpt,
         origin: verifiedOrigin,
+        url: snap.url,
+        title: snap.title,
       };
     }
 
@@ -469,6 +476,8 @@ export class BrowserCheckoutDriver {
       reason: `Checkout page displays approved total ${expectedFormatted} on ${approvedReg}`,
       textExcerpt: snap.textExcerpt,
       origin: verifiedOrigin,
+      url: snap.url,
+      title: snap.title,
     };
   }
 
@@ -598,23 +607,40 @@ export class BrowserCheckoutDriver {
           reason: act.detail ? scrub(act.detail) : 'Submit click action failed',
         };
       }
-      const postSnap = this.engine.observeCheckoutSnapshot
-        ? await this.engine.observeCheckoutSnapshot(pageId, decision.sessionId)
-        : (this.engine.snapshotControls ? await this.engine.snapshotControls(pageId) : null);
-      const scrubbedTitle = scrub(postSnap?.title ?? act.title ?? '');
-      const scrubbedText = scrub(postSnap?.textExcerpt ?? act.detail ?? '');
-      const rawResultUrl = postSnap?.url ?? act.url ?? this.engine.getPageUrl(pageId);
+      const port = this.judgmentPort?.();
+      const answer = await waitForOrderAnswer({
+        engine: this.engine,
+        pageId,
+        sessionId: decision.sessionId,
+        before: { url: termsCheck.url ?? '', title: termsCheck.title ?? '', text: termsCheck.textExcerpt ?? '' },
+        totalMinor: decision.approvedTotalMinor,
+        currency: decision.currency,
+        scrub,
+        modelReads: port !== undefined,
+        timing: this.answerTiming,
+      });
+      const scrubbedTitle = answer.title || scrub(act.title ?? '');
+      const rawResultUrl = answer.url ?? act.url ?? this.engine.getPageUrl(pageId);
       const resultUrl = rawResultUrl ? scrub(rawResultUrl) : undefined;
 
-      const port = this.judgmentPort?.();
-      if (port) {
+      if (!answer.text && answer.refusedQuestion !== undefined) {
+        return {
+          status: 'refused',
+          evaluatedBy: 'deterministic',
+          url: resultUrl,
+          title: scrubbedTitle,
+          reason: `The shop asked "${answer.refusedQuestion.slice(0, 300)}". That is not part of the approved purchase, so it was answered with Cancel.`,
+        };
+      }
+      // A page that shows nothing new has no answer to read; what it said before is about the time before the order.
+      if (port && answer.text) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(new DOMException('Order confirmation classification timed out', 'TimeoutError')), 15_000);
         unrefTimer(timer);
         try {
           const run = await confirmationBattery.run(
             port,
-            { title: scrubbedTitle, text: scrubbedText.slice(0, 2_000) },
+            { title: scrubbedTitle, text: answer.text.slice(0, 2_000) },
             { site: 'mod-payments.confirmation', signal: controller.signal },
           );
           if (run.readings.outcome.outcome === 'act') {
@@ -633,49 +659,9 @@ export class BrowserCheckoutDriver {
         }
       }
 
-      const cleanTitleLower = stripInvisibleFormatChars(scrubbedTitle).toLowerCase();
-      const combined = stripInvisibleFormatChars(`${scrubbedTitle}\n${scrubbedText}`).toLowerCase();
-      // Strip passive reCAPTCHA/hCaptcha/3DS legal footers ("Protected by reCAPTCHA...", "uses 3D Secure")
-      // and conditional support boilerplate ("if your card is declined, contact support") before evaluating
-      // active failure or 3DS/OTP verification cues so a draft `Order #...` on a failure/challenge page
-      // can never be misclassified as `'confirmed'`.
-      const combinedWithoutPassiveDisclosures = combined.replace(
-        /\b(?:protected|secured)\s+by\s+(?:re|h)?captcha\b|\b(?:re|h)?captcha[\s.,:;·—–-]*(?:privacy|terms|and\s+the\s+google)\b|\buses\s+(?:(?:re|h)?captcha|3-?d\s*secure)\b/gi,
-        ' ',
-      );
-      const combinedWithoutHelpDisclosures = combinedWithoutPassiveDisclosures.replace(
-        /\b(?:if|in\s+case)\s+(?:your\s+)?(?:card|payment|order|transaction)?\s*(?:is|was|gets|were)?\s*(?:declined|rejected|failed|fails|unsuccessful)[^.!?\n]*/gi,
-        ' ',
-      );
-      const hasNegatedConfirmation = /\b(?:not|never|unable\s+to\s+be)\s+(?:confirmed|placed|completed)\b/.test(combined);
-      const hasFailureOrVerifyTitle = /\b(?:payment\s+failed|declined|card\s+rejected|verify\s+purchase|3-?d\s*secure|security\s+verification)\b/.test(cleanTitleLower);
-      const hasActiveVerificationChallenge = /3-?d\s*secure|verify\s+(?:your\s+)?(?:purchase|identity|payment|card)|enter\s+(?:the\s+)?(?:\d-digit|verification|security|one-time)\s*code|one-time\s+(?:code|passcode|password)|\botp\b|captcha/.test(
-        combinedWithoutPassiveDisclosures,
-      );
-      const hasActivePaymentFailure = /\b(?:declined|payment\s+failed|could\s+not\s+be\s+processed|card\s+rejected|insufficient\s+funds)\b/.test(
-        combinedWithoutHelpDisclosures,
-      );
-      const hasStrongConfirmation =
-        !hasNegatedConfirmation
-        && !hasFailureOrVerifyTitle
-        && !hasActiveVerificationChallenge
-        && !hasActivePaymentFailure
-        && /thank\s+you\s+for\s+your\s+order|order\s+confirmed|your\s+order\s+(?:is|has\s+been)\s+(?:confirmed|placed|received)|receipt\s+emailed|purchase\s+complete/.test(combined);
-      if (hasStrongConfirmation) {
-        return { status: 'confirmed', evaluatedBy: 'deterministic', url: resultUrl, title: scrubbedTitle, reason: 'Order confirmation detected on merchant page.' };
-      }
-      if (hasActiveVerificationChallenge) {
-        return { status: 'verification_required', evaluatedBy: 'deterministic', url: resultUrl, title: scrubbedTitle, reason: 'Bank/3DS or verification challenge detected.' };
-      }
-      if (hasActivePaymentFailure) {
-        return { status: 'failed', evaluatedBy: 'deterministic', url: resultUrl, title: scrubbedTitle, reason: 'Merchant reported payment failure or decline.' };
-      }
-      const hasOrderRefConfirmation =
-        !hasNegatedConfirmation
-        && !hasFailureOrVerifyTitle
-        && /order\s*(?:#|number)\s*[:#]?\s*[a-z0-9-]{2,}/.test(combined);
-      if (hasOrderRefConfirmation) {
-        return { status: 'confirmed', evaluatedBy: 'deterministic', url: resultUrl, title: scrubbedTitle, reason: 'Order confirmation detected on merchant page.' };
+      if (answer.reading) {
+        const { status, reason } = answer.reading;
+        return { status, evaluatedBy: 'deterministic', url: resultUrl, title: scrubbedTitle, reason };
       }
       return { status: 'unclear', evaluatedBy: 'deterministic', url: resultUrl, title: scrubbedTitle, reason: 'Post-submit outcome could not be confirmed automatically.' };
     } finally {

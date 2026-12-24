@@ -83,6 +83,13 @@ export interface CheckoutBrowserEngine {
     readonly title?: string | undefined;
     readonly detail?: string | undefined;
   }>;
+  /** The message or question box the shop has open on the page, for example "Place the order for $42.00?". */
+  checkoutBox?(pageId: string, sessionId: string): {
+    readonly type: 'alert' | 'confirm' | 'prompt' | 'beforeunload';
+    readonly message: string;
+  } | undefined;
+  /** Answers it as part of the approved purchase. */
+  answerCheckoutBox?(pageId: string, sessionId: string, accept: boolean): Promise<void>;
   /** Non-RPC in-process capability authorizing an approved checkout submit with an unforgeable payment-flow token. */
   submitApprovedCheckoutRef?(
     pageId: string,

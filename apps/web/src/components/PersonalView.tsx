@@ -133,8 +133,9 @@ export function PersonalView(props: {
     readonly exposedSession?: boolean | undefined;
     readonly createdAt: number;
     readonly expiresAt: number;
+    readonly unconfirmedPurchaseId?: string | undefined;
   }>>([]);
-  const [budgetView, setBudgetView] = useState<{ profileLabel: string; dailySpentUsd: number; monthlySpentUsd: number; recent: Array<{ id: string; merchant: string; amountUsd: number; createdAt: number }> } | null>(null);
+  const [budgetView, setBudgetView] = useState<{ profileLabel: string; dailySpentUsd: number; monthlySpentUsd: number; recent: Array<{ id: string; merchant: string; amountUsd: number; createdAt: number; unconfirmed?: boolean }> } | null>(null);
   const [addrLabel, setAddrLabel] = useState('');
   const [addrRecipient, setAddrRecipient] = useState('');
   const [addrStreet, setAddrStreet] = useState('');
@@ -1803,7 +1804,7 @@ export function PersonalView(props: {
                 {purchaseWindows.length === 0 ? (
                   <div className="gv-muted" style={{ fontSize: 12 }}>No active or recent purchase approval windows.</div>
                 ) : (
-                  purchaseWindows.slice(0, 10).map((w) => (
+                  purchaseWindows.filter((w, i) => i < 10 || w.unconfirmedPurchaseId).map((w) => (
                     <div key={w.id} className="gv-card" style={{ padding: 8, gap: 6, fontSize: 12 }}>
                       <div className="gv-row-between">
                         <span>
@@ -1815,6 +1816,26 @@ export function PersonalView(props: {
                         </div>
                       </div>
                       <div className="gv-muted">{w.summary}</div>
+                      {w.unconfirmedPurchaseId && !CANCELLABLE_PAYMENT_WINDOW_STATES.has(w.state) && (
+                        <div className="gv-row-between" style={{ gap: 6 }}>
+                          <span>The order was sent, but the shop's answer didn't confirm it. It counts toward the limit.</span>
+                          <button
+                            type="button"
+                            className="gv-btn"
+                            aria-label={`Remove the purchase at ${w.merchantName}, it was not placed`}
+                            onClick={() => void runGuardedMutation(
+                              (c) => c.call('payments.removePurchase', { id: w.unconfirmedPurchaseId }),
+                              async () => {
+                                setBudgetView(null);
+                                await loadTab('payments');
+                                onNotify(`The purchase at ${w.merchantName} no longer counts`, 'info');
+                              },
+                            )}
+                          >
+                            It wasn't placed
+                          </button>
+                        </div>
+                      )}
                       {(w.state === 'pending_approval' || CANCELLABLE_PAYMENT_WINDOW_STATES.has(w.state)) && (
                         <div className="gv-row-wrap" style={{ gap: 6 }}>
                           {w.state === 'pending_approval' && (
@@ -1914,7 +1935,7 @@ export function PersonalView(props: {
                             const status = await reqClient.call<{
                               dailySpentUsd: number;
                               monthlySpentUsd: number;
-                              recent: Array<{ id: string; merchant: string; amountUsd: number; createdAt: number }>;
+                              recent: Array<{ id: string; merchant: string; amountUsd: number; createdAt: number; unconfirmed?: boolean }>;
                             }>('payments.budgetStatus', { profileId: c.id });
                             if (reqGen === budgetGenRef.current && activeTabRef.current === 'payments' && isCurrentHost(reqClient, reqHostGen)) {
                               setBudgetView({ profileLabel: c.label, ...status });
@@ -1969,7 +1990,7 @@ export function PersonalView(props: {
                     ) : (
                       budgetView.recent.slice(0, 5).map((r) => (
                         <div key={r.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                          <span>{r.merchant}</span>
+                          <span>{r.merchant}{r.unconfirmed ? ' (not confirmed)' : ''}</span>
                           <span>${r.amountUsd.toFixed(2)}</span>
                         </div>
                       ))

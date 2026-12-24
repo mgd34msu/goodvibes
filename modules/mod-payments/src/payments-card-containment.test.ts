@@ -706,7 +706,9 @@ describe('mod-payments', () => {
     await expect(call('payments.windows.deny', { windowId: w1.id })).rejects.toThrow(/cannot transition from state "submitted"/i);
     const recovered = await call<{ abortedInFlightIds: string[] }>('payments.windows.recover', {});
     expect(recovered.abortedInFlightIds).toContain(w1.id);
-    const w2 = await call<{ id: string }>('payments.windows.open', {
+
+    // The unclear order still counts after that, so the next one is over the limit until the user removes it
+    const again = {
       sessionId: 'sess-1',
       profileId: prof.id,
       merchantName: 'Acme',
@@ -714,7 +716,13 @@ describe('mod-payments', () => {
       summary: 'Keyboard',
       totalMinor: 6000,
       currency: 'USD',
-    });
+    };
+    await expect(call('payments.windows.open', again)).rejects.toThrow(/exceeds profile cap/i);
+    const unclear = await call<{ dailySpentUsd: number; recent: Array<{ id: string; windowId?: string; unconfirmed?: boolean }> }>('payments.budgetStatus', { profileId: prof.id });
+    expect(unclear.dailySpentUsd).toBe(60);
+    expect(unclear.recent[0]).toMatchObject({ windowId: w1.id, unconfirmed: true });
+    await call('payments.removePurchase', { id: unclear.recent[0]!.id });
+    const w2 = await call<{ id: string }>('payments.windows.open', again);
     await call('payments.windows.approve', { windowId: w2.id });
     await call('payments.checkout.fillCard', {
       windowId: w2.id,
@@ -729,8 +737,9 @@ describe('mod-payments', () => {
       submitRef: 'e2',
     });
     expect(subRes.status).toBe('confirmed');
-    const budget = await call<{ dailySpentUsd: number }>('payments.budgetStatus', { profileId: prof.id });
+    const budget = await call<{ dailySpentUsd: number; recent: Array<{ id: string }> }>('payments.budgetStatus', { profileId: prof.id });
     expect(budget.dailySpentUsd).toBe(60);
+    await expect(call('payments.removePurchase', { id: budget.recent[0]!.id })).rejects.toThrow(/confirmed/i);
 
     // Clean session standing rule CAN auto-approve when requested
     exposedSession = false;

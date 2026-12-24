@@ -20,7 +20,9 @@ import {
   PurchaseWindowManager,
   sanitizePaymentLedgerText,
   type PaymentEntryTransport,
+  type PurchaseWindowRecord,
 } from './checkout-flow.ts';
+import type { OrderAnswerTiming } from './order-answer.ts';
 import { repriceCheckout } from './checkout-repricing.ts';
 import { extractCanonicalHostname, registrableDomain, type CheckoutBrowserEngine } from './fill-card.ts';
 import {
@@ -59,6 +61,10 @@ export interface PurchaseLedgerEntry {
   readonly fxRateToUsd?: number | undefined;
   readonly note?: string | undefined;
   readonly createdAt: number;
+  /** The purchase window the order belongs to. */
+  readonly windowId?: string | undefined;
+  /** The order was sent, but the shop's answer has not shown that it went through. It counts until the user removes it. */
+  readonly unconfirmed?: boolean | undefined;
 }
 
 export interface ShippingAddressRecord {
@@ -260,6 +266,8 @@ export class PaymentVaultStore {
     readonly now?: Date | undefined;
     readonly preReserved?: boolean | undefined;
     readonly reservedUsd?: number | undefined;
+    readonly windowId?: string | undefined;
+    readonly unconfirmed?: boolean | undefined;
   }): PurchaseLedgerEntry {
     const currency = normalizeCurrencyCode(input.currency);
     if (currency !== 'USD' && (typeof input.fxRateToUsd !== 'number' || !Number.isFinite(input.fxRateToUsd) || input.fxRateToUsd <= 0)) {
@@ -294,7 +302,7 @@ export class PaymentVaultStore {
     const note = input.note ? scrub(input.note) : undefined;
     const createdAt = (input.now ?? new Date()).getTime();
     this.db.query(
-      'INSERT INTO mod_payment_ledger (id, profile_id, merchant, amount_usd, currency, amount_minor, fx_rate_to_usd, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO mod_payment_ledger (id, profile_id, merchant, amount_usd, currency, amount_minor, fx_rate_to_usd, note, created_at, window_id, unconfirmed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(
       id,
       input.profileId,
@@ -305,6 +313,8 @@ export class PaymentVaultStore {
       input.fxRateToUsd ?? null,
       note ?? null,
       createdAt,
+      input.windowId ?? null,
+      input.unconfirmed ? 1 : 0,
     );
     return {
       id,
@@ -316,7 +326,47 @@ export class PaymentVaultStore {
       ...(input.fxRateToUsd !== undefined ? { fxRateToUsd: input.fxRateToUsd } : {}),
       ...(note ? { note } : {}),
       createdAt,
+      ...(input.windowId ? { windowId: input.windowId } : {}),
+      ...(input.unconfirmed ? { unconfirmed: true } : {}),
     };
+  }
+
+  /** Counts the order of a purchase window: unconfirmed when it is sent, confirmed once the shop's answer shows it. */
+  countWindowOrder(win: PurchaseWindowRecord, unconfirmed: boolean): void {
+    const counted = this.db.query('UPDATE mod_payment_ledger SET unconfirmed = ? WHERE window_id = ?')
+      .run(unconfirmed ? 1 : 0, win.id).changes > 0;
+    if (counted) return;
+    const extra = this.getExtraSecrets?.();
+    this.recordPurchase({
+      profileId: win.profileId,
+      merchant: sanitizePaymentLedgerText(win.merchantName, extra) || sanitizePaymentLedgerText(win.merchantDomain, extra) || 'merchant',
+      amountUsd: win.amountUsd,
+      currency: win.currency,
+      amountMinor: win.totalMinor,
+      ...(win.fxRateToUsd !== undefined ? { fxRateToUsd: win.fxRateToUsd } : {}),
+      note: sanitizePaymentLedgerText(`Window ${win.id}: ${win.summary}`, extra),
+      preReserved: true,
+      windowId: win.id,
+      unconfirmed,
+    });
+  }
+
+  countsWindowOrder(windowId: string): boolean {
+    return this.db.query('SELECT 1 FROM mod_payment_ledger WHERE window_id = ?').get(windowId) !== null;
+  }
+
+  getPurchase(id: string): Pick<PurchaseLedgerEntry, 'id' | 'windowId' | 'unconfirmed'> | null {
+    const row = this.db.query<{ window_id: string | null; unconfirmed: number }, [string]>(
+      'SELECT window_id, unconfirmed FROM mod_payment_ledger WHERE id = ?',
+    ).get(id);
+    return row ? { id, ...(row.window_id ? { windowId: row.window_id } : {}), unconfirmed: row.unconfirmed === 1 } : null;
+  }
+
+  /** The unconfirmed orders by their purchase window. */
+  unconfirmedOrders(): Map<string, string> {
+    return new Map(this.db.query<{ id: string; window_id: string }, []>(
+      'SELECT id, window_id FROM mod_payment_ledger WHERE window_id IS NOT NULL AND unconfirmed = 1',
+    ).all().map((row) => [row.window_id, row.id]));
   }
 
   budgetStatus(profileId: string, now = new Date()): { readonly dailySpentUsd: number; readonly monthlySpentUsd: number; readonly recent: PurchaseLedgerEntry[] } {
@@ -329,7 +379,7 @@ export class PaymentVaultStore {
       'SELECT SUM(amount_usd) AS total FROM mod_payment_ledger WHERE profile_id = ? AND created_at >= ?',
     ).get(profileId, monthStart)?.total ?? 0;
     const recent = this.db.query<
-      { id: string; profile_id: string; merchant: string; amount_usd: number; currency: string | null; amount_minor: number | null; fx_rate_to_usd: number | null; note: string | null; created_at: number },
+      { id: string; profile_id: string; merchant: string; amount_usd: number; currency: string | null; amount_minor: number | null; fx_rate_to_usd: number | null; note: string | null; created_at: number; window_id: string | null; unconfirmed: number },
       [string]
     >('SELECT * FROM mod_payment_ledger WHERE profile_id = ? ORDER BY created_at DESC LIMIT 25').all(profileId).map((r) => ({
       id: r.id,
@@ -341,6 +391,8 @@ export class PaymentVaultStore {
       ...(r.fx_rate_to_usd !== null ? { fxRateToUsd: r.fx_rate_to_usd } : {}),
       ...(r.note ? { note: r.note } : {}),
       createdAt: r.created_at,
+      ...(r.window_id ? { windowId: r.window_id } : {}),
+      ...(r.unconfirmed ? { unconfirmed: true } : {}),
     }));
     return {
       dailySpentUsd: PaymentVaultStore.ceilUsdCents(daily),
@@ -487,6 +539,9 @@ export class PaymentVaultStore {
   }
 }
 
+const UNCONFIRMED_ORDER_NOTE =
+  'The order counts toward the limit as not confirmed. Don\'t send it again. Find out whether it went through, for example from the shop\'s mail; if it didn\'t, the user can remove it under Personal, Payments.';
+
 export interface PaymentsRuntimeHandle {
   readonly store: PaymentVaultStore;
   readonly cardStore: CardMaterialStore;
@@ -512,6 +567,7 @@ export function createPaymentsModule(
     readonly requireCheckoutVerification?: boolean | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly onReady?: ((handle: PaymentsRuntimeHandle | null) => void) | undefined;
+    readonly orderAnswerTiming?: OrderAnswerTiming | undefined;
   },
 ): GoodVibesModule {
   let store: PaymentVaultStore | null = null;
@@ -645,6 +701,7 @@ export function createPaymentsModule(
         'payments.checkSpendCap',
         'payments.recordPurchase',
         'payments.budgetStatus',
+        'payments.removePurchase',
         'payments.addresses.add',
         'payments.addresses.list',
         'payments.standing.add',
@@ -815,6 +872,27 @@ export function createPaymentsModule(
         description: 'Get cumulative daily/monthly spend and recent purchases for a tokenized profile',
         inputSchema: z.object({ profileId: z.string().min(1) }),
         handler: async (p) => getStore().budgetStatus(p.profileId),
+      });
+      ctx.registerRpc({
+        method: 'payments.removePurchase',
+        riskClass: 'admin',
+        description: 'Remove a purchase that was not confirmed and turned out not to have been placed, so it no longer counts toward the limit',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => {
+          assertAllowedApprovalTransport(options?.resolveEntryTransport?.('payments.removePurchase') ?? 'remote-unpaired');
+          const purchase = getStore().getPurchase(p.id);
+          if (!purchase) throw new Error('This purchase no longer exists.');
+          if (!purchase.unconfirmed || !purchase.windowId) throw new Error('This purchase is confirmed, so it stays in the count.');
+          if (inFlightSubmitWindows.has(purchase.windowId)) throw new Error('The order is being sent right now. Try again in a moment.');
+          const { windowId } = purchase;
+          db.transaction(() => {
+            getWindows().dropUnconfirmedOrder(windowId);
+            if (getWindows().getWindow(windowId)?.state === 'submitted') {
+              getWindows().claimTransition(windowId, ['submitted'], 'cancelled', 'Removed: the order was not placed');
+            }
+          })();
+          return { removed: true };
+        },
       });
       ctx.registerRpc({
         method: 'payments.addresses.add',
@@ -1354,7 +1432,13 @@ export function createPaymentsModule(
         inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
         handler: async (p) => {
           const sessionId = assertOwnerSession('payments.windows.list', p?.sessionId);
-          return { windows: getWindows().listWindows(sessionId) };
+          const unconfirmed = getStore().unconfirmedOrders();
+          return {
+            windows: getWindows().listWindows(sessionId).map((win) => {
+              const purchaseId = inFlightSubmitWindows.has(win.id) ? undefined : unconfirmed.get(win.id);
+              return purchaseId ? { ...win, unconfirmedPurchaseId: purchaseId } : win;
+            }),
+          };
         },
       });
       ctx.registerRpc({
@@ -1644,7 +1728,7 @@ export function createPaymentsModule(
         inFlightSubmitWindows.add(p.windowId);
         inFlightSubmitPages.add(pageKey);
         try {
-          const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort, options?.getExtraSecrets);
+          const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort, options?.getExtraSecrets, options?.orderAnswerTiming);
           const preTerms = await driver.pageShowsApprovedTerms({ pageId: p.pageId, decision });
           if (!preTerms.ok) {
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', preTerms.reason);
@@ -1701,7 +1785,12 @@ export function createPaymentsModule(
           if (decision.expiresAt <= Date.now()) {
             throw new Error(`Purchase window "${p.windowId}" has expired before submission.`);
           }
-          getWindows().claimTransition(p.windowId, ['approved', 'filling', 'filled'], 'submitted', `Submitting order via ref ${p.submitRef}`);
+          // The order counts from here on, whatever the shop answers and whether or not this process lives to read it.
+          const sentBefore = getStore().countsWindowOrder(p.windowId);
+          db.transaction(() => {
+            getWindows().claimTransition(p.windowId, ['approved', 'filling', 'filled'], 'submitted', `Submitting order via ref ${p.submitRef}`);
+            getStore().countWindowOrder(win, true);
+          })();
           let res;
           try {
             res = await driver.submitOrder({
@@ -1732,10 +1821,12 @@ export function createPaymentsModule(
             return {
               status: 'unclear' as const,
               evaluatedBy: 'deterministic' as const,
-              reason: `Order submit threw an unexpected error (${safeErr}); verify merchant receipt before retrying to avoid duplicate charge.`,
+              reason: `Order submit threw an unexpected error (${safeErr}); verify merchant receipt before retrying to avoid duplicate charge. ${UNCONFIRMED_ORDER_NOTE}`,
             };
           }
           if (res.status === 'refused') {
+            // This time the order was not sent. One that was sent before, up to a check by the bank, still counts.
+            if (!sentBefore) getWindows().dropUnconfirmedOrder(p.windowId);
             try {
               getWindows().claimTransition(p.windowId, ['submitted'], 'approved', `Submit refused; reverted to approved: ${res.reason}`);
             } catch {
@@ -1743,22 +1834,10 @@ export function createPaymentsModule(
             }
           } else if (res.status === 'confirmed') {
             try {
-              const extra = options?.getExtraSecrets?.();
-              const safeMerchant = sanitizePaymentLedgerText(win.merchantName, extra) || sanitizePaymentLedgerText(win.merchantDomain, extra) || 'merchant';
-              const safeNote = sanitizePaymentLedgerText(`Window ${win.id}: ${win.summary}`, extra);
               // M-6: Commit window confirmation transition and spend ledger debit atomically in a single SQLite transaction.
               const commitConfirmedPurchase = db.transaction(() => {
                 getWindows().claimTransition(p.windowId, ['submitted'], 'confirmed', res.reason);
-                getStore().recordPurchase({
-                  profileId: win.profileId,
-                  merchant: safeMerchant,
-                  amountUsd: win.amountUsd,
-                  currency: win.currency,
-                  amountMinor: win.totalMinor,
-                  ...(win.fxRateToUsd !== undefined ? { fxRateToUsd: win.fxRateToUsd } : {}),
-                  note: safeNote,
-                  preReserved: true,
-                });
+                getStore().countWindowOrder(win, false);
               });
               commitConfirmedPurchase();
               clearPartialFillLocksForWindow(p.windowId);
@@ -1771,10 +1850,14 @@ export function createPaymentsModule(
             getWindows().claimTransition(p.windowId, ['submitted'], 'awaiting_security_code', res.reason);
           } else if (res.status === 'failed') {
             // Keep ephemeral CVV/card redaction armed on the still-open checkout page until browser.close(pageId) disarms it.
-            getWindows().claimTransition(p.windowId, ['submitted'], 'cancelled', `Merchant reported payment failure: ${res.reason}`);
+            db.transaction(() => {
+              getWindows().claimTransition(p.windowId, ['submitted'], 'cancelled', `Merchant reported payment failure: ${res.reason}`);
+              getWindows().dropUnconfirmedOrder(p.windowId);
+            })();
             clearPartialFillLocksForWindow(p.windowId);
           } else {
             getWindows().recordJournal(p.windowId, p.sessionId, `submit:${res.status}`, res.reason);
+            return { ...res, reason: `${res.reason} ${UNCONFIRMED_ORDER_NOTE}` };
           }
           return res;
         } finally {
@@ -1998,7 +2081,7 @@ export function createPaymentsModule(
       const toolSubmitOrderSchema = checkoutSubmitSchema.omit({ sessionId: true });
       ctx.registerTool?.({
         name: 'payments_window_submit_order',
-        description: 'Verify approved terms on the checkout page, submit the final order once after owner approval and card fill, and record the confirmed purchase.',
+        description: 'Verify approved terms on the checkout page, submit the final order once after owner approval and card fill, wait for the shop\'s answer, and record the purchase.',
         riskClass: 'admin',
         inputSchema: toolSubmitOrderSchema,
         activityLabel: () => 'Submitting approved checkout order',

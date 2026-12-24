@@ -332,11 +332,16 @@ export async function assertSafeSubmissionActionImpl(
   }
 
 /** The box that is open on a page as the agent may see it: without secrets, and with no wording from a page that holds some. */
-export function openPageBoxImpl(host: BrowserControllerHost, pageId: string, readerSessionId?: string): PageBox | undefined {
+export function openPageBoxImpl(
+  host: BrowserControllerHost,
+  pageId: string,
+  readerSessionId?: string,
+  options?: { readonly forCheckout?: boolean | undefined },
+): PageBox | undefined {
   const page = host.pages.get(pageId);
   const box = host.cdpClients.get(pageId)?.openBox();
   if (!page || !box) return undefined;
-  if (host.hasActiveSecretContainment(pageId)) return { type: box.type, message: '[REDACTED_LIVE_SECRET_PAGE]' };
+  if (host.hasActiveSecretContainment(pageId) && !options?.forCheckout) return { type: box.type, message: '[REDACTED_LIVE_SECRET_PAGE]' };
   const show = (text: string): string => host.scrubForPage(text, pageId, page.sessionId).slice(0, 2_000);
   const message = show(box.message);
   host.recordUntrustedRead(page, readerSessionId, page.url, message);

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
-import { MOD_PAYMENTS_CHECKOUT_MIGRATIONS } from './migrations.ts';
+import { MOD_PAYMENTS_CHECKOUT_MIGRATIONS, MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
 import { paymentReplyBattery, securityCodeReplyBattery } from './batteries.ts';
 import type { CardMaterialStore } from './card-material.ts';
 import { safeDecodePercent, type CardFieldGuard } from './card-redaction.ts';
@@ -225,6 +225,10 @@ export class PurchaseWindowManager {
     runSchemaMigrations(this.db, 'mod-payments-checkout', MOD_PAYMENTS_CHECKOUT_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
     });
+    // The budget that windows reserve depends on which orders the ledger counts.
+    runSchemaMigrations(this.db, 'mod-payments-vault', MOD_PAYMENTS_VAULT_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
   }
 
   private mapWindow(row: {
@@ -365,7 +369,10 @@ export class PurchaseWindowManager {
     return res.changes > 0;
   }
 
-  /** Sum of USD budget currently reserved by open/in-flight purchase windows for a profile. */
+  /**
+   * Sum of USD budget currently reserved by open/in-flight purchase windows for a profile. A window whose order was
+   * sent is in the ledger already and is not reserved as well.
+   */
   reservedUsdForProfile(profileId: string, excludeWindowId?: string, nowMs = Date.now()): number {
     const row = excludeWindowId
       ? this.db.query<{ total: number | null }, [string, string, number]>(
@@ -374,7 +381,8 @@ export class PurchaseWindowManager {
              AND (
                state IN ('filling', 'submitted')
                OR (state IN ('pending_approval', 'approved', 'awaiting_security_code', 'filled') AND expires_at > ?)
-             )`,
+             )
+             AND NOT EXISTS (SELECT 1 FROM mod_payment_ledger WHERE window_id = mod_payment_windows.id)`,
         ).get(profileId, excludeWindowId, nowMs)
       : this.db.query<{ total: number | null }, [string, number]>(
           `SELECT SUM(amount_usd) AS total FROM mod_payment_windows
@@ -382,7 +390,8 @@ export class PurchaseWindowManager {
              AND (
                state IN ('filling', 'submitted')
                OR (state IN ('pending_approval', 'approved', 'awaiting_security_code', 'filled') AND expires_at > ?)
-             )`,
+             )
+             AND NOT EXISTS (SELECT 1 FROM mod_payment_ledger WHERE window_id = mod_payment_windows.id)`,
         ).get(profileId, nowMs);
     const rawTotal = row?.total ?? 0;
     return rawTotal <= 0 ? 0 : Math.ceil(rawTotal * 100 - 1e-9) / 100;
@@ -568,6 +577,7 @@ export class PurchaseWindowManager {
     if (terminal) {
       this.cardStore?.clearEphemeralSecurityCode(updated.sessionId, updated.profileId);
     }
+    if (toState === 'denied') this.dropUnconfirmedOrder(windowId);
     this.recordJournal(windowId, updated.sessionId, `state:${toState}`, safeNote ?? `Transitioned to ${toState}`);
     return updated;
   }
@@ -634,8 +644,17 @@ export class PurchaseWindowManager {
   cancelWindow(windowId: string, note = 'Cancelled'): PurchaseWindowRecord {
     this.assertSafeWindowNote(windowId, note);
     const updated = this.claimTransition(windowId, CANCELLABLE_WINDOW_STATES, 'cancelled', note);
+    this.dropUnconfirmedOrder(windowId);
     this.cardStore?.clearEphemeralSecurityCode(updated.sessionId, updated.profileId);
     return updated;
+  }
+
+  /**
+   * The order of this window was not placed after all, so it no longer counts toward the limit: the shop refused it, or
+   * the user stopped it at the bank's check or says so. An order the shop confirmed stays.
+   */
+  dropUnconfirmedOrder(windowId: string): void {
+    this.db.query('DELETE FROM mod_payment_ledger WHERE window_id = ? AND unconfirmed = 1').run(windowId);
   }
 
   /**

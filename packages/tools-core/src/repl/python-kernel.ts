@@ -10,6 +10,7 @@ import {
   type ContainedProcessHandle,
   type ContainedProcessOptions,
 } from '@goodvibes/sandbox';
+import { toolFailureText } from '../exec-format.ts';
 import {
   resolveToolContainment,
   type CoreToolDefinition,
@@ -1185,7 +1186,7 @@ export class PythonPtcKernelManager {
     if (!res.ok) {
       return {
         ok: false,
-        error: redactLocalText(res.error || res.output || `Tool "${name}" failed`, safeSecrets),
+        error: redactLocalText(toolFailureText(name, res), safeSecrets),
       };
     }
     return {

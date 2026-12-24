@@ -6,6 +6,14 @@
 
 export type ExecVerbosity = 'count_only' | 'minimal' | 'standard' | 'verbose';
 
+/** What a script gets to see of a tool that failed: the reason, and what the tool or command had put out. */
+export function toolFailureText(name: string, result: { readonly error?: string | undefined; readonly output: string }): string {
+  const error = result.error?.trim() ?? '';
+  const output = result.output.trim();
+  if (!error) return output || `Tool "${name}" failed`;
+  return output && !error.includes(output) ? `${error}\n${output}` : error;
+}
+
 export const EXEC_LINES_KEPT: Readonly<Record<ExecVerbosity, number | null>> = {
   count_only: 0,
   minimal: 1,

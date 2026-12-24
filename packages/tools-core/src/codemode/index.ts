@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import { codemodeClassifyBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
+import { toolFailureText } from '../exec-format.ts';
 import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../index.ts';
 import { getToolJsonSchema } from '../index.ts';
 import { assertNoPluginImportMacros } from '../plugins/sandbox-worker.ts';
@@ -674,7 +675,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         const res = await tool.execute(parsed, subCtx);
         const fallbackSecrets = subCtx.secretValuesProvider?.();
         if (!res.ok) {
-          throw new Error(redactLocalText(res.error || res.output || `Tool "${name}" failed`, fallbackSecrets));
+          throw new Error(redactLocalText(toolFailureText(name, res), fallbackSecrets));
         }
         return redactLocalText(res.output, fallbackSecrets);
       };

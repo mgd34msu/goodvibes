@@ -42,6 +42,7 @@ import {
   createCodemodeTools,
   EmbeddingProviderRegistry,
   RESERVED_BUILTIN_PROVIDER_IDS,
+  toolFailureText,
 } from '@goodvibes/tools-core';
 import {
   createWorktree,
@@ -1299,7 +1300,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               toolName: tool.name,
               summary: safeErrMsg.slice(0, 300),
             }).catch(() => {});
-            throw new Error(safeErrMsg);
+            throw new Error(redactLocalText(toolFailureText(tool.name, out), extraSecrets));
           }
           if (tool.name === 'exec' && live.ciWatchService) {
             const effObj = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)

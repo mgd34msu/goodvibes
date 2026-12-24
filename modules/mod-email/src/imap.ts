@@ -44,7 +44,19 @@ export interface ImapFetchedMessage {
   readonly toAddr: string;
   readonly subject: string;
   readonly body: string;
+  /** The date of the mail, in milliseconds; missing only when neither the mail nor the server gives one. */
+  readonly receivedAt?: number | undefined;
   readonly attachmentNames?: readonly string[] | undefined;
+}
+
+/**
+ * The date written in the mail. When there is none, or it lies in the future seen from the moment the server
+ * took the mail in, that moment counts instead.
+ */
+function mailDate(dateHeader: string | undefined, internalDate: number | undefined): number | undefined {
+  const written = dateHeader ? Date.parse(dateHeader.replace(/\([^()]*\)/g, ' ').trim()) : Number.NaN;
+  const latest = (internalDate ?? Date.now()) + 24 * 3600_000;
+  return written > 0 && written <= latest ? written : internalDate;
 }
 
 function parseHeaderBlock(rawHeaders: string): Map<string, string> {
@@ -199,8 +211,8 @@ export async function fetchRecentViaImap(config: {
 
     const maxFetch = Math.max(1, Math.min(25, config.limit ?? 10));
     const useUidRange = typeof config.sinceUid === 'number' && config.sinceUid > 0 && !uidValidityChanged;
-    const boundedHeaderItem = 'BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE CONTENT-TRANSFER-ENCODING)]<0.32768>';
-    const fullFetchItems = `(UID FLAGS BODYSTRUCTURE ${boundedHeaderItem} BODY.PEEK[TEXT]<0.16384>)`;
+    const boundedHeaderItem = 'BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE CONTENT-TRANSFER-ENCODING)]<0.32768>';
+    const fullFetchItems = `(UID FLAGS INTERNALDATE BODYSTRUCTURE ${boundedHeaderItem} BODY.PEEK[TEXT]<0.16384>)`;
     let targetUids: number[] = [];
     let fetchCmd: string;
     if (useUidRange) {
@@ -383,8 +395,8 @@ export async function fetchRecentViaImap(config: {
 
             try {
               const singleCmd = target.mode === 'uid'
-                ? `A3 UID FETCH ${target.id} (UID FLAGS ${boundedHeaderItem} BODY.PEEK[TEXT]<0.16384>)`
-                : `A3 FETCH ${target.id} (UID FLAGS ${boundedHeaderItem} BODY.PEEK[TEXT]<0.16384>)`;
+                ? `A3 UID FETCH ${target.id} (UID FLAGS INTERNALDATE ${boundedHeaderItem} BODY.PEEK[TEXT]<0.16384>)`
+                : `A3 FETCH ${target.id} (UID FLAGS INTERNALDATE ${boundedHeaderItem} BODY.PEEK[TEXT]<0.16384>)`;
               fallbackIo.sendLine(singleCmd);
               const sChunks = await fallbackIo.readImapChunksUntilTag('A3');
               let singleStatusLine = '';
@@ -461,7 +473,8 @@ export async function fetchRecentViaImap(config: {
               const messageId = hdrs.get('message-id') ? sanitizeInboundHeader(hdrs.get('message-id')!) : undefined;
               const inReplyTo = hdrs.get('in-reply-to') ? sanitizeInboundHeader(hdrs.get('in-reply-to')!) : undefined;
               const references = hdrs.get('references') ? sanitizeInboundHeader(hdrs.get('references')!) : undefined;
-              const ct = hdrs.get('content-type') ?? 'text/plain; charset=utf-8';
+              const receivedAt = mailDate(hdrs.get('date'), parsedSingle.internalDate);
+              const ct =hdrs.get('content-type') ?? 'text/plain; charset=utf-8';
               const cte = hdrs.get('content-transfer-encoding') ?? '7bit';
               const csMatch = /charset=["']?([^"';\s]+)/i.exec(ct);
               let body = decodeMimeBody(bodyBytes ?? bodyRaw, cte, csMatch?.[1] ?? 'utf-8');
@@ -478,6 +491,7 @@ export async function fetchRecentViaImap(config: {
                 toAddr,
                 subject,
                 body: body.trim() || '[Truncated: message metadata exceeded IMAP sync buffer limit]',
+                ...(receivedAt !== undefined ? { receivedAt } : {}),
               });
               realRecoveredCount += 1;
               consecutiveSeqBufferFailures = 0;
@@ -528,6 +542,7 @@ export async function fetchRecentViaImap(config: {
       uid?: number | undefined;
       flags?: readonly string[] | undefined;
       bodyStructure?: string | undefined;
+      internalDate?: number | undefined;
       metaBuffer: string;
       prevEndedWithNonBodyLiteral: boolean;
       headerRaw: string;
@@ -544,6 +559,7 @@ export async function fetchRecentViaImap(config: {
       if (parsed.uid !== undefined && rec.uid === undefined) rec.uid = parsed.uid;
       if (parsed.flags.length > 0 && (!rec.flags || rec.flags.length === 0)) rec.flags = parsed.flags;
       if (parsed.bodyStructure && !rec.bodyStructure) rec.bodyStructure = parsed.bodyStructure;
+      if (parsed.internalDate !== undefined && rec.internalDate === undefined) rec.internalDate = parsed.internalDate;
     };
 
     const pushCurrent = (): void => {
@@ -702,6 +718,7 @@ export async function fetchRecentViaImap(config: {
       }
 
       if (fromAddr || body) {
+        const receivedAt = mailDate(hdrs.get('date'), rec.internalDate);
         messages.push({
           ...(rec.uid !== undefined ? { uid: rec.uid } : {}),
           ...(selMeta.uidValidity !== undefined ? { uidValidity: selMeta.uidValidity } : {}),
@@ -714,6 +731,7 @@ export async function fetchRecentViaImap(config: {
           toAddr: toAddr || config.user,
           subject,
           body: body.trim(),
+          ...(receivedAt !== undefined ? { receivedAt } : {}),
           ...(attachmentNames ? { attachmentNames } : {}),
         });
       }

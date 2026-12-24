@@ -988,10 +988,23 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
           }))
         : redactValue(rawValue, 'local', { secretValues: secretValuesProvider() });
+      let value: unknown = safeValue;
+      // A fallback's `secretKey` is the NAME of a stored key, not a key. An unrestricted caller gets it back so
+      // that saving the list it read leaves every entry as it was.
+      if (!restricted && p.key === 'decision.fallbacks' && Array.isArray(rawValue) && Array.isArray(safeValue)) {
+        const stored = rawValue as readonly unknown[];
+        value = (safeValue as readonly unknown[]).map((entry, index) => {
+          const source = stored[index];
+          const secretKey = source && typeof source === 'object' ? (source as Record<string, unknown>)['secretKey'] : undefined;
+          return entry && typeof entry === 'object' && typeof secretKey === 'string' && isAllowedDecisionSecretKey(secretKey)
+            ? { ...entry, secretKey }
+            : entry;
+        });
+      }
       return {
         key: p.key,
         exists: sink.hasSetting(p.key),
-        value: safeValue,
+        value,
       };
     },
   });

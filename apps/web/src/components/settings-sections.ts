@@ -111,7 +111,9 @@ export interface DriverUsageEntry {
   readonly windows: ReadonlyArray<{ readonly label: string; readonly usedPct?: number | undefined; readonly resetsAt?: string | undefined }>;
 }
 
+/** A stored fallback entry, with every field it holds (key name, authentication, adapter). */
 export interface DecisionFallbackEntry {
+  readonly [field: string]: unknown;
   readonly baseUrl: string;
   readonly model?: string | undefined;
 }

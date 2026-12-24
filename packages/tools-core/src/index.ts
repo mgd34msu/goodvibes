@@ -51,6 +51,7 @@ import {
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
 import { diffOutput, diffText, unrefTimer } from '@goodvibes/contracts';
+import { canOpenFolder, isNoAccessError, scanReadableFiles, unreadableInRipgrepMessages, unreadableNote } from './file-search.ts';
 import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFileText, type FileEncoding } from './file-text.ts';
 import { contentAfter, isUnchangedSince, takeBackChange, undoEntry, type UndoEntry } from './undo-change.ts';
 
@@ -1652,26 +1653,39 @@ export function createBuiltinCoreTools(options?: {
       const glob = new Bun.Glob(input.pattern);
       const limit = input.maxResults ?? 200;
       const matches: string[] = [];
+      const unreadable: string[] = [];
       let truncated = false;
       for (const target of scanTargets) {
         if (truncated) break;
-        for await (const rel of glob.scan({ cwd: target.dir, dot: false })) {
-          if (rel.split('/').some((seg) => IGNORE_DIRS.has(seg))) continue;
-          let full: string;
-          try {
-            full = assertWithinAnyWorkspace(wsRoots.allRoots, join(target.dir, rel)).resolvedPath;
-          } catch {
-            continue;
+        const found = new Set<string>();
+        const take = async (files: AsyncIterable<string>): Promise<void> => {
+          for await (const rel of files) {
+            if (found.has(rel) || rel.split('/').some((seg) => IGNORE_DIRS.has(seg))) continue;
+            let full: string;
+            try {
+              full = assertWithinAnyWorkspace(wsRoots.allRoots, join(target.dir, rel)).resolvedPath;
+            } catch {
+              continue;
+            }
+            if (matches.length >= limit) {
+              truncated = true;
+              break;
+            }
+            found.add(rel);
+            matches.push(target.prefixFull ? full : rel);
           }
-          if (matches.length >= limit) {
-            truncated = true;
-            break;
-          }
-          matches.push(target.prefixFull ? full : rel);
+        };
+        try {
+          await take(glob.scan({ cwd: target.dir, dot: false }));
+        } catch (err) {
+          if (!isNoAccessError(err)) throw err;
+          const left: string[] = [];
+          await take(scanReadableFiles(target.dir, input.pattern, IGNORE_DIRS, left));
+          unreadable.push(...left.map((rel) => (target.prefixFull ? join(target.dir, rel) : rel)));
         }
       }
       matches.sort();
-      const body = matches.join('\n') || '(no matches)';
+      const body = `${matches.join('\n') || '(no matches)'}${unreadableNote(unreadable)}`;
       const output = truncated ? `${body}\n[Results truncated at ${limit} files. Narrow the glob pattern or \`dir\` to see more.]` : body;
       return { ok: true, output, summary: `${matches.length} files${truncated ? '+' : ''}` };
     },
@@ -1781,10 +1795,15 @@ export function createBuiltinCoreTools(options?: {
           return { kind: 'ok', line: cached.lines[lineNum - 1]!.replace(/\r$/, '') };
         };
         const formattedHits: string[] = [];
+        const unreadable: string[] = [];
         let truncated = false;
         for (const target of searchTargets) {
           if (truncated) break;
-          const rgArgs = [rgPath, '--no-config', '--no-follow', '-n', '--no-heading', '-0', '-m', String(maxMatches + 1)];
+          if (!canOpenFolder(target.dir)) {
+            unreadable.push(target.prefixFull ? target.dir : input.dir ?? '.');
+            continue;
+          }
+          const rgArgs =[rgPath, '--no-config', '--no-follow', '-n', '--no-heading', '-0', '-m', String(maxMatches + 1)];
           if (!input.regex) rgArgs.push('-F');
           if (input.glob) {
             rgArgs.push('--glob', input.glob);
@@ -1809,7 +1828,12 @@ export function createBuiltinCoreTools(options?: {
             return { ok: false, output: '', error: 'grep search timed out after 15s; narrow `dir` or `glob`.' };
           }
           if (res.exitCode >= 2) {
-            return { ok: false, output: '', error: redactLocalText(res.stderr.trim() || `rg failed with exit code ${res.exitCode}`, extraSecrets) };
+            // It also ends like this when all went well but for a few files and folders it may not open.
+            const left = unreadableInRipgrepMessages(res.stderr).filter((rel) => !isSensitiveWorkspaceFilePath(rel));
+            if (left.length === 0) {
+              return { ok: false, output: '', error: redactLocalText(res.stderr.trim() || `rg failed with exit code ${res.exitCode}`, extraSecrets) };
+            }
+            unreadable.push(...left.map((rel) => (target.prefixFull ? join(target.dir, rel) : rel)));
           }
           const rawLines = res.stdout.length > 0 ? res.stdout.split('\n') : [];
           if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
@@ -1847,7 +1871,7 @@ export function createBuiltinCoreTools(options?: {
             }
           }
         }
-        const body = formattedHits.join('\n') || '(no matches)';
+        const body = `${formattedHits.join('\n') || '(no matches)'}${redactLocalText(unreadableNote(unreadable), extraSecrets)}`;
         return {
           ok: true,
           output: truncated ? `${body}\n[Truncated at ${maxMatches} matches. Narrow \`dir\`, \`glob\`, or query to see more.]` : body,
@@ -1864,13 +1888,15 @@ export function createBuiltinCoreTools(options?: {
       }
       const fileGlob = input.glob ? new Bun.Glob(input.glob) : null;
       const hits: string[] = [];
+      const unreadable: string[] = [];
       let truncated = false;
       const walk = (baseDir: string, canonRoot: string, dir: string, prefixFull: boolean): void => {
         if (truncated) return;
         let entries: string[];
         try {
           entries = readdirSync(dir);
-        } catch {
+        } catch (err) {
+          if (isNoAccessError(err)) unreadable.push(prefixFull ? dir : relative(baseDir, dir) || '.');
           return;
         }
         for (const entry of entries) {
@@ -1888,7 +1914,10 @@ export function createBuiltinCoreTools(options?: {
             if (isSensitiveWorkspaceFilePath(wsRel)) continue;
             if (fileGlob && !fileGlob.match(rel) && !fileGlob.match(entry)) continue;
             const fileRead = readRegularFileNoFollowBounded(full, 512 * 1024, rel, 'search');
-            if (!fileRead.ok) continue;
+            if (!fileRead.ok) {
+              if (fileRead.reason === 'io') unreadable.push(prefixFull ? full : rel);
+              continue;
+            }
             // Redact full file preserving line indices BEFORE matching so multi-line PEM/secrets never leak.
             const redactedFile = redactTextPreservingLines(readableFileText(fileRead.bytes), extraSecrets);
             const lines = redactedFile.split('\n');
@@ -1910,7 +1939,7 @@ export function createBuiltinCoreTools(options?: {
         if (truncated) break;
         walk(target.dir, target.canonicalRoot, target.dir, target.prefixFull);
       }
-      const body = hits.join('\n') || '(no matches)';
+      const body = `${hits.join('\n') || '(no matches)'}${redactLocalText(unreadableNote(unreadable), extraSecrets)}`;
       return {
         ok: true,
         output: truncated ? `${body}\n[Truncated at ${maxMatches} matches. Narrow \`dir\`, \`glob\`, or query to see more.]` : body,

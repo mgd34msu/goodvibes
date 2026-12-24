@@ -1043,6 +1043,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       for (const src of snap.taintLedger.sources) {
         daemon.policy.taintLedger.recordRead(snap.sessionId, 'mcp', `cluster-replica:${src.origin}`, src.text);
       }
+      if (snap.taintLedger.incomplete) {
+        daemon.policy.taintLedger.recordRead(snap.sessionId, 'mcp', `cluster-replica:${snap.ownerNodeId}`, '', { isPartial: true });
+      }
     }));
     detachFns.push(jobLeaseManager.onDelta((frame) => {
       try {

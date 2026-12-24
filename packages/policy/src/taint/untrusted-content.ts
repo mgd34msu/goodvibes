@@ -94,7 +94,8 @@ export interface RetainedTaintSource {
 }
 
 const MAX_SOURCES_PER_SESSION = 64;
-const MAX_RETAINED_SOURCE_CHARS = 40_000;
+/** `fetch` gives back up to 128 KB of a page, which grows a little when secrets in it are replaced. */
+const MAX_RETAINED_SOURCE_CHARS = 160 * 1024;
 
 /**
  * Per-session retained untrusted-text ledger feeding semantic per-field taint analysis.
@@ -118,8 +119,16 @@ export class UntrustedContentLedger {
     return this.incomplete.has(sessionId);
   }
 
-  recordRead(sessionId: string, surface: string, origin: string, text: string): RetainedTaintSource | null {
+  /** `isPartial` says that more was read than `text` holds, such as the inside of a picture. */
+  recordRead(
+    sessionId: string,
+    surface: string,
+    origin: string,
+    text: string,
+    options?: { readonly isPartial?: boolean | undefined },
+  ): RetainedTaintSource | null {
     const trimmed = text.trim();
+    if (options?.isPartial) this.incomplete.add(sessionId);
     if (!trimmed) return null;
     let bounded = trimmed;
     if (trimmed.length > MAX_RETAINED_SOURCE_CHARS) {

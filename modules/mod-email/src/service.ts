@@ -614,21 +614,13 @@ export class EmailService {
         || ct.endsWith('+xml')
         || ct.endsWith('+json')
         || /\.(?:csv|md|markdown|txt|json|xml|html?|ya?ml|log|ics|tsv)$/i.test(fn);
-      // Must exceed UntrustedContentLedger's MAX_RETAINED_SOURCE_CHARS (40_000) so opaque,
-      // unreadable, or truncated attachments force `isIncomplete(sessionId) === true` (fail closed).
-      const TAINT_LEDGER_INCOMPLETE_THRESHOLD = 40_001;
       const MAX_INLINE_TEXT_B64_CHARS = 256 * 1024;
+      // Opaque, unreadable or truncated attachments make `isIncomplete(sessionId)` true (fail closed).
+      let isPartial = false;
       const buildIncompleteTaintText = (excerpt?: string): string => {
+        isPartial = true;
         const safeName = r.filename.trim() || 'attachment';
-        const safeCt = ct || 'application/octet-stream';
-        const trimmedExcerpt = excerpt?.trim() ?? '';
-        const prefix = trimmedExcerpt
-          ? `${safeName}\n${trimmedExcerpt}`
-          : `${safeName}\n[opaque-attachment:${safeCt}]`;
-        if (prefix.length >= TAINT_LEDGER_INCOMPLETE_THRESHOLD) return prefix;
-        const suffix = '[unretained-attachment-content]';
-        const padLen = Math.max(1, TAINT_LEDGER_INCOMPLETE_THRESHOLD - prefix.length - suffix.length);
-        return `${prefix}${' '.repeat(padLen)}${suffix}`;
+        return `${safeName}\n${excerpt?.trim() || `[opaque-attachment:${ct || 'application/octet-stream'}]`}`;
       };
 
       const cleanedB64 = r.content_base64.replace(/\s+/g, '');
@@ -649,19 +641,13 @@ export class EmailService {
           taintText = buildIncompleteTaintText(rawBuf.toString('utf8').replace(/\0/g, ''));
         } else {
           try {
-            const decoded = new TextDecoder('utf-8', { fatal: true }).decode(rawBuf);
-            const fullText = `${r.filename}\n${decoded}`;
-            if (decoded.length > 40_000 && fullText.trim().length <= 40_000) {
-              taintText = buildIncompleteTaintText(decoded);
-            } else {
-              taintText = fullText;
-            }
+            taintText = `${r.filename}\n${new TextDecoder('utf-8', { fatal: true }).decode(rawBuf)}`;
           } catch {
             taintText = buildIncompleteTaintText();
           }
         }
       }
-      this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', `attachment:${r.filename}`, taintText);
+      this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', `attachment:${r.filename}`, taintText, { isPartial });
     }
     return {
       id: r.id,

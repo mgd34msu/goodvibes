@@ -2820,8 +2820,8 @@ describe('mod-payments', () => {
         }),
       ).rejects.toThrow(/exposed session/i);
 
-      // Oversized source (>40_000 chars) triggers taintLedger.isIncomplete(sessionId) === true
-      taintLedger.recordRead('sess-taint-inc', 'browser', 'https://huge.example.test', 'x'.repeat(45_000));
+      // Oversized source triggers taintLedger.isIncomplete(sessionId) === true
+      taintLedger.recordRead('sess-taint-inc', 'browser', 'https://huge.example.test', 'x'.repeat(200_000));
       expect(taintLedger.isIncomplete('sess-taint-inc')).toBe(true);
       await expect(
         call('payments.recordPurchase', {

@@ -15,7 +15,13 @@ import {
   reachesProductPastGate,
 } from './product-reach.ts';
 import { shellQuoteArgv } from './product-reach-paths.ts';
-import { inspectShellSendRecipients, walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
+import {
+  extractSendRecipientsFromProgram,
+  inspectShellSendRecipients,
+  walkShellCommand,
+  type ShellSendRecipient,
+  type WalkedProgram,
+} from './shell-ast/index.ts';
 import { stripLldbShellOptions, WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import {
   checkOwnerApproval,
@@ -25,6 +31,8 @@ import {
   type OwnerApproval,
   type UntrustedContentLedger,
 } from './taint/index.ts';
+import { programText } from './taint/command-inputs.ts';
+import { findCopiedText, type SendingCommand } from './taint/sent-files.ts';
 import {
   SEMANTIC_CACHE_MAX,
   SEMANTIC_CACHE_TTL_MS,
@@ -135,6 +143,43 @@ function sendsOutward(
         .some((r) => r.kind === 'email' || r.kind === 'messaging-api'));
   }
   return riskClass === 'network' && !LOOKUP_TOOLS.has(req.toolName);
+}
+
+/** This machine by name or address, or by a port alone, which is how some programs write it. */
+const LOCAL_TARGET_RE = /^(?:(?:[a-z][a-z0-9+.-]*:\/\/)?(?:localhost|127(?:\.\d{1,3}){3}|\[::1\]|::1)(?::\d+)?|:\d+)(?:[/?#]|$)/i;
+
+const RAW_SOCKET_PROGRAMS: ReadonlySet<string> = new Set(['nc', 'ncat', 'netcat', 'telnet', 'socat']);
+
+/** These copy files between machines or run something on another; most of what they are used for sends no text, so only a copied passage counts. */
+const REMOTE_PROGRAMS: ReadonlySet<string> = new Set(['scp', 'rsync', 'sftp', 'ssh', 'slogin', 'autossh']);
+
+const uploadsData = (r: ShellSendRecipient): boolean =>
+  (r.sendsData === true || RAW_SOCKET_PROGRAMS.has(r.program)) && !LOCAL_TARGET_RE.test(r.target);
+
+/** Commands that send data to another machine, as fields for the same content check `email_send` gets. */
+function uploadFields(rawCommands: readonly string[], workingDirs: readonly string[]): Record<string, string> | undefined {
+  const uploads = new Set<string>();
+  for (const command of rawCommands) {
+    for (const cwd of workingDirs) {
+      if (!inspectShellSendRecipients(command, cwd).recipients.some(uploadsData)) continue;
+      uploads.add(command);
+      // What a script the command runs uploads is not in the command's own text.
+      const own = new Set(walkShellCommand(command, { cwd, readScripts: false }).programs.map((p) => p.commandText));
+      for (const program of walkShellCommand(command, { cwd, readScripts: true }).programs) {
+        if (!own.has(program.commandText) && extractSendRecipientsFromProgram(program).some(uploadsData)) uploads.add(programText(program));
+      }
+    }
+  }
+  return uploads.size > 0 ? { command: [...uploads].join('\n') } : undefined;
+}
+
+/** The commands that could send files or text to another machine, in each folder they could run in. */
+function sendingCommands(rawCommands: readonly string[], workingDirs: readonly string[]): SendingCommand[] {
+  return rawCommands.flatMap((command) => workingDirs.flatMap((cwd) => {
+    const { recipients } = inspectShellSendRecipients(command, cwd);
+    const comparesText = recipients.some((r) => REMOTE_PROGRAMS.has(r.program) && !LOCAL_TARGET_RE.test(r.target));
+    return comparesText || recipients.some(uploadsData) ? [{ command, cwd, comparesText }] : [];
+  }));
 }
 
 /** Check whether a shell command violates built-in or owner never-run safety rails (used by both tool policy and command hooks). */
@@ -800,13 +845,29 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
   // requires confirmation on write/exec/network/admin UNLESS per-field `outgoingFields` are
   // supplied and verified clean (either by a valid single-use payload-bound `ownerApproval` or
   // by `findContentTaint` proving zero derivation from retained untrusted sources).
-  // At `high` and `max` this holds only what sends something outward.
-  if (
+  // At `high` and `max` this holds only what sends something outward; a command that uploads data is asked about
+  // only when it carries text that was read outside.
+  const exposureApplies =
     req.mode !== 'yolo'
     && ctx.exposure.isExposed(req.sessionId)
-    && (effectiveRiskClass === 'write' || effectiveRiskClass === 'exec' || effectiveRiskClass === 'network' || effectiveRiskClass === 'admin')
-    && (req.selfDriving !== true || sendsOutward(req, effectiveRiskClass, allRawCommands))
-  ) {
+    && (effectiveRiskClass === 'write' || effectiveRiskClass === 'exec' || effectiveRiskClass === 'network' || effectiveRiskClass === 'admin');
+  const holdsOutward = exposureApplies
+    && (req.selfDriving !== true || sendsOutward(req, effectiveRiskClass, allRawCommands));
+  if (exposureApplies && !holdsOutward) {
+    const copied = await findCopiedText(sendingCommands(allRawCommands, candidateCwds), ctx.taintLedger.getSources(req.sessionId));
+    if (copied) {
+      return {
+        action: 'ask',
+        reason: `This command sends text that was read outside: ${describeContentTaint([copied])}.`,
+        decidedBy: 'rule',
+        hardBoundary: true,
+        taintFindings: [copied],
+      };
+    }
+  }
+  const uploads = exposureApplies && !holdsOutward ? uploadFields(allRawCommands, candidateCwds) : undefined;
+  const outgoingFields = uploads ?? req.outgoingFields;
+  if (holdsOutward || uploads) {
     const exposures = ctx.exposure.get(req.sessionId);
     // Every recorded untrusted exposure MUST have retained text in `taintLedger` AND neither
     // `exposure` nor `taintLedger` may have dropped/truncated evidence for this session.
@@ -816,12 +877,12 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
       && ctx.taintLedger.hasSources(req.sessionId)
       && exposures.every((e) => ctx.taintLedger.hasOrigin(req.sessionId, e.surface, e.origin));
     const hasNonEmptyOutgoingField =
-      req.outgoingFields !== undefined
-      && Object.values(req.outgoingFields).some((v) => typeof v === 'string' && v.trim().length > 0);
-    if (hasNonEmptyOutgoingField && allExposuresCovered && allRawCommands.length === 0) {
+      outgoingFields !== undefined
+      && Object.values(outgoingFields).some((v) => typeof v === 'string' && v.trim().length > 0);
+    if (hasNonEmptyOutgoingField && allExposuresCovered && (uploads !== undefined || allRawCommands.length === 0)) {
       try {
         const concreteFields: Record<string, string> = {};
-        for (const [k, v] of Object.entries(req.outgoingFields)) {
+        for (const [k, v] of Object.entries(outgoingFields)) {
           if (typeof v === 'string') concreteFields[k] = v;
         }
         const explicitApprovalCheck = req.ownerApproval
@@ -840,15 +901,16 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
         const approvalOk = explicitApprovalCheck.ok || storedApprovalMatched;
         if (!approvalOk) {
           const findings = await findContentTaint(
-            req.outgoingFields,
+            outgoingFields,
             ctx.taintLedger.getSources(req.sessionId),
             {
               port: ctx.taintPort,
               signal: req.signal,
-              exactMatchFields: req.exactMatchFields ?? exactMatchFieldsForOutgoing(req.outgoingFields),
+              exactMatchFields: req.exactMatchFields ?? exactMatchFieldsForOutgoing(outgoingFields),
               replyToEnvelopeSenders: req.replyToEnvelopeSenders,
               stripQuotedFields: req.stripQuotedFields,
               ownerAddresses: req.ownerAddresses,
+              matchedOnly: uploads !== undefined,
             },
           );
           if (findings.length > 0) {

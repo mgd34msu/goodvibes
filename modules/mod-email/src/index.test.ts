@@ -33,7 +33,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('getAttachment forces taintLedger incomplete for binary/opaque/disguised/over-40k attachments and retains full 35 KiB textual attachments', () => {
+  test('getAttachment forces taintLedger incomplete for binary/opaque/disguised/over-long attachments and retains full 35 KiB textual attachments', () => {
     const db = new Database(':memory:');
     try {
       const exposure = new ExposureTracker();
@@ -46,7 +46,7 @@ describe('mod-email', () => {
         body: 'See attached files.',
       });
 
-      // 1. 35 KiB valid UTF-8 text attachment (between old 32 KiB cap and 40k ledger limit) is retained completely (including tail)
+      // 1. 35 KiB valid UTF-8 text attachment is retained completely (including tail)
       const tail35k = 'TAIL_PAST_32K_MARKER_8899';
       const text35k = `${'a'.repeat(35_000)} ${tail35k}`;
       const att35k = svc.storeAttachment(msg.id, {
@@ -58,15 +58,16 @@ describe('mod-email', () => {
       expect(taintLedger.isIncomplete('sess-35k')).toBe(false);
       expect(taintLedger.getSources('sess-35k')[0]?.text).toContain(tail35k);
 
-      // 2. >40,000 char textual attachment triggers UntrustedContentLedger.isIncomplete === true
-      const text45k = `${'b'.repeat(45_000)} TAIL_PAST_40K`;
-      const att45k = svc.storeAttachment(msg.id, {
-        filename: 'huge.txt',
-        contentType: 'text/plain',
-        contentBase64: Buffer.from(text45k, 'utf8').toString('base64'),
-      });
-      svc.getAttachment(att45k.id, 'sess-45k');
-      expect(taintLedger.isIncomplete('sess-45k')).toBe(true);
+      // 2. A textual attachment longer than the ledger keeps, or than is decoded, triggers UntrustedContentLedger.isIncomplete === true
+      for (const chars of [170_000, 250_000]) {
+        const huge = svc.storeAttachment(msg.id, {
+          filename: 'huge.txt',
+          contentType: 'text/plain',
+          contentBase64: Buffer.from('b'.repeat(chars), 'utf8').toString('base64'),
+        });
+        svc.getAttachment(huge.id, `sess-${chars}`);
+        expect(taintLedger.isIncomplete(`sess-${chars}`)).toBe(true);
+      }
 
       // 3. Binary/non-textual PDF attachment forces UntrustedContentLedger.isIncomplete === true (not filename-only complete)
       const pdfAtt = svc.storeAttachment(msg.id, {

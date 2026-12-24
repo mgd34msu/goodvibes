@@ -46,6 +46,8 @@ export interface ShellSendRecipient {
   readonly program: string;
   readonly kind: 'url' | 'email' | 'host' | 'remote' | 'messaging-api';
   readonly target: string;
+  /** The command sends data to this target rather than only reading from it. */
+  readonly sendsData?: true;
 }
 
 export interface ShellSendInspection {
@@ -981,7 +983,7 @@ function analyzeCurlTransfer(args: readonly string[], out: ShellSendRecipient[],
         continue;
       }
       if (URL_RE.test(raw) || CURL_SCHEMELESS_HOST_RE.test(raw)) {
-        out.push({ program: 'curl', kind: 'url', target: raw });
+        out.push({ program: 'curl', kind: 'url', target: raw, ...(hasWriteFlag ? { sendsData: true } : {}) });
       }
     }
   }
@@ -1145,7 +1147,7 @@ function analyzeWget(args: readonly string[], out: ShellSendRecipient[], unread:
         continue;
       }
       if (URL_RE.test(raw) || CURL_SCHEMELESS_HOST_RE.test(raw)) {
-        out.push({ program: 'wget', kind: 'url', target: raw });
+        out.push({ program: 'wget', kind: 'url', target: raw, ...(hasWriteFlag ? { sendsData: true } : {}) });
       }
     }
   }
@@ -1228,7 +1230,8 @@ function analyzeHttpie(program: string, args: readonly string[], out: ShellSendR
       if (msgHost) {
         out.push({ program, kind: 'messaging-api', target: msgHost.url.href });
       } else {
-        out.push({ program, kind: 'url', target: candidate });
+        const sendsData = words.length > urlIdx + 1 || (values.get('--raw')?.length ?? 0) > 0;
+        out.push({ program, kind: 'url', target: candidate, ...(sendsData ? { sendsData: true } : {}) });
       }
     }
   }
@@ -2103,7 +2106,7 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       || (sub === 'workflow' && sub2 === 'run')
       || (sub === 'label' && (sub2 === 'create' || sub2 === 'edit'));
     if (isMutatingGh || (sub === 'api' && isGhApiWrite)) {
-      out.push({ program: p, kind: 'remote', target: repo });
+      out.push({ program: p, kind: 'remote', target: repo, sendsData: true });
       if (hasDynamicArgWords(prog)) {
         unread.push('gh uses dynamic operand(s) from variable expansion or xargs stdin');
       }
@@ -2243,7 +2246,7 @@ export function inspectShellSendRecipients(
   const unreadReasons = [...summary.unreadReasons];
   const seen = new Set<string>();
   const addRecipient = (r: ShellSendRecipient): void => {
-    const key = `${r.program}:${r.kind}:${r.target}`;
+    const key = `${r.program}:${r.kind}:${r.target}:${r.sendsData === true}`;
     if (!seen.has(key)) {
       seen.add(key);
       recipients.push(r);

@@ -1969,7 +1969,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
     expect(ovfDecision.action).toBe('ask');
 
     overflowGate.exposure.record('s-trunc', 'web', 'https://huge.example');
-    overflowGate.taintLedger.recordRead('s-trunc', 'web', 'https://huge.example', `${'x'.repeat(40_500)} attacker@evil.example`);
+    overflowGate.taintLedger.recordRead('s-trunc', 'web', 'https://huge.example', `${'x'.repeat(200_000)} attacker@evil.example`);
     const truncDecision = await overflowGate.evaluate({
       sessionId: 's-trunc',
       workspaceRoot: '/tmp/ws',

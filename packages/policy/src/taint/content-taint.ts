@@ -46,6 +46,8 @@ export interface TaintOptions {
   readonly stripQuotedFields?: readonly string[] | undefined;
   /** Owner-owned addresses (sends whose EVERY recipient is an owner address are exempt from recipient taint). */
   readonly ownerAddresses?: readonly string[] | undefined;
+  /** With no decision port, report only text that matches a source instead of failing closed on every field. */
+  readonly matchedOnly?: boolean | undefined;
 }
 
 export interface TaintFinding {
@@ -520,6 +522,7 @@ export async function findContentTaint(
         break;
       }
     }
+    if (!matchedSrc && options.matchedOnly === true) continue;
     const attributed = matchedSrc ?? activeSources[0]!;
     findings.push({
       field: task.field,

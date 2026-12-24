@@ -4,17 +4,18 @@ import {
   isCloudMetadataHost,
   isRestrictedHost,
   pinnedHttpRequestAnyAddress,
+  readBoundedTextStream,
   readBoundedTextStrict,
   resolveSafeServiceDestination,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
-import { parseIcsZonedDateTime } from './timezone.ts';
+import { createIcsTimeReader } from './ics-times.ts';
 
 /**
  * Full CalDAV gateway (RFC 4791 / WebDAV RFC 4918) lifted from v3 `platform/calendar/caldav.ts`:
  * - `PROPFIND` calendar collection discovery
- * - `REPORT calendar-query` time-range sync returning raw ICS payloads + ETags + hrefs
+ * - `REPORT calendar-query` time-range sync returning raw ICS payloads + ETags + hrefs, and `calendar-multiget` in parts for a large calendar
  * - `PUT` upsert with optional `If-Match` ETag optimistic concurrency
  * - `DELETE` with optional `If-Match`
  * - `rsvpCaldavEvent`: updates matching `ATTENDEE` `PARTSTAT` inside the remote VEVENT and `PUT`s back
@@ -456,12 +457,89 @@ export async function discoverCaldavCalendars(cfg: CaldavConfig): Promise<Caldav
   return out;
 }
 
+export interface CaldavListing {
+  /** The events with their contents. */
+  readonly resources: readonly CaldavResource[];
+  /** The address of every event the server listed, also of one it gave no contents for. */
+  readonly listedHrefs: readonly string[];
+  /** Whether the server's list was whole: it ended properly, and the server did not cut it short. */
+  readonly complete: boolean;
+}
+
+const CALDAV_REPORT_BYTES = 2 * 1024 * 1024;
+const CALDAV_PART_BYTES = 8 * 1024 * 1024;
+const CALDAV_PART_EVENTS = 100;
+const CALDAV_PARTS_AT_ONCE = 4;
+
+/** One `REPORT` on a calendar. `null` when the answer is larger than `maxBytes`. */
+async function sendCaldavReport(cfg: CaldavConfig, dest: ResolvedDestination, body: string, maxBytes: number): Promise<CaldavListing | null> {
+  const resp = await caldavRequest(dest, cfg.fetchImpl ?? fetch, {
+    method: 'REPORT',
+    headers: authHeaders(cfg, { depth: '1', 'content-type': 'application/xml; charset=utf-8' }),
+    body,
+    signal: combineCaldavSignal(20_000, cfg.signal),
+  }, caldavSecrets(cfg));
+  if (!resp.ok && resp.status !== 207) {
+    await resp.body?.cancel().catch(() => {});
+    throw new Error(`CalDAV REPORT failed: HTTP ${resp.status}`);
+  }
+  const { text: xml, truncated } = await readBoundedTextStream(resp, maxBytes);
+  if (truncated) return null;
+  const resources: CaldavResource[] = [];
+  const listedHrefs: string[] = [];
+  let ended = false;
+  scanXmlTags(xml, (tag) => {
+    if (tag.localNameLower === 'multistatus' && (tag.isClosing || tag.isSelfClosing)) ended = true;
+  });
+  let cutShort = false;
+  for (const block of splitXmlResponses(xml)) {
+    // RFC 6578 §3.6: a server that does not list everything says so with status 507 for the calendar itself.
+    if (block.includes('507') && / 507\b/.test(extractXmlTag(block, 'status') ?? '')) {
+      cutShort = true;
+      continue;
+    }
+    const href = extractXmlTag(block, 'href')?.trim();
+    if (!href) continue;
+    listedHrefs.push(href);
+    const icsData = extractXmlTag(block, 'calendar-data');
+    if (!icsData) continue;
+    const etag = sanitizeHttpHeaderValue(extractXmlTag(block, 'getetag'));
+    resources.push({
+      href,
+      ...(etag ? { etag } : {}),
+      icsData,
+    });
+  }
+  return { resources, listedHrefs, complete: ended && !cutShort };
+}
+
+/** Get the contents of these events, in as many requests as their size takes (RFC 4791 §7.9 `calendar-multiget`). */
+async function fetchCaldavEvents(cfg: CaldavConfig, dest: ResolvedDestination, hrefs: readonly string[]): Promise<readonly CaldavResource[]> {
+  const escapeXml = (raw: string): string => raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const part = await sendCaldavReport(cfg, dest, `<?xml version="1.0" encoding="utf-8"?>
+<c:calendar-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop>
+    <d:getetag/>
+    <c:calendar-data/>
+  </d:prop>
+${hrefs.map((href) => `  <d:href>${escapeXml(href)}</d:href>`).join('\n')}
+</c:calendar-multiget>`, CALDAV_PART_BYTES);
+  if (part) return part.resources;
+  // A single event this large holds an attachment. It is left as it is.
+  if (hrefs.length === 1) return [];
+  const half = Math.ceil(hrefs.length / 2);
+  return [
+    ...await fetchCaldavEvents(cfg, dest, hrefs.slice(0, half)),
+    ...await fetchCaldavEvents(cfg, dest, hrefs.slice(half)),
+  ];
+}
+
+/** The events of a calendar: in one request when they fit, otherwise first the list of them and then their contents in parts. */
 export async function reportCaldavEvents(
   cfg: CaldavConfig,
   params?: { readonly fromIso?: string | undefined; readonly toIso?: string | undefined },
-): Promise<CaldavResource[]> {
-  const fetchImpl = cfg.fetchImpl ?? fetch;
-  const dest = await resolveCaldavDestination(cfg.baseUrl, fetchImpl, cfg.dnsLookupFn);
+): Promise<CaldavListing> {
+  const dest = await resolveCaldavDestination(cfg.baseUrl, cfg.fetchImpl ?? fetch, cfg.dnsLookupFn);
   const fmtIcsUtc = (iso: string, label: string): string => {
     const ms = Date.parse(iso);
     if (Number.isNaN(ms)) {
@@ -473,11 +551,10 @@ export async function reportCaldavEvents(
     ? `<c:time-range start="${fmtIcsUtc(params.fromIso, 'fromIso')}" end="${fmtIcsUtc(params.toIso, 'toIso')}"/>`
     : '';
 
-  const body = `<?xml version="1.0" encoding="utf-8"?>
+  const query = (contents: string): string => `<?xml version="1.0" encoding="utf-8"?>
 <c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
   <d:prop>
-    <d:getetag/>
-    <c:calendar-data/>
+    <d:getetag/>${contents}
   </d:prop>
   <c:filter>
     <c:comp-filter name="VCALENDAR">
@@ -486,31 +563,35 @@ export async function reportCaldavEvents(
   </c:filter>
 </c:calendar-query>`;
 
-  const resp = await caldavRequest(dest, fetchImpl, {
-    method: 'REPORT',
-    headers: authHeaders(cfg, { depth: '1', 'content-type': 'application/xml; charset=utf-8' }),
-    body,
-    signal: combineCaldavSignal(20_000, cfg.signal),
-  }, caldavSecrets(cfg));
-  if (!resp.ok && resp.status !== 207) {
-    await resp.body?.cancel().catch(() => {});
-    throw new Error(`CalDAV REPORT failed: HTTP ${resp.status}`);
-  }
-  const xml = await readBoundedTextStrict(resp, 2 * 1024 * 1024, 'CalDAV REPORT');
-  const out: CaldavResource[] = [];
-  for (const block of splitXmlResponses(xml)) {
-    const icsData = extractXmlTag(block, 'calendar-data');
-    if (!icsData) continue;
-    const href = extractXmlTag(block, 'href')?.trim();
-    if (!href) continue;
-    const etag = sanitizeHttpHeaderValue(extractXmlTag(block, 'getetag'));
-    out.push({
-      href,
-      ...(etag ? { etag } : {}),
-      icsData,
-    });
-  }
-  return out;
+  const whole = await sendCaldavReport(cfg, dest, query('\n    <c:calendar-data/>'), CALDAV_REPORT_BYTES);
+  if (whole) return whole;
+  const list = await sendCaldavReport(cfg, dest, query(''), CALDAV_PART_BYTES);
+  if (!list) throw new Error(`CalDAV REPORT exceeded ${CALDAV_PART_BYTES} byte limit`);
+  const hrefs = list.listedHrefs.filter((href) => {
+    try {
+      resolveContainedCaldavResourceUrl(dest.url.toString(), href);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  const parts: string[][] = [];
+  for (let i = 0; i < hrefs.length; i += CALDAV_PART_EVENTS) parts.push(hrefs.slice(i, i + CALDAV_PART_EVENTS));
+  const fetched: (readonly CaldavResource[])[] = [];
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(CALDAV_PARTS_AT_ONCE, parts.length) }, async () => {
+    while (next < parts.length) {
+      const index = next;
+      next += 1;
+      try {
+        fetched[index] = await fetchCaldavEvents(cfg, dest, parts[index]!);
+      } catch (err) {
+        next = parts.length;
+        throw err;
+      }
+    }
+  }));
+  return { ...list, resources: fetched.flat() };
 }
 
 /**
@@ -771,6 +852,7 @@ export function patchAttendeePartstatInIcs(
   options?: {
     readonly recurrenceId?: string | undefined;
     readonly remoteUid?: string | undefined;
+    readonly localTimeZone?: string | undefined;
     readonly fold?: boolean | undefined;
   },
 ): string {
@@ -778,6 +860,7 @@ export function patchAttendeePartstatInIcs(
   const escapedTarget = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const exactMailtoRe = new RegExp(`^:mailto:${escapedTarget}(?:$|\\s)`, 'i');
   const lines = icsData.replace(/\r?\n[ \t]/g, '').split(/\r?\n/);
+  const times = createIcsTimeReader(lines, options?.localTimeZone);
 
   interface VeventBlock {
     readonly startIdx: number;
@@ -791,7 +874,8 @@ export function patchAttendeePartstatInIcs(
   let blockStart = -1;
   let childDepth = 0;
   let blockUid = '';
-  let blockRecurrenceMs: number | null = null;
+  let blockDtStart: { readonly value: string; readonly tzid: string | undefined } | undefined;
+  let blockRecurrence: { readonly value: string; readonly tzid: string | undefined } | undefined;
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
@@ -802,12 +886,25 @@ export function patchAttendeePartstatInIcs(
         blockStart = i;
         childDepth = 0;
         blockUid = '';
-        blockRecurrenceMs = null;
+        blockDtStart = undefined;
+        blockRecurrence = undefined;
       }
       continue;
     }
     if (/^END:VEVENT$/i.test(trimmed)) {
-      blocks.push({ startIdx: blockStart, endIdx: i, uid: blockUid, recurrenceMs: blockRecurrenceMs });
+      const recurrence = blockRecurrence
+        ? times.readRecurrenceId(
+            blockRecurrence.value,
+            blockRecurrence.tzid,
+            blockDtStart ? times.read(blockDtStart.value, blockDtStart.tzid) : null,
+          )
+        : null;
+      blocks.push({
+        startIdx: blockStart,
+        endIdx: i,
+        uid: blockUid,
+        recurrenceMs: recurrence ? Date.parse(recurrence.iso) : null,
+      });
       inEvent = false;
       blockStart = -1;
       childDepth = 0;
@@ -828,12 +925,10 @@ export function patchAttendeePartstatInIcs(
     const val = line.slice(colon + 1);
     if (name === 'UID') {
       blockUid = val.trim();
+    } else if (name === 'DTSTART') {
+      blockDtStart = { value: val, tzid };
     } else if (name === 'RECURRENCE-ID') {
-      const parsed = parseIcsZonedDateTime(val, tzid);
-      if (parsed) {
-        const ms = Date.parse(parsed.iso);
-        if (Number.isFinite(ms)) blockRecurrenceMs = ms;
-      }
+      blockRecurrence = { value: val, tzid };
     }
   }
 

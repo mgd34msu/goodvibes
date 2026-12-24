@@ -29,7 +29,11 @@ CREATE TABLE IF NOT EXISTS mod_calendar_events (
   remote_href TEXT,
   remote_uid TEXT,
   account_id TEXT,
-  untrusted_external INTEGER DEFAULT 0
+  untrusted_external INTEGER DEFAULT 0,
+  all_day INTEGER DEFAULT 0,
+  cancelled INTEGER DEFAULT 0,
+  series_uid TEXT,
+  subscription_id TEXT
 );
 `;
 

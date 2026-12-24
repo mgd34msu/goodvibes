@@ -22,6 +22,45 @@ const MOD_CALENDAR_ADDITIVE_COLUMNS: readonly (readonly [string, string])[] = [
   ['untrusted_external', 'INTEGER DEFAULT 0'],
 ];
 
+const MOD_CALENDAR_V2_COLUMNS: readonly (readonly [string, string])[] = [
+  ['all_day', 'INTEGER DEFAULT 0'],
+  ['cancelled', 'INTEGER DEFAULT 0'],
+  ['series_uid', 'TEXT'],
+  ['subscription_id', 'TEXT'],
+];
+
+// 4.3.0 stored an all-day event as UTC times: 00:00:00Z to 23:59:59Z, or to the next 00:00:00Z when it came from Outlook.
+const MOD_CALENDAR_V2_MARK_ALL_DAY = `
+  UPDATE mod_calendar_events SET all_day = 1
+   WHERE untrusted_external = 1 AND time_zone IS NULL
+     AND start_iso LIKE '%T00:00:00.000Z' AND end_iso LIKE '%T23:59:59.000Z';
+  UPDATE mod_calendar_events
+     SET all_day = 1, time_zone = NULL, end_ms = end_ms - 1000,
+         end_iso = strftime('%Y-%m-%dT%H:%M:%S.000Z', end_ms / 1000 - 1, 'unixepoch')
+   WHERE id LIKE 'msgraph\\_%' ESCAPE '\\' AND time_zone = 'UTC' AND end_ms > start_ms
+     AND start_iso LIKE '%T00:00:00.000Z' AND end_iso LIKE '%T00:00:00.000Z';
+`;
+
+// Feeds that did not change since would answer "not modified" and keep the wrong times they were read with.
+const MOD_CALENDAR_V2_READ_FEEDS_AGAIN = 'UPDATE mod_calendar_subscriptions SET etag = NULL';
+
+// 4.3.0 kept the events of a feed or an account that was removed. A feed's events were all in the calendar "sub_<feed>".
+const MOD_CALENDAR_V2_FEED_EVENTS = `
+  UPDATE mod_calendar_events
+     SET subscription_id = (SELECT s.id FROM mod_calendar_subscriptions s WHERE s.calendar_id = mod_calendar_events.calendar_id)
+   WHERE calendar_id LIKE 'sub\\_csub\\_%' ESCAPE '\\' AND untrusted_external = 1;
+  DELETE FROM mod_calendar_events
+   WHERE calendar_id LIKE 'sub\\_csub\\_%' ESCAPE '\\' AND untrusted_external = 1 AND subscription_id IS NULL;
+`;
+const MOD_CALENDAR_V2_ACCOUNT_EVENTS = `
+  DELETE FROM mod_calendar_events
+   WHERE account_id IS NOT NULL AND account_id NOT IN (SELECT id FROM mod_calendar_accounts);
+`;
+
+export function hasTable(db: Database, name: string): boolean {
+  return db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== null;
+}
+
 export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -35,6 +74,25 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       for (const [col, def] of MOD_CALENDAR_ADDITIVE_COLUMNS) {
         if (!cols.has(col)) db.exec(`ALTER TABLE mod_calendar_events ADD COLUMN ${col} ${def}`);
       }
+    },
+  },
+  {
+    version: 2,
+    name: 'mod_calendar_v2_dates_and_sources',
+    checksumSource: `additive-v2:${MOD_CALENDAR_V2_COLUMNS.map(([c]) => c).join(',')}\n${MOD_CALENDAR_V2_MARK_ALL_DAY}\n${MOD_CALENDAR_V2_READ_FEEDS_AGAIN}\n${MOD_CALENDAR_V2_FEED_EVENTS}\n${MOD_CALENDAR_V2_ACCOUNT_EVENTS}`,
+    up(db: Database): void {
+      const cols = new Set(
+        db.query<{ name: string }, []>('PRAGMA table_info(mod_calendar_events)').all().map((c) => c.name),
+      );
+      for (const [col, def] of MOD_CALENDAR_V2_COLUMNS) {
+        if (!cols.has(col)) db.exec(`ALTER TABLE mod_calendar_events ADD COLUMN ${col} ${def}`);
+      }
+      db.exec(MOD_CALENDAR_V2_MARK_ALL_DAY);
+      if (hasTable(db, 'mod_calendar_subscriptions')) {
+        db.exec(MOD_CALENDAR_V2_READ_FEEDS_AGAIN);
+        db.exec(MOD_CALENDAR_V2_FEED_EVENTS);
+      }
+      if (hasTable(db, 'mod_calendar_accounts')) db.exec(MOD_CALENDAR_V2_ACCOUNT_EVENTS);
     },
   },
 ];

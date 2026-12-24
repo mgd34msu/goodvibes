@@ -226,8 +226,8 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
             id: 'gev1',
             etag: '"g1"',
             summary: 'Google Sync',
-            start: { dateTime: '2026-05-01T10:00:00Z' },
-            end: { dateTime: '2026-05-01T11:00:00Z' },
+            start: { dateTime: '2099-05-01T10:00:00Z' },
+            end: { dateTime: '2099-05-01T11:00:00Z' },
             attendees: [
               { email: 'other@example.test', responseStatus: 'accepted' },
               { email: 'me@example.test', responseStatus: 'needsAction' },
@@ -249,7 +249,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
         expect(body.attendees?.length).toBe(2); // Preserved other attendee!
         return Response.json({ ok: true });
       }
-      if (url.includes('graph.microsoft.com/v1.0/me/events?')) {
+      if (url.includes('graph.microsoft.com/v1.0/me/events?') || url.includes('graph.microsoft.com/v1.0/me/calendarView?')) {
         return Response.json({
           value: [{
             id: 'msev1',
@@ -529,8 +529,8 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
           items: [{
             id: 'ev_team_1',
             summary: 'Team Planning',
-            start: { dateTime: '2026-07-01T15:00:00Z' },
-            end: { dateTime: '2026-07-01T16:00:00Z' },
+            start: { dateTime: '2099-07-01T15:00:00Z' },
+            end: { dateTime: '2099-07-01T16:00:00Z' },
             attendees: [{ email: 'me@example.test', responseStatus: 'needsAction' }],
           }],
         });
@@ -739,7 +739,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     }
   });
 
-  test('exportIcs exports raw recurring masters + RECURRENCE-ID overrides without duplicating RRULE and quotes RFC 5545 CN parameters cleanly', () => {
+  test('exportIcs exports raw recurring masters + RECURRENCE-ID overrides without duplicating RRULE and quotes RFC 5545 CN parameters cleanly', async () => {
     const db1 = new Database(':memory:');
     const db2 = new Database(':memory:');
     try {
@@ -766,7 +766,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
         'END:VCALENDAR',
       ].join('\r\n');
 
-      const imp = store1.importIcs(importedIcs, 'work');
+      const imp = await store1.importIcs(importedIcs, 'work');
       expect(imp.imported).toBe(2);
 
       // Verify parseIcsEvents preserved quoted CN containing comma, semicolon, and colon!
@@ -789,7 +789,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
 
       // Re-importing into a fresh CalendarStore round-trips occurrences and attendee CNs cleanly!
       const store2 = new CalendarStore(db2);
-      const reimp = store2.importIcs(exported, 'work');
+      const reimp = await store2.importIcs(exported, 'work');
       expect(reimp.imported).toBe(2);
 
       const range1 = store1.range('2026-06-01T00:00:00Z', '2026-06-05T00:00:00Z', 'work');
@@ -1256,7 +1256,7 @@ END:VCALENDAR</c:calendar-data>
     </d:propstat>
   </d:response>
 </d:multistatus>`;
-    const resources = await reportCaldavEvents({
+    const { resources } = await reportCaldavEvents({
       baseUrl: 'https://cal.example.test/cal/',
       username: 'u',
       password: 'p',
@@ -1471,8 +1471,8 @@ END:VCALENDAR</c:calendar-data>
                 {
                   id: 'g-1',
                   summary: 'GCal Valid With Non-Email Attendee',
-                  start: { dateTime: '2026-06-10T10:00:00Z' },
-                  end: { dateTime: '2026-06-10T11:00:00Z' },
+                  start: { dateTime: '2099-06-10T10:00:00Z' },
+                  end: { dateTime: '2099-06-10T11:00:00Z' },
                   attendees: [
                     { email: 'urn:uuid:room-99', displayName: 'Room 99', responseStatus: 'accepted' },
                     { email: 'bob@example.test', displayName: 'Bob', responseStatus: 'accepted' },
@@ -1481,7 +1481,7 @@ END:VCALENDAR</c:calendar-data>
               ],
             });
           }
-          if (url.includes('graph.microsoft.com/v1.0/me/events')) {
+          if (url.includes('graph.microsoft.com/v1.0/me/')) {
             return Response.json({
               value: [
                 {
@@ -1502,7 +1502,7 @@ END:VCALENDAR</c:calendar-data>
         secretResolver: (k) => (k === 'GOOGLE_CALENDAR_ACCESS_TOKEN' ? 'gcal-tok-r17' : undefined),
       });
 
-      const imp = store.importIcs(mixedIcs, 'work');
+      const imp = await store.importIcs(mixedIcs, 'work');
       expect(imp.imported).toBe(1);
 
       // expandRruleOccurrences validates date-only UNTIL=YYYYMMDD (impossible 20260230 ignored rather than rolled over to Mar 2)
@@ -1857,7 +1857,7 @@ END:VCALENDAR</c:calendar-data>
       });
 
       // Import trusted calendar event with UID:standup-1
-      const trustedImp = store.importIcs(trustedIcs, 'trusted-work', false);
+      const trustedImp = await store.importIcs(trustedIcs, 'trusted-work', false);
       expect(trustedImp.imported).toBe(1);
       const trustedId = icsEventId('trusted-work', 'standup-1');
       expect(store.get(trustedId)?.title).toBe('Trusted Team Standup');
@@ -2150,39 +2150,42 @@ END:VCALENDAR</c:calendar-data>
     }
   });
 
-  test('getExtraSecrets redacts custom unprefixed vault secrets on calendar.upsert', async () => {
+  test('your own event is saved as you wrote it, and a vault secret in it stays out of what the agent reads and writes', async () => {
     const db = new Database(':memory:');
     const customSecret = 'UNPREFIXED_CAL_VAULT_SECRET_R25';
+    const taintLedger = new UntrustedContentLedger();
     try {
-      const store = new CalendarStore(db, {
-        getExtraSecrets: () => [customSecret],
+      const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
+      const tools = new Map<string, (input: unknown) => Promise<{ readonly output: string }>>();
+      const mod = createCalendarModule(db, { getExtraSecrets: () => [customSecret], taintLedger });
+      await mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        registerTool: (spec) => {
+          tools.set(spec.name, async (input) => spec.execute(input, { sessionId: 's1' } as Parameters<typeof spec.execute>[1]) as Promise<{ readonly output: string }>);
+        },
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
-      const ev = store.upsert({
-        calendarId: 'primary',
+      const written = {
         title: `Board sync ${customSecret}`,
-        startIso: '2026-12-20T10:00:00Z',
-        endIso: '2026-12-20T11:00:00Z',
         location: `Room ${customSecret}`,
-        notes: `Agenda with ${customSecret}`,
+        notes: 'door password: tulip-seven',
         organizer: `org-${customSecret}@example.test`,
-        attendees: [{ email: 'guest@example.test', name: `Guest ${customSecret}`, status: 'NEEDS-ACTION' }],
-      });
-      expect(ev.title).not.toContain(customSecret);
-      expect(ev.title).toContain('[REDACTED]');
-      expect(ev.location).not.toContain(customSecret);
-      expect(ev.notes).not.toContain(customSecret);
-      expect(ev.organizer).not.toContain(customSecret);
-      expect(ev.attendees?.[0]?.name).not.toContain(customSecret);
+      };
+      const saved = await rpcs.get('calendar.upsert')!({ ...written, startIso: '2026-12-20T10:00:00Z', endIso: '2026-12-20T11:00:00Z' });
+      expect(saved).toMatchObject(written);
+      const range = { fromIso: '2026-12-20T00:00:00Z', toIso: '2026-12-22T00:00:00Z' };
+      expect(await rpcs.get('calendar.range')!(range)).toMatchObject({ events: [written] });
 
-      const raw = db.query<
-        { title: string; location: string | null; notes: string | null; organizer: string | null; attendees_json: string | null },
-        [string]
-      >('SELECT title, location, notes, organizer, attendees_json FROM mod_calendar_events WHERE id = ?').get(ev.id)!;
-      expect(raw.title).not.toContain(customSecret);
-      expect(raw.location ?? '').not.toContain(customSecret);
-      expect(raw.notes ?? '').not.toContain(customSecret);
-      expect(raw.organizer ?? '').not.toContain(customSecret);
-      expect(raw.attendees_json ?? '').not.toContain(customSecret);
+      const read = await tools.get('calendar_range')!(range);
+      expect(read.output).toContain('Board sync [REDACTED]');
+      expect(read.output).not.toContain(customSecret);
+      expect(taintLedger.getSources('s1').length).toBe(1);
+      expect(JSON.stringify(taintLedger.getSources('s1'))).not.toContain(customSecret);
+
+      await tools.get('calendar_upsert')!({ title: `By the agent ${customSecret}`, notes: customSecret, startIso: '2026-12-21T10:00:00Z', endIso: '2026-12-21T11:00:00Z' });
+      const byAgent = db.query<{ title: string; notes: string }, []>("SELECT title, notes FROM mod_calendar_events WHERE title LIKE 'By the agent%'").get()!;
+      expect(byAgent.title).not.toContain(customSecret);
+      expect(byAgent.notes).not.toContain(customSecret);
     } finally {
       db.close();
     }

@@ -17,6 +17,32 @@ describe('mod-bookmarks', () => {
     }
   });
 
+  test('keeps every part of a link that is not tracking or sign-in data, and every title as it was typed', () => {
+    for (const url of [
+      'https://docs.example.com/guide#installation',
+      'https://app.example.com/#/projects/42?tab=open&state=closed',
+      'https://shop.example.com/search?keyword=lamp&author=Smith&zipcode=10001&page=2',
+      'https://example.com/list?state=closed&code=1234&session=keynote&key=lamp&ids[]=1&flag&q=a%20b+c&t=1:30',
+      'https://example.com/tagged/c%23/page;v=2?q=C%23+templates#:~:text=first%20words',
+      'https://files.example.com/s/a1b2?rlkey=x9k2&resourcekey=0-ab&dl=0',
+      'https://example.com/open?url=https%3A%2F%2Fexample.org%2Fa%3Fb%3D1%23top',
+    ]) {
+      expect(sanitizeBookmarkUrl(url)).toBe(url);
+    }
+    expect(sanitizeBookmarkUrl('https://example.com/a?utm_source=mail&id=7&fbclid=Iw1&gclid=2#part')).toBe('https://example.com/a?id=7#part');
+    expect(sanitizeBookmarkUrl('https://example.com/?utm_medium=x')).toBe('https://example.com/');
+
+    const db = new Database(':memory:');
+    try {
+      const store = new BookmarkStore(db);
+      for (const title of ['Top #10 keyboards', 'Why learn C#? 5 reasons', 'AT&T; what now?', 'Is a=b? #state', 'docs.example.com/guide#keys']) {
+        expect(store.save({ url: 'https://example.com/', title }).title).toBe(title);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
   test('H-8: scrubs nested URLs, encoded query values, %3B matrix params, and URL-borne secrets in bookmark titles/notes', () => {
     const db = new Database(':memory:');
     try {
@@ -66,8 +92,7 @@ describe('mod-bookmarks', () => {
       const nestedMatrix = sanitizeBookmarkUrl(
         'https://example.test/app;next=https%3A%2F%2Ftarget.example.test%2Fcb%3Fcode%3DSYNTH_MCODE%23mfrag/dashboard',
       );
-      expect(nestedMatrix).not.toContain('SYNTH_MCODE');
-      expect(nestedMatrix).not.toContain('mfrag');
+      expect(nestedMatrix).toBe('https://example.test/app;next=https%3A%2F%2Ftarget.example.test%2Fcb%23mfrag/dashboard');
 
       const spaceRel = sanitizeBookmarkUrl(
         'https://sso.example.test/login?next=%2FMy%20Docs%2Fcb%3Fcode%3DSYNTH_RCODE%26sid%3DSYNTH_RSID',
@@ -81,11 +106,8 @@ describe('mod-bookmarks', () => {
         title: titleWithCreds,
         notes: 'Check https://s3.amazonaws.com/b/doc.pdf?X-Amz-Signature=SYNTH_NOTE_SIG#notefrag',
       });
-      expect(b6.title).toBe('https://app.example.test/oauth/callback');
-      expect(b6.title).not.toContain('SYNTH_TITLE_CODE');
-      expect(b6.title).not.toContain('titlefrag');
-      expect(b6.notes).not.toContain('SYNTH_NOTE_SIG');
-      expect(b6.notes).not.toContain('notefrag');
+      expect(b6.title).toBe('https://app.example.test/oauth/callback#titlefrag');
+      expect(b6.notes).toBe('Check https://s3.amazonaws.com/b/doc.pdf#notefrag');
 
       // Verify persisted rows returned by list() and search() contain zero leaked secrets
       const persisted = JSON.stringify(store.list(50));
@@ -104,7 +126,7 @@ describe('mod-bookmarks', () => {
       }
 
       // 7. Custom-scheme URLs, schemeless/protocol-relative Basic Auth, localhost/intranet callbacks,
-      // matrix %23 fragment stripping, and linear-time performance on 16 KiB dot-run notes
+      // an encoded # inside a path, and linear-time performance on 16 KiB dot-run notes
       const b7 = store.save({
         url: 'https://example.test/app;v1%23/reset/opaque99887766',
         title: 'vscode://auth/callback?code=SYNTH_BM_VSC&state=SYNTH_BM_STATE#bmfrag',
@@ -115,22 +137,19 @@ describe('mod-bookmarks', () => {
           'intra intranet/auth?code=SYNTH_BM_INTRA&sid=SYNTH_BM_SID',
         ].join(' '),
       });
-      expect(b7.url).toBe('https://example.test/app;v1');
-      expect(b7.title).toBe('vscode://auth/callback');
+      expect(b7.url).toBe('https://example.test/app;v1%23/reset/opaque99887766');
+      expect(b7.title).toBe('vscode://auth/callback#bmfrag');
       expect(b7.notes).toContain('//internal.example.test/dash');
       expect(b7.notes).toContain('example.test/dashboard');
-      expect(b7.notes).toContain('localhost:3000/callback');
+      expect(b7.notes).toContain('localhost:3000/callback#lfrag');
       expect(b7.notes).toContain('intranet/auth');
       for (const leaked of [
-        'opaque99887766',
         'SYNTH_BM_VSC',
         'SYNTH_BM_STATE',
-        'bmfrag',
         'synth_bm_pw1',
         'synth_bm_pw2',
         'SYNTH_BM_LOC',
         'SYNTH_BM_LSTATE',
-        'lfrag',
         'SYNTH_BM_INTRA',
         'SYNTH_BM_SID',
       ]) {
@@ -226,7 +245,7 @@ describe('mod-bookmarks', () => {
       expect(searchLabel).not.toContain(opaqueSecret);
 
       const saveTool = tools.get('bookmarks_save')!;
-      const saveLabel = saveTool.activityLabel?.({ title: `Save ${opaqueSecret} ?code=SYNTH_SAVE_CODE` }) ?? '';
+      const saveLabel = saveTool.activityLabel?.({ title: `Save ${opaqueSecret} ?code=SYNTH_SAVE_CODE&state=st1` }) ?? '';
       expect(saveLabel).not.toContain(opaqueSecret);
       expect(saveLabel).not.toContain('SYNTH_SAVE_CODE');
 
@@ -253,19 +272,25 @@ describe('mod-bookmarks', () => {
       // URL & text scrubber parity vectors
       const cardSpaced = ['4111', '1111', '1111', '1111'].join('%20');
       const vectors: ReadonlyArray<readonly [string, readonly string[]]> = [
-        ['https://example.test/auth/api_key%3Dsupersecret12345%23section', ['supersecret12345', 'section']],
-        ['https://example.test/auth/Bearer%20secret_bearer_token_9999%23top', ['secret_bearer_token_9999', 'top']],
-        [`https://example.test/pay/${cardSpaced}%23receipt`, ['4111', 'receipt']],
+        ['https://example.test/auth/api_key%3Dsupersecret12345%23section', ['supersecret12345']],
+        ['https://example.test/auth/Bearer%20secret_bearer_token_9999%23top', ['secret_bearer_token_9999']],
+        [`https://example.test/pay/${cardSpaced}%23receipt`, ['4111']],
         ['https://example.test/app/items%253bjsessionid%253DSECRET_SESSION_999', ['SECRET_SESSION_999']],
-        ['https://example.test/app/items%253bcode%253DOAUTH_CODE_12345', ['OAUTH_CODE_12345']],
+        ['https://example.test/app/callback%253bcode%253DOAUTH_CODE_12345', ['OAUTH_CODE_12345']],
         [['https://proxy.example.test/fetch/custom://', 'admin', ':', 'synth_bm_p1', '@internal.corp/cb'].join(''), ['synth_bm_p1']],
         [['https://proxy.example.test/fetch/https://', 'admin', ':', 'synth_bm_p2', '%40internal.corp/cb'].join(''), ['synth_bm_p2']],
         [['https://proxy.example.test/fetch/custom://', 'admin', '%3A', 'synth_bm_p3', '%40internal.corp/cb'].join(''), ['synth_bm_p3']],
         [['https://proxy.example.test/connect/', 'admin', ':', 'synth_bm_p4', '@internal.corp'].join(''), ['synth_bm_p4']],
         [['https://proxy.example.test/connect/', 'admin', ':', 'synth_bm_p5', '@[::1]:8080'].join(''), ['synth_bm_p5']],
-        ['https://example.test/search?next=my+page%3Fcode%3DOAUTH_SECRET', ['OAUTH_SECRET']],
+        ['https://example.test/search?next=my+login%3Fcode%3DOAUTH_SECRET', ['OAUTH_SECRET']],
         ['https://example.test/search?q=hello+world%26sig%3Ddeadbeef1234', ['deadbeef1234']],
         ['https://example.test/search?q=my+page%23access_token%3DSECRET_FRAG', ['SECRET_FRAG']],
+        ['https://app.example.test/#access_token=SYNTH_TOK_3&expires_in=3600', ['SYNTH_TOK_3']],
+        ['https://app.example.test/#/callback?code=SYNTH_CODE_4&state=SYNTH_STATE_4', ['SYNTH_CODE_4', 'SYNTH_STATE_4']],
+        ['https://app.example.test/?code=SYNTH_CODE_5&state=SYNTH_STATE_5', ['SYNTH_CODE_5', 'SYNTH_STATE_5']],
+        ['https://app.example.test/start?sid=a1b2c3d4e5f6a7b8c9d0', ['a1b2c3d4e5f6a7b8c9d0']],
+        ['https://router.example.test/?user=admin&pass=SYNTH_PW_7&pin=48291', ['SYNTH_PW_7', '48291']],
+        ['https://app.example.test/tagged/c%23access_token=SYNTH_TOK_6/list', ['SYNTH_TOK_6']],
       ];
       for (const [rawUrl, forbidden] of vectors) {
         const clean = sanitizeBookmarkUrl(rawUrl, [opaqueSecret]);

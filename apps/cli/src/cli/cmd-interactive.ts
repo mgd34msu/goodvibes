@@ -233,8 +233,9 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   const executeSharedInteractiveLine = async (
     line: string,
     hooks: {
-      readonly out: (s: string, isKept?: boolean) => void;
+      readonly out: (s: string) => void;
       readonly errOut: (s: string) => void;
+      readonly onSend?: ((content: string, messageId?: string) => void) | undefined;
       readonly getSessionId: () => string;
       readonly buildContext: () => SlashCommandContext;
       readonly getApprovalShownAt?: ((approvalId: string) => number | undefined) | undefined;
@@ -436,18 +437,21 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     } else {
       const expanded = expandAtFileMentions(trimmed, cwd);
       for (const w of expanded.warnings) hooks.errOut(`${stripAllAnsi(w)}\n`);
-      if (expanded.attachedFiles.length > 0 && !parsed.quiet) {
-        // The message itself says which files it came with.
-        hooks.out(`${attachedFilesNotice(expanded.attachedFiles)}\n`, false);
+      // With `onSend`, the message shown says which files it came with.
+      if (expanded.attachedFiles.length > 0 && !parsed.quiet && !hooks.onSend) {
+        hooks.out(`${attachedFilesNotice(expanded.attachedFiles)}\n`);
       }
       contentToSend = expanded.expanded;
     }
     const prefix = pendingShellContext.length > 0 ? `${pendingShellContext.splice(0, pendingShellContext.length).join('\n\n')}\n\n` : '';
-    await activeClient.call('turn.send', {
+    const content = `${prefix}${contentToSend}`;
+    hooks.onSend?.(content);
+    const { messageId } = await activeClient.call<{ messageId: string }>('turn.send', {
       sessionId: curSid,
-      content: `${prefix}${contentToSend}`,
+      content,
       ...(hooks.attachments && hooks.attachments.length > 0 ? { attachments: [...hooks.attachments] } : {}),
     });
+    hooks.onSend?.(content, messageId);
   };
 
   const isDumbTerm = process.env['TERM'] === 'dumb';
@@ -609,6 +613,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             attachments,
             out: io.out,
             errOut: io.errOut,
+            onSend: io.onSend,
             getSessionId: io.getSessionId,
             getApprovalShownAt: io.getApprovalShownAt,
             getVisibleApprovalId: io.getVisibleApprovalId,

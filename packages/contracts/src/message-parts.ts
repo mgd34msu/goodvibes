@@ -115,6 +115,14 @@ export function startingCalls(message: {
   return calls;
 }
 
+/** Whether a message is no reply, and only holds what was started in a session that had none yet. */
+export const holdsOnlyStarted = (message: {
+  readonly role: string;
+  readonly turnId?: string | undefined;
+  readonly content: string;
+  readonly tools?: readonly unknown[] | undefined;
+}): boolean => message.role === 'assistant' && message.turnId === undefined && !message.content && !message.tools?.length;
+
 /** A message's parts. For one from before they were kept: thinking, then calls and agents by time, then the text. */
 export function partsOf(message: OrderedMessage, agents: ReadonlyArray<{ readonly sessionId: string; readonly createdAt: number }> = []): Parts {
   if (message.parts) return message.parts;

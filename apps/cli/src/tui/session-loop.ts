@@ -28,7 +28,7 @@ import {
   formatPluginPromptLines,
   parsePluginPromptAnswer,
 } from '../plugin-ui-events.ts';
-import { attachedFilesNotice, completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
+import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { openExternalEditor } from './composer.ts';
 import { buildTuiShortcutsHelpLines } from './compositor.ts';
@@ -83,7 +83,8 @@ import {
   restoreSessionView,
   setReplyDetails,
   showNote,
-  showUserMessage,
+  showSentPrompt,
+  updateSentPrompt,
   createInitialTuiState,
   ESCAPE_DISAMBIGUATION_MS,
   ESCAPE_SEQUENCE_CONTINUATION_MS,
@@ -1796,9 +1797,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   const ioHooks = {
-    out: (s: string, isKept = true) => {
-      if (isKept) showNote(tui, s);
-      else appendTextToTranscript(tui, s);
+    out: (s: string) => {
+      showNote(tui, s);
       renderNow();
     },
     errOut: (s: string) => {
@@ -1884,7 +1884,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.transcriptBlocks.length = 0;
       tui.transcriptLines.length = 0;
       // A reply still being written is what comes next, so it stays.
-      if (tui.replyId !== null) tui.shownReplies.delete(tui.replyId);
+      if (tui.replyId !== null) tui.shownMessages.delete(tui.replyId);
       resetMidStreamBuffers(tui);
       tui.compositor.scrollToBottom();
       if (tui.pendingPluginPrompts.length > 0) {
@@ -2246,6 +2246,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     renderNow();
   };
 
+  /** Show `text` while it is on its way to the session; to be told what goes out, and the id it gets. */
+  const showSending = (text: string): ((content: string, messageId?: string) => void) => {
+    const sent = showSentPrompt(tui, text);
+    return (content, messageId) => {
+      updateSentPrompt(tui, sent, content, messageId);
+      renderNow();
+    };
+  };
+
   const submitPromptText = (rawText: string, images: readonly AttachmentRecord[] = []): void => {
     const trimmed = rawText.trim();
     if (tui.pendingPluginPrompts.length > 0) {
@@ -2315,10 +2324,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (tui.liveHistory.length > 500) tui.liveHistory.length = 500;
     tui.composer.setHistory(tui.liveHistory);
     tui.compositor.scrollToBottom();
-    if (!trimmed.startsWith('/') && !trimmed.startsWith('!')) showUserMessage(tui, trimmed);
+    const io = trimmed.startsWith('/') || trimmed.startsWith('!') ? ioHooks : { ...ioHooks, onSend: showSending(trimmed) };
     renderNow();
     tui.lineChain = tui.lineChain
-      .then(() => deps.executeLine(trimmed, ioHooks, images))
+      .then(() => deps.executeLine(trimmed, io, images))
       .catch((err) => {
         showNote(tui, `Error:${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
         renderNow();
@@ -2670,7 +2679,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       if (tui.liveHistory.length > 500) tui.liveHistory.length = 500;
       tui.composer.setHistory(tui.liveHistory);
       tui.compositor.scrollToBottom();
-      showUserMessage(tui, promptText);
+      const onSend = showSending(promptText);
       renderNow();
       // Route CLI positional `initialPrompt` directly as a plain user prompt (`turn.send`),
       // NEVER through `executeLine` (preventing `!cmd` shell execution, `/slash` invocation,
@@ -2688,12 +2697,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             for (const w of expanded.warnings) {
               ioHooks.errOut(`${stripAllAnsi(w)}\n`);
             }
-            if (expanded.attachedFiles.length > 0 && !deps.quiet) {
-              ioHooks.out(`${attachedFilesNotice(expanded.attachedFiles)}\n`, false);
-            }
             contentToSend = expanded.expanded;
           }
-          await tui.client.call('turn.send', { sessionId: targetSid, content: contentToSend });
+          onSend(contentToSend);
+          const res = await tui.client.call<{ messageId: string }>('turn.send', { sessionId: targetSid, content: contentToSend });
+          onSend(contentToSend, res.messageId);
         })
         .catch((err) => {
           if (tui.closed) return;

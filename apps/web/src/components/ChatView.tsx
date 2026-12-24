@@ -27,6 +27,7 @@ import {
   type ReasoningEffort,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { holdsOnlyStarted } from '@goodvibes/contracts/message-parts';
 import {
   APPROVAL_HOTKEY_GRACE_MS,
   createRafVisibilityScheduler,
@@ -234,7 +235,8 @@ export function ChatView(props: {
   const messages = stateProp
     ? (activeSessionId ? (stateProp.messagesBySession[activeSessionId] ?? []) : [])
     : storeMessages;
-  const queued = stateProp
+  const isNewChat = messages.every(holdsOnlyStarted);
+  const queued =stateProp
     ? (activeSessionId ? (stateProp.queuedBySession[activeSessionId] ?? []) : [])
     : storeQueued;
   const lastUsage = stateProp
@@ -1421,7 +1423,7 @@ export function ChatView(props: {
   return (
     <div
       className={`gv-chat-root ${dragging ? 'dragging' : ''}`}
-      data-state={messages.length === 0 ? 'new' : 'active'}
+      data-state={isNewChat ? 'new' : 'active'}
       onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
@@ -1510,7 +1512,7 @@ export function ChatView(props: {
             />
           );
 
-          if (messages.length === 0) {
+          if (isNewChat) {
             return (
               <>
                 {compactionCard}
@@ -1579,6 +1581,8 @@ export function ChatView(props: {
               )}
               {visibleSlice.map((m, localIdx) => {
                 const idx = winStart + localIdx;
+                // What a session started before its first reply shows in Fleet.
+                if (holdsOnlyStarted(m)) return null;
                 const isFailedTrailingAssistant = Boolean(
                   hasFailureRow && failedTrailing && m.id === failedTrailing.id && m.role === 'assistant',
                 );
@@ -1955,7 +1959,7 @@ export function ChatView(props: {
             placeholder={
               isTurnActive
                 ? 'Type a follow-up (Enter queues, Ctrl+Enter steers)...'
-                : messages.length === 0
+                : isNewChat
                   ? 'Ask GoodVibes anything'
                   : 'Reply to GoodVibes'
             }
@@ -2101,7 +2105,7 @@ export function ChatView(props: {
                 phrase={wakePhrase}
                 onToggle={() => setWakeSettingsInStorage(!wakeEnabled, wakePhrase)}
               />
-              {messages.length > 0 && (
+              {!isNewChat && (
                 <button
                   type="button"
                   className="gv-icon-btn"
@@ -2240,7 +2244,7 @@ export function ChatView(props: {
           </div>
         </div>
 
-        {messages.length === 0 && (
+        {isNewChat && (
           <div className="gv-suggestions">
             <button
               type="button"

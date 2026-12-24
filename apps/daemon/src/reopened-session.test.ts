@@ -13,6 +13,7 @@ describe('A session opened again', () => {
     let client: GoodVibesClient | undefined;
     let main = '';
     let project = '';
+    const historyOf = new Map<string, readonly unknown[]>();
     const driver: AgentDriver = {
       id: 'native',
       displayName: 'GoodVibes Native',
@@ -21,6 +22,7 @@ describe('A session opened again', () => {
         return { id: 'native', displayName: 'GoodVibes Native', installed: true, authenticated: true, models: ['openai/gpt-4.1'], capabilities: this.capabilities };
       },
       async startSession(opts) {
+        historyOf.set(opts.sessionId, opts.history ?? []);
         return {
           driverId: 'native',
           sessionId: opts.sessionId,
@@ -89,6 +91,22 @@ describe('A session opened again', () => {
       const { agents } = await again.call<{ agents: AgentRunRecord[] }>('session.agentRuns', { sessionId: main, agentIds: [agent!.sessionId] });
       expect(agents[0]?.message?.parts?.map((p) => p.kind)).toEqual(['tool', 'text']);
       expect(agents[0]?.task).toContain('check b.ts');
+
+      // An agent started before there is any reply has a place too, and is nothing the model said.
+      const fresh = (await client.call<SessionRecord>('session.create', { projectId: project, title: 'Fresh' })).id;
+      const helperDone = turnEnds((id) => id !== fresh);
+      const { sessionId: helper } = await client.call<{ sessionId: string }>('delegate.spawn', { projectId: project, parentSessionId: fresh, title: 'early', prompt: 'check b.ts' });
+      await helperDone;
+      const freshDone = turnEnds((id) => id === fresh);
+      await client.call('turn.send', { sessionId: fresh, content: 'Anything odd?' });
+      await freshDone;
+      const kept = client.getState().messagesBySession[fresh]!;
+      expect(kept.map((m) => m.role)).toEqual(['assistant', 'user', 'assistant']);
+      expect(kept[0]?.parts).toEqual([{ kind: 'agent', sessionId: helper }]);
+      expect(kept[2]?.parts?.map((p) => p.kind)).toEqual(['tool', 'text']);
+      await again.loadSessionDetail(fresh);
+      expect(again.getState().messagesBySession[fresh]?.map((m) => m.parts)).toEqual(kept.map((m) => m.parts));
+      expect(historyOf.get(fresh)).toEqual([]);
     } finally {
       client?.disconnect();
       again.disconnect();

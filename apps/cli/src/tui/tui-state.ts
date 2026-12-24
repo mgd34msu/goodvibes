@@ -333,11 +333,23 @@ interface ReplyEnd {
   readonly error?: string | undefined;
 }
 
+/** What is known of a message sent from here: what went out, and then its id. */
+export interface SentPrompt {
+  content?: string | undefined;
+  messageId?: string | undefined;
+}
+
 export type TranscriptBlock =
   /** Text as it was shown; with a `replyId`, what has arrived so far of a reply that is all text. */
   | { readonly kind: 'lines'; readonly lines: readonly TranscriptRow[]; renderedCount: number; readonly replyId?: string | undefined }
-  /** A message of the user's. */
-  | { readonly kind: 'card'; readonly text: string; renderedCount: number }
+  /** A message of the user's; with `sent`, one the session does not have yet. */
+  | {
+    readonly kind: 'card';
+    readonly text: string;
+    readonly attachedFiles: readonly string[];
+    readonly sent?: SentPrompt | undefined;
+    renderedCount: number;
+  }
   /** The text of a reply that is all text. */
   | { readonly kind: 'markdown'; readonly source: string; renderedCount: number; readonly replyId?: string | undefined }
   /** A reply that did more than write: its rows are painted at render time, so it holds none of `transcriptLines`. */
@@ -381,9 +393,11 @@ export interface FullScreenTuiDeps {
   readonly executeLine: (
     line: string,
     io: {
-      /** Show text in the transcript, and keep it with the session unless told not to. */
-      readonly out: (s: string, isKept?: boolean) => void;
+      /** Show text in the transcript, and keep it with the session. */
+      readonly out: (s: string) => void;
       readonly errOut: (s: string) => void;
+      /** The line goes out as a message, and then again with the id the message got. */
+      readonly onSend?: ((content: string, messageId?: string) => void) | undefined;
       readonly getSessionId: () => string;
       readonly setSessionId: (id: string) => void;
       readonly getThemeId: () => string;
@@ -512,8 +526,8 @@ export interface TuiSessionState {
   readonly agentRuns: Map<string, AgentRunRecord>;
   readonly loadingAgents: Set<string>;
   readonly lostAgents: Set<string>;
-  /** Replies that are or were in the transcript, by message id. */
-  readonly shownReplies: Set<string>;
+  /** Messages that are or were in the transcript, by id. */
+  readonly shownMessages: Set<string>;
   /** Notes that are in the transcript, so the daemon's copy of one is not shown again. */
   readonly shownNotes: Set<string>;
   /** The sessions an opened agent was reached from, to go back to. */
@@ -821,7 +835,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     agentRuns: new Map(),
     loadingAgents: new Set(),
     lostAgents: new Set(),
-    shownReplies: new Set(),
+    shownMessages: new Set(),
     shownNotes: new Set(),
     openedFrom: [],
     drafts: new Map(),
@@ -1074,9 +1088,9 @@ function showReply(s: TuiSessionState, m: MessageRecord, isOver: boolean, tree =
   const shown = s.transcriptBlocks.find((b) => isIts(b));
   const known = s.transcriptBlocks.find(isEnd);
   // What has ended and scrolled out of what is kept, or was cleared, does not come back.
-  const isGone = !shown && isOver && s.shownReplies.has(m.id) && s.replyId !== m.id;
+  const isGone = !shown && isOver && s.shownMessages.has(m.id) && s.replyId !== m.id;
   if (isGone && !known) return;
-  s.shownReplies.add(m.id);
+  s.shownMessages.add(m.id);
   const parts = partsOf(m);
   if (isGone || shown?.kind === 'tree') {
     // Only its end is left, or it is drawn from the message.
@@ -1110,13 +1124,62 @@ function showReply(s: TuiSessionState, m: MessageRecord, isOver: boolean, tree =
   }
 }
 
-/** Bring the reply being written, and the newest one, up to date with their messages. */
-export function syncReplies(s: TuiSessionState): void {
+type CardBlock = Extract<TranscriptBlock, { kind: 'card' }>;
+
+/** Show a message of the user's, in place of the card it had while it was being sent from here. */
+function showUserMessage(s: TuiSessionState, m: MessageRecord): void {
+  s.shownMessages.add(m.id);
+  const own = s.transcriptBlocks.findLast((b) => b.kind === 'card' && b.sent !== undefined
+    && (b.sent.messageId === undefined ? b.sent.content === m.content : b.sent.messageId === m.id));
+  if (own) putBlock(s, undefined, (b) => b === own);
+  putBlock(s, { kind: 'card', ...readSentPrompt(m.content), renderedCount: 0 }, () => false);
+}
+
+/** Show what is about to be sent from here. */
+export function showSentPrompt(s: TuiSessionState, text: string): SentPrompt {
+  const sent: SentPrompt = {};
+  putBlock(s, { kind: 'card', text, attachedFiles: [], sent, renderedCount: 0 }, () => false);
+  return sent;
+}
+
+/** `sent` goes out as `content`, or did and is now the message `messageId`. */
+export function updateSentPrompt(s: TuiSessionState, sent: SentPrompt, content: string, messageId?: string): void {
+  sent.content = content;
+  sent.messageId = messageId;
+  const card = s.transcriptBlocks.find((b): b is CardBlock => b.kind === 'card' && b.sent === sent);
+  if (!card) return;
+  if (messageId !== undefined && s.shownMessages.has(messageId)) {
+    // It came back worded differently before its id was known here.
+    putBlock(s, undefined, (b) => b === card);
+    return;
+  }
+  const { attachedFiles } = readSentPrompt(content);
+  if (attachedFiles.length !== card.attachedFiles.length) putBlock(s, { ...card, attachedFiles }, (b) => b === card);
+}
+
+/** A message that waited in the queue was taken out of it, so it is never sent. */
+export function dropSentPrompt(s: TuiSessionState, messageId: string): void {
+  const card = s.transcriptBlocks.find((b) => b.kind === 'card' && b.sent?.messageId === messageId);
+  if (card) putBlock(s, undefined, (b) => b === card);
+}
+
+/** Show the messages that came since the last one shown, whoever sent them, and bring the replies up to date. */
+export function syncMessages(s: TuiSessionState): void {
   const messages = activeMessages(s);
-  const newest = messages.findLast((m) => m.role === 'assistant');
+  let shown = messages.length;
+  while (shown > 0 && !s.shownMessages.has(messages[shown - 1]!.id)) shown -= 1;
+  const newestAt = messages.findLastIndex((m) => m.role === 'assistant');
+  const newest = messages[newestAt];
   const before = s.replyId !== null && s.replyId !== newest?.id ? messages.find((m) => m.id === s.replyId) : undefined;
   if (before) showReply(s, before, true);
-  if (newest) showReply(s, newest, hasEnded(newest));
+  if (newest && newestAt < shown) showReply(s, newest, hasEnded(newest));
+  for (const m of messages.slice(shown)) showMessage(s, m, newest);
+}
+
+function showMessage(s: TuiSessionState, m: MessageRecord, newest: MessageRecord | undefined, tree?: TurnTree): void {
+  if (m.role === 'user') showUserMessage(s, m);
+  else if (m.role === 'assistant') showReply(s, m, hasEnded(m) || m !== newest, tree);
+  else s.shownMessages.add(m.id);
 }
 
 /** The selected look of reply rows, kept so an unchanged screen is made of unchanged rows. */
@@ -1275,7 +1338,10 @@ function drawBlock(s: TuiSessionState, block: TranscriptBlock): readonly Transcr
       case 'lines': return block.lines;
       case 'markdown': return renderMarkdownBlock(s, block.source);
       case 'card':
-        return renderUserMessageCard(block.text, s.getSize().cols, getTuiTheme(s), s.deps.noColor).flatMap((l) => pushRenderedLines(s, l));
+        return [
+          ...renderUserMessageCard(block.text, s.getSize().cols, getTuiTheme(s), s.deps.noColor),
+          ...(block.attachedFiles.length > 0 ? [attachedFilesNotice(block.attachedFiles)] : []),
+        ].flatMap((l) => pushRenderedLines(s, l));
       case 'end': return drawReplyEnd(s, block.end);
       case 'tree': return [];
     }
@@ -1363,11 +1429,6 @@ export function showKeptNote(s: TuiSessionState, note: SessionNote): void {
   appendTextToTranscript(s, note.text, note.tone === 'error');
 }
 
-/** Show a message of the user's. */
-export function showUserMessage(s: TuiSessionState, text: string): void {
-  putBlock(s, { kind: 'card', text, renderedCount: 0 }, () => false);
-}
-
 /** Draw what has arrived of the running reply again, for a terminal that changed size under it. */
 export function redrawStreamedReply(s: TuiSessionState): void {
   const { streamedReplyId: id, streamedRawMarkdown: text } = s;
@@ -1396,7 +1457,7 @@ export function hydrateSessionTranscript(s: TuiSessionState): void {
   s.transcriptLines.length = 0;
   s.replyId = null;
   stopStream(s);
-  s.shownReplies.clear();
+  s.shownMessages.clear();
   s.shownNotes.clear();
   s.lostAgents.clear();
   const messages = activeMessages(s);
@@ -1407,15 +1468,8 @@ export function hydrateSessionTranscript(s: TuiSessionState): void {
   const newest = messages.findLast((m) => m.role === 'assistant');
   showNotes(undefined);
   for (const m of messages) {
-    if (m.role === 'user') {
-      const { text, attachedFiles } = readSentPrompt(m.content);
-      showUserMessage(s, text);
-      if (attachedFiles.length > 0) appendTextToTranscript(s, attachedFilesNotice(attachedFiles));
-    } else if (m.role === 'assistant') {
-      const isOver = hasEnded(m) || m !== newest;
-      showReply(s, m, isOver, trees.get(m.id));
-      if (!isOver) s.turnStartedAt = m.createdAt;
-    }
+    showMessage(s, m, newest, trees.get(m.id));
+    if (m === newest && !hasEnded(m)) s.turnStartedAt = m.createdAt;
     showNotes(m.id);
   }
   if (s.pendingPluginPrompts.length > 0) {

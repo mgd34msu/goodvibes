@@ -1,12 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { basename, resolve } from 'node:path';
 import { z } from 'zod';
-import type {
-  ModuleContext,
-  PermissionMode,
-  RiskClass,
-  SessionRecord,
-  SessionWorkspaceRoot,
+import {
+  holdsOnlyStarted,
+  type ModuleContext,
+  type PermissionMode,
+  type RiskClass,
+  type SessionRecord,
+  type SessionWorkspaceRoot,
 } from '@goodvibes/contracts';
 import { discoverAcpPresets } from '@goodvibes/driver-core';
 import type { NativePriorHistoryMessage } from '@goodvibes/driver-native';
@@ -449,7 +450,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       } else {
         const activeMessages = sink.listMessages(p.sessionId);
         const rebuiltHistory: NativePriorHistoryMessage[] = activeMessages
-          .filter((m) => m.role === 'user' || m.role === 'assistant')
+          .filter((m) => (m.role === 'user' || m.role === 'assistant') && !holdsOnlyStarted(m))
           .map((m) => ({
             id: m.id,
             role: m.role === 'assistant' ? 'assistant' : 'user',

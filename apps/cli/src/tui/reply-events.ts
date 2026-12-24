@@ -1,6 +1,7 @@
 import {
   describeToolOutput,
   diffOutput,
+  holdsOnlyStarted,
   partsOf,
   partTexts,
   partThinking,
@@ -533,9 +534,11 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
   const head: LaneEvent = {
     kind: 'head',
     id: `turn:${reply.id}`,
-    label: reply.model ?? look.model,
+    ...(holdsOnlyStarted(reply) ? { label: 'started by you' } : {
+      label: reply.model ?? look.model,
+      ...timesOf(reply.createdAt, isOver ? reply.updatedAt : undefined),
+    }),
     ...factsOf(sum),
-    ...timesOf(reply.createdAt, isOver ? reply.updatedAt : undefined),
     result: headResult(reply, sum),
   };
   return { events: [head, ...rows], missing, uses };

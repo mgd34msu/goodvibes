@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { EventEnvelope, SessionRecord } from '@goodvibes/contracts';
+import { holdsOnlyStarted, type EventEnvelope, type SessionRecord } from '@goodvibes/contracts';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import { redactExportText, redactLocalText } from '@goodvibes/redaction';
 import {
@@ -220,7 +220,7 @@ export class ExternalProtocolsHandler {
       // recover its output; otherwise fail cleanly so callers don't poll "running" forever.
       const detail = this.daemon.sink.getSessionDetail(run.sessionId);
       const matchingAssistant = detail?.messages
-        .filter((m) => m.role === 'assistant' && m.createdAt >= run.createdAt)
+        .filter((m) => m.role === 'assistant' && !holdsOnlyStarted(m) && m.createdAt >= run.createdAt)
         .at(-1);
       if (matchingAssistant) {
         run.status = 'completed';

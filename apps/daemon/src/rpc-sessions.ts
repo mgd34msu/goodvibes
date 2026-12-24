@@ -9,6 +9,7 @@ import {
   autonomyLevelToPermissionMode,
   DriverIdSchema,
   PermissionModeSchema,
+  holdsOnlyStarted,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
   type AttachmentRecord,
@@ -705,6 +706,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         forceExportRedaction ? redactExportText(text, exportCtx) : redactLocalText(text, secretVals);
       const lines = [`# ${sanitize(detail.session.title)}`, ''];
       for (const m of detail.messages) {
+        if (holdsOnlyStarted(m)) continue;
         lines.push(`## ${m.role.toUpperCase()}`, '');
         if (m.thinking) {
           lines.push('<details><summary>Thinking</summary>', '', sanitize(m.thinking), '', '</details>', '');

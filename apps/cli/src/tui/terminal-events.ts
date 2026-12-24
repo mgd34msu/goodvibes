@@ -44,6 +44,7 @@ import { filterPickerItems } from './palette.ts';
 import { getActiveSlashCompletions } from './render-frame.ts';
 import { copyToClipboard, readClipboard, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
 import {
+  dropSentPrompt,
   formatCopyReceipt,
   getActiveSession,
   getCurrentAutonomyLevel,
@@ -57,7 +58,7 @@ import {
   resetMidStreamBuffers,
   scrollToTreeRow,
   showKeptNote,
-  syncReplies,
+  syncMessages,
   treeBlockAt,
   treeRowAt,
   type TuiSessionActions,
@@ -1549,13 +1550,15 @@ export function handleDaemonEvent(
 
   // An agent's work shows in the reply that started it.
   if (env.sessionId && env.sessionId !== tui.activeSessionId) {
-    syncReplies(tui);
+    syncMessages(tui);
     actions.syncSpinner();
     actions.renderNow();
     return;
   }
   if (env.event.type === 'session.noted') {
     showKeptNote(tui, env.event.note);
+  } else if (env.event.type === 'queue.deleted') {
+    dropSentPrompt(tui, env.event.itemId);
   } else if (env.event.type === 'turn.started') {
     tui.turnStartedAt = Date.now();
   } else if (env.event.type === 'turn.tool_call') {
@@ -1570,7 +1573,7 @@ export function handleDaemonEvent(
     tui.turnStartedAt = null;
     if (env.event.type === 'turn.completed') actions.refreshGitDirty();
   }
-  syncReplies(tui);
+  syncMessages(tui);
   actions.syncSpinner();
   actions.renderNow();
 }

@@ -1,4 +1,5 @@
 import type { Database } from 'bun:sqlite';
+import { randomUUID } from 'node:crypto';
 import {
   MAX_SESSION_NOTES,
   addTextPart,
@@ -7,6 +8,8 @@ import {
   putPart,
   settleParts,
   type MessagePart,
+  type MessageRecord,
+  type SessionEvent,
   type SessionNote,
   type WorkflowRunView,
 } from '@goodvibes/contracts';
@@ -77,6 +80,37 @@ export class TranscriptProjection {
       "SELECT id FROM messages WHERE session_id = ? AND role = 'assistant' AND INSTR(parts_json, ?) > 0",
     ).get(sessionId, `"runId":${JSON.stringify(run.runId)}`)?.id ?? this.currentReply(sessionId);
     if (messageId) this.put(messageId, { kind: 'workflow', run }, now);
+  }
+
+  /** The message to hold what `event` just started, when its session has no reply yet that could. */
+  replyToHold(event: SessionEvent, now: number): MessageRecord | undefined {
+    let sessionId: string | undefined;
+    let part: MessagePart;
+    if (event.type === 'session.created' && event.agent) {
+      sessionId = event.session.parentSessionId;
+      part = { kind: 'agent', sessionId: event.session.id };
+    } else if (event.type === 'workflow.updated') {
+      sessionId = event.sessionId;
+      part = { kind: 'workflow', run: event.run };
+    } else {
+      return undefined;
+    }
+    if (!sessionId || this.currentReply(sessionId)) return undefined;
+    // A workflow can go on after its session was deleted.
+    if (!this.db.query('SELECT 1 FROM sessions WHERE id = ?').get(sessionId)) return undefined;
+    const parentId = newestMessageId(this.db, sessionId);
+    return {
+      id: randomUUID(),
+      sessionId,
+      ...(parentId ? { parentId } : {}),
+      role: 'assistant',
+      content: '',
+      deliveryState: 'sent',
+      tools: [],
+      parts: [part],
+      createdAt: now,
+      updatedAt: now,
+    };
   }
 
   /** The turn is about to get its last content; `undefined` when it failed. */

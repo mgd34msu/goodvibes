@@ -1101,7 +1101,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       );
       let lastSeq = 0;
 
-      for (const entry of entries) {
+      const record = (entry: CommitEntry): void => {
         const eventId = randomUUID();
         const sessionId = entry.sessionId ?? inferSessionId(entry.event);
         const at = entry.at ?? now;
@@ -1126,7 +1126,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           ...(sessionId !== undefined ? { sessionId } : {}),
           event: entry.event,
         });
-      }
+        const message = this.transcript.replyToHold(entry.event, at);
+        if (message) record({ event: { type: 'message.upserted', message }, sessionId: message.sessionId, at });
+      };
+      for (const entry of entries) record(entry);
 
       inTxAfterProjections?.();
 

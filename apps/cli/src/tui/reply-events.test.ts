@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, setSystemTime, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,6 +29,8 @@ function scene(outputs: ReadonlyMap<string, string> = new Map()) {
   const events = new Set<(env: EventEnvelope) => void>();
   const states = new Set<(st: ClientRuntimeState) => void>();
   const opened: string[] = [];
+  type Send = (line: string, onSend: (content: string, messageId?: string) => void) => void;
+  let send: Send = () => {};
   const client: Pick<GoodVibesClient, 'getState' | 'subscribeEvents' | 'subscribeState' | 'loadSessionDetail' | 'call'> = {
     getState: () => state,
     subscribeEvents: (fn: (env: EventEnvelope) => void) => { events.add(fn); return () => events.delete(fn); },
@@ -40,6 +42,7 @@ function scene(outputs: ReadonlyMap<string, string> = new Map()) {
   };
   return {
     opened,
+    sendWith(fn: Send): void { send = fn; },
     emit(seconds: number, sessionId: string, event: EventEnvelope['event']): void {
       seq += 1;
       const env: EventEnvelope = { seq, eventId: `e${seq}`, ts: at(seconds), sessionId, event };
@@ -56,7 +59,7 @@ function scene(outputs: ReadonlyMap<string, string> = new Map()) {
         cwd: dir, dataDir: dir, cliVersion: '4.0.0-test', initialSession: session('main', 'Release'), initialAgentPaneOpen: false,
         initialThemeId: 'goodvibes-dark', initialModeOverride: undefined, noColor: false, quiet: true, verbose: false, toolCount: 1,
         initialHistory: [], commands, slashMap: buildSlashCommandMap(commands), getEffectiveTheme: (id) => resolveTuiTheme(id, {}),
-        executeLine: async () => {}, writeStdout: () => {}, getSize: () => ({ cols: 100, rows: 50 }), subscribeStdin: () => () => {},
+        executeLine: async (line, io) => send(line, io.onSend!), writeStdout: () => {}, getSize: () => ({ cols: 100, rows: 50 }), subscribeStdin: () => () => {},
         openFile: (path) => { opened.push(path); return true; },
         paletteProbeTimeoutMs: 1, onReadyController: (c) => { ctrl = c; },
       });
@@ -170,6 +173,51 @@ describe('Replies drawn from their messages', () => {
       '   ├─╯',
       '   ╰─            The release stopped at the tests.',
     ].join('\n'));
+    await s.open(async (_ctrl, rows) => { expect(rows()).toEqual(live); });
+  });
+
+  test('every message shows once, where the session has it, whether it was sent from here or from another device', async () => {
+    const s = scene();
+    const arrive = (seconds: number, id: string, content: string): void => {
+      s.emit(seconds, 'main', {
+        type: 'message.upserted',
+        message: { id, sessionId: 'main', role: 'user', content, deliveryState: 'sent', createdAt: at(seconds), updatedAt: at(seconds) },
+      });
+      s.emit(seconds, 'main', { type: 'turn.started', sessionId: 'main', turnId: `t-${id}`, driverId: 'native', userMessageId: id, assistantMessageId: `a-${id}` });
+    };
+    const answer = (seconds: number, id: string, content: string): void =>
+      s.emit(seconds, 'main', { type: 'turn.completed', sessionId: 'main', turnId: `t-${id}`, assistantMessageId: `a-${id}`, content });
+    let live: string[] = [];
+    await s.open(async (ctrl, rows) => {
+      s.sendWith((line, onSend) => {
+        onSend(line);
+        // A hook may change what was typed, and the message comes before the call that sent it returns.
+        if (line === 'Question one') arrive(1, 'u1', 'Question one, with care');
+        onSend(line, { 'Question one': 'u1', 'Question three': 'u3' }[line] ?? 'dropped');
+      });
+      ctrl.feedInput('Question one\r');
+      await settled();
+      // Waits its turn behind one sent from a phone just before. Two Enters at the same time would be a paste.
+      setSystemTime(Date.now() + 1000);
+      ctrl.feedInput('Question three\r');
+      await settled();
+      setSystemTime(Date.now() + 1000);
+      ctrl.feedInput('Question never sent\r');
+      await settled();
+      setSystemTime();
+      expect(rows().filter((r) => r.includes('Question'))).toHaveLength(3);
+      s.emit(4, 'main', { type: 'queue.deleted', sessionId: 'main', itemId: 'dropped' });
+      expect(rows().filter((r) => r.includes('Question'))).toHaveLength(2);
+      answer(5, 'u1', 'Answer one');
+      arrive(6, 'u2', 'Question two');
+      answer(7, 'u2', 'Answer two');
+      arrive(8, 'u3', 'Question three');
+      answer(9, 'u3', 'Answer three');
+      live = rows();
+    });
+    expect(live.flatMap((r) => /(?:Question|Answer) \w+/.exec(r) ?? [])).toEqual([
+      'Question one', 'Answer one', 'Question two', 'Answer two', 'Question three', 'Answer three',
+    ]);
     await s.open(async (_ctrl, rows) => { expect(rows()).toEqual(live); });
   });
 

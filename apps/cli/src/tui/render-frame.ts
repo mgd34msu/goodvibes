@@ -1,4 +1,5 @@
 import { inferRouteKindFromUrl } from '@goodvibes/client-runtime';
+import { holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { completeAtFileCandidates } from '../tui-helpers.ts';
@@ -127,7 +128,7 @@ export function getContextInspectorData(s: TuiSessionState): {
   readonly messages: readonly { readonly role: 'system' | 'user' | 'assistant' | 'tool'; readonly label: string; readonly tokens: number }[];
   readonly warnCompact: boolean;
 } {
-  const msgs = s.client.getState().messagesBySession[s.activeSessionId] ?? [];
+  const msgs = (s.client.getState().messagesBySession[s.activeSessionId] ?? []).filter((m) => !holdsOnlyStarted(m));
   const cur = getActiveSession(s);
   const contextWindow = cur.model?.includes('claude') ? 200_000 : cur.model?.includes('gemini') ? 1_000_000 : 128_000;
   const systemTokens = 1_200;
@@ -618,7 +619,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
     : transcriptRows;
 
   const effectivePermMode = s.activeModeOverride ?? st.permissionMode;
-  const sessionMsgs = st.messagesBySession[s.activeSessionId] ?? [];
+  const sessionMsgs = (st.messagesBySession[s.activeSessionId] ?? []).filter((m) => !holdsOnlyStarted(m));
   const estTokens = sessionMsgs.reduce((acc, m) => acc + Math.ceil(m.content.length / 4), 0);
   const contextPercent = sessionMsgs.length > 0 ? Math.min(100, Math.max(1, Math.round((estTokens / 200_000) * 100))) : undefined;
   const slashCompletions = getActiveSlashCompletions(s);

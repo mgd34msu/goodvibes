@@ -181,10 +181,7 @@ export class BrowserController {
     return { safe, cleanUrl, markedUrl };
   }
 
-  /**
-   * Pair every browser exposure with a matching non-empty `taintLedger.recordRead()` entry
-   * so `PolicyGate` step 2b per-field taint clearance never dead-ends on uncovered browser origins.
-   */
+  /** Lists the page as read and keeps its text, or its address when there is no text. */
   private recordBrowserExposure(sessionId: string, origin: string, text?: string): void {
     this.exposure?.record(sessionId, 'browser', origin);
     const nonEmptyText = text && text.trim().length > 0 ? text : origin;

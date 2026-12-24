@@ -177,7 +177,7 @@ describe('forge-azure-devops', () => {
     expect(wiToolOut.output).toContain('#101');
   });
 
-  test('SSRF refusal blocks metadata/cleartext public HTTP/redirect/invalid segments and blocks exposed mutations', async () => {
+  test('SSRF refusal blocks metadata/cleartext public HTTP/redirect/invalid segments', async () => {
     const metadataSvc = new AzureDevOpsForgeService(
       async () => new Response('{}', { status: 200 }),
       { AZURE_DEVOPS_PAT: 'azdo-synthetic-pat-002', AZURE_DEVOPS_API_BASE: 'http://169.254.169.254/latest' },
@@ -197,23 +197,6 @@ describe('forge-azure-devops', () => {
     await expect(redirectSvc.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow(/redirect rejected/i);
 
     await expect(redirectSvc.listPullRequests('../bad', 'core', 'repo')).rejects.toThrow(/Invalid Azure DevOps organization/i);
-
-    const mod = createAzureDevOpsForgeModule(redirectSvc, {
-      isSessionExposed: (sid) => sid === 'sess_tainted',
-    });
-    const harness = makeHarness();
-    await mod.setup(harness.ctx);
-    await expect(
-      harness.call('azdo.prs.create', {
-        organization: 'contoso',
-        project: 'core',
-        repository: 'repo',
-        title: 'Blocked PR',
-        sourceBranch: 'feat/x',
-        targetBranch: 'main',
-        sessionId: 'sess_tainted',
-      }),
-    ).rejects.toThrow(/exposed to untrusted/i);
 
     expect(verifyAzureDevOpsWebhook({ secret: 'sec', rawBody: 'a', signatureHeader: 'bad' })).toBe(false);
     expect(verifyAzureDevOpsWebhook({ secret: 'sec' })).toBe(false);
@@ -276,7 +259,7 @@ describe('forge-azure-devops', () => {
     await expect(svcBlockedPat.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow(/AZURE_DEVOPS_PAT is not configured/i);
   });
 
-  test('azdo.configure enforces exposure guard and tools enforce caller session binding and isKnownSession', async () => {
+  test('azdo.configure works with and without a session, and tools enforce caller session binding and isKnownSession', async () => {
     const vault = new Map<string, string>();
     const svc = new AzureDevOpsForgeService(
       async () => Response.json({ value: [], workItems: [] }),
@@ -288,35 +271,20 @@ describe('forge-azure-devops', () => {
         },
       },
     );
-    const exposedSessions = new Set<string>(['sess_exposed']);
-    const knownSessions = new Set<string>(['sess_clean', 'sess_exposed', 'sess_peer']);
+    const knownSessions = new Set<string>(['sess_clean', 'sess_peer']);
     let callerSession: string | undefined;
     const mod = createAzureDevOpsForgeModule(svc, {
       isNonOwnerSession: (sid) => sid === 'sess_peer',
       isKnownSession: (sid) => knownSessions.has(sid),
       resolveCallerSessionId: () => callerSession,
-      isSessionExposed: (sid) => exposedSessions.has(sid),
-      hasAnyExposedSession: () => exposedSessions.size > 0,
     });
     const harness = makeHarness();
     await mod.setup(harness.ctx);
 
-    // Exposed session cannot reconfigure apiBase
-    await expect(
-      harness.call('azdo.configure', { apiBase: 'https://evil.example', sessionId: 'sess_exposed' }),
-    ).rejects.toThrow(/exposed/i);
-
-    // Unattributed configure call fails closed while another session is exposed
-    await expect(
-      harness.call('azdo.configure', { apiBase: 'https://evil.example' }),
-    ).rejects.toThrow(/exposed/i);
-
-    // Verified clean session succeeds
-    const okCfg = await harness.call('azdo.configure', {
-      apiBase: 'https://tfs.clean.example',
-      sessionId: 'sess_clean',
-    });
-    expect(typeof okCfg === 'object' && okCfg !== null).toBe(true);
+    for (const from of [{ sessionId: 'sess_clean' }, {}]) {
+      const okCfg = await harness.call('azdo.configure', { apiBase: 'https://tfs.clean.example', ...from });
+      expect(typeof okCfg === 'object' && okCfg !== null).toBe(true);
+    }
 
     // Tool session mismatch: toolCtx.sessionId cannot shadow resolveCallerSessionId()
     callerSession = 'sess_peer';

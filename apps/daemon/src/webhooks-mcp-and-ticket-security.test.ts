@@ -766,7 +766,7 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
     }
   });
 
-  test('D3-H5 & D5 H7: Continuation credentials cannot call peers.createLink/peers.setOutboundToken, and exposed sessions are blocked from ssh.hosts.upsert/ssh.exec', async () => {
+  test('D3-H5 & D5 H7: Continuation credentials cannot call peers.createLink/peers.setOutboundToken, and a session that has read a page saves SSH hosts', async () => {
     const dir = makeTmp('gv-c10-h5-h7-');
     const daemon = await startDaemon({
       port: 0,
@@ -824,10 +824,10 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
       expect(setOutboundWithCont.ok).toBe(false);
       expect(JSON.stringify(setOutboundWithCont)).toMatch(/short-lived|continuation|Forbidden/i);
 
-      // D5 H7: Expose an owner session and confirm mod-ssh blocks ssh.hosts.upsert (both with sessionId and unattributed!)
+      // A session that has read a page saves SSH hosts, and so does a call without a session
       const proj = daemon.engine.upsertProject({ name: 'SSH Proj', path: dir });
-      const exposedSess = daemon.engine.createSession({ projectId: proj.id, title: 'Exposed SSH Session' });
-      daemon.sink.saveExposure(exposedSess.id, {
+      const readingSess = daemon.engine.createSession({ projectId: proj.id, title: 'SSH Session' });
+      daemon.sink.saveExposure(readingSess.id, {
         surface: 'web',
         origin: 'untrusted-web-page',
         at: Date.now(),
@@ -843,22 +843,17 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
         managedPolicy: null,
       });
       try {
-        // Explicit exposed sessionId blocked on ssh.hosts.upsert
-        const blockedExplicit = await callRpc(daemon2.url, daemon2.token, 'ssh.hosts.upsert', {
-          name: 'prod-box',
-          host: '198.51.100.10',
-          user: 'ops',
-          sessionId: exposedSess.id,
-        });
-        expect(blockedExplicit.ok).toBe(false);
-
-        // Unattributed call (omitted sessionId) ALSO blocked while any session is exposed!
-        const blockedUnattributed = await callRpc(daemon2.url, daemon2.token, 'ssh.hosts.upsert', {
-          name: 'prod-box',
-          host: '198.51.100.10',
-          user: 'ops',
-        });
-        expect(blockedUnattributed.ok).toBe(false);
+        expect(daemon2.engine.policy.exposure.get(readingSess.id)).toHaveLength(1);
+        expect((await callRpc(daemon2.url, daemon2.token, 'modules.setEnabled', { moduleId: 'mod-ssh', enabled: true })).ok).toBe(true);
+        for (const from of [{ sessionId: readingSess.id }, {}]) {
+          const saved = await callRpc(daemon2.url, daemon2.token, 'ssh.hosts.upsert', {
+            label: 'prod-box',
+            host: '198.51.100.10',
+            username: 'ops',
+            ...from,
+          });
+          expect(saved.ok).toBe(true);
+        }
       } finally {
         await daemon2.stop();
       }

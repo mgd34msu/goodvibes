@@ -817,26 +817,11 @@ export function createDefaultOptInCatalog(deps: {
   const isBrowserNeverRun = deps.isNeverRun
     ? (command: string): boolean => Boolean(deps.isNeverRun!(command))
     : undefined;
-  const effectiveExposure: ExposureTracker = new Proxy(deps.exposure, {
-    get(target, prop) {
-      if (prop === 'isExposed') {
-        return (sessionId: string): boolean =>
-          target.isExposed(sessionId) || Boolean(deps.isNonOwnerSession?.(sessionId));
-      }
-      if (prop === 'hasAnyExposed') {
-        return (): boolean =>
-          target.hasAnyExposed() || Boolean(deps.hasAnyNonOwnerSession?.());
-      }
-      const value: unknown = Reflect.get(target, prop, target);
-      if (typeof value === 'function') {
-        return (...args: unknown[]): unknown =>
-          Reflect.apply(value as (...fnArgs: unknown[]) => unknown, target, args);
-      }
-      return value;
-    },
-  });
+  // Labels saved memories and skill proposals as coming from outside. Only mod-payments also acts on it.
+  const holdsOutsideText = (sessionId: string): boolean =>
+    deps.exposure.isExposed(sessionId) || Boolean(deps.isNonOwnerSession?.(sessionId));
   const recordUntrustedModuleRead = (info: { readonly sessionId: string; readonly origin: string; readonly content: string }): void => {
-    effectiveExposure.record(info.sessionId, 'mcp', info.origin);
+    deps.exposure.record(info.sessionId, 'mcp', info.origin);
     deps.taintLedger?.recordRead(info.sessionId, 'mcp', info.origin, info.content);
   };
 
@@ -895,7 +880,7 @@ export function createDefaultOptInCatalog(deps: {
       return modMem.createMemoryModule(deps.db, {
         judgmentPort: deps.judgmentPort,
         isIdle: deps.isIdle,
-        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+        isSessionExposed: holdsOutsideText,
         isNonOwnerSession: deps.isNonOwnerSession,
         getSessionProjectId: deps.getSessionProjectId,
         onUntrustedRead: recordUntrustedModuleRead,
@@ -915,7 +900,6 @@ export function createDefaultOptInCatalog(deps: {
       }
       return modKnow.createKnowledgeModule(deps.db, {
         judgmentPort: deps.judgmentPort,
-        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
         getSessionProjectId: deps.getSessionProjectId,
         getCallerPrincipal: deps.getCallerPrincipal,
@@ -1048,7 +1032,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('mod-browser', async () => {
       const { BrowserController, createBrowserModule } = await import('@goodvibes/mod-browser');
       const cardFieldGuard = await getSharedCardRedactor();
-      return wrapModuleWithWarmSecrets(createBrowserModule(() => new BrowserController(effectiveExposure, fetch, {
+      return wrapModuleWithWarmSecrets(createBrowserModule(() => new BrowserController(deps.exposure, fetch, {
         secretResolver: browserSecretResolver,
         secretResolverAsync: resolveBrowserSecretAsync,
         secretValuesProvider: deps.getExtraSecrets,
@@ -1092,8 +1076,8 @@ export function createDefaultOptInCatalog(deps: {
         secretResolver: deps.secretResolver,
         getExtraSecrets: deps.getExtraSecrets,
         isNonOwnerSession: deps.isNonOwnerSession,
-        isSessionExposed: (sid: string) => effectiveExposure.isExposed(sid),
-        isSessionTainted: (sid: string) => effectiveExposure.isExposed(sid) || Boolean(deps.taintLedger?.hasSources(sid)),
+        isSessionExposed: holdsOutsideText,
+        isSessionTainted: (sid: string) => holdsOutsideText(sid) || Boolean(deps.taintLedger?.hasSources(sid)),
         isNonOwnerCaller: () => {
           const caller = requestPrincipalStorage.getStore();
           return Boolean(caller && caller.kind !== 'owner');
@@ -1133,8 +1117,6 @@ export function createDefaultOptInCatalog(deps: {
     entry('mod-templates', async () => {
       const { createTemplatesModule } = await import('@goodvibes/mod-templates');
       return createTemplatesModule(deps.db, {
-        exposure: effectiveExposure,
-        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
@@ -1167,7 +1149,7 @@ export function createDefaultOptInCatalog(deps: {
     // Personal Ops & Channels
     entry('mod-email', async () => {
       const { createEmailModule } = await import('@goodvibes/mod-email');
-      return wrapModuleWithWarmSecrets(createEmailModule(deps.db, effectiveExposure, undefined, {
+      return wrapModuleWithWarmSecrets(createEmailModule(deps.db, deps.exposure, undefined, {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
@@ -1177,7 +1159,6 @@ export function createDefaultOptInCatalog(deps: {
         env: process.env,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
-        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
@@ -1197,8 +1178,7 @@ export function createDefaultOptInCatalog(deps: {
         vaultSecretResolverAsync,
         secretStore: resolvedSecretPort,
         getExtraSecrets: deps.getExtraSecrets,
-        exposure: effectiveExposure,
-        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+        exposure: deps.exposure,
         taintLedger: deps.taintLedger,
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
@@ -1225,8 +1205,8 @@ export function createDefaultOptInCatalog(deps: {
       const { createPaymentsModule } = await import('@goodvibes/mod-payments');
       const redactor = await getSharedCardRedactor();
       return createPaymentsModule(deps.db, {
-        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-        hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+        isSessionExposed: holdsOutsideText,
+        hasAnyExposedSession: () => deps.exposure.hasAnyExposed() || Boolean(deps.hasAnyNonOwnerSession?.()),
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
@@ -1247,7 +1227,7 @@ export function createDefaultOptInCatalog(deps: {
       const { createHomeAssistantModule, HomeAssistantClient } = await import('@goodvibes/mod-homeassistant');
       return wrapModuleWithWarmSecrets(createHomeAssistantModule(
         () => new HomeAssistantClient(fetch, process.env, undefined, {
-          exposure: effectiveExposure,
+          exposure: deps.exposure,
           taintLedger: deps.taintLedger,
           getExtraSecrets: deps.getExtraSecrets,
           secretResolverAsync: resolveSecretAsync,
@@ -1258,18 +1238,14 @@ export function createDefaultOptInCatalog(deps: {
         }),
         {
           isNonOwnerSession: deps.isNonOwnerSession,
-          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
           isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId,
-          exposure: effectiveExposure,
         },
       ));
     }),
     entry('mod-bookmarks', async () => {
       const { createBookmarksModule } = await import('@goodvibes/mod-bookmarks');
       return createBookmarksModule(deps.db, {
-        exposure: effectiveExposure,
-        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
@@ -1279,8 +1255,6 @@ export function createDefaultOptInCatalog(deps: {
     entry('mod-checkins', async () => {
       const { createCheckinsModule } = await import('@goodvibes/mod-checkins');
       return createCheckinsModule(deps.db, {
-        exposure: effectiveExposure,
-        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
@@ -1292,8 +1266,6 @@ export function createDefaultOptInCatalog(deps: {
       return createOccasionsModule(deps.db, {
         getOwnerNames: () => activeOwnerProfile?.ownerNames() ?? [],
         getTimeZone: deps.getTimeZone,
-        exposure: effectiveExposure,
-        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
@@ -1307,7 +1279,7 @@ export function createDefaultOptInCatalog(deps: {
     }),
     entry('mod-channels', async () => {
       const { createChannelsModule } = await import('@goodvibes/mod-channels');
-      return wrapModuleWithWarmSecrets(createChannelsModule(deps.db, effectiveExposure, undefined, {
+      return wrapModuleWithWarmSecrets(createChannelsModule(deps.db, deps.exposure, undefined, {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
@@ -1326,7 +1298,6 @@ export function createDefaultOptInCatalog(deps: {
         ...(deps.isHomeAssistantDevicePaired ? { isHomeAssistantDevicePaired: deps.isHomeAssistantDevicePaired } : {}),
         ...(deps.getCallerPrincipal ? { getCallerPrincipal: deps.getCallerPrincipal } : {}),
         taintLedger: deps.taintLedger,
-        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
@@ -1344,8 +1315,6 @@ export function createDefaultOptInCatalog(deps: {
           deps.onOwnerProfileReady?.(store);
         },
         {
-          exposure: effectiveExposure,
-          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
           isNonOwnerSession: deps.isNonOwnerSession,
           isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId ?? (() => requestPrincipalStorage.getStore()?.sessionId),
@@ -1392,9 +1361,7 @@ export function createDefaultOptInCatalog(deps: {
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
-        exposure: effectiveExposure,
-        isSessionExposed: (sid: string) => effectiveExposure.isExposed(sid),
-        hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+        exposure: deps.exposure,
         taintLedger: deps.taintLedger,
       });
     }),
@@ -1607,7 +1574,6 @@ export function createDefaultOptInCatalog(deps: {
           isEffectivelyRevoked: modCluster.isEffectivelyRevoked,
           ClusterJobLeaseManager: modCluster.ClusterJobLeaseManager,
           computeEffectiveSessionPermissionMode: modCluster.computeEffectiveSessionPermissionMode,
-          emptyExposureState: modCluster.emptyExposureState,
           emptyTaintState: modCluster.emptyTaintState,
           getWorkerAuthToken: modCluster.getWorkerAuthToken,
           MemoryReplicationBridge: modCluster.MemoryReplicationBridge,
@@ -1745,9 +1711,7 @@ export function createDefaultOptInCatalog(deps: {
       return wrapModuleWithWarmSecrets(createGitLabForgeModule(
         new GitLabForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
         {
-          exposure: effectiveExposure,
-          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-          hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+          exposure: deps.exposure,
           taintLedger: deps.taintLedger,
           isNonOwnerSession: deps.isNonOwnerSession,
           isKnownSession: resolveEffectiveIsKnownSession(),
@@ -1760,9 +1724,7 @@ export function createDefaultOptInCatalog(deps: {
       return wrapModuleWithWarmSecrets(createForgejoModule(
         new ForgejoService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
         {
-          exposure: effectiveExposure,
-          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-          hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+          exposure: deps.exposure,
           taintLedger: deps.taintLedger,
           isNonOwnerSession: deps.isNonOwnerSession,
           isKnownSession: resolveEffectiveIsKnownSession(),
@@ -1775,9 +1737,7 @@ export function createDefaultOptInCatalog(deps: {
       return wrapModuleWithWarmSecrets(createBitbucketForgeModule(
         new BitbucketForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey, ...(resolvedSecretPort ? { secretStore: resolvedSecretPort } : {}) }),
         {
-          exposure: effectiveExposure,
-          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-          hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+          exposure: deps.exposure,
           taintLedger: deps.taintLedger,
           isNonOwnerSession: deps.isNonOwnerSession,
           isKnownSession: resolveEffectiveIsKnownSession(),
@@ -1790,9 +1750,7 @@ export function createDefaultOptInCatalog(deps: {
       return wrapModuleWithWarmSecrets(createAzureDevOpsForgeModule(
         new AzureDevOpsForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey, ...(resolvedSecretPort ? { secretStore: resolvedSecretPort } : {}) }),
         {
-          exposure: effectiveExposure,
-          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-          hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+          exposure: deps.exposure,
           taintLedger: deps.taintLedger,
           isNonOwnerSession: deps.isNonOwnerSession,
           isKnownSession: resolveEffectiveIsKnownSession(),
@@ -1805,9 +1763,7 @@ export function createDefaultOptInCatalog(deps: {
       return wrapModuleWithWarmSecrets(createLinearTrackerModule(
         new LinearTrackerService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
         {
-          exposure: effectiveExposure,
-          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-          hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+          exposure: deps.exposure,
           taintLedger: deps.taintLedger,
           isNonOwnerSession: deps.isNonOwnerSession,
           isKnownSession: resolveEffectiveIsKnownSession(),
@@ -1820,9 +1776,7 @@ export function createDefaultOptInCatalog(deps: {
       return wrapModuleWithWarmSecrets(createJiraTrackerModule(
         new JiraTrackerService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
         {
-          exposure: effectiveExposure,
-          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-          hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+          exposure: deps.exposure,
           taintLedger: deps.taintLedger,
           isNonOwnerSession: deps.isNonOwnerSession,
           isKnownSession: resolveEffectiveIsKnownSession(),
@@ -1869,7 +1823,7 @@ export function createDefaultOptInCatalog(deps: {
         isNonOwnerSession: deps.isNonOwnerSession,
         getSessionProjectId: deps.getSessionProjectId,
         screenUntrustedContent: deps.screenUntrustedContent,
-        exposure: effectiveExposure,
+        exposure: deps.exposure,
         taintLedger: deps.taintLedger,
         declaredSecrets: deps.getExtraSecrets,
         onReady: deps.onContractsReady,

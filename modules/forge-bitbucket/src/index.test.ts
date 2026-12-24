@@ -163,7 +163,7 @@ describe('forge-bitbucket', () => {
     expect(issueToolOut.output).toContain('#3');
   });
 
-  test('SSRF refusal blocks metadata/cleartext public HTTP/redirect/invalid slugs and blocks exposed mutations', async () => {
+  test('SSRF refusal blocks metadata/cleartext public HTTP/redirect/invalid slugs', async () => {
     const metadataSvc = new BitbucketForgeService(
       async () => new Response('{}', { status: 200 }),
       { BITBUCKET_TOKEN: 'bb-synthetic-token-002', BITBUCKET_API_BASE: 'http://169.254.169.254/latest' },
@@ -184,23 +184,6 @@ describe('forge-bitbucket', () => {
 
     // Path traversal in workspace/repoSlug rejected
     await expect(redirectSvc.listPullRequests('..', 'app')).rejects.toThrow(/Invalid Bitbucket workspace/i);
-
-    // Exposed session refused for PR creation
-    const mod = createBitbucketForgeModule(redirectSvc, {
-      isSessionExposed: (sid) => sid === 'sess_tainted',
-    });
-    const harness = makeHarness();
-    await mod.setup(harness.ctx);
-    await expect(
-      harness.call('bitbucket.prs.create', {
-        workspace: 'acme',
-        repoSlug: 'app',
-        title: 'Sneaky PR',
-        sourceBranch: 'feat/x',
-        targetBranch: 'main',
-        sessionId: 'sess_tainted',
-      }),
-    ).rejects.toThrow(/exposed to untrusted/i);
 
     // Direct helper signature edge cases
     expect(verifyBitbucketWebhookSignature('secret', 'body', 'sha1=abc')).toBe(false);
@@ -260,7 +243,7 @@ describe('forge-bitbucket', () => {
     await expect(svcBlockedToken.listPullRequests('acme', 'app')).rejects.toThrow(/BITBUCKET_TOKEN is not configured/i);
   });
 
-  test('bitbucket.configure enforces exposure guard and tools enforce caller session binding and isKnownSession', async () => {
+  test('bitbucket.configure works with and without a session, and tools enforce caller session binding and isKnownSession', async () => {
     const vault = new Map<string, string>();
     const svc = new BitbucketForgeService(
       async () => Response.json({ values: [] }),
@@ -272,35 +255,20 @@ describe('forge-bitbucket', () => {
         },
       },
     );
-    const exposedSessions = new Set<string>(['sess_exposed']);
-    const knownSessions = new Set<string>(['sess_clean', 'sess_exposed', 'sess_peer']);
+    const knownSessions = new Set<string>(['sess_clean', 'sess_peer']);
     let callerSession: string | undefined;
     const mod = createBitbucketForgeModule(svc, {
       isNonOwnerSession: (sid) => sid === 'sess_peer',
       isKnownSession: (sid) => knownSessions.has(sid),
       resolveCallerSessionId: () => callerSession,
-      isSessionExposed: (sid) => exposedSessions.has(sid),
-      hasAnyExposedSession: () => exposedSessions.size > 0,
     });
     const harness = makeHarness();
     await mod.setup(harness.ctx);
 
-    // Exposed session cannot reconfigure apiBase
-    await expect(
-      harness.call('bitbucket.configure', { apiBase: 'https://evil.example/2.0', sessionId: 'sess_exposed' }),
-    ).rejects.toThrow(/exposed/i);
-
-    // Unattributed configure call fails closed while another session is exposed
-    await expect(
-      harness.call('bitbucket.configure', { apiBase: 'https://evil.example/2.0' }),
-    ).rejects.toThrow(/exposed/i);
-
-    // Verified clean session succeeds
-    const okCfg = await harness.call('bitbucket.configure', {
-      apiBase: 'https://bb.clean.example/2.0',
-      sessionId: 'sess_clean',
-    });
-    expect(typeof okCfg === 'object' && okCfg !== null).toBe(true);
+    for (const from of [{ sessionId: 'sess_clean' }, {}]) {
+      const okCfg = await harness.call('bitbucket.configure', { apiBase: 'https://bb.clean.example/2.0', ...from });
+      expect(typeof okCfg === 'object' && okCfg !== null).toBe(true);
+    }
 
     // Tool session mismatch: toolCtx.sessionId cannot shadow resolveCallerSessionId()
     callerSession = 'sess_peer';

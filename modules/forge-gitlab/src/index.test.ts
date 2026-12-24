@@ -23,7 +23,7 @@ describe('forge-gitlab', () => {
     await expect(svc.listMergeRequests('group/../escape')).rejects.toThrow();
   });
 
-  test('read RPCs record exposure & taintLedger and mutation RPCs block exposed / unattributed sessions', async () => {
+  test('read RPCs record exposure & taintLedger, and a session that has read them creates merge requests like any other', async () => {
     const exposed = new Set<string>();
     const taintReads: Array<{ sessionId: string; surface: string; origin: string; text: string }> = [];
     let createCalls = 0;
@@ -46,11 +46,7 @@ describe('forge-gitlab', () => {
     );
 
     const mod = createGitLabForgeModule(svc, {
-      exposure: {
-        record: (sid) => { exposed.add(sid); },
-        isExposed: (sid) => exposed.has(sid),
-        hasAnyExposed: () => exposed.size > 0,
-      },
+      exposure: { record: (sid) => { exposed.add(sid); } },
       taintLedger: {
         recordRead: (sessionId, surface, origin, text) => { taintReads.push({ sessionId, surface, origin, text }); },
       },
@@ -62,16 +58,6 @@ describe('forge-gitlab', () => {
       },
     } as ModuleContext);
 
-    // Clean session can create MR before any exposure
-    await rpcs.get('gitlab.mrs.create')!({
-      projectPath: 'g/p',
-      sourceBranch: 'feat',
-      targetBranch: 'main',
-      title: 'Clean MR',
-      sessionId: 'sess-clean',
-    });
-    expect(createCalls).toBe(1);
-
     // All 3 read RPCs record exposure + taint
     await rpcs.get('gitlab.mrs.list')!({ projectPath: 'g/p', sessionId: 'sess-mrs' });
     await rpcs.get('gitlab.pipelines.list')!({ projectPath: 'g/p', sessionId: 'sess-pipes' });
@@ -81,21 +67,10 @@ describe('forge-gitlab', () => {
     expect(exposed.has('sess-issues')).toBe(true);
     expect(taintReads.map((t) => t.sessionId)).toEqual(['sess-mrs', 'sess-pipes', 'sess-issues']);
 
-    // Exposed session and unattributed call are refused on gitlab.mrs.create
-    await expect(rpcs.get('gitlab.mrs.create')!({
-      projectPath: 'g/p',
-      sourceBranch: 'feat',
-      targetBranch: 'main',
-      title: 'Injected MR',
-      sessionId: 'sess-mrs',
-    })).rejects.toThrow(/exposed/i);
-    await expect(rpcs.get('gitlab.mrs.create')!({
-      projectPath: 'g/p',
-      sourceBranch: 'feat',
-      targetBranch: 'main',
-      title: 'Unattributed MR',
-    })).rejects.toThrow(/unattributed/i);
-    expect(createCalls).toBe(1);
+    for (const from of [{ sessionId: 'sess-mrs' }, { sessionId: 'sess-clean' }, {}]) {
+      await rpcs.get('gitlab.mrs.create')!({ projectPath: 'g/p', sourceBranch: 'feat', targetBranch: 'main', title: 'New MR', ...from });
+    }
+    expect(createCalls).toBe(3);
   });
 
   test('passes full untruncated read summaries (>40,000 chars) to taintLedger.recordRead without pre-truncating at 32 KiB', async () => {
@@ -147,11 +122,7 @@ describe('forge-gitlab', () => {
       { GITLAB_TOKEN: ['glpat', 'tok', '123456'].join('-') },
     );
     const mod = createGitLabForgeModule(svc, {
-      exposure: {
-        record: (sid) => { exposed.add(sid); },
-        isExposed: (sid) => exposed.has(sid),
-        hasAnyExposed: () => exposed.size > 0,
-      },
+      exposure: { record: (sid) => { exposed.add(sid); } },
       taintLedger: {
         recordRead: (sessionId) => { taintReads.push({ sessionId }); },
       },
@@ -165,7 +136,7 @@ describe('forge-gitlab', () => {
       },
     } as ModuleContext);
 
-    // Forged sessionId cannot bypass exposure on create or pollute exposure/taint on read
+    // Forged sessionId is refused on create and cannot pollute exposure/taint on read
     await expect(
       rpcs.get('gitlab.mrs.create')!({ projectPath: 'g/p', sourceBranch: 'f', targetBranch: 'main', title: 'Hijack', sessionId: 'sess-forged' }),
     ).rejects.toThrow(/unknown or closed sessionId/i);

@@ -294,13 +294,9 @@ export class LinearTrackerService {
 export interface LinearTrackerModuleOptions {
   readonly exposure?: {
     record(sessionId: string, surface: string, origin: string): void;
-    isExposed?(sessionId: string): boolean;
-    hasAnyExposed?(): boolean;
   } | undefined;
   readonly taintLedger?: { recordRead(sessionId: string, surface: string, origin: string, text: string): unknown } | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
-  readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
-  readonly hasAnyExposedSession?: (() => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
 }
@@ -343,34 +339,6 @@ export function createLinearTrackerModule(
         }
         return effectiveSessionId;
       };
-      const assertNotExposed = (method: string, effectiveSessionId?: string): void => {
-        const normalized = effectiveSessionId?.trim() ?? '';
-        const checkSessionExposed =
-          options?.isSessionExposed
-          ?? (options?.exposure?.isExposed ? (sid: string) => options.exposure!.isExposed!(sid) : undefined);
-        const checkAnyExposed =
-          options?.hasAnyExposedSession
-          ?? (options?.exposure?.hasAnyExposed ? () => options.exposure!.hasAnyExposed!() : undefined);
-        if (normalized) {
-          if (checkSessionExposed?.(normalized)) {
-            throw new Error(
-              `Refused ${method}: session "${normalized}" has been exposed to untrusted external content; refusing external Linear mutation.`,
-            );
-          }
-          if (checkAnyExposed?.() && !isVerifiedSession(normalized)) {
-            throw new Error(
-              `Refused ${method}: unverified sessionId "${normalized}" cannot bypass active untrusted exposure.`,
-            );
-          }
-          if (options?.isKnownSession && !isVerifiedSession(normalized)) {
-            throw new Error(`Refused ${method}: unknown or closed sessionId "${normalized}".`);
-          }
-        } else if (checkSessionExposed?.('') || checkAnyExposed?.()) {
-          throw new Error(
-            `Refused ${method}: unattributed call while another session is exposed to untrusted external content; supply a clean sessionId.`,
-          );
-        }
-      };
       const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
         const sid = sessionId?.trim();
         if (!sid || !text) return;
@@ -411,8 +379,7 @@ export function createLinearTrackerModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          const sid = assertOwnerSession('linear.issues.create', p.sessionId);
-          assertNotExposed('linear.issues.create', sid);
+          assertOwnerSession('linear.issues.create', p.sessionId);
           return service.createIssue(p);
         },
       });
@@ -429,7 +396,6 @@ export function createLinearTrackerModule(
         }),
         handler: async (p) => {
           const sid = assertOwnerSession('linear.issues.update', p.sessionId);
-          assertNotExposed('linear.issues.update', sid);
           const updated = await service.updateIssue(p);
           const summary = `${updated.identifier} [${updated.state}] ${updated.title} ${updated.url}`.trim();
           recordRead(sid, `linear:issue:${updated.id || p.id}`, summary);

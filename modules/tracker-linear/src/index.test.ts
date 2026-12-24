@@ -23,7 +23,7 @@ describe('tracker-linear', () => {
     await expect(svc.createIssue({ teamId: 't1', title: 'Fail' })).rejects.toThrow(/\[REDACTED\]/);
   });
 
-  test('linear.issues.list records exposure/taint and create/update RPCs block exposed / unattributed sessions', async () => {
+  test('linear.issues.list records exposure/taint, and a session that has read them creates and updates issues like any other', async () => {
     const exposed = new Set<string>();
     const taintReads: Array<{ sessionId: string; surface: string; origin: string; text: string }> = [];
     let mutations = 0;
@@ -47,8 +47,6 @@ describe('tracker-linear', () => {
     const mod = createLinearTrackerModule(svc, {
       exposure: { record: (sid) => { exposed.add(sid); } },
       taintLedger: { recordRead: (sessionId, surface, origin, text) => { taintReads.push({ sessionId, surface, origin, text }); } },
-      isSessionExposed: (sid) => exposed.has(sid),
-      hasAnyExposedSession: () => exposed.size > 0,
     });
     const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
     await mod.setup({
@@ -57,18 +55,15 @@ describe('tracker-linear', () => {
       },
     } as ModuleContext);
 
-    await rpcs.get('linear.issues.create')!({ teamId: 't1', title: 'Clean', sessionId: 'sess-clean' });
-    expect(mutations).toBe(1);
-
     await rpcs.get('linear.issues.list')!({ teamKey: 'ENG', sessionId: 'sess-lin' });
     expect(exposed.has('sess-lin')).toBe(true);
     expect(taintReads).toHaveLength(1);
 
-    await expect(rpcs.get('linear.issues.create')!({ teamId: 't1', title: 'Bad', sessionId: 'sess-lin' })).rejects.toThrow(/exposed/i);
-    await expect(rpcs.get('linear.issues.update')!({ id: 'i1', title: 'Bad', sessionId: 'sess-lin' })).rejects.toThrow(/exposed/i);
-    await expect(rpcs.get('linear.issues.create')!({ teamId: 't1', title: 'Unattr' })).rejects.toThrow(/unattributed/i);
-    await expect(rpcs.get('linear.issues.update')!({ id: 'i1', title: 'Unattr' })).rejects.toThrow(/unattributed/i);
-    expect(mutations).toBe(1);
+    for (const from of [{ sessionId: 'sess-lin' }, { sessionId: 'sess-clean' }, {}]) {
+      await rpcs.get('linear.issues.create')!({ teamId: 't1', title: 'New', ...from });
+      await rpcs.get('linear.issues.update')!({ id: 'i1', title: 'Updated', ...from });
+    }
+    expect(mutations).toBe(6);
   });
 
   test('passes full untruncated issue summaries (>40,000 chars) to taintLedger.recordRead without pre-truncating at 32 KiB', async () => {
@@ -137,8 +132,6 @@ describe('tracker-linear', () => {
     const mod = createLinearTrackerModule(svc, {
       exposure: { record: (sid) => { exposed.add(sid); } },
       taintLedger: { recordRead: (sessionId, surface, origin, text) => { taintReads.push({ sessionId, surface, origin, text }); } },
-      isSessionExposed: (sid) => exposed.has(sid),
-      hasAnyExposedSession: () => exposed.size > 0,
     });
     const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
     await mod.setup({
@@ -200,11 +193,7 @@ describe('tracker-linear', () => {
     // F-2: forged/closed/mismatched sessionIds rejected on writes & reads without touching network or polluting ledgers
     fetchCalls = 0;
     const mod = createLinearTrackerModule(svc, {
-      exposure: {
-        record: (sid) => { exposed.add(sid); },
-        isExposed: (sid) => exposed.has(sid),
-        hasAnyExposed: () => exposed.size > 0,
-      },
+      exposure: { record: (sid) => { exposed.add(sid); } },
       taintLedger: {
         recordRead: (sessionId) => { taintReads.push({ sessionId }); },
       },

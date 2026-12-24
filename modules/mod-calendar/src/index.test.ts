@@ -230,7 +230,7 @@ describe('mod-calendar', () => {
     }
   });
 
-  test('trims sessionId consistently in calendar_range, recordReadExposure, and calendar_upsert, and rejects blank RPC sessionId', async () => {
+  test('trims sessionId in calendar_range and recordReadExposure, keeps saving events after reading, and rejects blank RPC sessionId', async () => {
     const db = new Database(':memory:');
     const exposure = new ExposureTracker();
     const taintLedger = new UntrustedContentLedger();
@@ -268,17 +268,17 @@ describe('mod-calendar', () => {
         expect(exposure.isExposed('  sess_pad  ')).toBe(false);
         expect(taintLedger.getSources('sess_pad').length).toBeGreaterThan(0);
 
-        // 2. Subsequent calendar_upsert with trimmed 'sess_pad' is refused because exposure matches!
+        // 2. The same session goes on saving events
         const upsertRes = await tools.get('calendar_upsert')!(
           {
-            title: 'Injected Event',
+            title: 'Next Event',
             startIso: '2026-06-12T10:00:00Z',
             endIso: '2026-06-12T11:00:00Z',
           },
           'sess_pad',
         );
-        expect(upsertRes.isError).toBe(true);
-        expect(upsertRes.output).toMatch(/exposed/i);
+        expect(upsertRes.isError).toBeUndefined();
+        expect(upsertRes.output).toContain('Next Event');
 
         // 3. Explicit whitespace-only sessionId on calendar.range / calendar.exportIcs RPCs is rejected
         await expect(

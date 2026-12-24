@@ -48,8 +48,6 @@ export type SshRunner = (
 
 export interface SshExposurePort {
   record(sessionId: string, source: string, detail?: string): void;
-  isExposed?(sessionId: string): boolean;
-  hasAnyExposed?(): boolean;
 }
 
 export interface SshTaintLedgerPort {
@@ -60,8 +58,6 @@ export interface SshServiceOptions {
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly exposure?: SshExposurePort | undefined;
-  readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
-  readonly hasAnyExposedSession?: (() => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
   readonly taintLedger?: SshTaintLedgerPort | undefined;
@@ -315,7 +311,7 @@ export class SshService {
     return false;
   }
 
-  private assertNotExposed(method: string, sessionId?: string): string | undefined {
+  private assertAllowed(method: string, sessionId?: string): string | undefined {
     const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
     if (sessionId !== undefined && !normalized) {
       throw new Error('sessionId cannot be empty or whitespace-only.');
@@ -327,22 +323,9 @@ export class SshService {
       );
     }
     const effectiveSessionId = normalized ?? callerSessionId;
-    const checkSessionExposed =
-      this.options?.isSessionExposed
-      ?? (this.options?.exposure?.isExposed ? (sid: string) => this.options!.exposure!.isExposed!(sid) : undefined);
-    const checkAnyExposed =
-      this.options?.hasAnyExposedSession
-      ?? (this.options?.exposure?.hasAnyExposed ? () => this.options!.exposure!.hasAnyExposed!() : undefined);
     if (effectiveSessionId) {
-      if (checkSessionExposed?.(effectiveSessionId) || this.options?.isNonOwnerSession?.(effectiveSessionId)) {
-        throw new Error(
-          `Refused ${method}: session "${effectiveSessionId}" has been exposed to untrusted external content; refusing SSH operation.`,
-        );
-      }
-      if (checkAnyExposed?.() && !this.isVerifiedSession(effectiveSessionId)) {
-        throw new Error(
-          `Refused ${method}: unverified sessionId "${effectiveSessionId}" cannot bypass active untrusted exposure.`,
-        );
+      if (this.options?.isNonOwnerSession?.(effectiveSessionId)) {
+        throw new Error(`Refused ${method}: non-owner session "${effectiveSessionId}" cannot perform SSH operation.`);
       }
       if (this.hasSessionVerifier() && !this.isVerifiedSession(effectiveSessionId)) {
         throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
@@ -352,16 +335,6 @@ export class SshService {
     if (this.options?.isNonOwnerSession?.('')) {
       throw new Error(
         `Refused ${method}: non-owner / peer-exposed session "(unattributed)" cannot perform SSH operation.`,
-      );
-    }
-    if (checkSessionExposed?.('')) {
-      throw new Error(
-        `Refused ${method}: unattributed call refused by exposed-session policy; supply a clean sessionId.`,
-      );
-    }
-    if (checkAnyExposed?.()) {
-      throw new Error(
-        `Refused ${method}: unattributed call while another session is exposed to untrusted external content; supply a clean sessionId.`,
       );
     }
     return undefined;
@@ -385,7 +358,7 @@ export class SshService {
     readonly sessionId?: string | undefined;
   }): SshHostProfile {
     this.assertNotDisposed();
-    this.assertNotExposed('ssh.hosts.upsert', input.sessionId);
+    this.assertAllowed('ssh.hosts.upsert', input.sessionId);
     const id = input.id?.trim() || `ssh_${randomUUID().slice(0, 10)}`;
     const label = redactLocalText(input.label.trim(), this.extraSecrets());
     if (!label) throw new Error('SSH host label cannot be empty');
@@ -438,7 +411,7 @@ export class SshService {
 
   deleteHost(id: string, sessionId?: string): boolean {
     this.assertNotDisposed();
-    this.assertNotExposed('ssh.hosts.delete', sessionId);
+    this.assertAllowed('ssh.hosts.delete', sessionId);
     return this.db.query('DELETE FROM mod_ssh_hosts WHERE id = ?').run(id).changes > 0;
   }
 
@@ -450,7 +423,7 @@ export class SshService {
     readonly sessionId?: string | undefined;
   }): Promise<SshExecResult> {
     this.assertNotDisposed();
-    const cleanSessionId = this.assertNotExposed('ssh.exec', input.sessionId);
+    const cleanSessionId = this.assertAllowed('ssh.exec', input.sessionId);
     const r = this.db.query<
       { id: string; host: string; port: number; username: string; identity_file: string | null },
       [string]

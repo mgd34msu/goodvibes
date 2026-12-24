@@ -19,7 +19,7 @@ import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-sock
 import { containsSensitivePaymentMaterial, DelegatedTelegramReviewQueue, DurableChannelOffsetStore, scrubLabeledPaymentMaterial, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
 import { normalizeWhatsAppPhone, NtfySubscriber, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature, WHATSAPP_WEBHOOK_MAX_AGE_MS, WHATSAPP_WEBHOOK_MAX_FUTURE_SKEW_MS } from './whatsapp-ntfy.ts';
 
-import { createExtendedConfigExposureGuard, isExtendedChannelKind, registerExtendedChannelRpcs, sendExtendedChannelMessage, validateExtendedChannelTarget, type ExtendedChannelKind, type IrcTransportFn } from './extended-adapters.ts';
+import { isExtendedChannelKind, registerExtendedChannelRpcs, sendExtendedChannelMessage, validateExtendedChannelTarget, type ExtendedChannelKind, type IrcTransportFn } from './extended-adapters.ts';
 export * from './discord-gateway.ts';
 export * from './dlq-health.ts';
 export * from './extended-adapters.ts';
@@ -362,7 +362,7 @@ export class ChannelManager {
       onTurn: async (turn) => {
         // When onHomeAssistantTurn bridges to a real daemon session, delegate exposure/taint
         // recording to that handler on the real session ID so synthetic ha_* conversation IDs
-        // never leak permanent orphan rows that latch exposure.hasAnyExposed().
+        // never leave permanent orphan rows.
         if (this.options?.onHomeAssistantTurn) {
           return this.options.onHomeAssistantTurn(turn);
         }
@@ -2308,8 +2308,6 @@ export function createChannelsModule(
     readonly onReady?: ((manager: ChannelManager | null) => void) | undefined;
     readonly taintLedger?: UntrustedContentLedger | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
-    readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
-    readonly hasAnyExposedSession?: (() => boolean) | undefined;
     readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
     readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
   },
@@ -2384,7 +2382,6 @@ export function createChannelsModule(
         }
         return effectiveSessionId;
       };
-      const assertNotExposedForConfig = createExtendedConfigExposureGuard({ isSessionExposed: options?.isSessionExposed, hasAnyExposedSession: options?.hasAnyExposedSession, exposure, isVerifiedSession: (sid) => getManager().isVerifiedSession(sid) });
       ctx.registerRpc({
         method: 'channels.upsertProfile',
         riskClass: 'admin',
@@ -2722,7 +2719,7 @@ export function createChannelsModule(
           };
         },
       });
-      registerExtendedChannelRpcs(ctx, { assertOwnerSession, assertNotExposed: assertNotExposedForConfig, secretStore: options?.secretStore, lookupSecretAsync: (k) => getManager().lookupSecretAsync(k) });
+      registerExtendedChannelRpcs(ctx, { assertOwnerSession, secretStore: options?.secretStore, lookupSecretAsync: (k) => getManager().lookupSecretAsync(k) });
       ctx.registerTool?.({
         name: 'channel_send',
         description: 'Send a message through an enabled GoodVibes messaging channel (Slack, Discord, Telegram, WhatsApp, ntfy, Home Assistant, Webhook, Matrix, Teams, Mattermost, IRC).',
@@ -2748,16 +2745,6 @@ export function createChannelsModule(
           if (sid && getManager().hasSessionVerifier() && !getManager().isVerifiedSession(sid)) {
             return {
               output: `Refused channel_send: unknown or closed sessionId "${sid}".`,
-              isError: true,
-            };
-          }
-          const exposed = Boolean(
-            options?.isSessionExposed?.(sid)
-            || (sid ? exposure?.isExposed(sid) : exposure?.hasAnyExposed()),
-          );
-          if (exposed) {
-            return {
-              output: 'Refused channel_send: session has been exposed to untrusted external content and cannot send messages on owner channels.',
               isError: true,
             };
           }

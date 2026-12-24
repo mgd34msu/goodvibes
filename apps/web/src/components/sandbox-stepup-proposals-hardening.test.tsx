@@ -463,14 +463,6 @@ function changeInput(el: MiniElement, value: string): void {
   }
 }
 
-function toggleCheckbox(el: MiniElement, checked: boolean): void {
-  el.checked = checked;
-  const onChange = getReactProps(el)['onChange'];
-  if (typeof onChange === 'function') {
-    onChange({ target: el, currentTarget: el });
-  }
-}
-
 function triggerLoad(el: MiniElement): void {
   const onLoad = getReactProps(el)['onLoad'];
   if (typeof onLoad === 'function') {
@@ -770,7 +762,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     await act(async () => { root.unmount(); });
   });
 
-  test('EcosystemOpsPanel gates exposed/tainted skill proposals using sourceExposed/sourceTainted and forwards/clears Kanban leaseToken on move', async () => {
+  test('EcosystemOpsPanel marks skill proposals with where they come from, promotes them, and forwards/clears Kanban leaseToken on move', async () => {
     const { rootEl } = installMiniDom();
     const notices: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];
     const client = new StepUpTestClient({
@@ -836,26 +828,16 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
 
     const promoteBtns = rootEl.querySelectorAll('button').filter((b) => b.textContent.includes('Promote'));
     expect(promoteBtns).toHaveLength(2);
-    expect(promoteBtns[0]?.disabled).toBe(true);
-    expect(promoteBtns[1]?.disabled).toBe(true);
-
-    const checkboxes = rootEl.querySelectorAll('input[type="checkbox"]');
-    expect(checkboxes).toHaveLength(2);
-    await act(async () => {
-      toggleCheckbox(checkboxes[0]!, true);
-      await flushMicrotasks();
-    });
-    expect(rootEl.querySelectorAll('button').filter((b) => b.textContent.includes('Promote'))[0]?.disabled).toBe(false);
+    expect(rootEl.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
 
     await act(async () => {
-      clickElement(rootEl.querySelectorAll('button').filter((b) => b.textContent.includes('Promote'))[0]!);
+      clickElement(promoteBtns[0]!);
       await flushMicrotasks();
     });
     const promoteCall = client.calls.find((c) => c.method === 'skills.promoteProposal');
     expect(promoteCall?.params).toEqual({
       proposalId: 'prop_exposed_tainted',
       approveAndEnable: true,
-      acknowledgeExposed: true,
     });
 
     // Switch to Kanban section, claim lease, move in_progress -> review (forwards leaseToken & cleans up), then move review -> done (no stale leaseToken)

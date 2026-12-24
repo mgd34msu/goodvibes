@@ -171,7 +171,7 @@ describe('mod-skills quarantined background auto-curator', () => {
     }
   });
 
-  test('exposed/tainted session proposals cannot auto-activate, block non-owner callers, and require explicit owner promotion', async () => {
+  test('proposals from a session that read outside text are marked, cannot auto-activate, block non-owner callers, and are promoted like any other', async () => {
     const db = new Database(':memory:');
     let callerIsNonOwner = false;
     try {
@@ -212,20 +212,11 @@ describe('mod-skills quarantined background auto-curator', () => {
       await expect(harness.call('skills.promoteProposal', { proposalId: prop.id })).rejects.toThrow(/owner/i);
       await expect(harness.call('skills.rejectProposal', { proposalId: prop.id })).rejects.toThrow(/owner/i);
 
-      // Owner attempting approveAndEnable on exposed proposal without acknowledgeExposed fails closed
+      // Explicit owner promotion succeeds and activates skill
       callerIsNonOwner = false;
-      await expect(
-        harness.call('skills.promoteProposal', {
-          proposalId: prop.id,
-          approveAndEnable: true,
-        }),
-      ).rejects.toThrow(/acknowledgeExposed/i);
-
-      // Explicit owner promotion with acknowledgeExposed succeeds and activates skill
       const promoted = await harness.call('skills.promoteProposal', {
         proposalId: prop.id,
         approveAndEnable: true,
-        acknowledgeExposed: true,
         reason: 'Manually audited by owner',
       }) as { proposal: SkillProposalRecord; skill: { id: string; reviewState: string; enabled: boolean } };
       expect(promoted.proposal.status).toBe('promoted');
@@ -297,11 +288,6 @@ describe('mod-skills quarantined background auto-curator', () => {
       expect(prop.sourceExposed).toBe(true);
       expect(prop.sourceTainted).toBe(true);
 
-      // Promotion without acknowledgeExposed must fail closed
-      await expect(
-        h2.call('skills.promoteProposal', { proposalId: prop.id, approveAndEnable: true }),
-      ).rejects.toThrow(/acknowledgeExposed/i);
-
       // If upsertSkill throws, transactional CAS rolls back so proposal remains 'proposed'
       const directCurator = new SkillAutoCurator(db);
       expect(() =>
@@ -310,7 +296,7 @@ describe('mod-skills quarantined background auto-curator', () => {
             upsertSkill: () => { throw new Error('simulated upsert failure'); },
             setGovernance: () => {},
           },
-          { proposalId: prop.id, approveAndEnable: true, acknowledgeExposed: true },
+          { proposalId: prop.id, approveAndEnable: true },
         ),
       ).toThrow(/simulated upsert failure/i);
       expect(directCurator.getProposal(prop.id)?.status).toBe('proposed');
@@ -319,14 +305,12 @@ describe('mod-skills quarantined background auto-curator', () => {
       const ok = await h2.call('skills.promoteProposal', {
         proposalId: prop.id,
         approveAndEnable: true,
-        acknowledgeExposed: true,
       }) as { proposal: SkillProposalRecord };
       expect(ok.proposal.status).toBe('promoted');
       await expect(
         h2.call('skills.promoteProposal', {
           proposalId: prop.id,
           approveAndEnable: true,
-          acknowledgeExposed: true,
         }),
       ).rejects.toThrow(/already "promoted"/i);
 

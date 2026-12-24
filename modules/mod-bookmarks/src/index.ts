@@ -4,14 +4,7 @@ import { z } from 'zod';
 import { defineModule, type GoodVibesModule, MOD_BOOKMARKS_DDL } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 
-export interface BookmarkExposurePort {
-  isExposed(sessionId: string): boolean;
-  hasAnyExposed(): boolean;
-}
-
 export interface BookmarkStoreOptions {
-  readonly exposure?: BookmarkExposurePort | undefined;
-  readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
@@ -1053,7 +1046,7 @@ export class BookmarkStore {
     return false;
   }
 
-  private assertNotExposed(sessionId?: string): void {
+  private assertWritable(sessionId?: string): void {
     const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
     if (sessionId !== undefined && !normalized) {
       throw new Error('sessionId cannot be empty or whitespace-only.');
@@ -1064,30 +1057,16 @@ export class BookmarkStore {
     }
     const effectiveSessionId = normalized ?? callerSessionId;
     if (effectiveSessionId) {
-      if (
-        this.options?.exposure?.isExposed(effectiveSessionId)
-        || this.options?.isSessionExposed?.(effectiveSessionId)
-        || this.options?.isNonOwnerSession?.(effectiveSessionId)
-      ) {
-        throw new Error(`Refused bookmark write from externally exposed or non-owner session "${effectiveSessionId}" (prompt-injection protection).`);
+      if (this.options?.isNonOwnerSession?.(effectiveSessionId)) {
+        throw new Error(`Refused bookmark write from non-owner session "${effectiveSessionId}" (prompt-injection protection).`);
       }
-      const hasSessionVerifier = this.hasSessionVerifier();
-      if (this.options?.exposure?.hasAnyExposed() && !this.isVerifiedSession(effectiveSessionId)) {
-        throw new Error(`Refused bookmark write: unverified sessionId "${effectiveSessionId}" cannot bypass active untrusted exposure.`);
-      }
-      if (hasSessionVerifier && !this.isVerifiedSession(effectiveSessionId)) {
+      if (this.hasSessionVerifier() && !this.isVerifiedSession(effectiveSessionId)) {
         throw new Error(`Refused bookmark write: unknown or closed sessionId "${effectiveSessionId}".`);
       }
       return;
     }
     if (this.options?.isNonOwnerSession?.('')) {
       throw new Error('Refused bookmark write without sessionId: non-owner / fail-closed session policy active.');
-    }
-    if (this.options?.isSessionExposed?.('')) {
-      throw new Error('Refused bookmark write without sessionId: exposed session policy active.');
-    }
-    if (this.options?.exposure?.hasAnyExposed()) {
-      throw new Error('Refused bookmark write without sessionId while an active session has untrusted exposure — specify a clean sessionId or clear exposure first.');
     }
   }
 
@@ -1113,7 +1092,7 @@ export class BookmarkStore {
     readonly tags?: readonly string[] | undefined;
     readonly sessionId?: string | undefined;
   }): BookmarkRecord {
-    this.assertNotExposed(input.sessionId);
+    this.assertWritable(input.sessionId);
     const extraSecrets = this.extraSecrets();
     const id = `bm_${randomUUID().slice(0, 10)}`;
     const url = sanitizeBookmarkUrl(input.url, extraSecrets);
@@ -1204,7 +1183,7 @@ export class BookmarkStore {
   }
 
   delete(id: string, sessionId?: string): boolean {
-    this.assertNotExposed(sessionId);
+    this.assertWritable(sessionId);
     return this.db.query('DELETE FROM mod_bookmarks WHERE id = ?').run(id).changes > 0;
   }
 }
@@ -1260,11 +1239,6 @@ export function createBookmarksModule(
           }
           const active = assertActive();
           if (active.hasSessionVerifier() && !active.isVerifiedSession(effectiveSessionId)) {
-            if (options?.exposure?.hasAnyExposed()) {
-              throw new Error(
-                `Refused ${method}: unverified sessionId "${effectiveSessionId}" (unknown or closed) cannot bypass active untrusted exposure.`,
-              );
-            }
             throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
           }
           return effectiveSessionId;

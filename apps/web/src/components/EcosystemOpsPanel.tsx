@@ -146,7 +146,6 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
 
   // Quarantined skill proposals state
   const [proposals, setProposals] = useState<SkillProposalView[]>([]);
-  const [ackExposedById, setAckExposedById] = useState<Record<string, boolean>>({});
   const [rejectReason, setRejectReason] = useState('');
 
   const hostGuard = useHostEpoch(client, undefined, () => {
@@ -156,7 +155,6 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
     setCards([]);
     setLeaseTokensByCard({});
     setProposals([]);
-    setAckExposedById({});
     setBbToken('');
     setBbWebhookSecret('');
     setAzPat('');
@@ -854,8 +852,6 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
           ) : proposals.map((prop) => {
             const isExposed = Boolean(prop.sourceExposed || prop.exposed);
             const isTainted = Boolean(prop.sourceTainted);
-            const isExposedOrTainted = isExposed || isTainted;
-            const ack = Boolean(ackExposedById[prop.id]);
             return (
               <div key={prop.id} className="gv-card" style={{ marginBottom: 6 }}>
                 <div className="gv-row-between">
@@ -884,39 +880,22 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                     {prop.description && <div style={{ fontSize: 12, marginTop: 2 }}>{prop.description}</div>}
                   </div>
                 </div>
-                {isExposedOrTainted && (
-                  <label className="gv-row" style={{ gap: 6, fontSize: 11, marginTop: 6 }}>
-                    <input
-                      type="checkbox"
-                      checked={ack}
-                      onChange={(e) => setAckExposedById((prev) => ({ ...prev, [prop.id]: e.target.checked }))}
-                    />
-                    Acknowledge exposed/tainted session provenance risk before promoting
-                  </label>
-                )}
                 <div className="gv-row" style={{ gap: 6, marginTop: 6 }}>
                   <button
                     type="button"
                     className="gv-btn gv-btn-accent"
-                    disabled={disabled || (isExposedOrTainted && !ack)}
+                    disabled={disabled}
                     onClick={async () => {
                       const res = await runRpc(
                         'skills.promoteProposal',
                         () => callWithStepUp('skills.promoteProposal', {
                           proposalId: prop.id,
                           approveAndEnable: true,
-                          ...(isExposedOrTainted ? { acknowledgeExposed: true } : {}),
                         }),
                         `Promoted skill proposal "${prop.name}"`,
                       );
                       if (res !== undefined && extractRpcFailure(res) === null) {
                         setProposals((prev) => prev.filter((item) => item.id !== prop.id));
-                        setAckExposedById((prev) => {
-                          if (!(prop.id in prev)) return prev;
-                          const next = { ...prev };
-                          delete next[prop.id];
-                          return next;
-                        });
                       }
                     }}
                   >
@@ -937,12 +916,6 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                       );
                       if (res !== undefined && extractRpcFailure(res) === null) {
                         setProposals((prev) => prev.filter((item) => item.id !== prop.id));
-                        setAckExposedById((prev) => {
-                          if (!(prop.id in prev)) return prev;
-                          const next = { ...prev };
-                          delete next[prop.id];
-                          return next;
-                        });
                       }
                     }}
                   >

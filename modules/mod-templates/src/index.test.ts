@@ -81,28 +81,23 @@ describe('mod-templates', () => {
     }
   });
 
-  test('redacts custom getExtraSecrets values and refuses forged/mismatched sessionIds under active exposure', () => {
+  test('redacts custom getExtraSecrets values and refuses forged/mismatched sessionIds', () => {
     const db = new Database(':memory:');
     const customSecret = 'corp_opaque_template_secret_9876543210';
-    const exposed = new Set<string>(['sess-exposed']);
     let callerSid: string | undefined;
     try {
       const store = new TemplateStore(db, {
         getExtraSecrets: () => [customSecret],
-        exposure: {
-          isExposed: (sid) => exposed.has(sid),
-          hasAnyExposed: () => exposed.size > 0,
-        },
-        isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-exposed',
+        isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-other',
         resolveCallerSessionId: () => callerSid,
       });
 
-      // Forged unknown sessionId cannot bypass active exposure
+      // Forged unknown sessionId is refused
       expect(() =>
         store.save({ name: 'hijack', body: 'injected', sessionId: 'sess-forged-clean' }),
-      ).toThrow(/unverified sessionId/i);
+      ).toThrow(/unknown or closed sessionId/i);
 
-      // Verified clean session succeeds and redacts custom vault secrets from name and body
+      // Verified session succeeds and redacts custom vault secrets from name and body
       const saved = store.save({
         name: `deploy-${customSecret}`,
         body: `Use token ${customSecret} carefully`,
@@ -113,13 +108,11 @@ describe('mod-templates', () => {
       expect(saved.body).toContain('[REDACTED]');
 
       // Caller-bound sessionId mismatch is refused
-      callerSid = 'sess-exposed';
+      callerSid = 'sess-other';
       expect(() =>
         store.delete(saved.id, { sessionId: 'sess-clean' }),
       ).toThrow(/does not match caller session/i);
-      expect(() =>
-        store.delete(saved.id),
-      ).toThrow(/exposed/i);
+      expect(store.delete(saved.id)).toBe(true);
     } finally {
       db.close();
     }

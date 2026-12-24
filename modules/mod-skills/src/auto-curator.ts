@@ -344,7 +344,6 @@ export class SkillAutoCurator {
       readonly name?: string | undefined;
       readonly description?: string | undefined;
       readonly approveAndEnable?: boolean | undefined;
-      readonly acknowledgeExposed?: boolean | undefined;
       readonly reason?: string | undefined;
     },
   ): { readonly proposal: SkillProposalRecord; readonly skill: { readonly id: string; readonly name: string; readonly reviewState: string; readonly enabled: boolean } } {
@@ -365,11 +364,6 @@ export class SkillAutoCurator {
         }
         if (existing.status !== 'proposed') {
           throw new Error(`Skill proposal "${input.proposalId}" is already "${existing.status}" and cannot be promoted.`);
-        }
-        if ((existing.sourceExposed || existing.sourceTainted) && wantApproved && !input.acknowledgeExposed) {
-          throw new Error(
-            `Skill proposal "${input.proposalId}" originated from an exposed/tainted session; pass acknowledgeExposed: true to explicitly approve and enable.`,
-          );
         }
 
         const finalName = scrubSkillProposalText((input.name ?? existing.name).trim(), extraSecrets).trim();
@@ -423,11 +417,6 @@ export class SkillAutoCurator {
     }
     if (existing.status !== 'proposed') {
       throw new Error(`Skill proposal "${input.proposalId}" is already "${existing.status}" and cannot be promoted.`);
-    }
-    if ((existing.sourceExposed || existing.sourceTainted) && wantApproved && !input.acknowledgeExposed) {
-      throw new Error(
-        `Skill proposal "${input.proposalId}" originated from an exposed/tainted session; pass acknowledgeExposed: true to explicitly approve and enable.`,
-      );
     }
 
     const finalName = scrubSkillProposalText((input.name ?? existing.name).trim(), extraSecrets).trim();
@@ -575,7 +564,6 @@ export function wireSkillAutoCurator(
       name: z.string().trim().min(1).max(MAX_PROPOSAL_NAME_CHARS).optional(),
       description: z.string().max(MAX_PROPOSAL_DESC_CHARS).optional(),
       approveAndEnable: z.boolean().optional(),
-      acknowledgeExposed: z.boolean().optional(),
       reason: z.string().max(500).optional(),
     }),
     handler: async (p) => {

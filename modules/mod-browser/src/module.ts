@@ -431,7 +431,7 @@ export function createBrowserModule(
       });
       ctx.registerTool?.({
         name: 'browser_snapshot',
-        description: 'Capture a scrubbed, ref-indexed DOM/accessibility control list (`e1`, `e2`, ...) for an open browser page.',
+        description: 'Read an open browser page as it is now: its controls with their refs (`e1`, `e2`, ...) and its text. Take a new one after the page changed.',
         riskClass: 'read',
         inputSchema: z.object({ pageId: z.string().min(1) }),
         activityLabel: (i) => `Snapshotting controls on ${(i as { pageId?: string }).pageId ?? 'page'}`,
@@ -446,8 +446,9 @@ export function createBrowserModule(
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
           const snap = await resolved.ctrl.snapshotControls(p.pageId, resolved.sessionId);
           const lines = snap.controls.map((c) => `${c.ref} [${c.role}${c.submits ? ',submit' : ''}${c.sensitive ? ',sensitive' : ''}] ${c.name || c.selector}`);
+          const text = resolved.ctrl.isSecretContained(p.pageId) ? '[REDACTED_LIVE_SECRET_PAGE]' : snap.textExcerpt.trim();
           return {
-            output: `# ${snap.title}\nURL: ${snap.url}\n\nControls (${snap.controls.length}):\n${lines.join('\n') || '(none)'}`,
+            output: `# ${snap.title}\nURL: ${snap.url}\n\nControls (${snap.controls.length}):\n${lines.join('\n') || '(none)'}\n\nText:\n${text || '(none)'}`,
             detail: `${snap.controls.length} controls`,
           };
         },

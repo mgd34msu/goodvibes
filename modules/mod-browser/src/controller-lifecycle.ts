@@ -1032,13 +1032,21 @@ export async function tryOpenViaCdpImpl(
         resolveNavWait = null;
         fn?.();
       };
+      let documentParsed = false;
+      let resolveParsedWait: (() => void) | null = null;
+      const markDocumentParsed = (): void => {
+        documentParsed = true;
+        resolveParsedWait?.();
+      };
       const offLoad = activeCdp.onEvent('Page.loadEventFired', (_params, cdpSessionId) => {
         if (cdpSessionId !== primarySessionId || !navStarted) return;
         markNavSettled();
+        markDocumentParsed();
       });
       const offDom = activeCdp.onEvent('Page.domContentEventFired', (_params, cdpSessionId) => {
         if (cdpSessionId !== primarySessionId || !navStarted) return;
         markNavSettled();
+        markDocumentParsed();
       });
       const offFrame = activeCdp.onEvent('Page.frameNavigated', (params, cdpSessionId) => {
         if (cdpSessionId !== primarySessionId || !navStarted) return;
@@ -1051,7 +1059,7 @@ export async function tryOpenViaCdpImpl(
         markNavSettled();
       });
 
-      let parsedVal: { title?: string; text?: string; href?: string };
+      let parsedVal: { title?: string; text?: string; href?: string; loading?: boolean };
       let authoritativeHref: string | undefined;
       try {
         navStarted = true;
@@ -1065,14 +1073,15 @@ export async function tryOpenViaCdpImpl(
         targetFrameId = typeof navRes['frameId'] === 'string' ? navRes['frameId'] : undefined;
         rememberOwnedFrameId(targetFrameId);
 
-        const readPageDoc = async (): Promise<{ title?: string; text?: string; href?: string; frameUrl?: string | undefined }> => {
+        const readPageDoc = async (): Promise<{ title?: string; text?: string; href?: string; loading?: boolean; frameUrl?: string | undefined }> => {
+          documentParsed = false;
           const { evalRes, frameUrl } = await host.evaluateInIsolatedWorld(
             activeCdp,
-            'JSON.stringify({ title: document.title || "", text: (document.body ? document.body.innerText : "").slice(0, 33792), href: location.href })',
+            'JSON.stringify({ title: document.title || "", text: (document.body ? document.body.innerText : "").slice(0, 33792), href: location.href, loading: document.readyState === "loading" })',
             { knownFrameId: targetFrameId },
           );
           const valStr = ((evalRes['result'] as { value?: unknown } | undefined)?.value ?? '{}') as string;
-          const doc = JSON.parse(valStr) as { title?: string; text?: string; href?: string };
+          const doc = JSON.parse(valStr) as { title?: string; text?: string; href?: string; loading?: boolean };
           return { ...doc, ...(frameUrl !== undefined ? { frameUrl } : {}) };
         };
 
@@ -1106,6 +1115,24 @@ export async function tryOpenViaCdpImpl(
             parsedVal = secondDoc;
             authoritativeHref = secondDoc.frameUrl;
           }
+        }
+        if (parsedVal.loading) {
+          // The document has only begun to arrive: read its text once all of it is there.
+          await new Promise<void>((resolve) => {
+            if (documentParsed) {
+              resolve();
+              return;
+            }
+            const timer = setTimeout(resolve, 5_000);
+            unrefTimer(timer);
+            resolveParsedWait = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+          });
+          const wholeDoc = await readPageDoc();
+          parsedVal = wholeDoc;
+          authoritativeHref = wholeDoc.frameUrl;
         }
       } finally {
         offLoad();

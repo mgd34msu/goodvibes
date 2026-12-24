@@ -1931,9 +1931,12 @@ export class MemoryStore {
             `Cannot merge consolidation proposal "${proposalId}": referenced memory record no longer exists`,
           );
         }
-        const mergedContent = primary.content.includes(secondary.content)
-          ? primary.content
-          : `${primary.content}\n\n${secondary.content}`;
+        // The merged memory has the title of the first; the title of the second stays in the text
+        const mergedContent = [
+          primary.content,
+          ...(secondary.title.toLowerCase() === primary.title.toLowerCase() ? [] : [secondary.title]),
+          ...(primary.content.includes(secondary.content) ? [] : [secondary.content]),
+        ].join('\n\n');
         const storedLength = redactLocalText(mergedContent.trim(), this.getExtraSecrets?.()).length;
         if (storedLength > MAX_MEMORY_CONTENT_CHARS) {
           throw new Error(

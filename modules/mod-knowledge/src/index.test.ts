@@ -51,6 +51,16 @@ describe('mod-knowledge', () => {
       expect(store.consolidate('trips')).toEqual({ merged: 1, tooLong: 1 });
       const bodies = [a, b, c].map((id) => store.getNode(id!)?.node.body ?? '').join('\n');
       for (const text of ['end of a', 'end of b', 'short']) expect(bodies).toContain(text);
+
+      // Where each note is from is kept too, also when both say the same or their sources leave no room
+      const notes = (space: string, body: string) => ['a', 'b'].map((slug) =>
+        store.upsertNode({ space, slug, title: 'Trip', body, sourceUri: `https://example.com/${slug}` }).id);
+      const combined = notes('same', 'the plan').map((id) => store.getNode(id)?.node);
+      expect(store.consolidate('same')).toEqual({ merged: 1, tooLong: 0 });
+      const left = combined.map((note) => store.getNode(note!.id)?.node).find((note) => note !== undefined)!;
+      for (const { sourceUri } of combined as Array<{ sourceUri: string }>) expect(`${left.sourceUri} ${left.body}`).toContain(sourceUri);
+      notes('full', 'x'.repeat(65_530));
+      expect(store.consolidate('full')).toEqual({ merged: 0, tooLong: 1 });
     } finally {
       db.close();
     }

@@ -248,6 +248,14 @@ function titleKey(title: string): string {
   return title.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
+/** The text of two notes in one. A note has room for one source, so the source of the second is written under its text. */
+function combinedText(kept: KnowledgeNode, second: KnowledgeNode): string {
+  const added = kept.body.includes(second.body) ? '' : second.body;
+  const text = added ? `${kept.body}\n\n---\n${added}` : kept.body;
+  const source = second.sourceUri;
+  return !source || source === kept.sourceUri || (added || kept.body).split(/\s+/).includes(source) ? text : `${text}\n\nSource: ${source}`;
+}
+
 function normalizeAlias(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
@@ -1767,8 +1775,7 @@ export class KnowledgeGraphStore {
         let into = -1;
         let combinedBody = '';
         for (let i = 0; i < kept.length && into < 0; i += 1) {
-          const { body } = kept[i]!;
-          combinedBody = body.includes(n.body) ? body : `${body}\n\n---\n${n.body}`;
+          combinedBody = combinedText(kept[i]!, n);
           if (combinedBody.length > MAX_KNOWLEDGE_BODY_CHARS) continue;
           // What is stored is the text with secrets hidden, and that can be longer
           combinedBody = redactLocalText(combinedBody, extraSecrets);

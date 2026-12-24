@@ -63,6 +63,13 @@ describe('mod-memory', () => {
       expect(() => store.decideProposal(proposal.id, 'merge')).toThrow(/too long to merge/i);
       expect(store.list().map((m) => m.content)).toEqual(expect.arrayContaining(long));
       expect(store.decideProposal(proposal.id, 'keep').status).toBe('kept');
+
+      // Two titles for one text are both kept
+      for (const title of ['Garage door code', 'Alarm of the garage']) store.save({ title, content: 'It is on the note in the drawer' });
+      const twoTitles = store.consolidate().proposals.find((p) => p.secondaryId !== undefined)!;
+      expect(store.decideProposal(twoTitles.id, 'merge').status).toBe('merged');
+      const merged = store.get(twoTitles.primaryId)!;
+      for (const text of ['Garage door code', 'Alarm of the garage', 'in the drawer']) expect(`${merged.title}\n${merged.content}`).toContain(text);
     } finally {
       db.close();
     }

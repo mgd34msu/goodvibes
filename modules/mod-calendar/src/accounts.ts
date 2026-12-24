@@ -866,8 +866,9 @@ export class CalendarAccountRegistry {
     });
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
-    if (!resp.ok && resp.status !== 404) throw new Error(`Google Calendar delete failed: HTTP ${resp.status}`);
-    return { deleted: resp.status !== 404 };
+    const alreadyGone = resp.status === 404 || resp.status === 410;
+    if (!resp.ok && !alreadyGone) throw new Error(`Google Calendar delete failed: HTTP ${resp.status}`);
+    return { deleted: !alreadyGone };
   }
 
   /** Fetch Microsoft Graph calendar events (`/v1.0/me/events`). */
@@ -1062,8 +1063,9 @@ export class CalendarAccountRegistry {
     );
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
-    if (!resp.ok && resp.status !== 404) throw new Error(`Microsoft Graph delete failed: HTTP ${resp.status}`);
-    return { deleted: resp.status !== 404 };
+    const alreadyGone = resp.status === 404 || resp.status === 410;
+    if (!resp.ok && !alreadyGone) throw new Error(`Microsoft Graph delete failed: HTTP ${resp.status}`);
+    return { deleted: !alreadyGone };
   }
 
   /**

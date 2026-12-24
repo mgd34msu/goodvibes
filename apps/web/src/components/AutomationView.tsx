@@ -106,6 +106,10 @@ interface CiCheckView {
   readonly detailsUrl?: string;
 }
 
+/** Not a possible grant id: stands for a trigger whose command was changed or revoked. */
+const STALE_GRANT = '(none)';
+const commandLine = (grant: { readonly command: string; readonly args?: readonly string[] }): string => [grant.command, ...(grant.args ?? [])].join(' ');
+
 const MAX_ENDED_CI_WATCHES = 10;
 const MAX_SHOWN_CI_CHECKS = 20;
 
@@ -166,8 +170,10 @@ export function AutomationView(props: {
   const [scheduleRunFilterId, setScheduleRunFilterId] = useState('');
 
   // Triggers & Action Grants
-  const [triggers, setTriggers] = useState<Array<{ id: string; name: string; projectId?: string; eventType: string; contains?: string; actionPrompt: string }>>([]);
-  const [triggerGrants, setTriggerGrants] = useState<Array<{ id: string; description: string; command: string; args?: readonly string[]; cwd?: string; confirmedBy: string; revokedAt?: number }>>([]);
+  const [triggers, setTriggers] = useState<Array<{ id: string; name: string; projectId?: string; eventType: string; contains?: string; actionPrompt: string; grantId?: string; grantDigest?: string }>>([]);
+  const [triggerGrants, setTriggerGrants] = useState<Array<{ id: string; description: string; command: string; args?: readonly string[]; cwd?: string; confirmedBy: string; digest: string; revokedAt?: number }>>([]);
+  const [trGrantId, setTrGrantId] = useState('');
+  const trGrant = triggerGrants.find((g) => g.id === trGrantId);
   const [trName, setTrName] = useState('');
   const [trEvent, setTrEvent] = useState('turn.failed');
   const [trContains, setTrContains] = useState('');
@@ -944,21 +950,29 @@ export function AutomationView(props: {
                   <option value="checkpoint.created">checkpoint.created</option>
                 </select>
                 <input className="gv-input" placeholder="Optional payload substring match..." value={trContains} onChange={(e) => setTrContains(e.target.value)} />
-                <textarea className="gv-input" rows={2} placeholder="Action prompt when triggered..." value={trPrompt} onChange={(e) => setTrPrompt(e.target.value)} />
+                {triggerGrants.length > 0 && (
+                  <select className="gv-select" aria-label="What the trigger does" value={trGrant?.id ?? ''} onChange={(e) => setTrGrantId(e.target.value)}>
+                    <option value="">Send a prompt</option>
+                    {triggerGrants.map((g) => <option key={g.id} value={g.id}>Run {g.id}: {commandLine(g)}</option>)}
+                  </select>
+                )}
+                {!trGrant && <textarea className="gv-input" rows={2} placeholder="Action prompt when triggered..." value={trPrompt} onChange={(e) => setTrPrompt(e.target.value)} />}
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!trName.trim() || !trPrompt.trim()}
+                  disabled={!trName.trim() || (!trGrant && !trPrompt.trim())}
                   onClick={() => void runGuardedMutation(
                     (c) => c.call('triggers.create', {
                       name: trName.trim(),
                       ...madeHere,
                       eventType: trEvent,
                       ...(trContains.trim() ? { contains: trContains.trim() } : {}),
-                      actionPrompt: trPrompt.trim(),
+                      ...(trGrant
+                        ? { actionPrompt: trPrompt.trim() || trGrant.description, grantId: trGrant.id, grantDigest: trGrant.digest }
+                        : { actionPrompt: trPrompt.trim() }),
                     }),
                     async () => {
-                      setTrName(''); setTrContains(''); setTrPrompt('');
+                      setTrName(''); setTrContains(''); setTrPrompt(''); setTrGrantId('');
                       await loadTab();
                       onNotify('Created event trigger', 'success');
                     },
@@ -969,12 +983,40 @@ export function AutomationView(props: {
               </div>
               <div className="gv-card">
                 <strong>Active Triggers ({triggers.length})</strong>
-                {triggers.map((t) => (
+                {triggers.map((t) => {
+                  const grant = t.grantId ? triggerGrants.find((g) => g.id === t.grantId) : undefined;
+                  const isRunnable = grant !== undefined && grant.digest === t.grantDigest;
+                  return (
                   <div key={t.id} className="gv-row-between">
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       <strong>{t.name}</strong> · <code>{t.eventType}</code>
                       <ProjectTag projects={state.projects} projectId={t.projectId} otherwise="runs in the project of the event" />
-                      <div className="gv-muted" style={{ fontSize: 12 }}>{t.actionPrompt}</div>
+                      <div className="gv-muted" style={{ fontSize: 12 }}>
+                        {!t.grantId ? t.actionPrompt : isRunnable ? <>Runs <code>{commandLine(grant)}</code></> : `Runs nothing: the command of ${t.grantId} was ${grant ? 'changed' : 'revoked'}.`}
+                      </div>
+                      {(triggerGrants.length > 0 || t.grantId) && (
+                        <select
+                          className="gv-select"
+                          aria-label={`What trigger ${t.name} does`}
+                          disabled={busyAction !== null}
+                          value={!t.grantId ? '' : isRunnable ? t.grantId : STALE_GRANT}
+                          onChange={(e) => {
+                            const next = e.target.value;
+                            void runGuardedMutation(
+                              (c) => c.call('triggers.setGrant', { id: t.id, grantId: next || null }),
+                              async () => {
+                                await loadTab('triggers');
+                                onNotify(next ? `${t.name} now runs ${next}` : `${t.name} now sends its prompt`, 'success');
+                              },
+                              `trigger-grant:${t.id}`,
+                            );
+                          }}
+                        >
+                          {t.grantId && !isRunnable && <option value={STALE_GRANT} disabled>Nothing</option>}
+                          <option value="">Send its prompt</option>
+                          {triggerGrants.map((g) => <option key={g.id} value={g.id}>Run {g.id}</option>)}
+                        </select>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -991,7 +1033,8 @@ export function AutomationView(props: {
                       <Trash2 size={13} />
                     </button>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
             <div className="gv-dest-grid" data-testid="trigger-grants-panel">
@@ -1009,7 +1052,7 @@ export function AutomationView(props: {
                   <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Trigger grant command" placeholder="Command binary (e.g. bun)" value={grantCmd} onChange={(e) => setGrantCmd(e.target.value)} />
                   <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Trigger grant args" placeholder="Args (space-separated, optional)" value={grantArgs} onChange={(e) => setGrantArgs(e.target.value)} />
                 </div>
-                <input className="gv-input gv-mono" aria-label="Trigger grant working directory" placeholder="Working directory (optional, defaults to active cwd)" value={grantCwd} onChange={(e) => setGrantCwd(e.target.value)} />
+                <input className="gv-input gv-mono" aria-label="Trigger grant working directory" placeholder="Working directory (optional, else the trigger's project)" value={grantCwd} onChange={(e) => setGrantCwd(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"

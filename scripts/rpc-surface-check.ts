@@ -661,6 +661,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'triggers.grants.register': 'agent',
   'triggers.grants.revoke': 'agent',
   'triggers.list': 'ui',
+  'triggers.setGrant': 'ui',
   'triggers.stream.create': 'agent',
   'triggers.stream.flush': 'agent',
   'triggers.stream.push': 'agent',

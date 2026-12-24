@@ -1877,7 +1877,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     }
   });
 
-  test('regressions: post-dispose guards across TriggerEngine & 12 RPCs, startup pending firing recovery, and 1-hour window preservation during firing prune', async () => {
+  test('regressions: post-dispose guards across TriggerEngine & its RPCs, startup pending firing recovery, and 1-hour window preservation during firing prune', async () => {
     // 1. Finding 5: Startup orphan recovery transitions leftover 'pending' firings to 'grant_failed'
     const dbOrphan = new Database(':memory:');
     try {
@@ -2010,12 +2010,12 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect((await eng.flushStreamWatcherAndExecute(watcher.id, true)).events).toEqual([]);
       expect(eng.removeStreamWatcher(watcher.id)).toBe(false);
 
-      // All 12 RPCs reject cleanly after dispose
-      expect(rpcs.size).toBe(12);
+      // Every RPC rejects cleanly after dispose
       const rpcCalls: Array<[string, unknown]> = [
         ['triggers.create', { name: 'A', eventType: 'ev', actionPrompt: 'B' }],
         ['triggers.list', {}],
         ['triggers.evaluate', { eventType: 'ev', payloadText: 'x' }],
+        ['triggers.setGrant', { id: rule.id, grantId: grant.id }],
         ['triggers.delete', { id: rule.id }],
         ['triggers.firings', {}],
         ['triggers.grants.register', { id: 'g2', description: 'd', command: 'echo', confirmedBy: 'owner' }],
@@ -2026,6 +2026,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         ['triggers.stream.flush', { id: watcher.id }],
         ['triggers.stream.remove', { id: watcher.id }],
       ];
+      expect(rpcCalls.map(([method]) => method).sort()).toEqual([...rpcs.keys()].sort());
       for (const [method, input] of rpcCalls) {
         await expect(rpcs.get(method)!(input)).rejects.toThrow(/disposed/i);
       }

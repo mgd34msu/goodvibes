@@ -608,15 +608,10 @@ export class TriggerEngine {
     let grantDigest: string | undefined;
     let grantApprovedAction: TriggerApprovedAction | undefined;
     if (input.grantId !== undefined) {
-      const grant = this.getGrant(input.grantId);
-      const pin = input.grantDigest ?? grant?.digest ?? '';
-      const verified = verifyActionGrant(grant, pin);
-      if (!verified.ok) {
-        throw new Error(verified.reason);
-      }
-      grantId = verified.grant.id;
-      grantDigest = verified.grant.digest;
-      grantApprovedAction = verified.grant.approvedAction;
+      const grant = this.verifiedGrant(input.grantId, input.grantDigest);
+      grantId = grant.id;
+      grantDigest = grant.digest;
+      grantApprovedAction = grant.approvedAction;
     }
 
     const id = `trig_${randomUUID().slice(0, 10)}`;
@@ -660,6 +655,22 @@ export class TriggerEngine {
       ...(maxPerHour !== undefined ? { maxPerHour } : {}),
       enabled: true,
     }, extra);
+  }
+
+  private verifiedGrant(grantId: string, grantDigest?: string): TriggerActionGrant {
+    const grant = this.getGrant(grantId);
+    const verified = verifyActionGrant(grant, grantDigest ?? grant?.digest ?? '');
+    if (!verified.ok) throw new Error(verified.reason);
+    return verified.grant;
+  }
+
+  /** Has a trigger run the command of a grant as it is now, or with `null` send its prompt again. */
+  setGrant(id: string, grantId: string | null): TriggerRule | undefined {
+    if (this.disposed) throw new Error('TriggerEngine is disposed');
+    const grant = grantId === null ? undefined : this.verifiedGrant(grantId);
+    this.db.query('UPDATE mod_triggers SET grant_id = ?, grant_digest = ?, grant_approved_action_json = ? WHERE id = ?')
+      .run(grant?.id ?? null, grant?.digest ?? null, grant ? JSON.stringify(grant.approvedAction) : null, id);
+    return this.list().find((rule) => rule.id === id);
   }
 
   private listRaw(): TriggerRule[] {
@@ -1356,6 +1367,7 @@ export function createTriggersModule(
         'triggers.create',
         'triggers.list',
         'triggers.evaluate',
+        'triggers.setGrant',
         'triggers.delete',
         'triggers.firings',
         'triggers.grants.register',
@@ -1447,6 +1459,17 @@ export function createTriggersModule(
           const outcomes = eng.evaluateDetailed(p.eventType, p.payloadText, Date.now(), p.originSessionId);
           await dispatchPromptOutcomes(eng, outcomes, gen);
           return { fired: outcomes.map((o) => o.rule), outcomes };
+        },
+      });
+      ctx.registerRpc({
+        method: 'triggers.setGrant',
+        riskClass: 'admin',
+        description: 'Attach an action grant to a trigger rule, or take it off with null',
+        inputSchema: z.object({ id: z.string().min(1), grantId: z.string().trim().min(1).nullable() }),
+        handler: async (p) => {
+          const rule = assertActive().setGrant(p.id, p.grantId);
+          if (!rule) throw new Error(`Trigger not found: ${p.id}`);
+          return rule;
         },
       });
       ctx.registerRpc({

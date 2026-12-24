@@ -1,16 +1,18 @@
 import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GoodVibesClient } from '@goodvibes/client-runtime';
-import type { AgentRunRecord, SessionRecord } from '@goodvibes/contracts';
+import { partTexts, partThinking, type AgentRunRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { startDaemon } from './server.ts';
 
 describe('A session opened again', () => {
-  test('has each reply in the order it happened, the agents it started, and the notes shown, as the app that watched it has them', async () => {
+  test('has each reply in the order it happened, the agents it started, and the notes shown, as the app that watched it has them, on a paired phone too', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'gv-reopened-'));
+    const notes = join(homedir(), 'notes');
     let client: GoodVibesClient | undefined;
+    let phone: GoodVibesClient | undefined;
     let main = '';
     let project = '';
     const historyOf = new Map<string, readonly unknown[]>();
@@ -33,8 +35,8 @@ describe('A session opened again', () => {
               cb.onDelta('Nothing odd.');
               return { content: 'Nothing odd.', cancelled: false };
             }
-            cb.onThinkingDelta?.('First the file.');
-            cb.onDelta('I will look.');
+            cb.onThinkingDelta?.(`First ${notes}.`);
+            cb.onDelta(`I will look in ${notes}.`);
             cb.onToolCall({ callId: 'c1', toolName: 'read', status: 'running', label: 'Read a.ts', startedAt: Date.now() });
             cb.onToolResult('c1', 'done', 'a.ts (1/1 lines)', undefined, { kind: 'code', text: 'one', path: 'a.ts' });
             cb.onThinkingDelta?.('Now ask for help.');
@@ -63,6 +65,11 @@ describe('A session opened again', () => {
       await client.connect();
       project = (await client.call<{ id: string }>('project.upsert', { name: 'demo', path: dataDir })).id;
       main = (await client.call<SessionRecord>('session.create', { projectId: project, title: 'Look' })).id;
+      await client.call('modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true });
+      const { code } = await client.call<{ code: string }>('remote.createPairingCode', { scopes: ['session:read', 'session:write'] });
+      const { bearerToken } = await client.call<{ bearerToken: string }>('remote.redeemPairingCode', { code, deviceName: 'Phone', principalId: 'owner' });
+      phone = new GoodVibesClient({ wsUrl: daemon.wsUrl, token: bearerToken, reconnect: false });
+      await phone.connect();
       const done = turnEnds((id) => id === main);
       await client.call('turn.send', { sessionId: main, content: 'Look around' });
       await done;
@@ -80,7 +87,7 @@ describe('A session opened again', () => {
       const savedReply = saved.messagesBySession[main]!.findLast((m) => m.role === 'assistant')!;
       expect(savedReply.parts).toEqual(reply.parts!);
       expect(savedReply.content).toBe(reply.content);
-      expect(savedReply.thinking).toBe('First the file.Now ask for help.');
+      expect(savedReply.thinking).toBe(`First ${notes}.Now ask for help.`);
       expect(saved.notesBySession?.[main]).toEqual(client.getState().notesBySession![main]!);
       expect(saved.notesBySession?.[main]).toHaveLength(1);
       expect(saved.notesBySession?.[main]?.[0]).toMatchObject({ id: 'note-1', afterMessageId: savedReply.id });
@@ -91,6 +98,26 @@ describe('A session opened again', () => {
       const { agents } = await again.call<{ agents: AgentRunRecord[] }>('session.agentRuns', { sessionId: main, agentIds: [agent!.sessionId] });
       expect(agents[0]?.message?.parts?.map((p) => p.kind)).toEqual(['tool', 'text']);
       expect(agents[0]?.task).toContain('check b.ts');
+
+      // The home folder is shortened there, so what comes after it begins earlier.
+      const isWhole = (m: MessageRecord): void => {
+        const parts = m.parts!;
+        expect(parts.map((p) => p.kind)).toEqual(reply.parts!.map((p) => p.kind));
+        const thinking = [...partThinking(parts, m.thinking!).values()];
+        const texts = [...partTexts(parts, m.content).values()];
+        expect([...thinking, ...texts].join()).not.toContain(notes);
+        expect(thinking).toEqual([expect.stringMatching(/^First .+\.$/), 'Now ask for help.']);
+        expect(texts).toEqual([expect.stringMatching(/^I will look in .+\.$/), 'All fine.']);
+      };
+      const onPhone = phone.getState();
+      isWhole(onPhone.messagesBySession[main]!.findLast((m) => m.role === 'assistant')!);
+      expect(onPhone.notesBySession?.[main]?.map((n) => n.id)).toEqual(['note-1']);
+      const opened = await phone.loadSessionDetail(main);
+      isWhole(opened.messages.at(-1)!);
+      expect(opened.agents).toMatchObject([{ title: 'helper', status: 'completed', tools: 1, message: { parts: [{ kind: 'tool' }, { kind: 'text' }] } }]);
+      expect(opened.notes?.map((n) => n.id)).toEqual(['note-1']);
+      const older = await phone.call<{ agents: AgentRunRecord[] }>('session.agentRuns', { sessionId: main, agentIds: [agent!.sessionId] });
+      expect(older.agents[0]?.message?.parts?.map((p) => p.kind)).toEqual(['tool', 'text']);
 
       // An agent started before there is any reply has a place too, and is nothing the model said.
       const fresh = (await client.call<SessionRecord>('session.create', { projectId: project, title: 'Fresh' })).id;
@@ -109,6 +136,7 @@ describe('A session opened again', () => {
       expect(historyOf.get(fresh)).toEqual([]);
     } finally {
       client?.disconnect();
+      phone?.disconnect();
       again.disconnect();
       await daemon.stop();
       rmSync(dataDir, { recursive: true, force: true });

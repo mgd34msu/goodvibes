@@ -10,7 +10,6 @@ import {
   MAX_HANDOFF_SUBAGENT_DEPTH,
   MAX_SESSION_NOTE_CHARS,
   MAX_SESSION_NOTES,
-  movePartsForCleaning,
   SessionNoteSchema,
   ThreadHandoffBundleV2Schema,
   type CheckpointRecord,
@@ -29,6 +28,7 @@ import {
   type ThreadHandoffBundleV2,
 } from '@goodvibes/contracts';
 import type { ContextEditEntry } from '@goodvibes/driver-native';
+import { cleanMessage, moveParts } from './clean-messages.ts';
 import { STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import {
   redactExportText,
@@ -225,37 +225,6 @@ async function runHardenedGitHelper(
     maxOutputBytes: 1024 * 1024,
   });
   return { ok: res.exitCode === 0, stdout: res.stdout, stderr: res.stderr };
-}
-
-function redactMessageForHandoff(
-  message: MessageRecord,
-  exportCtx: ExportRedactionContext,
-): MessageRecord {
-  const safe = redactValue(message, 'export', exportCtx) as MessageRecord;
-  return message.parts && safe.parts
-    ? { ...safe, parts: moveParts(message, safe, safe.parts, (text) => redactExportText(text, exportCtx)) }
-    : safe;
-}
-
-/** The parts of a message whose text and thinking were cleaned, pointing to where theirs begin now. */
-function moveParts(
-  before: MessageRecord,
-  after: Pick<MessageRecord, 'content' | 'thinking'>,
-  cleaned: readonly MessagePart[],
-  clean: (text: string) => string,
-): MessagePart[] {
-  const parts = before.parts ?? [];
-  const moved = movePartsForCleaning(parts, before.content, before.thinking ?? '', clean);
-  const isMoved = clean(before.content) === after.content && clean(before.thinking ?? '') === (after.thinking ?? '');
-  const seen = new Set<string>();
-  return parts.flatMap((p, i): MessagePart[] => {
-    if (p.kind !== 'text' && p.kind !== 'thinking') return cleaned[i] ? [cleaned[i]] : [];
-    if (isMoved) return [moved[i]!];
-    // Structured text is cleaned as a whole, so nothing tells where in it a later part begins.
-    if (seen.has(p.kind)) return [];
-    seen.add(p.kind);
-    return [p.kind === 'text' ? { kind: 'text', at: 0 } : { ...p, at: 0 }];
-  });
 }
 
 /** Parts that arrived, naming only sessions that arrived with them: any other id could be one of this host's own. */
@@ -600,7 +569,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         exportCtx,
       ) as ThreadHandoffBundleV2['session'];
       const sourceMessages = daemon.sink.listMessages(sessionId);
-      const fullMessages = sourceMessages.map((m) => redactMessageForHandoff(m, exportCtx));
+      const fullMessages = sourceMessages.map((m) => cleanMessage(m, { tier: 'export', ctx: exportCtx }));
       exportShown(sessionId, sourceMessages);
       const contextEdits = toHandoffContextEdits(daemon.pendingContextEdits.get(sessionId), exportCtx);
       const queued = daemon.sink.listQueued(sessionId).map((q) => ({

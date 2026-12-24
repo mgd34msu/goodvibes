@@ -27,7 +27,7 @@ The terminal app draws every reply in a new way: one connected work tree with ag
 
 ### Changed
 
-- **Reopened sessions**: The order of each reply, its agents and workflows, tool results, thinking, notices and `!` command output are kept with the session and drawn the same way when it is opened again. Sessions from earlier versions open as before, with what was stored for them at the time.
+- **Reopened sessions**: The order of each reply, its agents and workflows, tool results, thinking, notices and `!` command output are kept with the session and drawn the same way when it is opened again, also in a terminal app connected from another machine. Sessions from earlier versions open as before, with what was stored for them at the time.
 - **Finished work scrolls away**: The work tree is part of the conversation and scrolls with it, instead of staying at the bottom of the screen after the reply ends.
 - **Thinking**: With Show Thinking on, thinking is a row in its place in the reply. With it off, it is one closed row that can be opened.
 - **Handing a session to another machine**: Tool output, the order of each reply, its agents and workflows, and the notices shown in the session go along.
@@ -42,6 +42,7 @@ The terminal app draws every reply in a new way: one connected work tree with ag
 - **Network access approved once**: A command approved once with network access now gets it.
 - **Tool calls from OpenAI models**: Optional fields are no longer filled with invented values, which made some calls fail.
 - **Messages that could not be sent**: When sending from the terminal app fails, the text and images return to the input box. Images in one message can be 10 MB together, as in the web app.
+- **Long sessions**: A session with about a thousand tool calls or more opens whole. Its last replies were missing.
 - **Deleted queued messages**: A message taken out of the queue leaves the transcript right away.
 - **Agents started first**: `/delegate` in a new session shows the agent in the transcript, not only in Fleet.
 

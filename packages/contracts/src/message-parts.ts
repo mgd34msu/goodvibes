@@ -79,11 +79,32 @@ export function settleParts(parts: Parts, streamed: string, final: string | unde
 
 /** Where the parts point once `clean` took secrets out of what they point into. */
 export function movePartsForCleaning(parts: Parts, content: string, thinking: string, clean: (text: string) => string): Parts {
+  const inThinking = cleanedPositions(parts.flatMap((p) => (p.kind === 'thinking' ? [p.at] : [])), thinking, clean);
+  const inContent = cleanedPositions(parts.flatMap((p) => (p.kind === 'text' ? [p.at] : [])), content, clean);
   return parts.map((p) => {
-    if (p.kind === 'thinking') return { ...p, at: clean(thinking.slice(0, p.at)).length };
+    if (p.kind === 'thinking') return { ...p, at: inThinking(p.at) };
     if (p.kind !== 'text') return p;
-    return { ...p, at: clean(content.slice(0, p.at)).length, ...(p.text !== undefined ? { text: clean(p.text) } : {}) };
+    return { ...p, at: inContent(p.at), ...(p.text !== undefined ? { text: clean(p.text) } : {}) };
   });
+}
+
+function cleanedPositions(positions: readonly number[], text: string, clean: (text: string) => string): (at: number) => number {
+  if (!positions.some((at) => at > 0)) return (at) => at;
+  const whole = clean(text);
+  if (whole === text) return (at) => at;
+  const cuts = [...new Set(positions)].sort((a, b) => a - b);
+  const moved = new Map<number, number>();
+  let joined = '';
+  let from = 0;
+  for (const at of cuts) {
+    joined += clean(text.slice(from, at));
+    moved.set(at, joined.length);
+    from = at;
+  }
+  // The pieces only add up to the whole when nothing that is taken out crosses from one into the next.
+  return joined + clean(text.slice(from)) === whole
+    ? (at) => moved.get(at) ?? at
+    : (at) => clean(text.slice(0, at)).length;
 }
 
 /** Parts for a copy of a session. A workflow under way goes on only in the session it was started in. */

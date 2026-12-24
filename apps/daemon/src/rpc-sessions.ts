@@ -63,9 +63,9 @@ import {
   reclampSessionCeilingForLiveGlobal,
   redactRpcOutputForPrincipal,
   requestPrincipalStorage,
+  sanitizeAgentRunsForPrincipal,
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
-  seesOnlyMessages,
   shouldStripHostPathsForPrincipal,
   toPrincipalKey,
   validateWorkspacePath,
@@ -693,13 +693,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const exportCtx = buildExportRedactionContext();
       const secretVals = exportCtx.secretValues;
       if ((p.format ?? 'markdown') === 'json') {
-        const sanitizedDetail = sanitizeSessionDetailForPrincipal(detail, principal, exportCtx);
-        const payload = forceExportRedaction
-          ? redactValue(sanitizedDetail, 'export', exportCtx)
-          : redactValue(sanitizedDetail, 'local', { secretValues: secretVals });
         return {
           format: 'json',
-          content: JSON.stringify(payload, null, 2),
+          content: JSON.stringify(sanitizeSessionDetailForPrincipal(detail, principal, exportCtx, forceExportRedaction), null, 2),
         };
       }
       const sanitize = (text: string): string =>
@@ -844,9 +840,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
-      const caller = requestPrincipalStorage.getStore();
-      if (seesOnlyMessages(caller)) return { agents: [] };
-      return redactRpcOutputForPrincipal({ agents: sink.getAgentRuns(p.sessionId, p.agentIds) }, caller, buildExportRedactionContext());
+      const runs = sink.getAgentRuns(p.sessionId, p.agentIds);
+      return { agents: sanitizeAgentRunsForPrincipal(runs, requestPrincipalStorage.getStore(), buildExportRedactionContext()) };
     },
   });
 

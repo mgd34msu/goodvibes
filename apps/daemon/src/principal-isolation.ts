@@ -2,6 +2,7 @@ import { homedir, userInfo } from 'node:os';
 import { basename } from 'node:path';
 import {
   getEventDomain,
+  type AgentRunRecord,
   type EventDomain,
   type EventEnvelope,
   type GuestAccessRole,
@@ -15,6 +16,7 @@ import {
 import type { FleetReadFilterOptions } from '@goodvibes/fleet';
 import type { EventSink } from '@goodvibes/kernel';
 import { redactExportText, redactLocalText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
+import { cleanAgentRun, cleanMessage, cleanValue, type Cleaning } from './clean-messages.ts';
 import { resolveRpcAuthPolicy } from './rpc-auth-policy.ts';
 
 export type ResolvedAuthSource = 'token' | 'continuation' | 'cloudflare-jwt' | 'share-link' | 'oidc';
@@ -859,16 +861,13 @@ export function sanitizeEventEnvelopeForPrincipal(
   }
 
   let sanitizedEvent: SessionEvent = envelope.event;
-  if (seesOnlyMessages(principal)) {
-    if (sanitizedEvent.type === 'session.noted' || sanitizedEvent.type === 'workflow.updated') return null;
-    if (sanitizedEvent.type === 'message.upserted') {
-      const { parts: _parts, ...message } = sanitizedEvent.message;
-      sanitizedEvent = { ...sanitizedEvent, message };
-    }
-  }
-
   if (!stripPaths && !isRestricted) {
-    return sanitizedEvent === envelope.event ? envelope : { ...envelope, event: sanitizedEvent };
+    return envelope;
+  }
+  const effectiveCtx = getPrincipalRedactionContext(principal, redactionContext);
+  if (sanitizedEvent.type === 'message.upserted') {
+    const message = cleanMessage(sanitizedEvent.message, { tier: 'export', ctx: effectiveCtx });
+    return { ...envelope, event: { ...sanitizedEvent, message } };
   }
 
   switch (sanitizedEvent.type) {
@@ -951,7 +950,6 @@ export function sanitizeEventEnvelopeForPrincipal(
   const sanitizedEnvelope: EventEnvelope = sanitizedEvent === envelope.event
     ? envelope
     : { ...envelope, event: sanitizedEvent };
-  const effectiveCtx = getPrincipalRedactionContext(principal, redactionContext);
   return redactValue(sanitizedEnvelope, 'export', effectiveCtx) as EventEnvelope;
 }
 
@@ -1002,40 +1000,46 @@ export function sanitizeSessionRecordForPrincipal(
   return redactValue(stripped, 'local', { secretValues: effectiveCtx.secretValues }) as SessionRecord;
 }
 
-/** A connection to one session, or one whose text is cleaned of this machine's paths, is sent the messages as before, without agents, notes and `!` output. */
-export function seesOnlyMessages(principal: AuthPrincipal | undefined): boolean {
-  return shouldStripHostPathsForPrincipal(principal) || isRestrictedDevicePrincipal(principal) || Boolean(principal?.sessionId);
+function cleaningFor(
+  principal: AuthPrincipal | undefined,
+  redactionContext: ExportRedactionContext | undefined,
+  isExport = isRestrictedDevicePrincipal(principal),
+): Cleaning {
+  const ctx = getPrincipalRedactionContext(principal, redactionContext);
+  return isExport ? { tier: 'export', ctx } : { tier: 'local', ctx: { secretValues: ctx.secretValues } };
 }
 
-/** Without parts too: once text is taken out of a message, they would point at the wrong places in it. */
-function onlyMessages(detail: SessionDetailSnapshot): SessionDetailSnapshot {
-  const { agents: _agents, notes: _notes, ...rest } = detail;
-  return { ...rest, messages: detail.messages.map(({ parts: _parts, ...message }) => message) };
-}
-
+/** A session as it is sent to a connection. `isExport` cleans it as for a file that leaves this machine. */
 export function sanitizeSessionDetailForPrincipal(
-  detail: NonNullable<ReturnType<EventSink['getSessionDetail']>>,
+  detail: SessionDetailSnapshot,
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
-): NonNullable<ReturnType<EventSink['getSessionDetail']>> {
+  isExport?: boolean,
+): SessionDetailSnapshot {
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
-  const isRestricted = isRestrictedDevicePrincipal(principal);
-  const seen = seesOnlyMessages(principal) ? onlyMessages(detail) : detail;
-  const out = stripPaths
-    ? {
-        ...seen,
-        session: stripSessionHostPaths(seen.session),
-        checkpoints: seen.checkpoints.map((cp) => {
-          const { repoPath: _rp, ...restCp } = cp;
-          return restCp;
-        }),
-      }
-    : seen;
-  const effectiveCtx = getPrincipalRedactionContext(principal, redactionContext);
-  if (isRestricted) {
-    return redactValue(out, 'export', effectiveCtx) as NonNullable<ReturnType<EventSink['getSessionDetail']>>;
-  }
-  return redactValue(out, 'local', { secretValues: effectiveCtx.secretValues }) as NonNullable<ReturnType<EventSink['getSessionDetail']>>;
+  const cleaning = cleaningFor(principal, redactionContext, isExport);
+  const { session, messages, queued, checkpoints, agents, notes, ...rest } = detail;
+  return {
+    ...rest,
+    session: cleanValue(stripPaths ? stripSessionHostPaths(session) : session, cleaning),
+    messages: messages.map((m) => cleanMessage(m, cleaning)),
+    queued: queued.map((q) => cleanValue(q, cleaning)),
+    checkpoints: checkpoints.map((cp) => {
+      const { repoPath: _rp, ...restCp } = cp;
+      return cleanValue(stripPaths ? restCp : cp, cleaning);
+    }),
+    ...(agents ? { agents: agents.map((run) => cleanAgentRun(run, cleaning)) } : {}),
+    ...(notes ? { notes: notes.map((note) => cleanValue(note, cleaning)) } : {}),
+  };
+}
+
+export function sanitizeAgentRunsForPrincipal(
+  runs: readonly AgentRunRecord[],
+  principal: AuthPrincipal | undefined,
+  redactionContext?: ExportRedactionContext | undefined,
+): AgentRunRecord[] {
+  const cleaning = cleaningFor(principal, redactionContext);
+  return runs.map((run) => cleanAgentRun(run, cleaning));
 }
 
 export function sanitizeDriverStatusesForPrincipal<T extends { readonly binaryPath?: string | undefined }>(

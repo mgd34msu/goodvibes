@@ -440,7 +440,7 @@ describe('Daemon Security, Multi-User Isolation & Cross-Domain Wiring', () => {
       expect(peerExport.status).toBe(200);
       expect(JSON.stringify(peerExport.body)).not.toContain(repoB);
 
-      // External protocol /a2a applies non-owner permission ceiling & redacts owner PII
+      // External protocol /a2a redacts owner PII
       await rpcPost(baseUrl, ownerAuth, 'settings.set', { key: 'permissions.mode', value: 'yolo' });
 
       const peerA2a = await fetch(`${baseUrl}/a2a`, {
@@ -465,29 +465,8 @@ describe('Daemon Security, Multi-User Isolation & Cross-Domain Wiring', () => {
       // Owner email and homeDirectory must BOTH be redacted (proving getPrincipalRedactionContext was not wiped)
       expect(peerA2aText).not.toContain('owner@secret.example');
       expect(peerA2aText).not.toContain(homedir());
-      // Session ceiling must have been narrowed to peerCeiling ('ask'), not global 'yolo'
-      const ovAfterPeer = daemon.engine.getSessionOverrides(sessAId);
-      expect(ovAfterPeer?.permissionMode).toBe('ask');
-
-      // Cross-principal A2A params.id collision must return 409
-      const ownerCollision = await fetch(`${baseUrl}/a2a`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: ownerAuth,
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 2,
-          method: 'tasks/send',
-          params: {
-            id: 'shared-task-id-1',
-            sessionId: sessBId,
-            message: { parts: [{ type: 'text', text: 'hijack attempt' }] },
-          },
-        }),
-      });
-      expect(ownerCollision.status).toBe(409);
+      // A task sent over the link to an existing session leaves that session's level alone
+      expect(daemon.engine.getSessionOverrides(sessAId)?.permissionMode ?? 'yolo').toBe('yolo');
 
       // /mcp/up/:name rejects unauthenticated requests cleanly
       const badGwHost = await fetch(`${baseUrl}/mcp/up/nonexistent`, {

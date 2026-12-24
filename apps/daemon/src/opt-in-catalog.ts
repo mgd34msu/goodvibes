@@ -898,7 +898,6 @@ export function createDefaultOptInCatalog(deps: {
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
         getSessionProjectId: deps.getSessionProjectId,
-        getCallerPrincipal: deps.getCallerPrincipal,
         onUntrustedRead: recordUntrustedModuleRead,
         ...(deps.getEmbeddingProvider ? { embeddingProvider: deps.getEmbeddingProvider() } : {}),
         getExtraSecrets: deps.getExtraSecrets,

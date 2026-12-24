@@ -62,7 +62,7 @@ describe('mod-remote-access workstream 3 fixes', () => {
     }
   });
 
-  test('remote.pairingQr accepts explicit scopes including admin for owner and enforces narrowing for non-owner', async () => {
+  test('remote.pairingQr grants approvals by default and never more than the caller has', async () => {
     const db = new Database(':memory:');
     let caller: { kind: 'owner' | 'device'; deviceId?: string; scopes?: readonly string[] } = { kind: 'owner' };
     const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
@@ -79,10 +79,9 @@ describe('mod-remote-access workstream 3 fixes', () => {
       const pairingQr = rpcs.get('remote.pairingQr')!;
       const redeem = rpcs.get('remote.redeemPairingCode')!;
 
-      // Owner can mint QR with admin scope so approval pushes reach the paired device
+      // A device the user pairs gets the normal permissions, approvals included, without naming them
       const qrAdmin = (await pairingQr({
         baseUrl: 'https://box.tailnet.ts.net',
-        scopes: ['session:read', 'session:write', 'admin'],
       })) as { code: string; scopes: readonly string[]; url: string; svg: string };
       expect(qrAdmin.scopes).toEqual(['session:read', 'session:write', 'admin']);
       expect(qrAdmin.svg).toContain('<svg');
@@ -95,7 +94,10 @@ describe('mod-remote-access workstream 3 fixes', () => {
       expect(redeemed.device.scopes).toContain('admin');
 
       // Non-admin device cannot escalate to admin via remote.pairingQr
-      const nonAdminQr = (await pairingQr({ baseUrl: 'https://box.tailnet.ts.net' })) as { code: string };
+      const nonAdminQr = (await pairingQr({
+        baseUrl: 'https://box.tailnet.ts.net',
+        scopes: ['session:read', 'session:write'],
+      })) as { code: string };
       const nonAdminDev = (await redeem({
         code: nonAdminQr.code,
         deviceName: 'ReadWrite Tablet',

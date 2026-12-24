@@ -502,8 +502,8 @@ export function populateOptInCatalog(deps: {
     dataDir,
     exposure,
     requireOsContainment: () => policy.requiresOsContainment(),
-    isNonOwnerSession: (sid) => engine.getSessionOverrides(sid)?.turnInputParty?.party === 'other' || turnPipeline.isPeerExposed(sid),
-    hasAnyNonOwnerSession: () => turnPipeline.hasPeerExposedSessions() || sink.listSessions().some((s) => engine.getSessionOverrides(s.id)?.turnInputParty?.party === 'other'),
+    isNonOwnerSession: (sid) => engine.getSessionOverrides(sid)?.turnInputParty?.party === 'other',
+    hasAnyNonOwnerSession: () => sink.listSessions().some((s) => engine.getSessionOverrides(s.id)?.turnInputParty?.party === 'other'),
     isKnownSession: (sid) => {
       const s = sink.getSession(sid);
       return Boolean(s && s.status !== 'closed');
@@ -596,7 +596,6 @@ export function populateOptInCatalog(deps: {
           }
         }
         deleteSessionCeiling(sink, trimmed);
-        turnPipeline.clearPeerExposed(trimmed);
         delegatedChildSessions.delete(trimmed);
         delegationDepth.delete(trimmed);
         triggerOriginSessions.delete(trimmed);

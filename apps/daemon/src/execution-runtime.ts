@@ -143,7 +143,6 @@ export interface DaemonExecutionRuntime {
       readonly resumedBy?: 'timer' | 'signal' | 'manual' | undefined;
       readonly signalName?: string | undefined;
       readonly signalPayload?: unknown;
-      readonly explicitOwnerTurn?: boolean | undefined;
       readonly alreadyMarkedResumed?: boolean | undefined;
     },
   ) => Promise<{ readonly resumed: boolean; readonly turnTriggered: boolean }>;
@@ -231,13 +230,6 @@ export function createDaemonExecutionRuntime(
     (daemon.triggerOriginSessions.has(sid) || daemon.isTriggerOrigin(sid))
     && !daemon.engine.isSessionInteractiveOwner(sid);
 
-  const effectiveGateTurnInputParty = (sid: string) => {
-    const ovParty = daemon.engine.getSessionOverrides(sid)?.turnInputParty;
-    if (ovParty?.party === 'other') return ovParty;
-    if (daemon.isPeerExposed(sid)) return { party: 'other' as const, who: 'peer' };
-    return ovParty;
-  };
-
   const pythonPtc = new PythonPtcKernelManager({
     registry: daemon.tools,
     permissionMode: (sessionId) => {
@@ -246,7 +238,6 @@ export function createDaemonExecutionRuntime(
         daemon.engine,
         daemon.policy,
         sessionId,
-        daemon.isPeerExposed(sessionId),
       );
       const ov = daemon.engine.getSessionOverrides(sessionId);
       return daemon.policy.clampPermissionMode(
@@ -259,7 +250,6 @@ export function createDaemonExecutionRuntime(
         daemon.engine,
         daemon.policy,
         req.sessionId,
-        daemon.isPeerExposed(req.sessionId),
       );
       const sess = daemon.sink.getSession(req.sessionId);
       const rawInputObj = req.rawInput && typeof req.rawInput === 'object' && !Array.isArray(req.rawInput)
@@ -284,7 +274,7 @@ export function createDaemonExecutionRuntime(
       });
       const taintSpec = rawInputObj ? extractOutgoingTaintSpecForTool(req.toolName, rawInputObj) : undefined;
       const ownerEmail = daemon.live.ownerProfileStore?.get()?.email?.trim();
-      const ptcParty = effectiveGateTurnInputParty(req.sessionId);
+      const ptcParty = daemon.engine.getSessionOverrides(req.sessionId)?.turnInputParty;
       const gate = await daemon.engine.gateToolAction({
         sessionId: req.sessionId,
         turnId: sess?.activeTurnId ?? 'python_ptc',
@@ -861,9 +851,7 @@ export function createDaemonExecutionRuntime(
       if (resumePrompt && sess.status === 'idle' && !daemon.pausedFleetSessions.has(sess.id)) {
         const safePrompt = redactLocalText(resumePrompt, daemon.secretValuesProvider());
         const ov = daemon.engine.getSessionOverrides(sess.id);
-        const isNonOwner = ov?.turnInputParty?.party === 'other' || daemon.isPeerExposed(sess.id);
-        const explicitOwnerTurn = opts?.explicitOwnerTurn === false ? false : !isNonOwner;
-        daemon.engine.sendMessage(sess.id, safePrompt, { explicitOwnerTurn });
+        daemon.engine.sendMessage(sess.id, safePrompt, { explicitOwnerTurn: ov?.turnInputParty?.party !== 'other' });
         turnTriggered = true;
       }
       return { resumed: true, turnTriggered };

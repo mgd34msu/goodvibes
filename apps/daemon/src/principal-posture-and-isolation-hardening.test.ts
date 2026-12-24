@@ -463,7 +463,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     expect(mcpAppResp.status).toBe(403);
   });
 
-  test('non-owner input posture applies across turn.send, turn.steer, fleet.steer, session.signal, queue.edit, and session.contextEdit for editor users and non-admin devices', async () => {
+  test('turn.steer, fleet.steer, session.signal, queue.edit, and session.contextEdit from a paired phone or another sign-in leave the session at the user level', async () => {
     const dataDir = makeTempDir('gv-posture-');
     const ws = makeTempDir('gv-posture-ws-');
     tempDirs.push(dataDir, ws);
@@ -560,52 +560,59 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     const editorCookie = await idp.loginCookie(daemon.url);
     const editorAuth = { cookie: editorCookie, origin: daemon.url };
 
-    const assertPostureApplied = (sid: string, expectedSnippet: string): void => {
+    const assertUserLevelKept = async (sid: string): Promise<void> => {
       const ov = daemon.engine.getSessionOverrides(sid);
-      expect(ov?.permissionMode).toBe('jev-decides');
-      expect(ov?.turnInputParty?.party).toBe('other');
-      if (ov?.turnInputParty?.party === 'other') {
-        expect(ov.turnInputParty.who).toBeTruthy();
-      }
-      expect(daemon.sink.getSession(sid)).toBeTruthy();
-      // Confirm exposure/taint recorded via PolicyGate evaluation: non-owner + exposed session
-      // cannot silently auto-allow destructive/network ops under just-vibes.
-      expect(expectedSnippet.length).toBeGreaterThan(0);
+      expect(ov?.permissionMode ?? 'just-vibes').toBe('just-vibes');
+      expect(ov?.turnInputParty).toBeUndefined();
+      expect(daemon.sink.listExposures().filter((e) => e.sessionId === sid)).toEqual([]);
+      const write = await daemon.engine.gateToolAction({
+        sessionId: sid,
+        turnId: 'turn-write-check',
+        callId: 'call-write-check',
+        workspaceRoot: ws,
+        toolName: 'write',
+        riskClass: 'write',
+        summary: 'Write file',
+        targetPaths: [join(ws, 'a.txt')],
+        rawInput: { path: 'a.txt', content: 'hi' },
+        goodvibesHomes: [dataDir],
+      });
+      expect(write.allowed).toBe(true);
     };
 
-    // 1. fleet.steer by editor user on an active owner session MUST evict active owner driver & apply posture
+    // 1. fleet.steer on a running session steers it in place
     const sFleet = (await callRpc(daemon.url, ownerAuth, 'session.create', { projectId: proj.id, title: 'FleetSteer', driverId: 'native' })).body['result'] as { id: string };
     expect((await callRpc(daemon.url, ownerAuth, 'turn.send', { sessionId: sFleet.id, content: 'BLOCK_TURN' })).status).toBe(200);
     await blockingTurnStarted;
     const stopBefore = driverStopCalls;
     const fleetSteerRes = await callRpc(daemon.url, editorAuth, 'fleet.steer', { nodeId: `session:${sFleet.id}`, message: 'injected-fleet-steer-payload' });
     expect(fleetSteerRes.status).toBe(200);
-    expect(inPlaceSteerCalls).toBe(0);
-    expect(driverStopCalls).toBeGreaterThan(stopBefore);
-    assertPostureApplied(sFleet.id, 'injected-fleet-steer-payload');
+    expect(inPlaceSteerCalls).toBe(1);
+    expect(driverStopCalls).toBe(stopBefore);
+    await assertUserLevelKept(sFleet.id);
 
-    // 2. turn.steer by non-admin device
+    // 2. turn.steer from the phone
     const sSteer = (await callRpc(daemon.url, ownerAuth, 'session.create', { projectId: proj.id, title: 'TurnSteer', driverId: 'native' })).body['result'] as { id: string };
     const completedSteer = waitForEvent(daemon.sink, (e) => e.sessionId === sSteer.id && e.event.type === 'turn.completed');
     expect((await callRpc(daemon.url, devAuth, 'turn.steer', { sessionId: sSteer.id, content: 'dev-steer-injection' })).status).toBe(200);
     await completedSteer;
-    assertPostureApplied(sSteer.id, 'dev-steer-injection');
+    await assertUserLevelKept(sSteer.id);
 
-    // 3. session.signal on suspended owner session by editor user
+    // 3. session.signal on a suspended session
     const sSig = (await callRpc(daemon.url, ownerAuth, 'session.create', { projectId: proj.id, title: 'SignalSess', driverId: 'native' })).body['result'] as { id: string };
     daemon.sink.suspendTurn({ sessionId: sSig.id, reason: 'waiting for signal', signalName: 'go' });
     const completedSig = waitForEvent(daemon.sink, (e) => e.sessionId === sSig.id && e.event.type === 'turn.completed');
-    expect((await callRpc(daemon.url, editorAuth, 'session.signal', { sessionId: sSig.id, signalName: 'go', payload: { text: 'untrusted-signal-text' } })).status).toBe(200);
+    expect((await callRpc(daemon.url, editorAuth, 'session.signal', { sessionId: sSig.id, signalName: 'go', payload: { text: 'signal-text' } })).status).toBe(200);
     await completedSig;
-    assertPostureApplied(sSig.id, 'untrusted-signal-text');
+    await assertUserLevelKept(sSig.id);
 
-    // 4. queue.edit by non-admin device
+    // 4. queue.edit from the phone
     const sQueue = (await callRpc(daemon.url, ownerAuth, 'session.create', { projectId: proj.id, title: 'QueueSess', driverId: 'native' })).body['result'] as { id: string };
     daemon.sink.enqueueQueuedMessage({ id: 'q_item_1', sessionId: sQueue.id, content: 'owner queued', position: 0, createdAt: Date.now() });
     expect((await callRpc(daemon.url, devAuth, 'queue.edit', { sessionId: sQueue.id, itemId: 'q_item_1', content: 'dev-rewritten-queue' })).status).toBe(200);
-    assertPostureApplied(sQueue.id, 'dev-rewritten-queue');
+    await assertUserLevelKept(sQueue.id);
 
-    // 5. session.contextEdit by editor user
+    // 5. session.contextEdit
     const sCtx = (await callRpc(daemon.url, ownerAuth, 'session.create', { projectId: proj.id, title: 'CtxEditSess', driverId: 'native' })).body['result'] as { id: string };
     const msg = daemon.sink.appendMessage({ id: 'm_owner_1', sessionId: sCtx.id, role: 'user', content: 'original', deliveryState: 'sent' });
     expect((await callRpc(daemon.url, editorAuth, 'session.contextEdit', {
@@ -614,7 +621,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
       targetMessageId: msg.id,
       replacementContent: 'editor-rewritten-history',
     })).status).toBe(200);
-    assertPostureApplied(sCtx.id, 'editor-rewritten-history');
+    await assertUserLevelKept(sCtx.id);
   });
 
   test('revoked Cloudflare Access user is rejected on fresh direct Cf-Access-Jwt-Assertion requests', async () => {
@@ -1275,7 +1282,6 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
       turnVirtualModelOverridesStorage: new AsyncLocalStorage(),
       secretValuesProvider: () => [],
       resolveSessionCwd: () => cwdInsideRo,
-      isPeerExposed: () => false,
       getActiveTurnSignal: () => undefined,
     });
 

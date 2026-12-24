@@ -8,6 +8,17 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **Your phone, sign-ins and linked machines are you**: Writing to a session from a paired phone, a share link, SSO or a linked machine no longer locks it to reading, lowers its autonomy level or counts your words as untrusted content. The level you pick for a machine link is still the upper limit for sessions started over that link. Sessions that were locked are unlocked when the new version first starts. They keep the level they were lowered to until you raise it.
+- **Sessions that read a lot**: A session that has read from more than 16 websites or other sources is no longer locked to reading.
+- **Approvals from your phone**: A phone paired with `goodvibes pair` can answer approvals and change settings. Phones paired earlier get the same once. To pair one that can only chat, untick approvals in **Places**.
+- **Notes from your phone**: Memories, knowledge and room messages you write from a paired device are saved as yours. Earlier ones are corrected.
+
+---
+
 ## [4.3.0] - 2026-12-24
 
 The terminal app draws every reply in a new way: one connected work tree with agents and workflow steps on their own branches, results in columns, edits shown as colored changes, and tables you can read in full. A session looks the same when you open it again as it did when you left it. This release also fixes image and text paste, and approvals that `high` and `max` asked for when they should not have.

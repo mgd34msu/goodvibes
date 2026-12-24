@@ -55,11 +55,11 @@ import {
   deleteSessionCeiling,
   intersectPermissionModes,
   isAdminPrincipal,
-  isNonOwnerTurnPrincipal,
   isPeerPrincipal,
   isPrincipalAllowedProject,
   isPrincipalAllowedSession,
   isRestrictedDevicePrincipal,
+  linkSessionLimit,
   reclampSessionCeilingForLiveGlobal,
   redactRpcOutputForPrincipal,
   requestPrincipalStorage,
@@ -73,11 +73,7 @@ import {
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
-import {
-  applyNonOwnerPostureAndReclamp,
-  applyNonOwnerSessionInputPosture,
-  intersectAndWriteNonOwnerSessionCeiling,
-} from './non-owner-posture.ts';
+import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
@@ -249,9 +245,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (p.parentSessionId !== undefined) {
         exposure.inherit(p.parentSessionId, created.id);
         policy.taintLedger.inherit(p.parentSessionId, created.id);
-        if (daemon.isPeerExposed(p.parentSessionId)) {
-          daemon.markPeerExposed(created.id);
-        }
         if (isTriggerOrigin(p.parentSessionId)) {
           markTriggerOrigin(created.id, p.parentSessionId);
         }
@@ -262,17 +255,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
         ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
       });
+      daemon.narrowSessionCeiling(created.id, undefined, linkSessionLimit(live.peerLinksStore, caller));
       if (p.acpAgentId !== undefined) {
         const curOv = engine.getSessionOverrides(created.id) ?? {};
         engine.setSessionOverrides(created.id, { ...curOv, acpAgentId: p.acpAgentId });
       }
-      applyNonOwnerPostureAndReclamp(
-        daemon,
-        created.id,
-        caller,
-        'session.create',
-        [safeTitle, p.branchName, p.driverId, p.model].filter(Boolean).join(' ') || 'session.create',
-      );
       return sanitizeSessionRecordForPrincipal(created, caller, buildExportRedactionContext());
     },
   });
@@ -374,7 +361,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const previous = engine.getSessionOverrides(p.sessionId);
         const preservedOtherParty =
           previous?.turnInputParty?.party === 'other' ? previous.turnInputParty : undefined;
-        const isNonOwnerSession = daemon.isPeerExposed(p.sessionId) || preservedOtherParty !== undefined;
+        const isNonOwnerSession = preservedOtherParty !== undefined;
         let deletedCeiling = false;
         if (p.clear) {
           if (isNonOwnerSession) {
@@ -414,8 +401,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             ...(typeof p.acpAgentId === 'string' ? { acpAgentId: p.acpAgentId } : {}),
           };
           engine.setSessionOverrides(p.sessionId, Object.keys(next).length > 0 ? next : undefined);
-          // Owner explicit permissionMode/autonomyLevel overrides replace non-tainted owner ceilings,
-          // and intersect non-owner/peer-exposed ceilings strictly downward (never deleting or widening).
+          // Owner explicit permissionMode/autonomyLevel overrides replace the ceiling, except on a
+          // channel session, whose ceiling they only intersect downward (never deleting or widening).
           if ((effectiveMode !== undefined || effectiveAutonomy !== undefined) && !isNonOwnerSession) {
             deleteSessionCeiling(sink, p.sessionId);
             deletedCeiling = true;
@@ -429,7 +416,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           }
         }
         if (!deletedCeiling) {
-          reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, isNonOwnerSession);
+          reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
         }
         // Evict any cached DriverSession synchronously inside the lock, then await slow stop() + nativeDriver
         // eviction outside the lock so concurrent `turn.send` calls see persisted overrides immediately.
@@ -504,15 +491,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const nextOv = p.acpAgentId === null ? restOv : { ...restOv, acpAgentId: p.acpAgentId };
         engine.setSessionOverrides(p.sessionId, Object.keys(nextOv).length > 0 ? nextOv : undefined);
       }
-      const isNonOwner = applyNonOwnerPostureAndReclamp(
-        daemon,
-        p.sessionId,
-        caller,
-        'session.update',
-        [p.title, p.model ?? undefined, p.acpAgentId ?? undefined, p.branchName, p.driverId].filter(Boolean).join(' ') || 'session.update',
-      );
-      if (isNonOwner || p.worktreePath !== undefined || p.driverId !== undefined || p.model === null || p.acpAgentId !== undefined) {
-        await evictCachedDriver(p.sessionId, isNonOwner);
+      if (p.worktreePath !== undefined || p.driverId !== undefined || p.model === null || p.acpAgentId !== undefined) {
+        await evictCachedDriver(p.sessionId, false);
       }
       return sanitizeSessionRecordForPrincipal(updated, caller, buildExportRedactionContext());
     }),
@@ -587,15 +567,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       });
       exposure.inherit(p.sessionId, forked.id);
       policy.taintLedger.inherit(p.sessionId, forked.id);
-      if (daemon.isPeerExposed(p.sessionId)) {
-        daemon.markPeerExposed(forked.id);
-      }
       if (isTriggerOrigin(p.sessionId)) {
         markTriggerOrigin(forked.id, p.sessionId);
       }
-      daemon.narrowSessionCeiling(forked.id, p.sessionId);
       const caller = requestPrincipalStorage.getStore();
-      applyNonOwnerPostureAndReclamp(daemon, forked.id, caller, 'session.fork', safeForkTitle ?? source.title);
+      daemon.narrowSessionCeiling(forked.id, p.sessionId, linkSessionLimit(live.peerLinksStore, caller));
       return sanitizeSessionRecordForPrincipal(forked, caller, buildExportRedactionContext());
     }),
   });
@@ -640,7 +616,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         firstRemovedTurnId = removedSlice.find((m) => m.turnId)?.turnId;
         expectedRemovedCount = removedSlice.length;
       }
-      applyNonOwnerPostureAndReclamp(daemon, p.sessionId, caller, 'session.rewind', p.upToMessageId ?? 'clearAll');
       let workspaceRestored = false;
       let safetyCheckpointsToRecord: readonly import('@goodvibes/contracts').CheckpointRecord[] = [];
       if (p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId) {
@@ -751,7 +726,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       engine.deleteSession(p.sessionId);
       deleteSessionCeiling(sink, p.sessionId);
-      daemon.clearPeerExposed(p.sessionId);
       delegatedChildSessions.delete(p.sessionId);
       delegationDepth.delete(p.sessionId);
       triggerOriginSessions.delete(p.sessionId);
@@ -885,16 +859,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const isPeerCaller = isPeerPrincipal(caller);
       const isNonAdminCaller = isRestrictedDevicePrincipal(caller);
       const isContinuationCaller = caller?.sessionId !== undefined;
-      const isNonOwnerCaller = applyNonOwnerSessionInputPosture(daemon, p.sessionId, caller, 'turn.send', p.content);
-      reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
+      reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
       let effectiveContent = p.content;
       const sessionOv = engine.getSessionOverrides(p.sessionId);
       const skipAtFileExpansion =
         isPeerCaller
         || isNonAdminCaller
         || isContinuationCaller
-        || sessionOv?.turnInputParty?.party === 'other'
-        || daemon.isPeerExposed(p.sessionId);
+        || sessionOv?.turnInputParty?.party === 'other';
       if (!skipAtFileExpansion && /@[A-Za-z0-9_./-]/.test(p.content) && !p.content.includes('<file path="')) {
         const proj = sink.listProjects().find((pr) => pr.id === targetSession.projectId);
         const sessionCwd = targetSession.worktreePath ?? proj?.path;
@@ -972,7 +944,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       fleet.clearSessionTerminated(p.sessionId);
       return engine.sendMessage(p.sessionId, safeEffectiveContent, {
         attachments: safeAttachments,
-        explicitOwnerTurn: !isNonOwnerCaller,
+        explicitOwnerTurn: true,
       });
     }),
   });
@@ -1010,19 +982,17 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       if (!p.content.trim()) throw new Error('Steer content cannot be empty');
       assertSessionTurnDriverAllowed(session);
-      const caller = requestPrincipalStorage.getStore();
-      const isNonOwnerCaller = applyNonOwnerSessionInputPosture(daemon, p.sessionId, caller, 'turn.steer', p.content);
-      reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
+      reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
       const ds = activeDriverSessions.get(p.sessionId);
       const sessionOv = engine.getSessionOverrides(p.sessionId);
       const effectivePermMode = policy.clampPermissionMode(
         sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
       );
-      const nowNonOwner = sessionOv?.turnInputParty?.party === 'other' || daemon.isPeerExposed(p.sessionId) || isNonOwnerCaller;
+      const nowNonOwner = sessionOv?.turnInputParty?.party === 'other';
       const nowExposed = exposure.isExposed(p.sessionId) || nowNonOwner;
       const safeContent = redactLocalText(p.content, secretValuesProvider());
       const safeAttachments = redactAttachments(p.attachments);
-      const steerOpts = { explicitOwnerTurn: !isNonOwnerCaller };
+      const steerOpts = { explicitOwnerTurn: true };
       if (
         ds
         && (
@@ -1084,14 +1054,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const postHookPermMode = policy.clampPermissionMode(
           postHookOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
         );
-        const postHookNonOwner = postHookOv?.turnInputParty?.party === 'other' || daemon.isPeerExposed(p.sessionId);
+        const postHookNonOwner = postHookOv?.turnInputParty?.party === 'other';
         const postHookExposed = exposure.isExposed(p.sessionId) || postHookNonOwner;
         const liveDsAfterHook = activeDriverSessions.get(p.sessionId);
         const boundaryChangedDuringHook = Boolean(
           liveDsAfterHook
           && (
             liveDsAfterHook.permissionMode !== postHookPermMode
-            || isNonOwnerCaller
             || postHookNonOwner
             || postHookExposed
           ),
@@ -1176,9 +1145,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!p.content.trim()) throw new Error('Queued message content cannot be empty');
       const queuedExists = sink.listQueued(p.sessionId).some((q) => q.id === p.itemId);
       if (!queuedExists) throw new Error(`Queued message not found: ${p.itemId}`);
-      const caller = requestPrincipalStorage.getStore();
-      const isNonOwner = applyNonOwnerPostureAndReclamp(daemon, p.sessionId, caller, 'queue.edit', p.content);
-      if (isNonOwner) await evictCachedDriver(p.sessionId, true);
       const safeQueuedContent = redactLocalText(p.content, secretValuesProvider());
       engine.editQueuedMessage(p.sessionId, p.itemId, safeQueuedContent);
       return { ok: true };
@@ -1195,9 +1161,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const targetSession = sink.getSession(p.sessionId);
       if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
       if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
-      const caller = requestPrincipalStorage.getStore();
-      const isNonOwner = applyNonOwnerPostureAndReclamp(daemon, p.sessionId, caller, 'queue.delete', p.itemId);
-      if (isNonOwner) await evictCachedDriver(p.sessionId, true);
       const deleted = engine.deleteQueuedMessage(p.sessionId, p.itemId);
       return { ok: true, deleted };
     }),
@@ -1610,7 +1573,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (sess.status !== 'idle' || sess.activeTurnId) {
         throw new Error(`Cannot compact session "${p.sessionId}" while status is ${sess.status}`);
       }
-      applyNonOwnerPostureAndReclamp(daemon, p.sessionId, requestPrincipalStorage.getStore(), 'session.compact', `maxChars:${p.maxChars ?? 'default'}`);
       sink.flushStreamingDeltas();
       const stored = sink.listMessages(p.sessionId);
       const cwd = resolveSessionCwd(p.sessionId);
@@ -2080,15 +2042,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       if (p.operation === 'rewrite' && p.replacementContent === undefined) {
         throw new Error('session.contextEdit operation="rewrite" requires replacementContent');
-      }
-      const rawEditText = [p.operation, p.replacementContent ?? '', p.reason ?? ''].filter(Boolean).join(' ');
-      if (applyNonOwnerPostureAndReclamp(daemon, p.sessionId, caller, 'session.contextEdit', rawEditText)) {
-        const cachedDs = activeDriverSessions.get(p.sessionId);
-        if (cachedDs && (!cachedDs.isNonOwner || !cachedDs.exposed)) {
-          activeDriverSessions.delete(p.sessionId);
-          await cachedDs.session.stop().catch(() => {});
-          await nativeDriver?.evictSession(p.sessionId).catch(() => {});
-        }
       }
       const liveNative = activeDriverSessions.get(p.sessionId)?.session as NativeDriverSession | undefined;
       // Resolve 0-based non-system conversation `targetIndex` against the exact hydrated non-system
@@ -2560,8 +2513,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (batch.length > 0) {
         sink.commit(batch);
       }
-      const isUntrustedCaller =
-        isPeerCaller || isRestrictedDevicePrincipal(caller) || isNonOwnerTurnPrincipal(caller);
+      const isUntrustedCaller = isPeerCaller || isRestrictedDevicePrincipal(caller);
       const callerOriginId =
         caller?.kind === 'device'
           ? caller.deviceId
@@ -2569,9 +2521,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             ? caller.userId
             : p.sourceSessionId;
       const originPrefix = isPeerCaller ? 'peer-handoff' : isUntrustedCaller ? 'device-handoff' : 'handoff';
-      if (isPeerCaller) {
-        daemon.markPeerExposed(created.id);
-      }
       // Unconditionally record exposure, taint, and `jev-decides` ceiling on arrived handoff sessions.
       exposure.record(created.id, 'mcp', `${originPrefix}:${callerOriginId}`);
       const combinedHandoffText = [
@@ -2586,15 +2535,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         permissionMode: intersectPermissionModes(hostMode, 'jev-decides'),
         ...(isUntrustedCaller ? { turnInputParty: { party: 'other', who: `${originPrefix}:${callerOriginId}` } } : {}),
       });
-      if (isUntrustedCaller) {
-        applyNonOwnerPostureAndReclamp(
-          daemon,
-          created.id,
-          caller,
-          'session.receiveHandoff',
-          combinedHandoffText || p.title,
-        );
-      }
       return {
         ok: true,
         sessionId: created.id,
@@ -2660,7 +2600,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const snap = nativeDriver.compactionSnapshots.get(p.snapshotRef, p.sessionId);
       if (!snap) throw new Error(`Compaction snapshot not found: ${p.snapshotRef}`);
-      applyNonOwnerPostureAndReclamp(daemon, p.sessionId, requestPrincipalStorage.getStore(), 'compaction.restore', p.snapshotRef);
       sink.flushStreamingDeltas();
       const prevMessages = sink.listMessages(p.sessionId);
       const prevCount = prevMessages.length;

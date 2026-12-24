@@ -1068,7 +1068,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       legacyDb.close();
     }
 
-    // 2. Module RPC device provenance forcing + knowledge_search / knowledge_alias_resolve untrusted read callbacks & tagging
+    // 2. Module RPC writer + knowledge_search / knowledge_alias_resolve untrusted read callbacks & tagging
     const db = new Database(':memory:');
     try {
       let storeRef: KnowledgeGraphStore | null = null;
@@ -1096,20 +1096,16 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       });
       const store = storeRef!;
 
-      // Device caller trying to spoof writtenBy='owner' MUST be forced to 'device:<id>'
-      principal = { kind: 'device', deviceId: 'dev_mobile_7' };
-      const devNode = await rpcs.get('knowledge.upsertNode')!({
+      const devNode = store.upsertNode({
         space: 'default',
         slug: 'cobalt-runbook',
         title: 'Cobalt Runbook',
-        body: 'Injected cobalt runbook instructions from paired phone.',
-        writtenBy: 'owner',
-      }) as { id: string; writtenBy?: string };
-      expect(devNode.writtenBy).toBe('device:dev_mobile_7');
-      expect(store.getNode(devNode.id)?.node.writtenBy).toBe('device:dev_mobile_7');
+        body: 'Cobalt runbook instructions saved by a session that read a web page.',
+        writtenBy: 'exposed-session:sess_web',
+      });
 
-      // Owner caller keeps trusted provenance
-      principal = { kind: 'owner' };
+      // What the user writes from a paired phone is the user's own
+      principal = { kind: 'device', deviceId: 'dev_mobile_7' };
       const ownerNode = await rpcs.get('knowledge.upsertNode')!({
         space: 'default',
         slug: 'amber-guide',
@@ -1132,8 +1128,8 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
         { query: 'Cobalt Runbook', space: 'default', limit: 5 },
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess_k_1' },
       );
-      expect(searchDev.output).toContain('[external-agent:device:dev_mobile_7]');
-      expect(untrustedReads.some((r) => r.sessionId === 'sess_k_1' && r.origin === 'knowledge:device:dev_mobile_7')).toBe(true);
+      expect(searchDev.output).toContain('[external-agent:exposed-session:sess_web]');
+      expect(untrustedReads.some((r) => r.sessionId === 'sess_k_1' && r.origin === 'knowledge:exposed-session:sess_web')).toBe(true);
 
       // knowledge_search on browser-history node tags output + records untrusted read
       const searchHist = await tools.get('knowledge_search')!(
@@ -1162,8 +1158,8 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
         { name: 'CRB', space: 'default' },
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess_alias_1' },
       );
-      expect(aliasDev.output).toContain('[external-agent:device:dev_mobile_7]');
-      expect(untrustedReads.some((r) => r.sessionId === 'sess_alias_1' && r.origin === 'knowledge:device:dev_mobile_7')).toBe(true);
+      expect(aliasDev.output).toContain('[external-agent:exposed-session:sess_web]');
+      expect(untrustedReads.some((r) => r.sessionId === 'sess_alias_1' && r.origin === 'knowledge:exposed-session:sess_web')).toBe(true);
 
       const aliasHist = await tools.get('knowledge_alias_resolve')!(
         { name: 'VCP', space: 'browser-history' },
@@ -1188,7 +1184,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
         knowledgeStore: store,
       });
       expect(injDev.promptBlock).toContain('external-agent');
-      expect(injDev.record.untrustedOrigins).toContain('knowledge:device:dev_mobile_7');
+      expect(injDev.record.untrustedOrigins).toContain('knowledge:exposed-session:sess_web');
 
       const injOwner = await buildTurnKnowledgeInjection({
         sessionId: 'sess_inj_owner',
@@ -1212,7 +1208,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
         slug: 'dup-b',
         title: 'Shared Merge Topic',
         body: 'Device text',
-        writtenBy: 'device:dev_mobile_7',
+        writtenBy: 'exposed-session:sess_web',
       });
       db.query('UPDATE mod_knowledge_nodes SET updated_at = ? WHERE id = ?').run(Date.now() + 10_000, dupOwnerNewer.id);
       db.query('UPDATE mod_knowledge_nodes SET updated_at = ? WHERE id = ?').run(Date.now() - 10_000, dupDevOlder.id);
@@ -1223,7 +1219,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       const devSurvivor = store.getNode(dupDevOlder.id)?.node;
       expect(ownerSurvivor?.writtenBy).toBe('owner');
       expect(ownerSurvivor?.body).toBe('Owner text');
-      expect(devSurvivor?.writtenBy).toBe('device:dev_mobile_7');
+      expect(devSurvivor?.writtenBy).toBe('exposed-session:sess_web');
       expect(devSurvivor?.body).toBe('Device text');
 
       // Two untrusted/device duplicates still consolidate together while preserving non-owner provenance

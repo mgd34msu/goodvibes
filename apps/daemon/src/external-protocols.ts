@@ -7,9 +7,9 @@ import {
   buildDefaultExportRedactionContext,
   createSessionScopeLookup,
   isGuestPrincipal,
-  isOwnerPrincipal,
   isRelayedHttpRequest,
   isUserPrincipal,
+  linkSessionLimit,
   relayStepUpVerifiedStorage,
   requestPrincipalStorage,
   toPrincipalKey,
@@ -22,7 +22,6 @@ import { getPrincipalRedactionContext } from './principal-isolation.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
-import { applyNonOwnerPostureAndReclamp } from './non-owner-posture.ts';
 
 // ---------------------------------------------------------------------------
 // External Protocol Surfaces:
@@ -322,21 +321,6 @@ export class ExternalProtocolsHandler {
     }
   }
 
-  private enforceNonOwnerPosture(
-    principal: AuthPrincipal,
-    sessionId: string,
-    protocolSurface: string,
-    rawPrompt: string,
-  ): boolean {
-    return applyNonOwnerPostureAndReclamp(
-      this.daemon,
-      sessionId,
-      principal,
-      protocolSurface,
-      rawPrompt,
-    );
-  }
-
   private resolveOrCreateSession(
     principal: AuthPrincipal,
     opts: {
@@ -393,6 +377,7 @@ export class ExternalProtocolsHandler {
       title: safeTitle,
       ...(opts.model ? { model: opts.model } : {}),
     });
+    this.daemon.narrowSessionCeiling(created.id, undefined, linkSessionLimit(this.daemon.live.peerLinksStore, principal));
     return { ok: true, session: created };
   }
 
@@ -770,12 +755,11 @@ export class ExternalProtocolsHandler {
     readonly liveAuth: ResolvedRequestAuth;
     readonly sessionId: string;
     readonly prompt: string;
-    readonly isNonOwner: boolean;
   }): Promise<
     | { readonly ok: true; readonly outcome: TurnCompletionOutcome; readonly principal: AuthPrincipal }
     | { readonly ok: false; readonly response: Response }
   > {
-    const { req, helpers, liveAuth, sessionId, prompt, isNonOwner } = input;
+    const { req, helpers, liveAuth, sessionId, prompt } = input;
     if (req.signal.aborted) {
       return { ok: false, response: helpers.withCors(new Response('Client Closed Request', { status: 499 })) };
     }
@@ -837,7 +821,7 @@ export class ExternalProtocolsHandler {
     try {
       const prePrincipal = revalidate();
       if (!prePrincipal) return { ok: false, response: scopeLost ? forbiddenResponse() : unauthorizedResponse() };
-      outcome = await this.executeTurnAndAwait(sessionId, prompt, isNonOwner, combinedSignal);
+      outcome = await this.executeTurnAndAwait(sessionId, prompt, combinedSignal);
     } finally {
       cleanup();
     }
@@ -854,7 +838,6 @@ export class ExternalProtocolsHandler {
   private executeTurnAndAwait(
     sessionId: string,
     prompt: string,
-    isNonOwner: boolean,
     signal: AbortSignal,
     onDelta?: (delta: string) => void,
   ): Promise<TurnCompletionOutcome> {
@@ -912,9 +895,7 @@ export class ExternalProtocolsHandler {
       unsub = this.daemon.sink.subscribe(onEvent);
       try {
         const safePrompt = redactLocalText(prompt, this.daemon.secretValuesProvider());
-        const res = this.daemon.engine.sendMessage(sessionId, safePrompt, {
-          explicitOwnerTurn: !isNonOwner,
-        });
+        const res = this.daemon.engine.sendMessage(sessionId, safePrompt, { explicitOwnerTurn: true });
         targetTurnId = res.turnId;
       } catch (err) {
         finish({
@@ -1049,7 +1030,6 @@ export class ExternalProtocolsHandler {
       );
     }
     const session = sessionRes.session;
-    const isNonOwner = this.enforceNonOwnerPosture(livePrincipal, session.id, 'openai-compat', prompt);
     const completionId = `chatcmpl_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
     const createdSec = Math.floor(this.daemon.clockNow() / 1000);
     const effectiveModel = model ?? session.model ?? 'goodvibes-default';
@@ -1073,7 +1053,6 @@ export class ExternalProtocolsHandler {
           void this.executeTurnAndAwait(
             session.id,
             prompt,
-            isNonOwner,
             signal,
             (delta) => {
               const activePrincipal = revalidate();
@@ -1128,7 +1107,6 @@ export class ExternalProtocolsHandler {
       liveAuth,
       sessionId: session.id,
       prompt,
-      isNonOwner,
     });
     if (!managed.ok) return managed.response;
     const { outcome, principal: activePrincipal } = managed;
@@ -1237,7 +1215,6 @@ export class ExternalProtocolsHandler {
         );
       }
       const session = sessionRes.session;
-      const isNonOwner = this.enforceNonOwnerPosture(livePrincipal, session.id, 'v1-runs', prompt || waitForSignal || '');
       const now = this.daemon.clockNow();
       const run: TrackedExternalRun = {
         id: `run_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
@@ -1279,9 +1256,7 @@ export class ExternalProtocolsHandler {
         );
       }
 
-      const sendRes = this.daemon.engine.sendMessage(session.id, safePrompt, {
-        explicitOwnerTurn: !isNonOwner,
-      });
+      const sendRes = this.daemon.engine.sendMessage(session.id, safePrompt, { explicitOwnerTurn: true });
       run.turnId = sendRes.turnId;
       run.status = sendRes.queued ? 'queued' : 'running';
       run.updatedAt = this.daemon.clockNow();
@@ -1313,9 +1288,6 @@ export class ExternalProtocolsHandler {
       const run = this.getRunById(runId);
       if (!run) {
         return helpers.withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `Run not found: ${runId}` }, { status: 404 }));
-      }
-      if (!isOwnerPrincipal(auth.principal) && run.principalKey !== auth.principalKey) {
-        return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: 'Forbidden: run belongs to another principal' }, { status: 403 }));
       }
       if (!this.canReadSession(auth.principal, run.sessionId)) {
         return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: 'Forbidden: caller lacks scope for run session' }, { status: 403 }));
@@ -1439,9 +1411,6 @@ export class ExternalProtocolsHandler {
       if (!taskId) return a2aError(-32602, 'tasks/get requires string params.id');
       const task = this.getRunById(taskId);
       if (!task || task.kind !== 'a2a') return a2aError(-32004, `Task not found: ${taskId}`);
-      if (!isOwnerPrincipal(livePrincipal) && task.principalKey !== livePrincipalKey) {
-        return a2aError(-32003, 'Forbidden: task belongs to another principal', 403);
-      }
       if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
         return a2aError(-32003, 'Forbidden: caller lacks scope for task session', 403);
       }
@@ -1476,9 +1445,6 @@ export class ExternalProtocolsHandler {
       if (!taskId) return a2aError(-32602, 'tasks/cancel requires string params.id');
       const task = this.getRunById(taskId);
       if (!task || task.kind !== 'a2a') return a2aError(-32004, `Task not found: ${taskId}`);
-      if (!isOwnerPrincipal(livePrincipal) && task.principalKey !== livePrincipalKey) {
-        return a2aError(-32003, 'Forbidden: task belongs to another principal', 403);
-      }
       if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
         return a2aError(-32003, 'Forbidden: caller lacks scope for task session', 403);
       }
@@ -1526,8 +1492,8 @@ export class ExternalProtocolsHandler {
         ? params['id'].trim()
         : `a2a_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
       const existingTask = this.getRunById(taskId);
-      if (existingTask && existingTask.principalKey !== livePrincipalKey) {
-        return a2aError(-32003, `Task ID "${taskId}" already belongs to another principal`, 409);
+      if (existingTask && !this.canReadSession(livePrincipal, existingTask.sessionId)) {
+        return a2aError(-32003, `Task ID "${taskId}" is already used in a session this caller cannot open`, 409);
       }
       const sessionIdParam = typeof params['sessionId'] === 'string' && params['sessionId'].trim()
         ? params['sessionId'].trim()
@@ -1548,7 +1514,6 @@ export class ExternalProtocolsHandler {
         return a2aError(-32000, sessionRes.message, sessionRes.status);
       }
       const session = sessionRes.session;
-      const isNonOwner = this.enforceNonOwnerPosture(livePrincipal, session.id, 'a2a', prompt);
       const now = this.daemon.clockNow();
       const task: TrackedExternalRun = {
         id: taskId,
@@ -1582,7 +1547,6 @@ export class ExternalProtocolsHandler {
             void this.executeTurnAndAwait(
               session.id,
               prompt,
-              isNonOwner,
               signal,
               (delta) => {
                 const activePrincipal = revalidate();
@@ -1643,7 +1607,6 @@ export class ExternalProtocolsHandler {
         liveAuth,
         sessionId: session.id,
         prompt,
-        isNonOwner,
       });
       if (!managed.ok) {
         task.status = 'canceled';

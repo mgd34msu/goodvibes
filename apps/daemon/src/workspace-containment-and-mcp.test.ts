@@ -566,7 +566,7 @@ describe('regressions', () => {
     }
   });
 
-  test('owner profile refuses sessionless writes and downgrades sessionless contextBlock when a peer-exposed session exists even after exposure.clear()', async () => {
+  test('owner profile refuses sessionless writes and downgrades sessionless contextBlock when a channel session exists even with nothing exposed', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r7-owner-exp-'));
     const wsDir = join(dir, 'ws');
     mkdirSync(wsDir, { recursive: true });
@@ -581,9 +581,7 @@ describe('regressions', () => {
     });
 
     try {
-      for (const modId of ['mod-peer-links', 'mod-owner-profile']) {
-        expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: modId, enabled: true })).ok).toBe(true);
-      }
+      expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-owner-profile', enabled: true })).ok).toBe(true);
 
       const proj = await callRpc<{ id: string }>(daemon.url, daemon.token, 'project.upsert', { name: 'WS', path: wsDir });
       expect(proj.ok).toBe(true);
@@ -610,25 +608,13 @@ describe('regressions', () => {
       });
       expect(cleanOwnerSess.ok).toBe(true);
 
-      // Create peer link & have peer create/touch a session (records daemon_peer_sessions + exposure)
-      const link = await callRpc<{ bearerToken: string }>(daemon.url, daemon.token, 'peers.createLink', {
-        label: 'External Peer',
-        url: 'https://peer-owner.example.test',
-        linkOrigin: 'peer-owner.example.test',
-        requestedCeiling: 'ask',
-      });
-      expect(link.ok).toBe(true);
-      const peerSess = await callRpc<{ id: string }>(daemon.url, link.result!.bearerToken, 'session.create', {
+      // A session a chat channel writes to, with nothing in the ExposureTracker (exposure.hasAnyExposed() === false)
+      const channelSess = await callRpc<{ id: string }>(daemon.url, daemon.token, 'session.create', {
         projectId: proj.result!.id,
-        title: 'Peer Session',
+        title: 'Channel Session',
+        turnInputParty: { party: 'other', who: 'channel:test' },
       });
-      expect(peerSess.ok).toBe(true);
-      expect(daemon.sink.listExposures().some((e) => e.sessionId === peerSess.result!.id)).toBe(true);
-
-      // Owner clears raw ExposureTracker on peerSess so exposure.hasAnyExposed() === false,
-      // while daemon_peer_sessions STILL marks peerSess as a non-owner peer session!
-      const clearRes = await callRpc(daemon.url, daemon.token, 'exposure.clear', { sessionId: peerSess.result!.id });
-      expect(clearRes.ok).toBe(true);
+      expect(channelSess.ok).toBe(true);
       expect(daemon.sink.listExposures()).toEqual([]);
 
       // Sessionless owner writes MUST STILL BE REFUSED via hasAnyNonOwnerSession()!

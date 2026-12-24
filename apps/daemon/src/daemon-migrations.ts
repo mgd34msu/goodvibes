@@ -160,6 +160,116 @@ export function ensureRoomsSchema(db: Database): void {
   db.exec(DAEMON_ROOMS_V2_DDL);
 }
 
+/** How a sign-in, a machine link or an arrival from another machine of the user was named. */
+const OWN_SIGN_IN_RE =
+  /^(?:(?:owner|peer)$|(?:device|guest|user|companion|handoff-v2|peer-handoff|device-handoff|handoff):|dev_|peer_)/;
+
+/** What the user wrote from one of their own sign-ins, as it was recorded among outside text. */
+const OWN_WORDS_ORIGIN_RE =
+  /^(?:principal:|handoff-v2:|(?:peer-|device-)?handoff:|(?:memory|knowledge):device:|room:[^:]+:(?:owner$|(?:device|guest|user):))/;
+
+/**
+ * True for an exposure entry that names one of the user's own sign-ins or machines instead of
+ * something the session read. Entries that moved along with a session keep their first origin.
+ */
+export function isOwnWordsExposure(surface: string, origin: string): boolean {
+  return surface === 'peer'
+    || OWN_WORDS_ORIGIN_RE.test(origin.replace(/^(?:(?:handoff-v2-prior|cluster-replica):)+/, ''));
+}
+
+/**
+ * Sessions written to from one of the user's own sign-ins or machines lose the mark that held them
+ * to reading, the permanent ceiling that came with it, and the user's own words among their outside
+ * text. Sessions a chat channel or Home Assistant wrote to stay as they are. The level stays as
+ * stored: the one the session had before was not recorded, and the user can raise it again.
+ */
+function unlockSessionsOfOwnSignIns(db: Database): void {
+  const exposures = db
+    .query<{ session_id: string; surface: string; origin: string }, []>('SELECT session_id, surface, origin FROM session_exposure')
+    .all();
+  const channelSessions = new Set(
+    db.query<{ session_id: string }, []>('SELECT session_id FROM channel_session_bindings').all().map((r) => r.session_id),
+  );
+  for (const e of exposures) {
+    if (e.surface === 'channel' && !isOwnWordsExposure(e.surface, e.origin)) channelSessions.add(e.session_id);
+  }
+  const deleteExposure = db.query('DELETE FROM session_exposure WHERE session_id = ? AND surface = ? AND origin = ?');
+  for (const e of exposures) {
+    if (!channelSessions.has(e.session_id) && isOwnWordsExposure(e.surface, e.origin)) {
+      deleteExposure.run(e.session_id, e.surface, e.origin);
+    }
+  }
+
+  const deleteSetting = db.query('DELETE FROM settings WHERE key = ?');
+  const unlocked = new Set(
+    db.query<{ session_id: string }, []>('SELECT session_id FROM daemon_peer_sessions').all().map((r) => r.session_id),
+  );
+  const rows = db
+    .query<{ key: string; value_json: string }, []>("SELECT key, value_json FROM settings WHERE key GLOB 'session.overrides.*'")
+    .all();
+  for (const row of rows) {
+    const sessionId = row.key.slice('session.overrides.'.length);
+    if (channelSessions.has(sessionId)) continue;
+    let overrides: unknown;
+    try {
+      overrides = JSON.parse(row.value_json);
+    } catch {
+      continue;
+    }
+    if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) continue;
+    const { turnInputParty, ...kept } = overrides as Record<string, unknown>;
+    const party = turnInputParty as { readonly party?: unknown; readonly who?: unknown } | null | undefined;
+    if (party?.party !== 'other' || typeof party.who !== 'string' || !OWN_SIGN_IN_RE.test(party.who)) continue;
+    if (Object.keys(kept).length > 0) {
+      db.query('UPDATE settings SET value_json = ? WHERE key = ?').run(JSON.stringify(kept), row.key);
+    } else {
+      deleteSetting.run(row.key);
+    }
+    unlocked.add(sessionId);
+  }
+  for (const sessionId of unlocked) {
+    if (!channelSessions.has(sessionId)) deleteSetting.run(`session.ceiling.${sessionId}`);
+  }
+}
+
+/** Nothing is another machine's any more; a run stays marked when one of its sessions read outside text. */
+const OWN_MACHINES_SQL = `
+  DELETE FROM daemon_peer_sessions;
+  UPDATE daemon_workflow_run_taint
+    SET peer_exposed = 0,
+        exposed = EXISTS (
+          SELECT 1 FROM daemon_workflow_run_sessions AS step
+          JOIN session_exposure AS e ON e.session_id = step.session_id
+          WHERE step.run_id = daemon_workflow_run_taint.run_id
+        )
+    WHERE peer_exposed = 1;
+`;
+
+/** Rooms list the user's own devices as the owner, not as further members. */
+const OWN_DEVICE_ROOMS_SQL = `
+  DELETE FROM room_participants
+    WHERE principal_id GLOB 'device:*'
+      AND EXISTS (
+        SELECT 1 FROM room_participants AS kept
+        WHERE kept.room_id = room_participants.room_id
+          AND (
+            kept.principal_id = 'owner'
+            OR (kept.principal_id GLOB 'device:*' AND kept.rowid < room_participants.rowid)
+          )
+      );
+  UPDATE room_participants SET principal_id = 'owner', kind = 'owner', display_name = 'Owner', role = 'owner'
+    WHERE principal_id GLOB 'device:*';
+  UPDATE room_messages SET sender_id = 'owner', sender_kind = 'owner', sender_display_name = 'Owner'
+    WHERE sender_id GLOB 'device:*';
+  UPDATE rooms SET created_by = 'owner' WHERE created_by GLOB 'device:*';
+`;
+
+const DAEMON_ONE_OWNER_V3_CHECKSUM_SOURCE = [
+  'unlock sessions marked by the user\'s own sign-ins and machines',
+  OWN_MACHINES_SQL,
+  OWN_DEVICE_ROOMS_SQL,
+].join('\n');
+
 const DAEMON_BASELINE_V1_CHECKSUM_SOURCE = [
   MCP_SERVERS_DDL,
   DAEMON_PHONE_COMMANDS_DDL,
@@ -187,6 +297,16 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: DAEMON_ROOMS_V2_DDL,
     up(db) {
       ensureRoomsSchema(db);
+    },
+  },
+  {
+    version: 3,
+    name: 'daemon_one_owner_v3',
+    checksumSource: DAEMON_ONE_OWNER_V3_CHECKSUM_SOURCE,
+    up(db) {
+      unlockSessionsOfOwnSignIns(db);
+      db.exec(OWN_MACHINES_SQL);
+      db.exec(OWN_DEVICE_ROOMS_SQL);
     },
   },
 ];

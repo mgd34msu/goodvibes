@@ -559,12 +559,10 @@ export class McpUpstreamGateway {
         this.daemon.engine,
         this.daemon.policy,
         record.sessionId,
-        this.daemon.isPeerExposed(record.sessionId),
       );
       const wsCtx = this.resolveSessionWorkspaceContext(record.sessionId);
       const workspaceRoot = wsCtx?.workspaceRoot ?? this.daemon.dataDir;
       const ov = this.daemon.engine.getSessionOverrides(record.sessionId);
-      const isNonOwner = ov?.turnInputParty?.party === 'other' || this.daemon.isPeerExposed(record.sessionId);
       const riskClass: RiskClass = tool.riskClass;
       const taintSpec = extractOutgoingTaintSpecForTool(tool.name, argsObj);
       const ownerEmail = this.daemon.live.ownerProfileStore?.get()?.email?.trim();
@@ -581,7 +579,7 @@ export class McpUpstreamGateway {
         ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
         ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
         ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
-        ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+        ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
         goodvibesHomes: [this.daemon.dataDir],
         sandboxed: this.daemon.hasOsContainment(),
         canIsolateNetwork: false,
@@ -643,12 +641,10 @@ export class McpUpstreamGateway {
         this.daemon.engine,
         this.daemon.policy,
         record.sessionId,
-        this.daemon.isPeerExposed(record.sessionId),
       );
       const wsCtx = this.resolveSessionWorkspaceContext(record.sessionId);
       const workspaceRoot = wsCtx?.workspaceRoot ?? this.daemon.dataDir;
       const ov = this.daemon.engine.getSessionOverrides(record.sessionId);
-      const isNonOwner = ov?.turnInputParty?.party === 'other' || this.daemon.isPeerExposed(record.sessionId);
       const gate = await this.daemon.engine.gateToolAction({
         sessionId: record.sessionId,
         turnId: sess.activeTurnId ?? 'mcp_gateway',
@@ -658,7 +654,7 @@ export class McpUpstreamGateway {
         riskClass: 'read',
         summary: `MCP gateway readResource ${record.serverName}: ${uri.slice(0, 120)}`,
         rawInput: { uri },
-        ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+        ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
         goodvibesHomes: [this.daemon.dataDir],
         sandboxed: this.daemon.hasOsContainment(),
         canIsolateNetwork: false,
@@ -1030,12 +1026,10 @@ export class McpUpstreamGateway {
         this.daemon.engine,
         this.daemon.policy,
         explicitSessionId,
-        this.daemon.isPeerExposed(explicitSessionId),
       );
     }
     const wsRoot = this.daemon.resolveSessionCwd(sessionId) ?? this.daemon.dataDir;
     const ov = this.daemon.engine.getSessionOverrides(sessionId);
-    const isNonOwner = ov?.turnInputParty?.party === 'other' || this.daemon.isPeerExposed(sessionId);
     let effectiveUri = uri;
     if (explicitSessionId && targetSess) {
       const gate = await this.daemon.engine.gateToolAction({
@@ -1047,7 +1041,7 @@ export class McpUpstreamGateway {
         riskClass: 'read',
         summary: `MCP Apps HTML resource ${serverName}: ${uri.slice(0, 120)}`,
         rawInput: { uri },
-        ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+        ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
         goodvibesHomes: [this.daemon.dataDir],
         sandboxed: this.daemon.hasOsContainment(),
         canIsolateNetwork: false,
@@ -1080,7 +1074,7 @@ export class McpUpstreamGateway {
         riskClass: 'read',
         summary: `MCP Apps HTML resource ${serverName}: ${uri.slice(0, 120)}`,
         mode: effectiveMode,
-        ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+        ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
         goodvibesHomes: [this.daemon.dataDir],
         sandboxed: this.daemon.hasOsContainment(),
         signal: req.signal,

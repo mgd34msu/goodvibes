@@ -128,7 +128,7 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
 
       // Remote-access pairing HTTP redeem + paired device token auth
       await client.call('modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true });
-      const offer = await client.call<{ code: string }>('remote.createPairingCode', {});
+      const offer = await client.call<{ code: string }>('remote.createPairingCode', { scopes: ['session:read', 'session:write'] });
       const redeemResp = await fetch(`${daemon.url}/api/pair/redeem`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -151,7 +151,7 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
         body: JSON.stringify({ method: 'permissions.setMode', params: { mode: 'yolo' } }),
       });
       expect(blockedAdmin.status).toBe(403);
-      // Paired device with default ['session:read', 'session:write'] MUST be rejected with 403 on exec and network RPCs
+      // Paired device with only ['session:read', 'session:write'] MUST be rejected with 403 on exec and network RPCs
       const blockedExec = await fetch(`${daemon.url}/api/rpc`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${redeemed.bearerToken}` },

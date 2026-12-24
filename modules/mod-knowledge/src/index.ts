@@ -1715,7 +1715,7 @@ export function createKnowledgeModule(
   db: Database,
   options?: {
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
-    readonly getCallerPrincipal?: (() => { readonly kind: 'owner' | 'device'; readonly deviceId?: string | undefined } | undefined) | undefined;
+    readonly getCallerPrincipal?: (() => { readonly kind: 'owner' | 'device' } | undefined) | undefined;
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
@@ -1814,14 +1814,7 @@ export function createKnowledgeModule(
         handler: async (p) => {
           const activeStore = assertActive();
           assertNotDeviceBrowserHistorySpace('knowledge.upsertNode', p.space);
-          const caller = options?.getCallerPrincipal?.();
-          const upsertInput = caller?.kind === 'device'
-            ? {
-                ...p,
-                writtenBy: `device:${caller.deviceId?.trim() || 'unknown'}`,
-              }
-            : p;
-          const node = activeStore.upsertNode(upsertInput);
+          const node = activeStore.upsertNode(p);
           if (isActive()) {
             await activeStore.indexNodes([node], activeDisposeController.signal).catch(() => {});
           }
@@ -2067,11 +2060,7 @@ export function createKnowledgeModule(
         }),
         handler: async (p) => {
           assertNotDeviceBrowserHistorySpace('knowledge.workPlan.commit', p.spaceId);
-          const caller = options?.getCallerPrincipal?.();
-          const writtenBy = caller?.kind === 'device'
-            ? `device:${caller.deviceId?.trim() || 'unknown'}`
-            : 'owner';
-          return assertActive().commitWorkPlanTasks({ ...p, writtenBy });
+          return assertActive().commitWorkPlanTasks({ ...p, writtenBy: 'owner' });
         },
       });
       ctx.registerRpc({

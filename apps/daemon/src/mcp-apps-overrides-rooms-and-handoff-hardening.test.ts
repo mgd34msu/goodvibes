@@ -307,7 +307,7 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     }
   });
 
-  test('session.setOverrides is strictly owner-only, preserves non-owner posture & ceiling across clear/replace/widen, and evicts nativeDriver', async () => {
+  test('session.setOverrides is strictly owner-only, keeps a channel session\'s party & ceiling across clear/replace/widen, and evicts nativeDriver', async () => {
     const root = makeTmpDir('gv-ov-owner-');
     const dataDir = join(root, 'data');
     const wsDir = join(root, 'ws');
@@ -340,16 +340,15 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
 
     const proj = daemon.engine.upsertProject({ name: 'OvProj', path: wsDir });
     const adminDev = await pairDevice(daemon, ['admin'], 'AdminDev');
-    const nonAdminDev = await pairDevice(daemon, ['session:read', 'session:write'], 'NonAdminDev');
     const oidcAdminCookie = await idp.loginCookie(daemon.url);
 
-    // Non-admin device creates a session -> non-owner posture (turnInputParty: 'other', ceiling <= jev-decides), NOT peer-exposed
-    const nonOwnerCreate = await callRpc<{ readonly id: string }>(daemon.url, nonAdminDev.bearerToken, 'session.create', {
-      projectId: proj.id,
-      title: 'Non-Owner Session',
-    });
-    expect(nonOwnerCreate.body.ok).toBe(true);
-    const sid = nonOwnerCreate.body.result!.id;
+    // A session a chat channel writes to (turnInputParty: 'other', ceiling <= jev-decides)
+    const sid = daemon.engine.createSession({ projectId: proj.id, title: 'Channel Session' }).id;
+    expect((await callRpc(daemon.url, daemon.token, 'session.tightenCeiling', {
+      sessionId: sid,
+      permissionMode: 'jev-decides',
+      turnInputParty: { party: 'other', who: 'channel:test' },
+    })).body.ok).toBe(true);
     expect(daemon.engine.getSessionOverrides(sid)?.turnInputParty?.party).toBe('other');
     expect(readSessionCeiling(daemon.sink, sid)?.permissionCeiling).toBe('jev-decides');
 
@@ -683,7 +682,7 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     }
   });
 
-  test('rooms.create clamps ceiling against caller, rooms.addAgent applies non-owner posture & evicts driver, and rooms.postMessage replaces closed agent sessions', async () => {
+  test('rooms made and written to from a paired phone keep the room\'s level, and rooms.postMessage replaces closed agent sessions', async () => {
     const root = makeTmpDir('gv-rooms-hard-');
     const dataDir = join(root, 'data');
     const wsDir = join(root, 'ws');
@@ -746,18 +745,18 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     const proj = daemon.engine.upsertProject({ name: 'RoomProj', path: wsDir });
     const nonAdminDev = await pairDevice(daemon, ['session:read', 'session:write'], 'RoomDev');
 
-    // 1. Non-admin paired device requesting permissionCeiling: 'yolo' in rooms.create is clamped to 'jev-decides'
+    // 1. A room made from the phone gets the level asked for
     const roomRes = await callRpc<{ readonly room: { readonly id: string }; readonly permissionCeiling: string }>(
       daemon.url,
       nonAdminDev.bearerToken,
       'rooms.create',
-      { title: 'Clamped Room', projectId: proj.id, permissionCeiling: 'yolo' },
+      { title: 'Phone Room', projectId: proj.id, permissionCeiling: 'yolo' },
     );
     expect(roomRes.body.ok).toBe(true);
-    expect(roomRes.body.result?.permissionCeiling).toBe('jev-decides');
+    expect(roomRes.body.result?.permissionCeiling).toBe('yolo');
     const roomId = roomRes.body.result!.room.id;
 
-    // 2. Owner warms a cached codex driver on an existing owner session; non-admin device attaches it in rooms.addAgent
+    // 2. A session with a warm codex driver, attached from the phone in rooms.addAgent, stays as it is
     const warmSess = daemon.engine.createSession({ projectId: proj.id, title: 'Warm Owner Sess', driverId: 'codex' });
     const turnDone = waitForEvent(daemon, (e) => e.sessionId === warmSess.id && e.event.type === 'turn.completed');
     expect((await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: warmSess.id, content: 'warm up' })).body.ok).toBe(true);
@@ -771,10 +770,10 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
       sessionId: warmSess.id,
     });
     expect(addRes.body.ok).toBe(true);
-    expect(daemon.engine.getSessionOverrides(warmSess.id)?.turnInputParty?.party).toBe('other');
-    expect(daemon.engine.getSessionOverrides(warmSess.id)?.permissionMode).toBe('jev-decides');
-    expect(daemon.engine.policy.exposure.isExposed(warmSess.id)).toBe(true);
-    expect(driverStopCount).toBe(1);
+    expect(daemon.engine.getSessionOverrides(warmSess.id)?.turnInputParty).toBeUndefined();
+    expect(daemon.engine.getSessionOverrides(warmSess.id)?.permissionMode).toBe('yolo');
+    expect(daemon.engine.policy.exposure.isExposed(warmSess.id)).toBe(false);
+    expect(driverStopCount).toBe(0);
 
     // 3. Close the backing session, then mention @codexbot in rooms.postMessage -> MUST allocate a fresh active session (not reuse closed!)
     const closedWarm = daemon.sink.getSession(warmSess.id)!;
@@ -789,24 +788,6 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     expect(closedCreateRes.body.ok).toBe(false);
     expect(closedCreateRes.body.message ?? '').toMatch(/closed/i);
 
-    // 3b. rooms.create by non-admin device attaching an existing warmed owner session MUST clamp ceiling & evict driver
-    const warmCreateSess = daemon.engine.createSession({ projectId: proj.id, title: 'Warm Create Sess', driverId: 'codex' });
-    const warmCreateDone = waitForEvent(daemon, (e) => e.sessionId === warmCreateSess.id && e.event.type === 'turn.completed');
-    expect((await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: warmCreateSess.id, content: 'warm create' })).body.ok).toBe(true);
-    await warmCreateDone;
-    const stopBeforeCreateAttach = driverStopCount;
-    const attachCreateRes = await callRpc<{ readonly room: { readonly id: string } }>(
-      daemon.url,
-      nonAdminDev.bearerToken,
-      'rooms.create',
-      { title: 'NonOwner Attach Room', projectId: proj.id, sessionId: warmCreateSess.id, permissionCeiling: 'yolo' },
-    );
-    expect(attachCreateRes.body.ok).toBe(true);
-    expect(daemon.engine.getSessionOverrides(warmCreateSess.id)?.permissionMode).toBe('jev-decides');
-    expect(daemon.engine.getSessionOverrides(warmCreateSess.id)?.turnInputParty?.party).toBe('other');
-    expect(readSessionCeiling(daemon.sink, warmCreateSess.id)?.permissionCeiling).toBe('jev-decides');
-    expect(driverStopCount).toBe(stopBeforeCreateAttach + 1);
-
     const postRes = await callRpc<{ readonly triggeredAgents: Array<{ readonly sessionId: string }> }>(
       daemon.url,
       daemon.token,
@@ -819,8 +800,7 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     expect(triggeredSid).not.toBe(warmSess.id);
     expect(daemon.sink.getSession(triggeredSid!)?.status).not.toBe('closed');
 
-    // 4. Owner creates a 'yolo' room under host 'yolo' mode and adds @codexbot; non-admin paired device
-    // posts '@codexbot hello' via rooms.postMessage -> backing session ceiling & override MUST clamp to 'jev-decides' (never 'yolo'!)
+    // 4. A 'yolo' room under host 'yolo' mode with @codexbot: a mention written on the phone leaves its session at 'yolo'
     const ownerYoloRoomRes = await callRpc<{ readonly room: { readonly id: string }; readonly permissionCeiling: string }>(
       daemon.url,
       daemon.token,
@@ -844,15 +824,15 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
       daemon.url,
       nonAdminDev.bearerToken,
       'rooms.postMessage',
-      { roomId: yoloRoomId, content: '@codexbot hello from non-admin device' },
+      { roomId: yoloRoomId, content: '@codexbot hello from my phone' },
     );
     expect(devMentionRes.body.ok).toBe(true);
     expect(devMentionRes.body.result?.triggeredAgents[0]?.sessionId).toBe(yoloAgentSid);
     await devMentionDone;
 
-    expect(readSessionCeiling(daemon.sink, yoloAgentSid)?.permissionCeiling).toBe('jev-decides');
-    expect(daemon.engine.getSessionOverrides(yoloAgentSid)?.permissionMode).toBe('jev-decides');
-    expect(daemon.engine.getSessionOverrides(yoloAgentSid)?.turnInputParty?.party).toBe('other');
+    expect(readSessionCeiling(daemon.sink, yoloAgentSid)?.permissionCeiling).toBe('yolo');
+    expect(daemon.engine.getSessionOverrides(yoloAgentSid)?.permissionMode).toBe('yolo');
+    expect(daemon.engine.getSessionOverrides(yoloAgentSid)?.turnInputParty).toBeUndefined();
 
     // 5. Suspended backing agent session MUST reject cleanly on rooms.postMessage mention (never call sendMessage on suspended)
     const suspSess = daemon.sink.getSession(yoloAgentSid)!;
@@ -914,7 +894,6 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     const oidcSid = oidcHo.body.result!.sessionId;
     expect(daemon.engine.policy.exposure.isExposed(oidcSid)).toBe(true);
     expect(daemon.engine.policy.taintLedger.getSources(oidcSid).length).toBeGreaterThan(0);
-    expect(daemon.engine.getSessionOverrides(oidcSid)?.turnInputParty?.party).toBe('other');
     expect(daemon.engine.getSessionOverrides(oidcSid)?.permissionMode).toBe('jev-decides');
 
     // 2. Owner calling session.receiveHandoff ALSO unconditionally records exposure + taint + <= jev-decides ceiling

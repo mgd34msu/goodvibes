@@ -279,43 +279,6 @@ export function isSessionScopedPrincipal(principal: AuthPrincipal | undefined): 
   return Boolean(principal?.sessionId);
 }
 
-/**
- * True when turns initiated by this principal must carry `turnInputParty: { party: 'other' }`,
- * exposure + taint tracking, and ceiling intersection (never treated as OS-local owner).
- */
-export function isNonOwnerTurnPrincipal(principal: AuthPrincipal | undefined): boolean {
-  if (!principal) return false;
-  if (principal.kind === 'guest') return true;
-  if (principal.kind === 'user') return true;
-  if (principal.kind === 'device') {
-    return principal.peerCeiling !== undefined || !principal.scopes.includes('admin');
-  }
-  return false;
-}
-
-export function getPrincipalPermissionCeiling(principal: AuthPrincipal | undefined): PermissionMode | undefined {
-  if (!principal) return undefined;
-  if (principal.kind === 'device') {
-    return principal.peerCeiling;
-  }
-  if (principal.kind === 'guest') {
-    return principal.role === 'participate' ? 'ask' : 'plan';
-  }
-  if (principal.kind === 'user') {
-    switch (principal.role) {
-      case 'viewer':
-        return 'plan';
-      case 'participant':
-        return 'ask';
-      case 'editor':
-        return 'jev-decides';
-      case 'admin':
-        return principal.workspaceIds !== undefined ? 'jev-decides' : undefined;
-    }
-  }
-  return undefined;
-}
-
 export const toPrincipalKey = (principal: AuthPrincipal): string => {
   switch (principal.kind) {
     case 'owner':
@@ -631,15 +594,21 @@ export function authorizePrincipalRpc(
   if (principal.peerCeiling !== undefined && policy.peerAllowed !== true) {
     return denyRpcAuth('FORBIDDEN_PEER_DENIED', `Peer link "${principal.deviceId}" is not permitted to invoke "${method}"`);
   }
+  // A device adds a passkey only through the WebAuthn ceremony and only when it was offered one;
+  // admin scope gives it neither.
+  if (method === 'stepup.credentials.register') {
+    return denyRpcAuth(
+      'FORBIDDEN_OWNER_ONLY',
+      `Paired device "${principal.deviceId}" must register a passkey with stepup.registration.begin and stepup.registration.complete`,
+    );
+  }
+  if (PASSKEY_OFFER_RPC_METHODS.has(method)) {
+    return principal.peerCeiling === undefined && hasPasskeyRegOffer?.(principal.deviceId) === true
+      ? { ok: true }
+      : denyRpcAuth('FORBIDDEN_MISSING_SCOPE', `Paired device "${principal.deviceId}" has no passkey registration offer`);
+  }
   const scopes = new Set(principal.scopes);
   if (scopes.has('admin')) return { ok: true };
-  if (
-    PASSKEY_OFFER_RPC_METHODS.has(method)
-    && principal.peerCeiling === undefined
-    && hasPasskeyRegOffer?.(principal.deviceId) === true
-  ) {
-    return { ok: true };
-  }
   if (policy.access === 'admin') {
     return denyRpcAuth('FORBIDDEN_ADMIN_REQUIRED', `Paired device "${principal.deviceId}" lacks "admin" scope required for "${method}"`);
   }

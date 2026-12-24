@@ -46,19 +46,13 @@ import {
 import {
   buildDefaultExportRedactionContext,
   intersectPermissionModes,
-  isPeerPrincipal,
   readSessionCeiling,
-  requestPrincipalStorage,
 } from './auth-principals.ts';
 import type {
   DaemonContext,
   SpawnDelegatedSessionRequest,
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
-import {
-  applyNonOwnerPostureAndReclamp,
-  getEffectivePrincipalPermissionCeiling,
-} from './non-owner-posture.ts';
 
 export interface DaemonClusterBridges {
   readonly getJobLeaseManager: () => ClusterJobLeaseManager | null;
@@ -168,11 +162,9 @@ export type ClusterBridgeDaemonPort = Pick<
   | 'secretValuesProvider'
   | 'assertDriverAllowedByManagedPolicy'
   | 'resolveTargetProject'
-  | 'markPeerExposed'
   | 'narrowSessionCeiling'
   | 'releaseDelegatedChild'
   | 'markDelegatedChild'
-  | 'isPeerExposed'
   | 'isTriggerOrigin'
   | 'markTriggerOrigin'
   | 'delegationDepth'
@@ -870,7 +862,6 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
           ...(rawModel ? { model: rawModel } : {}),
         });
         job.localSessionId = localSess.id;
-        daemon.markPeerExposed(localSess.id);
         daemon.narrowSessionCeiling(localSess.id, undefined, { permissionMode: effectiveMode });
 
         let deltaSeq = 0;
@@ -1211,15 +1202,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
     );
     const parentCeiling = req.parentSessionId ? readSessionCeiling(daemon.sink, req.parentSessionId)?.permissionCeiling : undefined;
-    const caller = requestPrincipalStorage.getStore();
-    const callerCeiling = getEffectivePrincipalPermissionCeiling(caller);
-    let jobCeiling: PermissionMode = hostMode;
-    if (parentCeiling) {
-      jobCeiling = intersectPermissionModes(jobCeiling, parentCeiling);
-    }
-    if (callerCeiling) {
-      jobCeiling = intersectPermissionModes(jobCeiling, callerCeiling);
-    }
+    const jobCeiling = parentCeiling ? intersectPermissionModes(hostMode, parentCeiling) : hostMode;
     const clusterRt = daemon.live.optInRuntimes.cluster;
     if (!clusterRt) return null;
     const { effectiveMode } = clusterRt.computeEffectiveSessionPermissionMode({
@@ -1242,18 +1225,11 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     if (req.parentSessionId) {
       daemon.exposure.inherit(req.parentSessionId, child.id);
       daemon.policy.taintLedger.inherit(req.parentSessionId, child.id);
-      if (daemon.isPeerExposed(req.parentSessionId)) {
-        daemon.markPeerExposed(child.id);
-      }
       if (daemon.isTriggerOrigin(req.parentSessionId)) {
         daemon.markTriggerOrigin(child.id, req.parentSessionId);
       }
     }
-    if (isPeerPrincipal(caller)) {
-      daemon.markPeerExposed(child.id);
-    }
     daemon.narrowSessionCeiling(child.id, req.parentSessionId, { permissionMode: effectiveMode });
-    applyNonOwnerPostureAndReclamp(daemon as DaemonContext, child.id, caller, 'delegate.spawn', req.prompt);
     const parentDepth = req.parentSessionId ? (daemon.delegationDepth.get(req.parentSessionId) ?? 0) : 0;
     daemon.markDelegatedChild(child.id, parentDepth + 1);
 

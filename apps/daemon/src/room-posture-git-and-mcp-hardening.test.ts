@@ -510,7 +510,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     }, {})).not.toBeNull();
   });
 
-  test('non-owner posture & live-global reclamp apply across branch.switch (evicting native driver), rewind, compaction.restore, fork, compact, and local + remote delegation', async () => {
+  test('branch.switch, rewind, compaction.restore, fork, compact, and local + remote delegation from a paired phone or another sign-in keep the user level', async () => {
     const dir = makeTempDir('gv-posture-mut-');
     const dataDir = join(dir, 'data');
     const wsDir = join(dir, 'ws');
@@ -543,21 +543,21 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     activeDaemons.push(daemon);
     const ownerAuth = { authorization: `Bearer ${daemon.token}` };
 
-    // Put host in yolo mode so reclamp to jev-decides for non-admin device is visibly proven!
+    // Put host in yolo mode so any lowering would show
     expect((await callRpc(daemon.url, ownerAuth, 'permissions.setMode', { mode: 'yolo' })).body.ok).toBe(true);
     const proj = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'project.upsert', { name: 'WS', path: wsDir })).body.result!;
     const devToken = await pairDeviceToken(daemon.url, daemon.token, ['session:read', 'session:write'], 'NonAdminDev', 'dev-posture-1');
     const devAuth = { authorization: `Bearer ${devToken}` };
 
-    const assertClampedNonOwner = (sid: string): void => {
-      const ov = daemon.engine.getSessionOverrides(sid);
-      expect(ov?.turnInputParty?.party).toBe('other');
-      expect(ov?.permissionMode).toBe('jev-decides');
-      expect(readSessionCeiling(daemon.sink, sid)?.permissionCeiling).toBe('jev-decides');
-      expect(daemon.sink.listExposures().some((e) => e.sessionId === sid)).toBe(true);
+    const assertUserLevelKept = (sid: string, on = daemon): void => {
+      const ov = on.engine.getSessionOverrides(sid);
+      expect(ov?.turnInputParty).toBeUndefined();
+      expect(ov?.permissionMode ?? 'yolo').toBe('yolo');
+      expect(readSessionCeiling(on.sink, sid)?.permissionCeiling ?? 'yolo').toBe('yolo');
+      expect(on.sink.listExposures().some((e) => e.sessionId === sid)).toBe(false);
     };
 
-    // 1. session.branch.switch: run an owner turn on native driver (caches native session), then switch branch as non-admin device
+    // 1. session.branch.switch after a turn
     const sBranch = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
       projectId: proj.id,
       title: 'BranchSess',
@@ -567,7 +567,6 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     const t1Done = waitForEvent(daemon.sink, (e) => e.sessionId === sBranch.id && e.event.type === 'turn.completed');
     await callRpc(daemon.url, ownerAuth, 'turn.send', { sessionId: sBranch.id, content: 'owner hello' });
     await t1Done;
-    const startsBeforeSwitch = nativeDriver.startCount;
     const msgsBranch = daemon.sink.listMessages(sBranch.id);
     expect(msgsBranch.length).toBeGreaterThanOrEqual(2);
     const switchRes = await callRpc(daemon.url, devAuth, 'session.branch.switch', {
@@ -575,15 +574,9 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
       targetLeafId: msgsBranch[0]!.id,
     });
     expect(switchRes.body.ok).toBe(true);
-    assertClampedNonOwner(sBranch.id);
+    assertUserLevelKept(sBranch.id);
 
-    // Next turn MUST launch a fresh native driver session (previous owner native session was evicted!)
-    const t2Done = waitForEvent(daemon.sink, (e) => e.sessionId === sBranch.id && e.event.type === 'turn.completed');
-    await callRpc(daemon.url, ownerAuth, 'turn.send', { sessionId: sBranch.id, content: 'post-switch turn' });
-    await t2Done;
-    expect(nativeDriver.startCount).toBeGreaterThan(startsBeforeSwitch);
-
-    // 2. session.rewind by non-admin device
+    // 2. session.rewind
     const sRewind = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
       projectId: proj.id,
       title: 'RewindSess',
@@ -596,9 +589,9 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
       upToMessageId: rwMsg1.id,
     });
     expect(rwRes.body.ok).toBe(true);
-    assertClampedNonOwner(sRewind.id);
+    assertUserLevelKept(sRewind.id);
 
-    // 3. compaction.restore by non-admin device on default-native daemon (with active compactionSnapshots store)
+    // 3. compaction.restore on default-native daemon (with active compactionSnapshots store)
     const compactDir = makeTempDir('gv-compact-restore-');
     const compactDataDir = join(compactDir, 'data');
     const compactWsDir = join(compactDir, 'ws');
@@ -653,13 +646,9 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
       snapshotRef: ownerCompact.body.result!.snapshotId!,
     });
     expect(restoreRes.body.ok).toBe(true);
-    const compactOv = compactDaemon.engine.getSessionOverrides(sCompact.id);
-    expect(compactOv?.turnInputParty?.party).toBe('other');
-    expect(compactOv?.permissionMode).toBe('jev-decides');
-    expect(readSessionCeiling(compactDaemon.sink, sCompact.id)?.permissionCeiling).toBe('jev-decides');
-    expect(compactDaemon.sink.listExposures().some((e) => e.sessionId === sCompact.id)).toBe(true);
+    assertUserLevelKept(sCompact.id, compactDaemon);
 
-    // 4. session.fork and session.compact by non-admin device
+    // 4. session.fork and session.compact
     const sForkSrc = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
       projectId: proj.id,
       title: 'ForkSrc',
@@ -679,29 +668,28 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
       title: 'DevFork',
     });
     expect(forkRes.body.ok).toBe(true);
-    assertClampedNonOwner(forkRes.body.result!.id);
+    assertUserLevelKept(forkRes.body.result!.id);
 
     const compactRes = await callRpc(daemon.url, devAuth, 'session.compact', {
       sessionId: sForkSrc.id,
       maxChars: 500,
     });
     expect(compactRes.body.ok).toBe(true);
-    assertClampedNonOwner(sForkSrc.id);
+    assertUserLevelKept(sForkSrc.id);
 
-    // 5. Local delegate.spawn by non-admin device
+    // 5. Local delegate.spawn
     const delRes = await callRpc<{ sessionId: string }>(daemon.url, devAuth, 'delegate.spawn', {
       projectId: proj.id,
       title: 'DevDelegate',
-      prompt: 'delegated untrusted prompt',
+      prompt: 'delegated prompt',
       driverId: 'native',
       model: 'openai/gpt-4.1',
     });
     expect(delRes.body.ok).toBe(true);
-    assertClampedNonOwner(delRes.body.result!.sessionId);
+    assertUserLevelKept(delRes.body.result!.sessionId);
 
-    // 6. Remote cluster delegation (trySpawnRemoteDelegatedSession): non-owner OIDC admin user
-    //    spawns remote GPU worker over a real encrypted loopback mesh and records non-owner
-    //    exposure + turnInputParty before replication!
+    // 6. Remote cluster delegation (trySpawnRemoteDelegatedSession) from an OIDC sign-in
+    //    to a remote GPU worker over a real encrypted loopback mesh
     expect((await callRpc(daemon.url, ownerAuth, 'modules.setEnabled', { moduleId: 'mod-cluster', enabled: true })).body.ok).toBe(true);
     const createdGroupRes = await callRpc<{ joinKey: string }>(daemon.url, ownerAuth, 'cluster.group.create', {
       name: 'posture-mesh',
@@ -767,14 +755,12 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
       const remoteSpawnRes = await callRpc<{ sessionId: string; hostNodeId?: string }>(daemon.url, adminHeaders, 'delegate.spawn', {
         projectId: proj.id,
         title: 'RemoteAdminDelegate',
-        prompt: 'remote non-owner user task',
+        prompt: 'remote task',
         placement: { requiredCapabilities: ['gpu'], fallbackLocal: false },
       });
       expect(remoteSpawnRes.body.ok).toBe(true);
       expect(remoteSpawnRes.body.result?.hostNodeId).toBe('worker-gpu-posture-1');
-      const remoteSid = remoteSpawnRes.body.result!.sessionId;
-      expect(daemon.engine.getSessionOverrides(remoteSid)?.turnInputParty?.party).toBe('other');
-      expect(daemon.sink.listExposures().some((e) => e.sessionId === remoteSid && e.surface === 'delegate.spawn')).toBe(true);
+      assertUserLevelKept(remoteSpawnRes.body.result!.sessionId);
     } finally {
       await workerCluster.dispose();
       workerDb.close();
@@ -1002,7 +988,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     expect('repoPath' in sanitizedCp).toBe(false);
   });
 
-  test('external protocols clamp non-admin devices on yolo host, redact persisted prompts, and block read-only A2A tasks/cancel', async () => {
+  test('external protocols keep the user level for a paired device, redact persisted prompts, and block read-only A2A tasks/cancel', async () => {
     const dir = makeTempDir('gv-ext-proto-');
     const dataDir = join(dir, 'data');
     const wsDir = join(dir, 'ws');
@@ -1051,7 +1037,9 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     const writeDevToken = await pairDeviceToken(daemon.url, daemon.token, ['session:read', 'session:write'], 'WriteDev', 'dev-ext-write');
     const readOnlyDevToken = await pairDeviceToken(daemon.url, daemon.token, ['session:read'], 'ReadOnlyDev', 'dev-ext-ro');
 
-    // 1. /v1/chat/completions clamps non-admin device to jev-decides on yolo host & redacts secret before persisting
+    const levelOf = (sid: string): string => daemon.engine.getSessionOverrides(sid)?.permissionMode ?? 'yolo';
+
+    // 1. /v1/chat/completions stays at the user's level & redacts secret before persisting
     const chatRes = await fetch(`${daemon.url}/v1/chat/completions`, {
       method: 'POST',
       headers: { authorization: `Bearer ${writeDevToken}`, 'content-type': 'application/json' },
@@ -1059,12 +1047,12 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     });
     expect(chatRes.status).toBe(200);
     const chatBody = (await chatRes.json()) as { session_id: string };
-    expect(daemon.engine.getSessionOverrides(chatBody.session_id)?.permissionMode).toBe('jev-decides');
-    expect(daemon.engine.getSessionOverrides(chatBody.session_id)?.turnInputParty?.party).toBe('other');
+    expect(levelOf(chatBody.session_id)).toBe('yolo');
+    expect(daemon.engine.getSessionOverrides(chatBody.session_id)?.turnInputParty).toBeUndefined();
     const chatMsgs = daemon.sink.listMessages(chatBody.session_id);
     expect(chatMsgs.some((m) => m.content.includes(extSecret))).toBe(false);
 
-    // 2. /v1/runs clamps non-admin device & redacts persisted prompt and session title
+    // 2. /v1/runs does the same & redacts persisted prompt and session title
     const runRes = await fetch(`${daemon.url}/v1/runs`, {
       method: 'POST',
       headers: { authorization: `Bearer ${writeDevToken}`, 'content-type': 'application/json' },
@@ -1072,7 +1060,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     });
     expect(runRes.status).toBe(202);
     const runBody = (await runRes.json()) as { session_id: string };
-    expect(daemon.engine.getSessionOverrides(runBody.session_id)?.permissionMode).toBe('jev-decides');
+    expect(levelOf(runBody.session_id)).toBe('yolo');
     expect(daemon.sink.listMessages(runBody.session_id).some((m) => m.content.includes(extSecret))).toBe(false);
     expect(daemon.sink.getSession(runBody.session_id)?.title).not.toContain(extSecret);
 
@@ -1089,7 +1077,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     });
     expect(a2aSend.status).toBe(200);
     const a2aSendBody = (await a2aSend.json()) as { result: { sessionId: string } };
-    expect(daemon.engine.getSessionOverrides(a2aSendBody.result.sessionId)?.permissionMode).toBe('jev-decides');
+    expect(levelOf(a2aSendBody.result.sessionId)).toBe('yolo');
     expect(daemon.sink.listMessages(a2aSendBody.result.sessionId).some((m) => m.content.includes(extSecret))).toBe(false);
 
     const roCancel = await fetch(`${daemon.url}/a2a`, {
@@ -1247,175 +1235,24 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     expect(hugeTextRpc.body.message ?? hugeTextRpc.body.error).toMatch(/2 MiB|2097152|exceeded maximum allowed size/i);
   });
 
-  test('non-owner posture, live-global reclamp, and cached driver eviction apply on session.update, session.workspace.{attach,detach}, and session.branch.summarize', async () => {
-    const dir = makeTempDir('gv-posture-rem4-');
+  test('queue.delete rejects missing and closed sessions', async () => {
+    const dir = makeTempDir('gv-queue-del-');
     const dataDir = join(dir, 'data');
     const wsA = join(dir, 'ws-a');
-    const wsB = join(dir, 'ws-b');
     mkdirSync(dataDir, { recursive: true });
     mkdirSync(wsA, { recursive: true });
-    mkdirSync(wsB, { recursive: true });
 
-    const nativeDriver = new TrackingNativeDriver({
-      tools: new ToolRegistry(),
-      env: { OPENAI_API_KEY: 'test-key-posture-rem4' },
-      fetchImpl: async () =>
-        Response.json({
-          id: 'chatcmpl-test',
-          object: 'chat.completion',
-          created: Math.floor(Date.now() / 1000),
-          model: 'gpt-4.1',
-          choices: [{ index: 0, message: { role: 'assistant', content: 'ok-reply' }, finish_reason: 'stop' }],
-          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
-        }),
-    });
-
-    const idp = createOidcMockIdp();
     const daemon = await startDaemon({
       dataDir,
       host: '127.0.0.1',
       port: 0,
       writeDiscoveryFile: false,
       managedPolicy: null,
-      customDrivers: [nativeDriver],
     });
     activeDaemons.push(daemon);
     const ownerAuth = { authorization: `Bearer ${daemon.token}` };
-    expect((await callRpc(daemon.url, ownerAuth, 'permissions.setMode', { mode: 'yolo' })).body.ok).toBe(true);
-
     const projA = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'project.upsert', { name: 'WsA', path: wsA })).body.result!;
-    const projB = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'project.upsert', { name: 'WsB', path: wsB })).body.result!;
-    const devToken = await pairDeviceToken(daemon.url, daemon.token, ['session:read', 'session:write'], 'NonAdminMut', 'dev-rem4-1');
-    const devAuth = { authorization: `Bearer ${devToken}` };
 
-    expect((await callRpc(daemon.url, ownerAuth, 'auth.oidc.configure', {
-      enabled: true,
-      issuerUrl: idp.issuerBase,
-      clientId: 'gv-editor-ws',
-      clientSecret: 'test-oidc-editor',
-      redirectUri: `${daemon.url}/api/auth/oidc/callback`,
-      roleMapping: { editors: 'editor' },
-      defaultRole: 'viewer',
-      allowInsecureLoopback: true,
-    })).body.ok).toBe(true);
-    idp.setNextUser({ sub: 'u-ws-editor', email: 'editor@example.test', groups: ['editors'] });
-    const editorCookie = await idp.loginCookie(daemon.url);
-    const editorAuth = { cookie: editorCookie, origin: daemon.url };
-
-    const warmOwnerTurn = async (sid: string): Promise<void> => {
-      const done = waitForEvent(daemon.sink, (e) => e.sessionId === sid && e.event.type === 'turn.completed');
-      expect((await callRpc(daemon.url, ownerAuth, 'turn.send', { sessionId: sid, content: 'warm owner turn' })).body.ok).toBe(true);
-      await done;
-    };
-
-    // 1. session.update by non-admin device -> non-owner posture + reclamp + cached native driver eviction
-    const sUpdate = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
-      projectId: projA.id,
-      title: 'UpdateSess',
-      driverId: 'native',
-      model: 'openai/gpt-4.1',
-    })).body.result!;
-    await warmOwnerTurn(sUpdate.id);
-    const startsBeforeUpdate = nativeDriver.startCount;
-    expect((await callRpc(daemon.url, devAuth, 'session.update', {
-      sessionId: sUpdate.id,
-      title: 'Untrusted Renamed Title',
-    })).body.ok).toBe(true);
-    expect(daemon.engine.getSessionOverrides(sUpdate.id)?.turnInputParty?.party).toBe('other');
-    expect(daemon.engine.getSessionOverrides(sUpdate.id)?.permissionMode).toBe('jev-decides');
-    expect(readSessionCeiling(daemon.sink, sUpdate.id)?.permissionCeiling).toBe('jev-decides');
-    expect(daemon.sink.listExposures().some((e) => e.sessionId === sUpdate.id && e.surface === 'session.update')).toBe(true);
-    await warmOwnerTurn(sUpdate.id);
-    expect(nativeDriver.startCount).toBeGreaterThan(startsBeforeUpdate);
-
-    // 2. session.workspace.attach by non-owner OIDC editor -> non-owner posture + reclamp + driver eviction
-    const sAttach = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
-      projectId: projA.id,
-      title: 'AttachSess',
-      driverId: 'native',
-      model: 'openai/gpt-4.1',
-    })).body.result!;
-    await warmOwnerTurn(sAttach.id);
-    const startsBeforeAttach = nativeDriver.startCount;
-    expect((await callRpc(daemon.url, editorAuth, 'session.workspace.attach', {
-      sessionId: sAttach.id,
-      path: wsB,
-      projectId: projB.id,
-    })).body.ok).toBe(true);
-    expect(daemon.engine.getSessionOverrides(sAttach.id)?.turnInputParty?.party).toBe('other');
-    expect(daemon.sink.listExposures().some((e) => e.sessionId === sAttach.id && e.surface === 'session.workspace.attach')).toBe(true);
-    await warmOwnerTurn(sAttach.id);
-    expect(nativeDriver.startCount).toBeGreaterThan(startsBeforeAttach);
-
-    // 3. session.workspace.detach by non-owner OIDC editor -> non-owner posture + reclamp + driver eviction
-    const sDetach = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
-      projectId: projA.id,
-      title: 'DetachSess',
-      driverId: 'native',
-      model: 'openai/gpt-4.1',
-    })).body.result!;
-    expect((await callRpc(daemon.url, ownerAuth, 'session.workspace.attach', {
-      sessionId: sDetach.id,
-      path: wsB,
-      projectId: projB.id,
-    })).body.ok).toBe(true);
-    await warmOwnerTurn(sDetach.id);
-    const startsBeforeDetach = nativeDriver.startCount;
-    expect((await callRpc(daemon.url, editorAuth, 'session.workspace.detach', {
-      sessionId: sDetach.id,
-      path: wsB,
-    })).body.ok).toBe(true);
-    expect(daemon.engine.getSessionOverrides(sDetach.id)?.turnInputParty?.party).toBe('other');
-    expect(daemon.sink.listExposures().some((e) => e.sessionId === sDetach.id && e.surface === 'session.workspace.detach')).toBe(true);
-    await warmOwnerTurn(sDetach.id);
-    expect(nativeDriver.startCount).toBeGreaterThan(startsBeforeDetach);
-
-    // 4. session.branch.summarize by non-admin device -> non-owner posture + reclamp + cached native driver eviction
-    const sSumm = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
-      projectId: projA.id,
-      title: 'SummSess',
-      driverId: 'native',
-      model: 'openai/gpt-4.1',
-    })).body.result!;
-    await warmOwnerTurn(sSumm.id);
-    const summMsgs = daemon.sink.listMessages(sSumm.id);
-    expect(summMsgs.length).toBeGreaterThan(0);
-    const startsBeforeSumm = nativeDriver.startCount;
-    const summRes = await callRpc(daemon.url, devAuth, 'session.branch.summarize', {
-      sessionId: sSumm.id,
-      leafMessageId: summMsgs[summMsgs.length - 1]!.id,
-      summary: 'untrusted branch summary injection',
-    });
-    expect(summRes.body).toMatchObject({ ok: true });
-    expect(daemon.engine.getSessionOverrides(sSumm.id)?.turnInputParty?.party).toBe('other');
-    expect(daemon.engine.getSessionOverrides(sSumm.id)?.permissionMode).toBe('jev-decides');
-    expect(readSessionCeiling(daemon.sink, sSumm.id)?.permissionCeiling).toBe('jev-decides');
-    expect(daemon.sink.listExposures().some((e) => e.sessionId === sSumm.id && e.surface === 'session.branch.summarize')).toBe(true);
-    await warmOwnerTurn(sSumm.id);
-    expect(nativeDriver.startCount).toBeGreaterThan(startsBeforeSumm);
-
-    // 5. session.create by non-admin device and OIDC editor -> non-owner posture + taint + reclamped ceiling
-    const devCreated = (await callRpc<{ id: string }>(daemon.url, devAuth, 'session.create', {
-      projectId: projA.id,
-      title: 'Device Created Untrusted Session',
-      driverId: 'native',
-      model: 'openai/gpt-4.1',
-    })).body.result!;
-    expect(daemon.engine.getSessionOverrides(devCreated.id)?.turnInputParty?.party).toBe('other');
-    expect(daemon.engine.getSessionOverrides(devCreated.id)?.permissionMode).toBe('jev-decides');
-    expect(readSessionCeiling(daemon.sink, devCreated.id)?.permissionCeiling).toBe('jev-decides');
-    expect(daemon.sink.listExposures().some((e) => e.sessionId === devCreated.id && e.surface === 'session.create')).toBe(true);
-
-    const editorCreated = (await callRpc<{ id: string }>(daemon.url, editorAuth, 'session.create', {
-      projectId: projA.id,
-      title: 'Editor Created Session',
-      driverId: 'native',
-      model: 'openai/gpt-4.1',
-    })).body.result!;
-    expect(daemon.engine.getSessionOverrides(editorCreated.id)?.turnInputParty?.party).toBe('other');
-    expect(daemon.sink.listExposures().some((e) => e.sessionId === editorCreated.id && e.surface === 'session.create')).toBe(true);
-
-    // 6. queue.delete rejects missing/closed sessions and applies non-owner posture + cached driver eviction
     const missingQDel = await callRpc(daemon.url, ownerAuth, 'queue.delete', {
       sessionId: 'sess_does_not_exist',
       itemId: 'q_none',
@@ -1434,27 +1271,6 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
       itemId: 'q_closed',
     });
     expect(closedQDel.body.ok).toBe(false);
-
-    const sQueueDel = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
-      projectId: projA.id,
-      title: 'QueueDelPostureSess',
-      driverId: 'native',
-      model: 'openai/gpt-4.1',
-    })).body.result!;
-    await warmOwnerTurn(sQueueDel.id);
-    const startsBeforeQDel = nativeDriver.startCount;
-    const devQDel = await callRpc<{ ok: boolean; deleted: boolean }>(daemon.url, devAuth, 'queue.delete', {
-      sessionId: sQueueDel.id,
-      itemId: 'nonexistent-queue-item',
-    });
-    expect(devQDel.body.ok).toBe(true);
-    expect(devQDel.body.result?.deleted).toBe(false);
-    expect(daemon.engine.getSessionOverrides(sQueueDel.id)?.turnInputParty?.party).toBe('other');
-    expect(daemon.engine.getSessionOverrides(sQueueDel.id)?.permissionMode).toBe('jev-decides');
-    expect(readSessionCeiling(daemon.sink, sQueueDel.id)?.permissionCeiling).toBe('jev-decides');
-    expect(daemon.sink.listExposures().some((e) => e.sessionId === sQueueDel.id && e.surface === 'queue.delete')).toBe(true);
-    await warmOwnerTurn(sQueueDel.id);
-    expect(nativeDriver.startCount).toBeGreaterThan(startsBeforeQDel);
   });
 
   test('room-bound guest cannot enumerate or access sibling rooms sharing the same sessionId via rooms.list or rooms.get', async () => {

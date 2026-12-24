@@ -97,6 +97,19 @@ const MOD_MEMORY_V2_REPLICATION_DDL = `
   CREATE INDEX IF NOT EXISTS idx_mod_memory_tombstones_lamport_rev ON mod_memory_tombstones(lamport_rev);
 `;
 
+/**
+ * What the user saved from their own devices and machines is the user's, not outside text: the
+ * writer becomes the owner and the device entries leave the provenance list.
+ */
+const MOD_MEMORY_V4_OWN_DEVICE_WRITERS_SQL = `
+  UPDATE mod_memories SET written_by = 'owner' WHERE written_by GLOB 'device:*';
+  UPDATE mod_memories SET provenance_json = (
+      SELECT json_group_array(entry.value) FROM json_each(mod_memories.provenance_json) AS entry
+      WHERE entry.value NOT GLOB 'device:*'
+    )
+    WHERE json_valid(provenance_json) AND provenance_json LIKE '%"device:%';
+`;
+
 export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -176,6 +189,14 @@ export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
         ).run(String(clock));
       }
+    },
+  },
+  {
+    version: 4,
+    name: 'mod_memory_v4_own_device_writers',
+    checksumSource: MOD_MEMORY_V4_OWN_DEVICE_WRITERS_SQL,
+    up(db: Database): void {
+      db.exec(MOD_MEMORY_V4_OWN_DEVICE_WRITERS_SQL);
     },
   },
 ];

@@ -1205,7 +1205,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(a2aSubText).toContain('"final":true');
     expect(a2aSubText).not.toContain(secretLeakCandidate);
 
-    // 7. Non-owner paired device calling /v1/chat/completions is unconditionally forced to turnInputParty: 'other' + exposed
+    // 7. What the user sends over /v1/chat/completions with a paired device's token is the user's own text
     const enableRemote = await callRpc(daemon.url, daemon.token, 'modules.setEnabled', {
       moduleId: 'mod-remote-access',
       enabled: true,
@@ -1235,10 +1235,10 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     });
     expect(devChat.status).toBe(200);
     const devChatJson = (await devChat.json()) as { session_id: string };
-    expect(daemon.engine.getSessionOverrides(devChatJson.session_id)?.turnInputParty?.party).toBe('other');
-    expect(daemon.sink.listExposures().some((e) => e.sessionId === devChatJson.session_id)).toBe(true);
+    expect(daemon.engine.getSessionOverrides(devChatJson.session_id)?.turnInputParty).toBeUndefined();
+    expect(daemon.sink.listExposures().some((e) => e.sessionId === devChatJson.session_id)).toBe(false);
 
-    // Non-owner device is blocked from secretPrompt.submit (owner-only -> 403)
+    // Paired device is blocked from secretPrompt.submit (owner-only -> 403)
     const devSecretSubmit = await callRpc(daemon.url, devToken, 'secretPrompt.submit', {
       promptId: 'sp_none',
       value: 'nope',

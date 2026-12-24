@@ -327,7 +327,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
     }
   });
 
-  test('F15: dynamic non-admin and peer ceilings clamp immediately when global mode locks down and preserve peer ceiling on unlock', async () => {
+  test('F15: sessions from a paired phone keep the user level, ones from a machine link its level, and both follow a global lockdown', async () => {
     const dir = makeTempDir('gv-c10-f15-');
     const ws = join(dir, 'ws');
     mkdirSync(ws, { recursive: true });
@@ -363,8 +363,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       const ownerSid = ownerSess.result!.id;
       expect(daemon.engine.getSessionOverrides(ownerSid)?.permissionMode).toBe('yolo');
 
-      // Non-admin device creates a session requesting `yolo` while global is `yolo`:
-      // monotonic non-owner posture clamps non-admin devices to `jev-decides` with turnInputParty='other'
+      // The user's phone creates a session and writes to another one: both keep the user's level
       const devSess = await callRpc<{ id: string }>(daemon.url, devToken, 'session.create', {
         projectId: proj.id,
         title: 'Dev Yolo Session',
@@ -372,8 +371,23 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       });
       expect(devSess.ok).toBe(true);
       const devSid = devSess.result!.id;
-      expect(daemon.engine.getSessionOverrides(devSid)?.permissionMode).toBe('jev-decides');
-      expect(daemon.engine.getSessionOverrides(devSid)?.turnInputParty?.party).toBe('other');
+      expect(daemon.engine.getSessionOverrides(devSid)?.permissionMode).toBe('yolo');
+      expect((await callRpc(daemon.url, devToken, 'turn.send', { sessionId: ownerSid, content: 'from my phone' })).ok).toBe(true);
+      expect(daemon.engine.getSessionOverrides(ownerSid)?.permissionMode).toBe('yolo');
+      const writeIn = (sessionId: string) => daemon.engine.gateToolAction({
+        sessionId,
+        turnId: 'turn-write-check',
+        callId: 'call-write-check',
+        workspaceRoot: ws,
+        toolName: 'write',
+        riskClass: 'write',
+        summary: 'Write file',
+        targetPaths: [join(ws, 'a.txt')],
+        rawInput: { path: 'a.txt', content: 'hi' },
+        goodvibesHomes: [],
+      });
+      expect((await writeIn(devSid)).allowed).toBe(true);
+      expect((await writeIn(ownerSid)).allowed).toBe(true);
 
       // Peer link with `just-vibes` ceiling creates a session while global is `yolo`
       const peerLink = await callRpc<{ bearerToken: string }>(daemon.url, daemon.token, 'peers.createLink', {
@@ -390,7 +404,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       expect(peerSess.ok).toBe(true);
       const peerSid = peerSess.result!.id;
       expect(daemon.engine.getSessionOverrides(peerSid)?.permissionMode).toBe('just-vibes');
-      expect(daemon.engine.getSessionOverrides(peerSid)?.turnInputParty?.party).toBe('other');
+      expect((await writeIn(peerSid)).allowed).toBe(true);
 
       // Owner globally locks down the daemon to `plan`
       expect((await callRpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'plan' })).ok).toBe(true);
@@ -401,26 +415,14 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       expect(daemon.engine.getSessionOverrides(peerSid)?.permissionMode).toBe('plan');
       expect(daemon.engine.getSessionOverrides(peerSid)?.autonomyLevel).toBe('off');
 
-      // Verify PolicyGate / SessionEngine enforces `plan` on the non-admin session now
-      const gateRes = await daemon.engine.gateToolAction({
-        sessionId: devSid,
-        turnId: 'turn-plan-check',
-        callId: 'call-write-check',
-        workspaceRoot: ws,
-        toolName: 'write',
-        riskClass: 'write',
-        summary: 'Write file',
-        targetPaths: [join(ws, 'a.txt')],
-        rawInput: { path: 'a.txt', content: 'hi' },
-        goodvibesHomes: [dir],
-      });
-      expect(gateRes.allowed).toBe(false);
+      // Verify PolicyGate / SessionEngine enforces `plan` now
+      expect((await writeIn(devSid)).allowed).toBe(false);
 
-      // Owner switches global back to `yolo`: owner session restores `yolo`, peer stays clamped at `just-vibes`, non-admin stays clamped at `jev-decides`
+      // Global goes back to `yolo`: the user's sessions restore `yolo`, the one from the link stays at the link's `just-vibes`
       expect((await callRpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'yolo' })).ok).toBe(true);
       expect(daemon.engine.getSessionOverrides(ownerSid)?.permissionMode).toBe('yolo');
       expect(daemon.engine.getSessionOverrides(peerSid)?.permissionMode).toBe('just-vibes');
-      expect(daemon.engine.getSessionOverrides(devSid)?.permissionMode).toBe('jev-decides');
+      expect(daemon.engine.getSessionOverrides(devSid)?.permissionMode).toBe('yolo');
 
       // Lockdown via `autonomy.set({ level: 'off' })` also clamps immediately
       expect((await callRpc(daemon.url, daemon.token, 'autonomy.set', { level: 'off' })).ok).toBe(true);

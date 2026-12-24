@@ -480,7 +480,7 @@ describe('Daemon session, channel, turn, and RPC security hardening', () => {
     }
   });
 
-  test('D1 M-01: admin session.setOverrides tightens a peer-exposed session without reverting upward and survives global unlock', async () => {
+  test('D1 M-01: session.setOverrides on a session begun over a machine link holds through a global unlock until the user sets another level', async () => {
     const dataDir = makeTempDir('gv-d1m01-data-');
     const wsDir = makeTempDir('gv-d1m01-ws-');
     const daemon = await startDaemon({
@@ -506,13 +506,13 @@ describe('Daemon session, channel, turn, and RPC security hardening', () => {
 
       const peerSess = await rpc<{ readonly id: string }>(daemon.url, link.result!.bearerToken, 'session.create', {
         projectId: proj.result!.id,
-        title: 'Peer Exposed Session',
+        title: 'Linked Machine Session',
       });
       expect(peerSess.ok).toBe(true);
       const sid = peerSess.result!.id;
       expect(daemon.engine.getSessionOverrides(sid)?.permissionMode).toBe('just-vibes');
 
-      // Admin tightens peer-exposed session to `plan` via session.setOverrides
+      // The user sets the session to `plan` via session.setOverrides
       const tighten = await rpc(daemon.url, daemon.token, 'session.setOverrides', {
         sessionId: sid,
         permissionMode: 'plan',
@@ -521,19 +521,19 @@ describe('Daemon session, channel, turn, and RPC security hardening', () => {
       expect(daemon.engine.getSessionOverrides(sid)?.permissionMode).toBe('plan');
       expect(daemon.engine.getSessionOverrides(sid)?.autonomyLevel).toBe('off');
 
-      // Global mode unlock (`ask` -> `yolo`) MUST NOT widen the tightened peer-exposed session back to `just-vibes`
+      // Global mode unlock (`ask` -> `yolo`) MUST NOT widen the tightened session back to `just-vibes`
       expect((await rpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'ask' })).ok).toBe(true);
       expect((await rpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'yolo' })).ok).toBe(true);
       expect(daemon.engine.getSessionOverrides(sid)?.permissionMode).toBe('plan');
       expect(daemon.engine.getSessionOverrides(sid)?.autonomyLevel).toBe('off');
 
-      // Admin attempting to widen above the narrowed peer ceiling stays clamped
+      // The level the user sets on the session itself applies, as on any of the user's sessions
       const widen = await rpc(daemon.url, daemon.token, 'session.setOverrides', {
         sessionId: sid,
         permissionMode: 'yolo',
       });
       expect(widen.ok).toBe(true);
-      expect(daemon.engine.getSessionOverrides(sid)?.permissionMode).toBe('plan');
+      expect(daemon.engine.getSessionOverrides(sid)?.permissionMode).toBe('yolo');
     } finally {
       await daemon.stop();
       rmSync(dataDir, { recursive: true, force: true });

@@ -406,7 +406,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     });
     expect(guestMcpResp.status).toBe(403);
 
-    // Participate guest posts message mentioning @claude and @native in room -> triggers both agents with mandatory non-owner taint & ceiling
+    // A message through the participate link mentions @claude and @native in the room -> triggers both agents at the room's level
     const postRes = await callRpc(daemon.url, partHeaders, 'rooms.postMessage', {
       roomId,
       content: '@claude @native please audit this module',
@@ -415,11 +415,12 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     const triggered = (postRes.body['result'] as { triggeredAgents: Array<{ driverId: string; sessionId: string }> }).triggeredAgents;
     expect(triggered.map((t) => t.driverId).sort()).toEqual(['claude-code', 'native']);
 
-    // Verify mandatory non-owner turnInputParty + ceiling + exposure + taint on triggered room agent sessions
+    // The room's own ceiling holds, and the user's words are not outside text
     for (const sid of [claudeSessionId, nativeSessionId]) {
       const ov = daemon.engine.getSessionOverrides(sid);
-      expect(ov?.turnInputParty?.party).toBe('other');
+      expect(ov?.turnInputParty).toBeUndefined();
       expect(ov?.permissionMode).toBe('ask');
+      expect(daemon.sink.listExposures().filter((e) => e.sessionId === sid)).toEqual([]);
     }
     const eventsAfterRoom = daemon.sink.readEventsSince(0).events;
     expect(eventsAfterRoom.some((e) => e.event.type === 'room.message')).toBe(true);

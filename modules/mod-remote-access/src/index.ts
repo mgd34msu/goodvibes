@@ -91,6 +91,12 @@ export interface PushSubscriptionRecord {
 
 export const VAPID_KEYPAIR_SECRET_KEY = 'push.vapid.keypair';
 
+/**
+ * What a device paired without chosen scopes may do: the user's normal permissions, approvals
+ * included. A device can still never hand out more than it has itself.
+ */
+export const DEFAULT_PAIRING_SCOPES = ['session:read', 'session:write', 'admin'] as const;
+
 export class VapidKeypairUnreadableError extends Error {
   constructor(message: string) {
     super(message);
@@ -215,6 +221,7 @@ export class RemoteAccessService {
       options?.getExtraSecrets,
       options?.authoritySigningKey,
     );
+    this.grantDefaultScopesToEarlierDevices();
     this.companionTokens = new CompanionTokenManager(this.db, this.nowFn, options?.getExtraSecrets);
     this.continuations = new NativeContinuationStore(this.db, this.nowFn, options?.getExtraSecrets);
     this.authority.onPairingCodesInvalidated((ev) => {
@@ -228,6 +235,24 @@ export class RemoteAccessService {
     this.companionTokens.onRevoked((ev) => {
       this.stepUp.revokeCredentialsForDevice(ev.deviceId);
     });
+  }
+
+  /**
+   * Once per data directory: devices paired before approvals were part of the default hold exactly
+   * the old default. Give them the normal permissions so they need not be paired again. The
+   * revision bump carries the change to other cluster nodes.
+   */
+  private grantDefaultScopesToEarlierDevices(): void {
+    this.db.transaction(() => {
+      const first = this.db.query(
+        "INSERT OR IGNORE INTO mod_pairing_authority_meta (key, value) VALUES ('default_scopes_granted', '1')",
+      ).run().changes > 0;
+      if (!first) return;
+      const changed = this.db.query(
+        'UPDATE mod_paired_devices SET scopes_json = ? WHERE revoked_at IS NULL AND scopes_json = ?',
+      ).run(JSON.stringify(DEFAULT_PAIRING_SCOPES), JSON.stringify(['session:read', 'session:write'])).changes;
+      if (changed > 0) this.authority.bumpRevision();
+    })();
   }
 
   private isMinterRevoked(minterId: string): boolean {
@@ -528,7 +553,7 @@ export class RemoteAccessService {
     readonly offers?: readonly HandoffOfferKind[] | undefined;
   } = {}): PairingOffer {
     const now = this.nowFn();
-    const scopes = [...new Set((input.scopes ?? ['session:read', 'session:write']).map((s) => s.trim()).filter(Boolean))];
+    const scopes = [...new Set((input.scopes ?? DEFAULT_PAIRING_SCOPES).map((s) => s.trim()).filter(Boolean))];
     if (scopes.length === 0) throw new Error('Pairing code must specify at least one scope');
     const scopesKey = [...scopes].sort().join('\0');
     const offersKey = input.offers ? [...new Set(input.offers)].sort().join('\0') : '';
@@ -559,7 +584,7 @@ export class RemoteAccessService {
   } = {}): PairingOffer & { readonly url: string; readonly svg: string; readonly ascii: string } {
     const safeBaseUrl = validateHttpBaseUrl(input.baseUrl ?? 'http://127.0.0.1:4878');
     const now = this.nowFn();
-    const scopes = [...new Set((input.scopes ?? ['session:read', 'session:write']).map((s) => s.trim()).filter(Boolean))];
+    const scopes = [...new Set((input.scopes ?? DEFAULT_PAIRING_SCOPES).map((s) => s.trim()).filter(Boolean))];
     if (scopes.length === 0) throw new Error('Pairing code must specify at least one scope');
     const scopesKey = [...scopes].sort().join('\0');
     const mintedBy = input.mintedBy?.trim() || undefined;
@@ -682,7 +707,7 @@ export class RemoteAccessService {
     if (trimmedRelayUrl) {
       validateRelayUrl(trimmedRelayUrl, { allowLoopback: input.allowLoopbackRelay });
     }
-    const scopes = [...new Set((input.scopes ?? ['session:read', 'session:write']).map((s) => s.trim()).filter(Boolean))];
+    const scopes = [...new Set((input.scopes ?? DEFAULT_PAIRING_SCOPES).map((s) => s.trim()).filter(Boolean))];
     if (scopes.length === 0) throw new Error('Pairing code must specify at least one scope');
     const scopesKey = [...scopes].sort().join('\0');
     const mintedBy = input.mintedBy?.trim() || undefined;
@@ -1833,7 +1858,7 @@ export function createRemoteAccessModule(
         handler: async (p) => {
           assertNonContinuationCaller('mint pairing QR codes');
           const mintedBy = resolvePairingMintedBy();
-          const effectiveScopes = resolvePairingScopesForCaller(p?.scopes, ['session:read', 'session:write']);
+          const effectiveScopes = resolvePairingScopesForCaller(p?.scopes, DEFAULT_PAIRING_SCOPES);
           return getService().createPairingQr({
             ...(p?.baseUrl !== undefined ? { baseUrl: p.baseUrl } : {}),
             ...(p?.ttlMs !== undefined ? { ttlMs: p.ttlMs } : {}),
@@ -1850,7 +1875,7 @@ export function createRemoteAccessModule(
         handler: async (p) => {
           assertNonContinuationCaller('mint pairing codes');
           const mintedBy = resolvePairingMintedBy();
-          const effectiveScopes = resolvePairingScopesForCaller(p?.scopes, ['session:read', 'session:write']);
+          const effectiveScopes = resolvePairingScopesForCaller(p?.scopes, DEFAULT_PAIRING_SCOPES);
           return getService().createPairingCode({
             ...(p ?? {}),
             ...(effectiveScopes !== undefined ? { scopes: effectiveScopes } : {}),
@@ -2373,7 +2398,7 @@ export function createRemoteAccessModule(
         handler: async (p) => {
           const caller = assertNonContinuationCaller('create pairing handoffs');
           const mintedBy = resolvePairingMintedBy(p.mintedBy);
-          const effectiveScopes = resolvePairingScopesForCaller(p.scopes, ['session:read', 'session:write']);
+          const effectiveScopes = resolvePairingScopesForCaller(p.scopes, DEFAULT_PAIRING_SCOPES);
           let effectiveOffers = p.offers;
           if (caller && caller.kind !== 'owner') {
             if (p.offers?.includes('passkey')) {

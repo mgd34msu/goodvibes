@@ -49,15 +49,12 @@ import {
   resolveGitRepoRoot,
 } from '@goodvibes/vcs-git';
 import {
-  getPrincipalPermissionCeiling,
   intersectAutonomyLevels,
   intersectPermissionModes,
-  isNonOwnerTurnPrincipal,
   isPeerPrincipal,
   readSessionCeiling,
   reclampSessionCeilingForLiveGlobal,
   requestPrincipalStorage,
-  toPrincipalKey,
   writeSessionCeiling,
 } from './auth-principals.ts';
 import type {
@@ -67,7 +64,6 @@ import type {
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
-import { applyNonOwnerPostureAndReclamp } from './non-owner-posture.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
 const MAX_CONCURRENT_SUBAGENTS = 8;
@@ -266,10 +262,6 @@ function isExplicitBuiltinProviderModel(modelId: string): boolean {
 }
 
 export interface DaemonTurnPipeline {
-  readonly markPeerExposed: (sessionId: string) => void;
-  readonly clearPeerExposed: (sessionId: string) => void;
-  readonly isPeerExposed: (sessionId: string) => boolean;
-  readonly hasPeerExposedSessions: () => boolean;
   readonly narrowSessionCeiling: (
     sessionId: string,
     sourceSessionId?: string,
@@ -340,43 +332,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
   ensureTurnPipelineSchema(sink.db);
   const activeDriverAcpAgentIds = new Map<string, string | undefined>();
-  const peerExposedSessions = new Set<string>(
-    sink.db.query<{ session_id: string }, []>('SELECT session_id FROM daemon_peer_sessions').all().map((r) => r.session_id),
-  );
-
-  const markPeerExposed = (sessionId: string): void => {
-    if (peerExposedSessions.has(sessionId)) return;
-    peerExposedSessions.add(sessionId);
-    if (!live.daemonStopped && !sink.isClosed()) {
-      try {
-        sink.db.query('INSERT OR IGNORE INTO daemon_peer_sessions (session_id, marked_at) VALUES (?, ?)').run(sessionId, Date.now());
-      } catch { /* ignore if sink closed */ }
-    }
-  };
-
-  const clearPeerExposed = (sessionId: string): void => {
-    peerExposedSessions.delete(sessionId);
-    if (!live.daemonStopped && !sink.isClosed()) {
-      try {
-        sink.db.query('DELETE FROM daemon_peer_sessions WHERE session_id = ?').run(sessionId);
-      } catch { /* ignore if sink closed */ }
-    }
-  };
-
-  const isPeerExposed = (sid: string): boolean =>
-    peerExposedSessions.has(sid)
-    || exposure.get(sid).some((e) => e.surface === 'peer')
-    || exposure.isIncomplete(sid);
 
   const isAutonomousSession = (sid: string): boolean =>
     isTriggerOrigin(sid) && !engine.isSessionInteractiveOwner(sid);
-
-  const effectiveGateTurnInputParty = (sid: string) => {
-    const ovParty = engine.getSessionOverrides(sid)?.turnInputParty;
-    if (ovParty?.party === 'other') return ovParty;
-    if (isPeerExposed(sid)) return { party: 'other' as const, who: 'peer' };
-    return ovParty;
-  };
 
   const narrowSessionCeiling = (
     sessionId: string,
@@ -384,15 +342,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     extraOverrides?: NarrowSessionCeilingOverrides,
   ): void => {
     if (!sink.getSession(sessionId)) return;
-    const caller = requestPrincipalStorage.getStore();
-    const peerCeiling = getPrincipalPermissionCeiling(caller);
-    if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
-      markPeerExposed(sessionId);
-      exposure.record(sessionId, 'peer', caller.deviceId);
-    }
-    if (sourceSessionId && isPeerExposed(sourceSessionId)) {
-      markPeerExposed(sessionId);
-    }
     const existing = engine.getSessionOverrides(sessionId);
     const sourceOverride = sourceSessionId ? engine.getSessionOverrides(sourceSessionId) : undefined;
     const existingCeiling = readSessionCeiling(sink, sessionId);
@@ -405,7 +354,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const permCeilingCandidates = [
       existingCeiling?.permissionCeiling ?? existing?.permissionMode,
       sourceCeiling?.permissionCeiling ?? sourceOverride?.permissionMode,
-      peerCeiling,
       extraOverrides?.permissionMode,
     ].filter((m): m is PermissionMode => m !== undefined);
     let nextPermCeiling: PermissionMode | undefined;
@@ -416,7 +364,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const autonomyCeilingCandidates = [
       existingCeiling?.autonomyCeiling ?? existing?.autonomyLevel,
       sourceCeiling?.autonomyCeiling ?? sourceOverride?.autonomyLevel,
-      peerCeiling ? permissionModeToAutonomyLevel(peerCeiling) : undefined,
       extraOverrides?.autonomyLevel,
     ].filter((lvl): lvl is AutonomyLevel => lvl !== undefined);
     let nextAutonomyCeiling: AutonomyLevel | undefined;
@@ -460,16 +407,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         }
       }
     }
-    const peerExposedNow = Boolean(
-      isNonOwnerTurnPrincipal(caller)
-      || isPeerExposed(sessionId),
-    );
-    const peerFallbackParty = peerExposedNow
-      ? {
-          party: 'other' as const,
-          who: caller ? (caller.kind === 'device' ? caller.deviceId : toPrincipalKey(caller)) : 'peer',
-        }
-      : undefined;
     const mergedParty =
       existing?.turnInputParty?.party === 'other'
         ? existing.turnInputParty
@@ -477,8 +414,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           ? sourceOverride.turnInputParty
           : extraOverrides?.turnInputParty?.party === 'other'
             ? extraOverrides.turnInputParty
-            : peerFallbackParty
-              ?? extraOverrides?.turnInputParty
+            : extraOverrides?.turnInputParty
               ?? existing?.turnInputParty
               ?? sourceOverride?.turnInputParty;
     const mergedReasoning = extraOverrides?.reasoningEffort ?? existing?.reasoningEffort ?? sourceOverride?.reasoningEffort;
@@ -635,9 +571,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if (req.parentSessionId) {
           exposure.inherit(req.parentSessionId, child.id);
           policy.taintLedger.inherit(req.parentSessionId, child.id);
-          if (isPeerExposed(req.parentSessionId)) {
-            markPeerExposed(child.id);
-          }
           if (isTriggerOrigin(req.parentSessionId)) {
             markTriggerOrigin(child.id, req.parentSessionId);
           }
@@ -646,13 +579,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           }
         }
         narrowSessionCeiling(child.id, req.parentSessionId);
-        applyNonOwnerPostureAndReclamp(
-          { sink, engine, policy, exposure, isPeerExposed, markPeerExposed, narrowSessionCeiling },
-          child.id,
-          requestPrincipalStorage.getStore(),
-          'delegate.spawn',
-          req.prompt,
-        );
         markDelegatedChild(child.id, parentDepth + 1);
         fleet.upsertNode({
           id: `sub_${child.id}`,
@@ -1029,9 +955,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           try {
             exposure.inherit(child.id, req.parentSessionId);
             policy.taintLedger.inherit(child.id, req.parentSessionId);
-            if (isPeerExposed(child.id)) {
-              markPeerExposed(req.parentSessionId);
-            }
             narrowSessionCeiling(req.parentSessionId, child.id);
             const msgs = sink.listMessages(req.childSessionId);
             const last = msgs.findLast((m) => m.role === 'assistant');
@@ -1087,9 +1010,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               try {
                 exposure.inherit(child.id, req.parentSessionId);
                 policy.taintLedger.inherit(child.id, req.parentSessionId);
-                if (isPeerExposed(child.id)) {
-                  markPeerExposed(req.parentSessionId);
-                }
                 narrowSessionCeiling(req.parentSessionId, child.id);
               } catch { /* ignore if sink closed during shutdown */ }
             }
@@ -1218,8 +1138,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           });
           const taintSpec = rawInputObj ? extractOutgoingTaintSpecForTool(tool.name, rawInputObj) : undefined;
           const ownerEmail = live.ownerProfileStore?.get()?.email?.trim();
-          reclampSessionCeilingForLiveGlobal(sink, engine, policy, ctx.sessionId, isPeerExposed(ctx.sessionId));
-          const codemodeParty = effectiveGateTurnInputParty(ctx.sessionId);
+          reclampSessionCeilingForLiveGlobal(sink, engine, policy, ctx.sessionId);
+          const codemodeParty = engine.getSessionOverrides(ctx.sessionId)?.turnInputParty;
           const gate = await engine.gateToolAction({
             sessionId: ctx.sessionId,
             turnId: sess?.activeTurnId ?? 'codemode',
@@ -1416,9 +1336,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks.',
       ].join('\n'),
     ];
-    const isNonOwner = Boolean(
-      sessionId && (engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other' || isPeerExposed(sessionId)),
-    );
+    const isNonOwner = Boolean(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other');
     const isExposed = Boolean(sessionId && (exposure.isExposed(sessionId) || isNonOwner));
     if (live.ownerProfileStore && !isNonOwner) {
       const disclosure = isExposed ? 'closed' : 'open';
@@ -1506,7 +1424,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         turnId: turnCtx.turnId,
         query: turnCtx.queryHint,
         projectId: turnCtx.projectId,
-        ownerPrivateAllowed: !isNonOwner && !isPeerExposed(turnCtx.sessionId),
+        ownerPrivateAllowed: !isNonOwner,
         searchMemories: memHandle
           ? async (q, opts) => {
               const hits = await memHandle.store.hybridSearch(q, {
@@ -1682,12 +1600,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           };
         };
         const readLiveSessionSecurity = async () => {
-          reclampSessionCeilingForLiveGlobal(sink, engine, policy, ctx.session.id, isPeerExposed(ctx.session.id));
+          reclampSessionCeilingForLiveGlobal(sink, engine, policy, ctx.session.id);
           const ov = engine.getSessionOverrides(ctx.session.id);
           const effPermMode = policy.clampPermissionMode(
             ov?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
           );
-          const nonOwner = ov?.turnInputParty?.party === 'other' || isPeerExposed(ctx.session.id);
+          const nonOwner = ov?.turnInputParty?.party === 'other';
           const exposed = exposure.isExposed(ctx.session.id) || nonOwner;
           const reasoning = (ov?.reasoningEffort as ReasoningEffort | undefined)
             ?? sink.getSetting<ReasoningEffort | undefined>('model.reasoningEffort', undefined);
@@ -1877,12 +1795,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ? []
                 : daemon.collectDriverMcpSpecs(driver.id, ctx.session.id);
             const sessionWsCtx = daemon.execution?.getSessionWorkspaceContext(ctx.session.id);
-            const effectiveTurnInputParty =
-              attemptOv?.turnInputParty?.party === 'other'
-                ? attemptOv.turnInputParty
-                : attemptNonOwner
-                  ? { party: 'other' as const, who: 'peer' }
-                  : attemptOv?.turnInputParty;
+            const effectiveTurnInputParty = attemptOv?.turnInputParty;
             const startSessionPromise = driver.startSession({
               sessionId: ctx.session.id,
               cwd,
@@ -2171,7 +2084,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               });
             const taintSpec = effectiveRawInput ? extractOutgoingTaintSpecForTool(req.toolName, effectiveRawInput) : undefined;
             const ownerEmail = live.ownerProfileStore?.get()?.email?.trim();
-            const turnGateParty = effectiveGateTurnInputParty(ctx.session.id);
+            const turnGateParty = engine.getSessionOverrides(ctx.session.id)?.turnInputParty;
             const decision = await engine.gateToolAction({
               sessionId: ctx.session.id,
               turnId: ctx.turnId,
@@ -2407,18 +2320,15 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
   // Durably persist sessions and exposure/taint provenance per workflow run in SQLite so
   // restarts and concurrent run volume can NEVER evict or launder exposure/taint across steps.
-  const persistWorkflowRunTaint = (runId: string, exposed: boolean, peerExposed: boolean): void => {
-    if (!exposed && !peerExposed) return;
+  const persistWorkflowRunTaint = (runId: string, exposed: boolean): void => {
+    if (!exposed) return;
     if (live.daemonStopped || sink.isClosed()) return;
     try {
       sink.db.query(
-        `INSERT INTO daemon_workflow_run_taint (run_id, exposed, peer_exposed, updated_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(run_id) DO UPDATE SET
-           exposed = MAX(exposed, excluded.exposed),
-           peer_exposed = MAX(peer_exposed, excluded.peer_exposed),
-           updated_at = excluded.updated_at`,
-      ).run(runId, exposed || peerExposed ? 1 : 0, peerExposed ? 1 : 0, Date.now());
+        `INSERT INTO daemon_workflow_run_taint (run_id, exposed, updated_at)
+         VALUES (?, 1, ?)
+         ON CONFLICT(run_id) DO UPDATE SET exposed = 1, updated_at = excluded.updated_at`,
+      ).run(runId, Date.now());
     } catch { /* ignore if sink closed */ }
   };
 
@@ -2438,9 +2348,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
     if (runIds.size === 0) return;
     const wasExposed = exposure.isExposed(sessionId);
-    const wasPeerExposed = isPeerExposed(sessionId);
     for (const rid of runIds) {
-      persistWorkflowRunTaint(rid, wasExposed, wasPeerExposed);
+      persistWorkflowRunTaint(rid, wasExposed);
     }
   };
 
@@ -2471,18 +2380,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
     const callerSid = lineage?.callerSessionId?.trim();
     let inheritedExposure = false;
-    let inheritedPeer = false;
 
     const inheritFromSession = (prevSid: string): void => {
       if (!prevSid || prevSid === sessionId) return;
       if (exposure.isExposed(prevSid)) inheritedExposure = true;
       exposure.inherit(prevSid, sessionId);
       policy.taintLedger.inherit(prevSid, sessionId);
-      if (isPeerExposed(prevSid)) {
-        markPeerExposed(sessionId);
-        inheritedExposure = true;
-        inheritedPeer = true;
-      }
       narrowSessionCeiling(sessionId, prevSid);
     };
 
@@ -2504,7 +2407,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
     const seenPriorSessions = new Set<string>();
     let anyPersistedExposed = false;
-    let anyPersistedPeer = false;
     if (!live.daemonStopped && !sink.isClosed()) {
       for (const rid of lineageRunIds) {
         try {
@@ -2514,11 +2416,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           for (const r of rows) {
             seenPriorSessions.add(r.session_id);
           }
-          const persistedTaint = sink.db.query<{ exposed: number; peer_exposed: number }, [string]>(
-            'SELECT exposed, peer_exposed FROM daemon_workflow_run_taint WHERE run_id = ?',
+          const persistedTaint = sink.db.query<{ exposed: number }, [string]>(
+            'SELECT exposed FROM daemon_workflow_run_taint WHERE run_id = ?',
           ).get(rid) ?? null;
           if (persistedTaint?.exposed === 1) anyPersistedExposed = true;
-          if (persistedTaint?.peer_exposed === 1) anyPersistedPeer = true;
         } catch { /* ignore if sink closed */ }
       }
     }
@@ -2528,21 +2429,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
 
     const effectiveRunLabel = runId?.trim() || lineageRunIds[lineageRunIds.length - 1] || 'root';
-    if (anyPersistedPeer) {
-      markPeerExposed(sessionId);
-      if (!exposure.get(sessionId).some((e) => e.surface === 'peer')) {
-        exposure.record(sessionId, 'peer', `workflow:${effectiveRunLabel}`);
-      }
-      inheritedExposure = true;
-      inheritedPeer = true;
-    }
     if (anyPersistedExposed) {
       if (!exposure.isExposed(sessionId)) {
         exposure.record(sessionId, 'mcp', `workflow:${effectiveRunLabel}:inherited`);
       }
       inheritedExposure = true;
     }
-    // Narrow after inheriting all caller & ancestor ceilings and peer exposure so Rule 0c & non-owner overrides always apply
+    // Narrow after inheriting all caller & ancestor ceilings
     narrowSessionCeiling(sessionId);
     const isNowExposed = inheritedExposure || exposure.isExposed(sessionId);
     if (isNowExposed && priorOutputs) {
@@ -2566,9 +2459,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         ).run(runId.trim(), sessionId, Date.now());
       } catch { /* ignore if sink closed */ }
     }
-    const isNowPeer = inheritedPeer || isPeerExposed(sessionId);
     if (runId?.trim()) {
-      persistWorkflowRunTaint(runId.trim(), isNowExposed, isNowPeer);
+      persistWorkflowRunTaint(runId.trim(), isNowExposed);
     }
   };
 
@@ -2614,7 +2506,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     };
     registerAndInheritWorkflowSession(context?.runId, sess.id, priorOutputs, stepLineage);
     const stepUnattendedCaller = Boolean(context?.callerSessionId && isAutonomousSession(context.callerSessionId));
-    if (!stepUnattendedCaller && !isPeerExposed(sess.id)) {
+    if (!stepUnattendedCaller) {
       engine.setSessionInteractiveOwner(sess.id, true);
     }
     const stepClock: PausableTimerClock<unknown> = timerClock ?? {
@@ -2738,7 +2630,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     };
     registerAndInheritWorkflowSession(context.runId, sess.id, context.priorOutputs, toolLineage);
     const toolUnattendedCaller = Boolean(context.callerSessionId && isAutonomousSession(context.callerSessionId));
-    if (!toolUnattendedCaller && !isPeerExposed(sess.id)) {
+    if (!toolUnattendedCaller) {
       engine.setSessionInteractiveOwner(sess.id, true);
     }
     const desc = tool.describeActivity(parsed, { sessionId: sess.id, workspaceRoot: project.path });
@@ -2764,7 +2656,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     });
     const wfTaintSpec = extractOutgoingTaintSpecForTool(tool.name, parsedInputObj);
     const wfOwnerEmail = live.ownerProfileStore?.get()?.email?.trim();
-    const wfGateParty = effectiveGateTurnInputParty(sess.id);
+    const wfGateParty = engine.getSessionOverrides(sess.id)?.turnInputParty;
     const callId = `wftool_${randomUUID()}`;
     const turnId = `wf_${context.runId}_${step.id}`;
     const settleCall = engine.startLoneToolCall(sess.id, turnId, {
@@ -2939,10 +2831,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   };
 
   return {
-    markPeerExposed,
-    clearPeerExposed,
-    isPeerExposed,
-    hasPeerExposedSessions: () => peerExposedSessions.size > 0,
     narrowSessionCeiling,
     spawnDelegatedSession,
     getActiveTurnSignal: (sessionId: string) => activeTurnSignalsBySessionId.get(sessionId)?.signal,

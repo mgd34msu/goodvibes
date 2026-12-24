@@ -385,7 +385,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   });
 
   const reclampAndEvictForGlobalPermissionChange = async (): Promise<void> => {
-    const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy, daemon.isPeerExposed);
+    const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
     const toStop: Array<{ readonly session: DriverSession }> = [];
     for (const [sid, active] of [...activeDriverSessions.entries()]) {
       if (active.session.driverId !== 'native' || reclampedSessions.has(sid)) {
@@ -1609,7 +1609,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         notifySettingChanged('autonomy.level', clampedNextAutonomy);
         syncClusterSetting('permissions.mode', clampedNextMode);
         syncClusterSetting('autonomy.level', clampedNextAutonomy);
-        const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy, daemon.isPeerExposed);
+        const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
         const toStop: Array<{ readonly session: DriverSession }> = [];
         for (const [sid, active] of [...activeDriverSessions.entries()]) {
           if (active.session.driverId !== 'native' || reclampedSessions.has(sid)) {

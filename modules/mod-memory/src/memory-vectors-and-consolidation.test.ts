@@ -614,10 +614,9 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
     }
   });
 
-  test('Round-4 audit regressions: exposed-session & paired-device provenance enforcement and age-stale keep preserves usage counters', async () => {
+  test('Round-4 audit regressions: exposed-session provenance enforcement and age-stale keep preserves usage counters', async () => {
     const db = new Database(':memory:');
     try {
-      let currentPrincipal: { readonly kind: 'owner' | 'device'; readonly deviceId?: string | undefined } | undefined = { kind: 'owner' };
       const exposedSessions = new Set<string>(['sess_exposed_42']);
       const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
       const tools = new Map<string, (input: unknown, ctx: { cwd: string; workspaceRoot: string; sessionId: string }) => Promise<{ output: string; detail?: string }>>();
@@ -625,7 +624,6 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
 
       const mod = createMemoryModule(db, {
         isSessionExposed: (sid) => exposedSessions.has(sid),
-        getCallerPrincipal: () => currentPrincipal,
         onReady: (h) => { storeRef = h?.store ?? null; },
       });
       mod.setup({
@@ -658,25 +656,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       const cleanRec = store.get(cleanRes.detail!)!;
       expect(cleanRec.writtenBy).toBeUndefined();
 
-      // 1b. Paired-device memory.save RPC forces writtenBy='device:<id>' regardless of caller-supplied writtenBy (undefined or 'owner')
-      currentPrincipal = { kind: 'device', deviceId: 'dev_mobile_9' };
-      const devForged = await rpcs.get('memory.save')!({
-        title: 'Device forged owner',
-        content: 'Attempt to launder memory as owner',
-        writtenBy: 'owner',
-      }) as { id: string; writtenBy?: string; provenance: string[] };
-      expect(devForged.writtenBy).toBe('device:dev_mobile_9');
-      expect(devForged.provenance).toContain('device:dev_mobile_9');
-
-      const devUndefined = await rpcs.get('memory.save')!({
-        title: 'Device omitted writtenBy',
-        content: 'Attempt to launder memory via undefined writtenBy',
-      }) as { id: string; writtenBy?: string; provenance: string[] };
-      expect(devUndefined.writtenBy).toBe('device:dev_mobile_9');
-      expect(devUndefined.provenance).toContain('device:dev_mobile_9');
-
-      // Owner principal preserves owner trust
-      currentPrincipal = { kind: 'owner' };
+      // What the user saves themselves is the owner's
       const ownerSaved = await rpcs.get('memory.save')!({
         title: 'Owner RPC memory',
         content: 'Trusted owner entry',

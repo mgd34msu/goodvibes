@@ -515,9 +515,6 @@ export interface DaemonContext {
   disposeMcpReconnectTimers: () => void;
   evictExternalDriverSessionsForMcpChange: () => Promise<void>;
   collectDriverMcpSpecs: (driverId?: DriverId, sessionId?: string) => DriverMcpServerSpec[];
-  markPeerExposed: (sessionId: string) => void;
-  clearPeerExposed: (sessionId: string) => void;
-  isPeerExposed: (sessionId: string) => boolean;
   narrowSessionCeiling: (
     sessionId: string,
     sourceSessionId?: string,

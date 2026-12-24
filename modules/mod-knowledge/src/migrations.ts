@@ -74,6 +74,12 @@ const MOD_KNOWLEDGE_V1_INDEXES = `
   CREATE INDEX IF NOT EXISTS idx_mod_knowledge_aliases_node ON mod_knowledge_aliases(canonical_node_id);
 `;
 
+/** What the user saved from their own devices and machines is the user's, not outside text. */
+const MOD_KNOWLEDGE_V2_OWN_DEVICE_WRITERS_SQL = `
+  UPDATE mod_knowledge_nodes SET written_by = 'owner' WHERE written_by GLOB 'device:*';
+  UPDATE mod_knowledge_work_plan_tasks SET written_by = 'owner' WHERE written_by GLOB 'device:*';
+`;
+
 export const MOD_KNOWLEDGE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -92,6 +98,14 @@ export const MOD_KNOWLEDGE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
         db.exec('ALTER TABLE mod_knowledge_work_plan_tasks ADD COLUMN written_by TEXT');
       }
       db.exec(MOD_KNOWLEDGE_V1_INDEXES);
+    },
+  },
+  {
+    version: 2,
+    name: 'mod_knowledge_v2_own_device_writers',
+    checksumSource: MOD_KNOWLEDGE_V2_OWN_DEVICE_WRITERS_SQL,
+    up(db: Database): void {
+      db.exec(MOD_KNOWLEDGE_V2_OWN_DEVICE_WRITERS_SQL);
     },
   },
 ];

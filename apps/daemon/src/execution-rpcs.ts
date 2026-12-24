@@ -37,7 +37,6 @@ import {
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { readBoundedRedactedMcpResource } from './mcp-gateway.ts';
-import { applyNonOwnerPostureAndReclamp } from './non-owner-posture.ts';
 
 // ---------------------------------------------------------------------------
 // Daemon Execution RPCs (Multi-Repo Workspaces, Durable Signals, Session Trees,
@@ -216,22 +215,11 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         sink.commit([{ sessionId: p.sessionId, event: { type: 'session.updated', session: updatedSession } }]);
       }
 
-      const isNonOwner = applyNonOwnerPostureAndReclamp(
-        daemon,
-        p.sessionId,
-        caller,
-        'session.workspace.attach',
-        p.path,
-      );
-
-      // Evict cached driver session so next turn launches with updated additionalWorkspaceRoots and posture
+      // Evict cached driver session so next turn launches with updated additionalWorkspaceRoots
       const ds = activeDriverSessions.get(p.sessionId);
       if (ds) {
         activeDriverSessions.delete(p.sessionId);
         await ds.session.stop().catch(() => {});
-      }
-      if (isNonOwner) {
-        await nativeDriver?.evictSession(p.sessionId).catch(() => {});
       }
 
       const stripPaths = shouldStripHostPathsForPrincipal(caller);
@@ -278,27 +266,15 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         sink.commit([{ sessionId: p.sessionId, event: { type: 'session.updated', session: updatedSession } }]);
       }
 
-      const caller = requestPrincipalStorage.getStore();
-      const isNonOwner = applyNonOwnerPostureAndReclamp(
-        daemon,
-        p.sessionId,
-        caller,
-        'session.workspace.detach',
-        targetPath,
-      );
-
-      if (detached || isNonOwner) {
+      if (detached) {
         const ds = activeDriverSessions.get(p.sessionId);
         if (ds) {
           activeDriverSessions.delete(p.sessionId);
           await ds.session.stop().catch(() => {});
         }
-        if (isNonOwner) {
-          await nativeDriver?.evictSession(p.sessionId).catch(() => {});
-        }
       }
 
-      const stripPaths = shouldStripHostPathsForPrincipal(caller);
+      const stripPaths = shouldStripHostPathsForPrincipal(requestPrincipalStorage.getStore());
       const remaining = sink.listSessionWorkspaces(p.sessionId);
       return {
         ok: true,
@@ -328,12 +304,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
       if (sess.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
 
-      const caller = requestPrincipalStorage.getStore();
-      const rawSignalText = p.payload !== undefined
-        ? (typeof p.payload === 'string' ? p.payload : JSON.stringify(p.payload))
-        : p.signalName;
-      const isNonOwnerCaller = applyNonOwnerPostureAndReclamp(daemon, p.sessionId, caller, 'session.signal', rawSignalText);
-
       const safePayload = p.payload !== undefined
         ? redactValue(p.payload, 'local', { secretValues: secretValuesProvider() })
         : {};
@@ -359,7 +329,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           resumedBy: 'signal',
           signalName: p.signalName,
           signalPayload: safePayload,
-          ...(isNonOwnerCaller ? { explicitOwnerTurn: false } : {}),
         });
         resumed = resumeRes.resumed;
         if (resumed) resumedSuspensionId = activeSusp.id;
@@ -416,14 +385,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       if (sess.status === 'suspended' || sess.status === 'closed') {
         throw new Error(`Cannot switch branch while session "${p.sessionId}" is ${sess.status}`);
       }
-      const caller = requestPrincipalStorage.getStore();
-      const isNonOwner = applyNonOwnerPostureAndReclamp(
-        daemon,
-        p.sessionId,
-        caller,
-        'session.branch.switch',
-        `branch:${p.targetLeafId}`,
-      );
 
       // Non-destructive branch switch preserves monotonic exposure & taint (never clears exposure/taintLedger)
       const switched = sink.switchSessionBranch(p.sessionId, p.targetLeafId, secretValuesProvider());
@@ -433,50 +394,35 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       await daemon.execution?.pythonPtc.teardownSession(p.sessionId).catch(() => {});
 
       // Rebuild driver-native history (also invalidating CompactionManager & context edits).
-      // When switched by a non-owner, evict cached native driver sessions as well so the next turn
-      // launches fresh with non-owner system prompt and read-only session posture.
-      const ds = activeDriverSessions.get(p.sessionId);
-      let externalDriverEvicted = false;
-      let nativeHistoryRebuilt = false;
-      if (isNonOwner) {
-        if (ds) {
-          activeDriverSessions.delete(p.sessionId);
-          await ds.session.stop().catch(() => {});
-          if (ds.session.driverId !== 'native') {
-            externalDriverEvicted = true;
-          }
-        }
-        await nativeDriver?.evictSession(p.sessionId).catch(() => {});
-      } else {
-        const activeMessages = sink.listMessages(p.sessionId);
-        const rebuiltHistory: NativePriorHistoryMessage[] = activeMessages
-          .filter((m) => (m.role === 'user' || m.role === 'assistant') && !holdsOnlyStarted(m))
-          .map((m) => ({
-            id: m.id,
-            role: m.role === 'assistant' ? 'assistant' : 'user',
-            content: m.content,
-            ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
-            ...(m.tools && m.tools.length > 0
-              ? {
-                  tools: m.tools.map((t) => ({
-                    callId: t.callId,
-                    toolName: t.toolName,
-                    label: t.label,
-                    ...(t.detail !== undefined ? { detail: t.detail } : {}),
-                    status: t.status,
-                    ...(t.error !== undefined ? { error: t.error } : {}),
-                  })),
-                }
-              : {}),
-          }));
-        nativeHistoryRebuilt = nativeDriver?.rebuildSessionHistory(p.sessionId, rebuiltHistory) ?? false;
+      const activeMessages = sink.listMessages(p.sessionId);
+      const rebuiltHistory: NativePriorHistoryMessage[] = activeMessages
+        .filter((m) => (m.role === 'user' || m.role === 'assistant') && !holdsOnlyStarted(m))
+        .map((m) => ({
+          id: m.id,
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          content: m.content,
+          ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
+          ...(m.tools && m.tools.length > 0
+            ? {
+                tools: m.tools.map((t) => ({
+                  callId: t.callId,
+                  toolName: t.toolName,
+                  label: t.label,
+                  ...(t.detail !== undefined ? { detail: t.detail } : {}),
+                  status: t.status,
+                  ...(t.error !== undefined ? { error: t.error } : {}),
+                })),
+              }
+            : {}),
+        }));
+      const nativeHistoryRebuilt = nativeDriver?.rebuildSessionHistory(p.sessionId, rebuiltHistory) ?? false;
 
-        // Evict external harness sessions cleanly so next turn starts fresh with the switched branch history
-        if (ds && ds.session.driverId !== 'native') {
-          activeDriverSessions.delete(p.sessionId);
-          await ds.session.stop().catch(() => {});
-          externalDriverEvicted = true;
-        }
+      // Evict external harness sessions cleanly so next turn starts fresh with the switched branch history
+      const ds = activeDriverSessions.get(p.sessionId);
+      const externalDriverEvicted = ds !== undefined && ds.session.driverId !== 'native';
+      if (externalDriverEvicted) {
+        activeDriverSessions.delete(p.sessionId);
+        await ds.session.stop().catch(() => {});
       }
 
       return {
@@ -534,23 +480,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         summaryText = buildAutoBranchSummary(chain, secrets);
       }
 
-      const caller = requestPrincipalStorage.getStore();
-      const isNonOwner = applyNonOwnerPostureAndReclamp(
-        daemon,
-        p.sessionId,
-        caller,
-        'session.branch.summarize',
-        typeof p.summary === 'string' && p.summary.trim().length > 0 ? p.summary.trim() : summaryText,
-      );
-      if (isNonOwner) {
-        const ds = activeDriverSessions.get(p.sessionId);
-        if (ds) {
-          activeDriverSessions.delete(p.sessionId);
-          await ds.session.stop().catch(() => {});
-        }
-        await nativeDriver?.evictSession(p.sessionId).catch(() => {});
-      }
-
       const saved = sink.saveBranchSummary(
         {
           sessionId: p.sessionId,
@@ -563,7 +492,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       );
       return redactRpcOutputForPrincipal(
         { ok: true, summary: saved },
-        caller,
+        requestPrincipalStorage.getStore(),
         buildExportRedactionContext(),
       );
     }),
@@ -816,7 +745,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           throw new Error(`Session "${p.sessionId}" is ${targetSess.status} and cannot read MCP App resources`);
         }
         assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess, 'read MCP App resource for session');
-        reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
+        reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId);
       }
       const trimmedUri = p.uri.trim();
       if (!trimmedUri.toLowerCase().startsWith('ui://')) {
@@ -831,7 +760,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const sessionId = p.sessionId ?? 'mcp-apps';
       const wsRoot = daemon.resolveSessionCwd(sessionId) ?? daemon.dataDir;
       const ov = daemon.engine.getSessionOverrides(sessionId);
-      const isNonOwner = ov?.turnInputParty?.party === 'other' || daemon.isPeerExposed(sessionId);
       let effectiveUri = trimmedUri;
       if (p.sessionId && targetSess) {
         const gate = await daemon.engine.gateToolAction({
@@ -843,7 +771,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           riskClass: 'read',
           summary: `MCP Apps readResource ${p.serverName}: ${trimmedUri.slice(0, 120)}`,
           rawInput: { uri: trimmedUri },
-          ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+          ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
           goodvibesHomes: [daemon.dataDir],
           sandboxed: daemon.hasOsContainment(),
           canIsolateNetwork: false,
@@ -873,7 +801,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           riskClass: 'read',
           summary: `MCP Apps readResource ${p.serverName}: ${trimmedUri.slice(0, 120)}`,
           mode: effectiveMode,
-          ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+          ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
           goodvibesHomes: [daemon.dataDir],
           sandboxed: daemon.hasOsContainment(),
         });
@@ -937,7 +865,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           throw new Error(`Session "${p.sessionId}" is ${targetSess.status} and cannot invoke MCP App tools`);
         }
         assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess, 'call MCP App tool for session');
-        reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
+        reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId);
       }
       const pendingLock = daemon.mcpServerLocks.get(p.serverName);
       if (pendingLock) await pendingLock.catch(() => {});
@@ -990,7 +918,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const taintSpec = extractOutgoingTaintSpecForTool(tool.name, argsObj);
       const ownerEmail = daemon.live.ownerProfileStore?.get()?.email?.trim();
       const ov = daemon.engine.getSessionOverrides(sessionId);
-      const isNonOwner = ov?.turnInputParty?.party === 'other' || daemon.isPeerExposed(sessionId);
 
       let effectiveArgs: Record<string, unknown> = argsObj;
       let isolateNetwork = false;
@@ -1026,7 +953,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
             ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
             ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
             ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
-            ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+            ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
             goodvibesHomes: [daemon.dataDir],
             sandboxed: daemon.hasOsContainment(),
             canIsolateNetwork: false,
@@ -1061,7 +988,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
           ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
           ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
-          ...(isNonOwner ? { turnInputParty: { party: 'other' as const, who: ov?.turnInputParty?.party === 'other' ? ov.turnInputParty.who : 'peer' } } : {}),
+          ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
           rawInput: argsObj,
           goodvibesHomes: [daemon.dataDir],
           sandboxed: daemon.hasOsContainment(),

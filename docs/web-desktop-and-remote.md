@@ -67,7 +67,8 @@ Every desktop installer is hashed in the unified `SHA256SUMS.txt` release manife
 ## Device Pairing, Phone Node & WebAuthn Passkey Step-Up
 
 - **Local Owner Auth**: Daemon writes a `0600` bearer token to `~/.goodvibes/v4/daemon.json` and verifies tokens in constant time.
-- **Scoped QR Device Pairing**: Generate short-lived, single-use, rate-limited pairing codes (`goodvibes pair` or WebUI **Settings → Remote / Devices**) and scan with the built-in mobile QR scanner (`PairingQrScanner`).
+- **Scoped QR Device Pairing**: Generate short-lived, single-use, rate-limited pairing codes (`goodvibes pair` or WebUI **Settings → Remote / Devices**) and scan with the built-in mobile QR scanner (`PairingQrScanner`). A paired phone can chat, answer approvals and change settings; untick approvals in **Places** to pair one that can only chat.
+- **Every Sign-In Is You**: A message, steer or edit from a paired phone, a share link, SSO or a linked machine is your own. The session keeps its autonomy level, and your words do not count as untrusted content.
 - **Phone Node (`PhoneNodeView` + `PhoneCommandStore`)**: Dispatches typed commands to paired mobile devices and persists pending commands, expirations, and execution results in SQLite (`daemon_phone_commands`) across daemon restarts.
 - **WebAuthn Passkey Step-Up (`modules/mod-remote-access/src/step-up-webauthn.ts`)**: High-privilege remote RPCs support hardware/platform passkey step-up verification covering **EC2 `ES256` (P-256)**, **OKP `EdDSA` (Ed25519)**, and **RSA `RS256`**, backed by bounded CBOR decoding, `rpIdHash` / `UP` / `UV` flag checks, and monotonic `signCount` clone detection. Scope is controlled via the 3-way **`remote.stepUpScope`** setting:
   - `off` — disables WebAuthn passkey step-up enforcement for remote mutations.
@@ -93,7 +94,7 @@ Enable only the remote transport modules you need via `/modules` or **Settings �
   - Manages `cloudflared` named and quick tunnels, custom hostnames, and reachability health directly from GoodVibes.
   - Supports **Cloudflare Access** Zero Trust policies with `RS256`/`ES256` Access JWT verification, coalesced JWKS caching, and redirect-safe `CF-Access-Client-Id` / `CF-Access-Client-Secret` service-token forwarding (preventing credential leaks across cross-origin or HTTP-downgrade redirects).
 - **Tailscale (`mod-tailscale`)**: Tailnet status, peer discovery, and Tailscale Serve/Funnel integration.
-- **Peer Links (`mod-peer-links`)**: Scoped cross-owner/peer daemon links with monotonic permission ceilings (`session.tightenCeiling`) and restricted worktree controls.
+- **Peer Links (`mod-peer-links`)**: Links between your machines, with restricted worktree controls. The level you pick when you create a link is the upper limit for sessions started over it; sessions already on the machine keep their own level.
 
 ---
 

@@ -948,7 +948,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       sessionScopeLookup,
     });
 
-    let isPeerExposedRef: (sessionId: string) => boolean = () => false;
     let getActiveTurnSignalRef: (sessionId: string) => AbortSignal | undefined = () => undefined;
 
     const driversBundle = createDaemonDrivers({
@@ -968,7 +967,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       turnVirtualModelOverridesStorage,
       secretValuesProvider,
       resolveSessionCwd,
-      isPeerExposed: (sid) => isPeerExposedRef(sid),
       getActiveTurnSignal: (sid) => getActiveTurnSignalRef(sid),
     });
     const { drivers, harnessProviderService, nativeDriver, claudeDriver, updatePromptCacheWarming, updateTierModels } = driversBundle;
@@ -1026,9 +1024,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       sessionMutationLocks,
       secretValuesProvider,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
-      isPeerExposed: (sid) => isPeerExposedRef(sid),
-      markPeerExposed: (sid) => daemonCtxRef?.markPeerExposed(sid),
-      narrowSessionCeiling: (sid, src, extra) => daemonCtxRef?.narrowSessionCeiling(sid, src, extra),
       resolveSessionCwd,
       assertSessionTurnDriverAllowed,
       runPreTurnHooksForSteer,
@@ -1114,11 +1109,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       updateTierModels,
       refreshJudgmentAndCalibration,
       refreshEmbeddingProvidersAsync: embeddings.refreshEmbeddingProvidersAsync,
-      isPeerExposed: (sid) => isPeerExposedRef(sid),
     });
 
     let narrowSessionCeilingRef: DaemonContext['narrowSessionCeiling'] = () => {};
-    let clearPeerExposedRef: (sessionId: string) => void = () => {};
     let clearCoreToolSessionRef: (sessionId: string) => void = () => {};
 
     const channelBridge = createDaemonChannelBridge({
@@ -1160,8 +1153,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       registerTransferredTriggerSlot: provenance.registerTransferredTriggerSlot,
       releaseTriggerSlotForSession: provenance.releaseTriggerSlotForSession,
       narrowSessionCeiling: (sid, sourceSid, extra) => narrowSessionCeilingRef(sid, sourceSid, extra),
-      isPeerExposed: (sid) => isPeerExposedRef(sid),
-      clearPeerExposed: (sid) => clearPeerExposedRef(sid),
       clearCoreToolSession: (sid) => clearCoreToolSessionRef(sid),
     });
 
@@ -1278,9 +1269,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       disposeMcpReconnectTimers: () => {},
       evictExternalDriverSessionsForMcpChange: async () => {},
       collectDriverMcpSpecs: () => [],
-      markPeerExposed: () => {},
-      clearPeerExposed: () => {},
-      isPeerExposed: () => false,
       narrowSessionCeiling: () => {},
       spawnDelegatedSession: async () => { throw new Error('Turn pipeline not initialized'); },
     };
@@ -1297,14 +1285,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     cleanupRefs.disposeMcpReconnectTimers = mcpManager.disposeMcpReconnectTimers;
 
     const turnPipeline = createDaemonTurnPipeline(daemonCtx);
-    isPeerExposedRef = turnPipeline.isPeerExposed;
     getActiveTurnSignalRef = turnPipeline.getActiveTurnSignal;
     narrowSessionCeilingRef = turnPipeline.narrowSessionCeiling;
-    clearPeerExposedRef = turnPipeline.clearPeerExposed;
     clearCoreToolSessionRef = turnPipeline.clearCoreToolSession;
-    daemonCtx.markPeerExposed = turnPipeline.markPeerExposed;
-    daemonCtx.clearPeerExposed = turnPipeline.clearPeerExposed;
-    daemonCtx.isPeerExposed = turnPipeline.isPeerExposed;
     daemonCtx.narrowSessionCeiling = turnPipeline.narrowSessionCeiling;
     daemonCtx.spawnDelegatedSession = turnPipeline.spawnDelegatedSession;
 

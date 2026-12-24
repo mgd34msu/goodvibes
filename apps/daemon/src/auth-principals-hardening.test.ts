@@ -301,26 +301,26 @@ describe('auth-principals workspace containment, relay sweep, and event sanitiza
     }
   });
 
-  test('D1 M-01: reclampSessionCeilingForLiveGlobal preserves stricter session overrides on peer-exposed sessions while reclampAll restores global unlock ceilings', () => {
+  test('D1 M-01: reclampSessionCeilingForLiveGlobal preserves stricter session overrides while reclampAll restores global unlock ceilings', () => {
     const sink = new EventSink(':memory:');
     try {
       const policy = new PolicyGate();
       const engine = new SessionEngine(sink, policy);
       const proj = engine.upsertProject({ name: 'P', path: tmpdir() });
-      const peerSess = engine.createSession({ projectId: proj.id, title: 'Peer Session' });
+      const strictSess = engine.createSession({ projectId: proj.id, title: 'Stricter Session' });
       const dynSess = engine.createSession({ projectId: proj.id, title: 'Dynamic Ceiling Session' });
 
       sink.setSetting('permissions.mode', 'just-vibes');
       sink.setSetting('autonomy.level', 'max');
-      writeSessionCeiling(sink, peerSess.id, { permissionCeiling: 'just-vibes', autonomyCeiling: 'max' });
+      writeSessionCeiling(sink, strictSess.id, { permissionCeiling: 'just-vibes', autonomyCeiling: 'max' });
       writeSessionCeiling(sink, dynSess.id, { permissionCeiling: 'just-vibes', autonomyCeiling: 'max' });
 
-      // Admin writes stricter `plan` / `off` override on peer-exposed session
-      engine.setSessionOverrides(peerSess.id, { permissionMode: 'plan', autonomyLevel: 'off' });
-      const changed = reclampSessionCeilingForLiveGlobal(sink, engine, policy, peerSess.id, true);
+      // A stricter `plan` / `off` override stays below its ceiling
+      engine.setSessionOverrides(strictSess.id, { permissionMode: 'plan', autonomyLevel: 'off' });
+      const changed = reclampSessionCeilingForLiveGlobal(sink, engine, policy, strictSess.id);
       expect(changed).toBe(false);
-      expect(engine.getSessionOverrides(peerSess.id)?.permissionMode).toBe('plan');
-      expect(engine.getSessionOverrides(peerSess.id)?.autonomyLevel).toBe('off');
+      expect(engine.getSessionOverrides(strictSess.id)?.permissionMode).toBe('plan');
+      expect(engine.getSessionOverrides(strictSess.id)?.autonomyLevel).toBe('off');
 
       // Dynamic non-tightened session still locks down and restores up to its ceiling across global transitions
       engine.setSessionOverrides(dynSess.id, { permissionMode: 'just-vibes', autonomyLevel: 'max' });

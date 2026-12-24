@@ -2025,7 +2025,6 @@ export function createMemoryModule(
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
-    readonly getCallerPrincipal?: (() => { readonly kind: 'owner' | 'device'; readonly deviceId?: string | undefined } | undefined) | undefined;
     readonly onUntrustedRead?: ((info: { readonly sessionId: string; readonly origin: string; readonly content: string }) => void) | undefined;
     readonly embeddingProvider?: EmbeddingProvider | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
@@ -2131,15 +2130,7 @@ export function createMemoryModule(
         }),
         handler: async (p) => {
           const activeStore = assertActive();
-          const caller = options?.getCallerPrincipal?.();
-          const saveInput = caller?.kind === 'device'
-            ? {
-                ...p,
-                writtenBy: `device:${caller.deviceId?.trim() || 'unknown'}`,
-                provenance: [...(p.provenance ?? []), `device:${caller.deviceId?.trim() || 'unknown'}`],
-              }
-            : p;
-          const rec = activeStore.save(saveInput);
+          const rec = activeStore.save(p);
           if (isActive()) {
             await activeStore.indexRecords([rec], activeDisposeController.signal).catch(() => {});
           }

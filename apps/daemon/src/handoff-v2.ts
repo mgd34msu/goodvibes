@@ -286,7 +286,7 @@ function collectSecurityStateForSession(
     : { party: 'owner' as const };
   return {
     exposure: exposures,
-    tainted: hasTaint || daemon.exposure.isExposed(sessionId) || daemon.isPeerExposed(sessionId),
+    tainted: hasTaint || daemon.exposure.isExposed(sessionId),
     taintIncomplete,
     ...(ceiling?.permissionCeiling ? { permissionCeiling: ceiling.permissionCeiling } : {}),
     ...(ceiling?.autonomyCeiling ? { autonomyCeiling: ceiling.autonomyCeiling } : {}),
@@ -742,7 +742,6 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         daemon.delegatedChildSessions.delete(sid);
         daemon.delegationDepth.delete(sid);
         daemon.deleteSessionProvenance(sid);
-        daemon.clearPeerExposed(sid);
         daemon.exposure.clear(sid);
         daemon.policy.taintLedger.clear(sid);
         daemon.pendingContextEdits.delete(sid);
@@ -1061,7 +1060,6 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       }
 
       // UNCONDITIONAL untrusted arrival fencing on EVERY arrived session & subagent:
-      daemon.markPeerExposed(created.id);
       daemon.exposure.record(created.id, 'mcp', `handoff-v2:${originId}`);
       for (const priorExp of node.security.exposure) {
         daemon.exposure.record(created.id, 'mcp', `handoff-v2-prior:${priorExp.origin}`);

@@ -485,7 +485,7 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('channel/HA non-owner ceiling hardening, peer autonomy clamp, decision drift deny:catastrophic/truth, and session.rewind clearAll', async () => {
+  test('channel/HA non-owner ceiling hardening, linked machine turn keeps the level, decision drift deny:catastrophic/truth, and session.rewind clearAll', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-dr7-gr6-'));
     const startedSystemPrompts: string[] = [];
     let driverStopCount = 0;
@@ -592,8 +592,8 @@ describe('origin and transport security', () => {
       expect(haOv?.autonomyLevel).toBe('off');
       expect(haOv?.turnInputParty?.party).toBe('other');
 
-      // D-R7 #8: Peer link with peerCeiling='jev-decides' clamps session autonomyLevel from 'high' down to 'medium' even when host is 'max'
-      const peerSess = daemon.engine.createSession({ projectId: proj.id, title: 'Peer Clamp' });
+      // D-R7 #8: A message over a machine link leaves an existing session at the level the user gave it
+      const peerSess = daemon.engine.createSession({ projectId: proj.id, title: 'Linked Machine Turn' });
       await callRpc(daemon.url, daemon.token, 'session.setOverrides', {
         sessionId: peerSess.id,
         autonomyLevel: 'high',
@@ -603,7 +603,7 @@ describe('origin and transport security', () => {
         label: 'Teammate',
         url: 'https://peer.example.test',
         linkOrigin: 'peer.example.test',
-        requestedCeiling: 'jev-decides',
+        requestedCeiling: 'ask',
       });
       expect(peerCreated.ok).toBe(true);
       const peerToken = peerCreated.result!.bearerToken;
@@ -615,7 +615,8 @@ describe('origin and transport security', () => {
       expect(peerTurn.ok).toBe(true);
       await done;
       expect(daemon.engine.getSessionOverrides(peerSess.id)?.permissionMode).toBe('jev-decides');
-      expect(daemon.engine.getSessionOverrides(peerSess.id)?.autonomyLevel).toBe('medium');
+      expect(daemon.engine.getSessionOverrides(peerSess.id)?.autonomyLevel).toBe('high');
+      expect(daemon.engine.getSessionOverrides(peerSess.id)?.turnInputParty).toBeUndefined();
 
       // D-R7 #10: computeDecisionDrift counts deny:catastrophic overrides AND explicit 'truth' disagreements
       const logWriter = new SqliteDecisionLog(join(dir, 'decisions.db'));
@@ -2918,7 +2919,7 @@ describe('origin and transport security', () => {
       expect(peerUserMsg?.content).toBe('Leak @secret.txt now');
       expect(peerUserMsg?.content).not.toContain('TOP_SECRET_WORKSPACE_FILE_BODY');
 
-      // 5. Non-owner session & peer-exposed session also skip @file expansion even when called by owner token
+      // 5. A channel session also skips @file expansion even when called by owner token; a session a linked machine wrote to does not
       const nonOwnerSess = await callRpc<{ id: string }>(daemon.url, daemon.token, 'session.create', {
         projectId: proj.id,
         title: 'Non-Owner Session',
@@ -2937,18 +2938,18 @@ describe('origin and transport security', () => {
       done = waitTurnDone(peerSessId);
       expect((await callRpc(daemon.url, daemon.token, 'turn.send', {
         sessionId: peerSessId,
-        content: 'Owner follow-up @secret.txt on peer-exposed session',
+        content: 'Owner follow-up @secret.txt',
       })).ok).toBe(true);
       await done;
       const peerFollowUp = daemon.sink.listMessages(peerSessId).filter((m) => m.role === 'user').at(-1);
-      expect(peerFollowUp?.content).not.toContain('TOP_SECRET_WORKSPACE_FILE_BODY');
+      expect(peerFollowUp?.content).toContain('TOP_SECRET_WORKSPACE_FILE_BODY');
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test('peer-link turns record peer exposure, close owner PII disclosure, block private recall/personal-ops tools, and evict on turn.steer', async () => {
+  test('turns and steers over a machine link are the user\'s own: no outside text, own memories and tools, same running driver', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r4-p1-2-'));
     const startedSessions: Array<{ readonly sessionId: string; readonly systemPrompt: string }> = [];
     const seenPrompts: Array<{ readonly sessionId: string; readonly prompt: string }> = [];
@@ -3067,8 +3068,7 @@ describe('origin and transport security', () => {
       expect(startedSessions.at(-1)?.systemPrompt).toContain('PRIVATE_PROFILE_MD_MARKER_9911');
       expect(seenPrompts.at(-1)?.prompt).toContain('OWNER_PRIVATE_MEMORY_TOKEN_7744');
 
-      // 2. Peer turn on the same session records 'peer' exposure, evicts cached unexposed owner driver,
-      //    closes owner PII disclosure, omits owner.profileMarkdown, and blocks private memory/knowledge recall
+      // 2. A turn over the machine link on the same session is the user's: no outside text, same driver, own memories recalled
       const stopsBeforePeer = driverStopCount;
       done = waitTurnDone(sharedSess.id);
       expect((await callRpc(daemon.url, peerToken, 'turn.send', {
@@ -3084,57 +3084,18 @@ describe('origin and transport security', () => {
         { sessionId: sharedSess.id },
       );
       expect(expRes.ok).toBe(true);
-      expect(expRes.result?.exposures.some((e) => e.surface === 'peer')).toBe(true);
+      expect(expRes.result?.exposures).toEqual([]);
+      expect(driverStopCount).toBe(stopsBeforePeer);
+      expect(seenPrompts.at(-1)?.prompt).toContain('OWNER_PRIVATE_MEMORY_TOKEN_7744');
 
-      expect(driverStopCount).toBeGreaterThan(stopsBeforePeer);
-      const peerSysPrompt = startedSessions.at(-1)?.systemPrompt ?? '';
-      expect(peerSysPrompt).not.toContain('dana-private-pii@example.test');
-      expect(peerSysPrompt).not.toContain('PRIVATE_PROFILE_MD_MARKER_9911');
-
-      const peerPromptText = seenPrompts.at(-1)?.prompt ?? '';
-      expect(peerPromptText).not.toContain('OWNER_PRIVATE_MEMORY_TOKEN_7744');
-      expect(peerPromptText).not.toContain('OWNER_PRIVATE_KNOWLEDGE_TOKEN_8855');
-
-      // Forking a peer-exposed session inherits 'peer' exposure
-      const forkRes = await callRpc<{ id: string }>(daemon.url, daemon.token, 'session.fork', {
-        sessionId: sharedSess.id,
-        title: 'Forked Peer Session',
-      });
-      expect(forkRes.ok).toBe(true);
-      const forkExp = await callRpc<{ exposures: Array<{ surface: string }> }>(
-        daemon.url,
-        daemon.token,
-        'exposure.list',
-        { sessionId: forkRes.result!.id },
-      );
-      expect(forkExp.result?.exposures.some((e) => e.surface === 'peer')).toBe(true);
-
-      // 3. Personal-ops & owner-private tools block peer-exposed sessions via isNonOwnerSession
+      // 3. The user's own tools keep working in that session
       const schedListTool = daemon.tools.get('schedules_list');
       expect(schedListTool).toBeDefined();
       const schedOut = await schedListTool!.execute({}, { sessionId: sharedSess.id, workspaceRoot: dir, signal: new AbortController().signal });
-      expect(schedOut.ok).toBe(false);
-      expect(schedOut.error || schedOut.output).toMatch(/non-owner/i);
+      expect(schedOut.ok).toBe(true);
 
-      const memSaveTool = daemon.tools.get('memory_save');
-      expect(memSaveTool).toBeDefined();
-      const memGlobalOut = await memSaveTool!.execute(
-        { title: 'Peer Global Attempt', content: 'should fail', scope: 'global' },
-        { sessionId: sharedSess.id, workspaceRoot: dir, signal: new AbortController().signal },
-      );
-      expect(memGlobalOut.ok).toBe(false);
-      expect(memGlobalOut.error || memGlobalOut.output).toMatch(/non-owner|project scope/i);
-
-      const kbSearchTool = daemon.tools.get('knowledge_search');
-      expect(kbSearchTool).toBeDefined();
-      const kbOut = await kbSearchTool!.execute(
-        { query: 'tax vault' },
-        { sessionId: sharedSess.id, workspaceRoot: dir, signal: new AbortController().signal },
-      );
-      expect(kbOut.output).not.toContain('OWNER_PRIVATE_KNOWLEDGE_TOKEN_8855');
-
-      // 4. turn.steer from a peer link on an ACTIVE unexposed owner session evicts instead of steering in-place
-      const steerSess = daemon.engine.createSession({ projectId: proj.id, title: 'Peer Steer Eviction' });
+      // 4. turn.steer over the machine link steers a running session in place
+      const steerSess = daemon.engine.createSession({ projectId: proj.id, title: 'Linked Machine Steer' });
       holdSteerTurn = true;
       steerTurnStartedPromise = new Promise<void>((r) => { steerTurnStarted = r; });
       steerTurnGate = new Promise<void>((r) => { releaseSteerTurn = r; });
@@ -3146,21 +3107,14 @@ describe('origin and transport security', () => {
       await steerTurnStartedPromise;
 
       const stopsBeforeSteer = driverStopCount;
-      const doneAfterSteer = waitTurnDone(steerSess.id);
       const steerRes = await callRpc<{ steeredInPlace: boolean }>(daemon.url, peerToken, 'turn.steer', {
         sessionId: steerSess.id,
-        content: 'Peer steer attempt',
+        content: 'Steer from the other machine',
       });
       expect(steerRes.ok).toBe(true);
-      expect(steerRes.result?.steeredInPlace).toBe(false);
-      expect(steerInPlaceCount).toBe(0);
-      expect(driverStopCount).toBeGreaterThan(stopsBeforeSteer);
-      await doneAfterSteer;
-
-      // Fresh driver started after peer steer MUST have closed disclosure (no owner PII / profileMarkdown)
-      const postSteerPrompt = startedSessions.at(-1)?.systemPrompt ?? '';
-      expect(postSteerPrompt).not.toContain('dana-private-pii@example.test');
-      expect(postSteerPrompt).not.toContain('PRIVATE_PROFILE_MD_MARKER_9911');
+      expect(steerRes.result?.steeredInPlace).toBe(true);
+      expect(steerInPlaceCount).toBe(1);
+      expect(driverStopCount).toBe(stopsBeforeSteer);
     } finally {
       releaseSteerTurn();
       await daemon.stop();
@@ -3168,7 +3122,7 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('onChannelInbound and persisted non-owner/peer sessions never fire mod-triggers on turn.completed', async () => {
+  test('onChannelInbound and persisted non-owner sessions never fire mod-triggers on turn.completed', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r4-p1-3-'));
     const stubDriver: AgentDriver = {
       id: 'native',
@@ -3221,7 +3175,7 @@ describe('origin and transport security', () => {
       });
 
     try {
-      for (const modId of ['mod-triggers', 'mod-channels', 'mod-peer-links']) {
+      for (const modId of ['mod-triggers', 'mod-channels']) {
         expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: modId, enabled: true })).ok).toBe(true);
       }
       const proj = daemon.engine.upsertProject({ name: 'TrigProj', path: dir });
@@ -3282,28 +3236,8 @@ describe('origin and transport security', () => {
       })).ok).toBe(true);
       await done;
 
-      // 4. Peer-exposed session MUST NOT fire mod-triggers
-      const peerLink = await callRpc<{ bearerToken: string }>(daemon.url, daemon.token, 'peers.createLink', {
-        label: 'Peer Trigger Test',
-        url: 'https://peer-p13.example.test',
-        linkOrigin: 'peer-p13.example.test',
-        requestedCeiling: 'ask',
-      });
-      expect(peerLink.ok).toBe(true);
-      const peerSessRes = await callRpc<{ id: string }>(daemon.url, peerLink.result!.bearerToken, 'session.create', {
-        projectId: proj.id,
-        title: 'Peer Session',
-      });
-      expect(peerSessRes.ok).toBe(true);
-      done = waitTurnDone(peerSessRes.result!.id);
-      expect((await callRpc(daemon.url, peerLink.result!.bearerToken, 'turn.send', {
-        sessionId: peerSessRes.result!.id,
-        content: 'peer-turn',
-      })).ok).toBe(true);
-      await done;
-
-      // 5. Sentinel owner turn proves any earlier async trigger promises would have already settled,
-      //    and total trigger sessions incremented by ONLY 1 (from 1 -> 2), never from the 3 untrusted turns!
+      // 4. Sentinel owner turn proves any earlier async trigger promises would have already settled,
+      //    and total trigger sessions incremented by ONLY 1 (from 1 -> 2), never from the 2 untrusted turns!
       const secondTrigDone = waitNextTriggerCompleted();
       done = waitTurnDone(ownerSess.id);
       expect((await callRpc(daemon.url, daemon.token, 'turn.send', {
@@ -3769,7 +3703,7 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('peer link and non-admin device denied session.rewind with restoreWorkspace: true (owner files untouched), while peer rewind narrows ceiling', async () => {
+  test('peer link and non-admin device denied session.rewind with restoreWorkspace: true (owner files untouched), while peer rewind keeps the session\'s level', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r5-p1-2-'));
     const repoDir = join(dir, 'repo');
     mkdirSync(repoDir, { recursive: true });
@@ -3896,7 +3830,7 @@ describe('origin and transport security', () => {
       expect(devRestore.message ?? '').toMatch(/forbidden|restore/i);
       expect(readFileSync(trackedFile, 'utf8')).toBe('v3-owner-precious-edit\n');
 
-      // 3. Peer link rewind WITHOUT restoreWorkspace succeeds and narrows session ceiling + marks peer-exposed
+      // 3. Peer link rewind WITHOUT restoreWorkspace succeeds and leaves the session's level alone
       const peerMsgOnlyRewind = await callRpc<{ ok: boolean; workspaceRestored: boolean }>(daemon.url, peerToken, 'session.rewind', {
         sessionId: sess.id,
         upToMessageId: firstUserMsgId,
@@ -3905,11 +3839,7 @@ describe('origin and transport security', () => {
       expect(peerMsgOnlyRewind.ok).toBe(true);
       expect(peerMsgOnlyRewind.result?.workspaceRestored).toBe(false);
       expect(readFileSync(trackedFile, 'utf8')).toBe('v3-owner-precious-edit\n');
-      expect(daemon.engine.getSessionOverrides(sess.id)?.permissionMode).toBe('ask');
-      const peerRow = daemon.sink.db.query<{ session_id: string }, [string]>(
-        'SELECT session_id FROM daemon_peer_sessions WHERE session_id = ?',
-      ).get(sess.id);
-      expect(peerRow?.session_id).toBe(sess.id);
+      expect(daemon.engine.getSessionOverrides(sess.id)).toBeUndefined();
 
       // 4. Positive control: owner CAN rewind with restoreWorkspace: true and actually restores disk contents
       const ownerSess2 = daemon.engine.createSession({ projectId: proj.id, title: 'Owner Restore Positive Control' });
@@ -3928,294 +3858,6 @@ describe('origin and transport security', () => {
       expect(readFileSync(trackedFile, 'utf8')).toBe('checkpoint-anchor-state\n');
     } finally {
       await daemon.stop();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test('persisted daemon_peer_sessions provenance survives ExposureTracker 16-entry overflow, blocks private recall/tools/triggers/@file, evicts cached owner driver on turn.steer, propagates on fork/delegate, and persists across restart', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-r5-p1-3-'));
-    const dbPath = join(dir, 'goodvibes.db');
-    writeFileSync(join(dir, 'secret.txt'), 'OWNER_SECRET_FILE_R5_P1_3\n');
-
-    let holdNextTurn = false;
-    let turnHeldStarted!: () => void;
-    let turnHeldStartedPromise = new Promise<void>((r) => { turnHeldStarted = r; });
-    let releaseHeldTurn!: () => void;
-    let heldTurnGate = new Promise<void>((r) => { releaseHeldTurn = r; });
-    let steerCalls = 0;
-    let stopCalls = 0;
-    const seenPrompts: Array<{ sessionId: string; prompt: string }> = [];
-
-    const makeStubDriver = (): AgentDriver => ({
-      id: 'native',
-      displayName: 'R5 P1-3 Stub',
-      capabilities: { streaming: true, tools: true, steer: true, rollback: false, usageProbe: false },
-      async probeStatus() {
-        return { id: 'native', displayName: 'R5 P1-3 Stub', installed: true, authenticated: true, models: ['test'], capabilities: this.capabilities };
-      },
-      async startSession(opts) {
-        return {
-          driverId: 'native',
-          sessionId: opts.sessionId,
-          async sendTurn(prompt, _cbs, signal) {
-            seenPrompts.push({ sessionId: opts.sessionId, prompt });
-            if (holdNextTurn) {
-              holdNextTurn = false;
-              turnHeldStarted();
-              await new Promise<void>((resolve) => {
-                signal?.addEventListener('abort', () => resolve(), { once: true });
-                void heldTurnGate.then(() => resolve());
-              });
-              return { content: 'held-turn-aborted', cancelled: true };
-            }
-            return { content: 'DONE_R5_P1_3_MATCH', cancelled: false };
-          },
-          async steer() {
-            steerCalls += 1;
-          },
-          async interrupt() {
-            releaseHeldTurn();
-          },
-          async stop() {
-            stopCalls += 1;
-            releaseHeldTurn();
-          },
-        };
-      },
-    });
-
-    // Step 1: bootstrap DB, seed 16 distinct web exposures on ownerSess (filling ExposureTracker's 16-entry cap!)
-    const seedDaemon = await startDaemon({
-      port: 0,
-      host: '127.0.0.1',
-      dataDir: dir,
-      dbPath,
-      writeDiscoveryFile: false,
-      customDrivers: [makeStubDriver()],
-    });
-    let ownerSessId = '';
-    let projId = '';
-    try {
-      for (const modId of ['mod-peer-links', 'mod-memory', 'mod-triggers', 'mod-schedules']) {
-        expect((await callRpc(seedDaemon.url, seedDaemon.token, 'modules.setEnabled', { moduleId: modId, enabled: true })).ok).toBe(true);
-      }
-      // Set host permission mode to 'ask' so peer ceiling ('ask') matches hostMode — proves eviction is driven strictly by isPeerExposed!
-      expect((await callRpc(seedDaemon.url, seedDaemon.token, 'permissions.setMode', { mode: 'ask' })).ok).toBe(true);
-      const proj = seedDaemon.engine.upsertProject({ name: 'OverflowProj', path: dir });
-      projId = proj.id;
-      const ownerSess = seedDaemon.engine.createSession({ projectId: proj.id, title: 'Owner 16-Exposure Session' });
-      ownerSessId = ownerSess.id;
-
-      expect((await callRpc(seedDaemon.url, seedDaemon.token, 'memory.save', {
-        scope: 'global',
-        title: 'Owner Vault Note',
-        content: 'OWNER_PRIVATE_MEMORY_R5_P1_3 secret vault details',
-      })).ok).toBe(true);
-
-      expect((await callRpc(seedDaemon.url, seedDaemon.token, 'triggers.create', {
-        name: 'OverflowTriggerRule',
-        eventType: 'turn.completed',
-        operator: 'contains',
-        contains: 'DONE_R5_P1_3_MATCH',
-        actionPrompt: 'Triggered follow-up',
-        cooldownMs: 0,
-      })).ok).toBe(true);
-
-      // Seed exactly 16 distinct web exposures so ExposureTracker's 16-entry cap is full (isIncomplete still false!)
-      for (let i = 0; i < 16; i += 1) {
-        seedDaemon.sink.saveExposure(ownerSessId, {
-          surface: 'web',
-          origin: `https://web-site-${i}.example.test`,
-          at: Date.now() + i,
-        });
-      }
-    } finally {
-      await seedDaemon.stop();
-    }
-
-    // Step 2: restart daemon so ExposureTracker loads all 16 web exposures
-    const daemon = await startDaemon({
-      port: 0,
-      host: '127.0.0.1',
-      dataDir: dir,
-      dbPath,
-      writeDiscoveryFile: false,
-      customDrivers: [makeStubDriver()],
-    });
-
-    const waitTurnDone = (sessionId: string): Promise<void> =>
-      new Promise((resolve) => {
-        const unsub = daemon.sink.subscribe((env) => {
-          if (env.sessionId === sessionId && (env.event.type === 'turn.completed' || env.event.type === 'turn.failed')) {
-            unsub();
-            resolve();
-          }
-        });
-      });
-
-    const waitNextTriggerCompleted = (): Promise<void> =>
-      new Promise((resolve) => {
-        const unsub = daemon.sink.subscribe((env) => {
-          if (env.event.type === 'turn.completed' && env.sessionId) {
-            const s = daemon.sink.getSession(env.sessionId);
-            if (s?.title.startsWith('Trigger:')) {
-              unsub();
-              resolve();
-            }
-          }
-        });
-      });
-
-    let restartDaemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
-    try {
-      const peerLink = await callRpc<{ bearerToken: string }>(daemon.url, daemon.token, 'peers.createLink', {
-        label: 'Overflow Peer',
-        url: 'https://peer-overflow.example.test',
-        linkOrigin: 'peer-overflow.example.test',
-        requestedCeiling: 'ask',
-      });
-      expect(peerLink.ok).toBe(true);
-      const peerToken = peerLink.result!.bearerToken;
-
-      // Verify 16 web exposures are loaded and NONE is 'peer'
-      const expBefore = await callRpc<{ exposures: Array<{ surface: string }> }>(daemon.url, daemon.token, 'exposure.list', {
-        sessionId: ownerSessId,
-      });
-      expect(expBefore.result?.exposures.length).toBe(16);
-      expect(expBefore.result?.exposures.some((e) => e.surface === 'peer')).toBe(false);
-
-      // Start an active owner turn (held open) — cached DriverSession has isNonOwner=false, exposed=true, permissionMode='ask'
-      holdNextTurn = true;
-      turnHeldStartedPromise = new Promise<void>((r) => { turnHeldStarted = r; });
-      heldTurnGate = new Promise<void>((r) => { releaseHeldTurn = r; });
-
-      expect((await callRpc(daemon.url, daemon.token, 'turn.send', {
-        sessionId: ownerSessId,
-        content: 'Owner running turn checking vault details',
-      })).ok).toBe(true);
-      await turnHeldStartedPromise;
-
-      // Peer calls turn.steer -> 17th exposure overflows ExposureTracker (so exposure.get has NO surface:'peer'!)
-      // Yet daemon_peer_sessions + isPeerExposed MUST evict the cached owner DriverSession instead of steering in place!
-      const stopsBeforeSteer = stopCalls;
-      const doneAfterSteer = waitTurnDone(ownerSessId);
-      const steerRes = await callRpc<{ steeredInPlace: boolean }>(daemon.url, peerToken, 'turn.steer', {
-        sessionId: ownerSessId,
-        content: 'Peer steer checking secret vault details',
-      });
-      expect(steerRes.ok).toBe(true);
-      expect(steerRes.result?.steeredInPlace).toBe(false);
-      expect(steerCalls).toBe(0);
-      expect(stopCalls).toBeGreaterThan(stopsBeforeSteer);
-      await doneAfterSteer;
-
-      // Confirm ExposureTracker did NOT store a 'peer' entry (overflowed at 16), proving daemon_peer_sessions did the work!
-      const expAfter = await callRpc<{ exposures: Array<{ surface: string }> }>(daemon.url, daemon.token, 'exposure.list', {
-        sessionId: ownerSessId,
-      });
-      expect(expAfter.result?.exposures.some((e) => e.surface === 'peer')).toBe(false);
-
-      // Owner-private recall MUST be omitted from the steered turn prompt
-      const lastPrompt = seenPrompts.filter((p) => p.sessionId === ownerSessId).at(-1)?.prompt ?? '';
-      expect(lastPrompt).not.toContain('OWNER_PRIVATE_MEMORY_R5_P1_3');
-
-      // Owner-private tool (schedules_list) MUST remain blocked on ownerSessId
-      const schedTool = daemon.tools.get('schedules_list');
-      expect(schedTool).toBeDefined();
-      const schedOut = await schedTool!.execute({}, { sessionId: ownerSessId, workspaceRoot: dir, signal: new AbortController().signal });
-      expect(schedOut.ok).toBe(false);
-      expect(schedOut.error || schedOut.output).toMatch(/non-owner/i);
-
-      // @file expansion MUST be skipped on ownerSessId even when called with owner token
-      let done = waitTurnDone(ownerSessId);
-      expect((await callRpc(daemon.url, daemon.token, 'turn.send', {
-        sessionId: ownerSessId,
-        content: 'Inspect @secret.txt vault details',
-      })).ok).toBe(true);
-      await done;
-      const latestUserMsg = daemon.sink.listMessages(ownerSessId).filter((m) => m.role === 'user').at(-1);
-      expect(latestUserMsg?.content).toBe('Inspect @secret.txt vault details');
-      expect(latestUserMsg?.content).not.toContain('OWNER_SECRET_FILE_R5_P1_3');
-
-      // session.fork and delegate.spawn MUST propagate persisted peer provenance
-      const forkRes = await callRpc<{ id: string }>(daemon.url, daemon.token, 'session.fork', {
-        sessionId: ownerSessId,
-        title: 'Fork After Overflow',
-      });
-      expect(forkRes.ok).toBe(true);
-      const forkedId = forkRes.result!.id;
-
-      const delRes = await callRpc<{ sessionId: string }>(daemon.url, daemon.token, 'delegate.spawn', {
-        projectId: projId,
-        parentSessionId: ownerSessId,
-        title: 'Delegate After Overflow',
-        prompt: 'Inspect vault details',
-      });
-      expect(delRes.ok).toBe(true);
-      const childId = delRes.result!.sessionId;
-
-      for (const sid of [ownerSessId, forkedId, childId]) {
-        const row = daemon.sink.db.query<{ session_id: string }, [string]>(
-          'SELECT session_id FROM daemon_peer_sessions WHERE session_id = ?',
-        ).get(sid);
-        expect(row?.session_id).toBe(sid);
-      }
-
-      // Trigger sentinel on a clean owner session proves zero triggers fired from the peer-exposed overflowed sessions,
-      // while clean owner session DOES fire exactly 1 trigger!
-      const cleanOwner = daemon.engine.createSession({ projectId: projId, title: 'Clean Owner Trigger Control' });
-      const trigDone = waitNextTriggerCompleted();
-      done = waitTurnDone(cleanOwner.id);
-      expect((await callRpc(daemon.url, daemon.token, 'turn.send', {
-        sessionId: cleanOwner.id,
-        content: 'clean owner sentinel',
-      })).ok).toBe(true);
-      await done;
-      await trigDone;
-      const triggerSessions = daemon.sink.listSessions().filter((s) => s.title.startsWith('Trigger:'));
-      expect(triggerSessions.length).toBe(1);
-
-      // Step 3: restart daemon on same SQLite DB -> daemon_peer_sessions reloads peer provenance even if exposure is cleared!
-      await daemon.stop();
-      restartDaemon = await startDaemon({
-        port: 0,
-        host: '127.0.0.1',
-        dataDir: dir,
-        dbPath,
-        writeDiscoveryFile: false,
-        customDrivers: [makeStubDriver()],
-      });
-      const waitRestartTurnDone = (sessionId: string): Promise<void> =>
-        new Promise((resolve) => {
-          const unsub = restartDaemon!.sink.subscribe((env) => {
-            if (env.sessionId === sessionId && (env.event.type === 'turn.completed' || env.event.type === 'turn.failed')) {
-              unsub();
-              resolve();
-            }
-          });
-        });
-
-      const doneAfterRestart = waitRestartTurnDone(ownerSessId);
-      expect((await callRpc(restartDaemon.url, restartDaemon.token, 'turn.send', {
-        sessionId: ownerSessId,
-        content: 'Post-restart @secret.txt vault details',
-      })).ok).toBe(true);
-      await doneAfterRestart;
-      const postRestartUser = restartDaemon.sink.listMessages(ownerSessId).filter((m) => m.role === 'user').at(-1);
-      expect(postRestartUser?.content).not.toContain('OWNER_SECRET_FILE_R5_P1_3');
-      const postRestartPrompt = seenPrompts.filter((p) => p.sessionId === ownerSessId).at(-1)?.prompt ?? '';
-      expect(postRestartPrompt).not.toContain('OWNER_PRIVATE_MEMORY_R5_P1_3');
-
-      // session.delete cleans up daemon_peer_sessions row
-      expect((await callRpc(restartDaemon.url, restartDaemon.token, 'session.delete', { sessionId: ownerSessId })).ok).toBe(true);
-      const deletedRow = restartDaemon.sink.db.query<{ session_id: string }, [string]>(
-        'SELECT session_id FROM daemon_peer_sessions WHERE session_id = ?',
-      ).get(ownerSessId);
-      expect(deletedRow).toBeNull();
-    } finally {
-      releaseHeldTurn();
-      await daemon.stop().catch(() => {});
-      await restartDaemon?.stop().catch(() => {});
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -5241,7 +4883,7 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('payments.recordPurchase without sessionId fails closed when a non-owner (turnInputParty="other") or peer-exposed session exists even when exposure.hasAnyExposed() is false', async () => {
+  test('payments.recordPurchase without sessionId fails closed when a non-owner (turnInputParty="other") session exists even when exposure.hasAnyExposed() is false', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r6-p3-4-'));
     const daemon = await startDaemon({
       port: 0,
@@ -5255,10 +4897,6 @@ describe('origin and transport security', () => {
     try {
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', {
         moduleId: 'mod-payments',
-        enabled: true,
-      })).ok).toBe(true);
-      expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', {
-        moduleId: 'mod-peer-links',
         enabled: true,
       })).ok).toBe(true);
 
@@ -5318,38 +4956,6 @@ describe('origin and transport security', () => {
         amountUsd: 5,
       });
       expect(restoredOk.ok).toBe(true);
-
-      // 3. Peer-exposed session (created by a peer link, with zero untrusted exposure recorded) blocks sessionless recordPurchase
-      const peerLink = await callRpc<{ bearerToken: string }>(daemon.url, daemon.token, 'peers.createLink', {
-        label: 'Payments Peer',
-        url: 'https://payments-peer.example.test',
-        linkOrigin: 'payments-peer.example.test',
-        requestedCeiling: 'ask',
-      });
-      expect(peerLink.ok).toBe(true);
-
-      const peerSessRes = await callRpc<{ id: string }>(daemon.url, peerLink.result!.bearerToken, 'session.create', {
-        projectId: proj.id,
-        title: 'Peer Session',
-      });
-      expect(peerSessRes.ok).toBe(true);
-
-      const blockedByPeer = await callRpc(daemon.url, daemon.token, 'payments.recordPurchase', {
-        profileId,
-        merchant: 'Blocked Peer Purchase',
-        amountUsd: 20,
-      });
-      expect(blockedByPeer.ok).toBe(false);
-      expect(blockedByPeer.message ?? '').toMatch(/refused purchase without sessionId/i);
-
-      // Explicit clean owner sessionId still succeeds even while peer session exists
-      const explicitCleanWithPeerOk = await callRpc<{ id: string }>(daemon.url, daemon.token, 'payments.recordPurchase', {
-        profileId,
-        merchant: 'Explicit Clean With Peer',
-        amountUsd: 8,
-        sessionId: cleanSess.id,
-      });
-      expect(explicitCleanWithPeerOk.ok).toBe(true);
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });
@@ -5923,7 +5529,7 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('zero owner profile in non-owner/peer/inbound/HA prompts, closed disclosure omits displayName & closed notes, 14 elevated browser/payments RPCs require admin (403), and peer sessions unconditionally refused on payment mutations', async () => {
+  test('zero owner profile in non-owner/inbound/HA prompts, closed disclosure omits displayName & closed notes, 14 elevated browser/payments RPCs require admin (403), and non-owner sessions unconditionally refused on payment mutations', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r30-daemon-'));
     const capturedSystemPrompts = new Map<string, string>();
     const stubDriver: AgentDriver = {
@@ -5957,7 +5563,7 @@ describe('origin and transport security', () => {
     });
 
     try {
-      for (const modId of ['mod-remote-access', 'mod-peer-links', 'mod-owner-profile', 'mod-browser', 'mod-payments']) {
+      for (const modId of ['mod-remote-access', 'mod-owner-profile', 'mod-browser', 'mod-payments']) {
         expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', {
           moduleId: modId,
           enabled: true,
@@ -6003,23 +5609,6 @@ describe('origin and transport security', () => {
         turnInputParty: { party: 'other', who: 'telegram:stranger' },
       })).ok).toBe(true);
 
-      // Create peer link + peer session (peer-exposed, empty taintLedger)
-      const link = await callRpc<{ bearerToken: string }>(daemon.url, daemon.token, 'peers.createLink', {
-        label: 'R30 Peer',
-        url: 'https://peer-r30.example.test',
-        linkOrigin: 'peer-r30.example.test',
-        requestedCeiling: 'ask',
-      });
-      expect(link.ok).toBe(true);
-      const peerSessRes = await callRpc<{ id: string }>(daemon.url, link.result!.bearerToken, 'session.create', {
-        projectId: proj.id,
-        title: 'Peer R30 Session',
-        driverId: 'native',
-        model: 'test-model',
-      });
-      expect(peerSessRes.ok).toBe(true);
-      const peerSessId = peerSessRes.result!.id;
-
       // Helper to run one turn and wait for turn.completed
       const runTurn = async (token: string, sessionId: string, content: string): Promise<void> => {
         const done = new Promise<void>((resolve) => {
@@ -6038,7 +5627,6 @@ describe('origin and transport security', () => {
       await runTurn(daemon.token, cleanOwner.id, 'hello clean owner');
       await runTurn(daemon.token, exposedOwner.id, 'hello exposed owner');
       await runTurn(daemon.token, nonOwnerInbound.id, 'hello inbound guest');
-      await runTurn(link.result!.bearerToken, peerSessId, 'hello peer guest');
 
       // 1. P1-1 & R36 P2-6: Clean owner turn system prompt receives ONLY open-tier timezone + open preference (NEVER bulk-injecting displayName/email/phone/closed notes!)
       const cleanPrompt = capturedSystemPrompts.get(cleanOwner.id) ?? '';
@@ -6064,20 +5652,18 @@ describe('origin and transport security', () => {
       expect(exposedPrompt).not.toContain('GENERAL_CLOSED_MARKER_R30');
       expect(exposedPrompt).not.toContain('ADDR_CLOSED_MARKER_R30');
 
-      // 3. P1-1: Non-owner inbound AND peer-exposed sessions receive ZERO owner profile context (not even timezone or open preference!)
-      for (const sid of [nonOwnerInbound.id, peerSessId]) {
-        const prompt = capturedSystemPrompts.get(sid) ?? '';
-        expect(prompt).not.toContain('Clara VaultOwner');
-        expect(prompt).not.toContain('clara@private.example.test');
-        expect(prompt).not.toContain('+1-555-0188');
-        expect(prompt).not.toContain('America/Denver');
-        expect(prompt).not.toContain('PREF_OPEN_MARKER_R30');
-        expect(prompt).not.toContain('REL_CLOSED_MARKER_R30');
-        expect(prompt).not.toContain('ROUTINE_CLOSED_MARKER_R30');
-        expect(prompt).not.toContain('WORK_CLOSED_MARKER_R30');
-        expect(prompt).not.toContain('GENERAL_CLOSED_MARKER_R30');
-        expect(prompt).not.toContain('ADDR_CLOSED_MARKER_R30');
-      }
+      // 3. P1-1: Non-owner inbound sessions receive ZERO owner profile context (not even timezone or open preference!)
+      const inboundPrompt = capturedSystemPrompts.get(nonOwnerInbound.id) ?? '';
+      expect(inboundPrompt).not.toContain('Clara VaultOwner');
+      expect(inboundPrompt).not.toContain('clara@private.example.test');
+      expect(inboundPrompt).not.toContain('+1-555-0188');
+      expect(inboundPrompt).not.toContain('America/Denver');
+      expect(inboundPrompt).not.toContain('PREF_OPEN_MARKER_R30');
+      expect(inboundPrompt).not.toContain('REL_CLOSED_MARKER_R30');
+      expect(inboundPrompt).not.toContain('ROUTINE_CLOSED_MARKER_R30');
+      expect(inboundPrompt).not.toContain('WORK_CLOSED_MARKER_R30');
+      expect(inboundPrompt).not.toContain('GENERAL_CLOSED_MARKER_R30');
+      expect(inboundPrompt).not.toContain('ADDR_CLOSED_MARKER_R30');
 
       // 4. P2-1: Non-admin paired device (even with session:read, session:write, network, exec) gets HTTP 403 on all 14 elevated RPCs
       const offer = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {
@@ -6141,7 +5727,7 @@ describe('origin and transport security', () => {
         expect(body.message ?? '').toMatch(new RegExp(`lacks "admin" scope required for "${method.replace(/\./g, '\\.')}"`, 'i'));
       }
 
-      // 5. P2-2: Peer-exposed session with EMPTY taintLedger is unconditionally refused on all 4 payment mutation/checkout RPCs
+      // 5. P2-2: Non-owner session with EMPTY taintLedger is unconditionally refused on all 4 payment mutation/checkout RPCs
       const profRes = await callRpc<{ id: string }>(daemon.url, daemon.token, 'payments.registerProfile', {
         label: 'Owner Visa',
         brand: 'Visa',
@@ -6153,15 +5739,14 @@ describe('origin and transport security', () => {
       expect(profRes.ok).toBe(true);
       const profileId = profRes.result!.id;
 
-      // Clear raw exposure on peerSessId (taintLedger is also empty); daemon_peer_sessions STILL flags isNonOwnerSession(peerSessId) === true!
-      expect((await callRpc(daemon.url, daemon.token, 'exposure.clear', { sessionId: peerSessId })).ok).toBe(true);
+      expect((await callRpc(daemon.url, daemon.token, 'exposure.clear', { sessionId: nonOwnerInbound.id })).ok).toBe(true);
 
       const deniedOpen = await callRpc(daemon.url, daemon.token, 'payments.windows.open', {
-        sessionId: peerSessId,
+        sessionId: nonOwnerInbound.id,
         profileId,
         merchantName: 'Acme Store',
         merchantDomain: 'checkout.acme.test',
-        summary: 'Peer attempt',
+        summary: 'Channel attempt',
         totalMinor: 1500,
         currency: 'USD',
       });
@@ -6172,14 +5757,14 @@ describe('origin and transport security', () => {
         profileId,
         merchant: 'Acme Store',
         amountUsd: 15,
-        sessionId: peerSessId,
+        sessionId: nonOwnerInbound.id,
       });
       expect(deniedRecord.ok).toBe(false);
       expect(deniedRecord.message ?? '').toMatch(/non-owner/i);
 
       const deniedFill = await callRpc(daemon.url, daemon.token, 'payments.checkout.fillCard', {
         windowId: 'pwin_missing',
-        sessionId: peerSessId,
+        sessionId: nonOwnerInbound.id,
         pageId: 'page_1',
         selectors: { number: '#cc' },
       });
@@ -6188,7 +5773,7 @@ describe('origin and transport security', () => {
 
       const deniedSubmit = await callRpc(daemon.url, daemon.token, 'payments.checkout.submit', {
         windowId: 'pwin_missing',
-        sessionId: peerSessId,
+        sessionId: nonOwnerInbound.id,
         pageId: 'page_1',
         submitRef: 'e1',
       });

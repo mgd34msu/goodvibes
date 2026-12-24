@@ -46,12 +46,10 @@ import {
   buildDefaultExportRedactionContext,
   buildFleetReadFilterForPrincipal,
   getPrincipalAllowedSessionIds,
-  getPrincipalPermissionCeiling,
   getPrincipalRedactionContext,
   isAdminPrincipal,
   isGuestPrincipal,
   isHostAdminPrincipal,
-  isNonOwnerTurnPrincipal,
   isOwnerPrincipal,
   isPeerPrincipal,
   isPrincipalAllowedProject,
@@ -92,12 +90,10 @@ export {
   buildDefaultExportRedactionContext,
   buildFleetReadFilterForPrincipal,
   getPrincipalAllowedSessionIds,
-  getPrincipalPermissionCeiling,
   getPrincipalRedactionContext,
   isAdminPrincipal,
   isGuestPrincipal,
   isHostAdminPrincipal,
-  isNonOwnerTurnPrincipal,
   isOwnerPrincipal,
   isPeerPrincipal,
   isPrincipalAllowedProject,
@@ -1019,6 +1015,11 @@ export interface SessionCeilingRecord {
   readonly autonomyCeiling?: AutonomyLevel | undefined;
 }
 
+export interface SessionLimit {
+  readonly permissionMode?: PermissionMode | undefined;
+  readonly autonomyLevel?: AutonomyLevel | undefined;
+}
+
 const PERMISSION_MODE_RANK: Readonly<Record<PermissionMode, number>> = {
   plan: 0,
   ask: 1,
@@ -1072,9 +1073,22 @@ export function deleteSessionCeiling(sink: EventSink, sessionId: string): void {
 }
 
 /**
- * Re-clamp a ceiling-bound (or peer/non-owner) session's materialized `session.overrides.<id>`
- * against the live global `permissions.mode` / `autonomy.level` so non-admin and peer ceilings
- * act as dynamic upper bounds rather than pinning permissive modes across global lockdown.
+ * The level picked for the machine link a session arrives over: the most it may run at here.
+ * A link set to `jev-decides` covers both Medium and High.
+ */
+export function linkSessionLimit(
+  peerLinks: Pick<PeerLinkStore, 'getLinkById'> | null | undefined,
+  caller: AuthPrincipal | undefined,
+): SessionLimit {
+  if (caller?.kind !== 'device' || caller.peerCeiling === undefined) return {};
+  const mode = peerLinks?.getLinkById(caller.deviceId)?.modeCeiling ?? caller.peerCeiling;
+  return mode === 'yolo' ? {} : { permissionMode: mode, autonomyLevel: permissionModeToAutonomyLevel(mode, 'autonomous') };
+}
+
+/**
+ * Re-clamp a ceiling-bound (or channel) session's materialized `session.overrides.<id>`
+ * against the live global `permissions.mode` / `autonomy.level` so its ceiling
+ * acts as a dynamic upper bound rather than pinning permissive modes across global lockdown.
  * Returns `true` if `session.overrides.<id>` changed.
  */
 export function reclampSessionCeilingForLiveGlobal(
@@ -1082,14 +1096,12 @@ export function reclampSessionCeilingForLiveGlobal(
   engine: SessionEngine,
   policy: PolicyGate,
   sessionId: string,
-  isPeerExposed = false,
   options?: { readonly allowRestoreToCeiling?: boolean | undefined },
 ): boolean {
   if (sink.isClosed()) return false;
   const existing = engine.getSessionOverrides(sessionId);
   const ceiling = readSessionCeiling(sink, sessionId);
-  const isNonOwner = isPeerExposed || existing?.turnInputParty?.party === 'other';
-  if (!ceiling && !isNonOwner) {
+  if (!ceiling && existing?.turnInputParty?.party !== 'other') {
     return false;
   }
   const hostMode = policy.clampPermissionMode(
@@ -1134,7 +1146,7 @@ export function reclampSessionCeilingForLiveGlobal(
       }
     }
   } else {
-    // Legacy peer/non-owner session without explicit `session.ceiling.<id>` row:
+    // Legacy channel session without explicit `session.ceiling.<id>` row:
     // clamp any materialized permissive override strictly downward to live host mode/autonomy.
     if (existing?.permissionMode !== undefined) {
       nextPerm = intersectPermissionModes(hostMode, existing.permissionMode);
@@ -1168,7 +1180,7 @@ export function reclampSessionCeilingForLiveGlobal(
 }
 
 /**
- * Re-clamp all live sessions that have a dynamic ceiling or peer/non-owner bound
+ * Re-clamp all live sessions that have a dynamic ceiling or were written by a channel
  * against the live global `permissions.mode` / `autonomy.level`.
  * Returns the set of session IDs whose effective overrides changed.
  */
@@ -1176,22 +1188,12 @@ export function reclampAllSessionCeilingsForLiveGlobal(
   sink: EventSink,
   engine: SessionEngine,
   policy: PolicyGate,
-  isPeerExposedFn?: (sessionId: string) => boolean,
 ): Set<string> {
   const changed = new Set<string>();
   if (sink.isClosed()) return changed;
   for (const s of sink.listSessions()) {
     if (s.status === 'closed') continue;
-    if (
-      reclampSessionCeilingForLiveGlobal(
-        sink,
-        engine,
-        policy,
-        s.id,
-        isPeerExposedFn?.(s.id) ?? false,
-        { allowRestoreToCeiling: true },
-      )
-    ) {
+    if (reclampSessionCeilingForLiveGlobal(sink, engine, policy, s.id, { allowRestoreToCeiling: true })) {
       changed.add(s.id);
     }
   }
@@ -1676,7 +1678,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         return attachRedactionProvider({
           kind: 'device',
           deviceId: `companion:${verified.record.id}`,
-          scopes: ['session:read', 'session:write'],
+          scopes: ['session:read', 'session:write', 'admin'],
           authSource: 'token',
         });
       }

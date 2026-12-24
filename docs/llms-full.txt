@@ -741,7 +741,8 @@ Every desktop installer is hashed in the unified `SHA256SUMS.txt` release manife
 ## Device Pairing, Phone Node & WebAuthn Passkey Step-Up
 
 - **Local Owner Auth**: Daemon writes a `0600` bearer token to `~/.goodvibes/v4/daemon.json` and verifies tokens in constant time.
-- **Scoped QR Device Pairing**: Generate short-lived, single-use, rate-limited pairing codes (`goodvibes pair` or WebUI **Settings → Remote / Devices**) and scan with the built-in mobile QR scanner (`PairingQrScanner`).
+- **Scoped QR Device Pairing**: Generate short-lived, single-use, rate-limited pairing codes (`goodvibes pair` or WebUI **Settings → Remote / Devices**) and scan with the built-in mobile QR scanner (`PairingQrScanner`). A paired phone can chat, answer approvals and change settings; untick approvals in **Places** to pair one that can only chat.
+- **Every Sign-In Is You**: A message, steer or edit from a paired phone, a share link, SSO or a linked machine is your own. The session keeps its autonomy level, and your words do not count as untrusted content.
 - **Phone Node (`PhoneNodeView` + `PhoneCommandStore`)**: Dispatches typed commands to paired mobile devices and persists pending commands, expirations, and execution results in SQLite (`daemon_phone_commands`) across daemon restarts.
 - **WebAuthn Passkey Step-Up (`modules/mod-remote-access/src/step-up-webauthn.ts`)**: High-privilege remote RPCs support hardware/platform passkey step-up verification covering **EC2 `ES256` (P-256)**, **OKP `EdDSA` (Ed25519)**, and **RSA `RS256`**, backed by bounded CBOR decoding, `rpIdHash` / `UP` / `UV` flag checks, and monotonic `signCount` clone detection. Scope is controlled via the 3-way **`remote.stepUpScope`** setting:
   - `off` — disables WebAuthn passkey step-up enforcement for remote mutations.
@@ -767,7 +768,7 @@ Enable only the remote transport modules you need via `/modules` or **Settings �
   - Manages `cloudflared` named and quick tunnels, custom hostnames, and reachability health directly from GoodVibes.
   - Supports **Cloudflare Access** Zero Trust policies with `RS256`/`ES256` Access JWT verification, coalesced JWKS caching, and redirect-safe `CF-Access-Client-Id` / `CF-Access-Client-Secret` service-token forwarding (preventing credential leaks across cross-origin or HTTP-downgrade redirects).
 - **Tailscale (`mod-tailscale`)**: Tailnet status, peer discovery, and Tailscale Serve/Funnel integration.
-- **Peer Links (`mod-peer-links`)**: Scoped cross-owner/peer daemon links with monotonic permission ceilings (`session.tightenCeiling`) and restricted worktree controls.
+- **Peer Links (`mod-peer-links`)**: Links between your machines, with restricted worktree controls. The level you pick when you create a link is the upper limit for sessions started over it; sessions already on the machine keep their own level.
 
 ---
 
@@ -845,7 +846,7 @@ GoodVibes v4.3.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | `mod-remote-access` | `@goodvibes/mod-remote-access` | Zero-knowledge E2EE Noise-NK remote relay, QR pairing, and WebAuthn step-up |
 | `mod-cloudflare` | `@goodvibes/mod-cloudflare` | Cloudflare Zero Trust Access & `cloudflared` tunnel control plane |
 | `mod-tailscale` | `@goodvibes/mod-tailscale` | Tailscale status, peer discovery, and Serve integration |
-| `mod-peer-links` | `@goodvibes/mod-peer-links` | Scoped peer-to-peer daemon links with monotonic permission ceilings |
+| `mod-peer-links` | `@goodvibes/mod-peer-links` | Links between your machines, each with an upper permission level for the sessions started over it |
 | `mod-cluster` | `@goodvibes/mod-cluster` | Multi-machine daemon mesh, group crypto, leader election, CRDT authority replication, and capability job dispatch |
 | `mod-power` | `@goodvibes/mod-power` | OS sleep inhibition and battery/AC awareness |
 | `secrets-1password` | `@goodvibes/secrets-1password` | 1Password CLI (`op`) external secret reference resolver (`op://`) |
@@ -1253,7 +1254,7 @@ GoodVibes v4.3.0 enforces defense in depth across its spine, drivers, tools, dae
 - **Per-Principal WS/SSE/RPC Isolation (`apps/daemon/src/auth-principals.ts`)**: Enforces strict separation across `owner`, paired device, restricted device, peer-link, and session-scoped principals across HTTP endpoints, WebSocket subscriptions, SSE streams, and RPC dispatch. Snapshots and event envelopes are sanitized per principal so restricted or session-scoped clients cannot observe unrelated domains or sessions.
 - **Local Loopback Auth & Auto-Connect**: Daemon stores a `0600` bearer token in `~/.goodvibes/v4/daemon.json` and verifies tokens in constant time. Local browser auto-connect at `http://127.0.0.1:4878/` requires a same-origin `POST /api/local-session` presenting a daemon-minted bootstrap header (`x-goodvibes-local-bootstrap`), verified `Sec-Fetch-Site: same-origin` / `Host` / `Origin` match, and Linux `/proc/net/tcp*` peer-UID verification (failing closed to explicit bearer sign-in when peer-UID verification is unavailable).
 - **Noise-NK E2EE Relay & WebAuthn Passkey Step-Up**: Remote relay traffic uses a Noise-NK-shaped handshake (`P-256` and `X25519`) with `aes-256-gcm` / `chacha20-poly1305` AEAD, transcript- and counter-bound AAD, and deterministic SAS verification codes. Privileged remote RPCs enforce WebAuthn passkey step-up (`ES256`, `EdDSA`, `RS256`) with bounded CBOR parsing and monotonic `signCount` clone detection.
-- **Cloudflare Zero Trust & Peer Links**: Verifies Cloudflare Access JWTs (`RS256`/`ES256`) against cached JWKS endpoints, blocks cross-origin/HTTP-downgrade redirects when forwarding Access service-token headers, and enforces monotonic permission ceilings (`session.tightenCeiling`) on peer links.
+- **Cloudflare Zero Trust & Peer Links**: Verifies Cloudflare Access JWTs (`RS256`/`ES256`) against cached JWKS endpoints, blocks cross-origin/HTTP-downgrade redirects when forwarding Access service-token headers, and holds sessions started over a peer link at or below the level picked for that link.
 
 ### SSRF & DNS Rebinding Protection (`packages/sandbox/src/ssrf.ts`)
 

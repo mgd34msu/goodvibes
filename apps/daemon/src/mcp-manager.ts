@@ -392,12 +392,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           return { action: 'decline', wasHandedBackToAgent: true };
         }
         try {
-          const ovParty = engine.getSessionOverrides(activeCall.sessionId)?.turnInputParty;
-          const gateParty = ovParty?.party === 'other'
-            ? ovParty
-            : daemon.isPeerExposed(activeCall.sessionId)
-              ? { party: 'other' as const, who: 'peer' }
-              : ovParty;
+          const gateParty = engine.getSessionOverrides(activeCall.sessionId)?.turnInputParty;
           const decision = await engine.gateToolAction({
             sessionId: activeCall.sessionId,
             turnId: sess.activeTurnId ?? `elicit_${String(req.requestId)}`,

@@ -45,10 +45,8 @@ import {
 import {
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
   LOCAL_EMBEDDINGS_REPLICATED_SETTING,
-  requestPrincipalStorage,
   withKeyedLock,
 } from './auth-principals.ts';
-import { applyNonOwnerPostureAndReclamp } from './non-owner-posture.ts';
 import { DaemonAutoUpdater } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
 import { createDaemonClusterBridges } from './cluster-bridges.ts';
@@ -722,7 +720,6 @@ export function createDaemonDrivers(deps: {
   }>;
   readonly secretValuesProvider: () => readonly string[];
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
-  readonly isPeerExposed: (sessionId: string) => boolean;
   readonly getActiveTurnSignal: (sessionId: string) => AbortSignal | undefined;
 }): DaemonDriversBundle {
   const {
@@ -742,7 +739,6 @@ export function createDaemonDrivers(deps: {
     turnVirtualModelOverridesStorage,
     secretValuesProvider,
     resolveSessionCwd,
-    isPeerExposed,
     getActiveTurnSignal,
   } = deps;
 
@@ -955,15 +951,7 @@ export function createDaemonDrivers(deps: {
         const effMode = policy.clampPermissionMode(
           sessionOpts.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
         );
-        const isUntrustedParty =
-          sessionOpts.turnInputParty?.party === 'other'
-          || isPeerExposed(sessionOpts.sessionId);
-        const effectiveTurnInputParty =
-          sessionOpts.turnInputParty?.party === 'other'
-            ? sessionOpts.turnInputParty
-            : isUntrustedParty
-              ? { party: 'other' as const, who: 'peer' }
-              : sessionOpts.turnInputParty;
+        const isUntrustedParty = sessionOpts.turnInputParty?.party === 'other';
         const resolveRealOrParent = (rawPath: string): string => {
           let cur = resolve(rawPath);
           const tail: string[] = [];
@@ -1015,7 +1003,6 @@ export function createDaemonDrivers(deps: {
               ...sessionOpts,
               ...(sessionOpts.readOnlyWorkspaceRoots ? { readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots } : {}),
               permissionMode: effMode,
-              ...(effectiveTurnInputParty ? { turnInputParty: effectiveTurnInputParty } : {}),
             },
             {
               tools: dynamicCeiling.tools,
@@ -1038,11 +1025,7 @@ export function createDaemonDrivers(deps: {
           sandboxPolicy: 'contain',
           requireOsContainment: requireOsForSession,
         });
-        return sessionAcpDriver.startSession({
-          ...sessionOpts,
-          permissionMode: effMode,
-          ...(effectiveTurnInputParty ? { turnInputParty: effectiveTurnInputParty } : {}),
-        });
+        return sessionAcpDriver.startSession({ ...sessionOpts, permissionMode: effMode });
       },
     };
     drivers.register(nativeDriver);
@@ -1108,9 +1091,6 @@ export function createDaemonFleetCoordinator(deps: {
   readonly sessionMutationLocks: Map<string, Promise<void>>;
   readonly secretValuesProvider: () => readonly string[];
   readonly releaseDelegatedChild: (sessionId: string) => void;
-  readonly isPeerExposed: (sessionId: string) => boolean;
-  readonly markPeerExposed: (sessionId: string) => void;
-  readonly narrowSessionCeiling: DaemonContext['narrowSessionCeiling'];
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
   readonly assertSessionTurnDriverAllowed: (session: { readonly driverId: DriverId; readonly model?: string | undefined }) => void;
   readonly runPreTurnHooksForSteer: (input: {
@@ -1135,9 +1115,6 @@ export function createDaemonFleetCoordinator(deps: {
     sessionMutationLocks,
     secretValuesProvider,
     releaseDelegatedChild,
-    isPeerExposed,
-    markPeerExposed,
-    narrowSessionCeiling,
     resolveSessionCwd,
     assertSessionTurnDriverAllowed,
     runPreTurnHooksForSteer,
@@ -1221,15 +1198,7 @@ export function createDaemonFleetCoordinator(deps: {
           throw new Error(`Session "${targetSessionId}" is closed`);
         }
         assertSessionTurnDriverAllowed(sess);
-        const caller = requestPrincipalStorage.getStore();
-        const isNonOwnerCaller = applyNonOwnerPostureAndReclamp(
-          { sink, engine, policy, exposure, isPeerExposed, markPeerExposed, narrowSessionCeiling },
-          targetSessionId,
-          caller,
-          'fleet.steer',
-          message,
-        );
-        const steerOpts = { explicitOwnerTurn: !isNonOwnerCaller };
+        const steerOpts = { explicitOwnerTurn: true };
         const safeMessage = redactLocalText(message, secretValuesProvider());
         if (pausedFleetSessions.has(targetSessionId)) {
           // Priority-enqueue at position 0 (rather than tail) while paused
@@ -1241,13 +1210,12 @@ export function createDaemonFleetCoordinator(deps: {
         const effectivePermMode = policy.clampPermissionMode(
           sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
         );
-        const nowNonOwner = sessionOv?.turnInputParty?.party === 'other' || isPeerExposed(targetSessionId) || isNonOwnerCaller;
+        const nowNonOwner = sessionOv?.turnInputParty?.party === 'other';
         const nowExposed = exposure.isExposed(targetSessionId) || nowNonOwner;
         const securityBoundaryDrifted = Boolean(
           ds
           && (
             ds.permissionMode !== effectivePermMode
-            || isNonOwnerCaller
             || (!ds.isNonOwner && nowNonOwner)
             || (!ds.exposed && nowExposed)
           ),
@@ -1273,7 +1241,7 @@ export function createDaemonFleetCoordinator(deps: {
           await ds.session.stop().catch(() => {});
           return true;
         }
-        if (sess.status === 'running' && ds?.session.steer && !isNonOwnerCaller) {
+        if (sess.status === 'running' && ds?.session.steer) {
           const driverId = sess.driverId;
           const hookRes = await runPreTurnHooksForSteer({
             sessionId: targetSessionId,
@@ -1295,14 +1263,13 @@ export function createDaemonFleetCoordinator(deps: {
           const postHookPermMode = policy.clampPermissionMode(
             postHookOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
           );
-          const postHookNonOwner = postHookOv?.turnInputParty?.party === 'other' || isPeerExposed(targetSessionId);
+          const postHookNonOwner = postHookOv?.turnInputParty?.party === 'other';
           const postHookExposed = exposure.isExposed(targetSessionId) || postHookNonOwner;
           const liveDs = activeDriverSessions.get(targetSessionId);
           const postHookDrifted = Boolean(
             liveDs
             && (
               liveDs.permissionMode !== postHookPermMode
-              || isNonOwnerCaller
               || (!liveDs.isNonOwner && postHookNonOwner)
               || (!liveDs.exposed && postHookExposed)
             ),

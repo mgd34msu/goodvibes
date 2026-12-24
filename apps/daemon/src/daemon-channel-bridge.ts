@@ -135,8 +135,6 @@ export function createDaemonChannelBridge(deps: {
     sourceSessionId?: string,
     extraOverrides?: NarrowSessionCeilingOverrides,
   ) => void;
-  readonly isPeerExposed: (sessionId: string) => boolean;
-  readonly clearPeerExposed: (sessionId: string) => void;
   readonly clearCoreToolSession: (sessionId: string) => void;
 }): DaemonChannelBridge {
   const {
@@ -178,8 +176,6 @@ export function createDaemonChannelBridge(deps: {
     registerTransferredTriggerSlot,
     releaseTriggerSlotForSession,
     narrowSessionCeiling,
-    isPeerExposed,
-    clearPeerExposed,
     clearCoreToolSession,
   } = deps;
 
@@ -621,7 +617,6 @@ export function createDaemonChannelBridge(deps: {
     const isUntrustedTriggerSource = Boolean(
       isTriggerOrigin(env.sessionId)
       || engine.getSessionOverrides(env.sessionId)?.turnInputParty?.party === 'other'
-      || isPeerExposed(env.sessionId)
       || exposure.isExposed(env.sessionId),
     );
     if (isUntrustedTriggerSource) return;
@@ -1138,7 +1133,6 @@ export function createDaemonChannelBridge(deps: {
           sessionId: ev.sessionId,
           summary: `Session ${ev.sessionId} deleted`,
         }).catch(() => {});
-        clearPeerExposed(ev.sessionId);
         deleteSessionCeiling(sink, ev.sessionId);
         clearCoreToolSession(ev.sessionId);
         triggerOriginSessions.delete(ev.sessionId);

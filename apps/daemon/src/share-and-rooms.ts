@@ -21,7 +21,6 @@ import {
   intersectPermissionModes,
   isAdminPrincipal,
   isAllowedWsOrigin,
-  isNonOwnerTurnPrincipal,
   isOwnerPrincipal,
   isPrincipalAllowedProject,
   isPrincipalAllowedSession,
@@ -42,10 +41,6 @@ import {
   readBoundedRequestBytes,
   type HttpRequestHelpers,
 } from './http/shared.ts';
-import {
-  applyNonOwnerPostureAndReclamp,
-  getEffectivePrincipalPermissionCeiling,
-} from './non-owner-posture.ts';
 
 const SHARE_REDEEM_MAX_BODY_BYTES = 16 * 1024;
 const MAX_ROOM_MESSAGES_RETURNED = 500;
@@ -171,7 +166,7 @@ function callerToParticipantIdentity(caller: AuthPrincipal | undefined): {
   readonly displayName: string;
   readonly role: RoomParticipantRole;
 } {
-  if (!caller || caller.kind === 'owner') {
+  if (!caller || caller.kind === 'owner' || caller.kind === 'device') {
     return {
       principalId: 'owner',
       kind: 'owner',
@@ -187,19 +182,11 @@ function callerToParticipantIdentity(caller: AuthPrincipal | undefined): {
       role: caller.role,
     };
   }
-  if (caller.kind === 'user') {
-    return {
-      principalId: `user:${caller.userId}`,
-      kind: 'user',
-      displayName: caller.displayName ?? caller.email ?? caller.userId,
-      role: caller.role,
-    };
-  }
   return {
-    principalId: `device:${caller.deviceId}`,
+    principalId: `user:${caller.userId}`,
     kind: 'user',
-    displayName: `Device (${caller.deviceId})`,
-    role: caller.scopes.includes('admin') ? 'admin' : 'editor',
+    displayName: caller.displayName ?? caller.email ?? caller.userId,
+    role: caller.role,
   };
 }
 
@@ -721,38 +708,11 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         const roomId = `room_${randomUUID().slice(0, 12)}`;
         const creator = callerToParticipantIdentity(caller);
         const safeTitle = redactLocalText(p.title, daemon.secretValuesProvider());
-        const callerCeiling = getEffectivePrincipalPermissionCeiling(caller);
-        const requestedCeiling: PermissionMode = p.permissionCeiling ?? 'ask';
-        const boundedCeiling = callerCeiling
-          ? intersectPermissionModes(requestedCeiling, callerCeiling)
-          : requestedCeiling;
-        const ceiling: PermissionMode = daemon.policy.clampPermissionMode(boundedCeiling);
+        const ceiling: PermissionMode = daemon.policy.clampPermissionMode(p.permissionCeiling ?? 'ask');
 
         if (p.sessionId) {
           daemon.narrowSessionCeiling(p.sessionId, undefined, { permissionMode: ceiling });
-          const isNonOwner = applyNonOwnerPostureAndReclamp(
-            daemon,
-            p.sessionId,
-            caller,
-            'rooms.create',
-            safeTitle || 'rooms.create',
-          );
-          if (!isNonOwner) {
-            reclampSessionCeilingForLiveGlobal(
-              daemon.sink,
-              daemon.engine,
-              daemon.policy,
-              p.sessionId,
-              daemon.isPeerExposed(p.sessionId),
-            );
-          } else {
-            const active = daemon.activeDriverSessions.get(p.sessionId);
-            if (active) {
-              daemon.activeDriverSessions.delete(p.sessionId);
-              await active.session.stop().catch(() => {});
-            }
-            await daemon.nativeDriver?.evictSession(p.sessionId).catch(() => {});
-          }
+          reclampSessionCeilingForLiveGlobal(daemon.sink, daemon.engine, daemon.policy, p.sessionId);
         }
 
         daemon.sink.db.query(`
@@ -963,7 +923,6 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         const displayName = redactLocalText(p.displayName ?? defaultName, daemon.secretValuesProvider());
         const agentPrincipalId = `agent:${p.driverId}:${displayName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`;
         let backingSessionId = p.sessionId;
-        const attachedExisting = Boolean(backingSessionId);
         if (backingSessionId) {
           const existingSess = daemon.sink.getSession(backingSessionId);
           if (!existingSess) {
@@ -990,21 +949,6 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         }
         if (loaded.permissionCeiling) {
           daemon.narrowSessionCeiling(backingSessionId, undefined, { permissionMode: loaded.permissionCeiling });
-        }
-        const isNonOwner = applyNonOwnerPostureAndReclamp(
-          daemon,
-          backingSessionId,
-          caller,
-          'rooms.addAgent',
-          [loaded.room.title, displayName, p.driverId, p.model].filter(Boolean).join(' ') || 'rooms.addAgent',
-        );
-        if (isNonOwner && attachedExisting) {
-          const active = daemon.activeDriverSessions.get(backingSessionId);
-          if (active) {
-            daemon.activeDriverSessions.delete(backingSessionId);
-            await active.session.stop().catch(() => {});
-          }
-          await daemon.nativeDriver?.evictSession(backingSessionId).catch(() => {});
         }
 
         const now = daemon.clockNow();
@@ -1087,7 +1031,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     ctx.registerRpc({
       method: 'rooms.postMessage',
       riskClass: 'write',
-      description: 'Post a message to a collaborative room and route @claude/@codex/@native mentions to room agents under strict taint/ceiling isolation',
+      description: 'Post a message to a collaborative room and route @claude/@codex/@native mentions to room agents at the room\'s level at most',
       inputSchema: z.object({
         roomId: z.string().trim().min(1).max(256),
         content: z.string().trim().min(1).max(64_000),
@@ -1175,23 +1119,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
             daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
           );
           const roomCeiling = loaded.permissionCeiling ?? 'ask';
-          const callerCeiling = getEffectivePrincipalPermissionCeiling(caller);
-          let effectiveCeiling = intersectPermissionModes(hostMode, roomCeiling);
-          if (callerCeiling) {
-            effectiveCeiling = intersectPermissionModes(effectiveCeiling, callerCeiling);
-          }
-          const isNonOwnerTrigger = isNonOwnerTurnPrincipal(caller) || (caller !== undefined && !isOwnerPrincipal(caller));
-          const hasNonOwnerRoomMember =
-            loaded.room.participants.some((x) => x.kind === 'guest' || x.kind === 'user')
-            || loaded.room.guestAccessRole !== undefined
-            || Boolean(
-              daemon.sink.db
-                .query<{ id: string }, [string]>(
-                  "SELECT id FROM room_messages WHERE room_id = ? AND sender_kind != 'owner' LIMIT 1",
-                )
-                .get(p.roomId),
-            );
-          const forceNonOwnerPosture = isNonOwnerTrigger || hasNonOwnerRoomMember;
+          const effectiveCeiling = intersectPermissionModes(hostMode, roomCeiling);
 
           for (const agent of matchedAgents.values()) {
             const agentDriver: DriverId = agent.driverId ?? 'native';
@@ -1217,32 +1145,11 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
             }
 
             const prevOv = reusedExisting ? daemon.engine.getSessionOverrides(targetSessionId) : undefined;
-            if (forceNonOwnerPosture) {
-              const taintOrigin = `room:${p.roomId}:${sender.principalId}`;
-              daemon.exposure.record(targetSessionId, 'channel', taintOrigin);
-              daemon.policy.taintLedger.recordRead(targetSessionId, 'channel', taintOrigin, safeContent);
-              daemon.narrowSessionCeiling(targetSessionId, undefined, {
-                permissionMode: effectiveCeiling,
-                turnInputParty: { party: 'other', who: sender.principalId },
-              });
-            } else {
-              daemon.narrowSessionCeiling(targetSessionId, undefined, {
-                permissionMode: effectiveCeiling,
-              });
-            }
-            reclampSessionCeilingForLiveGlobal(
-              daemon.sink,
-              daemon.engine,
-              daemon.policy,
-              targetSessionId,
-              daemon.isPeerExposed(targetSessionId),
-            );
+            daemon.narrowSessionCeiling(targetSessionId, undefined, { permissionMode: effectiveCeiling });
+            reclampSessionCeilingForLiveGlobal(daemon.sink, daemon.engine, daemon.policy, targetSessionId);
             if (reusedExisting) {
               const nextOv = daemon.engine.getSessionOverrides(targetSessionId);
-              const postureTightened =
-                (forceNonOwnerPosture && prevOv?.turnInputParty?.party !== 'other')
-                || prevOv?.permissionMode !== nextOv?.permissionMode;
-              if (postureTightened) {
+              if (prevOv?.permissionMode !== nextOv?.permissionMode) {
                 const active = daemon.activeDriverSessions.get(targetSessionId);
                 if (active) {
                   daemon.activeDriverSessions.delete(targetSessionId);
@@ -1270,7 +1177,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
             const sent = daemon.engine.sendMessage(
               targetSessionId,
               `[Room "${loaded.room.title}" | ${sender.displayName}]: ${safeContent}`,
-              { explicitOwnerTurn: !forceNonOwnerPosture },
+              { explicitOwnerTurn: true },
             );
             triggeredAgents.push({
               agentId: agent.id,

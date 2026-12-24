@@ -70,7 +70,6 @@ export function createDaemonAuthoritySync(deps: {
   readonly updateTierModels: () => void;
   readonly refreshJudgmentAndCalibration: () => Promise<void>;
   readonly refreshEmbeddingProvidersAsync: () => Promise<void>;
-  readonly isPeerExposed: (sessionId: string) => boolean;
 }): DaemonAuthoritySync {
   const {
     sink,
@@ -95,7 +94,6 @@ export function createDaemonAuthoritySync(deps: {
     updateTierModels,
     refreshJudgmentAndCalibration,
     refreshEmbeddingProvidersAsync,
-    isPeerExposed,
   } = deps;
 
   let unsubClusterTransportBridge: (() => void) | null = null;
@@ -751,7 +749,7 @@ export function createDaemonAuthoritySync(deps: {
         try {
           policy.clearSemanticCache();
         } catch { /* ignore */ }
-        const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy, isPeerExposed);
+        const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
         for (const [sid, active] of [...activeDriverSessions.entries()]) {
           if (active.session.driverId !== 'native' || reclampedSessions.has(sid)) {
             if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);

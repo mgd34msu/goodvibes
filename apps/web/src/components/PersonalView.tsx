@@ -1729,6 +1729,7 @@ export function PersonalView(props: {
                       value={cardVaultProfileId}
                       onChange={(e) => {
                         setCardVaultProfileId(e.target.value);
+                        setCardVaultStatus('');
                         const card = cards.find((c) => c.id === e.target.value);
                         setCardVaultExpiry(card ? { expMonth: card.expMonth, expYear: card.expYear } : NO_EXPIRY);
                       }}
@@ -1782,9 +1783,11 @@ export function PersonalView(props: {
                         className="gv-btn"
                         disabled={!cardVaultProfileId}
                         onClick={() => void runGuardedMutation(
-                          (c) => c.call<{ stored: boolean; last4?: string }>('payments.card.status', { profileId: cardVaultProfileId }),
+                          (c) => c.call<{ hasStoredCard: boolean; hasEphemeralSecurityCode: boolean; last4?: string }>('payments.card.status', { profileId: cardVaultProfileId }),
                           (res) => {
-                            setCardVaultStatus(res.stored ? `Encrypted card stored (•••• ${res.last4 ?? '****'})` : 'No encrypted card material stored');
+                            setCardVaultStatus(res.hasStoredCard
+                              ? `Encrypted card stored (•••• ${res.last4 ?? '****'})${res.hasEphemeralSecurityCode ? ', CVV kept for the next purchase' : ''}`
+                              : 'No encrypted card material stored');
                           },
                         )}
                       >

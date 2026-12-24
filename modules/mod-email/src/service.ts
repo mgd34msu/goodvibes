@@ -87,6 +87,11 @@ import {
 } from './pinned-transport.ts';
 import { sendViaSmtp } from './smtp.ts';
 
+/** The id under which a fetched mail is stored; the same mail always gets the same one. */
+function externalMailId(externalId: string): string {
+  return `ext_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
+}
+
 export class EmailService {
   readonly accounts: EmailAccountRegistry;
   readonly supervisor: InboundMailSupervisor;
@@ -548,6 +553,18 @@ export class EmailService {
     return this.readRawRow(finalId)!;
   }
 
+  private isStored(id: string): boolean {
+    return this.db.query<{ x: number }, [string]>('SELECT 1 AS x FROM mod_emails WHERE id = ?').get(id) !== null;
+  }
+
+  /** The date of the oldest mail fetched for an account, as an ISO time. */
+  private oldestFetchedAt(accountId: string): string | undefined {
+    const at = this.db.query<{ at: number | null }, [string]>(
+      "SELECT MIN(received_at) AS at FROM mod_emails WHERE account_id = ? AND id LIKE 'ext\\_%' ESCAPE '\\'",
+    ).get(accountId)?.at;
+    return at ? new Date(at).toISOString() : undefined;
+  }
+
   private readRawRow(id: string): EmailMessageRecord | null {
     const r = this.db.query<
       {
@@ -918,14 +935,24 @@ export class EmailService {
       return { synced, provider: 'gmail-oauth' };
     }
     if (account.provider === 'msgraph-oauth') {
-      const msgs = await this.accounts.syncMicrosoftGraph(accountId, limit, { signal: effectiveSignal });
+      // An account synced by 4.3.0 or before has mails but no mark; the oldest of them is where to go on from,
+      // which also brings in what was skipped then.
+      const syncedUntil = this.supervisor.getCursor(accountId, 'INBOX')?.historyId ?? this.oldestFetchedAt(accountId);
+      const inbox = await this.accounts.syncMicrosoftGraph(accountId, limit, {
+        ...(syncedUntil !== undefined ? { syncedUntil } : {}),
+        isAlreadyIngested: (id) => this.isStored(externalMailId(`msgraph:${accountId}:${id}`)),
+        signal: effectiveSignal,
+      });
       if (isAccountStale()) return { synced: 0, provider: 'msgraph-oauth' };
-      for (const m of msgs) {
+      for (const m of inbox.messages) {
         if (isAccountStale()) return { synced, provider: 'msgraph-oauth' };
-        const extKey = `ext_${createHash('sha256').update(m.externalId).digest('base64url').slice(0, 32)}`;
-        const before = this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0;
+        const isNew = !this.isStored(externalMailId(m.externalId));
         this.ingestInbound({ ...m, accountId });
-        if (before === 0) synced += 1;
+        if (isNew) synced += 1;
+      }
+      if (isAccountStale()) return { synced, provider: 'msgraph-oauth' };
+      if (inbox.syncedUntil !== undefined) {
+        this.supervisor.saveCursor({ accountId, mailbox: 'INBOX', historyId: inbox.syncedUntil });
       }
       return { synced, provider: 'msgraph-oauth' };
     }

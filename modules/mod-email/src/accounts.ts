@@ -62,7 +62,27 @@ export interface GmailDeltaSyncResult {
   readonly historyReset?: boolean | undefined;
 }
 
-const DEFAULT_GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+interface GraphInboxMessage {
+  readonly id?: string;
+  readonly conversationId?: string;
+  readonly internetMessageId?: string;
+  readonly subject?: string;
+  readonly body?: { readonly contentType?: string; readonly content?: string };
+  readonly bodyPreview?: string;
+  readonly receivedDateTime?: string;
+  readonly from?: { readonly emailAddress?: { readonly address?: string } };
+  readonly toRecipients?: ReadonlyArray<{ readonly emailAddress?: { readonly address?: string } }>;
+}
+
+/** When a mail came in, in milliseconds; 0 when Graph does not say. */
+function graphReceivedAt(m: GraphInboxMessage): number {
+  return m.receivedDateTime ? Date.parse(m.receivedDateTime) || 0 : 0;
+}
+
+/** Time for fetching mails in one sync; it lies below the deadline of the sync, so what was fetched is always kept. */
+const GRAPH_SYNC_BUDGET_MS = 35_000;
+
+const DEFAULT_GOOGLE_TOKEN_URL ='https://oauth2.googleapis.com/token';
 const SINGLE_EMAIL_ADDR_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\]+\.[^\s@<>(),;:"\\]+$/;
 const SAFE_TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MAX_GRAPH_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -1254,82 +1274,104 @@ export class EmailAccountRegistry {
     };
   }
 
-  /**
-   * Sync recent inbox messages from Microsoft Graph `/v1.0/me/mailFolders/inbox/messages`.
-   * Lists metadata/previews first and fetches individual bodies bounded per message so one
-   * oversized HTML email never wedges the entire batch.
-   */
-  async syncMicrosoftGraph(
-    accountId: string,
-    limit = 20,
-    options?: { readonly signal?: AbortSignal | undefined },
-  ): Promise<GmailDeltaSyncResult['messages']> {
-    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth', options?.signal);
+  private async listGraphInbox(
+    url: string,
+    token: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly messages: readonly GraphInboxMessage[]; readonly nextLink?: string | undefined }> {
     const resp = await this.publicHttpsRequest(
-      `https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$top=${Math.min(25, Math.max(1, limit))}&$select=id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,receivedDateTime`,
-      { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, options?.signal) },
+      url,
+      { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, signal) },
     );
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`Microsoft Graph inbox sync failed: HTTP ${resp.status}`);
     }
-    const data = (await readBoundedJsonStrict(resp, 512 * 1024, 'Microsoft Graph inbox')) as {
-      value?: Array<{
-        id?: string;
-        conversationId?: string;
-        internetMessageId?: string;
-        subject?: string;
-        body?: { contentType?: string; content?: string };
-        bodyPreview?: string;
-        receivedDateTime?: string;
-        from?: { emailAddress?: { address?: string } };
-        toRecipients?: Array<{ emailAddress?: { address?: string } }>;
-      }>;
+    const data = (await readBoundedJsonStrict(resp, 2 * 1024 * 1024, 'Microsoft Graph inbox')) as {
+      value?: GraphInboxMessage[];
+      '@odata.nextLink'?: unknown;
     };
-    const results: Array<{
-      externalId: string;
-      threadId?: string | undefined;
-      messageId?: string | undefined;
-      fromAddr: string;
-      toAddr: string;
-      subject: string;
-      body: string;
-      receivedAt: number;
-    }> = [];
-    for (const m of data.value ?? []) {
-      if (this.disposeSignal?.aborted || options?.signal?.aborted) break;
-      if (!m.id || !isSafeRemotePathSegment(m.id)) continue;
-      let rawBody = m.body?.content ?? '';
-      let contentType = m.body?.contentType?.toLowerCase() ?? '';
-      if (!rawBody) {
-        try {
-          const itemUrl = buildContainedUrl(
-            'https://graph.microsoft.com/v1.0/me/messages/',
-            m.id,
-            '?$select=body',
-            'Microsoft Graph messageId',
-          );
-          const itemResp = await this.publicHttpsRequest(
-            itemUrl,
-            { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, options?.signal) },
-          );
-          if (itemResp.ok) {
-            const itemData = (await readBoundedJsonStrict(itemResp, 512 * 1024, 'Microsoft Graph message body')) as {
-              body?: { contentType?: string; content?: string };
-            };
-            rawBody = itemData.body?.content ?? '';
-            contentType = itemData.body?.contentType?.toLowerCase() ?? '';
-          } else {
-            await itemResp.body?.cancel().catch(() => {});
-          }
-        } catch {
-          // Oversized or transient per-message body failure: fall back cleanly to bodyPreview
-          rawBody = '';
+    const next = data['@odata.nextLink'];
+    // Oldest first, so that a sync that stops early has everything up to where it stopped.
+    const messages = [...(data.value ?? [])].sort((a, b) => graphReceivedAt(a) - graphReceivedAt(b));
+    return {
+      messages,
+      ...(typeof next === 'string' && next.startsWith('https://graph.microsoft.com/v1.0/') ? { nextLink: next } : {}),
+    };
+  }
+
+  /** The text of one mail. `retry` tells that only a passing fault kept it from being read; the preview stands in. */
+  private async readGraphBody(
+    m: GraphInboxMessage,
+    token: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly body: string; readonly retry: boolean }> {
+    let rawBody = m.body?.content ?? '';
+    let contentType = m.body?.contentType?.toLowerCase() ?? '';
+    let retry = false;
+    if (!rawBody) {
+      try {
+        const itemUrl = buildContainedUrl(
+          'https://graph.microsoft.com/v1.0/me/messages/',
+          m.id!,
+          '?$select=body',
+          'Microsoft Graph messageId',
+        );
+        const itemResp = await this.publicHttpsRequest(
+          itemUrl,
+          { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, signal) },
+        );
+        if (itemResp.ok) {
+          const itemData = (await readBoundedJsonStrict(itemResp, 512 * 1024, 'Microsoft Graph message body')) as {
+            body?: { contentType?: string; content?: string };
+          };
+          rawBody = itemData.body?.content ?? '';
+          contentType = itemData.body?.contentType?.toLowerCase() ?? '';
+        } else {
+          await itemResp.body?.cancel().catch(() => {});
+          retry = itemResp.status === 429 || itemResp.status >= 500;
         }
+      } catch (err) {
+        // An oversized body never gets smaller; anything else may work the next time.
+        rawBody = '';
+        retry = !(err instanceof SyntaxError) && !/exceeded \d+ byte limit/i.test(err instanceof Error ? err.message : String(err));
       }
-      const body = rawBody
-        ? (contentType === 'html' ? stripHtmlToText(rawBody) : rawBody)
-        : (m.bodyPreview ?? '');
+    }
+    if (!rawBody) return { body: m.bodyPreview ?? '', retry };
+    return { body: contentType === 'html' ? stripHtmlToText(rawBody) : rawBody, retry: false };
+  }
+
+  /**
+   * Sync the inbox from Microsoft Graph `/v1.0/me/mailFolders/inbox/messages`.
+   * The newest mails are looked at every time. When more came in since the last sync than that, all of them are
+   * fetched page by page, oldest first. `syncedUntil` is the time up to which nothing is missing; the next sync
+   * goes on from there.
+   */
+  async syncMicrosoftGraph(
+    accountId: string,
+    limit = 20,
+    options?: {
+      readonly syncedUntil?: string | undefined;
+      readonly isAlreadyIngested?: ((graphMessageId: string) => boolean) | undefined;
+      readonly signal?: AbortSignal | undefined;
+    },
+  ): Promise<{ readonly messages: GmailDeltaSyncResult['messages']; readonly syncedUntil?: string | undefined }> {
+    const deadlineAt = Date.now() + GRAPH_SYNC_BUDGET_MS;
+    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth', options?.signal);
+    const inboxUrl = 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages';
+    const select = '$select=id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,receivedDateTime';
+    const results: Array<GmailDeltaSyncResult['messages'][number]> = [];
+    const taken = new Set<string>();
+    const isAborted = (): boolean => Boolean(this.disposeSignal?.aborted || options?.signal?.aborted);
+
+    /** Takes one mail in. False: it has to wait for the next sync, and so has everything after it. */
+    const take = async (m: GraphInboxMessage): Promise<boolean> => {
+      if (isAborted()) return false;
+      if (!m.id || !isSafeRemotePathSegment(m.id) || taken.has(m.id) || options?.isAlreadyIngested?.(m.id)) return true;
+      if (results.length > 0 && Date.now() > deadlineAt) return false;
+      const { body, retry } = await this.readGraphBody(m, token, options?.signal);
+      if (isAborted() || (retry && results.length > 0)) return false;
+      taken.add(m.id);
       results.push({
         externalId: `msgraph:${accountId}:${m.id}`,
         ...(m.conversationId ? { threadId: m.conversationId } : {}),
@@ -1338,10 +1380,48 @@ export class EmailAccountRegistry {
         toAddr: m.toRecipients?.[0]?.emailAddress?.address ?? 'me@outlook.com',
         subject: m.subject ?? '(no subject)',
         body,
-        receivedAt: m.receivedDateTime ? Date.parse(m.receivedDateTime) || Date.now() : Date.now(),
+        receivedAt: graphReceivedAt(m) || Date.now(),
       });
+      return true;
+    };
+
+    const top = Math.min(25, Math.max(1, limit));
+    const newest = await this.listGraphInbox(`${inboxUrl}?$top=${top}&${select}`, token, options?.signal);
+    const since = options?.syncedUntil ? Date.parse(options.syncedUntil) || 0 : undefined;
+    const oldestListed = newest.messages.map(graphReceivedAt).find((at) => at > 0);
+    const moreCameIn = since !== undefined
+      && oldestListed !== undefined
+      && oldestListed >= since
+      && (newest.nextLink !== undefined || newest.messages.length >= top);
+
+    let until = since;
+    if (until === undefined && newest.messages.length === 0) until = 0;
+    for (const m of newest.messages) {
+      if (!(await take(m))) break;
+      if (!moreCameIn) until = Math.max(until ?? 0, graphReceivedAt(m));
     }
-    return results;
+
+    if (moreCameIn) {
+      const from = `${new Date(since).toISOString().slice(0, 19)}Z`;
+      let link: string | undefined = `${inboxUrl}?$filter=receivedDateTime%20ge%20${from}&$orderby=receivedDateTime%20asc&$top=50&${select}`;
+      const seenLinks = new Set<string>();
+      paging: while (link !== undefined && !seenLinks.has(link) && !isAborted() && Date.now() <= deadlineAt) {
+        seenLinks.add(link);
+        let page: Awaited<ReturnType<EmailAccountRegistry['listGraphInbox']>>;
+        try {
+          page = await this.listGraphInbox(link, token, options?.signal);
+        } catch (err) {
+          if (results.length === 0) throw err;
+          break;
+        }
+        for (const m of page.messages) {
+          if (!(await take(m))) break paging;
+          until = Math.max(until ?? 0, graphReceivedAt(m));
+        }
+        link = page.nextLink;
+      }
+    }
+    return { messages: results, ...(until !== undefined ? { syncedUntil: new Date(until).toISOString() } : {}) };
   }
 
   /** Send a message via Microsoft Graph `/v1.0/me/sendMail` using a registered `msgraph-oauth` account. */

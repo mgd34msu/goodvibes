@@ -1,3 +1,4 @@
+import { cardShape, isInRowOfFours, luhnValid } from './card-numbers.ts';
 import { redactLocalText } from './index.ts';
 
 /**
@@ -33,26 +34,13 @@ const MASK_SEP_ATOM = `(?:%(?:25)?(?:20|2[dDbBfFcCeE]|5[fF]|7[cC])|${MASK_SEP_CH
 const MASKED_DIGITS_ONLY_RE = new RegExp(`^(?:\\d|${MASK_SEP_ATOM})+$`, 'iu');
 const DIGIT_RUN_RE = new RegExp(`\\d(?:${MASK_SEP_ATOM}{0,3}\\d)*`, 'giu');
 const MASK_SEP_RUN_RE = new RegExp(`(?:${MASK_SEP_ATOM})+`, 'giu');
-const IPV4_QUAD_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+/** Leaves out what no card starts with, but times and article numbers do. */
+const CARD_ISSUER_RE = /^(?:[03-6]|2[2-7]|8[12]|9792)/;
+/** Between two numbers these set them apart; `-` and the like join them. */
+const SPACE_LIKE_RE = /[\s,|]|%(?:25)?(?:20|2c|7c)/i;
 
 function stripPanDelimitersToDigits(raw: string): string {
   return raw.replace(PERCENT_SEP_RE, '').replace(/[^\d]/g, '');
-}
-
-function isLuhnValidPan(digits: string): boolean {
-  if (digits.length < 13 || digits.length > 19 || !/^\d+$/.test(digits)) return false;
-  let sum = 0;
-  let shouldDouble = false;
-  for (let i = digits.length - 1; i >= 0; i -= 1) {
-    let n = digits.charCodeAt(i) - 48;
-    if (shouldDouble) {
-      n *= 2;
-      if (n > 9) n -= 9;
-    }
-    sum += n;
-    shouldDouble = !shouldDouble;
-  }
-  return sum % 10 === 0;
 }
 
 interface DigitSegment {
@@ -100,19 +88,31 @@ function redactDigitRunPans(
     }
     if (digits.length < 13) continue;
     const segs = splitDigitRunSegments(run);
+    const breakBefore = (i: number): string => (i > 0 && i < segs.length ? run.slice(segs[i - 1]!.end, segs[i]!.start) : '');
+    let previousEnd = -1;
     for (let i = 0; i < segs.length; i += 1) {
+      if (!CARD_ISSUER_RE.test(segs[i]!.digits)) continue;
       let accDigits = '';
+      let joined = true;
+      const lengths: number[] = [];
       for (let j = i; j < segs.length; j += 1) {
-        accDigits += segs[j]!.digits;
-        if (accDigits.length > 19) break;
-        if (accDigits.length >= 13) {
-          const subStart = segs[i]!.start;
-          const subEnd = segs[j]!.end;
-          const subRun = run.slice(subStart, subEnd);
-          if (!IPV4_QUAD_RE.test(subRun) && isLuhnValidPan(accDigits)) {
-            spans.push({ start: matchStart + subStart, end: matchStart + subEnd });
-          }
+        if (j > i) {
+          if (/[\r\n]/.test(breakBefore(j))) break;
+          if (SPACE_LIKE_RE.test(breakBefore(j))) joined = false;
         }
+        accDigits += segs[j]!.digits;
+        lengths.push(segs[j]!.digits.length);
+        if (accDigits.length > 19) break;
+        const shape = cardShape(lengths, joined);
+        if (!shape || !luhnValid(accDigits)) continue;
+        // `0.4111...` is a number with a fraction, and `402-4111111-...` a longer number.
+        if (j === i && breakBefore(i) === '.') continue;
+        if (shape === 'joined' && [breakBefore(i), breakBefore(j + 1)].some((part) => part !== '' && !SPACE_LIKE_RE.test(part))) continue;
+        const { start } = segs[i]!;
+        const { end } = segs[j]!;
+        if (isInRowOfFours(run, start, end, breakBefore(i + 1), previousEnd)) continue;
+        previousEnd = end;
+        spans.push({ start: matchStart + start, end: matchStart + end });
       }
     }
   }

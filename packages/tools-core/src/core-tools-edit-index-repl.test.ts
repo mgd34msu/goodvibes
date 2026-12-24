@@ -293,7 +293,7 @@ describe('files with secrets the model sees as [REDACTED]', () => {
       await call('write', { path: 'app.yml', content: '# app\nprod:\n  password: [REDACTED]\nport: 2\n' });
       expect(readFileSync(file, 'utf8')).toBe(`# app\nprod:\n  password: ${secret}\nport: 2\n`);
 
-      await call('edit', { path: 'app.yml', target: '  password: [REDACTED]\nport: 2', replacement:'  password: [REDACTED]\n  user: app\nport: 3' });
+      await call('edit', { path: 'app.yml', target: '  password: [REDACTED]\nport: 2', replacement: '  password: [REDACTED]\n  user: app\nport: 3' });
       const after = `# app\nprod:\n  password: ${secret}\n  user: app\nport: 3\n`;
       expect(readFileSync(file, 'utf8')).toBe(after);
 

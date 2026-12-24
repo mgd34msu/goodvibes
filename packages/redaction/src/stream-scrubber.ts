@@ -1,4 +1,5 @@
 import { endsSurroundingText } from './assignments.ts';
+import { findPaymentCardTailHoldStart } from './card-numbers.ts';
 import {
   isPayloadBearingAnsiIntroducer,
   redactLocalText,
@@ -294,57 +295,6 @@ const ACTIVE_CVV_CAMEL_SPACE_TAIL_RE = new RegExp(`${CVV_CAMEL_PREFIX_DELIM_SRC}
 const ACTIVE_CVV_DELIM_PRE_DELIM_SPACE_TAIL_RE = new RegExp(`${CVV_DELIM_KEY_SRC}(\\s{64,})$`, 'i');
 const ACTIVE_CVV_CAMEL_PRE_DELIM_SPACE_TAIL_RE = new RegExp(`${CVV_CAMEL_KEY_SRC}(\\s{64,})$`);
 
-function isAsciiDigitCode(code: number): boolean {
-  return code >= 48 && code <= 57;
-}
-
-function isCardSeparatorChar(ch: string): boolean {
-  return ch === '-' || /\s/.test(ch);
-}
-
-/**
- * Scan backwards from the end of `context` across any trailing digit-and-separator run
- * (`[\s-]{1,3}` between digit segments, matching `PAYMENT_CARD_RUN_RE`), and return the
- * earliest segment start index whose suffix has 1..19 digits satisfying `couldBePaymentCardPrefix`.
- */
-function findPaymentCardTailHoldStart(context: string): number | null {
-  let pos = context.length;
-  let trailingSeps = 0;
-  while (pos > 0 && isCardSeparatorChar(context[pos - 1]!)) {
-    trailingSeps += 1;
-    if (trailingSeps > 3) return null;
-    pos -= 1;
-  }
-  if (pos === 0 || !isAsciiDigitCode(context.charCodeAt(pos - 1))) return null;
-
-  let suffixDigits = '';
-  let earliestStart: number | null = null;
-  while (pos > 0) {
-    const segEnd = pos;
-    while (pos > 0 && isAsciiDigitCode(context.charCodeAt(pos - 1))) {
-      pos -= 1;
-    }
-    const segLen = segEnd - pos;
-    if (segLen === 0) break;
-    if (suffixDigits.length + segLen > 19) break;
-    suffixDigits = context.slice(pos, segEnd) + suffixDigits;
-    if (couldBePaymentCardPrefix(suffixDigits)) {
-      earliestStart = pos;
-    }
-    const sepEnd = pos;
-    let sepCount = 0;
-    while (pos > 0 && isCardSeparatorChar(context[pos - 1]!)) {
-      sepCount += 1;
-      pos -= 1;
-      if (sepCount > 3) break;
-    }
-    if (sepCount === 0 || sepCount > 3 || pos === 0 || pos >= sepEnd || !isAsciiDigitCode(context.charCodeAt(pos - 1))) {
-      break;
-    }
-  }
-  return earliestStart;
-}
-
 /** False when the quote at `valStart` only ends the text the name stands in (`'Password: '`). */
 function opensValue(context: string, matchStart: number, valStart: number, quote: string): boolean {
   // What comes after the quote decides it, so at the very end it counts as open.
@@ -510,73 +460,6 @@ function commonPrefixLength(a: string, b: string): number {
     i += 1;
   }
   return i;
-}
-
-/**
- * Returns true iff `digits` could be a valid prefix of a payment card matching
- * `matchesPaymentCardIin` in `@goodvibes/redaction`.
- */
-function couldBePaymentCardPrefix(digits: string): boolean {
-  const len = digits.length;
-  if (len === 0 || len > 19) return false;
-  const d0 = digits[0]!;
-  if (d0 === '4') return true;
-  if (d0 === '5') {
-    if (len === 1) return true;
-    const p2 = Number.parseInt(digits.slice(0, 2), 10);
-    return p2 >= 51 && p2 <= 55 && len <= 16;
-  }
-  if (d0 === '2') {
-    if (len === 1) return true;
-    if (len === 2) {
-      const p2 = Number.parseInt(digits, 10);
-      return p2 >= 22 && p2 <= 27;
-    }
-    if (len === 3) {
-      const p3 = Number.parseInt(digits, 10);
-      return p3 >= 222 && p3 <= 272;
-    }
-    const p4 = Number.parseInt(digits.slice(0, 4), 10);
-    return p4 >= 2221 && p4 <= 2720 && len <= 16;
-  }
-  if (d0 === '3') {
-    if (len === 1) return true;
-    const p2 = digits.slice(0, 2);
-    if (p2 === '34' || p2 === '37') return len <= 15;
-    if (p2 === '36' || p2 === '38') return len <= 16;
-    if (p2 === '30') {
-      if (len === 2) return true;
-      const p3 = Number.parseInt(digits.slice(0, 3), 10);
-      return p3 >= 300 && p3 <= 305 && len <= 16;
-    }
-    if (p2 === '35') {
-      if (len === 2) return true;
-      if (len === 3) {
-        const p3 = Number.parseInt(digits, 10);
-        return p3 >= 352 && p3 <= 358;
-      }
-      const p4 = Number.parseInt(digits.slice(0, 4), 10);
-      return p4 >= 3528 && p4 <= 3589;
-    }
-    return false;
-  }
-  if (d0 === '6') {
-    if (len === 1) return true;
-    const p2 = digits.slice(0, 2);
-    if (p2 === '62' || p2 === '65') return true;
-    if (p2 === '64') {
-      if (len === 2) return true;
-      const d2 = digits[2]!;
-      return d2 >= '4' && d2 <= '9';
-    }
-    if (p2 === '60') {
-      if (len === 2) return true;
-      if (len === 3) return digits === '601';
-      return digits.startsWith('6011');
-    }
-    return false;
-  }
-  return false;
 }
 
 type SwallowMode =

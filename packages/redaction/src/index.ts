@@ -1,5 +1,6 @@
 import { types as utilTypes } from 'node:util';
 import { collectAssignmentSpans } from './assignments.ts';
+import { collectPaymentCardSpans } from './card-numbers.ts';
 import { headerReferenceEnd } from './references.ts';
 import { applySpans, mergeSpanIntervals, mergeSpans, overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
 
@@ -60,9 +61,6 @@ const INLINE_CVV_DELIM_RE =
   /((?:\\?["'])?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,48}[_-])?(?:cvv2?|cvc2?|csc|security[\s_-]?code|card[\s_-]?code)\b(?:\\?["'])?\s*[:=]\s*)(?:"\d{3,4}"|\\"\d{3,4}\\"|'\d{3,4}'|\\'\d{3,4}\\'|\d{3,4}(?!\d))/gi;
 const INLINE_CVV_CAMEL_RE =
   /((?:\\?["'])?(?<![A-Za-z0-9])(?:[a-z][a-z0-9]{0,24}|[A-Z][a-z][a-z0-9]{0,23})(?:[A-Z][a-z][a-z0-9]{0,15}){0,3}(?:Cvv2?|CVV2?|Cvc2?|CVC2?|Csc|CSC|SecurityCode|CardCode)\b(?:\\?["'])?\s*[:=]\s*)(?:"\d{3,4}"|\\"\d{3,4}\\"|'\d{3,4}'|\\'\d{3,4}\\'|\d{3,4}(?!\d))/g;
-const PAYMENT_CARD_RUN_RE = /(?<!\d)\d+(?:[\s-]{1,3}\d+)*/g;
-const PAYMENT_CARD_LINE_RUN_RE = /(?<!\d)\d+(?:(?:-|[^\S\n]){1,3}\d+)*/g;
-const DIGIT_SEGMENT_RE = /\d+/g;
 
 /** Maximum lookback window needed for TRAILING_CREDENTIAL_KEY_* / TRAILING_AUTH_SCHEME_RE (max match length <= 95). */
 const MAX_CRED_KEY_LOOKBACK = 128;
@@ -501,133 +499,6 @@ function normalizeToken(value: string): string {
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function luhnValid(digits: string): boolean {
-  if (digits.length < 13 || digits.length > 19) return false;
-  let sum = 0;
-  let alt = false;
-  for (let i = digits.length - 1; i >= 0; i -= 1) {
-    let n = digits.charCodeAt(i) - 48;
-    if (n < 0 || n > 9) return false;
-    if (alt) {
-      n *= 2;
-      if (n > 9) n -= 9;
-    }
-    sum += n;
-    alt = !alt;
-  }
-  return sum % 10 === 0;
-}
-
-function matchesPaymentCardIin(digits: string): boolean {
-  const len = digits.length;
-  if (digits.startsWith('4') && (len === 13 || len === 16 || len === 19)) return true;
-  if (len === 16) {
-    const p2 = Number.parseInt(digits.slice(0, 2), 10);
-    const p4 = Number.parseInt(digits.slice(0, 4), 10);
-    if ((p2 >= 51 && p2 <= 55) || (p4 >= 2221 && p4 <= 2720)) return true;
-  }
-  if (len === 15 && (digits.startsWith('34') || digits.startsWith('37'))) return true;
-  if ((len === 16 || len === 19) && (digits.startsWith('6011') || digits.startsWith('65') || /^64[4-9]/.test(digits))) return true;
-  if (len >= 16 && len <= 19) {
-    const p4 = Number.parseInt(digits.slice(0, 4), 10);
-    if (p4 >= 3528 && p4 <= 3589) return true;
-  }
-  if (len >= 14 && len <= 16 && (/^30[0-5]/.test(digits) || digits.startsWith('36') || digits.startsWith('38'))) return true;
-  if (len >= 16 && len <= 19 && digits.startsWith('62')) return true;
-  return false;
-}
-
-function collectPaymentCardSpans(text: string, outSpans: RedactionSpan[], lineBound: boolean): void {
-  const runRe = lineBound ? PAYMENT_CARD_LINE_RUN_RE : PAYMENT_CARD_RUN_RE;
-  runRe.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = runRe.exec(text)) !== null) {
-    const raw = match[0];
-    if (raw.length < 13) continue;
-    const segments: Array<{ readonly digits: string; readonly start: number; readonly end: number }> = [];
-    let totalDigits = 0;
-    DIGIT_SEGMENT_RE.lastIndex = 0;
-    let segMatch: RegExpExecArray | null;
-    while ((segMatch = DIGIT_SEGMENT_RE.exec(raw)) !== null) {
-      const digits = segMatch[0];
-      totalDigits += digits.length;
-      segments.push({
-        digits,
-        start: segMatch.index,
-        end: segMatch.index + digits.length,
-      });
-    }
-    if (totalDigits < 13) continue;
-    const runSpans: Array<{ start: number; end: number }> = [];
-    for (let i = 0; i < segments.length; i += 1) {
-      let accDigits = '';
-      for (let j = i; j < segments.length; j += 1) {
-        accDigits += segments[j]!.digits;
-        if (accDigits.length > 19) break;
-        if (accDigits.length >= 13 && matchesPaymentCardIin(accDigits) && luhnValid(accDigits)) {
-          runSpans.push({
-            start: match.index + segments[i]!.start,
-            end: match.index + segments[j]!.end,
-          });
-        }
-      }
-    }
-    if (runSpans.length === 0) continue;
-    runSpans.sort((a, b) => a.start - b.start || a.end - b.end);
-    const merged: Array<{ start: number; end: number }> = [];
-    for (const s of runSpans) {
-      const prev = merged[merged.length - 1];
-      if (!prev || s.start > prev.end) {
-        merged.push({ start: s.start, end: s.end });
-      } else if (s.end > prev.end) {
-        prev.end = s.end;
-      }
-    }
-    const uuidRanges = collectCanonicalUuidRanges(text);
-    const hexDigestRanges = collectCanonicalHexDigestRanges(text);
-    for (const iv of merged) {
-      if (
-        uuidRanges.some((u) => iv.start >= u.start && iv.end <= u.end)
-        || hexDigestRanges.some((h) => iv.start >= h.start && iv.end <= h.end)
-      ) {
-        continue;
-      }
-      outSpans.push({
-        start: iv.start,
-        end: iv.end,
-        replacement: '[REDACTED_CARD]',
-        priority: 80,
-      });
-    }
-  }
-}
-
-const CANONICAL_UUID_RE = /(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])/g;
-const CANONICAL_HEX_DIGEST_RE = /(?<![0-9a-fA-F])(?:[0-9a-f]{40}|[0-9A-F]{40}|[0-9a-f]{64}|[0-9A-F]{64}|[0-9a-f]{128}|[0-9A-F]{128})(?![0-9a-fA-F])/g;
-
-function collectCanonicalUuidRanges(text: string): Array<{ readonly start: number; readonly end: number }> {
-  const ranges: Array<{ readonly start: number; readonly end: number }> = [];
-  CANONICAL_UUID_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = CANONICAL_UUID_RE.exec(text)) !== null) {
-    ranges.push({ start: m.index, end: m.index + m[0].length });
-  }
-  return ranges;
-}
-
-function collectCanonicalHexDigestRanges(text: string): Array<{ readonly start: number; readonly end: number }> {
-  const ranges: Array<{ readonly start: number; readonly end: number }> = [];
-  CANONICAL_HEX_DIGEST_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = CANONICAL_HEX_DIGEST_RE.exec(text)) !== null) {
-    // Require at least one hex letter (a-f / A-F) so purely numeric strings are never skipped.
-    if (/[a-fA-F]/.test(m[0])) {
-      ranges.push({ start: m.index, end: m.index + m[0].length });
-    }
-  }
-  return ranges;
 }
 
 function isPlainEnglishWord(token: string): boolean {
@@ -1459,7 +1330,7 @@ export function redactValue(
 
 export { StreamingSecretScrubber, type StreamingSecretScrubberOptions } from './stream-scrubber.ts';
 export { HiddenText, mentionsHidden, putBackHidden, TurnedDownTexts, type TextChange } from './hidden-text.ts';
-export { dropLinkTracking,redactLink, redactLinksInText, sanitizeHistoryTitle, sanitizeHistoryUrl } from './links.ts';
+export { dropLinkTracking, redactLink, redactLinksInText, sanitizeHistoryTitle, sanitizeHistoryUrl } from './links.ts';
 export {
   CardMaterialRedactor,
   safeDecodePercent,

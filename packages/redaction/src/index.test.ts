@@ -867,6 +867,12 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(redactLocalText(`Card 1 ${visaSpaced}`)).toBe('Card 1 [REDACTED_CARD]');
     expect(redactLocalText(`${visaSpaced} ${amexSpaced}`)).toBe('[REDACTED_CARD] [REDACTED_CARD]');
 
+    // Numbers that only stand next to each other are no card, whatever their digits add up to
+    const oneTo = (last: number): number[] => Array.from({ length: last }, (_, i) => i + 1);
+    for (const numbers of [oneTo(80).join('\n'), oneTo(200).join(' '), oneTo(6000).slice(1000).join('  '), '0.4111111111111111']) {
+      expect(redactLocalText(numbers)).toBe(numbers);
+    }
+
     // Non-card long numeric IDs, non-Luhn runs, and canonical RFC 4122 UUIDs remain untouched
     expect(redactLocalText('order 123456789012345678901234 ok')).toBe('order 123456789012345678901234 ok');
     expect(redactLocalText(`${nonLuhnSpaced} 12/28`)).toBe(`${nonLuhnSpaced} 12/28`);

@@ -16,7 +16,14 @@ import {
   type MimeAttachmentSpec,
 } from './mime.ts';
 
-export type EmailFolder = 'inbox' | 'sent' | 'drafts';
+/** `archive` is received mail that Gmail does not have in the inbox (any more). */
+export const EMAIL_FOLDERS = ['inbox', 'sent', 'drafts', 'archive'] as const;
+export type EmailFolder = (typeof EMAIL_FOLDERS)[number];
+
+/** Whether a stored mail holds text by others: everything fetched, because an own mail can quote one. */
+export function isForeignMail(row: { readonly id: string; readonly folder: string }): boolean {
+  return row.folder === 'inbox' || row.folder === 'archive' || row.id.startsWith('ext_');
+}
 
 export interface EmailMessageRecord {
   readonly id: string;
@@ -77,7 +84,7 @@ export interface EmailTransportOptions {
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
 }
 
-export const VALID_FOLDERS = new Set<EmailFolder>(['inbox', 'sent', 'drafts']);
+export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);
 export const SINGLE_EMAIL_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\]+\.[^\s@<>(),;:"\\]+$/;
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const MAX_ATTACHMENTS_PER_EMAIL = 10;

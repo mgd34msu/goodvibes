@@ -55,11 +55,21 @@ import {
 } from './accounts.ts';
 import { emailStyleProfileBattery, imapRefusalReadingBattery } from './batteries.ts';
 import {
+  gmailFolder,
+  gmailFolderLabels,
+  listGmailIds,
+  readGmailAddress,
+  storedGmailFolder,
+  type GmailMailChange,
+  type GmailRequest,
+} from './gmail.ts';
+import {
   ALLOWED_OP_MAIL_SECRET_REF_RE,
   assertNoHeaderInjection,
   DISALLOWED_INTERNAL_MAIL_SECRET_REF_RE,
   formatDecodedAddressHeader,
   isBoundedJsonOversizeOrParseError,
+  isForeignMail,
   normalizeEmailSessionId,
   sanitizeInboundHeader,
   SINGLE_EMAIL_RE,
@@ -74,7 +84,7 @@ import {
   type StoredEmailAttachment,
 } from './headers-and-attachments.ts';
 import { appendDraftViaImap, fetchRecentViaImap } from './imap.ts';
-import { InboundMailSupervisor } from './inbound-supervisor.ts';
+import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-supervisor.ts';
 import {
   composeRfc5322Message,
   decodeRfc2047,
@@ -92,12 +102,21 @@ function externalMailId(externalId: string): string {
   return `ext_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
 }
 
+/** The id of a mail sent from here through Gmail, by the id Gmail gave it, so that its copy there is recognized. */
+function sentMailId(externalId: string): string {
+  return `sent_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
+}
+
 export class EmailService {
   readonly accounts: EmailAccountRegistry;
   readonly supervisor: InboundMailSupervisor;
   private readonly disposeController = new AbortController();
   private readonly inFlightAccountSyncs = new Map<string, SingleFlightEntry<{ readonly synced: number; readonly provider: EmailAccountProvider }>>();
   private readonly accountPollBackoff = new Map<string, { consecutiveFailures: number; nextEligibleAt: number }>();
+  /** Accounts whose stored mails without labels were put into the folders Gmail has them in, since this service started. */
+  private readonly gmailFoldersChecked = new Set<string>();
+  /** Accounts for which Gmail could not say what changed since the last sync. */
+  private readonly gmailChangesMissed = new Set<string>();
   private autoSyncCursor = 0;
   private disposed = false;
 
@@ -456,8 +475,12 @@ export class EmailService {
     readonly uid?: number | undefined;
     readonly flags?: readonly string[] | undefined;
     readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
+    /** Where the mail belongs; the inbox unless the mailbox says otherwise. */
+    readonly folder?: EmailFolder | undefined;
   }): EmailMessageRecord {
     const extra = this.extraSecrets();
+    const folder = input.folder ?? 'inbox';
+    const isReceived = folder === 'inbox' || folder === 'archive';
     const id = `mail_${randomUUID().slice(0, 10)}`;
     // Capture RAW pre-RFC-2047 From: header for canonical sender extraction (prevents RFC 2047 spoofing & double-decoding)
     const rawFromForTriage = sanitizeInboundHeader(input.rawFromAddr ?? input.fromAddr);
@@ -487,7 +510,7 @@ export class EmailService {
       validateAttachmentsBatch(input.attachments, extra);
     }
     const receivedAt = input.receivedAt ?? Date.now();
-    const externalKey = input.externalId ? `ext_${createHash('sha256').update(input.externalId).digest('base64url').slice(0, 32)}` : undefined;
+    const externalKey = input.externalId ? externalMailId(input.externalId) : undefined;
     if (externalKey) {
       const existing = this.db.query<
         {
@@ -513,9 +536,10 @@ export class EmailService {
     this.db.query(
       `INSERT OR IGNORE INTO mod_emails
        (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr, uid, flags_json, triage_status)
-       VALUES (?, 'inbox', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       finalId,
+      folder,
       fromAddr,
       toAddr,
       subject,
@@ -528,6 +552,7 @@ export class EmailService {
       references ?? null,
       input.uid ?? null,
       input.flags ? JSON.stringify(input.flags) : null,
+      isReceived ? 'new' : null,
     );
 
     if (input.attachments) {
@@ -535,6 +560,8 @@ export class EmailService {
         this.storeAttachment(finalId, att);
       }
     }
+
+    if (!isReceived) return this.readRawRow(finalId)!;
 
     // Record-before-notice inbound triage against active expectations
     const notice = this.supervisor.triagePersistedInbound({
@@ -604,7 +631,7 @@ export class EmailService {
       const parent = this.db.query<{ folder: string; from_addr: string }, [string]>(
         'SELECT folder, from_addr FROM mod_emails WHERE id = ?',
       ).get(emailId);
-      if (!parent || parent.folder === 'inbox') {
+      if (!parent || isForeignMail({ id: emailId, folder: parent.folder })) {
         const source = parent?.from_addr || `email:${emailId}`;
         const filenames = attachments.map((a) => a.filename).join('\n');
         this.exposure?.record(normalizedSessionId, 'email', source);
@@ -691,7 +718,7 @@ export class EmailService {
       [string]
     >('SELECT * FROM mod_emails WHERE thread_id = ? ORDER BY received_at ASC').all(threadId);
     return rows.map((r) => {
-      if (normalizedSessionId && r.folder === 'inbox' && this.isVerifiedSession(normalizedSessionId)) {
+      if (normalizedSessionId && isForeignMail(r) && this.isVerifiedSession(normalizedSessionId)) {
         this.exposure?.record(normalizedSessionId, 'email', r.from_addr);
         this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', r.from_addr, `${r.from_addr}\n${r.subject}\n${r.body}`);
       }
@@ -739,7 +766,8 @@ export class EmailService {
          received_at = excluded.received_at,
          account_id = CASE WHEN ? = 1 THEN excluded.account_id ELSE mod_emails.account_id END,
          in_reply_to = excluded.in_reply_to,
-         references_hdr = excluded.references_hdr
+         references_hdr = excluded.references_hdr,
+         flags_json = excluded.flags_json
        WHERE mod_emails.folder = 'drafts'`,
     ).run(
       id,
@@ -852,6 +880,110 @@ export class EmailService {
     return this.db.query("DELETE FROM mod_emails WHERE id = ? AND folder = 'drafts'").run(id).changes > 0;
   }
 
+  /** The Gmail labels a stored mail has; undefined when they are not known, or it is a draft changed here. */
+  private storedGmailLabels(flagsJson: string | null): string[] | undefined {
+    if (!flagsJson) return undefined;
+    try {
+      const flags = JSON.parse(flagsJson) as unknown;
+      return Array.isArray(flags) && !flags.includes('\\Draft') ? flags.filter((f): f is string => typeof f === 'string') : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private placeGmailMail(row: { readonly id: string; readonly from_addr: string; readonly to_addr: string }, labels: readonly string[]): void {
+    this.db.query('UPDATE mod_emails SET folder = ?, flags_json = ? WHERE id = ?')
+      .run(storedGmailFolder(labels, { from: row.from_addr, to: row.to_addr }), JSON.stringify(labels), row.id);
+  }
+
+  /** Follow what happened in Gmail to mails that are stored here. */
+  private applyGmailChanges(changes: readonly GmailMailChange[], externalId: (gmailId: string) => string): void {
+    for (const change of changes) {
+      const row = this.db.query<{ id: string; from_addr: string; to_addr: string; flags_json: string | null }, [string]>(
+        'SELECT id, from_addr, to_addr, flags_json FROM mod_emails WHERE id = ?',
+      ).get(externalMailId(externalId(change.id)));
+      const labels = this.storedGmailLabels(row?.flags_json ?? null);
+      if (!row || !labels) continue;
+      if (change.deleted) {
+        // Sent, thrown away, or saved anew under another id. Other mail stays here when it is deleted there.
+        if (labels.includes('DRAFT')) this.deleteDraft(row.id);
+        continue;
+      }
+      this.placeGmailMail(row, [...new Set([...labels.filter((l) => !change.removed.includes(l)), ...change.added])]);
+    }
+  }
+
+  /**
+   * Put stored Gmail mails into the folders Gmail has them in now: those stored before the labels were kept
+   * (4.3.0 and earlier put every mail into the inbox), or the others when Gmail could not say what changed.
+   */
+  private async alignGmailFolders(input: {
+    readonly accountId: string;
+    readonly externalId: (gmailId: string) => string;
+    readonly request: GmailRequest;
+    readonly mails: 'without labels' | 'with labels';
+    /** Only mails received since then. */
+    readonly since?: number | undefined;
+    /** Set where the stored dates of these mails are not their own. */
+    readonly ignoreDates?: boolean | undefined;
+    /** The address of the mailbox. */
+    readonly ownAddress: () => Promise<string | undefined>;
+    readonly isStale: () => boolean;
+  }): Promise<void> {
+    const isFirstLook = input.mails === 'without labels';
+    const rows = this.db.query<
+      { id: string; folder: string; from_addr: string; to_addr: string; flags_json: string | null; received_at: number },
+      [string, number]
+    >(
+      `SELECT id, folder, from_addr, to_addr, flags_json, received_at FROM mod_emails
+       WHERE account_id = ? AND received_at >= ? AND uid IS NULL AND id LIKE 'ext\\_%' ESCAPE '\\'
+         AND flags_json IS ${isFirstLook ? 'NULL' : 'NOT NULL'}`,
+    ).all(input.accountId, input.since ?? 0);
+    if (rows.length === 0) return;
+    const own = new Set([extractCanonicalEmailAddress((await input.ownAddress()) ?? '')]);
+    const after = input.ignoreDates
+      ? undefined
+      : rows.reduce((min, r) => Math.min(min, r.received_at), Number.MAX_SAFE_INTEGER) - 24 * 3600_000;
+    const labels = ['INBOX', 'SENT', 'DRAFT'] as const;
+    const lists = await Promise.all(labels.map((label) => listGmailIds(input.request, label, after)));
+    if (input.isStale()) return;
+    const found = new Map<string, string[]>();
+    lists.forEach((list, i) => {
+      for (const gmailId of list.ids) {
+        const id = externalMailId(input.externalId(gmailId));
+        const known = found.get(id);
+        if (known) known.push(labels[i]!);
+        else found.set(id, [labels[i]!]);
+      }
+    });
+    // The person can write under more than one address
+    for (const row of rows) {
+      if (found.get(row.id)?.some((label) => label !== 'INBOX')) own.add(extractCanonicalEmailAddress(row.from_addr));
+    }
+    own.delete('');
+    const isOwn = (row: { readonly from_addr: string }): boolean => own.has(extractCanonicalEmailAddress(row.from_addr));
+    const complete = lists.every((list) => list.complete);
+    this.db.transaction(() => {
+      for (const row of rows) {
+        const before = this.storedGmailLabels(row.flags_json);
+        if (!isFirstLook && !before) continue;
+        const now = found.get(row.id);
+        if (now) {
+          this.placeGmailMail(row, now);
+        } else if (!complete || row.folder === 'sent') {
+          continue;
+        } else if (before?.includes('DRAFT')) {
+          if (isOwn(row)) this.deleteDraft(row.id);
+        } else if (isFirstLook && isOwn(row)) {
+          // Gmail stores a draft anew at each change and forgets the version before, which 4.3.0 kept as a mail.
+          this.db.query("UPDATE mod_emails SET folder = 'drafts', flags_json = ? WHERE id = ?").run(JSON.stringify(['\\Draft']), row.id);
+        } else {
+          this.placeGmailMail(row, []);
+        }
+      }
+    })();
+  }
+
   async syncAccount(
     accountId: string,
     limit = 20,
@@ -905,23 +1037,22 @@ export class EmailService {
     let synced = 0;
     if (account.provider === 'gmail-oauth') {
       const cursor = this.supervisor.getCursor(accountId, 'INBOX');
-      const isAlreadyIngested = (gmailMessageId: string): boolean => {
-        const extKey = `ext_${createHash('sha256').update(`gmail:${accountId}:${gmailMessageId}`).digest('base64url').slice(0, 32)}`;
-        return (this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0) > 0;
-      };
+      const externalId = (gmailId: string): string => `gmail:${accountId}:${gmailId}`;
       const delta = await this.accounts.syncGmailDelta(accountId, cursor?.historyId, limit, {
-        isAlreadyIngested,
+        isAlreadyIngested: (gmailId) => this.isStored(externalMailId(externalId(gmailId))),
         signal: effectiveSignal,
       });
       if (isAccountStale()) return { synced: 0, provider: 'gmail-oauth' };
       for (const m of delta.messages) {
         if (isAccountStale()) return { synced, provider: 'gmail-oauth' };
-        const extKey = `ext_${createHash('sha256').update(m.externalId).digest('base64url').slice(0, 32)}`;
-        const before = this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0;
+        // Sent from here, so it is in the Sent folder already
+        if (m.folder === 'sent' && this.isStored(sentMailId(m.externalId))) continue;
+        const isNew = !this.isStored(externalMailId(m.externalId));
         this.ingestInbound({ ...m, accountId });
-        if (before === 0) synced += 1;
+        if (isNew) synced += 1;
       }
       if (isAccountStale()) return { synced, provider: 'gmail-oauth' };
+      this.applyGmailChanges(delta.changes ?? [], externalId);
       if (delta.nextHistoryId) {
         this.supervisor.saveCursor({
           accountId,
@@ -931,6 +1062,23 @@ export class EmailService {
         });
       } else if (delta.historyReset) {
         this.supervisor.saveCursor({ accountId, mailbox: 'INBOX', historyId: null });
+      }
+      if (delta.historyReset) this.gmailChangesMissed.add(accountId);
+      if (this.gmailChangesMissed.has(accountId) || !this.gmailFoldersChecked.has(accountId)) {
+        try {
+          const input = {
+            accountId,
+            externalId,
+            request: await this.accounts.gmailRequest(accountId, effectiveSignal),
+            ownAddress: async () => account.emailAddress,
+            isStale: isAccountStale,
+          };
+          await this.alignGmailFolders({ ...input, mails: 'without labels' });
+          if (this.gmailChangesMissed.has(accountId)) await this.alignGmailFolders({ ...input, mails: 'with labels' });
+          if (isAccountStale()) return { synced, provider: 'gmail-oauth' };
+          this.gmailFoldersChecked.add(accountId);
+          this.gmailChangesMissed.delete(accountId);
+        } catch { /* the mails are here; their folders are looked at again with the next sync */ }
       }
       return { synced, provider: 'gmail-oauth' };
     }
@@ -1125,10 +1273,12 @@ export class EmailService {
       const listData = (await readBoundedJsonStrict(listResp, 256 * 1024, 'Gmail list')) as { messages?: Array<{ id?: string }> };
       if (this.disposed) return { synced: 0, provider: 'gmail' };
       let synced = 0;
+      const externalId = (gmailId: string): string => `gmail_${gmailId}`;
       for (const item of listData.messages ?? []) {
         if (this.disposed) return { synced, provider: 'gmail' };
         const rawId = item.id?.trim();
         if (!rawId || rawId === '.' || rawId === '..' || /[/\\?#@%\x00-\x1f\x7f\s]/.test(rawId)) continue;
+        if (this.isStored(externalMailId(externalId(rawId)))) continue;
         const msgResp = await pinnedEmailHttpsFetch(
           `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(rawId)}?format=full`,
           fetchImpl,
@@ -1147,6 +1297,8 @@ export class EmailService {
           continue;
         }
         type DirectGmailMsg = {
+          labelIds?: string[];
+          internalDate?: string;
           snippet?: string;
           payload?: GmailMessagePart & { headers?: Array<{ name?: string; value?: string }> };
         };
@@ -1182,6 +1334,9 @@ export class EmailService {
         if (!msg) continue;
         const headers = msg.payload?.headers ?? [];
         const hdr = (n: string): string => headers.find((h) => h.name?.toLowerCase() === n)?.value ?? '';
+        const flags = gmailFolderLabels(msg.labelIds);
+        const folder = gmailFolder(flags, { from: hdr('from'), to: hdr('to') });
+        if (!folder || (folder === 'sent' && this.isStored(sentMailId(externalId(rawId))))) continue;
         let fullBody: string;
         if (truncatedFallback) {
           fullBody = msg.snippet
@@ -1194,18 +1349,36 @@ export class EmailService {
             fullBody = msg.snippet ?? '';
           }
         }
-        const externalId = `gmail_${rawId}`;
-        const extKey = `ext_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
-        const beforeCount = this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0;
+        const receivedAt = Number.parseInt(msg.internalDate ?? '', 10);
         this.ingestInbound({
-          externalId,
+          externalId: externalId(rawId),
           fromAddr: hdr('from') || 'unknown@gmail.com',
-          toAddr: hdr('to') || 'me@gmail.com',
+          toAddr: hdr('to') || (folder === 'sent' || folder === 'drafts' ? '' : 'me@gmail.com'),
           subject: hdr('subject') || '(no subject)',
           body: fullBody,
+          ...(receivedAt > 0 ? { receivedAt } : {}),
+          folder,
+          flags,
         });
-        if (beforeCount === 0) synced += 1;
+        synced += 1;
       }
+      try {
+        const request: GmailRequest = (url) => pinnedEmailHttpsFetch(url, fetchImpl, this.transport?.dnsLookupFn, {
+          headers: { authorization: `Bearer ${gmailToken}` },
+          signal: combineEmailSignals(15_000, this.disposeController.signal),
+        });
+        const input = {
+          accountId: 'default',
+          externalId,
+          request,
+          ownAddress: () => readGmailAddress(request),
+          isStale: () => this.disposed,
+        };
+        // Mails stored by 4.3.0 and before carry the time they were fetched as their date.
+        await this.alignGmailFolders({ ...input, mails: 'without labels', ignoreDates: true });
+        // Only the newest mails are listed above, so moves of the others within the last month are looked up here.
+        await this.alignGmailFolders({ ...input, mails: 'with labels', since: Date.now() - 30 * 24 * 3600_000 });
+      } catch { /* the mails are here; their folders are looked at again with the next sync */ }
       return { synced, provider: 'gmail' };
     }
 
@@ -1297,7 +1470,7 @@ export class EmailService {
     >('SELECT * FROM mod_emails WHERE (? IS NULL OR folder = ?) ORDER BY received_at DESC LIMIT ?')
       .all(folder ?? null, folder ?? null, clampedLimit);
     return rows.map((r) => {
-      if (normalizedSessionId && r.folder === 'inbox' && this.isVerifiedSession(normalizedSessionId)) {
+      if (normalizedSessionId && isForeignMail(r) && this.isVerifiedSession(normalizedSessionId)) {
         this.exposure?.record(normalizedSessionId, 'email', r.from_addr);
         this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', r.from_addr, `${r.from_addr}\n${r.subject}\n${r.body}`);
       }
@@ -1317,7 +1490,7 @@ export class EmailService {
       [string]
     >('SELECT * FROM mod_emails WHERE id = ?').get(id);
     if (!r) throw new Error(`Email not found: ${id}`);
-    if (normalizedSessionId && r.folder === 'inbox' && this.isVerifiedSession(normalizedSessionId)) {
+    if (normalizedSessionId && isForeignMail(r) && this.isVerifiedSession(normalizedSessionId)) {
       this.exposure?.record(normalizedSessionId, 'email', r.from_addr);
       this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', r.from_addr, `${r.from_addr}\n${r.subject}\n${r.body}`);
     }
@@ -1379,6 +1552,7 @@ export class EmailService {
     });
 
     let result: { readonly messageId: string } | undefined;
+    let gmailExternalId: string | undefined;
     if (this.sender) {
       result = await this.sender({
         to: safeTo,
@@ -1410,6 +1584,7 @@ export class EmailService {
         }
         const sentData = (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail send')) as { id?: string };
         result = { messageId: sentData.id ?? composed.messageId };
+        if (sentData.id) gmailExternalId = `gmail:${targetAccount.id}:${sentData.id}`;
       } else if (targetAccount.provider === 'msgraph-oauth') {
         result = await this.accounts.sendViaMicrosoftGraph(targetAccount.id, {
           to: safeTo,
@@ -1463,6 +1638,7 @@ export class EmailService {
         }
         const sentData = (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail send')) as { id?: string };
         result = { messageId: sentData.id ?? composed.messageId };
+        if (sentData.id) gmailExternalId = `gmail_${sentData.id}`;
       } else {
         const defaultSmtp = await this.resolveDefaultSmtpConfigAsync();
         if (defaultSmtp) {
@@ -1487,7 +1663,12 @@ export class EmailService {
       }
     }
 
-    const rowId = `sent_${randomUUID().slice(0, 10)}`;
+    const gmailRowId = gmailExternalId ? sentMailId(gmailExternalId) : undefined;
+    const rowId = gmailRowId && !this.isStored(gmailRowId) ? gmailRowId : `sent_${randomUUID().slice(0, 10)}`;
+    if (gmailExternalId) {
+      // A sync that ran in between can have fetched Gmail's own copy already
+      this.db.query("DELETE FROM mod_emails WHERE id = ? AND folder = 'sent'").run(externalMailId(gmailExternalId));
+    }
     const receivedAt = Date.now();
     const refsStr = safeReferences && safeReferences.length > 0 ? safeReferences.join(' ') : null;
     const acctScope = targetAccount?.id ?? 'default';

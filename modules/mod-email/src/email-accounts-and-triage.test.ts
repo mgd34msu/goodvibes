@@ -264,6 +264,7 @@ describe('mod-email', () => {
         return Response.json({
           id: 'gm_full_1',
           historyId: '300',
+          labelIds: ['INBOX'],
           snippet: 'short snippet',
           payload: {
             headers: [
@@ -577,11 +578,12 @@ describe('mod-email', () => {
         return new Response(null, { status: 202 });
       }
       if (url.includes('/gmail/v1/users/me/messages?')) {
-        return Response.json({ messages: [{ id: 'gm_nested_1' }] });
+        return Response.json(/labelIds=(?:SENT|DRAFT)/.test(url) ? {} : { messages: [{ id: 'gm_nested_1' }] });
       }
       if (url.includes('/gmail/v1/users/me/messages/gm_nested_1')) {
         return Response.json({
           id: 'gm_nested_1',
+          labelIds: ['INBOX'],
           snippet: 'fallback snippet',
           payload: {
             mimeType: 'multipart/mixed',
@@ -1325,10 +1327,11 @@ describe('mod-email', () => {
         async (input: string | URL | Request) => {
           const u = String(input);
           if (u.includes('/users/me/messages?')) {
-            return Response.json({ messages: [{ id: 'g-lf-1' }, { id: 'g-ok-2' }] });
+            return Response.json(/labelIds=(?:SENT|DRAFT)/.test(u) ? {} : { messages: [{ id: 'g-lf-1' }, { id: 'g-ok-2' }] });
           }
           if (u.includes('/users/me/messages/g-lf-1')) {
             return Response.json({
+              labelIds: ['INBOX'],
               snippet: 'Order receipt attached',
               payload: {
                 headers: [
@@ -1343,6 +1346,7 @@ describe('mod-email', () => {
           }
           if (u.includes('/users/me/messages/g-ok-2')) {
             return Response.json({
+              labelIds: ['INBOX'],
               snippet: 'Second message',
               payload: {
                 headers: [
@@ -3459,6 +3463,63 @@ describe('mod-email', () => {
       expect(msgs[1]?.body).toContain('Fallback body two');
     } finally {
       server.close();
+    }
+  });
+
+  test('a draft deleted in Gmail goes away here only if it was not changed here, and no other mail goes with it', async () => {
+    const db = new Database(':memory:');
+    const labels: Record<string, string[]> = { received: ['INBOX'], untouched: ['DRAFT'], edited: ['DRAFT'] };
+    let deleted: string[] = [];
+    let hasHistory = true;
+    const fakeFetch = (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      const path = url.pathname.replace('/gmail/v1/users/me', '');
+      if (path === '/history') {
+        if (!hasHistory) return new Response('gone', { status: 404 });
+        return Response.json({ historyId: '20', history: [{ id: '20', messagesDeleted: deleted.map((id) => ({ message: { id } })) }] });
+      }
+      if (path === '/messages') {
+        const label = url.searchParams.get('labelIds');
+        return Response.json({ messages: Object.keys(labels).filter((id) => !label || labels[id]!.includes(label)).map((id) => ({ id })) });
+      }
+      const id = path.replace('/messages/', '');
+      if (!labels[id]) return new Response('not found', { status: 404 });
+      return Response.json({
+        id,
+        labelIds: labels[id],
+        historyId: '10',
+        internalDate: String(Date.now()),
+        payload: { mimeType: 'text/plain', headers: [{ name: 'From', value: 'me@gmail.test' }, { name: 'Subject', value: id }], body: { data: 'aGk' } },
+      });
+    }) as unknown as typeof fetch;
+    const svc = new EmailService(db, undefined, undefined, { secretStore: memorySecrets(), fetchImpl: fakeFetch });
+    try {
+      svc.accounts.registerAccount({
+        id: 'gm-drafts', label: 'Gmail', provider: 'gmail-oauth', emailAddress: 'me@gmail.test',
+        credentials: { accessToken: 'tok', expiresAt: Date.now() + 600_000 },
+      });
+      const subjects = (folder: 'inbox' | 'drafts' | 'archive'): string[] => svc.list(folder).map((m) => m.subject).sort();
+      const own = svc.saveDraft({ toAddr: 'ann@example.test', subject: 'written here', body: 'x' });
+      await svc.syncAccount('gm-drafts');
+      expect(subjects('drafts')).toEqual(['edited', 'untouched', 'written here']);
+      const edited = svc.list('drafts').find((m) => m.subject === 'edited')!;
+      svc.saveDraft({ id: edited.id, toAddr: 'ann@example.test', subject: 'edited here', body: 'my words' });
+
+      deleted = ['received', 'untouched', 'edited'];
+      for (const id of deleted) delete labels[id];
+      await svc.syncAccount('gm-drafts');
+      expect(subjects('drafts')).toEqual(['edited here', 'written here']);
+      expect(subjects('inbox')).toEqual(['received']);
+
+      // Gmail no longer knows what changed, so everything stored is compared with what it has now
+      hasHistory = false;
+      await svc.syncAccount('gm-drafts');
+      expect(subjects('drafts')).toEqual(['edited here', 'written here']);
+      expect(subjects('archive')).toEqual(['received']);
+      expect(svc.read(own.id).body).toBe('x');
+    } finally {
+      svc.dispose();
+      db.close();
     }
   });
 });

@@ -9,6 +9,8 @@ import {
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { gmailFolder, gmailFolderLabels, type GmailMailChange, type GmailRequest } from './gmail.ts';
+import type { EmailFolder } from './headers-and-attachments.ts';
 import { sanitizeMimeContentType, sanitizeMimeFilename, stripHtmlToText, type MimeAttachmentSpec } from './mime.ts';
 
 export type EmailAccountProvider = 'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth';
@@ -57,7 +59,12 @@ export interface GmailDeltaSyncResult {
     readonly subject: string;
     readonly body: string;
     readonly receivedAt: number;
+    /** Where Gmail has the mail, and the labels that say so. */
+    readonly folder?: EmailFolder | undefined;
+    readonly flags?: readonly string[] | undefined;
   }>;
+  /** Moves and removals of mails in Gmail, oldest first. */
+  readonly changes?: readonly GmailMailChange[] | undefined;
   readonly nextHistoryId?: string | undefined;
   readonly historyReset?: boolean | undefined;
 }
@@ -938,8 +945,18 @@ export class EmailAccountRegistry {
     return updated.accessToken!;
   }
 
+  /** Asks Gmail in the name of an account. */
+  async gmailRequest(accountId: string, signal?: AbortSignal): Promise<GmailRequest> {
+    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'gmail-oauth', signal);
+    return (url) => this.publicHttpsRequest(
+      url,
+      { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, signal) },
+    );
+  }
+
   /**
    * Incremental Gmail delta sync via `users.history.list` (falls back to full list on 404/first sync).
+   * Every mail comes with the folder Gmail has it in; spam and trash are left out.
    *
    * When `options.isAlreadyIngested` is provided, message IDs already persisted locally are
    * credited toward contiguous watermark advancement without re-fetching them or consuming
@@ -961,6 +978,8 @@ export class EmailAccountRegistry {
     const seenMessageIds = new Set<string>();
     const pendingMessageIds: string[] = [];
     const fetchedOk = new Set<string>();
+    const changes: GmailMailChange[] = [];
+    const deletedIds = new Set<string>();
     const historyRecords: Array<{ readonly id?: string | undefined; readonly messageIds: readonly string[] }> = [];
     let nextHistoryId: string | undefined = startHistoryId;
     let candidateHistoryId: string | undefined = startHistoryId;
@@ -1000,25 +1019,52 @@ export class EmailAccountRegistry {
       for (let page = 0; page < MAX_HISTORY_PAGES; page += 1) {
         const pageParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
         const histResp = await this.publicHttpsRequest(
-          `https://gmail.googleapis.com/gmail/v1/users/me/history?startHistoryId=${encodeURIComponent(startHistoryId)}&historyTypes=messageAdded&maxResults=${Math.min(100, Math.max(50, limit))}${pageParam}`,
+          `https://gmail.googleapis.com/gmail/v1/users/me/history?startHistoryId=${encodeURIComponent(startHistoryId)}&historyTypes=messageAdded&historyTypes=messageDeleted&historyTypes=labelAdded&historyTypes=labelRemoved&maxResults=${Math.min(100, Math.max(50, limit))}${pageParam}`,
           { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, options?.signal) },
         );
         if (histResp.ok) {
           usedHistoryApi = true;
-          const data = (await readBoundedJsonStrict(histResp, 256 * 1024, 'Gmail history')) as {
+          type HistoryMessage = { message?: { id?: string; labelIds?: string[] }; labelIds?: string[] };
+          const data = (await readBoundedJsonStrict(histResp, 1024 * 1024, 'Gmail history')) as {
             historyId?: string;
             nextPageToken?: string;
-            history?: Array<{ id?: string; messagesAdded?: Array<{ message?: { id?: string } }> }>;
+            history?: Array<{
+              id?: string;
+              messagesAdded?: HistoryMessage[];
+              messagesDeleted?: HistoryMessage[];
+              labelsAdded?: HistoryMessage[];
+              labelsRemoved?: HistoryMessage[];
+            }>;
           };
           if (data.historyId) candidateHistoryId = maxHistoryId(candidateHistoryId, data.historyId);
           for (const h of data.history ?? []) {
             const recIds: string[] = [];
             for (const added of h.messagesAdded ?? []) {
               const id = added.message?.id;
-              if (id) {
+              const labels = added.message?.labelIds ?? [];
+              if (id && !labels.includes('SPAM') && !labels.includes('TRASH')) {
                 recIds.push(id);
                 enqueueCandidateId(id);
               }
+            }
+            for (const [entries, isAdded] of [[h.labelsRemoved, false], [h.labelsAdded, true]] as const) {
+              for (const entry of entries ?? []) {
+                const id = entry.message?.id;
+                const labels = gmailFolderLabels(entry.labelIds);
+                if (!id || labels.length === 0) continue;
+                changes.push({ id, added: isAdded ? labels : [], removed: isAdded ? [] : labels });
+                // Taken out of spam, or put back into the inbox, before it was ever fetched
+                if (isAdded && labels.includes('INBOX')) {
+                  recIds.push(id);
+                  enqueueCandidateId(id);
+                }
+              }
+            }
+            for (const gone of h.messagesDeleted ?? []) {
+              const id = gone.message?.id;
+              if (!id) continue;
+              changes.push({ id, added: [], removed: [], deleted: true });
+              deletedIds.add(id);
             }
             historyRecords.push({ id: h.id, messageIds: recIds });
           }
@@ -1049,6 +1095,13 @@ export class EmailAccountRegistry {
           break;
         }
       }
+      // A draft gets a new id each time Gmail saves it; versions that are gone again need no fetching.
+      for (let i = pendingMessageIds.length - 1; i >= 0; i -= 1) {
+        const id = pendingMessageIds[i]!;
+        if (!deletedIds.has(id)) continue;
+        fetchedOk.add(id);
+        pendingMessageIds.splice(i, 1);
+      }
       if (pendingMessageIds.length > limit) truncated = true;
     }
 
@@ -1078,11 +1131,14 @@ export class EmailAccountRegistry {
       subject: string;
       body: string;
       receivedAt: number;
+      folder: EmailFolder;
+      flags: readonly string[];
     }> = [];
 
     type GmailMessageJson = {
       id?: string;
       threadId?: string;
+      labelIds?: string[];
       historyId?: string;
       internalDate?: string;
       snippet?: string;
@@ -1198,6 +1254,10 @@ export class EmailAccountRegistry {
       const headers = msg.payload?.headers ?? [];
       const hdr = (name: string): string | undefined =>
         headers.find((h) => h.name?.toLowerCase() === name)?.value?.trim() || undefined;
+      const flags = gmailFolderLabels(msg.labelIds);
+      const folder = gmailFolder(flags, { from: hdr('from') ?? '', to: hdr('to') ?? '' });
+      if (!folder) continue;
+      const isOwn = folder === 'sent' || folder === 'drafts';
       let extractedBody: string;
       if (bodyTruncatedByFallback) {
         extractedBody = msg.snippet
@@ -1217,10 +1277,12 @@ export class EmailAccountRegistry {
         ...(hdr('in-reply-to') ? { inReplyTo: hdr('in-reply-to') } : {}),
         ...(hdr('references') ? { references: hdr('references') } : {}),
         fromAddr: hdr('from') ?? 'unknown@gmail.com',
-        toAddr: hdr('to') ?? 'me@gmail.com',
+        toAddr: hdr('to') ?? (isOwn ? '' : 'me@gmail.com'),
         subject: hdr('subject') ?? '(no subject)',
         body: extractedBody,
         receivedAt: msg.internalDate ? Number.parseInt(msg.internalDate, 10) || Date.now() : Date.now(),
+        folder,
+        flags,
       });
     }
 
@@ -1269,6 +1331,7 @@ export class EmailAccountRegistry {
 
     return {
       messages: out,
+      ...(changes.length > 0 ? { changes } : {}),
       ...(nextHistoryId ? { nextHistoryId } : {}),
       ...(historyReset ? { historyReset: true } : {}),
     };

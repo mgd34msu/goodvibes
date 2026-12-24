@@ -9,6 +9,7 @@ import type {
   EmailAccountRecord,
 } from './accounts.ts';
 import {
+  EMAIL_FOLDERS,
   MAX_ATTACHMENTS_PER_EMAIL,
   normalizeEmailSessionId,
   type EmailFolder,
@@ -107,9 +108,9 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.list',
         riskClass: 'admin',
-        description: 'List email messages by folder (taints session on inbox exposure)',
+        description: 'List email messages by folder (taints session on exposure to received mail)',
         inputSchema: z.object({
-          folder: z.enum(['inbox', 'sent', 'drafts']).optional(),
+          folder: z.enum(EMAIL_FOLDERS).optional(),
           limit: z.number().int().positive().max(200).optional(),
           sessionId: z.string().trim().min(1).optional(),
         }).optional(),
@@ -153,10 +154,10 @@ export function createEmailModule(
       });
       ctx.registerTool?.({
         name: 'email_list',
-        description: 'List recent emails in inbox, sent, or drafts (reading inbox marks session externally exposed).',
+        description: 'List recent emails in inbox, sent, drafts, or archive (received Gmail mail that is not in its inbox). Reading received mail marks session externally exposed.',
         riskClass: 'read',
         inputSchema: z.object({
-          folder: z.enum(['inbox', 'sent', 'drafts']).optional(),
+          folder: z.enum(EMAIL_FOLDERS).optional(),
           limit: z.number().int().min(1).max(50).optional(),
         }),
         activityLabel: (input) => `Listing ${(input as { folder?: string }).folder ?? 'all'} emails`,

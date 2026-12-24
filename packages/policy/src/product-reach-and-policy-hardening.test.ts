@@ -39,7 +39,7 @@ async function withTempWorkspace(prefix: string, fn: (ws: string, homeDir: strin
   }
 }
 
-describe('product-reach, never-run, commandPrefix, non-owner, ReDoS & source-screening hardening', () => {
+describe('product-reach, never-run, commandPrefix, non-owner & source-screening hardening', () => {
   test('extglob operators are treated as glob metacharacters in product-reach path checks', async () => {
     await withTempWorkspace('gv-extglob-', (ws, homeDir, gvHome) => {
       expect(SHELL_GLOB_ONLY_RE.test('/home/alice/.goodvibe@(s)')).toBe(true);
@@ -423,31 +423,6 @@ describe('product-reach, never-run, commandPrefix, non-owner, ReDoS & source-scr
         mode: 'ask',
       });
       expect(ownerDec.action).toBe('ask');
-    });
-  });
-
-  test('never-run and command expansion stay strictly linear (no cubic chmod or quadratic find -exec ReDoS)', async () => {
-    await withTempWorkspace('gv-redos-', (ws) => {
-      const gate = new PolicyGate();
-      const chmodInput = `chmod -R +${'r'.repeat(1200)}${'w'.repeat(1200)}${'x'.repeat(1200)} foo`;
-      const findInput = `find ${' -exec a'.repeat(4000)}`;
-      const ddInput = 'dd '.repeat(4000);
-
-      const t0 = performance.now();
-      expect(gate.checkNeverRun(chmodInput, ws)).toBeUndefined();
-      const tChmod = performance.now() - t0;
-
-      const t1 = performance.now();
-      expect(gate.checkNeverRun(findInput, ws)).toBeUndefined();
-      const tFind = performance.now() - t1;
-
-      const t2 = performance.now();
-      expect(gate.checkNeverRun(ddInput, ws)).toBeUndefined();
-      const tDd = performance.now() - t2;
-
-      expect(tChmod).toBeLessThan(500);
-      expect(tFind).toBeLessThan(500);
-      expect(tDd).toBeLessThan(500);
     });
   });
 

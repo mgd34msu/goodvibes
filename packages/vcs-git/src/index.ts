@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
@@ -22,6 +22,7 @@ import {
   parseStrictGitPointerPath,
   type RepositoryFilters,
 } from './hardening.ts';
+import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
 import { createNestedRepositoryLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 export { buildHardenedGitArgs, buildHardenedGitEnv, GitHardeningError };
 export * from './handoff-bundle.ts';
@@ -787,8 +788,10 @@ export async function getGitStatus(cwd: string, containment?: VcsContainmentOpti
       deletions: counts.del,
     });
   }
+  // Before the first commit only the name of the branch is there.
+  const branchName = branchRes.ok ? branchRes : await git(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD'], c);
   return {
-    branch: branchRes.ok ? branchRes.stdout.trim() : 'detached',
+    branch: branchName.ok ? branchName.stdout.trim() : 'detached',
     headSha: headRes.ok ? headRes.stdout.trim() : '',
     dirty: files.length > 0,
     files,
@@ -1086,6 +1089,28 @@ function assertSafeGitRef(ref: string, label: string): string {
   return trimmed;
 }
 
+const DIFF_ARGS = [
+  '--literal-pathspecs', 'diff', '--relative', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all',
+  '--submodule=short', '--src-prefix=a/', '--dst-prefix=b/',
+] as const;
+const DIFF_MODE_ARGS = { head: ['HEAD'], unstaged: [], staged: ['--cached'] } as const;
+
+/** The changes in `cwd` while there is no commit yet to compare with: every file is new, also one that Git was not told of. */
+async function diffBeforeFirstCommit(cwd: string, pathArgs: readonly string[], c: VcsContainmentOptions): ReturnType<typeof git> {
+  const nothing = await git(cwd, ['hash-object', '-t', 'tree', '/dev/null'], c);
+  if (!nothing.ok) return nothing;
+  const tmpDir = await createTempCheckpointIndexDir(cwd, c);
+  try {
+    const indexOpts: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(tmpDir, 'index') }, extraRwBinds: [tmpDir] };
+    const { gitDir } = discoverRepoLayout(cwd);
+    if (gitDir && existsSync(join(gitDir, 'index'))) copyFileSync(join(gitDir, 'index'), join(tmpDir, 'index'));
+    await git(cwd, ['add', '--intent-to-add', '--ignore-errors', '--', '.'], indexOpts);
+    return await git(cwd, [...DIFF_ARGS, nothing.stdout.trim(), ...pathArgs], { ...indexOpts, maxOutputBytes: DIFF_MAX_OUTPUT_BYTES });
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 /** The changes in `cwd`, with paths from there. Changes elsewhere in the repository are not part of it. */
 export async function getGitDiff(
   cwd: string,
@@ -1094,7 +1119,7 @@ export async function getGitDiff(
   refs?: { readonly baseRef?: string | undefined; readonly targetRef?: string | undefined } & VcsContainmentOptions,
 ): Promise<string> {
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
-  const args = ['--literal-pathspecs', 'diff', '--relative', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--src-prefix=a/', '--dst-prefix=b/'];
+  const args: string[] = [...DIFF_ARGS];
   if (refs?.baseRef && refs?.targetRef) {
     const base = assertSafeGitRef(refs.baseRef, 'baseRef');
     const target = assertSafeGitRef(refs.targetRef, 'targetRef');
@@ -1104,16 +1129,17 @@ export async function getGitDiff(
     throw new Error('git diff requires baseRef when targetRef is specified');
   } else if (refs?.baseRef) {
     args.push(assertSafeGitRef(refs.baseRef, 'baseRef'));
-  } else if (mode === 'staged') {
-    args.push('--cached');
-  } else if (mode === 'head') {
-    args.push('HEAD');
+  } else {
+    args.push(...DIFF_MODE_ARGS[mode]);
   }
-  if (filePath !== undefined && filePath !== '') {
-    const safePath = assertSafeGitPathspec(resolve(safeCwd), filePath, 'filePath', true);
-    args.push('--', safePath);
+  const pathArgs = filePath !== undefined && filePath !== ''
+    ? ['--', assertSafeGitPathspec(resolve(safeCwd), filePath, 'filePath', true)]
+    : [];
+  const c = pickContainment(refs);
+  let res = await git(safeCwd, [...args, ...pathArgs], { ...c, maxOutputBytes: DIFF_MAX_OUTPUT_BYTES });
+  if (!res.ok && mode === 'head' && !refs?.baseRef && !(await git(safeCwd, ['rev-parse', '--verify', '-q', 'HEAD'], c)).ok) {
+    res = await diffBeforeFirstCommit(safeCwd, pathArgs, c);
   }
-  const res = await git(safeCwd, args, { ...pickContainment(refs), maxOutputBytes: DIFF_MAX_OUTPUT_BYTES });
   if (!res.ok) {
     throw new Error(`git diff failed (exit ${res.exitCode}): ${res.stderr.trim() || res.stdout.trim()}`);
   }
@@ -2587,7 +2613,7 @@ export async function unstageFiles(cwd: string, paths: readonly string[], contai
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const absRoot = resolve(safeCwd);
   const safePaths = paths.map((p) => assertSafeGitPathspec(absRoot, p, 'git path', true));
-  const res = await git(safeCwd, ['--literal-pathspecs', 'reset', 'HEAD', '--', ...safePaths], pickContainment(containment));
+  const res = await git(safeCwd, ['--literal-pathspecs', 'reset', '--', ...safePaths], pickContainment(containment));
   if (!res.ok) throw new Error(`git reset failed: ${res.stderr}`);
 }
 
@@ -2679,36 +2705,25 @@ export async function revertFileChanges(cwd: string, filePath: string, containme
         renameSync(kept, file);
         isKept = false;
       }
-      throw new Error(`Revert failed: ${res.stderr}`);
+      throw new Error(`Revert failed: ${/invalid reference: HEAD/.test(res.stderr) ? 'there is no commit yet to go back to.' : res.stderr}`);
     }
   } finally {
     if (kept !== undefined && isKept) rmSync(kept, { force: true });
   }
 }
 
-function assertSafeRelativePatchPath(rawPath: string): string {
-  // Reject TAB (\t) and all ASCII control characters BEFORE trimming, because `git apply`
-  // treats TAB as the filename/timestamp delimiter in unified diff headers.
-  if (/[\x00-\x1f\x7f]/.test(rawPath)) {
-    throw new Error(`Unsafe hunk patch target path: "${rawPath}"`);
+function assertSafeRelativePatchPath({ path, exact }: PatchName): string {
+  // Without a mark where the name ends, `git apply` could take a tab, a space at the end or a quote for something else.
+  const isUnclear = !exact && (/[\x00-\x1f\x7f"]/.test(path) || path !== path.trim());
+  if (isUnclear || /[\0\r\n\\]/.test(path)) {
+    throw new Error(`Unsafe hunk patch target path: "${path}"`);
   }
-  const clean = rawPath.trim();
-  if (
-    !clean
-    || rawPath !== clean
-    || clean.startsWith('/')
-    || clean.includes('"')
-    || clean.includes('\\')
-  ) {
-    throw new Error(`Unsafe hunk patch target path: "${rawPath}"`);
-  }
-  const segments = clean.split('/');
-  for (const seg of segments) {
+  for (const seg of path.split('/')) {
     if (!seg || seg === '.' || seg === '..' || isDotGitSegmentAlias(seg)) {
-      throw new Error(`Unsafe hunk patch target path: "${clean}"`);
+      throw new Error(`Unsafe hunk patch target path: "${path}"`);
     }
   }
-  return clean;
+  return path;
 }
 
 async function applyValidatedSingleHunk(
@@ -2716,10 +2731,12 @@ async function applyValidatedSingleHunk(
   patch: string,
   applyArgs: readonly string[],
   actionLabel: string,
+  shownIn: readonly (keyof typeof DIFF_MODE_ARGS)[],
   containment?: VcsContainmentOptions,
 ): Promise<void> {
   const c = pickContainment(containment);
-  const normalized = patch.replace(/\r\n/g, '\n');
+  // A header with a Windows line end means that all of the patch was turned into such lines. Otherwise they are the file's own.
+  const normalized = /^[^\n]*\r\n/.test(patch) ? patch.replace(/\r\n/g, '\n') : patch;
   if (!normalized.trim() || normalized.length > 512 * 1024) {
     throw new Error('Invalid hunk patch size');
   }
@@ -2730,23 +2747,20 @@ async function applyValidatedSingleHunk(
   if (rawLines[idx]?.startsWith('diff --git ')) idx += 1;
   if (rawLines[idx]?.startsWith('index ')) idx += 1;
 
-  const oldLine = rawLines[idx] ?? '';
-  const newLine = rawLines[idx + 1] ?? '';
-  const hunkLine = rawLines[idx + 2] ?? '';
-  const oldMatch = /^--- (?:a\/(.+)|(\/dev\/null))$/.exec(oldLine);
-  const newMatch = /^\+\+\+ (?:b\/(.+)|(\/dev\/null))$/.exec(newLine);
-  if (!oldMatch || !newMatch) {
+  const oldName = readPatchName(rawLines[idx] ?? '', '--- a/');
+  const newName = readPatchName(rawLines[idx + 1] ?? '', '+++ b/');
+  const place = HUNK_PLACE.exec(rawLines[idx + 2] ?? '')?.[0];
+  if (oldName === undefined || newName === undefined) {
     throw new Error('Hunk patch must begin with valid --- / +++ single-file headers');
   }
-  const oldPath = oldMatch[1] ? assertSafeRelativePatchPath(oldMatch[1]) : null;
-  const newPath = newMatch[1] ? assertSafeRelativePatchPath(newMatch[1]) : null;
-  if (!oldPath && !newPath) {
+  const oldPath = oldName && assertSafeRelativePatchPath(oldName);
+  const newPath = newName && assertSafeRelativePatchPath(newName);
+  // A renamed file is there under its new name only, so that is where a change in it goes.
+  const path = newPath ?? oldPath;
+  if (path === null) {
     throw new Error('Hunk patch cannot have /dev/null for both old and new paths');
   }
-  if (oldPath && newPath && oldPath !== newPath) {
-    throw new Error('Hunk patch old and new paths must match');
-  }
-  if (!/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(hunkLine)) {
+  if (!place) {
     throw new Error('Hunk patch must contain a valid @@ unified hunk header');
   }
   const bodyLines = rawLines.slice(idx + 3);
@@ -2760,9 +2774,8 @@ async function applyValidatedSingleHunk(
     }
   }
 
-  const canonicalOldLine = oldPath !== null ? `--- a/${oldPath}` : '--- /dev/null';
-  const canonicalNewLine = newPath !== null ? `+++ b/${newPath}` : '+++ /dev/null';
-  const canonicalPatch = `${[canonicalOldLine, canonicalNewLine, hunkLine, ...bodyLines].join('\n')}\n`;
+  const canonicalOldLine = oldPath !== null ? `--- ${writePatchName(`a/${path}`)}` : '--- /dev/null';
+  const canonicalNewLine = newPath !== null ? `+++ ${writePatchName(`b/${path}`)}` : '+++ /dev/null';
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const gitDirRes = await git(safeCwd, ['rev-parse', '--git-dir'], c);
   if (!gitDirRes.ok || gitDirRes.truncated) {
@@ -2774,9 +2787,29 @@ async function applyValidatedSingleHunk(
   if (gitDirSt.isSymbolicLink() || !gitDirSt.isDirectory()) {
     throw new Error(`Invalid git directory: "${gitDir}"`);
   }
+  if (oldPath === null && !applyArgs.includes('--cached')
+    && !(await git(safeCwd, ['--literal-pathspecs', 'ls-files', '--error-unmatch', '--', path], c)).ok) {
+    throw new Error(`${actionLabel} failed: "${path}" is a new file that Git has no copy of. Delete it yourself if you do not want it.`);
+  }
   const patchPath = join(gitDir, `gv-hunk-${randomUUID()}.patch`);
-  writeFileSync(patchPath, canonicalPatch, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  let body: Buffer = Buffer.from(bodyLines.join('\n'), 'utf8');
+  writeFileSync(patchPath, '', { mode: 0o600, flag: 'wx' });
   try {
+    if (bodyLines.some((line) => line.includes('\ufffd'))) {
+      // Text in another encoding than UTF-8 comes back damaged, so the bytes are taken from Git once more.
+      let found: Buffer | undefined;
+      for (const mode of shownIn) {
+        const paths = oldPath !== null && oldPath !== path ? [oldPath, path] : [path];
+        const shown = await git(safeCwd, [...DIFF_ARGS, `--output=${patchPath}`, ...DIFF_MODE_ARGS[mode], '--', ...paths], { ...c, extraRwBinds: [gitDir] });
+        found = shown.ok ? findHunkBytes(readFileSync(patchPath), place, bodyLines) : undefined;
+        if (found) break;
+      }
+      if (!found) throw new Error(`${actionLabel} failed: this change is not there any more. Refresh and pick it again.`);
+      body = found;
+    }
+    writeFileSync(patchPath, Buffer.concat([
+      Buffer.from(`${canonicalOldLine}\n${canonicalNewLine}\n${place}\n`, 'utf8'), body, Buffer.from('\n'),
+    ]));
     const res = await git(safeCwd, ['apply', ...applyArgs, '--whitespace=nowarn', '--', patchPath], { ...c, extraRwBinds: [gitDir] });
     if (!res.ok) throw new Error(`${actionLabel} failed: ${res.stderr || res.stdout}`);
   } finally {
@@ -2785,15 +2818,15 @@ async function applyValidatedSingleHunk(
 }
 
 export async function revertHunkChanges(cwd: string, patch: string, containment?: VcsContainmentOptions): Promise<void> {
-  await applyValidatedSingleHunk(cwd, patch, ['--reverse'], 'Hunk revert', containment);
+  await applyValidatedSingleHunk(cwd, patch, ['--reverse'], 'Hunk revert', ['unstaged', 'head'], containment);
 }
 
 export async function stageHunkChanges(cwd: string, patch: string, containment?: VcsContainmentOptions): Promise<void> {
-  await applyValidatedSingleHunk(cwd, patch, ['--cached'], 'Hunk stage', containment);
+  await applyValidatedSingleHunk(cwd, patch, ['--cached'], 'Hunk stage', ['unstaged', 'head'], containment);
 }
 
 export async function unstageHunkChanges(cwd: string, patch: string, containment?: VcsContainmentOptions): Promise<void> {
-  await applyValidatedSingleHunk(cwd, patch, ['--cached', '--reverse'], 'Hunk unstage', containment);
+  await applyValidatedSingleHunk(cwd, patch, ['--cached', '--reverse'], 'Hunk unstage', ['staged', 'head'], containment);
 }
 
 /**

@@ -446,6 +446,35 @@ describe('vcs-git', () => {
     }
   });
 
+  test('staging or reverting one change keeps line ends and encoding, and never deletes the only copy of a new file', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-bytes-'));
+    const run = (...args: string[]): Promise<{ readonly stdout: string }> => runContained(['git', ...args], { cwd: dir, workspaceRoot: dir });
+    const file = join(dir, 'café notes.txt');
+    try {
+      await run('init', '-b', 'main');
+      await run('config', 'user.email', 'test@goodvibes.local');
+      await run('config', 'user.name', 'GoodVibes Test');
+      const before = Buffer.from('caf\xe9\r\nx\r\n', 'latin1');
+      const after = Buffer.from('caf\xe9\r\ny\xfc\r\n', 'latin1');
+      writeFileSync(file, before);
+      const asNew = await getGitDiff(dir);
+      expect(asNew).toContain('+x');
+      await expect(revertHunkChanges(dir, asNew.slice(asNew.indexOf('--- ')))).rejects.toThrow(/no copy/);
+      expect(readFileSync(file).equals(before)).toBe(true);
+
+      await run('add', '-A');
+      await run('commit', '-m', 'init');
+      writeFileSync(file, after);
+      const change = await getGitDiff(dir, undefined, 'unstaged');
+      await stageHunkChanges(dir, change);
+      expect(await getGitDiff(dir, undefined, 'unstaged')).toBe('');
+      await revertHunkChanges(dir, change);
+      expect(readFileSync(file).equals(before)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('a rewind never deletes repositories or linked worktrees inside the project, and names them', async () => {
     const root = mkdtempSync(join(tmpdir(), 'gv-git-cp-nested-'));
     const repo = join(root, 'repo');

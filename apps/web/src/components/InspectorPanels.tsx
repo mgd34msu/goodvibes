@@ -118,6 +118,8 @@ async function fetchPluginPanels(reqClient: GoodVibesClient): Promise<readonly P
 
 interface GitStatusView {
   readonly branch: string;
+  /** Empty before the first commit. */
+  readonly headSha?: string;
   readonly dirty: boolean;
   readonly totalAdditions: number;
   readonly totalDeletions: number;
@@ -1389,7 +1391,9 @@ export function InspectorPanels(props: {
                 parsedDiffFiles.map((file) => {
                   const fileSt = gitStatus?.files.find((f) => f.path === file.path);
                   const isStaged = Boolean(fileSt && fileSt.indexStatus && fileSt.indexStatus !== ' ' && fileSt.indexStatus !== '?');
-                  const isUnstaged = Boolean(fileSt && fileSt.worktreeStatus && fileSt.worktreeStatus !== ' ');
+                  // Git names a new folder instead of the files in it.
+                  const isNew = fileSt ? fileSt.worktreeStatus === '?' : gitStatus?.headSha === '';
+                  const isUnstaged = Boolean(fileSt && fileSt.worktreeStatus && fileSt.worktreeStatus !== ' ' && !isNew);
                   return (
                     <DiffFileCard
                       key={file.path}
@@ -1398,6 +1402,7 @@ export function InspectorPanels(props: {
                       diffMode={diffMode}
                       isStaged={isStaged}
                       isUnstaged={isUnstaged}
+                      isNew={isNew}
                       hasSendToChat={Boolean(onSendToChat)}
                       workspaceRoot={activeCwd}
                       onNotify={onNotify}

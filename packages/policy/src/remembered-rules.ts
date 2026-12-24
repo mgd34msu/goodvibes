@@ -551,7 +551,7 @@ export function matchRulesFromList<
     if (rule.scope === 'workspace' && !ruleMatchesRequestWorkspace(rule.workspaceRoot, rule.action)) continue;
     if (rule.scope === 'session' && rule.sessionId !== req.sessionId) continue;
     if (rule.action === 'allow') {
-      if (req.rawCommandUnverifiable || hasMalformedRawInputCommands(req.rawInput)) continue;
+      if (req.rawCommandUnverifiable || hasMalformedRawInputCommands(req.rawInput, req.toolName)) continue;
       if (rule.scope === 'workspace' && rule.workspaceRoot) {
         const { lex: wsLex, real: wsReal } = canonicalizeWorkspaceRoot(rule.workspaceRoot);
         const rawExtracted = extractRawInputPaths(req.rawInput);

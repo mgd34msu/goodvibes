@@ -137,6 +137,8 @@ export function detectUnverifiableCommand(
   const req = typeof toolNameOrReq === 'string'
     ? { toolName: toolNameOrReq, command: commandArg, rawInput: rawInputArg }
     : toolNameOrReq;
+  // The arguments of an MCP server's tool are its own. A command in them is still read and judged as one.
+  if (req.toolName.startsWith('mcp:')) return undefined;
   const isShellLike =
     req.riskClass === 'exec'
     || req.kind === 'command'

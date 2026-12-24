@@ -150,7 +150,7 @@ function fileWords(req: PolicyRequest, paths: readonly string[]): string {
 
 /** Exactly what this request does, as something a later request can be compared with. */
 export function sameThing(req: PolicyRequest, deletes: readonly string[]): KeptAnswer {
-  if (req.rawCommandUnverifiable || hasMalformedRawInputCommands(req.rawInput)) {
+  if (req.rawCommandUnverifiable || hasMalformedRawInputCommands(req.rawInput, req.toolName)) {
     return {
       matchKey: matchKeyOf('call', [req.command ?? null, req.rawInput ?? null, req.summary]),
       covers: 'exactly this call',

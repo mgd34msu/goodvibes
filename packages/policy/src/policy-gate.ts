@@ -588,7 +588,7 @@ export class PolicyGate {
       } else if (
         action === 'allow' && !rule.commandPrefix && !rule.pathPrefix
         && (req.riskClass === 'network' || req.riskClass === 'admin')
-        && commandsOf(req).length === 0 && !hasMalformedRawInputCommands(req.rawInput)
+        && commandsOf(req).length === 0 && !hasMalformedRawInputCommands(req.rawInput, req.toolName)
       ) {
         return rule;
       }

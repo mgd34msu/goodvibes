@@ -1440,13 +1440,13 @@ export function reachesProductPastGate(
   const localHostNames = resolveLocalHostNames();
 
   // Fail closed on malformed `rawInput.commands[]` entries or dangerous `rawInput.env` overrides.
-  if (hasMalformedRawInputCommands(input.rawInput)) {
+  if (hasMalformedRawInputCommands(input.rawInput, input.toolName)) {
     return {
       reachesProduct: true,
       reason: 'Malformed entry in rawInput.commands[] cannot be verified clear of GoodVibes state.',
     };
   }
-  const envHit = checkRawInputEnv(input.rawInput, cmdBaseDirs, gvHomes, homeDir);
+  const envHit = checkRawInputEnv(input.rawInput, cmdBaseDirs, gvHomes, homeDir, baseToolName);
   if (envHit) return envHit;
 
   // Collect explicit base directories from rawInput (`path`, `directory`, `dir`, `root`, `basePath`, etc.)

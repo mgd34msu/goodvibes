@@ -650,9 +650,10 @@ export function hasDisallowedNestedContainer(obj: Readonly<Record<string, unknow
 /**
  * Validate whether `rawInput` (or its nested `metadata`/`subject` containers) carries any malformed
  * `commands[]` entry (non-string elements, invalid `cmd_base64`, orphan `args`, nested `commands`/command-bearing `metadata`/`subject`, or unsupported object shapes).
+ * The arguments of an MCP server's tool are its own: one that is only called `commands` is no broken command.
  */
-export function hasMalformedRawInputCommands(rawInput?: Readonly<Record<string, unknown>>): boolean {
-  if (!rawInput) return false;
+export function hasMalformedRawInputCommands(rawInput: Readonly<Record<string, unknown>> | undefined, toolName: string): boolean {
+  if (!rawInput || toolName.startsWith('mcp:')) return false;
   const checkEntryObj = (entry: Readonly<Record<string, unknown>>): boolean => {
     let hasBase = false;
     let hasAnyCmd = false;

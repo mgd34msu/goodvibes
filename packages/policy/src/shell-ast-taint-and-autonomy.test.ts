@@ -4519,7 +4519,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         { commands: [{ command: 'echo ok', subject: { cmd: 'rm -rf /' } }] },
         { commands: [{ command: 'echo ok', metadata: 'not-a-plain-object' }] },
       ]) {
-        expect(hasMalformedRawInputCommands(nestedBad)).toBe(true);
+        expect(hasMalformedRawInputCommands(nestedBad, 'exec')).toBe(true);
         expect(reachesProductPastGate({ toolName: 'exec', workspaceRoot: ws, rawInput: nestedBad }).reachesProduct).toBe(true);
       }
 

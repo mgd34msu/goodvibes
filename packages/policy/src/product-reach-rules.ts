@@ -79,6 +79,7 @@ import {
   TAR_OTHER_SHORT_VALUE_FLAGS,
   TAR_OTHER_SHORT_VALUE_FLAGS_FOR_F,
   type ProductReachResult,
+  extractCommandCandidatesFromRawInput,
   maskOwnWorktree,
 } from './product-reach-paths.ts';
 
@@ -791,17 +792,48 @@ export function checkRawInputEnvObject(
   return null;
 }
 
+/** GoodVibes' own tools that start a process. */
+const COMMAND_TOOL_NAMES: ReadonlySet<string> = new Set(['exec', 'bg_exec']);
+
+/** An `environment` setting such as "production", checked like any other argument. */
+function checkPlainEnvironmentSetting(
+  value: unknown,
+  label: string,
+  cmdBaseDirs: readonly string[],
+  gvHomes: readonly string[],
+  homeDir: string,
+): ProductReachResult | null {
+  const texts: readonly unknown[] = Array.isArray(value) ? value : [value];
+  for (const text of texts) {
+    if (typeof text !== 'string') continue;
+    if (
+      PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(text, gvHomes))
+      || GOODVIBES_HOME_VAR_RE.test(text)
+      || cmdBaseDirs.some((baseDir) => shellPathCandidateReachesHomes(text, baseDir, gvHomes, homeDir, false))
+    ) {
+      return { reachesProduct: true, reason: `"${label}" references GoodVibes state.` };
+    }
+  }
+  return null;
+}
+
 export function checkRawInputEnv(
   rawInput: Readonly<Record<string, unknown>> | undefined,
   cmdBaseDirs: readonly string[],
   gvHomes: readonly string[],
   homeDir: string,
+  toolName: string,
 ): ProductReachResult | null {
   if (!rawInput) return null;
+  // Only something that starts a process has an environment; elsewhere the name is an ordinary argument.
+  const startsSomething = COMMAND_TOOL_NAMES.has(toolName) || extractCommandCandidatesFromRawInput(rawInput).length > 0;
   const inspectContainer = (obj: Readonly<Record<string, unknown>>, labelPrefix: string): ProductReachResult | null => {
     for (const envKey of ['env', 'environment'] as const) {
       if (envKey in obj && obj[envKey] !== undefined) {
-        const hit = checkRawInputEnvObject(obj[envKey], `${labelPrefix}${envKey}`, cmdBaseDirs, gvHomes, homeDir);
+        const label = `${labelPrefix}${envKey}`;
+        const hit = startsSomething || isPlainRecord(obj[envKey])
+          ? checkRawInputEnvObject(obj[envKey], label, cmdBaseDirs, gvHomes, homeDir)
+          : checkPlainEnvironmentSetting(obj[envKey], label, cmdBaseDirs, gvHomes, homeDir);
         if (hit) return hit;
       }
     }

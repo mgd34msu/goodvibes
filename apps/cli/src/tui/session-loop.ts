@@ -45,6 +45,7 @@ import {
   openPluginsWorkspaceModal,
   refreshPluginCommandsLive,
 } from './modal-keys/plugins-panels.ts';
+import { followAccountCodes } from './modal-keys/channel-account-code.ts';
 import {
   filterProviderModalEntries,
   resolveModelWorkspaceView,
@@ -1540,6 +1541,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         selectedIndex: 0,
       };
       renderNow();
+      followAccountCodes(tui, { renderNow }, tui.activeWorkspaceModal);
       return;
     }
 

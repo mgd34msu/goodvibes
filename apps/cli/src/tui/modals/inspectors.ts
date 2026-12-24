@@ -377,6 +377,8 @@ export interface ResourceInspectorItem {
   readonly desc?: string | undefined;
   readonly right?: string | undefined;
   readonly status?: 'ok' | 'off' | 'warn' | undefined;
+  /** A channel's one-time code while it waits to be sent. */
+  readonly accountCode?: string | undefined;
   readonly detailLines: readonly string[];
 }
 

@@ -74,7 +74,7 @@ export type BeadStatus = 'running' | 'ok' | 'warn' | 'error' | 'cancelled' | 'bg
 export type LaneEvent =
   | { readonly kind: 'head'; readonly id: string; readonly label: string }
   | { readonly kind: 'turn'; readonly id: string; readonly label: string; readonly folded?: boolean | undefined }
-  | { readonly kind: 'row'; readonly id: string; readonly lane: string; readonly label: string }
+  | ({ readonly kind: 'row'; readonly id: string; readonly lane: string; readonly label: string } & ProseContent)
   | {
       readonly kind: 'bead';
       readonly id: string;
@@ -92,7 +92,15 @@ export type LaneEvent =
   | { readonly kind: 'spawn'; readonly id: string; readonly parent: string; readonly lane: string; readonly label: string; readonly agentId?: string | undefined; readonly hostNodeId?: string | undefined }
   | { readonly kind: 'folded'; readonly id: string; readonly lane: string; readonly child: string; readonly label: string; readonly agentId?: string | undefined; readonly hostNodeId?: string | undefined }
   | { readonly kind: 'merge'; readonly id: string; readonly lane: string; readonly label?: string | undefined }
-  | { readonly kind: 'answer'; readonly id: string; readonly label: string };
+  | ({ readonly kind: 'answer'; readonly id: string; readonly label: string } & ProseContent);
+
+/** What the assistant wrote at this point, drawn beside the lanes over as many rows as it needs. */
+interface ProseContent {
+  readonly markdown?: string | undefined;
+  readonly thinking?: string | undefined;
+}
+
+export type ProseEvent = Extract<LaneEvent, { kind: 'row' | 'answer' }>;
 
 export interface GutterCell {
   readonly role: 'vert' | 'horiz' | 'branch' | 'cross' | 'spawn' | 'merge' | 'open' | 'close' | 'bead' | 'folded' | 'turn' | 'space';
@@ -320,6 +328,8 @@ export interface PaintWorkTreeOptions {
   readonly focusedId?: string | undefined;
   readonly glyphMode?: LaneGlyphMode | undefined;
   readonly isLight?: boolean | undefined;
+  /** Transcript rows (`GUTTER_X` chrome columns, then text) for a prose event, wrapped to `width`. */
+  readonly renderProse?: ((ev: ProseEvent, width: number) => readonly Line[]) | undefined;
 }
 
 export interface PaintedWorkTree {
@@ -350,6 +360,14 @@ function glyphForGutterCell(gc: GutterCell, glyphs: LaneGlyphSet, beadStatus?: B
   }
 }
 
+/** A finished call's mark says how it went; a running one keeps its lane's color. */
+const BEAD_COLORS: Partial<Record<BeadStatus, string>> = {
+  ok: '#7ee787',
+  warn: '#e3b341',
+  error: '#ff7b72',
+  cancelled: '#8b949e',
+};
+
 function buildGutterCells(
   gutterRow: GutterRow,
   glyphs: LaneGlyphSet,
@@ -375,7 +393,7 @@ function buildGutterCells(
   for (const gc of gutterRow) {
     out.push({
       char: glyphForGutterCell(gc, glyphs, beadStatus),
-      fg: gc.color,
+      fg: (gc.role === 'bead' && beadStatus ? BEAD_COLORS[beadStatus] : undefined) ?? gc.color,
       bg: '',
       bold: gc.role === 'bead' || gc.role === 'folded' || gc.role === 'turn',
       dim: false,
@@ -404,16 +422,23 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
   const visibleEvents: LaneEvent[] = [];
   const hiddenCountsByHeader = new Map<string, number>();
   let activeFoldedTurnId: string | null = null;
+  // Folding a whole turn hides its work, never its answer.
+  let keepAnswer = false;
   const foldedLanes = new Map<string, string>(); // laneId -> spawnEventId
   for (const ev of options.events) {
     if (ev.kind === 'head' || ev.kind === 'turn') {
       activeFoldedTurnId = null;
-      visibleEvents.push(ev);
       const isTurnFolded = foldedIds.has(ev.id) || (ev.kind === 'turn' && Boolean(ev.folded) && !options.unfoldedIds?.has(ev.id));
-      if (ev.kind === 'turn' && isTurnFolded) {
+      keepAnswer = ev.kind === 'head';
+      visibleEvents.push(ev.kind === 'head' && isTurnFolded ? { kind: 'turn', id: ev.id, label: ev.label, folded: true } : ev);
+      if (isTurnFolded) {
         activeFoldedTurnId = ev.id;
         hiddenCountsByHeader.set(ev.id, 0);
       }
+      continue;
+    }
+    if (activeFoldedTurnId !== null && keepAnswer && ev.kind === 'answer') {
+      visibleEvents.push(ev);
       continue;
     }
     if (activeFoldedTurnId !== null) {
@@ -475,10 +500,36 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
     return row;
   };
 
+  const pushSpacer = (gutter: GutterRow): void => {
+    lines.push(finalizeRow(buildGutterCells(gutter, glyphs, false)));
+  };
+  let spaced = true;
+
   for (let i = 0; i < visibleEvents.length; i += 1) {
     const ev = visibleEvents[i]!;
     const gRow = layout.rows[i]!;
     const cRow = layout.cont[i]!;
+
+    if ((ev.kind === 'row' || ev.kind === 'answer') && options.renderProse && (ev.markdown ?? ev.thinking) !== undefined) {
+      const rows = options.renderProse(ev, width - layout.gutterWidth);
+      if (rows.every((row) => row.every((cell) => cell.char.trim() === ''))) continue;
+      if (!spaced) pushSpacer(layout.cont[i - 1]!);
+      rows.forEach((row, r) => {
+        const cells = [...buildGutterCells(r === 0 ? gRow : cRow, glyphs, false), ...row.slice(GUTTER_X)];
+        // Copying joins wrapped rows by what the first cell says.
+        const { wrapJoin, verbatim } = row[0]!;
+        cells[0] = {
+          ...cells[0]!,
+          ...(wrapJoin !== undefined ? { wrapJoin } : {}),
+          ...(verbatim !== undefined ? { verbatim } : {}),
+        };
+        lines.push(finalizeRow(cells));
+      });
+      spaced = i + 1 < visibleEvents.length;
+      if (spaced) pushSpacer(cRow);
+      continue;
+    }
+    spaced = false;
     const isFocused = options.focusedId === ev.id;
     const isExpanded = expandedIds.has(ev.id);
     const isFolded = foldedIds.has(ev.id) || (ev.kind === 'turn' && Boolean(ev.folded) && !options.unfoldedIds?.has(ev.id));
@@ -497,7 +548,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
 
     if (ev.kind === 'head' || ev.kind === 'turn') {
       blockKind = 'turn';
-      const foldMark = ev.kind === 'turn' ? `${isFolded ? glyphs.foldClosed : glyphs.foldOpen} ` : '';
+      const foldMark = `${ev.kind === 'head' ? glyphs.foldedTurn : isFolded ? glyphs.foldClosed : glyphs.foldOpen} `;
       const safeLabel = sanitizeDisplayText(ev.label);
       titleText = `${foldMark}${safeLabel}`;
       if (isFolded && hiddenCount > 0) rightText = `${hiddenCount} hidden`;

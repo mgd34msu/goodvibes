@@ -8,6 +8,7 @@ import {
   permissionModeToAutonomyLevel,
   REASONING_EFFORTS,
   type ApprovalRecord,
+  type AttachmentRecord,
   type AutonomyLevel,
   type EventEnvelope,
   type PermissionMode,
@@ -95,12 +96,14 @@ import {
   rebuildTranscriptLines,
   resetMidStreamBuffers,
   sanitizeTranscriptAnsi,
+  transcriptTrees,
   type ActiveWorkspaceModal,
   type FullScreenTuiController,
   type FullScreenTuiDeps,
   type RpcModelCatalogResponse,
   type TuiSessionActions,
 } from './tui-state.ts';
+import { invalidateTreeProse } from './turn-tree.ts';
 
 export type { FullScreenTuiController, FullScreenTuiDeps, WorkspaceModalKind };
 export { readSafeSavedBookmarkFile, sanitizeTranscriptAnsi };
@@ -116,6 +119,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   // Re-render markdown blocks whenever async `web-tree-sitter` WASM finishes parsing!
   const unsubSyntax = tui.syntaxHighlighter.onReady(() => {
     rebuildTranscriptLines(tui);
+    invalidateTreeProse(transcriptTrees(tui));
     renderNow();
   });
 
@@ -1837,8 +1841,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.kbSelCursor = null;
       tui.transcriptBlocks.length = 0;
       tui.transcriptLines.length = 0;
-      tui.workTreeEvents.length = 0;
-      tui.workTreeEventsVersion += 1;
+      tui.activeTree = null;
       tui.thinkingPartialLine = '';
       tui.turnHadAnyStreamedDelta = false;
       tui.turnActive = false;
@@ -2206,7 +2209,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     renderNow();
   };
 
-  const submitPromptText = (rawText: string): void => {
+  const submitPromptText = (rawText: string, images: readonly AttachmentRecord[] = []): void => {
     const trimmed = rawText.trim();
     if (tui.pendingPluginPrompts.length > 0) {
       const activePrompt = tui.pendingPluginPrompts[0]!;
@@ -2282,7 +2285,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     renderNow();
     tui.lineChain = tui.lineChain
-      .then(() => deps.executeLine(trimmed, ioHooks))
+      .then(() => deps.executeLine(trimmed, ioHooks, images))
       .catch((err) => {
         appendTextToTranscript(tui, `Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
         renderNow();
@@ -2291,8 +2294,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const submitComposer = (): void => {
     const expanded = tui.composer.getExpandedText();
+    const images = tui.composer.getImages();
+    if (images.length > 0 && (tui.pendingPluginPrompts.length > 0 || /^\s*[/!]/.test(expanded))) {
+      setTransientStatus('Images go with a message, not a command or a plugin answer — remove the image or send it as a message');
+      renderNow();
+      return;
+    }
     tui.composer.clear();
-    submitPromptText(expanded);
+    submitPromptText(expanded, images);
   };
 
   const copyActiveSelection = (): boolean => {

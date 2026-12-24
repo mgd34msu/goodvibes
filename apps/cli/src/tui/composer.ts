@@ -1,6 +1,7 @@
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { AttachmentRecord } from '@goodvibes/contracts';
 import { runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { KillRing, wordBoundaryBack, wordBoundaryForward } from './keybindings.ts';
@@ -59,7 +60,12 @@ export interface PasteBlock {
   readonly token: string;
   readonly content: string;
   readonly lineCount: number;
+  /** A pasted image: its token stays in the text and the image is sent beside it. */
+  readonly image?: AttachmentRecord | undefined;
 }
+
+/** Images one message can carry. */
+export const MAX_COMPOSER_IMAGES = 16;
 
 export interface WrappedComposerView {
   readonly lines: string[];
@@ -415,6 +421,38 @@ export class ComposerBuffer {
     this.text = this.text.slice(0, this.cursor) + normalized + this.text.slice(this.cursor);
     this.cursor += normalized.length;
     this.historyIdx = -1;
+  }
+
+  /** Add a pasted image as an `[Image #k]` token at the cursor. */
+  insertImage(mimeType: string, bytes: Uint8Array, now = Date.now()): void {
+    this.killRing.clearYankState();
+    const id = this.nextPasteId++;
+    const token = `[Image #${id}]`;
+    this.pasteBlocks.set(token, {
+      token,
+      content: token,
+      lineCount: 1,
+      image: {
+        id: `image-${id}`,
+        name: `image-${id}.${mimeType.slice('image/'.length)}`,
+        mimeType,
+        sizeBytes: bytes.byteLength,
+        dataBase64: Buffer.from(bytes).toString('base64'),
+      },
+    });
+    this.prunePasteBlocks(token);
+    this.pushUndo(now, false);
+    this.text = this.text.slice(0, this.cursor) + token + this.text.slice(this.cursor);
+    this.cursor += token.length;
+    this.historyIdx = -1;
+  }
+
+  /** The pasted images whose tokens are still in the text, in the order they appear. */
+  getImages(): readonly AttachmentRecord[] {
+    return [...this.pasteBlocks.values()]
+      .flatMap((b) => (b.image && this.text.includes(b.token) ? [{ image: b.image, at: this.text.indexOf(b.token) }] : []))
+      .sort((a, b) => a.at - b.at)
+      .map((e) => e.image);
   }
 
   private prunePasteBlocks(keepToken?: string): void {

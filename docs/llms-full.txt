@@ -385,8 +385,8 @@ goodvibes --standalone       # Isolated ephemeral in-process daemon (no shared s
 
 - **Header**: Single gradient status row showing version, session title, active host, and live daemon connection state.
 - **Bottom-Aligned Transcript**: User prompts render in a tinted accent card; assistant replies stream live with syntax-highlighted code blocks, Mermaid diagrams, inline images, and optional token usage (`display.showUsage`).
-- **On-Demand Work Tree**: Plain chat turns keep the transcript clean with zero duplicate summary boxes. When tools execute or child subagents spawn, a multi-lane git-graph Work Tree renders foldable beads that can be focused with `Alt+Up`.
-- **Borderless Composer & Status Footer**: Multi-line input box with `@file` completion, bracketed paste folding, Autonomy Slider pill (`Shift+Tab`), context usage indicator, active model, and Command Palette hint (`Ctrl+K`).
+- **On-Demand Work Tree**: Plain chat turns keep the transcript clean with zero duplicate summary boxes. When a turn uses tools or spawns subagents, it is drawn as one connected Work Tree in its place in the transcript: a header with the model, tool count and time, the calls and what the assistant wrote between them along a single line, a branch for each subagent, and the answer closing it. It scrolls with the conversation, and its foldable beads can be focused with `Alt+Up`.
+- **Borderless Composer & Status Footer**: Multi-line input box with `@file` completion, text and image paste (`Ctrl+V`), bracketed paste folding, Autonomy Slider pill (`Shift+Tab`), context usage indicator, active model, and Command Palette hint (`Ctrl+K`).
 
 ---
 
@@ -442,6 +442,7 @@ Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json` with conflict 
 | `Alt+Up` | Focus Work Tree beads (`↑/↓` move, `←/→/Enter` fold, `y` copy, `s` save, `b` bookmark, `Esc` exit) |
 | `Alt+E` or `Ctrl+G E` | Open composer draft in `$VISUAL` / `$EDITOR` |
 | `Shift+Enter` or `Ctrl+J` | Insert newline in composer |
+| `Ctrl+V`, `Ctrl+Shift+V` or `Shift+Insert` | Paste text or an image (native sessions send images with the message; Linux needs `wl-clipboard` or `xclip`; over SSH use your terminal's own paste, text only) |
 | `Ctrl+U` / `Ctrl+W` / `Alt+D` / `Alt+K` / `Ctrl+Y` / `Alt+Y` | Emacs Kill Ring editing (kill-to-start, kill-word, kill-line, yank, yank-pop) |
 | `Shift+Arrows` | Keyboard text selection (`y` copy, `Esc` clear) |
 | `?` (empty composer) | Open Keyboard Shortcuts modal |

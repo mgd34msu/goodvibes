@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import type { EventEnvelope, SessionRecord } from '@goodvibes/contracts';
+import type { AttachmentRecord, EventEnvelope, SessionRecord } from '@goodvibes/contracts';
 import {
   composeLayers,
   createEmptyCell,
@@ -694,6 +694,8 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
 
       const stdinSubscribers = new Set<(chunk: string) => void>();
       const stdoutChunks: string[] = [];
+      const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const sent = Promise.withResolvers<[string, readonly AttachmentRecord[] | undefined]>();
       let controller: FullScreenTuiController | undefined;
       const cmds = createBuiltinSlashCommands();
       const slashMap = buildSlashCommandMap(cmds);
@@ -715,7 +717,8 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
         commands: cmds,
         slashMap,
         getEffectiveTheme: (tid, probed) => resolveTuiTheme(tid, {}, dir, probed),
-        executeLine: async () => {},
+        executeLine: async (line, _io, attachments) => sent.resolve([line, attachments]),
+        readClipboard: async () => ({ kind: 'image', mimeType: 'image/png', bytes: png }),
         writeStdout: (ansi) => stdoutChunks.push(ansi),
         getSize: () => ({ cols: 100, rows: 30 }),
         subscribeStdin: (fn) => {
@@ -836,6 +839,32 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
       controller!.feedInput('\x1b[C');
       const wtExpanded = controller!.getLastFrame()!.historyLines.map((l) => l.map((c) => c.char).join('')).join('\n');
       expect(wtExpanded).toContain('line 1');
+      controller!.feedInput('\x1b');
+
+      // 5. A finished turn closes its tree with the reply, and later replies come after it
+      const emit = (seq: number, event: EventEnvelope['event']): void => {
+        for (const fn of listeners) fn({ seq, eventId: `ev-tree-${seq}`, ts: Date.now(), sessionId: 'sess-1', event });
+      };
+      emit(10, { type: 'turn.delta', sessionId: 'sess-1', turnId: 't1', assistantMessageId: 'am-2', delta: 'The file is fine.' });
+      emit(11, { type: 'turn.completed', sessionId: 'sess-1', turnId: 't1', assistantMessageId: 'am-2', content: 'The file is fine.' });
+      emit(12, { type: 'turn.completed', sessionId: 'sess-1', turnId: 't2', assistantMessageId: 'am-3', content: 'A later reply' });
+      const rows = controller!.getLastFrame()!.historyLines.map((l) => l.map((c) => c.char).join('').trimEnd());
+      const rowOf = (text: string): number => rows.findIndex((r) => r.includes(text));
+      expect(rows[rowOf('claude-sonnet-4 · 1 tool')]).toMatch(/^ {3}╭─/);
+      expect(rowOf('Read src/a.ts')).toBeGreaterThan(rowOf('claude-sonnet-4 · 1 tool'));
+      expect(rows[rowOf('The file is fine.')]).toMatch(/^ {3}╰─/);
+      expect(rowOf('A later reply')).toBeGreaterThan(rowOf('The file is fine.'));
+      expect(rows.findLastIndex((r) => r.includes('Read src/a.ts'))).toBeLessThan(rowOf('The file is fine.'));
+
+      // 6. Ctrl+V puts the clipboard's image in the message, and sending carries the image itself
+      controller!.feedInput('\x16');
+      await Promise.resolve();
+      await Promise.resolve();
+      controller!.feedInput(' what is this?');
+      controller!.feedInput('\r');
+      const [line, images] = await sent.promise;
+      expect(line).toBe('[Image #1] what is this?');
+      expect(images?.map((a) => [a.mimeType, a.dataBase64])).toEqual([['image/png', Buffer.from(png).toString('base64')]]);
 
       controller!.exit();
       await sessionPromise;

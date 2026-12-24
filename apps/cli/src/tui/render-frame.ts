@@ -34,10 +34,10 @@ import {
   getCurrentAutonomyLevel,
   getTuiTheme,
   isTurnRunning,
+  layoutTranscript,
   type ActiveWorkspaceModal,
   type TuiSessionState,
 } from './tui-state.ts';
-import { paintWorkTree } from './work-tree.ts';
 
 export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOverlayState | undefined {
   if (s.modal || s.activeWorkspaceModal || s.search.active) return undefined;
@@ -593,49 +593,14 @@ export function renderTuiFrame(s: TuiSessionState): void {
 
   const isLight = isLightTuiTheme(theme);
 
-  // Paint live multi-lane Work Tree ONLY when real tool beads or subagent lanes exist (memoized!)
-  const hasWorkTreeActivity = s.workTreeEvents.some((e) => e.kind === 'bead' || e.kind === 'spawn' || e.kind === 'merge');
-  if (hasWorkTreeActivity) {
-    const focusRevision = s.workTreeFocus.getRevision();
-    const prevKey = s.workTreeCacheKey;
-    let workTreeCacheHit =
-      prevKey !== undefined
-      && prevKey.eventsVersion === s.workTreeEventsVersion
-      && prevKey.cols === cols
-      && prevKey.focusRevision === focusRevision
-      && prevKey.isLight === isLight
-      && prevKey.eventsSnapshot.length === s.workTreeEvents.length;
-    if (workTreeCacheHit && prevKey) {
-      for (let i = 0; i < s.workTreeEvents.length; i += 1) {
-        if (prevKey.eventsSnapshot[i] !== s.workTreeEvents[i]) {
-          workTreeCacheHit = false;
-          break;
-        }
-      }
-    }
-    if (!workTreeCacheHit) {
-      s.cachedWorkTree = paintWorkTree({
-        events: s.workTreeEvents,
-        width: cols,
-        expandedIds: s.workTreeFocus.getExpandedIds(),
-        foldedIds: s.workTreeFocus.getFoldedIds(),
-        unfoldedIds: s.workTreeFocus.getUnfoldedIds(),
-        uncappedIds: s.workTreeFocus.getUncappedIds(),
-        focusedId: s.workTreeFocus.getFocusedId(),
-        isLight,
-      });
-      s.workTreeCacheKey = {
-        eventsVersion: s.workTreeEventsVersion,
-        eventsSnapshot: [...s.workTreeEvents],
-        cols,
-        focusRevision,
-        isLight,
-      };
-    }
-  } else {
-    s.cachedWorkTree = { lines: [], blocks: [] };
-    s.workTreeCacheKey = undefined;
-  }
+  const transcriptRows = layoutTranscript(s, {
+    theme,
+    themeKey: Object.values(theme).join(' '),
+    cols,
+    focus: s.workTreeFocus,
+    syntaxHighlighter: s.syntaxHighlighter,
+    noColor: s.deps.noColor,
+  });
 
   const pendingPreview: string[] = [];
   if (s.thinkingPartialLine) {
@@ -649,8 +614,8 @@ export function renderTuiFrame(s: TuiSessionState): void {
     }
   }
   const displayLines = pendingPreview.length > 0
-    ? [...s.transcriptLines, ...pendingPreview]
-    : s.transcriptLines;
+    ? [...transcriptRows, ...pendingPreview]
+    : transcriptRows;
 
   const effectivePermMode = s.activeModeOverride ?? st.permissionMode;
   const sessionMsgs = st.messagesBySession[s.activeSessionId] ?? [];
@@ -710,7 +675,6 @@ export function renderTuiFrame(s: TuiSessionState): void {
       noColor: s.deps.noColor,
     },
     transcriptLines: displayLines,
-    ...(s.cachedWorkTree.lines.length > 0 ? { workTreeLines: s.cachedWorkTree.lines } : {}),
     composer: s.composer,
     pendingApproval,
     queued,

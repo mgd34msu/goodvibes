@@ -1,16 +1,18 @@
 import {
   AUTONOMY_LEVELS,
+  MAX_ATTACHMENT_BYTES,
   type EventEnvelope,
+  type ToolActivitySummary,
 } from '@goodvibes/contracts';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
 import {
   handlePluginDaemonEvent,
   handlePluginsPanelsMouseHit,
 } from './modal-keys/plugins-panels.ts';
-import { handleTuiSessionControlEvent, handleTuiSecretPromptInput } from './secret-prompt-handler.ts';
+import { handleTuiSessionControlEvent, handleTuiSecretPromptInput, isSecretPromptActive } from './secret-prompt-handler.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
-import { trackPasteFloodGuard } from './composer.ts';
+import { MAX_COMPOSER_IMAGES, trackPasteFloodGuard } from './composer.ts';
 import {
   renderThinkingLine,
   renderTurnFailureLines,
@@ -41,8 +43,7 @@ import {
 } from './modals.ts';
 import { filterPickerItems } from './palette.ts';
 import { getActiveSlashCompletions } from './render-frame.ts';
-import { copyToClipboard, SelectionManager } from './selection-clipboard.ts';
-import { computeSemanticDiff, formatSemanticDiffChip } from './semantic-diff.ts';
+import { copyToClipboard, readClipboard, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
 import { ansiWrap } from './themes.ts';
 import {
   appendMarkdownBlock,
@@ -50,24 +51,60 @@ import {
   appendTextToTranscript,
   clearLaneTools,
   commitStreamedSegment,
+  ensureActiveTree,
+  finishActiveTree,
   formatCopyReceipt,
+  getActiveSession,
   getCurrentAutonomyLevel,
   getTuiTheme,
   hydrateSessionTranscript,
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   persistSessionFolds,
-  pushWorkTreeEvent,
   replaceInlineDataImages,
   resetMidStreamBuffers,
+  scrollToTreeRow,
+  transcriptTrees,
   type TuiSessionActions,
   type TuiSessionState,
 } from './tui-state.ts';
-import type { LaneEvent } from './work-tree.ts';
+import { appendTreeProse, putTreeEvent, toolBead, type TurnTree } from './turn-tree.ts';
 
 const APPROVAL_KEY_GRACE_MS = 600;
 const APPROVAL_SCOPE_CONFIRM_MS = 5_000;
 const APPROVAL_SCOPE_CONFIRM_MIN_DELAY_MS = 250;
+
+/** Paste what the clipboard holds: text goes wherever typing would, an image goes into the message. */
+async function pasteFromClipboard(tui: TuiSessionState, actions: TuiSessionActions): Promise<void> {
+  let content: ClipboardContent;
+  try {
+    content = await (tui.deps.readClipboard?.() ?? readClipboard({ cwd: tui.cwd }));
+  } catch (err) {
+    content = { kind: 'unavailable', reason: `Could not read the clipboard: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  if (tui.closed) return;
+  if (content.kind === 'text') {
+    handleTerminalEvent(tui, actions, { kind: 'paste', text: content.text });
+    return;
+  }
+  const driver = getActiveSession(tui).driverId;
+  if (content.kind === 'empty') {
+    actions.setTransientStatus('The clipboard is empty');
+  } else if (content.kind === 'unavailable') {
+    actions.setTransientStatus(content.reason);
+  } else if (tui.modal || tui.search.active || isSecretPromptActive(tui)) {
+    actions.setTransientStatus('The clipboard holds an image — this field takes text');
+  } else if (driver !== 'native') {
+    actions.setTransientStatus(`${driver} sessions cannot receive images — start a native session to send one`);
+  } else if (content.bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+    actions.setTransientStatus(`That image is too large to send (${Math.ceil(content.bytes.byteLength / 1024 / 1024)} MB, limit ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB)`);
+  } else if (tui.composer.getImages().length >= MAX_COMPOSER_IMAGES) {
+    actions.setTransientStatus(`A message can carry ${MAX_COMPOSER_IMAGES} images`);
+  } else {
+    tui.composer.insertImage(content.mimeType, content.bytes);
+  }
+  actions.renderNow();
+}
 
 export function handleTerminalEvent(
   tui: TuiSessionState,
@@ -618,6 +655,13 @@ export function handleTerminalEvent(
     return;
   }
 
+  // A paste key reads the clipboard here; so does a terminal's own paste that carried no text,
+  // which is what a terminal sends when the clipboard holds an image.
+  if (ev.kind === 'paste' ? ev.text === '' : ev.kind === 'key' && tui.keybindings.isBoundTo(ev, 'composer.paste')) {
+    void pasteFromClipboard(tui, actions);
+    return;
+  }
+
   if (handleTuiSecretPromptInput(tui, actions, ev)) return;
 
   if (ev.kind === 'paste') {
@@ -1051,10 +1095,7 @@ export function handleTerminalEvent(
       actions.renderNow();
       return;
     }
-    if (wtAction.scrollToRow !== undefined) {
-      const baseLines = Math.max(0, (tui.compositor.getLastFrame()?.historyLines.length ?? 0) - tui.cachedWorkTree.lines.length);
-      tui.compositor.scrollToHistoryRow(baseLines + wtAction.scrollToRow);
-    }
+    if (wtAction.scrollToRow !== undefined) scrollToTreeRow(tui, wtAction.scrollToRow);
     if (wtAction.handled) {
       persistSessionFolds(tui, tui.activeSessionId);
       if (wtAction.statusNotice) {
@@ -1075,10 +1116,7 @@ export function handleTerminalEvent(
   if (resolvedAction === 'work-tree.focus') {
     if (tui.cachedWorkTree.blocks.length > 0 && tui.workTreeFocus.enterFocus(tui.cachedWorkTree.blocks)) {
       const focusedBlk = tui.cachedWorkTree.blocks.find((b) => b.id === tui.workTreeFocus.getFocusedId());
-      if (focusedBlk) {
-        const baseLines = Math.max(0, (tui.compositor.getLastFrame()?.historyLines.length ?? 0) - tui.cachedWorkTree.lines.length);
-        tui.compositor.scrollToHistoryRow(baseLines + focusedBlk.startRow);
-      }
+      if (focusedBlk) scrollToTreeRow(tui, focusedBlk.startRow);
       actions.setTransientStatus(`Work Tree focus (${tui.workTreeFocus.getFocusedId() ?? ''}) — ↑/↓ nav · ←/→/Enter fold · y copy · s save · b bookmark · Esc exit`);
       actions.renderNow();
       return;
@@ -1358,6 +1396,34 @@ export function handleTerminalEvent(
   }
 }
 
+function recordToolCall(tui: TuiSessionState, tree: TurnTree, lane: string, tool: ToolActivitySummary): void {
+  const detail = replaceInlineDataImages(tool.detail ?? tool.error ?? '', tool.label);
+  putTreeEvent(tree, toolBead({ ...tool, detail }, lane));
+  // A call can arrive already refused or failed; no result follows it.
+  if (tool.status !== 'running') return;
+  tui.activeTools.set(tool.callId, { toolName: tool.toolName, label: tool.label, lane, startedAt: tool.startedAt });
+}
+
+function recordToolResult(
+  tui: TuiSessionState,
+  tree: TurnTree,
+  lane: string,
+  result: Extract<EventEnvelope['event'], { type: 'turn.tool_result' }>,
+): void {
+  const call = tui.activeTools.get(result.callId);
+  tui.activeTools.delete(result.callId);
+  const label = call?.label ?? result.callId;
+  putTreeEvent(tree, toolBead({
+    callId: result.callId,
+    toolName: call?.toolName ?? result.callId,
+    label,
+    status: result.status,
+    detail: replaceInlineDataImages(result.detail ?? result.error ?? '', label),
+    startedAt: call?.startedAt ?? result.finishedAt,
+    ...(call ? { finishedAt: result.finishedAt } : {}),
+  }, call?.lane ?? lane));
+}
+
 export function handleDaemonEvent(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -1386,8 +1452,9 @@ export function handleDaemonEvent(
     const parentLaneInfo = !isDirectChild ? tui.childSessionLanes.get(parentId) : undefined;
     if (isDirectChild || parentLaneInfo) {
       const childId = env.event.session.id;
-      tui.childSessionLanes.set(childId, { lane: childId, title: env.event.session.title });
-      pushWorkTreeEvent(tui, {
+      const tree = parentLaneInfo?.tree ?? ensureActiveTree(tui, childId);
+      tui.childSessionLanes.set(childId, { lane: childId, title: env.event.session.title, tree });
+      putTreeEvent(tree, {
         kind: 'spawn',
         id: `spawn:${childId}`,
         parent: parentLaneInfo ? parentLaneInfo.lane : 'spine',
@@ -1404,52 +1471,20 @@ export function handleDaemonEvent(
   const childLane = env.sessionId && env.sessionId !== tui.activeSessionId ? tui.childSessionLanes.get(env.sessionId) : undefined;
   if (childLane) {
     if (env.event.type === 'turn.tool_call') {
-      const arg = env.event.tool.label !== env.event.tool.toolName ? env.event.tool.label : '';
-      const beadIdx = pushWorkTreeEvent(tui, {
-        kind: 'bead',
-        id: `tool:${env.event.tool.callId}`,
-        lane: childLane.lane,
-        tool: env.event.tool.toolName,
-        ...(arg ? { arg } : {}),
-        status: 'running',
-      });
-      tui.activeTools.set(env.event.tool.callId, {
-        toolName: env.event.tool.toolName,
-        arg,
-        label: env.event.tool.label,
-        lane: childLane.lane,
-        startedAt: env.event.tool.startedAt,
-        beadIndex: beadIdx,
-      });
+      recordToolCall(tui, childLane.tree, childLane.lane, env.event.tool);
     } else if (env.event.type === 'turn.tool_result') {
-      const prev = tui.activeTools.get(env.event.callId);
-      tui.activeTools.delete(env.event.callId);
-      const detailText = replaceInlineDataImages(env.event.detail ?? env.event.error ?? '', prev?.label ?? env.event.callId);
-      const elapsedMs = prev ? Math.max(0, env.event.finishedAt - prev.startedAt) : undefined;
-      const updatedBead: LaneEvent = {
-        kind: 'bead',
-        id: `tool:${env.event.callId}`,
-        lane: prev?.lane ?? childLane.lane,
-        tool: prev?.toolName ?? env.event.callId,
-        ...(prev?.arg ? { arg: prev.arg } : {}),
-        status: env.event.status === 'done' ? 'ok' : 'error',
-        ...(elapsedMs !== undefined ? { elapsedMs } : {}),
-        ...(detailText ? { bodyLines: detailText.split('\n').filter(Boolean).slice(0, 80) } : {}),
-      };
-      if (prev !== undefined && prev.beadIndex >= 0 && tui.workTreeEvents[prev.beadIndex]?.id === updatedBead.id) {
-        tui.workTreeEvents[prev.beadIndex] = updatedBead;
-      } else {
-        pushWorkTreeEvent(tui, updatedBead);
-      }
+      recordToolResult(tui, childLane.tree, childLane.lane, env.event);
     } else if (env.event.type === 'turn.completed' || env.event.type === 'turn.failed' || env.event.type === 'turn.cancelled') {
       clearLaneTools(tui, childLane.lane);
-      pushWorkTreeEvent(tui, {
+      putTreeEvent(childLane.tree, {
         kind: 'merge',
-        id: `merge:${childLane.lane}:${++tui.workTreeEventSeq}`,
+        id: `merge:${childLane.lane}`,
         lane: childLane.lane,
         label: `${childLane.title} (${env.event.type === 'turn.completed' ? 'merged' : env.event.type.slice(5)})`,
       });
       tui.childSessionLanes.delete(env.sessionId!);
+      // An agent started outside any turn has no reply to close its tree.
+      if (!isTurnRunning(tui) && !tui.turnActive && tui.childSessionLanes.size === 0) finishActiveTree(tui, 'completed');
     }
     actions.syncSpinner();
     actions.renderNow();
@@ -1526,6 +1561,7 @@ export function handleDaemonEvent(
   };
   if (env.event.type === 'turn.started') {
     clearLaneTools(tui, 'spine');
+    finishActiveTree(tui, 'completed');
     tui.turnHadAnyStreamedDelta = false;
     tui.turnActive = true;
     tui.turnStartedAt = Date.now();
@@ -1537,7 +1573,9 @@ export function handleDaemonEvent(
     tui.mdStream.reset();
   } else if (env.event.type === 'turn.thinking_delta') {
     tui.turnActive = true;
-    if (tui.showThinking) {
+    if (tui.showThinking && tui.activeTree) {
+      appendTreeProse(tui.activeTree, 'thinking', env.event.delta);
+    } else if (tui.showThinking) {
       tui.thinkingPartialLine += env.event.delta.replace(/\r\n?/g, '\n');
       const nl = tui.thinkingPartialLine.lastIndexOf('\n');
       if (nl >= 0) {
@@ -1548,6 +1586,10 @@ export function handleDaemonEvent(
         tui.thinkingPartialLine = '';
       }
     }
+  } else if (env.event.type === 'turn.delta' && tui.activeTree) {
+    tui.turnActive = true;
+    tui.turnHadAnyStreamedDelta = true;
+    appendTreeProse(tui.activeTree, 'markdown', env.event.delta);
   } else if (env.event.type === 'turn.delta') {
     tui.turnActive = true;
     flushThinkingLine();
@@ -1573,14 +1615,6 @@ export function handleDaemonEvent(
   } else if (env.event.type === 'turn.tool_call') {
     tui.turnActive = true;
     flushThinkingLine();
-    const flushed = tui.mdStream.flush();
-    if (flushed) appendTextToTranscript(tui, flushed, false, tui.activeStreamSegmentId ?? undefined);
-    // Commit ONLY the active streamed segment in-place without touching unrelated blocks
-    if (tui.activeStreamSegmentId !== null) {
-      commitStreamedSegment(tui, tui.activeStreamSegmentId, tui.streamedRawMarkdown);
-      tui.activeStreamSegmentId = null;
-      tui.streamedRawMarkdown = '';
-    }
     const toolName = env.event.tool.toolName;
     const arg = env.event.tool.label !== toolName ? env.event.tool.label : '';
     tui.activeToolThrobber = env.event.tool.label || toolName;
@@ -1589,67 +1623,16 @@ export function handleDaemonEvent(
       const pathMatch = /(?:^|\s)([^\s:]+\.[A-Za-z0-9_-]+|[^\s:]+\/[^\s:]+)/.exec(arg);
       if (pathMatch?.[1]) tui.sessionTouchedPaths.add(pathMatch[1].replace(/^\.\//, ''));
     }
-    const beadIdx = pushWorkTreeEvent(tui, {
-      kind: 'bead',
-      id: `tool:${env.event.tool.callId}`,
-      lane: 'spine',
-      tool: toolName,
-      ...(arg ? { arg } : {}),
-      status: 'running',
-    });
-    tui.activeTools.set(env.event.tool.callId, {
-      toolName,
-      arg,
-      label: env.event.tool.label,
-      lane: 'spine',
-      startedAt: env.event.tool.startedAt,
-      beadIndex: beadIdx,
-    });
+    recordToolCall(tui, ensureActiveTree(tui, env.event.turnId), 'spine', env.event.tool);
   } else if (env.event.type === 'turn.tool_result') {
     const resultCallId = env.event.callId;
-    const prev = tui.activeTools.get(resultCallId);
-    tui.activeTools.delete(resultCallId);
+    // A late result belongs to the turn that made the call, even once that turn has ended.
+    const tree = tui.activeTree
+      ?? transcriptTrees(tui).findLast((t) => t.events.some((e) => e.id === `tool:${resultCallId}`))
+      ?? ensureActiveTree(tui, env.event.turnId);
+    recordToolResult(tui, tree, 'spine', env.event);
     const nextRunning = [...tui.activeTools.values()].find((t) => t.lane === 'spine');
     tui.activeToolThrobber = nextRunning ? (nextRunning.label || nextRunning.toolName) : undefined;
-    const rawDetail = env.event.detail ?? env.event.error ?? '';
-    const detailText = replaceInlineDataImages(rawDetail, prev?.label ?? resultCallId);
-    const elapsedMs = prev ? Math.max(0, env.event.finishedAt - prev.startedAt) : undefined;
-    const toolName = prev?.toolName ?? env.event.callId;
-    const isDiffTool = ['edit', 'write', 'multi_edit'].includes(toolName)
-      || detailText.includes('\n@@')
-      || detailText.startsWith('@@')
-      || (detailText.includes('\n+') && detailText.includes('\n-'));
-    let diffSummary: string | undefined;
-    if (isDiffTool && detailText) {
-      const beforeLines: string[] = [];
-      const afterLines: string[] = [];
-      for (const l of detailText.split('\n')) {
-        if (l.startsWith('-') && !l.startsWith('---')) beforeLines.push(l.slice(1));
-        else if (l.startsWith('+') && !l.startsWith('+++')) afterLines.push(l.slice(1));
-      }
-      if (beforeLines.length > 0 || afterLines.length > 0) {
-        const sem = computeSemanticDiff(beforeLines.join('\n'), afterLines.join('\n'));
-        const chip = formatSemanticDiffChip(sem);
-        if (chip) diffSummary = chip;
-      }
-    }
-    const updatedBead: LaneEvent = {
-      kind: 'bead',
-      id: `tool:${env.event.callId}`,
-      lane: prev?.lane ?? 'spine',
-      tool: toolName,
-      ...(prev?.arg ? { arg: prev.arg } : {}),
-      status: env.event.status === 'done' ? 'ok' : 'error',
-      ...(elapsedMs !== undefined ? { elapsedMs } : {}),
-      ...(isDiffTool ? { isDiff: true } : {}),
-      ...(diffSummary ? { diffSummary } : {}),
-      ...(detailText ? { bodyLines: detailText.split('\n').filter(Boolean).slice(0, 80) } : {}),
-    };
-    if (prev !== undefined && prev.beadIndex >= 0 && tui.workTreeEvents[prev.beadIndex]?.id === updatedBead.id) {
-      tui.workTreeEvents[prev.beadIndex] = updatedBead;
-    } else {
-      pushWorkTreeEvent(tui, updatedBead);
-    }
   } else if (env.event.type === 'turn.usage') {
     if (tui.showUsage) {
       const u = env.event.usage;
@@ -1667,6 +1650,8 @@ export function handleDaemonEvent(
       commitStreamedSegment(tui, tui.activeStreamSegmentId, tui.streamedRawMarkdown);
       tui.activeStreamSegmentId = null;
       tui.streamedRawMarkdown = '';
+    } else if (finishActiveTree(tui, 'completed', tui.turnHadAnyStreamedDelta ? undefined : env.event.content)) {
+      // The tree closed with the reply.
     } else if (!tui.turnHadAnyStreamedDelta && env.event.content) {
       appendMarkdownBlock(tui, env.event.content);
     }
@@ -1683,6 +1668,7 @@ export function handleDaemonEvent(
   } else if (env.event.type === 'turn.cancelled') {
     flushThinkingLine();
     clearLaneTools(tui, 'spine');
+    finishActiveTree(tui, 'cancelled');
     if (tui.activeStreamSegmentId !== null) {
       tui.mdStream.flush();
       commitStreamedSegment(tui, tui.activeStreamSegmentId, tui.streamedRawMarkdown);
@@ -1699,6 +1685,7 @@ export function handleDaemonEvent(
   } else if (env.event.type === 'turn.failed') {
     flushThinkingLine();
     clearLaneTools(tui, 'spine');
+    finishActiveTree(tui, 'failed');
     if (tui.activeStreamSegmentId !== null) {
       tui.mdStream.flush();
       commitStreamedSegment(tui, tui.activeStreamSegmentId, tui.streamedRawMarkdown);

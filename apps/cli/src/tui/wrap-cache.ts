@@ -1,6 +1,9 @@
 import { stringToLine, type Line } from './cell-grid.ts';
 import { fitDisplayWidth, stripAnsi, wrapAnsiLineDetailed } from './width.ts';
 
+/** A transcript line still to be wrapped, or a row already painted to the full width. */
+export type TranscriptRow = string | Line;
+
 export interface WrappedTranscriptRow {
   readonly text: string;
   readonly fittedText: string;
@@ -39,7 +42,7 @@ export class TranscriptWrapCache {
 
   // Incremental prefix cache for `resolveTranscript(...)`
   private prefixCols = -1;
-  private prefixRawLines: string[] = [];
+  private prefixRawLines: TranscriptRow[] = [];
   private prefixWrappedCounts: number[] = [];
   private prefixWrapped: WrappedTranscriptRow[] = [];
   private prefixHistory: Line[] = [];
@@ -117,7 +120,13 @@ export class TranscriptWrapCache {
    * Incrementally resolve the entire wrapped transcript + history Line[] array in O(delta)
    * when lines are appended or unchanged (e.g., spinner ticks / streaming tokens).
    */
-  resolveTranscript(transcriptLines: readonly string[], cols: number): ResolvedTranscriptCacheResult {
+  resolveTranscript(transcriptLines: readonly TranscriptRow[], cols: number): ResolvedTranscriptCacheResult {
+    // Settle the width up front: `wrapLine` resets the prefix on a width change, which would drop painted rows before it.
+    if (this.cachedCols !== cols) {
+      this.entries.clear();
+      this.chromeLines.clear();
+      this.cachedCols = cols;
+    }
     if (this.prefixCols !== cols) {
       this.resetPrefix();
       this.prefixCols = cols;
@@ -152,7 +161,7 @@ export class TranscriptWrapCache {
 
     for (let i = matchCount; i < nextLen; i += 1) {
       const rawLine = transcriptLines[i]!;
-      const rowsForLine = this.wrapLine(rawLine, cols);
+      const rowsForLine = typeof rawLine === 'string' ? this.wrapLine(rawLine, cols) : computeWrappedTranscriptRows(rawLine, cols);
       this.prefixRawLines.push(rawLine);
       this.prefixWrappedCounts.push(rowsForLine.length);
       for (const row of rowsForLine) {
@@ -165,7 +174,12 @@ export class TranscriptWrapCache {
   }
 }
 
-export function computeWrappedTranscriptRows(rawLine: string, cols: number): readonly WrappedTranscriptRow[] {
+export function computeWrappedTranscriptRows(rawLine: TranscriptRow, cols: number): readonly WrappedTranscriptRow[] {
+  if (typeof rawLine !== 'string') {
+    const plain = rawLine.map((c) => c.char).join('').trimEnd();
+    const fitted = fitDisplayWidth(plain, cols);
+    return [{ text: fitted, fittedText: fitted, plainLower: plain.toLowerCase(), line: rawLine }];
+  }
   const innerCols = Math.max(4, cols - 4);
   const plainRaw = stripAnsi(rawLine);
   // Preserve pre-formatted full-width user cards (`  ╻▄...`, `  ┃  ...`, `  ╹▀...`) verbatim

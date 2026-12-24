@@ -320,6 +320,7 @@ export function buildTuiShortcutSections(kb?: KeybindingsManager): readonly Gene
   const kKillLine = formatActionFirst(mgr, 'composer.kill-line', 'Alt+K', lp);
   const kYank = formatActionFirst(mgr, 'composer.yank', 'Ctrl+Y', lp);
   const kYankPop = formatActionFirst(mgr, 'composer.yank-pop', 'Alt+Y', lp);
+  const kPaste = formatActionFirst(mgr, 'composer.paste', 'Ctrl+V', lp);
   const kWorkTree = formatActionFirst(mgr, 'work-tree.focus', 'Alt+Up', lp);
   const kDelete = formatActionFirst(mgr, 'mcp.delete', 'Ctrl+D', lp);
   const kApprovalDetail = formatActionFirst(mgr, 'approval.detail', 'd', lp);
@@ -349,6 +350,7 @@ export function buildTuiShortcutSections(kb?: KeybindingsManager): readonly Gene
         ['Ctrl+A / E', 'Line start / line end'],
         [`${kKillStart} / ${kKillLine}`, 'Kill to start / to end'],
         [`${kYank} / ${kYankPop}`, 'Yank / cycle kill ring'],
+        [kPaste, 'Paste text or an image'],
         ['Ctrl+Z / Esc', 'Undo / cancel active turn'],
       ],
     },
@@ -406,6 +408,7 @@ export function buildTuiShortcutsHelpLines(kb?: KeybindingsManager): readonly st
   const kKillWordFwd = formatActionFirst(mgr, 'composer.kill-word-forward', 'Alt+D', lp);
   const kYank = formatActionFirst(mgr, 'composer.yank', 'Ctrl+Y', lp);
   const kYankPop = formatActionFirst(mgr, 'composer.yank-pop', 'Alt+Y', lp);
+  const kPaste = formatActionFirst(mgr, 'composer.paste', 'Ctrl+V', lp);
   const kModalDel = formatActionFirst(mgr, 'mcp.delete', 'Ctrl+D', lp);
   const kApprOnce = formatActionFirst(mgr, 'approval.once', 'y', lp).toLowerCase();
   const kApprSess = formatActionFirst(mgr, 'approval.session', 'a', lp).toLowerCase();
@@ -428,6 +431,7 @@ export function buildTuiShortcutsHelpLines(kb?: KeybindingsManager): readonly st
     pad('Shift+Enter', 'Insert newline in multiline composer (or Alt+Enter / Ctrl+J)'),
     pad('PageUp / PageDown', 'Scroll transcript (or mouse wheel · End = bottom)'),
     pad(`${kApprOnce}/${kApprSess}/${kApprWs}/${kApprDeny} / ${kApprDetail}`, 'Approve once / session / workspace, deny, or inspect details (when pending)'),
+    pad(kPaste, 'Paste text or an image'),
     pad('Ctrl+Z', 'Undo in composer'),
     pad('Esc / Ctrl+C', 'Close modal, cancel active turn, or exit'),
   ];

@@ -48,7 +48,7 @@ import {
   type TuiThemeTokens,
 } from './themes.ts';
 import { fitDisplayWidth, getDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay, wrapAnsiLine, wrapAnsiLineDetailed } from './width.ts';
-import { computeWrappedTranscriptRows, TranscriptWrapCache, type WrapCacheStats, type WrappedTranscriptRow } from './wrap-cache.ts';
+import { computeWrappedTranscriptRows, TranscriptWrapCache, type TranscriptRow, type WrapCacheStats, type WrappedTranscriptRow } from './wrap-cache.ts';
 
 export const SYNC_OUTPUT_START = '\x1b[?2026h';
 export const SYNC_OUTPUT_END = '\x1b[?2026l';
@@ -997,9 +997,7 @@ export interface CompositorSearchState {
 export interface CompositorRenderState {
   readonly header: CompositorHeaderState;
   readonly splash: SplashOptions;
-  readonly transcriptLines: readonly string[];
-  /** Optional pre-painted typed Work Tree `Line[]` rows appended to the transcript viewport. */
-  readonly workTreeLines?: readonly Line[] | undefined;
+  readonly transcriptLines: readonly TranscriptRow[];
   readonly composer: ComposerBuffer;
   readonly pendingApproval?: ApprovalRecord | undefined;
   readonly queued: readonly QueuedMessageRecord[];
@@ -1673,7 +1671,7 @@ export function buildScreenFrame(
   let scrollTop = 0;
   let searchMatchCount = 0;
   let searchStatusRow = '';
-  const hasTranscript = state.transcriptLines.length > 0 || (state.workTreeLines?.length ?? 0) > 0;
+  const hasTranscript = state.transcriptLines.length > 0;
 
   if (!hasTranscript) {
     const splashRows = renderSplashAnsi(cols, { ...state.splash, noColor, isLightTheme: state.isLightTheme });
@@ -1696,21 +1694,8 @@ export function buildScreenFrame(
     let wrappedTranscript: readonly WrappedTranscriptRow[];
     if (wrapCache) {
       const resolved = wrapCache.resolveTranscript(state.transcriptLines, cols);
-      if (state.workTreeLines && state.workTreeLines.length > 0) {
-        const combinedWrapped: WrappedTranscriptRow[] = [...resolved.wrapped];
-        const combinedHistory: Line[] = [...resolved.historyLines];
-        for (const wtLine of state.workTreeLines) {
-          const plain = wtLine.map((c) => c.char).join('').trimEnd();
-          const fitted = fitDisplayWidth(plain, cols);
-          combinedWrapped.push({ text: fitted, fittedText: fitted, plainLower: plain.toLowerCase(), line: wtLine });
-          combinedHistory.push(wtLine);
-        }
-        wrappedTranscript = combinedWrapped;
-        historyLines = combinedHistory;
-      } else {
-        wrappedTranscript = resolved.wrapped;
-        historyLines = resolved.historyLines;
-      }
+      wrappedTranscript = resolved.wrapped;
+      historyLines = resolved.historyLines;
     } else {
       const uncachedWrapped: WrappedTranscriptRow[] = [];
       const uncachedHistory: Line[] = [];
@@ -1718,14 +1703,6 @@ export function buildScreenFrame(
         for (const row of computeWrappedTranscriptRows(rawLine, cols)) {
           uncachedWrapped.push(row);
           uncachedHistory.push(row.line);
-        }
-      }
-      if (state.workTreeLines && state.workTreeLines.length > 0) {
-        for (const wtLine of state.workTreeLines) {
-          const plain = wtLine.map((c) => c.char).join('').trimEnd();
-          const fitted = fitDisplayWidth(plain, cols);
-          uncachedWrapped.push({ text: fitted, fittedText: fitted, plainLower: plain.toLowerCase(), line: wtLine });
-          uncachedHistory.push(wtLine);
         }
       }
       wrappedTranscript = uncachedWrapped;

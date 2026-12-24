@@ -287,6 +287,21 @@ export class KeybindingsManager {
     return null;
   }
 
+  /** Whether a key is bound to `actionId`, leaving a pending leader chord as it is. */
+  isBoundTo(
+    key: { readonly name: string; readonly ctrl?: boolean | undefined; readonly alt?: boolean | undefined; readonly shift?: boolean | undefined },
+    actionId: string,
+  ): boolean {
+    if (this.leaderPending) return false;
+    const norm = normalizeKeyCombo({
+      key: key.name.toLowerCase(),
+      ...(key.ctrl ? { ctrl: true } : {}),
+      ...(key.alt ? { alt: true } : {}),
+      ...(key.shift ? { shift: true } : {}),
+    });
+    return this.matchNormalized(norm, ['global', 'composer']) === actionId;
+  }
+
   /** Translate navigation keys honoring user rebindings (and suppressing shadowed nav keys). */
   translateNavigation(
     key: { readonly name: string; readonly ctrl?: boolean; readonly alt?: boolean; readonly shift?: boolean },

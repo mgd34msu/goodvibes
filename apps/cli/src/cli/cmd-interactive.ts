@@ -3,6 +3,7 @@ import { basename, join } from 'node:path';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   permissionModeToAutonomyLevel,
+  type AttachmentRecord,
   type AutonomyLevel,
   type PermissionMode,
   type SessionRecord,
@@ -240,6 +241,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       readonly markApprovalShown?: ((approvalId: string, at: number) => void) | undefined;
       readonly onApprovalResolved?: ((approvalId: string) => void) | undefined;
       readonly getVisibleApprovalId?: (() => string | undefined) | undefined;
+      /** Images pasted into this message. */
+      readonly attachments?: readonly AttachmentRecord[] | undefined;
     },
   ): Promise<void> => {
     const trimmed = line.trim();
@@ -439,7 +442,11 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       contentToSend = expanded.expanded;
     }
     const prefix = pendingShellContext.length > 0 ? `${pendingShellContext.splice(0, pendingShellContext.length).join('\n\n')}\n\n` : '';
-    await activeClient.call('turn.send', { sessionId: curSid, content: `${prefix}${contentToSend}` });
+    await activeClient.call('turn.send', {
+      sessionId: curSid,
+      content: `${prefix}${contentToSend}`,
+      ...(hooks.attachments && hooks.attachments.length > 0 ? { attachments: [...hooks.attachments] } : {}),
+    });
   };
 
   const isDumbTerm = process.env['TERM'] === 'dumb';
@@ -593,11 +600,12 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       initialPluginCommands,
       syncRender: false,
       getEffectiveTheme: (tid, probedMode) => resolveTuiTheme(tid, parsed.noColor ? { ...process.env, NO_COLOR: '1' } : process.env, dataDir, probedMode),
-      executeLine: async (line, io) => {
+      executeLine: async (line, io, attachments) => {
         const prevConfirm = state.activeConfirmDirectSshExec;
         state.activeConfirmDirectSshExec = (summary) => io.confirmAction('SSH Policy Ask — Confirm Remote Command', summary);
         try {
           await executeSharedInteractiveLine(line, {
+            attachments,
             out: io.out,
             errOut: io.errOut,
             getSessionId: io.getSessionId,

@@ -197,6 +197,10 @@ export async function inspectMcpAppResourceFallback(
  * Intercept keystrokes/paste events while a hidden-echo secret prompt is active in TUI.
  * Returns `true` if handled (preventing characters from ever reaching the composer or stdout).
  */
+export function isSecretPromptActive(tui: TuiSessionState): boolean {
+  return Boolean(secretPromptStatesByTui.get(tui)?.active);
+}
+
 export function handleTuiSecretPromptInput(
   tui: TuiSessionState,
   actions: TuiSessionActions,

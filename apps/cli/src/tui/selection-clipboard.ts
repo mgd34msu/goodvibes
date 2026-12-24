@@ -345,6 +345,108 @@ export function detectImageMimeFromBytes(bytes: Uint8Array): 'image/png' | 'imag
   return null;
 }
 
+export type ClipboardContent =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'image'; readonly mimeType: string; readonly bytes: Uint8Array }
+  | { readonly kind: 'empty' }
+  /** No way to read this machine's clipboard from here. */
+  | { readonly kind: 'unavailable'; readonly reason: string };
+
+export interface ReadClipboardOptions {
+  readonly cwd: string;
+  readonly platform?: NodeJS.Platform | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly whichImpl?: ((bin: string) => string | null) | undefined;
+}
+
+const PASTE_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
+const CLIPBOARD_READ_TIMEOUT_MS = 5_000;
+/** Reads the Windows clipboard's picture as base64 PNG; prints nothing when it holds none. */
+const POWERSHELL_READ_IMAGE = [
+  'Add-Type -AssemblyName System.Windows.Forms,System.Drawing;',
+  '$i=[Windows.Forms.Clipboard]::GetImage();',
+  'if($i){$m=New-Object IO.MemoryStream;$i.Save($m,[Drawing.Imaging.ImageFormat]::Png);[Convert]::ToBase64String($m.ToArray())}',
+].join('');
+
+/**
+ * What is on the OS clipboard right now. Copied text wins when an application offers a picture of
+ * it too; an image is returned with the type its own bytes say it is.
+ */
+export async function readClipboard(options: ReadClipboardOptions): Promise<ClipboardContent> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const which = options.whichImpl ?? ((bin: string) => Bun.which(bin));
+  if (env['SSH_CONNECTION'] || env['SSH_TTY']) {
+    return { kind: 'unavailable', reason: "Over SSH the clipboard is on your own machine — use your terminal's paste for text" };
+  }
+
+  const run = async (argv: readonly string[]): Promise<Uint8Array | undefined> => {
+    const child = spawnContainedProcess(argv, {
+      cwd: options.cwd,
+      sandboxPolicy: 'host',
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'ignore',
+    });
+    const timer = setTimeout(() => child.kill('SIGKILL'), CLIPBOARD_READ_TIMEOUT_MS);
+    unrefTimer(timer);
+    try {
+      const [bytes, code] = await Promise.all([new Response(child.stdout).bytes(), child.exited]);
+      return code === 0 ? bytes : undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const asText = (bytes: Uint8Array | undefined): ClipboardContent | undefined => {
+    const text = bytes ? new TextDecoder().decode(bytes) : '';
+    return text ? { kind: 'text', text } : undefined;
+  };
+  const asImage = (bytes: Uint8Array | undefined): ClipboardContent | undefined => {
+    const mimeType = bytes ? detectImageMimeFromBytes(bytes) : null;
+    return bytes && mimeType ? { kind: 'image', mimeType, bytes } : undefined;
+  };
+  /** Wayland and X11 both list the types on offer first, then hand over the one asked for. */
+  const readOffered = async (list: readonly string[], read: (type: string) => readonly string[], text: readonly string[]): Promise<ClipboardContent> => {
+    const offered = new TextDecoder().decode((await run(list)) ?? new Uint8Array()).split('\n').map((t) => t.trim());
+    const hasText = offered.some((t) => t.startsWith('text/plain') || t === 'UTF8_STRING' || t === 'STRING');
+    const image = PASTE_IMAGE_TYPES.find((t) => offered.includes(t));
+    if (image && !hasText) {
+      const content = asImage(await run(read(image)));
+      if (content) return content;
+    }
+    return asText(await run(text)) ?? { kind: 'empty' };
+  };
+
+  if (platform === 'darwin') {
+    const text = asText(await run(['/usr/bin/pbpaste']));
+    if (text) return text;
+    const hex = /«data PNGf([0-9A-F]+)»/.exec(
+      new TextDecoder().decode((await run(['/usr/bin/osascript', '-e', 'get the clipboard as «class PNGf»'])) ?? new Uint8Array()),
+    )?.[1];
+    return asImage(hex ? new Uint8Array(Buffer.from(hex, 'hex')) : undefined) ?? { kind: 'empty' };
+  }
+  const wlPaste = env['WAYLAND_DISPLAY'] ? which('wl-paste') : null;
+  if (wlPaste) return readOffered([wlPaste, '--list-types'], (type) => [wlPaste, '--type', type], [wlPaste, '--no-newline']);
+  const xclip = env['DISPLAY'] ? which('xclip') : null;
+  if (xclip) {
+    const base = [xclip, '-selection', 'clipboard', '-o'];
+    return readOffered([...base, '-t', 'TARGETS'], (type) => [...base, '-t', type], base);
+  }
+  const xsel = env['DISPLAY'] ? which('xsel') : null;
+  if (xsel) return asText(await run([xsel, '--clipboard', '--output'])) ?? { kind: 'empty' };
+  const powershell = env['WSL_DISTRO_NAME'] ? which('powershell.exe') : null;
+  if (powershell) {
+    const text = asText(await run([powershell, '-NoProfile', '-Command', 'Get-Clipboard -Raw']));
+    if (text?.kind === 'text' && text.text.trim()) return text;
+    const base64 = new TextDecoder().decode((await run([powershell, '-NoProfile', '-STA', '-Command', POWERSHELL_READ_IMAGE])) ?? new Uint8Array()).trim();
+    return asImage(new Uint8Array(Buffer.from(base64, 'base64'))) ?? { kind: 'empty' };
+  }
+  return {
+    kind: 'unavailable',
+    reason: env['WAYLAND_DISPLAY'] ? 'Install wl-clipboard to paste from here' : 'Install xclip to paste from here',
+  };
+}
+
 export interface BookmarkRecord {
   readonly key: string;
   readonly label: string;

@@ -5,6 +5,7 @@ import {
   autonomyLevelToPermissionMode,
   permissionModeToAutonomyLevel,
   type ApprovalRecord,
+  type AttachmentRecord,
   type AutonomyLevel,
   type PermissionMode,
   type SessionRecord,
@@ -26,7 +27,7 @@ import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent } from '../plugin-ui-events.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
 import { sanitizeStyledAnsi, stripAllAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
-import { probeTermCaps } from './cell-grid.ts';
+import { probeTermCaps, type Line } from './cell-grid.ts';
 import { ComposerBuffer, createPasteBurstGuard } from './composer.ts';
 import {
   renderUserMessageCard,
@@ -75,18 +76,29 @@ import {
   type TerminalPalette,
 } from './palette-probe.ts';
 import { renderMarkdownAnsi, StreamingMarkdownRenderer } from './renderer.ts';
-import { BookmarkStore, SelectionManager, type CopyOutcome } from './selection-clipboard.ts';
+import { BookmarkStore, SelectionManager, type ClipboardContent, type CopyOutcome } from './selection-clipboard.ts';
 import { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { ansiWrap, type TuiThemePalette } from './themes.ts';
 import {
+  appendTreeProse,
+  createTurnTree,
+  finishTurnTree,
+  paintTurnTree,
+  putTreeEvent,
+  toolBead,
+  type TurnOutcome,
+  type TurnTree,
+  type TurnTreePaintContext,
+} from './turn-tree.ts';
+import {
   WorkTreeFocusController,
   WorkTreeFoldStore,
-  type LaneEvent,
   type PaintedWorkTree,
+  type PaintedWorkTreeBlock,
 } from './work-tree.ts';
+import type { TranscriptRow } from './wrap-cache.ts';
 
 export const MAX_TRANSCRIPT_LINES = 10_000;
-export const MAX_WORK_TREE_EVENTS = 500;
 export const ESCAPE_DISAMBIGUATION_MS = 25;
 export const ESCAPE_SEQUENCE_CONTINUATION_MS = 1_000;
 export const PASTE_INACTIVITY_TIMEOUT_MS = 10_000;
@@ -314,7 +326,9 @@ export function isSessionScopedWorkspaceModal(wm: ActiveWorkspaceModal | null): 
 
 export type TranscriptBlock =
   | { readonly kind: 'lines'; readonly lines: readonly string[]; renderedCount: number; readonly streamSegmentId?: number | undefined }
-  | { readonly kind: 'markdown'; readonly source: string; renderedCount: number; readonly streamSegmentId?: number | undefined };
+  | { readonly kind: 'markdown'; readonly source: string; renderedCount: number; readonly streamSegmentId?: number | undefined }
+  /** A turn that used tools: its rows are painted here at render time, so it holds none of `transcriptLines`. */
+  | { readonly kind: 'tree'; readonly tree: TurnTree; renderedCount: 0; readonly streamSegmentId?: undefined };
 
 export interface FullScreenTuiController {
   readonly getLastFrame: () => ScreenFrame | null;
@@ -375,7 +389,10 @@ export interface FullScreenTuiDeps {
       readonly resetHostState?: (() => void) | undefined;
       readonly exitTui: () => void;
     },
+    attachments?: readonly AttachmentRecord[],
   ) => Promise<void>;
+  /** Replaces the OS clipboard as what a paste key reads. */
+  readonly readClipboard?: (() => Promise<ClipboardContent>) | undefined;
   readonly initialPrompt?: string | undefined;
   readonly onSessionChanged?: ((id: string) => void) | undefined;
   readonly onModeOverrideChanged?: ((mode: PermissionMode | undefined) => void) | undefined;
@@ -437,11 +454,9 @@ export interface RpcModelCatalogResponse {
 
 export interface ActiveToolInfo {
   toolName: string;
-  arg: string;
   label: string;
   lane: string;
   startedAt: number;
-  beadIndex: number;
 }
 
 export interface TuiSessionState {
@@ -482,19 +497,13 @@ export interface TuiSessionState {
   readonly bookmarks: BookmarkStore;
   readonly foldStore: WorkTreeFoldStore;
   readonly workTreeFocus: WorkTreeFocusController;
-  readonly workTreeEvents: LaneEvent[];
-  workTreeEventSeq: number;
-  workTreeEventsVersion: number;
-  readonly childSessionLanes: Map<string, { readonly lane: string; readonly title: string }>;
+  /** The running turn's tree, once it has used a tool. */
+  activeTree: TurnTree | null;
+  /** Child sessions still working, each on its lane of the tree that spawned it. */
+  readonly childSessionLanes: Map<string, { readonly lane: string; readonly title: string; readonly tree: TurnTree }>;
   readonly sessionTouchedPaths: Set<string>;
+  /** Every tree in the transcript as last painted, one after the other, for keyboard focus. */
   cachedWorkTree: PaintedWorkTree;
-  workTreeCacheKey?: {
-    readonly eventsVersion: number;
-    readonly eventsSnapshot: readonly LaneEvent[];
-    readonly cols: number;
-    readonly focusRevision: number;
-    readonly isLight: boolean;
-  } | undefined;
   workspaceModalCache?: {
     readonly key: string;
     readonly wmRef: ActiveWorkspaceModal;
@@ -580,7 +589,7 @@ export interface TuiSessionActions {
   readonly executeSlashLine: (line: string) => Promise<void>;
   readonly runWithSuspendedTty: (fn: () => void) => void;
   readonly completeComposerToken: () => void;
-  readonly submitPromptText: (rawText: string) => void;
+  readonly submitPromptText: (rawText: string, images?: readonly AttachmentRecord[]) => void;
   readonly submitComposer: () => void;
   readonly openCommandPalette: () => Promise<void>;
   readonly openHistorySearch: () => Promise<void>;
@@ -609,8 +618,14 @@ export function extractTranscriptActionBlocks(
 ): Array<{ readonly id: string; readonly kind: 'code' | 'prose'; readonly label: string; readonly ext: string; readonly content: string }> {
   const out: Array<{ readonly id: string; readonly kind: 'code' | 'prose'; readonly label: string; readonly ext: string; readonly content: string }> = [];
   let seq = 0;
-  for (const blk of blocks) {
-    if (blk.kind !== 'markdown' || !blk.source.trim()) continue;
+  const replies = blocks.flatMap((blk) => {
+    if (blk.kind === 'markdown') return [{ source: blk.source }];
+    if (blk.kind !== 'tree') return [];
+    return blk.tree.events.flatMap((ev) =>
+      (ev.kind === 'row' || ev.kind === 'answer') && ev.markdown !== undefined ? [{ source: ev.markdown }] : []);
+  });
+  for (const blk of replies) {
+    if (!blk.source.trim()) continue;
     seq += 1;
     const firstLine = blk.source.trim().split('\n', 1)[0]?.replace(/\s+/g, ' ').slice(0, 60) || `Reply #${seq}`;
     out.push({ id: `prose:${seq}`, kind: 'prose', label: `Assistant reply #${seq}: ${firstLine}`, ext: 'md', content: blk.source });
@@ -735,6 +750,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
       { id: 'composer.line-start', label: 'Move to line start', defaultBindings: ['ctrl+a', 'home'] },
       { id: 'composer.line-end', label: 'Move to line end', defaultBindings: ['ctrl+e', 'end'] },
       { id: 'composer.undo', label: 'Undo composer edit', defaultBindings: ['ctrl+z'] },
+      { id: 'composer.paste', label: 'Paste text or an image', defaultBindings: ['ctrl+v', 'ctrl+shift+v', 'shift+insert'] },
       { id: 'composer.word-left', label: 'Move word left', defaultBindings: ['alt+b', 'alt+left', 'ctrl+left'] },
       { id: 'composer.word-right', label: 'Move word right', defaultBindings: ['alt+f', 'alt+right', 'ctrl+right'] },
       { id: 'scroll.page-up', label: 'Scroll transcript page up', defaultBindings: ['pageup'] },
@@ -797,9 +813,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     bookmarks,
     foldStore,
     workTreeFocus,
-    workTreeEvents: [],
-    workTreeEventSeq: 0,
-    workTreeEventsVersion: 0,
+    activeTree: null,
     childSessionLanes: new Map(),
     sessionTouchedPaths: new Set(),
     cachedWorkTree: { lines: [], blocks: [] },
@@ -898,17 +912,88 @@ export function persistSessionFolds(s: TuiSessionState, sessionId: string): void
   try { s.foldStore.saveForSession(sessionId, folds); } catch { /* ignore */ }
 }
 
-export function pushWorkTreeEvent(s: TuiSessionState, ev: LaneEvent): number {
-  s.workTreeEvents.push(ev);
-  s.workTreeEventsVersion += 1;
-  if (s.workTreeEvents.length > MAX_WORK_TREE_EVENTS) {
-    const overflow = s.workTreeEvents.length - MAX_WORK_TREE_EVENTS;
-    s.workTreeEvents.splice(0, overflow);
-    for (const info of s.activeTools.values()) {
-      info.beadIndex -= overflow;
+/** The running turn's tree, opened in the transcript on its first tool call or spawned agent. */
+export function ensureActiveTree(s: TuiSessionState, id: string): TurnTree {
+  if (s.activeTree) return s.activeTree;
+  // What the assistant wrote before this first call becomes the tree's first row.
+  const written = s.activeStreamSegmentId !== null ? s.streamedRawMarkdown : '';
+  if (s.activeStreamSegmentId !== null) {
+    s.mdStream.flush();
+    commitStreamedSegment(s, s.activeStreamSegmentId, '');
+    s.activeStreamSegmentId = null;
+    s.streamedRawMarkdown = '';
+  }
+  const tree = createTurnTree(id, s.turnStartedAt ?? Date.now(), getActiveSession(s).model ?? undefined);
+  s.activeTree = tree;
+  s.transcriptBlocks.push({ kind: 'tree', tree, renderedCount: 0 });
+  if (written.trim()) appendTreeProse(tree, 'markdown', written);
+  return tree;
+}
+
+export function transcriptTrees(s: TuiSessionState): TurnTree[] {
+  return s.transcriptBlocks.flatMap((b) => (b.kind === 'tree' ? [b.tree] : []));
+}
+
+/** End the running turn's tree. False when the turn used no tools, so its reply is plain transcript text. */
+export function finishActiveTree(s: TuiSessionState, outcome: TurnOutcome, content?: string): boolean {
+  if (!s.activeTree) return false;
+  finishTurnTree(s.activeTree, outcome, Date.now(), content);
+  s.activeTree = null;
+  // Tree rows count toward the transcript's limit too; the oldest blocks go first.
+  let rows = s.transcriptLines.length + transcriptTrees(s).reduce((sum, tree) => sum + tree.painted.lines.length, 0);
+  while (rows > MAX_TRANSCRIPT_LINES && s.transcriptBlocks.length > 1) {
+    const oldest = s.transcriptBlocks.shift()!;
+    if (oldest.kind === 'tree') {
+      rows -= oldest.tree.painted.lines.length;
+    } else {
+      s.transcriptLines.splice(0, oldest.renderedCount);
+      rows -= oldest.renderedCount;
     }
   }
-  return s.workTreeEvents.length - 1;
+  return true;
+}
+
+/** The transcript in order: its text lines, with each turn's painted rows where the turn happened. */
+export function layoutTranscript(s: TuiSessionState, ctx: TurnTreePaintContext): readonly TranscriptRow[] {
+  const trees = transcriptTrees(s);
+  if (trees.length === 0) {
+    s.cachedWorkTree = { lines: [], blocks: [] };
+    return s.transcriptLines;
+  }
+  const rows: TranscriptRow[] = [];
+  const treeLines: Line[] = [];
+  const treeBlocks: PaintedWorkTreeBlock[] = [];
+  let textRow = 0;
+  const pushText = (count: number): void => {
+    for (const end = Math.min(s.transcriptLines.length, textRow + count); textRow < end; textRow += 1) {
+      rows.push(s.transcriptLines[textRow]!);
+    }
+  };
+  // Lines older than the oldest kept block come first.
+  pushText(Math.max(0, s.transcriptLines.length - s.transcriptBlocks.reduce((sum, b) => sum + b.renderedCount, 0)));
+  for (const block of s.transcriptBlocks) {
+    if (block.kind !== 'tree') {
+      pushText(block.renderedCount);
+      continue;
+    }
+    const painted = paintTurnTree(block.tree, ctx);
+    for (const b of painted.blocks) {
+      treeBlocks.push({ ...b, startRow: b.startRow + treeLines.length, endRow: b.endRow + treeLines.length });
+    }
+    for (const line of painted.lines) {
+      rows.push(line);
+      treeLines.push(line);
+    }
+  }
+  s.cachedWorkTree = { lines: treeLines, blocks: treeBlocks };
+  return rows;
+}
+
+/** Bring a row of `cachedWorkTree` into view, wherever its turn sits in the transcript. */
+export function scrollToTreeRow(s: TuiSessionState, row: number): void {
+  const line = s.cachedWorkTree.lines[row];
+  const at = line ? (s.compositor.getLastFrame()?.historyLines.indexOf(line) ?? -1) : -1;
+  if (at >= 0) s.compositor.scrollToHistoryRow(at);
 }
 
 export function clearLaneTools(s: TuiSessionState, lane: string): void {
@@ -954,6 +1039,11 @@ export function pruneTranscriptOverflow(s: TuiSessionState): void {
   if (s.transcriptBlocks.length > MAX_TRANSCRIPT_LINES) {
     s.transcriptBlocks.splice(0, s.transcriptBlocks.length - MAX_TRANSCRIPT_LINES);
   }
+  // The running turn is never the history that gets dropped.
+  const live = s.activeTree;
+  if (live && !s.transcriptBlocks.some((b) => b.kind === 'tree' && b.tree === live)) {
+    s.transcriptBlocks.unshift({ kind: 'tree', tree: live, renderedCount: 0 });
+  }
 }
 
 export function rebuildTranscriptLines(s: TuiSessionState): void {
@@ -964,7 +1054,7 @@ export function rebuildTranscriptLines(s: TuiSessionState): void {
     if (blk.kind === 'lines') {
       blk.renderedCount = blk.lines.length;
       s.transcriptLines.push(...blk.lines);
-    } else {
+    } else if (blk.kind === 'markdown') {
       const rendered = renderMarkdownAnsi(blk.source, theme, cols, {
         syntaxHighlighter: s.syntaxHighlighter,
         inlineImages: false,
@@ -1042,6 +1132,7 @@ export function resetMidStreamBuffers(s: TuiSessionState): void {
   s.activeStreamSegmentId = null;
   s.streamedRawMarkdown = '';
   s.activeTools.clear();
+  s.activeTree = null;
   s.childSessionLanes.clear();
   s.deltaDedup.reset();
   s.mdStream.reset();
@@ -1053,8 +1144,7 @@ export function hydrateSessionTranscript(s: TuiSessionState, sessionId: string):
   s.kbSelCursor = null;
   s.transcriptBlocks.length = 0;
   s.transcriptLines.length = 0;
-  s.workTreeEvents.length = 0;
-  s.workTreeEventsVersion += 1;
+  s.activeTree = null;
   const initialMessages = s.client.getState().messagesBySession[sessionId] ?? [];
   const theme = getTuiTheme(s);
   const { cols } = s.getSize();
@@ -1062,6 +1152,31 @@ export function hydrateSessionTranscript(s: TuiSessionState, sessionId: string):
     if (m.role === 'user') {
       const cardLines = renderUserMessageCard(m.content, cols, theme, s.deps.noColor);
       for (const l of cardLines) appendTextToTranscript(s, l);
+    } else if (m.role === 'assistant' && m.tools && m.tools.length > 0) {
+      const tree = createTurnTree(m.turnId ?? m.id, m.createdAt);
+      s.transcriptBlocks.push({ kind: 'tree', tree, renderedCount: 0 });
+      for (const tool of m.tools) {
+        const detail = replaceInlineDataImages(tool.detail ?? tool.error ?? '', tool.label);
+        putTreeEvent(tree, toolBead({ ...tool, detail }, 'spine'));
+      }
+      if (m.deliveryState === 'streaming') {
+        // Still running: later events carry on in this tree.
+        if (m.content) appendTreeProse(tree, 'markdown', m.content);
+        s.activeTree = tree;
+        for (const tool of m.tools) {
+          if (tool.status !== 'running') continue;
+          s.activeTools.set(tool.callId, {
+            toolName: tool.toolName,
+            label: tool.label,
+            lane: 'spine',
+            startedAt: tool.startedAt,
+          });
+        }
+      } else {
+        const outcome = m.deliveryState === 'failed' || m.deliveryState === 'cancelled' ? m.deliveryState : 'completed';
+        finishTurnTree(tree, outcome, m.updatedAt, m.content);
+        appendTextToTranscript(s, '');
+      }
     } else if (m.role === 'assistant' && m.content) {
       appendMarkdownBlock(s, m.content);
       appendTextToTranscript(s, '');

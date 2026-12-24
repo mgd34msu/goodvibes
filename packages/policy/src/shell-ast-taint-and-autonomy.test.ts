@@ -3408,7 +3408,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         summary: 'send request',
         rawInput,
         mode: 'jev-decides',
-        ownerPresent: true,
+        turnInputParty: { party: 'owner' },
         autonomyLevel: 'high',
       });
       expect(privacyStates.at(-1)).not.toMatch(/opaque|1234|999|888|12\/29|Jane/);

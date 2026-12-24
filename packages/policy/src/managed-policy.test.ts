@@ -985,7 +985,7 @@ describe('ManagedPolicy ceiling clamping & PolicyGate enforcement', () => {
         summary: 'Run build',
         command: 'bun run build',
         mode: 'jev-decides',
-        ownerPresent: true,
+        turnInputParty: { party: 'owner' },
         autonomyLevel: 'medium',
       });
       expect(withoutModel.action).toBe('ask');

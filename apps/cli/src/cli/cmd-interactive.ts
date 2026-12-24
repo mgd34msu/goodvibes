@@ -343,7 +343,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
               command: rawCmd,
               sandboxed: false,
               typedByUser: true,
-              ownerPresent: isHigh || withoutModel || curMode === 'just-vibes' || curMode === 'yolo',
+              ...(isHigh || withoutModel || curMode === 'just-vibes' || curMode === 'yolo' ? { turnInputParty: { party: 'owner' as const } } : {}),
               rawInput: { command: rawCmd },
             });
             if (dec.action === 'deny') {

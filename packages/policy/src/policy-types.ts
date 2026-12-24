@@ -35,15 +35,14 @@ export interface PolicyRequest {
   readonly targetPaths?: readonly string[] | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
   readonly rawCommandUnverifiable?: string | undefined;
+  /** Whose work the action is part of. Levels act as chosen only for the owner's, whether they are watching or a schedule started it. */
   readonly turnInputParty?: TurnInputParty | undefined;
   readonly goodvibesHomes?: readonly string[] | undefined;
   readonly sandboxed?: boolean | undefined;
   readonly mode: PermissionMode;
-  /** True for a session turn at `high` or `max` autonomy with the owner present; see `sendsOutward`. */
+  /** True for the owner's work at `high` or `max` autonomy; see `sendsOutward`. */
   readonly selfDriving?: boolean | undefined;
-  /** True when the owner can answer: not for sessions a schedule or an incoming event started. Levels act as chosen only then. */
-  readonly ownerPresent?: boolean | undefined;
-  /** At `high` with the owner present the decision model decides alone. */
+  /** At `high` the decision model decides alone in the owner's work. */
   readonly autonomyLevel?: AutonomyLevel | undefined;
   /** What the user asked for in this conversation; read only when the decision model decides alone. */
   readonly conversation?: (() => RequestContext) | undefined;

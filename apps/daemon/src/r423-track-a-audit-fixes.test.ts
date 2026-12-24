@@ -586,7 +586,7 @@ describe('Track A R423 audit fixes', () => {
         autonomous: true,
       });
       expect(gateRes.allowed).toBe(false);
-      expect(gateRes.reason).toContain('Autonomous session deferred to owner approval (fail-closed)');
+      expect(gateRes.reason).toStartWith("Not run: it needs the user's approval");
     } finally {
       tracker.dispose();
     }

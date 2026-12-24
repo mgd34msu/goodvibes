@@ -153,7 +153,7 @@ describe('SessionEngine approval concurrency slot release & interactiveOwnerPres
         autonomous: true,
       });
       expect(unattended.allowed).toBe(false);
-      expect(unattended.reason).toContain('Autonomous session deferred to owner approval (fail-closed)');
+      expect(unattended.reason).toStartWith("Not run: it needs the user's approval");
 
       // 2. interactiveOwnerPresent: true emits approval.requested and honors owner approval
       const approvalRequested = deferred<string>();

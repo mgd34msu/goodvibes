@@ -29,7 +29,9 @@ At every stop, `yolo` included, the built-in and your own `never-run` rules, OS 
 
 With no decision model set, `medium` and `high` act like `max`. The same goes for one that is set but doesn't answer; then GoodVibes tells you once and goes back to it as soon as it answers again. If a managed policy allows no level as high as `max`, they act like `low` instead.
 
-These rules are for sessions you work in. In runs nobody is there to answer for, such as schedules, the fixed rules still stop an action at every level.
+### Runs nobody is watching
+
+A level means the same in a run started by a schedule, a trigger, a watcher or a failed CI check as in a session you work in. Only the cards are different: nobody can answer one there, so an action that would get a card is not run. The agent is told so, and the run shows it. At `max` and `yolo`, and at `medium` and `high` without a decision model, there are no cards, so nothing is held back for that reason. At `high` only extremely serious damage is.
 
 ### Deletions name the actual path
 

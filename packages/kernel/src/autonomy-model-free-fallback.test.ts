@@ -81,7 +81,61 @@ describe('Kernel without a decision model', () => {
     }
   });
 
-  test('Medium and High run like Max with somebody present and fail closed with nobody, and off, low, max and yolo make no model calls', async () => {
+  test('in a run nobody is watching each level decides as in a session, and what would be a card is not run', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-k-unwatched-'));
+    const sink = new EventSink(':memory:');
+    let verdict: 'allow' | 'deny' | 'ask' = 'allow';
+    let calls = 0;
+    const engine = new SessionEngine(sink, new PolicyGate({
+      jev: { evaluate: async () => { calls += 1; return { verdict, reason: `the model says ${verdict}` }; } },
+      neverRunPatterns: [{ id: 'nr', pattern: 'terraform destroy', label: 'terraform destroy' }],
+    }));
+    try {
+      const proj = engine.upsertProject({ name: 'unwatched', path: dir });
+      const sess = engine.createSession({ projectId: proj.id, title: 'Schedule: nightly' });
+      const unwatched = (command: string, sessionId = sess.id) => engine.gateToolAction({
+        sessionId, turnId: 't', callId: 'c', workspaceRoot: dir, toolName: 'exec', riskClass: 'exec', summary: command, command, rawInput: { command }, autonomous: true,
+      });
+      // A fixed rule notices each of these.
+      const noticed = ['cat .env', 'git push --force origin main', 'docker compose up -d', 'python3 -c "print(1)"'];
+      const notRun = "Not run: it needs the user's approval, and they can't be asked here.";
+
+      for (const [mode, level] of [['just-vibes', 'max'], ['yolo', 'yolo']] as const) {
+        engine.setPermissionMode(mode, level);
+        for (const command of noticed) expect((await unwatched(command)).allowed, `${level}: ${command}`).toBe(true);
+        for (const command of ['terraform destroy', 'rm *.log']) expect((await unwatched(command)).allowed, `${level}: ${command}`).toBe(false);
+      }
+      engine.setPermissionMode('ask', 'low');
+      for (const command of noticed) expect((await unwatched(command)).reason, `low: ${command}`).toStartWith(notRun);
+      expect(calls).toBe(0);
+
+      engine.setPermissionMode('jev-decides', 'medium');
+      expect((await unwatched('git push --force origin main')).reason).toStartWith(notRun);
+      expect((await unwatched('bun run build')).allowed).toBe(true);
+
+      engine.setPermissionMode('jev-decides', 'high');
+      for (const command of noticed) expect((await unwatched(command)).allowed, `high: ${command}`).toBe(true);
+      verdict = 'deny';
+      expect(await unwatched('git push --force origin a')).toMatchObject({ allowed: false, reason: 'the model says deny' });
+      verdict = 'ask';
+      expect(await unwatched('git push --force origin b')).toMatchObject({ allowed: false, reason: `${notRun} the model says ask` });
+
+      // What came in from outside stays read-only, at every level.
+      const outside = engine.createSession({ projectId: proj.id, title: 'Channel' });
+      engine.setSessionOverrides(outside.id, { turnInputParty: { party: 'other', who: 'channel' } });
+      for (const [mode, level] of [['jev-decides', 'high'], ['just-vibes', 'max'], ['yolo', 'yolo']] as const) {
+        engine.setPermissionMode(mode, level);
+        expect((await unwatched('echo hi', outside.id)).reason, level).toContain('restricted to read-only');
+      }
+      expect(sink.listApprovals(false)).toEqual([]);
+    } finally {
+      engine.dispose();
+      sink.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Medium and High run like Max, and off, low, max and yolo make no model calls', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-k-kernel-fallback-'));
     try {
       const sink = new EventSink(':memory:');
@@ -103,7 +157,7 @@ describe('Kernel without a decision model', () => {
         },
       ];
 
-      // 1. Without a model, and with every broken one, Medium and High act like Max; with nobody present they fail closed
+      // 1. Without a model, and with every broken one, Medium and High act like Max, watched or not
       const configs: ReadonlyArray<{ readonly label: string; readonly port?: JudgmentPortLike | undefined }> = [
         { label: 'unconfigured' },
         ...brokenPorts.map((p) => ({ label: p.model, port: p })),
@@ -125,34 +179,22 @@ describe('Kernel without a decision model', () => {
               engine.resolveApproval(env.event.approval.id, false, { reason: 'owner denied' });
             }
           });
-          const interactiveRes = await engine.gateToolAction({
-            sessionId: sess.id,
-            turnId: `t-int-${level}`,
-            callId: `c-int-${level}`,
-            workspaceRoot: dir,
-            toolName: 'write',
-            riskClass: 'write',
-            summary: 'Update file',
-            targetPaths: [join(dir, 'a.ts')],
-          });
+          for (const autonomous of [false, true]) {
+            const res = await engine.gateToolAction({
+              sessionId: sess.id,
+              turnId: `t-${level}-${autonomous}`,
+              callId: `c-${level}-${autonomous}`,
+              workspaceRoot: dir,
+              toolName: 'write',
+              riskClass: 'write',
+              summary: 'Update file',
+              targetPaths: [join(dir, 'a.ts')],
+              autonomous,
+            });
+            expect(res.allowed, `${cfg.label}/${level} runs, unwatched: ${autonomous}`).toBe(true);
+          }
           unsub();
           expect(prompts, `${cfg.label}/${level} cards`).toBe(0);
-          expect(interactiveRes.allowed, `${cfg.label}/${level} runs`).toBe(true);
-
-          // Unattended (`autonomous: true`): fails closed cleanly WITHOUT hanging or emitting interactive stall
-          const unattendedRes = await engine.gateToolAction({
-            sessionId: sess.id,
-            turnId: `t-auto-${level}`,
-            callId: `c-auto-${level}`,
-            workspaceRoot: dir,
-            toolName: 'write',
-            riskClass: 'write',
-            summary: 'Unattended update file',
-            targetPaths: [join(dir, 'a.ts')],
-            autonomous: true,
-          });
-          expect(unattendedRes.allowed, `${cfg.label}/${level} unattended fail-closed`).toBe(false);
-          expect(unattendedRes.reason, `${cfg.label}/${level} unattended reason`).toContain('Autonomous session deferred');
         }
       }
 

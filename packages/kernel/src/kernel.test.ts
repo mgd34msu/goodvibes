@@ -333,7 +333,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         autonomous: true,
       });
       expect(unattendedRes.allowed).toBe(false);
-      expect(unattendedRes.reason).toContain('Autonomous session deferred');
+      expect(unattendedRes.reason).toStartWith("Not run: it needs the user's approval");
 
       // 5. At `high` a model that is not sure never makes a card: it runs or goes back to the agent, and only serious damage asks
       let goAhead = 0.9;

@@ -410,7 +410,7 @@ describe('product-reach, never-run, commandPrefix, non-owner, ReDoS & source-scr
         }
       }
 
-      // Owner reading ~/.goodvibes still escalates to ask (not deny) in non-plan modes
+      // The owner reading ~/.goodvibes is asked at Low, not refused
       const ownerDec = await gate.evaluate({
         sessionId: 's-owner',
         workspaceRoot: ws,
@@ -420,7 +420,7 @@ describe('product-reach, never-run, commandPrefix, non-owner, ReDoS & source-scr
         targetPaths: [join(gvHome, 'v4', 'config.json')],
         goodvibesHomes: [gvHome],
         turnInputParty: { party: 'owner' },
-        mode: 'just-vibes',
+        mode: 'ask',
       });
       expect(ownerDec.action).toBe('ask');
     });

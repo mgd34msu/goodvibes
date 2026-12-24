@@ -11,7 +11,7 @@ mkdirSync(join(project, 'real'));
 symlinkSync(join(project, 'real'), join(project, 'link'));
 
 const judge = (gate: PolicyGate, command: string, mode: PermissionMode) => gate.evaluate({
-  sessionId: 's', workspaceRoot: project, toolName: 'exec', riskClass: 'exec', summary: command, command, rawInput: { command }, mode, ownerPresent: true,
+  sessionId: 's', workspaceRoot: project, toolName: 'exec', riskClass: 'exec', summary: command, command, rawInput: { command }, mode, turnInputParty: { party: 'owner' },
 });
 
 describe('a deletion names the actual path', () => {

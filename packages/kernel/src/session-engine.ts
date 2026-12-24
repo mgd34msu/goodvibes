@@ -1565,10 +1565,9 @@ export class SessionEngine {
     readonly goodvibesHomes?: readonly string[] | undefined;
     readonly sandboxed?: boolean | undefined;
     readonly canIsolateNetwork?: boolean | undefined;
+    /** No card can be shown for this call. The level judges it the same; what would be a card is not run. */
     readonly autonomous?: boolean | undefined;
     readonly interactiveOwnerPresent?: boolean | undefined;
-    /** With `autonomous`: no card can be shown for this call, but it is made for a session the user is in, so it is judged by their level. */
-    readonly forUserSession?: boolean | undefined;
     readonly outgoingFields?: Readonly<Record<string, string | undefined>> | undefined;
     readonly exactMatchFields?: readonly string[] | undefined;
     readonly replyToEnvelopeSenders?: readonly string[] | undefined;
@@ -1712,19 +1711,18 @@ export class SessionEngine {
     }
     const overrides = this.getSessionOverrides(input.sessionId);
     const mode = this.permissionModeOf(input.sessionId);
-    const effectiveParty: TurnInputParty | undefined =
+    const effectiveParty: TurnInputParty =
       overrides?.turnInputParty?.party === 'other'
         ? overrides.turnInputParty
-        : input.turnInputParty ?? overrides?.turnInputParty;
+        : input.turnInputParty ?? overrides?.turnInputParty ?? { party: 'owner' };
     const rawAutonomy = overrides?.autonomyLevel
       ?? (overrides?.permissionMode ? permissionModeToAutonomyLevel(overrides.permissionMode) : this.sink.getAutonomyLevel());
     const effectiveAutonomy = this.policy.clampAutonomyLevel(rawAutonomy);
     const useAutonomousHigh = mode === 'jev-decides' && effectiveAutonomy === 'high';
-    const ownerPresent = effectiveParty?.party !== 'other'
-      && (!input.autonomous || input.interactiveOwnerPresent === true || input.forUserSession === true);
-    const selfDriving = ownerPresent && (mode === 'just-vibes' || useAutonomousHigh);
+    const forOwner = effectiveParty.party === 'owner';
+    const selfDriving = forOwner && (mode === 'just-vibes' || useAutonomousHigh);
     // `high`, `max` and `yolo` approve network use, so having read outside content never takes it away.
-    const keepsNetwork = selfDriving || (ownerPresent && mode === 'yolo');
+    const keepsNetwork = selfDriving || (forOwner && mode === 'yolo');
     const networkFor = (isolateNetwork: boolean | undefined, runsLikeMax = false) =>
       keepsNetwork || runsLikeMax
         ? { isolateNetwork: false, allowNetworkOnce: true }
@@ -1733,7 +1731,6 @@ export class SessionEngine {
     const policyReq = {
       sessionId: input.sessionId,
       ...(selfDriving ? { selfDriving: true } : {}),
-      ...(ownerPresent ? { ownerPresent: true } : {}),
       autonomyLevel: effectiveAutonomy,
       conversation: () => (requestContext ??= this.requestContext(input.sessionId)),
       workspaceRoot: input.workspaceRoot,
@@ -1817,7 +1814,7 @@ export class SessionEngine {
       return {
         allowed: false,
         scope: 'once',
-        reason: `Autonomous session deferred to owner approval (fail-closed): ${decision.reason}`,
+        reason: `Not run: it needs the user's approval, and they can't be asked here. ${decision.reason}`,
         needsApproval: true,
         ...hookExtras,
       };

@@ -750,12 +750,13 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     }
   }
 
-  // Max and YOLO run whatever the lists above let through. With nobody there to answer, the rules below still apply.
-  if (req.ownerPresent === true && (req.mode === 'just-vibes' || req.mode === 'yolo')) {
+  // Max and YOLO run whatever the lists above let through.
+  const forOwner = req.turnInputParty?.party === 'owner';
+  if (forOwner && (req.mode === 'just-vibes' || req.mode === 'yolo')) {
     return { action: 'allow', reason: `Runs at ${req.mode === 'yolo' ? 'YOLO' : 'Max'}.`, decidedBy: 'rule' };
   }
   // Medium and High do the same when no decision model is set, or the one that is set does not answer.
-  const canRunLikeMax = req.ownerPresent === true
+  const canRunLikeMax = forOwner
     && req.mode === 'jev-decides'
     && applyManagedPolicyToPermissionMode('just-vibes', ctx.managedPolicy) === 'just-vibes';
   if (canRunLikeMax && !ctx.jev) return runsLikeMax('unconfigured');
@@ -1302,7 +1303,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     }
   }
 
-  // Only with nobody there to answer, or where an organisation's limit rules out Max.
+  // Only for what isn't the owner's work, or where an organisation's limit rules out Max.
   return {
     action: 'ask',
     reason: `No decision model is set; confirm ${req.toolName} (${effectiveRiskClass}).`,

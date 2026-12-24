@@ -145,17 +145,17 @@ describe('& Graceful Model-Free Autonomy Fallback', () => {
     expect(denyRes.action).toBe('deny');
   });
 
-  test('Medium and High act like Max on every way the decision model can be missing or fail, and still ask with nobody present', async () => {
-    const unattended = makeBaseReq({ mode: 'jev-decides' });
+  test('Medium and High act like Max on every way the decision model can be missing or fail, and still ask when nothing says whose work it is', async () => {
+    const unknown = makeBaseReq({ mode: 'jev-decides' });
     const levels = [
-      makeBaseReq({ mode: 'jev-decides', ownerPresent: true, autonomyLevel: 'medium' }),
-      makeBaseReq({ mode: 'jev-decides', ownerPresent: true, autonomyLevel: 'high' }),
+      makeBaseReq({ mode: 'jev-decides', turnInputParty: { party: 'owner' }, autonomyLevel: 'medium' }),
+      makeBaseReq({ mode: 'jev-decides', turnInputParty: { party: 'owner' }, autonomyLevel: 'high' }),
     ];
     const expectLikeMax = async (gate: PolicyGate, label: string, reason: string): Promise<void> => {
       for (const req of levels) {
         expect(await gate.evaluate(req), `${label} ${req.autonomyLevel}`).toMatchObject({ action: 'allow', modelUnavailableReason: reason });
       }
-      expect(await gate.evaluate(unattended), `${label} unattended`).toMatchObject({ action: 'ask', modelUnavailableReason: reason });
+      expect(await gate.evaluate(unknown), `${label} unknown`).toMatchObject({ action: 'ask', modelUnavailableReason: reason });
     };
 
     // 1. Unconfigured evaluator (`jev: undefined`)

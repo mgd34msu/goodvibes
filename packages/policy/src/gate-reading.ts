@@ -86,9 +86,9 @@ const fusedExecGateBatteryAtHigh = composeBatteries({
   },
 });
 
-/** At High with the owner present the decision model decides: the action runs, or the agent is told why not. */
+/** At High the decision model decides in the owner's work: the action runs, or the agent is told why not. */
 export function modelDecidesAlone(req: PolicyRequest): boolean {
-  return req.ownerPresent === true && req.mode === 'jev-decides' && req.autonomyLevel === 'high';
+  return req.turnInputParty?.party === 'owner' && req.mode === 'jev-decides' && req.autonomyLevel === 'high';
 }
 
 export interface StakesTieredPorts {

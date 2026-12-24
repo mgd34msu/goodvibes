@@ -776,7 +776,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           sandboxed: daemon.hasOsContainment(),
           canIsolateNetwork: false,
           autonomous: true,
-          forUserSession: true,
           signal: daemon.daemonShutdownAbort.signal,
         });
         if (!gate.allowed) {
@@ -960,7 +959,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
             sandboxed: daemon.hasOsContainment(),
             canIsolateNetwork: false,
             autonomous: p.approved !== true,
-            forUserSession: true,
             signal: daemon.daemonShutdownAbort.signal,
           });
         } finally {

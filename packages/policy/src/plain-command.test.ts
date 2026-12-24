@@ -5,7 +5,7 @@ const decideAtMedium = async (command: string): Promise<string> => {
   const gate = new PolicyGate({ jev: { evaluate: async () => ({ verdict: 'allow', reason: 'fine' }) } });
   const decision = await gate.evaluate({
     sessionId: 's', workspaceRoot: '/work/app', toolName: 'exec', riskClass: 'exec', summary: command,
-    command, rawInput: { command }, mode: 'jev-decides', ownerPresent: true, goodvibesHomes: ['/home/me/.goodvibes'],
+    command, rawInput: { command }, mode: 'jev-decides', turnInputParty: { party: 'owner' }, goodvibesHomes: ['/home/me/.goodvibes'],
   });
   return `${decision.action}: ${command}`;
 };

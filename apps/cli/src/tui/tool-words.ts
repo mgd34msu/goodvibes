@@ -202,6 +202,8 @@ export function describeResult(
   if (status === 'cancelled') return [{ text: 'cancelled', tone: 'plain' }];
   // How an agent did is on its own row.
   if (status === 'done' && toolKey(toolName) === 'delegatewait') return [];
+  // The id of a background command that was stopped says nothing.
+  if (status === 'done' && toolKey(toolName) === 'bgexec' && /^bg[-_][\w-]+$/.test(detail.trim())) return [];
   if (status === 'error') {
     const exit = failedExit(detail);
     if (exit) return [{ text: exit, tone: 'warn' }];

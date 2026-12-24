@@ -993,6 +993,10 @@ export interface CompositorSearchState {
   readonly active: boolean;
   readonly query: string;
   readonly matchIndex: number;
+  /** Rows that hide what is searched for; each is a match as well. */
+  readonly closedRows?: { has(line: Line): boolean } | undefined;
+  /** How many closed rows may still be opened to show the match the search went to. */
+  readonly rowsToOpen?: number | undefined;
 }
 
 export interface CompositorRenderState {
@@ -1042,18 +1046,18 @@ export interface ScreenFrame {
   readonly scrollOffset: number;
   readonly maxScrollOffset: number;
   readonly searchMatchCount: number;
+  /** The row of `historyLines` the search is at. */
+  readonly searchRow?: number | undefined;
   readonly footerTargets?: readonly FooterHitTarget[] | undefined;
   readonly modalHitTargets?: readonly ModalScreenHitTarget[] | undefined;
   /** Approval ID whose full approval bar (header, detail, and action row) is unobstructed and visible on screen. */
   readonly visibleApprovalId?: string | undefined;
 }
 
-/** Highlight case-insensitive search hits on a plain or ANSI-stripped transcript row (safe for length-changing Unicode case folds like `İ` -> `i\u0307`). */
-function highlightSearchRow(line: string, query: string, isCurrentMatch: boolean, noColor: boolean): string {
-  if (!query) return line;
-  const plain = stripAnsi(line);
+/** Where a search finds its text, whatever its case (safe for length-changing Unicode case folds like `İ` -> `i\u0307`). */
+function searchHits(plain: string, query: string): ReadonlyArray<{ readonly start: number; readonly end: number }> {
   const qLower = query.toLowerCase();
-  if (!qLower) return line;
+  if (!qLower) return [];
 
   let lower = '';
   const charStarts: number[] = [];
@@ -1081,6 +1085,29 @@ function highlightSearchRow(line: string, query: string, isCurrentMatch: boolean
     }
     pos = hit + qLower.length;
   }
+  return matches;
+}
+
+/** A transcript row with what a search found in it marked, and the rest in its own colors. */
+function highlightSearchCells(line: Line, query: string, isCurrentMatch: boolean, tokens: TuiThemeTokens): Line {
+  const hits = searchHits(line.map((c) => c.char).join(''), query);
+  if (hits.length === 0) return line;
+  const mark = isCurrentMatch
+    ? { fg: tokens.selectedListItemText, bg: tokens.warning, bold: true, dim: false }
+    : { fg: tokens.selectedListItemText, bg: tokens.textMuted, dim: false };
+  let at = 0;
+  return line.map((cell) => {
+    // The second half of a wide character has no text of its own and goes with the first.
+    const from = cell.char === '' ? at - 1 : at;
+    at += cell.char.length;
+    return hits.some((h) => from >= h.start && from < h.end) ? { ...cell, ...mark } : cell;
+  });
+}
+
+/** The same on a row as text, which has no colors left but the marks. */
+function highlightSearchRow(line: string, query: string, isCurrentMatch: boolean, noColor: boolean): string {
+  const plain = stripAnsi(line);
+  const matches = searchHits(plain, query);
   if (matches.length === 0) return line;
 
   const open = noColor ? '[' : (isCurrentMatch ? '\x1b[1;30;43m' : '\x1b[7m');
@@ -1663,6 +1690,7 @@ export function buildScreenFrame(
   let maxScroll = 0;
   let scrollTop = 0;
   let searchMatchCount = 0;
+  let searchRow: number | undefined;
   let searchStatusRow = '';
   const hasTranscript = state.transcriptLines.length > 0;
 
@@ -1707,7 +1735,7 @@ export function buildScreenFrame(
     if (searchQuery) {
       const qLower = searchQuery.toLowerCase();
       wrappedTranscript.forEach((entry, idx) => {
-        if (entry.plainLower.includes(qLower)) {
+        if (entry.plainLower.includes(qLower) || state.search?.closedRows?.has(entry.line)) {
           matchLineIndices.push(idx);
         }
       });
@@ -1725,6 +1753,7 @@ export function buildScreenFrame(
       : undefined;
 
     if (activeMatchLine !== undefined) {
+      searchRow = activeMatchLine;
       const targetOffsetFromBottom = Math.max(
         0,
         Math.min(maxScroll, wrappedTranscript.length - 1 - activeMatchLine - Math.floor(scrolledSliceHeight / 2)),
@@ -1750,9 +1779,14 @@ export function buildScreenFrame(
       const absIdx = startIndex + i;
       const item = slice[i]!;
       if (searchQuery) {
-        const rendered = fitDisplayWidth(highlightSearchRow(item.text, searchQuery, absIdx === activeMatchLine, noColor), cols);
+        // A closed row with the match inside shows it on its fold mark.
+        const isInside = state.search?.closedRows?.has(item.line) && !item.plainLower.includes(searchQuery.toLowerCase());
+        const shownMatch = isInside ? /[▸>…]/.exec(stripAnsi(item.text))?.[0] ?? '' : searchQuery;
+        const rendered = fitDisplayWidth(highlightSearchRow(item.text, shownMatch, absIdx === activeMatchLine, noColor), cols);
         viewportRows.push(rendered);
-        viewportCellLines.push(stringToLine(rendered, { width: cols }));
+        viewportCellLines.push(noColor
+          ? stringToLine(rendered, { width: cols })
+          : highlightSearchCells(item.line, shownMatch, absIdx === activeMatchLine, tokens));
       } else {
         viewportRows.push(item.fittedText);
         viewportCellLines.push(item.line);
@@ -2095,6 +2129,7 @@ export function buildScreenFrame(
     scrollOffset: clampedScroll,
     maxScrollOffset: maxScroll,
     searchMatchCount,
+    ...(searchRow !== undefined ? { searchRow } : {}),
     footerTargets,
     modalHitTargets,
     ...(visibleApprovalId !== undefined ? { visibleApprovalId } : {}),

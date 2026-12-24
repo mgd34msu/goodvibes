@@ -35,6 +35,7 @@ import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
 export * from './core-records.ts';
 export * from './tool-output.ts';
+export * from './message-parts.ts';
 export * from './transcript.ts';
 export * from './handoff-and-rooms.ts';
 export * from './execution-schemas.ts';

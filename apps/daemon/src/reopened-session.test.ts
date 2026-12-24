@@ -1,0 +1,99 @@
+import { describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { AgentRunRecord, SessionRecord } from '@goodvibes/contracts';
+import type { AgentDriver } from '@goodvibes/driver-core';
+import { startDaemon } from './server.ts';
+
+describe('A session opened again', () => {
+  test('has each reply in the order it happened, the agents it started, and the notes shown, as the app that watched it has them', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'gv-reopened-'));
+    let client: GoodVibesClient | undefined;
+    let main = '';
+    let project = '';
+    const driver: AgentDriver = {
+      id: 'native',
+      displayName: 'GoodVibes Native',
+      capabilities: { streaming: true, tools: true, steer: true, rollback: true, usageProbe: false },
+      async probeStatus() {
+        return { id: 'native', displayName: 'GoodVibes Native', installed: true, authenticated: true, models: ['openai/gpt-4.1'], capabilities: this.capabilities };
+      },
+      async startSession(opts) {
+        return {
+          driverId: 'native',
+          sessionId: opts.sessionId,
+          async sendTurn(prompt, cb) {
+            if (!prompt.includes('Look around')) {
+              cb.onToolCall({ callId: 'inner', toolName: 'read', status: 'running', label: 'Read b.ts', startedAt: Date.now() });
+              cb.onToolResult('inner', 'done', 'b.ts (3/3 lines)', undefined, { kind: 'code', text: 'a\nb\nc', path: 'b.ts' });
+              cb.onDelta('Nothing odd.');
+              return { content: 'Nothing odd.', cancelled: false };
+            }
+            cb.onThinkingDelta?.('First the file.');
+            cb.onDelta('I will look.');
+            cb.onToolCall({ callId: 'c1', toolName: 'read', status: 'running', label: 'Read a.ts', startedAt: Date.now() });
+            cb.onToolResult('c1', 'done', 'a.ts (1/1 lines)', undefined, { kind: 'code', text: 'one', path: 'a.ts' });
+            cb.onThinkingDelta?.('Now ask for help.');
+            const helperDone = turnEnds((id) => id !== main);
+            await client!.call('delegate.spawn', { projectId: project, parentSessionId: main, title: 'helper', prompt: 'check b.ts' });
+            await helperDone;
+            cb.onDelta('All fine.');
+            return { content: 'All fine.', cancelled: false };
+          },
+          async interrupt() {},
+          async stop() {},
+        };
+      },
+    };
+    const turnEnds = (isIt: (sessionId: string) => boolean): Promise<void> => new Promise((resolve) => {
+      const stop = client!.subscribeEvents((env) => {
+        if (env.event.type !== 'turn.completed' || !isIt(env.event.sessionId)) return;
+        stop();
+        resolve();
+      });
+    });
+    const daemon = await startDaemon({ port: 0, dataDir, writeDiscoveryFile: false, customDrivers: [driver] });
+    const again = new GoodVibesClient({ wsUrl: daemon.wsUrl, token: daemon.token, reconnect: false });
+    try {
+      client = new GoodVibesClient({ wsUrl: daemon.wsUrl, token: daemon.token, reconnect: false });
+      await client.connect();
+      project = (await client.call<{ id: string }>('project.upsert', { name: 'demo', path: dataDir })).id;
+      main = (await client.call<SessionRecord>('session.create', { projectId: project, title: 'Look' })).id;
+      const done = turnEnds((id) => id === main);
+      await client.call('turn.send', { sessionId: main, content: 'Look around' });
+      await done;
+      const secret = ['ghp', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'].join('_');
+      const note = { sessionId: main, id: 'note-1', text: `$ env\nTOKEN=${secret}`, tone: 'plain' };
+      await client.call('session.note', note);
+      await client.call('session.note', { ...note, text: 'sent a second time' });
+
+      const reply = client.getState().messagesBySession[main]!.findLast((m) => m.role === 'assistant')!;
+      expect(reply.parts?.map((p) => p.kind)).toEqual(['thinking', 'text', 'tool', 'thinking', 'agent', 'text']);
+
+      await again.connect();
+      await again.loadSessionDetail(main);
+      const saved = again.getState();
+      const savedReply = saved.messagesBySession[main]!.findLast((m) => m.role === 'assistant')!;
+      expect(savedReply.parts).toEqual(reply.parts!);
+      expect(savedReply.content).toBe(reply.content);
+      expect(savedReply.thinking).toBe('First the file.Now ask for help.');
+      expect(saved.notesBySession?.[main]).toEqual(client.getState().notesBySession![main]!);
+      expect(saved.notesBySession?.[main]).toHaveLength(1);
+      expect(saved.notesBySession?.[main]?.[0]).toMatchObject({ id: 'note-1', afterMessageId: savedReply.id });
+      expect(JSON.stringify(saved.notesBySession)).not.toContain(secret);
+
+      const [agent] = saved.agentRunsBySession![main]!;
+      expect(agent).toMatchObject({ title: 'helper', status: 'completed', tools: 1 });
+      const { agents } = await again.call<{ agents: AgentRunRecord[] }>('session.agentRuns', { sessionId: main, agentIds: [agent!.sessionId] });
+      expect(agents[0]?.message?.parts?.map((p) => p.kind)).toEqual(['tool', 'text']);
+      expect(agents[0]?.task).toContain('check b.ts');
+    } finally {
+      client?.disconnect();
+      again.disconnect();
+      await daemon.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});

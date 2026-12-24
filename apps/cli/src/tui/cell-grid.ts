@@ -1131,7 +1131,8 @@ export class DiffEngine {
           parts.push(`\x1b[${y + 1};${x + 1}H${linkOut}${sgrOut}${safeChar}`);
         }
         lastEmitY = y;
-        lastEmitX = x + charWidth;
+        // Terminals disagree on how wide characters made of several are, so what comes next is placed by itself.
+        lastEmitX = safeChar.length > 1 && [...safeChar].length > 1 ? -2 : x + charWidth;
       }
     }
 

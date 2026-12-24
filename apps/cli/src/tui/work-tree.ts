@@ -92,6 +92,9 @@ export const LANE_PALETTE: readonly string[] = [
   '#58a6ff', '#d2a8ff', '#7ee787', '#ffa657', '#ff7b72', '#79c0ff', '#e3b341', '#f778ba',
 ];
 
+/** The lanes after the theme's own four colors, dark enough to read on a light background. */
+const LIGHT_LANES: readonly string[] = ['#bc4c00', '#1b7c83', '#7d4e00', '#bf3989'];
+
 /** A tool call's kept output, by the call it belongs to. */
 export interface ToolOutputSource {
   readonly sessionId: string;
@@ -598,7 +601,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       (ev) => foldedIds.has(ev.id) || (Boolean(ev.folded) && !options.unfoldedIds?.has(ev.id)),
       (ev) => foldedIds.has(ev.id) || ((narrow || Boolean(ev.foldsItself)) && !options.unfoldedIds?.has(ev.id)),
     ), expandedIds);
-    const palette = [tokens.primary, tokens.secondary, tokens.info, tokens.accent, ...LANE_PALETTE.slice(4)];
+    const palette = [tokens.primary, tokens.secondary, tokens.info, tokens.accent, ...(options.isLight ? LIGHT_LANES : LANE_PALETTE.slice(4))];
     return { visibleEvents, layout: layoutLaneGraph(visibleEvents, palette) };
   };
   let arranged = arrange(false);
@@ -968,6 +971,13 @@ export class WorkTreeFocusController {
       this.expanded.add(block.id);
     }
     this.revision += 1;
+  }
+
+  /** Show what is inside a closed row, or the rest of a call that is open, without selecting it. */
+  openRow(block: PaintedWorkTreeBlock): void {
+    if (block.code) this.setExpanded(block.code.id, true);
+    else if (block.kind === 'bead') this.open(block);
+    else this.setFolded(block.id, false);
   }
 
   /** Show all of an opened call or of long code, or put long code away again. */

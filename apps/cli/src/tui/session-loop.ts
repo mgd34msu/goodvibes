@@ -110,6 +110,7 @@ import {
   type RpcModelCatalogResponse,
   type TuiSessionActions,
 } from './tui-state.ts';
+import { openSearchedRow } from './closed-matches.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
 
@@ -123,6 +124,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const frameScheduler = createFrameScheduler(() => {
     renderTuiFrame(tui);
     loadWantedOutputs(tui, renderNow);
+    openSearchedRow(tui, renderNow);
     syncSpinner();
   }, { syncRender, ...deps.frameSchedulerOptions });
   const scheduleRender = (priority: RenderPriority = 'immediate'): void => frameScheduler.scheduleRender(priority);

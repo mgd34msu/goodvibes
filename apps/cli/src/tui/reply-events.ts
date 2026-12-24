@@ -99,7 +99,7 @@ const isPlan = (tool: ToolActivitySummary): boolean => tool.toolName === 'todo';
 /** What an opened call shows, given the text it gave back. */
 export function toolBody(output: ToolOutput, failed: boolean, error: string, plan = false): ToolBody {
   // The row says the exit code already.
-  const text = failed ? output.text.replace(/^Exit code \d+(?:\n|$)/, '') : output.text;
+  const text = failed ? output.text.replace(/^Exit code \d+(?:\n|$)|^exit \d+$/, '') : output.text;
   const why = failed ? error.trim() : '';
   const isSaid = !why || /^(?:Exited with|Exit) code \d+$/.test(why) || output.text.includes(why);
   return {

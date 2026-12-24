@@ -15,6 +15,8 @@ export interface PendingStreamingDelta {
   readonly turnId: string;
   readonly assistantMessageId: string;
   readonly offset: number;
+  /** When the first of it came. */
+  readonly at: number;
   delta: string;
 }
 
@@ -52,7 +54,7 @@ function buildLiveDeltaEnvelope(item: PendingStreamingDelta): EventEnvelope {
   return {
     seq: 0,
     eventId: randomUUID(),
-    ts: Date.now(),
+    ts: item.at,
     sessionId: item.sessionId,
     event: item.kind === 'turn.delta'
       ? {
@@ -157,6 +159,7 @@ export class StreamingDeltaCoalescer {
     }
     const nextEnd = offset + event.delta.length;
     this.deltaOffsets.set(key, nextEnd);
+    const at = Date.now();
 
     const existingDurable = this.pendingDurable.get(key);
     if (existingDurable) {
@@ -168,6 +171,7 @@ export class StreamingDeltaCoalescer {
         turnId: event.turnId,
         assistantMessageId: event.assistantMessageId,
         offset,
+        at,
         delta: event.delta,
       });
     }
@@ -183,6 +187,7 @@ export class StreamingDeltaCoalescer {
             turnId: event.turnId,
             assistantMessageId: event.assistantMessageId,
             offset,
+            at,
             delta: event.delta,
           }),
         );
@@ -197,6 +202,7 @@ export class StreamingDeltaCoalescer {
             turnId: event.turnId,
             assistantMessageId: event.assistantMessageId,
             offset,
+            at,
             delta: event.delta,
           });
         }
@@ -257,7 +263,7 @@ export class StreamingDeltaCoalescer {
 
   collectDurableBatch(): {
     readonly keys: readonly string[];
-    readonly entries: ReadonlyArray<{ readonly event: SessionEvent; readonly sessionId: string }>;
+    readonly entries: ReadonlyArray<{ readonly event: SessionEvent; readonly sessionId: string; readonly at: number }>;
   } {
     if (this.durableFlushTimer) {
       clearTimeout(this.durableFlushTimer);
@@ -267,12 +273,13 @@ export class StreamingDeltaCoalescer {
       return { keys: [], entries: [] };
     }
     const keys: string[] = [];
-    const entries: Array<{ readonly event: SessionEvent; readonly sessionId: string }> = [];
+    const entries: Array<{ readonly event: SessionEvent; readonly sessionId: string; readonly at: number }> = [];
     for (const [key, item] of this.pendingDurable.entries()) {
       keys.push(key);
       if (!item.delta) continue;
       entries.push({
         sessionId: item.sessionId,
+        at: item.at,
         event: item.kind === 'turn.delta'
           ? {
               type: 'turn.delta',

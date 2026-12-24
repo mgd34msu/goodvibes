@@ -58,7 +58,7 @@ export const BODY_LINES = 12;
 /** Leaving out fewer lines than this saves nothing. */
 const MIN_LEFT_OUT = 3;
 /** Longer code in a reply shows this many lines and folds the rest. */
-const REPLY_CODE_LINES = 40;
+export const REPLY_CODE_LINES = 40;
 /** Rows line up with a tool call's name, right of its fold mark. */
 const BODY_INDENT = 2;
 const RIGHT_MARGIN = 2;

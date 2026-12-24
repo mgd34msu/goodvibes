@@ -5,7 +5,7 @@
  * narrow column says how many are missing, and a link under the table opens all of it.
  */
 import { createHash } from 'node:crypto';
-import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
+import { safeTerminalLink, sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import type { CopySource, FullTable } from './cell-grid.ts';
 import type { ReplyCodeRow } from './code-rows.ts';
 import { ansiBold, ansiItalic, ansiWrap, hexToFgSgr, type TuiThemePalette } from './themes.ts';
@@ -35,13 +35,36 @@ const MAX_WORD_WIDTH = 24;
 /** Cell padding on both sides and one vertical line. */
 const COLUMN_FRAME = 3;
 
-/** `code`, **bold** and *italic* inside one line of Markdown. */
-export function formatMarkdownInline(text: string, theme: TuiThemePalette): string {
+/** Text that opens something when it is clicked. */
+const linkSgr = (theme: TuiThemePalette): string => `${theme.tokens ? hexToFgSgr(theme.tokens.info) : theme.accent}\x1b[4m`;
+
+/** A link by its name alone, or with where it goes when it cannot be clicked. */
+function formatLink(label: string, target: string, theme: TuiThemePalette): string {
+  const name = formatEmphasis(label, theme);
+  const url = theme.accent ? safeTerminalLink(target) : undefined;
+  if (url && /^(?:https?|mailto):/i.test(url)) return `\x1b]8;;${url}\x1b\\${ansiWrap(linkSgr(theme), stripAllAnsi(name))}\x1b]8;;\x1b\\`;
+  return target === label || target === `mailto:${label}` ? name : `${name} (${target})`;
+}
+
+function formatEmphasis(text: string, theme: TuiThemePalette): string {
   const colorOn = Boolean(theme.accent);
   return text
-    .replace(/`([^`]+)`/g, (_m, c: string) => ansiWrap(theme.code, c))
     .replace(/\*\*([^*]+)\*\*/g, (_m, b: string) => ansiBold(b, colorOn))
     .replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, (_m, it: string) => ansiItalic(it, colorOn));
+}
+
+/** Code, or a link that is not a picture; the address may hold one pair of brackets and be followed by a title. */
+const CODE_OR_LINK_RE = /`([^`]+)`|(?<!!)\[((?:[^[\]]|\[[^[\]]{0,200}\]){1,500})\]\(<?((?:[^\s()<>]|\([^\s()<>]{0,500}\)){1,2048})>?(?:\s+"[^"]{0,500}")?\)/g;
+
+/** `code`, **bold**, *italic* and [links](https://example.com) inside one line of Markdown. */
+export function formatMarkdownInline(text: string, theme: TuiThemePalette): string {
+  // Stars around code or a link go with it, so those are put in once the rest is styled.
+  const done: string[] = [];
+  const marked = text.replace(CODE_OR_LINK_RE, (_m, code: string | undefined, label: string, target: string) => {
+    done.push(code !== undefined ? ansiWrap(theme.code, code) : formatLink(label.replaceAll('`', ''), target, theme));
+    return `\0${done.length - 1}\0`;
+  });
+  return formatEmphasis(marked, theme).replace(/\0(\d+)\0/g, (_m, i: string) => done[Number(i)] ?? '');
 }
 
 export function isTableRow(line: string): boolean {
@@ -211,7 +234,7 @@ export function renderMarkdownTable(source: readonly string[], theme: TuiThemePa
   if (hidden > 0) {
     const markdown = source.map(sanitizeDisplayText).join('\n');
     const id = createHash('sha256').update(markdown).digest('hex').slice(0, 12);
-    const link = `${theme.tokens ? hexToFgSgr(theme.tokens.info) : theme.accent}\x1b[4mOpen full table\x1b[0m`;
+    const link = `${linkSgr(theme)}Open full table\x1b[0m`;
     out.push({
       text: `${ansiWrap(theme.muted, `${hidden} more column${hidden === 1 ? '' : 's'} · `)}${link}`,
       opens: { id, markdown },

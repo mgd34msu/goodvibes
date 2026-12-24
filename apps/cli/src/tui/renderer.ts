@@ -308,13 +308,16 @@ function formatMarkdownProseLine(raw: string, theme: TuiThemePalette, width: num
   const safeRaw = stripAllAnsi(raw);
   const colorOn = Boolean(theme.accent);
   const headingMatch = /^(#{1,6})\s+(.*)$/.exec(safeRaw);
-  if (headingMatch) return ansiWrap(theme.heading, headingMatch[2]!);
+  if (headingMatch) return ansiWrap(theme.heading, formatMarkdownInline(headingMatch[2]!, theme).replaceAll('\x1b[0m', `\x1b[0m${theme.heading}`));
   if (/^[-*_]{3,}\s*$/.test(safeRaw)) return ansiWrap(theme.border, '─'.repeat(Math.min(width, 72)));
   let line = safeRaw;
   if (line.startsWith('> ')) {
     line = `${ansiWrap(theme.accent, '▎')} ${ansiDim(line.slice(2), colorOn)}`;
   } else if (/^\s*[-*]\s+/.test(line)) {
-    line = line.replace(/^(\s*)[-*]\s+/, `$1${ansiWrap(theme.accent, '•')} `);
+    line = line.replace(/^(\s*)[-*]\s+(?:\[([ xX])\]\s+)?/, (_m, indent: string, box: string | undefined) => {
+      const mark = box === undefined ? ansiWrap(theme.accent, '•') : box === ' ' ? ansiWrap(theme.muted, '○') : ansiWrap(theme.success, '✓');
+      return `${indent}${mark} `;
+    });
   }
   return formatMarkdownInline(line, theme);
 }

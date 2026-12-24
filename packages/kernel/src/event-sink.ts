@@ -82,6 +82,8 @@ export interface CommitEntry {
   readonly sessionId?: string | undefined;
   /** The text a tool gave back, saved with its `turn.tool_result` and left out of the event. */
   readonly toolOutput?: string | undefined;
+  /** When it happened, if that was before now. */
+  readonly at?: number | undefined;
 }
 
 export interface OutboxEffectInput {
@@ -1102,16 +1104,17 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       for (const entry of entries) {
         const eventId = randomUUID();
         const sessionId = entry.sessionId ?? inferSessionId(entry.event);
+        const at = entry.at ?? now;
         const res = insertEvent.run(
           eventId,
-          now,
+          at,
           sessionId ?? null,
           entry.event.type,
           JSON.stringify(entry.event),
         );
         const seq = Number(res.lastInsertRowid);
         lastSeq = seq;
-        this.applyProjection(entry.event, now);
+        this.applyProjection(entry.event, at);
         if (entry.toolOutput !== undefined && entry.event.type === 'turn.tool_result') {
           this.db.query('INSERT OR REPLACE INTO tool_outputs (session_id, turn_id, call_id, body) VALUES (?, ?, ?, ?)')
             .run(entry.event.sessionId, entry.event.turnId, entry.event.callId, Bun.zstdCompressSync(entry.toolOutput));
@@ -1119,7 +1122,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         committed.push({
           seq,
           eventId,
-          ts: now,
+          ts: at,
           ...(sessionId !== undefined ? { sessionId } : {}),
           event: entry.event,
         });

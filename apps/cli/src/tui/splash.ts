@@ -74,7 +74,7 @@ function collapseHome(dir: string, env: Readonly<Record<string, string | undefin
 }
 
 function versionLine(version: string): string {
-  return `　✦　v${sanitizeDisplayText(version)}　█　terminal AI assistant　█　自動ｺｰﾄﾞ 　✦`;
+  return `　✦　v${sanitizeDisplayText(version)}　█　terminal AI assistant　█　自動コード　✦`;
 }
 
 function metaLine(text: string, columns: number): string {

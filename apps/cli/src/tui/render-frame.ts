@@ -4,6 +4,7 @@ import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { completeAtFileCandidates } from '../tui-helpers.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
+import { closedMatches } from './closed-matches.ts';
 import type { CompositorModalState, SlashCompletionOverlayState } from './compositor.ts';
 import {
   buildAutonomyModal,
@@ -681,7 +682,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService),
     ...(pluginWidgets ? { pluginWidgets } : {}),
     modal: s.modal,
-    search: s.search,
+    search: { ...s.search, closedRows: closedMatches(s) },
     slashCompletions,
     keybindings: s.keybindings,
     theme,

@@ -37,6 +37,7 @@ import {
   type ProviderFilterTab,
 } from './modals.ts';
 import type { FullTable } from './cell-grid.ts';
+import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { tableAsRecords } from './markdown-table.ts';
 import { filterPickerItems } from './palette.ts';
@@ -203,7 +204,11 @@ function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyR
   tui.pressedTreeRow = undefined;
   // The transcript can move between pressing and letting go.
   if (block?.id !== pressed) return;
-  if (!block) {
+  const link = tui.compositor.getLastFrame()?.historyLines[historyRow]?.[col]?.link;
+  if (link && /^(?:https?|mailto):/i.test(link)) {
+    if (tui.deps.openFile?.(link) ?? openWithDesktop(link, tui.cwd)) actions.setTransientStatus(`Opened ${link}`);
+    else actions.setTransientStatus(link);
+  } else if (!block) {
     tui.workTreeFocus.leaveFocus();
   } else if (block.table && tui.cachedWorkTree.lines[block.startRow]?.[col]?.underline) {
     // The link itself opens at the first click, as links do.
@@ -987,7 +992,8 @@ export function handleTerminalEvent(
       tui.search = { active: false, query: '', matchIndex: 0 };
       actions.renderNow();
     } else if (ev.name === 'return') {
-      tui.search = { ...tui.search, matchIndex: tui.search.matchIndex + (ev.shift ? -1 : 1) };
+      const step = searchedClosedRow(tui) ? 0 : ev.shift ? -1 : 1;
+      tui.search = { ...tui.search, matchIndex: tui.search.matchIndex + step, rowsToOpen: MAX_ROWS_TO_OPEN };
       actions.renderNow();
     } else if (ev.name === 'backspace') {
       tui.search = { ...tui.search, query: deleteLastCodePoint(tui.search.query), matchIndex: 0 };

@@ -243,6 +243,18 @@ export interface BeadGroup {
   readonly members: readonly Bead[];
 }
 
+/** How long the calls took, counting the time several ran at once only once. */
+function timeSpent(calls: readonly Bead[]): number {
+  let total = 0;
+  let until = 0;
+  for (const { startedAt = 0, elapsedMs = 0 } of [...calls].sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0))) {
+    const end = startedAt + elapsedMs;
+    total += Math.max(0, end - Math.max(startedAt, until));
+    until = Math.max(until, end);
+  }
+  return total;
+}
+
 function groupRow(kind: ToolGroup, members: readonly Bead[]): Bead {
   const args = new Set(members.map((m) => m.arg ?? m.id));
   const [only] = args;
@@ -260,7 +272,7 @@ function groupRow(kind: ToolGroup, members: readonly Bead[]): Bead {
     ...(members.every((m) => m.count !== undefined)
       ? { result: [{ text: kind === 'read' ? countOf(total, 'line') : countOf(total, 'match', 'matches'), tone: 'plain' }] }
       : {}),
-    elapsedMs: members.reduce((n, m) => n + (m.elapsedMs ?? 0), 0),
+    elapsedMs: timeSpent(members),
     members: members.map((m) => m.id),
   };
 }

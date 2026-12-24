@@ -218,7 +218,7 @@ function paintTableRow(text: string, table: NonNullable<MarkdownRow['table']>, c
 }
 
 /** What later rows of a wrapped line stay lined up under: a bullet or number's text, a quote bar, a code frame, an indent. */
-const HANGING_INDENT_RE = /^(?:[│▎] |\s*(?:(?:•|\d{1,3}[.)])\s+)?)/;
+const HANGING_INDENT_RE = /^(?:[│▎] |\s*(?:(?:[•✓○]|\d{1,3}[.)])\s+)?)/;
 
 /** Painted rows that were read before; a turn that grows keeps most of its rows. */
 const finishedRows = new WeakMap<Line, { readonly cols: number; readonly rows: readonly WrappedTranscriptRow[] }>();

@@ -3,13 +3,17 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { GoodVibesClient, RouteKind } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
+  partsOf,
+  partTexts,
   permissionModeToAutonomyLevel,
+  type AgentRunRecord,
   type ApprovalRecord,
   type AttachmentRecord,
   type AutonomyLevel,
+  type MessageRecord,
   type PermissionMode,
+  type SessionNote,
   type SessionRecord,
-  type ToolActivitySummary,
 } from '@goodvibes/contracts';
 import type {
   CliHostsListResult,
@@ -17,6 +21,7 @@ import type {
   CliHostSwitchResult,
   SavedHostProfile,
 } from '../cli-hosts.ts';
+import { redactCommandLineForHistory } from '../commands.ts';
 import type {
   ResourceInspectorModalKind,
   SlashCommandContext,
@@ -26,11 +31,12 @@ import type {
 } from '../commands.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent } from '../plugin-ui-events.ts';
-import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
-import { sanitizeStyledAnsi, stripAllAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
+import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
+import { sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
 import { probeTermCaps, type Line } from './cell-grid.ts';
-import { ComposerBuffer, createPasteBurstGuard } from './composer.ts';
+import { ComposerBuffer, createPasteBurstGuard, type ComposerDraft } from './composer.ts';
 import {
+  renderTurnFailureLines,
   renderUserMessageCard,
   TerminalInputDecoder,
   TuiCompositor,
@@ -39,7 +45,6 @@ import {
   type ScreenFrame,
 } from './compositor.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
-import { sanitizeImageAlt } from './inline-images.ts';
 import { KeybindingsManager } from './keybindings.ts';
 import type {
   ChangedFileEntry,
@@ -82,17 +87,9 @@ import { BookmarkStore, SelectionManager, type ClipboardContent, type CopyOutcom
 import { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { ansiWrap, getThemeTokens, type TuiThemePalette } from './themes.ts';
 import { selectTextRow, textRowBlock } from './tree-row.ts';
-import {
-  appendTreeProse,
-  createTurnTree,
-  finishTurnTree,
-  paintTurnTree,
-  putTreeEvent,
-  toolBead,
-  type TurnOutcome,
-  type TurnTree,
-  type TurnTreePaintContext,
-} from './turn-tree.ts';
+import type { AgentWork } from './reply-events.ts';
+import { countOf } from './tool-words.ts';
+import { createTurnTree, paintTurnTree, updateTurnTree, type TurnTree, type TurnTreePaintContext } from './turn-tree.ts';
 import {
   detectLaneGlyphMode,
   LANE_GLYPHS,
@@ -329,11 +326,23 @@ export function isSessionScopedWorkspaceModal(wm: ActiveWorkspaceModal | null): 
   }
 }
 
+/** What stands under a reply that has ended. */
+interface ReplyEnd {
+  readonly usage?: MessageRecord['usage'];
+  readonly state: MessageRecord['deliveryState'];
+  readonly error?: string | undefined;
+}
+
 export type TranscriptBlock =
-  | { readonly kind: 'lines'; readonly lines: readonly TranscriptRow[]; renderedCount: number; readonly streamSegmentId?: number | undefined }
-  | { readonly kind: 'markdown'; readonly source: string; renderedCount: number; readonly streamSegmentId?: number | undefined }
-  /** A turn that used tools: its rows are painted here at render time, so it holds none of `transcriptLines`. */
-  | { readonly kind: 'tree'; readonly tree: TurnTree; renderedCount: 0; readonly streamSegmentId?: undefined };
+  /** Text as it was shown; with a `replyId`, what has arrived so far of a reply that is all text. */
+  | { readonly kind: 'lines'; readonly lines: readonly TranscriptRow[]; renderedCount: number; readonly replyId?: string | undefined }
+  /** A message of the user's. */
+  | { readonly kind: 'card'; readonly text: string; renderedCount: number }
+  /** The text of a reply that is all text. */
+  | { readonly kind: 'markdown'; readonly source: string; renderedCount: number; readonly replyId?: string | undefined }
+  /** A reply that did more than write: its rows are painted at render time, so it holds none of `transcriptLines`. */
+  | { readonly kind: 'tree'; readonly tree: TurnTree; renderedCount: 0 }
+  | { readonly kind: 'end'; readonly endOf: string; readonly end: ReplyEnd; renderedCount: number };
 
 export interface FullScreenTuiController {
   readonly getLastFrame: () => ScreenFrame | null;
@@ -372,7 +381,8 @@ export interface FullScreenTuiDeps {
   readonly executeLine: (
     line: string,
     io: {
-      readonly out: (s: string) => void;
+      /** Show text in the transcript, and keep it with the session unless told not to. */
+      readonly out: (s: string, isKept?: boolean) => void;
       readonly errOut: (s: string) => void;
       readonly getSessionId: () => string;
       readonly setSessionId: (id: string) => void;
@@ -459,13 +469,6 @@ export interface RpcModelCatalogResponse {
   readonly sources?: { readonly modelsDev?: number; readonly liveProviders?: number; readonly builtin?: number } | undefined;
 }
 
-export interface ActiveToolInfo {
-  toolName: string;
-  label: string;
-  lane: string;
-  startedAt: number;
-}
-
 export interface TuiSessionState {
   readonly deps: FullScreenTuiDeps;
   readonly client: GoodVibesClient;
@@ -495,7 +498,6 @@ export interface TuiSessionState {
   readonly liveHistory: string[];
   readonly composer: ComposerBuffer;
   readonly decoder: TerminalInputDecoder;
-  readonly deltaDedup: StreamingDeltaDeduplicator;
   readonly pasteGuard: ReturnType<typeof createPasteBurstGuard>;
   readonly approvalPasteGuard: ReturnType<typeof createPasteBurstGuard>;
   readonly syntaxHighlighter: SyntaxHighlighter;
@@ -504,10 +506,20 @@ export interface TuiSessionState {
   readonly bookmarks: BookmarkStore;
   readonly foldStore: WorkTreeFoldStore;
   readonly workTreeFocus: WorkTreeFocusController;
-  /** The running turn's tree, once it has used a tool. */
-  activeTree: TurnTree | null;
-  /** Child sessions still working, each on its lane of the tree that spawned it. */
-  readonly childSessionLanes: Map<string, { readonly lane: string; readonly title: string; readonly tree: TurnTree }>;
+  /** The reply being written, by its message. */
+  replyId: string | null;
+  /** Older agents whose work was fetched because they were opened, and the ones it could not be had for. */
+  readonly agentRuns: Map<string, AgentRunRecord>;
+  readonly loadingAgents: Set<string>;
+  readonly lostAgents: Set<string>;
+  /** Replies that are or were in the transcript, by message id. */
+  readonly shownReplies: Set<string>;
+  /** Notes that are in the transcript, so the daemon's copy of one is not shown again. */
+  readonly shownNotes: Set<string>;
+  /** The sessions an opened agent was reached from, to go back to. */
+  readonly openedFrom: string[];
+  /** What was being written in the sessions that were left. */
+  readonly drafts: Map<string, ComposerDraft>;
   readonly sessionTouchedPaths: Set<string>;
   /** Every tree in the transcript as last painted, one after the other, for keyboard focus. */
   cachedWorkTree: PaintedWorkTree;
@@ -525,14 +537,9 @@ export interface TuiSessionState {
 
   readonly transcriptBlocks: TranscriptBlock[];
   readonly transcriptLines: TranscriptRow[];
-  thinkingPartialLine: string;
-  turnHadAnyStreamedDelta: boolean;
-  turnActive: boolean;
-  pendingTurnUsage: { readonly inputTokens: number; readonly outputTokens: number; readonly costUsd?: number | undefined } | null;
-  activeStreamSegmentId: number | null;
-  streamSegmentSeq: number;
+  /** The reply whose text `mdStream` is drawing, and how much of it was drawn. */
+  streamedReplyId: string | null;
   streamedRawMarkdown: string;
-  readonly activeTools: Map<string, ActiveToolInfo>;
   /** Tool outputs being fetched, by row. */
   readonly loadingOutputs: Map<string, Promise<void>>;
   readonly mdStream: StreamingMarkdownRenderer;
@@ -547,7 +554,6 @@ export interface TuiSessionState {
   gitDirty: boolean;
   lastSlashQuery: string;
   turnStartedAt: number | null;
-  activeToolThrobber: string | undefined;
   closed: boolean;
   spinnerInterval: ReturnType<typeof setInterval> | null;
   subscriptionPollTimer: ReturnType<typeof setInterval> | null;
@@ -661,19 +667,6 @@ export function extractTranscriptActionBlocks(
   return out.reverse();
 }
 
-const DATA_IMAGE_INLINE_RE = /data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]{16,})/g;
-
-/**
- * Never write raw Kitty/iTerm2 sequences or base64 image payloads out-of-band into an
- * alt-screen compositor; replace inline `data:image/...;base64,...` URIs with sanitized
- * `[Image: <alt>]` placeholders instead.
- */
-export function replaceInlineDataImages(rawDetail: string, fallbackLabel: string): string {
-  return rawDetail.includes('data:image/')
-    ? rawDetail.replace(DATA_IMAGE_INLINE_RE, () => `[Image: ${sanitizeImageAlt(fallbackLabel)}]`)
-    : rawDetail;
-}
-
 /**
  * Safely read a saved bookmark file inside `savedDir` (which legitimately resides under
  * `~/.goodvibes/v4/saved-blocks`, so `assertWithinWorkspace` must NOT be used on it).
@@ -744,7 +737,6 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
   const liveHistory = [...deps.initialHistory];
   const composer = new ComposerBuffer(liveHistory);
   const decoder = new TerminalInputDecoder();
-  const deltaDedup = new StreamingDeltaDeduplicator();
   const pasteGuard = createPasteBurstGuard();
   const approvalPasteGuard = createPasteBurstGuard();
   const syntaxHighlighter = new SyntaxHighlighter();
@@ -817,7 +809,6 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     liveHistory,
     composer,
     decoder,
-    deltaDedup,
     pasteGuard,
     approvalPasteGuard,
     syntaxHighlighter,
@@ -826,8 +817,14 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     bookmarks,
     foldStore,
     workTreeFocus,
-    activeTree: null,
-    childSessionLanes: new Map(),
+    replyId: null,
+    agentRuns: new Map(),
+    loadingAgents: new Set(),
+    lostAgents: new Set(),
+    shownReplies: new Set(),
+    shownNotes: new Set(),
+    openedFrom: [],
+    drafts: new Map(),
     sessionTouchedPaths: new Set(),
     cachedWorkTree: { lines: [], blocks: [] },
     pressedTreeRow: undefined,
@@ -837,14 +834,8 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     compositor,
     transcriptBlocks: [],
     transcriptLines: [],
-    thinkingPartialLine: '',
-    turnHadAnyStreamedDelta: false,
-    turnActive: false,
-    pendingTurnUsage: null,
-    activeStreamSegmentId: null,
-    streamSegmentSeq: 0,
+    streamedReplyId: null,
     streamedRawMarkdown: '',
-    activeTools: new Map(),
     loadingOutputs: new Map(),
     mdStream,
     modal: null,
@@ -857,7 +848,6 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     gitDirty: false,
     lastSlashQuery: '',
     turnStartedAt: null,
-    activeToolThrobber: undefined,
     closed: false,
     spinnerInterval: null,
     subscriptionPollTimer: null,
@@ -882,7 +872,8 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
   };
 
   hydrateSessionFolds(state, state.activeSessionId);
-  hydrateSessionTranscript(state, state.activeSessionId);
+  hydrateSessionTranscript(state);
+  restoreSessionView(state);
   return state;
 }
 
@@ -927,45 +918,205 @@ export function persistSessionFolds(s: TuiSessionState, sessionId: string): void
   try { s.foldStore.saveForSession(sessionId, folds); } catch { /* ignore */ }
 }
 
-/** The running turn's tree, opened in the transcript on its first tool call or spawned agent. */
-export function ensureActiveTree(s: TuiSessionState, id: string): TurnTree {
-  if (s.activeTree) return s.activeTree;
-  // What the assistant wrote before this first call becomes the tree's first row.
-  const written = s.activeStreamSegmentId !== null ? s.streamedRawMarkdown : '';
-  if (s.activeStreamSegmentId !== null) {
-    s.mdStream.flush();
-    commitStreamedSegment(s, s.activeStreamSegmentId, '');
-    s.activeStreamSegmentId = null;
-    s.streamedRawMarkdown = '';
-  }
-  const tree = createTurnTree(id, s.turnStartedAt ?? Date.now(), getActiveSession(s).model ?? undefined);
-  s.activeTree = tree;
-  s.transcriptBlocks.push({ kind: 'tree', tree, renderedCount: 0 });
-  if (written.trim()) appendTreeProse(tree, 'markdown', written);
-  return tree;
+/** Remember how far the session on screen is scrolled and what is being written in it. */
+export function keepSessionView(s: TuiSessionState): void {
+  s.drafts.set(s.activeSessionId, s.composer.getDraft());
+  // Pasted images only stay while the app runs.
+  const draft = s.composer.getExpandedText().replace(/\[Image #\d+\] ?/g, '');
+  const hasSecret = redactCommandLineForHistory(draft, s.slashMap) !== draft;
+  try {
+    s.foldStore.saveView(s.activeSessionId, { scroll: s.compositor.getScrollOffset(), ...(hasSecret ? {} : { draft }) });
+  } catch { /* the session opens at its end instead */ }
+}
+
+/** Go on where the session on screen was left. */
+export function restoreSessionView(s: TuiSessionState): void {
+  const { scroll = 0, draft = '' } = s.foldStore.loadView(s.activeSessionId);
+  s.compositor.setScrollOffset(scroll);
+  s.composer.setDraft(s.drafts.get(s.activeSessionId) ?? { text: draft, cursor: draft.length, pasteBlocks: [] });
 }
 
 export function transcriptTrees(s: TuiSessionState): TurnTree[] {
   return s.transcriptBlocks.flatMap((b) => (b.kind === 'tree' ? [b.tree] : []));
 }
 
-/** End the running turn's tree. False when the turn used no tools, so its reply is plain transcript text. */
-export function finishActiveTree(s: TuiSessionState, outcome: TurnOutcome, content?: string): boolean {
-  if (!s.activeTree) return false;
-  finishTurnTree(s.activeTree, outcome, Date.now(), content);
-  s.activeTree = null;
-  // Tree rows count toward the transcript's limit too; the oldest blocks go first.
+/** The messages of the session on screen. */
+function activeMessages(s: TuiSessionState): readonly MessageRecord[] {
+  return s.client.getState().messagesBySession[s.activeSessionId] ?? [];
+}
+
+const hasEnded = (m: MessageRecord): boolean => m.deliveryState !== 'streaming';
+
+/** Reads what is known of an agent: what arrived of it live, or else what was read back of it. */
+function agentWorkReader(s: TuiSessionState): (sessionId: string) => AgentWork | undefined {
+  const st = s.client.getState();
+  const sessions = new Map(st.sessions.map((x) => [x.id, x]));
+  const runs = new Map((st.agentRunsBySession?.[s.activeSessionId] ?? []).map((r) => [r.sessionId, r]));
+  return (sessionId) => {
+    const session = sessions.get(sessionId);
+    const run = s.agentRuns.get(sessionId) ?? runs.get(sessionId);
+    if (!session && !run) return undefined;
+    const messages = st.messagesBySession[sessionId];
+    const first = messages?.find((m) => m.role === 'assistant');
+    // Only its first reply was work for this session, and that may not be among the messages that are here.
+    const isFirst = first !== undefined && (run?.message
+      ? run.message.id === first.id && (hasEnded(first) || !hasEnded(run.message))
+      : run?.finishedAt === undefined || (hasEnded(first) && first.createdAt <= run.finishedAt));
+    const message = isFirst ? first : run?.message;
+    return {
+      title: session?.title ?? run!.title,
+      task: run?.task ?? messages?.find((m) => m.role === 'user')?.content,
+      startedAt: session?.createdAt ?? run?.startedAt,
+      message,
+      thinking: message ? st.thinkingByMessage[message.id] ?? message.thinking ?? '' : '',
+      run,
+    };
+  };
+}
+
+/** Bring the trees up to date with the messages they show and the agents working for them. */
+function refreshTrees(s: TuiSessionState): void {
+  const trees = transcriptTrees(s);
+  if (trees.length === 0) return;
+  const st = s.client.getState();
+  const messages = activeMessages(s);
+  const at = new Map(messages.map((m, i) => [m.id, i]));
+  const lastAsked = messages.findLastIndex((m) => m.role === 'user');
+  const session = getActiveSession(s);
+  const workOf = agentWorkReader(s);
+  for (const tree of trees) {
+    const i = at.get(tree.id);
+    if (i === undefined) continue;
+    const message = messages[i]!;
+    updateTurnTree(tree, message, {
+      model: session.model ?? session.driverId,
+      thinking: st.thinkingByMessage[message.id] ?? message.thinking ?? '',
+      showThinking: s.showThinking,
+      isPast: hasEnded(message) && i < lastAsked,
+      workOf,
+    });
+  }
+}
+
+/**
+ * Put blocks where the ones `isOld` picks are, or else after the block at `after`, or at the end.
+ * Only `next` is drawn; the rows of all others stay as they are.
+ */
+function putBlock(s: TuiSessionState, next: TranscriptBlock | undefined, isOld: (b: TranscriptBlock) => boolean, after = -1): void {
+  const blocks = [...s.transcriptBlocks];
+  const firstOld = blocks.findIndex(isOld);
+  const rows = next ? drawBlock(s, next) : [];
+  if (next && firstOld < 0 && (after < 0 || after === blocks.length - 1)) {
+    s.transcriptBlocks.push(next);
+    s.transcriptLines.push(...rows);
+    pruneTranscriptOverflow(s);
+    return;
+  }
+  const at = firstOld >= 0 ? firstOld : after + 1;
+  const lines = [...s.transcriptLines];
+  // Lines older than the oldest kept block come first.
+  let row = Math.max(0, lines.length - blocks.reduce((sum, b) => sum + b.renderedCount, 0));
+  s.transcriptBlocks.length = 0;
+  s.transcriptLines.length = row;
+  const add = (block: TranscriptBlock, its: readonly TranscriptRow[]): void => {
+    s.transcriptBlocks.push(block);
+    for (const line of its) s.transcriptLines.push(line);
+  };
+  blocks.forEach((block, i) => {
+    if (next && i === at) add(next, rows);
+    const its = lines.slice(row, row + block.renderedCount);
+    row += block.renderedCount;
+    if (!isOld(block)) add(block, its);
+  });
+  pruneTranscriptOverflow(s);
+}
+
+const isReplyBlock = (id: string) => (b: TranscriptBlock): boolean =>
+  b.kind === 'tree' ? b.tree.id === id : (b.kind === 'lines' || b.kind === 'markdown') && b.replyId === id;
+
+function stopStream(s: TuiSessionState): void {
+  s.streamedReplyId = null;
+  s.streamedRawMarkdown = '';
+  s.mdStream.reset();
+}
+
+/** Draw what is new of a reply that is all text so far. */
+function streamReply(s: TuiSessionState, id: string, text: string): void {
+  if (s.streamedReplyId !== id || !text.startsWith(s.streamedRawMarkdown)) {
+    stopStream(s);
+    if (!text) return;
+    s.streamedReplyId = id;
+    putBlock(s, { kind: 'lines', lines: [], renderedCount: 0, replyId: id }, isReplyBlock(id));
+  }
+  const rows = s.mdStream.pushRows(text.slice(s.streamedRawMarkdown.length));
+  s.streamedRawMarkdown = text;
+  if (rows.length === 0) return;
+  const lines = markdownTranscriptRows(s, rows);
+  putBlock(s, { kind: 'lines', lines, renderedCount: lines.length, replyId: id }, () => false, s.transcriptBlocks.findLastIndex(isReplyBlock(id)));
+}
+
+const MAX_STREAMED_CHARS = 2 * 1024 * 1024;
+
+/** The painted rows of trees count toward the transcript's limit too; the oldest blocks go first. */
+function dropOldestReplies(s: TuiSessionState): void {
   let rows = s.transcriptLines.length + transcriptTrees(s).reduce((sum, tree) => sum + tree.painted.lines.length, 0);
   while (rows > MAX_TRANSCRIPT_LINES && s.transcriptBlocks.length > 1) {
     const oldest = s.transcriptBlocks.shift()!;
-    if (oldest.kind === 'tree') {
-      rows -= oldest.tree.painted.lines.length;
-    } else {
-      s.transcriptLines.splice(0, oldest.renderedCount);
-      rows -= oldest.renderedCount;
+    s.transcriptLines.splice(0, oldest.renderedCount);
+    rows -= oldest.kind === 'tree' ? oldest.tree.painted.lines.length : oldest.renderedCount;
+  }
+}
+
+/** Show a reply as it is now: text on its own as it is written, and everything else as a tree. */
+function showReply(s: TuiSessionState, m: MessageRecord, isOver: boolean, tree = createTurnTree(m.id)): void {
+  const isIts = isReplyBlock(m.id);
+  const isEnd = (b: TranscriptBlock): boolean => b.kind === 'end' && b.endOf === m.id;
+  const shown = s.transcriptBlocks.find((b) => isIts(b));
+  const known = s.transcriptBlocks.find(isEnd);
+  // What has ended and scrolled out of what is kept, or was cleared, does not come back.
+  const isGone = !shown && isOver && s.shownReplies.has(m.id) && s.replyId !== m.id;
+  if (isGone && !known) return;
+  s.shownReplies.add(m.id);
+  const parts = partsOf(m);
+  if (isGone || shown?.kind === 'tree') {
+    // Only its end is left, or it is drawn from the message.
+  } else if (parts.some((p) => p.kind !== 'text')) {
+    if (s.streamedReplyId === m.id) stopStream(s);
+    putBlock(s, { kind: 'tree', tree, renderedCount: 0 }, isIts);
+  } else {
+    const text = [...partTexts(parts, m.content).values()].join('\n\n');
+    if (!isOver) {
+      streamReply(s, m.id, text.slice(0, MAX_STREAMED_CHARS));
+    } else if (shown?.kind !== 'markdown' || shown.source !== text) {
+      if (s.streamedReplyId === m.id) stopStream(s);
+      if (text.trim()) putBlock(s, { kind: 'markdown', source: text, renderedCount: 0, replyId: m.id }, isIts);
     }
   }
-  return true;
+  if (!isOver) {
+    s.replyId = m.id;
+    return;
+  }
+  const end: ReplyEnd = {
+    ...(m.usage ? { usage: m.usage } : {}),
+    state: m.deliveryState,
+    ...(m.error ? { error: m.error } : {}),
+  };
+  if (known?.kind !== 'end' || known.end.usage !== end.usage || known.end.state !== end.state || known.end.error !== end.error) {
+    putBlock(s, { kind: 'end', endOf: m.id, end, renderedCount: 0 }, isEnd, s.transcriptBlocks.findLastIndex(isIts));
+  }
+  if (s.replyId === m.id) {
+    s.replyId = null;
+    dropOldestReplies(s);
+  }
+}
+
+/** Bring the reply being written, and the newest one, up to date with their messages. */
+export function syncReplies(s: TuiSessionState): void {
+  const messages = activeMessages(s);
+  const newest = messages.findLast((m) => m.role === 'assistant');
+  const before = s.replyId !== null && s.replyId !== newest?.id ? messages.find((m) => m.id === s.replyId) : undefined;
+  if (before) showReply(s, before, true);
+  if (newest) showReply(s, newest, hasEnded(newest));
 }
 
 /** The selected look of reply rows, kept so an unchanged screen is made of unchanged rows. */
@@ -976,6 +1127,7 @@ const selectedRows = new WeakMap<Line, { readonly themeKey: string; readonly lin
  * `cachedWorkTree` gets the rows of it that can be selected.
  */
 export function layoutTranscript(s: TuiSessionState, ctx: TurnTreePaintContext): readonly TranscriptRow[] {
+  refreshTrees(s);
   const canSelect = (row: TranscriptRow): row is Line => typeof row !== 'string' && (row[0]?.opens ?? row[0]?.folds) !== undefined;
   if (!s.transcriptBlocks.some((b) => b.kind === 'tree') && !s.transcriptLines.some(canSelect)) {
     s.cachedWorkTree = { lines: [], blocks: [] };
@@ -1018,6 +1170,11 @@ export function layoutTranscript(s: TuiSessionState, ctx: TurnTreePaintContext):
       continue;
     }
     const painted = paintTurnTree(block.tree, ctx);
+    if (painted.columnNames) {
+      // They stand on the blank row above the turn when there is one.
+      if (rows.at(-1) === '') rows.pop();
+      rows.push(painted.columnNames);
+    }
     for (const b of painted.blocks) {
       treeBlocks.push({ ...b, startRow: b.startRow + treeLines.length, endRow: b.endRow + treeLines.length });
     }
@@ -1065,37 +1222,25 @@ export function treeBlockAt(s: TuiSessionState, historyRow: number): PaintedWork
   return row < 0 ? undefined : s.cachedWorkTree.blocks.find((b) => row >= b.startRow && row <= b.endRow);
 }
 
-/** A tool call's row, with images in what it returned named instead of printed. */
-export function readableBead(
-  tool: ToolActivitySummary,
-  lane: string,
-  from?: { readonly sessionId: string; readonly turnId: string },
-): ReturnType<typeof toolBead> {
-  return toolBead({
-    ...tool,
-    detail: replaceInlineDataImages(tool.detail ?? '', tool.label),
-    error: replaceInlineDataImages(tool.error ?? '', tool.label),
-  }, lane, from);
-}
-
 /** What is going on right now, for the line above the composer. */
 export function describeRunning(s: TuiSessionState): string {
-  const agents = s.childSessionLanes.size;
-  const calls = s.activeTools.size;
-  if (calls === 0 && agents === 0) return s.activeToolThrobber ? `Running ${s.activeToolThrobber}` : 'Thinking…';
+  let calls = 0;
+  let agents = 0;
+  for (const tree of transcriptTrees(s)) {
+    if (!isTreeRunning(tree)) continue;
+    for (const ev of tree.events) {
+      if (ev.kind === 'bead' && ev.status === 'running' && ev.id.startsWith('tool:')) calls += 1;
+      else if (ev.kind === 'spawn' && ev.agentId && ev.elapsedMs === undefined) agents += 1;
+    }
+  }
   return [
     calls > 0 ? `${calls} running` : 'Thinking…',
-    agents > 0 ? `${agents} agent${agents === 1 ? '' : 's'}` : undefined,
+    agents > 0 ? countOf(agents, 'agent') : undefined,
   ].filter(Boolean).join(' · ');
 }
 
-export function clearLaneTools(s: TuiSessionState, lane: string): void {
-  for (const [callId, info] of s.activeTools) {
-    if (info.lane === lane) {
-      s.activeTools.delete(callId);
-    }
-  }
-}
+/** Something in a drawn reply is still going on: an agent can work on after the turn that started it. */
+export const isTreeRunning = (tree: TurnTree): boolean => (tree.painted.live?.length ?? 0) > 0;
 
 export function pushRenderedLines(s: TuiSessionState, raw: string, isError = false, allowOsc8 = false): string[] {
   const theme = getTuiTheme(s);
@@ -1123,7 +1268,36 @@ function renderMarkdownBlock(s: TuiSessionState, source: string): TranscriptRow[
   return markdownTranscriptRows(s, rows);
 }
 
+/** The rows a block takes in `transcriptLines`. */
+function drawBlock(s: TuiSessionState, block: TranscriptBlock): readonly TranscriptRow[] {
+  const rows = ((): readonly TranscriptRow[] => {
+    switch (block.kind) {
+      case 'lines': return block.lines;
+      case 'markdown': return renderMarkdownBlock(s, block.source);
+      case 'card':
+        return renderUserMessageCard(block.text, s.getSize().cols, getTuiTheme(s), s.deps.noColor).flatMap((l) => pushRenderedLines(s, l));
+      case 'end': return drawReplyEnd(s, block.end);
+      case 'tree': return [];
+    }
+  })();
+  block.renderedCount = rows.length;
+  return rows;
+}
+
+function drawReplyEnd(s: TuiSessionState, { usage, state, error }: ReplyEnd): readonly string[] {
+  const theme = getTuiTheme(s);
+  const cost = usage?.costUsd !== undefined ? ` · $${usage.costUsd.toFixed(4)}` : '';
+  return [
+    ...(usage && s.showUsage ? [ansiWrap(theme.muted, `[usage: ${usage.inputTokens} in / ${usage.outputTokens} out${cost}]`)] : []),
+    ...(state === 'cancelled' ? [ansiWrap(theme.warning, '[Turn cancelled]')] : []),
+    ...(state === 'failed' && error ? renderTurnFailureLines(error, theme, s.deps.noColor) : ['']),
+  ];
+}
+
 export function pruneTranscriptOverflow(s: TuiSessionState): void {
+  // Copied only when something may go.
+  const known = s.transcriptLines.length > MAX_TRANSCRIPT_LINES || s.transcriptBlocks.length > MAX_TRANSCRIPT_LINES
+    ? [...s.transcriptBlocks] : undefined;
   if (s.transcriptLines.length > MAX_TRANSCRIPT_LINES) {
     let excess = s.transcriptLines.length - MAX_TRANSCRIPT_LINES;
     s.transcriptLines.splice(0, excess);
@@ -1149,157 +1323,100 @@ export function pruneTranscriptOverflow(s: TuiSessionState): void {
     s.transcriptBlocks.splice(0, s.transcriptBlocks.length - MAX_TRANSCRIPT_LINES);
   }
   // The running turn is never the history that gets dropped.
-  const live = s.activeTree;
-  if (live && !s.transcriptBlocks.some((b) => b.kind === 'tree' && b.tree === live)) {
-    s.transcriptBlocks.unshift({ kind: 'tree', tree: live, renderedCount: 0 });
-  }
+  const live = known?.find((b) => b.kind === 'tree' && b.tree.id === s.replyId);
+  if (live && !s.transcriptBlocks.includes(live)) s.transcriptBlocks.unshift(live);
 }
 
 export function rebuildTranscriptLines(s: TuiSessionState): void {
   s.transcriptLines.length = 0;
-  for (const blk of s.transcriptBlocks) {
-    if (blk.kind === 'lines') {
-      blk.renderedCount = blk.lines.length;
-      s.transcriptLines.push(...blk.lines);
-    } else if (blk.kind === 'markdown') {
-      const renderedLines = renderMarkdownBlock(s, blk.source);
-      blk.renderedCount = renderedLines.length;
-      s.transcriptLines.push(...renderedLines);
-    }
-  }
+  for (const block of s.transcriptBlocks) s.transcriptLines.push(...drawBlock(s, block));
   pruneTranscriptOverflow(s);
 }
 
-export function appendTextToTranscript(
-  s: TuiSessionState,
-  raw: string,
-  isError = false,
-  streamSegmentId?: number,
-  allowOsc8 = false,
-): void {
-  const lines = pushRenderedLines(s, raw, isError, allowOsc8);
-  s.transcriptBlocks.push({
-    kind: 'lines',
-    lines,
-    renderedCount: lines.length,
-    ...(streamSegmentId !== undefined ? { streamSegmentId } : {}),
-  });
-  s.transcriptLines.push(...lines);
-  pruneTranscriptOverflow(s);
+/** Whether replies show their thinking opened, and what they used. */
+export function setReplyDetails(s: TuiSessionState, showThinking: boolean, showUsage: boolean): void {
+  s.showThinking = showThinking;
+  if (s.showUsage === showUsage) return;
+  s.showUsage = showUsage;
+  rebuildTranscriptLines(s);
 }
 
-/** Add rows of the reply being streamed; its whole text replaces them when it ends. */
-export function appendStreamedRows(s: TuiSessionState, rows: readonly MarkdownRow[], streamSegmentId: number): void {
-  if (rows.length === 0) return;
-  const lines = markdownTranscriptRows(s, rows);
-  s.transcriptBlocks.push({ kind: 'lines', lines, renderedCount: lines.length, streamSegmentId });
-  s.transcriptLines.push(...lines);
-  pruneTranscriptOverflow(s);
+export function appendTextToTranscript(s: TuiSessionState, raw: string, isError = false): void {
+  const lines = pushRenderedLines(s, raw, isError);
+  putBlock(s, { kind: 'lines', lines, renderedCount: lines.length }, () => false);
+}
+
+/** Show text that no message holds, and have the session keep it so it is there when the session is opened again. */
+export function showNote(s: TuiSessionState, text: string, isError = false, id: string = crypto.randomUUID()): void {
+  if (s.shownNotes.has(id)) return;
+  s.shownNotes.add(id);
+  appendTextToTranscript(s, text, isError);
+  if (!text.trim()) return;
+  // The text is on screen either way; it is only missing after the session is opened again.
+  void s.client.call('session.note', { sessionId: s.activeSessionId, id, text, tone: isError ? 'error' : 'plain' }).catch(() => {});
+}
+
+/** Show a note that came from the daemon, unless it was shown from here. */
+export function showKeptNote(s: TuiSessionState, note: SessionNote): void {
+  if (s.shownNotes.has(note.id)) return;
+  s.shownNotes.add(note.id);
+  appendTextToTranscript(s, note.text, note.tone === 'error');
+}
+
+/** Show a message of the user's. */
+export function showUserMessage(s: TuiSessionState, text: string): void {
+  putBlock(s, { kind: 'card', text, renderedCount: 0 }, () => false);
 }
 
 /** Draw what has arrived of the running reply again, for a terminal that changed size under it. */
 export function redrawStreamedReply(s: TuiSessionState): void {
-  const segId = s.activeStreamSegmentId;
-  if (segId === null) return;
-  const at = s.transcriptBlocks.findIndex((b) => b.streamSegmentId === segId);
-  if (at < 0) return;
-  s.mdStream.reset();
-  const lines = markdownTranscriptRows(s, s.mdStream.pushRows(s.streamedRawMarkdown));
-  const kept = s.transcriptBlocks.filter((b) => b.streamSegmentId !== segId);
-  kept.splice(at, 0, { kind: 'lines', lines, renderedCount: lines.length, streamSegmentId: segId });
-  s.transcriptBlocks.length = 0;
-  for (const block of kept) s.transcriptBlocks.push(block);
+  const { streamedReplyId: id, streamedRawMarkdown: text } = s;
+  if (id === null) return;
+  stopStream(s);
+  streamReply(s, id, text);
 }
 
-/** Replace ONLY the blocks tagged with `segId` in-place so `[usage: ...]` and other non-stream blocks are preserved. */
-export function commitStreamedSegment(s: TuiSessionState, segId: number, markdownSource: string): void {
-  const firstIdx = s.transcriptBlocks.findIndex((b) => b.streamSegmentId === segId);
-  const kept = s.transcriptBlocks.filter((b) => b.streamSegmentId !== segId);
-  s.transcriptBlocks.length = 0;
-  s.transcriptBlocks.push(...kept);
-  if (markdownSource.length > 0) {
-    const insertAt = firstIdx >= 0 ? Math.min(firstIdx, s.transcriptBlocks.length) : s.transcriptBlocks.length;
-    s.transcriptBlocks.splice(insertAt, 0, { kind: 'markdown', source: markdownSource, renderedCount: 0 });
-  }
-  rebuildTranscriptLines(s);
-}
-
-export function appendMarkdownBlock(s: TuiSessionState, markdownSource: string): void {
-  const lines = renderMarkdownBlock(s, markdownSource);
-  s.transcriptBlocks.push({ kind: 'markdown', source: markdownSource, renderedCount: lines.length });
-  s.transcriptLines.push(...lines);
-  pruneTranscriptOverflow(s);
-}
-
-export function appendStyledLines(s: TuiSessionState, raw: string, styleLine: (line: string) => string): void {
-  const clean = stripAllAnsi(raw).replace(/\r\n?/g, '\n');
-  const lines = clean.split('\n');
-  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
-  const styled = lines.map(styleLine);
-  s.transcriptBlocks.push({ kind: 'lines', lines: styled, renderedCount: styled.length });
-  s.transcriptLines.push(...styled);
-  pruneTranscriptOverflow(s);
+export function appendMarkdownBlock(s: TuiSessionState, source: string): void {
+  putBlock(s, { kind: 'markdown', source, renderedCount: 0 }, () => false);
 }
 
 export function resetMidStreamBuffers(s: TuiSessionState): void {
-  clearLaneTools(s, 'spine');
-  s.thinkingPartialLine = '';
-  s.turnHadAnyStreamedDelta = false;
-  s.turnActive = false;
   s.turnStartedAt = null;
-  s.activeToolThrobber = undefined;
-  s.pendingTurnUsage = null;
-  s.activeStreamSegmentId = null;
-  s.streamedRawMarkdown = '';
-  s.activeTools.clear();
-  s.activeTree = null;
-  s.childSessionLanes.clear();
-  s.deltaDedup.reset();
-  s.mdStream.reset();
+  s.replyId = null;
+  stopStream(s);
 }
 
-export function hydrateSessionTranscript(s: TuiSessionState, sessionId: string): void {
+/** Draw the session on screen from what is kept of it: its messages, what they started, and the text shown between them. */
+export function hydrateSessionTranscript(s: TuiSessionState): void {
   s.workTreeFocus.leaveFocus();
   s.selection.clear();
   s.kbSelCursor = null;
+  const trees = new Map(transcriptTrees(s).map((t) => [t.id, t]));
   s.transcriptBlocks.length = 0;
   s.transcriptLines.length = 0;
-  s.activeTree = null;
-  const initialMessages = s.client.getState().messagesBySession[sessionId] ?? [];
-  const theme = getTuiTheme(s);
-  const { cols } = s.getSize();
-  for (const m of initialMessages) {
+  s.replyId = null;
+  stopStream(s);
+  s.shownReplies.clear();
+  s.shownNotes.clear();
+  s.lostAgents.clear();
+  const messages = activeMessages(s);
+  const notes = s.client.getState().notesBySession?.[s.activeSessionId] ?? [];
+  const showNotes = (after: string | undefined): void => {
+    for (const note of notes) if (note.afterMessageId === after) showKeptNote(s, note);
+  };
+  const newest = messages.findLast((m) => m.role === 'assistant');
+  showNotes(undefined);
+  for (const m of messages) {
     if (m.role === 'user') {
-      const cardLines = renderUserMessageCard(m.content, cols, theme, s.deps.noColor);
-      for (const l of cardLines) appendTextToTranscript(s, l);
-    } else if (m.role === 'assistant' && m.tools && m.tools.length > 0) {
-      const tree = createTurnTree(m.turnId ?? m.id, m.createdAt);
-      s.transcriptBlocks.push({ kind: 'tree', tree, renderedCount: 0 });
-      for (const tool of m.tools) {
-        putTreeEvent(tree, readableBead(tool, 'spine', m.turnId ? { sessionId, turnId: m.turnId } : undefined));
-      }
-      if (m.deliveryState === 'streaming') {
-        // Still running: later events carry on in this tree.
-        if (m.content) appendTreeProse(tree, 'markdown', m.content);
-        s.activeTree = tree;
-        for (const tool of m.tools) {
-          if (tool.status !== 'running') continue;
-          s.activeTools.set(tool.callId, {
-            toolName: tool.toolName,
-            label: tool.label,
-            lane: 'spine',
-            startedAt: tool.startedAt,
-          });
-        }
-      } else {
-        const outcome = m.deliveryState === 'failed' || m.deliveryState === 'cancelled' ? m.deliveryState : 'completed';
-        finishTurnTree(tree, outcome, m.updatedAt, m.content);
-        appendTextToTranscript(s, '');
-      }
-    } else if (m.role === 'assistant' && m.content) {
-      appendMarkdownBlock(s, m.content);
-      appendTextToTranscript(s, '');
+      const { text, attachedFiles } = readSentPrompt(m.content);
+      showUserMessage(s, text);
+      if (attachedFiles.length > 0) appendTextToTranscript(s, attachedFilesNotice(attachedFiles));
+    } else if (m.role === 'assistant') {
+      const isOver = hasEnded(m) || m !== newest;
+      showReply(s, m, isOver, trees.get(m.id));
+      if (!isOver) s.turnStartedAt = m.createdAt;
     }
+    showNotes(m.id);
   }
   if (s.pendingPluginPrompts.length > 0) {
     appendTextToTranscript(s, formatPluginPromptLines(s.pendingPluginPrompts[0]!));

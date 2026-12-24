@@ -903,8 +903,8 @@ describe('CLI & TUI surface hardening and isolation', () => {
   test('MED-13, MED-14 & LOW-6: paintWorkTree clamps widths, mermaid/markdown/highlighter stay linear & bounded, and zero-width helpers strip C0/C1/BiDi', () => {
     // MED-13: paintWorkTree with fractional, NaN, Infinity, huge, and narrow widths
     const events = [
-      { kind: 'turn' as const, id: 't1', lane: 'main', label: 'Turn 1' },
-      { kind: 'bead' as const, id: 'b1', lane: 'main', tool: 'exec', status: 'ok' as const, body: { kind: 'text' as const, text: 'line 1' }, opensItself: true },
+      { kind: 'head' as const, id: 't1', label: 'Turn 1' },
+      { kind: 'bead' as const, id: 'b1', lane: 'spine', tool: 'exec', status: 'ok' as const, body: { kind: 'text' as const, text: 'line 1' }, opensItself: true },
     ];
     for (const [inputW, expectedW] of [
       [45.7, 45],

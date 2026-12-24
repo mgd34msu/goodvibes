@@ -705,7 +705,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
         kind: 'input',
         prompt: 'Enter deployment target:',
       });
-      hydrateSessionTranscript(tui, 'sess-p1');
+      hydrateSessionTranscript(tui);
       expect(tui.transcriptLines.join('\n')).toContain('Enter deployment target:');
 
       // 2. Full-screen session-loop check: two queued prompts where first respondPrompt rejects -> second prompt MUST be displayed!

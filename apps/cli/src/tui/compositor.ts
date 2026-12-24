@@ -1171,14 +1171,6 @@ export function renderUserMessageCard(
   return rows;
 }
 
-/** Render a thinking / reasoning line matching `main:thinking.ts` (`▌` reasoning marker + italic faint text). */
-export function renderThinkingLine(text: string, theme: TuiThemePalette, noColor = false): string {
-  const safe = stripAllAnsi(text);
-  if (noColor || !theme.accent) return `  ▌ ${safe}`;
-  const t = getThemeTokens(theme);
-  return `  ${hexToFgSgr(t.reasoning)}▌\x1b[0m ${hexToFgSgr(t.textFaint, { italic: true })}${safe}\x1b[0m`;
-}
-
 /** Render a clean turn-failure block matching `main:turn-failure-row.ts`. */
 export function renderTurnFailureLines(message: string, theme: TuiThemePalette, noColor = false): string[] {
   const safe = sanitizeDisplayText(message);
@@ -2223,6 +2215,11 @@ export class TuiCompositor {
 
   scrollToBottom(): void {
     this.scrollOffset = 0;
+  }
+
+  /** Go to an offset from an earlier `getScrollOffset`; the next frame limits it to what there is. */
+  setScrollOffset(offset: number): void {
+    this.scrollOffset = Math.max(0, offset);
   }
 
   scrollToTop(): void {

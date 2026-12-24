@@ -28,7 +28,7 @@ import {
   ONBOARDING_TOPICS,
   type SettingsLiveContext,
 } from './modals.ts';
-import { ansiWrap, getThemeTokens, isLightTuiTheme } from './themes.ts';
+import { getThemeTokens, isLightTuiTheme } from './themes.ts';
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 import {
   getActiveSession,
@@ -602,16 +602,10 @@ export function renderTuiFrame(s: TuiSessionState): void {
     cols,
     focus: s.workTreeFocus,
     syntaxHighlighter: s.syntaxHighlighter,
-    noColor: s.deps.noColor,
     now: Date.now(),
   });
 
   const pendingPreview: TranscriptRow[] = [];
-  if (s.thinkingPartialLine) {
-    for (const seg of stripAllAnsi(s.thinkingPartialLine).replace(/\r\n?/g, '\n').split('\n')) {
-      pendingPreview.push(ansiWrap(theme.muted, seg));
-    }
-  }
   for (const row of [...s.mdStream.peekPendingTable(), ...s.mdStream.peekPendingCode()]) pendingPreview.push(markdownToTranscriptRow(row, cols));
   for (const pending of s.mdStream.peekPendingLines()) {
     for (const seg of stripAllAnsi(pending).replace(/\r\n?/g, '\n').split('\n')) {

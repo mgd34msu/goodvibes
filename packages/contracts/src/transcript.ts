@@ -153,6 +153,28 @@ interface OrderedMessage {
   readonly parts?: Parts | undefined;
 }
 
+const STARTING_TOOLS: Readonly<Record<string, 'agent' | 'workflow'>> = { delegate: 'agent', workflows_run: 'workflow' };
+
+/** The calls that did no more than start an agent or a workflow the reply also lists, by id. */
+export function startingCalls(message: {
+  readonly tools?: ReadonlyArray<{ readonly callId: string; readonly toolName: string; readonly status: string }> | undefined;
+  readonly parts?: Parts | undefined;
+}): ReadonlySet<string> {
+  const calls = new Set<string>();
+  for (const kind of ['agent', 'workflow'] as const) {
+    let started = message.parts?.filter((p) => p.kind === kind).length ?? 0;
+    const starting = (message.tools ?? []).filter((t) => STARTING_TOOLS[t.toolName] === kind);
+    // A call reports the failure of the workflow it ran, which the workflow says itself.
+    const failed = kind === 'workflow' ? starting.filter((t) => t.status === 'error') : [];
+    for (const call of [...starting.filter((t) => t.status === 'done' || t.status === 'running'), ...failed]) {
+      if (started === 0) break;
+      started -= 1;
+      calls.add(call.callId);
+    }
+  }
+  return calls;
+}
+
 /** A message's parts. For one from before they were kept: thinking, then calls and agents by time, then the text. */
 export function partsOf(message: OrderedMessage, agents: ReadonlyArray<{ readonly sessionId: string; readonly createdAt: number }> = []): Parts {
   if (message.parts) return message.parts;

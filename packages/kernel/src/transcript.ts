@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import {
   partsOf,
+  startingCalls,
   type AgentRunRecord,
   type MessageRecord,
   type SessionDetailSnapshot,
@@ -97,7 +98,7 @@ function listAgentRuns(
     const run: AgentRunRecord = {
       ...own,
       ...(asked ? { task: asked.content } : {}),
-      tools: (message?.tools?.length ?? 0) + nested.reduce((sum, n) => sum + n.tools, 0),
+      tools: (message?.tools?.length ?? 0) - (message ? startingCalls(message).size : 0) + nested.reduce((sum, n) => sum + n.tools, 0),
       ...(costUsd !== undefined ? { costUsd } : {}),
       ...(message && status !== 'running' ? { finishedAt: message.updatedAt } : {}),
       ...(message && shown ? { message } : {}),

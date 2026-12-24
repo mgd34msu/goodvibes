@@ -22,6 +22,7 @@ import {
   PYTHON_SSH_TOOL_SHIM,
   SshToolShimClient,
 } from './ssh-remote.ts';
+import { followEvent } from './test-live-state.ts';
 import { InlineViewportRenderer } from './tui/accessible.ts';
 import { stringToLine } from './tui/cell-grid.ts';
 import { ComposerBuffer } from './tui/composer.ts';
@@ -87,7 +88,7 @@ function createFakeClient(
   readonly calls: Array<{ readonly method: string; readonly params: Record<string, unknown> }>;
   readonly state: ClientRuntimeState;
 } {
-  const state: ClientRuntimeState = {
+  let state: ClientRuntimeState = {
     ...createInitialClientState(),
     sessions: [session],
     permissionMode: 'jev-decides',
@@ -114,10 +115,14 @@ function createFakeClient(
   return {
     client: fake,
     emitEvent: (env) => {
+      state = followEvent(state, env);
+      for (const fn of stateListeners) fn(state);
       for (const fn of eventListeners) fn(env);
     },
     calls,
-    state,
+    get state() {
+      return state;
+    },
   };
 }
 
@@ -563,7 +568,7 @@ describe('ssh overrides and acp', () => {
     // 4. work-tree.ts
     const wt = paintWorkTree({
       events: [
-        { kind: 'turn', id: 't1', label: poison },
+        { kind: 'head', id: 't1', label: poison },
         { kind: 'bead', id: 'b1', lane: 'spine', tool: `exec${evilOsc8}`, arg: poison, result: [{ text: poison, tone: 'plain' }], status: 'ok', body: { kind: 'text', text: poison, error: poison } },
       ],
       width: 100,

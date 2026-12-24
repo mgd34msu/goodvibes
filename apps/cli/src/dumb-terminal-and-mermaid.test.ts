@@ -8,6 +8,7 @@ import type { EventEnvelope, SessionRecord } from '@goodvibes/contracts';
 import { runCli } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands, type SlashCommandContext } from './commands.ts';
 import { handleExtendedSubcommand } from './subcommands.ts';
+import { followEvent } from './test-live-state.ts';
 import { renderMermaidBlock } from './tui/mermaid.ts';
 import { runInteractivePicker, type PickerItem } from './tui/palette.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
@@ -61,9 +62,9 @@ function makeHarnessClient(
   readonly emitEvent: (env: EventEnvelope) => void;
   readonly calls: Array<{ readonly method: string; readonly params: unknown }>;
 } {
-  const state: ClientRuntimeState = { ...initialState };
+  let state: ClientRuntimeState = { ...initialState };
   const eventListeners = new Set<(env: EventEnvelope) => void>();
-  const stateListeners = new Set<() => void>();
+  const stateListeners = new Set<(st: ClientRuntimeState) => void>();
   const calls: Array<{ readonly method: string; readonly params: unknown }> = [];
 
   const client = {
@@ -72,7 +73,7 @@ function makeHarnessClient(
       eventListeners.add(fn);
       return () => { eventListeners.delete(fn); };
     },
-    subscribeState: (fn: () => void) => {
+    subscribeState: (fn: (st: ClientRuntimeState) => void) => {
       stateListeners.add(fn);
       return () => { stateListeners.delete(fn); };
     },
@@ -87,6 +88,8 @@ function makeHarnessClient(
   return {
     client,
     emitEvent: (env: EventEnvelope) => {
+      state = followEvent(state, env);
+      for (const fn of stateListeners) fn(state);
       for (const fn of eventListeners) fn(env);
     },
     calls,

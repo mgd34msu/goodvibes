@@ -18,13 +18,16 @@ export interface ToolWords {
 
 export interface ResultPart {
   readonly text: string;
-  readonly tone: 'plain' | 'added' | 'removed' | 'warn' | 'error';
+  /** `live` is the colour of the lane it happens on. */
+  readonly tone: 'plain' | 'good' | 'added' | 'removed' | 'warn' | 'error' | 'live';
 }
 
+/** Longer than any result column; rows cut to the room they have. */
 const MAX_RESULT_CHARS = 48;
 
 /** How a label begins, longest first, and the words for it. */
 const LABEL_WORDS: ReadonlyArray<readonly [prefix: string, doing: string, done: string]> = [
+  ['Starting background: ', 'Starting', 'Started'],
   ['Searching web: ', 'Searching the web', 'Searched the web'],
   ['Searching codebase: ', 'Searching', 'Searched'],
   ['Undoing edit on ', 'Undoing edit', 'Undid edit'],
@@ -89,8 +92,25 @@ export function toolGroup(toolName: string): ToolGroup | undefined {
   return GROUPS[toolKey(toolName)];
 }
 
+/** Labels that say what they do in a way of their own. */
+const WHOLE_LABELS: ReadonlyArray<readonly [label: RegExp, words: ToolWords]> = [
+  [/^Updating plan \(\d+ items\)$/, { doing: 'Updating', done: 'Updated', arg: 'the plan' }],
+  [/^Reading work plan$/, { doing: 'Reading', done: 'Read', arg: 'the plan' }],
+  [/^Awaiting subagent /, { doing: 'Waiting for', done: 'Waited for', arg: 'an agent' }],
+  [/^Background process: list$/, { doing: 'Listing', done: 'Listed', arg: 'background commands' }],
+  [/^Background process: output$/, { doing: 'Checking', done: 'Checked', arg: 'a background command' }],
+  [/^Background process: stop$/, { doing: 'Stopping', done: 'Stopped', arg: 'a background command' }],
+];
+
+export const startsInBackground = (label: string): boolean => label.trim().startsWith('Starting background: ');
+
+/** The start of the id of the agent a call waits for. */
+export const waitsForAgent = (label: string): string | undefined => /^Awaiting subagent (\S+)$/.exec(label.trim())?.[1];
+
 export function describeTool(toolName: string, label: string): ToolWords {
   const text = label.trim();
+  const whole = WHOLE_LABELS.find(([pattern]) => pattern.test(text));
+  if (whole) return whole[1];
   for (const [prefix, doing, done] of LABEL_WORDS) {
     // The number of hunks is part of the result, not of what was edited.
     if (text.startsWith(prefix)) return { doing, done, arg: text.slice(prefix.length).replace(/ \(\d+ hunks\)$/, '') };
@@ -130,8 +150,38 @@ export function failedExit(detail: string): string | undefined {
   return code && `exit ${code}`;
 }
 
-/** Whether a row has room for all of this. */
-export const fitsOnRow = (text: string): boolean => text.length <= MAX_RESULT_CHARS && !text.includes('\n');
+const HTTP_WORDS: Readonly<Record<string, string>> = {
+  400: 'bad request', 401: 'not signed in', 403: 'forbidden', 404: 'not found', 408: 'timed out', 410: 'gone', 429: 'too many requests',
+  500: 'server error', 502: 'bad gateway', 503: 'unavailable', 504: 'timed out',
+};
+
+/** What went wrong in a few words, for errors that come up often. */
+const REASONS: ReadonlyArray<readonly [error: RegExp, reason: string]> = [
+  [/string to replace not found|target (?:was )?not found|text to replace (?:is|was) not/i, 'text not found'],
+  [/matched \d+ times/i, 'text found more than once'],
+  [/file not found|no such file|\bENOENT\b|does not exist/i, 'file not found'],
+  [/\bis a directory\b|\bEISDIR\b/i, 'a folder, not a file'],
+  [/symbolic link/i, 'a symbolic link'],
+  [/outside (?:of )?the (?:workspace|project)|escapes (?:the )?workspace/i, 'outside the project'],
+  [/timed out|timeout|\bETIMEDOUT\b/i, 'timed out'],
+  [/\bECONNREFUSED\b|connection refused/i, 'connection refused'],
+  [/\bENOTFOUND\b|could not resolve host|getaddrinfo/i, 'host not found'],
+  [/\bEACCES\b|permission denied/i, 'no permission'],
+  [/^denied\b|denied by (?:the )?(?:owner|user)|user (?:denied|rejected)/i, 'denied'],
+  [/^blocked\b|blocked by/i, 'blocked'],
+  [/changed concurrently|modified since/i, 'changed since it was read'],
+  [/exceeds .*limit|too large/i, 'too large'],
+  [/invalid .*(?:regular expression|regex|glob)/i, 'invalid pattern'],
+];
+
+/** Why a call failed, in the few words its row has room for. */
+export function shortReason(error: string): string {
+  const first = error.split('\n').find((l) => l.trim())?.trim() ?? 'failed';
+  const http = /\b(?:HTTP|status(?: code)?|answered)[ :]+([45]\d\d)\b/i.exec(first)?.[1];
+  if (http) return `${http} ${HTTP_WORDS[http] ?? 'error'}`;
+  const known = REASONS.find(([pattern]) => pattern.test(first));
+  return known ? known[1] : shorten(first);
+}
 
 function shorten(text: string): string {
   return text.length <= MAX_RESULT_CHARS ? text : `${text.slice(0, MAX_RESULT_CHARS - 1).trimEnd()}…`;
@@ -150,11 +200,12 @@ export function describeResult(
   output?: ToolOutputInfo,
 ): readonly ResultPart[] {
   if (status === 'cancelled') return [{ text: 'cancelled', tone: 'plain' }];
+  // How an agent did is on its own row.
+  if (status === 'done' && toolKey(toolName) === 'delegatewait') return [];
   if (status === 'error') {
     const exit = failedExit(detail);
     if (exit) return [{ text: exit, tone: 'warn' }];
-    const why = (error || detail).split('\n').find((l) => l.trim())?.trim() ?? 'failed';
-    return [{ text: shorten(why), tone: 'error' }];
+    return [{ text: shortReason(error || detail), tone: 'error' }];
   }
   const lines = detail.split('\n').filter((l) => l.trim());
   const isFileText = output?.kind === 'code' && output.lines > 0;
@@ -172,13 +223,21 @@ export function describeResult(
   return text ? [{ text: shorten(text), tone: 'plain' }] : [];
 }
 
-/** `48ms`, `0.2s`, `12.4s`, `2m 14s`, `1h 3m`. */
+const twoDigits = (n: number): string => String(n).padStart(2, '0');
+
+/** `48ms`, `0.2s`, `41s`, `2m 04s`, `1h 03m`. */
 export function formatElapsed(ms: number): string {
   const safe = Math.max(0, ms);
   if (safe < 100) return `${Math.round(safe)}ms`;
   const seconds = safe / 1000;
-  if (seconds < 59.95) return `${seconds.toFixed(1)}s`;
+  if (seconds < 9.95) return `${seconds.toFixed(1)}s`;
   const whole = Math.round(seconds);
-  if (whole < 3600) return `${Math.floor(whole / 60)}m ${whole % 60}s`;
-  return `${Math.floor(whole / 3600)}h ${Math.floor((whole % 3600) / 60)}m`;
+  if (whole < 60) return `${whole}s`;
+  if (whole < 3600) return `${Math.floor(whole / 60)}m ${twoDigits(whole % 60)}s`;
+  return `${Math.floor(whole / 3600)}h ${twoDigits(Math.floor((whole % 3600) / 60))}m`;
+}
+
+/** `$0.41`, `$12.30`, and `<$0.01` rather than nothing. */
+export function formatCost(usd: number): string {
+  return usd > 0 && usd < 0.005 ? '<$0.01' : `$${usd.toFixed(2)}`;
 }

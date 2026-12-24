@@ -197,6 +197,12 @@ const MAX_PASTE_BLOCKS = 32;
 const MAX_PASTE_TOTAL_CHARS = 4 * 1024 * 1024;
 const MAX_EXPANDED_TEXT_CHARS = 4 * 1024 * 1024;
 
+export interface ComposerDraft {
+  readonly text: string;
+  readonly cursor: number;
+  readonly pasteBlocks: readonly PasteBlock[];
+}
+
 /**
  * Stateful multiline composer buffer with cursor navigation, word-wrap cursor mapping,
  * 500ms coalesced undo/redo, collapsed bracketed-paste blocks, and prompt history.
@@ -421,6 +427,19 @@ export class ComposerBuffer {
     this.text = this.text.slice(0, this.cursor) + normalized + this.text.slice(this.cursor);
     this.cursor += normalized.length;
     this.historyIdx = -1;
+  }
+
+  /** What is being written, with its pasted text and images. */
+  getDraft(): ComposerDraft {
+    return { text: this.text, cursor: this.cursor, pasteBlocks: [...this.pasteBlocks.values()] };
+  }
+
+  /** Go on with something written earlier, in place of what is there. */
+  setDraft(draft: ComposerDraft): void {
+    this.clear();
+    this.text = draft.text;
+    this.cursor = draft.cursor;
+    for (const block of draft.pasteBlocks) this.pasteBlocks.set(block.token, block);
   }
 
   /** Add a pasted image as an `[Image #k]` token at the cursor. */

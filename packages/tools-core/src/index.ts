@@ -290,6 +290,12 @@ export interface ToolActivityContext {
 const shownChange = (path: string, before: string, after: string): ToolOutput | undefined =>
   diffOutput([{ path, hunks: diffText(before, after) }]);
 
+/** A wide window has room for this much of a command beside what came of it. */
+const MAX_LABEL_COMMAND_CHARS = 160;
+
+const shortCommand = (command: string): string =>
+  (command.length <= MAX_LABEL_COMMAND_CHARS ? command : `${command.slice(0, MAX_LABEL_COMMAND_CHARS - 1)}…`);
+
 const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'target', '.next', '.turbo', '.goodvibes']);
 const MAX_UNDO_PER_SESSION = 50;
 const MAX_UNDO_BYTES_PER_SESSION = 8 * 1024 * 1024;
@@ -1486,7 +1492,7 @@ export function createBuiltinCoreTools(options?: {
     }),
     describeActivity(input) {
       const clean = redactLocalText(input.command.replace(/\s+/g, ' ').trim());
-      return { label: `Running ${clean.slice(0, 72)}`, detail: clean, command: input.command };
+      return { label: `Running ${shortCommand(clean)}`, detail: clean, command: input.command };
     },
     async execute(input, ctx) {
       assertNoUnconsumedSecretRefs(input, 'exec tool input');
@@ -2266,7 +2272,7 @@ export function createBuiltinCoreTools(options?: {
       })).optional(),
     }),
     describeActivity(input) {
-      return { label: input.action === 'set' ? `Updating plan (${input.items?.length ?? 0} items)` : 'Reading work plan' };
+      return { label: input.action === 'set' ? 'Updating the plan' : 'Reading the plan' };
     },
     async execute(input, ctx) {
       const extraSecrets = ctx.secretValuesProvider?.();
@@ -2287,7 +2293,7 @@ export function createBuiltinCoreTools(options?: {
         touchLruMap(todoLists, ctx.sessionId, list, sessionState.maxSessions);
       }
       const formatted = list.map((it) => `[${it.status === 'done' ? 'x' : it.status === 'in_progress' ? '~' : ' '}] ${it.id}: ${it.text}`).join('\n');
-      return { ok: true, output: formatted || '(empty work plan)', summary: `${list.length} items` };
+      return { ok: true, output: formatted || '(empty work plan)', summary: `${list.filter((it) => it.status === 'done').length} of ${list.length} done` };
     },
   };
 
@@ -2390,7 +2396,7 @@ export function createBuiltinCoreTools(options?: {
     }),
     describeActivity(input) {
       return {
-        label: input.action === 'start' ? `Starting background: ${redactLocalText(input.command ?? '').slice(0, 56)}` : `Background process: ${input.action}`,
+        label: input.action === 'start' ? `Starting background: ${shortCommand(redactLocalText((input.command ?? '').replace(/\s+/g, ' ').trim()))}` : `Background process: ${input.action}`,
         ...(input.command ? { command: input.command } : {}),
       };
     },

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { diffText, type AttachmentRecord, type EventEnvelope, type SessionRecord } from '@goodvibes/contracts';
 import {
   composeLayers,
@@ -17,6 +17,7 @@ import {
 import { ComposerBuffer } from './composer.ts';
 import { buildScreenFrame } from './compositor.ts';
 import { createBuiltinSlashCommands, buildSlashCommandMap } from '../commands.ts';
+import { followEvent } from '../test-live-state.ts';
 import { runFullScreenTuiSession, sanitizeTranscriptAnsi, type FullScreenTuiController } from './session-loop.ts';
 import {
   detectInlineImageProtocol,
@@ -264,7 +265,6 @@ describe('Work Tree, Focus Controller, Fold Store, and Semantic Diffs', () => {
   test('layoutLaneGraph handles parallel lanes, crossings, merges, and paintWorkTree enforces caps & focus controller', () => {
     const events: LaneEvent[] = [
       { kind: 'head', id: 'h1', label: 'Session' },
-      { kind: 'turn', id: 't1', label: 'Fix auth' },
       { kind: 'spawn', id: 's1', parent: 'spine', lane: 'sub1', label: 'research', agentId: 'ag-1' },
       {
         kind: 'bead',
@@ -276,7 +276,7 @@ describe('Work Tree, Focus Controller, Fold Store, and Semantic Diffs', () => {
         body: { kind: 'code', path: 'src/auth.ts', firstLine: 40, text: Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join('\n') },
       },
       { kind: 'bead', id: 'b2', lane: 'sub1', tool: 'grep', arg: 'token', status: 'ok' },
-      { kind: 'merge', id: 'm1', lane: 'sub1', label: 'done' },
+      { kind: 'merge', id: 'm1', lanes: ['sub1'] },
       { kind: 'answer', id: 'a1', label: 'Fixed' },
     ];
     const layout = layoutLaneGraph(events);
@@ -638,7 +638,7 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
     const dir = mkdtempSync(join(tmpdir(), 'gv-mf-tui-e2e-'));
     try {
       const listeners = new Set<(env: EventEnvelope) => void>();
-      const stateListeners = new Set<() => void>();
+      const stateListeners = new Set<(st: ClientRuntimeState) => void>();
       const session: SessionRecord = {
         id: 'sess-1',
         projectId: 'proj-1',
@@ -651,23 +651,26 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
         updatedAt: Date.now(),
       };
       const fetched: unknown[] = [];
+      let state: ClientRuntimeState = {
+        ...createInitialClientState(),
+        connection: 'connected',
+        permissionMode: 'jev-decides',
+        sessions: [session],
+        messagesBySession: { 'sess-1': [{ id: 'm1', sessionId: 'sess-1', role: 'user', content: 'Inspect repo', createdAt: 1, updatedAt: 1, deliveryState: 'sent' }] },
+      };
+      const emit = (seq: number, event: EventEnvelope['event']): void => {
+        const env: EventEnvelope = { seq, eventId: `ev-${seq}`, ts: Date.now(), sessionId: 'sess-1', event };
+        state = followEvent(state, env);
+        for (const fn of stateListeners) fn(state);
+        for (const fn of listeners) fn(env);
+      };
       const fakeClient = {
-        getState: () => ({
-          connection: 'connected' as const,
-          cursor: 1,
-          permissionMode: 'jev-decides' as const,
-          defaultDriver: 'native' as const,
-          sessions: [session],
-          messagesBySession: { 'sess-1': [{ id: 'm1', sessionId: 'sess-1', role: 'user' as const, content: 'Inspect repo', createdAt: 1 }] },
-          queuedBySession: {},
-          approvals: [],
-          fleet: [],
-        }),
+        getState: () => state,
         subscribeEvents: (fn: (env: EventEnvelope) => void) => {
           listeners.add(fn);
           return () => listeners.delete(fn);
         },
-        subscribeState: (fn: () => void) => {
+        subscribeState: (fn: (st: ClientRuntimeState) => void) => {
           stateListeners.add(fn);
           return () => stateListeners.delete(fn);
         },
@@ -785,63 +788,17 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
       controller!.feedInput('\x1b');
 
       // 3. Emit streamed delta + usage + completed and verify `[usage: ...]` is NOT wiped by stream commit!
-      for (const fn of listeners) {
-        fn({
-          seq: 1,
-          eventId: 'ev-s1',
-          ts: Date.now(),
-          sessionId: 'sess-1',
-          event: { type: 'turn.delta', sessionId: 'sess-1', turnId: 't0', assistantMessageId: 'am-1', delta: 'Streamed reply\n' },
-        });
-        fn({
-          seq: 2,
-          eventId: 'ev-u1',
-          ts: Date.now(),
-          sessionId: 'sess-1',
-          event: { type: 'turn.usage', sessionId: 'sess-1', turnId: 't0', usage: { inputTokens: 12, outputTokens: 8 } },
-        });
-        fn({
-          seq: 3,
-          eventId: 'ev-c0',
-          ts: Date.now(),
-          sessionId: 'sess-1',
-          event: { type: 'turn.completed', sessionId: 'sess-1', turnId: 't0', assistantMessageId: 'am-1', content: 'Streamed reply' },
-        });
-      }
+      emit(1, { type: 'turn.delta', sessionId: 'sess-1', turnId: 't0', assistantMessageId: 'am-1', delta: 'Streamed reply\n' });
+      emit(2, { type: 'turn.usage', sessionId: 'sess-1', turnId: 't0', usage: { inputTokens: 12, outputTokens: 8 } });
+      emit(3, { type: 'turn.completed', sessionId: 'sess-1', turnId: 't0', assistantMessageId: 'am-1', content: 'Streamed reply' });
       const afterStream = controller!.getLastFrame()!.historyLines.map((l) => l.map((c) => c.char).join('')).join('\n');
       expect(afterStream).toContain('Streamed reply');
       expect(afterStream).toContain('[usage: 12 in / 8 out]');
 
       // 4. Emit real tool_call + tool_result events and verify Work Tree renders visibly & updates bead in-place
-      for (const fn of listeners) {
-        fn({
-          seq: 1,
-          eventId: 'ev-1',
-          ts: Date.now(),
-          sessionId: 'sess-1',
-          event: {
-            type: 'turn.tool_call',
-            sessionId: 'sess-1',
-            turnId: 't1',
-            tool: { callId: 'c1', toolName: 'read', label: 'Read src/a.ts', status: 'running', startedAt: 100 },
-          },
-        });
-        fn({
-          seq: 2,
-          eventId: 'ev-2',
-          ts: Date.now(),
-          sessionId: 'sess-1',
-          event: {
-            type: 'turn.tool_result',
-            sessionId: 'sess-1',
-            turnId: 't1',
-            callId: 'c1',
-            status: 'done',
-            detail: 'line 1\nline 2\nline 3',
-            finishedAt: 150,
-          },
-        });
-      }
+      emit(4, { type: 'turn.started', sessionId: 'sess-1', turnId: 't1', driverId: 'native', userMessageId: 'm2', assistantMessageId: 'am-2' });
+      emit(5, { type: 'turn.tool_call', sessionId: 'sess-1', turnId: 't1', tool: { callId: 'c1', toolName: 'read', label: 'Read src/a.ts', status: 'running', startedAt: 100 } });
+      emit(6, { type: 'turn.tool_result', sessionId: 'sess-1', turnId: 't1', callId: 'c1', status: 'done', detail: 'line 1\nline 2\nline 3', finishedAt: 150 });
       const wtFrame = controller!.getLastFrame()!;
       const wtJoined = wtFrame.historyLines.map((l) => l.map((c) => c.char).join('')).join('\n');
       expect(wtJoined).toContain('Read src/a.ts');
@@ -854,9 +811,6 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
       controller!.feedInput('\x1b');
 
       // 5. A finished turn closes its tree with the reply, and later replies come after it
-      const emit = (seq: number, event: EventEnvelope['event']): void => {
-        for (const fn of listeners) fn({ seq, eventId: `ev-tree-${seq}`, ts: Date.now(), sessionId: 'sess-1', event });
-      };
       // An edit fetches what it changed and shows it unasked; dragging over it copies only the code
       emit(8, { type: 'turn.tool_call', sessionId: 'sess-1', turnId: 't1', tool: { callId: 'c2', toolName: 'edit', label: 'Editing src/a.ts', status: 'running', startedAt: 160 } });
       emit(9, {
@@ -877,8 +831,8 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
       emit(12, { type: 'turn.completed', sessionId: 'sess-1', turnId: 't2', assistantMessageId: 'am-3', content: 'A later reply' });
       const rows = controller!.getLastFrame()!.historyLines.map((l) => l.map((c) => c.char).join('').trimEnd());
       const rowOf = (text: string): number => rows.findIndex((r) => r.includes(text));
-      expect(rows[rowOf('claude-sonnet-4 · 2 tools')]).toMatch(/^ {3}╭─/);
-      expect(rowOf('Read src/a.ts')).toBeGreaterThan(rowOf('claude-sonnet-4 · 2 tools'));
+      expect(rows[rowOf('◆ claude-sonnet-4')]).toMatch(/^ {3}╭─.*2 tools · 1 file \+1 −1/);
+      expect(rowOf('Read src/a.ts')).toBeGreaterThan(rowOf('◆ claude-sonnet-4'));
       expect(rows[rowOf('The file is fine.')]).toMatch(/^ {3}╰─/);
       expect(rowOf('A later reply')).toBeGreaterThan(rowOf('The file is fine.'));
       expect(rows.findLastIndex((r) => r.includes('Read src/a.ts'))).toBeLessThan(rowOf('The file is fine.'));

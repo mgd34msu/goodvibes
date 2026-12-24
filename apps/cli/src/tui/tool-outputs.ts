@@ -1,13 +1,14 @@
+import type { AgentRunRecord } from '@goodvibes/contracts';
+import { replaceInlineDataImages } from './inline-images.ts';
+import type { Bead } from './reply-events.ts';
 import { copyableText, keepToolText, beadsOfBlock, type TurnTree } from './turn-tree.ts';
-import { replaceInlineDataImages, transcriptTrees, type TuiSessionState } from './tui-state.ts';
-import type { LaneEvent, PaintedWorkTreeBlock } from './work-tree.ts';
+import { transcriptTrees, type TuiSessionState } from './tui-state.ts';
+import type { PaintedWorkTreeBlock } from './work-tree.ts';
 
 /**
  * What tool calls gave back is kept by the daemon and fetched when a row that shows it is drawn or
  * copied, the same way for a running turn and for a session opened again.
  */
-
-type Bead = Extract<LaneEvent, { kind: 'bead' }>;
 
 interface Call {
   readonly tree: TurnTree;
@@ -69,8 +70,29 @@ async function loadOutputs(s: TuiSessionState, calls: readonly Call[]): Promise<
   await Promise.all(all);
 }
 
+/** Fetch the work of older agents that were opened. It is not sent with the session, which can have started many. */
+async function loadAgents(s: TuiSessionState, agentIds: readonly string[]): Promise<void> {
+  const sessionId = s.activeSessionId;
+  for (const id of agentIds) s.loadingAgents.add(id);
+  try {
+    const res = await s.client.call<{ readonly agents?: readonly AgentRunRecord[] }>('session.agentRuns', { sessionId, agentIds });
+    for (const run of res?.agents ?? []) s.agentRuns.set(run.sessionId, run);
+  } catch { /* the row still says what is known of it */ }
+  for (const id of agentIds) {
+    s.loadingAgents.delete(id);
+    if (!s.agentRuns.has(id)) s.lostAgents.add(id);
+  }
+}
+
+function loadWantedAgents(s: TuiSessionState, renderNow: () => void): void {
+  const wanted = new Set(transcriptTrees(s).flatMap((tree) => tree.wantedAgents));
+  const ids = [...wanted].filter((id) => !s.agentRuns.has(id) && !s.loadingAgents.has(id) && !s.lostAgents.has(id));
+  for (let i = 0; i < ids.length; i += MAX_CALLS) void loadAgents(s, ids.slice(i, i + MAX_CALLS)).then(renderNow);
+}
+
 /** Fetch what the rows just drawn are still missing, then draw again. */
 export function loadWantedOutputs(s: TuiSessionState, renderNow: () => void): void {
+  loadWantedAgents(s, renderNow);
   const calls = transcriptTrees(s).flatMap((tree) => [...tree.wanted.values()].map((bead) => ({ tree, bead })))
     .filter((call) => !isKept(call) && !s.loadingOutputs.has(call.bead.id));
   if (calls.length > 0) void loadOutputs(s, calls).then(renderNow);

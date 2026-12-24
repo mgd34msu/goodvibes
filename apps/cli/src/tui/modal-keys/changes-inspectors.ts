@@ -147,7 +147,7 @@ export function handleCompactionModalKey(
         if (tui.closed || tui.hostGen !== hostGen || tui.activeSessionId !== targetSid) return;
         await tui.client.loadSessionDetail(targetSid).catch(() => {});
         if (tui.closed || tui.hostGen !== hostGen || tui.activeSessionId !== targetSid) return;
-        hydrateSessionTranscript(tui, targetSid);
+        hydrateSessionTranscript(tui);
         actions.setTransientStatus(`Restored compaction snapshot "${snap.snapshotId}"`);
       })
       .catch((err) => {

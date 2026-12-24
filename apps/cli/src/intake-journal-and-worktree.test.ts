@@ -11,6 +11,7 @@ import {
   NativeIntakeJournalError,
   validateIntakeBinding,
 } from './intake-journal.ts';
+import { followEvent } from './test-live-state.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
@@ -50,9 +51,9 @@ function makeHarnessClient(
   readonly client: GoodVibesClient;
   readonly emitEvent: (env: EventEnvelope) => void;
 } {
-  const state: ClientRuntimeState = { ...initialState };
+  let state: ClientRuntimeState = { ...initialState };
   const eventListeners = new Set<(env: EventEnvelope) => void>();
-  const stateListeners = new Set<() => void>();
+  const stateListeners = new Set<(st: ClientRuntimeState) => void>();
 
   const client = {
     getState: () => state,
@@ -60,7 +61,7 @@ function makeHarnessClient(
       eventListeners.add(fn);
       return () => { eventListeners.delete(fn); };
     },
-    subscribeState: (fn: () => void) => {
+    subscribeState: (fn: (st: ClientRuntimeState) => void) => {
       stateListeners.add(fn);
       return () => { stateListeners.delete(fn); };
     },
@@ -71,6 +72,8 @@ function makeHarnessClient(
   return {
     client,
     emitEvent: (env: EventEnvelope) => {
+      state = followEvent(state, env);
+      for (const fn of stateListeners) fn(state);
       for (const fn of eventListeners) fn(env);
     },
   };

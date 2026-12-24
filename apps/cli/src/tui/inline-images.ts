@@ -106,6 +106,13 @@ export function sanitizeImageAlt(raw: string | undefined): string {
   return clean || 'image';
 }
 
+const DATA_IMAGE_INLINE_RE = /data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]{16,})/g;
+
+/** Name the images written into a text instead of printing their data. */
+export function replaceInlineDataImages(text: string, name: string): string {
+  return text.includes('data:image/') ? text.replace(DATA_IMAGE_INLINE_RE, () => `[Image: ${sanitizeImageAlt(name)}]`) : text;
+}
+
 export function detectInlineImageProtocol(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): InlineImageProtocol {

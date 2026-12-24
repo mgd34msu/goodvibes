@@ -24,6 +24,7 @@ import {
 } from '../modals/plugins-panels.ts';
 import {
   appendTextToTranscript,
+  showNote,
   type ActiveWorkspaceModal,
   type TuiSessionActions,
   type TuiSessionState,
@@ -743,6 +744,7 @@ export function handlePluginDaemonEvent(
   tui: TuiSessionState,
   actions: TuiSessionActions,
   rawEvent: unknown,
+  noteId?: string,
 ): boolean {
   const pluginChanged = parsePluginChangedEvent(rawEvent);
   if (pluginChanged) {
@@ -781,7 +783,7 @@ export function handlePluginDaemonEvent(
       return true;
     }
     const line = formatPluginNotifyLine(pluginNotify);
-    appendTextToTranscript(tui, line, pluginNotify.level === 'error');
+    showNote(tui, line, pluginNotify.level === 'error', noteId);
     actions.setTransientStatus(line);
     actions.renderNow();
     return true;

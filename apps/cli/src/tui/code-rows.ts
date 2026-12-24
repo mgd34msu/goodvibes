@@ -21,8 +21,10 @@ import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } fr
 
 /** What an opened tool call shows. */
 export interface ToolBody {
-  readonly kind: 'text' | 'code' | 'diff';
+  readonly kind: 'text' | 'code' | 'diff' | 'plan' | 'thinking';
   readonly text: string;
+  /** Still being written, so its end is what matters. */
+  readonly live?: boolean | undefined;
   readonly path?: string | undefined;
   readonly firstLine?: number | undefined;
   /** Why the call failed. */
@@ -45,6 +47,8 @@ export interface PaintedBody {
   readonly rows: readonly Line[];
   /** The row that says how much is left out, when some is. */
   readonly moreRow?: number | undefined;
+  /** How many lines thinking takes in full. */
+  readonly lineCount?: number | undefined;
   /** False while better colours are still being worked out. */
   readonly settled: boolean;
 }
@@ -341,7 +345,60 @@ function paintText(body: ToolBody, width: number, whole: boolean, look: CodeLook
   return { rows, moreRow: more, settled: true };
 }
 
-const paintedBodies = new WeakMap<ToolBody, { readonly look: string; readonly parses: number; readonly painted: PaintedBody }>();
+/** `[x] id: text`, as the plan tool writes its steps. */
+const PLAN_STEP = /^\[([x~ ])\] [^:\s]+: (.*)$/;
+
+function paintPlan(body: ToolBody, width: number, _whole: boolean, look: CodeLook): PaintedBody {
+  const { tokens } = look;
+  const rows = cleanLines(body.text).flatMap((line) => {
+    const [, state = '', text = line] = PLAN_STEP.exec(line) ?? [];
+    const isDoing = state === '~';
+    const cells = toCells([{ text, role: 'plain' }], look);
+    for (const c of cells) {
+      c.fg = state === 'x' ? tokens.textFaint : tokens.text;
+      c.bold = isDoing;
+    }
+    const [mark, fg] = state === 'x' ? ['✓', tokens.success] : isDoing ? ['◓', tokens.primary] : ['○', tokens.textFaint];
+    return codeRows(cells, { width, indent: BODY_INDENT, lead: state ? chrome(`${mark} `, fg!, '', true) : [], fill: '' });
+  });
+  return { rows, settled: true };
+}
+
+/** Thinking beside a bar: its latest lines while it is being written, then its first. */
+function paintThinking(body: ToolBody, width: number, whole: boolean, look: CodeLook): PaintedBody {
+  const { tokens } = look;
+  const bar = chrome('▌ ', tokens.reasoning);
+  const all: Array<{ readonly cells: Line; readonly isWrapped: boolean }> = [];
+  for (const text of cleanLines(body.text.trim().replace(/\n{3,}/g, '\n\n'))) {
+    const cells = toCells([{ text, role: 'plain' }], look);
+    for (const c of cells) {
+      c.fg = tokens.textMuted;
+      c.italic = true;
+    }
+    wrapCells(cells, Math.max(2, width - RIGHT_MARGIN - bar.length)).forEach((piece, i) => all.push({ cells: piece, isWrapped: i > 0 }));
+  }
+  const cut = !body.live && !whole && all.length >= BODY_LINES + MIN_LEFT_OUT;
+  const rows = (body.live ? all.slice(-BODY_LINES) : cut ? all.slice(0, BODY_LINES) : all).map(({ cells, isWrapped }) => {
+    const [row] = codeRows(cells, { width, indent: 0, lead: bar, fill: '' });
+    const first = row!.find((c) => c.chrome !== true);
+    if (first && isWrapped) first.wrapJoin = '';
+    return row!;
+  });
+  if (!cut) return { rows, lineCount: all.length, settled: true };
+  const more = moreRow(countLines(all.length - BODY_LINES, 'more'), width, 1, tokens, '→', 'show all');
+  if (more[0]) more[0] = bar[0]!;
+  return { rows: [...rows, more], moreRow: rows.length, lineCount: all.length, settled: true };
+}
+
+const PAINTERS: Readonly<Record<ToolBody['kind'], (body: ToolBody, width: number, whole: boolean, look: CodeLook) => PaintedBody>> = {
+  diff: paintDiff,
+  code: paintCode,
+  text: paintText,
+  plan: paintPlan,
+  thinking: paintThinking,
+};
+
+const paintedBodies = new WeakMap<ToolBody,{ readonly look: string; readonly parses: number; readonly painted: PaintedBody }>();
 
 /** An opened call's rows, `width` columns wide: its first lines, or all of them. Painted again only when it would look different. */
 export function paintToolBody(body: ToolBody, width: number, whole: boolean, look: CodeLook): PaintedBody {
@@ -349,8 +406,7 @@ export function paintToolBody(body: ToolBody, width: number, whole: boolean, loo
   const parses = look.highlighter?.generation ?? 0;
   const known = paintedBodies.get(body);
   if (known?.look === key && (known.painted.settled || known.parses === parses)) return known.painted;
-  const paint = body.kind === 'diff' ? paintDiff : body.kind === 'code' ? paintCode : paintText;
-  const painted = paint(body, width, whole, look);
+  const painted = PAINTERS[body.kind](body, width, whole, look);
   paintedBodies.set(body, { look: key, parses, painted });
   return painted;
 }

@@ -28,6 +28,7 @@ import {
   type SshNotification,
 } from './ssh-remote.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
+import { followEvent } from './test-live-state.ts';
 import { CURSOR_MARKER, extractCursorMarkerPosition, sanitizeTerminalPlainText } from './tui/accessible.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { DiffEngine, stringToLine, TerminalBuffer } from './tui/cell-grid.ts';
@@ -759,14 +760,13 @@ describe('P2 & P3 Parity & Edge Cases', () => {
   test('Work Tree light bg, row clipping, turn/lane folding, per-session folds, atomic redacted bookmarks, and empty clipboard guard', async () => {
     const events: LaneEvent[] = [
       { kind: 'head', id: 'h1', label: 'Session' },
-      { kind: 'turn', id: 't1', label: 'Fix auth' },
       { kind: 'spawn', id: 's1', parent: 'spine', lane: 'sub1', label: 'research', agentId: 'ag-1' },
       { kind: 'bead', id: 'b1', lane: 'sub1', tool: 'grep', arg: 'token', status: 'ok', body: { kind: 'text', text: 'line 1\nline 2' } },
-      { kind: 'merge', id: 'm1', lane: 'sub1', label: 'merged' },
+      { kind: 'merge', id: 'm1', lanes: ['sub1'] },
     ];
 
     // Rows never exceed the width, opened or not
-    const lightPainted = paintWorkTree({ events, width: 40, expandedIds: new Set(['b1']), isLight: true });
+    const lightPainted = paintWorkTree({ events, width: 40, expandedIds: new Set(['b1']), unfoldedIds: new Set(['s1']), isLight: true });
     expect(lightPainted.lines.every((row) => row.length === 40)).toBe(true);
     expect(lightPainted.lines.map((row) => row.map((c) => c.char).join('')).join('\n')).toContain('line 2');
 
@@ -775,8 +775,8 @@ describe('P2 & P3 Parity & Edge Cases', () => {
     expect(foldedLane.lines.length).toBeLessThan(lightPainted.lines.length);
     expect(foldedLane.lines.map((r) => r.map((c) => c.char).join('')).join('\n')).not.toContain('grep token');
 
-    const foldedTurn = paintWorkTree({ events, width: 60, foldedIds: new Set(['t1']) });
-    expect(foldedTurn.lines.length).toBe(2); // head + folded turn
+    const foldedTurn = paintWorkTree({ events, width: 60, foldedIds: new Set(['h1']) });
+    expect(foldedTurn.lines.length).toBe(1);
 
     // WorkTreeFocusController handles `s` (save) and `b` (bookmark)
     const ctrl = new WorkTreeFocusController();
@@ -920,10 +920,9 @@ describe('P2 & P3 Parity & Edge Cases', () => {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
-    const fakeState: ClientRuntimeState = {
+    let fakeState: ClientRuntimeState = {
       ...createInitialClientState(),
       connection: 'connected',
-      cursor: 1,
       permissionMode: 'jev-decides',
       defaultDriver: 'native',
       projects: [],
@@ -975,20 +974,17 @@ describe('P2 & P3 Parity & Edge Cases', () => {
       subscribeStdin: () => () => {},
       onReadyController: (ctrl) => { controller = ctrl; },
     });
+    const emit = (env: EventEnvelope): void => {
+      fakeState = followEvent(fakeState, env);
+      for (const fn of listeners) fn(env);
+    };
 
     // 1. P0-1: Emit ephemeral seq:0 AND durable seq:1 overlapping delta -> must render once!
-    for (const fn of listeners) {
-      fn({
-        seq: 0,
-        eventId: 'e0',
-        ts: 1,
-        sessionId: 'sess-e2e',
-        event: { type: 'turn.delta', sessionId: 'sess-e2e', turnId: 't1', assistantMessageId: 'am1', delta: 'UniqueToken\n', offset: 0 },
-      });
-      fn({
-        seq: 1,
-        eventId: 'e1',
-        ts: 2,
+    for (const seq of [0, 1]) {
+      emit({
+        seq,
+        eventId: `e${seq}`,
+        ts: seq + 1,
         sessionId: 'sess-e2e',
         event: { type: 'turn.delta', sessionId: 'sess-e2e', turnId: 't1', assistantMessageId: 'am1', delta: 'UniqueToken\n', offset: 0 },
       });
@@ -998,85 +994,81 @@ describe('P2 & P3 Parity & Edge Cases', () => {
 
     // 2. P1-2: Tool result with inline data:image/png MUST NOT emit raw `\x1b_G` or `\x1b]1337` into alt-screen stdout!
     stdoutChunks.length = 0;
-    for (const fn of listeners) {
-      fn({
-        seq: 2,
-        eventId: 'e2',
-        ts: 3,
+    emit({
+      seq: 2,
+      eventId: 'e2',
+      ts: 3,
+      sessionId: 'sess-e2e',
+      event: {
+        type: 'turn.tool_call',
         sessionId: 'sess-e2e',
-        event: {
-          type: 'turn.tool_call',
-          sessionId: 'sess-e2e',
-          turnId: 't1',
-          tool: { callId: 'tc1', toolName: 'screenshot', label: 'capture.png', status: 'running', startedAt: 3 },
-        },
-      });
-      fn({
-        seq: 3,
-        eventId: 'e3',
-        ts: 4,
+        turnId: 't1',
+        tool: { callId: 'tc1', toolName: 'screenshot', label: 'capture.png', status: 'running', startedAt: 3 },
+      },
+    });
+    emit({
+      seq: 3,
+      eventId: 'e3',
+      ts: 4,
+      sessionId: 'sess-e2e',
+      event: {
+        type: 'turn.tool_result',
         sessionId: 'sess-e2e',
-        event: {
-          type: 'turn.tool_result',
-          sessionId: 'sess-e2e',
-          turnId: 't1',
-          callId: 'tc1',
-          status: 'done',
-          detail: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB',
-          finishedAt: 5,
-        },
-      });
-    }
+        turnId: 't1',
+        callId: 'tc1',
+        status: 'done',
+        detail: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB',
+        finishedAt: 5,
+      },
+    });
     const rawStdout = stdoutChunks.join('');
     expect(rawStdout).not.toContain('\x1b_G');
     expect(rawStdout).not.toContain('\x1b]1337');
 
-    // 3. P2-2: Subagent spawned from active session routes its tool_call/result and merges on turn.completed!
-    for (const fn of listeners) {
-      fn({
-        seq: 4,
-        eventId: 'e4',
-        ts: 6,
-        sessionId: 'child-1',
-        event: {
-          type: 'session.created',
-          session: {
-            id: 'child-1',
-            projectId: 'p1',
-            parentSessionId: 'sess-e2e',
-            title: 'SubagentWorker',
-            driverId: 'native',
-            status: 'running',
-            activeTurnId: 'ct1',
-            createdAt: 6,
-            updatedAt: 6,
-          },
+    // 3. P2-2: an agent started by the reply has its own line, with its tool calls and its result
+    emit({
+      seq: 4,
+      eventId: 'e4',
+      ts: 6,
+      sessionId: 'child-1',
+      event: {
+        type: 'session.created',
+        agent: true,
+        session: {
+          id: 'child-1',
+          projectId: 'p1',
+          parentSessionId: 'sess-e2e',
+          title: 'SubagentWorker',
+          driverId: 'native',
+          status: 'running',
+          activeTurnId: 'ct1',
+          createdAt: 6,
+          updatedAt: 6,
         },
-      });
-      fn({
-        seq: 5,
-        eventId: 'e5',
-        ts: 7,
+      },
+    });
+    emit({
+      seq: 5,
+      eventId: 'e5',
+      ts: 7,
+      sessionId: 'child-1',
+      event: {
+        type: 'turn.tool_call',
         sessionId: 'child-1',
-        event: {
-          type: 'turn.tool_call',
-          sessionId: 'child-1',
-          turnId: 'ct1',
-          tool: { callId: 'ctc1', toolName: 'grep', label: 'needle', status: 'running', startedAt: 7 },
-        },
-      });
-      fn({
-        seq: 6,
-        eventId: 'e6',
-        ts: 8,
-        sessionId: 'child-1',
-        event: { type: 'turn.completed', sessionId: 'child-1', turnId: 'ct1', assistantMessageId: 'cm1', content: 'done' },
-      });
-    }
+        turnId: 'ct1',
+        tool: { callId: 'ctc1', toolName: 'grep', label: 'needle', status: 'running', startedAt: 7 },
+      },
+    });
+    emit({
+      seq: 6,
+      eventId: 'e6',
+      ts: 8,
+      sessionId: 'child-1',
+      event: { type: 'turn.completed', sessionId: 'child-1', turnId: 'ct1', assistantMessageId: 'reply-ct1', content: 'done' },
+    });
     const wtGridText = controller!.getLastFrame()!.grid.cells.map((r) => r.map((c) => c.char).join('')).join('\n');
-    expect(wtGridText).toContain('SubagentWorker');
+    expect(wtGridText).toMatch(/├─╮ .*SubagentWorker +✓ done/);
     expect(wtGridText).toMatch(/Searched needle +cancelled/); // its agent ended before a result came
-    expect(wtGridText).toContain('merged');
 
     // 4. P2-4: Ctrl+G followed by unbound 'z' MUST consume chord and NOT insert 'z' into composer!
     controller!.feedInput('\x07'); // Ctrl+G leader

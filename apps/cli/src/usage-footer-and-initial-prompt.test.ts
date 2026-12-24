@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { EventEnvelope, SessionRecord } from '@goodvibes/contracts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
+import { followEvent } from './test-live-state.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { TerminalInputDecoder } from './tui/compositor.ts';
 import { StreamingMarkdownRenderer } from './tui/renderer.ts';
@@ -44,9 +45,9 @@ function makeHarnessClient(initialState: ClientRuntimeState): {
   readonly client: GoodVibesClient;
   readonly emitEvent: (env: EventEnvelope) => void;
 } {
-  const state: ClientRuntimeState = { ...initialState };
+  let state: ClientRuntimeState = { ...initialState };
   const eventListeners = new Set<(env: EventEnvelope) => void>();
-  const stateListeners = new Set<() => void>();
+  const stateListeners = new Set<(st: ClientRuntimeState) => void>();
 
   const client = {
     getState: () => state,
@@ -54,7 +55,7 @@ function makeHarnessClient(initialState: ClientRuntimeState): {
       eventListeners.add(fn);
       return () => { eventListeners.delete(fn); };
     },
-    subscribeState: (fn: () => void) => {
+    subscribeState: (fn: (st: ClientRuntimeState) => void) => {
       stateListeners.add(fn);
       return () => { stateListeners.delete(fn); };
     },
@@ -65,6 +66,8 @@ function makeHarnessClient(initialState: ClientRuntimeState): {
   return {
     client,
     emitEvent: (env: EventEnvelope) => {
+      state = followEvent(state, env);
+      for (const fn of stateListeners) fn(state);
       for (const fn of eventListeners) fn(env);
     },
   };
@@ -183,7 +186,7 @@ describe('usage footer and initial prompt', () => {
     emitEvent(makeEnvelope(12, s1.id, { type: 'turn.usage', sessionId: s1.id, turnId: 't3', usage: { inputTokens: 9, outputTokens: 1 } }));
     expect(readHistoryText(ctrl)).toContain('[usage: 9 in / 1 out]');
 
-    // 5. Resetting via setSessionId and clearTranscript discards buffered pendingTurnUsage
+    // 5. Usage stays with its reply: shown with it after the screen is cleared, never in another session
     ctrl!.feedInput('/clear-it\r');
     await flushMicrotasks();
     expect(clearTranscriptFn).toBeDefined();
@@ -193,7 +196,8 @@ describe('usage footer and initial prompt', () => {
     emitEvent(makeEnvelope(15, s1.id, { type: 'turn.completed', sessionId: s1.id, turnId: 't4', assistantMessageId: 'a4', content: 'Fresh after clear' }));
     const afterClearText = readHistoryText(ctrl);
     expect(afterClearText).toContain('Fresh after clear');
-    expect(afterClearText).not.toContain('999 in / 888 out');
+    expect(afterClearText).not.toContain('Answer body line');
+    expect(afterClearText.indexOf('999 in / 888 out')).toBeGreaterThan(afterClearText.indexOf('Fresh after clear'));
 
     emitEvent(makeEnvelope(16, s1.id, { type: 'turn.started', sessionId: s1.id, turnId: 't5', driverId: 'native', userMessageId: 'u5', assistantMessageId: 'a5' }));
     emitEvent(makeEnvelope(17, s1.id, { type: 'turn.usage', sessionId: s1.id, turnId: 't5', usage: { inputTokens: 777, outputTokens: 666 } }));

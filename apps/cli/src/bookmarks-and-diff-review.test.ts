@@ -18,6 +18,7 @@ import {
   PYTHON_SSH_TOOL_SHIM,
   SshToolShimClient,
 } from './ssh-remote.ts';
+import { followEvent } from './test-live-state.ts';
 import { sanitizeTerminalSegment } from './tui/ansi-sanitize.ts';
 import { stringToLine } from './tui/cell-grid.ts';
 import { ComposerBuffer } from './tui/composer.ts';
@@ -103,7 +104,7 @@ function createFakeClient(
   readonly emitEvent: (env: EventEnvelope) => void;
   readonly calls: Array<{ readonly method: string; readonly params: Record<string, unknown> }>;
 } {
-  const state: ClientRuntimeState = {
+  let state: ClientRuntimeState = {
     ...createInitialClientState(),
     sessions: [session],
     permissionMode: 'jev-decides',
@@ -130,6 +131,8 @@ function createFakeClient(
   return {
     client: fake,
     emitEvent: (env) => {
+      state = followEvent(state, env);
+      for (const fn of stateListeners) fn(state);
       for (const fn of eventListeners) fn(env);
     },
     calls,
@@ -774,8 +777,8 @@ describe('All 12 Findings', () => {
       { kind: 'bead', id: 'bead:c1', lane: 'c1', tool: 'read', status: 'ok' },
       { kind: 'spawn', id: 'spawn:gc1', parent: 'c1', lane: 'gc1', label: 'Grandchild 1', agentId: 'gc1' },
       { kind: 'bead', id: 'bead:gc1', lane: 'gc1', tool: 'grep', status: 'ok' },
-      { kind: 'merge', id: 'merge:gc1', lane: 'gc1', label: 'gc1 done' },
-      { kind: 'merge', id: 'merge:c1', lane: 'c1', label: 'c1 done' },
+      { kind: 'merge', id: 'merge:gc1', lanes: ['gc1'] },
+      { kind: 'merge', id: 'merge:c1', lanes: ['c1'] },
       { kind: 'answer', id: 'ans:1', label: 'Final answer' },
     ];
     const painted = paintWorkTree({
@@ -787,7 +790,6 @@ describe('All 12 Findings', () => {
     const plainRows = painted.lines.map((l) => l.map((c) => c.char).join('').trimEnd());
     const joined = plainRows.join('\n');
     expect(joined).toContain('Child 1');
-    expect(joined).toContain('6 hidden');
     expect(joined).not.toContain('leaked row');
     expect(joined).not.toContain('Grandchild 1');
     // Answer row must NOT have a dangling second rail (`|`) to the right of spine!
@@ -834,23 +836,34 @@ describe('All 12 Findings', () => {
     });
     await readyPromise;
 
-    emitEvent({
-      seq: 1,
-      eventId: 'ev-1',
-      ts: 1,
-      sessionId: 's-child',
-      event: {
-        type: 'session.created',
-        session: { ...makeFakeSession('s-child'), title: 'Child Agent', parentSessionId: 's-parent' },
-      },
+    const startTurn = (seq: number, sessionId: string): void => emitEvent({
+      seq,
+      eventId: `ev-${seq}`,
+      ts: seq,
+      sessionId,
+      event: { type: 'turn.started', sessionId, turnId: `t-${sessionId}`, driverId: 'native', userMessageId: `u-${sessionId}`, assistantMessageId: `a-${sessionId}` },
     });
+    startTurn(1, 's-parent');
     emitEvent({
       seq: 2,
       eventId: 'ev-2',
       ts: 2,
+      sessionId: 's-child',
+      event: {
+        type: 'session.created',
+        agent: true,
+        session: { ...makeFakeSession('s-child'), title: 'Child Agent', parentSessionId: 's-parent' },
+      },
+    });
+    startTurn(3, 's-child');
+    emitEvent({
+      seq: 4,
+      eventId: 'ev-4',
+      ts: 4,
       sessionId: 's-grandchild',
       event: {
         type: 'session.created',
+        agent: true,
         session: { ...makeFakeSession('s-grandchild'), title: 'Grandchild Agent', parentSessionId: 's-child' },
       },
     });

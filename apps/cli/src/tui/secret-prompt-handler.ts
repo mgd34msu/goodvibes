@@ -3,6 +3,7 @@ import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import type { TerminalEvent } from './compositor.ts';
 import {
   appendTextToTranscript,
+  showNote,
   type TuiSessionActions,
   type TuiSessionState,
 } from './tui-state.ts';
@@ -295,6 +296,7 @@ export function handleTuiSessionControlEvent(
   tui: TuiSessionState,
   actions: TuiSessionActions,
   event: SessionEvent,
+  noteId?: string,
 ): boolean {
   if (event.type === 'secret_prompt.requested') {
     const st = getOrCreateQueueState(tui);
@@ -336,9 +338,8 @@ export function handleTuiSessionControlEvent(
 
   if (event.type === 'turn.suspended') {
     if (event.sessionId === tui.activeSessionId) {
-      tui.turnActive = false;
       const sigHint = event.signalName ? ` (waiting for signal "${sanitizeDisplayText(event.signalName)}")` : '';
-      appendTextToTranscript(tui, `[Turn suspended] ${sanitizeDisplayText(event.reason)}${sigHint}`);
+      showNote(tui, `[Turn suspended] ${sanitizeDisplayText(event.reason)}${sigHint}`, false, noteId);
       actions.syncSpinner();
       actions.renderNow();
     }
@@ -347,10 +348,9 @@ export function handleTuiSessionControlEvent(
 
   if (event.type === 'turn.resumed') {
     if (event.sessionId === tui.activeSessionId) {
-      tui.turnActive = true;
       const sanitizedBy = event.resumedBy ? sanitizeDisplayText(event.resumedBy) : '';
       const by = sanitizedBy ? ` (${sanitizedBy})` : '';
-      appendTextToTranscript(tui, `[Turn resumed${by}]`);
+      showNote(tui, `[Turn resumed${by}]`, false, noteId);
       actions.syncSpinner();
       actions.renderNow();
     }
@@ -359,7 +359,7 @@ export function handleTuiSessionControlEvent(
 
   if (event.type === 'signal.delivered') {
     if (event.sessionId === tui.activeSessionId) {
-      appendTextToTranscript(tui, `[Signal delivered] ${sanitizeDisplayText(event.signalName)}`);
+      showNote(tui, `[Signal delivered] ${sanitizeDisplayText(event.signalName)}`, false, noteId);
       actions.renderNow();
     }
     return true;
@@ -369,10 +369,10 @@ export function handleTuiSessionControlEvent(
   if (event.type === 'turn.tool_result' && event.sessionId === tui.activeSessionId && event.detail) {
     const uiUri = extractMcpAppUiUri(event.detail);
     if (uiUri) {
-      const prevTool = tui.activeTools.get(event.callId);
-      const rawName = prevTool?.toolName ?? event.callId;
+      const calls = tui.client.getState().messagesBySession[event.sessionId]?.flatMap((m) => m.tools ?? []) ?? [];
+      const rawName = calls.findLast((t) => t.callId === event.callId)?.toolName ?? event.callId;
       const serverId = parseMcpServerNameFromToolName(rawName);
-      appendTextToTranscript(tui, formatMcpAppTextFallback({ serverId, resourceUri: uiUri }));
+      showNote(tui, formatMcpAppTextFallback({ serverId, resourceUri: uiUri }), false, noteId);
     }
   }
 

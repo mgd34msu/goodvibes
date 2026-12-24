@@ -18,17 +18,51 @@ export interface TextPart {
 export interface TreeRowText {
   readonly left: readonly TextPart[];
   readonly result?: readonly TextPart[] | undefined;
+  readonly tools?: TextPart | undefined;
+  readonly cost?: TextPart | undefined;
   readonly time?: TextPart | undefined;
   /** What Enter does on this row, when it is the selected one. */
   readonly enter?: string | undefined;
 }
 
+/**
+ * Where a turn's columns are, the same on every one of its rows: results start at theirs, the
+ * others end at theirs. A column that has no place in a narrow window is missing.
+ */
+export interface TreeColumns {
+  readonly result?: number | undefined;
+  readonly tools?: number | undefined;
+  readonly cost?: number | undefined;
+  readonly time: number;
+}
+
 /** Blank columns at the right edge. */
 const RIGHT_MARGIN = 2;
-/** Times line up at the edge and results line up left of this. */
-const TIME_COLUMN = 9;
 /** A name keeps at least this much before the parts right of it are left out. */
 const MIN_LEFT = 24;
+
+/** The columns of a turn whose deepest names start at `from`; `full` ones when it has agents or workflows to count for. */
+export function placeColumns(width: number, from: number, full: boolean): TreeColumns {
+  const time = Math.max(1, width - RIGHT_MARGIN);
+  const fits = (result: number): boolean => result >= from + MIN_LEFT;
+  if (full && fits(width - 42)) return { result: width - 42, tools: width - 19, cost: width - 11, time };
+  if (full && fits(width - 34)) return { result: width - 34, tools: width - 11, time };
+  const result = [width - 32, width - 26].find(fits);
+  return { ...(result !== undefined ? { result } : {}), time };
+}
+
+/** The faint names of the columns, over a turn that has all of them. */
+export function drawColumnNames(columns: TreeColumns, width: number, tokens: TuiThemeTokens): Line {
+  const row = gap(width);
+  const put = (text: string, at: number): void => {
+    paint({ text, fg: tokens.borderActive, chrome: true }).forEach((c, i) => { if (row[at + i]) row[at + i] = c; });
+  };
+  if (columns.result !== undefined) put('result', columns.result);
+  if (columns.tools !== undefined) put('tools', columns.tools - 'tools'.length);
+  if (columns.cost !== undefined) put('cost', columns.cost - 'cost'.length);
+  put('time', columns.time - 'time'.length);
+  return row;
+}
 
 function paint(part: TextPart): Cell[] {
   const text = sanitizeDisplayText(part.text);
@@ -122,38 +156,60 @@ export function textRowBlock(line: Line, name: string, row: number): PaintedWork
 }
 
 /**
- * The text of a row, `width` columns wide: the name and argument at the left, the result and the
- * time in columns at the right. The selected row also names its keys there and is filled with the
+ * The text of a row from screen column `from` on: the name and argument at the left, and what
+ * came of it in the turn's columns. The selected row also names its keys and is filled with the
  * brand colours from its name to the edge.
  */
-export function drawRowText(row: TreeRowText, width: number, tokens: TuiThemeTokens, selected: boolean): Line {
-  const end = Math.max(1, width - RIGHT_MARGIN);
-  const time = row.time ? paint(row.time) : [];
-  const result = row.result ? fitParts(row.result, Math.floor(end / 2)) : [];
-  const right: Cell[] = [];
-  if (selected) {
-    const caps = keycaps([...(row.enter ? [['⏎', row.enter] as const] : []), ['y', 'copy']], tokens);
-    const parts = [result, time, caps].filter((p) => p.length > 0);
-    while (parts.length > 0 && parts.reduce((n, p) => n + p.length + 2, 0) + MIN_LEFT > end) parts.shift();
-    parts.forEach((p, i) => right.push(...(i > 0 ? gap(2) : []), ...p));
-  } else {
-    right.push(...time);
-    if (result.length > 0) {
-      const room = Math.max(TIME_COLUMN, time.length + 2);
-      if (room + result.length + MIN_LEFT <= end) right.unshift(...result, ...gap(room - time.length));
-      else if (time.length === 0 && result.length + MIN_LEFT <= end) right.unshift(...result);
+export function drawRowText(row: TreeRowText, from: number, width: number, columns: TreeColumns, tokens: TuiThemeTokens, selected: boolean): Line {
+  const end = columns.time;
+  const cells: Line = gap(Math.max(0, width - from));
+  const put = (part: readonly Cell[], at: number): void => {
+    part.forEach((c, i) => { if (at - from + i >= 0 && at - from + i < cells.length) cells[at - from + i] = c; });
+  };
+  interface Fact { readonly cells: readonly Cell[]; readonly at: number }
+  const facts: Fact[] = [];
+  const endAt = (part: TextPart | undefined, column: number | undefined): void => {
+    const drawn = part && column !== undefined ? paint(part) : [];
+    if (drawn.length > 0 && column! - drawn.length >= from + MIN_LEFT / 2) facts.push({ cells: drawn, at: column! - drawn.length });
+  };
+  endAt(row.time, columns.time);
+  endAt(row.cost, columns.cost);
+  endAt(row.tools, columns.tools);
+  const start = (): number => Math.min(end + 2, ...facts.map((f) => f.at));
+  if (row.result && row.result.length > 0) {
+    if (columns.result !== undefined) {
+      const drawn = fitParts(row.result, start() - 2 - columns.result);
+      if (drawn.length > 0) facts.push({ cells: drawn, at: columns.result });
+    } else {
+      // No room for a column: right before the time, if that leaves the name enough.
+      const drawn = fitParts(row.result, Math.floor((end - from) / 2));
+      const at = start() - 2 - drawn.length;
+      if (drawn.length > 0 && at >= from + MIN_LEFT) facts.push({ cells: drawn, at });
     }
-    if (time.length + MIN_LEFT / 2 > end) right.length = 0;
   }
-  const left = fitParts(row.left, right.length > 0 ? end - right.length - 2 : end);
-  const cells: Line = [...left, ...gap(Math.max(0, end - left.length - right.length)), ...right];
-  while (cells.length < width) cells.push(createEmptyCell());
-  cells.length = width;
+
+  let shown: readonly Fact[] = facts;
+  let caps: Fact | undefined;
+  if (selected) {
+    const keys = keycaps([...(row.enter ? [['⏎', row.enter] as const] : []), ['y', 'copy']], tokens);
+    const nameEnd = from + row.left.reduce((n, p) => n + getDisplayWidth(sanitizeDisplayText(p.text)) + 1, 0);
+    const beside = start() - 2 - keys.length;
+    // Between the name and the columns when they fit there, else over the last columns.
+    if (facts.length > 0 && beside >= nameEnd + 1) {
+      caps = { cells: keys, at: beside };
+    } else if (end - keys.length >= from + MIN_LEFT / 2) {
+      caps = { cells: keys, at: end - keys.length };
+      shown = facts.filter((f) => f.at + f.cells.length + 2 <= caps!.at);
+    }
+  }
+  const right = caps ? [...shown, caps] : shown;
+  put(fitParts(row.left, Math.min(end, ...right.map((f) => f.at - 2)) - from), from);
+  for (const fact of right) put(fact.cells, fact.at);
   if (!selected) return cells;
-  return cells.map((c, i) => (i >= end ? c : {
+  return cells.map((c, i) => (from + i >= end ? c : {
     ...c,
     fg: c.fg === tokens.textFaint || c.fg === tokens.textMuted ? tokens.text : c.fg,
-    bg: c.bg || selectionFill(tokens, i / end),
+    bg: c.bg || selectionFill(tokens, i / Math.max(1, end - from)),
   }));
 }
 
@@ -162,9 +218,11 @@ export function selectionFill(tokens: TuiThemeTokens, at: number): string {
   return mixHex(tokens.backgroundPanel, mixHex(tokens.brand, tokens.brandEnd, at), 0.32);
 }
 
-export function resultParts(parts: readonly ResultPart[], tokens: TuiThemeTokens): TextPart[] {
+export function resultParts(parts: readonly ResultPart[], tokens: TuiThemeTokens, laneColor: string): TextPart[] {
   const colors: Readonly<Record<ResultPart['tone'], string>> = {
     plain: tokens.textFaint,
+    good: tokens.success,
+    live: laneColor,
     added: tokens.success,
     removed: tokens.error,
     warn: tokens.warning,
@@ -246,8 +304,10 @@ export function groupBeads(events: readonly LaneEvent[], expandedIds: ReadonlySe
     } else if (ev.kind === 'folded') {
       close(ev.lane);
     } else if (ev.kind === 'merge') {
-      close(ev.lane);
-      close(parents.get(ev.lane) ?? 'spine');
+      for (const lane of ev.lanes) {
+        close(lane);
+        close(parents.get(lane) ?? 'spine');
+      }
     } else {
       open.clear();
     }

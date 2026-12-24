@@ -726,7 +726,7 @@ describe('inline renderer and paste', () => {
     const wideTree = paintWorkTree({
       events: [
         { kind: 'head', id: 'h1', label: '中'.repeat(40) },
-        { kind: 'turn', id: 't1', label: '漢'.repeat(40) },
+        { kind: 'spawn', id: 's1', parent: 'spine', lane: 'sub1', label: '漢'.repeat(40) },
       ],
       width: 33,
       expandedIds: new Set(),

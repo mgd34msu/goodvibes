@@ -1,0 +1,572 @@
+import {
+  describeToolOutput,
+  diffOutput,
+  partsOf,
+  partTexts,
+  partThinking,
+  startingCalls,
+  type AgentRunRecord,
+  type MessageRecord,
+  type ToolActivitySummary,
+  type ToolOutput,
+  type WorkflowRunView,
+  type WorkflowStepView,
+} from '@goodvibes/contracts';
+import type { ToolBody } from './code-rows.ts';
+import { replaceInlineDataImages } from './inline-images.ts';
+import {
+  countOf,
+  describeResult,
+  describeTool,
+  failedExit,
+  resultCount,
+  shortReason,
+  startsInBackground,
+  toolGroup,
+  waitsForAgent,
+  type ResultPart,
+} from './tool-words.ts';
+import type { BeadStatus, LaneEvent, RowFacts } from './work-tree.ts';
+
+/**
+ * One reply as lane events: what it wrote, thought and did in the order it happened, with each
+ * agent, workflow and workflow step it started on a lane of its own. The events come from the
+ * messages alone, so a session looks the same while it runs and opened again.
+ */
+
+export type Bead = Extract<LaneEvent, { kind: 'bead' }>;
+
+/** What is known of an agent, or of a workflow step that worked in a session of its own. */
+export interface AgentWork {
+  readonly title: string;
+  readonly task?: string | undefined;
+  readonly startedAt?: number | undefined;
+  /** Its first reply; missing while it has not begun, and for older agents until it is asked for. */
+  readonly message?: MessageRecord | undefined;
+  readonly thinking: string;
+  readonly run?: AgentRunRecord | undefined;
+}
+
+export interface ReplyLook {
+  /** What names the reply when it does not say which model wrote it. */
+  readonly model: string;
+  readonly thinking: string;
+  readonly showThinking: boolean;
+  /** Something was asked since, so agents that did their work are put away. */
+  readonly isPast: boolean;
+  readonly workOf: (sessionId: string) => AgentWork | undefined;
+}
+
+export interface ReplyEvents {
+  readonly events: readonly LaneEvent[];
+  /** Agents whose work was not here, by the id of their row. */
+  readonly missing: ReadonlyMap<string, string>;
+  /** The agents it was made from, to tell when it has to be made again. */
+  readonly uses: ReadonlyMap<string, AgentWork | undefined>;
+}
+
+/** Events that say the same as last time are the same objects, so their rows need not be drawn again. */
+export class EventCache {
+  private readonly beads = new WeakMap<ToolActivitySummary, { readonly key: string; readonly bead: Bead }>();
+  private readonly texts = new Map<string, { readonly key: string; readonly text: string; readonly event: LaneEvent }>();
+
+  bead(tool: ToolActivitySummary, key: string, make: () => Bead): Bead {
+    const known = this.beads.get(tool);
+    if (known?.key === key) return known.bead;
+    const bead = make();
+    this.beads.set(tool, { key, bead });
+    return bead;
+  }
+
+  text<T extends LaneEvent>(id: string, key: string, text: string, make: () => T): T {
+    const known = this.texts.get(id);
+    if (known?.key === key && known.text === text) return known.event as T;
+    const event = make();
+    this.texts.set(id, { key, text, event });
+    return event;
+  }
+}
+
+const BEAD_STATUS: Readonly<Record<ToolActivitySummary['status'], BeadStatus>> = {
+  running: 'running',
+  done: 'ok',
+  error: 'error',
+  cancelled: 'cancelled',
+};
+
+const isPlan = (tool: ToolActivitySummary): boolean => tool.toolName === 'todo';
+
+/** What an opened call shows, given the text it gave back. */
+export function toolBody(output: ToolOutput, failed: boolean, error: string, plan = false): ToolBody {
+  // The row says the exit code already.
+  const text = failed ? output.text.replace(/^Exit code \d+(?:\n|$)/, '') : output.text;
+  const why = failed ? error.trim() : '';
+  const isSaid = !why || /^(?:Exited with|Exit) code \d+$/.test(why) || output.text.includes(why);
+  return {
+    ...output,
+    ...(plan && !failed ? { kind: 'plan' } : {}),
+    text,
+    ...(failed ? { failed } : {}),
+    ...(isSaid ? {} : { error: why }),
+  };
+}
+
+const changeParts = (added: number, removed: number): ResultPart[] => [
+  ...(added > 0 ? [{ text: `+${added}`, tone: 'added' } as const] : []),
+  ...(removed > 0 ? [{ text: `${added > 0 ? ' ' : ''}−${removed}`, tone: 'removed' } as const] : []),
+];
+
+/** One tool call as a mark on its lane; what it gave back, once it ended, opens beneath it. */
+export function toolBead(
+  tool: ToolActivitySummary,
+  lane: string,
+  from?: { readonly sessionId: string; readonly turnId: string },
+  /** What to call an agent it waits for. */
+  agentTitle?: string,
+): Bead {
+  const detail = replaceInlineDataImages(tool.detail ?? '', tool.label);
+  const error = replaceInlineDataImages(tool.error ?? '', tool.label);
+  const ended = tool.status !== 'running';
+  const failed = tool.status === 'error';
+  // Sessions from before outputs were kept only have the summary; it may be a short diff.
+  const kept: ToolOutput = tool.output ? { kind: 'text', text: '' } : diffOutput([{ path: '', hunks: detail }]) ?? { kind: 'text', text: detail };
+  const info = tool.output ?? describeToolOutput(kept);
+  const body = toolBody(kept, failed, error);
+  const output = ended && from && tool.output && tool.output.lines > 0
+    ? { ...from, callId: tool.callId, info: tool.output, error, ...(isPlan(tool) ? { plan: true } : {}) }
+    : undefined;
+  const opens = ended && (output !== undefined || body.text.trim() !== '' || body.error !== undefined);
+  // Edits show what they changed, and failures why, unless the row has said all of it.
+  const opensItself = opens && (info.kind === 'diff'
+    || (failed && (output !== undefined || body.text.trim() !== '' || shortReason(error) !== error.trim())));
+  const words = describeTool(tool.toolName, tool.label);
+  const arg = agentTitle && waitsForAgent(tool.label) ? agentTitle : words.arg;
+  const group = toolGroup(tool.toolName);
+  const count = !group || tool.status !== 'done' ? undefined
+    : group === 'read' && info.kind === 'code' ? info.lines : resultCount(group, detail);
+  const isLeftRunning = tool.status === 'done' && startsInBackground(tool.label);
+  const changed = changeParts(info.added ?? 0, info.removed ?? 0);
+  const result = tool.status === 'running' ? undefined
+    : isLeftRunning ? [{ text: 'in the background', tone: 'plain' } as const]
+      : tool.status === 'done' && changed.length > 0 ? changed
+        : describeResult(tool.toolName, words.arg, tool.status, detail, error, tool.output);
+  return {
+    kind: 'bead',
+    id: `tool:${tool.callId}`,
+    lane,
+    tool: words.done,
+    doing: words.doing,
+    ...(arg ? { arg } : {}),
+    // A command that ran and said no is a warning; a call that could not be made is a failure.
+    status: isLeftRunning ? 'bg' : failed && failedExit(detail) ? 'warn' : BEAD_STATUS[tool.status],
+    startedAt: tool.startedAt,
+    ...(result ? { result } : {}),
+    ...(group ? { group } : {}),
+    ...(count !== undefined ? { count } : {}),
+    ...(tool.finishedAt !== undefined ? { elapsedMs: Math.max(0, tool.finishedAt - tool.startedAt) } : {}),
+    ...(output ? { output } : {}),
+    ...(opens && !output ? { body } : {}),
+    ...(opensItself ? { opensItself } : {}),
+  };
+}
+
+/** What a lane and everything started from it adds up to. */
+interface Sum {
+  tools: number;
+  costUsd: number | undefined;
+  /** Its own calls only. */
+  failed: number;
+  readonly errors: string[];
+  added: number;
+  removed: number;
+  readonly files: Set<string>;
+  /** Changes whose files are not known by name, so there is no saying how many files changed. */
+  isUncounted: boolean;
+  agents: number;
+  workflows: number;
+  failedAgents: number;
+  failedWorkflows: number;
+}
+
+const newSum = (): Sum => ({
+  tools: 0, costUsd: undefined, failed: 0, errors: [], added: 0, removed: 0, files: new Set(), isUncounted: false,
+  agents: 0, workflows: 0, failedAgents: 0, failedWorkflows: 0,
+});
+
+const addCost = (sum: Sum, costUsd: number | undefined): void => {
+  if (costUsd !== undefined) sum.costUsd = (sum.costUsd ?? 0) + costUsd;
+};
+
+/** A lane that was started, and when it ended if it has. */
+interface Branch {
+  readonly lane: string;
+  readonly endedAt: number | undefined;
+}
+
+type RunStatus = AgentRunRecord['status'];
+
+const RUN_STATUS: Readonly<Record<string, RunStatus>> = { sent: 'completed', failed: 'failed', cancelled: 'cancelled' };
+
+const RUN_RESULT: Readonly<Record<RunStatus, readonly ResultPart[] | undefined>> = {
+  running: undefined,
+  completed: [{ text: '✓ done', tone: 'good' }],
+  failed: [{ text: '✕ failed', tone: 'error' }],
+  cancelled: [{ text: 'cancelled', tone: 'plain' }],
+};
+
+const SPINE = 'spine';
+/** Events one reply shows of each lane; past it the oldest go first. */
+const MAX_PARTS = 500;
+const MAX_DEPTH = 8;
+
+const factsOf = (sum: Sum): RowFacts => ({ tools: sum.tools, ...(sum.costUsd !== undefined ? { costUsd: sum.costUsd } : {}) });
+
+const timesOf = (startedAt: number | undefined, endedAt: number | undefined): RowFacts => ({
+  ...(startedAt !== undefined ? { startedAt } : {}),
+  ...(startedAt !== undefined && endedAt !== undefined ? { elapsedMs: Math.max(0, endedAt - startedAt) } : {}),
+});
+
+const mergeOf = (lanes: readonly string[]): LaneEvent => ({ kind: 'merge', id: `merge:${lanes[0]}`, lanes });
+
+const firstLine = (text: string | undefined): string | undefined => text?.split('\n').find((l) => l.trim())?.trim();
+
+export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventCache): ReplyEvents {
+  const missing = new Map<string, string>();
+  const uses = new Map<string, AgentWork | undefined>();
+  const workOf = (sessionId: string): AgentWork | undefined => {
+    if (!uses.has(sessionId)) uses.set(sessionId, look.workOf(sessionId));
+    return uses.get(sessionId);
+  };
+
+  /** What one message wrote and did, on `lane`. */
+  const writeMessage = (out: LaneEvent[], message: MessageRecord, thinking: string, lane: string, depth: number): Sum => {
+    const sum = newSum();
+    addCost(sum, message.usage?.costUsd);
+    const isOver = message.deliveryState !== 'streaming';
+    const all = partsOf(message);
+    const parts = all.slice(-MAX_PARTS);
+    const texts = partTexts(all, message.content);
+    const thoughts = partThinking(all, thinking);
+    const hidden = startingCalls(message);
+    const tools = new Map((message.tools ?? []).map((t) => [t.callId, t]));
+    const from = message.turnId ? { sessionId: message.sessionId, turnId: message.turnId } : undefined;
+    const agentTitle = (idStart: string): string | undefined => {
+      const agent = all.find((p) => p.kind === 'agent' && p.sessionId.startsWith(idStart));
+      return agent?.kind === 'agent' ? workOf(agent.sessionId)?.title : undefined;
+    };
+    for (const tool of tools.values()) {
+      if (hidden.has(tool.callId)) continue;
+      sum.tools += 1;
+      if (tool.status !== 'error') continue;
+      sum.failed += 1;
+      sum.errors.push(tool.error ?? tool.detail ?? '');
+    }
+
+    // Agents that worked at the same time end on one row together.
+    let branches: Branch[] = [];
+    const joinBranches = (): void => {
+      const ended = branches.filter((b) => b.endedAt !== undefined).map((b) => b.lane);
+      if (ended.length > 0) out.push(mergeOf(ended));
+      branches = [];
+    };
+    const branchAt = (startedAt: number | undefined): void => {
+      if (startedAt !== undefined && branches.every((b) => b.endedAt !== undefined && b.endedAt <= startedAt)) joinBranches();
+    };
+
+    parts.forEach((part, i) => {
+      if (part.kind === 'text') {
+        const markdown = texts.get(part) ?? '';
+        if (!markdown.trim()) return;
+        joinBranches();
+        const id = `prose:${message.id}:${part.at}`;
+        const isAnswer = lane === SPINE && isOver && i === parts.length - 1;
+        out.push(cache.text(id, `${lane}:${isAnswer}`, markdown, () => (isAnswer
+          ? { kind: 'answer', id, label: '', markdown }
+          : { kind: 'row', id, lane, label: '', markdown })));
+      } else if (part.kind === 'thinking') {
+        const text = thoughts.get(part) ?? '';
+        if (!text.trim()) return;
+        joinBranches();
+        const id = `think:${message.id}:${part.at}`;
+        const isLive = !isOver && part.endedAt === undefined;
+        out.push(cache.text(id, `${lane}:${isLive}:${look.showThinking}`, text, (): Bead => ({
+          kind: 'bead',
+          id,
+          lane,
+          tool: 'Thought',
+          doing: 'Thinking',
+          status: isLive ? 'running' : 'ok',
+          ...timesOf(part.startedAt, isLive ? undefined : part.endedAt),
+          body: { kind: 'thinking', text, ...(isLive ? { live: true } : {}) },
+          ...(isLive ? {} : { unmarked: true }),
+          ...(look.showThinking ? { opensItself: true } : {}),
+        })));
+      } else if (part.kind === 'tool') {
+        const tool = tools.get(part.callId);
+        if (!tool || hidden.has(tool.callId)) return;
+        joinBranches();
+        const waitsFor = waitsForAgent(tool.label);
+        const title = waitsFor ? agentTitle(waitsFor) : undefined;
+        const bead = cache.bead(tool, `${lane}:${isOver}:${title ?? ''}`, () =>
+          // A call still running in a turn that has ended never gets a result.
+          toolBead(isOver && tool.status === 'running' ? { ...tool, status: 'cancelled' } : tool, lane, from, title));
+        out.push(bead);
+        if (tool.status !== 'done') return;
+        const { added = 0, removed = 0, path, kind } = tool.output ?? {};
+        if (kind !== 'diff' || added + removed === 0) return;
+        sum.added += added;
+        sum.removed += removed;
+        if (path) sum.files.add(path);
+        else sum.isUncounted = true;
+      } else if (part.kind === 'agent') {
+        const work = workOf(part.sessionId);
+        branchAt(work?.startedAt);
+        const { branch, status, sum: inner } = writeAgent(out, part.sessionId, lane, depth);
+        branches.push(branch);
+        sum.agents += 1;
+        if (status === 'failed') sum.failedAgents += 1;
+        sum.tools += inner.tools;
+        addCost(sum, inner.costUsd);
+      } else {
+        branchAt(part.run.startedAt);
+        const { branch, sum: inner } = writeWorkflow(out, part.run, lane, depth);
+        branches.push(branch);
+        sum.workflows += 1;
+        if (part.run.status === 'failed') sum.failedWorkflows += 1;
+        sum.tools += inner.tools;
+        addCost(sum, inner.costUsd);
+      }
+    });
+    joinBranches();
+    return sum;
+  };
+
+  /** The work done in a session of its own, or what is known of it without that. */
+  const writeWork = (out: LaneEvent[], sessionId: string, lane: string, rowId: string, depth: number): Sum => {
+    const work = workOf(sessionId);
+    if (work?.message && depth < MAX_DEPTH) return writeMessage(out, work.message, work.thinking, lane, depth + 1);
+    const sum = newSum();
+    if (work?.run) {
+      sum.tools = work.run.tools;
+      sum.costUsd = work.run.costUsd;
+      if (!work.message) missing.set(rowId, sessionId);
+    }
+    return sum;
+  };
+
+  /** Why a lane failed, unless a call on it that failed says so already. */
+  const writeError = (out: LaneEvent[], lane: string, error: string | undefined, sum: Sum): void => {
+    const why = error?.trim();
+    if (!why || sum.errors.some((e) => e.trim() && (e.includes(why) || why.includes(e.trim())))) return;
+    const id = `error:${lane}`;
+    out.push(cache.text(id, lane, why, () => ({
+      kind: 'row', id, lane, label: '', body: { kind: 'text', text: '', error: why, failed: true },
+    })));
+  };
+
+  const writeAgent = (
+    out: LaneEvent[], sessionId: string, parent: string, depth: number,
+  ): { readonly branch: Branch; readonly status: RunStatus | undefined; readonly sum: Sum } => {
+    const work = workOf(sessionId);
+    const id = `spawn:${sessionId}`;
+    if (!work) {
+      // Its session was deleted.
+      out.push({ kind: 'spawn', id, parent, lane: sessionId, label: 'agent', elapsedMs: 0, result: [{ text: 'deleted', tone: 'plain' }], foldsItself: true });
+      return { branch: { lane: sessionId, endedAt: 0 }, status: undefined, sum: newSum() };
+    }
+    const { message, run } = work;
+    const status = message ? RUN_STATUS[message.deliveryState] ?? 'running' : run?.status ?? 'running';
+    const inner: LaneEvent[] = [];
+    const sum = writeWork(inner, sessionId, sessionId, id, depth);
+    if (status === 'failed') writeError(inner, sessionId, message?.error, sum);
+    const endedAt = status === 'running' ? undefined : message?.updatedAt ?? run?.finishedAt ?? work.startedAt ?? 0;
+    const result = RUN_RESULT[status];
+    out.push({
+      kind: 'spawn',
+      id,
+      parent,
+      lane: sessionId,
+      label: work.title,
+      note: firstLine(work.task),
+      agentId: sessionId,
+      ...factsOf(sum),
+      ...timesOf(work.startedAt, endedAt),
+      ...(result ? { result } : {}),
+      ...(status === 'failed' ? { problem: true } : {}),
+      ...(status === 'completed' && look.isPast ? { foldsItself: true } : {}),
+    }, ...inner);
+    return { branch: { lane: sessionId, endedAt }, status, sum };
+  };
+
+  const writeWorkflow = (out: LaneEvent[], run: WorkflowRunView, parent: string, depth: number): { readonly branch: Branch; readonly sum: Sum } => {
+    const lane = `wf:${run.runId}`;
+    const isLive = run.status === 'running' || run.status === 'waiting_approval';
+    const sum = newSum();
+    const inner: LaneEvent[] = [];
+    const steps = new Map(run.steps.map((s) => [s.id, s]));
+    const isOver = (s: WorkflowStepView): boolean => !isLive || s.status === 'done' || s.status === 'failed' || s.status === 'skipped';
+    const hasLane = (s: WorkflowStepView): boolean =>
+      s.kind !== 'approval' && (s.startedAt !== undefined || s.status === 'done' || s.status === 'running');
+
+    /** What a step that has not begun is waiting for, or why it never did. */
+    const waitsFor = (step: WorkflowStepView): string => {
+      if (step.status === 'skipped' && step.error !== 'Upstream dependency failed' && run.status !== 'cancelled') return 'skipped';
+      if (!isLive || step.status !== 'pending') return 'not run';
+      if (step.kind === 'approval') return 'will ask you';
+      const open = step.dependsOn.flatMap((id) => { const s = steps.get(id); return s && !isOver(s) ? [s] : []; });
+      if (open.some((s) => s.kind === 'approval')) return 'after your answer';
+      if (open.length > 1) return `after ${open.length} steps`;
+      return open[0] ? `after ${open[0].name}` : 'next';
+    };
+
+    /** A step with no work of its own to show takes one row. */
+    const writeStepRow = (step: WorkflowStepView, on: string): void => {
+      const row = { kind: 'bead', id: `step:${run.runId}:${step.id}`, lane: on, tool: step.name } as const;
+      if (step.kind !== 'approval' || step.status === 'pending' || step.status === 'skipped' || (step.status === 'failed' && !step.answer)) {
+        inner.push({ ...row, status: 'waiting', result: [{ text: waitsFor(step), tone: 'plain' }] });
+      } else if (!isOver(step)) {
+        inner.push({ ...row, status: 'running', result: [{ text: 'waiting for you', tone: 'live' }], ...timesOf(step.startedAt, undefined) });
+      } else {
+        const isYes = step.status === 'done';
+        inner.push({
+          ...row,
+          status: isYes ? 'ok' : step.status === 'failed' ? 'error' : 'cancelled',
+          result: [{ text: step.answer ?? (isYes ? 'approved' : 'not answered'), tone: isYes ? 'plain' : 'error' }],
+          ...timesOf(step.startedAt, step.finishedAt),
+        });
+      }
+    };
+
+    const writeStep = (step: WorkflowStepView, on: string, isQuiet: boolean): string | undefined => {
+      if (!hasLane(step)) {
+        writeStepRow(step, on);
+        return undefined;
+      }
+      const stepLane = `step:${run.runId}:${step.id}`;
+      const id = `spawn:${stepLane}`;
+      const work: LaneEvent[] = [];
+      const own = step.sessionId ? writeWork(work, step.sessionId, stepLane, id, depth + 1) : newSum();
+      if (step.status === 'failed') writeError(work, stepLane, step.error, own);
+      sum.tools += own.tools;
+      addCost(sum, own.costUsd);
+      const result: readonly ResultPart[] | undefined = step.status === 'done' ? RUN_RESULT.completed
+        : step.status === 'failed' ? RUN_RESULT.failed
+          : step.status === 'skipped' ? RUN_RESULT.cancelled
+            : isLive ? undefined
+              : [{ text: run.status === 'cancelled' ? 'cancelled' : 'interrupted', tone: 'plain' }];
+      inner.push({
+        kind: 'spawn',
+        id,
+        parent: on,
+        lane: stepLane,
+        label: step.name,
+        ...(step.sessionId ? { agentId: step.sessionId } : {}),
+        ...factsOf(own),
+        ...timesOf(step.startedAt, isOver(step) ? step.finishedAt ?? run.finishedAt ?? step.startedAt : undefined),
+        ...(result ? { result } : {}),
+        ...(step.status === 'failed' ? { problem: true } : {}),
+        ...(isQuiet && look.isPast ? { foldsItself: true } : {}),
+      }, ...work);
+      return stepLane;
+    };
+
+    /**
+     * Steps in the order they can run. Those that can run at the same time stand together, each with
+     * the steps that only wait for it, and end together before whatever waits for several of them.
+     */
+    const place = (from: readonly WorkflowStepView[], on: string): void => {
+      let left = from;
+      while (left.length > 0) {
+        const ids = new Set(left.map((s) => s.id));
+        const free = left.filter((s) => !s.dependsOn.some((id) => ids.has(id)));
+        const together = free.length > 0 ? free : left;
+        const placed = new Set<string>();
+        const ended: string[] = [];
+        for (const step of together) {
+          const chain = new Set([step.id]);
+          const followers = free.length < 2 ? [] : left.filter((s) => {
+            const waits = s.dependsOn.filter((id) => ids.has(id));
+            if (waits.length === 0 || waits.some((id) => !chain.has(id))) return false;
+            chain.add(s.id);
+            return true;
+          });
+          const stepLane = writeStep(step, on, [step, ...followers].every((s) => s.status === 'done'));
+          place(followers, stepLane ?? on);
+          if (stepLane && [step, ...followers].every(isOver)) ended.push(stepLane);
+          for (const id of chain) placed.add(id);
+        }
+        if (ended.length > 0) inner.push(mergeOf(ended));
+        left = left.filter((s) => !placed.has(s.id));
+      }
+    };
+    place(run.steps, lane);
+
+    const done = `${run.steps.filter((s) => s.status === 'done').length} of ${countOf(run.steps.length, 'step')}`;
+    const results: Readonly<Record<WorkflowRunView['status'], readonly ResultPart[]>> = {
+      running: [{ text: done, tone: 'live' }],
+      waiting_approval: [{ text: 'waiting for you', tone: 'live' }],
+      interrupted: [{ text: 'interrupted', tone: 'warn' }],
+      completed: RUN_RESULT.completed!,
+      failed: [{ text: `✕ ${done}`, tone: 'error' }],
+      cancelled: RUN_RESULT.cancelled!,
+    };
+    const endedAt = isLive ? undefined
+      : run.finishedAt ?? Math.max(run.startedAt, ...run.steps.map((s) => s.finishedAt ?? s.startedAt ?? 0));
+    out.push({
+      kind: 'spawn',
+      id: `spawn:${lane}`,
+      parent,
+      lane,
+      label: run.name,
+      ...factsOf(sum),
+      ...timesOf(run.startedAt, endedAt),
+      result: results[run.status],
+      ...(run.status === 'failed' ? { problem: true } : {}),
+      ...(run.status === 'completed' && look.isPast ? { foldsItself: true } : {}),
+    }, ...inner);
+    return { branch: { lane, endedAt }, sum };
+  };
+
+  const rows: LaneEvent[] = [];
+  const sum = writeMessage(rows, reply, look.thinking, SPINE, 0);
+  const isOver = reply.deliveryState !== 'streaming';
+  const head: LaneEvent = {
+    kind: 'head',
+    id: `turn:${reply.id}`,
+    label: reply.model ?? look.model,
+    ...factsOf(sum),
+    ...timesOf(reply.createdAt, isOver ? reply.updatedAt : undefined),
+    result: headResult(reply, sum),
+  };
+  return { events: [head, ...rows], missing, uses };
+}
+
+/** How the turn went, in the few words its first row has room for. */
+function headResult(reply: MessageRecord, sum: Sum): readonly ResultPart[] {
+  if (reply.deliveryState === 'streaming') return [{ text: 'working', tone: 'live' }];
+  const parts: ResultPart[] = [];
+  const say = (text: string, tone: ResultPart['tone'] = 'plain'): void => {
+    if (parts.length > 0) parts.push({ text: ' · ', tone: 'plain' });
+    parts.push({ text, tone });
+  };
+  if (reply.deliveryState === 'failed') say('failed', 'error');
+  if (reply.deliveryState === 'cancelled') say('cancelled');
+  if (sum.agents + sum.workflows > 0) {
+    // The number of tools has a column of its own.
+    if (sum.failedWorkflows > 0) say(`${countOf(sum.failedWorkflows, 'workflow')} failed`, 'error');
+    if (sum.failedAgents > 0) say(`${countOf(sum.failedAgents, 'agent')} failed`, 'error');
+    if (sum.failedWorkflows + sum.failedAgents === 0) {
+      if (sum.agents > 0) say(countOf(sum.agents, 'agent'));
+      if (sum.workflows > 0) say(countOf(sum.workflows, 'workflow'));
+    }
+  } else if (sum.tools > 0) {
+    say(countOf(sum.tools, 'tool'));
+  }
+  const changed = changeParts(sum.added, sum.removed);
+  if (sum.agents + sum.workflows > 0 || changed.length === 0) {
+    if (sum.failed > 0) say(`${sum.failed} failed`, 'error');
+    return parts;
+  }
+  if (sum.files.size > 0 && !sum.isUncounted) say(countOf(sum.files.size, 'file'));
+  return [...parts, { text: ' ', tone: 'plain' }, ...changed];
+}

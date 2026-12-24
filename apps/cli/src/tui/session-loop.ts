@@ -28,10 +28,10 @@ import {
   formatPluginPromptLines,
   parsePluginPromptAnswer,
 } from '../plugin-ui-events.ts';
-import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
+import { attachedFilesNotice, completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { openExternalEditor } from './composer.ts';
-import { buildTuiShortcutsHelpLines, renderUserMessageCard } from './compositor.ts';
+import { buildTuiShortcutsHelpLines } from './compositor.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import {
   loadChangesModalFiles,
@@ -78,6 +78,12 @@ import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import {
   appendTextToTranscript,
+  isTreeRunning,
+  keepSessionView,
+  restoreSessionView,
+  setReplyDetails,
+  showNote,
+  showUserMessage,
   createInitialTuiState,
   ESCAPE_DISAMBIGUATION_MS,
   ESCAPE_SEQUENCE_CONTINUATION_MS,
@@ -117,6 +123,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const frameScheduler = createFrameScheduler(() => {
     renderTuiFrame(tui);
     loadWantedOutputs(tui, renderNow);
+    syncSpinner();
   }, { syncRender, ...deps.frameSchedulerOptions });
   const scheduleRender = (priority: RenderPriority = 'immediate'): void => frameScheduler.scheduleRender(priority);
   const renderNow = (): void => scheduleRender('immediate');
@@ -160,6 +167,20 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       .catch(() => {});
   };
 
+  /** Use the saved choice of what replies show, unless the command line made it. */
+  const loadReplyDetails = (): void => {
+    const hostGen = tui.hostGen;
+    const read = async (key: string): Promise<boolean | undefined> => {
+      const res = await tui.client.call<{ value?: unknown }>('settings.get', { key }).catch(() => null);
+      return typeof res?.value === 'boolean' ? res.value : undefined;
+    };
+    void Promise.all([read('display.showThinking'), read('display.showUsage')]).then(([thinking, usage]) => {
+      if (tui.closed || tui.hostGen !== hostGen) return;
+      setReplyDetails(tui, deps.verbose || (thinking ?? tui.showThinking), !deps.quiet && (usage ?? tui.showUsage));
+      renderNow();
+    });
+  };
+
   const refreshPluginCommands = (): Promise<void> => refreshPluginCommandsLive(tui, renderNow);
 
   const refreshAutonomyFallback = (): void => {
@@ -195,7 +216,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       (tui.activeWorkspaceModal?.kind === 'autonomy' && tui.activeWorkspaceModal.selectedIndex === AUTONOMY_LEVELS.indexOf('yolo'))
       || (tui.activeWorkspaceModal?.kind === 'settings' && getCurrentAutonomyLevel(tui) === 'yolo');
     // An agent can go on working after the turn that started it.
-    const running = isTurnRunning(tui) || tui.childSessionLanes.size > 0 || yoloModalAnimating;
+    const running = isTurnRunning(tui) || transcriptTrees(tui).some(isTreeRunning) || yoloModalAnimating;
     if (running && !tui.spinnerInterval && !tui.closed) {
       tui.spinnerInterval = setInterval(() => {
         tui.compositor.tickSpinner();
@@ -984,8 +1005,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const usageOn = showUsageRes?.value !== undefined && showUsageRes?.value !== null
         ? Boolean(showUsageRes.value)
         : tui.showUsage;
-      tui.showThinking = thinkingOn;
-      tui.showUsage = usageOn;
+      setReplyDetails(tui, thinkingOn, usageOn);
       const cloudflareHost = typeof cloudflareRes?.value === 'string' && cloudflareRes.value.trim()
         ? cloudflareRes.value.trim()
         : 'not configured';
@@ -1067,7 +1087,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'toggle:showThinking',
           category: 'Appearance',
           label: 'Show Thinking / Reasoning',
-          description: 'Render live model reasoning rails in the conversation transcript as turns stream.',
+          description: 'Show what the model thinks in each reply. When off, it takes one row that can be opened.',
           kind: 'toggle',
           settingKey: 'display.showThinking',
           value: thinkingOn ? 'on' : 'off',
@@ -1774,19 +1794,22 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   const ioHooks = {
-    out: (s: string) => {
-      appendTextToTranscript(tui, s, false);
+    out: (s: string, isKept = true) => {
+      if (isKept) showNote(tui, s);
+      else appendTextToTranscript(tui, s);
       renderNow();
     },
     errOut: (s: string) => {
-      appendTextToTranscript(tui, s, true);
+      showNote(tui, s, true);
       renderNow();
     },
     getSessionId: () => tui.activeSessionId,
     setSessionId: (id: string) => {
       tui.sessionSwitchGen += 1;
       tui.modalGen += 1;
+      if (id !== tui.activeSessionId) keepSessionView(tui);
       tui.activeSessionId = id;
+      tui.openedFrom.length = 0;
       if (isSessionScopedWorkspaceModal(tui.activeWorkspaceModal)) {
         tui.activeWorkspaceModal = null;
         tui.modal = null;
@@ -1814,9 +1837,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.kbSelCursor = null;
       resetMidStreamBuffers(tui);
       tui.sessionTouchedPaths.clear();
-      tui.compositor.scrollToBottom();
       hydrateSessionFolds(tui, id);
-      hydrateSessionTranscript(tui, id);
+      hydrateSessionTranscript(tui);
+      restoreSessionView(tui);
       syncSpinner();
       renderNow();
     },
@@ -1858,16 +1881,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.kbSelCursor = null;
       tui.transcriptBlocks.length = 0;
       tui.transcriptLines.length = 0;
-      tui.activeTree = null;
-      tui.thinkingPartialLine = '';
-      tui.turnHadAnyStreamedDelta = false;
-      tui.turnActive = false;
-      tui.turnStartedAt = null;
-      tui.activeToolThrobber = undefined;
-      tui.pendingTurnUsage = null;
-      tui.activeStreamSegmentId = null;
-      tui.streamedRawMarkdown = '';
-      tui.mdStream.reset();
+      // A reply still being written is what comes next, so it stays.
+      if (tui.replyId !== null) tui.shownReplies.delete(tui.replyId);
+      resetMidStreamBuffers(tui);
       tui.compositor.scrollToBottom();
       if (tui.pendingPluginPrompts.length > 0) {
         appendTextToTranscript(tui, formatPluginPromptLines(tui.pendingPluginPrompts[0]!));
@@ -1939,6 +1955,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.selection.clear();
       tui.kbSelCursor = null;
       resetMidStreamBuffers(tui);
+      tui.agentRuns.clear();
+      tui.openedFrom.length = 0;
       tui.sessionTouchedPaths.clear();
       syncSpinner();
       refreshAutonomyFallback();
@@ -2164,7 +2182,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           .then(() => deps.executeLine(`/${cmdName}`, ioHooks))
           .catch((err) => {
             if (tui.closed) return;
-            appendTextToTranscript(tui, `Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
+            showNote(tui, `Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
             renderNow();
           });
       }
@@ -2246,7 +2264,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         })
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
-          appendTextToTranscript(
+          showNote(
             tui,
             parsedAnswer.cancelled
               ? `[plugin:${activePrompt.pluginId}] Cancelled prompt`
@@ -2259,7 +2277,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
-          appendTextToTranscript(
+          showNote(
             tui,
             `[plugin:${activePrompt.pluginId}] Prompt response failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`,
             true,
@@ -2282,7 +2300,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         .then(() => deps.executeLine(targetLine, ioHooks))
         .catch((err) => {
           if (trimmed === ':wq') {
-            appendTextToTranscript(tui, `[wq] Commit failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
+            showNote(tui, `[wq] Commit failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
             renderNow();
           } else {
             ioHooks.exitTui();
@@ -2295,16 +2313,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (tui.liveHistory.length > 500) tui.liveHistory.length = 500;
     tui.composer.setHistory(tui.liveHistory);
     tui.compositor.scrollToBottom();
-    if (!trimmed.startsWith('/') && !trimmed.startsWith('!')) {
-      const theme = getTuiTheme(tui);
-      const cardLines = renderUserMessageCard(trimmed, tui.getSize().cols, theme, deps.noColor);
-      for (const l of cardLines) appendTextToTranscript(tui, l);
-    }
+    if (!trimmed.startsWith('/') && !trimmed.startsWith('!')) showUserMessage(tui, trimmed);
     renderNow();
     tui.lineChain = tui.lineChain
       .then(() => deps.executeLine(trimmed, ioHooks, images))
       .catch((err) => {
-        appendTextToTranscript(tui, `Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
+        showNote(tui, `Error:${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
         renderNow();
       });
   };
@@ -2357,7 +2371,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         resetMidStreamBuffers(tui);
         tui.resolvingApprovalIds.clear();
         tui.pendingApprovalScopeConfirm = null;
-        hydrateSessionTranscript(tui, targetSid);
+        hydrateSessionTranscript(tui);
         syncSpinner();
         if (notice) setTransientStatus(notice);
         else renderNow();
@@ -2437,7 +2451,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       resetMidStreamBuffers(tui);
       tui.resolvingApprovalIds.clear();
       tui.pendingApprovalScopeConfirm = null;
-      hydrateSessionTranscript(tui, tui.activeSessionId);
+      hydrateSessionTranscript(tui);
       resyncActiveSession();
     }
     syncSpinner();
@@ -2626,6 +2640,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       })
       .catch(() => {});
 
+    loadReplyDetails();
     refreshGitDirty();
     void refreshPluginCommands();
 
@@ -2653,9 +2668,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       if (tui.liveHistory.length > 500) tui.liveHistory.length = 500;
       tui.composer.setHistory(tui.liveHistory);
       tui.compositor.scrollToBottom();
-      const theme = getTuiTheme(tui);
-      const cardLines = renderUserMessageCard(promptText, tui.getSize().cols, theme, deps.noColor);
-      for (const l of cardLines) appendTextToTranscript(tui, l);
+      showUserMessage(tui, promptText);
       renderNow();
       // Route CLI positional `initialPrompt` directly as a plain user prompt (`turn.send`),
       // NEVER through `executeLine` (preventing `!cmd` shell execution, `/slash` invocation,
@@ -2674,7 +2687,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
               ioHooks.errOut(`${stripAllAnsi(w)}\n`);
             }
             if (expanded.attachedFiles.length > 0 && !deps.quiet) {
-              ioHooks.out(`[attached ${expanded.attachedFiles.map((f) => `@${sanitizeDisplayText(f)}`).join(', ')}]\n`);
+              ioHooks.out(`${attachedFilesNotice(expanded.attachedFiles)}\n`, false);
             }
             contentToSend = expanded.expanded;
           }
@@ -2682,7 +2695,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         })
         .catch((err) => {
           if (tui.closed) return;
-          appendTextToTranscript(tui, `Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
+          showNote(tui, `Error:${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
           renderNow();
         });
     }
@@ -2726,6 +2739,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     process.off('SIGCONT', onSigcont);
     process.off('exit', onProcessExit);
     tui.compositor.leave();
+    keepSessionView(tui);
     try { saveCliHistory(tui.dataDir, tui.liveHistory, tui.slashMap); } catch { /* ignore */ }
     await tui.lineChain.catch(() => {});
   });

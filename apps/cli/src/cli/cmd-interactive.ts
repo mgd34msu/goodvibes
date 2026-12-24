@@ -38,7 +38,7 @@ import {
 import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
-import { expandAtFileMentions, loadCliHistory } from '../tui-helpers.ts';
+import { attachedFilesNotice, expandAtFileMentions, loadCliHistory } from '../tui-helpers.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import {
   runInlineReplSession,
@@ -233,7 +233,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   const executeSharedInteractiveLine = async (
     line: string,
     hooks: {
-      readonly out: (s: string) => void;
+      readonly out: (s: string, isKept?: boolean) => void;
       readonly errOut: (s: string) => void;
       readonly getSessionId: () => string;
       readonly buildContext: () => SlashCommandContext;
@@ -437,7 +437,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       const expanded = expandAtFileMentions(trimmed, cwd);
       for (const w of expanded.warnings) hooks.errOut(`${stripAllAnsi(w)}\n`);
       if (expanded.attachedFiles.length > 0 && !parsed.quiet) {
-        hooks.out(`[attached ${expanded.attachedFiles.map((f) => `@${sanitizeDisplayText(f)}`).join(', ')}]\n`);
+        // The message itself says which files it came with.
+        hooks.out(`${attachedFilesNotice(expanded.attachedFiles)}\n`, false);
       }
       contentToSend = expanded.expanded;
     }

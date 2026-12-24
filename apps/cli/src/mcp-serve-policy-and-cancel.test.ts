@@ -19,6 +19,7 @@ import {
 } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
 import { parseSshTarget, PYTHON_SSH_TOOL_SHIM, SshToolShimClient } from './ssh-remote.ts';
+import { followEvent } from './test-live-state.ts';
 import { stringToLine } from './tui/cell-grid.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
@@ -68,7 +69,7 @@ function makeHarnessClient(
 } {
   let state: ClientRuntimeState = { ...initialState };
   const eventListeners = new Set<(env: EventEnvelope) => void>();
-  const stateListeners = new Set<() => void>();
+  const stateListeners = new Set<(st: ClientRuntimeState) => void>();
 
   const client = {
     getState: () => state,
@@ -76,7 +77,7 @@ function makeHarnessClient(
       eventListeners.add(fn);
       return () => { eventListeners.delete(fn); };
     },
-    subscribeState: (fn: () => void) => {
+    subscribeState: (fn: (st: ClientRuntimeState) => void) => {
       stateListeners.add(fn);
       return () => { stateListeners.delete(fn); };
     },
@@ -94,9 +95,11 @@ function makeHarnessClient(
     },
     updateState: (patch: Partial<ClientRuntimeState>) => {
       state = { ...state, ...patch };
-      for (const fn of stateListeners) fn();
+      for (const fn of stateListeners) fn(state);
     },
     emitEvent: (env: EventEnvelope) => {
+      state = followEvent(state, env);
+      for (const fn of stateListeners) fn(state);
       for (const fn of eventListeners) fn(env);
     },
   };
@@ -689,7 +692,7 @@ describe('mcp serve policy and cancel', () => {
       eventId: 'ev-lt-2',
       ts: now + 1,
       sessionId: childSess.id,
-      event: { type: 'session.created', session: childSess },
+      event: { type: 'session.created', session: childSess, agent: true },
     });
 
     // 2. Child starts an in-flight tool call
@@ -770,7 +773,7 @@ describe('mcp serve policy and cancel', () => {
     expect(beadLine).toContain('Ran');
     expect(beadLine).toContain('48ms');
 
-    // 5. Child termination clears child lane cleanly and emits merge
+    // 5. The child's own line says it is done
     harness.emitEvent({
       seq: 8,
       eventId: 'ev-lt-7',
@@ -780,11 +783,11 @@ describe('mcp serve policy and cancel', () => {
         type: 'turn.completed',
         sessionId: childSess.id,
         turnId: 'ct-1',
-        assistantMessageId: 'cm-1',
+        assistantMessageId: 'reply-ct-1',
         content: 'child done',
       },
     });
-    expect(readGridPlainText(ctrl!)).toContain('Worker Subagent (merged)');
+    expect(readGridPlainText(ctrl!)).toMatch(/Worker Subagent +✓ done/);
 
     ctrl!.exit();
     await loopPromise;

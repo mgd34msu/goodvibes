@@ -6,6 +6,7 @@ import { createInitialClientState, GoodVibesClient, type ClientRuntimeState } fr
 import type { EventEnvelope, SessionRecord } from '@goodvibes/contracts';
 import { startDaemon, type RunningDaemon } from '@goodvibes/daemon';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
+import { followEvent } from './test-live-state.ts';
 import { ComposerBuffer } from './tui/composer.ts';
 import { buildScreenFrame, TerminalInputDecoder, type TerminalEvent } from './tui/compositor.ts';
 import { renderMermaidBlock } from './tui/mermaid.ts';
@@ -90,6 +91,8 @@ function makeHarnessClient(
       return state;
     },
     emitEvent: (env: EventEnvelope) => {
+      state = followEvent(state, env);
+      for (const fn of stateListeners) fn(state);
       for (const fn of eventListeners) fn(env);
     },
     updateState: (patch: Partial<ClientRuntimeState>) => {
@@ -593,7 +596,7 @@ describe('keybindings and composer', () => {
 
   test('work-tree.ts turns initialized with folded: true can be unfolded via Enter, Right, and setFolded(id, false), and re-folded', () => {
     const events: LaneEvent[] = [
-      { kind: 'turn', id: 'turn-init-folded', label: 'Initial Folded Turn', folded: true },
+      { kind: 'head', id: 'turn-init-folded', label: 'Initial Folded Turn', folded: true },
       { kind: 'bead', id: 'bead-child', lane: 'spine', tool: 'read', arg: 'src/index.ts', status: 'ok' },
     ];
     const focus = new WorkTreeFocusController();
@@ -606,7 +609,7 @@ describe('keybindings and composer', () => {
       unfoldedIds: focus.getUnfoldedIds(),
     });
     const text0 = painted0.lines.map((l) => l.map((c) => c.char).join('')).join('\n');
-    expect(text0).toContain('1 hidden');
+    expect(text0).toContain('Initial Folded Turn');
     expect(text0).not.toContain('src/index.ts');
     expect(painted0.blocks.find((b) => b.id === 'turn-init-folded')?.folded).toBe(true);
 

@@ -20,7 +20,7 @@ import {
 } from '../modals.ts';
 import { getAllTuiThemes } from '../themes.ts';
 import { deleteLastCodePoint } from '../width.ts';
-import { getCurrentAutonomyLevel, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
+import { getCurrentAutonomyLevel, setReplyDetails, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 import {
   type ModalKeyEvent,
   type ModalNav,
@@ -69,8 +69,8 @@ export function activateSettingsEntry(
     const nextBool = entry.value !== 'on';
     const nextVal = nextBool ? 'on' : 'off';
     if (rawIdx >= 0) wm.entries[rawIdx] = { ...entry, value: nextVal };
-    if (entry.id === 'toggle:showThinking') tui.showThinking = nextBool;
-    if (entry.id === 'toggle:showUsage') tui.showUsage = nextBool;
+    if (entry.id === 'toggle:showThinking') setReplyDetails(tui, nextBool, tui.showUsage);
+    if (entry.id === 'toggle:showUsage') setReplyDetails(tui, tui.showThinking, nextBool);
     wm.statusNotice = `${entry.label}: ${nextVal}`;
     const applyToggle = entry.settingKey === 'channels.enabled'
       ? (async () => {
@@ -86,8 +86,8 @@ export function activateSettingsEntry(
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
         if (rawIdx >= 0) wm.entries[rawIdx] = entry;
-        if (entry.id === 'toggle:showThinking') tui.showThinking = prevShowThinking;
-        if (entry.id === 'toggle:showUsage') tui.showUsage = prevShowUsage;
+        if (entry.id === 'toggle:showThinking') setReplyDetails(tui, prevShowThinking, tui.showUsage);
+        if (entry.id === 'toggle:showUsage') setReplyDetails(tui, tui.showThinking, prevShowUsage);
         const msg = `Setting error: ${err instanceof Error ? err.message : String(err)}`;
         if (tui.activeWorkspaceModal === wm) wm.statusNotice = msg;
         actions.setTransientStatus(msg);

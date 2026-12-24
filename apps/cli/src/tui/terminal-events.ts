@@ -2,7 +2,6 @@ import {
   AUTONOMY_LEVELS,
   MAX_ATTACHMENT_BYTES,
   type EventEnvelope,
-  type ToolActivitySummary,
 } from '@goodvibes/contracts';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
 import {
@@ -13,11 +12,7 @@ import { handleTuiSessionControlEvent, handleTuiSecretPromptInput, isSecretPromp
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
 import { MAX_COMPOSER_IMAGES, trackPasteFloodGuard } from './composer.ts';
-import {
-  renderThinkingLine,
-  renderTurnFailureLines,
-  type TerminalEvent,
-} from './compositor.ts';
+import type { TerminalEvent } from './compositor.ts';
 import {
   activateSettingsEntry,
   getSettingsTopics,
@@ -47,16 +42,7 @@ import { tableAsRecords } from './markdown-table.ts';
 import { filterPickerItems } from './palette.ts';
 import { getActiveSlashCompletions } from './render-frame.ts';
 import { copyToClipboard, readClipboard, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
-import { ansiWrap } from './themes.ts';
 import {
-  appendMarkdownBlock,
-  appendStreamedRows,
-  appendStyledLines,
-  appendTextToTranscript,
-  clearLaneTools,
-  commitStreamedSegment,
-  ensureActiveTree,
-  finishActiveTree,
   formatCopyReceipt,
   getActiveSession,
   getCurrentAutonomyLevel,
@@ -66,18 +52,17 @@ import {
   isTurnRunning,
   lastVisibleTreeRow,
   persistSessionFolds,
-  readableBead,
   rebuildTranscriptLines,
   resetMidStreamBuffers,
   scrollToTreeRow,
-  transcriptTrees,
+  showKeptNote,
+  syncReplies,
   treeBlockAt,
   treeRowAt,
   type TuiSessionActions,
   type TuiSessionState,
 } from './tui-state.ts';
 import { withBlockText } from './tool-outputs.ts';
-import { appendTreeProse, cancelRunningBeads, putTreeEvent, type TurnTree } from './turn-tree.ts';
 import type { PaintedWorkTreeBlock, WorkTreeKeyAction } from './work-tree.ts';
 
 const APPROVAL_KEY_GRACE_MS = 600;
@@ -139,6 +124,31 @@ function openFullTable(tui: TuiSessionState, actions: TuiSessionActions, table: 
   };
 }
 
+/** Go to the session of an agent, or back from it. `openedFrom` is what Esc goes back through from there. */
+function showSession(tui: TuiSessionState, actions: TuiSessionActions, sessionId: string, openedFrom: readonly string[]): void {
+  const hostGen = tui.hostGen;
+  const switchGen = ++tui.sessionSwitchGen;
+  const isStale = (): boolean => tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen;
+  void tui.client.loadSessionDetail(sessionId).then((detail) => {
+    if (isStale()) return;
+    if (tui.deps.sshActive && detail?.session?.driverId !== 'native') {
+      actions.setTransientStatus('This agent cannot be opened while --ssh is active');
+      return;
+    }
+    actions.setSessionId(sessionId);
+    tui.openedFrom.push(...openedFrom);
+    const back = openedFrom.at(-1);
+    const { title } = getActiveSession(tui);
+    const backTitle = tui.client.getState().sessions.find((x) => x.id === back)?.title;
+    actions.setTransientStatus(back === undefined ? `Back in "${title}"` : `Opened "${title}" · Esc goes back${backTitle ? ` to "${backTitle}"` : ''}`);
+  }).catch((err) => {
+    if (isStale()) return;
+    // There is nothing to go back to any more.
+    if (sessionId === tui.openedFrom.at(-1)) tui.openedFrom.pop();
+    actions.setTransientStatus(`Could not open the session: ${err instanceof Error ? err.message : String(err)}`);
+  });
+}
+
 /** Carry out what a key or click on the selected row asks for. False when it is not for the row at all. */
 function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action: WorkTreeKeyAction): boolean {
   const named = (blk: PaintedWorkTreeBlock): string =>
@@ -162,8 +172,7 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
         .catch(() => actions.setTransientStatus(`Could not copy ${named(blk)}`));
     });
   } else if (action.openAgentId) {
-    tui.fleetPaneOpen = true;
-    actions.setTransientStatus(`Opened Fleet cockpit for agent "${action.openAgentId}"`);
+    showSession(tui, actions, action.openAgentId, [...tui.openedFrom, tui.activeSessionId]);
   } else if (action.openTable) {
     openFullTable(tui, actions, action.openTable);
   } else if (action.openProcessId) {
@@ -1082,7 +1091,11 @@ export function handleTerminalEvent(
       actions.renderNow();
       return;
     }
-    if (isTurnRunning(tui)) {
+    const startedFrom = tui.openedFrom.at(-1);
+    if (startedFrom !== undefined) {
+      // An agent works on when its session is left; Ctrl+C is what stops it.
+      showSession(tui, actions, startedFrom, tui.openedFrom.slice(0, -1));
+    } else if (isTurnRunning(tui)) {
       void tui.client.call('turn.cancel', { sessionId: tui.activeSessionId }).catch(() => {});
       actions.setTransientStatus('Cancelled active turn');
     } else if (tui.fleetPaneOpen) {
@@ -1456,48 +1469,19 @@ export function handleTerminalEvent(
   }
 }
 
-function recordToolCall(tui: TuiSessionState, tree: TurnTree, lane: string, tool: ToolActivitySummary): void {
-  // A command's label stops at 72 characters; the row has room for more of it.
-  const command = tool.label.startsWith('Running ') ? tool.label.slice('Running '.length) : undefined;
-  const label = command && tool.detail?.startsWith(command) ? `Running ${tool.detail}` : tool.label;
-  putTreeEvent(tree, readableBead({ ...tool, label }, lane));
-  // A call can arrive already refused or failed; no result follows it.
-  if (tool.status !== 'running') return;
-  tui.activeTools.set(tool.callId, { toolName: tool.toolName, label, lane, startedAt: tool.startedAt });
-}
-
-function recordToolResult(
-  tui: TuiSessionState,
-  tree: TurnTree,
-  lane: string,
-  result: Extract<EventEnvelope['event'], { type: 'turn.tool_result' }>,
-): void {
-  const call = tui.activeTools.get(result.callId);
-  tui.activeTools.delete(result.callId);
-  const label = call?.label ?? result.callId;
-  putTreeEvent(tree, readableBead({
-    callId: result.callId,
-    toolName: call?.toolName ?? result.callId,
-    label,
-    status: result.status,
-    detail: result.detail,
-    error: result.error,
-    startedAt: call?.startedAt ?? result.finishedAt,
-    ...(call ? { finishedAt: result.finishedAt } : {}),
-    ...(result.output ? { output: result.output } : {}),
-  }, call?.lane ?? lane, result));
-}
-
+/**
+ * React to something the daemon reported. The client's state already has it, and replies are drawn
+ * from that state; this only shows what no message holds and tells the screen to draw again.
+ */
 export function handleDaemonEvent(
   tui: TuiSessionState,
   actions: TuiSessionActions,
-  rawEnv: EventEnvelope,
+  env: EventEnvelope,
 ): void {
-  const env = tui.deltaDedup.process(rawEnv);
-  if (!env) return;
-
-  if (handlePluginDaemonEvent(tui, actions, env.event)) return;
-  if (handleTuiSessionControlEvent(tui, actions, env.event)) return;
+  // The same event is the same note in every terminal that shows the session.
+  const noteId = env.seq > 0 ? `event:${env.seq}` : undefined;
+  if (handlePluginDaemonEvent(tui, actions, env.event, noteId)) return;
+  if (handleTuiSessionControlEvent(tui, actions, env.event, noteId)) return;
 
   if (env.event.type === 'settings.updated') {
     tui.sawSettingsUpdate = true;
@@ -1510,60 +1494,13 @@ export function handleDaemonEvent(
     return;
   }
 
-  if (env.event.type === 'session.created' && env.event.session.parentSessionId) {
-    const parentId = env.event.session.parentSessionId;
-    const isDirectChild = parentId === tui.activeSessionId;
-    const parentLaneInfo = !isDirectChild ? tui.childSessionLanes.get(parentId) : undefined;
-    if (isDirectChild || parentLaneInfo) {
-      const childId = env.event.session.id;
-      const tree = parentLaneInfo?.tree ?? ensureActiveTree(tui, childId);
-      tui.childSessionLanes.set(childId, { lane: childId, title: env.event.session.title, tree });
-      putTreeEvent(tree, {
-        kind: 'spawn',
-        id: `spawn:${childId}`,
-        parent: parentLaneInfo ? parentLaneInfo.lane : 'spine',
-        lane: childId,
-        label: env.event.session.title,
-        agentId: childId,
-      });
-      actions.syncSpinner();
-      actions.renderNow();
-      return;
-    }
-  }
-
-  // Route child subagent tool calls, results, and completion merges onto their spawned Work Tree lane
-  const childLane = env.sessionId && env.sessionId !== tui.activeSessionId ? tui.childSessionLanes.get(env.sessionId) : undefined;
-  if (childLane) {
-    if (env.event.type === 'turn.tool_call') {
-      recordToolCall(tui, childLane.tree, childLane.lane, env.event.tool);
-    } else if (env.event.type === 'turn.tool_result') {
-      recordToolResult(tui, childLane.tree, childLane.lane, env.event);
-    } else if (env.event.type === 'turn.completed' || env.event.type === 'turn.failed' || env.event.type === 'turn.cancelled') {
-      clearLaneTools(tui, childLane.lane);
-      cancelRunningBeads(childLane.tree, childLane.lane);
-      putTreeEvent(childLane.tree, {
-        kind: 'merge',
-        id: `merge:${childLane.lane}`,
-        lane: childLane.lane,
-        label: `${childLane.title} (${env.event.type === 'turn.completed' ? 'merged' : env.event.type.slice(5)})`,
-      });
-      tui.childSessionLanes.delete(env.sessionId!);
-      // An agent started outside any turn has no reply to close its tree.
-      if (!isTurnRunning(tui) && !tui.turnActive && tui.childSessionLanes.size === 0) finishActiveTree(tui, 'completed');
-    }
-    actions.syncSpinner();
-    actions.renderNow();
-    return;
-  }
-
   if (env.event.type === 'session.rewound') {
     const targetSid = env.event.sessionId ?? env.sessionId;
     if (targetSid === tui.activeSessionId) {
       resetMidStreamBuffers(tui);
       tui.resolvingApprovalIds.clear();
       tui.pendingApprovalScopeConfirm = null;
-      hydrateSessionTranscript(tui, tui.activeSessionId);
+      hydrateSessionTranscript(tui);
       actions.resyncActiveSession('Session rewound — transcript resynced');
       actions.syncSpinner();
       actions.renderNow();
@@ -1595,7 +1532,7 @@ export function handleDaemonEvent(
             prev(null);
           }
         }
-        hydrateSessionTranscript(tui, tui.activeSessionId);
+        hydrateSessionTranscript(tui);
         actions.setTransientStatus('Active session was deleted');
         actions.syncSpinner();
         actions.renderNow();
@@ -1604,167 +1541,30 @@ export function handleDaemonEvent(
     return;
   }
 
+  // An agent's work shows in the reply that started it.
   if (env.sessionId && env.sessionId !== tui.activeSessionId) {
+    syncReplies(tui);
     actions.syncSpinner();
     actions.renderNow();
     return;
   }
-  const theme = getTuiTheme(tui);
-  const flushThinkingLine = (): void => {
-    if (!tui.thinkingPartialLine) return;
-    appendStyledLines(tui, tui.thinkingPartialLine, (line) => ansiWrap(theme.muted, line));
-    tui.thinkingPartialLine = '';
-  };
-  const formatTurnUsageLine = (u: { readonly inputTokens: number; readonly outputTokens: number; readonly costUsd?: number | undefined }): string =>
-    ansiWrap(theme.muted, `[usage: ${u.inputTokens} in / ${u.outputTokens} out${u.costUsd !== undefined ? ` · $${u.costUsd.toFixed(4)}` : ''}]`);
-  const flushPendingTurnUsage = (): void => {
-    if (!tui.pendingTurnUsage) return;
-    const u = tui.pendingTurnUsage;
-    tui.pendingTurnUsage = null;
-    if (tui.showUsage) {
-      appendTextToTranscript(tui, formatTurnUsageLine(u));
-    }
-  };
-  if (env.event.type === 'turn.started') {
-    clearLaneTools(tui, 'spine');
-    finishActiveTree(tui, 'completed');
-    tui.turnHadAnyStreamedDelta = false;
-    tui.turnActive = true;
+  if (env.event.type === 'session.noted') {
+    showKeptNote(tui, env.event.note);
+  } else if (env.event.type === 'turn.started') {
     tui.turnStartedAt = Date.now();
-    tui.activeToolThrobber = undefined;
-    tui.pendingTurnUsage = null;
-    tui.activeStreamSegmentId = null;
-    tui.streamedRawMarkdown = '';
-    tui.thinkingPartialLine = '';
-    tui.mdStream.reset();
-  } else if (env.event.type === 'turn.thinking_delta') {
-    tui.turnActive = true;
-    if (tui.showThinking && tui.activeTree) {
-      appendTreeProse(tui.activeTree, 'thinking', env.event.delta);
-    } else if (tui.showThinking) {
-      tui.thinkingPartialLine += env.event.delta.replace(/\r\n?/g, '\n');
-      const nl = tui.thinkingPartialLine.lastIndexOf('\n');
-      if (nl >= 0) {
-        appendStyledLines(tui, tui.thinkingPartialLine.slice(0, nl), (line) => renderThinkingLine(line, theme, tui.deps.noColor));
-        tui.thinkingPartialLine = tui.thinkingPartialLine.slice(nl + 1);
-      } else if (tui.thinkingPartialLine.length >= 64 * 1024) {
-        appendStyledLines(tui, tui.thinkingPartialLine, (line) => renderThinkingLine(line, theme, tui.deps.noColor));
-        tui.thinkingPartialLine = '';
-      }
-    }
-  } else if (env.event.type === 'turn.delta' && tui.activeTree) {
-    tui.turnActive = true;
-    tui.turnHadAnyStreamedDelta = true;
-    appendTreeProse(tui.activeTree, 'markdown', env.event.delta);
-  } else if (env.event.type === 'turn.delta') {
-    tui.turnActive = true;
-    flushThinkingLine();
-    tui.turnHadAnyStreamedDelta = true;
-    if (tui.activeStreamSegmentId === null) {
-      tui.activeStreamSegmentId = ++tui.streamSegmentSeq;
-      tui.transcriptBlocks.push({
-        kind: 'lines',
-        lines: [],
-        renderedCount: 0,
-        streamSegmentId: tui.activeStreamSegmentId,
-      });
-    }
-    const MAX_STREAMED_RAW_MARKDOWN_CHARS = 2 * 1024 * 1024;
-    if (tui.streamedRawMarkdown.length < MAX_STREAMED_RAW_MARKDOWN_CHARS) {
-      const room = MAX_STREAMED_RAW_MARKDOWN_CHARS - tui.streamedRawMarkdown.length;
-      tui.streamedRawMarkdown += env.event.delta.length <= room ? env.event.delta : env.event.delta.slice(0, room);
-    }
-    appendStreamedRows(tui, tui.mdStream.pushRows(env.event.delta), tui.activeStreamSegmentId);
   } else if (env.event.type === 'turn.tool_call') {
-    tui.turnActive = true;
-    flushThinkingLine();
     const toolName = env.event.tool.toolName;
     const arg = env.event.tool.label !== toolName ? env.event.tool.label : '';
-    tui.activeToolThrobber = env.event.tool.label || toolName;
     // Track file paths mutated during this session for Changes Modal `scope === 'session'`
     if (['edit', 'write', 'multi_edit', 'undo_edit'].includes(toolName) && arg) {
       const pathMatch = /(?:^|\s)([^\s:]+\.[A-Za-z0-9_-]+|[^\s:]+\/[^\s:]+)/.exec(arg);
       if (pathMatch?.[1]) tui.sessionTouchedPaths.add(pathMatch[1].replace(/^\.\//, ''));
     }
-    recordToolCall(tui, ensureActiveTree(tui, env.event.turnId), 'spine', env.event.tool);
-  } else if (env.event.type === 'turn.tool_result') {
-    const resultCallId = env.event.callId;
-    // A late result belongs to the turn that made the call, even once that turn has ended.
-    const tree = tui.activeTree
-      ?? transcriptTrees(tui).findLast((t) => t.events.some((e) => e.id === `tool:${resultCallId}`))
-      ?? ensureActiveTree(tui, env.event.turnId);
-    recordToolResult(tui, tree, 'spine', env.event);
-    const nextRunning = [...tui.activeTools.values()].find((t) => t.lane === 'spine');
-    tui.activeToolThrobber = nextRunning ? (nextRunning.label || nextRunning.toolName) : undefined;
-  } else if (env.event.type === 'turn.usage') {
-    if (tui.showUsage) {
-      const u = env.event.usage;
-      if (tui.turnActive) {
-        tui.pendingTurnUsage = u;
-      } else {
-        appendTextToTranscript(tui, formatTurnUsageLine(u));
-      }
-    }
-  } else if (env.event.type === 'turn.completed') {
-    flushThinkingLine();
-    clearLaneTools(tui, 'spine');
-    if (tui.activeStreamSegmentId !== null) {
-      tui.mdStream.flush();
-      commitStreamedSegment(tui, tui.activeStreamSegmentId, tui.streamedRawMarkdown);
-      tui.activeStreamSegmentId = null;
-      tui.streamedRawMarkdown = '';
-    } else if (finishActiveTree(tui, 'completed', tui.turnHadAnyStreamedDelta ? undefined : env.event.content)) {
-      // The tree closed with the reply.
-    } else if (!tui.turnHadAnyStreamedDelta && env.event.content) {
-      appendMarkdownBlock(tui, env.event.content);
-    }
-    tui.turnActive = false;
+  } else if (env.event.type === 'turn.completed' || env.event.type === 'turn.cancelled' || env.event.type === 'turn.failed') {
     tui.turnStartedAt = null;
-    tui.activeToolThrobber = undefined;
-    tui.turnHadAnyStreamedDelta = false;
-    tui.activeStreamSegmentId = null;
-    tui.streamedRawMarkdown = '';
-    tui.mdStream.reset();
-    flushPendingTurnUsage();
-    appendTextToTranscript(tui, '');
-    actions.refreshGitDirty();
-  } else if (env.event.type === 'turn.cancelled') {
-    flushThinkingLine();
-    clearLaneTools(tui, 'spine');
-    finishActiveTree(tui, 'cancelled');
-    if (tui.activeStreamSegmentId !== null) {
-      tui.mdStream.flush();
-      commitStreamedSegment(tui, tui.activeStreamSegmentId, tui.streamedRawMarkdown);
-    }
-    tui.turnActive = false;
-    tui.turnStartedAt = null;
-    tui.activeToolThrobber = undefined;
-    tui.turnHadAnyStreamedDelta = false;
-    tui.activeStreamSegmentId = null;
-    tui.streamedRawMarkdown = '';
-    tui.mdStream.reset();
-    flushPendingTurnUsage();
-    appendTextToTranscript(tui, ansiWrap(theme.warning, '[Turn cancelled]'));
-  } else if (env.event.type === 'turn.failed') {
-    flushThinkingLine();
-    clearLaneTools(tui, 'spine');
-    finishActiveTree(tui, 'failed');
-    if (tui.activeStreamSegmentId !== null) {
-      tui.mdStream.flush();
-      commitStreamedSegment(tui, tui.activeStreamSegmentId, tui.streamedRawMarkdown);
-    }
-    tui.turnActive = false;
-    tui.turnStartedAt = null;
-    tui.activeToolThrobber = undefined;
-    tui.turnHadAnyStreamedDelta = false;
-    tui.activeStreamSegmentId = null;
-    tui.streamedRawMarkdown = '';
-    tui.mdStream.reset();
-    flushPendingTurnUsage();
-    for (const failLine of renderTurnFailureLines(env.event.error, theme, tui.deps.noColor)) {
-      appendTextToTranscript(tui, failLine);
-    }
+    if (env.event.type === 'turn.completed') actions.refreshGitDirty();
   }
+  syncReplies(tui);
   actions.syncSpinner();
   actions.renderNow();
 }

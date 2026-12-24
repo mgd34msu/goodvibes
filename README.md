@@ -129,10 +129,12 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 | --- | --- | --- |
 | `off` | `plan` | Read-only planning & exploration; writes and mutating commands are refused. |
 | `low` | `ask` | Prompts before writes, shell execution, network egress, and admin actions. |
-| `medium` | `jev-decides` | Optional System One / Jev decision model settles routine calls across 22 core security / 90 total decision batteries; uncertain or high-stakes calls ask you. Falls back safely to `ask` when no decision model is configured. |
-| `high` | `jev-decides` | Broader System One / Jev autonomy with elevated thresholds; high-risk and uncertain actions still ask. |
-| `max` | `just-vibes` | High-autonomy execution; keeps OS sandboxing, SSRF guards, and `never-run` hard-deny rails active. |
-| `yolo` | `yolo` | Skips interactive confirmations while keeping built-in and owner `never-run` hard-deny rails, OS sandboxing, and payment-card containment strictly enforced. |
+| `medium` | `jev-decides` | An optional System One / Jev decision model runs what it is sure about and asks you about the rest. Without a model it acts like `max`. |
+| `high` | `jev-decides` | The decision model decides alone and asks you only about extremely serious damage that can't be undone. Without a model it acts like `max`. |
+| `max` | `just-vibes` | Runs everything without asking, except what is on the `never-run` list, such as wiping the system, and what your own rules refuse. |
+| `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules. |
+
+At every stop the `never-run` list, OS sandboxing, SSRF guards, and payment-card containment stay in force, purchases keep their own approval step, and a deletion has to name the actual path: no wildcards or variables.
 
 ### Runs Everywhere You Work
 

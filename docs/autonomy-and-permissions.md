@@ -12,10 +12,30 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 | --- | --- | --- |
 | `off` | `plan` | Read-only planning & exploration; writes and mutating execution are blocked |
 | `low` | `ask` | Prompts the owner before writes, shell execution, network egress, and admin actions |
-| `medium` | `jev-decides` | System One / Jev evaluates routine decisions; unsure or high-stakes actions ask the owner |
-| `high` | `jev-decides` | Broader System One / Jev autonomy with elevated thresholds; high-risk and uncertain actions still ask |
-| `max` | `just-vibes` | High-autonomy execution; still enforces OS sandbox, SSRF guards, `ProductReachProbe`, and `never-run` hard-deny rails |
-| `yolo` | `yolo` | Skips interactive confirmations (requires explicit opt-in confirmation in UI); **built-in and owner `never-run` hard-deny rails, OS sandboxing, and payment-card containment remain strictly enforced** |
+| `medium` | `jev-decides` | The decision model runs what it is sure about and asks you about the rest. The fixed rules (deletions, key files, GoodVibes' own files and the like) ask you too |
+| `high` | `jev-decides` | The decision model decides alone. You get a card only for extremely serious damage that can't be undone, such as destroying production data or overwriting the shared history of a main branch |
+| `max` | `just-vibes` | Runs everything without a card and without a decision model. Only the `never-run` list and your own deny rules refuse something |
+| `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules and those of policy packs (requires explicit opt-in confirmation in UI) |
+
+At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing, SSRF guards, and payment-card containment stay in force, and purchases keep their own approval step.
+
+### How `high` decides
+
+- The decision model sees the action, what you wrote in this conversation, and what the fixed rules noticed about the action. Passwords, keys and card numbers are masked first. So a push or pull request you asked for simply runs.
+- When it isn't sure, or thinks the action goes against what you asked, there is no card: the agent is told why and looks for another way.
+- What a fixed rule notices is information for the model, not a question for you.
+
+### Without a decision model
+
+With no decision model set, `medium` and `high` act like `max`. The same goes for one that is set but doesn't answer; then GoodVibes tells you once and goes back to it as soon as it answers again. If a managed policy allows no level as high as `max`, they act like `low` instead.
+
+These rules are for sessions you work in. In runs nobody is there to answer for, such as schedules, the fixed rules still stop an action at every level.
+
+### Deletions name the actual path
+
+At every level a deletion has to name the files and folders it deletes. A wildcard, a `{…}` pattern, a variable, a `$(...)` or a loop value in the path is not run, and neither is a command that doesn't show the path at all (`find -delete`, `find -exec rm`, `xargs rm`, or a relative path after a `cd` into a folder that isn't known). There is no card for it: the agent is told to look up what it would delete and to name those paths. `rm -rf dist` and `rm ~/notes.txt` are fine. Cards show the full path of what would be deleted.
+
+This covers `rm`, `rmdir`, `unlink`, `shred`, `git rm`, the tools that delete files, and deletions in inline code. A script or build command that deletes something itself, such as `bun run clean`, is not affected.
 
 ---
 
@@ -31,11 +51,11 @@ GoodVibes ships **22 core security decision batteries** and **90 total registere
 - **Daemon & runtime (`engine.daemon.*`, `engine.core.*`, `engine.compaction.*`, `engine.llm.*`, `engine.state.*`, `engine.tools.*`)**: Inbound message & approval-reply triage, surface control, response completion, context compaction fidelity/retention, routing, and tool safety.
 - **Module domains (`engine.browser.*`, `engine.payments.*`, `engine.contracts.*`, `engine.knowledge.*`, `engine.memory.*`, `engine.email.*`, `engine.hooks.*`, `engine.occasions.*`, `engine.owner-profile.*`)**: Browser action safety & credential-page detection, guarded payment checks (`engine.payments.fused-checkout`), deliverable judging (`engine.contracts.fused-deliverable-review`), memory/knowledge promotion, and personal-ops guardrails.
 
-### Fail-Safe & Model-Free Fallback
+### Unsure Answers & Backup Models
 
-- Confident negative readings **deny**.
-- Unsure, timed-out, or unavailable readings **fail safe to `ask`**.
-- When no System One / Jev model is configured in `medium` / `high` (`jev-decides`), GoodVibes automatically falls back to safe mode: read-only operations proceed, while writes, shell execution, network egress, and admin actions fail safe to `ask`.
+- A confident no **denies**.
+- An unsure answer **asks you** at `medium`. At `high` the agent is told why and finds another way.
+- When the main model fails or hangs, the models in `decision.fallbacks` answer in its place, in order. One that hangs is left out for a while. When none answers, `medium` and `high` act like `max`, as described above.
 - Calibrate local decision models with `bun scripts/calibrate.ts`.
 
 ---
@@ -61,7 +81,7 @@ Catastrophic command patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw b
 ### Managed Policy & Remembered Permission Rules
 
 - **Managed Policy (`packages/policy/src/managed-policy.ts`)**: Operators can layer immutable allow/deny ceilings and tool restrictions that sessions cannot weaken.
-- **Remembered Rules**: Approving a prompt (`y` once, `a` session, `w` workspace) stores durable rules in SQLite (`permission_rules`) scoped by `toolName`, `commandPrefix`, and `pathPrefix`. Inspect or revoke rules anytime in `/permissions` or `/rules`.
+- **Remembered Rules**: Allowing something once (`y`) counts for that one time. Allowing it for the session (`a`), the workspace (`w`) or always means the same thing is not asked again there, whichever rule or model answer would cause the card. The card says what the longer answers cover: commands that start with the same two words, exactly this command, a website, a file, or a tool with its target. Your `never-run` rules, your deny rules, `off`, and the rule about naming the path of a deletion still win. Rules are kept in SQLite (`permission_rules`); see or revoke them anytime in `/permissions` or `/rules`.
 - **Policy Diagnostics**: Run `goodvibes doctor explain "<tool or command>"` to inspect how `PolicyGate` classifies a specific call.
 
 ---

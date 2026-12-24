@@ -10,8 +10,18 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ## [Unreleased]
 
+### Changed
+
+- **High decides on its own**: At `high` the decision model decides alone. It knows what you asked for in the conversation (passwords and keys are masked before it sees that), so a push or pull request you asked for simply runs. When it isn't sure, the agent is told why and finds another way. You get a card only for extremely serious damage that can't be undone, such as destroying production data or overwriting the shared history of a main branch.
+- **Max shows no cards**: `max` runs everything except what is on the `never-run` list, such as wiping the system, and what your own rules refuse. Outside tools, MCP servers and the browser follow the same rule. `yolo` is never stricter than `max`.
+- **Medium and High without a decision model**: They now act like `max` instead of `low`. If a model is set but doesn't answer, you are told once, not for every command.
+- **Deletions name the actual path**: At every level a deletion with a wildcard, a variable or another pattern in its path is not run. The agent is told to look up the files and name them. `rm -rf dist` is fine. Cards show the full path of what would be deleted.
+
 ### Fixed
 
+- **Allowed means allowed**: What you allow for the session, the workspace or always is not asked again there, at any level. The card says what a longer answer covers, for example `example.com` or exactly this command. Saved rules stay as they are.
+- **Fewer cards about ordinary commands**: Commit messages, pull request texts and searches that only mention a dangerous command, `cd` into a folder followed by more commands, simple `for` loops and `xargs`, `python -m pytest` and similar tools, ordinary Python and JavaScript scripts, patterns such as `*`, work in a worktree GoodVibes made, and MCP tools with an argument called `environment` or `commands` no longer look like something to ask about or refuse.
+- **Backup decision models**: A backup model now also answers when the main one hangs or fails part of a long request, a hanging one is left out for a while, and its answers no longer count as a changed model. Saving the settings keeps the key and protocol of each backup model.
 - **Your phone, sign-ins and linked machines are you**: Writing to a session from a paired phone, a share link, SSO or a linked machine no longer locks it to reading, lowers its autonomy level or counts your words as untrusted content. The level you pick for a machine link is still the upper limit for sessions started over that link. Sessions that were locked are unlocked when the new version first starts. They keep the level they were lowered to until you raise it.
 - **Sessions that read a lot**: A session that has read from more than 16 websites or other sources is no longer locked to reading.
 - **Approvals from your phone**: A phone paired with `goodvibes pair` can answer approvals and change settings. Phones paired earlier get the same once. To pair one that can only chat, untick approvals in **Places**.

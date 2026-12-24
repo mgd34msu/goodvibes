@@ -1073,7 +1073,7 @@ export function SettingsModal(props: {
                     Local endpoints (e.g. <code>http://127.0.0.1:11434/v1</code>) work without an API key.
                   </div>
                   <input className="gv-input" placeholder="Primary Endpoint URL (e.g. http://127.0.0.1:11434/v1)" value={jevEndpoint ?? ''} onChange={(e) => setJevEndpoint(e.target.value)} />
-                  <input className="gv-input" placeholder="Decision model ID (e.g. jev-s1-7b)" value={jevModel ?? ''}onChange={(e) => setJevModel(e.target.value)} />
+                  <input className="gv-input" placeholder="Decision model ID (e.g. jev-s1-7b)" value={jevModel ?? ''} onChange={(e) => setJevModel(e.target.value)} />
                   <input className="gv-input" type="password" placeholder="Optional GOODVIBES_DECISION_API_KEY (not required for local endpoints)" value={jevApiKey} onChange={(e) => setJevApiKey(e.target.value)} />
 
                   <div className="gv-section-label">Ordered Fallback Endpoints{jevFallbacks ? ` (${jevFallbacks.length})` : ''}</div>

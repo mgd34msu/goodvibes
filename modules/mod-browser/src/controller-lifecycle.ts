@@ -1221,6 +1221,10 @@ export async function openPageImpl(
       host.recordBrowserExposure(normalizedSessionId, currentUrl.origin, host.sanitizeUrlForTaint(currentUrl, normalizedSessionId));
     }
 
+    await host.startBrowserIfNeeded();
+    if (openGen !== host.getClearGen()) {
+      throw new Error('Browser controller cleared while opening page');
+    }
     const cdpPage = await tryOpenViaCdpImpl(host, currentUrl, normalizedSessionId);
     if (cdpPage) return cdpPage;
     if (openGen !== host.getClearGen()) {

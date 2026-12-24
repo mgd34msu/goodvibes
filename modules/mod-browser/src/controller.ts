@@ -97,6 +97,8 @@ export class BrowserController {
   private readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
   private readonly allowPageWebSockets: boolean;
+  private readonly startBrowserWhenNeeded: boolean;
+  private browserStartFailure: { readonly reason: string; readonly at: number } | null = null;
 
   constructor(
     private readonly exposure?: ExposureTracker,
@@ -115,8 +117,11 @@ export class BrowserController {
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly allowPageWebSockets?: boolean | undefined;
       readonly isNeverRun?: ((command: string) => boolean) | undefined;
+      /** Start the managed Chromium, with a profile of its own, when a page is opened and no browser is there yet. */
+      readonly startBrowserWhenNeeded?: boolean | undefined;
     },
   ) {
+    this.startBrowserWhenNeeded = Boolean(options?.startBrowserWhenNeeded);
     const rawCdp = options?.cdpBaseUrl ?? process.env['GOODVIBES_BROWSER_CDP_URL'];
     this.configuredCdpBaseUrl = rawCdp?.trim() ? assertSafeServiceBaseUrl(rawCdp, 'GOODVIBES_BROWSER_CDP_URL') : undefined;
     this.secretResolver = options?.secretResolver;
@@ -487,6 +492,36 @@ export class BrowserController {
     });
   }
 
+  /**
+   * Starts the managed Chromium when a page needs a browser and none is running or configured. A failed start is
+   * remembered for a minute, so that opening several pages does not wait for the same failure each time.
+   */
+  private async startBrowserIfNeeded(): Promise<void> {
+    if (!this.startBrowserWhenNeeded || this.effectiveCdpBaseUrl()) return;
+    if (this.browserStartFailure && Date.now() - this.browserStartFailure.at < 60_000) return;
+    const gen = this.clearGen;
+    try {
+      await this.chromiumManager.launch().catch((err: unknown) => {
+        // A browser left over from a crash keeps the usual profile locked: use a second one.
+        if (err instanceof Error && err.message.includes('profile_locked')) return this.chromiumManager.launch({ profileName: 'spare' });
+        throw err;
+      });
+      this.browserStartFailure = null;
+    } catch (err) {
+      if (gen !== this.clearGen) return;
+      const reason = redactLocalText(err instanceof Error ? err.message : String(err), this.secretValuesProvider?.());
+      this.browserStartFailure = { reason, at: Date.now() };
+    }
+  }
+
+  /** Why a page was read without a browser, and what helps. */
+  whyNoBrowser(): string {
+    if (this.browserStartFailure) return `The browser could not be started: ${this.browserStartFailure.reason}`;
+    if (this.configuredCdpBaseUrl) return 'The browser at GOODVIBES_BROWSER_CDP_URL did not open this page.';
+    if (this.effectiveCdpBaseUrl()) return 'A browser is running now: open the page again to use it.';
+    return 'No browser was running when it was opened.';
+  }
+
   getManagedChromiumStatus(): ManagedChromiumStatus {
     return this.chromiumManager.getStatus();
   }
@@ -630,6 +665,7 @@ export class BrowserController {
         this.assertPageLiveAndUncontained(pageId, cdp, startEpoch, secretErrorMsg),
       withSecretFillLock: (pageId, fn) => this.withSecretFillLock(pageId, fn),
       effectiveCdpBaseUrl: () => this.effectiveCdpBaseUrl(),
+      startBrowserIfNeeded: () => this.startBrowserIfNeeded(),
       hasActiveSecretContainment: (pageId) => this.hasActiveSecretContainment(pageId),
       resolveSnapshotSessionId: (pageId, pageSessionId) => this.resolveSnapshotSessionId(pageId, pageSessionId),
       scrubForPage: (text, pageId, sessionId) => this.scrubForPage(text, pageId, sessionId),
@@ -782,7 +818,7 @@ export class BrowserController {
     if (!page) throw new Error(`Unknown browser page: ${pageId}`);
     const cdp = this.cdpClients.get(pageId);
     if (!cdp) {
-      throw new Error(`Page ${pageId} is in static-fetch mode; call browser.launch or set GOODVIBES_BROWSER_CDP_URL for live Chromium DOM actions.`);
+      throw new Error(`Page ${pageId} was read without a browser, so nothing on it can be clicked or typed into. ${this.whyNoBrowser()}`);
     }
     return { page, cdp };
   }

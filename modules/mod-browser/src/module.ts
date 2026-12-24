@@ -399,7 +399,7 @@ export function createBrowserModule(
 
       ctx.registerTool?.({
         name: 'browser_open',
-        description: 'Open a public web URL via GoodVibes Browser (CDP Chromium when configured, or SSRF-protected fetch; taints session exposure).',
+        description: 'Open a public web page in the agent\'s own browser, which starts when it is needed. The page can then be read, clicked and typed into by its page ID.',
         riskClass: 'network',
         inputSchema: z.object({ url: z.string().url() }),
         activityLabel: (input) => {
@@ -423,7 +423,10 @@ export function createBrowserModule(
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { url: string };
           const page = await resolved.ctrl.open(p.url, resolved.sessionId);
-          return { output: `Page ID: ${page.pageId} (${page.backend})\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}`, detail: page.title || page.url };
+          const readOnlyNote = page.backend === 'fetch'
+            ? `\nThis page was read without a browser, so nothing on it can be clicked or typed into. ${resolved.ctrl.whyNoBrowser()}`
+            : '';
+          return { output: `Page ID: ${page.pageId} (${page.backend})${readOnlyNote}\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}`, detail: page.title || page.url };
         },
       });
       ctx.registerTool?.({

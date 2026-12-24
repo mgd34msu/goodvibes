@@ -1040,6 +1040,7 @@ export function createDefaultOptInCatalog(deps: {
         judgmentPort: deps.judgmentPort,
         runsWithoutAsking: deps.runsWithoutAsking,
         cardFieldGuard,
+        startBrowserWhenNeeded: true,
         ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
       }), {
         isNonOwnerSession: deps.isNonOwnerSession,

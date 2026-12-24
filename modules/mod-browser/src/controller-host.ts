@@ -88,6 +88,7 @@ export interface BrowserControllerHost {
   ): BrowserPageSession;
   withSecretFillLock<T>(pageId: string, fn: () => Promise<T>): Promise<T>;
   effectiveCdpBaseUrl(): string | undefined;
+  startBrowserIfNeeded(): Promise<void>;
   hasActiveSecretContainment(pageId: string): boolean;
   resolveSnapshotSessionId(pageId: string, pageSessionId?: string): string | undefined;
   scrubForPage(text: string, pageId: string, sessionId?: string): string;

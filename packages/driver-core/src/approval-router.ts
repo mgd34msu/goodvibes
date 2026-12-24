@@ -111,7 +111,7 @@ function isVerifiedNonShellExecTool(
       return hasNonEmptyStringField(rawInput, 'prompt');
     case 'bg_exec': {
       const action = rawInput['action'];
-      return action === 'list' || action === 'read' || action === 'stop';
+      return action === 'list' || action === 'output' || action === 'stop';
     }
     case 'workflows_run':
       return hasNonEmptyStringField(rawInput, 'workflowId');

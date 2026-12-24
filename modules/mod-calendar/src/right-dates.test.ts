@@ -144,7 +144,7 @@ describe('calendar dates', () => {
       const responses = listed.map((title) => `<d:response><d:href>/cal/${title}.ics</d:href><d:propstat><d:prop><c:calendar-data>${icsFile(title)}</c:calendar-data></d:prop></d:propstat></d:response>`);
       if (brokenOff) responses.push('<d:response><d:href>/cal/</d:href><d:status>HTTP/1.1 507 Insufficient Storage</d:status></d:response>');
       return new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${responses.join('')}</d:multistatus>`, { status: 207 });
-    }) as unknown as typeof fetch;
+    }) as typeof fetch;
     const secrets = new Map<string, string>();
     const secretStore = {
       get: (key: string) => secrets.get(key),

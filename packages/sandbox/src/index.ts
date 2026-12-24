@@ -132,6 +132,7 @@ export {
 export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
 export { wrapContainedCommand } from './wrap.ts';
+export { planGitFilters, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export {
   launchDetachedCommand,
   runContained,

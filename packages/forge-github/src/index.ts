@@ -9,9 +9,12 @@ import {
   assertSafeServiceBaseUrl,
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
+  type GitFilterInput,
+  hasOsContainmentBackend,
   isRestrictedHost,
   isV4GoodVibesWorktreePath,
   pinnedHttpRequestAnyAddress,
+  planGitFilters,
   readBoundedJsonStrict,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
@@ -723,14 +726,25 @@ export class GitHubForgeService {
         : Boolean(this.requireOsContainment);
     const effectiveUseBubblewrap = requireContainment || this.useBubblewrap;
     const allowHttpsProtocol = options?.allowHttpsProtocol ?? false;
-    const hardenedArgs = buildHardenedGitArgs(safeCwd, args, {
+    const gitEnv = buildHardenedGitEnv(buildSanitizedEnv(process.env), { allowHttpsProtocol });
+    let repository: Pick<GitFilterInput, 'layout' | 'repoFilters' | 'repoLfsPrograms'> = { layout: {}, repoFilters: [], repoLfsPrograms: false };
+    const safetyFlags = buildHardenedGitArgs(safeCwd, [], {
       allowHttpsProtocol,
       ...(options?.pinnedCurloptResolves !== undefined
         ? { pinnedCurloptResolves: options.pinnedCurloptResolves }
         : {}),
+      onRepository: (found) => { repository = found; },
     });
-    const sanitizedBase = buildSanitizedEnv(process.env);
-    const hardenedEnv = buildHardenedGitEnv(sanitizedBase, { allowHttpsProtocol });
+    const filters = await planGitFilters({
+      cwd: safeCwd,
+      safetyFlags,
+      args,
+      env: gitEnv,
+      contained: requireContainment || (effectiveUseBubblewrap && hasOsContainmentBackend()),
+      ...repository,
+    });
+    const hardenedArgs = [...filters.flags, ...args];
+    const hardenedEnv = { ...gitEnv, ...filters.env };
     const maxBytes = maxOutputBytes ?? 256 * 1024;
 
     if (effectiveUseBubblewrap) {
@@ -762,6 +776,8 @@ export class GitHubForgeService {
         sandboxPolicy: 'contain',
         boundary: requireContainment ? 'required' : 'host-allowed',
         ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
+        ...(filters.programs.length > 0 ? { extraRoBinds: filters.programs } : {}),
+        ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
       });
 
       const readerKillController = new AbortController();
@@ -787,7 +803,7 @@ export class GitHubForgeService {
         return {
           exitCode,
           stdout: stdoutRes.text,
-          stderr: stderrRes.text,
+          stderr: exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
           truncated: stdoutRes.truncated || stderrRes.truncated,
         };
       } finally {
@@ -796,7 +812,7 @@ export class GitHubForgeService {
       }
     }
 
-    return runContained(['git', ...hardenedArgs], {
+    const res = await runContained(['git', ...hardenedArgs], {
       cwd: safeCwd,
       workspaceRoot: safeCwd,
       env: hardenedEnv,
@@ -807,6 +823,7 @@ export class GitHubForgeService {
       boundary: 'host-allowed',
       useBubblewrap: false,
     });
+    return res.exitCode === 0 ? res : { ...res, stderr: filters.explain(res.stderr) };
   }
 
   private async isMergeUnderWay(safeCwd: string): Promise<boolean> {

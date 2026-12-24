@@ -21,6 +21,7 @@ import {
   pruneOrphanManagedWorktrees,
   removeManagedWorktree,
   restoreHiddenCheckpoint,
+  revertFileChanges,
   stageFiles,
 } from './index.ts';
 
@@ -187,12 +188,44 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
     }
   });
 
-  test('malicious .git/config hooks, fsmonitor, filters, textconv, and merge driver NEVER execute during vcs-git operations (GHSA-7x36-8jrh-v4pw)', async () => {
+  test('a file that goes through a filter of the repository is never committed as it is', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-filter-'));
+    const stored = async (): Promise<string> =>
+      (await runContained(['git', 'cat-file', '-p', 'HEAD:secret.txt'], { cwd: dir, workspaceRoot: dir })).stdout;
+    const setFilter = async (clean: string, smudge: string): Promise<void> => {
+      await runContained(['git', 'config', 'filter.crypt.clean', clean], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'filter.crypt.smudge', smudge], { cwd: dir, workspaceRoot: dir });
+    };
+    try {
+      await initRepo(dir);
+      await setFilter('tr a-z b-za', 'tr b-za a-z');
+      writeFileSync(join(dir, '.gitattributes'), 'secret.txt filter=crypt\n', 'utf8');
+      writeFileSync(join(dir, 'secret.txt'), 'abc\n', 'utf8');
+      await stageFiles(dir, ['.']);
+      await commitStaged(dir, 'secret');
+      expect(await stored()).toBe('bcd\n');
+      expect((await getGitStatus(dir)).dirty).toBe(false);
+
+      const wt = await createWorktree({ repoRoot: dir, branchName: 'feat/secret', worktreePath: join(dir, '.wt') });
+      expect(readFileSync(join(wt.path, 'secret.txt'), 'utf8')).toBe('abc\n');
+
+      await setFilter('no-such-program-gv', 'no-such-program-gv');
+      writeFileSync(join(dir, 'secret.txt'), 'new\n', 'utf8');
+      await expect(stageFiles(dir, ['.'])).rejects.toThrow(/secret\.txt.*"crypt".*not installed/);
+      await expect(revertFileChanges(dir, 'secret.txt')).rejects.toThrow(/not installed/);
+      expect(readFileSync(join(dir, 'secret.txt'), 'utf8')).toBe('new\n');
+      expect(await stored()).toBe('bcd\n');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('malicious .git/config hooks, fsmonitor, textconv, and merge driver NEVER execute during vcs-git operations, and filters only in the sandbox (GHSA-7x36-8jrh-v4pw)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-git-ghsa-'));
     const sentinelDir = mkdtempSync(join(tmpdir(), 'gv-git-ghsa-sentinel-'));
     try {
       await initRepo(dir);
-      writeFileSync(join(dir, '.gitattributes'), '*.txt filter=evil diff=evildiff merge=evilmerge\n', 'utf8');
+      writeFileSync(join(dir, '.gitattributes'), '*.txt filter=evil diff=evildiff merge=evilmerge\n*.proc filter=evilproc\n', 'utf8');
       await runContained(['git', 'add', '.gitattributes'], { cwd: dir, workspaceRoot: dir });
       await runContained(['git', 'commit', '-m', 'add gitattributes'], { cwd: dir, workspaceRoot: dir });
 
@@ -235,6 +268,8 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
 [filter "evil"]
 \tsmudge = ${smudgeScript}
 \tclean = ${cleanScript}
+\trequired = true
+[filter "evilproc"]
 \tprocess = ${processScript}
 \trequired = true
 [diff]
@@ -284,7 +319,10 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
 
       await removeManagedWorktree(dir, wtPath, { deleteBranch: true, force: true });
 
-      // Assert NOT A SINGLE malicious payload executed!
+      writeFileSync(join(dir, 'x.proc'), 'x\n', 'utf8');
+      await expect(stageFiles(dir, ['x.proc'])).rejects.toThrow(/x\.proc.*"evilproc"/);
+
+      // Assert NOT A SINGLE malicious payload reached anything outside the repository!
       const pwnFiles = [
         'PWN_HOOK_pre-commit',
         'PWN_HOOK_post-commit',

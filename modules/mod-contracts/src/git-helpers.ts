@@ -10,7 +10,7 @@ import {
   spawnContainedProcess,
   stopChildGracefully,
 } from '@goodvibes/sandbox';
-import { buildHardenedGitArgs, buildHardenedGitEnv, GitHardeningError } from '@goodvibes/vcs-git';
+import { buildHardenedGitArgs, buildHardenedGitEnv, GitHardeningError, prepareGit } from '@goodvibes/vcs-git';
 import {
   MAX_PROOF_FILE_BYTES,
   MAX_PROOF_PATHS,
@@ -162,7 +162,7 @@ async function readBoundedGitStream(
   };
 }
 
-function buildHardenedContractGitEnv(): Record<string, string | undefined> {
+function buildHardenedContractGitEnv(): Record<string, string> {
   const baseProcessEnv: Record<string, string | undefined> = { ...process.env };
   delete baseProcessEnv['GIT_INDEX_FILE'];
   const sanitizedEnv = buildSanitizedEnv(baseProcessEnv, undefined, []);
@@ -180,17 +180,18 @@ async function runHardenedGit(
     readonly extraEnv?: Readonly<Record<string, string>> | undefined;
   },
 ): Promise<{ readonly ok: boolean; readonly stdout: string; readonly stderr: string; readonly exitCode: number; readonly truncated: boolean }> {
-  const hardenedArgs = buildHardenedGitArgs(safeWorktreePath, args);
+  const requireContainment = Boolean(opts?.requireOsContainment);
+  const gitEnv = { ...buildHardenedContractGitEnv(), ...opts?.extraEnv };
+  const { hardenedArgs, filters } = await prepareGit(safeWorktreePath, args, gitEnv, { contained: requireContainment });
   const gitArgv = ['git', '--no-optional-locks', ...hardenedArgs];
-  const hardenedEnv: Record<string, string | undefined> = opts?.extraEnv
-    ? { ...buildHardenedContractGitEnv(), ...opts.extraEnv }
-    : buildHardenedContractGitEnv();
+  const hardenedEnv = { ...gitEnv, ...filters.env };
   const timeoutMs = opts?.timeoutMs ?? 10_000;
   const maxOutputBytes = opts?.maxOutputBytes ?? 256 * 1024;
-  const requireContainment = Boolean(opts?.requireOsContainment);
 
   if (requireContainment) {
     const gitDirBinds = resolveWorktreeGitRoBinds(safeWorktreePath);
+    const writableGitDirs = opts?.writableGitDirs || filters.active;
+    const extraRoBinds = [...filters.programs, ...(writableGitDirs ? [] : gitDirBinds)];
     const proc = spawnContainedProcess(gitArgv, {
       cwd: safeWorktreePath,
       env: hardenedEnv,
@@ -199,9 +200,9 @@ async function runHardenedGit(
       stderr: 'pipe',
       sandboxPolicy: 'contain',
       boundary: 'required',
-      ...(gitDirBinds.length > 0
-        ? (opts?.writableGitDirs ? { extraRwBinds: gitDirBinds } : { extraRoBinds: gitDirBinds })
-        : {}),
+      ...(writableGitDirs && gitDirBinds.length > 0 ? { extraRwBinds: gitDirBinds } : {}),
+      ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
+      ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
     });
     const readerKill = new AbortController();
     let timedOut = false;
@@ -232,7 +233,7 @@ async function runHardenedGit(
           ? 'git command timed out'
           : hadStreamError
             ? redactLocalText(String(stdoutRes.streamError ?? stderrRes.streamError))
-            : stderrRes.text,
+            : exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
         exitCode: timedOut || hadStreamError ? -1 : exitCode,
         truncated: stdoutRes.truncated || stderrRes.truncated,
       };
@@ -257,7 +258,7 @@ async function runHardenedGit(
   return {
     ok: res.exitCode === 0,
     stdout: res.stdout,
-    stderr: res.stderr,
+    stderr: res.exitCode === 0 ? res.stderr : filters.explain(res.stderr),
     exitCode: res.exitCode,
     truncated: res.truncated,
   };

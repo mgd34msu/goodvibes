@@ -13,7 +13,7 @@ import {
   redactTextPreservingLines,
   sliceUtf16SafeStart,
 } from '../sensitive-files.ts';
-import { chunkCodeFile } from './chunking.ts';
+import { chunkCodeFile, chunkedRevision, OLD_CHUNKING_SQL } from './chunking.ts';
 import {
   EmbeddingProviderRegistry,
   embeddingSpaceKey,
@@ -353,7 +353,7 @@ function statIdentityOf(st: ReturnType<typeof fstatSync>): string {
   return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
 }
 
-function readCodeIndexFile(fullPath: string, maxBytes: number): ReadCodeFileResult {
+function readCodeIndexFile(fullPath: string, relPath: string, maxBytes: number): ReadCodeFileResult {
   let fd: number;
   try {
     const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
@@ -377,7 +377,7 @@ function readCodeIndexFile(fullPath: string, maxBytes: number): ReadCodeFileResu
     for (let i = 0; i < probeLen; i += 1) {
       if (slice[i] === 0) return { kind: 'binary', bytes: offset };
     }
-    const revision = createHash('sha256').update(slice).digest('hex');
+    const revision = chunkedRevision(relPath, createHash('sha256').update(slice).digest('hex'));
     return {
       kind: 'ok',
       content: slice.toString('utf8'),
@@ -745,7 +745,7 @@ export class CodeIndexStore {
       return 'skipped';
     }
 
-    const read = readCodeIndexFile(fullPath, this.maxFileBytes);
+    const read = readCodeIndexFile(fullPath, relPath, this.maxFileBytes);
     if (read.kind === 'binary' || read.kind === 'too-large') {
       this.removeFileChunks(db, relPath);
       return 'skipped';
@@ -993,7 +993,7 @@ export class CodeIndexStore {
         continue;
       }
       const full = preChecked.fullPath;
-      const read = readCodeIndexFile(full, this.maxFileBytes);
+      const read = readCodeIndexFile(full, rel, this.maxFileBytes);
       if (read.kind === 'too-large') {
         discoveredSet.delete(rel);
         skipped.tooLarge += 1;
@@ -1243,7 +1243,12 @@ export class CodeIndexStore {
         snippet,
       });
     }
-    return { hits, retrieval: retrievalMode };
+    const old = db.query(`SELECT 1 FROM code_chunks WHERE ${OLD_CHUNKING_SQL} LIMIT 1`).get();
+    return {
+      hits,
+      retrieval: retrievalMode,
+      ...(old ? { reason: 'This index is from an earlier version and lacks the code outside functions. `codebase_build` adds it.' } : {}),
+    };
   }
 
   private readChunkSnippet(

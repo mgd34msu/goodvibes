@@ -56,6 +56,13 @@ describe('mod-memory', () => {
       expect(() => store.decideProposal(run.proposals[0]!.id, 'delete')).toThrow(/already merged/i);
       expect(store.list().length).toBe(1);
       expect(store.list()[0]!.content).toContain('single quotes');
+
+      // Two memories that don't fit into one are both kept whole, and the proposal stays open
+      const long = ['a', 'b'].map((c) => store.save({ title: 'Server notes', content: `${c.repeat(20_000)} end of ${c}` }).content);
+      const proposal = store.consolidate().proposals.find((p) => p.secondaryId !== undefined)!;
+      expect(() => store.decideProposal(proposal.id, 'merge')).toThrow(/too long to merge/i);
+      expect(store.list().map((m) => m.content)).toEqual(expect.arrayContaining(long));
+      expect(store.decideProposal(proposal.id, 'keep').status).toBe('kept');
     } finally {
       db.close();
     }

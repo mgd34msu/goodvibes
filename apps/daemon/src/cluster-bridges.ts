@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import {
+  AutonomyLevelSchema,
   DriverIdSchema,
+  PermissionModeSchema,
+  permissionModeToAutonomyLevel,
   unrefTimer,
   type DriverId,
   type PermissionMode,
@@ -43,11 +46,7 @@ import {
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
 } from '@goodvibes/sandbox';
-import {
-  buildDefaultExportRedactionContext,
-  intersectPermissionModes,
-  readSessionCeiling,
-} from './auth-principals.ts';
+import { buildDefaultExportRedactionContext } from './auth-principals.ts';
 import type {
   DaemonContext,
   SpawnDelegatedSessionRequest,
@@ -832,22 +831,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         const effectiveDriver: DriverId = parsedDriver?.data ?? daemon.sink.getSetting<DriverId>('drivers.default', 'native');
         daemon.assertDriverAllowedByManagedPolicy(effectiveDriver);
 
-        const hostMode = daemon.policy.clampPermissionMode(
-          daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
-        );
-        const requestedCeiling = (
-          typeof frame.permissionCeiling === 'string'
-            ? frame.permissionCeiling
-            : typeof paramsRec['permissionCeiling'] === 'string'
-              ? paramsRec['permissionCeiling']
-              : hostMode
-        ) as PermissionMode;
-        const { effectiveMode } = clusterRt.computeEffectiveSessionPermissionMode({
-          workerMode: hostMode,
-          jobCeiling: intersectPermissionModes(hostMode, daemon.policy.clampPermissionMode(requestedCeiling)),
-          originPolicy: toClusterManagedPolicy(daemon),
-          workerPolicy: toClusterManagedPolicy(daemon),
-        });
+        const sentMode = frame.permissionCeiling ?? paramsRec['permissionCeiling'];
+        const permissionCeiling = sentMode === undefined ? undefined : PermissionModeSchema.catch('plan').parse(sentMode);
+        const autonomyCeiling = AutonomyLevelSchema.safeParse(paramsRec['autonomyCeiling']).data;
 
         const project = resolveWorkerProjectForClusterJob(
           daemon,
@@ -862,7 +848,11 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
           ...(rawModel ? { model: rawModel } : {}),
         });
         job.localSessionId = localSess.id;
-        daemon.narrowSessionCeiling(localSess.id, undefined, { permissionMode: effectiveMode });
+        // The job runs at the level it has on the machine that sent it, or at this machine's when that is lower
+        daemon.narrowSessionCeiling(localSess.id, undefined, {
+          ...(permissionCeiling ? { permissionMode: permissionCeiling } : {}),
+          ...(autonomyCeiling ? { autonomyLevel: autonomyCeiling } : {}),
+        });
 
         let deltaSeq = 0;
         let sentAssistantLen = 0;
@@ -1201,16 +1191,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const hostMode = daemon.policy.clampPermissionMode(
       daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
     );
-    const parentCeiling = req.parentSessionId ? readSessionCeiling(daemon.sink, req.parentSessionId)?.permissionCeiling : undefined;
-    const jobCeiling = parentCeiling ? intersectPermissionModes(hostMode, parentCeiling) : hostMode;
     const clusterRt = daemon.live.optInRuntimes.cluster;
     if (!clusterRt) return null;
-    const { effectiveMode } = clusterRt.computeEffectiveSessionPermissionMode({
-      workerMode: hostMode,
-      jobCeiling,
-      originPolicy: toClusterManagedPolicy(daemon),
-      workerPolicy: toClusterManagedPolicy(daemon),
-    });
 
     const safeTitle = redactLocalText(req.title, daemon.secretValuesProvider());
     const safePrompt = redactLocalText(req.prompt, daemon.secretValuesProvider());
@@ -1229,7 +1211,19 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         daemon.markTriggerOrigin(child.id, req.parentSessionId);
       }
     }
-    daemon.narrowSessionCeiling(child.id, req.parentSessionId, { permissionMode: effectiveMode });
+    daemon.narrowSessionCeiling(child.id, req.parentSessionId);
+    // Send the level the agent would have here, High and Medium apart
+    const level = daemon.engine.getSessionOverrides(child.id);
+    const { effectiveMode } = clusterRt.computeEffectiveSessionPermissionMode({
+      workerMode: hostMode,
+      jobCeiling: level?.permissionMode ?? hostMode,
+      originPolicy: toClusterManagedPolicy(daemon),
+      workerPolicy: toClusterManagedPolicy(daemon),
+    });
+    const effectiveAutonomy = daemon.policy.clampAutonomyLevel(
+      level?.autonomyLevel
+        ?? (level?.permissionMode ? permissionModeToAutonomyLevel(level.permissionMode) : daemon.sink.getAutonomyLevel()),
+    );
     const parentDepth = req.parentSessionId ? (daemon.delegationDepth.get(req.parentSessionId) ?? 0) : 0;
     daemon.markDelegatedChild(child.id, parentDepth + 1);
 
@@ -1276,6 +1270,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         driverId: effectiveDriver,
         ...(req.model ? { model: req.model } : {}),
         permissionCeiling: effectiveMode,
+        autonomyCeiling: effectiveAutonomy,
       },
       permissionCeiling: effectiveMode,
       issuedAt: daemon.clockNow(),

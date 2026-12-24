@@ -516,6 +516,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       transport: mesh.attach('worker-proj-node'),
     });
 
+    const narrowedOnWorker: unknown[] = [];
     const makePort = (
       d: Awaited<ReturnType<typeof startDaemon>>,
       fallbackProj: { id: string; name: string; path: string; createdAt: number; updatedAt: number },
@@ -538,7 +539,9 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
         }
         return fallbackProj;
       },
-      narrowSessionCeiling: () => {},
+      narrowSessionCeiling: (_sessionId, _sourceSessionId, limit) => {
+        if (d === workerDaemon) narrowedOnWorker.push(limit);
+      },
       releaseDelegatedChild: () => {},
       markDelegatedChild: () => {},
       isTriggerOrigin: () => false,
@@ -620,7 +623,8 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       workerBridges.onClusterReady(workerCluster);
 
       try {
-        // 1. Owner delegates to worker: job.claim MUST include projectId, projectName, and projectPath
+        // 1. Owner delegates to worker: job.claim MUST include projectId, projectName, projectPath and the level, High not Medium
+        ownerDaemon.sink.setSetting('autonomy.level', 'high');
         const spawned = await ownerBridges.trySpawnRemoteDelegatedSession({
           projectId: ownerProj.id,
           title: 'Owner Delegate Task',
@@ -641,6 +645,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
         // Matched Project Alpha on the worker (NOT recent Beta!)
         const workerAlphaSess = workerDaemon.sink.listSessions().find((s) => s.title === 'Owner Delegate Task');
         expect(workerAlphaSess?.projectId).toBe(workerProjAlpha.id);
+        expect(narrowedOnWorker).toEqual([{ permissionMode: 'jev-decides', autonomyLevel: 'high' }]);
 
         // 2. Match by projectId when path/name differ
         sendMeshExecutionFrame(ownerCluster.group, {

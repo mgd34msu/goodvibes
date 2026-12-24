@@ -1,4 +1,5 @@
 import { readFileSync, statSync } from 'node:fs';
+import { splitTopLevelArgs } from './inline-code-inspection.ts';
 import {
   expandShellAssignedVars,
   GOODVIBES_HOME_VAR_RE,
@@ -1037,7 +1038,7 @@ export const CODE_CHDIR_RE = /\b(?:os\.|process\.|Dir\.|Deno\.)?(?:f?chdir)(?:\s
 export const CODE_BUILT_RE = /(['"])[^'"\n]*\1\s*(?:(?:\+|\.\.?|,)\s*)?(['"])|['"`][^'"`\n]*['"`]\s*(?:\+|\.\.?)\s*[A-Za-z_$]|\b[A-Za-z_][A-Za-z0-9_]*\s*(?:\+|\.\.?)\s*['"`]|#\{|\.join\s*\(|\bchr\s*\(|fromCharCode|\bbytes\s*\(|\bbytearray\s*\(|Buffer\.from\s*\(|\bb64decode|base64|\batob\s*\(|\.decode\s*\(|fromhex|unhexlify|\[::-1\]|\.reverse\s*\(|\bcodecs\b|rot13|\bpack\s*\(|\$\{|%\s*\(|\bf['"]|\.format\s*\(|\bsprintf\b|\bconcat\s*\(|\beval\s*\(|new Function\s*\(|\bcompile\s*\(|\bgetattr\s*\(|\b__import__\s*\(|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]+\}|\\U[0-9a-fA-F]{8}|\\o\{[0-7]+\}|\\[0-7]{2,3}|\b(?:os\.|process\.|Dir\.|Deno\.)?f?chdir(?:\s*\(|\s+['"`])/;
 
 const DYNAMIC_IO_CALL_HEAD_RE =
-  /\b(?:open|readFile\w*|writeFile\w*|appendFile\w*|createReadStream|createWriteStream|readdir\w*|unlink\w*|rename\w*|copyFile\w*|stat\w*|lstat\w*|realpath\w*|readlink\w*|mkdir\w*|rmdir\w*|rmSync|os\.(?:remove|replace|chmod|chown|symlink|link|open)|fs\.(?:rm|cp|cpSync|chmod|chmodSync|symlink|symlinkSync|open|openSync)|sqlite3\.connect|Database|system|popen|exec\w*|spawn\w*|File\.\w+|IO\.\w+|Path|file_get_contents|file_put_contents|fopen|readfile|io\.open)\s*\(/g;
+  /\b(?:open|readFile\w*|writeFile\w*|appendFile\w*|createReadStream|createWriteStream|readdir\w*|unlink\w*|rename\w*|copyFile\w*|stat\w*|lstat\w*|realpath\w*|readlink\w*|mkdir\w*|rmdir\w*|rmSync|os\.(?:remove|replace|chmod|chown|symlink|link|open)|fs\.(?:rm|cp|cpSync|chmod|chmodSync|symlink|symlinkSync|open|openSync)|sqlite3\.connect|Database|system|popen|exec\w*|spawn\w*|File\.\w+|IO\.\w+|Path|file_get_contents|file_put_contents|fopen|readfile|io\.open|shutil\.\w+|rmtree|copytree|copyfile|copy2|os\.(?:removedirs|walk|listdir|scandir)|(?:tarfile|zipfile)\.\w+)\s*\(/g;
 const DYNAMIC_IO_CALL_OP_RE = /\+|\.\.?|<<|#\{/;
 const DYNAMIC_MODULE_LOAD_HEAD_RE = /\b(?:require|import)\s*\(/g;
 const STATIC_MODULE_SPEC_RE = /^\s*(?:'[^'\\]*'|"[^"\\]*")\s*$/;
@@ -1069,9 +1070,14 @@ function hasDynamicRequireOrImport(text: string): boolean {
   return false;
 }
 
-/** Single-pass O(N) multi-line scanner for dynamic operators (`+`, `.`, `..`, `<<`, `#{`) inside IO/exec call args. */
-function hasDynamicIoCallArg(text: string): boolean {
-  if (!text.includes('(') || !DYNAMIC_IO_CALL_OP_RE.test(text)) return false;
+const STRING_LITERAL_RE = /(['"`])(?:\\[\s\S]|(?!\1)[^\\])*\1/g;
+
+/**
+ * Single-pass O(N) multi-line scanner for a value put together inside the arguments of the calls that open
+ * files or start processes. An operator written inside a string (`data.txt`) joins nothing.
+ */
+function hasBuiltIoCallArg(text: string): boolean {
+  if (!text.includes('(')) return false;
   DYNAMIC_IO_CALL_HEAD_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   let scannedUntil = 0;
@@ -1088,7 +1094,9 @@ function hasDynamicIoCallArg(text: string): boolean {
       idx += 1;
     }
     const sliceEnd = depth === 0 ? idx - 1 : idx;
-    if (DYNAMIC_IO_CALL_OP_RE.test(text.slice(openAfter, sliceEnd))) return true;
+    const builtArg = (arg: string): boolean =>
+      CODE_BUILT_RE.test(arg) || DYNAMIC_IO_CALL_OP_RE.test(arg.replace(STRING_LITERAL_RE, '$1$1'));
+    if (splitTopLevelArgs(text.slice(openAfter, sliceEnd)).some(builtArg)) return true;
     scannedUntil = idx;
   }
   return false;
@@ -1107,7 +1115,18 @@ function hasNamedUnicodeEscape(text: string): boolean {
 }
 
 export function codeHasBuiltExpression(code: string): boolean {
-  return CODE_BUILT_RE.test(code) || hasDynamicIoCallArg(code) || hasNamedUnicodeEscape(code);
+  return hasBuiltIoCallArg(withoutPatternCalls(code)) || hasNamedUnicodeEscape(code);
+}
+
+const PATTERN_NAME_RE = /\b([A-Za-z_$][\w$]*)\s*=\s*(?:\/(?![/*])|new\s+RegExp\b)/g;
+
+/** `text` without `re.compile(` and the `.exec(` of a regular expression: neither starts a process. */
+function withoutPatternCalls(text: string): string {
+  let out = text.replace(/(?<![\w$.])re\s*\.\s*compile\s*\(/g, '(');
+  if (!out.includes('exec')) return out;
+  const names = new Set(Array.from(out.matchAll(PATTERN_NAME_RE), (m) => m[1]!));
+  out = out.replace(/(\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[])+\/[a-z]*|\bRegExp\s*\([^()\n]*\))\s*\.\s*exec\s*\(/g, '(');
+  return out.replace(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*exec\s*\(/g, (call, name: string) => (names.has(name) ? '(' : call));
 }
 
 function decodeCodeStringEscapes(code: string): string {
@@ -1146,9 +1165,9 @@ export function codeReachesProduct(code: string, gvHomes: readonly string[]): bo
       return true;
     }
     if (CODE_HOME_RE.test(text) || codeReferencesProc(text) || CODE_CHDIR_RE.test(text)) return true;
-    if (CODE_RUNS_RE.test(text) || CODE_GLOB_WALK_RE.test(text) || hasDynamicRequireOrImport(text)) return true;
+    if (CODE_RUNS_RE.test(withoutPatternCalls(text)) || CODE_GLOB_WALK_RE.test(text) || hasDynamicRequireOrImport(text)) return true;
   }
-  if (forms.some((text) => CODE_IO_OR_ENV_RE.test(text)) && (decoded !== code || codeHasBuiltExpression(code))) {
+  if (forms.some((text) => CODE_IO_OR_ENV_RE.test(text)) && codeHasBuiltExpression(code)) {
     return true;
   }
   return false;

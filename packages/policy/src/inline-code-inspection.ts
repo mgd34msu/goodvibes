@@ -273,7 +273,7 @@ function findMatchingDelim(src: string, openIdx: number, openChar: string, close
   return depth === 0 ? i - 1 : -1;
 }
 
-function splitTopLevelArgs(argText: string): string[] {
+export function splitTopLevelArgs(argText: string): string[] {
   const parts: string[] = [];
   let start = 0;
   let parenDepth = 0;

@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { hereText } from './stdin-text.ts';
 import { stripRedirectFdPrefix, type ShellWord } from './tokenizer.ts';
 import {
   cloneChildProcessState,
@@ -909,6 +910,8 @@ export function handleInlineInterpreter(
           ),
       );
     const inspectStdinCode = (label: string): void => {
+      const givenCode = hereText(redirects) ?? state.stdinText;
+      if (givenCode) visitor?.onStdinCode?.({ language: inlineCodeSpec.lang, code: givenCode });
       if (isPipedOrInheritedStdin) {
         noteUnread(`${label} reads code from standard input`);
         return;

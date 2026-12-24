@@ -7,6 +7,7 @@ import {
   type ShellNode,
   type ShellRedirect,
 } from './parser.ts';
+import { printedText } from './stdin-text.ts';
 import {
   expandShellBraces,
   extractArithmeticExprsFromWord,
@@ -367,6 +368,7 @@ export function walkShellCommand(
           const pipeState: WalkState = node.commands.length > 1
             ? cloneWalkState(state)
             : state;
+          if (idx > 0) pipeState.stdinText = printedText(node.commands[idx - 1]!);
           walkNode(sub, pipeState, depth, idx > 0 || pipedStdin);
           if (node.commands.length > 1) {
             mergeFilesystemWrites(state, pipeState);
@@ -1723,6 +1725,7 @@ export function walkShellCommand(
       aliasAlternatives: new Map(),
       opaqueAliases: new Set(),
       stdinRedirected: false,
+      stdinText: undefined,
       lastpipeEnabled: false,
       pathMutated: false,
       bashEnvWords: [],

@@ -574,9 +574,11 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
 
 function findRequestedDeletions(req: PolicyRequest): Deletions {
   const { dirs } = resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput);
+  const runtime = req.rawInput?.['runtime'];
+  const language = /python/i.test(req.toolName) ? 'python' : typeof runtime === 'string' ? runtime : 'javascript';
   return findDeletions({
     commands: [...(req.command ? [req.command] : []), ...extractCommandCandidatesFromRawInput(req.rawInput, req.command)],
-    inlineCode: extractInlineCodeForTool(req.toolName, req.rawInput),
+    inlineCode: extractInlineCodeForTool(req.toolName, req.rawInput).map((code) => ({ language, code })),
     rawInput: req.rawInput,
     cwd: dirs.at(-1) ?? req.workspaceRoot,
   });

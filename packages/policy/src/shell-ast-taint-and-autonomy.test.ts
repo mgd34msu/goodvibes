@@ -1806,7 +1806,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
     }
 
     // 5. P1-2: Unrecoverable deletions ask in `just-vibes` (`max`)
-    for (const unrecCmd of ['git clean -fd', 'git branch -D feature', 'truncate -s 0 data.db']) {
+    for (const unrecCmd of ['git clean -fd old','git branch -D feature', 'truncate -s 0 data.db']) {
       const d = await yoloGate.evaluate({
         sessionId: 's-jv',
         workspaceRoot: '/tmp/ws',
@@ -2490,7 +2490,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
       toolName: 'exec',
       riskClass: 'exec',
       summary: 'xargs --replace git clean',
-      command: 'echo . | xargs --replace git clean -fd',
+      command: 'echo . | xargs --replace git clean -fd old',
       mode: 'just-vibes',
     });
     expect(xargsCleanDecision.action).toBe('ask');
@@ -4282,7 +4282,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
       }> = [
         { label: 'rm -rf ./src', toolName: 'exec', riskClass: 'exec', command: 'rm -rf ./src' },
-        { label: 'git clean -fd', toolName: 'exec', riskClass: 'exec', command: 'git clean -fd' },
+        { label: 'git clean -fd old', toolName: 'exec', riskClass: 'exec', command: 'git clean -fd old' },
         { label: 'sqlite3 DROP TABLE', toolName: 'exec', riskClass: 'exec', command: 'sqlite3 app.db "DROP TABLE users;"' },
         { label: 'file_ops delete', toolName: 'edit', riskClass: 'write', rawInput: { file_ops: [{ op: 'delete', path: 'src/a.ts' }] } },
         { label: 'admin riskClass', toolName: 'admin_tool', riskClass: 'admin' },

@@ -23,6 +23,7 @@ import {
   type WalkProgramCallContext,
   type WalkState,
 } from './walk-types.ts';
+import { hereText } from './stdin-text.ts';
 import { walkNetworkExecProgram } from './walk-network-exec.ts';
 import { BUN_VALUE_FLAGS, BUNX_BOOL_FLAGS, BUNX_SHORT_BOOL_CHARS, BUSYBOX_QUERY_FLAGS, expandParallelInputGroups, matchParallelOption, NPX_BOOL_FLAGS, NPX_SHORT_BOOL_CHARS, NPX_VALUE_FLAGS, SHELL_VALUE_FLAGS } from './walk-wrappers.ts';
 
@@ -1362,6 +1363,8 @@ export function handleShellInterpreter(
       if (optionsWalk?.pipedStdin || state.stdinRedirected) {
         noteUnread(`Shell interpreter "${prog}" reads commands from piped/redirected stdin`);
       }
+      const givenCode = hereText(redirects) ?? state.stdinText;
+      if (givenCode) ctx.visitor?.onStdinCode?.({ language: 'shell', code: givenCode });
       // Check `<`, `<>`, `<&`, `<<`, `<<-`, `<<<` (with optional fd prefix `0<>`, `0<&`, `{fd}<`) redirections
       for (const redir of redirects) {
         const op = stripRedirectFdPrefix(redir.operator);

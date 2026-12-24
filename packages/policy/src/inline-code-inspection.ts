@@ -191,7 +191,7 @@ interface ParsedLiteralResult {
   readonly endIndex: number;
 }
 
-function readStringLiteral(src: string, start: number): ParsedLiteralResult | null {
+export function readStringLiteral(src: string, start: number): ParsedLiteralResult | null {
   let i = start;
   // Optional Python string prefix (r, R, u, U, b, B, f, F, up to 2 chars)
   let prefixLen = 0;
@@ -517,8 +517,6 @@ export interface InlineCodeInspectionResult {
   readonly hasDynamicShellExec: boolean;
   readonly directNeverRunReasons: readonly string[];
   readonly modelNeverCalls: readonly string[];
-  /** A folder the code deletes under a name that only exists while it runs. */
-  readonly unnamedDeletion?: string | undefined;
 }
 
 /**
@@ -533,7 +531,6 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
   const directNeverRunReasons = new Set<string>();
   const modelNeverCalls = new Set<string>();
   let hasDynamicShellExec = false;
-  let unnamedDeletion: string | undefined;
 
   const decoded = decodeInlineCodeEscapes(code);
   const forms = decoded !== code ? [code, decoded] : [code];
@@ -581,7 +578,6 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
           if (resolved.kind === 'string' && resolved.value.trim()) {
             commands.add(`rm -rf ${shellQuoteArgv([resolved.value.trim()])}`);
           } else {
-            unnamedDeletion ??= targetArg.trim();
             // Check literal fragments inside dynamic rmtree call
             for (const lit of extractStringLiteralsFromSlice(targetArg)) {
               commands.add(`rm -rf ${shellQuoteArgv([lit])}`);
@@ -783,7 +779,6 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
     hasDynamicShellExec,
     directNeverRunReasons: [...directNeverRunReasons],
     modelNeverCalls: [...modelNeverCalls],
-    unnamedDeletion,
   };
 }
 

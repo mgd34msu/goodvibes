@@ -357,7 +357,7 @@ describe('shell variable expansion, GNU/Git long-option abbreviations, askEach h
         'git checkout --for main',
         'git worktree remove --for /tmp/wt',
         'git restore --staged --workt file.txt',
-        'git clean -n --no-dry-ru -fd',
+        'git clean -n --no-dry-ru -fd old',
         'git archive --out=.envrc HEAD',
       ]) {
         const dec = await gate.evaluate({

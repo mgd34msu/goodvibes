@@ -41,6 +41,8 @@ export interface WalkedProgram {
 export interface CommandWalkVisitor {
   onProgram?(prog: WalkedProgram): void;
   onCode?(info: { readonly language: string; readonly code: string; readonly path?: string | undefined }): void;
+  /** Code an interpreter or a shell gets from a here-document or a pipe, where the command shows it. */
+  onStdinCode?(info: { readonly language: string; readonly code: string }): void;
   onUnread?(reason: string): void;
   onScriptTooLarge?(path: string, bytes: number): void;
   onTooDeep?(reason: string): void;
@@ -139,6 +141,8 @@ export interface WalkState {
   opaqueAliases: Set<string>;
   /** True if bare `exec < ...` / `exec <<< ...` redirected stdin for the rest of the current shell. */
   stdinRedirected: boolean;
+  /** What the program before the pipe prints, when the command shows it. */
+  stdinText: string | undefined;
   /** True if `shopt -s lastpipe` (or dynamic `shopt`) ran in this shell so final pipeline stage may mutate parent state. */
   lastpipeEnabled: boolean;
   /** True if `PATH` was modified in this shell or prefix env (monotonic fail-closed for bare commands / `source`). */
@@ -282,6 +286,7 @@ export const cloneWalkState = (state: WalkState): WalkState => ({
   aliasAlternatives: new Map(Array.from(state.aliasAlternatives.entries(), ([k, v]) => [k, new Set(v)])),
   opaqueAliases: new Set(state.opaqueAliases),
   stdinRedirected: state.stdinRedirected,
+  stdinText: state.stdinText,
   lastpipeEnabled: state.lastpipeEnabled,
   pathMutated: state.pathMutated,
   bashEnvWords: [...state.bashEnvWords],
@@ -336,6 +341,7 @@ export const cloneChildProcessState = (state: WalkState): WalkState => {
     aliasAlternatives: new Map(),
     opaqueAliases: new Set(),
     stdinRedirected: state.stdinRedirected,
+    stdinText: state.stdinText,
     lastpipeEnabled: false,
     pathMutated: state.pathMutated,
     bashEnvWords: [...state.bashEnvWords],

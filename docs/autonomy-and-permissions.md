@@ -33,9 +33,9 @@ These rules are for sessions you work in. In runs nobody is there to answer for,
 
 ### Deletions name the actual path
 
-At every level a deletion has to name the files and folders it deletes. A wildcard, a `{…}` pattern, a variable, a `$(...)` or a loop value in the path is not run, and neither is a command that doesn't show the path at all (`find -delete`, `find -exec rm`, `xargs rm`, or a relative path after a `cd` into a folder that isn't known). There is no card for it: the agent is told to look up what it would delete and to name those paths. `rm -rf dist` and `rm ~/notes.txt` are fine. Cards show the full path of what would be deleted.
+At every level a deletion has to name the files and folders it deletes. A wildcard, a `{…}` pattern, a variable, a `$(...)` or a loop value in the path is not run, and neither is a command that doesn't show the path at all (`find -delete`, `find -exec rm`, `xargs rm`, `git clean -fd`, or a relative path after a `cd` into a folder that isn't known). There is no card for it: the agent is told to look up what it would delete and to name those paths. `rm -rf dist`, `rm ~/notes.txt` and `git clean -fd dist` are fine. Cards show the full path of what would be deleted.
 
-This covers `rm`, `rmdir`, `unlink`, `shred`, `git rm`, the tools that delete files, and deletions in inline code. A script or build command that deletes something itself, such as `bun run clean`, is not affected.
+This covers `rm`, `rmdir`, `unlink`, `shred`, `git rm`, `git clean`, the tools that delete files, and Python, JavaScript, Perl, Ruby and PHP code in the command itself: after `-c` or `-e`, in a here-document or through a pipe. In code the path has to stand in the call, as in `os.remove('old.log')`. A script or build command that deletes something itself, such as `bun run clean`, is not affected.
 
 ---
 

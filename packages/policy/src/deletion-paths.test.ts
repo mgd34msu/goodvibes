@@ -21,7 +21,11 @@ describe('a deletion names the actual path', () => {
     for (const command of [
       'rm *.log', 'rm -rf build/{a,b}', 'rm -rf "$OUT"', 'rm -rf "$(cat list)"', 'for f in a b; do rm "$f"; done', "git rm '*.txt'",
       'find . -name "*.log" -delete', 'find . -name x -exec rm {} \\;', 'ls | xargs rm', 'cd "$X" && rm -rf dist', "ssh host 'rm -rf *'",
-      'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" dist',
+      'git clean -fdx', 'git clean -fd .', 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" dist',
+      `python3 - <<'EOF'\nimport glob, os\nfor p in glob.glob('*.log'): os.remove(p)\nEOF`, "echo 'import os; os.remove(x)' | python3",
+      `python3 -c "from pathlib import Path; (Path('a') / b).unlink()"`, `python3 -c "import os; os.system('rm -rf ' + d)"`,
+      `node -e "require('fs').rmSync(process.env.D, { recursive: true })"`, `bun -e 'await Bun.file("a" + b).delete()'`,
+      "perl -e 'unlink glob(\"*.log\")'", "ruby -e 'Dir[\"*.log\"].each { |f| File.delete(f) }'", "bash <<'EOF'\nrm *.log\nEOF",
     ]) {
       for (const mode of ['ask', 'jev-decides', 'just-vibes', 'yolo'] as const) {
         const decision = await judge(gate, command, mode);
@@ -41,11 +45,14 @@ describe('a deletion names the actual path', () => {
       ['rm link/file', [join(project, 'real/file')]],
       ['rm link', [join(project, 'link')]],
       ["ssh host 'cd /srv && rm -rf dist'", ['host:/srv/dist']],
+      ['git clean -fdx dist', [join(project, 'dist')]],
+      [`cd app && python3 - <<'EOF'\nimport os\nos.remove('a.log')  # not os.remove(x)\nEOF`, [join(project, 'app/a.log')]],
+      [`node -e "const { rmSync } = require('fs'); rmSync('a'); new Map().delete(k)"`, [join(project, 'a')]],
     ] as const) {
       const decision = await judge(gate, command, 'just-vibes');
       expect(decision, command).toMatchObject({ action: 'allow', deletes: paths });
     }
-    for (const command of ['ls *', 'cp dist/* out/', 'bun run clean', 'git rm --cached *.txt', 'git commit -m "drop rm -rf $X"']) {
+    for (const command of ['ls *', 'cp dist/* out/', 'bun run clean', 'git rm --cached *.txt', 'git clean -ndx', 'git commit -m "drop rm -rf $X"']) {
       const decision = await judge(gate, command, 'just-vibes');
       expect(decision.action, command).toBe('allow');
       expect(decision).not.toHaveProperty('deletes');

@@ -41,6 +41,7 @@ export {
   type ShellRedirect,
   type SubshellNode,
 } from './parser.ts';
+export { hereText } from './stdin-text.ts';
 export {
   expandParallelInputGroups,
   getWrapperValueFlags,

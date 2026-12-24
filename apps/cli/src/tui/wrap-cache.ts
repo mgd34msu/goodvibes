@@ -1,5 +1,6 @@
 import { stringToLine, type Line } from './cell-grid.ts';
-import { fitDisplayWidth, stripAnsi, wrapAnsiLineDetailed } from './width.ts';
+import type { MarkdownRow } from './markdown-table.ts';
+import { fitDisplayWidth, getDisplayWidth, stripAnsi, wrapAnsiLineDetailed } from './width.ts';
 
 /** A transcript line still to be wrapped, or a row already painted to the full width. */
 export type TranscriptRow = string | Line;
@@ -174,6 +175,41 @@ export class TranscriptWrapCache {
   }
 }
 
+/** Blank columns left of transcript text. */
+const TEXT_INDENT = 3;
+
+/**
+ * A rendered Markdown row as a transcript row. A table is already as wide as it will be, so its
+ * rows become finished cells here: the box never copies, and each table row copies once, whole.
+ */
+export function markdownToTranscriptRow(row: MarkdownRow, cols: number): TranscriptRow {
+  if (!row.table) return row.text;
+  const known = tableLines.get(row);
+  if (known?.length === cols) return known;
+  const line = paintTableRow(row.text, row.table, cols);
+  tableLines.set(row, line);
+  return line;
+}
+
+/** Cells already made for a table row, kept while the row itself is. */
+const tableLines = new WeakMap<MarkdownRow, Line>();
+
+function paintTableRow(text: string, table: NonNullable<MarkdownRow['table']>, cols: number): Line {
+  const { copyAs, bars } = table;
+  const line = stringToLine(`${' '.repeat(TEXT_INDENT)}${text}`, { width: cols, chrome: copyAs === undefined, padChrome: true });
+  if (!copyAs) return line;
+  for (let c = 0; c < Math.min(TEXT_INDENT, line.length); c += 1) line[c]!.chrome = true;
+  for (const at of bars) {
+    const cell = line[at + TEXT_INDENT];
+    if (cell) cell.chrome = true;
+  }
+  if (line[0]) line[0].copyAs = copyAs;
+  return line;
+}
+
+/** What later rows of a wrapped line stay lined up under: a bullet or number's text, a quote bar, a code frame, an indent. */
+const HANGING_INDENT_RE = /^(?:[│▎] |\s*(?:(?:•|\d{1,3}[.)])\s+)?)/;
+
 export function computeWrappedTranscriptRows(rawLine: TranscriptRow, cols: number): readonly WrappedTranscriptRow[] {
   if (typeof rawLine !== 'string') {
     const plain = rawLine.map((c) => c.char).join('').trimEnd();
@@ -187,20 +223,27 @@ export function computeWrappedTranscriptRows(rawLine: TranscriptRow, cols: numbe
   if (isCardRow) {
     const fitted = fitDisplayWidth(rawLine, cols);
     const cellLine = stringToLine(fitted, { width: cols, padChrome: true });
-    for (let c = 0; c < Math.min(5, cellLine.length); c += 1) {
-      if (cellLine[c]) cellLine[c]!.chrome = true;
+    // The card's top and bottom edges hold no text at all.
+    const isCardEdge = /^ {2}[╻╹]/.test(plainRaw);
+    for (let c = 0; c < (isCardEdge ? cellLine.length : Math.min(5, cellLine.length)); c += 1) {
+      cellLine[c]!.chrome = true;
     }
     return [{ text: fitted, fittedText: fitted, plainLower: stripAnsi(fitted).toLowerCase(), line: cellLine }];
   }
 
   const isCodeBorder = /^[┌└]─/.test(plainRaw);
   const isCodeBody = plainRaw.startsWith('│ ');
-  const segs = wrapAnsiLineDetailed(rawLine, innerCols);
+  const hangText = HANGING_INDENT_RE.exec(plainRaw)?.[0] ?? '';
+  const hangWidth = getDisplayWidth(hangText);
+  const hang = hangWidth <= innerCols / 2 ? hangWidth : 0;
+  // A quote bar or code frame runs down every row; under a bullet or number there is only space.
+  const hangMark = hang > 0 && /^[│▎]/.test(hangText) ? hangText : ' '.repeat(hang);
+  const segs = wrapAnsiLineDetailed(rawLine, innerCols, hang);
   const out: WrappedTranscriptRow[] = [];
   segs.forEach((seg, segIdx) => {
-    const text = `   ${seg.text}`;
+    const text = `${' '.repeat(TEXT_INDENT)}${segIdx > 0 ? hangMark : ''}${seg.text}`;
     const joinMeta = segIdx > 0 && !isCodeBorder
-      ? { wrapJoin: seg.wrapJoin ?? ('' as const) }
+      ? { wrapJoin: seg.wrapJoin ?? '' }
       : {};
     const cellLine = stringToLine(text, {
       width: cols,
@@ -209,12 +252,15 @@ export function computeWrappedTranscriptRows(rawLine: TranscriptRow, cols: numbe
       verbatim: isCodeBody,
       ...joinMeta,
     });
-    for (let c = 0; c < Math.min(3, cellLine.length); c += 1) {
-      if (cellLine[c]) cellLine[c]!.chrome = true;
+    const marginEnd = TEXT_INDENT + (segIdx > 0 ? hang : isCodeBody || plainRaw.startsWith('▎ ') ? 2 : 0);
+    for (let c = 0; c < Math.min(marginEnd, cellLine.length); c += 1) cellLine[c]!.chrome = true;
+    if (segIdx > 0 && hangMark.trim()) {
+      const bar = cellLine[TEXT_INDENT];
+      if (bar) bar.fg = out[0]!.line[TEXT_INDENT]?.fg ?? '';
     }
-    if (isCodeBody && segIdx === 0) {
-      if (cellLine[3]) cellLine[3].chrome = true;
-      if (cellLine[4]) cellLine[4].chrome = true;
+    // An empty line of text is still a line of the copied text, unlike the rows that only draw.
+    if (!isCodeBorder && marginEnd < cellLine.length && cellLine.every((c) => c.chrome === true)) {
+      cellLine[marginEnd]!.chrome = false;
     }
     out.push({ text, fittedText: fitDisplayWidth(text, cols), plainLower: stripAnsi(text).toLowerCase(), line: cellLine });
   });

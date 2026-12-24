@@ -22,6 +22,12 @@ export interface Cell {
   chrome?: boolean | undefined; // layout chrome (gutters/frames/lane marks): shown, never copied
   wrapJoin?: string | undefined; // on row[0]: separator stripped on soft-wrap so copy rejoins cleanly
   verbatim?: boolean | undefined; // on row[0]: preserve leading indentation on copy (code/diff blocks)
+  copyAs?: CopySource | undefined; // on row[0]: one table row drawn over several screen rows copies as this, once
+}
+
+/** Text that several screen rows stand for together; rows that share the same object are one row of the table. */
+export interface CopySource {
+  readonly text: string;
 }
 
 export type Line = Cell[];
@@ -92,6 +98,7 @@ export function cloneCell(c: Cell): Cell {
     ...(c.chrome !== undefined ? { chrome: c.chrome } : {}),
     ...(c.wrapJoin !== undefined ? { wrapJoin: c.wrapJoin } : {}),
     ...(c.verbatim !== undefined ? { verbatim: c.verbatim } : {}),
+    ...(c.copyAs !== undefined ? { copyAs: c.copyAs } : {}),
   };
 }
 

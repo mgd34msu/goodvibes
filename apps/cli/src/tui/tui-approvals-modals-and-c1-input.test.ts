@@ -442,7 +442,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
       };
 
       const inlineUnavail = renderApprovalCard(unavailableApproval, theme);
-      const unwrappedUnavail = inlineUnavail.replace(/\n│ /g, '');
+      const unwrappedUnavail = inlineUnavail.replace(/\n│ /g, ' ');
       expect(unwrappedUnavail).toContain('External agent / unconfined host — GoodVibes cannot isolate network for this command');
       expect(inlineUnavail).toContain('api.github.com');
       expect(inlineUnavail).toContain('[y] once');

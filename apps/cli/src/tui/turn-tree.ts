@@ -2,7 +2,8 @@ import type { ToolActivitySummary } from '@goodvibes/contracts';
 import type { Line } from './cell-grid.ts';
 import { stripAllAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
 import { renderThinkingLine } from './compositor.ts';
-import { renderMarkdownAnsi } from './renderer.ts';
+import type { MarkdownRow } from './markdown-table.ts';
+import { renderMarkdownRows } from './renderer.ts';
 import { computeSemanticDiff, formatSemanticDiffChip } from './semantic-diff.ts';
 import type { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { isLightTuiTheme, type TuiThemePalette } from './themes.ts';
@@ -14,7 +15,7 @@ import {
   type ProseEvent,
   type WorkTreeFocusController,
 } from './work-tree.ts';
-import { computeWrappedTranscriptRows } from './wrap-cache.ts';
+import { computeWrappedTranscriptRows, markdownToTranscriptRow } from './wrap-cache.ts';
 
 /**
  * One turn's work, drawn in the transcript where it happened: header, the prose and tool calls in
@@ -206,14 +207,14 @@ export function invalidateTreeProse(trees: Iterable<TurnTree>): void {
 function renderProse(ev: ProseEvent, width: number, ctx: TurnTreePaintContext): readonly Line[] {
   const cached = proseRows.get(ev);
   if (cached && cached.width === width && cached.themeKey === ctx.themeKey) return cached.rows;
-  const text = ev.thinking !== undefined
-    ? stripAllAnsi(ev.thinking).trim().split('\n').map((line) => renderThinkingLine(line, ctx.theme, ctx.noColor).trimStart())
-    : renderMarkdownAnsi((ev.markdown ?? '').replace(/\r\n?/g, '\n').trim(), ctx.theme, Math.max(20, width - 4), {
+  const text: MarkdownRow[] = ev.thinking !== undefined
+    ? stripAllAnsi(ev.thinking).trim().split('\n').map((line) => ({ text: renderThinkingLine(line, ctx.theme, ctx.noColor).trimStart() }))
+    : renderMarkdownRows((ev.markdown ?? '').replace(/\r\n?/g, '\n').trim(), ctx.theme, Math.max(20, width - 4), {
         syntaxHighlighter: ctx.syntaxHighlighter,
         inlineImages: false,
-      }).split('\n');
-  while (text.length > 1 && !stripDangerousAnsi(text.at(-1)!).trim()) text.pop();
-  const rows = text.flatMap((line) => computeWrappedTranscriptRows(line, width).map((row) => row.line));
+      });
+  while (text.length > 1 && !stripDangerousAnsi(text.at(-1)!.text).trim()) text.pop();
+  const rows = text.flatMap((line) => computeWrappedTranscriptRows(markdownToTranscriptRow(line, width), width).map((row) => row.line));
   proseRows.set(ev, { width, themeKey: ctx.themeKey, rows });
   return rows;
 }

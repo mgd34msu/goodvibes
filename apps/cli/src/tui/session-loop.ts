@@ -94,6 +94,7 @@ import {
   PASTE_INACTIVITY_TIMEOUT_MS,
   readSafeSavedBookmarkFile,
   rebuildTranscriptLines,
+  redrawStreamedReply,
   resetMidStreamBuffers,
   sanitizeTranscriptAnsi,
   transcriptTrees,
@@ -2519,6 +2520,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   const onResize = (): void => {
+    redrawStreamedReply(tui);
     rebuildTranscriptLines(tui);
     tui.compositor.invalidate();
     renderNow();

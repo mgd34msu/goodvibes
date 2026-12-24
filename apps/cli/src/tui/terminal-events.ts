@@ -47,6 +47,7 @@ import { copyToClipboard, readClipboard, SelectionManager, type ClipboardContent
 import { ansiWrap } from './themes.ts';
 import {
   appendMarkdownBlock,
+  appendStreamedRows,
   appendStyledLines,
   appendTextToTranscript,
   clearLaneTools,
@@ -1608,10 +1609,7 @@ export function handleDaemonEvent(
       const room = MAX_STREAMED_RAW_MARKDOWN_CHARS - tui.streamedRawMarkdown.length;
       tui.streamedRawMarkdown += env.event.delta.length <= room ? env.event.delta : env.event.delta.slice(0, room);
     }
-    const rendered = tui.mdStream.push(env.event.delta);
-    if (rendered) {
-      appendTextToTranscript(tui, rendered, false, tui.activeStreamSegmentId, true);
-    }
+    appendStreamedRows(tui, tui.mdStream.pushRows(env.event.delta), tui.activeStreamSegmentId);
   } else if (env.event.type === 'turn.tool_call') {
     tui.turnActive = true;
     flushThinkingLine();

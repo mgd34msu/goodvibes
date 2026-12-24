@@ -742,7 +742,7 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
         state,
         '```mermaid\ngraph LR\n  A[Docs] --> B[End]\n  click A "https://example.com/docs"\n```',
       );
-      expect(state.transcriptLines.some((l) => l.includes('\x1b]8;;https://example.com/docs'))).toBe(true);
+      expect(state.transcriptLines.some((l) => typeof l === 'string' && l.includes('\x1b]8;;https://example.com/docs'))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -75,7 +75,8 @@ import {
   type BracketedPasteTrackerState,
   type TerminalPalette,
 } from './palette-probe.ts';
-import { renderMarkdownAnsi, StreamingMarkdownRenderer } from './renderer.ts';
+import type { MarkdownRow } from './markdown-table.ts';
+import { renderMarkdownRows, StreamingMarkdownRenderer } from './renderer.ts';
 import { BookmarkStore, SelectionManager, type ClipboardContent, type CopyOutcome } from './selection-clipboard.ts';
 import { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { ansiWrap, type TuiThemePalette } from './themes.ts';
@@ -96,7 +97,7 @@ import {
   type PaintedWorkTree,
   type PaintedWorkTreeBlock,
 } from './work-tree.ts';
-import type { TranscriptRow } from './wrap-cache.ts';
+import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 
 export const MAX_TRANSCRIPT_LINES = 10_000;
 export const ESCAPE_DISAMBIGUATION_MS = 25;
@@ -325,7 +326,7 @@ export function isSessionScopedWorkspaceModal(wm: ActiveWorkspaceModal | null): 
 }
 
 export type TranscriptBlock =
-  | { readonly kind: 'lines'; readonly lines: readonly string[]; renderedCount: number; readonly streamSegmentId?: number | undefined }
+  | { readonly kind: 'lines'; readonly lines: readonly TranscriptRow[]; renderedCount: number; readonly streamSegmentId?: number | undefined }
   | { readonly kind: 'markdown'; readonly source: string; renderedCount: number; readonly streamSegmentId?: number | undefined }
   /** A turn that used tools: its rows are painted here at render time, so it holds none of `transcriptLines`. */
   | { readonly kind: 'tree'; readonly tree: TurnTree; renderedCount: 0; readonly streamSegmentId?: undefined };
@@ -515,7 +516,7 @@ export interface TuiSessionState {
   readonly compositor: TuiCompositor;
 
   readonly transcriptBlocks: TranscriptBlock[];
-  readonly transcriptLines: string[];
+  readonly transcriptLines: TranscriptRow[];
   thinkingPartialLine: string;
   turnHadAnyStreamedDelta: boolean;
   turnActive: boolean;
@@ -1014,6 +1015,20 @@ export function pushRenderedLines(s: TuiSessionState, raw: string, isError = fal
   return pieces.map((piece) => (isError ? ansiWrap(theme.danger, piece) : piece));
 }
 
+function markdownTranscriptRows(s: TuiSessionState, rows: readonly MarkdownRow[]): TranscriptRow[] {
+  const cols = s.getSize().cols;
+  return rows.flatMap((row) => (row.table ? [markdownToTranscriptRow(row, cols)] : pushRenderedLines(s, row.text, false, true)));
+}
+
+function renderMarkdownBlock(s: TuiSessionState, source: string): TranscriptRow[] {
+  const rows = renderMarkdownRows(source, getTuiTheme(s), Math.max(40, s.getSize().cols - 4), {
+    syntaxHighlighter: s.syntaxHighlighter,
+    inlineImages: false,
+  });
+  if (rows.length > 1 && rows.at(-1)!.text === '') rows.pop();
+  return markdownTranscriptRows(s, rows);
+}
+
 export function pruneTranscriptOverflow(s: TuiSessionState): void {
   if (s.transcriptLines.length > MAX_TRANSCRIPT_LINES) {
     let excess = s.transcriptLines.length - MAX_TRANSCRIPT_LINES;
@@ -1047,19 +1062,13 @@ export function pruneTranscriptOverflow(s: TuiSessionState): void {
 }
 
 export function rebuildTranscriptLines(s: TuiSessionState): void {
-  const theme = getTuiTheme(s);
-  const cols = Math.max(40, s.getSize().cols - 4);
   s.transcriptLines.length = 0;
   for (const blk of s.transcriptBlocks) {
     if (blk.kind === 'lines') {
       blk.renderedCount = blk.lines.length;
       s.transcriptLines.push(...blk.lines);
     } else if (blk.kind === 'markdown') {
-      const rendered = renderMarkdownAnsi(blk.source, theme, cols, {
-        syntaxHighlighter: s.syntaxHighlighter,
-        inlineImages: false,
-      });
-      const renderedLines = pushRenderedLines(s, rendered, false, true);
+      const renderedLines = renderMarkdownBlock(s, blk.source);
       blk.renderedCount = renderedLines.length;
       s.transcriptLines.push(...renderedLines);
     }
@@ -1085,6 +1094,29 @@ export function appendTextToTranscript(
   pruneTranscriptOverflow(s);
 }
 
+/** Add rows of the reply being streamed; its whole text replaces them when it ends. */
+export function appendStreamedRows(s: TuiSessionState, rows: readonly MarkdownRow[], streamSegmentId: number): void {
+  if (rows.length === 0) return;
+  const lines = markdownTranscriptRows(s, rows);
+  s.transcriptBlocks.push({ kind: 'lines', lines, renderedCount: lines.length, streamSegmentId });
+  s.transcriptLines.push(...lines);
+  pruneTranscriptOverflow(s);
+}
+
+/** Draw what has arrived of the running reply again, for a terminal that changed size under it. */
+export function redrawStreamedReply(s: TuiSessionState): void {
+  const segId = s.activeStreamSegmentId;
+  if (segId === null) return;
+  const at = s.transcriptBlocks.findIndex((b) => b.streamSegmentId === segId);
+  if (at < 0) return;
+  s.mdStream.reset();
+  const lines = markdownTranscriptRows(s, s.mdStream.pushRows(s.streamedRawMarkdown));
+  const kept = s.transcriptBlocks.filter((b) => b.streamSegmentId !== segId);
+  kept.splice(at, 0, { kind: 'lines', lines, renderedCount: lines.length, streamSegmentId: segId });
+  s.transcriptBlocks.length = 0;
+  for (const block of kept) s.transcriptBlocks.push(block);
+}
+
 /** Replace ONLY the blocks tagged with `segId` in-place so `[usage: ...]` and other non-stream blocks are preserved. */
 export function commitStreamedSegment(s: TuiSessionState, segId: number, markdownSource: string): void {
   const firstIdx = s.transcriptBlocks.findIndex((b) => b.streamSegmentId === segId);
@@ -1099,13 +1131,7 @@ export function commitStreamedSegment(s: TuiSessionState, segId: number, markdow
 }
 
 export function appendMarkdownBlock(s: TuiSessionState, markdownSource: string): void {
-  const theme = getTuiTheme(s);
-  const cols = Math.max(40, s.getSize().cols - 4);
-  const rendered = renderMarkdownAnsi(markdownSource, theme, cols, {
-    syntaxHighlighter: s.syntaxHighlighter,
-    inlineImages: false,
-  });
-  const lines = pushRenderedLines(s, rendered, false, true);
+  const lines = renderMarkdownBlock(s, markdownSource);
   s.transcriptBlocks.push({ kind: 'markdown', source: markdownSource, renderedCount: lines.length });
   s.transcriptLines.push(...lines);
   pruneTranscriptOverflow(s);

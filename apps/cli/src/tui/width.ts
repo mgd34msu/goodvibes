@@ -256,8 +256,8 @@ export function centerDisplay(text: string, columns: number): string {
 
 export interface WrappedAnsiSegment {
   readonly text: string;
-  /** Separator consumed at wrap boundary (`' '` for word-wrap at space, `''` for hard break, `undefined` for first segment). */
-  readonly wrapJoin?: '' | ' ' | undefined;
+  /** What the wrap swallowed before this segment: the spaces between two words, `''` inside a word, `undefined` for the first segment. */
+  readonly wrapJoin?: string | undefined;
 }
 
 interface ActiveSgrState {
@@ -361,23 +361,64 @@ function serializeActiveSgr(s: ActiveSgrState): string {
   return codes.length > 0 ? `\x1b[${codes.join(';')}m` : '';
 }
 
+/** A place the row being filled can end: before a run of spaces, or beside a double-width character. */
+interface WrapBreak {
+  /** Length of the row's text before the break, and the styles active there. */
+  readonly headLen: number;
+  readonly headSgr: string;
+  readonly headOsc8: string;
+  /** The spaces the break swallows. */
+  readonly join: string;
+  /** Where the next row's text starts, its column in this row, and the styles active there. */
+  readonly tailStart: number;
+  readonly tailWidth: number;
+  readonly tailSgr: string;
+  readonly tailOsc8: string;
+}
+
 /**
  * Wrap a single (possibly ANSI-styled) line into display segments each <= `maxWidth` columns.
+ * Rows end between words; only a word longer than a whole row is split inside.
  * Strips dangerous ANSI sequences first, preserves safe SGR (in O(1) state) & OSC 8 across
  * wrapped segments, segments full grapheme clusters (handling VS16/keycaps/ZWJ/flags cleanly),
- * and records exact `wrapJoin` metadata (`''` for hard char breaks) so SelectionManager copy
- * reconstructs URLs, words, and code lines without corruption.
+ * and records the exact spaces each break swallowed in `wrapJoin` (`''` inside a word) so
+ * SelectionManager copy reconstructs URLs, words, and code lines without corruption.
+ * `hang` columns are left free on every row after the first, for the caller's indent.
  */
-export function wrapAnsiLineDetailed(line: string, maxWidth: number): WrappedAnsiSegment[] {
+export function wrapAnsiLineDetailed(line: string, maxWidth: number, hang = 0): WrappedAnsiSegment[] {
   const safeLine = expandTabs(sanitizeStyledAnsi(line));
-  const widthLimit = Math.max(4, maxWidth);
-  if (getDisplayWidth(safeLine) <= widthLimit) return [{ text: safeLine }];
+  const firstLimit = Math.max(4, maxWidth);
+  if (getDisplayWidth(safeLine) <= firstLimit) return [{ text: safeLine }];
+  const nextLimit = Math.max(4, firstLimit - hang);
   const rows: WrappedAnsiSegment[] = [];
+  let widthLimit = firstLimit;
+  let rowJoin: string | undefined;
   let cur = '';
   let curWidth = 0;
+  // The spaces read since the last visible character, and where they began.
+  let run: { headLen: number; headSgr: string; headOsc8: string; join: string } | null = null;
+  let lastBreak: WrapBreak | null = null;
+  let hasText = false;
+  let prevWide = false;
   const sgrState = createActiveSgrState();
   let activeSgr = '';
   let activeOsc8 = '';
+  const pushRow = (text: string, sgr: string, osc8: string, nextJoin: string): void => {
+    rows.push({
+      text: `${text}${osc8 ? '\x1b]8;;\x1b\\' : ''}${sgr ? '\x1b[0m' : ''}`,
+      ...(rowJoin !== undefined ? { wrapJoin: rowJoin } : {}),
+    });
+    rowJoin = nextJoin;
+    widthLimit = nextLimit;
+  };
+  const splitHere = (): void => {
+    pushRow(cur, activeSgr, activeOsc8, '');
+    cur = `${activeSgr}${activeOsc8}`;
+    curWidth = 0;
+    hasText = false;
+    lastBreak = null;
+    run = null;
+  };
   let i = 0;
   while (i < safeLine.length) {
     if (safeLine[i] === '\x1b') {
@@ -406,26 +447,55 @@ export function wrapAnsiLineDetailed(line: string, maxWidth: number): WrappedAns
     for (const seg of GRAPHEME_SEGMENTER.segment(span)) {
       const g = seg.segment;
       const cw = graphemeDisplayWidth(g);
-      if (cw > 0 && curWidth + cw > widthLimit && curWidth > 0) {
-        rows.push({
-          text: `${cur}${activeOsc8 ? '\x1b]8;;\x1b\\' : ''}${activeSgr ? '\x1b[0m' : ''}`,
-          ...(rows.length > 0 ? { wrapJoin: '' as const } : {}),
-        });
-        cur = `${activeSgr}${activeOsc8}${g}`;
-        curWidth = cw;
-      } else {
+      if (g === ' ') {
+        // Spaces after a word may run past the edge: the break swallows them.
+        if (!hasText && curWidth + 1 > widthLimit) splitHere();
+        run ??= { headLen: cur.length, headSgr: activeSgr, headOsc8: activeOsc8, join: '' };
+        run.join += g;
         cur += g;
-        curWidth += cw;
+        curWidth += 1;
+        prevWide = false;
+        continue;
       }
+      if (cw > 0) {
+        // A break inside the first row's own indent (a bullet, a quote bar) would leave the mark alone on its row.
+        const pastIndent = rows.length > 0 || curWidth > hang;
+        if (hasText && pastIndent && (run || cw === 2 || prevWide)) {
+          lastBreak = {
+            headLen: run?.headLen ?? cur.length,
+            headSgr: run?.headSgr ?? activeSgr,
+            headOsc8: run?.headOsc8 ?? activeOsc8,
+            join: run?.join ?? '',
+            tailStart: cur.length,
+            tailWidth: curWidth,
+            tailSgr: activeSgr,
+            tailOsc8: activeOsc8,
+          };
+        }
+        run = null;
+        if (curWidth + cw > widthLimit && curWidth > 0) {
+          if (lastBreak) {
+            const at: WrapBreak = lastBreak;
+            pushRow(cur.slice(0, at.headLen), at.headSgr, at.headOsc8, at.join);
+            cur = `${at.tailSgr}${at.tailOsc8}${cur.slice(at.tailStart)}`;
+            curWidth -= at.tailWidth;
+            lastBreak = null;
+          }
+          if (curWidth + cw > widthLimit && curWidth > 0) splitHere();
+        }
+        hasText = true;
+        prevWide = cw === 2;
+      }
+      cur += g;
+      curWidth += cw;
     }
     i = chunkEnd;
   }
-  if (cur.length > 0 || rows.length === 0) {
-    rows.push({
-      text: `${cur}${activeOsc8 ? '\x1b]8;;\x1b\\' : ''}${activeSgr ? '\x1b[0m' : ''}`,
-      ...(rows.length > 0 ? { wrapJoin: '' as const } : {}),
-    });
+  const trailing: { headLen: number } | null = run;
+  if (trailing && hasText && curWidth > widthLimit) {
+    cur = cur.slice(0, trailing.headLen);
   }
+  if (cur.length > 0 || rows.length === 0) pushRow(cur, activeSgr, activeOsc8, '');
   return rows;
 }
 

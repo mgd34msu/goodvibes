@@ -517,11 +517,12 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       rows.forEach((row, r) => {
         const cells = [...buildGutterCells(r === 0 ? gRow : cRow, glyphs, false), ...row.slice(GUTTER_X)];
         // Copying joins wrapped rows by what the first cell says.
-        const { wrapJoin, verbatim } = row[0]!;
+        const { wrapJoin, verbatim, copyAs } = row[0]!;
         cells[0] = {
           ...cells[0]!,
           ...(wrapJoin !== undefined ? { wrapJoin } : {}),
           ...(verbatim !== undefined ? { verbatim } : {}),
+          ...(copyAs !== undefined ? { copyAs } : {}),
         };
         lines.push(finalizeRow(cells));
       });

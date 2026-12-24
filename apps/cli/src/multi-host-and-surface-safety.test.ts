@@ -399,7 +399,7 @@ describe('TUI Approval Safety, Modals, Composer, Palette & Cell-Grid Hardening (
       bodyLines: ['Detail / Executed Command:', `  ${payload}`],
     });
     const text100 = layer100.lines.map((row) => row.map((c) => c.char).join('')).join('\n');
-    expect(text100).toContain('| sh; rm -rf ~');
+    expect(text100.replace(/\s+/g, ' ')).toContain(payload);
     expect(text100).toContain('TAIL_MARKER_99');
 
     const layer40 = buildSurfaceModalLayer({

@@ -132,8 +132,10 @@ describe('TUI multiline composer & paste flood guard', () => {
     const md = new StreamingMarkdownRenderer(() => resolveTuiTheme('goodvibes-dark', {}));
     md.push('| a | b |\n| - | - |\npartial');
     const pending = md.peekPendingLines();
-    expect(pending.length).toBe(3);
-    expect(pending.every((l) => !l.includes('\n'))).toBe(true);
+    expect(pending).toEqual(['partial']);
+    // The line after the table closed it, so nothing of it is pending any more; a table still arriving is drawn as a box
+    md.push('\n| a | b |\n| - | - |\n| 1 | 2 |\n');
+    expect(md.peekPendingTable().map((r) => stripAnsi(r.text))).toEqual(['╭───┬───╮', '│ a │ b │', '├───┼───┤', '│ 1 │ 2 │', '╰───┴───╯']);
   });
 
   test('trackPasteFloodGuard holds back rapid Enter bursts and resets after quiet gap', () => {

@@ -4,7 +4,7 @@ import { redactLocalText } from '@goodvibes/redaction';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
 import { readRegularPrivateFile, writePrivateJsonAtomic, writePrivateTextAtomic } from '../private-state-file.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
-import type { Line, TerminalBuffer } from './cell-grid.ts';
+import type { CopySource, Line, TerminalBuffer } from './cell-grid.ts';
 import { getDisplayWidth } from './width.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
@@ -167,6 +167,7 @@ export class SelectionManager {
 
     const outLines: string[] = [];
     let prevVerbatim = false;
+    let prevCopyAs: CopySource | undefined;
 
     for (let r = startRow; r <= endRow; r += 1) {
       const line = history[r];
@@ -176,6 +177,16 @@ export class SelectionManager {
 
       let colStart = r === startRow ? Math.max(0, norm.start.col) : 0;
       const colEnd = r === endRow ? Math.min(line.length, norm.end.col) : line.length;
+      // A drag over several rows takes whole table rows: their cells wrap side by side, so screen rows would mix them.
+      const copyAs = startRow === endRow ? undefined : line[0]?.copyAs;
+      if (copyAs) {
+        if (copyAs !== prevCopyAs && line.some((c, at) => at >= colStart && at < colEnd && c.chrome !== true)) {
+          outLines.push(copyAs.text);
+          prevCopyAs = copyAs;
+        }
+        prevVerbatim = false;
+        continue;
+      }
       if (colStart > 0 && colStart < colEnd && line[colStart]?.char === '') {
         const prev = line[colStart - 1];
         if (prev && prev.chrome !== true && prev.char !== '' && getDisplayWidth(prev.char) > 1) {
@@ -217,7 +228,7 @@ export class SelectionManager {
       prevVerbatim = isVerbatim;
     }
 
-    return outLines.join('\n').trimEnd();
+    return outLines.join('\n').replace(/^\n+/, '').trimEnd();
   }
 }
 

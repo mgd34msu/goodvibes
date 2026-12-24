@@ -1,0 +1,206 @@
+/**
+ * Markdown tables drawn as rounded boxes. A table keeps its natural width while it fits, then
+ * uses the whole width it is given and wraps the words inside its cells; no cell is ever cut.
+ * When even that leaves some columns unreadably thin, as many columns as fit are shown and a
+ * last narrow column says how many are missing.
+ */
+import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
+import type { CopySource } from './cell-grid.ts';
+import { ansiBold, ansiItalic, ansiWrap, type TuiThemePalette } from './themes.ts';
+import { getDisplayWidth, wrapAnsiLine } from './width.ts';
+
+/** One rendered row of Markdown. Table rows also say how they copy and which columns are drawing. */
+export interface MarkdownRow {
+  readonly text: string;
+  readonly table?: {
+    /** What the row copies as; absent for the box's own lines, which never copy. */
+    readonly copyAs?: CopySource | undefined;
+    /** Columns of the row that hold the box's vertical lines. */
+    readonly bars: readonly number[];
+  } | undefined;
+}
+
+/** A column is never squeezed below this while others can be left out instead. */
+const MIN_READABLE_WIDTH = 8;
+/** Words up to this long are never split while a column can be left out instead. */
+const ORDINARY_WORD_WIDTH = 16;
+/** A longer word than this is split rather than holding its column open. */
+const MAX_WORD_WIDTH = 24;
+/** Cell padding on both sides and one vertical line. */
+const COLUMN_FRAME = 3;
+
+/** `code`, **bold** and *italic* inside one line of Markdown. */
+export function formatMarkdownInline(text: string, theme: TuiThemePalette): string {
+  const colorOn = Boolean(theme.accent);
+  return text
+    .replace(/`([^`]+)`/g, (_m, c: string) => ansiWrap(theme.code, c))
+    .replace(/\*\*([^*]+)\*\*/g, (_m, b: string) => ansiBold(b, colorOn))
+    .replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, (_m, it: string) => ansiItalic(it, colorOn));
+}
+
+export function isTableRow(line: string): boolean {
+  const t = line.trim();
+  return t.startsWith('|') && t.endsWith('|') && t.length >= 3;
+}
+
+/** The `|---|:--:|` line under a table's header. */
+export function isTableSeparator(line: string): boolean {
+  return isTableRow(line) && splitCells(line).every((c) => /^:?-+:?$/.test(c.trim()));
+}
+
+function splitCells(line: string): string[] {
+  return line.trim().slice(1, -1).split(/(?<!\\)\|/);
+}
+
+interface TableCell {
+  /** The cell's lines, styled; Markdown has no line breaks in cells, so models write `<br>`. */
+  readonly lines: readonly string[];
+  readonly plain: string;
+}
+
+function parseCell(raw: string, theme: TuiThemePalette): TableCell {
+  const lines = raw
+    .replaceAll('\\|', '|')
+    .split(/<br\s*\/?>/i)
+    .map((part) => formatMarkdownInline(sanitizeDisplayText(part), theme));
+  return { lines, plain: lines.map(stripAllAnsi).join(' ').trim() };
+}
+
+type Alignment = 'left' | 'right' | 'center';
+
+function parseAlignment(cell: string): Alignment {
+  const t = cell.trim();
+  if (!t.endsWith(':')) return 'left';
+  return t.startsWith(':') ? 'center' : 'right';
+}
+
+/** Lower the widest entries to one common level until the total fits; entries never go below their own minimum. */
+function levelDown(wanted: readonly number[], least: readonly number[], total: number): number[] {
+  const at = (level: number): number[] => wanted.map((w, i) => Math.max(least[i]!, Math.min(w, level)));
+  const sum = (widths: readonly number[]): number => widths.reduce((a, b) => a + b, 0);
+  let low = 0;
+  let high = Math.max(...wanted);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (sum(at(mid)) <= total) low = mid;
+    else high = mid - 1;
+  }
+  const widths = at(low);
+  // One level is rarely exact: the columns it held back share the few cells left over.
+  let spare = total - sum(widths);
+  for (let i = 0; i < widths.length && spare > 0; i += 1) {
+    if (widths[i]! < wanted[i]!) {
+      widths[i] = widths[i]! + 1;
+      spare -= 1;
+    }
+  }
+  return widths;
+}
+
+interface TableLayout {
+  readonly widths: readonly number[];
+  /** Columns left out at the right. */
+  readonly hidden: number;
+}
+
+function layoutColumns(rows: readonly (readonly TableCell[])[], columns: number, width: number): TableLayout {
+  const natural = new Array<number>(columns).fill(1);
+  const word = new Array<number>(columns).fill(1);
+  for (const row of rows) {
+    row.forEach((cell, ci) => {
+      for (const line of cell.lines) {
+        const plain = stripAllAnsi(line);
+        const w = getDisplayWidth(plain);
+        if (w <= natural[ci]! && w <= word[ci]!) continue;
+        natural[ci] = Math.max(natural[ci]!, w);
+        for (const part of plain.split(' ')) word[ci] = Math.max(word[ci]!, Math.min(MAX_WORD_WIDTH, getDisplayWidth(part)));
+      }
+    });
+  }
+  const room = (count: number): number => width - 1 - COLUMN_FRAME * count;
+  const total = natural.reduce((a, b) => a + b, 0);
+  if (total <= room(columns)) return { widths: natural, hidden: 0 };
+
+  // Leaving a column out beats splitting ordinary words in the ones that are shown.
+  const least = natural.map((w, i) => Math.min(w, Math.max(MIN_READABLE_WIDTH, Math.min(word[i]!, ORDINARY_WORD_WIDTH))));
+  let shown = Math.max(1, Math.min(columns, Math.floor((width - 1) / (COLUMN_FRAME + 1))));
+  while (shown > 1) {
+    const hidden = columns - shown;
+    const free = room(shown) - (hidden > 0 ? `+${hidden}`.length + COLUMN_FRAME : 0);
+    if (least.slice(0, shown).reduce((a, b) => a + b, 0) <= free) break;
+    shown -= 1;
+  }
+  const hidden = columns - shown;
+  const free = Math.max(4, room(shown) - (hidden > 0 ? `+${hidden}`.length + COLUMN_FRAME : 0));
+  const wanted = natural.slice(0, shown);
+  const leastShown = least.slice(0, shown);
+  // Keep whole words where there is room for them, and only then share out the rest.
+  const words = wanted.map((w, i) => Math.min(w, Math.max(leastShown[i]!, word[i]!)));
+  const wordsFit = words.reduce((a, b) => a + b, 0) <= free;
+  const widths = wordsFit ? levelDown(wanted, words, free) : levelDown(words, leastShown.map((w) => Math.min(w, free)), free);
+  return { widths, hidden };
+}
+
+function pad(text: string, width: number, align: Alignment): string {
+  const gap = Math.max(0, width - getDisplayWidth(stripAllAnsi(text)));
+  if (align === 'right') return `${' '.repeat(gap)}${text}`;
+  if (align === 'center') return `${' '.repeat(Math.floor(gap / 2))}${text}${' '.repeat(Math.ceil(gap / 2))}`;
+  return `${text}${' '.repeat(gap)}`;
+}
+
+/** Draw the lines of a Markdown table, `width` columns at most. */
+export function renderMarkdownTable(source: readonly string[], theme: TuiThemePalette, width: number): MarkdownRow[] {
+  const separator = source.findIndex(isTableSeparator);
+  const aligns = separator >= 0 ? splitCells(source[separator]!).map(parseAlignment) : [];
+  const headerRows = Math.max(0, separator);
+  const colorOn = Boolean(theme.accent);
+  const plainTheme: TuiThemePalette = { ...theme, accent: '', code: '' };
+  const rows = source
+    .filter((_r, i) => i !== separator)
+    .map((r, i) => splitCells(r).map((c) => parseCell(c, i < headerRows ? plainTheme : theme)));
+  let columns = 0;
+  for (const row of rows) columns = Math.max(columns, row.length);
+  if (rows.length === 0 || columns === 0) return [];
+
+  const { widths, hidden } = layoutColumns(rows, columns, Math.max(COLUMN_FRAME + 5, width));
+  const allWidths = hidden > 0 ? [...widths, `+${hidden}`.length] : widths;
+  const bars = [0];
+  for (const w of allWidths) bars.push(bars.at(-1)! + w + COLUMN_FRAME);
+
+  const bar = ansiWrap(theme.border, '│');
+  const rule = (left: string, mid: string, right: string): MarkdownRow => ({
+    text: ansiWrap(theme.border, `${left}${allWidths.map((w) => '─'.repeat(w + 2)).join(mid)}${right}`),
+    table: { bars: [] },
+  });
+
+  const wrappedRows = rows.map((row) => widths.map((w, ci) => (row[ci]?.lines ?? ['']).flatMap((line) => wrapAnsiLine(line, w))));
+  // Rows only need lines between them when one of them takes more than one.
+  const ruled = wrappedRows.slice(headerRows).some((row) => row.some((cell) => cell.length > 1));
+  // A first column of short names reads as the row's label.
+  const labelled = headerRows > 0 && columns > 1 && widths[0]! <= MAX_WORD_WIDTH && wrappedRows.every((row) => row[0]!.length === 1);
+
+  const out: MarkdownRow[] = [rule('╭', '┬', '╮')];
+  wrappedRows.forEach((cells, ri) => {
+    const isHeader = ri < headerRows;
+    const copyAs: CopySource = { text: rows[ri]!.map((c) => c.plain).join('\t') };
+    const height = Math.max(1, ...cells.map((c) => c.length));
+    for (let line = 0; line < height; line += 1) {
+      const parts = cells.map((cell, ci) => {
+        const text = cell[line] ?? '';
+        const styled = isHeader
+          ? ansiWrap(theme.accent, ansiBold(text, colorOn))
+          : ci === 0 && labelled && !text.includes('\x1b') ? ansiWrap(theme.accent, text) : text;
+        return pad(styled, widths[ci]!, aligns[ci] ?? 'left');
+      });
+      if (hidden > 0) {
+        const label = `+${hidden}`;
+        parts.push(isHeader && line === 0 ? ansiWrap(theme.muted, label) : ' '.repeat(label.length));
+      }
+      out.push({ text: `${bar} ${parts.join(` ${bar} `)} ${bar}`, table: { copyAs, bars } });
+    }
+    const last = ri === wrappedRows.length - 1;
+    if (!last && (ri === headerRows - 1 || (ruled && !isHeader))) out.push(rule('├', '┼', '┤'));
+  });
+  out.push(rule('╰', '┴', '╯'));
+  return out;
+}

@@ -5469,7 +5469,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
               return;
             }
             if (expr.includes('document.title')) {
-              ws.send(JSON.stringify({ id: msg.id, result: { result: { value: JSON.stringify({ title: 'Sign in', text: 'Enter password' }) } } }));
+              ws.send(JSON.stringify({ id: msg.id, result: { result: { value: JSON.stringify({ title: 'Sign in', text: 'Enter password', href: liveHref }) } } }));
               return;
             }
             nonHrefEvalCount += 1;
@@ -5758,7 +5758,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
               return;
             }
             if (expr.includes('document.title')) {
-              ws.send(JSON.stringify({ id: parsed.id, result: { result: { value: JSON.stringify({ title: 'Owner Portal', text: 'Welcome owner' }) } } }));
+              ws.send(JSON.stringify({ id: parsed.id, result: { result: { value: JSON.stringify({ title: 'Owner Portal', text: 'Welcome owner', href: 'https://login.example.test/auth' }) } } }));
               return;
             }
             ws.send(JSON.stringify({ id: parsed.id, result: { result: { value: 'ok' } } }));
@@ -5932,7 +5932,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
               return;
             }
             if (expr.includes('document.title')) {
-              ws.send(JSON.stringify({ id: parsed.id, result: { result: { value: JSON.stringify({ title: 'Session A Private Cart', text: 'Private cart contents' }) } } }));
+              ws.send(JSON.stringify({ id: parsed.id, result: { result: { value: JSON.stringify({ title: 'Session A Private Cart', text: 'Private cart contents', href: 'https://shop.example.test/cart' }) } } }));
               return;
             }
             ws.send(JSON.stringify({ id: parsed.id, result: { result: { value: 'ok' } } }));
@@ -6052,7 +6052,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
             if (expr.includes('document.title') && expr.includes('document.body')) {
               ws.send(JSON.stringify({
                 id: msg.id,
-                result: { result: { value: JSON.stringify({ title: 'Sign in', text: 'Sign in form' }) } },
+                result: { result: { value: JSON.stringify({ title: 'Sign in', text: 'Sign in form', href: liveHref }) } },
               }));
               return;
             }
@@ -7079,7 +7079,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
             if (expr.includes('document.title') && expr.includes('document.body')) {
               ws.send(JSON.stringify({
                 id: msg.id,
-                result: { result: { value: JSON.stringify({ title: 'Store Login', text: 'Login form' }) } },
+                result: { result: { value: JSON.stringify({ title: 'Store Login', text: 'Login form', href: liveHref }) } },
               }));
               return;
             }
@@ -7321,7 +7321,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
               ws.send(JSON.stringify({ id: msg.id, result: { result: { value: liveHref } } }));
               return;
             }
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CONTROLS') || expr.includes('document.title')) {
               ws.send(JSON.stringify({ id: msg.id, result: { result: { value: collectedRaw } } }));
               return;
             }

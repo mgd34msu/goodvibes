@@ -285,7 +285,8 @@ export function PlacesView(props: {
   const [secKey, setSecKey] = useState('');
   const [secVal, setSecVal] = useState('');
 
-  const [schedules, setSchedules] = useState<Array<{ id: string; name: string; projectId?: string; cron: string; prompt: string; enabled: boolean }>>([]);
+  const [schedules, setSchedules] = useState<Array<{ id: string; name: string; projectId?: string; cron: string; timezone?: string; prompt: string; enabled: boolean }>>([]);
+  const [defaultTimeZone, setDefaultTimeZone] = useState('');
   const [scheduleRuns, setScheduleRuns] = useState<ScheduleRunView[]>([]);
   const [schName, setSchName] = useState('');
   const [schCron, setSchCron] = useState('0 9 * * *');
@@ -588,11 +589,12 @@ export function PlacesView(props: {
         setSecretKeys(res.secrets ?? []);
       } else if (targetTab === 'schedules') {
         const [res, runsRes] = await Promise.all([
-          reqClient.call<{ schedules: typeof schedules }>('schedules.list', {}),
+          reqClient.call<{ schedules: typeof schedules; defaultTimeZone?: string }>('schedules.list', {}),
           reqClient.call<{ runs?: ScheduleRunView[] }>('schedules.runs', { limit: 50 }).catch(() => ({ runs: [] })),
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setSchedules(res.schedules ?? []);
+        setDefaultTimeZone(res.defaultTimeZone ?? '');
         setScheduleRuns(Array.isArray(runsRes?.runs) ? runsRes.runs : []);
       } else if (targetTab === 'channels') {
         const [res, dlqRes, reviewsRes] = await Promise.all([
@@ -1134,6 +1136,7 @@ export function PlacesView(props: {
                         name: schName.trim(),
                         ...(activeProjectId ? { from: { projectId: activeProjectId } } : {}),
                         cron: schCron.trim(),
+                        timezone: 'UTC',
                         prompt: schPrompt.trim(),
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
@@ -1154,7 +1157,7 @@ export function PlacesView(props: {
                 {schedules.map((s) => (
                   <div key={s.id} className="gv-row-between">
                     <div>
-                      <strong>{s.name}</strong> · <code>{s.cron}</code>
+                      <strong>{s.name}</strong> · <code>{s.cron}</code>{s.cron && ` ${s.timezone ?? defaultTimeZone}`}
                       <ProjectTag projects={state.projects} projectId={s.projectId} otherwise="runs in the project used last" />
                       <div className="gv-muted" style={{ fontSize: 12 }}>{s.prompt}</div>
                     </div>

@@ -1755,7 +1755,11 @@ export function createSchedulesModule(
         riskClass: 'read',
         description: 'List schedules',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ schedules: assertActive().list() }),
+        handler: async () => ({
+          schedules: assertActive().list(),
+          // What a cron schedule without a time zone of its own goes by.
+          defaultTimeZone: options?.getTimeZone?.() ?? 'UTC',
+        }),
       });
       ctx.registerRpc({
         method: 'schedules.toggle',

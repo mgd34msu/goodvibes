@@ -68,7 +68,9 @@ Catastrophic command patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw b
 
 ## Persistent Exposure & Taint Boundaries
 
-Ingesting untrusted external content (web fetch, browser pages, email, external chat channels, MCP tool outputs) records a durable `session_exposure` entry in SQLite (`ExposureTracker` and `UntrustedContentLedger`) that:
+What you write yourself runs at your level wherever you write it: in the terminal or web app, from your phone, in a [chat channel](./modules-and-mcp.md#your-account-on-chat-channels) or through Home Assistant.
+
+Ingesting untrusted external content (web fetch, browser pages, email, MCP tool outputs) records a durable `session_exposure` entry in SQLite (`ExposureTracker` and `UntrustedContentLedger`) that:
 
 - Survives daemon restarts.
 - Automatically propagates (`exposure.inherit`) to forked sessions and spawned child subagents.

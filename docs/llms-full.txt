@@ -665,7 +665,9 @@ Catastrophic command patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw b
 
 ## Persistent Exposure & Taint Boundaries
 
-Ingesting untrusted external content (web fetch, browser pages, email, external chat channels, MCP tool outputs) records a durable `session_exposure` entry in SQLite (`ExposureTracker` and `UntrustedContentLedger`) that:
+What you write yourself runs at your level wherever you write it: in the terminal or web app, from your phone, in a [chat channel](./modules-and-mcp.md#your-account-on-chat-channels) or through Home Assistant.
+
+Ingesting untrusted external content (web fetch, browser pages, email, MCP tool outputs) records a durable `session_exposure` entry in SQLite (`ExposureTracker` and `UntrustedContentLedger`) that:
 
 - Survives daemon restarts.
 - Automatically propagates (`exposure.inherit`) to forked sessions and spawned child subagents.
@@ -838,6 +840,16 @@ GoodVibes v4.3.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | `mod-voice` | `@goodvibes/mod-voice` | Speech-to-text / text-to-speech voice pipelines |
 | `mod-homeassistant` | `@goodvibes/mod-homeassistant` | Home Assistant entity inspection and service calls |
 | `mod-payments` | `@goodvibes/mod-payments` | Tokenized-only payment workflows (never stores raw PAN/CVV) |
+
+#### Your Account on Chat Channels
+
+A message you send from a chat channel runs at your level, as if you typed it in the terminal.
+
+- **Slack, Discord, and WhatsApp set to accept any number (`*`)**: Only accounts you have added can write to GoodVibes. Until you add yours, nobody can, and the channel says so. When you set up the channel you get a code. Press **Start** if the channel has that button, then send the code once in the channel from your own account. GoodVibes remembers that account as yours. The code works once, only for that channel, and the agent does not see it. You can also enter your account ID yourself (on WhatsApp, your phone number).
+- **Telegram**: The private chat you set up can write. In a group, only the sender IDs on the list can. With the review on, messages from other senders wait in **Places** → **Channels** until you approve or deny them. One you approve is treated as text from outside, and its session is held to reading.
+- **ntfy, Home Assistant, and WhatsApp with your own number**: What arrives is you. There is nothing more to set up. With Home Assistant, that goes for typing and speaking.
+
+The code and the account ID field are in the web app under **Places** → **Channels**. In the terminal app, open `/channels`, select the channel and press `Enter` for a code; press it again for a new one, which replaces the old one.
 
 ### Networking, Remote, Cluster, Power & Secrets (7)
 
@@ -1218,7 +1230,8 @@ GoodVibes v4.3.0 enforces defense in depth across its spine, drivers, tools, dae
 - **Owner & Built-In `never-run` Hard Safety Rail**: Built-in catastrophic patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw block-device `dd` / redirection, `chmod -R 777 /`) and owner-registered `permissions.neverRun` patterns are unconditionally denied **across every autonomy level — including `yolo`**.
 - **Model-Agnostic Decisions System**: Supports hosted Jev or any self-hosted System One-compatible decision model with ordered failover across **22 core security batteries** (part of **90** registered System One batteries across the platform). Confident negative readings deny; unsure or unavailable readings fail safe to `ask`. Without a configured decision model in `medium` / `high` (`jev-decides`), writes, shell execution, network egress, and admin actions fail safe to `ask`.
 - **Managed Policy & Tiered Durable Permission Rules**: Immutable operator/enterprise policy ceilings (`managed-policy.ts`) layer above session settings; remembered `workspace` and `always` rules support `toolName`, `commandPrefix`, and `pathPrefix` scoping in SQLite (`permission_rules`).
-- **Persistent Taint & Exposure Boundaries**: Reading untrusted external content (web fetch, browser pages, email, external channels, MCP tool outputs) records a durable SQLite `session_exposure` entry (`ExposureTracker` and `UntrustedContentLedger`) that survives daemon restarts and propagates via `exposure.inherit` to forked sessions and spawned child subagents until explicitly cleared by the owner (`exposure.clear`) or a fresh session is started.
+- **Persistent Taint & Exposure Boundaries**: Reading untrusted external content (web fetch, browser pages, email, MCP tool outputs) records a durable SQLite `session_exposure` entry (`ExposureTracker` and `UntrustedContentLedger`) that survives daemon restarts and propagates via `exposure.inherit` to forked sessions and spawned child subagents until explicitly cleared by the owner (`exposure.clear`) or a fresh session is started.
+- **Your Account on Chat Channels**: From Slack, Discord and WhatsApp set to accept any number, only accounts you have added can write to GoodVibes. The list is checked on every message, also on Slack's webhook, and with no account added nothing gets through. See [Your Account on Chat Channels](./modules-and-mcp.md#your-account-on-chat-channels).
 
 ### OS Process Containment (`@goodvibes/sandbox`)
 

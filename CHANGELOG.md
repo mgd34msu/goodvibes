@@ -18,6 +18,10 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 - **Moving a session to another machine**: A session you hand over can go on editing files and running commands there, at that machine's level. A lower level you set on the session goes with it, and the level picked for the machine link stays the upper limit.
 - **Agents on another machine**: An agent you send to another machine of your group runs at the lower of the two machines' levels, High included, so it can edit files and run commands there. When it or a workflow step waits for your answer there, you see that here, with the name of the machine.
 - **Notes from your phone**: Memories, knowledge and room messages you write from a paired device are saved as yours. Earlier ones are corrected.
+- **Only your account writes from Slack and Discord**: A Slack or Discord channel without a list of account IDs let everyone in that channel give GoodVibes work, and Slack's webhook did so even with a list. Now only accounts you have added can write, on every way a message arrives. The same goes for WhatsApp set to accept any number.
+- **Adding your account**: Setting up such a channel shows a code. Send it once in the channel from your own account and GoodVibes remembers that account as yours. Entering your account ID works too. **Channels you already have on Slack or Discord without account IDs take no messages until you do this**. Their other settings stay, and the channel says what to do in the web app under **Places** → **Channels** and in the terminal app under `/channels`.
+- **Messages you send from a channel**: What you write from Slack, Discord, Telegram, WhatsApp or ntfy, and what you type or say to Home Assistant, runs at your level, as if you typed it in the terminal. It no longer locks the session to reading, counts as untrusted content, is held back or stops a running agent. Sessions that such messages had locked are unlocked when the new version first starts, and run at your current level.
+- **Starting a second Telegram channel**: It no longer takes over the sender list of the first one.
 
 ---
 

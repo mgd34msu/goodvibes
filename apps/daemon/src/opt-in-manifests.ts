@@ -194,7 +194,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     name: 'Bookmarks',
     version: '4.3.0',
     kind: 'tool-pack',
-    description: 'Tagged research & reference bookmarks with credential-stripped URLs',
+    description: 'Tagged research & reference bookmarks; agents see their links without sign-in data',
     capabilities: ['bookmarks.save', 'bookmarks.list', 'bookmarks.search', 'bookmarks.delete'],
   },
   'mod-checkins': {

@@ -2350,7 +2350,8 @@ export async function executeWriteQuit(
       new Set(
         files
           .filter((f) => f.worktreeStatus !== ' ' || f.indexStatus === '?')
-          .flatMap((f) => (f.oldPath ? [f.oldPath, f.path] : [f.path])),
+          // After `git mv` Git no longer knows the old name and would refuse it.
+          .flatMap((f) => (f.oldPath && f.worktreeStatus === 'R' ? [f.oldPath, f.path] : [f.path])),
       ),
     );
     if (pathsToStage.length > 0) {

@@ -1,7 +1,14 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, MOD_BOOKMARKS_DDL } from '@goodvibes/contracts';
+import {
+  defineModule,
+  foldedSearchTerms,
+  foldSearchText,
+  type GoodVibesModule,
+  holdsEveryTerm,
+  MOD_BOOKMARKS_DDL,
+} from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 
 export interface BookmarkStoreOptions {
@@ -1149,37 +1156,28 @@ export class BookmarkStore {
   search(query: string, limit = 50): BookmarkRecord[] {
     const clamped = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)));
     const extraSecrets = this.extraSecrets();
-    const boundedQuery = query.length > MAX_BOOKMARK_QUERY_CHARS ? query.slice(0, MAX_BOOKMARK_QUERY_CHARS) : query;
-    const rawTerms = boundedQuery.toLowerCase().split(/\s+/).filter(Boolean);
-    const terms: string[] = [];
-    const seen = new Set<string>();
-    for (const term of rawTerms) {
-      if (seen.has(term)) continue;
-      seen.add(term);
-      terms.push(term);
-      if (terms.length >= MAX_BOOKMARK_SEARCH_TERMS) break;
-    }
+    const terms = foldedSearchTerms(query.slice(0, MAX_BOOKMARK_QUERY_CHARS), MAX_BOOKMARK_SEARCH_TERMS);
     if (terms.length === 0) return this.list(clamped);
-    // Query SQLite directly using literal substring matching on text fields and safely guarded
-    // `json_valid(...)` before `json_each(tags_json)` so a single corrupt row can never crash search().
-    const whereClauses = terms.map(
-      () => "(INSTR(LOWER(title || ' ' || url || ' ' || COALESCE(notes, '')), ?) > 0 OR CASE WHEN json_valid(mod_bookmarks.tags_json) AND json_type(mod_bookmarks.tags_json) = 'array' THEN EXISTS (SELECT 1 FROM json_each(mod_bookmarks.tags_json) WHERE typeof(value) = 'text' AND INSTR(LOWER(value), ?) > 0) ELSE 0 END = 1)",
-    );
-    const params: Array<string | number> = [...terms.flatMap((t) => [t, t]), clamped];
+    // Compared here and not in SQL: SQLite's LOWER knows only the letters A to Z
+    const found: BookmarkRecord[] = [];
     const rows = this.db.query<
       { id: string; url: string; title: string; notes: string | null; tags_json: string; created_at: number },
-      Array<string | number>
-    >(`SELECT * FROM mod_bookmarks WHERE ${whereClauses.join(' AND ')} ORDER BY created_at DESC LIMIT ?`).all(...params);
-    return rows.map((r) =>
-      this.redactRecord({
+      []
+    >('SELECT * FROM mod_bookmarks ORDER BY created_at DESC, rowid DESC').all();
+    for (const r of rows) {
+      const tags = parseTagsJson(r.tags_json);
+      if (!holdsEveryTerm(foldSearchText([r.title, r.url, r.notes ?? '', ...tags].join('\n')), terms)) continue;
+      found.push(this.redactRecord({
         id: r.id,
         url: r.url,
         title: r.title,
         ...(r.notes !== null ? { notes: r.notes } : {}),
-        tags: parseTagsJson(r.tags_json),
+        tags,
         createdAt: r.created_at,
-      }, extraSecrets),
-    );
+      }, extraSecrets));
+      if (found.length >= clamped) break;
+    }
+    return found;
   }
 
   delete(id: string, sessionId?: string): boolean {

@@ -16,6 +16,7 @@ import {
   parseSpecialUseMailboxes,
   quoteImapString,
 } from './imap-protocol.ts';
+import { MAX_TEXT_BYTES, noteMissing, type MissingText } from './mail-text.ts';
 import {
   decodeMimeBody,
   decodeRfc2047,
@@ -169,16 +170,8 @@ export async function appendDraftViaImap(config: {
 const FIRST_TEXT_BYTES = 16_384;
 /** Further pieces of a longer text; the reader takes at most 256 KiB at once. */
 const NEXT_TEXT_BYTES = 200 * 1024;
-const MAX_TEXT_BYTES = 4 * 1024 * 1024;
 /** Time for the texts of one sync. It lies below the limit of the connection, so what has arrived is always kept. */
 const TEXT_FETCH_BUDGET_MS = 35_000;
-
-type MissingText = 'too-long' | 'no-time' | 'refused';
-const MISSING_TEXT_NOTE: Readonly<Record<MissingText, string>> = {
-  'too-long': '[The rest of this mail is not shown: its text is longer than 4 MB.]',
-  'no-time': '[The rest of this mail is missing: the mail server was too slow to send it.]',
-  refused: '[The rest of this mail is missing: the mail server did not send it.]',
-};
 
 function incompleteness(isTextRead: boolean, missing: MissingText | undefined): Pick<ImapFetchedMessage, 'incomplete'> {
   if (!isTextRead) return { incomplete: 'raw' };
@@ -637,7 +630,7 @@ async function fetchViaImap(config: ImapMailbox & {
               if (missing && missing !== 'too-long' && recovered.length > 0) break;
               let body = decodeMimeBody(bodyBytes ?? bodyRaw, cte, csMatch?.[1] ?? 'utf-8');
               if (/text\/html/i.test(ct)) body = stripHtmlToText(body);
-              if (missing) body = `${body.trimEnd()}\n\n${MISSING_TEXT_NOTE[missing]}`;
+              body = noteMissing(body, missing);
               recovered.push({
                 ...(resolvedUid !== undefined ? { uid: resolvedUid } : {}),
                 ...(selMeta.uidValidity !== undefined ? { uidValidity: selMeta.uidValidity } : {}),
@@ -917,11 +910,9 @@ async function fetchViaImap(config: ImapMailbox & {
         body = stripHtmlToText(body);
       }
 
-      if (missing) {
-        // The next sync starts with this mail and gets it whole. Only as the very first is it kept as it is.
-        if (missing !== 'too-long' && messages.length > 0) break;
-        body = `${body.trimEnd()}\n\n${MISSING_TEXT_NOTE[missing]}`;
-      }
+      // The next sync starts with this mail and gets it whole. Only as the very first is it kept as it is.
+      if (missing && missing !== 'too-long' && messages.length > 0) break;
+      body = noteMissing(body, missing);
 
       if (fromAddr || body) {
         const receivedAt = mailDate(hdrs.get('date'), rec.internalDate);

@@ -60,17 +60,15 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
 }];
 import {
   EmailAccountRegistry,
-  extractGmailBody,
   runSingleFlight,
   type EmailAccountProvider,
   type EmailAccountRecord,
-  type GmailMessagePart,
   type SingleFlightEntry,
 } from './accounts.ts';
 import { emailStyleProfileBattery, imapRefusalReadingBattery } from './batteries.ts';
 import {
+  fetchGmailMail,
   gmailFolder,
-  gmailFolderLabels,
   listGmailIds,
   readGmailAddress,
   storedGmailFolder,
@@ -82,7 +80,6 @@ import {
   assertNoHeaderInjection,
   DISALLOWED_INTERNAL_MAIL_SECRET_REF_RE,
   formatDecodedAddressHeader,
-  isBoundedJsonOversizeOrParseError,
   isForeignMail,
   isOwnMail,
   normalizeEmailSessionId,
@@ -1365,14 +1362,12 @@ export class EmailService {
     if (this.disposed) return { synced: 0, provider: 'none' };
     const fetchImpl = this.transport?.fetchImpl ?? fetch;
     if (gmailToken) {
-      const listResp = await pinnedEmailHttpsFetch(
+      const request: GmailRequest = (url, maxMs = 15_000) => pinnedEmailHttpsFetch(url, fetchImpl, this.transport?.dnsLookupFn, {
+        headers: { authorization: `Bearer ${gmailToken}` },
+        signal: combineEmailSignals(maxMs, this.disposeController.signal),
+      });
+      const listResp = await request(
         `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${Math.min(25, Math.max(1, limit))}`,
-        fetchImpl,
-        this.transport?.dnsLookupFn,
-        {
-          headers: { authorization: `Bearer ${gmailToken}` },
-          signal: combineEmailSignals(15_000, this.disposeController.signal),
-        },
       );
       if (this.disposed) {
         await listResp.body?.cancel().catch(() => {});
@@ -1391,94 +1386,27 @@ export class EmailService {
         const rawId = item.id?.trim();
         if (!rawId || rawId === '.' || rawId === '..' || /[/\\?#@%\x00-\x1f\x7f\s]/.test(rawId)) continue;
         if (this.isStored(externalMailId(externalId(rawId)))) continue;
-        const msgResp = await pinnedEmailHttpsFetch(
-          `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(rawId)}?format=full`,
-          fetchImpl,
-          this.transport?.dnsLookupFn,
-          {
-            headers: { authorization: `Bearer ${gmailToken}` },
-            signal: combineEmailSignals(15_000, this.disposeController.signal),
-          },
-        );
-        if (this.disposed) {
-          await msgResp.body?.cancel().catch(() => {});
-          return { synced, provider: 'gmail' };
-        }
-        if (!msgResp.ok) {
-          await msgResp.body?.cancel().catch(() => {});
-          continue;
-        }
-        type DirectGmailMsg = {
-          labelIds?: string[];
-          internalDate?: string;
-          snippet?: string;
-          payload?: GmailMessagePart & { headers?: Array<{ name?: string; value?: string }> };
-        };
-        let msg: DirectGmailMsg | null = null;
-        let truncatedFallback = false;
-        try {
-          msg = (await readBoundedJsonStrict(msgResp, 512 * 1024, 'Gmail message')) as DirectGmailMsg;
-        } catch (fullErr) {
-          // H-15 / Cycle 7 #17 sibling: Only fall back to format=metadata on oversize/parse errors, not transient aborts/resets
-          if (!this.disposed && isBoundedJsonOversizeOrParseError(fullErr)) {
-            try {
-              const metaResp = await pinnedEmailHttpsFetch(
-                `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(rawId)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject`,
-                fetchImpl,
-                this.transport?.dnsLookupFn,
-                {
-                  headers: { authorization: `Bearer ${gmailToken}` },
-                  signal: combineEmailSignals(15_000, this.disposeController.signal),
-                },
-              );
-              if (metaResp.ok) {
-                msg = (await readBoundedJsonStrict(metaResp, 128 * 1024, 'Gmail message metadata')) as DirectGmailMsg;
-                truncatedFallback = true;
-              } else {
-                await metaResp.body?.cancel().catch(() => {});
-              }
-            } catch {
-              msg = null;
-            }
-          }
-        }
+        // The newest come first here and are stored one by one, so a mail that waited would wait behind every newer one.
+        const mail = await fetchGmailMail(request, rawId, { mayWait: false });
         if (this.disposed) return { synced, provider: 'gmail' };
-        if (!msg) continue;
-        const headers = msg.payload?.headers ?? [];
-        const hdr = (n: string): string => headers.find((h) => h.name?.toLowerCase() === n)?.value ?? '';
-        const flags = gmailFolderLabels(msg.labelIds);
-        const folder = gmailFolder(flags, { from: hdr('from'), to: hdr('to') });
+        if (typeof mail === 'string') continue;
+        const from = mail.header('from') ?? '';
+        const to = mail.header('to') ?? '';
+        const folder = gmailFolder(mail.labels, { from, to });
         if (!folder || (folder === 'sent' && this.isStored(sentMailId(externalId(rawId))))) continue;
-        let fullBody: string;
-        if (truncatedFallback) {
-          fullBody = msg.snippet
-            ? `${msg.snippet}\n\n[Truncated: full message exceeded 512 KiB sync limit]`
-            : '[Truncated: full message exceeded 512 KiB sync limit]';
-        } else {
-          try {
-            fullBody = extractGmailBody(msg.payload, msg.snippet);
-          } catch {
-            fullBody = msg.snippet ?? '';
-          }
-        }
-        const receivedAt = Number.parseInt(msg.internalDate ?? '', 10);
         this.ingestInbound({
           externalId: externalId(rawId),
-          fromAddr: hdr('from') || 'unknown@gmail.com',
-          toAddr: hdr('to') || (folder === 'sent' || folder === 'drafts' ? '' : 'me@gmail.com'),
-          subject: hdr('subject') || '(no subject)',
-          body: fullBody,
-          ...(receivedAt > 0 ? { receivedAt } : {}),
+          fromAddr: from || 'unknown@gmail.com',
+          toAddr: to || (folder === 'sent' || folder === 'drafts' ? '' : 'me@gmail.com'),
+          subject: mail.header('subject') ?? '(no subject)',
+          body: mail.text,
+          ...(mail.receivedAt !== undefined ? { receivedAt: mail.receivedAt } : {}),
           folder,
-          flags,
+          flags: mail.labels,
         });
         synced += 1;
       }
       try {
-        const request: GmailRequest = (url) => pinnedEmailHttpsFetch(url, fetchImpl, this.transport?.dnsLookupFn, {
-          headers: { authorization: `Bearer ${gmailToken}` },
-          signal: combineEmailSignals(15_000, this.disposeController.signal),
-        });
         const input = {
           accountId: 'default',
           externalId,

@@ -38,6 +38,35 @@ export function createPinnedMailLookup(pinnedAddress: string): net.LookupFunctio
   };
 }
 
+/** Whether an id given by a mail service can stand in a URL without leading somewhere else. */
+export function isSafeRemotePathSegment(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (
+    !trimmed
+    || trimmed === '.'
+    || trimmed === '..'
+    || trimmed.length > 512
+    || /[/\\?#@%\x00-\x1f\x7f\s]/.test(trimmed)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function buildContainedUrl(baseOriginAndPrefix: string, rawSegment: string, suffix: string, label: string): string {
+  if (!isSafeRemotePathSegment(rawSegment)) {
+    throw new Error(`Invalid ${label}: disallowed path-traversal or control characters`);
+  }
+  const encoded = encodeURIComponent(rawSegment.trim());
+  const full = `${baseOriginAndPrefix}${encoded}${suffix}`;
+  const parsed = new URL(full);
+  const expectedPrefix = new URL(baseOriginAndPrefix).pathname;
+  if (!parsed.pathname.startsWith(expectedPrefix) || parsed.pathname === expectedPrefix) {
+    throw new Error(`Invalid ${label}: resolved URL escaped expected API prefix`);
+  }
+  return parsed.toString();
+}
+
 export function combineEmailSignals(timeoutMs: number, ...signals: Array<AbortSignal | undefined>): AbortSignal {
   const active: AbortSignal[] = [AbortSignal.timeout(timeoutMs)];
   for (const s of signals) {

@@ -9,9 +9,11 @@ import {
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import { gmailFolder, gmailFolderLabels, type GmailMailChange, type GmailRequest } from './gmail.ts';
+import { fetchGmailMail, gmailFolder, gmailFolderLabels, type GmailMailChange, type GmailRequest } from './gmail.ts';
 import type { EmailFolder } from './headers-and-attachments.ts';
+import { cutText, MAIL_FETCH_MS, MailTextError, MAX_TEXT_BYTES, noteMissing, readLongTextJson, type MissingText } from './mail-text.ts';
 import { sanitizeMimeContentType, sanitizeMimeFilename, stripHtmlToText, type MimeAttachmentSpec } from './mime.ts';
+import { buildContainedUrl, isSafeRemotePathSegment } from './pinned-transport.ts';
 
 export type EmailAccountProvider = 'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth';
 
@@ -86,10 +88,17 @@ function graphReceivedAt(m: GraphInboxMessage): number {
   return m.receivedDateTime ? Date.parse(m.receivedDateTime) || 0 : 0;
 }
 
-/** Time for fetching mails in one sync; it lies below the deadline of the sync, so what was fetched is always kept. */
+/**
+ * Time after which a sync fetches no further mail; the next one goes on. With the time one mail may take it lies below
+ * the deadline of the sync, so what was fetched is always kept.
+ */
 const GRAPH_SYNC_BUDGET_MS = 35_000;
+/** Less than for Graph: when a text cannot be read, Gmail is asked once more for the rest of the mail. */
+const GMAIL_SYNC_BUDGET_MS = 20_000;
+/** What `MAX_TEXT_BYTES` of text can take up in JSON, where one character can become six. */
+const MAX_JSON_TEXT_BYTES = 6 * MAX_TEXT_BYTES + 1024;
 
-const DEFAULT_GOOGLE_TOKEN_URL ='https://oauth2.googleapis.com/token';
+const DEFAULT_GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const SINGLE_EMAIL_ADDR_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\]+\.[^\s@<>(),;:"\\]+$/;
 const SAFE_TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MAX_GRAPH_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -111,82 +120,12 @@ function assertSafeTenantId(raw: string): string {
   return trimmed;
 }
 
-function isSafeRemotePathSegment(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (
-    !trimmed
-    || trimmed === '.'
-    || trimmed === '..'
-    || trimmed.length > 512
-    || /[/\\?#@%\x00-\x1f\x7f\s]/.test(trimmed)
-  ) {
-    return false;
-  }
-  return true;
-}
-
-function buildContainedUrl(baseOriginAndPrefix: string, rawSegment: string, suffix: string, label: string): string {
-  if (!isSafeRemotePathSegment(rawSegment)) {
-    throw new Error(`Invalid ${label}: disallowed path-traversal or control characters`);
-  }
-  const encoded = encodeURIComponent(rawSegment.trim());
-  const full = `${baseOriginAndPrefix}${encoded}${suffix}`;
-  const parsed = new URL(full);
-  const expectedPrefix = new URL(baseOriginAndPrefix).pathname;
-  if (!parsed.pathname.startsWith(expectedPrefix) || parsed.pathname === expectedPrefix) {
-    throw new Error(`Invalid ${label}: resolved URL escaped expected API prefix`);
-  }
-  return parsed.toString();
-}
-
 function combineAbortSignals(timeoutMs: number, ...signals: Array<AbortSignal | undefined>): AbortSignal {
   const active: AbortSignal[] = [AbortSignal.timeout(timeoutMs)];
   for (const s of signals) {
     if (s) active.push(s);
   }
   return active.length === 1 ? active[0]! : AbortSignal.any(active);
-}
-
-export interface GmailMessagePart {
-  readonly mimeType?: string | undefined;
-  readonly filename?: string | undefined;
-  readonly body?: { readonly data?: string | undefined; readonly size?: number | undefined; readonly attachmentId?: string | undefined } | undefined;
-  readonly parts?: readonly GmailMessagePart[] | undefined;
-}
-
-function decodeBase64UrlUtf8(raw: string): string {
-  const normalized = raw.replace(/-/g, '+').replace(/_/g, '/');
-  return Buffer.from(normalized, 'base64').toString('utf8');
-}
-
-const MAX_GMAIL_PART_DEPTH = 32;
-const MAX_GMAIL_PART_NODES = 2_000;
-
-export function extractGmailBody(payload?: GmailMessagePart, snippet?: string): string {
-  let plain = '';
-  let html = '';
-  let visitedNodes = 0;
-  const walk = (part?: GmailMessagePart, depth = 0): void => {
-    if (!part || depth > MAX_GMAIL_PART_DEPTH || visitedNodes >= MAX_GMAIL_PART_NODES) return;
-    visitedNodes += 1;
-    const mime = (part.mimeType ?? '').toLowerCase();
-    if (part.body?.data && !part.filename) {
-      if (mime === 'text/plain' && !plain) {
-        plain = decodeBase64UrlUtf8(part.body.data);
-      } else if (mime === 'text/html' && !html) {
-        html = decodeBase64UrlUtf8(part.body.data);
-      } else if (!mime && !plain) {
-        plain = decodeBase64UrlUtf8(part.body.data);
-      }
-    }
-    if (Array.isArray(part.parts)) {
-      for (const child of part.parts) walk(child, depth + 1);
-    }
-  };
-  walk(payload, 0);
-  if (plain.trim()) return plain.trim();
-  if (html.trim()) return stripHtmlToText(html);
-  return snippet ?? '';
 }
 
 export function validateMailHost(raw: string, label: string): string {
@@ -948,9 +887,9 @@ export class EmailAccountRegistry {
   /** Asks Gmail in the name of an account. */
   async gmailRequest(accountId: string, signal?: AbortSignal): Promise<GmailRequest> {
     const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'gmail-oauth', signal);
-    return (url) => this.publicHttpsRequest(
+    return (url, maxMs = 15_000) => this.publicHttpsRequest(
       url,
-      { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, signal) },
+      { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(maxMs, this.disposeSignal, signal) },
     );
   }
 
@@ -973,7 +912,8 @@ export class EmailAccountRegistry {
     },
   ): Promise<GmailDeltaSyncResult> {
     const MAX_HISTORY_PAGES = 20;
-    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'gmail-oauth', options?.signal);
+    const deadlineAt = Date.now() + GMAIL_SYNC_BUDGET_MS;
+    const request = await this.gmailRequest(accountId, options?.signal);
     const orderedMessageIds: string[] = [];
     const seenMessageIds = new Set<string>();
     const pendingMessageIds: string[] = [];
@@ -1018,9 +958,8 @@ export class EmailAccountRegistry {
       const seenPageTokens = new Set<string>();
       for (let page = 0; page < MAX_HISTORY_PAGES; page += 1) {
         const pageParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
-        const histResp = await this.publicHttpsRequest(
+        const histResp = await request(
           `https://gmail.googleapis.com/gmail/v1/users/me/history?startHistoryId=${encodeURIComponent(startHistoryId)}&historyTypes=messageAdded&historyTypes=messageDeleted&historyTypes=labelAdded&historyTypes=labelRemoved&maxResults=${Math.min(100, Math.max(50, limit))}${pageParam}`,
-          { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, options?.signal) },
         );
         if (histResp.ok) {
           usedHistoryApi = true;
@@ -1106,9 +1045,8 @@ export class EmailAccountRegistry {
     }
 
     if (!startHistoryId) {
-      const listResp = await this.publicHttpsRequest(
+      const listResp = await request(
         `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${Math.min(25, Math.max(1, limit))}`,
-        { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, options?.signal) },
       );
       if (!listResp.ok) {
         await listResp.body?.cancel().catch(() => {});
@@ -1135,154 +1073,52 @@ export class EmailAccountRegistry {
       flags: readonly string[];
     }> = [];
 
-    type GmailMessageJson = {
-      id?: string;
-      threadId?: string;
-      labelIds?: string[];
-      historyId?: string;
-      internalDate?: string;
-      snippet?: string;
-      payload?: GmailMessagePart & { headers?: Array<{ name?: string; value?: string }> };
-    };
-
-    const isOversizeOrParseError = (err: unknown): boolean => {
-      if (err instanceof SyntaxError) return true;
-      const errMsg = err instanceof Error ? err.message : String(err);
-      return /exceeded \d+ byte limit/i.test(errMsg);
-    };
     const isAborted = (): boolean => Boolean(this.disposeSignal?.aborted || options?.signal?.aborted);
     let abortedMidLoop = false;
 
     for (const id of pendingMessageIds.slice(0, limit)) {
-      if (isAborted()) {
-        abortedMidLoop = true;
+      const isOutOfTime = out.length > 0 && Date.now() > deadlineAt;
+      const mail = isAborted() || isOutOfTime ? undefined : await fetchGmailMail(request, id, { mayWait: out.length > 0 });
+      if (isAborted()) abortedMidLoop = true;
+      if (!mail || abortedMidLoop) {
         truncated = true;
         break;
       }
-      let msgUrl: string;
-      try {
-        msgUrl = buildContainedUrl('https://gmail.googleapis.com/gmail/v1/users/me/messages/', id, '?format=full', 'Gmail messageId');
-      } catch {
-        fetchedOk.add(id);
-        continue;
-      }
-      const msgResp = await this.publicHttpsRequest(
-        msgUrl,
-        { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, options?.signal) },
-      );
-      if (msgResp.status === 404) {
-        await msgResp.body?.cancel().catch(() => {});
-        // Permanently deleted message: mark resolved so delta watermark advances instead of livelocking
-        fetchedOk.add(id);
-        continue;
-      }
-      if (!msgResp.ok) {
-        await msgResp.body?.cancel().catch(() => {});
+      if (mail === 'failed') {
+        // The watermark stays before this mail, so the next sync tries it again
         failedFetches += 1;
-        continue;
-      }
-      let msg: GmailMessageJson | null = null;
-      let bodyTruncatedByFallback = false;
-      let transientFailure = false;
-      try {
-        msg = (await readBoundedJsonStrict(msgResp, 512 * 1024, 'Gmail message')) as GmailMessageJson;
-      } catch (fullErr) {
-        if (isAborted() || !isOversizeOrParseError(fullErr)) {
-          // Transient mid-stream network reset, timeout, or abort: never quarantine-skip or advance watermark
-          transientFailure = true;
-          if (isAborted()) {
-            abortedMidLoop = true;
-            truncated = true;
-          }
-        } else {
-          // Poison-pill / oversized message (>512 KiB on format=full, e.g. large HTML newsletter):
-          // fall back to bounded format=metadata so this single email never wedges inbound sync!
-          try {
-            const metaUrl = buildContainedUrl(
-              'https://gmail.googleapis.com/gmail/v1/users/me/messages/',
-              id,
-              '?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Message-ID&metadataHeaders=In-Reply-To&metadataHeaders=References',
-              'Gmail messageId',
-            );
-            const metaResp = await this.publicHttpsRequest(
-              metaUrl,
-              { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, options?.signal) },
-            );
-            if (metaResp.status === 404) {
-              await metaResp.body?.cancel().catch(() => {});
-              // Permanently deleted between list and metadata fallback
-              msg = null;
-            } else if (metaResp.ok) {
-              msg = (await readBoundedJsonStrict(metaResp, 128 * 1024, 'Gmail message metadata')) as GmailMessageJson;
-              bodyTruncatedByFallback = true;
-            } else {
-              await metaResp.body?.cancel().catch(() => {});
-              // Transient HTTP failure (429/500/503/etc.): retry on next sync instead of advancing watermark
-              transientFailure = true;
-            }
-          } catch (metaErr) {
-            if (!isAborted() && isOversizeOrParseError(metaErr)) {
-              // Even metadata fallback exceeded size/parse bounds; quarantine-skip so watermark still advances.
-              msg = null;
-            } else {
-              // Transient network/timeout/abort error during metadata fallback: retry on next sync
-              transientFailure = true;
-              if (isAborted()) {
-                abortedMidLoop = true;
-                truncated = true;
-              }
-            }
-          }
-        }
-      }
-      if (transientFailure) {
-        failedFetches += 1;
-        if (abortedMidLoop) break;
         continue;
       }
       fetchedOk.add(id);
-      if (!msg || typeof msg !== 'object') {
-        continue;
-      }
+      if (mail === 'gone') continue;
       if (
-        msg.historyId
-        && /^\d+$/.test(msg.historyId)
-        && (!candidateHistoryId || !/^\d+$/.test(candidateHistoryId) || BigInt(msg.historyId) > BigInt(candidateHistoryId))
+        mail.historyId
+        && /^\d+$/.test(mail.historyId)
+        && (!candidateHistoryId || !/^\d+$/.test(candidateHistoryId) || BigInt(mail.historyId) > BigInt(candidateHistoryId))
       ) {
-        candidateHistoryId = msg.historyId;
+        candidateHistoryId = mail.historyId;
       }
-      const headers = msg.payload?.headers ?? [];
-      const hdr = (name: string): string | undefined =>
-        headers.find((h) => h.name?.toLowerCase() === name)?.value?.trim() || undefined;
-      const flags = gmailFolderLabels(msg.labelIds);
-      const folder = gmailFolder(flags, { from: hdr('from') ?? '', to: hdr('to') ?? '' });
+      const from = mail.header('from');
+      const to = mail.header('to');
+      const messageId = mail.header('message-id');
+      const inReplyTo = mail.header('in-reply-to');
+      const references = mail.header('references');
+      const folder = gmailFolder(mail.labels, { from: from ?? '', to: to ?? '' });
       if (!folder) continue;
       const isOwn = folder === 'sent' || folder === 'drafts';
-      let extractedBody: string;
-      if (bodyTruncatedByFallback) {
-        extractedBody = msg.snippet
-          ? `${msg.snippet}\n\n[Truncated: full message exceeded 512 KiB sync limit]`
-          : '[Truncated: full message exceeded 512 KiB sync limit]';
-      } else {
-        try {
-          extractedBody = extractGmailBody(msg.payload, msg.snippet);
-        } catch {
-          extractedBody = msg.snippet ?? '';
-        }
-      }
       out.push({
         externalId: `gmail:${accountId}:${id}`,
-        ...(msg.threadId ? { threadId: msg.threadId } : {}),
-        ...(hdr('message-id') ? { messageId: hdr('message-id') } : {}),
-        ...(hdr('in-reply-to') ? { inReplyTo: hdr('in-reply-to') } : {}),
-        ...(hdr('references') ? { references: hdr('references') } : {}),
-        fromAddr: hdr('from') ?? 'unknown@gmail.com',
-        toAddr: hdr('to') ?? (isOwn ? '' : 'me@gmail.com'),
-        subject: hdr('subject') ?? '(no subject)',
-        body: extractedBody,
-        receivedAt: msg.internalDate ? Number.parseInt(msg.internalDate, 10) || Date.now() : Date.now(),
+        ...(mail.threadId ? { threadId: mail.threadId } : {}),
+        ...(messageId ? { messageId } : {}),
+        ...(inReplyTo ? { inReplyTo } : {}),
+        ...(references ? { references } : {}),
+        fromAddr: from ?? 'unknown@gmail.com',
+        toAddr: to ?? (isOwn ? '' : 'me@gmail.com'),
+        subject: mail.header('subject') ?? '(no subject)',
+        body: mail.text,
+        receivedAt: mail.receivedAt ?? Date.now(),
         folder,
-        flags,
+        flags: mail.labels,
       });
     }
 
@@ -1292,10 +1128,7 @@ export class EmailAccountRegistry {
       // watermark via Gmail users/me/profile so history_id is not stuck at NULL across polls.
       if (!startHistoryId && !candidateHistoryId && !truncated && failedFetches === 0) {
         try {
-          const profResp = await this.publicHttpsRequest(
-            'https://gmail.googleapis.com/gmail/v1/users/me/profile',
-            { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, options?.signal) },
-          );
+          const profResp = await request('https://gmail.googleapis.com/gmail/v1/users/me/profile');
           if (profResp.ok) {
             const profData = (await readBoundedJsonStrict(profResp, 64 * 1024, 'Gmail profile')) as { historyId?: unknown };
             if (typeof profData.historyId === 'string' && /^\d+$/.test(profData.historyId)) {
@@ -1372,6 +1205,7 @@ export class EmailAccountRegistry {
     let rawBody = m.body?.content ?? '';
     let contentType = m.body?.contentType?.toLowerCase() ?? '';
     let retry = false;
+    let missing: MissingText | undefined;
     if (!rawBody) {
       try {
         const itemUrl = buildContainedUrl(
@@ -1382,10 +1216,10 @@ export class EmailAccountRegistry {
         );
         const itemResp = await this.publicHttpsRequest(
           itemUrl,
-          { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, signal) },
+          { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(MAIL_FETCH_MS, this.disposeSignal, signal) },
         );
         if (itemResp.ok) {
-          const itemData = (await readBoundedJsonStrict(itemResp, 512 * 1024, 'Microsoft Graph message body')) as {
+          const itemData = (await readLongTextJson(itemResp, MAX_JSON_TEXT_BYTES)) as {
             body?: { contentType?: string; content?: string };
           };
           rawBody = itemData.body?.content ?? '';
@@ -1393,15 +1227,17 @@ export class EmailAccountRegistry {
         } else {
           await itemResp.body?.cancel().catch(() => {});
           retry = itemResp.status === 429 || itemResp.status >= 500;
+          missing = 'refused';
         }
       } catch (err) {
-        // An oversized body never gets smaller; anything else may work the next time.
-        rawBody = '';
-        retry = !(err instanceof SyntaxError) && !/exceeded \d+ byte limit/i.test(err instanceof Error ? err.message : String(err));
+        const fault = err instanceof MailTextError ? err : undefined;
+        retry = fault?.mayPass ?? true;
+        missing = fault?.missing ?? 'refused';
       }
     }
-    if (!rawBody) return { body: m.bodyPreview ?? '', retry };
-    return { body: contentType === 'html' ? stripHtmlToText(rawBody) : rawBody, retry: false };
+    if (!rawBody) return { body: noteMissing(m.bodyPreview ?? '', missing), retry };
+    const cut = cutText(rawBody);
+    return { body: noteMissing(contentType === 'html' ? stripHtmlToText(cut.text) : cut.text, cut.missing), retry: false };
   }
 
   /**

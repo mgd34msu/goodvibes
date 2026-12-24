@@ -310,7 +310,7 @@ describe('mod-email', () => {
     for (let i = 0; i < 2_000; i += 1) {
       deep = { mimeType: 'multipart/mixed', parts: [deep] };
     }
-    expect(extractGmailBody(deep, 'fallback-snippet')).toBe('fallback-snippet');
+    expect(await extractGmailBody(deep, 'fallback-snippet')).toBe('fallback-snippet');
 
     // M-5: email_list and email_read enforce resolveCallerSessionId & isKnownSession and never pollute ExposureTracker
     const db = new Database(':memory:');

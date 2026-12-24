@@ -53,6 +53,17 @@ const MOD_OCCASIONS_V2_SQL = `
     SELECT id FROM mod_occasions WHERE subject_attribution = 'owner';
 `;
 
+/**
+ * The dates where the user said whose they are; a new title doesn't change that. 4.3.0 didn't write down who said it:
+ * what it can't have had from the title came from the user or from the decision model, and stays. That is every 'other';
+ * the 'owner' ones are sorted out in `judgeMarkedDates`.
+ */
+const MOD_OCCASIONS_V3_SQL = `
+  CREATE TABLE IF NOT EXISTS mod_occasion_set_subjects (occasion_id TEXT PRIMARY KEY);
+  INSERT OR IGNORE INTO mod_occasion_set_subjects (occasion_id)
+    SELECT id FROM mod_occasions WHERE subject_attribution = 'other';
+`;
+
 const MOD_OCCASIONS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -72,6 +83,14 @@ const MOD_OCCASIONS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_OCCASIONS_V2_SQL,
     up(db: Database): void {
       db.exec(MOD_OCCASIONS_V2_SQL);
+    },
+  },
+  {
+    version: 3,
+    name: 'mod_occasions_v3_remember_who_set_the_subject',
+    checksumSource: MOD_OCCASIONS_V3_SQL,
+    up(db: Database): void {
+      db.exec(MOD_OCCASIONS_V3_SQL);
     },
   },
 ];
@@ -343,12 +362,25 @@ export class OccasionStore {
       this.db.transaction(() => {
         const release = this.db.query("UPDATE mod_occasions SET subject_attribution = 'unattributed' WHERE id = ?");
         for (const { id, title } of marked) {
-          if (mentionsOwner(title, ownerNames) && inferSubjectAttribution(title, ownerNames) !== 'owner') release.run(id);
+          if (inferSubjectAttribution(title, ownerNames) === 'owner') continue;
+          if (mentionsOwner(title, ownerNames)) release.run(id);
+          // 4.3.0 didn't have it from the title, so the user or the decision model said it
+          else this.rememberSubjectSet(id);
         }
         this.db.exec('DELETE FROM mod_occasion_rejudgments');
       })();
     }
     this.markedDatesJudged = true;
+  }
+
+  /** Whether the user said whose date it is, and not the title or the decision model. */
+  private isSubjectSet(id: string): boolean {
+    return this.db.query('SELECT 1 FROM mod_occasion_set_subjects WHERE occasion_id = ?').get(id) !== null;
+  }
+
+  private rememberSubjectSet(id: string): void {
+    this.db.query('INSERT OR IGNORE INTO mod_occasion_set_subjects (occasion_id) VALUES (?)').run(id);
+    this.db.query('DELETE FROM mod_occasion_rejudgments WHERE occasion_id = ?').run(id);
   }
 
   hasSessionsTable(): boolean {
@@ -417,6 +449,7 @@ export class OccasionStore {
     return this.options?.getExtraSecrets?.();
   }
 
+  /** `input.subjectAttribution` is what the user said; `judged` is what the decision model says. */
   save(input: {
     readonly title: string;
     readonly kind?: OccasionRecord['kind'] | undefined;
@@ -428,7 +461,7 @@ export class OccasionStore {
     readonly subjectAttribution?: OccasionSubjectAttribution | undefined;
     readonly recipientName?: string | undefined;
     readonly sessionId?: string | undefined;
-  }): OccasionRecord {
+  }, judged?: OccasionSubjectAttribution): OccasionRecord {
     this.assertNotDisposed();
     this.assertWritable(input.sessionId);
     if (!Number.isInteger(input.month) || !Number.isInteger(input.day)) {
@@ -453,13 +486,16 @@ export class OccasionStore {
     const kind = input.kind ?? 'other';
     const notes = input.notes !== undefined ? redactLocalText(input.notes, extra) : undefined;
     const ownerNames = this.options?.getOwnerNames?.() ?? [];
-    const subjectAttribution = input.subjectAttribution ?? inferSubjectAttribution(title, ownerNames);
+    const subjectAttribution = input.subjectAttribution ?? judged ?? inferSubjectAttribution(title, ownerNames);
     const actionKind: OccasionActionKind = input.actionKind ?? defaultActionKindForKind(kind);
     const recipientName = input.recipientName?.trim() ? redactLocalText(input.recipientName.trim(), extra) : undefined;
 
-    this.db.query(
-      'INSERT INTO mod_occasions (id, title, kind, month, day, year, notes, action_kind, subject_attribution, recipient_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(id, title, kind, input.month, input.day, input.year ?? null, notes ?? null, actionKind, subjectAttribution, recipientName ?? null);
+    this.db.transaction(() => {
+      this.db.query(
+        'INSERT INTO mod_occasions (id, title, kind, month, day, year, notes, action_kind, subject_attribution, recipient_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(id, title, kind, input.month, input.day, input.year ?? null, notes ?? null, actionKind, subjectAttribution, recipientName ?? null);
+      if (input.subjectAttribution !== undefined) this.rememberSubjectSet(id);
+    })();
 
     return {
       id,
@@ -498,6 +534,7 @@ export class OccasionStore {
     };
   }
 
+  /** `patch.subjectAttribution` is what the user said; `judged` is what the decision model says about the new title. */
   edit(
     id: string,
     patch: {
@@ -512,6 +549,7 @@ export class OccasionStore {
       readonly recipientName?: string | undefined;
       readonly sessionId?: string | undefined;
     },
+    judged?: OccasionSubjectAttribution,
   ): OccasionRecord {
     this.assertNotDisposed();
     this.assertWritable(patch.sessionId);
@@ -534,12 +572,17 @@ export class OccasionStore {
     const kind = patch.kind ?? existing.kind;
     const notes = patch.notes !== undefined ? redactLocalText(patch.notes, extra) : existing.notes;
     const actionKind = patch.actionKind ?? existing.actionKind;
-    const subjectAttribution = patch.subjectAttribution ?? existing.subjectAttribution;
+    // A new title can make it somebody else's date: "Dan's birthday" becomes "Dan's wife's birthday"
+    const subjectAttribution = patch.subjectAttribution
+      ?? (title === existing.title || this.isSubjectSet(id)
+        ? existing.subjectAttribution
+        : judged ?? inferSubjectAttribution(title, this.options?.getOwnerNames?.() ?? []));
     const recipientName = patch.recipientName !== undefined ? (redactLocalText(patch.recipientName.trim(), extra) || undefined) : existing.recipientName;
+    // Reminders start over only where one is due now and wasn't before: 'other' and 'unattributed' dates both have them
     const cadenceChanged = month !== existing.month
       || day !== existing.day
       || actionKind !== existing.actionKind
-      || subjectAttribution !== existing.subjectAttribution
+      || (subjectAttribution === 'owner') !== (existing.subjectAttribution === 'owner')
       || kind !== existing.kind;
     this.db.transaction(() => {
       this.db.query(
@@ -547,6 +590,7 @@ export class OccasionStore {
          SET title = ?, kind = ?, month = ?, day = ?, year = ?, notes = ?, action_kind = ?, subject_attribution = ?, recipient_name = ?
          WHERE id = ?`,
       ).run(title, kind, month, day, year ?? null, notes ?? null, actionKind, subjectAttribution, recipientName ?? null, id);
+      if (patch.subjectAttribution !== undefined) this.rememberSubjectSet(id);
       if (cadenceChanged) {
         this.db.query('DELETE FROM mod_occasion_dispatches WHERE occasion_id = ?').run(id);
       }
@@ -561,13 +605,24 @@ export class OccasionStore {
     if ((input.subjectAttribution === undefined || input.actionKind === undefined) && this.options?.judgmentPort?.()) {
       const classified = await this.classifyOccasion(input.title, input.notes ?? '', input.kind);
       this.assertNotDisposed();
-      return this.save({
-        ...input,
-        subjectAttribution: input.subjectAttribution ?? classified.subjectAttribution,
-        actionKind: input.actionKind ?? classified.actionKind,
-      });
+      return this.save({ ...input, actionKind: input.actionKind ?? classified.actionKind }, classified.subjectAttribution);
     }
     return this.save(input);
+  }
+
+  /** Edits an occasion. The decision model, where one is set, judges a new title like that of a new occasion. */
+  async editClassified(id: string, patch: Parameters<OccasionStore['edit']>[1]): Promise<OccasionRecord> {
+    this.assertNotDisposed();
+    this.assertWritable(patch.sessionId);
+    this.judgeMarkedDates();
+    const existing = this.get(id);
+    const title = patch.title?.trim();
+    const port = this.options?.judgmentPort?.();
+    if (!port || !existing || !title || title === existing.title || patch.subjectAttribution !== undefined || this.isSubjectSet(id)) {
+      return this.edit(id, patch);
+    }
+    const judged = await this.judgeSubject(port, title, patch.notes ?? existing.notes ?? '', this.classifySignal());
+    return this.edit(id, patch, judged);
   }
 
   list(): OccasionRecord[] {
@@ -920,33 +975,16 @@ export class OccasionStore {
     readonly actionKind: OccasionActionKind;
   }> {
     this.assertNotDisposed();
-    const ownerNames = this.options?.getOwnerNames?.() ?? [];
-    let subjectAttribution = inferSubjectAttribution(title, ownerNames);
+    let subjectAttribution = inferSubjectAttribution(title, this.options?.getOwnerNames?.() ?? []);
     let actionKind: OccasionActionKind = defaultActionKindForKind(kind);
     const port = this.options?.judgmentPort?.();
     if (port) {
+      const combinedSignal = this.classifySignal(opts);
+      subjectAttribution = await this.judgeSubject(port, title, notes, combinedSignal);
+      this.assertNotDisposed();
       const extra = this.extraSecrets();
       const safeTitle = redactLocalText(title, extra);
       const safeNotes = redactLocalText(notes, extra);
-      const safeOwnerNames = ownerNames.map((n) => redactLocalText(n, extra));
-      const rawTimeout = opts?.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs)
-        ? Math.floor(opts.timeoutMs)
-        : DEFAULT_CLASSIFY_TIMEOUT_MS;
-      const timeoutMs = Math.max(100, Math.min(60_000, rawTimeout));
-      const signals: AbortSignal[] = [this.disposeController.signal, AbortSignal.timeout(timeoutMs)];
-      if (opts?.signal) signals.push(opts.signal);
-      const combinedSignal = AbortSignal.any(signals);
-      if (!combinedSignal.aborted) {
-        try {
-          const s = await occasionSubjectBattery.run(
-            port,
-            { ownerNames: safeOwnerNames, title: safeTitle, notes: safeNotes },
-            { site: 'mod-occasions.subject', signal: combinedSignal },
-          );
-          if (s.readings.subject.outcome === 'act') subjectAttribution = s.readings.subject.choice;
-        } catch { /* fallback to deterministic */ }
-      }
-      this.assertNotDisposed();
       if (!combinedSignal.aborted) {
         try {
           const i = await occasionInterestBattery.run(
@@ -962,6 +1000,42 @@ export class OccasionStore {
     return { subjectAttribution, actionKind };
   }
 
+  private classifySignal(opts?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }): AbortSignal {
+    const rawTimeout = opts?.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs)
+      ? Math.floor(opts.timeoutMs)
+      : DEFAULT_CLASSIFY_TIMEOUT_MS;
+    const timeoutMs = Math.max(100, Math.min(60_000, rawTimeout));
+    const signals: AbortSignal[] = [this.disposeController.signal, AbortSignal.timeout(timeoutMs)];
+    if (opts?.signal) signals.push(opts.signal);
+    return AbortSignal.any(signals);
+  }
+
+  /** Whose date it is by the decision model, and by the title alone where the model isn't sure or gives no answer. */
+  private async judgeSubject(
+    port: JudgmentPort,
+    title: string,
+    notes: string,
+    signal: AbortSignal,
+  ): Promise<OccasionSubjectAttribution> {
+    const ownerNames = this.options?.getOwnerNames?.() ?? [];
+    if (!signal.aborted) {
+      const extra = this.extraSecrets();
+      try {
+        const { readings: { subject } } = await occasionSubjectBattery.run(
+          port,
+          {
+            ownerNames: ownerNames.map((n) => redactLocalText(n, extra)),
+            title: redactLocalText(title, extra),
+            notes: redactLocalText(notes, extra),
+          },
+          { site: 'mod-occasions.subject', signal },
+        );
+        if (subject.outcome === 'act') return subject.choice;
+      } catch { /* fallback to deterministic */ }
+    }
+    return inferSubjectAttribution(title, ownerNames);
+  }
+
   delete(id: string, sessionId?: string): boolean {
     this.assertNotDisposed();
     this.assertWritable(sessionId);
@@ -971,6 +1045,7 @@ export class OccasionStore {
         this.db.query('DELETE FROM mod_occasion_acks WHERE occasion_id = ?').run(id);
         this.db.query('DELETE FROM mod_occasion_dispatches WHERE occasion_id = ?').run(id);
         this.db.query('DELETE FROM mod_occasion_gifts WHERE occasion_id = ?').run(id);
+        this.db.query('DELETE FROM mod_occasion_set_subjects WHERE occasion_id = ?').run(id);
       }
       return deleted;
     });
@@ -1019,6 +1094,7 @@ export function createOccasionsModule(
         'mod_occasion_dispatches',
         'mod_occasion_gifts',
         'mod_occasion_rejudgments',
+        'mod_occasion_set_subjects',
       ]);
       disposed = false;
       generation += 1;
@@ -1108,7 +1184,9 @@ export function createOccasionsModule(
           const active = assertActive();
           const sessionId = assertOwnerSession('occasions.edit', p.sessionId);
           const { id, ...patch } = p;
-          return active.edit(id, { ...patch, ...(sessionId !== undefined ? { sessionId } : {}) });
+          const edited = await active.editClassified(id, { ...patch, ...(sessionId !== undefined ? { sessionId } : {}) });
+          assertActive();
+          return edited;
         },
       });
       ctx.registerRpc({

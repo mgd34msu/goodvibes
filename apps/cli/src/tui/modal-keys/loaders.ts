@@ -1,3 +1,4 @@
+import { readWholeList } from '@goodvibes/client-runtime';
 import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
 import type { ResourceInspectorModalKind } from '../../commands.ts';
@@ -299,8 +300,13 @@ export async function loadResourceInspector(
       };
     }
     case 'knowledge': {
-      const res = await callAutoEnableRpc<{ nodes?: Array<{ id: string; title: string; revision: number; body?: string }> }>(tui, 'mod-knowledge', 'knowledge.search', { query: '' }).catch(() => ({ nodes: [] }));
-      const list = Array.isArray(res?.nodes) ? res.nodes : [];
+      const list = await readWholeList(async (offset) => {
+        const res = await callAutoEnableRpc<{
+          nodes: Array<{ id: string; title: string; revision: number; body?: string }>;
+          total: number;
+        }>(tui, 'mod-knowledge', 'knowledge.list', { limit: 500, offset });
+        return { items: res.nodes, total: res.total };
+      }).catch(() => []);
       return {
         title: 'Knowledge Graph',
         emptyMessage: 'No knowledge nodes yet. Use /knowledge save <title> :: <body>.',

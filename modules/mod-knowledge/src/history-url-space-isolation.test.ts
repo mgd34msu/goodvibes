@@ -376,6 +376,20 @@ describe('mod-knowledge URL/title history scrubbing and untrusted bare-space iso
       expect(JSON.stringify(deviceRes)).not.toContain(bhNode.id);
       expect(JSON.stringify(deviceRes)).not.toContain(bhSubNode.id);
 
+      // The list leaves the browsing history out for the device too, in the rows, the search and the count
+      const listed = async (params: unknown): Promise<unknown> => {
+        const page = (await rpcs.get('knowledge.list')!(params)) as { nodes: Array<{ title: string }>; total: number };
+        return [page.total, ...page.nodes.map((n) => n.title).sort()];
+      };
+      expect(await listed({})).toEqual([2, 'Public Sibling', 'Public Topic']);
+      expect(await listed({ query: 'private' })).toEqual([0]);
+      expect(await listed({ query: 'example.test' })).toEqual([0]);
+      await expect(rpcs.get('knowledge.list')!({ space: 'browser-history' })).rejects.toThrow(/browser-history/);
+      callerKind = 'owner';
+      expect(await listed({ query: 'private' })).toEqual([2, 'Private Bank', 'Private Portal']);
+      expect(await listed({ query: 'example.test', offset: 1 })).toHaveLength(2);
+      callerKind = 'device';
+
       // M15: Newer paired-device node with identical title MUST NOT overtake, delete, or taint trusted owner node on consolidate()
       const ownerRule = store.upsertNode({
         space: 'default',

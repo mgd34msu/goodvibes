@@ -58,6 +58,16 @@ const MAX_BOOKMARK_TITLE_CHARS = 512;
 const MAX_BOOKMARK_NOTES_CHARS = 16_384;
 const MAX_BOOKMARK_TAGS = 32;
 const MAX_BOOKMARK_TAG_CHARS = 64;
+const MAX_BOOKMARK_LIST_ROWS = 1_000;
+
+interface BookmarkRow {
+  readonly id: string;
+  readonly url: string;
+  readonly title: string;
+  readonly notes: string | null;
+  readonly tags_json: string;
+  readonly created_at: number;
+}
 
 function safeDecodePercentRun(run: string): string {
   try {
@@ -1105,48 +1115,43 @@ export class BookmarkStore {
   }
 
   list(limit = 100): BookmarkRecord[] {
-    const clamped = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 100)));
+    return this.page('', limit).bookmarks;
+  }
+
+  search(query: string, limit = 50): BookmarkRecord[] {
+    return this.page(query, limit).bookmarks;
+  }
+
+  /** One page of the bookmarks that hold every word of the query, the last saved first, and how many there are in all. */
+  page(query: string, limit: number, offset = 0): { bookmarks: BookmarkRecord[]; total: number } {
+    const rowCount = Math.max(1, Math.min(MAX_BOOKMARK_LIST_ROWS, Math.floor(Number.isFinite(limit) ? limit : 100)));
+    const terms = foldedSearchTerms(query.slice(0, MAX_BOOKMARK_QUERY_CHARS), MAX_BOOKMARK_SEARCH_TERMS);
+    let rows: BookmarkRow[];
+    let total: number;
+    if (terms.length === 0) {
+      total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_bookmarks').get()?.c ?? 0;
+      rows = this.db.query<BookmarkRow, [number, number]>(
+        'SELECT * FROM mod_bookmarks ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?',
+      ).all(rowCount, offset);
+    } else {
+      // Compared here and not in SQL: SQLite's LOWER knows only the letters A to Z
+      const found = this.db.query<BookmarkRow, []>('SELECT * FROM mod_bookmarks ORDER BY created_at DESC, rowid DESC').all()
+        .filter((r) => holdsEveryTerm(foldSearchText([r.title, r.url, r.notes ?? '', ...parseTagsJson(r.tags_json)].join('\n')), terms));
+      total = found.length;
+      rows = found.slice(offset, offset + rowCount);
+    }
     const extraSecrets = this.extraSecrets();
-    return this.db.query<
-      { id: string; url: string; title: string; notes: string | null; tags_json: string; created_at: number },
-      [number]
-    >('SELECT * FROM mod_bookmarks ORDER BY created_at DESC LIMIT ?').all(clamped).map((r) =>
-      this.redactRecord({
+    return {
+      bookmarks: rows.map((r) => this.redactRecord({
         id: r.id,
         url: r.url,
         title: r.title,
         ...(r.notes !== null ? { notes: r.notes } : {}),
         tags: parseTagsJson(r.tags_json),
         createdAt: r.created_at,
-      }, extraSecrets),
-    );
-  }
-
-  search(query: string, limit = 50): BookmarkRecord[] {
-    const clamped = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)));
-    const extraSecrets = this.extraSecrets();
-    const terms = foldedSearchTerms(query.slice(0, MAX_BOOKMARK_QUERY_CHARS), MAX_BOOKMARK_SEARCH_TERMS);
-    if (terms.length === 0) return this.list(clamped);
-    // Compared here and not in SQL: SQLite's LOWER knows only the letters A to Z
-    const found: BookmarkRecord[] = [];
-    const rows = this.db.query<
-      { id: string; url: string; title: string; notes: string | null; tags_json: string; created_at: number },
-      []
-    >('SELECT * FROM mod_bookmarks ORDER BY created_at DESC, rowid DESC').all();
-    for (const r of rows) {
-      const tags = parseTagsJson(r.tags_json);
-      if (!holdsEveryTerm(foldSearchText([r.title, r.url, r.notes ?? '', ...tags].join('\n')), terms)) continue;
-      found.push(this.redactRecord({
-        id: r.id,
-        url: r.url,
-        title: r.title,
-        ...(r.notes !== null ? { notes: r.notes } : {}),
-        tags,
-        createdAt: r.created_at,
-      }, extraSecrets));
-      if (found.length >= clamped) break;
-    }
-    return found;
+      }, extraSecrets)),
+      total,
+    };
   }
 
   delete(id: string, sessionId?: string): boolean {
@@ -1238,12 +1243,13 @@ export function createBookmarksModule(
         riskClass: 'admin',
         description: 'List bookmarks',
         inputSchema: z.object({
-          limit: z.number().int().positive().max(200).optional(),
+          limit: z.number().int().positive().max(MAX_BOOKMARK_LIST_ROWS).optional(),
+          offset: z.number().int().nonnegative().optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
         handler: async (p) => {
           assertOwnerSession('bookmarks.list', p?.sessionId);
-          return { bookmarks: assertActive().list(p?.limit ?? 100) };
+          return assertActive().page('', p?.limit ?? 100, p?.offset);
         },
       });
       ctx.registerRpc({
@@ -1252,12 +1258,13 @@ export function createBookmarksModule(
         description: 'Search bookmarks',
         inputSchema: z.object({
           query: z.string().max(MAX_BOOKMARK_QUERY_CHARS),
-          limit: z.number().int().positive().max(200).optional(),
+          limit: z.number().int().positive().max(MAX_BOOKMARK_LIST_ROWS).optional(),
+          offset: z.number().int().nonnegative().optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           assertOwnerSession('bookmarks.search', p.sessionId);
-          return { bookmarks: assertActive().search(p.query, p.limit ?? 50) };
+          return assertActive().page(p.query, p.limit ?? 50, p.offset);
         },
       });
       ctx.registerRpc({

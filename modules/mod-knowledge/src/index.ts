@@ -3,6 +3,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   defineModule,
+  foldSearchText,
   type GoodVibesModule,
   unrefTimer,
 } from '@goodvibes/contracts';
@@ -114,6 +115,7 @@ const MAX_KNOWLEDGE_SPACE_CHARS = 128;
 const MAX_KNOWLEDGE_SLUG_CHARS = 128;
 const MAX_KNOWLEDGE_TITLE_CHARS = 512;
 const MAX_KNOWLEDGE_BODY_CHARS = 65_536;
+const MAX_KNOWLEDGE_LIST_ROWS = 1_000;
 const MAX_KNOWLEDGE_SOURCE_URI_CHARS = 2_048;
 const MAX_KNOWLEDGE_ALIAS_CHARS = 256;
 const MAX_KNOWLEDGE_TOOL_OUTPUT_CHARS = 12_000;
@@ -255,6 +257,8 @@ const WORK_PLAN_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const WORK_PLAN_MAX_FINISHED = 200;
 const MAX_SEARCH_QUERY_CHARS = 2_000;
 const MAX_SEARCH_TERMS = 24;
+/** Thai, Lao, Burmese, Khmer, Japanese and Chinese. */
+const WRITTEN_WITHOUT_SPACES_RE = /[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/;
 
 function extractBoundedSearchTerms(query: string): string[] {
   const bounded = query.length > MAX_SEARCH_QUERY_CHARS ? query.slice(0, MAX_SEARCH_QUERY_CHARS) : query;
@@ -1604,6 +1608,79 @@ export class KnowledgeGraphStore {
     return this.searchWithScores(query, space, limit, filter).map((x) => x.node);
   }
 
+  /**
+   * One page of the notes, the last changed first, and how many there are in all. With a query: the notes
+   * that hold every word of it, those with all of them in the title first. A word counts anywhere in a title
+   * ("bericht" finds "Jahresbericht"), and at the start of a word in the text.
+   */
+  listNodes(opts: {
+    readonly query?: string | undefined;
+    readonly space?: string | undefined;
+    readonly limit?: number | undefined;
+    readonly offset?: number | undefined;
+    /** How much of each text to read; all of it when left out. */
+    readonly bodyChars?: number | undefined;
+    readonly excludeBrowserHistory?: boolean | undefined;
+  } = {}): { readonly nodes: readonly KnowledgeNode[]; readonly total: number } {
+    const limit = clampKnowledgeInt(opts.limit, 100, 1, MAX_KNOWLEDGE_LIST_ROWS);
+    const offset = clampKnowledgeInt(opts.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+    const { clauses, params } = buildNodeFilterWhere('', opts);
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const terms = extractBoundedSearchTerms(opts.query ?? '');
+    let rowIds: number[];
+    let total: number;
+    if (terms.length === 0) {
+      total = this.db.query<{ c: number }, string[]>(`SELECT COUNT(*) AS c FROM mod_knowledge_nodes ${where}`).get(...params)?.c ?? 0;
+      rowIds = this.db.query<{ r: number }, (string | number)[]>(
+        `SELECT rowid AS r FROM mod_knowledge_nodes ${where} ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`,
+      ).all(...params, limit, offset).map((row) => row.r);
+    } else {
+      const words = terms.map((term) => ({ folded: foldSearchText(term), rows: this.rowsWithWordInText(term) }));
+      const byTitle: number[] = [];
+      const byText: number[] = [];
+      for (const row of this.db.query<{ r: number; title: string }, string[]>(
+        `SELECT rowid AS r, title FROM mod_knowledge_nodes ${where} ORDER BY updated_at DESC, rowid DESC`,
+      ).all(...params)) {
+        const title = foldSearchText(row.title);
+        if (words.every((word) => title.includes(word.folded))) byTitle.push(row.r);
+        else if (words.every((word) => word.rows.has(row.r) || title.includes(word.folded))) byText.push(row.r);
+      }
+      total = byTitle.length + byText.length;
+      rowIds = [...byTitle, ...byText].slice(offset, offset + limit);
+    }
+    if (rowIds.length === 0) return { nodes: [], total };
+    const body = opts.bodyChars === undefined ? 'body' : `substr(body, 1, ${clampKnowledgeInt(opts.bodyChars, 0, 0, MAX_KNOWLEDGE_BODY_CHARS)}) AS body`;
+    const rows = this.db.query<RawKnowledgeNodeRow & { readonly r: number }, [string]>(
+      `SELECT rowid AS r, id, space, slug, title, ${body}, source_uri, written_by, revision, updated_at
+       FROM mod_knowledge_nodes WHERE rowid IN (SELECT value FROM json_each(?))`,
+    ).all(JSON.stringify(rowIds));
+    const byRowId = new Map(rows.map((row) => [row.r, row]));
+    return { nodes: rowIds.flatMap((r) => byRowId.get(r) ?? []).map(rowToKnowledgeNode), total };
+  }
+
+  /** The notes that have the word in their text, through the word index. */
+  private rowsWithWordInText(term: string): ReadonlySet<number> {
+    // The index knows whole words of letters and digits: it has none for "++" and can't look inside
+    // a sentence written without spaces.
+    if (!/[\p{L}\p{N}]/u.test(term) || WRITTEN_WITHOUT_SPACES_RE.test(term)) {
+      return new Set(this.db.query<{ r: number }, [string]>(
+        'SELECT rowid AS r FROM mod_knowledge_nodes WHERE instr(body, ?) > 0',
+      ).all(term).map((row) => row.r));
+    }
+    const folded = foldSearchText(term);
+    // After a letter the word may go on; "c#" is looked up as the whole word "c"
+    const prefix = /[\p{L}\p{N}]$/u.test(term) ? '*' : '';
+    const match = [...new Set([term.toLowerCase(), folded])].map((word) => `"${word.replace(/"/g, '""')}"${prefix}`).join(' OR ');
+    const found = this.db.query<{ r: number }, [string]>(
+      'SELECT rowid AS r FROM mod_knowledge_fts WHERE mod_knowledge_fts MATCH ?',
+    ).all(match).map((row) => row.r);
+    if (/^[\p{L}\p{N}]+$/u.test(term)) return new Set(found);
+    // The index leaves symbols out, so the text itself has to show that they are there
+    return new Set(this.db.query<{ r: number; text: string }, [string]>(
+      `SELECT rowid AS r, slug || char(10) || body AS text FROM mod_knowledge_nodes WHERE rowid IN (SELECT value FROM json_each(?))`,
+    ).all(JSON.stringify(found)).filter((row) => foldSearchText(row.text).includes(folded)).map((row) => row.r));
+  }
+
   listSpaces(prefix?: string): string[] {
     if (prefix) {
       return this.db.query<{ space: string }, [string, string]>(
@@ -1788,6 +1865,7 @@ export function createKnowledgeModule(
       capabilities: [
         'knowledge.upsertNode',
         'knowledge.link',
+        'knowledge.list',
         'knowledge.search',
         'knowledge.getNode',
         'knowledge.deleteNode',
@@ -1929,6 +2007,22 @@ export function createKnowledgeModule(
         handler: async (p) => {
           assertNotDeviceBrowserHistorySpace('knowledge.packet', p.space);
           return assertActive().buildPacket(isDeviceCaller() ? { ...p, includeUntrusted: false } : p);
+        },
+      });
+      ctx.registerRpc({
+        method: 'knowledge.list',
+        riskClass: 'read',
+        description: 'List knowledge nodes page by page, or those that hold every word of a query, with the total count',
+        inputSchema: z.object({
+          query: z.string().max(MAX_KNOWLEDGE_SEARCH_QUERY_CHARS).optional(),
+          space: z.string().max(MAX_KNOWLEDGE_SPACE_CHARS).optional(),
+          limit: z.number().int().positive().max(MAX_KNOWLEDGE_LIST_ROWS).optional(),
+          offset: z.number().int().nonnegative().optional(),
+          bodyChars: z.number().int().nonnegative().max(MAX_KNOWLEDGE_BODY_CHARS).optional(),
+        }).optional(),
+        handler: async (p) => {
+          assertNotDeviceBrowserHistorySpace('knowledge.list', p?.space);
+          return assertActive().listNodes({ ...p, excludeBrowserHistory: isDeviceCaller() });
         },
       });
       ctx.registerRpc({

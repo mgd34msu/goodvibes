@@ -26,7 +26,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'tool-pack',
     description: 'Versioned knowledge nodes, vector retrieval, entity aliases, browser history ingestion, and work-plan rows',
     capabilities: [
-      'knowledge.upsertNode', 'knowledge.link', 'knowledge.search', 'knowledge.getNode', 'knowledge.deleteNode',
+      'knowledge.upsertNode', 'knowledge.link', 'knowledge.list', 'knowledge.search', 'knowledge.getNode', 'knowledge.deleteNode',
       'knowledge.graph', 'knowledge.packet', 'knowledge.aliases.add', 'knowledge.aliases.list',
       'knowledge.aliases.resolve', 'knowledge.browserHistory.discover', 'knowledge.browserHistory.ingest',
       'knowledge.workPlan.list', 'knowledge.workPlan.commit', 'knowledge.vectorStats', 'knowledge.consolidate', 'knowledge.rank',

@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, statSy
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { DriverId, FleetNodeRecord, PermissionMode } from '@goodvibes/contracts';
 import { runContained } from '@goodvibes/sandbox';
 import { emitUsageError } from './cli-args.ts';
@@ -1059,8 +1059,19 @@ export async function handleExtendedSubcommand(input: {
     if (act !== 'search' && act !== 'list') {
       return emitUsageError(`Unknown knowledge subcommand "${act}". Usage: goodvibes knowledge [search <query>|save <title> <body>|delete <id>]`, output, out, errOut);
     }
-    const q = act === 'search' ? subArgs.slice(1).join(' ') : '';
-    printVal(await ensureModuleRpc(client, 'mod-knowledge', 'knowledge.search', { query: q }, { autoEnable: false }));
+    const q = act === 'search' ? subArgs.slice(1).join(' ').trim() : '';
+    if (q) {
+      printVal(await ensureModuleRpc(client, 'mod-knowledge', 'knowledge.search', { query: q }, { autoEnable: false }));
+      return 0;
+    }
+    printVal({
+      nodes: await readWholeList(async (offset) => {
+        const page = await ensureModuleRpc<{ nodes: Array<{ id: string }>; total: number }>(
+          client, 'mod-knowledge', 'knowledge.list', { limit: 500, offset }, { autoEnable: false },
+        );
+        return { items: page.nodes, total: page.total };
+      }),
+    });
     return 0;
   }
 

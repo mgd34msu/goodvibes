@@ -3,6 +3,7 @@ import type { DnsLookupFn, ResolvedDestination } from '@goodvibes/sandbox';
 import type { CdpSessionClient } from './cdp-client.ts';
 import type { ManagedChromiumManager } from './chromium-launcher.ts';
 import type { FrameTreeNode } from './frames.ts';
+import type { OpenedTabs } from './opened-tabs.ts';
 import type { CardFieldGuard, SecretFillBatchResult, SecretFillTarget } from './secret-fill.ts';
 import type { BrowserControlSnapshot, BrowserPageControlSnapshot } from './snapshot.ts';
 import type { BrowserFetchLike, BrowserPageSession } from './url-guard.ts';
@@ -45,6 +46,8 @@ export interface BrowserControllerHost {
   readonly internalControlSelectors: Map<string, Map<string, string>>;
   /** For each page, the frame of every control that is not in the page's own documents. */
   readonly controlFrames: Map<string, Map<string, FrameAddress>>;
+  /** For each page, the tabs it opened that have not been reported yet. */
+  readonly openedTabs: Map<string, OpenedTabs>;
   readonly inFlightCdpOpens: Set<CdpSessionClient>;
   readonly rebindingBlockedHosts: Set<string>;
   readonly controlSnapshots: Map<string, BrowserPageControlSnapshot>;
@@ -88,7 +91,11 @@ export interface BrowserControllerHost {
   evaluateInIsolatedWorld(
     cdp: CdpSessionClient,
     expression: string,
-    options?: FrameAddress & { readonly knownFrameId?: string | undefined },
+    options?: FrameAddress & {
+      readonly knownFrameId?: string | undefined;
+      /** Run it as something a person did, so that Chromium lets a click open a new tab. */
+      readonly userGesture?: boolean | undefined;
+    },
   ): Promise<{
     readonly evalRes: Record<string, unknown>;
     readonly frameUrl?: string | undefined;

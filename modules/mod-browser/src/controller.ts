@@ -26,6 +26,7 @@ import {
 } from './controller-actions.ts';
 import type { BrowserControllerHost, CdpTargetEntry, FrameAddress } from './controller-host.ts';
 import { findFrameNode, type FrameTreeNode } from './frames.ts';
+import type { OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
 import {
   clearPagesImpl,
   closePageImpl,
@@ -78,6 +79,7 @@ export class BrowserController {
   private readonly pendingCloseCleanups = new Set<Promise<void>>();
   private readonly internalControlSelectors = new Map<string, Map<string, string>>();
   private readonly controlFrames = new Map<string, Map<string, FrameAddress>>();
+  private readonly openedTabs = new Map<string, OpenedTabs>();
   private readonly inFlightCdpOpens = new Set<CdpSessionClient>();
   private readonly rebindingBlockedHosts = new Set<string>();
   private clearGen = 0;
@@ -297,7 +299,10 @@ export class BrowserController {
   private async evaluateInIsolatedWorld(
     cdp: CdpSessionClient,
     expression: string,
-    options?: FrameAddress & { readonly knownFrameId?: string | undefined },
+    options?: FrameAddress & {
+      readonly knownFrameId?: string | undefined;
+      readonly userGesture?: boolean | undefined;
+    },
   ): Promise<{
     readonly evalRes: Record<string, unknown>;
     readonly frameUrl?: string | undefined;
@@ -339,6 +344,7 @@ export class BrowserController {
       {
         expression,
         returnByValue: true,
+        ...(options?.userGesture ? { userGesture: true } : {}),
         ...(contextId !== undefined ? { contextId } : {}),
       },
       options?.cdpSessionId,
@@ -634,6 +640,7 @@ export class BrowserController {
       pendingCloseCleanups: this.pendingCloseCleanups,
       internalControlSelectors: this.internalControlSelectors,
       controlFrames: this.controlFrames,
+      openedTabs: this.openedTabs,
       inFlightCdpOpens: this.inFlightCdpOpens,
       rebindingBlockedHosts: this.rebindingBlockedHosts,
       controlSnapshots: this.controlSnapshots,
@@ -797,8 +804,14 @@ export class BrowserController {
   async actRef(
     pageId: string,
     input: BrowserRefActionInput,
-  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined }> {
-    return this.actRefInternal(pageId, input, undefined, undefined);
+  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined } & OpenedTabsReport> {
+    const result = await this.actRefInternal(pageId, input, undefined, undefined);
+    return { ...result, ...(await this.takeOpenedTabs(pageId)) };
+  }
+
+  /** The tabs this page opened since the last call. Each is a page of the same session, with the same checks. */
+  async takeOpenedTabs(pageId: string): Promise<OpenedTabsReport> {
+    return this.openedTabs.get(pageId)?.take() ?? {};
   }
 
   private async actRefInternal(
@@ -838,8 +851,9 @@ export class BrowserController {
     pageId: string,
     selector: string,
     options?: { readonly confirmed?: boolean | undefined },
-  ): Promise<{ readonly ok: boolean; readonly selector: string }> {
-    return this.clickInternal(pageId, selector, { confirmed: options?.confirmed });
+  ): Promise<{ readonly ok: boolean; readonly selector: string } & OpenedTabsReport> {
+    const result = await this.clickInternal(pageId, selector, { confirmed: options?.confirmed });
+    return { ...result, ...(await this.takeOpenedTabs(pageId)) };
   }
 
   private async clickInternal(

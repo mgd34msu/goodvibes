@@ -946,7 +946,10 @@ export async function clickInternalImpl(
           return 'ok';
         })()`
       : `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(selector)}); if (!el) return false;${toctouClickGuard} el.click(); return 'ok'; })()`;
-    const { evalRes: res, frameUrl: authoritativeClickUrl } = await host.evaluateInIsolatedWorld(cdp, expr, options?.frame);
+    const { evalRes: res, frameUrl: authoritativeClickUrl } = await host.evaluateInIsolatedWorld(cdp, expr, {
+      ...options?.frame,
+      userGesture: true,
+    });
     if (res['exceptionDetails']) {
       throw new Error(`Refused browser click on "${publicSelector}": click evaluation failed.`);
     }

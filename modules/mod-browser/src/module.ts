@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { BrowserController } from './controller.ts';
+import { describeOpenedTabs } from './opened-tabs.ts';
 import {
   validateExpectedSite,
   type BrowserRefActionInput,
@@ -448,7 +449,7 @@ export function createBrowserModule(
           const lines = snap.controls.map((c) => `${c.ref} [${c.role}${c.submits ? ',submit' : ''}${c.sensitive ? ',sensitive' : ''}] ${c.name || c.selector}${c.frame ? ` (in the frame from ${c.frame})` : ''}`);
           const text = resolved.ctrl.isSecretContained(p.pageId) ? '[REDACTED_LIVE_SECRET_PAGE]' : snap.textExcerpt.trim();
           return {
-            output: `# ${snap.title}\nURL: ${snap.url}\n\nControls (${snap.controls.length}):\n${lines.join('\n') || '(none)'}\n\nText:\n${text || '(none)'}`,
+            output: `# ${snap.title}\nURL: ${snap.url}\n\nControls (${snap.controls.length}):\n${lines.join('\n') || '(none)'}\n\nText:\n${text || '(none)'}${describeOpenedTabs(await resolved.ctrl.takeOpenedTabs(p.pageId))}`,
             detail: `${snap.controls.length} controls`,
           };
         },
@@ -477,7 +478,7 @@ export function createBrowserModule(
           const p = input as { pageId: string } & BrowserRefActionInput;
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
           const res = await resolved.ctrl.actRef(p.pageId, p);
-          return { output: `Performed ${res.action} on ${res.ref}` };
+          return { output: `Performed ${res.action} on ${res.ref}${describeOpenedTabs(res)}` };
         },
       });
       ctx.registerTool?.({
@@ -495,8 +496,8 @@ export function createBrowserModule(
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string; selector: string };
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
-          await resolved.ctrl.click(p.pageId, p.selector);
-          return { output: `Clicked ${p.selector} on ${p.pageId}` };
+          const res = await resolved.ctrl.click(p.pageId, p.selector);
+          return { output: `Clicked ${p.selector} on ${p.pageId}${describeOpenedTabs(res)}` };
         },
       });
       ctx.registerTool?.({

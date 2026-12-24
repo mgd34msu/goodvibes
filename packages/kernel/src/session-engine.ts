@@ -1804,8 +1804,21 @@ export class SessionEngine {
       overrides?.turnInputParty?.party === 'other'
         ? overrides.turnInputParty
         : input.turnInputParty ?? overrides?.turnInputParty;
+    const rawAutonomy = overrides?.autonomyLevel
+      ?? (overrides?.permissionMode ? permissionModeToAutonomyLevel(overrides.permissionMode) : this.sink.getAutonomyLevel());
+    const effectiveAutonomy = this.policy.clampAutonomyLevel(rawAutonomy);
+    const useAutonomousHigh = mode === 'jev-decides' && effectiveAutonomy === 'high';
+    const ownerPresent = effectiveParty?.party !== 'other' && (!input.autonomous || input.interactiveOwnerPresent === true);
+    const selfDriving = ownerPresent && (mode === 'just-vibes' || useAutonomousHigh);
+    // `high`, `max` and `yolo` approve network use, so having read outside content never takes it away.
+    const keepsNetwork = selfDriving || (ownerPresent && mode === 'yolo');
+    const networkFor = (isolateNetwork: boolean | undefined) =>
+      keepsNetwork
+        ? { isolateNetwork: false, allowNetworkOnce: true }
+        : isolateNetwork !== undefined ? { isolateNetwork } : {};
     const policyReq = {
       sessionId: input.sessionId,
+      ...(selfDriving ? { selfDriving: true } : {}),
       workspaceRoot: input.workspaceRoot,
       toolName: input.toolName,
       riskClass: input.riskClass,
@@ -1861,17 +1874,13 @@ export class SessionEngine {
         scope: 'once',
         reason: decision.reason,
         ...hookExtras,
-        ...(decision.isolateNetwork !== undefined ? { isolateNetwork: decision.isolateNetwork } : {}),
+        ...networkFor(decision.isolateNetwork),
       };
     }
 
     // When Autonomy Slider is on `high` (self-driving, ONLY while active effective mode is `jev-decides` —
     // never overriding `ask` mode or a per-session `permissionMode: 'ask'` override) or session is autonomous/unattended,
     // consult `resolveAutonomousAction` (respecting hard boundaries, credential withholding, and drift).
-    const rawAutonomy = overrides?.autonomyLevel
-      ?? (overrides?.permissionMode ? permissionModeToAutonomyLevel(overrides.permissionMode) : this.sink.getAutonomyLevel());
-    const effectiveAutonomy = this.policy.clampAutonomyLevel(rawAutonomy);
-    const useAutonomousHigh = mode === 'jev-decides' && effectiveAutonomy === 'high';
     let effectiveDecisionId = decision.decisionId;
     if (input.autonomous || useAutonomousHigh) {
       const profile = input.autonomous ? 'unattended-strict' : 'autonomous';
@@ -1912,13 +1921,12 @@ export class SessionEngine {
       }
       if (resolved.kind === 'act') {
         this.markTurnExecutedTool(input.sessionId, input.turnId);
-        const effectiveIsolate = resolved.isolateNetwork ?? decision.isolateNetwork;
         return {
           allowed: true,
           scope: 'once',
           reason: resolved.reason,
           ...hookExtras,
-          ...(effectiveIsolate !== undefined ? { isolateNetwork: effectiveIsolate } : {}),
+          ...networkFor(resolved.isolateNetwork ?? decision.isolateNetwork),
         };
       }
       if (resolved.kind === 'revise') {
@@ -1951,7 +1959,8 @@ export class SessionEngine {
     }
     const extraSecrets = this.secretValuesProvider?.();
     const needsNetworkReview =
-      (input.riskClass === 'exec' || input.riskClass === 'network' || Boolean(effectiveCommand))
+      !keepsNetwork
+      && (input.riskClass === 'exec' || input.riskClass === 'network' || Boolean(effectiveCommand))
       && (decision.isolateNetwork === true || decision.networkIsolatedByExposure === true || this.policy.exposure.isExposed(input.sessionId));
     const sess = this.sink.getSession(input.sessionId);
     const canIsolate = input.canIsolateNetwork ?? (sess?.driverId === 'native' && input.sandboxed === true);
@@ -2138,8 +2147,8 @@ export class SessionEngine {
       ...hookExtras,
       ...(grantedNetworkOnce
         ? { isolateNetwork: false, allowNetworkOnce: true }
-        : decision.isolateNetwork !== undefined
-          ? { isolateNetwork: decision.isolateNetwork }
+        : outcome.approved
+          ? networkFor(decision.isolateNetwork)
           : {}),
       ...(outcome.ownerApproval !== undefined ? { ownerApproval: outcome.ownerApproval } : {}),
     };

@@ -33,6 +33,8 @@ export interface PolicyRequest {
   readonly goodvibesHomes?: readonly string[] | undefined;
   readonly sandboxed?: boolean | undefined;
   readonly mode: PermissionMode;
+  /** True for a session turn at `high` or `max` autonomy with the owner present; see `sendsOutward`. */
+  readonly selfDriving?: boolean | undefined;
   readonly battery?: PolicyBatteryKind | undefined;
   readonly signal?: AbortSignal | undefined;
   /** Outgoing payload fields for per-field semantic content-taint checking when a session is exposed. */

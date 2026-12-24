@@ -102,6 +102,41 @@ export interface PolicyGateEvalContext {
   ) => CompiledPolicyPackRule | undefined;
 }
 
+/** Network tools that only read: they send nothing but the lookup itself. */
+const LOOKUP_TOOLS: ReadonlySet<string> = new Set([
+  'fetch',
+  'web_search',
+  'browser_open',
+  'ha_list_states',
+  'gitlab_mrs',
+  'forgejo_prs',
+  'bitbucket_prs',
+  'bitbucket_issues',
+  'azdo_prs',
+  'azdo_work_items',
+  'linear_issues',
+  'jira_issues',
+]);
+
+/**
+ * Whether an action could send out text the session read outside. At `high` and `max` only these are held by the
+ * exposure rule; workspace writes, commands and lookups are what those levels approve.
+ */
+function sendsOutward(
+  req: PolicyRequest,
+  riskClass: PolicyRequest['riskClass'],
+  rawCommands: readonly string[],
+): boolean {
+  if (req.turnInputParty?.party === 'other' || req.battery === 'memory-promotion') return true;
+  if (riskClass === 'admin' || req.toolName.startsWith('mcp_')) return true;
+  if (rawCommands.length > 0) {
+    return rawCommands.some((command) =>
+      inspectShellSendRecipients(command, req.workspaceRoot).recipients
+        .some((r) => r.kind === 'email' || r.kind === 'messaging-api'));
+  }
+  return riskClass === 'network' && !LOOKUP_TOOLS.has(req.toolName);
+}
+
 /** Check whether a shell command violates built-in or owner never-run safety rails (used by both tool policy and command hooks). */
 export function checkNeverRunWithPatterns(
   customNeverRun: readonly CompiledNeverRunPattern[],
@@ -765,10 +800,12 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
   // requires confirmation on write/exec/network/admin UNLESS per-field `outgoingFields` are
   // supplied and verified clean (either by a valid single-use payload-bound `ownerApproval` or
   // by `findContentTaint` proving zero derivation from retained untrusted sources).
+  // At `high` and `max` this holds only what sends something outward.
   if (
     req.mode !== 'yolo'
     && ctx.exposure.isExposed(req.sessionId)
     && (effectiveRiskClass === 'write' || effectiveRiskClass === 'exec' || effectiveRiskClass === 'network' || effectiveRiskClass === 'admin')
+    && (req.selfDriving !== true || sendsOutward(req, effectiveRiskClass, allRawCommands))
   ) {
     const exposures = ctx.exposure.get(req.sessionId);
     // Every recorded untrusted exposure MUST have retained text in `taintLedger` AND neither

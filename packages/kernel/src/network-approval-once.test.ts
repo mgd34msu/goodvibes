@@ -92,6 +92,30 @@ describe('One-shot network approval on exposed sessions', () => {
       expect(outcome2.allowNetworkOnce).toBeUndefined();
       expect(outcome2.isolateNetwork).not.toBe(false);
 
+      // 3. At max, the same session writes, fetches and runs commands with the network and nobody is asked
+      engine.setPermissionMode('just-vibes', 'max');
+      const calls = [
+        { toolName: 'exec', riskClass: 'exec', command: 'curl https://registry.npmjs.org/goodvibes' },
+        { toolName: 'write', riskClass: 'write', targetPaths: [join(dir, 'a.ts')] },
+        { toolName: 'fetch', riskClass: 'network', rawInput: { url: 'https://example.com/docs/next' } },
+      ] as const;
+      for (const [i, call] of calls.entries()) {
+        const res = await engine.gateToolAction({
+          sessionId: sess.id, turnId: 'turn-3', callId: `max-${i}`, summary: call.toolName, workspaceRoot: dir, sandboxed: true, ...call,
+        });
+        expect(res).toMatchObject({ allowed: true, isolateNetwork: false });
+      }
+      expect(requested.length).toBe(2);
+
+      // 4. At high the decision model decides, and having read a page changes neither that nor the network
+      engine.setPermissionMode('jev-decides', 'high');
+      policy.setJevEvaluator({ evaluate: async () => ({ verdict: 'allow', reason: 'bounded', isolateNetwork: true }) });
+      const high = await engine.gateToolAction({
+        sessionId: sess.id, turnId: 'turn-4', callId: 'high', summary: 'curl', workspaceRoot: dir, sandboxed: true, ...calls[0],
+      });
+      expect(high).toMatchObject({ allowed: true, isolateNetwork: false });
+      expect(requested.length).toBe(2);
+
       unsub();
     } finally {
       engine.dispose();

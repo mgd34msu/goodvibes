@@ -8,7 +8,7 @@ import { ChannelManager } from '@goodvibes/mod-channels';
 import { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import { startDaemon } from './server.ts';
 
-function createEchoDriver(replyPrefix: string): AgentDriver {
+function createEchoDriver(replyPrefix: string, startedModes: Array<string | undefined> = []): AgentDriver {
   const capabilities = {
     streaming: true,
     tools: false,
@@ -31,6 +31,7 @@ function createEchoDriver(replyPrefix: string): AgentDriver {
       };
     },
     async startSession(opts) {
+      startedModes.push(opts.permissionMode);
       return {
         driverId: 'native',
         sessionId: opts.sessionId,
@@ -65,12 +66,13 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
     mkdirSync(projBDir, { recursive: true });
 
     const secretReplyValue = 'gv_channel_reply_secret_123456';
+    const startedModes: Array<string | undefined> = [];
     const daemon = await startDaemon({
       host: '127.0.0.1',
       port: 0,
       dataDir: dir,
       writeDiscoveryFile: false,
-      customDrivers: [createEchoDriver(`Assistant answer (${secretReplyValue})`)],
+      customDrivers: [createEchoDriver(`Assistant answer (${secretReplyValue})`, startedModes)],
       managedPolicy: null,
     });
 
@@ -186,6 +188,10 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
       const newSessionsAfter2 = daemon.sink.listSessions().filter((s) => !sessBefore.has(s.id));
       expect(newSessionsAfter2.length).toBe(1);
       expect(newSessionsAfter2[0]!.id).toBe(boundSession.id);
+
+      // Both ran at the user's level (High here) in one program, and marked nothing as read from outside
+      expect(startedModes).toEqual(['jev-decides']);
+      expect(daemon.sink.listExposures()).toEqual([]);
     } finally {
       ChannelManager.prototype.send = origSend;
       await daemon.stop();

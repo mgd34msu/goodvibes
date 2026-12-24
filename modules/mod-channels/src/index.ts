@@ -75,6 +75,8 @@ export interface ChannelInboundMessage {
   readonly sender: string;
   readonly content: string;
   readonly sessionId?: string | undefined;
+  /** Written by an account that is not added on Telegram, and let through from the review by the user. */
+  readonly fromReview?: true | undefined;
   readonly receivedAt: number;
 }
 
@@ -914,6 +916,7 @@ export class ChannelManager {
     readonly content: string;
     readonly sessionId?: string | undefined;
     readonly externalMessageId?: string | undefined;
+    readonly fromReview?: true | undefined;
   }): ChannelInboundMessage {
     const profile = this.getRawProfile(input.channelId);
     if (!profile) throw new Error(`Unknown channel profile: ${input.channelId}`);
@@ -951,7 +954,8 @@ export class ChannelManager {
       this.db.query(
         'DELETE FROM mod_channel_messages WHERE id NOT IN (SELECT id FROM mod_channel_messages ORDER BY received_at DESC LIMIT ?)',
       ).run(MAX_RETAINED_CHANNEL_MESSAGES);
-      if (normalizedSessionId && this.isVerifiedSession(normalizedSessionId)) {
+      // The user's own words mark nothing; only a message from the review is text from outside.
+      if (input.fromReview && normalizedSessionId && this.isVerifiedSession(normalizedSessionId)) {
         this.exposure?.record(normalizedSessionId, `channel:${profile.kind}`, `${profile.id}:${sender}`);
         this.options?.taintLedger?.recordRead(normalizedSessionId, `channel:${profile.kind}`, `${profile.id}:${sender}`, `${sender}\n${content}`);
       }
@@ -961,6 +965,7 @@ export class ChannelManager {
         sender,
         content,
         ...(normalizedSessionId !== undefined ? { sessionId: normalizedSessionId } : {}),
+        ...(input.fromReview ? { fromReview: true as const } : {}),
         receivedAt,
       };
       this.invokeCallbackSafely(this.options?.onInboundMessage, record);
@@ -1284,6 +1289,7 @@ export class ChannelManager {
         content: review.content,
         ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
         externalMessageId: `delegated_${review.id}`,
+        fromReview: true,
       });
       return { review, dispatched };
     }

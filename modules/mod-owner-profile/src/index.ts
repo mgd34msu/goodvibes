@@ -519,8 +519,12 @@ export class OwnerProfileStore {
     return this.options?.getExtraSecrets?.();
   }
 
+  /**
+   * Change the given fields only: a field left out keeps its stored value, an empty one is cleared.
+   * The name is needed for the first save.
+   */
   update(input: {
-    readonly displayName: string;
+    readonly displayName?: string | undefined;
     readonly email?: string | undefined;
     readonly phone?: string | undefined;
     readonly timezone?: string | undefined;
@@ -529,12 +533,17 @@ export class OwnerProfileStore {
   }): OwnerProfile {
     this.assertWritable(input.sessionId);
     const extra = this.extraSecrets();
-    const displayName = redactLocalText(input.displayName.trim(), extra);
+    const stored = this.get();
+    const field = (value: string | undefined, kept: string | undefined): string | undefined =>
+      value === undefined ? kept : (redactLocalText(value.trim(), extra) || undefined);
+    const displayName = field(input.displayName, stored?.displayName);
     if (!displayName) throw new Error('displayName cannot be empty');
-    const email = input.email?.trim() ? redactLocalText(input.email.trim(), extra) : undefined;
-    const phone = input.phone?.trim() ? redactLocalText(input.phone.trim(), extra) : undefined;
-    const timezone = input.timezone?.trim() ? redactLocalText(input.timezone.trim(), extra) : undefined;
-    const aliases = [...new Set((input.aliases ?? []).map((a) => redactLocalText(a.trim(), extra)).filter(Boolean))];
+    const email = field(input.email, stored?.email);
+    const phone = field(input.phone, stored?.phone);
+    const timezone = field(input.timezone, stored?.timezone);
+    const aliases = input.aliases === undefined
+      ? [...(stored?.aliases ?? [])]
+      : [...new Set(input.aliases.map((a) => redactLocalText(a.trim(), extra)).filter(Boolean))];
     const updatedAt = Date.now();
     this.db.query(`
       INSERT INTO mod_owner_profile (id, display_name, email, phone, timezone, aliases_json, updated_at)
@@ -909,9 +918,9 @@ export function createOwnerProfileModule(
       ctx.registerRpc({
         method: 'owner.update',
         riskClass: 'admin',
-        description: 'Update owner profile',
+        description: 'Change the given owner profile fields; fields left out keep their stored value',
         inputSchema: z.object({
-          displayName: z.string().trim().min(1),
+          displayName: z.string().trim().min(1).optional(),
           email: z.string().optional(),
           phone: z.string().optional(),
           timezone: z.string().optional(),

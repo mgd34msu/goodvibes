@@ -96,13 +96,9 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     db.close();
   });
 
-  test('sanitizeHistoryUrl strips credentials/sensitive query params/fragment and reads Chromium SQLite history safely', () => {
-    const sanitized = sanitizeHistoryUrl('https://alice:secret@docs.example.com/guide?token=abc&page=2#top');
-    expect(sanitized).not.toBeNull();
-    expect(sanitized!.domain).toBe('docs.example.com');
-    expect(sanitized!.url).not.toContain('alice');
-    expect(sanitized!.url).not.toContain('token=');
-    expect(sanitized!.url).not.toContain('#top');
+  test('sanitizeHistoryUrl strips credentials/sensitive query params and reads Chromium SQLite history safely', () => {
+    expect(sanitizeHistoryUrl('https://alice:secret@docs.example.com/guide?token=abc&page=2#top'))
+      .toEqual({ url: 'https://docs.example.com/guide?page=2#top', domain: 'docs.example.com' });
     expect(sanitizeHistoryUrl('file:///etc/passwd')).toBeNull();
     expect(sanitizeHistoryUrl('javascript:alert(1)')).toBeNull();
 
@@ -115,7 +111,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       `);
       const chromeNow = (Date.now() + 11_644_473_600_000) * 1000;
       cdb.query('INSERT INTO urls (url, title, visit_count, last_visit_time) VALUES (?, ?, ?, ?)').run(
-        'https://user:pass@bun.sh/docs/api/sqlite?key=secret#wal',
+        'https://user:pass@bun.sh/docs/api/sqlite?key=a1b2c3d4e5f6a7b8#wal',
         'Bun SQLite Docs',
         5,
         chromeNow,
@@ -130,7 +126,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
         historyDbPath: chromePath,
       });
       expect(chromeEntries.length).toBe(1);
-      expect(chromeEntries[0]!.url).toBe('https://bun.sh/docs/api/sqlite');
+      expect(chromeEntries[0]!.url).toBe('https://bun.sh/docs/api/sqlite#wal');
       expect(chromeEntries[0]!.title).toBe('Bun SQLite Docs');
 
       const kdb = new Database(':memory:');

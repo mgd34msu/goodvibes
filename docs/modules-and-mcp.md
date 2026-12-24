@@ -30,7 +30,7 @@ GoodVibes v4.3.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | `mod-knowledge` | `@goodvibes/mod-knowledge` | Structured knowledge graphs, wiki notes, and semantic retrieval |
 | `mod-skills` | `@goodvibes/mod-skills` | Workspace & user `SKILL.md` discovery and invocation |
 | `mod-templates` | `@goodvibes/mod-templates` | Reusable parameterized prompt templates (global and per-project) |
-| `mod-bookmarks` | `@goodvibes/mod-bookmarks` | Saved transcript blocks and redacted snippet bookmarks |
+| `mod-bookmarks` | `@goodvibes/mod-bookmarks` | Saved web links with notes and tags; agents see the links without sign-in data |
 | `mod-owner-profile` | `@goodvibes/mod-owner-profile` | Owner preferences & profile context (stripped on `export` redaction) |
 
 ### Automation, Browser & Scheduling (5)

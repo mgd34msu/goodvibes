@@ -436,6 +436,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'knowledge.getNode': SCOPED_READ_FORBIDDEN,
   'knowledge.graph': SCOPED_READ_FORBIDDEN,
   'knowledge.link': SCOPED_WRITE_FORBIDDEN,
+  'knowledge.list': SCOPED_READ_FORBIDDEN,
   'knowledge.packet': SCOPED_READ_FORBIDDEN,
   'knowledge.rank': SCOPED_READ_FORBIDDEN,
   'knowledge.search': SCOPED_READ_FORBIDDEN,

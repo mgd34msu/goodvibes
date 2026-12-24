@@ -3,6 +3,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   defineModule,
+  foldSearchText,
   type GoodVibesModule,
   unrefTimer,
 } from '@goodvibes/contracts';
@@ -114,6 +115,7 @@ const MAX_KNOWLEDGE_SPACE_CHARS = 128;
 const MAX_KNOWLEDGE_SLUG_CHARS = 128;
 const MAX_KNOWLEDGE_TITLE_CHARS = 512;
 const MAX_KNOWLEDGE_BODY_CHARS = 65_536;
+const MAX_KNOWLEDGE_LIST_ROWS = 1_000;
 const MAX_KNOWLEDGE_SOURCE_URI_CHARS = 2_048;
 const MAX_KNOWLEDGE_ALIAS_CHARS = 256;
 const MAX_KNOWLEDGE_TOOL_OUTPUT_CHARS = 12_000;
@@ -241,6 +243,19 @@ function toSlug(value: string): string {
   return `node-${hash}`;
 }
 
+/** What makes two titles the same: letters and symbols count, capitals and the amount of space do not. */
+function titleKey(title: string): string {
+  return title.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/** The text of two notes in one. A note has room for one source, so the source of the second is written under its text. */
+function combinedText(kept: KnowledgeNode, second: KnowledgeNode): string {
+  const added = kept.body.includes(second.body) ? '' : second.body;
+  const text = added ? `${kept.body}\n\n---\n${added}` : kept.body;
+  const source = second.sourceUri;
+  return !source || source === kept.sourceUri || (added || kept.body).split(/\s+/).includes(source) ? text : `${text}\n\nSource: ${source}`;
+}
+
 function normalizeAlias(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
@@ -250,6 +265,8 @@ const WORK_PLAN_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const WORK_PLAN_MAX_FINISHED = 200;
 const MAX_SEARCH_QUERY_CHARS = 2_000;
 const MAX_SEARCH_TERMS = 24;
+/** Thai, Lao, Burmese, Khmer, Japanese and Chinese. */
+const WRITTEN_WITHOUT_SPACES_RE = /[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/;
 
 function extractBoundedSearchTerms(query: string): string[] {
   const bounded = query.length > MAX_SEARCH_QUERY_CHARS ? query.slice(0, MAX_SEARCH_QUERY_CHARS) : query;
@@ -455,6 +472,25 @@ export class KnowledgeGraphStore {
     return this.provider;
   }
 
+  /**
+   * The slug of the note with this title: the one it is stored under, else a free one. Different titles
+   * can shorten to the same slug ("C++" and "C#" both to "c"), and then the later one gets a slug of its own.
+   */
+  private slugForTitle(space: string, title: string, slugSource: string): string {
+    const key = titleKey(title);
+    const short = toSlug(slugSource).slice(0, MAX_KNOWLEDGE_SLUG_CHARS);
+    const own = `${short.slice(0, MAX_KNOWLEDGE_SLUG_CHARS - 13)}-${createHash('sha256').update(key).digest('hex').slice(0, 12)}`;
+    const titleAt = (slug: string): string | undefined => {
+      const stored = this.db.query<{ title: string }, [string, string]>(
+        'SELECT title FROM mod_knowledge_nodes WHERE space = ? AND slug = ?',
+      ).get(space, slug)?.title;
+      return stored === undefined ? undefined : titleKey(stored);
+    };
+    if (titleAt(own) === key) return own;
+    const holder = titleAt(short);
+    return holder === undefined || holder === key ? short : own;
+  }
+
   upsertNode(input: {
     readonly space?: string | undefined;
     readonly slug?: string | undefined;
@@ -466,11 +502,9 @@ export class KnowledgeGraphStore {
     const space = (input.space?.trim() || 'default').slice(0, MAX_KNOWLEDGE_SPACE_CHARS);
     const extraSecrets = this.getExtraSecrets?.();
     const title = redactLocalText(input.title.trim(), extraSecrets).slice(0, MAX_KNOWLEDGE_TITLE_CHARS);
-    const slug = toSlug(
-      input.slug !== undefined
-        ? redactLocalText(input.slug, extraSecrets).slice(0, MAX_KNOWLEDGE_SLUG_CHARS)
-        : title,
-    ).slice(0, MAX_KNOWLEDGE_SLUG_CHARS);
+    const slug = input.slug !== undefined
+      ? toSlug(redactLocalText(input.slug, extraSecrets).slice(0, MAX_KNOWLEDGE_SLUG_CHARS)).slice(0, MAX_KNOWLEDGE_SLUG_CHARS)
+      : this.slugForTitle(space, title, title);
     const body = redactLocalText(input.body, extraSecrets).slice(0, MAX_KNOWLEDGE_BODY_CHARS);
     const safeSourceUri = input.sourceUri !== undefined
       ? redactLocalText(input.sourceUri.trim(), extraSecrets).slice(0, MAX_KNOWLEDGE_SOURCE_URI_CHARS)
@@ -1028,11 +1062,10 @@ export class KnowledgeGraphStore {
 
     // 2. Exact normalized title/slug match
     const candidates = this.search(input.name, space, 12);
-    for (const c of candidates) {
-      if (normalizeAlias(c.title) === norm || normalizeAlias(c.slug) === norm) {
-        return { resolved: true, via: 'exact-title', node: c, confidence: 1 };
-      }
-    }
+    const wanted = titleKey(input.name);
+    const exact = candidates.find((c) => titleKey(c.title) === wanted)
+      ?? candidates.find((c) => normalizeAlias(c.title) === norm || normalizeAlias(c.slug) === norm);
+    if (exact) return { resolved: true, via: 'exact-title', node: exact, confidence: 1 };
 
     // 3. System One `entityAliasBattery` resolution against top shortlist under a shared total deadline
     if (input.judgmentPort) {
@@ -1115,10 +1148,11 @@ export class KnowledgeGraphStore {
       const body = top
         .map((it) => `- ${it.title} (${it.url}) — ${it.visitCount} visit(s), ${it.source}/${it.browser}`)
         .join('\n');
+      const title = `Browser History: ${domain}`;
       const node = this.upsertNode({
         space: safeSpace,
-        slug: `domain-${domain}`,
-        title: `Browser History: ${domain}`,
+        slug: this.slugForTitle(safeSpace, title, `domain-${domain}`),
+        title,
         body,
         sourceUri: top[0]?.url,
       });
@@ -1582,6 +1616,79 @@ export class KnowledgeGraphStore {
     return this.searchWithScores(query, space, limit, filter).map((x) => x.node);
   }
 
+  /**
+   * One page of the notes, the last changed first, and how many there are in all. With a query: the notes
+   * that hold every word of it, those with all of them in the title first. A word counts anywhere in a title
+   * ("bericht" finds "Jahresbericht"), and at the start of a word in the text.
+   */
+  listNodes(opts: {
+    readonly query?: string | undefined;
+    readonly space?: string | undefined;
+    readonly limit?: number | undefined;
+    readonly offset?: number | undefined;
+    /** How much of each text to read; all of it when left out. */
+    readonly bodyChars?: number | undefined;
+    readonly excludeBrowserHistory?: boolean | undefined;
+  } = {}): { readonly nodes: readonly KnowledgeNode[]; readonly total: number } {
+    const limit = clampKnowledgeInt(opts.limit, 100, 1, MAX_KNOWLEDGE_LIST_ROWS);
+    const offset = clampKnowledgeInt(opts.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+    const { clauses, params } = buildNodeFilterWhere('', opts);
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const terms = extractBoundedSearchTerms(opts.query ?? '');
+    let rowIds: number[];
+    let total: number;
+    if (terms.length === 0) {
+      total = this.db.query<{ c: number }, string[]>(`SELECT COUNT(*) AS c FROM mod_knowledge_nodes ${where}`).get(...params)?.c ?? 0;
+      rowIds = this.db.query<{ r: number }, (string | number)[]>(
+        `SELECT rowid AS r FROM mod_knowledge_nodes ${where} ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`,
+      ).all(...params, limit, offset).map((row) => row.r);
+    } else {
+      const words = terms.map((term) => ({ folded: foldSearchText(term), rows: this.rowsWithWordInText(term) }));
+      const byTitle: number[] = [];
+      const byText: number[] = [];
+      for (const row of this.db.query<{ r: number; title: string }, string[]>(
+        `SELECT rowid AS r, title FROM mod_knowledge_nodes ${where} ORDER BY updated_at DESC, rowid DESC`,
+      ).all(...params)) {
+        const title = foldSearchText(row.title);
+        if (words.every((word) => title.includes(word.folded))) byTitle.push(row.r);
+        else if (words.every((word) => word.rows.has(row.r) || title.includes(word.folded))) byText.push(row.r);
+      }
+      total = byTitle.length + byText.length;
+      rowIds = [...byTitle, ...byText].slice(offset, offset + limit);
+    }
+    if (rowIds.length === 0) return { nodes: [], total };
+    const body = opts.bodyChars === undefined ? 'body' : `substr(body, 1, ${clampKnowledgeInt(opts.bodyChars, 0, 0, MAX_KNOWLEDGE_BODY_CHARS)}) AS body`;
+    const rows = this.db.query<RawKnowledgeNodeRow & { readonly r: number }, [string]>(
+      `SELECT rowid AS r, id, space, slug, title, ${body}, source_uri, written_by, revision, updated_at
+       FROM mod_knowledge_nodes WHERE rowid IN (SELECT value FROM json_each(?))`,
+    ).all(JSON.stringify(rowIds));
+    const byRowId = new Map(rows.map((row) => [row.r, row]));
+    return { nodes: rowIds.flatMap((r) => byRowId.get(r) ?? []).map(rowToKnowledgeNode), total };
+  }
+
+  /** The notes that have the word in their text, through the word index. */
+  private rowsWithWordInText(term: string): ReadonlySet<number> {
+    // The index knows whole words of letters and digits: it has none for "++" and can't look inside
+    // a sentence written without spaces.
+    if (!/[\p{L}\p{N}]/u.test(term) || WRITTEN_WITHOUT_SPACES_RE.test(term)) {
+      return new Set(this.db.query<{ r: number }, [string]>(
+        'SELECT rowid AS r FROM mod_knowledge_nodes WHERE instr(body, ?) > 0',
+      ).all(term).map((row) => row.r));
+    }
+    const folded = foldSearchText(term);
+    // After a letter the word may go on; "c#" is looked up as the whole word "c"
+    const prefix = /[\p{L}\p{N}]$/u.test(term) ? '*' : '';
+    const match = [...new Set([term.toLowerCase(), folded])].map((word) => `"${word.replace(/"/g, '""')}"${prefix}`).join(' OR ');
+    const found = this.db.query<{ r: number }, [string]>(
+      'SELECT rowid AS r FROM mod_knowledge_fts WHERE mod_knowledge_fts MATCH ?',
+    ).all(match).map((row) => row.r);
+    if (/^[\p{L}\p{N}]+$/u.test(term)) return new Set(found);
+    // The index leaves symbols out, so the text itself has to show that they are there
+    return new Set(this.db.query<{ r: number; text: string }, [string]>(
+      `SELECT rowid AS r, slug || char(10) || body AS text FROM mod_knowledge_nodes WHERE rowid IN (SELECT value FROM json_each(?))`,
+    ).all(JSON.stringify(found)).filter((row) => foldSearchText(row.text).includes(folded)).map((row) => row.r));
+  }
+
   listSpaces(prefix?: string): string[] {
     if (prefix) {
       return this.db.query<{ space: string }, [string, string]>(
@@ -1619,10 +1726,11 @@ export class KnowledgeGraphStore {
     tx();
   }
 
+  /** Combine notes with the same title. `tooLong` counts those left as they are because one note cannot hold all their text. */
   consolidate(
     space?: string,
     opts?: { readonly excludeBrowserHistory?: boolean | undefined },
-  ): { readonly merged: number } {
+  ): { readonly merged: number; readonly tooLong: number } {
     const normalizedSpace = space?.trim() || undefined;
     const excludeBrowserHistory = Boolean(opts?.excludeBrowserHistory);
     const isBrowserHistoryName = (sp: string): boolean => {
@@ -1647,8 +1755,10 @@ export class KnowledgeGraphStore {
             ).all();
 
       const all: KnowledgeNode[] = rows.map(rowToKnowledgeNode);
-      const byKey = new Map<string, KnowledgeNode>();
-      let count = 0;
+      const byKey = new Map<string, KnowledgeNode[]>();
+      const extraSecrets = this.getExtraSecrets?.();
+      let merged = 0;
+      let tooLong = 0;
       for (const n of all) {
         // Never merge nodes across trust tiers (trusted owner vs non-owner/untrusted), so an
         // untrusted or paired-device node can never overtake, delete, overwrite, or taint a trusted owner node.
@@ -1656,11 +1766,26 @@ export class KnowledgeGraphStore {
           ? 'untrusted'
           : 'owner';
         const key = `${n.space}::${trustTier}::${n.title.trim().toLowerCase()}`;
-        const prev = byKey.get(key);
-        if (!prev) {
-          byKey.set(key, n);
+        const kept = byKey.get(key);
+        if (!kept) {
+          byKey.set(key, [n]);
+          continue;
+        }
+        // Combine only where all of both texts fits into one note; otherwise the note stays as it is.
+        let into = -1;
+        let combinedBody = '';
+        for (let i = 0; i < kept.length && into < 0; i += 1) {
+          combinedBody = combinedText(kept[i]!, n);
+          if (combinedBody.length > MAX_KNOWLEDGE_BODY_CHARS) continue;
+          // What is stored is the text with secrets hidden, and that can be longer
+          combinedBody = redactLocalText(combinedBody, extraSecrets);
+          if (combinedBody.length <= MAX_KNOWLEDGE_BODY_CHARS) into = i;
+        }
+        if (into < 0) {
+          kept.push(n);
+          tooLong += 1;
         } else {
-          const combinedBody = prev.body.includes(n.body) ? prev.body : `${prev.body}\n\n---\n${n.body}`;
+          const prev = kept[into]!;
           const mergedWrittenBy = (prev.writtenBy && prev.writtenBy !== 'owner')
             ? prev.writtenBy
             : (n.writtenBy && n.writtenBy !== 'owner')
@@ -1674,26 +1799,26 @@ export class KnowledgeGraphStore {
             sourceUri: prev.sourceUri,
             ...(mergedWrittenBy !== undefined ? { writtenBy: mergedWrittenBy } : {}),
           });
-          byKey.set(key, updated);
+          kept[into] = updated;
           this.repointEdgesInTx(n.id, updated.id);
           this.db.query('UPDATE mod_knowledge_aliases SET canonical_node_id = ? WHERE canonical_node_id = ?').run(updated.id, n.id);
           this.db.query('DELETE FROM mod_knowledge_vectors WHERE node_id = ?').run(n.id);
           this.db.query('DELETE FROM mod_knowledge_edges WHERE from_id = ? OR to_id = ?').run(n.id, n.id);
           this.db.query('DELETE FROM mod_knowledge_nodes WHERE id = ?').run(n.id);
           deletedIds.push(n.id);
-          count += 1;
+          merged += 1;
         }
       }
-      return count;
+      return { merged, tooLong };
     });
-    const merged = runTx.immediate();
+    const result = runTx.immediate();
 
     if (this.vec0Available && deletedIds.length > 0) {
       for (const id of deletedIds) {
         try { this.db.query('DELETE FROM mod_knowledge_vec0 WHERE node_id = ?').run(id); } catch { /* ignore */ }
       }
     }
-    return { merged };
+    return result;
   }
 
   deleteNode(id: string): boolean {
@@ -1747,6 +1872,7 @@ export function createKnowledgeModule(
       capabilities: [
         'knowledge.upsertNode',
         'knowledge.link',
+        'knowledge.list',
         'knowledge.search',
         'knowledge.getNode',
         'knowledge.deleteNode',
@@ -1888,6 +2014,22 @@ export function createKnowledgeModule(
         handler: async (p) => {
           assertNotDeviceBrowserHistorySpace('knowledge.packet', p.space);
           return assertActive().buildPacket(isDeviceCaller() ? { ...p, includeUntrusted: false } : p);
+        },
+      });
+      ctx.registerRpc({
+        method: 'knowledge.list',
+        riskClass: 'read',
+        description: 'List knowledge nodes page by page, or those that hold every word of a query, with the total count',
+        inputSchema: z.object({
+          query: z.string().max(MAX_KNOWLEDGE_SEARCH_QUERY_CHARS).optional(),
+          space: z.string().max(MAX_KNOWLEDGE_SPACE_CHARS).optional(),
+          limit: z.number().int().positive().max(MAX_KNOWLEDGE_LIST_ROWS).optional(),
+          offset: z.number().int().nonnegative().optional(),
+          bodyChars: z.number().int().nonnegative().max(MAX_KNOWLEDGE_BODY_CHARS).optional(),
+        }).optional(),
+        handler: async (p) => {
+          assertNotDeviceBrowserHistorySpace('knowledge.list', p?.space);
+          return assertActive().listNodes({ ...p, excludeBrowserHistory: isDeviceCaller() });
         },
       });
       ctx.registerRpc({
@@ -2065,7 +2207,7 @@ export function createKnowledgeModule(
       ctx.registerRpc({
         method: 'knowledge.consolidate',
         riskClass: 'write',
-        description: 'Deduplicate/consolidate duplicate titles within a knowledge space',
+        description: 'Combine notes with the same title; notes whose text would not fit into one stay as they are',
         inputSchema: z.object({ space: z.string().optional() }).optional(),
         handler: async (p) => {
           assertNotDeviceBrowserHistorySpace('knowledge.consolidate', p?.space);

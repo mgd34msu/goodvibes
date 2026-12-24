@@ -44,6 +44,21 @@
 
 .gv-dest-stack { display: flex; flex-direction: column; gap: 12px; }
 
+/* A list of any length: it scrolls by itself, so what stands below it stays within reach */
+.gv-long-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 65vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.gv-long-list > * {
+  flex: none;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
+}
+
 .gv-kpi-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

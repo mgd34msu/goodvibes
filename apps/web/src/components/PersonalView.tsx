@@ -3,6 +3,7 @@ import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User } fro
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { HaEntityList, type HaEntity } from './HaEntityList.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
 type PersonalTab = 'mail' | 'calendar' | 'occasions' | 'checkins' | 'payments' | 'home' | 'profile';
@@ -145,7 +146,7 @@ export function PersonalView(props: {
   const [ruleMerchant, setRuleMerchant] = useState('');
   const [ruleMaxAmt, setRuleMaxAmt] = useState('50');
   const [ruleProfileId, setRuleProfileId] = useState('');
-  const [haStates, setHaStates] = useState<Array<{ entity_id: string; state: string }>>([]);
+  const [haStates, setHaStates] = useState<HaEntity[]>([]);
 
   // Quick-add form states
   const [evTitle, setEvTitle] = useState('');
@@ -158,6 +159,8 @@ export function PersonalView(props: {
   const [ownerName, setOwnerName] = useState('');
   const [ownerEmail, setOwnerEmail] = useState('');
   const [ownerTz, setOwnerTz] = useState('');
+  /** The profile as stored, so that saving sends only what was changed in the fields. */
+  const [storedOwner, setStoredOwner] = useState<{ displayName?: string; email?: string; timezone?: string }>({});
   const [ownerNotes, setOwnerNotes] = useState<Array<{
     readonly id: string;
     readonly section: 'preferences' | 'relationships' | 'routines' | 'work' | 'addresses' | 'general';
@@ -323,6 +326,7 @@ export function PersonalView(props: {
       setOwnerName('');
       setOwnerEmail('');
       setOwnerTz('');
+      setStoredOwner({});
       setOwnerNotes([]);
       setOwnerNoteText('');
       setPayCheckResult('');
@@ -395,6 +399,7 @@ export function PersonalView(props: {
         setOwnerName(res.profile?.displayName ?? '');
         setOwnerEmail(res.profile?.email ?? '');
         setOwnerTz(res.profile?.timezone ?? '');
+        setStoredOwner(res.profile ?? {});
         setOwnerNotes(notesRes.notes ?? []);
       } else if (targetTab === 'home') {
         try {
@@ -1508,7 +1513,7 @@ export function PersonalView(props: {
                                     month: parsedEditOccMonth,
                                     day: parsedEditOccDay,
                                     actionKind: editOccActionKind,
-                                    ...(editOccNotes.trim() ? { notes: editOccNotes.trim() } : {}),
+                                    notes: editOccNotes.trim(),
                                   }),
                                   async () => {
                                     setEditingOccId(null);
@@ -2119,15 +2124,7 @@ export function PersonalView(props: {
                   {callingHaService ? 'Calling…' : 'Call Service'}
                 </button>
               </div>
-              <div className="gv-card">
-                <strong>Home Assistant Entities ({haStates.length})</strong>
-                {haStates.slice(0, 40).map((s) => (
-                  <div key={s.entity_id} className="gv-row-between" style={{ fontSize: 12 }}>
-                    <code>{s.entity_id}</code>
-                    <span className="gv-pill">{s.state}</span>
-                  </div>
-                ))}
-              </div>
+              <HaEntityList entities={haStates} />
             </div>
           )}
 
@@ -2143,12 +2140,15 @@ export function PersonalView(props: {
                   className="gv-btn gv-btn-accent"
                   disabled={!ownerName.trim()}
                   onClick={() => void runGuardedMutation(
-                    (c) => c.call('owner.update', {
-                      displayName: ownerName.trim(),
-                      ...(ownerEmail.trim() ? { email: ownerEmail.trim() } : {}),
-                      ...(ownerTz.trim() ? { timezone: ownerTz.trim() } : {}),
+                    (c) => c.call<typeof storedOwner>('owner.update', {
+                      ...(ownerName.trim() !== (storedOwner.displayName ?? '') ? { displayName: ownerName.trim() } : {}),
+                      ...(ownerEmail.trim() !== (storedOwner.email ?? '') ? { email: ownerEmail.trim() } : {}),
+                      ...(ownerTz.trim() !== (storedOwner.timezone ?? '') ? { timezone: ownerTz.trim() } : {}),
                     }),
-                    () => onNotify('Saved owner profile', 'success'),
+                    (saved) => {
+                      setStoredOwner(saved);
+                      onNotify('Saved owner profile', 'success');
+                    },
                   )}
                 >
                   Save Owner Profile

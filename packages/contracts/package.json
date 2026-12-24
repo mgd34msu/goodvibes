@@ -10,6 +10,10 @@
     "./message-parts": {
       "types": "./src/message-parts.ts",
       "default": "./src/message-parts.ts"
+    },
+    "./search-text": {
+      "types": "./src/search-text.ts",
+      "default": "./src/search-text.ts"
     }
   },
   "dependencies": {

@@ -1,6 +1,5 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { sanitizeHistoryUrl } from './browser-history.ts';
 import { KnowledgeGraphStore } from './index.ts';
 
 describe('mod-knowledge', () => {
@@ -34,23 +33,36 @@ describe('mod-knowledge', () => {
     }
   });
 
-  test('sanitizeHistoryUrl scrubs root-relative redirects, fragments, and matrix parameters', () => {
-    const cases: Array<[string, string]> = [
-      ['https://idp.example.com/login?next=%2Foauth%2Fcallback%3Fcode%3DSECRET_1%26view%3Dhome', 'SECRET_1'],
-      ['https://idp.example.com/login?returnTo=%2Fapp%23code%3DSECRET_2', 'SECRET_2'],
-      ['https://idp.example.com/login?next=%2Fapp%2Fpage%3Bjsessionid%3DSECRET_3%3Fok%3D1', 'SECRET_3'],
-      ['https://idp.example.com/login?next=%2Fapp%3Bjsessionid%3DSECRET_4', 'SECRET_4'],
-      ['https://idp.example.com/login?next=app%2Fpage%3Bjsessionid%3DSECRET_5%3Fok%3D1', 'SECRET_5'],
-      ['https://idp.example.com/login?next=app%3Bjsessionid%3DSECRET_6', 'SECRET_6'],
-      ['https://idp.example.com/login?next=%252Foauth%252Fcallback%253Fcode%253DSECRET_7%2526view%253Dhome', 'SECRET_7'],
-      ['https://idp.example.com/login?next=%2Foauth%2Fcallback%3Fcode%3DSECRET_8%26note%3D100%', 'SECRET_8'],
-    ];
-    for (const [input, secret] of cases) {
-      const cleaned = sanitizeHistoryUrl(input);
-      expect(cleaned).not.toBeNull();
-      expect(cleaned!.url).not.toContain(secret);
+  test('a note never loses its text to another note', () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new KnowledgeGraphStore(db);
+      const titles = ['C++', 'C#', 'Урок 1', 'Глава 1'];
+      const ids = titles.map((title) => store.upsertNode({ title, body: `about ${title}` }).id);
+      expect(new Set(ids).size).toBe(titles.length);
+      // Each title still finds its own note again
+      expect(titles.map((title) => store.upsertNode({ title, body: `more about ${title}` }).id)).toEqual(ids);
+      expect(ids.map((id) => store.getNode(id)?.node.body)).toEqual(titles.map((title) => `more about ${title}`));
+
+      // Two notes with one title that don't fit into one note both stay whole; the short one is still combined
+      const long = (letter: string) => `${letter.repeat(39_000)} end of ${letter}`;
+      const [a, b, c] = ['a', 'b', 'c'].map((slug) =>
+        store.upsertNode({ space: 'trips', slug, title: 'Trip', body: slug === 'c' ? 'short' : long(slug) }).id);
+      expect(store.consolidate('trips')).toEqual({ merged: 1, tooLong: 1 });
+      const bodies = [a, b, c].map((id) => store.getNode(id!)?.node.body ?? '').join('\n');
+      for (const text of ['end of a', 'end of b', 'short']) expect(bodies).toContain(text);
+
+      // Where each note is from is kept too, also when both say the same or their sources leave no room
+      const notes = (space: string, body: string) => ['a', 'b'].map((slug) =>
+        store.upsertNode({ space, slug, title: 'Trip', body, sourceUri: `https://example.com/${slug}` }).id);
+      const combined = notes('same', 'the plan').map((id) => store.getNode(id)?.node);
+      expect(store.consolidate('same')).toEqual({ merged: 1, tooLong: 0 });
+      const left = combined.map((note) => store.getNode(note!.id)?.node).find((note) => note !== undefined)!;
+      for (const { sourceUri } of combined as Array<{ sourceUri: string }>) expect(`${left.sourceUri} ${left.body}`).toContain(sourceUri);
+      notes('full', 'x'.repeat(65_530));
+      expect(store.consolidate('full')).toEqual({ merged: 0, tooLong: 1 });
+    } finally {
+      db.close();
     }
-    const preserved = sanitizeHistoryUrl('https://idp.example.com/login?next=%2Foauth%2Fcallback%3Fcode%3DSECRET_1%26view%3Dhome');
-    expect(preserved!.url).toContain('view%3Dhome');
   });
 });

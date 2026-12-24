@@ -60,6 +60,10 @@ describe('mod-occasions', () => {
     expect(alice.subjectAttribution).toBe('unattributed');
     const alOwn = store.save({ title: "Al's Birthday", kind: 'birthday', month: 6, day: 16 });
     expect(alOwn.subjectAttribution).toBe('owner');
+    // A title that only mentions the owner is somebody else's date, and must get its reminder
+    for (const title of ["Al's wife's birthday", "Al and Maria's anniversary", "Al Brown's birthday"]) {
+      expect(store.save({ title, kind: 'birthday', month: 7, day: 1 }).subjectAttribution).toBe('unattributed');
+    }
 
     // P3-2: Feb 29 leap-year validation & non-leap-year Feb 28 fallback
     expect(() => store.save({ title: 'Impossible Leap', month: 2, day: 29, year: 2026 })).toThrow(/non-leap year/i);
@@ -90,6 +94,56 @@ describe('mod-occasions', () => {
     expect(() => store.savePlan({ title: 'Reversed', startIso: '2026-10-10', endIso: '2026-10-01' })).toThrow(/cannot precede/i);
 
     db.close();
+  });
+
+  test('a new title judges again whose date it is, unless the user said it', async () => {
+    const db = new Database(':memory:');
+    try {
+      let answers = true;
+      let asked = 0;
+      const port = {
+        ask: async () => {
+          asked += 1;
+          if (!answers) throw new Error('no answer');
+          return { answers: { subject: { type: 'choice', choice: 'owner', confidence: 0.95, probabilities: { owner: 0.95, other: 0.03, unattributed: 0.02 } } }, recordAction: () => {} };
+        },
+      };
+      let hasModel = false;
+      const store = new OccasionStore(db, { getOwnerNames: () => ['Dan'], judgmentPort: () => (hasModel ? port as never : undefined) });
+      const due = () => store.sweepDue(14, new Date('2026-06-08T00:00:00Z')).map((d) => d.title);
+      const date = { kind: 'birthday', month: 6, day: 14 } as const;
+
+      const own = store.save({ title: "Dan's birthday", ...date });
+      expect(due()).toEqual([]);
+      await store.editClassified(own.id, { title: "Dan's wife's birthday" });
+      expect(due()).toEqual(["Dan's wife's birthday"]);
+      await store.editClassified(own.id, { title: "Dan's birthday" });
+      expect(due()).toEqual([]);
+
+      // What the user said stays, both ways
+      await store.editClassified(own.id, { title: 'The big day', subjectAttribution: 'owner' });
+      await store.editClassified(own.id, { title: 'The very big day' });
+      const friend = store.save({ title: "Dan's birthday", subjectAttribution: 'other', ...date });
+      await store.editClassified(friend.id, { title: "Dan's 40th birthday" });
+      expect(due()).toEqual(["Dan's 40th birthday"]);
+      expect(store.delete(friend.id)).toBe(true);
+
+      // The decision model is asked about a new title only, and the title decides where the model gives no answer
+      hasModel = true;
+      const surprise = store.save({ title: "Maria's party", ...date });
+      await store.editClassified(surprise.id, { title: "Maria's party", notes: 'at eight' });
+      await store.editClassified(own.id, { title: 'The biggest day' });
+      expect(asked).toBe(0);
+      expect(due()).toEqual(["Maria's party"]);
+      await store.editClassified(surprise.id, { title: 'My party' });
+      expect(asked).toBe(1);
+      expect(due()).toEqual([]);
+      answers = false;
+      await store.editClassified(surprise.id, { title: "Maria's party" });
+      expect(due()).toEqual(["Maria's party"]);
+    } finally {
+      db.close();
+    }
   });
 
   test('saveClassified preserves kind-based defaults when judgmentPort abstains', async () => {

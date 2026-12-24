@@ -1572,6 +1572,7 @@ export function redactValue(
 }
 
 export { StreamingSecretScrubber, type StreamingSecretScrubberOptions } from './stream-scrubber.ts';
+export { dropLinkTracking, redactLink, redactLinksInText } from './links.ts';
 export {
   CardMaterialRedactor,
   safeDecodePercent,

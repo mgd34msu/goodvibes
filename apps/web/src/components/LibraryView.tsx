@@ -1,13 +1,22 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
-import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import { openExternalUrl } from '../lib/desktop-bridge.ts';
+import { readWholeList, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { usePagedList, useStableCallback } from '../lib/use-paged-list.ts';
 import { ConsolidationReceipts } from './ConsolidationReceipts.tsx';
 import { KnowledgeMap } from './KnowledgeMap.tsx';
 import { KnowledgePacketPanel } from './KnowledgePacketPanel.tsx';
+import {
+  BookmarkRows,
+  KnowledgeNodeOptions,
+  KnowledgeNodeRows,
+  NODE_PREVIEW_CHARS,
+  type BookmarkItem,
+  type KnowledgeNode,
+} from './LibraryLists.tsx';
+import { ListEnd } from './ListEnd.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
@@ -17,7 +26,6 @@ const EcosystemOpsPanel = lazy(() =>
 type LibraryTab = 'memory' | 'knowledge' | 'skills' | 'templates' | 'bookmarks';
 
 interface MemoryItem { readonly id: string; readonly scope: string; readonly title: string; readonly content: string; readonly tags: readonly string[] }
-interface KnowledgeNode { readonly id: string; readonly title: string; readonly body: string; readonly revision: number }
 interface SkillItem {
   readonly id: string;
   readonly name: string;
@@ -49,7 +57,6 @@ interface TemplateItem {
   readonly body: string;
   readonly variables: readonly string[];
 }
-interface BookmarkItem { readonly id: string; readonly title: string; readonly url: string; readonly tags: readonly string[] }
 
 const TAB_MODULE: Record<LibraryTab, string> = {
   memory: 'mod-memory',
@@ -76,7 +83,7 @@ export function LibraryView(props: {
   const [memTitle, setMemTitle] = useState('');
   const [memContent, setMemContent] = useState('');
 
-  const [nodes, setNodes] = useState<KnowledgeNode[]>([]);
+  const [nodeTitles, setNodeTitles] = useState<readonly KnowledgeNode[]>([]);
   const [knowledgeNonce, setKnowledgeNonce] = useState(0);
   const [nodeTitle, setNodeTitle] = useState('');
   const [nodeBody, setNodeBody] = useState('');
@@ -96,7 +103,6 @@ export function LibraryView(props: {
   const [renderModalTpl, setRenderModalTpl] = useState<TemplateItem | null>(null);
   const [renderVars, setRenderVars] = useState<Record<string, string>>({});
 
-  const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
   const [bmTitle, setBmTitle] = useState('');
   const [bmUrl, setBmUrl] = useState('');
   const [renderingTpl, setRenderingTpl] = useState(false);
@@ -141,6 +147,16 @@ export function LibraryView(props: {
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
+  const nodeList = usePagedList<KnowledgeNode>(client, async (c, page) => {
+    const res = await c.call<{ nodes: KnowledgeNode[]; total: number }>('knowledge.list', { ...page, bodyChars: NODE_PREVIEW_CHARS });
+    return { items: res.nodes, total: res.total };
+  }, notifyRpcErr);
+  const bookmarkList = usePagedList<BookmarkItem>(client, async (c, { query, ...page }) => {
+    const res = query
+      ? await c.call<{ bookmarks: BookmarkItem[]; total: number }>('bookmarks.search', { query, ...page })
+      : await c.call<{ bookmarks: BookmarkItem[]; total: number }>('bookmarks.list', page);
+    return { items: res.bookmarks, total: res.total };
+  }, notifyRpcErr);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -185,7 +201,7 @@ export function LibraryView(props: {
       setDisabledMod(null);
       setReadyTab(null);
       setMemories([]);
-      setNodes([]);
+      setNodeTitles([]);
       setSkills([]);
       setSkillPreview(null);
       setHistorySkillId(null);
@@ -194,7 +210,6 @@ export function LibraryView(props: {
       setTemplates([]);
       setRenderModalTpl(null);
       setRenderVars({});
-      setBookmarks([]);
       setLinkFromId('');
       setLinkToId('');
     }
@@ -218,13 +233,18 @@ export function LibraryView(props: {
         setMemories(res.memories ?? []);
         setReadyTab('memory');
       } else if (targetTab === 'knowledge') {
-        const res = await reqClient.call<{ nodes: KnowledgeNode[] }>('knowledge.search', { query: '' });
+        await nodeList.reload();
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        const nextNodes = res.nodes ?? [];
-        setNodes(nextNodes);
-        setLinkFromId((prev) => (prev && nextNodes.some((n) => n.id === prev) ? prev : ''));
-        setLinkToId((prev) => (prev && nextNodes.some((n) => n.id === prev) ? prev : ''));
         setReadyTab('knowledge');
+        // Any two notes can be linked, whatever the list shows at the moment
+        const titles = await readWholeList(async (offset) => {
+          const page = await reqClient.call<{ nodes: KnowledgeNode[]; total: number }>('knowledge.list', { limit: 1_000, offset, bodyChars: 0 });
+          return { items: page.nodes, total: page.total };
+        });
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
+        setNodeTitles(titles);
+        setLinkFromId((prev) => (titles.some((n) => n.id === prev) ? prev : ''));
+        setLinkToId((prev) => (titles.some((n) => n.id === prev) ? prev : ''));
       } else if (targetTab === 'skills') {
         await reqClient.call('skills.discover', { projectRoot: activeCwd || '.' });
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
@@ -238,9 +258,8 @@ export function LibraryView(props: {
         setTemplates(res.templates ?? []);
         setReadyTab('templates');
       } else if (targetTab === 'bookmarks') {
-        const res = await reqClient.call<{ bookmarks: BookmarkItem[] }>('bookmarks.list', {});
+        await bookmarkList.reload();
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setBookmarks(res.bookmarks ?? []);
         setReadyTab('bookmarks');
       }
     } catch (err) {
@@ -299,6 +318,30 @@ export function LibraryView(props: {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     }
   };
+
+  const confirmDeleteNode = useStableCallback((n: KnowledgeNode) => setConfirmAction({
+    title: 'Delete Knowledge Node?',
+    message: `Permanently delete knowledge node "${n.title}" and all linked graph edges?`,
+    confirmLabel: 'Delete Node',
+    danger: true,
+    run: () => runGuardedMutation(
+      (c) => c.call('knowledge.deleteNode', { id: n.id }),
+      async () => {
+        setKnowledgeNonce((nVal) => nVal + 1);
+        await loadActive();
+      },
+    ),
+  }));
+  const confirmDeleteBookmark = useStableCallback((b: BookmarkItem) => setConfirmAction({
+    title: 'Delete Bookmark?',
+    message: `Remove saved bookmark "${b.title}"?`,
+    confirmLabel: 'Delete Bookmark',
+    danger: true,
+    run: () => runGuardedMutation(
+      (c) => c.call('bookmarks.delete', { id: b.id }),
+      () => loadActive(),
+    ),
+  }));
 
   return (
     <div className="gv-dest-root">
@@ -412,6 +455,7 @@ export function LibraryView(props: {
                     async () => {
                       setNodeTitle('');
                       setNodeBody('');
+                      nodeList.setQuery('');
                       setKnowledgeNonce((n) => n + 1);
                       await loadActive();
                       onNotify('Saved knowledge node', 'success');
@@ -421,17 +465,17 @@ export function LibraryView(props: {
                   Save Node
                 </button>
 
-                {nodes.length >= 2 && (
+                {nodeTitles.length >= 2 && (
                   <>
                     <div className="gv-section-label">Link Knowledge Nodes</div>
                     <select className="gv-select" value={linkFromId} onChange={(e) => setLinkFromId(e.target.value)}>
                       <option value="">From node...</option>
-                      {nodes.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
+                      <KnowledgeNodeOptions titles={nodeTitles} />
                     </select>
                     <input className="gv-input" placeholder="Relation (e.g. depends_on, relates_to)" value={linkRelation} onChange={(e) => setLinkRelation(e.target.value)} />
                     <select className="gv-select" value={linkToId} onChange={(e) => setLinkToId(e.target.value)}>
                       <option value="">To node...</option>
-                      {nodes.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
+                      <KnowledgeNodeOptions titles={nodeTitles} />
                     </select>
                     <button
                       type="button"
@@ -452,54 +496,37 @@ export function LibraryView(props: {
               </div>
               <div className="gv-card">
                 <div className="gv-row-between">
-                  <strong>Knowledge Nodes ({nodes.length})</strong>
+                  <strong>Knowledge Nodes ({nodeList.total}{nodeList.shownQuery && ' found'})</strong>
                   <button
                     type="button"
                     className="gv-btn"
                     onClick={() => void runGuardedMutation(
-                      (c) => c.call<{ merged: number }>('knowledge.consolidate', {}),
+                      (c) => c.call<{ merged: number; tooLong?: number }>('knowledge.consolidate', {}),
                       async (res) => {
                         setKnowledgeNonce((n) => n + 1);
                         await loadActive();
-                        onNotify(res.merged > 0 ? `Consolidated ${res.merged} duplicate node(s)` : 'No duplicate knowledge nodes found', 'info');
+                        const tooLong = res.tooLong ?? 0;
+                        onNotify([
+                          ...(res.merged > 0 ? [`Consolidated ${res.merged} duplicate node(s)`] : []),
+                          ...(tooLong > 0 ? [`${tooLong} left as they are: too long to combine into one node`] : []),
+                        ].join('. ') || 'No duplicate knowledge nodes found', 'info');
                       },
                     )}
                   >
                     Consolidate Duplicates
                   </button>
                 </div>
-                {nodes.map((n) => (
-                  <div key={n.id} className="gv-card">
-                    <div className="gv-row-between">
-                      <strong>{n.title}</strong>
-                      <div className="gv-row">
-                        <span className="gv-pill">rev {n.revision}</span>
-                        <button
-                          type="button"
-                          className="gv-icon-btn"
-                          title="Delete node"
-                          aria-label={`Delete knowledge node ${n.title}`}
-                          onClick={() => setConfirmAction({
-                            title: 'Delete Knowledge Node?',
-                            message: `Permanently delete knowledge node "${n.title}" and all linked graph edges?`,
-                            confirmLabel: 'Delete Node',
-                            danger: true,
-                            run: () => runGuardedMutation(
-                              (c) => c.call('knowledge.deleteNode', { id: n.id }),
-                              async () => {
-                                setKnowledgeNonce((nVal) => nVal + 1);
-                                await loadActive();
-                              },
-                            ),
-                          })}
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                    </div>
-                    <div className="gv-muted" style={{ fontSize: 13 }}>{(n.body ?? '').slice(0, 220)}</div>
-                  </div>
-                ))}
+                <input
+                  className="gv-input"
+                  placeholder="Search knowledge nodes..."
+                  aria-label="Search knowledge nodes"
+                  value={nodeList.query}
+                  onChange={(e) => nodeList.setQuery(e.target.value)}
+                />
+                <div className="gv-long-list">
+                  <KnowledgeNodeRows nodes={nodeList.items} onDelete={confirmDeleteNode} />
+                  <ListEnd shown={nodeList.items.length} hasMore={nodeList.hasMore} onMore={nodeList.loadMore} />
+                </div>
               </div>
               {readyTab === 'knowledge' && (
                 <>
@@ -843,6 +870,7 @@ export function LibraryView(props: {
                     async () => {
                       setBmTitle('');
                       setBmUrl('');
+                      bookmarkList.setQuery('');
                       await loadActive();
                       onNotify('Added bookmark', 'success');
                     },
@@ -852,33 +880,18 @@ export function LibraryView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Saved Bookmarks ({bookmarks.length})</strong>
-                {bookmarks.map((b) => (
-                  <div key={b.id} className="gv-row-between">
-                    <button type="button" className="gv-nav-item" onClick={() => void openExternalUrl(b.url)}>
-                      <span>{b.title}</span>
-                      <span className="gv-muted" style={{ fontSize: 11 }}>{b.url}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="gv-icon-btn"
-                      title="Delete bookmark"
-                      aria-label={`Delete bookmark ${b.title}`}
-                      onClick={() => setConfirmAction({
-                        title: 'Delete Bookmark?',
-                        message: `Remove saved bookmark "${b.title}"?`,
-                        confirmLabel: 'Delete Bookmark',
-                        danger: true,
-                        run: () => runGuardedMutation(
-                          (c) => c.call('bookmarks.delete', { id: b.id }),
-                          () => loadActive(),
-                        ),
-                      })}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                ))}
+                <strong>Saved Bookmarks ({bookmarkList.total}{bookmarkList.shownQuery && ' found'})</strong>
+                <input
+                  className="gv-input"
+                  placeholder="Search bookmarks..."
+                  aria-label="Search bookmarks"
+                  value={bookmarkList.query}
+                  onChange={(e) => bookmarkList.setQuery(e.target.value)}
+                />
+                <div className="gv-long-list">
+                  <BookmarkRows bookmarks={bookmarkList.items} onDelete={confirmDeleteBookmark} />
+                  <ListEnd shown={bookmarkList.items.length} hasMore={bookmarkList.hasMore} onMore={bookmarkList.loadMore} />
+                </div>
               </div>
             </div>
           )}

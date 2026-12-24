@@ -56,6 +56,20 @@ describe('mod-memory', () => {
       expect(() => store.decideProposal(run.proposals[0]!.id, 'delete')).toThrow(/already merged/i);
       expect(store.list().length).toBe(1);
       expect(store.list()[0]!.content).toContain('single quotes');
+
+      // Two memories that don't fit into one are both kept whole, and the proposal stays open
+      const long = ['a', 'b'].map((c) => store.save({ title: 'Server notes', content: `${c.repeat(20_000)} end of ${c}` }).content);
+      const proposal = store.consolidate().proposals.find((p) => p.secondaryId !== undefined)!;
+      expect(() => store.decideProposal(proposal.id, 'merge')).toThrow(/too long to merge/i);
+      expect(store.list().map((m) => m.content)).toEqual(expect.arrayContaining(long));
+      expect(store.decideProposal(proposal.id, 'keep').status).toBe('kept');
+
+      // Two titles for one text are both kept
+      for (const title of ['Garage door code', 'Alarm of the garage']) store.save({ title, content: 'It is on the note in the drawer' });
+      const twoTitles = store.consolidate().proposals.find((p) => p.secondaryId !== undefined)!;
+      expect(store.decideProposal(twoTitles.id, 'merge').status).toBe('merged');
+      const merged = store.get(twoTitles.primaryId)!;
+      for (const text of ['Garage door code', 'Alarm of the garage', 'in the drawer']) expect(`${merged.title}\n${merged.content}`).toContain(text);
     } finally {
       db.close();
     }

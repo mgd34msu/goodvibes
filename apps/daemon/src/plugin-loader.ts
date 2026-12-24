@@ -12,7 +12,7 @@ import {
 import type { PluginKvStore } from '@goodvibes/kernel';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
 import type { PolicyGate, PolicyPackRule } from '@goodvibes/policy';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { putBackHidden, redactLocalText, redactValue } from '@goodvibes/redaction';
 import { writeFileAtomic } from '@goodvibes/sandbox';
 import {
   BARE_BEDROCK_MODEL_ID_RE,
@@ -2662,18 +2662,23 @@ export class DaemonPluginHost {
         ? { error: redactLocalText(entry.error, secretVals) }
         : {}),
     }));
-    const redactedUpdatedInput = res.updatedInput !== undefined
-      ? (redactValue(res.updatedInput, 'local', { secretValues: secretVals }) as Readonly<Record<string, unknown>>)
+    // Plugins see the input with its secrets hidden, so they have to go back into what a plugin changed.
+    const updatedInput = res.updatedInput !== undefined
+      ? putBackHidden(res.updatedInput, effectivePayload['input'] ?? effectivePayload, safePayload['input'] ?? safePayload, secretVals)
       : undefined;
+    const isUnclear = res.updatedInput !== undefined && updatedInput === undefined;
+    const reason = isUnclear && res.allowed
+      ? 'A plugin hook changed text with hidden values, and it is not clear which value belongs where.'
+      : res.reason;
     return {
       stage: res.stage,
-      allowed: res.allowed,
+      allowed: res.allowed && !isUnclear,
       invoked: res.invoked,
-      ...(res.reason !== undefined ? { reason: redactLocalText(res.reason, secretVals) } : {}),
+      ...(reason !== undefined ? { reason: redactLocalText(reason, secretVals) } : {}),
       ...(res.additionalContext !== undefined
         ? { additionalContext: redactLocalText(res.additionalContext, secretVals) }
         : {}),
-      ...(redactedUpdatedInput !== undefined ? { updatedInput: redactedUpdatedInput } : {}),
+      ...(updatedInput !== undefined ? { updatedInput: updatedInput.value as Readonly<Record<string, unknown>> } : {}),
       results: redactedResults,
     };
   }

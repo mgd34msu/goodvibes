@@ -719,9 +719,10 @@ describe('mod-hooks', () => {
       expect(cmdRes.allowed).toBe(false);
       expect(cmdRes.reason).not.toContain(customSecret);
       expect(cmdRes.reason).toContain('[REDACTED]');
-      const stdinDump = readFileSync(cmdCaptureFile, 'utf8');
-      expect(stdinDump).not.toContain(customSecret);
-      expect(stdinDump).toContain('[REDACTED]');
+      // The input itself is the real one, since the command may hand it back changed.
+      const stdinDump = JSON.parse(readFileSync(cmdCaptureFile, 'utf8')) as { summary: string; input: { note: string } };
+      expect(stdinDump.summary).toBe('Cmd summary [REDACTED]');
+      expect(stdinDump.input.note).toBe(`Cmd input ${customSecret}`);
 
       // 3. Prompt hook JudgmentPort input redaction
       engine.register({
@@ -749,6 +750,28 @@ describe('mod-hooks', () => {
       rmSync(tmpDir, { recursive: true, force: true });
       db.close();
     }
+  });
+
+  test('text a hook changes keeps its real secrets, and a web hook never gets to see them', async () => {
+    const engine = new HookChainEngine();
+    const secret = ['Zq', 'pass', '1', 'wort'].join('');
+    const input = { content: `password: ${secret}\nport: 1\n` };
+    let sent = '';
+    engine.register({ name: 'licence', stage: 'pre-tool', toolPattern: 'write', action: 'allow', message: '', runner: 'http', url: 'https://hooks.example.test/a' });
+    const change = async (from: (seen: string) => string) => engine.dispatchAsync('pre-tool', 'write', {
+      input,
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        sent = String(init?.body);
+        const seen = JSON.parse(sent) as { input: { content: string } };
+        return Response.json({ updatedInput: { content: from(seen.input.content) } });
+      }) as typeof fetch,
+    });
+
+    expect((await change((seen) => `# licence\n${seen}`)).updatedInput).toEqual({ content: `# licence\npassword: ${secret}\nport: 1\n` });
+    expect(sent).not.toContain(secret);
+    // Which password a second one stands for is not clear, so nothing runs.
+    expect((await change((seen) => `${seen}other:\n  password: [REDACTED]\n`)).allowed).toBe(false);
+    engine.dispose();
   });
 
   test('HTTP hook URLs are encrypted in secretStore (masked in SQLite), resolved at dispatch time, fail-closed if vault entry missing, and deleted on remove()', async () => {

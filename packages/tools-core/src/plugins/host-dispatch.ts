@@ -556,31 +556,27 @@ export async function runPluginHooks(
       const extraSecrets = ctx.callbacks.secretValuesProvider?.();
       const safeStdout = redactLocalText(cmdRes.stdout, extraSecrets);
       const safeStderr = redactLocalText(cmdRes.stderr, extraSecrets);
-      let parsedOut: Record<string, unknown> | undefined;
       const trimmedStdout = safeStdout.trim();
-      if (trimmedStdout.startsWith('{') && trimmedStdout.endsWith('}')) {
+      const readObject = (text: string): Record<string, unknown> | undefined => {
+        if (!text.startsWith('{') || !text.endsWith('}')) return undefined;
         try {
-          const parsed: unknown = JSON.parse(trimmedStdout);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            parsedOut = parsed as Record<string, unknown>;
-          }
+          const parsed: unknown = JSON.parse(text);
+          return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
         } catch {
           // Non-JSON plain text stdout
+          return undefined;
         }
-      }
+      };
+      const parsedOut = readObject(trimmedStdout);
+      // Taken as the command returned it: what is hidden for display must not end up in the tool's input.
+      const updated = readObject(cmdRes.stdout.trim())?.['updatedInput'];
       if (parsedOut && typeof parsedOut['additionalContext'] === 'string' && parsedOut['additionalContext'].trim().length > 0) {
         additionalContextParts.push(redactLocalText(parsedOut['additionalContext'].trim(), extraSecrets));
       } else if (!parsedOut && cmdRes.exitCode === 0 && trimmedStdout.length > 0) {
         additionalContextParts.push(trimmedStdout);
       }
-      if (
-        isPreStage
-        && parsedOut
-        && parsedOut['updatedInput']
-        && typeof parsedOut['updatedInput'] === 'object'
-        && !Array.isArray(parsedOut['updatedInput'])
-      ) {
-        const sanitized = sanitizeHookUpdatedInput(parsedOut['updatedInput'] as Record<string, unknown>);
+      if (isPreStage && updated && typeof updated === 'object' && !Array.isArray(updated)) {
+        const sanitized = sanitizeHookUpdatedInput(updated as Record<string, unknown>);
         if (Object.keys(sanitized).length > 0) {
           mergedUpdatedInput = {
             ...(mergedUpdatedInput ?? {}),
@@ -736,9 +732,11 @@ export async function runPluginHooks(
               );
             }
           }
-          if (isPreStage && rec['updatedInput'] && typeof rec['updatedInput'] === 'object' && !Array.isArray(rec['updatedInput'])) {
+          // Taken as the plugin returned it: what is hidden for display must not end up in the tool's input.
+          const updated = (rawRes as Readonly<Record<string, unknown>>)['updatedInput'];
+          if (isPreStage && updated && typeof updated === 'object' && !Array.isArray(updated)) {
             if (active.trustTier === 'trusted') {
-              const sanitized = sanitizeHookUpdatedInput(rec['updatedInput'] as Record<string, unknown>);
+              const sanitized = sanitizeHookUpdatedInput(updated as Record<string, unknown>);
               if (Object.keys(sanitized).length > 0) {
                 mergedUpdatedInput = { ...(mergedUpdatedInput ?? {}), ...sanitized };
               }

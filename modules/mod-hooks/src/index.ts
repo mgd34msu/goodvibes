@@ -5,7 +5,7 @@ import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contr
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_HOOKS_MIGRATIONS } from './migrations.ts';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { putBackHidden, redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl,
   assertSafeServiceBaseUrl,
@@ -884,14 +884,16 @@ export class HookChainEngine {
           ...(context?.effectClass !== undefined ? { effectClass: context.effectClass } : {}),
           ...(context?.eventPath !== undefined ? { eventPath: context.eventPath } : {}),
         };
+        // A command that may change the input gets the real one, or its change would save `[REDACTED]`.
+        const hookInput = stage.startsWith('pre-') ? effectiveInput : redactedInput;
         const fullPayloadJson = JSON.stringify({
           ...basePayloadObj,
-          ...(redactedInput !== undefined ? { input: redactedInput } : {}),
+          ...(hookInput !== undefined ? { input: hookInput } : {}),
         });
         const stdinPayloadJson = Buffer.byteLength(fullPayloadJson, 'utf8') <= 60_000
           ? fullPayloadJson
           : JSON.stringify({ ...basePayloadObj, inputTruncated: true });
-        const inputEnvJson = redactedInput !== undefined ? JSON.stringify(redactedInput) : undefined;
+        const inputEnvJson = hookInput !== undefined ? JSON.stringify(hookInput) : undefined;
         const safeInputEnv = inputEnvJson && Buffer.byteLength(inputEnvJson, 'utf8') <= 32_768 ? inputEnvJson : undefined;
         const boundary: 'host-allowed' | 'required' = this.requireOsContainment?.() ? 'required' : 'host-allowed';
         const runCmd = async (signal: AbortSignal) => (context?.commandRunner ?? runHookCommandWithStdin)(
@@ -1215,7 +1217,14 @@ export class HookChainEngine {
             const data = validated.value;
             if (data.additionalContext) additionalContext.push(redactLocalText(data.additionalContext, extra));
             if (data.updatedInput) {
-              updatedInput = { ...(updatedInput ?? {}), ...data.updatedInput };
+              // A web address gets the input with its secrets hidden, so they have to go back into what it changed.
+              const put = putBackHidden(data.updatedInput, effectiveInput, redactedInput, extra);
+              if (!put) {
+                const reason = `Hook "${rule.name}" changed text with hidden values, and it is not clear which value belongs where (fail-closed)`;
+                this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+                return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+              }
+              updatedInput = { ...(updatedInput ?? {}), ...(put.value as Record<string, unknown>) };
             }
             if (data.allow === false || data.decision === 'deny') {
               const reason = redactLocalText(data.reason ?? rule.message, extra);

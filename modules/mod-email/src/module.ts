@@ -98,11 +98,11 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.sync',
         riskClass: 'admin',
-        description: 'Sync recent inbox messages via configured IMAP or Gmail REST API',
+        description: 'Fetch new mail for every connected email account and for the mailbox set up in the settings',
         inputSchema: z.object({ limit: z.number().int().min(1).max(25).optional() }).optional(),
         handler: async (p) => {
           assertOwnerSession('email.sync');
-          return getService().syncInbound(p?.limit ?? 10);
+          return getService().syncAll(p?.limit ?? 10);
         },
       });
       ctx.registerRpc({

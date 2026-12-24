@@ -176,6 +176,7 @@ export function PersonalView(props: {
   const [mailBody, setMailBody] = useState('');
   /** The account chosen to send from; '' is the mailbox from the settings, null the first in the list. */
   const [mailFrom, setMailFrom] = useState<string | null>(null);
+  const [syncingMail, setSyncingMail] = useState(false);
   const mailSenders = [
     ...(configuredMailSender ? [{ id: '', name: configuredMailSender.address ?? 'The mailbox set up in the settings' }] : []),
     ...emailAccounts.filter((a) => a.provider !== 'imap-smtp' || a.smtpHost).map((a) => ({ id: a.id, name: `${a.label} (${a.emailAddress})` })),
@@ -284,6 +285,7 @@ export function PersonalView(props: {
       setEmailAccounts([]);
       setConfiguredMailSender(null);
       setMailFrom(null);
+      setSyncingMail(false);
       setEmailExpectations([]);
       setExpLabel('');
       setExpFromPattern('');
@@ -979,15 +981,30 @@ export function PersonalView(props: {
                   <button
                     type="button"
                     className="gv-btn"
-                    onClick={() => void runGuardedMutation(
-                      (c) => c.call<{ synced: number; provider: string }>('email.sync', { limit: 15 }),
-                      async (res) => {
-                        await loadTab();
-                        onNotify(`Synced ${res.synced} message(s) (${res.provider})`, 'success');
-                      },
-                    )}
+                    disabled={syncingMail}
+                    onClick={async () => {
+                      setSyncingMail(true);
+                      await runGuardedMutation(
+                        (c) => c.call<{ synced: number; mailboxes: number; failed: ReadonlyArray<{ mailbox: string; error: string }> }>(
+                          'email.sync',
+                          { limit: 15 },
+                          { timeoutMs: 120_000 },
+                        ),
+                        async (res) => {
+                          await loadTab();
+                          if (res.mailboxes === 0) {
+                            onNotify('No email account is connected. Connect one below.', 'info');
+                            return;
+                          }
+                          const news = res.synced === 0 ? 'No new mail' : `Fetched ${res.synced} new mail${res.synced === 1 ? '' : 's'}`;
+                          if (res.failed.length === 0) onNotify(news, 'success');
+                          else onNotify(`${news}. ${res.failed.map((f) => `Could not fetch mail for ${f.mailbox}: ${f.error}`).join('; ')}`, 'error');
+                        },
+                      );
+                      if (mountedRef.current) setSyncingMail(false);
+                    }}
                   >
-                    Sync Inbox
+                    {syncingMail ? 'Syncing…' : 'Sync Inbox'}
                   </button>
                 </div>
                 {mailSender && (mailSenders.length > 1 ? (

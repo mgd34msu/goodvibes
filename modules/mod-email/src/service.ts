@@ -1254,7 +1254,44 @@ export class EmailService {
     return { cause: 'unknown', evaluatedBy: 'deterministic' };
   }
 
-  /** Sync inbound mail from configured IMAP or Gmail REST API into the local inbox store. */
+  /**
+   * Fetch new mail for every connected account and for the mailbox set up in the settings, if there is one.
+   * One that fails does not keep the others from being fetched; it fails as a whole only when nothing could be.
+   */
+  async syncAll(limit = 10): Promise<{
+    readonly synced: number;
+    readonly provider: string;
+    /** How many mailboxes there are. */
+    readonly mailboxes: number;
+    readonly failed: ReadonlyArray<{ readonly mailbox: string; readonly error: string }>;
+  }> {
+    const jobs: ReadonlyArray<{ readonly mailbox: string; readonly run: () => Promise<{ readonly synced: number; readonly provider: string }> }> = [
+      { mailbox: 'the mailbox set up in the settings', run: () => this.syncInbound(limit) },
+      ...this.accounts.listAccounts().map((a) => ({ mailbox: describeAccount(a), run: () => this.syncAccount(a.id, limit) })),
+    ];
+    const results = await Promise.allSettled(jobs.map((job) => job.run()));
+    const done: Array<{ readonly synced: number; readonly provider: string }> = [];
+    const failed: Array<{ readonly mailbox: string; readonly error: string }> = [];
+    results.forEach((r, i) => {
+      if (r.status === 'rejected') {
+        const error = r.reason instanceof Error ? r.reason.message : String(r.reason);
+        failed.push({ mailbox: jobs[i]!.mailbox, error: redactLocalText(error, this.extraSecrets()) });
+      } else if (r.value.provider !== 'none') {
+        done.push(r.value);
+      }
+    });
+    if (done.length === 0 && failed.length > 0) {
+      throw new Error(failed.map((f) => `Could not fetch mail for ${f.mailbox}: ${f.error}`).join('; '));
+    }
+    return {
+      synced: done.reduce((sum, r) => sum + r.synced, 0),
+      provider: [...new Set(done.map((r) => r.provider))].join(', ') || 'none',
+      mailboxes: done.length + failed.length,
+      failed,
+    };
+  }
+
+  /** Sync inbound mail from the IMAP or Gmail mailbox set up in the settings into the local inbox store. */
   async syncInbound(limit = 10): Promise<{ readonly synced: number; readonly provider: 'imap' | 'gmail' | 'none' }> {
     if (this.disposed) {
       throw new Error('EmailService has been disposed');

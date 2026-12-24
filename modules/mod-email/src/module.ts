@@ -9,6 +9,7 @@ import type {
   EmailAccountRecord,
 } from './accounts.ts';
 import {
+  EMAIL_FOLDERS,
   MAX_ATTACHMENTS_PER_EMAIL,
   normalizeEmailSessionId,
   type EmailFolder,
@@ -97,25 +98,28 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.sync',
         riskClass: 'admin',
-        description: 'Sync recent inbox messages via configured IMAP or Gmail REST API',
+        description: 'Fetch new mail for every connected email account and for the mailbox set up in the settings',
         inputSchema: z.object({ limit: z.number().int().min(1).max(25).optional() }).optional(),
         handler: async (p) => {
           assertOwnerSession('email.sync');
-          return getService().syncInbound(p?.limit ?? 10);
+          return getService().syncAll(p?.limit ?? 10);
         },
       });
       ctx.registerRpc({
         method: 'email.list',
         riskClass: 'admin',
-        description: 'List email messages by folder (taints session on inbox exposure)',
+        description: 'List email messages by folder (taints session on exposure to received mail); previewChars gives only the start of each text',
         inputSchema: z.object({
-          folder: z.enum(['inbox', 'sent', 'drafts']).optional(),
+          folder: z.enum(EMAIL_FOLDERS).optional(),
           limit: z.number().int().positive().max(200).optional(),
+          previewChars: z.number().int().nonnegative().optional(),
           sessionId: z.string().trim().min(1).optional(),
         }).optional(),
         handler: async (p) => {
           const sessionId = assertOwnerSession('email.list', p?.sessionId);
-          return { messages: getService().list(p?.folder, p?.limit ?? 50, sessionId) };
+          const messages = getService().list(p?.folder, p?.limit ?? 50, sessionId);
+          const chars = p?.previewChars;
+          return { messages: chars === undefined ? messages : messages.map((m) => ({ ...m, body: m.body.slice(0, chars) })) };
         },
       });
       ctx.registerRpc({
@@ -147,16 +151,16 @@ export function createEmailModule(
           })).max(MAX_ATTACHMENTS_PER_EMAIL).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('email.send');
-          return getService().send(p);
+          // A call from within a session was made by its agent
+          return getService().send(p, assertOwnerSession('email.send') === undefined ? 'person' : 'agent');
         },
       });
       ctx.registerTool?.({
         name: 'email_list',
-        description: 'List recent emails in inbox, sent, or drafts (reading inbox marks session externally exposed).',
+        description: 'List recent emails in inbox, sent, drafts, or archive (received Gmail mail that is not in its inbox). Reading received mail marks session externally exposed.',
         riskClass: 'read',
         inputSchema: z.object({
-          folder: z.enum(['inbox', 'sent', 'drafts']).optional(),
+          folder: z.enum(EMAIL_FOLDERS).optional(),
           limit: z.number().int().min(1).max(50).optional(),
         }),
         activityLabel: (input) => `Listing ${(input as { folder?: string }).folder ?? 'all'} emails`,
@@ -184,7 +188,7 @@ export function createEmailModule(
             };
           }
           const p = input as { folder?: EmailFolder; limit?: number };
-          const msgs = svc.list(p.folder, p.limit ?? 20, effectiveSessionId);
+          const msgs = svc.list(p.folder, p.limit ?? 20, effectiveSessionId, 'agent');
           return {
             output: msgs.map((m) => `[${m.id}] (${m.folder}) From: ${m.fromAddr} | Subject: ${m.subject}`).join('\n') || '(no messages)',
             detail: `${msgs.length} emails`,
@@ -221,16 +225,29 @@ export function createEmailModule(
             };
           }
           const p = input as { id: string };
-          const m = svc.read(p.id, effectiveSessionId);
-          return { output: `From: ${m.fromAddr}\nTo: ${m.toAddr}\nSubject: ${m.subject}\n\n${m.body}`, detail: m.subject };
+          const m = svc.read(p.id, effectiveSessionId, 'agent');
+          const account = svc.accountOf(m);
+          return {
+            output: `From: ${m.fromAddr}\nTo: ${m.toAddr}\n${account ? `Account: ${account}\n` : ''}Subject: ${m.subject}\n\n${m.body}`,
+            detail: m.subject,
+          };
         },
       });
       ctx.registerTool?.({
         name: 'email_send',
-        description: 'Send an outbound email message via configured SMTP/Gmail.',
+        description: 'Send an outbound email message through a connected email account.',
         riskClass: 'network',
-        inputSchema: z.object({ to: z.string().min(1), subject: z.string().min(1), body: z.string() }),
-        activityLabel: (input) => `Sending email to ${redactLocalText((input as { to?: string }).to ?? '', transport?.getExtraSecrets?.())}`,
+        inputSchema: z.object({
+          to: z.string().min(1),
+          subject: z.string().min(1),
+          body: z.string(),
+          from: z.string().min(1).optional()
+            .describe('Address or label of the connected account to send from. Needed when several are connected; answer a mail from the account it came to.'),
+        }),
+        activityLabel: (input) => {
+          const { to = '', from } = input as { to?: string; from?: string };
+          return redactLocalText(`Sending email to ${to}${from ? ` from ${from}` : ''}`, transport?.getExtraSecrets?.());
+        },
         execute: async (input, toolCtx) => {
           const svc = getService();
           const toolSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
@@ -255,9 +272,10 @@ export function createEmailModule(
               isError: true,
             };
           }
-          const p = input as { to: string; subject: string; body: string };
-          const sent = await svc.send(p);
-          return { output: `Sent email ${sent.id} to ${sent.toAddr} (subject: ${sent.subject})`, detail: sent.toAddr };
+          const { from, ...mail } = input as { to: string; subject: string; body: string; from?: string };
+          const accountId = from ? await svc.senderNamed(from) : undefined;
+          const sent = await svc.send({ ...mail, ...(accountId ? { accountId } : {}) }, 'agent');
+          return { output: `Sent email ${sent.id} from ${sent.fromAddr} to ${sent.toAddr} (subject: ${sent.subject})`, detail: sent.toAddr };
         },
       });
       ctx.registerRpc({
@@ -286,8 +304,7 @@ export function createEmailModule(
           syncRemote: z.boolean().optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('email.drafts.save');
-          return getService().saveDraftAndSync(p);
+          return getService().saveDraftAndSync(p, assertOwnerSession('email.drafts.save') === undefined ? 'person' : 'agent');
         },
       });
       ctx.registerRpc({
@@ -374,7 +391,8 @@ export function createEmailModule(
         inputSchema: z.object({}).optional(),
         handler: async () => {
           assertOwnerSession('email.accounts.list');
-          return { accounts: getService().accounts.listAccounts() };
+          const configuredSender = await getService().configuredSender();
+          return { accounts: getService().accounts.listAccounts(), ...(configuredSender ? { configuredSender } : {}) };
         },
       });
       ctx.registerRpc({

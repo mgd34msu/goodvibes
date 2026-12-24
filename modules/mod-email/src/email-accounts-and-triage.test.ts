@@ -264,6 +264,7 @@ describe('mod-email', () => {
         return Response.json({
           id: 'gm_full_1',
           historyId: '300',
+          labelIds: ['INBOX'],
           snippet: 'short snippet',
           payload: {
             headers: [
@@ -577,11 +578,12 @@ describe('mod-email', () => {
         return new Response(null, { status: 202 });
       }
       if (url.includes('/gmail/v1/users/me/messages?')) {
-        return Response.json({ messages: [{ id: 'gm_nested_1' }] });
+        return Response.json(/labelIds=(?:SENT|DRAFT)/.test(url) ? {} : { messages: [{ id: 'gm_nested_1' }] });
       }
       if (url.includes('/gmail/v1/users/me/messages/gm_nested_1')) {
         return Response.json({
           id: 'gm_nested_1',
+          labelIds: ['INBOX'],
           snippet: 'fallback snippet',
           payload: {
             mimeType: 'multipart/mixed',
@@ -1325,10 +1327,11 @@ describe('mod-email', () => {
         async (input: string | URL | Request) => {
           const u = String(input);
           if (u.includes('/users/me/messages?')) {
-            return Response.json({ messages: [{ id: 'g-lf-1' }, { id: 'g-ok-2' }] });
+            return Response.json(/labelIds=(?:SENT|DRAFT)/.test(u) ? {} : { messages: [{ id: 'g-lf-1' }, { id: 'g-ok-2' }] });
           }
           if (u.includes('/users/me/messages/g-lf-1')) {
             return Response.json({
+              labelIds: ['INBOX'],
               snippet: 'Order receipt attached',
               payload: {
                 headers: [
@@ -1343,6 +1346,7 @@ describe('mod-email', () => {
           }
           if (u.includes('/users/me/messages/g-ok-2')) {
             return Response.json({
+              labelIds: ['INBOX'],
               snippet: 'Second message',
               payload: {
                 headers: [
@@ -3458,6 +3462,143 @@ describe('mod-email', () => {
       expect(msgs[1]?.subject).toBe('Second');
       expect(msgs[1]?.body).toContain('Fallback body two');
     } finally {
+      server.close();
+    }
+  });
+
+  test('a draft deleted in Gmail goes away here only if it was not changed here, and no other mail goes with it', async () => {
+    const db = new Database(':memory:');
+    const labels: Record<string, string[]> = { received: ['INBOX'], untouched: ['DRAFT'], edited: ['DRAFT'] };
+    let deleted: string[] = [];
+    let hasHistory = true;
+    const fakeFetch = (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      const path = url.pathname.replace('/gmail/v1/users/me', '');
+      if (path === '/history') {
+        if (!hasHistory) return new Response('gone', { status: 404 });
+        return Response.json({ historyId: '20', history: [{ id: '20', messagesDeleted: deleted.map((id) => ({ message: { id } })) }] });
+      }
+      if (path === '/messages') {
+        const label = url.searchParams.get('labelIds');
+        return Response.json({ messages: Object.keys(labels).filter((id) => !label || labels[id]!.includes(label)).map((id) => ({ id })) });
+      }
+      const id = path.replace('/messages/', '');
+      if (!labels[id]) return new Response('not found', { status: 404 });
+      return Response.json({
+        id,
+        labelIds: labels[id],
+        historyId: '10',
+        internalDate: String(Date.now()),
+        payload: { mimeType: 'text/plain', headers: [{ name: 'From', value: 'me@gmail.test' }, { name: 'Subject', value: id }], body: { data: 'aGk' } },
+      });
+    }) as unknown as typeof fetch;
+    const svc = new EmailService(db, undefined, undefined, { secretStore: memorySecrets(), fetchImpl: fakeFetch });
+    try {
+      svc.accounts.registerAccount({
+        id: 'gm-drafts', label: 'Gmail', provider: 'gmail-oauth', emailAddress: 'me@gmail.test',
+        credentials: { accessToken: 'tok', expiresAt: Date.now() + 600_000 },
+      });
+      const subjects = (folder: 'inbox' | 'drafts' | 'archive'): string[] => svc.list(folder).map((m) => m.subject).sort();
+      const own = svc.saveDraft({ toAddr: 'ann@example.test', subject: 'written here', body: 'x' });
+      await svc.syncAccount('gm-drafts');
+      expect(subjects('drafts')).toEqual(['edited', 'untouched', 'written here']);
+      const edited = svc.list('drafts').find((m) => m.subject === 'edited')!;
+      svc.saveDraft({ id: edited.id, toAddr: 'ann@example.test', subject: 'edited here', body: 'my words' });
+
+      deleted = ['received', 'untouched', 'edited'];
+      for (const id of deleted) delete labels[id];
+      await svc.syncAccount('gm-drafts');
+      expect(subjects('drafts')).toEqual(['edited here', 'written here']);
+      expect(subjects('inbox')).toEqual(['received']);
+
+      // Gmail no longer knows what changed, so everything stored is compared with what it has now
+      hasHistory = false;
+      await svc.syncAccount('gm-drafts');
+      expect(subjects('drafts')).toEqual(['edited here', 'written here']);
+      expect(subjects('archive')).toEqual(['received']);
+      expect(svc.read(own.id).body).toBe('x');
+    } finally {
+      svc.dispose();
+      db.close();
+    }
+  });
+
+  test('mails stored by 4.3.0 from an IMAP mailbox get their own date and whole text once, and nothing else is touched', async () => {
+    const mailbox = new Map([1, 2, 3].map((uid) => [uid, `The whole text of mail ${uid}`]));
+    let fetched: string[] = [];
+    const server = net.createServer((sock) => {
+      sock.write('* OK ready\r\n');
+      let buf = '';
+      sock.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        for (let end = buf.indexOf('\r\n'); end >= 0; end = buf.indexOf('\r\n')) {
+          const line = buf.slice(0, end);
+          buf = buf.slice(end + 2);
+          const tag = line.split(' ')[0]!;
+          if (line.includes(' SELECT ')) sock.write(`* ${mailbox.size} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n`);
+          const wanted = /UID FETCH ([\d,]+|\d+:\*) /.exec(line)?.[1];
+          if (wanted && !wanted.includes(':')) fetched.push(wanted);
+          let seq = 0;
+          for (const [uid, text] of line.includes(' FETCH ') ? mailbox : []) {
+            seq += 1;
+            if (wanted?.includes(':') ? uid < Number.parseInt(wanted, 10) : wanted && !wanted.split(',').includes(String(uid))) continue;
+            const header = `From: s${uid}@example.test\r\nTo: me@example.test\r\nSubject: Mail ${uid}\r\nDate: Mon, 0${uid} Jun 2026 08:00:00 +0000\r\nMessage-ID: <${uid}@example.test>\r\n\r\n`;
+            sock.write(`* ${seq} FETCH (UID ${uid} FLAGS () BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" ${text.length} 1) BODY[HEADER.FIELDS (FROM)]<0> {${header.length}}\r\n${header} BODY[TEXT]<0> {${text.length}}\r\n${text})\r\n`);
+          }
+          sock.write(`${tag} OK done\r\n`);
+          if (line.includes(' LOGOUT')) sock.end();
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const db = new Database(':memory:');
+    const secretStore = memorySecrets();
+    const notices: string[] = [];
+    const open = (): EmailService => new EmailService(db, undefined, undefined, {
+      secretStore,
+      onTriageNotice: (n) => { notices.push(n.subject); },
+      imapSocketFactory: async () => new Promise<net.Socket>((resolve, reject) => {
+        const s = net.connect({ host: '127.0.0.1', port: (server.address() as net.AddressInfo).port }, () => resolve(s));
+        s.once('error', reject);
+      }),
+    });
+    const stored = (uid: number): { body: string; at: string; status: string } | null => db.query<{ body: string; at: string; status: string }, [number]>(
+      "SELECT body, strftime('%Y-%m-%d', received_at / 1000, 'unixepoch') AS at, triage_status AS status FROM mod_emails WHERE uid = ?",
+    ).get(uid);
+    let svc = open();
+    try {
+      svc.accounts.registerAccount({
+        id: 'home', label: 'Home', provider: 'imap-smtp', emailAddress: 'me@example.test', imapHost: 'mail.example.test',
+        credentials: { username: 'me', password: 'pw' },
+      });
+      await svc.syncAccount('home');
+      svc.dispose();
+      // What 4.3.0 left behind: the date of the fetch, a cut text, and no mark. Mail 3 is from before a renumbering.
+      db.exec("UPDATE mod_emails SET received_at = 1796000000000, body = 'The whole'; UPDATE mod_emails SET id = 'ext_earlier' WHERE uid = 3");
+      db.exec("DROP INDEX idx_emails_reread; ALTER TABLE mod_emails DROP COLUMN reread_tries; DELETE FROM schema_migrations WHERE namespace = 'mod-email' AND version = 2");
+      mailbox.delete(2);
+      mailbox.set(4, 'A new mail');
+
+      svc = open();
+      svc.supervisor.addExpectation({ label: 'an old sender', fromPattern: 's1@example.test' });
+      expect((await svc.syncAccount('home')).synced).toBe(1);
+      expect(stored(4)?.body).toBe('A new mail');
+      const isDone = (): boolean => db.query('SELECT 1 FROM mod_emails WHERE reread_tries > 0').get() === null;
+      for (let turn = 0; turn < 100_000 && !isDone(); turn += 1) await new Promise((resolve) => { setImmediate(resolve); });
+
+      expect(stored(1)).toEqual({ body: 'The whole text of mail 1', at: '2026-06-01', status: 'new' });
+      expect(stored(2)).toEqual({ body: 'The whole', at: '2026-11-30', status: 'new' });
+      expect(stored(3)).toEqual({ body: 'The whole', at: '2026-11-30', status: 'new' });
+      expect(notices).toEqual([]);
+      // The new mail comes first
+      expect(fetched).toEqual(['4', '2,1']);
+
+      fetched = [];
+      await svc.syncAccount('home');
+      expect(fetched).toEqual([]);
+    } finally {
+      svc.dispose();
+      db.close();
       server.close();
     }
   });

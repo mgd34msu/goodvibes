@@ -228,11 +228,13 @@ interface ParsedTopLevelFetchItems {
   readonly uid?: number | undefined;
   readonly flags: readonly string[];
   readonly bodyStructure?: string | undefined;
+  /** When the server took the message in (`INTERNALDATE`), in milliseconds. */
+  readonly internalDate?: number | undefined;
 }
 
 /**
  * Quote-, literal-, and paren-depth-aware top-level RFC 3501 FETCH item scanner.
- * Only reads `UID`, `FLAGS`, and `BODYSTRUCTURE` at depth 1 of the FETCH attribute list,
+ * Only reads `UID`, `FLAGS`, `INTERNALDATE` and `BODYSTRUCTURE` at depth 1 of the FETCH attribute list,
  * preventing spoofed tokens inside quoted strings, IMAP literals, or nested `BODYSTRUCTURE` sublists.
  */
 export function parseImapFetchItems(fetchLine: string): ParsedTopLevelFetchItems {
@@ -255,6 +257,7 @@ export function parseImapFetchItems(fetchLine: string): ParsedTopLevelFetchItems
   let uid: number | undefined;
   let flags: string[] | undefined;
   let bodyStructure: string | undefined;
+  let internalDate: number | undefined;
 
   while (pos < buf.length) {
     while (pos < buf.length && isImapWs(buf[pos]!)) pos += 1;
@@ -368,6 +371,9 @@ export function parseImapFetchItems(fetchLine: string): ParsedTopLevelFetchItems
       if (buf[valStart] === 0x28 && valEnd > valStart + 1 && buf[valEnd - 1] === 0x29) {
         bodyStructure = buf.subarray(valStart, valEnd).toString('utf8');
       }
+    } else if (keyUpper === 'INTERNALDATE' && internalDate === undefined) {
+      const at = Date.parse(buf.subarray(valStart, valEnd).toString('ascii').replace(/^"|"$/g, '').trim());
+      if (Number.isFinite(at) && at > 0) internalDate = at;
     }
   }
 
@@ -375,6 +381,7 @@ export function parseImapFetchItems(fetchLine: string): ParsedTopLevelFetchItems
     ...(uid !== undefined ? { uid } : {}),
     flags: flags ?? [],
     ...(bodyStructure !== undefined ? { bodyStructure } : {}),
+    ...(internalDate !== undefined ? { internalDate } : {}),
   };
 }
 

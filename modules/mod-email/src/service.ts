@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { unrefTimer } from '@goodvibes/contracts';
 import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactLocalText, redactPaymentCards } from '@goodvibes/redaction';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 
 const MOD_EMAIL_V1_DDL = `
@@ -44,23 +44,46 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     }
     db.exec('CREATE INDEX IF NOT EXISTS idx_emails_thread ON mod_emails(thread_id, received_at ASC)');
   },
+}, {
+  // Only mails from IMAP servers have a uid. Those stored so far may be cut and carry a wrong date; see imap-reread.ts.
+  version: 2,
+  name: 'mod_email_v2_reread_imap_mails',
+  checksumSource: '-- additive-v2:reread_tries',
+  up(db: Database): void {
+    const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_emails)').all().map((c) => c.name));
+    if (!cols.has('reread_tries')) db.exec('ALTER TABLE mod_emails ADD COLUMN reread_tries INTEGER');
+    db.query('UPDATE mod_emails SET reread_tries = ? WHERE uid IS NOT NULL').run(REREAD_TRIES);
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_emails_reread ON mod_emails(account_id, reread_tries DESC, uid DESC) WHERE reread_tries > 0',
+    );
+  },
 }];
 import {
   EmailAccountRegistry,
-  extractGmailBody,
   runSingleFlight,
   type EmailAccountProvider,
-  type GmailMessagePart,
+  type EmailAccountRecord,
   type SingleFlightEntry,
 } from './accounts.ts';
 import { emailStyleProfileBattery, imapRefusalReadingBattery } from './batteries.ts';
+import {
+  fetchGmailMail,
+  gmailFolder,
+  listGmailIds,
+  readGmailAddress,
+  storedGmailFolder,
+  type GmailMailChange,
+  type GmailRequest,
+} from './gmail.ts';
 import {
   ALLOWED_OP_MAIL_SECRET_REF_RE,
   assertNoHeaderInjection,
   DISALLOWED_INTERNAL_MAIL_SECRET_REF_RE,
   formatDecodedAddressHeader,
-  isBoundedJsonOversizeOrParseError,
+  isForeignMail,
+  isOwnMail,
   normalizeEmailSessionId,
+  parseMailbox,
   sanitizeInboundHeader,
   SINGLE_EMAIL_RE,
   UNRESOLVED_MAIL_SECRET_REF_RE,
@@ -71,10 +94,12 @@ import {
   type EmailMessageRecord,
   type EmailSenderFn,
   type EmailTransportOptions,
+  type MailAuthor,
   type StoredEmailAttachment,
 } from './headers-and-attachments.ts';
-import { appendDraftViaImap, fetchRecentViaImap } from './imap.ts';
-import { InboundMailSupervisor } from './inbound-supervisor.ts';
+import { rereadOldImapMails, REREAD_TRIES } from './imap-reread.ts';
+import { appendDraftViaImap, fetchRecentViaImap, type ImapMailbox } from './imap.ts';
+import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-supervisor.ts';
 import {
   composeRfc5322Message,
   decodeRfc2047,
@@ -87,12 +112,36 @@ import {
 } from './pinned-transport.ts';
 import { sendViaSmtp } from './smtp.ts';
 
+/** The id under which a fetched mail is stored; the same mail always gets the same one. */
+function externalMailId(externalId: string): string {
+  return `ext_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
+}
+
+/** The id of a mail sent from here through Gmail, by the id Gmail gave it, so that its copy there is recognized. */
+function sentMailId(externalId: string): string {
+  return `sent_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
+}
+
+function canSendMail(account: EmailAccountRecord): boolean {
+  return account.provider !== 'imap-smtp' || Boolean(account.smtpHost);
+}
+
+function describeAccount(account: EmailAccountRecord): string {
+  return `${account.label} (${account.emailAddress})`;
+}
+
 export class EmailService {
   readonly accounts: EmailAccountRegistry;
   readonly supervisor: InboundMailSupervisor;
   private readonly disposeController = new AbortController();
   private readonly inFlightAccountSyncs = new Map<string, SingleFlightEntry<{ readonly synced: number; readonly provider: EmailAccountProvider }>>();
   private readonly accountPollBackoff = new Map<string, { consecutiveFailures: number; nextEligibleAt: number }>();
+  /** Accounts whose stored mails without labels were put into the folders Gmail has them in, since this service started. */
+  private readonly gmailFoldersChecked = new Set<string>();
+  /** Accounts for which Gmail could not say what changed since the last sync. */
+  private readonly gmailChangesMissed = new Set<string>();
+  /** Accounts whose IMAP mails from before this version are being read again. */
+  private readonly rereading = new Set<string>();
   private autoSyncCursor = 0;
   private disposed = false;
 
@@ -262,6 +311,36 @@ export class EmailService {
       ...(flags ? { flags } : {}),
       ...(r.triage_status ? { triageStatus: r.triage_status } : {}),
     };
+  }
+
+  /**
+   * Stored mails for whoever reads them. An agent does not get to see secrets the person's own mail is kept with, and
+   * reading what others wrote marks its session as externally exposed.
+   */
+  private mailsFor(
+    rows: ReadonlyArray<Parameters<EmailService['mapEmailRow']>[0]>,
+    sessionId: string | undefined,
+    reader: 'person' | 'agent' = sessionId === undefined ? 'person' : 'agent',
+  ): EmailMessageRecord[] {
+    const extra = this.extraSecrets();
+    const isVerified = sessionId !== undefined && rows.some(isForeignMail) && this.isVerifiedSession(sessionId);
+    return rows.map((row) => {
+      let mail = this.mapEmailRow(row);
+      if (reader === 'agent' && isOwnMail(mail)) {
+        mail = {
+          ...mail,
+          fromAddr: redactLocalText(mail.fromAddr, extra),
+          toAddr: redactLocalText(mail.toAddr, extra),
+          subject: redactLocalText(mail.subject, extra),
+          body: redactLocalText(mail.body, extra),
+        };
+      }
+      if (sessionId !== undefined && isVerified && isForeignMail(row)) {
+        this.exposure?.record(sessionId, 'email', mail.fromAddr);
+        this.transport?.taintLedger?.recordRead(sessionId, 'email', mail.fromAddr, `${mail.fromAddr}\n${mail.subject}\n${mail.body}`);
+      }
+      return mail;
+    });
   }
 
   dispose(): void {
@@ -440,6 +519,8 @@ export class EmailService {
     readonly subject: string;
     readonly body: string;
     readonly receivedAt?: number | undefined;
+    /** When the mail reached the mailbox, where that differs from the date it carries. */
+    readonly arrivedAt?: number | undefined;
     readonly externalId?: string | undefined;
     readonly accountId?: string | undefined;
     readonly threadId?: string | undefined;
@@ -449,24 +530,21 @@ export class EmailService {
     readonly uid?: number | undefined;
     readonly flags?: readonly string[] | undefined;
     readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
+    /** Where the mail belongs; the inbox unless the mailbox says otherwise. */
+    readonly folder?: EmailFolder | undefined;
   }): EmailMessageRecord {
     const extra = this.extraSecrets();
+    const folder = input.folder ?? 'inbox';
+    const isReceived = folder === 'inbox' || folder === 'archive';
     const id = `mail_${randomUUID().slice(0, 10)}`;
     // Capture RAW pre-RFC-2047 From: header for canonical sender extraction (prevents RFC 2047 spoofing & double-decoding)
     const rawFromForTriage = sanitizeInboundHeader(input.rawFromAddr ?? input.fromAddr);
-    const fromAddr = redactLocalText(
-      input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.fromAddr) : formatDecodedAddressHeader(input.fromAddr),
-      extra,
-    );
-    const toAddr = redactLocalText(
-      input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.toAddr) : formatDecodedAddressHeader(input.toAddr),
-      extra,
-    );
-    const subject = redactLocalText(
-      input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.subject) : sanitizeInboundHeader(decodeRfc2047(input.subject)),
-      extra,
-    );
-    const body = redactLocalText(input.body, extra);
+    // What the person wrote in their own mailbox is kept as written, like what they send from here.
+    const hide = isReceived ? (text: string): string => redactLocalText(text, extra) : redactPaymentCards;
+    const fromAddr = hide(input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.fromAddr) : formatDecodedAddressHeader(input.fromAddr));
+    const toAddr = hide(input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.toAddr) : formatDecodedAddressHeader(input.toAddr));
+    const subject = hide(input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.subject) : sanitizeInboundHeader(decodeRfc2047(input.subject)));
+    const body = hide(input.body);
     const messageId = input.messageId !== undefined
       ? (redactLocalText(sanitizeInboundHeader(input.messageId), extra) || undefined)
       : undefined;
@@ -480,7 +558,7 @@ export class EmailService {
       validateAttachmentsBatch(input.attachments, extra);
     }
     const receivedAt = input.receivedAt ?? Date.now();
-    const externalKey = input.externalId ? `ext_${createHash('sha256').update(input.externalId).digest('base64url').slice(0, 32)}` : undefined;
+    const externalKey = input.externalId ? externalMailId(input.externalId) : undefined;
     if (externalKey) {
       const existing = this.db.query<
         {
@@ -506,9 +584,10 @@ export class EmailService {
     this.db.query(
       `INSERT OR IGNORE INTO mod_emails
        (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr, uid, flags_json, triage_status)
-       VALUES (?, 'inbox', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       finalId,
+      folder,
       fromAddr,
       toAddr,
       subject,
@@ -521,6 +600,7 @@ export class EmailService {
       references ?? null,
       input.uid ?? null,
       input.flags ? JSON.stringify(input.flags) : null,
+      isReceived ? 'new' : null,
     );
 
     if (input.attachments) {
@@ -528,6 +608,8 @@ export class EmailService {
         this.storeAttachment(finalId, att);
       }
     }
+
+    if (!isReceived) return this.readRawRow(finalId)!;
 
     // Record-before-notice inbound triage against active expectations
     const notice = this.supervisor.triagePersistedInbound({
@@ -537,12 +619,25 @@ export class EmailService {
       rawFromAddr: rawFromForTriage,
       subject,
       receivedAt,
+      ...(input.arrivedAt !== undefined ? { arrivedAt: input.arrivedAt } : {}),
     });
     if (notice.matchedExpectationIds.length > 0) {
       this.db.query('UPDATE mod_emails SET triage_status = ? WHERE id = ?').run('matched', finalId);
     }
 
     return this.readRawRow(finalId)!;
+  }
+
+  private isStored(id: string): boolean {
+    return this.db.query<{ x: number }, [string]>('SELECT 1 AS x FROM mod_emails WHERE id = ?').get(id) !== null;
+  }
+
+  /** The date of the oldest mail fetched for an account, as an ISO time. */
+  private oldestFetchedAt(accountId: string): string | undefined {
+    const at = this.db.query<{ at: number | null }, [string]>(
+      "SELECT MIN(received_at) AS at FROM mod_emails WHERE account_id = ? AND id LIKE 'ext\\_%' ESCAPE '\\'",
+    ).get(accountId)?.at;
+    return at ? new Date(at).toISOString() : undefined;
   }
 
   private readRawRow(id: string): EmailMessageRecord | null {
@@ -557,9 +652,9 @@ export class EmailService {
     return r ? this.mapEmailRow(r) : null;
   }
 
-  storeAttachment(emailId: string, att: MimeAttachmentSpec): StoredEmailAttachment {
+  storeAttachment(emailId: string, att: MimeAttachmentSpec, hide?: (text: string) => string): StoredEmailAttachment {
     const id = `att_${randomUUID().slice(0, 10)}`;
-    const { filename, contentType, cleanB64, sizeBytes } = validateAttachmentSize(att, this.extraSecrets());
+    const { filename, contentType, cleanB64, sizeBytes } = validateAttachmentSize(att, this.extraSecrets(), hide);
     const createdAt = Date.now();
     this.db.query(
       'INSERT INTO mod_email_attachments (id, email_id, filename, content_type, size_bytes, content_base64, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -575,7 +670,7 @@ export class EmailService {
     >('SELECT id, email_id, filename, content_type, size_bytes, created_at FROM mod_email_attachments WHERE email_id = ? ORDER BY created_at ASC').all(emailId).map((r) => ({
       id: r.id,
       emailId: r.email_id,
-      filename: r.filename,
+      filename: normalizedSessionId ? redactLocalText(r.filename, this.extraSecrets()) : r.filename,
       contentType: r.content_type,
       sizeBytes: r.size_bytes,
       createdAt: r.created_at,
@@ -584,7 +679,7 @@ export class EmailService {
       const parent = this.db.query<{ folder: string; from_addr: string }, [string]>(
         'SELECT folder, from_addr FROM mod_emails WHERE id = ?',
       ).get(emailId);
-      if (!parent || parent.folder === 'inbox') {
+      if (!parent || isForeignMail({ id: emailId, folder: parent.folder })) {
         const source = parent?.from_addr || `email:${emailId}`;
         const filenames = attachments.map((a) => a.filename).join('\n');
         this.exposure?.record(normalizedSessionId, 'email', source);
@@ -652,7 +747,7 @@ export class EmailService {
     return {
       id: r.id,
       emailId: r.email_id,
-      filename: r.filename,
+      filename: normalizedSessionId ? redactLocalText(r.filename, this.extraSecrets()) : r.filename,
       contentType: r.content_type,
       sizeBytes: r.size_bytes,
       contentBase64: r.content_base64,
@@ -661,7 +756,6 @@ export class EmailService {
   }
 
   getThread(threadId: string, sessionId?: string): EmailMessageRecord[] {
-    const normalizedSessionId = normalizeEmailSessionId(sessionId);
     const rows = this.db.query<
       {
         id: string; folder: string; from_addr: string; to_addr: string; subject: string; body: string; received_at: number;
@@ -670,13 +764,7 @@ export class EmailService {
       },
       [string]
     >('SELECT * FROM mod_emails WHERE thread_id = ? ORDER BY received_at ASC').all(threadId);
-    return rows.map((r) => {
-      if (normalizedSessionId && r.folder === 'inbox' && this.isVerifiedSession(normalizedSessionId)) {
-        this.exposure?.record(normalizedSessionId, 'email', r.from_addr);
-        this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', r.from_addr, `${r.from_addr}\n${r.subject}\n${r.body}`);
-      }
-      return this.mapEmailRow(r);
-    });
+    return this.mailsFor(rows, normalizeEmailSessionId(sessionId));
   }
 
   saveDraft(input: {
@@ -688,20 +776,21 @@ export class EmailService {
     readonly inReplyTo?: string | undefined;
     readonly references?: string | undefined;
     readonly accountId?: string | undefined;
-  }): EmailMessageRecord {
+  }, author: MailAuthor = 'agent'): EmailMessageRecord {
     const extra = this.extraSecrets();
+    const hide = author === 'person' ? redactPaymentCards : (text: string): string => redactLocalText(text, extra);
     const id = input.id?.trim() || `draft_${randomUUID().slice(0, 10)}`;
     const hasExplicitFromAddr = input.fromAddr !== undefined;
     const hasExplicitAccountId = input.accountId !== undefined;
-    const fromAddr = redactLocalText(assertNoHeaderInjection(input.fromAddr ?? 'operator@local.invalid', 'fromAddr'), extra);
-    const toAddr = redactLocalText(assertNoHeaderInjection(input.toAddr, 'toAddr'), extra);
-    const subject = redactLocalText(assertNoHeaderInjection(input.subject, 'subject'), extra);
-    const body = redactLocalText(input.body, extra);
+    const fromAddr = hide(assertNoHeaderInjection(input.fromAddr ?? 'operator@local.invalid', 'fromAddr'));
+    const toAddr = hide(assertNoHeaderInjection(input.toAddr, 'toAddr'));
+    const subject = hide(assertNoHeaderInjection(input.subject, 'subject'));
+    const body = hide(input.body);
     const inReplyTo = input.inReplyTo !== undefined
-      ? (redactLocalText(assertNoHeaderInjection(input.inReplyTo, 'inReplyTo'), extra) || undefined)
+      ? (hide(assertNoHeaderInjection(input.inReplyTo, 'inReplyTo')) || undefined)
       : undefined;
     const references = input.references !== undefined
-      ? (redactLocalText(assertNoHeaderInjection(input.references, 'references'), extra) || undefined)
+      ? (hide(assertNoHeaderInjection(input.references, 'references')) || undefined)
       : undefined;
     const now = Date.now();
     const existingRow = this.db.query<{ folder: string }, [string]>('SELECT folder FROM mod_emails WHERE id = ?').get(id);
@@ -719,7 +808,8 @@ export class EmailService {
          received_at = excluded.received_at,
          account_id = CASE WHEN ? = 1 THEN excluded.account_id ELSE mod_emails.account_id END,
          in_reply_to = excluded.in_reply_to,
-         references_hdr = excluded.references_hdr
+         references_hdr = excluded.references_hdr,
+         flags_json = excluded.flags_json
        WHERE mod_emails.folder = 'drafts'`,
     ).run(
       id,
@@ -814,8 +904,8 @@ export class EmailService {
     readonly references?: string | undefined;
     readonly accountId?: string | undefined;
     readonly syncRemote?: boolean | undefined;
-  }): Promise<EmailMessageRecord & { readonly syncedMailbox?: string | undefined }> {
-    const draft = this.saveDraft(input);
+  }, author: MailAuthor = 'agent'): Promise<EmailMessageRecord & { readonly syncedMailbox?: string | undefined }> {
+    const draft = this.saveDraft(input, author);
     const effectiveAccountId = input.accountId ?? draft.accountId;
     if (input.syncRemote !== false && effectiveAccountId && effectiveAccountId !== 'default') {
       const account = this.accounts.getAccount(effectiveAccountId);
@@ -830,6 +920,110 @@ export class EmailService {
 
   deleteDraft(id: string): boolean {
     return this.db.query("DELETE FROM mod_emails WHERE id = ? AND folder = 'drafts'").run(id).changes > 0;
+  }
+
+  /** The Gmail labels a stored mail has; undefined when they are not known, or it is a draft changed here. */
+  private storedGmailLabels(flagsJson: string | null): string[] | undefined {
+    if (!flagsJson) return undefined;
+    try {
+      const flags = JSON.parse(flagsJson) as unknown;
+      return Array.isArray(flags) && !flags.includes('\\Draft') ? flags.filter((f): f is string => typeof f === 'string') : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private placeGmailMail(row: { readonly id: string; readonly from_addr: string; readonly to_addr: string }, labels: readonly string[]): void {
+    this.db.query('UPDATE mod_emails SET folder = ?, flags_json = ? WHERE id = ?')
+      .run(storedGmailFolder(labels, { from: row.from_addr, to: row.to_addr }), JSON.stringify(labels), row.id);
+  }
+
+  /** Follow what happened in Gmail to mails that are stored here. */
+  private applyGmailChanges(changes: readonly GmailMailChange[], externalId: (gmailId: string) => string): void {
+    for (const change of changes) {
+      const row = this.db.query<{ id: string; from_addr: string; to_addr: string; flags_json: string | null }, [string]>(
+        'SELECT id, from_addr, to_addr, flags_json FROM mod_emails WHERE id = ?',
+      ).get(externalMailId(externalId(change.id)));
+      const labels = this.storedGmailLabels(row?.flags_json ?? null);
+      if (!row || !labels) continue;
+      if (change.deleted) {
+        // Sent, thrown away, or saved anew under another id. Other mail stays here when it is deleted there.
+        if (labels.includes('DRAFT')) this.deleteDraft(row.id);
+        continue;
+      }
+      this.placeGmailMail(row, [...new Set([...labels.filter((l) => !change.removed.includes(l)), ...change.added])]);
+    }
+  }
+
+  /**
+   * Put stored Gmail mails into the folders Gmail has them in now: those stored before the labels were kept
+   * (4.3.0 and earlier put every mail into the inbox), or the others when Gmail could not say what changed.
+   */
+  private async alignGmailFolders(input: {
+    readonly accountId: string;
+    readonly externalId: (gmailId: string) => string;
+    readonly request: GmailRequest;
+    readonly mails: 'without labels' | 'with labels';
+    /** Only mails received since then. */
+    readonly since?: number | undefined;
+    /** Set where the stored dates of these mails are not their own. */
+    readonly ignoreDates?: boolean | undefined;
+    /** The address of the mailbox. */
+    readonly ownAddress: () => Promise<string | undefined>;
+    readonly isStale: () => boolean;
+  }): Promise<void> {
+    const isFirstLook = input.mails === 'without labels';
+    const rows = this.db.query<
+      { id: string; folder: string; from_addr: string; to_addr: string; flags_json: string | null; received_at: number },
+      [string, number]
+    >(
+      `SELECT id, folder, from_addr, to_addr, flags_json, received_at FROM mod_emails
+       WHERE account_id = ? AND received_at >= ? AND uid IS NULL AND id LIKE 'ext\\_%' ESCAPE '\\'
+         AND flags_json IS ${isFirstLook ? 'NULL' : 'NOT NULL'}`,
+    ).all(input.accountId, input.since ?? 0);
+    if (rows.length === 0) return;
+    const own = new Set([extractCanonicalEmailAddress((await input.ownAddress()) ?? '')]);
+    const after = input.ignoreDates
+      ? undefined
+      : rows.reduce((min, r) => Math.min(min, r.received_at), Number.MAX_SAFE_INTEGER) - 24 * 3600_000;
+    const labels = ['INBOX', 'SENT', 'DRAFT'] as const;
+    const lists = await Promise.all(labels.map((label) => listGmailIds(input.request, label, after)));
+    if (input.isStale()) return;
+    const found = new Map<string, string[]>();
+    lists.forEach((list, i) => {
+      for (const gmailId of list.ids) {
+        const id = externalMailId(input.externalId(gmailId));
+        const known = found.get(id);
+        if (known) known.push(labels[i]!);
+        else found.set(id, [labels[i]!]);
+      }
+    });
+    // The person can write under more than one address
+    for (const row of rows) {
+      if (found.get(row.id)?.some((label) => label !== 'INBOX')) own.add(extractCanonicalEmailAddress(row.from_addr));
+    }
+    own.delete('');
+    const isOwn = (row: { readonly from_addr: string }): boolean => own.has(extractCanonicalEmailAddress(row.from_addr));
+    const complete = lists.every((list) => list.complete);
+    this.db.transaction(() => {
+      for (const row of rows) {
+        const before = this.storedGmailLabels(row.flags_json);
+        if (!isFirstLook && !before) continue;
+        const now = found.get(row.id);
+        if (now) {
+          this.placeGmailMail(row, now);
+        } else if (!complete || row.folder === 'sent') {
+          continue;
+        } else if (before?.includes('DRAFT')) {
+          if (isOwn(row)) this.deleteDraft(row.id);
+        } else if (isFirstLook && isOwn(row)) {
+          // Gmail stores a draft anew at each change and forgets the version before, which 4.3.0 kept as a mail.
+          this.db.query("UPDATE mod_emails SET folder = 'drafts', flags_json = ? WHERE id = ?").run(JSON.stringify(['\\Draft']), row.id);
+        } else {
+          this.placeGmailMail(row, []);
+        }
+      }
+    })();
   }
 
   async syncAccount(
@@ -864,8 +1058,9 @@ export class EmailService {
     const account = this.accounts.getAccount(accountId);
     if (!account) throw new Error(`Unknown email account: ${accountId}`);
     const startGen = this.accounts.getAccountGeneration(accountId);
-    const isAccountStale = (): boolean => {
-      if (this.disposed || effectiveSignal.aborted) return true;
+    const isAccountStale = (): boolean => effectiveSignal.aborted || isAccountChanged();
+    const isAccountChanged = (): boolean => {
+      if (this.disposed) return true;
       if (this.accounts.getAccountGeneration(accountId) !== startGen) return true;
       const current = this.accounts.getAccount(accountId);
       if (
@@ -885,23 +1080,22 @@ export class EmailService {
     let synced = 0;
     if (account.provider === 'gmail-oauth') {
       const cursor = this.supervisor.getCursor(accountId, 'INBOX');
-      const isAlreadyIngested = (gmailMessageId: string): boolean => {
-        const extKey = `ext_${createHash('sha256').update(`gmail:${accountId}:${gmailMessageId}`).digest('base64url').slice(0, 32)}`;
-        return (this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0) > 0;
-      };
+      const externalId = (gmailId: string): string => `gmail:${accountId}:${gmailId}`;
       const delta = await this.accounts.syncGmailDelta(accountId, cursor?.historyId, limit, {
-        isAlreadyIngested,
+        isAlreadyIngested: (gmailId) => this.isStored(externalMailId(externalId(gmailId))),
         signal: effectiveSignal,
       });
       if (isAccountStale()) return { synced: 0, provider: 'gmail-oauth' };
       for (const m of delta.messages) {
         if (isAccountStale()) return { synced, provider: 'gmail-oauth' };
-        const extKey = `ext_${createHash('sha256').update(m.externalId).digest('base64url').slice(0, 32)}`;
-        const before = this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0;
+        // Sent from here, so it is in the Sent folder already
+        if (m.folder === 'sent' && this.isStored(sentMailId(m.externalId))) continue;
+        const isNew = !this.isStored(externalMailId(m.externalId));
         this.ingestInbound({ ...m, accountId });
-        if (before === 0) synced += 1;
+        if (isNew) synced += 1;
       }
       if (isAccountStale()) return { synced, provider: 'gmail-oauth' };
+      this.applyGmailChanges(delta.changes ?? [], externalId);
       if (delta.nextHistoryId) {
         this.supervisor.saveCursor({
           accountId,
@@ -912,17 +1106,44 @@ export class EmailService {
       } else if (delta.historyReset) {
         this.supervisor.saveCursor({ accountId, mailbox: 'INBOX', historyId: null });
       }
+      if (delta.historyReset) this.gmailChangesMissed.add(accountId);
+      if (this.gmailChangesMissed.has(accountId) || !this.gmailFoldersChecked.has(accountId)) {
+        try {
+          const input = {
+            accountId,
+            externalId,
+            request: await this.accounts.gmailRequest(accountId, effectiveSignal),
+            ownAddress: async () => account.emailAddress,
+            isStale: isAccountStale,
+          };
+          await this.alignGmailFolders({ ...input, mails: 'without labels' });
+          if (this.gmailChangesMissed.has(accountId)) await this.alignGmailFolders({ ...input, mails: 'with labels' });
+          if (isAccountStale()) return { synced, provider: 'gmail-oauth' };
+          this.gmailFoldersChecked.add(accountId);
+          this.gmailChangesMissed.delete(accountId);
+        } catch { /* the mails are here; their folders are looked at again with the next sync */ }
+      }
       return { synced, provider: 'gmail-oauth' };
     }
     if (account.provider === 'msgraph-oauth') {
-      const msgs = await this.accounts.syncMicrosoftGraph(accountId, limit, { signal: effectiveSignal });
+      // An account synced by 4.3.0 or before has mails but no mark; the oldest of them is where to go on from,
+      // which also brings in what was skipped then.
+      const syncedUntil = this.supervisor.getCursor(accountId, 'INBOX')?.historyId ?? this.oldestFetchedAt(accountId);
+      const inbox = await this.accounts.syncMicrosoftGraph(accountId, limit, {
+        ...(syncedUntil !== undefined ? { syncedUntil } : {}),
+        isAlreadyIngested: (id) => this.isStored(externalMailId(`msgraph:${accountId}:${id}`)),
+        signal: effectiveSignal,
+      });
       if (isAccountStale()) return { synced: 0, provider: 'msgraph-oauth' };
-      for (const m of msgs) {
+      for (const m of inbox.messages) {
         if (isAccountStale()) return { synced, provider: 'msgraph-oauth' };
-        const extKey = `ext_${createHash('sha256').update(m.externalId).digest('base64url').slice(0, 32)}`;
-        const before = this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0;
+        const isNew = !this.isStored(externalMailId(m.externalId));
         this.ingestInbound({ ...m, accountId });
-        if (before === 0) synced += 1;
+        if (isNew) synced += 1;
+      }
+      if (isAccountStale()) return { synced, provider: 'msgraph-oauth' };
+      if (inbox.syncedUntil !== undefined) {
+        this.supervisor.saveCursor({ accountId, mailbox: 'INBOX', historyId: inbox.syncedUntil });
       }
       return { synced, provider: 'msgraph-oauth' };
     }
@@ -932,16 +1153,19 @@ export class EmailService {
       throw new Error(`IMAP credentials incomplete for account "${accountId}"`);
     }
     const cursor = this.supervisor.getCursor(accountId, 'INBOX');
-    const fetched = await fetchRecentViaImap({
+    const mailbox: ImapMailbox = {
       host: account.imapHost,
       port: account.imapPort ?? 993,
       user: creds.username,
       pass: creds.password,
+      dnsLookupFn: this.transport?.dnsLookupFn,
+      socketFactory: this.transport?.imapSocketFactory,
+    };
+    const fetched = await fetchRecentViaImap({
+      ...mailbox,
       limit,
       ...(cursor?.lastUid !== undefined ? { sinceUid: cursor.lastUid } : {}),
       ...(cursor?.uidValidity !== undefined ? { expectedUidValidity: cursor.uidValidity } : {}),
-      dnsLookupFn: this.transport?.dnsLookupFn,
-      socketFactory: this.transport?.imapSocketFactory,
       signal: effectiveSignal,
     });
     if (isAccountStale()) return { synced: 0, provider: 'imap-smtp' };
@@ -972,6 +1196,8 @@ export class EmailService {
         toAddr: m.toAddr,
         subject: m.subject,
         body: m.body,
+        ...(m.receivedAt !== undefined ? { receivedAt: m.receivedAt } : {}),
+        ...(m.arrivedAt !== undefined ? { arrivedAt: m.arrivedAt } : {}),
         ...(m.messageId ? { messageId: m.messageId } : {}),
         ...(m.inReplyTo ? { inReplyTo: m.inReplyTo } : {}),
         ...(m.references ? { references: m.references } : {}),
@@ -989,7 +1215,33 @@ export class EmailService {
         ...(maxUid > 0 || uidValidityReset ? { lastUid: maxUid } : {}),
       });
     }
+    this.startReread({ accountId, mailbox, uidValidity: uidValidity ?? 0, externalScope: accountId, isStopped: isAccountChanged });
     return { synced, provider: 'imap-smtp' };
+  }
+
+  /** Put the mails right that 4.3.0 stored from an IMAP mailbox, without making the sync wait for it. */
+  private startReread(input: {
+    readonly accountId: string;
+    readonly mailbox: ImapMailbox;
+    readonly uidValidity: number;
+    /** What stands for the mailbox in the ids of its mails. */
+    readonly externalScope: string;
+    readonly isStopped: () => boolean;
+  }): void {
+    const { accountId, uidValidity } = input;
+    if (this.rereading.has(accountId)) return;
+    this.rereading.add(accountId);
+    void rereadOldImapMails({
+      db: this.db,
+      accountId,
+      mailbox: { ...input.mailbox, signal: this.disposeController.signal },
+      uidValidity,
+      storedId: (uid) => externalMailId(`imap:${input.externalScope}:${uidValidity}:${uid}`),
+      hide: (text) => redactLocalText(text, this.extraSecrets()),
+      isStopped: input.isStopped,
+    })
+      .catch(() => { /* the next sync goes on with it */ })
+      .finally(() => this.rereading.delete(accountId));
   }
 
   /** Classify the owner's preferred reply register from recent sent emails using `emailStyleProfileBattery`. */
@@ -1064,7 +1316,44 @@ export class EmailService {
     return { cause: 'unknown', evaluatedBy: 'deterministic' };
   }
 
-  /** Sync inbound mail from configured IMAP or Gmail REST API into the local inbox store. */
+  /**
+   * Fetch new mail for every connected account and for the mailbox set up in the settings, if there is one.
+   * One that fails does not keep the others from being fetched; it fails as a whole only when nothing could be.
+   */
+  async syncAll(limit = 10): Promise<{
+    readonly synced: number;
+    readonly provider: string;
+    /** How many mailboxes there are. */
+    readonly mailboxes: number;
+    readonly failed: ReadonlyArray<{ readonly mailbox: string; readonly error: string }>;
+  }> {
+    const jobs: ReadonlyArray<{ readonly mailbox: string; readonly run: () => Promise<{ readonly synced: number; readonly provider: string }> }> = [
+      { mailbox: 'the mailbox set up in the settings', run: () => this.syncInbound(limit) },
+      ...this.accounts.listAccounts().map((a) => ({ mailbox: describeAccount(a), run: () => this.syncAccount(a.id, limit) })),
+    ];
+    const results = await Promise.allSettled(jobs.map((job) => job.run()));
+    const done: Array<{ readonly synced: number; readonly provider: string }> = [];
+    const failed: Array<{ readonly mailbox: string; readonly error: string }> = [];
+    results.forEach((r, i) => {
+      if (r.status === 'rejected') {
+        const error = r.reason instanceof Error ? r.reason.message : String(r.reason);
+        failed.push({ mailbox: jobs[i]!.mailbox, error: redactLocalText(error, this.extraSecrets()) });
+      } else if (r.value.provider !== 'none') {
+        done.push(r.value);
+      }
+    });
+    if (done.length === 0 && failed.length > 0) {
+      throw new Error(failed.map((f) => `Could not fetch mail for ${f.mailbox}: ${f.error}`).join('; '));
+    }
+    return {
+      synced: done.reduce((sum, r) => sum + r.synced, 0),
+      provider: [...new Set(done.map((r) => r.provider))].join(', ') || 'none',
+      mailboxes: done.length + failed.length,
+      failed,
+    };
+  }
+
+  /** Sync inbound mail from the IMAP or Gmail mailbox set up in the settings into the local inbox store. */
   async syncInbound(limit = 10): Promise<{ readonly synced: number; readonly provider: 'imap' | 'gmail' | 'none' }> {
     if (this.disposed) {
       throw new Error('EmailService has been disposed');
@@ -1073,14 +1362,12 @@ export class EmailService {
     if (this.disposed) return { synced: 0, provider: 'none' };
     const fetchImpl = this.transport?.fetchImpl ?? fetch;
     if (gmailToken) {
-      const listResp = await pinnedEmailHttpsFetch(
+      const request: GmailRequest = (url, maxMs = 15_000) => pinnedEmailHttpsFetch(url, fetchImpl, this.transport?.dnsLookupFn, {
+        headers: { authorization: `Bearer ${gmailToken}` },
+        signal: combineEmailSignals(maxMs, this.disposeController.signal),
+      });
+      const listResp = await request(
         `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${Math.min(25, Math.max(1, limit))}`,
-        fetchImpl,
-        this.transport?.dnsLookupFn,
-        {
-          headers: { authorization: `Bearer ${gmailToken}` },
-          signal: combineEmailSignals(15_000, this.disposeController.signal),
-        },
       );
       if (this.disposed) {
         await listResp.body?.cancel().catch(() => {});
@@ -1093,87 +1380,45 @@ export class EmailService {
       const listData = (await readBoundedJsonStrict(listResp, 256 * 1024, 'Gmail list')) as { messages?: Array<{ id?: string }> };
       if (this.disposed) return { synced: 0, provider: 'gmail' };
       let synced = 0;
+      const externalId = (gmailId: string): string => `gmail_${gmailId}`;
       for (const item of listData.messages ?? []) {
         if (this.disposed) return { synced, provider: 'gmail' };
         const rawId = item.id?.trim();
         if (!rawId || rawId === '.' || rawId === '..' || /[/\\?#@%\x00-\x1f\x7f\s]/.test(rawId)) continue;
-        const msgResp = await pinnedEmailHttpsFetch(
-          `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(rawId)}?format=full`,
-          fetchImpl,
-          this.transport?.dnsLookupFn,
-          {
-            headers: { authorization: `Bearer ${gmailToken}` },
-            signal: combineEmailSignals(15_000, this.disposeController.signal),
-          },
-        );
-        if (this.disposed) {
-          await msgResp.body?.cancel().catch(() => {});
-          return { synced, provider: 'gmail' };
-        }
-        if (!msgResp.ok) {
-          await msgResp.body?.cancel().catch(() => {});
-          continue;
-        }
-        type DirectGmailMsg = {
-          snippet?: string;
-          payload?: GmailMessagePart & { headers?: Array<{ name?: string; value?: string }> };
-        };
-        let msg: DirectGmailMsg | null = null;
-        let truncatedFallback = false;
-        try {
-          msg = (await readBoundedJsonStrict(msgResp, 512 * 1024, 'Gmail message')) as DirectGmailMsg;
-        } catch (fullErr) {
-          // H-15 / Cycle 7 #17 sibling: Only fall back to format=metadata on oversize/parse errors, not transient aborts/resets
-          if (!this.disposed && isBoundedJsonOversizeOrParseError(fullErr)) {
-            try {
-              const metaResp = await pinnedEmailHttpsFetch(
-                `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(rawId)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject`,
-                fetchImpl,
-                this.transport?.dnsLookupFn,
-                {
-                  headers: { authorization: `Bearer ${gmailToken}` },
-                  signal: combineEmailSignals(15_000, this.disposeController.signal),
-                },
-              );
-              if (metaResp.ok) {
-                msg = (await readBoundedJsonStrict(metaResp, 128 * 1024, 'Gmail message metadata')) as DirectGmailMsg;
-                truncatedFallback = true;
-              } else {
-                await metaResp.body?.cancel().catch(() => {});
-              }
-            } catch {
-              msg = null;
-            }
-          }
-        }
+        if (this.isStored(externalMailId(externalId(rawId)))) continue;
+        // The newest come first here and are stored one by one, so a mail that waited would wait behind every newer one.
+        const mail = await fetchGmailMail(request, rawId, { mayWait: false });
         if (this.disposed) return { synced, provider: 'gmail' };
-        if (!msg) continue;
-        const headers = msg.payload?.headers ?? [];
-        const hdr = (n: string): string => headers.find((h) => h.name?.toLowerCase() === n)?.value ?? '';
-        let fullBody: string;
-        if (truncatedFallback) {
-          fullBody = msg.snippet
-            ? `${msg.snippet}\n\n[Truncated: full message exceeded 512 KiB sync limit]`
-            : '[Truncated: full message exceeded 512 KiB sync limit]';
-        } else {
-          try {
-            fullBody = extractGmailBody(msg.payload, msg.snippet);
-          } catch {
-            fullBody = msg.snippet ?? '';
-          }
-        }
-        const externalId = `gmail_${rawId}`;
-        const extKey = `ext_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
-        const beforeCount = this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0;
+        if (typeof mail === 'string') continue;
+        const from = mail.header('from') ?? '';
+        const to = mail.header('to') ?? '';
+        const folder = gmailFolder(mail.labels, { from, to });
+        if (!folder || (folder === 'sent' && this.isStored(sentMailId(externalId(rawId))))) continue;
         this.ingestInbound({
-          externalId,
-          fromAddr: hdr('from') || 'unknown@gmail.com',
-          toAddr: hdr('to') || 'me@gmail.com',
-          subject: hdr('subject') || '(no subject)',
-          body: fullBody,
+          externalId: externalId(rawId),
+          fromAddr: from || 'unknown@gmail.com',
+          toAddr: to || (folder === 'sent' || folder === 'drafts' ? '' : 'me@gmail.com'),
+          subject: mail.header('subject') ?? '(no subject)',
+          body: mail.text,
+          ...(mail.receivedAt !== undefined ? { receivedAt: mail.receivedAt } : {}),
+          folder,
+          flags: mail.labels,
         });
-        if (beforeCount === 0) synced += 1;
+        synced += 1;
       }
+      try {
+        const input = {
+          accountId: 'default',
+          externalId,
+          request,
+          ownAddress: () => readGmailAddress(request),
+          isStale: () => this.disposed,
+        };
+        // Mails stored by 4.3.0 and before carry the time they were fetched as their date.
+        await this.alignGmailFolders({ ...input, mails: 'without labels', ignoreDates: true });
+        // Only the newest mails are listed above, so moves of the others within the last month are looked up here.
+        await this.alignGmailFolders({ ...input, mails: 'with labels', since: Date.now() - 30 * 24 * 3600_000 });
+      } catch { /* the mails are here; their folders are looked at again with the next sync */ }
       return { synced, provider: 'gmail' };
     }
 
@@ -1183,16 +1428,19 @@ export class EmailService {
       const { host: imapHost, port: imapPort, user: imapUser, pass: imapPass } = defaultImap;
       const defaultAccountId = `default-imap:${imapHost}:${imapUser}`;
       const cursor = this.supervisor.getCursor(defaultAccountId, 'INBOX');
-      const fetched = await fetchRecentViaImap({
+      const mailbox: ImapMailbox = {
         host: imapHost,
         port: imapPort,
         user: imapUser,
         pass: imapPass,
+        dnsLookupFn: this.transport?.dnsLookupFn,
+        socketFactory: this.transport?.imapSocketFactory,
+      };
+      const fetched = await fetchRecentViaImap({
+        ...mailbox,
         limit,
         ...(cursor?.lastUid !== undefined ? { sinceUid: cursor.lastUid } : {}),
         ...(cursor?.uidValidity !== undefined ? { expectedUidValidity: cursor.uidValidity } : {}),
-        dnsLookupFn: this.transport?.dnsLookupFn,
-        socketFactory: this.transport?.imapSocketFactory,
         signal: this.disposeController.signal,
       });
       if (this.disposed) return { synced: 0, provider: 'imap' };
@@ -1223,6 +1471,8 @@ export class EmailService {
           toAddr: m.toAddr || imapUser,
           subject: m.subject || '(no subject)',
           body: m.body,
+          ...(m.receivedAt !== undefined ? { receivedAt: m.receivedAt } : {}),
+          ...(m.arrivedAt !== undefined ? { arrivedAt: m.arrivedAt } : {}),
           ...(m.messageId ? { messageId: m.messageId } : {}),
           ...(m.inReplyTo ? { inReplyTo: m.inReplyTo } : {}),
           ...(m.references ? { references: m.references } : {}),
@@ -1240,18 +1490,18 @@ export class EmailService {
           ...(maxUid > 0 || uidValidityReset ? { lastUid: maxUid } : {}),
         });
       }
+      this.startReread({ accountId: 'default', mailbox, uidValidity: uidValidity ?? 0, externalScope: imapHost, isStopped: () => this.disposed });
       return { synced, provider: 'imap' };
     }
 
     return { synced: 0, provider: 'none' };
   }
 
-  /** Listing inbox messages records external exposure for the calling session. */
-  list(folder?: EmailFolder, limit = 50, sessionId?: string): EmailMessageRecord[] {
+  /** Listing received messages records external exposure for the calling session. */
+  list(folder?: EmailFolder, limit = 50, sessionId?: string, reader?: 'person' | 'agent'): EmailMessageRecord[] {
     if (folder !== undefined && !VALID_FOLDERS.has(folder)) {
       throw new Error(`Invalid email folder: "${String(folder)}"`);
     }
-    const normalizedSessionId = normalizeEmailSessionId(sessionId);
     const clampedLimit = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)));
     const rows = this.db.query<
       {
@@ -1262,18 +1512,11 @@ export class EmailService {
       [string | null, string | null, number]
     >('SELECT * FROM mod_emails WHERE (? IS NULL OR folder = ?) ORDER BY received_at DESC LIMIT ?')
       .all(folder ?? null, folder ?? null, clampedLimit);
-    return rows.map((r) => {
-      if (normalizedSessionId && r.folder === 'inbox' && this.isVerifiedSession(normalizedSessionId)) {
-        this.exposure?.record(normalizedSessionId, 'email', r.from_addr);
-        this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', r.from_addr, `${r.from_addr}\n${r.subject}\n${r.body}`);
-      }
-      return this.mapEmailRow(r);
-    });
+    return this.mailsFor(rows, normalizeEmailSessionId(sessionId), reader);
   }
 
   /** Reading an inbound email marks the reading session as externally exposed (prompt-injection defense). */
-  read(id: string, sessionId?: string): EmailMessageRecord {
-    const normalizedSessionId = normalizeEmailSessionId(sessionId);
+  read(id: string, sessionId?: string, reader?: 'person' | 'agent'): EmailMessageRecord {
     const r = this.db.query<
       {
         id: string; folder: string; from_addr: string; to_addr: string; subject: string; body: string; received_at: number;
@@ -1283,11 +1526,60 @@ export class EmailService {
       [string]
     >('SELECT * FROM mod_emails WHERE id = ?').get(id);
     if (!r) throw new Error(`Email not found: ${id}`);
-    if (normalizedSessionId && r.folder === 'inbox' && this.isVerifiedSession(normalizedSessionId)) {
-      this.exposure?.record(normalizedSessionId, 'email', r.from_addr);
-      this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', r.from_addr, `${r.from_addr}\n${r.subject}\n${r.body}`);
+    return this.mailsFor([r], normalizeEmailSessionId(sessionId), reader)[0]!;
+  }
+
+  private async configuredFromAddress(): Promise<string | undefined> {
+    return (await this.lookupAsync('SMTP_FROM')) ?? (await this.lookupAsync('SMTP_USER'));
+  }
+
+  /** The mailbox set up in the settings of this service instead of as an account; it is used where no account is named. */
+  async configuredSender(): Promise<{ readonly address?: string | undefined } | null> {
+    try {
+      if (!(await this.lookupAsync('GMAIL_ACCESS_TOKEN')) && !(await this.resolveDefaultSmtpConfigAsync())) return null;
+      const address = await this.configuredFromAddress();
+      return address ? { address } : {};
+    } catch {
+      return null;
     }
-    return this.mapEmailRow(r);
+  }
+
+  /** The connected account a mail goes out from when none is named: the only one that can send. */
+  private accountToSendFrom(fromAddr?: string): EmailAccountRecord {
+    const accounts = this.accounts.listAccounts();
+    const able = accounts.filter(canSendMail);
+    const named = able.filter((a) => a.emailAddress.toLowerCase() === fromAddr?.toLowerCase());
+    if (named[0]) return named[0];
+    if (able.length === 1) return able[0]!;
+    if (able.length > 1) {
+      throw new Error(`Several email accounts are connected. Name the one to send from: ${able.map(describeAccount).join(', ')}.`);
+    }
+    if (accounts.length > 0) {
+      throw new Error(`No connected email account can send mail. An SMTP host is missing for: ${accounts.map(describeAccount).join(', ')}.`);
+    }
+    throw new Error('No outbound email transport configured (connect an email account, or configure GMAIL_ACCESS_TOKEN / SMTP_HOST + SMTP_USER + SMTP_PASSWORD).');
+  }
+
+  /** The id of the account meant by its address or label; undefined for the mailbox set up in the settings. */
+  async senderNamed(name: string): Promise<string | undefined> {
+    const wanted = name.trim().toLowerCase();
+    const accounts = this.accounts.listAccounts();
+    const byAddress = accounts.filter((a) => a.emailAddress.toLowerCase() === wanted);
+    const matches = byAddress.length > 0 ? byAddress : accounts.filter((a) => a.label.toLowerCase() === wanted || a.id === name.trim());
+    const match = matches.find(canSendMail) ?? matches[0];
+    if (match && (byAddress.length > 0 || matches.length === 1)) return match.id;
+    const configured = await this.configuredSender();
+    if (!match && configured?.address?.toLowerCase() === wanted) return undefined;
+    const known = [...(configured?.address ? [configured.address] : []), ...accounts.map(describeAccount)];
+    throw new Error(
+      `${match ? 'Several email accounts are' : 'No email account is'} named "${name}". ${known.length > 0 ? `Use one of these addresses: ${known.join(', ')}.` : 'None is connected.'}`,
+    );
+  }
+
+  /** The connected account a mail belongs to, in words; undefined for the mailbox set up in the settings. */
+  accountOf(mail: EmailMessageRecord): string | undefined {
+    const account = mail.accountId && mail.accountId !== 'default' ? this.accounts.getAccount(mail.accountId) : null;
+    return account ? describeAccount(account) : undefined;
   }
 
   async send(input: {
@@ -1299,40 +1591,51 @@ export class EmailService {
     readonly inReplyTo?: string | undefined;
     readonly references?: readonly string[] | undefined;
     readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
-  }): Promise<EmailMessageRecord> {
+  }, author: MailAuthor = 'agent'): Promise<EmailMessageRecord> {
     const extra = this.extraSecrets();
+    const words = author === 'person' ? (text: string): string => text : (text: string): string => redactLocalText(text, extra);
     const rawTo = assertNoHeaderInjection(input.to, 'to');
-    if (!SINGLE_EMAIL_RE.test(rawTo)) {
+    const recipient = parseMailbox(rawTo);
+    if (!recipient) {
       throw new Error(`Invalid recipient email: "${redactLocalText(rawTo, extra)}"`);
     }
-    const targetAccount = input.accountId ? this.accounts.getAccount(input.accountId) : null;
+    let targetAccount = input.accountId ? this.accounts.getAccount(input.accountId) : null;
     if (input.accountId && !targetAccount) {
       throw new Error(`Unknown email account: ${input.accountId}`);
     }
-    const configuredFrom = targetAccount?.emailAddress ?? (await this.lookupAsync('SMTP_FROM')) ?? (await this.lookupAsync('SMTP_USER'));
-    const rawFrom = input.fromAddr !== undefined ? assertNoHeaderInjection(input.fromAddr, 'fromAddr') : (configuredFrom || 'operator@local.invalid');
-    if (input.fromAddr !== undefined && !SINGLE_EMAIL_RE.test(rawFrom)) {
-      throw new Error(`Invalid sender email: "${redactLocalText(rawFrom, extra)}"`);
+    const explicitFrom = input.fromAddr !== undefined ? assertNoHeaderInjection(input.fromAddr, 'fromAddr') : undefined;
+    if (explicitFrom !== undefined && !SINGLE_EMAIL_RE.test(explicitFrom)) {
+      throw new Error(`Invalid sender email: "${redactLocalText(explicitFrom, extra)}"`);
     }
     const rawSubject = assertNoHeaderInjection(input.subject, 'subject');
     if (!rawSubject) throw new Error('Email subject cannot be empty');
     const safeAttachments: MimeAttachmentSpec[] | undefined = input.attachments
-      ? validateAttachmentsBatch(input.attachments, extra).map((v) => ({
+      ? validateAttachmentsBatch(input.attachments, extra, words).map((v) => ({
           filename: v.filename,
           contentType: v.contentType,
           contentBase64: v.cleanB64,
         }))
       : undefined;
+    let gmailToken: string | undefined;
+    let defaultSmtp: Awaited<ReturnType<EmailService['resolveDefaultSmtpConfigAsync']>> = null;
+    if (!this.sender && !targetAccount) {
+      gmailToken = await this.lookupAsync('GMAIL_ACCESS_TOKEN');
+      defaultSmtp = gmailToken ? null : await this.resolveDefaultSmtpConfigAsync();
+      if (!gmailToken && !defaultSmtp) targetAccount = this.accountToSendFrom(explicitFrom);
+    }
+    const rawFrom = explicitFrom ?? targetAccount?.emailAddress ?? (await this.configuredFromAddress()) ?? 'operator@local.invalid';
 
-    const safeTo = redactLocalText(rawTo, extra);
-    const safeFrom = redactLocalText(rawFrom || 'operator@local', extra);
-    const safeSubject = redactLocalText(rawSubject, extra);
-    const safeBody = redactLocalText(input.body, extra);
+    // The header and the stored mail keep the name; the mail servers are given the address alone.
+    const safeTo = words(recipient.header);
+    const toAddress = words(recipient.address);
+    const safeFrom = words(rawFrom);
+    const safeSubject = words(rawSubject);
+    const safeBody = words(input.body);
     const safeInReplyTo = input.inReplyTo !== undefined
-      ? (redactLocalText(assertNoHeaderInjection(input.inReplyTo, 'inReplyTo'), extra) || undefined)
+      ? (words(assertNoHeaderInjection(input.inReplyTo, 'inReplyTo')) || undefined)
       : undefined;
     const safeReferences = input.references !== undefined
-      ? input.references.map((r) => redactLocalText(assertNoHeaderInjection(r, 'references'), extra)).filter(Boolean)
+      ? input.references.map((r) => words(assertNoHeaderInjection(r, 'references'))).filter(Boolean)
       : undefined;
     const composed = composeRfc5322Message({
       from: safeFrom,
@@ -1345,9 +1648,10 @@ export class EmailService {
     });
 
     let result: { readonly messageId: string } | undefined;
+    let gmailExternalId: string | undefined;
     if (this.sender) {
       result = await this.sender({
-        to: safeTo,
+        to: toAddress,
         subject: safeSubject,
         body: safeBody,
         ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
@@ -1376,9 +1680,12 @@ export class EmailService {
         }
         const sentData = (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail send')) as { id?: string };
         result = { messageId: sentData.id ?? composed.messageId };
+        if (sentData.id) gmailExternalId = `gmail:${targetAccount.id}:${sentData.id}`;
       } else if (targetAccount.provider === 'msgraph-oauth') {
         result = await this.accounts.sendViaMicrosoftGraph(targetAccount.id, {
-          to: safeTo,
+          to: toAddress,
+          ...(recipient.name ? { toName: words(recipient.name) } : {}),
+          asWritten: author === 'person',
           subject: safeSubject,
           body: safeBody,
           ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
@@ -1397,7 +1704,7 @@ export class EmailService {
           user: creds.username,
           pass: creds.password,
           from: safeFrom,
-          to: safeTo,
+          to: toAddress,
           subject: safeSubject,
           body: safeBody,
           rawRfc5322: composed.raw,
@@ -1408,7 +1715,6 @@ export class EmailService {
         });
       }
     } else {
-      const gmailToken = await this.lookupAsync('GMAIL_ACCESS_TOKEN');
       if (gmailToken) {
         const fetchImpl = this.transport?.fetchImpl ?? fetch;
         const raw = Buffer.from(composed.raw, 'utf8').toString('base64url');
@@ -1429,32 +1735,34 @@ export class EmailService {
         }
         const sentData = (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail send')) as { id?: string };
         result = { messageId: sentData.id ?? composed.messageId };
-      } else {
-        const defaultSmtp = await this.resolveDefaultSmtpConfigAsync();
-        if (defaultSmtp) {
-          result = await sendViaSmtp({
-            host: defaultSmtp.host,
-            port: defaultSmtp.port,
-            user: defaultSmtp.user,
-            pass: defaultSmtp.pass,
-            from: safeFrom,
-            to: safeTo,
-            subject: safeSubject,
-            body: safeBody,
-            rawRfc5322: composed.raw,
-            messageId: composed.messageId,
-            dnsLookupFn: this.transport?.dnsLookupFn,
-            socketFactory: this.transport?.smtpSocketFactory,
-            signal: this.disposeController.signal,
-          });
-        } else {
-          throw new Error('No outbound email transport configured (pass accountId for a registered email account, or configure GMAIL_ACCESS_TOKEN / SMTP_HOST + SMTP_USER + SMTP_PASSWORD).');
-        }
+        if (sentData.id) gmailExternalId = `gmail_${sentData.id}`;
+      } else if (defaultSmtp) {
+        result = await sendViaSmtp({
+          host: defaultSmtp.host,
+          port: defaultSmtp.port,
+          user: defaultSmtp.user,
+          pass: defaultSmtp.pass,
+          from: safeFrom,
+          to: toAddress,
+          subject: safeSubject,
+          body: safeBody,
+          rawRfc5322: composed.raw,
+          messageId: composed.messageId,
+          dnsLookupFn: this.transport?.dnsLookupFn,
+          socketFactory: this.transport?.smtpSocketFactory,
+          signal: this.disposeController.signal,
+        });
       }
     }
 
-    const rowId = `sent_${randomUUID().slice(0, 10)}`;
+    const gmailRowId = gmailExternalId ? sentMailId(gmailExternalId) : undefined;
+    const rowId = gmailRowId && !this.isStored(gmailRowId) ? gmailRowId : `sent_${randomUUID().slice(0, 10)}`;
+    if (gmailExternalId) {
+      // A sync that ran in between can have fetched Gmail's own copy already
+      this.db.query("DELETE FROM mod_emails WHERE id = ? AND folder = 'sent'").run(externalMailId(gmailExternalId));
+    }
     const receivedAt = Date.now();
+    const kept = { toAddr: redactPaymentCards(safeTo), subject: redactPaymentCards(safeSubject), body: redactPaymentCards(safeBody) };
     const refsStr = safeReferences && safeReferences.length > 0 ? safeReferences.join(' ') : null;
     const acctScope = targetAccount?.id ?? 'default';
     // M-15: Scope Message-ID thread merging strictly per accountId (never merge across different accounts)
@@ -1465,18 +1773,17 @@ export class EmailService {
     this.db.query(
       `INSERT INTO mod_emails (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr)
        VALUES (?, 'sent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(rowId, safeFrom, safeTo, safeSubject, safeBody, receivedAt, targetAccount?.id ?? 'default', threadId, composed.messageId, safeInReplyTo ?? null, refsStr);
+    ).run(rowId, safeFrom, kept.toAddr, kept.subject, kept.body, receivedAt, acctScope, threadId, composed.messageId, safeInReplyTo ?? null, refsStr);
     if (safeAttachments) {
-      for (const att of safeAttachments) this.storeAttachment(rowId, att);
+      for (const att of safeAttachments) this.storeAttachment(rowId, att, redactPaymentCards);
     }
     return {
       id: rowId,
       folder: 'sent',
       fromAddr: safeFrom,
-      toAddr: safeTo,
-      subject: safeSubject,
-      body: safeBody,
+      ...kept,
       receivedAt,
+      accountId: acctScope,
       threadId,
       messageId: composed.messageId,
       ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),

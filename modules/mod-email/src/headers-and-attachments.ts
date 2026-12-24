@@ -16,7 +16,25 @@ import {
   type MimeAttachmentSpec,
 } from './mime.ts';
 
-export type EmailFolder = 'inbox' | 'sent' | 'drafts';
+/** `archive` is received mail that Gmail does not have in the inbox (any more). */
+export const EMAIL_FOLDERS = ['inbox', 'sent', 'drafts', 'archive'] as const;
+export type EmailFolder = (typeof EMAIL_FOLDERS)[number];
+
+/** Whether a stored mail holds text by others: everything fetched, because an own mail can quote one. */
+export function isForeignMail(row: { readonly id: string; readonly folder: string }): boolean {
+  return row.folder === 'inbox' || row.folder === 'archive' || row.id.startsWith('ext_');
+}
+
+/** Whether the person can have written a stored mail; those are kept as written, passwords in the text included. */
+export function isOwnMail(mail: { readonly folder: string; readonly flags?: readonly string[] | undefined }): boolean {
+  return mail.folder === 'sent' || mail.folder === 'drafts' || (mail.flags ?? []).some((f) => f === 'SENT' || f === 'DRAFT');
+}
+
+/**
+ * Who wrote a mail. The person's own words are sent and kept as they are, only card numbers are masked in what is
+ * kept; what an agent writes goes out and is kept without anything secret.
+ */
+export type MailAuthor = 'person' | 'agent';
 
 export interface EmailMessageRecord {
   readonly id: string;
@@ -77,7 +95,7 @@ export interface EmailTransportOptions {
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
 }
 
-export const VALID_FOLDERS = new Set<EmailFolder>(['inbox', 'sent', 'drafts']);
+export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);
 export const SINGLE_EMAIL_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\]+\.[^\s@<>(),;:"\\]+$/;
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const MAX_ATTACHMENTS_PER_EMAIL = 10;
@@ -148,6 +166,31 @@ function unquoteDisplayPrefix(rawPrefix: string): string {
   return trimmed;
 }
 
+/** `Name <name@host>`, with the name in quotes where it holds characters that mean something in a header. */
+function formatMailbox(name: string, address: string): string {
+  if (!name) return address;
+  return RFC5322_DISPLAY_SPECIALS_RE.test(name)
+    ? `"${name.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}" <${address}>`
+    : `${name} <${address}>`;
+}
+
+/** The one person a mail goes to, given as `name@host` or `Name <name@host>`; undefined for anything else. */
+export function parseMailbox(raw: string): { readonly address: string; readonly name: string; readonly header: string } | undefined {
+  const text = raw.trim();
+  if (SINGLE_EMAIL_RE.test(text)) return { address: text, name: '', header: text };
+  const canonical = extractCanonicalEmailAddress(text);
+  if (!canonical) return undefined;
+  const open = findTopLevelAngleOpen(text);
+  if (open === -1) return { address: canonical, name: '', header: canonical };
+  const address = text.slice(open + 1, text.indexOf('>', open)).trim();
+  const prefix = text.slice(0, open).trim();
+  // `a@x.example, Ann <ann@y.example>` names two people
+  const unquoted = prefix.replace(/"(?:\\.|[^"\\])*"/g, '');
+  if (address.toLowerCase() !== canonical || (/[,;]/.test(unquoted) && unquoted.includes('@'))) return undefined;
+  const name = unquoteDisplayPrefix(prefix);
+  return { address, name, header: formatMailbox(name, address) };
+}
+
 /**
  * RFC 2047 §5/§6.2-safe address header formatter:
  * extracts canonical addr-spec from the RAW header BEFORE RFC 2047 decoding,
@@ -167,12 +210,7 @@ export function formatDecodedAddressHeader(rawHeader: string): string {
       const rawDisplay = cleanRaw.slice(0, ltIdx).trim();
       if (!rawDisplay) return `<${canonical}>`;
       const decodedDisplay = sanitizeInboundHeader(decodeRfc2047(unquoteDisplayPrefix(rawDisplay)));
-      if (!decodedDisplay) return `<${canonical}>`;
-      if (RFC5322_DISPLAY_SPECIALS_RE.test(decodedDisplay)) {
-        const escaped = decodedDisplay.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-        return `"${escaped}" <${canonical}>`;
-      }
-      return `${decodedDisplay} <${canonical}>`;
+      return decodedDisplay ? formatMailbox(decodedDisplay, canonical) : `<${canonical}>`;
     }
     return canonical;
   }
@@ -196,13 +234,19 @@ export function isBoundedJsonOversizeOrParseError(err: unknown): boolean {
   return /exceeded \d+ byte limit/i.test(msg);
 }
 
-export function validateAttachmentSize(att: MimeAttachmentSpec, extraSecrets?: readonly string[]): {
+/** Checks an attachment. `hide` takes out of its name what may not be sent or kept; by default everything secret. */
+export function validateAttachmentSize(
+  att: MimeAttachmentSpec,
+  extraSecrets?: readonly string[],
+  hide?: (text: string) => string,
+): {
   readonly filename: string;
   readonly contentType: string;
   readonly cleanB64: string;
   readonly sizeBytes: number;
 } {
-  const filename = sanitizeMimeFilename(redactLocalText(assertNoHeaderInjection(att.filename, 'attachment filename'), extraSecrets));
+  const rawFilename = assertNoHeaderInjection(att.filename, 'attachment filename');
+  const filename = sanitizeMimeFilename(redactLocalText(rawFilename, extraSecrets));
   const contentType = sanitizeMimeContentType(assertNoHeaderInjection(att.contentType || 'application/octet-stream', 'attachment content-type'));
   if (/\0/.test(att.contentBase64)) {
     throw new Error(`Email attachment "${filename}" contains invalid control characters in base64 content`);
@@ -220,12 +264,13 @@ export function validateAttachmentSize(att: MimeAttachmentSpec, extraSecrets?: r
   if (sizeBytes > MAX_ATTACHMENT_BYTES) {
     throw new Error(`Email attachment "${filename}" exceeds maximum allowed size (${MAX_ATTACHMENT_BYTES} bytes)`);
   }
-  return { filename, contentType, cleanB64, sizeBytes };
+  return { filename: hide ? sanitizeMimeFilename(hide(rawFilename)) : filename, contentType, cleanB64, sizeBytes };
 }
 
 export function validateAttachmentsBatch(
   attachments: readonly MimeAttachmentSpec[],
   extraSecrets?: readonly string[],
+  hide?: (text: string) => string,
 ): Array<{
   readonly filename: string;
   readonly contentType: string;
@@ -243,7 +288,7 @@ export function validateAttachmentsBatch(
   }> = [];
   let totalBytes = 0;
   for (const att of attachments) {
-    const v = validateAttachmentSize(att, extraSecrets);
+    const v = validateAttachmentSize(att, extraSecrets, hide);
     totalBytes += v.sizeBytes;
     if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
       throw new Error(

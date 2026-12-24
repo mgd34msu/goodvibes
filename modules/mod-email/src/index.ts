@@ -1,5 +1,6 @@
 export * from './accounts.ts';
 export * from './batteries.ts';
+export { extractGmailBody, type GmailMessagePart } from './gmail.ts';
 export * from './imap-protocol.ts';
 export * from './inbound-supervisor.ts';
 export * from './mime.ts';

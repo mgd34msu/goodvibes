@@ -961,44 +961,35 @@ function redactLocalTextCore(text: string, secretValues: readonly string[]): str
   collectInlineAssignmentSpans(text, preKeyIntervals, patternSpans);
 
   // 6. Inline payment card security codes (CVV/CVC/CSC/security code)
-  INLINE_CVV_DELIM_RE.lastIndex = 0;
-  while ((match = INLINE_CVV_DELIM_RE.exec(text)) !== null) {
-    const prefix = match[1]!;
-    const keyStart = match.index;
-    const valStart = keyStart + prefix.length;
-    if (!overlapsMergedIntervals(keyStart, valStart, preKeyIntervals)) {
-      patternSpans.push({
-        start: valStart,
-        end: keyStart + match[0].length,
-        replacement: '[REDACTED_CVV]',
-        priority: 70,
-      });
-    }
-  }
-  INLINE_CVV_CAMEL_RE.lastIndex = 0;
-  while ((match = INLINE_CVV_CAMEL_RE.exec(text)) !== null) {
-    const prefix = match[1]!;
-    const keyStart = match.index;
-    const valStart = keyStart + prefix.length;
-    if (!overlapsMergedIntervals(keyStart, valStart, preKeyIntervals)) {
-      patternSpans.push({
-        start: valStart,
-        end: keyStart + match[0].length,
-        replacement: '[REDACTED_CVV]',
-        priority: 70,
-      });
-    }
-  }
+  collectCvvSpans(text, preKeyIntervals, patternSpans);
 
   // 7. Luhn + IIN payment cards
   collectPaymentCardSpans(text, patternSpans);
 
-  if (exactSpans.length === 0 && patternSpans.length === 0) return text;
-  const allSpans = exactSpans.length === 0
-    ? patternSpans
-    : patternSpans.length === 0
-      ? exactSpans
-      : [...exactSpans, ...patternSpans];
+  return replaceSpans(text, [...exactSpans, ...patternSpans]);
+}
+
+function collectCvvSpans(text: string, preKeyIntervals: readonly Interval[], outSpans: RedactionSpan[]): void {
+  for (const pattern of [INLINE_CVV_DELIM_RE, INLINE_CVV_CAMEL_RE]) {
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(text)) !== null) {
+      const keyStart = match.index;
+      const valStart = keyStart + match[1]!.length;
+      if (!overlapsMergedIntervals(keyStart, valStart, preKeyIntervals)) {
+        outSpans.push({
+          start: valStart,
+          end: keyStart + match[0].length,
+          replacement: '[REDACTED_CVV]',
+          priority: 70,
+        });
+      }
+    }
+  }
+}
+
+function replaceSpans(text: string, allSpans: RedactionSpan[]): string {
+  if (allSpans.length === 0) return text;
   allSpans.sort((a, b) => a.start - b.start || b.end - a.end || b.priority - a.priority);
 
   const merged: RedactionSpan[] = [];
@@ -1032,6 +1023,14 @@ function redactLocalTextCore(text: string, secretValues: readonly string[]): str
   }
   if (cursor < text.length) out += text.slice(cursor);
   return out;
+}
+
+/** Mask only card numbers and their security codes, for what a person writes themselves and is kept as written. */
+export function redactPaymentCards(text: string): string {
+  const spans: RedactionSpan[] = [];
+  collectCvvSpans(text, [], spans);
+  collectPaymentCardSpans(text, spans);
+  return replaceSpans(text, spans);
 }
 
 /** Mask verified credentials and payment cards in plain text without ever throwing on truncated quotes. */

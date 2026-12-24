@@ -8,6 +8,18 @@ import { CardExpiryFields, formatExpiry, isCurrentExpiry, NO_EXPIRY } from './Ca
 import { HaEntityList, type HaEntity } from './HaEntityList.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
+type MailFolder = 'inbox' | 'sent' | 'drafts' | 'archive';
+
+const MAIL_FOLDERS: ReadonlyArray<{ readonly id: MailFolder; readonly name: string; readonly whenEmpty: string }> = [
+  { id: 'inbox', name: 'Inbox', whenEmpty: 'No received mail yet.' },
+  { id: 'sent', name: 'Sent', whenEmpty: 'No sent mail yet.' },
+  { id: 'drafts', name: 'Drafts', whenEmpty: 'No drafts.' },
+  { id: 'archive', name: 'Archived', whenEmpty: 'No archived mail.' },
+];
+
+/** How much of each mail the list shows; the whole text comes with opening it. */
+const MAIL_PREVIEW_CHARS = 180;
+
 type PersonalTab = 'mail' | 'calendar' | 'occasions' | 'checkins' | 'payments' | 'home' | 'profile';
 
 const PERSONAL_MODS: Record<PersonalTab, string> = {
@@ -29,8 +41,13 @@ export function PersonalView(props: {
   const [tab, setTab] = useState<PersonalTab>('calendar');
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
 
-  const [emails, setEmails] = useState<Array<{ id: string; fromAddr: string; subject: string; body: string }>>([]);
-  const [emailAccounts, setEmailAccounts] = useState<Array<{ id: string; label: string; provider: string; emailAddress: string }>>([]);
+  const [emails, setEmails] = useState<Array<{ id: string; fromAddr: string; toAddr: string; subject: string; body: string }>>([]);
+  /** The folder the listed mail is from; the ref is the one asked for last, which may still be loading. */
+  const [mailFolder, setMailFolder] = useState<MailFolder>('inbox');
+  const mailFolderRef = useRef<MailFolder>('inbox');
+  const [emailAccounts, setEmailAccounts] = useState<Array<{ id: string; label: string; provider: string; emailAddress: string; smtpHost?: string }>>([]);
+  /** A mailbox set up in the settings of the service, next to the connected accounts. */
+  const [configuredMailSender, setConfiguredMailSender] = useState<{ address?: string } | null>(null);
   const [emailExpectations, setEmailExpectations] = useState<Array<{
     readonly id: string;
     readonly label: string;
@@ -45,7 +62,7 @@ export function PersonalView(props: {
   const [expFromPattern, setExpFromPattern] = useState('');
   const [expSubjectPattern, setExpSubjectPattern] = useState('');
   const [expTtlHours, setExpTtlHours] = useState('72');
-  const [selectedEmail, setSelectedEmail] = useState<{ id: string; fromAddr: string; toAddr?: string; subject: string; body: string; createdAt?: number } | null>(null);
+  const [selectedEmail, setSelectedEmail] = useState<{ id: string; folder: MailFolder; fromAddr: string; toAddr?: string; subject: string; body: string; accountId?: string; createdAt?: number } | null>(null);
   const [events, setEvents] = useState<Array<{
     readonly id: string;
     readonly title: string;
@@ -180,6 +197,16 @@ export function PersonalView(props: {
   const [mailTo, setMailTo] = useState('');
   const [mailSubject, setMailSubject] = useState('');
   const [mailBody, setMailBody] = useState('');
+  /** The account chosen to send from; '' is the mailbox from the settings, null the first in the list. */
+  const [mailFrom, setMailFrom] = useState<string | null>(null);
+  const [syncingMail, setSyncingMail] = useState(false);
+  const mailSenders = [
+    ...(configuredMailSender ? [{ id: '', name: configuredMailSender.address ?? 'The mailbox set up in the settings' }] : []),
+    ...emailAccounts.filter((a) => a.provider !== 'imap-smtp' || a.smtpHost).map((a) => ({ id: a.id, name: `${a.label} (${a.emailAddress})` })),
+  ];
+  const mailSender = mailSenders.find((s) => s.id === mailFrom) ?? mailSenders[0];
+  const shownMailFolder = MAIL_FOLDERS.find((f) => f.id === mailFolder)!;
+  const listsOwnMail = mailFolder === 'sent' || mailFolder === 'drafts';
   const [mailAccLabel, setMailAccLabel] = useState('');
   const [mailAccProvider, setMailAccProvider] = useState<'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth'>('imap-smtp');
   const [mailAccAddr, setMailAccAddr] = useState('');
@@ -280,7 +307,12 @@ export function PersonalView(props: {
       setDisabledMod(null);
       setConfirmAction(null);
       setEmails([]);
+      mailFolderRef.current = 'inbox';
+      setMailFolder('inbox');
       setEmailAccounts([]);
+      setConfiguredMailSender(null);
+      setMailFrom(null);
+      setSyncingMail(false);
       setEmailExpectations([]);
       setExpLabel('');
       setExpFromPattern('');
@@ -349,14 +381,18 @@ export function PersonalView(props: {
     setDisabledMod(null);
     try {
       if (targetTab === 'mail') {
+        const folder = mailFolderRef.current;
         const [res, accRes, expRes] = await Promise.all([
-          reqClient.call<{ messages: typeof emails }>('email.list', {}),
-          reqClient.call<{ accounts: typeof emailAccounts }>('email.accounts.list', {}).catch(() => ({ accounts: [] })),
+          reqClient.call<{ messages: typeof emails }>('email.list', { folder, previewChars: MAIL_PREVIEW_CHARS }),
+          reqClient.call<{ accounts: typeof emailAccounts; configuredSender?: { address?: string } }>('email.accounts.list', {})
+            .catch(() => ({ accounts: [], configuredSender: undefined })),
           reqClient.call<{ expectations?: typeof emailExpectations }>('email.expectations.list', {}).catch(() => ({ expectations: [] })),
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setEmails(res.messages ?? []);
+        setMailFolder(folder);
         setEmailAccounts(accRes.accounts ?? []);
+        setConfiguredMailSender(accRes.configuredSender ?? null);
         setEmailExpectations(expRes.expectations ?? []);
       } else if (targetTab === 'calendar') {
         const fromIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
@@ -977,17 +1013,39 @@ export function PersonalView(props: {
                   <button
                     type="button"
                     className="gv-btn"
-                    onClick={() => void runGuardedMutation(
-                      (c) => c.call<{ synced: number; provider: string }>('email.sync', { limit: 15 }),
-                      async (res) => {
-                        await loadTab();
-                        onNotify(`Synced ${res.synced} message(s) (${res.provider})`, 'success');
-                      },
-                    )}
+                    disabled={syncingMail}
+                    onClick={async () => {
+                      setSyncingMail(true);
+                      await runGuardedMutation(
+                        (c) => c.call<{ synced: number; mailboxes: number; failed: ReadonlyArray<{ mailbox: string; error: string }> }>(
+                          'email.sync',
+                          { limit: 15 },
+                          { timeoutMs: 120_000 },
+                        ),
+                        async (res) => {
+                          await loadTab();
+                          if (res.mailboxes === 0) {
+                            onNotify('No email account is connected. Connect one below.', 'info');
+                            return;
+                          }
+                          const news = res.synced === 0 ? 'No new mail' : `Fetched ${res.synced} new mail${res.synced === 1 ? '' : 's'}`;
+                          if (res.failed.length === 0) onNotify(news, 'success');
+                          else onNotify(`${news}. ${res.failed.map((f) => `Could not fetch mail for ${f.mailbox}: ${f.error}`).join('; ')}`, 'error');
+                        },
+                      );
+                      if (mountedRef.current) setSyncingMail(false);
+                    }}
                   >
-                    Sync Inbox
+                    {syncingMail ? 'Syncing…' : 'Sync Inbox'}
                   </button>
                 </div>
+                {mailSender && (mailSenders.length > 1 ? (
+                  <select className="gv-input" aria-label="Send from" value={mailSender.id} onChange={(e) => setMailFrom(e.target.value)}>
+                    {mailSenders.map((s) => <option key={s.id} value={s.id}>From: {s.name}</option>)}
+                  </select>
+                ) : (
+                  <div className="gv-muted" style={{ fontSize: 12 }}>From: {mailSender.name}</div>
+                ))}
                 <input className="gv-input" placeholder="To (recipient@example.com)" value={mailTo} onChange={(e) => setMailTo(e.target.value)} />
                 <input className="gv-input" placeholder="Subject" value={mailSubject} onChange={(e) => setMailSubject(e.target.value)} />
                 <textarea className="gv-input" rows={4} placeholder="Message body..." value={mailBody} onChange={(e) => setMailBody(e.target.value)} />
@@ -1002,9 +1060,14 @@ export function PersonalView(props: {
                     sendingEmailRef.current = true;
                     setSendingEmail(true);
                     try {
-                      await reqClient.call('email.send', { to: mailTo.trim(), subject: mailSubject.trim(), body: mailBody });
+                      await reqClient.call('email.send', {
+                        to: mailTo.trim(),
+                        subject: mailSubject.trim(),
+                        body: mailBody,
+                        ...(mailSender?.id ? { accountId: mailSender.id } : {}),
+                      });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setMailTo(''); setMailSubject(''); setMailBody('');
+                      setMailTo(''); setMailSubject(''); setMailBody(''); setMailFrom(null);
                       await loadTab();
                       if (isCurrentHost(reqClient, reqHostGen)) onNotify('Sent email', 'success');
                     } catch (err) {
@@ -1163,9 +1226,27 @@ export function PersonalView(props: {
                 ))}
               </div>
               <div className="gv-card">
-                <strong>Inbox ({emails.length})</strong>
+                <div className="gv-row-wrap">
+                  {MAIL_FOLDERS.map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      className={`gv-btn ${mailFolder === f.id ? 'gv-btn-accent' : ''}`}
+                      aria-pressed={mailFolder === f.id}
+                      onClick={() => {
+                        mailFolderRef.current = f.id;
+                        emailReadGenRef.current += 1;
+                        setSelectedEmail(null);
+                        void loadTab('mail');
+                      }}
+                    >
+                      {f.name}
+                    </button>
+                  ))}
+                </div>
+                <strong>{shownMailFolder.name} ({emails.length})</strong>
                 {emails.length === 0 ? (
-                  <div className="gv-muted">No messages ingested yet.</div>
+                  <div className="gv-muted">{shownMailFolder.whenEmpty}</div>
                 ) : (
                   emails.map((em) => (
                     <div key={em.id} className="gv-card">
@@ -1180,7 +1261,7 @@ export function PersonalView(props: {
                             const reqHostGen = hostGenRef.current;
                             const reqGen = ++emailReadGenRef.current;
                             try {
-                              const full = await reqClient.call<{ id: string; fromAddr: string; toAddr?: string; subject: string; body: string; createdAt?: number } | null>(
+                              const full = await reqClient.call<typeof selectedEmail>(
                                 'email.read',
                                 { id: em.id },
                               );
@@ -1200,8 +1281,10 @@ export function PersonalView(props: {
                           Read
                         </button>
                       </div>
-                      <div className="gv-muted" style={{ fontSize: 12 }}>From: {em.fromAddr}</div>
-                      <div>{em.body.slice(0, 180)}</div>
+                      <div className="gv-muted" style={{ fontSize: 12 }}>
+                        {listsOwnMail ? `To: ${em.toAddr}` : `From: ${em.fromAddr}`}
+                      </div>
+                      <div>{em.body}</div>
                     </div>
                   ))
                 )}
@@ -1210,17 +1293,26 @@ export function PersonalView(props: {
                     <div className="gv-row-between">
                       <strong>{selectedEmail.subject}</strong>
                       <div className="gv-row">
-                        <button
-                          type="button"
-                          className="gv-btn"
-                          onClick={() => {
-                            setMailTo(selectedEmail.fromAddr);
-                            setMailSubject(selectedEmail.subject.startsWith('Re:') ? selectedEmail.subject : `Re: ${selectedEmail.subject}`);
-                            onNotify('Prefilled reply composer', 'info');
-                          }}
-                        >
-                          Reply
-                        </button>
+                        {selectedEmail.folder !== 'drafts' && (
+                          <button
+                            type="button"
+                            className="gv-btn"
+                            onClick={() => {
+                              setMailTo(selectedEmail.folder === 'sent' ? selectedEmail.toAddr ?? '' : selectedEmail.fromAddr);
+                              setMailSubject(selectedEmail.subject.startsWith('Re:') ? selectedEmail.subject : `Re: ${selectedEmail.subject}`);
+                              const cameTo = mailSenders.find((s) => s.id === (selectedEmail.accountId === 'default' ? '' : selectedEmail.accountId ?? ''));
+                              setMailFrom(cameTo?.id ?? null);
+                              onNotify(
+                                cameTo || !mailSenders[0]
+                                  ? 'Prefilled reply composer'
+                                  : `The account this mail is in cannot send. Your reply goes out from ${mailSenders[0].name}.`,
+                                'info',
+                              );
+                            }}
+                          >
+                            Reply
+                          </button>
+                        )}
                         <button type="button" className="gv-btn" onClick={() => setSelectedEmail(null)}>Close</button>
                       </div>
                     </div>

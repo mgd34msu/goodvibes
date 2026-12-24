@@ -8,6 +8,7 @@ import {
   SINGLE_EMAIL_RE,
   UNRESOLVED_MAIL_SECRET_REF_RE,
 } from './headers-and-attachments.ts';
+import { composeRfc5322Message } from './mime.ts';
 import {
   connectPinnedMailSocket,
   createLineSocketReader,
@@ -147,19 +148,10 @@ export async function sendViaSmtp(config: {
     if (dataRes.code !== 354) throw new Error(`SMTP DATA failed (${dataRes.code})`);
 
     // RFC 5321 dot-stuffing (use full composed RFC 5322 message when provided so threading + attachments travel intact)
-    const rawMsg = config.rawRfc5322
-      ? config.rawRfc5322.replace(/\r\n|\r|\n/g, '\r\n').replace(/^\./gm, '..')
-      : [
-          `Message-ID: ${msgId}`,
-          `Date: ${new Date().toUTCString()}`,
-          `From: ${fromAddr}`,
-          `To: ${toAddr}`,
-          `Subject: ${subject}`,
-          'MIME-Version: 1.0',
-          'Content-Type: text/plain; charset=utf-8',
-          '',
-          config.body.replace(/\r\n|\r|\n/g, '\r\n').replace(/^\./gm, '..'),
-        ].join('\r\n');
+    const rawMsg = (config.rawRfc5322
+      ?? composeRfc5322Message({ messageId: msgId, from: fromAddr, to: toAddr, subject, body: config.body }).raw)
+      .replace(/\r\n|\r|\n/g, '\r\n')
+      .replace(/^\./gm, '..');
     sock.write(`${rawMsg}\r\n.\r\n`);
     const doneRes = await io.readSmtpResponse();
     if (doneRes.code !== 250) throw new Error(`SMTP message rejected (${doneRes.code})`);

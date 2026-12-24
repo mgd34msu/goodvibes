@@ -280,7 +280,7 @@ describe('mod-channels', () => {
 
     // P1-3 #1: Slack Socket Mode requires existing enabled profile, filters by profile.target & bot_id, and supports multiple profiles concurrently
     await expect(mgr.startSlackSocketMode('nonexistent')).rejects.toThrow(/Unknown slack channel/i);
-    const s1 = mgr.upsertProfile({ id: 'ch_s1', kind: 'slack', label: 'Ops', target: 'C_OPS' });
+    const s1 = mgr.upsertProfile({ id: 'ch_s1', kind: 'slack', label: 'Ops', target: 'C_OPS', allowedSenderIds: ['U1'] });
     const s2 = mgr.upsertProfile({ id: 'ch_s2', kind: 'slack', label: 'Eng', target: 'C_ENG' });
     await mgr.startSlackSocketMode(s1.id, 'sess-s1');
     await mgr.startSlackSocketMode(s2.id, 'sess-s2');
@@ -296,7 +296,7 @@ describe('mod-channels', () => {
     expect(inbound.some((m) => m.content === 'deploy now')).toBe(true);
 
     // P1-3 #1: Discord Gateway filters strictly by profile.target
-    const d1 = mgr.upsertProfile({ id: 'ch_d1', kind: 'discord', label: 'Alerts', target: '111222333' });
+    const d1 = mgr.upsertProfile({ id: 'ch_d1', kind: 'discord', label: 'Alerts', target: '111222333', allowedSenderIds: ['u2'] });
     await mgr.startDiscordGateway(d1.id, 'sess-d1');
     const wsD1 = createdSockets[2]!;
     wsD1.emitMessage(JSON.stringify({ op: 0, s: 1, t: 'MESSAGE_CREATE', d: { id: 'dm1', channel_id: '999888777', content: 'other guild', author: { id: 'u2', username: 'bob', bot: false } } }));
@@ -1087,9 +1087,11 @@ describe('mod-channels', () => {
       expect(ingested.length).toBe(1);
       expect(ingested[0]?.content).toBe('owner message');
 
-      // Wildcard sender (`100:*`) accepts any sender on phoneNumberId 100, rejects other phoneNumberId
-      const wildProf = mgr.upsertProfile({ id: 'ch_wa_wild', kind: 'whatsapp', label: 'Wild WA', target: '100:*' });
-      const wildOk = mkWaBody('100', 'wm-wild-ok', '15558888888', 'any sender ok');
+      // `100:*` receives from any number on phoneNumberId 100, but passes on only the numbers added to it
+      const wildProf = mgr.upsertProfile({ id: 'ch_wa_wild', kind: 'whatsapp', label: 'Wild WA', target: '100:*', allowedSenderIds: ['+1 555 888 8888'] });
+      const wildNotAdded = mkWaBody('100', 'wm-wild-not-added', '15557777777', 'a number that is not added');
+      expect(mgr.ingestWhatsAppWebhook(wildProf.id, wildNotAdded, sign(wildNotAdded))).toEqual([]);
+      const wildOk = mkWaBody('100', 'wm-wild-ok', '15558888888', 'my own number');
       expect(mgr.ingestWhatsAppWebhook(wildProf.id, wildOk, sign(wildOk)).length).toBe(1);
       const wildBad = mkWaBody('200', 'wm-wild-bad', '15558888888', 'wrong phone id');
       expect(mgr.ingestWhatsAppWebhook(wildProf.id, wildBad, sign(wildBad))).toEqual([]);
@@ -1344,7 +1346,7 @@ describe('mod-channels', () => {
       const mgr = new ChannelManager(db, undefined, undefined, {
         secretResolver: (k) => (k === 'WHATSAPP_APP_SECRET' ? appSecret : undefined),
       });
-      const wildcardChan = mgr.upsertProfile({ id: 'ch_wa_r18_wild', kind: 'whatsapp', label: 'WA Wildcard', target: '100:*' });
+      const wildcardChan = mgr.upsertProfile({ id: 'ch_wa_r18_wild', kind: 'whatsapp', label: 'WA Wildcard', target: '100:*', allowedSenderIds: ['15559990000', '15551234567'] });
       const pinnedChan = mgr.upsertProfile({ id: 'ch_wa_r18_pinned', kind: 'whatsapp', label: 'WA Pinned', target: '100:+15551234567' });
 
       const sign = (body: string): string => `sha256=${createHmac('sha256', appSecret).update(body).digest('hex')}`;
@@ -1860,7 +1862,7 @@ describe('mod-channels', () => {
 
       // Inbound message persistence also redacts custom unprefixed vault secret
       const inbound = mgr.receiveInbound({
-        channelId: slackCh.id,
+        channelId: ntfyCh.id,
         sender: 'ops',
         content: `Received ${customSecret}`,
         sessionId: 'sess-r25-ch',
@@ -2291,7 +2293,7 @@ describe('mod-channels', () => {
         ['ch_whatsapp_r31', 'whatsapp', '1001:15551234567'],
         ['ch_ntfy_r31', 'ntfy', 'https://ntfy.example.test/alerts'],
       ] as const) {
-        mgr.upsertProfile({ id, kind, label: id, target });
+        mgr.upsertProfile({ id, kind, label: id, target, allowedSenderIds: ['alice', 'bob'] });
       }
 
       const synthDottedPan = ['4111', '1111', '1111', '1111'].join('.');

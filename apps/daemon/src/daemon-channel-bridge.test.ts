@@ -130,18 +130,18 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
           },
         }),
       });
-      const upsertJson = (await upsertRes.json()) as { ok: boolean; result?: { id: string; projectId?: string } };
+      const upsertJson = (await upsertRes.json()) as { ok: boolean; result?: { id: string; projectId?: string; accountCode?: string } };
       expect(upsertJson.ok).toBe(true);
       const slackChId = upsertJson.result!.id;
       expect(upsertJson.result?.projectId).toBe(projA.id);
 
       const sessBefore = new Set(daemon.sink.listSessions().map((s) => s.id));
 
-      const sendSlackWebhook = async (ts: string, text: string): Promise<void> => {
+      const sendSlackWebhook = async (ts: string, text: string, user = 'U_BOB'): Promise<number | undefined> => {
         const rawBody = JSON.stringify({
           type: 'event_callback',
           event_id: `ev_${ts}`,
-          event: { type: 'message', channel: 'C_PROJA_THREAD', user: 'U_BOB', text, ts },
+          event: { type: 'message', channel: 'C_PROJA_THREAD', user, text, ts },
         });
         const reqTs = String(Math.floor(Date.now() / 1000));
         const sig = `v0=${createHmac('sha256', 'slack-test-signing-key').update(`v0:${reqTs}:${rawBody}`).digest('hex')}`;
@@ -155,13 +155,18 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
           body: rawBody,
         });
         expect(r.status).toBe(200);
-        const json = (await r.json()) as { ok?: boolean; accepted?: number };
-        expect(json.accepted).toBe(1);
+        return ((await r.json()) as { ok?: boolean; accepted?: number }).accepted;
       };
+
+      // 0. The webhook passes nothing on until an account is added; the code adds it and is not passed on either
+      expect(await sendSlackWebhook('1700000000.0001', 'Before my account is added')).toBe(0);
+      expect(await sendSlackWebhook('1700000000.0002', upsertJson.result!.accountCode!)).toBe(0);
+      expect(await sendSlackWebhook('1700000000.0003', 'From an account that is not added', 'U_ALICE')).toBe(0);
+      expect(daemon.sink.listSessions().filter((s) => !sessBefore.has(s.id))).toEqual([]);
 
       // 1. First Slack webhook message (no sessionId) -> creates session in Project A and replies back redacted!
       const reply1Done = waitForReplies(slackChId, 1);
-      await sendSlackWebhook('1700000001.0001', 'First message for Project A');
+      expect(await sendSlackWebhook('1700000001.0001', 'First message for Project A')).toBe(1);
       await reply1Done;
 
       const newSessionsAfter1 = daemon.sink.listSessions().filter((s) => !sessBefore.has(s.id));
@@ -175,7 +180,7 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
 
       // 2. Follow-up Slack message from same channel & sender MUST reuse the exact same bound session and reply back!
       const reply2Done = waitForReplies(slackChId, 2);
-      await sendSlackWebhook('1700000002.0002', 'Follow-up question in same chat');
+      expect(await sendSlackWebhook('1700000002.0002', 'Follow-up question in same chat')).toBe(1);
       await reply2Done;
 
       const newSessionsAfter2 = daemon.sink.listSessions().filter((s) => !sessBefore.has(s.id));
@@ -377,6 +382,7 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
             kind: 'slack',
             label: 'Slack Ops',
             target: 'C_SLACK_OPS',
+            allowedSenderIds: ['U_ALICE'],
             enabled: true,
             projectId: proj.id,
           },

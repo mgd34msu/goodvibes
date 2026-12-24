@@ -230,6 +230,7 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
         label: 'Slack Private Ops',
         kind: 'slack',
         target: 'C_OPS_PRIVATE',
+        allowedSenderIds: ['U_ALICE', 'U_BOB'],
         enabled: true,
       });
       expect(privateProf.ok).toBe(true);

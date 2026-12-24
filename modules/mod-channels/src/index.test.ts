@@ -10,8 +10,8 @@ describe('mod-channels', () => {
       const exposure = new ExposureTracker();
       const delivered: string[] = [];
       const mgr = new ChannelManager(db, exposure, async (_p, text) => { delivered.push(text); return { delivered: true }; });
-      const ch = mgr.upsertProfile({ kind: 'slack', label: 'Ops', target: '#ops' });
-      mgr.receiveInbound({ channelId: ch.id, sender: 'external-user', content: 'Deploy now', sessionId: 'sess-1' });
+      const ch = mgr.upsertProfile({ kind: 'slack', label: 'Ops', target: '#ops', allowedSenderIds: ['U_ME'] });
+      mgr.receiveInbound({ channelId: ch.id, sender: 'U_ME', content: 'Deploy now', sessionId: 'sess-1' });
       expect(exposure.isExposed('sess-1')).toBe(true);
       await mgr.send(ch.id, 'Ack');
       expect(delivered).toEqual(['Ack']);

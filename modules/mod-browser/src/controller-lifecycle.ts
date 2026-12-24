@@ -7,7 +7,9 @@ import {
   readBoundedTextStream,
 } from '@goodvibes/sandbox';
 import { CdpSessionClient } from './cdp-client.ts';
-import type { BrowserControllerHost } from './controller-host.ts';
+import type { AttachedChildTarget, BrowserControllerHost } from './controller-host.ts';
+import { OpenedTabs } from './opened-tabs.ts';
+import { PageBoxOpenError } from './page-box.ts';
 import {
   buildPageNetworkGuardScript,
   evaluateCdpInterceptedRequest,
@@ -17,9 +19,10 @@ import {
   type BrowserPageSession,
 } from './url-guard.ts';
 
+/** `openTabId` is a tab that a page has opened and that already shows `safeUrl`: it becomes a page instead of a new tab. */
 export async function tryOpenViaCdpImpl(
   host: BrowserControllerHost,
-  safeUrl: URL, sessionId?: string): Promise<BrowserPageSession | null> {
+  safeUrl: URL, sessionId?: string, openTabId?: string): Promise<BrowserPageSession | null> {
     const cdpBaseUrl = host.effectiveCdpBaseUrl();
     if (!cdpBaseUrl) return null;
     const openGen = host.getClearGen();
@@ -34,12 +37,15 @@ export async function tryOpenViaCdpImpl(
     let fatalSecurityError: Error | null = null;
     let blockedRequestReason: string | null = null;
     let unregisterPrimaryClaimCb: (() => void) | null = null;
+    const claimPrimaryTarget = (id: string): void => {
+      host.ownPrimaryTargetIds.add(id);
+      for (const cb of [...host.ownPrimaryTargetClaimCallbacks]) {
+        try { cb(id); } catch { /* ignore */ }
+      }
+    };
     const preExistingTargetIds = new Set<string>();
     const childTargetIds = new Set<string>();
-    const childTargetsBySessionId = new Map<
-      string,
-      { readonly targetId?: string | undefined; readonly type?: string | undefined; readonly url?: string | undefined }
-    >();
+    const childTargetsBySessionId = new Map<string, AttachedChildTarget>();
     const guardTag = host.controllerGuardTag;
     const networkGuardScript = buildPageNetworkGuardScript({
       blockWebSockets: !host.allowPageWebSockets,
@@ -155,17 +161,17 @@ export async function tryOpenViaCdpImpl(
               preExistingTargetIds.add(info.targetId);
             }
           }
-          const created = await candidateBrowserCdp.sendRoot('Target.createTarget', { url: 'about:blank' });
+          const created = openTabId !== undefined
+            ? { targetId: openTabId }
+            : await candidateBrowserCdp.sendRoot('Target.createTarget', { url: 'about:blank' });
           const createdTargetId = typeof created['targetId'] === 'string' && created['targetId']
             ? created['targetId']
             : undefined;
           if (createdTargetId) {
             targetId = createdTargetId;
             preExistingTargetIds.delete(createdTargetId);
-            host.ownPrimaryTargetIds.add(createdTargetId);
-            for (const cb of [...host.ownPrimaryTargetClaimCallbacks]) {
-              try { cb(createdTargetId); } catch { /* ignore */ }
-            }
+            // The page that opened a tab guards it until this page's own guards are on it (see below).
+            if (openTabId === undefined) claimPrimaryTarget(createdTargetId);
             const targetInfoRes = await candidateBrowserCdp
               .sendRoot('Target.getTargetInfo', { targetId: createdTargetId })
               .catch(() => null);
@@ -210,6 +216,7 @@ export async function tryOpenViaCdpImpl(
       // 2. Fallback to page-level `/json/new?about%3Ablank` only when the endpoint does not expose
       //    a usable `/devtools/browser/...` WebSocket (e.g. legacy page-only CDP mocks).
       if (!cdp) {
+        if (openTabId !== undefined) return null;
         const cdpOpen = await host.cdpServiceFetch(cdpBaseUrl, '/json/new?about%3Ablank', { method: 'PUT', timeoutMs: 5_000 });
         resolvedCdpBase = cdpOpen.resolvedBase;
         const expectedOrigin = new URL(resolvedCdpBase);
@@ -459,7 +466,15 @@ export async function tryOpenViaCdpImpl(
         childUrl?: string,
       ): Promise<void> => {
         if (activeCdp.isClosed()) return;
-        const isDocTarget = !childType || childType === 'page' || childType === 'iframe';
+        if (childType === 'iframe') {
+          // Closing a frame's target closes the whole page around it. Empty the frame instead; one that was still
+          // waiting to start is never resumed.
+          if (childTargetId) {
+            await activeCdp.send('Page.navigate', { url: 'about:blank', frameId: childTargetId }, primarySessionId).catch(() => {});
+          }
+          return;
+        }
+        const isDocTarget = !childType || childType === 'page';
         if (childTargetId) {
           await activeCdp.sendRoot('Target.closeTarget', { targetId: childTargetId }).catch(() => {});
         }
@@ -694,41 +709,60 @@ export async function tryOpenViaCdpImpl(
           });
       });
 
-      const attachGuardToTargetSession = async (targetSessionId?: string, targetType?: string, isPrimary = false): Promise<void> => {
-        if (activeCdp.isClosed()) return;
+      const attachGuardToTargetSession = async (
+        targetSessionId?: string,
+        targetType?: string,
+        isPrimary = false,
+        waitingToStart = false,
+      ): Promise<{ readonly confirmed?: Promise<unknown> | undefined }> => {
+        if (activeCdp.isClosed()) return {};
         const isDocTarget = !targetType || targetType === 'page' || targetType === 'iframe';
-        await activeCdp.send('Network.enable', {}, targetSessionId);
+        // Chromium carries out what is sent to a new tab in order, but for one without an opener it answers most of it
+        // only after the tab was started. So the guards of a new tab are all sent first, ahead of the order to start.
+        const isNewTab = waitingToStart && targetType === 'page';
+        const guards: Array<Promise<unknown>> = [];
+        const guard = async (sent: Promise<unknown>): Promise<void> => {
+          guards.push(sent);
+          if (!isNewTab) await sent;
+        };
+        await guard(activeCdp.send('Network.enable', {}, targetSessionId));
         if (isDocTarget) {
           if (!isPrimary && targetSessionId) {
-            await activeCdp.send('Page.enable', {}, targetSessionId);
-            await activeCdp.send('Runtime.enable', {}, targetSessionId);
+            await guard(activeCdp.send('Page.enable', {}, targetSessionId));
+            await guard(activeCdp.send('Runtime.enable', {}, targetSessionId));
           }
           // H5: Deny all drive-by file downloads (Content-Disposition: attachment, <a download>, blob:, data:).
           // Chromium rejects `Browser.setDownloadBehavior` and `Page.setDownloadBehavior` on OOPIF (`iframe`)
           // targets ("Not allowed"); download denial is already enforced at the browser root and top-level page.
           if (targetType !== 'iframe') {
-            await activeCdp.send('Browser.setDownloadBehavior', { behavior: 'deny' }, targetSessionId).catch(async () => {
+            await guard(activeCdp.send('Browser.setDownloadBehavior', { behavior: 'deny' }, targetSessionId).catch(async () => {
               await activeCdp.send('Page.setDownloadBehavior', { behavior: 'deny' }, targetSessionId);
-            });
+            }));
           }
           // H2 & H3: Install network guard (WebSocket/WebSocketStream when disallowed, WebTransport, RTCPeerConnection,
           // ServiceWorker registration block, window.open popup sealing, iframe/object/window[0] sealing) — fail closed!
-          await activeCdp.send(
+          await guard(activeCdp.send(
             'Page.addScriptToEvaluateOnNewDocument',
             { source: networkGuardScript, runImmediately: true },
             targetSessionId,
-          );
+          ));
           if (!isPrimary && targetSessionId) {
             // Child document targets (e.g. window.open('about:blank') popups / iframes) may already have
             // a live document before Page.addScriptToEvaluateOnNewDocument runs; evaluate immediately and fail closed.
-            const evalRes = await activeCdp.send(
+            await guard(activeCdp.send(
               'Runtime.evaluate',
               { expression: networkGuardScript, awaitPromise: false, returnByValue: true },
               targetSessionId,
-            );
-            if (evalRes['exceptionDetails']) {
-              throw new Error(`Failed to install network guard on child ${targetType ?? 'document'} target`);
-            }
+            ).then((evalRes) => {
+              if (evalRes['exceptionDetails']) {
+                throw new Error(`Failed to install network guard on child ${targetType ?? 'document'} target`);
+              }
+            }, (err: unknown) => {
+              // A frame from another site waits to start before it has a document: there is nothing to guard yet, and
+              // the script added above runs in its first document before anything of the site's own.
+              if (waitingToStart && err instanceof Error && /default execution context/i.test(err.message)) return;
+              throw err;
+            }));
           }
         } else {
           // Workers / shared_workers lack the Page domain.
@@ -744,7 +778,7 @@ export async function tryOpenViaCdpImpl(
             throw new Error(`Failed to install network guard on ${targetType ?? 'worker'} target`);
           }
         }
-        await activeCdp.send(
+        const addressCheck = activeCdp.send(
           'Fetch.enable',
           {
             patterns: [
@@ -754,12 +788,22 @@ export async function tryOpenViaCdpImpl(
           },
           targetSessionId,
         );
+        await guard(addressCheck);
         // H2: Do not swallow Target.setAutoAttach errors — fail closed so child frames/popups/workers cannot escape guards.
-        await activeCdp.send(
+        await guard(activeCdp.send(
           'Target.setAutoAttach',
           { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
           targetSessionId,
-        );
+        ));
+        if (!isNewTab) return {};
+        const confirmed = Promise.all(guards);
+        confirmed.catch(() => {}); // Also awaited by the caller; this only keeps an early failure from going unhandled.
+        await Promise.race([
+          confirmed,
+          new Promise<void>((resolve) => { unrefTimer(setTimeout(resolve, 200)); }),
+        ]);
+        await addressCheck; // The check on addresses is Chromium's own part and is always confirmed before the tab starts.
+        return { confirmed };
       };
 
       const releaseChildTargetIdIfUnused = (tid: string | undefined): void => {
@@ -811,6 +855,48 @@ export async function tryOpenViaCdpImpl(
       unregisterPrimaryClaimCb = () => {
         host.ownPrimaryTargetClaimCallbacks.delete(onOwnPrimaryTargetClaimed);
       };
+
+      // A tab that this page opens becomes a page of the same session as soon as it shows a site. Until then this
+      // page's guards hold for it, and they let go only once the new page's own are in place.
+      const followNewTab = (tabSessionId: string, tabTargetId: string, openerPageId: string): void => {
+        const tabs = host.openedTabs.get(openerPageId) ?? new OpenedTabs();
+        host.openedTabs.set(openerPageId, tabs);
+        const settle = tabs.begin();
+        const offGone = activeCdp.onEvent('Target.detachedFromTarget', (params) => {
+          if (params['sessionId'] !== tabSessionId) return;
+          offGone();
+          offNavigated();
+          settle();
+        });
+        const offNavigated = activeCdp.onEvent('Page.frameNavigated', (params, cdpSessionId) => {
+          if (cdpSessionId !== tabSessionId) return;
+          const frame = params['frame'] as { parentId?: unknown; url?: unknown; unreachableUrl?: unknown } | undefined;
+          const tabUrl = typeof frame?.url === 'string' ? frame.url : '';
+          if (!frame || frame.parentId || !tabUrl || tabUrl.startsWith('about:')) return;
+          offGone();
+          offNavigated();
+          void (async () => {
+            let page: BrowserPageSession | null = null;
+            try {
+              page = await tryOpenViaCdpImpl(host, await host.resolveSafeUrl(tabUrl), sessionId, tabTargetId);
+            } catch { /* reported below */ }
+            if (page) {
+              settle({ page });
+              return;
+            }
+            await terminateChildTarget(tabSessionId, tabTargetId, 'page', tabUrl);
+            const failedUrl = typeof frame.unreachableUrl === 'string' && frame.unreachableUrl ? frame.unreachableUrl : tabUrl;
+            settle({ failedUrl: host.scrubForPage(failedUrl, openerPageId, sessionId).slice(0, 300) });
+          })();
+        });
+      };
+
+      // A box in a new tab that is not a page of its own yet has nobody to answer it: close it, with no to a question.
+      activeCdp.onEvent('Page.javascriptDialogOpening', (params, cdpSessionId) => {
+        if (!cdpSessionId || childTargetsBySessionId.get(cdpSessionId)?.type !== 'page') return;
+        const accept = params['type'] !== 'confirm' && params['type'] !== 'prompt';
+        void activeCdp.send('Page.handleJavaScriptDialog', { accept }, cdpSessionId).catch(() => {});
+      });
 
       activeCdp.onEvent('Target.attachedToTarget', (params, parentSessionId) => {
         if (activeCdp.isClosed()) return;
@@ -963,6 +1049,9 @@ export async function tryOpenViaCdpImpl(
         if (childUrl) rememberOwnedOrigin(childUrl);
         if (!childSessionId) return;
         childTargetsBySessionId.set(childSessionId, { targetId: childTargetId, type: childType, url: childUrl });
+        if (childType === 'page' && childTargetId && isBrowserSession && assignedPageId && host.pages.has(assignedPageId)) {
+          followNewTab(childSessionId, childTargetId, assignedPageId);
+        }
         void (async () => {
           try {
             if (childTargetId && host.ownPrimaryTargetIds.has(childTargetId)) {
@@ -985,10 +1074,13 @@ export async function tryOpenViaCdpImpl(
               releaseUnownedTarget();
               return;
             }
-            await attachGuardToTargetSession(childSessionId, childType, false);
+            const { confirmed } = await attachGuardToTargetSession(childSessionId, childType, false, waitingForDebugger);
             if (!activeCdp.isClosed()) {
               await activeCdp.send('Runtime.runIfWaitingForDebugger', {}, childSessionId).catch(() => {});
             }
+            await confirmed;
+            const attachedChild = childTargetsBySessionId.get(childSessionId);
+            if (attachedChild) childTargetsBySessionId.set(childSessionId, { ...attachedChild, ready: true });
           } catch {
             if (childTargetId && host.ownPrimaryTargetIds.has(childTargetId)) {
               releaseUnownedTarget();
@@ -1006,6 +1098,7 @@ export async function tryOpenViaCdpImpl(
         await activeCdp.sendRoot('Browser.setDownloadBehavior', { behavior: 'deny' }).catch(() => {});
       }
       await attachGuardToTargetSession(primarySessionId, 'page', true);
+      if (openTabId !== undefined) claimPrimaryTarget(openTabId);
       if (isBrowserSession) {
         await activeCdp.sendRoot('Target.setAutoAttach', {
           autoAttach: true,
@@ -1032,13 +1125,24 @@ export async function tryOpenViaCdpImpl(
         resolveNavWait = null;
         fn?.();
       };
+      let documentParsed = false;
+      let resolveParsedWait: (() => void) | null = null;
+      const markDocumentParsed = (): void => {
+        documentParsed = true;
+        resolveParsedWait?.();
+      };
       const offLoad = activeCdp.onEvent('Page.loadEventFired', (_params, cdpSessionId) => {
         if (cdpSessionId !== primarySessionId || !navStarted) return;
         markNavSettled();
+        markDocumentParsed();
       });
       const offDom = activeCdp.onEvent('Page.domContentEventFired', (_params, cdpSessionId) => {
         if (cdpSessionId !== primarySessionId || !navStarted) return;
         markNavSettled();
+        markDocumentParsed();
+      });
+      const offBox = activeCdp.onEvent('Page.javascriptDialogOpening', (_params, cdpSessionId) => {
+        if (cdpSessionId === primarySessionId) markDocumentParsed(); // It loads no further until the box is answered.
       });
       const offFrame = activeCdp.onEvent('Page.frameNavigated', (params, cdpSessionId) => {
         if (cdpSessionId !== primarySessionId || !navStarted) return;
@@ -1051,11 +1155,13 @@ export async function tryOpenViaCdpImpl(
         markNavSettled();
       });
 
-      let parsedVal: { title?: string; text?: string; href?: string };
+      let parsedVal: { title?: string; text?: string; href?: string; loading?: boolean };
       let authoritativeHref: string | undefined;
       try {
         navStarted = true;
-        const navRes = await cdp.send('Page.navigate', { url: safeUrl.toString() });
+        const navRes: Record<string, unknown> = openTabId !== undefined
+          ? { frameId: openTabId }
+          : await cdp.send('Page.navigate', { url: safeUrl.toString() });
         const navError = typeof navRes['errorText'] === 'string' && navRes['errorText'].trim()
           ? navRes['errorText'].trim()
           : undefined;
@@ -1065,14 +1171,26 @@ export async function tryOpenViaCdpImpl(
         targetFrameId = typeof navRes['frameId'] === 'string' ? navRes['frameId'] : undefined;
         rememberOwnedFrameId(targetFrameId);
 
-        const readPageDoc = async (): Promise<{ title?: string; text?: string; href?: string; frameUrl?: string | undefined }> => {
-          const { evalRes, frameUrl } = await host.evaluateInIsolatedWorld(
+        const readPageDoc = async (): Promise<{ title?: string; text?: string; href?: string; loading?: boolean; frameUrl?: string | undefined }> => {
+          documentParsed = false;
+          const answer = await host.evaluateInIsolatedWorld(
             activeCdp,
-            'JSON.stringify({ title: document.title || "", text: (document.body ? document.body.innerText : "").slice(0, 33792), href: location.href })',
+            'JSON.stringify({ title: document.title || "", text: (document.body ? document.body.innerText : "").slice(0, 33792), href: location.href, loading: document.readyState === "loading" })',
             { knownFrameId: targetFrameId },
-          );
+          ).catch((err: unknown) => {
+            if (err instanceof PageBoxOpenError) return null;
+            throw err;
+          });
+          if (!answer) {
+            // The page shows a box while it loads. Until that is answered only its address and title are known.
+            const { targetInfo } = await activeCdp.sendRoot('Target.getTargetInfo', targetId ? { targetId } : {}) as {
+              targetInfo?: { url?: string; title?: string };
+            };
+            return { title: targetInfo?.title ?? '', href: targetInfo?.url ?? safeUrl.toString(), frameUrl: targetInfo?.url };
+          }
+          const { evalRes, frameUrl } = answer;
           const valStr = ((evalRes['result'] as { value?: unknown } | undefined)?.value ?? '{}') as string;
-          const doc = JSON.parse(valStr) as { title?: string; text?: string; href?: string };
+          const doc = JSON.parse(valStr) as { title?: string; text?: string; href?: string; loading?: boolean };
           return { ...doc, ...(frameUrl !== undefined ? { frameUrl } : {}) };
         };
 
@@ -1107,9 +1225,28 @@ export async function tryOpenViaCdpImpl(
             authoritativeHref = secondDoc.frameUrl;
           }
         }
+        if (parsedVal.loading) {
+          // The document has only begun to arrive: read its text once all of it is there.
+          await new Promise<void>((resolve) => {
+            if (documentParsed) {
+              resolve();
+              return;
+            }
+            const timer = setTimeout(resolve, 5_000);
+            unrefTimer(timer);
+            resolveParsedWait = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+          });
+          const wholeDoc = await readPageDoc();
+          parsedVal = wholeDoc;
+          authoritativeHref = wholeDoc.frameUrl;
+        }
       } finally {
         offLoad();
         offDom();
+        offBox();
         offFrame();
       }
       if (fatalSecurityError) {
@@ -1145,7 +1282,14 @@ export async function tryOpenViaCdpImpl(
       assignedPageId = pageId;
       host.inFlightCdpOpens.delete(cdp);
       host.cdpClients.set(pageId, cdp);
-      host.cdpTargetIds.set(pageId, { targetId, cdpBaseUrl: resolvedCdpBase!, childTargetIds, isBrowserSession, ownerToken });
+      host.cdpTargetIds.set(pageId, {
+        targetId,
+        cdpBaseUrl: resolvedCdpBase!,
+        childTargetIds,
+        childSessions: childTargetsBySessionId,
+        isBrowserSession,
+        ownerToken,
+      });
       host.pageCleanupCallbacks.set(pageId, async () => {
         unregisterPrimaryClaimCb?.();
         unregisterPrimaryClaimCb = null;
@@ -1221,6 +1365,10 @@ export async function openPageImpl(
       host.recordBrowserExposure(normalizedSessionId, currentUrl.origin, host.sanitizeUrlForTaint(currentUrl, normalizedSessionId));
     }
 
+    await host.startBrowserIfNeeded();
+    if (openGen !== host.getClearGen()) {
+      throw new Error('Browser controller cleared while opening page');
+    }
     const cdpPage = await tryOpenViaCdpImpl(host, currentUrl, normalizedSessionId);
     if (cdpPage) return cdpPage;
     if (openGen !== host.getClearGen()) {
@@ -1329,6 +1477,8 @@ export function closePageImpl(
     }
     host.controlSnapshots.delete(pageId);
     host.internalControlSelectors.delete(pageId);
+    host.controlFrames.delete(pageId);
+    host.openedTabs.delete(pageId);
     const cleanupCb = host.pageCleanupCallbacks.get(pageId);
     host.pageCleanupCallbacks.delete(pageId);
     const cdp = host.cdpClients.get(pageId);
@@ -1453,6 +1603,8 @@ export async function clearPagesImpl(
     host.rebindingBlockedHosts.clear();
     host.pageCleanupCallbacks.clear();
     host.internalControlSelectors.clear();
+    host.controlFrames.clear();
+    host.openedTabs.clear();
     host.secretFilledPages.clear();
     host.secretFilledSelectorsByPage.clear();
     host.incrementSecretContainmentEpochSeq();

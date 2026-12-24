@@ -539,6 +539,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'payments.listProfiles': ADMIN_FORBIDDEN_RELAY,
   'payments.recordPurchase': ADMIN_FORBIDDEN_RELAY,
   'payments.registerProfile': ADMIN_FORBIDDEN_RELAY,
+  'payments.removePurchase': ADMIN_FORBIDDEN_RELAY,
   'payments.standing.add': ADMIN_FORBIDDEN_RELAY,
   'payments.standing.list': ADMIN_FORBIDDEN_RELAY,
   'payments.verifyCheckout': ADMIN_FORBIDDEN_RELAY,

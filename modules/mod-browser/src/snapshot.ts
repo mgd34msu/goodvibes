@@ -16,6 +16,8 @@ export interface BrowserControlSnapshot {
   readonly sensitive: boolean;
   readonly cardField: boolean;
   readonly inForm: boolean;
+  /** The site of the frame this control is in, when that frame comes from another origin than the page. */
+  readonly frame?: string | undefined;
 }
 
 export interface BrowserPageControlSnapshot {
@@ -39,6 +41,7 @@ export interface RawDomControl {
   readonly checked?: boolean;
   readonly submits?: boolean;
   readonly inForm?: boolean;
+  readonly frame?: string;
 }
 
 const SENSITIVE_AUTOCOMPLETE = /cc-number|cc-csc|cc-exp|current-password|new-password|one-time-code|card_number|card_expiry|card_cvv|card_holder|password_or_otp/i;
@@ -106,6 +109,49 @@ export function keyCanSubmit(key: string, controlSubmits: boolean): boolean {
   const final = (key.length > 1 && key.endsWith('+') ? '+' : key.split('+').pop() ?? key).toLowerCase();
   if (final === 'enter' || final === 'numpadenter' || final === 'return') return true;
   return controlSubmits && (final === 'space' || final === 'spacebar' || final === ' ');
+}
+
+/** Name, code and number of the keys that do something other than typing a character, by their lower-case spelling. */
+const NAMED_KEYS: Readonly<Record<string, readonly [key: string, code: string, keyCode: number]>> = {
+  enter: ['Enter', 'Enter', 13],
+  return: ['Enter', 'Enter', 13],
+  numpadenter: ['Enter', 'NumpadEnter', 13],
+  space: [' ', 'Space', 32],
+  spacebar: [' ', 'Space', 32],
+  ' ': [' ', 'Space', 32],
+  tab: ['Tab', 'Tab', 9],
+  escape: ['Escape', 'Escape', 27],
+  esc: ['Escape', 'Escape', 27],
+  backspace: ['Backspace', 'Backspace', 8],
+  delete: ['Delete', 'Delete', 46],
+  home: ['Home', 'Home', 36],
+  end: ['End', 'End', 35],
+  pageup: ['PageUp', 'PageUp', 33],
+  pagedown: ['PageDown', 'PageDown', 34],
+  arrowup: ['ArrowUp', 'ArrowUp', 38],
+  arrowdown: ['ArrowDown', 'ArrowDown', 40],
+  arrowleft: ['ArrowLeft', 'ArrowLeft', 37],
+  arrowright: ['ArrowRight', 'ArrowRight', 39],
+};
+
+const KEY_MODIFIERS: Readonly<Record<string, number>> = { alt: 1, control: 2, ctrl: 2, meta: 4, cmd: 4, command: 4, shift: 8 };
+
+/** What Chromium needs to press this key as a person would, e.g. `Enter`, `a` or `Control+Enter`. */
+export function keyPressEvent(spelling: string): Record<string, string | number> {
+  const isPlus = spelling.length > 1 && spelling.endsWith('+');
+  const parts = isPlus ? spelling.slice(0, -1).split('+') : spelling.split('+');
+  const last = isPlus || spelling === '+' ? '+' : parts.pop() ?? spelling;
+  const modifiers = parts.reduce((sum, name) => sum | (KEY_MODIFIERS[name.trim().toLowerCase()] ?? 0), 0);
+  const [key, code, keyCode] = NAMED_KEYS[last.toLowerCase()]
+    ?? [last, /^[a-z]$/i.test(last) ? `Key${last.toUpperCase()}` : '', last.length === 1 ? last.toUpperCase().charCodeAt(0) : 0];
+  const text = key === 'Enter' ? '\r' : key === ' ' ? ' ' : undefined;
+  return {
+    key,
+    ...(code ? { code } : {}),
+    ...(keyCode ? { windowsVirtualKeyCode: keyCode } : {}),
+    modifiers,
+    ...(text !== undefined && (modifiers & ~8) === 0 ? { text, unmodifiedText: text } : {}),
+  };
 }
 
 /**
@@ -205,6 +251,7 @@ function findEl(sel) {
 export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
   const MAX_CONTROLS = 160;
   const results = [];
+  const frameTexts = [];
   const visited = new Set();
 
   function cssEscapeIdent(val) {
@@ -399,6 +446,8 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
             && el.contentWindow.location.origin === location.origin
           ) {
             visited.add(el.contentDocument);
+            const frameText = el.contentDocument.body ? el.contentDocument.body.innerText : '';
+            if (frameText) frameTexts.push(frameText.slice(0, 8192));
             walk(el.contentDocument, hostSelectors.concat([uniqueSelectorInRoot(el)]), frameDepth + 1);
           }
         } catch { /* cross-origin iframe skipped */ }
@@ -437,6 +486,7 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
     title: document.title || '',
     href: location.href || '',
     text: (document.body ? document.body.innerText : '').slice(0, 17408),
+    frameTexts: frameTexts.slice(0, 12),
     controls: results,
   });
 })()`;
@@ -492,6 +542,7 @@ export function buildControlSnapshot(params: {
       sensitive,
       cardField,
       inForm: Boolean(raw.inForm),
+      ...(raw.frame !== undefined ? { frame: scrub(raw.frame) } : {}),
     };
   });
 

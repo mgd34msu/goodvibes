@@ -18,13 +18,18 @@ import {
 } from './chromium-launcher.ts';
 import {
   actRefInternalImpl,
+  answerPageBoxImpl,
   assessPageSafetyImpl,
   clickInternalImpl,
+  openPageBoxImpl,
   remediateFailureImpl,
   snapshotControlsInternalImpl,
   typeImpl,
 } from './controller-actions.ts';
-import type { BrowserControllerHost, CdpTargetEntry } from './controller-host.ts';
+import type { BrowserControllerHost, CdpTargetEntry, FrameAddress } from './controller-host.ts';
+import { findFrameNode, type FrameTreeNode } from './frames.ts';
+import type { ActionReport, OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
+import { PageBoxOpenError, type PageBox } from './page-box.ts';
 import {
   clearPagesImpl,
   closePageImpl,
@@ -76,6 +81,8 @@ export class BrowserController {
   private readonly pageCleanupCallbacks = new Map<string, () => Promise<void>>();
   private readonly pendingCloseCleanups = new Set<Promise<void>>();
   private readonly internalControlSelectors = new Map<string, Map<string, string>>();
+  private readonly controlFrames = new Map<string, Map<string, FrameAddress>>();
+  private readonly openedTabs = new Map<string, OpenedTabs>();
   private readonly inFlightCdpOpens = new Set<CdpSessionClient>();
   private readonly rebindingBlockedHosts = new Set<string>();
   private clearGen = 0;
@@ -97,6 +104,8 @@ export class BrowserController {
   private readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
   private readonly allowPageWebSockets: boolean;
+  private readonly startBrowserWhenNeeded: boolean;
+  private browserStartFailure: { readonly reason: string; readonly at: number } | null = null;
 
   constructor(
     private readonly exposure?: ExposureTracker,
@@ -115,8 +124,11 @@ export class BrowserController {
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly allowPageWebSockets?: boolean | undefined;
       readonly isNeverRun?: ((command: string) => boolean) | undefined;
+      /** Start the managed Chromium, with a profile of its own, when a page is opened and no browser is there yet. */
+      readonly startBrowserWhenNeeded?: boolean | undefined;
     },
   ) {
+    this.startBrowserWhenNeeded = Boolean(options?.startBrowserWhenNeeded);
     const rawCdp = options?.cdpBaseUrl ?? process.env['GOODVIBES_BROWSER_CDP_URL'];
     this.configuredCdpBaseUrl = rawCdp?.trim() ? assertSafeServiceBaseUrl(rawCdp, 'GOODVIBES_BROWSER_CDP_URL') : undefined;
     this.secretResolver = options?.secretResolver;
@@ -211,7 +223,7 @@ export class BrowserController {
     const snap = this.controlSnapshots.get(pageId);
     const rawMap = this.internalControlSelectors.get(pageId);
     if (!snap || !rawMap) return selector;
-    const match = snap.controls.find((c) => c.selector === selector);
+    const match = snap.controls.find((c) => c.selector === selector && c.frame === undefined);
     if (!match) return selector;
     return rawMap.get(match.ref) ?? selector;
   }
@@ -233,17 +245,22 @@ export class BrowserController {
   private async getAuthoritativeFrameInfo(
     cdp: CdpSessionClient,
     cdpSessionId?: string,
+    childFrameId?: string,
   ): Promise<{
     readonly frameId?: string | undefined;
     readonly url?: string | undefined;
     readonly securityOrigin?: string | undefined;
+    readonly frameTree?: FrameTreeNode | undefined;
     readonly hasFrameTree: boolean;
   }> {
     let frameTreeSupported = this.cdpSupportsFrameTree.has(cdp);
     try {
-      const treeRes = await cdp.send('Page.getFrameTree', {}, cdpSessionId);
-      const frameTree = treeRes['frameTree'] as { frame?: { id?: unknown; url?: unknown; securityOrigin?: unknown } } | undefined;
-      const frame = frameTree?.frame;
+      const treeRes = await cdp.sendToFrame('Page.getFrameTree', {}, cdpSessionId);
+      const frameTree = treeRes['frameTree'] as FrameTreeNode | undefined;
+      const frame = (childFrameId === undefined ? frameTree : findFrameNode(frameTree, childFrameId))?.frame;
+      if (childFrameId !== undefined && frameTree && !frame) {
+        throw new Error('this frame is no longer on the page; refresh snapshot.');
+      }
       if (frame && typeof frame === 'object') {
         this.cdpSupportsFrameTree.add(cdp);
         const frameId = typeof frame.id === 'string' && frame.id ? frame.id : undefined;
@@ -253,6 +270,7 @@ export class BrowserController {
           ...(frameId ? { frameId } : {}),
           ...(url !== undefined ? { url } : {}),
           ...(securityOrigin ? { securityOrigin } : {}),
+          frameTree,
           hasFrameTree: true,
         };
       }
@@ -260,6 +278,7 @@ export class BrowserController {
         throw new Error('Failed to query authoritative frame tree: Page.getFrameTree returned no frame metadata.');
       }
     } catch (err) {
+      if (err instanceof PageBoxOpenError) throw err;
       if (frameTreeSupported || !BrowserController.isCdpMethodNotFoundError(err)) {
         throw new Error(
           `Failed to query authoritative frame tree (Page.getFrameTree): ${err instanceof Error ? err.message : String(err)}`,
@@ -284,14 +303,18 @@ export class BrowserController {
   private async evaluateInIsolatedWorld(
     cdp: CdpSessionClient,
     expression: string,
-    options?: { readonly cdpSessionId?: string | undefined; readonly knownFrameId?: string | undefined },
+    options?: FrameAddress & {
+      readonly knownFrameId?: string | undefined;
+      readonly action?: boolean | undefined;
+    },
   ): Promise<{
     readonly evalRes: Record<string, unknown>;
     readonly frameUrl?: string | undefined;
     readonly frameId?: string | undefined;
+    readonly frameTree?: FrameTreeNode | undefined;
     readonly isolated: boolean;
   }> {
-    const frameInfo = await this.getAuthoritativeFrameInfo(cdp, options?.cdpSessionId);
+    const frameInfo = await this.getAuthoritativeFrameInfo(cdp, options?.cdpSessionId, options?.frameId);
     const frameId = frameInfo.frameId ?? options?.knownFrameId;
     const requireIsolation = frameInfo.hasFrameTree || this.cdpSupportsFrameTree.has(cdp);
     let contextId: number | undefined;
@@ -301,12 +324,13 @@ export class BrowserController {
     if (frameId) {
       let worldRes: Record<string, unknown> | undefined;
       try {
-        worldRes = await cdp.send(
+        worldRes = await cdp.sendToFrame(
           'Page.createIsolatedWorld',
           { frameId, worldName: '__gv_trusted_dom' },
           options?.cdpSessionId,
         );
       } catch (err) {
+        if (err instanceof PageBoxOpenError) throw err;
         if (requireIsolation || !BrowserController.isCdpMethodNotFoundError(err)) {
           throw new Error(
             `Failed to create isolated V8 world for trusted DOM evaluation: ${err instanceof Error ? err.message : String(err)}`,
@@ -320,19 +344,25 @@ export class BrowserController {
         throw new Error('Failed to create isolated V8 world for trusted DOM evaluation (missing executionContextId).');
       }
     }
-    const evalRes = await cdp.send(
+    const evalRes = await cdp.sendToFrame(
       'Runtime.evaluate',
       {
         expression,
         returnByValue: true,
+        ...(options?.action ? { userGesture: true } : {}),
         ...(contextId !== undefined ? { contextId } : {}),
       },
       options?.cdpSessionId,
-    );
+    ).catch((err: unknown) => {
+      // The action itself opened a box: it is done, and only its answer waits for the box.
+      if (options?.action && err instanceof PageBoxOpenError && err.interrupted) return { result: { value: 'ok' } };
+      throw err;
+    });
     return {
       evalRes,
       ...(frameInfo.url !== undefined ? { frameUrl: frameInfo.url } : {}),
       ...(frameId ? { frameId } : {}),
+      ...(frameInfo.frameTree ? { frameTree: frameInfo.frameTree } : {}),
       isolated: contextId !== undefined,
     };
   }
@@ -487,6 +517,36 @@ export class BrowserController {
     });
   }
 
+  /**
+   * Starts the managed Chromium when a page needs a browser and none is running or configured. A failed start is
+   * remembered for a minute, so that opening several pages does not wait for the same failure each time.
+   */
+  private async startBrowserIfNeeded(): Promise<void> {
+    if (!this.startBrowserWhenNeeded || this.effectiveCdpBaseUrl()) return;
+    if (this.browserStartFailure && Date.now() - this.browserStartFailure.at < 60_000) return;
+    const gen = this.clearGen;
+    try {
+      await this.chromiumManager.launch().catch((err: unknown) => {
+        // A browser left over from a crash keeps the usual profile locked: use a second one.
+        if (err instanceof Error && err.message.includes('profile_locked')) return this.chromiumManager.launch({ profileName: 'spare' });
+        throw err;
+      });
+      this.browserStartFailure = null;
+    } catch (err) {
+      if (gen !== this.clearGen) return;
+      const reason = redactLocalText(err instanceof Error ? err.message : String(err), this.secretValuesProvider?.());
+      this.browserStartFailure = { reason, at: Date.now() };
+    }
+  }
+
+  /** Why a page was read without a browser, and what helps. */
+  whyNoBrowser(): string {
+    if (this.browserStartFailure) return `The browser could not be started: ${this.browserStartFailure.reason}`;
+    if (this.configuredCdpBaseUrl) return 'The browser at GOODVIBES_BROWSER_CDP_URL did not open this page.';
+    if (this.effectiveCdpBaseUrl()) return 'A browser is running now: open the page again to use it.';
+    return 'No browser was running when it was opened.';
+  }
+
   getManagedChromiumStatus(): ManagedChromiumStatus {
     return this.chromiumManager.getStatus();
   }
@@ -588,6 +648,8 @@ export class BrowserController {
       pageCleanupCallbacks: this.pageCleanupCallbacks,
       pendingCloseCleanups: this.pendingCloseCleanups,
       internalControlSelectors: this.internalControlSelectors,
+      controlFrames: this.controlFrames,
+      openedTabs: this.openedTabs,
       inFlightCdpOpens: this.inFlightCdpOpens,
       rebindingBlockedHosts: this.rebindingBlockedHosts,
       controlSnapshots: this.controlSnapshots,
@@ -630,6 +692,7 @@ export class BrowserController {
         this.assertPageLiveAndUncontained(pageId, cdp, startEpoch, secretErrorMsg),
       withSecretFillLock: (pageId, fn) => this.withSecretFillLock(pageId, fn),
       effectiveCdpBaseUrl: () => this.effectiveCdpBaseUrl(),
+      startBrowserIfNeeded: () => this.startBrowserIfNeeded(),
       hasActiveSecretContainment: (pageId) => this.hasActiveSecretContainment(pageId),
       resolveSnapshotSessionId: (pageId, pageSessionId) => this.resolveSnapshotSessionId(pageId, pageSessionId),
       scrubForPage: (text, pageId, sessionId) => this.scrubForPage(text, pageId, sessionId),
@@ -746,12 +809,54 @@ export class BrowserController {
     return this.actRefInternal(pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin);
   }
 
+  /**
+   * The box a shop shows in answer to the order button. For `mod-payments` only, like `observeCheckoutSnapshot`:
+   * the wording is scrubbed, and shown although the page holds card data.
+   */
+  checkoutBox(pageId: string, sessionId: string): PageBox | undefined {
+    this.assertPageOwnedBySession(pageId, sessionId);
+    return openPageBoxImpl(this.getHost(), pageId, sessionId, { forCheckout: true });
+  }
+
+  /** Answers that box as part of the purchase the user approved. */
+  async answerCheckoutBox(pageId: string, sessionId: string, accept: boolean): Promise<void> {
+    this.assertPageOwnedBySession(pageId, sessionId);
+    const paymentActionToken = {};
+    markPaymentCheckoutAction(paymentActionToken);
+    await answerPageBoxImpl(this.getHost(), pageId, { accept, confirmed: true }, paymentActionToken);
+  }
+
   /** Execute a ref-addressed DOM action with identity re-verification and form-submission safety checks. */
   async actRef(
     pageId: string,
     input: BrowserRefActionInput,
-  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined }> {
-    return this.actRefInternal(pageId, input, undefined, undefined);
+  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined } & ActionReport> {
+    const result = await this.actRefInternal(pageId, input, undefined, undefined);
+    return { ...result, ...(await this.reportAction(pageId)) };
+  }
+
+  /** What an action brought up: new tabs and a box that waits for an answer. */
+  private async reportAction(pageId: string): Promise<ActionReport> {
+    const box = this.openBox(pageId);
+    return { ...(await this.takeOpenedTabs(pageId)), ...(box ? { box } : {}) };
+  }
+
+  /** The message or question box that is open on a page. Until it is answered nothing else on the page works. */
+  openBox(pageId: string, readerSessionId?: string): PageBox | undefined {
+    return openPageBoxImpl(this.getHost(), pageId, readerSessionId);
+  }
+
+  async answerBox(
+    pageId: string,
+    answer: { readonly accept: boolean; readonly text?: string | undefined; readonly confirmed?: boolean | undefined },
+  ): Promise<ActionReport> {
+    await answerPageBoxImpl(this.getHost(), pageId, answer);
+    return this.reportAction(pageId);
+  }
+
+  /** The tabs this page opened since the last call. Each is a page of the same session, with the same checks. */
+  async takeOpenedTabs(pageId: string): Promise<OpenedTabsReport> {
+    return this.openedTabs.get(pageId)?.take() ?? {};
   }
 
   private async actRefInternal(
@@ -782,7 +887,7 @@ export class BrowserController {
     if (!page) throw new Error(`Unknown browser page: ${pageId}`);
     const cdp = this.cdpClients.get(pageId);
     if (!cdp) {
-      throw new Error(`Page ${pageId} is in static-fetch mode; call browser.launch or set GOODVIBES_BROWSER_CDP_URL for live Chromium DOM actions.`);
+      throw new Error(`Page ${pageId} was read without a browser, so nothing on it can be clicked or typed into. ${this.whyNoBrowser()}`);
     }
     return { page, cdp };
   }
@@ -791,8 +896,9 @@ export class BrowserController {
     pageId: string,
     selector: string,
     options?: { readonly confirmed?: boolean | undefined },
-  ): Promise<{ readonly ok: boolean; readonly selector: string }> {
-    return this.clickInternal(pageId, selector, { confirmed: options?.confirmed });
+  ): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {
+    const result = await this.clickInternal(pageId, selector, { confirmed: options?.confirmed });
+    return { ...result, ...(await this.reportAction(pageId)) };
   }
 
   private async clickInternal(
@@ -809,8 +915,9 @@ export class BrowserController {
     return clickInternalImpl(this.getHost(), pageId, selector, options);
   }
 
-  async type(pageId: string, selector: string, text: string): Promise<{ readonly ok: boolean; readonly selector: string }> {
-    return typeImpl(this.getHost(), pageId, selector, text);
+  async type(pageId: string, selector: string, text: string): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {
+    const result = await typeImpl(this.getHost(), pageId, selector, text);
+    return { ...result, ...(await this.reportAction(pageId)) };
   }
 
   async fillSecretBatch(

@@ -5,11 +5,14 @@
  * - Raw PAN and CVV are NEVER stored in SQLite payment profile rows, NEVER echoed in RPC responses,
  *   NEVER included in thrown Error messages, and NEVER sent to any LLM or decision model.
  * - Persistent card numbers + holder names live ONLY in the encrypted `CardSecretPort` under `payments.card.<profileId>`.
- * - Security codes (CVV/CVC) can be held purely ephemerally in memory per `(sessionId, profileId)` with automatic expiry
- *   and explicit clear after fill.
+ * - Security codes (CVV/CVC) are held in memory only: one given for a session's purchase runs out by itself and goes when
+ *   that purchase ends, one typed with or at the card stays until the next order is sent with it. A restart drops both.
  */
 
 export const PAYMENT_CARD_SECRET_PREFIX = 'payments.card.';
+
+/** In place of a session: the code belongs to whichever purchase uses the card next. */
+const NEXT_PURCHASE = '';
 
 export interface CardSecretPort {
   get(key: string): string | undefined;
@@ -72,7 +75,8 @@ export class CardMaterialStore {
   }
 
   /**
-   * Persist card material into the encrypted secret vault (NEVER into SQLite).
+   * Persist card material into the encrypted secret vault (NEVER into SQLite). A security code given with the card is
+   * not part of what is stored: it is held in memory for the next purchase.
    * Returns only non-secret summary metadata (`last4`, expiry).
    */
   setCardMaterial(profileId: string, input: CardMaterialRecord): CardMaterialSummary {
@@ -95,8 +99,8 @@ export class CardMaterialStore {
       throw new Error('Card expiration year is invalid');
     }
     const securityCode = input.securityCode?.trim();
-    if (securityCode !== undefined && securityCode !== '') {
-      throw new Error('Security codes (CVV/CVC) must never be persisted at rest; supply them ephemerally per checkout via setEphemeralSecurityCode().');
+    if (securityCode && !isValidSecurityCode(securityCode)) {
+      throw new Error('Security code format is invalid');
     }
     const blob: StoredCardBlob = {
       number,
@@ -106,10 +110,15 @@ export class CardMaterialStore {
       ...(input.postalCode?.trim() ? { postalCode: input.postalCode.trim() } : {}),
     };
     this.secretStore.set(`payments.card.${safeId}`, JSON.stringify(blob));
+    if (securityCode) {
+      this.setSecurityCodeOfNextPurchase(safeId, securityCode);
+    } else {
+      this.ephemeralCvv.delete(this.ephemeralKey(NEXT_PURCHASE, safeId));
+    }
     return {
       profileId: safeId,
       hasStoredCard: true,
-      hasEphemeralSecurityCode: false,
+      hasEphemeralSecurityCode: Boolean(securityCode),
       last4: number.slice(-4),
       expMonth: input.expMonth,
       expYear: input.expYear,
@@ -134,6 +143,24 @@ export class CardMaterialStore {
   clearEphemeralSecurityCode(sessionId: string, profileId: string): void {
     const safeId = this.validateProfileId(profileId);
     this.ephemeralCvv.delete(this.ephemeralKey(sessionId, safeId));
+  }
+
+  /** Hold the security code of a stored card in memory for the next purchase with it, in place of one held before. */
+  setSecurityCodeOfNextPurchase(profileId: string, rawCode: string): void {
+    const safeId = this.validateProfileId(profileId);
+    const code = rawCode.trim();
+    if (!isValidSecurityCode(code)) {
+      throw new Error('Security code format is invalid');
+    }
+    if (!this.secretStore?.get(`payments.card.${safeId}`)) {
+      throw new Error('No card number is stored for this card yet, so its CVV has no use. Store the card first.');
+    }
+    this.ephemeralCvv.set(this.ephemeralKey(NEXT_PURCHASE, safeId), { code, expiresAt: Infinity });
+  }
+
+  /** An order was sent with this card, so the security code held for it has done its work. */
+  clearSecurityCodeOfNextPurchase(profileId: string): void {
+    this.clearEphemeralSecurityCode(NEXT_PURCHASE, profileId);
   }
 
   clearSessionSecurityCodes(sessionId: string): void {
@@ -166,18 +193,7 @@ export class CardMaterialStore {
       return null;
     }
     // Security codes are strictly ephemeral in memory (never read back from persisted vault blobs)
-    let securityCode: string | undefined;
-    if (sessionId) {
-      const ek = this.ephemeralKey(sessionId, safeId);
-      const entry = this.ephemeralCvv.get(ek);
-      if (entry) {
-        if (entry.expiresAt > Date.now()) {
-          securityCode = entry.code;
-        } else {
-          this.ephemeralCvv.delete(ek);
-        }
-      }
-    }
+    const securityCode = this.heldSecurityCode(safeId, sessionId);
     return {
       number: parsed.number,
       cardholderName: parsed.cardholderName,
@@ -190,7 +206,7 @@ export class CardMaterialStore {
 
   summarize(profileId: string, sessionId?: string): CardMaterialSummary {
     const mat = this.readForFill(profileId, sessionId);
-    const hasEphemeral = sessionId ? this.hasValidEphemeralCode(sessionId, profileId) : false;
+    const hasEphemeral = this.heldSecurityCode(profileId, sessionId) !== undefined;
     if (!mat) {
       return { profileId, hasStoredCard: false, hasEphemeralSecurityCode: hasEphemeral };
     }
@@ -254,14 +270,15 @@ export class CardMaterialStore {
     return this.secretStore.delete(`payments.card.${safeId}`);
   }
 
-  private hasValidEphemeralCode(sessionId: string, profileId: string): boolean {
-    const ek = this.ephemeralKey(sessionId, profileId);
-    const entry = this.ephemeralCvv.get(ek);
-    if (!entry) return false;
-    if (entry.expiresAt <= Date.now()) {
-      this.ephemeralCvv.delete(ek);
-      return false;
+  /** The code given for this session's purchase, or else the one held for the card's next purchase. */
+  private heldSecurityCode(profileId: string, sessionId?: string): string | undefined {
+    for (const holder of sessionId ? [sessionId, NEXT_PURCHASE] : [NEXT_PURCHASE]) {
+      const key = this.ephemeralKey(holder, profileId);
+      const entry = this.ephemeralCvv.get(key);
+      if (!entry) continue;
+      if (entry.expiresAt > Date.now()) return entry.code;
+      this.ephemeralCvv.delete(key);
     }
-    return true;
+    return undefined;
   }
 }

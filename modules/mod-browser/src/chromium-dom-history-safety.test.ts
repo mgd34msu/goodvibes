@@ -242,7 +242,11 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
       tagName: 'SELECT',
       nodeType: 1,
       id: 'country',
-      value: 'US',
+      options: [
+        { index: 0, value: 'US', text: 'United States' },
+        { index: 1, value: 'CA', text: 'Canada' },
+      ],
+      selectedIndex: 0,
       getAttribute: (k: string) => (k === 'id' ? 'country' : null),
       hasAttribute: (k: string) => k === 'id',
       closest: () => null,
@@ -304,8 +308,8 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
       // Legitimate text input typing and <select> selection still work cleanly
       await expect(ctrl.type(page.pageId, '#note', 'Leave at porch')).resolves.toMatchObject({ ok: true });
       expect(textInput['value']).toBe('Leave at porch');
-      await expect(ctrl.actRef(page.pageId, { ref: 'e3', action: 'select', value: 'CA' })).resolves.toMatchObject({ ok: true });
-      expect(selectEl['value']).toBe('CA');
+      await expect(ctrl.actRef(page.pageId, { ref: 'e3', action: 'select', value: 'Canada' })).resolves.toMatchObject({ ok: true });
+      expect(selectEl['selectedIndex']).toBe(1);
 
       ctrl.close(page.pageId);
     } finally {

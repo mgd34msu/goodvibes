@@ -1395,7 +1395,7 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
   test('PersonalView clears stale budgetView and payCheckResult when deleting a payment profile', async () => {
     const { doc, rootEl } = installMiniDom();
     let profiles = [
-      { id: 'card-1', label: 'Corp Visa', last4: '4242', dailyLimitUsd: 500, monthlyLimitUsd: 2000 },
+      { id: 'card-1', label: 'Corp Visa', last4: '4242', expMonth: 9, expYear: 2031, spendLimitUsd: 500 },
     ];
 
     const client = makeMockClient(async (method) => {

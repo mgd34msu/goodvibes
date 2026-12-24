@@ -20,7 +20,9 @@ import {
   PurchaseWindowManager,
   sanitizePaymentLedgerText,
   type PaymentEntryTransport,
+  type PurchaseWindowRecord,
 } from './checkout-flow.ts';
+import type { OrderAnswerTiming } from './order-answer.ts';
 import { repriceCheckout } from './checkout-repricing.ts';
 import { extractCanonicalHostname, registrableDomain, type CheckoutBrowserEngine } from './fill-card.ts';
 import {
@@ -59,6 +61,10 @@ export interface PurchaseLedgerEntry {
   readonly fxRateToUsd?: number | undefined;
   readonly note?: string | undefined;
   readonly createdAt: number;
+  /** The purchase window the order belongs to. */
+  readonly windowId?: string | undefined;
+  /** The order was sent, but the shop's answer has not shown that it went through. It counts until the user removes it. */
+  readonly unconfirmed?: boolean | undefined;
 }
 
 export interface ShippingAddressRecord {
@@ -139,6 +145,10 @@ export class PaymentVaultStore {
       spendLimitUsd: input.spendLimitUsd,
       createdAt,
     };
+  }
+
+  setProfileExpiry(id: string, expMonth: number, expYear: number): void {
+    this.db.query('UPDATE mod_payment_profiles SET exp_month = ?, exp_year = ? WHERE id = ?').run(expMonth, expYear, id);
   }
 
   getProfile(id: string): TokenizedPaymentProfile | null {
@@ -260,6 +270,8 @@ export class PaymentVaultStore {
     readonly now?: Date | undefined;
     readonly preReserved?: boolean | undefined;
     readonly reservedUsd?: number | undefined;
+    readonly windowId?: string | undefined;
+    readonly unconfirmed?: boolean | undefined;
   }): PurchaseLedgerEntry {
     const currency = normalizeCurrencyCode(input.currency);
     if (currency !== 'USD' && (typeof input.fxRateToUsd !== 'number' || !Number.isFinite(input.fxRateToUsd) || input.fxRateToUsd <= 0)) {
@@ -294,7 +306,7 @@ export class PaymentVaultStore {
     const note = input.note ? scrub(input.note) : undefined;
     const createdAt = (input.now ?? new Date()).getTime();
     this.db.query(
-      'INSERT INTO mod_payment_ledger (id, profile_id, merchant, amount_usd, currency, amount_minor, fx_rate_to_usd, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO mod_payment_ledger (id, profile_id, merchant, amount_usd, currency, amount_minor, fx_rate_to_usd, note, created_at, window_id, unconfirmed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(
       id,
       input.profileId,
@@ -305,6 +317,8 @@ export class PaymentVaultStore {
       input.fxRateToUsd ?? null,
       note ?? null,
       createdAt,
+      input.windowId ?? null,
+      input.unconfirmed ? 1 : 0,
     );
     return {
       id,
@@ -316,7 +330,47 @@ export class PaymentVaultStore {
       ...(input.fxRateToUsd !== undefined ? { fxRateToUsd: input.fxRateToUsd } : {}),
       ...(note ? { note } : {}),
       createdAt,
+      ...(input.windowId ? { windowId: input.windowId } : {}),
+      ...(input.unconfirmed ? { unconfirmed: true } : {}),
     };
+  }
+
+  /** Counts the order of a purchase window: unconfirmed when it is sent, confirmed once the shop's answer shows it. */
+  countWindowOrder(win: PurchaseWindowRecord, unconfirmed: boolean): void {
+    const counted = this.db.query('UPDATE mod_payment_ledger SET unconfirmed = ? WHERE window_id = ?')
+      .run(unconfirmed ? 1 : 0, win.id).changes > 0;
+    if (counted) return;
+    const extra = this.getExtraSecrets?.();
+    this.recordPurchase({
+      profileId: win.profileId,
+      merchant: sanitizePaymentLedgerText(win.merchantName, extra) || sanitizePaymentLedgerText(win.merchantDomain, extra) || 'merchant',
+      amountUsd: win.amountUsd,
+      currency: win.currency,
+      amountMinor: win.totalMinor,
+      ...(win.fxRateToUsd !== undefined ? { fxRateToUsd: win.fxRateToUsd } : {}),
+      note: sanitizePaymentLedgerText(`Window ${win.id}: ${win.summary}`, extra),
+      preReserved: true,
+      windowId: win.id,
+      unconfirmed,
+    });
+  }
+
+  countsWindowOrder(windowId: string): boolean {
+    return this.db.query('SELECT 1 FROM mod_payment_ledger WHERE window_id = ?').get(windowId) !== null;
+  }
+
+  getPurchase(id: string): Pick<PurchaseLedgerEntry, 'id' | 'windowId' | 'unconfirmed'> | null {
+    const row = this.db.query<{ window_id: string | null; unconfirmed: number }, [string]>(
+      'SELECT window_id, unconfirmed FROM mod_payment_ledger WHERE id = ?',
+    ).get(id);
+    return row ? { id, ...(row.window_id ? { windowId: row.window_id } : {}), unconfirmed: row.unconfirmed === 1 } : null;
+  }
+
+  /** The unconfirmed orders by their purchase window. */
+  unconfirmedOrders(): Map<string, string> {
+    return new Map(this.db.query<{ id: string; window_id: string }, []>(
+      'SELECT id, window_id FROM mod_payment_ledger WHERE window_id IS NOT NULL AND unconfirmed = 1',
+    ).all().map((row) => [row.window_id, row.id]));
   }
 
   budgetStatus(profileId: string, now = new Date()): { readonly dailySpentUsd: number; readonly monthlySpentUsd: number; readonly recent: PurchaseLedgerEntry[] } {
@@ -329,7 +383,7 @@ export class PaymentVaultStore {
       'SELECT SUM(amount_usd) AS total FROM mod_payment_ledger WHERE profile_id = ? AND created_at >= ?',
     ).get(profileId, monthStart)?.total ?? 0;
     const recent = this.db.query<
-      { id: string; profile_id: string; merchant: string; amount_usd: number; currency: string | null; amount_minor: number | null; fx_rate_to_usd: number | null; note: string | null; created_at: number },
+      { id: string; profile_id: string; merchant: string; amount_usd: number; currency: string | null; amount_minor: number | null; fx_rate_to_usd: number | null; note: string | null; created_at: number; window_id: string | null; unconfirmed: number },
       [string]
     >('SELECT * FROM mod_payment_ledger WHERE profile_id = ? ORDER BY created_at DESC LIMIT 25').all(profileId).map((r) => ({
       id: r.id,
@@ -341,6 +395,8 @@ export class PaymentVaultStore {
       ...(r.fx_rate_to_usd !== null ? { fxRateToUsd: r.fx_rate_to_usd } : {}),
       ...(r.note ? { note: r.note } : {}),
       createdAt: r.created_at,
+      ...(r.window_id ? { windowId: r.window_id } : {}),
+      ...(r.unconfirmed ? { unconfirmed: true } : {}),
     }));
     return {
       dailySpentUsd: PaymentVaultStore.ceilUsdCents(daily),
@@ -487,6 +543,9 @@ export class PaymentVaultStore {
   }
 }
 
+const UNCONFIRMED_ORDER_NOTE =
+  'The order counts toward the limit as not confirmed. Don\'t send it again. Find out whether it went through, for example from the shop\'s mail; if it didn\'t, the user can remove it under Personal, Payments.';
+
 export interface PaymentsRuntimeHandle {
   readonly store: PaymentVaultStore;
   readonly cardStore: CardMaterialStore;
@@ -512,6 +571,7 @@ export function createPaymentsModule(
     readonly requireCheckoutVerification?: boolean | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly onReady?: ((handle: PaymentsRuntimeHandle | null) => void) | undefined;
+    readonly orderAnswerTiming?: OrderAnswerTiming | undefined;
   },
 ): GoodVibesModule {
   let store: PaymentVaultStore | null = null;
@@ -645,6 +705,7 @@ export function createPaymentsModule(
         'payments.checkSpendCap',
         'payments.recordPurchase',
         'payments.budgetStatus',
+        'payments.removePurchase',
         'payments.addresses.add',
         'payments.addresses.list',
         'payments.standing.add',
@@ -750,9 +811,14 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.listProfiles',
         riskClass: 'admin',
-        description: 'List tokenized payment profiles',
+        description: 'List tokenized payment profiles, each with whether its card is stored and whether a CVV is held for its next purchase',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ profiles: getStore().listProfiles() }),
+        handler: async () => ({
+          profiles: getStore().listProfiles().map((profile) => {
+            const { hasStoredCard, hasEphemeralSecurityCode } = cardStore.summarize(profile.id);
+            return { ...profile, hasStoredCard, hasEphemeralSecurityCode };
+          }),
+        }),
       });
       ctx.registerRpc({
         method: 'payments.checkSpendCap',
@@ -817,6 +883,27 @@ export function createPaymentsModule(
         handler: async (p) => getStore().budgetStatus(p.profileId),
       });
       ctx.registerRpc({
+        method: 'payments.removePurchase',
+        riskClass: 'admin',
+        description: 'Remove a purchase that was not confirmed and turned out not to have been placed, so it no longer counts toward the limit',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => {
+          assertAllowedApprovalTransport(options?.resolveEntryTransport?.('payments.removePurchase') ?? 'remote-unpaired');
+          const purchase = getStore().getPurchase(p.id);
+          if (!purchase) throw new Error('This purchase no longer exists.');
+          if (!purchase.unconfirmed || !purchase.windowId) throw new Error('This purchase is confirmed, so it stays in the count.');
+          if (inFlightSubmitWindows.has(purchase.windowId)) throw new Error('The order is being sent right now. Try again in a moment.');
+          const { windowId } = purchase;
+          db.transaction(() => {
+            getWindows().dropUnconfirmedOrder(windowId);
+            if (getWindows().getWindow(windowId)?.state === 'submitted') {
+              getWindows().claimTransition(windowId, ['submitted'], 'cancelled', 'Removed: the order was not placed');
+            }
+          })();
+          return { removed: true };
+        },
+      });
+      ctx.registerRpc({
         method: 'payments.addresses.add',
         riskClass: 'admin',
         description: 'Add a shipping address',
@@ -859,124 +946,128 @@ export function createPaymentsModule(
           return { deleted: getStore().deleteProfile(p.id) };
         },
       });
+      const verifyCheckoutSchema = z.object({
+        sessionId: z.string().trim().min(1),
+        requestedStore: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+        domain: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+        merchantName: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+        requestedItem: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+        requestedQuantity: z.number().int().positive(),
+        item: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+        quantity: z.number().int().positive(),
+        unitPrice: z.string().trim().min(1),
+        total: z.string().trim().min(1),
+        terms: z.string(),
+        shippingName: z.string().optional(),
+        shippingCost: z.string().optional(),
+        shippingAddressId: z.string().trim().min(1).optional(),
+        currency: currencyCodeSchema.optional(),
+      });
+      const handleVerifyCheckout = async (p: z.infer<typeof verifyCheckoutSchema>, methodName = 'payments.verifyCheckout') => {
+        const sessionId = assertOwnerSession(methodName, p.sessionId)!;
+        assertVerifiedSession(methodName, sessionId, false);
+        assertNoRawCardOrCvv(p.requestedStore, 'requestedStore');
+        assertNoRawCardOrCvv(p.domain, 'domain');
+        assertNoRawCardOrCvv(p.merchantName, 'merchantName');
+        assertNoRawCardOrCvv(p.requestedItem, 'requestedItem');
+        assertNoRawCardOrCvv(p.item, 'item');
+        assertNoRawCardOrCvv(p.unitPrice, 'unitPrice');
+        assertNoRawCardOrCvv(p.total, 'total');
+        assertNoRawCardOrCvv(p.terms, 'terms');
+        if (p.shippingName !== undefined) assertNoRawCardOrCvv(p.shippingName, 'shippingName');
+        if (p.shippingCost !== undefined) assertNoRawCardOrCvv(p.shippingCost, 'shippingCost');
+        const rawInputs = {
+          requestedStore: p.requestedStore,
+          domain: p.domain,
+          merchantName: p.merchantName,
+          requestedItem: p.requestedItem,
+          item: p.item,
+          unitPrice: p.unitPrice,
+          total: p.total,
+          terms: p.terms,
+          ...(p.shippingName !== undefined ? { shippingName: p.shippingName } : {}),
+          ...(p.shippingCost !== undefined ? { shippingCost: p.shippingCost } : {}),
+        };
+        if (redactor.containsLiveMaterial(JSON.stringify(rawInputs), sessionId)) {
+          throw new Error(`Refused ${methodName}: live card material detected in verification payload.`);
+        }
+        const shippingAddr = p.shippingAddressId ? getStore().getAddress(p.shippingAddressId) : null;
+        if (p.shippingAddressId && !shippingAddr) {
+          throw new Error(`Unknown shipping address: ${p.shippingAddressId}`);
+        }
+        const currency = normalizeCurrencyCode(p.currency);
+        const parsedTotalMinor = parseMinorUnits(p.total, currency);
+        const scrub = (raw: string): string => redactor.redact(redactLocalText(raw, options?.getExtraSecrets?.()), sessionId);
+        const safeState = {
+          requestedStore: scrub(p.requestedStore),
+          domain: scrub(p.domain),
+          merchantName: scrub(p.merchantName),
+          requestedItem: scrub(p.requestedItem),
+          requestedQuantity: p.requestedQuantity,
+          item: scrub(p.item),
+          quantity: p.quantity,
+          unitPrice: scrub(p.unitPrice),
+          total: scrub(p.total),
+          terms: scrub(p.terms),
+          preference: scrub(shippingAddr ? `${shippingAddr.label} (${shippingAddr.city}, ${shippingAddr.postalCode})` : 'standard'),
+          shippingOption: { name: scrub(p.shippingName ?? 'Standard'), cost: scrub(p.shippingCost ?? '$0.00'), eta: 'standard' },
+          label: `${scrub(p.item)} — ${scrub(p.total)}`,
+        };
+        const serializedState = JSON.stringify(safeState);
+        if (redactor.containsLiveMaterial(serializedState, p.sessionId)) {
+          throw new Error(`Refused ${methodName}: live card material detected in verification payload.`);
+        }
+        const port = options?.judgmentPort?.();
+        if (!port) {
+          return { evaluatedBy: 'classic' as const, approved: false as const, reason: 'No System One port configured; owner confirmation required.' };
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(new Error('Checkout verification timed out')), 15_000);
+        unrefTimer(timer);
+        try {
+          const run = await composedCheckoutVerificationBattery.run(port, safeState, {
+            site: 'mod-payments.verify-checkout',
+            signal: controller.signal,
+          });
+          const r = run.readings;
+          const notPassed = [
+            r.merchant.trusted_match.outcome === 'act' && r.merchant.trusted_match.verdict === 'yes' ? '' : 'the shop is the one asked for',
+            r.cartLine.matches_request.outcome === 'act' && r.cartLine.matches_request.verdict === 'yes' ? '' : 'the item and quantity are what was asked for',
+            r.terms.acceptable_terms.outcome === 'act' && r.terms.acceptable_terms.verdict === 'yes' ? '' : 'the terms are ordinary ones',
+            r.recurring.is_recurring.outcome === 'act' && r.recurring.is_recurring.verdict === 'no' ? '' : 'it is charged once only',
+            r.shipping.matches_preference.outcome === 'act' && r.shipping.matches_preference.verdict === 'yes' ? '' : 'the shipping is ordinary or as asked for',
+          ].filter(Boolean);
+          const approved = notPassed.length === 0;
+          run.recordAction(approved ? 'checkout:verified' : 'checkout:ask-owner');
+          const verification = getWindows().recordVerification({
+            sessionId: p.sessionId,
+            merchantDomain: safeState.domain,
+            merchantName: safeState.merchantName,
+            totalMinor: parsedTotalMinor,
+            currency,
+            item: safeState.item,
+            quantity: p.quantity,
+            approved,
+            ...(shippingAddr ? { shippingAddressId: shippingAddr.id } : {}),
+          });
+          return { evaluatedBy: 'system-one' as const, approved, verificationId: verification.id, notPassed, readings: r };
+        } finally {
+          clearTimeout(timer);
+        }
+      };
       ctx.registerRpc({
         method: 'payments.verifyCheckout',
         riskClass: 'admin',
         description: 'Run single-request fused System One pre-checkout verification (merchant, cart, terms, recurring, shipping; never accepts raw PAN/CVV)',
-        inputSchema: z.object({
-          sessionId: z.string().trim().min(1),
-          requestedStore: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-          domain: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-          merchantName: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-          requestedItem: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-          requestedQuantity: z.number().int().positive(),
-          item: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-          quantity: z.number().int().positive(),
-          unitPrice: z.string().trim().min(1),
-          total: z.string().trim().min(1),
-          terms: z.string(),
-          shippingName: z.string().optional(),
-          shippingCost: z.string().optional(),
-          shippingAddressId: z.string().trim().min(1).optional(),
-          currency: currencyCodeSchema.optional(),
-        }),
-        handler: async (p) => {
-          const sessionId = assertOwnerSession('payments.verifyCheckout', p.sessionId)!;
-          assertVerifiedSession('payments.verifyCheckout', sessionId, false);
-          assertNoRawCardOrCvv(p.requestedStore, 'requestedStore');
-          assertNoRawCardOrCvv(p.domain, 'domain');
-          assertNoRawCardOrCvv(p.merchantName, 'merchantName');
-          assertNoRawCardOrCvv(p.requestedItem, 'requestedItem');
-          assertNoRawCardOrCvv(p.item, 'item');
-          assertNoRawCardOrCvv(p.unitPrice, 'unitPrice');
-          assertNoRawCardOrCvv(p.total, 'total');
-          assertNoRawCardOrCvv(p.terms, 'terms');
-          if (p.shippingName !== undefined) assertNoRawCardOrCvv(p.shippingName, 'shippingName');
-          if (p.shippingCost !== undefined) assertNoRawCardOrCvv(p.shippingCost, 'shippingCost');
-          const rawInputs = {
-            requestedStore: p.requestedStore,
-            domain: p.domain,
-            merchantName: p.merchantName,
-            requestedItem: p.requestedItem,
-            item: p.item,
-            unitPrice: p.unitPrice,
-            total: p.total,
-            terms: p.terms,
-            ...(p.shippingName !== undefined ? { shippingName: p.shippingName } : {}),
-            ...(p.shippingCost !== undefined ? { shippingCost: p.shippingCost } : {}),
-          };
-          if (redactor.containsLiveMaterial(JSON.stringify(rawInputs), sessionId)) {
-            throw new Error('Refused payments.verifyCheckout: live card material detected in verification payload.');
-          }
-          const shippingAddr = p.shippingAddressId ? getStore().getAddress(p.shippingAddressId) : null;
-          if (p.shippingAddressId && !shippingAddr) {
-            throw new Error(`Unknown shipping address: ${p.shippingAddressId}`);
-          }
-          const currency = normalizeCurrencyCode(p.currency);
-          const parsedTotalMinor = parseMinorUnits(p.total, currency);
-          const scrub = (raw: string): string => redactor.redact(redactLocalText(raw, options?.getExtraSecrets?.()), sessionId);
-          const safeState = {
-            requestedStore: scrub(p.requestedStore),
-            domain: scrub(p.domain),
-            merchantName: scrub(p.merchantName),
-            requestedItem: scrub(p.requestedItem),
-            requestedQuantity: p.requestedQuantity,
-            item: scrub(p.item),
-            quantity: p.quantity,
-            unitPrice: scrub(p.unitPrice),
-            total: scrub(p.total),
-            terms: scrub(p.terms),
-            preference: scrub(shippingAddr ? `${shippingAddr.label} (${shippingAddr.city}, ${shippingAddr.postalCode})` : 'standard'),
-            shippingOption: { name: scrub(p.shippingName ?? 'Standard'), cost: scrub(p.shippingCost ?? '$0.00'), eta: 'standard' },
-            label: `${scrub(p.item)} — ${scrub(p.total)}`,
-          };
-          const serializedState = JSON.stringify(safeState);
-          if (redactor.containsLiveMaterial(serializedState, p.sessionId)) {
-            throw new Error('Refused payments.verifyCheckout: live card material detected in verification payload.');
-          }
-          const port = options?.judgmentPort?.();
-          if (!port) {
-            return { evaluatedBy: 'classic', approved: false, reason: 'No System One port configured; owner confirmation required.' };
-          }
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(new Error('Checkout verification timed out')), 15_000);
-          unrefTimer(timer);
-          try {
-            const run = await composedCheckoutVerificationBattery.run(port, safeState, {
-              site: 'mod-payments.verify-checkout',
-              signal: controller.signal,
-            });
-            const r = run.readings;
-            const approved =
-              r.merchant.trusted_match.outcome === 'act' && r.merchant.trusted_match.verdict === 'yes'
-              && r.cartLine.matches_request.outcome === 'act' && r.cartLine.matches_request.verdict === 'yes'
-              && r.terms.acceptable_terms.outcome === 'act' && r.terms.acceptable_terms.verdict === 'yes'
-              && r.recurring.is_recurring.outcome === 'act' && r.recurring.is_recurring.verdict === 'no'
-              && r.shipping.matches_preference.outcome === 'act' && r.shipping.matches_preference.verdict === 'yes';
-            run.recordAction(approved ? 'checkout:verified' : 'checkout:ask-owner');
-            const verification = getWindows().recordVerification({
-              sessionId: p.sessionId,
-              merchantDomain: safeState.domain,
-              merchantName: safeState.merchantName,
-              totalMinor: parsedTotalMinor,
-              currency,
-              item: safeState.item,
-              quantity: p.quantity,
-              approved,
-              ...(shippingAddr ? { shippingAddressId: shippingAddr.id } : {}),
-            });
-            return { evaluatedBy: 'system-one', approved, verificationId: verification.id, readings: r };
-          } finally {
-            clearTimeout(timer);
-          }
-        },
+        inputSchema: verifyCheckoutSchema,
+        handler: async (p) => handleVerifyCheckout(p),
       });
 
       // Isolated encrypted card material RPCs (never stored in SQLite, never echoed; transport derived server-side)
       ctx.registerRpc({
         method: 'payments.card.set',
         riskClass: 'admin',
-        description: 'Store isolated encrypted card material for a registered payment profile (server-verified local/paired transport only; returns last4 summary only)',
+        description: 'Store isolated encrypted card material for a registered payment profile (server-verified local/paired transport only; returns last4 summary only). A security code given with it is held in memory for the next purchase only.',
         inputSchema: z.object({
           profileId: z.string().min(1),
           number: z.string().min(12),
@@ -998,12 +1089,7 @@ export function createPaymentsModule(
           if (digits.slice(-4) !== profile.last4) {
             throw new Error(`Card number last4 ("${digits.slice(-4)}") does not match registered profile last4 ("${profile.last4}").`);
           }
-          if (p.expMonth !== profile.expMonth || p.expYear !== profile.expYear) {
-            throw new Error(
-              `Card expiry (${String(p.expMonth).padStart(2, '0')}/${p.expYear}) does not match registered profile expiry (${String(profile.expMonth).padStart(2, '0')}/${profile.expYear}).`,
-            );
-          }
-          return cardStore.setCardMaterial(p.profileId, {
+          const stored = cardStore.setCardMaterial(p.profileId, {
             number: p.number,
             cardholderName: p.cardholderName,
             expMonth: p.expMonth,
@@ -1011,6 +1097,9 @@ export function createPaymentsModule(
             ...(p.postalCode ? { postalCode: p.postalCode } : {}),
             ...(p.securityCode ? { securityCode: p.securityCode } : {}),
           });
+          // The date typed with the card is the card's own, also when the profile was registered with another one
+          getStore().setProfileExpiry(p.profileId, p.expMonth, p.expYear);
+          return stored;
         },
       });
       ctx.registerRpc({
@@ -1033,9 +1122,9 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.card.setSecurityCode',
         riskClass: 'admin',
-        description: 'Supply an ephemeral in-memory CVV/CVC for an active checkout session (server-verified local/paired transport only)',
+        description: 'Supply an ephemeral in-memory CVV/CVC for an active checkout session, or without a sessionId for the next purchase with a stored card (server-verified local/paired transport only)',
         inputSchema: z.object({
-          sessionId: z.string().trim().min(1),
+          sessionId: z.string().trim().min(1).optional(),
           profileId: z.string().min(1),
           securityCode: z.string().regex(/^\d{3,4}$/),
           ttlMs: z.number().int().positive().optional(),
@@ -1043,10 +1132,14 @@ export function createPaymentsModule(
         handler: async (p) => {
           const transport = options?.resolveEntryTransport?.('payments.card.setSecurityCode') ?? 'remote-unpaired';
           assertAllowedCardEntryTransport(transport);
-          const sessionId = assertOwnerSession('payments.card.setSecurityCode', p.sessionId)!;
-          assertVerifiedSession('payments.card.setSecurityCode', sessionId, false);
+          const sessionId = assertOwnerSession('payments.card.setSecurityCode', p.sessionId);
+          if (sessionId !== undefined) assertVerifiedSession('payments.card.setSecurityCode', sessionId, false);
           const profile = getStore().listProfiles().find((pr) => pr.id === p.profileId);
           if (!profile) throw new Error(`Unknown payment profile: ${p.profileId}`);
+          if (sessionId === undefined) {
+            cardStore.setSecurityCodeOfNextPurchase(p.profileId, p.securityCode);
+            return { ok: true, profileId: p.profileId };
+          }
           cardStore.setEphemeralSecurityCode(sessionId, p.profileId, p.securityCode, p.ttlMs);
           return { ok: true, profileId: p.profileId, sessionId };
         },
@@ -1236,24 +1329,25 @@ export function createPaymentsModule(
 
         // Enforce checkout verification when a verificationId is supplied OR when judgmentPort/requireCheckoutVerification is enabled
         const requireVerification = Boolean(options?.requireCheckoutVerification || options?.judgmentPort?.());
+        const verifyWith = methodName === 'payments_window_open' ? 'payments_checkout_verify' : 'payments.verifyCheckout';
         if (p.verificationId) {
           const ver = getWindows().getVerification(p.verificationId);
           if (!ver || !ver.approved || ver.expiresAt <= Date.now()) {
             throw new Error(`Checkout verification "${p.verificationId}" is missing, unapproved, or expired.`);
           }
           if (ver.consumedAt !== undefined) {
-            throw new Error(`Checkout verification "${p.verificationId}" has already been consumed (single-use; run payments.verifyCheckout again).`);
+            throw new Error(`Checkout verification "${p.verificationId}" has already been consumed (single-use; run ${verifyWith} again).`);
           }
           if (!ver.sessionId || ver.sessionId !== p.sessionId) {
             throw new Error(
               !ver.sessionId
-                ? `Checkout verification "${p.verificationId}" is missing a bound sessionId (fail-closed; run payments.verifyCheckout again).`
+                ? `Checkout verification "${p.verificationId}" is missing a bound sessionId (fail-closed; run ${verifyWith} again).`
                 : `Checkout verification "${p.verificationId}" belongs to a different session.`,
             );
           }
           if (!ver.itemDigest) {
             throw new Error(
-              `Checkout verification "${p.verificationId}" is missing a bound itemDigest (fail-closed; run payments.verifyCheckout again).`,
+              `Checkout verification "${p.verificationId}" is missing a bound itemDigest (fail-closed; run ${verifyWith} again).`,
             );
           }
           const reqItem = redactor.redact(redactLocalText(p.item ?? p.summary, options?.getExtraSecrets?.()), p.sessionId);
@@ -1279,7 +1373,7 @@ export function createPaymentsModule(
             throw new Error(`Checkout verification "${p.verificationId}" shippingAddressId does not match requested shippingAddressId.`);
           }
         } else if (requireVerification) {
-          throw new Error('Checkout verification is required before opening a purchase window — run payments.verifyCheckout and pass verificationId.');
+          throw new Error(`Checkout verification is required before opening a purchase window — run ${verifyWith} and pass verificationId.`);
         }
 
         const willAutoApproveStanding = Boolean(
@@ -1296,7 +1390,7 @@ export function createPaymentsModule(
         if (!cap.allowed) throw new Error(cap.reason);
 
         if (p.verificationId && !getWindows().consumeVerification(p.verificationId)) {
-          throw new Error(`Checkout verification "${p.verificationId}" has already been consumed (single-use; run payments.verifyCheckout again).`);
+          throw new Error(`Checkout verification "${p.verificationId}" has already been consumed (single-use; run ${verifyWith} again).`);
         }
 
         const win = getWindows().openWindow({
@@ -1354,7 +1448,13 @@ export function createPaymentsModule(
         inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
         handler: async (p) => {
           const sessionId = assertOwnerSession('payments.windows.list', p?.sessionId);
-          return { windows: getWindows().listWindows(sessionId) };
+          const unconfirmed = getStore().unconfirmedOrders();
+          return {
+            windows: getWindows().listWindows(sessionId).map((win) => {
+              const purchaseId = inFlightSubmitWindows.has(win.id) ? undefined : unconfirmed.get(win.id);
+              return purchaseId ? { ...win, unconfirmedPurchaseId: purchaseId } : win;
+            }),
+          };
         },
       });
       ctx.registerRpc({
@@ -1483,7 +1583,8 @@ export function createPaymentsModule(
         if (!win || !decision || !decision.active || decision.sessionId !== p.sessionId) {
           throw new Error(`Purchase window "${p.windowId}" is not actively approved for session "${p.sessionId}".`);
         }
-        if (!getStore().getProfile(win.profileId)) {
+        const card = getStore().getProfile(win.profileId);
+        if (!card) {
           const reason = `Payment profile "${win.profileId}" no longer exists.`;
           getWindows().recordJournal(p.windowId, p.sessionId, 'fill:refused', reason);
           return { ok: false as const, filled: [] as const, reason };
@@ -1514,6 +1615,7 @@ export function createPaymentsModule(
               sessionId: p.sessionId,
               pageId: p.pageId,
               selectors: p.selectors,
+              cardName: `${card.label} (•••• ${card.last4})`,
               assertStillAuthorized: () => {
                 const currentWin = getWindows().getWindow(p.windowId);
                 if (!currentWin || currentWin.state !== 'filling' || currentWin.expiresAt <= Date.now()) {
@@ -1644,7 +1746,7 @@ export function createPaymentsModule(
         inFlightSubmitWindows.add(p.windowId);
         inFlightSubmitPages.add(pageKey);
         try {
-          const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort, options?.getExtraSecrets);
+          const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort, options?.getExtraSecrets, options?.orderAnswerTiming);
           const preTerms = await driver.pageShowsApprovedTerms({ pageId: p.pageId, decision });
           if (!preTerms.ok) {
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', preTerms.reason);
@@ -1701,7 +1803,12 @@ export function createPaymentsModule(
           if (decision.expiresAt <= Date.now()) {
             throw new Error(`Purchase window "${p.windowId}" has expired before submission.`);
           }
-          getWindows().claimTransition(p.windowId, ['approved', 'filling', 'filled'], 'submitted', `Submitting order via ref ${p.submitRef}`);
+          // The order counts from here on, whatever the shop answers and whether or not this process lives to read it.
+          const sentBefore = getStore().countsWindowOrder(p.windowId);
+          db.transaction(() => {
+            getWindows().claimTransition(p.windowId, ['approved', 'filling', 'filled'], 'submitted', `Submitting order via ref ${p.submitRef}`);
+            getStore().countWindowOrder(win, true);
+          })();
           let res;
           try {
             res = await driver.submitOrder({
@@ -1728,14 +1835,18 @@ export function createPaymentsModule(
               p.sessionId,
               p.pageId,
             );
+            cardStore.clearSecurityCodeOfNextPurchase(win.profileId);
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:error', safeErr);
             return {
               status: 'unclear' as const,
               evaluatedBy: 'deterministic' as const,
-              reason: `Order submit threw an unexpected error (${safeErr}); verify merchant receipt before retrying to avoid duplicate charge.`,
+              reason: `Order submit threw an unexpected error (${safeErr}); verify merchant receipt before retrying to avoid duplicate charge. ${UNCONFIRMED_ORDER_NOTE}`,
             };
           }
+          if (res.status !== 'refused') cardStore.clearSecurityCodeOfNextPurchase(win.profileId);
           if (res.status === 'refused') {
+            // This time the order was not sent. One that was sent before, up to a check by the bank, still counts.
+            if (!sentBefore) getWindows().dropUnconfirmedOrder(p.windowId);
             try {
               getWindows().claimTransition(p.windowId, ['submitted'], 'approved', `Submit refused; reverted to approved: ${res.reason}`);
             } catch {
@@ -1743,22 +1854,10 @@ export function createPaymentsModule(
             }
           } else if (res.status === 'confirmed') {
             try {
-              const extra = options?.getExtraSecrets?.();
-              const safeMerchant = sanitizePaymentLedgerText(win.merchantName, extra) || sanitizePaymentLedgerText(win.merchantDomain, extra) || 'merchant';
-              const safeNote = sanitizePaymentLedgerText(`Window ${win.id}: ${win.summary}`, extra);
               // M-6: Commit window confirmation transition and spend ledger debit atomically in a single SQLite transaction.
               const commitConfirmedPurchase = db.transaction(() => {
                 getWindows().claimTransition(p.windowId, ['submitted'], 'confirmed', res.reason);
-                getStore().recordPurchase({
-                  profileId: win.profileId,
-                  merchant: safeMerchant,
-                  amountUsd: win.amountUsd,
-                  currency: win.currency,
-                  amountMinor: win.totalMinor,
-                  ...(win.fxRateToUsd !== undefined ? { fxRateToUsd: win.fxRateToUsd } : {}),
-                  note: safeNote,
-                  preReserved: true,
-                });
+                getStore().countWindowOrder(win, false);
               });
               commitConfirmedPurchase();
               clearPartialFillLocksForWindow(p.windowId);
@@ -1771,10 +1870,14 @@ export function createPaymentsModule(
             getWindows().claimTransition(p.windowId, ['submitted'], 'awaiting_security_code', res.reason);
           } else if (res.status === 'failed') {
             // Keep ephemeral CVV/card redaction armed on the still-open checkout page until browser.close(pageId) disarms it.
-            getWindows().claimTransition(p.windowId, ['submitted'], 'cancelled', `Merchant reported payment failure: ${res.reason}`);
+            db.transaction(() => {
+              getWindows().claimTransition(p.windowId, ['submitted'], 'cancelled', `Merchant reported payment failure: ${res.reason}`);
+              getWindows().dropUnconfirmedOrder(p.windowId);
+            })();
             clearPartialFillLocksForWindow(p.windowId);
           } else {
             getWindows().recordJournal(p.windowId, p.sessionId, `submit:${res.status}`, res.reason);
+            return { ...res, reason: `${res.reason} ${UNCONFIRMED_ORDER_NOTE}` };
           }
           return res;
         } finally {
@@ -1876,17 +1979,23 @@ export function createPaymentsModule(
           }),
       });
 
+      const toolVerifySchema = checkoutExtractSchema.extend({
+        requestedItem: z.string().trim().min(1).optional(),
+        requestedQuantity: z.number().int().positive().optional(),
+        requestedStore: z.string().trim().min(1).optional(),
+        shippingAddressId: z.string().trim().min(1).optional(),
+      });
       ctx.registerTool?.({
         name: 'payments_checkout_verify',
-        description: 'Verify checkout line items, discounts, shipping, tax, and fees against stated total using zero-tolerance minor-unit math before opening a purchase window.',
+        description: 'Verify checkout line items, discounts, shipping, tax, and fees against stated total using zero-tolerance minor-unit math before opening a purchase window. With a decision model set it also checks the shop, the item, the terms, repeated charges and the shipping, and gives in openWith the verificationId and the other values payments_window_open needs. For that, say in requestedItem and requestedQuantity what the user asked for, in requestedStore the shop they named, in termsText the terms the page shows, and give the shippingAddressId if you will open the purchase with one.',
         riskClass: 'read',
-        inputSchema: checkoutExtractSchema,
+        inputSchema: toolVerifySchema,
         activityLabel: (input) => `Verifying checkout at ${redactLocalText(String((input as { merchantName?: unknown })?.merchantName ?? 'merchant'), options?.getExtraSecrets?.())}`,
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
             const sid = resolveToolSessionId('payments_checkout_verify', toolCtx);
             if (sid) assertVerifiedSession('payments_checkout_verify', sid, false);
-            const parsed = checkoutExtractSchema.parse(input);
+            const parsed = toolVerifySchema.parse(input);
             assertNoRawCardOrCvv(parsed.merchantName, 'merchantName');
             assertNoRawCardOrCvv(parsed.merchantDomain, 'merchantDomain');
             if (parsed.shippingTierLabel !== undefined) assertNoRawCardOrCvv(parsed.shippingTierLabel, 'shippingTierLabel');
@@ -1897,7 +2006,52 @@ export function createPaymentsModule(
             if (redactor.containsLiveMaterial(JSON.stringify(parsed), sid)) {
               throw new Error('Refused payments_checkout_verify: live card material detected in checkout payload.');
             }
-            return { data: extractAndVerifyCheckout(parsed) };
+            const receipt = extractAndVerifyCheckout(parsed);
+            // Opening a purchase asks for the decision model's check when one is set, so it is made here
+            if (!receipt.ok || !options?.judgmentPort?.()) return { data: receipt };
+            if (parsed.requestedItem === undefined) {
+              return { data: { ...receipt, approved: false, reason: 'Say in requestedItem what the user asked for, and in requestedQuantity how many, then verify again.' } };
+            }
+            const [first, ...others] = receipt.items;
+            const item = others.length === 0 ? first!.name : receipt.items.map((i) => `${i.quantity} x ${i.name}`).join('; ');
+            const quantity = others.length === 0 ? first!.quantity : 1;
+            const merchantDomain = extractCanonicalHostname(parsed.merchantDomain) ?? parsed.merchantDomain;
+            const check = await handleVerifyCheckout({
+              sessionId: requireToolSessionId('payments_checkout_verify', toolCtx),
+              requestedStore: parsed.requestedStore ?? parsed.merchantName,
+              domain: merchantDomain,
+              merchantName: parsed.merchantName,
+              requestedItem: parsed.requestedItem,
+              requestedQuantity: parsed.requestedQuantity ?? 1,
+              item,
+              quantity,
+              unitPrice: formatMinorUnits(others.length === 0 ? first!.unitPriceMinor : receipt.itemsSubtotalMinor, receipt.currency),
+              total: String(parsed.statedTotal),
+              terms: parsed.termsText ?? 'None given.',
+              ...(parsed.shippingTierLabel ? { shippingName: parsed.shippingTierLabel } : {}),
+              shippingCost: formatMinorUnits(receipt.shippingMinor, receipt.currency),
+              ...(parsed.shippingAddressId ? { shippingAddressId: parsed.shippingAddressId } : {}),
+              currency: receipt.currency,
+            }, 'payments_checkout_verify');
+            if (check.evaluatedBy !== 'system-one' || !check.approved) {
+              const open = check.evaluatedBy === 'system-one' ? check.notPassed.join('; ') : check.reason;
+              return { data: { ...receipt, approved: false, reason: `The purchase can't be opened: the check could not make sure that ${open}. Tell the user.` } };
+            }
+            return {
+              data: {
+                ...receipt,
+                approved: true,
+                openWith: {
+                  verificationId: check.verificationId,
+                  merchantDomain,
+                  item,
+                  quantity,
+                  totalMinor: receipt.statedTotalMinor,
+                  currency: receipt.currency,
+                  ...(parsed.shippingAddressId ? { shippingAddressId: parsed.shippingAddressId } : {}),
+                },
+              },
+            };
           }),
       });
 
@@ -1998,7 +2152,7 @@ export function createPaymentsModule(
       const toolSubmitOrderSchema = checkoutSubmitSchema.omit({ sessionId: true });
       ctx.registerTool?.({
         name: 'payments_window_submit_order',
-        description: 'Verify approved terms on the checkout page, submit the final order once after owner approval and card fill, and record the confirmed purchase.',
+        description: 'Verify approved terms on the checkout page, submit the final order once after owner approval and card fill, wait for the shop\'s answer, and record the purchase.',
         riskClass: 'admin',
         inputSchema: toolSubmitOrderSchema,
         activityLabel: () => 'Submitting approved checkout order',

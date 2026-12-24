@@ -42,6 +42,27 @@ const MOD_PAYMENTS_VAULT_V1_DDL = `
   );
 `;
 
+// An order counts from the moment it is sent to the shop. `unconfirmed` stays 1 until the shop's answer shows that it
+// went through; `window_id` names the purchase window it belongs to.
+const MOD_PAYMENTS_VAULT_V2_DDL = `
+  ALTER TABLE mod_payment_ledger ADD COLUMN window_id TEXT;
+  ALTER TABLE mod_payment_ledger ADD COLUMN unconfirmed INTEGER NOT NULL DEFAULT 0;
+  CREATE INDEX IF NOT EXISTS idx_payment_ledger_window ON mod_payment_ledger(window_id) WHERE window_id IS NOT NULL;
+`;
+
+// Orders that were sent with an unclear answer before this version: they were held back only until the next restart.
+const COUNT_SUBMITTED_ORDERS_SQL = `
+  INSERT INTO mod_payment_ledger
+    (id, profile_id, merchant, amount_usd, currency, amount_minor, fx_rate_to_usd, note, created_at, window_id, unconfirmed)
+  SELECT 'pur_' || w.id, w.profile_id, w.merchant_name, w.amount_usd, w.currency, w.total_minor, w.fx_rate_to_usd,
+         'Window ' || w.id || ': ' || w.summary,
+         COALESCE((SELECT MAX(j.created_at) FROM mod_payment_checkout_journal j
+                   WHERE j.window_id = w.id AND j.phase = 'state:submitted'), w.created_at),
+         w.id, 1
+  FROM mod_payment_windows w
+  WHERE w.state = 'submitted';
+`;
+
 export const MOD_PAYMENTS_VAULT_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -61,6 +82,18 @@ export const MOD_PAYMENTS_VAULT_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       if (!cols.has('fx_rate_to_usd')) {
         db.exec('ALTER TABLE mod_payment_ledger ADD COLUMN fx_rate_to_usd REAL');
       }
+    },
+  },
+  {
+    version: 2,
+    name: 'mod_payments_vault_v2_unconfirmed_purchases',
+    checksumSource: `${MOD_PAYMENTS_VAULT_V2_DDL}\n${COUNT_SUBMITTED_ORDERS_SQL}`,
+    up(db: Database): void {
+      db.exec(MOD_PAYMENTS_VAULT_V2_DDL);
+      const hasWindows = db.query<{ found: number }, []>(
+        "SELECT COUNT(*) AS found FROM sqlite_master WHERE type = 'table' AND name IN ('mod_payment_windows', 'mod_payment_checkout_journal')",
+      ).get()?.found === 2;
+      if (hasWindows) db.exec(COUNT_SUBMITTED_ORDERS_SQL);
     },
   },
 ];

@@ -6,7 +6,9 @@ import {
   pageContentBattery,
   pageSummaryBattery,
 } from './batteries.ts';
-import type { BrowserControllerHost } from './controller-host.ts';
+import type { BrowserControllerHost, FrameAddress } from './controller-host.ts';
+import { readOtherFrames } from './frames.ts';
+import { PageBoxOpenError, type PageBox } from './page-box.ts';
 import {
   isPaymentCheckoutAction,
   ORDER_SUBMIT_REFUSAL_FIX,
@@ -18,6 +20,7 @@ import {
   FIND_ELEMENT_DEEP_HELPER,
   isFormSubmittingAction,
   keyCanSubmit,
+  keyPressEvent,
   type BrowserControlSnapshot,
   type BrowserPageControlSnapshot,
   type RawDomControl,
@@ -76,7 +79,7 @@ export async function snapshotControlsInternalImpl(
       return secretContained && !allowInternalContainedText ? redactedSnap : rawSnap;
     }
 
-    const { evalRes: res, frameUrl: authoritativeSnapUrl } = await host.evaluateInIsolatedWorld(
+    const { evalRes: res, frameUrl: authoritativeSnapUrl, frameTree } = await host.evaluateInIsolatedWorld(
       cdp,
       COLLECT_CONTROLS_CDP_SCRIPT,
     );
@@ -88,9 +91,13 @@ export async function snapshotControlsInternalImpl(
       title?: string;
       href?: string;
       text?: string;
+      frameTexts?: string[];
       controls?: RawDomControl[];
     };
     const controls = Array.isArray(parsed.controls) ? parsed.controls : [];
+    // What a purchase is checked against is the shop's own page, never a frame in it.
+    const readFrames = !allowInternalContainedText && !preContained;
+    const otherFrames = readFrames ? await readOtherFrames(host, cdp, pageId, frameTree) : [];
 
     // Optionally run System One `browserControlIdentityBattery` on ambiguous unnamed text inputs.
     // NEVER send raw/unscrubbed control names to judgmentPort, and skip LLM control classification
@@ -161,12 +168,29 @@ export async function snapshotControlsInternalImpl(
     const rawLiveUrl = resolvedLive ? resolvedLive.safe.toString() : livePage.url;
     const storedPageUrl = resolvedLive ? resolvedLive.cleanUrl : host.scrubForPage(livePage.url, pageId, livePage.sessionId);
     const snapUrl = resolvedLive ? resolvedLive.markedUrl : storedPageUrl;
+    const shownFrames = postContained ? [] : otherFrames;
+    const controlFrames = new Map<string, FrameAddress>();
+    for (const frame of shownFrames) {
+      for (const ctrl of frame.controls) {
+        enrichedControls.push({ ...ctrl, frame: frame.host });
+        controlFrames.set(`e${enrichedControls.length}`, frame.address);
+      }
+    }
+    const frameText = readFrames
+      ? [
+          ...(parsed.frameTexts ?? []).map((text) => `[Frame]\n${text.trim()}`),
+          ...shownFrames.filter((frame) => frame.text).map((frame) => `[Frame from ${frame.host}]\n${frame.text}`),
+        ].join('\n\n').slice(0, 8_192)
+      : '';
+    const pageText = frameText
+      ? `${(parsed.text || '').slice(0, 16_384 - frameText.length - 2)}\n\n${frameText}`
+      : (parsed.text || '');
     const rawSnap = buildControlSnapshot({
       pageId,
       sessionId: host.resolveSnapshotSessionId(pageId, livePage.sessionId),
       url: snapUrl,
       title: parsed.title || livePage.title,
-      textExcerpt: postContained && !allowInternalContainedText ? '[REDACTED_LIVE_SECRET_PAGE]' : (parsed.text || ''),
+      textExcerpt: postContained && !allowInternalContainedText ? '[REDACTED_LIVE_SECRET_PAGE]' : pageText,
       rawControls: enrichedControls,
       guard: host.guard,
       extraSecrets: host.secretValuesProvider?.(),
@@ -181,6 +205,7 @@ export async function snapshotControlsInternalImpl(
       if (rawCtrl) rawSelectorMap.set(`e${idx + 1}`, rawCtrl.selector);
     }
     host.internalControlSelectors.set(pageId, rawSelectorMap);
+    host.controlFrames.set(pageId, controlFrames);
     const redactedSnap: BrowserPageControlSnapshot = postContained
       ? { ...rawSnap, textExcerpt: '[REDACTED_LIVE_SECRET_PAGE]' }
       : rawSnap;
@@ -202,6 +227,9 @@ export async function snapshotControlsInternalImpl(
         rawLiveUrl,
         [rawSnap.url, rawSnap.title, rawSnap.textExcerpt, controlTaintText].filter(Boolean).join('\n'),
       );
+      for (const frame of shownFrames) {
+        host.recordUntrustedRead(livePage, readerSessionId, frame.url, host.scrubForPage(frame.text, pageId, livePage.sessionId));
+      }
     } else {
       const containedControlMeta = redactedSnap.controls
         .flatMap((c) => [c.name, c.selector])
@@ -303,6 +331,54 @@ export async function assertSafeSubmissionActionImpl(
     }
   }
 
+/** The box that is open on a page as the agent may see it: without secrets, and with no wording from a page that holds some. */
+export function openPageBoxImpl(
+  host: BrowserControllerHost,
+  pageId: string,
+  readerSessionId?: string,
+  options?: { readonly forCheckout?: boolean | undefined },
+): PageBox | undefined {
+  const page = host.pages.get(pageId);
+  const box = host.cdpClients.get(pageId)?.openBox();
+  if (!page || !box) return undefined;
+  if (host.hasActiveSecretContainment(pageId) && !options?.forCheckout) return { type: box.type, message: '[REDACTED_LIVE_SECRET_PAGE]' };
+  const show = (text: string): string => host.scrubForPage(text, pageId, page.sessionId).slice(0, 2_000);
+  const message = show(box.message);
+  host.recordUntrustedRead(page, readerSessionId, page.url, message);
+  return { type: box.type, message, ...(box.defaultText !== undefined ? { defaultText: show(box.defaultText) } : {}) };
+}
+
+/**
+ * Answers the box that is open on a page. OK is held to the same checks as a click: a question that says it places an
+ * order belongs to the payment flow, and one that says it deletes something is checked like a button that does.
+ */
+export async function answerPageBoxImpl(
+  host: BrowserControllerHost,
+  pageId: string,
+  answer: { readonly accept: boolean; readonly text?: string | undefined; readonly confirmed?: boolean | undefined },
+  paymentActionToken?: object | undefined,
+): Promise<void> {
+  const { page, cdp } = host.requireCdp(pageId);
+  const box = cdp.openBox();
+  if (!box) throw new Error('No box is open on this page.');
+  if (answer.accept && (box.type === 'confirm' || box.type === 'prompt')) {
+    assertNotBlockedOrderOrContainedSubmitImpl(host, page, {
+      action: 'click',
+      label: box.message,
+      role: 'button',
+      submits: true,
+      paymentActionToken,
+    });
+    if (isDestructiveSubmitLabel(box.message)) {
+      await assertSafeSubmissionActionImpl(host, page, 'click', box.message, answer.confirmed);
+      if (cdp.openBox() !== box) throw new Error('The box on this page has changed; read it again with browser_snapshot.');
+    }
+  }
+  await cdp.answerBox(answer.accept, box.type === 'prompt' && answer.accept ? answer.text ?? box.defaultText ?? '' : undefined);
+  // The page goes on where it stopped, which may bring up the next box at once.
+  await cdp.send('Runtime.evaluate', { expression: '0', returnByValue: true }).catch(() => {});
+}
+
   /**
    * Execute a ref-addressed DOM action with identity re-verification and form-submission safety checks.
    */
@@ -329,6 +405,8 @@ export async function actRefInternalImpl(
 
     const effectiveKey = input.action === 'press' ? (input.key ?? 'Enter') : input.key;
     const rawTargetSelector = ctrl ? host.resolveInternalSelector(pageId, ctrl) : '';
+    const frameOf = (ref: string): FrameAddress | undefined => host.controlFrames.get(pageId)?.get(ref);
+    const frame = ctrl ? frameOf(ctrl.ref) : undefined;
     let gatedBySnapshot = false;
     let liveGated = false;
     let expectedActivationState: {
@@ -351,7 +429,7 @@ export async function actRefInternalImpl(
         input.action === 'click'
         || (input.action === 'press' && effectiveKey !== undefined && keyCanSubmit(effectiveKey, true));
       const snapFormSubmitControls = input.action === 'press' && submits && !ctrl.submits && ctrl.inForm
-        ? snap.controls.filter((c) => c.submits && Boolean(c.name.trim()))
+        ? snap.controls.filter((c) => c.submits && Boolean(c.name.trim()) && frameOf(c.ref) === frame)
         : [];
       const snapFormOrderSubmit = snapFormSubmitControls.find((c) => placesOrder({ name: c.name, role: c.role }))?.name;
       const snapDestructiveFormSubmit = snapFormSubmitControls.find((c) => isDestructiveSubmitLabel(c.name))?.name;
@@ -416,7 +494,7 @@ export async function actRefInternalImpl(
           targets: targetInfos,
         });
       })()`;
-      const { evalRes: verifyRes, frameUrl: authoritativeVerifyUrl } = await host.evaluateInIsolatedWorld(cdp, verifyExpr);
+      const { evalRes: verifyRes, frameUrl: authoritativeVerifyUrl } = await host.evaluateInIsolatedWorld(cdp, verifyExpr, frame);
       if (verifyRes['exceptionDetails']) {
         throw new Error(`Refused browser ${input.action} on "${input.ref}": live control safety inspection failed.`);
       }
@@ -558,16 +636,40 @@ export async function actRefInternalImpl(
           ...(pinnedOrigin !== undefined ? { expectedOrigin: pinnedOrigin } : {}),
           ...(expectedActivationState ? { expectedState: expectedActivationState } : {}),
           displaySelector: ctrl!.selector,
+          frame,
         });
         return { ok: true, ref: input.ref, action: 'click', control: ctrl };
       case 'type':
-        await typeImpl(host, pageId, rawTargetSelector, input.text ?? '');
+        await typeImpl(host, pageId, rawTargetSelector, input.text ?? '', frame);
         return { ok: true, ref: input.ref, action: 'type', control: ctrl };
       case 'select': {
         const val = input.value ?? input.text ?? '';
-        const expr = `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (!el) return 'missing'; if ((el.tagName || '').toLowerCase() !== 'select') return 'not_select'; el.value = ${JSON.stringify(val)}; el.dispatchEvent(new Event('change', { bubbles: true })); return 'ok'; })()`;
-        const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr);
+        const expr = `(() => {
+          ${FIND_ELEMENT_DEEP_HELPER};
+          const el = findEl(${JSON.stringify(rawTargetSelector)});
+          if (!el) return 'missing';
+          if ((el.tagName || '').toLowerCase() !== 'select') return 'not_select';
+          const wanted = ${JSON.stringify(val)};
+          const plain = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+          const same = (o) => plain(o.text).toLowerCase() === plain(wanted).toLowerCase() || plain(o.label).toLowerCase() === plain(wanted).toLowerCase();
+          const free = Array.from(el.options).filter((o) => !o.disabled && !(o.parentElement && o.parentElement !== el && o.parentElement.disabled));
+          const pick = free.find((o) => o.value === wanted) || free.find((o) => plain(o.text) === plain(wanted)) || free.find(same);
+          if (!pick) return 'no_option' + JSON.stringify(free.slice(0, 40).map((o) => plain(o.text || o.label || o.value).slice(0, 60)));
+          el.selectedIndex = pick.index;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return 'ok';
+        })()`;
+        const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, action: true });
         const status = (res['result'] as { value?: unknown } | undefined)?.value;
+        if (typeof status === 'string' && status.startsWith('no_option')) {
+          const choices = (JSON.parse(status.slice('no_option'.length)) as string[]).map((c) => `"${c}"`).join(', ');
+          throw new Error(host.scrubForPage(
+            `Nothing was chosen on "${input.ref}": it has no choice "${val}". The choices are: ${choices || 'none'}.`,
+            pageId,
+            page.sessionId,
+          ));
+        }
         if (status === 'not_select') {
           throw new Error(`Refused select on non-<select> control "${input.ref}"`);
         }
@@ -594,14 +696,24 @@ export async function actRefInternalImpl(
           if (_fsl !== ${JSON.stringify(expectedActivationState.formSubmitLabel ?? '')}) return 'toctou_form_submit_changed';
           if (_tsig !== ${JSON.stringify(expectedActivationState.targetSignature ?? '')}) return 'toctou_targets_changed';`
           : '';
-        const expr = `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (!el) return false;${toctouPressGuard} el.focus(); el.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true })); el.dispatchEvent(new KeyboardEvent('keyup', { key: ${JSON.stringify(key)}, bubbles: true })); return true; })()`;
-        const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr);
+        const expr = `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (!el) return false;${toctouPressGuard} el.focus(); if (el.getRootNode().activeElement === el) return 'focused'; el.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true })); el.dispatchEvent(new KeyboardEvent('keyup', { key: ${JSON.stringify(key)}, bubbles: true })); return true; })()`;
+        const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, action: true });
         const rawPressVal = (res['result'] as { value?: unknown } | undefined)?.value;
         if (typeof rawPressVal === 'string' && rawPressVal.startsWith('toctou_')) {
           throw new Error(`Refused browser press on "${input.ref}": target control mutated between safety verification and execution (TOCTOU guard); refresh snapshot and retry.`);
         }
         if (!Boolean(rawPressVal)) {
           throw new Error(`Failed to press "${key}" on "${input.ref}" (element no longer attached)`);
+        }
+        if (rawPressVal === 'focused') {
+          // A key event made by a script is ignored by the browser itself: only a real one sends a form or moves on.
+          const event = keyPressEvent(key);
+          try {
+            await cdp.send('Input.dispatchKeyEvent', { type: 'text' in event ? 'keyDown' : 'rawKeyDown', ...event });
+            await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
+          } catch (err) {
+            if (!(err instanceof PageBoxOpenError)) throw err; // The key has opened a box: it was pressed.
+          }
         }
         return { ok: true, ref: input.ref, action: 'press', control: ctrl };
       }
@@ -610,7 +722,7 @@ export async function actRefInternalImpl(
         const expr = ctrl
           ? `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' }); else window.scrollBy(0, ${dy}); return true; })()`
           : `(() => { window.scrollBy(0, ${dy}); return true; })()`;
-        await host.evaluateInIsolatedWorld(cdp, expr);
+        await host.evaluateInIsolatedWorld(cdp, expr, frame);
         return { ok: true, ref: input.ref, action: 'scroll', ...(ctrl ? { control: ctrl } : {}) };
       }
     }
@@ -730,6 +842,7 @@ export async function clickInternalImpl(
       readonly paymentActionToken?: object | undefined;
       readonly expectedOrigin?: string | undefined;
       readonly displaySelector?: string | undefined;
+      readonly frame?: FrameAddress | undefined;
       readonly expectedState?: {
         readonly tag?: string | undefined;
         readonly submits?: boolean | undefined;
@@ -772,7 +885,7 @@ export async function clickInternalImpl(
           targets: targetInfos,
         });
       })()`;
-      const { evalRes: inspectRes } = await host.evaluateInIsolatedWorld(cdp, inspectExpr);
+      const { evalRes: inspectRes } = await host.evaluateInIsolatedWorld(cdp, inspectExpr, options?.frame);
       if (inspectRes['exceptionDetails']) {
         throw new Error(`Refused browser click on "${publicSelector}": live control safety inspection failed.`);
       }
@@ -886,7 +999,10 @@ export async function clickInternalImpl(
           return 'ok';
         })()`
       : `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(selector)}); if (!el) return false;${toctouClickGuard} el.click(); return 'ok'; })()`;
-    const { evalRes: res, frameUrl: authoritativeClickUrl } = await host.evaluateInIsolatedWorld(cdp, expr);
+    const { evalRes: res, frameUrl: authoritativeClickUrl } = await host.evaluateInIsolatedWorld(cdp, expr, {
+      ...options?.frame,
+      action: true,
+    });
     if (res['exceptionDetails']) {
       throw new Error(`Refused browser click on "${publicSelector}": click evaluation failed.`);
     }
@@ -925,7 +1041,7 @@ export async function clickInternalImpl(
 
 export async function typeImpl(
   host: BrowserControllerHost,
-  pageId: string, selector: string, text: string): Promise<{ readonly ok: boolean; readonly selector: string }> {
+  pageId: string, selector: string, text: string, frame?: FrameAddress): Promise<{ readonly ok: boolean; readonly selector: string }> {
     const { page, cdp } = host.requireCdp(pageId);
     const expr = `(() => {
       ${FIND_ELEMENT_DEEP_HELPER}
@@ -949,7 +1065,7 @@ export async function typeImpl(
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return 'ok';
     })()`;
-    const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr);
+    const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, action: true });
     const status = String((res['result'] as { value?: unknown } | undefined)?.value ?? 'missing');
     const safeSelector = host.scrubForPage(selector, pageId, page.sessionId);
     if (status === 'hidden') throw new Error(`Refused typing into hidden input "${safeSelector}"`);

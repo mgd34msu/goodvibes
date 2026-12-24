@@ -3,10 +3,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
-import { MOD_PAYMENTS_CHECKOUT_MIGRATIONS } from './migrations.ts';
+import { MOD_PAYMENTS_CHECKOUT_MIGRATIONS, MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
 import { paymentReplyBattery, securityCodeReplyBattery } from './batteries.ts';
 import type { CardMaterialStore } from './card-material.ts';
-import { safeDecodePercent, type CardFieldGuard } from './card-redaction.ts';
+import { hasCardData, hasCardNumber, hideCardData } from './card-data.ts';
+import type { CardFieldGuard } from './card-redaction.ts';
 import { extractCanonicalHostname, registrableDomain, type ApprovedCheckoutDecision } from './fill-card.ts';
 import { formatMinorUnits, minorUnitsToUsd, normalizeCurrencyCode, stripInvisibleFormatChars, type MinorUnits } from './money.ts';
 import { unrefTimer } from '@goodvibes/contracts';
@@ -88,33 +89,10 @@ export interface OwnerReplyOutcome {
 
 const TRUSTED_CARD_ENTRY_TRANSPORTS = new Set<PaymentEntryTransport>(['local-cli', 'local-webui']);
 const TRUSTED_APPROVAL_TRANSPORTS = new Set<PaymentEntryTransport>(['local-cli', 'local-webui', 'paired-channel']);
-const RAW_PAN_SEP = '(?:%(?:25)?(?:20|2[dDbBfFcCeE]|5[fF]|7[cC])|[\\s\\u00A0.\\-\\u2010-\\u2015\\u2212_+/|,\\u00AD\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF\\p{Cf}])';
-const RAW_PAN_GLOBAL_RE = new RegExp(`\\d(?:${RAW_PAN_SEP}{0,3}\\d){11,18}`, 'giu');
-const IPV4_QUAD_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 const CVV_MARKER_REPLY_RE = /(?:^|[^a-z0-9])(?:cvv2?|cvc2?|csc|cid|security[\s_-]*code)(?:$|[^a-z0-9]|(?=\d{3,4}(?:$|[^0-9])))/i;
 const STANDALONE_CODE_PUNCT_RE = /^\d{3,4}[.!?]*$/;
 const OTP_OR_CVV_DIGITS_RE = /(?<![\d$€£¥₹₩]|\d[.,])\d{3,8}(?!\d|[.,]\d)/g;
 const OTP_GROUPED_DIGITS_RE = /(?<![\d$€£¥₹₩]|\d[.,])(?:\d{3,4}[\s-]\d{3,4}|\d(?:[\s-]\d){2,7})(?!\d|[.,]\d)/g;
-
-function safeDecodePercentForPan(value: string): string {
-  return safeDecodePercent(value, 3);
-}
-
-function hasRawPan(value: string): boolean {
-  const candidates = [value];
-  const cleaned = stripInvisibleFormatChars(value);
-  if (cleaned !== value) candidates.push(cleaned);
-  const decodedRaw = safeDecodePercentForPan(cleaned);
-  if (decodedRaw !== cleaned && decodedRaw !== value) candidates.push(decodedRaw);
-  const decodedClean = stripInvisibleFormatChars(decodedRaw);
-  if (decodedClean !== decodedRaw && decodedClean !== cleaned && decodedClean !== value) candidates.push(decodedClean);
-  for (const candidate of candidates) {
-    for (const m of candidate.matchAll(RAW_PAN_GLOBAL_RE)) {
-      if (!IPV4_QUAD_RE.test(m[0])) return true;
-    }
-  }
-  return false;
-}
 
 const TERMINAL_WINDOW_STATES: ReadonlySet<PurchaseWindowState> = new Set<PurchaseWindowState>([
   'confirmed',
@@ -146,21 +124,10 @@ const CANCELLABLE_WINDOW_STATES: readonly PurchaseWindowState[] = [
   'filled',
 ];
 
+/** Refuses a card number or a named security code; the card the user stored is looked for by the redactor beside this. */
 export function assertNoRawCardOrCvv(value: string, field: string): void {
-  const cleaned = stripInvisibleFormatChars(value);
-  const decoded = stripInvisibleFormatChars(safeDecodePercentForPan(cleaned));
-  if (
-    hasRawPan(value)
-    || CVV_MARKER_REPLY_RE.test(value)
-    || CVV_MARKER_REPLY_RE.test(cleaned)
-    || CVV_MARKER_REPLY_RE.test(decoded)
-  ) {
-    throw new Error(`Refused sensitive payment card PAN or CVV data in "${field}"`);
-  }
+  if (hasCardData(value)) throw new Error(`Refused sensitive payment card PAN or CVV data in "${field}"`);
 }
-
-const CVV_MARKER_SANITIZE_RE =
-  /(?<![a-z0-9])(?:cvv2?|cvc2?|csc|cid|security[\s_-]*code)(?:(?:[\s:=_-]*\d{3,4}(?![0-9]))|(?![a-z0-9]))/gi;
 
 /**
  * Defense-in-depth sanitizer for confirmed real-money ledger entries so a completed charge
@@ -168,17 +135,7 @@ const CVV_MARKER_SANITIZE_RE =
  */
 export function sanitizePaymentLedgerText(value: string, extraSecrets?: readonly string[]): string {
   const cleaned = stripInvisibleFormatChars(redactLocalText(value, extraSecrets));
-  let out = cleaned.replace(RAW_PAN_GLOBAL_RE, (m) => (IPV4_QUAD_RE.test(m) ? m : '[REDACTED_CARD]'));
-  if (/%[0-9a-fA-F]{2}/.test(out)) {
-    const decoded = stripInvisibleFormatChars(safeDecodePercentForPan(out));
-    if (decoded !== out && (hasRawPan(decoded) || CVV_MARKER_REPLY_RE.test(decoded))) {
-      out = decoded.replace(RAW_PAN_GLOBAL_RE, (m) => (IPV4_QUAD_RE.test(m) ? m : '[REDACTED_CARD]'));
-    }
-  }
-  // Normalize existing [REDACTED_CVV] placeholders before CVV marker stripping so they are
-  // never corrupted into [REDACTED_[REDACTED_CODE]] and always pass assertNoRawCardOrCvv.
-  out = out.replace(/\[REDACTED_CVV\]/gi, '[REDACTED_CODE]');
-  return out.replace(CVV_MARKER_SANITIZE_RE, '[REDACTED_CODE]').trim();
+  return hideCardData(cleaned.replace(/\[REDACTED_CVV\]/gi, '[REDACTED_CODE]')).trim();
 }
 
 export function isAllowedCardEntryTransport(transport: PaymentEntryTransport): boolean {
@@ -223,6 +180,10 @@ export class PurchaseWindowManager {
     private readonly getExtraSecrets?: () => readonly string[],
   ) {
     runSchemaMigrations(this.db, 'mod-payments-checkout', MOD_PAYMENTS_CHECKOUT_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
+    // The budget that windows reserve depends on which orders the ledger counts.
+    runSchemaMigrations(this.db, 'mod-payments-vault', MOD_PAYMENTS_VAULT_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
     });
   }
@@ -365,7 +326,10 @@ export class PurchaseWindowManager {
     return res.changes > 0;
   }
 
-  /** Sum of USD budget currently reserved by open/in-flight purchase windows for a profile. */
+  /**
+   * Sum of USD budget currently reserved by open/in-flight purchase windows for a profile. A window whose order was
+   * sent is in the ledger already and is not reserved as well.
+   */
   reservedUsdForProfile(profileId: string, excludeWindowId?: string, nowMs = Date.now()): number {
     const row = excludeWindowId
       ? this.db.query<{ total: number | null }, [string, string, number]>(
@@ -374,7 +338,8 @@ export class PurchaseWindowManager {
              AND (
                state IN ('filling', 'submitted')
                OR (state IN ('pending_approval', 'approved', 'awaiting_security_code', 'filled') AND expires_at > ?)
-             )`,
+             )
+             AND NOT EXISTS (SELECT 1 FROM mod_payment_ledger WHERE window_id = mod_payment_windows.id)`,
         ).get(profileId, excludeWindowId, nowMs)
       : this.db.query<{ total: number | null }, [string, number]>(
           `SELECT SUM(amount_usd) AS total FROM mod_payment_windows
@@ -382,7 +347,8 @@ export class PurchaseWindowManager {
              AND (
                state IN ('filling', 'submitted')
                OR (state IN ('pending_approval', 'approved', 'awaiting_security_code', 'filled') AND expires_at > ?)
-             )`,
+             )
+             AND NOT EXISTS (SELECT 1 FROM mod_payment_ledger WHERE window_id = mod_payment_windows.id)`,
         ).get(profileId, nowMs);
     const rawTotal = row?.total ?? 0;
     return rawTotal <= 0 ? 0 : Math.ceil(rawTotal * 100 - 1e-9) / 100;
@@ -568,6 +534,7 @@ export class PurchaseWindowManager {
     if (terminal) {
       this.cardStore?.clearEphemeralSecurityCode(updated.sessionId, updated.profileId);
     }
+    if (toState === 'denied') this.dropUnconfirmedOrder(windowId);
     this.recordJournal(windowId, updated.sessionId, `state:${toState}`, safeNote ?? `Transitioned to ${toState}`);
     return updated;
   }
@@ -634,8 +601,17 @@ export class PurchaseWindowManager {
   cancelWindow(windowId: string, note = 'Cancelled'): PurchaseWindowRecord {
     this.assertSafeWindowNote(windowId, note);
     const updated = this.claimTransition(windowId, CANCELLABLE_WINDOW_STATES, 'cancelled', note);
+    this.dropUnconfirmedOrder(windowId);
     this.cardStore?.clearEphemeralSecurityCode(updated.sessionId, updated.profileId);
     return updated;
+  }
+
+  /**
+   * The order of this window was not placed after all, so it no longer counts toward the limit: the shop refused it, or
+   * the user stopped it at the bank's check or says so. An order the shop confirmed stays.
+   */
+  dropUnconfirmedOrder(windowId: string): void {
+    this.db.query('DELETE FROM mod_payment_ledger WHERE window_id = ? AND unconfirmed = 1').run(windowId);
   }
 
   /**
@@ -790,7 +766,7 @@ export class PurchaseWindowManager {
 
     // NEVER forward raw PAN sequences or live card/CVV material to any external classifier or transcript
     const cleanedTrimmed = stripInvisibleFormatChars(trimmed);
-    if (hasRawPan(trimmed) || hasRawPan(cleanedTrimmed)) {
+    if (hasCardNumber(trimmed)) {
       throw new Error('Refused raw payment card number in owner reply; card numbers must never be sent via chat replies.');
     }
     const isBareSecurityCodeReply = active.state === 'awaiting_security_code' && /^\d{3,4}$/.test(trimmed);

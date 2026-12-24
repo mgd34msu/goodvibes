@@ -2,7 +2,7 @@ import type { AgentRunRecord } from '@goodvibes/contracts';
 import { closedQuery } from './closed-matches.ts';
 import { replaceInlineDataImages } from './inline-images.ts';
 import type { Bead } from './reply-events.ts';
-import { copyableText, keepToolText, beadsOfBlock, type TurnTree } from './turn-tree.ts';
+import { copyableText, failToolText, keepToolText, beadsOfBlock, type TurnTree } from './turn-tree.ts';
 import { transcriptTrees, type TuiSessionState } from './tui-state.ts';
 import type { PaintedWorkTreeBlock } from './work-tree.ts';
 
@@ -31,7 +31,10 @@ async function fetchOutputs(s: TuiSessionState, calls: readonly Call[]): Promise
       { sessionId, turnId, callIds: calls.map((c) => c.bead.output!.callId) },
     );
     for (const o of res?.outputs ?? []) texts.set(o.callId, o.text);
-  } catch { /* the rows say it could not be loaded */ }
+  } catch {
+    for (const { tree, bead } of calls) failToolText(tree, bead);
+    return;
+  }
   for (const { tree, bead } of calls) {
     const text = texts.get(bead.output!.callId);
     keepToolText(tree, bead, text === undefined ? undefined : replaceInlineDataImages(text, bead.arg ?? bead.tool));
@@ -88,6 +91,8 @@ async function loadAgents(s: TuiSessionState, agentIds: readonly string[]): Prom
 function loadWantedAgents(s: TuiSessionState, renderNow: () => void): void {
   const isSearching = closedQuery(s) !== undefined;
   const wanted = new Set(transcriptTrees(s).flatMap((tree) => (isSearching ? [...tree.source?.missing.values() ?? []] : tree.wantedAgents)));
+  // Opening one again asks again.
+  if (!isSearching) for (const id of s.lostAgents) if (!wanted.has(id)) s.lostAgents.delete(id);
   const ids = [...wanted].filter((id) => !s.agentRuns.has(id) && !s.loadingAgents.has(id) && !s.lostAgents.has(id));
   for (let i = 0; i < ids.length; i += MAX_CALLS) void loadAgents(s, ids.slice(i, i + MAX_CALLS)).then(renderNow);
 }
@@ -99,7 +104,7 @@ export function loadWantedOutputs(s: TuiSessionState, renderNow: () => void): vo
   const beadsOf = (tree: TurnTree): Iterable<Bead> =>
     (isSearching ? tree.events.filter((ev) => ev.kind === 'bead') : tree.wanted.values());
   const calls = transcriptTrees(s).flatMap((tree) => [...beadsOf(tree)].map((bead) => ({ tree, bead })))
-    .filter((call) => !isKept(call) && !s.loadingOutputs.has(call.bead.id));
+    .filter((call) => !isKept(call) && !call.tree.failed.has(call.bead.id) && !s.loadingOutputs.has(call.bead.id));
   if (calls.length > 0) void loadOutputs(s, calls).then(renderNow);
 }
 

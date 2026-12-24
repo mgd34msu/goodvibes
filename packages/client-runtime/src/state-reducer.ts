@@ -461,8 +461,9 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
         }
         mergedTools = combined;
       }
-      if (keepContent !== m.content || keepThinking !== m.thinking || mergedTools !== m.tools) {
-        const parts = (existing?.parts?.length ?? 0) > (m.parts?.length ?? 0) ? existing?.parts : m.parts;
+      const partsAhead = (existing?.parts?.length ?? 0) - (m.parts?.length ?? 0);
+      const parts = partsAhead > 0 || (isStaleSnapshot && partsAhead === 0) ? existing?.parts : m.parts;
+      if (keepContent !== m.content || keepThinking !== m.thinking || mergedTools !== m.tools || (isStaleSnapshot && parts !== m.parts)) {
         return {
           ...m,
           ...(parts ? { parts } : {}),
@@ -537,8 +538,12 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     ...baseState,
     sessions: nextSessions,
     messagesBySession: setOwnRecordEntry(withRunningAgents(state.messagesBySession, detail.agents), sid, mergedMessages),
-    agentRunsBySession: setOwnRecordEntry(state.agentRunsBySession ?? {}, sid, detail.agents ?? []),
-    notesBySession: setOwnRecordEntry(state.notesBySession ?? {}, sid, detail.notes ?? []),
+    agentRunsBySession: setOwnRecordEntry(
+      state.agentRunsBySession ?? {}, sid, isStaleSnapshot ? mergeAgentRuns(getOwn(state.agentRunsBySession, sid) ?? [], detail.agents ?? []) : detail.agents ?? [],
+    ),
+    notesBySession: setOwnRecordEntry(
+      state.notesBySession ?? {}, sid, isStaleSnapshot ? mergeNotes(getOwn(state.notesBySession, sid) ?? [], detail.notes ?? [], mergedMessages) : detail.notes ?? [],
+    ),
     queuedBySession: isStaleSnapshot && hasOwn(state.queuedBySession, sid)
       ? state.queuedBySession
       : setOwnRecordEntry(state.queuedBySession, sid, detail.queued),
@@ -550,6 +555,26 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     ...(nextMessageCursorById ? { messageCursorById: nextMessageCursorById } : {}),
     ...resyncPatch,
   };
+}
+
+/** What is known of agents comes with a session's detail alone, so an older one is still newer than the one before it. */
+function mergeAgentRuns(known: readonly AgentRunRecord[], incoming: readonly AgentRunRecord[]): readonly AgentRunRecord[] {
+  const runs = new Map(known.map((r) => [r.sessionId, r]));
+  for (const run of incoming) {
+    const had = runs.get(run.sessionId);
+    if (!had || had.status === 'running' || run.status !== 'running') runs.set(run.sessionId, run);
+  }
+  return [...runs.values()];
+}
+
+/** Notes that came in after a detail was made stay; those of messages that went away since do not come back. */
+function mergeNotes(known: readonly SessionNote[], incoming: readonly SessionNote[], messages: readonly MessageRecord[]): readonly SessionNote[] {
+  const shown = new Set(messages.map((m) => m.id));
+  const ids = new Set(incoming.map((n) => n.id));
+  return [
+    ...incoming.filter((n) => n.afterMessageId === undefined || shown.has(n.afterMessageId)),
+    ...known.filter((n) => !ids.has(n.id)),
+  ];
 }
 
 /** An agent that is still working goes on from its reply so far. */
@@ -574,7 +599,7 @@ function withParts(message: MessageRecord, change: (parts: readonly MessagePart[
 }
 
 /** Add something a session just started, or how it goes, to the reply it belongs to: the one being written, or else its last. */
-function putInReply(state: ClientRuntimeState, sessionId: string, part: MessagePart, now: number): ClientRuntimeState {
+function putInReply(state: ClientRuntimeState, sessionId: string, part: MessagePart, now: number, eventSeq: number | undefined): ClientRuntimeState {
   const messages = getOwn(state.messagesBySession, sessionId);
   if (!messages) return state;
   const holds = (m: MessageRecord): boolean =>
@@ -583,6 +608,7 @@ function putInReply(state: ClientRuntimeState, sessionId: string, part: MessageP
     ?? messages.findLast((m) => m.role === 'assistant' && m.deliveryState === 'streaming')
     ?? messages.findLast((m) => m.role === 'assistant');
   if (!reply) return state;
+  const cursors = recordMessageCursors(state.messageCursorById, [reply.id], eventSeq);
   return {
     ...state,
     messagesBySession: setOwnRecordEntry(
@@ -590,6 +616,7 @@ function putInReply(state: ClientRuntimeState, sessionId: string, part: MessageP
       sessionId,
       messages.map((m) => (m === reply ? withParts(m, (parts) => putPart(parts, part, now)) : m)),
     ),
+    ...(cursors ? { messageCursorById: cursors } : {}),
   };
 }
 
@@ -670,7 +697,7 @@ export function applySessionEvent(
       if (ev.agent && ev.session.parentSessionId) {
         const { agent: _agent, ...created } = ev;
         const part: MessagePart = { kind: 'agent', sessionId: ev.session.id };
-        return putInReply(applySessionEvent(state, created, isEphemeral, eventSeq, eventTs, options), ev.session.parentSessionId, part, effectiveTs);
+        return putInReply(applySessionEvent(state, created, isEphemeral, eventSeq, eventTs, options), ev.session.parentSessionId, part, effectiveTs, eventSeq);
       }
       if (hasOwn(state.deletedAtCursorBySession, ev.session.id)) {
         const restDeleted = deleteOwnRecordEntry(state.deletedAtCursorBySession!, ev.session.id);
@@ -850,7 +877,7 @@ export function applySessionEvent(
       };
     }
     case 'workflow.updated':
-      return putInReply(state, ev.sessionId, { kind: 'workflow', run: ev.run }, effectiveTs);
+      return putInReply(state, ev.sessionId, { kind: 'workflow', run: ev.run }, effectiveTs, eventSeq);
     case 'session.noted': {
       const notes = getOwn(state.notesBySession, ev.note.sessionId) ?? [];
       if (notes.some((n) => n.id === ev.note.id)) return state;

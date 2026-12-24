@@ -11,6 +11,8 @@ const DEFAULT_MAX_HOLDBACK_CHARS = 4096;
 const LOOKBEHIND_CHARS = 256;
 const PEM_TAIL_CHARS = 96;
 const MAX_PUSH_SLICE_CHARS = 16_384;
+/** Fewer characters in common with the start of a known secret say nothing. */
+const MIN_SECRET_START_CHARS = 8;
 
 interface AcNode {
   readonly children: Map<number, number>;
@@ -780,6 +782,17 @@ export class StreamingSecretScrubber {
     const tail = this.pending;
     this.pending = '';
     return this.redactAndAdvanceLookbehind(tail, secrets);
+  }
+
+  /**
+   * Hand over the held-back text because something else comes next, and go on from there. Held-back text that
+   * looks like the start of a secret stays, so its other half cannot follow it in the clear.
+   */
+  release(): string {
+    if (this.pending.length === 0 || this.inPemPrivateKey || this.swallowMode !== null) return '';
+    this.refreshSecrets();
+    const { holdStart } = this.automaton.analyze(this.pending);
+    return this.pending.length - holdStart >= MIN_SECRET_START_CHARS ? '' : this.flush();
   }
 
   private refreshSecrets(): readonly string[] {

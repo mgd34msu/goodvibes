@@ -38,12 +38,22 @@ const COLUMN_FRAME = 3;
 /** Text that opens something when it is clicked. */
 const linkSgr = (theme: TuiThemePalette): string => `${theme.tokens ? hexToFgSgr(theme.tokens.info) : theme.accent}\x1b[4m`;
 
-/** A link by its name alone, or with where it goes when it cannot be clicked. */
+/** A name with an address in it, such as `example.com/page`. */
+const NAMES_ADDRESS_RE = /:\/\/|\bwww\.|(?:^|[\s(@])[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.\p{L}{2,}(?=$|[\s/:?#),])/iu;
+
+const bareAddress = (address: string): string => address.trim().replace(/^(?:https?:\/\/|mailto:)/i, '').replace(/\/$/, '').toLowerCase();
+
+/** A link by its name alone, or with where it goes when it cannot be clicked or its name says it goes elsewhere. */
 function formatLink(label: string, target: string, theme: TuiThemePalette): string {
   const name = formatEmphasis(label, theme);
+  const plainName = stripAllAnsi(name);
   const url = theme.accent ? safeTerminalLink(target) : undefined;
-  if (url && /^(?:https?|mailto):/i.test(url)) return `\x1b]8;;${url}\x1b\\${ansiWrap(linkSgr(theme), stripAllAnsi(name))}\x1b]8;;\x1b\\`;
-  return target === label || target === `mailto:${label}` ? name : `${name} (${target})`;
+  const isNamedByAddress = bareAddress(plainName) === bareAddress(target);
+  if (url && /^(?:https?|mailto):/i.test(url)) {
+    const link = `\x1b]8;;${url}\x1b\\${ansiWrap(linkSgr(theme), plainName)}\x1b]8;;\x1b\\`;
+    return !isNamedByAddress && NAMES_ADDRESS_RE.test(plainName) ? `${link} (${url})` : link;
+  }
+  return isNamedByAddress ? name : `${name} (${target})`;
 }
 
 function formatEmphasis(text: string, theme: TuiThemePalette): string {

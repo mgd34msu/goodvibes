@@ -30,7 +30,7 @@ import {
 } from '../plugin-ui-events.ts';
 import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { openExternalEditor } from './composer.ts';
+import { openExternalEditor, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines } from './compositor.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import {
@@ -2255,7 +2255,16 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     };
   };
 
-  const submitPromptText = (rawText: string, images: readonly AttachmentRecord[] = []): void => {
+  /** Put a message that could not be sent back where it was written, unless something else is being written there. */
+  const putBackDraft = (sessionId: string, draft: ComposerDraft): void => {
+    if (sessionId !== tui.activeSessionId) {
+      if (!tui.drafts.get(sessionId)?.text) tui.drafts.set(sessionId, draft);
+    } else if (!tui.composer.getDraft().text) {
+      tui.composer.setDraft(draft);
+    }
+  };
+
+  const submitPromptText = (rawText: string, images: readonly AttachmentRecord[] = [], draft?: ComposerDraft): void => {
     const trimmed = rawText.trim();
     if (tui.pendingPluginPrompts.length > 0) {
       const activePrompt = tui.pendingPluginPrompts[0]!;
@@ -2324,11 +2333,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (tui.liveHistory.length > 500) tui.liveHistory.length = 500;
     tui.composer.setHistory(tui.liveHistory);
     tui.compositor.scrollToBottom();
-    const io = trimmed.startsWith('/') || trimmed.startsWith('!') ? ioHooks : { ...ioHooks, onSend: showSending(trimmed) };
+    const isMessage = !trimmed.startsWith('/') && !trimmed.startsWith('!');
+    const io = isMessage ? { ...ioHooks, onSend: showSending(trimmed) } : ioHooks;
+    const sessionId = tui.activeSessionId;
     renderNow();
     tui.lineChain = tui.lineChain
       .then(() => deps.executeLine(trimmed, io, images))
       .catch((err) => {
+        if (isMessage && draft) putBackDraft(sessionId, draft);
         showNote(tui, `Error:${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
         renderNow();
       });
@@ -2342,8 +2354,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       renderNow();
       return;
     }
+    const draft = tui.composer.getDraft();
     tui.composer.clear();
-    submitPromptText(expanded, images);
+    submitPromptText(expanded, images, draft);
   };
 
   const copyActiveSelection = (): boolean => {

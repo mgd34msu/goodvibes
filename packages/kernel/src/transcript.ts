@@ -66,6 +66,19 @@ const RUN_STATUS: Readonly<Record<string, AgentRunRecord['status']>> = {
   cancelled: 'cancelled',
 };
 
+/** An agent with no reply is about to start, here or on another machine, or never did. */
+function statusWithoutReply(db: Database, sessionId: string): AgentRunRecord['status'] {
+  const [found] = all<{ busy: number; failed: number }>(db, `
+    SELECT
+      status IN ('running', 'waiting_approval', 'suspended')
+        OR EXISTS (SELECT 1 FROM queued_messages WHERE session_id = sessions.id)
+        OR EXISTS (SELECT 1 FROM fleet_nodes WHERE session_id = sessions.id AND status IN ('running', 'waiting')) AS busy,
+      EXISTS (SELECT 1 FROM fleet_nodes WHERE session_id = sessions.id AND status = 'error') AS failed
+    FROM sessions WHERE id = ?`, sessionId);
+  if (found?.busy) return 'running';
+  return found?.failed ? 'failed' : 'cancelled';
+}
+
 /**
  * The agents and workflow steps these messages started, and those they started in turn. Each comes
  * with its work when `withWork` asks for it or it did not end well, since those are shown open.
@@ -79,7 +92,9 @@ function listAgentRuns(
   const read = (sessionId: string, wanted: boolean, depth: number): AgentRunRecord | undefined => {
     const known = runs.get(sessionId);
     if (known || depth > MAX_AGENT_DEPTH) return known;
-    const [session] = all<{ title: string; created_at: number }>(db, 'SELECT title, created_at FROM sessions WHERE id = ?', sessionId);
+    const [session] = all<{ title: string; created_at: number; updated_at: number }>(
+      db, 'SELECT title, created_at, updated_at FROM sessions WHERE id = ?', sessionId,
+    );
     if (!session) return undefined;
     const [asked] = all<{ content: string }>(
       db, `SELECT SUBSTR(content, 1, ${MAX_TASK_CHARS}) AS content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY created_at, rowid LIMIT 1`, sessionId,
@@ -89,7 +104,7 @@ function listAgentRuns(
       db, "SELECT * FROM messages WHERE session_id = ? AND role = 'assistant' ORDER BY created_at, rowid LIMIT 1", sessionId,
     );
     const message = row && withParts(db, sessionId, [rowToMessageWithTree(row)])[0]!;
-    const status = message ? RUN_STATUS[message.deliveryState] ?? 'running' : 'running';
+    const status = message ? RUN_STATUS[message.deliveryState] ?? 'running' : statusWithoutReply(db, sessionId);
     const shown = wanted || status !== 'completed';
     const own: AgentRunRecord = { sessionId, title: session.title, status, tools: 0, startedAt: session.created_at };
     runs.set(sessionId, own);
@@ -100,7 +115,7 @@ function listAgentRuns(
       ...(asked ? { task: asked.content } : {}),
       tools: (message?.tools?.length ?? 0) - (message ? startingCalls(message).size : 0) + nested.reduce((sum, n) => sum + n.tools, 0),
       ...(costUsd !== undefined ? { costUsd } : {}),
-      ...(message && status !== 'running' ? { finishedAt: message.updatedAt } : {}),
+      ...(status !== 'running' ? { finishedAt: message?.updatedAt ?? session.updated_at } : {}),
       ...(message && shown ? { message } : {}),
     };
     runs.set(sessionId, run);

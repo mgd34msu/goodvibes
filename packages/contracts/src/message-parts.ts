@@ -86,6 +86,15 @@ export function movePartsForCleaning(parts: Parts, content: string, thinking: st
   });
 }
 
+/** Parts for a copy of a session. A workflow under way goes on only in the session it was started in. */
+export function endRunsInCopy(parts: Parts, now: number): Parts {
+  return parts.map((p) => {
+    if (p.kind !== 'workflow' || (p.run.status !== 'running' && p.run.status !== 'waiting_approval')) return p;
+    const steps = p.run.steps.map((s) => (s.status === 'waiting_approval' ? { ...s, status: 'pending' as const } : s));
+    return { ...p, run: { ...p.run, status: 'interrupted' as const, finishedAt: now, steps } };
+  });
+}
+
 interface OrderedMessage {
   readonly content: string;
   readonly thinking?: string | undefined;

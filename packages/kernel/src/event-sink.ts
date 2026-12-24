@@ -1127,7 +1127,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           event: entry.event,
         });
         const message = this.transcript.replyToHold(entry.event, at);
-        if (message) record({ event: { type: 'message.upserted', message }, sessionId: message.sessionId, at });
+        if (!message) return;
+        record({ event: { type: 'message.upserted', message }, sessionId: message.sessionId, at });
+        const session = this.getSession(message.sessionId);
+        if (session?.activeLeafId) {
+          record({ event: { type: 'session.updated', session: { ...session, activeLeafId: message.id } }, sessionId: session.id, at });
+        }
       };
       for (const entry of entries) record(entry);
 

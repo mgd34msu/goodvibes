@@ -2238,6 +2238,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ? `${promptBlocks.join('\n\n')}\n\n[User Request]\n${ctx.prompt}`
             : ctx.prompt;
           const pendingToolResultHooks = new Set<Promise<unknown>>();
+          // A driver can report a call again once it knows more of it.
+          const countedCalls = new Set<string>();
           const turnCallbacks: NativeDriverTurnCallbacks = {
             ...(ctx.attachments && ctx.attachments.length > 0 ? { attachments: ctx.attachments } : {}),
             userMessageId: ctx.userMessageId,
@@ -2267,7 +2269,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                   text: safeToolLabel,
                   toolName: tool.toolName,
                 });
-                fleet.recordUsage(activeFleetNodeId, { toolCallCount: 1 });
+                if (!countedCalls.has(tool.callId)) fleet.recordUsage(activeFleetNodeId, { toolCallCount: 1 });
+                countedCalls.add(tool.callId);
               }
             },
             onToolResult: (callId, status, detail, error, output) => {
@@ -2762,7 +2765,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const wfTaintSpec = extractOutgoingTaintSpecForTool(tool.name, parsedInputObj);
     const wfOwnerEmail = live.ownerProfileStore?.get()?.email?.trim();
     const wfGateParty = effectiveGateTurnInputParty(sess.id);
-    const callId = `wftool_${Date.now().toString(36)}`;
+    const callId = `wftool_${randomUUID()}`;
     const turnId = `wf_${context.runId}_${step.id}`;
     const settleCall = engine.startLoneToolCall(sess.id, turnId, {
       callId,

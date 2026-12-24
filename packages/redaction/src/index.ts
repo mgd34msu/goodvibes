@@ -1059,6 +1059,19 @@ export function redactLocalText(text: string, secretValues: readonly string[] = 
 const MULTILINE_PEM_PRIVATE_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[\s\S]*$)/g;
 
+const PEM_PRIVATE_KEY_END_RE = /^[ \t]*-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----\s*$/m;
+const PEM_BODY_LINE_RE = /^\s*[A-Za-z0-9+/=]+\s*$/;
+
+/** Text that starts partway into a private key has only the key's end to tell it by. */
+function redactKeyLinesBeforeEnd(text: string): string {
+  const lines = text.split('\n');
+  for (let end = 1; end < lines.length; end += 1) {
+    if (!PEM_PRIVATE_KEY_END_RE.test(lines[end]!)) continue;
+    for (let i = end - 1; i >= 0 && PEM_BODY_LINE_RE.test(lines[i]!); i -= 1) lines[i] = '[REDACTED_PRIVATE_KEY]';
+  }
+  return lines.join('\n');
+}
+
 /**
  * Redact multi-line PEM private keys, multi-line vault secrets, and all `redactLocalText`
  * patterns while strictly preserving newline counts so line-indexed slicing (`read`, `grep`)
@@ -1076,6 +1089,7 @@ export function redactTextPreservingLines(
       .map(() => '[REDACTED_PRIVATE_KEY]')
       .join('\n'),
   );
+  if (PEM_PRIVATE_KEY_END_RE.test(out)) out = redactKeyLinesBeforeEnd(out);
 
   // 2. Replace any multi-line exact vault secret literals line-for-line before single-line redaction.
   if (secretValues && secretValues.length > 0) {

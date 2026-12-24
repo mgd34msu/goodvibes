@@ -5,6 +5,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import {
   boundToolOutput,
   describeToolOutput,
+  endRunsInCopy,
   MAX_SESSION_NOTE_CHARS,
   movePartsForCleaning,
   permissionModeToAutonomyLevel,
@@ -249,28 +250,64 @@ export interface SessionEngineOptions {
   readonly skipUnregisteredOutboxKinds?: boolean | undefined;
 }
 
-/** Take secrets out of a tool's output, line for line. A diff's marks are set aside so a secret spread over its lines is still found. */
-function redactToolOutput(output: ToolOutput, secrets: readonly string[] | undefined): ToolOutput {
+/** An output can hold only some lines of a secret that has several, so each line of it that is no plain wording counts too. */
+const withSecretLines = (secrets: readonly string[]): readonly string[] => secrets.flatMap((secret) => (
+  secret.includes('\n')
+    ? [secret, ...secret.split('\n').map((line) => line.trim()).filter((line) => line.length >= 16 && !/\s/.test(line))]
+    : [secret]
+));
+
+/** A full line of a private key's text. */
+const KEY_LINE_RE = /^[A-Za-z0-9+/]{60,76}={0,2}$/;
+
+/** Take the secrets out of one hunk's lines. Their marks are set aside so a secret spread over them is still found. */
+function redactHunk(lines: readonly string[], secrets: readonly string[]): string[] {
+  const texts = lines.map((line) => line.slice(1));
+  // The middle of a private key has neither its first nor its last line to tell it by.
+  const filled = texts.filter((text) => text.trim());
+  if (filled.length > 0 && filled.every((text) => KEY_LINE_RE.test(text.trim()))) {
+    return lines.map((line) => `${line.slice(0, 1)}[REDACTED_PRIVATE_KEY]`);
+  }
+  const clean = redactTextPreservingLines(texts.join('\n'), secrets).split('\n');
+  return lines.map((line, i) => line.slice(0, 1) + (clean[i] ?? ''));
+}
+
+/** Take secrets out of a tool's output, line for line. */
+function redactToolOutput(output: ToolOutput, secretValues: readonly string[] | undefined): ToolOutput {
+  const secrets = withSecretLines(secretValues ?? []);
   if (output.kind !== 'diff') return { ...output, text: redactTextPreservingLines(output.text, secrets) };
-  const lines = output.text.split('\n');
-  const clean = redactTextPreservingLines(lines.map((line) => line.slice(1)).join('\n'), secrets).split('\n');
-  return { ...output, text: lines.map((line, i) => line.slice(0, 1) + (clean[i] ?? '')).join('\n') };
+  const out: string[] = [];
+  let hunk: string[] = [];
+  const endHunk = (): void => {
+    if (hunk.length > 0) out.push(...redactHunk(hunk, secrets));
+    hunk = [];
+  };
+  for (const line of output.text.split('\n')) {
+    if (line.startsWith('@@ ') || line.startsWith('+++ b/')) {
+      endHunk();
+      out.push(redactLocalText(line, secrets));
+    } else {
+      hunk.push(line);
+    }
+  }
+  endHunk();
+  return { ...output, text: out.join('\n') };
+}
+
+/** What takes the secrets out of a reply while it is written. */
+interface StreamScrubbers {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly assistantMessageId: string;
+  readonly content: StreamingSecretScrubber;
+  readonly thinking: StreamingSecretScrubber;
 }
 
 export class SessionEngine {
   readonly sink: EventSink;
   readonly policy: PolicyGate;
   private readonly activeAbortControllers = new Map<string, { readonly turnId: string; readonly controller: AbortController }>();
-  private readonly activeStreamScrubbers = new Map<
-    string,
-    {
-      readonly sessionId: string;
-      readonly turnId: string;
-      readonly assistantMessageId: string;
-      readonly content: StreamingSecretScrubber;
-      readonly thinking: StreamingSecretScrubber;
-    }
-  >();
+  private readonly activeStreamScrubbers = new Map<string, StreamScrubbers>();
   private readonly outboxHandlers = new Map<
     string,
     {
@@ -993,13 +1030,7 @@ export class SessionEngine {
     sessionId: string,
     turnId: string,
     assistantMessageId: string,
-  ): {
-    readonly sessionId: string;
-    readonly turnId: string;
-    readonly assistantMessageId: string;
-    readonly content: StreamingSecretScrubber;
-    readonly thinking: StreamingSecretScrubber;
-  } {
+  ): StreamScrubbers {
     const key = this.streamScrubberKey(sessionId, turnId, assistantMessageId);
     const existing = this.activeStreamScrubbers.get(key);
     if (existing) return existing;
@@ -1032,11 +1063,11 @@ export class SessionEngine {
   private flushStreamScrubbers(sessionId: string, turnId: string, assistantMessageId: string, emit = true): boolean {
     const { found, redacted, contentTail, thinkingTail } = this.drainStreamScrubber(sessionId, turnId, assistantMessageId);
     if (!found || !emit || this.disposed || this.sink.isClosed()) return redacted;
-    if (contentTail) {
-      this.sink.emitStreamingDelta({ type: 'turn.delta', sessionId, turnId, assistantMessageId, delta: contentTail }, sessionId);
-    }
     if (thinkingTail) {
       this.sink.emitStreamingDelta({ type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta: thinkingTail }, sessionId);
+    }
+    if (contentTail) {
+      this.sink.emitStreamingDelta({ type: 'turn.delta', sessionId, turnId, assistantMessageId, delta: contentTail }, sessionId);
     }
     return redacted;
   }
@@ -1056,8 +1087,8 @@ export class SessionEngine {
     if (!msg) return;
     const extraSecrets = this.secretValuesProvider?.();
     if (msg.deliveryState === 'streaming') {
-      if (contentTail) this.sink.emitStreamingDelta({ type: 'turn.delta', sessionId, turnId, assistantMessageId, delta: contentTail }, sessionId);
       if (thinkingTail) this.sink.emitStreamingDelta({ type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta: thinkingTail }, sessionId);
+      if (contentTail) this.sink.emitStreamingDelta({ type: 'turn.delta', sessionId, turnId, assistantMessageId, delta: contentTail }, sessionId);
       this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId, false, redacted);
       const cur = this.sink.getMessage(assistantMessageId) ?? msg;
       const safeContent = redactLocalText(cur.content, extraSecrets);
@@ -1101,10 +1132,22 @@ export class SessionEngine {
     }
   }
 
+  /** Send on the text still held back to look for secrets, before whatever comes after it. */
+  private releaseHeldText(entry: StreamScrubbers, kind: 'content' | 'thinking'): void {
+    const delta = entry[kind].release();
+    if (!delta) return;
+    const { sessionId, turnId, assistantMessageId } = entry;
+    this.sink.emitStreamingDelta(
+      { type: kind === 'content' ? 'turn.delta' : 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta },
+      sessionId,
+    );
+  }
+
   emitDelta(sessionId: string, turnId: string, assistantMessageId: string, delta: string): void {
     if (!delta) return;
     if (this.isSupersededTurn(sessionId, turnId)) return;
     const entry = this.getOrCreateStreamScrubber(sessionId, turnId, assistantMessageId);
+    this.releaseHeldText(entry, 'thinking');
     const safeDelta = entry.content.push(delta);
     if (!safeDelta) return;
     this.sink.emitStreamingDelta(
@@ -1117,6 +1160,7 @@ export class SessionEngine {
     if (!delta) return;
     if (this.isSupersededTurn(sessionId, turnId)) return;
     const entry = this.getOrCreateStreamScrubber(sessionId, turnId, assistantMessageId);
+    this.releaseHeldText(entry, 'content');
     const safeDelta = entry.thinking.push(delta);
     if (!safeDelta) return;
     this.sink.emitStreamingDelta(
@@ -1189,6 +1233,11 @@ export class SessionEngine {
       ...(tool.detail !== undefined ? { detail: redactLocalText(tool.detail, extraSecrets) } : {}),
       ...(tool.error !== undefined ? { error: redactLocalText(tool.error, extraSecrets) } : {}),
     };
+    for (const entry of this.activeStreamScrubbers.values()) {
+      if (entry.sessionId !== sessionId || entry.turnId !== turnId) continue;
+      this.releaseHeldText(entry, 'thinking');
+      this.releaseHeldText(entry, 'content');
+    }
     this.sink.commit([{ event: { type: 'turn.tool_call', sessionId, turnId, tool: safeTool }, sessionId }]);
   }
 
@@ -2227,7 +2276,12 @@ export class SessionEngine {
         ...(remappedParentId ? { parentId: remappedParentId } : {}),
         content: redactLocalText(m.content, extraSecrets),
         ...(m.thinking !== undefined ? { thinking: redactLocalText(m.thinking, extraSecrets) } : {}),
-        ...(m.parts ? { parts: [...movePartsForCleaning(m.parts, m.content, m.thinking ?? '', (text) => redactLocalText(text, extraSecrets))] } : {}),
+        ...(m.parts ? {
+          parts: [...endRunsInCopy(
+            movePartsForCleaning(m.parts, m.content, m.thinking ?? '', (text) => redactLocalText(text, extraSecrets)),
+            forked.createdAt,
+          )],
+        } : {}),
         deliveryState: m.deliveryState === 'streaming' ? 'cancelled' : m.deliveryState,
       });
     }

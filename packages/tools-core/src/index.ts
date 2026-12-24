@@ -287,8 +287,11 @@ export interface ToolActivityContext {
   readonly workspaceRoot?: string | undefined;
 }
 
-const shownChange = (path: string, before: string, after: string): ToolOutput | undefined =>
-  diffOutput([{ path, hunks: diffText(before, after) }]);
+/** What changed in a file. Secrets go before the texts are compared: a hunk can show too little of one to tell it by. */
+function shownChange(ctx: ToolExecutionContext, path: string, before: string, after: string): ToolOutput | undefined {
+  const secrets = ctx.secretValuesProvider?.();
+  return diffOutput([{ path, hunks: diffText(redactTextPreservingLines(before, secrets), redactTextPreservingLines(after, secrets)) }]);
+}
 
 /** A wide window has room for this much of a command beside what came of it. */
 const MAX_LABEL_COMMAND_CHARS = 160;
@@ -1011,7 +1014,7 @@ export function createBuiltinCoreTools(options?: {
         ok: true,
         output: `Wrote ${Buffer.byteLength(input.content, 'utf8')} bytes to ${input.path}`,
         summary: input.path,
-        shown: shownChange(input.path, existingPrev ?? '', input.content),
+        shown: shownChange(ctx, input.path, existingPrev ?? '', input.content),
       };
     },
   };
@@ -1165,7 +1168,7 @@ export function createBuiltinCoreTools(options?: {
               ok: true,
               output: `Updated notebook ${input.path} cell ${input.cellIndex}`,
               summary: `${input.path}[${input.cellIndex}]`,
-              shown: shownChange(input.path, original, nextNotebook),
+              shown: shownChange(ctx, input.path, original, nextNotebook),
             };
           }
           if (!input.target && !input.find_base64) {
@@ -1224,7 +1227,7 @@ export function createBuiltinCoreTools(options?: {
             ok: true,
             output: `Updated notebook ${input.path} (cell ${firstCell}, ${replCount} replacement${replCount === 1 ? '' : 's'})`,
             summary: input.path,
-            shown: shownChange(input.path, original, nextNotebook),
+            shown: shownChange(ctx, input.path, original, nextNotebook),
           };
         }
       }
@@ -1271,7 +1274,7 @@ export function createBuiltinCoreTools(options?: {
         ok: true,
         output: `Updated ${input.path} (${computed.replacements} replacement${computed.replacements === 1 ? '' : 's'})${warnSuffix}`,
         summary: input.path,
-        shown: shownChange(input.path, original, computed.updatedContent),
+        shown: shownChange(ctx, input.path, original, computed.updatedContent),
       };
     },
   };
@@ -1336,7 +1339,7 @@ export function createBuiltinCoreTools(options?: {
         ok: true,
         output: `Applied ${input.edits.length} edits to ${input.path}`,
         summary: `${input.path} (${input.edits.length} edits)`,
-        shown: shownChange(input.path, original, working),
+        shown: shownChange(ctx, input.path, original, working),
       };
     },
   };
@@ -1466,7 +1469,7 @@ export function createBuiltinCoreTools(options?: {
         ok: true,
         output: `Restored previous content of ${rel}`,
         summary: rel,
-        ...(current.ok ? { shown: shownChange(rel, current.bytes.toString('utf8'), entry.previousContent) } : {}),
+        ...(current.ok ? { shown: shownChange(ctx, rel, current.bytes.toString('utf8'), entry.previousContent) } : {}),
       };
     },
   };

@@ -858,15 +858,19 @@ export function sanitizeEventEnvelopeForPrincipal(
     return null;
   }
 
-  if (envelope.event.type === 'session.noted' && seesOnlyMessages(principal)) {
-    return null;
+  let sanitizedEvent: SessionEvent = envelope.event;
+  if (seesOnlyMessages(principal)) {
+    if (sanitizedEvent.type === 'session.noted' || sanitizedEvent.type === 'workflow.updated') return null;
+    if (sanitizedEvent.type === 'message.upserted') {
+      const { parts: _parts, ...message } = sanitizedEvent.message;
+      sanitizedEvent = { ...sanitizedEvent, message };
+    }
   }
 
   if (!stripPaths && !isRestricted) {
-    return envelope;
+    return sanitizedEvent === envelope.event ? envelope : { ...envelope, event: sanitizedEvent };
   }
 
-  let sanitizedEvent: SessionEvent = envelope.event;
   switch (sanitizedEvent.type) {
     case 'approval.requested':
     case 'approval.resolved':
@@ -928,11 +932,6 @@ export function sanitizeEventEnvelopeForPrincipal(
           sanitizedEvent = { ...sanitizedEvent, session: cleanedSession };
         }
       }
-      break;
-    }
-    case 'message.upserted': {
-      const { parts: _parts, ...message } = sanitizedEvent.message;
-      sanitizedEvent = { ...sanitizedEvent, message };
       break;
     }
     case 'checkpoint.created': {
@@ -1003,12 +1002,12 @@ export function sanitizeSessionRecordForPrincipal(
   return redactValue(stripped, 'local', { secretValues: effectiveCtx.secretValues }) as SessionRecord;
 }
 
-/** Anyone let into one session, or not trusted with this machine, gets its messages but not other sessions' work or `!` output. */
+/** A connection to one session, or one whose text is cleaned of this machine's paths, is sent the messages as before, without agents, notes and `!` output. */
 export function seesOnlyMessages(principal: AuthPrincipal | undefined): boolean {
   return shouldStripHostPathsForPrincipal(principal) || isRestrictedDevicePrincipal(principal) || Boolean(principal?.sessionId);
 }
 
-/** Without parts too: what is taken out of the text for them would leave the parts pointing at the wrong places. */
+/** Without parts too: once text is taken out of a message, they would point at the wrong places in it. */
 function onlyMessages(detail: SessionDetailSnapshot): SessionDetailSnapshot {
   const { agents: _agents, notes: _notes, ...rest } = detail;
   return { ...rest, messages: detail.messages.map(({ parts: _parts, ...message }) => message) };

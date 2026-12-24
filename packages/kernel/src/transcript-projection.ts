@@ -13,6 +13,7 @@ import {
   type SessionNote,
   type WorkflowRunView,
 } from '@goodvibes/contracts';
+import { listMessagesTreeAwareInDb } from './session-tree-and-durable.ts';
 
 type Parts = readonly MessagePart[];
 
@@ -62,11 +63,28 @@ export class TranscriptProjection {
     if (parts) writeParts(this.db, messageId, putPart(parts, part, now));
   }
 
-  /** The reply something a session just started belongs to: the one being written, or else its last. */
+  /** The reply something a session just started belongs to: the one being written, or else the last of the branch it is on. */
   private currentReply(sessionId: string): string | undefined {
-    return this.db.query<{ id: string }, [string]>(
-      "SELECT id FROM messages WHERE session_id = ? AND role = 'assistant' ORDER BY delivery_state = 'streaming' DESC, created_at DESC, rowid DESC LIMIT 1",
-    ).get(sessionId)?.id;
+    const leaf = activeLeaf(this.db, sessionId);
+    if (!leaf) {
+      return this.db.query<{ id: string }, [string]>(
+        "SELECT id FROM messages WHERE session_id = ? AND role = 'assistant' ORDER BY delivery_state = 'streaming' DESC, created_at DESC, rowid DESC LIMIT 1",
+      ).get(sessionId)?.id;
+    }
+    const seen = new Set<string>();
+    for (let at: BranchRow | null = leaf; at && !seen.has(at.id); at = at.parent_id ? branchRow(this.db, sessionId, at.parent_id) : null) {
+      if (at.role === 'assistant') return at.id;
+      seen.add(at.id);
+    }
+    // The branch can start from messages that were stored before sessions had any.
+    return listMessagesTreeAwareInDb(this.db, sessionId).findLast((m) => m.role === 'assistant')?.id;
+  }
+
+  /** The reply that lists a workflow run, which can go on after it, or after its session went to another branch. */
+  private replyWithRun(sessionId: string, runId: string): string | undefined {
+    return this.db.query<{ id: string }, [string, string]>(
+      "SELECT id FROM messages WHERE session_id = ? AND role = 'assistant' AND INSTR(parts_json, ?) > 0",
+    ).get(sessionId, `"runId":${JSON.stringify(runId)}`)?.id;
   }
 
   agentStarted(parentSessionId: string, agentSessionId: string, now: number): void {
@@ -75,10 +93,7 @@ export class TranscriptProjection {
   }
 
   workflowUpdated(sessionId: string, run: WorkflowRunView, now: number): void {
-    // It may go on after the reply that started it.
-    const messageId = this.db.query<{ id: string }, [string, string]>(
-      "SELECT id FROM messages WHERE session_id = ? AND role = 'assistant' AND INSTR(parts_json, ?) > 0",
-    ).get(sessionId, `"runId":${JSON.stringify(run.runId)}`)?.id ?? this.currentReply(sessionId);
+    const messageId = this.replyWithRun(sessionId, run.runId) ?? this.currentReply(sessionId);
     if (messageId) this.put(messageId, { kind: 'workflow', run }, now);
   }
 
@@ -96,6 +111,7 @@ export class TranscriptProjection {
       return undefined;
     }
     if (!sessionId || this.currentReply(sessionId)) return undefined;
+    if (part.kind === 'workflow' && this.replyWithRun(sessionId, part.run.runId)) return undefined;
     // A workflow can go on after its session was deleted.
     if (!this.db.query('SELECT 1 FROM sessions WHERE id = ?').get(sessionId)) return undefined;
     const parentId = newestMessageId(this.db, sessionId);
@@ -145,9 +161,23 @@ export function cleanMessageParts(db: Database, messageId: string, clean: (text:
   return JSON.stringify(moved);
 }
 
-/** The newest message, which is what a note is shown after. */
+interface BranchRow {
+  readonly id: string;
+  readonly role: string;
+  readonly parent_id: string | null;
+}
+
+const branchRow = (db: Database, sessionId: string, messageId: string): BranchRow | null =>
+  db.query<BranchRow, [string, string]>('SELECT id, role, parent_id FROM messages WHERE session_id = ? AND id = ?').get(sessionId, messageId);
+
+/** The last message of the branch a session is on; none when it has no branches. */
+const activeLeaf = (db: Database, sessionId: string): BranchRow | null => db.query<BranchRow, [string]>(
+  'SELECT m.id, m.role, m.parent_id FROM sessions s JOIN messages m ON m.id = s.active_leaf_id AND m.session_id = s.id WHERE s.id = ?',
+).get(sessionId);
+
+/** The newest message shown, which is what a note comes after. */
 export function newestMessageId(db: Database, sessionId: string): string | undefined {
-  return db.query<{ id: string }, [string]>(
+  return activeLeaf(db, sessionId)?.id ?? db.query<{ id: string }, [string]>(
     'SELECT id FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
   ).get(sessionId)?.id;
 }

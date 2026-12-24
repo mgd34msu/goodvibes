@@ -66,6 +66,8 @@ export interface PasteBlock {
 
 /** Images one message can carry. */
 export const MAX_COMPOSER_IMAGES = 16;
+/** The most they can be together, as in the web app. */
+export const MAX_COMPOSER_IMAGE_BYTES = 10 * 1024 * 1024;
 
 export interface WrappedComposerView {
   readonly lines: string[];

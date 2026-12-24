@@ -11,7 +11,7 @@ import {
 import { handleTuiSessionControlEvent, handleTuiSecretPromptInput, isSecretPromptActive } from './secret-prompt-handler.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
-import { MAX_COMPOSER_IMAGES, trackPasteFloodGuard } from './composer.ts';
+import { MAX_COMPOSER_IMAGE_BYTES, MAX_COMPOSER_IMAGES, trackPasteFloodGuard } from './composer.ts';
 import type { TerminalEvent } from './compositor.ts';
 import {
   activateSettingsEntry,
@@ -97,6 +97,8 @@ async function pasteFromClipboard(tui: TuiSessionState, actions: TuiSessionActio
     actions.setTransientStatus(`That image is too large to send (${Math.ceil(content.bytes.byteLength / 1024 / 1024)} MB, limit ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB)`);
   } else if (tui.composer.getImages().length >= MAX_COMPOSER_IMAGES) {
     actions.setTransientStatus(`A message can carry ${MAX_COMPOSER_IMAGES} images`);
+  } else if (tui.composer.getImages().reduce((sum, i) => sum + i.sizeBytes, content.bytes.byteLength) > MAX_COMPOSER_IMAGE_BYTES) {
+    actions.setTransientStatus(`The images of a message can be ${MAX_COMPOSER_IMAGE_BYTES / 1024 / 1024} MB together — send these first`);
   } else {
     tui.composer.insertImage(content.mimeType, content.bytes);
   }

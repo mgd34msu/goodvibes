@@ -1460,6 +1460,11 @@ export function hydrateSessionTranscript(s: TuiSessionState): void {
   s.shownMessages.clear();
   s.shownNotes.clear();
   s.lostAgents.clear();
+  for (const tree of trees.values()) {
+    if (tree.failed.size === 0) continue;
+    tree.failed.clear();
+    tree.version += 1;
+  }
   const messages = activeMessages(s);
   const notes = s.client.getState().notesBySession?.[s.activeSessionId] ?? [];
   const showNotes = (after: string | undefined): void => {

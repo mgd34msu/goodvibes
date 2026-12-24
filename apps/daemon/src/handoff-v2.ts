@@ -5,6 +5,7 @@ import { basename, join } from 'node:path';
 import { z } from 'zod';
 import {
   DriverIdSchema,
+  holdsOnlyStarted,
   MAX_HANDOFF_SUBAGENT_DEPTH,
   ThreadHandoffBundleV2Schema,
   type CheckpointRecord,
@@ -212,7 +213,13 @@ function redactMessageForHandoff(
   message: MessageRecord,
   exportCtx: ExportRedactionContext,
 ): MessageRecord {
-  return redactValue(message, 'export', exportCtx) as MessageRecord;
+  // Where a reply's pieces begin and what its calls gave back are kept on this machine only.
+  const { parts: _parts, tools, ...sent } = message;
+  return redactValue(
+    { ...sent, ...(tools ? { tools: tools.map(({ output: _output, ...tool }) => tool) } : {}) },
+    'export',
+    exportCtx,
+  ) as MessageRecord;
 }
 
 function toHandoffContextEdits(
@@ -509,7 +516,9 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         'export',
         exportCtx,
       ) as ThreadHandoffBundleV2['session'];
-      const fullMessages = daemon.sink.listMessages(sessionId).map((m) => redactMessageForHandoff(m, exportCtx));
+      const fullMessages = daemon.sink.listMessages(sessionId)
+        .filter((m) => !holdsOnlyStarted(m))
+        .map((m) => redactMessageForHandoff(m, exportCtx));
       const contextEdits = toHandoffContextEdits(daemon.pendingContextEdits.get(sessionId), exportCtx);
       const queued = daemon.sink.listQueued(sessionId).map((q) => ({
         ...q,

@@ -39,6 +39,7 @@ import {
   removeManagedWorktree,
   resolveCheckpointFolders,
   resolveSessionGitFolders,
+  restoreMultiRepoCheckpointGroup,
   type RollbackSyncResult,
 } from '@goodvibes/vcs-git';
 import {
@@ -1249,10 +1250,6 @@ export async function registerCoreAndBuiltinModules(deps: {
                     if (restoreDirs.length === 0) {
                       throw new Error(`Forbidden: git.checkpoint.restore cwd does not match checkpoint "${checkpointId}" repository`);
                     }
-                    if (restoreDirs.length > 1) {
-                      throw new Error(`Checkpoint "${checkpointId}" covers several folders of this session (${restoreDirs.join(', ')}). Restore it in the Git panel of the web app.`);
-                    }
-                    const effectiveRestoreCwd = restoreDirs[0]!;
                     const forceFsOnly = rec?.['forceFilesystemOnly'] === true;
                     const explicitRollbackTurns =
                       typeof rec?.['rollbackTurns'] === 'number'
@@ -1296,13 +1293,36 @@ export async function registerCoreAndBuiltinModules(deps: {
                     const forwardedInput = rec
                       ? {
                           ...rec,
-                          cwd: effectiveRestoreCwd,
+                          cwd: restoreDirs[0]!,
                           ...(forceFsOnly || !hasLiveDriverRollback ? { forceFilesystemOnly: true } : {}),
                           ...(!forceFsOnly ? { rollbackTurns: effectiveRollbackTurns } : {}),
                         }
                       : input;
+                    // A checkpoint of 4.3.0 can cover several folders of the session: they are put back together or not at all.
+                    const restoreTogether = async (): Promise<RollbackSyncResult> => {
+                      const group = await restoreMultiRepoCheckpointGroup({
+                        ...gitOptions,
+                        groupId: trackedCp.groupId ?? trackedCp.id,
+                        entries: restoreDirs.map((cwd) => ({ cwd, checkpoint: trackedCp })),
+                        ...(forceFsOnly || !hasLiveDriverRollback
+                          ? { forceFilesystemOnly: true }
+                          : { rollbackDriver: async () => (await dsBeforeRestore?.session.rollback?.(effectiveRollbackTurns)) ?? false }),
+                      });
+                      for (const checkpoint of group.safetyCheckpoints) {
+                        ctx.publishEvent({ type: 'checkpoint.created', checkpoint }, sessionId);
+                      }
+                      const safetyCheckpoint = group.safetyCheckpoints[0];
+                      return {
+                        checkpointId,
+                        restoredCommitSha: trackedCp.commitSha,
+                        driverRolledBack: group.driverRolledBack,
+                        safetyCheckpointId: safetyCheckpoint?.id,
+                        safetyCheckpoint,
+                        leftAlone: group.leftAlone,
+                      };
+                    };
                     const innerHandler = reg.handler as (args: unknown) => Promise<RollbackSyncResult>;
-                    const res = await innerHandler(forwardedInput);
+                    const res = restoreDirs.length > 1 ? await restoreTogether() : await innerHandler(forwardedInput);
                     if (live.daemonStopped || sink.isClosed()) {
                       throw new Error('Daemon is shutting down');
                     }

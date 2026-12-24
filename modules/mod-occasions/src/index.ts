@@ -43,6 +43,16 @@ const MOD_OCCASIONS_V1_DDL = `
   CREATE INDEX IF NOT EXISTS idx_occasion_gifts_occ ON mod_occasion_gifts(occasion_id, year DESC);
 `;
 
+/**
+ * Up to 4.3.0 any title that mentioned the owner counted as the owner's own date, and never got a reminder.
+ * Here they are only marked: the owner's names belong to another module and are not known yet (`judgeMarkedDates`).
+ */
+const MOD_OCCASIONS_V2_SQL = `
+  CREATE TABLE IF NOT EXISTS mod_occasion_rejudgments (occasion_id TEXT PRIMARY KEY);
+  INSERT OR IGNORE INTO mod_occasion_rejudgments (occasion_id)
+    SELECT id FROM mod_occasions WHERE subject_attribution = 'owner';
+`;
+
 const MOD_OCCASIONS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -54,6 +64,14 @@ const MOD_OCCASIONS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       if (!cols.has('action_kind')) db.exec("ALTER TABLE mod_occasions ADD COLUMN action_kind TEXT NOT NULL DEFAULT 'remember-only'");
       if (!cols.has('subject_attribution')) db.exec("ALTER TABLE mod_occasions ADD COLUMN subject_attribution TEXT NOT NULL DEFAULT 'unattributed'");
       if (!cols.has('recipient_name')) db.exec('ALTER TABLE mod_occasions ADD COLUMN recipient_name TEXT');
+    },
+  },
+  {
+    version: 2,
+    name: 'mod_occasions_v2_judge_the_owners_dates_again',
+    checksumSource: MOD_OCCASIONS_V2_SQL,
+    up(db: Database): void {
+      db.exec(MOD_OCCASIONS_V2_SQL);
     },
   },
 ];
@@ -146,20 +164,49 @@ function resolveCalendarDateInTimeZone(
   return { year, month, day };
 }
 
+/** Words that may stand beside the owner's name in the title of the owner's own date ("Dan's 40th birthday party"). */
+const OWN_DATE_WORDS: ReadonlySet<string> = new Set([
+  'birthday', 'birthdate', 'bday', 'b', 'day', 'name', 'anniversary', 'wedding', 'work', 'graduation', 'retirement',
+  'party', 'celebration', 'happy', 'of', 'the',
+]);
+
+function titleWords(text: string): string[] {
+  return text.normalize('NFC').toLowerCase().replace(/['’]s(?![\p{L}\p{M}\p{N}])/gu, ' ').match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
+}
+
+/**
+ * A date is the owner's own only when the title names nobody and nothing else: "Dan's birthday" is Dan's,
+ * "Dan's wife's birthday", "Dan and Maria's anniversary" and "Dan Brown's birthday" are not.
+ */
 function inferSubjectAttribution(title: string, ownerNames: readonly string[]): OccasionSubjectAttribution {
-  const lower = title.toLowerCase();
-  if (/\bmy\s+(birthday|anniversary)\b/.test(lower)) return 'owner';
-  for (const name of ownerNames) {
-    const clean = name.trim().toLowerCase();
-    if (clean.length < 2) continue;
-    const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const possessiveRe = new RegExp(`(?:^|[^a-z0-9])${escaped}['’]s(?:$|[^a-z0-9])`);
-    const wordRe = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`);
-    if (possessiveRe.test(lower)) return 'owner';
-    if (wordRe.test(lower) && /\b(birthday|bday|anniversary)\b/.test(lower)) return 'owner';
-    if (lower === clean) return 'owner';
+  if (/\bmy\s+(birthday|anniversary)\b/.test(title.toLowerCase())) return 'owner';
+  const names = ownerNames
+    .map(titleWords)
+    .filter((name) => name.join('').length >= 2)
+    .sort((a, b) => b.length - a.length);
+  const words = titleWords(title);
+  let named = false;
+  for (let i = 0; i < words.length;) {
+    const name = names.find((n) => n.every((part, k) => words[i + k] === part));
+    if (name) {
+      named = true;
+      i += name.length;
+    } else if (OWN_DATE_WORDS.has(words[i]!) || /^\d+(?:st|nd|rd|th)?$/.test(words[i]!)) {
+      i += 1;
+    } else {
+      return 'unattributed';
+    }
   }
-  return 'unattributed';
+  return named ? 'owner' : 'unattributed';
+}
+
+/** Whether the title has one of the owner's names in it, as 4.3.0 looked for them. */
+function mentionsOwner(title: string, ownerNames: readonly string[]): boolean {
+  const lower = title.toLowerCase();
+  return ownerNames
+    .map((name) => name.trim().toLowerCase())
+    .filter((name) => name.length >= 2)
+    .some((name) => new RegExp(`(?:^|[^a-z0-9])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z0-9])`).test(lower));
 }
 
 export type OccasionCadenceStage = 'plan_gift' | 'order_gift' | 'final_reminder' | 'day_of' | 'heads_up' | 'none';
@@ -257,6 +304,7 @@ export class OccasionStore {
   private tickerGen = 0;
   private activeOnDueTimeout: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
+  private markedDatesJudged = false;
   private readonly disposeController = new AbortController();
 
   constructor(
@@ -281,6 +329,26 @@ export class OccasionStore {
     if (this.disposed) {
       throw new Error('OccasionStore disposed');
     }
+  }
+
+  /** Releases the dates that 4.3.0 took for the owner's own although they only mention the owner. Runs once, when the names are known. */
+  private judgeMarkedDates(): void {
+    if (this.markedDatesJudged || this.disposed) return;
+    const ownerNames = this.options?.getOwnerNames?.() ?? [];
+    if (ownerNames.length === 0) return;
+    const marked = this.db.query<{ id: string; title: string }, []>(
+      'SELECT o.id, o.title FROM mod_occasion_rejudgments r JOIN mod_occasions o ON o.id = r.occasion_id',
+    ).all();
+    if (marked.length > 0) {
+      this.db.transaction(() => {
+        const release = this.db.query("UPDATE mod_occasions SET subject_attribution = 'unattributed' WHERE id = ?");
+        for (const { id, title } of marked) {
+          if (mentionsOwner(title, ownerNames) && inferSubjectAttribution(title, ownerNames) !== 'owner') release.run(id);
+        }
+        this.db.exec('DELETE FROM mod_occasion_rejudgments');
+      })();
+    }
+    this.markedDatesJudged = true;
   }
 
   hasSessionsTable(): boolean {
@@ -447,6 +515,7 @@ export class OccasionStore {
   ): OccasionRecord {
     this.assertNotDisposed();
     this.assertWritable(patch.sessionId);
+    this.judgeMarkedDates();
     const existing = this.get(id);
     if (!existing) throw new Error(`Unknown occasion: ${id}`);
     const month = patch.month ?? existing.month;
@@ -502,6 +571,7 @@ export class OccasionStore {
   }
 
   list(): OccasionRecord[] {
+    this.judgeMarkedDates();
     return this.db.query<
       {
         id: string; title: string; kind: string; month: number; day: number; year: number | null; notes: string | null;
@@ -948,6 +1018,7 @@ export function createOccasionsModule(
         'mod_occasion_acks',
         'mod_occasion_dispatches',
         'mod_occasion_gifts',
+        'mod_occasion_rejudgments',
       ]);
       disposed = false;
       generation += 1;

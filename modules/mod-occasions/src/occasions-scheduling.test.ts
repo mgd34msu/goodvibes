@@ -60,6 +60,10 @@ describe('mod-occasions', () => {
     expect(alice.subjectAttribution).toBe('unattributed');
     const alOwn = store.save({ title: "Al's Birthday", kind: 'birthday', month: 6, day: 16 });
     expect(alOwn.subjectAttribution).toBe('owner');
+    // A title that only mentions the owner is somebody else's date, and must get its reminder
+    for (const title of ["Al's wife's birthday", "Al and Maria's anniversary", "Al Brown's birthday"]) {
+      expect(store.save({ title, kind: 'birthday', month: 7, day: 1 }).subjectAttribution).toBe('unattributed');
+    }
 
     // P3-2: Feb 29 leap-year validation & non-leap-year Feb 28 fallback
     expect(() => store.save({ title: 'Impossible Leap', month: 2, day: 29, year: 2026 })).toThrow(/non-leap year/i);

@@ -285,11 +285,11 @@ describe('@goodvibes/redaction 3-tier policy', () => {
 
     const adjAuth = redactLocalText('Bearer ab/Authorization: mysecretvalue999');
     expect(adjAuth).not.toContain('mysecretvalue999');
-    expect(adjAuth).toBe('Bearer ab/Authorization: [REDACTED]');
+    expect(adjAuth).toBe('Bearer ab/Authorization: [REDACTED_AUTH]');
 
     const adjCookie = redactLocalText('Bearer ab/Cookie: session=mysecretvalue999');
     expect(adjCookie).not.toContain('mysecretvalue999');
-    expect(adjCookie).toBe('Bearer ab/Cookie: [REDACTED]');
+    expect(adjCookie).toBe('Bearer ab/Cookie: [REDACTED_COOKIE]');
 
     const adjPassword = redactLocalText('Bearer ab/password=mysecretvalue999');
     expect(adjPassword).not.toContain('mysecretvalue999');

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Database } from 'bun:sqlite';
@@ -269,6 +269,39 @@ describe('workspace dot-only path confinement in core read/write/edit tools', ()
       }
     } finally {
       rmSync(parent, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('files with secrets the model sees as [REDACTED]', () => {
+  test('keep their real values when the model writes or edits them, and stay as they are when it is not clear which value belongs where', async () => {
+    const ws = makeTempDir('gv-hidden-');
+    try {
+      const file = join(ws, 'app.yml');
+      const secret = ['Zq', 'pass', '1', 'wort'].join('');
+      const code = 'const db = { password: config.dbPassword, token: getToken() };\n';
+      const before = `prod:\n  password: ${secret}\nport: 1\n`;
+      writeFileSync(file, before, 'utf8');
+      writeFileSync(join(ws, 'db.ts'), code, 'utf8');
+      const tools = createBuiltinCoreTools();
+      const call = (name: string, input: unknown) =>
+        tools.find((t) => t.name === name)!.execute(input, { workspaceRoot: ws, sessionId: 'hidden', signal: new AbortController().signal });
+
+      expect((await call('read', { path: 'db.ts' })).output).toContain('password: config.dbPassword');
+      expect((await call('read', { path: 'app.yml' })).output).not.toContain(secret);
+
+      await call('write', { path: 'app.yml', content: '# app\nprod:\n  password: [REDACTED]\nport: 2\n' });
+      expect(readFileSync(file, 'utf8')).toBe(`# app\nprod:\n  password: ${secret}\nport: 2\n`);
+
+      await call('edit', { path: 'app.yml', target: '  password: [REDACTED]\nport: 2', replacement:'  password: [REDACTED]\n  user: app\nport: 3' });
+      const after = `# app\nprod:\n  password: ${secret}\n  user: app\nport: 3\n`;
+      expect(readFileSync(file, 'utf8')).toBe(after);
+
+      const unclear = await call('write', { path: 'app.yml', content: 'a:\n  password: [REDACTED]\nb:\n  password: [REDACTED]\n' });
+      expect(unclear.ok).toBe(false);
+      expect(readFileSync(file, 'utf8')).toBe(after);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
     }
   });
 });

@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
+import { HiddenText, redactLocalText, TurnedDownTexts } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
   assertSafeWorkspaceDir,
@@ -334,6 +334,7 @@ export class CoreToolSessionState {
   readonly undoStacks = new Map<string, UndoEntry[]>();
   readonly todoLists = new Map<string, TodoItem[]>();
   readonly bgProcesses = new Map<string, BackgroundProcessRecord>();
+  readonly turnedDown = new TurnedDownTexts();
   readonly replHistory: ReplHistoryStore;
   readonly maxSessions: number;
   readonly maxExitedBgGlobal: number;
@@ -599,6 +600,7 @@ export function createBuiltinCoreTools(options?: {
 
   const sessionState = options?.sessionState ?? new CoreToolSessionState();
   const undoStacks = sessionState.undoStacks;
+  const turnedDown = sessionState.turnedDown;
   const todoLists = sessionState.todoLists;
   const bgProcesses = sessionState.bgProcesses;
 
@@ -982,7 +984,13 @@ export function createBuiltinCoreTools(options?: {
           existingMode = prevRead.identity.mode;
         }
       }
-      const written = writeRegularFileSafely(ctx, input.path, input.content, {
+      const file = new HiddenText(existingPrev ?? '', ctx.secretValuesProvider?.(), [input.content]);
+      file.change([{ start: 0, end: file.text.length, text: input.content }]);
+      const content = file.result((text) => turnedDown.isRepeated(ctx.sessionId, full, text));
+      if (!content.ok) {
+        return { ok: false, output: '', error: content.error };
+      }
+      const written = writeRegularFileSafely(ctx, input.path, content.text, {
         actionLabel: 'write',
         existingMode,
       });
@@ -992,9 +1000,9 @@ export function createBuiltinCoreTools(options?: {
       pushUndo(ctx.sessionId, written.fullPath, existingPrev);
       return {
         ok: true,
-        output: `Wrote ${Buffer.byteLength(input.content, 'utf8')} bytes to ${input.path}`,
+        output: `Wrote ${Buffer.byteLength(content.text, 'utf8')} bytes to ${input.path}`,
         summary: input.path,
-        shown: shownChange(ctx, input.path, existingPrev ?? '', input.content),
+        shown: shownChange(ctx, input.path, existingPrev ?? '', content.text),
       };
     },
   };
@@ -1100,19 +1108,24 @@ export function createBuiltinCoreTools(options?: {
             }
             return { ok: true, indices: [0] };
           };
-          const replaceSelectedPositions = (src: string, positions: readonly number[], needleLen: number, repl: string): string => {
-            let out = src;
-            for (let i = positions.length - 1; i >= 0; i -= 1) {
-              const pos = positions[i]!;
-              out = `${out.slice(0, pos)}${repl}${out.slice(pos + needleLen)}`;
-            }
-            return out;
+          const sourceOf = (c: { source?: string | string[] }): string => (Array.isArray(c.source) ? c.source.join('') : (c.source ?? ''));
+          const openCell = (c: { source?: string | string[] }, find: string | undefined, repl: string): HiddenText =>
+            new HiddenText(sourceOf(c), ctx.secretValuesProvider?.(), [find, repl]);
+          const replaceSelectedPositions = (
+            cellText: HiddenText,
+            positions: readonly number[],
+            needleLen: number,
+            repl: string,
+          ): ReturnType<HiddenText['result']> => {
+            const error = cellText.change(positions.map((pos) => ({ start: pos, end: pos + needleLen, text: repl })));
+            return error === undefined
+              ? cellText.result((text) => turnedDown.isRepeated(ctx.sessionId, full, text))
+              : { ok: false, error };
           };
 
           if (input.cellIndex !== undefined) {
             const cell = nbCells[input.cellIndex];
             if (!cell) return { ok: false, output: '', error: `Notebook cell ${input.cellIndex} out of range (0..${nbCells.length - 1})` };
-            const cellSrc = Array.isArray(cell.source) ? cell.source.join('') : (cell.source ?? '');
             const hasTarget = input.target !== undefined || input.find_base64 !== undefined;
             const resolvedTexts = resolveEditText({
               find: hasTarget ? input.target : '__FULL_CELL__',
@@ -1124,18 +1137,20 @@ export function createBuiltinCoreTools(options?: {
               return { ok: false, output: '', error: resolvedTexts.error };
             }
             const replacementText = resolvedTexts.replace;
-            let nextSrc: string;
+            const cellText = openCell(cell, resolvedTexts.find, replacementText);
+            let nextSrc: ReturnType<HiddenText['result']>;
             if (hasTarget) {
-              const positions = findAllPositions(cellSrc, resolvedTexts.find);
+              const positions = findAllPositions(cellText.text, resolvedTexts.find);
               if (positions.length === 0) return { ok: false, output: '', error: `Target not found in notebook cell ${input.cellIndex}` };
               const picked = pickOccurrenceIndices(positions.length);
               if (!picked.ok) return { ok: false, output: '', error: picked.error };
               const selectedPos = picked.indices.map((i) => positions[i]!);
-              nextSrc = replaceSelectedPositions(cellSrc, selectedPos, resolvedTexts.find.length, replacementText);
+              nextSrc = replaceSelectedPositions(cellText, selectedPos, resolvedTexts.find.length, replacementText);
             } else {
-              nextSrc = replacementText;
+              nextSrc = replaceSelectedPositions(cellText, [0], cellText.text.length, replacementText);
             }
-            cell.source = nextSrc.split(/(?<=\n)/);
+            if (!nextSrc.ok) return { ok: false, output: '', error: nextSrc.error };
+            cell.source = nextSrc.text.split(/(?<=\n)/);
             const nextNotebook = `${JSON.stringify(nb, null, 1)}\n`;
             const written = writeRegularFileSafely(ctx, input.path, nextNotebook, {
               actionLabel: 'edit',
@@ -1166,10 +1181,9 @@ export function createBuiltinCoreTools(options?: {
           const nbFind = resolvedNb.find;
           const nbReplace = resolvedNb.replace;
           const allOccurrences: Array<{ readonly cellIdx: number; readonly pos: number }> = [];
+          const cellTexts = nbCells.map((c) => openCell(c, nbFind, nbReplace));
           for (let idx = 0; idx < nbCells.length; idx += 1) {
-            const c = nbCells[idx]!;
-            const src = Array.isArray(c.source) ? c.source.join('') : (c.source ?? '');
-            for (const pos of findAllPositions(src, nbFind)) {
+            for (const pos of findAllPositions(cellTexts[idx]!.text, nbFind)) {
               allOccurrences.push({ cellIdx: idx, pos });
             }
           }
@@ -1188,10 +1202,9 @@ export function createBuiltinCoreTools(options?: {
             byCell.set(occ.cellIdx, list);
           }
           for (const [cellIdx, positions] of byCell.entries()) {
-            const c = nbCells[cellIdx]!;
-            const src = Array.isArray(c.source) ? c.source.join('') : (c.source ?? '');
-            const updatedSrc = replaceSelectedPositions(src, positions, nbFind.length, nbReplace);
-            c.source = updatedSrc.split(/(?<=\n)/);
+            const updatedSrc = replaceSelectedPositions(cellTexts[cellIdx]!, positions, nbFind.length, nbReplace);
+            if (!updatedSrc.ok) return { ok: false, output: '', error: `Cell ${cellIdx}: ${updatedSrc.error}` };
+            nbCells[cellIdx]!.source = updatedSrc.text.split(/(?<=\n)/);
           }
           const nextNotebook = `${JSON.stringify(nb, null, 1)}\n`;
           const written = writeRegularFileSafely(ctx, input.path, nextNotebook, {
@@ -1214,8 +1227,18 @@ export function createBuiltinCoreTools(options?: {
       if (!input.target && !input.find_base64) {
         return { ok: false, output: '', error: 'target or find_base64 is required for non-notebook edits' };
       }
+      const texts = resolveEditText({
+        find: input.target,
+        find_base64: input.find_base64,
+        replace: input.replacement,
+        replace_base64: input.replace_base64,
+      });
+      // `\[REDACTED\]` in a pattern means the word as well.
+      const file = new HiddenText(original, ctx.secretValuesProvider?.(), texts.ok
+        ? [texts.find.replaceAll('\\[', '['), texts.replace, input.hints?.after, input.hints?.before]
+        : []);
       const computed = await computeSingleEdit(
-        original,
+        file.text,
         {
           path: input.path,
           find: input.target,
@@ -1237,10 +1260,17 @@ export function createBuiltinCoreTools(options?: {
           signal: ctx.signal,
         },
       );
-      if (computed.status !== 'applied' || computed.updatedContent === undefined) {
+      if (computed.status !== 'applied' || computed.changes === undefined) {
         return { ok: false, output: '', error: computed.error ?? `Edit failed (${computed.status}) in ${input.path}` };
       }
-      const written = writeRegularFileSafely(ctx, input.path, computed.updatedContent, {
+      const cutsInto = file.change(computed.changes);
+      const updated = cutsInto === undefined
+        ? file.result((text) => turnedDown.isRepeated(ctx.sessionId, full, text))
+        : { ok: false as const, error: cutsInto };
+      if (!updated.ok) {
+        return { ok: false, output: '', error: updated.error };
+      }
+      const written = writeRegularFileSafely(ctx, input.path, updated.text, {
         actionLabel: 'edit',
         expectedIdentity: originalIdentity,
         existingMode: originalIdentity.mode,
@@ -1254,7 +1284,7 @@ export function createBuiltinCoreTools(options?: {
         ok: true,
         output: `Updated ${input.path} (${computed.replacements} replacement${computed.replacements === 1 ? '' : 's'})${warnSuffix}`,
         summary: input.path,
-        shown: shownChange(ctx, input.path, original, computed.updatedContent),
+        shown: shownChange(ctx, input.path, original, updated.text),
       };
     },
   };
@@ -1293,10 +1323,10 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: origRead.error };
       }
       const original = origRead.bytes.toString('utf8');
-      let working = original;
+      const file = new HiddenText(original, ctx.secretValuesProvider?.(), input.edits.flatMap((e) => [e.target, e.replacement]));
       for (let i = 0; i < input.edits.length; i += 1) {
         const e = input.edits[i]!;
-        const parts = working.split(e.target);
+        const parts = file.text.split(e.target);
         const count = parts.length - 1;
         if (count === 0) {
           return { ok: false, output: '', error: `Edit #${i + 1} target not found in ${input.path}; no edits applied.` };
@@ -1304,8 +1334,19 @@ export function createBuiltinCoreTools(options?: {
         if (count > 1 && !e.replaceAll) {
           return { ok: false, output: '', error: `Edit #${i + 1} matched ${count} times in ${input.path}; add context or set replaceAll.` };
         }
-        working = e.replaceAll ? parts.join(e.replacement) : working.replace(e.target, () => e.replacement);
+        let at = 0;
+        const cutsInto = file.change(parts.slice(0, -1).map((part) => {
+          const start = at + part.length;
+          at = start + e.target.length;
+          return { start, end: at, text: e.replacement };
+        }));
+        if (cutsInto !== undefined) return { ok: false, output: '', error: `Edit #${i + 1}: ${cutsInto}` };
       }
+      const updated = file.result((text) => turnedDown.isRepeated(ctx.sessionId, full, text));
+      if (!updated.ok) {
+        return { ok: false, output: '', error: updated.error };
+      }
+      const working = updated.text;
       const written = writeRegularFileSafely(ctx, input.path, working, {
         actionLabel: 'edit',
         expectedIdentity: origRead.identity,

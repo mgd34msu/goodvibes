@@ -10,6 +10,8 @@ describe('mod-templates', () => {
       const saved = store.save({ name: 'pr-review', body: 'Review {{repo}} PR #{{num}} carefully.' });
       expect(saved.variables).toEqual(['repo', 'num']);
       expect(store.render('pr-review', { repo: 'goodvibes', num: '42' })).toBe('Review goodvibes PR #42 carefully.');
+      const body = 'curl -H "Authorization: Bearer {{token}}" "https://example.test/?api_key={{key}}"\npassword: {{password}}';
+      expect(store.save({ name: 'call', body })).toMatchObject({ body, variables: ['token', 'key', 'password'] });
       expect(store.delete(saved.id)).toBe(true);
     } finally {
       db.close();

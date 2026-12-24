@@ -517,7 +517,81 @@ function assertSafeHeader(value: string, name: string): string {
   return value.trim();
 }
 
-const MIME_TYPE_TOKEN_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/;
+/** Whether a header text can travel as it is: printable ASCII that cannot be mistaken for an encoded word. */
+function isPlainHeaderText(value: string): boolean {
+  return /^[\x20-\x7e]*$/.test(value) && !value.includes('=?');
+}
+
+/**
+ * Write a header text as RFC 2047 encoded words (UTF-8, base64), split between characters and folded so that
+ * no line grows past 76 characters.
+ */
+function encodeHeaderWords(value: string): string {
+  // 39 bytes make a word of 64 characters, which still fits on the first line behind "Subject: ".
+  const maxBytes = 39;
+  const words: string[] = [];
+  let chunk = '';
+  let chunkBytes = 0;
+  const flush = (): void => {
+    if (chunk) words.push(`=?UTF-8?B?${Buffer.from(chunk, 'utf8').toString('base64')}?=`);
+    chunk = '';
+    chunkBytes = 0;
+  };
+  for (const ch of value) {
+    const size = Buffer.byteLength(ch, 'utf8');
+    if (chunkBytes + size > maxBytes) flush();
+    chunk += ch;
+    chunkBytes += size;
+  }
+  flush();
+  return words.join('\r\n ');
+}
+
+/** Encode a free header text such as a subject. ASCII is left exactly as it is. */
+export function encodeHeaderText(value: string): string {
+  return isPlainHeaderText(value) ? value : encodeHeaderWords(value);
+}
+
+/** Encode the names in front of addresses (`Zoë <zoe@example.com>`); an address itself is never encoded. */
+export function encodeAddressHeader(value: string): string {
+  if (isPlainHeaderText(value)) return value;
+  // One entry per comma that is not inside a quoted name.
+  const entries = value.match(/(?:"(?:\\.|[^"\\])*"?|[^",])+/g) ?? [value];
+  return entries.map((entry) => {
+    const text = entry.trim();
+    if (isPlainHeaderText(text)) return text;
+    const m = /^(.*?)\s*<([^<>]*)>$/.exec(text);
+    if (!m) return text.includes('@') ? text : encodeHeaderWords(text);
+    if (!m[1]) return text;
+    const quoted = /^"(.*)"$/.exec(m[1]);
+    const name = quoted ? quoted[1]!.replace(/\\(.)/g, '$1') : m[1];
+    return `${encodeHeaderWords(name)}\r\n <${m[2]!}>`;
+  }).join(', ');
+}
+
+/** A MIME parameter holding a file name: quoted when it is ASCII, else as RFC 2231 says (`filename*=UTF-8''…`). */
+function mimeFilenameParameter(attribute: 'name' | 'filename', filename: string): string {
+  if (/^[\x20-\x7e]*$/.test(filename)) return `; ${attribute}="${filename}"`;
+  const tokens: string[] = [];
+  for (const byte of Buffer.from(filename, 'utf8')) {
+    const ch = String.fromCharCode(byte);
+    tokens.push(/[A-Za-z0-9!#$&+.^_`{|}~-]/.test(ch) ? ch : `%${byte.toString(16).toUpperCase().padStart(2, '0')}`);
+  }
+  const parts: string[] = [];
+  let part = '';
+  for (const token of tokens) {
+    if (part.length + token.length > 50) {
+      parts.push(part);
+      part = '';
+    }
+    part += token;
+  }
+  parts.push(part);
+  if (parts.length === 1) return `;\r\n ${attribute}*=UTF-8''${parts[0]!}`;
+  return parts.map((p, i) => `;\r\n ${attribute}*${i}*=${i === 0 ? "UTF-8''" : ''}${p}`).join('');
+}
+
+const MIME_TYPE_TOKEN_RE =/^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/;
 const MIME_CHARSET_VALUE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
 
 /**
@@ -603,13 +677,13 @@ export function composeRfc5322Message(input: {
   const headers: string[] = [
     `Message-ID: ${messageId}`,
     `Date: ${(input.date ?? new Date()).toUTCString()}`,
-    `From: ${from}`,
-    `To: ${to}`,
+    `From: ${encodeAddressHeader(from)}`,
+    `To: ${encodeAddressHeader(to)}`,
   ];
   if (input.cc && input.cc.length > 0) {
-    headers.push(`Cc: ${input.cc.map((c) => assertSafeHeader(c, 'Cc')).join(', ')}`);
+    headers.push(`Cc: ${input.cc.map((c) => encodeAddressHeader(assertSafeHeader(c, 'Cc'))).join(', ')}`);
   }
-  headers.push(`Subject: ${subject}`);
+  headers.push(`Subject: ${encodeHeaderText(subject)}`);
   if (input.inReplyTo) {
     headers.push(`In-Reply-To: ${assertSafeHeader(input.inReplyTo, 'In-Reply-To')}`);
   }
@@ -638,7 +712,7 @@ export function composeRfc5322Message(input: {
     const safeName = sanitizeMimeFilename(att.filename);
     const safeType = sanitizeMimeContentType(att.contentType || 'application/octet-stream');
     parts.push(
-      `--${boundary}\r\nContent-Type: ${safeType}; name="${safeName}"\r\nContent-Disposition: attachment; filename="${safeName}"\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrapBase64(att.contentBase64)}`,
+      `--${boundary}\r\nContent-Type: ${safeType}${mimeFilenameParameter('name', safeName)}\r\nContent-Disposition: attachment${mimeFilenameParameter('filename', safeName)}\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrapBase64(att.contentBase64)}`,
     );
   }
   parts.push(`--${boundary}--`);

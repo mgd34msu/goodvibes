@@ -296,7 +296,7 @@ for await (const chunk of Bun.stdin.stream()) {
         lastOutput = await waitUntilExited(started.summary!);
       }
       expect(lastOutput).toContain('job-8:from-injected-env');
-      // Session was marked exposed by web_search above; verify bg_exec still succeeds cleanly under exposure containment
+      // web_search above recorded what the session read; bg_exec runs as before
       expect(exposure.isExposed(ctx.sessionId)).toBe(true);
       const exposedBg = await bgTool.execute({ action: 'start', command: 'echo exposed-ok' }, ctx);
       expect(exposedBg.ok).toBe(true);

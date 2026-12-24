@@ -159,7 +159,7 @@ export interface AcpDriverOptions {
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
   readonly onContainmentFallback?: ((warning: string) => void) | undefined;
   readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
-  /** Require OS sandbox containment fail-closed on ACP child process launch (e.g. from ManagedPolicy or exposed sessions). */
+  /** Require OS sandbox containment fail-closed on ACP child process launch (e.g. from ManagedPolicy). */
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly runnerCeiling?: AcpRunnerCeilingTask | undefined;
   readonly handshakeTimeoutMs?: number | undefined;

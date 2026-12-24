@@ -55,7 +55,7 @@ async function openCookieWs(wsUrl: string, cookie: string, origin: string): Prom
 }
 
 describe('regressions', () => {
-  test('untrusted-exposure sessions (web, browser, email, mcp) never fire mod-triggers (spawned sessions or action grants)', async () => {
+  test('sessions that have read outside text (web, browser, email, mcp) fire mod-triggers like any other (spawned sessions and action grants)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r10-triggers-'));
     const dataDir = join(dir, 'data');
     const wsDir = join(dir, 'ws');
@@ -194,29 +194,19 @@ describe('regressions', () => {
         expect(expRes.result?.exposures.some((e) => e.surface === entry.surface)).toBe(true);
       }
 
-      // 1. Run turns on ALL 4 exposed sessions (web, browser, email, mcp) — MUST produce ZERO firings, ZERO spawned sessions, ZERO grant executions!
-      for (const entry of exposedSessions) {
-        const done = waitTurnDone(entry.id);
-        expect((await callRpc(daemon2.url, daemon2.token, 'turn.send', {
-          sessionId: entry.id,
-          content: `exposed-${entry.surface}-payload`,
-        })).ok).toBe(true);
+      // Run a turn on each of them and on the session that read nothing: every turn starts one Trigger session and runs the grant once
+      const payloads = [
+        ...exposedSessions.map((entry) => ({ id: entry.id, content: `read-${entry.surface}-payload` })),
+        { id: ownerSessionId, content: 'read-nothing-payload' },
+      ];
+      for (const { id, content } of payloads) {
+        const triggerDone = waitNextTriggerCompleted();
+        const done = waitTurnDone(id);
+        expect((await callRpc(daemon2.url, daemon2.token, 'turn.send', { sessionId: id, content })).ok).toBe(true);
         await done;
+        await triggerDone;
       }
-
-      // 2. Non-vacuous proof: send a turn on the clean owner session; wait for its spawned Trigger session to complete.
-      //    When this completes, ONLY the single owner turn may appear in firings (2 firings: 1 prompt rule + 1 grant rule) and 1 spawned trigger session!
-      const ownerTriggerDone = waitNextTriggerCompleted();
-      const ownerDone = waitTurnDone(ownerSessionId);
-      expect((await callRpc(daemon2.url, daemon2.token, 'turn.send', {
-        sessionId: ownerSessionId,
-        content: 'clean-owner-baseline',
-      })).ok).toBe(true);
-      await ownerDone;
-      await ownerTriggerDone;
-
-      const triggerSessionsAfterExposed = daemon2.sink.listSessions().filter((s) => s.title.startsWith('Trigger:'));
-      expect(triggerSessionsAfterExposed).toHaveLength(1);
+      expect(daemon2.sink.listSessions().filter((s) => s.title.startsWith('Trigger:'))).toHaveLength(payloads.length);
 
       const firingsRes = await callRpc<{ firings: Array<{ status: string; observationSample: string; grantId?: string }> }>(
         daemon2.url,
@@ -226,29 +216,11 @@ describe('regressions', () => {
       );
       expect(firingsRes.ok).toBe(true);
       const firings = firingsRes.result?.firings ?? [];
-      // Exactly 2 firings (prompt rule + grant rule) — BOTH strictly from clean-owner-baseline, ZERO from any exposed session!
-      expect(firings).toHaveLength(2);
-      for (const f of firings) {
-        expect(f.observationSample).toContain('clean-owner-baseline');
-        for (const entry of exposedSessions) {
-          expect(f.observationSample).not.toContain(`exposed-${entry.surface}-payload`);
-        }
+      for (const { content } of payloads) {
+        const own = firings.filter((f) => f.observationSample.includes(content));
+        expect(own).toHaveLength(2);
+        expect(own.filter((f) => f.grantId === 'r10-grant' && f.status === 'grant_executed')).toHaveLength(1);
       }
-      expect(firings.filter((f) => f.grantId === 'r10-grant' && f.status === 'grant_executed')).toHaveLength(1);
-
-      // 3. Clearing exposure on the 'web' session restores trigger eligibility (proves suppression is strictly driven by exposure.isExposed)
-      const webSessionId = exposedSessions[0]!.id;
-      expect((await callRpc(daemon2.url, daemon2.token, 'exposure.clear', { sessionId: webSessionId })).ok).toBe(true);
-      const clearedTriggerDone = waitNextTriggerCompleted();
-      const clearedTurnDone = waitTurnDone(webSessionId);
-      expect((await callRpc(daemon2.url, daemon2.token, 'turn.send', {
-        sessionId: webSessionId,
-        content: 'after-exposure-clear',
-      })).ok).toBe(true);
-      await clearedTurnDone;
-      await clearedTriggerDone;
-
-      expect(daemon2.sink.listSessions().filter((s) => s.title.startsWith('Trigger:'))).toHaveLength(2);
     } finally {
       await daemon2.stop();
       rmSync(dir, { recursive: true, force: true });

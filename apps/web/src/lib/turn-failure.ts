@@ -74,7 +74,7 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
     return {
       category: 'policy',
       title: 'Action blocked by safety policy',
-      guidance: 'Adjust your Autonomy level or review exposure / Never-Run rules in Settings if this action was intended.',
+      guidance: 'Adjust your Autonomy level or review your Never-Run rules in Settings if this action was intended.',
       rawDetail: text,
       canRetry: false,
       canSwitchModel: false,

@@ -4,7 +4,6 @@ import { z } from 'zod';
 import { defineModule, type GoodVibesModule, MOD_OCCASIONS_DDL, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
-import type { ExposureTracker } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 
 const MOD_OCCASIONS_V1_DDL = `
@@ -266,8 +265,6 @@ export class OccasionStore {
       readonly getOwnerNames?: (() => readonly string[]) | undefined;
       readonly getTimeZone?: (() => string | undefined) | undefined;
       readonly getOwnerTimezone?: (() => string | undefined) | undefined;
-      readonly exposure?: ExposureTracker | undefined;
-      readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
       readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
       readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
       readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
@@ -278,16 +275,6 @@ export class OccasionStore {
     runSchemaMigrations(this.db, 'mod-occasions', MOD_OCCASIONS_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
     });
-  }
-
-  private isExposedSession(sessionId: string): boolean {
-    const normalized = sessionId.trim();
-    if (!normalized) return false;
-    return Boolean(
-      this.options?.exposure?.isExposed(normalized)
-      || this.options?.isSessionExposed?.(normalized)
-      || this.options?.isNonOwnerSession?.(normalized),
-    );
   }
 
   private assertNotDisposed(): void {
@@ -328,7 +315,7 @@ export class OccasionStore {
     return false;
   }
 
-  private assertNotExposed(sessionId?: string): void {
+  private assertWritable(sessionId?: string): void {
     const normalized = normalizeSessionId(sessionId);
     if (sessionId !== undefined && normalized === undefined) {
       throw new Error('sessionId cannot be empty or whitespace-only.');
@@ -339,11 +326,8 @@ export class OccasionStore {
     }
     const effectiveSessionId = normalized ?? callerSessionId;
     if (effectiveSessionId) {
-      if (this.isExposedSession(effectiveSessionId)) {
-        throw new Error(`Refused occasion write from externally exposed session "${effectiveSessionId}" (prompt-injection protection).`);
-      }
-      if (this.options?.exposure?.hasAnyExposed() && !this.isVerifiedSession(effectiveSessionId)) {
-        throw new Error(`Refused occasion write: unverified sessionId "${effectiveSessionId}" cannot bypass active untrusted exposure.`);
+      if (this.options?.isNonOwnerSession?.(effectiveSessionId)) {
+        throw new Error(`Refused occasion write from non-owner session "${effectiveSessionId}" (prompt-injection protection).`);
       }
       if (this.hasSessionVerifier() && !this.isVerifiedSession(effectiveSessionId)) {
         throw new Error(`Refused occasion write: unknown or closed sessionId "${effectiveSessionId}".`);
@@ -352,12 +336,6 @@ export class OccasionStore {
     }
     if (this.options?.isNonOwnerSession?.('')) {
       throw new Error('Refused occasion write without sessionId: non-owner / fail-closed session policy active.');
-    }
-    if (this.options?.isSessionExposed?.('')) {
-      throw new Error('Refused occasion write without sessionId: exposed session policy active.');
-    }
-    if (this.options?.exposure?.hasAnyExposed()) {
-      throw new Error('Refused occasion write without sessionId while an active session has untrusted exposure — specify a clean sessionId or clear exposure first.');
     }
   }
 
@@ -384,7 +362,7 @@ export class OccasionStore {
     readonly sessionId?: string | undefined;
   }): OccasionRecord {
     this.assertNotDisposed();
-    this.assertNotExposed(input.sessionId);
+    this.assertWritable(input.sessionId);
     if (!Number.isInteger(input.month) || !Number.isInteger(input.day)) {
       throw new Error(`Invalid month/day: ${input.month}/${input.day}`);
     }
@@ -468,7 +446,7 @@ export class OccasionStore {
     },
   ): OccasionRecord {
     this.assertNotDisposed();
-    this.assertNotExposed(patch.sessionId);
+    this.assertWritable(patch.sessionId);
     const existing = this.get(id);
     if (!existing) throw new Error(`Unknown occasion: ${id}`);
     const month = patch.month ?? existing.month;
@@ -510,7 +488,7 @@ export class OccasionStore {
   /** Classify with System One batteries when `subjectAttribution` or `actionKind` is omitted, then save. */
   async saveClassified(input: Parameters<OccasionStore['save']>[0]): Promise<OccasionRecord> {
     this.assertNotDisposed();
-    this.assertNotExposed(input.sessionId);
+    this.assertWritable(input.sessionId);
     if ((input.subjectAttribution === undefined || input.actionKind === undefined) && this.options?.judgmentPort?.()) {
       const classified = await this.classifyOccasion(input.title, input.notes ?? '', input.kind);
       this.assertNotDisposed();
@@ -573,7 +551,7 @@ export class OccasionStore {
 
   acknowledge(occasionId: string, year: number, note?: string, sessionId?: string): { readonly ok: boolean } {
     this.assertNotDisposed();
-    this.assertNotExposed(sessionId);
+    this.assertWritable(sessionId);
     if (!this.get(occasionId)) {
       throw new Error(`Unknown occasion: ${occasionId}`);
     }
@@ -762,7 +740,7 @@ export class OccasionStore {
     readonly sessionId?: string | undefined;
   }): OccasionGiftRecord {
     this.assertNotDisposed();
-    this.assertNotExposed(input.sessionId);
+    this.assertWritable(input.sessionId);
     if (!this.get(input.occasionId)) {
       throw new Error(`Unknown occasion: ${input.occasionId}`);
     }
@@ -810,7 +788,7 @@ export class OccasionStore {
     readonly sessionId?: string | undefined;
   }): AmbientPlanRecord {
     this.assertNotDisposed();
-    this.assertNotExposed(input.sessionId);
+    this.assertWritable(input.sessionId);
     const { ms: startMs, iso: canonicalStartIso } = parseStrictIsoTimestamp(input.startIso, 'plan startIso');
     let canonicalEndIso: string | undefined;
     if (input.endIso !== undefined) {
@@ -843,7 +821,7 @@ export class OccasionStore {
 
   deletePlan(id: string, sessionId?: string): boolean {
     this.assertNotDisposed();
-    this.assertNotExposed(sessionId);
+    this.assertWritable(sessionId);
     return this.db.query('DELETE FROM mod_occasion_plans WHERE id = ?').run(id).changes > 0;
   }
 
@@ -916,7 +894,7 @@ export class OccasionStore {
 
   delete(id: string, sessionId?: string): boolean {
     this.assertNotDisposed();
-    this.assertNotExposed(sessionId);
+    this.assertWritable(sessionId);
     const runTx = this.db.transaction((): boolean => {
       const deleted = this.db.query('DELETE FROM mod_occasions WHERE id = ?').run(id).changes > 0;
       if (deleted) {
@@ -936,8 +914,6 @@ export function createOccasionsModule(
     readonly getOwnerNames?: (() => readonly string[]) | undefined;
     readonly getTimeZone?: (() => string | undefined) | undefined;
     readonly getOwnerTimezone?: (() => string | undefined) | undefined;
-    readonly exposure?: ExposureTracker | undefined;
-    readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
     readonly resolveCallerSessionId?: (() => string | undefined) | undefined;

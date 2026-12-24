@@ -862,6 +862,11 @@ function applyCoreV8Transcript(db: Database): void {
   ensureColumn(db, 'messages', 'error', 'TEXT');
 }
 
+/** The mark a session got when it had read from more than 16 places; it names no source. */
+const CORE_V9_SOURCE_LIMIT_MARK_SQL = `
+  DELETE FROM session_exposure WHERE surface = '__overflow__' AND origin = 'truncated';
+`;
+
 export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -910,6 +915,12 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'core_v4_transcript',
     checksumSource: `${CORE_V8_TRANSCRIPT_DDL}\n-- additive-v8:messages(parts_json,usage_json,model,error)`,
     up: applyCoreV8Transcript,
+  },
+  {
+    version: 9,
+    name: 'core_v4_source_limit_mark',
+    checksumSource: CORE_V9_SOURCE_LIMIT_MARK_SQL,
+    up: (db) => db.exec(CORE_V9_SOURCE_LIMIT_MARK_SQL),
   },
   {
     version: 11,

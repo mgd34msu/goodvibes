@@ -28,7 +28,7 @@ describe('tracker-jira', () => {
     await expect(svc.transitionIssue({ issueKey: '../escape', transitionId: '31' })).rejects.toThrow();
   });
 
-  test('jira.issues.search records exposure/taint and create/transition RPCs block exposed / unattributed sessions', async () => {
+  test('jira.issues.search records exposure/taint, and a session that has read them creates and moves issues like any other', async () => {
     const exposed = new Set<string>();
     const taintReads: Array<{ sessionId: string; surface: string; origin: string; text: string }> = [];
     let mutations = 0;
@@ -48,8 +48,6 @@ describe('tracker-jira', () => {
     const mod = createJiraTrackerModule(svc, {
       exposure: { record: (sid) => { exposed.add(sid); } },
       taintLedger: { recordRead: (sessionId, surface, origin, text) => { taintReads.push({ sessionId, surface, origin, text }); } },
-      isSessionExposed: (sid) => exposed.has(sid),
-      hasAnyExposedSession: () => exposed.size > 0,
     });
     const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
     await mod.setup({
@@ -58,18 +56,15 @@ describe('tracker-jira', () => {
       },
     } as ModuleContext);
 
-    await rpcs.get('jira.issues.create')!({ projectKey: 'OPS', summary: 'Clean', sessionId: 'sess-clean' });
-    expect(mutations).toBe(1);
-
     await rpcs.get('jira.issues.search')!({ jql: 'project = OPS', sessionId: 'sess-jira' });
     expect(exposed.has('sess-jira')).toBe(true);
     expect(taintReads).toHaveLength(1);
 
-    await expect(rpcs.get('jira.issues.create')!({ projectKey: 'OPS', summary: 'Bad', sessionId: 'sess-jira' })).rejects.toThrow(/exposed/i);
-    await expect(rpcs.get('jira.issues.transition')!({ issueKey: 'OPS-42', transitionId: '31', sessionId: 'sess-jira' })).rejects.toThrow(/exposed/i);
-    await expect(rpcs.get('jira.issues.create')!({ projectKey: 'OPS', summary: 'Unattr' })).rejects.toThrow(/unattributed/i);
-    await expect(rpcs.get('jira.issues.transition')!({ issueKey: 'OPS-42', transitionId: '31' })).rejects.toThrow(/unattributed/i);
-    expect(mutations).toBe(1);
+    for (const from of [{ sessionId: 'sess-jira' }, { sessionId: 'sess-clean' }, {}]) {
+      await rpcs.get('jira.issues.create')!({ projectKey: 'OPS', summary: 'New', ...from });
+      await rpcs.get('jira.issues.transition')!({ issueKey: 'OPS-42', transitionId: '31', ...from });
+    }
+    expect(mutations).toBe(6);
   });
 
   test('passes full untruncated search summaries (>40,000 chars) to taintLedger.recordRead without pre-truncating at 32 KiB', async () => {
@@ -121,11 +116,7 @@ describe('tracker-jira', () => {
       { JIRA_BASE_URL: 'https://acme.atlassian.net', JIRA_EMAIL: 'bot@acme.example', JIRA_API_TOKEN: ['jira', 'tok', '123456'].join('_') },
     );
     const mod = createJiraTrackerModule(svc, {
-      exposure: {
-        record: (sid) => { exposed.add(sid); },
-        isExposed: (sid) => exposed.has(sid),
-        hasAnyExposed: () => exposed.size > 0,
-      },
+      exposure: { record: (sid) => { exposed.add(sid); } },
       taintLedger: {
         recordRead: (sessionId) => { taintReads.push({ sessionId }); },
       },

@@ -566,7 +566,7 @@ describe('regressions', () => {
     }
   });
 
-  test('owner profile refuses sessionless writes and downgrades sessionless contextBlock when a channel session exists even with nothing exposed', async () => {
+  test('owner profile takes sessionless writes and answers sessionless contextBlock while a channel session exists, which itself gets neither', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r7-owner-exp-'));
     const wsDir = join(dir, 'ws');
     mkdirSync(wsDir, { recursive: true });
@@ -608,40 +608,34 @@ describe('regressions', () => {
       });
       expect(cleanOwnerSess.ok).toBe(true);
 
-      // A session a chat channel writes to, with nothing in the ExposureTracker (exposure.hasAnyExposed() === false)
+      // A session a chat channel writes to
       const channelSess = await callRpc<{ id: string }>(daemon.url, daemon.token, 'session.create', {
         projectId: proj.result!.id,
         title: 'Channel Session',
         turnInputParty: { party: 'other', who: 'channel:test' },
       });
       expect(channelSess.ok).toBe(true);
-      expect(daemon.sink.listExposures()).toEqual([]);
 
-      // Sessionless owner writes MUST STILL BE REFUSED via hasAnyNonOwnerSession()!
-      const blockedUpdate = await callRpc(daemon.url, daemon.token, 'owner.update', {
-        displayName: 'Injected Name',
-      });
-      expect(blockedUpdate.ok).toBe(false);
-      expect(blockedUpdate.message ?? '').toMatch(/refused owner profile write|untrusted exposure/i);
-
+      // Settings saves without a session, and goes on doing so; the channel session cannot write
+      const channelSessionId = channelSess.result!.id;
+      expect((await callRpc(daemon.url, daemon.token, 'owner.notes.add', { section: 'general', text: 'Second note' })).ok).toBe(true);
+      expect((await callRpc(daemon.url, daemon.token, 'owner.undo', {})).ok).toBe(true);
       const blockedNote = await callRpc(daemon.url, daemon.token, 'owner.notes.add', {
         section: 'general',
         text: 'Injected note',
+        sessionId: channelSessionId,
       });
       expect(blockedNote.ok).toBe(false);
-      expect(blockedNote.message ?? '').toMatch(/refused owner profile write|untrusted exposure/i);
+      expect(blockedNote.message ?? '').toMatch(/refused owner profile write/i);
 
-      const blockedUndo = await callRpc(daemon.url, daemon.token, 'owner.undo', {});
-      expect(blockedUndo.ok).toBe(false);
-      expect(blockedUndo.message ?? '').toMatch(/refused owner profile write|untrusted exposure/i);
-
-      // Sessionless contextBlock MUST downgrade to closed disclosure (returning empty string — leaking neither identity nor notes)!
-      const sessionlessCtx = await callRpc<{ block: string }>(daemon.url, daemon.token, 'owner.contextBlock', {
-        includeIdentity: true,
-        includeClosedNotes: true,
-      });
-      expect(sessionlessCtx.ok).toBe(true);
-      expect(sessionlessCtx.result?.block).toBe('');
+      const blockFor = async (from: { readonly sessionId?: string }): Promise<string> =>
+        (await callRpc<{ block: string }>(daemon.url, daemon.token, 'owner.contextBlock', {
+          includeIdentity: true,
+          includeClosedNotes: true,
+          ...from,
+        })).result?.block ?? 'no answer';
+      expect(await blockFor({})).toContain('Owner: Alice Owner');
+      expect(await blockFor({ sessionId: channelSessionId })).toBe('');
 
       // Positive control: clean owner session omits PII by default, and returns identity when explicitly requested via includeIdentity: true
       const cleanDefaultCtx = await callRpc<{ block: string }>(daemon.url, daemon.token, 'owner.contextBlock', {

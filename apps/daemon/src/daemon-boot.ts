@@ -991,10 +991,7 @@ export function createDaemonDrivers(deps: {
             ? { writeScope: [...(cwdIsReadOnly ? [] : [sessionOpts.cwd]), ...writableExtraRoots] }
             : {}),
         };
-        const requireOsForSession = (): boolean =>
-          policy.requiresOsContainment()
-          || exposure.isExposed(sessionOpts.sessionId)
-          || isUntrustedParty;
+        const requireOsForSession = (): boolean => policy.requiresOsContainment() || isUntrustedParty;
         const registeredAcpRegistry = acpRegistryByDriverRegistry.get(drivers);
         if (sessionOpts.acpAgentId && registeredAcpRegistry) {
           return registeredAcpRegistry.startSession(
@@ -1083,7 +1080,6 @@ export function createDaemonFleetCoordinator(deps: {
   readonly sink: EventSink;
   readonly engine: SessionEngine;
   readonly policy: PolicyGate;
-  readonly exposure: ExposureTracker;
   readonly live: DaemonLiveServices;
   readonly pausedFleetSessions: Set<string>;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
@@ -1107,7 +1103,6 @@ export function createDaemonFleetCoordinator(deps: {
     sink,
     engine,
     policy,
-    exposure,
     live,
     pausedFleetSessions,
     activeDriverSessions,
@@ -1211,13 +1206,11 @@ export function createDaemonFleetCoordinator(deps: {
           sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
         );
         const nowNonOwner = sessionOv?.turnInputParty?.party === 'other';
-        const nowExposed = exposure.isExposed(targetSessionId) || nowNonOwner;
         const securityBoundaryDrifted = Boolean(
           ds
           && (
             ds.permissionMode !== effectivePermMode
             || (!ds.isNonOwner && nowNonOwner)
-            || (!ds.exposed && nowExposed)
           ),
         );
         if (securityBoundaryDrifted && ds) {
@@ -1264,14 +1257,12 @@ export function createDaemonFleetCoordinator(deps: {
             postHookOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
           );
           const postHookNonOwner = postHookOv?.turnInputParty?.party === 'other';
-          const postHookExposed = exposure.isExposed(targetSessionId) || postHookNonOwner;
           const liveDs = activeDriverSessions.get(targetSessionId);
           const postHookDrifted = Boolean(
             liveDs
             && (
               liveDs.permissionMode !== postHookPermMode
               || (!liveDs.isNonOwner && postHookNonOwner)
-              || (!liveDs.exposed && postHookExposed)
             ),
           );
           if (postHookDrifted && liveDs) {

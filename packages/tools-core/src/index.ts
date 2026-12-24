@@ -191,17 +191,11 @@ export interface ToolExecutionContext {
   readonly requireOsContainment?: boolean | undefined;
   /** Network isolation directive propagated from PolicyDecision / session policy (`true` = disable network, `false` = explicitly permitted). */
   readonly isolateNetwork?: boolean | undefined;
-  /**
-   * Explicit non-default opt-in allowing exposed sessions to run without OS containment when no backend exists.
-   * Never overrides explicit `requireSandbox` or `requireOsContainment`.
-   */
-  readonly allowUnsafeUncontained?: boolean | undefined;
   /** Optional OS containment backend availability probe override for deterministic unit tests. */
   readonly hasOsContainment?: (() => boolean) | undefined;
 }
 
 export interface ToolContainmentResolution {
-  readonly isExposed: boolean;
   readonly requireBoundary: boolean;
   readonly isolateNetwork: boolean;
   readonly hasOsContainment: boolean;
@@ -210,42 +204,28 @@ export interface ToolContainmentResolution {
 
 /**
  * Resolve fail-closed OS containment and network isolation requirements uniformly across
- * `exec`, `bg_exec`, and `repl`. Exposed/tainted sessions require OS containment AND default
- * to `isolateNetwork: true` unless network access was explicitly approved (`ctx.isolateNetwork === false`).
+ * `exec`, `bg_exec`, and `repl`.
  */
 export function resolveToolContainment(
-  ctx: Pick<
-    ToolExecutionContext,
-    'sessionId' | 'exposure' | 'requireOsContainment' | 'isolateNetwork' | 'allowUnsafeUncontained' | 'hasOsContainment'
-  >,
+  ctx: Pick<ToolExecutionContext, 'requireOsContainment' | 'isolateNetwork' | 'hasOsContainment'>,
   input?: {
     readonly requireSandbox?: boolean | undefined;
     readonly isolateNetwork?: boolean | undefined;
   },
 ): ToolContainmentResolution {
-  const isExposed = Boolean(ctx.exposure?.isExposed(ctx.sessionId));
-  const allowUnsafe = ctx.allowUnsafeUncontained === true;
-  const requireBoundary =
-    Boolean(input?.requireSandbox)
-    || Boolean(ctx.requireOsContainment)
-    || (isExposed && !allowUnsafe);
-  const isolateNetwork =
-    ctx.isolateNetwork === true
-    || input?.isolateNetwork === true
-    || (isExposed && !allowUnsafe && ctx.isolateNetwork !== false);
+  const requireBoundary = Boolean(input?.requireSandbox) || Boolean(ctx.requireOsContainment);
+  const isolateNetwork = ctx.isolateNetwork === true || input?.isolateNetwork === true;
   const hasOsContainment = ctx.hasOsContainment
     ? ctx.hasOsContainment()
     : hasOsContainmentBackend();
   const needsOsContainment = requireBoundary || isolateNetwork;
   if (needsOsContainment && !hasOsContainment) {
-    const blockedError = isExposed && !allowUnsafe
-      ? 'Refused to execute in an exposed/tainted session without OS sandbox containment (install bubblewrap/bwrap with user namespaces or Landlock on Linux, or ensure macOS sandbox-exec is available).'
-      : isolateNetwork
-        ? 'Refused to execute with isolateNetwork=true because no OS sandbox backend (bwrap, seatbelt, or Landlock) is available.'
-        : 'Refused to execute because OS sandbox containment (bwrap, seatbelt, or Landlock) is required but unavailable on this host.';
-    return { isExposed, requireBoundary, isolateNetwork, hasOsContainment, blockedError };
+    const blockedError = isolateNetwork
+      ? 'Refused to execute with isolateNetwork=true because no OS sandbox backend (bwrap, seatbelt, or Landlock) is available.'
+      : 'Refused to execute because OS sandbox containment (bwrap, seatbelt, or Landlock) is required but unavailable on this host.';
+    return { requireBoundary, isolateNetwork, hasOsContainment, blockedError };
   }
-  return { isExposed, requireBoundary, isolateNetwork, hasOsContainment };
+  return { requireBoundary, isolateNetwork, hasOsContainment };
 }
 
 export interface ToolRunOutput {
@@ -1490,7 +1470,7 @@ export function createBuiltinCoreTools(options?: {
       cwd: z.string().optional().describe('Optional working directory inside workspace'),
       timeoutMs: z.number().int().positive().max(600_000).optional().describe('Timeout in milliseconds (default 60000)'),
       requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
-      isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox (default true for exposed sessions)'),
+      isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox'),
       verbosity: z.enum(['count_only', 'minimal', 'standard', 'verbose']).optional().describe('Stream output shaping level (default standard)'),
     }),
     describeActivity(input) {
@@ -1602,7 +1582,7 @@ export function createBuiltinCoreTools(options?: {
       }
       if (res.exitCode !== 0 || res.timedOut) {
         const netHint = containment.isolateNetwork
-          ? ` [Network isolated: this command ran offline because ${containment.isExposed ? 'this session read untrusted external content' : 'network isolation is active'}. Ask the owner to approve once with network, or widen the session security posture / clear exposure to allow network persistently.]`
+          ? ` [Network isolated: this command ran offline because network isolation is active. Ask the owner to approve once with network, or widen the session security posture to allow network persistently.]`
           : '';
         return {
           ok: false,
@@ -2395,7 +2375,7 @@ export function createBuiltinCoreTools(options?: {
       command: z.string().optional().describe('Shell command when action="start"'),
       id: z.string().optional().describe('Background process ID for action="output" or "stop"'),
       requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
-      isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox (default true for exposed sessions)'),
+      isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox'),
     }),
     describeActivity(input) {
       return {

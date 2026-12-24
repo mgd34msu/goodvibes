@@ -300,7 +300,7 @@ export function collectSecurityStateForSession(
     at: e.at,
   }));
   const hasTaint = daemon.policy.taintLedger.hasSources(sessionId);
-  const taintIncomplete = daemon.policy.taintLedger.isIncomplete(sessionId) || daemon.exposure.isIncomplete(sessionId);
+  const taintIncomplete = daemon.policy.taintLedger.isIncomplete(sessionId);
   const ceiling = readSessionCeiling(daemon.sink, sessionId);
   const overrides = daemon.engine.getSessionOverrides(sessionId);
   // A level the user set on the session moves along, as it does for a fork

@@ -910,13 +910,8 @@ export function createHomeAssistantModule(
   clientOrFactory: HomeAssistantClient | (() => HomeAssistantClient) = () => new HomeAssistantClient(),
   options?: {
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
-    readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
     readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
-    readonly exposure?: {
-      isExposed(sessionId: string): boolean;
-      hasAnyExposed?(): boolean;
-    } | undefined;
   },
 ): GoodVibesModule {
   let client: HomeAssistantClient | null = typeof clientOrFactory === 'function' ? null : clientOrFactory;
@@ -980,33 +975,6 @@ export function createHomeAssistantModule(
         }
         return effectiveSessionId;
       };
-      const assertNotExposedForConfig = (method: string, effectiveSessionId?: string): void => {
-        const normalized = effectiveSessionId?.trim() ?? '';
-        if (options?.isSessionExposed?.(normalized)) {
-          throw new Error(
-            `Refused ${method}: session "${normalized || '(unattributed)'}" has untrusted external exposure and cannot reconfigure Home Assistant.`,
-          );
-        }
-        if (normalized) {
-          if (options?.exposure?.isExposed(normalized)) {
-            throw new Error(
-              `Refused ${method}: session "${normalized}" has untrusted external exposure and cannot reconfigure Home Assistant.`,
-            );
-          }
-          if (options?.exposure?.hasAnyExposed?.() && !isVerifiedSession(normalized)) {
-            throw new Error(
-              `Refused ${method}: unverified sessionId "${normalized}" cannot bypass active untrusted exposure.`,
-            );
-          }
-          if (hasSessionVerifier() && !isVerifiedSession(normalized)) {
-            throw new Error(`Refused ${method}: unknown or closed sessionId "${normalized}".`);
-          }
-        } else if (options?.exposure?.hasAnyExposed?.()) {
-          throw new Error(
-            `Refused ${method}: an active session has untrusted external exposure and unattributed reconfiguration of Home Assistant is blocked.`,
-          );
-        }
-      };
       ctx.registerRpc({
         method: 'ha.configure',
         riskClass: 'admin',
@@ -1017,8 +985,7 @@ export function createHomeAssistantModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          const sid = assertOwnerSession('ha.configure', p.sessionId);
-          assertNotExposedForConfig('ha.configure', sid);
+          assertOwnerSession('ha.configure', p.sessionId);
           activeClient().configure(p.baseUrl, p.token);
           return { ok: true };
         },

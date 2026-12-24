@@ -317,6 +317,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const exposure = new ExposureTracker({
       loadAll: () => sink.listExposures(),
       save: (sessionId, entry) => sink.saveExposure(sessionId, entry),
+      copySession: (fromSessionId, toSessionId) => sink.copySessionExposure(fromSessionId, toSessionId),
       deleteSession: (sessionId) => sink.clearSessionExposure(sessionId),
     });
     const decisionsDbPath = join(dataDir, 'decisions.db');
@@ -1015,7 +1016,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const createContainedOptInModule = createContainedOptInModuleFactory(containment);
 
     const { fleet, syncObservedFleetProcesses } = createDaemonFleetCoordinator({
-      sink, engine, policy, exposure, live,
+      sink, engine, policy, live,
       pausedFleetSessions,
       activeDriverSessions,
       delegatedChildSessions: provenance.delegatedChildSessions,

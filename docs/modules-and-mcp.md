@@ -26,7 +26,7 @@ GoodVibes v4.3.0 keeps its core spine small and fast by packaging **37 opt-in mo
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
-| `mod-memory` | `@goodvibes/mod-memory` | Persistent cross-session memories with provenance & taint gating |
+| `mod-memory` | `@goodvibes/mod-memory` | Persistent cross-session memories with provenance & a label on what came from outside |
 | `mod-knowledge` | `@goodvibes/mod-knowledge` | Structured knowledge graphs, wiki notes, and semantic retrieval |
 | `mod-skills` | `@goodvibes/mod-skills` | Workspace & user `SKILL.md` discovery and invocation |
 | `mod-templates` | `@goodvibes/mod-templates` | Reusable parameterized prompt templates (global and per-project) |

@@ -531,9 +531,7 @@ export async function handleMcpServeCommand(input: {
         });
         if (dec.action === 'allow' && riskClass === 'network') {
           policy.exposure.record(sid, 'mcp', req.toolName);
-          // Record a matching taintLedger entry for `(surface: 'mcp', origin: req.toolName)` so
-          // per-field taint evaluation (`PolicyGate` step 2b) stays active rather than dead-ending
-          // on an uncovered exposure; the actual network response text is appended in `onToolResult`.
+          // The text of the network response itself is added in `onToolResult`.
           let argSummary = `mcp:${req.toolName}`;
           try {
             const serialized = JSON.stringify(argsRec);

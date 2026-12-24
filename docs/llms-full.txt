@@ -693,7 +693,10 @@ Ingesting untrusted external content (web fetch, browser pages, email, external 
 
 - Survives daemon restarts.
 - Automatically propagates (`exposure.inherit`) to forked sessions and spawned child subagents.
-- Tightens policy gates on sensitive actions (such as network egress, credential-adjacent actions, or memory promotion) until explicitly cleared by the owner via `/exposure clear`, `/permissions` → **Exposure** (`exposure.clear`), or a fresh session.
+- Labels what comes from outside, such as memories and skill proposals saved in that session.
+- Has no limit on the number of sources, and never locks the session, asks or refuses by itself. Each action is decided by your autonomy level as in a session that has read nothing. The one exception is a purchase (`mod-payments`), which still needs your approval after the session has read outside content.
+
+Clear it with `/exposure clear` or `/permissions` → **Exposure** (`exposure.clear`).
 
 <!-- source: docs/web-desktop-and-remote.md -->
 # WebUI, Desktop App, Remote Access & Cluster Mesh
@@ -833,7 +836,7 @@ GoodVibes v4.3.0 keeps its core spine small and fast by packaging **37 opt-in mo
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
-| `mod-memory` | `@goodvibes/mod-memory` | Persistent cross-session memories with provenance & taint gating |
+| `mod-memory` | `@goodvibes/mod-memory` | Persistent cross-session memories with provenance & a label on what came from outside |
 | `mod-knowledge` | `@goodvibes/mod-knowledge` | Structured knowledge graphs, wiki notes, and semantic retrieval |
 | `mod-skills` | `@goodvibes/mod-skills` | Workspace & user `SKILL.md` discovery and invocation |
 | `mod-templates` | `@goodvibes/mod-templates` | Reusable parameterized prompt templates (global and per-project) |
@@ -1243,7 +1246,7 @@ GoodVibes v4.3.0 enforces defense in depth across its spine, drivers, tools, dae
 - **Model-Agnostic Decisions System**: Supports hosted Jev or any self-hosted System One-compatible decision model with ordered failover across **22 core security batteries** (part of **90** registered System One batteries across the platform). At `medium` a confident no denies and an unsure answer asks you. At `high` the model decides alone and asks you only about extremely serious damage that can't be undone. `max` and `yolo` use no model. With no decision model set, or while it doesn't answer, `medium` and `high` act like `max`. See [Autonomy Slider & Permissions](autonomy-and-permissions.md).
 - **Deletions By Their Actual Path**: At every level, `yolo` included, a deletion that names its target by a wildcard, a `{…}` pattern, a variable, a `$(...)` or a loop value, or that doesn't show it at all (`find -delete`, `xargs rm`, `git clean -fd`), is not run. The same goes for deletions in Python, JavaScript, Perl, Ruby and PHP code in the command. The agent is told to name the paths. The real location, with links followed, is checked against the `never-run` list.
 - **Managed Policy & Tiered Durable Permission Rules**: Immutable operator/enterprise policy ceilings (`managed-policy.ts`) layer above session settings. What you allow for the session, the workspace or always is kept in SQLite (`permission_rules`) and never covers more than the card said: commands with the same first two words, exactly one command, a website, a file, or a tool with its target.
-- **Persistent Taint & Exposure Boundaries**: Reading untrusted external content (web fetch, browser pages, email, external channels, MCP tool outputs) records a durable SQLite `session_exposure` entry (`ExposureTracker` and `UntrustedContentLedger`) that survives daemon restarts and propagates via `exposure.inherit` to forked sessions and spawned child subagents until explicitly cleared by the owner (`exposure.clear`) or a fresh session is started.
+- **Persistent Taint & Exposure Boundaries**: Reading untrusted external content (web fetch, browser pages, email, external channels, MCP tool outputs) records a durable SQLite `session_exposure` entry (`ExposureTracker` and `UntrustedContentLedger`) that survives daemon restarts and propagates via `exposure.inherit` to forked sessions and spawned child subagents until explicitly cleared by the owner (`exposure.clear`) or a fresh session is started. It has no limit on the number of sources. It labels what comes from outside and is no reason by itself to ask, refuse or lock a session; only a purchase (`mod-payments`) needs your approval because of it.
 
 ### OS Process Containment (`@goodvibes/sandbox`)
 

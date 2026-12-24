@@ -1369,7 +1369,6 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
 
     if (sessionReplication) {
       const childExposures = daemon.exposure.get(child.id);
-      const childExposureIncomplete = daemon.exposure.isIncomplete(child.id);
       const childTaintSources = daemon.policy.taintLedger.getSources(child.id);
       sessionReplication.upsertOwnedSession({
         sessionId: child.id,
@@ -1377,12 +1376,10 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         workerMode: hostMode,
         jobCeiling: effectiveMode,
         originPolicy: toClusterManagedPolicy(daemon),
-        exposure: childExposures.length > 0 || childExposureIncomplete
-          ? {
-              entries: childExposures.map((e) => ({ surface: e.surface, origin: e.origin, at: e.at })),
-              incomplete: childExposureIncomplete,
-            }
-          : clusterRt.emptyExposureState(),
+        exposure: {
+          entries: childExposures.map((e) => ({ surface: e.surface, origin: e.origin, at: e.at })),
+          incomplete: false,
+        },
         taintLedger: childTaintSources.length > 0 || daemon.policy.taintLedger.isIncomplete(child.id)
           ? {
               sources: childTaintSources.map((s) => ({

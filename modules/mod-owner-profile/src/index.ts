@@ -4,7 +4,6 @@ import { homedir, userInfo } from 'node:os';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, MOD_OWNER_PROFILE_DDL, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import type { ExposureTracker } from '@goodvibes/policy';
 import { redactExportText, redactLocalText } from '@goodvibes/redaction';
 import { postalAddressBattery, profilePersonLineBattery } from './batteries.ts';
 
@@ -438,8 +437,6 @@ export function sanitizeLegacyProfileMarkdown(
 }
 
 export interface OwnerProfileStoreOptions {
-  readonly exposure?: ExposureTracker | undefined;
-  readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   /** Verify a caller-supplied sessionId is a real, active session (falls back to DB `sessions` table when present). */
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
@@ -497,17 +494,7 @@ export class OwnerProfileStore {
     return false;
   }
 
-  private isExposedSession(sessionId: string): boolean {
-    const normalized = normalizeSessionId(sessionId);
-    if (!normalized) return true;
-    return Boolean(
-      this.options?.exposure?.isExposed(normalized)
-      || this.options?.isSessionExposed?.(normalized)
-      || this.options?.isNonOwnerSession?.(normalized),
-    );
-  }
-
-  private assertNotExposed(sessionId?: string): void {
+  private assertWritable(sessionId?: string): void {
     const normalized = normalizeSessionId(sessionId);
     if (sessionId !== undefined && normalized === undefined) {
       throw new Error('Refused owner profile write with blank sessionId — omit sessionId or specify a valid non-empty sessionId.');
@@ -518,20 +505,13 @@ export class OwnerProfileStore {
     }
     const effectiveSessionId = normalized ?? callerSessionId;
     if (effectiveSessionId) {
-      if (this.isExposedSession(effectiveSessionId)) {
-        throw new Error(`Refused owner profile write from externally exposed session "${effectiveSessionId}" (prompt-injection protection).`);
+      if (this.options?.isNonOwnerSession?.(effectiveSessionId)) {
+        throw new Error(`Refused owner profile write from non-owner session "${effectiveSessionId}" (prompt-injection protection).`);
       }
-      // Prevent forged/arbitrary sessionIds (e.g. `sessionId: "clean"`) from bypassing active untrusted exposure
-      // or referencing non-existent/closed sessions.
       const hasSessionVerifier = this.options?.isKnownSession !== undefined || this.hasSessionsTable();
-      if (this.options?.exposure?.hasAnyExposed() && !this.isVerifiedSession(effectiveSessionId)) {
-        throw new Error(`Refused owner profile write: unverified sessionId "${effectiveSessionId}" cannot bypass active untrusted exposure.`);
-      }
       if (hasSessionVerifier && !this.isVerifiedSession(effectiveSessionId)) {
         throw new Error(`Refused owner profile write: unknown or closed sessionId "${effectiveSessionId}".`);
       }
-    } else if (this.options?.exposure?.hasAnyExposed()) {
-      throw new Error('Refused owner profile write without sessionId while an active session has untrusted exposure — specify a clean sessionId or clear exposure first.');
     }
   }
 
@@ -547,7 +527,7 @@ export class OwnerProfileStore {
     readonly aliases?: readonly string[] | undefined;
     readonly sessionId?: string | undefined;
   }): OwnerProfile {
-    this.assertNotExposed(input.sessionId);
+    this.assertWritable(input.sessionId);
     const extra = this.extraSecrets();
     const displayName = redactLocalText(input.displayName.trim(), extra);
     if (!displayName) throw new Error('displayName cannot be empty');
@@ -606,7 +586,7 @@ export class OwnerProfileStore {
     readonly provenance?: string | undefined;
     readonly sessionId?: string | undefined;
   }): OwnerProfileNote {
-    this.assertNotExposed(input.sessionId);
+    this.assertWritable(input.sessionId);
     const extra = this.extraSecrets();
     const id = `onote_${randomUUID().slice(0, 10)}`;
     const text = redactLocalText(input.text.trim(), extra);
@@ -646,7 +626,7 @@ export class OwnerProfileStore {
 
   /** Soft-delete the most recent note (or a specific note by ID) for instant `owner.undo`. */
   undoNote(noteId?: string, sessionId?: string): { readonly undoneId: string | null } {
-    this.assertNotExposed(sessionId);
+    this.assertWritable(sessionId);
     const targetId = noteId
       ?? this.db.query<{ id: string }, []>(
         'SELECT id FROM mod_owner_profile_notes WHERE deleted_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1',
@@ -659,11 +639,11 @@ export class OwnerProfileStore {
 
   /**
    * Build a prompt context block respecting `open` vs `closed` disclosure:
-   * - When `disclosure === 'closed'` (including externally exposed or non-owner sessions),
+   * - When `disclosure === 'closed'` (including non-owner sessions),
    *   withholds ALL personal owner profile fields (`timezone`, identity, preference notes,
    *   and closed notes) and returns an empty string, even if `includeIdentity` or
    *   `includeClosedNotes` is passed.
-   * - When `disclosure === 'open'` (default on clean owner turns), emits ONLY open-tier
+   * - When `disclosure === 'open'` (default on owner turns), emits ONLY open-tier
    *   fields (`timezone` and `open` preference notes) — NEVER bulk-injecting closed-tier
    *   contact PII (`displayName`, `email`, `phone`) or closed notes unless explicitly
    *   requested via `includeIdentity: true` / `includeClosedNotes: true` for direct admin
@@ -701,35 +681,30 @@ export class OwnerProfileStore {
     return lines.join('\n');
   }
 
-  private isSessionReadRestricted(sessionId?: string): { readonly blankOrMismatch: boolean; readonly exposed: boolean } {
+  private isSessionReadRestricted(sessionId?: string): { readonly blankOrMismatch: boolean; readonly restricted: boolean } {
     const normalized = normalizeSessionId(sessionId);
     if (sessionId !== undefined && normalized === undefined) {
-      return { blankOrMismatch: true, exposed: true };
+      return { blankOrMismatch: true, restricted: true };
     }
     const callerSessionId = normalizeSessionId(this.options?.resolveCallerSessionId?.());
     if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-      return { blankOrMismatch: true, exposed: true };
+      return { blankOrMismatch: true, restricted: true };
     }
     const effectiveSessionId = normalized ?? callerSessionId;
     if (!effectiveSessionId) {
-      return { blankOrMismatch: false, exposed: Boolean(this.options?.exposure?.hasAnyExposed()) };
-    }
-    if (this.options?.isNonOwnerSession?.(effectiveSessionId) || this.isExposedSession(effectiveSessionId)) {
-      return { blankOrMismatch: false, exposed: true };
+      return { blankOrMismatch: false, restricted: false };
     }
     const hasSessionVerifier = this.options?.isKnownSession !== undefined || this.hasSessionsTable();
-    if (this.options?.exposure?.hasAnyExposed() && !this.isVerifiedSession(effectiveSessionId)) {
-      return { blankOrMismatch: false, exposed: true };
-    }
-    if (hasSessionVerifier && !this.isVerifiedSession(effectiveSessionId)) {
-      return { blankOrMismatch: false, exposed: true };
-    }
-    return { blankOrMismatch: false, exposed: false };
+    return {
+      blankOrMismatch: false,
+      restricted: Boolean(this.options?.isNonOwnerSession?.(effectiveSessionId))
+        || (hasSessionVerifier && !this.isVerifiedSession(effectiveSessionId)),
+    };
   }
 
   /**
    * Session-aware owner context block that dynamically downgrades to `closed` disclosure
-   * whenever `sessionId` is externally exposed, non-owner, or unverified during active exposure.
+   * whenever `sessionId` is non-owner, unknown or closed.
    */
   buildContextBlockForSession(
     sessionId?: string,
@@ -743,17 +718,17 @@ export class OwnerProfileStore {
     if (state.blankOrMismatch) {
       return '';
     }
-    const exposed = state.exposed;
+    const { restricted } = state;
     return this.buildOwnerContextBlock({
-      disclosure: exposed ? 'closed' : (options?.disclosure ?? 'open'),
-      includeClosedNotes: exposed ? false : options?.includeClosedNotes,
-      includeIdentity: exposed ? false : options?.includeIdentity,
+      disclosure: restricted ? 'closed' : (options?.disclosure ?? 'open'),
+      includeClosedNotes: restricted ? false : options?.includeClosedNotes,
+      includeIdentity: restricted ? false : options?.includeIdentity,
     });
   }
 
   /**
    * Session-aware sanitizer for legacy `owner.profileMarkdown`:
-   * enforces `closed` disclosure on non-owner, unverified, or externally exposed sessions and strips
+   * enforces `closed` disclosure on non-owner, unknown or closed sessions and strips
    * stored owner identity strings + identifying contact lines unless `includeIdentity: true`.
    */
   sanitizeLegacyProfileMarkdownForSession(
@@ -768,8 +743,8 @@ export class OwnerProfileStore {
     if (state.blankOrMismatch) {
       return '';
     }
-    const exposed = state.exposed;
-    const effectiveDisclosure: OwnerDisclosurePolicy = exposed ? 'closed' : (options?.disclosure ?? 'open');
+    const { restricted } = state;
+    const effectiveDisclosure: OwnerDisclosurePolicy = restricted ? 'closed' : (options?.disclosure ?? 'open');
     const profile = this.get();
     const identityValues = profile
       ? [
@@ -780,7 +755,7 @@ export class OwnerProfileStore {
         ]
       : [];
     return sanitizeLegacyProfileMarkdown(markdown, effectiveDisclosure, {
-      includeIdentity: exposed ? false : options?.includeIdentity,
+      includeIdentity: restricted ? false : options?.includeIdentity,
       identityValues,
       secretValues: this.extraSecrets(),
     });
@@ -798,7 +773,7 @@ export class OwnerProfileStore {
     readonly provenance?: string | undefined;
     readonly sessionId?: string | undefined;
   }): Promise<OwnerProfileNote & { readonly classification?: { readonly isProfileFact: boolean; readonly isPostalAddress: boolean; readonly postalAddressUncertain?: boolean | undefined } | undefined }> {
-    this.assertNotExposed(input.sessionId);
+    this.assertWritable(input.sessionId);
     const classification = this.options?.judgmentPort?.()
       ? await this.classifyNoteCandidate(input.text)
       : undefined;
@@ -934,7 +909,7 @@ export function createOwnerProfileModule(
       ctx.registerRpc({
         method: 'owner.update',
         riskClass: 'admin',
-        description: 'Update owner profile (refuses writes from externally exposed sessions)',
+        description: 'Update owner profile',
         inputSchema: z.object({
           displayName: z.string().trim().min(1),
           email: z.string().optional(),
@@ -985,7 +960,7 @@ export function createOwnerProfileModule(
       ctx.registerRpc({
         method: 'owner.contextBlock',
         riskClass: 'admin',
-        description: 'Build an owner prompt context block respecting open/closed disclosure and live session exposure',
+        description: 'Build an owner prompt context block respecting open/closed disclosure',
         inputSchema: z.object({
           disclosure: z.enum(['open', 'closed']).optional(),
           includeClosedNotes: z.boolean().optional(),

@@ -496,17 +496,14 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       const extraSecrets = ctx.secretValuesProvider?.();
       const safePrompt = redactLocalText(input.prompt, extraSecrets);
       const safeLabels = input.labels.map((l) => redactLocalText(l, extraSecrets));
-      const isExposed = ctx.exposure?.isExposed(ctx.sessionId) === true;
 
-      if (!ctx.judgmentPort || isExposed) {
-        // Deterministic local lexical scoring when no System One port is configured OR when the session
-        // is already exposed to untrusted content (prevents remote judgmentPort exfiltration under riskClass='read').
+      if (!ctx.judgmentPort) {
+        // Deterministic local lexical scoring when no System One port is configured.
         const pLower = safePrompt.toLowerCase();
         const hit = safeLabels.find((l) => pLower.includes(l.toLowerCase())) ?? safeLabels[0]!;
-        const method = !ctx.judgmentPort ? 'lexical-fallback' : 'lexical-fallback-exposed';
         return {
           ok: true,
-          output: redactLocalText(JSON.stringify({ label: hit, method }), extraSecrets),
+          output: redactLocalText(JSON.stringify({ label: hit, method: 'lexical-fallback' }), extraSecrets),
           summary: hit,
         };
       }

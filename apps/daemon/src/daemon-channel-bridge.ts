@@ -567,10 +567,9 @@ export function createDaemonChannelBridge(deps: {
         const securityBoundaryChanged = Boolean(
           !wasAlreadyChannelBound
           || !isTriggerOrigin(lockedTargetSessionId)
-          || !exposure.isExposed(lockedTargetSessionId)
           || preOverrides?.turnInputParty?.party !== 'other'
           || preOverrides?.permissionMode !== 'plan'
-          || (cached && (cached.permissionMode !== 'plan' || !cached.isNonOwner || !cached.exposed)),
+          || (cached && (cached.permissionMode !== 'plan' || !cached.isNonOwner)),
         );
         markTriggerOrigin(lockedTargetSessionId);
         narrowSessionCeiling(lockedTargetSessionId, undefined, {
@@ -616,8 +615,7 @@ export function createDaemonChannelBridge(deps: {
     const ev = env.event;
     const isUntrustedTriggerSource = Boolean(
       isTriggerOrigin(env.sessionId)
-      || engine.getSessionOverrides(env.sessionId)?.turnInputParty?.party === 'other'
-      || exposure.isExposed(env.sessionId),
+      || engine.getSessionOverrides(env.sessionId)?.turnInputParty?.party === 'other',
     );
     if (isUntrustedTriggerSource) return;
     if (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'approval.requested' || ev.type === 'checkpoint.created') {

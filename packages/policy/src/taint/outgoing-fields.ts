@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 
 /**
  * Extracts normalized outgoing fields (`Record<string, string>`) from tool call inputs
- * across network, exec, messaging, email, browser, forge, and MCP tools so `PolicyGate`
- * step 2b and `findContentTaint()` can verify per-field untrusted content derivation.
+ * across network, exec, messaging, email, browser, forge, and MCP tools, for `findContentTaint()`
+ * and for binding an owner approval to what it was given for.
  */
 
 export interface OutgoingTaintSpec {
@@ -466,7 +466,7 @@ const OVERFLOW_FIELD_KEY = '__overflow__';
 /**
  * Extract structured outbound fields (`to`, `cc`, `bcc`, `url`, `headers`, `subject`,
  * `body`, `command`, `args`, `path`, `attachments`, etc.) from a tool call's raw input
- * for per-field content-taint analysis (`findContentTaint` / `PolicyGate` step 2b).
+ * for per-field content-taint analysis (`findContentTaint`).
  */
 export function extractOutgoingFieldsForTool(
   _toolName: string,

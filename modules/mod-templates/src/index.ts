@@ -96,14 +96,7 @@ export interface ParsedTemplateFrontmatter {
   readonly body: string;
 }
 
-export interface TemplateExposurePort {
-  isExposed(sessionId: string): boolean;
-  hasAnyExposed(): boolean;
-}
-
 export interface TemplateStoreOptions {
-  readonly exposure?: TemplateExposurePort | undefined;
-  readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
@@ -401,7 +394,7 @@ export class TemplateStore {
     return false;
   }
 
-  private assertNotExposed(sessionId?: string): void {
+  private assertWritable(sessionId?: string): void {
     const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
     if (sessionId !== undefined && !normalized) {
       throw new Error('sessionId cannot be empty or whitespace-only.');
@@ -412,19 +405,8 @@ export class TemplateStore {
     }
     const effectiveSessionId = normalized ?? callerSessionId;
     if (effectiveSessionId) {
-      if (
-        this.options?.exposure?.isExposed(effectiveSessionId)
-        || this.options?.isSessionExposed?.(effectiveSessionId)
-        || this.options?.isNonOwnerSession?.(effectiveSessionId)
-      ) {
-        throw new Error(
-          `Refused template write from externally exposed or non-owner session "${effectiveSessionId}" (prompt-injection protection).`,
-        );
-      }
-      if (this.options?.exposure?.hasAnyExposed() && !this.isVerifiedSession(effectiveSessionId)) {
-        throw new Error(
-          `Refused template write: unverified sessionId "${effectiveSessionId}" cannot bypass active untrusted exposure.`,
-        );
+      if (this.options?.isNonOwnerSession?.(effectiveSessionId)) {
+        throw new Error(`Refused template write from non-owner session "${effectiveSessionId}" (prompt-injection protection).`);
       }
       if (this.hasSessionVerifier() && !this.isVerifiedSession(effectiveSessionId)) {
         throw new Error(`Refused template write: unknown or closed sessionId "${effectiveSessionId}".`);
@@ -433,14 +415,6 @@ export class TemplateStore {
     }
     if (this.options?.isNonOwnerSession?.('')) {
       throw new Error('Refused template write without sessionId: non-owner / fail-closed session policy active.');
-    }
-    if (this.options?.isSessionExposed?.('')) {
-      throw new Error('Refused template write without sessionId: exposed session policy active.');
-    }
-    if (this.options?.exposure?.hasAnyExposed()) {
-      throw new Error(
-        'Refused template write without sessionId while an active session has untrusted exposure — specify a clean sessionId or clear exposure first.',
-      );
     }
   }
 
@@ -475,7 +449,7 @@ export class TemplateStore {
     readonly projectId?: string | undefined;
     readonly sessionId?: string | undefined;
   }): TemplateRecord {
-    this.assertNotExposed(input.sessionId);
+    this.assertWritable(input.sessionId);
     const extra = this.extraSecrets();
     const name = redactLocalText(input.name.trim(), extra);
     if (!name) throw new Error('Template name cannot be empty');
@@ -637,7 +611,7 @@ export class TemplateStore {
     id: string,
     opts?: { readonly projectId?: string | undefined; readonly sessionId?: string | undefined },
   ): boolean {
-    this.assertNotExposed(opts?.sessionId);
+    this.assertWritable(opts?.sessionId);
     const requestedProjectId = opts?.projectId?.trim() || undefined;
     if (requestedProjectId !== undefined) {
       return this.db.query(

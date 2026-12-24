@@ -1,7 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import type { ModuleContext, ModuleToolRegistration } from '@goodvibes/contracts';
-import { ExposureTracker } from '@goodvibes/policy';
 import { OccasionStore, createOccasionsModule } from './index.ts';
 
 describe('mod-occasions', () => {
@@ -197,9 +196,8 @@ describe('mod-occasions', () => {
     }
   });
 
-  test('untrusted-session exposure guard blocks writes across RPCs/tool AND getExtraSecrets redacts custom vault secrets', async () => {
+  test('getExtraSecrets redacts custom vault secrets across RPCs/tool, and unknown sessionIds are refused', async () => {
     const db = new Database(':memory:');
-    const exposure = new ExposureTracker();
     const customSecret = 'UNPREFIXED_OCCASION_VAULT_SECRET_R26';
     const capturedPrompts: string[] = [];
     const spyPort = {
@@ -222,9 +220,7 @@ describe('mod-occasions', () => {
       const tools = new Map<string, ModuleToolRegistration>();
       const mod = createOccasionsModule(db, {
         getOwnerNames: () => ['Jordan'],
-        exposure,
-        isSessionExposed: (sid) => sid === 'sess-callback-exposed',
-        isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-exposed' || sid === 'sess-callback-exposed',
+        isKnownSession: (sid) => sid === 'sess-clean',
         judgmentPort: () => spyPort as never,
         getExtraSecrets: () => [customSecret],
       });
@@ -287,48 +283,7 @@ describe('mod-occasions', () => {
       expect(plan.destination).not.toContain(customSecret);
       expect(plan.notes).not.toContain(customSecret);
 
-      // Expose a session: ALL write RPCs and occasions_save tool MUST fail closed for exposed sessions!
-      exposure.record('sess-exposed', 'email', 'phish@evil.test');
-      const promptsBefore = capturedPrompts.length;
-
-      await expect(
-        saveTool.execute(
-          { title: 'Injected Occasion', kind: 'birthday', month: 1, day: 1 },
-          { cwd: '/tmp', workspaceRoot: '/tmp', sessionId: 'sess-exposed' },
-        ),
-      ).rejects.toThrow(/exposed session/i);
-      // Exposed session refused BEFORE calling judgmentPort!
-      expect(capturedPrompts.length).toBe(promptsBefore);
-
-      await expect(
-        rpcs.get('occasions.save')!({ title: 'Injected', month: 1, day: 1, sessionId: 'sess-exposed' }),
-      ).rejects.toThrow(/exposed session/i);
-      await expect(
-        rpcs.get('occasions.save')!({ title: 'Injected Callback', month: 1, day: 1, sessionId: 'sess-callback-exposed' }),
-      ).rejects.toThrow(/exposed session/i);
-      await expect(
-        rpcs.get('occasions.save')!({ title: 'No Session While Exposed', month: 1, day: 1 }),
-      ).rejects.toThrow(/without sessionId while an active session has untrusted exposure/i);
-      await expect(
-        rpcs.get('occasions.edit')!({ id: saved.id, title: 'Hijacked', sessionId: 'sess-exposed' }),
-      ).rejects.toThrow(/exposed session/i);
-      await expect(
-        rpcs.get('occasions.ack')!({ occasionId: saved.id, year: 2026, sessionId: 'sess-exposed' }),
-      ).rejects.toThrow(/exposed session/i);
-      await expect(
-        rpcs.get('occasions.gifts.add')!({ occasionId: saved.id, year: 2026, item: 'Scam', sessionId: 'sess-exposed' }),
-      ).rejects.toThrow(/exposed session/i);
-      await expect(
-        rpcs.get('occasions.plans.save')!({ title: 'Scam Trip', startIso: '2026-11-01', sessionId: 'sess-exposed' }),
-      ).rejects.toThrow(/exposed session/i);
-      await expect(
-        rpcs.get('occasions.plans.delete')!({ id: plan.id, sessionId: 'sess-exposed' }),
-      ).rejects.toThrow(/exposed session/i);
-      await expect(
-        rpcs.get('occasions.delete')!({ id: saved.id, sessionId: 'sess-exposed' }),
-      ).rejects.toThrow(/exposed session/i);
-
-      // Fabricated/unknown sessionId MUST NOT bypass active exposure
+      // Fabricated/unknown sessionId is refused
       await expect(
         rpcs.get('occasions.save')!({ title: 'Forged Session', month: 1, day: 1, sessionId: 'sess-forged-clean' }),
       ).rejects.toThrow(/unknown or closed sessionId/i);
@@ -336,7 +291,7 @@ describe('mod-occasions', () => {
         rpcs.get('occasions.delete')!({ id: saved.id, sessionId: 'sess-forged-clean' }),
       ).rejects.toThrow(/unknown or closed sessionId/i);
 
-      // Clean verified session can still ack, delete plan, and delete occasion while another session is exposed
+      // Known session can ack, delete plan, and delete occasion
       await rpcs.get('occasions.ack')!({ occasionId: saved.id, year: 2026, note: `Ack ${customSecret}`, sessionId: 'sess-clean' });
       const ackRow = db.query<{ note: string | null }, [string]>('SELECT note FROM mod_occasion_acks WHERE occasion_id = ?').get(saved.id);
       expect(ackRow?.note ?? '').not.toContain(customSecret);
@@ -462,11 +417,11 @@ describe('mod-occasions', () => {
         expect(risk, `${method} must require admin`).toBe('admin');
       }
 
-      // Direct OccasionStore enforces isNonOwnerSession even without ExposureTracker
+      // Direct OccasionStore enforces isNonOwnerSession
       const directStore = new OccasionStore(db, {
         isNonOwnerSession: (sid) => sid === 'sess-peer-r33',
       });
-      expect(() => directStore.save({ title: 'Injected', month: 5, day: 1, sessionId: 'sess-peer-r33' })).toThrow(/exposed session/i);
+      expect(() => directStore.save({ title: 'Injected', month: 5, day: 1, sessionId: 'sess-peer-r33' })).toThrow(/non-owner session/i);
 
       // Seed an owner occasion and plan
       const saved = (await rpcs.get('occasions.save')!({

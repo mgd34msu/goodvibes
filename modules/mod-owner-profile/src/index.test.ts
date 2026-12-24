@@ -1,6 +1,5 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { ExposureTracker } from '@goodvibes/policy';
 import { OwnerProfileStore, sanitizeLegacyProfileMarkdown } from './index.ts';
 
 describe('mod-owner-profile', () => {
@@ -19,14 +18,10 @@ describe('mod-owner-profile', () => {
     }
   });
 
-  test('disclosure: closed withholds timezone, identity, preference notes, and closed notes while disclosure: open retains clean-session output', () => {
+  test('disclosure: closed withholds timezone, identity, preference notes, and closed notes while disclosure: open retains owner-session output', () => {
     const db = new Database(':memory:');
-    const exposure = new ExposureTracker();
     try {
-      const store = new OwnerProfileStore(db, {
-        exposure,
-        isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-exposed',
-      });
+      const store = new OwnerProfileStore(db, { isKnownSession: (sid) => sid === 'sess-clean' });
       store.update({
         displayName: 'Alice Example',
         email: 'alice@example.test',
@@ -48,21 +43,14 @@ describe('mod-owner-profile', () => {
       });
       expect(closedWithFlags).toBe('');
 
-      // Exposed session downgrades to closed and emits zero timezone/identity/preference/closed data
-      exposure.record('sess-exposed', 'browser', 'https://untrusted.example');
-      const exposedBlock = store.buildContextBlockForSession('sess-exposed', {
+      // Unknown session downgrades to closed and emits zero timezone/identity/preference/closed data
+      expect(store.buildContextBlockForSession('sess-unknown', {
         disclosure: 'open',
         includeIdentity: true,
         includeClosedNotes: true,
-      });
-      expect(exposedBlock).toBe('');
-      expect(exposedBlock).not.toContain('America/Chicago');
-      expect(exposedBlock).not.toContain('Alice Example');
-      expect(exposedBlock).not.toContain('Prefers concise diffs');
-      expect(exposedBlock).not.toContain('Leads security architecture');
-      expect(exposedBlock).not.toContain('742 Evergreen Terrace');
+      })).toBe('');
 
-      // Clean session with disclosure: 'open' retains timezone + open preference notes (without bulk-injecting PII/closed notes)
+      // Known session with disclosure: 'open' retains timezone + open preference notes (without bulk-injecting PII/closed notes)
       const openClean = store.buildContextBlockForSession('sess-clean', { disclosure: 'open' });
       expect(openClean).toContain('Timezone: America/Chicago');
       expect(openClean).toContain('[preferences] Prefers concise diffs and pour-over coffee');
@@ -72,7 +60,7 @@ describe('mod-owner-profile', () => {
       expect(openClean).not.toContain('Leads security architecture');
       expect(openClean).not.toContain('742 Evergreen Terrace');
 
-      // Clean session with explicit includeIdentity + includeClosedNotes emits full owner profile
+      // Known session with explicit includeIdentity + includeClosedNotes emits full owner profile
       const openFull = store.buildContextBlockForSession('sess-clean', {
         disclosure: 'open',
         includeIdentity: true,
@@ -140,21 +128,16 @@ describe('mod-owner-profile', () => {
     expect(openWithIdentity).toContain('Name: Alice Example');
     expect(openWithIdentity).toContain('alice@example.test');
 
-    // 4. Session-aware store helper downgrades exposed sessions to closed and uses stored identity values on clean sessions
+    // 4. Session-aware store helper downgrades unknown sessions to closed and uses stored identity values on known ones
     const db = new Database(':memory:');
-    const exposure = new ExposureTracker();
     try {
-      const store = new OwnerProfileStore(db, {
-        exposure,
-        isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-exposed',
-      });
+      const store = new OwnerProfileStore(db, { isKnownSession: (sid) => sid === 'sess-clean' });
       store.update({
         displayName: 'Alice Example',
         email: 'alice@example.test',
         aliases: ['alice-dev'],
       });
-      exposure.record('sess-exposed', 'web', 'https://untrusted.example');
-      expect(store.sanitizeLegacyProfileMarkdownForSession(legacyMarkdown, 'sess-exposed', { disclosure: 'open', includeIdentity: true })).toBe('');
+      expect(store.sanitizeLegacyProfileMarkdownForSession(legacyMarkdown, 'sess-unknown', { disclosure: 'open', includeIdentity: true })).toBe('');
       const cleanSessionMd = store.sanitizeLegacyProfileMarkdownForSession(legacyMarkdown, 'sess-clean');
       expect(cleanSessionMd).toContain('Prefer concise diffs and strict TypeScript.');
       expect(cleanSessionMd).not.toContain('Alice Example');

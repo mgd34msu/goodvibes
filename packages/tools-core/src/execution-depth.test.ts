@@ -1020,7 +1020,6 @@ describe('Persistent Python PTC kernel (state, policy, taint, LRU, teardown)', (
       exposure,
       taintLedger,
       secretValuesProvider: () => [secretVal],
-      allowUnsafeUncontained: true,
     });
 
     try {

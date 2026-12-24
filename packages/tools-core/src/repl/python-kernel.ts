@@ -863,7 +863,7 @@ export class PythonPtcKernelManager {
             void this.teardownSession(
               session.sessionId,
               postContainment.blockedError
-                ?? 'Session became exposed during tool call while Python PTC kernel lacked network isolation; kernel torn down fail-closed.',
+                ?? 'Session security posture tightened during tool call while Python PTC kernel lacked required containment/network isolation; kernel torn down fail-closed.',
             );
             return;
           }
@@ -889,7 +889,7 @@ export class PythonPtcKernelManager {
             void this.teardownSession(
               session.sessionId,
               postContainment.blockedError
-                ?? 'Session became exposed during tool call while Python PTC kernel lacked network isolation; kernel torn down fail-closed.',
+                ?? 'Session security posture tightened during tool call while Python PTC kernel lacked required containment/network isolation; kernel torn down fail-closed.',
             );
             return;
           }

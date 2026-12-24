@@ -1716,7 +1716,6 @@ export function createKnowledgeModule(
   options?: {
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     readonly getCallerPrincipal?: (() => { readonly kind: 'owner' | 'device' } | undefined) | undefined;
-    readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
     readonly onUntrustedRead?: ((info: { readonly sessionId: string; readonly origin: string; readonly content: string }) => void) | undefined;
@@ -2428,16 +2427,6 @@ export function createKnowledgeModule(
             options?.isNonOwnerSession?.(trimmedSessionId)
             || (rawSessionId !== trimmedSessionId && options?.isNonOwnerSession?.(rawSessionId)),
           );
-          const exposed = Boolean(
-            options?.isSessionExposed?.(trimmedSessionId)
-            || (rawSessionId !== trimmedSessionId && options?.isSessionExposed?.(rawSessionId)),
-          );
-          if (exposed) {
-            return {
-              output: 'Refused knowledge_work_plan_commit: session is exposed to untrusted content and cannot mutate work plans.',
-              isError: true,
-            };
-          }
           const normalizedSpaceId = parsed.spaceId.trim();
           if (nonOwner) {
             const projectId = (trimmedSessionId ? options?.getSessionProjectId?.(trimmedSessionId)?.trim() : undefined)

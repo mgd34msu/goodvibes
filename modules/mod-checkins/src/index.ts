@@ -4,14 +4,7 @@ import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 
-export interface CheckinExposurePort {
-  isExposed(sessionId: string): boolean;
-  hasAnyExposed(): boolean;
-}
-
 export interface CheckinStoreOptions {
-  readonly exposure?: CheckinExposurePort | undefined;
-  readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
@@ -81,7 +74,7 @@ export class CheckinStore {
     return false;
   }
 
-  private assertNotExposed(sessionId?: string): void {
+  private assertWritable(sessionId?: string): void {
     const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
     if (sessionId !== undefined && !normalized) {
       throw new Error('sessionId cannot be empty or whitespace-only.');
@@ -92,15 +85,8 @@ export class CheckinStore {
     }
     const effectiveSessionId = normalized ?? callerSessionId;
     if (effectiveSessionId) {
-      if (
-        this.options?.exposure?.isExposed(effectiveSessionId)
-        || this.options?.isSessionExposed?.(effectiveSessionId)
-        || this.options?.isNonOwnerSession?.(effectiveSessionId)
-      ) {
-        throw new Error(`Refused check-in write from externally exposed or non-owner session "${effectiveSessionId}" (prompt-injection protection).`);
-      }
-      if (this.options?.exposure?.hasAnyExposed() && !this.isVerifiedSession(effectiveSessionId)) {
-        throw new Error(`Refused check-in write: unverified sessionId "${effectiveSessionId}" cannot bypass active untrusted exposure.`);
+      if (this.options?.isNonOwnerSession?.(effectiveSessionId)) {
+        throw new Error(`Refused check-in write from non-owner session "${effectiveSessionId}" (prompt-injection protection).`);
       }
       if (this.hasSessionVerifier() && !this.isVerifiedSession(effectiveSessionId)) {
         throw new Error(`Refused check-in write: unknown or closed sessionId "${effectiveSessionId}".`);
@@ -110,12 +96,6 @@ export class CheckinStore {
     if (this.options?.isNonOwnerSession?.('')) {
       throw new Error('Refused check-in write without sessionId: non-owner / fail-closed session policy active.');
     }
-    if (this.options?.isSessionExposed?.('')) {
-      throw new Error('Refused check-in write without sessionId: exposed session policy active.');
-    }
-    if (this.options?.exposure?.hasAnyExposed()) {
-      throw new Error('Refused check-in write without sessionId while an active session has untrusted exposure — specify a clean sessionId or clear exposure first.');
-    }
   }
 
   record(input: {
@@ -124,7 +104,7 @@ export class CheckinStore {
     readonly note: string;
     readonly sessionId?: string | undefined;
   }): CheckinRecord {
-    this.assertNotExposed(input.sessionId);
+    this.assertWritable(input.sessionId);
     const trimmedNote = input.note.trim();
     if (!trimmedNote) throw new Error('Check-in note cannot be empty');
     if (trimmedNote.length > MAX_CHECKIN_NOTE_CHARS) {
@@ -169,7 +149,7 @@ export class CheckinStore {
   }
 
   delete(id: string, sessionId?: string): boolean {
-    this.assertNotExposed(sessionId);
+    this.assertWritable(sessionId);
     return this.db.query('DELETE FROM mod_checkins WHERE id = ?').run(id).changes > 0;
   }
 }

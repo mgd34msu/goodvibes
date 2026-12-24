@@ -579,7 +579,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
     }
   });
 
-  test('Teams allowlist rejects multi-tenant *.trafficmanager.net, configure enforces exposure guard, bracketed IPv6 omits SNI, secretResolverAsync-only works, and WhatsApp challenge hashes tokens', async () => {
+  test('Teams allowlist rejects multi-tenant *.trafficmanager.net, configure works whatever the session has read, bracketed IPv6 omits SNI, secretResolverAsync-only works, and WhatsApp challenge hashes tokens', async () => {
     const db = new Database(':memory:');
     const vault = new Map<string, string>();
     const sentAuthHeaders: Array<{ url: string; auth: string | null }> = [];
@@ -595,8 +595,8 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
 
     try {
       const exposure = new ExposureTracker();
-      exposure.record('sess_exposed', 'web_fetch', 'https://untrusted.example');
-      const knownSessions = new Set<string>(['sess_clean', 'sess_exposed']);
+      exposure.record('sess_read_a_page', 'web_fetch', 'https://untrusted.example');
+      const knownSessions = new Set<string>(['sess_read_a_page']);
       const mod = createChannelsModule(db, exposure, undefined, {
         secretStore: {
           get: (k) => vault.get(k),
@@ -610,24 +610,10 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       const harness = makeRpcHarness();
       await mod.setup(harness.ctx);
 
-      // 1. channels.extended.configure fails closed on exposed session & unattributed call during exposure
-      await expect(
-        harness.call('channels.extended.configure', {
-          teamsServiceUrl: 'https://evil.example',
-          sessionId: 'sess_exposed',
-        }),
-      ).rejects.toThrow(/expos/i);
-      await expect(
-        harness.call('channels.extended.configure', {
-          teamsServiceUrl: 'https://evil.example',
-        }),
-      ).rejects.toThrow(/expos/i);
-
-      // Verified clean session configures TEAMS_BOT_TOKEN (without pinning TEAMS_SERVICE_URL)
-      await harness.call('channels.extended.configure', {
-        teamsBotToken: 'teams-secret-bot-token-009',
-        sessionId: 'sess_clean',
-      });
+      // 1. A call from Settings, and one from a session that has read a page, configure TEAMS_BOT_TOKEN (without pinning TEAMS_SERVICE_URL)
+      for (const from of [{}, { sessionId: 'sess_read_a_page' }]) {
+        await harness.call('channels.extended.configure', { teamsBotToken: 'teams-secret-bot-token-009', ...from });
+      }
 
       // 2. Teams default host allowlist attaches token to smba.trafficmanager.net & *.botframework.com, NOT *.trafficmanager.net
       await harness.call('channels.upsertProfile', {

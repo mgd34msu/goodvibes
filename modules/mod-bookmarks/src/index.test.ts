@@ -156,26 +156,20 @@ describe('mod-bookmarks', () => {
     }
   });
 
-  test('verifies sessionId against active exposure, scrubs vault getExtraSecrets across store & tool labels, and closes encoded-#, double-encoded matrix, path-embedded URL, space-query, and IPv6 scrubber bypasses', async () => {
+  test('verifies sessionId, scrubs vault getExtraSecrets across store & tool labels, and closes encoded-#, double-encoded matrix, path-embedded URL, space-query, and IPv6 scrubber bypasses', async () => {
     const db = new Database(':memory:');
     db.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, status TEXT NOT NULL)');
     db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-clean', 'active');
-    db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-exposed', 'active');
+    db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-other', 'active');
     db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-closed', 'closed');
 
     const opaqueSecret = ['corp', 'opaque', 'vault', ['98765', '43210'].join('')].join('_');
-    let exposedActive = true;
     let callerSessionId: string | undefined;
     const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
     const tools = new Map<string, { activityLabel?: (i: unknown) => string; execute: (i: unknown, ctx?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }> }>();
 
     const mod = createBookmarksModule(db, {
-      exposure: {
-        isExposed: (sid) => sid === 'sess-exposed',
-        hasAnyExposed: () => exposedActive,
-      },
-      isSessionExposed: (sid) => sid === 'sess-exposed',
-      isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-exposed',
+      isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-other',
       resolveCallerSessionId: () => callerSessionId,
       getExtraSecrets: () => [opaqueSecret],
     });
@@ -191,25 +185,15 @@ describe('mod-bookmarks', () => {
         publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
 
-      // Fabricated and closed sessionIds MUST be refused while active exposure is present
-      await expect(
-        rpcs.get('bookmarks.save')!({
-          url: 'https://example.test/doc',
-          title: 'Ref',
-          sessionId: 'fabricated-clean',
-        }),
-      ).rejects.toThrow(/unverified sessionId/i);
-
-      await expect(
-        rpcs.get('bookmarks.save')!({
-          url: 'https://example.test/doc',
-          title: 'Ref',
-          sessionId: 'sess-closed',
-        }),
-      ).rejects.toThrow(/unverified sessionId|unknown or closed/i);
+      // Fabricated and closed sessionIds MUST be refused
+      for (const sessionId of ['fabricated-clean', 'sess-closed']) {
+        await expect(
+          rpcs.get('bookmarks.save')!({ url: 'https://example.test/doc', title: 'Ref', sessionId }),
+        ).rejects.toThrow(/unknown or closed sessionId/i);
+      }
 
       // Caller session mismatch MUST be refused
-      callerSessionId = 'sess-exposed';
+      callerSessionId = 'sess-other';
       await expect(
         rpcs.get('bookmarks.save')!({
           url: 'https://example.test/doc',
@@ -249,12 +233,12 @@ describe('mod-bookmarks', () => {
       // Delete with fabricated sessionId MUST be refused
       await expect(
         rpcs.get('bookmarks.delete')!({ id: saved.id, sessionId: 'fabricated-clean' }),
-      ).rejects.toThrow(/unverified sessionId/i);
+      ).rejects.toThrow(/unknown or closed sessionId/i);
 
       // H6: bookmarks.list, bookmarks.search, and bookmarks_search tool MUST refuse unknown/closed sessionIds
       for (const badSid of ['fabricated-clean', 'sess-closed']) {
-        await expect(rpcs.get('bookmarks.list')!({ sessionId: badSid })).rejects.toThrow(/unverified sessionId|unknown or closed/i);
-        await expect(rpcs.get('bookmarks.search')!({ query: 'hook', sessionId: badSid })).rejects.toThrow(/unverified sessionId|unknown or closed/i);
+        await expect(rpcs.get('bookmarks.list')!({ sessionId: badSid })).rejects.toThrow(/unknown or closed sessionId/i);
+        await expect(rpcs.get('bookmarks.search')!({ query: 'hook', sessionId: badSid })).rejects.toThrow(/unknown or closed sessionId/i);
         const toolRes = await searchTool.execute({ query: 'hook' }, { sessionId: badSid });
         expect(toolRes.isError).toBe(true);
         expect(toolRes.output).toMatch(/unknown or closed/i);
@@ -265,13 +249,6 @@ describe('mod-bookmarks', () => {
       expect(listed.bookmarks.length).toBe(1);
       const searched = (await rpcs.get('bookmarks.search')!({ query: 'hook', sessionId: 'sess-clean' })) as { bookmarks: unknown[] };
       expect(searched.bookmarks.length).toBe(1);
-
-      // Even after exposure clears, unknown/closed sessionIds are still refused on list/search
-      exposedActive = false;
-      await expect(rpcs.get('bookmarks.list')!({ sessionId: 'fabricated-clean' })).rejects.toThrow(/unknown or closed sessionId/i);
-      await expect(rpcs.get('bookmarks.list')!({ sessionId: 'sess-closed' })).rejects.toThrow(/unknown or closed sessionId/i);
-      await expect(rpcs.get('bookmarks.search')!({ query: 'hook', sessionId: 'fabricated-clean' })).rejects.toThrow(/unknown or closed sessionId/i);
-      await expect(rpcs.get('bookmarks.search')!({ query: 'hook', sessionId: 'sess-closed' })).rejects.toThrow(/unknown or closed sessionId/i);
 
       // URL & text scrubber parity vectors
       const cardSpaced = ['4111', '1111', '1111', '1111'].join('%20');

@@ -425,13 +425,9 @@ export class AzureDevOpsForgeService {
 export interface AzureDevOpsModuleOptions {
   readonly exposure?: {
     record(sessionId: string, surface: string, origin: string): void;
-    isExposed?(sessionId: string): boolean;
-    hasAnyExposed?(): boolean;
   } | undefined;
   readonly taintLedger?: { recordRead(sessionId: string, surface: string, origin: string, text: string): unknown } | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
-  readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
-  readonly hasAnyExposedSession?: (() => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
 }
@@ -478,31 +474,6 @@ export function createAzureDevOpsForgeModule(
           throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
         }
         return effectiveSessionId;
-      };
-      const assertNotExposed = (method: string, effectiveSessionId?: string): void => {
-        const normalized = effectiveSessionId?.trim() ?? '';
-        const checkSessionExposed =
-          options?.isSessionExposed
-          ?? (options?.exposure?.isExposed ? (sid: string) => options.exposure!.isExposed!(sid) : undefined);
-        const checkAnyExposed =
-          options?.hasAnyExposedSession
-          ?? (options?.exposure?.hasAnyExposed ? () => options.exposure!.hasAnyExposed!() : undefined);
-        if (normalized) {
-          if (checkSessionExposed?.(normalized)) {
-            throw new Error(
-              `Refused ${method}: session "${normalized}" has been exposed to untrusted external content; refusing external Azure DevOps mutation.`,
-            );
-          }
-          if (checkAnyExposed?.() && !isVerifiedSession(normalized)) {
-            throw new Error(
-              `Refused ${method}: unverified sessionId "${normalized}" cannot bypass active untrusted exposure.`,
-            );
-          }
-        } else if (checkSessionExposed?.('') || checkAnyExposed?.()) {
-          throw new Error(
-            `Refused ${method}: unattributed call while another session is exposed to untrusted external content; supply a clean sessionId.`,
-          );
-        }
       };
       const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
         const sid = sessionId?.trim();
@@ -551,8 +522,7 @@ export function createAzureDevOpsForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          const sid = assertOwnerSession('azdo.prs.create', p.sessionId);
-          assertNotExposed('azdo.prs.create', sid);
+          assertOwnerSession('azdo.prs.create', p.sessionId);
           return service.createPullRequest(p);
         },
       });
@@ -607,8 +577,7 @@ export function createAzureDevOpsForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          const sid = assertOwnerSession('azdo.configure', p.sessionId);
-          assertNotExposed('azdo.configure', sid);
+          assertOwnerSession('azdo.configure', p.sessionId);
           return service.configure(p);
         },
       });

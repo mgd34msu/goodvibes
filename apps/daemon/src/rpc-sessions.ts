@@ -990,7 +990,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
       );
       const nowNonOwner = sessionOv?.turnInputParty?.party === 'other';
-      const nowExposed = exposure.isExposed(p.sessionId) || nowNonOwner;
       const safeContent = redactLocalText(p.content, secretValuesProvider());
       const safeAttachments = redactAttachments(p.attachments);
       const steerOpts = { explicitOwnerTurn: true };
@@ -999,7 +998,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         && (
           ds.permissionMode !== effectivePermMode
           || nowNonOwner
-          || nowExposed
         )
       ) {
         activeDriverSessions.delete(p.sessionId);
@@ -1050,20 +1048,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
         }
         // Re-verify live security boundaries after awaiting pre-turn hooks so a concurrent
-        // exposure, non-owner transition, or permission-mode change cannot bypass boundary checks.
+        // non-owner transition or permission-mode change cannot bypass boundary checks.
         const postHookOv = engine.getSessionOverrides(p.sessionId);
         const postHookPermMode = policy.clampPermissionMode(
           postHookOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
         );
         const postHookNonOwner = postHookOv?.turnInputParty?.party === 'other';
-        const postHookExposed = exposure.isExposed(p.sessionId) || postHookNonOwner;
         const liveDsAfterHook = activeDriverSessions.get(p.sessionId);
         const boundaryChangedDuringHook = Boolean(
           liveDsAfterHook
           && (
             liveDsAfterHook.permissionMode !== postHookPermMode
             || postHookNonOwner
-            || postHookExposed
           ),
         );
         let inPlaceSteerDelivered = false;

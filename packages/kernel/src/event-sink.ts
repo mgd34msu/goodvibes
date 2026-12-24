@@ -719,6 +719,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     ).run(sessionId, entry.surface, entry.origin, entry.at);
   }
 
+  copySessionExposure(fromSessionId: string, toSessionId: string): void {
+    this.db.query(
+      'INSERT OR IGNORE INTO session_exposure (session_id, surface, origin, at) SELECT ?, surface, origin, at FROM session_exposure WHERE session_id = ?',
+    ).run(toSessionId, fromSessionId);
+  }
+
   clearSessionExposure(sessionId: string): void {
     this.db.query('DELETE FROM session_exposure WHERE session_id = ?').run(sessionId);
   }

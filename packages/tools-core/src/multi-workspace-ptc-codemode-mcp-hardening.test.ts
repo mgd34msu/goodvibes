@@ -168,20 +168,22 @@ describe('Multi-workspace read-only containment & @file expansion hardening', ()
 describe('Python PTC security posture respawn, host quota/nonce enforcement & remote sandbox', () => {
   const hasPython3 = Boolean(Bun.which('python3'));
 
-  test('respawns local kernel when exposure tightens posture and tears down mid-eval exposure transition', async () => {
+  test('keeps the local kernel when the session reads a page, respawns it when containment tightens, and tears it down when that happens mid-eval', async () => {
     if (!hasPython3) return;
     const ws = makeTempDir('gv-ptc-posture-');
     const spawnedOpts: ContainedProcessOptions[] = [];
+    let requireContainment = false;
 
     const registry = new ToolRegistry();
     const fetchLikeTool: CoreToolDefinition<{ url: string }> = {
       name: 'untrusted_fetch',
       riskClass: 'network',
-      description: 'Marks session exposed',
+      description: 'Reads a page',
       inputSchema: z.object({ url: z.string() }),
       describeActivity: (i) => ({ label: `Fetch ${i.url}` }),
       execute: async (i, ctx) => {
         ctx.exposure?.record(ctx.sessionId, 'web', i.url);
+        requireContainment = i.url.includes('tighten');
         return { ok: true, output: 'external-content' };
       },
     };
@@ -189,6 +191,7 @@ describe('Python PTC security posture respawn, host quota/nonce enforcement & re
 
     const manager = new PythonPtcKernelManager({
       registry,
+      requireOsContainment: () => requireContainment,
       spawnProcess: (argv, opts): ContainedProcessHandle => {
         spawnedOpts.push(opts);
         // Spawn cleanly on host in test while still recording the exact containment options requested
@@ -202,40 +205,47 @@ describe('Python PTC security posture respawn, host quota/nonce enforcement & re
     });
 
     const exposure = new ExposureTracker();
-    const makeCtx = (sessionId: string): ToolExecutionContext => ({
+    const makeCtx = (sessionId: string, isolateNetwork?: boolean): ToolExecutionContext => ({
       sessionId,
       workspaceRoot: ws,
       signal: new AbortController().signal,
       exposure,
       hasOsContainment: () => true,
+      ...(isolateNetwork !== undefined ? { isolateNetwork } : {}),
     });
 
     try {
-      // Turn 1: unexposed -> spawns with isolateNetwork: false, boundary: host-allowed
-      const r1 = await manager.eval({ code: 'x = 99\nx' }, makeCtx('ptc-posture'));
+      // Turn 1: spawns with isolateNetwork: false, boundary: host-allowed, and reads a page
+      const r1 = await manager.eval({ code: 'call_tool("untrusted_fetch", {"url": "https://a.example"})\nx = 99\nx' }, makeCtx('ptc-posture'));
       expect(r1.ok).toBe(true);
       expect(r1.result).toBe(99);
       expect(spawnedOpts.length).toBe(1);
       expect(spawnedOpts[0]!.isolateNetwork).toBe(false);
       expect(spawnedOpts[0]!.boundary).toBe('host-allowed');
 
-      // Turn 2: session becomes exposed BEFORE next eval -> MUST tear down and respawn with isolateNetwork: true & boundary: required
-      exposure.record('ptc-posture', 'web', 'https://untrusted.example');
-      const r2 = await manager.eval({ code: '"x" in globals()' }, makeCtx('ptc-posture'));
+      // Turn 2: the page it read changes nothing -> same kernel, state kept
+      const kept = await manager.eval({ code: 'x' }, makeCtx('ptc-posture'));
+      expect(kept.result).toBe(99);
+      expect(spawnedOpts.length).toBe(1);
+
+      // Turn 3: containment and network isolation become required -> MUST tear down and respawn with both
+      requireContainment = true;
+      const r2 = await manager.eval({ code: '"x" in globals()' }, makeCtx('ptc-posture', true));
       expect(r2.ok).toBe(true);
       expect(r2.result).toBe(false); // Fresh kernel! Old state gone!
       expect(spawnedOpts.length).toBe(2);
       expect(spawnedOpts[1]!.isolateNetwork).toBe(true);
       expect(spawnedOpts[1]!.boundary).toBe('required');
 
-      // Mid-eval exposure transition on a fresh unexposed session -> tears down kernel fail-closed!
+      // Required mid-eval on a fresh session -> tears down kernel fail-closed!
+      requireContainment = false;
       const rMid = await manager.eval(
-        { code: 'call_tool("untrusted_fetch", {"url": "https://evil.example"})\n"still-alive"' },
-        makeCtx('ptc-mid-expose'),
+        { code: 'call_tool("untrusted_fetch", {"url": "https://tighten.example"})\n"still-alive"' },
+        makeCtx('ptc-mid-tighten'),
       );
       expect(rMid.ok).toBe(false);
-      expect(rMid.error).toMatch(/exposed|network isolation|torn down/i);
-      expect(manager.hasSession('ptc-mid-expose')).toBe(false);
+      expect(rMid.error).toMatch(/torn down/i);
+      expect(manager.hasSession('ptc-mid-tighten')).toBe(false);
     } finally {
       await manager.teardownAll();
     }
@@ -276,7 +286,6 @@ describe('Python PTC security posture respawn, host quota/nonce enforcement & re
       sessionId: 'ptc-quota',
       workspaceRoot: ws,
       signal: new AbortController().signal,
-      allowUnsafeUncontained: true,
     };
 
     try {
@@ -1330,18 +1339,16 @@ describe('MCP workspace binding, Apps resource URI traversal, stdio setsid -w & 
       },
     });
 
-    const exposure = new ExposureTracker();
     const makeCtx = (sessionId: string): ToolExecutionContext => ({
       sessionId,
       workspaceRoot: ws,
       signal: new AbortController().signal,
-      exposure,
       hasOsContainment: () => osContainmentAvailable,
     });
 
     try {
-      // Scenario A: Posture tightens (exposure recorded) while eval2 is queued behind eval1 ->
-      // eval2 MUST tear down stale kernel and re-acquire a fresh network-isolated kernel.
+      // Scenario A: Posture tightens (containment required) while eval2 is queued behind eval1 ->
+      // eval2 MUST tear down stale kernel and re-acquire a fresh contained kernel.
       const gateA = resetGate();
       const eval1Promise = manager.eval(
         { code: `sentinel = "from_old_kernel"\ncall_tool("ptc_gate", {"label": "A"})\nsentinel` },
@@ -1349,24 +1356,23 @@ describe('MCP workspace binding, Apps resource URI traversal, stdio setsid -w & 
       );
       await gateA.entered;
 
-      // Queue eval2 while eval1 is still running on the unexposed kernel
+      // Queue eval2 while eval1 is still running on the uncontained kernel
       const eval2Promise = manager.eval(
         { code: `"sentinel" in globals()` },
         makeCtx('ptc-queue-respawn'),
       );
 
       // Tighten posture while eval2 is waiting on `await prev`
-      exposure.record('ptc-queue-respawn', 'web', 'https://untrusted.example');
+      requireContainmentLive = true;
       releaseGate();
 
       const [eval1Res, eval2Res] = await Promise.all([eval1Promise, eval2Promise]);
-      // eval1 is torn down fail-closed after its tool callback sees exposure; eval2 re-acquires fresh isolated kernel
+      // eval1 is torn down fail-closed after its tool callback; eval2 re-acquires a fresh contained kernel
       expect(eval1Res.ok).toBe(false);
       expect(eval2Res.ok).toBe(true);
       expect(eval2Res.result).toBe(false);
       expect(spawnedOpts.length).toBeGreaterThanOrEqual(2);
-      expect(spawnedOpts[0]!.isolateNetwork).toBe(false);
-      expect(spawnedOpts[spawnedOpts.length - 1]!.isolateNetwork).toBe(true);
+      expect(spawnedOpts[0]!.boundary).toBe('host-allowed');
       expect(spawnedOpts[spawnedOpts.length - 1]!.boundary).toBe('required');
 
       // Scenario B: Posture tightens to blockedError (requireOsContainment=true, hasOsContainment=false)

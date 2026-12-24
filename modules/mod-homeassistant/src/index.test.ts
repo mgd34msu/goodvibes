@@ -982,10 +982,6 @@ describe('mod-homeassistant', () => {
           },
         ),
         {
-          exposure: {
-            isExposed: (sid) => exposed.has(sid),
-            hasAnyExposed: () => exposed.size > 0,
-          },
           isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-exposed',
           resolveCallerSessionId: () => callerSid,
         },
@@ -1013,7 +1009,7 @@ describe('mod-homeassistant', () => {
         ).rejects.toThrow(/secret reference URIs are not permitted/i);
       }
 
-      // F-2: fabricated/unknown sessionId cannot bypass active exposure on ha.configure or pollute exposure/taint on ha.states
+      // F-2: fabricated/unknown sessionId is refused on ha.configure and cannot pollute exposure/taint on ha.states
       await expect(
         rpcs.get('ha.configure')!({ baseUrl: 'https://ha.example.test', token: 'literal-ha-tok', sessionId: 'sess-forged-clean' }),
       ).rejects.toThrow(/unknown or closed sessionId/i);

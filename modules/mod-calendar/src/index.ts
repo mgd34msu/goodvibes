@@ -2526,7 +2526,6 @@ export function createCalendarModule(
     readonly exposure?: ExposureTracker | undefined;
     readonly taintLedger?: UntrustedContentLedger | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
-    readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
     readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
   },
@@ -2912,17 +2911,6 @@ export function createCalendarModule(
           if (sid && active.hasSessionVerifier() && !active.isVerifiedSession(sid)) {
             return {
               output: `Refused calendar_upsert: unknown or closed sessionId "${sid}".`,
-              isError: true,
-            };
-          }
-          // H-25: Gate calendar_upsert on prompt-injection exposure so a session that read untrusted invites cannot mutate the calendar.
-          const exposed = Boolean(
-            options?.isSessionExposed?.(sid)
-            || (sid ? options?.exposure?.isExposed(sid) : options?.exposure?.hasAnyExposed()),
-          );
-          if (exposed) {
-            return {
-              output: 'Refused calendar_upsert: session has been exposed to untrusted external content and cannot modify private owner calendar.',
               isError: true,
             };
           }

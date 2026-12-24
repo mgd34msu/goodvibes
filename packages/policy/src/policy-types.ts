@@ -40,8 +40,6 @@ export interface PolicyRequest {
   readonly goodvibesHomes?: readonly string[] | undefined;
   readonly sandboxed?: boolean | undefined;
   readonly mode: PermissionMode;
-  /** True for the owner's work at `high` or `max` autonomy; see `sendsOutward`. */
-  readonly selfDriving?: boolean | undefined;
   /** At `high` the decision model decides alone in the owner's work. */
   readonly autonomyLevel?: AutonomyLevel | undefined;
   /** What the user asked for in this conversation; read only when the decision model decides alone. */
@@ -52,7 +50,7 @@ export interface PolicyRequest {
   readonly ruleConcern?: string | undefined;
   readonly battery?: PolicyBatteryKind | undefined;
   readonly signal?: AbortSignal | undefined;
-  /** Outgoing payload fields for per-field semantic content-taint checking when a session is exposed. */
+  /** Outgoing payload fields, which a single-use owner approval is bound to. */
   readonly outgoingFields?: Readonly<Record<string, string | undefined>> | undefined;
   /** Field names checked first by exact recipient/URL containment (e.g. `to`, `cc`, `bcc`, `url`). */
   readonly exactMatchFields?: readonly string[] | undefined;
@@ -98,7 +96,6 @@ export type PolicyDecision =
       readonly taintFindings?: readonly TaintFinding[] | undefined;
       readonly modelUnavailableReason?: string | undefined;
       readonly isolateNetwork?: boolean | undefined;
-      readonly networkIsolatedByExposure?: boolean | undefined;
       readonly detectedDestinations?: readonly string[] | undefined;
       /** Full paths it deletes. */
       readonly deletes?: readonly string[] | undefined;

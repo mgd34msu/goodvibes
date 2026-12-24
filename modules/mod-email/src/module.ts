@@ -255,16 +255,6 @@ export function createEmailModule(
               isError: true,
             };
           }
-          const exposed = Boolean(
-            transport?.isSessionExposed?.(sid)
-            || (sid ? exposure?.isExposed(sid) : exposure?.hasAnyExposed()),
-          );
-          if (exposed) {
-            return {
-              output: 'Refused email_send: session has been exposed to untrusted external content and cannot send email on behalf of the owner.',
-              isError: true,
-            };
-          }
           const p = input as { to: string; subject: string; body: string };
           const sent = await svc.send(p);
           return { output: `Sent email ${sent.id} to ${sent.toAddr} (subject: ${sent.subject})`, detail: sent.toAddr };

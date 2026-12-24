@@ -22,7 +22,7 @@ describe('forge-forgejo', () => {
     await expect(svc.listPullRequests('..', 'repo')).rejects.toThrow();
   });
 
-  test('read RPCs record exposure & taintLedger and mutation RPCs block exposed / unattributed sessions', async () => {
+  test('read RPCs record exposure & taintLedger, and a session that has read them creates pull requests like any other', async () => {
     const exposed = new Set<string>();
     const taintReads: Array<{ sessionId: string; surface: string; origin: string; text: string }> = [];
     let createCalls = 0;
@@ -47,8 +47,6 @@ describe('forge-forgejo', () => {
     const mod = createForgejoModule(svc, {
       exposure: { record: (sid) => { exposed.add(sid); } },
       taintLedger: { recordRead: (sessionId, surface, origin, text) => { taintReads.push({ sessionId, surface, origin, text }); } },
-      isSessionExposed: (sid) => exposed.has(sid),
-      hasAnyExposedSession: () => exposed.size > 0,
     });
     const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
     await mod.setup({
@@ -56,9 +54,6 @@ describe('forge-forgejo', () => {
         rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
       },
     } as ModuleContext);
-
-    await rpcs.get('forgejo.prs.create')!({ owner: 'org', repo: 'repo', title: 'Clean PR', head: 'feat', base: 'main', sessionId: 'sess-clean' });
-    expect(createCalls).toBe(1);
 
     await rpcs.get('forgejo.prs.list')!({ owner: 'org', repo: 'repo', sessionId: 'sess-prs' });
     await rpcs.get('forgejo.checks.get')!({ owner: 'org', repo: 'repo', ref: 'main', sessionId: 'sess-checks' });
@@ -68,9 +63,10 @@ describe('forge-forgejo', () => {
     expect(exposed.has('sess-issues')).toBe(true);
     expect(taintReads.map((t) => t.sessionId)).toEqual(['sess-prs', 'sess-checks', 'sess-issues']);
 
-    await expect(rpcs.get('forgejo.prs.create')!({ owner: 'org', repo: 'repo', title: 'Bad PR', head: 'feat', base: 'main', sessionId: 'sess-prs' })).rejects.toThrow(/exposed/i);
-    await expect(rpcs.get('forgejo.prs.create')!({ owner: 'org', repo: 'repo', title: 'Unattr PR', head: 'feat', base: 'main' })).rejects.toThrow(/unattributed/i);
-    expect(createCalls).toBe(1);
+    for (const from of [{ sessionId: 'sess-prs' }, { sessionId: 'sess-clean' }, {}]) {
+      await rpcs.get('forgejo.prs.create')!({ owner: 'org', repo: 'repo', title: 'New PR', head: 'feat', base: 'main', ...from });
+    }
+    expect(createCalls).toBe(3);
   });
 
   test('passes full untruncated read summaries (>40,000 chars) to taintLedger.recordRead without pre-truncating at 32 KiB', async () => {
@@ -122,11 +118,7 @@ describe('forge-forgejo', () => {
       { FORGEJO_API_BASE: 'https://codeberg.org', FORGEJO_TOKEN: ['fj', 'test', 'tok', '123456'].join('_') },
     );
     const mod = createForgejoModule(svc, {
-      exposure: {
-        record: (sid) => { exposed.add(sid); },
-        isExposed: (sid) => exposed.has(sid),
-        hasAnyExposed: () => exposed.size > 0,
-      },
+      exposure: { record: (sid) => { exposed.add(sid); } },
       taintLedger: {
         recordRead: (sessionId) => { taintReads.push({ sessionId }); },
       },

@@ -494,25 +494,16 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
 
     // OwnerApproval minted for { to: 'owner@me.com' } MUST NOT approve payload with reserved-key smuggling
     const gate = new PolicyGate();
-    gate.exposure.record('s-d1-22', 'web', 'https://untrusted.example');
-    gate.taintLedger.recordRead('s-d1-22', 'web', 'https://untrusted.example', 'EXFILTRATED_SECRET');
     gate.grantOwnerApproval({
       action: 'webhook_post',
       sessionId: 's-d1-22',
       fields: { to: 'owner@me.com' },
     });
-    const blocked = await gate.evaluate({
+    expect(gate.consumeMatchingOwnerApproval({
+      action: 'webhook_post',
       sessionId: 's-d1-22',
-      workspaceRoot: '/tmp/ws',
-      toolName: 'webhook_post',
-      riskClass: 'network',
-      summary: 'POST webhook',
-      mode: 'just-vibes',
-      outgoingFields: spec.outgoingFields,
-      exactMatchFields: spec.exactMatchFields,
-      ownerAddresses: ['owner@me.com'],
-    });
-    expect(blocked.action).toBe('ask');
+      fields: spec.outgoingFields,
+    })).toBeUndefined();
   });
 
   test('systemic dynamic-flag and dynamic-subcommand fail-closed across all product-reach command inspectors', async () => {

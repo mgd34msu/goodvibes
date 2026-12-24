@@ -226,7 +226,6 @@ export interface ActiveDriverSessionEntry {
   cwd: string;
   reasoningEffort?: ReasoningEffort | undefined;
   systemPrompt?: string | undefined;
-  exposed: boolean;
   permissionMode: PermissionMode;
   isNonOwner: boolean;
   mcpGeneration: number;

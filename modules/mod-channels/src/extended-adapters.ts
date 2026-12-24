@@ -882,44 +882,8 @@ export function configureExtendedChannelCredentials(
   return { updatedKeys };
 }
 
-export interface ExtendedConfigExposureGuardDeps {
-  readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
-  readonly hasAnyExposedSession?: (() => boolean) | undefined;
-  readonly exposure?: { isExposed(sessionId: string): boolean; hasAnyExposed?: (() => boolean) | undefined } | undefined;
-  readonly isVerifiedSession: (sessionId: string) => boolean;
-}
-
-export function createExtendedConfigExposureGuard(
-  deps: ExtendedConfigExposureGuardDeps,
-): (method: string, effectiveSessionId?: string) => void {
-  return (method: string, effectiveSessionId?: string): void => {
-    const normalized = effectiveSessionId?.trim() ?? '';
-    const checkSessionExposed = (sid: string): boolean =>
-      Boolean(deps.isSessionExposed?.(sid) || (sid ? deps.exposure?.isExposed(sid) : false));
-    const checkAnyExposed = (): boolean =>
-      Boolean(deps.hasAnyExposedSession?.() || deps.exposure?.hasAnyExposed?.());
-    if (normalized) {
-      if (checkSessionExposed(normalized)) {
-        throw new Error(
-          `Refused ${method}: session "${normalized}" has untrusted external exposure and cannot reconfigure channel credentials or origins.`,
-        );
-      }
-      if (checkAnyExposed() && !deps.isVerifiedSession(normalized)) {
-        throw new Error(
-          `Refused ${method}: unverified sessionId "${normalized}" cannot bypass active untrusted exposure.`,
-        );
-      }
-    } else if (deps.isSessionExposed?.('') || checkAnyExposed()) {
-      throw new Error(
-        `Refused ${method}: unattributed call while a session has untrusted external exposure; supply a verified clean sessionId.`,
-      );
-    }
-  };
-}
-
 export interface RegisterExtendedChannelRpcDeps {
   readonly assertOwnerSession: (method: string, sessionId?: string) => string | undefined;
-  readonly assertNotExposed?: ((method: string, sessionId?: string) => void) | undefined;
   readonly secretStore?: ExtendedChannelSecretStorePort | undefined;
   readonly lookupSecretAsync: (key: string) => Promise<string | undefined>;
 }
@@ -946,8 +910,7 @@ export function registerExtendedChannelRpcs(
       sessionId: z.string().trim().min(1).max(256).optional(),
     }),
     handler: async (p) => {
-      const sid = deps.assertOwnerSession('channels.extended.configure', p.sessionId);
-      deps.assertNotExposed?.('channels.extended.configure', sid);
+      deps.assertOwnerSession('channels.extended.configure', p.sessionId);
       if (!deps.secretStore) {
         throw new Error('Vault secretStore is required to persist extended channel credentials');
       }

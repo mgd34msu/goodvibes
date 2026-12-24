@@ -1496,6 +1496,8 @@ export class EmailAccountRegistry {
     readonly inReplyTo?: string | undefined;
     readonly references?: readonly string[] | undefined;
     readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
+    /** Send it word for word: the person wrote it. Otherwise everything secret is taken out. */
+    readonly asWritten?: boolean | undefined;
     readonly signal?: AbortSignal | undefined;
   }): Promise<{ readonly messageId: string }> {
     const assertNoControlChars = (value: string, label: string): string => {
@@ -1526,7 +1528,8 @@ export class EmailAccountRegistry {
     let totalAttachmentBytes = 0;
     const maxBase64Chars = Math.ceil((MAX_GRAPH_ATTACHMENT_BYTES * 4) / 3) + 4;
     const attachments = rawAttachments.map((att) => {
-      const safeFilename = sanitizeMimeFilename(redactLocalText(assertNoControlChars(att.filename, 'attachment filename'), extra));
+      const rawFilename = assertNoControlChars(att.filename, 'attachment filename');
+      const safeFilename = sanitizeMimeFilename(redactLocalText(rawFilename, extra));
       const safeContentType = sanitizeMimeContentType(assertNoControlChars(att.contentType || 'application/octet-stream', 'attachment content-type'));
       if (/\0/.test(att.contentBase64)) {
         throw new Error(`Email attachment "${safeFilename}" contains invalid control characters in base64 content`);
@@ -1548,7 +1551,7 @@ export class EmailAccountRegistry {
       }
       return {
         '@odata.type': '#microsoft.graph.fileAttachment',
-        name: safeFilename,
+        name: params.asWritten ? sanitizeMimeFilename(rawFilename) : safeFilename,
         contentType: safeContentType,
         contentBytes: cleanB64,
       };
@@ -1572,8 +1575,8 @@ export class EmailAccountRegistry {
       signal: combineAbortSignals(15_000, this.disposeSignal, params.signal),
       body: JSON.stringify({
         message: {
-          subject: redactLocalText(safeSubject, extra),
-          body: { contentType: 'Text', content: redactLocalText(params.body, extra) },
+          subject: params.asWritten ? safeSubject : redactLocalText(safeSubject, extra),
+          body: { contentType: 'Text', content: params.asWritten ? params.body : redactLocalText(params.body, extra) },
           toRecipients: [{ emailAddress: { address: safeTo, ...(params.toName ? { name: assertNoControlChars(params.toName, 'to') } : {}) } }],
           ...(singleValueExtendedProperties.length > 0 ? { singleValueExtendedProperties } : {}),
           ...(attachments.length > 0 ? { attachments } : {}),

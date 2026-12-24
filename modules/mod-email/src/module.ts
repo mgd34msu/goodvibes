@@ -148,8 +148,8 @@ export function createEmailModule(
           })).max(MAX_ATTACHMENTS_PER_EMAIL).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('email.send');
-          return getService().send(p);
+          // A call from within a session was made by its agent
+          return getService().send(p, assertOwnerSession('email.send') === undefined ? 'person' : 'agent');
         },
       });
       ctx.registerTool?.({
@@ -185,7 +185,7 @@ export function createEmailModule(
             };
           }
           const p = input as { folder?: EmailFolder; limit?: number };
-          const msgs = svc.list(p.folder, p.limit ?? 20, effectiveSessionId);
+          const msgs = svc.list(p.folder, p.limit ?? 20, effectiveSessionId, 'agent');
           return {
             output: msgs.map((m) => `[${m.id}] (${m.folder}) From: ${m.fromAddr} | Subject: ${m.subject}`).join('\n') || '(no messages)',
             detail: `${msgs.length} emails`,
@@ -222,7 +222,7 @@ export function createEmailModule(
             };
           }
           const p = input as { id: string };
-          const m = svc.read(p.id, effectiveSessionId);
+          const m = svc.read(p.id, effectiveSessionId, 'agent');
           const account = svc.accountOf(m);
           return {
             output: `From: ${m.fromAddr}\nTo: ${m.toAddr}\n${account ? `Account: ${account}\n` : ''}Subject: ${m.subject}\n\n${m.body}`,
@@ -271,7 +271,7 @@ export function createEmailModule(
           }
           const { from, ...mail } = input as { to: string; subject: string; body: string; from?: string };
           const accountId = from ? await svc.senderNamed(from) : undefined;
-          const sent = await svc.send({ ...mail, ...(accountId ? { accountId } : {}) });
+          const sent = await svc.send({ ...mail, ...(accountId ? { accountId } : {}) }, 'agent');
           return { output: `Sent email ${sent.id} from ${sent.fromAddr} to ${sent.toAddr} (subject: ${sent.subject})`, detail: sent.toAddr };
         },
       });
@@ -301,8 +301,7 @@ export function createEmailModule(
           syncRemote: z.boolean().optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('email.drafts.save');
-          return getService().saveDraftAndSync(p);
+          return getService().saveDraftAndSync(p, assertOwnerSession('email.drafts.save') === undefined ? 'person' : 'agent');
         },
       });
       ctx.registerRpc({

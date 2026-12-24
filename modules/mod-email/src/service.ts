@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { unrefTimer } from '@goodvibes/contracts';
 import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactLocalText, redactPaymentCards } from '@goodvibes/redaction';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 
 const MOD_EMAIL_V1_DDL = `
@@ -71,6 +71,7 @@ import {
   formatDecodedAddressHeader,
   isBoundedJsonOversizeOrParseError,
   isForeignMail,
+  isOwnMail,
   normalizeEmailSessionId,
   parseMailbox,
   sanitizeInboundHeader,
@@ -83,6 +84,7 @@ import {
   type EmailMessageRecord,
   type EmailSenderFn,
   type EmailTransportOptions,
+  type MailAuthor,
   type StoredEmailAttachment,
 } from './headers-and-attachments.ts';
 import { appendDraftViaImap, fetchRecentViaImap } from './imap.ts';
@@ -298,6 +300,36 @@ export class EmailService {
     };
   }
 
+  /**
+   * Stored mails for whoever reads them. An agent does not get to see secrets the person's own mail is kept with, and
+   * reading what others wrote marks its session as externally exposed.
+   */
+  private mailsFor(
+    rows: ReadonlyArray<Parameters<EmailService['mapEmailRow']>[0]>,
+    sessionId: string | undefined,
+    reader: 'person' | 'agent' = sessionId === undefined ? 'person' : 'agent',
+  ): EmailMessageRecord[] {
+    const extra = this.extraSecrets();
+    const isVerified = sessionId !== undefined && rows.some(isForeignMail) && this.isVerifiedSession(sessionId);
+    return rows.map((row) => {
+      let mail = this.mapEmailRow(row);
+      if (reader === 'agent' && isOwnMail(mail)) {
+        mail = {
+          ...mail,
+          fromAddr: redactLocalText(mail.fromAddr, extra),
+          toAddr: redactLocalText(mail.toAddr, extra),
+          subject: redactLocalText(mail.subject, extra),
+          body: redactLocalText(mail.body, extra),
+        };
+      }
+      if (sessionId !== undefined && isVerified && isForeignMail(row)) {
+        this.exposure?.record(sessionId, 'email', mail.fromAddr);
+        this.transport?.taintLedger?.recordRead(sessionId, 'email', mail.fromAddr, `${mail.fromAddr}\n${mail.subject}\n${mail.body}`);
+      }
+      return mail;
+    });
+  }
+
   dispose(): void {
     this.disposed = true;
     this.disposeController.abort(new Error('EmailService disposed'));
@@ -494,19 +526,12 @@ export class EmailService {
     const id = `mail_${randomUUID().slice(0, 10)}`;
     // Capture RAW pre-RFC-2047 From: header for canonical sender extraction (prevents RFC 2047 spoofing & double-decoding)
     const rawFromForTriage = sanitizeInboundHeader(input.rawFromAddr ?? input.fromAddr);
-    const fromAddr = redactLocalText(
-      input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.fromAddr) : formatDecodedAddressHeader(input.fromAddr),
-      extra,
-    );
-    const toAddr = redactLocalText(
-      input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.toAddr) : formatDecodedAddressHeader(input.toAddr),
-      extra,
-    );
-    const subject = redactLocalText(
-      input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.subject) : sanitizeInboundHeader(decodeRfc2047(input.subject)),
-      extra,
-    );
-    const body = redactLocalText(input.body, extra);
+    // What the person wrote in their own mailbox is kept as written, like what they send from here.
+    const hide = isReceived ? (text: string): string => redactLocalText(text, extra) : redactPaymentCards;
+    const fromAddr = hide(input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.fromAddr) : formatDecodedAddressHeader(input.fromAddr));
+    const toAddr = hide(input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.toAddr) : formatDecodedAddressHeader(input.toAddr));
+    const subject = hide(input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.subject) : sanitizeInboundHeader(decodeRfc2047(input.subject)));
+    const body = hide(input.body);
     const messageId = input.messageId !== undefined
       ? (redactLocalText(sanitizeInboundHeader(input.messageId), extra) || undefined)
       : undefined;
@@ -614,9 +639,9 @@ export class EmailService {
     return r ? this.mapEmailRow(r) : null;
   }
 
-  storeAttachment(emailId: string, att: MimeAttachmentSpec): StoredEmailAttachment {
+  storeAttachment(emailId: string, att: MimeAttachmentSpec, hide?: (text: string) => string): StoredEmailAttachment {
     const id = `att_${randomUUID().slice(0, 10)}`;
-    const { filename, contentType, cleanB64, sizeBytes } = validateAttachmentSize(att, this.extraSecrets());
+    const { filename, contentType, cleanB64, sizeBytes } = validateAttachmentSize(att, this.extraSecrets(), hide);
     const createdAt = Date.now();
     this.db.query(
       'INSERT INTO mod_email_attachments (id, email_id, filename, content_type, size_bytes, content_base64, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -632,7 +657,7 @@ export class EmailService {
     >('SELECT id, email_id, filename, content_type, size_bytes, created_at FROM mod_email_attachments WHERE email_id = ? ORDER BY created_at ASC').all(emailId).map((r) => ({
       id: r.id,
       emailId: r.email_id,
-      filename: r.filename,
+      filename: normalizedSessionId ? redactLocalText(r.filename, this.extraSecrets()) : r.filename,
       contentType: r.content_type,
       sizeBytes: r.size_bytes,
       createdAt: r.created_at,
@@ -709,7 +734,7 @@ export class EmailService {
     return {
       id: r.id,
       emailId: r.email_id,
-      filename: r.filename,
+      filename: normalizedSessionId ? redactLocalText(r.filename, this.extraSecrets()) : r.filename,
       contentType: r.content_type,
       sizeBytes: r.size_bytes,
       contentBase64: r.content_base64,
@@ -718,7 +743,6 @@ export class EmailService {
   }
 
   getThread(threadId: string, sessionId?: string): EmailMessageRecord[] {
-    const normalizedSessionId = normalizeEmailSessionId(sessionId);
     const rows = this.db.query<
       {
         id: string; folder: string; from_addr: string; to_addr: string; subject: string; body: string; received_at: number;
@@ -727,13 +751,7 @@ export class EmailService {
       },
       [string]
     >('SELECT * FROM mod_emails WHERE thread_id = ? ORDER BY received_at ASC').all(threadId);
-    return rows.map((r) => {
-      if (normalizedSessionId && isForeignMail(r) && this.isVerifiedSession(normalizedSessionId)) {
-        this.exposure?.record(normalizedSessionId, 'email', r.from_addr);
-        this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', r.from_addr, `${r.from_addr}\n${r.subject}\n${r.body}`);
-      }
-      return this.mapEmailRow(r);
-    });
+    return this.mailsFor(rows, normalizeEmailSessionId(sessionId));
   }
 
   saveDraft(input: {
@@ -745,20 +763,21 @@ export class EmailService {
     readonly inReplyTo?: string | undefined;
     readonly references?: string | undefined;
     readonly accountId?: string | undefined;
-  }): EmailMessageRecord {
+  }, author: MailAuthor = 'agent'): EmailMessageRecord {
     const extra = this.extraSecrets();
+    const hide = author === 'person' ? redactPaymentCards : (text: string): string => redactLocalText(text, extra);
     const id = input.id?.trim() || `draft_${randomUUID().slice(0, 10)}`;
     const hasExplicitFromAddr = input.fromAddr !== undefined;
     const hasExplicitAccountId = input.accountId !== undefined;
-    const fromAddr = redactLocalText(assertNoHeaderInjection(input.fromAddr ?? 'operator@local.invalid', 'fromAddr'), extra);
-    const toAddr = redactLocalText(assertNoHeaderInjection(input.toAddr, 'toAddr'), extra);
-    const subject = redactLocalText(assertNoHeaderInjection(input.subject, 'subject'), extra);
-    const body = redactLocalText(input.body, extra);
+    const fromAddr = hide(assertNoHeaderInjection(input.fromAddr ?? 'operator@local.invalid', 'fromAddr'));
+    const toAddr = hide(assertNoHeaderInjection(input.toAddr, 'toAddr'));
+    const subject = hide(assertNoHeaderInjection(input.subject, 'subject'));
+    const body = hide(input.body);
     const inReplyTo = input.inReplyTo !== undefined
-      ? (redactLocalText(assertNoHeaderInjection(input.inReplyTo, 'inReplyTo'), extra) || undefined)
+      ? (hide(assertNoHeaderInjection(input.inReplyTo, 'inReplyTo')) || undefined)
       : undefined;
     const references = input.references !== undefined
-      ? (redactLocalText(assertNoHeaderInjection(input.references, 'references'), extra) || undefined)
+      ? (hide(assertNoHeaderInjection(input.references, 'references')) || undefined)
       : undefined;
     const now = Date.now();
     const existingRow = this.db.query<{ folder: string }, [string]>('SELECT folder FROM mod_emails WHERE id = ?').get(id);
@@ -872,8 +891,8 @@ export class EmailService {
     readonly references?: string | undefined;
     readonly accountId?: string | undefined;
     readonly syncRemote?: boolean | undefined;
-  }): Promise<EmailMessageRecord & { readonly syncedMailbox?: string | undefined }> {
-    const draft = this.saveDraft(input);
+  }, author: MailAuthor = 'agent'): Promise<EmailMessageRecord & { readonly syncedMailbox?: string | undefined }> {
+    const draft = this.saveDraft(input, author);
     const effectiveAccountId = input.accountId ?? draft.accountId;
     if (input.syncRemote !== false && effectiveAccountId && effectiveAccountId !== 'default') {
       const account = this.accounts.getAccount(effectiveAccountId);
@@ -1500,12 +1519,11 @@ export class EmailService {
     return { synced: 0, provider: 'none' };
   }
 
-  /** Listing inbox messages records external exposure for the calling session. */
-  list(folder?: EmailFolder, limit = 50, sessionId?: string): EmailMessageRecord[] {
+  /** Listing received messages records external exposure for the calling session. */
+  list(folder?: EmailFolder, limit = 50, sessionId?: string, reader?: 'person' | 'agent'): EmailMessageRecord[] {
     if (folder !== undefined && !VALID_FOLDERS.has(folder)) {
       throw new Error(`Invalid email folder: "${String(folder)}"`);
     }
-    const normalizedSessionId = normalizeEmailSessionId(sessionId);
     const clampedLimit = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)));
     const rows = this.db.query<
       {
@@ -1516,18 +1534,11 @@ export class EmailService {
       [string | null, string | null, number]
     >('SELECT * FROM mod_emails WHERE (? IS NULL OR folder = ?) ORDER BY received_at DESC LIMIT ?')
       .all(folder ?? null, folder ?? null, clampedLimit);
-    return rows.map((r) => {
-      if (normalizedSessionId && isForeignMail(r) && this.isVerifiedSession(normalizedSessionId)) {
-        this.exposure?.record(normalizedSessionId, 'email', r.from_addr);
-        this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', r.from_addr, `${r.from_addr}\n${r.subject}\n${r.body}`);
-      }
-      return this.mapEmailRow(r);
-    });
+    return this.mailsFor(rows, normalizeEmailSessionId(sessionId), reader);
   }
 
   /** Reading an inbound email marks the reading session as externally exposed (prompt-injection defense). */
-  read(id: string, sessionId?: string): EmailMessageRecord {
-    const normalizedSessionId = normalizeEmailSessionId(sessionId);
+  read(id: string, sessionId?: string, reader?: 'person' | 'agent'): EmailMessageRecord {
     const r = this.db.query<
       {
         id: string; folder: string; from_addr: string; to_addr: string; subject: string; body: string; received_at: number;
@@ -1537,11 +1548,7 @@ export class EmailService {
       [string]
     >('SELECT * FROM mod_emails WHERE id = ?').get(id);
     if (!r) throw new Error(`Email not found: ${id}`);
-    if (normalizedSessionId && isForeignMail(r) && this.isVerifiedSession(normalizedSessionId)) {
-      this.exposure?.record(normalizedSessionId, 'email', r.from_addr);
-      this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', r.from_addr, `${r.from_addr}\n${r.subject}\n${r.body}`);
-    }
-    return this.mapEmailRow(r);
+    return this.mailsFor([r], normalizeEmailSessionId(sessionId), reader)[0]!;
   }
 
   private async configuredFromAddress(): Promise<string | undefined> {
@@ -1606,8 +1613,9 @@ export class EmailService {
     readonly inReplyTo?: string | undefined;
     readonly references?: readonly string[] | undefined;
     readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
-  }): Promise<EmailMessageRecord> {
+  }, author: MailAuthor = 'agent'): Promise<EmailMessageRecord> {
     const extra = this.extraSecrets();
+    const words = author === 'person' ? (text: string): string => text : (text: string): string => redactLocalText(text, extra);
     const rawTo = assertNoHeaderInjection(input.to, 'to');
     const recipient = parseMailbox(rawTo);
     if (!recipient) {
@@ -1624,7 +1632,7 @@ export class EmailService {
     const rawSubject = assertNoHeaderInjection(input.subject, 'subject');
     if (!rawSubject) throw new Error('Email subject cannot be empty');
     const safeAttachments: MimeAttachmentSpec[] | undefined = input.attachments
-      ? validateAttachmentsBatch(input.attachments, extra).map((v) => ({
+      ? validateAttachmentsBatch(input.attachments, extra, words).map((v) => ({
           filename: v.filename,
           contentType: v.contentType,
           contentBase64: v.cleanB64,
@@ -1640,16 +1648,16 @@ export class EmailService {
     const rawFrom = explicitFrom ?? targetAccount?.emailAddress ?? (await this.configuredFromAddress()) ?? 'operator@local.invalid';
 
     // The header and the stored mail keep the name; the mail servers are given the address alone.
-    const safeTo = redactLocalText(recipient.header, extra);
-    const toAddress = redactLocalText(recipient.address, extra);
-    const safeFrom = redactLocalText(rawFrom, extra);
-    const safeSubject = redactLocalText(rawSubject, extra);
-    const safeBody = redactLocalText(input.body, extra);
+    const safeTo = words(recipient.header);
+    const toAddress = words(recipient.address);
+    const safeFrom = words(rawFrom);
+    const safeSubject = words(rawSubject);
+    const safeBody = words(input.body);
     const safeInReplyTo = input.inReplyTo !== undefined
-      ? (redactLocalText(assertNoHeaderInjection(input.inReplyTo, 'inReplyTo'), extra) || undefined)
+      ? (words(assertNoHeaderInjection(input.inReplyTo, 'inReplyTo')) || undefined)
       : undefined;
     const safeReferences = input.references !== undefined
-      ? input.references.map((r) => redactLocalText(assertNoHeaderInjection(r, 'references'), extra)).filter(Boolean)
+      ? input.references.map((r) => words(assertNoHeaderInjection(r, 'references'))).filter(Boolean)
       : undefined;
     const composed = composeRfc5322Message({
       from: safeFrom,
@@ -1698,7 +1706,8 @@ export class EmailService {
       } else if (targetAccount.provider === 'msgraph-oauth') {
         result = await this.accounts.sendViaMicrosoftGraph(targetAccount.id, {
           to: toAddress,
-          ...(recipient.name ? { toName: redactLocalText(recipient.name, extra) } : {}),
+          ...(recipient.name ? { toName: words(recipient.name) } : {}),
+          asWritten: author === 'person',
           subject: safeSubject,
           body: safeBody,
           ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
@@ -1775,6 +1784,7 @@ export class EmailService {
       this.db.query("DELETE FROM mod_emails WHERE id = ? AND folder = 'sent'").run(externalMailId(gmailExternalId));
     }
     const receivedAt = Date.now();
+    const kept = { toAddr: redactPaymentCards(safeTo), subject: redactPaymentCards(safeSubject), body: redactPaymentCards(safeBody) };
     const refsStr = safeReferences && safeReferences.length > 0 ? safeReferences.join(' ') : null;
     const acctScope = targetAccount?.id ?? 'default';
     // M-15: Scope Message-ID thread merging strictly per accountId (never merge across different accounts)
@@ -1785,17 +1795,15 @@ export class EmailService {
     this.db.query(
       `INSERT INTO mod_emails (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr)
        VALUES (?, 'sent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(rowId, safeFrom, safeTo, safeSubject, safeBody, receivedAt, acctScope, threadId, composed.messageId, safeInReplyTo ?? null, refsStr);
+    ).run(rowId, safeFrom, kept.toAddr, kept.subject, kept.body, receivedAt, acctScope, threadId, composed.messageId, safeInReplyTo ?? null, refsStr);
     if (safeAttachments) {
-      for (const att of safeAttachments) this.storeAttachment(rowId, att);
+      for (const att of safeAttachments) this.storeAttachment(rowId, att, redactPaymentCards);
     }
     return {
       id: rowId,
       folder: 'sent',
       fromAddr: safeFrom,
-      toAddr: safeTo,
-      subject: safeSubject,
-      body: safeBody,
+      ...kept,
       receivedAt,
       accountId: acctScope,
       threadId,

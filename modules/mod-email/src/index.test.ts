@@ -350,6 +350,46 @@ describe('mod-email', () => {
     }
   });
 
+  test('what the person writes goes out word for word, an agent sends and sees no stored secret, and no card number is kept', async () => {
+    const db = new Database(':memory:');
+    const stored = 'vault-value-r43-unprefixed';
+    const card = ['4242', '4242', '4242', '4242'].join(' ');
+    const words = `The guest password: summer-garden. Code ${stored}. Card ${card}.`;
+    const out: string[] = [];
+    let callerSession: string | undefined;
+    const rpcs = new Map<string, (params: unknown) => Promise<{ id: string; body: string }>>();
+    const tools = new Map<string, (input: unknown, ctx: { sessionId: string }) => Promise<{ output: string }>>();
+    const mod = createEmailModule(db, undefined, async (m) => { out.push(m.body); return { messageId: 'm' }; }, {
+      getExtraSecrets: () => [stored],
+      resolveCallerSessionId: () => callerSession,
+    });
+    try {
+      await mod.setup({
+        registerRpc: (r: { method: string; handler: (params: unknown) => Promise<{ id: string; body: string }> }) => { rpcs.set(r.method, r.handler); },
+        registerTool: (t: { name: string; execute: (i: unknown, c: { sessionId: string }) => Promise<{ output: string }> }) => { tools.set(t.name, t.execute); },
+      } as never);
+      const mail = { to: 'friend@example.com', subject: 'Hi', body: words };
+
+      const own = await rpcs.get('email.send')!(mail);
+      expect(out).toEqual([words]);
+      expect(own.body).toBe(words.replace(card, '[REDACTED_CARD]'));
+      expect((await rpcs.get('email.drafts.save')!({ toAddr: mail.to, subject: mail.subject, body: words })).body).toBe(own.body);
+      expect((await tools.get('email_read')!({ id: own.id }, { sessionId: 'agent' })).output).not.toContain(stored);
+
+      await tools.get('email_send')!(mail, { sessionId: 'agent' });
+      callerSession = 'agent';
+      await rpcs.get('email.send')!(mail);
+      expect(out).toHaveLength(3);
+      for (const body of out.slice(1)) {
+        expect(body).not.toContain(stored);
+        expect(body).not.toContain(card);
+      }
+    } finally {
+      await mod.dispose?.();
+      db.close();
+    }
+  });
+
   test('IMAP buffer-limit fallback preserves UID/FLAGS across unsolicited untagged responses and aborts on UIDVALIDITY rotation', async () => {
     const createMockImapSocket = (
       responder: (cmd: string, emitData: (chunk: string) => void) => void,

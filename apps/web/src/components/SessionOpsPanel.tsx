@@ -3,6 +3,7 @@ import { ArrowRightLeft, GitBranch, History, Layers, Link2, MessageSquare, Plus,
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { safeCopyText } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -451,7 +452,8 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
               disabled={disabled || !activeSessionId}
               onClick={async () => {
                 const req = hostGuard.capture();
-                const res = await runRpc(
+                let createdUrl = '';
+                await runRpc(
                   'share.create',
                   async () => {
                     const created = await callWithStepUp<{
@@ -468,15 +470,17 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
                     const shareUrl = token ? `${origin}/#/share/${encodeURIComponent(token)}` : '';
                     if (shareUrl && hostGuard.isCurrent(req)) {
                       setLastShareUrl(shareUrl);
-                      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-                        void navigator.clipboard.writeText(shareUrl).catch(() => {});
-                      }
+                      createdUrl = shareUrl;
                     }
                     return shareUrl ? { ...created, shareUrl } : created;
                   },
-                  'Created guest share link (copied URL to clipboard)',
                 );
-                void res;
+                if (!createdUrl) return;
+                const isCopied = await safeCopyText(createdUrl);
+                onNotify(
+                  isCopied ? 'Share link created and copied' : 'Share link created. "Copy URL" copies it.',
+                  'success',
+                );
               }}
             >
               <Plus size={12} /> Create Share Link
@@ -505,12 +509,12 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
                 type="button"
                 className="gv-btn"
                 onClick={() => {
-                  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-                    void navigator.clipboard.writeText(lastShareUrl).then(
-                      () => onNotify('Copied guest share URL to clipboard', 'success'),
-                      () => onNotify('Unable to copy share URL automatically', 'error'),
+                  void safeCopyText(lastShareUrl).then((isCopied) => {
+                    onNotify(
+                      isCopied ? 'Copied share link' : "This browser didn't copy the link. Select it and copy it by hand.",
+                      isCopied ? 'success' : 'error',
                     );
-                  }
+                  });
                 }}
               >
                 Copy URL

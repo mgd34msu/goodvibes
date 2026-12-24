@@ -362,7 +362,7 @@ describe('forge-github', () => {
       },
     });
     await okDotSvc.listPullRequests('org', 'repo');
-    expect(requestedUrl).toBe('https://api.github.com/repos/org/repo/pulls?state=open');
+    expect(requestedUrl).toBe('https://api.github.com/repos/org/repo/pulls?state=open&per_page=100');
 
     // Trailing-dot git remote URL is refused fail-closed on push()
     const repo = mkdtempSync(join(tmpdir(), 'gv-forge-dot-remote-'));

@@ -13,8 +13,11 @@ import {
   hasOsContainmentBackend,
   isRestrictedHost,
   isV4GoodVibesWorktreePath,
+  MAX_LIST_PAGE_BYTES,
+  namesNextPage,
   pinnedHttpRequestAnyAddress,
   planGitFilters,
+  readAllPages,
   readBoundedJsonStrict,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
@@ -653,6 +656,7 @@ export class GitHubForgeService {
     path: string,
     init: { readonly method?: string | undefined; readonly body?: string | undefined },
     label: string,
+    maxBytes = MAX_GITHUB_RESPONSE_BYTES,
   ): Promise<{ readonly data: T; readonly headers: Headers }> {
     const targetUrl = `${this.apiBaseUrl}${path}`;
     const useRealTransport = this.fetchImpl === fetch;
@@ -697,7 +701,7 @@ export class GitHubForgeService {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`${label} failed: HTTP ${resp.status}`);
     }
-    const data = (await readBoundedJsonStrict(resp, MAX_GITHUB_RESPONSE_BYTES, label)) as T;
+    const data = (await readBoundedJsonStrict(resp, maxBytes, label)) as T;
     return { data, headers: resp.headers };
   }
 
@@ -975,26 +979,26 @@ export class GitHubForgeService {
 
   async listPullRequests(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<GitHubPullRequest[]> {
     const safeState = encodeURIComponent(safeGitHubState(state));
-    const list = await this.requestJson<Array<{
-      number: number;
-      title: string;
-      state: string;
-      html_url: string;
-      head?: { ref?: string };
-      base?: { ref?: string };
-    }>>(
-      `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/pulls?state=${safeState}`,
-      {},
-      'GitHub PR list',
-    );
-    return list.map((pr) => ({
-      number: pr.number,
-      title: pr.title,
-      state: pr.state,
-      url: pr.html_url,
-      headBranch: pr.head?.ref ?? '',
-      baseBranch: pr.base?.ref ?? '',
-    }));
+    const path = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/pulls?state=${safeState}&per_page=100`;
+    return readAllPages(async (page) => {
+      const { data: list, headers } = await this.requestJsonWithHeaders<Array<{
+        number: number;
+        title: string;
+        state: string;
+        html_url: string;
+        head?: { ref?: string };
+        base?: { ref?: string };
+      }>>(page === 1 ? path : `${path}&page=${page}`, {}, 'GitHub PR list', MAX_LIST_PAGE_BYTES);
+      const items = list.map((pr) => ({
+        number: pr.number,
+        title: pr.title,
+        state: pr.state,
+        url: pr.html_url,
+        headBranch: pr.head?.ref ?? '',
+        baseBranch: pr.base?.ref ?? '',
+      }));
+      return { items, more: namesNextPage(headers) };
+    }, (pr) => pr.number);
   }
 
   async getChecks(owner: string, repo: string, ref: string): Promise<GitHubCheckRun[]> {

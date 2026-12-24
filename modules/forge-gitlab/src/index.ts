@@ -5,7 +5,10 @@ import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
   isRestrictedHost,
+  MAX_LIST_PAGE_BYTES,
+  namesNextPage,
   pinnedHttpRequestAnyAddress,
+  readAllPages,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
   type DnsLookupFn,
@@ -110,7 +113,12 @@ export class GitLabForgeService {
     return { url: new URL(safeBase), addresses: [] };
   }
 
-  private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
+  /** `readPage` picks what is needed out of a page of a list. Redaction looks at so many values only and drops the rest. */
+  private async request<T>(
+    path: string,
+    init?: { readonly method?: string; readonly body?: unknown },
+    readPage?: (json: unknown, headers: Headers) => T,
+  ): Promise<T> {
     const vaultHasToken = Boolean(this.options?.hasVaultKey?.('GITLAB_TOKEN'));
     const rawVaultToken = this.options?.vaultSecretResolver?.('GITLAB_TOKEN');
     const rawEnvToken = this.env['GITLAB_TOKEN'];
@@ -188,8 +196,8 @@ export class GitLabForgeService {
         await resp.body?.cancel().catch(() => {});
         throw new Error(`GitLab API failed: HTTP ${resp.status}`);
       }
-      const json = await readBoundedJsonStrict(resp, MAX_GL_RESPONSE_BYTES, 'GitLab response');
-      return redactValue(json, 'local', { secretValues: [token] }) as T;
+      const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_GL_RESPONSE_BYTES, 'GitLab response');
+      return redactValue(readPage ? readPage(json, resp.headers) : json, 'local', { secretValues: [token] }) as T;
     } catch (err) {
       throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [token]));
     }
@@ -200,15 +208,18 @@ export class GitLabForgeService {
     if (typeof state !== 'string' || !GITLAB_MR_STATES.has(state)) {
       throw new Error(`Invalid GitLab merge request state: "${redactLocalText(String(state))}"`);
     }
-    const rows = await this.request<unknown>(`/projects/${encoded}/merge_requests?state=${encodeURIComponent(state)}`);
-    return (Array.isArray(rows) ? rows.filter(isRecord) : []).map((r) => ({
-      iid: Number(r['iid'] ?? 0),
-      title: String(r['title'] ?? ''),
-      state: String(r['state'] ?? ''),
-      webUrl: String(r['web_url'] ?? ''),
-      sourceBranch: String(r['source_branch'] ?? ''),
-      targetBranch: String(r['target_branch'] ?? ''),
-    }));
+    const path = `/projects/${encoded}/merge_requests?state=${encodeURIComponent(state)}&per_page=100`;
+    return readAllPages((page) => this.request(page === 1 ? path : `${path}&page=${page}`, {}, (rows, headers) => ({
+      items: (Array.isArray(rows) ? rows.filter(isRecord) : []).map((r) => ({
+        iid: Number(r['iid'] ?? 0),
+        title: String(r['title'] ?? ''),
+        state: String(r['state'] ?? ''),
+        webUrl: String(r['web_url'] ?? ''),
+        sourceBranch: String(r['source_branch'] ?? ''),
+        targetBranch: String(r['target_branch'] ?? ''),
+      })),
+      more: namesNextPage(headers) || Boolean(headers.get('x-next-page')),
+    })), (mr) => mr.iid);
   }
 
   async createMergeRequest(input: {

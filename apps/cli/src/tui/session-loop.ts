@@ -179,7 +179,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const yoloModalAnimating =
       (tui.activeWorkspaceModal?.kind === 'autonomy' && tui.activeWorkspaceModal.selectedIndex === AUTONOMY_LEVELS.indexOf('yolo'))
       || (tui.activeWorkspaceModal?.kind === 'settings' && getCurrentAutonomyLevel(tui) === 'yolo');
-    const running = isTurnRunning(tui) || yoloModalAnimating;
+    // An agent can go on working after the turn that started it.
+    const running = isTurnRunning(tui) || tui.childSessionLanes.size > 0 || yoloModalAnimating;
     if (running && !tui.spinnerInterval && !tui.closed) {
       tui.spinnerInterval = setInterval(() => {
         tui.compositor.tickSpinner();

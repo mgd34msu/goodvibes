@@ -4,10 +4,14 @@ import {
   clampTerminalDimension,
   createEmptyCell,
   MAX_TERMINAL_DIMENSION,
+  mixHex,
   stringToLine,
   type Cell,
   type Line,
 } from './cell-grid.ts';
+import { DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS, type TuiThemeTokens } from './themes.ts';
+import type { ResultPart, ToolGroup } from './tool-words.ts';
+import { drawRowText, groupBeads, isGroupOpen, resultParts, selectionFill, timePart, type TextPart, type TreeRowText } from './tree-row.ts';
 import { getDisplayWidth, truncateDisplay } from './width.ts';
 
 /**
@@ -32,7 +36,8 @@ export interface LaneGlyphSet {
   readonly ok: string;
   readonly warn: string;
   readonly fail: string;
-  readonly wait: string;
+  /** The turning mark of a call that runs. */
+  readonly running: readonly string[];
   readonly cancel: string;
   readonly bg: string;
   readonly foldClosed: string;
@@ -46,21 +51,21 @@ export const LANE_GLYPHS: Readonly<Record<LaneGlyphMode, LaneGlyphSet>> = {
     vert: '│', horiz: '─', branch: '├', cross: '┼',
     spawnCorner: '╮', mergeCorner: '╯', openCorner: '╭', closeCorner: '╰',
     foldedLane: '◉', foldedTurn: '◆',
-    ok: '✓', warn: '!', fail: '✕', wait: '●', cancel: '○', bg: '▶',
+    ok: '✓', warn: '!', fail: '✕', running: ['◐', '◓', '◑', '◒'], cancel: '○', bg: '▶',
     foldClosed: '▸', foldOpen: '▾', focusBar: '┃', answerMark: '↳',
   },
   square: {
     vert: '│', horiz: '─', branch: '├', cross: '┼',
     spawnCorner: '┐', mergeCorner: '┘', openCorner: '┌', closeCorner: '└',
     foldedLane: '●', foldedTurn: '◆',
-    ok: '✓', warn: '!', fail: '✕', wait: '●', cancel: '○', bg: '▶',
+    ok: '✓', warn: '!', fail: '✕', running: ['◐', '◓', '◑', '◒'], cancel: '○', bg: '▶',
     foldClosed: '▸', foldOpen: '▾', focusBar: '┃', answerMark: '↳',
   },
   ascii: {
     vert: '|', horiz: '-', branch: '+', cross: '+',
     spawnCorner: '+', mergeCorner: '+', openCorner: '+', closeCorner: '\\',
     foldedLane: '@', foldedTurn: '#',
-    ok: '*', warn: '!', fail: 'x', wait: '?', cancel: '.', bg: '>',
+    ok: '*', warn: '!', fail: 'x', running: ['|', '/', '-', '\\'], cancel: '.', bg: '>',
     foldClosed: '>', foldOpen: 'v', focusBar: '|', answerMark: '->',
   },
 };
@@ -72,18 +77,27 @@ export const LANE_PALETTE: readonly string[] = [
 export type BeadStatus = 'running' | 'ok' | 'warn' | 'error' | 'cancelled' | 'bg';
 
 export type LaneEvent =
-  | { readonly kind: 'head'; readonly id: string; readonly label: string }
+  /** `startedAt` while the turn works: its row then shows the time so far. */
+  | { readonly kind: 'head'; readonly id: string; readonly label: string; readonly startedAt?: number | undefined }
   | { readonly kind: 'turn'; readonly id: string; readonly label: string; readonly folded?: boolean | undefined }
   | ({ readonly kind: 'row'; readonly id: string; readonly lane: string; readonly label: string } & ProseContent)
   | {
       readonly kind: 'bead';
       readonly id: string;
       readonly lane: string;
+      /** The tool in words, as said once the call ended ("Read"), and while it runs ("Reading"). */
       readonly tool: string;
+      readonly doing?: string | undefined;
       readonly arg?: string | undefined;
       readonly status: BeadStatus;
-      readonly summary?: string | undefined;
+      readonly result?: readonly ResultPart[] | undefined;
+      readonly startedAt?: number | undefined;
       readonly elapsedMs?: number | undefined;
+      /** Calls of one group that succeed one after another share a row, which adds up their counts. */
+      readonly group?: ToolGroup | undefined;
+      readonly count?: number | undefined;
+      /** The calls a shared row stands for. */
+      readonly members?: readonly string[] | undefined;
       readonly bodyLines?: readonly string[] | undefined;
       readonly diffSummary?: string | undefined;
       readonly isDiff?: boolean | undefined;
@@ -105,6 +119,8 @@ export type ProseEvent = Extract<LaneEvent, { kind: 'row' | 'answer' }>;
 export interface GutterCell {
   readonly role: 'vert' | 'horiz' | 'branch' | 'cross' | 'spawn' | 'merge' | 'open' | 'close' | 'bead' | 'folded' | 'turn' | 'space';
   readonly color: string;
+  /** The lane this piece of line belongs to. */
+  readonly lane?: string | undefined;
 }
 
 export type GutterRow = GutterCell[];
@@ -189,21 +205,21 @@ export function layoutLaneGraph(events: readonly LaneEvent[], palette: readonly 
     for (let s = 0; s < bySlot.length; s += 1) {
       const st = bySlot[s];
       if (st?.live && s * 2 < row.length) {
-        row[s * 2] = { role: 'vert', color: st.color };
+        row[s * 2] = { role: 'vert', color: st.color, lane: st.id };
       }
     }
   };
 
-  const drawBridge = (row: GutterRow, fromSlot: number, toSlot: number, color: string): void => {
+  const drawBridge = (row: GutterRow, fromSlot: number, toSlot: number, { color, id }: LaneState): void => {
     const lo = Math.min(fromSlot, toSlot);
     const hi = Math.max(fromSlot, toSlot);
     for (let col = lo * 2 + 1; col < hi * 2; col += 1) {
       if (col >= row.length) break;
       const existing = row[col]!;
       if (col % 2 === 0 && existing.role === 'vert') {
-        row[col] = { role: 'cross', color: existing.color };
+        row[col] = { ...existing, role: 'cross' };
       } else {
-        row[col] = { role: 'horiz', color };
+        row[col] = { role: 'horiz', color, lane: id };
       }
     }
   };
@@ -221,8 +237,8 @@ export function layoutLaneGraph(events: readonly LaneEvent[], palette: readonly 
     if (ev.kind === 'head') {
       const spine = openLane('spine', null, 0);
       fillLiveVerts(row);
-      row[spine.slot * 2] = { role: 'open', color: spine.color };
-      row[spine.slot * 2 + 1] = { role: 'horiz', color: spine.color };
+      row[spine.slot * 2] = { role: 'open', color: spine.color, lane: spine.id };
+      row[spine.slot * 2 + 1] = { role: 'horiz', color: spine.color, lane: spine.id };
       mark = spine.slot * 2;
     } else if (ev.kind === 'turn') {
       const spine = openLane('spine', null, 0);
@@ -236,7 +252,7 @@ export function layoutLaneGraph(events: readonly LaneEvent[], palette: readonly 
     } else if (ev.kind === 'bead') {
       const lane = lanes.get(ev.lane) ?? openLane(ev.lane, 'spine', 0);
       fillLiveVerts(row);
-      row[lane.slot * 2] = { role: 'bead', color: lane.color };
+      row[lane.slot * 2] = { role: 'bead', color: lane.color, lane: lane.id };
       mark = lane.slot * 2;
     } else if (ev.kind === 'folded') {
       const parent = lanes.get(ev.lane) ?? openLane(ev.lane, 'spine', 0);
@@ -251,9 +267,9 @@ export function layoutLaneGraph(events: readonly LaneEvent[], palette: readonly 
       const needed = (maxSlots + 1) * 2;
       while (row.length < needed) row.push({ role: 'space', color: '' });
       fillLiveVerts(row);
-      row[parent.slot * 2] = { role: 'branch', color: parent.color };
-      drawBridge(row, parent.slot, child.slot, child.color);
-      row[child.slot * 2] = { role: 'spawn', color: child.color };
+      row[parent.slot * 2] = { role: 'branch', color: parent.color, lane: parent.id };
+      drawBridge(row, parent.slot, child.slot, child);
+      row[child.slot * 2] = { role: 'spawn', color: child.color, lane: child.id };
       mark = child.slot * 2;
     } else if (ev.kind === 'merge') {
       const lane = lanes.get(ev.lane);
@@ -261,11 +277,11 @@ export function layoutLaneGraph(events: readonly LaneEvent[], palette: readonly 
       if (lane) {
         const anc = openAncestor(lane);
         if (anc) {
-          row[anc.slot * 2] = { role: 'branch', color: anc.color };
-          drawBridge(row, anc.slot, lane.slot, lane.color);
-          row[lane.slot * 2] = { role: 'merge', color: lane.color };
+          row[anc.slot * 2] = { role: 'branch', color: anc.color, lane: anc.id };
+          drawBridge(row, anc.slot, lane.slot, lane);
+          row[lane.slot * 2] = { role: 'merge', color: lane.color, lane: lane.id };
         } else {
-          row[lane.slot * 2] = { role: 'close', color: lane.color };
+          row[lane.slot * 2] = { role: 'close', color: lane.color, lane: lane.id };
         }
         lane.live = false;
         mark = lane.slot * 2;
@@ -273,8 +289,8 @@ export function layoutLaneGraph(events: readonly LaneEvent[], palette: readonly 
     } else if (ev.kind === 'answer') {
       const spine = lanes.get('spine') ?? openLane('spine', null, 0);
       fillLiveVerts(row);
-      row[spine.slot * 2] = { role: 'close', color: spine.color };
-      row[spine.slot * 2 + 1] = { role: 'horiz', color: spine.color };
+      row[spine.slot * 2] = { role: 'close', color: spine.color, lane: spine.id };
+      row[spine.slot * 2 + 1] = { role: 'horiz', color: spine.color, lane: spine.id };
       spine.live = false;
       mark = spine.slot * 2;
     }
@@ -316,6 +332,19 @@ export interface PaintedWorkTreeBlock {
   readonly folded?: boolean | undefined;
   readonly agentId?: string | undefined;
   readonly processId?: string | undefined;
+  /** The turn or agent this row is part of; `←` on a closed row folds that. */
+  readonly ownerId?: string | undefined;
+  /** The calls a shared row stands for, and whether they are listed under it. */
+  readonly members?: readonly string[] | undefined;
+  readonly open?: boolean | undefined;
+  /** It failed, or a command it ran did. */
+  readonly problem?: boolean | undefined;
+}
+
+/** A row that changes while nothing new arrives: a running call's mark and time. */
+export interface LiveTreeRow {
+  readonly row: number;
+  readonly draw: (now: number) => Line;
 }
 
 export interface PaintWorkTreeOptions {
@@ -328,6 +357,8 @@ export interface PaintWorkTreeOptions {
   readonly focusedId?: string | undefined;
   readonly glyphMode?: LaneGlyphMode | undefined;
   readonly isLight?: boolean | undefined;
+  readonly tokens?: TuiThemeTokens | undefined;
+  readonly now?: number | undefined;
   /** Transcript rows (`GUTTER_X` chrome columns, then text) for a prose event, wrapped to `width`. */
   readonly renderProse?: ((ev: ProseEvent, width: number) => readonly Line[]) | undefined;
 }
@@ -335,9 +366,13 @@ export interface PaintWorkTreeOptions {
 export interface PaintedWorkTree {
   readonly lines: readonly Line[];
   readonly blocks: readonly PaintedWorkTreeBlock[];
+  readonly live?: readonly LiveTreeRow[] | undefined;
 }
 
-function glyphForGutterCell(gc: GutterCell, glyphs: LaneGlyphSet, beadStatus?: BeadStatus): string {
+/** How long the running mark stays in each position. */
+const RUNNING_FRAME_MS = 200;
+
+function glyphForGutterCell(gc: GutterCell, glyphs: LaneGlyphSet, beadStatus: BeadStatus | undefined, now: number): string {
   switch (gc.role) {
     case 'vert': return glyphs.vert;
     case 'horiz': return glyphs.horiz;
@@ -354,31 +389,43 @@ function glyphForGutterCell(gc: GutterCell, glyphs: LaneGlyphSet, beadStatus?: B
       if (beadStatus === 'warn') return glyphs.warn;
       if (beadStatus === 'cancelled') return glyphs.cancel;
       if (beadStatus === 'bg') return glyphs.bg;
-      if (beadStatus === 'running') return glyphs.wait;
+      if (beadStatus === 'running') return glyphs.running[Math.floor(now / RUNNING_FRAME_MS) % glyphs.running.length]!;
       return glyphs.ok;
     default: return ' ';
   }
 }
 
 /** A finished call's mark says how it went; a running one keeps its lane's color. */
-const BEAD_COLORS: Partial<Record<BeadStatus, string>> = {
-  ok: '#7ee787',
-  warn: '#e3b341',
-  error: '#ff7b72',
-  cancelled: '#8b949e',
-};
+function beadColor(status: BeadStatus, tokens: TuiThemeTokens): string | undefined {
+  switch (status) {
+    case 'ok': return tokens.success;
+    case 'warn': return tokens.warning;
+    case 'error': return tokens.error;
+    case 'cancelled': return tokens.textFaint;
+    default: return undefined;
+  }
+}
+
+/** What every row's lane columns are drawn with. */
+interface GutterLook {
+  readonly glyphs: LaneGlyphSet;
+  readonly tokens: TuiThemeTokens;
+  /** The selected row's agent and the agents it came from; their lines stand out. */
+  readonly litLanes: ReadonlySet<string>;
+}
 
 function buildGutterCells(
   gutterRow: GutterRow,
-  glyphs: LaneGlyphSet,
+  { glyphs, tokens, litLanes }: GutterLook,
   focused: boolean,
   beadStatus?: BeadStatus,
+  now = 0,
 ): Cell[] {
   const out: Cell[] = [];
   // Col 0..2: focus bar at col 0, 2 spaces padding
   out.push({
     char: focused ? glyphs.focusBar : ' ',
-    fg: focused ? '#58a6ff' : '',
+    fg: focused ? tokens.brand : '',
     bg: '',
     bold: focused,
     dim: false,
@@ -391,11 +438,13 @@ function buildGutterCells(
   out.push({ ...createEmptyCell(), chrome: true });
 
   for (const gc of gutterRow) {
+    const lit = gc.lane !== undefined && litLanes.has(gc.lane);
     out.push({
-      char: glyphForGutterCell(gc, glyphs, beadStatus),
-      fg: (gc.role === 'bead' && beadStatus ? BEAD_COLORS[beadStatus] : undefined) ?? gc.color,
+      char: glyphForGutterCell(gc, glyphs, beadStatus, now),
+      fg: (gc.role === 'bead' && beadStatus ? beadColor(beadStatus, tokens) : undefined)
+        ?? (lit ? mixHex(gc.color, tokens.text, 0.45) : gc.color),
       bg: '',
-      bold: gc.role === 'bead' || gc.role === 'folded' || gc.role === 'turn',
+      bold: lit || gc.role === 'bead' || gc.role === 'folded' || gc.role === 'turn',
       dim: false,
       underline: false,
       italic: false,
@@ -419,7 +468,8 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
   const bodyBg = options.isLight ? '#f6f8fa' : '#161b22';
 
   // Filter out child rows belonging to folded turns or folded spawned lanes BEFORE laying out the graph
-  const visibleEvents: LaneEvent[] = [];
+  const tokens = options.tokens ?? (options.isLight ? DEFAULT_LIGHT_TOKENS : DEFAULT_DARK_TOKENS);
+  const kept: LaneEvent[] = [];
   const hiddenCountsByHeader = new Map<string, number>();
   let activeFoldedTurnId: string | null = null;
   // Folding a whole turn hides its work, never its answer.
@@ -430,7 +480,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       activeFoldedTurnId = null;
       const isTurnFolded = foldedIds.has(ev.id) || (ev.kind === 'turn' && Boolean(ev.folded) && !options.unfoldedIds?.has(ev.id));
       keepAnswer = ev.kind === 'head';
-      visibleEvents.push(ev.kind === 'head' && isTurnFolded ? { kind: 'turn', id: ev.id, label: ev.label, folded: true } : ev);
+      kept.push(ev.kind === 'head' && isTurnFolded ? { kind: 'turn', id: ev.id, label: ev.label, folded: true } : ev);
       if (isTurnFolded) {
         activeFoldedTurnId = ev.id;
         hiddenCountsByHeader.set(ev.id, 0);
@@ -438,7 +488,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       continue;
     }
     if (activeFoldedTurnId !== null && keepAnswer && ev.kind === 'answer') {
-      visibleEvents.push(ev);
+      kept.push(ev);
       continue;
     }
     if (activeFoldedTurnId !== null) {
@@ -453,7 +503,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
         continue;
       }
       if (foldedIds.has(ev.id)) {
-        visibleEvents.push({
+        kept.push({
           kind: 'folded',
           id: ev.id,
           lane: ev.parent,
@@ -465,7 +515,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
         foldedLanes.set(ev.lane, ev.id);
         hiddenCountsByHeader.set(ev.id, 0);
       } else {
-        visibleEvents.push(ev);
+        kept.push(ev);
       }
       continue;
     }
@@ -480,14 +530,36 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       if (ev.kind === 'merge') foldedLanes.delete(ev.lane);
       continue;
     }
-    visibleEvents.push(ev);
+    kept.push(ev);
   }
+  const visibleEvents = groupBeads(kept, expandedIds);
 
-  const layout = layoutLaneGraph(visibleEvents);
+  const layout = layoutLaneGraph(visibleEvents, [tokens.primary, tokens.secondary, tokens.info, ...LANE_PALETTE.slice(3)]);
   const textCol = GUTTER_X + layout.gutterWidth;
   const textWidth = Math.max(8, width - textCol - 2);
   const lines: Line[] = [];
   const blocks: PaintedWorkTreeBlock[] = [];
+  const live: LiveTreeRow[] = [];
+
+  // Where each agent started, and which rows are the selected one's.
+  const spawns = new Map<string, { readonly id: string; readonly parent: string }>();
+  let headId: string | undefined;
+  for (const ev of visibleEvents) {
+    if (ev.kind === 'spawn') spawns.set(ev.lane, { id: ev.id, parent: ev.parent });
+    if (ev.kind === 'head' || ev.kind === 'turn') headId = ev.id;
+  }
+  const isSelected = (ev: LaneEvent): boolean => options.focusedId !== undefined && (
+    ev.id === options.focusedId
+    || (ev.kind === 'bead' && !isGroupOpen(ev, expandedIds) && Boolean(ev.members?.includes(options.focusedId)))
+  );
+  const litLanes = new Set<string>();
+  const selected = visibleEvents.find(isSelected);
+  let litLane = selected?.kind === 'bead' || selected?.kind === 'spawn' ? selected.lane : undefined;
+  while (litLane !== undefined && spawns.has(litLane) && !litLanes.has(litLane)) {
+    litLanes.add(litLane);
+    litLane = spawns.get(litLane)!.parent;
+  }
+  const look: GutterLook = { glyphs, tokens, litLanes };
 
   const finalizeRow = (row: Line): Line => {
     if (row.length > width) {
@@ -501,7 +573,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
   };
 
   const pushSpacer = (gutter: GutterRow): void => {
-    lines.push(finalizeRow(buildGutterCells(gutter, glyphs, false)));
+    lines.push(finalizeRow(buildGutterCells(gutter, look, false)));
   };
   let spaced = true;
 
@@ -515,7 +587,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       if (rows.every((row) => row.every((cell) => cell.char.trim() === ''))) continue;
       if (!spaced) pushSpacer(layout.cont[i - 1]!);
       rows.forEach((row, r) => {
-        const cells = [...buildGutterCells(r === 0 ? gRow : cRow, glyphs, false), ...row.slice(GUTTER_X)];
+        const cells = [...buildGutterCells(r === 0 ? gRow : cRow, look, false), ...row.slice(GUTTER_X)];
         // Copying joins wrapped rows by what the first cell says.
         const { wrapJoin, verbatim, copyAs } = row[0]!;
         cells[0] = {
@@ -531,83 +603,104 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       continue;
     }
     spaced = false;
-    const isFocused = options.focusedId === ev.id;
-    const isExpanded = expandedIds.has(ev.id);
+    const isFocused = isSelected(ev);
+    const isExpanded = ev.kind === 'bead' ? isGroupOpen(ev, expandedIds) : expandedIds.has(ev.id);
     const isFolded = foldedIds.has(ev.id) || (ev.kind === 'turn' && Boolean(ev.folded) && !options.unfoldedIds?.has(ev.id));
     const hiddenCount = hiddenCountsByHeader.get(ev.id) ?? 0;
     const startRow = lines.length;
 
     const beadStatus = ev.kind === 'bead' ? ev.status : undefined;
-    const prefix = buildGutterCells(gRow, glyphs, isFocused, beadStatus);
 
-    let titleText = '';
-    let rightText = '';
     let blockKind: 'turn' | 'lane' | 'bead' | undefined;
     let rawContent = '';
     let agentId: string | undefined;
     let processId: string | undefined;
+    let left: readonly TextPart[];
+    let result: readonly TextPart[] | undefined;
+    let time: ((now: number) => TextPart) | undefined;
+    let enter: string | undefined;
+    const hidden: readonly TextPart[] | undefined = isFolded && hiddenCount > 0
+      ? [{ text: `${hiddenCount} hidden`, fg: tokens.textFaint }] : undefined;
 
     if (ev.kind === 'head' || ev.kind === 'turn') {
       blockKind = 'turn';
-      const foldMark = `${ev.kind === 'head' ? glyphs.foldedTurn : isFolded ? glyphs.foldClosed : glyphs.foldOpen} `;
-      const safeLabel = sanitizeDisplayText(ev.label);
-      titleText = `${foldMark}${safeLabel}`;
-      if (isFolded && hiddenCount > 0) rightText = `${hiddenCount} hidden`;
-      rawContent = safeLabel;
+      const mark = ev.kind === 'head' ? glyphs.foldedTurn : isFolded ? glyphs.foldClosed : glyphs.foldOpen;
+      const label = sanitizeDisplayText(ev.label);
+      const cut = label.includes(' · ') ? label.indexOf(' · ') : label.length;
+      left = [
+        { text: `${mark} `, fg: tokens.brand, bold: true, chrome: true },
+        { text: label.slice(0, cut), fg: tokens.text },
+        { text: label.slice(cut), fg: tokens.textFaint },
+      ];
+      if (ev.kind === 'head' && ev.startedAt !== undefined) {
+        const { startedAt } = ev;
+        time = (now) => timePart(now - startedAt, tokens.textFaint);
+      }
+      result = hidden;
+      enter = isFolded ? 'unfold' : 'fold';
+      rawContent = label;
     } else if (ev.kind === 'spawn' || ev.kind === 'folded') {
       blockKind = 'lane';
       agentId = ev.agentId;
-      const safeLabel = sanitizeDisplayText(ev.label);
-      const remoteBadge = ev.hostNodeId ? ` [@${sanitizeDisplayText(ev.hostNodeId)}]` : '';
-      titleText = `${isFolded || ev.kind === 'folded' ? glyphs.foldClosed : glyphs.foldOpen} ${safeLabel}${remoteBadge}`;
-      if (isFolded && hiddenCount > 0) rightText = `${hiddenCount} hidden`;
-      rawContent = `${safeLabel}${remoteBadge}`;
+      const label = `${sanitizeDisplayText(ev.label)}${ev.hostNodeId ? ` [@${sanitizeDisplayText(ev.hostNodeId)}]` : ''}`;
+      const lane = ev.kind === 'spawn' ? ev.lane : ev.child;
+      left = [
+        { text: `${isFolded || ev.kind === 'folded' ? glyphs.foldClosed : glyphs.foldOpen} `, fg: tokens.textFaint, chrome: true },
+        { text: label, fg: layout.laneColors.get(lane) ?? tokens.text, bold: true },
+      ];
+      result = hidden;
+      enter = agentId ? 'open' : isFolded ? 'unfold' : 'fold';
+      rawContent = label;
     } else if (ev.kind === 'bead') {
       blockKind = 'bead';
       processId = ev.processId;
-      const hasBody = (ev.bodyLines?.length ?? 0) > 0;
-      const foldMark = hasBody ? `${isExpanded ? glyphs.foldOpen : glyphs.foldClosed} ` : '  ';
-      const safeTool = sanitizeDisplayText(ev.tool);
-      const safeArg = ev.arg ? sanitizeDisplayText(ev.arg) : '';
-      titleText = `${foldMark}${safeTool}${safeArg ? ` ${safeArg}` : ''}`;
-      const bits: string[] = [];
-      if (ev.summary) bits.push(sanitizeDisplayText(ev.summary));
-      if (ev.elapsedMs !== undefined) bits.push(`${ev.elapsedMs}ms`);
-      rightText = bits.join('  ');
-      rawContent = [titleText.trim(), ...(ev.bodyLines ?? []).map((l) => stripAllAnsi(l))].join('\n');
+      const opens = (ev.bodyLines?.length ?? 0) > 0 || ev.members !== undefined;
+      const running = ev.status === 'running';
+      const name = sanitizeDisplayText(running ? ev.doing ?? ev.tool : ev.tool);
+      const arg = ev.arg ? sanitizeDisplayText(ev.arg) : '';
+      left = [
+        { text: opens ? `${isExpanded ? glyphs.foldOpen : glyphs.foldClosed} ` : '  ', fg: tokens.textFaint, chrome: true },
+        { text: arg ? `${name} ` : name, fg: running || isFocused || !arg ? tokens.text : tokens.textMuted, bold: running },
+        { text: arg, fg: tokens.text, bold: isFocused },
+      ];
+      result = resultParts(ev.result ?? [], tokens);
+      if (ev.elapsedMs !== undefined) {
+        const { elapsedMs } = ev;
+        time = () => timePart(elapsedMs, tokens.textFaint);
+      } else if (running && ev.startedAt !== undefined) {
+        const { startedAt } = ev;
+        time = (now) => timePart(now - startedAt, layout.laneColors.get(ev.lane) ?? tokens.text);
+      }
+      enter = processId ? 'open' : opens ? (isExpanded ? 'close' : 'open') : undefined;
+      rawContent = [`${name}${arg ? ` ${arg}` : ''}`, ...(ev.bodyLines ?? []).map((l) => stripAllAnsi(l))].join('\n');
     } else if (ev.kind === 'merge') {
-      titleText = sanitizeDisplayText(ev.label ?? `merged ${ev.lane}`);
-      rawContent = titleText;
+      left = [{ text: ev.label ?? `merged ${ev.lane}`, fg: tokens.textFaint }];
     } else if (ev.kind === 'answer') {
-      const safeLabel = sanitizeDisplayText(ev.label);
-      titleText = `${glyphs.answerMark} ${safeLabel}`;
-      rawContent = safeLabel;
+      left = [{ text: `${glyphs.answerMark} ${sanitizeDisplayText(ev.label)}`, fg: tokens.text }];
     } else {
-      titleText = sanitizeDisplayText(ev.label);
-      rawContent = titleText;
+      left = [{ text: ev.label, fg: tokens.text }];
     }
 
-    const rightWidth = getDisplayWidth(rightText);
-    const leftMax = rightText ? Math.max(8, textWidth - rightWidth - 2) : textWidth;
-    const leftTrimmed = truncateDisplay(titleText, leftMax);
-    const gap = rightText ? Math.max(1, textWidth - getDisplayWidth(leftTrimmed) - rightWidth) : 0;
-    const contentLine = stringToLine(
-      `${leftTrimmed}${rightText ? `${' '.repeat(gap)}\x1b[38;5;244m${rightText}\x1b[0m` : ''}`,
-      { width: textWidth },
-    );
-    lines.push(finalizeRow([...prefix, ...contentLine]));
+    const draw = (now: number): Line => {
+      const prefix = buildGutterCells(gRow, look, isFocused, beadStatus, now);
+      if (isFocused) prefix[prefix.length - 1] = { ...prefix.at(-1)!, bg: selectionFill(tokens, 0) };
+      const row: TreeRowText = { left, result, time: time?.(now), enter };
+      return finalizeRow([...prefix, ...drawRowText(row, Math.max(1, width - textCol), tokens, isFocused)]);
+    };
+    if (beadStatus === 'running' || (ev.kind === 'head' && ev.startedAt !== undefined)) live.push({ row: lines.length, draw });
+    lines.push(draw(options.now ?? 0));
 
     // Opened bead body inset panel
     if (ev.kind === 'bead' && isExpanded && ev.bodyLines && ev.bodyLines.length > 0) {
       const cap = options.uncappedIds?.has(ev.id) ? ev.bodyLines.length : (ev.isDiff ? DIFF_CAP : BODY_CAP);
       if (ev.diffSummary) {
-        const contPrefix = buildGutterCells(cRow, glyphs, isFocused);
+        const contPrefix = buildGutterCells(cRow, look, isFocused);
         const chip = stringToLine(`  \x1b[38;5;44m${truncateDisplay(sanitizeDisplayText(ev.diffSummary), Math.max(4, textWidth - 4))}\x1b[0m`, { width: textWidth, chrome: true });
         lines.push(finalizeRow([...contPrefix, ...chip]));
       }
       const visible = ev.bodyLines.slice(0, cap);
       for (const bLine of visible) {
-        const contPrefix = buildGutterCells(cRow, glyphs, isFocused);
+        const contPrefix = buildGutterCells(cRow, look, isFocused);
         const insetCells = stringToLine('  ', { width: 2, chrome: true });
         const safeBody = stripAllAnsi(bLine).replace(/[\r\n]+/g, ' ');
         const bodyCells = stringToLine(
@@ -624,13 +717,15 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       }
       if (ev.bodyLines.length > visible.length) {
         const remaining = ev.bodyLines.length - visible.length;
-        const contPrefix = buildGutterCells(cRow, glyphs, isFocused);
+        const contPrefix = buildGutterCells(cRow, look, isFocused);
         const moreCells = stringToLine(`  \x1b[38;5;244m… ${remaining} more (press → to expand all)\x1b[0m`, { width: textWidth, chrome: true });
         lines.push(finalizeRow([...contPrefix, ...moreCells]));
       }
     }
 
     if (blockKind) {
+      const ownLane = ev.kind === 'bead' || ev.kind === 'folded' ? ev.lane : ev.kind === 'spawn' ? ev.parent : undefined;
+      const ownerId = ownLane !== undefined ? spawns.get(ownLane)?.id ?? headId : undefined;
       blocks.push({
         id: ev.id,
         kind: blockKind,
@@ -640,11 +735,15 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
         ...(isFolded ? { folded: true } : {}),
         ...(agentId ? { agentId } : {}),
         ...(processId ? { processId } : {}),
+        ...(ownerId ? { ownerId } : {}),
+        ...(ev.kind === 'bead' && ev.members ? { members: ev.members } : {}),
+        ...(ev.kind === 'bead' && isExpanded && enter ? { open: true } : {}),
+        ...(beadStatus === 'error' || beadStatus === 'warn' ? { problem: true } : {}),
       });
     }
   }
 
-  return { lines, blocks };
+  return { lines, blocks, live };
 }
 
 export interface WorkTreeKeyAction {
@@ -661,8 +760,8 @@ export interface WorkTreeKeyAction {
 
 /**
  * Keyboard focus & fold controller for the Work Tree (`Alt+Up` enters focus; `Up/Down` navigates;
- * `Left/Right` folds/expands/uncaps; `Enter` activates/toggles; `y` copies; `s` saves; `b` bookmarks;
- * `Esc` leaves focus; typing any other key leaves focus and passes through to the composer).
+ * `Left/Right` folds/expands/uncaps; `Enter` activates/toggles; `n` goes to the next problem; `y` copies;
+ * `s` saves; `b` bookmarks; `Esc` leaves focus; typing any other key leaves focus and passes through to the composer).
  */
 export class WorkTreeFocusController {
   private focusedId: string | undefined;
@@ -731,6 +830,29 @@ export class WorkTreeFocusController {
     return true;
   }
 
+  /** Select one row; it is the only one selected. */
+  select(id: string): void {
+    if (this.focusedId === id) return;
+    this.focusedId = id;
+    this.revision += 1;
+  }
+
+  /** The selected row. A read that has since joined others on one row is found there. */
+  findFocused(blocks: readonly PaintedWorkTreeBlock[]): PaintedWorkTreeBlock | undefined {
+    const id = this.focusedId;
+    if (id === undefined) return undefined;
+    return blocks.find((b) => b.id === id) ?? blocks.find((b) => b.members?.includes(id));
+  }
+
+  private close(block: PaintedWorkTreeBlock): void {
+    for (const id of [block.id, ...(block.members ?? [])]) {
+      this.expanded.delete(id);
+      this.uncapped.delete(id);
+    }
+    this.focusedId = block.id;
+    this.revision += 1;
+  }
+
   leaveFocus(): void {
     if (this.focusedId !== undefined) {
       this.focusedId = undefined;
@@ -765,8 +887,8 @@ export class WorkTreeFocusController {
       return key.name === 'escape' ? { handled: true } : { handled: false, passThrough: true };
     }
 
-    const idx = blocks.findIndex((b) => b.id === this.focusedId);
-    const current = idx >= 0 ? blocks[idx] : undefined;
+    const current = this.findFocused(blocks);
+    const idx = current ? blocks.indexOf(current) : -1;
 
     if (key.name === 'escape') {
       this.leaveFocus();
@@ -785,16 +907,27 @@ export class WorkTreeFocusController {
       return { handled: true, scrollToRow: next.startRow };
     }
     if (key.name === 'left' && current) {
-      if (current.kind === 'turn' || current.kind === 'lane') {
+      if ((current.kind === 'turn' || current.kind === 'lane') && !current.folded) {
         this.setFolded(current.id, true);
       } else if (this.uncapped.has(current.id)) {
         this.uncapped.delete(current.id);
         this.revision += 1;
-      } else {
-        this.expanded.delete(current.id);
-        this.revision += 1;
+      } else if (current.open) {
+        this.close(current);
+      } else if (current.ownerId !== undefined) {
+        // Nothing left to close here, so fold what this row is part of.
+        this.setFolded(current.ownerId, true);
+        this.focusedId = current.ownerId;
+        const owner = blocks.find((b) => b.id === current.ownerId);
+        return { handled: true, ...(owner ? { scrollToRow: owner.startRow } : {}) };
       }
       return { handled: true };
+    }
+    if (key.name === 'n' && !key.ctrl && !key.alt) {
+      const next = [...blocks.slice(idx + 1), ...blocks.slice(0, idx + 1)].find((b) => b.problem);
+      if (!next) return { handled: true, statusNotice: 'Nothing failed here' };
+      this.select(next.id);
+      return { handled: true, scrollToRow: next.startRow };
     }
     if (key.name === 'right' && current) {
       if (current.kind === 'turn' || current.kind === 'lane') {
@@ -814,10 +947,8 @@ export class WorkTreeFocusController {
       if (current.kind === 'turn' || current.kind === 'lane') {
         const currentlyFolded = current.folded ?? this.folded.has(current.id);
         this.setFolded(current.id, !currentlyFolded);
-      } else if (this.expanded.has(current.id)) {
-        this.expanded.delete(current.id);
-        this.uncapped.delete(current.id);
-        this.revision += 1;
+      } else if (current.open || this.expanded.has(current.id)) {
+        this.close(current);
       } else {
         this.expanded.add(current.id);
         this.revision += 1;

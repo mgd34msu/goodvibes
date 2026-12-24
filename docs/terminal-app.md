@@ -21,7 +21,8 @@ goodvibes --standalone       # Isolated ephemeral in-process daemon (no shared s
 
 - **Header**: Single gradient status row showing version, session title, active host, and live daemon connection state.
 - **Bottom-Aligned Transcript**: User prompts render in a tinted accent card; assistant replies stream live with syntax-highlighted code blocks, Mermaid diagrams, inline images, and optional token usage (`display.showUsage`).
-- **On-Demand Work Tree**: Plain chat turns keep the transcript clean with zero duplicate summary boxes. When a turn uses tools or spawns subagents, it is drawn as one connected Work Tree in its place in the transcript: a header with the model, tool count and time, the calls and what the assistant wrote between them along a single line, a branch for each subagent, and the answer closing it. It scrolls with the conversation, and its foldable beads can be focused with `Alt+Up`.
+- **On-Demand Work Tree**: Plain chat turns keep the transcript clean with zero duplicate summary boxes. When a turn uses tools or spawns subagents, it is drawn as one connected Work Tree in its place in the transcript: a header with the model, tool count and time, the calls and what the assistant wrote between them along a single line, a branch for each subagent, and the answer closing it. Each call shows what it did, its result and its time in columns; a running call has a turning circle and a live time, and reads or searches that succeed one after another share a row (`Read 6 files`), while anything that failed keeps its own. It scrolls with the conversation. Click a row or press `Alt+Up` to select it, and click it again or press `Enter` to open it.
+- **Tables**: Drawn as boxes up to the full width of the terminal, with long text wrapped inside its cells. When a table has more columns than fit, the last column says how many are missing (`+3`). Copying a selection leaves out borders and copies each table row once, with every column.
 - **Borderless Composer & Status Footer**: Multi-line input box with `@file` completion, text and image paste (`Ctrl+V`), bracketed paste folding, Autonomy Slider pill (`Shift+Tab`), context usage indicator, active model, and Command Palette hint (`Ctrl+K`).
 
 ---
@@ -75,7 +76,7 @@ Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json` with conflict 
 | `Ctrl+R` | Reverse history search |
 | `Ctrl+F` | Search transcript |
 | `F2` or `Ctrl+O` | Toggle Agent / Fleet cockpit pane |
-| `Alt+Up` | Focus Work Tree beads (`↑/↓` move, `←/→/Enter` fold, `y` copy, `s` save, `b` bookmark, `Esc` exit) |
+| `Alt+Up` or click | Select a Work Tree row (`↑/↓` move, `Enter` or a second click opens, `←/→` fold and unfold, `n` next problem, `y` copy, `s` save, `b` bookmark, `Esc` back) |
 | `Alt+E` or `Ctrl+G E` | Open composer draft in `$VISUAL` / `$EDITOR` |
 | `Shift+Enter` or `Ctrl+J` | Insert newline in composer |
 | `Ctrl+V`, `Ctrl+Shift+V` or `Shift+Insert` | Paste text or an image (native sessions send images with the message; Linux needs `wl-clipboard` or `xclip`; over SSH use your terminal's own paste, text only) |

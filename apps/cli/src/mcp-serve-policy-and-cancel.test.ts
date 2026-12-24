@@ -767,7 +767,7 @@ describe('mcp serve policy and cancel', () => {
     // The single bead must be completed (`*` or `✓` + `48ms`), NOT stuck running (`o` without elapsedMs)
     const beadLine = renderedText.split('\n').find((l) => l.includes('child-task-r8')) ?? '';
     expect(beadLine).toMatch(/[*✓]/);
-    expect(beadLine).toContain('exec');
+    expect(beadLine).toContain('Ran');
     expect(beadLine).toContain('48ms');
 
     // 5. Child termination clears child lane cleanly and emits merge

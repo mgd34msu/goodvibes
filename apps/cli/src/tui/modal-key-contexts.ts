@@ -357,9 +357,9 @@ export function buildTuiShortcutSections(kb?: KeybindingsManager): readonly Gene
     {
       title: 'Work Tree & Approvals',
       items: [
-        [kWorkTree, 'Focus git-graph Work Tree'],
-        ['← / → / Enter', 'Fold / expand tool bead'],
-        ['y / s / b', 'Copy / save / bookmark'],
+        [kWorkTree, 'Select a Work Tree row'],
+        ['← / → / Enter', 'Fold / open the row'],
+        ['n · y / s / b', 'Next problem · copy / save / mark'],
         [`y/a/w/n / ${kApprovalDetail}`, 'Approve/deny / details'],
         ['Shift+Arrows', 'Keyboard text selection'],
         ['PgUp / PgDn', 'Scroll transcript history'],
@@ -422,7 +422,7 @@ export function buildTuiShortcutsHelpLines(kb?: KeybindingsManager): readonly st
     pad(kSearch, 'In-transcript search (Enter next · Esc close)'),
     pad(kMode, 'Cycle autonomy / permission level (2-step confirm for YOLO!)'),
     pad(kFleet, 'Toggle Agent / Autonomy & Fleet cockpit'),
-    pad(kWorkTree, 'Focus Work Tree beads (arrows/Enter/y copy/b bookmark/Esc)'),
+    pad(kWorkTree, 'Select a Work Tree row, or click it (arrows/Enter open/n next problem/y copy/b bookmark/Esc)'),
     pad('Mouse drag', 'Select transcript text (strips chrome & auto-copies)'),
     pad(`${lp} <key>`, `Leader chords (${lp} ${kEditor}=$EDITOR · ${lp} ${kModels}=Models · ${lp} ${kDiff}=Diff · ${lp} ${kContext}=Context · ${lp} ${kBookmarks}=Bookmarks · ${lp} ${kMcp}=MCP · ${lp} ${kSetup}=Setup)`),
     pad(`${kModalDel} / Del`, 'Remove / delete focused item in MCP, Bookmarks, Permissions, or Inspector modals'),

@@ -61,15 +61,18 @@ import {
   hydrateSessionTranscript,
   isSessionScopedWorkspaceModal,
   isTurnRunning,
+  lastVisibleTreeRow,
   persistSessionFolds,
-  replaceInlineDataImages,
+  readableBead,
   resetMidStreamBuffers,
   scrollToTreeRow,
   transcriptTrees,
+  treeBlockAt,
   type TuiSessionActions,
   type TuiSessionState,
 } from './tui-state.ts';
-import { appendTreeProse, putTreeEvent, toolBead, type TurnTree } from './turn-tree.ts';
+import { appendTreeProse, cancelRunningBeads, putTreeEvent, type TurnTree } from './turn-tree.ts';
+import type { PaintedWorkTreeBlock, WorkTreeKeyAction } from './work-tree.ts';
 
 const APPROVAL_KEY_GRACE_MS = 600;
 const APPROVAL_SCOPE_CONFIRM_MS = 5_000;
@@ -105,6 +108,60 @@ async function pasteFromClipboard(tui: TuiSessionState, actions: TuiSessionActio
     tui.composer.insertImage(content.mimeType, content.bytes);
   }
   actions.renderNow();
+}
+
+const TREE_KEYS_HINT = 'Row selected · ↑↓ move · ←→ fold · n next problem · s save · b bookmark · esc back';
+
+/** Carry out what a key or click on the selected row asks for. False when it is not for the row at all. */
+function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action: WorkTreeKeyAction): boolean {
+  const named = (blk: PaintedWorkTreeBlock): string => `"${blk.rawContent.split('\n')[0] ?? ''}"`;
+  if (action.bookmarkBlock) {
+    const blk = action.bookmarkBlock;
+    const res = tui.bookmarks.toggle(blk.id, blk.rawContent.split('\n')[0] ?? blk.id);
+    if (res.bookmarked) tui.bookmarks.saveToFile(blk.rawContent, 'txt', blk.id);
+    actions.setTransientStatus(res.bookmarked ? `Bookmarked ${named(blk)}` : `Removed bookmark ${named(blk)}`);
+  } else if (action.saveBlock) {
+    const outPath = tui.bookmarks.saveToFile(action.saveBlock.rawContent, 'txt');
+    actions.setTransientStatus(`Saved ${named(action.saveBlock)} to ${outPath}`);
+  } else if (action.copyBlock) {
+    const blk = action.copyBlock;
+    void copyToClipboard(blk.rawContent, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
+      .then((outcome) => actions.setTransientStatus(formatCopyReceipt(outcome, named(blk))))
+      .catch(() => actions.setTransientStatus(`Could not copy ${named(blk)}`));
+  } else if (action.openAgentId) {
+    tui.fleetPaneOpen = true;
+    actions.setTransientStatus(`Opened Fleet cockpit for agent "${action.openAgentId}"`);
+  } else if (action.openProcessId) {
+    actions.setTransientStatus(`Background process "${action.openProcessId}"`);
+  } else {
+    if (action.scrollToRow !== undefined) scrollToTreeRow(tui, action.scrollToRow);
+    if (!action.handled) return false;
+    persistSessionFolds(tui, tui.activeSessionId);
+    if (action.statusNotice) actions.setTransientStatus(action.statusNotice);
+    else if (tui.workTreeFocus.isFocused()) actions.setTransientStatus(TREE_KEYS_HINT);
+  }
+  actions.renderNow();
+  return true;
+}
+
+/** The first click on a row selects it and a click on the selected row opens it, as Enter does. */
+function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyRow: number): void {
+  const blocks = tui.cachedWorkTree.blocks;
+  const block = treeBlockAt(tui, historyRow);
+  const pressed = tui.pressedTreeRow;
+  tui.pressedTreeRow = undefined;
+  // The transcript can move between pressing and letting go.
+  if (block?.id !== pressed) return;
+  if (!block) {
+    tui.workTreeFocus.leaveFocus();
+  } else if (tui.workTreeFocus.findFocused(blocks)?.id === block.id) {
+    // What an opened row shows can be clicked without closing it.
+    const line = tui.compositor.getLastFrame()?.historyLines[historyRow];
+    if (line === tui.cachedWorkTree.lines[block.startRow]) runTreeAction(tui, actions, tui.workTreeFocus.handleKey({ name: 'return' }, blocks));
+  } else {
+    tui.workTreeFocus.select(block.id);
+    actions.setTransientStatus(TREE_KEYS_HINT);
+  }
 }
 
 export function handleTerminalEvent(
@@ -644,12 +701,14 @@ export function handleTerminalEvent(
     if (ev.kind === 'mouse_down' && ev.button === 0) {
       tui.kbSelCursor = null;
       tui.selection.startDrag(clampedCol, histRow);
+      tui.pressedTreeRow = treeBlockAt(tui, histRow)?.id;
       actions.renderNow();
     } else if (ev.kind === 'mouse_drag' && ev.button === 0) {
       tui.selection.updateDrag(clampedCol, histRow);
       actions.renderNow();
     } else if (ev.kind === 'mouse_up' && (ev.button === 0 || tui.selection.isDragging())) {
       tui.selection.endDrag(clampedCol, histRow);
+      if (!tui.selection.hasSelection() && ev.button === 0) clickTreeRow(tui, actions, histRow);
       actions.copyActiveSelection();
       actions.renderNow();
     }
@@ -972,7 +1031,6 @@ export function handleTerminalEvent(
     }
     if (tui.workTreeFocus.isFocused()) {
       tui.workTreeFocus.leaveFocus();
-      actions.setTransientStatus('Exited Work Tree focus');
       actions.renderNow();
       return;
     }
@@ -1060,65 +1118,18 @@ export function handleTerminalEvent(
   // 4. Live Work Tree keyboard focus (`Alt+Up` or rebound `work-tree.focus`)
   let exitedWorkTreeThisEvent = false;
   if (tui.workTreeFocus.isFocused()) {
-    const blocks = tui.cachedWorkTree.blocks;
-    const wtAction = tui.workTreeFocus.handleKey(keyInput, blocks);
-    if (wtAction.bookmarkBlock) {
-      const blk = wtAction.bookmarkBlock;
-      const res = tui.bookmarks.toggle(blk.id, blk.rawContent.split('\n')[0] ?? blk.id);
-      if (res.bookmarked) tui.bookmarks.saveToFile(blk.rawContent, 'txt', blk.id);
-      actions.setTransientStatus(res.bookmarked ? `Bookmarked "${blk.id}"` : `Removed bookmark "${blk.id}"`);
-      actions.renderNow();
-      return;
-    }
-    if (wtAction.saveBlock) {
-      const blk = wtAction.saveBlock;
-      const outPath = tui.bookmarks.saveToFile(blk.rawContent, 'txt');
-      actions.setTransientStatus(`Saved block "${blk.id}" to ${outPath}`);
-      actions.renderNow();
-      return;
-    }
-    if (wtAction.copyBlock) {
-      const blk = wtAction.copyBlock;
-      void copyToClipboard(blk.rawContent, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
-        .then((outcome) => actions.setTransientStatus(formatCopyReceipt(outcome, `bead "${blk.id}"`)))
-        .catch(() => actions.setTransientStatus(`Clipboard copy failed for bead "${blk.id}"`));
-      actions.renderNow();
-      return;
-    }
-    if (wtAction.openAgentId) {
-      tui.fleetPaneOpen = true;
-      actions.setTransientStatus(`Opened Fleet cockpit for agent "${wtAction.openAgentId}"`);
-      actions.renderNow();
-      return;
-    }
-    if (wtAction.openProcessId) {
-      actions.setTransientStatus(`Background process "${wtAction.openProcessId}"`);
-      actions.renderNow();
-      return;
-    }
-    if (wtAction.scrollToRow !== undefined) scrollToTreeRow(tui, wtAction.scrollToRow);
-    if (wtAction.handled) {
-      persistSessionFolds(tui, tui.activeSessionId);
-      if (wtAction.statusNotice) {
-        actions.setTransientStatus(wtAction.statusNotice);
-      } else if (tui.workTreeFocus.isFocused()) {
-        actions.setTransientStatus(`Work Tree: ${tui.workTreeFocus.getFocusedId() ?? ''} — ↑/↓ nav · ←/→/Enter fold · y copy · s save · b bookmark · Esc exit`);
-      } else {
-        actions.setTransientStatus('Exited Work Tree focus');
-      }
-      actions.renderNow();
-      return;
-    }
+    const wtAction = tui.workTreeFocus.handleKey(keyInput, tui.cachedWorkTree.blocks);
+    if (runTreeAction(tui, actions, wtAction)) return;
     if (wtAction.passThrough) {
       exitedWorkTreeThisEvent = true;
     }
   }
 
   if (resolvedAction === 'work-tree.focus') {
-    if (tui.cachedWorkTree.blocks.length > 0 && tui.workTreeFocus.enterFocus(tui.cachedWorkTree.blocks)) {
-      const focusedBlk = tui.cachedWorkTree.blocks.find((b) => b.id === tui.workTreeFocus.getFocusedId());
+    if (tui.workTreeFocus.enterFocus(tui.cachedWorkTree.blocks, lastVisibleTreeRow(tui))) {
+      const focusedBlk = tui.workTreeFocus.findFocused(tui.cachedWorkTree.blocks);
       if (focusedBlk) scrollToTreeRow(tui, focusedBlk.startRow);
-      actions.setTransientStatus(`Work Tree focus (${tui.workTreeFocus.getFocusedId() ?? ''}) — ↑/↓ nav · ←/→/Enter fold · y copy · s save · b bookmark · Esc exit`);
+      actions.setTransientStatus(TREE_KEYS_HINT);
       actions.renderNow();
       return;
     }
@@ -1398,11 +1409,13 @@ export function handleTerminalEvent(
 }
 
 function recordToolCall(tui: TuiSessionState, tree: TurnTree, lane: string, tool: ToolActivitySummary): void {
-  const detail = replaceInlineDataImages(tool.detail ?? tool.error ?? '', tool.label);
-  putTreeEvent(tree, toolBead({ ...tool, detail }, lane));
+  // A command's label stops at 72 characters; the row has room for more of it.
+  const command = tool.label.startsWith('Running ') ? tool.label.slice('Running '.length) : undefined;
+  const label = command && tool.detail?.startsWith(command) ? `Running ${tool.detail}` : tool.label;
+  putTreeEvent(tree, readableBead({ ...tool, label }, lane));
   // A call can arrive already refused or failed; no result follows it.
   if (tool.status !== 'running') return;
-  tui.activeTools.set(tool.callId, { toolName: tool.toolName, label: tool.label, lane, startedAt: tool.startedAt });
+  tui.activeTools.set(tool.callId, { toolName: tool.toolName, label, lane, startedAt: tool.startedAt });
 }
 
 function recordToolResult(
@@ -1414,12 +1427,13 @@ function recordToolResult(
   const call = tui.activeTools.get(result.callId);
   tui.activeTools.delete(result.callId);
   const label = call?.label ?? result.callId;
-  putTreeEvent(tree, toolBead({
+  putTreeEvent(tree, readableBead({
     callId: result.callId,
     toolName: call?.toolName ?? result.callId,
     label,
     status: result.status,
-    detail: replaceInlineDataImages(result.detail ?? result.error ?? '', label),
+    detail: result.detail,
+    error: result.error,
     startedAt: call?.startedAt ?? result.finishedAt,
     ...(call ? { finishedAt: result.finishedAt } : {}),
   }, call?.lane ?? lane));
@@ -1477,6 +1491,7 @@ export function handleDaemonEvent(
       recordToolResult(tui, childLane.tree, childLane.lane, env.event);
     } else if (env.event.type === 'turn.completed' || env.event.type === 'turn.failed' || env.event.type === 'turn.cancelled') {
       clearLaneTools(tui, childLane.lane);
+      cancelRunningBeads(childLane.tree, childLane.lane);
       putTreeEvent(childLane.tree, {
         kind: 'merge',
         id: `merge:${childLane.lane}`,

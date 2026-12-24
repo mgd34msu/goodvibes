@@ -6,7 +6,8 @@ import type { MarkdownRow } from './markdown-table.ts';
 import { renderMarkdownRows } from './renderer.ts';
 import { computeSemanticDiff, formatSemanticDiffChip } from './semantic-diff.ts';
 import type { SyntaxHighlighter } from './syntax-highlighter.ts';
-import { isLightTuiTheme, type TuiThemePalette } from './themes.ts';
+import { getThemeTokens, isLightTuiTheme, type TuiThemePalette } from './themes.ts';
+import { describeResult, describeTool, failedExit, formatElapsed, resultCount, toolGroup, type ResultPart } from './tool-words.ts';
 import {
   paintWorkTree,
   type BeadStatus,
@@ -34,6 +35,8 @@ export interface TurnTree {
   version: number;
   painted: PaintedWorkTree;
   paintKey: string;
+  /** When the rows that change by themselves were last drawn. */
+  liveStep: number;
 }
 
 export type TurnOutcome = 'completed' | 'failed' | 'cancelled';
@@ -56,6 +59,7 @@ export function createTurnTree(id: string, startedAt: number, model?: string): T
     version: 0,
     painted: { lines: [], blocks: [] },
     paintKey: '',
+    liveStep: 0,
   };
   writeHead(tree, 'working');
   return tree;
@@ -63,11 +67,6 @@ export function createTurnTree(id: string, startedAt: number, model?: string): T
 
 function plural(n: number, word: string): string {
   return `${n} ${word}${n === 1 ? '' : 's'}`;
-}
-
-function formatElapsed(ms: number): string {
-  const seconds = Math.max(0, ms) / 1000;
-  return seconds < 60 ? `${seconds.toFixed(1)}s` : `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`;
 }
 
 function writeHead(tree: TurnTree, state: 'working' | TurnOutcome, endedAt?: number): void {
@@ -78,7 +77,7 @@ function writeHead(tree: TurnTree, state: 'working' | TurnOutcome, endedAt?: num
     if (ev.kind === 'spawn') agents += 1;
     if (ev.kind !== 'bead' || ev.lane !== SPINE) continue;
     tools += 1;
-    if (ev.status === 'error') failed += 1;
+    if (ev.status === 'error' || ev.status === 'warn') failed += 1;
   }
   const label = [
     tree.model,
@@ -88,7 +87,7 @@ function writeHead(tree: TurnTree, state: 'working' | TurnOutcome, endedAt?: num
     agents > 0 ? plural(agents, 'agent') : undefined,
     endedAt !== undefined ? formatElapsed(endedAt - tree.startedAt) : undefined,
   ].filter(Boolean).join(' · ');
-  tree.events[0] = { kind: 'head', id: `turn:${tree.id}`, label };
+  tree.events[0] = { kind: 'head', id: `turn:${tree.id}`, label, ...(state === 'working' ? { startedAt: tree.startedAt } : {}) };
 }
 
 /** Add an event, or replace the one already carrying its id. */
@@ -119,11 +118,18 @@ export function appendTreeProse(tree: TurnTree, field: 'markdown' | 'thinking', 
   putTreeEvent(tree, { kind: 'row', id, lane: SPINE, label: '', [field]: delta });
 }
 
+/** Calls still running in a lane that has ended never get a result. */
+export function cancelRunningBeads(tree: TurnTree, lane: string): void {
+  tree.events.forEach((ev, i) => {
+    if (ev.kind !== 'bead' || ev.lane !== lane || ev.status !== 'running') return;
+    tree.events[i] = { ...ev, status: 'cancelled', result: [{ text: 'cancelled', tone: 'plain' }] };
+  });
+  tree.version += 1;
+}
+
 /** Close the turn: the prose after the last tool call becomes the answer, and nothing is left running. */
 export function finishTurnTree(tree: TurnTree, outcome: TurnOutcome, endedAt: number, content?: string): void {
-  tree.events.forEach((ev, i) => {
-    if (ev.kind === 'bead' && ev.lane === SPINE && ev.status === 'running') tree.events[i] = { ...ev, status: 'cancelled' };
-  });
+  cancelRunningBeads(tree, SPINE);
   const last = tree.events.findLast((e) => e.id === tree.openProseId);
   if (last?.kind === 'row' && last.markdown?.trim()) {
     tree.events.splice(tree.events.indexOf(last), 1);
@@ -145,7 +151,7 @@ const BEAD_STATUS: Readonly<Record<ToolActivitySummary['status'], BeadStatus>> =
 };
 
 /** The symbols and lines a diff-shaped result changed, or undefined when the result is not a diff. */
-function readDiff(toolName: string, body: string): { readonly summary: string } | undefined {
+function readDiff(toolName: string, body: string): { readonly summary: string; readonly added: number; readonly removed: number } | undefined {
   const isDiff = ['edit', 'write', 'multi_edit'].includes(toolName)
     || body.startsWith('@@')
     || body.includes('\n@@')
@@ -157,21 +163,42 @@ function readDiff(toolName: string, body: string): { readonly summary: string } 
     if (line.startsWith('-') && !line.startsWith('---')) before.push(line.slice(1));
     else if (line.startsWith('+') && !line.startsWith('+++')) after.push(line.slice(1));
   }
-  if (before.length === 0 && after.length === 0) return { summary: '' };
-  return { summary: formatSemanticDiffChip(computeSemanticDiff(before.join('\n'), after.join('\n'))) };
+  const counts = { added: after.length, removed: before.length };
+  if (before.length === 0 && after.length === 0) return { summary: '', ...counts };
+  return { summary: formatSemanticDiffChip(computeSemanticDiff(before.join('\n'), after.join('\n'))), ...counts };
 }
 
 /** One tool call as a mark on its lane; its result, once there is one, opens beneath it. */
 export function toolBead(tool: ToolActivitySummary, lane: string): Extract<LaneEvent, { kind: 'bead' }> {
-  const body = tool.status === 'running' ? '' : (tool.detail || tool.error || '');
+  const detail = tool.detail ?? '';
+  const error = tool.error ?? '';
+  // Why a call failed comes before what it was asked to do.
+  const body = tool.status === 'running' ? '' : [tool.status === 'error' ? error : '', detail].filter(Boolean).join('\n') || error;
   const diff = readDiff(tool.toolName, body);
+  const words = describeTool(tool.toolName, tool.label);
+  const group = toolGroup(tool.toolName);
+  const count = group && tool.status === 'done' ? resultCount(group, detail) : undefined;
+  const changed: ResultPart[] = diff
+    ? [
+        ...(diff.added > 0 ? [{ text: `+${diff.added}`, tone: 'added' } as const] : []),
+        ...(diff.removed > 0 ? [{ text: `${diff.added > 0 ? ' ' : ''}−${diff.removed}`, tone: 'removed' } as const] : []),
+      ]
+    : [];
   return {
     kind: 'bead',
     id: `tool:${tool.callId}`,
     lane,
-    tool: tool.toolName,
-    ...(tool.label !== tool.toolName ? { arg: tool.label } : {}),
-    status: BEAD_STATUS[tool.status],
+    tool: words.done,
+    doing: words.doing,
+    ...(words.arg ? { arg: words.arg } : {}),
+    // A command that ran and said no is a warning; a call that could not be made is a failure.
+    status: tool.status === 'error' && failedExit(detail) ? 'warn' : BEAD_STATUS[tool.status],
+    startedAt: tool.startedAt,
+    ...(tool.status !== 'running'
+      ? { result: tool.status === 'done' && changed.length > 0 ? changed : describeResult(tool.toolName, words.arg, tool.status, detail, error) }
+      : {}),
+    ...(group ? { group } : {}),
+    ...(count !== undefined ? { count } : {}),
     ...(tool.finishedAt !== undefined ? { elapsedMs: Math.max(0, tool.finishedAt - tool.startedAt) } : {}),
     ...(diff ? { isDiff: true } : {}),
     ...(diff?.summary ? { diffSummary: diff.summary } : {}),
@@ -187,7 +214,12 @@ export interface TurnTreePaintContext {
   readonly focus: WorkTreeFocusController;
   readonly syntaxHighlighter: SyntaxHighlighter;
   readonly noColor: boolean;
+  /** The time running calls are drawn at. */
+  readonly now: number;
 }
+
+/** Running marks turn and times count this often. */
+const LIVE_STEP_MS = 100;
 
 interface ProseRows {
   readonly width: number;
@@ -219,11 +251,26 @@ function renderProse(ev: ProseEvent, width: number, ctx: TurnTreePaintContext): 
   return rows;
 }
 
-/** The turn's rows, repainted only when the turn, its folds or focus, the width or the theme changed. */
+/**
+ * The turn's rows, repainted only when the turn, its folds or focus, the width or the theme
+ * changed. In between, only the rows of running calls are drawn again.
+ */
 export function paintTurnTree(tree: TurnTree, ctx: TurnTreePaintContext): PaintedWorkTree {
   const key = `${tree.version}:${ctx.cols}:${ctx.focus.getRevision()}:${ctx.themeKey}`;
-  if (tree.paintKey === key) return tree.painted;
+  const step = Math.floor(ctx.now / LIVE_STEP_MS);
+  if (tree.paintKey === key) {
+    const { live } = tree.painted;
+    if (!live || live.length === 0 || tree.liveStep === step) return tree.painted;
+    const lines = [...tree.painted.lines];
+    for (const { row, draw } of live) lines[row] = draw(ctx.now);
+    tree.painted = { ...tree.painted, lines };
+    tree.liveStep = step;
+    return tree.painted;
+  }
+  tree.liveStep = step;
   tree.painted = paintWorkTree({
+    tokens: getThemeTokens(ctx.theme),
+    now: ctx.now,
     events: tree.events,
     width: ctx.cols,
     expandedIds: ctx.focus.getExpandedIds(),

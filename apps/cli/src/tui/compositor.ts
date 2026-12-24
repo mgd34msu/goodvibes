@@ -47,6 +47,7 @@ import {
   type TuiThemePalette,
   type TuiThemeTokens,
 } from './themes.ts';
+import { formatElapsed } from './tool-words.ts';
 import { fitDisplayWidth, getDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay, wrapAnsiLine, wrapAnsiLineDetailed } from './width.ts';
 import { computeWrappedTranscriptRows, TranscriptWrapCache, type TranscriptRow, type WrapCacheStats, type WrappedTranscriptRow } from './wrap-cache.ts';
 
@@ -1514,7 +1515,7 @@ export function buildScreenFrame(
     const glyph = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length]!;
     const phrase = sanitizeDisplayText(state.header.throbberText ?? 'Thinking…');
     const elapsed = typeof state.header.throbberElapsedMs === 'number' && state.header.throbberElapsedMs >= 100
-      ? ` · ${(state.header.throbberElapsedMs / 1000).toFixed(1)}s`
+      ? ` · ${formatElapsed(state.header.throbberElapsedMs)}`
       : '';
     const escHint = `${renderKeycapPill('esc', tokens, colorOn)} ${fg(tokens.textFaint)}interrupt${rst}`;
     const leftThrob = `   ${paintGradientText(glyph, tokens.brand, tokens.brandEnd, { bold: true, noColor })}  ${fg(tokens.textMuted)}${phrase}${rst}${fg(tokens.textFaint)}${elapsed}${rst}`;

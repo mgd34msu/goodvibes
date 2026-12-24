@@ -357,9 +357,25 @@ describe('intake journal and worktree', () => {
     emitToolWorkTree(sess1.id, 1);
     await flushMicrotasks();
 
+    // A click selects the row, a second one opens it, and Esc lets go of it
+    const toolRow = (): string => renderedScreen().split('\n').find((l) => l.includes('echo ok')) ?? '';
+    const clickToolRow = async (): Promise<void> => {
+      const at = renderedScreen().split('\n').findIndex((l) => l.includes('echo ok')) + 1;
+      ctrl!.feedInput(`\x1b[<0;20;${at}M\x1b[<0;20;${at}m`);
+      await flushMicrotasks();
+    };
+    expect(toolRow()).toContain('▸ Ran echo ok');
+    await clickToolRow();
+    expect(toolRow()).toMatch(/┃.*▸ Ran echo ok .*⏎ {2}open/);
+    await clickToolRow();
+    expect(toolRow()).toMatch(/┃.*▾ Ran echo ok .*⏎ {2}close/);
+    ctrl!.feedInput('\x1b[27u');
+    await flushMicrotasks();
+    expect(toolRow()).not.toContain('┃');
+
     ctrl!.feedInput('\x1b[1;3A'); // Alt+Up enters Work Tree focus
     await flushMicrotasks();
-    expect(renderedScreen()).toContain('Work Tree focus');
+    expect(renderedScreen()).toContain('Row selected');
 
     ctrl!.feedInput('\x0b'); // Ctrl+K opens Command Palette
     await flushMicrotasks();
@@ -387,7 +403,7 @@ describe('intake journal and worktree', () => {
 
     ctrl!.feedInput('\x1b[1;3A'); // Alt+Up enters Work Tree focus
     await flushMicrotasks();
-    expect(renderedScreen()).toContain('Work Tree focus');
+    expect(renderedScreen()).toContain('Row selected');
 
     ctrl!.feedInput('\x0b'); // Ctrl+K opens Command Palette
     await flushMicrotasks();

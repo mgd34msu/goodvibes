@@ -200,7 +200,8 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
         tui.composer.clear();
         expect(tui.workTreeFocus.enterFocus([b2])).toBe(true);
         handleTerminalEvent(tui, actions, { kind: 'key', name: ch, char: ch });
-        expect(tui.workTreeFocus.isFocused()).toBe(false);
+        // `n` looks for the next problem, so it is the one key here that keeps the row selected
+        expect(tui.workTreeFocus.isFocused()).toBe(ch === 'n');
         expect(rpcCalls).toEqual([]);
         expect(calls).not.toContain('openApprovalDetailModal');
       }

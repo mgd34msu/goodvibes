@@ -1077,7 +1077,7 @@ describe('P2 & P3 Parity & Edge Cases', () => {
     }
     const wtGridText = controller!.getLastFrame()!.grid.cells.map((r) => r.map((c) => c.char).join('')).join('\n');
     expect(wtGridText).toContain('SubagentWorker');
-    expect(wtGridText).toContain('grep needle');
+    expect(wtGridText).toMatch(/Searched needle +cancelled/); // its agent ended before a result came
     expect(wtGridText).toContain('merged');
 
     // 4. P2-4: Ctrl+G followed by unbound 'z' MUST consume chord and NOT insert 'z' into composer!

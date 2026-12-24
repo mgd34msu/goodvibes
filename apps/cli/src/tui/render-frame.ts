@@ -35,6 +35,7 @@ import {
   getCurrentAutonomyLevel,
   getTuiTheme,
   isTurnRunning,
+  describeRunning,
   layoutTranscript,
   type ActiveWorkspaceModal,
   type TuiSessionState,
@@ -601,6 +602,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
     focus: s.workTreeFocus,
     syntaxHighlighter: s.syntaxHighlighter,
     noColor: s.deps.noColor,
+    now: Date.now(),
   });
 
   const pendingPreview: TranscriptRow[] = [];
@@ -662,7 +664,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
       fallbackActive: s.autonomyFallbackActive,
       ...(isTurnRunning(s)
         ? {
-            throbberText: s.activeToolThrobber ? `Running ${s.activeToolThrobber}` : 'Thinking…',
+            throbberText: describeRunning(s),
             throbberElapsedMs: s.turnStartedAt !== null ? Math.max(0, Date.now() - s.turnStartedAt) : 0,
           }
         : {}),

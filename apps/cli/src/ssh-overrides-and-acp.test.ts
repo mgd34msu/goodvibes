@@ -564,7 +564,7 @@ describe('ssh overrides and acp', () => {
     const wt = paintWorkTree({
       events: [
         { kind: 'turn', id: 't1', label: poison },
-        { kind: 'bead', id: 'b1', lane: 'spine', tool: `exec${evilOsc8}`, arg: poison, summary: poison, diffSummary: poison, status: 'ok', bodyLines: [poison] },
+        { kind: 'bead', id: 'b1', lane: 'spine', tool: `exec${evilOsc8}`, arg: poison, result: [{ text: poison, tone: 'plain' }], diffSummary: poison, status: 'ok', bodyLines: [poison] },
       ],
       width: 100,
       expandedIds: new Set(['b1']),

@@ -9,6 +9,7 @@ import {
   type AutonomyLevel,
   type PermissionMode,
   type SessionRecord,
+  type ToolActivitySummary,
 } from '@goodvibes/contracts';
 import type {
   CliHostsListResult,
@@ -505,6 +506,8 @@ export interface TuiSessionState {
   readonly sessionTouchedPaths: Set<string>;
   /** Every tree in the transcript as last painted, one after the other, for keyboard focus. */
   cachedWorkTree: PaintedWorkTree;
+  /** The row the mouse button went down on. */
+  pressedTreeRow: string | undefined;
   workspaceModalCache?: {
     readonly key: string;
     readonly wmRef: ActiveWorkspaceModal;
@@ -818,6 +821,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     childSessionLanes: new Map(),
     sessionTouchedPaths: new Set(),
     cachedWorkTree: { lines: [], blocks: [] },
+    pressedTreeRow: undefined,
     compactionHistory: [],
     keybindings,
     probedPalette: undefined,
@@ -993,8 +997,51 @@ export function layoutTranscript(s: TuiSessionState, ctx: TurnTreePaintContext):
 /** Bring a row of `cachedWorkTree` into view, wherever its turn sits in the transcript. */
 export function scrollToTreeRow(s: TuiSessionState, row: number): void {
   const line = s.cachedWorkTree.lines[row];
-  const at = line ? (s.compositor.getLastFrame()?.historyLines.indexOf(line) ?? -1) : -1;
-  if (at >= 0) s.compositor.scrollToHistoryRow(at);
+  const frame = s.compositor.getLastFrame();
+  if (!line || !frame) return;
+  const at = frame.historyLines.indexOf(line);
+  // A row that is already on screen stays where it is.
+  if (at < 0 || (at >= frame.scrollTop && at < frame.scrollTop + frame.transcriptHeight)) return;
+  s.compositor.scrollToHistoryRow(at);
+}
+
+/** The lowest row of `cachedWorkTree` that is on screen. */
+export function lastVisibleTreeRow(s: TuiSessionState): number | undefined {
+  const frame = s.compositor.getLastFrame();
+  if (!frame) return undefined;
+  const rows = new Map(s.cachedWorkTree.lines.map((line, i) => [line, i]));
+  for (let at = Math.min(frame.historyLines.length, frame.scrollTop + frame.transcriptHeight) - 1; at >= Math.max(0, frame.scrollTop); at -= 1) {
+    const row = rows.get(frame.historyLines[at]!);
+    if (row !== undefined) return row;
+  }
+  return undefined;
+}
+
+/** The row of a turn's work under a transcript row, if there is one there. */
+export function treeBlockAt(s: TuiSessionState, historyRow: number): PaintedWorkTreeBlock | undefined {
+  const line = s.compositor.getLastFrame()?.historyLines[historyRow];
+  const row = line ? s.cachedWorkTree.lines.indexOf(line) : -1;
+  return row < 0 ? undefined : s.cachedWorkTree.blocks.find((b) => row >= b.startRow && row <= b.endRow);
+}
+
+/** A tool call's row, with images in what it returned named instead of printed. */
+export function readableBead(tool: ToolActivitySummary, lane: string): ReturnType<typeof toolBead> {
+  return toolBead({
+    ...tool,
+    detail: replaceInlineDataImages(tool.detail ?? '', tool.label),
+    error: replaceInlineDataImages(tool.error ?? '', tool.label),
+  }, lane);
+}
+
+/** What is going on right now, for the line above the composer. */
+export function describeRunning(s: TuiSessionState): string {
+  const agents = s.childSessionLanes.size;
+  const calls = s.activeTools.size;
+  if (calls === 0 && agents === 0) return s.activeToolThrobber ? `Running ${s.activeToolThrobber}` : 'Thinking…';
+  return [
+    calls > 0 ? `${calls} running` : 'Thinking…',
+    agents > 0 ? `${agents} agent${agents === 1 ? '' : 's'}` : undefined,
+  ].filter(Boolean).join(' · ');
 }
 
 export function clearLaneTools(s: TuiSessionState, lane: string): void {
@@ -1182,8 +1229,7 @@ export function hydrateSessionTranscript(s: TuiSessionState, sessionId: string):
       const tree = createTurnTree(m.turnId ?? m.id, m.createdAt);
       s.transcriptBlocks.push({ kind: 'tree', tree, renderedCount: 0 });
       for (const tool of m.tools) {
-        const detail = replaceInlineDataImages(tool.detail ?? tool.error ?? '', tool.label);
-        putTreeEvent(tree, toolBead({ ...tool, detail }, 'spine'));
+        putTreeEvent(tree, readableBead(tool, 'spine'));
       }
       if (m.deliveryState === 'streaming') {
         // Still running: later events carry on in this tree.

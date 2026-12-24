@@ -66,6 +66,7 @@ import {
 } from './auth-principals.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
+import { createContractAttemptSessions } from './contract-sessions.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -604,6 +605,14 @@ export function populateOptInCatalog(deps: {
         pendingContextEdits.delete(trimmed);
       });
     },
+    contractAttemptSessions: createContractAttemptSessions({
+      sink,
+      engine,
+      fleet,
+      daemonCtx,
+      activeDriverSessions,
+      isStopped: () => live.daemonStopped || sink.isClosed(),
+    }),
     contractWorktreeProvisioner,
     resolveProjectPath: (projectId) => {
       const caller = requestPrincipalStorage.getStore();

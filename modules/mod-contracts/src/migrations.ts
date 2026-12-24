@@ -101,6 +101,9 @@ const MOD_CONTRACTS_V2_KANBAN_DDL = `
     WHERE source_ref IS NOT NULL;
 `;
 
+/** Whether the attempt goes on after a restart. The ones made before this did not, and may have been left for weeks. */
+const MOD_CONTRACTS_V3_GOES_ON_DDL = 'ALTER TABLE mod_contract_attempts ADD COLUMN goes_on INTEGER NOT NULL DEFAULT 0;';
+
 export const MOD_CONTRACTS_OWNED_TABLES = [
   'mod_contracts',
   'mod_contract_tasks',
@@ -172,6 +175,14 @@ export const MOD_CONTRACTS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CONTRACTS_V2_KANBAN_DDL,
     up(db: Database): void {
       db.exec(MOD_CONTRACTS_V2_KANBAN_DDL);
+    },
+  },
+  {
+    version: 3,
+    name: 'mod_contracts_v3_goes_on',
+    checksumSource: MOD_CONTRACTS_V3_GOES_ON_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CONTRACTS_V3_GOES_ON_DDL);
     },
   },
 ];

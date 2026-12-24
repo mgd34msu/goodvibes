@@ -18,6 +18,7 @@ import type { CiCheckRun, CiWatchService, CiWatchTarget } from '@goodvibes/mod-c
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type {
+  ContractAttemptSessions,
   ContractEngine,
   ContractRunLauncherFn,
   ContractWorktreeProvisioner,
@@ -507,6 +508,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onWatchersReady?: ((registry: WatcherRegistry | null) => void) | undefined;
   readonly launchContractAttempt?: ContractRunLauncherFn | undefined;
   readonly cancelContractSession?: ((sessionId: string) => Promise<void> | void) | undefined;
+  readonly contractAttemptSessions?: ContractAttemptSessions | undefined;
   readonly contractWorktreeProvisioner?: ContractWorktreeProvisioner | undefined;
   readonly resolveProjectPath?: ((projectId: string) => string | undefined) | undefined;
   /** The project of a workflow, schedule, trigger, watcher or CI watch, by where it is made or started. */
@@ -1827,6 +1829,7 @@ export function createDefaultOptInCatalog(deps: {
       return createContractsModule(deps.db, {
         launchAttempt: deps.launchContractAttempt,
         cancelSession: deps.cancelContractSession,
+        attemptSessions: deps.contractAttemptSessions,
         worktreeProvisioner: deps.contractWorktreeProvisioner,
         resolveProjectPath: deps.resolveProjectPath,
         isAdminCaller: deps.isAdminCaller ?? isCurrentPrincipalAdmin,

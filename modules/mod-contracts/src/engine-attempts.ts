@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   isTerminalContractStatus,
+  LAUNCHING_ATTEMPT,
   MAX_PENDING_LAUNCH_BUFFERS,
   PENDING_LAUNCH_BUFFER_TTL_MS,
   rowToAttempt,
@@ -11,6 +12,7 @@ import {
   type BufferedSessionPatch,
   type ContractAttemptRecord,
   type ContractPostTurnInput,
+  type OpenAttempt,
   type PendingSessionAttemptPatch,
   type RawAttemptRow,
 } from './types.ts';
@@ -252,6 +254,25 @@ export class ContractAttemptStore {
     return row ? rowToAttempt(row) : null;
   }
 
+  listOpenAttempts(): OpenAttempt[] {
+    return this.db.query<
+      { id: string; contract_id: string; session_id: string | null; worktree_path: string | null; goes_on: number },
+      [string]
+    >(`
+      SELECT a.id, a.contract_id, a.session_id, a.worktree_path, a.goes_on
+      FROM mod_contract_attempts a JOIN mod_contracts c ON c.id = a.contract_id
+      WHERE a.verification_status = 'pending' AND c.status NOT IN ('completed', 'cancelled')
+        AND (a.session_id IS NOT NULL OR a.summary = ?)
+      ORDER BY a.created_at ASC, a.rowid ASC
+    `).all(LAUNCHING_ATTEMPT).map((a) => ({
+      id: a.id,
+      contractId: a.contract_id,
+      ...(a.session_id !== null ? { sessionId: a.session_id } : {}),
+      ...(a.worktree_path !== null ? { worktreePath: a.worktree_path } : {}),
+      goesOn: a.goes_on === 1,
+    }));
+  }
+
   bindAttemptSession(attemptId: string, sessionId: string, summary?: string): ContractAttemptRecord | undefined {
     const bound = this.db.transaction(() => {
       const existing = this.db.query<{ id: string; project_id: string; status: string }, [string]>(
@@ -273,8 +294,11 @@ export class ContractAttemptStore {
         throw new Error(`Forbidden: session "${redactLocalText(sessionId)}" is already bound to attempt "${conflictingOwner.id}"`);
       }
       this.db.query(
-        'UPDATE mod_contract_attempts SET session_id = ?, summary = COALESCE(?, summary) WHERE id = ?',
+        'UPDATE mod_contract_attempts SET session_id = ?, goes_on = 1, summary = COALESCE(?, summary) WHERE id = ?',
       ).run(sessionId, summary !== undefined ? redactLocalText(summary) : null, attemptId);
+      this.db.query(
+        "UPDATE mod_contracts SET status = 'running', updated_at = ? WHERE status = 'failed' AND id = (SELECT contract_id FROM mod_contract_attempts WHERE id = ?)",
+      ).run(Date.now(), attemptId);
       return true;
     }).immediate();
     if (!bound) return undefined;

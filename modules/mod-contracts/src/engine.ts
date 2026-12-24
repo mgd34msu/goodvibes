@@ -15,8 +15,10 @@ import {
   resolveRequireOsContainment,
 } from './git-helpers.ts';
 import { ContractAttemptStore } from './engine-attempts.ts';
+import { settleContract } from './budget.ts';
 import {
   isFixRoundBudgetExhausted,
+  isPastFixing,
   isTerminalContractStatus,
   rowToAttempt,
   rowToContract,
@@ -27,6 +29,7 @@ import {
   type BufferedSessionPatch,
   type ContractAmendmentRecord,
   type ContractAttemptRecord,
+  type ContractAttemptSessions,
   type ContractCheckReceipt,
   type ContractEngineOptions,
   type ContractPostTurnInput,
@@ -36,6 +39,7 @@ import {
   type ContractTaskStatus,
   type ContractVerificationSnapshot,
   type ContractWorktreeProvisioner,
+  type OpenAttempt,
   type PendingSessionAttemptPatch,
   type PickWinnerResult,
   type RawAttemptRow,
@@ -69,7 +73,10 @@ export class ContractEngine {
   private readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
   private readonly requireOsContainment?: boolean | (() => boolean) | undefined;
 
+  private readonly attemptSessions?: ContractAttemptSessions | undefined;
+
   constructor(private readonly db: Database, options?: ContractEngineOptions) {
+    this.attemptSessions = options?.attemptSessions;
     this.worktreeProvisioner = options?.worktreeProvisioner;
     this.resolveProjectPath = options?.resolveProjectPath;
     this.getSessionProjectId = options?.getSessionProjectId;
@@ -675,7 +682,6 @@ export class ContractEngine {
       readonly expectedAttemptEpoch?: number | undefined;
     },
   ): ContractAttemptRecord | null {
-    const now = Date.now();
     const updated = this.db.transaction(() => {
       if (guards?.expectedAttemptEpoch !== undefined && this.getAttemptEpoch(attemptId) !== guards.expectedAttemptEpoch) {
         return false;
@@ -683,25 +689,8 @@ export class ContractEngine {
       if (guards?.expectedContractSnapshot && !this.matchesContractVerificationSnapshot(contractId, guards.expectedContractSnapshot)) {
         return false;
       }
-      const current = this.db.query<{
-        status: string;
-        fix_rounds: number | null;
-        max_fix_rounds: number | null;
-      }, [string]>(
-        'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
-      ).get(contractId);
-      if (!current || isTerminalContractStatus(current.status)) return false;
-      const maxFixRounds = current.max_fix_rounds ?? 3;
-      let fixRounds = current.fix_rounds ?? 0;
-      if (isFixRoundBudgetExhausted(current.status, fixRounds, maxFixRounds)) return false;
-      fixRounds += 1;
-      if (fixRounds >= maxFixRounds) {
-        this.db.query("UPDATE mod_contracts SET fix_rounds = ?, status = 'failed', updated_at = ? WHERE id = ?")
-          .run(fixRounds, now, contractId);
-      } else {
-        this.db.query('UPDATE mod_contracts SET fix_rounds = ?, updated_at = ? WHERE id = ?')
-          .run(fixRounds, now, contractId);
-      }
+      const contract = this.getContractDetail(contractId)?.contract;
+      if (!contract || isTerminalContractStatus(contract.status) || isPastFixing(contract, this.getAttempt(attemptId))) return false;
       this.db.query(`
         UPDATE mod_contract_attempts
         SET summary = COALESCE(?, summary),
@@ -719,10 +708,43 @@ export class ContractEngine {
         attemptId,
         contractId,
       );
+      settleContract(this.db, contractId, 'failed');
       this.bumpAttemptEpoch(attemptId);
       return true;
     }).immediate();
     return updated ? this.getAttempt(attemptId) : null;
+  }
+
+  /** Attempts of contracts that are not over, which began and have no verdict yet. */
+  listOpenAttempts(): OpenAttempt[] {
+    return this.attempts.listOpenAttempts();
+  }
+
+  /** Ends an attempt that never got a verdict. It says why, and no fix round is used up. */
+  stopAttempt(attemptId: string, why: string): boolean {
+    return this.db.transaction(() => {
+      const row = this.db.query<{ contract_id: string }, [string, string]>(`
+        UPDATE mod_contract_attempts SET verification_status = 'failed', verified_head_sha = NULL, summary = ?
+        WHERE id = ? AND verification_status = 'pending' RETURNING contract_id
+      `).get(redactLocalText(why).slice(0, 600), attemptId);
+      if (!row) return false;
+      settleContract(this.db, row.contract_id, 'stopped');
+      this.bumpAttemptEpoch(attemptId);
+      return true;
+    }).immediate();
+  }
+
+  /** Ends the attempts of a contract that are still at work, except this one, and waits until they have ended. */
+  async stopAttempts(contractId: string, why: string, exceptAttemptId?: string): Promise<void> {
+    const stop = this.attemptSessions?.stop;
+    if (!stop) return;
+    const others = this.db.query<{ id: string; session_id: string }, [string, string]>(
+      'SELECT id, session_id FROM mod_contract_attempts WHERE contract_id = ? AND session_id IS NOT NULL AND id != ?',
+    ).all(contractId, exceptAttemptId ?? '');
+    await Promise.all(others.map(async ({ id, session_id: sessionId }) => {
+      const stopped = await stop(sessionId).catch(() => false);
+      if (stopped) this.stopAttempt(id, why);
+    }));
   }
 
   /**
@@ -833,6 +855,7 @@ export class ContractEngine {
       enqueueAttemptWork: (attemptId, fn) => this.enqueueAttemptWork(attemptId, fn),
       failAttemptAndConsumeFixRound: (contractId, attemptId, patch, guards) =>
         this.failAttemptAndConsumeFixRound(contractId, attemptId, patch, guards),
+      stopAttempts: (contractId, why, exceptAttemptId) => this.stopAttempts(contractId, why, exceptAttemptId),
       resolveAuthoritativeProjectPath: (projectId, suppliedProjectPath) =>
         this.resolveAuthoritativeProjectPath(projectId, suppliedProjectPath),
       resolveAuthoritativeWorkspaceRoot: (projectId, attempt, suppliedWorkspaceRoot) =>

@@ -1490,6 +1490,7 @@ export class EmailAccountRegistry {
   /** Send a message via Microsoft Graph `/v1.0/me/sendMail` using a registered `msgraph-oauth` account. */
   async sendViaMicrosoftGraph(accountId: string, params: {
     readonly to: string;
+    readonly toName?: string | undefined;
     readonly subject: string;
     readonly body: string;
     readonly inReplyTo?: string | undefined;
@@ -1573,7 +1574,7 @@ export class EmailAccountRegistry {
         message: {
           subject: redactLocalText(safeSubject, extra),
           body: { contentType: 'Text', content: redactLocalText(params.body, extra) },
-          toRecipients: [{ emailAddress: { address: safeTo } }],
+          toRecipients: [{ emailAddress: { address: safeTo, ...(params.toName ? { name: assertNoControlChars(params.toName, 'to') } : {}) } }],
           ...(singleValueExtendedProperties.length > 0 ? { singleValueExtendedProperties } : {}),
           ...(attachments.length > 0 ? { attachments } : {}),
         },

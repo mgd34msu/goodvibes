@@ -71,6 +71,7 @@ import {
   isBoundedJsonOversizeOrParseError,
   isForeignMail,
   normalizeEmailSessionId,
+  parseMailbox,
   sanitizeInboundHeader,
   SINGLE_EMAIL_RE,
   UNRESOLVED_MAIL_SECRET_REF_RE,
@@ -1509,7 +1510,8 @@ export class EmailService {
   }): Promise<EmailMessageRecord> {
     const extra = this.extraSecrets();
     const rawTo = assertNoHeaderInjection(input.to, 'to');
-    if (!SINGLE_EMAIL_RE.test(rawTo)) {
+    const recipient = parseMailbox(rawTo);
+    if (!recipient) {
       throw new Error(`Invalid recipient email: "${redactLocalText(rawTo, extra)}"`);
     }
     const targetAccount = input.accountId ? this.accounts.getAccount(input.accountId) : null;
@@ -1531,7 +1533,9 @@ export class EmailService {
         }))
       : undefined;
 
-    const safeTo = redactLocalText(rawTo, extra);
+    // The header and the stored mail keep the name; the mail servers are given the address alone.
+    const safeTo = redactLocalText(recipient.header, extra);
+    const toAddress = redactLocalText(recipient.address, extra);
     const safeFrom = redactLocalText(rawFrom || 'operator@local', extra);
     const safeSubject = redactLocalText(rawSubject, extra);
     const safeBody = redactLocalText(input.body, extra);
@@ -1555,7 +1559,7 @@ export class EmailService {
     let gmailExternalId: string | undefined;
     if (this.sender) {
       result = await this.sender({
-        to: safeTo,
+        to: toAddress,
         subject: safeSubject,
         body: safeBody,
         ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
@@ -1587,7 +1591,8 @@ export class EmailService {
         if (sentData.id) gmailExternalId = `gmail:${targetAccount.id}:${sentData.id}`;
       } else if (targetAccount.provider === 'msgraph-oauth') {
         result = await this.accounts.sendViaMicrosoftGraph(targetAccount.id, {
-          to: safeTo,
+          to: toAddress,
+          ...(recipient.name ? { toName: redactLocalText(recipient.name, extra) } : {}),
           subject: safeSubject,
           body: safeBody,
           ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
@@ -1606,7 +1611,7 @@ export class EmailService {
           user: creds.username,
           pass: creds.password,
           from: safeFrom,
-          to: safeTo,
+          to: toAddress,
           subject: safeSubject,
           body: safeBody,
           rawRfc5322: composed.raw,
@@ -1648,7 +1653,7 @@ export class EmailService {
             user: defaultSmtp.user,
             pass: defaultSmtp.pass,
             from: safeFrom,
-            to: safeTo,
+            to: toAddress,
             subject: safeSubject,
             body: safeBody,
             rawRfc5322: composed.raw,

@@ -155,6 +155,31 @@ function unquoteDisplayPrefix(rawPrefix: string): string {
   return trimmed;
 }
 
+/** `Name <name@host>`, with the name in quotes where it holds characters that mean something in a header. */
+function formatMailbox(name: string, address: string): string {
+  if (!name) return address;
+  return RFC5322_DISPLAY_SPECIALS_RE.test(name)
+    ? `"${name.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}" <${address}>`
+    : `${name} <${address}>`;
+}
+
+/** The one person a mail goes to, given as `name@host` or `Name <name@host>`; undefined for anything else. */
+export function parseMailbox(raw: string): { readonly address: string; readonly name: string; readonly header: string } | undefined {
+  const text = raw.trim();
+  if (SINGLE_EMAIL_RE.test(text)) return { address: text, name: '', header: text };
+  const canonical = extractCanonicalEmailAddress(text);
+  if (!canonical) return undefined;
+  const open = findTopLevelAngleOpen(text);
+  if (open === -1) return { address: canonical, name: '', header: canonical };
+  const address = text.slice(open + 1, text.indexOf('>', open)).trim();
+  const prefix = text.slice(0, open).trim();
+  // `a@x.example, Ann <ann@y.example>` names two people
+  const unquoted = prefix.replace(/"(?:\\.|[^"\\])*"/g, '');
+  if (address.toLowerCase() !== canonical || (/[,;]/.test(unquoted) && unquoted.includes('@'))) return undefined;
+  const name = unquoteDisplayPrefix(prefix);
+  return { address, name, header: formatMailbox(name, address) };
+}
+
 /**
  * RFC 2047 §5/§6.2-safe address header formatter:
  * extracts canonical addr-spec from the RAW header BEFORE RFC 2047 decoding,
@@ -174,12 +199,7 @@ export function formatDecodedAddressHeader(rawHeader: string): string {
       const rawDisplay = cleanRaw.slice(0, ltIdx).trim();
       if (!rawDisplay) return `<${canonical}>`;
       const decodedDisplay = sanitizeInboundHeader(decodeRfc2047(unquoteDisplayPrefix(rawDisplay)));
-      if (!decodedDisplay) return `<${canonical}>`;
-      if (RFC5322_DISPLAY_SPECIALS_RE.test(decodedDisplay)) {
-        const escaped = decodedDisplay.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-        return `"${escaped}" <${canonical}>`;
-      }
-      return `${decodedDisplay} <${canonical}>`;
+      return decodedDisplay ? formatMailbox(decodedDisplay, canonical) : `<${canonical}>`;
     }
     return canonical;
   }

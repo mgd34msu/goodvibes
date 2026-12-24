@@ -113,15 +113,15 @@ describe('DaemonAutoUpdater atomic sdk/ swap alongside web-dist/', () => {
       expect(readFileSync(join(binDir, 'web-dist', 'index.html'), 'utf8')).toContain('4.2.5');
       expect(existsSync(join(binDir, 'sdk.previous'))).toBe(false);
 
-      // 2. Upgrade from 4.2.5 -> 4.2.6 replaces existing sdk/ atomically and preserves sdk.previous
+      // 2. Upgrade from 4.2.5 -> 4.3.0 replaces existing sdk/ atomically and preserves sdk.previous
       const archive426 = buildReleaseTarGz([
-        { name: 'goodvibes-daemon', body: 'daemon-4.2.6' },
+        { name: 'goodvibes-daemon', body: 'daemon-4.3.0' },
         { name: 'web-dist/', isDir: true },
-        { name: 'web-dist/index.html', body: '<html>4.2.6</html>' },
+        { name: 'web-dist/index.html', body: '<html>4.3.0</html>' },
         { name: 'sdk/', isDir: true },
         { name: 'sdk/dist/', isDir: true },
-        { name: 'sdk/package.json', body: '{"name":"@goodvibes/plugin-sdk","version":"4.2.6"}' },
-        { name: 'sdk/dist/index.d.ts', body: 'export const SDK_VER = "4.2.6";' },
+        { name: 'sdk/package.json', body: '{"name":"@goodvibes/plugin-sdk","version":"4.3.0"}' },
+        { name: 'sdk/dist/index.d.ts', body: 'export const SDK_VER = "4.3.0";' },
       ]);
       const sha426 = createHash('sha256').update(archive426).digest('hex');
       const updater2 = new DaemonAutoUpdater({
@@ -136,7 +136,7 @@ describe('DaemonAutoUpdater atomic sdk/ swap alongside web-dist/', () => {
           const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
           if (url.endsWith('/latest')) {
             return Response.json({
-              version: '4.2.6',
+              version: '4.3.0',
               assetUrl: 'https://releases.example.test/goodvibes-v4-linux-x64.tar.gz',
               sha256: sha426,
             });
@@ -145,8 +145,8 @@ describe('DaemonAutoUpdater atomic sdk/ swap alongside web-dist/', () => {
         },
       });
       const res2 = await updater2.checkNow();
-      expect(res2).toMatchObject({ status: 'updated', fromVersion: '4.2.5', toVersion: '4.2.6' });
-      expect(readFileSync(join(binDir, 'sdk', 'dist', 'index.d.ts'), 'utf8')).toContain('4.2.6');
+      expect(res2).toMatchObject({ status: 'updated', fromVersion: '4.2.5', toVersion: '4.3.0' });
+      expect(readFileSync(join(binDir, 'sdk', 'dist', 'index.d.ts'), 'utf8')).toContain('4.3.0');
       expect(readFileSync(join(binDir, 'sdk.previous', 'dist', 'index.d.ts'), 'utf8')).toContain('4.2.5');
     } finally {
       rmSync(dir, { recursive: true, force: true });

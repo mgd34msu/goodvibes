@@ -113,12 +113,12 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       const bootDir = makeTempDir('gv-boot-daemon-');
       try {
         const daemonBin = join(bootDir, 'goodvibes-daemon');
-        writeFileSync(daemonBin, 'broken-4.2.6', 'utf8');
+        writeFileSync(daemonBin, 'broken-4.3.0', 'utf8');
         writeFileSync(`${daemonBin}.previous`, 'good-4.0.0', 'utf8');
         writePreviousVersionSidecar(daemonBin, '4.0.0');
         const preCoord = new BootRollbackCoordinator({
           dataDir: bootDir,
-          currentVersion: '4.2.6',
+          currentVersion: '4.3.0',
           targets: [{ label: 'goodvibes-daemon', path: daemonBin }],
         });
         preCoord.recordBootAttemptAndCheckRollback();
@@ -140,9 +140,9 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
         }
         expect(bootErr).toBeInstanceOf(BootRollbackTriggeredError);
         expect(readFileSync(daemonBin, 'utf8')).toBe('good-4.0.0');
-        expect(readFileSync(`${daemonBin}.previous`, 'utf8')).toBe('broken-4.2.6');
+        expect(readFileSync(`${daemonBin}.previous`, 'utf8')).toBe('broken-4.3.0');
         expect(existsSync(join(bootDir, 'owner.json'))).toBe(false);
-        expect(preCoord.getRejectedVersion()).toBe('4.2.6');
+        expect(preCoord.getRejectedVersion()).toBe('4.3.0');
       } finally {
         rmSync(bootDir, { recursive: true, force: true });
       }
@@ -327,7 +327,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
 
       const ghBinPath = join(dir, 'gh-goodvibes');
       writeFileSync(ghBinPath, 'v4.0.0-gh', 'utf8');
-      const ghBytes = new TextEncoder().encode('v4.2.6-gh-binary');
+      const ghBytes = new TextEncoder().encode('v4.3.0-gh-binary');
       const ghSha = createHash('sha256').update(ghBytes).digest('hex');
       const ghUpdater = new DaemonAutoUpdater({
         enabled: true,
@@ -340,7 +340,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
           const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
           if (u.includes('/releases/latest')) {
             return Response.json({
-              tag_name: 'v4.2.6',
+              tag_name: 'v4.3.0',
               assets: [
                 { name: 'goodvibes-linux-x64', browser_download_url: 'https://cdn.releases.example.com/goodvibes-linux-x64?sig=signed123' },
                 { name: 'SHA256SUMS', browser_download_url: 'https://cdn.releases.example.com/SHA256SUMS?sig=sums456' },
@@ -354,8 +354,8 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
         }) as typeof fetch,
         requestRestart: () => ({ ok: true }),
       });
-      expect(await ghUpdater.checkNow()).toMatchObject({ status: 'updated', fromVersion: '4.0.0', toVersion: '4.2.6' });
-      expect(readFileSync(ghBinPath, 'utf8')).toBe('v4.2.6-gh-binary');
+      expect(await ghUpdater.checkNow()).toMatchObject({ status: 'updated', fromVersion: '4.0.0', toVersion: '4.3.0' });
+      expect(readFileSync(ghBinPath, 'utf8')).toBe('v4.3.0-gh-binary');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -417,7 +417,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
         lastStartedVersion?: string;
         failedStartTimestamps: readonly number[];
       }>('daemon.boot.status');
-      expect(bootStatusPending.version).toBe('4.2.6');
+      expect(bootStatusPending.version).toBe('4.3.0');
       expect(bootStatusPending.lastStartedVersion).toBeUndefined();
       expect(bootStatusPending.failedStartTimestamps.length).toBe(1);
 
@@ -426,11 +426,11 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
         lastStartedVersion?: string;
         failedStartTimestamps: readonly number[];
       }>('daemon.boot.status');
-      expect(bootStatus.lastStartedVersion).toBe('4.2.6');
+      expect(bootStatus.lastStartedVersion).toBe('4.3.0');
       expect(bootStatus.failedStartTimestamps).toEqual([]);
 
       const updateStatus = await sseClient.call<{ currentVersion: string; enabled: boolean }>('daemon.update.status');
-      expect(updateStatus.currentVersion).toBe('4.2.6');
+      expect(updateStatus.currentVersion).toBe('4.3.0');
 
       const dlq = await sseClient.call<{ rows: unknown[] }>('daemon.outbox.deadLetters');
       expect(dlq.rows).toEqual([]);

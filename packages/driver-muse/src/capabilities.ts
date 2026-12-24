@@ -275,7 +275,7 @@ export async function probeMuseModels(options?: {
     if (!proc.stdout || !proc.stdin) return [];
     readOutPromise = readOut();
     await request('initialize', {
-      clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: '4.2.6' },
+      clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: '4.3.0' },
       capabilities: { requestedCapabilities: [] },
     });
     const rawResult = asRecord(await request('model/list', {}));

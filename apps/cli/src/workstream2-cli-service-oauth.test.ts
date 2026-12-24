@@ -398,7 +398,7 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
         client,
         cwd: dataDir,
         dataDir,
-        cliVersion: '4.2.6-test',
+        cliVersion: '4.3.0-test',
         initialSession: sess,
         initialAgentPaneOpen: false,
         initialThemeId: 'goodvibes-dark',

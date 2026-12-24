@@ -70,7 +70,7 @@ export const DEFAULT_PLUGIN_RUNTIME_VERSION: string = (() => {
   } catch {
     // fallback if bundled standalone
   }
-  return '4.2.6';
+  return '4.3.0';
 })();
 
 /** Parse a `major.minor.patch` semver tuple (optionally prefixed with `v` or `>=`). */

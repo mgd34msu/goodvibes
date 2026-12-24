@@ -72,7 +72,7 @@ export type ProtocolCompatibilityResult =
 /**
  * Evaluate wire-protocol compatibility between a client and daemon.
  * - Missing `protocolVersion` (older v4 daemon) is treated as protocol v1 (compatible).
- * - Any matching major version (`1 === 1`, regardless of app semver `4.2.6` vs `4.2.6`) is compatible
+ * - Any matching major version (`1 === 1`, regardless of app semver `4.3.0` vs `4.3.0`) is compatible
  *   with zero warnings and zero blocking.
  * - Only an incompatible future major protocol version returns `{ compatible: false, reason }`.
  */

@@ -356,7 +356,7 @@ export function PlacesView(props: {
   const [createdGroupJoinKey, setCreatedGroupJoinKey] = useState('');
   const [admitNodeId, setAdmitNodeId] = useState('');
   const [admitLabel, setAdmitLabel] = useState('');
-  const [admitVersion, setAdmitVersion] = useState('4.2.6');
+  const [admitVersion, setAdmitVersion] = useState('4.3.0');
   const [admitPubKeysJson, setAdmitPubKeysJson] = useState('');
   const [admitJoinKey, setAdmitJoinKey] = useState('');
   const [admittedBundleJson, setAdmittedBundleJson] = useState('');
@@ -2697,7 +2697,7 @@ export function PlacesView(props: {
                         <div className="gv-row">
                           <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Candidate mesh node ID" placeholder="Candidate nodeId" value={admitNodeId} onChange={(e) => setAdmitNodeId(e.target.value)} />
                           <input className="gv-input" style={{ flex: 1 }} aria-label="Candidate label" placeholder="Label (e.g. gpu-box)" value={admitLabel} onChange={(e) => setAdmitLabel(e.target.value)} />
-                          <input className="gv-input gv-mono" style={{ width: 76 }} aria-label="Candidate version" placeholder="4.2.6" value={admitVersion} onChange={(e) => setAdmitVersion(e.target.value)} />
+                          <input className="gv-input gv-mono" style={{ width: 76 }} aria-label="Candidate version" placeholder="4.3.0" value={admitVersion} onChange={(e) => setAdmitVersion(e.target.value)} />
                         </div>
                         <textarea
                           className="gv-input gv-mono"
@@ -2738,7 +2738,7 @@ export function PlacesView(props: {
                                 const res = await callWithStepUp<{ ok: boolean; bundle?: unknown; reason?: string }>('cluster.group.admit', {
                                   candidateNodeId: admitNodeId.trim(),
                                   candidateLabel: admitLabel.trim(),
-                                  candidateVersion: admitVersion.trim() || '4.2.6',
+                                  candidateVersion: admitVersion.trim() || '4.3.0',
                                   candidatePublicKeys: pubKeys,
                                   joinKey: jk,
                                 });

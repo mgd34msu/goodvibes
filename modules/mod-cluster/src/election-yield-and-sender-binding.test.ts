@@ -402,7 +402,7 @@ describe('mod-cluster regression suite', () => {
           node.handleMessage({
             type: 'announce',
             nodeId: 'node-newer',
-            version: '4.2.6',
+            version: '4.3.0',
             surfaceId: sPrimaryId,
             holdings: 0,
             state: 'contesting',

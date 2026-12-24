@@ -91,7 +91,7 @@ export const DAEMON_VERSION: string = (() => {
   } catch {
     // fallback if bundled standalone
   }
-  return '4.2.6';
+  return '4.3.0';
 })();
 
 const POSIX_RUNTIME_SIBLINGS = ['goodvibes-daemon', 'goodvibes', 'goodvibes-agent'] as const;

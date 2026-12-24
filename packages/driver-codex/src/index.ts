@@ -330,7 +330,7 @@ export class CodexAgentDriver implements AgentDriver {
       void drainStream(proc.stderr, undefined, probeAbort.signal);
       readOutPromise = readOut();
       await req('initialize', {
-        clientInfo: { name: 'GoodVibes', version: '4.2.6' },
+        clientInfo: { name: 'GoodVibes', version: '4.3.0' },
         capabilities: { experimentalApi: true },
       });
       writeMsg({ jsonrpc: '2.0', method: 'initialized', params: {} });
@@ -1097,7 +1097,7 @@ export class CodexAgentDriver implements AgentDriver {
 
     try {
       await request('initialize', {
-        clientInfo: { name: 'GoodVibes', version: '4.2.6' },
+        clientInfo: { name: 'GoodVibes', version: '4.3.0' },
         capabilities: { experimentalApi: true },
       }, handshakeTimeoutMs);
       writeMsg({ jsonrpc: '2.0', method: 'initialized', params: {} });

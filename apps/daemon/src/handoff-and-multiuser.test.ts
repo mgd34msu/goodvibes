@@ -1082,7 +1082,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
       const admitRes = await callRpc(daemon.url, ownerAuth, 'cluster.group.admit', {
         candidateNodeId: 'worker-gpu-1',
         candidateLabel: 'GPU Worker',
-        candidateVersion: '4.2.6',
+        candidateVersion: '4.3.0',
         candidatePublicKeys: {
           identityPublicPem: workerKeys.identityPublicPem,
           agreementPublicPem: workerKeys.agreementPublicPem,

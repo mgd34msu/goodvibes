@@ -8,6 +8,45 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [4.3.0] - 2026-12-24
+
+The terminal app draws every reply in a new way: one connected work tree with agents and workflow steps on their own branches, results in columns, edits shown as colored changes, and tables you can read in full. A session looks the same when you open it again as it did when you left it. This release also fixes image and text paste, and approvals that `high` and `max` asked for when they should not have.
+
+### Added
+
+- **Work tree in the transcript**: Each reply that uses tools is drawn where it happened, with one row per call showing what it did, its result and its time. A running call has a turning circle and a live time. Reads and searches that succeed one after another share a row; anything that failed keeps its own.
+- **Agents and workflows as branches**: Every agent and workflow step has its own branch inside the one that started it, with result, tool calls, cost and time in columns. Steps that run together are drawn side by side and join where a later step waits for them. Steps still to come say what they wait for, and steps that never ran say `not run`. `Enter` opens an agent or step full screen and `Esc` goes back.
+- **Selecting and opening rows**: Click a row or press `Alt+Up` to select it, then click again or press `Enter` to open it. `n` goes to the next problem, `y` copies, `←` and `→` fold and unfold.
+- **What an edit changed**: Edits show the file's own line numbers, removed and added lines on red and green, and the exact words that changed. The first 12 lines are shown and the rest opens on request.
+- **Full tool output**: Any call can be opened to see all it gave back, also after the session is reopened. Output is kept with the session up to a size limit, with secrets removed.
+- **Tables**: Drawn as boxes up to the full width of the terminal, with long text wrapped inside its cells instead of cut off. When columns do not fit, `Open full table` opens the whole table as a Markdown file, or inside the app over SSH.
+- **Code in replies**: Line numbers, the language and a light tint. Copying gives only the code.
+- **Search in closed rows**: `Ctrl+F` finds text inside closed rows, folded agents and long output, and opens the row it is in.
+- **Links and checklists**: Web and mail links in a reply open when clicked, and checklists are drawn as checklists.
+- **Messages from other devices**: A message sent to the open session from the web app, a phone or a channel shows in the terminal as it starts.
+
+### Changed
+
+- **Reopened sessions**: The order of each reply, its agents and workflows, tool results, thinking, notices and `!` command output are kept with the session and drawn the same way when it is opened again. Sessions from earlier versions open as before, with what was stored for them at the time.
+- **Finished work scrolls away**: The work tree is part of the conversation and scrolls with it, instead of staying at the bottom of the screen after the reply ends.
+- **Thinking**: With Show Thinking on, thinking is a row in its place in the reply. With it off, it is one closed row that can be opened.
+- **Handing a session to another machine**: Tool output, the order of each reply, its agents and workflows, and the notices shown in the session go along.
+- **Files that commands send out**: When a command on `high` or `max` uploads files or copies them to another machine, they are compared with text the session read outside, and you are asked only when one holds a passage of it. Of a folder, only the files written since that text was read are compared. Data written in the command itself, as with `curl -d`, is compared more strictly: an address or a few words in a row that also stood in that text are enough to ask, and so is a source that was too long to keep whole.
+- **Links that name another address**: When a link's text looks like a web address other than the one it opens, the real address is shown beside it.
+- **Copying from the terminal**: Copied text leaves out borders, line numbers and tree lines, keeps blank lines, and copies each table row once with every column.
+
+### Fixed
+
+- **Paste**: `Ctrl+V`, `Ctrl+Shift+V` and `Shift+Insert` paste text and images again. Linux needs `wl-clipboard` or `xclip` to read images.
+- **Approvals on `high` and `max`**: After a session had read a web page or other outside text, ordinary commands, file edits and lookups asked for approval. Having read such text no longer holds these up at those levels; it is asked about only before something is sent out that could carry the text. What `high` and `max` ask about for other reasons is unchanged.
+- **Network access approved once**: A command approved once with network access now gets it.
+- **Tool calls from OpenAI models**: Optional fields are no longer filled with invented values, which made some calls fail.
+- **Messages that could not be sent**: When sending from the terminal app fails, the text and images return to the input box. Images in one message can be 10 MB together, as in the web app.
+- **Deleted queued messages**: A message taken out of the queue leaves the transcript right away.
+- **Agents started first**: `/delegate` in a new session shows the agent in the transcript, not only in Fleet.
+
+---
+
 ## [4.2.6] - 2026-12-22
 
 Patch release raising and surfacing the built-in agent's tool-call round limit, wiring CLI `/compact` to in-place structured compaction, making external-agent network-isolation approvals honest across all surfaces, preserving and auto-reconnecting offline MCP servers across daemon restarts, bundling `goodvibes-daemon` inside desktop installers, swapping `@goodvibes/plugin-sdk` during auto-updates, fixing supervisor detection and workflow `--wait` timeouts, and eliminating git SHA false positives in card redaction.

@@ -2387,7 +2387,7 @@ export function createSkillsModule(
     manifest: {
       id: 'mod-skills',
       name: 'Skills Library',
-      version: '4.2.6',
+      version: '4.3.0',
       kind: 'tool-pack',
       description: 'Progressive-disclosure SKILL.md library with multi-root auto-discovery, trigger matching, cache-safe index deltas, secret-literal guard, readiness probes, governance, rollback ledger, and bundles',
       capabilities: [

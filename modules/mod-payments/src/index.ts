@@ -941,117 +941,121 @@ export function createPaymentsModule(
           return { deleted: getStore().deleteProfile(p.id) };
         },
       });
+      const verifyCheckoutSchema = z.object({
+        sessionId: z.string().trim().min(1),
+        requestedStore: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+        domain: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+        merchantName: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+        requestedItem: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+        requestedQuantity: z.number().int().positive(),
+        item: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
+        quantity: z.number().int().positive(),
+        unitPrice: z.string().trim().min(1),
+        total: z.string().trim().min(1),
+        terms: z.string(),
+        shippingName: z.string().optional(),
+        shippingCost: z.string().optional(),
+        shippingAddressId: z.string().trim().min(1).optional(),
+        currency: currencyCodeSchema.optional(),
+      });
+      const handleVerifyCheckout = async (p: z.infer<typeof verifyCheckoutSchema>, methodName = 'payments.verifyCheckout') => {
+        const sessionId = assertOwnerSession(methodName, p.sessionId)!;
+        assertVerifiedSession(methodName, sessionId, false);
+        assertNoRawCardOrCvv(p.requestedStore, 'requestedStore');
+        assertNoRawCardOrCvv(p.domain, 'domain');
+        assertNoRawCardOrCvv(p.merchantName, 'merchantName');
+        assertNoRawCardOrCvv(p.requestedItem, 'requestedItem');
+        assertNoRawCardOrCvv(p.item, 'item');
+        assertNoRawCardOrCvv(p.unitPrice, 'unitPrice');
+        assertNoRawCardOrCvv(p.total, 'total');
+        assertNoRawCardOrCvv(p.terms, 'terms');
+        if (p.shippingName !== undefined) assertNoRawCardOrCvv(p.shippingName, 'shippingName');
+        if (p.shippingCost !== undefined) assertNoRawCardOrCvv(p.shippingCost, 'shippingCost');
+        const rawInputs = {
+          requestedStore: p.requestedStore,
+          domain: p.domain,
+          merchantName: p.merchantName,
+          requestedItem: p.requestedItem,
+          item: p.item,
+          unitPrice: p.unitPrice,
+          total: p.total,
+          terms: p.terms,
+          ...(p.shippingName !== undefined ? { shippingName: p.shippingName } : {}),
+          ...(p.shippingCost !== undefined ? { shippingCost: p.shippingCost } : {}),
+        };
+        if (redactor.containsLiveMaterial(JSON.stringify(rawInputs), sessionId)) {
+          throw new Error(`Refused ${methodName}: live card material detected in verification payload.`);
+        }
+        const shippingAddr = p.shippingAddressId ? getStore().getAddress(p.shippingAddressId) : null;
+        if (p.shippingAddressId && !shippingAddr) {
+          throw new Error(`Unknown shipping address: ${p.shippingAddressId}`);
+        }
+        const currency = normalizeCurrencyCode(p.currency);
+        const parsedTotalMinor = parseMinorUnits(p.total, currency);
+        const scrub = (raw: string): string => redactor.redact(redactLocalText(raw, options?.getExtraSecrets?.()), sessionId);
+        const safeState = {
+          requestedStore: scrub(p.requestedStore),
+          domain: scrub(p.domain),
+          merchantName: scrub(p.merchantName),
+          requestedItem: scrub(p.requestedItem),
+          requestedQuantity: p.requestedQuantity,
+          item: scrub(p.item),
+          quantity: p.quantity,
+          unitPrice: scrub(p.unitPrice),
+          total: scrub(p.total),
+          terms: scrub(p.terms),
+          preference: scrub(shippingAddr ? `${shippingAddr.label} (${shippingAddr.city}, ${shippingAddr.postalCode})` : 'standard'),
+          shippingOption: { name: scrub(p.shippingName ?? 'Standard'), cost: scrub(p.shippingCost ?? '$0.00'), eta: 'standard' },
+          label: `${scrub(p.item)} — ${scrub(p.total)}`,
+        };
+        const serializedState = JSON.stringify(safeState);
+        if (redactor.containsLiveMaterial(serializedState, p.sessionId)) {
+          throw new Error(`Refused ${methodName}: live card material detected in verification payload.`);
+        }
+        const port = options?.judgmentPort?.();
+        if (!port) {
+          return { evaluatedBy: 'classic' as const, approved: false as const, reason: 'No System One port configured; owner confirmation required.' };
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(new Error('Checkout verification timed out')), 15_000);
+        unrefTimer(timer);
+        try {
+          const run = await composedCheckoutVerificationBattery.run(port, safeState, {
+            site: 'mod-payments.verify-checkout',
+            signal: controller.signal,
+          });
+          const r = run.readings;
+          const notPassed = [
+            r.merchant.trusted_match.outcome === 'act' && r.merchant.trusted_match.verdict === 'yes' ? '' : 'the shop is the one asked for',
+            r.cartLine.matches_request.outcome === 'act' && r.cartLine.matches_request.verdict === 'yes' ? '' : 'the item and quantity are what was asked for',
+            r.terms.acceptable_terms.outcome === 'act' && r.terms.acceptable_terms.verdict === 'yes' ? '' : 'the terms are ordinary ones',
+            r.recurring.is_recurring.outcome === 'act' && r.recurring.is_recurring.verdict === 'no' ? '' : 'it is charged once only',
+            r.shipping.matches_preference.outcome === 'act' && r.shipping.matches_preference.verdict === 'yes' ? '' : 'the shipping is ordinary or as asked for',
+          ].filter(Boolean);
+          const approved = notPassed.length === 0;
+          run.recordAction(approved ? 'checkout:verified' : 'checkout:ask-owner');
+          const verification = getWindows().recordVerification({
+            sessionId: p.sessionId,
+            merchantDomain: safeState.domain,
+            merchantName: safeState.merchantName,
+            totalMinor: parsedTotalMinor,
+            currency,
+            item: safeState.item,
+            quantity: p.quantity,
+            approved,
+            ...(shippingAddr ? { shippingAddressId: shippingAddr.id } : {}),
+          });
+          return { evaluatedBy: 'system-one' as const, approved, verificationId: verification.id, notPassed, readings: r };
+        } finally {
+          clearTimeout(timer);
+        }
+      };
       ctx.registerRpc({
         method: 'payments.verifyCheckout',
         riskClass: 'admin',
         description: 'Run single-request fused System One pre-checkout verification (merchant, cart, terms, recurring, shipping; never accepts raw PAN/CVV)',
-        inputSchema: z.object({
-          sessionId: z.string().trim().min(1),
-          requestedStore: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-          domain: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-          merchantName: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-          requestedItem: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-          requestedQuantity: z.number().int().positive(),
-          item: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-          quantity: z.number().int().positive(),
-          unitPrice: z.string().trim().min(1),
-          total: z.string().trim().min(1),
-          terms: z.string(),
-          shippingName: z.string().optional(),
-          shippingCost: z.string().optional(),
-          shippingAddressId: z.string().trim().min(1).optional(),
-          currency: currencyCodeSchema.optional(),
-        }),
-        handler: async (p) => {
-          const sessionId = assertOwnerSession('payments.verifyCheckout', p.sessionId)!;
-          assertVerifiedSession('payments.verifyCheckout', sessionId, false);
-          assertNoRawCardOrCvv(p.requestedStore, 'requestedStore');
-          assertNoRawCardOrCvv(p.domain, 'domain');
-          assertNoRawCardOrCvv(p.merchantName, 'merchantName');
-          assertNoRawCardOrCvv(p.requestedItem, 'requestedItem');
-          assertNoRawCardOrCvv(p.item, 'item');
-          assertNoRawCardOrCvv(p.unitPrice, 'unitPrice');
-          assertNoRawCardOrCvv(p.total, 'total');
-          assertNoRawCardOrCvv(p.terms, 'terms');
-          if (p.shippingName !== undefined) assertNoRawCardOrCvv(p.shippingName, 'shippingName');
-          if (p.shippingCost !== undefined) assertNoRawCardOrCvv(p.shippingCost, 'shippingCost');
-          const rawInputs = {
-            requestedStore: p.requestedStore,
-            domain: p.domain,
-            merchantName: p.merchantName,
-            requestedItem: p.requestedItem,
-            item: p.item,
-            unitPrice: p.unitPrice,
-            total: p.total,
-            terms: p.terms,
-            ...(p.shippingName !== undefined ? { shippingName: p.shippingName } : {}),
-            ...(p.shippingCost !== undefined ? { shippingCost: p.shippingCost } : {}),
-          };
-          if (redactor.containsLiveMaterial(JSON.stringify(rawInputs), sessionId)) {
-            throw new Error('Refused payments.verifyCheckout: live card material detected in verification payload.');
-          }
-          const shippingAddr = p.shippingAddressId ? getStore().getAddress(p.shippingAddressId) : null;
-          if (p.shippingAddressId && !shippingAddr) {
-            throw new Error(`Unknown shipping address: ${p.shippingAddressId}`);
-          }
-          const currency = normalizeCurrencyCode(p.currency);
-          const parsedTotalMinor = parseMinorUnits(p.total, currency);
-          const scrub = (raw: string): string => redactor.redact(redactLocalText(raw, options?.getExtraSecrets?.()), sessionId);
-          const safeState = {
-            requestedStore: scrub(p.requestedStore),
-            domain: scrub(p.domain),
-            merchantName: scrub(p.merchantName),
-            requestedItem: scrub(p.requestedItem),
-            requestedQuantity: p.requestedQuantity,
-            item: scrub(p.item),
-            quantity: p.quantity,
-            unitPrice: scrub(p.unitPrice),
-            total: scrub(p.total),
-            terms: scrub(p.terms),
-            preference: scrub(shippingAddr ? `${shippingAddr.label} (${shippingAddr.city}, ${shippingAddr.postalCode})` : 'standard'),
-            shippingOption: { name: scrub(p.shippingName ?? 'Standard'), cost: scrub(p.shippingCost ?? '$0.00'), eta: 'standard' },
-            label: `${scrub(p.item)} — ${scrub(p.total)}`,
-          };
-          const serializedState = JSON.stringify(safeState);
-          if (redactor.containsLiveMaterial(serializedState, p.sessionId)) {
-            throw new Error('Refused payments.verifyCheckout: live card material detected in verification payload.');
-          }
-          const port = options?.judgmentPort?.();
-          if (!port) {
-            return { evaluatedBy: 'classic', approved: false, reason: 'No System One port configured; owner confirmation required.' };
-          }
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(new Error('Checkout verification timed out')), 15_000);
-          unrefTimer(timer);
-          try {
-            const run = await composedCheckoutVerificationBattery.run(port, safeState, {
-              site: 'mod-payments.verify-checkout',
-              signal: controller.signal,
-            });
-            const r = run.readings;
-            const approved =
-              r.merchant.trusted_match.outcome === 'act' && r.merchant.trusted_match.verdict === 'yes'
-              && r.cartLine.matches_request.outcome === 'act' && r.cartLine.matches_request.verdict === 'yes'
-              && r.terms.acceptable_terms.outcome === 'act' && r.terms.acceptable_terms.verdict === 'yes'
-              && r.recurring.is_recurring.outcome === 'act' && r.recurring.is_recurring.verdict === 'no'
-              && r.shipping.matches_preference.outcome === 'act' && r.shipping.matches_preference.verdict === 'yes';
-            run.recordAction(approved ? 'checkout:verified' : 'checkout:ask-owner');
-            const verification = getWindows().recordVerification({
-              sessionId: p.sessionId,
-              merchantDomain: safeState.domain,
-              merchantName: safeState.merchantName,
-              totalMinor: parsedTotalMinor,
-              currency,
-              item: safeState.item,
-              quantity: p.quantity,
-              approved,
-              ...(shippingAddr ? { shippingAddressId: shippingAddr.id } : {}),
-            });
-            return { evaluatedBy: 'system-one', approved, verificationId: verification.id, readings: r };
-          } finally {
-            clearTimeout(timer);
-          }
-        },
+        inputSchema: verifyCheckoutSchema,
+        handler: async (p) => handleVerifyCheckout(p),
       });
 
       // Isolated encrypted card material RPCs (never stored in SQLite, never echoed; transport derived server-side)
@@ -1316,24 +1320,25 @@ export function createPaymentsModule(
 
         // Enforce checkout verification when a verificationId is supplied OR when judgmentPort/requireCheckoutVerification is enabled
         const requireVerification = Boolean(options?.requireCheckoutVerification || options?.judgmentPort?.());
+        const verifyWith = methodName === 'payments_window_open' ? 'payments_checkout_verify' : 'payments.verifyCheckout';
         if (p.verificationId) {
           const ver = getWindows().getVerification(p.verificationId);
           if (!ver || !ver.approved || ver.expiresAt <= Date.now()) {
             throw new Error(`Checkout verification "${p.verificationId}" is missing, unapproved, or expired.`);
           }
           if (ver.consumedAt !== undefined) {
-            throw new Error(`Checkout verification "${p.verificationId}" has already been consumed (single-use; run payments.verifyCheckout again).`);
+            throw new Error(`Checkout verification "${p.verificationId}" has already been consumed (single-use; run ${verifyWith} again).`);
           }
           if (!ver.sessionId || ver.sessionId !== p.sessionId) {
             throw new Error(
               !ver.sessionId
-                ? `Checkout verification "${p.verificationId}" is missing a bound sessionId (fail-closed; run payments.verifyCheckout again).`
+                ? `Checkout verification "${p.verificationId}" is missing a bound sessionId (fail-closed; run ${verifyWith} again).`
                 : `Checkout verification "${p.verificationId}" belongs to a different session.`,
             );
           }
           if (!ver.itemDigest) {
             throw new Error(
-              `Checkout verification "${p.verificationId}" is missing a bound itemDigest (fail-closed; run payments.verifyCheckout again).`,
+              `Checkout verification "${p.verificationId}" is missing a bound itemDigest (fail-closed; run ${verifyWith} again).`,
             );
           }
           const reqItem = redactor.redact(redactLocalText(p.item ?? p.summary, options?.getExtraSecrets?.()), p.sessionId);
@@ -1359,7 +1364,7 @@ export function createPaymentsModule(
             throw new Error(`Checkout verification "${p.verificationId}" shippingAddressId does not match requested shippingAddressId.`);
           }
         } else if (requireVerification) {
-          throw new Error('Checkout verification is required before opening a purchase window — run payments.verifyCheckout and pass verificationId.');
+          throw new Error(`Checkout verification is required before opening a purchase window — run ${verifyWith} and pass verificationId.`);
         }
 
         const willAutoApproveStanding = Boolean(
@@ -1376,7 +1381,7 @@ export function createPaymentsModule(
         if (!cap.allowed) throw new Error(cap.reason);
 
         if (p.verificationId && !getWindows().consumeVerification(p.verificationId)) {
-          throw new Error(`Checkout verification "${p.verificationId}" has already been consumed (single-use; run payments.verifyCheckout again).`);
+          throw new Error(`Checkout verification "${p.verificationId}" has already been consumed (single-use; run ${verifyWith} again).`);
         }
 
         const win = getWindows().openWindow({
@@ -1963,17 +1968,23 @@ export function createPaymentsModule(
           }),
       });
 
+      const toolVerifySchema = checkoutExtractSchema.extend({
+        requestedItem: z.string().trim().min(1).optional(),
+        requestedQuantity: z.number().int().positive().optional(),
+        requestedStore: z.string().trim().min(1).optional(),
+        shippingAddressId: z.string().trim().min(1).optional(),
+      });
       ctx.registerTool?.({
         name: 'payments_checkout_verify',
-        description: 'Verify checkout line items, discounts, shipping, tax, and fees against stated total using zero-tolerance minor-unit math before opening a purchase window.',
+        description: 'Verify checkout line items, discounts, shipping, tax, and fees against stated total using zero-tolerance minor-unit math before opening a purchase window. With a decision model set it also checks the shop, the item, the terms, repeated charges and the shipping, and gives in openWith the verificationId and the other values payments_window_open needs. For that, say in requestedItem and requestedQuantity what the user asked for, in requestedStore the shop they named, in termsText the terms the page shows, and give the shippingAddressId if you will open the purchase with one.',
         riskClass: 'read',
-        inputSchema: checkoutExtractSchema,
+        inputSchema: toolVerifySchema,
         activityLabel: (input) => `Verifying checkout at ${redactLocalText(String((input as { merchantName?: unknown })?.merchantName ?? 'merchant'), options?.getExtraSecrets?.())}`,
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
             const sid = resolveToolSessionId('payments_checkout_verify', toolCtx);
             if (sid) assertVerifiedSession('payments_checkout_verify', sid, false);
-            const parsed = checkoutExtractSchema.parse(input);
+            const parsed = toolVerifySchema.parse(input);
             assertNoRawCardOrCvv(parsed.merchantName, 'merchantName');
             assertNoRawCardOrCvv(parsed.merchantDomain, 'merchantDomain');
             if (parsed.shippingTierLabel !== undefined) assertNoRawCardOrCvv(parsed.shippingTierLabel, 'shippingTierLabel');
@@ -1984,7 +1995,52 @@ export function createPaymentsModule(
             if (redactor.containsLiveMaterial(JSON.stringify(parsed), sid)) {
               throw new Error('Refused payments_checkout_verify: live card material detected in checkout payload.');
             }
-            return { data: extractAndVerifyCheckout(parsed) };
+            const receipt = extractAndVerifyCheckout(parsed);
+            // Opening a purchase asks for the decision model's check when one is set, so it is made here
+            if (!receipt.ok || !options?.judgmentPort?.()) return { data: receipt };
+            if (parsed.requestedItem === undefined) {
+              return { data: { ...receipt, approved: false, reason: 'Say in requestedItem what the user asked for, and in requestedQuantity how many, then verify again.' } };
+            }
+            const [first, ...others] = receipt.items;
+            const item = others.length === 0 ? first!.name : receipt.items.map((i) => `${i.quantity} x ${i.name}`).join('; ');
+            const quantity = others.length === 0 ? first!.quantity : 1;
+            const merchantDomain = extractCanonicalHostname(parsed.merchantDomain) ?? parsed.merchantDomain;
+            const check = await handleVerifyCheckout({
+              sessionId: requireToolSessionId('payments_checkout_verify', toolCtx),
+              requestedStore: parsed.requestedStore ?? parsed.merchantName,
+              domain: merchantDomain,
+              merchantName: parsed.merchantName,
+              requestedItem: parsed.requestedItem,
+              requestedQuantity: parsed.requestedQuantity ?? 1,
+              item,
+              quantity,
+              unitPrice: formatMinorUnits(others.length === 0 ? first!.unitPriceMinor : receipt.itemsSubtotalMinor, receipt.currency),
+              total: String(parsed.statedTotal),
+              terms: parsed.termsText ?? 'None given.',
+              ...(parsed.shippingTierLabel ? { shippingName: parsed.shippingTierLabel } : {}),
+              shippingCost: formatMinorUnits(receipt.shippingMinor, receipt.currency),
+              ...(parsed.shippingAddressId ? { shippingAddressId: parsed.shippingAddressId } : {}),
+              currency: receipt.currency,
+            }, 'payments_checkout_verify');
+            if (check.evaluatedBy !== 'system-one' || !check.approved) {
+              const open = check.evaluatedBy === 'system-one' ? check.notPassed.join('; ') : check.reason;
+              return { data: { ...receipt, approved: false, reason: `The purchase can't be opened: the check could not make sure that ${open}. Tell the user.` } };
+            }
+            return {
+              data: {
+                ...receipt,
+                approved: true,
+                openWith: {
+                  verificationId: check.verificationId,
+                  merchantDomain,
+                  item,
+                  quantity,
+                  totalMinor: receipt.statedTotalMinor,
+                  currency: receipt.currency,
+                  ...(parsed.shippingAddressId ? { shippingAddressId: parsed.shippingAddressId } : {}),
+                },
+              },
+            };
           }),
       });
 

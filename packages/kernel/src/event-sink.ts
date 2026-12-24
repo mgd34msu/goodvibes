@@ -2121,6 +2121,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     });
   }
 
+  /** Keep the tool outputs a session came with from another machine. */
+  addToolOutputs(sessionId: string, outputs: ReadonlyArray<{ readonly turnId: string; readonly callId: string; readonly text: string }>): void {
+    this.db.transaction(() => {
+      const insert = this.db.query('INSERT OR REPLACE INTO tool_outputs (session_id, turn_id, call_id, body) VALUES (?, ?, ?, ?)');
+      for (const o of outputs) insert.run(sessionId, o.turnId, o.callId, Bun.zstdCompressSync(o.text));
+    })();
+  }
+
   /** Give a session's copy the tool outputs of the turns it was copied with. */
   copyToolOutputs(fromSessionId: string, toSessionId: string): void {
     this.db.query(`

@@ -4,9 +4,14 @@ import { homedir, userInfo } from 'node:os';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
 import {
+  boundToolOutput,
   DriverIdSchema,
-  holdsOnlyStarted,
+  endRunsInCopy,
   MAX_HANDOFF_SUBAGENT_DEPTH,
+  MAX_SESSION_NOTE_CHARS,
+  MAX_SESSION_NOTES,
+  movePartsForCleaning,
+  SessionNoteSchema,
   ThreadHandoffBundleV2Schema,
   type CheckpointRecord,
   type DriverId,
@@ -16,6 +21,7 @@ import {
   type HandoffSubagentBundle,
   type HandoffSubagentDepth2,
   type HandoffSubagentDepth3,
+  type MessagePart,
   type MessageRecord,
   type ModuleContext,
   type PermissionMode,
@@ -24,7 +30,13 @@ import {
 } from '@goodvibes/contracts';
 import type { ContextEditEntry } from '@goodvibes/driver-native';
 import { STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
-import { redactExportText, redactLocalText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
+import {
+  redactExportText,
+  redactLocalText,
+  redactTextPreservingLines,
+  redactValue,
+  type ExportRedactionContext,
+} from '@goodvibes/redaction';
 import {
   buildSanitizedEnv,
   pinnedHttpRequestAnyAddress,
@@ -70,6 +82,8 @@ export const MAX_HANDOFF_CHUNK_BYTES = 1024 * 1024; // 1 MiB per RPC chunk
 const MAX_PENDING_HANDOFFS_TOTAL = 16;
 const MAX_PENDING_HANDOFFS_PER_PRINCIPAL = 4;
 const MAX_PEER_BYTES_PER_WINDOW = 128 * 1024 * 1024; // 128 MiB / 10 min per peer
+/** The most tool output and notes sent along, the newest first. */
+const MAX_HANDOFF_SHOWN_CHARS = 16 * 1024 * 1024;
 const PEER_QUOTA_WINDOW_MS = 10 * 60_000;
 const HANDOFF_TRANSFER_TTL_MS = 10 * 60_000;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
@@ -80,6 +94,10 @@ const HandoffEnvelopeV2Schema = z.object({
   targetProjectId: z.string().min(1).max(256).optional(),
   gitBundleBase64: z.string().optional(),
   subagentGitBundles: z.record(z.string().min(1).max(256), z.string()).optional(),
+  /** What tool calls gave back, by the session they were made in. */
+  toolOutputs: z.record(z.string().min(1).max(256), z.array(z.object({ turnId: z.string(), callId: z.string(), text: z.string() }))).optional(),
+  /** Text shown between messages, by session. */
+  notes: z.record(z.string().min(1).max(256), z.array(SessionNoteSchema).max(MAX_SESSION_NOTES)).optional(),
   warnings: z.array(z.string()).optional(),
 });
 
@@ -213,14 +231,50 @@ function redactMessageForHandoff(
   message: MessageRecord,
   exportCtx: ExportRedactionContext,
 ): MessageRecord {
-  // Where a reply's pieces begin and what its calls gave back are kept on this machine only.
-  const { parts: _parts, tools, ...sent } = message;
-  return redactValue(
-    { ...sent, ...(tools ? { tools: tools.map(({ output: _output, ...tool }) => tool) } : {}) },
-    'export',
-    exportCtx,
-  ) as MessageRecord;
+  const safe = redactValue(message, 'export', exportCtx) as MessageRecord;
+  return message.parts && safe.parts
+    ? { ...safe, parts: moveParts(message, safe, safe.parts, (text) => redactExportText(text, exportCtx)) }
+    : safe;
 }
+
+/** The parts of a message whose text and thinking were cleaned, pointing to where theirs begin now. */
+function moveParts(
+  before: MessageRecord,
+  after: Pick<MessageRecord, 'content' | 'thinking'>,
+  cleaned: readonly MessagePart[],
+  clean: (text: string) => string,
+): MessagePart[] {
+  const parts = before.parts ?? [];
+  const moved = movePartsForCleaning(parts, before.content, before.thinking ?? '', clean);
+  const isMoved = clean(before.content) === after.content && clean(before.thinking ?? '') === (after.thinking ?? '');
+  const seen = new Set<string>();
+  return parts.flatMap((p, i): MessagePart[] => {
+    if (p.kind !== 'text' && p.kind !== 'thinking') return cleaned[i] ? [cleaned[i]] : [];
+    if (isMoved) return [moved[i]!];
+    // Structured text is cleaned as a whole, so nothing tells where in it a later part begins.
+    if (seen.has(p.kind)) return [];
+    seen.add(p.kind);
+    return [p.kind === 'text' ? { kind: 'text', at: 0 } : { ...p, at: 0 }];
+  });
+}
+
+/** Parts that arrived, naming only sessions that arrived with them: any other id could be one of this host's own. */
+function linkParts(parts: readonly MessagePart[], sessionIds: ReadonlyMap<string, string>, now: number): MessagePart[] {
+  return endRunsInCopy(parts, now).flatMap((p): MessagePart[] => {
+    if (p.kind === 'agent') {
+      const sessionId = sessionIds.get(p.sessionId);
+      return sessionId ? [{ kind: 'agent', sessionId }] : [];
+    }
+    if (p.kind !== 'workflow') return [p];
+    const steps = p.run.steps.map(({ sessionId: sentId, ...step }) => {
+      const sessionId = sentId ? sessionIds.get(sentId) : undefined;
+      return sessionId ? { ...step, sessionId } : step;
+    });
+    return [{ kind: 'workflow', run: { ...p.run, runId: `ho2_${randomUUID()}`, steps } }];
+  });
+}
+
+const callKey = (turnId: string | undefined, callId: string): string => `${turnId ?? ''}\0${callId}`;
 
 function toHandoffContextEdits(
   edits: readonly ContextEditEntry[] | undefined,
@@ -484,6 +538,35 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       }
     };
 
+    const toolOutputs: NonNullable<HandoffEnvelopeV2['toolOutputs']> = {};
+    const notes: NonNullable<HandoffEnvelopeV2['notes']> = {};
+    let shownCharsLeft = MAX_HANDOFF_SHOWN_CHARS;
+    const cleanLines = (text: string): string => redactExportText(redactTextPreservingLines(text, exportCtx.secretValues), exportCtx);
+
+    /** Take along what a session shows besides its messages, as far as there is room. */
+    const exportShown = (sessionId: string, messages: readonly MessageRecord[]): void => {
+      const keptNotes: NonNullable<HandoffEnvelopeV2['notes']>[string] = [];
+      for (const note of [...daemon.sink.getSessionDetail(sessionId)?.notes ?? []].reverse()) {
+        const text = cleanLines(note.text);
+        if (text.length > shownCharsLeft) break;
+        shownCharsLeft -= text.length;
+        keptNotes.unshift({ ...note, text });
+      }
+      if (keptNotes.length > 0) notes[sessionId] = keptNotes;
+      const outputs: NonNullable<HandoffEnvelopeV2['toolOutputs']>[string] = [];
+      for (const { turnId, tools } of [...messages].reverse()) {
+        const callIds = (tools ?? []).filter((t) => t.output).map((t) => t.callId);
+        if (!turnId || callIds.length === 0 || shownCharsLeft <= 0) continue;
+        for (const { callId, text: kept } of daemon.sink.getToolOutputs(sessionId, turnId, callIds)) {
+          const text = cleanLines(kept);
+          if (text.length > shownCharsLeft) continue;
+          shownCharsLeft -= text.length;
+          outputs.push({ turnId, callId, text });
+        }
+      }
+      if (outputs.length > 0) toolOutputs[sessionId] = outputs;
+    };
+
     const exportNodeCommon = async (sessionId: string): Promise<{
       readonly session: ThreadHandoffBundleV2['session'];
       readonly messages: MessageRecord[];
@@ -516,9 +599,9 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         'export',
         exportCtx,
       ) as ThreadHandoffBundleV2['session'];
-      const fullMessages = daemon.sink.listMessages(sessionId)
-        .filter((m) => !holdsOnlyStarted(m))
-        .map((m) => redactMessageForHandoff(m, exportCtx));
+      const sourceMessages = daemon.sink.listMessages(sessionId);
+      const fullMessages = sourceMessages.map((m) => redactMessageForHandoff(m, exportCtx));
+      exportShown(sessionId, sourceMessages);
       const contextEdits = toHandoffContextEdits(daemon.pendingContextEdits.get(sessionId), exportCtx);
       const queued = daemon.sink.listQueued(sessionId).map((q) => ({
         ...q,
@@ -644,6 +727,8 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       ...(input.targetProjectId ? { targetProjectId: input.targetProjectId } : {}),
       ...(rootCommon.gitBundleBase64 ? { gitBundleBase64: rootCommon.gitBundleBase64 } : {}),
       ...(Object.keys(subagentGitBundles).length > 0 ? { subagentGitBundles } : {}),
+      ...(Object.keys(toolOutputs).length > 0 ? { toolOutputs } : {}),
+      ...(Object.keys(notes).length > 0 ? { notes } : {}),
       ...(exportWarnings.length > 0 ? { warnings: exportWarnings } : {}),
     };
   };
@@ -730,6 +815,8 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     let totalImportedMessages = 0;
     let totalImportedCheckpoints = 0;
     const subagentSessionIds: string[] = [];
+    /** The sessions made here, by the ids they had where they came from. */
+    const arrivedSessionIds = new Map<string, string>();
     let rootQuarantineBranch: string | undefined;
     let rootQuarantineWorktreePath: string | undefined;
 
@@ -845,6 +932,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         ...(quarantineBranch ? { branchName: quarantineBranch } : {}),
       });
       createdSessionIds.push(created.id);
+      arrivedSessionIds.set(node.session.id, created.id);
       if (depth > 0) {
         subagentSessionIds.push(created.id);
       }
@@ -869,27 +957,57 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       }
 
       const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [];
-      let msgIdx = 0;
-      for (const m of node.messages) {
-        const safeRole: 'user' | 'assistant' = m.role === 'assistant' ? 'assistant' : 'user';
+      const clean = (text: string): string => redactLocalText(text, secretVals);
+      const outputs = (validated.toolOutputs?.[node.session.id] ?? []).map((o) => ({
+        ...o,
+        text: boundToolOutput({ kind: 'text', text: redactTextPreservingLines(o.text, secretVals) }).text,
+      }));
+      const arrivedOutputs = new Set(outputs.map((o) => callKey(o.turnId, o.callId)));
+      const messageIds = new Map<string, string>();
+      /** Its messages, once the agents they started have sessions here. */
+      const arrivedMessages = (): typeof batch => node.messages.map((m, msgIdx) => {
         const rawContent = m.role === 'system' ? `[Transferred system note] ${m.content}` : m.content;
-        const safeMsg: MessageRecord = {
-          id: `ho2_${now}_${depth}_${msgIdx}_${randomBytes(2).toString('hex')}`,
+        const content = clean(rawContent);
+        const thinking = m.thinking ? clean(m.thinking) : undefined;
+        const tools = m.tools?.map(({ output, ...call }) => ({
+          ...call,
+          ...(output && arrivedOutputs.has(callKey(m.turnId, call.callId)) ? { output } : {}),
+        }));
+        const parts = m.role === 'assistant' && m.parts
+          ? moveParts(m, { content, thinking }, redactValue(m.parts, 'local', { secretValues: secretVals }) as MessagePart[], clean)
+          : undefined;
+        const id = `ho2_${now}_${depth}_${msgIdx}_${randomBytes(2).toString('hex')}`;
+        messageIds.set(m.id, id);
+        const message: MessageRecord = {
+          id,
           sessionId: created.id,
-          role: safeRole,
-          content: redactLocalText(rawContent, secretVals),
-          deliveryState: 'sent',
-          ...(m.thinking ? { thinking: redactLocalText(m.thinking, secretVals) } : {}),
-          ...(m.tools ? { tools: redactValue(m.tools, 'local', { secretValues: secretVals }) as MessageRecord['tools'] } : {}),
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          content,
+          deliveryState: m.deliveryState === 'failed' ? 'failed'
+            : m.deliveryState === 'cancelled' || m.deliveryState === 'streaming' ? 'cancelled' : 'sent',
+          ...(thinking ? { thinking } : {}),
+          ...(tools ? { tools: redactValue(tools, 'local', { secretValues: secretVals }) as MessageRecord['tools'] } : {}),
           ...(m.attachments ? { attachments: redactValue(m.attachments, 'local', { secretValues: secretVals }) as MessageRecord['attachments'] } : {}),
+          ...(parts ? { parts: linkParts(parts, arrivedSessionIds, now) } : {}),
+          ...(m.usage ? { usage: m.usage } : {}),
+          ...(m.model ? { model: clean(m.model) } : {}),
+          ...(m.error ? { error: clean(m.error) } : {}),
           ...(m.turnId ? { turnId: m.turnId } : {}),
           createdAt: m.createdAt ?? (now + msgIdx),
           updatedAt: m.updatedAt ?? m.createdAt ?? (now + msgIdx),
         };
-        batch.push({ sessionId: created.id, event: { type: 'message.upserted', message: safeMsg } });
-        msgIdx += 1;
-        totalImportedMessages += 1;
-      }
+        return { sessionId: created.id, event: { type: 'message.upserted', message } };
+      });
+      const arrivedNotes = (): typeof batch => (validated.notes?.[node.session.id] ?? []).flatMap((note) => {
+        const { afterMessageId: sentAfter, ...rest } = note;
+        const afterMessageId = sentAfter ? messageIds.get(sentAfter) : undefined;
+        if (sentAfter && !afterMessageId) return [];
+        const text = redactTextPreservingLines(note.text, secretVals).slice(0, MAX_SESSION_NOTE_CHARS);
+        return [{
+          sessionId: created.id,
+          event: { type: 'session.noted', note: { ...rest, sessionId: created.id, text, ...(afterMessageId ? { afterMessageId } : {}) } },
+        }];
+      });
 
       // Restore context edits in memory
       if (node.contextEdits.length > 0) {
@@ -973,10 +1091,6 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         }
       }
 
-      if (batch.length > 0) {
-        daemon.sink.commit(batch);
-      }
-
       // UNCONDITIONAL untrusted arrival fencing on EVERY arrived session & subagent:
       daemon.markPeerExposed(created.id);
       daemon.exposure.record(created.id, 'mcp', `handoff-v2:${originId}`);
@@ -1040,6 +1154,12 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         await importTreeNode(child, depth + 1, created.id, childGitBundle);
       }
 
+      const messages = arrivedMessages();
+      const arrived = [...messages, ...arrivedNotes(), ...batch];
+      if (arrived.length > 0) daemon.sink.commit(arrived);
+      daemon.sink.addToolOutputs(created.id, outputs);
+      totalImportedMessages += messages.length;
+
       return created.id;
     };
 
@@ -1085,7 +1205,12 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       scrubOnSecretFallback: input.scrubOnSecretFallback,
       extraSecrets: [trimmedBearer],
     });
-    const payloadBuf = Buffer.from(JSON.stringify(envelope), 'utf8');
+    let payloadBuf = Buffer.from(JSON.stringify(envelope), 'utf8');
+    // The conversation goes before what is shown beside it.
+    for (const without of [{ toolOutputs: undefined }, { toolOutputs: undefined, notes: undefined }]) {
+      if (payloadBuf.byteLength <= MAX_HANDOFF_V2_BYTES) break;
+      payloadBuf = Buffer.from(JSON.stringify({ ...envelope, ...without }), 'utf8');
+    }
     if (payloadBuf.byteLength > MAX_HANDOFF_V2_BYTES) {
       throw new Error(`Handoff v2 payload (${payloadBuf.byteLength} bytes) exceeds 64 MiB hard cap`);
     }

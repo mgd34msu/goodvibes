@@ -795,6 +795,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
             role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
             content: `Message number ${i}`,
             ...(i === 1 ? { thinking: 'Deep reasoning preserved in v2' } : {}),
+            ...(i === 209 ? { turnId: 't_last' } : {}),
             deliveryState: 'sent' as const,
             createdAt: now + i,
             updatedAt: now + i,
@@ -828,6 +829,46 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
         message: { id: 'cm_1', sessionId: childSess.id, role: 'assistant', content: 'Child output', deliveryState: 'sent', createdAt: now + 400, updatedAt: now + 400 },
       },
     }]);
+    // The last reply ran a command, started the child and a workflow, and failed; a notice was shown after it
+    const otherSess = srcDaemon.engine.createSession({ projectId: srcProj.id, title: 'Not handed off' });
+    srcDaemon.sink.commit([{
+      sessionId: rootSess.id,
+      event: {
+        type: 'message.upserted',
+        message: {
+          id: 'm_209',
+          sessionId: rootSess.id,
+          turnId: 't_last',
+          role: 'assistant',
+          content: 'Before.After.',
+          deliveryState: 'failed',
+          error: 'Out of credit',
+          usage: { inputTokens: 1200, outputTokens: 34, costUsd: 0.5 },
+          tools: [
+            { callId: 'c_kept', toolName: 'bash', status: 'done', label: 'ls', startedAt: now, output: { kind: 'text', lines: 1 } },
+            { callId: 'c_lost', toolName: 'bash', status: 'done', label: 'pwd', startedAt: now, output: { kind: 'text', lines: 1 } },
+          ],
+          parts: [
+            { kind: 'text', at: 0 },
+            { kind: 'tool', callId: 'c_kept' },
+            { kind: 'agent', sessionId: childSess.id },
+            { kind: 'agent', sessionId: otherSess.id },
+            { kind: 'text', at: 7 },
+            {
+              kind: 'workflow',
+              run: {
+                runId: 'run_1', name: 'Checks', status: 'running', startedAt: now,
+                steps: [{ id: 's1', name: 'Look', kind: 'prompt', dependsOn: [], status: 'running', attempts: 1, sessionId: childSess.id }],
+              },
+            },
+          ],
+          createdAt: now + 209,
+          updatedAt: now + 209,
+        },
+      },
+    }]);
+    srcDaemon.sink.addToolOutputs(rootSess.id, [{ turnId: 't_last', callId: 'c_kept', text: 'feature.ts\nREADME.md' }]);
+    srcDaemon.engine.addNote({ sessionId: rootSess.id, id: 'n_1', text: 'Switched model', tone: 'plain' });
     const grandChildSess = srcDaemon.engine.createSession({ projectId: srcProj.id, parentSessionId: childSess.id, title: 'Grandchild Subagent' });
     srcDaemon.sink.commit([{
       sessionId: grandChildSess.id,
@@ -862,6 +903,20 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     expect(arrivedDetail?.messages.length).toBe(210);
     expect(arrivedDetail?.messages[1]?.thinking).toBe('Deep reasoning preserved in v2');
     expect(arrivedDetail?.checkpoints.length).toBe(1);
+    const lastReply = arrivedDetail!.messages[209]!;
+    expect(lastReply).toMatchObject({ deliveryState: 'failed', error: 'Out of credit', usage: { inputTokens: 1200, outputTokens: 34, costUsd: 0.5 } });
+    // Only the agent that came along is linked, and the workflow no longer runs
+    expect(lastReply.parts).toMatchObject([
+      { kind: 'text', at: 0 },
+      { kind: 'tool', callId: 'c_kept' },
+      { kind: 'agent', sessionId: remoteCommit.subagentSessionIds[0]! },
+      { kind: 'text', at: 7 },
+      { kind: 'workflow', run: { name: 'Checks', status: 'interrupted', steps: [{ sessionId: remoteCommit.subagentSessionIds[0]! }] } },
+    ]);
+    // A call whose output is not here says so by having none
+    expect(lastReply.tools?.map((t) => Boolean(t.output))).toEqual([true, false]);
+    expect(dstDaemon.sink.getToolOutputs(remoteCommit.sessionId, 't_last', ['c_kept'])).toEqual([{ callId: 'c_kept', text: 'feature.ts\nREADME.md' }]);
+    expect(arrivedDetail?.notes).toMatchObject([{ text: 'Switched model', afterMessageId: lastReply.id }]);
     expect(dstDaemon.engine.getSessionOverrides(remoteCommit.sessionId)?.turnInputParty?.party).toBe('other');
     expect(dstDaemon.fleet.listNodes(true).some((n) => n.sessionId === remoteCommit.subagentSessionIds[0])).toBe(true);
 

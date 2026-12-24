@@ -1745,6 +1745,7 @@ export function PersonalView(props: {
                       <input className="gv-input" type="password" autoComplete="off" placeholder="CVV (optional)" maxLength={4} value={cardVaultCvv} onChange={(e) => setCardVaultCvv(e.target.value.replace(/\D/g, '').slice(0, 4))} />
                       <input className="gv-input" placeholder="Postal code (optional)" value={cardVaultPostal} onChange={(e) => setCardVaultPostal(e.target.value)} />
                     </div>
+                    <div className="gv-muted" style={{ fontSize: 12 }}>The CVV is never saved. It is kept in memory for the next purchase, and gone after it or after a restart.</div>
                     <div className="gv-row-wrap">
                       <button
                         type="button"
@@ -1755,8 +1756,6 @@ export function PersonalView(props: {
                           if (!targetCard) return;
                           const num = cardVaultNumber;
                           const cvv = cardVaultCvv;
-                          setCardVaultNumber('');
-                          setCardVaultCvv('');
                           void runGuardedMutation(
                             (c) => c.call('payments.card.set', {
                               profileId: targetCard.id,
@@ -1767,6 +1766,7 @@ export function PersonalView(props: {
                               ...(cvv.trim() ? { securityCode: cvv.trim() } : {}),
                             }),
                             async () => {
+                              setCardVaultNumber(''); setCardVaultCvv('');
                               setCardVaultHolder(''); setCardVaultPostal('');
                               setCardVaultStatus(`Stored encrypted card material for ${targetCard.label}`);
                               await loadTab('payments');

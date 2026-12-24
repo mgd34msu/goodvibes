@@ -425,14 +425,19 @@ describe('mod-payments', () => {
   test('1//CVV never persisted at rest, multi-currency FX caps, terms substring bypass blocked, and payment-input identity enforced', async () => {
     const secrets = memorySecrets();
     const cardStore = new CardMaterialStore(secrets);
-    // P0-1 #3: CVV cannot be persisted to disk-backed card material
-    expect(() => cardStore.setCardMaterial('pay_1', {
+    // P0-1 #3: a CVV typed with the card is not in what is stored; memory holds it for one purchase in any session
+    cardStore.setCardMaterial('pay_1', {
       number: TEST_PAN,
       cardholderName: 'Ada Lovelace',
       expMonth: 11,
       expYear: 2029,
       securityCode: TEST_CVV,
-    })).toThrow(/never be persisted/i);
+    });
+    expect(JSON.stringify([...secrets.map])).not.toContain(TEST_CVV);
+    expect(cardStore.readForFill('pay_1', 'sess-1')?.securityCode).toBe(TEST_CVV);
+    expect(new CardMaterialStore(secrets).readForFill('pay_1', 'sess-1')?.securityCode).toBeUndefined();
+    cardStore.clearSecurityCodeOfNextPurchase('pay_1');
+    expect(cardStore.readForFill('pay_1', 'sess-1')?.securityCode).toBeUndefined();
 
     cardStore.setCardMaterial('pay_1', {
       number: TEST_PAN,

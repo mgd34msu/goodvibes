@@ -372,7 +372,7 @@ export async function fillCard(params: {
       ok: false,
       filled: [],
       failedField: 'securityCode',
-      reason: 'Refused card fill: security code (CVV/CVC) is required but not provided for this checkout.',
+      reason: 'Refused card fill: security code (CVV/CVC) is required but not provided for this checkout. The user types it with the card in the Personal screen, under Payments; it is kept for one purchase.',
     };
   }
 

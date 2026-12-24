@@ -1058,7 +1058,7 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.card.set',
         riskClass: 'admin',
-        description: 'Store isolated encrypted card material for a registered payment profile (server-verified local/paired transport only; returns last4 summary only)',
+        description: 'Store isolated encrypted card material for a registered payment profile (server-verified local/paired transport only; returns last4 summary only). A security code given with it is held in memory for the next purchase only.',
         inputSchema: z.object({
           profileId: z.string().min(1),
           number: z.string().min(12),
@@ -1819,6 +1819,7 @@ export function createPaymentsModule(
               p.sessionId,
               p.pageId,
             );
+            cardStore.clearSecurityCodeOfNextPurchase(win.profileId);
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:error', safeErr);
             return {
               status: 'unclear' as const,
@@ -1826,6 +1827,7 @@ export function createPaymentsModule(
               reason: `Order submit threw an unexpected error (${safeErr}); verify merchant receipt before retrying to avoid duplicate charge. ${UNCONFIRMED_ORDER_NOTE}`,
             };
           }
+          if (res.status !== 'refused') cardStore.clearSecurityCodeOfNextPurchase(win.profileId);
           if (res.status === 'refused') {
             // This time the order was not sent. One that was sent before, up to a check by the bank, still counts.
             if (!sentBefore) getWindows().dropUnconfirmedOrder(p.windowId);

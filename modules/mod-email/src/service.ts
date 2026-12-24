@@ -440,6 +440,8 @@ export class EmailService {
     readonly subject: string;
     readonly body: string;
     readonly receivedAt?: number | undefined;
+    /** When the mail reached the mailbox, where that differs from the date it carries. */
+    readonly arrivedAt?: number | undefined;
     readonly externalId?: string | undefined;
     readonly accountId?: string | undefined;
     readonly threadId?: string | undefined;
@@ -537,6 +539,7 @@ export class EmailService {
       rawFromAddr: rawFromForTriage,
       subject,
       receivedAt,
+      ...(input.arrivedAt !== undefined ? { arrivedAt: input.arrivedAt } : {}),
     });
     if (notice.matchedExpectationIds.length > 0) {
       this.db.query('UPDATE mod_emails SET triage_status = ? WHERE id = ?').run('matched', finalId);
@@ -973,6 +976,7 @@ export class EmailService {
         subject: m.subject,
         body: m.body,
         ...(m.receivedAt !== undefined ? { receivedAt: m.receivedAt } : {}),
+        ...(m.arrivedAt !== undefined ? { arrivedAt: m.arrivedAt } : {}),
         ...(m.messageId ? { messageId: m.messageId } : {}),
         ...(m.inReplyTo ? { inReplyTo: m.inReplyTo } : {}),
         ...(m.references ? { references: m.references } : {}),
@@ -1225,6 +1229,7 @@ export class EmailService {
           subject: m.subject || '(no subject)',
           body: m.body,
           ...(m.receivedAt !== undefined ? { receivedAt: m.receivedAt } : {}),
+          ...(m.arrivedAt !== undefined ? { arrivedAt: m.arrivedAt } : {}),
           ...(m.messageId ? { messageId: m.messageId } : {}),
           ...(m.inReplyTo ? { inReplyTo: m.inReplyTo } : {}),
           ...(m.references ? { references: m.references } : {}),

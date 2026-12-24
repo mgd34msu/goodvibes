@@ -344,6 +344,7 @@ export class InboundMailSupervisor {
 
   /**
    * Match an already-persisted inbound email against active expectations (record-before-notice).
+   * Only mail that reached the mailbox after the wait began can be what is being waited for.
    */
   triagePersistedInbound(msg: {
     readonly emailId: string;
@@ -352,7 +353,10 @@ export class InboundMailSupervisor {
     readonly rawFromAddr?: string | undefined;
     readonly subject: string;
     readonly receivedAt: number;
+    /** When the mail reached the mailbox, where that differs from the date it carries. */
+    readonly arrivedAt?: number | undefined;
   }): InboundTriageNotice {
+    const arrivedAt = msg.arrivedAt ?? msg.receivedAt;
     const now = Date.now();
     this.pruneExpiredExpectations(now);
     const active = this.listExpectations(false, MAX_EMAIL_EXPECTATIONS);
@@ -363,6 +367,8 @@ export class InboundMailSupervisor {
     for (const exp of active) {
       // Skip malformed legacy wildcard rows that have neither pattern
       if (!exp.fromPattern && !exp.subjectPattern) continue;
+      // Mail servers tell the time in whole seconds.
+      if (arrivedAt < Math.floor(exp.createdAt / 1000) * 1000) continue;
       const fromOk = !exp.fromPattern || matchesFromPattern(canonicalFrom, exp.fromPattern);
       const subjOk = !exp.subjectPattern || subjLower.includes(exp.subjectPattern);
       if (fromOk && subjOk) {

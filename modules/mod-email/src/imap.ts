@@ -46,6 +46,8 @@ export interface ImapFetchedMessage {
   readonly body: string;
   /** The date of the mail, in milliseconds; missing only when neither the mail nor the server gives one. */
   readonly receivedAt?: number | undefined;
+  /** When the server took the mail in, in milliseconds. */
+  readonly arrivedAt?: number | undefined;
   readonly attachmentNames?: readonly string[] | undefined;
 }
 
@@ -592,6 +594,7 @@ export async function fetchRecentViaImap(config: {
                 subject,
                 body: body.trim() || '[Truncated: message metadata exceeded IMAP sync buffer limit]',
                 ...(receivedAt !== undefined ? { receivedAt } : {}),
+                ...(parsedSingle.internalDate !== undefined ? { arrivedAt: parsedSingle.internalDate } : {}),
               });
               realRecoveredCount += 1;
               consecutiveSeqBufferFailures = 0;
@@ -869,6 +872,7 @@ export async function fetchRecentViaImap(config: {
           subject,
           body: body.trim(),
           ...(receivedAt !== undefined ? { receivedAt } : {}),
+          ...(rec.internalDate !== undefined ? { arrivedAt: rec.internalDate } : {}),
           ...(attachmentNames ? { attachmentNames } : {}),
         });
       }

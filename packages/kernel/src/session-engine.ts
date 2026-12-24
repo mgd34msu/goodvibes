@@ -1819,6 +1819,7 @@ export class SessionEngine {
     const policyReq = {
       sessionId: input.sessionId,
       ...(selfDriving ? { selfDriving: true } : {}),
+      ...(ownerPresent ? { ownerPresent: true } : {}),
       workspaceRoot: input.workspaceRoot,
       toolName: input.toolName,
       riskClass: input.riskClass,

@@ -2,7 +2,7 @@
  * Core policy request, decision, rule, and evaluator types for `@goodvibes/policy`.
  */
 
-import type { ApprovalScope, PermissionMode, RiskClass } from '@goodvibes/contracts';
+import type { ApprovalScope, AutonomyLevel, PermissionMode, RiskClass } from '@goodvibes/contracts';
 import type { GateCalibrationRecord } from './gate-calibration-record.ts';
 import type { TurnInputParty } from './product-reach.ts';
 import type { OwnerApproval, TaintFinding } from './taint/index.ts';
@@ -17,6 +17,12 @@ export type PolicyBatteryKind =
   | 'payment'
   | 'browser-action'
   | 'memory-promotion';
+
+/** What the user wrote, newest last, and for an agent the task it was handed. */
+export interface RequestContext {
+  readonly userRequest: readonly string[];
+  readonly task?: string | undefined;
+}
 
 export interface PolicyRequest {
   readonly sessionId: string;
@@ -35,6 +41,14 @@ export interface PolicyRequest {
   readonly mode: PermissionMode;
   /** True for a session turn at `high` or `max` autonomy with the owner present; see `sendsOutward`. */
   readonly selfDriving?: boolean | undefined;
+  /** True when the owner can answer: not for sessions a schedule or an incoming event started. Levels act as chosen only then. */
+  readonly ownerPresent?: boolean | undefined;
+  /** At `high` with the owner present the decision model decides alone. */
+  readonly autonomyLevel?: AutonomyLevel | undefined;
+  /** What the user asked for in this conversation; read only when the decision model decides alone. */
+  readonly conversation?: (() => RequestContext) | undefined;
+  /** Why a fixed rule noticed this action; told to the decision model at High instead of asking the user. */
+  readonly ruleConcern?: string | undefined;
   readonly battery?: PolicyBatteryKind | undefined;
   readonly signal?: AbortSignal | undefined;
   /** Outgoing payload fields for per-field semantic content-taint checking when a session is exposed. */
@@ -60,6 +74,8 @@ export type PolicyDecision =
       readonly decisionId?: string | undefined;
       readonly cached?: boolean | undefined;
       readonly isolateNetwork?: boolean | undefined;
+      /** Medium or High ran this like Max, because no decision model is set (`unconfigured`) or the set one failed. */
+      readonly modelUnavailableReason?: string | undefined;
     }
   | {
       readonly action: 'deny';

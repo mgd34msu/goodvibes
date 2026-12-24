@@ -169,11 +169,11 @@ describe('@goodvibes/kernel event-sourced engine', () => {
     try {
       const sink = new EventSink(':memory:');
       const engine = new SessionEngine(sink);
-      engine.setPermissionMode('yolo');
+      engine.setPermissionMode('ask');
       const proj = engine.upsertProject({ name: 'p', path: dir });
       const sess = engine.createSession({ projectId: proj.id, title: 'Reach Test' });
 
-      // 1. Product-reach action asks owner even in YOLO mode, and resolving with scope='always' clamps to 'once' and never remembers
+      // 1. Resolving a product-reach card with scope='always' clamps to 'once' and never remembers
       let askCount = 0;
       const unsub = sink.subscribe((env) => {
         if (env.event.type === 'approval.requested') {
@@ -221,6 +221,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
       expect(engine.getSessionOverrides(sess.id)?.turnInputParty).toEqual({ party: 'other', who: 'acp:peer' });
 
       // Non-owner session denies write even in yolo mode
+      engine.setPermissionMode('yolo');
       const writeGate = await engine.gateToolAction({
         sessionId: sess.id,
         turnId: 't3',

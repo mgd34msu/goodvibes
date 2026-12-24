@@ -442,6 +442,7 @@ describe('PlacesView R425 passkey step-up scope and channel listener settings hy
             enabled: true,
             listenerActive: false,
             allowedSenderIds: ['U_OWNER'],
+            accountRequired: true,
           },
           {
             id: 'ch_discord',
@@ -451,6 +452,7 @@ describe('PlacesView R425 passkey step-up scope and channel listener settings hy
             enabled: true,
             listenerActive: false,
             allowedSenderIds: ['D_OWNER'],
+            accountRequired: true,
           },
         ],
       }),
@@ -473,7 +475,7 @@ describe('PlacesView R425 passkey step-up scope and channel listener settings hy
       expect(slackInput?.value).toBe('U_OWNER');
       expect(discordInput?.value).toBe('D_OWNER');
 
-      // Clicking Start Socket on Slack forwards persisted allowedSenderIds
+      // The accounts are saved on the channel, so Start Socket on Slack sends only the channel
       const startSocketBtn = rootEl.querySelectorAll('button').find((b) => b.textContent.includes('Start Socket'));
       expect(startSocketBtn).toBeDefined();
       await act(async () => {
@@ -481,10 +483,7 @@ describe('PlacesView R425 passkey step-up scope and channel listener settings hy
         await flushMicrotasks();
       });
       const slackStartCall = client.calls.find((c) => c.method === 'channels.slack.startSocket');
-      expect(slackStartCall?.params).toEqual({
-        channelId: 'ch_slack',
-        allowedSenderIds: ['U_OWNER'],
-      });
+      expect(slackStartCall?.params).toEqual({ channelId: 'ch_slack' });
     } finally {
       await act(async () => {
         root.unmount();

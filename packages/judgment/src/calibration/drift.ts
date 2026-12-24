@@ -181,7 +181,8 @@ export function computeStatisticalDrift(
     checks: FixtureCheck[];
     requestedModels: Set<string>;
     observedModels: Set<string>;
-    aliasToObserved: Map<string, Set<string>>;
+    baselineModels: Set<string>;
+    aliasToObserved: Map<string, { readonly requested: string; readonly models: Set<string> }>;
   }
 
   const byBattery = new Map<string, BatteryAccumulator>();
@@ -197,6 +198,7 @@ export function computeStatisticalDrift(
         checks: [],
         requestedModels: new Set(),
         observedModels: new Set(),
+        baselineModels: new Set(),
         aliasToObserved: new Map(),
       };
       byBattery.set(battery, acc);
@@ -206,12 +208,20 @@ export function computeStatisticalDrift(
     acc.observedModels.add(entry.model);
     allObservedModels.add(entry.model);
 
-    let resolvedForAlias = acc.aliasToObserved.get(entry.requestedModel);
+    // What can drift is one configured target, so the entry is filed under the target that answered it: a
+    // fallback's answer is a different model by design, not the same one having changed.
+    const answeredBy = entry.lineage?.attempts.findLast((attempt) => attempt.outcome === 'answered');
+    const aliasKey = answeredBy
+      ? `${answeredBy.endpointIndex}|${answeredBy.endpointKind}|${answeredBy.requestedModel}`
+      : entry.requestedModel;
+    let resolvedForAlias = acc.aliasToObserved.get(aliasKey);
     if (!resolvedForAlias) {
-      resolvedForAlias = new Set();
-      acc.aliasToObserved.set(entry.requestedModel, resolvedForAlias);
+      resolvedForAlias = { requested: answeredBy?.requestedModel ?? entry.requestedModel, models: new Set() };
+      acc.aliasToObserved.set(aliasKey, resolvedForAlias);
     }
-    resolvedForAlias.add(entry.model);
+    resolvedForAlias.models.add(entry.model);
+    // The calibrated baseline is the primary's: only its answers (and entries with no lineage) are held to it.
+    if (!answeredBy || answeredBy.endpointIndex === 0) acc.baselineModels.add(entry.model);
 
     const truth = truthOf(entry);
     if (truth && truth.checks.length > 0) {
@@ -247,10 +257,10 @@ export function computeStatisticalDrift(
 
     // 1. Model-alias version shift detection
     let modelAliasShift = false;
-    for (const [requested, resolved] of acc.aliasToObserved.entries()) {
-      if (resolved.size > 1) {
+    for (const { requested, models } of acc.aliasToObserved.values()) {
+      if (models.size > 1) {
         modelAliasShift = true;
-        const versions = [...resolved].sort();
+        const versions = [...models].sort();
         findings.push({
           battery,
           kind: 'model-alias-shift',
@@ -261,7 +271,7 @@ export function computeStatisticalDrift(
       }
     }
     if (expectedSet) {
-      const unexpected = observedModels.filter((model) => !expectedSet.has(model));
+      const unexpected = [...acc.baselineModels].sort().filter((model) => !expectedSet.has(model));
       if (unexpected.length > 0) {
         modelAliasShift = true;
         findings.push({

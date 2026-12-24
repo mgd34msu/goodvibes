@@ -47,4 +47,25 @@ describe('calendar dates', () => {
       }
     }
   });
+
+  test('deleting one date of a series leaves its other dates, and deleting the series leaves nothing of it', async () => {
+    const store = new CalendarStore(new Database(':memory:'));
+    store.importIcs(icsOf(
+      ['UID:w', 'SUMMARY:Weekly', 'RRULE:FREQ=WEEKLY;COUNT=4', 'DTSTART;TZID=America/New_York:20270301T110000'],
+      ['UID:w', 'RECURRENCE-ID;TZID=America/New_York:20270315T110000', 'SUMMARY:Weekly, moved', 'DTSTART;TZID=America/New_York:20270316T130000'],
+      ['UID:x', 'SUMMARY:Another', 'DTSTART:20270301T120000Z'],
+    ), 'imported', true);
+    const dates = (): string[] => store.range('2027-02-01T00:00:00Z', '2027-05-01T00:00:00Z')
+      .filter((ev) => ev.title !== 'Another').map((ev) => ev.startIso.slice(5, 10));
+    const idOn = (date: string): string => store.range('2027-02-01T00:00:00Z', '2027-05-01T00:00:00Z')
+      .find((ev) => ev.title !== 'Another' && ev.startIso.slice(5, 10) === date)!.id;
+    expect(dates()).toEqual(['03-01', '03-08', '03-16', '03-22']);
+    expect(await store.deleteWithSync(idOn('03-08'), 'date')).toBe(true);
+    expect(dates()).toEqual(['03-01', '03-16', '03-22']);
+    expect(await store.deleteWithSync(idOn('03-01'), 'date')).toBe(true);
+    expect(dates()).toEqual(['03-16', '03-22']);
+    expect(await store.deleteWithSync(idOn('03-22'), 'series')).toBe(true);
+    expect(dates()).toEqual([]);
+    expect(store.range('2027-02-01T00:00:00Z', '2027-05-01T00:00:00Z').map((ev) => ev.title)).toEqual(['Another']);
+  });
 });

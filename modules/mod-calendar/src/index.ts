@@ -37,7 +37,7 @@ import {
   resolveContainedCaldavResourceUrl,
   type RsvpStatus,
 } from './caldav.ts';
-import { createIcsTimeReader } from './ics-times.ts';
+import { createIcsTimeReader, type IcsTime } from './ics-times.ts';
 import {
   isValidCalendarDate,
   isValidIanaTimeZone,
@@ -81,6 +81,8 @@ export interface CalendarEventRecord {
   readonly remoteHref?: string | undefined;
   readonly remoteUid?: string | undefined;
   readonly accountId?: string | undefined;
+  /** The provider's id of the series this is one date of: Google and Microsoft give a series as single events. */
+  readonly seriesUid?: string | undefined;
   readonly untrustedExternal?: boolean | undefined;
 }
 
@@ -107,6 +109,7 @@ interface CalendarEventRow {
   readonly untrusted_external: number | null;
   readonly all_day: number | null;
   readonly cancelled: number | null;
+  readonly series_uid: string | null;
 }
 
 const DAY_MS = 86_400_000;
@@ -1063,13 +1066,17 @@ export function expandRruleOccurrences(
   return results.sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
 }
 
-export function removeRecurrenceOverrideFromIcs(
+/**
+ * Take one date out of the series in a remote iCalendar resource: the event that replaces it, if it was changed, goes, and
+ * the series is told to skip it. `dateIso` is the date the series gives it, not the one it may have been moved to.
+ */
+export function removeDateFromIcs(
   icsData: string,
-  targetRecurrenceIso: string,
+  dateIso: string,
   remoteUid?: string,
   localTimeZone?: string,
 ): { readonly kind: 'put'; readonly icsData: string } | { readonly kind: 'delete_standalone' } | { readonly kind: 'refuse' } {
-  const targetMs = Date.parse(targetRecurrenceIso);
+  const targetMs = Date.parse(dateIso);
   if (!Number.isFinite(targetMs)) return { kind: 'refuse' };
   const unfoldedLines = icsData.replace(/\r?\n[ \t]/g, '').split(/\r?\n/);
   const times = createIcsTimeReader(unfoldedLines, localTimeZone);
@@ -1078,6 +1085,8 @@ export function removeRecurrenceOverrideFromIcs(
     readonly startIdx: number;
     readonly endIdx: number;
     readonly uid: string;
+    readonly start: RawIcsTime | undefined;
+    readonly startTime: IcsTime | null;
     readonly recurrenceMs: number | null;
     readonly hasRecurrence: boolean;
     readonly existingExdateMs: Set<number>;
@@ -1115,6 +1124,8 @@ export function removeRecurrenceOverrideFromIcs(
         startIdx: blockStart,
         endIdx: i,
         uid,
+        start,
+        startTime,
         recurrenceMs: recurrenceTime ? Date.parse(recurrenceTime.iso) : null,
         hasRecurrence,
         existingExdateMs: new Set(exdates.map((ex) => Date.parse(times.readListedDate(ex.value, ex.tzid, startTime)?.iso ?? ''))),
@@ -1146,38 +1157,47 @@ export function removeRecurrenceOverrideFromIcs(
 
   if (blocks.length === 0) return { kind: 'refuse' };
 
+  const isWanted = (blk: VeventBlock): boolean => !remoteUid || !blk.uid || blk.uid === remoteUid;
   const removedIndices = new Set<number>();
   for (let b = 0; b < blocks.length; b += 1) {
     const blk = blocks[b]!;
-    if (blk.recurrenceMs === targetMs && (!remoteUid || !blk.uid || blk.uid === remoteUid)) {
+    if (blk.recurrenceMs === targetMs && isWanted(blk)) {
       removedIndices.add(b);
     }
   }
-  if (removedIndices.size === 0) return { kind: 'refuse' };
+  const hasSeries = blocks.some((blk) => blk.recurrenceMs === null && blk.hasRecurrence && isWanted(blk));
+  if (removedIndices.size === 0 && !hasSeries) return { kind: 'refuse' };
   if (removedIndices.size === blocks.length) {
     // Only safe to HTTP DELETE if the remote resource contained exclusively this standalone override VEVENT
     return blocks.length === 1 ? { kind: 'delete_standalone' } : { kind: 'refuse' };
   }
 
-  const fmtUtc = new Date(targetMs).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+  // The skipped date has to be in the form the series start is in: a date, a time without a zone, or a moment.
+  const exdateLine = (blk: VeventBlock): string => {
+    const compact = (ms: number): string => new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, '');
+    if (blk.startTime?.dateOnly) return `EXDATE;VALUE=DATE:${compact(targetMs).slice(0, 8)}`;
+    if (blk.start && !blk.start.tzid && !/Z$/i.test(blk.start.value.trim())) {
+      return `EXDATE:${compact(clockAsUtcMs(targetMs, blk.startTime?.timeZone ?? 'UTC'))}`;
+    }
+    return `EXDATE:${compact(targetMs)}Z`;
+  };
   const removeLineRanges = blocks
     .filter((_, idx) => removedIndices.has(idx))
     .map((blk) => ({ start: blk.startIdx, end: blk.endIdx }));
-  const exdateInsertBefore = new Set<number>();
+  const exdateInsertBefore = new Map<number, string>();
   for (let b = 0; b < blocks.length; b += 1) {
     if (removedIndices.has(b)) continue;
     const blk = blocks[b]!;
-    if (blk.recurrenceMs === null && blk.hasRecurrence && !blk.existingExdateMs.has(targetMs)) {
-      exdateInsertBefore.add(blk.endIdx);
+    if (blk.recurrenceMs === null && blk.hasRecurrence && isWanted(blk) && !blk.existingExdateMs.has(targetMs)) {
+      exdateInsertBefore.set(blk.endIdx, exdateLine(blk));
     }
   }
 
   const outLines: string[] = [];
   for (let i = 0; i < unfoldedLines.length; i += 1) {
     if (removeLineRanges.some((r) => i >= r.start && i <= r.end)) continue;
-    if (exdateInsertBefore.has(i)) {
-      outLines.push(foldIcsLine(`EXDATE:${fmtUtc}`));
-    }
+    const exdate = exdateInsertBefore.get(i);
+    if (exdate) outLines.push(foldIcsLine(exdate));
     // L-4: Always re-fold ICS lines at 75 UTF-8 octets per RFC 5545 before CalDAV PUT.
     outLines.push(foldIcsLine(unfoldedLines[i]!));
   }
@@ -1417,6 +1437,7 @@ export class CalendarStore {
       ...(r.remote_href ? { remoteHref: r.remote_href } : {}),
       ...(r.remote_uid ? { remoteUid: r.remote_uid } : {}),
       ...(r.account_id ? { accountId: r.account_id } : {}),
+      ...(r.series_uid ? { seriesUid: r.series_uid } : {}),
       ...(r.untrusted_external ? { untrustedExternal: true } : {}),
     };
   }
@@ -1459,6 +1480,7 @@ export class CalendarStore {
     readonly remoteHref?: string | undefined;
     readonly remoteUid?: string | undefined;
     readonly accountId?: string | undefined;
+    readonly seriesUid?: string | undefined;
     readonly untrustedExternal?: boolean | undefined;
   }): CalendarEventRecord {
     let start = parseStrictIso(input.startIso, 'startIso');
@@ -1527,8 +1549,8 @@ export class CalendarStore {
 
     this.db.query(`
       INSERT INTO mod_calendar_events
-        (id, calendar_id, title, start_ms, end_ms, start_iso, end_iso, location, notes, rrule, time_zone, exdates_json, rdates_json, recurrence_id, organizer, attendees_json, etag, remote_href, remote_uid, account_id, untrusted_external, all_day, cancelled)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, calendar_id, title, start_ms, end_ms, start_iso, end_iso, location, notes, rrule, time_zone, exdates_json, rdates_json, recurrence_id, organizer, attendees_json, etag, remote_href, remote_uid, account_id, untrusted_external, all_day, cancelled, series_uid)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         calendar_id = excluded.calendar_id,
         title = excluded.title,
@@ -1551,7 +1573,8 @@ export class CalendarStore {
         account_id = excluded.account_id,
         untrusted_external = CASE WHEN mod_calendar_events.untrusted_external = 1 THEN 1 ELSE excluded.untrusted_external END,
         all_day = excluded.all_day,
-        cancelled = excluded.cancelled
+        cancelled = excluded.cancelled,
+        series_uid = excluded.series_uid
     `).run(
       id,
       calendarId,
@@ -1576,6 +1599,7 @@ export class CalendarStore {
       input.untrustedExternal ? 1 : 0,
       input.allDay ? 1 : 0,
       input.cancelled ? 1 : 0,
+      input.seriesUid ?? null,
     );
     return this.get(id)!;
   }
@@ -1681,7 +1705,8 @@ export class CalendarStore {
 
   rsvp(eventId: string, attendeeEmail: string, status: RsvpStatus): CalendarEventRecord {
     const safeEmail = assertSafeAttendeeEmail(attendeeEmail);
-    const existing = this.get(eventId);
+    // An answer is for the whole event, so for a date of a series it goes to the series.
+    const existing = this.locate(eventId)?.stored;
     if (!existing) throw new Error(`Calendar event not found: ${eventId}`);
     const target = safeEmail.toLowerCase();
     const list = [...(existing.attendees ?? [])];
@@ -1836,7 +1861,7 @@ export class CalendarStore {
   async rsvpWithSync(eventId: string, attendeeEmail: string, status: RsvpStatus): Promise<CalendarEventRecord> {
     this.assertNotDisposed();
     const safeEmail = assertSafeAttendeeEmail(attendeeEmail);
-    const existing = this.get(eventId);
+    const existing = this.locate(eventId)?.stored;
     if (!existing) throw new Error(`Calendar event not found: ${eventId}`);
     let updatedEtag = existing.etag;
     let caldavEtagUpdated = false;
@@ -2406,6 +2431,7 @@ export class CalendarStore {
         nextPageToken?: string;
         items?: Array<{
           id?: string;
+          recurringEventId?: string;
           etag?: string;
           summary?: string;
           location?: string;
@@ -2472,6 +2498,7 @@ export class CalendarStore {
             ...(attendees.length > 0 ? { attendees } : {}),
             ...(item.etag ? { etag: item.etag } : {}),
             ...(accountId ? { accountId } : {}),
+            ...(item.recurringEventId && isSafeCalendarPathSegment(item.recurringEventId) ? { seriesUid: item.recurringEventId } : {}),
             untrustedExternal: true,
           });
           synced += 1;
@@ -2485,149 +2512,181 @@ export class CalendarStore {
     return { synced };
   }
 
-  delete(id: string): boolean {
-    return this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(id).changes > 0;
+  /** The stored event an id out of `range()` stands for, and for a date of a series the start the series gives that date. */
+  private locate(id: string): { readonly stored: CalendarEventRecord; readonly dateMs?: number | undefined } | null {
+    const stored = this.get(id);
+    if (stored) return { stored };
+    const mark = id.lastIndexOf('#');
+    if (mark <= 0 || !/^-?\d+$/.test(id.slice(mark + 1))) return null;
+    const dateMs = Number(id.slice(mark + 1));
+    const series = this.get(id.slice(0, mark));
+    if (!series) return null;
+    const changed = new Set(this.changedDatesOf(series).map((ev) => Date.parse(ev.recurrenceId!)));
+    const fallsThen = expandRruleOccurrences(series, dateMs, dateMs, 200, changed).some((ev) => Date.parse(ev.startIso) === dateMs);
+    return fallsThen ? { stored: series, dateMs } : null;
   }
 
-  /** Delete an event locally AND propagate DELETE to remote provider (CalDAV / Google / MS Graph) when linked to an account. */
-  async deleteWithSync(id: string): Promise<boolean> {
+  private static isSeries(ev: CalendarEventRecord): boolean {
+    return Boolean(ev.rrule) || (ev.rdates?.length ?? 0) > 0;
+  }
+
+  /** The dates of a series that were changed: each is stored as an event of its own, next to the series. */
+  private changedDatesOf(series: CalendarEventRecord): CalendarEventRecord[] {
+    return this.db.query<CalendarEventRow, [string, string | null, string, string | null, string | null]>(
+      `SELECT * FROM mod_calendar_events
+        WHERE recurrence_id IS NOT NULL AND calendar_id = ? AND account_id IS ?
+          AND (id LIKE ? ESCAPE '\\' OR remote_href = ? OR remote_uid = ?)`,
+    ).all(
+      series.calendarId,
+      series.accountId ?? null,
+      `${series.id.replace(/[\\%_]/g, '\\$&')}@%`,
+      series.remoteHref ?? null,
+      series.remoteUid ?? null,
+    ).map((row) => this.mapRow(row));
+  }
+
+  /** The series a changed date belongs to, when it is stored here. */
+  private seriesOf(changed: CalendarEventRecord): CalendarEventRecord | null {
+    const mark = changed.id.lastIndexOf('@');
+    const byId = mark > 0 ? this.get(changed.id.slice(0, mark)) : null;
+    if (byId && !byId.recurrenceId && byId.calendarId === changed.calendarId && byId.accountId === changed.accountId) return byId;
+    const row = this.db.query<CalendarEventRow, [string, string | null, string | null, string | null]>(
+      `SELECT * FROM mod_calendar_events
+        WHERE recurrence_id IS NULL AND calendar_id = ? AND account_id IS ? AND (remote_href = ? OR remote_uid = ?)
+        LIMIT 1`,
+    ).get(changed.calendarId, changed.accountId ?? null, changed.remoteHref ?? null, changed.remoteUid ?? null);
+    return row ? this.mapRow(row) : null;
+  }
+
+  /** Whether a series still has a date when the one at `dateMs` is gone. */
+  private hasDateBesides(series: CalendarEventRecord, dateMs: number): boolean {
+    const changed = this.changedDatesOf(series).map((ev) => Date.parse(ev.recurrenceId!)).filter((ms) => ms !== dateMs);
+    if (changed.length > 0) return true;
+    return expandRruleOccurrences(series, Date.parse(series.startIso), MAX_SAFE_DATE_MS, 1, new Set([dateMs])).length > 0;
+  }
+
+  /** Delete an event here only; a series goes with its changed dates. */
+  delete(id: string): boolean {
+    const stored = this.get(id);
+    if (!stored) return false;
+    this.db.transaction(() => {
+      this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(id);
+      if (stored.recurrenceId) return;
+      for (const changed of this.changedDatesOf(stored)) {
+        this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(changed.id);
+      }
+    })();
+    return true;
+  }
+
+  /**
+   * Delete an event here and at the calendar it comes from (CalDAV, Google, Microsoft). For a repeating event `scope` says
+   * how much: one date, or the whole series. Without it, the id of a date deletes that date, and any other id the whole event.
+   */
+  async deleteWithSync(id: string, scope?: 'date' | 'series'): Promise<boolean> {
     this.assertNotDisposed();
-    const existing = this.get(id);
-    if (!existing) return false;
-    let deleteLocalCaldavOverrides = false;
-    if (existing.accountId) {
-      const acc = this.accounts.getAccount(existing.accountId);
-      if (acc?.provider === 'caldav' && existing.remoteHref) {
-        const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc);
-        this.assertNotDisposed();
-        if (existing.recurrenceId) {
-          let remote: { readonly icsData: string; readonly etag?: string | undefined } | null = null;
-          try {
-            remote = await getCaldavEvent(caldavCfg, existing.remoteHref);
-          } catch (err) {
-            // If the remote CalDAV resource was already deleted (404/410), allow cleaning up the orphaned local override.
-            if (err instanceof CaldavHttpError && (err.status === 404 || err.status === 410)) {
-              remote = null;
-            } else {
-              throw err;
-            }
-          }
+    const found = this.locate(id);
+    if (!found) return false;
+    const { stored } = found;
+    if (stored.recurrenceId) {
+      const series = this.seriesOf(stored);
+      return scope === 'series'
+        ? this.deleteWhole(series ?? stored, true)
+        : this.deleteDate(series, stored, Date.parse(stored.recurrenceId));
+    }
+    const oneDate = scope === 'date' || (scope === undefined && found.dateMs !== undefined);
+    return oneDate && CalendarStore.isSeries(stored)
+      ? this.deleteDate(stored, null, found.dateMs ?? Date.parse(stored.startIso))
+      : this.deleteWhole(stored, scope === 'series');
+  }
+
+  /** Delete one date of a series: `dateMs` is the start the series gives it, `changed` the event that replaces it, if any. */
+  private async deleteDate(series: CalendarEventRecord | null, changed: CalendarEventRecord | null, dateMs: number): Promise<boolean> {
+    const stored = series ?? changed!;
+    const dateIso = new Date(dateMs).toISOString();
+    const acc = stored.accountId ? this.accounts.getAccount(stored.accountId) : null;
+    if (acc?.provider === 'caldav' && stored.remoteHref) {
+      // A server refuses a series without a date, so with its last date the series goes.
+      if (series && !this.hasDateBesides(series, dateMs)) return this.deleteWhole(series, true);
+      const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc);
+      this.assertNotDisposed();
+      let remote: { readonly icsData: string; readonly etag?: string | undefined } | null = null;
+      try {
+        remote = await getCaldavEvent(caldavCfg, stored.remoteHref);
+      } catch (err) {
+        // Already deleted on the server (404/410): only what is stored here is left to delete.
+        if (!(err instanceof CaldavHttpError && (err.status === 404 || err.status === 410))) throw err;
+      }
+      this.assertNotDisposed();
+      if (remote !== null) {
+        const patch = removeDateFromIcs(remote.icsData, dateIso, stored.remoteUid, this.localTimeZone());
+        if (patch.kind === 'put') {
+          const putRes = await putCaldavEvent(caldavCfg, stored.remoteHref, patch.icsData, remote.etag ?? stored.etag);
           this.assertNotDisposed();
-          if (remote !== null) {
-            const patch = removeRecurrenceOverrideFromIcs(remote.icsData, existing.recurrenceId, existing.remoteUid, this.localTimeZone());
-            if (patch.kind === 'put') {
-              const putRes = await putCaldavEvent(
-                caldavCfg,
-                existing.remoteHref,
-                patch.icsData,
-                remote.etag ?? existing.etag,
-              );
-              this.assertNotDisposed();
-              let nextEtag: string | undefined = putRes.etag;
-              if (!nextEtag) {
-                // RFC 4791 §5.3.2.1: PUT returning 204 without ETag invalidates the pre-PUT ETag.
-                try {
-                  const refreshed = await getCaldavEvent(caldavCfg, existing.remoteHref);
-                  nextEtag = refreshed.etag;
-                } catch {
-                  nextEtag = undefined;
-                }
-                this.assertNotDisposed();
-              }
-              // M-17 / M-11: Update ETag (or clear stale pre-PUT ETag to NULL) across ALL sibling rows sharing this remote_href
-              this.syncSiblingEtagsForRemoteHref(acc.id, existing.remoteHref, nextEtag ?? null);
-              // Keep local master event's ETag & EXDATE in sync when present so the deleted instance is not re-expanded.
-              // Resolve local master via @-prefix slicing first, falling back to (calendar_id, account_id, remote_href/remote_uid).
-              const atIdx = existing.id.lastIndexOf('@');
-              const candidateMasterId = atIdx > 0 ? existing.id.slice(0, atIdx) : undefined;
-              let localMaster = candidateMasterId ? this.get(candidateMasterId) : null;
-              if (
-                !localMaster
-                || localMaster.calendarId !== existing.calendarId
-                || localMaster.accountId !== existing.accountId
-              ) {
-                const fallbackMasterRow = this.db.query<{ id: string }, [string, string, string, string | null, string | null]>(
-                  `SELECT id FROM mod_calendar_events
-                   WHERE calendar_id = ?
-                     AND account_id = ?
-                     AND recurrence_id IS NULL
-                     AND (remote_href = ? OR (? IS NOT NULL AND remote_uid = ?))
-                   LIMIT 1`,
-                ).get(
-                  existing.calendarId,
-                  existing.accountId,
-                  existing.remoteHref,
-                  existing.remoteUid ?? null,
-                  existing.remoteUid ?? null,
-                );
-                localMaster = fallbackMasterRow ? this.get(fallbackMasterRow.id) : null;
-              }
-              if (localMaster && localMaster.calendarId === existing.calendarId && localMaster.accountId === existing.accountId) {
-                const targetMs = Date.parse(existing.recurrenceId);
-                const existingExdates = localMaster.exdates ?? [];
-                const alreadyExcluded = existingExdates.some((ex) => Date.parse(ex) === targetMs);
-                const nextExdates = alreadyExcluded ? existingExdates : [...existingExdates, existing.recurrenceId];
-                const { etag: _staleEtag, ...masterBase } = localMaster;
-                this.upsert({
-                  ...masterBase,
-                  exdates: nextExdates,
-                  ...(nextEtag ? { etag: nextEtag } : {}),
-                });
-              }
-            } else if (patch.kind === 'delete_standalone') {
-              await deleteCaldavEvent(
-                caldavCfg,
-                existing.remoteHref,
-                remote.etag ?? existing.etag,
-              );
-              this.assertNotDisposed();
-            } else {
-              throw new Error(
-                `Refused deleting CalDAV RECURRENCE-ID override "${existing.id}": could not isolate single override inside remote ICS resource (refusing whole-series HTTP DELETE).`,
-              );
+          let nextEtag: string | undefined = putRes.etag;
+          if (!nextEtag) {
+            // RFC 4791 §5.3.2.1: PUT returning 204 without ETag invalidates the pre-PUT ETag.
+            try {
+              const refreshed = await getCaldavEvent(caldavCfg, stored.remoteHref);
+              nextEtag = refreshed.etag;
+            } catch {
+              nextEtag = undefined;
             }
+            this.assertNotDisposed();
           }
+          // M-17 / M-11: Update ETag (or clear stale pre-PUT ETag to NULL) across ALL sibling rows sharing this remote_href
+          this.syncSiblingEtagsForRemoteHref(acc.id, stored.remoteHref, nextEtag ?? null);
+        } else if (patch.kind === 'delete_standalone') {
+          await deleteCaldavEvent(caldavCfg, stored.remoteHref, remote.etag ?? stored.etag);
+          this.assertNotDisposed();
         } else {
-          await deleteCaldavEvent(
-            caldavCfg,
-            existing.remoteHref,
-            existing.etag,
+          throw new Error(
+            `Could not find this date of "${stored.title}" in the calendar on the server, so nothing was deleted. Sync the calendar and try again.`,
           );
-          this.assertNotDisposed();
-          deleteLocalCaldavOverrides = true;
         }
-      } else if (acc?.provider === 'msgraph-oauth' && existing.id.startsWith('msgraph_')) {
-        await this.accounts.deleteMicrosoftGraphEvent(acc.id, CalendarStore.extractMsGraphRemoteEventId(existing));
-        this.assertNotDisposed();
-      } else if (acc?.provider === 'google-oauth' && existing.id.startsWith('gcal_')) {
-        await this.accounts.deleteGoogleEvent(acc.id, CalendarStore.extractGoogleRemoteEventId(existing), existing.calendarId || 'primary');
-        this.assertNotDisposed();
       }
     }
-    this.assertNotDisposed();
-    const deletedMaster = this.delete(id);
-    if (deleteLocalCaldavOverrides && existing.accountId) {
-      const escapedId = existing.id.replace(/[\\%_]/g, '\\$&');
-      this.db.query(
-        `DELETE FROM mod_calendar_events
-         WHERE calendar_id = ?
-           AND account_id = ?
-           AND recurrence_id IS NOT NULL
-           AND (
-             remote_href = ?
-             OR id LIKE ? ESCAPE '\\'
-             OR (? IS NOT NULL AND remote_uid = ?)
-           )`,
-      ).run(
-        existing.calendarId,
-        existing.accountId,
-        existing.remoteHref ?? '',
-        `${escapedId}@%`,
-        existing.remoteUid ?? null,
-        existing.remoteUid ?? null,
-      );
+    this.db.transaction(() => {
+      if (changed) this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(changed.id);
+      const current = series ? this.get(series.id) : null;
+      if (!current) return;
+      if (!current.accountId && !this.hasDateBesides(current, dateMs)) {
+        this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(current.id);
+        return;
+      }
+      const skipped = current.exdates ?? [];
+      if (!skipped.some((ex) => Date.parse(ex) === dateMs)) this.upsert({ ...current, exdates: [...skipped, dateIso] });
+    })();
+    return true;
+  }
+
+  /**
+   * Delete a stored event with every date it has, at the calendar it comes from and here. `withItsSeries` also takes what
+   * belongs with it: the other dates of a Google or Microsoft series, or the other changed dates when their series is not here.
+   */
+  private async deleteWhole(stored: CalendarEventRecord, withItsSeries: boolean): Promise<boolean> {
+    const seriesUid = withItsSeries ? stored.seriesUid : undefined;
+    const acc = stored.accountId ? this.accounts.getAccount(stored.accountId) : null;
+    if (acc?.provider === 'caldav' && stored.remoteHref) {
+      const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc);
+      this.assertNotDisposed();
+      await deleteCaldavEvent(caldavCfg, stored.remoteHref, stored.etag);
+    } else if (acc?.provider === 'msgraph-oauth' && stored.id.startsWith('msgraph_')) {
+      await this.accounts.deleteMicrosoftGraphEvent(acc.id, seriesUid ?? CalendarStore.extractMsGraphRemoteEventId(stored));
+    } else if (acc?.provider === 'google-oauth' && stored.id.startsWith('gcal_')) {
+      await this.accounts.deleteGoogleEvent(acc.id, seriesUid ?? CalendarStore.extractGoogleRemoteEventId(stored), stored.calendarId || 'primary');
     }
-    return deletedMaster;
+    this.assertNotDisposed();
+    if (seriesUid) {
+      this.db.query('DELETE FROM mod_calendar_events WHERE series_uid = ? AND calendar_id = ? AND account_id IS ?')
+        .run(seriesUid, stored.calendarId, stored.accountId ?? null);
+    }
+    if (withItsSeries) {
+      for (const changed of this.changedDatesOf(stored)) {
+        this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(changed.id);
+      }
+    }
+    return this.delete(stored.id) || seriesUid !== undefined;
   }
 }
 
@@ -2959,11 +3018,11 @@ export function createCalendarModule(
       ctx.registerRpc({
         method: 'calendar.delete',
         riskClass: 'admin',
-        description: 'Delete a calendar event locally and propagate DELETE remotely when linked to an account',
-        inputSchema: z.object({ id: z.string().min(1) }),
+        description: 'Delete a calendar event locally and at the calendar it comes from; for a repeating event `scope` says whether one date goes or the whole series',
+        inputSchema: z.object({ id: z.string().min(1), scope: z.enum(['date', 'series']).optional() }),
         handler: async (p) => {
           assertOwnerSession('calendar.delete');
-          return { deleted: await requireStore().deleteWithSync(p.id) };
+          return { deleted: await requireStore().deleteWithSync(p.id, p.scope) };
         },
       });
       ctx.registerTool?.({

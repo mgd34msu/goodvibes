@@ -1269,6 +1269,8 @@ export function ConfirmDialog(props: {
   readonly confirmLabel?: string | undefined;
   readonly confirmDisabled?: boolean | undefined;
   readonly danger?: boolean | undefined;
+  /** A second answer next to the first, for a question with two ways to go ahead. */
+  readonly alternative?: { readonly label: string; readonly onChoose: () => void } | undefined;
   readonly onConfirm: () => void;
   readonly onCancel: () => void;
 }) {
@@ -1302,6 +1304,15 @@ export function ConfirmDialog(props: {
           >
             Cancel
           </button>
+          {props.alternative && (
+            <button
+              type="button"
+              className={`gv-btn ${props.danger ? 'gv-btn-danger' : 'gv-btn-accent'}`}
+              onClick={() => props.alternative?.onChoose()}
+            >
+              {props.alternative.label}
+            </button>
+          )}
           <button
             type="button"
             className={`gv-btn ${props.danger ? 'gv-btn-danger' : 'gv-btn-accent'}`}

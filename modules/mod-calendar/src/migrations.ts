@@ -25,6 +25,7 @@ const MOD_CALENDAR_ADDITIVE_COLUMNS: readonly (readonly [string, string])[] = [
 const MOD_CALENDAR_V2_COLUMNS: readonly (readonly [string, string])[] = [
   ['all_day', 'INTEGER DEFAULT 0'],
   ['cancelled', 'INTEGER DEFAULT 0'],
+  ['series_uid', 'TEXT'],
 ];
 
 // 4.3.0 stored an all-day event as UTC times: 00:00:00Z to 23:59:59Z, or to the next 00:00:00Z when it came from Outlook.

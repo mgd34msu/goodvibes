@@ -51,6 +51,10 @@ export function PersonalView(props: {
     readonly endIso: string;
     readonly allDay?: boolean | undefined;
     readonly cancelled?: boolean | undefined;
+    readonly rrule?: string | undefined;
+    readonly rdates?: readonly string[] | undefined;
+    readonly recurrenceId?: string | undefined;
+    readonly seriesUid?: string | undefined;
     readonly location?: string | undefined;
     readonly accountId?: string | undefined;
     readonly organizer?: string | undefined;
@@ -207,6 +211,7 @@ export function PersonalView(props: {
     readonly confirmLabel: string;
     readonly danger?: boolean | undefined;
     readonly run: () => Promise<void>;
+    readonly alternative?: { readonly label: string; readonly run: () => Promise<void> } | undefined;
   } | null>(null);
   const loadGenRef = useRef(0);
   const emailReadGenRef = useRef(0);
@@ -940,13 +945,32 @@ export function PersonalView(props: {
                             type="button"
                             className="gv-icon-btn"
                             title="Delete event"
-                            onClick={() => setConfirmAction({
-                              title: 'Delete Calendar Event?',
-                              message: `Delete calendar event "${e.title}"?`,
-                              confirmLabel: 'Delete Event',
-                              danger: true,
-                              run: () => runGuardedMutation((c) => c.call('calendar.delete', { id: e.id }), () => loadTab()),
-                            })}
+                            onClick={() => {
+                              const remove = (scope?: 'date' | 'series'): Promise<void> => runGuardedMutation(
+                                (c) => c.call<{ deleted?: boolean }>('calendar.delete', { id: e.id, ...(scope ? { scope } : {}) }),
+                                async (res) => {
+                                  await loadTab('calendar');
+                                  if (res.deleted === false) onNotify(`"${e.title}" was already gone`, 'info');
+                                },
+                              );
+                              const repeats = Boolean(e.rrule || e.rdates?.length || e.recurrenceId || e.seriesUid);
+                              setConfirmAction(repeats
+                                ? {
+                                    title: 'Delete Repeating Event?',
+                                    message: `"${e.title}" repeats. Delete only ${eventWhen(e)}, or the whole series with all its dates?`,
+                                    alternative: { label: 'Delete This Date', run: () => remove('date') },
+                                    confirmLabel: 'Delete Whole Series',
+                                    danger: true,
+                                    run: () => remove('series'),
+                                  }
+                                : {
+                                    title: 'Delete Calendar Event?',
+                                    message: `Delete calendar event "${e.title}"?`,
+                                    confirmLabel: 'Delete Event',
+                                    danger: true,
+                                    run: () => remove(),
+                                  });
+                            }}
                           >
                             <Trash2 size={13} />
                           </button>
@@ -2268,6 +2292,14 @@ export function PersonalView(props: {
         message={confirmAction?.message ?? ''}
         confirmLabel={confirmAction?.confirmLabel ?? 'Confirm'}
         danger={confirmAction?.danger}
+        alternative={confirmAction?.alternative && {
+          label: confirmAction.alternative.label,
+          onChoose: () => {
+            const pending = confirmAction.alternative;
+            setConfirmAction(null);
+            if (pending) void pending.run();
+          },
+        }}
         onCancel={() => setConfirmAction(null)}
         onConfirm={() => {
           const pending = confirmAction;

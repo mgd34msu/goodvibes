@@ -64,6 +64,8 @@ export interface CalendarEventRecord {
   readonly title: string;
   readonly startIso: string;
   readonly endIso: string;
+  /** Lasts whole dates, the same ones in every time zone: from 00:00:00Z of the first to 23:59:59Z of the last. */
+  readonly allDay?: boolean | undefined;
   readonly timeZone?: string | undefined;
   readonly location?: string | undefined;
   readonly notes?: string | undefined;
@@ -78,6 +80,75 @@ export interface CalendarEventRecord {
   readonly remoteUid?: string | undefined;
   readonly accountId?: string | undefined;
   readonly untrustedExternal?: boolean | undefined;
+}
+
+/** A row of `mod_calendar_events`. */
+interface CalendarEventRow {
+  readonly id: string;
+  readonly calendar_id: string;
+  readonly title: string;
+  readonly start_iso: string;
+  readonly end_iso: string;
+  readonly location: string | null;
+  readonly notes: string | null;
+  readonly rrule: string | null;
+  readonly time_zone: string | null;
+  readonly exdates_json: string | null;
+  readonly rdates_json: string | null;
+  readonly recurrence_id: string | null;
+  readonly organizer: string | null;
+  readonly attendees_json: string | null;
+  readonly etag: string | null;
+  readonly remote_href: string | null;
+  readonly remote_uid: string | null;
+  readonly account_id: string | null;
+  readonly untrusted_external: number | null;
+  readonly all_day: number | null;
+}
+
+const DAY_MS = 86_400_000;
+
+/** The whole dates an all-day event covers. An end on the stroke of midnight means "up to that date". */
+function allDaySpan(startMs: number, endMs: number): { readonly startMs: number; readonly endMs: number } {
+  const lastDate = Math.floor(Math.max(startMs, endMs - 1) / DAY_MS) * DAY_MS;
+  return { startMs: Math.floor(startMs / DAY_MS) * DAY_MS, endMs: lastDate + DAY_MS - 1000 };
+}
+
+/** What the clock in `timeZone` shows at a moment, written as if it were UTC: the form the dates of all-day events are in. */
+function clockAsUtcMs(ms: number, timeZone: string): number {
+  const wall = utcToZonedWallClock(ms, timeZone);
+  const clockMs = safeUtcDateMs(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute, wall.second);
+  return Math.abs(clockMs - ms) <= 2 * DAY_MS ? clockMs : ms;
+}
+
+/** When an event is, in words for the agent: its dates when it is all day, else its times on the clock of `timeZone`. */
+function describeWhen(ev: CalendarEventRecord, timeZone: string): string {
+  if (ev.allDay) {
+    const first = ev.startIso.slice(0, 10);
+    const last = ev.endIso.slice(0, 10);
+    return first === last ? `${first}, all day` : `${first} to ${last}, all day`;
+  }
+  const onClock = (iso: string): string => {
+    const ms = Math.floor(Date.parse(iso) / 1000) * 1000;
+    const clockMs = clockAsUtcMs(ms, timeZone);
+    const offsetMin = Math.round((clockMs - ms) / 60_000);
+    const pad = (n: number): string => String(n).padStart(2, '0');
+    const offset = `${offsetMin < 0 ? '-' : '+'}${pad(Math.floor(Math.abs(offsetMin) / 60))}:${pad(Math.abs(offsetMin) % 60)}`;
+    return `${new Date(clockMs).toISOString().slice(0, 19)}${offset}`;
+  };
+  return `${onClock(ev.startIso)} → ${onClock(ev.endIso)}`;
+}
+
+/** The moment an event begins for someone in `timeZone`. */
+function startMsIn(ev: CalendarEventRecord, timeZone: string): number {
+  const startMs = Date.parse(ev.startIso);
+  if (!ev.allDay) return startMs;
+  const date = new Date(startMs);
+  const localMs = zonedWallClockToUtcMs(
+    { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate(), hour: 0, minute: 0, second: 0 },
+    timeZone,
+  );
+  return Number.isFinite(localMs) ? localMs : startMs;
 }
 
 const STRICT_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2}))$/;
@@ -297,6 +368,7 @@ export interface ParsedIcsEvent {
   readonly title: string;
   readonly startIso: string;
   readonly endIso: string;
+  readonly allDay?: boolean | undefined;
   readonly timeZone?: string | undefined;
   readonly location?: string | undefined;
   readonly notes?: string | undefined;
@@ -411,6 +483,7 @@ export function parseIcsEvents(
           title: trimmedSummary,
           startIso: startParsed.iso,
           endIso,
+          ...(startParsed.dateOnly ? { allDay: true } : {}),
           ...(startParsed.timeZone ? { timeZone: startParsed.timeZone } : {}),
           ...(location ? { location: unescapeIcs(location) } : {}),
           ...(description ? { notes: unescapeIcs(description) } : {}),
@@ -476,8 +549,10 @@ export function exportEventsToIcs(events: readonly CalendarEventRecord[]): strin
     const pad = (n: number): string => String(n).padStart(2, '0');
     return `${p.year}${pad(p.month)}${pad(p.day)}T${pad(p.hour)}${pad(p.minute)}${pad(p.second)}`;
   };
+  const fmtDate = (ms: number): string => new Date(ms).toISOString().slice(0, 10).replace(/-/g, '');
+  const seriesAllDay = new Map(events.filter((e) => !e.recurrenceId).map((e) => [e.id, e.allDay === true]));
   const stripCtl = (s: string): string => s.replace(/[\r\n\0]+/g, '');
-  const esc = (s: string): string =>
+  const esc =(s: string): string =>
     s.replace(/\\/g, '\\\\').replace(/\r\n|\r|\n/g, '\\n').replace(/,/g, '\\,').replace(/;/g, '\\;');
   const out = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//GoodVibes//v4 Calendar//EN'];
   for (const e of events) {
@@ -490,13 +565,19 @@ export function exportEventsToIcs(events: readonly CalendarEventRecord[]): strin
       : `${stripCtl(baseIdForUid)}@goodvibes.local`;
     out.push(foldIcsLine(`UID:${icsUid}`));
     if (e.recurrenceId) {
-      if (e.timeZone && isValidIanaTimeZone(e.timeZone)) {
+      // The date it replaces is one of its series, which may be all day when this event is not, and the other way round.
+      if (seriesAllDay.get(e.id.slice(0, e.id.lastIndexOf('@'))) ?? e.allDay) {
+        out.push(`RECURRENCE-ID;VALUE=DATE:${fmtDate(Date.parse(e.recurrenceId))}`);
+      } else if (e.timeZone && isValidIanaTimeZone(e.timeZone)) {
         out.push(foldIcsLine(`RECURRENCE-ID;TZID=${stripCtl(e.timeZone)}:${fmtZoned(e.recurrenceId, e.timeZone)}`));
       } else {
         out.push(foldIcsLine(`RECURRENCE-ID:${fmtUtc(e.recurrenceId)}`));
       }
     }
-    if (e.timeZone && isValidIanaTimeZone(e.timeZone)) {
+    if (e.allDay) {
+      out.push(`DTSTART;VALUE=DATE:${fmtDate(Date.parse(e.startIso))}`);
+      out.push(`DTEND;VALUE=DATE:${fmtDate(Date.parse(e.endIso) + 1000)}`);
+    } else if (e.timeZone && isValidIanaTimeZone(e.timeZone)) {
       out.push(foldIcsLine(`DTSTART;TZID=${stripCtl(e.timeZone)}:${fmtZoned(e.startIso, e.timeZone)}`));
       out.push(foldIcsLine(`DTEND;TZID=${stripCtl(e.timeZone)}:${fmtZoned(e.endIso, e.timeZone)}`));
     } else {
@@ -507,12 +588,10 @@ export function exportEventsToIcs(events: readonly CalendarEventRecord[]): strin
     if (e.location) out.push(foldIcsLine(`LOCATION:${esc(e.location)}`));
     if (e.notes) out.push(foldIcsLine(`DESCRIPTION:${esc(e.notes)}`));
     if (e.rrule) out.push(foldIcsLine(`RRULE:${stripCtl(e.rrule)}`));
-    if (e.exdates && e.exdates.length > 0) {
-      out.push(foldIcsLine(`EXDATE:${e.exdates.map(fmtUtc).join(',')}`));
-    }
-    if (e.rdates && e.rdates.length > 0) {
-      out.push(foldIcsLine(`RDATE:${e.rdates.map(fmtUtc).join(',')}`));
-    }
+    const fmtListed = (isos: readonly string[]): string =>
+      e.allDay ? `;VALUE=DATE:${isos.map((iso) => fmtDate(Date.parse(iso))).join(',')}` : `:${isos.map(fmtUtc).join(',')}`;
+    if (e.exdates && e.exdates.length > 0) out.push(foldIcsLine(`EXDATE${fmtListed(e.exdates)}`));
+    if (e.rdates && e.rdates.length > 0) out.push(foldIcsLine(`RDATE${fmtListed(e.rdates)}`));
     if (e.organizer) out.push(foldIcsLine(`ORGANIZER:mailto:${stripCtl(e.organizer)}`));
     for (const att of e.attendees ?? []) {
       let cn = '';
@@ -1301,13 +1380,7 @@ export class CalendarStore {
     return zone && isValidIanaTimeZone(zone) ? zone : systemTimeZone();
   }
 
-  private mapRow(r: {
-    id: string; calendar_id: string; title: string; start_iso: string; end_iso: string;
-    location: string | null; notes: string | null; rrule: string | null; time_zone?: string | null;
-    exdates_json?: string | null; rdates_json?: string | null; recurrence_id?: string | null;
-    organizer?: string | null; attendees_json?: string | null; etag?: string | null;
-    remote_href?: string | null; remote_uid?: string | null; account_id?: string | null; untrusted_external?: number | null;
-  }): CalendarEventRecord {
+  private mapRow(r: CalendarEventRow): CalendarEventRecord {
     const parseJson = <T>(raw: string | null | undefined): T | undefined => {
       if (!raw) return undefined;
       try { return JSON.parse(raw) as T; } catch { return undefined; }
@@ -1321,6 +1394,7 @@ export class CalendarStore {
       title: r.title,
       startIso: r.start_iso,
       endIso: r.end_iso,
+      ...(r.all_day ? { allDay: true } : {}),
       ...(r.time_zone ? { timeZone: r.time_zone } : {}),
       ...(r.location !== null ? { location: r.location } : {}),
       ...(r.notes !== null ? { notes: r.notes } : {}),
@@ -1361,6 +1435,7 @@ export class CalendarStore {
     readonly title: string;
     readonly startIso: string;
     readonly endIso: string;
+    readonly allDay?: boolean | undefined;
     readonly timeZone?: string | undefined;
     readonly location?: string | undefined;
     readonly notes?: string | undefined;
@@ -1376,9 +1451,14 @@ export class CalendarStore {
     readonly accountId?: string | undefined;
     readonly untrustedExternal?: boolean | undefined;
   }): CalendarEventRecord {
-    const start = parseStrictIso(input.startIso, 'startIso');
-    const end = parseStrictIso(input.endIso, 'endIso');
+    let start = parseStrictIso(input.startIso, 'startIso');
+    let end = parseStrictIso(input.endIso, 'endIso');
     if (end.ms < start.ms) throw new Error('Calendar event endIso cannot precede startIso');
+    if (input.allDay) {
+      const span = allDaySpan(start.ms, end.ms);
+      start = { ms: span.startMs, canonical: new Date(span.startMs).toISOString() };
+      end = { ms: span.endMs, canonical: new Date(span.endMs).toISOString() };
+    }
     const extra = this.extraSecrets();
     const id = input.id?.trim() || `cal_${randomUUID().slice(0, 10)}`;
     if (/[\r\n\0]/.test(id)) throw new Error('Calendar event id cannot contain control characters');
@@ -1395,7 +1475,7 @@ export class CalendarStore {
     if (rawRrule && !hasValidRruleInterval(rawRrule)) {
       throw new Error(`Calendar event rrule INTERVAL must be an integer between 1 and ${MAX_RRULE_INTERVAL}`);
     }
-    const timeZone = input.timeZone && isValidIanaTimeZone(input.timeZone) ? input.timeZone.trim() : undefined;
+    const timeZone = !input.allDay && input.timeZone && isValidIanaTimeZone(input.timeZone) ? input.timeZone.trim() : undefined;
     const exdates = input.exdates && input.exdates.length > 0
       ? input.exdates.map((ex, i) => parseStrictIso(ex, `exdates[${i}]`).canonical)
       : undefined;
@@ -1437,8 +1517,8 @@ export class CalendarStore {
 
     this.db.query(`
       INSERT INTO mod_calendar_events
-        (id, calendar_id, title, start_ms, end_ms, start_iso, end_iso, location, notes, rrule, time_zone, exdates_json, rdates_json, recurrence_id, organizer, attendees_json, etag, remote_href, remote_uid, account_id, untrusted_external)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, calendar_id, title, start_ms, end_ms, start_iso, end_iso, location, notes, rrule, time_zone, exdates_json, rdates_json, recurrence_id, organizer, attendees_json, etag, remote_href, remote_uid, account_id, untrusted_external, all_day)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         calendar_id = excluded.calendar_id,
         title = excluded.title,
@@ -1459,7 +1539,8 @@ export class CalendarStore {
         remote_href = excluded.remote_href,
         remote_uid = excluded.remote_uid,
         account_id = excluded.account_id,
-        untrusted_external = CASE WHEN mod_calendar_events.untrusted_external = 1 THEN 1 ELSE excluded.untrusted_external END
+        untrusted_external = CASE WHEN mod_calendar_events.untrusted_external = 1 THEN 1 ELSE excluded.untrusted_external END,
+        all_day = excluded.all_day
     `).run(
       id,
       calendarId,
@@ -1482,47 +1563,45 @@ export class CalendarStore {
       input.remoteUid ?? null,
       input.accountId ?? null,
       input.untrustedExternal ? 1 : 0,
+      input.allDay ? 1 : 0,
     );
     return this.get(id)!;
   }
 
   get(id: string, sessionId?: string): CalendarEventRecord | null {
-    const r = this.db.query<
-      {
-        id: string; calendar_id: string; title: string; start_iso: string; end_iso: string;
-        location: string | null; notes: string | null; rrule: string | null; time_zone: string | null;
-        exdates_json: string | null; rdates_json: string | null; recurrence_id: string | null;
-        organizer: string | null; attendees_json: string | null; etag: string | null;
-        remote_href: string | null; remote_uid: string | null; account_id: string | null; untrusted_external: number | null;
-      },
-      [string]
-    >('SELECT * FROM mod_calendar_events WHERE id = ?').get(id);
+    const r = this.db.query<CalendarEventRow, [string]>('SELECT * FROM mod_calendar_events WHERE id = ?').get(id);
     if (!r) return null;
     const ev = this.mapRow(r);
     this.recordReadExposure(ev, sessionId);
     return ev;
   }
 
-  range(fromIso: string, toIso: string, calendarId?: string, limit = 500, sessionId?: string): CalendarEventRecord[] {
+  /** `timeZone` is the reader's: it decides which dates the range covers, and so which all-day events (default: the owner's). */
+  range(fromIso: string, toIso: string, calendarId?: string, limit = 500, sessionId?: string, timeZone?: string): CalendarEventRecord[] {
     const from = parseStrictIso(fromIso, 'fromIso');
     const to = parseStrictIso(toIso, 'toIso');
     if (to.ms < from.ms) throw new Error('Calendar range toIso cannot precede fromIso');
     const clampedLimit = Math.max(1, Math.min(500, Math.floor(Number.isFinite(limit) ? limit : 500)));
-    type RawEventRow = {
-      id: string; calendar_id: string; title: string; start_iso: string; end_iso: string;
-      location: string | null; notes: string | null; rrule: string | null; time_zone: string | null;
-      exdates_json: string | null; rdates_json: string | null; recurrence_id: string | null;
-      organizer: string | null; attendees_json: string | null; etag: string | null;
-      remote_href: string | null; remote_uid: string | null; account_id: string | null; untrusted_external: number | null;
-    };
+    // All-day events are compared by date: a day ends at midnight on the reader's clock, not at midnight UTC.
+    const zone = timeZone && isValidIanaTimeZone(timeZone) ? timeZone : this.localTimeZone();
+    const fromDateMs = clockAsUtcMs(from.ms, zone);
+    const toDateMs = Math.max(fromDateMs, clockAsUtcMs(to.ms, zone) - 1);
+    const latestStartMs = Math.max(to.ms, toDateMs);
 
-    const nonRecurringRows = this.db.query<RawEventRow, [number, number, string | null, string | null, number]>(
-      'SELECT * FROM mod_calendar_events WHERE rrule IS NULL AND rdates_json IS NULL AND end_ms >= ? AND start_ms <= ? AND (? IS NULL OR calendar_id = ?) ORDER BY start_ms ASC LIMIT ?',
-    ).all(from.ms, to.ms, calendarId ?? null, calendarId ?? null, clampedLimit);
+    const nonRecurringRows = this.db.query<CalendarEventRow, [number, number, number, number, number, number, string | null, string | null, number]>(
+      `SELECT * FROM mod_calendar_events
+        WHERE rrule IS NULL AND rdates_json IS NULL AND end_ms >= ? AND start_ms <= ?
+          AND CASE WHEN all_day = 1 THEN end_ms >= ? AND start_ms <= ? ELSE end_ms >= ? AND start_ms <= ? END
+          AND (? IS NULL OR calendar_id = ?)
+        ORDER BY start_ms ASC LIMIT ?`,
+    ).all(
+      Math.min(from.ms, fromDateMs), latestStartMs, fromDateMs, toDateMs, from.ms, to.ms,
+      calendarId ?? null, calendarId ?? null, clampedLimit,
+    );
 
-    const recurringRows = this.db.query<RawEventRow, [number, string | null, string | null, number]>(
+    const recurringRows = this.db.query<CalendarEventRow, [number, string | null, string | null, number]>(
       'SELECT * FROM mod_calendar_events WHERE ((rrule IS NOT NULL AND start_ms <= ?) OR rdates_json IS NOT NULL) AND (? IS NULL OR calendar_id = ?) ORDER BY start_ms ASC LIMIT ?',
-    ).all(to.ms, calendarId ?? null, calendarId ?? null, 2000);
+    ).all(latestStartMs, calendarId ?? null, calendarId ?? null, 2000);
 
     // Also fetch RECURRENCE-ID overrides whose rescheduled time moved outside [from, to] so we never emit ghost original slots
     const overrideRows = this.db.query<
@@ -1563,7 +1642,13 @@ export class CalendarStore {
           mergedOverrides = byId ?? byRemoteUid;
         }
         try {
-          out.push(...expandRruleOccurrences(rec, from.ms, to.ms, clampedLimit, mergedOverrides));
+          out.push(...expandRruleOccurrences(
+            rec,
+            rec.allDay ? fromDateMs : from.ms,
+            rec.allDay ? toDateMs : to.ms,
+            clampedLimit,
+            mergedOverrides,
+          ));
         } catch {
           // Isolate malformed recurrence rows so one corrupted event can never DoS range() queries
         }
@@ -1572,8 +1657,10 @@ export class CalendarStore {
       }
     }
     const sorted = out
-      .sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso) || a.id.localeCompare(b.id))
-      .slice(0, clampedLimit);
+      .map((ev) => ({ ev, startMs: startMsIn(ev, zone) }))
+      .sort((a, b) => a.startMs - b.startMs || a.ev.id.localeCompare(b.ev.id))
+      .slice(0, clampedLimit)
+      .map(({ ev }) => ev);
     if (sessionId) {
       for (const ev of sorted) this.recordReadExposure(ev, sessionId);
     }
@@ -1833,17 +1920,9 @@ export class CalendarStore {
     const to = parseStrictIso(toIso, 'toIso');
     if (to.ms < from.ms) throw new Error('Calendar range toIso cannot precede fromIso');
 
-    type RawRow = {
-      id: string; calendar_id: string; title: string; start_iso: string; end_iso: string;
-      location: string | null; notes: string | null; rrule: string | null; time_zone: string | null;
-      exdates_json: string | null; rdates_json: string | null; recurrence_id: string | null;
-      organizer: string | null; attendees_json: string | null; etag: string | null;
-      remote_href: string | null; remote_uid: string | null; account_id: string | null; untrusted_external: number | null;
-    };
-
     // Export raw stored events overlapping [from, to] + recurring masters (without expanding occurrences
     // so RRULE is never duplicated onto every instance) + any RECURRENCE-ID overrides of those masters.
-    const baseRows = this.db.query<RawRow, [number, number, number, string | null, string | null]>(
+    const baseRows = this.db.query<CalendarEventRow,[number, number, number, string | null, string | null]>(
       'SELECT * FROM mod_calendar_events WHERE ((end_ms >= ? AND start_ms <= ?) OR (rrule IS NOT NULL AND start_ms <= ?) OR rdates_json IS NOT NULL) AND (? IS NULL OR calendar_id = ?) ORDER BY start_ms ASC',
     ).all(from.ms, to.ms, to.ms, calendarId ?? null, calendarId ?? null);
 
@@ -1861,7 +1940,7 @@ export class CalendarStore {
     }
 
     if (masterIds.size > 0) {
-      const overrideRows = this.db.query<RawRow, [string | null, string | null]>(
+      const overrideRows = this.db.query<CalendarEventRow,[string | null, string | null]>(
         'SELECT * FROM mod_calendar_events WHERE recurrence_id IS NOT NULL AND (? IS NULL OR calendar_id = ?) ORDER BY start_ms ASC',
       ).all(calendarId ?? null, calendarId ?? null);
       for (const row of overrideRows) {
@@ -2210,6 +2289,14 @@ export class CalendarStore {
     }
     const events = await this.accounts.fetchMicrosoftGraphEvents(accountId, limit);
     this.assertNotDisposed();
+    const localZone = this.localTimeZone();
+    // Microsoft gives an all-day event as midnight in the calendar's own zone, turned into UTC. Find the date again.
+    const toDateIso = (iso: string): string => {
+      const ms = Date.parse(iso);
+      const localMs = clockAsUtcMs(ms, localZone);
+      const dateMs = ms % DAY_MS !== 0 && localMs % DAY_MS === 0 ? localMs : Math.round(ms / DAY_MS) * DAY_MS;
+      return new Date(dateMs).toISOString();
+    };
     let synced = 0;
     for (const ev of events) {
       this.assertNotDisposed();
@@ -2218,8 +2305,9 @@ export class CalendarStore {
           id: msgraphEventId(calendarId, ev.id, accountId),
           calendarId,
           title: ev.title,
-          startIso: ev.startIso,
-          endIso: ev.endIso,
+          startIso: ev.allDay ? toDateIso(ev.startIso) : ev.startIso,
+          endIso: ev.allDay ? toDateIso(ev.endIso) : ev.endIso,
+          ...(ev.allDay ? { allDay: true } : {}),
           ...(ev.timeZone ? { timeZone: ev.timeZone } : {}),
           ...(ev.location ? { location: ev.location } : {}),
           ...(ev.notes ? { notes: ev.notes } : {}),
@@ -2363,6 +2451,7 @@ export class CalendarStore {
             title: item.summary,
             startIso,
             endIso,
+            ...(item.start?.dateTime ? {} : { allDay: true }),
             ...(item.start?.timeZone ? { timeZone: item.start.timeZone } : {}),
             ...(item.location ? { location: item.location } : {}),
             ...(item.description ? { notes: item.description } : {}),
@@ -2616,11 +2705,12 @@ export function createCalendarModule(
           title: z.string().trim().min(1),
           startIso: z.string().min(1),
           endIso: z.string().min(1),
+          allDay: z.boolean().optional(),
           timeZone: z.string().optional(),
           location: z.string().optional(),
           notes: z.string().optional(),
           rrule: z.string().max(MAX_RRULE_LENGTH).optional(),
-          exdates: z.array(z.string()).max(500).optional(),
+          exdates:z.array(z.string()).max(500).optional(),
           rdates: z.array(z.string()).max(500).optional(),
           organizer: z.string().optional(),
           attendees: z.array(z.object({
@@ -2654,10 +2744,11 @@ export function createCalendarModule(
           calendarId: z.string().optional(),
           limit: z.number().int().positive().max(500).optional(),
           sessionId: z.string().optional(),
+          timeZone: z.string().optional(),
         }),
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession('calendar.range', p.sessionId);
-          return { events: requireStore().range(p.fromIso, p.toIso, p.calendarId, p.limit ?? 500, cleanSessionId) };
+          return { events: requireStore().range(p.fromIso, p.toIso, p.calendarId, p.limit ?? 500, cleanSessionId, p.timeZone) };
         },
       });
       ctx.registerRpc({
@@ -2893,8 +2984,14 @@ export function createCalendarModule(
           }
           const p = input as { fromIso: string; toIso: string };
           const evs = active.range(p.fromIso, p.toIso, undefined, 500, sid);
+          const zone = active.localTimeZone();
           return {
-            output: evs.map((e) => `- ${e.startIso} → ${e.endIso}: ${e.title}${e.location ? ` (${e.location})` : ''}`).join('\n') || '(no events)',
+            output: evs.length === 0
+              ? '(no events)'
+              : [
+                  `Times are in ${zone}.`,
+                  ...evs.map((e) => `- ${describeWhen(e, zone)}: ${e.title}${e.location ? ` (${e.location})` : ''}`),
+                ].join('\n'),
             detail: `${evs.length} events`,
           };
         },
@@ -2938,7 +3035,7 @@ export function createCalendarModule(
           }
           const p = input as { title: string; startIso: string; endIso: string; timeZone?: string; location?: string; notes?: string; rrule?: string };
           const ev = active.upsert(p);
-          return { output: `Scheduled ${ev.id}: ${ev.title} (${ev.startIso} → ${ev.endIso})`, detail: ev.id };
+          return { output: `Scheduled ${ev.id}: ${ev.title} (${describeWhen(ev, active.localTimeZone())})`, detail: ev.id };
         },
       });
     },

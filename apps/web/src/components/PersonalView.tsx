@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import { localDateTimeInput } from '../lib/calendar-dates.ts';
+import { deviceTimeZone, eventDaysInMonth, eventWhen, localDateTimeInput } from '../lib/calendar-dates.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -49,6 +49,7 @@ export function PersonalView(props: {
     readonly title: string;
     readonly startIso: string;
     readonly endIso: string;
+    readonly allDay?: boolean | undefined;
     readonly location?: string | undefined;
     readonly accountId?: string | undefined;
     readonly organizer?: string | undefined;
@@ -353,7 +354,7 @@ export function PersonalView(props: {
         const fromIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
         const toIso = new Date(Date.now() + 365 * 86_400_000).toISOString();
         const [res, accRes, subsRes] = await Promise.all([
-          reqClient.call<{ events: typeof events }>('calendar.range', { fromIso, toIso }),
+          reqClient.call<{ events: typeof events }>('calendar.range', { fromIso, toIso, timeZone: deviceTimeZone() }),
           reqClient.call<{ accounts: typeof calendarAccounts }>('calendar.accounts.list', {}).catch(() => ({ accounts: [] })),
           reqClient.call<{ subscriptions?: typeof calendarSubs }>('calendar.subscriptions.list', {}).catch(() => ({ subscriptions: [] })),
         ]);
@@ -787,7 +788,7 @@ export function PersonalView(props: {
                         ics: icsPayload,
                         ...(calendarId ? { calendarId } : {}),
                         // The file may give times without a zone: they are on the clock of the person reading this page.
-                        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                        timeZone: deviceTimeZone(),
                       }),
                       async (res) => {
                         setCalImportIcs('');
@@ -847,12 +848,7 @@ export function PersonalView(props: {
                   const firstDow = viewDate.getDay();
                   const daysInMonth = new Date(year, month + 1, 0).getDate();
                   const cells: Array<number | null> = [...Array<null>(firstDow).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)];
-                  const eventDays = new Set(
-                    events
-                      .map((ev) => new Date(ev.startIso))
-                      .filter((d) => d.getFullYear() === year && d.getMonth() === month)
-                      .map((d) => d.getDate()),
-                  );
+                  const eventDays = new Set(events.flatMap((ev) => eventDaysInMonth(ev, year, month)));
                   const monthLabel = viewDate.toLocaleString(undefined, { month: 'long', year: 'numeric' });
                   const isCurrentMonth = year === now.getFullYear() && month === now.getMonth();
                   return (
@@ -898,7 +894,7 @@ export function PersonalView(props: {
                       <div className="gv-row-between">
                         <div>
                           <strong>{e.title}</strong>
-                          <div className="gv-muted" style={{ fontSize: 12 }}>{new Date(e.startIso).toLocaleString()}</div>
+                          <div className="gv-muted" style={{ fontSize: 12 }}>{eventWhen(e)}</div>
                           {e.attendees && e.attendees.length > 0 && (
                             <div className="gv-muted" style={{ fontSize: 11 }}>
                               Attendees: {e.attendees.map((a) => `${a.email} (${a.status})`).join(', ')}

@@ -11,7 +11,8 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { assertSafeAttendeeEmail, assertSafeCaldavBaseUrl, isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
-import { isValidCalendarDate, isValidIanaTimeZone, zonedWallClockToUtcMs } from './timezone.ts';
+import { isValidCalendarDate, zonedWallClockToUtcMs } from './timezone.ts';
+import { resolveTimeZoneName } from './zone-names.ts';
 
 export type CalendarAccountProvider = 'google-oauth' | 'msgraph-oauth' | 'caldav';
 
@@ -875,6 +876,7 @@ export class CalendarAccountRegistry {
     readonly title: string;
     readonly startIso: string;
     readonly endIso: string;
+    readonly allDay?: boolean | undefined;
     readonly timeZone?: string | undefined;
     readonly location?: string | undefined;
     readonly notes?: string | undefined;
@@ -886,7 +888,7 @@ export class CalendarAccountRegistry {
     const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth');
     this.assertNotDisposed();
     const resp = await this.publicRequest(
-      `https://graph.microsoft.com/v1.0/me/events?$top=${Math.min(100, Math.max(1, limit))}&$select=id,subject,start,end,location,bodyPreview,organizer,attendees`,
+      `https://graph.microsoft.com/v1.0/me/events?$top=${Math.min(100, Math.max(1, limit))}&$select=id,subject,start,end,isAllDay,location,bodyPreview,organizer,attendees`,
       {
         requireHttps: true,
         headers: {
@@ -909,6 +911,7 @@ export class CalendarAccountRegistry {
         subject?: string;
         start?: { dateTime?: string; timeZone?: string };
         end?: { dateTime?: string; timeZone?: string };
+        isAllDay?: boolean;
         location?: { displayName?: string };
         bodyPreview?: string;
         organizer?: { emailAddress?: { address?: string } };
@@ -947,8 +950,8 @@ export class CalendarAccountRegistry {
         const ms = Date.parse(normalized);
         return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
       }
-      const tz = timeZone?.trim();
-      if (tz && tz.toUpperCase() !== 'UTC' && tz.toUpperCase() !== 'ETC/UTC' && isValidIanaTimeZone(tz)) {
+      const tz = resolveTimeZoneName(timeZone);
+      if (tz && tz.toUpperCase() !== 'UTC' && tz.toUpperCase() !== 'ETC/UTC') {
         const utcMs = zonedWallClockToUtcMs({ year, month, day, hour, minute, second }, tz);
         if (!Number.isFinite(utcMs)) return '';
         const msPart = m[7] ? Number.parseInt(m[7].slice(0, 3).padEnd(3, '0'), 10) : 0;
@@ -959,13 +962,14 @@ export class CalendarAccountRegistry {
       return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
     };
     const out: Array<{
-      id: string; title: string; startIso: string; endIso: string;
+      id: string; title: string; startIso: string; endIso: string; allDay?: boolean | undefined;
       timeZone?: string | undefined; location?: string | undefined; notes?: string | undefined;
       organizer?: string | undefined;
       attendees?: ReadonlyArray<{ readonly email: string; readonly name?: string | undefined; readonly status: RsvpStatus }> | undefined;
       etag?: string | undefined;
     }> = [];
     for (const ev of data.value ?? []) {
+      const timeZone = resolveTimeZoneName(ev.start?.timeZone);
       const startIso = normalizeGraphDt(ev.start?.dateTime, ev.start?.timeZone);
       const endIso = normalizeGraphDt(ev.end?.dateTime, ev.end?.timeZone);
       if (
@@ -988,7 +992,8 @@ export class CalendarAccountRegistry {
         title: ev.subject,
         startIso,
         endIso,
-        ...(ev.start?.timeZone ? { timeZone: ev.start.timeZone } : {}),
+        ...(ev.isAllDay === true ? { allDay: true } : {}),
+        ...(timeZone ? { timeZone } : {}),
         ...(ev.location?.displayName ? { location: ev.location.displayName } : {}),
         ...(ev.bodyPreview ? { notes: ev.bodyPreview } : {}),
         ...(ev.organizer?.emailAddress?.address ? { organizer: ev.organizer.emailAddress.address } : {}),

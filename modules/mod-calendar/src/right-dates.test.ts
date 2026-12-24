@@ -1,5 +1,6 @@
+import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { parseIcsEvents } from './index.ts';
+import { CalendarStore, parseIcsEvents } from './index.ts';
 
 function icsOf(...events: string[][]): string {
   return ['BEGIN:VCALENDAR', 'VERSION:2.0', ...events.flatMap((lines) => ['BEGIN:VEVENT', ...lines, 'END:VEVENT']), 'END:VCALENDAR'].join('\r\n');
@@ -28,5 +29,22 @@ describe('calendar dates', () => {
       '2027-03-29T07:00:00.000Z',
       '2027-01-04T00:00:00.000Z',
     ]);
+  });
+
+  test('an all-day event is on its own date in every time zone, and still is after an export and import', () => {
+    const store = new CalendarStore(new Database(':memory:'));
+    store.importIcs(icsOf(['UID:a', 'SUMMARY:Holiday', 'DTSTART;VALUE=DATE:20270103', 'DTEND;VALUE=DATE:20270104']), 'imported', true);
+    const exported = store.exportIcs('2027-01-01T00:00:00Z', '2027-02-01T00:00:00Z');
+    const again = new CalendarStore(new Database(':memory:'));
+    again.importIcs(exported, 'imported', true);
+    // Midnight to midnight on January 2, 3 and 4 in each zone.
+    for (const [zone, offset] of [['America/Los_Angeles', '-08:00'], ['Europe/Berlin', '+01:00'], ['Pacific/Auckland', '+13:00']] as const) {
+      for (const calendar of [store, again]) {
+        const shown = [2, 3, 4].map((day) =>
+          calendar.range(`2027-01-0${day}T00:00:00${offset}`, `2027-01-0${day + 1}T00:00:00${offset}`, undefined, 500, undefined, zone)
+            .map((ev) => ev.title));
+        expect(shown).toEqual([[], ['Holiday'], []]);
+      }
+    }
   });
 });

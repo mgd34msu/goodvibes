@@ -65,6 +65,7 @@ import type {
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
+import { projectOfFolder } from './work-project.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
 const MAX_CONCURRENT_SUBAGENTS = 8;
@@ -640,6 +641,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
+  /** A pushed folder belongs to its own project; outside every project it counts for the session that pushed it. */
+  const projectOfPush = (sessionId: string) => (pushedFolder: string): string | undefined =>
+    projectOfFolder(pushedFolder, sink.listProjects(), sink.listSessions())?.id ?? sink.getSession(sessionId)?.projectId;
+
   const wireLifecycleHooks = (): void => {
     // Wire SessionEngine lifecycle hooks to live `mod-hooks` (async pattern, command, HTTP, and prompt runners)
     engine.setLifecycleHooks({
@@ -887,7 +892,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const ciCmd = hctx.rawCommand ?? hctx.callDetail;
         if (hctx.status === 'done' && cwd && hctx.toolName === 'exec' && ciCmd && live.ciWatchService) {
           const ciCwd = hctx.toolCwd ? resolve(cwd, hctx.toolCwd) : cwd;
-          void live.ciWatchService.autoMintFromCommand(ciCmd, ciCwd).catch(() => {});
+          void live.ciWatchService.autoMintFromCommand(ciCmd, ciCwd, { projectOf: projectOfPush(hctx.sessionId) }).catch(() => {});
         }
         if (live.observeService) {
           live.observeService.recordSpan({
@@ -1308,7 +1313,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const rawCmd = typeof effObj?.['command'] === 'string' ? effObj['command'] : desc.command;
             const rawCwd = typeof effObj?.['cwd'] === 'string' && effObj['cwd'].trim() ? effObj['cwd'].trim() : undefined;
             if (rawCmd) {
-              void live.ciWatchService.autoMintFromCommand(rawCmd, rawCwd ? resolve(ctx.workspaceRoot, rawCwd) : ctx.workspaceRoot).catch(() => {});
+              void live.ciWatchService.autoMintFromCommand(
+                rawCmd,
+                rawCwd ? resolve(ctx.workspaceRoot, rawCwd) : ctx.workspaceRoot,
+                { projectOf: projectOfPush(ctx.sessionId) },
+              ).catch(() => {});
             }
           }
           const safeOut = redactLocalText(out.output, extraSecrets);

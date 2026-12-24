@@ -21,6 +21,7 @@ import { openExternalUrl } from '../lib/desktop-bridge.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
+import { ProjectTag } from './ProjectTag.tsx';
 
 export type AutomationSubTab =
   | 'workflows'
@@ -99,16 +100,18 @@ function createDraftStep(index: number): WorkflowDraftStep {
 export function AutomationView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
+  readonly activeProjectId?: string | undefined;
   readonly activeCwd: string;
   readonly initialTab?: AutomationSubTab | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, state, activeCwd, initialTab, onNotify } = props;
+  const { client, state, activeProjectId, activeCwd, initialTab, onNotify } = props;
+  const madeHere = activeProjectId ? { from: { projectId: activeProjectId } } : {};
   const [tab, setTab] = useState<AutomationSubTab>(initialTab ?? 'workflows');
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
 
   // Workflows
-  const [workflows, setWorkflows] = useState<Array<{ id: string; name: string; steps: ReadonlyArray<{ id: string; name: string; kind?: string; prompt: string; dependsOn?: readonly string[] }> }>>([]);
+  const [workflows, setWorkflows] = useState<Array<{ id: string; name: string; projectId?: string; steps: ReadonlyArray<{ id: string; name: string; kind?: string; prompt: string; dependsOn?: readonly string[] }> }>>([]);
   const [runs, setRuns] = useState<WorkflowRunView[]>([]);
   const [wfId, setWfId] = useState('');
   const [wfName, setWfName] = useState('');
@@ -122,7 +125,7 @@ export function AutomationView(props: {
   const [scheduleRunFilterId, setScheduleRunFilterId] = useState('');
 
   // Triggers & Action Grants
-  const [triggers, setTriggers] = useState<Array<{ id: string; name: string; eventType: string; contains?: string; actionPrompt: string }>>([]);
+  const [triggers, setTriggers] = useState<Array<{ id: string; name: string; projectId?: string; eventType: string; contains?: string; actionPrompt: string }>>([]);
   const [triggerGrants, setTriggerGrants] = useState<Array<{ id: string; description: string; command: string; args?: readonly string[]; cwd?: string; confirmedBy: string; revokedAt?: number }>>([]);
   const [trName, setTrName] = useState('');
   const [trEvent, setTrEvent] = useState('turn.failed');
@@ -138,6 +141,7 @@ export function AutomationView(props: {
   // Watchers
   const [watchers, setWatchers] = useState<Array<{
     id: string;
+    projectId?: string;
     path: string;
     label?: string;
     state?: 'running' | 'paused' | 'degraded' | 'stopped' | 'failed';
@@ -148,7 +152,7 @@ export function AutomationView(props: {
   const [watcherChanges, setWatcherChanges] = useState<string[]>([]);
 
   // CI Watch
-  const [ciTargets, setCiTargets] = useState<Array<{ id: string; owner: string; repo: string; ref: string; lastState?: string }>>([]);
+  const [ciTargets, setCiTargets] = useState<Array<{ id: string; projectId?: string; owner: string; repo: string; ref: string; lastState?: string }>>([]);
   const [ciOwner, setCiOwner] = useState('');
   const [ciRepo, setCiRepo] = useState('');
   const [ciRef, setCiRef] = useState('main');
@@ -685,6 +689,7 @@ export function AutomationView(props: {
                       (c) => c.call('workflows.define', {
                         id: wfId.trim(),
                         name: wfName.trim(),
+                        ...madeHere,
                         ...(Number.isInteger(parsedMaxConc) && parsedMaxConc >= 1 && parsedMaxConc <= 16
                           ? { maxConcurrency: parsedMaxConc }
                           : {}),
@@ -714,13 +719,14 @@ export function AutomationView(props: {
                   <div key={w.id} className="gv-row-between">
                     <div>
                       <strong>{w.name}</strong> <code>({w.id})</code> · {w.steps.length} step{w.steps.length === 1 ? '' : 's'}
+                      <ProjectTag projects={state.projects} projectId={w.projectId} otherwise="runs in the project you start it from" />
                     </div>
                     <button
                       type="button"
                       className="gv-btn gv-btn-accent"
                       disabled={busyAction !== null}
                       onClick={() => void runGuardedMutation(
-                        (c) => c.call<{ runId: string; status: string }>('workflows.start', { workflowId: w.id }),
+                        (c) => c.call<{ runId: string; status: string }>('workflows.start', { workflowId: w.id, ...madeHere }),
                         async (started) => {
                           await loadTab('workflows');
                           onNotify(`Started workflow run ${started.runId}`, 'success');
@@ -901,6 +907,7 @@ export function AutomationView(props: {
                   onClick={() => void runGuardedMutation(
                     (c) => c.call('triggers.create', {
                       name: trName.trim(),
+                      ...madeHere,
                       eventType: trEvent,
                       ...(trContains.trim() ? { contains: trContains.trim() } : {}),
                       actionPrompt: trPrompt.trim(),
@@ -921,6 +928,7 @@ export function AutomationView(props: {
                   <div key={t.id} className="gv-row-between">
                     <div>
                       <strong>{t.name}</strong> · <code>{t.eventType}</code>
+                      <ProjectTag projects={state.projects} projectId={t.projectId} otherwise="runs in the project of the event" />
                       <div className="gv-muted" style={{ fontSize: 12 }}>{t.actionPrompt}</div>
                     </div>
                     <button
@@ -1043,6 +1051,7 @@ export function AutomationView(props: {
                     disabled={!watcherPath.trim()}
                     onClick={() => void runGuardedMutation(
                       (c) => c.call('watchers.register', {
+                        ...madeHere,
                         workspaceRoot: activeCwd || '.',
                         path: watcherPath.trim(),
                         ...(watcherLabel.trim() ? { label: watcherLabel.trim() } : {}),
@@ -1083,6 +1092,7 @@ export function AutomationView(props: {
                         <span className={`gv-pill ${statusLabel === 'paused' || statusLabel === 'degraded' || statusLabel === 'failed' ? 'gv-pill-warn' : ''}`}>
                           {statusLabel}
                         </span>
+                        <ProjectTag projects={state.projects} projectId={w.projectId} otherwise="outside every project" />
                         {w.lastError && <div className="gv-muted" style={{ fontSize: 11 }}>{w.lastError}</div>}
                       </div>
                       <div className="gv-row" style={{ gap: 6 }}>
@@ -1158,7 +1168,7 @@ export function AutomationView(props: {
                   className="gv-btn gv-btn-accent"
                   disabled={!ciOwner.trim() || !ciRepo.trim() || !ciRef.trim()}
                   onClick={() => void runGuardedMutation(
-                    (c) => c.call('ci.watch.add', { owner: ciOwner.trim(), repo: ciRepo.trim(), ref: ciRef.trim() }),
+                    (c) => c.call('ci.watch.add', { ...madeHere, owner: ciOwner.trim(), repo: ciRepo.trim(), ref: ciRef.trim() }),
                     async () => {
                       setCiOwner(''); setCiRepo('');
                       await loadTab();
@@ -1173,7 +1183,10 @@ export function AutomationView(props: {
                 <strong>Watched Refs ({ciTargets.length})</strong>
                 {ciTargets.map((t) => (
                   <div key={t.id} className="gv-row-between">
-                    <span><strong>{t.owner}/{t.repo}</strong> @ <code>{t.ref}</code></span>
+                    <span>
+                      <strong>{t.owner}/{t.repo}</strong> @ <code>{t.ref}</code>
+                      <ProjectTag projects={state.projects} projectId={t.projectId} otherwise="repairs open in the project used last" />
+                    </span>
                     <div className="gv-row">
                       <button type="button" className="gv-btn" onClick={() => void runGuardedMutation((c) => c.call('ci.watch.check', { id: t.id }), async () => { onNotify('Checked CI status', 'info'); await loadTab(); })}>
                         Check

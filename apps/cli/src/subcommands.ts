@@ -4,7 +4,13 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { DriverId, FleetNodeRecord, PermissionMode } from '@goodvibes/contracts';
+import {
+  FOLDER_WITHOUT_PROJECT,
+  type DriverId,
+  type FleetNodeRecord,
+  type PermissionMode,
+  type ProjectRecord,
+} from '@goodvibes/contracts';
 import { runContained } from '@goodvibes/sandbox';
 import { emitUsageError } from './cli-args.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
@@ -435,6 +441,41 @@ async function ensureModuleRpc<T>(
     }
     throw err;
   }
+}
+
+/** Starts something in this folder. A folder outside every project becomes one first, as with `goodvibes run`. */
+async function startFromFolder<T>(
+  client: GoodVibesClient,
+  moduleId: string,
+  method: string,
+  params: Record<string, unknown>,
+  cwd: string,
+): Promise<T> {
+  try {
+    return await ensureModuleRpc<T>(client, moduleId, method, { ...params, from: { cwd } });
+  } catch (err) {
+    if (!(err instanceof Error ? err.message : String(err)).includes(FOLDER_WITHOUT_PROJECT)) throw err;
+    const project = await client.call<{ id: string }>('project.upsert', { name: basename(cwd) || 'workspace', path: cwd });
+    return ensureModuleRpc<T>(client, moduleId, method, { ...params, projectId: project.id });
+  }
+}
+
+/** Adds the name of the project to each row of a list that says which project it belongs to. */
+async function withProjectNames(
+  client: GoodVibesClient,
+  listed: Readonly<Record<string, unknown>>,
+  key: string,
+): Promise<Readonly<Record<string, unknown>>> {
+  const rows = listed[key];
+  if (!Array.isArray(rows) || rows.length === 0) return listed;
+  const { projects } = await client.call<{ projects: readonly ProjectRecord[] }>('shell.snapshot', {});
+  return {
+    ...listed,
+    [key]: rows.map((row: { readonly projectId?: string }) => {
+      const name = projects.find((p) => p.id === row.projectId)?.name;
+      return name === undefined ? row : { ...row, project: name };
+    }),
+  };
 }
 
 /**
@@ -1186,7 +1227,7 @@ export async function handleExtendedSubcommand(input: {
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown schedules subcommand "${act}". Usage: goodvibes schedules [list|delete <id>|toggle <id> <on|off>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-schedules', 'schedules.list', {}, { autoEnable: false }));
+    printVal(await withProjectNames(client, await ensureModuleRpc(client, 'mod-schedules', 'schedules.list', {}, { autoEnable: false }), 'schedules'));
     return 0;
   }
 
@@ -1229,11 +1270,12 @@ export async function handleExtendedSubcommand(input: {
       if (!workflowId) {
         return emitUsageError('Usage: goodvibes workflows run <workflowId> [--wait]', output, out, errOut);
       }
-      const started = await ensureModuleRpc<{ readonly runId?: string; readonly status?: string; readonly [k: string]: unknown }>(
+      const started = await startFromFolder<{ readonly runId?: string; readonly status?: string; readonly [k: string]: unknown }>(
         client,
         'mod-workflows',
         'workflows.start',
         { workflowId },
+        cwd,
       );
       if (!waitMode || !started?.runId) {
         printVal(started);
@@ -1250,7 +1292,7 @@ export async function handleExtendedSubcommand(input: {
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown workflows subcommand "${act}". Usage: goodvibes workflows [list|run <workflowId> [--wait]|runs]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.list', {}, { autoEnable: false }));
+    printVal(await withProjectNames(client, await ensureModuleRpc(client, 'mod-workflows', 'workflows.list', {}, { autoEnable: false }), 'workflows'));
     return 0;
   }
 
@@ -1341,7 +1383,7 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1] || !subArgs[2] || !subArgs[3]) {
         return emitUsageError('Usage: goodvibes ci add <owner> <repo> <ref>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-ci-watch', 'ci.watch.add', { owner: subArgs[1], repo: subArgs[2], ref: subArgs[3] }));
+      printVal(await ensureModuleRpc(client, 'mod-ci-watch', 'ci.watch.add', { owner: subArgs[1], repo: subArgs[2], ref: subArgs[3], from: { cwd } }));
       return 0;
     }
     if (act === 'check') {
@@ -1354,7 +1396,7 @@ export async function handleExtendedSubcommand(input: {
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown ci subcommand "${act}". Usage: goodvibes ci [list|add <owner> <repo> <ref>|check <id>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-ci-watch', 'ci.watch.list', {}, { autoEnable: false }));
+    printVal(await withProjectNames(client, await ensureModuleRpc(client, 'mod-ci-watch', 'ci.watch.list', {}, { autoEnable: false }), 'targets'));
     return 0;
   }
 

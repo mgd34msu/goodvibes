@@ -1,11 +1,25 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import {
+  defineModule,
+  projectAskedOrFrom,
+  StartedFromSchema,
+  unrefTimer,
+  type GoodVibesModule,
+  type ProjectResolver,
+  type StartedFrom,
+} from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CI_WATCH_MIGRATIONS } from './migrations.ts';
 import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github';
-import { detectCiPushInCommand, resolveGitPushTarget, type ResolvedGitPushTarget } from './auto-watch.ts';
+import {
+  detectCiPushInCommand,
+  readRemoteUrls,
+  remoteLeadsTo,
+  resolveGitPushTarget,
+  type ResolvedGitPushTarget,
+} from './auto-watch.ts';
 import {
   mapForgejoStatusToCiCheck,
   mapGitLabStatusToCiCheck,
@@ -719,6 +733,8 @@ export class CiWatchService {
     cwd: string,
     opts?: AddCiWatchOptions & {
       readonly resolveTarget?: ((cwd: string, detected: NonNullable<ReturnType<typeof detectCiPushInCommand>>) => Promise<ResolvedGitPushTarget | null>) | undefined;
+      /** The project of the folder that was pushed, when no project is named. */
+      readonly projectOf?: ((pushedFolder: string) => string | undefined) | undefined;
     },
   ): Promise<{ readonly minted: boolean; readonly target?: CiWatchTarget | undefined; readonly reason?: string | undefined }> {
     if (this.disposed) {
@@ -745,7 +761,7 @@ export class CiWatchService {
     if (!resolved) {
       return { minted: false, reason: 'Could not resolve GitHub origin remote or branch for push' };
     }
-    const requestedProjectId = opts?.projectId?.trim() || undefined;
+    const requestedProjectId = opts?.projectId?.trim() || opts?.projectOf?.(resolved.repoDir) || undefined;
     const matchingActive = [...this.targets.values()].filter(
       (t) =>
         t.retiredAt === undefined
@@ -753,11 +769,14 @@ export class CiWatchService {
         && t.owner === resolved.owner
         && t.repo === resolved.repo
         && t.ref === resolved.ref
-        && (requestedProjectId === undefined || t.projectId === requestedProjectId),
+        && (requestedProjectId === undefined || t.projectId === undefined || t.projectId === requestedProjectId),
     );
-    const existing = requestedProjectId === undefined
-      ? (matchingActive.find((t) => t.projectId === undefined) ?? matchingActive[0])
-      : matchingActive[0];
+    const matched = matchingActive.find((t) => t.projectId === requestedProjectId)
+      ?? matchingActive.find((t) => t.projectId === undefined)
+      ?? matchingActive[0];
+    const existing = matched && requestedProjectId !== undefined && matched.projectId === undefined
+      ? this.giveProject(matched, requestedProjectId)
+      : matched;
     if (existing) {
       // Invalidate any in-flight pre-push check(id) so stale pre-push results never overwrite/auto-retire the new push
       this.bumpTargetMutationRev(existing.id);
@@ -779,9 +798,31 @@ export class CiWatchService {
     }
     const target = this.add(resolved.owner, resolved.repo, resolved.ref, {
       ...opts,
+      projectId: requestedProjectId,
       autoRetire: opts?.autoRetire ?? true,
     });
     return { minted: true, target };
+  }
+
+  private giveProject(target: CiWatchTarget, projectId: string): CiWatchTarget {
+    const updated: CiWatchTarget = { ...target, projectId };
+    this.targets.set(target.id, updated);
+    this.persist(updated);
+    return updated;
+  }
+
+  /** Give each running watch that has no project yet the project that holds its repository. */
+  async assignProjects(projects: readonly { readonly id: string; readonly path: string }[]): Promise<void> {
+    const without = (): CiWatchTarget[] =>
+      [...this.targets.values()].filter((t) => t.retiredAt === undefined && t.projectId === undefined);
+    for (const project of projects) {
+      if (this.disposed || without().length === 0) return;
+      const remotes = await readRemoteUrls(project.path);
+      if (this.disposed) return;
+      for (const target of without()) {
+        if (remotes.some((url) => remoteLeadsTo(url, target.owner, target.repo))) this.giveProject(target, project.id);
+      }
+    }
   }
 
   list(includeRetired = false): CiWatchTarget[] {
@@ -1194,8 +1235,18 @@ export function createCiWatchModule(
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly resolveSecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
     readonly screenUntrustedContent?: CiUntrustedContentScreener | undefined;
+    readonly resolveProject?: ProjectResolver | undefined;
+    readonly listProjects?: (() => readonly { readonly id: string; readonly path: string }[]) | undefined;
   },
 ): GoodVibesModule {
+  /** A repository may be watched from outside every project; then its own project is looked for instead. */
+  const projectOfPlace = (from: StartedFrom): string | undefined => {
+    try {
+      return options?.resolveProject?.(from);
+    } catch {
+      return undefined;
+    }
+  };
   let service: CiWatchService | null = typeof serviceOrFactory === 'function' ? null : serviceOrFactory;
   const getService = (): CiWatchService => {
     if (!service) service = typeof serviceOrFactory === 'function' ? serviceOrFactory() : serviceOrFactory;
@@ -1239,6 +1290,7 @@ export function createCiWatchModule(
         return svc;
       };
       options?.onReady?.(svc);
+      if (options?.listProjects) void svc.assignProjects(options.listProjects()).catch(() => {});
       const directDispatchFailure = (target: CiWatchTarget, checks: readonly CiCheckRun[]): void => {
         if (!options?.onFailure || svc.hasOnFailureCallback()) return;
         invokeOnFailure(options.onFailure, target, checks, () => !disposed && gen === generation);
@@ -1300,6 +1352,7 @@ export function createCiWatchModule(
         inputSchema: z.object({
           forge: z.enum(['github', 'gitlab', 'forgejo']).optional(),
           projectId: z.string().min(1).max(256).optional(),
+          from: StartedFromSchema.optional(),
           owner: z.string().min(1).max(256),
           repo: z.string().min(1).max(256),
           ref: z.string().min(1).max(256),
@@ -1309,7 +1362,16 @@ export function createCiWatchModule(
           policyRevision: z.string().min(1).max(128).optional(),
           maxRepairs: z.number().int().min(0).max(20).optional(),
         }),
-        handler: async (p) => assertActive().add(p.owner, p.repo, p.ref, p),
+        handler: async ({ from, ...p }) => {
+          const active = assertActive();
+          const projectId = p.projectId
+            ? projectAskedOrFrom(options?.resolveProject, p.projectId, undefined)
+            : from ? projectOfPlace(from) : undefined;
+          const target = active.add(p.owner, p.repo, p.ref, { ...p, projectId });
+          if (target.projectId !== undefined || !options?.listProjects) return target;
+          await active.assignProjects(options.listProjects());
+          return active.get(target.id) ?? target;
+        },
       });
       ctx.registerRpc({
         method: 'ci.watch.list',
@@ -1351,7 +1413,10 @@ export function createCiWatchModule(
           contractId: z.string().min(1).max(256).optional(),
           maxRepairs: z.number().int().min(0).max(20).optional(),
         }),
-        handler: async (p) => assertActive().autoMintFromCommand(p.command, p.cwd, p),
+        handler: async (p) => assertActive().autoMintFromCommand(p.command, p.cwd, {
+          ...p,
+          projectOf: (pushedFolder) => projectOfPlace({ cwd: pushedFolder }),
+        }),
       });
       ctx.registerRpc({
         method: 'ci.watch.ingestWebhook',

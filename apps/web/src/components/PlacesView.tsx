@@ -18,6 +18,7 @@ import { ClusterRoutesCard, InfraView } from './InfraView.tsx';
 import { ChannelAccountSetup } from './ChannelAccountSetup.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PhoneNodeView } from './PhoneNodeView.tsx';
+import { ProjectTag } from './ProjectTag.tsx';
 
 const DaemonOpsPanel = lazy(() =>
   import('./DaemonOpsPanel.tsx').then((m) => ({ default: m.DaemonOpsPanel })),
@@ -227,6 +228,7 @@ interface PowerStatusView {
 export function PlacesView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
+  readonly activeProjectId?: string | undefined;
   readonly activeCwd?: string | undefined;
   readonly initialTab?: PlacesTab | TabDeepLinkRequest<PlacesTab> | undefined;
   readonly phoneExecutor?: PhoneNodeExecutor | undefined;
@@ -242,6 +244,7 @@ export function PlacesView(props: {
   const {
     client,
     state,
+    activeProjectId,
     activeCwd,
     initialTab,
     phoneExecutor,
@@ -282,7 +285,7 @@ export function PlacesView(props: {
   const [secKey, setSecKey] = useState('');
   const [secVal, setSecVal] = useState('');
 
-  const [schedules, setSchedules] = useState<Array<{ id: string; name: string; cron: string; prompt: string; enabled: boolean }>>([]);
+  const [schedules, setSchedules] = useState<Array<{ id: string; name: string; projectId?: string; cron: string; prompt: string; enabled: boolean }>>([]);
   const [scheduleRuns, setScheduleRuns] = useState<ScheduleRunView[]>([]);
   const [schName, setSchName] = useState('');
   const [schCron, setSchCron] = useState('0 9 * * *');
@@ -1127,7 +1130,12 @@ export function PlacesView(props: {
                     if (!reqClient) return;
                     const reqHostGen = hostGenRef.current;
                     try {
-                      await callWithStepUp('schedules.create', { name: schName.trim(), cron: schCron.trim(), prompt: schPrompt.trim() });
+                      await callWithStepUp('schedules.create', {
+                        name: schName.trim(),
+                        ...(activeProjectId ? { from: { projectId: activeProjectId } } : {}),
+                        cron: schCron.trim(),
+                        prompt: schPrompt.trim(),
+                      });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setSchName('');
                       setSchPrompt('');
@@ -1147,6 +1155,7 @@ export function PlacesView(props: {
                   <div key={s.id} className="gv-row-between">
                     <div>
                       <strong>{s.name}</strong> · <code>{s.cron}</code>
+                      <ProjectTag projects={state.projects} projectId={s.projectId} otherwise="runs in the project used last" />
                       <div className="gv-muted" style={{ fontSize: 12 }}>{s.prompt}</div>
                     </div>
                     <input

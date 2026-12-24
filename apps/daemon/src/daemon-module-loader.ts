@@ -82,6 +82,7 @@ import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
+import { createProjectResolver } from './work-project.ts';
 
 export const REMOTE_ACCESS_OPT_IN_MODULES: ReadonlySet<string> = new Set([
   'mod-remote-access',
@@ -609,6 +610,13 @@ export function populateOptInCatalog(deps: {
       if (!isPrincipalAllowedProject(caller, projectId)) return undefined;
       return sink.listProjects().find((p) => p.id === projectId)?.path;
     },
+    listProjects: () => sink.listProjects(),
+    resolveProject: createProjectResolver({
+      listProjects: () => sink.listProjects(),
+      listSessions: () => sink.listSessions(),
+      getSession: (sessionId) => sink.getSession(sessionId),
+      resolveTargetProject: daemonCtx.resolveTargetProject,
+    }),
     defaultTriggerCwd: resolvePrimaryWorkspaceRoot,
     hasDecisionId: (id) => Boolean(decisionLog.get(id)),
     onContractsReady: (eng) => { live.contractsEngine = eng; },

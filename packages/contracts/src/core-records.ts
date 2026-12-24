@@ -192,6 +192,33 @@ export const ProjectRecordSchema = z.object({
 });
 export type ProjectRecord = z.infer<typeof ProjectRecordSchema>;
 
+/** Where something was made or started. Each of the three says which project that is. */
+export const StartedFromSchema = z.object({
+  projectId: z.string().trim().min(1).max(256).optional(),
+  sessionId: z.string().trim().min(1).max(256).optional(),
+  cwd: z.string().trim().min(1).max(4_096).optional(),
+});
+export type StartedFrom = z.infer<typeof StartedFromSchema>;
+
+/**
+ * Gives the project of something started there, or none when there is no project at all.
+ * Without a hint it is the project worked in last. A folder outside every project is an error.
+ */
+export type ProjectResolver = (from: StartedFrom) => string | undefined;
+
+/** Ends the message about a folder outside every project, so that the command line can make a project of it and go on. */
+export const FOLDER_WITHOUT_PROJECT = 'is not a project yet';
+
+/** The project asked for by name, or else the one found by where the thing is made or started. */
+export function projectAskedOrFrom(
+  resolveProject: ProjectResolver | undefined,
+  askedProjectId: string | undefined,
+  from: StartedFrom | undefined,
+): string | undefined {
+  if (!resolveProject) return askedProjectId;
+  return resolveProject(askedProjectId ? { projectId: askedProjectId } : (from ?? {}));
+}
+
 export const SessionRecordSchema = z.object({
   id: z.string().min(1),
   projectId: z.string().min(1),

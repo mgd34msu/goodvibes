@@ -1,7 +1,14 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type EventEnvelope, type GoodVibesModule } from '@goodvibes/contracts';
+import {
+  defineModule,
+  projectAskedOrFrom,
+  StartedFromSchema,
+  type EventEnvelope,
+  type GoodVibesModule,
+  type ProjectResolver,
+} from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { setupTriggerBusSubscriber } from './bus-subscriber.ts';
@@ -37,6 +44,8 @@ export * from './stream-watchers.ts';
 export interface TriggerRule {
   readonly id: string;
   readonly name: string;
+  /** The project it was made in and runs in. Without one it runs in the project its event comes from. */
+  readonly projectId?: string | undefined;
   readonly eventType: string;
   readonly operator: TriggerRuleOperator;
   readonly contains?: string | undefined;
@@ -84,6 +93,7 @@ export interface TriggerOriginSessionRecord {
 export interface TriggerEngineOptions {
   readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
   readonly defaultCwd?: string | (() => string | undefined) | undefined;
+  readonly projectFolder?: ((projectId: string) => string | undefined) | undefined;
   readonly maxConcurrentTriggerRuns?: number | undefined;
   readonly originSessionTtlMs?: number | undefined;
   readonly useBubblewrap?: boolean | undefined;
@@ -100,6 +110,7 @@ const MAX_RETAINED_ORIGIN_SESSIONS = 10_000;
 interface TriggerDbRow {
   readonly id: string;
   readonly name: string;
+  readonly project_id: string | null;
   readonly event_type: string;
   readonly operator: string;
   readonly contains: string | null;
@@ -243,6 +254,7 @@ export class TriggerEngine {
   private readonly activeGrantControllers = new Set<AbortController>();
   private readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
   private readonly defaultCwd?: string | (() => string | undefined) | undefined;
+  private readonly projectFolder?: ((projectId: string) => string | undefined) | undefined;
   private readonly useBubblewrap?: boolean | undefined;
   private readonly boundary?: 'required' | 'host-allowed' | undefined;
   private readonly isolateNetwork?: boolean | undefined;
@@ -258,6 +270,7 @@ export class TriggerEngine {
   ) {
     this.isNeverRun = options?.isNeverRun;
     this.defaultCwd = options?.defaultCwd;
+    this.projectFolder = options?.projectFolder;
     this.useBubblewrap = options?.useBubblewrap;
     this.boundary = options?.boundary;
     this.isolateNetwork = options?.isolateNetwork;
@@ -502,6 +515,8 @@ export class TriggerEngine {
     options?: {
       readonly requirePinnedAction?: boolean | undefined;
       readonly signal?: AbortSignal | undefined;
+      /** Where the command runs when the grant names no folder of its own. */
+      readonly cwd?: string | undefined;
     },
   ): Promise<GrantExecutionResult> {
     if (this.disposed) {
@@ -528,11 +543,12 @@ export class TriggerEngine {
       }
     }
     this.activeGrantControllers.add(controller);
+    const defaultCwd = options?.cwd ?? this.defaultCwd;
     try {
       return await executeActionGrant(grant, pinnedDigest, {
         pinnedAction,
         isNeverRun: this.isNeverRun,
-        ...(this.defaultCwd !== undefined ? { defaultCwd: this.defaultCwd } : {}),
+        ...(defaultCwd !== undefined ? { defaultCwd } : {}),
         ...(this.useBubblewrap !== undefined ? { useBubblewrap: this.useBubblewrap } : {}),
         ...(this.boundary !== undefined ? { boundary: this.boundary } : {}),
         ...(this.isolateNetwork !== undefined ? { isolateNetwork: this.isolateNetwork } : {}),
@@ -551,6 +567,7 @@ export class TriggerEngine {
 
   create(input: {
     readonly name: string;
+    readonly projectId?: string | undefined;
     readonly eventType: string;
     readonly operator?: TriggerRuleOperator | undefined;
     readonly contains?: string | undefined;
@@ -608,11 +625,12 @@ export class TriggerEngine {
 
     this.db.query(`
       INSERT INTO mod_triggers
-      (id, name, event_type, operator, contains, target_value, from_value, extractor_json, action_prompt, grant_id, grant_digest, grant_approved_action_json, cooldown_ms, max_per_hour, enabled)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      (id, name, project_id, event_type, operator, contains, target_value, from_value, extractor_json, action_prompt, grant_id, grant_digest, grant_approved_action_json, cooldown_ms, max_per_hour, enabled)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
     `).run(
       id,
       name,
+      input.projectId ?? null,
       eventType,
       operator,
       targetValue ?? null,
@@ -630,6 +648,7 @@ export class TriggerEngine {
     return redactTriggerRule({
       id,
       name,
+      ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
       eventType,
       operator,
       ...(targetValue !== undefined ? { contains: targetValue, targetValue } : {}),
@@ -655,6 +674,7 @@ export class TriggerEngine {
       return {
         id: r.id,
         name: r.name,
+        ...(r.project_id !== null ? { projectId: r.project_id } : {}),
         eventType: r.event_type,
         operator: parseOperator(r.operator),
         ...(target !== undefined ? { contains: target, targetValue: target } : {}),
@@ -960,6 +980,8 @@ export class TriggerEngine {
     payloadText: string,
     now = Date.now(),
     originSessionId?: string,
+    /** The folder of the project the event comes from, for rules that belong to no project. */
+    eventFolder?: string,
   ): Promise<TriggerEvaluationOutcome[]> {
     if (this.disposed) return [];
     if (originSessionId && this.isTriggerOriginSession(originSessionId, now)) {
@@ -1014,7 +1036,10 @@ export class TriggerEngine {
             m.rule.grantDigest ?? '',
             undefined,
             m.rule.grantApprovedAction,
-            { requirePinnedAction: true },
+            {
+              requirePinnedAction: true,
+              cwd: m.rule.projectId ? this.projectFolder?.(m.rule.projectId) : eventFolder,
+            },
           );
           if (this.disposed) break;
           const postExtra = this.extraSecrets();
@@ -1264,6 +1289,7 @@ export function createTriggersModule(
     readonly onStormCapped?: ((outcome: TriggerEvaluationOutcome) => void) | undefined;
     readonly onBusEvent?: ((env: EventEnvelope) => void) | undefined;
     readonly busCursorDb?: Database | undefined;
+    readonly resolveProject?: ProjectResolver | undefined;
   },
 ): GoodVibesModule {
   let engine: TriggerEngine | null = null;
@@ -1363,6 +1389,8 @@ export function createTriggersModule(
         description: 'Create an event trigger rule with optional extractor, rich operator, and pinned action grant',
         inputSchema: z.object({
           name: z.string().trim().min(1),
+          projectId: z.string().trim().min(1).max(128).optional(),
+          from: StartedFromSchema.optional(),
           eventType: z.string().trim().min(1),
           operator: z.enum(['contains', 'equals', 'changed', 'transition', 'gt', 'gte', 'lt', 'lte']).optional(),
           contains: z.string().optional(),
@@ -1387,7 +1415,10 @@ export function createTriggersModule(
             }
           }
         }),
-        handler: async (p) => assertActive().create(p),
+        handler: async ({ from, ...input }) => assertActive().create({
+          ...input,
+          projectId: projectAskedOrFrom(options?.resolveProject, input.projectId, from),
+        }),
       });
       ctx.registerRpc({
         method: 'triggers.list',

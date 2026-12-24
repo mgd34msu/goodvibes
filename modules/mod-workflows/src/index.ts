@@ -3,7 +3,16 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, unrefTimer, type WorkflowRunView } from '@goodvibes/contracts';
+import {
+  defineModule,
+  projectAskedOrFrom,
+  StartedFromSchema,
+  unrefTimer,
+  type GoodVibesModule,
+  type ProjectResolver,
+  type StartedFrom,
+  type WorkflowRunView,
+} from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_WORKFLOWS_MIGRATIONS } from './migrations.ts';
 import { MOD_WORKFLOWS_OWNED_TABLES, publishWorkflowRunEvent } from './events.ts';
@@ -62,6 +71,8 @@ export type WorkflowStep = WorkflowStepDef;
 export interface WorkflowDefinition {
   readonly id: string;
   readonly name: string;
+  /** The project it was made in and runs in. Without one it runs where it is started. */
+  readonly projectId?: string | undefined;
   readonly maxConcurrency?: number | undefined;
   readonly steps: readonly WorkflowStepDef[];
 }
@@ -597,8 +608,8 @@ export class WorkflowEngine {
 
   private loadFromDb(): void {
     if (this.disposed || !this.db) return;
-    const rows = this.db.query<{ id: string; name: string; max_concurrency: number | null; steps_json: string }, []>(
-      'SELECT id, name, max_concurrency, steps_json FROM mod_workflows ORDER BY updated_at DESC, rowid DESC',
+    const rows = this.db.query<{ id: string; name: string; project_id: string | null; max_concurrency: number | null; steps_json: string }, []>(
+      'SELECT id, name, project_id, max_concurrency, steps_json FROM mod_workflows ORDER BY updated_at DESC, rowid DESC',
     ).all();
     for (const r of rows) {
       if (this.defs.has(r.id)) continue;
@@ -610,6 +621,7 @@ export class WorkflowEngine {
           this.defs.set(r.id, {
             id: r.id,
             name: r.name,
+            ...(r.project_id ? { projectId: r.project_id } : {}),
             ...(mc !== undefined && mc > 0 ? { maxConcurrency: mc } : {}),
             steps,
           });
@@ -671,19 +683,23 @@ export class WorkflowEngine {
         throw new Error(`Workflow step "${step.id}" prompt exceeds maximum size (${MAX_WORKFLOW_PROMPT_CHARS} chars)`);
       }
     }
+    this.loadFromDb();
+    const projectId = def.projectId ?? this.defs.get(def.id)?.projectId;
     const normalized: WorkflowDefinition = {
       id: def.id,
       name: this.redactText(def.name),
+      ...(projectId !== undefined ? { projectId } : {}),
       ...(def.maxConcurrency !== undefined ? { maxConcurrency: Math.max(1, Math.min(16, Math.floor(def.maxConcurrency))) } : {}),
       steps: redactedSteps,
     };
     this.defs.set(normalized.id, normalized);
     this.db?.query(
-      'INSERT OR REPLACE INTO mod_workflows (id, name, description, max_concurrency, steps_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT OR REPLACE INTO mod_workflows (id, name, description, project_id, max_concurrency, steps_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     ).run(
       normalized.id,
       normalized.name,
       '',
+      normalized.projectId ?? null,
       normalized.maxConcurrency ?? null,
       JSON.stringify(normalized.steps),
       Date.now(),
@@ -894,6 +910,12 @@ export class WorkflowEngine {
       ...(safeInputs ? { inputs: safeInputs } : {}),
       ...(pendingApprovals ? { pendingApprovals } : {}),
     };
+  }
+
+  /** The project a workflow belongs to, if it has one. */
+  projectOf(workflowId: string): string | undefined {
+    this.loadFromDb();
+    return this.defs.get(workflowId)?.projectId;
   }
 
   listRuns(workflowId?: string, limit = 50): WorkflowRunRecord[] {
@@ -2431,6 +2453,7 @@ export interface WorkflowsModuleOptions {
   readonly autoResumeInterrupted?: boolean | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly resolveParentRunId?: ((sessionId: string) => string | undefined) | undefined;
+  readonly resolveProject?: ProjectResolver | undefined;
 }
 
 export function createWorkflowsModule(
@@ -2481,6 +2504,9 @@ export function createWorkflowsModule(
         }
         return eng;
       };
+      /** The project all steps of a run work in: the one asked for, the workflow's own, or where it is started. */
+      const projectForRun = (workflowId: string, asked: string | undefined, from: StartedFrom | undefined): string | undefined =>
+        projectAskedOrFrom(options?.resolveProject, asked ?? eng.projectOf(workflowId), from);
       eng.onRunChanged = (sessionId, run) => ctx.publishEvent?.({ type: 'workflow.updated', sessionId, run }, sessionId);
       options?.onReady?.(eng);
       if (options?.autoResumeInterrupted) {
@@ -2493,10 +2519,17 @@ export function createWorkflowsModule(
         inputSchema: z.object({
           id: z.string().trim().min(1),
           name: z.string().trim().min(1),
+          projectId: z.string().trim().min(1).max(128).optional(),
+          from: StartedFromSchema.optional(),
           maxConcurrency: z.number().int().min(1).max(16).optional(),
           steps: z.array(WorkflowStepSchema).min(1).max(MAX_WORKFLOW_STEPS),
         }),
-        handler: async (p) => assertActive().define(p),
+        handler: async ({ from, ...def }) => {
+          const active = assertActive();
+          if (def.projectId !== undefined) options?.resolveProject?.({ projectId: def.projectId });
+          const projectId = def.projectId ?? active.projectOf(def.id) ?? (from ? options?.resolveProject?.(from) : undefined);
+          return active.define({ ...def, projectId });
+        },
       });
       ctx.registerRpc({
         method: 'workflows.list',
@@ -2512,12 +2545,13 @@ export function createWorkflowsModule(
         inputSchema: z.object({
           workflowId: z.string().min(1),
           projectId: z.string().min(1).optional(),
+          from: StartedFromSchema.optional(),
           inputs: z.record(z.string()).optional(),
           maxConcurrency: z.number().int().min(1).max(16).optional(),
         }),
         handler: async (p) => {
           const record = await assertActive().run(p.workflowId, defaultRunner, {
-            projectId: p.projectId, inputs: p.inputs, maxConcurrency: p.maxConcurrency, toolRunner: options?.toolRunner,
+            projectId: projectForRun(p.workflowId, p.projectId, p.from), inputs: p.inputs, maxConcurrency: p.maxConcurrency, toolRunner: options?.toolRunner,
           });
           assertActive();
           publishWorkflowRunEvent(ctx, record);
@@ -2531,12 +2565,13 @@ export function createWorkflowsModule(
         inputSchema: z.object({
           workflowId: z.string().min(1),
           projectId: z.string().min(1).optional(),
+          from: StartedFromSchema.optional(),
           inputs: z.record(z.string()).optional(),
           maxConcurrency: z.number().int().min(1).max(16).optional(),
         }),
         handler: async (p) => {
           const started = assertActive().start(p.workflowId, defaultRunner, {
-            projectId: p.projectId, inputs: p.inputs, maxConcurrency: p.maxConcurrency, toolRunner: options?.toolRunner,
+            projectId: projectForRun(p.workflowId, p.projectId, p.from), inputs: p.inputs, maxConcurrency: p.maxConcurrency, toolRunner: options?.toolRunner,
           });
           publishWorkflowRunEvent(ctx, { runId: started.runId, workflowId: p.workflowId, status: started.status });
           return started;
@@ -2680,7 +2715,7 @@ export function createWorkflowsModule(
             };
           }
           const run = await active.run(parsed.workflowId, defaultRunner, {
-            projectId: parsed.projectId,
+            projectId: projectForRun(parsed.workflowId, parsed.projectId, toolCtx?.sessionId ? { sessionId: toolCtx.sessionId } : undefined),
             ...(toolCtx?.sessionId ? { callerSessionId: toolCtx.sessionId } : {}),
             ...(resolvedParentRunId ? { parentRunId: resolvedParentRunId } : {}),
             ...(callerSignal ? { signal: callerSignal } : {}),

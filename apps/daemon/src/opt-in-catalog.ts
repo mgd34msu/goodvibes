@@ -7,6 +7,8 @@ import {
   type ModuleContext,
   type ModuleManifest,
   type PermissionMode,
+  type ProjectRecord,
+  type ProjectResolver,
 } from '@goodvibes/contracts';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
@@ -507,6 +509,9 @@ export function createDefaultOptInCatalog(deps: {
   readonly cancelContractSession?: ((sessionId: string) => Promise<void> | void) | undefined;
   readonly contractWorktreeProvisioner?: ContractWorktreeProvisioner | undefined;
   readonly resolveProjectPath?: ((projectId: string) => string | undefined) | undefined;
+  /** The project of a workflow, schedule, trigger, watcher or CI watch, by where it is made or started. */
+  readonly resolveProject?: ProjectResolver | undefined;
+  readonly listProjects?: (() => readonly ProjectRecord[]) | undefined;
   readonly isAdminCaller?: (() => boolean) | undefined;
   readonly allowWorktreeProvisioning?: (() => boolean) | undefined;
   readonly hasDecisionId?: ((id: string) => boolean) | undefined;
@@ -913,6 +918,7 @@ export function createDefaultOptInCatalog(deps: {
       const { createSchedulesModule } = await import('@goodvibes/mod-schedules');
       return createSchedulesModule(deps.db, {
         onDue: deps.onScheduleDue,
+        resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,
         isNonOwnerSession: deps.isNonOwnerSession,
         getExtraSecrets: deps.getExtraSecrets,
@@ -923,6 +929,7 @@ export function createDefaultOptInCatalog(deps: {
       return createWatchersModule(deps.db, {
         onChanges: deps.onWatcherChanges,
         onReady: deps.onWatchersReady,
+        resolveProject: deps.resolveProject,
         pollIntervalMs: 10_000,
         getExtraSecrets: deps.getExtraSecrets,
       });
@@ -936,6 +943,8 @@ export function createDefaultOptInCatalog(deps: {
         isNeverRun: deps.isNeverRun,
         getExtraSecrets: deps.getExtraSecrets,
         defaultCwd: resolveDefaultTriggerCwd,
+        resolveProject: deps.resolveProject,
+        projectFolder: (projectId) => deps.listProjects?.().find((p) => p.id === projectId)?.path,
         ...(deps.onPromptTrigger ? { onPromptTrigger: deps.onPromptTrigger } : {}),
         ...(deps.onTriggerBusEvent ? { onBusEvent: deps.onTriggerBusEvent } : {}),
       });
@@ -1000,6 +1009,8 @@ export function createDefaultOptInCatalog(deps: {
         {
           pollIntervalMs: 60_000,
           onFailure: deps.onCiFailure,
+          resolveProject: deps.resolveProject,
+          listProjects: deps.listProjects,
           resolveSecretAsync,
           screenUntrustedContent: deps.screenUntrustedContent,
           getExtraSecrets: deps.getExtraSecrets,
@@ -1025,6 +1036,7 @@ export function createDefaultOptInCatalog(deps: {
         getExtraSecrets: deps.getExtraSecrets,
         resolveParentRunId: deps.resolveWorkflowParentRunId,
         ...(deps.workflowToolRunner ? { toolRunner: deps.workflowToolRunner } : {}),
+        resolveProject: deps.resolveProject,
         ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
         autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,
       }));

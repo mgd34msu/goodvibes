@@ -677,7 +677,7 @@ export function WorkView(props: {
       )}
 
       {subTab === 'automation' && (
-        <AutomationView client={client} state={state} activeCwd={activeCwd ?? '.'} onNotify={onNotify} />
+        <AutomationView client={client} state={state} activeProjectId={activeProjectId} activeCwd={activeCwd ?? '.'} onNotify={onNotify} />
       )}
 
       {subTab === 'approvals' && (

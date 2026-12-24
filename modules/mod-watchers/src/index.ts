@@ -16,7 +16,15 @@ import {
 import { lstat, open, readdir } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, type SessionEvent, unrefTimer } from '@goodvibes/contracts';
+import {
+  defineModule,
+  StartedFromSchema,
+  unrefTimer,
+  type GoodVibesModule,
+  type ProjectResolver,
+  type SessionEvent,
+  type StartedFrom,
+} from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
 import { MOD_WATCHERS_MIGRATIONS } from './migrations.ts';
@@ -28,6 +36,8 @@ export type WatcherEventKind = 'created' | 'modified' | 'deleted';
 
 export interface WatcherRecord {
   readonly id: string;
+  /** The project it was made in. None when it watches a folder outside every project. */
+  readonly projectId?: string | undefined;
   readonly workspaceRoot: string;
   readonly path: string;
   readonly label: string;
@@ -60,6 +70,7 @@ export interface WatcherChangeEvent {
 export type WatcherEventListener = (event: WatcherChangeEvent) => Promise<void> | void;
 
 export interface WatcherRegisterInput {
+  readonly projectId?: string | undefined;
   readonly workspaceRoot: string;
   readonly path: string;
   readonly label?: string | undefined;
@@ -242,6 +253,7 @@ function inferEventKind(previousHash: string | null, currentHash: string | null)
 
 interface WatcherDbRow {
   readonly id: string;
+  readonly project_id: string | null;
   readonly workspace_root: string;
   readonly path: string;
   readonly label: string;
@@ -389,7 +401,7 @@ export class WatcherRegistry {
   private loadFromDb(): void {
     if (this.closed || !this.db) return;
     const rows = this.db.query<WatcherDbRow, []>(
-      `SELECT id, workspace_root, path, label, kind, glob_pattern, recursive, debounce_ms, state, last_hash, last_event_at, last_error, updated_at
+      `SELECT id, project_id, workspace_root, path, label, kind, glob_pattern, recursive, debounce_ms, state, last_hash, last_event_at, last_error, updated_at
        FROM mod_watchers ORDER BY updated_at DESC, rowid DESC`,
     ).all();
     const extra = this.extraSecrets();
@@ -397,6 +409,7 @@ export class WatcherRegistry {
       if (this.watchers.has(r.id)) continue;
       const record: WatcherRecord = {
         id: r.id,
+        ...(r.project_id ? { projectId: r.project_id } : {}),
         workspaceRoot: r.workspace_root,
         path: r.path,
         label: redactLocalText(r.label, extra),
@@ -429,10 +442,11 @@ export class WatcherRegistry {
     try {
       this.db.query(
         `INSERT OR REPLACE INTO mod_watchers
-         (id, workspace_root, path, label, kind, glob_pattern, recursive, debounce_ms, state, last_hash, last_event_at, last_error, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, project_id, workspace_root, path, label, kind, glob_pattern, recursive, debounce_ms, state, last_hash, last_event_at, last_error, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         record.id,
+        record.projectId ?? null,
         record.workspaceRoot,
         record.path,
         redactLocalText(record.label, extra),
@@ -728,6 +742,7 @@ export class WatcherRegistry {
     }
     const record: WatcherRecord = {
       id,
+      ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
       workspaceRoot: canonicalRoot,
       path: input.path,
       label: redactLocalText(input.label ?? `Watch ${input.path}${input.globPattern ? ` (${input.globPattern})` : ''}`, this.extraSecrets()),
@@ -759,6 +774,15 @@ export class WatcherRegistry {
     if (this.closed) return [];
     this.loadFromDb();
     return [...this.watchers.values()];
+  }
+
+  /** Give each watcher that has no project yet the one its folder belongs to. */
+  assignProjects(projectOf: (workspaceRoot: string) => string | undefined): void {
+    for (const watcher of this.list()) {
+      if (watcher.projectId) continue;
+      const projectId = projectOf(watcher.workspaceRoot);
+      if (projectId) this.updateRecord(watcher.id, { projectId, updatedAt: watcher.updatedAt });
+    }
   }
 
   get(id: string): WatcherRecord | undefined {
@@ -1950,8 +1974,22 @@ export function createWatchersModule(
     readonly enableLiveWatch?: boolean | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly onReady?: ((registry: WatcherRegistry | null) => void) | undefined;
+    readonly resolveProject?: ProjectResolver | undefined;
   },
 ): GoodVibesModule {
+  /** A folder outside every project may be watched too, but then the watcher belongs to none. */
+  const projectOfRoot = (workspaceRoot: string): string | undefined => {
+    try {
+      return options?.resolveProject?.({ cwd: workspaceRoot });
+    } catch {
+      return undefined;
+    }
+  };
+  const projectForNew = (asked: string | undefined, from: StartedFrom | undefined, workspaceRoot: string): string | undefined => {
+    if (!options?.resolveProject) return asked;
+    if (asked) return options.resolveProject({ projectId: asked });
+    return from ? options.resolveProject(from) : projectOfRoot(workspaceRoot);
+  };
   const injectedRegistry = registryOrDb instanceof WatcherRegistry ? registryOrDb : undefined;
   let registry: WatcherRegistry | undefined = injectedRegistry;
   const db: Database | undefined = registryOrDb && !(registryOrDb instanceof WatcherRegistry) ? registryOrDb : undefined;
@@ -2036,6 +2074,7 @@ export function createWatchersModule(
           }
         }
       });
+      if (options?.resolveProject) reg.assignProjects(projectOfRoot);
       options?.onReady?.(reg);
       // Async non-blocking fallback reconciliation ONLY for degraded/unwatched watchers — runs even when mod-triggers is disabled
       if (options?.pollIntervalMs && options.pollIntervalMs >= 1_000) {
@@ -2058,6 +2097,8 @@ export function createWatchersModule(
         riskClass: 'admin',
         description: 'Register a live file, directory, or glob workspace watcher',
         inputSchema: z.object({
+          projectId: z.string().trim().min(1).max(128).optional(),
+          from: StartedFromSchema.optional(),
           workspaceRoot: z.string().min(1),
           path: z.string().min(1),
           label: z.string().optional(),
@@ -2066,7 +2107,10 @@ export function createWatchersModule(
           recursive: z.boolean().optional(),
           debounceMs: z.number().int().min(0).max(MAX_DEBOUNCE_MS).optional(),
         }),
-        handler: async (p) => assertActive().register(p),
+        handler: async ({ from, ...input }) => assertActive().register({
+          ...input,
+          projectId: projectForNew(input.projectId, from, input.workspaceRoot),
+        }),
       });
       ctx.registerRpc({
         method: 'watchers.list',

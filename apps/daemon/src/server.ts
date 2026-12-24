@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { existsSync, statSync, watch } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   unrefTimer,
   type DriverId,
@@ -127,6 +127,7 @@ import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
+import { projectOfFolder } from './work-project.ts';
 
 export {
   bindDualStackLoopbackCallbackServer,
@@ -653,19 +654,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }
       }
       if (hint?.cwd && hint.cwd.trim()) {
-        const resolvedHint = resolve(hint.cwd.trim());
-        let bestMatch: ProjectRecord | undefined;
-        let bestLen = -1;
-        for (const p of projects) {
-          const root = resolve(p.path);
-          if (resolvedHint === root || resolvedHint.startsWith(`${root}${sep}`)) {
-            if (root.length > bestLen) {
-              bestMatch = p;
-              bestLen = root.length;
-            }
-          }
-        }
-        if (bestMatch) return bestMatch;
+        const holding = projectOfFolder(hint.cwd, projects, sink.listSessions());
+        if (holding) return holding;
       }
       if (projects.length === 1) {
         return projects[0]!;

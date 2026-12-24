@@ -57,6 +57,26 @@ const MOD_WORKFLOWS_V2_PLACEMENT_CHECKSUM = `
   CREATE INDEX IF NOT EXISTS idx_workflow_step_runs_node ON mod_workflow_step_runs(node_id, status);
 `;
 
+/** Workflows did not note where they were made. With a single project there is no doubt; the others run where they are started. */
+const ONLY_PROJECT_SQL = `
+  UPDATE mod_workflows SET project_id = (SELECT id FROM projects)
+  WHERE project_id IS NULL AND (SELECT COUNT(*) FROM projects) = 1
+`;
+
+/** A run that is not finished goes on in the project its first step worked in. */
+const UNFINISHED_RUN_PROJECTS_SQL = `
+  UPDATE mod_workflow_runs SET project_id = (
+    SELECT s.project_id FROM daemon_workflow_run_sessions l JOIN sessions s ON s.id = l.session_id
+    WHERE l.run_id = mod_workflow_runs.run_id ORDER BY l.created_at ASC LIMIT 1
+  ) WHERE project_id IS NULL AND status NOT IN ('completed', 'failed', 'cancelled')
+`;
+
+const MOD_WORKFLOWS_V3_PROJECT_CHECKSUM = `
+  ALTER TABLE mod_workflows ADD COLUMN project_id TEXT;
+  ${ONLY_PROJECT_SQL}
+  ${UNFINISHED_RUN_PROJECTS_SQL}
+`;
+
 export const MOD_WORKFLOWS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -91,6 +111,20 @@ export const MOD_WORKFLOWS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
         db.exec('ALTER TABLE mod_workflow_step_runs ADD COLUMN fencing_token INTEGER');
       }
       db.exec('CREATE INDEX IF NOT EXISTS idx_workflow_step_runs_node ON mod_workflow_step_runs(node_id, status)');
+    },
+  },
+  {
+    version: 3,
+    name: 'mod_workflows_v3_project',
+    checksumSource: MOD_WORKFLOWS_V3_PROJECT_CHECKSUM,
+    up(db: Database): void {
+      const wfCols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_workflows)').all().map((c) => c.name));
+      if (!wfCols.has('project_id')) db.exec('ALTER TABLE mod_workflows ADD COLUMN project_id TEXT');
+      const known = new Set(
+        db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => t.name),
+      );
+      if (known.has('projects')) db.exec(ONLY_PROJECT_SQL);
+      if (known.has('sessions') && known.has('daemon_workflow_run_sessions')) db.exec(UNFINISHED_RUN_PROJECTS_SQL);
     },
   },
 ];

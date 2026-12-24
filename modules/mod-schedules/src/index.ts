@@ -1,7 +1,14 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import {
+  defineModule,
+  projectAskedOrFrom,
+  StartedFromSchema,
+  unrefTimer,
+  type GoodVibesModule,
+  type ProjectResolver,
+} from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_SCHEDULES_MIGRATIONS } from './migrations.ts';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -1624,6 +1631,7 @@ export function createSchedulesModule(
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly now?: (() => Date) | undefined;
     readonly onTickerReady?: ((ticker: ScheduleTicker | null) => void) | undefined;
+    readonly resolveProject?: ProjectResolver | undefined;
   },
 ): GoodVibesModule {
   let store: ScheduleStore | null = null;
@@ -1684,9 +1692,12 @@ export function createSchedulesModule(
         method: 'schedules.create',
         riskClass: 'admin',
         description: 'Create a cron, one-shot (at), or interval (every) schedule with optional IANA timezone, overlap policy, and projectId',
-        inputSchema: createScheduleInputSchema,
-        handler: async (p) => {
-          const created = assertActive().create(p);
+        inputSchema: createScheduleInputSchema.and(z.object({ from: StartedFromSchema.optional() })),
+        handler: async ({ from, ...input }) => {
+          const created = assertActive().create({
+            ...input,
+            projectId: projectAskedOrFrom(options?.resolveProject, input.projectId, from),
+          });
           ticker?.reschedule();
           return created;
         },
@@ -1756,7 +1767,15 @@ export function createSchedulesModule(
               isError: true,
             };
           }
-          const created = s.create(i as CreateScheduleInput);
+          const input = i as CreateScheduleInput;
+          const created = s.create({
+            ...input,
+            projectId: projectAskedOrFrom(
+              options?.resolveProject,
+              input.projectId,
+              toolCtx?.sessionId ? { sessionId: toolCtx.sessionId } : undefined,
+            ),
+          });
           ticker?.reschedule();
           return {
             output: `Created schedule ${created.id}: ${created.name} (${formatScheduleSpec(created)})`,

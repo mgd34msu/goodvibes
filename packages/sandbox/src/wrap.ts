@@ -35,6 +35,7 @@ import {
   SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
+import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { buildSeatbeltProfile } from './seatbelt.ts';
 import {
   hasActiveResourceLimits,
@@ -294,6 +295,17 @@ export function wrapContainedCommand(
             addedRoBinds.push(candidate);
           }
         }
+      }
+
+      // The command is nearly always a shell, so the programs it starts by name have to be there too, read-only.
+      const shownWritable = [realCwd, ...(options.extraRwBinds ?? []).filter((raw) => raw && existsSync(raw)).map((raw) => resolveRealOrParent(raw))];
+      for (const { at, source } of programPlaces(process.env['PATH'], realHome)) {
+        if (source !== LINUXBREW_FOLDER && isBlockedAutoBindDir(source)) continue;
+        if (addedRoBinds.some((root) => isPathAtOrInside(at, root))) continue;
+        if (shownWritable.some((root) => isPathAtOrInside(at, root) || isPathAtOrInside(root, at))) continue;
+        if (expandedDeniedTargets.some((d) => [at, source].some((p) => isPathAtOrInside(p, d) || isPathAtOrInside(d, p)))) continue;
+        seenRoBinds.add(at);
+        addedRoBinds.push(at);
       }
 
       // If /etc/resolv.conf is a symlink into /run (e.g. systemd-resolved), bind ONLY that resolved file
@@ -1041,6 +1053,10 @@ export function wrapContainedCommand(
           if (realBin !== resolvedBin) seatbeltRoFiles.push(realBin);
         }
       }
+      const programFolders: string[] = [];
+      for (const { at, source } of programPlaces(process.env['PATH'], realHome)) {
+        (statSync(source).isDirectory() ? programFolders : seatbeltRoFiles).push(at);
+      }
       const effectivePrivateTmpDir = options.privateTmpDir?.trim()
         ? options.privateTmpDir.trim()
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
@@ -1053,6 +1069,7 @@ export function wrapContainedCommand(
               extraRoBinds: options.extraRoBinds,
               extraRwBinds: options.extraRwBinds,
               extraRoFiles: seatbeltRoFiles,
+              programFolders,
               readOnlyCwd: options.readOnlyCwd,
             }),
             '--',

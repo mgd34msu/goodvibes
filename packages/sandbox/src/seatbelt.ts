@@ -41,6 +41,8 @@ export function buildSeatbeltProfile(
     readonly extraRoBinds?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
     readonly extraRoFiles?: readonly string[] | undefined;
+    /** Folders of the programs on `PATH`: readable, and no more writable than without them. */
+    readonly programFolders?: readonly string[] | undefined;
     readonly readOnlyCwd?: boolean | undefined;
     readonly ownExecPathOverride?: string | undefined;
   },
@@ -254,6 +256,7 @@ export function buildSeatbeltProfile(
       ...tmpVariants,
       ...extraRoVariants,
       ...extraRwVariants,
+      ...(extra?.programFolders ?? []).flatMap((p) => filterExtraBind(p, true)),
     ]),
   ];
   if (homeRoots.length > 0) {

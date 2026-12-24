@@ -20,6 +20,7 @@ import {
   SEATBELT_DENIED_HOME_SUBPATHS,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
+import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 
 const LANDLOCK_BUN_LAUNCHER = [
   'import { constants, fstatSync } from "node:fs";',
@@ -341,6 +342,11 @@ export function buildLandlockWrappedCommand(
         }
       }
     }
+  }
+  // The command is nearly always a shell, so the programs it starts by name have to be readable too.
+  for (const { at, source } of programPlaces(process.env['PATH'], realHome)) {
+    // Landlock goes by real paths and leaves links alone.
+    if (source === LINUXBREW_FOLDER || (isSafeLandlockExtra(source, false) && !overlapsDenied(at))) roSet.add(source);
   }
   const safeExtraRoPaths: string[] = [];
   for (const rawRo of options.extraRoBinds ?? []) {

@@ -54,6 +54,57 @@ export interface CalendarSubscriptionRecord {
   readonly lastSyncedAt?: number | undefined;
 }
 
+/** An event as Microsoft Graph gives it. */
+interface GraphEventPayload {
+  readonly id?: string;
+  readonly type?: string;
+  readonly seriesMasterId?: string | null;
+  readonly '@odata.etag'?: string;
+  readonly subject?: string;
+  readonly start?: { readonly dateTime?: string; readonly timeZone?: string };
+  readonly end?: { readonly dateTime?: string; readonly timeZone?: string };
+  readonly isAllDay?: boolean;
+  readonly isCancelled?: boolean;
+  readonly location?: { readonly displayName?: string };
+  readonly bodyPreview?: string;
+  readonly organizer?: { readonly emailAddress?: { readonly address?: string } };
+  readonly attendees?: ReadonlyArray<{
+    readonly emailAddress?: { readonly address?: string; readonly name?: string };
+    readonly status?: { readonly response?: string };
+  }>;
+}
+
+export interface MicrosoftGraphEvent {
+  readonly id: string;
+  readonly title: string;
+  readonly startIso: string;
+  readonly endIso: string;
+  readonly allDay?: boolean | undefined;
+  readonly cancelled?: boolean | undefined;
+  readonly timeZone?: string | undefined;
+  readonly location?: string | undefined;
+  readonly notes?: string | undefined;
+  readonly organizer?: string | undefined;
+  readonly attendees?: ReadonlyArray<{ readonly email: string; readonly name?: string | undefined; readonly status: RsvpStatus }> | undefined;
+  readonly etag?: string | undefined;
+  readonly seriesUid?: string | undefined;
+}
+
+export interface MicrosoftGraphListing {
+  readonly events: readonly MicrosoftGraphEvent[];
+  /** The ids of all events Microsoft listed, also of those that cannot be shown. */
+  readonly listedIds: ReadonlySet<string>;
+  /** The ids of the series themselves; their dates are events of their own. */
+  readonly seriesIds: ReadonlySet<string>;
+  /** The time in which every event was listed. Missing when the list broke off. */
+  readonly completeBetween?: { readonly fromMs: number; readonly toMs: number } | undefined;
+}
+
+const GRAPH_PAGE_SIZE = 250;
+const MAX_GRAPH_VIEW_PAGES = 100;
+const MAX_GRAPH_EVENTS_PAGES = 8;
+const MAX_GRAPH_PAGE_BYTES = 8 * 1024 * 1024;
+
 export function maskSubscriptionUrl(rawUrl: string, extraSecrets?: readonly string[]): string {
   try {
     const u = new URL(rawUrl);
@@ -871,27 +922,16 @@ export class CalendarAccountRegistry {
     return { deleted: !alreadyGone };
   }
 
-  /** Fetch Microsoft Graph calendar events (`/v1.0/me/events`). */
-  async fetchMicrosoftGraphEvents(accountId: string, limit = 50): Promise<Array<{
-    readonly id: string;
-    readonly title: string;
-    readonly startIso: string;
-    readonly endIso: string;
-    readonly allDay?: boolean | undefined;
-    readonly cancelled?: boolean | undefined;
-    readonly timeZone?: string | undefined;
-    readonly location?: string | undefined;
-    readonly notes?: string | undefined;
-    readonly organizer?: string | undefined;
-    readonly attendees?: ReadonlyArray<{ readonly email: string; readonly name?: string | undefined; readonly status: RsvpStatus }> | undefined;
-    readonly etag?: string | undefined;
-  }>> {
-    this.assertNotDisposed();
-    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth');
-    this.assertNotDisposed();
-    const resp = await this.publicRequest(
-      `https://graph.microsoft.com/v1.0/me/events?$top=${Math.min(100, Math.max(1, limit))}&$select=id,subject,start,end,isAllDay,isCancelled,location,bodyPreview,organizer,attendees`,
-      {
+  /** One Microsoft Graph list, page after page, up to `maxPages`. `complete` when Microsoft had no more to give. */
+  private async listGraphPages(
+    token: string,
+    firstUrl: string,
+    maxPages: number,
+  ): Promise<{ readonly items: readonly GraphEventPayload[]; readonly complete: boolean }> {
+    const items: GraphEventPayload[] = [];
+    let url = firstUrl;
+    for (let page = 0; page < maxPages; page += 1) {
+      const resp = await this.publicRequest(url, {
         requireHttps: true,
         headers: {
           authorization: `Bearer ${token}`,
@@ -899,29 +939,50 @@ export class CalendarAccountRegistry {
           prefer: 'outlook.timezone="UTC"',
         },
         signal: this.combineSignal(15_000),
-      },
-    );
-    this.assertNotDisposed();
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(`Microsoft Graph calendar sync failed: HTTP ${resp.status}`);
+      });
+      this.assertNotDisposed();
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Microsoft Graph calendar sync failed: HTTP ${resp.status}`);
+      }
+      const data = (await readBoundedJsonStrict(resp, MAX_GRAPH_PAGE_BYTES, 'Microsoft Graph calendar')) as {
+        value?: GraphEventPayload[];
+        '@odata.nextLink'?: string;
+      };
+      this.assertNotDisposed();
+      if (!Array.isArray(data.value)) return { items, complete: false };
+      items.push(...data.value);
+      const next = data['@odata.nextLink'];
+      if (!next) return { items, complete: true };
+      // The next address is followed with the account's token, so it has to be Microsoft's own.
+      const parsed = assertSafePublicHttpsUrl(next);
+      if (parsed.origin !== 'https://graph.microsoft.com' || !parsed.pathname.startsWith('/v1.0/')) {
+        throw new Error('Microsoft Graph calendar sync failed: the next page is at an address outside Microsoft Graph');
+      }
+      url = parsed.toString();
     }
-    const data = (await readBoundedJsonStrict(resp, 1024 * 1024, 'Microsoft Graph calendar')) as {
-      value?: Array<{
-        id?: string;
-        '@odata.etag'?: string;
-        subject?: string;
-        start?: { dateTime?: string; timeZone?: string };
-        end?: { dateTime?: string; timeZone?: string };
-        isAllDay?: boolean;
-        isCancelled?: boolean;
-        location?: { displayName?: string };
-        bodyPreview?: string;
-        organizer?: { emailAddress?: { address?: string } };
-        attendees?: Array<{ emailAddress?: { address?: string; name?: string }; status?: { response?: string } }>;
-      }>;
-    };
+    return { items, complete: false };
+  }
+
+  /**
+   * The events of a Microsoft Graph calendar. From 30 days back to 400 days ahead every date of a series is an event of its own
+   * (`calendarView`); single events before and after that come from `/me/events`. With `limit`, only that many of `/me/events`.
+   */
+  async fetchMicrosoftGraphEvents(accountId: string, limit?: number): Promise<MicrosoftGraphListing> {
     this.assertNotDisposed();
+    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth');
+    this.assertNotDisposed();
+    const fromMs = Date.now() - 30 * 86_400_000;
+    const toMs = Date.now() + 400 * 86_400_000;
+    const fields = '$select=id,type,seriesMasterId,subject,start,end,isAllDay,isCancelled,location,bodyPreview,organizer,attendees';
+    const eventsUrl = `https://graph.microsoft.com/v1.0/me/events?$top=${limit === undefined ? GRAPH_PAGE_SIZE : Math.min(100, Math.max(1, limit))}&${fields}`;
+    const viewUrl = `https://graph.microsoft.com/v1.0/me/calendarView?startDateTime=${new Date(fromMs).toISOString()}&endDateTime=${new Date(toMs).toISOString()}&$top=${GRAPH_PAGE_SIZE}&${fields}`;
+    const [view, rest] = limit === undefined
+      ? await Promise.all([
+          this.listGraphPages(token, viewUrl, MAX_GRAPH_VIEW_PAGES),
+          this.listGraphPages(token, eventsUrl, MAX_GRAPH_EVENTS_PAGES),
+        ])
+      : [{ items: [], complete: false }, await this.listGraphPages(token, eventsUrl, 1)];
     const mapMsStatus = (s?: string): RsvpStatus => {
       const low = (s ?? '').toLowerCase();
       if (low === 'accepted' || low === 'organizer') return 'ACCEPTED';
@@ -964,20 +1025,23 @@ export class CalendarAccountRegistry {
       const ms = Date.parse(normalized);
       return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
     };
-    const out: Array<{
-      id: string; title: string; startIso: string; endIso: string; allDay?: boolean | undefined; cancelled?: boolean | undefined;
-      timeZone?: string | undefined; location?: string | undefined; notes?: string | undefined;
-      organizer?: string | undefined;
-      attendees?: ReadonlyArray<{ readonly email: string; readonly name?: string | undefined; readonly status: RsvpStatus }> | undefined;
-      etag?: string | undefined;
-    }> = [];
-    for (const ev of data.value ?? []) {
+    const events: MicrosoftGraphEvent[] = [];
+    const listedIds = new Set<string>();
+    const seriesIds = new Set<string>();
+    for (const ev of [...view.items, ...rest.items]) {
+      if (typeof ev.id !== 'string' || listedIds.has(ev.id)) continue;
+      if (ev.seriesMasterId) seriesIds.add(ev.seriesMasterId);
+      // `/me/events` gives a series once, with its first date. Its dates come one by one from `calendarView`.
+      if (ev.type === 'seriesMaster') {
+        seriesIds.add(ev.id);
+        continue;
+      }
+      listedIds.add(ev.id);
       const timeZone = resolveTimeZoneName(ev.start?.timeZone);
       const startIso = normalizeGraphDt(ev.start?.dateTime, ev.start?.timeZone);
       const endIso = normalizeGraphDt(ev.end?.dateTime, ev.end?.timeZone);
       if (
-        !ev.id
-        || !isSafeCalendarPathSegment(ev.id)
+        !isSafeCalendarPathSegment(ev.id)
         || !ev.subject?.trim()
         || !startIso
         || !endIso
@@ -990,7 +1054,7 @@ export class CalendarAccountRegistry {
           ...(a.emailAddress?.name ? { name: a.emailAddress.name } : {}),
           status: mapMsStatus(a.status?.response),
         }));
-      out.push({
+      events.push({
         id: ev.id,
         title: ev.subject,
         startIso,
@@ -1003,9 +1067,15 @@ export class CalendarAccountRegistry {
         ...(ev.organizer?.emailAddress?.address ? { organizer: ev.organizer.emailAddress.address } : {}),
         ...(attendees.length > 0 ? { attendees } : {}),
         ...(ev['@odata.etag'] ? { etag: ev['@odata.etag'] } : {}),
+        ...(ev.seriesMasterId && isSafeCalendarPathSegment(ev.seriesMasterId) ? { seriesUid: ev.seriesMasterId } : {}),
       });
     }
-    return out;
+    return {
+      events,
+      listedIds,
+      seriesIds,
+      ...(view.complete ? { completeBetween: rest.complete ? { fromMs: -Infinity, toMs: Infinity } : { fromMs, toMs } } : {}),
+    };
   }
 
   /** RSVP to a Microsoft Graph calendar event (`/accept`, `/decline`, `/tentativelyAccept`). */

@@ -298,6 +298,8 @@ const MAX_RRULE_INTERVAL = 10_000;
 const MAX_RRULE_LENGTH = 1_024;
 const MAX_ICS_BYTES = 2 * 1024 * 1024;
 const MAX_IMPORT_ICS_EVENTS = 2_000;
+/** A year of a busy calendar, with every date of its series. */
+const MAX_RANGE_EVENTS = 5_000;
 const MAX_RRULE_BYDAY_SPECS = 64;
 const MAX_RRULE_BYYEARDAY_SPECS = 366;
 const MAX_RRULE_BYSETPOS_SPECS = 64;
@@ -1617,7 +1619,7 @@ export class CalendarStore {
     const from = parseStrictIso(fromIso, 'fromIso');
     const to = parseStrictIso(toIso, 'toIso');
     if (to.ms < from.ms) throw new Error('Calendar range toIso cannot precede fromIso');
-    const clampedLimit = Math.max(1, Math.min(500, Math.floor(Number.isFinite(limit) ? limit : 500)));
+    const clampedLimit = Math.max(1, Math.min(MAX_RANGE_EVENTS, Math.floor(Number.isFinite(limit) ? limit : 500)));
     // All-day events are compared by date: a day ends at midnight on the reader's clock, not at midnight UTC.
     const zone = timeZone && isValidIanaTimeZone(timeZone) ? timeZone : this.localTimeZone();
     const fromDateMs = clockAsUtcMs(from.ms, zone);
@@ -2316,15 +2318,15 @@ export class CalendarStore {
     return { synced };
   }
 
-  /** Sync upcoming events from Microsoft Graph Calendar (`/v1.0/me/events`) for a registered `msgraph-oauth` account. */
-  async syncMicrosoftGraphCalendar(accountId: string, calendarId = 'msgraph', limit = 50): Promise<{ readonly synced: number }> {
+  /** Sync the events of a registered `msgraph-oauth` account from Microsoft Graph: all of them, or with `limit` that many. */
+  async syncMicrosoftGraphCalendar(accountId: string, calendarId = 'msgraph', limit?: number): Promise<{ readonly synced: number }> {
     this.assertNotDisposed();
     const acc = this.accounts.getAccount(accountId);
     if (!acc) throw new Error(`Unknown calendar account: ${accountId}`);
     if (acc.provider !== 'msgraph-oauth') {
       throw new Error(`Calendar account "${accountId}" is not a Microsoft Graph account (provider="${acc.provider}")`);
     }
-    const events = await this.accounts.fetchMicrosoftGraphEvents(accountId, limit);
+    const listing = await this.accounts.fetchMicrosoftGraphEvents(accountId, limit);
     this.assertNotDisposed();
     const localZone = this.localTimeZone();
     // Microsoft gives an all-day event as midnight in the calendar's own zone, turned into UTC. Find the date again.
@@ -2335,32 +2337,37 @@ export class CalendarStore {
       return new Date(dateMs).toISOString();
     };
     let synced = 0;
-    for (const ev of events) {
-      this.assertNotDisposed();
-      try {
-        this.upsert({
-          id: msgraphEventId(calendarId, ev.id, accountId),
-          calendarId,
-          title: ev.title,
-          startIso: ev.allDay ? toDateIso(ev.startIso) : ev.startIso,
-          endIso: ev.allDay ? toDateIso(ev.endIso) : ev.endIso,
-          ...(ev.allDay ? { allDay: true } : {}),
-          ...(ev.cancelled ? { cancelled: true } : {}),
-          ...(ev.timeZone ? { timeZone: ev.timeZone } : {}),
-          ...(ev.location ? { location: ev.location } : {}),
-          ...(ev.notes ? { notes: ev.notes } : {}),
-          ...(ev.organizer ? { organizer: ev.organizer } : {}),
-          ...(ev.attendees ? { attendees: ev.attendees } : {}),
-          ...(ev.etag ? { etag: ev.etag } : {}),
-          remoteUid: ev.id,
-          accountId,
-          untrustedExternal: true,
-        });
-        synced += 1;
-      } catch {
-        // Isolate individual malformed remote events
+    this.db.transaction(() => {
+      // 4.3.0 stored a series once, as an event on its first date. Its dates are stored one by one now.
+      const removeSeries = this.db.query('DELETE FROM mod_calendar_events WHERE id = ? AND account_id = ?');
+      for (const seriesId of listing.seriesIds) removeSeries.run(msgraphEventId(calendarId, seriesId, accountId), accountId);
+      for (const ev of listing.events) {
+        try {
+          this.upsert({
+            id: msgraphEventId(calendarId, ev.id, accountId),
+            calendarId,
+            title: ev.title,
+            startIso: ev.allDay ? toDateIso(ev.startIso) : ev.startIso,
+            endIso: ev.allDay ? toDateIso(ev.endIso) : ev.endIso,
+            ...(ev.allDay ? { allDay: true } : {}),
+            ...(ev.cancelled ? { cancelled: true } : {}),
+            ...(ev.timeZone ? { timeZone: ev.timeZone } : {}),
+            ...(ev.location ? { location: ev.location } : {}),
+            ...(ev.notes ? { notes: ev.notes } : {}),
+            ...(ev.organizer ? { organizer: ev.organizer } : {}),
+            ...(ev.attendees ? { attendees: ev.attendees } : {}),
+            ...(ev.etag ? { etag: ev.etag } : {}),
+            ...(ev.seriesUid ? { seriesUid: ev.seriesUid } : {}),
+            remoteUid: ev.id,
+            accountId,
+            untrustedExternal: true,
+          });
+          synced += 1;
+        } catch {
+          // Isolate individual malformed remote events
+        }
       }
-    }
+    })();
     return { synced };
   }
 
@@ -2814,7 +2821,7 @@ export function createCalendarModule(
           fromIso: z.string().min(1),
           toIso: z.string().min(1),
           calendarId: z.string().optional(),
-          limit: z.number().int().positive().max(500).optional(),
+          limit: z.number().int().positive().max(MAX_RANGE_EVENTS).optional(),
           sessionId: z.string().optional(),
           timeZone: z.string().optional(),
         }),
@@ -2913,7 +2920,7 @@ export function createCalendarModule(
       ctx.registerRpc({
         method: 'calendar.syncMicrosoftGraph',
         riskClass: 'admin',
-        description: 'Sync upcoming events from Microsoft Graph Calendar for a registered msgraph-oauth account',
+        description: 'Sync the events of a registered msgraph-oauth account from Microsoft Graph: all of them, or with `limit` that many',
         inputSchema: z.object({
           accountId: z.string().min(1),
           calendarId: z.string().optional(),
@@ -2921,7 +2928,7 @@ export function createCalendarModule(
         }),
         handler: async (p) => {
           assertOwnerSession('calendar.syncMicrosoftGraph');
-          return requireStore().syncMicrosoftGraphCalendar(p.accountId, p.calendarId ?? 'msgraph', p.limit ?? 50);
+          return requireStore().syncMicrosoftGraphCalendar(p.accountId, p.calendarId ?? 'msgraph', p.limit);
         },
       });
       ctx.registerRpc({

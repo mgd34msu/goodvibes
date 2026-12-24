@@ -187,6 +187,7 @@ export function PersonalView(props: {
   const [mailAccSecret, setMailAccSecret] = useState('');
   const [calView, setCalView] = useState<'agenda' | 'month'>('month');
   const [calMonthOffset, setCalMonthOffset] = useState(0);
+  const [eventsShown, setEventsShown] = useState(500);
   const [calAccLabel, setCalAccLabel] = useState('');
   const [calAccProvider, setCalAccProvider] = useState<'google-oauth' | 'msgraph-oauth' | 'caldav'>('google-oauth');
   const [calAccUser, setCalAccUser] = useState('');
@@ -360,7 +361,7 @@ export function PersonalView(props: {
         const fromIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
         const toIso = new Date(Date.now() + 365 * 86_400_000).toISOString();
         const [res, accRes, subsRes] = await Promise.all([
-          reqClient.call<{ events: typeof events }>('calendar.range', { fromIso, toIso, timeZone: deviceTimeZone() }),
+          reqClient.call<{ events: typeof events }>('calendar.range', { fromIso, toIso, timeZone: deviceTimeZone(), limit: 5000 }),
           reqClient.call<{ accounts: typeof calendarAccounts }>('calendar.accounts.list', {}).catch(() => ({ accounts: [] })),
           reqClient.call<{ subscriptions?: typeof calendarSubs }>('calendar.subscriptions.list', {}).catch(() => ({ subscriptions: [] })),
         ]);
@@ -880,7 +881,7 @@ export function PersonalView(props: {
                   value={calRsvpEmail}
                   onChange={(e) => setCalRsvpEmail(e.target.value)}
                 />
-                {events.map((e) => {
+                {events.slice(0, eventsShown).map((e) => {
                   const linkedAccEmail = e.accountId
                     ? calendarAccounts.find((a) => a.id === e.accountId)?.emailOrUser
                     : undefined;
@@ -979,6 +980,11 @@ export function PersonalView(props: {
                     </div>
                   );
                 })}
+                {events.length > eventsShown && (
+                  <button type="button" className="gv-btn" onClick={() => setEventsShown(eventsShown + 500)}>
+                    Show Later Events ({events.length - eventsShown})
+                  </button>
+                )}
               </div>
             </div>
           )}

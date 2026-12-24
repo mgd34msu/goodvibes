@@ -249,7 +249,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
         expect(body.attendees?.length).toBe(2); // Preserved other attendee!
         return Response.json({ ok: true });
       }
-      if (url.includes('graph.microsoft.com/v1.0/me/events?')) {
+      if (url.includes('graph.microsoft.com/v1.0/me/events?') || url.includes('graph.microsoft.com/v1.0/me/calendarView?')) {
         return Response.json({
           value: [{
             id: 'msev1',
@@ -1481,7 +1481,7 @@ END:VCALENDAR</c:calendar-data>
               ],
             });
           }
-          if (url.includes('graph.microsoft.com/v1.0/me/events')) {
+          if (url.includes('graph.microsoft.com/v1.0/me/')) {
             return Response.json({
               value: [
                 {

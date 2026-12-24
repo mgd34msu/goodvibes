@@ -725,7 +725,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     expect(afterRestoreRpc.status).toBe(200);
   });
 
-  test('Chunked ThreadHandoff v2 transfers >200 messages + git bundle + uncommitted diff + nested subagents with fencing and atomic rollback', async () => {
+  test('Chunked ThreadHandoff v2 transfers >200 messages + git bundle + uncommitted diff + nested subagents, keeps the user level and rolls back atomically', async () => {
     const srcDataDir = makeTempDir('gv-p5-ho-src-');
     const dstDataDir = makeTempDir('gv-p5-ho-dst-');
     const srcRepoDir = makeTempDir('gv-p5-ho-srcrepo-');
@@ -879,6 +879,13 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
       },
     }]);
 
+    // The session had read a page and carries a mark set by 4.3.0; the user keeps the child at Low
+    srcDaemon.engine.policy.exposure.record(rootSess.id, 'web', 'https://example.com/page');
+    srcDaemon.engine.policy.exposure.record(rootSess.id, 'peer', 'principal:device:dev_1');
+    srcDaemon.engine.setSessionOverrides(rootSess.id, { turnInputParty: { party: 'other', who: 'principal:device:dev_1' } });
+    expect((await callRpc(srcDaemon.url, srcAuth, 'session.setOverrides', { sessionId: childSess.id, permissionMode: 'ask' })).status).toBe(200);
+    expect((await callRpc(dstDaemon.url, dstAuth, 'permissions.setMode', { mode: 'yolo' })).status).toBe(200);
+
     // Transfer via session.handoff version=2 (uses POST /api/handoff/upload with SHA-256)
     // AND also test explicit chunked session.handoff.init -> chunk -> commit RPC sequence!
     const v2Res = await callRpc(srcDaemon.url, srcAuth, 'session.handoff', {
@@ -899,7 +906,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     expect(readFileSync(join(remoteCommit.quarantineWorktreePath!, 'feature.ts'), 'utf8')).toContain('feature = 99');
     expect(readFileSync(join(remoteCommit.quarantineWorktreePath!, 'notes.txt'), 'utf8')).toContain('untracked work');
 
-    // Verify full 210 root messages + thinking preserved + unconditional untrusted arrival fencing
+    // Verify full 210 root messages + thinking preserved
     const arrivedDetail = dstDaemon.sink.getSessionDetail(remoteCommit.sessionId);
     expect(arrivedDetail?.messages.length).toBe(210);
     expect(arrivedDetail?.messages[1]?.thinking).toBe('Deep reasoning preserved in v2');
@@ -918,7 +925,23 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     expect(lastReply.tools?.map((t) => Boolean(t.output))).toEqual([true, false]);
     expect(dstDaemon.sink.getToolOutputs(remoteCommit.sessionId, 't_last', ['c_kept'])).toEqual([{ callId: 'c_kept', text: 'feature.ts\nREADME.md' }]);
     expect(arrivedDetail?.notes).toMatchObject([{ text: 'Switched model', afterMessageId: lastReply.id }]);
-    expect(dstDaemon.engine.getSessionOverrides(remoteCommit.sessionId)?.turnInputParty?.party).toBe('other');
+    // It goes on at this machine's level; only the page it had read stays outside text, and the child stays at Low
+    expect(dstDaemon.engine.getSessionOverrides(remoteCommit.sessionId)?.turnInputParty).toBeUndefined();
+    expect(dstDaemon.engine.policy.exposure.get(remoteCommit.sessionId).map((e) => e.origin)).toEqual(['handoff-v2-prior:https://example.com/page']);
+    const writeIn = (sessionId: string) => dstDaemon.engine.gateToolAction({
+      sessionId,
+      turnId: 'turn-write-check',
+      callId: 'call-write-check',
+      workspaceRoot: remoteCommit.quarantineWorktreePath!,
+      toolName: 'write',
+      riskClass: 'write',
+      summary: 'Write file',
+      targetPaths: [join(remoteCommit.quarantineWorktreePath!, 'a.txt')],
+      rawInput: { path: 'a.txt', content: 'hi' },
+      goodvibesHomes: [],
+    });
+    expect((await writeIn(remoteCommit.sessionId)).allowed).toBe(true);
+    expect(dstDaemon.engine.getSessionOverrides(remoteCommit.subagentSessionIds[0]!)?.permissionMode).toBe('ask');
     expect(dstDaemon.fleet.listNodes(true).some((n) => n.sessionId === remoteCommit.subagentSessionIds[0])).toBe(true);
 
     // Test chunked init -> chunk -> commit with mid-import malicious symlink patch -> atomic rollback leaves 0 orphans!

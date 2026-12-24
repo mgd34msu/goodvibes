@@ -15,6 +15,7 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 - **Your phone, sign-ins and linked machines are you**: Writing to a session from a paired phone, a share link, SSO or a linked machine no longer locks it to reading, lowers its autonomy level or counts your words as untrusted content. The level you pick for a machine link is still the upper limit for sessions started over that link. Sessions that were locked are unlocked when the new version first starts. They keep the level they were lowered to until you raise it.
 - **Sessions that read a lot**: A session that has read from more than 16 websites or other sources is no longer locked to reading.
 - **Approvals from your phone**: A phone paired with `goodvibes pair` can answer approvals and change settings. Phones paired earlier get the same once. To pair one that can only chat, untick approvals in **Places**.
+- **Moving a session to another machine**: A session you hand over can go on editing files and running commands there, at that machine's level. A lower level you set on the session goes with it, and the level picked for the machine link stays the upper limit.
 - **Notes from your phone**: Memories, knowledge and room messages you write from a paired device are saved as yours. Earlier ones are corrected.
 
 ---

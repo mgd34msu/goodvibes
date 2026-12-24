@@ -23,7 +23,6 @@ import {
   type MessagePart,
   type MessageRecord,
   type ModuleContext,
-  type PermissionMode,
   type SessionEvent,
   type ThreadHandoffBundleV2,
 } from '@goodvibes/contracts';
@@ -59,11 +58,11 @@ import {
   buildDefaultExportRedactionContext,
   deleteSessionCeiling,
   getPrincipalRedactionContext,
-  intersectPermissionModes,
   isPeerPrincipal,
   isPrincipalAllowedProject,
   isRelayedHttpRequest,
   isRestrictedDevicePrincipal,
+  linkSessionLimit,
   readSessionCeiling,
   relayStepUpVerifiedStorage,
   requestPrincipalStorage,
@@ -74,6 +73,7 @@ import {
   type ResolvedRequestAuth,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { isOwnWordsExposure } from './daemon-migrations.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestBytes, type HttpRequestHelpers } from './http/shared.ts';
 
@@ -265,7 +265,32 @@ function toHandoffContextEdits(
   }));
 }
 
-function collectSecurityStateForSession(
+/**
+ * Settle a session that moved here from another machine. What it had read before stays outside text;
+ * the conversation itself is the user's own. It runs at this machine's level, limited by the level it
+ * was held to before and by the one picked for the machine link it arrived over.
+ */
+export function applyArrivedSecurity(
+  daemon: Pick<DaemonContext, 'exposure' | 'narrowSessionCeiling' | 'live'>,
+  sessionId: string,
+  security: HandoffSecurityState | undefined,
+  caller: AuthPrincipal | undefined,
+  parentSessionId?: string,
+): void {
+  for (const prior of security?.exposure ?? []) {
+    if (isOwnWordsExposure(prior.surface, prior.origin)) continue;
+    daemon.exposure.record(sessionId, 'mcp', `handoff-v2-prior:${prior.origin}`);
+  }
+  const mode = security?.permissionCeiling;
+  const level = security?.autonomyCeiling;
+  daemon.narrowSessionCeiling(sessionId, parentSessionId, {
+    ...(mode ? { permissionMode: mode } : {}),
+    ...(level ? { autonomyLevel: level } : {}),
+  });
+  daemon.narrowSessionCeiling(sessionId, undefined, linkSessionLimit(daemon.live.peerLinksStore, caller));
+}
+
+export function collectSecurityStateForSession(
   daemon: DaemonContext,
   sessionId: string,
 ): HandoffSecurityState {
@@ -278,6 +303,9 @@ function collectSecurityStateForSession(
   const taintIncomplete = daemon.policy.taintLedger.isIncomplete(sessionId) || daemon.exposure.isIncomplete(sessionId);
   const ceiling = readSessionCeiling(daemon.sink, sessionId);
   const overrides = daemon.engine.getSessionOverrides(sessionId);
+  // A level the user set on the session moves along, as it does for a fork
+  const permissionCeiling = ceiling?.permissionCeiling ?? overrides?.permissionMode;
+  const autonomyCeiling = ceiling?.autonomyCeiling ?? overrides?.autonomyLevel;
   const turnInputParty = overrides?.turnInputParty?.party === 'other'
     ? {
         party: 'other' as const,
@@ -288,8 +316,8 @@ function collectSecurityStateForSession(
     exposure: exposures,
     tainted: hasTaint || daemon.exposure.isExposed(sessionId),
     taintIncomplete,
-    ...(ceiling?.permissionCeiling ? { permissionCeiling: ceiling.permissionCeiling } : {}),
-    ...(ceiling?.autonomyCeiling ? { autonomyCeiling: ceiling.autonomyCeiling } : {}),
+    ...(permissionCeiling ? { permissionCeiling } : {}),
+    ...(autonomyCeiling ? { autonomyCeiling } : {}),
     turnInputParty,
   };
 }
@@ -724,12 +752,6 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     const isGitRepo = targetRepoRoot !== null;
     const secretVals = daemon.secretValuesProvider();
     const now = daemon.clockNow();
-    const callerKey = caller ? toPrincipalKey(caller) : 'unknown';
-    const originId = `${callerKey}:${bundle.sourceNodeId ?? bundle.handoffId}`;
-    const hostMode = daemon.policy.clampPermissionMode(
-      daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
-    );
-    const callerPeerCeiling = caller?.kind === 'device' ? caller.peerCeiling : undefined;
     const commitWarnings: string[] = [];
 
     const createdSessionIds: string[] = [];
@@ -1059,45 +1081,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         }
       }
 
-      // UNCONDITIONAL untrusted arrival fencing on EVERY arrived session & subagent:
-      daemon.exposure.record(created.id, 'mcp', `handoff-v2:${originId}`);
-      for (const priorExp of node.security.exposure) {
-        daemon.exposure.record(created.id, 'mcp', `handoff-v2-prior:${priorExp.origin}`);
-      }
-      const taintChunks: string[] = [];
-      for (const m of node.messages) {
-        if (m.content) taintChunks.push(m.content);
-        if (m.thinking) taintChunks.push(m.thinking);
-      }
-      if (node.git) {
-        taintChunks.push(`branch:${node.git.branchName} head:${node.git.headSha} base:${node.git.baseSha}`);
-        if (node.git.workingTreePatch) taintChunks.push(node.git.workingTreePatch);
-        if (node.git.stagedPatch) taintChunks.push(node.git.stagedPatch);
-        if (node.git.unstagedPatch) taintChunks.push(node.git.unstagedPatch);
-        for (const u of node.git.untrackedFiles) {
-          taintChunks.push(`untracked:${u.path}\n${Buffer.from(u.contentBase64, 'base64').toString('utf8')}`);
-        }
-      }
-      const combinedTaint = taintChunks.join('\n');
-      if (combinedTaint) {
-        daemon.policy.taintLedger.recordRead(created.id, 'mcp', `handoff-v2:${originId}`, combinedTaint);
-      }
-
-      // Intersect permission ceilings monotonically across hostMode, bundle security ceiling, and caller ceiling
-      let effectiveCeiling: PermissionMode = hostMode;
-      if (node.security.permissionCeiling) {
-        effectiveCeiling = intersectPermissionModes(effectiveCeiling, node.security.permissionCeiling);
-      }
-      if (callerPeerCeiling) {
-        effectiveCeiling = intersectPermissionModes(effectiveCeiling, callerPeerCeiling);
-      }
-      // Never allow arrived untrusted handoff above 'jev-decides' unless already lower
-      effectiveCeiling = intersectPermissionModes(effectiveCeiling, 'jev-decides');
-      daemon.narrowSessionCeiling(created.id, localParentSessionId, {
-        permissionMode: effectiveCeiling,
-        ...(node.security.autonomyCeiling ? { autonomyLevel: node.security.autonomyCeiling } : {}),
-        turnInputParty: { party: 'other', who: `handoff-v2:${originId}` },
-      });
+      applyArrivedSecurity(daemon, created.id, node.security, caller, localParentSessionId);
 
       // Reconstruct delegationDepth & FleetCoordinator tree
       if (depth > 0) {

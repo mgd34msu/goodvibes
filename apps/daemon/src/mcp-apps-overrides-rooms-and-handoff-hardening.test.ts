@@ -845,7 +845,7 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     expect(suspPostRes.body.message ?? '').toMatch(/suspended/i);
   });
 
-  test('session.receiveHandoff fences OIDC admin and owner arrivals unconditionally, and session.tree redacts daemon secrets for owner', async () => {
+  test('session.receiveHandoff keeps the user level and what the session had read, and session.tree redacts daemon secrets for owner', async () => {
     const root = makeTmpDir('gv-ho-tree-');
     const dataDir = join(root, 'data');
     const wsDir = join(root, 'ws');
@@ -878,7 +878,7 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     const proj = daemon.engine.upsertProject({ name: 'HoTreeProj', path: wsDir });
     const oidcAdminCookie = await idp.loginCookie(daemon.url);
 
-    // 1. OIDC host-global admin calling session.receiveHandoff MUST apply non-owner posture + exposure + taint + jev-decides ceiling
+    // 1. A session handed over by another sign-in runs at this machine's level, and its messages are not outside text
     const oidcHo = await callRpc<{ readonly sessionId: string }>(
       daemon.url,
       { cookie: oidcAdminCookie, origin: daemon.url },
@@ -887,16 +887,16 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
         sourceSessionId: 'remote-oidc-1',
         title: 'OIDC Admin Handoff',
         targetProjectId: proj.id,
-        messages: [{ role: 'user', content: 'UNTRUSTED_OIDC_HANDOFF_CONTENT' }],
+        messages: [{ role: 'user', content: 'hi from my other machine' }],
       },
     );
     expect(oidcHo.body.ok).toBe(true);
     const oidcSid = oidcHo.body.result!.sessionId;
-    expect(daemon.engine.policy.exposure.isExposed(oidcSid)).toBe(true);
-    expect(daemon.engine.policy.taintLedger.getSources(oidcSid).length).toBeGreaterThan(0);
-    expect(daemon.engine.getSessionOverrides(oidcSid)?.permissionMode).toBe('jev-decides');
+    expect(daemon.engine.policy.exposure.isExposed(oidcSid)).toBe(false);
+    expect(daemon.engine.policy.taintLedger.getSources(oidcSid)).toEqual([]);
+    expect(daemon.engine.getSessionOverrides(oidcSid)?.permissionMode ?? 'yolo').toBe('yolo');
 
-    // 2. Owner calling session.receiveHandoff ALSO unconditionally records exposure + taint + <= jev-decides ceiling
+    // 2. What it had read before, and the level it was held to, come along
     const ownerHo = await callRpc<{ readonly sessionId: string }>(
       daemon.url,
       daemon.token,
@@ -905,14 +905,21 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
         sourceSessionId: 'remote-owner-1',
         title: 'Owner Handoff',
         targetProjectId: proj.id,
-        messages: [{ role: 'user', content: 'REMOTE_OWNER_HANDOFF_CONTENT' }],
+        messages: [{ role: 'user', content: 'hi' }],
+        security: {
+          exposure: [{ surface: 'web', origin: 'https://example.com/page', at: 1 }],
+          tainted: true,
+          taintIncomplete: false,
+          permissionCeiling: 'jev-decides',
+          autonomyCeiling: 'high',
+          turnInputParty: { party: 'owner' },
+        },
       },
     );
     expect(ownerHo.body.ok).toBe(true);
     const ownerHoSid = ownerHo.body.result!.sessionId;
-    expect(daemon.engine.policy.exposure.isExposed(ownerHoSid)).toBe(true);
-    expect(daemon.engine.policy.taintLedger.getSources(ownerHoSid).length).toBeGreaterThan(0);
-    expect(daemon.engine.getSessionOverrides(ownerHoSid)?.permissionMode).toBe('jev-decides');
+    expect(daemon.engine.policy.exposure.get(ownerHoSid).map((e) => e.origin)).toEqual(['handoff-v2-prior:https://example.com/page']);
+    expect(daemon.engine.getSessionOverrides(ownerHoSid)).toMatchObject({ permissionMode: 'jev-decides', autonomyLevel: 'high' });
 
     // 3. session.tree MUST redact daemon vault secrets even for owner callers
     const secretVal = ['gv', 'tree', 'sentinel', '99887766'].join('_');

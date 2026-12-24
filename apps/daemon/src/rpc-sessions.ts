@@ -8,6 +8,7 @@ import {
   AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
   DriverIdSchema,
+  HandoffSecurityStateSchema,
   PermissionModeSchema,
   holdsOnlyStarted,
   permissionModeToAutonomyLevel,
@@ -53,7 +54,6 @@ import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
   deleteSessionCeiling,
-  intersectPermissionModes,
   isAdminPrincipal,
   isPeerPrincipal,
   isPrincipalAllowedProject,
@@ -73,6 +73,7 @@ import {
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
+import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
 
@@ -2313,6 +2314,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           createdAt: c.createdAt,
         })),
         ...(gitDiff ? { gitDiff } : {}),
+        security: collectSecurityStateForSession(daemon, detail.session.id),
       };
 
       let rawRemoteResult: unknown;
@@ -2418,10 +2420,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         unifiedDiff: z.string(),
         changedFiles: z.array(z.string()),
       }).optional(),
+      security: HandoffSecurityStateSchema.optional(),
     }),
     handler: async (p) => {
-      const caller = requestPrincipalStorage.getStore();
-      const isPeerCaller = isPeerPrincipal(caller);
       const project = resolveTargetProject(p.targetProjectId, 'receive handed-off session');
       const requestedDriver = p.driverId;
       const effectiveDriver = requestedDriver ?? sink.getSetting<DriverId>('drivers.default', 'native');
@@ -2475,7 +2476,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         p.gitDiff
         && (p.gitDiff.diffStat.trim() || p.gitDiff.unifiedDiff.trim() || p.gitDiff.changedFiles.length > 0),
       );
-      let diffSummaryForTaint = '';
       if (hasGitDiff || persistedCheckpointCount > 0 || p.branchName) {
         const checkpointSummaryLines = checkpointMetaList.slice(0, 20).map(
           (cp) => `- ${cp.label?.trim() || cp.refName} (${cp.commitSha.slice(0, 12)})`,
@@ -2492,7 +2492,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             ? `Unified diff:\n\`\`\`diff\n${p.gitDiff.unifiedDiff.slice(0, 32 * 1024)}\n\`\`\``
             : '',
         ].filter(Boolean).join('\n');
-        diffSummaryForTaint = diffSummary;
         batch.push({
           sessionId: created.id,
           event: {
@@ -2513,28 +2512,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (batch.length > 0) {
         sink.commit(batch);
       }
-      const isUntrustedCaller = isPeerCaller || isRestrictedDevicePrincipal(caller);
-      const callerOriginId =
-        caller?.kind === 'device'
-          ? caller.deviceId
-          : caller?.kind === 'user'
-            ? caller.userId
-            : p.sourceSessionId;
-      const originPrefix = isPeerCaller ? 'peer-handoff' : isUntrustedCaller ? 'device-handoff' : 'handoff';
-      // Unconditionally record exposure, taint, and `jev-decides` ceiling on arrived handoff sessions.
-      exposure.record(created.id, 'mcp', `${originPrefix}:${callerOriginId}`);
-      const combinedHandoffText = [
-        ...p.messages.map((m) => m.content),
-        ...(diffSummaryForTaint ? [diffSummaryForTaint] : []),
-      ].join('\n');
-      if (combinedHandoffText) {
-        policy.taintLedger.recordRead(created.id, 'mcp', `${originPrefix}:${callerOriginId}`, combinedHandoffText);
-      }
-      const hostMode = policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'));
-      daemon.narrowSessionCeiling(created.id, undefined, {
-        permissionMode: intersectPermissionModes(hostMode, 'jev-decides'),
-        ...(isUntrustedCaller ? { turnInputParty: { party: 'other', who: `${originPrefix}:${callerOriginId}` } } : {}),
-      });
+      applyArrivedSecurity(daemon, created.id, p.security, requestPrincipalStorage.getStore());
       return {
         ok: true,
         sessionId: created.id,

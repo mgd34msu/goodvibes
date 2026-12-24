@@ -63,7 +63,7 @@ GoodVibes v4.3.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | `mod-remote-access` | `@goodvibes/mod-remote-access` | Zero-knowledge E2EE Noise-NK remote relay, QR pairing, and WebAuthn step-up |
 | `mod-cloudflare` | `@goodvibes/mod-cloudflare` | Cloudflare Zero Trust Access & `cloudflared` tunnel control plane |
 | `mod-tailscale` | `@goodvibes/mod-tailscale` | Tailscale status, peer discovery, and Serve integration |
-| `mod-peer-links` | `@goodvibes/mod-peer-links` | Links between your machines, each with an upper permission level for the sessions started over it |
+| `mod-peer-links` | `@goodvibes/mod-peer-links` | Links between your machines, each with an upper permission level for the sessions started or handed over through it |
 | `mod-cluster` | `@goodvibes/mod-cluster` | Multi-machine daemon mesh, group crypto, leader election, CRDT authority replication, and capability job dispatch |
 | `mod-power` | `@goodvibes/mod-power` | OS sleep inhibition and battery/AC awareness |
 | `secrets-1password` | `@goodvibes/secrets-1password` | 1Password CLI (`op`) external secret reference resolver (`op://`) |

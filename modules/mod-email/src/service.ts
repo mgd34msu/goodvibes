@@ -1005,7 +1005,7 @@ export class EmailService {
       const controller = new AbortController();
       const onDispose = (): void => controller.abort(this.disposeController.signal.reason ?? new Error('EmailService disposed'));
       this.disposeController.signal.addEventListener('abort', onDispose, { once: true });
-      const timer = setTimeout(() => controller.abort(new Error('Email style profile timed out')), 15_000);
+      const timer = setTimeout(() => controller.abort(new DOMException('Email style profile timed out', 'TimeoutError')), 15_000);
       unrefTimer(timer);
       try {
         const run = await emailStyleProfileBattery.run(
@@ -1045,7 +1045,7 @@ export class EmailService {
       const controller = new AbortController();
       const onDispose = (): void => controller.abort(this.disposeController.signal.reason ?? new Error('EmailService disposed'));
       this.disposeController.signal.addEventListener('abort', onDispose, { once: true });
-      const timer = setTimeout(() => controller.abort(new Error('IMAP refusal diagnosis timed out')), 15_000);
+      const timer = setTimeout(() => controller.abort(new DOMException('IMAP refusal diagnosis timed out', 'TimeoutError')), 15_000);
       unrefTimer(timer);
       try {
         const run = await imapRefusalReadingBattery.run(

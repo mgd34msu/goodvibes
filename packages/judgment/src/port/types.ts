@@ -229,6 +229,8 @@ export interface JudgmentPort {
   readonly recorder?: DecisionRecorder;
   /** A credential-free snapshot of the currently configured targets. */
   readonly health?: () => readonly JudgmentEndpointHealth[];
+  /** The longest one call can take, with every target taking its turn. */
+  readonly callLimitMs?: number | undefined;
   /** Moves up when what decides this port's answers changes (targets, models, credentials); `judge` keys cached answers by it. */
   readonly revision?: (() => number) | undefined;
   /** Optional calibrated yes/no confidence bands applied automatically when reading battery answers on this port. */
@@ -307,6 +309,7 @@ export function withCalibratedBands(
     ask: <const Q extends Questions>(request: JudgmentRequest<Q>) => port.ask(request),
     ...(port.recorder !== undefined ? { recorder: port.recorder } : {}),
     ...(port.health !== undefined ? { health: () => port.health!() } : {}),
+    ...(port.callLimitMs !== undefined ? { callLimitMs: port.callLimitMs } : {}),
     ...(port.revision !== undefined ? { revision: () => port.revision!() } : {}),
     calibratedBands: normalized,
   };

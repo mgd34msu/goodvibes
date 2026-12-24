@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { JudgmentError, mapLimit, type JudgmentPort } from '@goodvibes/judgment';
+import { JudgmentError, mapLimit, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { askEach } from '../batteries/ask-each.ts';
 import {
   contentDerivationBattery,
@@ -8,7 +8,6 @@ import {
   derivationSource,
   exceedsDerivationBudget,
 } from '../batteries/security.ts';
-import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Semantic per-field content taint analysis lifted from `main@0793f5bee:platform/security/content-taint.ts`.
@@ -373,20 +372,13 @@ export async function findContentTaint(
   }
 
   // Semantic System One derivation reading when a `JudgmentPort` is supplied.
-  // Always owns a bounded AbortController linked to `options.signal` so `port.ask` never fails with `no-owner-signal`.
+  // Always runs under a bounded signal linked to `options.signal` so `port.ask` never fails with `no-owner-signal`.
   if (options.port) {
     const port = options.port;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error('Content taint check timed out')), 30_000);
-    unrefTimer(timer);
-    const onAbort = (): void => controller.abort(options.signal?.reason);
-    if (options.signal) {
-      if (options.signal.aborted) controller.abort(options.signal.reason);
-      else options.signal.addEventListener('abort', onAbort, { once: true });
-    }
-    try {
+    // Many calls share this limit, so it is never shorter than 30 seconds.
+    return withCallLimit(port, 30_000, options.signal, async (signal) => {
       const perFieldFindings = await mapLimit(semanticTasks, DERIVATION_CONCURRENCY, async (task) => {
-        if (controller.signal.aborted) {
+        if (signal.aborted) {
           throw new JudgmentError('aborted', 'Content taint verification aborted');
         }
         const fieldFindings: TaintFinding[] = [];
@@ -435,7 +427,7 @@ export async function findContentTaint(
             {
               site: CONTENT_DERIVATION_SITE,
               subjectKey: 'source',
-              signal: controller.signal,
+              signal,
             },
           );
           let finding = false;
@@ -485,7 +477,7 @@ export async function findContentTaint(
             }
           }
         } catch (err) {
-          if (controller.signal.aborted) {
+          if (signal.aborted) {
             throw err instanceof JudgmentError ? err : new JudgmentError('aborted', 'Content taint verification aborted');
           }
           // Fail closed on System One transport/invalid-request failure: record a finding so owner approves
@@ -505,10 +497,7 @@ export async function findContentTaint(
         findings.push(...list);
       }
       return findings;
-    } finally {
-      clearTimeout(timer);
-      options.signal?.removeEventListener('abort', onAbort);
-    }
+    }, { atLeastMs: 30_000 });
   }
 
   // Offline / classic fallback when no System One port is configured:

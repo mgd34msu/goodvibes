@@ -1,4 +1,4 @@
-import type { JsonValue, JudgmentPort } from '@goodvibes/judgment';
+import { withCallLimit, type JsonValue, type JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import { autonomousDispositionBattery } from './batteries/gate.ts';
 import { describeModelUnavailableReason, hasSensitiveStructuredRawInput, MAX_GATE_RAW_INPUT_CHARS } from './gate-reading.ts';
@@ -9,7 +9,6 @@ import {
   type ManagedPolicy,
 } from './managed-policy.ts';
 import { extractCommandCandidatesFromRawInput } from './product-reach.ts';
-import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * HITL Autonomy Profile & Self-Driving Harness Disposition Policy.
@@ -190,18 +189,8 @@ export async function resolveAutonomousAction(
       };
     }
 
-    const controller = new AbortController();
+    const port = options.port;
     let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort(new Error('Autonomous disposition timed out'));
-    }, 30_000);
-    unrefTimer(timer);
-    const onAbort = (): void => controller.abort(options.signal?.reason);
-    if (options.signal) {
-      if (options.signal.aborted) controller.abort(options.signal.reason);
-      else options.signal.addEventListener('abort', onAbort, { once: true });
-    }
     try {
       const effectiveCommand = safeCommand ?? safeRawCommands[0];
       const extraCommands = safeRawCommands.filter((c) => c !== effectiveCommand);
@@ -213,8 +202,8 @@ export async function resolveAutonomousAction(
           safeRawInputValue = safeRawInputJson;
         }
       }
-      const run = await autonomousDispositionBattery.run(
-        options.port,
+      const run = await withCallLimit(port, 30_000, options.signal, (signal) => autonomousDispositionBattery.run(
+        port,
         {
           tool: req.toolName,
           riskClass: req.riskClass,
@@ -227,9 +216,9 @@ export async function resolveAutonomousAction(
         },
         {
           site: 'policy.autonomy-policy',
-          signal: controller.signal,
+          signal,
         },
-      );
+      ), { onLimit: () => { timedOut = true; } });
       const disp = run.readings.disposition;
       const refuse = run.readings.refuse;
       const runDecisionMeta = run.result.decisionId !== undefined
@@ -306,9 +295,6 @@ export async function resolveAutonomousAction(
         fallbackAutonomyLevel: 'low',
         modelUnavailableReason,
       };
-    } finally {
-      clearTimeout(timer);
-      options.signal?.removeEventListener('abort', onAbort);
     }
   }
 

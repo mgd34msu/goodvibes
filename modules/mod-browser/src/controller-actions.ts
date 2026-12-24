@@ -683,7 +683,7 @@ export async function assessPageSafetyImpl(
     const port = host.judgmentPort?.();
     if (port) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(new Error('Browser safety assessment timed out')), 15_000);
+      const timer = setTimeout(() => controller.abort(new DOMException('Browser safety assessment timed out', 'TimeoutError')), 15_000);
       unrefTimer(timer);
       const onAbort = (): void => controller.abort(signal?.reason);
       if (signal) {

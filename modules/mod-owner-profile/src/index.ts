@@ -828,7 +828,7 @@ export class OwnerProfileStore {
     if (port) {
       const controller = new AbortController();
       const timer = setTimeout(
-        () => controller.abort(new Error('Owner profile note classification timed out')),
+        () => controller.abort(new DOMException('Owner profile note classification timed out', 'TimeoutError')),
         NOTE_CLASSIFICATION_TIMEOUT_MS,
       );
       unrefTimer(timer);

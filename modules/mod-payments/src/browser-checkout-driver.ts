@@ -609,7 +609,7 @@ export class BrowserCheckoutDriver {
       const port = this.judgmentPort?.();
       if (port) {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(new Error('Order confirmation classification timed out')), 15_000);
+        const timer = setTimeout(() => controller.abort(new DOMException('Order confirmation classification timed out', 'TimeoutError')), 15_000);
         unrefTimer(timer);
         try {
           const run = await confirmationBattery.run(

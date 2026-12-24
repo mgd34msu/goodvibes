@@ -347,7 +347,7 @@ export async function withBatteryAbortSignal<T>(
   callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
   const safeTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : DEFAULT_TOOLS_BATTERY_TIMEOUT_MS;
   const timer = setTimeout(() => {
-    controller.abort(new Error(`Battery call timed out after ${safeTimeoutMs}ms`));
+    controller.abort(new DOMException(`Battery call timed out after ${safeTimeoutMs}ms`, 'TimeoutError'));
   }, safeTimeoutMs);
   unrefTimer(timer);
   try {

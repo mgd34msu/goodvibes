@@ -1,4 +1,5 @@
 export { checkAnswers } from './answers.ts';
+export { withCallLimit, type CallLimitOptions } from './deadline.ts';
 export {
   HOSTED_BASE_URL,
   DEFAULT_MODEL,

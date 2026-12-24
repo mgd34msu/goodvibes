@@ -565,6 +565,8 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
   };
   return {
     model: defaultModel,
+    // The extra second lets a target's own timer fire first, so the miss is counted for that target.
+    callLimitMs: targets.length * timeoutMs + 1_000,
     health: () => health.map((item, index) => {
       const remaining = Math.max(0, (cooldowns[index] ?? 0) - Date.now());
       return { ...item, ...(remaining > 0 ? { cooldownRemainingMs: remaining } : {}) };

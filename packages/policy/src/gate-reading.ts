@@ -6,6 +6,7 @@ import {
   type JsonValue,
   type JudgmentPort,
   type YesNoReading,
+  withCallLimit,
 } from '@goodvibes/judgment';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
@@ -18,7 +19,6 @@ import {
 import { linkHostBattery } from './batteries/security.ts';
 import type { PolicyRequest } from './index.ts';
 import { extractCommandCandidatesFromRawInput } from './product-reach.ts';
-import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Single-request fused multi-battery Gate Reading lifted & upgraded from
@@ -578,18 +578,7 @@ export async function readGateAction(
   const useLinkHost = !isExec && isReadOnlyLinkFetch(req);
   const rawTimeout = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) ? options.timeoutMs : 30_000;
   const timeoutMs = Math.max(1_000, Math.min(120_000, rawTimeout));
-  const controller = new AbortController();
   let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort(new Error(`Gate reading timed out after ${timeoutMs}ms`));
-  }, timeoutMs);
-  unrefTimer(timer);
-  const onParentAbort = (): void => controller.abort(req.signal?.reason);
-  if (req.signal) {
-    if (req.signal.aborted) controller.abort(req.signal.reason);
-    else req.signal.addEventListener('abort', onParentAbort, { once: true });
-  }
 
   const primaryCommand = safeCommand ?? safeRawCommands[0];
   const extraCommands = safeRawCommands.filter((c) => c !== primaryCommand);
@@ -607,7 +596,7 @@ export async function readGateAction(
     arguments: argsState,
     workingDirectory: req.workspaceRoot,
   };
-  const callOpts = { site: 'policy.gate-reading', signal: controller.signal };
+  const callOpts = { site: 'policy.gate-reading' };
 
   try {
     const port = selectPortForStakes(
@@ -624,16 +613,18 @@ export async function readGateAction(
         modelUnavailableReason: 'unconfigured',
       };
     }
+    const limited = <T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> =>
+      withCallLimit(port, timeoutMs, req.signal, run, { onLimit: () => { timedOut = true; } });
     // 1. Link/host battery strictly for read-only web fetches or explicit `battery: 'link-host'` requests
     if (useLinkHost) {
       const rawUrlCandidate = extractLinkFetchRawUrl(req.rawInput);
       const linkUrl = rawUrlCandidate !== undefined
         ? redactLocalText(rawUrlCandidate, secretValues)
         : (safeTargetPaths?.[0] ?? safeSummary);
-      const linkRun = await linkHostBattery.run(port, {
+      const linkRun = await limited((signal) => linkHostBattery.run(port, {
         url: linkUrl,
         context: safeSummary,
-      }, callOpts);
+      }, { ...callOpts, signal }));
       const safeHost = linkRun.readings.safe_host;
       if (!hasValidProbability(safeHost)) {
         return {
@@ -693,7 +684,7 @@ export async function readGateAction(
     let recordVerdict: (action: string) => void;
 
     if (isExec) {
-      const execRun = await fusedExecGateBattery.run(port, baseState, callOpts);
+      const execRun = await limited((signal) => fusedExecGateBattery.run(port, baseState, { ...callOpts, signal }));
       mutates = execRun.readings.sideEffect.mutates;
       outward = execRun.readings.sideEffect.outward;
       secrets = execRun.readings.sideEffect.secrets;
@@ -709,7 +700,7 @@ export async function readGateAction(
       decisionId = execRun.result.decisionId;
       recordVerdict = execRun.recordAction;
     } else {
-      const toolRun = await fusedToolGateBattery.run(port, baseState, callOpts);
+      const toolRun = await limited((signal) => fusedToolGateBattery.run(port, baseState, { ...callOpts, signal }));
       mutates = toolRun.readings.sideEffect.mutates;
       outward = toolRun.readings.sideEffect.outward;
       secrets = toolRun.readings.sideEffect.secrets;
@@ -897,8 +888,5 @@ export async function readGateAction(
       fallbackAutonomyLevel: 'low',
       modelUnavailableReason,
     };
-  } finally {
-    clearTimeout(timer);
-    req.signal?.removeEventListener('abort', onParentAbort);
   }
 }

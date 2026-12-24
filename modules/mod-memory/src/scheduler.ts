@@ -112,7 +112,7 @@ export class MemoryUsageTracker {
       const timeoutMs = typeof rawTimeoutMs === 'number' && Number.isFinite(rawTimeoutMs)
         ? Math.max(500, Math.min(60_000, Math.floor(rawTimeoutMs)))
         : 8_000;
-      const timer = setTimeout(() => controller.abort(new Error('Memory usage check timed out')), timeoutMs);
+      const timer = setTimeout(() => controller.abort(new DOMException('Memory usage check timed out', 'TimeoutError')), timeoutMs);
       unrefTimer(timer);
       try {
         const explicitSecrets = this.options.getExtraSecrets?.();

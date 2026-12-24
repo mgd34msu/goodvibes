@@ -1048,7 +1048,7 @@ export class KnowledgeGraphStore {
         };
         input.signal?.addEventListener('abort', onExternalAbort, { once: true });
         const timer = setTimeout(
-          () => controller.abort(new Error('Entity alias resolution timed out')),
+          () => controller.abort(new DOMException('Entity alias resolution timed out', 'TimeoutError')),
           Math.min(8_000, remainingMs),
         );
         unrefTimer(timer);
@@ -2129,7 +2129,7 @@ export function createKnowledgeModule(
           const controller = new AbortController();
           const onDisposeAbort = (): void => controller.abort(activeDisposeController.signal.reason ?? new Error('Knowledge module disposed'));
           activeDisposeController.signal.addEventListener('abort', onDisposeAbort, { once: true });
-          const timer = setTimeout(() => controller.abort(new Error('Knowledge rank timed out')), 15_000);
+          const timer = setTimeout(() => controller.abort(new DOMException('Knowledge rank timed out', 'TimeoutError')), 15_000);
           unrefTimer(timer);
           try {
             const scopeRun = await scopeSelectionBattery.run(port, { prompt: redactLocalText(p.query, extraSecrets) }, { site: 'mod-knowledge.rank', signal: controller.signal });

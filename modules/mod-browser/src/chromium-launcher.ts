@@ -819,7 +819,7 @@ export async function diagnoseLaunchFailure(
   }
   if (judgmentPort) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error('Launch cause diagnosis timed out')), 15_000);
+    const timer = setTimeout(() => controller.abort(new DOMException('Launch cause diagnosis timed out', 'TimeoutError')), 15_000);
     unrefTimer(timer);
     try {
       const run = await browserLaunchCauseBattery.run(
@@ -861,7 +861,7 @@ export async function diagnoseProvisionFailure(
   }
   if (judgmentPort) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error('Provision failure diagnosis timed out')), 15_000);
+    const timer = setTimeout(() => controller.abort(new DOMException('Provision failure diagnosis timed out', 'TimeoutError')), 15_000);
     unrefTimer(timer);
     try {
       const run = await browserProvisionFailureBattery.run(

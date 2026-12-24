@@ -241,6 +241,11 @@ function toSlug(value: string): string {
   return `node-${hash}`;
 }
 
+/** What makes two titles the same: letters and symbols count, capitals and the amount of space do not. */
+function titleKey(title: string): string {
+  return title.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
 function normalizeAlias(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
@@ -455,6 +460,25 @@ export class KnowledgeGraphStore {
     return this.provider;
   }
 
+  /**
+   * The slug of the note with this title: the one it is stored under, else a free one. Different titles
+   * can shorten to the same slug ("C++" and "C#" both to "c"), and then the later one gets a slug of its own.
+   */
+  private slugForTitle(space: string, title: string, slugSource: string): string {
+    const key = titleKey(title);
+    const short = toSlug(slugSource).slice(0, MAX_KNOWLEDGE_SLUG_CHARS);
+    const own = `${short.slice(0, MAX_KNOWLEDGE_SLUG_CHARS - 13)}-${createHash('sha256').update(key).digest('hex').slice(0, 12)}`;
+    const titleAt = (slug: string): string | undefined => {
+      const stored = this.db.query<{ title: string }, [string, string]>(
+        'SELECT title FROM mod_knowledge_nodes WHERE space = ? AND slug = ?',
+      ).get(space, slug)?.title;
+      return stored === undefined ? undefined : titleKey(stored);
+    };
+    if (titleAt(own) === key) return own;
+    const holder = titleAt(short);
+    return holder === undefined || holder === key ? short : own;
+  }
+
   upsertNode(input: {
     readonly space?: string | undefined;
     readonly slug?: string | undefined;
@@ -466,11 +490,9 @@ export class KnowledgeGraphStore {
     const space = (input.space?.trim() || 'default').slice(0, MAX_KNOWLEDGE_SPACE_CHARS);
     const extraSecrets = this.getExtraSecrets?.();
     const title = redactLocalText(input.title.trim(), extraSecrets).slice(0, MAX_KNOWLEDGE_TITLE_CHARS);
-    const slug = toSlug(
-      input.slug !== undefined
-        ? redactLocalText(input.slug, extraSecrets).slice(0, MAX_KNOWLEDGE_SLUG_CHARS)
-        : title,
-    ).slice(0, MAX_KNOWLEDGE_SLUG_CHARS);
+    const slug = input.slug !== undefined
+      ? toSlug(redactLocalText(input.slug, extraSecrets).slice(0, MAX_KNOWLEDGE_SLUG_CHARS)).slice(0, MAX_KNOWLEDGE_SLUG_CHARS)
+      : this.slugForTitle(space, title, title);
     const body = redactLocalText(input.body, extraSecrets).slice(0, MAX_KNOWLEDGE_BODY_CHARS);
     const safeSourceUri = input.sourceUri !== undefined
       ? redactLocalText(input.sourceUri.trim(), extraSecrets).slice(0, MAX_KNOWLEDGE_SOURCE_URI_CHARS)
@@ -1028,11 +1050,10 @@ export class KnowledgeGraphStore {
 
     // 2. Exact normalized title/slug match
     const candidates = this.search(input.name, space, 12);
-    for (const c of candidates) {
-      if (normalizeAlias(c.title) === norm || normalizeAlias(c.slug) === norm) {
-        return { resolved: true, via: 'exact-title', node: c, confidence: 1 };
-      }
-    }
+    const wanted = titleKey(input.name);
+    const exact = candidates.find((c) => titleKey(c.title) === wanted)
+      ?? candidates.find((c) => normalizeAlias(c.title) === norm || normalizeAlias(c.slug) === norm);
+    if (exact) return { resolved: true, via: 'exact-title', node: exact, confidence: 1 };
 
     // 3. System One `entityAliasBattery` resolution against top shortlist under a shared total deadline
     if (input.judgmentPort) {
@@ -1115,10 +1136,11 @@ export class KnowledgeGraphStore {
       const body = top
         .map((it) => `- ${it.title} (${it.url}) — ${it.visitCount} visit(s), ${it.source}/${it.browser}`)
         .join('\n');
+      const title = `Browser History: ${domain}`;
       const node = this.upsertNode({
         space: safeSpace,
-        slug: `domain-${domain}`,
-        title: `Browser History: ${domain}`,
+        slug: this.slugForTitle(safeSpace, title, `domain-${domain}`),
+        title,
         body,
         sourceUri: top[0]?.url,
       });

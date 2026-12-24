@@ -34,6 +34,21 @@ describe('mod-knowledge', () => {
     }
   });
 
+  test('a note never loses its text to another note', () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new KnowledgeGraphStore(db);
+      const titles = ['C++', 'C#', 'Урок 1', 'Глава 1'];
+      const ids = titles.map((title) => store.upsertNode({ title, body: `about ${title}` }).id);
+      expect(new Set(ids).size).toBe(titles.length);
+      // Each title still finds its own note again
+      expect(titles.map((title) => store.upsertNode({ title, body: `more about ${title}` }).id)).toEqual(ids);
+      expect(ids.map((id) => store.getNode(id)?.node.body)).toEqual(titles.map((title) => `more about ${title}`));
+    } finally {
+      db.close();
+    }
+  });
+
   test('sanitizeHistoryUrl scrubs root-relative redirects, fragments, and matrix parameters', () => {
     const cases: Array<[string, string]> = [
       ['https://idp.example.com/login?next=%2Foauth%2Fcallback%3Fcode%3DSECRET_1%26view%3Dhome', 'SECRET_1'],

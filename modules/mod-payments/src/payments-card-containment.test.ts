@@ -1395,7 +1395,7 @@ describe('mod-payments', () => {
         spendLimitUsd: 200,
       });
 
-      // P2 #6: payments.card.set rejects mismatched last4 or mismatched expiry
+      // P2 #6: payments.card.set rejects mismatched last4, and gives the profile the date typed with the card
       await expect(call('payments.card.set', {
         profileId: prof.id,
         number: '0000111122229999',
@@ -1403,13 +1403,14 @@ describe('mod-payments', () => {
         expMonth: 11,
         expYear: 2029,
       })).rejects.toThrow(/last4/i);
-      await expect(call('payments.card.set', {
+      await call('payments.card.set', {
         profileId: prof.id,
         number: TEST_PAN,
         cardholderName: 'Ada Lovelace',
         expMonth: 10,
-        expYear: 2029,
-      })).rejects.toThrow(/expiry/i);
+        expYear: 2030,
+      });
+      expect((await call<{ profiles: unknown[] }>('payments.listProfiles', {})).profiles[0]).toMatchObject({ expMonth: 10, expYear: 2030 });
 
       await call('payments.card.set', {
         profileId: prof.id,

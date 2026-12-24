@@ -3,6 +3,7 @@ import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User } fro
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { CardExpiryFields, formatExpiry, isCurrentExpiry, NO_EXPIRY } from './CardExpiryFields.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
 type PersonalTab = 'mail' | 'calendar' | 'occasions' | 'checkins' | 'payments' | 'home' | 'profile';
@@ -111,7 +112,9 @@ export function PersonalView(props: {
   const [planDestination, setPlanDestination] = useState('');
   const [planNotes, setPlanNotes] = useState('');
   const [checkins, setCheckins] = useState<Array<{ id: string; mood?: string; note: string; createdAt: number }>>([]);
-  const [cards, setCards] = useState<Array<{ id: string; label: string; last4: string; expMonth?: number; expYear?: number; spendLimitUsd: number }>>([]);
+  const [cards, setCards] = useState<Array<{ id: string; label: string; last4: string; expMonth: number; expYear: number; spendLimitUsd: number }>>([]);
+  const [payExpiry, setPayExpiry] = useState(NO_EXPIRY);
+  const [cardVaultExpiry, setCardVaultExpiry] = useState(NO_EXPIRY);
   const [cardVaultProfileId, setCardVaultProfileId] = useState('');
   const [cardVaultNumber, setCardVaultNumber] = useState('');
   const [cardVaultHolder, setCardVaultHolder] = useState('');
@@ -305,6 +308,7 @@ export function PersonalView(props: {
       setCheckins([]);
       setCards([]);
       setCardVaultProfileId('');
+      setCardVaultExpiry(NO_EXPIRY);
       setCardVaultNumber('');
       setCardVaultHolder('');
       setCardVaultCvv('');
@@ -1681,17 +1685,18 @@ export function PersonalView(props: {
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Register Tokenized Card Profile</strong>
-                <p className="gv-muted" style={{ fontSize: 12 }}>Only last-4 digits and spend caps are stored — raw PANs and CVVs are blocked by schema &amp; policy.</p>
+                <p className="gv-muted" style={{ fontSize: 12 }}>Only last-4 digits, the expiry date and spend caps are stored — raw PANs and CVVs are blocked by schema &amp; policy.</p>
                 <input className="gv-input" placeholder="Profile label (e.g. Ops Card)" value={payLabel} onChange={(e) => setPayLabel(e.target.value)} />
                 <div className="gv-row">
                   <input className="gv-input" placeholder="Brand (Visa)" value={payBrand} onChange={(e) => setPayBrand(e.target.value)} />
                   <input className="gv-input" placeholder="Last 4 digits" maxLength={4} value={payLast4} onChange={(e) => setPayLast4(e.target.value.replace(/\D/g, '').slice(0, 4))} />
                 </div>
+                <CardExpiryFields cardName="the new card" value={payExpiry} onChange={setPayExpiry} />
                 <input className="gv-input" type="number" min={1} placeholder="Spend limit USD" value={payLimit} onChange={(e) => setPayLimit(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!payLabel.trim() || payLast4.length !== 4 || !payLimitValid}
+                  disabled={!payLabel.trim() || payLast4.length !== 4 || !isCurrentExpiry(payExpiry) || !payLimitValid}
                   onClick={() => {
                     if (!payLimitValid) {
                       onNotify('Spend limit must be a positive USD amount', 'error');
@@ -1702,12 +1707,11 @@ export function PersonalView(props: {
                         label: payLabel.trim(),
                         brand: payBrand.trim() || 'Card',
                         last4: payLast4,
-                        expMonth: 12,
-                        expYear: new Date().getFullYear() + 3,
+                        ...payExpiry,
                         spendLimitUsd: parsedPayLimit,
                       }),
                       async () => {
-                        setPayLabel(''); setPayLast4('');
+                        setPayLabel(''); setPayLast4(''); setPayExpiry(NO_EXPIRY);
                         await loadTab();
                         onNotify('Registered tokenized payment profile', 'success');
                       },
@@ -1720,7 +1724,15 @@ export function PersonalView(props: {
                   <>
                     <div className="gv-section-label">Isolated Encrypted Card Vault</div>
                     <p className="gv-muted" style={{ fontSize: 12 }}>Local/paired transport only. Card number is encrypted outside SQLite and cleared from memory immediately.</p>
-                    <select className="gv-input" value={cardVaultProfileId} onChange={(e) => setCardVaultProfileId(e.target.value)}>
+                    <select
+                      className="gv-input"
+                      value={cardVaultProfileId}
+                      onChange={(e) => {
+                        setCardVaultProfileId(e.target.value);
+                        const card = cards.find((c) => c.id === e.target.value);
+                        setCardVaultExpiry(card ? { expMonth: card.expMonth, expYear: card.expYear } : NO_EXPIRY);
+                      }}
+                    >
                       <option value="">Select profile…</option>
                       {cards.map((c) => (
                         <option key={c.id} value={c.id}>{c.label} (•••• {c.last4})</option>
@@ -1728,6 +1740,7 @@ export function PersonalView(props: {
                     </select>
                     <input className="gv-input" placeholder="Cardholder name" value={cardVaultHolder} onChange={(e) => setCardVaultHolder(e.target.value)} />
                     <input className="gv-input" type="password" autoComplete="off" placeholder="Card number (12–19 digits, matching last4)" value={cardVaultNumber} onChange={(e) => setCardVaultNumber(e.target.value.replace(/[^\d\s-]/g, ''))} />
+                    <CardExpiryFields cardName="the card to store" value={cardVaultExpiry} onChange={setCardVaultExpiry} />
                     <div className="gv-row">
                       <input className="gv-input" type="password" autoComplete="off" placeholder="CVV (optional)" maxLength={4} value={cardVaultCvv} onChange={(e) => setCardVaultCvv(e.target.value.replace(/\D/g, '').slice(0, 4))} />
                       <input className="gv-input" placeholder="Postal code (optional)" value={cardVaultPostal} onChange={(e) => setCardVaultPostal(e.target.value)} />
@@ -1736,7 +1749,7 @@ export function PersonalView(props: {
                       <button
                         type="button"
                         className="gv-btn"
-                        disabled={!cardVaultProfileId || !cardVaultHolder.trim() || cardVaultNumber.replace(/\D/g, '').length < 12}
+                        disabled={!cardVaultProfileId || !cardVaultHolder.trim() || !isCurrentExpiry(cardVaultExpiry) || cardVaultNumber.replace(/\D/g, '').length < 12}
                         onClick={() => {
                           const targetCard = cards.find((c) => c.id === cardVaultProfileId);
                           if (!targetCard) return;
@@ -1749,14 +1762,14 @@ export function PersonalView(props: {
                               profileId: targetCard.id,
                               number: num,
                               cardholderName: cardVaultHolder.trim(),
-                              expMonth: targetCard.expMonth ?? 12,
-                              expYear: targetCard.expYear ?? (new Date().getFullYear() + 3),
+                              ...cardVaultExpiry,
                               ...(cardVaultPostal.trim() ? { postalCode: cardVaultPostal.trim() } : {}),
                               ...(cvv.trim() ? { securityCode: cvv.trim() } : {}),
                             }),
                             async () => {
                               setCardVaultHolder(''); setCardVaultPostal('');
                               setCardVaultStatus(`Stored encrypted card material for ${targetCard.label}`);
+                              await loadTab('payments');
                               onNotify(`Vaulted encrypted card for ${targetCard.label}`, 'success');
                             },
                           );
@@ -1897,7 +1910,7 @@ export function PersonalView(props: {
                 </div>
                 {cards.map((c) => (
                   <div key={c.id} className="gv-row-between">
-                    <span>{c.label} · •••• {c.last4} <span className="gv-pill">Cap ${c.spendLimitUsd}</span></span>
+                    <span>{c.label} · •••• {c.last4} · expires {formatExpiry(c)} <span className="gv-pill">Cap ${c.spendLimitUsd}</span></span>
                     <div className="gv-row">
                       <button
                         type="button"

@@ -147,6 +147,10 @@ export class PaymentVaultStore {
     };
   }
 
+  setProfileExpiry(id: string, expMonth: number, expYear: number): void {
+    this.db.query('UPDATE mod_payment_profiles SET exp_month = ?, exp_year = ? WHERE id = ?').run(expMonth, expYear, id);
+  }
+
   getProfile(id: string): TokenizedPaymentProfile | null {
     const r = this.db.query<
       { id: string; label: string; brand: string; last4: string; exp_month: number; exp_year: number; spend_limit_usd: number; created_at: number },
@@ -1076,12 +1080,7 @@ export function createPaymentsModule(
           if (digits.slice(-4) !== profile.last4) {
             throw new Error(`Card number last4 ("${digits.slice(-4)}") does not match registered profile last4 ("${profile.last4}").`);
           }
-          if (p.expMonth !== profile.expMonth || p.expYear !== profile.expYear) {
-            throw new Error(
-              `Card expiry (${String(p.expMonth).padStart(2, '0')}/${p.expYear}) does not match registered profile expiry (${String(profile.expMonth).padStart(2, '0')}/${profile.expYear}).`,
-            );
-          }
-          return cardStore.setCardMaterial(p.profileId, {
+          const stored = cardStore.setCardMaterial(p.profileId, {
             number: p.number,
             cardholderName: p.cardholderName,
             expMonth: p.expMonth,
@@ -1089,6 +1088,9 @@ export function createPaymentsModule(
             ...(p.postalCode ? { postalCode: p.postalCode } : {}),
             ...(p.securityCode ? { securityCode: p.securityCode } : {}),
           });
+          // The date typed with the card is the card's own, also when the profile was registered with another one
+          getStore().setProfileExpiry(p.profileId, p.expMonth, p.expYear);
+          return stored;
         },
       });
       ctx.registerRpc({

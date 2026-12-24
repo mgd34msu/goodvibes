@@ -454,10 +454,10 @@ export function buildSettingsModal(input: {
           y += used + 1;
           if (y <= p.bottom && (live.fallbackActive || typeof live.decisionModelAvailable === 'boolean')) {
             const posture = live.fallbackActive
-              ? '⚠ Decision model unavailable — falling back to low (HITL)'
+              ? '⚠ The decision model does not answer: Medium and High act like Max'
               : live.decisionModelAvailable === true
                 ? '● System One decision model ready for medium & high'
-                : '○ System One not configured yet (medium/high fall back to low)';
+                : '○ No decision model is set: Medium and High act like Max';
             frame.canvas.put(p.l, y, clipText(posture, p.r - p.l + 1), {
               fg: live.fallbackActive ? tokens.warning : live.decisionModelAvailable === true ? tokens.success : tokens.textFaint,
               bg: p.bg,
@@ -574,6 +574,8 @@ export function buildSettingsModal(input: {
 // 9. Compact Centered Two-Column Autonomy Slider Modal (`/autonomy`)
 // ---------------------------------------------------------------------------
 
+const MODEL_FAILING_TEXT = 'The decision model does not answer, so Medium and High act like Max.';
+
 export function buildAutonomyModal(input: {
   readonly currentLevel: AutonomyLevel;
   readonly selectedIndex: number;
@@ -638,11 +640,11 @@ export function buildAutonomyModal(input: {
         : []),
       { text: focused.description, style: { fg: tokens.text } },
       ...(input.fallbackActive
-        ? [{ text: '' }, { text: `⚠ Decision model unavailable — falling back to low (HITL). ${input.fallbackReason ?? ''}`, style: { fg: tokens.warning, bold: true } }]
+        ? [{ text: '' }, { text: `⚠ ${input.fallbackReason ?? MODEL_FAILING_TEXT}`, style: { fg: tokens.warning, bold: true } }]
         : input.decisionModelAvailable === true
           ? [{ text: '' }, { text: '● System One decision model ready for Medium and High autonomy.', style: { fg: tokens.success } }]
           : input.decisionModelAvailable === false
-            ? [{ text: '' }, { text: '○ No System One model configured yet. Medium and High fall back to Low (HITL) until configured.', style: { fg: tokens.textMuted } }]
+            ? [{ text: '' }, { text: '○ No decision model is set. Until one is, Medium and High act like Max.', style: { fg: tokens.textMuted } }]
             : []),
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
@@ -651,13 +653,13 @@ export function buildAutonomyModal(input: {
     drawList(frame.canvas, { rows, top: bodyTop, bottom: listBottom, x0: frame.l, x1: frame.r });
     const postureLine: { readonly text: string; readonly fg: string; readonly bold: boolean } | null = input.fallbackActive
       ? {
-          text: `⚠ Decision model unavailable — falling back to low (HITL).${input.fallbackReason ? ` ${input.fallbackReason}` : ''}`,
+          text: `⚠ ${input.fallbackReason ?? MODEL_FAILING_TEXT}`,
           fg: tokens.warning,
           bold: true,
         }
       : input.decisionModelAvailable === false
         ? {
-            text: '○ No System One model configured yet (medium/high fall back to low HITL).',
+            text: '○ No decision model is set: Medium and High act like Max.',
             fg: tokens.textMuted,
             bold: false,
           }

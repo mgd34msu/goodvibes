@@ -803,12 +803,12 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
       currentLevel: 'medium',
       selectedIndex: 2,
       fallbackActive: true,
-      fallbackReason: 'No model configured',
+      fallbackReason: 'The decision model does not answer, so this level acts like Max.',
       decisionModelAvailable: false,
       cols: 80,
       rows: 24,
     });
-    expect(layerText(layer)).toContain('Decision model unavailable');
+    expect(layerText(layer)).toContain('⚠ The decision model does not answer');
   });
 
   test('L10 (TUI): startSubscriptionAuthFlow passes remote: true over --ssh', async () => {

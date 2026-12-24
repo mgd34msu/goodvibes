@@ -1611,7 +1611,7 @@ export function buildScreenFrame(
       : lvl === 'off'
         ? 'off (plan)'
         : state.header.fallbackActive
-          ? `${lvl}→low`
+          ? `${lvl}→max`
           : lvl;
     const labelStyled = lvl === 'yolo'
       ? `${fg(spinnerTick % 2 === 0 ? tokens.error : '#ff4fd8', { bold: true })}${labelText}${rst}`

@@ -380,7 +380,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
             return { key: params['key'], value: undefined };
           }
           if (method === 'autonomy.get') {
-            return { level: 'medium', configuredLevel: 'medium', effectiveLevel: 'low', decisionModelAvailable: false, fallbackActive: true };
+            return { level: 'medium', configuredLevel: 'medium', effectiveLevel: 'max', decisionModelAvailable: false, fallbackActive: true };
           }
           if (method === 'autonomy.set') {
             return { level: params['level'], fallbackActive: false };

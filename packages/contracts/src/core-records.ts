@@ -68,7 +68,7 @@ export const AUTONOMY_LEVEL_SPECS: readonly AutonomyLevelSpec[] = Object.freeze(
     shortLabel: 'Med',
     permissionMode: 'jev-decides',
     hitlProfile: 'assisted',
-    description: 'Guided HITL — System One auto-approves safe workspace work and asks on outward/ambiguous/tainted actions.',
+    description: 'The decision model runs what it is sure about and asks you about the rest. Without a model it acts like Max.',
   },
   {
     level: 'high',
@@ -77,7 +77,7 @@ export const AUTONOMY_LEVEL_SPECS: readonly AutonomyLevelSpec[] = Object.freeze(
     shortLabel: 'High',
     permissionMode: 'jev-decides',
     hitlProfile: 'autonomous',
-    description: 'Self-driving — System One drives bounded workspace, retries, CI repair, and PR loops; revises snags and defers only hard boundaries.',
+    description: 'The decision model decides alone and asks you only about extremely serious damage that cannot be undone. Without a model it acts like Max.',
   },
   {
     level: 'max',
@@ -86,7 +86,7 @@ export const AUTONOMY_LEVEL_SPECS: readonly AutonomyLevelSpec[] = Object.freeze(
     shortLabel: 'Max',
     permissionMode: 'just-vibes',
     hitlProfile: 'autonomous',
-    description: 'Maximum workspace velocity — auto-approves workspace writes/exec/network while still gating admin, tainted egress, and hard rails.',
+    description: 'Runs everything without asking, except what is never run, such as wiping the system, and what your own rules refuse.',
   },
   {
     level: 'yolo',
@@ -95,7 +95,7 @@ export const AUTONOMY_LEVEL_SPECS: readonly AutonomyLevelSpec[] = Object.freeze(
     shortLabel: 'YOLO!',
     permissionMode: 'yolo',
     hitlProfile: 'autonomous',
-    description: 'Auto-approves everything except the unbreakable hard floor (MODEL_NEVER, catastrophic never-run, product-reach, non-owner).',
+    description: 'Like Max, and it also skips your saved deny rules. What is never run stays refused.',
   },
 ]);
 

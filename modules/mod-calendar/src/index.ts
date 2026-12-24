@@ -2275,7 +2275,7 @@ export class CalendarStore {
     }
 
     this.assertNotDisposed();
-    const resources = await reportCaldavEvents(
+    const { resources } = await reportCaldavEvents(
       {
         baseUrl: safeUrl,
         username: user,
@@ -2288,33 +2288,35 @@ export class CalendarStore {
       { ...(input.fromIso ? { fromIso: input.fromIso } : {}), ...(input.toIso ? { toIso: input.toIso } : {}) },
     );
     this.assertNotDisposed();
+    const localZone = this.localTimeZone();
     let synced = 0;
-    for (const res of resources) {
-      this.assertNotDisposed();
-      // M-18: Resolve & validate CalDAV resource href INSIDE per-resource try/catch so one
-      // malformed/uncontained resource href never aborts syncing the rest of the batch.
-      let resolvedHref: string;
-      try {
-        resolvedHref = resolveContainedCaldavResourceUrl(safeUrl, res.href).toString();
-      } catch {
-        continue;
-      }
-      const parsed = parseIcsEvents(res.icsData, input.calendarId ?? 'caldav', acc?.id, this.localTimeZone());
-      for (const ev of parsed) {
+    this.db.transaction(() => {
+      for (const res of resources) {
+        // M-18: Resolve & validate CalDAV resource href INSIDE per-resource try/catch so one
+        // malformed/uncontained resource href never aborts syncing the rest of the batch.
+        let resolvedHref: string;
         try {
-          this.upsert({
-            ...ev,
-            ...(res.etag ? { etag: res.etag } : {}),
-            remoteHref: resolvedHref,
-            ...(acc ? { accountId: acc.id } : {}),
-            untrustedExternal: true,
-          });
-          synced += 1;
+          resolvedHref = resolveContainedCaldavResourceUrl(safeUrl, res.href).toString();
         } catch {
-          // Isolate malformed VEVENT so remaining events in the CalDAV batch still sync cleanly
+          continue;
+        }
+        const parsed = parseIcsEvents(res.icsData, input.calendarId ?? 'caldav', acc?.id, localZone);
+        for (const ev of parsed) {
+          try {
+            this.upsert({
+              ...ev,
+              ...(res.etag ? { etag: res.etag } : {}),
+              remoteHref: resolvedHref,
+              ...(acc ? { accountId: acc.id } : {}),
+              untrustedExternal: true,
+            });
+            synced += 1;
+          } catch {
+            // Isolate malformed VEVENT so remaining events in the CalDAV batch still sync cleanly
+          }
         }
       }
-    }
+    })();
     return { synced };
   }
 

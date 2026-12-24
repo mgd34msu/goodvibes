@@ -18,6 +18,9 @@ const PERSONAL_MODS: Record<PersonalTab, string> = {
   profile: 'mod-owner-profile',
 };
 
+/** A large calendar is loaded in many requests. */
+const CALENDAR_SYNC_TIMEOUT_MS = 180_000;
+
 export function PersonalView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
@@ -629,7 +632,7 @@ export function PersonalView(props: {
                     type="button"
                     className="gv-btn"
                     onClick={() => void runGuardedMutation(
-                      (c) => c.call<{ synced?: number }>('calendar.syncGoogle', {}),
+                      (c) => c.call<{ synced?: number }>('calendar.syncGoogle', {}, { timeoutMs: CALENDAR_SYNC_TIMEOUT_MS }),
                       async (res) => {
                         await loadTab();
                         onNotify(`Synced Google Calendar (${res.synced ?? 0} events)`, 'success');
@@ -647,11 +650,13 @@ export function PersonalView(props: {
                         type="button"
                         className="gv-btn"
                         onClick={() => void runGuardedMutation(
-                          (c) => acc.provider === 'google-oauth'
-                            ? c.call<{ synced?: number }>('calendar.syncGoogle', { accountId: acc.id })
-                            : acc.provider === 'msgraph-oauth'
-                              ? c.call<{ synced?: number }>('calendar.syncMicrosoftGraph', { accountId: acc.id })
-                              : c.call<{ synced?: number }>('calendar.syncCalDav', { accountId: acc.id }),
+                          (c) => c.call<{ synced?: number }>(
+                            acc.provider === 'google-oauth'
+                              ? 'calendar.syncGoogle'
+                              : acc.provider === 'msgraph-oauth' ? 'calendar.syncMicrosoftGraph' : 'calendar.syncCalDav',
+                            { accountId: acc.id },
+                            { timeoutMs: CALENDAR_SYNC_TIMEOUT_MS },
+                          ),
                           async (res) => {
                             await loadTab();
                             onNotify(`Synced ${acc.label} (${res.synced ?? 0} events)`, 'success');

@@ -100,7 +100,7 @@ describe('mod-calendar', () => {
           fetchImpl: fakeFetch,
           dnsLookupFn: async () => [{ address: '192.168.1.50' }],
         }),
-      ).resolves.toEqual([]);
+      ).resolves.toMatchObject({ resources: [] });
       expect(fetchCalls).toBe(1);
     } finally {
       db.close();

@@ -1256,7 +1256,7 @@ END:VCALENDAR</c:calendar-data>
     </d:propstat>
   </d:response>
 </d:multistatus>`;
-    const resources = await reportCaldavEvents({
+    const { resources } = await reportCaldavEvents({
       baseUrl: 'https://cal.example.test/cal/',
       username: 'u',
       password: 'p',

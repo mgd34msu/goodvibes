@@ -3,6 +3,7 @@ import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User } fro
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { HaEntityList, type HaEntity } from './HaEntityList.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
 type PersonalTab = 'mail' | 'calendar' | 'occasions' | 'checkins' | 'payments' | 'home' | 'profile';
@@ -145,7 +146,7 @@ export function PersonalView(props: {
   const [ruleMerchant, setRuleMerchant] = useState('');
   const [ruleMaxAmt, setRuleMaxAmt] = useState('50');
   const [ruleProfileId, setRuleProfileId] = useState('');
-  const [haStates, setHaStates] = useState<Array<{ entity_id: string; state: string }>>([]);
+  const [haStates, setHaStates] = useState<HaEntity[]>([]);
 
   // Quick-add form states
   const [evTitle, setEvTitle] = useState('');
@@ -2123,15 +2124,7 @@ export function PersonalView(props: {
                   {callingHaService ? 'Calling…' : 'Call Service'}
                 </button>
               </div>
-              <div className="gv-card">
-                <strong>Home Assistant Entities ({haStates.length})</strong>
-                {haStates.slice(0, 40).map((s) => (
-                  <div key={s.entity_id} className="gv-row-between" style={{ fontSize: 12 }}>
-                    <code>{s.entity_id}</code>
-                    <span className="gv-pill">{s.state}</span>
-                  </div>
-                ))}
-              </div>
+              <HaEntityList entities={haStates} />
             </div>
           )}
 

@@ -1201,6 +1201,13 @@ function assertSafeGitArg(value: string, label: string): string {
   return trimmed;
 }
 
+/** Where a worktree goes when no place is named: next to the repository, also when `cwd` is a folder of it. */
+async function placeBesideRepository(cwd: string, branchName: string, containment: VcsContainmentOptions): Promise<string> {
+  const top = await resolveGitRepoRoot(cwd, containment);
+  if (!top) throw new Error(`This folder is not in a Git repository: ${cwd}`);
+  return join(dirname(top), `wt-${branchName.trim().replace(/\//g, '-')}`);
+}
+
 export async function createWorktree(input: {
   readonly repoRoot: string;
   readonly branchName: string;
@@ -2927,10 +2934,15 @@ export function createVcsGitModule(options?: {
         inputSchema: z.object({
           repoRoot: z.string().min(1),
           branchName: z.string().min(1),
-          worktreePath: z.string().min(1),
+          worktreePath: z.string().min(1).optional(),
           baseRef: z.string().optional(),
         }),
-        handler: async (input) => createWorktree({ ...containment, ...input, ownership: 'user' }),
+        handler: async (input) => createWorktree({
+          ...containment,
+          ...input,
+          worktreePath: input.worktreePath ?? await placeBesideRepository(input.repoRoot, input.branchName, containment),
+          ownership: 'user',
+        }),
       });
       ctx.registerRpc({
         method: 'git.worktree.remove',

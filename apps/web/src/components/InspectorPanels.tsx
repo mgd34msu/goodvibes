@@ -1479,11 +1479,7 @@ export function InspectorPanels(props: {
                     creatingWorktreeRef.current = true;
                     setCreatingWorktree(true);
                     try {
-                      await reqClient.call('git.worktree.create', {
-                        repoRoot: reqCwd,
-                        branchName: safe,
-                        worktreePath: `${reqCwd}/../wt-${safe.replace(/\//g, '-')}`,
-                      });
+                      await reqClient.call('git.worktree.create', { repoRoot: reqCwd, branchName: safe });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setNewBranch('');
                       await refreshGit();

@@ -857,37 +857,68 @@ export class ScheduleStore {
         }
         continue;
       }
-      const tz = s.timezone ?? fallbackTimeZone;
-      const safeTz = tz && isValidTimeZone(tz) ? tz : undefined;
-      let parsedCron: CronExpression;
-      try {
-        parsedCron = parseCronCached(s.cron);
-      } catch {
-        continue;
-      }
-      const lastUtcMs = s.lastFiredUtcMs ?? s.lastRunAt;
-      const lastSlotKey = s.lastFiredSlotKey ?? (lastUtcMs !== undefined ? computeCronSlotKey(new Date(lastUtcMs), safeTz) : undefined);
-      const priorMs = Math.max(s.createdAt, lastUtcMs ?? s.createdAt);
-      const firstAfterPrior = Math.floor(priorMs / 60_000) * 60_000 + 60_000;
-      const firstInWindow = Math.ceil(windowStartMs / 60_000) * 60_000;
-      let maxMissedSlotKey: string | undefined;
-      for (let t = Math.max(firstAfterPrior, firstInWindow); t < nowMs; t += 60_000) {
-        const candidateDate = new Date(t);
-        if (cronMatchesParsed(parsedCron, candidateDate, safeTz)) {
-          const slotKey = computeCronSlotKey(candidateDate, safeTz);
-          if (isCronSlotAlreadyCovered(slotKey, lastSlotKey)) {
-            continue;
-          }
-          if (!maxMissedSlotKey || !isCronSlotAlreadyCovered(slotKey, maxMissedSlotKey)) {
-            maxMissedSlotKey = slotKey;
-          }
-        }
-      }
-      if (maxMissedSlotKey !== undefined) {
-        missed.push({ schedule: s, missedSlotKey: maxMissedSlotKey });
+      const missedSlotKey = this.latestMissedCronSlot(s, windowStartMs, nowMs, fallbackTimeZone);
+      if (missedSlotKey !== undefined) {
+        missed.push({ schedule: s, missedSlotKey });
       }
     }
     return missed;
+  }
+
+  /** The last time of a cron schedule from `fromMs` until before `untilMs` at which it has not run. */
+  private latestMissedCronSlot(s: ScheduleRecord, fromMs: number, untilMs: number, fallbackTimeZone?: string): string | undefined {
+    const tz = s.timezone ?? fallbackTimeZone;
+    const safeTz = tz && isValidTimeZone(tz) ? tz : undefined;
+    let parsedCron: CronExpression;
+    try {
+      parsedCron = parseCronCached(s.cron);
+    } catch {
+      return undefined;
+    }
+    const lastUtcMs = s.lastFiredUtcMs ?? s.lastRunAt;
+    const lastSlotKey = s.lastFiredSlotKey ?? (lastUtcMs !== undefined ? computeCronSlotKey(new Date(lastUtcMs), safeTz) : undefined);
+    const priorMs = Math.max(s.createdAt, lastUtcMs ?? s.createdAt);
+    const firstAfterPrior = Math.floor(priorMs / MINUTE_MS) * MINUTE_MS + MINUTE_MS;
+    const start = Math.max(firstAfterPrior, Math.ceil(fromMs / MINUTE_MS) * MINUTE_MS);
+    const next = (afterMs: number): number => {
+      try {
+        return computeNextCronRun(parsedCron, afterMs, safeTz);
+      } catch {
+        return Number.POSITIVE_INFINITY;
+      }
+    };
+    if (next(start - 1) >= untilMs) return undefined;
+    // From the end backwards, so that a schedule of every minute is not gone through for weeks.
+    for (let backMs = DAY_MS; ; backMs *= 8) {
+      const windowStart = Math.max(start, untilMs - backMs);
+      let latest: string | undefined;
+      for (let t = next(windowStart - 1); t < untilMs; t = next(t)) {
+        const slotKey = computeCronSlotKey(new Date(t), safeTz);
+        if (isCronSlotAlreadyCovered(slotKey, lastSlotKey)) continue;
+        if (!latest || !isCronSlotAlreadyCovered(slotKey, latest)) latest = slotKey;
+      }
+      if (latest !== undefined || windowStart <= start) return latest;
+    }
+  }
+
+  /**
+   * Cron schedules whose time came in a minute after the one of `lastLookMs` and before the one of `now`,
+   * so in a minute at which nobody looked. Each is named once, however many of its times passed.
+   */
+  findPassedOver(lastLookMs: number, now: Date, fallbackTimeZone?: string): Array<{
+    readonly schedule: ScheduleRecord;
+    readonly missedSlotKey: string;
+  }> {
+    const fromMs = Math.floor(lastLookMs / MINUTE_MS) * MINUTE_MS + MINUTE_MS;
+    const untilMs = Math.floor(now.getTime() / MINUTE_MS) * MINUTE_MS;
+    if (!(fromMs < untilMs)) return [];
+    const passed: Array<{ readonly schedule: ScheduleRecord; readonly missedSlotKey: string }> = [];
+    for (const schedule of this.list()) {
+      if (!schedule.enabled || schedule.kind !== 'cron') continue;
+      const missedSlotKey = this.latestMissedCronSlot(schedule, fromMs, untilMs, fallbackTimeZone);
+      if (missedSlotKey !== undefined) passed.push({ schedule, missedSlotKey });
+    }
+    return passed;
   }
 
   /** Detect schedules missed during downtime (up to `lookbackMinutes`, default 60m). */
@@ -1153,6 +1184,7 @@ export class ScheduleTicker {
   private nextDelayMs: number | null = null;
   private started = false;
   private generation = 0;
+  private lastLookMs = 0;
 
   constructor(
     private readonly store: ScheduleStore,
@@ -1423,24 +1455,40 @@ export class ScheduleTicker {
     if (!this.started) return;
     const now = this.currentNow();
     const nowMs = now.getTime();
-    const due = this.store.findDue(now, this.options.getTimeZone?.());
-    for (const sched of due) {
+    const tz = this.options.getTimeZone?.();
+    const due = this.store.findDue(now, tz);
+    const dueIds = new Set(due.map((s) => s.id));
+    // Nobody looks while the computer sleeps. What came due then runs now, once.
+    const passedOver = this.store.findPassedOver(this.lastLookMs, now, tz);
+    const missedSlots = new Map(passedOver.map((p) => [p.schedule.id, p.missedSlotKey]));
+    let isAllDispatched = true;
+    for (const sched of [...due, ...passedOver.map((p) => p.schedule).filter((s) => !dueIds.has(s.id))]) {
       if (!this.started) return;
+      const isLate = !dueIds.has(sched.id);
       try {
-        this.dispatchScheduled(sched, nowMs, 'dispatched');
+        this.dispatchScheduled(
+          sched,
+          nowMs,
+          isLate ? 'missed_catchup' : 'dispatched',
+          isLate ? 'Ran late: the computer was asleep at its time' : undefined,
+          missedSlots.get(sched.id),
+        );
       } catch (err) {
         if (err instanceof Error && /database.*closed|closed database/i.test(err.message)) {
           throw err;
         }
         // Isolate per-schedule transient errors so remaining due schedules still dispatch
+        isAllDispatched = false;
       }
     }
+    if (isAllDispatched) this.lastLookMs = nowMs;
   }
 
   start(runStartupCatchup = true): void {
     this.stop();
     this.started = true;
     this.generation += 1;
+    this.lastLookMs = this.currentNow().getTime();
     const gen = this.generation;
     let dbClosed = false;
     try {

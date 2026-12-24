@@ -10,6 +10,7 @@ import type {
   CodemodeRunStatus,
   DriverId,
   FleetNodeRecord,
+  MessagePart,
   MessageRecord,
   SessionEvent,
   SessionRecord,
@@ -18,8 +19,10 @@ import type {
   TurnSignalRecord,
   TurnSuspensionRecord,
   TurnSuspensionStatus,
+  TurnUsage,
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
+import { cleanMessageParts, deleteNotes, deleteOrphanNotes } from './transcript-projection.ts';
 
 // ---------------------------------------------------------------------------
 // Shared Row Mappers
@@ -38,6 +41,10 @@ export interface RawMessageRowWithTree {
   readonly delivery_state: string;
   readonly tools_json: string | null;
   readonly attachments_json: string | null;
+  readonly parts_json?: string | null;
+  readonly usage_json?: string | null;
+  readonly model?: string | null;
+  readonly error?: string | null;
   readonly created_at: number;
   readonly updated_at: number;
 }
@@ -69,6 +76,10 @@ export function rowToMessageWithTree(r: RawMessageRowWithTree): MessageRecord {
     deliveryState: r.delivery_state as MessageRecord['deliveryState'],
     ...(r.tools_json ? { tools: JSON.parse(r.tools_json) as ToolActivitySummary[] } : {}),
     ...(r.attachments_json ? { attachments: JSON.parse(r.attachments_json) as AttachmentRecord[] } : {}),
+    ...(r.parts_json ? { parts: JSON.parse(r.parts_json) as MessagePart[] } : {}),
+    ...(r.usage_json ? { usage: JSON.parse(r.usage_json) as TurnUsage } : {}),
+    ...(r.model ? { model: r.model } : {}),
+    ...(r.error ? { error: r.error } : {}),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -832,6 +843,9 @@ export function scrubStreamingDeltasForSessionInDb(
   for (const m of streamingMsgs) {
     const safeContent = redactLocalText(m.content, secretValues);
     const safeThinking = m.thinking ? redactLocalText(m.thinking, secretValues) : m.thinking;
+    if (safeContent !== m.content || safeThinking !== m.thinking) {
+      cleanMessageParts(db, m.id, (text) => redactLocalText(text, secretValues));
+    }
     updateMsgCancelled.run(safeContent, safeThinking ?? null, now, m.id);
     for (const evRow of deltaRows) {
       try {
@@ -1011,6 +1025,7 @@ export function deleteDurableSessionRowsInDb(db: Database, sessionId: string): v
   db.query('DELETE FROM codemode_runs WHERE session_id = ?').run(sessionId);
   db.query('DELETE FROM branch_summaries WHERE session_id = ?').run(sessionId);
   db.query('DELETE FROM tool_outputs WHERE session_id = ?').run(sessionId);
+  deleteNotes(db, sessionId);
 }
 
 // ---------------------------------------------------------------------------
@@ -1095,6 +1110,7 @@ export function applySessionRewoundInDb(
     db.query('DELETE FROM messages WHERE session_id = ?').run(sessionId);
     db.query('DELETE FROM branch_summaries WHERE session_id = ?').run(sessionId);
     db.query('DELETE FROM tool_outputs WHERE session_id = ?').run(sessionId);
+    deleteNotes(db, sessionId);
     db.query('UPDATE sessions SET active_leaf_id = NULL, updated_at = ? WHERE id = ?').run(now, sessionId);
     return;
   }
@@ -1105,6 +1121,7 @@ export function applySessionRewoundInDb(
       for (const id of idsToDelete) {
         delStmt.run(sessionId, id);
       }
+      deleteOrphanNotes(db, sessionId);
       db.query(
         'DELETE FROM tool_outputs WHERE session_id = ? AND turn_id NOT IN (SELECT turn_id FROM messages WHERE session_id = ? AND turn_id IS NOT NULL)',
       ).run(sessionId, sessionId);
@@ -1242,7 +1259,9 @@ function settleStreamingMessagesForSuspensionInDb(
   for (const r of rows) {
     const safeContent = redactLocalText(r.content, secretValues);
     const safeThinking = r.thinking !== null ? redactLocalText(r.thinking, secretValues) : null;
+    let partsJson = r.parts_json ?? null;
     if (safeContent !== r.content || (r.thinking !== null && safeThinking !== r.thinking)) {
+      partsJson = cleanMessageParts(db, r.id, (text) => redactLocalText(text, secretValues));
       if (!cachedDeltaRows) cachedDeltaRows = selectDeltaEvents.all(sessionId);
       for (const evRow of cachedDeltaRows) {
         try {
@@ -1257,7 +1276,7 @@ function settleStreamingMessagesForSuspensionInDb(
       }
     }
     updateMsg.run(safeContent, safeThinking, targetState, now, r.id);
-    settled.push(rowToMessageWithTree({ ...r, content: safeContent, thinking: safeThinking, delivery_state: targetState, updated_at: now }));
+    settled.push(rowToMessageWithTree({ ...r, content: safeContent, thinking: safeThinking, parts_json: partsJson, delivery_state: targetState, updated_at: now }));
   }
   return settled;
 }

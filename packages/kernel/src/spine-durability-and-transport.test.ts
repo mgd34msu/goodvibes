@@ -66,14 +66,17 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
       }
 
       // Live subscribers received first token immediately (zero TTFT) and micro-coalesced subsequent tokens (>= 256 chars)
-      expect(liveTokens.length).toBe(3);
+      // and got the rest of the text before the thinking that came after it
+      expect(liveTokens.length).toBe(4);
       expect(liveTokens[0]?.seq).toBe(0);
       expect(liveTokens[0]?.event.type === 'turn.delta' ? liveTokens[0].event.offset : -1).toBe(0);
       expect(liveTokens[0]?.event.type === 'turn.delta' ? liveTokens[0].event.delta : '').toBe('abcd');
       expect(liveTokens[1]?.event.type === 'turn.delta' ? liveTokens[1].event.offset : -1).toBe(4);
       expect(liveTokens[1]?.event.type === 'turn.delta' ? liveTokens[1].event.delta.length : 0).toBe(256);
-      expect(liveTokens[2]?.event.type === 'turn.thinking_delta' ? liveTokens[2].event.offset : -1).toBe(0);
-      expect(liveTokens[2]?.event.type === 'turn.thinking_delta' ? liveTokens[2].event.delta : '').toBe('xy');
+      expect(liveTokens[2]?.event.type === 'turn.delta' ? liveTokens[2].event.offset : -1).toBe(260);
+      expect(liveTokens[2]?.event.type === 'turn.delta' ? liveTokens[2].event.delta.length : 0).toBe(220);
+      expect(liveTokens[3]?.event.type === 'turn.thinking_delta' ? liveTokens[3].event.offset : -1).toBe(0);
+      expect(liveTokens[3]?.event.type === 'turn.thinking_delta' ? liveTokens[3].event.delta : '').toBe('xy');
 
       // SQLite has NOT written 140 rows yet (0 rows written while below 512 chars!)
       expect(sink.getCurrentSeq()).toBe(beforeSeq);

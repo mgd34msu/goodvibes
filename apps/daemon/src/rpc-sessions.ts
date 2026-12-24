@@ -64,6 +64,7 @@ import {
   requestPrincipalStorage,
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
+  seesOnlyMessages,
   shouldStripHostPathsForPrincipal,
   toPrincipalKey,
   validateWorkspacePath,
@@ -828,6 +829,40 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         requestPrincipalStorage.getStore(),
         buildExportRedactionContext(),
       );
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.agentRuns',
+    riskClass: 'read',
+    description: 'Fetch the work of agents and workflow steps the replies of a session started',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      agentIds: z.array(z.string().min(1)).min(1).max(64),
+    }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      const caller = requestPrincipalStorage.getStore();
+      if (seesOnlyMessages(caller)) return { agents: [] };
+      return redactRpcOutputForPrincipal({ agents: sink.getAgentRuns(p.sessionId, p.agentIds) }, caller, buildExportRedactionContext());
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.note',
+    riskClass: 'write',
+    description: 'Keep text the app showed in a session, such as a notice, an error or the output of a ! command',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      id: z.string().min(1).max(128),
+      text: z.string().min(1),
+      tone: z.enum(['plain', 'error']),
+    }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      if (!sink.getSession(p.sessionId)) throw new Error(`Session not found: ${p.sessionId}`);
+      engine.addNote(p);
+      return { ok: true };
     },
   });
 

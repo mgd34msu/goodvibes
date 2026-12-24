@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  AgentRunRecordSchema,
   ApprovalRecordSchema,
   AutonomyLevelSchema,
   CheckpointRecordSchema,
@@ -30,9 +31,11 @@ import {
   TurnSuspendedEventSchema,
 } from './execution-schemas.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
+import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
 export * from './core-records.ts';
 export * from './tool-output.ts';
+export * from './transcript.ts';
 export * from './handoff-and-rooms.ts';
 export * from './execution-schemas.ts';
 
@@ -163,7 +166,8 @@ export function gvError(
 export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('project.upserted'), project: ProjectRecordSchema }),
   z.object({ type: z.literal('project.deleted'), projectId: z.string() }),
-  z.object({ type: z.literal('session.created'), session: SessionRecordSchema }),
+  /** `agent` when a reply of the parent session started it; forks and branches have a parent too. */
+  z.object({ type: z.literal('session.created'), session: SessionRecordSchema, agent: z.boolean().optional() }),
   z.object({ type: z.literal('session.updated'), session: SessionRecordSchema }),
   z.object({ type: z.literal('session.deleted'), sessionId: z.string() }),
   z.object({
@@ -174,6 +178,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     removedCount: z.number().int().nonnegative(),
   }),
   z.object({ type: z.literal('message.upserted'), message: MessageRecordSchema }),
+  z.object({ type: z.literal('session.noted'), note: SessionNoteSchema }),
   z.object({ type: z.literal('queue.enqueued'), item: QueuedMessageRecordSchema }),
   z.object({ type: z.literal('queue.edited'), sessionId: z.string(), itemId: z.string(), content: z.string() }),
   z.object({ type: z.literal('queue.deleted'), sessionId: z.string(), itemId: z.string() }),
@@ -235,6 +240,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     finishedAt: z.number().int(),
     output: ToolOutputInfoSchema.optional(),
   }),
+  /** A workflow the session started moved on. */
+  z.object({ type: z.literal('workflow.updated'), sessionId: z.string(), run: WorkflowRunViewSchema }),
   z.object({
     type: z.literal('turn.completed'),
     sessionId: z.string(),
@@ -317,6 +324,9 @@ export const SessionDetailSnapshotSchema = z.object({
   messages: z.array(MessageRecordSchema),
   queued: z.array(QueuedMessageRecordSchema),
   checkpoints: z.array(CheckpointRecordSchema),
+  /** The agents and workflow steps its messages started, and those they started; the newest with their work. */
+  agents: z.array(AgentRunRecordSchema).optional(),
+  notes: z.array(SessionNoteSchema).optional(),
 });
 export type SessionDetailSnapshot = z.infer<typeof SessionDetailSnapshotSchema>;
 
@@ -355,6 +365,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'session.updated':
     case 'session.deleted':
     case 'session.rewound':
+    case 'session.noted':
     case 'message.upserted':
       return 'session';
     case 'queue.enqueued':
@@ -364,6 +375,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
       return 'queue';
     case 'turn.tool_call':
     case 'turn.tool_result':
+    case 'workflow.updated':
       return 'tools';
     case 'turn.started':
     case 'turn.delta':

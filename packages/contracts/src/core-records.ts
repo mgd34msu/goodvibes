@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { SessionWorkspaceRootSchema } from './execution-schemas.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
+import { MessagePartSchema } from './transcript.ts';
 
 // ---------------------------------------------------------------------------
 // Core Enumerations
@@ -239,10 +240,34 @@ export const MessageRecordSchema = z.object({
   deliveryState: MessageDeliveryStateSchema,
   tools: z.array(ToolActivitySummarySchema).optional(),
   attachments: z.array(AttachmentRecordSchema).max(32).optional(),
+  /** The order its text, thinking, calls, agents and workflows came in. */
+  parts: z.array(MessagePartSchema).optional(),
+  /** What the turn used, and the model that wrote it. */
+  usage: TurnUsageSchema.optional(),
+  model: z.string().optional(),
+  /** Why the turn failed. */
+  error: z.string().optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });
 export type MessageRecord = z.infer<typeof MessageRecordSchema>;
+
+/** An agent, or a workflow step, that worked in a session of its own on behalf of another. */
+export const AgentRunRecordSchema = z.object({
+  sessionId: z.string().min(1),
+  title: z.string(),
+  /** What it was asked to do. */
+  task: z.string().optional(),
+  status: z.enum(['running', 'completed', 'failed', 'cancelled']),
+  /** With those of the agents it started. */
+  tools: z.number().int().nonnegative(),
+  costUsd: z.number().nonnegative().optional(),
+  startedAt: z.number().int(),
+  finishedAt: z.number().int().optional(),
+  /** Its work, when that was asked for. */
+  message: MessageRecordSchema.optional(),
+});
+export type AgentRunRecord = z.infer<typeof AgentRunRecordSchema>;
 
 export const QueuedMessageRecordSchema = z.object({
   id: z.string().min(1),

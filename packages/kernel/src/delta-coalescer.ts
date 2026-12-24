@@ -130,6 +130,19 @@ export class StreamingDeltaCoalescer {
       event.assistantMessageId,
       event.type,
     );
+    // Text and thinking keep the order they came in: what is waiting of the one goes out before the other.
+    const otherKey = makeSinkStreamKey(
+      resolvedSessionId,
+      event.turnId,
+      event.assistantMessageId,
+      event.type === 'turn.delta' ? 'turn.thinking_delta' : 'turn.delta',
+    );
+    if (this.pendingLive.has(otherKey)) this.flushLive(callbacks.hasLiveSubscribers, callbacks.emitLive);
+    // Stored rows are in the order each kind first came, so only going back to the first of the two needs a flush.
+    if (this.pendingDurable.has(otherKey) && this.pendingDurable.has(key)) {
+      const first = [...this.pendingDurable.keys()].find((k) => k === key || k === otherKey);
+      if (first === key) callbacks.onDurableFlushDue();
+    }
 
     const offset = this.deltaOffsets.get(key) ?? 0;
     if (this.deltaOffsets.size >= MAX_TRACKED_DELTA_STREAMS && !this.deltaOffsets.has(key)) {

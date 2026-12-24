@@ -1230,7 +1230,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const safePrompt = redactLocalText(req.prompt, daemon.secretValuesProvider());
     const child = daemon.engine.createSession({
       projectId: project.id,
-      ...(req.parentSessionId ? { parentSessionId: req.parentSessionId } : {}),
+      ...(req.parentSessionId ? { parentSessionId: req.parentSessionId, agent: true } : {}),
       title: safeTitle,
       driverId: effectiveDriver,
       ...(req.model ? { model: req.model } : {}),

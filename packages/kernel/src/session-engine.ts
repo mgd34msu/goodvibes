@@ -5,6 +5,8 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import {
   boundToolOutput,
   describeToolOutput,
+  MAX_SESSION_NOTE_CHARS,
+  movePartsForCleaning,
   permissionModeToAutonomyLevel,
   type ApprovalRecord,
   type ApprovalScope,
@@ -18,6 +20,7 @@ import {
   type ProjectRecord,
   type QueuedMessageRecord,
   type RiskClass,
+  type SessionNote,
   type SessionRecord,
   type ToolActivitySummary,
   type ToolOutput,
@@ -47,6 +50,7 @@ import {
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
 import type { EventSink, OutboxReplayClass, OutboxRow } from './event-sink.ts';
+import { cleanMessageParts } from './transcript-projection.ts';
 
 /**
  * Clean module-load AsyncLocalStorage snapshot used to detach global outbox draining
@@ -675,6 +679,8 @@ export class SessionEngine {
     readonly model?: string | undefined;
     readonly worktreePath?: string | undefined;
     readonly branchName?: string | undefined;
+    /** A reply of the parent session starts it, as an agent. */
+    readonly agent?: boolean | undefined;
   }): SessionRecord {
     const now = Date.now();
     const driverId = input.driverId ?? this.sink.getSetting<DriverId>('drivers.default', 'native');
@@ -697,7 +703,7 @@ export class SessionEngine {
       createdAt: now,
       updatedAt: now,
     };
-    this.sink.commit([{ event: { type: 'session.created', session }, sessionId: session.id }]);
+    this.sink.commit([{ event: { type: 'session.created', session, ...(input.agent ? { agent: true } : {}) }, sessionId: session.id }]);
     return session;
   }
 
@@ -1069,10 +1075,11 @@ export class SessionEngine {
       ? redactLocalText(`${msg.thinking ?? ''}${thinkingTail}`, extraSecrets)
       : undefined;
     this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId, false, redacted);
+    const cur = this.sink.getMessage(assistantMessageId) ?? msg;
     this.sink.commit([{
       event: {
         type: 'message.upserted',
-        message: { ...msg, content: mergedContent, ...(mergedThinking !== undefined ? { thinking: mergedThinking } : {}), updatedAt: Date.now() },
+        message: { ...cur, content: mergedContent, ...(mergedThinking !== undefined ? { thinking: mergedThinking } : {}), updatedAt: Date.now() },
       },
       sessionId,
     }]);
@@ -1258,6 +1265,71 @@ export class SessionEngine {
     }
   }
 
+  /**
+   * Keep a call made without a model, such as a workflow's tool step, as a reply that holds only
+   * that call. Returns how to say how it went.
+   */
+  startLoneToolCall(
+    sessionId: string,
+    turnId: string,
+    call: Pick<ToolActivitySummary, 'callId' | 'toolName' | 'label' | 'detail'>,
+  ): (status: 'done' | 'error' | 'cancelled', result: { readonly detail?: string | undefined; readonly error?: string | undefined; readonly output?: ToolOutput | undefined }) => void {
+    const id = randomUUID();
+    const clean = (text: string): string => redactLocalText(text, this.secretValuesProvider?.());
+    const startedAt = Date.now();
+    this.sink.commit([
+      {
+        event: {
+          type: 'message.upserted',
+          message: {
+            id, sessionId, turnId, role: 'assistant', content: '', deliveryState: 'streaming', tools: [], parts: [], createdAt: startedAt, updatedAt: startedAt,
+          },
+        },
+        sessionId,
+      },
+      {
+        event: {
+          type: 'turn.tool_call',
+          sessionId,
+          turnId,
+          tool: {
+            callId: call.callId,
+            toolName: call.toolName,
+            status: 'running',
+            label: clean(call.label),
+            ...(call.detail !== undefined ? { detail: clean(call.detail) } : {}),
+            startedAt,
+          },
+        },
+        sessionId,
+      },
+    ]);
+    return (status, result) => {
+      if (this.disposed || this.sink.isClosed()) return;
+      const finishedAt = Date.now();
+      const kept = result.output?.text ? boundToolOutput(redactToolOutput(result.output, this.secretValuesProvider?.())) : undefined;
+      this.sink.commit([{
+        event: {
+          type: 'turn.tool_result',
+          sessionId,
+          turnId,
+          callId: call.callId,
+          status,
+          ...(result.detail !== undefined ? { detail: clean(result.detail) } : {}),
+          ...(result.error !== undefined ? { error: clean(result.error) } : {}),
+          finishedAt,
+          ...(kept ? { output: describeToolOutput(kept) } : {}),
+        },
+        sessionId,
+        ...(kept ? { toolOutput: kept.text } : {}),
+      }]);
+      const message = this.sink.getMessage(id);
+      if (!message) return;
+      const deliveryState = status === 'done' ? 'sent' : status === 'error' ? 'failed' : 'cancelled';
+      this.sink.commit([{ event: { type: 'message.upserted', message: { ...message, deliveryState, updatedAt: finishedAt } }, sessionId }]);
+    };
+  }
+
   private scrubPersistedStreamArtifacts(
     sessionId: string,
     turnId: string,
@@ -1275,6 +1347,9 @@ export class SessionEngine {
     if (row) {
       const safeContent = redactLocalText(row.content, extraSecrets);
       const safeThinking = row.thinking ? redactLocalText(row.thinking, extraSecrets) : row.thinking;
+      if (safeContent !== row.content || safeThinking !== row.thinking) {
+        cleanMessageParts(this.sink.db, assistantMessageId, (text) => redactLocalText(text, extraSecrets));
+      }
       if (safeContent !== row.content) {
         contentScrubbed = true;
         this.sink.db.query('UPDATE messages SET content = ? WHERE id = ?').run(safeContent, assistantMessageId);
@@ -2152,6 +2227,7 @@ export class SessionEngine {
         ...(remappedParentId ? { parentId: remappedParentId } : {}),
         content: redactLocalText(m.content, extraSecrets),
         ...(m.thinking !== undefined ? { thinking: redactLocalText(m.thinking, extraSecrets) } : {}),
+        ...(m.parts ? { parts: [...movePartsForCleaning(m.parts, m.content, m.thinking ?? '', (text) => redactLocalText(text, extraSecrets))] } : {}),
         deliveryState: m.deliveryState === 'streaming' ? 'cancelled' : m.deliveryState,
       });
     }
@@ -2164,6 +2240,7 @@ export class SessionEngine {
       if (forkedResult.activeLeafId) forkEvents.push({ event: { type: 'session.updated', session: forkedResult }, sessionId: forked.id });
       this.sink.commit(forkEvents);
       this.sink.copyToolOutputs(sourceSessionId, forked.id);
+      this.sink.copyNotes(sourceSessionId, forked.id, idMap);
     }
     // Propagate untrusted-content exposure, retained taint ledger, AND security sessionOverrides (including monotonic turnInputParty pin & permissionMode)
     const srcOverrides = this.getSessionOverrides(sourceSessionId);
@@ -2171,6 +2248,18 @@ export class SessionEngine {
     this.policy.exposure.inherit(sourceSessionId, forked.id);
     this.policy.taintLedger.inherit(sourceSessionId, forked.id);
     return forkedResult;
+  }
+
+  /** Keep text the app showed in a session, without the secrets in it. */
+  addNote(note: { readonly sessionId: string; readonly id: string; readonly text: string; readonly tone: SessionNote['tone'] }): void {
+    const text = redactTextPreservingLines(note.text, this.secretValuesProvider?.());
+    const left = text.length - MAX_SESSION_NOTE_CHARS;
+    this.sink.addNote({
+      sessionId: note.sessionId,
+      id: note.id,
+      tone: note.tone,
+      text: left > 0 ? `${text.slice(0, MAX_SESSION_NOTE_CHARS)}\n… ${left.toLocaleString('en-US')} characters not kept …` : text,
+    });
   }
 
   recordCheckpoint(checkpoint: CheckpointRecord): void {

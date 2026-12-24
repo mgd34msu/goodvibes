@@ -27,6 +27,7 @@ import {
   type RawCheckpointRowWithGroup,
   type RawMessageRowWithTree,
 } from './session-tree-and-durable.ts';
+import { withTranscript } from './transcript.ts';
 import {
   readArchivedThroughSeqFromDb,
   readCurrentSeqFromDb,
@@ -494,13 +495,9 @@ function executeSessionDetail(
       [sessionId],
     ).map(rowToCheckpointWithGroup);
 
-    return {
-      cursor,
-      session,
-      messages,
-      queued,
-      checkpoints,
-    };
+    checkDeadline(deadline, 'getSessionDetail', timeoutMs);
+
+    return withTranscript(db, { cursor, session, messages, queued, checkpoints });
   });
 }
 

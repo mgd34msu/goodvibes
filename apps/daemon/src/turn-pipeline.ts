@@ -623,7 +623,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         });
         const child = engine.createSession({
           projectId,
-          ...(req.parentSessionId ? { parentSessionId: req.parentSessionId } : {}),
+          ...(req.parentSessionId ? { parentSessionId: req.parentSessionId, agent: true } : {}),
           title: safeChildTitle,
           ...(parsedDriver?.data ? { driverId: parsedDriver.data } : {}),
           ...(req.model ? { model: req.model } : {}),
@@ -2600,6 +2600,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       source: 'workflow',
     });
     const sess = engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}` });
+    context?.onSession?.(sess.id);
     // Prevent workflow-generated turns from re-triggering `mod-triggers` in a loop
     markTriggerOrigin(sess.id);
     const stepLineage = {
@@ -2724,6 +2725,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       source: 'workflow-tool',
     });
     const sess = engine.createSession({ projectId: project.id, title: `Workflow tool: ${step.name}` });
+    context.onSession?.(sess.id);
     markTriggerOrigin(sess.id);
     const toolLineage = {
       ...(context.callerSessionId ? { callerSessionId: context.callerSessionId } : {}),
@@ -2760,10 +2762,18 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const wfTaintSpec = extractOutgoingTaintSpecForTool(tool.name, parsedInputObj);
     const wfOwnerEmail = live.ownerProfileStore?.get()?.email?.trim();
     const wfGateParty = effectiveGateTurnInputParty(sess.id);
+    const callId = `wftool_${Date.now().toString(36)}`;
+    const turnId = `wf_${context.runId}_${step.id}`;
+    const settleCall = engine.startLoneToolCall(sess.id, turnId, {
+      callId,
+      toolName: tool.name,
+      label: desc.label,
+      ...(desc.detail !== undefined ? { detail: desc.detail } : {}),
+    });
     const gate = await engine.gateToolAction({
       sessionId: sess.id,
-      turnId: `wf_${context.runId}_${step.id}`,
-      callId: `wftool_${Date.now().toString(36)}`,
+      turnId,
+      callId,
       workspaceRoot: project.path,
       toolName: tool.name,
       riskClass: wfRiskClass,
@@ -2782,8 +2792,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       canIsolateNetwork: hasOsContainment(),
       autonomous: isAutonomousSession(sess.id),
       signal: combinedSignal,
+    }).catch((err: unknown) => {
+      settleCall(combinedSignal.aborted ? 'cancelled' : 'error', { error: err instanceof Error ? err.message : String(err) });
+      throw err;
     });
     if (!gate.allowed) {
+      settleCall(combinedSignal.aborted ? 'cancelled' : 'error', { error: gate.reason ?? 'denied' });
       snapshotWorkflowRunExposure(context.runId, sess.id, toolLineage);
       throw new Error(`Workflow tool "${tool.name}" blocked by policy: ${gate.reason ?? 'denied'}`);
     }
@@ -2809,6 +2823,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       snapshotWorkflowRunExposure(context.runId, sess.id, toolLineage);
       const wfToolEndMs = Date.now();
       const safeErrMsg = redactLocalText(execErr instanceof Error ? execErr.message : String(execErr), secretVals);
+      settleCall(combinedSignal.aborted ? 'cancelled' : 'error', { error: safeErrMsg });
       await live.hooksEngine?.dispatchAsync('post-tool', tool.name, {
         cwd: project.path,
         sessionId: sess.id,
@@ -2859,6 +2874,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       throw new Error(safeErrMsg);
     }
     const wfToolEndMs = Date.now();
+    settleCall(combinedSignal.aborted ? 'cancelled' : result.ok ? 'done' : 'error', {
+      detail: result.summary ?? desc.detail,
+      ...(result.error ? { error: result.error } : {}),
+      output: result.shown ?? { kind: 'text', text: result.output },
+    });
     snapshotWorkflowRunExposure(context.runId, sess.id, toolLineage);
     const safeWfPostSummary = redactLocalText(result.summary ?? desc.detail ?? desc.label, secretVals);
     await live.hooksEngine?.dispatchAsync('post-tool', tool.name, {

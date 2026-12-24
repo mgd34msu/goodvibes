@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, unrefTimer, type WorkflowRunView } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_WORKFLOWS_MIGRATIONS } from './migrations.ts';
 import { MOD_WORKFLOWS_OWNED_TABLES, publishWorkflowRunEvent } from './events.ts';
@@ -261,6 +261,8 @@ export interface WorkflowStepRunContext {
   readonly inputs?: Readonly<Record<string, string>> | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly timeoutMs?: number | undefined;
+  /** Tell which session the step's work happens in, before it starts. */
+  readonly onSession?: ((sessionId: string) => void) | undefined;
 }
 
 export type WorkflowStepRunner = (
@@ -300,6 +302,7 @@ const MAX_RETAINED_RUNS = 500;
 const MAX_RETRY_ATTEMPTS = 5;
 const MAX_RETRY_BACKOFF_MS = 30_000;
 const MAX_WORKFLOW_PROMPT_CHARS = 262_144;
+const MAX_REPORTED_ERROR_CHARS = 2_000;
 
 export const WorkflowStepSchema = z.object({
   id: z.string().trim().min(1),
@@ -332,6 +335,25 @@ function normalizeWorkflowFilePath(raw: string): string {
   if (!trimmed) return '';
   const normalized = posix.normalize(trimmed.replace(/\\/g, '/')).replace(/^\.\//, '');
   return normalized === '.' ? '' : normalized;
+}
+
+/** What each step waits for: its dependencies, the step its condition looks at, and the last step before it that writes the same file. */
+function effectiveDependencies(ordered: readonly WorkflowStepDef[]): Map<string, Set<string>> {
+  const effDeps = new Map<string, Set<string>>();
+  const lastWriterByFile = new Map<string, string>();
+  for (const step of ordered) {
+    const deps = new Set<string>(step.dependsOn ?? []);
+    if (step.when) deps.add(step.when.stepId);
+    for (const file of step.files ?? []) {
+      const norm = normalizeWorkflowFilePath(file);
+      if (!norm) continue;
+      const prev = lastWriterByFile.get(norm);
+      if (prev && prev !== step.id) deps.add(prev);
+      lastWriterByFile.set(norm, step.id);
+    }
+    effDeps.set(step.id, deps);
+  }
+  return effDeps;
 }
 
 function interpolateWorkflowPrompt(
@@ -436,6 +458,11 @@ export class WorkflowEngine {
   private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   private readonly resolveParentRunId?: ((sessionId: string) => string | undefined) | undefined;
   private disposed = false;
+  /** The sessions the steps of each unfinished run work in. */
+  private readonly stepSessions = new Map<string, Map<string, string>>();
+  private readonly unreported = new Map<string, () => WorkflowRunRecord>();
+  /** Called with a run a session started whenever it moves on. */
+  onRunChanged: ((callerSessionId: string, run: WorkflowRunView) => void) | undefined;
 
   constructor(db?: Database, options?: WorkflowEngineOptions) {
     this.db = db;
@@ -1014,7 +1041,62 @@ export class WorkflowEngine {
     this.dispose();
   }
 
+  /** Report a run once for all the steps that change at the same moment. */
+  private reportSoon(runId: string, record: () => WorkflowRunRecord): void {
+    if (!this.onRunChanged) return;
+    if (this.unreported.size === 0) {
+      queueMicrotask(() => {
+        for (const latest of [...this.unreported.values()]) this.report(latest());
+      });
+    }
+    this.unreported.set(runId, record);
+  }
+
+  private report(record: WorkflowRunRecord): void {
+    this.unreported.delete(record.runId);
+    const sessions = this.stepSessions.get(record.runId);
+    const over = isTerminalWorkflowRunStatus(record.status);
+    if (over) this.stepSessions.delete(record.runId);
+    if (this.disposed || !this.onRunChanged || !record.callerSessionId) return;
+    const def = this.runDefinitions.get(record.runId) ?? this.resolveRunDefinitionBestEffort(record.runId, record.workflowId);
+    if (!def) return;
+    const results = new Map(record.results.map((r) => [r.stepId, r]));
+    const ordered = sortWorkflowSteps(def.steps);
+    const waitsFor = effectiveDependencies(ordered);
+    const run: WorkflowRunView = {
+      runId: record.runId,
+      name: def.name,
+      status: record.status,
+      startedAt: record.startedAt,
+      ...(over ? { finishedAt: record.finishedAt } : {}),
+      steps: ordered.map((step) => {
+        const result = results.get(step.id);
+        const sessionId = sessions?.get(step.id);
+        const { approval } = result ?? {};
+        return {
+          id: step.id,
+          name: step.name,
+          kind: step.kind ?? 'prompt',
+          dependsOn: [...waitsFor.get(step.id)!],
+          status: result?.status ?? 'pending',
+          attempts: result?.attempts ?? 0,
+          ...(result?.startedAt !== undefined ? { startedAt: result.startedAt } : {}),
+          ...(result?.finishedAt !== undefined ? { finishedAt: result.finishedAt } : {}),
+          ...(result?.error ? { error: result.error.slice(0, MAX_REPORTED_ERROR_CHARS) } : {}),
+          ...(approval ? { answer: approval.choice ?? (approval.decision === 'approve' ? 'approved' : 'rejected') } : {}),
+          ...(sessionId ? { sessionId } : {}),
+        };
+      }),
+    };
+    try {
+      this.onRunChanged(record.callerSessionId, this.redactObj(run));
+    } catch {
+      // The run goes on whether or not anyone could be told.
+    }
+  }
+
   private upsertInMemoryRun(record: WorkflowRunRecord): void {
+    this.report(record);
     const idx = this.runs.findIndex((r) => r.runId === record.runId);
     if (idx >= 0) {
       this.runs[idx] = record;
@@ -1409,21 +1491,7 @@ export class WorkflowEngine {
     opts?: WorkflowRunOptions,
     executionFrame?: WorkflowExecutionFrame,
   ): Promise<WorkflowRunRecord> {
-    // Build effective dependency graph including `when.stepId` and non-cyclic file-conflict serialization
-    const effDeps = new Map<string, Set<string>>();
-    const lastWriterByFile = new Map<string, string>();
-    for (const step of ordered) {
-      const deps = new Set<string>(step.dependsOn ?? []);
-      if (step.when) deps.add(step.when.stepId);
-      for (const file of step.files ?? []) {
-        const norm = normalizeWorkflowFilePath(file);
-        if (!norm) continue;
-        const prev = lastWriterByFile.get(norm);
-        if (prev && prev !== step.id) deps.add(prev);
-        lastWriterByFile.set(norm, step.id);
-      }
-      effDeps.set(step.id, deps);
-    }
+    const effDeps = effectiveDependencies(ordered);
 
     const controller = new AbortController();
     const onExternalAbort = (): void => controller.abort(opts?.signal?.reason ?? new Error('Workflow aborted'));
@@ -1522,10 +1590,20 @@ export class WorkflowEngine {
       }
     }
 
+    const progress = (): WorkflowRunRecord => ({
+      runId,
+      workflowId: def.id,
+      ...(effectiveCallerSessionId !== undefined ? { callerSessionId: effectiveCallerSessionId } : {}),
+      status: 'running',
+      startedAt,
+      finishedAt: startedAt,
+      results: ordered.map((s) => stepState.get(s.id)!),
+    });
     const finishStep = (res: WorkflowStepResult, pendingApproval?: WorkflowPendingApproval): void => {
       if (this.disposed) return;
       stepState.set(res.stepId, res);
       this.persistStepState(runId, res, pendingApproval);
+      this.reportSoon(runId, progress);
     };
 
     const launchStep = (step: WorkflowStepDef): void => {
@@ -1568,6 +1646,11 @@ export class WorkflowEngine {
               ...(safeInputs ? { inputs: safeInputs } : {}),
               signal: controller.signal,
               ...(effectiveStep.timeoutMs !== undefined ? { timeoutMs: effectiveStep.timeoutMs } : {}),
+              onSession: (sessionId) => {
+                const sessions = this.stepSessions.get(runId) ?? new Map<string, string>();
+                this.stepSessions.set(runId, sessions.set(step.id, sessionId));
+                this.report(progress());
+              },
             };
             const localExecute = async (): Promise<string> => {
               if (kind === 'tool') {
@@ -2262,6 +2345,8 @@ export class WorkflowEngine {
         // Ignore DB error if closed during teardown
       }
     }
+    const failed = this.getRunDetail(runId);
+    if (failed?.status === 'failed') this.report(failed);
     const existingIdx = this.runs.findIndex((r) => r.runId === runId);
     if (existingIdx >= 0) {
       const existing = this.runs[existingIdx]!;
@@ -2374,6 +2459,7 @@ export function createWorkflowsModule(
         }
         return eng;
       };
+      eng.onRunChanged = (sessionId, run) => ctx.publishEvent?.({ type: 'workflow.updated', sessionId, run }, sessionId);
       options?.onReady?.(eng);
       if (options?.autoResumeInterrupted) {
         void eng.resumeInterruptedRuns(defaultRunner, { toolRunner: options.toolRunner }).catch(() => {});

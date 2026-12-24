@@ -1,22 +1,29 @@
-import type {
-  ApprovalRecord,
-  AutonomyLevel,
-  CheckpointRecord,
-  DriverId,
-  DriverStatusRecord,
-  EventEnvelope,
-  FleetNodeRecord,
-  MessageRecord,
-  OneUseSecretPromptRecord,
-  PermissionMode,
-  PreviewTargetRecord,
-  ProjectRecord,
-  QueuedMessageRecord,
-  SessionDetailSnapshot,
-  SessionEvent,
-  SessionRecord,
-  ShellSnapshot,
-  TurnUsage,
+import {
+  addTextPart,
+  addThinkingPart,
+  putPart,
+  settleParts,
+  type AgentRunRecord,
+  type ApprovalRecord,
+  type AutonomyLevel,
+  type CheckpointRecord,
+  type DriverId,
+  type DriverStatusRecord,
+  type EventEnvelope,
+  type FleetNodeRecord,
+  type MessagePart,
+  type MessageRecord,
+  type OneUseSecretPromptRecord,
+  type PermissionMode,
+  type PreviewTargetRecord,
+  type ProjectRecord,
+  type QueuedMessageRecord,
+  type SessionDetailSnapshot,
+  type SessionEvent,
+  type SessionNote,
+  type SessionRecord,
+  type ShellSnapshot,
+  type TurnUsage,
 } from '@goodvibes/contracts';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
 
@@ -67,6 +74,9 @@ export interface ClientRuntimeState {
   readonly ptyTotalLenById: Readonly<Record<string, number>>;
   readonly thinkingByMessage: Readonly<Record<string, string>>;
   readonly lastUsageBySession: Readonly<Record<string, TurnUsage>>;
+  /** The agents and workflow steps each opened session's replies started, as they were when it was opened. */
+  readonly agentRunsBySession?: Readonly<Record<string, readonly AgentRunRecord[]>> | undefined;
+  readonly notesBySession?: Readonly<Record<string, readonly SessionNote[]>> | undefined;
   readonly suspendedBySession?: Readonly<Record<string, SessionSuspensionSummary>> | undefined;
   readonly lastSignalBySession?: Readonly<Record<string, SessionSignalSummary>> | undefined;
   readonly rewindBySession?: Readonly<Record<string, SessionRewindWatermark>> | undefined;
@@ -455,8 +465,10 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
         mergedTools = combined;
       }
       if (keepContent !== m.content || keepThinking !== m.thinking || mergedTools !== m.tools) {
+        const parts = (existing?.parts?.length ?? 0) > (m.parts?.length ?? 0) ? existing?.parts : m.parts;
         return {
           ...m,
+          ...(parts ? { parts } : {}),
           content: keepContent,
           ...(keepThinking !== undefined ? { thinking: keepThinking } : {}),
           ...(mergedTools !== undefined ? { tools: mergedTools } : {}),
@@ -527,7 +539,9 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
   return {
     ...baseState,
     sessions: nextSessions,
-    messagesBySession: setOwnRecordEntry(state.messagesBySession, sid, mergedMessages),
+    messagesBySession: setOwnRecordEntry(withRunningAgents(state.messagesBySession, detail.agents), sid, mergedMessages),
+    agentRunsBySession: setOwnRecordEntry(state.agentRunsBySession ?? {}, sid, detail.agents ?? []),
+    notesBySession: setOwnRecordEntry(state.notesBySession ?? {}, sid, detail.notes ?? []),
     queuedBySession: isStaleSnapshot && hasOwn(state.queuedBySession, sid)
       ? state.queuedBySession
       : setOwnRecordEntry(state.queuedBySession, sid, detail.queued),
@@ -538,6 +552,47 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     lastUsageBySession,
     ...(nextMessageCursorById ? { messageCursorById: nextMessageCursorById } : {}),
     ...resyncPatch,
+  };
+}
+
+/** An agent that is still working goes on from its reply so far. */
+function withRunningAgents(
+  messages: ClientRuntimeState['messagesBySession'],
+  agents: readonly AgentRunRecord[] | undefined,
+): ClientRuntimeState['messagesBySession'] {
+  let next = messages;
+  for (const { sessionId, status, message } of agents ?? []) {
+    if (status === 'running' && message && !getOwn(next, sessionId)?.some((m) => m.id === message.id)) {
+      next = setOwnRecordEntry(next, sessionId, [...(getOwn(next, sessionId) ?? []), message]);
+    }
+  }
+  return next;
+}
+
+/** Change the parts of a message that has them. */
+function withParts(message: MessageRecord, change: (parts: readonly MessagePart[]) => readonly MessagePart[]): MessageRecord {
+  if (!message.parts) return message;
+  const parts = change(message.parts);
+  return parts === message.parts ? message : { ...message, parts: [...parts] };
+}
+
+/** Add something a session just started, or how it goes, to the reply it belongs to: the one being written, or else its last. */
+function putInReply(state: ClientRuntimeState, sessionId: string, part: MessagePart, now: number): ClientRuntimeState {
+  const messages = getOwn(state.messagesBySession, sessionId);
+  if (!messages) return state;
+  const holds = (m: MessageRecord): boolean =>
+    part.kind === 'workflow' && Boolean(m.parts?.some((p) => p.kind === 'workflow' && p.run.runId === part.run.runId));
+  const reply = messages.find(holds)
+    ?? messages.findLast((m) => m.role === 'assistant' && m.deliveryState === 'streaming')
+    ?? messages.findLast((m) => m.role === 'assistant');
+  if (!reply) return state;
+  return {
+    ...state,
+    messagesBySession: setOwnRecordEntry(
+      state.messagesBySession,
+      sessionId,
+      messages.map((m) => (m === reply ? withParts(m, (parts) => putPart(parts, part, now)) : m)),
+    ),
   };
 }
 
@@ -553,7 +608,14 @@ function upsertMessage(list: readonly MessageRecord[], item: MessageRecord): Mes
   const idx = list.findIndex((x) => x.id === item.id);
   if (idx === -1) return [...list, item];
   const copy = [...list];
-  copy[idx] = item;
+  const { parts, usage, model, error } = list[idx]!;
+  copy[idx] = {
+    ...(parts ? { parts } : {}),
+    ...(usage ? { usage } : {}),
+    ...(model ? { model } : {}),
+    ...(error ? { error } : {}),
+    ...item,
+  };
   return copy;
 }
 
@@ -608,6 +670,11 @@ export function applySessionEvent(
     case 'project.deleted':
       return { ...state, projects: state.projects.filter((p) => p.id !== ev.projectId) };
     case 'session.created': {
+      if (ev.agent && ev.session.parentSessionId) {
+        const { agent: _agent, ...created } = ev;
+        const part: MessagePart = { kind: 'agent', sessionId: ev.session.id };
+        return putInReply(applySessionEvent(state, created, isEphemeral, eventSeq, eventTs, options), ev.session.parentSessionId, part, effectiveTs);
+      }
       if (hasOwn(state.deletedAtCursorBySession, ev.session.id)) {
         const restDeleted = deleteOwnRecordEntry(state.deletedAtCursorBySession!, ev.session.id);
         const { deletedAtCursorBySession: _prevDel, ...baseState } = state;
@@ -686,6 +753,8 @@ export function applySessionEvent(
         queuedBySession: restQueued,
         checkpointsBySession: restCheckpoints,
         lastUsageBySession: restUsage,
+        ...(state.agentRunsBySession ? { agentRunsBySession: deleteOwnRecordEntry(state.agentRunsBySession, ev.sessionId) } : {}),
+        ...(state.notesBySession ? { notesBySession: deleteOwnRecordEntry(state.notesBySession, ev.sessionId) } : {}),
         thinkingByMessage: nextThinking,
         ...(nextSuspendedBySession ? { suspendedBySession: nextSuspendedBySession } : {}),
         ...(nextLastSignalBySession ? { lastSignalBySession: nextLastSignalBySession } : {}),
@@ -759,6 +828,8 @@ export function applySessionEvent(
       }
 
       const resyncPatch = removeResyncSessionId(state, ev.sessionId);
+      const notes = getOwn(state.notesBySession, ev.sessionId);
+      const keptIds = new Set(getOwn(nextMessagesBySession, ev.sessionId)?.map((m) => m.id));
       const {
         messageCursorById: _prevMsgCursors,
         needsResync: _prevNeedsResync,
@@ -767,12 +838,26 @@ export function applySessionEvent(
       } = state;
       return {
         ...baseState,
+        ...(notes ? {
+          notesBySession: setOwnRecordEntry(
+            state.notesBySession ?? {},
+            ev.sessionId,
+            notes.filter((n) => (n.afterMessageId ? keptIds.has(n.afterMessageId) : !ev.clearAll)),
+          ),
+        } : {}),
         messagesBySession: nextMessagesBySession,
         thinkingByMessage: nextThinking,
         rewindBySession: setOwnRecordEntry(state.rewindBySession, ev.sessionId, nextWatermark),
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
         ...resyncPatch,
       };
+    }
+    case 'workflow.updated':
+      return putInReply(state, ev.sessionId, { kind: 'workflow', run: ev.run }, effectiveTs);
+    case 'session.noted': {
+      const notes = getOwn(state.notesBySession, ev.note.sessionId) ?? [];
+      if (notes.some((n) => n.id === ev.note.id)) return state;
+      return { ...state, notesBySession: setOwnRecordEntry(state.notesBySession ?? {}, ev.note.sessionId, [...notes, ev.note]) };
     }
     case 'message.upserted': {
       const prev = getOwn(state.messagesBySession, ev.message.sessionId) ?? [];
@@ -819,7 +904,8 @@ export function applySessionEvent(
       };
     }
     case 'turn.started': {
-      const prev = getOwn(state.messagesBySession, ev.sessionId) ?? [];
+      const prev = (getOwn(state.messagesBySession, ev.sessionId) ?? []).filter((m) => m.id !== ev.assistantMessageId);
+      const model = state.sessions.find((s) => s.id === ev.sessionId)?.model;
       const placeholder: MessageRecord = {
         id: ev.assistantMessageId,
         sessionId: ev.sessionId,
@@ -829,6 +915,8 @@ export function applySessionEvent(
         driverId: ev.driverId,
         deliveryState: 'streaming',
         tools: [],
+        parts: [],
+        ...(model ? { model } : {}),
         createdAt: effectiveTs,
         updatedAt: effectiveTs,
       };
@@ -851,9 +939,10 @@ export function applySessionEvent(
       const updated = prev.map((m) => {
         if (m.id === ev.assistantMessageId && m.deliveryState === 'streaming') {
           changed = true;
+          const content = mergeDeltaText(m.content, ev.delta, ev.offset, isEphemeral);
           return {
-            ...m,
-            content: mergeDeltaText(m.content, ev.delta, ev.offset, isEphemeral),
+            ...withParts(m, (parts) => addTextPart(parts, m.content.length, content.slice(m.content.length), effectiveTs)),
+            content,
             deliveryState: 'streaming' as const,
             updatedAt: Math.max(m.updatedAt, effectiveTs),
           };
@@ -874,19 +963,21 @@ export function applySessionEvent(
       if (!sessionKnown && (state.sessions.length > 0 || (state.cursor > 0 && !hasMessagesForSession))) {
         return state;
       }
-      const existingMsg = (getOwn(state.messagesBySession, ev.sessionId) ?? []).find((m) => m.id === ev.assistantMessageId);
+      const messages = getOwn(state.messagesBySession, ev.sessionId) ?? [];
+      const existingMsg = messages.find((m) => m.id === ev.assistantMessageId);
       if (existingMsg && existingMsg.deliveryState !== 'streaming') {
         return state;
       }
-      const prev = getOwn(state.thinkingByMessage, ev.assistantMessageId) ?? '';
+      const prev = getOwn(state.thinkingByMessage, ev.assistantMessageId) ?? existingMsg?.thinking ?? '';
+      const thinking = mergeDeltaText(prev, ev.delta, ev.offset, isEphemeral);
+      const nextMsg = existingMsg && withParts(existingMsg, (parts) => addThinkingPart(parts, prev.length, thinking.slice(prev.length), effectiveTs));
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
       return {
         ...state,
-        thinkingByMessage: setOwnRecordEntry(
-          state.thinkingByMessage,
-          ev.assistantMessageId,
-          mergeDeltaText(prev, ev.delta, ev.offset, isEphemeral),
-        ),
+        ...(nextMsg && nextMsg !== existingMsg
+          ? { messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, messages.map((m) => (m === existingMsg ? nextMsg : m))) }
+          : {}),
+        thinkingByMessage: setOwnRecordEntry(state.thinkingByMessage, ev.assistantMessageId, thinking),
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
       };
     }
@@ -933,8 +1024,15 @@ export function applySessionEvent(
       if (!sessionKnown && (state.sessions.length > 0 || (state.cursor > 0 && !hasMessagesForSession))) {
         return state;
       }
+      const messages = getOwn(state.messagesBySession, ev.sessionId);
       return {
         ...state,
+        ...(messages ? {
+          messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, messages.map((m) => (
+            m.role === 'assistant' && m.turnId === ev.turnId
+              ? { ...m, usage: ev.usage, ...(ev.usage.model ? { model: ev.usage.model } : {}) }
+              : m))),
+        } : {}),
         lastUsageBySession: setOwnRecordEntry(state.lastUsageBySession, ev.sessionId, ev.usage),
       };
     }
@@ -946,7 +1044,7 @@ export function applySessionEvent(
         if (m.turnId !== ev.turnId || m.role !== 'assistant') return m;
         touchedIds.push(m.id);
         const tools = [...(m.tools ?? []).filter((t) => t.callId !== ev.tool.callId), ev.tool];
-        return { ...m, tools, updatedAt: Math.max(m.updatedAt, effectiveTs) };
+        return { ...withParts(m, (parts) => putPart(parts, { kind: 'tool', callId: ev.tool.callId }, effectiveTs)), tools, updatedAt: Math.max(m.updatedAt, effectiveTs) };
       });
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, touchedIds, eventSeq);
       return {
@@ -991,7 +1089,7 @@ export function applySessionEvent(
             ev.sessionId,
             prev.map((m) =>
               m.id === ev.assistantMessageId
-                ? { ...m, content: ev.content, deliveryState: 'sent' as const, updatedAt: Math.max(m.updatedAt, effectiveTs) }
+                ? { ...withParts(m, (parts) => settleParts(parts, m.content, ev.content, effectiveTs)), content: ev.content, deliveryState: 'sent' as const, updatedAt: Math.max(m.updatedAt, effectiveTs) }
                 : m,
             ),
           )
@@ -1025,7 +1123,7 @@ export function applySessionEvent(
             ev.sessionId,
             prev.map((m) =>
               m.id === ev.assistantMessageId
-                ? { ...m, content: ev.partialContent, deliveryState: 'cancelled' as const, updatedAt: Math.max(m.updatedAt, effectiveTs) }
+                ? { ...withParts(m, (parts) => settleParts(parts, m.content, ev.partialContent, effectiveTs)), content: ev.partialContent, deliveryState: 'cancelled' as const, updatedAt: Math.max(m.updatedAt, effectiveTs) }
                 : m,
             ),
           )
@@ -1060,7 +1158,8 @@ export function applySessionEvent(
             prev.map((m) =>
               m.id === ev.assistantMessageId
                 ? {
-                    ...m,
+                    ...withParts(m, (parts) => settleParts(parts, m.content, undefined, effectiveTs)),
+                    error: ev.error,
                     content: m.content
                       ? (m.content.includes(ev.error) ? m.content : `${m.content}\n\n> **Error:** ${ev.error}`)
                       : `Error: ${ev.error}`,

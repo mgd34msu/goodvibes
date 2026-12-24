@@ -841,6 +841,27 @@ function applyCoreV7ToolOutputs(db: Database): void {
   db.exec(CORE_V7_TOOL_OUTPUTS_DDL);
 }
 
+/** What was shown between messages. How each reply went is kept with the reply. */
+const CORE_V8_TRANSCRIPT_DDL = `
+  CREATE TABLE IF NOT EXISTS session_notes (
+    session_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    after_message_id TEXT,
+    tone TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, id)
+  );
+`;
+
+function applyCoreV8Transcript(db: Database): void {
+  db.exec(CORE_V8_TRANSCRIPT_DDL);
+  ensureColumn(db, 'messages', 'parts_json', 'TEXT');
+  ensureColumn(db, 'messages', 'usage_json', 'TEXT');
+  ensureColumn(db, 'messages', 'model', 'TEXT');
+  ensureColumn(db, 'messages', 'error', 'TEXT');
+}
+
 export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -883,5 +904,11 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'core_v4_tool_outputs',
     checksumSource: CORE_V7_TOOL_OUTPUTS_DDL,
     up: applyCoreV7ToolOutputs,
+  },
+  {
+    version: 8,
+    name: 'core_v4_transcript',
+    checksumSource: `${CORE_V8_TRANSCRIPT_DDL}\n-- additive-v8:messages(parts_json,usage_json,model,error)`,
+    up: applyCoreV8Transcript,
   },
 ];

@@ -1,0 +1,133 @@
+import type { Database } from 'bun:sqlite';
+import {
+  partsOf,
+  type AgentRunRecord,
+  type MessageRecord,
+  type SessionDetailSnapshot,
+  type SessionNote,
+} from '@goodvibes/contracts';
+import { rowToMessageWithTree, type RawMessageRowWithTree } from './session-tree-and-durable.ts';
+
+/** Reads back what a session looked like: the agents and workflow steps its replies started, and the text shown between messages. */
+
+function all<TRow>(db: Database, sql: string, ...params: string[]): TRow[] {
+  const stmt = db.prepare<TRow, string[]>(sql);
+  try {
+    return stmt.all(...params);
+  } finally {
+    stmt.finalize();
+  }
+}
+
+export function listNotes(db: Database, sessionId: string): SessionNote[] {
+  return all<{ id: string; after_message_id: string | null; tone: string; text: string; created_at: number }>(
+    db, 'SELECT id, after_message_id, tone, text, created_at FROM session_notes WHERE session_id = ? ORDER BY rowid', sessionId,
+  ).map((r) => ({
+    id: r.id,
+    sessionId,
+    ...(r.after_message_id ? { afterMessageId: r.after_message_id } : {}),
+    tone: r.tone === 'error' ? 'error' : 'plain',
+    text: r.text,
+    createdAt: r.created_at,
+  }));
+}
+
+/** Give replies from before their order was kept the best order there is. */
+function withParts(db: Database, sessionId: string, messages: readonly MessageRecord[]): MessageRecord[] {
+  if (messages.every((m) => m.role !== 'assistant' || m.parts)) return [...messages];
+  const agents = all<{ id: string; created_at: number }>(
+    db, 'SELECT id, created_at FROM sessions WHERE parent_session_id = ? ORDER BY created_at', sessionId,
+  );
+  return messages.map((m) => (m.role !== 'assistant' || m.parts ? m : {
+    ...m,
+    parts: [...partsOf(m, agents
+      .filter((a) => a.created_at >= m.createdAt && a.created_at <= m.updatedAt)
+      .map((a) => ({ sessionId: a.id, createdAt: a.created_at })))],
+  }));
+}
+
+const startedSessions = (message: MessageRecord): string[] => (message.parts ?? []).flatMap((p) => {
+  if (p.kind === 'agent') return [p.sessionId];
+  return p.kind === 'workflow' ? p.run.steps.flatMap((s) => (s.sessionId ? [s.sessionId] : [])) : [];
+});
+
+const MAX_AGENT_DEPTH = 8;
+const MAX_TASK_CHARS = 400;
+
+const sumCost = (costs: ReadonlyArray<number | undefined>): number | undefined => {
+  const known = costs.filter((c) => c !== undefined);
+  return known.length > 0 ? known.reduce((sum, c) => sum + c, 0) : undefined;
+};
+
+const RUN_STATUS: Readonly<Record<string, AgentRunRecord['status']>> = {
+  sent: 'completed',
+  failed: 'failed',
+  cancelled: 'cancelled',
+};
+
+/**
+ * The agents and workflow steps these messages started, and those they started in turn. Each comes
+ * with its work when `withWork` asks for it or it did not end well, since those are shown open.
+ */
+function listAgentRuns(
+  db: Database,
+  messages: readonly MessageRecord[],
+  withWork: (sessionId: string, message: MessageRecord) => boolean,
+): AgentRunRecord[] {
+  const runs = new Map<string, AgentRunRecord>();
+  const read = (sessionId: string, wanted: boolean, depth: number): AgentRunRecord | undefined => {
+    const known = runs.get(sessionId);
+    if (known || depth > MAX_AGENT_DEPTH) return known;
+    const [session] = all<{ title: string; created_at: number }>(db, 'SELECT title, created_at FROM sessions WHERE id = ?', sessionId);
+    if (!session) return undefined;
+    const [asked] = all<{ content: string }>(
+      db, `SELECT SUBSTR(content, 1, ${MAX_TASK_CHARS}) AS content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY created_at, rowid LIMIT 1`, sessionId,
+    );
+    // An agent's part in this ends with its first reply; anything after that was asked of it directly.
+    const [row] = all<RawMessageRowWithTree>(
+      db, "SELECT * FROM messages WHERE session_id = ? AND role = 'assistant' ORDER BY created_at, rowid LIMIT 1", sessionId,
+    );
+    const message = row && withParts(db, sessionId, [rowToMessageWithTree(row)])[0]!;
+    const status = message ? RUN_STATUS[message.deliveryState] ?? 'running' : 'running';
+    const shown = wanted || status !== 'completed';
+    const own: AgentRunRecord = { sessionId, title: session.title, status, tools: 0, startedAt: session.created_at };
+    runs.set(sessionId, own);
+    const nested = message ? startedSessions(message).flatMap((id) => read(id, shown, depth + 1) ?? []) : [];
+    const costUsd = sumCost([message?.usage?.costUsd, ...nested.map((n) => n.costUsd)]);
+    const run: AgentRunRecord = {
+      ...own,
+      ...(asked ? { task: asked.content } : {}),
+      tools: (message?.tools?.length ?? 0) + nested.reduce((sum, n) => sum + n.tools, 0),
+      ...(costUsd !== undefined ? { costUsd } : {}),
+      ...(message && status !== 'running' ? { finishedAt: message.updatedAt } : {}),
+      ...(message && shown ? { message } : {}),
+    };
+    runs.set(sessionId, run);
+    return run;
+  };
+  for (const message of messages) {
+    for (const id of startedSessions(message)) read(id, withWork(id, message), 0);
+  }
+  return [...runs.values()];
+}
+
+/** Complete a session's detail with what its replies started and what was shown between them. */
+export function withTranscript(db: Database, detail: SessionDetailSnapshot): SessionDetailSnapshot {
+  const sessionId = detail.session.id;
+  const messages = withParts(db, sessionId, detail.messages);
+  const newest = messages.findLast((m) => m.role === 'assistant');
+  const agents = listAgentRuns(db, messages, (_id, message) => message === newest);
+  const notes = listNotes(db, sessionId);
+  return {
+    ...detail,
+    messages,
+    ...(agents.length > 0 ? { agents } : {}),
+    ...(notes.length > 0 ? { notes } : {}),
+  };
+}
+
+/** Agents a session's replies started, by their ids, with their work. */
+export function readAgentRuns(db: Database, sessionId: string, messages: readonly MessageRecord[], agentIds: readonly string[]): AgentRunRecord[] {
+  const wanted = new Set(agentIds);
+  return listAgentRuns(db, withParts(db, sessionId, messages), (id) => wanted.has(id)).filter((r) => r.message);
+}

@@ -71,6 +71,7 @@ import {
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
   sanitizeSnapshotForPrincipal,
+  seesOnlyMessages,
   shouldStripHostPathsForPrincipal,
   toPrincipalIdempotencyScope,
   toPrincipalKey,
@@ -117,6 +118,7 @@ export {
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
   sanitizeSnapshotForPrincipal,
+  seesOnlyMessages,
   shouldStripHostPathsForPrincipal,
   SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES,
   toPrincipalIdempotencyScope,
@@ -616,6 +618,8 @@ function findForeignSessionIdInParams(
 }
 
 const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
+  'session.agentRuns',
+  'session.note',
   'session.signal',
   'session.tree',
   'session.branch.switch',

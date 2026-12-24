@@ -1,0 +1,130 @@
+import type { Database } from 'bun:sqlite';
+import {
+  MAX_SESSION_NOTES,
+  addTextPart,
+  addThinkingPart,
+  movePartsForCleaning,
+  putPart,
+  settleParts,
+  type MessagePart,
+  type SessionNote,
+  type WorkflowRunView,
+} from '@goodvibes/contracts';
+
+type Parts = readonly MessagePart[];
+
+const parseParts = (json: string | null | undefined): Parts | undefined => (json ? JSON.parse(json) as Parts : undefined);
+
+function writeParts(db: Database, messageId: string, parts: Parts): void {
+  db.query('UPDATE messages SET parts_json = ? WHERE id = ?').run(JSON.stringify(parts), messageId);
+}
+
+/** Keeps the order things happened in within each reply as events are stored, inside the event's own transaction. */
+export class TranscriptProjection {
+  /** What a message is in the middle of, so most deltas need no look at its parts. */
+  private readonly open = new Map<string, 'text' | 'thinking'>();
+
+  constructor(private readonly db: Database) {}
+
+  /** A transaction was undone, or messages went away. */
+  forget(): void {
+    this.open.clear();
+  }
+
+  /** The message starts over. */
+  restarted(messageId: string): void {
+    this.open.delete(messageId);
+  }
+
+  /** `delta` is about to be added to the message. */
+  streaming(kind: 'text' | 'thinking', messageId: string, delta: string, now: number): void {
+    if (this.open.get(messageId) === kind) return;
+    const row = this.db.query<{ content: string; thinking: string | null; parts_json: string | null }, [string]>(
+      "SELECT content, thinking, parts_json FROM messages WHERE id = ? AND delivery_state = 'streaming'",
+    ).get(messageId);
+    const parts = parseParts(row?.parts_json);
+    if (!row || !parts) return;
+    const next = kind === 'text'
+      ? addTextPart(parts, row.content.length, delta, now)
+      : addThinkingPart(parts, row.thinking?.length ?? 0, delta, now);
+    if (next !== parts) writeParts(this.db, messageId, next);
+    if (next.at(-1)?.kind === kind) this.open.set(messageId, kind);
+  }
+
+  put(messageId: string, part: MessagePart, now: number): void {
+    this.open.delete(messageId);
+    const parts = parseParts(
+      this.db.query<{ parts_json: string | null }, [string]>('SELECT parts_json FROM messages WHERE id = ?').get(messageId)?.parts_json,
+    );
+    if (parts) writeParts(this.db, messageId, putPart(parts, part, now));
+  }
+
+  /** The reply something a session just started belongs to: the one being written, or else its last. */
+  private currentReply(sessionId: string): string | undefined {
+    return this.db.query<{ id: string }, [string]>(
+      "SELECT id FROM messages WHERE session_id = ? AND role = 'assistant' ORDER BY delivery_state = 'streaming' DESC, created_at DESC, rowid DESC LIMIT 1",
+    ).get(sessionId)?.id;
+  }
+
+  agentStarted(parentSessionId: string, agentSessionId: string, now: number): void {
+    const messageId = this.currentReply(parentSessionId);
+    if (messageId) this.put(messageId, { kind: 'agent', sessionId: agentSessionId }, now);
+  }
+
+  workflowUpdated(sessionId: string, run: WorkflowRunView, now: number): void {
+    // It may go on after the reply that started it.
+    const messageId = this.db.query<{ id: string }, [string, string]>(
+      "SELECT id FROM messages WHERE session_id = ? AND role = 'assistant' AND INSTR(parts_json, ?) > 0",
+    ).get(sessionId, `"runId":${JSON.stringify(run.runId)}`)?.id ?? this.currentReply(sessionId);
+    if (messageId) this.put(messageId, { kind: 'workflow', run }, now);
+  }
+
+  /** The turn is about to get its last content; `undefined` when it failed. */
+  settle(messageId: string, final: string | undefined, now: number): void {
+    this.open.delete(messageId);
+    const row = this.db.query<{ content: string; parts_json: string | null }, [string]>(
+      'SELECT content, parts_json FROM messages WHERE id = ?',
+    ).get(messageId);
+    const parts = parseParts(row?.parts_json);
+    if (row && parts) writeParts(this.db, messageId, settleParts(parts, row.content, final, now));
+  }
+
+  addNote(note: SessionNote): void {
+    this.db.query(
+      'INSERT OR IGNORE INTO session_notes (session_id, id, after_message_id, tone, text, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(note.sessionId, note.id, note.afterMessageId ?? null, note.tone, note.text, note.createdAt);
+    this.db.query(
+      'DELETE FROM session_notes WHERE session_id = ? AND rowid NOT IN (SELECT rowid FROM session_notes WHERE session_id = ? ORDER BY rowid DESC LIMIT ?)',
+    ).run(note.sessionId, note.sessionId, MAX_SESSION_NOTES);
+  }
+}
+
+/** A message is about to lose the secrets in it, which moves what its parts point to. Returns the parts as stored. */
+export function cleanMessageParts(db: Database, messageId: string, clean: (text: string) => string): string | null {
+  const row = db.query<{ content: string; thinking: string | null; parts_json: string | null }, [string]>(
+    'SELECT content, thinking, parts_json FROM messages WHERE id = ?',
+  ).get(messageId);
+  const parts = parseParts(row?.parts_json);
+  if (!row || !parts) return null;
+  const moved = movePartsForCleaning(parts, row.content, row.thinking ?? '', clean);
+  writeParts(db, messageId, moved);
+  return JSON.stringify(moved);
+}
+
+/** The newest message, which is what a note is shown after. */
+export function newestMessageId(db: Database, sessionId: string): string | undefined {
+  return db.query<{ id: string }, [string]>(
+    'SELECT id FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
+  ).get(sessionId)?.id;
+}
+
+export function deleteNotes(db: Database, sessionId: string): void {
+  db.query('DELETE FROM session_notes WHERE session_id = ?').run(sessionId);
+}
+
+/** Drop the notes shown after messages that are gone. */
+export function deleteOrphanNotes(db: Database, sessionId: string): void {
+  db.query(
+    'DELETE FROM session_notes WHERE session_id = ? AND after_message_id IS NOT NULL AND after_message_id NOT IN (SELECT id FROM messages WHERE session_id = ?)',
+  ).run(sessionId, sessionId);
+}

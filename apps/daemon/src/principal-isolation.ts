@@ -7,6 +7,7 @@ import {
   type GuestAccessRole,
   type PermissionMode,
   type RpcAuthPolicy,
+  type SessionDetailSnapshot,
   type SessionEvent,
   type SessionRecord,
   type UserWorkspaceRole,
@@ -857,6 +858,10 @@ export function sanitizeEventEnvelopeForPrincipal(
     return null;
   }
 
+  if (envelope.event.type === 'session.noted' && seesOnlyMessages(principal)) {
+    return null;
+  }
+
   if (!stripPaths && !isRestricted) {
     return envelope;
   }
@@ -923,6 +928,11 @@ export function sanitizeEventEnvelopeForPrincipal(
           sanitizedEvent = { ...sanitizedEvent, session: cleanedSession };
         }
       }
+      break;
+    }
+    case 'message.upserted': {
+      const { parts: _parts, ...message } = sanitizedEvent.message;
+      sanitizedEvent = { ...sanitizedEvent, message };
       break;
     }
     case 'checkpoint.created': {
@@ -993,6 +1003,17 @@ export function sanitizeSessionRecordForPrincipal(
   return redactValue(stripped, 'local', { secretValues: effectiveCtx.secretValues }) as SessionRecord;
 }
 
+/** Anyone let into one session, or not trusted with this machine, gets its messages but not other sessions' work or `!` output. */
+export function seesOnlyMessages(principal: AuthPrincipal | undefined): boolean {
+  return shouldStripHostPathsForPrincipal(principal) || isRestrictedDevicePrincipal(principal) || Boolean(principal?.sessionId);
+}
+
+/** Without parts too: what is taken out of the text for them would leave the parts pointing at the wrong places. */
+function onlyMessages(detail: SessionDetailSnapshot): SessionDetailSnapshot {
+  const { agents: _agents, notes: _notes, ...rest } = detail;
+  return { ...rest, messages: detail.messages.map(({ parts: _parts, ...message }) => message) };
+}
+
 export function sanitizeSessionDetailForPrincipal(
   detail: NonNullable<ReturnType<EventSink['getSessionDetail']>>,
   principal: AuthPrincipal | undefined,
@@ -1000,16 +1021,17 @@ export function sanitizeSessionDetailForPrincipal(
 ): NonNullable<ReturnType<EventSink['getSessionDetail']>> {
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const isRestricted = isRestrictedDevicePrincipal(principal);
+  const seen = seesOnlyMessages(principal) ? onlyMessages(detail) : detail;
   const out = stripPaths
     ? {
-        ...detail,
-        session: stripSessionHostPaths(detail.session),
-        checkpoints: detail.checkpoints.map((cp) => {
+        ...seen,
+        session: stripSessionHostPaths(seen.session),
+        checkpoints: seen.checkpoints.map((cp) => {
           const { repoPath: _rp, ...restCp } = cp;
           return restCp;
         }),
       }
-    : detail;
+    : seen;
   const effectiveCtx = getPrincipalRedactionContext(principal, redactionContext);
   if (isRestricted) {
     return redactValue(out, 'export', effectiveCtx) as NonNullable<ReturnType<EventSink['getSessionDetail']>>;

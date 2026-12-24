@@ -47,6 +47,28 @@ export function redactLink(link: string, secretValues?: readonly string[]): stri
   return scrubHttpUrl(dropLinkTracking(link.trim()), 0, secretValues);
 }
 
+/** An address from a browser's history or bookmarks as a model may see it, and the site it belongs to. */
+export function sanitizeHistoryUrl(
+  rawUrl: string,
+  secretValues?: readonly string[],
+): { readonly url: string; readonly domain: string } | null {
+  if (!URL.canParse(rawUrl.trim())) return null;
+  // The form browsers store in their history: a page that is also a bookmark is found to be the same one
+  const page = new URL(rawUrl.trim());
+  const url = redactLink(page.href, secretValues);
+  return url === null ? null : { url, domain: page.hostname };
+}
+
+/** A page without a title is stored by browsers with its address for one, so titles are cleaned like links. */
+export function sanitizeHistoryTitle(
+  rawTitle: string | null | undefined,
+  fallbackDomain: string,
+  secretValues?: readonly string[],
+): string {
+  const title = rawTitle?.trim() ?? '';
+  return redactLinksInText(/\s/.test(title) ? title : dropLinkTracking(title), secretValues) || redactLocalText(fallbackDomain, secretValues);
+}
+
 /** Takes the sign-in data out of every link inside a title or a note, and hides what is a secret by itself. */
 export function redactLinksInText(text: string, secretValues?: readonly string[]): string {
   const trimmed = text.trim();
@@ -342,7 +364,7 @@ function scrubMatrixParamsInSegment(
         kept.push(`${key}=[REDACTED_NESTED_URL]`);
         continue;
       }
-      const cleanVal = sanitizeQueryParamValue(val, depth + 1, extraSecrets);
+      const cleanVal = sanitizeQueryParamValue(val, depth + 1, onSignInPage, extraSecrets);
       if (cleanVal === val) {
         kept.push(part);
       } else {
@@ -434,7 +456,7 @@ function scrubUrlPath(
       if (depth >= MAX_NESTED_URL_DEPTH) {
         scrubbedSegments.push('[REDACTED_NESTED_URL]');
       } else {
-        const clean = sanitizeQueryParamValue(segment, depth + 1, extraSecrets);
+        const clean = sanitizeQueryParamValue(segment, depth + 1, false, extraSecrets);
         scrubbedSegments.push(clean === segment ? segment : encodeURIComponent(clean));
       }
       continue;
@@ -465,7 +487,7 @@ function scrubPathSegment(
   const hasMatrixBeforeQuery = semiIdx >= 0 && (qIdx === -1 || semiIdx < qIdx);
   if (!hasMatrixBeforeQuery && qIdx >= 0 && decodedRaw.includes('=')) {
     if (depth >= MAX_NESTED_URL_DEPTH) return '[REDACTED_NESTED_URL]';
-    const clean = sanitizeQueryParamValue(segment, depth + 1, extraSecrets);
+    const clean = sanitizeQueryParamValue(segment, depth + 1, false, extraSecrets);
     return clean === segment ? segment : encodeURIComponent(clean);
   }
 
@@ -543,7 +565,7 @@ function scrubQueryPieces(
     }
     const clean = inText && isPair && depth >= MAX_NESTED_URL_DEPTH
       ? '[REDACTED_NESTED_URL]'
-      : sanitizeQueryParamValue(value, inText ? depth + 1 : depth, extraSecrets);
+      : sanitizeQueryParamValue(value, inText ? depth + 1 : depth, onSignInPage, extraSecrets);
     let kept = text;
     if (clean !== value) {
       dropped = true;
@@ -610,9 +632,11 @@ function parseTolerantQuerySegments(
   return out.length > 0 && (hasKvPair || out.length >= 2) ? out : null;
 }
 
+/** `onSignInPage` is about the page the value stands on: a value that is only "?code=…" leads back to it. */
 function sanitizeQueryParamValue(
   rawValue: string,
   depth: number,
+  onSignInPage: boolean,
   extraSecrets?: readonly string[],
 ): string {
   const stepDecoded = decodeUntilUrlOrDone(rawValue);
@@ -639,9 +663,9 @@ function sanitizeQueryParamValue(
       const hashIdx = stepTrimmed.indexOf('#');
       const query = hashIdx >= 0 ? stepTrimmed.slice(0, hashIdx) : stepTrimmed;
       const fragment = hashIdx >= 0 ? stepTrimmed.slice(hashIdx + 1) : '';
-      const cleanFragment = scrubFragment(fragment, depth + 1, false, extraSecrets);
+      const cleanFragment = scrubFragment(fragment, depth + 1, onSignInPage, extraSecrets);
       return asWritten(redactLocalText([
-        query.length > 1 ? scrubUrlQueryString(query, depth + 1, false, extraSecrets) : query,
+        query.length > 1 ? scrubUrlQueryString(query, depth + 1, onSignInPage, extraSecrets) : query,
         hashIdx >= 0 && (cleanFragment || !fragment) ? `#${cleanFragment}` : '',
       ].join(''), extraSecrets));
     }
@@ -686,7 +710,7 @@ function sanitizeQueryParamValue(
         return '[REDACTED_NESTED_URL]';
       }
     } else {
-      const clean = scrubQueryPieces(fullTrimmed, depth, false, extraSecrets, true);
+      const clean = scrubQueryPieces(fullTrimmed, depth, onSignInPage, extraSecrets, true);
       if (clean !== fullTrimmed) return redactLocalText(clean, extraSecrets);
     }
   }
@@ -793,7 +817,7 @@ function tryScrubSingleUrlToken(
   }
   if (token.startsWith('/') && !token.startsWith('//')) {
     if (/[?#]|;[a-zA-Z0-9_.%-]+=/.test(token)) {
-      return sanitizeQueryParamValue(token, depth, extraSecrets);
+      return sanitizeQueryParamValue(token, depth, false, extraSecrets);
     }
     return null;
   }

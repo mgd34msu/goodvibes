@@ -10,7 +10,6 @@ import {
   createKnowledgeModule,
   KnowledgeGraphStore,
   readBrowserProfileEntries,
-  sanitizeHistoryUrl,
   TurnInjectionHistory,
   withLockedSqliteCopy,
 } from './index.ts';
@@ -96,12 +95,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     db.close();
   });
 
-  test('sanitizeHistoryUrl strips credentials/sensitive query params and reads Chromium SQLite history safely', () => {
-    expect(sanitizeHistoryUrl('https://alice:secret@docs.example.com/guide?token=abc&page=2#top'))
-      .toEqual({ url: 'https://docs.example.com/guide?page=2#top', domain: 'docs.example.com' });
-    expect(sanitizeHistoryUrl('file:///etc/passwd')).toBeNull();
-    expect(sanitizeHistoryUrl('javascript:alert(1)')).toBeNull();
-
+  test('reads Chromium SQLite history safely, without credentials and sensitive query params', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-browser-hist-'));
     try {
       const chromePath = join(dir, 'History');

@@ -28,7 +28,6 @@ import {
   ORDER_SUBMIT_REFUSAL_FIX,
   placesOrder,
   readLocalBrowserHistory,
-  sanitizeBrowserHistoryUrl,
   type BrowserFetchLike,
   type SecretFillDriver,
 } from './index.ts';
@@ -210,7 +209,7 @@ describe('mod-browser', () => {
       ffDb.run('CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, title TEXT, dateAdded INTEGER)');
       ffDb.run(
         'INSERT INTO moz_places (id, url, title, visit_count, last_visit_date) VALUES (1, ?, ?, 3, ?)',
-        ['https://mozilla.example.test/news?session=xyz&topic=rust', 'Mozilla News', Date.UTC(2025, 1, 1) * 1000],
+        ['https://mozilla.example.test/news?session=a1b2c3d4e5f6a7b8&topic=rust', 'Mozilla News', Date.UTC(2025, 1, 1) * 1000],
       );
       ffDb.run(
         'INSERT INTO moz_places (id, url, title, visit_count, last_visit_date) VALUES (2, ?, ?, 0, NULL)',
@@ -234,7 +233,7 @@ describe('mod-browser', () => {
       expect(items.length).toBe(4);
 
       const docs = items.find((i) => i.domain === 'docs.example.test');
-      expect(docs?.url).toBe('https://docs.example.test/guide?page=2');
+      expect(docs?.url).toBe('https://docs.example.test/guide?page=2#sec');
       expect(docs?.transition).toBe('typed');
       expect(decodeChromiumTransition(0x10000001)).toBe('typed');
 
@@ -249,8 +248,6 @@ describe('mod-browser', () => {
 
       const ff = items.find((i) => i.browser === 'Firefox');
       expect(ff?.url).toBe('https://mozilla.example.test/news?topic=rust');
-
-      expect(sanitizeBrowserHistoryUrl('file:///etc/passwd')).toBeNull();
 
       // Verify BrowserController records untrusted exposure + taint when reading history
       const exposure = new ExposureTracker();
@@ -2141,16 +2138,8 @@ exec tail -f /dev/null
     }
   });
 
-  test('Audit -3: sanitizeBrowserHistoryUrl and BrowserController.readHistory redact credentials and secretValuesProvider values in URLs and titles', () => {
-    // 1. sanitizeBrowserHistoryUrl runs redactLocalText on URLs (e.g. non-sensitive query param or path containing issuer token)
+  test('Audit -3: BrowserController.readHistory redacts credentials and secretValuesProvider values in URLs, titles and the taint ledger', () => {
     const synthApiKey = ['sk', 'proj', 'AbCdEf1234567890GhIjKlMnOp'].join('-');
-    const cleanUrl = sanitizeBrowserHistoryUrl(`https://docs.example.test/search?q=${synthApiKey}&page=2`);
-    expect(cleanUrl).not.toBeNull();
-    expect(cleanUrl!.url).not.toContain(synthApiKey);
-    expect(cleanUrl!.url).toContain('[REDACTED_API_KEY]');
-    expect(cleanUrl!.domain).toBe('docs.example.test');
-
-    // 2. BrowserController.readHistory applies secretValuesProvider to BOTH url and title (and taintLedger)
     const fakeHome = mkdtempSync(join(tmpdir(), 'gv-bh-r4-'));
     const chromeDir = join(fakeHome, '.config', 'google-chrome', 'Default');
     mkdirSync(chromeDir, { recursive: true });

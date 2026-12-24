@@ -12,10 +12,10 @@ import { mapLimit } from '../patterns/common.ts';
 import { placeSharedContext, type SharedContextForm } from './shared-context.ts';
 import { withRequestId } from './request-id.ts';
 import { connectionRefused, delay, interruptible, retryable, retryDelay, retryPolicy } from './retry.ts';
-import { observeJudgmentModel, recordNativeModelObservation } from './model-observation.ts';
+import { recordNativeModelObservation } from './model-observation.ts';
 import { captureJudgmentInput } from './input-snapshot.ts';
 import { cooldownNotice, DECISION_MODELS_UNAVAILABLE_NOTICE, missedDeadlineNotice, slowTargetsNotice } from './availability-notice.ts';
-import type { EntryType, JudgmentAttempt, JudgmentEndpointHealth, JudgmentLineage, JudgmentPort, JudgmentRequest, JudgmentResult } from './types.ts';
+import type { EntryType, JudgmentAttempt, JudgmentEndpointHealth, JudgmentPort, JudgmentRequest, JudgmentResult } from './types.ts';
 
 /** Optional ambient provider supplying W3C trace headers (`traceparent`, `tracestate`) for outbound judgment requests. */
 export type JudgmentTraceHeaderProvider = () => Readonly<Record<string, string>> | undefined;
@@ -84,6 +84,29 @@ function unavailableMessage(reason: JudgmentFailureReason | undefined, status: n
   return targets === 1 ? `The decision endpoint ${what}. ${next}` : `None of the ${targets} decision targets answered; the last ${what}. ${next}`;
 }
 
+/** Requests split for one target run side by side, at most this many at once. */
+const PARTS_AT_ONCE = 8;
+
+/** What one part of a request (the whole request, when it is not split) got back. */
+interface PartAnswer {
+  readonly answers: JudgmentResult<Questions>['answers'];
+  readonly model: string;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly requestId: string | undefined;
+}
+
+/** The first thing that went wrong in one pass over a target: a failed attempt, or the host refusing one. */
+interface PassOutcome {
+  failure?: {
+    readonly cause: unknown;
+    readonly error: JudgmentError;
+    readonly attemptTimedOut: boolean;
+    readonly attempt: JudgmentAttempt;
+  };
+  refusal?: { readonly error: unknown };
+}
+
 /** Each configured target gets one finite attempt; a valid answer ends the chain. */
 export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
   validateJudgmentConfig(config);
@@ -107,6 +130,9 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
   const defaultModel = config.model;
   const ownerSignal = config.signal;
   const health: JudgmentEndpointHealth[] = targets.map(({ endpoint, model }, endpointIndex) => ({ endpointIndex, endpointKind: endpoint.kind, model, attempts: 0, consecutiveFailures: 0 }));
+  const noteFailedAttempt = (endpointIndex: number, outcome: JudgmentAttempt['outcome']): void => {
+    health[endpointIndex] = { ...health[endpointIndex]!, attempts: health[endpointIndex]!.attempts + 1, consecutiveFailures: health[endpointIndex]!.consecutiveFailures + 1, lastOutcome: outcome };
+  };
   const keys = targets.map((target) => target.endpoint.apiKey).filter(key => key.length > 0);
   const safeId = (value: string | undefined): string | undefined => {
     // Provider request IDs are kept for support cases: the card scanner reads
@@ -115,15 +141,12 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
     return value;
   };
 
-  const askOnce: AskOnce = async <const Q extends Questions>(
-    request: JudgmentRequest<Q>,
-    deadlineCountedForEndpoint?: Set<number>,
-  ): Promise<JudgmentResult<Q>> => {
+  const ask = async <const Q extends Questions>(request: JudgmentRequest<Q>): Promise<JudgmentResult<Q>> => {
       const started = performance.now();
       const logicalRequestId = crypto.randomUUID();
       const attempts: JudgmentAttempt[] = [];
       let attemptCount = 0;
-      const countedDeadlineMisses = deadlineCountedForEndpoint ?? new Set<number>();
+      const countedDeadlineMisses = new Set<number>();
       const lineage = () => ({ logicalRequestId, attempts: [...attempts],
         ...(attemptCount > attempts.length ? { omittedAttempts: attemptCount - attempts.length } : {}) });
       const remember = (attempt: JudgmentAttempt) => {
@@ -168,18 +191,20 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
         catch { throw new JudgmentError('invalid-request', 'judgment input must be JSON-serializable', { reason: 'not-serializable' }); }
         const { state, questions, sharedContext, withoutSharedContext } = input;
         validateQuestions(questions);
+        const whole: JudgmentPart = { state, questions };
         // The shared context goes once per request, in the form each target's
-        // wire takes. Each form is placed and serialized once; size checks and
-        // every wire body of that form reuse it.
+        // wire takes. The whole request is placed and serialized once per form;
+        // size checks and every wire body of that form reuse it.
         const serializedForms = new Map<SharedContextForm, SerializedInput>();
-        const serializedFor = (endpoint: JudgmentEndpoint): SerializedInput => {
+        const serializedFor = (endpoint: JudgmentEndpoint, part: JudgmentPart): SerializedInput => {
           const form = sharedContextForm(endpoint);
-          let serialized = serializedForms.get(form);
+          const isWhole = part.state === state && part.questions === questions;
+          let serialized = isWhole ? serializedForms.get(form) : undefined;
           if (serialized === undefined) {
-            const wire = placeSharedContext(form, state, questions, sharedContext, withoutSharedContext);
+            const without = isWhole ? withoutSharedContext : withoutSharedContext?.filter(name => Object.hasOwn(part.questions, name));
+            const wire = placeSharedContext(form, part.state, part.questions, sharedContext, without);
             serialized = serializeInput(wire.state, wire.questions);
-            checkInputBytes(serialized);
-            serializedForms.set(form, serialized);
+            if (isWhole) serializedForms.set(form, serialized);
           }
           return serialized;
         };
@@ -198,102 +223,186 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
           const { target, endpointIndex } = entry;
           if (cooldowns[endpointIndex]! > Date.now()) { skippedForCooldown = true; continue; }
           const targetModel = endpointIndex === 0 ? requestedModel : target.model;
-          let headers: Readonly<Record<string, string>> | undefined;
-          let contextUpgrade = false;
+          // Split only as far as this target needs, so another target's limits never cut its request.
+          let parts: readonly JudgmentPart[] = [whole];
+          try { parts = partitionJudgmentInput(state, questions, requestLimit(target, part => serializedFor(target.endpoint, part))) ?? parts; }
+          catch { /* the whole request reports what is wrong with it */ }
+          const longContext = new Map<number, Readonly<Record<string, string>>>();
+          const answeredParts = new Map<number, PartAnswer>();
+          let partsModel: string | undefined;
           let retried = false;
+
+          const sendPart = async (index: number, stop: AbortController, pass: PassOutcome): Promise<void> => {
+            const part = parts[index]!;
+            for (;;) {
+              checkCancellation();
+              try {
+                if (beforeAsyncAttempt) {
+                  let checked: unknown;
+                  try {
+                    checked = await interruptible(Promise.resolve().then(() => {
+                      checkCancellation();
+                      return beforeAsyncAttempt();
+                    }), controller.signal);
+                  } catch {
+                    checkCancellation();
+                    throw new JudgmentError('rejected', 'the judgment attempt is no longer authorized', { reason: 'attempt-refused' });
+                  }
+                  checkCancellation();
+                  if (checked !== undefined) throw new JudgmentError('invalid-request', 'the asynchronous judgment attempt guard must complete without a return value', { reason: 'invalid-attempt-guard' });
+                }
+                assertSynchronousJudgmentGuard(beforeAttempt);
+              } catch (error) {
+                checkCancellation();
+                const refused = error instanceof JudgmentError ? error : new JudgmentError('rejected', 'the judgment attempt is no longer authorized', { reason: 'attempt-refused' });
+                pass.refusal = { error: refused };
+                stop.abort(refused);
+                throw refused;
+              }
+              checkCancellation();
+              if (stop.signal.aborted) throw stop.signal.reason;
+              attemptCount += 1;
+              const attemptNumber = attemptCount;
+              const attemptStarted = performance.now();
+              let requestId: string | undefined;
+              let dispatched = false;
+              const attemptController = new AbortController();
+              const abortAttempt = () => attemptController.abort(controller.signal.reason);
+              const stopAttempt = () => attemptController.abort(stop.signal.reason);
+              controller.signal.addEventListener('abort', abortAttempt, { once: true });
+              stop.signal.addEventListener('abort', stopAttempt, { once: true });
+              let attemptTimedOut = false;
+              const stopAttemptTimer = timeoutMs > 0 ? startAttemptTimer(timeoutMs, () => { attemptTimedOut = true; attemptController.abort(new APITimeoutError(timeoutMs)); }) : undefined;
+              let failure: unknown;
+              try {
+                const serialized = serializedFor(target.endpoint, part);
+                checkInputBytes(serialized);
+                let headers = longContext.get(index);
+                if (headers === undefined && judgmentAdapter(target.endpoint) === 'system-one' && requiresLongContextFor(serialized)) {
+                  headers = { 'TypeSafe-Danger-Zone-Long-Context': 'true' };
+                  longContext.set(index, headers);
+                }
+                validateBackendInput(target.endpoint, targetModel, { questions: part.questions }, wireBodyBytes(serialized, targetModel));
+                const body = new PreparedBody(wireBody(serialized, targetModel));
+                if (target.endpoint.authentication !== 'none' && !target.endpoint.apiKey.trim()) {
+                  throw new JudgmentError('unavailable', 'this judgment target has no resolved credential', { reason: 'no-credential' });
+                }
+                const traceHeaders = readAmbientTraceHeaders();
+                const attemptHeaders = traceHeaders || headers
+                  ? { ...traceHeaders, ...headers }
+                  : undefined;
+                const { result } = await interruptible(withRequestId(
+                  () => askBackend<Questions>(
+                    {
+                      ...target,
+                      timeoutMs,
+                      retry: {},
+                      ...(fetch !== undefined ? { fetch } : {}),
+                      ...(dnsLookupFn !== undefined ? { dnsLookupFn } : {}),
+                    },
+                    body,
+                    attemptController.signal,
+                    attemptHeaders,
+                    () => { dispatched = true; },
+                  ),
+                  (id) => { requestId = safeId(id); },
+                ), attemptController.signal);
+                checkCancellation();
+                if (!result || typeof result.model !== 'string' || keys.some((key) => result.model.includes(key)) || !result.answers || !result.usage
+                  || ![result.usage.input_tokens, result.usage.output_tokens].every((n) => Number.isFinite(n) && n >= 0)) {
+                  throw new JudgmentError('invalid-response', 'System One returned an invalid result envelope', { reason: 'malformed-response' });
+                }
+                try { checkAnswers(part.questions, result.answers, requestId); }
+                catch (error) {
+                  if (!(error instanceof JudgmentError) || error.kind !== 'invalid-response') throw error;
+                  throw new JudgmentError('invalid-response', 'System One returned answers that do not match the requested questions', { reason: 'malformed-response' });
+                }
+                if (!acceptsBackendModel(target.endpoint, targetModel, result.model)) throw new JudgmentError('invalid-response', 'the decision model does not match this configured target or its declared alias', { reason: 'model-mismatch' });
+                if (partsModel !== undefined && result.model !== partsModel) {
+                  throw new JudgmentError('invalid-response', 'split judgment parts were answered by inconsistent models', { reason: 'model-mismatch' });
+                }
+                partsModel = result.model;
+                remember({
+                  attempt: attemptNumber, endpointIndex, endpointKind: target.endpoint.kind, requestedModel: targetModel, dispatched,
+                  latencyMs: performance.now() - attemptStarted, outcome: 'answered', ...(requestId ? { requestId } : {}),
+                });
+                answeredParts.set(index, {
+                  answers: projectAnswers(part.questions, result.answers), model: result.model,
+                  inputTokens: result.usage.input_tokens, outputTokens: result.usage.output_tokens, requestId,
+                });
+                return;
+              } catch (error) {
+                failure = controller.signal.aborted ? controller.signal.reason : attemptController.signal.aborted ? attemptController.signal.reason : error;
+                // Another part failed first and stopped this one: what happens to the target is decided by that one.
+                const stopped = stop.signal.aborted;
+                const last = toJudgmentError(failure);
+                requestId = last.kind === 'internal' ? undefined : safeId(last.requestId) ?? requestId;
+                const attempt: JudgmentAttempt = {
+                  attempt: attemptNumber, endpointIndex, endpointKind: target.endpoint.kind, requestedModel: targetModel, dispatched,
+                  latencyMs: performance.now() - attemptStarted, outcome: stopped && !controller.signal.aborted ? 'aborted' : last.kind,
+                  ...(last.status === undefined ? {} : { status: last.status }), ...(requestId ? { requestId } : {}),
+                };
+                if (stopped) {
+                  remember(attempt);
+                  throw failure;
+                }
+                // Exact server tokenization can exceed the character estimate.
+                // Retry the complete input on the same endpoint in long-context
+                // mode, retaining this refusal and rechecking owner authority.
+                if (last.kind !== 'internal' && !longContext.has(index) && judgmentAdapter(target.endpoint) === 'system-one' && needsContextUpgrade(failure)) {
+                  remember(attempt);
+                  noteFailedAttempt(endpointIndex, last.kind);
+                  longContext.set(index, { 'TypeSafe-Danger-Zone-Long-Context': 'true' });
+                  continue;
+                }
+                pass.failure = { cause: failure, error: last, attemptTimedOut, attempt };
+                stop.abort(failure);
+                throw failure;
+              } finally {
+                if (failure !== undefined && !attemptController.signal.aborted) {
+                  attemptController.abort(failure);
+                }
+                stopAttemptTimer?.();
+                controller.signal.removeEventListener('abort', abortAttempt);
+                stop.signal.removeEventListener('abort', stopAttempt);
+              }
+            }
+          };
+
           for (;;) {
             let retryWaitMs: number | undefined;
             checkCancellation();
+            const pass: PassOutcome = {};
+            const stop = new AbortController();
             try {
-              if (beforeAsyncAttempt) {
-                let checked: unknown;
-                try {
-                  checked = await interruptible(Promise.resolve().then(() => {
-                    checkCancellation();
-                    return beforeAsyncAttempt();
-                  }), controller.signal);
-                } catch {
-                  checkCancellation();
-                  throw new JudgmentError('rejected', 'the judgment attempt is no longer authorized', { reason: 'attempt-refused' });
-                }
-                checkCancellation();
-                if (checked !== undefined) throw new JudgmentError('invalid-request', 'the asynchronous judgment attempt guard must complete without a return value', { reason: 'invalid-attempt-guard' });
-              }
-              assertSynchronousJudgmentGuard(beforeAttempt);
-            } catch (error) {
+              const waiting = parts.map((_, index) => index).filter(index => !answeredParts.has(index));
+              await mapLimit(waiting, PARTS_AT_ONCE, index => sendPart(index, stop, pass));
               checkCancellation();
-              throw error instanceof JudgmentError ? error : new JudgmentError('rejected', 'the judgment attempt is no longer authorized', { reason: 'attempt-refused' });
-            }
-            checkCancellation();
-            attemptCount += 1;
-            const attemptStarted = performance.now();
-            let requestId: string | undefined;
-            let dispatched = false;
-            const attemptController = new AbortController();
-            const abortAttempt = () => attemptController.abort(controller.signal.reason);
-            controller.signal.addEventListener('abort', abortAttempt, { once: true });
-            let attemptTimedOut = false;
-            const stopAttemptTimer = timeoutMs > 0 ? startAttemptTimer(timeoutMs, () => { attemptTimedOut = true; attemptController.abort(new APITimeoutError(timeoutMs)); }) : undefined;
-            let failure: unknown;
-            try {
-              const serialized = serializedFor(target.endpoint);
-              if (headers === undefined && judgmentAdapter(target.endpoint) === 'system-one' && requiresLongContextFor(serialized)) {
-                headers = { 'TypeSafe-Danger-Zone-Long-Context': 'true' };
-              }
-              validateBackendInput(target.endpoint, targetModel, { questions }, wireBodyBytes(serialized, targetModel));
-              const body = new PreparedBody(wireBody(serialized, targetModel));
-              if (target.endpoint.authentication !== 'none' && !target.endpoint.apiKey.trim()) {
-                throw new JudgmentError('unavailable', 'this judgment target has no resolved credential', { reason: 'no-credential' });
-              }
-              const traceHeaders = readAmbientTraceHeaders();
-              const attemptHeaders = traceHeaders || headers
-                ? { ...traceHeaders, ...headers }
-                : undefined;
-              const { result } = await interruptible(withRequestId(
-                () => askBackend<Q>(
-                  {
-                    ...target,
-                    timeoutMs,
-                    retry: {},
-                    ...(fetch !== undefined ? { fetch } : {}),
-                    ...(dnsLookupFn !== undefined ? { dnsLookupFn } : {}),
-                  },
-                  body,
-                  attemptController.signal,
-                  attemptHeaders,
-                  () => { dispatched = true; },
-                ),
-                (id) => { requestId = safeId(id); },
-              ), attemptController.signal);
-              checkCancellation();
-              if (!result || typeof result.model !== 'string' || keys.some((key) => result.model.includes(key)) || !result.answers || !result.usage
-                || ![result.usage.input_tokens, result.usage.output_tokens].every((n) => Number.isFinite(n) && n >= 0)) {
-                throw new JudgmentError('invalid-response', 'System One returned an invalid result envelope', { reason: 'malformed-response' });
-              }
-              try { checkAnswers(questions, result.answers, requestId); }
-              catch (error) {
-                if (!(error instanceof JudgmentError) || error.kind !== 'invalid-response') throw error;
-                throw new JudgmentError('invalid-response', 'System One returned answers that do not match the requested questions', { reason: 'malformed-response' });
-              }
-              if (!acceptsBackendModel(target.endpoint, targetModel, result.model)) throw new JudgmentError('invalid-response', 'the decision model does not match this configured target or its declared alias', { reason: 'model-mismatch' });
-              const attempt: JudgmentAttempt = {
-                attempt: attemptCount, endpointIndex, endpointKind: target.endpoint.kind, requestedModel: targetModel, dispatched,
-                latencyMs: performance.now() - attemptStarted, outcome: 'answered', ...(requestId ? { requestId } : {}),
-              };
-              remember(attempt);
+              const done = parts.map((_, index) => answeredParts.get(index)!);
+              const first = done[0]!;
+              const answers = (done.length === 1 ? first.answers : Object.fromEntries(Object.keys(questions).map((name) => [
+                name,
+                done.find((part) => Object.hasOwn(part.answers, name))!.answers[name],
+              ]))) as JudgmentResult<Q>['answers'];
               deadlineMisses[endpointIndex] = 0;
               health[endpointIndex] = { ...health[endpointIndex]!, attempts: health[endpointIndex]!.attempts + 1, consecutiveFailures: 0, lastOutcome: 'answered' };
               const answered = recordNativeModelObservation({
-                answers: projectAnswers(questions, result.answers), requestedModel, model: result.model,
-                usage: { inputTokens: result.usage.input_tokens, outputTokens: result.usage.output_tokens },
-                latencyMs: performance.now() - started, requestId, lineage: lineage(),
-              }, { requestedModel, model: result.model, targetModel, endpointIndex });
+                answers, requestedModel, model: first.model,
+                usage: {
+                  inputTokens: done.reduce((sum, part) => sum + part.inputTokens, 0),
+                  outputTokens: done.reduce((sum, part) => sum + part.outputTokens, 0),
+                },
+                latencyMs: performance.now() - started, requestId: first.requestId, lineage: lineage(),
+              }, { requestedModel, model: first.model, targetModel, endpointIndex });
               // Checked once, here; the decision log and the readers trust this mark.
               markCheckedAnswers(questions, answered.answers);
               return answered;
             } catch (error) {
-              failure = controller.signal.aborted ? controller.signal.reason : attemptController.signal.aborted ? attemptController.signal.reason : error;
-              const last = toJudgmentError(failure);
+              // A refusal by the host ends the call: it is not the target's failure.
+              if (pass.refusal) throw pass.refusal.error;
+              // Nothing was attempted (a cancellation or a missed deadline before dispatch).
+              if (!pass.failure) throw error;
+              const { cause, error: last, attemptTimedOut, attempt } = pass.failure;
               lastFailure = last;
               // Read from the converted error only: the raw thrown value may be hostile.
               lastReason = last.reason ?? (last.kind !== 'unavailable' ? undefined : attemptTimedOut ? 'endpoint-timeout'
@@ -301,17 +410,12 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
               if (last.kind === 'invalid-response') malformedFailure = last;
               if (last.kind === 'unavailable' && lastReason !== 'no-credential') transientTargets.add(endpointIndex);
               else transientTargets.delete(endpointIndex);
-              requestId = last.kind === 'internal' ? undefined : safeId(last.requestId) ?? requestId;
-              remember({
-                attempt: attemptCount, endpointIndex, endpointKind: target.endpoint.kind, requestedModel: targetModel, dispatched,
-                latencyMs: performance.now() - attemptStarted, outcome: last.kind,
-                ...(last.status === undefined ? {} : { status: last.status }), ...(requestId ? { requestId } : {}),
-              });
-              health[endpointIndex] = { ...health[endpointIndex]!, attempts: health[endpointIndex]!.attempts + 1, consecutiveFailures: health[endpointIndex]!.consecutiveFailures + 1, lastOutcome: last.kind };
+              remember(attempt);
+              noteFailedAttempt(endpointIndex, last.kind);
               // A target that keeps missing deadlines is skipped for a while, so
               // the next decisions take their fallback, or the next target, at once.
               // Count at most one deadline miss per endpoint per logical ask() call so
-              // concurrent split parts (or a retry) do not trip cooldown on a single timeout.
+              // a retry does not trip cooldown on a single timeout.
               if ((pastDeadline() || attemptTimedOut) && !countedDeadlineMisses.has(endpointIndex)) {
                 countedDeadlineMisses.add(endpointIndex);
                 deadlineMisses[endpointIndex] = deadlineMisses[endpointIndex]! + 1;
@@ -321,20 +425,12 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                   cooledFor[endpointIndex] = 'deadline';
                 }
               }
-              // Exact server tokenization can exceed the character estimate.
-              // Retry the complete input on the same endpoint in long-context
-              // mode, retaining this refusal and rechecking owner authority.
-              if (last.kind !== 'internal' && !contextUpgrade && headers === undefined && judgmentAdapter(target.endpoint) === 'system-one' && needsContextUpgrade(failure)) {
-                headers = { 'TypeSafe-Danger-Zone-Long-Context': 'true' };
-                contextUpgrade = true;
-                continue;
-              }
-              // Host admission failures run outside this catch. A valid semantic
-              // refusal or abstention is final; HTTP/config/response failures
-              // (including HTTP 3xx redirects on this target) belong to this
-              // target and may advance to another configured model.
+              // Host admission failures leave above. A valid semantic refusal or
+              // abstention is final; HTTP/config/response failures (including
+              // HTTP 3xx redirects on this target) belong to this target and may
+              // advance to another configured model.
               const isTargetHttpRedirect =
-                failure instanceof JudgmentError
+                cause instanceof JudgmentError
                 && last.kind === 'rejected'
                 && last.reason === 'endpoint-status'
                 && last.status !== undefined
@@ -343,32 +439,26 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
               if (
                 last.kind === 'internal'
                 || last.kind === 'aborted'
-                || (failure instanceof JudgmentError && last.kind === 'rejected' && !isTargetHttpRedirect)
+                || (cause instanceof JudgmentError && last.kind === 'rejected' && !isTargetHttpRedirect)
               ) throw last;
               // One further attempt on the same target for a transient failure,
               // when no other target is ready to take the call and the wait fits
               // inside both the backoff ceiling and the remaining deadline.
               const laterTargetReady = eligible.slice(eligibleIndex + 1).some(next => cooldowns[next.endpointIndex]! <= Date.now());
-              if (!retried && !laterTargetReady && !controller.signal.aborted && retryable(failure) && !connectionRefused(failure)) {
-                const wait = retryDelay(failure, 0, policy);
+              if (!retried && !laterTargetReady && !controller.signal.aborted && retryable(cause) && !connectionRefused(cause)) {
+                const wait = retryDelay(cause, 0, policy);
                 if (wait <= policy.backoffMaxMs && (deadlineAt === undefined || wait < deadlineAt - performance.now())) retryWaitMs = wait;
               }
               if (
                 retryWaitMs === undefined
-                && failure instanceof APIError
-                && (failure.status === 429 || failure.status === 503)
-                && (failure.headers.has('retry-after') || failure.headers.has('retry-after-ms'))
+                && cause instanceof APIError
+                && (cause.status === 429 || cause.status === 503)
+                && (cause.headers.has('retry-after') || cause.headers.has('retry-after-ms'))
               ) {
-                cooldowns[endpointIndex] = Date.now() + retryDelay(failure, 0, policy);
+                cooldowns[endpointIndex] = Date.now() + retryDelay(cause, 0, policy);
                 cooledFor[endpointIndex] = 'retry-after';
-                cooledStatus[endpointIndex] = failure.status;
+                cooledStatus[endpointIndex] = cause.status;
               }
-            } finally {
-              if (failure !== undefined && !attemptController.signal.aborted) {
-                attemptController.abort(failure);
-              }
-              stopAttemptTimer?.();
-              controller.signal.removeEventListener('abort', abortAttempt);
             }
             checkCancellation();
             if (retryWaitMs !== undefined) {
@@ -473,271 +563,49 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
         for (const owner of owners) owner.removeEventListener('abort', cancelled);
       }
   };
-  const limit = requestLimit(targets);
   return {
     model: defaultModel,
     health: () => health.map((item, index) => {
       const remaining = Math.max(0, (cooldowns[index] ?? 0) - Date.now());
       return { ...item, ...(remaining > 0 ? { cooldownRemainingMs: remaining } : {}) };
     }),
-    ask<const Q extends Questions>(request: JudgmentRequest<Q>): Promise<JudgmentResult<Q>> {
-      return askInParts(askOnce, limit, request, ownerSignal);
-    },
+    ask,
   };
 }
 
-type AskOnce = <const Q extends Questions>(
-  request: JudgmentRequest<Q>,
-  deadlineCountedForEndpoint?: Set<number>,
-) => Promise<JudgmentResult<Q>>;
-
-/** Requests split from one run side by side, at most this many at once. */
-const PARTS_AT_ONCE = 8;
-const MAX_MERGED_ATTEMPTS = 128;
-
 /**
- * What every target accepts in one request, in their documented limits:
+ * What one target accepts in one request, in its documented limits:
  * - A System One target natively accepts long-context mode (`TypeSafe-Danger-Zone-Long-Context: true`)
  *   up to `LIMITS.maxRequestBytes`, so `fits()` must not intercept it early on `requiresLongContextFor`.
  * - A Cloudflare target enforces its 64-question cap (`CLOUDFLARE_MAX_QUESTIONS`) and conservative 64k-token context budget (`cloudflareContextFits`).
  * - Any target enforces its configured `maxInputBytes` and `maxQuestions`.
  */
-function requestLimit(targets: readonly { readonly model: string; readonly endpoint: JudgmentEndpoint }[]): (sharedContext: string | undefined, without: readonly string[] | undefined) => RequestLimit {
-  return (sharedContext, without) => {
-    const wire = (form: SharedContextForm, state: EntryType, questions: Questions) => {
-      const asked = without?.filter(name => Object.hasOwn(questions, name));
-      const placed = placeSharedContext(form, state, questions, sharedContext, asked);
-      return serializeInput(placed.state, placed.questions);
-    };
-    return {
-      fits(state, questions) {
-        const count = Object.keys(questions).length;
-        const byForm = new Map<SharedContextForm, SerializedInput>();
-        return targets.every(({ model, endpoint }) => {
-          const form = sharedContextForm(endpoint);
-          let serialized = byForm.get(form);
-          if (serialized === undefined) {
-            serialized = wire(form, state, questions);
-            byForm.set(form, serialized);
-          }
-          if (serialized.bytes > LIMITS.maxRequestBytes) return false;
-          const bytes = wireBodyBytes(serialized, model);
-          if (endpoint.maxInputBytes !== undefined && bytes > endpoint.maxInputBytes) return false;
-          if (endpoint.maxQuestions !== undefined && count > endpoint.maxQuestions) return false;
-          if (judgmentAdapter(endpoint) === 'cloudflare-workers-ai') {
-            return count <= CLOUDFLARE_MAX_QUESTIONS && cloudflareContextFits(bytes, count);
-          }
-          return true;
-        });
-      },
-      stateChars(questions) {
-        const byForm = new Map<SharedContextForm, SerializedInput>();
-        return Math.max(0, Math.min(...targets.map(({ model, endpoint }) => {
-          const form = sharedContextForm(endpoint);
-          let serialized = byForm.get(form);
-          if (serialized === undefined) {
-            serialized = wire(form, {}, questions);
-            byForm.set(form, serialized);
-          }
-          const overhead = serialized.bytes;
-          const count = serialized.questionLengths.length;
-          const room = judgmentAdapter(endpoint) === 'cloudflare-workers-ai'
-            ? Math.floor((65_536 - 4096 - count * 512) / 4) - overhead - model.length
-            : LIMITS.maxRequestBytes - overhead - model.length;
-          return endpoint.maxInputBytes === undefined ? room : Math.min(room, endpoint.maxInputBytes - overhead - model.length);
-        })));
-      },
-    };
-  };
-}
-
-function mergePartLineage(results: readonly JudgmentResult<Questions>[]): JudgmentLineage | undefined {
-  const allAttempts: JudgmentAttempt[] = [];
-  let omitted = 0;
-  let sawLineage = false;
-  for (const result of results) {
-    if (!result.lineage) continue;
-    sawLineage = true;
-    omitted += result.lineage.omittedAttempts ?? 0;
-    for (const attempt of result.lineage.attempts) {
-      allAttempts.push(attempt);
-    }
-  }
-  if (!sawLineage) return undefined;
-  const overflow = Math.max(0, allAttempts.length - MAX_MERGED_ATTEMPTS);
-  const kept = overflow > 0 ? allAttempts.slice(overflow) : allAttempts;
-  const totalOmitted = omitted + overflow;
-  const renumbered: JudgmentAttempt[] = kept.map((attempt, index) => ({
-    ...attempt,
-    attempt: index + 1,
-  }));
+function requestLimit(
+  target: { readonly model: string; readonly endpoint: JudgmentEndpoint },
+  serialize: (part: JudgmentPart) => SerializedInput,
+): RequestLimit {
+  const { model, endpoint } = target;
   return {
-    logicalRequestId: crypto.randomUUID(),
-    attempts: renumbered,
-    ...(totalOmitted > 0 ? { omittedAttempts: totalOmitted } : {}),
-  };
-}
-
-/**
- * Sends a request whole when it fits every target (or cannot be losslessly
- * split by question alone), else as the lossless question-batch parts
- * `partitionJudgmentInput` splits it into, sharing a single deadline and
- * cancellation controller across all waves, merging lineage across every part,
- * and preserving native model provenance only when all parts agree.
- */
-async function askInParts<const Q extends Questions>(
-  askOnce: AskOnce,
-  limit: ReturnType<typeof requestLimit>,
-  request: JudgmentRequest<Q>,
-  ownerSignal: AbortSignal | undefined,
-): Promise<JudgmentResult<Q>> {
-  // Delegate malformed signal/deadline requests directly to `askOnce` so exact validation errors apply.
-  if (request.signal === undefined && ownerSignal === undefined) return askOnce(request);
-  if ('totalTimeoutMs' in request) return askOnce(request);
-  if (request.deadlineMs !== undefined && (!Number.isInteger(request.deadlineMs) || request.deadlineMs < 1 || request.deadlineMs > 2_147_483_647)) {
-    return askOnce(request);
-  }
-
-  let capturedInput: Pick<JudgmentRequest<Q>, 'state' | 'questions' | 'sharedContext' | 'withoutSharedContext'> | undefined;
-  let parts: readonly JudgmentPart[] | undefined;
-  try {
-    capturedInput = captureJudgmentInput(request);
-    validateQuestions(capturedInput.questions);
-    parts = partitionJudgmentInput(
-      capturedInput.state,
-      capturedInput.questions,
-      limit(capturedInput.sharedContext, capturedInput.withoutSharedContext),
-    );
-  } catch {
-    // The whole request reports what is wrong with it.
-    parts = undefined;
-  }
-  if (parts === undefined || parts.length <= 1 || capturedInput === undefined) {
-    return askOnce(request);
-  }
-
-  const frozenInput = capturedInput;
-  const {
-    state: _state,
-    questions: _questions,
-    sharedContext: _sharedContext,
-    withoutSharedContext: _withoutSharedContext,
-    signal: requestSignal,
-    deadlineMs: totalDeadlineMs,
-    ...baseRequest
-  } = request;
-  const startedAt = performance.now();
-  const deadlineAt = totalDeadlineMs !== undefined ? startedAt + totalDeadlineMs : undefined;
-  const batchController = new AbortController();
-  const parentSignals = [...new Set([requestSignal, ownerSignal].filter((s): s is AbortSignal => s !== undefined))];
-  const missedDeadline = new JudgmentError('unavailable', missedDeadlineNotice(totalDeadlineMs), { reason: 'deadline-missed' });
-  const normalizeParentAbort = (): JudgmentError =>
-    parentSignals.some((s) => s.aborted && isTimeoutReason(s.reason))
-      ? missedDeadline
-      : new JudgmentError('aborted', 'the judgment call was cancelled');
-  const normalizeBatchAbortReason = (reason: unknown): JudgmentError => {
-    if (reason instanceof JudgmentError) return reason;
-    if (isTimeoutReason(reason)) return missedDeadline;
-    return new JudgmentError('aborted', 'the judgment call was cancelled');
-  };
-  const onParentAbort = (): void => {
-    if (!batchController.signal.aborted) {
-      batchController.abort(normalizeParentAbort());
-    }
-  };
-  for (const parent of parentSignals) {
-    if (parent.aborted) {
-      onParentAbort();
-      break;
-    }
-    parent.addEventListener('abort', onParentAbort, { once: true });
-  }
-
-  const deadlineCountedForEndpoint = new Set<number>();
-  let results: JudgmentResult<Questions>[];
-  try {
-    results = await mapLimit(parts, PARTS_AT_ONCE, async (part) => {
-      if (parentSignals.some((s) => s.aborted)) {
-        onParentAbort();
+    fits(state: EntryType, questions: Questions) {
+      const count = Object.keys(questions).length;
+      const serialized = serialize({ state, questions });
+      if (serialized.bytes > LIMITS.maxRequestBytes) return false;
+      const bytes = wireBodyBytes(serialized, model);
+      if (endpoint.maxInputBytes !== undefined && bytes > endpoint.maxInputBytes) return false;
+      if (endpoint.maxQuestions !== undefined && count > endpoint.maxQuestions) return false;
+      if (judgmentAdapter(endpoint) === 'cloudflare-workers-ai') {
+        return count <= CLOUDFLARE_MAX_QUESTIONS && cloudflareContextFits(bytes, count);
       }
-      if (batchController.signal.aborted) {
-        throw normalizeBatchAbortReason(batchController.signal.reason);
-      }
-      let remainingDeadlineMs: number | undefined;
-      if (deadlineAt !== undefined) {
-        remainingDeadlineMs = Math.ceil(deadlineAt - performance.now());
-        if (remainingDeadlineMs <= 0) {
-          if (!batchController.signal.aborted) batchController.abort(missedDeadline);
-          throw missedDeadline;
-        }
-      }
-      try {
-        const partWithout = frozenInput.withoutSharedContext?.filter((name) => Object.hasOwn(part.questions, name));
-        return await askOnce({
-          ...baseRequest,
-          state: part.state,
-          questions: part.questions,
-          ...(frozenInput.sharedContext === undefined ? {} : { sharedContext: frozenInput.sharedContext }),
-          ...(partWithout === undefined || partWithout.length === 0 ? {} : { withoutSharedContext: partWithout }),
-          signal: batchController.signal,
-          ...(remainingDeadlineMs === undefined ? {} : { deadlineMs: remainingDeadlineMs }),
-        }, deadlineCountedForEndpoint);
-      } catch (error) {
-        const normalized = toJudgmentError(error);
-        if (!batchController.signal.aborted) {
-          batchController.abort(normalized);
-        }
-        throw normalized;
-      }
-    });
-  } finally {
-    for (const parent of parentSignals) {
-      parent.removeEventListener('abort', onParentAbort);
-    }
-  }
-
-  const first = results[0]!;
-  const mergedLineage = mergePartLineage(results);
-  if (results.some((result) => result.model !== first.model)) {
-    throw new JudgmentError(
-      'invalid-response',
-      'split judgment parts were answered by inconsistent models',
-      {
-        reason: 'model-mismatch',
-        ...(mergedLineage === undefined ? {} : { lineage: mergedLineage }),
-      },
-    );
-  }
-
-  const answers = Object.fromEntries(Object.keys(frozenInput.questions).map((name) => [
-    name,
-    results.find((result) => Object.hasOwn(result.answers, name))!.answers[name],
-  ])) as JudgmentResult<Q>['answers'];
-
-  const merged: JudgmentResult<Q> = {
-    answers,
-    requestedModel: first.requestedModel,
-    model: first.model,
-    usage: {
-      inputTokens: results.reduce((sum, result) => sum + result.usage.inputTokens, 0),
-      outputTokens: results.reduce((sum, result) => sum + result.usage.outputTokens, 0),
+      return true;
     },
-    latencyMs: Math.max(0, performance.now() - startedAt),
-    requestId: first.requestId,
-    ...(mergedLineage === undefined ? {} : { lineage: mergedLineage }),
+    stateChars(questions: Questions) {
+      const serialized = serialize({ state: {}, questions });
+      const overhead = serialized.bytes;
+      const count = serialized.questionLengths.length;
+      const room = judgmentAdapter(endpoint) === 'cloudflare-workers-ai'
+        ? Math.floor((65_536 - 4096 - count * 512) / 4) - overhead - model.length
+        : LIMITS.maxRequestBytes - overhead - model.length;
+      return Math.max(0, endpoint.maxInputBytes === undefined ? room : Math.min(room, endpoint.maxInputBytes - overhead - model.length));
+    },
   };
-  markCheckedAnswers(frozenInput.questions, merged.answers);
-
-  // Only retain native model observation when EVERY part came from the exact same
-  // native model observation (requestedModel, model, targetModel, endpointIndex).
-  const firstObserved = observeJudgmentModel(first);
-  const uniformObservation = firstObserved !== undefined && results.every((result) => {
-    const obs = observeJudgmentModel(result);
-    return obs !== undefined
-      && obs.requestedModel === firstObserved.requestedModel
-      && obs.model === firstObserved.model
-      && obs.targetModel === firstObserved.targetModel
-      && obs.endpointIndex === firstObserved.endpointIndex;
-  });
-  return uniformObservation ? recordNativeModelObservation(merged, firstObserved) : merged;
 }

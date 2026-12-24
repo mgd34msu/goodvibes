@@ -1,8 +1,8 @@
 import type { EntryType, Questions } from './types.ts';
 
 /**
- * Lossless question partitioning for one judgment request against what its
- * decision targets accept.
+ * Lossless question partitioning for one judgment request against what the
+ * decision target being asked accepts.
  *
  * A request whose state and questions fit is sent whole. One that does not
  * because it carries too many questions for one request is split by question
@@ -21,9 +21,9 @@ export interface JudgmentPart {
   readonly questions: Questions;
 }
 
-/** What every target of a port accepts. */
+/** What one decision target accepts. */
 export interface RequestLimit {
-  /** Whether this state and these questions go in one request every target accepts. */
+  /** Whether this state and these questions go in one request the target accepts. */
   fits(state: EntryType, questions: Questions): boolean;
   /** About how many characters of state fit beside these questions. */
   stateChars(questions: Questions): number;

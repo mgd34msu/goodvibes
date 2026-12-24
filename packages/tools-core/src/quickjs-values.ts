@@ -1,0 +1,384 @@
+import type { QuickJSContext, QuickJSHandle } from 'quickjs-emscripten-core';
+
+/**
+ * Copies values between a QuickJS script and GoodVibes: what a script stores, passes to a tool, prints or returns, and
+ * what it gets back. A copy is complete, or `onMissing` is told what isn't in it.
+ */
+
+/** Never taken over from a script. */
+export const FORBIDDEN_DUMP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+const MAX_DEPTH = 100;
+const MAX_PROMISE_DEPTH = 8;
+const DEFAULT_MAX_STRING_CHARS = 2 * 1024 * 1024;
+const DEFAULT_MAX_TOTAL_CHARS = 4 * 1024 * 1024;
+const DEFAULT_MAX_VALUES = 100_000;
+const MAX_ERROR_NAME_CHARS = 256;
+const MAX_ERROR_MESSAGE_CHARS = 64 * 1024;
+
+/** The sandbox's own functions, fetched before any code of the script can replace them. */
+export interface QuickJsIntrinsics {
+  readonly isArray: QuickJSHandle;
+  readonly keys: QuickJSHandle;
+  /** Text to JSON text. */
+  readonly toJson: QuickJSHandle;
+  /** JSON text to a value, with the places that hold something JSON doesn't have. */
+  readonly fromJson: QuickJSHandle;
+  readonly dispose: () => void;
+}
+
+const INTRINSICS = `(() => {
+  const { isArray } = Array;
+  const { keys } = Object;
+  const { parse, stringify } = JSON;
+  const odd = [undefined, NaN, Infinity, -Infinity];
+  return [isArray, keys, (text) => stringify(text), (text, places) => {
+    const value = parse(text);
+    const list = parse(places);
+    for (let i = 0; i < list.length; i += 1) {
+      const path = list[i];
+      let at = value;
+      for (let k = 1; k < path.length - 1; k += 1) at = at[path[k]];
+      at[path[path.length - 1]] = odd[path[0]];
+    }
+    return value;
+  }];
+})()`;
+
+export function captureQuickJsIntrinsics(ctx: QuickJSContext): QuickJsIntrinsics {
+  const res = ctx.evalCode(INTRINSICS, '<bootstrap-values>');
+  if (res.error) {
+    res.error.dispose();
+    throw new Error('The script sandbox could not be prepared');
+  }
+  const all = [0, 1, 2, 3].map((i) => ctx.getProp(res.value, i)) as [QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle];
+  res.value.dispose();
+  const [isArray, keys, toJson, fromJson] = all;
+  return {
+    isArray,
+    keys,
+    toJson,
+    fromJson,
+    dispose: () => {
+      for (const handle of all) if (handle.alive) handle.dispose();
+    },
+  };
+}
+
+export function assertQuickJsAllocated(ctx: QuickJSContext, handle: QuickJSHandle): QuickJSHandle {
+  if (ctx.typeof(handle) === 'unknown') {
+    try { handle.dispose(); } catch { /* ignore */ }
+    throw new Error('QuickJS allocation failed (out of memory)');
+  }
+  return handle;
+}
+
+/** Places of `fromJson`: which value of `odd` belongs there, then the way to it. */
+type OddPlace = readonly [number, ...(string | number)[]];
+
+/** Makes a value in the script that the script can use and change like one of its own. */
+export function toQuickJsValue(ctx: QuickJSContext, value: unknown, intrinsics: QuickJsIntrinsics): QuickJSHandle {
+  if (value === undefined) return ctx.undefined;
+  if (value === null) return ctx.null;
+  if (typeof value === 'boolean') return value ? ctx.true : ctx.false;
+  if (typeof value === 'number') return assertQuickJsAllocated(ctx, ctx.newNumber(value));
+  if (typeof value !== 'object') {
+    const text = String(value);
+    // The direct way ends at the first NUL.
+    if (!text.includes('\0')) return assertQuickJsAllocated(ctx, ctx.newString(text));
+    return fromJson(ctx, JSON.stringify(text), '[]', intrinsics);
+  }
+  const places: OddPlace[] = [];
+  const path: (string | number)[] = [];
+  const ancestors = new Set<object>();
+  const plain = (v: unknown): unknown => {
+    if (v === null || typeof v === 'string' || typeof v === 'boolean') return v;
+    if (v === undefined || (typeof v === 'number' && !Number.isFinite(v))) {
+      places.push([v === undefined ? 0 : Number.isNaN(v) ? 1 : v > 0 ? 2 : 3, ...path]);
+      return null;
+    }
+    if (typeof v === 'number') return v;
+    if (typeof v !== 'object') return String(v);
+    if (ancestors.has(v)) return '[Circular]';
+    if (path.length >= MAX_DEPTH) throw new Error(`The value is nested more than ${MAX_DEPTH} levels deep`);
+    ancestors.add(v);
+    let copy: unknown;
+    if (Array.isArray(v)) {
+      const list: unknown[] = [];
+      for (let i = 0; i < v.length; i += 1) {
+        path.push(i);
+        list.push(plain(v[i]));
+        path.pop();
+      }
+      copy = list;
+    } else {
+      const object = Object.create(null) as Record<string, unknown>;
+      for (const [key, item] of Object.entries(v)) {
+        if (key === '__proto__') continue;
+        path.push(key);
+        object[key] = plain(item);
+        path.pop();
+      }
+      copy = object;
+    }
+    ancestors.delete(v);
+    return copy;
+  };
+  const text = JSON.stringify(plain(value));
+  return fromJson(ctx, text, places.length > 0 ? JSON.stringify(places) : '[]', intrinsics);
+}
+
+function fromJson(ctx: QuickJSContext, text: string, places: string, intrinsics: QuickJsIntrinsics): QuickJSHandle {
+  const textH = assertQuickJsAllocated(ctx, ctx.newString(text));
+  try {
+    const placesH = assertQuickJsAllocated(ctx, ctx.newString(places));
+    try {
+      const res = ctx.callFunction(intrinsics.fromJson, ctx.undefined, textH, placesH);
+      if (!res.error) return res.value;
+      res.error.dispose();
+      throw new Error('The value could not be passed to the script (out of memory or stopped)');
+    } finally {
+      placesH.dispose();
+    }
+  } finally {
+    textH.dispose();
+  }
+}
+
+export interface QuickJsReadOptions {
+  readonly intrinsics?: QuickJsIntrinsics | undefined;
+  /** Throws when the script has to stop. */
+  readonly checkRunning?: (() => void) | undefined;
+  readonly maxStringChars?: number | undefined;
+  readonly maxTotalChars?: number | undefined;
+  readonly maxValues?: number | undefined;
+  /** Told what is not in the copy: too large for it, or nothing that can be copied. */
+  readonly onMissing?: ((what: string, tooLarge: boolean) => void) | undefined;
+}
+
+/** Length of a text or list, or -1. */
+export function readQuickJsLength(ctx: QuickJSContext, handle: QuickJSHandle): number {
+  const length = ctx.getProp(handle, 'length');
+  try {
+    return ctx.typeof(length) === 'number' ? ctx.getNumber(length) : -1;
+  } finally {
+    length.dispose();
+  }
+}
+
+const count = (n: number): string => n.toLocaleString('en-US');
+
+/** Copies a value out of the script. */
+export function readQuickJsValue(ctx: QuickJSContext, handle: QuickJSHandle, options: QuickJsReadOptions = {}): unknown {
+  const { intrinsics, checkRunning } = options;
+  const maxStringChars = options.maxStringChars ?? DEFAULT_MAX_STRING_CHARS;
+  const maxTotalChars = options.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS;
+  const maxValues = options.maxValues ?? DEFAULT_MAX_VALUES;
+  let charsLeft = maxTotalChars;
+  let valuesLeft = maxValues;
+  const ancestors: QuickJSHandle[] = [];
+  const missing = (what: string, tooLarge = false): void => options.onMissing?.(what, tooLarge);
+  const tooMany = (): void => missing(`more than ${count(maxValues)} values`, true);
+
+  const readText = (text: QuickJSHandle, keepStart?: number): string => {
+    const length = readQuickJsLength(ctx, text);
+    if (length > maxStringChars) {
+      missing(`a text of ${count(length)} characters (at most ${count(maxStringChars)} fit)`, true);
+      return `[StringTooLarge:${length}]`;
+    }
+    if (length > charsLeft) {
+      charsLeft = 0;
+      missing(`more than ${count(maxTotalChars)} characters`, true);
+      return '[MaxBytes]';
+    }
+    let raw = length < 0 ? undefined : ctx.getString(text);
+    // The direct way ends at the first NUL and has other signs for half characters. JSON has both.
+    if (raw !== undefined && (raw.length !== length || raw.includes('\ufffd')) && intrinsics) {
+      const json = ctx.callFunction(intrinsics.toJson, ctx.undefined, text);
+      if (json.error) {
+        json.error.dispose();
+        raw = undefined;
+      } else {
+        try {
+          raw = JSON.parse(ctx.getString(json.value)) as string;
+        } catch {
+          raw = undefined;
+        } finally {
+          json.value.dispose();
+        }
+      }
+    }
+    if (raw === undefined) {
+      missing('a text that could not be read', true);
+      return '[UnserializableString]';
+    }
+    const kept = keepStart === undefined ? raw : raw.slice(0, keepStart);
+    charsLeft -= kept.length;
+    return kept;
+  };
+
+  const readObject = (current: QuickJSHandle): unknown => {
+    const out: Record<string, unknown> = {};
+    let found = 0;
+    // Not `ctx.getOwnPropertyNames`: each call of it takes more off the sandbox's count of used memory than it had added,
+    // and after some thousand calls the sandbox believes that it has no memory left.
+    const names = intrinsics ? ctx.callFunction(intrinsics.keys, ctx.undefined, current) : undefined;
+    if (names?.error) {
+      names.error.dispose();
+      checkRunning?.();
+    } else if (names) {
+      const keys = names.value;
+      try {
+        const length = readQuickJsLength(ctx, keys);
+        for (let i = 0; i < length; i += 1) {
+          checkRunning?.();
+          if (valuesLeft <= 0) {
+            tooMany();
+            break;
+          }
+          if (charsLeft <= 0) break;
+          const name = ctx.getProp(keys, i);
+          try {
+            const key = readText(name);
+            if (key.startsWith('[StringTooLarge:') || key === '[MaxBytes]' || key === '[UnserializableString]') continue;
+            if (FORBIDDEN_DUMP_KEYS.has(key)) continue;
+            found += 1;
+            const item = ctx.getProp(current, name);
+            try {
+              out[key] = read(item);
+            } finally {
+              item.dispose();
+            }
+          } finally {
+            name.dispose();
+          }
+        }
+      } finally {
+        keys.dispose();
+      }
+    }
+    if (found > 0) return out;
+    checkRunning?.();
+    const date = readDate(current);
+    if (date !== undefined) return date;
+    // An error keeps its name and message to itself, a Map or Set all it has.
+    const [message, name, size] = ['message', 'name', 'size'].map((key) => ctx.getProp(current, key)) as [QuickJSHandle, QuickJSHandle, QuickJSHandle];
+    try {
+      if (ctx.typeof(name) === 'string') out['name'] = readText(name, MAX_ERROR_NAME_CHARS);
+      if (ctx.typeof(message) === 'string') out['message'] = readText(message, MAX_ERROR_MESSAGE_CHARS);
+      if (ctx.typeof(size) === 'number' && ctx.getNumber(size) > 0) missing('a Map or Set (make a list or an object of it first)');
+    } finally {
+      message.dispose();
+      name.dispose();
+      size.dispose();
+    }
+    return out;
+  };
+
+  const read = (handleIn: QuickJSHandle): unknown => {
+    checkRunning?.();
+    if (!handleIn.alive) return undefined;
+    valuesLeft -= 1;
+    let current = handleIn;
+    let owned = false;
+    try {
+      for (let depth = 0; depth < MAX_PROMISE_DEPTH; depth += 1) {
+        checkRunning?.();
+        const state = ctx.getPromiseState(current);
+        if ('notAPromise' in state && state.notAPromise) break;
+        if (state.type === 'pending') {
+          missing('a promise that is not finished (it needs an `await`)');
+          return '[Promise <pending>]';
+        }
+        if (state.type === 'rejected') missing('a promise that failed');
+        if (owned && current.alive) current.dispose();
+        current = state.type === 'fulfilled' ? state.value : state.error;
+        owned = true;
+      }
+
+      const kind = ctx.typeof(current);
+      if (kind === 'boolean') return ctx.sameValue(current, ctx.true);
+      if (kind === 'number') return ctx.getNumber(current);
+      if (kind === 'string') return readText(current);
+      if (kind === 'bigint') return ctx.getBigInt(current).toString();
+      if (kind !== 'object') return undefined;
+      if (ctx.sameValue(current, ctx.null)) return null;
+      if (ancestors.length >= MAX_DEPTH) {
+        missing(`values nested more than ${MAX_DEPTH} levels deep`, true);
+        return '[MaxDepth]';
+      }
+      for (const ancestor of ancestors) {
+        if (ctx.sameValue(ancestor, current)) {
+          missing('a value that contains itself');
+          return '[Circular]';
+        }
+      }
+      ancestors.push(current);
+      try {
+        if (isArray(ctx, current, intrinsics)) {
+          const length = readQuickJsLength(ctx, current);
+          const out: unknown[] = [];
+          for (let i = 0; i < length; i += 1) {
+            checkRunning?.();
+            if (valuesLeft <= 0) {
+              tooMany();
+              out.push(`[${count(length - i)} more]`);
+              break;
+            }
+            const item = ctx.getProp(current, i);
+            try {
+              out.push(read(item));
+            } finally {
+              item.dispose();
+            }
+          }
+          return out;
+        }
+        return readObject(current);
+      } finally {
+        ancestors.pop();
+      }
+    } finally {
+      if (owned && current.alive) current.dispose();
+    }
+  };
+
+  /** A date as its text, like JSON has it. */
+  const readDate = (current: QuickJSHandle): string | undefined => {
+    const toIso = ctx.getProp(current, 'toISOString');
+    try {
+      if (ctx.typeof(toIso) !== 'function') return undefined;
+      const res = ctx.callFunction(toIso, current);
+      if (res.error) {
+        res.error.dispose();
+        return undefined;
+      }
+      try {
+        return ctx.typeof(res.value) === 'string' ? readText(res.value) : undefined;
+      } finally {
+        res.value.dispose();
+      }
+    } finally {
+      toIso.dispose();
+    }
+  };
+
+  return read(handle);
+}
+
+function isArray(ctx: QuickJSContext, handle: QuickJSHandle, intrinsics?: QuickJsIntrinsics): boolean {
+  if (!intrinsics?.isArray.alive) return false;
+  try {
+    const res = ctx.callFunction(intrinsics.isArray, ctx.undefined, handle);
+    if (res.error) {
+      res.error.dispose();
+      return false;
+    }
+    const result = ctx.sameValue(res.value, ctx.true);
+    res.value.dispose();
+    return result;
+  } catch {
+    return false;
+  }
+}
+

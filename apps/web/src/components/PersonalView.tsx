@@ -1508,7 +1508,7 @@ export function PersonalView(props: {
                                     month: parsedEditOccMonth,
                                     day: parsedEditOccDay,
                                     actionKind: editOccActionKind,
-                                    ...(editOccNotes.trim() ? { notes: editOccNotes.trim() } : {}),
+                                    notes: editOccNotes.trim(),
                                   }),
                                   async () => {
                                     setEditingOccId(null);

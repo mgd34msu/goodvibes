@@ -148,6 +148,86 @@ export async function appendDraftViaImap(config: {
   }
 }
 
+/** The first piece of a text, fetched along with the headers: enough for most mails. */
+const FIRST_TEXT_BYTES = 16_384;
+/** Further pieces of a longer text; the reader takes at most 256 KiB at once. */
+const NEXT_TEXT_BYTES = 200 * 1024;
+const MAX_TEXT_BYTES = 4 * 1024 * 1024;
+/** Time for the texts of one sync. It lies below the limit of the connection, so what has arrived is always kept. */
+const TEXT_FETCH_BUDGET_MS = 35_000;
+
+type MissingText = 'too-long' | 'no-time' | 'refused';
+const MISSING_TEXT_NOTE: Readonly<Record<MissingText, string>> = {
+  'too-long': '[The rest of this mail is not shown: its text is longer than 4 MB.]',
+  'no-time': '[The rest of this mail is missing: the mail server was too slow to send it.]',
+  refused: '[The rest of this mail is missing: the mail server did not send it.]',
+};
+
+/** The bytes a server answered for one section of a mail, sent as a literal or as a quoted string. */
+function readSectionPiece(
+  chunks: readonly ImapResponseChunk[],
+  section: string,
+): { readonly origin: number | undefined; readonly bytes: Buffer } | undefined {
+  const re = new RegExp(`BODY\\[${section.replace(/\./g, '\\.')}\\]\\s*(?:<(\\d+)>)?\\s*(?:\\{\\d+\\}$|"((?:\\\\.|[^"\\\\])*)")`, 'i');
+  for (const chunk of chunks) {
+    const m = re.exec(chunk.line);
+    if (!m) continue;
+    const bytes = m[2] !== undefined ? Buffer.from(m[2].replace(/\\(.)/g, '$1'), 'utf8') : chunk.literalBytes;
+    if (bytes) return { origin: m[1] !== undefined ? Number.parseInt(m[1], 10) : undefined, bytes };
+  }
+  return undefined;
+}
+
+/**
+ * Fetch the rest of a text whose first piece (`start`, for which `asked` bytes were requested) is already here.
+ * A server that breaks off midway costs the rest of this one text, never the sync.
+ */
+async function fetchWholeText(
+  io: ReturnType<typeof createLineSocketReader>,
+  input: {
+    readonly tag: string;
+    /** `UID FETCH <uid>` or `FETCH <seq>`. */
+    readonly fetch: string;
+    readonly section: string;
+    readonly start: Buffer;
+    readonly asked: number;
+    readonly deadlineAt: number;
+    readonly signal?: AbortSignal | undefined;
+  },
+): Promise<{ readonly bytes: Buffer; readonly missing?: MissingText | undefined }> {
+  // Fewer bytes than asked for: that was all. More: the server does not cut texts and sent all of it.
+  if (input.start.length !== input.asked) return { bytes: input.start };
+  const pieces = [input.start];
+  let have = input.start.length;
+  const result = (missing?: MissingText): { bytes: Buffer; missing?: MissingText | undefined } => ({
+    bytes: Buffer.concat(pieces),
+    ...(missing ? { missing } : {}),
+  });
+  for (let n = 1; ; n += 1) {
+    if (have >= MAX_TEXT_BYTES) return result('too-long');
+    if (Date.now() > input.deadlineAt) return result('no-time');
+    if (io.isClosed()) return result('refused');
+    const tag = `${input.tag}N${n}`;
+    const asked = Math.min(NEXT_TEXT_BYTES, MAX_TEXT_BYTES - have);
+    let chunks: ImapResponseChunk[];
+    try {
+      io.sendLine(`${tag} ${input.fetch} (BODY.PEEK[${input.section}]<${have}.${asked}>)`);
+      chunks = await io.readImapChunksUntilTag(tag);
+    } catch (err) {
+      if (input.signal?.aborted) throw err;
+      return result('refused');
+    }
+    if (!new RegExp(`^${tag}\\s+OK\\b`, 'i').test(chunks[chunks.length - 1]?.line ?? '')) return result('refused');
+    const piece = readSectionPiece(chunks, input.section);
+    if (!piece || piece.bytes.length === 0) return result();
+    if (piece.origin === undefined) return { bytes: piece.bytes };
+    if (piece.origin !== have) return result('refused');
+    pieces.push(piece.bytes);
+    have += piece.bytes.length;
+    if (piece.bytes.length < asked) return result();
+  }
+}
+
 /** Real RFC 3501 IMAP-over-TLS reader with UIDVALIDITY/UID cursoring, literal-safe parsing, and MIME decoding. */
 export async function fetchRecentViaImap(config: {
   readonly host: string;
@@ -161,6 +241,7 @@ export async function fetchRecentViaImap(config: {
   readonly socketFactory?: ((host: string, port: number) => Promise<net.Socket | tls.TLSSocket>) | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<ImapFetchedMessage[]> {
+  const textDeadlineAt = Date.now() + TEXT_FETCH_BUDGET_MS;
   const resolved = !config.socketFactory || config.dnsLookupFn
     ? await resolveSafeMailDestination(config.host, 'IMAP', config.dnsLookupFn)
     : { host: config.host.trim(), addresses: [] as readonly string[] };
@@ -212,7 +293,8 @@ export async function fetchRecentViaImap(config: {
     const maxFetch = Math.max(1, Math.min(25, config.limit ?? 10));
     const useUidRange = typeof config.sinceUid === 'number' && config.sinceUid > 0 && !uidValidityChanged;
     const boundedHeaderItem = 'BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE CONTENT-TRANSFER-ENCODING)]<0.32768>';
-    const fullFetchItems = `(UID FLAGS INTERNALDATE BODYSTRUCTURE ${boundedHeaderItem} BODY.PEEK[TEXT]<0.16384>)`;
+    const firstTextItem = `BODY.PEEK[TEXT]<0.${FIRST_TEXT_BYTES}>`;
+    const fullFetchItems = `(UID FLAGS INTERNALDATE BODYSTRUCTURE ${boundedHeaderItem} ${firstTextItem})`;
     let targetUids: number[] = [];
     let fetchCmd: string;
     if (useUidRange) {
@@ -395,8 +477,8 @@ export async function fetchRecentViaImap(config: {
 
             try {
               const singleCmd = target.mode === 'uid'
-                ? `A3 UID FETCH ${target.id} (UID FLAGS INTERNALDATE ${boundedHeaderItem} BODY.PEEK[TEXT]<0.16384>)`
-                : `A3 FETCH ${target.id} (UID FLAGS INTERNALDATE ${boundedHeaderItem} BODY.PEEK[TEXT]<0.16384>)`;
+                ? `A3 UID FETCH ${target.id} (UID FLAGS INTERNALDATE ${boundedHeaderItem} ${firstTextItem})`
+                : `A3 FETCH ${target.id} (UID FLAGS INTERNALDATE ${boundedHeaderItem} ${firstTextItem})`;
               fallbackIo.sendLine(singleCmd);
               const sChunks = await fallbackIo.readImapChunksUntilTag('A3');
               let singleStatusLine = '';
@@ -477,8 +559,26 @@ export async function fetchRecentViaImap(config: {
               const ct =hdrs.get('content-type') ?? 'text/plain; charset=utf-8';
               const cte = hdrs.get('content-transfer-encoding') ?? '7bit';
               const csMatch = /charset=["']?([^"';\s]+)/i.exec(ct);
+              let missing: MissingText | undefined;
+              if (bodyBytes && /^text\//i.test(ct)) {
+                const whole = await fetchWholeText(fallbackIo, {
+                  tag: 'A4T',
+                  fetch: resolvedUid !== undefined ? `UID FETCH ${resolvedUid}` : `FETCH ${target.id}`,
+                  section: 'TEXT',
+                  start: bodyBytes,
+                  asked: FIRST_TEXT_BYTES,
+                  deadlineAt: textDeadlineAt,
+                  signal: config.signal,
+                });
+                bodyBytes = whole.bytes;
+                missing = whole.missing;
+                if (fallbackIo.isClosed()) closeFallback();
+              }
+              // The next sync starts with this mail and gets it whole.
+              if (missing && missing !== 'too-long' && recovered.length > 0) break;
               let body = decodeMimeBody(bodyBytes ?? bodyRaw, cte, csMatch?.[1] ?? 'utf-8');
               if (/text\/html/i.test(ct)) body = stripHtmlToText(body);
+              if (missing) body = `${body.trimEnd()}\n\n${MISSING_TEXT_NOTE[missing]}`;
               recovered.push({
                 ...(resolvedUid !== undefined ? { uid: resolvedUid } : {}),
                 ...(selMeta.uidValidity !== undefined ? { uidValidity: selMeta.uidValidity } : {}),
@@ -622,11 +722,16 @@ export async function fetchRecentViaImap(config: {
     const messages: ImapFetchedMessage[] = [];
     let sectionFetchIdx = 0;
     let sectionFetchDisabled = false;
+    // Oldest first, so that a sync that stops early has everything up to where it stopped.
+    rawRecords.sort((a, b) => (a.uid ?? Number.MAX_SAFE_INTEGER) - (b.uid ?? Number.MAX_SAFE_INTEGER));
     for (const rec of rawRecords) {
       // RFC 3501 §6.4.8: `UID FETCH (sinceUid+1):*` still returns the highest existing UID if it is <= sinceUid
       if (useUidRange && rec.uid !== undefined && rec.uid <= config.sinceUid!) {
         continue;
       }
+      if (messages.length > 0 && Date.now() > textDeadlineAt) break;
+      const fetchTarget = rec.uid !== undefined ? `UID FETCH ${rec.uid}` : `FETCH ${rec.seq!}`;
+      let missing: MissingText | undefined;
       const hdrs = parseHeaderBlock(rec.headerRaw);
       // M-15 / Cycle 7 #1: Extract canonical address from raw pre-RFC-2047 From: header before decoding display names.
       const rawFrom = sanitizeInboundHeader(hdrs.get('from') ?? '');
@@ -639,7 +744,23 @@ export async function fetchRecentViaImap(config: {
       const contentType = hdrs.get('content-type') ?? 'text/plain; charset=utf-8';
       const transferEncoding = hdrs.get('content-transfer-encoding') ?? '7bit';
       const charsetMatch = /charset=["']?([^"';\s]+)/i.exec(contentType);
-      const rawBodyInput: string | Uint8Array = rec.bodyRawBytes ?? rec.bodyRaw;
+      let rawBodyInput: string | Uint8Array = rec.bodyRawBytes ?? rec.bodyRaw;
+      const loadWholeBody = async (): Promise<MissingText | undefined> => {
+        if (!rec.bodyRawBytes) return undefined;
+        sectionFetchIdx += 1;
+        const whole = await fetchWholeText(io!, {
+          tag: `A4T${sectionFetchIdx}`,
+          fetch: fetchTarget,
+          section: 'TEXT',
+          start: rec.bodyRawBytes,
+          asked: FIRST_TEXT_BYTES,
+          deadlineAt: textDeadlineAt,
+          signal: config.signal,
+        });
+        rawBodyInput = whole.bytes;
+        return whole.missing;
+      };
+      if (!rec.bodyStructure && /^text\//i.test(contentType)) missing = await loadWholeBody();
       let body = decodeMimeBody(rawBodyInput, transferEncoding, charsetMatch?.[1] ?? 'utf-8');
       let attachmentNames: string[] | undefined;
 
@@ -667,9 +788,8 @@ export async function fetchRecentViaImap(config: {
             sectionFetchIdx += 1;
             const tag = `A4P${sectionFetchIdx}`;
             const sec = targetPart.section;
-            const secCmd = rec.uid !== undefined
-              ? `${tag} UID FETCH ${rec.uid} (BODY.PEEK[${sec}]<0.16384>)`
-              : `${tag} FETCH ${rec.seq!} (BODY.PEEK[${sec}]<0.16384>)`;
+            const asked = targetPart.size > FIRST_TEXT_BYTES ? NEXT_TEXT_BYTES : FIRST_TEXT_BYTES;
+            const secCmd = `${tag} ${fetchTarget} (BODY.PEEK[${sec}]<0.${asked}>)`;
             // H-15: Isolate per-message A4P section fetch failures (e.g. expunged message) so one failure
             // never aborts the whole batch or wedges last_uid progression.
             try {
@@ -677,10 +797,19 @@ export async function fetchRecentViaImap(config: {
               const secChunks = await io.readImapChunksUntilTag(tag);
               const secStatusLine = secChunks[secChunks.length - 1]?.line ?? '';
               if (new RegExp(`^${tag}\\s+OK\\b`, 'i').test(secStatusLine)) {
-                const secChunk = secChunks.find((c) => c.literal !== undefined && new RegExp(`BODY\\[${sec.replace(/\./g, '\\.')}\\]\\s*(?:<\\d+>)?\\s*\\{\\d+\\}$`, 'i').test(c.line));
-                const secPayload: string | Uint8Array | undefined = secChunk?.literalBytes ?? secChunk?.literal;
-                if (secPayload !== undefined) {
-                  const decodedPart = decodeMimeBody(secPayload, targetPart.encoding, targetPart.charset ?? 'utf-8');
+                const secPiece = readSectionPiece(secChunks, sec);
+                if (secPiece !== undefined) {
+                  const whole = await fetchWholeText(io, {
+                    tag,
+                    fetch: fetchTarget,
+                    section: sec,
+                    start: secPiece.bytes,
+                    asked,
+                    deadlineAt: textDeadlineAt,
+                    signal: config.signal,
+                  });
+                  missing = whole.missing;
+                  const decodedPart = decodeMimeBody(whole.bytes, targetPart.encoding, targetPart.charset ?? 'utf-8');
                   body = !selected.plain && selected.html ? stripHtmlToText(decodedPart) : decodedPart;
                 } else if (!selected.plain && selected.html) {
                   body = stripHtmlToText(body);
@@ -708,13 +837,21 @@ export async function fetchRecentViaImap(config: {
             }
           }
         } else if (targetPart) {
+          missing = await loadWholeBody();
           const decodedPart = decodeMimeBody(rawBodyInput, targetPart.encoding || transferEncoding, targetPart.charset ?? charsetMatch?.[1] ?? 'utf-8');
           body = !selected.plain && selected.html ? stripHtmlToText(decodedPart) : decodedPart;
-        } else if (!selected.plain && selected.html) {
-          body = stripHtmlToText(body);
+        } else if (!isMultipart && /^text\//i.test(contentType)) {
+          missing = await loadWholeBody();
+          body = decodeMimeBody(rawBodyInput, transferEncoding, charsetMatch?.[1] ?? 'utf-8');
         }
       } else if (/text\/html/i.test(contentType)) {
         body = stripHtmlToText(body);
+      }
+
+      if (missing) {
+        // The next sync starts with this mail and gets it whole. Only as the very first is it kept as it is.
+        if (missing !== 'too-long' && messages.length > 0) break;
+        body = `${body.trimEnd()}\n\n${MISSING_TEXT_NOTE[missing]}`;
       }
 
       if (fromAddr || body) {
@@ -735,6 +872,7 @@ export async function fetchRecentViaImap(config: {
           ...(attachmentNames ? { attachmentNames } : {}),
         });
       }
+      if (missing === 'refused' && io.isClosed()) break;
     }
     if (!io.isClosed()) {
       try { io.sendLine('A9 LOGOUT'); } catch { /* ignore */ }

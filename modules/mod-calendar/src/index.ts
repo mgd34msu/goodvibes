@@ -1476,7 +1476,7 @@ export class CalendarStore {
     const cleanSessionId = normalizeCalendarSessionId(sessionId);
     if (!cleanSessionId || !this.isVerifiedSession(cleanSessionId)) return;
     if (ev.untrustedExternal || ev.organizer) {
-      const origin = ev.organizer ? `calendar:${ev.organizer}` : `calendar:${ev.calendarId}`;
+      const origin = ev.organizer ? `calendar:${this.hideSecrets(ev.organizer)}` : `calendar:${ev.calendarId}`;
       this.options?.exposure?.record(cleanSessionId, 'calendar', origin);
       const taintText = [
         ev.title,
@@ -1485,8 +1485,13 @@ export class CalendarStore {
         ev.organizer,
         ...(ev.attendees ?? []).flatMap((a) => [a.name, a.email]),
       ].filter(Boolean).join('\n');
-      this.options?.taintLedger?.recordRead(cleanSessionId, 'calendar', origin, taintText);
+      this.options?.taintLedger?.recordRead(cleanSessionId, 'calendar', origin, this.hideSecrets(taintText));
     }
+  }
+
+  /** Text for a model to read, or written by one: without credentials and without the secrets stored in the vault. */
+  hideSecrets(text: string): string {
+    return redactLocalText(text, this.extraSecrets());
   }
 
   private storedCalendarId(calendarId: string | undefined): string {
@@ -1526,14 +1531,14 @@ export class CalendarStore {
       start = { ms: span.startMs, canonical: new Date(span.startMs).toISOString() };
       end = { ms: span.endMs, canonical: new Date(span.endMs).toISOString() };
     }
-    const extra = this.extraSecrets();
     const id = input.id?.trim() || `cal_${randomUUID().slice(0, 10)}`;
     if (/[\r\n\0]/.test(id)) throw new Error('Calendar event id cannot contain control characters');
     const calendarId = this.storedCalendarId(input.calendarId);
-    const title = redactLocalText(input.title.trim(), extra);
+    // What a person writes is stored as written. It is hidden where a model reads it (`calendar_range`).
+    const title = input.title.trim();
     if (!title) throw new Error('Calendar event title cannot be empty');
-    const location = input.location !== undefined ? redactLocalText(input.location.trim(), extra) : undefined;
-    const notes = input.notes !== undefined ? redactLocalText(input.notes, extra) : undefined;
+    const location = input.location?.trim();
+    const notes = input.notes;
     const rawRrule = input.rrule !== undefined && input.rrule.trim() ? input.rrule.trim().toUpperCase() : undefined;
     if (rawRrule && /[\r\n\0]/.test(rawRrule)) throw new Error('Calendar event rrule cannot contain control characters');
     if (rawRrule && rawRrule.length > MAX_RRULE_LENGTH) {
@@ -1556,7 +1561,7 @@ export class CalendarStore {
       ? input.attendees.map((att) => ({
           ...att,
           email: assertSafeAttendeeEmail(att.email),
-          ...(att.name !== undefined ? { name: redactLocalText(att.name.trim(), extra) } : {}),
+          ...(att.name !== undefined ? { name: att.name.trim() } : {}),
         }))
       : undefined;
 
@@ -1626,7 +1631,7 @@ export class CalendarStore {
       exdates ? JSON.stringify(exdates) : null,
       rdates ? JSON.stringify(rdates) : null,
       recurrenceId ?? null,
-      input.organizer ? redactLocalText(input.organizer.trim(), extra) : null,
+      input.organizer?.trim() || null,
       attendees ? JSON.stringify(attendees) : null,
       input.etag ?? null,
       input.remoteHref ?? null,
@@ -3233,7 +3238,7 @@ export function createCalendarModule(
               ? '(no events)'
               : [
                   `Times are in ${zone}.`,
-                  ...evs.map((e) => `- ${describeWhen(e, zone)}: ${e.cancelled ? 'CANCELLED: ' : ''}${e.title}${e.location ? ` (${e.location})` : ''}`),
+                  ...evs.map((e) => `- ${describeWhen(e, zone)}: ${e.cancelled ? 'CANCELLED: ' : ''}${active.hideSecrets(e.title)}${e.location ? ` (${active.hideSecrets(e.location)})` : ''}`),
                 ].join('\n'),
             detail: `${evs.length} events`,
           };
@@ -3277,7 +3282,12 @@ export function createCalendarModule(
             };
           }
           const p = input as { title: string; startIso: string; endIso: string; timeZone?: string; location?: string; notes?: string; rrule?: string };
-          const ev = active.upsert(p);
+          const ev = active.upsert({
+            ...p,
+            title: active.hideSecrets(p.title),
+            ...(p.location !== undefined ? { location: active.hideSecrets(p.location) } : {}),
+            ...(p.notes !== undefined ? { notes: active.hideSecrets(p.notes) } : {}),
+          });
           return { output: `Scheduled ${ev.id}: ${ev.title} (${describeWhen(ev, active.localTimeZone())})`, detail: ev.id };
         },
       });

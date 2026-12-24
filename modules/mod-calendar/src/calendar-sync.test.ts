@@ -2150,39 +2150,42 @@ END:VCALENDAR</c:calendar-data>
     }
   });
 
-  test('getExtraSecrets redacts custom unprefixed vault secrets on calendar.upsert', async () => {
+  test('your own event is saved as you wrote it, and a vault secret in it stays out of what the agent reads and writes', async () => {
     const db = new Database(':memory:');
     const customSecret = 'UNPREFIXED_CAL_VAULT_SECRET_R25';
+    const taintLedger = new UntrustedContentLedger();
     try {
-      const store = new CalendarStore(db, {
-        getExtraSecrets: () => [customSecret],
+      const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
+      const tools = new Map<string, (input: unknown) => Promise<{ readonly output: string }>>();
+      const mod = createCalendarModule(db, { getExtraSecrets: () => [customSecret], taintLedger });
+      await mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        registerTool: (spec) => {
+          tools.set(spec.name, async (input) => spec.execute(input, { sessionId: 's1' } as Parameters<typeof spec.execute>[1]) as Promise<{ readonly output: string }>);
+        },
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
-      const ev = store.upsert({
-        calendarId: 'primary',
+      const written = {
         title: `Board sync ${customSecret}`,
-        startIso: '2026-12-20T10:00:00Z',
-        endIso: '2026-12-20T11:00:00Z',
         location: `Room ${customSecret}`,
-        notes: `Agenda with ${customSecret}`,
+        notes: 'door password: tulip-seven',
         organizer: `org-${customSecret}@example.test`,
-        attendees: [{ email: 'guest@example.test', name: `Guest ${customSecret}`, status: 'NEEDS-ACTION' }],
-      });
-      expect(ev.title).not.toContain(customSecret);
-      expect(ev.title).toContain('[REDACTED]');
-      expect(ev.location).not.toContain(customSecret);
-      expect(ev.notes).not.toContain(customSecret);
-      expect(ev.organizer).not.toContain(customSecret);
-      expect(ev.attendees?.[0]?.name).not.toContain(customSecret);
+      };
+      const saved = await rpcs.get('calendar.upsert')!({ ...written, startIso: '2026-12-20T10:00:00Z', endIso: '2026-12-20T11:00:00Z' });
+      expect(saved).toMatchObject(written);
+      const range = { fromIso: '2026-12-20T00:00:00Z', toIso: '2026-12-22T00:00:00Z' };
+      expect(await rpcs.get('calendar.range')!(range)).toMatchObject({ events: [written] });
 
-      const raw = db.query<
-        { title: string; location: string | null; notes: string | null; organizer: string | null; attendees_json: string | null },
-        [string]
-      >('SELECT title, location, notes, organizer, attendees_json FROM mod_calendar_events WHERE id = ?').get(ev.id)!;
-      expect(raw.title).not.toContain(customSecret);
-      expect(raw.location ?? '').not.toContain(customSecret);
-      expect(raw.notes ?? '').not.toContain(customSecret);
-      expect(raw.organizer ?? '').not.toContain(customSecret);
-      expect(raw.attendees_json ?? '').not.toContain(customSecret);
+      const read = await tools.get('calendar_range')!(range);
+      expect(read.output).toContain('Board sync [REDACTED]');
+      expect(read.output).not.toContain(customSecret);
+      expect(taintLedger.getSources('s1').length).toBe(1);
+      expect(JSON.stringify(taintLedger.getSources('s1'))).not.toContain(customSecret);
+
+      await tools.get('calendar_upsert')!({ title: `By the agent ${customSecret}`, notes: customSecret, startIso: '2026-12-21T10:00:00Z', endIso: '2026-12-21T11:00:00Z' });
+      const byAgent = db.query<{ title: string; notes: string }, []>("SELECT title, notes FROM mod_calendar_events WHERE title LIKE 'By the agent%'").get()!;
+      expect(byAgent.title).not.toContain(customSecret);
+      expect(byAgent.notes).not.toContain(customSecret);
     } finally {
       db.close();
     }

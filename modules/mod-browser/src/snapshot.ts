@@ -111,6 +111,49 @@ export function keyCanSubmit(key: string, controlSubmits: boolean): boolean {
   return controlSubmits && (final === 'space' || final === 'spacebar' || final === ' ');
 }
 
+/** Name, code and number of the keys that do something other than typing a character, by their lower-case spelling. */
+const NAMED_KEYS: Readonly<Record<string, readonly [key: string, code: string, keyCode: number]>> = {
+  enter: ['Enter', 'Enter', 13],
+  return: ['Enter', 'Enter', 13],
+  numpadenter: ['Enter', 'NumpadEnter', 13],
+  space: [' ', 'Space', 32],
+  spacebar: [' ', 'Space', 32],
+  ' ': [' ', 'Space', 32],
+  tab: ['Tab', 'Tab', 9],
+  escape: ['Escape', 'Escape', 27],
+  esc: ['Escape', 'Escape', 27],
+  backspace: ['Backspace', 'Backspace', 8],
+  delete: ['Delete', 'Delete', 46],
+  home: ['Home', 'Home', 36],
+  end: ['End', 'End', 35],
+  pageup: ['PageUp', 'PageUp', 33],
+  pagedown: ['PageDown', 'PageDown', 34],
+  arrowup: ['ArrowUp', 'ArrowUp', 38],
+  arrowdown: ['ArrowDown', 'ArrowDown', 40],
+  arrowleft: ['ArrowLeft', 'ArrowLeft', 37],
+  arrowright: ['ArrowRight', 'ArrowRight', 39],
+};
+
+const KEY_MODIFIERS: Readonly<Record<string, number>> = { alt: 1, control: 2, ctrl: 2, meta: 4, cmd: 4, command: 4, shift: 8 };
+
+/** What Chromium needs to press this key as a person would, e.g. `Enter`, `a` or `Control+Enter`. */
+export function keyPressEvent(spelling: string): Record<string, string | number> {
+  const isPlus = spelling.length > 1 && spelling.endsWith('+');
+  const parts = isPlus ? spelling.slice(0, -1).split('+') : spelling.split('+');
+  const last = isPlus || spelling === '+' ? '+' : parts.pop() ?? spelling;
+  const modifiers = parts.reduce((sum, name) => sum | (KEY_MODIFIERS[name.trim().toLowerCase()] ?? 0), 0);
+  const [key, code, keyCode] = NAMED_KEYS[last.toLowerCase()]
+    ?? [last, /^[a-z]$/i.test(last) ? `Key${last.toUpperCase()}` : '', last.length === 1 ? last.toUpperCase().charCodeAt(0) : 0];
+  const text = key === 'Enter' ? '\r' : key === ' ' ? ' ' : undefined;
+  return {
+    key,
+    ...(code ? { code } : {}),
+    ...(keyCode ? { windowsVirtualKeyCode: keyCode } : {}),
+    modifiers,
+    ...(text !== undefined && (modifiers & ~8) === 0 ? { text, unmodifiedText: text } : {}),
+  };
+}
+
 /**
  * Determine whether an action on a snapshot control can trigger an outward form submission
  * (clicking a submit button or pressing a form-submitting key inside a form field / submit control).

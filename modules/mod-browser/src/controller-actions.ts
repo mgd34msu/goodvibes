@@ -19,6 +19,7 @@ import {
   FIND_ELEMENT_DEEP_HELPER,
   isFormSubmittingAction,
   keyCanSubmit,
+  keyPressEvent,
   type BrowserControlSnapshot,
   type BrowserPageControlSnapshot,
   type RawDomControl,
@@ -623,7 +624,7 @@ export async function actRefInternalImpl(
           if (_fsl !== ${JSON.stringify(expectedActivationState.formSubmitLabel ?? '')}) return 'toctou_form_submit_changed';
           if (_tsig !== ${JSON.stringify(expectedActivationState.targetSignature ?? '')}) return 'toctou_targets_changed';`
           : '';
-        const expr = `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (!el) return false;${toctouPressGuard} el.focus(); el.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true })); el.dispatchEvent(new KeyboardEvent('keyup', { key: ${JSON.stringify(key)}, bubbles: true })); return true; })()`;
+        const expr = `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (!el) return false;${toctouPressGuard} el.focus(); if (el.getRootNode().activeElement === el) return 'focused'; el.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true })); el.dispatchEvent(new KeyboardEvent('keyup', { key: ${JSON.stringify(key)}, bubbles: true })); return true; })()`;
         const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, frame);
         const rawPressVal = (res['result'] as { value?: unknown } | undefined)?.value;
         if (typeof rawPressVal === 'string' && rawPressVal.startsWith('toctou_')) {
@@ -631,6 +632,12 @@ export async function actRefInternalImpl(
         }
         if (!Boolean(rawPressVal)) {
           throw new Error(`Failed to press "${key}" on "${input.ref}" (element no longer attached)`);
+        }
+        if (rawPressVal === 'focused') {
+          // A key event made by a script is ignored by the browser itself: only a real one sends a form or moves on.
+          const event = keyPressEvent(key);
+          await cdp.send('Input.dispatchKeyEvent', { type: 'text' in event ? 'keyDown' : 'rawKeyDown', ...event });
+          await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
         }
         return { ok: true, ref: input.ref, action: 'press', control: ctrl };
       }

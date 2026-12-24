@@ -1015,13 +1015,6 @@ export function populateOptInCatalog(deps: {
       if (principal?.kind === 'device') return 'paired-channel';
       return 'remote-unpaired';
     },
-    isHomeAssistantDevicePaired: (deviceId) => {
-      const principal = requestPrincipalStorage.getStore();
-      if (!principal || !live.remoteAccessService) return false;
-      if (!live.remoteAccessService.isDeviceActive(deviceId)) return false;
-      if (principal.kind === 'owner') return true;
-      return principal.kind === 'device' && principal.deviceId === deviceId;
-    },
     onHomeAssistantTurn: channelBridge.handleHomeAssistantTurn,
     onVolumeAlert: (alert) => {
       if (live.daemonStopped || sink.isClosed()) return;

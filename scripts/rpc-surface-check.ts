@@ -118,6 +118,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'calendar.syncMicrosoftGraph': 'agent',
   'calendar.upsert': 'ui',
   'calibration.reload': 'admin',
+  'channels.createAccountCode': 'ui',
   'channels.delegated.list': 'admin',
   'channels.delegated.resolve': 'admin',
   'channels.discord.startGateway': 'internal',

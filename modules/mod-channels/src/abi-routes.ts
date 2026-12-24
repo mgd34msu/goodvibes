@@ -1,5 +1,6 @@
 import type { ModuleContext } from '@goodvibes/contracts';
 import type { ChannelManager } from './index.ts';
+import { isDroppedInbound } from './own-accounts.ts';
 import { verifySlackWebhookSignature } from './slack-socket.ts';
 import {
   parseWhatsAppWebhookMessages,
@@ -146,9 +147,7 @@ export function registerChannelsAbiHandlers(
                 });
                 accepted += 1;
               } catch (err) {
-                if (!(err instanceof Error && /Duplicate inbound channel message/i.test(err.message))) {
-                  throw err;
-                }
+                if (!isDroppedInbound(err)) throw err;
               }
             }
           }

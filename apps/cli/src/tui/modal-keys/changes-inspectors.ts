@@ -34,6 +34,7 @@ import {
   checkOrArmModalConfirm,
   clearModalConfirm,
 } from './loaders.ts';
+import { createAccountCode, followAccountCodes } from './channel-account-code.ts';
 
 export function switchChangesScope(
   tui: TuiSessionState,
@@ -566,8 +567,10 @@ export function handleInspectorModalKey(
         wm.items = fresh.items;
         const nextFiltered = filterInspectorItems(wm.items, wm.query);
         wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
+        wm.primaryHint = fresh.primaryHint;
         wm.statusNotice = `✓ Refreshed (${fresh.items.length} items)`;
         actions.renderNow();
+        followAccountCodes(tui, actions, wm);
       })
       .catch((err) => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
@@ -658,6 +661,8 @@ export function handleInspectorModalKey(
             actions.renderNow();
           }
         });
+    } else if (wm.resourceKind === 'channels') {
+      if (wm.primaryHint) createAccountCode(tui, actions, wm, focused);
     } else if (wm.resourceKind === 'workflows') {
       const wfOpKey = `wf:run:${focused.id}`;
       if (isModalInFlight(wm, wfOpKey)) return;

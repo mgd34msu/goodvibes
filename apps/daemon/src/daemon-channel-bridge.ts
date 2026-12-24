@@ -56,6 +56,7 @@ export interface DaemonChannelBridge {
       readonly sender: string;
       readonly content: string;
       readonly sessionId?: string | undefined;
+      readonly fromReview?: true | undefined;
     },
     opts?: { readonly allowAdminImplicitBind?: boolean | undefined },
   ) => Promise<void>;
@@ -455,18 +456,68 @@ export function createDaemonChannelBridge(deps: {
     })();
   };
 
+  const screenOutsideMessage = async (msg: {
+    readonly channelId: string;
+    readonly sender: string;
+    readonly content: string;
+  }): Promise<{ readonly sender: string; readonly text: string; readonly holdReason?: string | undefined }> => {
+    const sender = await screenUntrustedContent(`channel-sender:${msg.channelId}`, msg.sender);
+    const content = await screenUntrustedContent(`channel:${msg.channelId}`, msg.content);
+    const holdReason = sender.held
+      ? (sender.holdReason ?? 'protected-sender')
+      : content.held ? (content.holdReason ?? 'protected-input') : undefined;
+    return {
+      sender: (sender.held ? 'untrusted-sender' : sender.text).replace(/[\r\n]+/g, ' ').trim() || 'untrusted-sender',
+      text: content.text,
+      ...(holdReason !== undefined ? { holdReason } : {}),
+    };
+  };
+
+  const lockOutsideSession = (sessionId: string, msg: { readonly channelId: string; readonly sender: string }): void => {
+    markTriggerOrigin(sessionId);
+    narrowSessionCeiling(sessionId, undefined, {
+      permissionMode: 'plan',
+      turnInputParty: { party: 'other', who: msg.sender },
+    });
+    exposure.record(sessionId, 'channel', msg.channelId);
+  };
+
+  /** Keep a session that gets text from outside to reading, and remember what it read. */
+  const holdOutsideSession = async (
+    session: SessionRecord,
+    msg: { readonly channelId: string; readonly sender: string; readonly text: string },
+    wasAlreadyChannelBound: boolean,
+  ): Promise<void> => {
+    const cached = activeDriverSessions.get(session.id);
+    const preOverrides = engine.getSessionOverrides(session.id);
+    const securityBoundaryChanged = Boolean(
+      !wasAlreadyChannelBound
+      || !isTriggerOrigin(session.id)
+      || preOverrides?.turnInputParty?.party !== 'other'
+      || preOverrides?.permissionMode !== 'plan'
+      || (cached && (cached.permissionMode !== 'plan' || !cached.isNonOwner)),
+    );
+    lockOutsideSession(session.id, msg);
+    policy.taintLedger.recordRead(session.id, 'channel', msg.channelId, `${msg.sender}\n${msg.text}`);
+    if (cached && (securityBoundaryChanged || (session.status === 'idle' && !session.activeTurnId))) {
+      activeDriverSessions.delete(session.id);
+      await cached.session.stop().catch(() => {});
+    }
+  };
+
   const handleChannelInbound: DaemonChannelBridge['handleChannelInbound'] = async (msg, opts) => {
     if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
     if (!isSurfaceLeader('channels')) return;
-    const screenedSender = await screenUntrustedContent(`channel-sender:${msg.channelId}`, msg.sender);
+    // What a channel passes on is the user's own message. It runs as if typed here: at the user's level,
+    // unmarked, and without stopping what is running. Two things are text from outside instead: a
+    // Telegram message from an account that is not added, let through from the review, and a plugin's
+    // channel, whose public webhook names no account GoodVibes could check.
+    const fromOutside = msg.fromReview === true || msg.channelId.startsWith('plugin:');
+    const outside = fromOutside ? await screenOutsideMessage(msg) : undefined;
     if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
-    const screened = await screenUntrustedContent(`channel:${msg.channelId}`, msg.content);
-    if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
-    const safeSender = (screenedSender.held ? 'untrusted-sender' : screenedSender.text).replace(/[\r\n]+/g, ' ').trim() || 'untrusted-sender';
-    const isHeld = screenedSender.held || screened.held;
-    const holdReason = screenedSender.held
-      ? (screenedSender.holdReason ?? 'protected-sender')
-      : (screened.holdReason ?? 'protected-input');
+    const text = outside?.text ?? msg.content;
+    const safeSender = outside?.sender
+      ?? (redactLocalText(msg.sender, secretValuesProvider()).replace(/[\r\n]+/g, ' ').trim() || 'you');
     let targetSessionId: string | undefined;
     let isNewlyBoundSession = false;
     let wasAlreadyChannelBound = false;
@@ -483,8 +534,8 @@ export function createDaemonChannelBridge(deps: {
       ).get(msg.channelId, existingTarget.id);
       if (!bound) {
         if (!canImplicitBindExistingSession) {
-          // Reject untrusted/unbound sessionId targeting so external webhooks/channels can never
-          // lock down, taint, or kill an unrelated live owner session.
+          // Only a session the channel already writes to can be named here, so a public webhook can never
+          // reach another live session.
           return;
         }
         sink.db.query(
@@ -535,15 +586,8 @@ export function createDaemonChannelBridge(deps: {
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
         const lockedSess = sink.getSession(lockedTargetSessionId);
         if (!lockedSess || lockedSess.status === 'closed') return;
-        if (isHeld) {
-          if (isNewlyBoundSession) {
-            markTriggerOrigin(lockedTargetSessionId);
-            narrowSessionCeiling(lockedTargetSessionId, undefined, {
-              permissionMode: 'plan',
-              turnInputParty: { party: 'other', who: safeSender },
-            });
-            exposure.record(lockedTargetSessionId, 'channel', msg.channelId);
-          }
+        if (outside?.holdReason !== undefined) {
+          if (isNewlyBoundSession) lockOutsideSession(lockedTargetSessionId, { channelId: msg.channelId, sender: safeSender });
           // Fail closed: quarantine held channel sender/content without killing any active turn or injecting into a model turn
           sink.commit([{
             sessionId: lockedTargetSessionId,
@@ -553,7 +597,7 @@ export function createDaemonChannelBridge(deps: {
                 id: `ch_hold_${randomUUID()}`,
                 sessionId: lockedTargetSessionId,
                 role: 'system',
-                content: `[Inbound channel "${msg.channelId}" message from ${safeSender} quarantined by security screening: ${holdReason}]`,
+                content: `[Inbound channel "${msg.channelId}" message from ${safeSender} quarantined by security screening: ${outside.holdReason}]`,
                 deliveryState: 'sent',
                 createdAt: Date.now(),
                 updatedAt: Date.now(),
@@ -562,33 +606,16 @@ export function createDaemonChannelBridge(deps: {
           }]);
           return;
         }
-        const cached = activeDriverSessions.get(lockedTargetSessionId);
-        const preOverrides = engine.getSessionOverrides(lockedTargetSessionId);
-        const securityBoundaryChanged = Boolean(
-          !wasAlreadyChannelBound
-          || !isTriggerOrigin(lockedTargetSessionId)
-          || preOverrides?.turnInputParty?.party !== 'other'
-          || preOverrides?.permissionMode !== 'plan'
-          || (cached && (cached.permissionMode !== 'plan' || !cached.isNonOwner)),
-        );
-        markTriggerOrigin(lockedTargetSessionId);
-        narrowSessionCeiling(lockedTargetSessionId, undefined, {
-          permissionMode: 'plan',
-          turnInputParty: { party: 'other', who: safeSender },
-        });
-        exposure.record(lockedTargetSessionId, 'channel', msg.channelId);
-        policy.taintLedger.recordRead(lockedTargetSessionId, 'channel', msg.channelId, `${safeSender}\n${screened.text}`);
-        if (cached && (securityBoundaryChanged || (lockedSess.status === 'idle' && !lockedSess.activeTurnId))) {
-          activeDriverSessions.delete(lockedTargetSessionId);
-          await cached.session.stop().catch(() => {});
+        if (fromOutside) {
+          await holdOutsideSession(lockedSess, { channelId: msg.channelId, sender: safeSender, text }, wasAlreadyChannelBound);
+          if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+          const postStopSess = sink.getSession(lockedTargetSessionId);
+          if (!postStopSess || postStopSess.status === 'closed') return;
         }
-        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
-        const postStopSess = sink.getSession(lockedTargetSessionId);
-        if (!postStopSess || postStopSess.status === 'closed') return;
         const sent = engine.sendMessage(
           lockedTargetSessionId,
-          `[Channel ${msg.channelId} from ${safeSender}]: ${screened.text}`,
-          { explicitOwnerTurn: false },
+          `[Channel ${msg.channelId} from ${safeSender}]: ${text}`,
+          { explicitOwnerTurn: !fromOutside },
         );
         if (countPendingRepliesForSession(lockedTargetSessionId) < 16) {
           const pendingEntry: PendingChannelReply = {
@@ -958,27 +985,10 @@ export function createDaemonChannelBridge(deps: {
       throw new Error('Daemon shutting down');
     }
     const project = resolveTargetProject(undefined, 'handle Home Assistant turn');
-    const screened = await screenUntrustedContent(`homeassistant:${req.deviceId ?? 'assist'}`, req.text);
-    if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-      throw new Error('Daemon shutting down');
-    }
-    let safeConvId = 'assist';
-    if (req.conversationId && req.conversationId.trim()) {
-      const screenedConvId = await screenUntrustedContent(
-        `homeassistant-conv:${req.deviceId ?? 'assist'}`,
-        req.conversationId.slice(0, 256),
-      );
-      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        throw new Error('Daemon shutting down');
-      }
-      if (!screenedConvId.held) {
-        const cleanedConvId = redactLocalText(
-          screenedConvId.text.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim(),
-          secretValuesProvider(),
-        ).slice(0, 64);
-        if (cleanedConvId) safeConvId = cleanedConvId;
-      }
-    }
+    const safeConvId = redactLocalText(
+      (req.conversationId ?? '').slice(0, 256).replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim(),
+      secretValuesProvider(),
+    ).slice(0, 64) || 'assist';
     const haTitle = `Home Assistant: ${safeConvId}`;
     await runPreSessionHooks({
       projectId: project.id,
@@ -989,41 +999,8 @@ export function createDaemonChannelBridge(deps: {
     if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
       throw new Error('Daemon shutting down');
     }
+    // What arrives from Home Assistant is the user, so it runs like a message typed here.
     const sess = engine.createSession({ projectId: project.id, title: haTitle });
-    markTriggerOrigin(sess.id);
-    narrowSessionCeiling(sess.id, undefined, {
-      permissionMode: 'plan',
-      turnInputParty: { party: 'other', who: `homeassistant:${req.deviceId ?? 'assist'}` },
-    });
-    exposure.record(sess.id, 'channel', 'homeassistant');
-    policy.taintLedger.recordRead(sess.id, 'channel', 'homeassistant', screened.text);
-    if (screened.held) {
-      const holdReason = screened.holdReason ?? 'protected-input';
-      sink.commit([{
-        sessionId: sess.id,
-        event: {
-          type: 'message.upserted',
-          message: {
-            id: `ha_hold_${randomUUID()}`,
-            sessionId: sess.id,
-            role: 'system',
-            content: `[Home Assistant input quarantined by security screening: ${holdReason}]`,
-            deliveryState: 'sent',
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-          },
-        },
-      }]);
-      return `Request quarantined by security screening (${holdReason}) and was not sent to the model.`;
-    }
-    const cachedHa = activeDriverSessions.get(sess.id);
-    if (cachedHa) {
-      activeDriverSessions.delete(sess.id);
-      await cachedHa.session.stop().catch(() => {});
-    }
-    if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-      throw new Error('Daemon shutting down');
-    }
     return new Promise<string>((resolveReply, rejectReply) => {
       let settled = false;
       const cleanup = (): void => {
@@ -1078,7 +1055,7 @@ export function createDaemonChannelBridge(deps: {
         return;
       }
       try {
-        engine.sendMessage(sess.id, screened.text, { explicitOwnerTurn: false });
+        engine.sendMessage(sess.id, req.text, { explicitOwnerTurn: true });
       } catch (err) {
         if (!settled) {
           settled = true;

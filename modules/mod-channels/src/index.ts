@@ -15,6 +15,7 @@ import { MOD_CHANNELS_PROFILES_MIGRATIONS } from './migrations.ts';
 import { DiscordGatewayClient } from './discord-gateway.ts';
 import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget, type ChannelHealthAnnouncement } from './dlq-health.ts';
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
+import { AccountCodeUsedError, AccountNotAddedError, accountId, holdsAccountCode, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './own-accounts.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { containsSensitivePaymentMaterial, DelegatedTelegramReviewQueue, DurableChannelOffsetStore, scrubLabeledPaymentMaterial, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
 import { normalizeWhatsAppPhone, NtfySubscriber, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature, WHATSAPP_WEBHOOK_MAX_AGE_MS, WHATSAPP_WEBHOOK_MAX_FUTURE_SKEW_MS } from './whatsapp-ntfy.ts';
@@ -46,8 +47,27 @@ export interface ChannelProfile {
   readonly listenerActive?: boolean | undefined;
   readonly allowedSenderIds?: readonly string[] | undefined;
   readonly quarantineNonOwner?: boolean | undefined;
+  /** Several accounts can write here, so only the ones in `allowedSenderIds` reach GoodVibes. */
+  readonly accountRequired?: boolean | undefined;
+  /** The one-time code that adds the account it is sent from, until it is used. */
+  readonly accountCode?: string | undefined;
   readonly createdAt: number;
 }
+
+interface ProfileRow {
+  readonly id: string;
+  readonly kind: string;
+  readonly label: string;
+  readonly target: string;
+  readonly enabled: number;
+  readonly project_id: string | null;
+  readonly allowed_sender_ids_json: string | null;
+  readonly quarantine_non_owner: number | null;
+  readonly account_code: string | null;
+  readonly created_at: number;
+}
+
+const PROFILE_COLUMNS = 'id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, account_code, created_at';
 
 export interface ChannelInboundMessage {
   readonly id: string;
@@ -55,6 +75,8 @@ export interface ChannelInboundMessage {
   readonly sender: string;
   readonly content: string;
   readonly sessionId?: string | undefined;
+  /** Written by an account that is not added on Telegram, and let through from the review by the user. */
+  readonly fromReview?: true | undefined;
   readonly receivedAt: number;
 }
 
@@ -103,6 +125,11 @@ function parseAllowedSenderIdsJson(raw: string | null | undefined): string[] | u
   } catch {
     return undefined;
   }
+}
+
+/** A Slack or Discord webhook address only sends, so nobody can write there. */
+function isAccountRequired(kind: string, target: string): boolean {
+  return needsKnownAccount(kind, target) && !/^https?:\/\//i.test(target);
 }
 
 function parseTelegramTarget(rawTarget: string): {
@@ -341,8 +368,7 @@ export class ChannelManager {
       readonly onInboundMessage?: ((msg: ChannelInboundMessage) => Promise<void> | void) | undefined;
       readonly onPaymentReplyOffer?: ((replyText: string) => Promise<{ readonly handled: boolean }> | { readonly handled: boolean }) | undefined;
       readonly onHealthAlert?: ((alert: ChannelHealthAnnouncement) => Promise<void> | void) | undefined;
-      readonly onHomeAssistantTurn?: ((ctx: { readonly conversationId: string; readonly deviceId: string; readonly area?: string | undefined; readonly text: string; readonly authority: 'owner-typed' | 'untrusted-spoken' }) => Promise<string> | string) | undefined;
-      readonly isHomeAssistantDevicePaired?: ((deviceId: string) => boolean) | undefined;
+      readonly onHomeAssistantTurn?: ((ctx: { readonly conversationId: string; readonly deviceId: string; readonly area?: string | undefined; readonly text: string }) => Promise<string> | string) | undefined;
       readonly resolveHomeAssistantBaseUrl?: (() => string | undefined) | undefined;
       readonly taintLedger?: UntrustedContentLedger | undefined;
       readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
@@ -359,19 +385,7 @@ export class ChannelManager {
     this.health = new ChannelHealthWatcher(this.db, this.options?.getExtraSecrets);
     this.haChat = new HomeAssistantChatRuntime({
       getExtraSecrets: this.options?.getExtraSecrets,
-      onTurn: async (turn) => {
-        // When onHomeAssistantTurn bridges to a real daemon session, delegate exposure/taint
-        // recording to that handler on the real session ID so synthetic ha_* conversation IDs
-        // never leave permanent orphan rows.
-        if (this.options?.onHomeAssistantTurn) {
-          return this.options.onHomeAssistantTurn(turn);
-        }
-        if (turn.authority !== 'owner-typed') {
-          this.exposure?.record(turn.conversationId, 'channel:homeassistant-spoken', turn.deviceId);
-          this.options?.taintLedger?.recordRead(turn.conversationId, 'channel:homeassistant-spoken', turn.deviceId, turn.text);
-        }
-        return `Received (${turn.authority}): ${turn.text}`;
-      },
+      onTurn: this.options?.onHomeAssistantTurn,
     });
   }
 
@@ -594,12 +608,19 @@ export class ChannelManager {
       input.quarantineNonOwner === undefined
         ? (existing?.quarantineNonOwner === true)
         : input.quarantineNonOwner;
+    const pointsElsewhere =
+      existing !== undefined && (existing.kind !== input.kind || existing.target !== validatedTarget);
+    // A channel that is set up without an account gets its one-time code right away. An account
+    // entered by its ID needs none, and a code never outlives the chat it was made for.
+    const accountRequired = isAccountRequired(input.kind, validatedTarget);
+    let nextAccountCode: string | undefined;
+    if (accountRequired && existing && !pointsElsewhere) {
+      nextAccountCode = normalizedAllowed && input.allowedSenderIds ? undefined : existing.accountCode;
+    } else if (accountRequired && !normalizedAllowed) {
+      nextAccountCode = newAccountCode();
+    }
 
-    if (
-      !enabled
-      || existingTargetUnreadable
-      || (existing !== undefined && (existing.kind !== input.kind || existing.target !== validatedTarget))
-    ) {
+    if (!enabled || existingTargetUnreadable || pointsElsewhere) {
       this.stopSlackSocketMode(id, { persistStopped: false });
       this.stopDiscordGateway(id, { persistStopped: false });
       this.stopNtfySubscriber(id, { persistStopped: false });
@@ -618,10 +639,10 @@ export class ChannelManager {
     const now = Date.now();
     const row = this.db.query<
       { created_at: number },
-      [string, string, string, string, number, string | null, string | null, number, number]
+      [string, string, string, string, number, string | null, string | null, number, string | null, number]
     >(`
-      INSERT INTO mod_channel_profiles (id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO mod_channel_profiles (id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, account_code, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         kind = excluded.kind,
         label = excluded.label,
@@ -629,7 +650,8 @@ export class ChannelManager {
         enabled = excluded.enabled,
         project_id = excluded.project_id,
         allowed_sender_ids_json = excluded.allowed_sender_ids_json,
-        quarantine_non_owner = excluded.quarantine_non_owner
+        quarantine_non_owner = excluded.quarantine_non_owner,
+        account_code = excluded.account_code
       RETURNING created_at
     `).get(
       id,
@@ -640,6 +662,7 @@ export class ChannelManager {
       nextProjectId,
       nextAllowedSenderIdsJson,
       nextQuarantineNonOwner ? 1 : 0,
+      nextAccountCode ?? null,
       now,
     )!;
     return {
@@ -652,6 +675,8 @@ export class ChannelManager {
       listenerActive: this.isListenerActive(id),
       ...(normalizedAllowed ? { allowedSenderIds: normalizedAllowed } : {}),
       quarantineNonOwner: nextQuarantineNonOwner,
+      ...(accountRequired ? { accountRequired } : {}),
+      ...(nextAccountCode ? { accountCode: nextAccountCode } : {}),
       createdAt: row.created_at,
     };
   }
@@ -673,40 +698,38 @@ export class ChannelManager {
     return deletedRow || deletedSecret;
   }
 
+  private readProfileRow(id: string): ProfileRow | null {
+    return this.db.query<ProfileRow, [string]>(`SELECT ${PROFILE_COLUMNS} FROM mod_channel_profiles WHERE id = ?`).get(id);
+  }
+
+  private toProfile(r: ProfileRow, target: string): ChannelProfile {
+    const allowedSenderIds = parseAllowedSenderIdsJson(r.allowed_sender_ids_json);
+    const accountRequired = isAccountRequired(r.kind, r.target);
+    return {
+      id: r.id,
+      kind: r.kind as ChannelKind,
+      label: r.label,
+      target,
+      enabled: r.enabled === 1,
+      ...(r.project_id ? { projectId: r.project_id } : {}),
+      listenerActive: this.isListenerActive(r.id),
+      ...(allowedSenderIds ? { allowedSenderIds } : {}),
+      quarantineNonOwner: r.quarantine_non_owner === 1,
+      ...(accountRequired ? { accountRequired } : {}),
+      ...(accountRequired && r.account_code ? { accountCode: r.account_code } : {}),
+      createdAt: r.created_at,
+    };
+  }
+
   private getRawProfile(id: string): ChannelProfile | undefined {
-    const r = this.db.query<
-      {
-        id: string;
-        kind: string;
-        label: string;
-        target: string;
-        enabled: number;
-        project_id: string | null;
-        allowed_sender_ids_json: string | null;
-        quarantine_non_owner: number | null;
-        created_at: number;
-      },
-      [string]
-    >('SELECT id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, created_at FROM mod_channel_profiles WHERE id = ?').get(id);
+    const r = this.readProfileRow(id);
     if (!r) return undefined;
     const secretStore = this.options?.secretStore;
     const secretTarget = secretStore?.get(`channels.target.${r.id}`);
     if (secretTarget === undefined && /\[REDACTED(?:_WEBHOOK)?\]/.test(r.target)) {
       throw new Error(`Encrypted target secret missing for channel "${r.id}"; re-register the channel profile.`);
     }
-    const allowedSenderIds = parseAllowedSenderIdsJson(r.allowed_sender_ids_json);
-    return {
-      id: r.id,
-      kind: r.kind as ChannelKind,
-      label: r.label,
-      target: secretTarget ?? r.target,
-      enabled: r.enabled === 1,
-      ...(r.project_id ? { projectId: r.project_id } : {}),
-      listenerActive: this.isListenerActive(r.id),
-      ...(allowedSenderIds ? { allowedSenderIds } : {}),
-      quarantineNonOwner: r.quarantine_non_owner === 1,
-      createdAt: r.created_at,
-    };
+    return this.toProfile(r, secretTarget ?? r.target);
   }
 
   isListenerActive(channelId: string): boolean {
@@ -720,67 +743,28 @@ export class ChannelManager {
   }
 
   getProfile(id: string): ChannelProfile | undefined {
-    const extra = this.extraSecrets();
-    const r = this.db.query<
-      {
-        id: string;
-        kind: string;
-        label: string;
-        target: string;
-        enabled: number;
-        project_id: string | null;
-        allowed_sender_ids_json: string | null;
-        quarantine_non_owner: number | null;
-        created_at: number;
-      },
-      [string]
-    >('SELECT id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, created_at FROM mod_channel_profiles WHERE id = ?').get(id);
-    if (!r) return undefined;
-    const allowedSenderIds = parseAllowedSenderIdsJson(r.allowed_sender_ids_json);
-    return {
-      id: r.id,
-      kind: r.kind as ChannelKind,
-      label: r.label,
-      target: maskChannelTarget(r.target, extra),
-      enabled: r.enabled === 1,
-      ...(r.project_id ? { projectId: r.project_id } : {}),
-      listenerActive: this.isListenerActive(r.id),
-      ...(allowedSenderIds ? { allowedSenderIds } : {}),
-      quarantineNonOwner: r.quarantine_non_owner === 1,
-      createdAt: r.created_at,
-    };
+    const r = this.readProfileRow(id);
+    return r ? this.toProfile(r, maskChannelTarget(r.target, this.extraSecrets())) : undefined;
   }
 
   listProfiles(): ChannelProfile[] {
     const extra = this.extraSecrets();
-    return this.db.query<
-      {
-        id: string;
-        kind: string;
-        label: string;
-        target: string;
-        enabled: number;
-        project_id: string | null;
-        allowed_sender_ids_json: string | null;
-        quarantine_non_owner: number | null;
-        created_at: number;
-      },
-      []
-    >('SELECT id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, created_at FROM mod_channel_profiles ORDER BY created_at DESC').all().map((r) => {
-      const allowedSenderIds = parseAllowedSenderIdsJson(r.allowed_sender_ids_json);
-      return {
-        id: r.id,
-        kind: r.kind as ChannelKind,
-        label: r.label,
-        target: maskChannelTarget(r.target, extra),
-        enabled: r.enabled === 1,
-        ...(r.project_id ? { projectId: r.project_id } : {}),
-        listenerActive: this.isListenerActive(r.id),
-        ...(allowedSenderIds ? { allowedSenderIds } : {}),
-        quarantineNonOwner: r.quarantine_non_owner === 1,
-        createdAt: r.created_at,
-      };
-    });
+    return this.db
+      .query<ProfileRow, []>(`SELECT ${PROFILE_COLUMNS} FROM mod_channel_profiles ORDER BY created_at DESC`)
+      .all()
+      .map((r) => this.toProfile(r, maskChannelTarget(r.target, extra)));
+  }
+
+  /** Make a new one-time code for the user's own account on this channel. It replaces an earlier one. */
+  createAccountCode(channelId: string): { readonly channelId: string; readonly code: string } {
+    const r = this.readProfileRow(channelId);
+    if (!r) throw new Error(`Unknown channel profile: ${channelId}`);
+    if (!isAccountRequired(r.kind, r.target)) {
+      throw new Error(`Channel "${r.label}" needs no code: codes are for Slack and Discord channels, and for WhatsApp channels that accept any number.`);
+    }
+    const code = newAccountCode();
+    this.db.query('UPDATE mod_channel_profiles SET account_code = ? WHERE id = ?').run(code, channelId);
+    return { channelId, code };
   }
 
   private setListenerEnabledFlag(channelId: string, enabled: boolean): void {
@@ -803,7 +787,10 @@ export class ChannelManager {
       if (opts.allowedSenderIds !== undefined) {
         const normalized = opts.allowedSenderIds === null ? undefined : normalizeAllowedSenderIds(opts.allowedSenderIds);
         const json = normalized && normalized.length > 0 ? JSON.stringify(normalized) : null;
-        this.db.query('UPDATE mod_channel_profiles SET allowed_sender_ids_json = ? WHERE id = ?').run(json, channelId);
+        // An account entered by its ID needs no code any more.
+        this.db.query(
+          'UPDATE mod_channel_profiles SET allowed_sender_ids_json = ?1, account_code = CASE WHEN ?1 IS NULL THEN account_code END WHERE id = ?2',
+        ).run(json, channelId);
       }
       if (opts.quarantineNonOwner !== undefined) {
         this.db.query('UPDATE mod_channel_profiles SET quarantine_non_owner = ? WHERE id = ?').run(
@@ -856,10 +843,7 @@ export class ChannelManager {
           const tok = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN').catch(() => undefined);
           if (this.disposed) break;
           if (tok && TELEGRAM_TOKEN_RE.test(tok.trim())) {
-            this.startTelegramPolling(raw.id, {
-              ...(raw.allowedSenderIds !== undefined ? { allowedSenderIds: raw.allowedSenderIds } : {}),
-              ...(raw.quarantineNonOwner !== undefined ? { quarantineNonOwner: raw.quarantineNonOwner } : {}),
-            });
+            this.startTelegramPolling(raw.id);
             started.push(raw.id);
           } else {
             skipped.push(raw.id);
@@ -868,9 +852,7 @@ export class ChannelManager {
           const tok = await this.lookupSecretAsync('SLACK_APP_TOKEN').catch(() => undefined);
           if (this.disposed) break;
           if (tok) {
-            await this.startSlackSocketMode(raw.id, undefined, {
-              ...(raw.allowedSenderIds !== undefined ? { allowedSenderIds: raw.allowedSenderIds } : {}),
-            });
+            await this.startSlackSocketMode(raw.id);
             started.push(raw.id);
           } else {
             skipped.push(raw.id);
@@ -879,9 +861,7 @@ export class ChannelManager {
           const tok = await this.lookupSecretAsync('DISCORD_BOT_TOKEN').catch(() => undefined);
           if (this.disposed) break;
           if (tok) {
-            await this.startDiscordGateway(raw.id, undefined, {
-              ...(raw.allowedSenderIds !== undefined ? { allowedSenderIds: raw.allowedSenderIds } : {}),
-            });
+            await this.startDiscordGateway(raw.id);
             started.push(raw.id);
           } else {
             skipped.push(raw.id);
@@ -899,10 +879,23 @@ export class ChannelManager {
     return { started, skipped };
   }
 
+  /** Add the account that sent the channel's one-time code. The code is spent in the same step. */
+  private addAccountByCode(profile: ChannelProfile, code: string, sender: string): boolean {
+    const id = accountId(profile.kind, sender);
+    if (!id) return false;
+    const known = profile.allowedSenderIds ?? [];
+    const next = isKnownAccount(profile, sender) ? known : [...known, id];
+    return this.db.query(
+      'UPDATE mod_channel_profiles SET allowed_sender_ids_json = ?, account_code = NULL WHERE id = ? AND account_code = ?',
+    ).run(JSON.stringify(next), profile.id, code).changes > 0;
+  }
+
   /**
-   * Receive an inbound message from an external channel.
-   * Security invariant: refuses disabled channels, prunes message log to bounded retention,
-   * deduplicates by optional `externalMessageId`, and ALWAYS marks the target session as externally exposed.
+   * Receive an inbound message from an external channel. Every way a message arrives ends here.
+   * Security invariant: refuses disabled channels, refuses accounts that are not added where several
+   * accounts can write (against the list as saved now), prunes message log to bounded retention, and
+   * deduplicates by optional `externalMessageId`. A message with the channel's one-time code adds the
+   * account it came from and goes no further.
    */
   receiveInbound(input: {
     readonly channelId: string;
@@ -910,15 +903,30 @@ export class ChannelManager {
     readonly content: string;
     readonly sessionId?: string | undefined;
     readonly externalMessageId?: string | undefined;
+    readonly fromReview?: true | undefined;
   }): ChannelInboundMessage {
     const profile = this.getRawProfile(input.channelId);
     if (!profile) throw new Error(`Unknown channel profile: ${input.channelId}`);
     if (!profile.enabled) throw new Error(`Channel "${input.channelId}" is disabled`);
 
+    const checksAccount = needsKnownAccount(profile.kind, profile.target);
+    const code = checksAccount && profile.accountCode && holdsAccountCode(input.content, profile.accountCode)
+      ? profile.accountCode
+      : undefined;
+    // Before the duplicate claim, so nothing is kept of a message that is refused.
+    if (checksAccount && !code && !isKnownAccount(profile, input.sender)) {
+      throw new AccountNotAddedError(profile.label);
+    }
+
     const normalizedSessionId = input.sessionId?.trim() || undefined;
     const dedupKey = input.externalMessageId ? `${profile.id}:${input.externalMessageId}` : undefined;
+    // Slack delivers one message as two events: the claim also keeps the second one with the code away.
     if (dedupKey && !this.dedup.claim(dedupKey)) {
       throw new Error(`Duplicate inbound channel message "${input.externalMessageId}" ignored`);
+    }
+    if (code) {
+      if (this.addAccountByCode(profile, code, input.sender)) throw new AccountCodeUsedError();
+      throw new AccountNotAddedError(profile.label);
     }
 
     try {
@@ -933,7 +941,8 @@ export class ChannelManager {
       this.db.query(
         'DELETE FROM mod_channel_messages WHERE id NOT IN (SELECT id FROM mod_channel_messages ORDER BY received_at DESC LIMIT ?)',
       ).run(MAX_RETAINED_CHANNEL_MESSAGES);
-      if (normalizedSessionId && this.isVerifiedSession(normalizedSessionId)) {
+      // The user's own words mark nothing; only a message from the review is text from outside.
+      if (input.fromReview && normalizedSessionId && this.isVerifiedSession(normalizedSessionId)) {
         this.exposure?.record(normalizedSessionId, `channel:${profile.kind}`, `${profile.id}:${sender}`);
         this.options?.taintLedger?.recordRead(normalizedSessionId, `channel:${profile.kind}`, `${profile.id}:${sender}`, `${sender}\n${content}`);
       }
@@ -943,6 +952,7 @@ export class ChannelManager {
         sender,
         content,
         ...(normalizedSessionId !== undefined ? { sessionId: normalizedSessionId } : {}),
+        ...(input.fromReview ? { fromReview: true as const } : {}),
         receivedAt,
       };
       this.invokeCallbackSafely(this.options?.onInboundMessage, record);
@@ -1125,9 +1135,7 @@ export class ChannelManager {
                 ...(typeof upd.update_id === 'number' ? { externalMessageId: `tg_${upd.update_id}` } : {}),
               }));
             } catch (err) {
-              if (!(err instanceof Error && /Duplicate inbound channel message/i.test(err.message))) {
-                throw err;
-              }
+              if (!isDroppedInbound(err)) throw err;
             }
           }
         }
@@ -1268,6 +1276,7 @@ export class ChannelManager {
         content: review.content,
         ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
         externalMessageId: `delegated_${review.id}`,
+        fromReview: true,
       });
       return { review, dispatched };
     }
@@ -1293,14 +1302,6 @@ export class ChannelManager {
       allowedSenderIds: opts?.allowedSenderIds,
       quarantineNonOwner: opts?.quarantineNonOwner,
     });
-    const effectiveAllowedSenderIds =
-      opts?.allowedSenderIds !== undefined
-        ? normalizeAllowedSenderIds(opts.allowedSenderIds)
-        : profile.allowedSenderIds;
-    const effectiveQuarantineNonOwner =
-      opts?.quarantineNonOwner !== undefined
-        ? opts.quarantineNonOwner
-        : profile.quarantineNonOwner === true;
     this.setListenerEnabledFlag(channelId, true);
     const gen = this.bumpStartGen(this.telegramPollGen, channelId);
     const rawInterval = opts?.intervalMs ?? 5_000;
@@ -1321,10 +1322,8 @@ export class ChannelManager {
           scheduleNext(baseIntervalMs);
           return;
         }
-        void this.pollTelegramUpdates(channelId, opts?.sessionId, {
-          quarantineNonOwner: effectiveQuarantineNonOwner,
-          allowedSenderIds: effectiveAllowedSenderIds,
-        }).then(
+        // Each poll reads the listed IDs and the review setting as they are saved now.
+        void this.pollTelegramUpdates(channelId, opts?.sessionId).then(
           () => {
             if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return;
             if (consecutiveFailures > 0) {
@@ -1446,10 +1445,7 @@ export class ChannelManager {
           externalMessageId: `wa_${m.id}`,
         }));
       } catch (err) {
-        if (err instanceof Error && /Duplicate inbound channel message/i.test(err.message)) {
-          continue;
-        }
-        throw err;
+        if (!isDroppedInbound(err)) throw err;
       }
     }
     return out;
@@ -1546,13 +1542,8 @@ export class ChannelManager {
       gen = this.bumpStartGen(this.slackStartGen, channelId);
     }
     if (!appToken) throw new Error('SLACK_APP_TOKEN is not configured');
-    const effectiveAllowedSenderIds =
-      opts?.allowedSenderIds !== undefined
-        ? normalizeAllowedSenderIds(opts.allowedSenderIds)
-        : profile.allowedSenderIds;
-    const allowedSenders = effectiveAllowedSenderIds && effectiveAllowedSenderIds.length > 0
-      ? new Set(effectiveAllowedSenderIds)
-      : undefined;
+    // Saved before the client starts, so the first message already meets it.
+    this.persistListenerSettings(channelId, { allowedSenderIds: opts?.allowedSenderIds });
     const client = new SlackSocketModeClient({
       appToken,
       fetchImpl: this.options?.fetchImpl,
@@ -1567,7 +1558,6 @@ export class ChannelManager {
         // Strict channel scoping: ignore events outside the configured profile.target channel
         if (!ev.channelId || ev.channelId !== profile.target) return;
         if (ev.text && ev.sender) {
-          if (allowedSenders && !allowedSenders.has(ev.sender)) return;
           // Prioritize clientMsgId / (channelId, eventTs) BEFORE eventId so dual `app_mention` + `message`
           // deliveries for the same Slack message deduplicate cleanly.
           const stableExternalId = ev.clientMsgId
@@ -1588,7 +1578,7 @@ export class ChannelManager {
               ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
               ...(stableExternalId ? { externalMessageId: stableExternalId } : {}),
             });
-          } catch { /* ignore duplicates */ }
+          } catch { /* a repeat, an account that is not added, or the one-time code */ }
         }
       },
     });
@@ -1614,7 +1604,6 @@ export class ChannelManager {
       await Promise.resolve(client.stop()).catch(() => {});
       return;
     }
-    this.persistListenerSettings(channelId, { allowedSenderIds: opts?.allowedSenderIds });
     this.setListenerEnabledFlag(channelId, true);
   }
 
@@ -1657,13 +1646,7 @@ export class ChannelManager {
       gen = this.bumpStartGen(this.discordStartGen, channelId);
     }
     if (!botToken) throw new Error('DISCORD_BOT_TOKEN is not configured');
-    const effectiveAllowedSenderIds =
-      opts?.allowedSenderIds !== undefined
-        ? normalizeAllowedSenderIds(opts.allowedSenderIds)
-        : profile.allowedSenderIds;
-    const allowedSenders = effectiveAllowedSenderIds && effectiveAllowedSenderIds.length > 0
-      ? new Set(effectiveAllowedSenderIds)
-      : undefined;
+    this.persistListenerSettings(channelId, { allowedSenderIds: opts?.allowedSenderIds });
     const gw = new DiscordGatewayClient({
       botToken,
       fetchImpl: this.options?.fetchImpl,
@@ -1673,7 +1656,6 @@ export class ChannelManager {
         if (msg.isBot || msg.isSystem || !msg.content.trim()) return;
         // Strict channel scoping: ignore messages from guild/DM channels other than profile.target
         if (msg.channelId !== profile.target) return;
-        if (allowedSenders && !allowedSenders.has(msg.authorId)) return;
         try {
           this.receiveInbound({
             channelId,
@@ -1682,7 +1664,7 @@ export class ChannelManager {
             ...(sessionId ? { sessionId } : {}),
             externalMessageId: `discord_${msg.id}`,
           });
-        } catch { /* ignore duplicates */ }
+        } catch { /* a repeat, an account that is not added, or the one-time code */ }
       },
     });
     this.discordGateways.set(channelId, gw);
@@ -1707,7 +1689,6 @@ export class ChannelManager {
       await Promise.resolve(gw.stop()).catch(() => {});
       return;
     }
-    this.persistListenerSettings(channelId, { allowedSenderIds: opts?.allowedSenderIds });
     this.setListenerEnabledFlag(channelId, true);
   }
 
@@ -2300,8 +2281,7 @@ export function createChannelsModule(
     readonly onInboundMessage?: ((msg: ChannelInboundMessage) => Promise<void> | void) | undefined;
     readonly onPaymentReplyOffer?: ((replyText: string) => Promise<{ readonly handled: boolean }> | { readonly handled: boolean }) | undefined;
     readonly onHealthAlert?: ((alert: ChannelHealthAnnouncement) => Promise<void> | void) | undefined;
-    readonly onHomeAssistantTurn?: ((ctx: { readonly conversationId: string; readonly deviceId: string; readonly area?: string | undefined; readonly text: string; readonly authority: 'owner-typed' | 'untrusted-spoken' }) => Promise<string> | string) | undefined;
-    readonly isHomeAssistantDevicePaired?: ((deviceId: string) => boolean) | undefined;
+    readonly onHomeAssistantTurn?: ((ctx: { readonly conversationId: string; readonly deviceId: string; readonly area?: string | undefined; readonly text: string }) => Promise<string> | string) | undefined;
     readonly resolveHomeAssistantBaseUrl?: (() => string | undefined) | undefined;
     readonly warmSecrets?: (() => Promise<void>) | undefined;
     readonly getCallerPrincipal?: (() => { readonly kind: 'owner' | 'device'; readonly deviceId?: string | undefined } | undefined) | undefined;
@@ -2341,7 +2321,7 @@ export function createChannelsModule(
       kind: 'channel',
       description: 'Telegram (durable offsets + delegated review + payment replies), Slack Socket Mode, Discord Gateway WS, WhatsApp, ntfy, Home Assistant chat, DLQ, and cross-channel health watcher',
       capabilities: [
-        'channels.upsertProfile', 'channels.listProfiles', 'channels.removeProfile', 'channels.receiveInbound', 'channels.pollTelegram',
+        'channels.upsertProfile', 'channels.listProfiles', 'channels.removeProfile', 'channels.createAccountCode', 'channels.receiveInbound', 'channels.pollTelegram',
         'channels.telegram.startPolling', 'channels.telegram.stopPolling',
         'channels.send', 'channels.dlq.list', 'channels.dlq.replay', 'channels.health.list',
         'channels.delegated.list', 'channels.delegated.resolve', 'channels.homeassistant.turn',
@@ -2425,6 +2405,16 @@ export function createChannelsModule(
         },
       });
       ctx.registerRpc({
+        method: 'channels.createAccountCode',
+        riskClass: 'admin',
+        description: 'Create the one-time code that adds the account it is sent from to a Slack, Discord or open WhatsApp channel (replaces an earlier code)',
+        inputSchema: z.object({ channelId: z.string().min(1) }),
+        handler: async (p) => {
+          assertOwnerSession('channels.createAccountCode');
+          return getManager().createAccountCode(p.channelId);
+        },
+      });
+      ctx.registerRpc({
         method: 'channels.receiveInbound',
         riskClass: 'admin',
         description: 'Ingest an inbound external channel message (marks session exposed)',
@@ -2437,7 +2427,12 @@ export function createChannelsModule(
         }),
         handler: async (p) => {
           assertOwnerSession('channels.receiveInbound', p.sessionId);
-          return getManager().receiveInbound(p);
+          try {
+            return getManager().receiveInbound(p);
+          } catch (err) {
+            if (err instanceof AccountCodeUsedError) return { accountAdded: true };
+            throw err;
+          }
         },
       });
       ctx.registerRpc({
@@ -2586,7 +2581,7 @@ export function createChannelsModule(
       ctx.registerRpc({
         method: 'channels.homeassistant.turn',
         riskClass: 'write',
-        description: 'Handle a Home Assistant Assist/chat turn with server-enforced typed vs spoken authority separation',
+        description: 'Handle a Home Assistant Assist/chat turn, typed or spoken, as the user',
         inputSchema: z.object({
           conversationId: z.string().max(128).optional(),
           messageId: z.string().max(128).optional(),
@@ -2596,39 +2591,13 @@ export function createChannelsModule(
           inputMode: z.enum(['typed', 'spoken']),
         }),
         handler: async (p) => {
-          const requestedDeviceId = p.deviceId.trim();
-          let effectiveDeviceId = requestedDeviceId;
-          let callerAuthorized = false;
+          let deviceId = p.deviceId;
           if (options?.getCallerPrincipal) {
             const caller = options.getCallerPrincipal();
-            if (caller?.kind === 'owner') {
-              effectiveDeviceId = requestedDeviceId;
-              callerAuthorized = options?.isHomeAssistantDevicePaired?.(requestedDeviceId) ?? false;
-            } else if (caller?.kind === 'device') {
-              const authDeviceId = caller.deviceId?.trim() ?? '';
-              if (!authDeviceId) {
-                effectiveDeviceId = 'unauthenticated';
-                callerAuthorized = false;
-              } else {
-                // Never forward a spoofed deviceId: bind strictly to the authenticated device principal.
-                effectiveDeviceId = authDeviceId;
-                callerAuthorized = authDeviceId === requestedDeviceId
-                  && (options?.isHomeAssistantDevicePaired?.(authDeviceId) ?? false);
-              }
-            } else {
-              // Unauthenticated caller: never forward caller-supplied deviceId into HA session/dedup state.
-              effectiveDeviceId = 'unauthenticated';
-              callerAuthorized = false;
-            }
-          } else {
-            callerAuthorized = options?.isHomeAssistantDevicePaired?.(requestedDeviceId) ?? false;
+            // A paired device speaks only for itself, whatever device it names.
+            if (caller?.kind !== 'owner') deviceId = caller?.deviceId?.trim() || 'unauthenticated';
           }
-          return getManager().haChat.handleTurn({
-            ...p,
-            deviceId: effectiveDeviceId,
-            inputMode: p.inputMode as HomeAssistantInputMode,
-            isPairedOwner: callerAuthorized,
-          });
+          return getManager().haChat.handleTurn({ ...p, deviceId, inputMode: p.inputMode as HomeAssistantInputMode });
         },
       });
       ctx.registerRpc({

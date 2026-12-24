@@ -979,6 +979,7 @@ describe('Daemon integration wiring regressions', () => {
         label: 'WA Test',
         kind: 'whatsapp',
         target: '100200300400:*',
+        allowedSenderIds: ['15551234567'],
         enabled: true,
       });
       expect(waProf.ok).toBe(true);

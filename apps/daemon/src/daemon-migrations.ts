@@ -264,6 +264,107 @@ const OWN_DEVICE_ROOMS_SQL = `
   UPDATE rooms SET created_by = 'owner' WHERE created_by GLOB 'device:*';
 `;
 
+/** The channel or Home Assistant entry a message of the user left among a session's outside text. */
+function isOwnChannelExposure(surface: string, origin: string): boolean {
+  return surface === 'channel'
+    ? !isOwnWordsExposure(surface, origin)
+    : surface.startsWith('channel:') && surface !== 'channel:telegram-delegated';
+}
+
+/**
+ * Sessions the user wrote to from a chat channel or Home Assistant lose the mark that held them to
+ * reading, the level and permanent ceiling that came with it, and the user's own words among their
+ * outside text. A session stays as it is when a plugin's channel wrote to it, or a Telegram message let
+ * through from the review: that is text from outside.
+ */
+function unlockSessionsOfOwnChannels(db: Database): void {
+  const hasTable = (name: string): boolean =>
+    db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== null;
+  const bindingColumns = db.query<{ name: string }, []>('PRAGMA table_info(channel_session_bindings)').all().map((c) => c.name);
+  const bindings = db
+    .query<{ channel_id: string; session_id: string; sender: string | null }, []>(
+      `SELECT channel_id, session_id, ${bindingColumns.includes('sender_key') ? 'sender_key' : 'NULL'} AS sender FROM channel_session_bindings`,
+    )
+    .all();
+  const exposures = db
+    .query<{ session_id: string; surface: string; origin: string }, []>('SELECT session_id, surface, origin FROM session_exposure')
+    .all();
+  const reviewed = hasTable('mod_channel_delegated_reviews')
+    ? db
+      .query<{ channel_id: string; sender: string }, []>("SELECT DISTINCT channel_id, sender FROM mod_channel_delegated_reviews WHERE state = 'approved'")
+      .all()
+    : [];
+  const isFromOutside = (channelId: string, sender: string | null): boolean =>
+    channelId.startsWith('plugin:')
+    || reviewed.some((r) => r.channel_id === channelId && (sender === null || r.sender === sender));
+
+  const written = new Set<string>();
+  const outside = new Set<string>();
+  const bound = new Set<string>();
+  for (const b of bindings) {
+    bound.add(`${b.channel_id}\n${b.session_id}`);
+    (isFromOutside(b.channel_id, b.sender) ? outside : written).add(b.session_id);
+  }
+  for (const e of exposures) {
+    if (e.surface === 'channel:telegram-delegated') outside.add(e.session_id);
+    if (!isOwnChannelExposure(e.surface, e.origin)) continue;
+    const isInherited = e.surface === 'channel' && !bound.has(`${e.origin}\n${e.session_id}`);
+    (isInherited && isFromOutside(e.origin, null) ? outside : written).add(e.session_id);
+  }
+
+  const deleteExposure = db.query('DELETE FROM session_exposure WHERE session_id = ? AND surface = ? AND origin = ?');
+  for (const e of exposures) {
+    if (!written.has(e.session_id) || outside.has(e.session_id)) continue;
+    if (isOwnChannelExposure(e.surface, e.origin) || isOwnWordsExposure(e.surface, e.origin)) {
+      deleteExposure.run(e.session_id, e.surface, e.origin);
+    }
+  }
+
+  const deleteSetting = db.query('DELETE FROM settings WHERE key = ?');
+  const readOverrides = db.query<{ value_json: string }, [string]>('SELECT value_json FROM settings WHERE key = ?');
+  const clearOrigin = db.query(`
+    UPDATE daemon_session_provenance SET is_trigger_origin = 0
+      WHERE session_id = ? AND is_delegated_child = 0 AND delegation_depth = 0
+        AND session_id NOT IN (SELECT session_id FROM daemon_workflow_run_sessions)
+  `);
+  const deleteTriggerOrigin = hasTable('mod_trigger_origin_sessions')
+    ? db.query('DELETE FROM mod_trigger_origin_sessions WHERE session_id = ? AND trigger_id IS NULL')
+    : undefined;
+  const recountRuns = db.query(`
+    UPDATE daemon_workflow_run_taint
+      SET exposed = EXISTS (
+        SELECT 1 FROM daemon_workflow_run_sessions AS step
+        JOIN session_exposure AS e ON e.session_id = step.session_id
+        WHERE step.run_id = daemon_workflow_run_taint.run_id
+      )
+      WHERE run_id IN (SELECT run_id FROM daemon_workflow_run_sessions WHERE session_id = ?)
+  `);
+  for (const sessionId of written) {
+    if (outside.has(sessionId)) continue;
+    recountRuns.run(sessionId);
+    if (clearOrigin.run(sessionId).changes > 0) deleteTriggerOrigin?.run(sessionId);
+
+    const key = `session.overrides.${sessionId}`;
+    let overrides: unknown;
+    try {
+      overrides = JSON.parse(readOverrides.get(key)?.value_json ?? 'null');
+    } catch {
+      continue;
+    }
+    if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) continue;
+    const { turnInputParty, ...rest } = overrides as Record<string, unknown>;
+    if ((turnInputParty as { readonly party?: unknown } | null | undefined)?.party !== 'other') continue;
+    const { permissionMode, autonomyLevel: _level, ...others } = rest;
+    const kept = permissionMode === 'plan' ? others : rest;
+    if (Object.keys(kept).length > 0) {
+      db.query('UPDATE settings SET value_json = ? WHERE key = ?').run(JSON.stringify(kept), key);
+    } else {
+      deleteSetting.run(key);
+    }
+    deleteSetting.run(`session.ceiling.${sessionId}`);
+  }
+}
+
 const DAEMON_ONE_OWNER_V3_CHECKSUM_SOURCE = [
   'unlock sessions marked by the user\'s own sign-ins and machines',
   OWN_MACHINES_SQL,
@@ -307,6 +408,14 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       unlockSessionsOfOwnSignIns(db);
       db.exec(OWN_MACHINES_SQL);
       db.exec(OWN_DEVICE_ROOMS_SQL);
+    },
+  },
+  {
+    version: 4,
+    name: 'daemon_own_channels_v4',
+    checksumSource: 'unlock sessions marked by the user\'s own channel and Home Assistant messages',
+    up(db) {
+      unlockSessionsOfOwnChannels(db);
     },
   },
 ];

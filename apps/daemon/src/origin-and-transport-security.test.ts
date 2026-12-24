@@ -12,6 +12,21 @@ import { isoTime, SqliteDecisionLog } from '@goodvibes/judgment';
 import { computeVerificationItemDigest } from '@goodvibes/mod-payments';
 import { isValidWildcardOriginPattern, ownBrowserOrigins, startDaemon } from './server.ts';
 
+/** Let a waiting Telegram message from an account that is not added through to a session. */
+async function letThroughFromReview(
+  daemon: Awaited<ReturnType<typeof startDaemon>>,
+  channelId: string,
+  sessionId: string,
+  sender: string,
+  content: string,
+): ReturnType<typeof callRpc> {
+  const id = `drev_${channelId}`;
+  daemon.sink.db.query(
+    "INSERT INTO mod_channel_delegated_reviews (id, channel_id, sender, content, state, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
+  ).run(id, channelId, sender, content, Date.now());
+  return callRpc(daemon.url, daemon.token, 'channels.delegated.resolve', { id, decision: 'approved', sessionId });
+}
+
 async function callRpc<T = unknown>(
   url: string,
   token: string,
@@ -485,7 +500,7 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('channel/HA non-owner ceiling hardening, linked machine turn keeps the level, decision drift deny:catastrophic/truth, and session.rewind clearAll', async () => {
+  test('channel message runs at the user\'s level, reviewed message is held to reading, linked machine turn keeps the level, decision drift deny:catastrophic/truth, and session.rewind clearAll', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-dr7-gr6-'));
     const startedSystemPrompts: string[] = [];
     let driverStopCount = 0;
@@ -558,15 +573,27 @@ describe('origin and transport security', () => {
       });
       expect(chanProfile.ok).toBe(true);
 
+      // The user's own message from a channel runs like one typed here: same level, no mark, driver kept
       const stopsBeforeInbound = driverStopCount;
       done = waitTurnDone(chanSess.id);
       const inboundRes = await callRpc(daemon.url, daemon.token, 'channels.receiveInbound', {
         channelId: chanProfile.result!.id,
-        sender: 'external-alice',
-        content: 'hello from outside',
+        sender: 'my-account',
+        content: 'hello from my phone',
         sessionId: chanSess.id,
       });
       expect(inboundRes.ok).toBe(true);
+      await done;
+      const ownOv = daemon.engine.getSessionOverrides(chanSess.id);
+      expect(ownOv?.permissionMode).toBeUndefined();
+      expect(ownOv?.turnInputParty).toBeUndefined();
+      expect(daemon.sink.listExposures().some((e) => e.sessionId === chanSess.id)).toBe(false);
+      expect(driverStopCount).toBe(stopsBeforeInbound);
+
+      // A message let through from the Telegram review is text from outside and holds the session to reading
+      done = waitTurnDone(chanSess.id);
+      const reviewRes = await letThroughFromReview(daemon, chanProfile.result!.id, chanSess.id, 'tg:9999', 'hello from outside');
+      expect(reviewRes.ok).toBe(true);
       await done;
 
       // Overrides narrowed to plan/off + party='other' WITHOUT wiping custom systemPrompt, AND cached unexposed driver was evicted
@@ -577,20 +604,21 @@ describe('origin and transport security', () => {
       expect(chanOv?.systemPrompt).toBe('KEEP_CUSTOM_PROMPT_MARKER');
       expect(driverStopCount).toBeGreaterThan(stopsBeforeInbound);
 
-      // D-R7 #1: Home Assistant turn enforces plan/off ceiling & non-owner party
+      // D-R7 #1: What arrives from Home Assistant is the user, spoken too, and runs at the user's level
       const haRes = await callRpc(daemon.url, daemon.token, 'channels.homeassistant.turn', {
         deviceId: 'ha-speaker-1',
         conversationId: 'ha-conv-1',
         text: 'check status',
-        inputMode: 'typed',
+        inputMode: 'spoken',
       });
       expect(haRes.ok).toBe(true);
       const haSession = daemon.sink.listSessions().find((s) => s.title.startsWith('Home Assistant:'));
       expect(haSession).toBeDefined();
       const haOv = daemon.engine.getSessionOverrides(haSession!.id);
-      expect(haOv?.permissionMode).toBe('plan');
-      expect(haOv?.autonomyLevel).toBe('off');
-      expect(haOv?.turnInputParty?.party).toBe('other');
+      expect(haOv?.permissionMode).toBeUndefined();
+      expect(haOv?.autonomyLevel).toBeUndefined();
+      expect(haOv?.turnInputParty).toBeUndefined();
+      expect(daemon.sink.listExposures().some((e) => e.sessionId === haSession!.id)).toBe(false);
 
       // D-R7 #8: A message over a machine link leaves an existing session at the level the user gave it
       const peerSess = daemon.engine.createSession({ projectId: proj.id, title: 'Linked Machine Turn' });
@@ -1161,7 +1189,7 @@ describe('origin and transport security', () => {
       const proj = daemon.engine.upsertProject({ name: 'A8R1', path: dir });
       await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'permissions.mode', value: 'just-vibes' });
 
-      // 1. P1 #1: Already-exposed session receiving inbound channel message MUST evict cached driver and restart with permissionMode='plan' & party='other'
+      // 1. P1 #1: Already-exposed session receiving a message from the Telegram review MUST evict cached driver and restart with permissionMode='plan' & party='other'
       const expSess = daemon.engine.createSession({ projectId: proj.id, title: 'Already Exposed' });
       daemon.engine.policy.exposure.record(expSess.id, 'browser', 'https://example.test');
       let term = waitTurnTerminal(expSess.id);
@@ -1176,12 +1204,7 @@ describe('origin and transport security', () => {
       });
       const stopsBefore = stopCalls;
       term = waitTurnTerminal(expSess.id);
-      await callRpc(daemon.url, daemon.token, 'channels.receiveInbound', {
-        channelId: ch.result!.id,
-        sender: 'outsider',
-        content: 'inbound msg',
-        sessionId: expSess.id,
-      });
+      await letThroughFromReview(daemon, ch.result!.id, expSess.id, 'tg:9999', 'inbound msg');
       expect(await term).toBe('turn.completed');
       expect(stopCalls).toBeGreaterThan(stopsBefore);
       expect(startedSessions.at(-1)?.permissionMode).toBe('plan');
@@ -1653,12 +1676,7 @@ describe('origin and transport security', () => {
 
       pauseNextStopForChannel = true;
       const chTerm2 = waitTurnTerminal(chanSess.id);
-      const inboundPromise = callRpc(daemon.url, daemon.token, 'channels.receiveInbound', {
-        channelId: ch.result!.id,
-        sessionId: chanSess.id,
-        sender: 'untrusted-sender',
-        content: 'hello from channel',
-      });
+      const inboundPromise = letThroughFromReview(daemon, ch.result!.id, chanSess.id, 'tg:9999', 'hello from channel');
       await channelStopEnteredPromise;
 
       // Exposure MUST already be recorded before cached.session.stop() resolves!
@@ -3150,7 +3168,7 @@ describe('origin and transport security', () => {
         daemon.sink.listSessions().filter((s) => s.title.startsWith('Trigger:')).length;
       expect(countTriggers()).toBe(1);
 
-      // 2. channels.receiveInbound (onChannelInbound) MUST NOT fire mod-triggers
+      // 2. A message from the Telegram review MUST NOT fire mod-triggers
       const chanProfile = await callRpc<{ id: string }>(daemon.url, daemon.token, 'channels.upsertProfile', {
         kind: 'webhook',
         label: 'Inbound Hook',
@@ -3159,12 +3177,7 @@ describe('origin and transport security', () => {
       expect(chanProfile.ok).toBe(true);
       const chanTarget = daemon.engine.createSession({ projectId: proj.id, title: 'Channel Target' });
       done = waitTurnDone(chanTarget.id);
-      expect((await callRpc(daemon.url, daemon.token, 'channels.receiveInbound', {
-        channelId: chanProfile.result!.id,
-        sender: 'untrusted-sender',
-        content: 'inbound-message',
-        sessionId: chanTarget.id,
-      })).ok).toBe(true);
+      expect((await letThroughFromReview(daemon, chanProfile.result!.id, chanTarget.id, 'tg:9999', 'inbound-message')).ok).toBe(true);
       await done;
 
       // 3. Persisted turnInputParty='other' session (NOT in triggerOriginSessions) MUST NOT fire mod-triggers
@@ -4143,12 +4156,7 @@ describe('origin and transport security', () => {
       };
 
       pauseStop = true;
-      const inboundPromise = daemon.registry.invoke('channels.receiveInbound', {
-        channelId: ch.result!.id,
-        sessionId: sess.id,
-        sender: 'race-sender',
-        content: 'inbound during shutdown',
-      });
+      const inboundPromise = letThroughFromReview(daemon, ch.result!.id, sess.id, 'tg:9999', 'inbound during shutdown');
       await stopEnteredPromise;
 
       // Start daemon.stop() while onChannelInbound is suspended on await cached.session.stop()

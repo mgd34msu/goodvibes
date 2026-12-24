@@ -224,8 +224,8 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'channel',
     description: 'Telegram (durable offsets + delegated review + payment replies), Slack Socket Mode, Discord Gateway WS, WhatsApp, ntfy, Home Assistant chat, DLQ, and cross-channel health watcher',
     capabilities: [
-      'channels.upsertProfile', 'channels.listProfiles', 'channels.removeProfile', 'channels.receiveInbound',
-      'channels.pollTelegram', 'channels.telegram.startPolling', 'channels.telegram.stopPolling', 'channels.send',
+      'channels.upsertProfile', 'channels.listProfiles', 'channels.removeProfile', 'channels.createAccountCode',
+      'channels.receiveInbound', 'channels.pollTelegram', 'channels.telegram.startPolling', 'channels.telegram.stopPolling', 'channels.send',
       'channels.dlq.list', 'channels.dlq.replay', 'channels.health.list', 'channels.delegated.list',
       'channels.delegated.resolve', 'channels.homeassistant.turn', 'channels.slack.startSocket',
       'channels.slack.stopSocket', 'channels.slack.verifyWebhook', 'channels.discord.startGateway',

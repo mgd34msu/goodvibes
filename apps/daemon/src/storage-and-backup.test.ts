@@ -95,6 +95,7 @@ describe('Daemon storage, migrations, async reads, SSE replay, and online backup
         [1, 'daemon_baseline_v1'],
         [2, 'daemon_rooms_v2'],
         [3, 'daemon_one_owner_v3'],
+        [4, 'daemon_own_channels_v4'],
       ]);
 
       const expectedTables = [
@@ -204,7 +205,7 @@ describe('Daemon storage, migrations, async reads, SSE replay, and online backup
         keyStorage: 'file',
       });
       const reApplied = listAppliedMigrations(daemon.sink.db, DAEMON_MIGRATIONS_NAMESPACE);
-      expect(reApplied.length).toBe(3);
+      expect(reApplied.length).toBe(4);
       expect(reApplied[0]?.version).toBe(1);
     } finally {
       await daemon?.stop().catch(() => {});

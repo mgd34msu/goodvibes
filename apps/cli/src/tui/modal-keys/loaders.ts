@@ -222,6 +222,54 @@ export async function callAutoEnableRpc<T>(
   }
 }
 
+interface ChannelProfileEntry {
+  readonly id: string;
+  readonly kind: string;
+  readonly label: string;
+  readonly enabled: boolean;
+  readonly accountRequired?: boolean | undefined;
+  readonly allowedSenderIds?: readonly string[] | undefined;
+  readonly accountCode?: string | undefined;
+}
+
+/** One channel in the list. A narrow window shows only the row, so the code to send is in it too. */
+function channelItem(c: ChannelProfileEntry): ResourceInspectorItem {
+  const accounts = c.allowedSenderIds ?? [];
+  const needsAccount = c.enabled && c.accountRequired === true && accounts.length === 0;
+  const code = c.enabled && c.accountRequired ? c.accountCode : undefined;
+  const accountLines = !c.enabled || !c.accountRequired ? [] : [
+    needsAccount
+      ? 'Nobody can write to GoodVibes here yet, you included. Your own account has to be added first.'
+      : `Your accounts: ${accounts.join(', ')}`,
+    '',
+    ...(code
+      ? [
+          'Send this code once in the channel from your own account:',
+          code,
+          'GoodVibes then remembers that account as yours. The code works once, and the agent does not see it. Enter makes a new code.',
+        ]
+      : [`Press Enter for a code that adds ${needsAccount ? 'your account' : 'another account of yours'}.`]),
+    ...(needsAccount ? ['You can also enter your account ID in the web app under Places, Channels.'] : []),
+    '',
+  ];
+  return {
+    id: c.id,
+    label: c.label || c.id,
+    desc: code ? `${c.kind} · send ${code}` : c.kind,
+    right: needsAccount ? 'no account' : c.enabled ? 'on' : 'off',
+    status: needsAccount ? 'warn' : c.enabled ? 'ok' : 'off',
+    ...(code ? { accountCode: code } : {}),
+    detailLines: [
+      ...accountLines,
+      `Kind: ${c.kind}`,
+      `ID: ${c.id}`,
+      `Status: ${c.enabled ? 'enabled' : 'disabled'}`,
+      '',
+      'Use /channels send <channelId> <message> to send a message.',
+    ],
+  };
+}
+
 export async function loadResourceInspector(
   tui: TuiSessionState,
   resourceKind: ResourceInspectorModalKind,
@@ -363,19 +411,13 @@ export async function loadResourceInspector(
       };
     }
     case 'channels': {
-      const res = await callAutoEnableRpc<{ profiles?: Array<{ id: string; kind: string; label: string; enabled: boolean }> }>(tui, 'mod-channels', 'channels.listProfiles', {}).catch(() => ({ profiles: [] }));
+      const res = await callAutoEnableRpc<{ profiles?: ChannelProfileEntry[] }>(tui, 'mod-channels', 'channels.listProfiles', {}).catch(() => ({ profiles: [] }));
       const list = Array.isArray(res?.profiles) ? res.profiles : [];
       return {
         title: 'Messaging Channels',
         emptyMessage: 'No messaging channels configured.',
-        items: list.map((c) => ({
-          id: c.id,
-          label: c.label || c.id,
-          desc: c.kind,
-          right: c.enabled ? 'on' : 'off',
-          status: c.enabled ? ('ok' as const) : ('off' as const),
-          detailLines: [`Kind: ${c.kind}`, `ID: ${c.id}`, `Status: ${c.enabled ? 'enabled' : 'disabled'}`, '', 'Use /channels send <channelId> <message> to send a message.'],
-        })),
+        ...(list.some((c) => c.accountRequired) ? { primaryHint: 'code for your account' } : {}),
+        items: list.map(channelItem),
       };
     }
     case 'templates': {

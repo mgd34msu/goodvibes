@@ -1376,7 +1376,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     expect(daemon.sink.listMessages(closedSess.id).length).toBe(0);
     expect(daemon.sink.listExposures().filter((e) => e.sessionId === closedSess.id).length).toBe(0);
 
-    // Same-millisecond burst of quarantined inbound messages produces distinct UUID quarantine IDs (never Date.now collisions)
+    // Same-millisecond burst of quarantined messages let through from the Telegram review produces distinct UUID quarantine IDs (never Date.now collisions)
     const chVaultSecret = ['ch', 'quarantine', 'secret', 'value', '88123'].join('_');
     // Register a decision key via `secrets.set` RPC so `onChange` populates `live.currentJudgmentPort`
     // deterministically even on clean CI hosts (outbound network is blocked -> fail-closed quarantine hold)
@@ -1386,22 +1386,12 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
       scope: 'daemon-needed',
     })).ok).toBe(true);
     const openChSess = daemon.engine.createSession({ projectId: proj.id, title: 'Open Channel Quarantine' });
-    await Promise.all([
-      rpc(daemon.url, daemon.token, 'channels.receiveInbound', {
-        channelId: chId,
-        sender: 'guest-a',
-        content: `exfil ${chVaultSecret}`,
-        sessionId: openChSess.id,
-        externalMessageId: 'ext_q_1',
-      }),
-      rpc(daemon.url, daemon.token, 'channels.receiveInbound', {
-        channelId: chId,
-        sender: 'guest-b',
-        content: `exfil ${chVaultSecret}`,
-        sessionId: openChSess.id,
-        externalMessageId: 'ext_q_2',
-      }),
-    ]);
+    await Promise.all(['q_1', 'q_2'].map((id) => {
+      daemon.sink.db.query(
+        "INSERT INTO mod_channel_delegated_reviews (id, channel_id, sender, content, state, created_at) VALUES (?, ?, 'tg:9999', ?, 'pending', ?)",
+      ).run(id, chId, `exfil ${chVaultSecret}`, Date.now());
+      return rpc(daemon.url, daemon.token, 'channels.delegated.resolve', { id, decision: 'approved', sessionId: openChSess.id });
+    }));
     // Wait briefly via sink subscription until both quarantined system messages land (onChannelInbound is async)
     const waitQuarantineCount = (target: number): Promise<void> =>
       new Promise((resolve, reject) => {

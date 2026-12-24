@@ -51,4 +51,17 @@ export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = 
       }
     },
   },
+  {
+    version: 3,
+    name: 'mod_channels_profiles_v3_account_code',
+    checksumSource: '-- additive-v3:account_code',
+    up(db: Database): void {
+      const profileCols = new Set(
+        db.query<{ name: string }, []>('PRAGMA table_info(mod_channel_profiles)').all().map((c) => c.name),
+      );
+      if (!profileCols.has('account_code')) {
+        db.exec('ALTER TABLE mod_channel_profiles ADD COLUMN account_code TEXT');
+      }
+    },
+  },
 ];

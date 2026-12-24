@@ -538,7 +538,7 @@ describe('Daemon session, channel, turn, and RPC security hardening', () => {
     }
   });
 
-  test('D4 M-25: handleChannelInbound queues follow-up messages on already-hardened running channel sessions without killing active driver while still evicting owner drivers', async () => {
+  test('D4 M-25: handleChannelInbound queues follow-up messages on already-hardened running channel sessions without killing active driver, and leaves the user\'s own program running', async () => {
     const isolatedEnvKeys = ['TYPESAFE_API_KEY', 'GOODVIBES_DECISION_API_KEY', 'TYPESAFE_BASE_URL'] as const;
     const savedEnv: Partial<Record<(typeof isolatedEnvKeys)[number], string | undefined>> = {};
     for (const k of isolatedEnvKeys) {
@@ -697,7 +697,7 @@ describe('Daemon session, channel, turn, and RPC security hardening', () => {
       expect(chanHandle!.sendTurnCount).toBe(2);
       expect(chanHandle!.stopCount).toBe(0);
 
-      // Part 2: First untrusted channel escalation onto an existing OWNER session MUST still evict & stop the owner driver
+      // Part 2: The user's own message from a channel goes to the program that is already running and does not stop it
       const ownerSess = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'session.create', {
         projectId: proj.result!.id,
         title: 'Owner Session',
@@ -713,15 +713,16 @@ describe('Daemon session, channel, turn, and RPC security hardening', () => {
       expect(ownerHandle).toBeDefined();
       expect(ownerHandle!.stopCount).toBe(0);
 
-      const escalatedTurnDone = waitTurnCount(ownerSid, 1);
+      const channelTurnDone = waitTurnCount(ownerSid, 1);
       expect((await rpc(daemon.url, daemon.token, 'channels.receiveInbound', {
         channelId,
         sessionId: ownerSid,
-        sender: 'mallory',
-        content: 'untrusted escalation',
+        sender: 'my-account',
+        content: 'from my phone',
       })).ok).toBe(true);
-      await escalatedTurnDone;
-      expect(ownerHandle!.stopCount).toBe(1);
+      await channelTurnDone;
+      expect(ownerHandle!.sendTurnCount).toBe(2);
+      expect(ownerHandle!.stopCount).toBe(0);
     } finally {
       releaseFirstChannelTurn();
       await daemon.stop().catch(() => {});

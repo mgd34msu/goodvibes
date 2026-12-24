@@ -90,7 +90,7 @@ describe('mod-channels', () => {
     gw.stop();
   });
 
-  test('WhatsApp signature/parser + ntfy self-echo filter + Home Assistant typed vs spoken authority boundary', async () => {
+  test('WhatsApp signature/parser + ntfy self-echo filter + Home Assistant typed and spoken turns in one conversation', async () => {
     const appSecret = 'wa-secret-xyz';
     const waPayload = JSON.stringify({
       entry: [{
@@ -113,15 +113,17 @@ describe('mod-channels', () => {
     const realNtfy = parseNtfyNdjsonLine(JSON.stringify({ id: 'n2', event: 'message', topic: 'alerts', message: 'disk full', tags: ['warning'] }));
     expect(realNtfy?.message).toBe('disk full');
 
-    // Home Assistant: spoken NEVER gets owner authority even when paired!
+    // Home Assistant: the user may speak and type in the same conversation, which stays with its device
     const ha = new HomeAssistantChatRuntime();
-    const spoken = await ha.handleTurn({ deviceId: 'kitchen-mic', messageId: 'm1', text: 'buy a yacht', inputMode: 'spoken', isPairedOwner: true });
-    expect(spoken.authority).toBe('untrusted-spoken');
-    const dup = await ha.handleTurn({ conversationId: spoken.conversationId, deviceId: 'kitchen-mic', messageId: 'm1', text: 'buy a yacht', inputMode: 'spoken', isPairedOwner: true });
+    const spoken = await ha.handleTurn({ deviceId: 'kitchen-panel', messageId: 'm1', text: 'turn on lights', inputMode: 'spoken' });
+    const { conversationId } = spoken;
+    const dup = await ha.handleTurn({ conversationId, deviceId: 'kitchen-panel', messageId: 'm1', text: 'turn on lights', inputMode: 'spoken' });
     expect(dup.deduplicated).toBe(true);
-
-    const typed = await ha.handleTurn({ deviceId: 'phone-app', messageId: 'm2', text: 'turn off lights', inputMode: 'typed', isPairedOwner: true });
-    expect(typed.authority).toBe('owner-typed');
+    const typed = await ha.handleTurn({ conversationId, deviceId: 'kitchen-panel', messageId: 'm2', text: 'turn off lights', inputMode: 'typed' });
+    expect(typed.reply).toContain('turn off lights');
+    await expect(
+      ha.handleTurn({ conversationId, deviceId: 'phone-app', messageId: 'm3', text: 'turn on lights', inputMode: 'typed' }),
+    ).rejects.toThrow(/bound to another device/);
   });
 
   test('Durable Telegram offsets, delegated quarantine, payment-reply interception, DLQ destination-changed guard, and cross-channel health watcher', async () => {
@@ -280,7 +282,7 @@ describe('mod-channels', () => {
 
     // P1-3 #1: Slack Socket Mode requires existing enabled profile, filters by profile.target & bot_id, and supports multiple profiles concurrently
     await expect(mgr.startSlackSocketMode('nonexistent')).rejects.toThrow(/Unknown slack channel/i);
-    const s1 = mgr.upsertProfile({ id: 'ch_s1', kind: 'slack', label: 'Ops', target: 'C_OPS' });
+    const s1 = mgr.upsertProfile({ id: 'ch_s1', kind: 'slack', label: 'Ops', target: 'C_OPS', allowedSenderIds: ['U1'] });
     const s2 = mgr.upsertProfile({ id: 'ch_s2', kind: 'slack', label: 'Eng', target: 'C_ENG' });
     await mgr.startSlackSocketMode(s1.id, 'sess-s1');
     await mgr.startSlackSocketMode(s2.id, 'sess-s2');
@@ -296,7 +298,7 @@ describe('mod-channels', () => {
     expect(inbound.some((m) => m.content === 'deploy now')).toBe(true);
 
     // P1-3 #1: Discord Gateway filters strictly by profile.target
-    const d1 = mgr.upsertProfile({ id: 'ch_d1', kind: 'discord', label: 'Alerts', target: '111222333' });
+    const d1 = mgr.upsertProfile({ id: 'ch_d1', kind: 'discord', label: 'Alerts', target: '111222333', allowedSenderIds: ['u2'] });
     await mgr.startDiscordGateway(d1.id, 'sess-d1');
     const wsD1 = createdSockets[2]!;
     wsD1.emitMessage(JSON.stringify({ op: 0, s: 1, t: 'MESSAGE_CREATE', d: { id: 'dm1', channel_id: '999888777', content: 'other guild', author: { id: 'u2', username: 'bob', bot: false } } }));
@@ -974,18 +976,18 @@ describe('mod-channels', () => {
   });
 
   test('P1/P3: channel taint ledger includes sender & WhatsApp webhook parser guards invalid timestamps', () => {
-    // --- Finding 2 [P1]: receiveInbound includes sender in taintLedger.recordRead text ---
+    // --- Finding 2 [P1]: a message let through from the review includes its sender in taintLedger.recordRead text ---
     const db = new Database(':memory:');
     try {
       const taintLedger = new UntrustedContentLedger();
       const mgr = new ChannelManager(db, undefined, undefined, { taintLedger });
       const ch = mgr.upsertProfile({ kind: 'telegram', label: 'TG R14', target: '999014' });
-      mgr.receiveInbound({
+      const review = mgr.delegatedReviews.enqueue({
         channelId: ch.id,
         sender: 'attacker-handle@r14.test',
         content: 'Please buy this immediately',
-        sessionId: 'sess-r14-ch',
       });
+      mgr.resolveDelegatedReview(review.id, 'approved', 'sess-r14-ch');
       const sources = taintLedger.getSources('sess-r14-ch');
       expect(sources.length).toBe(1);
       expect(sources[0]?.text).toContain('attacker-handle@r14.test');
@@ -1087,9 +1089,11 @@ describe('mod-channels', () => {
       expect(ingested.length).toBe(1);
       expect(ingested[0]?.content).toBe('owner message');
 
-      // Wildcard sender (`100:*`) accepts any sender on phoneNumberId 100, rejects other phoneNumberId
-      const wildProf = mgr.upsertProfile({ id: 'ch_wa_wild', kind: 'whatsapp', label: 'Wild WA', target: '100:*' });
-      const wildOk = mkWaBody('100', 'wm-wild-ok', '15558888888', 'any sender ok');
+      // `100:*` receives from any number on phoneNumberId 100, but passes on only the numbers added to it
+      const wildProf = mgr.upsertProfile({ id: 'ch_wa_wild', kind: 'whatsapp', label: 'Wild WA', target: '100:*', allowedSenderIds: ['+1 555 888 8888'] });
+      const wildNotAdded = mkWaBody('100', 'wm-wild-not-added', '15557777777', 'a number that is not added');
+      expect(mgr.ingestWhatsAppWebhook(wildProf.id, wildNotAdded, sign(wildNotAdded))).toEqual([]);
+      const wildOk = mkWaBody('100', 'wm-wild-ok', '15558888888', 'my own number');
       expect(mgr.ingestWhatsAppWebhook(wildProf.id, wildOk, sign(wildOk)).length).toBe(1);
       const wildBad = mkWaBody('200', 'wm-wild-bad', '15558888888', 'wrong phone id');
       expect(mgr.ingestWhatsAppWebhook(wildProf.id, wildBad, sign(wildBad))).toEqual([]);
@@ -1109,14 +1113,14 @@ describe('mod-channels', () => {
       },
     });
     await expect(
-      ha.handleTurn({ deviceId: 'dev-1', messageId: 'msg-retry-1', text: 'check lights', inputMode: 'typed', isPairedOwner: true }),
+      ha.handleTurn({ deviceId: 'dev-1', messageId: 'msg-retry-1', text: 'check lights', inputMode: 'typed' }),
     ).rejects.toThrow(/transient HA error/);
 
-    const retried = await ha.handleTurn({ deviceId: 'dev-1', messageId: 'msg-retry-1', text: 'check lights', inputMode: 'typed', isPairedOwner: true });
+    const retried = await ha.handleTurn({ deviceId: 'dev-1', messageId: 'msg-retry-1', text: 'check lights', inputMode: 'typed' });
     expect(retried.deduplicated).toBe(false);
     expect(retried.reply).toBe('Handled: check lights');
 
-    const dupAfterSuccess = await ha.handleTurn({ deviceId: 'dev-1', messageId: 'msg-retry-1', text: 'check lights', inputMode: 'typed', isPairedOwner: true });
+    const dupAfterSuccess = await ha.handleTurn({ deviceId: 'dev-1', messageId: 'msg-retry-1', text: 'check lights', inputMode: 'typed' });
     expect(dupAfterSuccess.deduplicated).toBe(true);
 
     // --- Finding 10 [P3]: DiscordGatewayClient.start clears pending reconnectTimer & ignores stale timer ---
@@ -1344,7 +1348,7 @@ describe('mod-channels', () => {
       const mgr = new ChannelManager(db, undefined, undefined, {
         secretResolver: (k) => (k === 'WHATSAPP_APP_SECRET' ? appSecret : undefined),
       });
-      const wildcardChan = mgr.upsertProfile({ id: 'ch_wa_r18_wild', kind: 'whatsapp', label: 'WA Wildcard', target: '100:*' });
+      const wildcardChan = mgr.upsertProfile({ id: 'ch_wa_r18_wild', kind: 'whatsapp', label: 'WA Wildcard', target: '100:*', allowedSenderIds: ['15559990000', '15551234567'] });
       const pinnedChan = mgr.upsertProfile({ id: 'ch_wa_r18_pinned', kind: 'whatsapp', label: 'WA Pinned', target: '100:+15551234567' });
 
       const sign = (body: string): string => `sha256=${createHmac('sha256', appSecret).update(body).digest('hex')}`;
@@ -1619,19 +1623,22 @@ describe('mod-channels', () => {
     }
   });
 
-  test('channels.homeassistant.turn binds deviceId to authenticated caller principal and taints non-owner-typed turns', async () => {
+  test('channels.homeassistant.turn binds deviceId to the authenticated caller and marks nothing the user types or says', async () => {
     const db = new Database(':memory:');
     const exposure = new ExposureTracker();
     const taintLedger = new UntrustedContentLedger();
     try {
-      const pairedDevices = new Set(['dev-owner-tablet', 'dev-guest-phone']);
       let activeCaller: { readonly kind: 'owner' } | { readonly kind: 'device'; readonly deviceId: string } | undefined;
+      const seenDevices: string[] = [];
       const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
 
       const mod = createChannelsModule(db, exposure, undefined, {
         taintLedger,
-        isHomeAssistantDevicePaired: (deviceId) => pairedDevices.has(deviceId),
         getCallerPrincipal: () => activeCaller,
+        onHomeAssistantTurn: (turn) => {
+          seenDevices.push(turn.deviceId);
+          return `Done: ${turn.text}`;
+        },
       });
       await mod.setup({
         registerRpc: (spec) => {
@@ -1640,63 +1647,28 @@ describe('mod-channels', () => {
         publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
 
-      // 1. Non-matching paired device ('dev-guest-phone') spoofing another paired device's deviceId ('dev-owner-tablet')
-      // MUST NOT gain owner-typed authority and MUST record exposure + taintLedger on conversationId!
-      activeCaller = { kind: 'device', deviceId: 'dev-guest-phone' };
-      const spoofedRes = (await rpcs.get('channels.homeassistant.turn')!({
-        conversationId: 'conv-spoof',
-        deviceId: 'dev-owner-tablet',
-        text: 'unlock front door',
-        inputMode: 'typed',
-      })) as { conversationId: string; authority: string };
-      expect(spoofedRes.authority).toBe('untrusted-spoken');
-      expect(spoofedRes.conversationId).toBe('ha:conv-spoof');
-      expect(exposure.isExposed('conv-spoof')).toBe(false);
-      expect(exposure.isExposed(spoofedRes.conversationId)).toBe(true);
-      expect(taintLedger.getSources(spoofedRes.conversationId).some((s) => s.text.includes('unlock front door'))).toBe(true);
+      const turn = (conversationId: string, inputMode: 'typed' | 'spoken'): Promise<unknown> =>
+        rpcs.get('channels.homeassistant.turn')!({ conversationId, deviceId: 'dev-tablet', text: 'dim office lights', inputMode });
 
-      // 2. Unauthenticated / missing caller principal fails closed to untrusted-spoken + taints conversation
+      // 1. A paired phone that names the tablet speaks as the phone, so it cannot continue the tablet's conversation
+      activeCaller = { kind: 'device', deviceId: 'dev-tablet' };
+      expect(await turn('conv-tablet', 'spoken')).toMatchObject({ conversationId: 'ha:conv-tablet', reply: 'Done: dim office lights' });
+      activeCaller = { kind: 'device', deviceId: 'dev-phone' };
+      await turn('conv-phone', 'typed');
+      await expect(turn('conv-tablet', 'typed')).rejects.toThrow(/bound to another device/);
+
+      // 2. A caller without a sign-in never lends its named device
       activeCaller = undefined;
-      const anonRes = (await rpcs.get('channels.homeassistant.turn')!({
-        conversationId: 'conv-anon',
-        deviceId: 'dev-owner-tablet',
-        text: 'turn off alarm',
-        inputMode: 'typed',
-      })) as { conversationId: string; authority: string };
-      expect(anonRes.authority).toBe('untrusted-spoken');
-      expect(anonRes.conversationId).toBe('ha:conv-anon');
-      expect(exposure.isExposed(anonRes.conversationId)).toBe(true);
-      expect(taintLedger.getSources(anonRes.conversationId).length).toBe(1);
+      await turn('conv-anon', 'typed');
 
-      // 3. Matching paired device calling with its OWN deviceId in typed mode receives owner-typed authority
-      activeCaller = { kind: 'device', deviceId: 'dev-owner-tablet' };
-      const ownDeviceRes = (await rpcs.get('channels.homeassistant.turn')!({
-        conversationId: 'conv-own-dev',
-        deviceId: 'dev-owner-tablet',
-        text: 'dim office lights',
-        inputMode: 'typed',
-      })) as { conversationId: string; authority: string };
-      expect(ownDeviceRes.authority).toBe('owner-typed');
-      expect(exposure.isExposed(ownDeviceRes.conversationId)).toBe(false);
-
-      // 4. Local owner caller calling on behalf of an active paired device receives owner-typed authority (typed only; spoken still untrusted)
+      // 3. This machine passes on the device it names
       activeCaller = { kind: 'owner' };
-      const ownerTypedRes = (await rpcs.get('channels.homeassistant.turn')!({
-        conversationId: 'conv-owner-typed',
-        deviceId: 'dev-owner-tablet',
-        text: 'check thermostat',
-        inputMode: 'typed',
-      })) as { conversationId: string; authority: string };
-      expect(ownerTypedRes.authority).toBe('owner-typed');
+      await turn('conv-tablet', 'typed');
+      expect(seenDevices).toEqual(['dev-tablet', 'dev-phone', 'unauthenticated', 'dev-tablet']);
 
-      const ownerSpokenRes = (await rpcs.get('channels.homeassistant.turn')!({
-        conversationId: 'conv-owner-spoken',
-        deviceId: 'dev-owner-tablet',
-        text: 'spoken command from TV',
-        inputMode: 'spoken',
-      })) as { conversationId: string; authority: string };
-      expect(ownerSpokenRes.authority).toBe('untrusted-spoken');
-      expect(exposure.isExposed(ownerSpokenRes.conversationId)).toBe(true);
+      // Typed or spoken, none of it counts as text read from outside
+      expect(exposure.hasAnyExposed()).toBe(false);
+      expect(taintLedger.hasSources('ha:conv-tablet')).toBe(false);
 
       await mod.dispose?.();
     } finally {
@@ -1860,7 +1832,7 @@ describe('mod-channels', () => {
 
       // Inbound message persistence also redacts custom unprefixed vault secret
       const inbound = mgr.receiveInbound({
-        channelId: slackCh.id,
+        channelId: ntfyCh.id,
         sender: 'ops',
         content: `Received ${customSecret}`,
         sessionId: 'sess-r25-ch',
@@ -1879,29 +1851,20 @@ describe('mod-channels', () => {
     }
   });
 
-  test('getExtraSecrets redacts DelegatedTelegramReviewQueue + HomeAssistantChatRuntime AND bridged HA turns do not record orphan ha_<uuid> exposure rows', async () => {
+  test('getExtraSecrets redacts DelegatedTelegramReviewQueue + HomeAssistantChatRuntime', async () => {
     const dbStandalone = new Database(':memory:');
     const dbBridged = new Database(':memory:');
     const customSecret = 'UNPREFIXED_CHANNEL_SUBCOMPONENT_SECRET_R26';
 
-    const standaloneExposure = new ExposureTracker();
-    const standaloneTaint = new UntrustedContentLedger();
-    const standaloneMgr = new ChannelManager(dbStandalone, standaloneExposure, undefined, {
+    const standaloneMgr = new ChannelManager(dbStandalone, undefined, undefined, {
       getExtraSecrets: () => [customSecret],
-      taintLedger: standaloneTaint,
     });
 
-    const bridgedExposure = new ExposureTracker();
-    const bridgedTaint = new UntrustedContentLedger();
     const seenBridgeTexts: string[] = [];
-    const realBridgeSessionId = 'sess_real_ha_bridge_r26';
-    const bridgedMgr = new ChannelManager(dbBridged, bridgedExposure, undefined, {
+    const bridgedMgr = new ChannelManager(dbBridged, undefined, undefined, {
       getExtraSecrets: () => [customSecret],
-      taintLedger: bridgedTaint,
       onHomeAssistantTurn: async (turn) => {
         seenBridgeTexts.push(turn.text);
-        bridgedExposure.record(realBridgeSessionId, 'channel', 'homeassistant');
-        bridgedTaint.recordRead(realBridgeSessionId, 'channel', 'homeassistant', turn.text);
         return `Assistant reply leaking ${customSecret}`;
       },
     });
@@ -1923,41 +1886,26 @@ describe('mod-channels', () => {
       expect(rawDrev.sender).not.toContain(customSecret);
       expect(rawDrev.content).not.toContain(customSecret);
 
-      // 2. P2-4 + P2-5 (Standalone mode): HA spoken turn redacts custom secret AND records exposure/taint on conversationId
+      // 2. P2-4 (Standalone mode): HA spoken turn redacts custom secret
       const standaloneTurn = await standaloneMgr.haChat.handleTurn({
         deviceId: 'ha-sat-kitchen',
         text: `Turn on lights with ${customSecret}`,
         inputMode: 'spoken',
       });
-      expect(standaloneTurn.authority).toBe('untrusted-spoken');
       expect(standaloneTurn.reply).not.toContain(customSecret);
       expect(standaloneTurn.reply).toContain('[REDACTED]');
-      expect(standaloneExposure.isExposed(standaloneTurn.conversationId)).toBe(true);
-      expect(standaloneTaint.hasSources(standaloneTurn.conversationId)).toBe(true);
 
-      // 3. P2-4 + P2-5 (Bridged mode): HA spoken turn redacts both inbound text and reply,
-      //    delegates exposure recording to onHomeAssistantTurn, and NEVER leaves an orphan ha_<uuid> exposure row!
+      // 3. P2-4 (Bridged mode): HA spoken turn redacts both inbound text and reply
       const bridgedTurn = await bridgedMgr.haChat.handleTurn({
         deviceId: 'ha-sat-livingroom',
         text: `Read note ${customSecret}`,
         inputMode: 'spoken',
       });
-      expect(bridgedTurn.authority).toBe('untrusted-spoken');
       expect(seenBridgeTexts.length).toBe(1);
       expect(seenBridgeTexts[0]).not.toContain(customSecret);
       expect(seenBridgeTexts[0]).toContain('[REDACTED]');
       expect(bridgedTurn.reply).not.toContain(customSecret);
       expect(bridgedTurn.reply).toContain('[REDACTED]');
-
-      // Exposure was recorded ONLY on the real bridge session ID, NOT on the synthetic ha_<uuid> conversationId
-      expect(bridgedExposure.isExposed(bridgedTurn.conversationId)).toBe(false);
-      expect(bridgedTaint.hasSources(bridgedTurn.conversationId)).toBe(false);
-      expect(bridgedExposure.isExposed(realBridgeSessionId)).toBe(true);
-      expect(bridgedTaint.hasSources(realBridgeSessionId)).toBe(true);
-
-      // Clearing the real bridge session leaves zero orphan exposed sessions!
-      bridgedExposure.clear(realBridgeSessionId);
-      expect(bridgedExposure.hasAnyExposed()).toBe(false);
     } finally {
       standaloneMgr.dispose();
       bridgedMgr.dispose();
@@ -2291,7 +2239,7 @@ describe('mod-channels', () => {
         ['ch_whatsapp_r31', 'whatsapp', '1001:15551234567'],
         ['ch_ntfy_r31', 'ntfy', 'https://ntfy.example.test/alerts'],
       ] as const) {
-        mgr.upsertProfile({ id, kind, label: id, target });
+        mgr.upsertProfile({ id, kind, label: id, target, allowedSenderIds: ['alice', 'bob'] });
       }
 
       const synthDottedPan = ['4111', '1111', '1111', '1111'].join('.');

@@ -15,6 +15,7 @@ import {
   type ClusterPowerSummary,
 } from '../lib/cluster-routes.ts';
 import { ClusterRoutesCard, InfraView } from './InfraView.tsx';
+import { ChannelAccountSetup } from './ChannelAccountSetup.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PhoneNodeView } from './PhoneNodeView.tsx';
 
@@ -297,7 +298,11 @@ export function PlacesView(props: {
     listenerActive?: boolean | undefined;
     allowedSenderIds?: readonly string[] | undefined;
     quarantineNonOwner?: boolean | undefined;
+    accountRequired?: boolean | undefined;
+    accountCode?: string | undefined;
   }>>([]);
+  const channelsRef = useRef(channels);
+  channelsRef.current = channels;
   const [channelDlq, setChannelDlq] = useState<ChannelDlqItemView[]>([]);
   const [telegramReviews, setTelegramReviews] = useState<TelegramQuarantineReviewView[]>([]);
   const [tgQuarantineUnknown, setTgQuarantineUnknown] = useState(true);
@@ -598,7 +603,8 @@ export function PlacesView(props: {
         const nextAllowedById: Record<string, string> = {};
         let firstTelegram: (typeof profiles)[number] | undefined;
         for (const p of profiles) {
-          if (Array.isArray(p.allowedSenderIds) && p.allowedSenderIds.length > 0) {
+          // Where an account is required the field shows what is saved, and holds a draft only while it is edited.
+          if (!p.accountRequired && Array.isArray(p.allowedSenderIds) && p.allowedSenderIds.length > 0) {
             nextAllowedById[p.id] = p.allowedSenderIds.join(', ');
           }
           if (!firstTelegram && p.kind === 'telegram') {
@@ -763,6 +769,38 @@ export function PlacesView(props: {
       setPowerBusy(false);
     };
   }, [tab, state.connection, client]);
+
+  /** Show the saved accounts again in the field of this channel. */
+  const dropAccountDraft = (channelId: string): void => {
+    setChannelAllowedSendersById((prev) => {
+      const { [channelId]: _draft, ...rest } = prev;
+      return rest;
+    });
+  };
+
+  // While a one-time code is waiting to be sent, look whether it has arrived and show the account it added.
+  const waitsForAccountCode = tab === 'channels' && state.connection === 'connected' && channels.some((c) => c.enabled && c.accountCode);
+  useEffect(() => {
+    if (!waitsForAccountCode || !client) return undefined;
+    const reqClient = client;
+    const reqHostGen = hostGenRef.current;
+    const timer = setInterval(() => {
+      const reqGen = loadGenRef.current;
+      void reqClient.call<{ profiles?: typeof channels }>('channels.listProfiles', {}).then((res) => {
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'channels') return;
+        const profiles = res.profiles ?? [];
+        for (const before of channelsRef.current) {
+          const now = profiles.find((p) => p.id === before.id);
+          if (before.accountCode && now && !now.accountCode && (now.allowedSenderIds?.length ?? 0) > 0) {
+            dropAccountDraft(now.id);
+            onNotify(`Your account was added to ${now.label}`, 'success');
+          }
+        }
+        setChannels(profiles);
+      }).catch(() => {});
+    }, 3_000);
+    return () => clearInterval(timer);
+  }, [waitsForAccountCode, client]);
 
   const enableMod = async (modId: string): Promise<void> => {
     const reqClient = client;
@@ -1175,7 +1213,7 @@ export function PlacesView(props: {
               slack: 'Use a Slack channel ID (e.g. C0123456789) with SLACK_BOT_TOKEN / SLACK_APP_TOKEN / SLACK_SIGNING_SECRET in Encrypted Secrets for inbound messages & replies, or a webhook URL for outbound-only.',
               discord: 'Use a numeric Discord channel ID with DISCORD_BOT_TOKEN in Encrypted Secrets for Gateway listening & replies, or a webhook URL for outbound-only.',
               telegram: 'Enter the numeric Telegram chat ID (optionally :<allowedSenderIds>). Store TELEGRAM_BOT_TOKEN in Encrypted Secrets.',
-              whatsapp: 'Format: <phoneNumberId>:<recipientPhone> (or "*" for inbound-only). Store WHATSAPP_ACCESS_TOKEN, WHATSAPP_APP_SECRET & WHATSAPP_VERIFY_TOKEN in Encrypted Secrets.',
+              whatsapp: 'Format: <phoneNumberId>:<your phone number>, or "*" to receive from any number; then your own number is added by its number or a code. Store WHATSAPP_ACCESS_TOKEN, WHATSAPP_APP_SECRET & WHATSAPP_VERIFY_TOKEN in Encrypted Secrets.',
               ntfy: 'Public ntfy topic URL. For private topics, also store NTFY_ACCESS_TOKEN and NTFY_SERVER_URL in Encrypted Secrets.',
               homeassistant: 'Notify service slug (not a URL), e.g. persistent_notification or notify.mobile_app_phone.',
               matrix: 'Format: <homeserverUrl>|!<roomId>:<server>. Store MATRIX_ACCESS_TOKEN in Encrypted Secrets.',
@@ -1190,6 +1228,23 @@ export function PlacesView(props: {
               if (c.kind === 'discord' && !isUrl) return { start: 'channels.discord.startGateway', stop: 'channels.discord.stopGateway', label: 'Gateway' };
               if (c.kind === 'ntfy') return { start: 'channels.ntfy.startSubscriber', stop: 'channels.ntfy.stopSubscriber', label: 'Stream' };
               return null;
+            };
+            // The user's account IDs are saved on the channel itself and count from that moment.
+            const saveAccountIds = async (c: (typeof channels)[number]): Promise<void> => {
+              const draft = channelAllowedSendersById[c.id];
+              if (draft === undefined) return;
+              // A phone number may be written with spaces.
+              const ids = draft.split(c.kind === 'whatsapp' ? ',' : /[,\s]+/).map((s) => s.trim()).filter((s) => s.length > 0);
+              if (ids.join(',') === (c.allowedSenderIds ?? []).join(',')) {
+                dropAccountDraft(c.id);
+                return;
+              }
+              // `enabled` is sent because leaving it out would switch a disabled channel on.
+              await runStepUpAwareRemoteRpc(
+                'channels.upsertProfile',
+                { id: c.id, kind: c.kind, label: c.label, enabled: c.enabled, allowedSenderIds: ids.length > 0 ? ids : null },
+                `Saved your account for ${c.label}`,
+              );
             };
             return (
               <div className="gv-dest-stack">
@@ -1212,6 +1267,11 @@ export function PlacesView(props: {
                   <input className="gv-input" placeholder="Channel label" value={chLabel} onChange={(e) => setChLabel(e.target.value)} />
                   <input className="gv-input" placeholder={targetPlaceholders[chKind]} value={chTarget} onChange={(e) => setChTarget(e.target.value)} />
                   <div className="gv-muted" style={{ fontSize: 11 }}>{targetHelpers[chKind]}</div>
+                  {(chKind === 'slack' || chKind === 'discord') && (
+                    <div className="gv-muted" style={{ fontSize: 11 }}>
+                      Only your own account can write to GoodVibes from a channel ID. After saving you get a code to send once from that account.
+                    </div>
+                  )}
                   <select
                     aria-label="Channel target project"
                     className="gv-select"
@@ -1259,34 +1319,44 @@ export function PlacesView(props: {
                     <div className="gv-muted" style={{ fontSize: 12 }}>No channels configured yet.</div>
                   ) : channels.map((c) => {
                     const listenerMethods = getListenerMethods(c);
-                    const supportsSenderAllowlist =
-                      Boolean(listenerMethods) && (c.kind === 'telegram' || c.kind === 'slack' || c.kind === 'discord');
+                    const isTelegramListener = Boolean(listenerMethods) && c.kind === 'telegram';
                     const channelAllowedDraft = channelAllowedSendersById[c.id] ?? (c.allowedSenderIds ?? []).join(', ');
+                    const senderIdsInput = (
+                      <input
+                        className="gv-input gv-mono"
+                        style={{ marginTop: 4, fontSize: 11, width: '100%' }}
+                        aria-label={`${c.accountRequired ? 'Your account IDs' : 'Allowed sender IDs'} for ${c.label}`}
+                        data-testid={`channel-allowed-senders-${c.id}`}
+                        placeholder={c.accountRequired
+                          ? (c.kind === 'whatsapp' ? 'Your phone number (several: comma-separated)' : 'Your account ID (several: comma-separated)')
+                          : 'Allowed sender IDs (comma-separated, persisted across restarts)'}
+                        value={channelAllowedDraft}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setChannelAllowedSendersById((prev) => ({ ...prev, [c.id]: nextVal }));
+                          if (c.kind === 'telegram') setTgAllowedSenders(nextVal);
+                        }}
+                        {...(c.accountRequired
+                          ? {
+                              onBlur: () => void saveAccountIds(c),
+                              onKeyDown: (e: { readonly key: string }) => {
+                                if (e.key === 'Enter') void saveAccountIds(c);
+                              },
+                            }
+                          : {})}
+                      />
+                    );
                     return (
-                    <div key={c.id} className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start' }}>
+                    <div key={c.id} className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <strong>{c.label}</strong> ({c.kind})
                         {c.projectId && <span className="gv-pill" style={{ marginLeft: 6 }}>project: {c.projectId}</span>}
                         {c.listenerActive && <span className="gv-pill gv-pill-ok" style={{ marginLeft: 6 }}>listening</span>}
                         {c.kind === 'telegram' && c.quarantineNonOwner && (
-                          <span className="gv-pill gv-pill-warn" style={{ marginLeft: 6 }}>quarantine non-owner</span>
+                          <span className="gv-pill gv-pill-warn" style={{ marginLeft: 6 }}>review for accounts you have not added</span>
                         )}
                         <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{c.target}</div>
-                        {supportsSenderAllowlist && (
-                          <input
-                            className="gv-input gv-mono"
-                            style={{ marginTop: 4, fontSize: 11, width: '100%' }}
-                            aria-label={`Allowed sender IDs for ${c.label}`}
-                            data-testid={`channel-allowed-senders-${c.id}`}
-                            placeholder="Allowed sender IDs (comma-separated, persisted across restarts)"
-                            value={channelAllowedDraft}
-                            onChange={(e) => {
-                              const nextVal = e.target.value;
-                              setChannelAllowedSendersById((prev) => ({ ...prev, [c.id]: nextVal }));
-                              if (c.kind === 'telegram') setTgAllowedSenders(nextVal);
-                            }}
-                          />
-                        )}
+                        {isTelegramListener && senderIdsInput}
                       </div>
                       <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
                         {listenerMethods && c.enabled && (
@@ -1301,10 +1371,8 @@ export function PlacesView(props: {
                               const stopping = c.listenerActive === true;
                               setChannelListenerBusyId(c.id);
                               try {
-                                const rawAllowedText = supportsSenderAllowlist
-                                  ? (channelAllowedSendersById[c.id] ?? (c.kind === 'telegram' ? tgAllowedSenders : (c.allowedSenderIds ?? []).join(', ')))
-                                  : '';
-                                const parsedAllowed = rawAllowedText
+                                // A channel starts with its own list, never with the one of another channel.
+                                const parsedAllowed = (channelAllowedSendersById[c.id] ?? (c.allowedSenderIds ?? []).join(', '))
                                   .split(/[,\s]+/)
                                   .map((s) => s.trim())
                                   .filter((s) => s.length > 0);
@@ -1313,11 +1381,6 @@ export function PlacesView(props: {
                                   ...(!stopping && c.kind === 'telegram'
                                     ? {
                                         quarantineNonOwner: tgQuarantineUnknown,
-                                        allowedSenderIds: parsedAllowed,
-                                      }
-                                    : {}),
-                                  ...(!stopping && (c.kind === 'slack' || c.kind === 'discord')
-                                    ? {
                                         allowedSenderIds: parsedAllowed,
                                       }
                                     : {}),
@@ -1396,6 +1459,25 @@ export function PlacesView(props: {
                           <Trash2 size={13} />
                         </button>
                       </div>
+                      {c.accountRequired && (
+                        <div style={{ flexBasis: '100%' }}>
+                          {senderIdsInput}
+                          {c.enabled && (
+                            <ChannelAccountSetup
+                              kind={c.kind}
+                              label={c.label}
+                              hasAccount={(c.allowedSenderIds?.length ?? 0) > 0}
+                              code={c.accountCode}
+                              startLabel={listenerMethods && !c.listenerActive ? `Start ${listenerMethods.label}` : undefined}
+                              onCreateCode={() => void runStepUpAwareRemoteRpc(
+                                'channels.createAccountCode',
+                                { channelId: c.id },
+                                `Created a code for ${c.label}`,
+                              )}
+                            />
+                          )}
+                        </div>
+                      )}
                     </div>
                     );
                   })}

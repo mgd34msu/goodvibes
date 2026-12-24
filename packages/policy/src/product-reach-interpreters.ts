@@ -1655,6 +1655,15 @@ export function isRecognizedShortFlagCluster(
   return { kind: 'bool' };
 }
 
+/**
+ * Python modules that are the usual development tools, so `python -m NAME` is the same run as the
+ * tool's own command. Modules that serve files or run code taken from their arguments are not here.
+ */
+const PYTHON_TOOL_MODULES: ReadonlySet<string> = new Set([
+  'pytest', 'unittest', 'tox', 'nox', 'venv', 'virtualenv', 'pip', 'build', 'compileall', 'json.tool',
+  'ruff', 'mypy', 'pyright', 'pylint', 'flake8', 'black', 'isort', 'pre_commit',
+]);
+
 export function checkInlineInterpreterArgs(
   rawName: string,
   args: readonly string[],
@@ -1773,6 +1782,13 @@ export function checkInlineInterpreterArgs(
     if (!word.startsWith('-')) {
       firstPositionalIdx = i;
       break;
+    }
+    // A development tool takes everything after its name, and those words are read with the command.
+    const moduleMatch = isPython ? /^-[bBdEhIOPqRsSuvx]*m([\s\S]*)$/.exec(word) : null;
+    if (moduleMatch) {
+      const at = moduleMatch[1] ? i : i + 1;
+      const moduleName = moduleMatch[1] || args[at];
+      if (moduleName !== undefined && !argBuiltFlags?.[at] && PYTHON_TOOL_MODULES.has(moduleName)) return null;
     }
     if (
       ((isPython || isLua || isNode || isJulia) && (word === '--interactive' || (!word.startsWith('--') && /^-[A-Za-z0-9]*i/.test(word))))

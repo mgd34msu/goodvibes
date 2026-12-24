@@ -25,6 +25,7 @@ import { createNestedRepositoryLookup, findRepositoriesBelow, isRepositoryDir } 
 export { buildHardenedGitArgs, buildHardenedGitEnv, GitHardeningError };
 export * from './handoff-bundle.ts';
 export * from './multi-repo-checkpoints.ts';
+export * from './checkpoint-folders.ts';
 export interface GitFileStatus {
   readonly path: string;
   readonly oldPath?: string | undefined;
@@ -738,23 +739,44 @@ function parseNumstatZ(stdout: string, statMap: Map<string, { add: number; del: 
   }
 }
 
+/** Where `cwd` lies in its repository, the way Git writes it: "" at the top, otherwise "a/b/". */
+async function folderInRepository(cwd: string, c: VcsContainmentOptions): Promise<string> {
+  const res = await git(cwd, ['rev-parse', '--show-prefix'], c);
+  if (!res.ok || res.truncated) {
+    throw new Error(`git could not find the repository of this folder: ${res.stderr.trim() || res.stdout.trim()}`);
+  }
+  return res.stdout.replace(/\r?\n$/, '');
+}
+
+/** The state of the files in `cwd`, with paths from there. Changes elsewhere in the repository are not part of it. */
 export async function getGitStatus(cwd: string, containment?: VcsContainmentOptions): Promise<GitStatusSummary> {
   const c = pickContainment(containment);
-  const [branchRes, headRes, porcelainRes, unstagedNumstatRes, stagedNumstatRes] = await Promise.all([
+  const readStatus = async (...extra: string[]): Promise<string[]> => {
+    const res = await git(
+      cwd,
+      ['-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '-z', ...extra, '--', '.'],
+      { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES },
+    );
+    if (res.truncated) {
+      throw new Error('git status output exceeded maximum buffer limit and was truncated.');
+    }
+    if (!res.ok) {
+      throw new Error(`git status failed (exit ${res.exitCode}): ${res.stderr.trim() || res.stdout.trim()}`);
+    }
+    return res.stdout.split('\0');
+  };
+  const [branchRes, headRes, listed, folder, unstagedNumstatRes, stagedNumstatRes] = await Promise.all([
     git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'], c),
     git(cwd, ['rev-parse', 'HEAD'], c),
-    git(cwd, ['-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '-z'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
-    git(cwd, ['-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--numstat', '-z'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
-    git(cwd, ['-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--cached', '--numstat', '-z'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
+    readStatus(),
+    folderInRepository(cwd, c),
+    git(cwd, ['-c', 'core.quotepath=false', 'diff', '--relative', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--numstat', '-z'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
+    git(cwd, ['-c', 'core.quotepath=false', 'diff', '--relative', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--cached', '--numstat', '-z'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
   ]);
-  if (porcelainRes.truncated) {
-    throw new Error('git status output exceeded maximum buffer limit and was truncated.');
-  }
-  if (!porcelainRes.ok) {
-    throw new Error(
-      `git status failed (exit ${porcelainRes.exitCode}): ${porcelainRes.stderr.trim() || porcelainRes.stdout.trim()}`,
-    );
-  }
+  // When all of the folder is new, Git names the folder itself or one above it: list what is in it instead.
+  const entries = folder && listed.some((entry) => entry.startsWith('?? ') && folder.startsWith(entry.slice(3)))
+    ? await readStatus('--untracked-files=all')
+    : listed;
   const statMap = new Map<string, { add: number; del: number }>();
   if (unstagedNumstatRes.ok && !unstagedNumstatRes.truncated) parseNumstatZ(unstagedNumstatRes.stdout, statMap);
   if (stagedNumstatRes.ok && !stagedNumstatRes.truncated) parseNumstatZ(stagedNumstatRes.stdout, statMap);
@@ -762,18 +784,17 @@ export async function getGitStatus(cwd: string, containment?: VcsContainmentOpti
   const files: GitFileStatus[] = [];
   let totalAdditions = 0;
   let totalDeletions = 0;
-  const entries = porcelainRes.stdout.split('\0');
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i];
     if (!entry || entry.length < 4) continue;
     const indexStatus = entry[0] ?? ' ';
     const worktreeStatus = entry[1] ?? ' ';
-    const path = entry.slice(3);
+    const path = entry.slice(3 + folder.length);
     let oldPath: string | undefined;
     if (indexStatus === 'R' || indexStatus === 'C' || worktreeStatus === 'R' || worktreeStatus === 'C') {
       const next = entries[i + 1];
       if (next !== undefined) {
-        oldPath = next;
+        oldPath = next.slice(folder.length);
         i += 1;
       }
     }
@@ -1085,6 +1106,7 @@ function assertSafeGitRef(ref: string, label: string): string {
   return trimmed;
 }
 
+/** The changes in `cwd`, with paths from there. Changes elsewhere in the repository are not part of it. */
 export async function getGitDiff(
   cwd: string,
   filePath?: string,
@@ -1092,7 +1114,7 @@ export async function getGitDiff(
   refs?: { readonly baseRef?: string | undefined; readonly targetRef?: string | undefined } & VcsContainmentOptions,
 ): Promise<string> {
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
-  const args = ['--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--src-prefix=a/', '--dst-prefix=b/'];
+  const args = ['--literal-pathspecs', 'diff', '--relative', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--src-prefix=a/', '--dst-prefix=b/'];
   if (refs?.baseRef && refs?.targetRef) {
     const base = assertSafeGitRef(refs.baseRef, 'baseRef');
     const target = assertSafeGitRef(refs.targetRef, 'targetRef');
@@ -2185,7 +2207,7 @@ export async function createHiddenCheckpoint(input: {
       throw new Error(`Checkpoint update-ref failed: ${upd.stderr || upd.stdout}`);
     }
     const statRes = parentSha
-      ? await git(safeCwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--stat', parentSha, commitSha], c)
+      ? await git(safeCwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--stat', parentSha, commitSha, '--', '.'], c)
       : { stdout: '' };
     const filesChanged = statRes.stdout.split('\n').filter((l) => l.includes('|')).length;
     return {
@@ -2236,7 +2258,7 @@ export async function restoreHiddenCheckpoint(input: {
   if (!prefixRes.ok) {
     throw new Error(`Checkpoint restore failed to inspect repository prefix: ${prefixRes.stderr || prefixRes.stdout}`);
   }
-  const repoPrefix = prefixRes.stdout.trim();
+  const repoPrefix = prefixRes.stdout.replace(/\r?\n$/, '');
   const absRoot = resolve(safeCwd);
 
   const targetTreeRes = await git(
@@ -2374,13 +2396,16 @@ export async function restoreHiddenCheckpoint(input: {
     //    and file restoration can be rolled back if driver conversation rollback later refuses or fails.
     const safetyCheckpoint = input.skipSafetyCheckpoint
       ? undefined
-      : await createHiddenCheckpoint({
-          ...c,
-          cwd: safeCwd,
-          sessionId: input.checkpoint.sessionId,
-          turnNumber: 0,
-          label: `Pre-restore safety checkpoint before ${input.checkpoint.id}`,
-        });
+      : {
+          ...(await createHiddenCheckpoint({
+            ...c,
+            cwd: safeCwd,
+            sessionId: input.checkpoint.sessionId,
+            turnNumber: 0,
+            label: `Pre-restore safety checkpoint before ${input.checkpoint.id}`,
+          })),
+          repoPath: safeCwd,
+        };
 
     // 3-5. Mutate the working tree atomically: if deleting post-checkpoint files, clearing
     //      collisions, or checking out target files throws partway through, immediately restore
@@ -2572,11 +2597,58 @@ export async function unstageFiles(cwd: string, paths: readonly string[], contai
   if (!res.ok) throw new Error(`git reset failed: ${res.stderr}`);
 }
 
+/**
+ * Whether something outside `folder` is staged that a commit made in `folder` has to leave out.
+ * A merge, cherry-pick or revert under way can only be committed as a whole.
+ */
+async function isMoreStagedThanFolder(cwd: string, folder: string, c: VcsContainmentOptions): Promise<boolean> {
+  if (!folder) return false;
+  const outside = await git(cwd, ['diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv', '--', ':(top)', `:(top,exclude,literal)${folder.slice(0, -1)}`], c);
+  if (outside.exitCode !== 1) return false;
+  for (const ref of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD']) {
+    if ((await git(cwd, ['rev-parse', '--verify', '--quiet', ref], c)).ok) return false;
+  }
+  return true;
+}
+
+/** Fill the temporary index at `indexOpts` with the last commit, and with what is staged in `folder` in place of that folder. */
+async function readStagedFolder(cwd: string, folder: string, c: VcsContainmentOptions, indexOpts: GitExecOptions): Promise<void> {
+  const must = async (args: readonly string[], opts: GitExecOptions): Promise<string> => {
+    const res = await git(cwd, args, opts);
+    if (!res.ok) throw new Error(`git commit failed: ${res.stderr || res.stdout}`);
+    return res.stdout.trim();
+  };
+  if ((await git(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD'], c)).ok) {
+    await must(['read-tree', 'HEAD'], indexOpts);
+    await must(['rm', '-r', '-f', '-q', '--cached', '--ignore-unmatch', '--', '.'], indexOpts);
+  }
+  const anyStaged = await must(['ls-files', '--cached', '-z', '--', '.'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES });
+  if (anyStaged) {
+    const tree = await must(['write-tree', `--prefix=${folder}`], c);
+    await must(['read-tree', `--prefix=${folder}`, tree], indexOpts);
+  }
+}
+
+/** Commit what is staged in `cwd`. What is staged elsewhere in the repository stays staged. */
 export async function commitStaged(cwd: string, message: string, containment?: VcsContainmentOptions): Promise<{ readonly sha: string; readonly summary: string }> {
   const c = pickContainment(containment);
   const cleanMsg = message.trim();
   if (!cleanMsg) throw new Error('Commit message cannot be empty');
-  const res = await git(cwd, ['commit', '--no-gpg-sign', '-m', cleanMsg], c);
+  const args = ['commit', '--no-gpg-sign', '-m', cleanMsg];
+  const folder = await folderInRepository(cwd, c);
+  let res: Awaited<ReturnType<typeof git>>;
+  if (await isMoreStagedThanFolder(cwd, folder, c)) {
+    const tmpDir = await createTempCheckpointIndexDir(cwd, c);
+    try {
+      const indexOpts: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(tmpDir, 'index') }, extraRwBinds: [tmpDir] };
+      await readStagedFolder(cwd, folder, c, indexOpts);
+      res = await git(cwd, args, indexOpts);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  } else {
+    res = await git(cwd, args, c);
+  }
   if (!res.ok) throw new Error(`git commit failed: ${res.stderr || res.stdout}`);
   const head = await git(cwd, ['rev-parse', 'HEAD'], c);
   return { sha: head.stdout.trim(), summary: res.stdout.trim().split('\n')[0] ?? 'Committed' };

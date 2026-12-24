@@ -809,17 +809,31 @@ export class GitHubForgeService {
     });
   }
 
+  private async isMergeUnderWay(safeCwd: string): Promise<boolean> {
+    for (const ref of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD']) {
+      if ((await this.runHardenedGit(safeCwd, ['rev-parse', '--verify', '--quiet', ref])).exitCode === 0) return true;
+    }
+    return false;
+  }
+
   async commit(cwd: string, message: string, stageAll = true): Promise<{ sha: string }> {
     const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
     const cleanMsg = message.trim();
     if (!cleanMsg) {
       throw new Error('Commit message cannot be empty');
     }
+    const args = ['commit', '--no-gpg-sign', '-m', cleanMsg];
     if (stageAll) {
-      const add = await this.runHardenedGit(safeCwd, ['add', '-A']);
+      const prefix = await this.runHardenedGit(safeCwd, ['rev-parse', '--show-prefix']);
+      if (prefix.exitCode !== 0) throw new Error(`git commit failed: ${redactLocalText(prefix.stderr, this.secretValues())}`);
+      const inFolder = prefix.stdout.trim() !== '';
+      const add = await this.runHardenedGit(safeCwd, inFolder ? ['add', '-A', '--', '.'] : ['add', '-A']);
       if (add.exitCode !== 0) throw new Error(`git add failed: ${redactLocalText(add.stderr, this.secretValues())}`);
+      // In a folder of a repository, commit that folder and leave what is staged elsewhere staged. A merge,
+      // cherry-pick or revert under way can only be committed as a whole.
+      if (inFolder && !(await this.isMergeUnderWay(safeCwd))) args.push('--only', '--', '.');
     }
-    const c = await this.runHardenedGit(safeCwd, ['commit', '--no-gpg-sign', '-m', cleanMsg]);
+    const c = await this.runHardenedGit(safeCwd, args);
     if (c.exitCode !== 0) throw new Error(`git commit failed: ${redactLocalText(c.stderr || c.stdout, this.secretValues())}`);
     const rev = await this.runHardenedGit(safeCwd, ['rev-parse', 'HEAD']);
     if (rev.exitCode !== 0 || rev.truncated) {

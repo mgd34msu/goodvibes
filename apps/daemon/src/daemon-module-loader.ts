@@ -41,7 +41,8 @@ import {
   listWorktrees,
   mergeWorktreeBranch,
   removeManagedWorktree,
-  resolveGitRepoRoot,
+  resolveCheckpointFolders,
+  resolveSessionGitFolders,
   type RollbackSyncResult,
 } from '@goodvibes/vcs-git';
 import {
@@ -1223,36 +1224,17 @@ export async function registerCoreAndBuiltinModules(deps: {
                       throw new Error(`Cannot restore checkpoint while session "${sessionId}" is ${sess.status}`);
                     }
                     const expectedCwd = resolveSessionCwd(sessionId);
-                    const requireOs = (): boolean => policy.requiresOsContainment();
-                    const allowedWritableRoots = new Set<string>();
-                    const registerWritableRoot = async (dir: string): Promise<void> => {
-                      allowedWritableRoots.add(canonicalizeWorktreePath(dir));
-                      const repoRoot = await resolveGitRepoRoot(dir, { requireOsContainment: requireOs });
-                      if (repoRoot) {
-                        allowedWritableRoots.add(canonicalizeWorktreePath(repoRoot));
-                      }
-                    };
-                    if (expectedCwd) {
-                      await registerWritableRoot(expectedCwd);
-                    }
+                    const gitOptions = { requireOsContainment: (): boolean => policy.requiresOsContainment() };
                     const sessionWsCtx = daemonCtx.execution?.getSessionWorkspaceContext(sessionId);
-                    if (sessionWsCtx) {
-                      for (const attached of sessionWsCtx.attachedRoots) {
-                        if (attached.readOnly === true) continue;
-                        await registerWritableRoot(attached.worktreePath ?? attached.path);
-                      }
-                    }
-                    const canonicalRawCwd = rawCwd ? canonicalizeWorktreePath(rawCwd) : '';
-                    const resolvedRawRepoRoot = rawCwd
-                      ? await resolveGitRepoRoot(rawCwd, { requireOsContainment: requireOs })
-                      : null;
-                    const canonicalRawRepoRoot = resolvedRawRepoRoot
-                      ? canonicalizeWorktreePath(resolvedRawRepoRoot)
-                      : canonicalRawCwd;
-                    if (
-                      !canonicalRawCwd
-                      || (!allowedWritableRoots.has(canonicalRawCwd) && !allowedWritableRoots.has(canonicalRawRepoRoot))
-                    ) {
+                    const sessionFolders = await resolveSessionGitFolders(
+                      [
+                        ...(expectedCwd ? [expectedCwd] : []),
+                        ...(sessionWsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
+                      ],
+                      gitOptions,
+                    );
+                    const requestedDirs = rawCwd ? await resolveCheckpointFolders(rawCwd, sessionFolders, gitOptions) : [];
+                    if (requestedDirs.length === 0) {
                       throw new Error(`Forbidden: git.checkpoint.restore cwd must match session "${sessionId}" workspace or an attached writable repository`);
                     }
                     const trackedCp = sink.listCheckpoints(sessionId).find(
@@ -1261,23 +1243,22 @@ export async function registerCoreAndBuiltinModules(deps: {
                     if (!trackedCp) {
                       throw new Error(`Checkpoint "${checkpointId}" is not a verified checkpoint for session "${sessionId}"`);
                     }
-                    let effectiveRestoreCwd = resolvedRawRepoRoot ?? rawCwd;
-                    if (trackedCp.repoPath) {
-                      const canonicalCpPath = canonicalizeWorktreePath(trackedCp.repoPath);
-                      const resolvedCpRepoRoot = await resolveGitRepoRoot(trackedCp.repoPath, {
-                        requireOsContainment: requireOs,
-                      });
-                      const canonicalCpRepoRoot = resolvedCpRepoRoot
-                        ? canonicalizeWorktreePath(resolvedCpRepoRoot)
-                        : canonicalCpPath;
-                      if (!allowedWritableRoots.has(canonicalCpPath) && !allowedWritableRoots.has(canonicalCpRepoRoot)) {
-                        throw new Error(`Forbidden: checkpoint "${checkpointId}" repository is not a writable workspace of session "${sessionId}"`);
-                      }
-                      if (canonicalRawCwd !== canonicalCpPath && canonicalRawRepoRoot !== canonicalCpRepoRoot) {
-                        throw new Error(`Forbidden: git.checkpoint.restore cwd does not match checkpoint "${checkpointId}" repository`);
-                      }
-                      effectiveRestoreCwd = resolvedCpRepoRoot ?? trackedCp.repoPath;
+                    const checkpointDirs = trackedCp.repoPath
+                      ? await resolveCheckpointFolders(trackedCp.repoPath, sessionFolders, gitOptions)
+                      : requestedDirs;
+                    if (checkpointDirs.length === 0) {
+                      throw new Error(`Forbidden: checkpoint "${checkpointId}" repository is not a writable workspace of session "${sessionId}"`);
                     }
+                    const restoreDirs = checkpointDirs.filter((dir) => requestedDirs.some(
+                      (asked) => asked === dir || asked.startsWith(`${dir}/`) || dir.startsWith(`${asked}/`),
+                    ));
+                    if (restoreDirs.length === 0) {
+                      throw new Error(`Forbidden: git.checkpoint.restore cwd does not match checkpoint "${checkpointId}" repository`);
+                    }
+                    if (restoreDirs.length > 1) {
+                      throw new Error(`Checkpoint "${checkpointId}" covers several folders of this session (${restoreDirs.join(', ')}). Restore it in the Git panel of the web app.`);
+                    }
+                    const effectiveRestoreCwd = restoreDirs[0]!;
                     const forceFsOnly = rec?.['forceFilesystemOnly'] === true;
                     const explicitRollbackTurns =
                       typeof rec?.['rollbackTurns'] === 'number'

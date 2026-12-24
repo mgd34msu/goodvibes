@@ -616,7 +616,7 @@ describe('Track A R423 audit fixes', () => {
     daemons.push(daemon);
     const ownerAuth = { authorization: `Bearer ${daemon.token}` };
 
-    // 1. Subdirectory project creates turn checkpoints on enclosing repo root AND creates subdir worktree for subagent
+    // 1. Subdirectory project creates turn checkpoints of its own folder AND creates subdir worktree for subagent
     const tracker = createTurnCompletionTracker(daemon);
     try {
       const subProj = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'project.upsert', { name: 'SubApp', path: subApp })).result!;
@@ -627,7 +627,7 @@ describe('Track A R423 audit fixes', () => {
 
       const subCps = daemon.sink.listCheckpoints(subSess.id);
       expect(subCps.length).toBeGreaterThanOrEqual(1);
-      expect(realpathSync(subCps[0]!.repoPath!)).toBe(realpathSync(monoRepo));
+      expect(realpathSync(subCps[0]!.repoPath!)).toBe(realpathSync(subApp));
 
       const subDelegate = await callRpc<{ sessionId: string; worktreePath?: string; branchName?: string }>(
         daemon.url,

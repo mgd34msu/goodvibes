@@ -568,7 +568,7 @@ describe('vcs-git', () => {
       const subStatus = await getGitStatus(subDir, containment);
       expect(subStatus.branch).toBe('main');
       expect(subStatus.dirty).toBe(true);
-      expect(subStatus.files.some((f) => f.path === 'packages/sub/nested.txt')).toBe(true);
+      expect(subStatus.files.some((f) => f.path === 'nested.txt')).toBe(true);
 
       const subDiff = await getGitDiff(subDir, 'nested.txt', 'unstaged', containment);
       expect(subDiff).toContain('+line2-edited');

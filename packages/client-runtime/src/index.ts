@@ -22,6 +22,7 @@ export {
 
 export {
   GoodVibesRpcError,
+  newIdempotencyKey,
   parseStructuredRpcError,
   type GoodVibesRpcCallOptions,
   type GoodVibesRpcErrorFields,

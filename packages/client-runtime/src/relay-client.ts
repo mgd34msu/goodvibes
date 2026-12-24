@@ -207,6 +207,10 @@ export interface ClientRelayOptions {
 
 export interface RelayTunnelConnection {
   readonly isConnected: boolean;
+  /** When the relay last sent anything, a piece of a larger message included. */
+  readonly lastReceivedAt?: number | undefined;
+  /** Bytes that have not left this device yet. */
+  readonly bufferedAmount?: number | undefined;
   readonly activePipeId: string | null;
   readonly transcriptHash: Uint8Array | null;
   readonly verificationCode: RelayVerificationCode | null;
@@ -411,6 +415,9 @@ export function wrapWebSocketAsRelaySocket(
   });
 
   return {
+    get bufferedAmount(): number {
+      return ws.bufferedAmount;
+    },
     sendText(data: string): void {
       ws.send(data);
     },

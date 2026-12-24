@@ -268,6 +268,7 @@ export interface ClientTransportContext {
   reconnectAttempt: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
+  relayCheckTimer: ReturnType<typeof setTimeout> | null;
   lastPongAt: number;
   snapshotResyncInFlight: boolean;
   openResolve: (() => void) | null;
@@ -284,12 +285,24 @@ export interface ClientTransportContext {
   scheduleMultiRouteReconnect(): void;
 }
 
+export function stopHeartbeat(ctx: ClientTransportContext): void {
+  if (ctx.heartbeatTimer) {
+    clearInterval(ctx.heartbeatTimer);
+    ctx.heartbeatTimer = null;
+  }
+  if (ctx.relayCheckTimer) {
+    clearTimeout(ctx.relayCheckTimer);
+    ctx.relayCheckTimer = null;
+  }
+}
+
 export function detachRelayTunnel(ctx: ClientTransportContext, reason: string): void {
   if (ctx.relayCloseUnsub) {
     ctx.relayCloseUnsub();
     ctx.relayCloseUnsub = null;
   }
   if (ctx.relayTunnel) {
+    stopHeartbeat(ctx);
     const prev = ctx.relayTunnel;
     ctx.relayTunnel = null;
     try { prev.close(reason); } catch { /* ignore */ }

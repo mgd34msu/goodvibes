@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import {
   createInitialClientState,
+  newIdempotencyKey,
   type ClientRuntimeState,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
@@ -996,6 +997,12 @@ export function ChatView(props: {
     // from creating two sessions and dispatching duplicate turns.
     sendInFlightRef.current = true;
     setSending(true);
+    // Without a connection a message waits for it, and more may have been typed or attached by then.
+    const clearSent = (): void => {
+      setComposer((now) => (now.startsWith(composer) ? now.slice(composer.length).trimStart() : now));
+      setAttachments((now) => now.filter((a) => !attachments.includes(a)));
+    };
+    if (connection !== 'connected') onNotify('No connection. Your message goes out once it is back.', 'info');
     try {
       const sid = await onEnsureSession();
       if (!sid || unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
@@ -1008,24 +1015,18 @@ export function ChatView(props: {
           sessionId: sid,
           content: prompt,
           ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
-        });
+        }, { idempotencyKey: newIdempotencyKey() });
         if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-        if (isSameTargetSession()) {
-          setComposer('');
-          setAttachments([]);
-        }
+        if (isSameTargetSession()) clearSent();
         onNotify('Steered active turn', 'info');
       } else {
         await callWithStepUp('turn.send', {
           sessionId: sid,
           content: prompt,
           ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
-        });
+        }, { idempotencyKey: newIdempotencyKey() });
         if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-        if (isSameTargetSession()) {
-          setComposer('');
-          setAttachments([]);
-        }
+        if (isSameTargetSession()) clearSent();
       }
     } catch (err) {
       // Preserve composer text and attachments when send/steer fails

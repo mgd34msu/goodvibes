@@ -6,6 +6,7 @@ import {
 } from '@goodvibes/contracts';
 import {
   MESH_EXECUTION_CHUNK_KIND,
+  MESH_EXECUTION_MAX_REASSEMBLED_BYTES,
   MeshFrameChunkAssembler,
   sendMeshExecutionFrame,
   type MeshEnvelopeSenderPort,
@@ -241,7 +242,6 @@ export function computeEffectiveSessionPermissionMode(input: {
 // Monotonic Union of Exposure & Taint Ledger
 // ---------------------------------------------------------------------------
 
-export const MAX_REPLICATED_EXPOSURES = 16;
 export const MAX_REPLICATED_TAINT_SOURCES = 64;
 export const MAX_REPLICATED_TAINT_CHARS = 40_000;
 
@@ -279,15 +279,14 @@ export function emptyTaintState(): ReplicatedTaintState {
 
 /**
  * Strictly monotonic union of two untrusted-content exposure states.
- * Deduplicates by `(surface, origin)` preserving earliest `at`, sets `incomplete: true`
- * if either side was incomplete OR the union exceeds `MAX_REPLICATED_EXPOSURES`.
+ * Deduplicates by `(surface, origin)` preserving earliest `at`. `incomplete` stays true once
+ * either side left entries out.
  */
 export function mergeExposureMonotonic(
   a: ReplicatedExposureState,
   b: ReplicatedExposureState,
 ): ReplicatedExposureState {
   const byKey = new Map<string, ReplicatedExposureEntry>();
-  let incomplete = a.incomplete || b.incomplete;
 
   const add = (entry: ReplicatedExposureEntry): void => {
     const surface = entry.surface.trim();
@@ -295,16 +294,8 @@ export function mergeExposureMonotonic(
     if (!surface || !origin) return;
     const key = `${surface}\0${origin}`;
     const existing = byKey.get(key);
-    if (existing) {
-      if (entry.at < existing.at) {
-        byKey.set(key, { surface, origin, at: entry.at });
-      }
-      return;
-    }
-    if (byKey.size < MAX_REPLICATED_EXPOSURES) {
+    if (!existing || entry.at < existing.at) {
       byKey.set(key, { surface, origin, at: entry.at });
-    } else {
-      incomplete = true;
     }
   };
 
@@ -313,7 +304,7 @@ export function mergeExposureMonotonic(
 
   return {
     entries: [...byKey.values()].sort((x, y) => x.at - y.at || x.surface.localeCompare(y.surface) || x.origin.localeCompare(y.origin)),
-    incomplete,
+    incomplete: a.incomplete || b.incomplete,
   };
 }
 
@@ -646,25 +637,47 @@ export class SessionReplicationManager {
    */
   exportDeltaFrame(sessionId: string): SessionDeltaFrame {
     const snap = this.assertWritable(sessionId);
-    const payload: SessionDeltaPayload = {
-      workerMode: snap.workerMode,
-      jobCeiling: snap.jobCeiling,
-      ...(snap.originPolicy !== undefined ? { originPolicy: snap.originPolicy } : {}),
-      ...(snap.workerPolicy !== undefined ? { workerPolicy: snap.workerPolicy } : {}),
-      exposure: snap.exposure,
-      taintLedger: snap.taintLedger,
-      lastEventSeq: snap.lastEventSeq,
-      events: snap.events,
+    const sentAt = this.nowFn();
+    const build = (exposure: ReplicatedExposureState, taintLedger: ReplicatedTaintState): SessionDeltaFrame => {
+      const payload: SessionDeltaPayload = {
+        workerMode: snap.workerMode,
+        jobCeiling: snap.jobCeiling,
+        ...(snap.originPolicy !== undefined ? { originPolicy: snap.originPolicy } : {}),
+        ...(snap.workerPolicy !== undefined ? { workerPolicy: snap.workerPolicy } : {}),
+        exposure,
+        taintLedger,
+        lastEventSeq: snap.lastEventSeq,
+        events: snap.events,
+      };
+      return {
+        kind: 'session.delta',
+        sessionId: snap.sessionId,
+        ownerNodeId: snap.ownerNodeId,
+        fencingEpoch: snap.fencingEpoch,
+        seq: snap.seq,
+        payload: { ...payload },
+        sentAt,
+      };
     };
-    return {
-      kind: 'session.delta',
-      sessionId: snap.sessionId,
-      ownerNodeId: snap.ownerNodeId,
-      fencingEpoch: snap.fencingEpoch,
-      seq: snap.seq,
-      payload: { ...payload },
-      sentAt: this.nowFn(),
-    };
+    const byteLength = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), 'utf8');
+    const frame = build(snap.exposure, snap.taintLedger);
+    let excess = byteLength(frame) - MESH_EXECUTION_MAX_REASSEMBLED_BYTES;
+    if (excess <= 0) return frame;
+    // Having read a lot must never stop the work itself from moving: the oldest texts stay behind first.
+    let textsLeft = 0;
+    while (excess > 0 && textsLeft < snap.taintLedger.sources.length) {
+      excess -= byteLength(snap.taintLedger.sources[textsLeft]);
+      textsLeft += 1;
+    }
+    let entriesLeft = 0;
+    while (excess > 0 && entriesLeft < snap.exposure.entries.length) {
+      excess -= byteLength(snap.exposure.entries[entriesLeft]);
+      entriesLeft += 1;
+    }
+    return build(
+      { entries: snap.exposure.entries.slice(entriesLeft), incomplete: snap.exposure.incomplete || entriesLeft > 0 },
+      { sources: snap.taintLedger.sources.slice(textsLeft), incomplete: true },
+    );
   }
 
   publishDelta(

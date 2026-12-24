@@ -1,9 +1,10 @@
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   assertSafeWorkspaceDir,
   assertWithinAnyWorkspace,
   assertWithinWorkspace,
+  newFolderBehindLink,
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
 import { isSensitiveWorkspaceFilePath, redactTextPreservingLines, sliceUtf16SafeStart } from './sensitive-files.ts';
@@ -350,6 +351,7 @@ export function inspectWorkspacePathNoSymlinks(
   let cur = canonicalRoot;
   let leafStat: ReturnType<typeof lstatSync> | undefined;
   let seenMissing = !rootExists;
+  let throughNewFolder = false;
   const isDotOnlyPath = rawParts.length === 0 || rawParts.every((p) => p === '.');
   const targetsDirectorySyntax = isDotOnlyPath || rawParts[rawParts.length - 1] === '.' || rawRel.endsWith('/');
 
@@ -458,6 +460,11 @@ export function inspectWorkspacePathNoSymlinks(
         }
         throw err;
       }
+      if (st.isSymbolicLink() && newFolderBehindLink(cur)) {
+        // Not a link of the person's: it stands for a folder that a running command has just made here.
+        st = statSync(cur);
+        throughNewFolder = true;
+      }
       if (st.isSymbolicLink()) {
         return {
           ok: false,
@@ -485,8 +492,10 @@ export function inspectWorkspacePathNoSymlinks(
     };
   }
 
-  const fullPath = assertWithinWorkspace(workspaceRoot, rawPath);
-  if (resolve(fullPath) !== resolve(cur)) {
+  const resolvedPath = assertWithinWorkspace(workspaceRoot, rawPath);
+  // The folder moves to its own place when that command ends, so its files keep the path they will have then.
+  const fullPath = throughNewFolder ? cur : resolvedPath;
+  if (resolve(resolvedPath) !== resolve(throughNewFolder ? resolvePathThroughSymlinks(cur) : cur)) {
     return {
       ok: false,
       reason: 'symlink',

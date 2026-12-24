@@ -751,6 +751,7 @@ export class McpStdioPluginClient {
     assertNotGoodVibesProductHome(resolve(this.config.cwd), `MCP server "${this.config.id}" working directory`);
     const mcpTmpDir = mkdtempSync(join(tmpdir(), 'gv-mcp-'));
     let keepHostTmpDir = true;
+    let release: (() => readonly string[]) | undefined;
     let proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>;
     try {
       const wrapped = wrapContainedCommand([bin, ...args], {
@@ -760,6 +761,7 @@ export class McpStdioPluginClient {
         isolateNetwork: this.config.isolateNetwork,
         privateTmpDir: mcpTmpDir,
       });
+      release = wrapped.release;
       // Under Linux bwrap, wrapContainedCommand mounts a fresh empty `--tmpfs /tmp` and does NOT
       // bind the host privateTmpDir; pointing TMPDIR at the unmounted host path fails with ENOENT.
       const effectiveTmpDir = wrapped.sandboxedWithBwrap ? '/tmp' : mcpTmpDir;
@@ -795,10 +797,17 @@ export class McpStdioPluginClient {
         stderr: 'pipe',
       });
     } catch (err) {
+      release?.();
       if (keepHostTmpDir) {
         try { rmSync(mcpTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
       throw err;
+    }
+    if (release) {
+      const putFilesInPlace = release;
+      void proc.exited.finally(() => {
+        for (const note of putFilesInPlace()) console.warn(`[goodvibes:sandbox] ${note}`);
+      });
     }
     if (keepHostTmpDir) {
       this.mcpTmpDir = mcpTmpDir;

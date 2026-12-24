@@ -683,13 +683,15 @@ export class PtyManager {
       // `POSIX::setsid()` / `os.setsid()` fallback on macOS/BSD and minimal Linux hosts) so they own
       // a dedicated session/process group and background children can be safely reaped on exit/kill.
       const wrappedPipe = wrapPipeFallbackWithSetsid(spawnArgv, wrapped.sandboxedWithBwrap);
-      const proc = Bun.spawn([...wrappedPipe.argv], {
-        cwd,
-        env,
-        stdin: 'pipe',
-        stdout: 'pipe',
-        stderr: 'pipe',
-      });
+      const startPipe = () => {
+        try {
+          return Bun.spawn([...wrappedPipe.argv], { cwd, env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
+        } catch (err) {
+          wrapped.release?.();
+          throw err;
+        }
+      };
+      const proc = startPipe();
       const rootStat = typeof proc.pid === 'number' && proc.pid > 1 ? readLinuxProcStat(proc.pid) : undefined;
       const leaderSessionId = typeof proc.pid === 'number' && proc.pid > 1
         ? readIsolatedPosixSessionIdForPid(proc.pid, runPosixPsSync)
@@ -862,6 +864,7 @@ export class PtyManager {
 
     this.sessions.set(ptyId, entry);
     const onProcessExited = async (code: number): Promise<void> => {
+      for (const note of wrapped.release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
       // Immediately mark exited and non-running before awaiting pipe drain so concurrent write()/resize()
       // cannot write to a dead pipe during the drain window.
       entry.exited = true;

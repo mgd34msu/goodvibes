@@ -1570,6 +1570,7 @@ export function createBuiltinCoreTools(options?: {
               warningBanner,
               formatted.stdout ?? '',
               formatted.stderr ? `[stderr]\n${formatted.stderr}` : '',
+              ...(res.newFileNotes ?? []),
             ].filter(Boolean).join('\n');
       const rendered = shapeBeforeCap ? truncateHeadTail(rawRendered, MAX_EXEC_OUTPUT_CHARS).text : rawRendered;
       if (res.aborted) {
@@ -2440,6 +2441,7 @@ export function createBuiltinCoreTools(options?: {
       const id = `bg_${randomUUID().slice(0, 8)}`;
       const bgTmpDir = mkdtempSync(join(tmpdir(), 'gv-bg-'));
       let keepHostTmpDir = true;
+      let release: (() => readonly string[]) | undefined;
       let wrapped: ReturnType<typeof wrapContainedCommand>;
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
       try {
@@ -2453,6 +2455,7 @@ export function createBuiltinCoreTools(options?: {
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
           privateTmpDir: bgTmpDir,
         });
+        release = wrapped.release;
         // Under Linux bwrap, wrapContainedCommand mounts a fresh empty `--tmpfs /tmp` and does NOT
         // bind the host privateTmpDir; pointing TMPDIR at the unmounted host path fails with ENOENT.
         const effectiveTmpDir = wrapped.sandboxedWithBwrap ? '/tmp' : bgTmpDir;
@@ -2489,6 +2492,7 @@ export function createBuiltinCoreTools(options?: {
           stderr: 'pipe',
         });
       } catch (err) {
+        release?.();
         if (keepHostTmpDir) {
           try { rmSync(bgTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
         }
@@ -2613,11 +2617,13 @@ export function createBuiltinCoreTools(options?: {
           streamAbort.abort();
         }, 250);
         unrefTimer(drainGraceTimer);
+        const newFileNotes = release?.() ?? [];
         try {
           await drainPromise;
         } finally {
           clearTimeout(drainGraceTimer);
         }
+        if (newFileNotes.length > 0) appendRedacted(`${newFileNotes.join('\n')}\n`);
         rec.exitCode = code;
         activeBgProcessesGlobal.delete(rec);
         if (rec.stopping) {

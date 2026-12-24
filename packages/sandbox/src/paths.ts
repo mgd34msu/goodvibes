@@ -527,6 +527,35 @@ export function listV4GoodVibesWorktreeRoots(
   return [...roots];
 }
 
+/**
+ * Folders that hold the new files of running commands (`new-files.ts`), the one to use first.
+ * `GOODVIBES_HOME` comes before `~/.goodvibes/v4`, as for everything else GoodVibes stores.
+ */
+export function listStandInRoots(
+  homeDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const home = homeDir ?? (env['HOME']?.trim() || homedir());
+  const roots = new Set<string>();
+  for (const raw of [env['GOODVIBES_HOME']?.trim(), env['GOODVIBES_DAEMON_HOME']?.trim(), home ? join(home, '.goodvibes', 'v4') : undefined]) {
+    if (!raw) continue;
+    try {
+      roots.add(join(resolveRealOrParent(resolve(raw)), 'new-files'));
+    } catch {
+      // An unreadable or circular link: not usable.
+    }
+  }
+  return [...roots];
+}
+
+/** True for what a running command has made (`new-files/<command>/<folder>/<name>` and below), not for the folders around it. */
+export function isStandInContentPath(path: string, homeDir?: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return listStandInRoots(homeDir, env).some((root) => {
+    const rel = relative(root, path);
+    return rel !== '' && !escapesRelative(rel) && rel.split('/').length >= 3;
+  });
+}
+
 export function isV4GoodVibesWorktreePathImpl(
   rawPath: string,
   homeDir: string | undefined,
@@ -540,12 +569,14 @@ export function isV4GoodVibesWorktreePathImpl(
   const wtRoots = listV4GoodVibesWorktreeRoots(homeDir, env).flatMap((r) => macPathVariants(r));
   const insideAnyRoot = (candidate: string): boolean =>
     wtRoots.some((wtRoot) => isPathStrictlyInside(candidate, wtRoot, caseInsensitive));
-  return insideAnyRoot(absNorm) && insideAnyRoot(realNorm);
+  if (insideAnyRoot(absNorm) && insideAnyRoot(realNorm)) return true;
+  return isStandInContentPath(absNorm, homeDir, env) && isStandInContentPath(realNorm, homeDir, env);
 }
 
 /**
  * Return true ONLY when both the lexical and symlink-resolved forms of `rawPath`
- * sit strictly inside a v4 GoodVibes worktree root (`~/.goodvibes/v4/worktrees/<id>`).
+ * sit strictly inside a v4 GoodVibes worktree root (`~/.goodvibes/v4/worktrees/<id>`),
+ * or inside a folder that a running command has just made in the home folder.
  * Never matches v3 `~/.goodvibes/worktrees/*` or the `worktrees` parent directory itself.
  */
 export function isV4GoodVibesWorktreePath(
@@ -566,10 +597,11 @@ export function assertNotGoodVibesProductHome(resolvedPath: string, label = 'pat
   if (isV4GoodVibesWorktreePath(resolvedPath) && isV4GoodVibesWorktreePath(realPath)) {
     return;
   }
-  const candidates = new Set<string>([
+  const candidates = [...new Set<string>([
     stripTrailingSeparators(resolvedPath),
     stripTrailingSeparators(realPath),
-  ]);
+  ])].filter((candidate) => !isStandInContentPath(candidate));
+  if (candidates.length === 0) return;
   for (const prodHome of listGoodVibesProductHomes()) {
     const pNorm = stripTrailingSeparators(prodHome);
     for (const norm of candidates) {

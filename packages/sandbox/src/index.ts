@@ -131,7 +131,8 @@ export {
 } from './loopback-peer.ts';
 export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
-export { wrapContainedCommand } from './wrap.ts';
+export { newFolderBehindLink, StandInFolders } from './new-files.ts';
+export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export {
   launchDetachedCommand,
   runContained,

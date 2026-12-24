@@ -13,6 +13,7 @@ import {
 } from './backends.ts';
 import { buildLandlockWrappedCommand } from './landlock.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
+import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 import {
   assertNotForbiddenSystemCwd,
   collectRelocatedSensitiveEnvPaths,
@@ -40,23 +41,24 @@ import {
   normalizeContainmentResourceLimits,
 } from './resource-limits.ts';
 
-function applyPostWrapResourceLimits(
-  result: {
-    readonly cmd: string[];
-    readonly sandboxedWithBwrap: boolean;
-    readonly sandboxBackend: SandboxBackend;
-    readonly containmentStatus: 'active' | 'unavailable' | 'host';
-    readonly containmentWarning?: string | undefined;
-  },
-  resourceLimits?: ContainmentResourceLimits,
-): {
+export interface WrappedCommand {
   readonly cmd: string[];
   readonly sandboxedWithBwrap: boolean;
   readonly sandboxBackend: SandboxBackend;
   readonly containmentStatus: 'active' | 'unavailable' | 'host';
   readonly containmentWarning?: string | undefined;
   readonly resourceLimitsApplied?: boolean | undefined;
-} {
+  /**
+   * Call it once the process has ended (or could not be started): it puts the files the command has newly made in the
+   * home folder in their place for good, and returns what is worth telling about them.
+   */
+  readonly release?: (() => readonly string[]) | undefined;
+}
+
+function applyPostWrapResourceLimits(
+  result: Omit<WrappedCommand, 'resourceLimitsApplied'>,
+  resourceLimits?: ContainmentResourceLimits,
+): WrappedCommand {
   if (!resourceLimits || !hasActiveResourceLimits(resourceLimits)) {
     return result;
   }
@@ -99,14 +101,7 @@ export function wrapContainedCommand(
     readonly readOnlyCwd?: boolean | undefined;
     readonly resourceLimits?: ContainmentResourceLimits | undefined;
   },
-): {
-  readonly cmd: string[];
-  readonly sandboxedWithBwrap: boolean;
-  readonly sandboxBackend: SandboxBackend;
-  readonly containmentStatus: 'active' | 'unavailable' | 'host';
-  readonly containmentWarning?: string | undefined;
-  readonly resourceLimitsApplied?: boolean | undefined;
-} {
+): WrappedCommand {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
   const wantSandbox = Boolean(options.useBubblewrap || needsBoundary);
   if (wantSandbox) {
@@ -803,12 +798,30 @@ export function wrapContainedCommand(
         return false;
       };
       const overlayMounts: string[] = [];
+      // Folders the command can't write to for real: it gets an error there instead of losing what it writes.
+      const readOnlyOverlays: string[] = [];
+      const standIns = sortedParentOverlays.length > 0 ? StandInFolders.open(rawHome) : null;
+      if (standIns) carryOverNewFiles();
       for (const overlayDir of sortedParentOverlays) {
-        overlayMounts.push('--tmpfs', overlayDir);
         const sourceDir = overlayDirs.get(overlayDir) ?? null;
-        if (!sourceDir) continue;
-        // Re-validate sourceDir against the finalized sensitive target set (including symlink-resolved targets).
-        if (isForbiddenOverlaySourceDir(sourceDir, overlayDir)) continue;
+        let realDir = sourceDir;
+        if (!realDir && pathEntryLstat(overlayDir) === null) {
+          try {
+            realDir = resolveRealOrParent(overlayDir);
+          } catch {
+            // A circular link on the way to it.
+          }
+        }
+        // Re-validate against the finalized sensitive target set (including symlink-resolved targets).
+        if (realDir && isForbiddenOverlaySourceDir(realDir, overlayDir)) realDir = null;
+        const standIn = realDir ? standIns?.addFolder(realDir, overlayDir) : null;
+        if (standIn) {
+          overlayMounts.push('--bind', standIn, overlayDir);
+        } else {
+          overlayMounts.push('--tmpfs', overlayDir);
+          readOnlyOverlays.push('--remount-ro', overlayDir);
+        }
+        if (!sourceDir || !realDir) continue;
         let children: string[] = [];
         try {
           children = readdirSync(sourceDir);
@@ -837,8 +850,14 @@ export function wrapContainedCommand(
           const childSt = pathEntryLstat(childHostPath);
           if (!childSt) continue;
           if (childSt.isDirectory() || childSt.isFile()) {
-            overlayMounts.push('--bind', childHostPath, childMountPath);
+            // `-try`: a temporary file of another program may be gone before the sandbox starts.
+            overlayMounts.push('--bind-try', childHostPath, childMountPath);
           } else if (childSt.isSymbolicLink()) {
+            const madeByRunningCommand = newFolderBehindLink(childHostPath);
+            if (madeByRunningCommand) {
+              overlayMounts.push('--bind-try', madeByRunningCommand, childMountPath);
+              continue;
+            }
             let safeLink = false;
             try {
               const resolvedChild = resolveRealOrParent(childHostPath);
@@ -965,8 +984,14 @@ export function wrapContainedCommand(
         }
       }
 
+      standIns?.begin(
+        [...overlayMounts, ...postRwRoBinds, ...sensitiveCovers],
+        [...coveredSensitiveTargets, ...postRwRoBindPaths, ...effectiveNonexistentNestedRoPaths],
+      );
+
       return applyPostWrapResourceLimits(
         {
+          ...(standIns ? { release: () => standIns.finish() } : {}),
           cmd: [
             bwrap,
             '--ro-bind', '/usr', '/usr',
@@ -986,6 +1011,7 @@ export function wrapContainedCommand(
             ...overlayMounts,
             ...postRwRoBinds,
             ...sensitiveCovers,
+            ...readOnlyOverlays,
             '--chdir', realCwd,
             '--unshare-pid',
             '--unshare-ipc',

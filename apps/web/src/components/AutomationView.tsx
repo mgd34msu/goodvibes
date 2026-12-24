@@ -80,6 +80,47 @@ interface WorkflowRunView {
   readonly pendingApprovals?: readonly WorkflowPendingApprovalView[] | undefined;
 }
 
+interface WatcherChangeView {
+  readonly watcherId: string;
+  readonly path: string;
+  readonly eventKind: 'created' | 'modified' | 'deleted';
+  readonly at: number;
+}
+
+interface CiTargetView {
+  readonly id: string;
+  readonly projectId?: string;
+  readonly owner: string;
+  readonly repo: string;
+  readonly ref: string;
+  readonly lastStatus?: 'pending' | 'passing' | 'failing';
+  readonly failingChecks?: readonly string[];
+  readonly retiredAt?: number;
+  readonly updatedAt?: number;
+}
+
+interface CiCheckView {
+  readonly name: string;
+  readonly status: string;
+  readonly conclusion: string | null;
+  readonly detailsUrl?: string;
+}
+
+const MAX_ENDED_CI_WATCHES = 10;
+const MAX_SHOWN_CI_CHECKS = 20;
+
+/** The watches that go on, then the last ones that ended. */
+function ciWatchRows(targets: readonly CiTargetView[]): CiTargetView[] {
+  const ended = targets.filter((t) => t.retiredAt).sort((a, b) => (b.retiredAt ?? 0) - (a.retiredAt ?? 0));
+  return [...targets.filter((t) => !t.retiredAt), ...ended.slice(0, MAX_ENDED_CI_WATCHES)];
+}
+
+function ciStatusText(status: CiTargetView['lastStatus'], checks?: readonly CiCheckView[]): string {
+  if (status !== undefined && status !== 'pending') return status;
+  if (!checks) return 'pending';
+  return checks.length === 0 ? 'no checks yet' : 'not finished';
+}
+
 function createDraftStep(index: number): WorkflowDraftStep {
   return {
     id: `step-${index}`,
@@ -146,13 +187,15 @@ export function AutomationView(props: {
     label?: string;
     state?: 'running' | 'paused' | 'degraded' | 'stopped' | 'failed';
     lastError?: string;
+    lastEventAt?: number;
   }>>([]);
   const [watcherPath, setWatcherPath] = useState('');
   const [watcherLabel, setWatcherLabel] = useState('');
-  const [watcherChanges, setWatcherChanges] = useState<string[]>([]);
+  const [watcherChanges, setWatcherChanges] = useState<WatcherChangeView[]>([]);
 
   // CI Watch
-  const [ciTargets, setCiTargets] = useState<Array<{ id: string; projectId?: string; owner: string; repo: string; ref: string; lastState?: string }>>([]);
+  const [ciTargets, setCiTargets] = useState<CiTargetView[]>([]);
+  const [ciChecks, setCiChecks] = useState<Record<string, readonly CiCheckView[]>>({});
   const [ciOwner, setCiOwner] = useState('');
   const [ciRepo, setCiRepo] = useState('');
   const [ciRef, setCiRef] = useState('main');
@@ -270,6 +313,7 @@ export function AutomationView(props: {
       setWatchers([]);
       setWatcherChanges([]);
       setCiTargets([]);
+      setCiChecks({});
       setHooks([]);
       setGlMrs([]);
       setFjPrs([]);
@@ -315,11 +359,12 @@ export function AutomationView(props: {
         setTriggers(res.triggers ?? []);
         setTriggerGrants(grantsRes.grants ?? []);
       } else if (targetTab === 'watchers') {
-        const res = await reqClient.call<{ watchers: typeof watchers }>('watchers.list', {});
+        const res = await reqClient.call<{ watchers: typeof watchers; recentChanges?: WatcherChangeView[] }>('watchers.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setWatchers(res.watchers ?? []);
+        setWatcherChanges(res.recentChanges ?? []);
       } else if (targetTab === 'ci') {
-        const res = await reqClient.call<{ targets: typeof ciTargets }>('ci.watch.list', {});
+        const res = await reqClient.call<{ targets: typeof ciTargets }>('ci.watch.list', { includeRetired: true });
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setCiTargets(res.targets ?? []);
       } else if (targetTab === 'hooks') {
@@ -1069,12 +1114,25 @@ export function AutomationView(props: {
                     type="button"
                     className="gv-btn"
                     onClick={() => void runGuardedMutation(
-                      (c) => c.call<{ changes: Array<{ path: string }> }>('watchers.poll', {}),
-                      (res) => {
-                        setWatcherChanges((res.changes ?? []).map((c) => c.path));
-                        onNotify(`Polled watchers: ${(res.changes ?? []).length} change(s)`, 'info');
+                      async (c) => {
+                        const { changes = [] } = await c.call<{ changes?: Array<{ path: string }> }>('watchers.poll', {});
+                        const { recentChanges = [] } = await c.call<{ recentChanges?: WatcherChangeView[] }>('watchers.list', {});
+                        return { found: [...new Set(changes.map((change) => change.path))], last: recentChanges[0] };
                       },
+                      async ({ found, last }) => {
+                        onNotify(
+                          found.length > 0
+                            ? `Changed: ${found.slice(0, 5).join(', ')}${found.length > 5 ? ` and ${found.length - 5} more` : ''}`
+                            : last
+                              ? `Nothing new. Last change: ${last.path}, ${new Date(last.at).toLocaleString()}`
+                              : 'Nothing new.',
+                          'info',
+                        );
+                        await loadTab('watchers');
+                      },
+                      'watchers-poll',
                     )}
+                    disabled={busyAction !== null}
                   >
                     <RefreshCw size={12} /> Poll Now
                   </button>
@@ -1093,6 +1151,9 @@ export function AutomationView(props: {
                           {statusLabel}
                         </span>
                         <ProjectTag projects={state.projects} projectId={w.projectId} otherwise="outside every project" />
+                        <div className="gv-muted" style={{ fontSize: 11 }}>
+                          {w.lastEventAt ? `Last change ${new Date(w.lastEventAt).toLocaleString()}` : 'No change yet'}
+                        </div>
                         {w.lastError && <div className="gv-muted" style={{ fontSize: 11 }}>{w.lastError}</div>}
                       </div>
                       <div className="gv-row" style={{ gap: 6 }}>
@@ -1149,10 +1210,18 @@ export function AutomationView(props: {
                     </div>
                   );
                 })}
-                {watcherChanges.length > 0 && (
-                  <div className="gv-pill gv-pill-warn">Changed: {watcherChanges.join(', ')}</div>
-                )}
               </div>
+              {watcherChanges.length > 0 && (
+                <div className="gv-card">
+                  <strong>Latest Changes</strong>
+                  {watcherChanges.map((change, i) => (
+                    <div key={`${change.at}:${change.watcherId}:${change.path}:${i}`} className="gv-row-between" style={{ fontSize: 12, gap: 8 }}>
+                      <span><code>{change.path}</code> {change.eventKind}</span>
+                      <span className="gv-muted">{new Date(change.at).toLocaleString()}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -1180,17 +1249,59 @@ export function AutomationView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Watched Refs ({ciTargets.length})</strong>
-                {ciTargets.map((t) => (
-                  <div key={t.id} className="gv-row-between">
-                    <span>
-                      <strong>{t.owner}/{t.repo}</strong> @ <code>{t.ref}</code>
-                      <ProjectTag projects={state.projects} projectId={t.projectId} otherwise="repairs open in the project used last" />
-                    </span>
+                <strong>Watched Refs ({ciTargets.filter((t) => !t.retiredAt).length})</strong>
+                {ciWatchRows(ciTargets).map((t) => (
+                  <div key={t.id} className="gv-row-between" style={{ gap: 8 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <strong>{t.owner}/{t.repo}</strong> @ <code>{t.ref}</code>{' '}
+                      <span className={`gv-pill ${t.lastStatus === 'passing' ? 'gv-pill-ok' : t.lastStatus === 'failing' ? 'gv-pill-danger' : 'gv-pill-warn'}`}>
+                        {ciStatusText(t.lastStatus, ciChecks[t.id])}
+                      </span>
+                      {(t.projectId || !t.retiredAt) && <ProjectTag projects={state.projects} projectId={t.projectId} otherwise="repairs open in the project used last" />}
+                      <div className="gv-muted" style={{ fontSize: 11 }}>
+                        {t.retiredAt ? `Everything passed, watch ended ${new Date(t.retiredAt).toLocaleString()}` : t.updatedAt ? `As of ${new Date(t.updatedAt).toLocaleString()}` : ''}
+                      </div>
+                      {ciChecks[t.id] ? (
+                        <div style={{ fontSize: 12 }}>
+                          {ciChecks[t.id]!.slice(0, MAX_SHOWN_CI_CHECKS).map((check, i) => (
+                            <div key={`${check.name}:${i}`}>
+                              {check.name}: {check.status === 'completed' ? (check.conclusion ?? 'done') : 'not finished'}{' '}
+                              {check.detailsUrl && (
+                                <button type="button" className="gv-btn" aria-label={`Open ${check.name}`} onClick={() => void openExternalUrl(check.detailsUrl!)}>
+                                  Open
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                          {ciChecks[t.id]!.length > MAX_SHOWN_CI_CHECKS && <div>and {ciChecks[t.id]!.length - MAX_SHOWN_CI_CHECKS} more</div>}
+                        </div>
+                      ) : t.failingChecks && t.failingChecks.length > 0 ? (
+                        <div style={{ fontSize: 12 }}>Failed: {t.failingChecks.join(', ')}</div>
+                      ) : null}
+                    </div>
                     <div className="gv-row">
-                      <button type="button" className="gv-btn" onClick={() => void runGuardedMutation((c) => c.call('ci.watch.check', { id: t.id }), async () => { onNotify('Checked CI status', 'info'); await loadTab(); })}>
-                        Check
-                      </button>
+                      {!t.retiredAt && (
+                        <button
+                          type="button"
+                          className="gv-btn"
+                          disabled={busyAction !== null}
+                          onClick={() => void runGuardedMutation(
+                            (c) => c.call<{ target: CiTargetView; checks?: readonly CiCheckView[] }>('ci.watch.check', { id: t.id }),
+                            async ({ target, checks = [] }) => {
+                              setCiChecks((prev) => ({ ...prev, [t.id]: [...checks].sort((a, b) => Number(a.conclusion === 'success') - Number(b.conclusion === 'success')) }));
+                              const failed = target.failingChecks ?? [];
+                              onNotify(
+                                `${t.owner}/${t.repo} @ ${t.ref}: ${ciStatusText(target.lastStatus, checks)}${failed.length > 0 ? ` (${failed.slice(0, 3).join(', ')}${failed.length > 3 ? ` and ${failed.length - 3} more` : ''})` : ''}`,
+                                target.lastStatus === 'passing' ? 'success' : target.lastStatus === 'failing' ? 'error' : 'info',
+                              );
+                              await loadTab('ci');
+                            },
+                            `ci-check:${t.id}`,
+                          )}
+                        >
+                          {busyAction === `ci-check:${t.id}` ? 'Checking…' : 'Check'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="gv-icon-btn"

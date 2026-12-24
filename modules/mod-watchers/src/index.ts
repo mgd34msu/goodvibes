@@ -2087,7 +2087,14 @@ export function createWatchersModule(
         inputSchema: z.object({}).optional(),
         handler: async () => {
           const active = assertActive();
-          return { watchers: active.list(), activeHandles: active.activeHandleCount() };
+          return {
+            watchers: active.list(),
+            activeHandles: active.activeHandleCount(),
+            recentChanges: active.getRecentEvents()
+              .flatMap((event) => event.changes.map(({ watcherId, path, eventKind }) => ({ watcherId, path, eventKind, at: event.timestamp })))
+              .slice(-20)
+              .reverse(),
+          };
         },
       });
       ctx.registerRpc({

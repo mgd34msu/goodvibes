@@ -52,7 +52,10 @@ export interface ContractAttemptRecord {
   readonly driverId: string;
   readonly model?: string | undefined;
   readonly sessionId?: string | undefined;
+  /** The top of the worktree. */
   readonly worktreePath?: string | undefined;
+  /** Where the project lies in the worktree, such as "packages/app". Not there when the project is the whole repository. */
+  readonly projectFolder?: string | undefined;
   readonly branchName?: string | undefined;
   readonly verifiedHeadSha?: string | undefined;
   readonly summary: string;
@@ -68,6 +71,7 @@ export interface ContractAttemptRecord {
 
 export interface ContractWorktreeInfo {
   readonly worktreePath: string;
+  readonly projectFolder?: string | undefined;
   readonly branchName: string;
   readonly baseRef?: string | undefined;
 }
@@ -104,6 +108,9 @@ export interface ContractWorktreeProvisioner {
     readonly attemptId: string;
     readonly label: string;
   }) => Promise<ContractWorktreeInfo>;
+  /** Where a project lies in its repository; undefined when it is the whole repository. */
+  readonly findProjectFolder?: ((projectPath: string) => Promise<string | undefined>) | undefined;
+  /** `touchedPaths` start at the top of the worktree. */
   readonly diffWorktree: (input: {
     readonly projectPath: string;
     readonly worktreePath: string;
@@ -248,6 +255,7 @@ export interface RawAttemptRow {
   model: string | null;
   session_id: string | null;
   worktree_path: string | null;
+  project_folder: string | null;
   branch_name: string | null;
   verified_head_sha: string | null;
   summary: string;
@@ -330,6 +338,7 @@ export function rowToAttempt(a: RawAttemptRow): ContractAttemptRecord {
     ...(a.model !== null ? { model: a.model } : {}),
     ...(a.session_id !== null ? { sessionId: a.session_id } : {}),
     ...(a.worktree_path !== null ? { worktreePath: a.worktree_path } : {}),
+    ...(a.project_folder !== null ? { projectFolder: a.project_folder } : {}),
     ...(a.branch_name !== null ? { branchName: a.branch_name } : {}),
     ...(a.verified_head_sha !== null ? { verifiedHeadSha: a.verified_head_sha } : {}),
     summary: a.summary,
@@ -354,6 +363,10 @@ export interface PendingSessionAttemptPatch {
   readonly worktreePath?: string | undefined;
   readonly branchName?: string | undefined;
   readonly verificationStatus?: 'pending' | 'passed' | 'failed' | undefined;
+}
+
+export interface AttemptPatch extends PendingSessionAttemptPatch {
+  readonly projectFolder?: string | undefined;
 }
 
 export interface BufferedSessionPatch {

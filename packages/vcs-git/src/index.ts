@@ -718,8 +718,8 @@ function parseNumstatZ(stdout: string, statMap: Map<string, { add: number; del: 
 }
 
 /** Where `cwd` lies in its repository, the way Git writes it: "" at the top, otherwise "a/b/". */
-async function folderInRepository(cwd: string, c: VcsContainmentOptions): Promise<string> {
-  const res = await git(cwd, ['rev-parse', '--show-prefix'], c);
+export async function folderInRepository(cwd: string, containment?: VcsContainmentOptions): Promise<string> {
+  const res = await git(cwd, ['rev-parse', '--show-prefix'], pickContainment(containment));
   if (!res.ok || res.truncated) {
     throw new Error(`git could not find the repository of this folder: ${res.stderr.trim() || res.stdout.trim()}`);
   }
@@ -1876,7 +1876,8 @@ export async function pruneOrphanManagedWorktrees(
       continue;
     }
 
-    if (normalizedActive.has(wtPath) || wt.locked === true) {
+    // A session of a project that is a folder of its repository works in that folder of the worktree, not at the top.
+    if (wt.locked === true || [...normalizedActive].some((active) => active === wtPath || active.startsWith(`${wtPath}/`))) {
       skippedActivePaths.push(wtPath);
       continue;
     }

@@ -7,6 +7,7 @@ import {
   PENDING_LAUNCH_BUFFER_TTL_MS,
   rowToAttempt,
   safeParseJson,
+  type AttemptPatch,
   type BufferedPostTurn,
   type BufferedSessionPatch,
   type ContractAttemptRecord,
@@ -35,6 +36,7 @@ export class ContractAttemptStore {
     readonly model?: string | undefined;
     readonly sessionId?: string | undefined;
     readonly worktreePath?: string | undefined;
+    readonly projectFolder?: string | undefined;
     readonly branchName?: string | undefined;
     readonly summary: string;
     readonly answer?: string | undefined;
@@ -92,10 +94,10 @@ export class ContractAttemptStore {
       }
       this.db.query(`
         INSERT INTO mod_contract_attempts (
-          id, contract_id, label, driver_id, model, session_id, worktree_path, branch_name,
+          id, contract_id, label, driver_id, model, session_id, worktree_path, project_folder, branch_name,
           summary, answer, diff_stat, unified_diff, verification_status, score, winner, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
       `).run(
         id,
         input.contractId,
@@ -104,6 +106,7 @@ export class ContractAttemptStore {
         input.model ?? null,
         input.sessionId ?? null,
         input.worktreePath ?? null,
+        input.projectFolder ?? null,
         input.branchName ?? null,
         summary,
         answer,
@@ -290,7 +293,7 @@ export class ContractAttemptStore {
     return row ? rowToAttempt(row) : undefined;
   }
 
-  updateAttempt(attemptId: string, patch: PendingSessionAttemptPatch): boolean {
+  updateAttempt(attemptId: string, patch: AttemptPatch): boolean {
     const existing = this.db.query<{ id: string; status: string }, [string]>(
       'SELECT a.id, c.status FROM mod_contract_attempts a JOIN mod_contracts c ON c.id = a.contract_id WHERE a.id = ?',
     ).get(attemptId);
@@ -303,6 +306,7 @@ export class ContractAttemptStore {
           diff_stat = COALESCE(?, diff_stat),
           unified_diff = COALESCE(?, unified_diff),
           worktree_path = COALESCE(?, worktree_path),
+          project_folder = COALESCE(?, project_folder),
           branch_name = COALESCE(?, branch_name),
           verification_status = COALESCE(?, verification_status),
           verified_head_sha = CASE WHEN ? = 1 THEN NULL ELSE verified_head_sha END
@@ -313,6 +317,7 @@ export class ContractAttemptStore {
       patch.diffStat !== undefined ? redactLocalText(patch.diffStat) : null,
       patch.unifiedDiff !== undefined ? redactLocalText(patch.unifiedDiff) : null,
       patch.worktreePath ?? null,
+      patch.projectFolder ?? null,
       patch.branchName ?? null,
       patch.verificationStatus ?? null,
       clearHeadSha,

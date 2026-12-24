@@ -664,7 +664,8 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
 
       // 2. With nowMs 10 minutes in the future and freshOrphanWt active, only the 2 clean aged ephemeral orphans are pruned;
       //    user-created worktree AND dirty ephemeral worktree MUST both be preserved!
-      const agedRes = await pruneOrphanManagedWorktrees(dir, new Set([activeWt, freshOrphanWt]), {
+      //    A session of a project in a folder of the repository names that folder of its worktree.
+      const agedRes = await pruneOrphanManagedWorktrees(dir, new Set([join(activeWt, 'packages', 'app'), freshOrphanWt]), {
         minAgeMs: 5 * 60_000,
         nowMs: Date.now() + 10 * 60_000,
         deleteBranches: true,

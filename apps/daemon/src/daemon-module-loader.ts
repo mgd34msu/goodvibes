@@ -1,4 +1,4 @@
-import { lstatSync } from 'node:fs';
+import { lstatSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   defineModule,
@@ -23,19 +23,15 @@ import {
 import { createPreviewModule, type PreviewRegistry } from '@goodvibes/preview';
 import { createPtyModule, type PtyAccessContext, type PtyManager } from '@goodvibes/pty';
 import { redactLocalText } from '@goodvibes/redaction';
-import {
-  assertSafeWorkspaceDir,
-  buildSanitizedEnv,
-  runContained,
-} from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import { createSecretsModule, type EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
-  buildHardenedGitArgs,
-  buildHardenedGitEnv,
   createVcsGitModule,
   createWorktree,
   DEFAULT_CHECKPOINT_ROLLBACK_TURNS,
   diffWorktree,
+  execHardenedGit,
+  folderInRepository,
   getGitStatus,
   isMarkedProductWorktree,
   listWorktrees,
@@ -177,8 +173,15 @@ export function createContractWorktreeTools(deps: {
     return out;
   };
 
+  const findProjectFolder = async (projectPath: string): Promise<string | undefined> => {
+    const folder = await folderInRepository(projectPath, { requireOsContainment: requireGitOsContainment });
+    return folder.replace(/\/$/, '') || undefined;
+  };
+
   const contractWorktreeProvisioner: ContractWorktreeProvisioner = {
+    findProjectFolder,
     createWorktree: async (input) => {
+      const projectFolder = await findProjectFolder(input.projectPath);
       const safeContractSlug = input.contractId.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 32);
       const safeAttemptSlug = input.attemptId.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 32);
       const branchName = `gv/contract-${safeContractSlug}-${safeAttemptSlug}`;
@@ -190,8 +193,11 @@ export function createContractWorktreeTools(deps: {
         ownership: 'contract',
         requireOsContainment: requireGitOsContainment,
       });
+      // A project's folder that is not in the last commit yet is missing in the worktree.
+      if (projectFolder) mkdirSync(join(wt.path, projectFolder), { recursive: true });
       return {
         worktreePath: wt.path,
+        projectFolder,
         branchName: wt.branch,
         ...(wt.headSha ? { baseRef: wt.headSha } : {}),
       };
@@ -217,22 +223,10 @@ export function createContractWorktreeTools(deps: {
             error: `Invalid expectedHeadSha for branch "${input.branchName}"`,
           };
         }
-        const safeProjectPath = assertSafeWorkspaceDir(input.projectPath, 'projectPath');
-        const hardenedArgs = buildHardenedGitArgs(safeProjectPath, [
-          'rev-parse',
-          '--verify',
-          `${input.branchName}^{commit}`,
-        ]);
-        const hardenedEnv = buildHardenedGitEnv(buildSanitizedEnv(process.env));
-        const revRes = await runContained(['git', ...hardenedArgs], {
-          cwd: safeProjectPath,
-          workspaceRoot: safeProjectPath,
-          timeoutMs: 15_000,
-          env: hardenedEnv,
-          replaceEnv: true,
-          ...(requireGitOsContainment() ? { boundary: 'required' as const, useBubblewrap: true } : {}),
+        const revRes = await execHardenedGit(input.projectPath, ['rev-parse', '--verify', `${input.branchName}^{commit}`], {
+          requireOsContainment: requireGitOsContainment,
         });
-        const actualSha = revRes.exitCode === 0 ? revRes.stdout.trim().toLowerCase() : '';
+        const actualSha = revRes.ok ? revRes.stdout.trim().toLowerCase() : '';
         if (!actualSha || actualSha !== expectedSha) {
           return {
             ok: false,

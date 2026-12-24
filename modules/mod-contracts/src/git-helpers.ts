@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -441,14 +441,38 @@ function normalizeCommittedGitRelPath(safeWorktreePath: string, rawPath: string)
   return posixRel;
 }
 
+/** Where an attempt with a worktree works: in the project's folder of it. */
+export function attemptWorkFolder(worktreePath: string, projectFolder: string | undefined): string {
+  return projectFolder ? join(worktreePath, projectFolder) : worktreePath;
+}
+
+/** A path from the top of the worktree, as Git gives it, seen from the project's folder. */
+export function pathFromProject(projectFolder: string | undefined, path: string): string {
+  return projectFolder ? posix.relative(projectFolder, path) : path;
+}
+
+/**
+ * `relPaths` and `expectedDigests` start at the project's folder. `changedPaths` start at the top of the worktree and
+ * may lie outside the project's folder: they are merged as well. The proof names all files from the project's folder.
+ */
 export async function verifyGitHeadArtifacts(
   safeWorktreePath: string,
   headSha: string,
   relPaths: readonly string[],
   expectedDigests?: Readonly<Record<string, string>>,
   requireOsContainment?: boolean,
+  projectFolder?: string,
+  changedPaths: readonly string[] = [],
 ): Promise<WorkspaceArtifactProof> {
-  if (relPaths.length === 0) {
+  const toGitPath = (rawPath: string): string | null => {
+    const rel = normalizeCommittedGitRelPath(attemptWorkFolder(safeWorktreePath, projectFolder), rawPath);
+    return rel && projectFolder ? `${projectFolder}/${rel}` : rel;
+  };
+  const wanted = [
+    ...relPaths.map((rawPath) => ({ rawPath, gitPath: toGitPath(rawPath) })),
+    ...changedPaths.map((rawPath) => ({ rawPath, gitPath: normalizeCommittedGitRelPath(safeWorktreePath, rawPath) })),
+  ];
+  if (wanted.length === 0) {
     return {
       verified: false,
       artifacts: [],
@@ -456,7 +480,7 @@ export async function verifyGitHeadArtifacts(
       reason: 'At least one touched artifact path is required for execution proof',
     };
   }
-  if (relPaths.length > MAX_PROOF_PATHS) {
+  if (new Set(wanted.map((w) => w.gitPath ?? w.rawPath)).size > MAX_PROOF_PATHS) {
     return {
       verified: false,
       artifacts: [],
@@ -476,7 +500,7 @@ export async function verifyGitHeadArtifacts(
   const canonicalExpectedDigests = new Map<string, { readonly rawKey: string; readonly digest: string }>();
   if (expectedDigests !== undefined) {
     for (const [rawKey, expectedValue] of Object.entries(expectedDigests)) {
-      const canonicalRelKey = normalizeCommittedGitRelPath(safeWorktreePath, rawKey);
+      const canonicalRelKey = toGitPath(rawKey);
       if (!canonicalRelKey) {
         return {
           verified: false,
@@ -499,7 +523,7 @@ export async function verifyGitHeadArtifacts(
           verified: false,
           artifacts: [],
           failureCode: 'digest-mismatch',
-          reason: `Conflicting expected digests for ${canonicalRelKey}`,
+          reason: `Conflicting expected digests for ${pathFromProject(projectFolder, canonicalRelKey)}`,
         };
       }
       canonicalExpectedDigests.set(canonicalRelKey, { rawKey, digest: expectedValue });
@@ -508,9 +532,8 @@ export async function verifyGitHeadArtifacts(
 
   const artifacts: AttestedArtifact[] = [];
   const verifiedCanonicalPaths = new Set<string>();
-  for (const rawPath of relPaths) {
-    const canonicalRelPath = normalizeCommittedGitRelPath(safeWorktreePath, rawPath);
-    if (!canonicalRelPath) {
+  for (const { rawPath, gitPath } of wanted) {
+    if (!gitPath) {
       return {
         verified: false,
         artifacts,
@@ -518,15 +541,16 @@ export async function verifyGitHeadArtifacts(
         reason: `Artifact path escapes worktree root or targets restricted git metadata: ${rawPath}`,
       };
     }
-    if (verifiedCanonicalPaths.has(canonicalRelPath)) {
+    if (verifiedCanonicalPaths.has(gitPath)) {
       continue;
     }
+    const canonicalRelPath = pathFromProject(projectFolder, gitPath);
 
     let lsTreeRes;
     try {
       lsTreeRes = await runHardenedGit(
         safeWorktreePath,
-        ['-c', 'core.quotepath=false', 'ls-tree', '-z', '-l', headSha, '--', canonicalRelPath],
+        ['-c', 'core.quotepath=false', 'ls-tree', '-z', '-l', headSha, '--', gitPath],
         { maxOutputBytes: 64 * 1024, requireOsContainment },
       );
     } catch (err) {
@@ -566,7 +590,7 @@ export async function verifyGitHeadArtifacts(
     }
     const meta = entry.slice(0, tabIdx).trim().split(/\s+/);
     const entryPath = entry.slice(tabIdx + 1);
-    if (meta.length !== 4 || entryPath !== canonicalRelPath) {
+    if (meta.length !== 4 || entryPath !== gitPath) {
       return {
         verified: false,
         artifacts,
@@ -605,7 +629,7 @@ export async function verifyGitHeadArtifacts(
       };
     }
 
-    const expectedEntry = canonicalExpectedDigests.get(canonicalRelPath);
+    const expectedEntry = canonicalExpectedDigests.get(gitPath);
     if (expectedEntry !== undefined && expectedEntry.digest.toLowerCase() !== blobHash.sha256.toLowerCase()) {
       return {
         verified: false,
@@ -614,7 +638,7 @@ export async function verifyGitHeadArtifacts(
         reason: `Digest mismatch for committed blob ${canonicalRelPath}: expected ${expectedEntry.digest}, got ${blobHash.sha256}`,
       };
     }
-    verifiedCanonicalPaths.add(canonicalRelPath);
+    verifiedCanonicalPaths.add(gitPath);
     artifacts.push({
       path: canonicalRelPath,
       sha256: blobHash.sha256,

@@ -101,6 +101,8 @@ const MOD_CONTRACTS_V2_KANBAN_DDL = `
     WHERE source_ref IS NOT NULL;
 `;
 
+const MOD_CONTRACTS_V3_PROJECT_FOLDER_DDL = 'ALTER TABLE mod_contract_attempts ADD COLUMN project_folder TEXT';
+
 export const MOD_CONTRACTS_OWNED_TABLES = [
   'mod_contracts',
   'mod_contract_tasks',
@@ -172,6 +174,15 @@ export const MOD_CONTRACTS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CONTRACTS_V2_KANBAN_DDL,
     up(db: Database): void {
       db.exec(MOD_CONTRACTS_V2_KANBAN_DDL);
+    },
+  },
+  {
+    // Attempts from before stay without a folder: they work from the top of their worktree.
+    version: 3,
+    name: 'mod_contracts_v3_project_folder',
+    checksumSource: MOD_CONTRACTS_V3_PROJECT_FOLDER_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CONTRACTS_V3_PROJECT_FOLDER_DDL);
     },
   },
 ];

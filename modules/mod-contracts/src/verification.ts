@@ -7,12 +7,14 @@ import {
   type WorkspaceArtifactProof,
 } from './evidence.ts';
 import {
+  attemptWorkFolder,
   autoCommitContractWorktree,
   canonicalizeExistingDir,
   filterNonDeletedWorktreePaths,
   inspectGitWorktreeState,
   isSafeGitBranchName,
   isValidGitCommitSha,
+  pathFromProject,
   verifyGitHeadArtifacts,
 } from './git-helpers.ts';
 import {
@@ -269,6 +271,7 @@ export async function verifyWorktreeAttemptArtifactsImpl(
       input.pathsToVerify,
       input.expectedDigests,
       requireContainment,
+      input.attempt.projectFolder,
     );
     const postState = await inspectGitWorktreeState(wtCheck.safeWorktreePath, requireContainment);
     if (
@@ -789,15 +792,20 @@ export async function onPostTurnImpl(
       }
 
       const digestKeys = input.expectedDigests ? Object.keys(input.expectedDigests) : [];
-      const artifactsToVerify = [...new Set([
+      const namedPaths = [
         ...activeDetail.contract.expectedArtifacts,
         ...(input.touchedPaths ?? []),
-        ...diffTouchedPaths,
         ...digestKeys,
+      ];
+      const artifactsToVerify = [...new Set([
+        ...namedPaths,
+        ...diffTouchedPaths.map((path) => pathFromProject(attempt.projectFolder, path)),
       ])];
 
       if (artifactsToVerify.length > 0) {
-        const workspaceRoot = attempt.worktreePath ?? projectPath;
+        const workspaceRoot = attempt.worktreePath
+          ? attemptWorkFolder(attempt.worktreePath, attempt.projectFolder)
+          : projectPath;
         if (!workspaceRoot) {
           return host.failAttemptAndConsumeFixRound(
             attempt.contractId,
@@ -820,9 +828,11 @@ export async function onPostTurnImpl(
           precomputedProof = await verifyGitHeadArtifacts(
             safeWorktreePath,
             verifiedHeadSha,
-            artifactsToVerify,
+            namedPaths,
             input.expectedDigests,
             requireContainment,
+            attempt.projectFolder,
+            diffTouchedPaths,
           );
           if (!isStillCurrent()) return null;
           const postHashState = await inspectGitWorktreeState(safeWorktreePath, requireContainment);

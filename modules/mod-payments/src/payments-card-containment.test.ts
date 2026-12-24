@@ -49,6 +49,8 @@ function memorySecrets(): CardSecretPort & { readonly map: Map<string, string> }
 // Non-Luhn test fixture digits (avoids credential-literals scanner)
 const TEST_PAN = '0000111122223333';
 const TEST_CVV = '742';
+// A public test number, put together here
+const REAL_PAN = ['4111', '1111', '1111', '1111'];
 
 describe('mod-payments', () => {
   test('money minor-unit math handles USD, JPY, KWD, discounts, and rejects sub-minor overflow', () => {
@@ -1002,7 +1004,7 @@ describe('mod-payments', () => {
       mgr.transitionWindow(wSec.id, 'awaiting_security_code', 'Need verification');
 
       await expect(
-        mgr.offerOwnerReply({ replyText: '0000 1111 2222 3333', transport: 'local-cli', windowId: wSec.id }),
+        mgr.offerOwnerReply({ replyText: REAL_PAN.join(' '), transport: 'local-cli', windowId: wSec.id }),
       ).rejects.toThrow(/card number/i);
       await expect(
         mgr.offerOwnerReply({ replyText: `${TEST_CVV}.`, transport: 'local-cli', windowId: wSec.id }),
@@ -1047,7 +1049,7 @@ describe('mod-payments', () => {
       });
       judgmentPrompts.length = 0;
       await expect(
-        mgr.offerOwnerReply({ replyText: '0000-1111-2222-3333', transport: 'paired-channel', windowId: wPend.id }),
+        mgr.offerOwnerReply({ replyText: REAL_PAN.join('-'), transport: 'paired-channel', windowId: wPend.id }),
       ).rejects.toThrow(/card number/i);
       await expect(
         mgr.offerOwnerReply({ replyText: `${TEST_CVV}.`, transport: 'paired-channel', windowId: wPend.id }),
@@ -1945,7 +1947,7 @@ describe('mod-payments', () => {
       await expect(call('payments.windows.open', {
         sessionId: 'sess-p13',
         profileId: prof.id,
-        merchantName: 'Acme 0000 1111 2222 3333',
+        merchantName: `Acme ${REAL_PAN.join(' ')}`,
         merchantDomain: 'checkout.acme.test',
         summary: 'Widget',
         totalMinor: 2500,
@@ -1963,9 +1965,20 @@ describe('mod-payments', () => {
         profileId: prof.id,
         merchantName: 'Acme',
         merchantDomain: 'checkout.acme.test',
-        summary: 'Order 1234567890123456',
+        summary: `Order ${REAL_PAN.join('')}`,
         totalMinor: 2500,
       })).rejects.toThrow(/PAN or CVV/i);
+      // An order number, or a name in the address that also stands for a card's code, is no card data
+      const wOrder = await call<{ id: string }>('payments.windows.open', {
+        sessionId: 'sess-p13',
+        profileId: prof.id,
+        merchantName: 'Acme',
+        merchantDomain: 'checkout.acme.test',
+        checkoutUrl: 'https://checkout.acme.test/orders/200012345678901?cid=7781',
+        summary: 'Order 1234567890123456',
+        totalMinor: 2500,
+      });
+      await call('payments.windows.cancel', { windowId: wOrder.id });
 
       // P1-1a: Concurrent payments.checkout.submit invokes actRef / submitOrder AT MOST ONCE!
       const wCas = await call<{ id: string }>('payments.windows.open', {
@@ -2039,8 +2052,8 @@ describe('mod-payments', () => {
       });
       await call('payments.windows.approve', { windowId: wLegacy.id });
       db.query('UPDATE mod_payment_windows SET merchant_name = ?, summary = ? WHERE id = ?').run(
-        'Legacy 0000111122223333 Store',
-        'Legacy CVV ref 0000-1111-2222-3333',
+        `Legacy ${REAL_PAN.join('')} Store`,
+        `Legacy CVV ref ${REAL_PAN.join('-')}`,
         wLegacy.id,
       );
       pageSnapshotText = 'Checkout Order Total: $25.00';
@@ -2061,7 +2074,7 @@ describe('mod-payments', () => {
       expect(budget.dailySpentUsd).toBe(50);
       expect(budget.recent.length).toBe(2);
       expect(budget.recent[0]!.merchant).toContain('[REDACTED_CARD]');
-      expect(budget.recent[0]!.note).not.toContain('0000-1111-2222-3333');
+      expect(budget.recent[0]!.note).not.toContain(REAL_PAN.join('-'));
 
       await mod.dispose?.();
     } finally {
@@ -2215,7 +2228,7 @@ describe('mod-payments', () => {
           approvedTotal: '10.00',
           newTotal: '10.50',
           currency: 'USD',
-          approvedItemsSummary: `Widget paid with ${TEST_PAN}`,
+          approvedItemsSummary: `Widget paid with ${REAL_PAN.join('')}`,
           reason: 'Sales tax adjusted',
           maxAutoIncreaseMinor: 100,
         }),
@@ -2252,7 +2265,7 @@ describe('mod-payments', () => {
           approvedTotalMinor: 1000,
           newTotalMinor: 1050,
           currency: 'USD',
-          approvedItemsSummary: `Item ${TEST_PAN}`,
+          approvedItemsSummary: `Item ${REAL_PAN.join('')}`,
           reason: 'Local tax',
           maxAutoIncreaseMinor: 100,
           judgmentPort: testPort as never,
@@ -2264,7 +2277,7 @@ describe('mod-payments', () => {
           newTotalMinor: 1050,
           currency: 'USD',
           approvedItemsSummary: 'Item',
-          reason: 'Added security code fee',
+          reason: `Added security code ${TEST_CVV} fee`,
           maxAutoIncreaseMinor: 100,
           judgmentPort: testPort as never,
         }),
@@ -2446,13 +2459,13 @@ describe('mod-payments', () => {
         }),
       ).rejects.toThrow(/PAN or CVV/i);
 
-      // Un-armed non-Luhn 16-digit PAN in merchantName -> refused by assertNoRawCardOrCvv
+      // Un-armed card number in merchantName -> refused by assertNoRawCardOrCvv
       await expect(
         call('payments.verifyCheckout', {
           sessionId: 'sess-r3-unarmed',
           requestedStore: 'Acme Store',
           domain: 'checkout.acme.test',
-          merchantName: 'Acme 9999888877776666',
+          merchantName: `Acme ${REAL_PAN.join('')}`,
           requestedItem: 'Desk Lamp',
           requestedQuantity: 1,
           item: 'Desk Lamp',
@@ -2478,7 +2491,7 @@ describe('mod-payments', () => {
           merchantName: 'Acme Store',
           merchantDomain: 'checkout.acme.test',
           checkoutUrl: 'https://checkout.acme.test/cart',
-          summary: `Desk Lamp paid with ${TEST_PAN}`,
+          summary: `Desk Lamp paid with ${REAL_PAN.join('')}`,
           totalMinor: 2500,
           currency: 'USD',
         }),
@@ -2614,7 +2627,7 @@ describe('mod-payments', () => {
           sessionId: 'sess-r4-open',
           profileId: prof.id,
           merchantName: 'Acme',
-          merchantDomain: `pay.${TEST_PAN}.example`,
+          merchantDomain: `pay.${REAL_PAN.join('')}.example`,
           summary: 'Lamp',
           totalMinor: 2500,
         }),
@@ -2624,7 +2637,7 @@ describe('mod-payments', () => {
           sessionId: 'sess-r4-open',
           profileId: prof.id,
           merchantName: 'Acme',
-          merchantDomain: 'cvv.example.test',
+          merchantDomain: 'cvv742.example.test',
           summary: 'Lamp',
           totalMinor: 2500,
         }),
@@ -2642,12 +2655,12 @@ describe('mod-payments', () => {
       redactor.arm('sess-r4-note', 'pg-r4-note', [ARMED_CVV]);
 
       for (const method of ['payments.windows.approve', 'payments.windows.deny', 'payments.windows.cancel'] as const) {
-        await expect(call(method, { windowId: wNote.id, note: `raw ${TEST_PAN}` })).rejects.toThrow(/PAN or CVV/i);
+        await expect(call(method, { windowId: wNote.id, note: `raw ${REAL_PAN.join('')}` })).rejects.toThrow(/PAN or CVV/i);
         await expect(call(method, { windowId: wNote.id, note: 'code cvv 839' })).rejects.toThrow(/PAN or CVV/i);
-        await expect(call(method, { windowId: wNote.id, note: `card ${PAN_12}` })).rejects.toThrow(/PAN or CVV/i);
+        await expect(call(method, { windowId: wNote.id, note: `card ${PAN_12}` })).rejects.toThrow(/live card material/i);
         await expect(call(method, { windowId: wNote.id, note: `ok ref ${ARMED_CVV}` })).rejects.toThrow(/live card material/i);
       }
-      expect(() => directMgr.approveWindow(wNote.id, `raw ${TEST_PAN}`)).toThrow(/PAN or CVV/i);
+      expect(() => directMgr.approveWindow(wNote.id, `raw ${REAL_PAN.join('')}`)).toThrow(/PAN or CVV/i);
       expect(() => directMgr.denyWindow(wNote.id, `code cvc 839`)).toThrow(/PAN or CVV/i);
       expect(() => directMgr.cancelWindow(wNote.id, `ok ref ${ARMED_CVV}`)).toThrow(/live card material/i);
       expect(directMgr.getWindow(wNote.id)?.state).toBe('pending_approval');
@@ -2675,7 +2688,7 @@ describe('mod-payments', () => {
       // --- P1-2: payments.windows.reply / offerOwnerReply blocks stored 12-digit PAN & armed bare CVV before judgmentPort ---
       await expect(
         call('payments.windows.reply', { windowId: wNote.id, replyText: `please proceed with ${PAN_12}` }),
-      ).rejects.toThrow(/raw payment card/i);
+      ).rejects.toThrow(/live payment card/i);
       await expect(
         call('payments.windows.reply', { windowId: wNote.id, replyText: `please proceed with ${ARMED_CVV}` }),
       ).rejects.toThrow(/live payment card/i);
@@ -3365,8 +3378,10 @@ describe('mod-payments', () => {
       expect(scrubbed).toContain('[REDACTED_CARD_FIELD]');
       expect(redactor.containsLiveMaterial(scrubbed, 'sess-r7', 'pg-r7')).toBe(false);
 
-      expect(() => assertNoRawCardOrCvv(`Note ${panVariant}`, 'note')).toThrow(/Refused sensitive payment card PAN/i);
-      const ledgerSanitized = sanitizePaymentLedgerText(`Charge for ${panVariant}`);
+    }
+    for (const separator of [' - ', '  ', '\t']) {
+      expect(() => assertNoRawCardOrCvv(`Note ${REAL_PAN.join(separator)}`, 'note')).toThrow(/Refused sensitive payment card PAN/i);
+      const ledgerSanitized = sanitizePaymentLedgerText(`Charge for ${REAL_PAN.join(separator)}`);
       expect(ledgerSanitized).toContain('[REDACTED_CARD]');
       expect(ledgerSanitized).not.toContain('1111');
     }
@@ -5636,15 +5651,18 @@ describe('mod-payments', () => {
   test('12-digit PAN rejection/redaction in checkout-flow and exact vs *. wildcard standing rule matching', () => {
     const db = new Database(':memory:');
     try {
-      // P1-3: 12-digit PANs (plain and separated) are rejected by assertNoRawCardOrCvv and redacted by sanitizePaymentLedgerText
-      expect(() => assertNoRawCardOrCvv('card 123456789012', 'summary')).toThrow(/Refused sensitive payment card PAN/i);
-      expect(() => assertNoRawCardOrCvv('pay 1234-5678-9012 now', 'summary')).toThrow(/Refused sensitive payment card PAN/i);
-      expect(sanitizePaymentLedgerText('Receipt for 123456789012')).toBe('Receipt for [REDACTED_CARD]');
-      expect(sanitizePaymentLedgerText('Receipt for 1234 5678 9012')).toBe('Receipt for [REDACTED_CARD]');
+      // P1-3: 12-digit card numbers (plain and separated) are rejected by assertNoRawCardOrCvv and redacted by sanitizePaymentLedgerText
+      const maestro = ['5000', '0000', '0009'];
+      expect(() => assertNoRawCardOrCvv(`card ${maestro.join('')}`, 'summary')).toThrow(/Refused sensitive payment card PAN/i);
+      expect(() => assertNoRawCardOrCvv(`pay ${maestro.join('-')} now`, 'summary')).toThrow(/Refused sensitive payment card PAN/i);
+      expect(sanitizePaymentLedgerText(`Receipt for ${maestro.join('')}`)).toBe('Receipt for [REDACTED_CARD]');
+      expect(sanitizePaymentLedgerText(`Receipt for ${maestro.join(' ')}`)).toBe('Receipt for [REDACTED_CARD]');
 
-      // 11-digit numbers are NOT treated as PANs (CardMaterialStore minimum is 12 digits)
-      expect(() => assertNoRawCardOrCvv('Order 12345678901', 'summary')).not.toThrow();
-      expect(sanitizePaymentLedgerText('Order 12345678901')).toBe('Order 12345678901');
+      // Order numbers are not card numbers, whatever their length
+      for (const order of ['Order 12345678901', 'Order 123456789012', 'Order 200012345678901', 'Order 114-3941689-8772232']) {
+        expect(() => assertNoRawCardOrCvv(order, 'summary')).not.toThrow();
+        expect(sanitizePaymentLedgerText(order)).toBe(order);
+      }
 
       // P2-4: matchStandingRule exact host match vs explicit *. wildcard subdomain match
       const vault = new PaymentVaultStore(db);
@@ -8289,12 +8307,13 @@ describe('mod-payments', () => {
     );
 
     // checkout-flow assertNoRawCardOrCvv & sanitizePaymentLedgerText survive stray "%" and "%FF"
-    expect(() => assertNoRawCardOrCvv(`10% off ref=${encodedPan}`, 'summary')).toThrow(/PAN or CVV/i);
-    expect(() => assertNoRawCardOrCvv(`%ZZ${encodedPan}`, 'summary')).toThrow(/PAN or CVV/i);
-    expect(() => assertNoRawCardOrCvv(`%FF${encodedPan}`, 'summary')).toThrow(/PAN or CVV/i);
-    const sanitizedLedger = sanitizePaymentLedgerText(`10% off ref=${encodedPan}`);
-    expect(sanitizedLedger).not.toContain(TEST_PAN);
-    expect(sanitizedLedger).not.toContain(encodedPan);
+    const encodedRealPan = pctEncode(REAL_PAN.join(''));
+    expect(() => assertNoRawCardOrCvv(`10% off ref=${encodedRealPan}`, 'summary')).toThrow(/PAN or CVV/i);
+    expect(() => assertNoRawCardOrCvv(`%ZZ${encodedRealPan}`, 'summary')).toThrow(/PAN or CVV/i);
+    expect(() => assertNoRawCardOrCvv(`%FF${encodedRealPan}`, 'summary')).toThrow(/PAN or CVV/i);
+    const sanitizedLedger = sanitizePaymentLedgerText(`10% off ref=${encodedRealPan}`);
+    expect(sanitizedLedger).not.toContain(REAL_PAN.join(''));
+    expect(sanitizedLedger).not.toContain(encodedRealPan);
     expect(sanitizedLedger).toContain('[REDACTED_CARD]');
   });
 

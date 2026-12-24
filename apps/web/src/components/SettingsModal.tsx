@@ -1329,7 +1329,7 @@ export function SettingsModal(props: {
                           const reqHostGen = hostGenRef.current;
                           setConfirmSecurityAction({
                             title: 'Clear Untrusted-Content Exposure?',
-                            message: `Clear all ${sessionExposures.length} untrusted external-content taint marker(s) for session "${targetSessionId}"? Only clear exposure after verifying the conversation context is safe from prompt injection.`,
+                            message: `Clear the list of ${sessionExposures.length} place(s) session "${targetSessionId}" has read from? The conversation itself does not change.`,
                             confirmLabel: 'Clear Exposure',
                             sessionId: targetSessionId,
                             run: async () => {
@@ -1355,19 +1355,21 @@ export function SettingsModal(props: {
                     )}
                   </div>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
-                    Sessions reading external web, email, CI, channel, or MCP content remain tainted across turns until explicitly cleared by the owner.
+                    The web pages, email, CI logs, channels and MCP servers this session has read from. A session can read from as many as it needs, and that never locks it or makes it ask more. Only purchases check this list.
                   </div>
                   {!activeSessionId ? (
                     <div className="gv-muted" style={{ fontSize: 12 }}>No active session selected.</div>
                   ) : sessionExposures.length === 0 ? (
                     <div className="gv-muted" style={{ fontSize: 12 }}>Active session is clean (no external untrusted exposure).</div>
                   ) : (
-                    sessionExposures.map((ex, idx) => (
-                      <div key={`${ex.surface}-${ex.origin}-${idx}`} className="gv-row-between" style={{ fontSize: 12 }}>
-                        <span><span className="gv-pill">{ex.surface}</span> <code>{ex.origin}</code></span>
-                        <span className="gv-muted">{new Date(ex.at).toLocaleTimeString()}</span>
-                      </div>
-                    ))
+                    <div style={{ maxHeight: 280, overflowY: 'auto' }}>
+                      {sessionExposures.map((ex, idx) => (
+                        <div key={`${ex.surface}-${ex.origin}-${idx}`} className="gv-row-between" style={{ fontSize: 12 }}>
+                          <span><span className="gv-pill">{ex.surface}</span> <code>{ex.origin}</code></span>
+                          <span className="gv-muted">{new Date(ex.at).toLocaleTimeString()}</span>
+                        </div>
+                      ))}
+                    </div>
                   )}
                 </div>
               </div>

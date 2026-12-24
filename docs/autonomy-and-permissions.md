@@ -72,4 +72,7 @@ Ingesting untrusted external content (web fetch, browser pages, email, external 
 
 - Survives daemon restarts.
 - Automatically propagates (`exposure.inherit`) to forked sessions and spawned child subagents.
-- Tightens policy gates on sensitive actions (such as network egress, credential-adjacent actions, or memory promotion) until explicitly cleared by the owner via `/exposure clear`, `/permissions` → **Exposure** (`exposure.clear`), or a fresh session.
+- Labels what comes from outside, such as memories and skill proposals saved in that session.
+- Has no limit on the number of sources, and never locks the session, asks or refuses by itself. Each action is decided by your autonomy level as in a session that has read nothing. The one exception is a purchase (`mod-payments`), which still needs your approval after the session has read outside content.
+
+Clear it with `/exposure clear` or `/permissions` → **Exposure** (`exposure.clear`).

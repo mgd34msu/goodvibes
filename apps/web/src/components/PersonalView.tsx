@@ -1154,7 +1154,7 @@ export function PersonalView(props: {
               <div className="gv-card">
                 <strong>Inbox ({emails.length})</strong>
                 {emails.length === 0 ? (
-                  <div className="gv-muted">No messages ingested yet. Inbound email automatically taints session exposure.</div>
+                  <div className="gv-muted">No messages ingested yet.</div>
                 ) : (
                   emails.map((em) => (
                     <div key={em.id} className="gv-card">

@@ -298,6 +298,8 @@ function normalizeRsvpStatus(raw?: string): RsvpStatus {
 
 /** Parse VEVENT blocks from an RFC 5545 iCalendar (`.ics`) payload including TZID, EXDATE, RDATE, RECURRENCE-ID, ORGANIZER, and ATTENDEE. */
 const MAX_RRULE_INTERVAL = 10_000;
+/** The most events the agent is given for one question. */
+const MAX_AGENT_EVENTS = 500;
 const MAX_RRULE_LENGTH = 1_024;
 const MAX_ICS_BYTES = 2 * 1024 * 1024;
 const MAX_IMPORT_ICS_EVENTS = 2_000;
@@ -2864,6 +2866,195 @@ export class CalendarStore {
     }
     return this.delete(stored.id) || seriesUid !== undefined;
   }
+
+  /** The other calendar an event is kept in, when it is not kept here: only there can it be changed. */
+  private keptElsewhere(ev: CalendarEventRecord): string | undefined {
+    if (ev.accountId) return this.accounts.getAccount(ev.accountId)?.label ?? ev.accountId;
+    if (ev.subscriptionId) return this.accounts.listSubscriptions().find((sub) => sub.id === ev.subscriptionId)?.label ?? ev.subscriptionId;
+    if (ev.id.startsWith('gcal_')) return 'Google Calendar';
+    return ev.remoteHref ? 'CalDAV' : undefined;
+  }
+
+  /** The events of `range()` as the agent reads them: one line each, with the id to change it by, or the calendar it is kept in. */
+  listForAgent(events: readonly CalendarEventRecord[]): string {
+    const zone = this.localTimeZone();
+    const lines = [`Times are in ${zone}.`];
+    const seriesIds = new Set<string>();
+    const elsewhere = new Map<string, string | undefined>();
+    for (const ev of events) {
+      const source = `${ev.accountId ?? ''}\0${ev.subscriptionId ?? ''}\0${ev.remoteHref ? 1 : 0}\0${ev.id.startsWith('gcal_') ? 1 : 0}`;
+      if (!elsewhere.has(source)) elsewhere.set(source, this.keptElsewhere(ev));
+      const keptIn = elsewhere.get(source);
+      let id = ev.id;
+      if (!keptIn && CalendarStore.isSeries(ev)) {
+        // The first date of a series has the plain id of the series. Here every date gets an id of its own.
+        const mark = `#${Date.parse(ev.startIso)}`;
+        const seriesId = ev.id.endsWith(mark) ? ev.id.slice(0, -mark.length) : ev.id;
+        seriesIds.add(seriesId);
+        id = `${seriesId}${mark}`;
+      }
+      const place = ev.location ? ` (${this.hideSecrets(ev.location)})` : '';
+      lines.push(`- ${describeWhen(ev, zone)}: ${ev.cancelled ? 'CANCELLED: ' : ''}${this.hideSecrets(ev.title)}${place} [${keptIn ? `in "${keptIn}"` : `id ${id}`}]`);
+    }
+    for (const seriesId of seriesIds) {
+      const series = this.get(seriesId);
+      if (series) lines.push(`Series ${seriesId}: "${this.hideSecrets(series.title)}", ${series.rrule ?? 'listed dates'}, first date ${describeWhen(series, zone)}`);
+    }
+    return lines.join('\n');
+  }
+
+  /**
+   * Change an event that is kept here: one event, one date of a series (by the id of that date), or a whole series, whose
+   * start and end are those of its first date. What `changes` leaves out stays as it is; an empty text removes it.
+   */
+  changeEvent(id: string, changes: {
+    readonly title: string;
+    readonly start?: AgentTime | undefined;
+    readonly end?: AgentTime | undefined;
+    readonly timeZone?: string | undefined;
+    readonly location?: string | undefined;
+    readonly notes?: string | undefined;
+    readonly rrule?: string | undefined;
+  }): { readonly before: CalendarEventRecord; readonly after: CalendarEventRecord } {
+    const found = this.locate(id);
+    if (!found) throw new Error(`There is no event with the id "${id}". List the calendar again for its present id.`);
+    const { stored, dateMs } = found;
+    const keptIn = this.keptElsewhere(stored);
+    if (keptIn) throw new Error(`This event is kept in "${keptIn}" and can only be changed there. Do not add a second one here; tell the person.`);
+    if (changes.rrule !== undefined && (dateMs !== undefined || stored.recurrenceId)) {
+      throw new Error('This id stands for one date of a series. To change how the series repeats, use the id of the series.');
+    }
+    if (changes.timeZone !== undefined && !isValidIanaTimeZone(changes.timeZone)) throw new Error(`Unknown time zone "${changes.timeZone}"`);
+
+    const durationMs = Date.parse(stored.endIso) - Date.parse(stored.startIso);
+    const before: CalendarEventRecord = dateMs === undefined
+      ? stored
+      : { ...stored, startIso: new Date(dateMs).toISOString(), endIso: new Date(dateMs + durationMs).toISOString() };
+    const startMs = changes.start?.ms ?? Date.parse(before.startIso);
+    const allDay = changes.start?.isDate ?? changes.end?.isDate ?? before.allDay ?? false;
+    const wasAllDay = before.allDay ?? false;
+    if ((changes.end && changes.end.isDate !== allDay) || (allDay !== wasAllDay && !changes.start)) throw new Error(MIXED_TIMES);
+    const keptDurationMs = allDay === wasAllDay ? durationMs : allDay ? 0 : 3_600_000;
+    const endMs = changes.end?.ms ?? (changes.start ? startMs + keptDurationMs : Date.parse(before.endIso));
+
+    const hasText = (text: string | undefined): text is string => text !== undefined && text.trim() !== '';
+    const { location: oldLocation, notes: oldNotes, rrule: oldRrule, allDay: _allDay, timeZone: oldZone, ...rest } = before;
+    const location = this.keepOwnWords('location', oldLocation, changes.location);
+    const notes = this.keepOwnWords('notes', oldNotes, changes.notes);
+    const rrule = changes.rrule ?? oldRrule;
+    const timeZone = changes.timeZone ?? oldZone ?? (changes.rrule ? this.localTimeZone() : undefined);
+    const next = {
+      ...rest,
+      title: this.keepOwnWords('title', before.title, changes.title)!,
+      startIso: new Date(startMs).toISOString(),
+      endIso: new Date(endMs).toISOString(),
+      ...(allDay ? { allDay } : {}),
+      ...(timeZone && !allDay ? { timeZone } : {}),
+      ...(hasText(location) ? { location } : {}),
+      ...(hasText(notes) ? { notes } : {}),
+      ...(hasText(rrule) ? { rrule } : {}),
+    };
+
+    if (dateMs !== undefined) {
+      const { rrule: _rrule, exdates: _exdates, rdates: _rdates, etag: _etag, ...date } = next;
+      return { before, after: this.upsert({ ...date, id: `${stored.id}@${dateMs}`, recurrenceId: new Date(dateMs).toISOString() }) };
+    }
+    if (!CalendarStore.isSeries(stored)) return { before, after: this.upsert(next) };
+    return { before, after: this.changeSeries(stored, next) };
+  }
+
+  /** Store a changed series. The dates it leaves out, adds or has changed move along with its start, on the clock of its zone. */
+  private changeSeries(stored: CalendarEventRecord, next: CalendarEventRecord): CalendarEventRecord {
+    const zoneOf = (ev: { readonly allDay?: boolean | undefined; readonly timeZone?: string | undefined }): string =>
+      (ev.allDay ? 'UTC' : ev.timeZone ?? 'UTC');
+    const movedByMs = clockAsUtcMs(Date.parse(next.startIso), zoneOf(next)) - clockAsUtcMs(Date.parse(stored.startIso), zoneOf(stored));
+    const moveAlong = (iso: string): string => {
+      const clock = new Date(clockAsUtcMs(Date.parse(iso), zoneOf(stored)) + movedByMs);
+      const ms = zonedWallClockToUtcMs({
+        year: clock.getUTCFullYear(), month: clock.getUTCMonth() + 1, day: clock.getUTCDate(),
+        hour: clock.getUTCHours(), minute: clock.getUTCMinutes(), second: clock.getUTCSeconds(),
+      }, zoneOf(next));
+      return new Date(ms).toISOString();
+    };
+    const lastMoment = next.rrule === stored.rrule ? /UNTIL=(\d{8}T\d{6}Z?)/i.exec(next.rrule ?? '') : null;
+    const lastIso = lastMoment ? parseIcsZonedDateTime(lastMoment[1]!, stored.timeZone)?.iso : undefined;
+    const rrule = lastMoment && lastIso
+      ? next.rrule!.replace(lastMoment[0], `UNTIL=${moveAlong(lastIso).replace(/[-:]|\.\d{3}/g, '')}`)
+      : next.rrule;
+    const { exdates, rdates } = stored;
+    const moved: CalendarEventRecord = {
+      ...next,
+      ...(rrule ? { rrule } : {}),
+      ...(exdates ? { exdates: exdates.map(moveAlong) } : {}),
+      ...(rdates ? { rdates: rdates.map(moveAlong) } : {}),
+    };
+    const hasDateAt = (ms: number): boolean => expandRruleOccurrences({ ...moved, exdates: [] }, ms, ms, 200).some((ev) => Date.parse(ev.startIso) === ms);
+    if (moved.rrule && (movedByMs !== 0 || moved.rrule !== stored.rrule) && !hasDateAt(Date.parse(moved.startIso))) {
+      throw new Error(`The rule ${moved.rrule} has no date on the new first date. Pass the rrule that goes with it as well.`);
+    }
+
+    const changedDates = this.changedDatesOf(stored);
+    return this.db.transaction(() => {
+      for (const changed of changedDates) this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(changed.id);
+      const after = this.upsert(moved);
+      for (const changed of changedDates) {
+        const recurrenceId = moveAlong(changed.recurrenceId!);
+        // A date the series no longer has goes, and with it what was changed about it.
+        if (!hasDateAt(Date.parse(recurrenceId))) continue;
+        this.upsert({ ...this.followSeries(changed, stored, after, recurrenceId), id: `${stored.id}@${Date.parse(recurrenceId)}`, recurrenceId });
+      }
+      return after;
+    })();
+  }
+
+  /** A changed date after its series changed: what it has in common with the series follows it, the rest stays its own. */
+  private followSeries(changed: CalendarEventRecord, was: CalendarEventRecord, now: CalendarEventRecord, dateIso: string): CalendarEventRecord {
+    const durationOf = (ev: CalendarEventRecord): number => Date.parse(ev.endIso) - Date.parse(ev.startIso);
+    const { location, notes, allDay, timeZone, ...own } = changed;
+    const place = location === was.location ? now.location : location;
+    const text = notes === was.notes ? now.notes : notes;
+    const atItsTime = Date.parse(changed.startIso) === Date.parse(changed.recurrenceId!)
+      && durationOf(changed) === durationOf(was) && (allDay ?? false) === (was.allDay ?? false);
+    const when = atItsTime ? now : changed;
+    return {
+      ...own,
+      title: changed.title === was.title ? now.title : changed.title,
+      startIso: atItsTime ? dateIso : changed.startIso,
+      endIso: atItsTime ? new Date(Date.parse(dateIso) + durationOf(now)).toISOString() : changed.endIso,
+      ...(when.allDay ? { allDay: true } : {}),
+      ...(when.timeZone ? { timeZone: when.timeZone } : {}),
+      ...(place ? { location: place } : {}),
+      ...(text ? { notes: text } : {}),
+    };
+  }
+
+  /** A text the agent gives for an event. It reads the event with secrets hidden, and must not write that over what you wrote. */
+  private keepOwnWords(field: string, before: string | undefined, given: string | undefined): string | undefined {
+    if (given === undefined) return before;
+    if (before !== undefined) {
+      const shown = this.hideSecrets(before);
+      if (shown.trim() === given.trim()) return before;
+      if (shown !== before && given.includes('[REDACTED')) {
+        throw new Error(`Part of the ${field} is hidden from you. Leave ${field} out to keep it as it is.`);
+      }
+    }
+    return this.hideSecrets(given);
+  }
+}
+
+/** A time the agent gives: a moment, or for an all-day event a date (in the form those are stored in). */
+interface AgentTime {
+  readonly ms: number;
+  readonly isDate: boolean;
+}
+
+const MIXED_TIMES = 'Give the start and the end both as dates (all day) or both as times.';
+
+function readAgentTime(raw: string, label: 'startIso' | 'endIso'): AgentTime {
+  const trimmed = raw.trim();
+  const isDate = DATE_ONLY_ISO_RE.test(trimmed);
+  const { ms } = parseStrictIso(isDate ? `${trimmed}T00:00:00Z` : trimmed, label);
+  return { ms: isDate && label === 'endIso' ? ms + DAY_MS - 1000 : ms, isDate };
 }
 
 export function createCalendarModule(
@@ -3231,33 +3422,38 @@ export function createCalendarModule(
             };
           }
           const p = input as { fromIso: string; toIso: string };
-          const evs = active.range(p.fromIso, p.toIso, undefined, 500, sid);
-          const zone = active.localTimeZone();
+          const evs = active.range(p.fromIso, p.toIso, undefined, MAX_AGENT_EVENTS, sid);
+          const cutOff = evs.length === MAX_AGENT_EVENTS ? `\nOnly the first ${MAX_AGENT_EVENTS} events are listed. Ask for a shorter time to see the others.` : '';
           return {
-            output: evs.length === 0
-              ? '(no events)'
-              : [
-                  `Times are in ${zone}.`,
-                  ...evs.map((e) => `- ${describeWhen(e, zone)}: ${e.cancelled ? 'CANCELLED: ' : ''}${active.hideSecrets(e.title)}${e.location ? ` (${active.hideSecrets(e.location)})` : ''}`),
-                ].join('\n'),
+            output: evs.length === 0 ? '(no events)' : `${active.listForAgent(evs)}${cutOff}`,
             detail: `${evs.length} events`,
           };
         },
       });
       ctx.registerTool?.({
         name: 'calendar_upsert',
-        description: 'Create or update a calendar event (supports IANA timeZone and RFC 5545 rrule).',
+        description: [
+          'Create a calendar event, or change or move an existing one (supports IANA timeZone and RFC 5545 rrule).',
+          'To change or move an event, pass its id from calendar_range: without an id a second event is added.',
+          'The id of one date changes only that date; the id of a series changes the whole series, and startIso and endIso are then those of its first date.',
+          'What you leave out of a change stays as it is; an empty location, notes or rrule removes it.',
+          'For an all-day event give startIso and endIso as dates (YYYY-MM-DD), endIso being the last day.',
+        ].join(' '),
         riskClass: 'write',
         inputSchema: z.object({
+          id: z.string().optional().describe('The event, date or series to change. Leave out for a new event.'),
           title: z.string().min(1),
-          startIso: z.string().min(1),
-          endIso: z.string().min(1),
+          startIso: z.string().min(1).optional().describe('Required for a new event.'),
+          endIso: z.string().min(1).optional().describe('Required for a new event.'),
           timeZone: z.string().optional(),
           location: z.string().optional(),
           notes: z.string().optional(),
           rrule: z.string().max(MAX_RRULE_LENGTH).optional(),
         }),
-        activityLabel: (input) => `Scheduling ${redactLocalText((input as { title?: string }).title ?? 'event', options?.getExtraSecrets?.())}`,
+        activityLabel: (input) => {
+          const { id, title } = input as { id?: string; title?: string };
+          return `${id?.trim() ? 'Changing' : 'Scheduling'} ${redactLocalText(title ?? 'event', options?.getExtraSecrets?.())}`;
+        },
         execute: async (input, toolCtx) => {
           const active = requireStore();
           const toolSessionId = normalizeCalendarSessionId(toolCtx?.sessionId);
@@ -3281,14 +3477,33 @@ export function createCalendarModule(
               isError: true,
             };
           }
-          const p = input as { title: string; startIso: string; endIso: string; timeZone?: string; location?: string; notes?: string; rrule?: string };
+          const p = input as { id?: string; title: string; startIso?: string; endIso?: string; timeZone?: string; location?: string; notes?: string; rrule?: string };
+          const zone = active.localTimeZone();
+          const start = p.startIso === undefined ? undefined : readAgentTime(p.startIso, 'startIso');
+          const end = p.endIso === undefined ? undefined : readAgentTime(p.endIso, 'endIso');
+          if (start && end && start.isDate !== end.isDate) throw new Error(MIXED_TIMES);
+          const changedId = p.id?.trim();
+          if (changedId) {
+            const { before, after } = active.changeEvent(changedId, { ...p, start, end });
+            const was = describeWhen(before, zone);
+            const now = describeWhen(after, zone);
+            const when = was === now ? now : `was ${was}; now ${now}`;
+            return { output: `Changed ${after.id}: ${active.hideSecrets(after.title)} (${when})`, detail: after.id };
+          }
+          if (!start || !end) throw new Error('A new event needs startIso and endIso. To change an existing one, pass its id.');
+          // A repeating event stays at its time on the clock, also when the clocks change.
+          const timeZone = p.timeZone ?? (p.rrule ? zone : undefined);
           const ev = active.upsert({
-            ...p,
             title: active.hideSecrets(p.title),
+            startIso: new Date(start.ms).toISOString(),
+            endIso: new Date(end.ms).toISOString(),
+            ...(start.isDate ? { allDay: true } : {}),
+            ...(timeZone !== undefined ? { timeZone } : {}),
             ...(p.location !== undefined ? { location: active.hideSecrets(p.location) } : {}),
             ...(p.notes !== undefined ? { notes: active.hideSecrets(p.notes) } : {}),
+            ...(p.rrule !== undefined ? { rrule: p.rrule } : {}),
           });
-          return { output: `Scheduled ${ev.id}: ${ev.title} (${describeWhen(ev, active.localTimeZone())})`, detail: ev.id };
+          return { output: `Scheduled ${ev.id}: ${ev.title} (${describeWhen(ev, zone)})`, detail: ev.id };
         },
       });
     },

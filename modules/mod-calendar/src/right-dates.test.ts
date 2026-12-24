@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { CalendarStore, parseIcsEvents } from './index.ts';
+import { CalendarStore, createCalendarModule, parseIcsEvents } from './index.ts';
 
 function icsOf(...events: string[][]): string {
   return ['BEGIN:VCALENDAR', 'VERSION:2.0', ...events.flatMap((lines) => ['BEGIN:VEVENT', ...lines, 'END:VEVENT']), 'END:VCALENDAR'].join('\r\n');
@@ -67,6 +67,52 @@ describe('calendar dates', () => {
     expect(await store.deleteWithSync(idOn('03-22'), 'series')).toBe(true);
     expect(dates()).toEqual([]);
     expect(store.range('2027-02-01T00:00:00Z', '2027-05-01T00:00:00Z').map((ev) => ev.title)).toEqual(['Another']);
+  });
+
+  test('the agent moves the event, the date or the series it names, and adds no second one', async () => {
+    const db = new Database(':memory:');
+    const tools = new Map<string, (input: unknown) => Promise<{ readonly output: string }>>();
+    const mod = createCalendarModule(db, { getTimeZone: () => 'America/New_York' });
+    await mod.setup({
+      registerRpc: () => {},
+      registerTool: (spec) => {
+        tools.set(spec.name, async (input) => spec.execute(spec.inputSchema.parse(input), { sessionId: 's' } as Parameters<typeof spec.execute>[1]) as Promise<{ readonly output: string }>);
+      },
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+    });
+    const store = new CalendarStore(db);
+    store.upsert({ title: 'Dentist', startIso: '2027-02-01T20:00:00Z', endIso: '2027-02-01T21:00:00Z', notes: 'gate password: tulip-seven' });
+    // Mondays at 9 in New York, from winter time into summer time; the last one is the moment the rule ends.
+    store.upsert({
+      title: 'Standup', startIso: '2027-03-01T14:00:00Z', endIso: '2027-03-01T14:30:00Z', timeZone: 'America/New_York',
+      rrule: 'FREQ=WEEKLY;UNTIL=20270329T130000Z', exdates: ['2027-03-22T13:00:00Z'],
+    });
+    const read = async (): Promise<string> => (await tools.get('calendar_range')!({ fromIso: '2027-01-01T00:00:00Z', toIso: '2027-12-01T00:00:00Z' })).output;
+    const change = tools.get('calendar_upsert')!;
+    const idOn = async (date: string): Promise<string> => /\[id (.+)\]/.exec((await read()).split('\n').find((line) => line.startsWith(`- ${date}`))!)![1]!;
+    const starts = async (title: string): Promise<string[]> => (await read()).split('\n').filter((line) => line.startsWith('- ') && line.includes(title)).map((line) => line.slice(7, 18));
+
+    await change({ id: await idOn('2027-02-01'), title: 'Dentist', startIso: '2027-02-02T10:00:00-05:00', endIso: '2027-02-02T11:00:00-05:00' });
+    expect(await starts('Dentist')).toEqual(['02-02T10:00']);
+    expect(store.range('2027-02-01T00:00:00Z', '2027-02-04T00:00:00Z').map((ev) => ev.notes)).toEqual(['gate password: tulip-seven']);
+
+    await change({ id: await idOn('2027-03-08'), title: 'Standup', startIso: '2027-03-09T13:00:00-05:00', endIso: '2027-03-09T13:30:00-05:00' });
+    await change({ id: await idOn('2027-03-15'), title: 'Standup', location: 'Room 2' });
+    expect(await starts('Standup')).toEqual(['03-01T09:00', '03-09T13:00', '03-15T09:00', '03-29T09:00']);
+
+    const series = /^Series (\S+): /m.exec(await read())![1]!;
+    await change({ id: series, title: 'Sync', startIso: '2027-03-01T10:00:00-05:00', endIso: '2027-03-01T10:30:00-05:00' });
+    expect(await starts('Standup')).toEqual([]);
+    expect(await starts('Sync')).toEqual(['03-01T10:00', '03-09T13:00', '03-15T10:00', '03-29T10:00']);
+    expect(await read()).toContain('Sync (Room 2)');
+
+    // Kept at Google: a change here would be lost at the next sync, and a second event would be wrong.
+    store.accounts.registerAccount({ id: 'g', label: 'Work', provider: 'google-oauth', emailOrUser: 'me@example.test' });
+    store.upsert({ id: 'gcal_1', accountId: 'g', title: 'Board', startIso: '2027-05-03T14:00:00Z', endIso: '2027-05-03T15:00:00Z' });
+    expect(await read()).toContain('Board [in "Work"]');
+    await expect(change({ id: 'gcal_1', title: 'Board', startIso: '2027-05-04T14:00:00Z', endIso: '2027-05-04T15:00:00Z' })).rejects.toThrow(/kept in "Work"/);
+    expect(await starts('Board')).toEqual(['05-03T10:00']);
+    await mod.dispose?.();
   });
 
   test('a whole sync removes what its source no longer has, one that broke off removes nothing, and your own events always stay', async () => {

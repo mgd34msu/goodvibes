@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { localDateTimeInput } from '../lib/calendar-dates.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -149,7 +150,7 @@ export function PersonalView(props: {
 
   // Quick-add form states
   const [evTitle, setEvTitle] = useState('');
-  const [evStart, setEvStart] = useState(() => new Date(Date.now() + 3_600_000).toISOString().slice(0, 16));
+  const [evStart, setEvStart] = useState(() => localDateTimeInput(Date.now() + 3_600_000));
   const [occTitle, setOccTitle] = useState('');
   const [occMonth, setOccMonth] = useState('1');
   const [occDay, setOccDay] = useState('1');

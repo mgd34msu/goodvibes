@@ -330,6 +330,9 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             const level = activeClient.getState();
             const curMode = state.activeModeOverride ?? level.permissionMode;
             const isHigh = !state.activeModeOverride && curMode === 'jev-decides' && level.autonomyLevel === 'high';
+            // Medium acts like Max while no decision model answers.
+            const withoutModel = curMode === 'jev-decides' && !isHigh
+              && (await activeClient.call<{ decisionModelAvailable?: boolean }>('autonomy.get', {}).catch(() => null))?.decisionModelAvailable === false;
             const dec = await evaluateSshPolicy({
               sessionId: curSid,
               toolName: 'ssh.exec',
@@ -340,7 +343,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
               command: rawCmd,
               sandboxed: false,
               typedByUser: true,
-              ownerPresent: isHigh || curMode === 'just-vibes' || curMode === 'yolo',
+              ownerPresent: isHigh || withoutModel || curMode === 'just-vibes' || curMode === 'yolo',
               rawInput: { command: rawCmd },
             });
             if (dec.action === 'deny') {

@@ -278,10 +278,14 @@ export async function handleDoctorCommand(input: {
       ...(toolName === 'exec' || toolName === 'bg_exec' ? { command: isToolName ? tokens.slice(1).join(' ') : targetExpr } : {}),
       ...(isToolName && PATH_BASED_TOOLS.has(toolName) && tokens[1] ? { targetPaths: [tokens[1]] } : {}),
     });
-    const result = { target: targetExpr, toolName, riskClass, mode, decision: dec.action, decidedBy: dec.decidedBy, reason: dec.reason };
+    // This command has no decision model at hand, so it says what one is for at Medium and High.
+    const reason = mode !== 'jev-decides' || dec.action !== 'ask'
+      ? dec.reason
+      : `${dec.modelUnavailableReason === undefined ? `${dec.reason} At High the decision model decides instead.` : 'The decision model decides this.'} Without a decision model it runs, as at Max.`;
+    const result = { target: targetExpr, toolName, riskClass, mode, decision: dec.action, decidedBy: dec.decidedBy, reason };
     out(parsed.output === 'json'
       ? `${JSON.stringify(result, null, 2)}\n`
-      : `Policy Explain (${sanitizeDisplayText(mode)}):\n  Target:   ${sanitizeDisplayText(targetExpr)}\n  Tool:     ${sanitizeDisplayText(toolName)} (${sanitizeDisplayText(riskClass)})\n  Decision: ${sanitizeDisplayText(dec.action).toUpperCase()} (${sanitizeDisplayText(dec.decidedBy)})\n  Reason:   ${sanitizeDisplayText(dec.reason)}\n`);
+      : `Policy Explain (${sanitizeDisplayText(mode)}):\n  Target:   ${sanitizeDisplayText(targetExpr)}\n  Tool:     ${sanitizeDisplayText(toolName)} (${sanitizeDisplayText(riskClass)})\n  Decision: ${sanitizeDisplayText(dec.action).toUpperCase()} (${sanitizeDisplayText(dec.decidedBy)})\n  Reason:   ${sanitizeDisplayText(reason)}\n`);
     return 0;
   }
 

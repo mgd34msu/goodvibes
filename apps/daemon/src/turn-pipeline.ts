@@ -58,6 +58,7 @@ import {
   stepSessionStorage,
   writeSessionCeiling,
 } from './auth-principals.ts';
+import { GO_ON_AFTER_RESTART, leftOff } from './after-restart.ts';
 import type {
   DaemonContext,
   NarrowSessionCeilingOverrides,
@@ -2489,13 +2490,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       .join('\n');
     const fullPrompt = priorSummary ? `Previous step outputs:\n${priorSummary}\n\nTask (${step.name}):\n${step.prompt}` : step.prompt;
     const safeFullPrompt = redactLocalText(fullPrompt, secretValuesProvider());
-    await runPreSessionHooks({
-      projectId: project.id,
-      title: `Workflow: ${step.name}`,
-      cwd: project.path,
-      source: 'workflow',
-    });
-    const sess = engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}` });
+    const earlier = context?.continueIn ? sink.getSession(context.continueIn) : undefined;
+    const interrupted = earlier && earlier.status !== 'closed' ? earlier : undefined;
+    if (!interrupted) {
+      await runPreSessionHooks({
+        projectId: project.id,
+        title: `Workflow: ${step.name}`,
+        cwd: project.path,
+        source: 'workflow',
+      });
+    }
+    const sess = interrupted ?? engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}` });
     context?.onSession?.(sess.id);
     stepSessionStorage.getStore()?.(sess.id);
     // Prevent workflow-generated turns from re-triggering `mod-triggers` in a loop
@@ -2510,6 +2515,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const stepUnattendedCaller = Boolean(context?.callerSessionId && isAutonomousSession(context.callerSessionId));
     if (!stepUnattendedCaller) {
       engine.setSessionInteractiveOwner(sess.id, true);
+    }
+    const { stillToCome, lastReply } = interrupted
+      ? leftOff(sink, interrupted)
+      : { stillToCome: false, lastReply: undefined };
+    if (lastReply?.deliveryState === 'sent') {
+      snapshotWorkflowRunExposure(context?.runId, sess.id, stepLineage);
+      return lastReply.content;
     }
     const stepClock: PausableTimerClock<unknown> = timerClock ?? {
       now: daemon.clockNow,
@@ -2589,8 +2601,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         onAbort();
         return;
       }
+      if (stillToCome) return;
       try {
-        engine.sendMessage(sess.id, safeFullPrompt, { explicitOwnerTurn: false });
+        engine.sendMessage(sess.id, lastReply ? GO_ON_AFTER_RESTART : safeFullPrompt, { explicitOwnerTurn: false });
       } catch (err) {
         if (!settled) {
           settled = true;

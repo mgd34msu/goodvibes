@@ -630,7 +630,11 @@ export function populateOptInCatalog(deps: {
       ),
     workflowToolRunner: turnPipeline.runWorkflowToolInDaemon,
     workflowRemoteStepExecutor: daemonCtx.clusterBridges?.createWorkflowRemoteStepExecutor(),
-    onWorkflowsReady: (eng) => { daemonCtx.clusterBridges?.onWorkflowsReady(eng); },
+    onWorkflowsReady: (eng) => {
+      live.workflowsEngine = eng;
+      daemonCtx.clusterBridges?.onWorkflowsReady(eng);
+    },
+    whenToolsReady: (toolNames) => daemonCtx.whenToolsReady(toolNames),
     resolveWorkflowParentRunId: (sessionId) => {
       if (live.daemonStopped || sink.isClosed()) return undefined;
       const trimmed = sessionId.trim();

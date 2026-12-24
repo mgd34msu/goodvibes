@@ -1264,6 +1264,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
         channelManager: null,
         peerLinksStore: null,
         triggersEngine: null,
+        workflowsEngine: null,
         ciWatchService: null,
         watchersRegistry: null,
         ownerProfileStore: null,

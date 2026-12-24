@@ -523,6 +523,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly resolveWorkflowParentRunId?: ((sessionId: string) => string | undefined) | undefined;
   readonly onWorkflowsReady?: ((engine: WorkflowEngine | null) => void) | undefined;
   readonly autoResumeInterruptedWorkflows?: boolean | undefined;
+  readonly whenToolsReady?: ((toolNames: readonly string[]) => Promise<void>) | undefined;
   readonly onHooksReady?: ((engine: HookChainEngine | null) => void) | undefined;
   readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
   readonly onKnowledgeReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
@@ -1039,6 +1040,7 @@ export function createDefaultOptInCatalog(deps: {
         resolveProject: deps.resolveProject,
         ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
         autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,
+        whenToolsReady: deps.whenToolsReady,
       }));
     }),
     entry('mod-browser', async () => {

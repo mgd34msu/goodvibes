@@ -218,6 +218,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     channelManager: null,
     peerLinksStore: null,
     triggersEngine: null,
+    workflowsEngine: null,
     ciWatchService: null,
     watchersRegistry: null,
     ownerProfileStore: null,
@@ -1145,6 +1146,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       clearCoreToolSession: (sid) => clearCoreToolSessionRef(sid),
     });
 
+    const started = Promise.withResolvers<void>();
     // Assemble typed DaemonContext shared cleanly across MCP manager, Turn pipeline, RPC modules, and HTTP router
     const daemonCtx: DaemonContext = {
       version: DAEMON_VERSION,
@@ -1255,6 +1257,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       connectAndPersistMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       cancelMcpReconnect: () => {},
+      whenToolsReady: async (toolNames) => { await started.promise; await mcpManager.whenToolsReady(toolNames); },
       disposeMcpReconnectTimers: () => {},
       evictExternalDriverSessionsForMcpChange: async () => {},
       collectDriverMcpSpecs: () => [],
@@ -1479,6 +1482,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
     // Lift boot outbox drain hold ONLY now that hooks, opt-in modules, plugins, MCP servers, and HTTP/WS
     // listener are ready, then drain any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions.
+    started.resolve();
     void engine.startOutboxDrain();
     for (const s of sink.listSessions()) {
       if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && sink.listQueued(s.id).length > 0) {

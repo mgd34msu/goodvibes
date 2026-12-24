@@ -169,6 +169,8 @@ export function createDaemonStopper(deps: {
   return (): Promise<void> => {
     if (stopPromise) return stopPromise;
     live.daemonStopped = true;
+    // Before the steps are cut off, so that their runs stay unfinished and go on after the restart.
+    try { live.workflowsEngine?.dispose(); } catch { /* ignore */ }
     daemonShutdownAbort.abort();
     stopPromise = (async () => {
       const STOP_PHASE_DEADLINE_MS = 6_000;

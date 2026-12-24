@@ -25,6 +25,7 @@ import {
   spawnContainedProcess,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { commitStaged } from '@goodvibes/vcs-git';
 import { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, ForgeGitHardeningError } from './git-hardening.ts';
 
 export { ForgeGitHardeningError };
@@ -830,37 +831,25 @@ export class GitHubForgeService {
     return res.exitCode === 0 ? res : { ...res, stderr: filters.explain(res.stderr) };
   }
 
-  private async isMergeUnderWay(safeCwd: string): Promise<boolean> {
-    for (const ref of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD']) {
-      if ((await this.runHardenedGit(safeCwd, ['rev-parse', '--verify', '--quiet', ref])).exitCode === 0) return true;
-    }
-    return false;
-  }
-
+  /** Commit the folder `cwd`: all of its changes, or only those that are staged. What is staged elsewhere stays staged. */
   async commit(cwd: string, message: string, stageAll = true): Promise<{ sha: string }> {
     const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
-    const cleanMsg = message.trim();
-    if (!cleanMsg) {
+    if (!message.trim()) {
       throw new Error('Commit message cannot be empty');
     }
-    const args = ['commit', '--no-gpg-sign', '-m', cleanMsg];
     if (stageAll) {
-      const prefix = await this.runHardenedGit(safeCwd, ['rev-parse', '--show-prefix']);
-      if (prefix.exitCode !== 0) throw new Error(`git commit failed: ${redactLocalText(prefix.stderr, this.secretValues())}`);
-      const inFolder = prefix.stdout.trim() !== '';
-      const add = await this.runHardenedGit(safeCwd, inFolder ? ['add', '-A', '--', '.'] : ['add', '-A']);
+      const add = await this.runHardenedGit(safeCwd, ['add', '-A', '--', '.']);
       if (add.exitCode !== 0) throw new Error(`git add failed: ${redactLocalText(add.stderr, this.secretValues())}`);
-      // In a folder of a repository, commit that folder and leave what is staged elsewhere staged. A merge,
-      // cherry-pick or revert under way can only be committed as a whole.
-      if (inFolder && !(await this.isMergeUnderWay(safeCwd))) args.push('--only', '--', '.');
     }
-    const c = await this.runHardenedGit(safeCwd, args);
-    if (c.exitCode !== 0) throw new Error(`git commit failed: ${redactLocalText(c.stderr || c.stdout, this.secretValues())}`);
-    const rev = await this.runHardenedGit(safeCwd, ['rev-parse', 'HEAD']);
-    if (rev.exitCode !== 0 || rev.truncated) {
-      throw new Error(`git rev-parse HEAD failed: ${redactLocalText(rev.stderr || rev.stdout, this.secretValues())}`);
+    try {
+      const { sha } = await commitStaged(safeCwd, message, {
+        requireOsContainment: this.requireOsContainment,
+        useBubblewrap: this.useBubblewrap,
+      });
+      return { sha };
+    } catch (err) {
+      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), this.secretValues()));
     }
-    return { sha: rev.stdout.trim() };
   }
 
   async push(cwd: string, remote = 'origin', branch?: string): Promise<{ ok: true; output: string }> {

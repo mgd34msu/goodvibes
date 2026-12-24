@@ -2672,6 +2672,7 @@ export async function commitStaged(cwd: string, message: string, containment?: V
   }
   if (!res.ok) throw new Error(`git commit failed: ${res.stderr || res.stdout}`);
   const head = await git(cwd, ['rev-parse', 'HEAD'], c);
+  if (!head.ok) throw new Error(`git rev-parse HEAD failed: ${head.stderr || head.stdout}`);
   return { sha: head.stdout.trim(), summary: res.stdout.trim().split('\n')[0] ?? 'Committed' };
 }
 

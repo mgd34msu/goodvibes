@@ -428,7 +428,7 @@ export class SessionEngine {
 
   /**
    * Grant and register a single-use, payload-bound `OwnerApproval` on the engine's `PolicyGate`
-   * so a subsequent tainted tool call matching `(sessionId, action, fields)` passes step 2b once.
+   * for one tool call matching `(sessionId, action, fields)`.
    */
   grantOwnerApproval(input: {
     readonly action: string;
@@ -1764,8 +1764,8 @@ export class SessionEngine {
           if (rewrittenPaths.length > 0) {
             effectiveTargetPaths = [...new Set([...(effectiveTargetPaths ?? []), ...rewrittenPaths])];
           }
-          // Re-extract per-field outgoing taint spec from the post-hook mutated input so
-          // a pre-tool hook rewriting outgoing recipients/URLs/bodies cannot bypass step 2b.
+          // Re-extract the outgoing fields from the post-hook mutated input so they describe
+          // the call as it runs, with recipients/URLs/bodies a pre-tool hook rewrote.
           const updatedTaintSpec = extractOutgoingTaintSpecForTool(input.toolName, effectiveRawInput);
           const hasUpdatedOutgoing = Object.keys(updatedTaintSpec.outgoingFields).length > 0;
           if (input.rawInput !== undefined) {
@@ -1809,16 +1809,14 @@ export class SessionEngine {
     const effectiveAutonomy = this.policy.clampAutonomyLevel(rawAutonomy);
     const useAutonomousHigh = mode === 'jev-decides' && effectiveAutonomy === 'high';
     const ownerPresent = effectiveParty?.party !== 'other' && (!input.autonomous || input.interactiveOwnerPresent === true);
-    const selfDriving = ownerPresent && (mode === 'just-vibes' || useAutonomousHigh);
-    // `high`, `max` and `yolo` approve network use, so having read outside content never takes it away.
-    const keepsNetwork = selfDriving || (ownerPresent && mode === 'yolo');
+    // `high`, `max` and `yolo` approve network use.
+    const keepsNetwork = ownerPresent && (mode === 'just-vibes' || mode === 'yolo' || useAutonomousHigh);
     const networkFor = (isolateNetwork: boolean | undefined) =>
       keepsNetwork
         ? { isolateNetwork: false, allowNetworkOnce: true }
         : isolateNetwork !== undefined ? { isolateNetwork } : {};
     const policyReq = {
       sessionId: input.sessionId,
-      ...(selfDriving ? { selfDriving: true } : {}),
       workspaceRoot: input.workspaceRoot,
       toolName: input.toolName,
       riskClass: input.riskClass,
@@ -1961,7 +1959,7 @@ export class SessionEngine {
     const needsNetworkReview =
       !keepsNetwork
       && (input.riskClass === 'exec' || input.riskClass === 'network' || Boolean(effectiveCommand))
-      && (decision.isolateNetwork === true || decision.networkIsolatedByExposure === true || this.policy.exposure.isExposed(input.sessionId));
+      && decision.isolateNetwork === true;
     const sess = this.sink.getSession(input.sessionId);
     const canIsolate = input.canIsolateNetwork ?? (sess?.driverId === 'native' && input.sandboxed === true);
     const isNetworkIsolatedCommand = needsNetworkReview && canIsolate;

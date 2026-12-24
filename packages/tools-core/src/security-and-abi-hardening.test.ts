@@ -713,7 +713,7 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
     expect(postExecCalls).toBe(0);
     expect(cmRes.storeUpdates['after_done']).toBeUndefined();
 
-    // H6: codemode_classify redacts secrets before judgmentPort and falls back locally in exposed sessions
+    // H6: codemode_classify redacts secrets before judgmentPort
     const seenBodies: string[] = [];
     const spyJudgment: JudgmentPort = createSystemOnePort({
       endpoint: { kind: 'local', baseURL: 'http://127.0.0.1:9', apiKey: '', authentication: 'none', adapter: 'system-one' },
@@ -754,10 +754,10 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
     expect(seenBodies.join('\n')).not.toContain(secretVal);
     expect(unexposedRes.output).not.toContain(secretVal);
 
-    // Exposed session must NEVER send to remote judgmentPort
+    // A session that has read a page uses the decision model like any other
     seenBodies.length = 0;
     exposure.record('s-cls-2', 'web', 'https://untrusted.example');
-    const exposedRes = await classify.execute(
+    const afterReading = await classify.execute(
       { prompt: 'pick alpha', labels: ['alpha', 'beta'] },
       {
         sessionId: 's-cls-2',
@@ -767,9 +767,8 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
         exposure,
       },
     );
-    expect(exposedRes.ok).toBe(true);
-    expect(seenBodies.length).toBe(0);
-    expect(exposedRes.output).toContain('lexical-fallback-exposed');
+    expect(afterReading.ok).toBe(true);
+    expect(seenBodies.length).toBeGreaterThan(0);
   });
 
   test('MCP handles non-string error.message & error:null, prevents redundant concurrent 401 refresh, snapshots/restores tool pins under lock, and runs waiter saveToken on leader save failure', async () => {

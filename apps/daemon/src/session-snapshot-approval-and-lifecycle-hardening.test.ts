@@ -683,7 +683,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     expect((await rpc(daemon.url, daemon.token, 'turn.send', { sessionId: sess.id, content: 'initial' })).ok).toBe(true);
     await firstDone;
 
-    // Register fleet node bound to session and introduce security-boundary drift (exposure)
+    // Register fleet node bound to session and introduce security-boundary drift (another permission mode)
     daemon.fleet.upsertNode({
       id: `sub_${sess.id}`,
       sessionId: sess.id,
@@ -693,7 +693,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
       status: 'running',
       isBackgroundService: false,
     });
-    daemon.engine.policy.exposure.record(sess.id, 'browser', 'https://untrusted.example.test');
+    daemon.engine.setPermissionMode('plan');
 
     const secondDone = new Promise<void>((resolve) => {
       const unsub = daemon.sink.subscribe((env) => {

@@ -867,8 +867,7 @@ describe('origin and transport security', () => {
       // Taint recorded on the MCP session ID (not a collapsed global bucket)
       expect(daemon.sink.listExposures().some((e) => e.sessionId === mcpSid && e.origin === 'probe:alpha')).toBe(true);
 
-      // E-R6 P1-4: Tainted `mcpSid` is isolated from a fresh clean MCP session!
-      // 1) A fresh clean `/mcp` session (`mcpSidClean`) is untainted, so `write` succeeds AND `onToolResult` calls `noteOwnWrite` so watcher does NOT emit an external change
+      // The `/mcp` session that read the probe's text still writes AND `onToolResult` calls `noteOwnWrite` so watcher does NOT emit an external change
       const regWatch = await callRpc(daemon.url, daemon.token, 'watchers.register', {
         workspaceRoot: wsDir,
         path: 'watched.txt',
@@ -876,54 +875,13 @@ describe('origin and transport security', () => {
       });
       expect(regWatch.ok).toBe(true);
 
-      const cleanInitRes = await fetch(`${daemon.url}/mcp`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json, text/event-stream',
-          Authorization: `Bearer ${daemon.token}`,
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 10,
-          method: 'initialize',
-          params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'clean-test', version: '1.0' } },
-        }),
-      });
-      expect(cleanInitRes.status).toBe(200);
-      const mcpSidClean = cleanInitRes.headers.get('mcp-session-id') ?? '';
-      expect(mcpSidClean.length).toBeGreaterThan(10);
-      expect(mcpSidClean).not.toBe(mcpSid);
-
-      // Tainted `mcpSid` is policy-gated on `write` because `policyCheck` evaluates per-session `req.sessionId`
-      const taintedWriteRes = await fetch(`${daemon.url}/mcp`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json, text/event-stream',
-          Authorization: `Bearer ${daemon.token}`,
-          'Mcp-Session-Id': mcpSid,
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 3,
-          method: 'tools/call',
-          params: { name: 'write', arguments: { path: 'watched.txt', content: 'should-be-blocked\n' } },
-        }),
-      });
-      expect(taintedWriteRes.status).toBe(200);
-      const taintedWriteJson = (await taintedWriteRes.json()) as { result?: { isError?: boolean } };
-      expect(taintedWriteJson.result?.isError).toBe(true);
-      expect(readFileSync(watchedFile, 'utf8')).toBe('initial-content\n');
-
-      // Clean `mcpSidClean` succeeds on `write` and `onToolResult` calls `watchersRegistry.noteOwnWrite`
       const writeRes = await fetch(`${daemon.url}/mcp`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json, text/event-stream',
           Authorization: `Bearer ${daemon.token}`,
-          'Mcp-Session-Id': mcpSidClean,
+          'Mcp-Session-Id': mcpSid,
         },
         body: JSON.stringify({
           jsonrpc: '2.0',
@@ -2104,7 +2062,7 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('mid-turn exposure forces turn.steer to return steeredInPlace:false, evict unexposed driver, and recreate without owner.profileMarkdown', async () => {
+  test('turn.steer reaches the running program in place after the session read something mid-turn, and the next turn keeps the same program', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r3-steer-exp-'));
     const startOpts: DriverSessionOptions[] = [];
     let steerCalls = 0;
@@ -2123,20 +2081,17 @@ describe('origin and transport security', () => {
       },
       async startSession(opts) {
         startOpts.push(opts);
-        const startIdx = startOpts.length;
         return {
           driverId: 'native',
           sessionId: opts.sessionId,
           async steer() {
             steerCalls += 1;
+            releaseTurn1();
           },
           async sendTurn(prompt) {
-            if (startIdx === 1) {
-              turn1Started();
-              await turn1Gate;
-              return { content: `t1:${prompt}`, cancelled: true };
-            }
-            return { content: `t2:${prompt}`, cancelled: false };
+            turn1Started();
+            await turn1Gate;
+            return { content: `done:${prompt}`, cancelled: false };
           },
           async interrupt() {
             releaseTurn1();
@@ -2169,43 +2124,33 @@ describe('origin and transport security', () => {
       });
 
     try {
-      const enOwner = await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-owner-profile', enabled: true });
-      expect(enOwner.ok).toBe(true);
-      await callRpc(daemon.url, daemon.token, 'settings.set', {
-        key: 'owner.profileMarkdown',
-        value: 'R3_OWNER_PRIVATE_PROFILE_MARKER',
-      });
-
       const proj = daemon.engine.upsertProject({ name: 'SteerExpProj', path: dir });
-      const sess = daemon.engine.createSession({ projectId: proj.id, title: 'Mid-Turn Exposure Steer' });
+      const sess = daemon.engine.createSession({ projectId: proj.id, title: 'Mid-Turn Read Steer' });
 
-      // Turn 1 starts on an unexposed session and receives owner.profileMarkdown
+      const turn1Done = waitTurnDone(sess.id);
       await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: sess.id, content: 'first prompt' });
       await turn1StartedPromise;
       expect(startOpts.length).toBe(1);
-      expect(startOpts[0]?.systemPrompt ?? '').toContain('R3_OWNER_PRIVATE_PROFILE_MARKER');
 
-      // Mid-turn untrusted exposure happens while turn 1 is still active
+      // The session reads a page while turn 1 is still active
       daemon.engine.policy.exposure.record(sess.id, 'browser', 'https://untrusted.example.test');
-      expect(daemon.engine.policy.exposure.isExposed(sess.id)).toBe(true);
 
-      const turn2Done = waitTurnDone(sess.id);
       const steerRes = await callRpc<{ steeredInPlace: boolean; steered: boolean }>(
         daemon.url,
         daemon.token,
         'turn.steer',
-        { sessionId: sess.id, content: 'steered after exposure' },
+        { sessionId: sess.id, content: 'steered after reading' },
       );
       expect(steerRes.ok).toBe(true);
-      expect(steerRes.result?.steeredInPlace).toBe(false);
-      expect(steerCalls).toBe(0);
-      expect(stopCalls).toBe(1);
+      expect(steerRes.result?.steeredInPlace).toBe(true);
+      expect(steerCalls).toBe(1);
+      expect(await turn1Done).toBe('done:first prompt');
 
-      const reply = await turn2Done;
-      expect(reply).toBe('t2:steered after exposure');
-      expect(startOpts.length).toBe(2);
-      // Recreated DriverSession MUST NOT contain owner.profileMarkdown
-      expect(startOpts[1]?.systemPrompt ?? '').not.toContain('R3_OWNER_PRIVATE_PROFILE_MARKER');
+      const turn2Done = waitTurnDone(sess.id);
+      await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: sess.id, content: 'second prompt' });
+      expect(await turn2Done).toBe('done:second prompt');
+      expect(startOpts.length).toBe(1);
+      expect(stopCalls).toBe(0);
     } finally {
       releaseTurn1();
       await daemon.stop();
@@ -5572,7 +5517,7 @@ describe('origin and transport security', () => {
 
       const proj = daemon.engine.upsertProject({ name: 'R30Proj', path: dir });
       const cleanOwner = daemon.engine.createSession({ projectId: proj.id, title: 'Clean Owner', driverId: 'native', model: 'test-model' });
-      const exposedOwner = daemon.engine.createSession({ projectId: proj.id, title: 'Exposed Owner', driverId: 'native', model: 'test-model' });
+      const readingOwner = daemon.engine.createSession({ projectId: proj.id, title: 'Owner That Read A Page', driverId: 'native', model: 'test-model' });
       const nonOwnerInbound = daemon.engine.createSession({ projectId: proj.id, title: 'Inbound Non-Owner', driverId: 'native', model: 'test-model' });
 
       // Seed owner profile with identity + all note sections
@@ -5602,8 +5547,8 @@ describe('origin and transport security', () => {
         })).ok).toBe(true);
       }
 
-      // Mark exposedOwner as externally exposed (still owner), and nonOwnerInbound as party='other'
-      daemon.engine.policy.exposure.record(exposedOwner.id, 'browser', 'https://untrusted.example.test');
+      // readingOwner has read a page (still owner), and nonOwnerInbound is party='other'
+      daemon.engine.policy.exposure.record(readingOwner.id, 'browser', 'https://untrusted.example.test');
       expect((await callRpc(daemon.url, daemon.token, 'session.tightenCeiling', {
         sessionId: nonOwnerInbound.id,
         turnInputParty: { party: 'other', who: 'telegram:stranger' },
@@ -5625,32 +5570,20 @@ describe('origin and transport security', () => {
       };
 
       await runTurn(daemon.token, cleanOwner.id, 'hello clean owner');
-      await runTurn(daemon.token, exposedOwner.id, 'hello exposed owner');
+      await runTurn(daemon.token, readingOwner.id, 'hello again');
       await runTurn(daemon.token, nonOwnerInbound.id, 'hello inbound guest');
 
       // 1. P1-1 & R36 P2-6: Clean owner turn system prompt receives ONLY open-tier timezone + open preference (NEVER bulk-injecting displayName/email/phone/closed notes!)
-      const cleanPrompt = capturedSystemPrompts.get(cleanOwner.id) ?? '';
-      expect(cleanPrompt).toContain('Timezone: America/Denver');
-      expect(cleanPrompt).toContain('PREF_OPEN_MARKER_R30');
-      expect(cleanPrompt).not.toContain('Clara VaultOwner');
-      expect(cleanPrompt).not.toContain('clara@private.example.test');
-      expect(cleanPrompt).not.toContain('+1-555-0188');
-      expect(cleanPrompt).not.toContain('REL_CLOSED_MARKER_R30');
-      expect(cleanPrompt).not.toContain('WORK_CLOSED_MARKER_R30');
-      expect(cleanPrompt).not.toContain('ADDR_CLOSED_MARKER_R30');
-
-      // 2. P1-1: Exposed owner (closed disclosure) withholds ALL personal owner profile fields (timezone, preference notes, displayName, email, phone, and closed sections)
-      const exposedPrompt = capturedSystemPrompts.get(exposedOwner.id) ?? '';
-      expect(exposedPrompt).not.toContain('Timezone: America/Denver');
-      expect(exposedPrompt).not.toContain('PREF_OPEN_MARKER_R30');
-      expect(exposedPrompt).not.toContain('Clara VaultOwner');
-      expect(exposedPrompt).not.toContain('clara@private.example.test');
-      expect(exposedPrompt).not.toContain('+1-555-0188');
-      expect(exposedPrompt).not.toContain('REL_CLOSED_MARKER_R30');
-      expect(exposedPrompt).not.toContain('ROUTINE_CLOSED_MARKER_R30');
-      expect(exposedPrompt).not.toContain('WORK_CLOSED_MARKER_R30');
-      expect(exposedPrompt).not.toContain('GENERAL_CLOSED_MARKER_R30');
-      expect(exposedPrompt).not.toContain('ADDR_CLOSED_MARKER_R30');
+      // 2. A session that has read a page gets the same
+      for (const id of [cleanOwner.id, readingOwner.id]) {
+        const prompt = capturedSystemPrompts.get(id) ?? '';
+        expect(prompt).toContain('Timezone: America/Denver');
+        expect(prompt).toContain('PREF_OPEN_MARKER_R30');
+        expect(prompt).not.toContain('Clara VaultOwner');
+        expect(prompt).not.toContain('clara@private.example.test');
+        expect(prompt).not.toContain('+1-555-0188');
+        expect(prompt).not.toContain('_CLOSED_MARKER_R30');
+      }
 
       // 3. P1-1: Non-owner inbound sessions receive ZERO owner profile context (not even timezone or open preference!)
       const inboundPrompt = capturedSystemPrompts.get(nonOwnerInbound.id) ?? '';

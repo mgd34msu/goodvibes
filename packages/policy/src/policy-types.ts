@@ -33,11 +33,9 @@ export interface PolicyRequest {
   readonly goodvibesHomes?: readonly string[] | undefined;
   readonly sandboxed?: boolean | undefined;
   readonly mode: PermissionMode;
-  /** True for a session turn at `high` or `max` autonomy with the owner present; see `sendsOutward`. */
-  readonly selfDriving?: boolean | undefined;
   readonly battery?: PolicyBatteryKind | undefined;
   readonly signal?: AbortSignal | undefined;
-  /** Outgoing payload fields for per-field semantic content-taint checking when a session is exposed. */
+  /** Outgoing payload fields, which a single-use owner approval is bound to. */
   readonly outgoingFields?: Readonly<Record<string, string | undefined>> | undefined;
   /** Field names checked first by exact recipient/URL containment (e.g. `to`, `cc`, `bcc`, `url`). */
   readonly exactMatchFields?: readonly string[] | undefined;
@@ -80,7 +78,6 @@ export type PolicyDecision =
       readonly fallbackAutonomyLevel?: 'low' | undefined;
       readonly modelUnavailableReason?: string | undefined;
       readonly isolateNetwork?: boolean | undefined;
-      readonly networkIsolatedByExposure?: boolean | undefined;
       readonly detectedDestinations?: readonly string[] | undefined;
     };
 

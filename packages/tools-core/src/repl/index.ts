@@ -927,7 +927,7 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
       limit: z.number().int().nonnegative().optional().describe('History page size (default 20)'),
       bindings: z.record(z.unknown()).optional().describe('Plain JSON object of named bindings injected into the eval'),
       requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
-      isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox (default true for exposed sessions)'),
+      isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox'),
     }),
     describeActivity(input) {
       if (input.mode === 'history') return { label: 'Reading REPL history' };

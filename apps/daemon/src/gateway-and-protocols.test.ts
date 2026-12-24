@@ -643,7 +643,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(remCred.body.ok).toBe(true);
     expect(remCred.body.result?.removed).toBe(true);
 
-    // 3. turn.steer eviction rules on BOTH opencode & acp (non-owner/exposed/ceiling-changed sessions evict instead of steering in-place!)
+    // 3. turn.steer eviction rules on BOTH opencode & acp (non-owner/ceiling-changed sessions evict instead of steering in-place!)
     const proj = daemon.engine.upsertProject({ name: 'SteerProj', path: wsDir });
     const ocSess = daemon.engine.createSession({ projectId: proj.id, title: 'OpenCode Steer', driverId: 'opencode' });
     const ocSend = await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: ocSess.id, content: 'long-opencode-turn' });
@@ -1600,51 +1600,9 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(decodedBlob).not.toContain(vaultSecret);
     expect(daemon.sink.listExposures().some((e) => e.sessionId === sess.id && e.origin === 'mcp:res-gw:mcp://res-gw/blob-secret')).toBe(true);
 
-    // Prove the decoded blob text entered policy.taintLedger end-to-end in just-vibes mode:
-    // 1. Clean exact-match owner recipient succeeds (proving `allExposuresCovered === true` for the blob exposure!)
-    const cleanGate = await daemon.engine.gateToolAction({
-      sessionId: sess.id,
-      turnId: 't-blob-clean',
-      callId: 'c-blob-clean',
-      workspaceRoot: wsDir,
-      toolName: 'email_send',
-      riskClass: 'network',
-      summary: 'send clean message to owner',
-      outgoingFields: { to: 'owner@example.com' },
-      exactMatchFields: ['to'],
-      ownerAddresses: ['owner@example.com'],
-      stripQuotedFields: [],
-    });
-    expect(cleanGate.allowed).toBe(true);
-
-    // 2. Outgoing email_send targeting the address decoded from the base64 blob MUST trigger exact-value content-taint approval!
-    const taintApproval = waitForEvent(daemon, (e) => e.sessionId === sess.id && e.event.type === 'approval.requested');
-    const taintGatePromise = daemon.engine.gateToolAction({
-      sessionId: sess.id,
-      turnId: 't-blob-taint',
-      callId: 'c-blob-taint',
-      workspaceRoot: wsDir,
-      toolName: 'email_send',
-      riskClass: 'network',
-      summary: 'send untrusted blob content',
-      outgoingFields: { to: taintEmail },
-      exactMatchFields: ['to'],
-      ownerAddresses: ['owner@example.com'],
-      stripQuotedFields: [],
-    });
-    const taintEv = await taintApproval;
-    expect(taintEv.event.type).toBe('approval.requested');
-    if (taintEv.event.type === 'approval.requested') {
-      const reasonText = `${taintEv.event.approval.decisionReason ?? ''} ${taintEv.event.approval.detail ?? ''} ${taintEv.event.approval.summary}`;
-      expect(reasonText).toMatch(/taint|untrusted|derived|attacker-blob-exfil/i);
-      await callRpc(daemon.url, daemon.token, 'approval.resolve', {
-        approvalId: taintEv.event.approval.id,
-        sessionId: sess.id,
-        approved: false,
-        reason: 'taint-confirmed',
-      });
-    }
-    expect((await taintGatePromise).allowed).toBe(false);
+    const keptTexts = daemon.engine.policy.taintLedger.getSources(sess.id).map((s) => s.text).join('\n');
+    expect(keptTexts).toContain(taintSentinel);
+    expect(keptTexts).not.toContain(vaultSecret);
 
     // 2. Oversized blob (> 2 MiB) returns JSON-RPC error instead of crashing
     const hugeBlobResp = await fetch(gwSpec!.url!, {

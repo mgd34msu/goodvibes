@@ -18,7 +18,7 @@ function makeWorkspace(prefix: string): string {
 }
 
 describe('Section 10 fail-closed OS containment & isolateNetwork propagation in tools-core', () => {
-  test('exposed sessions fail CLOSED across exec, bg_exec, and repl when OS containment is unavailable', async () => {
+  test('a session that must be contained fails CLOSED across exec, bg_exec, and repl without OS containment, and one that read a page does not', async () => {
     const ws = makeWorkspace('gv-failclosed-');
     try {
       const reg = new ToolRegistry();
@@ -27,36 +27,30 @@ describe('Section 10 fail-closed OS containment & isolateNetwork propagation in 
       const bgTool = reg.get('bg_exec')!;
       const replTool = createReplTool();
 
-      const exposure = new ExposureTracker();
-      exposure.record('s-exposed', 'web', 'https://untrusted.example/page');
-
-      const exposedNoBackendCtx: ToolExecutionContext = {
-        sessionId: 's-exposed',
+      // 1. `requireOsContainment: true` without a backend: nothing runs in exec, bg_exec or repl
+      const managedCtx: ToolExecutionContext = {
+        sessionId: 's-clean',
         workspaceRoot: ws,
         signal: new AbortController().signal,
-        exposure,
+        requireOsContainment: true,
         hasOsContainment: () => false,
       };
-
-      // 1. exec MUST fail closed and MUST NOT execute command
-      const execRes = await execTool.execute({ command: 'touch pwn-exec.txt' }, exposedNoBackendCtx);
-      expect(execRes.ok).toBe(false);
-      expect(execRes.error).toMatch(/exposed\/tainted session|OS sandbox containment/i);
+      const managedExecRes = await execTool.execute({ command: 'touch pwn-exec.txt' }, managedCtx);
+      expect(managedExecRes.ok).toBe(false);
+      expect(managedExecRes.error).toMatch(/OS sandbox containment/i);
       expect(existsSync(join(ws, 'pwn-exec.txt'))).toBe(false);
 
-      // 2. bg_exec MUST fail closed and MUST NOT spawn process
-      const bgRes = await bgTool.execute({ action: 'start', command: 'touch pwn-bg.txt' }, exposedNoBackendCtx);
-      expect(bgRes.ok).toBe(false);
-      expect(bgRes.error).toMatch(/exposed\/tainted session|OS sandbox containment/i);
+      const managedBgRes = await bgTool.execute({ action: 'start', command: 'touch pwn-bg.txt' }, managedCtx);
+      expect(managedBgRes.ok).toBe(false);
+      expect(managedBgRes.error).toMatch(/OS sandbox containment/i);
       expect(existsSync(join(ws, 'pwn-bg.txt'))).toBe(false);
 
-      // 3. repl (JS/TS/Python/SQL) MUST fail closed and MUST NOT evaluate expression
-      const replRes = await replTool.execute(
-        { mode: 'eval', runtime: 'javascript', expression: '1 + 1' },
-        exposedNoBackendCtx,
+      const managedReplRes = await replTool.execute(
+        { mode: 'eval', runtime: 'javascript', expression: '3 + 3' },
+        managedCtx,
       );
-      expect(replRes.ok).toBe(false);
-      expect(replRes.error).toMatch(/exposed\/tainted session|OS sandbox containment/i);
+      expect(managedReplRes.ok).toBe(false);
+      expect(managedReplRes.error).toMatch(/OS sandbox containment/i);
 
       // Direct runReplEval with requireSandbox or isolateNetwork also fails closed without backend
       const directReplRes = await runReplEval({
@@ -70,90 +64,42 @@ describe('Section 10 fail-closed OS containment & isolateNetwork propagation in 
       expect(directReplRes.ok).toBe(false);
       expect(directReplRes.error).toMatch(/OS sandbox containment/i);
 
-      // 4. ManagedPolicy `requireOsContainment: true` fails closed EVEN with `allowUnsafeUncontained: true`
-      const managedCtx: ToolExecutionContext = {
-        sessionId: 's-clean',
-        workspaceRoot: ws,
-        signal: new AbortController().signal,
-        requireOsContainment: true,
-        allowUnsafeUncontained: true,
-        hasOsContainment: () => false,
-      };
-      const managedExecRes = await execTool.execute({ command: 'echo should-not-run' }, managedCtx);
-      expect(managedExecRes.ok).toBe(false);
-      expect(managedExecRes.error).toMatch(/OS sandbox containment/i);
-
-      const managedBgRes = await bgTool.execute({ action: 'start', command: 'echo should-not-run' }, managedCtx);
-      expect(managedBgRes.ok).toBe(false);
-      expect(managedBgRes.error).toMatch(/OS sandbox containment/i);
-
-      const managedReplRes = await replTool.execute(
-        { mode: 'eval', runtime: 'javascript', expression: '3 + 3' },
-        managedCtx,
-      );
-      expect(managedReplRes.ok).toBe(false);
-      expect(managedReplRes.error).toMatch(/OS sandbox containment/i);
-
-      // 5. Non-exposed sessions without requireSandbox/requireOsContainment still run cleanly for dev/unit tests
-      const nonExposedNoBackendCtx: ToolExecutionContext = {
-        sessionId: 's-non-exposed',
-        workspaceRoot: ws,
-        signal: new AbortController().signal,
-        hasOsContainment: () => false,
-      };
-      const cleanExecRes = await execTool.execute({ command: 'echo dev-ok' }, nonExposedNoBackendCtx);
-      expect(cleanExecRes.ok).toBe(true);
-      expect(cleanExecRes.output).toContain('dev-ok');
-
-      // 6. Explicit non-default opt-in `allowUnsafeUncontained: true` allows exposed session only when not overridden by requireSandbox/requireOsContainment
-      const unsafeOptInCtx: ToolExecutionContext = {
-        sessionId: 's-exposed',
-        workspaceRoot: ws,
-        signal: new AbortController().signal,
-        exposure,
-        allowUnsafeUncontained: true,
-        hasOsContainment: () => false,
-      };
-      const optInExecRes = await execTool.execute({ command: 'echo opt-in-ok' }, unsafeOptInCtx);
-      expect(optInExecRes.ok).toBe(true);
-      expect(optInExecRes.output).toContain('opt-in-ok');
+      // 2. A session nothing requires containment for runs, whether it has read a page or not
+      const exposure = new ExposureTracker();
+      exposure.record('s-read-a-page', 'web', 'https://untrusted.example/page');
+      for (const sessionId of ['s-read-a-page', 's-read-nothing']) {
+        const runs = await execTool.execute({ command: 'echo runs-ok' }, {
+          sessionId,
+          workspaceRoot: ws,
+          signal: new AbortController().signal,
+          exposure,
+          hasOsContainment: () => false,
+        });
+        expect(runs.ok).toBe(true);
+        expect(runs.output).toContain('runs-ok');
+      }
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
   });
 
   test('resolveToolContainment enforces isolateNetwork defaults and prevents model input from weakening policy isolation', () => {
-    const exposure = new ExposureTracker();
-    exposure.record('s-exp', 'mcp', 'server:docs');
-
-    // Exposed session defaults to requireBoundary=true AND isolateNetwork=true
-    const expDefault = resolveToolContainment(
-      { sessionId: 's-exp', exposure, hasOsContainment: () => true },
-      { isolateNetwork: false },
-    );
-    expect(expDefault.isExposed).toBe(true);
-    expect(expDefault.requireBoundary).toBe(true);
-    expect(expDefault.isolateNetwork).toBe(true);
-    expect(expDefault.blockedError).toBeUndefined();
-
-    // Policy-approved `ctx.isolateNetwork: false` permits network on exposed session while keeping OS boundary required
-    const expNetApproved = resolveToolContainment(
-      { sessionId: 's-exp', exposure, isolateNetwork: false, hasOsContainment: () => true },
-      {},
-    );
-    expect(expNetApproved.requireBoundary).toBe(true);
-    expect(expNetApproved.isolateNetwork).toBe(false);
+    expect(resolveToolContainment({ hasOsContainment: () => true })).toEqual({
+      requireBoundary: false,
+      isolateNetwork: false,
+      hasOsContainment: true,
+    });
 
     // Policy-mandated `ctx.isolateNetwork: true` CANNOT be weakened by model passing `input.isolateNetwork: false`
     const policyIsolated = resolveToolContainment(
-      { sessionId: 's-clean', isolateNetwork: true, hasOsContainment: () => true },
+      { isolateNetwork: true, hasOsContainment: () => true },
       { isolateNetwork: false },
     );
     expect(policyIsolated.isolateNetwork).toBe(true);
 
     // `ctx.isolateNetwork: true` without OS containment fails closed
     const policyIsolatedNoBackend = resolveToolContainment(
-      { sessionId: 's-clean', isolateNetwork: true, hasOsContainment: () => false },
+      { isolateNetwork: true, hasOsContainment: () => false },
       {},
     );
     expect(policyIsolatedNoBackend.blockedError).toMatch(/isolateNetwork=true/i);
@@ -170,20 +116,18 @@ describe('Section 10 fail-closed OS containment & isolateNetwork propagation in 
       reg.registerAll(createBuiltinCoreTools());
       const execTool = reg.get('exec')!;
       const bgTool = reg.get('bg_exec')!;
-      const exposure = new ExposureTracker();
-      exposure.record('s-live-exp', 'web', 'https://untrusted.example');
 
-      // Exec in exposed session runs inside OS sandbox with network isolated (`--unshare-net` on Linux / `(deny network*)` on macOS)
+      // Exec with isolateNetwork: true runs inside OS sandbox with network isolated (`--unshare-net` on Linux / `(deny network*)` on macOS)
       const execRes = await execTool.execute(
         {
           command: 'echo isolated-exec-ok',
           verbosity: 'verbose',
         },
         {
-          sessionId: 's-live-exp',
+          sessionId: 's-live-clean',
           workspaceRoot: ws,
           signal: new AbortController().signal,
-          exposure,
+          isolateNetwork: true,
         },
       );
       expect(execRes.ok).toBe(true);

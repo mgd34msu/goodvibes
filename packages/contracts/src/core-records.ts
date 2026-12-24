@@ -68,7 +68,7 @@ export const AUTONOMY_LEVEL_SPECS: readonly AutonomyLevelSpec[] = Object.freeze(
     shortLabel: 'Med',
     permissionMode: 'jev-decides',
     hitlProfile: 'assisted',
-    description: 'Guided HITL — System One auto-approves safe workspace work and asks on outward/ambiguous/tainted actions.',
+    description: 'Guided HITL — System One auto-approves safe workspace work and asks on outward/ambiguous actions.',
   },
   {
     level: 'high',
@@ -86,7 +86,7 @@ export const AUTONOMY_LEVEL_SPECS: readonly AutonomyLevelSpec[] = Object.freeze(
     shortLabel: 'Max',
     permissionMode: 'just-vibes',
     hitlProfile: 'autonomous',
-    description: 'Maximum workspace velocity — auto-approves workspace writes/exec/network while still gating admin, tainted egress, and hard rails.',
+    description: 'Maximum workspace velocity — auto-approves workspace writes/exec/network while still gating admin and hard rails.',
   },
   {
     level: 'yolo',

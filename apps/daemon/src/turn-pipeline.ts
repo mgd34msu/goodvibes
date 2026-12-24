@@ -1338,9 +1338,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ].join('\n'),
     ];
     const isNonOwner = Boolean(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other');
-    const isExposed = Boolean(sessionId && (exposure.isExposed(sessionId) || isNonOwner));
+    const disclosure = 'open';
     if (live.ownerProfileStore && !isNonOwner) {
-      const disclosure = isExposed ? 'closed' : 'open';
       // Never bulk-inject closed-tier identity/contact PII (displayName, email, phone) into turn system prompts.
       const ownerBlock = live.ownerProfileStore.buildOwnerContextBlock({
         disclosure,
@@ -1354,7 +1353,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (!isNonOwner) {
       const profileMd = sink.getSetting<string | null>('owner.profileMarkdown', null);
       if (profileMd && profileMd.trim()) {
-        const disclosure = isExposed ? 'closed' : 'open';
         let sanitizedProfileMd = '';
         if (live.ownerProfileStore) {
           sanitizedProfileMd = live.ownerProfileStore.sanitizeLegacyProfileMarkdownForSession(profileMd, sessionId, {
@@ -1554,9 +1552,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           }
         }
 
-        // Conversation-level untrusted exposure stays sticky while untrusted content remains
-        // in transcript (persisted across daemon restarts); owners explicitly clear via `exposure.clear`.
-
         // Automatic hidden-ref git checkpoint(s) anchored to this turn (atomic multi-repo group when >1 git repo attached)
         try {
           await daemon.execution?.createTurnCheckpoints({ sessionId: ctx.session.id, turnId: ctx.turnId, signal: ctx.signal });
@@ -1564,8 +1559,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           // Non-fatal if git repo is empty or unavailable
         }
 
-        // Run turn recall BEFORE evaluating overrides/exposure or starting the driver session so
-        // untrusted recalled items record taint & concurrent override narrowing is observed cleanly.
+        // Run turn recall BEFORE evaluating overrides or starting the driver session so
+        // concurrent override narrowing is observed cleanly.
         const turnRecallBlock = await buildTurnRecallBlock({
           sessionId: ctx.session.id,
           turnId: ctx.turnId,
@@ -1607,7 +1602,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ov?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
           );
           const nonOwner = ov?.turnInputParty?.party === 'other';
-          const exposed = exposure.isExposed(ctx.session.id) || nonOwner;
           const reasoning = (ov?.reasoningEffort as ReasoningEffort | undefined)
             ?? sink.getSetting<ReasoningEffort | undefined>('model.reasoningEffort', undefined);
           const rawDriverProfile = sink.getSetting<unknown>(`drivers.${driver.id}.profileId`, undefined);
@@ -1627,7 +1621,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const systemPrompt = [baseSystemPrompt, ov?.systemPrompt]
             .filter((s): s is string => Boolean(s && s.trim()))
             .join('\n\n') || undefined;
-          return { ov, effPermMode, nonOwner, exposed, reasoning, profileId, systemPrompt, acpAgentId: acpSel.acpAgentId, driverModel: acpSel.driverModel };
+          return { ov, effPermMode, nonOwner, reasoning, profileId, systemPrompt, acpAgentId: acpSel.acpAgentId, driverModel: acpSel.driverModel };
         };
         let liveSec = await readLiveSessionSecurity();
         let cached = activeDriverSessions.get(ctx.session.id);
@@ -1645,7 +1639,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             && (driver.id === 'native' || entry.mcpGeneration === live.mcpConfigGeneration)
             && entry.cwd === cwd
             && entry.profileId === sec.profileId
-            && !(!entry.exposed && sec.exposed)
             && entry.permissionMode === sec.effPermMode
             && !(!entry.isNonOwner && sec.nonOwner)
             && entry.systemPrompt === sec.systemPrompt
@@ -1781,7 +1774,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ov: attemptOv,
               effPermMode: attemptPermMode,
               nonOwner: attemptNonOwner,
-              exposed: attemptExposed,
               reasoning: attemptReasoning,
               profileId: attemptProfileId,
               systemPrompt: attemptSystemPrompt,
@@ -1870,7 +1862,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               const boundaryChanged =
                 latest.effPermMode !== attemptPermMode
                 || (!attemptNonOwner && latest.nonOwner)
-                || (!attemptExposed && latest.exposed)
                 || latest.profileId !== attemptProfileId
                 || latest.systemPrompt !== attemptSystemPrompt
                 || latest.reasoning !== attemptReasoning
@@ -1890,7 +1881,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ov: attemptOv,
                 effPermMode: attemptPermMode,
                 nonOwner: attemptNonOwner,
-                exposed: attemptExposed,
                 reasoning: attemptReasoning,
                 profileId: attemptProfileId,
                 systemPrompt: attemptSystemPrompt,
@@ -1915,7 +1905,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             cwd,
             reasoningEffort: liveSec.reasoning,
             systemPrompt: liveSec.systemPrompt,
-            exposed: liveSec.exposed,
             permissionMode: liveSec.effPermMode,
             isNonOwner: liveSec.nonOwner,
             mcpGeneration: startedMcpGeneration,

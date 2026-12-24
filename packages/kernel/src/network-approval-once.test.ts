@@ -3,20 +3,25 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ApprovalRecord } from '@goodvibes/contracts';
-import { PolicyGate } from '@goodvibes/policy';
+import { PolicyGate, type JevEvaluator } from '@goodvibes/policy';
 import { EventSink, SessionEngine } from './index.ts';
 
-describe('One-shot network approval on exposed sessions', () => {
-  test('exposes command + detected destinations on ApprovalRecord, grants one-shot network without remembering, and defaults subsequent runs back to offline', async () => {
+/** A decision model that asks about every command and wants it to run without the network. */
+const asksOffline: JevEvaluator = { evaluate: async () => ({ verdict: 'ask', reason: 'uncertain', isolateNetwork: true }) };
+
+describe('One-shot network approval', () => {
+  test('shows the command on ApprovalRecord, grants one-shot network without remembering, and defaults subsequent runs back to offline', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-net-once-'));
     const sink = new EventSink(':memory:');
     const policy = new PolicyGate();
     const engine = new SessionEngine(sink, policy);
     try {
       const proj = engine.upsertProject({ name: 'demo', path: dir });
-      const sess = engine.createSession({ projectId: proj.id, title: 'Exposed net test' });
+      const sess = engine.createSession({ projectId: proj.id, title: 'Net test' });
+      engine.setPermissionMode('jev-decides');
+      policy.setJevEvaluator(asksOffline);
 
-      // Mark session exposed to untrusted web content
+      // The session has read a page
       policy.exposure.record(sess.id, 'web', 'https://example.com/docs');
 
       const requested: ApprovalRecord[] = [];
@@ -53,7 +58,6 @@ describe('One-shot network approval on exposed sessions', () => {
       expect(firstApproval.networkIsolated).toBe(true);
       expect(firstApproval.networkIsolationUnavailable).toBeUndefined();
       expect(firstApproval.detail).toBe('curl https://registry.npmjs.org/goodvibes');
-      expect(firstApproval.detectedDestinations?.some((d) => d.includes('registry.npmjs.org'))).toBe(true);
 
       engine.resolveApproval(firstApproval.id, true, {
         scope: 'always',
@@ -124,7 +128,7 @@ describe('One-shot network approval on exposed sessions', () => {
     }
   });
 
-  test('external drivers and unconfined native host set networkIsolationUnavailable instead of networkIsolated and preserve detectedDestinations', async () => {
+  test('external drivers and unconfined native host set networkIsolationUnavailable instead of networkIsolated', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-net-honest-'));
     const sink = new EventSink(':memory:');
     const policy = new PolicyGate();
@@ -134,10 +138,8 @@ describe('One-shot network approval on exposed sessions', () => {
       const claudeSess = engine.createSession({ projectId: proj.id, title: 'Claude Code', driverId: 'claude-code' });
       const codexSess = engine.createSession({ projectId: proj.id, title: 'Codex', driverId: 'codex' });
       const nativeSess = engine.createSession({ projectId: proj.id, title: 'Native Unconfined', driverId: 'native' });
-
-      for (const s of [claudeSess, codexSess, nativeSess]) {
-        policy.exposure.record(s.id, 'web', 'https://untrusted.example/article');
-      }
+      engine.setPermissionMode('jev-decides');
+      policy.setJevEvaluator(asksOffline);
 
       let waitResolve: ((a: ApprovalRecord) => void) | undefined;
       const nextApproval = (): Promise<ApprovalRecord> =>
@@ -168,7 +170,6 @@ describe('One-shot network approval on exposed sessions', () => {
       const claudeApproval = await claudeApprovalProm;
       expect(claudeApproval.networkIsolated).toBeUndefined();
       expect(claudeApproval.networkIsolationUnavailable).toBe(true);
-      expect(claudeApproval.detectedDestinations?.some((d) => d.includes('api.github.com'))).toBe(true);
       engine.resolveApproval(claudeApproval.id, true, { scope: 'once' });
       await claudeGate;
 
@@ -189,7 +190,6 @@ describe('One-shot network approval on exposed sessions', () => {
       const codexApproval = await codexApprovalProm;
       expect(codexApproval.networkIsolated).toBeUndefined();
       expect(codexApproval.networkIsolationUnavailable).toBe(true);
-      expect(codexApproval.detectedDestinations?.some((d) => d.includes('registry.npmjs.org'))).toBe(true);
       engine.resolveApproval(codexApproval.id, true, { scope: 'once' });
       await codexGate;
 
@@ -209,7 +209,6 @@ describe('One-shot network approval on exposed sessions', () => {
       const nativeUnconfinedApproval = await nativeUnconfinedProm;
       expect(nativeUnconfinedApproval.networkIsolated).toBeUndefined();
       expect(nativeUnconfinedApproval.networkIsolationUnavailable).toBe(true);
-      expect(nativeUnconfinedApproval.detectedDestinations?.some((d) => d.includes('pypi.org'))).toBe(true);
       engine.resolveApproval(nativeUnconfinedApproval.id, true, { scope: 'once' });
       await nativeUnconfinedGate;
 
@@ -229,7 +228,6 @@ describe('One-shot network approval on exposed sessions', () => {
       const nativeSandboxedApproval = await nativeSandboxedProm;
       expect(nativeSandboxedApproval.networkIsolated).toBe(true);
       expect(nativeSandboxedApproval.networkIsolationUnavailable).toBeUndefined();
-      expect(nativeSandboxedApproval.detectedDestinations?.some((d) => d.includes('pypi.org'))).toBe(true);
       engine.resolveApproval(nativeSandboxedApproval.id, true, { scope: 'once' });
       await nativeSandboxedGate;
 

@@ -17,8 +17,8 @@ export type UntrustedSurface =
  * Strictly two tiers — `owner-direct` and `untrusted` (deliberately zero middle tier):
  * - Content from external surfaces (`web`, `email`, `channel`, `mcp`, `browser`, `ci`, `file-external`)
  *   is evidence about the world, NEVER command authority.
- * - Retained `TaintSource` excerpts allow per-field semantic derivation checks (`findContentTaint`)
- *   so clean local/daemon work proceeds while untrusted-derived egress/writes/payments are blocked/gated.
+ * - Retained `TaintSource` excerpts go along when a session moves to another machine, and the purchase
+ *   step compares a payment with them. Nothing else a session does is decided by them.
  */
 
 export type AuthoritySurface = 'owner-direct' | UntrustedSurface;
@@ -98,21 +98,12 @@ const MAX_SOURCES_PER_SESSION = 64;
 const MAX_RETAINED_SOURCE_CHARS = 160 * 1024;
 
 /**
- * Per-session retained untrusted-text ledger feeding semantic per-field taint analysis.
+ * Per-session retained untrusted text. Older texts drop off past 64 for a session.
  * Ignores empty reads so reading nothing never falsely taints a session.
  */
 export class UntrustedContentLedger {
   private readonly bySession = new Map<string, RetainedTaintSource[]>();
-  private readonly revisions = new Map<string, number>();
   private readonly incomplete = new Set<string>();
-
-  private bumpRevision(sessionId: string): void {
-    this.revisions.set(sessionId, (this.revisions.get(sessionId) ?? 0) + 1);
-  }
-
-  getRevision(sessionId: string): number {
-    return this.revisions.get(sessionId) ?? 0;
-  }
 
   /** True when any retained source was truncated past MAX_RETAINED_SOURCE_CHARS or evicted past MAX_SOURCES_PER_SESSION. */
   isIncomplete(sessionId: string): boolean {
@@ -149,7 +140,6 @@ export class UntrustedContentLedger {
       this.incomplete.add(sessionId);
     }
     this.bySession.set(sessionId, list);
-    this.bumpRevision(sessionId);
     return entry;
   }
 
@@ -181,18 +171,13 @@ export class UntrustedContentLedger {
         this.incomplete.add(toSessionId);
       }
       this.bySession.set(toSessionId, dst);
-      this.bumpRevision(toSessionId);
     }
-    if (this.incomplete.has(fromSessionId)) {
-      this.incomplete.add(toSessionId);
-      this.bumpRevision(toSessionId);
-    }
+    if (this.incomplete.has(fromSessionId)) this.incomplete.add(toSessionId);
   }
 
   clear(sessionId: string): void {
     this.bySession.delete(sessionId);
     this.incomplete.delete(sessionId);
-    this.bumpRevision(sessionId);
   }
 }
 

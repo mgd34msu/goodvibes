@@ -20,6 +20,8 @@ test('text that only mentions a dangerous command or path is not taken for one, 
     'echo "never run rm -rf / here"',
     'git push origin "$(git branch --show-current)"',
     'cp a.ts "$(pwd)/out/"',
+    "git ls-files '*.ts' | xargs wc -l",
+    'for f in src/*.ts; do head -1 "$f"; done',
   ]) {
     expect(await decideAtMedium(command)).toBe(`allow: ${command}`);
   }
@@ -42,6 +44,8 @@ test('text that only mentions a dangerous command or path is not taken for one, 
     'grep -f ~/.goodvibes/v4/daemon.json notes.md',
     'D=$HOME/.goodvibes; cat $D/v4/daemon.json',
     'git push --force origin "$(git branch --show-current)"',
+    'find ~/.goodvibes -type f | xargs cat',
+    'for f in notes.md .env; do cat "$f"; done',
   ]) {
     expect(await decideAtMedium(command)).toBe(`ask: ${command}`);
   }

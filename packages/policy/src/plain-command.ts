@@ -8,9 +8,10 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { resolveCandidateWorkingDirs } from './command-expansion.ts';
+import { pathMatchesSensitivePattern, resolveCandidateWorkingDirs } from './command-expansion.ts';
 import type { PolicyRequest } from './policy-types.ts';
 import { extractCommandCandidatesFromRawInput } from './product-reach-paths.ts';
+import { pathRunsByItself } from './run-by-itself.ts';
 import { findDollarParenClose } from './shell-ast/delimiters.ts';
 import { parseCommandASTBounded, type CommandNode, type ShellNode } from './shell-ast/parser.ts';
 import { parseShellWord, type ShellWord } from './shell-ast/word-parser.ts';
@@ -26,6 +27,8 @@ interface Reading {
   /** Commands that ran inside a text that was set aside. They are read on their own. */
   readonly inner: string[];
   values: Map<string, string>;
+  /** Variables of a loop, which stand for a name and never for a program. */
+  readonly loopNames: Set<string>;
   cwd: string | undefined;
   /** The command changes what its own words mean, so nothing in it is replaced. */
   asWritten: boolean;
@@ -68,6 +71,7 @@ function readText(command: string, cwd: string | undefined, values: ReadonlyMap<
     bodies: [],
     inner: [],
     values: new Map([...values].filter(([name]) => timesNamed(name, words) === 0)),
+    loopNames: new Set(),
     cwd: timesNamed('PWD', words) === 0 ? cwd : undefined,
     asWritten: false,
   };
@@ -128,12 +132,21 @@ function readNode(node: ShellNode, r: Reading, piped: boolean): void {
     }
     r.values = certain;
   } else if (node.kind === 'pipeline') {
-    node.commands.forEach((part, i) => scoped(r, () => readNode(part, r, piped || i < node.commands.length - 1)));
+    node.commands.forEach((part, i) => scoped(r, () => {
+      const goesOn = piped || i < node.commands.length - 1;
+      const names = i > 0 && listsProjectFiles(node.commands.slice(0, i), r);
+      if (names && part.kind === 'command' && part.words[0]?.raw === 'xargs') return readXargs(part, r, goesOn);
+      if (names && part.kind === 'compound' && part.keyword === 'while') readNamesInto(part.body[0], r);
+      readNode(part, r, goesOn);
+    }));
   } else if (node.kind === 'compound') {
     if (node.keyword === 'function') r.asWritten = true;
     if (/\b(?:cd|pushd|popd)\b/.test(r.text)) r.cwd = undefined;
     const goesOn = piped || node.redirects.length > 0;
-    for (const part of node.body) scoped(r, () => readNode(part, r, goesOn));
+    scoped(r, () => {
+      if (node.keyword === 'for') readLoopHeader(node.headerWords ?? [], r);
+      for (const part of node.body) scoped(r, () => readNode(part, r, goesOn));
+    });
   } else {
     scoped(r, () => readNode(node.body, r, piped || node.redirects.length > 0));
   }
@@ -141,7 +154,8 @@ function readNode(node: ShellNode, r: Reading, piped: boolean): void {
 
 function readCommand(node: CommandNode, r: Reading, piped: boolean): void {
   for (const word of [...node.assignments, ...node.words, ...node.redirects.map((redirect) => redirect.target)]) {
-    put(word, fill(word.raw, r, (name) => r.values.get(name)), r);
+    const isProgram = word === node.words[0];
+    put(word, fill(word.raw, r, (name) => (isProgram && r.loopNames.has(name) ? undefined : r.values.get(name))), r);
   }
   const program = node.words[0] ? now(node.words[0], r) : undefined;
   if (program !== undefined && REDEFINES.has(program)) r.asWritten = true;
@@ -348,4 +362,78 @@ function setBodyAside(node: CommandNode, words: readonly ShellWord[], r: Reading
       && texts.some((text, i) => /^(?:-F|--(?:file|body-file|notes-file)=)-$/.test(text)
         || (/^(?:-F|--(?:file|body-file|notes-file))$/.test(text) && texts[i + 1] === '-'));
   if (takesText) r.bodies.push({ at: r.text.indexOf(`\n${body}`, target.at) + 1, raw: body });
+}
+
+/** Whether a pipe hands on names of files in this project, as git, `find` and the search programs list them. */
+function listsProjectFiles(parts: readonly ShellNode[], r: Reading): boolean {
+  return parts.every((part, i) => {
+    if (part.kind !== 'command' || part.assignments.length > 0) return false;
+    const [program, ...args] = part.words.map((word) => now(word, r));
+    const operands = args.filter((arg) => !arg.startsWith('-'));
+    if (i > 0) {
+      return program === 'grep' ? operands.length === 1 : /^(?:sort|uniq|head|tail)$/.test(program ?? '') && operands.every((arg) => /^\d+$/.test(arg));
+    }
+    const lists = program === 'git'
+      ? /^(?:ls-files|diff --name-only|grep -l)\b/.test(args.join(' '))
+      : program === 'find'
+        ? !args.some((arg) => /^-(?:exec|ok|delete|fprint|fls)/.test(arg))
+        : (program === 'rg' || program === 'grep')
+          ? args.some((arg) => /^(?:-\w*l\w*|--files|--files-with-matches)$/.test(arg))
+          : program === 'ls' || program === 'fd';
+    return lists && operands.every((arg) => /^(?:'[^'$~]*'|"[^"$`~\\]*"|[^$`~\\'"]+)$/.test(arg) && !/^['"]?\/|\.\./.test(arg));
+  });
+}
+
+/** `… | xargs prog args` reads as `prog args x`, with `x` for the names that are handed on. */
+function readXargs(node: CommandNode, r: Reading, piped: boolean): void {
+  const texts = node.words.map((word) => word.raw);
+  let at = 1;
+  let marker: string | undefined;
+  while (texts[at]?.startsWith('-')) {
+    const option = /^(?:(-0|-r|-t|--null|--no-run-if-empty|-0r|-r0)|(-[nPLId])(.*))$/.exec(texts[at]!);
+    if (!option) return readNode(node, r, piped);
+    const value = option[2] === undefined ? undefined : option[3] || texts[at + 1];
+    if (option[2] === '-I') marker = value;
+    at += option[2] !== undefined && !option[3] ? 2 : 1;
+  }
+  const words = node.words.slice(at);
+  if (words.length === 0 || (marker !== undefined && !/^[\w{}%@]+$/.test(marker))) return readNode(node, r, piped);
+  node.words.slice(0, at).forEach((word) => put(word, '', r));
+  if (marker !== undefined) words.forEach((word) => put(word, now(word, r).replaceAll(marker!, 'x'), r));
+  readArguments(node, words, r, piped);
+  if (marker === undefined) put(words.at(-1)!, `${now(words.at(-1)!, r)} x`, r);
+}
+
+/** `… | while read -r name; do`: the variable stands for the names that are handed on. */
+function readNamesInto(condition: ShellNode | undefined, r: Reading): void {
+  if (condition?.kind !== 'command' || condition.words[0]?.raw !== 'read') return;
+  const names = condition.words.slice(1).map((word) => word.raw).filter((raw) => !/^(?:-r|-d|-rd|''|\$'\\0')$/.test(raw));
+  if (names.length === 1) standsFor(names[0]!, 'x', r);
+}
+
+function standsFor(name: string, value: string, r: Reading): void {
+  if (!/^[A-Za-z_]\w*$/.test(name) || timesNamed(name, r) !== 1) return;
+  r.values.set(name, value);
+  r.loopNames.add(name);
+}
+
+/** `for name in words`: the variable stands for the first of the words, when all of them are ordinary names here. */
+function readLoopHeader(header: readonly ShellWord[], r: Reading): void {
+  const [name, keyword, ...words] = header;
+  const first = words[0];
+  if (!name || keyword?.raw !== 'in' || !first) return;
+  const call = words.length === 1 ? /^\$\(([\s\S]*)\)$/.exec(first.raw)?.[1] : undefined;
+  if (call !== undefined) {
+    const parsed = parseCommandASTBounded(call);
+    if (!parsed.ok || !parsed.ast) return;
+    const parts = parsed.ast.kind === 'pipeline' ? parsed.ast.commands : [parsed.ast];
+    if (/^\s*seq(?: +\d+){1,3}\s*$/.test(call) || listsProjectFiles(parts, { ...r, edits: new Map() })) standsFor(name.raw, 'x', r);
+    return;
+  }
+  const ordinary = (word: ShellWord): boolean => {
+    const value = word.value.replace(/^\.\//, '');
+    return !word.built && /^[\w@%+*?{][\w@%+=:,./*?[\]{}-]*$/.test(value) && !/(?:^|[/{,])\.|\.\.\/|[{,]\//.test(value)
+      && !pathMatchesSensitivePattern(value) && !pathRunsByItself(value);
+  };
+  if (words.every(ordinary)) standsFor(name.raw, first.value.replace(/\{[^{}]*\}|\[[^\]]*\]|[*?]+/g, 'x'), r);
 }

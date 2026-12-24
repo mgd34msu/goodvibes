@@ -10,6 +10,7 @@ import {
   type ContainedProcessHandle,
   type ContainedProcessOptions,
 } from '@goodvibes/sandbox';
+import { parseJsonExactly } from '../exact-json.ts';
 import { toolFailureText } from '../exec-format.ts';
 import {
   resolveToolContainment,
@@ -785,7 +786,7 @@ export class PythonPtcKernelManager {
   ): void {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(rawJson);
+      parsed = parseJsonExactly(rawJson);
     } catch {
       return;
     }
@@ -1099,7 +1100,9 @@ export class PythonPtcKernelManager {
     if (!tool) {
       return { ok: false, error: `Unknown tool "${name}".` };
     }
-    const parsed = tool.inputSchema.safeParse(args);
+    let parsed = tool.inputSchema.safeParse(args);
+    // An argument that has to be a JavaScript number takes a long one only rounded.
+    if (!parsed.success) parsed = tool.inputSchema.safeParse(JSON.parse(JSON.stringify(args)));
     if (!parsed.success) {
       return {
         ok: false,

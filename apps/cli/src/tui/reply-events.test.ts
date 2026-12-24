@@ -218,7 +218,18 @@ describe('Replies drawn from their messages', () => {
     expect(live.flatMap((r) => /(?:Question|Answer) \w+/.exec(r) ?? [])).toEqual([
       'Question one', 'Answer one', 'Question two', 'Answer two', 'Question three', 'Answer three',
     ]);
-    await s.open(async (_ctrl, rows) => { expect(rows()).toEqual(live); });
+    await s.open(async (ctrl, rows) => {
+      expect(rows()).toEqual(live);
+      // One that could not be sent goes back to where it was written.
+      s.sendWith((line, onSend) => {
+        onSend(line);
+        throw new Error('the connection was lost');
+      });
+      ctrl.feedInput('Question four\r');
+      await settled();
+      expect(rows().filter((r) => /Question four|connection was lost/.test(r)).map((r) => r.trim())).toEqual(['Error: the connection was lost']);
+      expect(ctrl.getLastFrame()!.rows.some((r) => r.includes('Question four'))).toBe(true);
+    });
   });
 
   test('search opens what it finds in closed rows and finished agents, and links open with a click', async () => {

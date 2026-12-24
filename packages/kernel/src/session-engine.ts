@@ -257,19 +257,34 @@ const withSecretLines = (secrets: readonly string[]): readonly string[] => secre
     : [secret]
 ));
 
-/** A full line of a private key's text. */
+/** A full line of a private key's text, and one that can be its last. */
 const KEY_LINE_RE = /^[A-Za-z0-9+/]{60,76}={0,2}$/;
+const KEY_LAST_LINE_RE = /^[A-Za-z0-9+/]{1,76}={0,2}$/;
+const KEY_HEADER_RE = /^(?:Proc-Type|DEK-Info|Version|Comment):/;
+const KEY_EDGE_RE =/-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g;
+const KEY_MARK = '[REDACTED_PRIVATE_KEY]';
 
-/** Take the secrets out of one hunk's lines. Their marks are set aside so a secret spread over them is still found. */
-function redactHunk(lines: readonly string[], secrets: readonly string[]): string[] {
+/**
+ * Take the secrets out of one hunk's lines. Their marks are set aside so a secret spread over them is still found.
+ * `isInKey` says that a private key began in an earlier hunk of the file and was not seen to end.
+ */
+function redactHunk(lines: readonly string[], secrets: readonly string[], isInKey: boolean): { readonly lines: string[]; readonly isInKey: boolean } {
   const texts = lines.map((line) => line.slice(1));
+  const edges = [...texts.join('\n').matchAll(KEY_EDGE_RE)];
   // The middle of a private key has neither its first nor its last line to tell it by.
-  const filled = texts.filter((text) => text.trim());
-  if (filled.length > 0 && filled.every((text) => KEY_LINE_RE.test(text.trim()))) {
-    return lines.map((line) => `${line.slice(0, 1)}[REDACTED_PRIVATE_KEY]`);
-  }
-  const clean = redactTextPreservingLines(texts.join('\n'), secrets).split('\n');
-  return lines.map((line, i) => line.slice(0, 1) + (clean[i] ?? ''));
+  const filled = texts.map((text) => text.trim()).filter(Boolean);
+  const isKeyText = (from: readonly string[]): boolean =>
+    from.length > 0 && from.every((text, i) => (i > 0 && i === from.length - 1 ? KEY_LAST_LINE_RE : KEY_LINE_RE).test(text));
+  if (isKeyText(filled)) return { lines: lines.map((line) => line.slice(0, 1) + KEY_MARK), isInKey };
+  // A key that goes on from an earlier hunk reaches as far as the lines still look like one.
+  const isKeyPart = (text: string): boolean => text === '' || KEY_LAST_LINE_RE.test(text) || KEY_HEADER_RE.test(text);
+  let carried = 0;
+  if (isInKey) while (carried < texts.length && isKeyPart(texts[carried]!.trim())) carried += 1;
+  const clean = redactTextPreservingLines(texts.map((text, i) => (i < carried ? KEY_MARK : text)).join('\n'), secrets).split('\n');
+  return {
+    lines: lines.map((line, i) => line.slice(0, 1) + (clean[i] ?? '')),
+    isInKey: edges.length > 0 ? edges.at(-1)![1] === 'BEGIN' : isInKey && carried === texts.length,
+  };
 }
 
 /** Take secrets out of a tool's output, line for line. */
@@ -278,13 +293,18 @@ function redactToolOutput(output: ToolOutput, secretValues: readonly string[] | 
   if (output.kind !== 'diff') return { ...output, text: redactTextPreservingLines(output.text, secrets) };
   const out: string[] = [];
   let hunk: string[] = [];
+  let isInKey = false;
   const endHunk = (): void => {
-    if (hunk.length > 0) out.push(...redactHunk(hunk, secrets));
+    if (hunk.length === 0) return;
+    const clean = redactHunk(hunk, secrets, isInKey);
+    out.push(...clean.lines);
+    isInKey = clean.isInKey;
     hunk = [];
   };
   for (const line of output.text.split('\n')) {
     if (line.startsWith('@@ ') || line.startsWith('+++ b/')) {
       endHunk();
+      if (line.startsWith('+++ b/')) isInKey = false;
       out.push(redactLocalText(line, secrets));
     } else {
       hunk.push(line);

@@ -83,7 +83,9 @@ import {
   restoreSessionView,
   setReplyDetails,
   showNote,
+  dropSentPrompt,
   showSentPrompt,
+  type SentPrompt,
   updateSentPrompt,
   createInitialTuiState,
   ESCAPE_DISAMBIGUATION_MS,
@@ -2247,20 +2249,22 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   /** Show `text` while it is on its way to the session; to be told what goes out, and the id it gets. */
-  const showSending = (text: string): ((content: string, messageId?: string) => void) => {
+  const showSending = (text: string): { readonly sent: SentPrompt; readonly onSend: (content: string, messageId?: string) => void } => {
     const sent = showSentPrompt(tui, text);
-    return (content, messageId) => {
+    const onSend = (content: string, messageId?: string): void => {
       updateSentPrompt(tui, sent, content, messageId);
       renderNow();
     };
+    return { sent, onSend };
   };
 
   /** Put a message that could not be sent back where it was written, unless something else is being written there. */
-  const putBackDraft = (sessionId: string, draft: ComposerDraft): void => {
+  const putBackDraft = (sessionId: string, draft: ComposerDraft, sent: SentPrompt): void => {
     if (sessionId !== tui.activeSessionId) {
       if (!tui.drafts.get(sessionId)?.text) tui.drafts.set(sessionId, draft);
     } else if (!tui.composer.getDraft().text) {
       tui.composer.setDraft(draft);
+      dropSentPrompt(tui, sent);
     }
   };
 
@@ -2333,15 +2337,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (tui.liveHistory.length > 500) tui.liveHistory.length = 500;
     tui.composer.setHistory(tui.liveHistory);
     tui.compositor.scrollToBottom();
-    const isMessage = !trimmed.startsWith('/') && !trimmed.startsWith('!');
-    const io = isMessage ? { ...ioHooks, onSend: showSending(trimmed) } : ioHooks;
+    const sending = !trimmed.startsWith('/') && !trimmed.startsWith('!') ? showSending(trimmed) : undefined;
+    const io = sending ? { ...ioHooks, onSend: sending.onSend } : ioHooks;
     const sessionId = tui.activeSessionId;
     renderNow();
     tui.lineChain = tui.lineChain
       .then(() => deps.executeLine(trimmed, io, images))
       .catch((err) => {
-        if (isMessage && draft) putBackDraft(sessionId, draft);
-        showNote(tui, `Error:${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
+        if (sending && draft) putBackDraft(sessionId, draft, sending.sent);
+        showNote(tui, `Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
         renderNow();
       });
   };
@@ -2692,7 +2696,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       if (tui.liveHistory.length > 500) tui.liveHistory.length = 500;
       tui.composer.setHistory(tui.liveHistory);
       tui.compositor.scrollToBottom();
-      const onSend = showSending(promptText);
+      const { sent, onSend } = showSending(promptText);
       renderNow();
       // Route CLI positional `initialPrompt` directly as a plain user prompt (`turn.send`),
       // NEVER through `executeLine` (preventing `!cmd` shell execution, `/slash` invocation,
@@ -2718,7 +2722,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         })
         .catch((err) => {
           if (tui.closed) return;
-          showNote(tui, `Error:${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
+          putBackDraft(targetSid, { text: promptText, cursor: promptText.length, pasteBlocks: [] }, sent);
+          showNote(tui, `Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
           renderNow();
         });
     }

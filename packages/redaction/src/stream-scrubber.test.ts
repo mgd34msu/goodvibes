@@ -41,6 +41,17 @@ describe('StreamingSecretScrubber', () => {
       expect(full).not.toContain(secret);
     }
 
+    // Something else comes in between, wherever the cut is: the rest never follows in the clear
+    for (const held of [secret, ['sk', 'proj', 'Ab3'.repeat(14)].join('-'), ['-----BEGIN ', `PRIVATE KEY-----\n${'Q'.repeat(64)}`].join('')]) {
+      for (let cut = 1; cut < held.length; cut += 1) {
+        const scrubber = new StreamingSecretScrubber({ secretValues: [secret] });
+        const full = scrubber.push(held.slice(0, cut)) + scrubber.release() + scrubber.push(held.slice(cut)) + scrubber.flush();
+        expect(full).toContain('[REDACTED');
+        expect(full).not.toContain(held.slice(0, 8));
+        expect(full).not.toContain(held.slice(-8));
+      }
+    }
+
     // 3 chunks splitting the secret into 3 pieces
     {
       const idx = text.indexOf(secret);

@@ -15,6 +15,10 @@ test('A diff keeps the file\'s own line numbers and gives back both sides, even 
   expect(lines.filter((l) => l.kind === 'added').map((l) => l.text)).toEqual(['new']);
   expect(lines.filter((l) => l.kind === 'hunk')).toHaveLength(2);
 
+  // A change to nothing but what is masked still shows, without it
+  const masked = diffText('a\nkey=one\nb', 'a\nkey=two\nb', 1, (text) => text.replace(/key=.*/, 'key=…'));
+  expect(masked.split('\n').slice(1)).toEqual([' a', '-key=…', '+key=…', ' b']);
+
   const several = diffOutput([
     { path: 'a.ts', hunks: `--- a/a.ts\n+++ b/a.ts\n${diffText('one', 'two')}` },
     { path: 'b.ts', hunks: diffText('', 'three') },

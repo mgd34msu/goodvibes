@@ -443,7 +443,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       }
       contentToSend = expanded.expanded;
     }
-    const prefix = pendingShellContext.length > 0 ? `${pendingShellContext.splice(0, pendingShellContext.length).join('\n\n')}\n\n` : '';
+    const shellContext = [...pendingShellContext];
+    const prefix = shellContext.length > 0 ? `${shellContext.join('\n\n')}\n\n` : '';
     const content = `${prefix}${contentToSend}`;
     hooks.onSend?.(content);
     const { messageId } = await activeClient.call<{ messageId: string }>('turn.send', {
@@ -451,6 +452,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       content,
       ...(hooks.attachments && hooks.attachments.length > 0 ? { attachments: [...hooks.attachments] } : {}),
     });
+    // Kept until now, to go with the message when it has to be sent again.
+    for (const sent of shellContext) if (pendingShellContext[0] === sent) pendingShellContext.shift();
     hooks.onSend?.(content, messageId);
   };
 
@@ -715,6 +718,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             }),
           });
         } catch (err) {
+          // The app says why a message was not sent, and puts it back where it was written.
+          if (io.onSend) throw err;
           io.errOut(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
         } finally {
           state.activeConfirmDirectSshExec = prevConfirm;

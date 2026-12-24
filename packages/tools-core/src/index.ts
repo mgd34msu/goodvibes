@@ -287,10 +287,10 @@ export interface ToolActivityContext {
   readonly workspaceRoot?: string | undefined;
 }
 
-/** What changed in a file. Secrets go before the texts are compared: a hunk can show too little of one to tell it by. */
+/** What changed in a file. Secrets are taken out of the whole texts: a hunk can show too little of one to tell it by. */
 function shownChange(ctx: ToolExecutionContext, path: string, before: string, after: string): ToolOutput | undefined {
   const secrets = ctx.secretValuesProvider?.();
-  return diffOutput([{ path, hunks: diffText(redactTextPreservingLines(before, secrets), redactTextPreservingLines(after, secrets)) }]);
+  return diffOutput([{ path, hunks: diffText(before, after, 1, (text) => redactTextPreservingLines(text, secrets)) }]);
 }
 
 /** A wide window has room for this much of a command beside what came of it. */

@@ -1157,9 +1157,9 @@ export function updateSentPrompt(s: TuiSessionState, sent: SentPrompt, content: 
   if (attachedFiles.length !== card.attachedFiles.length) putBlock(s, { ...card, attachedFiles }, (b) => b === card);
 }
 
-/** A message that waited in the queue was taken out of it, so it is never sent. */
-export function dropSentPrompt(s: TuiSessionState, messageId: string): void {
-  const card = s.transcriptBlocks.find((b) => b.kind === 'card' && b.sent?.messageId === messageId);
+/** A message that was not sent, or waited in the queue and was taken out of it, is no longer shown. */
+export function dropSentPrompt(s: TuiSessionState, sent: SentPrompt | string): void {
+  const card = s.transcriptBlocks.find((b) => b.kind === 'card' && b.sent && (b.sent === sent || b.sent.messageId === sent));
   if (card) putBlock(s, undefined, (b) => b === card);
 }
 

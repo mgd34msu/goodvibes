@@ -194,12 +194,18 @@ const splitLines = (text: string): string[] => {
 /** Unchanged lines kept around each change. */
 const CONTEXT_LINES = 3;
 
-/** Unified-diff hunks from one text to another, empty when nothing changed. `firstLine` is where in its file the text starts. */
-export function diffText(before: string, after: string, firstLine = 1): string {
+/**
+ * Unified-diff hunks from one text to another, empty when nothing changed. `firstLine` is where in its file the text
+ * starts. `mask` takes out of a whole text what must not be shown, line for line, so a change to just that is still seen.
+ */
+export function diffText(before: string, after: string, firstLine = 1, mask?: (text: string) => string): string {
   const context = CONTEXT_LINES;
   if (before === after) return '';
   const a = splitLines(before);
   const b = splitLines(after);
+  const shownA = mask ? splitLines(mask(before)) : a;
+  const shownB = mask ? splitLines(mask(after)) : b;
+  if (shownA.length < a.length || shownB.length < b.length) return diffText(shownA.join('\n'), shownB.join('\n'), firstLine);
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
   let end = 0;
@@ -239,10 +245,12 @@ export function diffText(before: string, after: string, firstLine = 1): string {
     for (at = from; at < to; at += 1) {
       const step = all[at]!;
       if (step === 'added') {
-        body.push(`+${b[atB]!}`);
+        body.push(`+${shownB[atB]!}`);
         atB += 1;
       } else {
-        body.push(`${step === 'removed' ? '-' : ' '}${a[atA]!}`);
+        // The rest of a text can give away what a line is on one side only.
+        const isMaskedInB = step === 'same' && shownA[atA] === a[atA];
+        body.push(`${step === 'removed' ? '-' : ' '}${isMaskedInB ? shownB[atB]! : shownA[atA]!}`);
         atA += 1;
         if (step === 'same') atB += 1;
       }

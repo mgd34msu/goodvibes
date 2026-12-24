@@ -240,6 +240,9 @@ const ACTIVE_URL_PASSWORD_RE =
 const ACTIVE_URL_SINGLE_USERINFO_RE =
   /\b(?:https?|wss?|ftp|sftp|imap|imaps|smtp|smtps|postgres|postgresql|mysql|redis|rediss|mongodb(?:\+srv)?|amqps?|socks5h?|ldaps?|ssh|nats):\/\/([^:@/\s?#\\]+@?)$/i;
 
+/** `example.com` or `localhost`. */
+const PLAIN_HOST_RE = /^(?:localhost|[a-z0-9-]+(?:\.[a-z0-9-]+)+)$/i;
+
 const COMPLETE_URL_SINGLE_USERINFO_RE =
   /\b(?:https?|wss?|ftp|sftp|imap|imaps|smtp|smtps|postgres|postgresql|mysql|redis|rediss|mongodb(?:\+srv)?|amqps?|socks5h?|ldaps?|ssh|nats):\/\/([^:@/\s?#\\]{8,})@(?=[^@\s/?#\\])/i;
 
@@ -791,8 +794,15 @@ export class StreamingSecretScrubber {
   release(): string {
     if (this.pending.length === 0 || this.inPemPrivateKey || this.swallowMode !== null) return '';
     this.refreshSecrets();
-    const { holdStart } = this.automaton.analyze(this.pending);
-    return this.pending.length - holdStart >= MIN_SECRET_START_CHARS ? '' : this.flush();
+    const isAnsi = this.pending.includes('\x1b') || this.lookbehind.includes('\x1b');
+    const stripped = isAnsi ? stripAnsiWithMap(this.pending) : null;
+    if (stripped && stripped.trailingIncompleteAnsiStart < this.pending.length) return '';
+    const pending = stripped ? stripped.stripped : this.pending;
+    const holdStart = Math.min(
+      this.automaton.analyze(pending).holdStart,
+      this.computePatternHoldStart(pending, isAnsi ? stripAnsiSequences(this.lookbehind) : this.lookbehind, true),
+    );
+    return pending.length - holdStart >= MIN_SECRET_START_CHARS ? '' : this.flush();
   }
 
   private refreshSecrets(): readonly string[] {
@@ -1188,7 +1198,8 @@ export class StreamingSecretScrubber {
     return out;
   }
 
-  private computePatternHoldStart(pending: string, lookbehind: string): number {
+  /** With `allowsLinks`, a plain web address does not count as the start of one with a secret in it. */
+  private computePatternHoldStart(pending: string, lookbehind: string, allowsLinks = false): number {
     if (pending.length === 0) return 0;
     const context = lookbehind + pending;
     const lbLen = lookbehind.length;
@@ -1279,7 +1290,7 @@ export class StreamingSecretScrubber {
       holdMatchValueOrKeyword(urlPwMatch, urlPwMatch[1]);
     }
     const urlSingleMatch = ACTIVE_URL_SINGLE_USERINFO_RE.exec(context);
-    if (urlSingleMatch && urlSingleMatch[1]) {
+    if (urlSingleMatch && urlSingleMatch[1] && !(allowsLinks && PLAIN_HOST_RE.test(urlSingleMatch[1]))) {
       holdMatchValueOrKeyword(urlSingleMatch, urlSingleMatch[1]);
     }
 

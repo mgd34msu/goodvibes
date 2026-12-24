@@ -30,7 +30,6 @@ import { startDaemon } from './server.ts';
 import {
   createApprovalAwareStepTimeout,
   createPausableStepTimeout,
-  DEFAULT_WORKFLOW_STEP_TIMEOUT_MS,
   type PausableTimerClock,
 } from './turn-pipeline.ts';
 
@@ -924,8 +923,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       fakeNow = target;
     };
 
-    // 1. Direct pausable timer check + default 600_000 ms budget check
-    expect(DEFAULT_WORKFLOW_STEP_TIMEOUT_MS).toBe(600_000);
+    // 1. Direct pausable timer check
     let directFired = 0;
     const directTimer = createPausableStepTimeout(1_000, () => { directFired += 1; }, fakeClock);
     advanceClock(400);

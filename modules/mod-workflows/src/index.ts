@@ -47,7 +47,6 @@ export type WorkflowStepKind = 'prompt' | 'tool' | 'approval';
 
 export const MIN_WORKFLOW_STEP_TIMEOUT_MS = 1_000;
 export const MAX_WORKFLOW_STEP_TIMEOUT_MS = 86_400_000;
-export const DEFAULT_WORKFLOW_STEP_TIMEOUT_MS = 600_000;
 
 export interface WorkflowStepDef {
   readonly id: string;

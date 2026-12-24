@@ -37,6 +37,7 @@ import type {
 } from './daemon-context.ts';
 import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
+import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
 export interface DaemonChannelBridge {
   readonly dispatchScopedPush: (input: {
@@ -778,14 +779,13 @@ export function createDaemonChannelBridge(deps: {
         reason: schedReason,
       }).catch(() => {});
     }
-    // Keep the schedule run active until the dispatched turn settles, aborts, or hits the bounded max wait
-    // so overlapPolicy ('skip'|'queue') is accurate without permanently holding power locks on stalled turns.
-    const SCHEDULE_TURN_MAX_WAIT_MS = 10 * 60_000;
+    // Keep the schedule run active until the dispatched turn settles, aborts or hangs, so overlapPolicy
+    // ('skip'|'queue') is accurate without permanently holding power locks on hanging turns.
     try {
       await new Promise<void>((resolveRun, rejectRun) => {
         let settled = false;
         const cleanup = (): void => {
-          clearTimeout(scheduleWaitTimer);
+          hangWatch.cancel();
           unsub();
           runCtx?.signal.removeEventListener('abort', onAbort);
           daemonShutdownAbort.signal.removeEventListener('abort', onAbort);
@@ -808,15 +808,20 @@ export function createDaemonChannelBridge(deps: {
           }
           finish();
         };
-        const scheduleWaitTimer = setTimeout(() => {
-          if (!live.daemonStopped && !sink.isClosed()) {
-            try { engine.cancelTurn(session.id); } catch { /* ignore */ }
-          }
-          fail(new Error(`Scheduled turn "${sched.name}" timed out after ${Math.round(SCHEDULE_TURN_MAX_WAIT_MS / 1000)}s`));
-        }, SCHEDULE_TURN_MAX_WAIT_MS);
-        unrefTimer(scheduleWaitTimer);
+        const hangWatch = watchForHang({
+          sessionId: session.id,
+          getSession: (id) => (live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(id)),
+          isTurnRunning: (id) => engine.isTurnRunning(id),
+          onHang: () => {
+            if (!live.daemonStopped && !sink.isClosed()) {
+              try { engine.cancelTurn(session.id); } catch { /* ignore */ }
+            }
+            fail(new Error(`Scheduled turn "${sched.name}" ${TURN_HUNG}`));
+          },
+        });
         const unsub = sink.subscribe((env) => {
           if (settled) return;
+          hangWatch.onEnvelope(env);
           if (env.sessionId !== session.id && !(env.event.type === 'session.deleted' && env.event.sessionId === session.id)) return;
           if (env.event.type === 'turn.failed') {
             fail(new Error(env.event.error || 'Scheduled turn failed'));

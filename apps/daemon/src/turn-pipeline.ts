@@ -65,11 +65,11 @@ import type {
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
+import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectOfFolder } from './work-project.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
 const MAX_CONCURRENT_SUBAGENTS = 8;
-export const DEFAULT_WORKFLOW_STEP_TIMEOUT_MS = 600_000;
 
 export interface PausableTimerClock<THandle = unknown> {
   readonly now: () => number;
@@ -101,7 +101,7 @@ export function createPausableStepTimeout<THandle = ReturnType<typeof setTimeout
         setTimeout: (fn, ms) => setTimeout(fn, ms),
         clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
       };
-  let remainingMs = Math.max(1, Math.floor(Number.isFinite(budgetMs) && budgetMs > 0 ? budgetMs : DEFAULT_WORKFLOW_STEP_TIMEOUT_MS));
+  let remainingMs = Math.max(1, Math.floor(budgetMs));
   let paused = false;
   let disposed = false;
   let startedAt = effectiveClock.now();
@@ -2171,6 +2171,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (live.daemonStopped || sink.isClosed()) return;
               harnessProviderService.ingestLiveUsage(driver.id, limits);
             },
+            onSignOfLife: () => noteSignOfLife(ctx.session.id),
             onToolCall: (tool) => {
               if (!isCurrentTurnActive()) return;
               engine.emitToolCall(ctx.session.id, ctx.turnId, tool);
@@ -2476,11 +2477,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (effectiveCallerSignal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped || sink.isClosed()) {
       throw new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled');
     }
-    const rawStepTimeout = timeoutMs ?? step.timeoutMs ?? context?.timeoutMs ?? DEFAULT_WORKFLOW_STEP_TIMEOUT_MS;
-    const effectiveTimeoutMs =
+    const rawStepTimeout = timeoutMs ?? step.timeoutMs ?? context?.timeoutMs;
+    // Without a limit of its own a step works until it is done, or until it hangs.
+    const ownTimeoutMs =
       typeof rawStepTimeout === 'number' && Number.isFinite(rawStepTimeout) && rawStepTimeout > 0
         ? Math.floor(rawStepTimeout)
-        : DEFAULT_WORKFLOW_STEP_TIMEOUT_MS;
+        : undefined;
     const project = resolveTargetProject(context?.projectId, `run workflow step "${step.name}"`);
     const priorSummary = Object.entries(priorOutputs)
       .map(([k, v]) => `[${k}]: ${v.slice(0, 800)}`)
@@ -2535,21 +2537,29 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         safeCancelTurn();
         rejectStep(new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled'));
       };
-      const stepTimeout = createApprovalAwareStepTimeout({
-        sink,
-        sessionId: sess.id,
-        timeoutMs: effectiveTimeoutMs,
-        isStopped: () => live.daemonStopped,
-        clock: stepClock,
-        manualFeed: true,
-        onTimeout: () => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          safeCancelTurn();
-          rejectStep(new Error(`Workflow step "${step.name}" timed out`));
-        },
-      });
+      const stopStep = (why: string): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        safeCancelTurn();
+        rejectStep(new Error(`Workflow step "${step.name}" ${why}`));
+      };
+      const stepTimeout = ownTimeoutMs === undefined
+        ? watchForHang({
+            sessionId: sess.id,
+            getSession: (id) => (live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(id)),
+            isTurnRunning: (id) => engine.isTurnRunning(id),
+            onHang: () => stopStep(TURN_HUNG),
+          })
+        : createApprovalAwareStepTimeout({
+            sink,
+            sessionId: sess.id,
+            timeoutMs: ownTimeoutMs,
+            isStopped: () => live.daemonStopped,
+            clock: stepClock,
+            manualFeed: true,
+            onTimeout: () => stopStep('timed out'),
+          });
       effectiveCallerSignal?.addEventListener('abort', onAbort, { once: true });
       daemonShutdownAbort.signal.addEventListener('abort', onAbort, { once: true });
       const unsub = sink.subscribe((envelope) => {

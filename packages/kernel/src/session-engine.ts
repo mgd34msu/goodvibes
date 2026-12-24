@@ -498,6 +498,14 @@ export class SessionEngine {
   }
 
   /** True when the session was explicitly marked as having an interactive owner present. */
+  /** The mode a session's tool calls are judged by. */
+  permissionModeOf(sessionId: string | undefined): PermissionMode {
+    return this.policy.clampPermissionMode(
+      (sessionId ? this.getSessionOverrides(sessionId)?.permissionMode : undefined)
+      ?? this.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+    );
+  }
+
   isSessionInteractiveOwner(sessionId: string): boolean {
     return this.interactiveOwnerSessions.has(sessionId);
   }
@@ -1688,6 +1696,8 @@ export class SessionEngine {
     readonly canIsolateNetwork?: boolean | undefined;
     readonly autonomous?: boolean | undefined;
     readonly interactiveOwnerPresent?: boolean | undefined;
+    /** With `autonomous`: no card can be shown for this call, but it is made for a session the user is in, so it is judged by their level. */
+    readonly forUserSession?: boolean | undefined;
     readonly outgoingFields?: Readonly<Record<string, string | undefined>> | undefined;
     readonly exactMatchFields?: readonly string[] | undefined;
     readonly replyToEnvelopeSenders?: readonly string[] | undefined;
@@ -1704,6 +1714,8 @@ export class SessionEngine {
     readonly isolateNetwork?: boolean | undefined;
     readonly allowNetworkOnce?: boolean | undefined;
     readonly ownerApproval?: OwnerApproval | undefined;
+    /** Not run only because nobody could be asked here. */
+    readonly needsApproval?: boolean | undefined;
   }> {
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
@@ -1828,9 +1840,7 @@ export class SessionEngine {
       }
     }
     const overrides = this.getSessionOverrides(input.sessionId);
-    const rawMode = overrides?.permissionMode
-      ?? this.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
-    const mode = this.policy.clampPermissionMode(rawMode);
+    const mode = this.permissionModeOf(input.sessionId);
     const effectiveParty: TurnInputParty | undefined =
       overrides?.turnInputParty?.party === 'other'
         ? overrides.turnInputParty
@@ -1839,7 +1849,8 @@ export class SessionEngine {
       ?? (overrides?.permissionMode ? permissionModeToAutonomyLevel(overrides.permissionMode) : this.sink.getAutonomyLevel());
     const effectiveAutonomy = this.policy.clampAutonomyLevel(rawAutonomy);
     const useAutonomousHigh = mode === 'jev-decides' && effectiveAutonomy === 'high';
-    const ownerPresent = effectiveParty?.party !== 'other' && (!input.autonomous || input.interactiveOwnerPresent === true);
+    const ownerPresent = effectiveParty?.party !== 'other'
+      && (!input.autonomous || input.interactiveOwnerPresent === true || input.forUserSession === true);
     const selfDriving = ownerPresent && (mode === 'just-vibes' || useAutonomousHigh);
     // `high`, `max` and `yolo` approve network use, so having read outside content never takes it away.
     const keepsNetwork = selfDriving || (ownerPresent && mode === 'yolo');
@@ -1936,6 +1947,7 @@ export class SessionEngine {
         allowed: false,
         scope: 'once',
         reason: `Autonomous session deferred to owner approval (fail-closed): ${decision.reason}`,
+        needsApproval: true,
         ...hookExtras,
       };
     }

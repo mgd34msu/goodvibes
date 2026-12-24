@@ -453,6 +453,11 @@ export class McpUpstreamGateway {
     return out;
   }
 
+  /** A session the user is in, not one a schedule or an incoming event runs alone. */
+  private isUserSession(sessionId: string): boolean {
+    return !this.daemon.isTriggerOrigin(sessionId) || this.daemon.engine.isSessionInteractiveOwner(sessionId);
+  }
+
   private resolveSessionWorkspaceContext(sessionId: string): {
     readonly workspaceRoot: string;
     readonly additionalWorkspaceRoots?: readonly string[] | undefined;
@@ -584,6 +589,7 @@ export class McpUpstreamGateway {
         sandboxed: this.daemon.hasOsContainment(),
         canIsolateNetwork: false,
         autonomous: true,
+        forUserSession: this.isUserSession(record.sessionId),
         signal,
       });
       if (!gate.allowed) {
@@ -659,6 +665,7 @@ export class McpUpstreamGateway {
         sandboxed: this.daemon.hasOsContainment(),
         canIsolateNetwork: false,
         autonomous: true,
+        forUserSession: this.isUserSession(record.sessionId),
         signal,
       });
       if (!gate.allowed) {
@@ -1046,6 +1053,7 @@ export class McpUpstreamGateway {
         sandboxed: this.daemon.hasOsContainment(),
         canIsolateNetwork: false,
         autonomous: true,
+        forUserSession: this.isUserSession(explicitSessionId),
         signal: req.signal,
       });
       if (!gate.allowed) {

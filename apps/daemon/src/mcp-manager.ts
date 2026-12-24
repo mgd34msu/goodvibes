@@ -383,8 +383,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         if (!activeCall || live.daemonStopped || sink.isClosed()) {
           return { action: 'decline', wasHandedBackToAgent: true };
         }
-        const effectiveMode = resolveEffectivePermissionMode(activeCall.sessionId);
-        if (effectiveMode === 'yolo' || effectiveMode === 'plan') {
+        if (resolveEffectivePermissionMode(activeCall.sessionId) === 'plan') {
           return { action: 'decline', wasHandedBackToAgent: true };
         }
         const sess = sink.getSession(activeCall.sessionId);

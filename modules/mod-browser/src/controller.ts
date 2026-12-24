@@ -94,6 +94,7 @@ export class BrowserController {
   private readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   private readonly taintLedger?: BrowserTaintLedgerPort | undefined;
   private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+  private readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
   private readonly allowPageWebSockets: boolean;
 
@@ -107,6 +108,8 @@ export class BrowserController {
       readonly secretValuesProvider?: (() => readonly string[]) | undefined;
       readonly taintLedger?: BrowserTaintLedgerPort | undefined;
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+      /** Whether a session's level runs an action without asking the user or the decision model. */
+      readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
       readonly cardFieldGuard?: CardFieldGuard | undefined;
       readonly chromiumManager?: ManagedChromiumManager | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -121,6 +124,7 @@ export class BrowserController {
     this.secretValuesProvider = options?.secretValuesProvider;
     this.taintLedger = options?.taintLedger;
     this.judgmentPort = options?.judgmentPort;
+    this.runsWithoutAsking = options?.runsWithoutAsking;
     this.dnsLookupFn = options?.dnsLookupFn;
     this.allowPageWebSockets = Boolean(options?.allowPageWebSockets);
     this.guard = options?.cardFieldGuard ?? new DefaultCardFieldGuard();
@@ -601,6 +605,7 @@ export class BrowserController {
       secretResolverAsync: this.secretResolverAsync,
       secretValuesProvider: this.secretValuesProvider,
       judgmentPort: this.judgmentPort,
+      runsWithoutAsking: this.runsWithoutAsking,
       dnsLookupFn: this.dnsLookupFn,
       allowPageWebSockets: this.allowPageWebSockets,
       getClearGen: () => this.clearGen,

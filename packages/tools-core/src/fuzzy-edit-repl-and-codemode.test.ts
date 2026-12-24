@@ -597,15 +597,6 @@ describe('MCP OAuth 2.1, Elicitation, Tool Pinning & Transports', () => {
     expect(res1.content?.['email']).toBe('owner@example.com');
     expect(res1.content?.['count']).toBe(2);
 
-    // Tier 2 disabled in yolo mode
-    const yoloHandler = createMcpAutonomousElicitationHandler({
-      getPermissionMode: () => 'yolo',
-      personSurface: { collectsFields: true, prompt: async () => ({ action: 'accept', content: { email: 'x@y.com' } }) },
-    });
-    const resYolo = await yoloHandler(req.request);
-    expect(resYolo.action).toBe('decline');
-    expect(resYolo.wasHandedBackToAgent).toBe(true);
-
     // Tool schema pinning
     const pinDir = makeTmp('gv-pins-');
     const pinStore = new McpToolPinStore(join(pinDir, 'mcp-tool-pins.json'));

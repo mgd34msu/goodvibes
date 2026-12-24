@@ -1056,6 +1056,8 @@ export function populateOptInCatalog(deps: {
     },
     onChannelInbound: (msg) => channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: true }),
     isNeverRun: (cmd, wsRoot) => policy.checkNeverRun(cmd, wsRoot),
+    runsWithoutAsking: (sessionId) => policy.runsLikeMax(engine.permissionModeOf(sessionId))
+      && !(sessionId && daemonCtx.isTriggerOrigin(sessionId) && !engine.isSessionInteractiveOwner(sessionId)),
   })) {
     builtinOptInIds.add(entry.manifest.id);
     optInMap.set(entry.manifest.id, entry);

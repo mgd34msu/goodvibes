@@ -537,7 +537,7 @@ export interface PersonElicitationSurface {
 /**
  * Create the 3-tier MCP elicitation handler:
  * 1. Fact-based resolution from the active tool call's own arguments (validated strictly against `requestedSchema`).
- * 2. Attached person surface (disabled in `yolo` and `plan` modes; approve-only surfaces decline form-with-fields and hand back to agent).
+ * 2. Attached person surface (disabled in `plan` mode; approve-only surfaces decline form-with-fields and hand back to agent).
  * 3. Fallback `{ action: 'decline', wasHandedBackToAgent: true }`.
  */
 export function createMcpAutonomousElicitationHandler(options: {
@@ -585,8 +585,8 @@ export function createMcpAutonomousElicitationHandler(options: {
       }
     }
 
-    // Tier 2: attached person surface (disabled in `yolo` and `plan` modes)
-    if (options.personSurface && mode !== 'yolo') {
+    // Tier 2: attached person surface
+    if (options.personSurface) {
       if (fieldNames.length > 0 && !options.personSurface.collectsFields) {
         return { action: 'decline', wasHandedBackToAgent: true };
       }

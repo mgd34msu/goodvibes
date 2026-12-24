@@ -776,6 +776,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           sandboxed: daemon.hasOsContainment(),
           canIsolateNetwork: false,
           autonomous: true,
+          forUserSession: true,
           signal: daemon.daemonShutdownAbort.signal,
         });
         if (!gate.allowed) {
@@ -908,10 +909,11 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       }
 
       const riskClass: RiskClass = tool.riskClass;
-      if (riskClass !== 'read' && p.approved !== true) {
-        throw new Error(
-          `Explicit user approval (approved: true) is required for non-read MCP App tool "${p.toolName}" (riskClass="${riskClass}")`,
-        );
+      const approvalNeeded = `Explicit user approval (approved: true) is required for ${riskClass === 'read' ? '' : 'non-read '}MCP App tool "${p.toolName}" (riskClass="${riskClass}")`;
+      // Off and Low always ask. From Medium on the level decides first, in the session the app is open in.
+      const mode = p.sessionId ? daemon.engine.permissionModeOf(p.sessionId) : 'ask';
+      if (p.approved !== true && (mode === 'ask' || mode === 'plan') && (riskClass !== 'read' || p.approved === false)) {
+        throw new Error(approvalNeeded);
       }
 
       const argsObj = p.args ?? {};
@@ -958,11 +960,13 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
             sandboxed: daemon.hasOsContainment(),
             canIsolateNetwork: false,
             autonomous: p.approved !== true,
+            forUserSession: true,
             signal: daemon.daemonShutdownAbort.signal,
           });
         } finally {
           unsubApproval?.();
         }
+        if (gate.needsApproval) throw new Error(approvalNeeded);
         if (!gate.allowed) {
           throw new Error(
             redactLocalText(`Policy blocked MCP App tool "${p.toolName}": ${gate.reason}`, secretValuesProvider()),

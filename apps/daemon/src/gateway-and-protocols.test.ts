@@ -940,14 +940,19 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(appReadRpc.body.ok).toBe(true);
     expect(appReadRpc.body.result?.appUrl).toContain('/api/mcp/apps/vault-mcp');
 
-    // Non-read tool call without approved: true fails closed
-    const unapprovedAppWrite = await callRpc(daemon.url, daemon.token, 'mcp.apps.callTool', {
-      serverName: 'vault-mcp',
-      toolName: 'mutate_item',
-      args: { key: 'k1' },
-      sessionId: sess.id,
-    });
-    expect(unapprovedAppWrite.body.ok).toBe(false);
+    // Low asks for every non-read call an app makes, Max runs it
+    for (const [mode, runs] of [['ask', false], ['just-vibes', true]] as const) {
+      daemon.engine.setPermissionMode(mode);
+      const unapprovedAppWrite = await callRpc(daemon.url, daemon.token, 'mcp.apps.callTool', {
+        serverName: 'vault-mcp',
+        toolName: 'mutate_item',
+        args: { key: 'k1' },
+        sessionId: sess.id,
+        approved: false,
+      });
+      expect(unapprovedAppWrite.body.ok).toBe(runs);
+    }
+    daemon.engine.setPermissionMode('jev-decides');
 
     // Calling mcp.apps.callTool with updateModelContext marks session exposed!
     const exposedSess = daemon.engine.createSession({ projectId: proj.id, title: 'App Exposure', driverId: 'codex' });

@@ -327,7 +327,9 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       if (!rawCmd) { hooks.out('Usage: !<shell command> (attach to next prompt) or !!<shell command> (local only)\n'); return; }
       const res = sshClient
         ? await (async () => {
-            const curMode = state.activeModeOverride ?? activeClient.getState().permissionMode;
+            const level = activeClient.getState();
+            const curMode = state.activeModeOverride ?? level.permissionMode;
+            const isHigh = !state.activeModeOverride && curMode === 'jev-decides' && level.autonomyLevel === 'high';
             const dec = await evaluateSshPolicy({
               sessionId: curSid,
               toolName: 'ssh.exec',
@@ -338,6 +340,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
               command: rawCmd,
               sandboxed: false,
               typedByUser: true,
+              ownerPresent: isHigh || curMode === 'just-vibes' || curMode === 'yolo',
               rawInput: { command: rawCmd },
             });
             if (dec.action === 'deny') {

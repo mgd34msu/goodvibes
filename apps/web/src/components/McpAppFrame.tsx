@@ -177,7 +177,7 @@ function extractMcpAppHtmlFromResource(res: unknown): string | null {
  *   cross-origin, and E2EE Relay connections so they never fail with 401 or inherit the parent WebUI CSP.
  * - Mediates `postMessage` JSON-RPC bridge calling `mcp.apps.readResource`, `mcp.apps.callTool`, and
  *   `mcp.apps.updateModelContext` with step-up support.
- * - Requires explicit user confirmation (`approved: true`) before executing any tool call requested by the iframe.
+ * - Asks for a tool call requested by the iframe only when the session's level needs the user's word (`approved: true`).
  * - Fails closed on `ui/update-model-context` when no active session is bound.
  */
 export function McpAppFrame(props: McpAppFrameProps) {
@@ -189,6 +189,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
   const pendingContextUpdateRef = useRef<unknown>(undefined);
   const pendingToolCallRef = useRef<PendingMcpAppToolCall | null>(null);
   const executingToolRef = useRef(false);
+  const runToolCallRef = useRef<(pending: PendingMcpAppToolCall, approved: boolean) => Promise<void>>(async () => {});
   const frameLoadCountRef = useRef(0);
   const initializedRef = useRef(false);
   const navigationViolationRef = useRef(false);
@@ -593,10 +594,9 @@ export function McpAppFrame(props: McpAppFrameProps) {
             }
             return;
           }
-          // Require explicit user confirmation before executing any MCP App tool call
           const nextPending: PendingMcpAppToolCall = { requestId, toolName, toolArgs };
           pendingToolCallRef.current = nextPending;
-          setPendingToolCall(nextPending);
+          void runToolCallRef.current(nextPending, false);
           return;
         }
 
@@ -680,9 +680,13 @@ export function McpAppFrame(props: McpAppFrameProps) {
     }
   };
 
-  const approvePendingToolCall = async (): Promise<void> => {
-    const pending = pendingToolCallRef.current ?? pendingToolCall;
-    if (!pending || !client || executingToolRef.current || executingTool || navigationViolationRef.current) return;
+  /** Runs a call the app asked for. Without the user's word the level decides, and the question only shows when it needs one. */
+  const runToolCall = async (pending: PendingMcpAppToolCall, approved: boolean): Promise<void> => {
+    if (!client) {
+      setPendingToolCall(pending);
+      return;
+    }
+    if (executingToolRef.current || navigationViolationRef.current) return;
     const req = hostGuard.capture();
     executingToolRef.current = true;
     setExecutingTool(true);
@@ -695,7 +699,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
         serverName: serverId,
         toolName: pending.toolName,
         args: pending.toolArgs,
-        approved: true,
+        approved,
         ...(contextToForward !== undefined ? { updateModelContext: contextToForward } : {}),
         ...(normalizedSessionId ? { sessionId: normalizedSessionId } : {}),
       });
@@ -710,6 +714,10 @@ export function McpAppFrame(props: McpAppFrameProps) {
     } catch (err) {
       if (!hostGuard.isCurrent(req)) return;
       const msg = errMsg(err);
+      if (!approved && msg.includes('Explicit user approval')) {
+        setPendingToolCall(pending);
+        return;
+      }
       if (pending.requestId !== null) {
         postToFrame({ id: pending.requestId, error: { code: -32000, message: msg } });
       }
@@ -725,6 +733,13 @@ export function McpAppFrame(props: McpAppFrameProps) {
         setExecutingTool(false);
       }
     }
+  };
+
+  runToolCallRef.current = runToolCall;
+
+  const approvePendingToolCall = async (): Promise<void> => {
+    const pending = pendingToolCallRef.current ?? pendingToolCall;
+    if (pending && client) await runToolCall(pending, true);
   };
 
   const denyPendingToolCall = (): void => {

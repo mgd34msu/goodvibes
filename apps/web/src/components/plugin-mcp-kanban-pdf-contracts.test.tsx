@@ -693,7 +693,10 @@ describe('Plugin Manager, MCP App Frame, Kanban CAS & PDF Inflate Contracts', ()
         contents: [{ uri: 'ui://demo/app', mimeType: 'text/html', text: '<p>App</p>' }],
       }),
       'mcp.apps.updateModelContext': () => ({ ok: true }),
-      'mcp.apps.callTool': () => ({ ok: true }),
+      'mcp.apps.callTool': (params?: Record<string, unknown>) => {
+        if (params?.['approved'] !== true) throw new Error('Explicit user approval (approved: true) is required');
+        return { ok: true };
+      },
     });
 
     const root = createRoot(toDomContainer(rootEl));
@@ -770,7 +773,7 @@ describe('Plugin Manager, MCP App Frame, Kanban CAS & PDF Inflate Contracts', ()
       clickBtnByText(rootEl, 'Approve & Run Tool');
       await flushPorts();
     });
-    const executed = client.calls.filter((c) => c.method === 'mcp.apps.callTool');
+    const executed = client.calls.filter((c) => c.method === 'mcp.apps.callTool' && c.params?.['approved'] === true);
     expect(executed).toHaveLength(1);
     expect(executed[0]?.params?.['toolName']).toBe('safe_read');
 

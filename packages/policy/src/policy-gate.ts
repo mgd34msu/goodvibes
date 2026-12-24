@@ -478,6 +478,11 @@ export class PolicyGate {
     this.semanticAllowCache.clear();
   }
 
+  /** Whether a level runs without waiting for anyone: Max and YOLO, and Medium and High while no decision model answers. */
+  runsLikeMax(mode: PermissionMode): boolean {
+    return mode === 'yolo' || mode === 'just-vibes' || (mode === 'jev-decides' && (!this.jev || this.modelFailing));
+  }
+
   /** The decision model that is set did not answer the last time it was asked. */
   isModelFailing(): boolean {
     return this.modelFailing;

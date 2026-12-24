@@ -647,7 +647,10 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
         }],
       }),
       'mcp.apps.updateModelContext': () => ({ ok: true, exposed: true }),
-      'mcp.apps.callTool': () => ({ ok: true, output: 'Merged #42' }),
+      'mcp.apps.callTool': (params?: Record<string, unknown>) => {
+        if (params?.['approved'] !== true) throw new Error('Explicit user approval (approved: true) is required');
+        return { ok: true, output: 'Merged #42' };
+      },
     };
 
     // 1. Same-origin cookie-authenticated client prefers direct opaque-origin src
@@ -757,7 +760,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       clickBtnByText(rootEl, 'Approve & Run Tool');
       await flushPorts();
     });
-    const callToolReq = client.calls.find((c) => c.method === 'mcp.apps.callTool');
+    const callToolReq = client.calls.findLast((c) => c.method === 'mcp.apps.callTool');
     expect(callToolReq?.params).toEqual({
       serverName: 'github',
       toolName: 'merge_pr',

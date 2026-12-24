@@ -273,7 +273,7 @@ export async function assertSafeSubmissionActionImpl(
     targetLabel: string,
     confirmed?: boolean,
   ): Promise<void> {
-    if (confirmed) return;
+    if (confirmed || host.runsWithoutAsking?.(page.sessionId)) return;
     const safeLabel = host.scrubForPage(targetLabel, page.pageId, page.sessionId);
     const safeUrl = host.scrubForPage(page.url, page.pageId, page.sessionId);
     const port = host.judgmentPort?.();

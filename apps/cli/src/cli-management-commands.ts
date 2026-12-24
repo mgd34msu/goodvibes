@@ -274,6 +274,7 @@ export async function handleDoctorCommand(input: {
       riskClass,
       summary: targetExpr,
       mode,
+      ownerPresent: mode === 'just-vibes' || mode === 'yolo',
       ...(toolName === 'exec' || toolName === 'bg_exec' ? { command: isToolName ? tokens.slice(1).join(' ') : targetExpr } : {}),
       ...(isToolName && PATH_BASED_TOOLS.has(toolName) && tokens[1] ? { targetPaths: [tokens[1]] } : {}),
     });

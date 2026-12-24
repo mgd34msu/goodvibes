@@ -567,6 +567,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onChannelInbound?: ((msg: { readonly channelId: string; readonly sender: string; readonly content: string; readonly sessionId?: string | undefined }) => Promise<void> | void) | undefined;
   readonly screenUntrustedContent?: ((origin: string, rawText: string) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>) | undefined;
   readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
+  readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly requireOsContainment?: (() => boolean) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly hasAnyNonOwnerSession?: (() => boolean) | undefined;
@@ -1054,6 +1055,7 @@ export function createDefaultOptInCatalog(deps: {
         secretValuesProvider: deps.getExtraSecrets,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
+        runsWithoutAsking: deps.runsWithoutAsking,
         cardFieldGuard,
         ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
       }), {

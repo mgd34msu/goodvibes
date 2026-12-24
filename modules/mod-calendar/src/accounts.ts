@@ -6,14 +6,20 @@ import {
   assertSafePublicHttpsUrl,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
-  readBoundedTextStrict,
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { assertSafeAttendeeEmail, assertSafeCaldavBaseUrl, isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
+import { MAX_CALENDAR_BYTES, tooLargeError } from './ics-parts.ts';
 import { hasTable } from './migrations.ts';
 import { isValidCalendarDate, zonedWallClockToUtcMs } from './timezone.ts';
 import { resolveTimeZoneName } from './zone-names.ts';
+
+/** A large feed takes its time. It is given up when it sends nothing for a while, or takes too long in all. */
+const FEED_SILENCE_MS = 30_000;
+const FEED_LOAD_MS = 150_000;
+/** How far the size of a feed that is too large is counted. */
+const FEED_COUNTED_BYTES = 4 * MAX_CALENDAR_BYTES;
 
 export type CalendarAccountProvider = 'google-oauth' | 'msgraph-oauth' | 'caldav';
 
@@ -1191,6 +1197,11 @@ export class CalendarAccountRegistry {
     return removed;
   }
 
+  /** The next sync of this feed reads all of it, whether it changed or not. */
+  readFeedAgain(id: string): void {
+    this.db.query('UPDATE mod_calendar_subscriptions SET etag = NULL WHERE id = ?').run(id);
+  }
+
   /** Two feeds in one calendar can hold the same event. After one of them loses it, the other is read in full, not "not modified". */
   readSharedFeedsAgain(id: string): void {
     this.db.query(
@@ -1222,9 +1233,11 @@ export class CalendarAccountRegistry {
     options?: { readonly deferCommit?: boolean | undefined },
   ): Promise<{
     readonly notModified: boolean;
-    readonly icsText?: string | undefined;
+    /** The text of the feed, in the pieces it arrived in. */
+    readonly icsPieces?: readonly string[] | undefined;
     readonly etag?: string | undefined;
     readonly calendarId: string;
+    readonly label: string;
   }> {
     this.assertNotDisposed();
     const sub = this.listSubscriptions().find((s) => s.id === subscriptionId);
@@ -1250,41 +1263,76 @@ export class CalendarAccountRegistry {
     }
     this.assertNotDisposed();
     const cleanSubEtag = sub.etag?.replace(/[\r\n\0]+/g, '').trim() || undefined;
+    const stalled = new AbortController();
+    const patience = setTimeout(() => stalled.abort(new Error('The address of this calendar stopped answering')), FEED_SILENCE_MS);
     let resp: Response;
+    let icsPieces: readonly string[] = [];
     try {
       resp = await this.publicRequest(rawUrl, {
         requireHttps: true,
         headers: cleanSubEtag ? { 'if-none-match': cleanSubEtag } : {},
-        signal: this.combineSignal(15_000),
+        signal: AbortSignal.any([stalled.signal, this.combineSignal(FEED_LOAD_MS)]),
       });
+      if (resp.ok) icsPieces = await this.readFeedText(resp, `"${sub.label}"`, () => patience.refresh());
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(scrubSubscriptionErrorMessage(msg, rawUrl, this.getExtraSecrets?.()));
+    } finally {
+      clearTimeout(patience);
     }
     this.assertNotDisposed();
     if (resp.status === 304) {
       await resp.body?.cancel().catch(() => {});
       this.assertNotDisposed();
       this.db.query('UPDATE mod_calendar_subscriptions SET last_synced_at = ? WHERE id = ?').run(Date.now(), subscriptionId);
-      return { notModified: true, calendarId: sub.calendarId, ...(sub.etag ? { etag: sub.etag } : {}) };
+      return { notModified: true, calendarId: sub.calendarId, label: sub.label, ...(sub.etag ? { etag: sub.etag } : {}) };
     }
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`ICS subscription fetch failed: HTTP ${resp.status}`);
     }
-    let icsText: string;
-    try {
-      icsText = await readBoundedTextStrict(resp, 2 * 1024 * 1024, 'ICS subscription');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new Error(scrubSubscriptionErrorMessage(msg, rawUrl, this.getExtraSecrets?.()));
-    }
-    this.assertNotDisposed();
     const etag = resp.headers.get('etag')?.replace(/[\r\n\0]+/g, '').trim() || undefined;
     if (!options?.deferCommit) {
       this.commitSubscriptionSync(subscriptionId, etag);
     }
-    return { notModified: false, icsText, calendarId: sub.calendarId, ...(etag ? { etag } : {}) };
+    return { notModified: false, icsPieces, calendarId: sub.calendarId, label: sub.label, ...(etag ? { etag } : {}) };
+  }
+
+  /** The text of a feed. The rest of one that is too large is only counted, so that the person can be told how large it is. */
+  private async readFeedText(resp: Response, what: string, onData: () => void): Promise<string[]> {
+    if (!resp.body) return [];
+    const announced = Number(resp.headers.get('content-length') ?? 0);
+    if (announced > MAX_CALENDAR_BYTES) {
+      await resp.body.cancel().catch(() => {});
+      throw tooLargeError(what, announced);
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    const pieces: string[] = [];
+    let bytes = 0;
+    try {
+      while (bytes <= FEED_COUNTED_BYTES) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        onData();
+        bytes += value.byteLength;
+        if (bytes <= MAX_CALENDAR_BYTES) pieces.push(decoder.decode(value, { stream: true }));
+        else pieces.length = 0;
+      }
+      if (bytes > FEED_COUNTED_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw tooLargeError(what, FEED_COUNTED_BYTES, true);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (bytes > MAX_CALENDAR_BYTES) throw tooLargeError(what, bytes);
+    pieces.push(decoder.decode());
+    return pieces.filter((piece) => piece !== '');
+  }
+
+  hasSubscription(id: string): boolean {
+    return this.db.query<{ id: string }, [string]>('SELECT id FROM mod_calendar_subscriptions WHERE id = ?').get(id) !== null;
   }
 
   /** Persist a subscription's ETag and last-sync timestamp after import completes. */

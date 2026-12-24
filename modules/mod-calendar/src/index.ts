@@ -37,7 +37,18 @@ import {
   resolveContainedCaldavResourceUrl,
   type RsvpStatus,
 } from './caldav.ts';
-import { createIcsTimeReader, type IcsTime } from './ics-times.ts';
+import {
+  ArrivingFiles,
+  inSlices,
+  MAX_CALENDAR_BYTES,
+  MAX_CALENDAR_EVENTS,
+  surveyIcs,
+  tooLargeError,
+  tooManyEventsError,
+  unfoldedLines,
+  type IcsSurvey,
+} from './ics-parts.ts';
+import { createIcsTimeReader, type IcsTime, type IcsTimeReader } from './ics-times.ts';
 import {
   isValidCalendarDate,
   isValidIanaTimeZone,
@@ -93,6 +104,8 @@ interface CalendarEventRow {
   readonly id: string;
   readonly calendar_id: string;
   readonly title: string;
+  readonly start_ms: number;
+  readonly end_ms: number;
   readonly start_iso: string;
   readonly end_iso: string;
   readonly location: string | null;
@@ -301,8 +314,8 @@ const MAX_RRULE_INTERVAL = 10_000;
 /** The most events the agent is given for one question. */
 const MAX_AGENT_EVENTS = 500;
 const MAX_RRULE_LENGTH = 1_024;
-const MAX_ICS_BYTES = 2 * 1024 * 1024;
-const MAX_IMPORT_ICS_EVENTS = 2_000;
+/** How many stored events are looked at in one go for whether their feed still has them. */
+const ROWS_AT_A_STRETCH = 200;
 const MAX_GOOGLE_PAGES = 100;
 /** A year of a busy calendar, with every date of its series. */
 const MAX_RANGE_EVENTS = 5_000;
@@ -426,11 +439,17 @@ export function parseIcsEvents(
   accountId?: string,
   localTimeZone?: string,
 ): ParsedIcsEvent[] {
-  const unfolded = icsText.replace(/\r?\n[ \t]/g, '');
-  const lines = unfolded.split(/\r?\n/);
-  const times = createIcsTimeReader(lines, localTimeZone);
-  const events: ParsedIcsEvent[] = [];
+  const lines = [...unfoldedLines([icsText])];
+  const read = createIcsEventReader(calendarId, accountId, createIcsTimeReader(lines, localTimeZone));
+  return lines.map(read).filter((ev): ev is ParsedIcsEvent => ev !== undefined);
+}
 
+/** Reads the unfolded lines of a calendar one after the other. The line that ends an event gives that event, if it can be read. */
+function createIcsEventReader(
+  calendarId: string,
+  accountId: string | undefined,
+  times: IcsTimeReader,
+): (rawLine: string) => ParsedIcsEvent | undefined {
   let inEvent = false;
   let childDepth = 0;
   let uid = '';
@@ -453,7 +472,7 @@ export function parseIcsEvents(
   const unescapeIcs = (s: string): string =>
     s.replace(/\\([nN,\\;])/g, (_, ch: string) => (ch === 'n' || ch === 'N' ? '\n' : ch));
 
-  for (const rawLine of lines) {
+  return (rawLine) => {
     const line = rawLine.trim();
     if (/^BEGIN:VEVENT$/i.test(line)) {
       inEvent = true;
@@ -461,7 +480,7 @@ export function parseIcsEvents(
       uid = ''; summary = ''; dtStartRaw = ''; dtStartTzid = undefined; dtEndRaw = ''; dtEndTzid = undefined; durationRaw = '';
       location = ''; description = ''; rrule = ''; exdatesRaw = []; rdatesRaw = [];
       recurrenceRaw = undefined; organizer = undefined; attendees = []; cancelled = false;
-      continue;
+      return undefined;
     }
     if (/^END:VEVENT$/i.test(line)) {
       inEvent = false;
@@ -470,7 +489,7 @@ export function parseIcsEvents(
       const trimmedSummary = unescapeIcs(summary).trim();
       if (trimmedSummary && startParsed) {
         const startMs = Date.parse(startParsed.iso);
-        if (Number.isNaN(startMs)) continue;
+        if (Number.isNaN(startMs)) return undefined;
         const endParsed = times.read(dtEndRaw, dtEndTzid ?? dtStartTzid);
         const listed = (raw: readonly RawIcsTime[]): string[] =>
           raw.map((r) => times.readListedDate(r.value, r.tzid, startParsed)?.iso).filter((iso): iso is string => iso !== undefined);
@@ -507,15 +526,14 @@ export function parseIcsEvents(
         } else {
           endMs = startMs + 3_600_000;
         }
-        if (!Number.isFinite(endMs) || Math.abs(endMs) > MAX_SAFE_DATE_MS || endMs < startMs) continue;
+        if (!Number.isFinite(endMs) || Math.abs(endMs) > MAX_SAFE_DATE_MS || endMs < startMs) return undefined;
         const endIso = new Date(endMs).toISOString();
         const safeRrule = rrule && rrule.length <= MAX_RRULE_LENGTH && !/[\r\n\0]/.test(rrule) && hasValidRruleInterval(rrule) ? rrule : '';
         const baseId = uid ? icsEventId(calendarId, uid, accountId) : undefined;
         const id = baseId && recurrenceId ? `${baseId}@${Date.parse(recurrenceId)}` : baseId;
         const recurrenceAsUtc = recurrenceRaw ? parseIcsZonedDateTime(recurrenceRaw.value, recurrenceRaw.tzid)?.iso : undefined;
         const formerId = baseId && recurrenceAsUtc ? `${baseId}@${Date.parse(recurrenceAsUtc)}` : undefined;
-        if (events.length >= MAX_IMPORT_ICS_EVENTS) break;
-        events.push({
+        return {
           ...(id ? { id } : {}),
           ...(formerId && formerId !== id ? { formerId } : {}),
           calendarId,
@@ -534,22 +552,22 @@ export function parseIcsEvents(
           ...(organizer ? { organizer } : {}),
           ...(attendees.length > 0 ? { attendees } : {}),
           ...(uid ? { remoteUid: uid } : {}),
-        });
+        };
       }
-      continue;
+      return undefined;
     }
-    if (!inEvent) continue;
+    if (!inEvent) return undefined;
     if (/^BEGIN:/i.test(line)) {
       childDepth += 1;
-      continue;
+      return undefined;
     }
     if (/^END:/i.test(line) && childDepth > 0) {
       childDepth -= 1;
-      continue;
+      return undefined;
     }
-    if (childDepth > 0) continue;
+    if (childDepth > 0) return undefined;
     const colon = findUnquotedColon(line);
-    if (colon <= 0) continue;
+    if (colon <= 0) return undefined;
     const { name, params, quotedParams } = parseIcsPropertyParams(line.slice(0, colon));
     const val = line.slice(colon + 1);
     if (name === 'UID') uid = val;
@@ -578,8 +596,8 @@ export function parseIcsEvents(
         });
       }
     }
-  }
-  return events;
+    return undefined;
+  };
 }
 
 /** Serialize calendar events into an RFC 5545 iCalendar (`.ics`) document with 75-octet UTF-8 line folding. */
@@ -650,6 +668,25 @@ export function exportEventsToIcs(events: readonly CalendarEventRecord[]): strin
 }
 
 const RRULE_DAYS: Readonly<Record<string, number>> = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
+
+/**
+ * Whether a series is certainly over at `fromMs`. That spares working out its dates: a calendar of some years holds thousands
+ * of finished series. In doubt it says no.
+ */
+function isSeriesOver(row: CalendarEventRow, fromMs: number): boolean {
+  if (!row.rrule || row.rdates_json) return false;
+  const lastsMs = Math.max(0, row.end_ms - row.start_ms);
+  const until = /(?:^|;)UNTIL=(\d{4})(\d{2})(\d{2})(?:T(?:[01]\d|2[0-3])[0-5]\d[0-5]\dZ?)?(?:;|$)/.exec(row.rrule);
+  if (until && isValidCalendarDate(Number(until[1]), Number(until[2]), Number(until[3]))) {
+    // Two days: the date may be on the clock of any time zone, and the time of day comes on top.
+    return safeUtcDateMs(Number(until[1]), Number(until[2]) - 1, Number(until[3])) + 2 * DAY_MS + lastsMs < fromMs;
+  }
+  const simple = /^FREQ=(DAILY|WEEKLY)(?:;(?:INTERVAL=\d+|COUNT=\d+|WKST=[A-Z]{2}))*$/.exec(row.rrule);
+  const count = Number(/;COUNT=(\d+)/.exec(row.rrule)?.[1] ?? 0);
+  if (!simple || count < 1) return false;
+  const interval = Number(/;INTERVAL=(\d+)/.exec(row.rrule)?.[1] ?? 1);
+  return row.start_ms + (count + 1) * interval * (simple[1] === 'DAILY' ? DAY_MS : 7 * DAY_MS) + 2 * DAY_MS + lastsMs < fromMs;
+}
 
 /**
  * DST-aware RFC 5545 RRULE expander (`DAILY`, `WEEKLY`, `MONTHLY`, `YEARLY` with `INTERVAL`, `COUNT`,
@@ -1252,6 +1289,8 @@ function normalizeCalendarSessionId(
 
 export class CalendarStore {
   readonly accounts: CalendarAccountRegistry;
+  private readonly feedSyncs = new Map<string, Promise<{ readonly notModified: boolean; readonly imported: number }>>();
+  private readonly feedsBeingRemoved = new Set<string>();
   private readonly disposeController = new AbortController();
   private disposed = false;
 
@@ -1666,6 +1705,7 @@ export class CalendarStore {
     const zone = timeZone && isValidIanaTimeZone(timeZone) ? timeZone : this.localTimeZone();
     const fromDateMs = clockAsUtcMs(from.ms, zone);
     const toDateMs = Math.max(fromDateMs, clockAsUtcMs(to.ms, zone) - 1);
+    const earliestMs = Math.min(from.ms, fromDateMs);
     const latestStartMs = Math.max(to.ms, toDateMs);
 
     const nonRecurringRows = this.db.query<CalendarEventRow, [number, number, number, number, number, number, string | null, string | null, number]>(
@@ -1675,13 +1715,13 @@ export class CalendarStore {
           AND (? IS NULL OR calendar_id = ?)
         ORDER BY start_ms ASC LIMIT ?`,
     ).all(
-      Math.min(from.ms, fromDateMs), latestStartMs, fromDateMs, toDateMs, from.ms, to.ms,
+      earliestMs, latestStartMs, fromDateMs, toDateMs, from.ms, to.ms,
       calendarId ?? null, calendarId ?? null, clampedLimit,
     );
 
-    const recurringRows = this.db.query<CalendarEventRow, [number, string | null, string | null, number]>(
-      'SELECT * FROM mod_calendar_events WHERE ((rrule IS NOT NULL AND start_ms <= ?) OR rdates_json IS NOT NULL) AND (? IS NULL OR calendar_id = ?) ORDER BY start_ms ASC LIMIT ?',
-    ).all(latestStartMs, calendarId ?? null, calendarId ?? null, 2000);
+    const recurringRows = this.db.query<CalendarEventRow, [number, string | null, string | null]>(
+      'SELECT * FROM mod_calendar_events WHERE ((rrule IS NOT NULL AND start_ms <= ?) OR rdates_json IS NOT NULL) AND (? IS NULL OR calendar_id = ?) ORDER BY start_ms ASC',
+    ).all(latestStartMs, calendarId ?? null, calendarId ?? null).filter((row) => !isSeriesOver(row, earliestMs));
 
     // Also fetch RECURRENCE-ID overrides whose rescheduled time moved outside [from, to] so we never emit ghost original slots
     const overrideRows = this.db.query<
@@ -1708,8 +1748,13 @@ export class CalendarStore {
       }
     }
 
+    // With as many single events as asked for, a date after the last of them is not in the answer. Two days for the time zones.
+    const lastStartMs = nonRecurringRows.length === clampedLimit
+      ? nonRecurringRows[clampedLimit - 1]!.start_ms + 2 * DAY_MS
+      : Number.POSITIVE_INFINITY;
     const out: CalendarEventRecord[] = nonRecurringRows.map((r) => this.mapRow(r));
     for (const row of recurringRows) {
+      if (row.start_ms > lastStartMs && !row.rdates_json) continue;
       const rec = this.mapRow(row);
       if (rec.rrule || (rec.rdates && rec.rdates.length > 0)) {
         const acctScope = rec.accountId ?? '';
@@ -1725,7 +1770,7 @@ export class CalendarStore {
           out.push(...expandRruleOccurrences(
             rec,
             rec.allDay ? fromDateMs : from.ms,
-            rec.allDay ? toDateMs : to.ms,
+            Math.min(rec.allDay ? toDateMs : to.ms, lastStartMs),
             clampedLimit,
             mergedOverrides,
           ));
@@ -1975,41 +2020,65 @@ export class CalendarStore {
     return finalRecord;
   }
 
-  /** `timeZone` is the clock for times the file gives without a zone (default: the owner's). */
-  importIcs(icsText: string, calendarId = 'imported', untrustedExternal = false, timeZone?: string): { readonly imported: number } {
-    if (Buffer.byteLength(icsText, 'utf8') > MAX_ICS_BYTES) {
-      throw new Error(`ICS payload exceeds maximum allowed size (${MAX_ICS_BYTES} bytes)`);
-    }
-    return { imported: this.storeIcs(icsText, calendarId, untrustedExternal, timeZone).imported };
+  /** Store the events of a file. `timeZone` is the clock for times it gives without a zone (default: the owner's). */
+  async importIcs(
+    ics: string | readonly string[],
+    calendarId = 'imported',
+    untrustedExternal = false,
+    timeZone?: string,
+  ): Promise<{ readonly imported: number }> {
+    const pieces = typeof ics === 'string' ? [ics] : ics;
+    const bytes = pieces.reduce((sum, piece) => sum + Buffer.byteLength(piece, 'utf8'), 0);
+    if (bytes > MAX_CALENDAR_BYTES) throw tooLargeError('This file', bytes);
+    const survey = await surveyIcs(pieces);
+    if (survey.events > MAX_CALENDAR_EVENTS) throw tooManyEventsError('This file', survey.events);
+    const { imported } = await this.storeIcs(pieces, survey, { calendarId, untrustedExternal, timeZone });
+    return { imported };
   }
 
-  /** Store the events of a file or a feed. `complete` says whether all of it was there and read. */
-  private storeIcs(
-    icsText: string,
-    calendarId: string,
-    untrustedExternal: boolean,
-    timeZone?: string,
-    subscriptionId?: string,
-  ): { readonly imported: number; readonly storedIds: ReadonlySet<string>; readonly complete: boolean } {
-    const parsed = parseIcsEvents(icsText, calendarId, undefined, timeZone ?? this.localTimeZone());
+  /**
+   * Store the events of a file or a feed, some milliseconds at a time. Each stretch is stored for good before others get their
+   * turn, so a calendar that breaks off in between has some of its events up to date and has lost none.
+   */
+  private async storeIcs(pieces: readonly string[], survey: IcsSurvey, into: {
+    readonly calendarId: string;
+    readonly untrustedExternal: boolean;
+    readonly timeZone?: string | undefined;
+    readonly subscriptionId?: string | undefined;
+  }): Promise<{ readonly imported: number; readonly storedIds: ReadonlySet<string> }> {
+    const { calendarId, untrustedExternal, subscriptionId } = into;
+    const times = createIcsTimeReader(survey.zoneLines, into.timeZone ?? this.localTimeZone());
+    const read = createIcsEventReader(calendarId, undefined, times);
+    const lines = unfoldedLines(pieces);
     const storedIds = new Set<string>();
     let imported = 0;
-    this.db.transaction(() => {
-      for (const ev of parsed) {
-        if (ev.id) storedIds.add(ev.id);
-        try {
-          storedIds.add(this.upsert({ ...ev, untrustedExternal, ...(subscriptionId ? { subscriptionId } : {}) }).id);
-          // The same moved date as 4.3.0 stored it, for a time it did not work out: without this it would show twice.
-          if (ev.formerId) this.db.query('DELETE FROM mod_calendar_events WHERE id = ? AND untrusted_external = 1').run(ev.formerId);
-          imported += 1;
-        } catch {
-          // Isolate malformed VEVENT (e.g. invalid RRULE/control characters/ownership collision)
-          // so a single poison VEVENT never aborts importing the rest of the ICS feed.
-        }
+    await inSlices(() => {
+      const next = lines.next();
+      if (next.done) return false;
+      const ev = read(next.value);
+      if (!ev) return true;
+      if (ev.id) storedIds.add(ev.id);
+      try {
+        storedIds.add(this.upsert({ ...ev, untrustedExternal, ...(subscriptionId ? { subscriptionId } : {}) }).id);
+        // The same moved date as 4.3.0 stored it, for a time it did not work out: without this it would show twice.
+        if (ev.formerId) this.db.query('DELETE FROM mod_calendar_events WHERE id = ? AND untrusted_external = 1').run(ev.formerId);
+        imported += 1;
+      } catch {
+        // Isolate malformed VEVENT (e.g. invalid RRULE/control characters/ownership collision)
+        // so a single poison VEVENT never aborts importing the rest of the ICS feed.
       }
-    })();
-    const complete = parsed.length < MAX_IMPORT_ICS_EVENTS && /^\uFEFF?\s*BEGIN:VCALENDAR\b[\s\S]*\nEND:VCALENDAR\s*$/i.test(icsText);
-    return { imported, storedIds, complete };
+      return true;
+    }, (run) => this.storeSlice(run, subscriptionId));
+    return { imported, storedIds };
+  }
+
+  /** One stretch of a long store: all of it or nothing, and not into a calendar that is gone by now. */
+  private storeSlice(run: () => void, subscriptionId?: string): void {
+    this.assertNotDisposed();
+    if (subscriptionId && (this.feedsBeingRemoved.has(subscriptionId) || !this.accounts.hasSubscription(subscriptionId))) {
+      throw new Error(`Calendar subscription "${subscriptionId}" was removed while it was syncing`);
+    }
+    this.db.transaction(run)();
   }
 
   /**
@@ -2091,30 +2160,71 @@ export class CalendarStore {
     return exportEventsToIcs(exportedEvents);
   }
 
-  async syncSubscription(subscriptionId: string): Promise<{ readonly notModified: boolean; readonly imported: number }> {
+  /** Sync a feed. Asked again while it is at it, it gives the outcome of that same sync. */
+  syncSubscription(subscriptionId: string): Promise<{ readonly notModified: boolean; readonly imported: number }> {
+    const running = this.feedSyncs.get(subscriptionId);
+    if (running) return running;
+    const sync = this.syncFeed(subscriptionId).finally(() => this.feedSyncs.delete(subscriptionId));
+    this.feedSyncs.set(subscriptionId, sync);
+    return sync;
+  }
+
+  private async syncFeed(subscriptionId: string): Promise<{ readonly notModified: boolean; readonly imported: number }> {
     this.assertNotDisposed();
     const res = await this.accounts.fetchSubscriptionIcs(subscriptionId, { deferCommit: true });
     this.assertNotDisposed();
-    if (res.notModified || !res.icsText) return { notModified: true, imported: 0 };
-    const { icsText, calendarId, etag } = res;
-    if (!this.accounts.listSubscriptions().some((sub) => sub.id === subscriptionId)) {
-      throw new Error(`Calendar subscription "${subscriptionId}" was removed while it was syncing`);
+    if (res.notModified || !res.icsPieces?.length) return { notModified: true, imported: 0 };
+    const survey = await surveyIcs(res.icsPieces);
+    if (survey.events > MAX_CALENDAR_EVENTS) throw tooManyEventsError(`"${res.label}"`, survey.events);
+    const { imported, storedIds } = await this.storeIcs(res.icsPieces, survey, {
+      calendarId: res.calendarId,
+      untrustedExternal: true,
+      subscriptionId,
+    });
+    const slice = (run: () => void): void => this.storeSlice(run, subscriptionId);
+    if (survey.whole) {
+      const removed = await this.removeFromFeed(subscriptionId, (row) => storedIds.has(row.id) || isUnreadEvent(row, survey.uids), slice);
+      if (removed > 0) this.accounts.readSharedFeedsAgain(subscriptionId);
     }
-    return this.db.transaction(() => {
-      const { imported, storedIds, complete } = this.storeIcs(icsText, calendarId, true, undefined, subscriptionId);
-      if (complete) {
-        const uids = icsUids(icsText);
-        const rows = this.db.query<SyncedRow, [string]>(
-          `SELECT ${SYNCED_ROW_COLUMNS} FROM mod_calendar_events WHERE subscription_id = ?`,
-        ).all(subscriptionId);
-        if (this.removeGone(rows, (row) => storedIds.has(row.id) || isUnreadEvent(row, uids)) > 0) {
-          this.accounts.readSharedFeedsAgain(subscriptionId);
-        }
-      }
-      // Without its etag, a feed that broke off is read again at the next sync.
-      this.accounts.commitSubscriptionSync(subscriptionId, complete ? etag : undefined);
-      return { notModified: false, imported };
-    })();
+    // Without its etag, a feed that broke off is read again at the next sync.
+    slice(() => this.accounts.commitSubscriptionSync(subscriptionId, survey.whole ? res.etag : undefined));
+    return { notModified: false, imported };
+  }
+
+  /** Remove a feed with its events, some milliseconds at a time. The feed itself goes last: until then it can be removed again. */
+  async removeSubscription(subscriptionId: string): Promise<boolean> {
+    this.assertNotDisposed();
+    this.feedsBeingRemoved.add(subscriptionId);
+    try {
+      // Should the service stop halfway, the next sync reads the feed in full and brings the events back.
+      this.accounts.readFeedAgain(subscriptionId);
+      await this.removeFromFeed(subscriptionId, () => false, (run) => {
+        this.assertNotDisposed();
+        this.db.transaction(run)();
+      });
+      return this.accounts.removeSubscription(subscriptionId);
+    } finally {
+      this.feedsBeingRemoved.delete(subscriptionId);
+    }
+  }
+
+  /** Go through the stored events of a feed and remove those that are gone. Says how many went. */
+  private async removeFromFeed(
+    subscriptionId: string,
+    isStillThere: (row: SyncedRow) => boolean,
+    slice: (run: () => void) => void,
+  ): Promise<number> {
+    let lastRow = 0;
+    let removed = 0;
+    await inSlices(() => {
+      const rows = this.db.query<SyncedRow & { readonly row: number; readonly subscription_id: string | null }, [number, number]>(
+        `SELECT rowid AS row, subscription_id, ${SYNCED_ROW_COLUMNS} FROM mod_calendar_events WHERE rowid > ? ORDER BY rowid LIMIT ?`,
+      ).all(lastRow, ROWS_AT_A_STRETCH);
+      removed += this.removeGone(rows.filter((row) => row.subscription_id === subscriptionId), isStillThere);
+      lastRow = rows.at(-1)?.row ?? lastRow;
+      return rows.length === ROWS_AT_A_STRETCH;
+    }, slice);
+    return removed;
   }
 
   async discoverCalDav(input: {
@@ -3077,6 +3187,7 @@ export function createCalendarModule(
   },
 ): GoodVibesModule {
   let store: CalendarStore | null = null;
+  const arrivingFiles = new ArrivingFiles();
   let disposed = true;
   let generation = 0;
   const getStore = (expectedGen?: number): CalendarStore => {
@@ -3209,13 +3320,22 @@ export function createCalendarModule(
         riskClass: 'admin',
         description: 'Import RFC 5545 iCalendar (.ics) events into the local store (always marks untrustedExternal=true for prompt-injection defense)',
         inputSchema: z.object({
-          ics: z.string().min(1).max(MAX_ICS_BYTES),
+          ics: z.string().min(1),
           calendarId: z.string().optional(),
           timeZone: z.string().optional(),
+          // A file that is too large for one call comes in parts, in their order. It is imported when the last one is there.
+          part: z.object({
+            id: z.string().min(1).max(64),
+            index: z.number().int().min(0),
+            count: z.number().int().positive(),
+            totalBytes: z.number().int().min(0),
+          }).optional(),
         }),
         handler: async (p) => {
           assertOwnerSession('calendar.importIcs');
-          return requireStore().importIcs(p.ics, p.calendarId ?? 'imported', true, p.timeZone);
+          const file = p.part ? arrivingFiles.take(p.part, p.ics) : p.ics;
+          if (file === undefined) return { imported: 0, waitingForMore: true };
+          return requireStore().importIcs(file, p.calendarId ?? 'imported', true, p.timeZone);
         },
       });
       ctx.registerRpc({
@@ -3379,7 +3499,7 @@ export function createCalendarModule(
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
           assertOwnerSession('calendar.subscriptions.remove');
-          return { removed: requireStore().accounts.removeSubscription(p.id) };
+          return { removed: await requireStore().removeSubscription(p.id) };
         },
       });
       ctx.registerRpc({
@@ -3510,6 +3630,7 @@ export function createCalendarModule(
     dispose() {
       disposed = true;
       generation += 1;
+      arrivingFiles.clear();
       store?.dispose();
       store = null;
     },

@@ -7,7 +7,7 @@ import { discoverCaldavCalendars, patchAttendeePartstatInIcs, reportCaldavEvents
 import { CalendarStore, createCalendarModule, removeDateFromIcs } from './index.ts';
 
 describe('mod-calendar', () => {
-  test('upserts events, queries date ranges, rejects invalid intervals, and deletes', () => {
+  test('upserts events, queries date ranges, rejects invalid intervals, and deletes', async () => {
     const db = new Database(':memory:');
     try {
       const store = new CalendarStore(db);
@@ -21,7 +21,7 @@ describe('mod-calendar', () => {
       const ics = store.exportIcs('2026-12-15T00:00:00Z', '2026-12-16T00:00:00Z');
       expect(ics).toContain('BEGIN:VCALENDAR');
       expect(ics).toContain('SUMMARY:Release review');
-      expect(store.importIcs(ics, 'roundtrip').imported).toBeGreaterThanOrEqual(1);
+      expect((await store.importIcs(ics, 'roundtrip')).imported).toBeGreaterThanOrEqual(1);
       expect(store.delete(ev.id)).toBe(true);
     } finally {
       db.close();

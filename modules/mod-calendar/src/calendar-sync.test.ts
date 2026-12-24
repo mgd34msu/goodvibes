@@ -739,7 +739,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     }
   });
 
-  test('exportIcs exports raw recurring masters + RECURRENCE-ID overrides without duplicating RRULE and quotes RFC 5545 CN parameters cleanly', () => {
+  test('exportIcs exports raw recurring masters + RECURRENCE-ID overrides without duplicating RRULE and quotes RFC 5545 CN parameters cleanly', async () => {
     const db1 = new Database(':memory:');
     const db2 = new Database(':memory:');
     try {
@@ -766,7 +766,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
         'END:VCALENDAR',
       ].join('\r\n');
 
-      const imp = store1.importIcs(importedIcs, 'work');
+      const imp = await store1.importIcs(importedIcs, 'work');
       expect(imp.imported).toBe(2);
 
       // Verify parseIcsEvents preserved quoted CN containing comma, semicolon, and colon!
@@ -789,7 +789,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
 
       // Re-importing into a fresh CalendarStore round-trips occurrences and attendee CNs cleanly!
       const store2 = new CalendarStore(db2);
-      const reimp = store2.importIcs(exported, 'work');
+      const reimp = await store2.importIcs(exported, 'work');
       expect(reimp.imported).toBe(2);
 
       const range1 = store1.range('2026-06-01T00:00:00Z', '2026-06-05T00:00:00Z', 'work');
@@ -1502,7 +1502,7 @@ END:VCALENDAR</c:calendar-data>
         secretResolver: (k) => (k === 'GOOGLE_CALENDAR_ACCESS_TOKEN' ? 'gcal-tok-r17' : undefined),
       });
 
-      const imp = store.importIcs(mixedIcs, 'work');
+      const imp = await store.importIcs(mixedIcs, 'work');
       expect(imp.imported).toBe(1);
 
       // expandRruleOccurrences validates date-only UNTIL=YYYYMMDD (impossible 20260230 ignored rather than rolled over to Mar 2)
@@ -1857,7 +1857,7 @@ END:VCALENDAR</c:calendar-data>
       });
 
       // Import trusted calendar event with UID:standup-1
-      const trustedImp = store.importIcs(trustedIcs, 'trusted-work', false);
+      const trustedImp = await store.importIcs(trustedIcs, 'trusted-work', false);
       expect(trustedImp.imported).toBe(1);
       const trustedId = icsEventId('trusted-work', 'standup-1');
       expect(store.get(trustedId)?.title).toBe('Trusted Team Standup');

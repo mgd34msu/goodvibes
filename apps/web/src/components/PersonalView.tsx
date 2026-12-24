@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import { deviceTimeZone, eventDaysInMonth, eventWhen, localDateTimeInput } from '../lib/calendar-dates.ts';
+import { eventDaysInMonth, eventWhen, localDateTimeInput } from '../lib/calendar-dates.ts';
+import { CALENDAR_SYNC_TIMEOUT_MS, importIcs, loadCalendarEvents } from '../lib/calendar-load.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -17,9 +18,6 @@ const PERSONAL_MODS: Record<PersonalTab, string> = {
   home: 'mod-homeassistant',
   profile: 'mod-owner-profile',
 };
-
-/** A large calendar is loaded in many requests. */
-const CALENDAR_SYNC_TIMEOUT_MS = 180_000;
 
 export function PersonalView(props: {
   readonly client: GoodVibesClient | null;
@@ -363,13 +361,13 @@ export function PersonalView(props: {
       } else if (targetTab === 'calendar') {
         const fromIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
         const toIso = new Date(Date.now() + 365 * 86_400_000).toISOString();
-        const [res, accRes, subsRes] = await Promise.all([
-          reqClient.call<{ events: typeof events }>('calendar.range', { fromIso, toIso, timeZone: deviceTimeZone(), limit: 5000 }),
+        const [loaded, accRes, subsRes] = await Promise.all([
+          loadCalendarEvents<(typeof events)[number]>(reqClient, fromIso, toIso),
           reqClient.call<{ accounts: typeof calendarAccounts }>('calendar.accounts.list', {}).catch(() => ({ accounts: [] })),
           reqClient.call<{ subscriptions?: typeof calendarSubs }>('calendar.subscriptions.list', {}).catch(() => ({ subscriptions: [] })),
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setEvents(res.events ?? []);
+        setEvents(loaded);
         setCalendarAccounts(accRes.accounts ?? []);
         setCalendarSubs(subsRes.subscriptions ?? []);
       } else if (targetTab === 'occasions') {
@@ -734,7 +732,7 @@ export function PersonalView(props: {
                         type="button"
                         className="gv-btn"
                         onClick={() => void runGuardedMutation(
-                          (c) => c.call<{ imported?: number; skipped?: boolean }>('calendar.subscriptions.sync', { subscriptionId: sub.id }),
+                          (c) => c.call<{ imported?: number; skipped?: boolean }>('calendar.subscriptions.sync', { subscriptionId: sub.id }, { timeoutMs: CALENDAR_SYNC_TIMEOUT_MS }),
                           async (res) => {
                             await loadTab('calendar');
                             onNotify(
@@ -796,17 +794,12 @@ export function PersonalView(props: {
                     const icsPayload = calImportIcs.trim();
                     const calendarId = calImportCalendarId.trim();
                     void runGuardedMutation(
-                      (c) => c.call<{ imported?: number }>('calendar.importIcs', {
-                        ics: icsPayload,
-                        ...(calendarId ? { calendarId } : {}),
-                        // The file may give times without a zone: they are on the clock of the person reading this page.
-                        timeZone: deviceTimeZone(),
-                      }),
-                      async (res) => {
+                      (c) => importIcs(c, icsPayload, calendarId || undefined),
+                      async (imported) => {
                         setCalImportIcs('');
                         setCalImportCalendarId('');
                         await loadTab('calendar');
-                        onNotify(`Imported ${res.imported ?? 0} calendar event(s)`, 'success');
+                        onNotify(`Imported ${imported} calendar event(s)`, 'success');
                       },
                     );
                   }}

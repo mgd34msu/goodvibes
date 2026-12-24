@@ -31,12 +31,12 @@ describe('calendar dates', () => {
     ]);
   });
 
-  test('an all-day event is on its own date in every time zone, and still is after an export and import', () => {
+  test('an all-day event is on its own date in every time zone, and still is after an export and import', async () => {
     const store = new CalendarStore(new Database(':memory:'));
-    store.importIcs(icsOf(['UID:a', 'SUMMARY:Holiday', 'DTSTART;VALUE=DATE:20270103', 'DTEND;VALUE=DATE:20270104']), 'imported', true);
+    await store.importIcs(icsOf(['UID:a', 'SUMMARY:Holiday', 'DTSTART;VALUE=DATE:20270103', 'DTEND;VALUE=DATE:20270104']), 'imported', true);
     const exported = store.exportIcs('2027-01-01T00:00:00Z', '2027-02-01T00:00:00Z');
     const again = new CalendarStore(new Database(':memory:'));
-    again.importIcs(exported, 'imported', true);
+    await again.importIcs(exported, 'imported', true);
     // Midnight to midnight on January 2, 3 and 4 in each zone.
     for (const [zone, offset] of [['America/Los_Angeles', '-08:00'], ['Europe/Berlin', '+01:00'], ['Pacific/Auckland', '+13:00']] as const) {
       for (const calendar of [store, again]) {
@@ -50,7 +50,7 @@ describe('calendar dates', () => {
 
   test('deleting one date of a series leaves its other dates, and deleting the series leaves nothing of it', async () => {
     const store = new CalendarStore(new Database(':memory:'));
-    store.importIcs(icsOf(
+    await store.importIcs(icsOf(
       ['UID:w', 'SUMMARY:Weekly', 'RRULE:FREQ=WEEKLY;COUNT=4', 'DTSTART;TZID=America/New_York:20270301T110000'],
       ['UID:w', 'RECURRENCE-ID;TZID=America/New_York:20270315T110000', 'SUMMARY:Weekly, moved', 'DTSTART;TZID=America/New_York:20270316T130000'],
       ['UID:x', 'SUMMARY:Another', 'DTSTART:20270301T120000Z'],
@@ -166,14 +166,14 @@ describe('calendar dates', () => {
       },
       feed: (store: CalendarStore) => {
         const { id } = store.accounts.addSubscription({ label: 'F', url: 'https://feed.example.test/a.ics' });
-        return { sync: () => store.syncSubscription(id), remove: () => store.accounts.removeSubscription(id) };
+        return { sync: () => store.syncSubscription(id), remove: () => store.removeSubscription(id) };
       },
     };
     for (const [name, connectTo] of Object.entries(connect)) {
       const db = new Database(':memory:');
       const store = new CalendarStore(db, { secretStore, fetchImpl });
       store.upsert({ title: 'Own', calendarId: 'primary', startIso: inDays(3).toISOString(), endIso: inDays(4).toISOString() });
-      store.importIcs(icsFile('File'), 'imported', true);
+      await store.importIcs(icsFile('File'), 'imported', true);
       const titles = (): string[] => db.query<{ title: string }, []>('SELECT title FROM mod_calendar_events ORDER BY title').all().map((row) => row.title);
       const account = connectTo(store);
       source = ['Kept', 'Deleted'];
@@ -186,8 +186,31 @@ describe('calendar dates', () => {
       source = ['Kept'];
       await account.sync();
       expect([name, ...titles()]).toEqual([name, 'File', 'Kept', 'Own']);
-      expect(account.remove()).toBe(true);
+      expect(await account.remove()).toBe(true);
       expect([name, ...titles()]).toEqual([name, 'File', 'Own']);
     }
+  });
+
+  test('a large feed is stored to its last event and loses what is gone, and one that is too large changes nothing', async () => {
+    let answer = (): Response => new Response('');
+    const feedOf = (from: number, to: number): Response =>
+      new Response(icsOf(...Array.from({ length: to - from }, (_, i) => [`UID:${from + i}`, `SUMMARY:${from + i}`, 'DTSTART:20270301T120000Z'])));
+    const secrets = new Map<string, string>();
+    const db = new Database(':memory:');
+    const store = new CalendarStore(db, {
+      secretStore: { get: (key) => secrets.get(key), set: (key, value) => { secrets.set(key, value); }, delete: (key) => secrets.delete(key) },
+      fetchImpl: Object.assign(async () => answer(), { preconnect: fetch.preconnect }),
+    });
+    const stored = (): unknown => db.query('SELECT COUNT(*) AS events, MIN(CAST(title AS INTEGER)) AS first, MAX(CAST(title AS INTEGER)) AS last FROM mod_calendar_events').get();
+    const { id } = store.accounts.addSubscription({ label: 'Work', url: 'https://feed.example.test/a.ics' });
+    answer = () => feedOf(0, 2_300);
+    await store.syncSubscription(id);
+    expect(stored()).toEqual({ events: 2_300, first: 0, last: 2_299 });
+    answer = () => feedOf(200, 2_300);
+    await store.syncSubscription(id);
+    expect(stored()).toEqual({ events: 2_100, first: 200, last: 2_299 });
+    answer = () => new Response('BEGIN:VCALENDAR', { headers: { 'content-length': String(40 * 1024 * 1024) } });
+    await expect(store.syncSubscription(id)).rejects.toThrow('"Work" was not read: it is 40 MB, and a calendar can be up to 32 MB. Nothing was changed.');
+    expect(stored()).toEqual({ events: 2_100, first: 200, last: 2_299 });
   });
 });

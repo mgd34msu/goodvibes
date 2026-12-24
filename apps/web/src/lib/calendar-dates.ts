@@ -32,9 +32,10 @@ export function eventDaysInMonth(ev: EventDates, year: number, month: number): n
     const start = new Date(ev.startIso);
     return start.getFullYear() === year && start.getMonth() === month ? [start.getDate()] : [];
   }
-  const daysInMonth = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
-  return Array.from({ length: daysInMonth }, (_, i) => i + 1).filter((day) => {
-    const dayMs = Date.UTC(year, month, day);
-    return dayMs >= Date.parse(ev.startIso) && dayMs <= Date.parse(ev.endIso);
-  });
+  const lastMs = Math.min(Date.parse(ev.endIso), Date.UTC(year, month + 1, 0));
+  const days: number[] = [];
+  for (let ms = Math.max(Date.parse(ev.startIso), Date.UTC(year, month, 1)); ms <= lastMs; ms += 86_400_000) {
+    days.push(new Date(ms).getUTCDate());
+  }
+  return days;
 }

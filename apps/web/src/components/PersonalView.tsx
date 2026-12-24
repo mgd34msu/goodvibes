@@ -50,6 +50,7 @@ export function PersonalView(props: {
     readonly startIso: string;
     readonly endIso: string;
     readonly allDay?: boolean | undefined;
+    readonly cancelled?: boolean | undefined;
     readonly location?: string | undefined;
     readonly accountId?: string | undefined;
     readonly organizer?: string | undefined;
@@ -848,7 +849,7 @@ export function PersonalView(props: {
                   const firstDow = viewDate.getDay();
                   const daysInMonth = new Date(year, month + 1, 0).getDate();
                   const cells: Array<number | null> = [...Array<null>(firstDow).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)];
-                  const eventDays = new Set(events.flatMap((ev) => eventDaysInMonth(ev, year, month)));
+                  const eventDays = new Set(events.filter((ev) => !ev.cancelled).flatMap((ev) => eventDaysInMonth(ev, year, month)));
                   const monthLabel = viewDate.toLocaleString(undefined, { month: 'long', year: 'numeric' });
                   const isCurrentMonth = year === now.getFullYear() && month === now.getMonth();
                   return (
@@ -893,7 +894,8 @@ export function PersonalView(props: {
                     <div key={e.id} className="gv-card">
                       <div className="gv-row-between">
                         <div>
-                          <strong>{e.title}</strong>
+                          <strong style={e.cancelled ? { textDecoration: 'line-through' } : undefined}>{e.title}</strong>
+                          {e.cancelled && <span className="gv-pill gv-pill-warn" style={{ marginLeft: 6 }}>Cancelled</span>}
                           <div className="gv-muted" style={{ fontSize: 12 }}>{eventWhen(e)}</div>
                           {e.attendees && e.attendees.length > 0 && (
                             <div className="gv-muted" style={{ fontSize: 11 }}>

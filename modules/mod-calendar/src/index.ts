@@ -66,6 +66,8 @@ export interface CalendarEventRecord {
   readonly endIso: string;
   /** Lasts whole dates, the same ones in every time zone: from 00:00:00Z of the first to 23:59:59Z of the last. */
   readonly allDay?: boolean | undefined;
+  /** Called off by its organizer, but still in the calendar it comes from. */
+  readonly cancelled?: boolean | undefined;
   readonly timeZone?: string | undefined;
   readonly location?: string | undefined;
   readonly notes?: string | undefined;
@@ -104,6 +106,7 @@ interface CalendarEventRow {
   readonly account_id: string | null;
   readonly untrusted_external: number | null;
   readonly all_day: number | null;
+  readonly cancelled: number | null;
 }
 
 const DAY_MS = 86_400_000;
@@ -369,6 +372,7 @@ export interface ParsedIcsEvent {
   readonly startIso: string;
   readonly endIso: string;
   readonly allDay?: boolean | undefined;
+  readonly cancelled?: boolean | undefined;
   readonly timeZone?: string | undefined;
   readonly location?: string | undefined;
   readonly notes?: string | undefined;
@@ -410,6 +414,7 @@ export function parseIcsEvents(
   let recurrenceRaw: RawIcsTime | undefined;
   let organizer: string | undefined;
   let attendees: CalendarAttendee[] = [];
+  let cancelled = false;
 
   const unescapeIcs = (s: string): string =>
     s.replace(/\\([nN,\\;])/g, (_, ch: string) => (ch === 'n' || ch === 'N' ? '\n' : ch));
@@ -421,7 +426,7 @@ export function parseIcsEvents(
       childDepth = 0;
       uid = ''; summary = ''; dtStartRaw = ''; dtStartTzid = undefined; dtEndRaw = ''; dtEndTzid = undefined; durationRaw = '';
       location = ''; description = ''; rrule = ''; exdatesRaw = []; rdatesRaw = [];
-      recurrenceRaw = undefined; organizer = undefined; attendees = [];
+      recurrenceRaw = undefined; organizer = undefined; attendees = []; cancelled = false;
       continue;
     }
     if (/^END:VEVENT$/i.test(line)) {
@@ -484,6 +489,7 @@ export function parseIcsEvents(
           startIso: startParsed.iso,
           endIso,
           ...(startParsed.dateOnly ? { allDay: true } : {}),
+          ...(cancelled ? { cancelled } : {}),
           ...(startParsed.timeZone ? { timeZone: startParsed.timeZone } : {}),
           ...(location ? { location: unescapeIcs(location) } : {}),
           ...(description ? { notes: unescapeIcs(description) } : {}),
@@ -514,6 +520,7 @@ export function parseIcsEvents(
     const val = line.slice(colon + 1);
     if (name === 'UID') uid = val;
     else if (name === 'SUMMARY') summary = val;
+    else if (name === 'STATUS') cancelled = val.trim().toUpperCase() === 'CANCELLED';
     else if (name === 'DTSTART') { dtStartRaw = val; dtStartTzid = params['TZID']; }
     else if (name === 'DTEND') { dtEndRaw = val; dtEndTzid = params['TZID']; }
     else if (name === 'DURATION') durationRaw = val;
@@ -585,6 +592,7 @@ export function exportEventsToIcs(events: readonly CalendarEventRecord[]): strin
       out.push(foldIcsLine(`DTEND:${fmtUtc(e.endIso)}`));
     }
     out.push(foldIcsLine(`SUMMARY:${esc(e.title)}`));
+    if (e.cancelled) out.push('STATUS:CANCELLED');
     if (e.location) out.push(foldIcsLine(`LOCATION:${esc(e.location)}`));
     if (e.notes) out.push(foldIcsLine(`DESCRIPTION:${esc(e.notes)}`));
     if (e.rrule) out.push(foldIcsLine(`RRULE:${stripCtl(e.rrule)}`));
@@ -1395,6 +1403,7 @@ export class CalendarStore {
       startIso: r.start_iso,
       endIso: r.end_iso,
       ...(r.all_day ? { allDay: true } : {}),
+      ...(r.cancelled ? { cancelled: true } : {}),
       ...(r.time_zone ? { timeZone: r.time_zone } : {}),
       ...(r.location !== null ? { location: r.location } : {}),
       ...(r.notes !== null ? { notes: r.notes } : {}),
@@ -1436,6 +1445,7 @@ export class CalendarStore {
     readonly startIso: string;
     readonly endIso: string;
     readonly allDay?: boolean | undefined;
+    readonly cancelled?: boolean | undefined;
     readonly timeZone?: string | undefined;
     readonly location?: string | undefined;
     readonly notes?: string | undefined;
@@ -1517,8 +1527,8 @@ export class CalendarStore {
 
     this.db.query(`
       INSERT INTO mod_calendar_events
-        (id, calendar_id, title, start_ms, end_ms, start_iso, end_iso, location, notes, rrule, time_zone, exdates_json, rdates_json, recurrence_id, organizer, attendees_json, etag, remote_href, remote_uid, account_id, untrusted_external, all_day)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, calendar_id, title, start_ms, end_ms, start_iso, end_iso, location, notes, rrule, time_zone, exdates_json, rdates_json, recurrence_id, organizer, attendees_json, etag, remote_href, remote_uid, account_id, untrusted_external, all_day, cancelled)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         calendar_id = excluded.calendar_id,
         title = excluded.title,
@@ -1540,7 +1550,8 @@ export class CalendarStore {
         remote_uid = excluded.remote_uid,
         account_id = excluded.account_id,
         untrusted_external = CASE WHEN mod_calendar_events.untrusted_external = 1 THEN 1 ELSE excluded.untrusted_external END,
-        all_day = excluded.all_day
+        all_day = excluded.all_day,
+        cancelled = excluded.cancelled
     `).run(
       id,
       calendarId,
@@ -1564,6 +1575,7 @@ export class CalendarStore {
       input.accountId ?? null,
       input.untrustedExternal ? 1 : 0,
       input.allDay ? 1 : 0,
+      input.cancelled ? 1 : 0,
     );
     return this.get(id)!;
   }
@@ -2308,6 +2320,7 @@ export class CalendarStore {
           startIso: ev.allDay ? toDateIso(ev.startIso) : ev.startIso,
           endIso: ev.allDay ? toDateIso(ev.endIso) : ev.endIso,
           ...(ev.allDay ? { allDay: true } : {}),
+          ...(ev.cancelled ? { cancelled: true } : {}),
           ...(ev.timeZone ? { timeZone: ev.timeZone } : {}),
           ...(ev.location ? { location: ev.location } : {}),
           ...(ev.notes ? { notes: ev.notes } : {}),
@@ -2990,7 +3003,7 @@ export function createCalendarModule(
               ? '(no events)'
               : [
                   `Times are in ${zone}.`,
-                  ...evs.map((e) => `- ${describeWhen(e, zone)}: ${e.title}${e.location ? ` (${e.location})` : ''}`),
+                  ...evs.map((e) => `- ${describeWhen(e, zone)}: ${e.cancelled ? 'CANCELLED: ' : ''}${e.title}${e.location ? ` (${e.location})` : ''}`),
                 ].join('\n'),
             detail: `${evs.length} events`,
           };

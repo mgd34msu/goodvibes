@@ -877,6 +877,7 @@ export class CalendarAccountRegistry {
     readonly startIso: string;
     readonly endIso: string;
     readonly allDay?: boolean | undefined;
+    readonly cancelled?: boolean | undefined;
     readonly timeZone?: string | undefined;
     readonly location?: string | undefined;
     readonly notes?: string | undefined;
@@ -888,7 +889,7 @@ export class CalendarAccountRegistry {
     const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth');
     this.assertNotDisposed();
     const resp = await this.publicRequest(
-      `https://graph.microsoft.com/v1.0/me/events?$top=${Math.min(100, Math.max(1, limit))}&$select=id,subject,start,end,isAllDay,location,bodyPreview,organizer,attendees`,
+      `https://graph.microsoft.com/v1.0/me/events?$top=${Math.min(100, Math.max(1, limit))}&$select=id,subject,start,end,isAllDay,isCancelled,location,bodyPreview,organizer,attendees`,
       {
         requireHttps: true,
         headers: {
@@ -912,6 +913,7 @@ export class CalendarAccountRegistry {
         start?: { dateTime?: string; timeZone?: string };
         end?: { dateTime?: string; timeZone?: string };
         isAllDay?: boolean;
+        isCancelled?: boolean;
         location?: { displayName?: string };
         bodyPreview?: string;
         organizer?: { emailAddress?: { address?: string } };
@@ -962,7 +964,7 @@ export class CalendarAccountRegistry {
       return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
     };
     const out: Array<{
-      id: string; title: string; startIso: string; endIso: string; allDay?: boolean | undefined;
+      id: string; title: string; startIso: string; endIso: string; allDay?: boolean | undefined; cancelled?: boolean | undefined;
       timeZone?: string | undefined; location?: string | undefined; notes?: string | undefined;
       organizer?: string | undefined;
       attendees?: ReadonlyArray<{ readonly email: string; readonly name?: string | undefined; readonly status: RsvpStatus }> | undefined;
@@ -993,6 +995,7 @@ export class CalendarAccountRegistry {
         startIso,
         endIso,
         ...(ev.isAllDay === true ? { allDay: true } : {}),
+        ...(ev.isCancelled === true ? { cancelled: true } : {}),
         ...(timeZone ? { timeZone } : {}),
         ...(ev.location?.displayName ? { location: ev.location.displayName } : {}),
         ...(ev.bodyPreview ? { notes: ev.bodyPreview } : {}),

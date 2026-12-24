@@ -390,6 +390,45 @@ for await (const chunk of Bun.stdin.stream()) {
     }
   });
 
+  test('an edit leaves all other bytes of a file alone, and undoing it keeps what was changed since', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-tools-text-'));
+    try {
+      const reg = new ToolRegistry();
+      reg.registerAll(createBuiltinCoreTools());
+      const ctx = { sessionId: 's-text', workspaceRoot: root, signal: new AbortController().signal, exposure: new ExposureTracker() };
+      const use = (name: string, args: Record<string, unknown>) => reg.get(name)!.execute({ path: 'f', ...args }, ctx);
+      const bytes = (): string => readFileSync(join(root, 'f')).toString('latin1');
+      const utf16 = (text: string): Buffer => Buffer.from(`\ufeff${text}`, 'utf16le');
+      const mixed = (port: number): Buffer => Buffer.concat([Buffer.from('größe '), Buffer.from([0xff, 0xc3]), Buffer.from(`\nport=${port}`)]);
+      for (const [before, after] of [
+        [Buffer.from('Köln\nport=1', 'latin1'), Buffer.from('Köln\nport=2', 'latin1')],
+        [Buffer.from('\x80 Köln\nport=1', 'latin1'), Buffer.from('\x80 Köln\nport=2', 'latin1')],
+        [utf16('Köln\nport=1'), utf16('Köln\nport=2')],
+        [mixed(1), mixed(2)],
+      ] as const) {
+        writeFileSync(join(root, 'f'), before);
+        expect((await use('edit', { target: 'port=1', replacement: 'port=2' })).ok).toBe(true);
+        expect(bytes()).toBe(after.toString('latin1'));
+        expect((await use('undo_edit', {})).ok).toBe(true);
+        expect(bytes()).toBe(before.toString('latin1'));
+      }
+
+      writeFileSync(join(root, 'f'), Buffer.from('Köln\nport=1\n', 'latin1'));
+      expect((await use('edit', { target: 'Köln', replacement: '東京' })).ok).toBe(false);
+      await use('edit', { target: 'Köln', replacement: 'Düren' });
+      writeFileSync(join(root, 'f'), Buffer.from('Düren\nport=1\nmeins ä\n', 'latin1'));
+      expect((await use('undo_edit', {})).ok).toBe(true);
+      expect(bytes()).toBe('Köln\nport=1\nmeins ä\n');
+
+      await use('edit', { target: 'port=1', replacement: 'port=2' });
+      writeFileSync(join(root, 'f'), 'port=2 # mine\n');
+      expect((await use('undo_edit', {})).ok).toBe(false);
+      expect(bytes()).toBe('port=2 # mine\n');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('component-walk symlink guard across write, edit, multi_edit, and undo_edit', async () => {
     const root = mkdtempSync(join(tmpdir(), 'gv-tools-r4-ws-'));
     const outside = mkdtempSync(join(tmpdir(), 'gv-tools-r4-out-'));

@@ -7,6 +7,7 @@ import {
   newFolderBehindLink,
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
+import { readableFileText } from './file-text.ts';
 import { isSensitiveWorkspaceFilePath, redactTextPreservingLines, sliceUtf16SafeStart } from './sensitive-files.ts';
 
 const AT_MENTION_REDACT_OVERLAP_BYTES = 4096;
@@ -834,7 +835,7 @@ export function expandWorkspaceAtFileMentions(
         warnings.push(`Skipped @${rawRel}: binary file`);
         continue;
       }
-      const redactedWindow = redactTextPreservingLines(windowSlice.toString('utf8'), secretValues);
+      const redactedWindow = redactTextPreservingLines(readableFileText(windowSlice), secretValues);
       const cappedContent = truncated
         ? sliceUtf16SafeStart(redactedWindow, maxFileBytes)
         : redactedWindow;

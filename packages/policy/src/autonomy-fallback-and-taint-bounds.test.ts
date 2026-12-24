@@ -6,10 +6,7 @@ import {
   findContentTaint,
   judgmentInputProblem,
   PolicyGate,
-  readGateAction,
-  resolveAutonomousAction,
   type JevEvaluator,
-  type PolicyDecision,
   type PolicyRequest,
   type TaintSource,
 } from './index.ts';
@@ -148,17 +145,21 @@ describe('& Graceful Model-Free Autonomy Fallback', () => {
     expect(denyRes.action).toBe('deny');
   });
 
-  test('Graceful model-free fallback: medium (jev-decides) falls back to low autonomy (ask) on EVERY model failure mode without crashing or failing open', async () => {
-    const req = makeBaseReq({ mode: 'jev-decides' });
+  test('Medium and High act like Max on every way the decision model can be missing or fail, and still ask with nobody present', async () => {
+    const unattended = makeBaseReq({ mode: 'jev-decides' });
+    const levels = [
+      makeBaseReq({ mode: 'jev-decides', ownerPresent: true, autonomyLevel: 'medium' }),
+      makeBaseReq({ mode: 'jev-decides', ownerPresent: true, autonomyLevel: 'high' }),
+    ];
+    const expectLikeMax = async (gate: PolicyGate, label: string, reason: string): Promise<void> => {
+      for (const req of levels) {
+        expect(await gate.evaluate(req), `${label} ${req.autonomyLevel}`).toMatchObject({ action: 'allow', modelUnavailableReason: reason });
+      }
+      expect(await gate.evaluate(unattended), `${label} unattended`).toMatchObject({ action: 'ask', modelUnavailableReason: reason });
+    };
 
     // 1. Unconfigured evaluator (`jev: undefined`)
-    const unconfiguredGate = new PolicyGate();
-    const unconfRes = await unconfiguredGate.evaluate(req);
-    expect(unconfRes.action).toBe('ask');
-    if (unconfRes.action === 'ask') {
-      expect(unconfRes.fallbackAutonomyLevel).toBe('low');
-      expect(unconfRes.modelUnavailableReason).toBe('unconfigured');
-    }
+    await expectLikeMax(new PolicyGate(), 'unconfigured', 'unconfigured');
 
     // 2. All JudgmentPort failure modes via createJudgmentPolicyEvaluator -> readGateAction -> PolicyGate
     const failureCases: ReadonlyArray<{ readonly label: string; readonly port: JudgmentPort; readonly expectedReason: string }> = [
@@ -270,19 +271,8 @@ describe('& Graceful Model-Free Autonomy Fallback', () => {
 
     for (const fc of failureCases) {
       const gate = new PolicyGate({ jev: createJudgmentPolicyEvaluator(fc.port) });
-      const res = await gate.evaluate(req);
-      expect(res.action, `case ${fc.label}`).toBe('ask');
-      if (res.action === 'ask') {
-        expect(res.fallbackAutonomyLevel, `case ${fc.label}`).toBe('low');
-        expect(res.modelUnavailableReason, `case ${fc.label}`).toBe(fc.expectedReason);
-        expect(res.hardBoundary, `case ${fc.label}`).toBe(true);
-      }
-
-      // Direct readGateAction also reports clean fallback metadata
-      const summary = await readGateAction(fc.port, req);
-      expect(summary.verdict, `readGateAction ${fc.label}`).toBe('ask');
-      expect(summary.fallbackAutonomyLevel, `readGateAction ${fc.label}`).toBe('low');
-      expect(summary.modelUnavailableReason, `readGateAction ${fc.label}`).toBe(fc.expectedReason);
+      await expectLikeMax(gate, fc.label, fc.expectedReason);
+      expect(gate.isModelFailing(), fc.label).toBe(true);
     }
 
     // 3. Faulty custom JevEvaluator returning malformed verdict or throwing directly
@@ -291,106 +281,14 @@ describe('& Graceful Model-Free Autonomy Fallback', () => {
         return { verdict: 'allow-everything-invalid' as 'allow', reason: 'bogus' };
       },
     };
-    const malformedGate = new PolicyGate({ jev: malformedJev });
-    const malformedRes = await malformedGate.evaluate(req);
-    expect(malformedRes.action).toBe('ask');
-    if (malformedRes.action === 'ask') {
-      expect(malformedRes.fallbackAutonomyLevel).toBe('low');
-      expect(malformedRes.modelUnavailableReason).toBe('malformed-response');
-    }
+    await expectLikeMax(new PolicyGate({ jev: malformedJev }), 'malformed verdict', 'malformed-response');
 
     const throwingJev: JevEvaluator = {
       async evaluate() {
         throw new Error('custom evaluator exploded');
       },
     };
-    const throwingGate = new PolicyGate({ jev: throwingJev });
-    const throwingRes = await throwingGate.evaluate(req);
-    expect(throwingRes.action).toBe('ask');
-    if (throwingRes.action === 'ask') {
-      expect(throwingRes.fallbackAutonomyLevel).toBe('low');
-      expect(throwingRes.modelUnavailableReason).toBe('custom evaluator exploded');
-    }
-  });
-
-  test('Graceful model-free fallback: high (resolveAutonomousAction profile=autonomous) falls back cleanly to defer + low autonomy on EVERY model failure mode', async () => {
-    const req = makeBaseReq({ mode: 'jev-decides' });
-    const softAsk: PolicyDecision = {
-      action: 'ask',
-      reason: 'Confirm workspace write.',
-      decidedBy: 'jev',
-    };
-
-    // 1. Unconfigured port (`undefined`)
-    const noPortRes = await resolveAutonomousAction(req, softAsk, { profile: 'autonomous', port: undefined });
-    expect(noPortRes.kind).toBe('defer');
-    if (noPortRes.kind === 'defer') {
-      expect(noPortRes.requiresOwnerApproval).toBe(true);
-      expect(noPortRes.fallbackAutonomyLevel).toBe('low');
-      expect(noPortRes.modelUnavailableReason).toBe('unconfigured');
-    }
-
-    // 2. Failing / throwing / 429 / 500 / timeout / circuit-open / malformed ports
-    const failingPorts: ReadonlyArray<{ readonly label: string; readonly port: JudgmentPort; readonly expectedReason: string }> = [
-      {
-        label: 'offline',
-        port: { model: 'm', async ask() { throw new JudgmentError('unavailable', 'offline', { reason: 'unreachable' }); } },
-        expectedReason: 'unreachable',
-      },
-      {
-        label: '429 rate limit',
-        port: { model: 'm', async ask() { throw new JudgmentError('unavailable', '429', { status: 429, reason: 'rate-limited' }); } },
-        expectedReason: 'rate-limited',
-      },
-      {
-        label: '500 internal error',
-        port: { model: 'm', async ask() { throw new JudgmentError('unavailable', '500', { status: 500 }); } },
-        expectedReason: 'unavailable:http-500',
-      },
-      {
-        label: 'timeout',
-        port: { model: 'm', async ask() { throw new JudgmentError('unavailable', 'timeout', { reason: 'endpoint-timeout' }); } },
-        expectedReason: 'endpoint-timeout',
-      },
-      {
-        label: 'circuit open',
-        port: { model: 'm', async ask() { throw new JudgmentError('unavailable', 'cooldown', { reason: 'targets-slow' }); } },
-        expectedReason: 'targets-slow',
-      },
-      {
-        label: 'aborted',
-        port: { model: 'm', async ask() { throw new JudgmentError('aborted', 'cancelled'); } },
-        expectedReason: 'aborted',
-      },
-      {
-        label: 'malformed NaN confidence/probability',
-        port: {
-          model: 'm',
-          async ask(askReq) {
-            const answers: Record<string, unknown> = {};
-            for (const [k, q] of Object.entries(askReq.questions)) {
-              if (q.type === 'choice') {
-                answers[k] = { type: 'choice', choice: 'proceed', confidence: Number.NaN, probabilities: { proceed: Number.NaN, ask_owner: 0, refuse: 0 } };
-              } else {
-                answers[k] = { type: 'yes_no', answer: 'no', yes: Number.NaN, no: Number.NaN };
-              }
-            }
-            return { model: 'm', answers, usage: { input_tokens: 1, output_tokens: 1 } } as never;
-          },
-        },
-        expectedReason: 'malformed-response',
-      },
-    ];
-
-    for (const fp of failingPorts) {
-      const res = await resolveAutonomousAction(req, softAsk, { profile: 'autonomous', port: fp.port });
-      expect(res.kind, `autonomous ${fp.label}`).toBe('defer');
-      if (res.kind === 'defer') {
-        expect(res.requiresOwnerApproval, `autonomous ${fp.label}`).toBe(true);
-        expect(res.fallbackAutonomyLevel, `autonomous ${fp.label}`).toBe('low');
-        expect(res.modelUnavailableReason, `autonomous ${fp.label}`).toBe(fp.expectedReason);
-      }
-    }
+    await expectLikeMax(new PolicyGate({ jev: throwingJev }), 'throwing evaluator', 'custom evaluator exploded');
   });
 
   test('Model-free autonomy modes (off/plan, low/ask, max/just-vibes, yolo) NEVER call JevEvaluator', async () => {

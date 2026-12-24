@@ -7,7 +7,7 @@ import { basename } from 'node:path';
 import type { RiskClass } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker } from './exposure.ts';
-import { describeModelUnavailableReason } from './gate-reading.ts';
+import { describeModelUnavailableReason, modelDecidesAlone } from './gate-reading.ts';
 import { applyManagedPolicyToPermissionMode, type ManagedPolicy } from './managed-policy.ts';
 import {
   extractCommandCandidatesFromRawInput,
@@ -82,6 +82,9 @@ export interface PolicyGateEvalContext {
   readonly policyPackNeverRun: ReadonlyMap<string, readonly CompiledNeverRunPattern[]>;
   readonly managedPolicy: ManagedPolicy | undefined;
   readonly jev: JevEvaluator | undefined;
+  /** The decision model that is set did not answer the last time it was asked. */
+  readonly modelFailing: boolean;
+  readonly setModelFailing: (failing: boolean) => void;
   readonly taintPort: JudgmentPort | undefined;
   readonly exposure: ExposureTracker;
   readonly taintLedger: UntrustedContentLedger;
@@ -523,6 +526,18 @@ export function checkNeverRunWithPatterns(
   return undefined;
 }
 
+/** Medium and High without a decision model that answers. */
+function runsLikeMax(modelUnavailableReason: string): PolicyDecision {
+  return {
+    action: 'allow',
+    reason: modelUnavailableReason === 'unconfigured'
+      ? 'No decision model is set, so this runs as at Max.'
+      : 'The decision model did not answer, so this runs as at Max.',
+    decidedBy: 'rule',
+    modelUnavailableReason,
+  };
+}
+
 export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: PolicyRequest): Promise<PolicyDecision> {
   // Enforce OS-native ManagedPolicy ceilings BEFORE any mode-based fast-paths (e.g. YOLO or Just-Vibes).
   const effectiveMode = applyManagedPolicyToPermissionMode(rawReq.mode, ctx.managedPolicy);
@@ -680,6 +695,22 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
   if (req.ownerPresent === true && (req.mode === 'just-vibes' || req.mode === 'yolo')) {
     return { action: 'allow', reason: `Runs at ${req.mode === 'yolo' ? 'YOLO' : 'Max'}.`, decidedBy: 'rule' };
   }
+  // Medium and High do the same when no decision model is set, or the one that is set does not answer.
+  const canRunLikeMax = req.ownerPresent === true
+    && req.mode === 'jev-decides'
+    && applyManagedPolicyToPermissionMode('just-vibes', ctx.managedPolicy) === 'just-vibes';
+  if (canRunLikeMax && !ctx.jev) return runsLikeMax('unconfigured');
+
+  // The rules below ask the user. At High they tell the decision model what they noticed instead, and it decides.
+  // At Medium they still ask, but while the model is failing it is asked first, as they only count when it answers again.
+  const decidesAlone = modelDecidesAlone(req);
+  const goesToModel = ctx.jev !== undefined && (decidesAlone || (canRunLikeMax && ctx.modelFailing));
+  let noticed: { readonly rule: PolicyDecision; readonly concern: string } | undefined;
+  const held = (rule: PolicyDecision, concern: string): PolicyDecision | undefined => {
+    if (!goesToModel) return rule;
+    noticed ??= { rule, concern };
+    return undefined;
+  };
 
   // 0e. Product-reach probe: actions touching GoodVibes binaries or ~/.goodvibes state are not approved by a rule.
   //     Pass raw commands (never quote-stripped `cmdCandidates`) so `reachesProductPastGate`'s built-in AST walker preserves POSIX quoting boundaries.
@@ -695,7 +726,7 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
   if (productReach.reachesProduct) {
     const isNonOwner = req.turnInputParty?.party === 'other';
     const mustDeny = req.mode === 'plan' || isNonOwner;
-    return {
+    const rule: PolicyDecision = {
       action: mustDeny ? 'deny' : 'ask',
       reason: isNonOwner
         ? `Non-owner session cannot access GoodVibes internals: ${productReach.reason ?? 'Action reaches GoodVibes state.'}`
@@ -704,10 +735,12 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
       reachesProduct: true,
       ...(!mustDeny ? { hardBoundary: true } : {}),
     };
+    const answer = held(rule, `it may reach GoodVibes' own files (${productReach.reason ?? 'not known how'})`);
+    if (answer) return answer;
   }
 
   // 1. Destructive command rail (applies BEFORE Plan mode too; yolo may override non-catastrophic commands).
-  if (cmdCandidates.length > 0) {
+  if (cmdCandidates.length > 0 && !noticed) {
     for (const { test, label } of DESTRUCTIVE_COMMAND_PATTERNS) {
       if (cmdCandidates.some((c) => test(c))) {
         if (req.mode === 'yolo') {
@@ -716,7 +749,8 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
         if (req.mode === 'plan') {
           return { action: 'deny', reason: `Requires confirmation: ${label}.`, decidedBy: 'rule' };
         }
-        return { action: 'ask', reason: `Requires confirmation: ${label}.`, decidedBy: 'rule', hardBoundary: true };
+        const answer = held({ action: 'ask', reason: `Requires confirmation: ${label}.`, decidedBy: 'rule', hardBoundary: true }, label);
+        if (answer) return answer;
       }
     }
   }
@@ -745,12 +779,13 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
           decidedBy: 'rule',
         };
       }
-      return {
+      const answer = held({
         action: 'ask',
         reason: 'Accessing a sensitive credential or key file requires approval.',
         decidedBy: 'rule',
         hardBoundary: true,
-      };
+      }, 'it uses a file that usually holds passwords or keys');
+      if (answer) return answer;
     }
   }
 
@@ -767,6 +802,7 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
   //     read-only inspection of `~/.bashrc` stays unaffected.
   if (
     req.mode !== 'yolo'
+    && !noticed
     && (effectiveRiskClass === 'write' || effectiveRiskClass === 'exec' || effectiveRiskClass === 'admin' || hasShellCommands)
   ) {
     const runByItselfTarget = detectRunByItselfMutation(
@@ -784,18 +820,19 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
           decidedBy: 'rule',
         };
       }
-      return {
+      const answer = held({
         action: 'ask',
         reason: `Modifying auto-execution file "${runByItselfTarget}" installs code that runs automatically outside the gate; confirm with owner.`,
         decidedBy: 'rule',
         hardBoundary: true,
-      };
+      }, `it changes "${runByItselfTarget}", which runs by itself later`);
+      if (answer) return answer;
     }
   }
 
   // 1c. Opaque working directory rail: commands with relative targets or relative redirects after
   //     dynamic/conditional `cd` must require confirmation in all non-YOLO modes (and deny in Plan).
-  if (req.mode !== 'yolo' && allRawCommands.length > 0) {
+  if (req.mode !== 'yolo' && !noticed && allRawCommands.length > 0) {
     for (const rawCmd of allRawCommands) {
       for (const cwd of candidateCwds) {
         const walked = walkShellCommand(rawCmd, { cwd, readScripts: true });
@@ -808,12 +845,8 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
               decidedBy: 'rule',
             };
           }
-          return {
-            action: 'ask',
-            reason: `Confirm ${opaqueReason}.`,
-            decidedBy: 'rule',
-            hardBoundary: true,
-          };
+          const answer = held({ action: 'ask', reason: `Confirm ${opaqueReason}.`, decidedBy: 'rule', hardBoundary: true }, opaqueReason);
+          if (answer) return answer;
         }
       }
     }
@@ -972,39 +1005,46 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
 
   // 3b. Deterministic hard-boundary rails hoisted to ALL non-YOLO modes (`just-vibes`, `ask`, `jev-decides`):
   //     security monotonicity requires `ask`/`jev-decides` (and remembered allow rules) to NEVER be looser than `just-vibes`.
-  if (effectiveRiskClass === 'admin') {
-    return { action: 'ask', reason: 'Admin action requires confirmation.', decidedBy: 'rule', hardBoundary: true };
+  if (effectiveRiskClass === 'admin' && !noticed) {
+    const answer = held(
+      { action: 'ask', reason: 'Admin action requires confirmation.', decidedBy: 'rule', hardBoundary: true },
+      'it is an administration action',
+    );
+    if (answer) return answer;
   }
-  const unrecoverableFileOp = detectUnrecoverableFileOps(req.rawInput);
+  const unrecoverableFileOp = noticed ? undefined : detectUnrecoverableFileOps(req.rawInput);
   if (unrecoverableFileOp) {
-    return {
+    const answer = held({
       action: 'ask',
       reason: `Confirm ${unrecoverableFileOp} (unrecoverable deletion rail).`,
       decidedBy: 'rule',
       hardBoundary: true,
-    };
+    }, unrecoverableFileOp);
+    if (answer) return answer;
   }
-  if (allRawCommands.length > 0) {
+  if (allRawCommands.length > 0 && !noticed) {
     for (const rawCmd of allRawCommands) {
       for (const cwd of candidateCwds) {
         const walked = walkShellCommand(rawCmd, { cwd, readScripts: true });
         const unrecoverable = detectUnrecoverableDeletion(walked.programs, walked.assignments);
         if (unrecoverable) {
-          return {
+          const answer = held({
             action: 'ask',
             reason: `Confirm ${unrecoverable} (unrecoverable deletion rail).`,
             decidedBy: 'rule',
             hardBoundary: true,
-          };
+          }, unrecoverable);
+          if (answer) return answer;
         }
         const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(walked.programs, cwd, walked.assignments);
         if (catastrophicSysOp) {
-          return {
+          const answer = held({
             action: 'ask',
             reason: `Confirm ${catastrophicSysOp}.`,
             decidedBy: 'rule',
             hardBoundary: true,
-          };
+          }, catastrophicSysOp);
+          if (answer) return answer;
         }
         if (walked.tooDeep || walked.scriptTooLarge || walked.unreadReasons.length > 0) {
           const detail = walked.tooDeep
@@ -1012,12 +1052,13 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
             : walked.scriptTooLarge
               ? 'referenced script exceeds inspection size limit'
               : walked.unreadReasons[0]!;
-          return {
+          const answer = held({
             action: 'ask',
             reason: `Confirm uninspectable command (${detail}).`,
             decidedBy: 'rule',
             hardBoundary: true,
-          };
+          }, `part of the command could not be read (${detail})`);
+          if (answer) return answer;
         }
       }
     }
@@ -1026,12 +1067,9 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
   // 3b2. Volatile policy-pack ASK rules enforce explicit confirmation even in Just-Vibes mode.
   const packAsk = ctx.matchPolicyPackRules(req, 'ask', { cmdCandidates, candidateCwds });
   if (packAsk) {
-    return {
-      action: 'ask',
-      reason: packAsk.reason || `Policy pack "${packAsk.packId}" requires confirmation for ${req.toolName}.`,
-      decidedBy: 'rule',
-      hardBoundary: true,
-    };
+    const reason = packAsk.reason || `Policy pack "${packAsk.packId}" requires confirmation for ${req.toolName}.`;
+    const answer = held({ action: 'ask', reason, decidedBy: 'rule', hardBoundary: true }, reason);
+    if (answer) return answer;
   }
 
   // 3c. Just-Vibes mode allows remaining workspace actions.
@@ -1040,7 +1078,7 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
   }
 
   // 4. Read-only tools are always low-risk when not touching sensitive paths.
-  if (effectiveRiskClass === 'read') {
+  if (effectiveRiskClass === 'read' && !noticed) {
     return { action: 'allow', reason: 'Safe read-only workspace operation.', decidedBy: 'rule' };
   }
 
@@ -1066,7 +1104,7 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
   }
 
   // 7. Jev decides mode: safe read-only shell commands pass fast, otherwise consult semantic JevEvaluator (fail-ask).
-  if (effectiveRiskClass === 'exec' && allCommandsReadOnly) {
+  if (effectiveRiskClass === 'exec' && allCommandsReadOnly && !noticed) {
     return { action: 'allow', reason: 'Read-only inspection command approved by Jev fast-path.', decidedBy: 'rule' };
   }
 
@@ -1096,6 +1134,8 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
           req.exactMatchFields ?? null,
           req.ownerAddresses ?? null,
           req.replyToEnvelopeSenders ?? null,
+          noticed?.concern ?? null,
+          decidesAlone ? req.conversation?.().userRequest.at(-1) ?? '' : null,
         ]);
         if (candidateKey.length <= 8_192) {
           cacheKey = candidateKey;
@@ -1113,11 +1153,20 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
       ctx.semanticAllowCache.delete(cacheKey);
     }
 
+    const didNotAnswer = (modelUnavailableReason: string, reason: string): PolicyDecision => {
+      // A cancelled request says nothing about the model.
+      if (!req.signal?.aborted) {
+        if (modelUnavailableReason !== 'unconfigured') ctx.setModelFailing(true);
+        if (canRunLikeMax) return runsLikeMax(modelUnavailableReason);
+      }
+      return { action: 'ask', reason, decidedBy: 'jev', hardBoundary: true, modelUnavailableReason };
+    };
     try {
       const res = await ctx.jev.evaluate({
         ...req,
         riskClass: effectiveRiskClass,
         ...(normalizedCommand !== undefined ? { command: normalizedCommand } : {}),
+        ...(noticed ? { ruleConcern: noticed.concern } : {}),
       });
       if (
         !res
@@ -1125,24 +1174,22 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
         || (res.verdict !== 'allow' && res.verdict !== 'deny' && res.verdict !== 'ask')
         || typeof res.reason !== 'string'
       ) {
-        return {
-          action: 'ask',
-          reason: 'Decision model evaluator returned a malformed verdict; falling back to low autonomy (owner confirmation).',
-          decidedBy: 'jev',
-          hardBoundary: true,
-          fallbackAutonomyLevel: 'low',
-          modelUnavailableReason: 'malformed-response',
-        };
+        return didNotAnswer('malformed-response', "The decision model gave an answer that can't be used.");
       }
+      if (res.modelUnavailableReason !== undefined) return didNotAnswer(res.modelUnavailableReason, res.reason);
+      if (res.notAsked) {
+        if (canRunLikeMax && ctx.modelFailing) return runsLikeMax('not-answering');
+      } else {
+        ctx.setModelFailing(false);
+      }
+      if (noticed && !decidesAlone) return noticed.rule;
       const decision: PolicyDecision = res.verdict === 'ask'
         ? {
             action: 'ask',
             reason: res.reason,
             decidedBy: 'jev',
             ...(res.decisionId !== undefined ? { decisionId: res.decisionId } : {}),
-            ...(res.hardBoundary || res.fallbackAutonomyLevel === 'low' ? { hardBoundary: true } : {}),
-            ...(res.fallbackAutonomyLevel !== undefined ? { fallbackAutonomyLevel: res.fallbackAutonomyLevel } : {}),
-            ...(res.modelUnavailableReason !== undefined ? { modelUnavailableReason: res.modelUnavailableReason } : {}),
+            ...(res.hardBoundary ? { hardBoundary: true } : {}),
             ...(res.isolateNetwork !== undefined ? { isolateNetwork: res.isolateNetwork } : {}),
           }
         : res.verdict === 'allow'
@@ -1172,24 +1219,16 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
       return decision;
     } catch (err) {
       const modelUnavailableReason = describeModelUnavailableReason(err);
-      return {
-        action: 'ask',
-        reason: `Decision model evaluator unavailable (${modelUnavailableReason}); falling back to low autonomy (owner confirmation).`,
-        decidedBy: 'jev',
-        hardBoundary: true,
-        fallbackAutonomyLevel: 'low',
-        modelUnavailableReason,
-      };
+      return didNotAnswer(modelUnavailableReason, `The decision model did not answer (${modelUnavailableReason}).`);
     }
   }
 
-  // Fail-safe when no System One model is configured: fall back cleanly to low autonomy (owner confirmation).
+  // Only with nobody there to answer, or where an organisation's limit rules out Max.
   return {
     action: 'ask',
-    reason: `No decision model is configured; falling back to low autonomy — confirm ${req.toolName} (${effectiveRiskClass}).`,
+    reason: `No decision model is set; confirm ${req.toolName} (${effectiveRiskClass}).`,
     decidedBy: 'jev',
     hardBoundary: true,
-    fallbackAutonomyLevel: 'low',
     modelUnavailableReason: 'unconfigured',
   };
 }

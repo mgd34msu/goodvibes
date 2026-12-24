@@ -36,11 +36,11 @@ import {
   grantOwnerApproval,
   hasMalformedRawInputCommands,
   isSafeRememberedCommandPrefix,
+  modelFailureText,
   PolicyGate,
-  resolveAutonomousAction,
   SHELL_METACHAR_RE,
-  type AutonomyResolutionOptions,
   type OwnerApproval,
+  type RequestContext,
   type TurnInputParty,
 } from '@goodvibes/policy';
 import { redactLocalText, redactTextPreservingLines, StreamingSecretScrubber } from '@goodvibes/redaction';
@@ -59,6 +59,9 @@ import { cleanMessageParts } from './transcript-projection.ts';
  * (e.g. a workflow step's `workflowCallStack` or an HTTP/WS request's `requestPrincipalStorage`).
  */
 const runDetachedFromAsyncContext = AsyncLocalStorage.snapshot();
+
+/** How much of the user's own messages the decision model gets at High, newest first. */
+const MAX_REQUEST_CHARS = 4_000;
 
 const UNSAFE_REMEMBERED_PATH_CHARS_RE = /[*?\[$`\0\r\n]/;
 
@@ -377,8 +380,6 @@ export class SessionEngine {
   private isSessionPaused?: ((sessionId: string) => boolean) | undefined;
   private isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
   private secretValuesProvider?: (() => readonly string[]) | undefined;
-  private judgmentPortProvider?: (() => AutonomyResolutionOptions['port']) | undefined;
-  private driftTightenedProvider?: (() => boolean) | undefined;
   private approvalTruthCallback?: ((info: {
     readonly decisionId?: string | undefined;
     readonly approved: boolean;
@@ -399,6 +400,10 @@ export class SessionEngine {
   private readonly approvalWaitingEffectIds = new Set<number>();
   private readonly approvalWaitCountsByEffectId = new Map<number, number>();
   private readonly interactiveOwnerSessions = new Set<string>();
+  /** Sessions another session's reply started as an agent. */
+  private readonly agentSessions = new Set<string>();
+  /** The failure of the decision model that lasts now has been shown. */
+  private modelFailureShown = false;
   private maxConcurrentEffects = 8;
   private outboxRetryBaseMs = 250;
   private outboxRetryMaxMs = 15_000;
@@ -540,6 +545,7 @@ export class SessionEngine {
     this.approvalWaitingEffectIds.clear();
     this.approvalWaitCountsByEffectId.clear();
     this.interactiveOwnerSessions.clear();
+    this.agentSessions.clear();
     this.activeStreamScrubbers.clear();
     this.activeToolMeta.clear();
     this.turnsWithExecutedTools.clear();
@@ -555,14 +561,6 @@ export class SessionEngine {
 
   setSecretValuesProvider(provider: (() => readonly string[]) | undefined): void {
     this.secretValuesProvider = provider;
-  }
-
-  setJudgmentPortProvider(provider: (() => AutonomyResolutionOptions['port']) | undefined): void {
-    this.judgmentPortProvider = provider;
-  }
-
-  setDriftTightenedProvider(provider: (() => boolean) | undefined): void {
-    this.driftTightenedProvider = provider;
   }
 
   setApprovalTruthCallback(
@@ -761,7 +759,27 @@ export class SessionEngine {
       updatedAt: now,
     };
     this.sink.commit([{ event: { type: 'session.created', session, ...(input.agent ? { agent: true } : {}) }, sessionId: session.id }]);
+    if (input.agent) this.agentSessions.add(session.id);
     return session;
+  }
+
+  /** The session the user writes in: for an agent the one that started it, for any other session itself. */
+  private userSessionOf(sessionId: string): string {
+    let id = sessionId;
+    for (let depth = 0; depth < 16 && this.agentSessions.has(id); depth += 1) {
+      const parent = this.sink.getSession(id)?.parentSessionId;
+      if (!parent) break;
+      id = parent;
+    }
+    return id;
+  }
+
+  /** What the user asked for, for the decision model at High. */
+  private requestContext(sessionId: string): RequestContext {
+    const userSession = this.userSessionOf(sessionId);
+    const userRequest = this.sink.recentUserMessages(userSession, 8, MAX_REQUEST_CHARS);
+    const [task] = userSession === sessionId ? [] : this.sink.recentUserMessages(sessionId, 1, MAX_REQUEST_CHARS);
+    return { userRequest, ...(task !== undefined ? { task } : {}) };
   }
 
   updateSession(
@@ -811,6 +829,7 @@ export class SessionEngine {
     }
     this.clearToolMetaForSession(sessionId);
     this.interactiveOwnerSessions.delete(sessionId);
+    this.agentSessions.delete(sessionId);
     this.sessionOverrides.delete(sessionId);
     this.sink.deleteSetting(`session.overrides.${sessionId}`);
     this.policy.exposure.clear(sessionId);
@@ -1812,14 +1831,17 @@ export class SessionEngine {
     const selfDriving = ownerPresent && (mode === 'just-vibes' || useAutonomousHigh);
     // `high`, `max` and `yolo` approve network use, so having read outside content never takes it away.
     const keepsNetwork = selfDriving || (ownerPresent && mode === 'yolo');
-    const networkFor = (isolateNetwork: boolean | undefined) =>
-      keepsNetwork
+    const networkFor = (isolateNetwork: boolean | undefined, runsLikeMax = false) =>
+      keepsNetwork || runsLikeMax
         ? { isolateNetwork: false, allowNetworkOnce: true }
         : isolateNetwork !== undefined ? { isolateNetwork } : {};
+    let requestContext: RequestContext | undefined;
     const policyReq = {
       sessionId: input.sessionId,
       ...(selfDriving ? { selfDriving: true } : {}),
       ...(ownerPresent ? { ownerPresent: true } : {}),
+      autonomyLevel: effectiveAutonomy,
+      conversation: () => (requestContext ??= this.requestContext(input.sessionId)),
       workspaceRoot: input.workspaceRoot,
       toolName: input.toolName,
       riskClass: input.riskClass,
@@ -1855,6 +1877,18 @@ export class SessionEngine {
     if (input.signal?.aborted) {
       return { allowed: false, scope: 'once', reason: 'Approval request cancelled during policy evaluation' };
     }
+    const runsLikeMax = decision.action === 'allow' && decision.modelUnavailableReason !== undefined;
+    if (!this.policy.isModelFailing()) {
+      this.modelFailureShown = false;
+    } else if (!this.modelFailureShown && decision.action === 'allow' && decision.modelUnavailableReason !== undefined) {
+      this.modelFailureShown = true;
+      this.addNote({
+        sessionId: this.userSessionOf(input.sessionId),
+        id: `decision_model_${Date.now()}`,
+        text: modelFailureText(decision.modelUnavailableReason),
+        tone: 'error',
+      });
+    }
     if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason, ...hookExtras };
     if (hookRequestedAsk) {
       const mergedReason = decision.action === 'allow'
@@ -1875,89 +1909,20 @@ export class SessionEngine {
         scope: 'once',
         reason: decision.reason,
         ...hookExtras,
-        ...networkFor(decision.isolateNetwork),
+        ...networkFor(decision.isolateNetwork, runsLikeMax),
       };
     }
 
-    // When Autonomy Slider is on `high` (self-driving, ONLY while active effective mode is `jev-decides` —
-    // never overriding `ask` mode or a per-session `permissionMode: 'ask'` override) or session is autonomous/unattended,
-    // consult `resolveAutonomousAction` (respecting hard boundaries, credential withholding, and drift).
-    let effectiveDecisionId = decision.decisionId;
-    if (input.autonomous || useAutonomousHigh) {
-      const profile = input.autonomous ? 'unattended-strict' : 'autonomous';
-      let judgmentPort: AutonomyResolutionOptions['port'];
-      let driftTightened = false;
-      if (profile === 'autonomous') {
-        try {
-          judgmentPort = this.judgmentPortProvider?.();
-        } catch {
-          judgmentPort = undefined;
-        }
-        try {
-          driftTightened = this.driftTightenedProvider?.() ?? false;
-        } catch {
-          driftTightened = true;
-        }
-      }
-      const resolved = await resolveAutonomousAction(policyReq, decision, {
-        profile,
-        port: judgmentPort,
-        secretValuesProvider: this.secretValuesProvider,
-        driftTightened,
-        managedPolicy: this.policy.getManagedPolicy(),
-        ...(input.signal ? { signal: input.signal } : {}),
-      });
-      if (this.disposed || this.sink.isClosed()) {
-        return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
-      }
-      const unavailableAfterAuto = this.getSessionUnavailableReason(input.sessionId);
-      if (unavailableAfterAuto) {
-        return { allowed: false, scope: 'once', reason: unavailableAfterAuto };
-      }
-      if (resolved.decisionId !== undefined) {
-        effectiveDecisionId = resolved.decisionId;
-      }
-      if (input.signal?.aborted) {
-        return { allowed: false, scope: 'once', reason: 'Approval request cancelled during autonomous resolution' };
-      }
-      if (resolved.kind === 'act') {
-        this.markTurnExecutedTool(input.sessionId, input.turnId);
-        return {
-          allowed: true,
-          scope: 'once',
-          reason: resolved.reason,
-          ...hookExtras,
-          ...networkFor(resolved.isolateNetwork ?? decision.isolateNetwork),
-        };
-      }
-      if (resolved.kind === 'revise') {
-        return { allowed: false, scope: 'once', reason: `${resolved.reason} Revise guidance: ${resolved.guidance}`, ...hookExtras };
-      }
-      if (resolved.kind === 'reject') {
-        return { allowed: false, scope: 'once', reason: resolved.reason, ...hookExtras };
-      }
-      if (input.autonomous && !input.interactiveOwnerPresent) {
-        return {
-          allowed: false,
-          scope: 'once',
-          reason: `Autonomous session deferred to owner approval (fail-closed): ${resolved.reason}`,
-          ...hookExtras,
-        };
-      }
-      // For interactive `autonomy.level === 'high'` (or interactive subagent/workflow sessions with an owner present),
-      // `defer` / `ask` falls through to the owner approval prompt below.
+    // Nobody can answer in a session a schedule or an incoming event started.
+    if (input.autonomous && !input.interactiveOwnerPresent) {
+      return {
+        allowed: false,
+        scope: 'once',
+        reason: `Autonomous session deferred to owner approval (fail-closed): ${decision.reason}`,
+        ...hookExtras,
+      };
     }
 
-    if (this.disposed || this.sink.isClosed()) {
-      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
-    }
-    const unavailableBeforePrompt = this.getSessionUnavailableReason(input.sessionId);
-    if (unavailableBeforePrompt) {
-      return { allowed: false, scope: 'once', reason: unavailableBeforePrompt };
-    }
-    if (input.signal?.aborted) {
-      return { allowed: false, scope: 'once', reason: 'Approval request cancelled before prompting owner' };
-    }
     const extraSecrets = this.secretValuesProvider?.();
     const needsNetworkReview =
       !keepsNetwork
@@ -2098,7 +2063,7 @@ export class SessionEngine {
         hasCommands: uniqueCmds.length > 0 || hasRawCommandUnverifiable,
         hasRawCommandUnverifiable,
         reachesProduct,
-        decisionId: effectiveDecisionId,
+        decisionId: decision.decisionId,
         ...(hasTaintFindings ? { hasTaintFindings: true } : {}),
         ...(concreteOutgoingFields ? { outgoingFields: concreteOutgoingFields } : {}),
       });

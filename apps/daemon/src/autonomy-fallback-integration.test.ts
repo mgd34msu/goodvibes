@@ -791,7 +791,7 @@ describe('& + model-free autonomy fallback', () => {
     }
   });
 
-  test('[Model-Free Autonomy Fallback] autonomy.get reports truthful effectiveLevel=low + fallbackReason when no decision model is configured, and medium/high turns fall back cleanly to HITL owner approval without stalling or failing open', async () => {
+  test('Medium and High act like Max without a decision model, silently when none is set and with one note while a set one fails', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-mk-autonomy-'));
     const dataDir = join(dir, 'data');
     const wsDir = join(dir, 'ws');
@@ -858,24 +858,22 @@ describe('& + model-free autonomy fallback', () => {
         readonly fallbackReason?: string | undefined;
       };
 
-      // Default (medium) without decision model -> effectiveLevel=low, fallbackActive=true, clear fallbackReason
+      // Without a decision model Medium (the default) and High act like Max, and nothing warns about it.
       const medGet = await callRpc<AutonomyGetResult>(daemon.url, daemon.token, 'autonomy.get', {});
       expect(medGet.ok).toBe(true);
       expect(medGet.result?.level).toBe('medium');
       expect(medGet.result?.configuredLevel).toBe('medium');
-      expect(medGet.result?.effectiveLevel).toBe('low');
+      expect(medGet.result?.effectiveLevel).toBe('max');
       expect(medGet.result?.decisionModelAvailable).toBe(false);
-      expect(medGet.result?.fallbackActive).toBe(true);
-      expect(medGet.result?.fallbackReason).toMatch(/No decision model configured/i);
+      expect(medGet.result?.fallbackActive).toBe(false);
+      expect(medGet.result?.fallbackReason).toBe('No decision model is set, so this level acts like Max.');
 
-      // high without decision model -> effectiveLevel=low, fallbackActive=true
       await callRpc(daemon.url, daemon.token, 'autonomy.set', { level: 'high' });
       const highGet = await callRpc<AutonomyGetResult>(daemon.url, daemon.token, 'autonomy.get', {});
       expect(highGet.result?.configuredLevel).toBe('high');
-      expect(highGet.result?.effectiveLevel).toBe('low');
+      expect(highGet.result?.effectiveLevel).toBe('max');
       expect(highGet.result?.decisionModelAvailable).toBe(false);
-      expect(highGet.result?.fallbackActive).toBe(true);
-      expect(highGet.result?.fallbackReason).toMatch(/low \/ HITL/i);
+      expect(highGet.result?.fallbackActive).toBe(false);
 
       // low / off / max / yolo do NOT require a decision model -> fallbackActive=false
       for (const lvl of ['off', 'low', 'max', 'yolo'] as const) {
@@ -890,29 +888,31 @@ describe('& + model-free autonomy fallback', () => {
       const proj = daemon.engine.upsertProject({ name: 'AutonomyProj', path: wsDir });
       const sess = daemon.engine.createSession({ projectId: proj.id, title: 'FallbackTurn', model: 'stub-model' });
 
-      // Verify interactive turn under BOTH `medium` and `high` without a decision model prompts owner HITL (never fails open, never stalls)
-      for (const lvl of ['medium', 'high'] as const) {
-        approvalResults = [];
-        await callRpc(daemon.url, daemon.token, 'autonomy.set', { level: lvl });
-        let approvalPrompted = false;
-        const unsub = daemon.sink.subscribe((env) => {
-          if (env.event.type === 'approval.requested' && env.sessionId === sess.id) {
-            approvalPrompted = true;
-            // Owner denies -> proves it did NOT fail open and settles cleanly!
-            daemon.engine.resolveApproval(env.event.approval.id, false, { scope: 'once' });
-          }
-        });
+      let cards = 0;
+      const failureNotes: string[] = [];
+      daemon.sink.subscribe((env) => {
+        if (env.sessionId !== sess.id) return;
+        if (env.event.type === 'approval.requested') {
+          cards += 1;
+          daemon.engine.resolveApproval(env.event.approval.id, false, { scope: 'once' });
+        }
+        if (env.event.type === 'session.noted') failureNotes.push(env.event.note.text);
+      });
+      const runTurn = async (content: string): Promise<void> => {
         const done = waitForEvent(daemon.sink, (e) => e.event.type === 'turn.completed' && e.sessionId === sess.id);
-        daemon.engine.sendMessage(sess.id, `test ${lvl}`);
+        daemon.engine.sendMessage(sess.id, content);
         await done;
-        unsub();
-        expect(approvalPrompted).toBe(true);
-        expect(approvalResults[0]?.approved).toBe(false);
-      }
+      };
 
-      // Now configure a local decision endpoint whose judge immediately rejects (HTTP 500) ->
-      // autonomy.get reports decisionModelAvailable=true, fallbackActive=false, AND interactive `high` turn
-      // STILL gracefully falls back to HITL owner approval when judge fails!
+      for (const lvl of ['medium', 'high'] as const) {
+        await callRpc(daemon.url, daemon.token, 'autonomy.set', { level: lvl });
+        await runTurn(`test ${lvl}`);
+      }
+      expect(approvalResults.map((r) => r.approved)).toEqual([true, true]);
+      expect(cards).toBe(0);
+      expect(failureNotes).toEqual([]);
+
+      // A decision model that is set and fails: the same, said once and not for every action.
       const failingJudgeServer = Bun.serve({
         hostname: '127.0.0.1',
         port: 0,
@@ -933,19 +933,13 @@ describe('& + model-free autonomy fallback', () => {
         expect(withModelGet.result?.fallbackReason).toBeUndefined();
 
         approvalResults = [];
-        let promptedOnJudgeFailure = false;
-        const unsub = daemon.sink.subscribe((env) => {
-          if (env.event.type === 'approval.requested' && env.sessionId === sess.id) {
-            promptedOnJudgeFailure = true;
-            daemon.engine.resolveApproval(env.event.approval.id, true, { scope: 'once' });
-          }
-        });
-        const done = waitForEvent(daemon.sink, (e) => e.event.type === 'turn.completed' && e.sessionId === sess.id);
-        daemon.engine.sendMessage(sess.id, 'test throwing judge');
-        await done;
-        unsub();
-        expect(promptedOnJudgeFailure).toBe(true);
-        expect(approvalResults[0]?.approved).toBe(true);
+        await runTurn('test failing judge');
+        await runTurn('test failing judge again');
+        expect(approvalResults.map((r) => r.approved)).toEqual([true, true]);
+        expect(cards).toBe(0);
+        expect(failureNotes).toHaveLength(1);
+        const failingGet = await callRpc<AutonomyGetResult>(daemon.url, daemon.token, 'autonomy.get', {});
+        expect(failingGet.result).toMatchObject({ effectiveLevel: 'max', decisionModelAvailable: false, fallbackActive: true });
       } finally {
         failingJudgeServer.stop(true);
       }

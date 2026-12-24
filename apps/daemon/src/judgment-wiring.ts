@@ -5,6 +5,7 @@ import {
   DEFAULT_MODEL,
   endpointKind,
   HOSTED_BASE_URL,
+  JudgmentError,
   truthOf,
   withDecisionLog,
   type JudgmentAdapterKind,
@@ -125,7 +126,7 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
       : (envBaseUrl || '');
     const apiKey = primaryApiKey.trim();
     const effectiveBaseUrl = rawBaseUrl || (apiKey ? HOSTED_BASE_URL : '');
-    if (!effectiveBaseUrl) {
+    if (!effectiveBaseUrl || sink.getSetting<string>('decision.policy', 'hybrid') === 'no-decision-model') {
       commitJudgmentState(undefined, undefined, activeCalibrationRecords, undefined);
       return undefined;
     }
@@ -182,11 +183,6 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
         }
       }
 
-      const decisionPolicy = sink.getSetting<string>('decision.policy', 'hybrid');
-      if (decisionPolicy === 'no-decision-model') {
-        commitJudgmentState(undefined, undefined, activeCalibrationRecords, safeBaseUrl);
-        return undefined;
-      }
       const savedTimeout = sink.getSetting<unknown>('decision.timeoutMs', 30_000);
       const timeoutMs = typeof savedTimeout === 'number' && Number.isFinite(savedTimeout)
         ? Math.max(2_000, Math.min(120_000, Math.floor(savedTimeout)))
@@ -268,9 +264,13 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
       commitJudgmentState(highPort, nextTarget, activeCalibrationRecords, safeBaseUrl);
       return evaluator;
     } catch {
-      // Invalid decision model config; clear live state atomically so PolicyGate fails safe to ask
+      // A model is set but its settings can't be used: every question to it fails, which is shown.
       commitJudgmentState(undefined, undefined, activeCalibrationRecords, undefined);
-      return undefined;
+      return {
+        evaluate: () => Promise.reject(
+          new JudgmentError('invalid-request', 'The decision model settings cannot be used.', { reason: 'target-configuration' }),
+        ),
+      };
     }
   };
 
@@ -376,7 +376,7 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
         driftTightened,
       };
     } catch {
-      // Fail CLOSED on drift monitor errors so SessionEngine tightens self-driving autonomy
+      // A log that can't be read is reported as drift.
       return {
         total: 0,
         answered: 0,

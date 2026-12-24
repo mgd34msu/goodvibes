@@ -49,6 +49,7 @@ export class PolicyGate {
   private readonly policyPackNeverRun = new Map<string, readonly CompiledNeverRunPattern[]>();
   private readonly ownerApprovals = new Map<string, OwnerApproval[]>();
   private jev?: JevEvaluator | undefined;
+  private modelFailing = false;
   private rawTaintPort?: JudgmentPort | undefined;
   private taintPort?: JudgmentPort | undefined;
   private taintPortEndpoint?: string | undefined;
@@ -473,7 +474,13 @@ export class PolicyGate {
 
   setJevEvaluator(jev: JevEvaluator | undefined): void {
     this.jev = jev;
+    this.modelFailing = false;
     this.semanticAllowCache.clear();
+  }
+
+  /** The decision model that is set did not answer the last time it was asked. */
+  isModelFailing(): boolean {
+    return this.modelFailing;
   }
 
   listRules(): readonly RememberedRule[] {
@@ -587,6 +594,8 @@ export class PolicyGate {
         policyPackNeverRun: this.policyPackNeverRun,
         managedPolicy: this.managedPolicy,
         jev: this.jev,
+        modelFailing: this.modelFailing,
+        setModelFailing: (failing) => { this.modelFailing = failing; },
         taintPort: this.taintPort,
         exposure: this.exposure,
         taintLedger: this.taintLedger,

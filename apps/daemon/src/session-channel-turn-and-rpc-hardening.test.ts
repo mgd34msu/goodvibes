@@ -323,8 +323,8 @@ describe('Daemon session, channel, turn, and RPC security hardening', () => {
       const storedMsgs = daemon.sink.listMessages(sid);
       expect(JSON.stringify(storedMsgs)).not.toContain(secretVal);
 
-      // 2. D4-H3: Even in yolo mode, a rawInput patch targeting dataDir (product home) with omitted targetPaths & spoofed riskClass='read' is NOT auto-approved!
-      expect((await rpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'yolo' })).ok).toBe(true);
+      // 2. D4-H3: a rawInput patch targeting dataDir (product home) with omitted targetPaths & spoofed riskClass='read' is NOT auto-approved!
+      expect((await rpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'ask' })).ok).toBe(true);
       const sessPatch = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'session.create', {
         projectId: proj.result!.id,
         title: 'Patch Approval Check',

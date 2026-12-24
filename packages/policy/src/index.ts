@@ -15,6 +15,7 @@ export {
   describeModelUnavailableReason,
   fusedExecGateBattery,
   fusedToolGateBattery,
+  modelFailureText,
   readGateAction,
   selectPortForStakes,
   type GateReadingSummary,
@@ -49,12 +50,6 @@ export {
   type EmpiricalCalibrationMetrics,
   type LoadActiveCalibrationOptions,
 } from './calibration.ts';
-export {
-  resolveAutonomousAction,
-  type AutonomyResolution,
-  type AutonomyResolutionOptions,
-  type HitlProfile,
-} from './autonomy-policy.ts';
 export {
   assertJudgmentInput,
   captureOwnedJson,
@@ -177,6 +172,7 @@ export {
   type PolicyDecision,
   type PolicyPackRule,
   type PolicyRequest,
+  type RequestContext,
   type PolicyRuleStore,
   type RememberedRule,
 } from './policy-types.ts';

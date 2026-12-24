@@ -455,8 +455,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     });
     cleanupRefs.engine = engine;
     engine.setSecretValuesProvider(secretValuesProvider);
-    engine.setJudgmentPortProvider(() => live.currentJudgmentPort);
-    engine.setDriftTightenedProvider(() => computeDecisionDrift(100).driftTightened);
     engine.setApprovalTruthCallback(({ decisionId, approved }) => {
       if (!decisionId) return;
       decisionLog.attach(decisionId, {

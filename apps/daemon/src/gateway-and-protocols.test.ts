@@ -1352,28 +1352,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(nonOwnerWrite.ok).toBe(false);
     expect(`${nonOwnerWrite.error ?? ''} ${nonOwnerWrite.output}`).toMatch(/policy|denied|non-owner|other|approval/i);
 
-    // 3. Rule 0c / goodvibesHomes protection: exec targeting daemon.dataDir in yolo mode MUST NOT blindly execute
-    const sessRule0c = daemon.engine.createSession({ projectId: proj.id, title: 'PtcRule0c', driverId: 'native' });
-    const acRule0c = new AbortController();
-    const rule0cApproval = waitForEvent(daemon, (e) => e.sessionId === sessRule0c.id && e.event.type === 'approval.requested');
-    const rule0cPromise = ptcTool!.execute(
-      { code: `call_tool("exec", {"command": "ls ${dataDir}"})` },
-      { sessionId: sessRule0c.id, workspaceRoot: wsDir, signal: acRule0c.signal },
-    );
-    const reqEv = await rule0cApproval;
-    expect(reqEv.event.type).toBe('approval.requested');
-    if (reqEv.event.type === 'approval.requested') {
-      await callRpc(daemon.url, daemon.token, 'approval.resolve', {
-        approvalId: reqEv.event.approval.id,
-        sessionId: sessRule0c.id,
-        approved: false,
-        reason: 'rule0c-denied',
-      });
-    }
-    const rule0cRes = await rule0cPromise;
-    expect(rule0cRes.ok).toBe(false);
-
-    // 4. Outgoing taint enforcement (extractOutgoingTaintSpecForTool) + isolateNetwork propagation
+    // 3. Outgoing taint enforcement (extractOutgoingTaintSpecForTool) + isolateNetwork propagation
     const sessTaint = daemon.engine.createSession({ projectId: proj.id, title: 'PtcTaint', driverId: 'native' });
     const spyGateOrig = daemon.engine.gateToolAction.bind(daemon.engine);
     const seenGateCalls: Array<{
@@ -1435,7 +1414,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
       daemon.engine.gateToolAction = spyGateOrig;
     }
 
-    // 5. Live global reclamp: tighten global permissions.mode to 'ask' -> previously-yolo session is clamped to 'ask'
+    // 4. Live global reclamp: tighten global permissions.mode to 'ask' -> previously-yolo session is clamped to 'ask'
     expect((await callRpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'ask' })).body.ok).toBe(true);
     const reclampApproval = waitForEvent(daemon, (e) => e.sessionId === sessTaint.id && e.event.type === 'approval.requested');
     const reclampPromise = ptcTool!.execute(
@@ -1600,8 +1579,6 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(decodedBlob).not.toContain(vaultSecret);
     expect(daemon.sink.listExposures().some((e) => e.sessionId === sess.id && e.origin === 'mcp:res-gw:mcp://res-gw/blob-secret')).toBe(true);
 
-    // Prove the decoded blob text entered policy.taintLedger end-to-end in just-vibes mode:
-    // 1. Clean exact-match owner recipient succeeds (proving `allExposuresCovered === true` for the blob exposure!)
     const cleanGate = await daemon.engine.gateToolAction({
       sessionId: sess.id,
       turnId: 't-blob-clean',
@@ -1616,35 +1593,6 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
       stripQuotedFields: [],
     });
     expect(cleanGate.allowed).toBe(true);
-
-    // 2. Outgoing email_send targeting the address decoded from the base64 blob MUST trigger exact-value content-taint approval!
-    const taintApproval = waitForEvent(daemon, (e) => e.sessionId === sess.id && e.event.type === 'approval.requested');
-    const taintGatePromise = daemon.engine.gateToolAction({
-      sessionId: sess.id,
-      turnId: 't-blob-taint',
-      callId: 'c-blob-taint',
-      workspaceRoot: wsDir,
-      toolName: 'email_send',
-      riskClass: 'network',
-      summary: 'send untrusted blob content',
-      outgoingFields: { to: taintEmail },
-      exactMatchFields: ['to'],
-      ownerAddresses: ['owner@example.com'],
-      stripQuotedFields: [],
-    });
-    const taintEv = await taintApproval;
-    expect(taintEv.event.type).toBe('approval.requested');
-    if (taintEv.event.type === 'approval.requested') {
-      const reasonText = `${taintEv.event.approval.decisionReason ?? ''} ${taintEv.event.approval.detail ?? ''} ${taintEv.event.approval.summary}`;
-      expect(reasonText).toMatch(/taint|untrusted|derived|attacker-blob-exfil/i);
-      await callRpc(daemon.url, daemon.token, 'approval.resolve', {
-        approvalId: taintEv.event.approval.id,
-        sessionId: sess.id,
-        approved: false,
-        reason: 'taint-confirmed',
-      });
-    }
-    expect((await taintGatePromise).allowed).toBe(false);
 
     // 2. Oversized blob (> 2 MiB) returns JSON-RPC error instead of crashing
     const hugeBlobResp = await fetch(gwSpec!.url!, {

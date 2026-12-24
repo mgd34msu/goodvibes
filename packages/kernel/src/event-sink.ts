@@ -2110,6 +2110,23 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return treeDurable.listMessagesTreeAwareInDb(this.db, sessionId);
   }
 
+  /** The user's newest messages in a session, oldest first, up to `maxChars` together. */
+  recentUserMessages(sessionId: string, count: number, maxChars: number): string[] {
+    const rows = this.db.query<{ content: string }, [string, number]>(
+      "SELECT content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY created_at DESC, rowid DESC LIMIT ?",
+    ).all(sessionId, count);
+    const kept: string[] = [];
+    let left = maxChars;
+    for (const { content } of rows) {
+      const text = content.trim();
+      if (!text) continue;
+      if (left <= 0) break;
+      kept.unshift(text.length > left ? `${text.slice(0, left)} …` : text);
+      left -= text.length;
+    }
+    return kept;
+  }
+
   /** What a turn's tool calls gave back, for those whose output was kept. */
   getToolOutputs(sessionId: string, turnId: string, callIds: readonly string[]): { readonly callId: string; readonly text: string }[] {
     const select = this.db.query<{ body: Uint8Array }, [string, string, string]>(

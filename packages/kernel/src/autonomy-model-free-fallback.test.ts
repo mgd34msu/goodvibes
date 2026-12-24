@@ -5,14 +5,14 @@ import { join } from 'node:path';
 import {
   createJudgmentPolicyEvaluator,
   PolicyGate,
-  type AutonomyResolutionOptions,
   type JevEvaluator,
+  type StakesTieredPorts,
 } from '@goodvibes/policy';
 import { EventSink, SessionEngine } from './index.ts';
 
-type JudgmentPortLike = NonNullable<AutonomyResolutionOptions['port']>;
+type JudgmentPortLike = Exclude<Parameters<typeof createJudgmentPolicyEvaluator>[0], StakesTieredPorts>;
 
-describe('Kernel (+ Graceful Model-Free Autonomy Fallback)', () => {
+describe('Kernel without a decision model', () => {
   test('SessionEngine.resolveApproval clamps admin riskClass approvals to once so admin actions are never remembered as allow rules', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-k-admin-clamp-'));
     try {
@@ -64,7 +64,7 @@ describe('Kernel (+ Graceful Model-Free Autonomy Fallback)', () => {
     }
   });
 
-  test('Graceful model-free fallback in SessionEngine across medium & high (interactive HITL + unattended fail-closed) and zero model calls in off/low/max/yolo', async () => {
+  test('Medium and High run like Max with somebody present and fail closed with nobody, and off, low, max and yolo make no model calls', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-k-kernel-fallback-'));
     try {
       const sink = new EventSink(':memory:');
@@ -86,28 +86,21 @@ describe('Kernel (+ Graceful Model-Free Autonomy Fallback)', () => {
         },
       ];
 
-      // 1. Medium & High with unconfigured (undefined) model AND every broken port fall back cleanly to HITL prompt (interactive) and fail-closed (unattended)
-      const configs: ReadonlyArray<{ readonly label: string; readonly port?: JudgmentPortLike | undefined; readonly throwingProvider?: boolean }> = [
+      // 1. Without a model, and with every broken one, Medium and High act like Max; with nobody present they fail closed
+      const configs: ReadonlyArray<{ readonly label: string; readonly port?: JudgmentPortLike | undefined }> = [
         { label: 'unconfigured' },
-        { label: 'throwing-provider', throwingProvider: true },
         ...brokenPorts.map((p) => ({ label: p.model, port: p })),
       ];
 
       for (const cfg of configs) {
         const policy = new PolicyGate(cfg.port ? { jev: createJudgmentPolicyEvaluator(cfg.port) } : {});
         const engine = new SessionEngine(sink, policy);
-        if (cfg.throwingProvider) {
-          engine.setJudgmentPortProvider(() => { throw new Error('secret store locked'); });
-        } else {
-          engine.setJudgmentPortProvider(() => cfg.port);
-        }
         const proj = engine.upsertProject({ name: `proj-${cfg.label}`, path: dir });
         const sess = engine.createSession({ projectId: proj.id, title: `Sess ${cfg.label}` });
 
         for (const level of ['medium', 'high'] as const) {
           engine.setPermissionMode('jev-decides', level);
 
-          // Interactive: prompts owner cleanly (never crashes, never fails open)
           let prompts = 0;
           const unsub = sink.subscribe((env) => {
             if (env.event.type === 'approval.requested') {
@@ -126,8 +119,8 @@ describe('Kernel (+ Graceful Model-Free Autonomy Fallback)', () => {
             targetPaths: [join(dir, 'a.ts')],
           });
           unsub();
-          expect(prompts, `${cfg.label}/${level} interactive prompt`).toBe(1);
-          expect(interactiveRes.allowed, `${cfg.label}/${level} interactive denied`).toBe(false);
+          expect(prompts, `${cfg.label}/${level} cards`).toBe(0);
+          expect(interactiveRes.allowed, `${cfg.label}/${level} runs`).toBe(true);
 
           // Unattended (`autonomous: true`): fails closed cleanly WITHOUT hanging or emitting interactive stall
           const unattendedRes = await engine.gateToolAction({
@@ -146,9 +139,8 @@ describe('Kernel (+ Graceful Model-Free Autonomy Fallback)', () => {
         }
       }
 
-      // 2. Model-free levels (`off`, `low`, `max`, `yolo`) NEVER call JevEvaluator or judgmentPortProvider
+      // 2. Model-free levels (`off`, `low`, `max`, `yolo`) NEVER call JevEvaluator
       let jevCalls = 0;
-      let providerCalls = 0;
       const spyJev: JevEvaluator = {
         async evaluate() {
           jevCalls += 1;
@@ -157,10 +149,6 @@ describe('Kernel (+ Graceful Model-Free Autonomy Fallback)', () => {
       };
       const policy = new PolicyGate({ jev: spyJev });
       const engine = new SessionEngine(sink, policy);
-      engine.setJudgmentPortProvider(() => {
-        providerCalls += 1;
-        return undefined;
-      });
       const proj = engine.upsertProject({ name: 'model-free-levels', path: dir });
       const sess = engine.createSession({ projectId: proj.id, title: 'Model-free levels' });
 
@@ -203,7 +191,6 @@ describe('Kernel (+ Graceful Model-Free Autonomy Fallback)', () => {
       expect(yoloRes.allowed).toBe(true);
 
       expect(jevCalls).toBe(0);
-      expect(providerCalls).toBe(0);
       sink.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });

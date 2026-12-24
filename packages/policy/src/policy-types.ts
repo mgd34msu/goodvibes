@@ -93,7 +93,6 @@ export type PolicyDecision =
       readonly hardBoundary?: boolean | undefined;
       readonly decisionId?: string | undefined;
       readonly taintFindings?: readonly TaintFinding[] | undefined;
-      readonly fallbackAutonomyLevel?: 'low' | undefined;
       readonly modelUnavailableReason?: string | undefined;
       readonly isolateNetwork?: boolean | undefined;
       readonly networkIsolatedByExposure?: boolean | undefined;
@@ -107,8 +106,9 @@ export interface JevEvaluator {
     readonly reason: string;
     readonly decisionId?: string | undefined;
     readonly hardBoundary?: boolean | undefined;
-    readonly fallbackAutonomyLevel?: 'low' | undefined;
     readonly modelUnavailableReason?: string | undefined;
+    /** The model was not asked, because the input holds keys or is too long. */
+    readonly notAsked?: boolean | undefined;
     readonly isolateNetwork?: boolean | undefined;
   }>;
 }

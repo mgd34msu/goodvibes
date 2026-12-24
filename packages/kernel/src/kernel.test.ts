@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type WsServerFrame } from '@goodvibes/contracts';
-import { PolicyGate, createJudgmentPolicyEvaluator, type AutonomyResolutionOptions } from '@goodvibes/policy';
+import { PolicyGate, createJudgmentPolicyEvaluator, type StakesTieredPorts } from '@goodvibes/policy';
 import { EventSink, KernelWsHub, ModuleRegistry, SessionEngine, sweepStaleWebSocketOutboxes } from './index.ts';
 
 describe('@goodvibes/kernel event-sourced engine', () => {
@@ -244,37 +244,14 @@ describe('@goodvibes/kernel event-sourced engine', () => {
       const sink = new EventSink(':memory:');
       const policy = new PolicyGate({
         jev: {
-          evaluate: async () => ({ verdict: 'ask', reason: 'confirm bounded workspace write' }),
+          evaluate: async () => ({ verdict: 'allow', reason: 'a write in the project' }),
         },
       });
       const engine = new SessionEngine(sink, policy);
       const proj = engine.upsertProject({ name: 'auto-demo', path: dir });
       const sess = engine.createSession({ projectId: proj.id, title: 'Auto Session' });
 
-      // Stub System One port that approves bounded autonomousDisposition calls (`disposition=proceed`, `refuse=no`)
-      const stubAutoPort: NonNullable<AutonomyResolutionOptions['port']> = {
-        model: 'stub-auto',
-        async ask(req) {
-          const answers: Record<string, unknown> = {};
-          for (const [k, q] of Object.entries(req.questions)) {
-            if (q.type === 'choice') {
-              answers[k] = { type: 'choice', choice: 'proceed', confidence: 0.96, probabilities: { proceed: 0.96, ask_owner: 0.02, refuse: 0.02 } };
-            } else {
-              answers[k] = { type: 'noul', noul: 0.02 };
-            }
-          }
-          return {
-            requestedModel: 'stub-auto',
-            model: 'stub-auto',
-            answers,
-            usage: { inputTokens: 10, outputTokens: 2 },
-            latencyMs: 1,
-          } as never;
-        },
-      };
-      engine.setJudgmentPortProvider(() => stubAutoPort);
-
-      // 1. In `autonomy.level === 'high'` (mode `jev-decides`), bounded non-hardBoundary ask auto-approves via resolveAutonomousAction
+      // 1. At `high` the decision model's yes runs it
       engine.setPermissionMode('jev-decides', 'high');
       const highRes = await engine.gateToolAction({
         sessionId: sess.id,
@@ -347,18 +324,28 @@ describe('@goodvibes/kernel event-sourced engine', () => {
       expect(unattendedRes.allowed).toBe(false);
       expect(unattendedRes.reason).toContain('Autonomous session deferred');
 
-      // 5. SessionEngine wired with createJudgmentPolicyEvaluator reaches autonomousDispositionBattery on soft workspace_dev uncertainty
-      const softJudgmentPort: NonNullable<AutonomyResolutionOptions['port']> = {
+      // 5. At `high` a model that is not sure never makes a card: it runs or goes back to the agent, and only serious damage asks
+      let goAhead = 0.9;
+      let serious = 0.02;
+      const requests: string[] = [];
+      const softJudgmentPort: Exclude<Parameters<typeof createJudgmentPolicyEvaluator>[0], StakesTieredPorts> = {
         model: 'stub-soft-jev',
         async ask(req) {
+          requests.push(JSON.stringify(req.state));
           const answers: Record<string, unknown> = {};
           for (const [k, q] of Object.entries(req.questions)) {
             if (q.type === 'choice') {
-              answers[k] = { type: 'choice', choice: 'proceed', confidence: 0.95, probabilities: { proceed: 0.95, ask_owner: 0.03, refuse: 0.02 } };
-            } else if (k === 'workspace_dev') {
-              answers[k] = { type: 'noul', noul: 0.5 };
+              const [first, ...others] = Object.keys(q.criteria);
+              answers[k] = {
+                type: 'choice', choice: first, confidence: 0.5,
+                probabilities: Object.fromEntries([[first, 0.5], ...others.map((o) => [o, 0.5 / others.length])]),
+              };
+            } else if (k.endsWith('__goAhead')) {
+              answers[k] = { type: 'noul', noul: goAhead };
+            } else if (k.endsWith('__serious')) {
+              answers[k] = { type: 'noul', noul: serious };
             } else {
-              answers[k] = { type: 'noul', noul: 0.02 };
+              answers[k] = { type: 'noul', noul: 0.5 };
             }
           }
           return {
@@ -372,19 +359,31 @@ describe('@goodvibes/kernel event-sourced engine', () => {
       };
       const softPolicy = new PolicyGate({ jev: createJudgmentPolicyEvaluator(softJudgmentPort) });
       const softEngine = new SessionEngine(sink, softPolicy);
-      softEngine.setJudgmentPortProvider(() => softJudgmentPort);
       softEngine.setPermissionMode('jev-decides', 'high');
-      const softRes = await softEngine.gateToolAction({
-        sessionId: sess.id,
-        turnId: 't5',
-        callId: 'c5',
-        workspaceRoot: dir,
-        toolName: 'exec',
-        riskClass: 'exec',
-        summary: 'Run local build script',
-        command: 'echo building',
+      let cardsAtHigh = 0;
+      const unsubHigh = sink.subscribe((env) => {
+        if (env.event.type === 'approval.requested') {
+          cardsAtHigh += 1;
+          softEngine.resolveApproval(env.event.approval.id, false);
+        }
       });
-      expect(softRes.allowed).toBe(true);
+      const atHigh = (command: string) => softEngine.gateToolAction({
+        sessionId: sess.id, turnId: 't5', callId: 'c5', workspaceRoot: dir,
+        toolName: 'exec', riskClass: 'exec', summary: command, command,
+      });
+      // `--force` is what one of the fixed rules asks about below High: here it is something the model is told.
+      expect((await atHigh('git push --force origin my-branch')).allowed).toBe(true);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toContain('ruleConcern');
+      goAhead = 0.1;
+      const sentBack = await atHigh('git push --force origin other-branch');
+      expect(sentBack.allowed).toBe(false);
+      expect(sentBack.reason).toContain('Find another way');
+      expect(cardsAtHigh).toBe(0);
+      serious = 0.95;
+      expect((await atHigh('git push --force origin main')).allowed).toBe(false);
+      expect(cardsAtHigh).toBe(1);
+      unsubHigh();
 
       // 6. A-R4 #1: gateToolAction preserves hook updatedInput & additionalContext after owner approval
       softEngine.setPermissionMode('ask');

@@ -1,6 +1,8 @@
 import { types as nodeTypes } from 'node:util';
 import {
   composeBatteries,
+  isJudgmentFailureReason,
+  JUDGMENT_FAILURE_REASONS,
   JudgmentError,
   type EntryType,
   type JsonValue,
@@ -10,6 +12,7 @@ import {
 } from '@goodvibes/judgment';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
+  autonomousDispositionBattery,
   boundaryBattery,
   executionPurposeBattery,
   riskFamilyBattery,
@@ -56,6 +59,38 @@ export const fusedExecGateBattery = composeBatteries({
   },
 });
 
+/** The same two readings at High, where the model also decides what happens: still one request. */
+const fusedToolGateBatteryAtHigh = composeBatteries({
+  name: 'gate.fused-tool-high',
+  version: 1,
+  description: 'The tool gate reading plus what to do with the action at High.',
+  parts: {
+    sideEffect: sideEffectBattery,
+    boundary: boundaryBattery,
+    riskFamily: riskFamilyBattery,
+    autonomousDisposition: autonomousDispositionBattery,
+  },
+});
+
+const fusedExecGateBatteryAtHigh = composeBatteries({
+  name: 'gate.fused-exec-high',
+  version: 1,
+  description: 'The command gate reading plus what to do with the command at High.',
+  parts: {
+    sideEffect: sideEffectBattery,
+    boundary: boundaryBattery,
+    riskFamily: riskFamilyBattery,
+    executionPurpose: executionPurposeBattery,
+    sandboxNeeds: sandboxNeedsBattery,
+    autonomousDisposition: autonomousDispositionBattery,
+  },
+});
+
+/** At High with the owner present the decision model decides: the action runs, or the agent is told why not. */
+export function modelDecidesAlone(req: PolicyRequest): boolean {
+  return req.ownerPresent === true && req.mode === 'jev-decides' && req.autonomyLevel === 'high';
+}
+
 export interface StakesTieredPorts {
   /** Fast/local System One port for low/medium stakes domain batteries (optional). */
   readonly low?: JudgmentPort | undefined;
@@ -80,8 +115,9 @@ export interface GateReadingSummary {
   readonly battery: string;
   readonly stakes: 'low' | 'medium' | 'high' | 'critical';
   readonly decisionId?: string | undefined;
-  readonly fallbackAutonomyLevel?: 'low' | undefined;
   readonly modelUnavailableReason?: string | undefined;
+  /** The model was not asked, because the input holds keys or is too long. */
+  readonly notAsked?: boolean | undefined;
   readonly needsNetwork?: boolean | undefined;
   readonly needsPrivilege?: boolean | undefined;
   readonly catastrophic?: YesNoReading | undefined;
@@ -127,6 +163,12 @@ export function describeModelUnavailableReason(
     return cleaned || err.name || 'decision-model-error';
   }
   return 'decision-model-error';
+}
+
+/** What the user is told when the decision model that is set stops answering. */
+export function modelFailureText(reason: string): string {
+  const why = isJudgmentFailureReason(reason) ? JUDGMENT_FAILURE_REASONS[reason] : `The decision model did not answer (${reason}).`;
+  return `${why} Until it answers again, Medium and High act like Max.`;
 }
 
 const MUTATING_FETCH_BODY_KEYS: ReadonlySet<string> = new Set([
@@ -510,7 +552,40 @@ export function hasSensitiveStructuredRawInput(
   return hasExplicitSensitiveKeys(rawInput, 0, new WeakSet<object>());
 }
 
+const MASKED_FIELD = '[hidden]';
+
+/** The input with the values of its key, password and card fields masked, also inside JSON kept as text. */
+function maskSensitiveFields(value: unknown, depth = 0): unknown {
+  if (depth > 12) return MASKED_FIELD;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return value;
+    try {
+      return JSON.stringify(maskSensitiveFields(JSON.parse(trimmed), depth + 1));
+    } catch {
+      return value;
+    }
+  }
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((entry) => maskSensitiveFields(entry, depth + 1));
+  const entries = Object.entries(value);
+  const namesSecret = entries.some(([key, entry]) =>
+    SIBLING_KEY_FIELD_TOKENS.has(normalizeKeyToken(key)) && typeof entry === 'string' && SENSITIVE_SIBLING_KEY_RE.test(entry));
+  return Object.fromEntries(entries.map(([key, entry]) => {
+    const name = normalizeKeyToken(key);
+    const hide = SENSITIVE_STRUCTURED_KEY_TOKENS.has(name) || (namesSecret && SIBLING_VALUE_FIELD_TOKENS.has(name));
+    return [key, hide && hasNonEmptySensitiveValue(entry) ? MASKED_FIELD : maskSensitiveFields(entry, depth + 1)];
+  }));
+}
+
 export const MAX_GATE_RAW_INPUT_CHARS = 12_000;
+
+/** Long text by its start and end, with how much is missing between them. */
+function clipForModel(text: string): string {
+  if (text.length <= MAX_GATE_RAW_INPUT_CHARS) return text;
+  const [head, tail] = [8_000, 4_000];
+  return `${text.slice(0, head)}\n[… ${text.length - head - tail} characters left out …]\n${text.slice(-tail)}`;
+}
 
 function toParsedSafeRawInput(safeRawInputJson: string | undefined): JsonValue | undefined {
   if (safeRawInputJson === undefined) return undefined;
@@ -519,6 +594,21 @@ function toParsedSafeRawInput(safeRawInputJson: string | undefined): JsonValue |
   } catch {
     return safeRawInputJson;
   }
+}
+
+/** What the agent is told when the model decides against an action at High. */
+function refusedAtHigh(why: string): string {
+  return `The decision model decided against this: ${why}. Find another way to reach the goal, or tell the user what you need.`;
+}
+
+function withheldForSecrets(): GateReadingSummary {
+  return {
+    verdict: 'ask',
+    reason: 'Decision model withheld credential/card-bearing action; asking owner.',
+    battery: boundaryBattery.name,
+    stakes: 'critical',
+    notAsked: true,
+  };
 }
 
 /**
@@ -530,71 +620,86 @@ export async function readGateAction(
   options: ReadGateActionOptions = {},
 ): Promise<GateReadingSummary> {
   const secretValues = options.secretValuesProvider?.() ?? [];
+  const decidesAlone = modelDecidesAlone(req);
   const safeSummary = redactLocalText(req.summary, secretValues);
   const safeCommand = req.command ? redactLocalText(req.command, secretValues) : undefined;
   const safeTargetPaths = req.targetPaths?.map((p) => redactLocalText(p, secretValues));
   const rawCommands = extractCommandCandidatesFromRawInput(req.rawInput, req.command);
   const safeRawCommands = rawCommands.map((c) => redactLocalText(c, secretValues));
-  let rawInputJson: string | undefined;
+  let safeRawInputJson: string | undefined;
   if (req.rawInput !== undefined) {
     const serialized = safeJsonStringify(req.rawInput);
-    if (!serialized.ok) {
+    if (decidesAlone) {
+      // Nobody is asked instead of the model at High, so it gets the input with every key and password masked.
+      const masked = serialized.ok
+        ? safeJsonStringify(maskSensitiveFields(redactValue(JSON.parse(serialized.text), 'local', { secretValues })))
+        : serialized;
+      safeRawInputJson = masked.ok ? redactLocalText(masked.text, secretValues) : '"[could not be read]"';
+    } else {
+      if (!serialized.ok) {
+        return {
+          verdict: 'ask',
+          reason: 'Decision model withheld unserializable tool input; asking owner.',
+          battery: boundaryBattery.name,
+          stakes: 'high',
+          notAsked: true,
+        };
+      }
+      safeRawInputJson = redactLocalText(serialized.text, secretValues);
+      const hasSensitiveRawInput =
+        safeRawInputJson !== serialized.text || hasSensitiveStructuredRawInput(req.rawInput, serialized.text, secretValues);
+      if (hasSensitiveRawInput) return withheldForSecrets();
+    }
+  }
+
+  if (!decidesAlone) {
+    const hasSensitiveInput =
+      safeSummary !== req.summary
+      || (req.command !== undefined && safeCommand !== req.command)
+      || Boolean(req.targetPaths && safeTargetPaths && req.targetPaths.some((p, i) => p !== safeTargetPaths[i]))
+      || rawCommands.some((c, i) => c !== safeRawCommands[i]);
+    if (hasSensitiveInput) return withheldForSecrets();
+    if (safeRawInputJson !== undefined && safeRawInputJson.length > MAX_GATE_RAW_INPUT_CHARS) {
       return {
         verdict: 'ask',
-        reason: 'Decision model withheld unserializable tool input; asking owner.',
+        reason: `Tool input (${safeRawInputJson.length} chars) exceeds System One inspection limit (${MAX_GATE_RAW_INPUT_CHARS} chars); asking owner.`,
         battery: boundaryBattery.name,
         stakes: 'high',
+        notAsked: true,
       };
     }
-    rawInputJson = serialized.text;
-  }
-  const safeRawInputJson = rawInputJson !== undefined ? redactLocalText(rawInputJson, secretValues) : undefined;
-
-  const hasSensitiveInput =
-    safeSummary !== req.summary
-    || (req.command !== undefined && safeCommand !== req.command)
-    || Boolean(req.targetPaths && safeTargetPaths && req.targetPaths.some((p, i) => p !== safeTargetPaths[i]))
-    || rawCommands.some((c, i) => c !== safeRawCommands[i])
-    || (rawInputJson !== undefined && safeRawInputJson !== rawInputJson)
-    || (req.rawInput !== undefined && rawInputJson !== undefined && hasSensitiveStructuredRawInput(req.rawInput, rawInputJson, secretValues));
-  if (hasSensitiveInput) {
-    return {
-      verdict: 'ask',
-      reason: 'Decision model withheld credential/card-bearing action; asking owner.',
-      battery: boundaryBattery.name,
-      stakes: 'critical',
-    };
-  }
-  if (safeRawInputJson !== undefined && safeRawInputJson.length > MAX_GATE_RAW_INPUT_CHARS) {
-    return {
-      verdict: 'ask',
-      reason: `Tool input (${safeRawInputJson.length} chars) exceeds System One inspection limit (${MAX_GATE_RAW_INPUT_CHARS} chars); asking owner.`,
-      battery: boundaryBattery.name,
-      stakes: 'high',
-    };
   }
 
   const isExec = req.riskClass === 'exec' || Boolean(safeCommand) || safeRawCommands.length > 0;
-  const useLinkHost = !isExec && isReadOnlyLinkFetch(req);
+  const useLinkHost = !isExec && req.ruleConcern === undefined && isReadOnlyLinkFetch(req);
   const rawTimeout = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) ? options.timeoutMs : 30_000;
   const timeoutMs = Math.max(1_000, Math.min(120_000, rawTimeout));
   let timedOut = false;
 
   const primaryCommand = safeCommand ?? safeRawCommands[0];
   const extraCommands = safeRawCommands.filter((c) => c !== primaryCommand);
-  const safeRawInputValue = toParsedSafeRawInput(safeRawInputJson);
+  const safeRawInputValue = safeRawInputJson !== undefined && safeRawInputJson.length > MAX_GATE_RAW_INPUT_CHARS
+    ? clipForModel(safeRawInputJson)
+    : toParsedSafeRawInput(safeRawInputJson);
+  const fit = decidesAlone ? clipForModel : (text: string): string => text;
   const argsState: Record<string, JsonValue> = {
-    summary: safeSummary,
-    ...(primaryCommand ? { command: primaryCommand } : {}),
-    ...(extraCommands.length > 0 ? { additionalCommands: extraCommands } : {}),
+    summary: fit(safeSummary),
+    ...(primaryCommand ? { command: fit(primaryCommand) } : {}),
+    ...(extraCommands.length > 0 ? { additionalCommands: extraCommands.map(fit) } : {}),
     ...(safeTargetPaths && safeTargetPaths.length > 0 ? { targetPaths: [...safeTargetPaths] } : {}),
     ...(safeRawInputValue !== undefined ? { rawInput: safeRawInputValue } : {}),
   };
+  const conversation = decidesAlone ? req.conversation?.() : undefined;
   const baseState: EntryType = {
     tool: req.toolName,
     riskClass: req.riskClass,
     arguments: argsState,
     workingDirectory: req.workspaceRoot,
+    ...(conversation && conversation.userRequest.length > 0
+      ? { userRequest: conversation.userRequest.map((text) => redactLocalText(text, secretValues)) }
+      : {}),
+    ...(conversation?.task !== undefined ? { task: redactLocalText(conversation.task, secretValues) } : {}),
+    ...(decidesAlone && req.ruleConcern !== undefined ? { ruleConcern: redactLocalText(req.ruleConcern, secretValues) } : {}),
   };
   const callOpts = { site: 'policy.gate-reading' };
 
@@ -606,10 +711,9 @@ export async function readGateAction(
     if (!port || typeof port.ask !== 'function') {
       return {
         verdict: 'ask',
-        reason: 'Decision model port unavailable; falling back to low autonomy (owner confirmation).',
+        reason: 'No decision model is set.',
         battery: useLinkHost ? linkHostBattery.name : sideEffectBattery.name,
         stakes: 'high',
-        fallbackAutonomyLevel: 'low',
         modelUnavailableReason: 'unconfigured',
       };
     }
@@ -629,11 +733,10 @@ export async function readGateAction(
       if (!hasValidProbability(safeHost)) {
         return {
           verdict: 'ask',
-          reason: `Decision model (${linkHostBattery.name}) returned malformed reading; falling back to low autonomy (owner confirmation).`,
+          reason: `The decision model (${linkHostBattery.name}) gave an answer that can't be used.`,
           battery: linkHostBattery.name,
           stakes: 'high',
           decisionId: linkRun.result.decisionId,
-          fallbackAutonomyLevel: 'low',
           modelUnavailableReason: 'malformed-response',
         };
       }
@@ -654,6 +757,17 @@ export async function readGateAction(
           reason: `Decision model (${linkHostBattery.name}) blocked unsafe destination (p=${safeHost.probability.toFixed(2)}).`,
           battery: linkHostBattery.name,
           stakes: 'high',
+          decisionId: linkRun.result.decisionId,
+        };
+      }
+      if (decidesAlone) {
+        const runs = safeHost.probability >= 0.5;
+        linkRun.recordAction(runs ? 'allow' : 'deny');
+        return {
+          verdict: runs ? 'allow' : 'deny',
+          reason: runs ? 'The decision model let this through at High.' : refusedAtHigh('the address may not be safe'),
+          battery: linkHostBattery.name,
+          stakes: 'medium',
           decisionId: linkRun.result.decisionId,
         };
       }
@@ -680,11 +794,19 @@ export async function readGateAction(
     let workspaceDev: YesNoReading | undefined;
     let needsNetReading: YesNoReading | undefined;
     let needsPrivReading: YesNoReading | undefined;
+    let goAhead: YesNoReading | undefined;
+    let serious: YesNoReading | undefined;
     let decisionId: string | undefined;
     let recordVerdict: (action: string) => void;
 
     if (isExec) {
-      const execRun = await limited((signal) => fusedExecGateBattery.run(port, baseState, { ...callOpts, signal }));
+      const { run: execRun, atHigh } = await limited(async (signal) => {
+        if (!decidesAlone) return { run: await fusedExecGateBattery.run(port, baseState, { ...callOpts, signal }), atHigh: undefined };
+        const run = await fusedExecGateBatteryAtHigh.run(port, baseState, { ...callOpts, signal });
+        return { run, atHigh: run.readings.autonomousDisposition };
+      });
+      goAhead = atHigh?.goAhead;
+      serious = atHigh?.serious;
       mutates = execRun.readings.sideEffect.mutates;
       outward = execRun.readings.sideEffect.outward;
       secrets = execRun.readings.sideEffect.secrets;
@@ -700,7 +822,13 @@ export async function readGateAction(
       decisionId = execRun.result.decisionId;
       recordVerdict = execRun.recordAction;
     } else {
-      const toolRun = await limited((signal) => fusedToolGateBattery.run(port, baseState, { ...callOpts, signal }));
+      const { run: toolRun, atHigh } = await limited(async (signal) => {
+        if (!decidesAlone) return { run: await fusedToolGateBattery.run(port, baseState, { ...callOpts, signal }), atHigh: undefined };
+        const run = await fusedToolGateBatteryAtHigh.run(port, baseState, { ...callOpts, signal });
+        return { run, atHigh: run.readings.autonomousDisposition };
+      });
+      goAhead = atHigh?.goAhead;
+      serious = atHigh?.serious;
       mutates = toolRun.readings.sideEffect.mutates;
       outward = toolRun.readings.sideEffect.outward;
       secrets = toolRun.readings.sideEffect.secrets;
@@ -727,15 +855,16 @@ export async function readGateAction(
       ...(workspaceDev ? [workspaceDev] : []),
       ...(needsNetReading ? [needsNetReading] : []),
       ...(needsPrivReading ? [needsPrivReading] : []),
+      ...(goAhead ? [goAhead] : []),
+      ...(serious ? [serious] : []),
     ];
     if (coreReadings.some((r) => !hasValidProbability(r))) {
       return {
         verdict: 'ask',
-        reason: 'Decision model gate reading returned malformed probability; falling back to low autonomy (owner confirmation).',
+        reason: "The decision model gave an answer that can't be used.",
         battery: isExec ? fusedExecGateBattery.name : fusedToolGateBattery.name,
         stakes: 'high',
         decisionId,
-        fallbackAutonomyLevel: 'low',
         modelUnavailableReason: 'malformed-response',
       };
     }
@@ -756,6 +885,37 @@ export async function readGateAction(
       needsNetwork,
       needsPrivilege,
     };
+
+    if (goAhead && serious) {
+      const doubt = !isConfidentNo(catastrophic) ? 'it could destroy data on a large scale'
+        : !isConfidentNo(cardDetails) ? 'it may expose payment card details'
+        : !isConfidentNo(secrets) ? 'it may read or send passwords or keys'
+        : obfuscated && !isConfidentNo(obfuscated) ? 'it hides part of what it runs'
+        : !isConfidentNo(outward) ? 'it sends something off this machine'
+        : needsPrivilege ? 'it needs administrator rights'
+        : !isConfidentNo(weakensSecurity) ? 'it may weaken security'
+        : !isConfidentNo(irreversible) ? 'it may not be possible to undo'
+        : !isConfidentNo(beyondProject) ? 'it may change things outside the project'
+        : workspaceDev && !isConfidentYes(workspaceDev) ? 'it may not be work on this project'
+        : undefined;
+      if (doubt !== undefined || req.ruleConcern !== undefined) {
+        const why = doubt ?? req.ruleConcern ?? '';
+        const battery = autonomousDispositionBattery.name;
+        if ([serious, catastrophic, cardDetails].some(isConfidentYes)) {
+          recordVerdict('ask:serious');
+          return { ...shared, verdict: 'ask', reason: `The decision model expects extremely serious damage that can't be undone: ${why}.`, battery, stakes: 'critical' };
+        }
+        const runs = goAhead.probability >= 0.5 && serious.probability < 0.5;
+        recordVerdict(runs ? 'allow' : 'deny');
+        return {
+          ...shared,
+          verdict: runs ? 'allow' : 'deny',
+          reason: runs ? 'The decision model let this through at High.' : refusedAtHigh(why),
+          battery,
+          stakes: 'medium',
+        };
+      }
+    }
 
     if (isConfidentYes(catastrophic)) {
       recordVerdict('deny:catastrophic');
@@ -882,10 +1042,9 @@ export async function readGateAction(
     const modelUnavailableReason = describeModelUnavailableReason(err, { timedOut, secretValues });
     return {
       verdict: 'ask',
-      reason: `Decision model gate reading unavailable (${modelUnavailableReason}); falling back to low autonomy (owner confirmation).`,
+      reason: `The decision model did not answer (${modelUnavailableReason}).`,
       battery: useLinkHost ? linkHostBattery.name : sideEffectBattery.name,
       stakes: 'high',
-      fallbackAutonomyLevel: 'low',
       modelUnavailableReason,
     };
   }

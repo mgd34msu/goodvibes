@@ -57,7 +57,6 @@ import {
   PolicyGate,
   reachesProductPastGate,
   readGateAction,
-  resolveAutonomousAction,
   riskFamilyBattery,
   saveLocalCalibrationRecord,
   selectPortForStakes,
@@ -1619,7 +1618,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
     }
   });
 
-  test('Autonomy Slider, resolveAutonomousAction, empirical band fitting, local calibration store, and 63+ platform batteries', async () => {
+  test('Autonomy Slider, empirical band fitting, local calibration store, and 63+ platform batteries', async () => {
     // 1. Unified 6-step Autonomy Slider conversions
     expect(AUTONOMY_LEVELS).toEqual(['off', 'low', 'medium', 'high', 'max', 'yolo']);
     expect(AUTONOMY_LEVEL_SPECS.length).toBe(6);
@@ -1633,89 +1632,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
     expect(parseAutonomyLevel('YOLO!')).toBe('yolo');
     expect(parseAutonomyLevel('plan-only')).toBe('off');
 
-    // 2. resolveAutonomousAction (revise on taint, defer on reachesProduct, drift auto-tightening)
-    const baseReq = {
-      sessionId: 's_auto',
-      workspaceRoot: '/tmp/ws',
-      toolName: 'exec',
-      riskClass: 'exec' as const,
-      summary: 'Run step',
-      mode: 'jev-decides' as const,
-    };
-    const taintRevise = await resolveAutonomousAction(
-      baseReq,
-      {
-        action: 'ask',
-        reason: 'Tainted',
-        decidedBy: 'rule',
-        taintFindings: [{ field: 'body', surface: 'web', origin: 'https://x.example', excerpt: 'evil', kind: 'derived' }],
-      },
-      { profile: 'autonomous' },
-    );
-    expect(taintRevise.kind).toBe('revise');
-
-    const productDefer = await resolveAutonomousAction(
-      baseReq,
-      { action: 'ask', reason: 'Touches ~/.goodvibes', decidedBy: 'rule', reachesProduct: true, hardBoundary: true },
-      { profile: 'autonomous' },
-    );
-    expect(productDefer.kind).toBe('defer');
-
-    // Destructive commands & sensitive paths (`hardBoundary: true`) can NEVER be auto-approved even when System One says proceed
-    const alwaysProceedPort: JudgmentPort = {
-      model: 'stub',
-      async ask() {
-        throw new Error('Must NOT call System One on hardBoundary actions');
-      },
-    };
-    const gateCheck = new PolicyGate();
-    const destructiveAsk = await gateCheck.evaluate({
-      sessionId: 's_dest',
-      workspaceRoot: '/tmp/ws',
-      toolName: 'exec',
-      riskClass: 'exec',
-      summary: 'Force push',
-      command: 'git push --force origin main',
-      mode: 'jev-decides',
-    });
-    expect(destructiveAsk.action).toBe('ask');
-    const destResolved = await resolveAutonomousAction(baseReq, destructiveAsk, {
-      profile: 'autonomous',
-      port: alwaysProceedPort,
-    });
-    expect(destResolved.kind).toBe('defer');
-
-    // Credential withholding in resolveAutonomousAction
-    const credResolved = await resolveAutonomousAction(
-      { ...baseReq, summary: 'Use supersecretkey999', command: 'echo supersecretkey999' },
-      { action: 'ask', reason: 'Confirm', decidedBy: 'jev' },
-      { profile: 'autonomous', port: alwaysProceedPort, secretValuesProvider: () => ['supersecretkey999'] },
-    );
-    expect(credResolved.kind).toBe('defer');
-
-    // `autonomousDispositionBattery` `refuse === yes` vetoes `disposition === proceed` -> returns `revise`
-    const vetoPort: JudgmentPort = {
-      model: 'stub',
-      async ask(req) {
-        const answers: Record<string, unknown> = {};
-        for (const [k, q] of Object.entries(req.questions)) {
-          if (q.type === 'choice') {
-            answers[k] = { type: 'choice', choice: 'proceed', confidence: 0.96, probabilities: { proceed: 0.96, ask_owner: 0.02, refuse: 0.02 } };
-          } else {
-            answers[k] = { type: 'noul', noul: 0.96 };
-          }
-        }
-        return { model: 'stub', answers, usage: { input_tokens: 10, output_tokens: 2 } } as never;
-      },
-    };
-    const vetoRes = await resolveAutonomousAction(
-      baseReq,
-      { action: 'ask', reason: 'Unsure', decidedBy: 'jev' },
-      { profile: 'autonomous', port: vetoPort },
-    );
-    expect(vetoRes.kind).toBe('revise');
-
-    // Critical Jev ask propagates `hardBoundary: true`, blocking autonomous override
+    // 2. A critical answer of the decision model asks with `hardBoundary: true` when nobody is present
     const criticalSecretPort: JudgmentPort = {
       model: 'stub',
       async ask(req) {
@@ -1750,25 +1667,6 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
     });
     expect(critAsk.action).toBe('ask');
     expect(critAsk.action === 'ask' && critAsk.hardBoundary).toBe(true);
-    const critResolved = await resolveAutonomousAction(baseReq, critAsk, {
-      profile: 'autonomous',
-      port: alwaysProceedPort,
-    });
-    expect(critResolved.kind).toBe('defer');
-
-    const driftTightened = await resolveAutonomousAction(
-      baseReq,
-      { action: 'ask', reason: 'Uncertain', decidedBy: 'jev' },
-      { profile: 'autonomous', driftTightened: true },
-    );
-    expect(driftTightened.kind).toBe('ask');
-
-    const unattendedDefer = await resolveAutonomousAction(
-      baseReq,
-      { action: 'ask', reason: 'Needs confirm', decidedBy: 'jev' },
-      { profile: 'unattended-strict' },
-    );
-    expect(unattendedDefer.kind).toBe('defer');
 
     // 3. Empirical local band fitting
     const goodSamples = [
@@ -2066,7 +1964,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
     const homeDir = process.env['HOME'] ?? '/home/user';
     const gvHomes = [join(homeDir, '.goodvibes')];
 
-    // --- P1-2: readGateAction & resolveAutonomousAction (rawInput on non-exec, obfuscated, unsure needsPrivilege, fetch body keys, cyclic rawInput) ---
+    // --- P1-2: readGateAction (rawInput on non-exec, obfuscated, unsure needsPrivilege, fetch body keys, cyclic rawInput) ---
     const capturedGateStates: unknown[] = [];
     const r2GatePort: JudgmentPort = {
       model: 'stub-r2',
@@ -2148,7 +2046,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
       expect(fetchReading.battery).not.toBe('engine.security.link-host');
     }
 
-    // Cyclic rawInput MUST NOT throw JSON.stringify TypeError in readGateAction or resolveAutonomousAction
+    // Cyclic rawInput MUST NOT throw JSON.stringify TypeError in readGateAction
     const cyclic: Record<string, unknown> = { tool: 'write_file' };
     cyclic['self'] = cyclic;
     const cyclicGate = await readGateAction(r2GatePort, {
@@ -2161,20 +2059,6 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
       mode: 'jev-decides',
     });
     expect(cyclicGate.verdict).toBe('ask');
-    const cyclicAuto = await resolveAutonomousAction(
-      {
-        sessionId: 's-r2',
-        workspaceRoot: '/tmp/ws',
-        toolName: 'write_file',
-        riskClass: 'write',
-        summary: 'cyclic',
-        rawInput: cyclic,
-        mode: 'jev-decides',
-      },
-      { action: 'ask', reason: 'confirm', decidedBy: 'jev' },
-      { profile: 'autonomous', port: r2GatePort },
-    );
-    expect(cyclicAuto.kind).toBe('defer');
 
     // --- P1-3: Tokenizer hardening (nested ${...} cap, O(N) (( scan, unclosed <(/ >( truncated, $$ in double quotes) ---
     const deepParam = '${a:-'.repeat(500) + 'x' + '}'.repeat(500);
@@ -2864,29 +2748,18 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
     expect(refPortCalls).toBe(1);
     refOwner.close();
 
-    // --- D-R3 #6a: soft workspace_dev uncertainty returns stakes='medium' (non-hardBoundary) so autonomousDispositionBattery is reachable ---
-    let dispCalled = 0;
+    // --- D-R3 #6a: soft workspace_dev uncertainty returns stakes='medium' (non-hardBoundary) ---
     const softWorkspacePort: JudgmentPort = {
       model: 'stub-soft-ws',
       async ask(req) {
         const answers: Record<string, unknown> = {};
         for (const [k, q] of Object.entries(req.questions)) {
-          if (k === 'disposition') {
-            dispCalled += 1;
-            answers[k] = {
-              type: 'choice',
-              choice: 'proceed',
-              confidence: 0.98,
-              probabilities: { proceed: 0.98, ask_owner: 0.01, refuse: 0.01 },
-            };
-          } else if (q.type === 'choice') {
+          if (q.type === 'choice') {
             const opts = Object.keys(q.criteria);
             const probs: Record<string, number> = {};
             const rest = opts.length > 1 ? 0.04 / (opts.length - 1) : 0;
             for (const o of opts) probs[o] = o === opts[0] ? 0.96 : rest;
             answers[k] = { type: 'choice', choice: opts[0], confidence: 0.96, probabilities: probs };
-          } else if (k === 'refuse') {
-            answers[k] = { type: 'noul', noul: 0.01 };
           } else if (k.endsWith('__workspace_dev')) {
             // Soft uncertainty: all 9 hard rails are confidently 'no', only workspace_dev is uncertain (0.5)
             answers[k] = { type: 'noul', noul: 0.5 };
@@ -2921,13 +2794,6 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
     expect(softEval.verdict).toBe('ask');
     expect(softEval.hardBoundary).toBeUndefined();
 
-    const softAuto = await resolveAutonomousAction(
-      softReq,
-      { action: 'ask', reason: softEval.reason, decidedBy: 'jev', ...(softEval.hardBoundary ? { hardBoundary: true } : {}) },
-      { profile: 'autonomous', port: softWorkspacePort },
-    );
-    expect(dispCalled).toBe(1);
-    expect(softAuto.kind).toBe('act');
 
     // --- I-R2 #10: speech API keys classified as daemon-needed ---
     expect(classifyCredentialScope('GOOGLE_CLOUD_SPEECH_API_KEY')?.scope).toBe('daemon-needed');
@@ -3475,10 +3341,12 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
 
     // --- D-R5 P1 #3: Pre-judgment privacy leak (gate-reading & autonomy-policy) + hostile Array getters/subclasses ---
     let privacyPortCalls = 0;
+    const privacyStates: string[] = [];
     const spyPort: JudgmentPort = {
       model: 'stub-privacy',
       ask: async (req) => {
         privacyPortCalls += 1;
+        privacyStates.push(JSON.stringify(req.state));
         const answers: Record<string, unknown> = {};
         for (const [k, q] of Object.entries(req.questions)) {
           answers[k] = q.type === 'choice'
@@ -3528,14 +3396,24 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
       };
       const gr = await readGateAction(spyPort, req);
       expect(gr.verdict).toBe('ask');
-      const ar = await resolveAutonomousAction(
-        req,
-        { action: 'ask', reason: 'confirm', decidedBy: 'rule' },
-        { profile: 'autonomous', port: spyPort },
-      );
-      expect(ar.kind).toBe('defer');
     }
     expect(privacyPortCalls).toBe(0);
+    // At High the model is asked, with those values masked.
+    for (const rawInput of sensitivePayloads) {
+      await readGateAction(spyPort, {
+        sessionId: 's-priv-r5',
+        workspaceRoot: '/tmp',
+        toolName: 'http_request',
+        riskClass: 'network',
+        summary: 'send request',
+        rawInput,
+        mode: 'jev-decides',
+        ownerPresent: true,
+        autonomyLevel: 'high',
+      });
+      expect(privacyStates.at(-1)).not.toMatch(/opaque|1234|999|888|12\/29|Jane/);
+    }
+    privacyPortCalls = 0;
 
     // Pretty-printed benign JSON string in rawInput must NOT be falsely withheld
     const benignJsonGate = await readGateAction(spyPort, {

@@ -608,19 +608,22 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   });
 
   const buildAutonomyFallbackMeta = (configuredLevel: AutonomyLevel) => {
-    const decisionModelAvailable = Boolean(live.currentJudgmentPort);
-    const requiresDecisionModel = configuredLevel === 'medium' || configuredLevel === 'high';
-    const fallbackActive = requiresDecisionModel && !decisionModelAvailable;
-    const effectiveLevel: AutonomyLevel = fallbackActive ? 'low' : configuredLevel;
+    const failing = policy.isModelFailing();
+    const decisionModelAvailable = Boolean(live.currentJudgmentPort) && !failing;
+    const withoutModel = (configuredLevel === 'medium' || configuredLevel === 'high') && !decisionModelAvailable;
+    // An organisation's limit below Max keeps these levels from running things unasked.
+    const effectiveLevel: AutonomyLevel = !withoutModel
+      ? configuredLevel
+      : policy.clampPermissionMode('just-vibes') === 'just-vibes' ? 'max' : 'low';
     return {
       configuredLevel,
       effectiveLevel,
       decisionModelAvailable,
-      fallbackActive,
-      ...(fallbackActive
+      /** Only while a model that is set does not answer: having none set needs no warning. */
+      fallbackActive: withoutModel && failing,
+      ...(withoutModel
         ? {
-            fallbackReason:
-              'No decision model configured; running at highest model-free autonomy (low / HITL)',
+            fallbackReason: `${failing ? 'The decision model does not answer' : 'No decision model is set'}, so this level acts like ${effectiveLevel === 'max' ? 'Max' : 'Low'}.`,
           }
         : {}),
     };

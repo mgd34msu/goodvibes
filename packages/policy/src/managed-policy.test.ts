@@ -19,7 +19,6 @@ import {
   loadManagedPolicyWithSource,
   parseBinaryPlist,
   parseXmlPlist,
-  resolveAutonomousAction,
   type ManagedPolicy,
   type ManagedPolicyErrorCode,
 } from './index.ts';
@@ -973,37 +972,30 @@ describe('ManagedPolicy ceiling clamping & PolicyGate enforcement', () => {
       expect(blockedWrite.action).toBe('deny');
       expect(blockedWrite.reason).toContain('Plan mode');
 
-      // resolveAutonomousAction clamps `autonomous` profile down to `assisted` when maxAutonomyLevel is `medium`
-      const medPolicy: ManagedPolicy = {
-        schemaVersion: 1,
-        organization: 'Acme Corp',
-        limits: { maxAutonomyLevel: 'medium' },
-      };
-      const autoProceedPort = makeStubPort({
-        disposition: 'proceed',
-        refuse: 0.01,
+      // A limit at Medium brings High down to it, and without a decision model it still asks: Max is past the limit.
+      const medGate = new PolicyGate({
+        managedPolicy: { schemaVersion: 1, organization: 'Acme Corp', limits: { maxAutonomyLevel: 'medium' } },
       });
-      const resolution = await resolveAutonomousAction(
-        {
-          sessionId: 's3',
-          workspaceRoot: ws,
-          toolName: 'exec',
-          riskClass: 'exec',
-          summary: 'Run build',
-          command: 'bun run build',
-          mode: 'jev-decides',
-        },
-        { action: 'ask', reason: 'Uncertain command', decidedBy: 'jev' },
-        { profile: 'autonomous', port: autoProceedPort, managedPolicy: medPolicy },
-      );
-      expect(resolution.kind).toBe('ask');
+      expect(medGate.clampAutonomyLevel('high')).toBe('medium');
+      const withoutModel = await medGate.evaluate({
+        sessionId: 's3',
+        workspaceRoot: ws,
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: 'Run build',
+        command: 'bun run build',
+        mode: 'jev-decides',
+        ownerPresent: true,
+        autonomyLevel: 'medium',
+      });
+      expect(withoutModel.action).toBe('ask');
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
   });
 });
 
-describe('isolateNetwork propagation from fusedExecGateBattery through evaluator -> PolicyGate -> AutonomyResolution', () => {
+describe('isolateNetwork propagation from fusedExecGateBattery through evaluator -> PolicyGate', () => {
   test('surfaces isolateNetwork: true when sandboxNeeds.needsNetwork is false and isolateNetwork: false when needsNetwork is true', async () => {
     const ws = makeTempDir('gv-net-prop-');
     try {
@@ -1025,24 +1017,6 @@ describe('isolateNetwork propagation from fusedExecGateBattery through evaluator
       expect(decNoNet.action).toBe('allow');
       if (decNoNet.action === 'allow') {
         expect(decNoNet.isolateNetwork).toBe(true);
-      }
-      const actNoNet = await resolveAutonomousAction(
-        {
-          sessionId: 's-net-1',
-          workspaceRoot: ws,
-          toolName: 'exec',
-          riskClass: 'exec',
-          summary: 'Run unit tests',
-          command: 'bun test ./math.test.ts',
-          sandboxed: true,
-          mode: 'jev-decides',
-        },
-        decNoNet,
-        { profile: 'assisted' },
-      );
-      expect(actNoNet.kind).toBe('act');
-      if (actNoNet.kind === 'act') {
-        expect(actNoNet.isolateNetwork).toBe(true);
       }
 
       const yesNetPort = makeStubPort({

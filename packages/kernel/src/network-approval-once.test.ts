@@ -15,6 +15,7 @@ describe('One-shot network approval on exposed sessions', () => {
     try {
       const proj = engine.upsertProject({ name: 'demo', path: dir });
       const sess = engine.createSession({ projectId: proj.id, title: 'Exposed net test' });
+      engine.setPermissionMode('ask', 'low');
 
       // Mark session exposed to untrusted web content
       policy.exposure.record(sess.id, 'web', 'https://example.com/docs');
@@ -134,6 +135,7 @@ describe('One-shot network approval on exposed sessions', () => {
       const claudeSess = engine.createSession({ projectId: proj.id, title: 'Claude Code', driverId: 'claude-code' });
       const codexSess = engine.createSession({ projectId: proj.id, title: 'Codex', driverId: 'codex' });
       const nativeSess = engine.createSession({ projectId: proj.id, title: 'Native Unconfined', driverId: 'native' });
+      engine.setPermissionMode('ask', 'low');
 
       for (const s of [claudeSess, codexSess, nativeSess]) {
         policy.exposure.record(s.id, 'web', 'https://untrusted.example/article');

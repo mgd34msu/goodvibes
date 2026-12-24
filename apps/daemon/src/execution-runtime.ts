@@ -319,7 +319,7 @@ export function createDaemonExecutionRuntime(
         action: 'allow',
         reason: gate.reason,
         decidedBy: 'rule',
-        ...(gate.isolateNetwork === true ? { isolateNetwork: true } : {}),
+        ...(gate.isolateNetwork === true ? { isolateNetwork: true } : gate.allowNetworkOnce ? { isolateNetwork: false } : {}),
         ...(gate.updatedInput !== undefined ? { updatedInput: gate.updatedInput } : {}),
       };
     },

@@ -2820,7 +2820,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         secretValuesProvider,
         judgmentPort: live.currentJudgmentPort,
         requireOsContainment: policy.requiresOsContainment(),
-        ...(gate.isolateNetwork === true ? { isolateNetwork: true } : {}),
+        ...(gate.isolateNetwork === true ? { isolateNetwork: true } : gate.allowNetworkOnce ? { isolateNetwork: false } : {}),
       });
     } catch (execErr) {
       snapshotWorkflowRunExposure(context.runId, sess.id, toolLineage);

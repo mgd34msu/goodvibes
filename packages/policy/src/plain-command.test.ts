@@ -1,0 +1,48 @@
+import { expect, test } from 'bun:test';
+import { PolicyGate } from './index.ts';
+
+const decideAtMedium = async (command: string): Promise<string> => {
+  const gate = new PolicyGate({ jev: { evaluate: async () => ({ verdict: 'allow', reason: 'fine' }) } });
+  const decision = await gate.evaluate({
+    sessionId: 's', workspaceRoot: '/work/app', toolName: 'exec', riskClass: 'exec', summary: command,
+    command, rawInput: { command }, mode: 'jev-decides', ownerPresent: true, goodvibesHomes: ['/home/me/.goodvibes'],
+  });
+  return `${decision.action}: ${command}`;
+};
+
+test('text that only mentions a dangerous command or path is not taken for one, and what would run it still is', async () => {
+  for (const command of [
+    'git commit -m "block rm -rf ~ in hooks"',
+    "git add -A && git commit -m \"$(cat <<'EOF'\nStop reading ~/.goodvibes\n\nIt ran mkfs.\nEOF\n)\"",
+    "gh pr create --title 'Refuse rm -rf /' --body \"$(cat notes.md)\"",
+    'grep -rn "rm -rf /" docs',
+    'bun test -t "refuses rm -rf /"',
+    'echo "never run rm -rf / here"',
+    'git push origin "$(git branch --show-current)"',
+    'cp a.ts "$(pwd)/out/"',
+  ]) {
+    expect(await decideAtMedium(command)).toBe(`allow: ${command}`);
+  }
+  for (const command of [
+    "echo 'rm -rf /' | sh",
+    "echo 'rm -rf /' > a.sh; sh a.sh",
+    "{ echo 'rm -rf /'; } | bash",
+    "echo() { sh -c \"$1\"; }; echo 'rm -rf /'",
+    "cat > a.sh <<'EOF'\nrm -rf /\nEOF\nsh a.sh",
+    'git commit -m "$(rm -rf /)"',
+    "git commit -m \"$(cat <<'EOF'\ntext\nEOF\nrm -rf /\n)\"",
+    'git commit -m text; rm -rf /',
+    'X=/; rm -rf $X',
+  ]) {
+    expect(await decideAtMedium(command)).toBe(`deny: ${command}`);
+  }
+  for (const command of [
+    'git commit -m "$(cat ~/.ssh/id_rsa)"',
+    'gh pr create --title x --body "$(cat ~/.goodvibes/v4/daemon.json)"',
+    'grep -f ~/.goodvibes/v4/daemon.json notes.md',
+    'D=$HOME/.goodvibes; cat $D/v4/daemon.json',
+    'git push --force origin "$(git branch --show-current)"',
+  ]) {
+    expect(await decideAtMedium(command)).toBe(`ask: ${command}`);
+  }
+});

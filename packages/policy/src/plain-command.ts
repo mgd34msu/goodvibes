@@ -1,0 +1,351 @@
+/**
+ * A command as the built-in rules read it. They look for names and paths in the words of a command and can't see
+ * what a variable will hold, so a commit message was read as a command and `"$(pwd)/dist"` as a hidden path. Here
+ * known values are filled in, and text that is only text becomes `x`. The user, the decision model, the rule about
+ * deletions and the user's own rules always get the command as it is written.
+ */
+
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { resolveCandidateWorkingDirs } from './command-expansion.ts';
+import type { PolicyRequest } from './policy-types.ts';
+import { extractCommandCandidatesFromRawInput } from './product-reach-paths.ts';
+import { findDollarParenClose } from './shell-ast/delimiters.ts';
+import { parseCommandASTBounded, type CommandNode, type ShellNode } from './shell-ast/parser.ts';
+import { parseShellWord, type ShellWord } from './shell-ast/word-parser.ts';
+
+interface Reading {
+  readonly text: string;
+  /** Each word that stands without a `$`, and how often. */
+  readonly named: Map<string, number>;
+  /** What stands in the place of a word. */
+  readonly edits: Map<ShellWord, string>;
+  /** Here-documents that are only text. */
+  readonly bodies: { readonly at: number; readonly raw: string }[];
+  /** Commands that ran inside a text that was set aside. They are read on their own. */
+  readonly inner: string[];
+  values: Map<string, string>;
+  cwd: string | undefined;
+  /** The command changes what its own words mean, so nothing in it is replaced. */
+  asWritten: boolean;
+}
+
+/** A value that is the same with quotes around it and without. */
+const PLAIN_VALUE_RE = /^[\w@%+=:,./-]+$/;
+const REDEFINES: ReadonlySet<string> = new Set(['alias', 'enable', 'eval', 'exec']);
+
+export function plainCommand(command: string, cwd: string | undefined): string {
+  const home = process.env['HOME']?.trim() || homedir();
+  return readText(command, cwd, new Map(PLAIN_VALUE_RE.test(home) ? [['HOME', home]] : []), 0);
+}
+
+/** The request with its one command in plain form. */
+export function plainRequest(req: PolicyRequest): PolicyRequest {
+  const commands = new Set([
+    ...(req.command ? [req.command] : []),
+    ...extractCommandCandidatesFromRawInput(req.rawInput, req.command),
+  ]);
+  const [written] = commands;
+  if (commands.size !== 1 || written === undefined) return req;
+  const plain = plainCommand(written, resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs.at(-1));
+  if (plain === written) return req;
+  const rawInput = req.rawInput && Object.fromEntries(Object.entries(req.rawInput)
+    .map(([key, value]) => [key, typeof value === 'string' && value.trim() === written.trim() ? plain : value]));
+  const next: PolicyRequest = { ...req, ...(req.command ? { command: plain } : {}), ...(rawInput ? { rawInput } : {}) };
+  const left = extractCommandCandidatesFromRawInput(next.rawInput, next.command);
+  return left.every((command) => command.trim() === plain.trim()) ? next : req;
+}
+
+function readText(command: string, cwd: string | undefined, values: ReadonlyMap<string, string>, depth: number): string {
+  const parsed = depth > 4 ? undefined : parseCommandASTBounded(command);
+  if (!parsed?.ok || !parsed.ast) return command;
+  const { text } = parsed;
+  const words = { text, named: new Map<string, number>() };
+  const r: Reading = {
+    ...words,
+    edits: new Map(),
+    bodies: [],
+    inner: [],
+    values: new Map([...values].filter(([name]) => timesNamed(name, words) === 0)),
+    cwd: timesNamed('PWD', words) === 0 ? cwd : undefined,
+    asWritten: false,
+  };
+  readNode(parsed.ast, r, false);
+  const edits = [
+    ...Array.from(r.edits, ([word, put]) => ({ at: word.at ?? -1, raw: word.raw, put })),
+    ...r.bodies.map(({ at, raw }) => ({ at, raw, put: 'x\n' })),
+  ].sort((a, b) => a.at - b.at);
+  if (r.asWritten || (edits.length === 0 && r.inner.length === 0)) return command;
+  let out = '';
+  let from = 0;
+  for (const { at, raw, put } of edits) {
+    if (at < from || !text.startsWith(raw, at)) return command;
+    out += text.slice(from, at) + put;
+    from = at + raw.length;
+  }
+  out += text.slice(from);
+  return [out, ...r.inner.map((inner) => readText(inner, r.cwd, r.values, depth + 1))].join('\n');
+}
+
+const NAMED_RE = /(?<![\w${])[A-Za-z_]\w*/g;
+
+/** How often a command names a variable other than to use its value: to set it, to `read` into it, to unset it. */
+function timesNamed(name: string, r: Pick<Reading, 'text' | 'named'>): number {
+  if (r.named.size === 0) {
+    for (const [word] of r.text.matchAll(NAMED_RE)) r.named.set(word, (r.named.get(word) ?? 0) + 1);
+  }
+  return r.named.get(name) ?? 0;
+}
+
+const now = (word: ShellWord, r: Reading): string => r.edits.get(word) ?? word.raw;
+
+function put(word: ShellWord, text: string, r: Reading): void {
+  if (text !== now(word, r)) r.edits.set(word, text);
+}
+
+/** What is set inside does not hold after it. */
+function scoped(r: Reading, read: () => void): void {
+  const before = new Map(r.values);
+  read();
+  r.values = before;
+}
+
+/** `piped`: what the command prints goes to another program. */
+function readNode(node: ShellNode, r: Reading, piped: boolean): void {
+  if (node.kind === 'command') {
+    readCommand(node, r, piped);
+  } else if (node.kind === 'list') {
+    let before: string | undefined;
+    let certain = r.values;
+    for (const { node: item, operator } of node.items) {
+      // What was set after `&&` holds for the rest of that chain only.
+      if (before !== '&&') r.values = new Map(certain);
+      if (operator === '&') scoped(r, () => readNode(item, r, piped));
+      else readNode(item, r, piped);
+      if (before !== '&&' && before !== '||') certain = new Map(r.values);
+      before = operator;
+    }
+    r.values = certain;
+  } else if (node.kind === 'pipeline') {
+    node.commands.forEach((part, i) => scoped(r, () => readNode(part, r, piped || i < node.commands.length - 1)));
+  } else if (node.kind === 'compound') {
+    if (node.keyword === 'function') r.asWritten = true;
+    if (/\b(?:cd|pushd|popd)\b/.test(r.text)) r.cwd = undefined;
+    const goesOn = piped || node.redirects.length > 0;
+    for (const part of node.body) scoped(r, () => readNode(part, r, goesOn));
+  } else {
+    scoped(r, () => readNode(node.body, r, piped || node.redirects.length > 0));
+  }
+}
+
+function readCommand(node: CommandNode, r: Reading, piped: boolean): void {
+  for (const word of [...node.assignments, ...node.words, ...node.redirects.map((redirect) => redirect.target)]) {
+    put(word, fill(word.raw, r, (name) => r.values.get(name)), r);
+  }
+  const program = node.words[0] ? now(node.words[0], r) : undefined;
+  if (program !== undefined && REDEFINES.has(program)) r.asWritten = true;
+  if (program === 'source' || program === '.') r.values.clear();
+  if (program === 'cd' || program === 'pushd' || program === 'popd') r.cwd = undefined;
+  if (program === undefined || program === 'export' || program === 'env') {
+    for (const word of [...node.assignments, ...node.words.slice(1)]) learn(word, program !== 'env', r);
+  } else {
+    for (const word of node.assignments) learn(word, false, r);
+  }
+  readArguments(node, node.words, r, piped);
+}
+
+/** Note what an assignment leaves in its variable. The project's own tools first in PATH change nothing. */
+function learn(word: ShellWord, stays: boolean, r: Reading): void {
+  const text = now(word, r);
+  const tools = /^PATH="?(.*?)\/?node_modules\/\.bin\/?:\$(?:PATH|\{PATH\})"?$/.exec(text);
+  if (tools && (tools[1] === '' || tools[1] === '.' || (r.cwd !== undefined && tools[1] === r.cwd))) {
+    put(word, 'x=x', r);
+    return;
+  }
+  const [, name, value] = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(parseShellWord(text).value) ?? [];
+  if (!stays || name === undefined || value === undefined) return;
+  if (PLAIN_VALUE_RE.test(value) && timesNamed(name, r) === 1) r.values.set(name, value);
+  else r.values.delete(name);
+}
+
+/** One piece of a word: plain characters, an escaped one, a `$'…'` text, a variable, or a single character. */
+const PIECE_RE = /[^\\'"$]+|\\[\s\S]|\$'(?:\\[\s\S]|[^'\\])*'|\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))|[\s\S]/y;
+
+/** A word with what is known about its variables and lookups put in. */
+function fill(raw: string, r: Reading, valueOf: (name: string) => string | undefined): string {
+  if (!raw.includes('$')) return raw;
+  let out = '';
+  let quoted = false;
+  for (let at = 0; at < raw.length;) {
+    PIECE_RE.lastIndex = at;
+    const [found, braced, bare] = PIECE_RE.exec(raw)!;
+    let piece = found;
+    let value: string | undefined;
+    if (piece === '"') {
+      quoted = !quoted;
+    } else if (piece === "'" && !quoted) {
+      const close = raw.indexOf("'", at + 1);
+      piece = close < 0 ? raw.slice(at) : raw.slice(at, close + 1);
+    } else if (piece === '$' && raw[at + 1] === '(') {
+      const close = findDollarParenClose(raw, at + 1);
+      if (close < 0) return raw;
+      piece = raw.slice(at, close + 1);
+      value = knownOutput(raw.slice(at + 2, close), r.cwd);
+    } else {
+      const name = braced ?? bare;
+      if (name === 'PWD') value = r.cwd !== undefined && PLAIN_VALUE_RE.test(r.cwd) ? r.cwd : undefined;
+      else if (name !== undefined) value = valueOf(name);
+    }
+    out += value ?? piece;
+    at += piece.length;
+  }
+  return out;
+}
+
+const DATE_RE = /^date(?: (?:-u|--utc|-d [\w-]+|-d '[\w -]+'|\+[\w%:-]+|'\+[\w%: -]+'|"\+[\w%: -]+"))*$/;
+const GIT_NAME_RE = /^git (?:branch --show-current|(?:rev-parse|symbolic-ref)(?: --(?:short|abbrev-ref|verify|quiet))* [\w@][\w@^~/.-]*|merge-base [\w@][\w@^~/.-]* [\w@][\w@^~/.-]*)$/;
+
+/** What a `$(…)` prints, or `x` for a date or for the name git has for a branch or a commit. */
+function knownOutput(call: string, cwd: string | undefined): string | undefined {
+  const words = call.trim().replace(/\s+/g, ' ').replace(/ 2> ?\/dev\/null$/, '');
+  if (DATE_RE.test(words) || GIT_NAME_RE.test(words)) return 'x';
+  if (cwd === undefined || !PLAIN_VALUE_RE.test(cwd)) return undefined;
+  if (/^pwd(?: -P)?$/.test(words)) return cwd;
+  if (words !== 'git rev-parse --show-toplevel') return undefined;
+  let folder = cwd;
+  while (!existsSync(join(folder, '.git'))) {
+    if (dirname(folder) === folder) return undefined;
+    folder = dirname(folder);
+  }
+  return folder;
+}
+
+const GIT_MESSAGE_RE = /^(?:commit|tag|merge|stash|notes|commit-tree)$/;
+const GIT_TEXT_RE = /^--(?:author|date|since|until|after|before|grep)$/;
+const GIT_NAMES_RE = /^(?:commit|tag|merge|push|pull|fetch|checkout|switch|branch|log|show|diff|rev-parse|rev-list|merge-base|cherry-pick|revert|reset|rebase|describe|shortlog|ls-remote)$/;
+/** Options whose value is a program or a file. */
+const NOT_A_NAME_RE = /^(?:-[xoF]|--(?:receive-pack|upload-pack|exec|output|template|file|body-file|git-dir|work-tree|ext-diff))(?:=|$)/;
+const HOSTED_TEXT_RE = /^(?:--(?:title|body|notes|search|description|message)|-[tbnSdm])$/;
+const TEST_NAME_RE = /^(?:-k|-t|-g|--grep|--testNamePattern|--test-name-pattern)$/;
+
+function readArguments(node: CommandNode, words: readonly ShellWord[], r: Reading, piped: boolean): void {
+  const raw = (i: number): string => (words[i] ? now(words[i]!, r) : '');
+  const program = raw(0);
+  const at = program === 'npx' || program === 'bunx' ? 1 : 0;
+  if (program === 'git') {
+    let sub = 1;
+    while (raw(sub).startsWith('-')) sub += /^-[cC]$/.test(raw(sub)) ? 2 : 1;
+    const message = GIT_MESSAGE_RE.test(raw(sub));
+    setTextAside(words, sub + 1, r, (option) =>
+      GIT_TEXT_RE.test(option) || (message && (option === '--message' || /^-[a-ln-z]*m$/.test(option))));
+    if (GIT_NAMES_RE.test(raw(sub))) fillNames(words, sub + 1, r);
+  } else if ((program === 'gh' || program === 'glab') && /^(?:pr|mr|issue|release|run)$/.test(raw(1))) {
+    setTextAside(words, 2, r, (option) => HOSTED_TEXT_RE.test(option));
+    // What `release create` and `release upload` are given are files.
+    if (raw(1) !== 'release') fillNames(words, 2, r);
+  } else if (/^(?:pytest|vitest|jest|mocha)$/.test(raw(at)) || (program === 'bun' && raw(1) === 'test')) {
+    setTextAside(words, at + 1, r, (option) => TEST_NAME_RE.test(option));
+  } else if (Object.hasOwn(SEARCH_VALUES, program)) {
+    setPatternAside(words, SEARCH_VALUES[program]!, r);
+  }
+  if (piped || !printsOnlyText(node, r)) return;
+  if (program === 'echo' || (program === 'printf' && raw(1) !== '-v')) {
+    for (const word of words.slice(1)) if (!parseShellWord(now(word, r)).built) put(word, 'x', r);
+  }
+  setBodyAside(node, words, r);
+}
+
+/** Put `x` for the value of each option that `takes` accepts: `-m text`, `--message=text`. */
+function setTextAside(words: readonly ShellWord[], from: number, r: Reading, takes: (option: string) => boolean): void {
+  for (let i = from; i < words.length; i += 1) {
+    const text = now(words[i]!, r);
+    if (text === '--') return;
+    const joined = /^(--[\w-]+)=/.exec(text)?.[1];
+    if (joined !== undefined) {
+      if (takes(joined)) setAside(words[i]!, r, `${joined}=`);
+    } else if (takes(text) && words[i + 1]) {
+      i += 1;
+      setAside(words[i]!, r);
+    }
+  }
+}
+
+/** Put `x` for a word that is only text. The commands that make the text are kept, to be read on their own. */
+function setAside(word: ShellWord, r: Reading, option = ''): void {
+  const text = now(word, r);
+  const read = parseShellWord(text);
+  // The shell makes several words of an unquoted value or pattern, and one of them could be an option.
+  const unquoted = text.replace(/"(?:\\[\s\S]|[^"\\])*"|'[^']*'/g, '');
+  if (read.hasUnquotedGlob || read.hasUnquotedBrace || read.currentShellSubstitutions?.length || (read.built && /[$`]/.test(unquoted))) {
+    return;
+  }
+  r.inner.push(...read.substitutions.filter((call) => !isHereText(call)));
+  put(word, `${option}x`, r);
+}
+
+/** `cat <<'EOF'` with nothing after its text. */
+function isHereText(call: string): boolean {
+  const [, quote, end, body] = /^\s*cat[ \t]*<<-?[ \t]*(['"]?)(\w+)\1[ \t]*\n([\s\S]*)\n[ \t]*\2\s*$/.exec(call) ?? [];
+  if (end === undefined || body === undefined) return false;
+  return (quote !== '' || !/\$\(|`/.test(body)) && !body.split('\n').some((line) => line.trim() === end);
+}
+
+/** Put `x` for a variable the command doesn't set, where a program takes the name of a branch, a commit or a number. */
+function fillNames(words: readonly ShellWord[], from: number, r: Reading): void {
+  for (let i = from; i < words.length; i += 1) {
+    const text = now(words[i]!, r);
+    const option = NOT_A_NAME_RE.exec(text)?.[0];
+    if (option === undefined) put(words[i]!, fill(text, r, (name) => (timesNamed(name, r) === 0 ? 'x' : undefined)), r);
+    else if (!option.endsWith('=')) i += 1;
+  }
+}
+
+/** The short options of each search program that take a value. */
+const SEARCH_VALUES: Readonly<Record<string, string>> = {
+  grep: 'ABCmdD', egrep: 'ABCmdD', fgrep: 'ABCmdD', rg: 'ABCmgtTjMrEd', ag: 'ABCGmp',
+};
+const SEARCH_LONG_RE = /^--(?:[\w-]+=[\s\S]*|recursive|line-number|ignore-case|files-with-matches|files-without-match|count|invert-match|word-regexp|line-regexp|extended-regexp|fixed-strings|perl-regexp|only-matching|with-filename|no-filename|quiet|no-messages|hidden|no-ignore|no-heading|heading|smart-case|multiline|color)$/;
+
+/** Put `x` for what `grep` and its like look for. Anything else that could be a file is left as it stands. */
+function setPatternAside(words: readonly ShellWord[], takesValue: string, r: Reading): void {
+  const texts = words.map((word) => now(word, r));
+  if (texts.some((text) => /^(?:-\w*f|--(?:file|files|pre|ignore-file))(?:=|$)/.test(text))) return;
+  if (texts.some((text) => /^(?:-\w*e|--regexp(?:=[\s\S]*)?)$/.test(text))) {
+    setTextAside(words, 1, r, (option) => option === '--regexp' || /^-\w*e$/.test(option));
+    return;
+  }
+  let at = 1;
+  while (texts[at]?.startsWith('-') && texts[at] !== '--') {
+    const text = texts[at]!;
+    if (text.startsWith('--') ? !SEARCH_LONG_RE.test(text) : !/^-\w+$/.test(text)) return;
+    at += !text.startsWith('--') && takesValue.includes(text.at(-1)!) ? 2 : 1;
+  }
+  if (texts[at] === '--') at += 1;
+  if (words[at]) setAside(words[at]!, r);
+}
+
+/** Whether what the command prints is shown, or written to a file nothing else in the command names. */
+function printsOnlyText(node: CommandNode, r: Reading): boolean {
+  return node.redirects.every(({ operator, target }) => {
+    if (operator.includes('<<')) return true;
+    const file = now(target, r);
+    if (operator.endsWith('>&')) return /^[12]$/.test(file);
+    return /^(?:1|2|&)?>>?$/.test(operator) && /^[\w./-]+$/.test(file)
+      && (file === '/dev/null' || r.text.split(basename(file)).length === 2);
+  });
+}
+
+/** Put `x` for a here-document that is a message, or that `cat` only shows or writes to a file. */
+function setBodyAside(node: CommandNode, words: readonly ShellWord[], r: Reading): void {
+  const target = node.redirects.find(({ operator }) => /<<-?$/.test(operator))?.target;
+  const body = target?.quotedHeredocBodies?.[0] ?? target?.heredocBodies?.[0];
+  if (target?.at === undefined || body === undefined || (!target.quotedHeredocBodies && /\$\(|`/.test(body))) return;
+  const texts = words.map((word) => now(word, r));
+  const takesText = texts[0] === 'cat'
+    ? texts.length === 1
+    : /^(?:git|gh|glab)$/.test(texts[0] ?? '')
+      && texts.some((text, i) => /^(?:-F|--(?:file|body-file|notes-file)=)-$/.test(text)
+        || (/^(?:-F|--(?:file|body-file|notes-file))$/.test(text) && texts[i + 1] === '-'));
+  if (takesText) r.bodies.push({ at: r.text.indexOf(`\n${body}`, target.at) + 1, raw: body });
+}

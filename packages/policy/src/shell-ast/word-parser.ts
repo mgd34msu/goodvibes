@@ -68,6 +68,8 @@ export interface ShellWord {
   readonly heredocBodies?: readonly string[] | undefined;
   /** Raw quoted here-document bodies attached to a `<<'EOF'` / `<<"EOF"` / `<<\EOF` delimiter token (no shell expansion). */
   readonly quotedHeredocBodies?: readonly string[] | undefined;
+  /** Where the word starts in the `text` that `tokenizeShell` returns. */
+  readonly at?: number | undefined;
 }
 
 export type ShellToken =
@@ -884,11 +886,12 @@ function stripLineContinuationsOutsideSingleQuotes(
 
 /**
  * Tokenize a POSIX shell script/command into operator and word tokens (bounded by `maxTokens`).
+ * `text` is the input the words were read from, without its line continuations.
  */
 export function tokenizeShell(
   rawInput: string,
   maxTokens = 8_192,
-): { readonly tokens: readonly ShellToken[]; readonly truncated: boolean } {
+): { readonly tokens: readonly ShellToken[]; readonly truncated: boolean; readonly text: string } {
   const stripOverflow = { truncated: false };
   const input = stripLineContinuationsOutsideSingleQuotes(rawInput, false, 0, stripOverflow, true);
   const memo = pinParenMemo(input);
@@ -1303,7 +1306,7 @@ export function tokenizeShell(
     const rawWord = input.slice(wordStart, i);
     if (rawWord.length > 0) {
       const parsedWord = parseShellWord(rawWord);
-      if (!pushToken({ kind: 'word', word: parsedWord })) break;
+      if (!pushToken({ kind: 'word', word: { ...parsedWord, at: wordStart } })) break;
       if (awaitingHeredocOp) {
         if (hasDollarQuotedHeredocDelimiter(parsedWord.raw)) {
           // Bash decodes `<<$'EOF'`/`<<$"EOF"` to `EOF`, while POSIX `/bin/sh` (`dash`/`ash`)
@@ -1321,7 +1324,7 @@ export function tokenizeShell(
     }
   }
 
-  return { tokens, truncated };
+  return { tokens, truncated, text: input };
   } finally {
     unpinParenMemo(memo);
   }

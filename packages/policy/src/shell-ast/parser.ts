@@ -72,6 +72,8 @@ export interface ParseShellResult {
   readonly ok: true;
   readonly ast: ShellNode | null;
   readonly truncated: boolean;
+  /** The input without its line continuations, which each word's `at` counts in. */
+  readonly text: string;
 }
 
 export interface ParseShellFailure {
@@ -88,7 +90,7 @@ export function parseCommandASTBounded(
 ): ParseShellResult | ParseShellFailure {
   const maxDepth = Math.max(4, options?.maxDepth ?? MAX_SHELL_AST_DEPTH);
   const maxNodes = Math.max(32, options?.maxNodes ?? MAX_SHELL_AST_NODES);
-  const { tokens, truncated } = tokenizeShell(input, maxNodes * 4);
+  const { tokens, truncated, text } = tokenizeShell(input, maxNodes * 4);
   if (truncated) {
     return { ok: false, reason: 'truncated' };
   }
@@ -723,5 +725,5 @@ export function parseCommandASTBounded(
   if (failReason) {
     return { ok: false, reason: failReason };
   }
-  return { ok: true, ast, truncated: false };
+  return { ok: true, ast, truncated: false, text };
 }

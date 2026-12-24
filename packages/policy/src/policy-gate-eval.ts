@@ -44,6 +44,7 @@ import {
   type RememberedRule,
 } from './policy-types.ts';
 import { findDeletions, type Deletions } from './deletion-paths.ts';
+import { plainCommand, plainRequest } from './plain-command.ts';
 import {
   detectUnrecoverableDeletion,
   detectUnrecoverableFileOps,
@@ -194,7 +195,18 @@ export function checkNeverRunWithPatterns(
   command: string,
   workspaceRoot?: string,
   rawInput?: Readonly<Record<string, unknown>>,
+  plain = plainCommand(command, resolveCandidateWorkingDirs(workspaceRoot, rawInput).dirs.at(-1)),
 ): string | undefined {
+  const read = readForNeverRun(plain, workspaceRoot, rawInput);
+  const builtIn = checkBuiltInNeverRun(plain, read);
+  const own = [...customNeverRun, ...[...policyPackNeverRun.values()].flat()];
+  if (builtIn !== undefined || own.length === 0) return builtIn;
+  return checkOwnNeverRun(own, plain === command ? read : readForNeverRun(command, workspaceRoot, rawInput), workspaceRoot);
+}
+
+type NeverRunReading = ReturnType<typeof readForNeverRun>;
+
+function readForNeverRun(command: string, workspaceRoot?: string, rawInput?: Readonly<Record<string, unknown>>) {
   const { dirs: candidateCwds, hasExplicitWorkingDir } = resolveCandidateWorkingDirs(workspaceRoot, rawInput);
   const readScripts = Boolean(workspaceRoot) || hasExplicitWorkingDir;
   const codeSnippets: string[] = [];
@@ -229,6 +241,11 @@ export function checkNeverRunWithPatterns(
   }
 
   const cmdCandidates = expandShellCommandCandidates(command, workspaceRoot, rawInput);
+  return { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, astUnread, readScripts };
+}
+
+function checkBuiltInNeverRun(command: string, read: NeverRunReading): string | undefined {
+  const { cmdCandidates, allPrograms, walkedByCwd, astUnread, readScripts } = read;
   if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
   for (const { cwd, programs, assignments } of walkedByCwd) {
     if (hasCatastrophicRmInPrograms(programs, cwd, assignments, command) || cmdCandidates.some((c) => hasCatastrophicRm(c, cwd))) {
@@ -459,71 +476,77 @@ export function checkNeverRunWithPatterns(
       return `Blocked by never-run hard safety rail: ${label}.`;
     }
   }
-  const activeCustomNeverRun: CompiledNeverRunPattern[] = [...customNeverRun];
-  for (const list of policyPackNeverRun.values()) {
-    for (const item of list) activeCustomNeverRun.push(item);
+  return undefined;
+}
+
+/** The entries the user or a policy pack added. */
+function checkOwnNeverRun(
+  own: readonly CompiledNeverRunPattern[],
+  read: NeverRunReading,
+  workspaceRoot: string | undefined,
+): string | undefined {
+  const { cmdCandidates, allPrograms, walkedByCwd, codeSnippets } = read;
+  let { astUnread } = read;
+  if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
+  for (const { re, pattern, label } of own) {
+    if (cmdCandidates.some((c) => re.test(c))) {
+      return `Blocked by ${label}.`;
+    }
+    // AST program + in-order argument subsequence matching (catches `git -C repo push`, `X=push; git "$X"`, `echo push | xargs git`)
+    const ruleTokens = pattern
+      .trim()
+      .split(/\s+/)
+      .map((tok) => unquoteShellRuleWord(tok).toLowerCase())
+      .filter(Boolean);
+    if (ruleTokens.length > 0) {
+      const ruleProg = basename(ruleTokens[0]!);
+      const ruleArgs = ruleTokens.slice(1);
+      for (const prog of allPrograms) {
+        if (prog.program.toLowerCase() !== ruleProg) continue;
+        if (ruleArgs.length === 0) {
+          return `Blocked by ${label}.`;
+        }
+        // In-order arg subsequence check (skips interleaved flags like `git -C repo push`)
+        let matchedIdx = 0;
+        for (const arg of prog.args) {
+          if (arg.toLowerCase() === ruleArgs[matchedIdx]) {
+            matchedIdx += 1;
+            if (matchedIdx === ruleArgs.length) {
+              return `Blocked by ${label}.`;
+            }
+          }
+        }
+        // Fail closed if the matching program receives any dynamically-built argument (`X=push; git "$X"`, `xargs git`)
+        if (prog.words.slice(1).some((w) => w.built)) {
+          return `Blocked by ${label}: dynamic argument to "${prog.program}" cannot be verified against owner never-run rule.`;
+        }
+      }
+      // Word-window matching inside non-shell embedded code snippets (e.g. `subprocess.run(["npm", "publish", "--access=public"])`)
+      for (const snippet of codeSnippets) {
+        const words = snippet
+          .split(/[^A-Za-z0-9_./+:=@-]+/)
+          .filter((word) => word.length > 0)
+          .map((word) => word.toLowerCase());
+        for (let wi = 0; wi < words.length; wi += 1) {
+          if (basename(words[wi]!) !== ruleProg) continue;
+          let need = 0;
+          for (let look = wi + 1; look < Math.min(words.length, wi + 1 + 12) && need < ruleArgs.length; look += 1) {
+            if (words[look] === ruleArgs[need]) need += 1;
+          }
+          if (need === ruleArgs.length) {
+            return `Blocked by ${label} (matched inside embedded script/code).`;
+          }
+        }
+      }
+    }
   }
-  if (activeCustomNeverRun.length > 0) {
-    for (const { re, pattern, label } of activeCustomNeverRun) {
-      if (cmdCandidates.some((c) => re.test(c))) {
-        return `Blocked by ${label}.`;
-      }
-      // AST program + in-order argument subsequence matching (catches `git -C repo push`, `X=push; git "$X"`, `echo push | xargs git`)
-      const ruleTokens = pattern
-        .trim()
-        .split(/\s+/)
-        .map((tok) => unquoteShellRuleWord(tok).toLowerCase())
-        .filter(Boolean);
-      if (ruleTokens.length > 0) {
-        const ruleProg = basename(ruleTokens[0]!);
-        const ruleArgs = ruleTokens.slice(1);
-        for (const prog of allPrograms) {
-          if (prog.program.toLowerCase() !== ruleProg) continue;
-          if (ruleArgs.length === 0) {
-            return `Blocked by ${label}.`;
-          }
-          // In-order arg subsequence check (skips interleaved flags like `git -C repo push`)
-          let matchedIdx = 0;
-          for (const arg of prog.args) {
-            if (arg.toLowerCase() === ruleArgs[matchedIdx]) {
-              matchedIdx += 1;
-              if (matchedIdx === ruleArgs.length) {
-                return `Blocked by ${label}.`;
-              }
-            }
-          }
-          // Fail closed if the matching program receives any dynamically-built argument (`X=push; git "$X"`, `xargs git`)
-          if (prog.words.slice(1).some((w) => w.built)) {
-            return `Blocked by ${label}: dynamic argument to "${prog.program}" cannot be verified against owner never-run rule.`;
-          }
-        }
-        // Word-window matching inside non-shell embedded code snippets (e.g. `subprocess.run(["npm", "publish", "--access=public"])`)
-        for (const snippet of codeSnippets) {
-          const words = snippet
-            .split(/[^A-Za-z0-9_./+:=@-]+/)
-            .filter((word) => word.length > 0)
-            .map((word) => word.toLowerCase());
-          for (let wi = 0; wi < words.length; wi += 1) {
-            if (basename(words[wi]!) !== ruleProg) continue;
-            let need = 0;
-            for (let look = wi + 1; look < Math.min(words.length, wi + 1 + 12) && need < ruleArgs.length; look += 1) {
-              if (words[look] === ruleArgs[need]) need += 1;
-            }
-            if (need === ruleArgs.length) {
-              return `Blocked by ${label} (matched inside embedded script/code).`;
-            }
-          }
-        }
-      }
-    }
-    // Detect GNU sed/gsed shell execution (`e` / `s///e` / unreadable or same-command-modified `-f`) so piped/scripted sed cannot evade owner never-run rules.
-    if (!astUnread) {
-      const homeDir = process.env['HOME']?.trim() || homedir();
-      astUnread = inspectSedProgramsForShellExec(walkedByCwd, homeDir, workspaceRoot);
-    }
-    if (astUnread || cmdCandidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c))) {
-      return `Blocked by never-run safety rail: opaque dynamic shell evaluation/pipe cannot be verified against owner never-run rules${astUnread ? ` (${astUnread})` : ''}.`;
-    }
+  // Detect GNU sed/gsed shell execution (`e` / `s///e` / unreadable or same-command-modified `-f`) so piped/scripted sed cannot evade owner never-run rules.
+  if (!astUnread) {
+    const homeDir = process.env['HOME']?.trim() || homedir();
+    astUnread = inspectSedProgramsForShellExec(walkedByCwd, homeDir, workspaceRoot);
+  }
+  if (astUnread || cmdCandidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c))) {
+    return `Blocked by never-run safety rail: opaque dynamic shell evaluation/pipe cannot be verified against owner never-run rules${astUnread ? ` (${astUnread})` : ''}.`;
   }
   return undefined;
 }
@@ -651,8 +674,13 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   // candidate working directory from `req.rawInput`.
   const { dirs: candidateCwds } = resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput);
   const cmdCandidates: string[] = [];
+  // GoodVibes' own rules read the command in plain form; rules from the user and from policy packs, the model and the card have it as written.
+  const inPlainForm = plainRequest(req);
+  const plainOnly = allRawCommands.length === 1
+    ? inPlainForm.command ?? extractCommandCandidatesFromRawInput(inPlainForm.rawInput)[0]
+    : undefined;
   for (const rawCmd of allRawCommands) {
-    const neverRunReason = checkNeverRunWithPatterns(ctx.customNeverRun, ctx.policyPackNeverRun, rawCmd, req.workspaceRoot, req.rawInput);
+    const neverRunReason = checkNeverRunWithPatterns(ctx.customNeverRun, ctx.policyPackNeverRun, rawCmd, req.workspaceRoot, req.rawInput, plainOnly);
     if (neverRunReason) {
       return { action: 'deny', reason: neverRunReason, decidedBy: 'rule' };
     }
@@ -749,14 +777,26 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     return undefined;
   };
 
+  const plainReq = req.mode === 'plan' ? req : inPlainForm;
+  const readAsWritten = plainReq === req;
+  const plainCommands = readAsWritten
+    ? allRawCommands
+    : [
+        ...(plainReq.command ? [plainReq.command] : []),
+        ...extractCommandCandidatesFromRawInput(plainReq.rawInput, plainReq.command),
+      ];
+  const plainCandidates = readAsWritten
+    ? cmdCandidates
+    : [...new Set(plainCommands.flatMap((c) => expandShellCommandCandidates(c, req.workspaceRoot, req.rawInput)))];
+
   // 0e. Product-reach probe: actions touching GoodVibes binaries or ~/.goodvibes state are not approved by a rule.
   //     Pass raw commands (never quote-stripped `cmdCandidates`) so `reachesProductPastGate`'s built-in AST walker preserves POSIX quoting boundaries.
   const productReach = reachesProductPastGate({
     toolName: req.toolName,
     workspaceRoot: req.workspaceRoot,
-    command: req.command,
+    command: plainReq.command,
     targetPaths: req.targetPaths,
-    rawInput: req.rawInput,
+    rawInput: plainReq.rawInput,
     goodvibesHomes: req.goodvibesHomes,
     ...(req.sandboxed !== undefined ? { sandboxed: req.sandboxed } : {}),
   });
@@ -777,9 +817,9 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   }
 
   // 1. Destructive command rail (applies BEFORE Plan mode too; yolo may override non-catastrophic commands).
-  if (cmdCandidates.length > 0 && !noticed) {
+  if (plainCandidates.length > 0 && !noticed) {
     for (const { test, label } of DESTRUCTIVE_COMMAND_PATTERNS) {
-      if (cmdCandidates.some((c) => test(c))) {
+      if (plainCandidates.some((c) => test(c))) {
         if (req.mode === 'yolo') {
           return { action: 'allow', reason: `Allowed in YOLO mode (${label}).`, decidedBy: 'rule' };
         }
@@ -793,13 +833,13 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   }
 
   const expandedTargetPaths = expandTargetPathsWithRealpath(req.workspaceRoot, req.targetPaths, req.rawInput);
-  const expandedCmdPaths = allRawCommands.length > 0
-    ? expandCommandPathsForSensitiveCheck(allRawCommands, req.workspaceRoot, req.rawInput)
+  const expandedCmdPaths = plainCommands.length > 0
+    ? expandCommandPathsForSensitiveCheck(plainCommands, req.workspaceRoot, req.rawInput)
     : [];
   const touchesSensitivePath =
     expandedTargetPaths.some((p) => pathMatchesSensitivePattern(p))
     || expandedCmdPaths.some((p) => pathMatchesSensitivePattern(p))
-    || cmdCandidates.some((c) => pathMatchesSensitivePattern(c));
+    || plainCandidates.some((c) => pathMatchesSensitivePattern(c));
   if (touchesSensitivePath) {
     if (req.turnInputParty?.party === 'other') {
       return {
@@ -828,7 +868,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
 
   // Inspect ALL extracted command strings (req.command + polymorphic rawInput fields) for read-only & memory fast-paths
   const allCommandsReadOnly =
-    allRawCommands.length > 0 && allRawCommands.every((c) => isSafeReadOnlyShellCommand(c));
+    plainCommands.length > 0 && plainCommands.every((c) => isSafeReadOnlyShellCommand(c));
   const hasSecondaryDifferingCommand =
     allRawCommands.length > 1 && new Set(allRawCommands.map((c) => c.trim())).size > 1;
 
@@ -843,9 +883,9 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     && (effectiveRiskClass === 'write' || effectiveRiskClass === 'exec' || effectiveRiskClass === 'admin' || hasShellCommands)
   ) {
     const runByItselfTarget = detectRunByItselfMutation(
-      req,
+      plainReq,
       effectiveRiskClass,
-      allRawCommands,
+      plainCommands,
       candidateCwds,
       allCommandsReadOnly,
     );
@@ -869,8 +909,8 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
 
   // 1c. Opaque working directory rail: commands with relative targets or relative redirects after
   //     dynamic/conditional `cd` must require confirmation in all non-YOLO modes (and deny in Plan).
-  if (req.mode !== 'yolo' && !noticed && allRawCommands.length > 0) {
-    for (const rawCmd of allRawCommands) {
+  if (req.mode !== 'yolo' && !noticed && plainCommands.length > 0) {
+    for (const rawCmd of plainCommands) {
       for (const cwd of candidateCwds) {
         const walked = walkShellCommand(rawCmd, { cwd, readScripts: true });
         const opaqueReason = findOpaqueCwdRelativeReason(walked.programs);
@@ -1059,8 +1099,8 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     }, unrecoverableFileOp);
     if (answer) return answer;
   }
-  if (allRawCommands.length > 0 && !noticed) {
-    for (const rawCmd of allRawCommands) {
+  if (plainCommands.length > 0 && !noticed) {
+    for (const rawCmd of plainCommands) {
       for (const cwd of candidateCwds) {
         const walked = walkShellCommand(rawCmd, { cwd, readScripts: true });
         const unrecoverable = detectUnrecoverableDeletion(walked.programs, walked.assignments);

@@ -95,6 +95,7 @@ export interface PolicyRuleEntry {
   readonly action: string;
   readonly commandPrefix?: string | undefined;
   readonly pathPrefix?: string | undefined;
+  readonly covers?: string | undefined;
 }
 
 export interface NeverRunEntry {

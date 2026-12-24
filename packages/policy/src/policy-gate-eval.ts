@@ -104,6 +104,7 @@ export interface PolicyGateEvalContext {
       readonly candidateCwds?: readonly string[] | undefined;
     },
   ) => RememberedRule | undefined;
+  readonly matchKept: (req: PolicyRequest, deletes: readonly string[], action: 'allow' | 'deny') => RememberedRule | undefined;
   readonly matchPolicyPackRules: (
     req: PolicyRequest,
     filterAction?: 'allow' | 'deny' | 'ask',
@@ -705,7 +706,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   // 0b. Explicit remembered & policy-pack DENY rules MUST run BEFORE Step 0e (`reachesProductPastGate` -> `ask`)
   //     so an explicit `deny` rule is never downgraded into a user-approvable `ask` (unless yolo).
   if (req.mode !== 'yolo') {
-    const memDeny = ctx.matchMemory(req, 'deny', { cmdCandidates, candidateCwds });
+    const memDeny = ctx.matchKept(req, deletions.paths, 'deny') ?? ctx.matchMemory(req, 'deny', { cmdCandidates, candidateCwds });
     if (memDeny) {
       return { action: 'deny', reason: `Matched remembered ${memDeny.scope} deny rule for ${req.toolName}.`, decidedBy: 'memory' };
     }
@@ -728,6 +729,14 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     && req.mode === 'jev-decides'
     && applyManagedPolicyToPermissionMode('just-vibes', ctx.managedPolicy) === 'just-vibes';
   if (canRunLikeMax && !ctx.jev) return runsLikeMax('unconfigured');
+
+  // What the user allowed for the session, the workspace or always is not asked again, whichever rule below would ask.
+  if (req.mode !== 'plan' && req.turnInputParty?.party !== 'other') {
+    const kept = ctx.matchKept(req, deletions.paths, 'allow');
+    if (kept) {
+      return { action: 'allow', reason: `Matched remembered ${kept.scope} decision for ${req.toolName}.`, decidedBy: 'memory' };
+    }
+  }
 
   // The rules below ask the user. At High they tell the decision model what they noticed instead, and it decides.
   // At Medium they still ask, but while the model is failing it is asked first, as they only count when it answers again.

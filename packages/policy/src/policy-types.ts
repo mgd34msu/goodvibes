@@ -134,6 +134,9 @@ export interface RememberedRule {
   readonly toolName: string;
   readonly commandPrefix?: string | undefined;
   readonly pathPrefix?: string | undefined;
+  /** Stands for exactly one command, site, file or target; `covers` says which. */
+  readonly matchKey?: string | undefined;
+  readonly covers?: string | undefined;
   readonly action: 'allow' | 'deny';
   readonly createdAt?: number | undefined;
 }

@@ -220,9 +220,12 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
     );
     networkBlock = `${netWrapped.lines.map((line) => `│ ${ansiWrap(theme.warning, line)}`).join('\n')}\n`;
   }
+  const coversBlock = approval.covers
+    ? `${wrapApprovalTextLines(`Longer answers cover: ${approval.covers}`, innerW, 4).lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`).join('\n')}\n`
+    : '';
   const onceLabel = approval.networkIsolated ? 'once (offline)' : 'once';
   const keys = `│ [${ansiWrap(theme.success, 'y')}] ${onceLabel}  [${ansiWrap(theme.accent, 'a')}] session  [${ansiWrap(theme.accent, 'w')}] workspace  [${ansiWrap(theme.danger, 'n')}] deny  (instant keypress)`;
-  return `\n${border}\n${headerLine}\n${summaryBlock ? `${summaryBlock}\n` : ''}${detailBlock}${networkBlock}${keys}\n${footer}\n`;
+  return `\n${border}\n${headerLine}\n${summaryBlock ? `${summaryBlock}\n` : ''}${detailBlock}${networkBlock}${coversBlock}${keys}\n${footer}\n`;
 }
 
 /** Render live queued follow-up messages visibly below the stream. */

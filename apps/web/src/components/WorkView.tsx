@@ -723,6 +723,9 @@ export function WorkView(props: {
                       )}
                     </div>
                   )}
+                  {app.covers && (
+                    <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>Longer answers cover: {app.covers}</div>
+                  )}
                   <div className="gv-row-wrap">
                     {app.networkIsolated && (
                       <button

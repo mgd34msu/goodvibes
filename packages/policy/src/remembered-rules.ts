@@ -414,6 +414,12 @@ export function resolveRequestWorkspaceScope(
   return { kind: 'multi', roots: [...matchedRoots] };
 }
 
+/** One command without anything a shell would work out: quoted text counts as plain when nothing in it is replaced. */
+export function isPlainCommand(command: string): boolean {
+  const unquoted = command.replace(/'[^']*'|"[^"$`\\]*"/g, '');
+  return !/['"]/.test(unquoted) && !SHELL_METACHAR_RE.test(unquoted) && !hasUnsafeReadOnlyFlags(command.replace(/['"]/g, ''));
+}
+
 export function matchRulesFromList<
   T extends {
     readonly scope: ApprovalScope;
@@ -422,6 +428,7 @@ export function matchRulesFromList<
     readonly toolName: string;
     readonly commandPrefix?: string | undefined;
     readonly pathPrefix?: string | undefined;
+    readonly matchKey?: string | undefined;
     readonly action: 'allow' | 'deny' | 'ask';
   },
 >(
@@ -536,6 +543,8 @@ export function matchRulesFromList<
 
   for (let i = rules.length - 1; i >= 0; i -= 1) {
     const rule = rules[i]!;
+    // Stands for exactly one thing and is compared as a whole, see kept-answers.ts.
+    if (rule.matchKey) continue;
     if (filterAction && rule.action !== filterAction) continue;
     const normRuleTool = rule.toolName.trim().toLowerCase();
     if (normRuleTool !== normReqTool && normRuleTool !== '*') continue;
@@ -624,17 +633,11 @@ export function matchRulesFromList<
           .map((c) => c.trim())
           .filter(Boolean);
         // For ALLOW rules, EVERY extracted command across req.command + rawInput must match the prefix
-        // and contain zero shell chaining/redirection/substitution metacharacters, POSIX quote obfuscation,
+        // and contain zero shell chaining/redirection/substitution metacharacters outside quoted text,
         // or unsafe exec/output flags on find/rg/git/go/cargo/npm/pnpm/yarn/bun.
         if (
           allRawCmds.length === 0
-          || !allRawCmds.every(
-            (c) =>
-              (c === prefix || c.startsWith(`${prefix} `))
-              && !SHELL_METACHAR_RE.test(c)
-              && !/['"]/.test(c)
-              && !hasUnsafeReadOnlyFlags(c),
-          )
+          || !allRawCmds.every((c) => (c === prefix || c.startsWith(`${prefix} `)) && isPlainCommand(c))
         ) {
           continue;
         }

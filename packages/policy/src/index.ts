@@ -188,4 +188,5 @@ export {
   isSafeRememberedCommandPrefix,
 } from './command-expansion.ts';
 
+export { keptAnswerFor, type KeptAnswer } from './kept-answers.ts';
 export { PolicyGate } from './policy-gate.ts';

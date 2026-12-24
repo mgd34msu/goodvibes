@@ -1228,13 +1228,14 @@ export function SettingsModal(props: {
                           <code>{r.toolName}</code> · {r.action} ({r.scope})
                           {r.commandPrefix ? <> · cmd: <code>{r.commandPrefix}</code></> : null}
                           {r.pathPrefix ? <> · path: <code>{r.pathPrefix}</code></> : null}
+                          {r.covers && !r.commandPrefix && !r.pathPrefix ? <> · <code>{r.covers}</code></> : null}
                         </span>
                         <button
                           type="button"
                           className="gv-btn gv-btn-danger"
                           onClick={() => setConfirmSecurityAction({
                             title: 'Revoke Permission Rule?',
-                            message: `Revoke durable ${r.action} rule for "${r.toolName}" (${r.scope})${r.commandPrefix ? ` [cmd: ${r.commandPrefix}]` : ''}${r.pathPrefix ? ` [path: ${r.pathPrefix}]` : ''}?`,
+                            message: `Revoke durable ${r.action} rule for "${r.toolName}" (${r.scope})${r.commandPrefix ? ` [cmd: ${r.commandPrefix}]` : ''}${r.pathPrefix ? ` [path: ${r.pathPrefix}]` : ''}${r.covers && !r.commandPrefix && !r.pathPrefix ? ` [${r.covers}]` : ''}?`,
                             confirmLabel: 'Revoke Rule',
                             run: async () => {
                               const reqClient = client;

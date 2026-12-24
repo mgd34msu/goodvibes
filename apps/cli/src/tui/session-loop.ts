@@ -339,6 +339,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       bodyLines.push('');
       pushSection(bodyLines, 'Detail / Executed Command:', approval.detail);
     }
+    if (approval.covers) {
+      bodyLines.push('');
+      pushSection(bodyLines, 'Longer answers cover:', approval.covers);
+    }
     bodyLines.push('', 'Close this modal (Esc / Enter) to return to the approval prompt.');
     tui.modal = {
       kind: 'surface',

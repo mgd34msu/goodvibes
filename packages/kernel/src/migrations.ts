@@ -911,4 +911,13 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: `${CORE_V8_TRANSCRIPT_DDL}\n-- additive-v8:messages(parts_json,usage_json,model,error)`,
     up: applyCoreV8Transcript,
   },
+  {
+    version: 11,
+    name: 'core_v4_kept_answers',
+    checksumSource: '-- additive-v11:permission_rules(match_key,covers)',
+    up(db) {
+      ensureColumn(db, 'permission_rules', 'match_key', 'TEXT');
+      ensureColumn(db, 'permission_rules', 'covers', 'TEXT');
+    },
+  },
 ];

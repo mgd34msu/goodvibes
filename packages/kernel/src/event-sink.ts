@@ -631,6 +631,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     readonly toolName: string;
     readonly commandPrefix?: string | undefined;
     readonly pathPrefix?: string | undefined;
+    readonly matchKey?: string | undefined;
+    readonly covers?: string | undefined;
     readonly action: 'allow' | 'deny';
     readonly createdAt: number;
   }> {
@@ -643,6 +645,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         tool_name: string;
         command_prefix: string | null;
         path_prefix: string | null;
+        match_key: string | null;
+        covers: string | null;
         action: string;
         created_at: number;
       },
@@ -655,6 +659,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       toolName: r.tool_name,
       ...(r.command_prefix !== null ? { commandPrefix: r.command_prefix } : {}),
       ...(r.path_prefix !== null ? { pathPrefix: r.path_prefix } : {}),
+      ...(r.match_key !== null ? { matchKey: r.match_key } : {}),
+      ...(r.covers !== null ? { covers: r.covers } : {}),
       action: r.action as 'allow' | 'deny',
       createdAt: r.created_at,
     }));
@@ -668,13 +674,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     readonly toolName: string;
     readonly commandPrefix?: string | undefined;
     readonly pathPrefix?: string | undefined;
+    readonly matchKey?: string | undefined;
+    readonly covers?: string | undefined;
     readonly action: 'allow' | 'deny';
     readonly createdAt?: number | undefined;
   }): void {
     const id = rule.id ?? `rule_${randomUUID().slice(0, 10)}`;
     this.db.query(`
-      INSERT OR REPLACE INTO permission_rules (id, scope, session_id, workspace_root, tool_name, command_prefix, path_prefix, action, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT OR REPLACE INTO permission_rules (id, scope, session_id, workspace_root, tool_name, command_prefix, path_prefix, match_key, covers, action, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       rule.scope,
@@ -683,6 +691,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       rule.toolName,
       rule.commandPrefix ?? null,
       rule.pathPrefix ?? null,
+      rule.matchKey ?? null,
+      rule.covers ?? null,
       rule.action,
       rule.createdAt ?? Date.now(),
     );

@@ -664,6 +664,9 @@ export interface PermissionRuleEntry {
   readonly toolName: string;
   readonly action: string;
   readonly scope: string;
+  readonly commandPrefix?: string | undefined;
+  readonly pathPrefix?: string | undefined;
+  readonly covers?: string | undefined;
 }
 
 export interface NeverRunEntry {
@@ -708,7 +711,7 @@ export function buildPermissionsModal(input: {
           mark: r.action === 'allow' ? '●' : '✕',
           markFg: r.action === 'allow' ? tokens.success : tokens.error,
           label: r.toolName,
-          desc: r.scope,
+          desc: [r.scope, r.commandPrefix ?? r.pathPrefix ?? r.covers].filter(Boolean).join(' · '),
           right: r.action,
           rightFg: r.action === 'allow' ? tokens.success : tokens.error,
           selected: idx === clamped,

@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { ApprovalScope } from '@goodvibes/contracts';
 import {
   createJudgmentPolicyEvaluator,
   PolicyGate,
@@ -13,52 +14,68 @@ import { EventSink, SessionEngine } from './index.ts';
 type JudgmentPortLike = Exclude<Parameters<typeof createJudgmentPolicyEvaluator>[0], StakesTieredPorts>;
 
 describe('Kernel without a decision model', () => {
-  test('SessionEngine.resolveApproval clamps admin riskClass approvals to once so admin actions are never remembered as allow rules', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-k-admin-clamp-'));
+  test('at Low and Medium an answer for once asks again, and a longer one is not asked again for the same thing, also after a restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-k-kept-answers-'));
+    const run = (command: string) => ({ toolName: 'bash', riskClass: 'exec' as const, command });
+    const open = (url: string) => ({ toolName: 'fetch', riskClass: 'network' as const, rawInput: { url } });
+    const cases = [
+      { first: run('git push origin main'), covers: 'exactly this command', other: run('git push --force origin main') },
+      { first: run('bun install'), covers: 'exactly this command', other: run('bun install left-pad') },
+      { first: run('cat .env'), covers: 'exactly this command', other: run('cat .env.production') },
+      { first: open('https://docs.example.com/a'), same: open('https://docs.example.com/b?page=2'), covers: 'docs.example.com', other: open('https://example.org/') },
+      { first: { toolName: 'restart_service', riskClass: 'admin' as const }, covers: 'every use of restart_service', other: { toolName: 'stop_service', riskClass: 'admin' as const } },
+    ];
     try {
-      const sink = new EventSink(':memory:');
-      const policy = new PolicyGate();
-      const engine = new SessionEngine(sink, policy);
-      const proj = engine.upsertProject({ name: 'admin-clamp', path: dir });
-      const sess = engine.createSession({ projectId: proj.id, title: 'Admin Session' });
-      engine.setPermissionMode('ask');
-
-      let approvalPrompts = 0;
-      const unsub = sink.subscribe((env) => {
-        if (env.event.type === 'approval.requested') {
-          approvalPrompts += 1;
-          engine.resolveApproval(env.event.approval.id, true, { scope: 'always' });
+      for (const mode of ['ask', 'jev-decides'] as const) {
+        const jev: JevEvaluator = { evaluate: async () => ({ verdict: 'ask', reason: 'not sure' }) };
+        const dbPath = join(dir, `${mode}.db`);
+        let sink = new EventSink(dbPath);
+        const newEngine = () => new SessionEngine(sink, new PolicyGate({
+          jev,
+          ruleStore: { load: () => sink.listPermissionRules(), save: (rule) => sink.savePermissionRule(rule), revoke: (id) => sink.revokePermissionRule(id) },
+        }));
+        let engine = newEngine();
+        engine.setPermissionMode(mode);
+        const project = engine.upsertProject({ name: 'kept', path: dir });
+        const one = engine.createSession({ projectId: project.id, title: 'One' }).id;
+        const two = engine.createSession({ projectId: project.id, title: 'Two' }).id;
+        let calls = 0;
+        /** What the card says the longer answers cover; undefined when nobody is asked. */
+        const asked = async (sessionId: string, action: (typeof cases)[number]['first'], scope: ApprovalScope) => {
+          let covers: string | undefined;
+          const stop = sink.subscribe(({ event }) => {
+            if (event.type !== 'approval.requested') return;
+            covers = event.approval.covers;
+            engine.resolveApproval(event.approval.id, true, { scope });
+          });
+          const result = await engine.gateToolAction({
+            sessionId, turnId: 't', callId: `c${calls += 1}`, workspaceRoot: dir, summary: 'the action', ...action,
+          });
+          stop();
+          expect(result.allowed).toBe(true);
+          return covers;
+        };
+        for (const { first, same = first, covers, other } of cases) {
+          expect(await asked(one, first, 'once')).toBe(covers);
+          expect(await asked(one, first, 'session')).toBe(covers);
+          expect(await asked(one, same, 'once')).toBeUndefined();
+          expect(await asked(two, first, 'always')).toBe(covers);
+          expect(await asked(two, same, 'once')).toBeUndefined();
+          expect(await asked(two, other, 'once')).toBeDefined();
         }
-      });
-
-      const first = await engine.gateToolAction({
-        sessionId: sess.id,
-        turnId: 't1',
-        callId: 'c1',
-        workspaceRoot: dir,
-        toolName: 'system_admin_tool',
-        riskClass: 'admin',
-        summary: 'Change system admin setting',
-      });
-      expect(first.allowed).toBe(true);
-      expect(first.scope).toBe('once');
-      expect(policy.listRules()).toHaveLength(0);
-
-      // Second identical admin call MUST prompt again (never auto-allowed)
-      const second = await engine.gateToolAction({
-        sessionId: sess.id,
-        turnId: 't2',
-        callId: 'c2',
-        workspaceRoot: dir,
-        toolName: 'system_admin_tool',
-        riskClass: 'admin',
-        summary: 'Change system admin setting again',
-      });
-      unsub();
-      expect(second.allowed).toBe(true);
-      expect(second.scope).toBe('once');
-      expect(approvalPrompts).toBe(2);
-      sink.close();
+        engine.dispose();
+        sink.close();
+        sink = new EventSink(dbPath);
+        engine = newEngine();
+        for (const { first, other } of cases) {
+          expect(await asked(two, first, 'once')).toBeUndefined();
+          expect(await asked(two, other, 'once')).toBeDefined();
+        }
+        for (const { id } of sink.listPermissionRules()) engine.policy.revokeRule(id);
+        expect(await asked(two, cases[0]!.first, 'once')).toBe(cases[0]!.covers);
+        engine.dispose();
+        sink.close();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -236,6 +236,8 @@ interface RawPermissionRuleRow {
   readonly tool_name: unknown;
   readonly command_prefix: unknown;
   readonly path_prefix: unknown;
+  readonly match_key: unknown;
+  readonly covers: unknown;
   readonly action: unknown;
   readonly created_at: unknown;
 }
@@ -319,6 +321,9 @@ function parsePersistedPermissionRuleRow(
   if (r.path_prefix !== null && typeof r.path_prefix !== 'string') {
     throw new Error(`Malformed permission_rules row "${r.id}": invalid path_prefix`);
   }
+  if (r.match_key !== null && typeof r.match_key !== 'string') {
+    throw new Error(`Malformed permission_rules row "${r.id}": invalid match_key`);
+  }
   return {
     id: r.id,
     scope: r.scope as 'once' | 'session' | 'workspace' | 'always',
@@ -327,9 +332,25 @@ function parsePersistedPermissionRuleRow(
     toolName: r.tool_name,
     ...(r.command_prefix !== null ? { commandPrefix: r.command_prefix } : {}),
     ...(r.path_prefix !== null ? { pathPrefix: r.path_prefix } : {}),
+    ...(r.match_key !== null ? { matchKey: r.match_key } : {}),
+    ...(typeof r.covers === 'string' ? { covers: r.covers } : {}),
     action: r.action,
     createdAt: r.created_at,
   };
+}
+
+/** The saved rules of a database that may be older than this version. */
+function readPermissionRules(db: Database): ReturnType<EventSink['listPermissionRules']> {
+  const columns = new Set(
+    db.query<{ name: string }, []>('PRAGMA table_info(permission_rules)').all().map((c) => c.name),
+  );
+  if (columns.size === 0) return [];
+  const added = ['command_prefix', 'path_prefix', 'match_key', 'covers']
+    .map((name) => (columns.has(name) ? name : `NULL AS ${name}`))
+    .join(', ');
+  return db.query<RawPermissionRuleRow, []>(
+    `SELECT id, scope, session_id, workspace_root, tool_name, ${added}, action, created_at FROM permission_rules ORDER BY created_at ASC`,
+  ).all().map(parsePersistedPermissionRuleRow);
 }
 
 export function validatePolicyLists(
@@ -431,27 +452,7 @@ export function loadPersistedPolicyState(dataDir: string): PersistedPolicyState 
       }
     }
 
-    const rawRules: Array<ReturnType<EventSink['listPermissionRules']>[number]> = [];
-    const hasPermRules = Boolean(
-      db.query<{ name: string }, []>(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'permission_rules'",
-      ).get(),
-    );
-    if (hasPermRules) {
-      const cols = new Set(
-        db.query<{ name: string }, []>('PRAGMA table_info(permission_rules)').all().map((c) => c.name),
-      );
-      const selectCmdPrefix = cols.has('command_prefix') ? 'command_prefix' : 'NULL AS command_prefix';
-      const selectPathPrefix = cols.has('path_prefix') ? 'path_prefix' : 'NULL AS path_prefix';
-      const rows = db.query<RawPermissionRuleRow, []>(
-        `SELECT id, scope, session_id, workspace_root, tool_name, ${selectCmdPrefix}, ${selectPathPrefix}, action, created_at FROM permission_rules ORDER BY created_at ASC`,
-      ).all();
-      for (const r of rows) {
-        rawRules.push(parsePersistedPermissionRuleRow(r));
-      }
-    }
-
-    const { neverRunPatterns, rules } = validatePolicyLists(rawNever, rawRules, 'nr_persisted');
+    const { neverRunPatterns, rules } = validatePolicyLists(rawNever, readPermissionRules(db), 'nr_persisted');
     return { savedMode, neverRunPatterns, rules };
   } finally {
     db.close();
@@ -1062,25 +1063,7 @@ function readPersistedSnapshotReadOnly(
         }
       }
     }
-    const rules: Array<ReturnType<EventSink['listPermissionRules']>[number]> = [];
-    const hasPermRules = Boolean(
-      db.query<{ name: string }, []>(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'permission_rules'",
-      ).get(),
-    );
-    if (hasPermRules) {
-      const cols = new Set(
-        db.query<{ name: string }, []>('PRAGMA table_info(permission_rules)').all().map((c) => c.name),
-      );
-      const selectCmdPrefix = cols.has('command_prefix') ? 'command_prefix' : 'NULL AS command_prefix';
-      const selectPathPrefix = cols.has('path_prefix') ? 'path_prefix' : 'NULL AS path_prefix';
-      const rows = db.query<RawPermissionRuleRow, []>(
-        `SELECT id, scope, session_id, workspace_root, tool_name, ${selectCmdPrefix}, ${selectPathPrefix}, action, created_at FROM permission_rules ORDER BY created_at ASC`,
-      ).all();
-      for (const r of rows) {
-        rules.push(parsePersistedPermissionRuleRow(r));
-      }
-    }
+    const rules = readPermissionRules(db);
     validatePolicyLists(rawNeverRunForParity, rules, 'nr_persisted');
     return { settings, rules };
   } catch (err) {

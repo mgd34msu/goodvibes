@@ -291,6 +291,8 @@ export const ApprovalRecordSchema = z.object({
   networkIsolated: z.boolean().optional(),
   networkIsolationUnavailable: z.boolean().optional(),
   detectedDestinations: z.array(z.string()).optional(),
+  /** What an answer for the session, the workspace or always covers, in a few words. */
+  covers: z.string().optional(),
   status: z.enum(['pending', 'approved', 'denied']),
   decisionReason: z.string().optional(),
   createdAt: z.number().int(),

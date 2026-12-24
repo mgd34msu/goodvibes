@@ -1,7 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
 import {
   boundToolOutput,
   describeToolOutput,
@@ -30,26 +28,17 @@ import {
 } from '@goodvibes/contracts';
 import {
   checkOwnerApproval,
-  extractCommandCandidatesFromRawInput,
   extractOutgoingTaintSpecForTool,
-  extractRawInputPaths,
   grantOwnerApproval,
-  hasMalformedRawInputCommands,
-  isSafeRememberedCommandPrefix,
+  keptAnswerFor,
   modelFailureText,
   PolicyGate,
-  SHELL_METACHAR_RE,
+  type KeptAnswer,
   type OwnerApproval,
   type RequestContext,
   type TurnInputParty,
 } from '@goodvibes/policy';
 import { redactLocalText, redactTextPreservingLines, StreamingSecretScrubber } from '@goodvibes/redaction';
-import {
-  assertNotGoodVibesProductHome,
-  FORBIDDEN_SYSTEM_PREFIXES,
-  FORBIDDEN_SYSTEM_ROOTS,
-  resolvePathThroughSymlinks,
-} from '@goodvibes/sandbox';
 import type { EventSink, OutboxReplayClass, OutboxRow } from './event-sink.ts';
 import { cleanMessageParts } from './transcript-projection.ts';
 
@@ -63,124 +52,10 @@ const runDetachedFromAsyncContext = AsyncLocalStorage.snapshot();
 /** How much of the user's own messages the decision model gets at High, newest first. */
 const MAX_REQUEST_CHARS = 4_000;
 
-const UNSAFE_REMEMBERED_PATH_CHARS_RE = /[*?\[$`\0\r\n]/;
-
 /** What a call does, with the full path of what it deletes where the words leave it out. */
 function withDeletedPaths(words: string, paths: readonly string[] | undefined): string {
   const missing = (paths ?? []).filter((path) => !words.includes(path));
   return missing.length > 0 ? `${words} (deletes ${missing.join(', ')})` : words;
-}
-
-function escapesRelativePath(rel: string): boolean {
-  return rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel);
-}
-
-function normalizeDirPath(p: string): string {
-  return p.length > 1 ? p.replace(/[\\/]+$/, '') : p;
-}
-
-/**
- * Resolve a candidate remembered `pathPrefix` to a canonical, workspace-contained absolute path.
- * Refuses overbroad or uncontained prefixes (`/`, `$HOME` or its ancestors, system roots/prefixes,
- * GoodVibes product homes, the workspace root itself such as `.`, paths escaping `workspaceRoot`,
- * and glob/expansion patterns) by returning `undefined` so `resolveApproval` clamps to `'once'`.
- */
-function normalizeRememberedPathPrefix(rawPath: string | undefined, workspaceRoot: string): string | undefined {
-  const trimmed = rawPath?.trim() ?? '';
-  const trimmedWorkspace = workspaceRoot.trim();
-  if (!trimmed || !trimmedWorkspace || UNSAFE_REMEMBERED_PATH_CHARS_RE.test(trimmed)) {
-    return undefined;
-  }
-
-  let expanded = trimmed;
-  if (expanded === '~' || expanded.startsWith('~/') || expanded.startsWith('~\\')) {
-    const home = homedir();
-    if (!home) return undefined;
-    expanded = expanded === '~' ? home : join(home, expanded.slice(2));
-  }
-
-  let realWorkspaceRoot: string;
-  let lexicalWorkspaceRoot: string;
-  try {
-    lexicalWorkspaceRoot = normalizeDirPath(resolve(trimmedWorkspace));
-    realWorkspaceRoot = normalizeDirPath(resolvePathThroughSymlinks(trimmedWorkspace));
-  } catch {
-    return undefined;
-  }
-
-  const rawFull = isAbsolute(expanded)
-    ? expanded
-    : (realWorkspaceRoot.endsWith('/') ? `${realWorkspaceRoot}${expanded}` : `${realWorkspaceRoot}/${expanded}`);
-  const lexicalFull = normalizeDirPath(isAbsolute(expanded) ? resolve(expanded) : resolve(realWorkspaceRoot, expanded));
-
-  let realTarget: string;
-  try {
-    realTarget = normalizeDirPath(resolvePathThroughSymlinks(rawFull));
-  } catch {
-    return undefined;
-  }
-
-  // Also check lexical-workspace-root traversal when workspaceRoot itself traverses a symlink.
-  let realLexTarget = realTarget;
-  if (!isAbsolute(expanded) && lexicalWorkspaceRoot !== realWorkspaceRoot) {
-    const rawLexFull = lexicalWorkspaceRoot.endsWith('/')
-      ? `${lexicalWorkspaceRoot}${expanded}`
-      : `${lexicalWorkspaceRoot}/${expanded}`;
-    try {
-      realLexTarget = normalizeDirPath(resolvePathThroughSymlinks(rawLexFull));
-    } catch {
-      return undefined;
-    }
-  }
-
-  const homeRaw = homedir();
-  const homeCandidates: string[] = [];
-  if (homeRaw) {
-    homeCandidates.push(normalizeDirPath(resolve(homeRaw)));
-    try {
-      homeCandidates.push(normalizeDirPath(resolvePathThroughSymlinks(homeRaw)));
-    } catch {
-      // ignore
-    }
-  }
-
-  for (const candidate of new Set([lexicalFull, realTarget, realLexTarget])) {
-    if (
-      candidate === '/'
-      || FORBIDDEN_SYSTEM_ROOTS.has(candidate)
-      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => candidate.startsWith(prefix))
-    ) {
-      return undefined;
-    }
-    for (const homePath of homeCandidates) {
-      if (candidate === homePath || !escapesRelativePath(relative(candidate, homePath))) {
-        return undefined;
-      }
-    }
-    try {
-      assertNotGoodVibesProductHome(candidate, 'remembered approval pathPrefix');
-    } catch {
-      return undefined;
-    }
-  }
-
-  // Must sit STRICTLY inside `realWorkspaceRoot` (never workspace root `.` itself, never outside workspace).
-  for (const candidate of [realTarget, realLexTarget]) {
-    const rel = relative(realWorkspaceRoot, candidate);
-    if (!rel || escapesRelativePath(rel)) {
-      return undefined;
-    }
-  }
-  const lexRelReal = relative(realWorkspaceRoot, lexicalFull);
-  const lexRelLex = relative(lexicalWorkspaceRoot, lexicalFull);
-  if (
-    (!lexRelReal || escapesRelativePath(lexRelReal))
-    && (!lexRelLex || escapesRelativePath(lexRelLex))
-  ) {
-    return undefined;
-  }
-
-  return realTarget;
 }
 
 export interface TurnExecutionContext {
@@ -372,13 +247,9 @@ export class SessionEngine {
       sessionId: string;
       turnId: string;
       toolName: string;
-      riskClass: RiskClass;
       workspaceRoot: string;
-      commandPrefix?: string | undefined;
-      pathPrefix?: string | undefined;
-      hasCommands: boolean;
-      hasRawCommandUnverifiable: boolean;
-      reachesProduct: boolean;
+      /** What an answer for longer than this one time covers. */
+      keep: KeptAnswer;
       decisionId?: string | undefined;
       hasTaintFindings?: boolean | undefined;
       outgoingFields?: Readonly<Record<string, string>> | undefined;
@@ -1918,7 +1789,7 @@ export class SessionEngine {
       this.activeToolMeta.set(metaKey, { ...meta, deletes: decision.deletes });
       if (meta.shown) this.emitToolCall(input.sessionId, input.turnId, meta.shown);
     }
-    if (hookRequestedAsk) {
+    if (hookRequestedAsk && !this.policy.matchKept(policyReq, decision.deletes ?? [], 'allow')) {
       const mergedReason = decision.action === 'allow'
         ? (hookAskReason ?? 'Pre-tool hook requested owner confirmation')
         : (hookAskReason ? `${decision.reason}; ${hookAskReason}` : decision.reason);
@@ -1964,6 +1835,10 @@ export class SessionEngine {
     const redactedDestinations = decision.detectedDestinations && decision.detectedDestinations.length > 0
       ? decision.detectedDestinations.map((d) => redactLocalText(d, extraSecrets))
       : undefined;
+    const keep = keptAnswerFor(policyReq, {
+      fixedRule: hookRequestedAsk || decision.reachesProduct === true || (decision.decidedBy === 'rule' && decision.hardBoundary === true),
+      deletes: decision.deletes ?? [],
+    });
     const approval: ApprovalRecord = {
       id: randomUUID(),
       sessionId: input.sessionId,
@@ -1976,10 +1851,10 @@ export class SessionEngine {
       ...(isNetworkIsolatedCommand ? { networkIsolated: true } : {}),
       ...(isNetworkIsolationUnavailable ? { networkIsolationUnavailable: true } : {}),
       ...(redactedDestinations ? { detectedDestinations: redactedDestinations } : {}),
+      covers: redactLocalText(keep.covers, extraSecrets),
       status: 'pending',
       createdAt: Date.now(),
     };
-    const reachesProduct = Boolean(decision.reachesProduct);
     const hasTaintFindings = Boolean(decision.taintFindings && decision.taintFindings.length > 0);
     const concreteOutgoingFields = (() => {
       if (!effectiveOutgoingFields) return undefined;
@@ -2033,47 +1908,6 @@ export class SessionEngine {
       };
       // Register pending approval BEFORE emitting `approval.requested` so synchronous EventSink subscribers
       // can resolve immediately without racing the promise listener.
-      // Never synthesize broad 2-token prefixes for shell interpreters, wrappers, flags, or destructive commands (`bash -c`, `rm -rf`, `nice -n`, `git -C`, `git push`, etc.)
-      const rawExtractedCmds = extractCommandCandidatesFromRawInput(effectiveRawInput, effectiveCommand);
-      const uniqueCmds = [...new Set([
-        ...(effectiveCommand?.trim() ? [effectiveCommand.trim()] : []),
-        ...rawExtractedCmds.map((c) => c.trim()).filter(Boolean),
-      ])];
-      const hasRawCommandUnverifiable =
-        Boolean(input.rawCommandUnverifiable) || hasMalformedRawInputCommands(effectiveRawInput);
-      const singleCmd = !hasRawCommandUnverifiable && uniqueCmds.length === 1 ? uniqueCmds[0] : undefined;
-      const hasShellMetachars = singleCmd !== undefined && SHELL_METACHAR_RE.test(singleCmd);
-      const cmdParts = singleCmd ? singleCmd.split(/\s+/) : [];
-      const hasLeadingEnvAssignment =
-        cmdParts[0] !== undefined && /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/.test(cmdParts[0]);
-      const candidatePrefix = cmdParts.slice(0, 2).join(' ');
-      const commandPrefix = singleCmd
-        ? (!hasShellMetachars && !hasLeadingEnvAssignment && cmdParts.length >= 2 && !cmdParts[1]?.startsWith('-') && isSafeRememberedCommandPrefix(candidatePrefix)
-          ? candidatePrefix
-          : singleCmd)
-        : undefined;
-      const rawExtractedPaths = extractRawInputPaths(effectiveRawInput);
-      const rawPaths = [...new Set([
-        ...(effectiveTargetPaths ?? []),
-        ...rawExtractedPaths.paths,
-        ...rawExtractedPaths.directoryGrantPaths,
-      ].map((p) => p.trim()).filter(Boolean))];
-      let pathPrefix: string | undefined;
-      if (rawPaths.length > 0) {
-        const canonicalPaths = new Set<string>();
-        let allSafe = true;
-        for (const candidate of rawPaths) {
-          const normalized = normalizeRememberedPathPrefix(candidate, input.workspaceRoot);
-          if (!normalized) {
-            allSafe = false;
-            break;
-          }
-          canonicalPaths.add(normalized);
-        }
-        if (allSafe && canonicalPaths.size === 1) {
-          pathPrefix = [...canonicalPaths][0];
-        }
-      }
       this.pendingApprovals.set(approval.id, {
         resolve: (val) => {
           input.signal?.removeEventListener('abort', onAbort);
@@ -2085,13 +1919,8 @@ export class SessionEngine {
         sessionId: input.sessionId,
         turnId: input.turnId,
         toolName: input.toolName,
-        riskClass: input.riskClass,
         workspaceRoot: input.workspaceRoot,
-        ...(commandPrefix ? { commandPrefix } : {}),
-        ...(pathPrefix ? { pathPrefix } : {}),
-        hasCommands: uniqueCmds.length > 0 || hasRawCommandUnverifiable,
-        hasRawCommandUnverifiable,
-        reachesProduct,
+        keep,
         decisionId: decision.decisionId,
         ...(hasTaintFindings ? { hasTaintFindings: true } : {}),
         ...(concreteOutgoingFields ? { outgoingFields: concreteOutgoingFields } : {}),
@@ -2135,7 +1964,7 @@ export class SessionEngine {
     const grantedNetworkOnce = outcome.approved && outcome.allowNetworkOnce === true;
     return {
       allowed: outcome.approved,
-      scope: reachesProduct || hasTaintFindings || grantedNetworkOnce ? 'once' : outcome.scope,
+      scope: outcome.scope,
       reason: outcome.approved
         ? (grantedNetworkOnce ? 'Approved once with network by owner.' : 'Approved by owner.')
         : 'Denied by owner.',
@@ -2172,44 +2001,16 @@ export class SessionEngine {
     const sessionClosed = sessionUnavailableReason !== undefined;
     const effectiveApproved = approved && !sessionClosed;
     const allowNetworkOnce = effectiveApproved && options?.allowNetworkOnce === true;
-    const requestedScope: ApprovalScope = sessionClosed || allowNetworkOnce ? 'once' : (options?.scope ?? 'once');
-    // Actions reaching GoodVibes product state / CLI / secrets, flagged by content taint, or granted
-    // one-shot network access are strictly one-shot and NEVER cached across turns/sessions.
-    // Never store wildcard `allow` rules for `exec`/command-bearing tools without a single safe commandPrefix,
-    // or for `write`/`delete` tools without a concrete pathPrefix.
-    const safePathPrefix = pending
-      ? normalizeRememberedPathPrefix(pending.pathPrefix, pending.workspaceRoot)
-      : undefined;
-    let effectiveScope: ApprovalScope =
-      pending?.reachesProduct || pending?.hasTaintFindings || allowNetworkOnce || sessionClosed
-        ? 'once'
-        : requestedScope;
-    if (pending && effectiveApproved && effectiveScope !== 'once') {
-      const requiresCommandPrefix = pending.riskClass === 'exec' || pending.hasCommands;
-      if (
-        requiresCommandPrefix
-        && (pending.hasRawCommandUnverifiable || !pending.commandPrefix || !isSafeRememberedCommandPrefix(pending.commandPrefix))
-      ) {
-        effectiveScope = 'once';
-      }
-      const pendingRiskLabel: string = pending.riskClass;
-      const requiresPathPrefix = pendingRiskLabel === 'write' || pendingRiskLabel === 'delete';
-      if (requiresPathPrefix && !safePathPrefix) {
-        effectiveScope = 'once';
-      }
-      // Network and admin tools must not be remembered unconstrained across arbitrary hosts/recipients/privileged actions.
-      if (pendingRiskLabel === 'network' || pendingRiskLabel === 'admin') {
-        effectiveScope = 'once';
-      }
-    }
-    if (pending && !sessionClosed && effectiveScope !== 'once' && !pending.reachesProduct && !pending.hasTaintFindings) {
+    const effectiveScope: ApprovalScope = sessionClosed || allowNetworkOnce ? 'once' : (options?.scope ?? 'once');
+    if (pending && effectiveScope !== 'once') {
+      const { covers, listedAs, ...rule } = pending.keep;
       this.policy.remember({
+        ...rule,
+        covers: redactLocalText(listedAs ?? covers, this.secretValuesProvider?.()),
         scope: effectiveScope,
         sessionId: pending.sessionId,
         workspaceRoot: pending.workspaceRoot,
         toolName: pending.toolName,
-        ...(pending.commandPrefix ? { commandPrefix: pending.commandPrefix } : {}),
-        ...(safePathPrefix ? { pathPrefix: safePathPrefix } : {}),
         action: effectiveApproved ? 'allow' : 'deny',
       });
     }

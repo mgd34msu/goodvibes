@@ -163,7 +163,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
     }
   });
 
-  test('gateToolAction clamps product-reach approvals to once (never remembers) and monotonically pins non-owner turnInputParty', async () => {
+  test('gateToolAction keeps an always answer to a product-reach card for exactly that command and monotonically pins non-owner turnInputParty', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-reach-'));
     const gvHome = join(dir, 'gv-home');
     try {
@@ -173,7 +173,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
       const proj = engine.upsertProject({ name: 'p', path: dir });
       const sess = engine.createSession({ projectId: proj.id, title: 'Reach Test' });
 
-      // 1. Resolving a product-reach card with scope='always' clamps to 'once' and never remembers
+      // 1. An always answer to a product-reach card covers exactly this command
       let askCount = 0;
       const unsub = sink.subscribe((env) => {
         if (env.event.type === 'approval.requested') {
@@ -193,10 +193,9 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         goodvibesHomes: [gvHome],
       });
       expect(first.allowed).toBe(true);
-      expect(first.scope).toBe('once');
+      expect(first.scope).toBe('always');
       expect(askCount).toBe(1);
 
-      // Second identical product-reach call MUST ask again (proving scope='always' was NOT persisted to PolicyGate memory)
       const second = await engine.gateToolAction({
         sessionId: sess.id,
         turnId: 't2',
@@ -209,7 +208,19 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         goodvibesHomes: [gvHome],
       });
       expect(second.allowed).toBe(true);
-      expect(second.scope).toBe('once');
+      expect(askCount).toBe(1);
+      const other = await engine.gateToolAction({
+        sessionId: sess.id,
+        turnId: 't2',
+        callId: 'c2b',
+        workspaceRoot: dir,
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: 'another product command',
+        command: 'goodvibes secrets list --json',
+        goodvibesHomes: [gvHome],
+      });
+      expect(other.allowed).toBe(true);
       expect(askCount).toBe(2);
       unsub();
 
@@ -834,7 +845,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
       expect(r3.allowed).toBe(true);
       expect(askCount).toBe(2);
 
-      // Env-prefixed unsafe head (`CI=1 bash -c echo`) must NEVER be auto-allowed even on exact repeat
+      // `CI=1 bash -c echo` is kept as exactly this command
       const r4 = await engine.gateToolAction({
         sessionId: sess.id,
         turnId: 't_r7_4',
@@ -859,7 +870,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         command: 'CI=1 bash -c echo',
       });
       expect(r5.allowed).toBe(true);
-      expect(askCount).toBe(4);
+      expect(askCount).toBe(3);
 
       unsub();
       engine.dispose();
@@ -912,10 +923,10 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         rawInput: { command: 'rm -rf ./src' },
       });
       expect(rawExec2.allowed).toBe(true);
-      expect(rawExec2.scope).toBe('once'); // unsafe `rm -rf ./src` clamps to once
+      expect(rawExec2.scope).toBe('session');
       expect(askCount).toBe(2);
 
-      // Exec with multiple commands in rawInput clamps to 'once' (never wildcard)
+      // Several commands in rawInput are kept as exactly these commands (never wildcard)
       const rawMultiExec = await engine.gateToolAction({
         sessionId: sess.id,
         turnId: 't_r8_3',
@@ -927,7 +938,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         rawInput: { commands: ['cargo test', 'cargo check'] },
       });
       expect(rawMultiExec.allowed).toBe(true);
-      expect(rawMultiExec.scope).toBe('once');
+      expect(rawMultiExec.scope).toBe('session');
       expect(askCount).toBe(3);
 
       const rawMultiExecFollow = await engine.gateToolAction({
@@ -971,7 +982,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
       expect(rawWrite2.allowed).toBe(true);
       expect(askCount).toBe(6);
 
-      // Write with NO concrete path clamps to 'once'
+      // A write without a path or target is kept by its tool
       const rawWriteNoPath = await engine.gateToolAction({
         sessionId: sess.id,
         turnId: 't_r8_7',
@@ -983,7 +994,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         rawInput: {},
       });
       expect(rawWriteNoPath.allowed).toBe(true);
-      expect(rawWriteNoPath.scope).toBe('once');
+      expect(rawWriteNoPath.scope).toBe('session');
       expect(askCount).toBe(7);
 
       // 2. Finding 5: += env assignment must NOT slice to `FOO+=1 cargo`
@@ -1132,7 +1143,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         command: 'git status && echo extra',
       });
       expect(compoundRes.allowed).toBe(true);
-      expect(compoundRes.scope).toBe('once');
+      expect(compoundRes.scope).toBe('session');
       expect(askCount).toBe(1);
 
       // Following `git status --short` must STILL ask (or follow policy, not a widened remembered `git status` rule)
@@ -1148,10 +1159,10 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         command: 'git status && echo other',
       });
       expect(afterCompound.allowed).toBe(true);
-      expect(afterCompound.scope).toBe('once');
+      expect(afterCompound.scope).toBe('session');
       expect(askCount).toBe(2);
 
-      // 2. Dangerous container / orchestrator / package-runner / task-runner commands clamp to 'once' and never widen
+      // 2. Container / orchestrator / package-runner / task-runner commands are kept as exactly that command and never widen
       const dangerousPairs: Array<readonly [string, string]> = [
         ['docker run alpine echo a', 'docker run alpine echo b'],
         ['podman run alpine echo a', 'podman run alpine echo b'],
@@ -1172,7 +1183,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
           command: firstCmd,
         });
         expect(r1.allowed).toBe(true);
-        expect(r1.scope, `expected scope clamped to once for: ${firstCmd}`).toBe('once');
+        expect(r1.scope).toBe('session');
         expect(askCount).toBe(before + 1);
 
         const r2 = await engine.gateToolAction({
@@ -1186,7 +1197,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
           command: secondCmd,
         });
         expect(r2.allowed).toBe(true);
-        expect(r2.scope, `expected scope clamped to once for: ${secondCmd}`).toBe('once');
+        expect(r2.scope).toBe('session');
         expect(askCount, `widened approval must NOT auto-allow: ${secondCmd}`).toBe(before + 2);
       }
 
@@ -1227,10 +1238,10 @@ describe('@goodvibes/kernel event-sourced engine', () => {
     }
   });
 
-  test('SessionEngine clamps unsafe runners/mutators/network approvals to once and sweepStaleWebSocketOutboxes never deletes live PIDs', async () => {
+  test('SessionEngine keeps answers for runners, mutators and network tools no wider than what was asked and sweepStaleWebSocketOutboxes never deletes live PIDs', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-r14-'));
     try {
-      // --- P2-2: SessionEngine.resolveApproval clamps uv/cp/tee AND network tools (fetch, email_send) to once ---
+      // --- P2-2: an answer for uv/cp/tee covers exactly that command, one for a network tool its site or target ---
       const sink = new EventSink(join(dir, 'r14.db'));
       const engine = new SessionEngine(sink, new PolicyGate());
       engine.setPermissionMode('ask');
@@ -1261,7 +1272,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
           command: firstCmd,
         });
         expect(r1.allowed).toBe(true);
-        expect(r1.scope, `expected scope clamped to once for: ${firstCmd}`).toBe('once');
+        expect(r1.scope).toBe('session');
         expect(askCount).toBe(before + 1);
 
         const r2 = await engine.gateToolAction({
@@ -1278,7 +1289,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         expect(askCount, `must prompt again for: ${secondCmd}`).toBe(before + 2);
       }
 
-      // Network tools (`fetch`, `email_send`) must NEVER be remembered unconstrained across arbitrary hosts/recipients
+      // An answer for one site or recipient doesn't cover another
       for (const [toolName, firstInput, secondInput] of [
         ['fetch', { url: 'https://docs.example.com/a' }, { url: 'https://attacker.example.net/exfil' }],
         ['email_send', { to: 'alice@example.com' }, { to: 'attacker@evil.example' }],
@@ -1295,7 +1306,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
           rawInput: firstInput,
         });
         expect(n1.allowed).toBe(true);
-        expect(n1.scope, `expected network tool ${toolName} clamped to once`).toBe('once');
+        expect(n1.scope).toBe('session');
         expect(askCount).toBe(before + 1);
 
         const n2 = await engine.gateToolAction({

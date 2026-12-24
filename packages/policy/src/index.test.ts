@@ -138,12 +138,14 @@ describe('@goodvibes/policy', () => {
     expect(gate.exposure.resetOnOwnerTurn('s1', true)).toBe(true);
     expect(gate.exposure.isExposed('s1')).toBe(false);
 
-    // Unconstrained remembered allow rule for `network` tools must NOT auto-allow arbitrary destinations (R14 P2-2)
+    // A network tool the user allowed by its name runs, in that session only
     gate.remember({ scope: 'session', sessionId: 's1', toolName: 'fetch', action: 'allow' });
-    const unrememberedNet = await gate.evaluate({
-      sessionId: 's1', workspaceRoot: '/ws', toolName: 'fetch', riskClass: 'network', summary: 'GET docs', mode: 'ask',
-    });
-    expect(unrememberedNet.action).toBe('ask');
+    for (const [sessionId, action] of [['s1', 'allow'], ['s-other', 'ask']] as const) {
+      const net = await gate.evaluate({
+        sessionId, workspaceRoot: '/ws', toolName: 'fetch', riskClass: 'network', summary: 'GET docs', mode: 'ask',
+      });
+      expect(net.action).toBe(action);
+    }
 
     // Scoped remembered allow rule (e.g. safe exec prefix) still applies cleanly via memory
     gate.remember({ scope: 'session', sessionId: 's1', toolName: 'exec', commandPrefix: 'git status', action: 'allow' });

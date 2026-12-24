@@ -108,7 +108,7 @@ describe('& Graceful Model-Free Autonomy Fallback', () => {
     expect(askCalls).toBe(261);
   });
 
-  test('PolicyGate.matchMemory never honors remembered allow rules for riskClass=admin while preserving deny rules', async () => {
+  test('an admin tool the user allowed by name runs, and a deny rule wins over it', async () => {
     const gate = new PolicyGate();
     gate.remember({
       scope: 'always',
@@ -117,7 +117,7 @@ describe('& Graceful Model-Free Autonomy Fallback', () => {
       toolName: 'admin_config_tool',
       action: 'allow',
     });
-    const askRes = await gate.evaluate({
+    const allowRes = await gate.evaluate({
       sessionId: 'sess-admin',
       workspaceRoot: '/tmp/ws-k',
       toolName: 'admin_config_tool',
@@ -125,7 +125,7 @@ describe('& Graceful Model-Free Autonomy Fallback', () => {
       summary: 'Modify system daemon config',
       mode: 'ask',
     });
-    expect(askRes.action).toBe('ask');
+    expect(allowRes.action).toBe('allow');
 
     gate.remember({
       scope: 'always',

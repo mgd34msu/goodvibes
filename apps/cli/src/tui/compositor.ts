@@ -1351,10 +1351,14 @@ export function buildScreenFrame(
     const networkWrapped = networkNoticeText ? wrapApprovalText(networkNoticeText, availW) : [];
     const hasNetwork = networkWrapped.length > 0;
 
+    const coversWrapped = a.covers ? wrapApprovalText(`Longer answers cover: ${a.covers}`, availW) : [];
+    const shownCovers = maxBodyLines > 2 ? coversWrapped.slice(0, 1) : [];
+    const bodyBudget = maxBodyLines - shownCovers.length;
+
     const reservedForNetwork = hasNetwork
-      ? Math.min(networkWrapped.length, maxBodyLines <= 2 ? 1 : Math.min(2, Math.max(1, maxBodyLines - (hasDetail ? 2 : 1))))
+      ? Math.min(networkWrapped.length, bodyBudget <= 2 ? 1 : Math.min(2, Math.max(1, bodyBudget - (hasDetail ? 2 : 1))))
       : 0;
-    const remainingAfterNetwork = Math.max(1, maxBodyLines - reservedForNetwork);
+    const remainingAfterNetwork = Math.max(1, bodyBudget - reservedForNetwork);
     const summaryBudget = hasDetail
       ? Math.min(summaryWrapped.length, Math.max(1, Math.min(2, remainingAfterNetwork - 1)))
       : Math.min(summaryWrapped.length, remainingAfterNetwork);
@@ -1366,7 +1370,8 @@ export function buildScreenFrame(
     const truncatedAny =
       summaryWrapped.length > shownSummary.length
       || detailWrapped.length > shownDetail.length
-      || networkWrapped.length > shownNetwork.length;
+      || networkWrapped.length > shownNetwork.length
+      || coversWrapped.length > shownCovers.length;
 
     const bodyEntries: Array<{
       readonly text: string;
@@ -1388,6 +1393,7 @@ export function buildScreenFrame(
         kind: last.kind,
       };
     }
+    bodyEntries.push(...shownCovers.map((text) => ({ text, kind: 'summary' as const })));
 
     const singleActionStyled =
       `${renderKeycapPill('y', tokens, colorOn)} ${fg(tokens.success)}once${rst}  ${renderKeycapPill('a', tokens, colorOn)} ${fg(tokens.primary)}session${rst}  ${renderKeycapPill('w', tokens, colorOn)} ${fg(tokens.primary)}workspace${rst}  ${renderKeycapPill('n', tokens, colorOn)} ${fg(tokens.error)}deny${rst}  ${renderKeycapPill('d', tokens, colorOn)} ${fg(tokens.textMuted)}details${rst}`;

@@ -1321,8 +1321,33 @@ export function PlacesView(props: {
                     const listenerMethods = getListenerMethods(c);
                     const isTelegramListener = Boolean(listenerMethods) && c.kind === 'telegram';
                     const channelAllowedDraft = channelAllowedSendersById[c.id] ?? (c.allowedSenderIds ?? []).join(', ');
+                    const senderIdsInput = (
+                      <input
+                        className="gv-input gv-mono"
+                        style={{ marginTop: 4, fontSize: 11, width: '100%' }}
+                        aria-label={`${c.accountRequired ? 'Your account IDs' : 'Allowed sender IDs'} for ${c.label}`}
+                        data-testid={`channel-allowed-senders-${c.id}`}
+                        placeholder={c.accountRequired
+                          ? (c.kind === 'whatsapp' ? 'Your phone number (several: comma-separated)' : 'Your account ID (several: comma-separated)')
+                          : 'Allowed sender IDs (comma-separated, persisted across restarts)'}
+                        value={channelAllowedDraft}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setChannelAllowedSendersById((prev) => ({ ...prev, [c.id]: nextVal }));
+                          if (c.kind === 'telegram') setTgAllowedSenders(nextVal);
+                        }}
+                        {...(c.accountRequired
+                          ? {
+                              onBlur: () => void saveAccountIds(c),
+                              onKeyDown: (e: { readonly key: string }) => {
+                                if (e.key === 'Enter') void saveAccountIds(c);
+                              },
+                            }
+                          : {})}
+                      />
+                    );
                     return (
-                    <div key={c.id} className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start' }}>
+                    <div key={c.id} className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <strong>{c.label}</strong> ({c.kind})
                         {c.projectId && <span className="gv-pill" style={{ marginLeft: 6 }}>project: {c.projectId}</span>}
@@ -1331,45 +1356,7 @@ export function PlacesView(props: {
                           <span className="gv-pill gv-pill-warn" style={{ marginLeft: 6 }}>review for accounts you have not added</span>
                         )}
                         <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{c.target}</div>
-                        {(isTelegramListener || c.accountRequired) && (
-                          <input
-                            className="gv-input gv-mono"
-                            style={{ marginTop: 4, fontSize: 11, width: '100%' }}
-                            aria-label={`${c.accountRequired ? 'Your account IDs' : 'Allowed sender IDs'} for ${c.label}`}
-                            data-testid={`channel-allowed-senders-${c.id}`}
-                            placeholder={c.accountRequired
-                              ? (c.kind === 'whatsapp' ? 'Your phone number (several: comma-separated)' : 'Your account ID (several: comma-separated)')
-                              : 'Allowed sender IDs (comma-separated, persisted across restarts)'}
-                            value={channelAllowedDraft}
-                            onChange={(e) => {
-                              const nextVal = e.target.value;
-                              setChannelAllowedSendersById((prev) => ({ ...prev, [c.id]: nextVal }));
-                              if (c.kind === 'telegram') setTgAllowedSenders(nextVal);
-                            }}
-                            {...(c.accountRequired
-                              ? {
-                                  onBlur: () => void saveAccountIds(c),
-                                  onKeyDown: (e: { readonly key: string }) => {
-                                    if (e.key === 'Enter') void saveAccountIds(c);
-                                  },
-                                }
-                              : {})}
-                          />
-                        )}
-                        {c.accountRequired && c.enabled && (
-                          <ChannelAccountSetup
-                            kind={c.kind}
-                            label={c.label}
-                            hasAccount={(c.allowedSenderIds?.length ?? 0) > 0}
-                            code={c.accountCode}
-                            startLabel={listenerMethods && !c.listenerActive ? `Start ${listenerMethods.label}` : undefined}
-                            onCreateCode={() => void runStepUpAwareRemoteRpc(
-                              'channels.createAccountCode',
-                              { channelId: c.id },
-                              `Created a code for ${c.label}`,
-                            )}
-                          />
-                        )}
+                        {isTelegramListener && senderIdsInput}
                       </div>
                       <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
                         {listenerMethods && c.enabled && (
@@ -1472,6 +1459,25 @@ export function PlacesView(props: {
                           <Trash2 size={13} />
                         </button>
                       </div>
+                      {c.accountRequired && (
+                        <div style={{ flexBasis: '100%' }}>
+                          {senderIdsInput}
+                          {c.enabled && (
+                            <ChannelAccountSetup
+                              kind={c.kind}
+                              label={c.label}
+                              hasAccount={(c.allowedSenderIds?.length ?? 0) > 0}
+                              code={c.accountCode}
+                              startLabel={listenerMethods && !c.listenerActive ? `Start ${listenerMethods.label}` : undefined}
+                              onCreateCode={() => void runStepUpAwareRemoteRpc(
+                                'channels.createAccountCode',
+                                { channelId: c.id },
+                                `Created a code for ${c.label}`,
+                              )}
+                            />
+                          )}
+                        </div>
+                      )}
                     </div>
                     );
                   })}

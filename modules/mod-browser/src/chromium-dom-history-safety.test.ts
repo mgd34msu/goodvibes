@@ -12,8 +12,6 @@ import {
   ManagedChromiumManager,
   placesOrder,
   readLocalBrowserHistory,
-  sanitizeBrowserHistoryTitle,
-  sanitizeBrowserHistoryUrl,
 } from './index.ts';
 import {
   buildControlSnapshot,
@@ -570,49 +568,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     expect(guard.redact('Save 10% off — total $742.00', 's1', 'p1')).toBe('Save 10% off — total $742.00');
   });
 
-  test('H-4 & L-1: history-readers scrubs URL-borne secrets in titles, nested path URLs, %3B matrix params, and Safari XML entities', () => {
-    // L-1 part 1: nested percent-encoded URL in path segment + %3B matrix param
-    const nestedPath = sanitizeBrowserHistoryUrl(
-      'https://proxy.example.test/go/https%3A%2F%2Fapp.example.test%2Fcb%3Fcode%3Dsynth_oauth_code_999%26view%3D1#frag_secret',
-    );
-    expect(nestedPath).not.toBeNull();
-    expect(nestedPath!.url).not.toContain('synth_oauth_code_999');
-    expect(nestedPath!.url).not.toContain('frag_secret');
-    expect(nestedPath!.url).toContain('view');
-
-    const encodedMatrix = sanitizeBrowserHistoryUrl('https://example.test/a%3Bjsessionid=SYNTH_SESS_99/view');
-    expect(encodedMatrix).not.toBeNull();
-    expect(encodedMatrix!.url).not.toContain('SYNTH_SESS_99');
-    expect(encodedMatrix!.url).toBe('https://example.test/a/view');
-
-    // H-4: sanitizeBrowserHistoryTitle scrubs full URLs, scheme-less URLs, and embedded URLs with spaces
-    const titleOAuthInput = ['https://', 'alice', ':', 'synth_pw', '@app.example.test/oauth/callback?code=SYNTH_CODE_123&state=csrf123#opaque_session_hash'].join('');
-    const titleOAuth = sanitizeBrowserHistoryTitle(
-      titleOAuthInput,
-      'app.example.test',
-    );
-    expect(titleOAuth).not.toContain('SYNTH_CODE_123');
-    expect(titleOAuth).not.toContain('csrf123');
-    expect(titleOAuth).not.toContain('opaque_session_hash');
-    expect(titleOAuth).not.toContain('alice');
-    expect(titleOAuth).not.toContain('synth_pw');
-    expect(titleOAuth).toBe('https://app.example.test/oauth/callback');
-
-    const titleSchemeless = sanitizeBrowserHistoryTitle(
-      's3.amazonaws.com/bucket/doc.pdf?X-Amz-Signature=deadbeef1234567890',
-      's3.amazonaws.com',
-    );
-    expect(titleSchemeless).not.toContain('deadbeef1234567890');
-    expect(titleSchemeless).toBe('s3.amazonaws.com/bucket/doc.pdf');
-
-    const titleEmbeddedSpaces = sanitizeBrowserHistoryTitle(
-      'Open https://app.example.test/cb?name=John Doe&code=SYNTH_SPACE_CODE#frag_tail',
-      'app.example.test',
-    );
-    expect(titleEmbeddedSpaces).not.toContain('SYNTH_SPACE_CODE');
-    expect(titleEmbeddedSpaces).not.toContain('frag_tail');
-
-    // End-to-end across all 5 readers in readLocalBrowserHistory + L-1 Safari XML entity decoding
+  test('H-4 & L-1: all history readers take sign-in and tracking data out of links and titles, keep the rest, and decode Safari XML entities', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-hist-h4-l1-'));
     try {
       // Chromium history + bookmarks
@@ -623,6 +579,11 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
       cdb.query('INSERT INTO urls (url, title, visit_count, last_visit_time) VALUES (?, ?, 1, ?)').run(
         'https://app.example.test/oauth/callback?code=SYNTH_CHROME_URL',
         'https://app.example.test/oauth/callback?code=SYNTH_CHROME_TITLE&state=st1#frag1',
+        chromeTs,
+      );
+      cdb.query('INSERT INTO urls (url, title, visit_count, last_visit_time) VALUES (?, ?, 1, ?)').run(
+        'https://shop.example.test/#/search?keyword=lamp&author=Smith',
+        'https://shop.example.test/list?keyword=lamp&utm_source=mail#results',
         chromeTs,
       );
       cdb.close();
@@ -650,13 +611,12 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
         historyDbPath: chromeHistPath,
         bookmarksPath: chromeBmPath,
       });
-      expect(chromeItems.length).toBe(2);
-      for (const item of chromeItems) {
-        expect(item.title).not.toContain('SYNTH_CHROME_TITLE');
-        expect(item.title).not.toContain('frag1');
-        expect(item.title).not.toContain('SYNTH_BM_SIG');
-        expect(item.url).not.toContain('SYNTH_');
-      }
+      expect(chromeItems.length).toBe(3);
+      expect(JSON.stringify(chromeItems)).not.toContain('SYNTH_');
+      expect(chromeItems.find((i) => i.domain === 'shop.example.test')).toMatchObject({
+        url: 'https://shop.example.test/#/search?keyword=lamp&author=Smith',
+        title: 'https://shop.example.test/list?keyword=lamp#results',
+      });
 
       // Firefox history + bookmarks
       const ffPath = join(dir, 'places.sqlite');
@@ -684,12 +644,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
         historyDbPath: ffPath,
       });
       expect(ffItems.length).toBe(2);
-      for (const item of ffItems) {
-        expect(item.title).not.toContain('SYNTH_FF_');
-        expect(item.title).not.toContain('849201');
-        expect(item.title).not.toContain('fffrag');
-        expect(item.title).not.toContain('ffbmfrag');
-      }
+      for (const secret of ['SYNTH_FF_', '849201']) expect(JSON.stringify(ffItems)).not.toContain(secret);
 
       // Safari history + XML Bookmarks.plist (L-1 entity decoding!)
       const safariHistPath = join(dir, 'History.db');
@@ -699,10 +654,10 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
         CREATE TABLE history_visits (id INTEGER PRIMARY KEY, history_item INTEGER, title TEXT, visit_time REAL);
       `);
       sdb.query('INSERT INTO history_items (id, url, visit_count) VALUES (1, ?, 1)').run(
-        'https://example.test/safari?code=SYNTH_SAFARI_URL',
+        'https://example.test/safari/callback?code=SYNTH_SAFARI_URL',
       );
       sdb.query('INSERT INTO history_visits (id, history_item, title, visit_time) VALUES (1, 1, ?, 700000000)').run(
-        'https://example.test/safari?code=SYNTH_SAFARI_TITLE&state=s2#sfrag',
+        'https://example.test/safari/callback?code=SYNTH_SAFARI_TITLE&state=s2#sfrag',
       );
       sdb.close();
 
@@ -724,8 +679,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
       });
       expect(safariItems.length).toBe(2);
       const safariHist = safariItems.find((i) => i.source === 'history')!;
-      expect(safariHist.title).not.toContain('SYNTH_SAFARI_TITLE');
-      expect(safariHist.title).not.toContain('sfrag');
+      expect(safariHist).toMatchObject({ url: 'https://example.test/safari/callback', title: 'https://example.test/safari/callback#sfrag' });
       const safariBm = safariItems.find((i) => i.source === 'bookmark')!;
       expect(safariBm.url).toBe('https://example.test/path?a=1&b=2');
       expect(safariBm.url).not.toContain('amp=');
@@ -818,75 +772,6 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
       expect(out).not.toContain('4111');
     }
     expect(guard.redact('Host 192.168.100.100 ready')).toBe('Host 192.168.100.100 ready');
-  });
-
-  test('history-readers scrubs custom-scheme URLs, schemeless/protocol-relative Basic Auth, localhost/intranet callbacks, and matrix %23 fragments in linear time', () => {
-    const customScheme = sanitizeBrowserHistoryTitle(
-      'Callback vscode://auth/callback?code=SYNTH_VSC_CODE&state=SYNTH_VSC_STATE#vscfrag done',
-      'example.test',
-    );
-    expect(customScheme).toContain('vscode://auth/callback');
-    expect(customScheme).not.toContain('SYNTH_VSC_CODE');
-    expect(customScheme).not.toContain('SYNTH_VSC_STATE');
-    expect(customScheme).not.toContain('vscfrag');
-
-    const ftpCreds = sanitizeBrowserHistoryTitle(
-      ['ftp://', 'admin', ':', 'synth_ftp_pw', '@files.example.test/dir?sig=SYNTH_SIG#f'].join(''),
-      'files.example.test',
-    );
-    expect(ftpCreds).toBe('ftp://files.example.test/dir');
-    expect(ftpCreds).not.toContain('synth_ftp_pw');
-    expect(ftpCreds).not.toContain('SYNTH_SIG');
-
-    const schemelessBasic = sanitizeBrowserHistoryTitle(
-      ['user', ':', 'synth_pw_1', '@example.test/dashboard'].join(''),
-      'example.test',
-    );
-    expect(schemelessBasic).toBe('example.test/dashboard');
-    expect(schemelessBasic).not.toContain('synth_pw_1');
-
-    const protoRelBasic = sanitizeBrowserHistoryTitle(
-      ['see //', 'admin', ':', 'synth_pw_2', '@internal.example.test/dash'].join(''),
-      'internal.example.test',
-    );
-    expect(protoRelBasic).toBe('see //internal.example.test/dash');
-    expect(protoRelBasic).not.toContain('synth_pw_2');
-
-    const nestedQueryBasic = sanitizeBrowserHistoryUrl(
-      ['https://example.test/?next=', 'user', ':', 'synth_pw_3', '@example.test/app'].join(''),
-    );
-    expect(nestedQueryBasic).not.toBeNull();
-    expect(nestedQueryBasic!.url).not.toContain('synth_pw_3');
-
-    const localhostCb = sanitizeBrowserHistoryTitle(
-      'localhost:3000/callback?code=SYNTH_LOC_999&state=SYNTH_CSRF_999#locfrag',
-      'localhost',
-    );
-    expect(localhostCb).toBe('localhost:3000/callback');
-    expect(localhostCb).not.toContain('SYNTH_LOC_999');
-    expect(localhostCb).not.toContain('locfrag');
-
-    const intranetCb = sanitizeBrowserHistoryTitle(
-      'Redirect intranet/auth?code=SYNTH_INTRA_999&sid=SYNTH_SID_999',
-      'intranet',
-    );
-    expect(intranetCb).toBe('Redirect intranet/auth');
-    expect(intranetCb).not.toContain('SYNTH_INTRA_999');
-    expect(intranetCb).not.toContain('SYNTH_SID_999');
-
-    const matrixHash = sanitizeBrowserHistoryUrl('https://example.test/app;v1%23/reset/opaque99887766');
-    expect(matrixHash).not.toBeNull();
-    expect(matrixHash!.url).toBe('https://example.test/app;v1');
-    expect(matrixHash!.url).not.toContain('opaque99887766');
-
-    // Benign emails and prose remain intact
-    expect(sanitizeBrowserHistoryTitle('Contact alice@example.test', 'example.test')).toBe('Contact alice@example.test');
-
-    // Linear-time guard against 16 KiB dot-run input
-    const adv = `? ${'a.'.repeat(8190)}a`;
-    const t0 = performance.now();
-    sanitizeBrowserHistoryTitle(adv, 'example.test');
-    expect(performance.now() - t0).toBeLessThan(150);
   });
 
   test('taintLedger records redirected URLs, non-sensitive control values, selectors, and scrubbed contained-page metadata', async () => {
@@ -1084,87 +969,6 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
       await ctrl.close(page.pageId);
     } finally {
       mockCdp.stop();
-    }
-  });
-
-  test('history-readers closes encoded-#, double-encoded matrix, path-embedded URL, bare userinfo, space-query, and IPv6 scrubber bypasses', () => {
-    const cardSpaced = ['4111', '1111', '1111', '1111'].join('%20');
-    const urlVectors: ReadonlyArray<readonly [string, readonly string[]]> = [
-      ['https://example.test/auth/api_key%3Dsupersecret12345%23section', ['supersecret12345', 'section']],
-      ['https://example.test/auth/Bearer%20secret_bearer_token_9999%23top', ['secret_bearer_token_9999', 'top']],
-      [`https://example.test/pay/${cardSpaced}%23receipt`, ['4111', 'receipt']],
-      ['https://example.test/app/items%253bjsessionid%253DSECRET_SESSION_999', ['SECRET_SESSION_999']],
-      ['https://example.test/app/items%253bcode%253DOAUTH_CODE_12345', ['OAUTH_CODE_12345']],
-      [['https://proxy.example.test/fetch/custom://', 'admin', ':', 'synth_b_p1', '@internal.corp/cb'].join(''), ['synth_b_p1']],
-      [['https://proxy.example.test/fetch/https://', 'admin', ':', 'synth_b_p2', '%40internal.corp/cb'].join(''), ['synth_b_p2']],
-      [['https://proxy.example.test/fetch/custom://', 'admin', '%3A', 'synth_b_p3', '%40internal.corp/cb'].join(''), ['synth_b_p3']],
-      [['https://proxy.example.test/connect/', 'admin', ':', 'synth_b_p4', '@internal.corp'].join(''), ['synth_b_p4']],
-      [['https://proxy.example.test/connect/', 'admin', ':', 'synth_b_p5', '@[::1]:8080'].join(''), ['synth_b_p5']],
-      ['https://example.test/search?next=my+page%3Fcode%3DOAUTH_SECRET', ['OAUTH_SECRET']],
-      ['https://example.test/search?q=hello+world%26sig%3Ddeadbeef1234', ['deadbeef1234']],
-      ['https://example.test/search?q=hello+world%3Bsession%3DSESS_999', ['SESS_999']],
-      ['https://example.test/search?q=my+page%23access_token%3DSECRET_FRAG', ['SECRET_FRAG']],
-    ];
-    for (const [rawUrl, forbidden] of urlVectors) {
-      const clean = sanitizeBrowserHistoryUrl(rawUrl);
-      expect(clean).not.toBeNull();
-      for (const f of forbidden) {
-        expect(clean!.url).not.toContain(f);
-      }
-    }
-
-    expect(sanitizeBrowserHistoryUrl('https://example.test/users/alice@example.test')?.url).toBe('https://example.test/users/alice@example.test');
-    expect(sanitizeBrowserHistoryUrl('https://example.test/search?q=issue+%2342')?.url).toBe('https://example.test/search?q=issue+%2342');
-
-    const ipv6Title = sanitizeBrowserHistoryTitle(
-      ['admin', ':', 'synth_b_ipv6_pw', '@[::1]:8080/cb?code=SYNTH_B_IPV6_CODE#access_token=xyz'].join(''),
-      'fallback.test',
-    );
-    expect(ipv6Title).toBe('[::1]:8080/cb');
-    expect(ipv6Title).not.toContain('synth_b_ipv6_pw');
-    expect(ipv6Title).not.toContain('SYNTH_B_IPV6_CODE');
-    expect(ipv6Title).not.toContain('access_token');
-  });
-
-  test('H4 & H5: history-readers fails closed on depth-3 custom-scheme encoded-@ hosts and depth-4 space-prefixed / tolerant query payloads', () => {
-    const wrapNested = (leaf: string, hops: number): string => {
-      let cur = leaf;
-      for (let i = hops; i >= 1; i -= 1) {
-        cur = `https://hop${i}.example.test/?next=${encodeURIComponent(cur)}`;
-      }
-      return cur;
-    };
-
-    const h4Direct = ['myapp://', 'alice', '%3A', 'SuperSecretPass99', '%40example.com/ok'].join('');
-    const h4Double = ['myapp://', 'alice', '%253A', 'SuperSecretPass99', '%2540example.com/ok'].join('');
-    for (const payload of [h4Direct, `open ${h4Direct}`, h4Double]) {
-      const clean = sanitizeBrowserHistoryUrl(wrapNested(payload, 4));
-      expect(clean).not.toBeNull();
-      expect(clean!.url).not.toContain('SuperSecretPass99');
-      expect(clean!.url).not.toContain('alice');
-      expect(clean!.url).toContain('REDACTED_NESTED_URL');
-    }
-    const shallow = sanitizeBrowserHistoryUrl(wrapNested(h4Direct, 3));
-    expect(shallow).not.toBeNull();
-    expect(shallow!.url).not.toContain('SuperSecretPass99');
-    expect(shallow!.url).not.toContain('alice');
-    expect(shallow!.url).toContain('example.com');
-
-    const credsTarget = ['user', ':', 'supersecretpass', '@internal.example/p'].join('');
-    const h5Vectors: ReadonlyArray<readonly [string, readonly string[]]> = [
-      [`note ?safe=${credsTarget}`, ['supersecretpass', 'internal.example']],
-      [`note ;safe=${credsTarget}`, ['supersecretpass', 'internal.example']],
-      [`note &safe=${credsTarget}`, ['supersecretpass', 'internal.example']],
-      ['note ?safe=host.example/cb?code=oauth_code_12345', ['oauth_code_12345']],
-      [`safe=${credsTarget} trailing`, ['supersecretpass', 'internal.example']],
-    ];
-    for (const [leaf, forbidden] of h5Vectors) {
-      const clean = sanitizeBrowserHistoryUrl(wrapNested(leaf, 5));
-      expect(clean).not.toBeNull();
-      for (const secret of forbidden) {
-        expect(clean!.url).not.toContain(secret);
-      }
-      expect(clean!.url).toContain('REDACTED_NESTED_URL');
     }
   });
 
@@ -1770,46 +1574,6 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
         { includeBookmarks: true },
       );
       expect(safariWithoutSince.map((i) => i.url)).toEqual(['https://safari-undated.example.test/x']);
-
-      // 5. Differential-parity URL sanitizer test for password-only Basic Auth and WHATWG single/mixed-slash special schemes
-      const pw = 'SuperSecretPat99';
-      const userPass = ['alice', ':', pw, '@'].join('');
-      const passOnly = [':', pw, '@'].join('');
-      const vectors: ReadonlyArray<string> = [
-        `${passOnly}dev.azure.com/org/proj`,
-        `${passOnly}redis.internal:6379`,
-        `http:/${userPass}example.test/p?token=tok_secret`,
-        `https:/${userPass}example.test/p?token=tok_secret`,
-        `https:\\/${userPass}example.test/p`,
-        `https:/\\${userPass}example.test/p`,
-        `https:\\${userPass}example.test/p`,
-        `https:\\\\${passOnly}example.test/p`,
-        `https:${userPass}example.test/p`,
-        `http:${passOnly}example.test/p`,
-        `ftp:/${userPass}ftp.example.test/file`,
-        `ftp:\\/${passOnly}ftp.example.test/file`,
-        `ws:/${userPass}ws.example.test/sock`,
-        `wss:/\\${passOnly}ws.example.test/sock`,
-      ];
-      for (const vec of vectors) {
-        const q = sanitizeBrowserHistoryUrl(`https://outer.example.test/go?next=${encodeURIComponent(vec)}`);
-        expect(q).not.toBeNull();
-        expect(q!.url).not.toContain(pw);
-        expect(q!.url).not.toContain('tok_secret');
-
-        const p = sanitizeBrowserHistoryUrl(`https://outer.example.test/go/${encodeURIComponent(vec)}/done`);
-        expect(p).not.toBeNull();
-        expect(p!.url).not.toContain(pw);
-        expect(p!.url).not.toContain('tok_secret');
-
-        expect(sanitizeBrowserHistoryTitle(vec, 'outer.example.test')).not.toContain(pw);
-        expect(sanitizeBrowserHistoryTitle(`Opened (${vec}) now`, 'outer.example.test')).not.toContain(pw);
-      }
-      expect(sanitizeBrowserHistoryUrl(`https://outer.example.test/go/https:/${userPass}evil.test/p`)!.url).not.toContain(pw);
-      expect(sanitizeBrowserHistoryUrl(`https://outer.example.test/go/${passOnly}dev.azure.com/org`)!.url).not.toContain(pw);
-      expect(sanitizeBrowserHistoryTitle('Contact alice@example.com — https: enabled', 'example.com')).toBe(
-        'Contact alice@example.com — https: enabled',
-      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

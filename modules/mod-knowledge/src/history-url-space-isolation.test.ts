@@ -7,19 +7,11 @@ import {
   createKnowledgeModule,
   KnowledgeGraphStore,
   readBrowserProfileEntries,
-  sanitizeHistoryTitle,
-  sanitizeHistoryUrl,
 } from './index.ts';
 import { isUntrustedKnowledgeSpace } from './turn-injection.ts';
 
 describe('mod-knowledge URL/title history scrubbing and untrusted bare-space isolation', () => {
   test('H-5: all 6 browser readers take sign-in and tracking data out of links and titles and keep the rest', () => {
-    const page = 'https://app.example.test/#/projects/42?tab=open';
-    expect(sanitizeHistoryUrl(page)).toEqual({ url: page, domain: 'app.example.test' });
-    expect(sanitizeHistoryUrl('chrome://settings')).toBeNull();
-    expect(sanitizeHistoryTitle('  ', 'app.example.test')).toBe('app.example.test');
-    expect(sanitizeHistoryTitle('https://app.example.test/a?b=1&utm_source=mail', 'app.example.test')).toBe('https://app.example.test/a?b=1');
-
     const dir = mkdtempSync(join(tmpdir(), 'gv-know-h5-'));
     const db = new Database(':memory:');
     try {

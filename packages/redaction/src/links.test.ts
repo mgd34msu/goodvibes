@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { dropLinkTracking, redactLink, redactLinksInText } from './index.ts';
+import { dropLinkTracking, redactLink, redactLinksInText, sanitizeHistoryTitle, sanitizeHistoryUrl } from './index.ts';
 
 const wrapNested = (leaf: string, hops: number): string => {
   let cur = leaf;
@@ -73,6 +73,8 @@ describe('links for a model, a log or an event', () => {
       ['https://idp.example.com/login?returnTo=%2Fapp%23code%3Da1b2c3d4e5f6a7b8', ['a1b2c3d4e5f6a7b8']],
       ['https://idp.example.com/login?next=%2Fapp%2Fpage%3Bjsessionid%3DSECRET_3%3Fok%3D1', ['SECRET_3']],
       ['https://idp.example.com/login?next=app%3Bjsessionid%3DSECRET_6', ['SECRET_6']],
+      ['https://idp.example.com/login?returnTo=%23access_token%3DSECRET_H', ['SECRET_H']],
+      ['https://idp.example.com/login?next=%3Fcode%3DSECRET_Q%26ok%3D1', ['SECRET_Q']],
       ['https://idp.example.com/login?next=%252Foauth%252Fcallback%253Fcode%253DSECRET_7%2526view%253Dhome', ['SECRET_7']],
       ['https://idp.example.com/login?next=%2Foauth%2Fcallback%3Fcode%3DSECRET_8%26note%3D100%', ['SECRET_8']],
       ['https://example.test/search?q=Bearer%20synth_bearer_secret_12345', ['synth_bearer_secret_12345']],
@@ -157,6 +159,15 @@ describe('links for a model, a log or an event', () => {
     expect(redactLink(`https://outer.example.test/go/${passOnly}dev.azure.com/org`)).not.toContain(pw);
   });
 
+  test('browser history: the site of a link, the form browsers store it in, and titles that are links', () => {
+    expect(sanitizeHistoryUrl('https://alice:secret@Docs.example.com/guide?token=abc&page=2&utm_source=mail#top'))
+      .toEqual({ url: 'https://docs.example.com/guide?page=2#top', domain: 'docs.example.com' });
+    expect(sanitizeHistoryUrl('https://example.org')).toEqual({ url: 'https://example.org/', domain: 'example.org' });
+    for (const url of ['chrome://settings', 'file:///etc/passwd', 'not a link']) expect(sanitizeHistoryUrl(url)).toBeNull();
+    expect(sanitizeHistoryTitle('  ', 'app.example.test')).toBe('app.example.test');
+    expect(sanitizeHistoryTitle('https://app.example.test/a?b=1&utm_source=mail', 'app.example.test')).toBe('https://app.example.test/a?b=1');
+  });
+
   test('redactLinksInText keeps ordinary titles and cleans the links in them', () => {
     for (const text of [
       'Top #10 keyboards',
@@ -176,6 +187,9 @@ describe('links for a model, a log or an event', () => {
       [['see //', 'admin', ':', 'synth_pw', '@internal.example.test/dash'].join(''), 'see //internal.example.test/dash'],
       ['cb localhost:3000/callback?code=SYNTH_CODE&state=SYNTH_STATE#part', 'cb localhost:3000/callback#part'],
       ['intranet/auth?code=SYNTH_CODE&sid=SYNTH_SID', 'intranet/auth'],
+      ['Redirect intranet/auth?code=SYNTH_CODE&sid=SYNTH_SID', 'Redirect intranet/auth'],
+      ['Open https://app.example.test/cb?name=John Doe&code=SYNTH_CODE#part', 'Open https://app.example.test/cb?name=John%20Doe#part'],
+      [['ftp://', 'admin', ':', 'synth_pw', '@files.example.test/dir?sig=SYNTH_SIG#part'].join(''), 'ftp://files.example.test/dir#part'],
       [['admin', ':', 'synth_pw', '@[::1]:8080/cb?code=SYNTH_CODE#access_token=xyz'].join(''), '[::1]:8080/cb'],
     ];
     for (const [text, clean] of cases) expect(redactLinksInText(text)).toBe(clean);

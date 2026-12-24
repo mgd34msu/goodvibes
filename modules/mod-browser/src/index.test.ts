@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import type { ModuleContext } from '@goodvibes/contracts';
 import { ExposureTracker } from '@goodvibes/policy';
-import { sanitizeBrowserHistoryUrl } from './history-readers.ts';
 import { assertSafeBrowserUrl, BrowserController, createBrowserModule } from './index.ts';
 
 describe('mod-browser', () => {
@@ -58,14 +57,6 @@ describe('mod-browser', () => {
     await expect(rpcs.get('browser.launch')!(undefined)).rejects.toThrow(/non-owner/i);
     await expect(rpcs.get('browser.history.profiles')!(undefined)).rejects.toThrow(/non-owner/i);
     await expect(rpcs.get('browser.list')!(undefined)).rejects.toThrow(/non-owner/i);
-
-    // Bare query/hash redirect scrubbing parity in history-readers
-    const cleanedHash = sanitizeBrowserHistoryUrl('https://idp.example.com/login?returnTo=%23access_token%3DSECRET_H');
-    expect(cleanedHash).not.toBeNull();
-    expect(cleanedHash!.url).not.toContain('SECRET_H');
-    const cleanedQuery = sanitizeBrowserHistoryUrl('https://idp.example.com/login?next=%3Fcode%3DSECRET_Q%26ok%3D1');
-    expect(cleanedQuery).not.toBeNull();
-    expect(cleanedQuery!.url).not.toContain('SECRET_Q');
 
     await mod.dispose?.();
   });

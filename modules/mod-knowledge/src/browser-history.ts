@@ -15,7 +15,7 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
-import { dropLinkTracking, redactLink, redactLinksInText, redactLocalText } from '@goodvibes/redaction';
+import { sanitizeHistoryTitle, sanitizeHistoryUrl } from '@goodvibes/redaction';
 
 /**
  * Local browser history & bookmark discovery and safe read-only ingestion
@@ -44,28 +44,6 @@ export interface BrowserHistoryEntry {
   readonly lastVisitAt: number;
   readonly source: 'history' | 'bookmark';
   readonly browser: string;
-}
-
-/** An address from the browser as a model may see it, without tracking and sign-in data, and the site it belongs to. */
-export function sanitizeHistoryUrl(
-  rawUrl: string,
-  extraSecrets?: readonly string[],
-): { readonly url: string; readonly domain: string } | null {
-  if (!URL.canParse(rawUrl.trim())) return null;
-  // The form browsers store in their history: a page that is also a bookmark is found to be the same one
-  const page = new URL(rawUrl.trim());
-  const url = redactLink(page.href, extraSecrets);
-  return url === null ? null : { url, domain: page.hostname };
-}
-
-/** A page without a title is stored by browsers with its address for one, so titles are cleaned like links. */
-export function sanitizeHistoryTitle(
-  rawTitle: string | null | undefined,
-  fallbackDomain: string,
-  extraSecrets?: readonly string[],
-): string {
-  const title = rawTitle?.trim() ?? '';
-  return redactLinksInText(/\s/.test(title) ? title : dropLinkTracking(title), extraSecrets) || redactLocalText(fallbackDomain, extraSecrets);
 }
 
 function chromeTimestampToUnixMs(webkitMicros: number): number {

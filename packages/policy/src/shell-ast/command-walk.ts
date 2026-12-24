@@ -1,3 +1,4 @@
+import { accessSync, constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
 import {
@@ -209,18 +210,39 @@ export function walkShellCommand(
     }
   };
 
+  /** Whether a `cd` just walked surely worked: it names a folder that is there, and nothing before it in this command could have taken it away. */
+  const didEnterExistingFolder = (node: ShellNode, before: WalkState, after: WalkState): boolean => {
+    const command = node.kind === 'pipeline' && !node.negated && node.commands.length === 1 ? node.commands[0]! : node;
+    if (command.kind !== 'command' || command.words[0]?.raw !== 'cd' || command.words.length > 2 || command.assignments.length > 0) return false;
+    if (before.cwdOpaque || after.cwdOpaque || before.functions.has('cd') || before.aliases.has('cd')) return false;
+    if (programs.some((p) => p.program === 'rm' || p.program === 'rmdir' || p.program === 'mv')) return false;
+    try {
+      accessSync(`${after.cwd}/.`, constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  /** Walks one chain and tells whether the folder is still certain after it. */
   const walkAndOrChain = (
     chain: readonly { readonly node: ShellNode; readonly operator?: '&&' | '||' | ';' | '&' | '\n' | undefined }[],
     state: WalkState,
     depth: number,
     pipedStdin = false,
-  ): void => {
+  ): boolean => {
     const chainBefore = cloneWalkState(state);
+    let entered: WalkState | undefined;
     let chainMutated = false;
     for (let i = 0; i < chain.length; i += 1) {
       const item = chain[i]!;
       const prevOp = i > 0 ? chain[i - 1]!.operator : undefined;
-      if (prevOp === '||') {
+      if (prevOp === '||' && i === 1 && entered) {
+        // `cd app || exit 1`: the right side doesn't run, it is only looked at.
+        const skipped = cloneWalkState(state);
+        walkNode(item.node, skipped, depth, pipedStdin);
+        mergeFilesystemWrites(state, skipped);
+      } else if (prevOp === '||') {
         // Right side of `||` runs only when the preceding pipeline fails: any prior `cd` or function
         // definition/unset in the preceding `&&` prefix (including nested `{ ... }`/`g()`/`eval`) may have been skipped!
         flushPendingConditionalFns(state);
@@ -244,11 +266,14 @@ export function walkShellCommand(
         if (prevOp === '&&') {
           recordPendingConditionalFns(before, state, state);
         }
-        if (didStateChange(before, state)) {
+        if (i === 0 && didEnterExistingFolder(item.node, before, state)) {
+          entered = cloneWalkState(state);
+        } else if (didStateChange(before, state)) {
           chainMutated = true;
         }
       }
     }
+    return entered !== undefined && !didStateChange(entered, state);
   };
 
   const emitRedirectOnlyProgram = (redirects: readonly ShellRedirect[], state: WalkState): void => {
@@ -301,13 +326,13 @@ export function walkShellCommand(
             continue;
           }
           const before = cloneWalkState(state);
-          walkAndOrChain(chain, state, depth, pipedStdin);
+          const isFolderCertain = walkAndOrChain(chain, state, depth, pipedStdin);
           // Across `;` or `\n`, an earlier `cd` may have failed (`cd /nonexistent; ./evil`) or been
           // skipped by `&&`/`||` (`false && cd /usr/bin; ./evil`), so any cwd/stack mutation leaves
           // subsequent statements with an opaque `cwd` (and any conditional function change taints `opaqueFunctions`).
           if (idx < node.items.length && (terminator === ';' || terminator === '\n')) {
             flushPendingConditionalFns(state);
-            if (didStateChange(before, state)) {
+            if (!isFolderCertain && didStateChange(before, state)) {
               markOpaqueControlFlow(state);
               if (chain.length > 1) {
                 taintChangedFunctions(before, state, state);

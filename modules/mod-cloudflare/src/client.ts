@@ -23,9 +23,11 @@ import {
   assertValidTunnelIngressHostname,
   assertValidWorkerName,
   cleanString,
+  normalizeHostname,
 } from './hostnames.ts';
 import {
   CloudflareControlPlaneError,
+  type CloudflareAccessAppChanges,
   type CloudflareAccessAppInput,
   type CloudflareAccessAppRecord,
   type CloudflareAccessPolicyInput,
@@ -36,6 +38,7 @@ import {
   type CloudflareDnsRecord,
   type CloudflareFetchLike,
   type CloudflareKvNamespaceRecord,
+  type CloudflareOtherSettings,
   type CloudflarePermissionGroupRecord,
   type CloudflareQueueRecord,
   type CloudflareR2BucketRecord,
@@ -85,6 +88,134 @@ function redactAccessPolicyResult<T>(value: T, secrets: readonly string[]): T {
     return node;
   };
   return walk(value) as T;
+}
+
+/** Fields Cloudflare fills in by itself and doesn't take back. */
+const READ_ONLY_FIELDS: ReadonlySet<string> = new Set([
+  'id', 'uid', 'aud', 'account_id', 'created_at', 'updated_at', 'reusable', 'app_count',
+]);
+const TUNNEL_CONFIG_FIELDS: ReadonlySet<string> = new Set(['ingress', 'warp-routing']);
+const ACCESS_POLICY_FIELDS: ReadonlySet<string> = new Set([
+  ...READ_ONLY_FIELDS, 'name', 'decision', 'precedence', 'include', 'exclude', 'require', 'session_duration',
+]);
+const ACCESS_APP_FIELDS: ReadonlySet<string> = new Set([
+  ...READ_ONLY_FIELDS, 'name', 'domain', 'session_duration', 'allowed_idps', 'auto_redirect_to_identity', 'policies',
+]);
+
+/** Everything in `raw` that GoodVibes has no field of its own for, to be sent back unchanged with the next update. */
+function otherSettingsOf(raw: object | undefined | null, known: ReadonlySet<string>): { otherSettings?: CloudflareOtherSettings } {
+  const entries = Object.entries(raw ?? {}).filter(([key, value]) => !known.has(key) && value !== null && value !== undefined);
+  return entries.length > 0 ? { otherSettings: Object.fromEntries(entries) } : {};
+}
+
+interface RawAccessPolicy {
+  readonly id?: string;
+  readonly name?: string;
+  readonly decision?: CloudflareAccessPolicyRecord['decision'];
+  readonly precedence?: number;
+  readonly include?: CloudflareAccessPolicyRecord['include'];
+  readonly exclude?: CloudflareAccessPolicyRecord['exclude'];
+  readonly require?: CloudflareAccessPolicyRecord['require'];
+  readonly session_duration?: string;
+}
+
+interface RawAccessApp {
+  readonly id?: string;
+  readonly name?: string;
+  readonly domain?: string;
+  readonly aud?: string;
+  readonly type?: string;
+  readonly session_duration?: string;
+  readonly allowed_idps?: unknown;
+  readonly auto_redirect_to_identity?: unknown;
+  readonly policies?: unknown;
+  readonly self_hosted_domains?: unknown;
+  readonly destinations?: unknown;
+}
+
+interface RawTunnelConfig {
+  readonly ingress?: CloudflareTunnelIngressRule[];
+  readonly 'warp-routing'?: { readonly enabled?: boolean };
+}
+
+function toAccessPolicyRecord(
+  p: RawAccessPolicy,
+  fallback?: { readonly id?: string; readonly input?: CloudflareAccessPolicyInput },
+): CloudflareAccessPolicyRecord {
+  return {
+    id: String(p.id ?? fallback?.id ?? ''),
+    name: String(p.name ?? fallback?.input?.name ?? ''),
+    decision: p.decision ?? fallback?.input?.decision ?? 'allow',
+    ...(typeof p.precedence === 'number' ? { precedence: p.precedence } : {}),
+    include: Array.isArray(p.include) ? p.include : (fallback?.input?.include ?? []),
+    ...(Array.isArray(p.exclude) ? { exclude: p.exclude } : {}),
+    ...(Array.isArray(p.require) ? { require: p.require } : {}),
+    ...(typeof p.session_duration === 'string' ? { sessionDuration: p.session_duration } : {}),
+  };
+}
+
+function accessPolicyBody(input: CloudflareAccessPolicyInput): Record<string, unknown> {
+  return {
+    ...input.otherSettings,
+    name: input.name,
+    decision: input.decision,
+    ...(input.precedence !== undefined ? { precedence: input.precedence } : {}),
+    include: input.include,
+    ...(input.exclude ? { exclude: input.exclude } : {}),
+    ...(input.require ? { require: input.require } : {}),
+    ...(input.sessionDuration ? { session_duration: input.sessionDuration } : {}),
+  };
+}
+
+/** An app that moves to another address: its own address in the lists Cloudflare keeps beside `domain` moves with it. */
+function movedAppAddresses(app: RawAccessApp, domain: string): Record<string, unknown> {
+  const isOld = (value: unknown): boolean =>
+    typeof value === 'string' && normalizeHostname(value) === normalizeHostname(app.domain);
+  return {
+    ...(Array.isArray(app.self_hosted_domains)
+      ? { self_hosted_domains: app.self_hosted_domains.map((entry: unknown) => (isOld(entry) ? domain : entry)) }
+      : {}),
+    ...(Array.isArray(app.destinations)
+      ? {
+          destinations: app.destinations.map((entry: unknown) =>
+            entry && typeof entry === 'object' && isOld((entry as { uri?: unknown }).uri) ? { ...entry, uri: domain } : entry),
+        }
+      : {}),
+  };
+}
+
+/** The policies an app shares with other apps, as references. Its own policies have an address of their own and stay. */
+function sharedPolicyLinks(policies: unknown): Record<string, unknown> {
+  const links = (Array.isArray(policies) ? policies : [])
+    .filter((p: unknown): p is { id: string; precedence?: unknown } =>
+      Boolean(p) && typeof p === 'object' && (p as { reusable?: unknown }).reusable === true && typeof (p as { id?: unknown }).id === 'string')
+    .map((p) => ({ id: p.id, ...(typeof p.precedence === 'number' ? { precedence: p.precedence } : {}) }));
+  return links.length > 0 ? { policies: links } : {};
+}
+
+/**
+ * The rules of a tunnel with one hostname (and path) pointed at a service. A rule that is there keeps its place and its
+ * other settings. cloudflared takes the first rule that fits, so a new one goes before the first that would take its requests.
+ */
+export function withTunnelIngressRule(
+  ingress: readonly CloudflareTunnelIngressRule[],
+  rule: CloudflareTunnelIngressRule & { readonly hostname: string },
+): CloudflareTunnelIngressRule[] {
+  const at = ingress.findIndex(
+    (r) => normalizeHostname(r.hostname) === rule.hostname && (r.path || undefined) === rule.path,
+  );
+  if (at >= 0) return ingress.map((r, i) => (i === at ? { ...r, ...rule } : r));
+  const takesItsRequests = (r: CloudflareTunnelIngressRule): boolean => {
+    const host = normalizeHostname(r.hostname);
+    if (host === rule.hostname) return !r.path;
+    return !host || (host.startsWith('*.') && rule.hostname.endsWith(host.slice(1)));
+  };
+  const before = ingress.findIndex(takesItsRequests);
+  const rules = before >= 0
+    ? [...ingress.slice(0, before), rule, ...ingress.slice(before)]
+    : [...ingress, rule];
+  const last = rules.at(-1);
+  return last && !last.hostname && !last.path ? rules : [...rules, { service: 'http_status:404' }];
 }
 
 /**
@@ -742,7 +873,7 @@ export class CloudflareApiClient {
   async getTunnelConfiguration(accountId: string, tunnelId: string): Promise<CloudflareTunnelConfig> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const tunId = assertCloudflareSlug(tunnelId, 'tunnelId');
-    const r = await this.request<{ config?: { ingress?: CloudflareTunnelIngressRule[]; 'warp-routing'?: { enabled?: boolean } } }>(
+    const r = await this.request<{ config?: RawTunnelConfig | null }>(
       `/accounts/${accId}/cfd_tunnel/${tunId}/configurations`,
     );
     const ingress = Array.isArray(r.config?.ingress) ? r.config.ingress : [];
@@ -751,6 +882,75 @@ export class CloudflareApiClient {
       ingress,
       ...(warp && typeof warp.enabled === 'boolean' ? { warpRouting: { enabled: warp.enabled } } : {}),
     };
+  }
+
+  /** The whole configuration of a tunnel, unmasked: only for changing it and sending it back, never to show or log. */
+  async readTunnelConfiguration(accountId: string, tunnelId: string): Promise<CloudflareTunnelConfig> {
+    const accId = assertCloudflareSlug(accountId, 'accountId');
+    const tunId = assertCloudflareSlug(tunnelId, 'tunnelId');
+    const r = await this.request<{ config?: RawTunnelConfig | null }>(
+      `/accounts/${accId}/cfd_tunnel/${tunId}/configurations`,
+      { preserveSecretsInResult: true },
+    );
+    const warp = r.config?.['warp-routing'];
+    return {
+      ingress: Array.isArray(r.config?.ingress) ? r.config.ingress : [],
+      ...(warp && typeof warp.enabled === 'boolean' ? { warpRouting: { enabled: warp.enabled } } : {}),
+      ...otherSettingsOf(r.config, TUNNEL_CONFIG_FIELDS),
+    };
+  }
+
+  private async putTunnelConfiguration(
+    accId: string,
+    tunId: string,
+    config: CloudflareTunnelConfig,
+  ): Promise<CloudflareTunnelConfig> {
+    const r = await this.request<{ config?: RawTunnelConfig | null }>(
+      `/accounts/${accId}/cfd_tunnel/${tunId}/configurations`,
+      {
+        method: 'PUT',
+        body: {
+          config: {
+            ...config.otherSettings,
+            ingress: config.ingress,
+            ...(config.warpRouting ? { 'warp-routing': { enabled: config.warpRouting.enabled } } : {}),
+          },
+        },
+      },
+    );
+    const warp = r.config?.['warp-routing'] ?? config.warpRouting;
+    return {
+      ingress: Array.isArray(r.config?.ingress)
+        ? r.config.ingress
+        : redactValue(config.ingress, 'local', { secretValues: this.secretList() }) as readonly CloudflareTunnelIngressRule[],
+      ...(warp && typeof warp.enabled === 'boolean' ? { warpRouting: { enabled: warp.enabled } } : {}),
+    };
+  }
+
+  /** Points one hostname of a tunnel at a service. Every other rule and setting goes back to Cloudflare as it came. */
+  async setTunnelIngressRule(
+    accountId: string,
+    tunnelId: string,
+    rule: CloudflareTunnelIngressRule & { readonly hostname: string },
+  ): Promise<CloudflareTunnelConfig> {
+    const accId = assertCloudflareSlug(accountId, 'accountId');
+    const tunId = assertCloudflareSlug(tunnelId, 'tunnelId');
+    const hostname = assertValidTunnelIngressHostname(rule.hostname, 'tunnel ingress hostname');
+    const path = cleanString(rule.path);
+    const service = await validateTunnelIngressServiceResolved(rule.service, {
+      dnsLookupFn: this.dnsLookupFn,
+      extraSecrets: this.secretList(),
+    });
+    const current = await this.readTunnelConfiguration(accId, tunId);
+    return this.putTunnelConfiguration(accId, tunId, {
+      ...current,
+      ingress: withTunnelIngressRule(current.ingress, {
+        hostname,
+        ...(path ? { path } : {}),
+        service,
+        ...(rule.originRequest !== undefined ? { originRequest: rule.originRequest } : {}),
+      }),
+    });
   }
 
   async updateTunnelConfiguration(
@@ -805,21 +1005,7 @@ export class CloudflareApiClient {
         ...(rule.originRequest !== undefined ? { originRequest: rule.originRequest } : {}),
       });
     }
-    const body = {
-      config: {
-        ingress: normalizedIngress,
-        ...(config.warpRouting ? { 'warp-routing': { enabled: config.warpRouting.enabled } } : {}),
-      },
-    };
-    const r = await this.request<{ config?: { ingress?: CloudflareTunnelIngressRule[]; 'warp-routing'?: { enabled?: boolean } } }>(
-      `/accounts/${accId}/cfd_tunnel/${tunId}/configurations`,
-      { method: 'PUT', body },
-    );
-    const warp = r.config?.['warp-routing'] ?? config.warpRouting;
-    return {
-      ingress: Array.isArray(r.config?.ingress) ? r.config.ingress : normalizedIngress,
-      ...(warp && typeof warp.enabled === 'boolean' ? { warpRouting: { enabled: warp.enabled } } : {}),
-    };
+    return this.putTunnelConfiguration(accId, tunId, { ...config, ingress: normalizedIngress });
   }
 
   /** Fetch the remotely-managed tunnel connector token (kept unredacted ONLY for vault storage; errors are strictly redacted). */
@@ -1044,6 +1230,65 @@ export class CloudflareApiClient {
     return this.parseAccessAppRecord(app, { id: aId });
   }
 
+  private async readRawAccessApplication(accId: string, aId: string): Promise<RawAccessApp> {
+    const app = await this.request<RawAccessApp>(`/accounts/${accId}/access/apps/${aId}`, { preserveSecretsInResult: true });
+    if (!app.type) {
+      throw new CloudflareControlPlaneError(
+        'Cloudflare did not return the whole Access application, so it was left as it is',
+        'CLOUDFLARE_MALFORMED_RESPONSE',
+        502,
+      );
+    }
+    return app;
+  }
+
+  /** An Access app with all of its settings, unmasked: only for changing it and sending it back, never to show or log. */
+  async readAccessApplication(accountId: string, appId: string): Promise<CloudflareAccessAppRecord> {
+    const accId = assertCloudflareSlug(accountId, 'accountId');
+    const aId = assertCloudflareSlug(appId, 'appId');
+    const app = await this.readRawAccessApplication(accId, aId);
+    const { otherSettings } = otherSettingsOf(app, ACCESS_APP_FIELDS);
+    return {
+      ...this.parseAccessAppRecord(app, { id: aId }),
+      otherSettings: { ...otherSettings, ...sharedPolicyLinks(app.policies) },
+    };
+  }
+
+  /** Changes what `changes` names and sends every other setting of the app back as it came. */
+  async changeAccessApplication(
+    accountId: string,
+    appId: string,
+    changes: CloudflareAccessAppChanges,
+  ): Promise<CloudflareAccessAppRecord> {
+    const accId = assertCloudflareSlug(accountId, 'accountId');
+    const aId = assertCloudflareSlug(appId, 'appId');
+    const name = changes.name !== undefined ? cleanString(changes.name) : undefined;
+    if (name !== undefined && (!name || name.length > 128)) {
+      throw new CloudflareControlPlaneError('Invalid Access application name', 'CLOUDFLARE_ACCESS_APP_INVALID', 400);
+    }
+    const domain = changes.domain !== undefined ? assertValidHostname(changes.domain, 'Access application domain') : undefined;
+    const app = await this.readRawAccessApplication(accId, aId);
+    const updated = await this.request<RawAccessApp>(`/accounts/${accId}/access/apps/${aId}`, {
+      method: 'PUT',
+      body: {
+        ...Object.fromEntries(Object.entries(app).filter(([key, value]) =>
+          !READ_ONLY_FIELDS.has(key) && key !== 'policies' && value !== null && value !== undefined)),
+        ...sharedPolicyLinks(app.policies),
+        ...(name !== undefined ? { name } : {}),
+        ...(domain !== undefined ? { domain, ...movedAppAddresses(app, domain) } : {}),
+        ...(changes.type ? { type: changes.type } : {}),
+        ...(changes.sessionDuration ? { session_duration: changes.sessionDuration } : {}),
+        ...(changes.allowedIdps ? { allowed_idps: changes.allowedIdps } : {}),
+        ...(changes.autoRedirectToIdentity !== undefined ? { auto_redirect_to_identity: changes.autoRedirectToIdentity } : {}),
+      },
+    });
+    return this.parseAccessAppRecord(updated, {
+      id: aId,
+      ...(name !== undefined ? { name } : {}),
+      ...(domain !== undefined ? { domain } : {}),
+    });
+  }
+
   async createAccessApplication(accountId: string, input: CloudflareAccessAppInput): Promise<CloudflareAccessAppRecord> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const domain = assertValidHostname(input.domain, 'Access application domain');
@@ -1103,9 +1348,10 @@ export class CloudflareApiClient {
       {
         method: 'PUT',
         body: {
+          ...input.otherSettings,
           name,
           domain,
-          type: input.type ?? 'self_hosted',
+          type: input.type ?? input.otherSettings?.['type'] ?? 'self_hosted',
           session_duration: input.sessionDuration ?? '24h',
           ...(input.allowedIdps ? { allowed_idps: input.allowedIdps } : {}),
           ...(input.autoRedirectToIdentity !== undefined ? { auto_redirect_to_identity: input.autoRedirectToIdentity } : {}),
@@ -1124,16 +1370,12 @@ export class CloudflareApiClient {
   async listAccessPolicies(accountId: string, appId: string): Promise<CloudflareAccessPolicyRecord[]> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const aId = assertCloudflareSlug(appId, 'appId');
-    const rawRows = await this.requestPaginated<{
-      id?: string;
-      name?: string;
-      decision?: CloudflareAccessPolicyRecord['decision'];
-      precedence?: number;
-      include?: CloudflareAccessPolicyRecord['include'];
-      exclude?: CloudflareAccessPolicyRecord['exclude'];
-      require?: CloudflareAccessPolicyRecord['require'];
-      session_duration?: string;
-    }>(
+    const rows = redactAccessPolicyResult(await this.readRawAccessPolicies(accId, aId), this.secretList());
+    return rows.map((p) => toAccessPolicyRecord(p));
+  }
+
+  private async readRawAccessPolicies(accId: string, aId: string): Promise<RawAccessPolicy[]> {
+    return this.requestPaginated<RawAccessPolicy>(
       `/accounts/${accId}/access/apps/${aId}/policies`,
       { preserveSecretsInResult: true },
       {
@@ -1141,17 +1383,34 @@ export class CloudflareApiClient {
         perPage: 100,
       },
     );
-    const rows = redactAccessPolicyResult(rawRows, this.secretList());
-    return rows.map((p) => ({
-      id: String(p.id ?? ''),
-      name: String(p.name ?? ''),
-      decision: p.decision ?? 'allow',
-      ...(typeof p.precedence === 'number' ? { precedence: p.precedence } : {}),
-      include: Array.isArray(p.include) ? p.include : [],
-      ...(Array.isArray(p.exclude) ? { exclude: p.exclude } : {}),
-      ...(Array.isArray(p.require) ? { require: p.require } : {}),
-      ...(typeof p.session_duration === 'string' ? { sessionDuration: p.session_duration } : {}),
-    }));
+  }
+
+  /** The policies of an app with all of their settings, unmasked: only for changing them and sending them back, never to show or log. */
+  async readAccessPolicies(accountId: string, appId: string): Promise<CloudflareAccessPolicyRecord[]> {
+    const rows = await this.readRawAccessPolicies(
+      assertCloudflareSlug(accountId, 'accountId'),
+      assertCloudflareSlug(appId, 'appId'),
+    );
+    return rows.map((p) => ({ ...toAccessPolicyRecord(p), ...otherSettingsOf(p, ACCESS_POLICY_FIELDS) }));
+  }
+
+  /** One policy with all of its settings, unmasked: only for changing it and sending it back, never to show or log. */
+  async readAccessPolicy(accountId: string, appId: string, policyId: string): Promise<CloudflareAccessPolicyRecord> {
+    const accId = assertCloudflareSlug(accountId, 'accountId');
+    const aId = assertCloudflareSlug(appId, 'appId');
+    const polId = assertCloudflareSlug(policyId, 'policyId');
+    const p = await this.request<RawAccessPolicy>(
+      `/accounts/${accId}/access/apps/${aId}/policies/${polId}`,
+      { preserveSecretsInResult: true },
+    );
+    if (!p.name || !p.decision || !Array.isArray(p.include)) {
+      throw new CloudflareControlPlaneError(
+        'Cloudflare did not return the whole Access policy, so it was left as it is',
+        'CLOUDFLARE_MALFORMED_RESPONSE',
+        502,
+      );
+    }
+    return { ...toAccessPolicyRecord(p, { id: polId }), ...otherSettingsOf(p, ACCESS_POLICY_FIELDS) };
   }
 
   async createAccessPolicy(
@@ -1161,41 +1420,15 @@ export class CloudflareApiClient {
   ): Promise<CloudflareAccessPolicyRecord> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const aId = assertCloudflareSlug(appId, 'appId');
-    const rawP = await this.request<{
-      id?: string;
-      name?: string;
-      decision?: CloudflareAccessPolicyRecord['decision'];
-      precedence?: number;
-      include?: CloudflareAccessPolicyRecord['include'];
-      exclude?: CloudflareAccessPolicyRecord['exclude'];
-      require?: CloudflareAccessPolicyRecord['require'];
-      session_duration?: string;
-    }>(`/accounts/${accId}/access/apps/${aId}/policies`, {
+    const rawP = await this.request<RawAccessPolicy>(`/accounts/${accId}/access/apps/${aId}/policies`, {
       method: 'POST',
       preserveSecretsInResult: true,
-      body: {
-        name: input.name,
-        decision: input.decision,
-        ...(input.precedence !== undefined ? { precedence: input.precedence } : {}),
-        include: input.include,
-        ...(input.exclude ? { exclude: input.exclude } : {}),
-        ...(input.require ? { require: input.require } : {}),
-        ...(input.sessionDuration ? { session_duration: input.sessionDuration } : {}),
-      },
+      body: accessPolicyBody(input),
     });
-    const p = redactAccessPolicyResult(rawP, this.secretList());
-    return {
-      id: String(p.id ?? ''),
-      name: String(p.name ?? input.name),
-      decision: p.decision ?? input.decision,
-      ...(typeof p.precedence === 'number' ? { precedence: p.precedence } : {}),
-      include: Array.isArray(p.include) ? p.include : input.include,
-      ...(Array.isArray(p.exclude) ? { exclude: p.exclude } : {}),
-      ...(Array.isArray(p.require) ? { require: p.require } : {}),
-      ...(typeof p.session_duration === 'string' ? { sessionDuration: p.session_duration } : {}),
-    };
+    return toAccessPolicyRecord(redactAccessPolicyResult(rawP, this.secretList()), { input });
   }
 
+  /** Replaces the whole policy: `input` needs the `otherSettings` that were read with it, or they are gone. */
   async updateAccessPolicy(
     accountId: string,
     appId: string,
@@ -1205,39 +1438,12 @@ export class CloudflareApiClient {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const aId = assertCloudflareSlug(appId, 'appId');
     const polId = assertCloudflareSlug(policyId, 'policyId');
-    const rawP = await this.request<{
-      id?: string;
-      name?: string;
-      decision?: CloudflareAccessPolicyRecord['decision'];
-      precedence?: number;
-      include?: CloudflareAccessPolicyRecord['include'];
-      exclude?: CloudflareAccessPolicyRecord['exclude'];
-      require?: CloudflareAccessPolicyRecord['require'];
-      session_duration?: string;
-    }>(`/accounts/${accId}/access/apps/${aId}/policies/${polId}`, {
+    const rawP = await this.request<RawAccessPolicy>(`/accounts/${accId}/access/apps/${aId}/policies/${polId}`, {
       method: 'PUT',
       preserveSecretsInResult: true,
-      body: {
-        name: input.name,
-        decision: input.decision,
-        ...(input.precedence !== undefined ? { precedence: input.precedence } : {}),
-        include: input.include,
-        ...(input.exclude ? { exclude: input.exclude } : {}),
-        ...(input.require ? { require: input.require } : {}),
-        ...(input.sessionDuration ? { session_duration: input.sessionDuration } : {}),
-      },
+      body: accessPolicyBody(input),
     });
-    const p = redactAccessPolicyResult(rawP, this.secretList());
-    return {
-      id: String(p.id ?? polId),
-      name: String(p.name ?? input.name),
-      decision: p.decision ?? input.decision,
-      ...(typeof p.precedence === 'number' ? { precedence: p.precedence } : {}),
-      include: Array.isArray(p.include) ? p.include : input.include,
-      ...(Array.isArray(p.exclude) ? { exclude: p.exclude } : {}),
-      ...(Array.isArray(p.require) ? { require: p.require } : {}),
-      ...(typeof p.session_duration === 'string' ? { sessionDuration: p.session_duration } : {}),
-    };
+    return toAccessPolicyRecord(redactAccessPolicyResult(rawP, this.secretList()), { id: polId, input });
   }
 
   async deleteAccessPolicy(accountId: string, appId: string, policyId: string): Promise<void> {

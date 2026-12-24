@@ -7,11 +7,13 @@ import { assertValidDnsRecordName, normalizeHostname } from './hostnames.ts';
 import { CloudflareControlPlaneManager, type CloudflareManagerOptions } from './manager.ts';
 import {
   CloudflareControlPlaneError,
+  type CloudflareAccessPolicyChanges,
   type CloudflareAccessPolicyInput,
   type CloudflareDnsRecord,
   type CloudflareFetchLike,
   type CloudflareSecretStorePort,
   type CloudflareTunnelConfig,
+  type CloudflareTunnelIngressRule,
   type CloudflareTunnelRecord,
   type CloudflareValidateInput,
   type CloudflareWorkerRecord,
@@ -101,7 +103,17 @@ export class CloudflareService {
     config: CloudflareTunnelConfig,
   ): Promise<CloudflareTunnelConfig> {
     const client = await this.getApiClient({ accountId });
-    return client.updateTunnelConfiguration(accountId, tunnelId, config);
+    const current = await client.readTunnelConfiguration(accountId, tunnelId);
+    return client.updateTunnelConfiguration(accountId, tunnelId, { ...current, ...config });
+  }
+
+  async setTunnelIngressRule(
+    accountId: string,
+    tunnelId: string,
+    rule: CloudflareTunnelIngressRule & { readonly hostname: string },
+  ): Promise<CloudflareTunnelConfig> {
+    const client = await this.getApiClient({ accountId });
+    return client.setTunnelIngressRule(accountId, tunnelId, rule);
   }
 
   async listDnsRecords(zoneId: string): Promise<CloudflareDnsRecord[]> {
@@ -508,20 +520,25 @@ export function createCloudflareModule(
       ctx.registerRpc({
         method: 'cloudflare.tunnels.config.update',
         riskClass: 'admin',
-        description: 'Update Cloudflare Tunnel remote ingress configuration',
+        description: 'Point one hostname of a Cloudflare Tunnel at a service (rule), or replace its whole list of ingress rules (ingress)',
         inputSchema: z
           .object({
             accountId: z.string().min(1),
             tunnelId: z.string().min(1),
-            ingress: z.array(TunnelIngressRuleSchema).min(1),
+            rule: TunnelIngressRuleSchema.extend({ hostname: z.string().min(1) }).optional(),
+            ingress: z.array(TunnelIngressRuleSchema).min(1).optional(),
             warpRouting: z.object({ enabled: z.boolean() }).strict().optional(),
           })
-          .strict(),
+          .strict()
+          .refine((p) => (p.rule !== undefined) !== (p.ingress !== undefined), 'Give either rule or ingress')
+          .refine((p) => p.rule === undefined || p.warpRouting === undefined, 'warpRouting goes with ingress, not with rule'),
         handler: async (p) =>
-          getService().updateTunnelConfiguration(p.accountId, p.tunnelId, {
-            ingress: p.ingress,
-            ...(p.warpRouting ? { warpRouting: p.warpRouting } : {}),
-          }),
+          p.rule
+            ? getService().setTunnelIngressRule(p.accountId, p.tunnelId, p.rule)
+            : getService().updateTunnelConfiguration(p.accountId, p.tunnelId, {
+                ingress: p.ingress ?? [],
+                ...(p.warpRouting ? { warpRouting: p.warpRouting } : {}),
+              }),
       });
 
       // DNS & Workers RPCs
@@ -611,13 +628,13 @@ export function createCloudflareModule(
       ctx.registerRpc({
         method: 'cloudflare.access.apps.update',
         riskClass: 'admin',
-        description: 'Update a Cloudflare Access application',
+        description: 'Change the given settings of a Cloudflare Access application and leave the others as they are',
         inputSchema: z
           .object({
             accountId: z.string().min(1),
             appId: z.string().min(1),
-            name: z.string().trim().min(1).max(128),
-            domain: z.string().min(1),
+            name: z.string().trim().min(1).max(128).optional(),
+            domain: z.string().min(1).optional(),
             type: z.enum(['self_hosted', 'saas', 'ssh', 'vnc', 'app_launcher']).optional(),
             sessionDuration: z.string().min(1).optional(),
           })
@@ -676,18 +693,18 @@ export function createCloudflareModule(
       ctx.registerRpc({
         method: 'cloudflare.access.policies.update',
         riskClass: 'admin',
-        description: 'Update a Cloudflare Access policy',
+        description: 'Change the given settings of a Cloudflare Access policy and leave the others as they are',
         inputSchema: z
           .object({
             accountId: z.string().min(1),
             appId: z.string().min(1),
             policyId: z.string().min(1),
-            policy: AccessPolicyInputSchema,
+            policy: AccessPolicyInputSchema.partial().extend({ allowedEmail: z.string().trim().min(3).optional() }),
           })
           .strict(),
         handler: async (p) => {
           const mgr = await getService().manager.createAccessManager({ accountId: p.accountId });
-          return mgr.updatePolicy(p.accountId, p.appId, p.policyId, p.policy as CloudflareAccessPolicyInput);
+          return mgr.updatePolicy(p.accountId, p.appId, p.policyId, p.policy as CloudflareAccessPolicyChanges);
         },
       });
 

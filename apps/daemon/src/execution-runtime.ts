@@ -116,7 +116,12 @@ export interface DaemonExecutionRuntime {
   readonly restoreTurnCheckpoints: (input: {
     readonly sessionId: string;
     readonly firstRemovedTurnId: string;
-  }) => Promise<{ readonly workspaceRestored: boolean; readonly safetyCheckpoints: readonly CheckpointRecord[] }>;
+  }) => Promise<{
+    readonly workspaceRestored: boolean;
+    readonly safetyCheckpoints: readonly CheckpointRecord[];
+    /** What the restore left alone because it is, or belongs to, another repository inside the project. */
+    readonly leftAlone?: readonly string[] | undefined;
+  }>;
   readonly cleanupSessionResources: (
     sessionId: string,
     existingBeforeDelete: SessionRecord | undefined,
@@ -492,6 +497,7 @@ export function createDaemonExecutionRuntime(
           return {
             workspaceRestored: true,
             safetyCheckpoints: restored.safetyCheckpoints,
+            leftAlone: restored.leftAlone,
           };
         }
       }
@@ -511,6 +517,7 @@ export function createDaemonExecutionRuntime(
     return {
       workspaceRestored: true,
       safetyCheckpoints: restoreRes.safetyCheckpoint ? [restoreRes.safetyCheckpoint] : [],
+      leftAlone: restoreRes.leftAlone,
     };
   };
 

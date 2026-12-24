@@ -618,12 +618,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         expectedRemovedCount = removedSlice.length;
       }
       let workspaceRestored = false;
+      let leftAlone: readonly string[] = [];
       let safetyCheckpointsToRecord: readonly import('@goodvibes/contracts').CheckpointRecord[] = [];
       if (p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId) {
         const restored = await daemon.execution?.restoreTurnCheckpoints({ sessionId: p.sessionId, firstRemovedTurnId });
         if (restored) {
           workspaceRestored = restored.workspaceRestored;
           safetyCheckpointsToRecord = restored.safetyCheckpoints;
+          leftAlone = restored.leftAlone ?? [];
         }
       }
       if (live.daemonStopped || sink.isClosed()) {
@@ -647,7 +649,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       pendingContextEdits.delete(p.sessionId);
       await daemon.execution?.onSessionRewind(p.sessionId);
       await evictCachedDriver(p.sessionId, true);
-      return { ok: true, removedMessages: removed, workspaceRestored };
+      return {
+        ok: true,
+        removedMessages: removed,
+        workspaceRestored,
+        ...(leftAlone.length > 0 ? { leftAlone } : {}),
+      };
     }),
   });
 
@@ -1409,6 +1416,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             restoredCommitSha: r.result.restoredCommitSha,
           })),
           safetyCheckpoints: multiRes.safetyCheckpoints,
+          leftAlone: multiRes.leftAlone,
         };
       } else {
         let result: Awaited<ReturnType<typeof restoreHiddenCheckpoint>>;

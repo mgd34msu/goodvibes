@@ -37,9 +37,11 @@ import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/them
 import { copyToClipboard } from './tui-helpers.ts';
 import {
   formatCheckpointLine,
+  formatLeftAlone,
   formatMultiRepoCheckpointList,
   formatUndoSummary,
   runTreeSlashCommand,
+  type RollbackAnswer,
 } from './tree-and-checkpoints.ts';
 
 export type SlashCommandCategory = 'session' | 'model' | 'permissions' | 'fleet' | 'workspace' | 'modules' | 'system';
@@ -470,6 +472,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           workspaceRestored?: boolean;
           restoredGroupId?: string;
           restoredRepos?: readonly string[];
+          leftAlone?: readonly string[];
         }>('session.rewind', {
           sessionId: ctx.sessionId,
           upToMessageId: anchor.id,
@@ -511,8 +514,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (lastUserIdx < 0) { ctx.write('No prior user prompt to retry.\n'); return; }
         const replacement = args.join(' ').trim();
         const prompt = replacement || msgs[lastUserIdx]!.content;
+        let rewound: RollbackAnswer | undefined;
         if (lastUserIdx > 0) {
-          await ctx.client.call('session.rewind', {
+          rewound = await ctx.client.call<RollbackAnswer>('session.rewind', {
             sessionId: ctx.sessionId,
             upToMessageId: msgs[lastUserIdx - 1]!.id,
             restoreWorkspace: !ctx.sshActive,
@@ -520,7 +524,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.client.loadSessionDetail(ctx.sessionId);
         }
         await ctx.client.call('turn.send', { sessionId: ctx.sessionId, content: prompt });
-        ctx.write(replacement ? 'Retrying with modified prompt...\n' : 'Retrying last prompt...\n');
+        ctx.write(`${replacement ? 'Retrying with modified prompt...\n' : 'Retrying last prompt...\n'}${formatLeftAlone(rewound)}`);
       },
     }),
     defineCommand({
@@ -1249,8 +1253,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
           const target = cps.find((c) => c.id === args[1] || c.commitSha.startsWith(args[1]!));
           if (!target) { ctx.write(`Checkpoint not found: ${sanitizeDisplayText(args[1])}\n`); return; }
-          await ctx.client.call('git.checkpoint.restore', { cwd: target.repoPath ?? resolveSessionCwd(), checkpoint: target });
-          ctx.write(`Restored checkpoint:${formatCheckpointLine(target)}\n`);
+          const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? resolveSessionCwd(), checkpoint: target });
+          ctx.write(`Restored checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
           return;
         }
         const cp = await ctx.client.call<CheckpointRecord>('git.checkpoint.create', {
@@ -1285,8 +1289,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ? st.projects.find((p) => p.id === activeSess.projectId)
           : undefined;
         const restoreCwd = target.repoPath ?? activeSess?.worktreePath ?? activeProj?.path ?? ctx.cwd;
-        await ctx.client.call('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target });
-        ctx.write(`Restored workspace to checkpoint:${formatCheckpointLine(target)}\n`);
+        const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target });
+        ctx.write(`Restored workspace to checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
       },
     }),
     defineCommand({

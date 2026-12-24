@@ -1,6 +1,6 @@
 import { Suspense, lazy, useState } from 'react';
 import { ArrowRightLeft, GitBranch, History, Layers, Link2, MessageSquare, Plus, Trash2, Users } from 'lucide-react';
-import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { describeLeftAlone, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -77,7 +77,7 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
 
   const disabled = !client || busy;
 
-  const runRpc = async (label: string, fn: () => Promise<unknown>, okMsg?: string): Promise<unknown> => {
+  const runRpc = async <T = unknown>(label: string, fn: () => Promise<T>, okMsg?: string | ((res: T) => string)): Promise<unknown> => {
     if (!client || busy) return undefined;
     const req = hostGuard.capture();
     setBusy(true);
@@ -86,7 +86,7 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
       if (!hostGuard.isCurrent(req)) return undefined;
       setResultTitle(label);
       setResultJson(previewJson(res));
-      if (okMsg) onNotify(okMsg, 'success');
+      if (okMsg) onNotify(typeof okMsg === 'string' ? okMsg : okMsg(res), 'success');
       return res;
     } catch (err) {
       if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {
@@ -206,11 +206,11 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
                 disabled={disabled || !activeSessionId || !checkpointId.trim()}
                 onClick={() => void runRpc(
                   'session.restoreCheckpoint',
-                  () => callWithStepUp('session.restoreCheckpoint', {
+                  () => callWithStepUp<{ leftAlone?: readonly string[] }>('session.restoreCheckpoint', {
                     sessionId: activeSessionId!,
                     checkpointId: checkpointId.trim(),
                   }),
-                  'Restored session checkpoint',
+                  (res) => ['Restored session checkpoint', describeLeftAlone(res?.leftAlone)].filter(Boolean).join('. '),
                 )}
               >
                 <History size={12} /> Restore Checkpoint

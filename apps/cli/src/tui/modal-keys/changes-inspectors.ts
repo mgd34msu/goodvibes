@@ -1,4 +1,5 @@
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
+import { formatLeftAlone, type RollbackAnswer } from '../../tree-and-checkpoints.ts';
 import { stripAllAnsi } from '../ansi-sanitize.ts';
 import { parseEditorCommand } from '../composer.ts';
 import {
@@ -728,9 +729,10 @@ export function handleInspectorModalKey(
           ? st.projects.find((p) => p.id === activeSess.projectId)
           : undefined;
         const restoreCwd = target.repoPath ?? activeSess?.worktreePath ?? activeProj?.path ?? tui.cwd;
-        void tui.client.call('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target })
-          .then(() => {
-            if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(`Restored checkpoint ${target.id}`);
+        void tui.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target })
+          .then((res) => {
+            if (tui.closed || tui.hostGen !== hostGen) return;
+            actions.setTransientStatus([`Restored checkpoint ${target.id}`, formatLeftAlone(res).trim()].filter(Boolean).join('. '));
           })
           .catch((err) => {
             if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(`Restore failed: ${err instanceof Error ? err.message : String(err)}`);

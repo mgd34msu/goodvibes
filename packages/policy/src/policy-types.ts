@@ -47,6 +47,8 @@ export interface PolicyRequest {
   readonly autonomyLevel?: AutonomyLevel | undefined;
   /** What the user asked for in this conversation; read only when the decision model decides alone. */
   readonly conversation?: (() => RequestContext) | undefined;
+  /** The user typed this command: how it names what it deletes is up to them. */
+  readonly typedByUser?: boolean | undefined;
   /** Why a fixed rule noticed this action; told to the decision model at High instead of asking the user. */
   readonly ruleConcern?: string | undefined;
   readonly battery?: PolicyBatteryKind | undefined;
@@ -76,6 +78,8 @@ export type PolicyDecision =
       readonly isolateNetwork?: boolean | undefined;
       /** Medium or High ran this like Max, because no decision model is set (`unconfigured`) or the set one failed. */
       readonly modelUnavailableReason?: string | undefined;
+      /** Full paths it deletes. */
+      readonly deletes?: readonly string[] | undefined;
     }
   | {
       readonly action: 'deny';
@@ -97,6 +101,8 @@ export type PolicyDecision =
       readonly isolateNetwork?: boolean | undefined;
       readonly networkIsolatedByExposure?: boolean | undefined;
       readonly detectedDestinations?: readonly string[] | undefined;
+      /** Full paths it deletes. */
+      readonly deletes?: readonly string[] | undefined;
     };
 
 /** Pluggable semantic Jev decision model port (used only when mode === 'jev-decides'). */

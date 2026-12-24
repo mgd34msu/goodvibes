@@ -337,6 +337,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
               mode: curMode,
               command: rawCmd,
               sandboxed: false,
+              typedByUser: true,
               rawInput: { command: rawCmd },
             });
             if (dec.action === 'deny') {

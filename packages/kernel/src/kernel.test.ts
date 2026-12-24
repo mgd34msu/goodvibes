@@ -456,11 +456,9 @@ describe('@goodvibes/kernel event-sourced engine', () => {
       const proj1 = engine1.upsertProject({ path: dir, name: 'f8-1' });
       const sess1 = engine1.createSession({ projectId: proj1.id, title: 'F8 Case 1' });
       const controller1 = new AbortController();
-      let approvalRequested1 = false;
+      const approvalRequested1 = Promise.withResolvers<void>();
       const unsub1 = sink1.subscribe((env) => {
-        if (env.event.type === 'approval.requested') {
-          approvalRequested1 = true;
-        }
+        if (env.event.type === 'approval.requested') approvalRequested1.resolve();
       });
       const gatePromise1 = engine1.gateToolAction({
         sessionId: sess1.id,
@@ -473,9 +471,8 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         command: 'echo hi',
         signal: controller1.signal,
       });
-      await Promise.resolve();
+      await approvalRequested1.promise;
       unsub1();
-      expect(approvalRequested1).toBe(true);
       sink1.close();
       expect(() => controller1.abort()).not.toThrow();
       const res1 = await gatePromise1;
@@ -529,7 +526,9 @@ describe('@goodvibes/kernel event-sourced engine', () => {
       const sess3 = engine3.createSession({ projectId: proj3.id, title: 'F8 Case 3' });
       const controller3 = new AbortController();
       const resolvedStatuses: string[] = [];
+      const approvalRequested3 = Promise.withResolvers<void>();
       const unsub3 = sink3.subscribe((env) => {
+        if (env.event.type === 'approval.requested') approvalRequested3.resolve();
         if (env.event.type === 'approval.resolved') {
           resolvedStatuses.push(env.event.approval.status);
         }
@@ -545,7 +544,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         command: 'echo hi',
         signal: controller3.signal,
       });
-      await Promise.resolve();
+      await approvalRequested3.promise;
       controller3.abort();
       const res3 = await gatePromise3;
       unsub3();

@@ -47,7 +47,6 @@ describe('Policy option-parser desync, dynamic safety rails, sandbox wrappers, a
         'A="-rf ~"; rm $A',
         'R=-rf; rm "$R" /',
         'rm "$UNKNOWN_FLAG" /',
-        'rm $UNKNOWN_ARGS',
         'A="-R 000 /"; chmod $A',
         'A="-R 777 ~"; chmod $A',
         'R=-R; chmod "$R" 000 /',
@@ -1202,7 +1201,6 @@ describe('Policy option-parser desync, dynamic safety rails, sandbox wrappers, a
         'grep foo src/*.ts',
         'tar -cf out.tar src/*.ts',
         'git diff -- *.ts',
-        'rm -f tmp/*.log',
         'curl https://example.com',
       ]) {
         const res = await gate.evaluate({

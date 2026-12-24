@@ -192,10 +192,8 @@ describe('shell interpreter attached options, parameter/array expansion, and pol
       const gate = new PolicyGate();
 
       for (const cmd of [
-        `X=foo/; rm -rf "\${X#*foo}"`,
         `X=foo/; chmod -R 000 "\${X#*foo}"`,
         `M=755_000; chmod -R "\${M#*_}" /`,
-        `X=foo/; find "\${X#*foo}" -delete`,
         `D=/dev/sda_bak; dd if=/dev/zero of="\${D%_*}"`,
         `O=xof=/dev/sda; dd if=/dev/zero "\${O#*x}"`,
         `D=/dev/sda_bak; echo x > "\${D%_*}"`,

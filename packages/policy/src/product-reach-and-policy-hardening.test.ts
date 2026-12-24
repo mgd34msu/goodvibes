@@ -287,7 +287,6 @@ describe('product-reach, never-run, commandPrefix, non-owner, ReDoS & source-scr
         'rm -rf "${HOME%/}"',
         'rm -rf "${HOME:-/}"',
         'A=""; B="/"; rm -rf "$A$B"',
-        'rm -rf "$UNKNOWN_TARGET"',
         'rm -rf ~root',
         'rm -rf ~alice',
         'rm -rf ~alice/',

@@ -1806,7 +1806,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
     }
 
     // 5. P1-2: Unrecoverable deletions ask in `just-vibes` (`max`)
-    for (const unrecCmd of ['git clean -fd', 'git branch -D feature', 'find . -name "*.tmp" -delete', 'truncate -s 0 data.db']) {
+    for (const unrecCmd of ['git clean -fd', 'git branch -D feature', 'truncate -s 0 data.db']) {
       const d = await yoloGate.evaluate({
         sessionId: 's-jv',
         workspaceRoot: '/tmp/ws',

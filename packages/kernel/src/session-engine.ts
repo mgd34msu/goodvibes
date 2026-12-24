@@ -65,6 +65,12 @@ const MAX_REQUEST_CHARS = 4_000;
 
 const UNSAFE_REMEMBERED_PATH_CHARS_RE = /[*?\[$`\0\r\n]/;
 
+/** What a call does, with the full path of what it deletes where the words leave it out. */
+function withDeletedPaths(words: string, paths: readonly string[] | undefined): string {
+  const missing = (paths ?? []).filter((path) => !words.includes(path));
+  return missing.length > 0 ? `${words} (deletes ${missing.join(', ')})` : words;
+}
+
 function escapesRelativePath(rel: string): boolean {
   return rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel);
 }
@@ -347,6 +353,9 @@ export class SessionEngine {
       readonly rawCommand?: string | undefined;
       readonly toolCwd?: string | undefined;
       readonly startedAt: number;
+      /** The call as last shown, and the full paths it deletes. */
+      readonly shown?: ToolActivitySummary | undefined;
+      readonly deletes?: readonly string[] | undefined;
     }
   >();
   private readonly turnsWithExecutedTools = new Set<string>();
@@ -1260,6 +1269,8 @@ export class SessionEngine {
       ...(prev?.rawCommand !== undefined ? { rawCommand: prev.rawCommand } : {}),
       ...(prev?.toolCwd !== undefined ? { toolCwd: prev.toolCwd } : {}),
       startedAt: tool.startedAt ?? prev?.startedAt ?? Date.now(),
+      shown: tool,
+      ...(prev?.deletes !== undefined ? { deletes: prev.deletes } : {}),
     });
     if (this.activeToolMeta.size > 1_000) {
       const oldest = this.activeToolMeta.keys().next().value;
@@ -1268,7 +1279,7 @@ export class SessionEngine {
     const extraSecrets = this.secretValuesProvider?.();
     const safeTool: ToolActivitySummary = {
       ...tool,
-      label: redactLocalText(tool.label, extraSecrets),
+      label: redactLocalText(withDeletedPaths(tool.label, prev?.deletes), extraSecrets),
       ...(tool.detail !== undefined ? { detail: redactLocalText(tool.detail, extraSecrets) } : {}),
       ...(tool.error !== undefined ? { error: redactLocalText(tool.error, extraSecrets) } : {}),
     };
@@ -1730,6 +1741,7 @@ export class SessionEngine {
         ...(rawCmd !== undefined ? { rawCommand: rawCmd } : prev?.rawCommand !== undefined ? { rawCommand: prev.rawCommand } : {}),
         ...(rawCwd !== undefined ? { toolCwd: rawCwd } : prev?.toolCwd !== undefined ? { toolCwd: prev.toolCwd } : {}),
         startedAt: prev?.startedAt ?? Date.now(),
+        ...(prev?.shown !== undefined ? { shown: prev.shown } : {}),
       });
       if (this.activeToolMeta.size > 1_000) {
         const oldest = this.activeToolMeta.keys().next().value;
@@ -1890,6 +1902,11 @@ export class SessionEngine {
       });
     }
     if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason, ...hookExtras };
+    const meta = this.activeToolMeta.get(metaKey);
+    if (decision.deletes && meta) {
+      this.activeToolMeta.set(metaKey, { ...meta, deletes: decision.deletes });
+      if (meta.shown) this.emitToolCall(input.sessionId, input.turnId, meta.shown);
+    }
     if (hookRequestedAsk) {
       const mergedReason = decision.action === 'allow'
         ? (hookAskReason ?? 'Pre-tool hook requested owner confirmation')
@@ -1942,7 +1959,7 @@ export class SessionEngine {
       callId: input.callId,
       toolName: input.toolName,
       riskClass: input.riskClass,
-      summary: redactLocalText(effectiveSummary, extraSecrets),
+      summary: redactLocalText(withDeletedPaths(effectiveSummary, decision.deletes), extraSecrets),
       ...(effectiveCommand ? { detail: redactLocalText(effectiveCommand, extraSecrets) } : {}),
       ...(isNetworkIsolatedCommand ? { networkIsolated: true } : {}),
       ...(isNetworkIsolationUnavailable ? { networkIsolationUnavailable: true } : {}),

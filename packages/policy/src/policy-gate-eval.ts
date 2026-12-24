@@ -43,6 +43,7 @@ import {
   type PolicyRequest,
   type RememberedRule,
 } from './policy-types.ts';
+import { findDeletions, type Deletions } from './deletion-paths.ts';
 import {
   detectUnrecoverableDeletion,
   detectUnrecoverableFileOps,
@@ -539,6 +540,25 @@ function runsLikeMax(modelUnavailableReason: string): PolicyDecision {
 }
 
 export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: PolicyRequest): Promise<PolicyDecision> {
+  const deletions = findRequestedDeletions(rawReq);
+  const decision = await decide(ctx, rawReq, deletions);
+  // `ssh.*` tools run on another machine: a path worked out on this one would be wrong.
+  return decision.action !== 'deny' && deletions.paths.length > 0 && !rawReq.toolName.startsWith('ssh.')
+    ? { ...decision, deletes: deletions.paths }
+    : decision;
+}
+
+function findRequestedDeletions(req: PolicyRequest): Deletions {
+  const { dirs } = resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput);
+  return findDeletions({
+    commands: [...(req.command ? [req.command] : []), ...extractCommandCandidatesFromRawInput(req.rawInput, req.command)],
+    inlineCode: extractInlineCodeForTool(req.toolName, req.rawInput),
+    rawInput: req.rawInput,
+    cwd: dirs.at(-1) ?? req.workspaceRoot,
+  });
+}
+
+async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletions: Deletions): Promise<PolicyDecision> {
   // Enforce OS-native ManagedPolicy ceilings BEFORE any mode-based fast-paths (e.g. YOLO or Just-Vibes).
   const effectiveMode = applyManagedPolicyToPermissionMode(rawReq.mode, ctx.managedPolicy);
   const req: PolicyRequest = effectiveMode !== rawReq.mode ? { ...rawReq, mode: effectiveMode } : rawReq;
@@ -618,6 +638,12 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
     };
   }
 
+  // A deletion that doesn't name the actual path goes back to the agent at every level. Root and home are left to the list below.
+  const unnamedDeletion: PolicyDecision | undefined = deletions.refused !== undefined && req.typedByUser !== true
+    ? { action: 'deny', reason: deletions.refused, decidedBy: 'rule' }
+    : undefined;
+  if (unnamedDeletion && !deletions.rootOrHome) return unnamedDeletion;
+
   // 0d. Owner & built-in NEVER-RUN hard-deny rail: enforced unconditionally EVEN IN YOLO MODE.
   // Inspect BOTH `req.command`, all command-bearing fields in `req.rawInput` (`command`, `cmd`, `script`, `commands`),
   // AND inline code fields (`python_ptc.code`, `repl.expression`) across BOTH `req.workspaceRoot` AND every
@@ -673,6 +699,8 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
       }
     }
   }
+
+  if (unnamedDeletion) return unnamedDeletion;
 
   // 0b. Explicit remembered & policy-pack DENY rules MUST run BEFORE Step 0e (`reachesProductPastGate` -> `ask`)
   //     so an explicit `deny` rule is never downgraded into a user-approvable `ask` (unless yolo).

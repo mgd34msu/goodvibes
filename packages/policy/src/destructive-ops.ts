@@ -66,7 +66,7 @@ const CATASTROPHIC_RM_TARGETS = new Set([
   '${HOME}/**',
 ]);
 
-function isCatastrophicRmTargetPath(rawTarget: string, cwd: string, homeDir: string): boolean {
+export function isCatastrophicRmTargetPath(rawTarget: string, cwd: string, homeDir: string): boolean {
   const cleaned = rawTarget.trim().replace(/^["']|["']$/g, '');
   if (!cleaned) return false;
   if (CATASTROPHIC_RM_TARGETS.has(cleaned)) return true;
@@ -284,20 +284,36 @@ function targetIsCatastrophicOrUnresolvableDynamic(
   cwd: string,
   homeDir: string,
   assignedMap: ReadonlyMap<string, readonly string[]>,
+  deletes = true,
 ): boolean {
   if (isCatastrophicRmTargetPath(rawTarget, cwd, homeDir)) return true;
   const exp = expandShellAssignedVars(rawTarget, assignedMap, homeDir, cwd);
   if (exp.values.some((cand) => isCatastrophicRmTargetPath(cand, cwd, homeDir))) {
     return true;
   }
-  if (built) {
-    if (exp.truncated || exp.hasOpaqueAssignedVar || exp.hasUnresolvedVar || exp.hasUnsupportedExpansion) return true;
-    if (exp.values.some((cand) => cand.includes('$') || cand.includes('`'))) {
-      return true;
-    }
+  if (!built) return false;
+  if (exp.truncated) return true;
+  if (deletes) {
+    // A value nobody knows yet is not root or home by itself, but `"$DIR/"` and `"$DIR"/*` are root when it is empty.
+    return exp.values.some((cand) => {
+      const whenEmpty = withoutUnknownValues(cand);
+      return whenEmpty === undefined || isCatastrophicRmTargetPath(whenEmpty, cwd, homeDir);
+    });
   }
-  return false;
+  return exp.hasOpaqueAssignedVar || exp.hasUnresolvedVar || exp.hasUnsupportedExpansion
+    || exp.values.some((cand) => cand.includes('$') || cand.includes('`'));
 }
+
+/** A word with everything that is only known while the command runs left out, or undefined when that can't be told apart. */
+function withoutUnknownValues(word: string): string | undefined {
+  const rest = word
+    .replace(/\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`[^`]*`/g, '')
+    .replace(/\$\{[^{}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*#?$!-]/g, '');
+  return /[$`]/.test(rest) ? undefined : rest;
+}
+
+/** Only `.`, `..` and wildcards: in a folder that isn't known, this can be everything in root or home. */
+const WHOLE_FOLDER_RE = /^(?:(?:\.{1,2}|\.?\*+)(?:\/+|$))+$/;
 
 interface ExpandedArgToken {
   readonly value: string;
@@ -451,7 +467,6 @@ export function hasCatastrophicRmInPrograms(
     if (expanded.truncated) return true;
     for (const combo of expanded.combos) {
       let hasRecursive = false;
-      let hasUnresolvedSplittablePreDash = false;
       const unresolvedPreDashArgIndices: number[] = [];
       let afterDoubleDash = false;
       const targets: Array<{ readonly value: string; readonly built: boolean; readonly argIdx: number }> = [];
@@ -466,7 +481,6 @@ export function hasCatastrophicRmInPrograms(
           hasRecursive = true;
         }
         if (!afterDoubleDash && item.unresolved) {
-          if (item.canSplit) hasUnresolvedSplittablePreDash = true;
           unresolvedPreDashArgIndices.push(item.argIdx);
           if (tok.startsWith('-') && tok.length > 1) {
             hasRecursive = true;
@@ -485,7 +499,6 @@ export function hasCatastrophicRmInPrograms(
         }
         targets.push({ value: tok, built, argIdx: item.argIdx });
       }
-      if (hasUnresolvedSplittablePreDash) return true;
       if (!hasRecursive && unresolvedPreDashArgIndices.length > 0) {
         if (unresolvedPreDashArgIndices.length >= 2) {
           hasRecursive = true;
@@ -517,8 +530,8 @@ export function hasCatastrophicRmInPrograms(
         prog.cwdOpaque === true
         && hasRecursive
         && targets.some((t) => {
-          const cleaned = t.value.trim().replace(/^["']|["']$/g, '');
-          return Boolean(cleaned) && (t.built || !cleaned.startsWith('/') || /[*?[{]|[@+!]\(/.test(cleaned));
+          const cleaned = (withoutUnknownValues(t.value) ?? '*').trim().replace(/^["']|["']$/g, '');
+          return WHOLE_FOLDER_RE.test(cleaned) || /^[{]|^[@+!*?]\(/.test(cleaned);
         })
       ) {
         return true;
@@ -992,7 +1005,7 @@ export function hasCatastrophicSystemOpInPrograms(
         ): string | undefined => {
           if (isRef && posList.length >= 1) {
             if (
-              posList.some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap))
+              posList.some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap, false))
             ) {
               return 'recursively copying arbitrary permissions onto / or home directory with chmod --reference';
             }
@@ -1012,7 +1025,7 @@ export function hasCatastrophicSystemOpInPrograms(
             })();
             if (
               (modeKind || modeIsDynamic)
-              && posList.slice(1).some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap))
+              && posList.slice(1).some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap, false))
             ) {
               return modeKind === 'world-writable'
                 ? 'recursively making / or home directory world-writable with chmod'
@@ -1324,7 +1337,7 @@ export function hasCatastrophicSystemOpInPrograms(
               return 'recursively deleting files under root, home, or a system directory with find -delete / -exec rm';
             }
             const cleaned = sp.value.trim().replace(/^["']|["']$/g, '');
-            if (prog.cwdOpaque === true && cleaned && (sp.built || !cleaned.startsWith('/'))) {
+            if (prog.cwdOpaque === true && WHOLE_FOLDER_RE.test(withoutUnknownValues(cleaned) ?? '.')) {
               return 'recursively deleting files under an opaque working directory with find -delete / -exec rm';
             }
             const spExpanded = expandShellAssignedVars(cleaned, assignedMap, homeDir, cwd);

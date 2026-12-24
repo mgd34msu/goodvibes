@@ -34,6 +34,7 @@ import {
   GIT_READONLY_SAFE_BOOL_LONG_FLAGS,
   GIT_READONLY_SAFE_BOOL_SHORT_CHARS,
 } from './shell-ast/option-flag-specs.ts';
+import { isOnlyWildcards } from './shell-ast/braces-and-globs.ts';
 import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
 import { WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
@@ -571,6 +572,9 @@ function posixGlobMatchesSensitiveSegment(patternSeg: string, targetSeg: string)
 
 function extglobSegmentToConservativeGlobs(seg: string): string[] {
   if (!/[@+!*?]\(/.test(seg)) return [seg];
+  // `@(a|b)` is exactly one of its words, so `*.@(jpg|png)` names those two kinds of file and no key file.
+  const one = /^((?:(?![@+!*?]\().)*)@\(([\w.*?|-]*)\)((?:(?![@+!*?]\().)*)$/.exec(seg);
+  if (one) return one[2]!.split('|').map((word) => `${one[1]!}${word}${one[3]!}`);
   let collapsed = seg;
   for (let pass = 0; pass < 8 && /[@+!*?]\([^()]*\)/.test(collapsed); pass += 1) {
     collapsed = collapsed.replace(/[@+!*?]\([^()]*\)/g, '*');
@@ -588,6 +592,7 @@ function extglobSegmentToConservativeGlobs(seg: string): string[] {
 const SENSITIVE_KEY_EXTENSIONS: readonly string[] = ['pem', 'key', 'p12', 'pfx', 'gvbackup'];
 
 function segmentMatchesSensitiveGlob(seg: string): boolean {
+  if (isOnlyWildcards(seg)) return false;
   for (const globSeg of extglobSegmentToConservativeGlobs(seg)) {
     if (SENSITIVE_GLOB_SINGLE_SEGMENTS.some((target) => posixGlobMatchesSensitiveSegment(globSeg, target))) {
       return true;
@@ -630,7 +635,8 @@ export function pathMatchesSensitivePattern(rawPath: string): boolean {
       for (const run of SENSITIVE_GLOB_SEGMENT_PAIRS) {
         for (let at = 0; at + run.length <= segs.length; at += 1) {
           if (
-            run.every((word, offset) =>
+            !segs.slice(at, at + run.length).every(isOnlyWildcards)
+            && run.every((word, offset) =>
               extglobSegmentToConservativeGlobs(segs[at + offset]!).some((g) => posixGlobMatchesSensitiveSegment(g, word)),
             )
           ) {

@@ -1,6 +1,7 @@
 import { delimiter, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { isOnlyWildcards } from './shell-ast/braces-and-globs.ts';
 import { expandShellBraces, shellGlobMatches } from './shell-ast/tokenizer.ts';
 import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
 
@@ -269,15 +270,18 @@ function globPathCanRunByItself(
   const segments = segmentsOf(targetPath).map((segment) => segment.toLowerCase());
   const name = segments.at(-1);
   if (name === undefined) return false;
-  for (const autoName of NAMES) {
-    if (posixGlobMatchesSegment(name, autoName)) return true;
-  }
-  for (const ending of ENDINGS) {
-    if (posixGlobMatchesSegment(name, `x${ending}`)) return true;
+  if (!isOnlyWildcards(name)) {
+    for (const autoName of NAMES) {
+      if (posixGlobMatchesSegment(name, autoName)) return true;
+    }
+    for (const ending of ENDINGS) {
+      if (posixGlobMatchesSegment(name, `x${ending}`)) return true;
+    }
   }
   const inProject = belowOwnWorktree(segments, ownWorktree);
   for (const run of FOLDERS_LOWER) {
     for (let at = 0; at + run.length <= inProject.length; at += 1) {
+      if (inProject.slice(at, at + run.length).every(isOnlyWildcards)) continue;
       if (run.every((word, offset) => posixGlobMatchesSegment(inProject[at + offset]!, word))) {
         return true;
       }

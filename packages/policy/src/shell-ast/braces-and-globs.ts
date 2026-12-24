@@ -477,6 +477,11 @@ function compilePosixGlobBracket(
   return { regex, nextIndex: closeIdx };
 }
 
+/** A name that is nothing but wildcards (`*`, `**`, `*.*`) stands for whatever is there and asks for no particular file. */
+export function isOnlyWildcards(segment: string): boolean {
+  return /^[*?][*?.]*$/.test(segment);
+}
+
 /**
  * Test whether a POSIX shell glob pattern (`*`, `?`, `[...]`, `[!...]`, `[[:class:]]`) can match `target`.
  * `*`, `?`, and `[...]` do not match `/`. Caps pattern length and fails CLOSED on unparseable/unknown classes.

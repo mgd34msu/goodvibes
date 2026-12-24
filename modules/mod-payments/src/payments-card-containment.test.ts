@@ -438,6 +438,14 @@ describe('mod-payments', () => {
     expect(new CardMaterialStore(secrets).readForFill('pay_1', 'sess-1')?.securityCode).toBeUndefined();
     cardStore.clearSecurityCodeOfNextPurchase('pay_1');
     expect(cardStore.readForFill('pay_1', 'sess-1')?.securityCode).toBeUndefined();
+    // Given again for the stored card alone it is held the same way; without a stored card it isn't taken
+    cardStore.setSecurityCodeOfNextPurchase('pay_1', TEST_CVV);
+    expect(cardStore.summarize('pay_1').hasEphemeralSecurityCode).toBe(true);
+    expect(JSON.stringify([...secrets.map])).not.toContain(TEST_CVV);
+    expect(new CardMaterialStore(secrets).summarize('pay_1').hasEphemeralSecurityCode).toBe(false);
+    cardStore.clearSecurityCodeOfNextPurchase('pay_1');
+    expect(cardStore.summarize('pay_1').hasEphemeralSecurityCode).toBe(false);
+    expect(() => cardStore.setSecurityCodeOfNextPurchase('pay_2', TEST_CVV)).toThrow(/No card number is stored/);
 
     cardStore.setCardMaterial('pay_1', {
       number: TEST_PAN,

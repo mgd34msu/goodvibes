@@ -3,6 +3,7 @@ import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User } fro
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { CardCvvField } from './CardCvvField.tsx';
 import { CardExpiryFields, formatExpiry, isCurrentExpiry, NO_EXPIRY } from './CardExpiryFields.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
@@ -112,7 +113,7 @@ export function PersonalView(props: {
   const [planDestination, setPlanDestination] = useState('');
   const [planNotes, setPlanNotes] = useState('');
   const [checkins, setCheckins] = useState<Array<{ id: string; mood?: string; note: string; createdAt: number }>>([]);
-  const [cards, setCards] = useState<Array<{ id: string; label: string; last4: string; expMonth: number; expYear: number; spendLimitUsd: number }>>([]);
+  const [cards, setCards] = useState<Array<{ id: string; label: string; last4: string; expMonth: number; expYear: number; spendLimitUsd: number; hasStoredCard: boolean; hasEphemeralSecurityCode: boolean }>>([]);
   const [payExpiry, setPayExpiry] = useState(NO_EXPIRY);
   const [cardVaultExpiry, setCardVaultExpiry] = useState(NO_EXPIRY);
   const [cardVaultProfileId, setCardVaultProfileId] = useState('');
@@ -1799,8 +1800,9 @@ export function PersonalView(props: {
                         disabled={!cardVaultProfileId}
                         onClick={() => void runGuardedMutation(
                           (c) => c.call('payments.card.delete', { profileId: cardVaultProfileId }),
-                          () => {
+                          async () => {
                             setCardVaultStatus('Deleted vaulted card material');
+                            await loadTab('payments');
                             onNotify('Deleted vaulted card material', 'info');
                           },
                         )}
@@ -1911,8 +1913,11 @@ export function PersonalView(props: {
                   <input className="gv-input" type="number" min={1} style={{ width: 100 }} value={payCheckAmt} onChange={(e) => setPayCheckAmt(e.target.value)} placeholder="USD" />
                   <span className="gv-muted" style={{ fontSize: 12 }}>Test spend-cap amount</span>
                 </div>
+                {cards.some((c) => c.hasStoredCard) && (
+                  <div className="gv-muted" style={{ fontSize: 12 }}>Most shops ask for the CVV. It is never saved, so enter it here before each purchase. It is kept in memory for the next one, and gone after it or after a restart.</div>
+                )}
                 {cards.map((c) => (
-                  <div key={c.id} className="gv-row-between">
+                  <div key={c.id} className="gv-row-between" style={{ flexWrap: 'wrap' }}>
                     <span>{c.label} · •••• {c.last4} · expires {formatExpiry(c)} <span className="gv-pill">Cap ${c.spendLimitUsd}</span></span>
                     <div className="gv-row">
                       <button
@@ -1989,9 +1994,24 @@ export function PersonalView(props: {
                         <Trash2 size={12} />
                       </button>
                     </div>
+                    {c.hasStoredCard && (
+                      <CardCvvField
+                        cardName={`${c.label} (•••• ${c.last4})`}
+                        held={c.hasEphemeralSecurityCode}
+                        onEnter={(securityCode, done) => void runGuardedMutation(
+                          (reqClient) => reqClient.call('payments.card.setSecurityCode', { profileId: c.id, securityCode }),
+                          async () => {
+                            done();
+                            setCardVaultStatus('');
+                            await loadTab('payments');
+                            onNotify(`CVV held for the next purchase with ${c.label}`, 'success');
+                          },
+                        )}
+                      />
+                    )}
                   </div>
                 ))}
-                {payCheckResult && <div className="gv-pill">{payCheckResult}</div>}
+                {payCheckResult &&<div className="gv-pill">{payCheckResult}</div>}
                 {budgetView && (
                   <div className="gv-card">
                     <div className="gv-row-between">

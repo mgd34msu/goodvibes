@@ -47,6 +47,7 @@ export interface CheckoutBrowserEngine {
       readonly cardField?: boolean | undefined;
       readonly role?: string | undefined;
       readonly inputType?: string | undefined;
+      readonly autocomplete?: string | undefined;
       /** Set when the control is in a frame from another site. */
       readonly frame?: string | undefined;
     }>;
@@ -130,6 +131,8 @@ export interface FillCardResult {
   readonly filled: readonly string[];
   readonly failedField?: string | undefined;
   readonly reason?: string | undefined;
+  /** What still stands in the way of the order although the card was filled in. */
+  readonly note?: string | undefined;
   readonly mayHaveTyped?: boolean | undefined;
 }
 
@@ -273,6 +276,14 @@ export function cardMaterialMayGoInto(fieldName: string, control: CardTargetCont
   return /(?:card|pan|cc[-_]?|cvv|cvc|csc|cid|security|exp|month|year|number|payment)/i.test(combined);
 }
 
+/** Whether a control is the shop's field for the card's security code. */
+function isCvvField(control: CardTargetControlInfo & { readonly autocomplete?: string | undefined }): boolean {
+  if (!cardMaterialMayGoInto('securityCode', control)) return false;
+  if (/\bcc-csc\b/i.test(control.autocomplete ?? '')) return true;
+  const words = splitCamelTokens(`${control.name} ${control.selector}`).replace(/[^a-z0-9]+/g, ' ');
+  return /\b(?:cvv2?|cvc2?|csc|cid|security code|card code|card verification)\b/.test(words);
+}
+
 /**
  * Isolated payment card autofill lifted from v3 `platform/payments/fill-card.ts`.
  * Enforces ALL FOUR hard refusals before touching a single DOM input:
@@ -291,6 +302,8 @@ export async function fillCard(params: {
   readonly sessionId: string;
   readonly pageId: string;
   readonly selectors: CardFieldSelectors;
+  /** The card as the user knows it, for messages: its label and last four digits. */
+  readonly cardName?: string | undefined;
   readonly nowMs?: number | undefined;
   readonly assertStillAuthorized?: (() => string | null) | undefined;
 }): Promise<FillCardResult> {
@@ -367,12 +380,13 @@ export async function fillCard(params: {
       reason: 'Refused card fill: stored card material is missing or incomplete for this profile.',
     };
   }
+  const enterCvv = `The user enters it in the Personal screen, under Payments, in the CVV field at ${params.cardName ? `the card ${params.cardName}` : 'this card'}; it is kept in memory for one purchase. Then fill the card in again.`;
   if (selectors.securityCode && !material.securityCode) {
     return {
       ok: false,
       filled: [],
       failedField: 'securityCode',
-      reason: 'Refused card fill: security code (CVV/CVC) is required but not provided for this checkout. The user types it with the card in the Personal screen, under Payments; it is kept for one purchase.',
+      reason: `Refused card fill: the shop wants the CVV (security code), and none is held for this card. ${enterCvv}`,
     };
   }
 
@@ -416,6 +430,7 @@ export async function fillCard(params: {
     }
   }
   let pinnedUrl = currentUrl;
+  let note: string | undefined;
   let resolvedEntries: Array<{ readonly entry: SecretFillTargetSpec; readonly isMonthInput: boolean }> = entries.map((entry) => ({
     entry,
     isMonthInput: false,
@@ -438,6 +453,9 @@ export async function fillCard(params: {
       };
     }
     pinnedUrl = snap.url;
+    if (!selectors.securityCode && !material.securityCode && snap.controls.some((c) => c.frame === undefined && isCvvField(c))) {
+      note = `This page has a field for the CVV (security code). It was left empty, because none is held for this card. ${enterCvv} Name that field in selectors.securityCode.`;
+    }
     resolvedEntries = [];
     for (const entry of entries) {
       // The card only goes into the shop's own page: a field in a frame from another site is never a target.
@@ -523,7 +541,7 @@ export async function fillCard(params: {
       filled: [],
       mayHaveTyped: false,
       failedField: 'securityCode',
-      reason: 'Refused card fill: security code (CVV/CVC) is no longer available before card injection.',
+      reason: `Refused card fill: the CVV (security code) is no longer held for this card. ${enterCvv}`,
     };
   }
 
@@ -619,6 +637,7 @@ export async function fillCard(params: {
     return {
       ok: res.ok,
       filled: safeFilled,
+      ...(res.ok && note ? { note } : {}),
       ...(!res.ok ? { mayHaveTyped } : {}),
       ...(safeFailedField ? { failedField: safeFailedField } : {}),
       ...(!res.ok

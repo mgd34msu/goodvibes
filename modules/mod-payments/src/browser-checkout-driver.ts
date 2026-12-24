@@ -57,6 +57,7 @@ export class BrowserCheckoutDriver {
     readonly sessionId: string;
     readonly pageId: string;
     readonly selectors: CardFieldSelectors;
+    readonly cardName?: string | undefined;
     readonly assertStillAuthorized?: (() => string | null) | undefined;
   }): Promise<FillCardResult> {
     return fillCard({
@@ -67,6 +68,7 @@ export class BrowserCheckoutDriver {
       sessionId: params.sessionId,
       pageId: params.pageId,
       selectors: params.selectors,
+      ...(params.cardName ? { cardName: params.cardName } : {}),
       ...(params.assertStillAuthorized ? { assertStillAuthorized: params.assertStillAuthorized } : {}),
     });
   }

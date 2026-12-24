@@ -6,7 +6,7 @@
  *   NEVER included in thrown Error messages, and NEVER sent to any LLM or decision model.
  * - Persistent card numbers + holder names live ONLY in the encrypted `CardSecretPort` under `payments.card.<profileId>`.
  * - Security codes (CVV/CVC) are held in memory only: one given for a session's purchase runs out by itself and goes when
- *   that purchase ends, one typed with the card stays until the next order is sent with it. A restart drops both.
+ *   that purchase ends, one typed with or at the card stays until the next order is sent with it. A restart drops both.
  */
 
 export const PAYMENT_CARD_SECRET_PREFIX = 'payments.card.';
@@ -111,7 +111,7 @@ export class CardMaterialStore {
     };
     this.secretStore.set(`payments.card.${safeId}`, JSON.stringify(blob));
     if (securityCode) {
-      this.ephemeralCvv.set(this.ephemeralKey(NEXT_PURCHASE, safeId), { code: securityCode, expiresAt: Infinity });
+      this.setSecurityCodeOfNextPurchase(safeId, securityCode);
     } else {
       this.ephemeralCvv.delete(this.ephemeralKey(NEXT_PURCHASE, safeId));
     }
@@ -145,7 +145,20 @@ export class CardMaterialStore {
     this.ephemeralCvv.delete(this.ephemeralKey(sessionId, safeId));
   }
 
-  /** An order was sent with this card, so the security code typed with it has done its work. */
+  /** Hold the security code of a stored card in memory for the next purchase with it, in place of one held before. */
+  setSecurityCodeOfNextPurchase(profileId: string, rawCode: string): void {
+    const safeId = this.validateProfileId(profileId);
+    const code = rawCode.trim();
+    if (!isValidSecurityCode(code)) {
+      throw new Error('Security code format is invalid');
+    }
+    if (!this.secretStore?.get(`payments.card.${safeId}`)) {
+      throw new Error('No card number is stored for this card yet, so its CVV has no use. Store the card first.');
+    }
+    this.ephemeralCvv.set(this.ephemeralKey(NEXT_PURCHASE, safeId), { code, expiresAt: Infinity });
+  }
+
+  /** An order was sent with this card, so the security code held for it has done its work. */
   clearSecurityCodeOfNextPurchase(profileId: string): void {
     this.clearEphemeralSecurityCode(NEXT_PURCHASE, profileId);
   }
@@ -257,7 +270,7 @@ export class CardMaterialStore {
     return this.secretStore.delete(`payments.card.${safeId}`);
   }
 
-  /** The code given for this session's purchase, or else the one typed with the card. */
+  /** The code given for this session's purchase, or else the one held for the card's next purchase. */
   private heldSecurityCode(profileId: string, sessionId?: string): string | undefined {
     for (const holder of sessionId ? [sessionId, NEXT_PURCHASE] : [NEXT_PURCHASE]) {
       const key = this.ephemeralKey(holder, profileId);

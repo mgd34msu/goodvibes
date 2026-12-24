@@ -811,9 +811,14 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.listProfiles',
         riskClass: 'admin',
-        description: 'List tokenized payment profiles',
+        description: 'List tokenized payment profiles, each with whether its card is stored and whether a CVV is held for its next purchase',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ profiles: getStore().listProfiles() }),
+        handler: async () => ({
+          profiles: getStore().listProfiles().map((profile) => {
+            const { hasStoredCard, hasEphemeralSecurityCode } = cardStore.summarize(profile.id);
+            return { ...profile, hasStoredCard, hasEphemeralSecurityCode };
+          }),
+        }),
       });
       ctx.registerRpc({
         method: 'payments.checkSpendCap',
@@ -1117,9 +1122,9 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.card.setSecurityCode',
         riskClass: 'admin',
-        description: 'Supply an ephemeral in-memory CVV/CVC for an active checkout session (server-verified local/paired transport only)',
+        description: 'Supply an ephemeral in-memory CVV/CVC for an active checkout session, or without a sessionId for the next purchase with a stored card (server-verified local/paired transport only)',
         inputSchema: z.object({
-          sessionId: z.string().trim().min(1),
+          sessionId: z.string().trim().min(1).optional(),
           profileId: z.string().min(1),
           securityCode: z.string().regex(/^\d{3,4}$/),
           ttlMs: z.number().int().positive().optional(),
@@ -1127,10 +1132,14 @@ export function createPaymentsModule(
         handler: async (p) => {
           const transport = options?.resolveEntryTransport?.('payments.card.setSecurityCode') ?? 'remote-unpaired';
           assertAllowedCardEntryTransport(transport);
-          const sessionId = assertOwnerSession('payments.card.setSecurityCode', p.sessionId)!;
-          assertVerifiedSession('payments.card.setSecurityCode', sessionId, false);
+          const sessionId = assertOwnerSession('payments.card.setSecurityCode', p.sessionId);
+          if (sessionId !== undefined) assertVerifiedSession('payments.card.setSecurityCode', sessionId, false);
           const profile = getStore().listProfiles().find((pr) => pr.id === p.profileId);
           if (!profile) throw new Error(`Unknown payment profile: ${p.profileId}`);
+          if (sessionId === undefined) {
+            cardStore.setSecurityCodeOfNextPurchase(p.profileId, p.securityCode);
+            return { ok: true, profileId: p.profileId };
+          }
           cardStore.setEphemeralSecurityCode(sessionId, p.profileId, p.securityCode, p.ttlMs);
           return { ok: true, profileId: p.profileId, sessionId };
         },
@@ -1574,7 +1583,8 @@ export function createPaymentsModule(
         if (!win || !decision || !decision.active || decision.sessionId !== p.sessionId) {
           throw new Error(`Purchase window "${p.windowId}" is not actively approved for session "${p.sessionId}".`);
         }
-        if (!getStore().getProfile(win.profileId)) {
+        const card = getStore().getProfile(win.profileId);
+        if (!card) {
           const reason = `Payment profile "${win.profileId}" no longer exists.`;
           getWindows().recordJournal(p.windowId, p.sessionId, 'fill:refused', reason);
           return { ok: false as const, filled: [] as const, reason };
@@ -1605,6 +1615,7 @@ export function createPaymentsModule(
               sessionId: p.sessionId,
               pageId: p.pageId,
               selectors: p.selectors,
+              cardName: `${card.label} (•••• ${card.last4})`,
               assertStillAuthorized: () => {
                 const currentWin = getWindows().getWindow(p.windowId);
                 if (!currentWin || currentWin.state !== 'filling' || currentWin.expiresAt <= Date.now()) {

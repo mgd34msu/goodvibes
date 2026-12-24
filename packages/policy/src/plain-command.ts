@@ -37,6 +37,8 @@ interface Reading {
 /** A value that is the same with quotes around it and without. */
 const PLAIN_VALUE_RE = /^[\w@%+=:,./-]+$/;
 const REDEFINES: ReadonlySet<string> = new Set(['alias', 'enable', 'eval', 'exec']);
+/** Without a variable, a here-document or one of these programs nothing in a command is replaced, so it isn't parsed for it. */
+const REPLACEABLE_RE = /\$|<<|\b(?:git|gh|glab|pytest|vitest|jest|mocha|bun\s+test|[ef]?grep|rg|ag|echo|printf|xargs)\b/;
 
 export function plainCommand(command: string, cwd: string | undefined): string {
   const home = process.env['HOME']?.trim() || homedir();
@@ -61,7 +63,7 @@ export function plainRequest(req: PolicyRequest): PolicyRequest {
 }
 
 function readText(command: string, cwd: string | undefined, values: ReadonlyMap<string, string>, depth: number): string {
-  const parsed = depth > 4 ? undefined : parseCommandASTBounded(command);
+  const parsed = depth > 4 || !REPLACEABLE_RE.test(command) ? undefined : parseCommandASTBounded(command);
   if (!parsed?.ok || !parsed.ast) return command;
   const { text } = parsed;
   const words = { text, named: new Map<string, number>() };

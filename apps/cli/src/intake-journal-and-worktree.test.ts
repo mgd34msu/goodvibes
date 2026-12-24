@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
@@ -276,11 +276,17 @@ describe('intake journal and worktree', () => {
     let ctrl: FullScreenTuiController | undefined;
     let resolveReady!: () => void;
     const readyPromise = new Promise<void>((r) => { resolveReady = r; });
+    const openedFiles: string[] = [];
+    let canOpenFiles = true;
 
     const loopPromise = runFullScreenTuiSession({
       client: harness.client,
       cwd,
       dataDir,
+      openFile: (path) => {
+        if (canOpenFiles) openedFiles.push(path);
+        return canOpenFiles;
+      },
       cliVersion: '4.0.0-test',
       initialSession: sess1,
       initialAgentPaneOpen: false,
@@ -415,6 +421,36 @@ describe('intake journal and worktree', () => {
     ctrl!.feedInput('\x1b[A');
     await flushMicrotasks();
     expect(renderedScreen()).toContain('recalled composer history prompt');
+    ctrl!.feedInput('\x15');
+
+    // (C) A table with columns left out has a link to all of it: a click opens its file, and where
+    //     no file can be opened, Enter on the selected link shows it here
+    const cells = (name: string): string => `| ${Array.from({ length: 12 }, (_, i) => `${name} number ${i + 1}`).join(' | ')} |`;
+    const table = [cells('Column'), `|${'---|'.repeat(12)}`, cells('Value')].join('\n');
+    harness.emitEvent({
+      seq: 20,
+      eventId: 'ev-20',
+      ts: Date.now(),
+      sessionId: sess2.id,
+      event: { type: 'turn.completed', sessionId: sess2.id, turnId: 'turn-20', assistantMessageId: 'm-20', content: `Here:\n\n${table}` },
+    });
+    await flushMicrotasks();
+    const linkRow = (): string => renderedScreen().split('\n').find((l) => l.includes('Open full table')) ?? '';
+    expect(linkRow()).toMatch(/^ {3}\d more columns · Open full table/);
+    const at = renderedScreen().split('\n').indexOf(linkRow()) + 1;
+    const col = linkRow().indexOf('full') + 1;
+    ctrl!.feedInput(`\x1b[<0;${col};${at}M\x1b[<0;${col};${at}m`);
+    await flushMicrotasks();
+    expect(openedFiles).toHaveLength(1);
+    expect(readFileSync(openedFiles[0]!, 'utf8')).toBe(`${table}\n`);
+
+    canOpenFiles = false;
+    ctrl!.feedInput('\x1b[1;3A');
+    await flushMicrotasks();
+    expect(linkRow()).toMatch(/^┃.*Open full table +⏎ {2}open +y {2}copy whole table/);
+    ctrl!.feedInput('\r');
+    await flushMicrotasks();
+    expect(renderedScreen()).toContain('Column number 12: Value number 12');
 
     ctrl!.exit();
     await loopPromise;

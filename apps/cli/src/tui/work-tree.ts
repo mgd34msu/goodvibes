@@ -7,11 +7,12 @@ import {
   mixHex,
   stringToLine,
   type Cell,
+  type FullTable,
   type Line,
 } from './cell-grid.ts';
 import { DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS, type TuiThemeTokens } from './themes.ts';
 import type { ResultPart, ToolGroup } from './tool-words.ts';
-import { drawRowText, groupBeads, isGroupOpen, resultParts, selectionFill, timePart, type TextPart, type TreeRowText } from './tree-row.ts';
+import { drawRowText, groupBeads, isGroupOpen, resultParts, selectionFill, selectTableLink, timePart, type TextPart, type TreeRowText } from './tree-row.ts';
 import { getDisplayWidth, truncateDisplay } from './width.ts';
 
 /**
@@ -325,7 +326,7 @@ export const GUTTER_X = 3;
 
 export interface PaintedWorkTreeBlock {
   readonly id: string;
-  readonly kind: 'turn' | 'lane' | 'bead';
+  readonly kind: 'turn' | 'lane' | 'bead' | 'table';
   readonly startRow: number;
   readonly endRow: number;
   readonly rawContent: string;
@@ -339,6 +340,8 @@ export interface PaintedWorkTreeBlock {
   readonly open?: boolean | undefined;
   /** It failed, or a command it ran did. */
   readonly problem?: boolean | undefined;
+  /** What the link under a cut-off table opens. */
+  readonly table?: FullTable | undefined;
 }
 
 /** A row that changes while nothing new arrives: a running call's mark and time. */
@@ -586,8 +589,20 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       const rows = options.renderProse(ev, width - layout.gutterWidth);
       if (rows.every((row) => row.every((cell) => cell.char.trim() === ''))) continue;
       if (!spaced) pushSpacer(layout.cont[i - 1]!);
-      rows.forEach((row, r) => {
-        const cells = [...buildGutterCells(r === 0 ? gRow : cRow, look, false), ...row.slice(GUTTER_X)];
+      let links = 0;
+      rows.forEach((drawn, r) => {
+        let row = drawn;
+        let focused = false;
+        const table = row[0]!.opens;
+        if (table) {
+          links += 1;
+          const id = `table:${ev.id}:${links}`;
+          const ownerId = (ev.kind === 'row' ? spawns.get(ev.lane)?.id : undefined) ?? headId;
+          focused = options.focusedId === id;
+          if (focused) row = selectTableLink(row, glyphs.focusBar, tokens);
+          blocks.push({ id, kind: 'table', startRow: lines.length, endRow: lines.length, rawContent: table.markdown, table, ...(ownerId ? { ownerId } : {}) });
+        }
+        const cells = [...buildGutterCells(r === 0 ? gRow : cRow, look, focused), ...row.slice(GUTTER_X)];
         // Copying joins wrapped rows by what the first cell says.
         const { wrapJoin, verbatim, copyAs } = row[0]!;
         cells[0] = {
@@ -754,6 +769,7 @@ export interface WorkTreeKeyAction {
   readonly bookmarkBlock?: PaintedWorkTreeBlock | undefined;
   readonly openAgentId?: string | undefined;
   readonly openProcessId?: string | undefined;
+  readonly openTable?: FullTable | undefined;
   readonly scrollToRow?: number | undefined;
   readonly statusNotice?: string | undefined;
 }
@@ -928,6 +944,9 @@ export class WorkTreeFocusController {
       if (!next) return { handled: true, statusNotice: 'Nothing failed here' };
       this.select(next.id);
       return { handled: true, scrollToRow: next.startRow };
+    }
+    if (current?.table && (key.name === 'return' || key.name === 'right')) {
+      return key.name === 'return' ? { handled: true, openTable: current.table } : { handled: true };
     }
     if (key.name === 'right' && current) {
       if (current.kind === 'turn' || current.kind === 'lane') {

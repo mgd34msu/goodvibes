@@ -183,10 +183,11 @@ const TEXT_INDENT = 3;
  * rows become finished cells here: the box never copies, and each table row copies once, whole.
  */
 export function markdownToTranscriptRow(row: MarkdownRow, cols: number): TranscriptRow {
-  if (!row.table) return row.text;
+  if (!row.table && !row.opens) return row.text;
   const known = tableLines.get(row);
   if (known?.length === cols) return known;
-  const line = paintTableRow(row.text, row.table, cols);
+  const line = paintTableRow(row.text, row.table ?? { bars: [] }, cols);
+  if (row.opens && line[0]) line[0].opens = row.opens;
   tableLines.set(row, line);
   return line;
 }

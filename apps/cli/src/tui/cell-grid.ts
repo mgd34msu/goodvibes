@@ -23,6 +23,14 @@ export interface Cell {
   wrapJoin?: string | undefined; // on row[0]: separator stripped on soft-wrap so copy rejoins cleanly
   verbatim?: boolean | undefined; // on row[0]: preserve leading indentation on copy (code/diff blocks)
   copyAs?: CopySource | undefined; // on row[0]: one table row drawn over several screen rows copies as this, once
+  opens?: FullTable | undefined; // on row[0]: the link under a table with columns left out opens this
+}
+
+/** A whole table, for when only some of its columns are shown. */
+export interface FullTable {
+  /** The same for the same table, however wide it is drawn. */
+  readonly id: string;
+  readonly markdown: string;
 }
 
 /** Text that several screen rows stand for together; rows that share the same object are one row of the table. */
@@ -99,6 +107,7 @@ export function cloneCell(c: Cell): Cell {
     ...(c.wrapJoin !== undefined ? { wrapJoin: c.wrapJoin } : {}),
     ...(c.verbatim !== undefined ? { verbatim: c.verbatim } : {}),
     ...(c.copyAs !== undefined ? { copyAs: c.copyAs } : {}),
+    ...(c.opens !== undefined ? { opens: c.opens } : {}),
   };
 }
 

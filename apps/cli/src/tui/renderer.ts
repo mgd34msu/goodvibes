@@ -234,7 +234,10 @@ function highlightCodeLine(raw: string, lang: string, theme: TuiThemePalette): s
 
 const lineRow = (text: string): MarkdownRow => ({ text });
 
-const rowsToText = (rows: readonly MarkdownRow[]): string => rows.map((r) => `${r.text}\n`).join('');
+/** Rows for plain output, where nothing can be clicked or selected. */
+const printedRows = (rows: readonly MarkdownRow[]): string[] => rows.filter((r) => !r.opens).map((r) => r.text);
+
+const rowsToText = (rows: readonly MarkdownRow[]): string => printedRows(rows).map((text) => `${text}\n`).join('');
 
 /** The columns a table may fill: all of the caller's, or the terminal's less the transcript's margins. */
 function getTableWidth(columns?: number): number {
@@ -270,7 +273,7 @@ export function renderMarkdownAnsi(
   columns?: number,
   options?: RenderMarkdownOptions,
 ): string {
-  return renderMarkdownRows(markdown, theme, columns, options).map((r) => r.text).join('\n');
+  return printedRows(renderMarkdownRows(markdown, theme, columns, options)).join('\n');
 }
 
 /** {@link renderMarkdownAnsi} row by row, with what each table row copies as. */
@@ -588,7 +591,8 @@ export class StreamingMarkdownRenderer {
     const last = this.pendingTable;
     // Asked for on every frame; drawn again only when a row arrived or the look changed.
     if (last && last.source === this.tableBuf && last.count === this.tableBuf.length && last.look === look) return last.rows;
-    const rows = renderTableLines(this.tableBuf, theme, getTerminalWidth(this.columns), this.columns);
+    // Its link comes once the table is whole.
+    const rows = renderTableLines(this.tableBuf, theme, getTerminalWidth(this.columns), this.columns).filter((r) => !r.opens);
     this.pendingTable = { source: this.tableBuf, count: this.tableBuf.length, look, rows };
     return rows;
   }

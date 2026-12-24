@@ -41,6 +41,9 @@ import {
   type PermissionsTab,
   type ProviderFilterTab,
 } from './modals.ts';
+import type { FullTable } from './cell-grid.ts';
+import { openWithDesktop, writeFullTable } from './full-table.ts';
+import { tableAsRecords } from './markdown-table.ts';
 import { filterPickerItems } from './palette.ts';
 import { getActiveSlashCompletions } from './render-frame.ts';
 import { copyToClipboard, readClipboard, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
@@ -112,16 +115,37 @@ async function pasteFromClipboard(tui: TuiSessionState, actions: TuiSessionActio
 
 const TREE_KEYS_HINT = 'Row selected · ↑↓ move · ←→ fold · n next problem · s save · b bookmark · esc back';
 
+/** Open a table's Markdown file, or show the table in the app where no file can be opened in front of the person. */
+function openFullTable(tui: TuiSessionState, actions: TuiSessionActions, table: FullTable): void {
+  try {
+    const path = writeFullTable(table);
+    if (tui.deps.openFile?.(path) ?? openWithDesktop(path, tui.cwd)) {
+      actions.setTransientStatus(`Opened ${path}`);
+      return;
+    }
+  } catch { /* no file could be written, so show it here */ }
+  tui.keybindings.cancelLeader();
+  tui.modalGen += 1;
+  tui.modal = {
+    kind: 'surface',
+    title: 'Full table',
+    query: '',
+    items: [],
+    selectedIndex: 0,
+    bodyLines: tableAsRecords(table.markdown, getTuiTheme(tui)),
+  };
+}
+
 /** Carry out what a key or click on the selected row asks for. False when it is not for the row at all. */
 function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action: WorkTreeKeyAction): boolean {
-  const named = (blk: PaintedWorkTreeBlock): string => `"${blk.rawContent.split('\n')[0] ?? ''}"`;
+  const named = (blk: PaintedWorkTreeBlock): string => (blk.table ? 'the whole table' : `"${blk.rawContent.split('\n')[0] ?? ''}"`);
   if (action.bookmarkBlock) {
     const blk = action.bookmarkBlock;
     const res = tui.bookmarks.toggle(blk.id, blk.rawContent.split('\n')[0] ?? blk.id);
     if (res.bookmarked) tui.bookmarks.saveToFile(blk.rawContent, 'txt', blk.id);
     actions.setTransientStatus(res.bookmarked ? `Bookmarked ${named(blk)}` : `Removed bookmark ${named(blk)}`);
   } else if (action.saveBlock) {
-    const outPath = tui.bookmarks.saveToFile(action.saveBlock.rawContent, 'txt');
+    const outPath = tui.bookmarks.saveToFile(action.saveBlock.rawContent, action.saveBlock.table ? 'md' : 'txt');
     actions.setTransientStatus(`Saved ${named(action.saveBlock)} to ${outPath}`);
   } else if (action.copyBlock) {
     const blk = action.copyBlock;
@@ -131,6 +155,8 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
   } else if (action.openAgentId) {
     tui.fleetPaneOpen = true;
     actions.setTransientStatus(`Opened Fleet cockpit for agent "${action.openAgentId}"`);
+  } else if (action.openTable) {
+    openFullTable(tui, actions, action.openTable);
   } else if (action.openProcessId) {
     actions.setTransientStatus(`Background process "${action.openProcessId}"`);
   } else {
@@ -145,7 +171,7 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
 }
 
 /** The first click on a row selects it and a click on the selected row opens it, as Enter does. */
-function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyRow: number): void {
+function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyRow: number, col: number): void {
   const blocks = tui.cachedWorkTree.blocks;
   const block = treeBlockAt(tui, historyRow);
   const pressed = tui.pressedTreeRow;
@@ -154,6 +180,9 @@ function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyR
   if (block?.id !== pressed) return;
   if (!block) {
     tui.workTreeFocus.leaveFocus();
+  } else if (block.table && tui.cachedWorkTree.lines[block.startRow]?.[col]?.underline) {
+    // The link itself opens at the first click, as links do.
+    runTreeAction(tui, actions, { handled: true, openTable: block.table });
   } else if (tui.workTreeFocus.findFocused(blocks)?.id === block.id) {
     // What an opened row shows can be clicked without closing it.
     const line = tui.compositor.getLastFrame()?.historyLines[historyRow];
@@ -708,7 +737,7 @@ export function handleTerminalEvent(
       actions.renderNow();
     } else if (ev.kind === 'mouse_up' && (ev.button === 0 || tui.selection.isDragging())) {
       tui.selection.endDrag(clampedCol, histRow);
-      if (!tui.selection.hasSelection() && ev.button === 0) clickTreeRow(tui, actions, histRow);
+      if (!tui.selection.hasSelection() && ev.button === 0) clickTreeRow(tui, actions, histRow, clampedCol);
       actions.copyActiveSelection();
       actions.renderNow();
     }

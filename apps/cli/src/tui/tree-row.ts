@@ -67,6 +67,29 @@ function fitParts(parts: readonly TextPart[], width: number): Cell[] {
 
 const gap = (n: number): Cell[] => Array.from({ length: n }, () => createEmptyCell());
 
+/** The selected row's keys, each followed by what it does. */
+function keycaps(keys: readonly (readonly [key: string, does: string])[], tokens: TuiThemeTokens): Cell[] {
+  return keys.flatMap(([key, does]) => [
+    ...[...gap(1), ...paint({ text: key, fg: tokens.text, bold: true }), ...gap(1)].map((c) => ({ ...c, bg: tokens.backgroundElement })),
+    ...gap(1), ...paint({ text: does, fg: tokens.text }), ...gap(1),
+  ]).map((c) => ({ ...c, chrome: true }));
+}
+
+/** The link under a cut-off table when it is the selected row: marked at the left, with its keys after it. */
+export function selectTableLink(line: Line, focusBar: string, tokens: TuiThemeTokens): Line {
+  const end = line.findLastIndex((c) => c.char.trim() !== '') + 1;
+  const cells: Line = line.slice(0, end).map((c) => ({
+    ...c,
+    bold: c.underline,
+    fg: c.fg === tokens.textFaint ? tokens.textMuted : c.fg,
+  }));
+  if (cells[0]) cells[0] = { ...cells[0], char: focusBar, fg: tokens.brand, bold: true };
+  const caps = keycaps([['⏎', 'open'], ['y', 'copy whole table']], tokens);
+  if (end + 3 + caps.length <= line.length) cells.push(...gap(3), ...caps);
+  while (cells.length < line.length) cells.push(createEmptyCell());
+  return cells;
+}
+
 /**
  * The text of a row, `width` columns wide: the name and argument at the left, the result and the
  * time in columns at the right. The selected row also names its keys there and is filled with the
@@ -78,13 +101,7 @@ export function drawRowText(row: TreeRowText, width: number, tokens: TuiThemeTok
   const result = row.result ? fitParts(row.result, Math.floor(end / 2)) : [];
   const right: Cell[] = [];
   if (selected) {
-    const key = (label: string): TextPart => ({ text: label, fg: tokens.text, bold: true, chrome: true });
-    const word = (label: string): TextPart => ({ text: label, fg: tokens.text, chrome: true });
-    const keys = [...(row.enter ? [key('⏎'), word(row.enter)] : []), key('y'), word('copy')];
-    const caps = keys.flatMap((k, i) => {
-      const cells = [...gap(1), ...paint(k), ...gap(1)].map((c) => ({ ...c, chrome: true }));
-      return i % 2 === 0 ? cells.map((c) => ({ ...c, bg: tokens.backgroundElement })) : cells;
-    });
+    const caps = keycaps([...(row.enter ? [['⏎', row.enter] as const] : []), ['y', 'copy']], tokens);
     const parts = [result, time, caps].filter((p) => p.length > 0);
     while (parts.length > 0 && parts.reduce((n, p) => n + p.length + 2, 0) + MIN_LEFT > end) parts.shift();
     parts.forEach((p, i) => right.push(...(i > 0 ? gap(2) : []), ...p));

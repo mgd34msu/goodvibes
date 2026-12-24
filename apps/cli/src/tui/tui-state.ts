@@ -80,7 +80,8 @@ import type { MarkdownRow } from './markdown-table.ts';
 import { renderMarkdownRows, StreamingMarkdownRenderer } from './renderer.ts';
 import { BookmarkStore, SelectionManager, type ClipboardContent, type CopyOutcome } from './selection-clipboard.ts';
 import { SyntaxHighlighter } from './syntax-highlighter.ts';
-import { ansiWrap, type TuiThemePalette } from './themes.ts';
+import { ansiWrap, getThemeTokens, type TuiThemePalette } from './themes.ts';
+import { selectTableLink } from './tree-row.ts';
 import {
   appendTreeProse,
   createTurnTree,
@@ -93,6 +94,8 @@ import {
   type TurnTreePaintContext,
 } from './turn-tree.ts';
 import {
+  detectLaneGlyphMode,
+  LANE_GLYPHS,
   WorkTreeFocusController,
   WorkTreeFoldStore,
   type PaintedWorkTree,
@@ -395,6 +398,8 @@ export interface FullScreenTuiDeps {
   ) => Promise<void>;
   /** Replaces the OS clipboard as what a paste key reads. */
   readonly readClipboard?: (() => Promise<ClipboardContent>) | undefined;
+  /** Replaces the desktop as what opens a file; false when nothing could. */
+  readonly openFile?: ((path: string) => boolean) | undefined;
   readonly initialPrompt?: string | undefined;
   readonly onSessionChanged?: ((id: string) => void) | undefined;
   readonly onModeOverrideChanged?: ((mode: PermissionMode | undefined) => void) | undefined;
@@ -958,10 +963,16 @@ export function finishActiveTree(s: TuiSessionState, outcome: TurnOutcome, conte
   return true;
 }
 
-/** The transcript in order: its text lines, with each turn's painted rows where the turn happened. */
+/** The selected look of table links, kept so an unchanged screen is made of unchanged rows. */
+const selectedLinks = new WeakMap<Line, { readonly themeKey: string; readonly line: Line }>();
+
+/**
+ * The transcript in order: its text lines, with each turn's painted rows where the turn happened.
+ * `cachedWorkTree` gets the rows of it that can be selected.
+ */
 export function layoutTranscript(s: TuiSessionState, ctx: TurnTreePaintContext): readonly TranscriptRow[] {
-  const trees = transcriptTrees(s);
-  if (trees.length === 0) {
+  const isLink = (row: TranscriptRow): row is Line => typeof row !== 'string' && row[0]?.opens !== undefined;
+  if (!s.transcriptBlocks.some((b) => b.kind === 'tree') && !s.transcriptLines.some(isLink)) {
     s.cachedWorkTree = { lines: [], blocks: [] };
     return s.transcriptLines;
   }
@@ -969,9 +980,29 @@ export function layoutTranscript(s: TuiSessionState, ctx: TurnTreePaintContext):
   const treeLines: Line[] = [];
   const treeBlocks: PaintedWorkTreeBlock[] = [];
   let textRow = 0;
+  const timesSeen = new Map<string, number>();
+  const pushLink = (line: Line): void => {
+    const table = line[0]!.opens!;
+    const nth = (timesSeen.get(table.id) ?? 0) + 1;
+    timesSeen.set(table.id, nth);
+    const id = `table:${table.id}:${nth}`;
+    let shown = line;
+    if (ctx.focus.getFocusedId() === id) {
+      const known = selectedLinks.get(line);
+      shown = known?.themeKey === ctx.themeKey
+        ? known.line
+        : selectTableLink(line, LANE_GLYPHS[detectLaneGlyphMode()].focusBar, getThemeTokens(ctx.theme));
+      selectedLinks.set(line, { themeKey: ctx.themeKey, line: shown });
+    }
+    treeBlocks.push({ id, kind: 'table', startRow: treeLines.length, endRow: treeLines.length, rawContent: table.markdown, table });
+    treeLines.push(shown);
+    rows.push(shown);
+  };
   const pushText = (count: number): void => {
     for (const end = Math.min(s.transcriptLines.length, textRow + count); textRow < end; textRow += 1) {
-      rows.push(s.transcriptLines[textRow]!);
+      const row = s.transcriptLines[textRow]!;
+      if (isLink(row)) pushLink(row);
+      else rows.push(row);
     }
   };
   // Lines older than the oldest kept block come first.
@@ -1064,7 +1095,7 @@ export function pushRenderedLines(s: TuiSessionState, raw: string, isError = fal
 
 function markdownTranscriptRows(s: TuiSessionState, rows: readonly MarkdownRow[]): TranscriptRow[] {
   const cols = s.getSize().cols;
-  return rows.flatMap((row) => (row.table ? [markdownToTranscriptRow(row, cols)] : pushRenderedLines(s, row.text, false, true)));
+  return rows.flatMap((row) => (row.table || row.opens ? [markdownToTranscriptRow(row, cols)] : pushRenderedLines(s, row.text, false, true)));
 }
 
 function renderMarkdownBlock(s: TuiSessionState, source: string): TranscriptRow[] {

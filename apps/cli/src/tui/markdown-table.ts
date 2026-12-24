@@ -1,12 +1,13 @@
 /**
  * Markdown tables drawn as rounded boxes. A table keeps its natural width while it fits, then
  * uses the whole width it is given and wraps the words inside its cells; no cell is ever cut.
- * When even that leaves some columns unreadably thin, as many columns as fit are shown and a
- * last narrow column says how many are missing.
+ * When even that leaves some columns unreadably thin, as many columns as fit are shown, a last
+ * narrow column says how many are missing, and a link under the table opens all of it.
  */
+import { createHash } from 'node:crypto';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import type { CopySource } from './cell-grid.ts';
-import { ansiBold, ansiItalic, ansiWrap, type TuiThemePalette } from './themes.ts';
+import type { CopySource, FullTable } from './cell-grid.ts';
+import { ansiBold, ansiItalic, ansiWrap, hexToFgSgr, type TuiThemePalette } from './themes.ts';
 import { getDisplayWidth, wrapAnsiLine } from './width.ts';
 
 /** One rendered row of Markdown. Table rows also say how they copy and which columns are drawing. */
@@ -18,6 +19,8 @@ export interface MarkdownRow {
     /** Columns of the row that hold the box's vertical lines. */
     readonly bars: readonly number[];
   } | undefined;
+  /** This row is the link that opens the whole table. */
+  readonly opens?: FullTable | undefined;
 }
 
 /** A column is never squeezed below this while others can be left out instead. */
@@ -202,5 +205,30 @@ export function renderMarkdownTable(source: readonly string[], theme: TuiThemePa
     if (!last && (ri === headerRows - 1 || (ruled && !isHeader))) out.push(rule('├', '┼', '┤'));
   });
   out.push(rule('╰', '┴', '╯'));
+  if (hidden > 0) {
+    const markdown = source.map(sanitizeDisplayText).join('\n');
+    const id = createHash('sha256').update(markdown).digest('hex').slice(0, 12);
+    const link = `${theme.tokens ? hexToFgSgr(theme.tokens.info) : theme.accent}\x1b[4mOpen full table\x1b[0m`;
+    out.push({
+      text: `${ansiWrap(theme.muted, `${hidden} more column${hidden === 1 ? '' : 's'} · `)}${link}`,
+      opens: { id, markdown },
+    });
+  }
   return out;
+}
+
+/** A whole table as lines of any width: each row's first cell, and under it every other column by name. */
+export function tableAsRecords(markdown: string, theme: TuiThemePalette): string[] {
+  const source = markdown.split('\n');
+  const separator = source.findIndex(isTableSeparator);
+  const cells = (line: string): string[] => splitCells(line).map((c) => parseCell(c, theme).plain);
+  const names = separator > 0 ? cells(source[separator - 1]!) : [];
+  return source.slice(separator + 1).flatMap((line, i) => {
+    const [first = '', ...rest] = cells(line);
+    return [
+      ...(i > 0 ? [''] : []),
+      ansiWrap(theme.accent, ansiBold(first || `Row ${i + 1}`, Boolean(theme.accent))),
+      ...rest.map((value, at) => `  ${ansiWrap(theme.muted, `${names[at + 1] || `Column ${at + 2}`}:`)} ${value}`),
+    ];
+  });
 }
